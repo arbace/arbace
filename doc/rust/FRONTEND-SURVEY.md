@@ -6258,3 +6258,15 @@ methods; build-run's L2, `LIB_UNIT_L2_REFS=0` not). alloc: **210 of 296 equal** 
 25, L2 192 of 206. The own tree **1,447** own defines in 43 units, the check and both controls as before. **abort.rs: 7,849 ->
 7,639 rustc's of 8,935** (1,296 own); eval/std.rs 8,435 -> 8,223. The wanted keys recorded (`lib-unit-alloc-keys.txt`,
 `lib-unit-core-keys.txt`).
+
+### Slice 3 (in progress): core's reach (queue 600)
+
+The instances taken by reference (slice 2's mono/unit-refs) gave core 10 more; what blocked most of the rest were the export's
+own refusals, now named (`CORE_VERBOSE`: `not built: KEY ERROR`): **a static's value** (fmt::num's digit tables, the unicode tables,
+grisu's CACHED_POW10), fixed by deferring it in an export at keys as alloc-check's `--export` does (12 bodies); and core's module
+list read no `#[cfg_attr(PRED, path = "..")]` (io::error's `repr` and `os_functions`), fixed in module-files (the module list made
+again: repr added, os_functions' file corrected). Then rounds: **core 493 of 687 equal** (40 differ, 41 refused, 113 not built);
+items 223 of 275, L2 398 of 461. The own tree **1,492**; **abort.rs 7,596 rustc's of 8,935** (1,339 own); eval/std.rs 8,178.
+Still refused in core's export: io::error's bodies (`Repr::data` without its callee, `const_error!`'s consts: "a path"), f32/f64
+classify ("a pattern path"), dec2flt's compute_product_approx, Pin::as_ref's deref. The rounds were stopped at round 3's build
+of the fourth pass (7 keys still wanted).

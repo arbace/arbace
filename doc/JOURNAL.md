@@ -25607,3 +25607,10 @@ alloc's slice: abort.rs's 296 alloc defines as targets, the rounds exporting cor
 instances taken by reference (mono/unit-refs, shared mono.ae; build-run's L2 follows them, shared build_run.ae) for a second pass.
 alloc 210 of 296 equal; own tree 1,234 -> 1,447; abort.rs 7,849 -> 7,639 rustc's. The compare, the own tree's check and own-std
 run once, at the slice's end (the user's 2026-11-26 line: no checks within the rounds).
+
+## 2026-11-26 — Rust C6: L2 over the closure, core's reach (queue 600, VM; WIP, stopped for the night)
+
+core's export refusals named (core-check CORE_VERBOSE) and two fixed in core_check.ae (shared; one commit each): a static's
+value deferred in an export at keys (12 bodies), and a module's cfg_attr path (io::error's repr, os_functions). core 460 -> 493
+of abort.rs's 687; own tree 1,447 -> 1,492; abort.rs 7,639 -> 7,596 rustc's of 8,935. Stopped at the user's suspend, mid-pass
+(7 keys wanted); the caches are kept in .tmp/worktrees/q572/.tmp/rust-front.
