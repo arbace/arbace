@@ -496,7 +496,7 @@
   "A type with a type parameter (or an alias, an opaque type) in it: where clauses may apply to it"
   [t]
   (let [t (shallow t)]
-    (cond (and (vector? t) (#{:param :proj :opaque} (first t))) true
+    (cond (and (vector? t) (#{:param :proj :opaque :ext-opaque} (first t))) true
           (tvar? t) false
           (vector? t) (boolean (some #(cond (vector? %) (mentions-param? %) (map? %) (some mentions-param? (vals %)) :else false) t))
           :else false)))
@@ -654,6 +654,28 @@
                      (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
         (param-env)))
 
+(defn- opaque-clauses
+  "An opaque type's item bounds, Self the type: the crate's own (`[:opaque CLAUSES ID ARGS]`'s), another module's or crate's
+  (queue 600, C6: `[:ext-opaque PATH ARGS]`, its bounds the interface's :opaques at PATH, Self written `(param -2 \"impl\")`,
+  instantiated with ARGS: std's gimli `self.mappings.iter().position(..)` on Lru::iter's `impl Iterator<Item = &T>`)"
+  [t]
+  (case (first t)
+    :opaque (second t)
+    :ext-opaque (when-let [ss (get (:opaques c/*si*) (second t))]
+                  (let [args (vec (nth t 2))
+                        self (fn self [x] (cond (= [:param -2 "impl"] x) t
+                                                (vector? x) (mapv self x)
+                                                (map? x) (into {} (for [[k v] x] [k (self v)]))
+                                                :else x))]
+                    (vec (for [b ss
+                               :let [cl (case (head b)
+                                          trait [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]]
+                                          proj [:proj (nth b 1) (mapv c/sty->ty (nth b 2)) (c/sty->ty (nth b 3))]
+                                          nil)]
+                               :when cl]
+                           (erase (self (c/subst cl args)))))))
+    nil))
+
 (defn- alias-bound-projection
   "An alias self type's item bounds (the crate's associated types' explicit_item_bounds; an opaque type's bounds): a
   projection clause on the alias for AD, its term"
@@ -672,7 +694,7 @@
                                (let [cl (erase (c/subst cl (vec sargs))) s (snapshot)]
                                  (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
                     bounds))
-      :opaque (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl))) (nth cl 3))) (second self))
+      (:opaque :ext-opaque) (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl))) (nth cl 3))) (opaque-clauses self))
       nil)))
 
 (defn- resolve-vars
@@ -713,14 +735,14 @@
       t
       ;; a rigid self type (a parameter, an alias): the parameter environment's projection clauses, then the alias's item
       ;; bounds (project.rs: assemble_candidates_from_param_env, assemble_candidates_from_object_ty/trait_def)
-      (and (#{:param :proj :opaque} (first self)) (or (env-projection ad args) (alias-bound-projection ad args)))
+      (and (#{:param :proj :opaque :ext-opaque} (first self)) (or (env-projection ad args) (alias-bound-projection ad args)))
       (or (env-projection ad args) (alias-bound-projection ad args))
       ;; another self type with a parameter in it (`&'b Iter1`): a where clause's projection first, then the impls (a
       ;; blanket impl's for a rigid type too: `impl<I: Iterator> IntoIterator for I`)
       (and (mentions-param? self) (env-projection ad args))
       (env-projection ad args)
       ;; the builtin DiscriminantKind (discriminant_ty): an enum's repr type, any other type's u8
-      (and (= "core::marker::DiscriminantKind::Discriminant" ad) (not (#{:param :proj :opaque} (first self))))
+      (and (= "core::marker::DiscriminantKind::Discriminant" ad) (not (#{:param :proj :opaque :ext-opaque} (first self))))
       (if (and (= :adt (first self)) (enum? (second self))) (discr-ty (second self)) [:uint "u8"])
       (and (= "core::ops::function::FnOnce::Output" ad) (#{:closure :fndef :fnptr} (first self)))
       (or (callable-output self) t)
@@ -915,7 +937,7 @@
                                     b bs :when (= 'trait (head b))]
                                 [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))]
             (boolean (some (fn [cl] (and (= :trait (first cl)) (or (= tr (first (second cl))) (some #(= tr (first (second %))) (trait-supers (second cl)))))) bounds)))
-    :opaque (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))))) (second self)))
+    (:opaque :ext-opaque) (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))))) (opaque-clauses self)))
     false))
 
 (defn- has-self-param?
@@ -1674,8 +1696,8 @@
                                                                     (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
                                            (= :param (first st)) (some (fn [[tr out]] [i st tr (first (second tr)) out]) (param-fn-bound st))
                                            ;; an opaque type's Fn bound
-                                           (= :opaque (first st))
-                                           (let [cs (second st)
+                                           (#{:opaque :ext-opaque} (first st))
+                                           (let [cs (opaque-clauses st)
                                                  tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
                                                  out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
                                              (when tr [i st (first tr) (second (second tr)) out]))
@@ -1788,8 +1810,8 @@
       ;; a fn pointer: its signature
       (= :fnptr (first ex)) [(:inputs (second ex)) (:output (second ex))]
       ;; a return-position impl Trait: its bounds
-      (= :opaque (first ex))
-      (let [cs (second ex)
+      (#{:opaque :ext-opaque} (first ex))
+      (let [cs (opaque-clauses ex)
             tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
             out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
         (when tr (let [args (shallow (second (second tr)))] (when (= :tuple (first args)) [(second args) (or out (fresh :ty))]))))
@@ -1852,7 +1874,7 @@
                                    :when (and (= :trait (first o)) (fn-traits (first (second o))) (= ex (shallow (first (second (second o))))))]
                                (first (second o)))
                   (= :dyn (first ex)) [(first (:principal (second ex)))]
-                  (= :opaque (first ex)) (for [c (second ex) :when (and (= :trait (first c)) (fn-traits (first (second c))))] (first (second c)))
+                  (#{:opaque :ext-opaque} (first ex)) (for [c (opaque-clauses ex) :when (and (= :trait (first c)) (fn-traits (first (second c))))] (first (second c)))
                   :else nil)]
     ;; the most permissive kind the bounds allow (Fn over FnMut over FnOnce among the bounds named)
     (let [ks (set (keep kind-of trs))]
