@@ -3494,11 +3494,19 @@
         t (tc/erase-ty (c/type-of (:id d)))
         k (str (:kind d))
         kind (cond (str/starts-with? k "Static") (if (str/includes? k "mutability: Mut") :static-mut :static) :else :const)
-        x (:expr n)]
+        x (:expr n)
+        cclosures (if (some #(and (map? %) (= :closure (:kind %)) (= :expr (:node %))) (tree-seq coll? seq x))
+                    (:closures (root-analysis d (or (:edition opts) 2024) (:root-cache opts)))
+                    {})]
     (tc/with-solver d
       (fn []
         (binding [*edition* (or (:edition opts) 2024) *res* res *self-var* nil *names* {} *body-def* (:id d)   ; queue 542: its inline consts named under it
-                  *closure-info* {} *upvars* #{} *captures* []
+                  ;; queue 600 (C6): the initializer's closures, analyzed (std's io::Error::from_raw_os_error's `const FUNCTIONS:
+                  ;; &OsFunctions = &OsFunctions { format_os_error: |code, fmt| .. }`)
+                  *closure-info* cclosures
+                  *closure-tys* (if (seq cclosures) (into {} (for [[_ ci] cclosures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (mapv :ty (:captures ci))])) *closure-tys*)
+                  *closure-kinds* (if (seq cclosures) (into {} (for [[_ ci] cclosures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (:kind ci)])) *closure-kinds*)
+                  *upvars* #{} *captures* []
                   *tree* (binding [*rt* (atom {:parent {} :var {} :cx {:parent nil :var-parent nil}})]
                            (enter-scope! [(:hir-id x) :call-site])
                            (enter-scope! [(:hir-id x) :arguments])
@@ -3519,7 +3527,10 @@
               (terminate! bb '(return))
               (let [blocks (build-drop-tree-mir! (:unwind (st)) :unwind nil)]
                 (when-let [r (nth blocks 0)] (terminate! r '(resume))))
-              (finish d (mir-name d) kind 0 t))))))))
+              (cond-> (finish d (mir-name d) kind 0 t)
+                ;; (queue 600: its closures, as build-body's, for the export's closure types)
+                (seq cclosures) (assoc :root-closures (into {} (for [[hid ci] cclosures :when (= :closure (first (:ty ci)))]
+                                                                 [(second (:ty ci)) {:hir-id hid :kind (:kind ci) :upvars (mapv :ty (:captures ci))}])))))))))))
 
 (defn inline-const-suffix
   "RF13e: an inline const's disambiguators after its fn's path (`::{constant#0}`, `::{constant#0}::{constant#0}` for one
