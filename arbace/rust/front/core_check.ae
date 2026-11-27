@@ -1447,12 +1447,13 @@
   (let [od (collect/def-of id)] (str (def-path-string (:parent od)) "::{opaque#" (or (:disamb od) 0) "}")))
 
 (defn- opaque-hidden
-  "rust-l1 (C6): the hidden type of the crate's opaque type T (`[:opaque CLAUSES ID ARGS]`) when its definer is a non-generic
-  function with a body: the body's type (its typeck root's) at the opaque's place in the function's declared output"
+  "rust-l1 (C6): the hidden type of the crate's opaque type T (`[:opaque CLAUSES ID ARGS]`) when its definer is a function with a
+  body (queue 600: generic or not): the body's type (its typeck root's) at the opaque's place in the function's declared output"
   [t]
   (let [id (nth t 2) od (collect/def-of id) d (when od (collect/def-of (:parent od)))]
-    (when (and d (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d))
-               (empty? (:params (collect/generics-of (:id d)))))
+    ;; (queue 600, C6: a generic definer's too, its hidden type over the definer's parameters, which the run instantiates with the
+    ;; opaque type's arguments: std's gimli `Lru<T, N>::iter`'s Map<slice::Iter<MaybeUninit<T>>, {closure}>)
+    (when (and d (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d)))
       (let [out (:output (tc/erased-sig (:id d)))
             res (tc/body-results d)
             bt (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty)]
@@ -1756,7 +1757,11 @@
              (:upvar-tys b) (assoc :upvar-tys (mapv ext-ty (:upvar-tys b)))
              k (as-> e (if-let [cs (not-empty (export-consts [r (vals pbs)]))] (assoc e :consts cs) e))
              ;; rust-l1 (C6): the crate's opaque types its forms name, with their hidden types (the run reveals them)
-             true (as-> e (if-let [os (not-empty (into {} (filter second @*export-opaques*)))] (assoc e :opaques os) e)))))
+             ;; (queue 600: and a definer's own, its declared output's, which its body never names: std's gimli Lru::iter's,
+             ;; whose callers in other modules name it [:ext-opaque ..])
+             true (as-> e (do (when (#{"Fn" "AssocFn"} (str (:kind (:def b))))
+                                (try (ext-ty (:output (collect/fn-sig (:id (:def b))))) (catch Throwable _ nil)))
+                              (if-let [os (not-empty (into {} (filter second @*export-opaques*)))] (assoc e :opaques os) e))))))
            (catch Throwable e {:key k :refused (str (or (.getMessage e) e))})))))
 
 ;; ---------------------------------------------------------------------------------------------
