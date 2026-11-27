@@ -1212,14 +1212,33 @@
   (let [tys (remove #(= [:never] (shallow (second %))) arms)]
     (if (and (empty? tys) (nil? expected))
       (do (doseq [[e ty] arms] (coerce! e ty [:never])) [:never])
-      (let [target (or expected (fresh :ty))]
+      (let [target (or expected (fresh :ty))
+            ;; queue 600 (C6): the merged type so far (try_find_coercion_lub's target)
+            cur (atom target)]
         (doseq [[i [e ty]] (map-indexed vector arms)]
           (if (zero? i)
             (coerce! e ty target)
-            (let [prev (deep target)]
+            (let [prev (deep @cur)]
               (when-not (= prev (deep ty))
-                (binding [*use-lub* true] (coerce! e ty prev))))))
-        target))))
+                (let [sn (snapshot) ex (some-> *extra* deref) fs (some-> *facts* deref)
+                      undo! (fn [] (rollback! sn) (when ex (reset! *extra* ex)) (when fs (reset! *facts* fs)))]
+                  (when-not (binding [*use-lub* true] (coerce! e ty prev))
+                    (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "lub: no coercion" (pr-str (deep ty)) "to" (pr-str prev) (boolean *extra*) (pr-str (map #(get-in (some-> *extra* deref) [(:hir-id (first %)) :adj]) (take i arms))))))
+                    (undo!)
+                    ;; queue 600 (C6): then the previous arms coerced to the new arm's type, when none of them has an
+                    ;; adjustment: `if .. { &[] } else { slice::from_raw_parts(..) }`, the empty
+                    ;; array's reference unsized to the slice's, its element type the slice's (std's dl_iterate_phdr callback)
+                    (let [prevs (map first (take i arms))
+                          sn2 (snapshot) ex2 (some-> *extra* deref) fs2 (some-> *facts* deref)]
+                      (if (and *extra*
+                               (not-any? #(seq (get-in @*extra* [(:hir-id %) :adj])) prevs)
+                               (binding [*use-lub* true] (every? #(coerce! % prev (deep ty)) prevs)))
+                        (reset! cur (deep ty))
+                        (do (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "lub: previous arms not coerced" (pr-str (deep ty)) (nil? expected) (boolean *extra*))))
+                            (rollback! sn2) (when ex2 (reset! *extra* ex2)) (when fs2 (reset! *facts* fs2))
+                            ;; (as before: the new arm's coercion to the previous type, its failure ignored)
+                            (binding [*use-lub* true] (coerce! e ty prev)))))))))))
+        @cur))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Expressions (check_expr_with_expectation)
