@@ -25639,3 +25639,21 @@ core-check's file-names records private extern crates too (backtrace's `extern c
 commit); std's export 42 -> 30 refused; std 1,666 -> 1,746 equal; own tree 2,576 -> 2,656; abort.rs 6,481 -> 6,401 rustc's.
 Tried and left out: std's build-script cfg `backtrace_in_libstd` (no body more; the extern crate's arm resolves). Next: typeck's
 opaque return types from the backtrace crates' interfaces.
+
+## 2026-11-27 — Rust C6: L2 over the closure, slice 7 in progress, the symbolizer through the backtrace crates' interfaces (queue 600, VM)
+
+WIP, stopped for the VM's sleep (the coordinator), no checks run. std's symbolizer's export refusals fixed, one commit per shared
+file: the native pass writes each opaque type's item bounds (`:opaques`, core_check.ae; alloc-check --export takes them for a
+cached pass without them) and typeck reads another module's or crate's `[:ext-opaque ..]` by them (typeck.ae: `Lru::iter`'s
+`impl Iterator`, `mapping_for_lib`); a backtrace crate's opaque types in its interface (addr2line's `find_frames`); a type alias
+sharing its path with a value (object's and gimli's `NativeEndian`) and a function sharing its path with a module (gimli's `fn
+mmap`, alloc-check's owner) get their facts; a const argument written as a type path (collect.ae, Cache's `Lru<_,
+MAPPINGS_CACHE_SIZE>`); CoerceMany's LUB second attempt (typeck.ae, dl_iterate_phdr's `&[]`); a trait object's principal's methods
+(typeck.ae, default_hook's `write_fmt`); resolve-written names an extern-prelude dependency (collect.ae, addr2line's
+`LookupContinuation` in scope); format macros' implicit captures in closures by name (build.ae, twice) and a constant's closures
+(build.ae); a generic definer's opaque hidden type exported and revealed with its arguments (core_check.ae, build_run.ae). Traces
+(typeck, resolve, passes). The caches regenerated for the new facts: std's native interface (native-iface-nodebug.edn, 2 rounds
+about 25 min), object's, gimli's and addr2line's deps interfaces. Every symbolizer body of std now exports; std's rounds ran 2 of
+up to 10 (build 1,839 -> 2,027 instances), stopped in round 3. Left: addr2line's `find_frames` hidden type (addr2line's own
+export, the backtrace crates' slice), `io::Error::new` (alloc's incoherent impl not in std's export interface), `fs_imp::FileAttr`
+and `AsRawFd` in std::fs.
