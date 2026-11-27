@@ -1041,7 +1041,7 @@
                              ;; queue 417: a return-position impl Trait by its def path, `FN::{opaque#N}`
                              (when (and (number? id) (= "OpaqueTy" (:kind (collect/def-of id))))
                                (let [od (collect/def-of id)] (some-> (body-path (:parent od)) (str "::{opaque#" (:disamb od) "}"))))))]
-    (reduce
+    (as-> (reduce
      (fn [acc d]
        ;; C6-4 (a): an ADT defined inside a function's body (btree::mem::replace's `PanicGuard`, flush_buf's `BufGuard`) by its
        ;; def path, as rustc's interface names it; local-paths names module items alone
@@ -1218,7 +1218,18 @@
            (catch Throwable e
              (when (System/getenv "CORE_TRACE") (println "native-iface: def" (:id d) (:kind d) (:data d) (:disamb d) "failed:" (str e)))
              acc))))
-     {:fns {} :adts {} :traits {} :consts {} :impls {}} (collect/defs))))
+     {:fns {} :adts {} :traits {} :consts {} :impls {}} (collect/defs))
+     ;; queue 600 (C6): each return-position impl Trait's item bounds by its path (`FN::{opaque#N}`), Self `(param -2 "impl")`,
+     ;; which neither interface writes: another module's (std's gimli `Lru::iter`'s `impl Iterator<Item = &T>`) or another
+     ;; crate's opaque type, `[:ext-opaque PATH ARGS]`, takes its bounds back in method lookup and normalization (typeck's
+     ;; opaque-clauses); after the definitions' facts, whose signatures define the opaque types (collect-opaques!)
+     acc (reduce (fn [acc d]
+                   (let [op (when (= "OpaqueTy" (:kind d)) (path-of (:id d)))
+                         ss (when op
+                              (try (mapv #(clause->sty % path-of) (collect/opaque-bounds-raw (:id d)))
+                                   (catch Throwable e (when (System/getenv "CORE_TRACE") (println "native-iface: opaque" op "not written:" (str e))) nil)))]
+                     (if (and (seq ss) (every? some? ss)) (assoc-in acc [:opaques op] ss) acc)))
+                 acc (collect/defs)))))
 
 (defn with-native-iface
   "std's interface with core's native additions (a path the interface has keeps the interface's)"
@@ -1228,6 +1239,8 @@
       (update :adts #(merge (:adts native) %))
       (update :traits #(merge (:traits native) %))
       (update :consts #(merge (:consts native) %))
+      ;; queue 600 (C6): the opaque types' item bounds (the native pass's alone)
+      (update :opaques #(merge (:opaques native) %))
       ;; RFP52 (a): the impls the interface lacks, indexed as load-std-iface indexes its own
       (as-> si* (reduce (fn [acc [p m]]
                           (if (get-in si [:impls p])

@@ -404,6 +404,29 @@
                              (core-consts (System/getenv "LIB_CORE_DIR") (System/getenv "LIB_CORE_CACHE") (:std-file setup)
                                           si-full (str/split cf #" ")))
                      native)
+            ;; queue 600 (C6): the opaque types' item bounds (:opaques), which a cached pass made before them lacks: the modules
+            ;; that define the opaque types the facts name passed again over the cached facts (the pass's later round), their
+            ;; :opaques kept in CACHE/native-opaques.edn (removed with the native interface's cache)
+            native (if (or dep? (contains? native :opaques))
+                     native
+                     (let [of (File. (str cache "/native-opaques.edn"))]
+                       (assoc native :opaques
+                              (if (.exists of)
+                                (read-string (slurp of))
+                                (let [ps (into #{} (for [fs [(:fns native) (:fns si-full)] [_ f] fs
+                                                         x (tree-seq coll? seq [(:inputs f) (:output f)])
+                                                         :when (and (seq? x) (= 'opaque (first x)) (string? (second x)))]
+                                                     (second x)))
+                                      ms (keep by-path (distinct (keep #(owner mod-paths %) ps)))
+                                      os (atom {})]
+                                  (doseq [m ms]
+                                    (let [{nat :native} (binding [cc/*collect-only* true]
+                                                          (cc/run-module m (:table setup) (cc/with-native-names (:names setup) native) (:std-file setup)
+                                                                         (cc/with-native-std (:std setup) native) (cc/with-native-iface (:si setup) native) lib identity))]
+                                      (swap! os merge (:opaques nat))))
+                                  (println (format (str *tag* ": opaques: %d named, %d modules, %d bounds written") (count ps) (count ms) (count @os)))
+                                  (spit of (pr-str @os))
+                                  @os)))))
             want (set (for [l (str/split-lines (slurp keys-file)) :let [l (str/trim l)] :when (seq l)] l))
             key-path (fn [k] (str crate "::" (str/replace k "-" "::")))
             ;; each wanted key's module: the longest module path owning its def path (a module's own key is its path less the crate)
