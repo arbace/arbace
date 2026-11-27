@@ -2816,6 +2816,23 @@
 
 (def ^:dynamic *upvars-mentioned* nil)   ; atom: closure hir-id -> [key ...] (in first-use order)
 
+(def ^:dynamic *name-local* nil)   ; queue 600: closure-analyze's fn of a path without its resolution: the binding its name names
+
+(defn- span-pos
+  "A span's start [line col]: a root span's, an expansion's (`(span \"<expansion>\" l c l c ..)`)"
+  [sp]
+  (cond (vector? sp) (vec (take 2 sp))
+        (and (seq? sp) (= 'span (first sp)) (number? (nth sp 2 nil))) [(nth sp 2) (nth sp 3)]
+        :else nil))
+
+(defn- local-res*
+  "local-res, else (queue 600, C6) a single name without its resolution (a format macro's implicit capture in a closure: std's
+  _print_fmt's `{idx:4}`, default_hook's `{name}`) by *name-local*"
+  [path]
+  (or (local-res path)
+      (when (and *name-local* (empty? (:res path)) (not (:lang path)) (= 1 (count (:segs path))))
+        (*name-local* path))))
+
 (defn upvars-mentioned
   "upvars_mentioned: the variables a closure's body (with its nested closures') uses that are not its own, in order"
   [cl]
@@ -2828,7 +2845,7 @@
                     (cond
                       (and (= :expr (:node y)) (= :closure (:kind y))) (doseq [k (upvars-mentioned y)] (use! k))
                       :else (do (when (and (= :expr (:node y)) (= :path (:kind y)))
-                                  (when-let [k (local-res (:path y))] (use! k)))
+                                  (when-let [k (local-res* (:path y))] (use! k)))
                                 (doseq [c (hir-children y)] (w c))))))]
           (doseq [p (:params cl)] (w (:pat p)))
           (w (:body cl)))
@@ -2854,7 +2871,7 @@
 (defn- deref-tys [pl] (for [[i [k _]] (map-indexed vector (:proj pl)) :when (= [:deref] k)] (ty-before pl i)))
 
 (defn- cat-res [e t]
-  (let [k (local-res (:path e))]
+  (let [k (local-res* (:path e))]
     (cond
       (nil? k) (if (= "Static" (str (nth (c/res-def (:path e)) 2 nil))) {:base [:static] :base-ty t :proj []} (rvalue-place t))
       (contains? (:upvars *cx*) k) {:base [:upvar k] :base-ty (get (:var-tys *cx*) k) :proj []}
@@ -3245,7 +3262,16 @@
                       (let [r (r-of y)] (.put var-tys (binding-key y) (:ty r)) (.put modes (binding-key y) [(first (:mode r)) (second (:mode r)) (str (:name y)) (:span y)]))))]
       (doseq [p params] (walk-hir p f false))
       (walk-hir body f false)
-      (let [var-tys (into {} var-tys) modes (into {} modes)]
+      (let [var-tys (into {} var-tys) modes (into {} modes)
+            ;; (queue 600: the binding of that name written last before the path, as the scopes of such code shadow)
+            by-name (group-by #(nth (val %) 2) modes)
+            name-local (fn [path]
+                         (let [nm (str (:ident (first (:segs path)))) pos (span-pos (:span path))]
+                           (when pos
+                             (some->> (get by-name nm)
+                                      (keep (fn [[k v]] (when-let [bp (span-pos (nth v 3))] (when (neg? (compare bp pos)) [bp k]))))
+                                      seq (apply max-key (fn [[[l c] _]] (+ (* 100000 (long l)) (long c)))) second))))]
+       (binding [*name-local* name-local]
         (letfn [(visit [x]
                   ;; (queue 542: not into a nested item, `fn sanitize_standard_fds` in std's sys::pal::unix::init: its closures
                   ;; are its own body's, typed by its own typeck results)
@@ -3254,7 +3280,7 @@
                     (when (and (= :expr (:node x)) (= :closure (:kind x)))
                       (analyze-closure! x var-tys modes))))]
           (doseq [p params] (visit p))
-          (visit body)))
+          (visit body))))
       @*closure-info*)))
 
 (defn place-capture-string
@@ -3601,7 +3627,8 @@
         (binding [*edition* ed
                   ;; queue 600 (C6): a closure's captured variables by name, for a path without its resolution (a format
                   ;; macro's argument in a closure: std's _print_fmt's `writeln!(.., "{idx:4}: ..")`, `omitted_count`)
-                  *self-var* nil *names* (into {} (for [c captures :when (and (:name c) (:var c))] [(:name c) (:var c)]))
+                  *self-var* nil *names* (do (when (and closure? (System/getenv "BUILD_CAPTURES")) (binding [*out* *err*] (println "captures" name (pr-str (map (juxt :name :var) captures)) (pr-str (:upvars info)))))
+                                             (into {} (for [c captures :when (and (:name c) (:var c))] [(:name c) (:var c)])))
                   *body-def* (when-not closure? (:id d))
                   ;; queue 542: a closure's own and its enclosing closures' block items in scope for res-def (typeck's
                   ;; *closure-hirs*: thread_local!'s `__RUST_STD_INTERNAL_VAL` in its closure)
