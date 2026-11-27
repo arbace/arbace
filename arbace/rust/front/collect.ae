@@ -1017,6 +1017,16 @@
     (and (map? x) (= :block (:kind x)) (nil? (seq (:stmts (:block x))))) (lower-const-arg (:expr (:block x)))
     :else [:cexpr (or (snippet (:span x)) (str "{const " (:kind x) "}"))]))
 
+(declare res-def)
+
+(defn- const-path-arg?
+  "queue 600 (C6): a generic argument written as a type path that names a constant (`Lru<(usize, Mapping), MAPPINGS_CACHE_SIZE>`
+  in std's gimli Cache, Lru's generics not known yet in an interface pass's first round): a const argument"
+  [t]
+  (and (map? t) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
+       (let [r (try (res-def (:path t)) (catch Throwable _ nil))]
+         (and (#{:local :ext} (first r)) (str/starts-with? (str (nth r 2 nil)) "Const")))))
+
 (defn- lower-generic-args
   "lower_generic_args_of_path: the arguments of DEF's own parameters (with SELF-TY for a trait's Self), elided
   lifetimes by context, missing types and consts by their defaults"
@@ -1039,7 +1049,8 @@
       ;; (queue 512: a trait ref's self type first, its Self parameter's argument)
       (into (cond-> (vec (or parent-args [])) self-ty (conj self-ty))
             (concat (map #(lower-region (:lifetime %)) lts)
-                    (map #(cond (:ty %) (lower-ty (:ty %)) (:const %) (lower-const-arg (:const %)) :else [:err "arg"]) others)))
+                    (map #(cond (const-path-arg? (:ty %)) (lower-const-arg {:kind :path :path (:path (:ty %))})
+                                (:ty %) (lower-ty (:ty %)) (:const %) (lower-const-arg (:const %)) :else [:err "arg"]) others)))
     (loop [ps params lts lts others others args (vec (or parent-args []))]
       (if-let [p (first ps)]
         (cond
