@@ -6282,3 +6282,15 @@ wanted definitions exported each round (10 rounds: std's build about 2 minutes a
 core bodies added): std **1,604 of 6,268 equal** (was 571 own: L1's items and one-level L2), 191 differ, 115 refused, **4,358 not
 built**; items 228 of 325, L2 1,416 of 1,684. The own tree **2,514**; **abort.rs 7,576 -> 6,543 rustc's of 8,935** (2,392 own);
 eval/std.rs 8,158 -> 7,152. The wanted keys recorded (std, core, alloc).
+
+### Slice 5: std's symbolizer, first fixes (queue 600)
+
+3,830 of std's unreached targets hung under `std::backtrace_rs::symbolize` (the user's 600-1 (a), 2026-11-27: keep std's
+configuration, fix the symbolizer's export). Its export refused about 40 bodies; the first causes fixed: a dependency's `pub
+extern crate gimli;` (addr2line's root) is a module child naming gimli's root (core-check's file-names), and std's extern
+prelude names its backtrace dependencies (addr2line, miniz_oxide, object, rustc_demangle; resolve's crate-deps); std's export and
+build read the backtrace crates' facts by default (bin/rust-front: DEPS_BACKTRACE=1, LIB_UNIT_BACKTRACE=1 for std). std's export:
+64 -> 42 refused bodies, 566 -> 624 exported. std: **1,666 of 6,268 equal** (4,265 not built); the own tree **2,576**; **abort.rs
+6,543 -> 6,481 rustc's of 8,935**. The symbolizer's other refusals left: OsStrExt's `from_bytes`, Path's and PathBuf's methods
+and constructors (`to_path_buf`, `is_dir`, `PathBuf::from`, `Path::new`) and inference holes after them (`a field of [:infer ..]`),
+`Context::new` and `SymbolName::new` in a function scope, `AsRawFd::as_raw_fd`.
