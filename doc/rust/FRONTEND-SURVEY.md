@@ -6270,3 +6270,7 @@ items 223 of 275, L2 398 of 461. The own tree **1,492**; **abort.rs 7,596 rustc'
 Still refused in core's export: io::error's bodies (`Repr::data` without its callee, `const_error!`'s consts: "a path"), f32/f64
 classify ("a pattern path"), dec2flt's compute_product_approx, Pin::as_ref's deref. The rounds were stopped at round 3's build
 of the fourth pass (7 keys still wanted).
+
+Slice 3 finished (2026-11-27): the pass run to its end (2, 4 then no new key): **core 513 of 687 equal** (40 differ, 37 refused,
+97 not built), items 223 of 275, L2 418 of 477; the own tree **1,512**; **abort.rs 7,576 rustc's of 8,935** (1,359 own); eval/std.rs
+8,158. The compare's control, the own tree's check and its two controls and own-std run once, at the slice's end.

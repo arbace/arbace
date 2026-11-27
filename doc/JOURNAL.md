@@ -25614,3 +25614,8 @@ core's export refusals named (core-check CORE_VERBOSE) and two fixed in core_che
 value deferred in an export at keys (12 bodies), and a module's cfg_attr path (io::error's repr, os_functions). core 460 -> 493
 of abort.rs's 687; own tree 1,447 -> 1,492; abort.rs 7,639 -> 7,596 rustc's of 8,935. Stopped at the user's suspend, mid-pass
 (7 keys wanted); the caches are kept in .tmp/worktrees/q572/.tmp/rust-front.
+
+## 2026-11-27 — Rust C6: L2 over the closure, slice 3 (core's reach) finished (queue 600, VM)
+
+Resumed after the suspend: the pass's last rounds (inline-keys, export --add, then rounds.sh to no new key), the own tree and
+own-std once. core 513 of 687; own tree 1,512; abort.rs 7,576 rustc's of 8,935. Next: std (abort.rs's 6,268 std defines).
