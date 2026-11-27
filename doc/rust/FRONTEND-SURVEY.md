@@ -6274,3 +6274,11 @@ of the fourth pass (7 keys still wanted).
 Slice 3 finished (2026-11-27): the pass run to its end (2, 4 then no new key): **core 513 of 687 equal** (40 differ, 37 refused,
 97 not built), items 223 of 275, L2 418 of 477; the own tree **1,512**; **abort.rs 7,576 rustc's of 8,935** (1,359 own); eval/std.rs
 8,158. The compare's control, the own tree's check and its two controls and own-std run once, at the slice's end.
+
+### Slice 4: std, first pass (queue 600)
+
+abort.rs's 6,268 defines in std's units (`test/rust/front/lib-unit-std-targets.txt`), the rounds as core's with core's and alloc's
+wanted definitions exported each round (10 rounds: std's build about 2 minutes at 4 threads, the three exports about 10; 167
+core bodies added): std **1,604 of 6,268 equal** (was 571 own: L1's items and one-level L2), 191 differ, 115 refused, **4,358 not
+built**; items 228 of 325, L2 1,416 of 1,684. The own tree **2,514**; **abort.rs 7,576 -> 6,543 rustc's of 8,935** (2,392 own);
+eval/std.rs 8,158 -> 7,152. The wanted keys recorded (std, core, alloc).

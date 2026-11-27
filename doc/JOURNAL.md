@@ -25619,3 +25619,9 @@ of abort.rs's 687; own tree 1,447 -> 1,492; abort.rs 7,639 -> 7,596 rustc's of 8
 
 Resumed after the suspend: the pass's last rounds (inline-keys, export --add, then rounds.sh to no new key), the own tree and
 own-std once. core 513 of 687; own tree 1,512; abort.rs 7,576 rustc's of 8,935. Next: std (abort.rs's 6,268 std defines).
+
+## 2026-11-27 — Rust C6: L2 over the closure, slice 4, std's first pass (queue 600, VM)
+
+std at abort.rs's 6,268 std defines: 10 rounds, core's and alloc's wanted definitions exported beside std's; std 571 -> 1,604
+equal; own tree 1,512 -> 2,514; abort.rs 7,576 -> 6,543 rustc's of 8,935. The checks once at the slice's end. 4,358 of std's
+targets not reached yet: the next pass's work.
