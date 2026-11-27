@@ -25632,3 +25632,10 @@ DECISION 600-1 (a), the user: keep std's configuration and fix the symbolizer's 
 core-check's file-names records a dependency's `pub extern crate C;` (addr2line's gimli), resolve's crate-deps gives std its
 backtrace dependencies; bin/rust-front reads the backtrace crates' facts for std's export and build by default. std 1,604 ->
 1,666 equal; own tree 2,514 -> 2,576; abort.rs 6,543 -> 6,481 rustc's. The symbolizer's remaining 40 refusals are next.
+
+## 2026-11-27 — Rust C6: L2 over the closure, slice 6, the symbolizer's imports (queue 600, VM)
+
+core-check's file-names records private extern crates too (backtrace's `extern crate std as mystd;`, shared core_check.ae, one
+commit); std's export 42 -> 30 refused; std 1,666 -> 1,746 equal; own tree 2,576 -> 2,656; abort.rs 6,481 -> 6,401 rustc's.
+Tried and left out: std's build-script cfg `backtrace_in_libstd` (no body more; the extern crate's arm resolves). Next: typeck's
+opaque return types from the backtrace crates' interfaces.

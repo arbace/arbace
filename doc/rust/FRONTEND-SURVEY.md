@@ -6294,3 +6294,14 @@ build read the backtrace crates' facts by default (bin/rust-front: DEPS_BACKTRAC
 6,543 -> 6,481 rustc's of 8,935**. The symbolizer's other refusals left: OsStrExt's `from_bytes`, Path's and PathBuf's methods
 and constructors (`to_path_buf`, `is_dir`, `PathBuf::from`, `Path::new`) and inference holes after them (`a field of [:infer ..]`),
 `Context::new` and `SymbolName::new` in a function scope, `AsRawFd::as_raw_fd`.
+
+### Slice 6: std's symbolizer, its imports (queue 600)
+
+backtrace's gimli.rs declares `extern crate std as mystd;` (its `mod mystd { pub use crate::*; }` under std's build script's
+`backtrace_in_libstd`, tried and left out: no body more) and elf.rs names `super::mystd::ffi::OsStr`: core-check's file-names
+records every extern crate of a std-like crate as a module child (std's index made again). std's export 42 -> 30 refused bodies,
+625 -> 637 exported; std **1,746 of 6,268 equal** (4,157 not built); the own tree **2,656**; **abort.rs 6,481 -> 6,401 rustc's of
+8,935** (2,534 own); eval/std.rs 7,010. The symbolizer's frontier now: typeck through the backtrace crates' interfaces, an
+opaque return type of another crate first (addr2line's `Context::find_frames` returns `LookupResult<impl LookupContinuation<..>>`:
+`frames.next()`'s fields are inference holes, `a field of [:infer ..]`, in gimli's `resolve`, `mapping_for_lib`, elf's `parse`,
+dl_iterate_phdr's `callback`), then ElaborateDrops' open drop of an error type (`load_dwarf_package`, `handle_split_dwarf`).
