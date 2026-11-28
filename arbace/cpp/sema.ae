@@ -3960,7 +3960,20 @@
             (do (when (and (checking?) (= "FriendDecl" (:kind k)))
                   ;; (CP313 (a): the friends each class declares, clang's EffectiveContext's matching by them: a function's
                   ;; or a function template's name, else a class, else unknown)
-                  (let [fd (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "FunctionTemplateDecl"} (:kind %)) (:inner k)))]
+                  (let [fd (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "FunctionTemplateDecl"} (:kind %)) (:inner k)))
+                        ;; (cpp-sema-tmpl: a friend class template whose template-head is not the class template's of its name, the
+                        ;; parameters' kinds or count another, declares no friend of it (its error at the friend, [temp.over.link]/6):
+                        ;; template/friend31.C's `template<int i> friend class F;` of `template <typename T, typename U> struct F`, W's
+                        ;; private member not granted to F<char, bool>)
+                        bad-ftmpl (when-let [ct (some #(when (and (map? %) (= "ClassTemplateDecl" (:kind %))) %) (:inner k))]
+                                    (let [kinds (fn [ps] (mapv #(case (:kind %) "TemplateTypeParmDecl" :type "NonTypeTemplateParmDecl" :value "TemplateTemplateParmDecl" :template nil) ps))
+                                          mine (kinds (filter #(#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) (:inner ct)))
+                                          e (first (filter #(and (= :tmpl (:e %)) (= :class (:tk %))) (try (lookup cs (:name ct)) (catch arbace.lang.ExceptionInfo _ nil))))
+                                          t (when (and e (not (header-node? k))) (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'tmpl) (apply [(:id e)])))]
+                                      (when (and t (seq (:params t)) (not-any? :pack (:params t))
+                                                 (not-any? :isParameterPack (:inner ct))
+                                                 (not= mine (mapv :kind (:params t))))
+                                        true)))]
                     (abi/update-cls! id #(cond-> (assoc % :has-friends true)
                                            ;; (cpp-singles: a friend function of any name, which ADL may find, sure-assoc-nss)
                                            fd (assoc :friend-fn-any true)
@@ -3968,7 +3981,7 @@
                                            (and (nil? fd) (or (get-in k [:type :qualType]) (some (fn [x] (= "ClassTemplateDecl" (:kind x))) (:inner k))))
                                            (assoc :friend-classes true)
                                            ;; (the rest of CP313 (a): a friend class's name, its last component, matched by name)
-                                           (nil? fd)
+                                           (and (nil? fd) (not bad-ftmpl))
                                            (update :friend-class-names (fnil conj #{})
                                                    (or (some (fn [x] (when (= "ClassTemplateDecl" (:kind x)) (:name x))) (:inner k))
                                                        (some-> (get-in k [:type :qualType]) (str/replace #"<.*$" "") (str/replace #"^\s*(?:class|struct|union)\s+" "")
