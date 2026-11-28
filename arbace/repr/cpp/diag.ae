@@ -5225,6 +5225,39 @@
         o (or (get-in n [:loc :offset]) (get-in n [:loc :expansionLoc :offset]) (get-in n [:range :begin :offset]))]
     (when (and o (or (nil? f) (= f main))) (long o))))
 
+;; cpp-sema-body: [temp.explicit]/3 with [temp.names]/1 and [temp.arg.general]/4: an explicit instantiation `template X<args>::m...;`
+;; whose template-id's name X is a class the file defines as no template (GCC's "'A' is not a template", template/explicit6.C's
+;; `template A<>::A();`), or a class template whose parameters the written arguments do not fill (no pack, the parameters without a
+;; default more than the arguments, or fewer parameters: GCC's "wrong number of template arguments", template/dtor3.C's `template
+;; A<>::~A();` of `template<int> struct A`). Read off the main file's line, at the name.
+
+(defn explicit-inst-ids
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))
+        mine (filter #(mine-at % main) tops)
+        tmpls (group-by :name (filter #(= "ClassTemplateDecl" (:kind %)) tops))
+        plain (set (keep #(when (and (= "CXXRecordDecl" (:kind %)) (string? (:name %))) (:name %)) mine))
+        m (re-matcher #"(?m)^[ \t]*template[ \t]+(?!<)(?:[^;{}()<>\n]*?\s)?([A-Za-z_]\w*)\s*<([^<>;{}()]*)>\s*::" src)]
+    (while (.find m)
+      (let [x (.group m 1) args (str/trim (.group m 2)) o (.start m 1)
+            n (if (= "" args) 0 (count (str/split args #",")))]
+        (cond
+          (and (contains? plain x) (not (contains? tmpls x)))
+          (let [[l c] (line-col starts o)] (.add out {:line l :col c :kind :error :rule :explicit-inst :msg (str "'" x "' is not a template")}))
+          (= 1 (count (get tmpls x)))
+          (let [ps (filter #(#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) (:inner (first (get tmpls x))))
+                req (count (remove #(seq (filter map? (:inner %))) ps))]
+            (when (and (seq ps) (not-any? :isParameterPack ps) (or (< n req) (> n (count ps)))
+                       (not (some #(re-find #"\.\.\." (str (get-in % [:type :qualType]))) ps)))
+              (let [[l c] (line-col starts o)]
+                (.add out {:line l :col c :kind :error :rule :explicit-inst
+                           :msg (str "wrong number of template arguments (" n ", should be " (if (= req (count ps)) req (str "at least " req)) ")")}))))
+          :else nil)))
+    (vec out)))
+
+(swap! checks conj explicit-inst-ids)
+
 ;; cpp-sema-body: [temp.res.general]/6 with [class.mfct]/1-2, [class.mem.general]/? and [basic.def]/5: a template member's
 ;; definition outside its class, `template <class T> X<T>::...::m ...`, whose nested-name-specifier is non-dependent in what it
 ;; names: X a class template the file never defines (an incomplete class, [temp.inst]/2: GCC's "invalid use of incomplete type",
