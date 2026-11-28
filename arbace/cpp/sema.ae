@@ -925,6 +925,7 @@
 ;; or a reference type", "a pointer to member ... of reference type", "a function type whose return type is a function or an
 ;; array"), cx-subst-fail!; GCC's words as its explanation)
 (declare ^:dynamic *constraint-depth* ^:dynamic *on-refusal* ^:dynamic *pedantic* header-node? checking?)
+(declare cx-sure-scalar?)
 (def ^:dynamic *cx-wno-pedantic* false) ; cpp-sema-const: -Wno-pedantic given (arbace.repr.cpp.diag), the pedantic errors off
 (defn- cx-array-size!
   "cpp-sema-const (the checker): [dcl.array]/1, an array bound is greater than zero: a variable's or a member's declared array
@@ -4718,7 +4719,19 @@
                 (when (and cf cg (not= cf cg) (abi/cls cg) cfc (not (:header cfc)) (not (:tmpl cfc))
                            (or (and (not (:complete cfc)) (not= cf id))
                                (and (:complete cfc) (not (abi/derived-from? cf cg)))))
-                  (report (str "invalid covariant return type for '" (:name f) "'")))))))
+                  (report (str "invalid covariant return type for '" (:name f) "'"))))
+              ;; (cpp-sema-tmpl: [class.virtual]/8, return types that differ and are not both pointers or both references to
+              ;; classes are no covariant ones: GCC's "conflicting return type specified for '...'", at the overrider;
+              ;; template/crash100.C's `Int& operator=(int)` over Temp<int>'s `int& operator=(int)`)
+              (let [cls-to? (fn [t] (let [u (abi/unq t)] (and (kk u) (abi/class? (abi/unq (to u))))))
+                    sure? (fn sure? [t] (let [u (abi/unq t)]
+                                          (or (abi/void? u) (cx-sure-scalar? u) (abi/class? u)
+                                              (and (kk u) (sure? (to u))))))]
+                (when (and (not (and (cls-to? rf) (cls-to? rg) (= (kk (abi/unq rf)) (kk (abi/unq rg)))))
+                           (sure? rf) (sure? rg)
+                           (not= (abi/unq rf) (abi/unq rg))
+                           (not (and (abi/class? (abi/unq rf)) (abi/class? (abi/unq rg)) (= (class-id (abi/unq rf)) (class-id (abi/unq rg))))))
+                  (report (str "conflicting return type specified for '" (:name f) "'")))))))
         (cond (and g (:cx-final g)) (report (str "virtual function '" (:name f) "' overriding final function"))
               (and ov (nil? g)) (report (str "'" (:name f) "' marked 'override', but does not override"))
               (and fi (nil? g) (not (:virtual f))) (report (str "'" (:name f) "' marked 'final', but is not virtual"))
