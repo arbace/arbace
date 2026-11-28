@@ -1138,10 +1138,11 @@ covers what.
   are Arbace's own, under the Eclipse Public License 1.0.
 - Java RMI (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F27 (write-ahead)"; recorded by the rule of B7): the derived
   overlays `overlay/jdk/java.base/java/rmi/server/RMIClassLoader.java` and
-  `overlay/jdk/java.base/sun/rmi/{transport/GC,runtime/Log,runtime/RuntimeUtil}.java` are jdk26u's files
+  `overlay/jdk/java.base/sun/rmi/{transport/GC,runtime/Log}.java` are jdk26u's files
   of the same paths (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.rmi/share/classes/`) with the exact
   replacements `test/jrt/derive.ae` makes, whose tables hold their replaced text (each file's header says so); and the
-  jdk26u sources the closure adds (`test/jrt/jrt_sources.ae`'s `rmi-sources`: 89 files of `src/java.rmi/share/classes`
+  jdk26u sources the closure adds (`test/jrt/jrt_sources.ae`'s `rmi-sources`: 90 files of `src/java.rmi/share/classes`
+  (`sun/rmi/runtime/RuntimeUtil.java` among them since java-small-1128, no longer derived)
   and `src/java.base/share/classes/java/lang/NoSuchMethodError.java`) join `jdk/forms/` (the converted closure); likewise
   JMX-2's, its connectors: the derived overlays `overlay/jdk/java.base/javax/management/remote/{JMXConnectorFactory,
   JMXConnectorServerFactory}.java`, `com/sun/jmx/remote/internal/{ClientCommunicatorAdmin,ServerCommunicatorAdmin,
