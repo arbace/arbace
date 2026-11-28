@@ -5458,3 +5458,28 @@ worktree untouched; train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt
   others' temporary 3,000 s; their caps then set to 1.5 times the CPU, t01 the larger run's: 2,430, 2,220, 2,070, 2,130 and 2,280 s);
   out of `:ocamltest-tools` in test/ocaml/divergences-aot.edn. The gate's oi-aot step declares 4 GiB with O2J_JOBS 4: a rotation that
   takes an ocamldoc row needs about 11 GB for it (the gate admits a step by its recorded peak after a first run).
+- **The two opam expect tests at the light level** (opam/re/expect and opam/sexplib0/sexplib0_test, `:opam-not-run`'s ppx rows of the
+  suite AOT record; oi runs them since queues 547 and 548, `bin/oi ppx expect`). `bin/oi ppx expect --aot [--record]`
+  (bin/lib/oi/ppx.bash's cmd_ppx_expect_aot): each library's test program from the texts its ppx driver wrote on oi (`bin/oi ppx pp`, as
+  dune runs a ppx before ocamlopt), typed as the oi level's (suite_dump), translated by o2j with its libraries (`o2j progs`) and run on
+  stage 0 as the light level runs a program alone (o2j_run_cpu under the row's cap, `opam/LABEL` in test/ocaml/aot-cpu-caps.tsv), in a
+  copy of the package's tree, its C stubs served by `oi capi`; judged by its own [%expect] blocks (ppx_expect_judge, the corrected
+  files equal to the files), with its negative control (the run's corrected text against the test file with its first [%expect]
+  altered must differ). The record test/ocaml/check-ppx-aot.edn (`--record`, a passing whole run only), read by reap's OCaml AOT cell
+  over the suite AOT record's rows of the same programs (test/reap/cells.edn's `:override`, as the eval cell's check-ppx-oi.edn).
+  Three gaps of the light level, found by the runs, fixed:
+  - ppx_expect's runtime stubs (ppx_expect/runtime/ppx_expect_runtime_stubs.c) reach into io.h's struct channel for a channel's fd and
+    dup2 stdout and stderr onto a test block's temporary file: at the light level the C runs in the `oi capi` server, another process
+    whose descriptors are not the program's, and a channel crosses without a struct channel (a fault at 0x0). The four stubs are now
+    the runtime's own over its descriptor table (jdk/ocaml's ExtUnixFd: `ppx_expect_runtime_before_test`, `_after_test`,
+    `_out_channel_position`, `_flush_stubs_streams`; arbace.o2j's runtime-externals takes the prefix `ppx_expect_runtime_`), the same
+    dup, dup2, close and lseek on Fd; oi's level serves the C itself on the host's descriptors (crt's HostFds, queue 547).
+  - `%string_unsafe_get` past the end: re's Compile.Stream.feed reads past its subject with String.unsafe_get, then fails a bound
+    check (test_stream's "out out of bounds"); ocamlopt reads the string block's padding there. The light level's sget (o2j's
+    light-prim) reads the array within its length and calls Rt/sgetPad past it: zeros, and in the block's last byte the padding's
+    length less one, as oi's unsafeByte (queue 547). The compiled level's sget unchanged.
+  - `&&` and `||` in a tail position: o2j wrote them as a test (both operands no tail), so sexplib0's must_escape, `ix > 0 && loop str
+    (ix - 1)` over a 5,000,000-byte atom, recursed 5,000,000 frames (Stack_overflow). At the light level the right operand is now in
+    the tail, `if a then b else false` as ocamlopt compiles them, and the self tail call a loop; the compiled level's forms unchanged.
+  Measured (two runs each, the main host at load 10 to 40): re 582.5 and 584.4 s of CPU, sexplib0 1,123.6 and 1,132.2 (5.6 GB peak);
+  caps 880 and 1,700 s.
