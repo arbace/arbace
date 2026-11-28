@@ -336,6 +336,8 @@
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl")
     [:fn (fn-def? n) (strip-noexcept (get-in n [:type :qualType]))]
     "FieldDecl" [:field true nil]
+    ;; (cpp-sema-tmpl: a structured binding, [dcl.struct.bind]/1 with DR 2289)
+    "BindingDecl" [:binding true nil]
     ("CXXRecordDecl" "EnumDecl") [:tag (boolean (:completeDefinition n)) (:tagUsed n)]
     ("TypedefDecl" "TypeAliasDecl") [:typedef true nil]
     "NamespaceDecl" [:ns true nil]
@@ -353,6 +355,10 @@
   (let [oc (:cls o) nm (:name n)]
     (cond
       (:poison o) nil
+      ;; (cpp-sema-tmpl: [basic.scope.scope]/4 with DR 2289, a structured binding is unique in its scope, a class of its name too:
+      ;; GCC's "'A' redeclared as different kind of entity", at the later; cpp1z/decomp52.C)
+      (and (= rk :block) (or (= :binding c) (= :binding oc)) (not= c oc) (#{:binding :tag} c) (#{:binding :tag} oc))
+      (str "'" nm "' redeclared as different kind of entity")
       ;; a variable defined twice; at block scope every declaration but an extern one defines
       (and (= :var oc c)) (cond (and (:def o) def (not (and (= rk :class)))) (str "redefinition of '" nm "'")
                                 ;; (cpp-indep2: [class.mem.general]/5, a static data member is not declared twice in its class's
@@ -579,7 +585,11 @@
               (doseq [st stmts] (in-block! r st)))
             (in-block! [^java.util.HashMap r st]
               (case (:kind st)
-                "DeclStmt" (doseq [d (:inner st)] (if (= "NativeDecline" (:kind d)) (poison! r d) (do (enter! r :block d "(local)::") (body! d "(local)::"))))
+                "DeclStmt" (doseq [d (:inner st)]
+                             (if (= "NativeDecline" (:kind d)) (poison! r d) (do (enter! r :block d "(local)::") (body! d "(local)::")))
+                             ;; (cpp-sema-tmpl: a decomposition's bindings, the conflict rule's)
+                             (when (= "DecompositionDecl" (:kind d))
+                               (doseq [b (:inner d) :when (and (map? b) (= "BindingDecl" (:kind b)))] (enter! r :block b "(local)::"))))
                 "CompoundStmt" (block! (java.util.HashMap.) (:inner st))
                 ("ForStmt" "IfStmt" "WhileStmt" "SwitchStmt" "CXXForRangeStmt" "CXXCatchStmt")
                 (let [c (java.util.HashMap.)]
