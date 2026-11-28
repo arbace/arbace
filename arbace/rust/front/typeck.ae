@@ -2562,7 +2562,16 @@
           (let [d (c/def-of (second rd)) t (erase (c/type-of (second rd)))]
             (unify ex t)
             (when-let [v (and (#{:int :uint} (first (shallow t))) (some-> (:expr (:node d)) c/const-int-value))]
-              (note! p :const-value v))))
+              (note! p :const-value v))
+            ;; queue 600b (C6, gimli): a newtype struct's constant of an integer literal (dw!'s `DW_UT_compile: DwUt =
+            ;; DwUt(0x01)`): const_to_pat's valtree, a leaf of the field's constant
+            (let [st (shallow t) x (:expr (:node d))]
+              (when (and (= :adt (first st)) (number? (second st)) (map? x) (= :call (:kind x)) (= 1 (count (:args x)))
+                         (= "Struct" (:kind (c/def-of (second st))))
+                         (= :path (:kind (:func x))) (str/starts-with? (str (nth (c/res-def (:path (:func x))) 2 nil)) "Ctor"))
+                (let [fs (adt-fields (second st) (nth st 2)) v (c/const-int-value (first (:args x)))]
+                  (when (and v (= 1 (count fs)) (#{:int :uint} (first (shallow (second (first fs))))))
+                    (note! p :const-fields [[0 v (second (first fs))]])))))))
         ;; queue 542 (C6): a path to another crate's integer constant (std's `libc::EINTR =>`): its interface fact's type and
         ;; value (the dependency's native pass evaluated it), the same constant pattern
         (when (and (= :ext (first rd)) (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))
@@ -2570,7 +2579,16 @@
             (let [t (erase (c/sty->ty (:ty f)))]
               (unify ex t)
               (when (and (#{:int :uint} (first (shallow t))) (integer? (:value f)))
-                (note! p :const-value (:value f))))))
+                (note! p :const-value (:value f)))
+              ;; queue 600b (C6, gimli): a newtype's constant (`constants::DW_UT_compile =>` in gimli's export, the constants
+              ;; its interface's): its field's value from the fact, const_to_pat's leaf
+              (when-let [[v] (:ctor-value f)]
+                (let [st (shallow t)]
+                  (when (and (= :adt (first st)) (integer? v))
+                    (when-let [[_ vk args] (std-struct-ty (second st))]
+                      (let [fs (adt-fields vk args)]
+                        (when (and (= 1 (count fs)) (#{:int :uint} (first (shallow (second (first fs))))))
+                          (note! p :const-fields [[0 v (second (first fs))]]))))))))))
         (when (and (= :local (first rd)) (not (and (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))))
           (let [[_ id k] rd d (c/def-of id)
                 ;; a constructor's resolution finds its variant (the same identifier) or struct
