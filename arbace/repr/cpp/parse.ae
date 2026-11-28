@@ -170,7 +170,18 @@
 (def ^:private ^:const SPECS 16)   ; queue 380: the explicit specializations defined, by their primary's scope (an IdentityHashMap) and arguments' text
 (def ^:private ^:const PATTRS 10)   ; the attributes the ptr-operators of the declarator being parsed carried     ; the template header the next declaration is under: its parameters' names (for the injected class name)
 
+
 (defn- stv [^P p k] (aget ^objects (.-st p) (int k)))
+
+(defn- dt-put!
+  "cpp-sema-body: a decltype's or noexcept's operand kept by its text; a second operand of the same text at another place kept
+  beside the first under \"dup:\" + its text, all of them, so the checker can take the one of the declaration it analyzes
+  (cpp0x/Wnarrowing20.C's f5 and f6, `decltype((S{id(v)}, 1))` twice)."
+  [p ^String k x]
+  (let [^HashMap m (stv p DECLTYPES) o (.get m k)]
+    (when (and (map? o) (not (identical? o x)))
+      (let [dk (str "dup:" k)] (.put m dk (conj (or (.get m dk) [o]) x))))
+    (.put m k x)))
 (defn- st! [^P p k v] (aset ^objects (.-st p) (int k) v))
 
 (defn- ix ^long [^P p] (aget ^longs (.-ix p) 0))
@@ -747,7 +758,7 @@
                    (when (and (= mode :parse) *full-headers* (not (skim? p)))
                      (seek! p (inc i))
                      (let [x (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x))))]
-                       (when (map? x) (.put ^HashMap (stv p DECLTYPES) (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
+                       (when (map? x) (dt-put! p (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
                    (seek! p (+ 2 (long close))) (recur (conj parts {:s (str "decltype(" (tok-text p (+ i 2) (dec (long close))) ")") :i i :decltype true}) nil))
                (do (seek! p b) nil)))
            :else (do (seek! p b) (when (or g (seq parts)) (perr p "a name")) nil)))))))
@@ -3795,8 +3806,8 @@
                         ;; G4: the operand parsed for the code generator's decltype, keyed by its text
                         (when (and *full-headers* (not (skim? p)))
                           (let [x (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x))))]
-                            (when (map? x) (let [^HashMap m (stv p DECLTYPES)] (.put m (str/replace (tok-text p (inc ob) (dec (long (or (some-> (angle-paren-close p ob) long) ob))))
-                                                                                                  #"\s+" "") x)))))
+                            (when (map? x) (dt-put! p (str/replace (tok-text p (inc ob) (dec (long (or (some-> (angle-paren-close p ob) long) ob))))
+                                                                 #"\s+" "") x))))
                         (skip-balanced! p)
                         (recur (assoc ds :type {:t :dt :s (tok-text p (inc ob) (- (ix p) 2))}) words))))))
             ;; (cpp-gnu, 2026-11-22: GNU's typeof after unsigned, signed, short or long, no type of GNU's: GCC's "'unsigned' specified
@@ -4324,7 +4335,7 @@
                   (let [^T t (tok-at p (inc (long ob)))]
                     (when (and (identical? :id (.-k t)) (nil? (lookup (scope p) (.-s t))))
                       (soft-diag! p (inc (long ob)) (str "'" (.-s t) "' was not declared in this scope")))))
-                (when (map? x) (.put ^HashMap (stv p DECLTYPES) (str "noexcept:" (str/replace txt #"\s+" "")) x))
+                (when (map? x) (dt-put! p (str "noexcept:" (str/replace txt #"\s+" "")) x))
                 (recur (str q " noexcept(" txt ")") (assoc m :noexcept true))))
             (recur (str q " noexcept") (assoc m :noexcept true))))
       (and (is? p "throw") (is-at? p 1 "("))
@@ -8473,7 +8484,7 @@
               (when (and close (not (and (t= (tok-at p (+ i 2)) "auto") (= (long close) (+ i 3)))))
                 (seek! p (inc i))
                 (let [x (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x))))]
-                  (when (map? x) (.put ^HashMap (stv p DECLTYPES) (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
+                  (when (map? x) (dt-put! p (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
               (recur (inc i)))
             (recur (inc i))))))
     (seek! p save)))

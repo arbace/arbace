@@ -827,12 +827,29 @@
   (boolean (and (= :fnset (:op x)) (seq (:fns x)) (empty? (:tmpls x))
                 (every? #(let [f (fnd %)] (and f (:cls f) (not (:static f)) (#{:method :conv} (:kind f)))) (:fns x)))))
 
+(defn- cx-dt-node
+  "The operand the native parser kept for the text key `k` (*decltypes*); cpp-sema-body, the checker: of several at different
+  places with that text (the parser's \"dup:\" list), the one inside the declaration being analyzed (*at*), when one is."
+  [k]
+  (or (when-let [ds (and *on-refusal* (get *decltypes* (str "dup:" k)))]
+        (let [at (some-> *at* deref :range) b (get-in at [:begin :offset]) e (get-in at [:end :offset])]
+          (when (and (integer? b) (integer? e))
+            (let [in (filter #(let [o (get-in % [:range :begin :offset])] (and (integer? o) (<= (long b) (long o) (long e)))) ds)]
+              (when (= 1 (count in)) (first in))))))
+      (get *decltypes* k)))
+
+(def ^:dynamic *cx-defcheck*
+  "cpp-sema-body (the checker): true while a template's definition is checked by a hypothetical instantiation
+  (arbace.cpp.template's cx-definition-checks!): its non-dependent constructs' errors the program's, at the definition
+  ([temp.res.general]/6), no substitution failure."
+  false)
+
 (defn- decltype-of
   "decltype(e) ([dcl.type.decltype]/1): the operand the native parser kept for the text `t`, analyzed in `scope`
   (unevaluated: its result is not kept); an unparenthesized id-expression or member access its entity's declared type,
   else T& for an lvalue, T&& for an xvalue, T for a prvalue."
   [scope ^String t]
-  (let [n (get *decltypes* (str/replace t #"\s+" ""))]
+  (let [n (cx-dt-node (str/replace t #"\s+" ""))]
     (when-not n
       (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "decltype(" t ") not kept by the parser")))
       (fail :decltype "decltype(" t ")"))
@@ -871,6 +888,13 @@
                               (not (header-node? n))
                               (let [chain (take-while some? (iterate :parent scope))]
                                 (and (some #(= :block (:kind %)) chain) (not-any? #(or (= :tparams (:kind %)) (:fn-type %)) chain))))
+                     (*on-refusal* e (or (:cx/node (ex-data e)) n)))
+                   ;; (cpp-sema-body, the checker: in a template's definition checked by its hypothetical instantiation, every
+                   ;; construct non-dependent, the operand's sure error the definition's, [temp.res.general]/6)
+                   (when (and (checking?) *cx-defcheck* *on-refusal* (not (:cx/reported (ex-data e)))
+                              ;; (a call of an object of a class with no operator() or an incomplete one, [over.call.object]/1)
+                              (or (sure-failure? e) (re-find #"^codegen: no match for call to an object of class" (str (ex-message e))))
+                              (not (header-node? n)))
                      (*on-refusal* e (or (:cx/node (ex-data e)) n)))
                    (if (:codegen/refused (ex-data e))
                      (do (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "decltype(" t ") dependent:" (.getMessage e))))
@@ -2153,6 +2177,7 @@
   needed, cx-nx-needed!."
   nil)
 
+(declare gcc-type-str)
 (defn- noexcept-of
   "Whether a function type's spelling says noexcept: `noexcept`, `noexcept(true)`, or noexcept(e) of a constant e
   true ([except.spec]/2; G4: the headers' noexcept(__and_<...>::value), evaluated in `scope`, not noexcept when it
@@ -2175,7 +2200,7 @@
                   (= e "false") false
                   ;; the operand the native parser kept (G5): analyzed with the parameters in scope, a constant
                   (get *decltypes* (str "noexcept:" (str/replace e #"\s+" "")))
-                  (let [x (get *decltypes* (str "noexcept:" (str/replace e #"\s+" "")))
+                  (let [x (cx-dt-node (str "noexcept:" (str/replace e #"\s+" "")))
                         nx! (fn [ex] (when (and *cx-nx-error* (nil? @*cx-nx-error*) (map? x) (:range x) (not (header-node? x)))
                                        (reset! *cx-nx-error* [ex x])))
                         a (when (checking?) (try (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} x)))
@@ -2227,6 +2252,16 @@
                     ;; (queue 584, the checker: the operand a contextually converted constant expression of type bool,
                     ;; [except.spec]/1 with [expr.const]/12 (P1401R5): an integer constant other than 0 and 1 narrows, GCC's
                     ;; "narrowing conversion of '2' from 'long unsigned int' to 'bool'"; cpp23/narrowing-bool1.C)
+                    ;; (cpp-sema-body, the checker: and no boolean conversion from a pointer, a pointer to member or a function
+                    ;; is among the conversions a converted constant expression admits, [expr.const]/10-12 (std::nullptr_t's
+                    ;; neither): a function's name, an address, a pointer -- GCC's "could not convert 'e' from 'void (*)()' to
+                    ;; 'bool'", cpp0x/pr86397-1.C's `noexcept(e)` of `void e();`, template/local-fn4.C's `noexcept (tg)`)
+                    (when-let [h (and a (checking?) (map? x) (:range x) (not (header-node? x)) *on-refusal*)]
+                      (let [t (some-> (:ty a) abi/non-ref abi/unq)]
+                        (when (or (= :fnset (:op a)) (and (map? t) (or (abi/ptr? t) (abi/fn? t) (= :mptr (:k t)) (= :nullptr (:n t)))))
+                          (h (ex-info (str "codegen: could not convert an expression of type '" (if (= :fnset (:op a)) "<function>" (gcc-type-str t))
+                                           "' to 'bool' in a converted constant expression (a noexcept-specifier)")
+                                      {:codegen/refused :conversion :cx/node x}) x))))
                     (when-let [h (and a v (= :int (:op v)) (not (#{0 1} (long (:v v)))) (abi/integral? (abi/unq (:ty a)))
                                       (not= :bool (:n (abi/unq (:ty a)))) (map? x) (not (header-node? x)) *on-refusal*)]
                       (h (ex-info (str "codegen: narrowing conversion of '" (:v v) "' to 'bool' in a noexcept-specifier") {:codegen/refused :narrowing :cx/node x}) x))
@@ -15180,7 +15215,15 @@
           at (get-in n [:argType :qualType])
           nt (when-not at (type-named-by ctx (first (kids n))))
           x (when-not (or at nt) (binding [*unevaluated* true] (analyze ctx (first (kids n)))))
-          t (cond at (resolve-type (:scope ctx) at)
+          t (cond at (try (resolve-type (:scope ctx) at)
+                          ;; (cpp-sema-body, the checker: [expr.sizeof]/1, [expr.alignof]/1 with [temp.inst]/2: a class
+                          ;; template's specialization that the templates surely leave without a definition, select-instance!'s
+                          ;; :cx/sure-incomplete, is an incomplete type wherever it is named: template/sizeof11.C's `sizeof
+                          ;; (B<int>)` of an only declared B)
+                          (catch arbace.lang.ExceptionInfo e
+                            (if-let [tn (when (and (checking?) (not (cx-subst?)) (not (header-node? n))) (:cx/sure-incomplete (ex-data e)))]
+                              (fail :incomplete "invalid application of " (:name n) " to incomplete type '" tn "'")
+                              (throw e))))
                   nt nt
                   :else (:ty x))
           t (abi/non-ref t)
@@ -18299,7 +18342,9 @@ protected:
                                                     h (fn [& xs] (reset! errd true) (apply h xs))]
                                                 ;; (cpp-read: the body under analysis, for a constant evaluation's call of it before its
                                                 ;; definition is complete, [expr.const]/5.3)
-                                                (binding [*on-refusal* h *ce-analyzing* (conj *ce-analyzing* id)]
+                                                (binding [*on-refusal* h *ce-analyzing* (conj *ce-analyzing* id)
+                                                          ;; (cpp-sema-body: a template's definition's hypothetical instantiation)
+                                                          *cx-defcheck* (boolean (and (checking?) (:cx-defcheck f)))]
                                                   (try (cx-literal-signature! id)
                                                        (analyze-fn! id)
                                                        (cx-potential-constant! id)
