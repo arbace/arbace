@@ -3557,6 +3557,18 @@
              (adv! p)
              (let [ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) r))))))
 
+(defn- qualified-guide-here?
+  "cpp-sema-tmpl: a deduction guide written with a qualified template-name, `N::A(T) -> N::A<T>;`: the index of the name
+  when N::A is a class template and ( ... ) -> follows, else nil."
+  [^P p]
+  (when (and (id? p) (is-at? p 1 "::") (identical? :id (tk (nxt p 2))) (is-at? p 3 "("))
+    (let [q (lookup (scope p) (ts (cur p)))
+          e (when (and (map? q) (:scope q)) (sc/find-in (:scope q) (ts (nxt p 2)) false))]
+      (when (and (map? e) (:tmpl e) (:class e))
+        (let [save (ix p)]
+          (adv! p) (adv! p) (adv! p)
+          (let [ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) (when r (+ save 2))))))))
+
 (defn- pack-indexed
   "A type `t` followed by C++26's pack index ...[I]: the PackIndexingType clang prints T...[I]; else `t`."
   [^P p t]
@@ -5785,6 +5797,18 @@
       :else
       (loop [out (if pre [pre] [])]
         (let [ctor (and (nil? base0) (ctor-name-here? p (if (= ctx :member) :member :top)))
+              ;; (cpp-sema-tmpl: [temp.deduct.guide]/3, a deduction-guide is declared in its class template's scope, by its
+              ;; unqualified name: `N::A(T) -> N::A<T>;` at the global scope, GCC's "deduction guide 'N::A(T)-> N::A<T>' should have
+              ;; been declared inside 'N'", at the declaration; cpp1z/class-deduction9.C)
+              _ (when-let [gi (and (nil? base0) (not (skim? p)) (main-tok? p (ix p)) (qualified-guide-here? p))]
+                  (soft-diag! p (ix p) (str "deduction guide for '" (ts (tok-at p gi)) "' should have been declared inside '" (ts (cur p)) "'")))
+              ;; (the specifiers having taken the qualified name as a type, `N::A` then `(T) ->`)
+              _ (when (and (#{:top :tmpl} ctx) (map? base0) (= :n (:t base0)) (is? p "(") (not (skim? p)) (:b ds) (main-tok? p (long (:b ds)))
+                           (let [tq (:qn base0) e (:ent base0)]
+                             (and (= 2 (count (:parts tq))) (not (:g tq)) (not-any? :args (:parts tq)) (map? e) (:tmpl e) (:class e)
+                                  (let [save (ix p) ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) r))))
+                  (let [tq (:qn base0)]
+                    (soft-diag! p (long (:b ds)) (str "deduction guide for '" (:s (second (:parts tq))) "' should have been declared inside '" (:s (first (:parts tq))) "'"))))
               guide (and (nil? base0) (guide-here? p))
               aps (ArrayList.)
               d (binding [*auto-params* aps *param-depth* 0 *ncc-noexcept* (boolean (and (= ctx :member) (:friend ds)))] (parse-declarator p (if (= ctx :member) :either :named)))
