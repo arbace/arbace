@@ -6305,3 +6305,16 @@ records every extern crate of a std-like crate as a module child (std's index ma
 opaque return type of another crate first (addr2line's `Context::find_frames` returns `LookupResult<impl LookupContinuation<..>>`:
 `frames.next()`'s fields are inference holes, `a field of [:infer ..]`, in gimli's `resolve`, `mapping_for_lib`, elf's `parse`,
 dl_iterate_phdr's `callback`), then ElaborateDrops' open drop of an error type (`load_dwarf_package`, `handle_split_dwarf`).
+
+### Slice 7: the symbolizer through the backtrace crates' interfaces (queue 600)
+
+Typeck reads another module's or crate's opaque type by its item bounds (core-check's native pass writes `:opaques`), a backtrace
+crate's opaque types and a generic definer's hidden type are in its interface (revealed with their arguments by build-run), a type
+alias or a function sharing its path with a value or a module gets its facts, a const argument written as a type path, CoerceMany's
+second LUB attempt, a trait object's principal's methods, format macros' implicit captures in closures and a constant's closures
+(collect, typeck, build): every body of std's symbolizer exports but addr2line's `Context::find_frames`, whose opaque
+`find_frames::{opaque#0}` has no hidden type until addr2line's own export (the backtrace crates' slices, addr2line first). std's
+rounds 8 (build 2,027 -> 2,129 instances, 73 wanted keys left; core's wanted bodies exported beside, 51), the compare 2,206 L2
+callees 1,837 equal, 325 items 261 equal; std **2,041 of 6,268 equal**; the own tree **2,951**; **abort.rs 6,401 -> 6,106 rustc's
+of 8,935** (2,829 own); eval/std.rs 7,010 -> 6,715. Left in std's export: `io::Error::new` (alloc's incoherent impl not in std's
+export interface), `fs_imp::FileAttr` and `AsRawFd` in std::fs, elf's `build_id` and `output_filename` (an unevaluated constant).

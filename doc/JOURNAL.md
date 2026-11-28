@@ -25657,3 +25657,12 @@ about 25 min), object's, gimli's and addr2line's deps interfaces. Every symboliz
 up to 10 (build 1,839 -> 2,027 instances), stopped in round 3. Left: addr2line's `find_frames` hidden type (addr2line's own
 export, the backtrace crates' slice), `io::Error::new` (alloc's incoherent impl not in std's export interface), `fs_imp::FileAttr`
 and `AsRawFd` in std::fs.
+
+## 2026-11-28 — Rust C6: L2 over the closure, slice 7, the symbolizer through the backtrace crates' interfaces (queue 600, VM)
+
+Slice 7 finished on the WIP commits of 2026-11-27 (code unchanged since): std's rounds again from the full export, 8 rounds
+(build 2,129 instances, 73 wanted left, core 51 bodies more), then once the slice's checks: the compare and its crossed control
+(std: L2 callees 1,837 of 2,206 equal, items 261 of 325), `lib-unit own` (2,656 -> 2,951 own defines, every one equal to rustc's
+up to names; both controls differ), own-std over the 73 cases (abort.rs 6,401 -> 6,106 rustc's of 8,935, 2,829 own; eval/std.rs
+7,010 -> 6,715; no case all own), the wanted keys recorded (`inline-keys std|core|alloc --record`: 271, 896, 250). Next, by
+DECISION 600-1 (a): the backtrace crates' slices, addr2line first (`find_frames`' hidden type needs addr2line's own export).
