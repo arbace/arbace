@@ -25711,3 +25711,14 @@ export (OTHERS core alloc gimli); checks once: the compares' crossed controls (g
 read back equal, both controls differ), own-std over the 74 cases (abort.rs 4,385 rustc's of 8,935 on this tree, gimli 117, std
 3,356; the main line's last 4,448 with gimli 162 and std 3,626; no case all own). The wanted keys recorded (`inline-keys gimli|core|
 alloc|std --record`). Left: gimli's 16 drop glue shims (the coordinator gives drop shims to the main agent), 36 differences.
+
+## 2026-11-28 — Rust C6: L2 over the closure, slice 11 in progress, drop glue's shims (queue 600, VM)
+
+WIP, stopped for the VM's suspension (the coordinator). L2 never reached drop glue (unit-callees skips shims and drop
+terminators). Three commits, one per shared file: passes.ae's drop-shim (build_drop_shim: elaborate-drops in a shim mode,
+DropShimElaborator's styles and paths, then make_shim's passes; DropCtxt's drop_loop for a slice), mono.ae's unit-drop-glues and
+drop-shim-instance, build_run.ae's L2 following them (no o0-instance-normalize for a shim: it made UnreachableEnumBranching's
+switch). Probes on std's build (logs/glue-probe1-2, glue-cmp1-2): drop glue 0 -> 194 built, 133 -> 175 equal before the slice
+loop; with it 206 built in round 1 of the rounds (stopped in round 2). Left: a Box<[T]>'s interior drop through a raw pointer
+(ours skips drop_glue::<[T]>, 6), a closure whose upvars the run lacks, then the rounds and the slice's checks. Also
+core-attrs gets core/num/wrapping.rs (600b's note, 62c45c376).
