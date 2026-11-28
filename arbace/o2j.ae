@@ -97,8 +97,10 @@
               :when (= 'defclass (hd form))
               :let [cls (name (second form))]
               m (rest form)
-              ;; the C runtime's caml_* primitives, and the Str library's re_* (otherlibs/str/strstubs.c's names, ExtStrRe)
-              :when (and (= 'method (hd m)) (or (str/starts-with? (name (second m)) "caml_") (str/starts-with? (name (second m)) "re_")))
+              ;; the C runtime's caml_* primitives, and the Str library's re_* (otherlibs/str/strstubs.c's names, ExtStrRe); (oc-design,
+              ;; the user's decision of 2026-11-28) ppx_expect's runtime stubs, ppx_expect_runtime_* (ExtUnixFd: the runtime's descriptors)
+              :when (and (= 'method (hd m)) (or (str/starts-with? (name (second m)) "caml_") (str/starts-with? (name (second m)) "re_")
+                                                (str/starts-with? (name (second m)) "ppx_expect_runtime_")))
               :let [params (first (filter vector? (drop 2 m)))]]
           [(name (second m)) [(symbol (str "ocaml.rt." cls)) (count params)]])))
 
@@ -890,7 +892,14 @@
                                                          (slow x b c))))))
       alenv (plain [a] (fn [[x]] (list 'if (list 'instance? 'ocaml.rt.Block x) (boxl (list 'long (list 'alength (blk x)))) (slow x))))
       slen (boxl (list 'long (list 'alength (bytes a))))
-      sget (boxl (list 'bit-and (list 'long (list 'aget (bytes a) (idx b))) 255))
+      ;; (oc-design) past the array's length Rt's sgetPad, OCaml's padding (re's Compile.Stream.feed reads there with unsafe_get)
+      sget (or (plain [a b] (fn [[a b]]
+                 (let [k (fresh "k$")]
+                   (list 'let [(with-meta k {:tag 'long}) (unbox b)]
+                         (list 'if (list '< k (list 'alength (bytes a)))
+                               (boxl (list 'bit-and (list 'long (list 'aget (bytes a) (list 'unchecked-int k))) 255))
+                               (list 'ocaml.rt.Rt/sgetPad a b))))))
+               (list 'ocaml.rt.Rt/sgetPad a b))
       sgetChecked (plain [a b] (fn [[a b]]
                     (let [k (fresh "k$")]
                       (list 'let [(with-meta k {:tag 'long}) (unbox b)]
