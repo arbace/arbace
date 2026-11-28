@@ -286,6 +286,8 @@
 ;; template, never in a local class): the depth of the parameter-declaration-clauses being read (a function type's own parameter
 ;; of a parameter is depth 2) and the declaration's depth-1 `auto` tokens, judged once its declarator is read
 (def ^:dynamic *param-depth* 0)
+;; (cpp-sema-tmpl: a type-id's or a non-type template parameter's declarator, whose function types' parameters take no placeholder)
+(def ^:dynamic *no-auto-params* false)
 (def ^:dynamic *auto-params* nil)
 ;; (cpp-def3: true while a lambda-declarator's parameter-declaration-clause is parsed)
 (def ^:dynamic *lambda-params* false)
@@ -4469,12 +4471,16 @@
               (soft-diag! p (long (:b ds)) (str "types may not be defined " (or *tdef-ctx* "in a type-id")))))]
     (if (= ctx :conv)
       (reduce (fn [t op] (assoc op :of t)) base (ptr-ops p))
-      (let [d (parse-declarator p :abstract) t (build-type base d)]
+      (let [d (binding [*no-auto-params* true] (parse-declarator p :abstract)) t (build-type base d)]
         ;; (cpp-sema-tmpl: [dcl.type.auto.deduct]/5 (C++23 [dcl.type.auto.deduct]/4), decltype(auto) is the declared type alone in
         ;; a trailing return type too, a lambda's among them: `->decltype(auto)*`, GCC's "... as type rather than plain
         ;; 'decltype(auto)'"; cpp1y/auto-fn57.C)
         (when (and (= ctx :trailing) (= :dta (:t base)) (seq (:ptrs d)) (:b ds) (not (skim? p)) (main-tok? p (long (:b ds))))
           (soft-diag! p (long (:b ds)) "'decltype(auto)' must be the declared type alone, not with a declarator operator"))
+        ;; (and no cv-qualifier with it: `-> const decltype(auto)`, GCC's "'decltype(auto)' cannot be cv-qualified";
+        ;; cpp1y/decltype-auto5.C)
+        (when (and (= ctx :trailing) (= :dta (:t base)) (or (:c ds) (:v ds)) (:b ds) (not (skim? p)) (main-tok? p (long (:b ds))))
+          (soft-diag! p (long (:b ds)) "'decltype(auto)' cannot be cv-qualified"))
         (if (and (= ctx :cast) *vector-specs*) (vectorized t (concat (:attrs ds) (:attrs d))) t)))))
 
 (defn parse-type-specs
@@ -4533,6 +4539,10 @@
                 ;; permitted in this context"; one of the outermost clause kept for its declaration, *auto-params*)
                 _ (when (and (= :auto (:t base)) (:auto-i ds) (not (skim? p)) (main-tok? p (long (:auto-i ds))))
                     (cond (>= (long *param-depth*) 2) (soft-diag! p (long (:auto-i ds)) "'auto' parameter not permitted in this context")
+                          ;; (cpp-sema-tmpl: [dcl.spec.auto.general]/2-3, a placeholder parameter declares an abbreviated function
+                          ;; template's, a function declaration's alone: in a type-id or a non-type template parameter's type,
+                          ;; `template<void(*)(auto)>`, GCC's "'auto' parameter not permitted in this context"; cpp1y/pr60311.C)
+                          (and *no-auto-params* (not *lambda-params*)) (soft-diag! p (long (:auto-i ds)) "'auto' parameter not permitted in this context")
                           ;; (cpp-def3: a generic lambda's placeholder parameter is C++14's (N3649, [expr.prim.lambda]/5): before it
                           ;; GCC's error "use of 'auto' in lambda parameter declaration only available with '-std=c++14'",
                           ;; cpp1y/lambda-generic-variadic2.C)
@@ -7211,7 +7221,7 @@
                     ;; P0127R2): before it GCC's "'auto' parameter not permitted in this context", at the type; cpp1z/nontype-auto11.C)
                     _ (when (and (#{:auto :dta} (:t base)) (< (.-year p) 2017) (not (skim? p)) (main-tok? p (long (:b ds))))
                         (soft-diag! p (long (:b ds)) "'auto' parameter not permitted in this context"))
-                    d (parse-declarator p :either)
+                    d (binding [*no-auto-params* true] (parse-declarator p :either))
                     ;; (cpp-indep2: [dcl.array]/1, no array of void: a non-type template parameter `template<void[]>`, GCC's
                     ;; "declaration of template parameter as array of void", at the type; template/void1.C)
                     _ (when (and (= :b (:t base)) (= ["void"] (:w base)) (not (skim? p)) (main-tok? p (long (:b ds)))
