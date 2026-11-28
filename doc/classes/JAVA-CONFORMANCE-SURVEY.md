@@ -5674,3 +5674,53 @@ classes, 0 analysis failures, the variants of TemplatesImpl (1 replaced, 1 cut),
 only stub in TemplatesImpl, JdkXmlConfig, ClassPathResources and URL the addReads above (built since); `bin/javac-vendor names` (7,192 and 10,841 classes, 0 Go names
 twice); `bin/j2g-unit`'s new test (the other 7 failures the same on next); jrt's Go printed by `bin/jrt test`'s print step, `go vet`
 and `go test` of arbace/jrt with the runtime overlay (every test but the 11 that read the JVM's test data, not made here).
+
+## As built: queue 613, the interpreter's call path (2026-11-28; branch `java-interp-613`, from mac/next `18d589273`)
+
+The user's 612-2 (b) (2026-11-27), started 2026-11-28: the three exhaustive rows of `:speed-hang` at the interp level
+(t04620 StrictMath/ExhaustingTests, t04656 StringBuffer/ECoreIndexOf, t04494 Character/Supplementary), whose profiles
+(queue 612) gave Go's allocation and collector 25-35% (a frame and two slot arrays per interpreted call) and the calls into
+the world 20-30% (the arguments boxed into an Object[], converted and copied again by jrt's convertArgs, the result
+reboxed). Two changes in arbace/lang/Compiler.ae's CF, with jrt's natives:
+
+- **Pooled call frames** (`CF$Thr.acquire`, `release`, `unwind`). Each thread keeps a stack of frames (`Frame.below`,
+  `above`, `level`); an interpreted call (`Meth.frame`) takes the frame above the innermost in use, its slot arrays grown
+  to the method's counts and its long slots zeroed, and gives it back when the call returns (`Meth.run`, `runJ`, `runD`,
+  `runV`) or when an argument jumps before it runs (`Rt/args`, `argsC`), its reference slots cleared (a returned call
+  keeps no object alive, as a frame made per call kept none). The frames an exception leaves taken are given back where
+  it is caught: `Try`'s catch and finally and a bytecode method's handler (`BytecodeCode.interp`) unwind to the mark they
+  took on entry (a mark, not their own frame: a try in a switch expression among a call's arguments runs while the
+  callee's frame is already taken), the entries from outside (`Meth.invoke`, `Klass.runClinit`) to theirs on exit. Entry
+  frames are made as before and never pooled. Recursion takes one frame a level; another thread has its own pool (Thr is
+  per thread); a reentrant call from the world arrives through `Meth.invoke`, whose mark bounds what it gives back.
+- **Typed world calls** (`Rt/callWorld`, `Host.call0`-`call3`, `rawJ`, `rawD`, `rawL`). `CallR` and `CallV.reflect`
+  (when it has the method and it is not Object.clone, now decided once in the constructor) evaluate up to three
+  arguments by kind into locals and hand them to the host typed; the Go host's natives `Evaluator.invokeTyped0`-`3`
+  (jrt's natives.ae) convert each to its parameter's Go value as `convertArg` converts a box (widening, the reference's
+  instance check, IllegalArgumentException as before) and call the method's invoker; the result stays as the invoker
+  returns it, read by `rawJ`/`rawD`/`rawBox` (which read a box too, for the boxed paths left: more than three
+  arguments, a receiver's or proxy's method, superCall). `CallR` has its own `evalJ` and `evalD`. jrt's `isDirectInvoke`
+  knows the new natives' frames (`Compiler_Evaluator_InvokeTyped*`), so stack traces and reflection's caller are as
+  through `invokeDirect`. The default Host (TestHost) boxes as before.
+
+Measured on the host (64 processors, the interp level under `JAVA_CHECK_INTERP_CPUS=8`, `--timeout 500`,
+`JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`; next's executable 3760e8b9529a before, this branch's 3a627244f46e after; one run each,
+the three at once):
+
+| row | before: CPU s (wall s) | after: CPU s (wall s) | |
+|---|---|---|---|
+| t04494 Character/Supplementary | 609 (525) | 321 (323) | passes, 1.9 times less |
+| t04620 StrictMath/ExhaustingTests | 969 (809) | 534 (538) | passes, 1.8 times less |
+| t04656 StringBuffer/ECoreIndexOf | 2,123 (1,892) | 1,218 (1,212) | passes, 1.7 times less; still over 600 s |
+
+The profiles (150 s each, `ARBACE_CPUPROFILE`): the collector's mark workers from 10-14% of the samples to 3-5%, `mallocgc`
+from 11-15% to 2-6%, the process from 1.15-1.22 processors to 1.0; `Frame`'s construction (17% of t04620) gone (`Thr.acquire` 2.3%), `BoxedC` and
+`convertArgs` (19-52% of the world calls' rows) gone. What is left: the tree walk (ArithJ, Local, Let, If, Cmp), and in the
+world calls the invoker's `[]any` and its primitives' interface conversions (a char argument's `convT16`, 12.6% of t04494; an
+int's `convT32`), the member table's dispatch switch, and `CallV.lookup`'s `klassOf` per call on a world receiver. Not done
+here: invokers typed by signature (a j2g change to every member table), a table of the 65,536 char and short interface
+values for the arguments.
+
+Checked on the build: Java's essential interp subset (`bin/java-check --essential`) 428 of 428, as recorded, its three
+controls failing as they must; goi's essential check (`bin/goi check --essential`) 828 of 828, no regression, its controls failing as they must; Clojure's suite on the test build (`CLOJURE_TESTS_GO=... bin/clojure-tests`) 81 namespaces, 804 tests, 20,744 assertions, 0 failures, 0 errors, no regressions, its control failing as it must. No record or
+class changed: a Java train records the rows (their `:speed-hang` entries) from a whole interp run on its executable.
