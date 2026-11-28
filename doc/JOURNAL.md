@@ -25680,3 +25680,9 @@ reads the backtrace crates' exports. std's rounds 8 (2,129 -> 2,815 built); own 
 5,392 rustc's of 8,935; no case all own. Checks once: compare's control, own's read-back and both controls, own-std. Alternative
 considered: inlining a nested definer's hidden type into the caller's entry (its closures are another body's: more builds per
 export); naming it by path and revealing at the run is what build-run already did for the crate's other opaque types.
+
+## 2026-11-28 — Rust C6: L2 over the closure, slice 9, rustc_demangle, miniz_oxide, adler2, object (queue 600, VM)
+
+The four crates' units at abort.rs's defines in them, rounds only, no code change (gimli went to queue 600b, the coordinator; its
+rounds had already run in this cache, its targets file not committed here). Checks once: each compare's control, own's read-back
+and both controls, own-std. Own tree 3,665 -> 4,609; abort.rs 5,392 -> 4,448 rustc's of 8,935; no case all own.

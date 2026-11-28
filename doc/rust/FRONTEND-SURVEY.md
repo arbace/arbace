@@ -6332,3 +6332,12 @@ export 15 bodies and 2 refused -> 34 and none; std's and the backtrace crates' b
 (bin/rust-front). std's rounds 8 (build 2,129 -> 2,815, L2 callees 2,438 of 2,920 equal, still growing slowly); std **2,642 of
 6,268 equal**; the own tree **3,665**; **abort.rs 6,106 -> 5,392 rustc's of 8,935** (3,543 own; addr2line's 233 -> 120);
 eval/std.rs 6,715 -> 6,001.
+
+### Slice 9: rustc_demangle, miniz_oxide, adler2, object (queue 600)
+
+Each crate's unit at abort.rs's defines in it (test/rust/front/lib-unit-CRATE-targets.txt, from 596's census), the same rounds,
+no front-end change: rustc_demangle 7 rounds, L2 407 of 493 callees equal, items 37 of 45; miniz_oxide 6 rounds, L2 194 of 258,
+items 8 of 8; adler2 L2 38 of 44, items 2 of 2; object L2 20 of 22, items 2 of 2; each crossed control differs. The own tree
+**4,609** (gimli's rounds, queue 600b's slice, also ran in this cache: L2 311 of 355); **abort.rs 5,392 -> 4,448 rustc's of
+8,935** (4,487 own: rustc_demangle 556 -> 175, gimli 473 -> 162; miniz_oxide, adler2 and object under 86 each); eval/std.rs
+6,001 -> 5,057. What is left is std's 3,626 (its rounds, the drop-glue shims) and the differences' classes.
