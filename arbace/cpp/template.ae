@@ -5619,6 +5619,24 @@
                                      (some #(and (map? %) (:kind %) (not (str/ends-with? (str (:kind %)) "Attr"))) (:inner pn))))
                        (:inner pattern)))
         (sema/*on-refusal* (ex-info (str "codegen: redeclaration of '" (:name n) "' may not have default arguments") {:codegen/refused :redecl}) n))
+      ;; (cpp-sema-body, the checker: [temp.param]/12, a template-parameter given default arguments by two declarations of one
+      ;; function template, the earlier reachable: GCC's "redefinition of default argument for 'class T'", at the later;
+      ;; template/defarg23.C, defarg23a.C's member template defined outside its class)
+      (when (and old (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (not (sema/header-node? (:pattern (tmpl old)))))
+        (let [olds (:params (tmpl old)) news (tparams n)]
+          (when (= (count olds) (count news))
+            (when-let [i (first (filter #(and (:default (nth olds %)) (:default (nth news %))) (range (count news))))]
+              (sema/*on-refusal* (ex-info (str "codegen: redefinition of default argument for '" (if (= :type (:kind (nth news i))) "class " "")
+                                               (or (:name (nth news i)) "") "'")
+                                          {:codegen/refused :redecl})
+                                 n)))))
+      ;; (and a declaration that is no definition gives its default arguments to the template too, [temp.param]/12's
+      ;; merged defaults: defarg23.C's `template<class T=int> void f();` after `template<class T> void f();`, `f()` then viable)
+      (when (and old (sema/checking?) (not body?))
+        (let [news (tparams n)]
+          (upd-tmpl! old update :params (fn [ps] (if (= (count ps) (count news))
+                                                   (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))
+                                                   ps)))))
       (if old
         ;; the definition replaces the declaration; the declarations' default arguments are kept ([dcl.fct.default]/4)
         ;; (cpp-rt-own2: `static` the declaration's, which the definition outside the class does not repeat ([class.static]/1),
