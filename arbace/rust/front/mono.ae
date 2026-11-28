@@ -3223,6 +3223,49 @@
                   :when sym]
               [d (erase-regions args) sym])))))))
 
+(defn- drop-place-ty
+  "queue 600 (C6): a drop terminator's place's type in body B: its local's, through its projections (a field's or a downcast
+  field's type its form's, a deref's the pointee, an index's the element); nil when unknown"
+  [b p]
+  (reduce (fn [t e]
+            (when t
+              (case (when (seq? e) (name (first e)))
+                "deref" (pointee t)
+                "field" (:tc (meta (nth e 2)))
+                "downcast" t
+                ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
+                nil)))
+          (:tc (meta (:ty (nth (:locals b) (second p) nil))))
+          (drop 2 p)))
+
+(defn unit-drop-glues
+  "queue 600 (C6 L2 grown to the whole closure): within build-program's bindings, the drop glue BODIES reach: drop_glue::<T> of each
+  drop terminator's type that needs drop and of each call resolving to the DropGlue shim (drop_in_place's `drop_glue(&mut *p)`),
+  [[\"core::ptr::drop_glue\" [T] symbol]] each once"
+  [n bodies]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def) (fn []
+      (vec (distinct
+            (for [b bodies blk (:blocks b) :let [term (:term blk)]
+                  t (concat (when (and (seq? term) (= 'drop (first term)) (seq? (second term)))
+                              [(try (drop-place-ty b (second term)) (catch Throwable _ nil))])
+                            (when-let [ft (call-fndef term)]
+                              (let [r (try (resolve-instance (second ft) (erase-regions (nth ft 2))) (catch Throwable _ nil))]
+                                (when (= "drop-glue" (nth r 2 nil)) [(first (second r))]))))
+                  :when t
+                  :let [t (erase-regions t)]
+                  :when (try (build/needs-drop? t) (catch Throwable _ false))
+                  :let [sym (try (instance-symbol {:def (c/lang "drop_glue") :args [t] :shim :drop-glue}) (catch Throwable _ nil))]
+                  :when sym]
+              ["core::ptr::drop_glue" [t] sym])))))))
+
+(defn drop-shim-instance
+  "queue 600 (C6): within build-program's bindings, drop_glue::<T>'s shim body (passes/drop-shim), as core-instance gives an
+  instance: {:body BODY}"
+  [n t]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def) (fn [] {:body (passes/drop-shim (erase-regions t))}))))
+
 (defn const-fsyms
   "C6: within build-program's bindings, the symbols of every function constant BODIES name, calls' and operands' (a function
   reified as a pointer: `custom_owner_from_box`'s drop function), {text symbol-or-error}, as core-facts' :fsyms gives the calls'"
