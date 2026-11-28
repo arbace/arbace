@@ -139,12 +139,14 @@ END {
   # (none: no output). The run is bin/oi's ocamldoc (OCaml 5.5.0's ocamldoc/ on compiler-libs' units, its plugins by oi's Dynlink): the
   # row's environment @ocamldoc=1 and @plugins=FILE,...; bin/oi's oi_one gives the row TEST.result as its
   # output, ocamldoc's own output against TEST.ocamldoc.reference its note; no libraries of the header's (the program's units are
-  # ocamldoc's own list, bin/oi's ocamldoc_build). At oi's level alone: at the light AOT level (bin/oi's o2j_dump and translate loop have
-  # the mode) t01 did not finish in 600 s of CPU with 7 GB resident (queue 480; DECISION 480-1), so the AOT levels keep the class
+  # ocamldoc's own list, bin/oi's ocamldoc_build). At oi's level first: at the light AOT level (bin/oi's o2j_dump and translate loop have
+  # the mode) t01 did not finish in 600 s of CPU with 7 GB resident (queue 480; DECISION 480-1), so the AOT levels kept the class (see below)
   odmode = 0; odplugins = ""
   # (burst 2026-11-23, 528-8 (a)) at the compiled level too: ocamldoc translated by o2j and j2g as the row's program, its plugins in the
-  # program's Dynlink registry (bin/oi's o2j_dump and c2_programs); the light level keeps the class (DECISION 480-1)
-  if (aot == 0 || aot == 2) {
+  # program's Dynlink registry (bin/oi's o2j_dump and c2_programs); the light level kept the class (DECISION 480-1) until oc-design
+  # (the user's decision of 2026-11-28: the light level has Dynlink's plugins, queue 373): every level, the light one under the rows'
+  # caps (test/ocaml/aot-cpu-caps.tsv)
+  {
     odmode = 1
     for (j = 1; j <= m; j++) {
       s = trim(st[j]); if (s == "") continue

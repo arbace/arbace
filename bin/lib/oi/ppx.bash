@@ -18,7 +18,7 @@
 #   bin/oi ppx jst-config  (queue 547) jst-config's config.h for oi's C target (discover.ml ported), .tmp/oi/ppx/jst-config
 #   bin/oi ppx lifter  (queue 548) ppx_custom_printf's format_lifter.ml as its gen.ml writes it (ported), .tmp/oi/ppx/lifter; ppx pp
 #                      makes it first
-#   bin/oi ppx expect [--record] [re|sexplib0...]  (queue 547, S3) re's lib_test/expect run on oi, judged by its own [%expect] blocks,
+#   bin/oi ppx expect [--aot] [--record] [re|sexplib0...]  (queue 547, S3; --aot: the light AOT level, oc-design) re's lib_test/expect run on oi, judged by its own [%expect] blocks,
 #                      with its negative control; (queue 548) sexplib0's test library likewise, rewritten by its pps (ppx_jane's
 #                      rewriters); --record (DECISION 547-1 (b), the user's) writes test/ocaml/check-ppx-oi.edn from a passing whole
 #                      run: a row for each library run, only when every one passes and its control differs, else records nothing
@@ -222,6 +222,76 @@ ppx_expect_one() {
   return 0
 }
 
+# (oc-design, the user's decision of 2026-11-28: the two opam expect tests at the AOT level, since oi runs ppx) cmd_ppx_expect_aot
+# [NAME...]: each library's test program at the light AOT level (OC87 (a)): the texts its ppx driver wrote on oi (bin/oi ppx pp, the
+# build's preprocessing, as dune runs a ppx before ocamlopt), the program typed as ppx_expect_one types it (suite_dump), translated by
+# o2j with its libraries (o2j progs) and run on stage 0 as the light level runs a program alone (o2j_run_cpu under its row's cap,
+# test/ocaml/aot-cpu-caps.tsv's opam/LABEL), in a copy of the package's tree (@cwd), its C stubs served by `oi capi` (OI_CAPI_SERVER), then
+# judged by its own [%expect] blocks (ppx_expect_judge); the negative control: the run's corrected text of the test file the eval control
+# alters, judged against that file with its first [%expect] altered, must differ. --record writes test/ocaml/check-ppx-aot.edn
+# (OI_PPX_AOT_RECORD_OUT to write it elsewhere) from a passing whole run, as ppx_expect_record; reap's OCaml AOT cell reads it over the
+# suite AOT record's rows of the same programs (test/reap/cells.edn's :override)
+cmd_ppx_expect_aot() {
+  local name st=0
+  cmd_aot_lib > "$O2J/aot-lib.log"; mkdir -p "$O2J/tmp"
+  PPX_EXPECT_PASSED=""
+  for name in ${*:-re sexplib0}; do ppx_expect_aot_one "$name" || st=1; done
+  if [ "${RECORD:-0}" = 1 ]; then
+    if [ $st = 0 ]; then OI_PPX_RECORD_OUT=${OI_PPX_AOT_RECORD_OUT:-$root/test/ocaml/check-ppx-aot.edn} PPX_RECORD_LEVEL=aot ppx_expect_record $PPX_EXPECT_PASSED
+    else echo "oi: ppx expect --aot: not a passing whole run: nothing recorded"; fi
+  fi
+  return $st
+}
+
+ppx_expect_aot_one() {
+  local prog pkg f drv label cookies tree row id flags incs args env base units
+  read -r prog pkg f drv label cookies <<< "$(ppx_expect_spec "$1")"
+  [ -s "$OI_PPX_PP/$pkg/$f" ] || die "ppx expect --aot: no rewritten tests (bin/oi ppx pp $drv)"
+  tree=$PPX/work/$pkg-aot
+  rm -rf "$tree"; mkdir -p "$tree"; cp -a "$OPAM/$pkg/." "$tree/"
+  row=$(ppx_row "$prog" | sed "s|$PPX/work/$pkg|$tree|g"); [ -n "$row" ] || die "ppx: no program $prog in $PPX_ROWS"
+  IFS=$'\037' read -r id flags incs args env base units <<< "$(tr '\t' '\037' <<< "$row")"
+  suite_dump "$id" "$flags" "$incs" "$base" "$units"
+  local d=$S/run/$id A=$PPX/aot/$pkg
+  [ -f "$d/error" ] && { echo "oi: ppx expect --aot: $label fail: dump: $(cat "$d/error")"; return 1; }
+  local tl; tl=$(inc_units "$incs" $(cat "$d/units.list") | tr '\n' ' ')
+  local miss; miss=$(lib_missing $tl); [ -z "$miss" ] || { echo "oi: ppx expect --aot: $label fail: typer: $miss"; return 1; }
+  local cs="" kv nodes
+  for kv in $env; do case $kv in @cstubs=*) cs=${kv#@cstubs=} ;; esac; done
+  if [ -n "$cs" ]; then
+    nodes=$(cstubs_nodes "$base" "$cs" 2> "$d/cnodes.err") || { echo "oi: ppx expect --aot: $label fail: cstubs: $(tail -1 "$d/cnodes.err")"; return 1; }
+    env="$env OI_CSTUBS=$nodes OI_CAPI_SERVER=$EXE"
+  fi
+  rm -rf "$A"; mkdir -p "$A"
+  printf '%s\t%s\n' "$A/out" "$(printf '%s\t' $tl $(cat "$d/units.list") | sed 's/\t$//')" > "$A/translate.list"
+  o2j progs "$O2J_LIB" "$A/translate.list" > "$A/translate.log" 2>&1 || { tail -5 "$A/translate.log"; die "ppx expect --aot: translate"; }
+  local r; r=$(grep -m1 -F "refused	$A/out	" "$A/translate.log" | cut -f3 || true)
+  [ -z "$r" ] || { echo "oi: ppx expect --aot: $label fail: refused: $r"; return 1; }
+  local rd=$d st=0 t0 t1 last; for kv in $env; do case $kv in @cwd=*) rd=${kv#@cwd=} ;; esac; done
+  last=$(tail -1 "$d/units.list")
+  local cap; cap=$(o2j_cap "opam/$label")
+  t0=$(date +%s.%N)
+  ( local TIMEOUT=$cap; cd "$rd" && O2J_ARGV0=$last run_redirected "$env" "$A/o2j.out" o2j_run_cpu $(o2j_cpu) $(cat "$A/out/files.txt") -- $args ) || st=$?
+  t1=$(date +%s.%N)
+  case $st in 137|152) st=timeout ;; esac
+  local res; res=$(printf '%s\t%s\t%s' "opam/$label" "$st" "$(echo "$t1 - $t0" | bc)"); echo "$res"
+  local v; v=$(ppx_expect_judge "$tree" "$res"); echo "opam/$label (aot): $v"
+  [ "${v%% *}" = pass ] || { echo "oi: ppx expect --aot: $label $v ($A/o2j.out: $(head -c 300 "$A/o2j.out" | tr '\n\t' '  '))"; return 1; }
+  # the control: the run's corrected text of FILE against FILE with its first [%expect] altered
+  local ctree=$PPX/work/$pkg-aot-control cv
+  rm -rf "$ctree"; mkdir -p "$(dirname "$ctree/$f")"
+  cp "$tree/$f.corrected" "$ctree/$f.corrected"
+  awk '!done && /\[%expect \{\|/ { sub(/\[%expect \{\|/, "[%expect {| CONTROL"); done = 1 } { print }' "$tree/$f" > "$ctree/$f"
+  cmp -s "$tree/$f" "$ctree/$f" && die "ppx expect --aot: the control's alteration changed nothing"
+  cv=$(ppx_expect_judge "$ctree" "$res")
+  if [ "${cv%% *}" = pass ]; then echo "control ($(basename "$f")'s first [%expect] altered): passes: the judgment passes what differs"; v="fail: the control passed"
+  else echo "control ($(basename "$f")'s first [%expect] altered, against the run's corrected text): $cv, as a control must"; fi
+  echo "oi: ppx expect --aot: $label $v"
+  [ "${v%% *}" = pass ] || return 1
+  PPX_EXPECT_PASSED="$PPX_EXPECT_PASSED $label"
+  return 0
+}
+
 # ppx_expect_record LABEL... (DECISION 547-1 (b), the user's, 2026-11-25; queue 548: a row for each library run): test/ocaml/check-ppx-oi.edn,
 # the rows of a passing whole run of cmd_ppx_expect alone ([PROGRAM RESULT REASON] as test/ocaml/check-suite-oi-native.edn's, PROGRAM
 # opam/LABEL); reap's OCaml eval cell reads it over the suite record's row of the same program (test/reap/cells.edn's :override)
@@ -229,6 +299,18 @@ ppx_expect_record() {
   # (queue 548, 547f-1 (a): the weekly step ocaml-ppx-expect) OI_PPX_RECORD_OUT=FILE writes the record there instead, compared with
   # the committed one by the step, the checkout left as it was
   local out=${OI_PPX_RECORD_OUT:-$root/test/ocaml/check-ppx-oi.edn} l
+  if [ "${PPX_RECORD_LEVEL:-}" = aot ]; then
+    { echo ";; The light AOT level's results of the ppx programs judged by their own tests (bin/oi ppx expect --aot --record; oc-design, the"
+      echo ";; user's decision of 2026-11-28; doc/ocaml/OCAML-SURVEY.md, \"As built: oc-design\"): [PROGRAM RESULT REASON] as"
+      echo ";; test/ocaml/check-suite-aot-native.edn; written only from a passing whole run (each library's test program, its texts rewritten"
+      echo ";; by its ppx driver on oi, translated by o2j and run on stage 0, passes by its own [%expect] blocks and each negative control"
+      echo ";; differs): re's lib_test/expect, sexplib0's test library. reap's OCaml AOT cell reads it over the suite AOT record's row of the"
+      echo ";; same program. Read with the Clojure reader."
+      echo "["
+      for l in $(tr ' ' '\n' <<< "$*" | sed '/^$/d' | LC_ALL=C sort); do echo " [\"opam/$l\" \"pass\" \"\"]"; done
+      echo "]"; } > "$out.new"
+    mv "$out.new" "$out"; echo "oi: ppx expect --aot: recorded $out"; return 0
+  fi
   { echo ";; oi's results of the ppx programs judged by their own tests (bin/oi ppx expect --record; doc/ocaml/OCAML-SURVEY.md, \"As built:"
     echo ";; ppx_expect on oi\" and \"As built: ppx_jane on oi\"; DECISION 547-1 (b), the user's, 2026-11-25): [PROGRAM RESULT REASON] as"
     echo ";; test/ocaml/check-suite-oi-native.edn; written only from a passing whole run (each library's tests, preprocessed by its ppx"
@@ -337,7 +419,7 @@ cmd_ppx_check() {
 }
 
 cmd_ppx() {
-  local verb=${1:-}; [ -n "$verb" ] || die "usage: bin/oi ppx gen|check|run ID|pp [DRIVER...]|jst-config|lifter|expect [--record] [re|sexplib0...]"
+  local verb=${1:-}; [ -n "$verb" ] || die "usage: bin/oi ppx gen|check|run ID|pp [DRIVER...]|jst-config|lifter|expect [--aot] [--record] [re|sexplib0...]"
   shift
   case $verb in
     gen) cmd_ppx_gen "$@" ;;
@@ -345,7 +427,7 @@ cmd_ppx() {
     jst-config) ppx_env; cmd_ppx_jst_config ;;
     lifter) ppx_env; cmd_ppx_lifter; echo "oi: ppx lifter: $PPX/lifter/format_lifter.ml" ;;
     expect) local o=() n=() x; for x in "$@"; do case $x in --*) o+=("$x") ;; *) n+=("$x") ;; esac; done
-            ppx_env "${o[@]}"; cmd_ppx_expect "${n[@]}" ;;
+            ppx_env "${o[@]}"; if [ "${AOT:-0}" = 1 ]; then cmd_ppx_expect_aot "${n[@]}"; else cmd_ppx_expect "${n[@]}"; fi ;;
     run) local id=${1:-}; [ -n "$id" ] || die "usage: bin/oi ppx run ID"; shift; ppx_env "$@"; ppx_run "$id" ;;
     check) cmd_ppx_check "$@" ;;
     *) die "unknown ppx verb $verb" ;;

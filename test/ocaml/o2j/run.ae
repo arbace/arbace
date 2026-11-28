@@ -104,14 +104,48 @@
 
 (defn- set-loader! [] ((eval '(fn [f] (ocaml.rt.Main/setLoader f))) (plugin-loader)))
 
+;; (oc-design, the user's decision of 2026-11-28) the light level's signals of the OS: test/ocaml/o2j/host.ae's Go forms on goi, in this
+;; process, as the runtime's HostSys light host (HostSys/setLight; ExtSignal's sigaction, sigwait and kill of another process); loaded at
+;; its first use (goi's load, about a second of CPU), or before the program starts when a run hook waits for its start (host-ready!)
+(def ^:private host-file (str (.getParent (File. ^String *file*)) "/host.ae"))
+(def ^:private host-loaded (atom false))
+
+(defn- host! []
+  (locking host-loaded
+    (when-not @host-loaded
+      (binding [*ns* *ns*] (load-file host-file))
+      (reset! host-loaded true))))
+
+(defn- light-host []
+  (reify java.util.function.Function
+    (apply [_ x]
+      (let [^objects x x op (aget x 0) a (aget x 1) b (aget x 2)]
+        (host!)
+        (long (case op
+                "sigaction" ((resolve 'go.ocaml.o2jhost/Sigaction) a b)
+                "sigwait" ((resolve 'go.ocaml.o2jhost/Sigwait))
+                "kill" ((resolve 'go.ocaml.o2jhost/Kill) a b)))))))
+
+(defn- set-host! [] ((eval '(fn [f] (ocaml.rt.HostSys/setLight f))) (light-host)))
+
+;; O2J_READY_FILE (bin/oi's o2j_alone, a run hook's program): the program's load is not its time. The host loaded and the units
+;; defined, the file is written before the program's main starts; the hook's sleep waits for it (bin/oi's hook_sleep: a run hook's
+;; `sleep N` counts from the program's start, as the load allowance counts the CPU of the load apart, o2j_cpu)
+(defn- host-ready! []
+  (when-let [f (System/getenv "O2J_READY_FILE")]
+    (host!)
+    (spit f "ready\n")))
+
 (defn- single [argv]
   (let [[files [_ & args]] (split-with #(not= "--" %) argv)]
     (when-not
       (try (require 'ocaml.rt)
            (set-loader!)
+           (set-host!)
            (doseq [f files] (load-file f))
            (drop-analysed!)
            (eval (list 'ocaml.rt.Main/setUnits (list 'into-array 'String (vec (unit-names files)))))
+           (host-ready!)
            true
            (catch Throwable e
              (.println System/err (str "o2j: load-failed: " (one-line (cause e))))
@@ -123,6 +157,7 @@
 (defn- batch [list-file results timeout libdir]
   (require 'ocaml.rt)
   (set-loader!)
+  (set-host!)
   (let [loaded (atom #{})
         out0 System/out err0 System/err
         ms (* 1000 (Long/parseLong timeout))

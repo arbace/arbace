@@ -77,4 +77,36 @@
     (try (HostSys/call fn fs) (finally (Gil/lock))))
 
   ;; a result field as a number
-  (method ^:public ^:static num ^long [^ArrayList r ^int i] (Long/parseLong (Rt/utf8 (.get r i)))))
+  (method ^:public ^:static num ^long [^ArrayList r ^int i] (Long/parseLong (Rt/utf8 (.get r i))))
+
+  ;; (oc-design, the user's decision of 2026-11-28) the light level's signals of the OS: the runner (test/ocaml/o2j/run.ae) gives the
+  ;; runtime a host of its own for the signals alone, a Function of [op a b] (op "sigaction" n act, "sigwait", "kill" pid n; its
+  ;; result a Long: sigwait's signal, kill's errno, 0 when none), the Go of os/signal and syscall in the runner's own process
+  ;; (goi's, test/ocaml/o2j/host.ae); the main's host first where one serves hostPath (the compiled level), the sockets its alone
+  (field ^:static ^java.util.function.Function light nil)
+  (method ^:public ^:static setLight ^void [^java.util.function.Function f] (set! light f))
+
+  ;; whether the signals of the OS are served (the main's host, or the light level's runner)
+  (method ^:public ^:static sigAvail ^boolean [] (or (HostSys/avail) (some? light)))
+
+  (method ^:static lightCall ^long [^String op ^long a ^long b]
+    (Rt/l (.apply light (new Object/1 [op (Long/valueOf a) (Long/valueOf b)]))))
+
+  ;; Sys.signal's action for signal n (0 default, 1 ignore, 2 a handler) made the OS's
+  (method ^:public ^:static sigaction ^void [^long n ^long act]
+    (if (HostSys/avail)
+      (HostSys/call "sigaction" (new Object/1 ["sigaction" (Long/valueOf n) (Long/valueOf act)]))
+      (HostSys/lightCall "sigaction" n act)))
+
+  ;; the next signal of the OS the program handles (blocks; without the Gil), -1 when none can come
+  (method ^:public ^:static sigwait ^long []
+    (if (HostSys/avail)
+      (HostSys/num (HostSys/call "sigwait" (new Object/1 ["sigwait"])) 0)
+      (HostSys/lightCall "sigwait" 0 0)))
+
+  ;; kill(2) of another process; an errno raised as Unix_error
+  (method ^:public ^:static kill ^void [^long p ^long n]
+    (if (HostSys/avail)
+      (HostSys/call "kill" (new Object/1 ["kill" (Long/valueOf p) (Long/valueOf n)]))
+      (let [e (HostSys/lightCall "kill" p n)]
+        (when (not (== e 0)) (throw (ExtUnix/error (unchecked-int e) "kill" "")))))))

@@ -26,17 +26,20 @@
   (field ^:static ^long alarmAt 0)
   ;; the OS's signals' thread (HostSys's sigwait) started
   (field ^:public ^:static ^boolean watching false)
+  ;; (oc-design) the monitor of the threads that sleep (sleepUntil), notified by post
+  (field ^:static ^:final ^Object sleepLk (Object.))
 
   ;; Sys.signal's action for signal n (0 default, 1 ignore, 2 a handler) made the OS's, at the compiled level; the watching thread
   ;; started at the first handler
   (method ^:public ^:static hostAction ^void [^long n ^long act]
-    (when (and (HostSys/avail) (> n 0) (< n 65))
-      (HostSys/call "sigaction" (new Object/1 ["sigaction" (Long/valueOf n) (Long/valueOf act)]))
+    ;; (oc-design, the user's decision of 2026-11-28) the light level's runner serves the signals too (HostSys/setLight)
+    (when (and (HostSys/sigAvail) (> n 0) (< n 65))
+      (HostSys/sigaction n act)
       (when (and (== act 2) (not watching))
         (set! watching true)
         (let [t (Thread. (lambda Runnable []
                            (loop []
-                             (let [k (try (HostSys/num (HostSys/call "sigwait" (new Object/1 ["sigwait"])) 0)
+                             (let [k (try (HostSys/sigwait)
                                           (catch Throwable e (long -1)))]
                                (when (> k 0)
                                  (Gil/lock)
@@ -66,12 +69,26 @@
           (recur (unchecked-inc n))))
       (Rt/list (.toArray out))))
 
-  ;; a signal recorded as pending (the Gil held)
+  ;; a signal recorded as pending (the Gil held); the threads that sleep woken (sleepUntil)
   (method ^:public ^:static post ^void [^long n]
     (when (and (> n 0) (< n 64) (not (== (aget ExtSys/sigAct (unchecked-int n)) 1)))
       (set! pending (bit-or pending (ExtSignal/bit n)))
       (Rt/force)
-      (Gil/broadcast)))
+      (Gil/broadcast)
+      (locking sleepLk (.notifyAll sleepLk))))
+
+  ;; (oc-design, MPR#7903 as otherlibs/unix's sleep.c has it) a sleep until System/nanoTime reaches end, without the Gil, cut short when
+  ;; a signal the sleeping thread's mask lets through is pending (not in a handler: insig): true then (the caller runs the handlers, then
+  ;; sleeps on), false at end
+  (method ^:public ^:static sleepUntil ^boolean [^long end ^long mask]
+    (locking sleepLk
+      (loop []
+        (let [left (unchecked-subtract end (System/nanoTime))]
+          (cond (<= left 0) false
+                (and (not insig) (not (== (bit-and pending (bit-not mask)) 0))) true
+                :else (do (try (.wait sleepLk (Math/max (long 1) (Math/floorDiv (unchecked-add left 999999) (long 1000000))))
+                               (catch InterruptedException e nil))
+                          (recur)))))))
 
   ;; a wait of a pipe interrupted: the pending signals the thread may take are handled, true when there were some (EINTR)
   (method ^:public ^:static interrupted ^boolean []
@@ -107,8 +124,8 @@
       (when (or (< n 0) (>= n 65)) (throw (ExtUnix/error 22 "kill" "")))
       (when (not (or (== p 0) (== p (.pid (ProcessHandle/current)))))
         ;; another process: the OS's kill(2) through the host, EPERM where none serves (the light level)
-        (when (not (HostSys/avail)) (throw (ExtUnix/error 1 "kill" "")))
-        (HostSys/call "kill" (new Object/1 ["kill" (Long/valueOf p) (Long/valueOf n)]))
+        (when (not (HostSys/sigAvail)) (throw (ExtUnix/error 1 "kill" "")))
+        (HostSys/kill p n)
         (ExtSignal/process)
         (return Rt/UNIT))
       (when (== n 9) (System/exit 137))

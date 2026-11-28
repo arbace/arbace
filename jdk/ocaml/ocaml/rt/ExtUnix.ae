@@ -111,14 +111,19 @@
                                (Long/valueOf (unchecked-divide sod 3600)) (Long/valueOf d) (Long/valueOf (unchecked-subtract m 1))
                                (Long/valueOf (unchecked-subtract y 1900)) (Long/valueOf (Math/floorMod (unchecked-add days 4) 7))
                                (Long/valueOf yday) Rt/FALSE]))))
-  ;; sleep, a float of seconds, outside the runtime's lock
+  ;; sleep, a float of seconds, outside the runtime's lock; (oc-design) a signal the thread may take, pending during the sleep, has its
+  ;; handler run at once and the sleep goes on for what is left (sleep.c's loop over nanosleep's EINTR, MPR#7903: lib-threads/delayintr)
   (method ^:public ^:static caml_unix_sleep [d]
     (let [s (Rt/d d)]
       (when (> s 0.0)
-        (Gil/unlock)
-        (try (Thread/sleep (unchecked-long (* s 1000.0)))
-             (catch InterruptedException e nil)
-             (finally (Gil/lock))))
+        (let [end (unchecked-add (System/nanoTime) (unchecked-long (* s 1.0E9)))
+              mask (.-sigmask (Effects/st))]
+          (loop []
+            (Gil/unlock)
+            (let [woke (try (ExtSignal/sleepUntil end mask) (finally (Gil/lock)))]
+              (when woke
+                (ExtSignal/process)
+                (recur))))))
       Rt/UNIT))
 
   ;; ---- the working directory (ExtSys/cwd) and stat

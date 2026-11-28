@@ -1491,6 +1491,24 @@ o2j_run_cpu() {
 # wall cap four times it
 o2j_cpu() { local c=$((TIMEOUT + ${O2J_LOAD_ALLOWANCE:-20})); echo "$c $((c * 4))"; }
 
+# hook_sleep DIR (oc-design, the user's decision of 2026-11-28): DIR/sleep, the light level's sleep for a run hook (lib-threads' signal.run
+# and delayintr.run: `${program} > ${output} & pid=$!; sleep 2; ./sigint $pid`): it waits for the program's start (O2J_READY_FILE,
+# written by test/ocaml/o2j/run.ae before the program's main, its units defined: about 10 to 20 s of stage 0's interpreter, which a
+# program of ocamlopt's does not take), at most 600 s, then sleeps as asked with the system's sleep
+hook_sleep() {
+  mkdir -p "$1"
+  cat > "$1/sleep.new" <<'EOS'
+#!/bin/sh
+# bin/oi's hook_sleep: a run hook's sleep at the light level counts from the program's start (O2J_READY_FILE)
+if [ -n "${O2J_READY_FILE:-}" ]; then
+  n=0
+  while [ ! -e "$O2J_READY_FILE" ] && [ $n -lt 6000 ]; do /bin/sleep 0.1; n=$((n + 1)); done
+fi
+exec /bin/sleep "$@"
+EOS
+  chmod +x "$1/sleep.new"; mv "$1/sleep.new" "$1/sleep"
+}
+
 # o2j_alone ID OUT FILES ARGV0 ARGS...: one program alone in a process under o2j_cpu's limits; "timeout" for the status a limit kills with
 o2j_alone() {
   local id=$1 out=$2 files=$3 argv0=$4 st=0 t0 t1; shift 4
@@ -1504,10 +1522,14 @@ o2j_alone() {
   case " ${OI_REDIR:-} " in
     *" @hook=run "*)
       # the run hook (OC203 (a)): its program o2j's run of the program, under the limits o2j_run_cpu sets (the hook under the CPU cap)
+      # (oc-design, the user's decision of 2026-11-28) the program's load is not its time: run.ae writes D/o2j.ready once its units
+      # are defined and its light host is up, and the hook's `sleep N` (hook_sleep's, first on its PATH) counts from then
       local d; d=$(dirname "$out")
+      rm -f "$d/o2j.ready"
       prog_script "$d/program" env ARBACE_PATH="$root/jdk/ocaml" TMPDIR="$O2J/tmp" GOMEMLIMIT="${O2J_GOMEMLIMIT:-2500MiB}" GOGC="${O2J_GOGC:-off}" GOMAXPROCS=1 \
-        O2J_ARGV0="$argv0" "$(arbace_exe)" "$root/test/ocaml/o2j/run.ae" $(cat "$files") -- "$@"
-      hook_run "$id" "$d" "$out" "$OI_REDIR" limited_cpu $(o2j_cpu) || st=$? ;;
+        O2J_ARGV0="$argv0" O2J_READY_FILE="$d/o2j.ready" "$(arbace_exe)" "$root/test/ocaml/o2j/run.ae" $(cat "$files") -- "$@"
+      hook_sleep "$O2J/hookbin"
+      hook_run "$id" "$d" "$out" "$OI_REDIR PATH=$O2J/hookbin:$PATH O2J_READY_FILE=$d/o2j.ready" limited_cpu $(o2j_cpu) || st=$? ;;
     *" @runscript="*)
       # header.awk's complete-exe mode (queue 528): the test's script runs ./NAME, o2j's run of the program
       local d rs; d=$(dirname "$out"); rs=$(runscript_of "$OI_REDIR")
