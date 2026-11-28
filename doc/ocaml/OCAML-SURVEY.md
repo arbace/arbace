@@ -5446,3 +5446,15 @@ worktree untouched; train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt
   the changed runtime, the four passing rows that exercise signals, sleep and the threads' masks (lib-channels/close_during_flush,
   lib-runtime-events/test_user_event_signal, lib-systhreads/eintr, lib-systhreads/threadsigmask): all pass, their rows unchanged. The
   compiled level's two signal rows were not rerun (its runtime's path is the main's host, which `sigAvail` asks first).
+- **tool-ocamldoc's t01-t05 at the light level** (`:ocamltest-tools`' ocamldoc rows; DECISION 480-1 kept the class at the AOT levels
+  when t01 did not finish in 600 s of CPU with 7 GB resident, queue 480; the compiled level runs them since 528-8 (a)). header.awk's
+  ocamldoc mode now holds at every level (bin/oi's o2j_dump had the mode: ocamldoc's program as oi_one's, its plugins' Lambda as the
+  .cmxs the light level's Dynlink loads, queue 373), and each row runs alone under a cap of its own. Nothing else changed: the time is
+  the load of ocamldoc's 198 units (83 MB of Java forms; unit 178 of 198 at 19 min of CPU), the run itself short. Measured each alone
+  (`bin/oi check --aot --only-list`, O2J_JOBS 1, under the heavy lock, HEAVY_MEM_GIB 16: about 11 GB resident, 11.1 GB the peak;
+  a first attempt beside the other runs was stopped at 7 GB, as the rule for t01 asked): t01 1,338.5 s and 1,619.4 s of CPU in two
+  runs, t02 1,479.0, t03 1,377.2, t04 1,414.3, t05 1,518.6 (the main host at load 10 to 60); each passes by its own reference (the
+  run's TEST.result against TEST.reference), recorded by `--record --only-list` (all five in one run, with t01's first cap and the
+  others' temporary 3,000 s; their caps then set to 1.5 times the CPU, t01 the larger run's: 2,430, 2,220, 2,070, 2,130 and 2,280 s);
+  out of `:ocamltest-tools` in test/ocaml/divergences-aot.edn. The gate's oi-aot step declares 4 GiB with O2J_JOBS 4: a rotation that
+  takes an ocamldoc row needs about 11 GB for it (the gate admits a step by its recorded peak after a first run).
