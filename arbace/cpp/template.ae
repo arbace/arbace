@@ -4768,6 +4768,17 @@
         (let [ps (bind-scope (:scope t) params bound nil)
               vid (binding [sema/*cutoff* Long/MAX_VALUE] (#'sema/declare-var! ps pattern :global))]
           (.remove ^java.util.HashMap (:names ps) (:name pattern))
+          ;; (cpp-sema-tmpl, the checker: [dcl.type.auto.deduct]/2 with [temp.inst]/7, a variable template's constrained
+          ;; placeholder deduced for the specialization from its initializer, its constraint checked: GCC's "placeholder
+          ;; constraints not satisfied", at the template's declaration (cx-var-template-placeholder!'s rule for the
+          ;; specialization); cpp2a/concepts-var-templ2.C's v2a<int> of `same_as<T*> auto v2a = 1;`)
+          (when-let [h (when (and (sema/checking?) (not (sema/header-node? pattern)) (not (dependent? args))) sema/*on-refusal*)]
+            (let [tv (:ty (sema/var* vid)) init (first (kids pattern))]
+              (when (and (map? tv) (= :auto (:k tv)) (:tc tv) init (not= "InitListExpr" (:kind init)))
+                (try (let [x (sema/rv (binding [sema/*cutoff* Long/MAX_VALUE] (sema/analyze {:scope ps} init)))]
+                       (when-not (dependent? [(:ty x)]) (sema/deduce-auto tv x ps "initializer" pattern)))
+                     (catch arbace.lang.ExceptionInfo e
+                       (when (= :placeholder (:codegen/refused (ex-data e))) (h e pattern)))))))
           (upd-var! vid assoc :tinst {:tid (:id t) :args args :name (:name t)} :linkonce true :defined false :pending-def true
                     :internal (boolean (:internal ps)) :internal-l false)
           (upd-tmpl! (:id t) assoc-in [:insts args] vid)
@@ -5667,6 +5678,21 @@
                 (upd-var! vid assoc :explicit-inst-req true)
                 (when-not (:defined (sema/var* vid)) (upd-var! vid assoc :pending-def true))))))
         (cx-explicit-var-type! scope n)
+        ;; (cpp-sema-tmpl, the checker: [temp.explicit]/? , an explicit instantiation of a variable template's specialization,
+        ;; `template int v2a<int>;`, instantiates it: its placeholder deduced and checked, var-template-inst's; cpp2a/concepts-var-templ2.C)
+        (when (and (sema/checking?) (not (:_extern n)) (not (:_fname n)) (not (sema/header-node? n)))
+          (let [ts (vec (ct/tokens (str (:_text n))))
+                i (some (fn [i] (when (and (= "<" (nth (get ts (inc i)) 1 nil)) (re-matches #"[A-Za-z_]\w*" (str (nth (get ts i) 1 nil)))
+                                           (not= "::" (nth (get ts (dec i)) 1 nil)))
+                                  i))
+                        (range 1 (dec (count ts))))
+                nm (when i (nth (get ts i) 1 nil))
+                tid (when nm (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (:id %)) (try (sema/lookup scope nm) (catch Exception _ nil))))]
+            (when tid
+              (try (let [t (tmpl tid)
+                         args (complete-args t (resolve-args scope t (first (ct/template-args ts (+ 2 i))) true))]
+                     (when (and args (not (dependent? args))) (var-template-inst t args)))
+                   (catch arbace.lang.ExceptionInfo _ nil)))))
         (when-let [[_ t] (and (not (:_extern n)) (re-matches #"(?s)\s*(?:class|struct|union)\s+(.*?)\s*" (str (:_text n))))]
           (when-let [ty (try (sema/resolve-type scope t)
                              (catch arbace.lang.ExceptionInfo e
