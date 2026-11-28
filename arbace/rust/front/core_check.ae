@@ -1425,6 +1425,9 @@
                               :args (collect/identity-args (collect/generics-of (loop [x id] (let [d (collect/def-of x)] (if (= "Closure" (:kind d)) (recur (:parent d)) x))))))])))))
 
 (declare ext-ty)
+(def ^:dynamic *export-def*
+  "queue 600 (C6): within export-entry, the exported body's definition's id (another function's opaque type is named by its path)"
+  nil)
 (def ^:dynamic *export-opaques*
   "rust-l1 (C6): an atom {OPAQUE-PATH HIDDEN-TYPE} of the crate's own opaque types an exported body names (a return-position
   `impl Trait` of a non-generic function: std's panic_output's `Option<impl io::Write>`), each with its hidden type as its
@@ -1460,7 +1463,34 @@
         (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "opaque-hidden:" (pr-str out) (pr-str bt))))
         (when bt
           (let [h (match-opaque out bt id)]
-            (when (and h (not-any? #(and (vector? %) (#{:infer :opaque :err} (first %))) (tree-seq coll? seq [h]))) h)))))))
+            ;; (queue 600, C6: another opaque type inside it is kept, ext-ty carries it with its own hidden type: addr2line's
+            ;; find_function_or_location's MappedLookup over dwarf_and_unit's `impl LookupContinuation`; not this one)
+            (when (and h (not-any? #(and (vector? %) (or (#{:infer :err} (first %)) (and (= :opaque (first %)) (= id (nth % 2 nil)))))
+                                   (tree-seq coll? seq [h])))
+              h)))))))
+
+(def ^:dynamic *foreign-roots*
+  "queue 600 (C6): within export-entry, an atom {ROOT-ID ROOT-CLOSURES} of the other typeck roots built for their closures"
+  nil)
+
+(defn- foreign-closure
+  "queue 600 (C6): a closure of another typeck root of the module by its type's text (`{closure@FILE:L:C: ..}`), as
+  root-closures-of gives it, its root built once (optimized MIR reveals another function's opaque type: addr2line's
+  ResUnits::find's Map over find_range's FilterMap and its closures); nil when none"
+  [text]
+  (when-let [[_ l] (and *foreign-roots* (re-find #":(\d+):\d+: \d+:\d+\}$" (str text)))]
+    (let [l (Long/parseLong l)]
+      (some (fn [d]
+              (when (and (= "Closure" (:kind d)) (vector? (:span (:node d))) (= l (long (first (:span (:node d))))))
+                (let [root (loop [x d] (if (= "Closure" (:kind x)) (recur (collect/def-of (:parent x))) x))
+                      rc (or (get @*foreign-roots* (:id root))
+                             (let [b (try (build/build-body root {:overflow-checks false :edition (crate-edition) :root-cache (atom {})})
+                                          (catch Throwable _ nil))
+                                   rc (or (when b (root-closures-of b)) {})]
+                               (swap! *foreign-roots* assoc (:id root) rc)
+                               rc))]
+                  (get rc text))))
+            (collect/defs)))))
 
 (defn- ext-closure
   "queue 464 (462-3 (a) 1): a closure type of the crate's own as data, `[:closure DEF-PATH [:fnsig INPUTS OUTPUT] ARGS [:upvars
@@ -1469,8 +1499,10 @@
   the crate's paths; a closure not among the root's (another body's) is not carried"
   [t]
   (let [[_ text sig args] t
-        ci (get *export-closures* text)]
-    (when-not (and ci (map? sig)) (throw (ex-info "a closure or opaque type" {:carry false})))
+        ci (or (get *export-closures* text) (foreign-closure text))]
+    (when-not (and ci (map? sig))
+      (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "ext-closure refused:" (pr-str t) (pr-str (keys *export-closures*)))))
+      (throw (ex-info "a closure or opaque type" {:carry false})))
     [:closure (def-path-string (:id ci))
      [:fnsig (mapv ext-ty (:inputs sig)) (ext-ty (:output sig))]
      (mapv ext-ty (or args (:args ci)))
@@ -1496,7 +1528,11 @@
              (swap! *export-opaques* assoc p (try (some-> (opaque-hidden t) ext-ty)
                                                   (catch Throwable e (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "export-opaque:" p (.getMessage e)))) nil)))
              (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "export-opaque:" p (pr-str t) "->" (pr-str (get @*export-opaques* p))))))
-           (get @*export-opaques* p)))
+           (or (get @*export-opaques* p)
+               ;; (queue 600, C6: another function's opaque type without a hidden type here, its closures another body's, named
+               ;; by its path: its definer's own entry carries its hidden type (export-entry's own output), the run reveals it
+               ;; from there: addr2line's find_function_or_location's over dwarf_and_unit's)
+               (and *export-def* (not= *export-def* (:parent (collect/def-of (nth t 2))))))))
     [:ext-opaque (opaque-path (nth t 2)) (mapv ext-ty (nth t 3 []))]
     (and (keyword? (first t)) (#{:closure :opaque :coroutine} (first t)))
     (do (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "ext-ty refused:" (pr-str t) (some? *export-opaques*))))
@@ -1697,7 +1733,8 @@
         pbs (into {} (for [[kk pb] (get st last-pass) :when (and (str/starts-with? kk pre) (not (:error pb)))] [(:promoted pb) pb]))]
     (if (or (nil? r) (:error r))
       {:key k :refused (str "the passes: " (or (:error r) (str "no body after " last-pass)))}
-      (try (binding [*export-closures* (root-closures-of b) *export-opaques* (atom {})]
+      (try (binding [*export-closures* (root-closures-of b) *export-opaques* (atom {}) *export-def* (:id (:def b))
+                     *foreign-roots* (atom {})]
             (let [;; C6-4: each Assert's span (build's :assert-span, which the passes keep the terminator but not its metadata
                   ;; of: build-run's aspans), by its condition, expected value and message, put back on the passes' terminator as
                   ;; a call's span, which externalize makes its caller location (:call-loc), the panic's Location
