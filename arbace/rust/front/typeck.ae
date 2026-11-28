@@ -2726,18 +2726,26 @@
             (doseq [[p t] (map vector (:params n) (:inputs sig))] (check-pat (:pat p) t env :none))
             ;; a return-position `impl Trait` defined here: inside its defining body a hidden type variable, its bounds
             ;; obligations on it (replace_opaque_types_with_inference_vars)
-            (let [out (:output sig)
-                  out (if (= :opaque (first out))
-                        (let [h (fresh :ty)]
-                          (when *obligations*
-                            (doseq [cl (second out)]
-                              ;; (each bound's self type, the opaque type, the hidden type's variable)
-                              (case (first cl)
-                                :trait (swap! *obligations* conj (assoc-in cl [1 1 0] h))
-                                :proj (swap! *obligations* conj (assoc-in cl [2 0] h))
-                                nil)))
-                          h)
-                        out)]
+            ;; (queue 600, C6: an opaque type inside the output too, each its own variable: addr2line's find_frames'
+            ;; `LookupResult<impl LookupContinuation<..>>`, whose if's arms then meet in the hidden type, not the opaque type)
+            (let [hs (atom {})
+                  hide (fn hide [t]
+                         (cond (and (vector? t) (= :opaque (first t)))
+                               (or (get @hs (nth t 2 nil))
+                                   (let [h (fresh :ty)]
+                                     (swap! hs assoc (nth t 2 nil) h)
+                                     (when *obligations*
+                                       (doseq [cl (second t)]
+                                         ;; (each bound's self type, the opaque type, the hidden type's variable)
+                                         (case (first cl)
+                                           :trait (swap! *obligations* conj (assoc-in cl [1 1 0] h))
+                                           :proj (swap! *obligations* conj (assoc-in cl [2 0] h))
+                                           nil)))
+                                     h))
+                               (and (vector? t) (keyword? (first t)) (#{:adt :tuple :ref :ptr :array :slice} (first t))) (mapv hide t)
+                               (and (vector? t) (not (keyword? (first t)))) (mapv hide t)
+                               :else t))
+                  out (hide (:output sig))]
             (binding [*env* [@env] *ret* out *ret-pushed* (atom 0) *anon-order* (body-const-order (:body n) @*anon-consts*)]
               (let [t (check-block (:body n) out)
                     be {:kind :block :span (:span (:body n)) :hir-id [(first (:hir-id n)) :body]}]
