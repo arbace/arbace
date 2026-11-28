@@ -5461,7 +5461,22 @@
                    (when (and (map? x) (map? (:ty x)) (abi/scalar? (abi/unq (abi/non-ref (:ty x)))) (not (dependent? [(:ty x)])))
                      (#'sema/init-for t x ctx :copy)))))
              (catch arbace.lang.ExceptionInfo e
-               (when (re-find #"^codegen: cannot convert \{" (str (ex-message e))) (h e v))))))))
+               (when (re-find #"^codegen: cannot convert \{" (str (ex-message e))) (h e v)))))
+      ;; (cpp-sema-body: a declared type's decltype that names none of them, its operand non-dependent, analyzed at the
+      ;; definition, its sure error the program's there (decltype-of under *cx-defcheck*): cpp1y/Wnarrowing1.C's `template<typename>
+      ;; decltype(int{1.1}) v;`)
+      (when (and (= "VarDecl" (:kind v)) (re-find #"\bdecltype\s*\(" qt) (not (mentions? qt)))
+        (try (binding [sema/*cx-defcheck* true sema/*at* (atom v)] (sema/resolve-type scope qt))
+             (catch arbace.lang.ExceptionInfo _ nil)))
+      ;; (and an initializer that names none of them, a non-dependent expression ([temp.res.general]/6), analyzed there, its sure
+      ;; error the program's: template/non-dependent26.C's `template<class T> void f2(decltype(n = n)::t1);`, which the parser
+      ;; reads as a variable template initialized by `(decltype(n = n)::t1)`, int& no class)
+      (when (and (= "VarDecl" (:kind v)) init (not (mentions? (str (#'sema/node-text init)))) (not (re-find #"\bauto\b" qt)))
+        (try (binding [sema/*cutoff* Long/MAX_VALUE sema/*cx-defcheck* true sema/*at* (atom v)]
+               (sema/analyze {:scope scope :statics (atom [])} init))
+             (catch arbace.lang.ExceptionInfo e
+               (when (and (sema/sure-failure? e) (not (:cx/reported (ex-data e))))
+                 (h e (or (:cx/node (ex-data e)) init)))))))))
 
 (defn declare-template
   "The :declare hook: a template's declaration node entered (nil when the node is not one of a template's)."
@@ -6159,12 +6174,36 @@
                    (every? #(not (cx-names-params? (node-text %) (:params t))) (:decls t)))]
     t))
 
+(defn- cx-defcheck-noexcept!
+  "cpp-sema-body: a main file's uninstantiated function template that names its parameters (so no hypothetical
+  instantiation checks it whole), its noexcept-specifier's operand when that names none of them nor a function parameter: a
+  non-dependent constant expression, checked at the definition ([temp.res.general]/6 with [except.spec]/2-3 and
+  [expr.const]/10): cpp0x/pr88987.C's `T pk () noexcept (sm)` of `int sm;`."
+  [t]
+  (let [pat (:pattern t)
+        qt (str (get-in pat [:type :qualType]))
+        [_ e] (re-find #"\bnoexcept\s*\((.*)\)" qt)
+        fps (keep #(when (= "ParmVarDecl" (:kind %)) {:name (:name %)}) (kids pat))]
+    (when (and e (not (cx-names-params? e (concat (:params t) fps))) (not (re-find #"\bthis\b|\.\.\." e)))
+      (let [a (atom nil)]
+        (try (binding [sema/*at* (atom pat) sema/*cx-nx-error* a sema/*cx-defcheck* true]
+               (#'sema/noexcept-of (:scope t) qt))
+             (catch arbace.lang.ExceptionInfo _ nil))
+        (when-let [[ex x] @a] (sema/*on-refusal* ex x))))))
+
 (defn- cx-definition-checks!
   "cpp-sema-body: the hypothetical instantiations of the unit's uninstantiated, non-dependent function templates, made once
   the analysis has nothing else pending; their definitions as pending entries ([:fn id] ...)."
   []
   (when (and (sema/checking?) sema/*on-refusal* *cx-defcheck-done* (not @*cx-defcheck-done*))
     (reset! *cx-defcheck-done* true)
+    (doseq [[_ t] (sort-by key @*tmpls*)
+            :when (and (= :fn (:tk t)) (map? (:pattern t)) (empty? (:insts t)) (not (sema/header-node? (:pattern t)))
+                       (not (:friend-cls t)) (seq (:params t))
+                       (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
+                                                  (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s))))
+                       (cx-names-params? (node-text (:pattern t)) (:params t)))]
+      (cx-defcheck-noexcept! t))
     (vec (for [t (cx-defcheck-candidates)
                :let [args (binding [sema/*cx-defcheck* true] (cx-defcheck-args t))
                      _ (when (System/getenv "CPP_DEFCHECK_TRACE") (binding [*out* *err*] (println "defcheck" (:name t) (pr-str args))))
