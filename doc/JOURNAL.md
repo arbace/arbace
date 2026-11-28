@@ -27547,3 +27547,37 @@ gate's, not this train's).
   --full and nightly Python steps cover them when gates resume. Alternative not taken: a 529-module records run (about 8 h).
 - The user approved the consolidation gate on next (the essential gate) and task 613 (Java's interpreter call path, 612-2 (b))
   to start now.
+
+## 2026-11-28 — C++ read independence: templates, deduction and the rows between the areas (cpp-sema-tmpl-1128): own passes 3,481 -> 3,569, read 0.943 -> 0.950
+
+Branch `cpp-sema-tmpl-1128` (host agent, off mac/next `95431faa4`, mac/next's `18d589273` merged in), round 2 of the semantic
+checker, one agent over the 697 counted rows the three areas had left (624 clang passes, 73 clang fails): templates before
+instantiation, template argument deduction (overload-set arguments, [temp.deduct.call]/6; packs), packs of an enclosing
+template's member templates, deduced return types, CTAD and variable templates' placeholders, and the rows the areas had passed
+between them (parse/non-dependent2.C and lookup/friend7.C taken; template/partial19.C and lookup/hidden-class17.C left). The rules,
+each from the standard's text, are doc/cpp/CPP-SURVEY.md's "As built: cpp-sema-tmpl" (arbace/cpp/sema.ae, template.ae,
+arbace/repr/cpp/diag.ae, parse.ae); 48 commits, a rule or a few each; the rows test/cpp/sema-pass-tmpl.txt.
+- Method: each candidate read against its dg lines (.tmp/bin/dm, the earlier passes' tool), probes of each rule's valid forms
+  (.tmp/p/ok*.C, none diagnosed), the candidates' diagnostics compared run to run.
+- Checked: r1 (4,281 files, at `591883154`, the first two commits): 21 gained, pr89900-1.C lost to the pre-C++20 template-id
+  rule (fixed, `8fca4a22a`) and seven to the read's cap under load. Then r2 queued on the big lock for four hours behind task
+  613's build and the consolidation gate (the coordinator's word: not freed), the rules going on meanwhile, each checked by the
+  dm tool over all 3,481 recorded own passes against the base `95431faa4` (four full comparisons and per-rule subsets: three
+  changed files fixed before r2, template/defarg13.C losing an extra line alone); the regression's worktree held at the last
+  verified commit until the lock came, so r2 ran the branch's head `99a0868e3`: 88 gained, 0 recorded passes lost but six read
+  timeouts (abi/mangle41.C, cpp0x/udlit-suffix-neg.C, cpp1z/constexpr-asm-3.C, cpp23/elision3.C, lookup/missing-std-include-3.C,
+  cpp2a/concepts-pr67774.C), rerun one thread at a time (t3): the five first passes; cpp2a/concepts-pr67774.C timed out again there and alone (t4, 301 s under the host's load of 63; 246 s at the head and 251 s at the base side by side in the dm tool: the load's, not the rules'), a pass alone when the load fell to 8 (t5). The dg negative control (dr2082-vs-dr1423) failed as it
+  must.
+- Recorded from r2, t3 and t5 (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`, each merging its rows):
+  test/cpp/check-dg-own-linux-amd64.edn own passes 3,481 -> 3,569 (85 counted rows, three :na or dialect-out ones);
+  `bin/crops-score --record`: C++ read independence 0.943 -> 0.950 ((1934 + 3569 + 0.5 x 612) / 6115, the three :na and
+  dialect-out rows that now pass counted as passes), the crop's 0.9886 -> 0.9900, completeness 0.9971 unchanged; `bin/reap
+  --record` unchanged (the rows were clang's passes, the read cell 6,205 / 0 / 73); `--judge --strict`, `bin/records-check`,
+  `bin/markers-check`: 0 problems.
+- Left: 612 counted rows, 539 clang passes and 73 clang fails; templates before instantiation the largest kind still,
+  then member class templates' partial specializations and out-of-class definitions in an instance, CTAD's aggregate and explicit
+  guides, lambdas' requires-clauses in an instance, overload sets' addresses against a deduced return (the survey's "Left").
+Alternatives: recording from the dm comparison and r1 while r2 waited (refused, the coordinator's word: the dg record's rows come
+from a real dg run); freeing the big lock (refused: task 613's build ahead of it, approved by the user this morning); a general
+definition-time analysis of templates (not taken in this round: the checker has no dependent analysis of a template's body, and
+the rows it would move are one or two a construct).
