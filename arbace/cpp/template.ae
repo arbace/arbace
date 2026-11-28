@@ -3714,6 +3714,21 @@
             (#{">" ")" "]"} t) (recur (inc i) (dec d) (conj seg (get ts i)) out)
             :else (recur (inc i) d (conj seg (get ts i)) out)))))))
 
+(defn- header-param-lists
+  "cpp-sema-misc: the parameter names of each of the text's leading template-heads, `template<class T> template<class U>`
+  [[T] [U]] (requires-clauses between them not read: nil after one)."
+  [^String text]
+  (let [ts (vec (ct/tokens (or text "")))]
+    (loop [i 0 out []]
+      (if (and (= "template" (nth (get ts i) 1 nil)) (= "<" (nth (get ts (inc i)) 1 nil)))
+        (let [j (loop [j (+ i 2) d 1] (let [t (nth (get ts j) 1 nil)]
+                                        (cond (nil? t) nil (= t "<") (recur (inc j) (inc d)) (= t ">") (if (= d 1) (inc j) (recur (inc j) (dec d)))
+                                              (= t ">>") (if (<= d 2) (inc j) (recur (inc j) (- d 2))) :else (recur (inc j) d))))]
+          (if j
+            (recur j (conj out (header-params (str/join " " (map second (subvec ts i j))))))
+            out))
+        out))))
+
 (declare ool-qualifier)
 
 (defn- outer-head
@@ -3886,17 +3901,35 @@
         c (abi/cls icid)
         n (:node o)
         [params bargs] (or pb [(:params t) (:targs c0)])
-        s (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)]
+        ;; (cpp-sema-misc: a member of a member class template defined outside both, attach-nested!'s :outer, the outer head's
+        ;; names bound to the enclosing specialization's arguments first)
+        s0 (if-let [[onames oparams oargs] (:outer o)]
+             (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil)
+             (:scope c))
+        s (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)]
     (case (:k o)
       ;; a member class defined outside its class template (template <class T> class Out<T>::In {...}): the
       ;; specialization's member class defined from it, its members' definitions instantiated on use
-      :class (let [ncid (or (nested-id icid (:name n)) (fail :template "no member class " (:name n) " of " (:name c) " to define"))
+      :class (if-let [mt (when-let [d (:tdecl o)]
+                           (when (nil? (nested-id icid (:name n)))
+                             (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope c)) (:name n)))))]
+               ;; (cpp-sema-misc, the checker: the member class template of the specialization given its definition, its
+               ;; parameters the definition's, the declaration's defaults kept ([temp.param]/12), in a scope binding the outer
+               ;; head's names to the specialization's arguments; its instances named before completed, template-defined!)
+               (when-not (:pattern (tmpl mt))
+                 (let [olds (:params (tmpl mt)) news (tparams (:tdecl o))]
+                   (when (= (count olds) (count news))
+                     (upd-tmpl! mt assoc :pattern n
+                                :scope (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)
+                                :params (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p)) news)))
+                     (template-defined! mt))))
+             (let [ncid (or (nested-id icid (:name n)) (fail :template "no member class " (:name n) " of " (:name c) " to define"))
                    first-fn (inc (long @sema/*ids*))]
                (when-not (:complete (abi/cls ncid))
                  (binding [sema/*cutoff* Long/MAX_VALUE *instance* ncid]
                    (sema/declare-node! (:scope c) (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
                  (doseq [[id f] @sema/*fns* :when (and (>= (long id) first-fn) (= ncid (:cls f)) (:body f) (not (:implicit f)))]
-                   (upd-fn! id assoc :lazy true :inline true))))
+                   (upd-fn! id assoc :lazy true :inline true)))))
       :fn (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor :method)
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
@@ -3942,10 +3975,23 @@
 
 (declare attach-member-template!)
 
+(defn- attach-nested!
+  "cpp-sema-misc, the checker: a member of a member class template defined outside both (`template<class T> template<class U>
+  void A<T>::B2<U>::f() {...}`, [temp.mem]/1, o from the outer template `otid`'s :ool-nested) given to the specialization
+  `cid`'s member template of its name, as that template's out-of-line member, the outer head's names bound to cid's arguments."
+  [otid cid o]
+  (let [c (abi/cls cid)
+        mt (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope c)) (:mt o)))]
+    (when (and mt (= (count (:pnames o)) (count (:params (tmpl mt)))))
+      (let [o2 (assoc (dissoc o :mt :outer-pnames) :outer [(:outer-pnames o) (:params (tmpl otid)) (:targs c)])]
+        (upd-tmpl! mt update :ool (fnil conj []) o2)
+        (doseq [[_ icid] (:insts (tmpl mt))] (when (:from-primary (abi/cls icid)) (attach-one! mt icid o2)))))))
+
 (defn- attach-ool!
   "The out-of-line member definitions of the template `tid` given to its specialization `cid`."
   [tid cid]
   (doseq [o (:ool (tmpl tid))] (attach-one! tid cid o))
+  (doseq [o (:ool-nested (tmpl tid))] (attach-nested! tid cid o))
   (doseq [o (:ool-tmpls (tmpl tid))] (attach-member-template! cid o (:params (tmpl tid)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -5561,7 +5607,14 @@
             _ (when (and (sema/checking?) (not (sema/header-node? n)))
                 (when-let [d (some #(when (and (= "ClassTemplateDecl" (:kind %)) (= (:name %) (:name n))) %) (kids (:pattern (tmpl tid))))]
                   (class-redecl-constraints! {:name (:name n) :params (tparams d) :class-constraint (:requiresClause d)} n)))
-            o {:k :class :node (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n))) :pnames (mapv :name (tparams n)) :nested nested}]
+            rec (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))
+            ;; (cpp-sema-misc, the checker: a member class template defined outside its class template, `template<class B>
+            ;; template<class U> struct C<B>::D {...}`, [temp.mem]/1: the record's text holds both heads, the outer one's
+            ;; names the class template's, the ClassTemplateDecl's own parameters the member template's; attach-one!'s :tdecl)
+            hs (when (sema/checking?) (header-param-lists (node-text rec)))
+            o (if (and (= 2 (count hs)) (= (vec (second hs)) (mapv :name (tparams n))))
+                {:k :class :node rec :pnames (vec (first hs)) :nested nested :tdecl n}
+                {:k :class :node rec :pnames (mapv :name (tparams n)) :nested nested})]
         (upd-tmpl! tid update :ool (fnil conj []) o)
         (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o)))
         :template)
@@ -6028,6 +6081,23 @@
               (explicit-fn-spec! (:scope (abi/cls (:id (:ty e)))) n (:id (:ty e)))
               (explicit-fn-spec! scope n)))
           (explicit-fn-spec! scope n))
+        ;; (cpp-sema-misc, the checker: a member of a member class template of a class template, both defined outside,
+        ;; `template<class T> template<class U> void A<T>::B2<U>::f()`: kept on A, attach-nested! at A's specializations)
+        (and (sema/checking?) (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl"} (:kind n)) (ool-class-name n)
+             (let [[cn qt] (ool-qualifier n)]
+               (and (re-matches #"[A-Za-z_]\w*<[^:]*>::[A-Za-z_]\w*<.*>" (str qt))
+                    (not-any? #(and (= :tmpl (:e %)) (= :class (:tk %))) (sema/lookup scope cn))
+                    (= 2 (count (header-param-lists text)))
+                    (let [on (second (re-find #"^([A-Za-z_]\w*)<" qt))]
+                      (some #(and (= :tmpl (:e %)) (= :class (:tk %))) (sema/lookup scope on))))))
+        (let [[cn qt nested] (ool-qualifier n)
+              on (second (re-find #"^([A-Za-z_]\w*)<" qt))
+              otid (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (sema/lookup scope on))
+              [h1 h2] (header-param-lists text)
+              o {:k :fn :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested}]
+          (upd-tmpl! otid update :ool-nested (fnil conj []) o)
+          (doseq [[_ cid] (:insts (tmpl otid))] (when (:from-primary (abi/cls cid)) (attach-nested! otid cid o)))
+          :template)
         ;; a member of a class template defined outside it
         (and (re-find #"^\s*template\s*<\s*[^>\s]" text) (ool-class-name n))
         (let [[cn qt] (ool-qualifier n)
