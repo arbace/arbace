@@ -4009,7 +4009,11 @@
                                            (and (nil? fd) (not bad-ftmpl))
                                            (update :friend-class-names (fnil conj #{})
                                                    (or (some (fn [x] (when (= "ClassTemplateDecl" (:kind x)) (:name x))) (:inner k))
-                                                       (some-> (get-in k [:type :qualType]) (str/replace #"<.*$" "") (str/replace #"^\s*(?:class|struct|union)\s+" "")
+                                                       ;; (cpp-sema-misc, the checker: the template-ids' argument lists taken out balanced, so
+                                                       ;; `A<Q>::B` names B, not A: template/memfriend17.C)
+                                                       (some-> (get-in k [:type :qualType])
+                                                               (as-> q (if (checking?) (loop [q q] (let [r (str/replace q #"<[^<>]*>" "")] (if (= r q) q (recur r)))) (str/replace q #"<.*$" "")))
+                                                               (str/replace #"^\s*(?:class|struct|union)\s+" "")
                                                                (str/split #"::") last str/trim)
                                                        ""))
                                            (and (nil? fd) (nil? (get-in k [:type :qualType])) (not-any? (fn [x] (= "ClassTemplateDecl" (:kind x))) (:inner k)))
@@ -4020,6 +4024,21 @@
                     (when (and (:targs (abi/cls id)) (not (header-node? k)))
                       (when-let [f (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'cx-structural-params!))]
                         (doseq [ct (:inner k) :when (and (map? ct) (= "ClassTemplateDecl" (:kind ct)))] (f cs ct))))
+                    ;; (cpp-sema-misc: [class.friend]/2, a friend class named by a qualified name of a class template's
+                    ;; specialization, `friend class A<Q>::B;` in an instance F1<int*>, befriends that class alone: its class
+                    ;; recorded by name, cx-friend-of?'s match; template/memfriend17.C's A<int>::B no friend of F1<int*>)
+                    (when (and (nil? fd) (not (header-node? k)) (seq (:targs (abi/cls id))))
+                      (when-let [qt (get-in k [:type :qualType])]
+                        (if-not (re-find #"<[^<>]*>\s*::\s*[A-Za-z_]\w*\s*$" (str qt))
+                          (let [nm (-> (loop [q (str qt)] (let [r (str/replace q #"<[^<>]*>" "")] (if (= r q) q (recur r))))
+                                       (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim)]
+                            (abi/update-cls! id update :cx-fcls-unres (fnil conj #{}) nm))
+                          (let [nm (-> qt (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim)
+                                t (try (resolve-type cs (str/replace qt #"^\s*(?:class|struct|union)\s+" "")) (catch arbace.lang.ExceptionInfo _ nil))
+                                u (when (map? t) (abi/unq t))]
+                            (abi/update-cls! id (fn [c] (if (and u (abi/class? u) (= nm (:name (abi/cls (:id u)))))
+                                                          (update-in c [:cx-fcls-ids nm] (fnil conj #{}) (:id u))
+                                                          (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
                     ;; (queue 502: an unqualified elaborated friend class's namespace, cx-friend-class-ns!)
                     (cx-friend-class-ns! cs id k fd)
                     ;; (queue 499: a friend declaration naming another class's inaccessible member function)
@@ -9423,7 +9442,12 @@
                  (and (:fn cx) (contains? (:friend-fns cl) (:name (:fn cx))) (not (cx-friend-fn-miss? cl (:fn cx))))
                  (and (:friend-classes cl)
                       (or (contains? (:friend-class-names cl) "")
-                          (some #(and (contains? (:friend-class-names cl) (:name (abi/cls %))) (not (cx-friend-ns-miss? cl %))) (:records cx))))))))
+                          (some #(let [nm (:name (abi/cls %))]
+                                   (and (contains? (:friend-class-names cl) nm) (not (cx-friend-ns-miss? cl %))
+                                        ;; (cpp-sema-misc: a name every friend declaration of which named a resolved class: that class)
+                                        (or (not (checking?)) (contains? (:cx-fcls-unres cl) nm) (not (contains? (:cx-fcls-ids cl) nm))
+                                            (contains? (get (:cx-fcls-ids cl) nm) %))))
+                                (:records cx))))))))
 
 (defn- cx-member-ok?
   "HasAccess ([class.access]/2, [class.protected]): a member of class `nc` with access `a` (as a member of nc) named in
@@ -10964,9 +10988,15 @@
       :indirect (reduce (fn [o [c i]] (field-node o c i)) (cx-via (deref-node (this-expr ctx)) (cx-naming-class ctx n)) (:chain e))
       :enumerator (do ;; (queue 492, the checker: an enumerator of a private or protected member enumeration, unscoped, a member
                       ;; of the class with the enumeration's access, [class.access]/1, [dcl.enum]/11)
+                      ;; (cpp-sema-misc: the error at the name, not where the instance's enumerator was last analyzed:
+                      ;; template/memfriend17.C's F1<T*>::foo)
                       (when (and (checking?) (:cx-access e) (not (:ucls e)))
-                        (cx-static-access! ctx (:cx-cls e) (get-in n [:referencedDecl :name]) (:cx-access e)
-                                           (or (cx-naming-class ctx n) (some-> (:fn-id ctx) fnd :cls))))
+                        (try (cx-static-access! ctx (:cx-cls e) (get-in n [:referencedDecl :name]) (:cx-access e)
+                                                (or (cx-naming-class ctx n) (some-> (:fn-id ctx) fnd :cls)))
+                             (catch arbace.lang.ExceptionInfo x
+                               (throw (if (and (:range n) (not (:cx/node (ex-data x))) (:codegen/refused (ex-data x)))
+                                        (ex-info (ex-message x) (assoc (ex-data x) :cx/node n))
+                                        x)))))
                       (when (:ucls e)
                         ;; (the rest of CP313 (a): an enumerator a class's using-declaration names, its access there; the naming
                         ;; class the qualifier's, else the class the name is looked up from when derived from it)
