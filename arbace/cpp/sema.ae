@@ -282,7 +282,9 @@
                    e (cx-qualified-set u nm seen)]
                e))))))
 
-(def ^:dynamic *cx-hdr-ns* nil) ; IdentityHashMap: the :names of the namespaces a header's declaration opens (queue 487)
+(def ^:dynamic *cx-hdr-ns* nil)
+;; (cpp-sema-tmpl: a typename-specifier's qualified name being resolved, the checker's)
+(def ^:dynamic *cx-typename* false) ; IdentityHashMap: the :names of the namespaces a header's declaration opens (queue 487)
 
 (defn- cx-ns-lacks?
   "Queue 487, the checker: [basic.lookup.qual]/1 with [namespace.qual]/2, a qualified name `nm` whose qualifier `q` names a
@@ -961,8 +963,12 @@
                         (throw (ex-info (str "codegen: " m " (a class template's instance)") {:codegen/refused :type}))))]
       (when-not (tv t)
         (case k
-          :ptr (when (abi/ref? t) (bad "forming pointer to reference type"))
-          :ref (when (abi/void? u) (bad "forming reference to void"))
+          ;; (cpp-sema-tmpl: [dcl.fct]/6, a function type with a cv-qualifier-seq or a ref-qualifier is the type of no pointer
+          ;; or reference: template/pr51199.C's add_ref<FC> of `typedef void FC() const;`)
+          :ptr (cond (abi/ref? t) (bad "forming pointer to reference type")
+                     (and (abi/fn? t) (or (:c t) (:v t) (:cq t) (:vq t) (:refq t))) (bad "forming pointer to qualified function type"))
+          :ref (cond (abi/void? u) (bad "forming reference to void")
+                     (and (abi/fn? t) (or (:c t) (:v t) (:cq t) (:vq t) (:refq t))) (bad "forming reference to qualified function type"))
           :arr (cond (abi/ref? t) (bad "creating array of references")
                      (abi/fn? u) (bad "creating array of functions")
                      (abi/void? u) (bad "creating array of void"))
@@ -1146,6 +1152,11 @@
       (let [parts (name-parts f)
             es (if (= 1 (count parts)) (lookup scope (first parts))
                    (or (when-let [h (:dependent-name @hooks)] (h scope parts)) (lookup-qualified scope parts)))
+            ;; (cpp-sema-tmpl: a typename-specifier's last name naming a class's data member, the cpp/scope form's rule below)
+            _ (when (and *cx-typename* (> (count parts) 1) (some #(= :type (:e %)) es) (some #(#{:field :var :fn :enumerator} (:e %)) es))
+                (when-let [qt (try (:ty (first (filter #(= :type (:e %)) (lookup-qualified scope (vec (butlast parts)))))) (catch arbace.lang.ExceptionInfo _ nil))]
+                  (when (and (abi/class? (abi/unq qt)) (not (:header (abi/cls (:id (abi/unq qt))))))
+                    (fail :name "'" (last parts) "' names a data member of '" (:name (abi/cls (:id (abi/unq qt)))) "', which is not a type"))))
             e (type-entity es)]
         (or (:ty e)
             ;; (cpp-tpl2, the checker: a qualified name `T::x` whose qualifier is a complete class that declares no type x: the
@@ -1280,7 +1291,7 @@
       constrained (if (and (checking?) (:tc-text (meta f)) (#{'auto 'decltype-auto} (nth f 2 nil)))
                     (assoc (resolve-type-form scope (nth f 2)) :tc (:tc-text (meta f)))
                     (fail :type "type form " (pr-str f)))
-      typename (resolve-type-form scope (second f))
+      typename (binding [*cx-typename* (checking?)] (resolve-type-form scope (second f)))
       ;; decltype of the two forms headers name types by (typedef decltype(nullptr) nullptr_t; ... decltype(sizeof 0)
       ;; size_t;): the others wait for decltype proper
       decltype (let [x (second f) t (str/trim (if (and (seq? x) (= 'cpp/text (first x))) (second x) (str x)))]
@@ -1338,7 +1349,16 @@
                     (symbol? p)
                     ;; (a qualified name: the class's members and its bases', dependent ones in the pattern too,
                     ;; [class.member.lookup]; G5: move_iterator<It>::iterator_category from __move_iter_cat)
-                    (let [e (type-entity (or (seq (map second (class-lookup (:id (abi/unq t)) (name p) false)))
+                    (let [es0 (seq (map second (class-lookup (:id (abi/unq t)) (name p) false)))
+                          ;; (cpp-sema-tmpl, the checker: [temp.res.general]/4 with [class.member.lookup]/? and [basic.scope.hiding]/2,
+                          ;; a typename-specifier's last name looked up as a qualified name: a class's data member, function or
+                          ;; enumerator hides a class of its name there, so the name is no type -- GCC's "'int A::X', which is not a
+                          ;; type", [temp.res.general]/3's example; template/typename26.C's `typename T::X x;` for A)
+                          _ (when (and *cx-typename* (nil? more) (seq es0) (some #(= :type (:e %)) es0)
+                                       (some #(#{:field :var :fn :enumerator} (:e %)) es0)
+                                       (not (:header (abi/cls (:id (abi/unq t))))))
+                              (fail :name "'" (name p) "' names a data member of '" (:name (abi/cls (:id (abi/unq t)))) "', which is not a type"))
+                          e (type-entity (or es0
                                              (lookup-qualified (:scope (abi/cls-of t)) [(name p)] false)))
                           ;; (cpp-tpl2, the checker: in a function template's signature substituted, a member type named by a
                           ;; qualified name that the template, no class's member, may not access, [temp.deduct.general]/8 (access
