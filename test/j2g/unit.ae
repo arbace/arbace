@@ -1155,6 +1155,39 @@
            (let [old '(go/method CloneShallow [t] (panic (jrt/CloneNotSupported t)))]
              (not (has old '(set! (.-Self c) (addr c))))))))
 
+;; java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): Outer.super.m() from an inner class
+;; where no class of the outer class's superclass chain below Object declares m is Object's m (NonDirectSuper, t06072: Go's
+;; "J_base_Base_J.Impl_ToString__String undefined"). The fixture test/j2g/unit/outersuper: zo.Outer extends zb.Base (which
+;; extends the package-private zb.Mid, declaring m), its anonymous class calls Outer.super.hashCode() and Outer.super.m()
+;; (hashCode: the fixture's world has no String).
+
+(defn test-outer-super-object []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/outersuper" :tree true} {:files ["jdk/forms/java/lang/Runnable.ae"]}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        in-w (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* (:classes e)
+                                 code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                         (try (f) (catch Throwable t (str "threw: " t))))))
+        has (fn [f x] (some #(= x %) (tree-seq coll? seq f)))
+        cls-go (fn [cls] (in-w #(doall (for [mm (:methods (a/decl cls))]
+                                        (binding [decls/*reached* #{[cls (:name mm) (:desc mm)]}]
+                                          (doall (decls/method-forms (m/pkg cls) cls mm)))))))
+        all (concat (cls-go "zo/Outer$1") (cls-go "zo/Outer"))]
+    (check "outer-super: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "outer-super: Object's own hashCode of Base (object-own?), Mid's m not (negative control)"
+           (in-w #(and (#'code/object-own? "zb/Base" "hashCode" "()I")
+                       (not (#'code/object-own? "zb/Base" "m" "()I"))))
+           (in-w #(pr-str (#'code/object-own? "zb/Base" "hashCode" "()I") (#'code/object-own? "zb/Base" "m" "()I"))))
+    (check "outer-super: Outer.super.hashCode() is jrt's IdentityHash, no Impl_HashCode__I"
+           (and (has all 'jrt/IdentityHash) (not (has all '.Impl_HashCode__I)))
+           (pr-str all))
+    (check "outer-super: control: Outer.super.m() still calls Mid's Impl_M__I through Base's struct"
+           (has all '.Impl_M__I)
+           (pr-str all))))
+
 ;; JCS122 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JCS122 (a)"): a package-private method is not overridden by
 ;; a method of the same name and descriptor in a subclass of another Java package (JVMS 5.4.5; Calendar.getSetStateFields
 ;; against the test's Koyomi, t05451). The fixture test/j2g/unit/ppover: p.A's package-private ppm, p.B's override of it,
@@ -1398,6 +1431,7 @@
   (test-class-supers-q415)
   (test-shared-secrets-q437)
   (test-ffm-1127)
+  (test-outer-super-object)
   (test-null-up)
   (test-support-tables)
   (test-unresolved-cause)
