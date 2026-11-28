@@ -6332,3 +6332,19 @@ export 15 bodies and 2 refused -> 34 and none; std's and the backtrace crates' b
 (bin/rust-front). std's rounds 8 (build 2,129 -> 2,815, L2 callees 2,438 of 2,920 equal, still growing slowly); std **2,642 of
 6,268 equal**; the own tree **3,665**; **abort.rs 6,106 -> 5,392 rustc's of 8,935** (3,543 own; addr2line's 233 -> 120);
 eval/std.rs 6,715 -> 6,001.
+
+### Slice 8b: gimli (queue 600b, beside 600's main line)
+
+gimli's unit at abort.rs's 481 gimli defines (test/rust/front/lib-unit-gimli-targets.txt, from 596's census by crate, as
+addr2line's). Its export refused 9 bodies; three fixes, one commit each: a type-relative value path through a projection's
+item bounds (`R::Offset::from_u64` under `type Offset: ReaderOffset`; typeck.ae), a newtype struct's constant in a pattern
+(dw!'s `constants::DW_UT_compile =>`, const_to_pat's leaf of the field's constant: typeck.ae, build.ae, and core_check.ae's new
+interface fact `:ctor-value`, std/deps/gimli-iface.edn regenerated for it), and an upper-case name the interface holds as an ADT
+in the type namespace (alloc's btree `marker::KV`, which mono mangled `Nv`, so L2 never matched the btree methods over KV
+handles; mono.ae). gimli's export 137 bodies and 9 refused -> 146 and none (210 after std's rounds wanted more); its rounds 4
+(355 -> 397 built), L2 355 of 397 callees and 9 of 11 items equal. std's build reading gimli's export, 5 rounds (2,815 -> 3,116
+built, still growing slowly): L2 2,708 of 3,208 callees equal (was 2,438 of 2,920). own-std on this tree: gimli 162 -> 117
+rustc's, std 3,626 -> 3,356 in abort.rs's closure; no case all own. Left in gimli's unit: 16 drop glue shims (L2 builds no
+elaborated drop shim; std has 294: one later change for both), 36 differences (the blocks-or-locals class, ub_checks'
+precondition calls, ptr::metadata), `Wrapping<u64>`'s AddAssign named upstream where rustc instantiates it locally (core's
+wrapping.rs is not among core-attrs' files: its `#[inline]` unknown; 6 defines in the closure).

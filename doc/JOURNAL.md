@@ -25680,3 +25680,21 @@ reads the backtrace crates' exports. std's rounds 8 (2,129 -> 2,815 built); own 
 5,392 rustc's of 8,935; no case all own. Checks once: compare's control, own's read-back and both controls, own-std. Alternative
 considered: inlining a nested definer's hidden type into the caller's entry (its closures are another body's: more builds per
 export); naming it by path and revealing at the run is what build-run already did for the crate's other opaque types.
+
+## 2026-11-28 — Rust C6: L2 over the closure, slice 8b, gimli (queue 600b, VM)
+
+A second agent beside 600's main line (the user's split, 2026-11-28), worktree q600b on 985ecaf58, its lib-unit caches a copy
+of q572's taken mid-run, their absolute paths rewritten to q600b (316 files, sed; rust-src copied beside), one std export probe
+under strace reading no file of q572. gimli's targets are abort.rs's 481 gimli defines from 596's census
+(/root/arbace-mac/.tmp/q600/abort-census.tsv, column 6 where column 1 is gimli). gimli's export refused 9 bodies, probed at those
+keys (/root/arbace-mac/.tmp/q600b/logs/probe{2,3,4}.log): 7 on `R::Offset::from_u64`-like paths (typeck's type-relative value
+path had no type for a three-segment prefix without its own partial resolution; now lowered as a type-relative type path, a
+projection, whose item bounds give the function: aa7cc24b0), 2 on a newtype's constant in a pattern (02b0f0309: typeck notes the
+field's value, from the crate's expression or another crate's interface fact `:ctor-value` that core-check's writer now adds,
+and build lowers const_to_pat's leaf; considered: a source scan of the constant, as mono's src-const-value, which cannot see dw!'s
+expansion). gimli's build then left btree's KV-handle methods unreached: mono's def-key guessed alloc's private `marker::KV` a
+value by its upper-case name (12a35c14c: not when the interface holds it as an ADT). gimli's rounds 4, std's 5 reading gimli's
+export (OTHERS core alloc gimli); checks once: the compares' crossed controls (gimli, std), `lib-unit own` (4,672 own defines,
+read back equal, both controls differ), own-std over the 74 cases (abort.rs 4,385 rustc's of 8,935 on this tree, gimli 117, std
+3,356; the main line's last 4,448 with gimli 162 and std 3,626; no case all own). The wanted keys recorded (`inline-keys gimli|core|
+alloc|std --record`). Left: gimli's 16 drop glue shims (the coordinator gives drop shims to the main agent), 36 differences.
