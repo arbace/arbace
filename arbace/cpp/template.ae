@@ -1367,6 +1367,14 @@
                             (fail :template "no function " nm " of the parameter's type"))]
                 {:decl [:fn fid] :ty pt :mangled (abi/mangle-fn (sema/fnd fid)) :ref (boolean (abi/ref? pt))})
           :var (let [v (sema/var* (:id e))
+                     ;; (cpp-sema-body, the checker: [temp.arg.nontype]/1 with [expr.const]/4-5, a variable of pointer type named
+                     ;; without & for a pointer parameter is its value, a converted constant expression's only when the variable is
+                     ;; constexpr: GCC's "'zeroptr' is not a valid template argument for type 'void (*)()'" ("it must be the address
+                     ;; of a function with external linkage"), a partial specialization's argument too; template/func2.C)
+                     _ (when (and (sema/checking?) (not amp) (abi/ptr? pt) (map? (:ty v)) (abi/ptr? (abi/unq (abi/non-ref (:ty v))))
+                                  (not (:constexpr v)) (not (:cx-constexpr v)) (#{:global :member-static} (:storage v)))
+                         (throw (ex-info (str "codegen: '" nm "' is not a valid template argument for a pointer parameter (a variable not usable in a constant expression)")
+                                         {:codegen/refused :template :cx/sure-drop true})))
                      _ (when (abi/arr? (:ty v)) (fail :template "an array's address as an argument"))
                      m (abi/mangle-var v)]
                  {:decl [:var (:id e)] :ty pt :ref (boolean (abi/ref? pt))
@@ -5876,6 +5884,11 @@
                             (cx-partial-nontype-involves! t (template-text-args n) params n)
                             (cx-partial-nontype-type-dependent! t (template-text-args n) params n)
                             (cx-partial-undeducible! t {:params params :forms (template-text-args n)} n)))
+                      ;; (cpp-sema-body: a non-dependent argument no constant expression gives, decl-arg's, the partial
+                      ;; specialization's error at its declaration, [temp.arg.nontype]/1; template/func2.C's foo<T,zeroptr>)
+                      (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
+                                 (re-find #"^codegen: '.*' is not a valid template argument for a pointer parameter" (str (ex-message x))))
+                        (sema/*on-refusal* x n))
                       (throw x)))]
       ;; a redeclaration of a partial specialization (its declaration, then its definition: <iterator_concepts.h>'s
       ;; iterator_traits<_Tp*>) is the same one, its definition kept (G4); its requires-clause its constraint (P14 (b))
