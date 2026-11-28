@@ -6668,7 +6668,7 @@
           o))
 
       ;; the arguments of a call into the callee's frame g, by the parameters' kinds; false
-      ;; when an argument jumped
+      ;; when an argument jumped, g given back then (queue 613)
       (method ^:public ^:static args ^boolean [^Meth m ^Node/1 args ^Frame f ^Frame g]
         (let [ps (.-pslots m) ts (.-ptypes m)]
           (loop [^int i 0]
@@ -6678,7 +6678,9 @@
                     \J (let [v (.evalJ a f)] (aset (.-p g) (aget ps i) v))
                     \D (let [v (.evalD a f)] (.setD g (aget ps i) v))
                     (let [v (.eval a f)] (aset (.-r g) (aget ps i) v)))
-                  (if (== (.-jump f) 0) (recur (unchecked-inc-int i)) false))
+                  (if (== (.-jump f) 0)
+                      (recur (unchecked-inc-int i))
+                      (do (.release (.-thr g) g) false)))
                 true))))
 
       ;; Rt/boxed over the arguments' cells (n of them)
@@ -6696,6 +6698,59 @@
                   (if (== (.-jump f) 0) (recur (unchecked-inc-int i) (.-next c)) nil))
                 vs))))
 
+      ;; queue 613: a typed argument (Host.call1-3) boxed as Rt/boxed boxes it
+      (method ^:public ^:static arg [^char t ^long j ^double d a]
+        (switch (Rt/kind t)
+          \J (Rt/box t j)
+          \D (Rt/boxD t d)
+          a))
+
+      ;; queue 613: a call of method rm of the world on o (nil for a static method) from frame f, the
+      ;; arguments the cells' (n of them, ts their parameters' types): up to three evaluated by their
+      ;; kinds into locals and given to the host typed (Host.call0-3), more boxed (Rt/boxedC,
+      ;; Host.invoke). The host's result (Host.rawJ, rawD, rawL read it); nil when an argument jumped
+      ;; (f's jump set). at: the call's node (its line, Node.at, set after the arguments)
+      (method ^:public ^:static callWorld [^java.lang.reflect.Method rm o ^Cell c0 ^int n ^char/1 ts
+                                           ^Frame f ^Node at]
+        (when (> n 3)
+          (let [vs (Rt/boxedC c0 n ts f)]
+            (when (nil? vs) (return nil))
+            (.at at f)
+            (return (.invoke HOST rm o vs))))
+        (when (== n 0)
+          (.at at f)
+          (return (.call0 HOST rm o)))
+        (let [a0 (.-n c0)
+              t0 (aget ts 0)
+              k0 (Rt/kind t0)
+              j0 (if (== k0 \J) (.evalJ a0 f) 0)
+              d0 (if (== k0 \D) (.evalD a0 f) 0.0)
+              r0 (if (or (== k0 \J) (== k0 \D)) nil (.eval a0 f))]
+          (when (not (== (.-jump f) 0)) (return nil))
+          (when (== n 1)
+            (.at at f)
+            (return (.call1 HOST rm o t0 j0 d0 r0)))
+          (let [c1 (.-next c0)
+                a1 (.-n c1)
+                t1 (aget ts 1)
+                k1 (Rt/kind t1)
+                j1 (if (== k1 \J) (.evalJ a1 f) 0)
+                d1 (if (== k1 \D) (.evalD a1 f) 0.0)
+                r1 (if (or (== k1 \J) (== k1 \D)) nil (.eval a1 f))]
+            (when (not (== (.-jump f) 0)) (return nil))
+            (when (== n 2)
+              (.at at f)
+              (return (.call2 HOST rm o t0 j0 d0 r0 t1 j1 d1 r1)))
+            (let [a2 (.-n (.-next c1))
+                  t2 (aget ts 2)
+                  k2 (Rt/kind t2)
+                  j2 (if (== k2 \J) (.evalJ a2 f) 0)
+                  d2 (if (== k2 \D) (.evalD a2 f) 0.0)
+                  r2 (if (or (== k2 \J) (== k2 \D)) nil (.eval a2 f))]
+              (when (not (== (.-jump f) 0)) (return nil))
+              (.at at f)
+              (.call3 HOST rm o t0 j0 d0 r0 t1 j1 d1 r1 t2 j2 d2 r2)))))
+
       ;; Rt/args over the arguments' cells (Cell/of of the call's args)
       (method ^:public ^:static argsC ^boolean [^Meth m ^Cell c0 ^Frame f ^Frame g]
         (let [ps (.-pslots m) ts (.-ptypes m)]
@@ -6706,7 +6761,9 @@
                     \J (let [v (.evalJ a f)] (aset (.-p g) (aget ps i) v))
                     \D (let [v (.evalD a f)] (.setD g (aget ps i) v))
                     (let [v (.eval a f)] (aset (.-r g) (aget ps i) v)))
-                  (if (== (.-jump f) 0) (recur (unchecked-inc-int i) (.-next c)) false))
+                  (if (== (.-jump f) 0)
+                      (recur (unchecked-inc-int i) (.-next c))
+                      (do (.release (.-thr g) g) false)))
                 true))))
 
       ;; the arguments as objects (a reflective call), by the parameters' types
@@ -6768,6 +6825,24 @@
         (try
           (.invoke m o args)
           (catch Throwable e (throw (Rt/unwrap e)))))
+      ;; queue 613: the same call with its arguments typed (Rt/callWorld), at most three: argument i's
+      ;; parameter type the char ti, its value a long ji (I J S B C Z), a double di (F D) or the object ai;
+      ;; the result in the host's convention, which rawJ, rawD and rawL read (they also read invoke's
+      ;; boxed results). By default the arguments boxed for invoke; the Go host gives them to m's invoker
+      ;; unboxed, its primitive result unboxed (Evaluator.invokeTyped0-3): no boxes, no Object[], no copy
+      (method ^:public call0 [this ^java.lang.reflect.Method m o]
+        (.invoke this m o Rt/NOARGS))
+      (method ^:public call1 [this ^java.lang.reflect.Method m o ^char t0 ^long j0 ^double d0 a0]
+        (.invoke this m o (new Object/1 [(Rt/arg t0 j0 d0 a0)])))
+      (method ^:public call2 [this ^java.lang.reflect.Method m o ^char t0 ^long j0 ^double d0 a0
+                              ^char t1 ^long j1 ^double d1 a1]
+        (.invoke this m o (new Object/1 [(Rt/arg t0 j0 d0 a0) (Rt/arg t1 j1 d1 a1)])))
+      (method ^:public call3 [this ^java.lang.reflect.Method m o ^char t0 ^long j0 ^double d0 a0
+                              ^char t1 ^long j1 ^double d1 a1 ^char t2 ^long j2 ^double d2 a2]
+        (.invoke this m o (new Object/1 [(Rt/arg t0 j0 d0 a0) (Rt/arg t1 j1 d1 a1) (Rt/arg t2 j2 d2 a2)])))
+      (method ^:public rawJ ^long [this v] (Rt/toJ v))
+      (method ^:public rawD ^double [this v] (Rt/toD v))
+      (method ^:public rawL [this v] v)
       ;; whether an interpreted class may extend class c of the world
       (method ^:public canExtend ^boolean [this ^Class c]
         (or (identical? c Object) (identical? c Record)))
@@ -6862,9 +6937,76 @@
     ;; interpreter start, and the innermost interpreted frame running (the shadow stack's top,
     ;; queue 416: Meth.run sets it and gives it back to the caller on return; a catch or finally
     ;; takes it back to its own frame, Meth.invoke and Klass.runClinit to their caller's on exit)
+    ;;
+    ;; queue 613: the thread's pool of call frames. An interpreted call's frame (Meth.frame) is taken from a
+    ;; stack of frames the thread keeps (Frame.below, Frame.above; each frame at a fixed level, its slot
+    ;; arrays grown to the largest method that used it), cur the innermost one in use, nil when none, and
+    ;; given back when the call returns (Meth.run) or when an argument jumps before it runs (Rt/args, argsC):
+    ;; no frame and no slot arrays made per call (Go's allocation and collector were a third of the
+    ;; interpreter's time, queue 612). A frame given back has its reference slots cleared (no object kept
+    ;; alive by a returned call, as a frame made per call kept none); a frame taken has its long slots
+    ;; zeroed (as a new one's). The frames an exception leaves taken are given back where it is caught: a
+    ;; catch or finally (Try) and a class defined from bytes' handler unwind to the mark they took on entry,
+    ;; the interpreter's entries from outside it (Meth.invoke, Klass.runClinit), whose own frames are made
+    ;; as before and are not pooled, to theirs on exit. The pool is the thread's, as Thr is.
     (defclass ^:public ^:static Thr
       (field ^:public ^int depth)
-      (field ^:public ^Frame top))
+      (field ^:public ^Frame top)
+      (field ^:public ^Frame cur)
+      (field ^:public ^Frame bottom)
+
+      ;; a frame for a call of m from caller at depth, the one above cur (made when there is none)
+      (method ^:public acquire ^Frame [this ^int nr ^int np ^Meth m ^Frame caller ^int depth]
+        (when (> depth Rt/MAX_DEPTH) (throw (StackOverflowError.)))
+        (let [c cur
+              g (if (some? c) (.-above c) bottom)]
+          (if (nil? g)
+              (let [n (Frame. nr np m caller this depth false)]
+                (set! (.-below n) c)
+                (set! (.-level n) (if (some? c) (unchecked-inc-int (.-level c)) 0))
+                (if (some? c) (set! (.-above c) n) (set! bottom n))
+                (set! cur n)
+                n)
+              (do
+                (when (< (alength (.-r g)) nr) (set! (.-r g) (new Object/1 nr)))
+                (let [p (.-p g)]
+                  (if (< (alength p) np)
+                      (set! (.-p g) (new long/1 np))
+                      (loop [^int i 0]
+                        (when (< i np)
+                          (aset p i 0)
+                          (recur (unchecked-inc-int i))))))
+                (set! (.-meth g) m)
+                (set! (.-caller g) caller)
+                (set! (.-depth g) depth)
+                (set! (.-jump g) 0)
+                (set! (.-jl g) 0)
+                (set! (.-jd g) 0.0)
+                (set! (.-line g) 0)
+                (set! cur g)
+                g))))
+
+      ;; frame g given back (its call returned): the frames from cur down to g
+      (method ^:public release ^void [this ^Frame g]
+        (.unwind this (.-below g)))
+
+      ;; the frames above mark (cur when it was taken; nil: none) given back, their reference slots cleared;
+      ;; nothing when cur is not above it
+      (method ^:public unwind ^void [this ^Frame mark]
+        (let [lv (if (some? mark) (.-level mark) -1)]
+          (when (and (some? cur) (> (.-level cur) lv))
+            (loop [x cur]
+              (when (and (some? x) (> (.-level x) lv))
+                (let [r (.-r x)
+                      n (.-nr (.-meth x))]
+                  (loop [^int i 0]
+                    (when (< i n)
+                      (aset r i nil)
+                      (recur (unchecked-inc-int i)))))
+                (set! (.-jv x) nil)
+                (set! (.-caller x) nil)
+                (recur (.-below x))))
+            (set! cur mark)))))
 
     ;; the interpreted frames of a stack trace (Rt/snapshot): Rt/describe's frames when read
     (defclass ^:public ^:static Snap
@@ -6874,24 +7016,30 @@
       (method ^:public get [this] (Rt/describe frames)))
 
     (defclass ^:public ^:static Frame
-      ;; reference slots and long slots (doubles as their bits)
-      (field ^:public ^:final ^Object/1 r)
-      (field ^:public ^:final ^long/1 p)
+      ;; reference slots and long slots (doubles as their bits); a pooled frame's (Thr.acquire) at least
+      ;; its method's counts
+      (field ^:public ^Object/1 r)
+      (field ^:public ^long/1 p)
       ;; a pending jump (Rt/RETURN, a target's break or recur code) and its value
       (field ^:public ^int jump)
       (field ^:public jv)
       (field ^:public ^long jl)
       (field ^:public ^double jd)
-      (field ^:public ^:final ^int depth)
+      (field ^:public ^int depth)
       ;; the shadow stack (queue 416): the method, the calling frame (for a frame entered from
       ;; outside the interpreter, the thread's top then: the frame that called out, or nil),
-      ;; the thread's state, and whether the frame was entered from outside
-      (field ^:public ^:final ^Meth meth)
-      (field ^:public ^:final ^Frame caller)
+      ;; the thread's state, and whether the frame was entered from outside (such a frame is not
+      ;; pooled, every other one is: queue 613)
+      (field ^:public ^Meth meth)
+      (field ^:public ^Frame caller)
       (field ^:public ^:final ^Thr thr)
       (field ^:public ^:final ^boolean entry)
       ;; the Java line of the frame's latest call (Node.at), 0 when unknown: a stack trace's line
       (field ^:public ^int line)
+      ;; queue 613: a pooled frame's place in its thread's pool (Thr): the frames below and above it, and its level
+      (field ^:public ^Frame below)
+      (field ^:public ^Frame above)
+      (field ^:public ^int level)
       (field ^:static ^:final ^Object/1 NOREFS (new Object/1 0))
       (field ^:static ^:final ^long/1 NOPRIMS (new long/1 0))
 
@@ -7759,14 +7907,18 @@
       (method ^:public eval [this ^Frame f]
         (let [^:mutable r nil
               ^:mutable done false
-              ^:mutable ^Throwable pend nil]
+              ^:mutable ^Throwable pend nil
+              ;; queue 613: the thread's pooled frames in use on entry (Thr.unwind's mark)
+              mark (.-cur (.-thr f))]
           (try
             (try
               (set! r (.eval body f))
               (set! done true)
               (catch Throwable e
-                ;; the shadow stack's top back at this frame (queue 416)
+                ;; the shadow stack's top back at this frame (queue 416), the frames the exception
+                ;; left taken given back (queue 613)
                 (set! (.-top (.-thr f)) f)
+                (.unwind (.-thr f) mark)
                 (let [^:mutable ^int i -1]
                   (loop [^int k 0]
                     (when (< k (alength classes))
@@ -7781,6 +7933,7 @@
             (catch Throwable e
               (when (nil? fin) (throw e))
               (set! (.-top (.-thr f)) f)
+              (.unwind (.-thr f) mark)
               (set! pend e)))
           (when (some? fin)
             (if (some? pend)
@@ -7949,11 +8102,14 @@
       ;; it by this method's Go frame: queue 416)
       (method ^:public runClinit ^void [this]
         (let [t (Rt/enter)
+              mark (.-cur t)
               f (Frame. clinitR clinitP (Meth. this "<clinit>" "()V" 8) (.-top t) t (.-depth t) true)]
           (set! (.-top t) f)
           (try
             (.exec clinit f)
-            (finally (set! (.-top t) (.-caller f)))))))
+            (finally
+              (set! (.-top t) (.-caller f))
+              (.unwind t mark))))))
 
     ;; a method (or constructor) of an interpreted class
     (defclass ^:public ^:static Meth
@@ -8005,10 +8161,11 @@
         (when (nil? body)
           (throw (AbstractMethodError. (java-str (.-name k) "." name desc)))))
 
-      ;; a new frame for a call from frame f
+      ;; a frame for a call from frame f, its thread's pooled one (Thr.acquire, queue 613)
       (method ^:public frame ^Frame [this ^Frame f]
         (.ensure this)
-        (Frame. nr np this f (.-thr f) (unchecked-inc-int (.-depth f)) false))
+        (let [t (.-thr f)]
+          (.acquire t nr np this f (unchecked-inc-int (.-depth f)))))
 
       ;; stores argument i (an object) in its slot, converted to the parameter's type
       (method ^:public arg ^void [this ^Frame f ^int i v]
@@ -8019,7 +8176,8 @@
             (aset (.-r f) s v))))
 
       ;; runs the body in frame f (receiver and arguments stored): the result by kind. f is
-      ;; the thread's top while the body runs, its caller again when it returns (queue 416)
+      ;; the thread's top while the body runs, its caller again when it returns (queue 416); a
+      ;; pooled frame (not entry) is given back to its thread once the result is read (queue 613)
       (method ^:public run [this ^Frame f]
         (switch (Rt/kind ret)
           \J (Rt/box ret (.runJ this f))
@@ -8029,27 +8187,34 @@
             (set! (.-top t) f)
             (let [v (.eval body f)]
               (set! (.-top t) (.-caller f))
-              (if (== (.-jump f) Rt/RETURN) (.-jv f) v)))))
+              (let [r (if (== (.-jump f) Rt/RETURN) (.-jv f) v)]
+                (when (not (.-entry f)) (.release t f))
+                r)))))
 
       (method ^:public runJ ^long [this ^Frame f]
         (let [t (.-thr f)]
           (set! (.-top t) f)
           (let [v (.evalJ body f)]
             (set! (.-top t) (.-caller f))
-            (if (== (.-jump f) Rt/RETURN) (.-jl f) v))))
+            (let [r (if (== (.-jump f) Rt/RETURN) (.-jl f) v)]
+              (when (not (.-entry f)) (.release t f))
+              r))))
 
       (method ^:public runD ^double [this ^Frame f]
         (let [t (.-thr f)]
           (set! (.-top t) f)
           (let [v (.evalD body f)]
             (set! (.-top t) (.-caller f))
-            (if (== (.-jump f) Rt/RETURN) (.-jd f) v))))
+            (let [r (if (== (.-jump f) Rt/RETURN) (.-jd f) v)]
+              (when (not (.-entry f)) (.release t f))
+              r))))
 
       (method ^:public runV ^void [this ^Frame f]
         (let [t (.-thr f)]
           (set! (.-top t) f)
           (.exec body f)
-          (set! (.-top t) (.-caller f))))
+          (set! (.-top t) (.-caller f))
+          (when (not (.-entry f)) (.release t f))))
 
       ;; a call from outside the interpreter: o the receiver (nil for a static method), the
       ;; arguments boxed; the result boxed
@@ -8058,6 +8223,7 @@
         (when isStatic (.init k))
         (let [d (Rt/enter)
               depth (.-depth d)
+              mark (.-cur d)
               f (Frame. nr np this (.-top d) d (unchecked-inc-int depth) true)]
           (when (>= self 0) (aset (.-r f) self o))
           (Meth/capture this f o)
@@ -8070,7 +8236,9 @@
             (.run this f)
             (finally
               (set! (.-depth d) depth)
-              (set! (.-top d) (.-caller f))))))
+              (set! (.-top d) (.-caller f))
+              ;; queue 613: the pooled frames an exception left taken given back
+              (.unwind d mark)))))
 
       ;; a lambda's method: the captured values from the lambda object's fields
       (method ^:public ^:static capture ^void [^Meth m ^Frame f o]
@@ -8249,6 +8417,8 @@
       ;; the last receiver class and its method (one object: threads read it whole)
       (field ^VCache cache)
       (field ^:final ^Cell argc)
+      ;; rm is Object.clone (an interpreted object's clone without an override: Rt/cloneOf)
+      (field ^:final ^boolean objClone)
       (constructor ^:public [this ^char t ^String key ^java.lang.reflect.Method rm ^Node target
                              ^Node/1 args ^char/1 ptypes]
         (set! (.-t this) t)
@@ -8257,7 +8427,9 @@
         (set! (.-target this) target)
         (set! (.-args this) args)
         (set! (.-ptypes this) ptypes)
-        (set! (.-argc this) (Cell/of args)))
+        (set! (.-argc this) (Cell/of args))
+        (set! (.-objClone this) (and (some? rm) (identical? (.getDeclaringClass rm) Object)
+                                     (.equals (.getName rm) "clone"))))
       ;; the interpreted method for receiver o, or nil
       (method ^:public lookup ^Meth [this o]
         (let [k (.klassOf Rt/HOST o)
@@ -8276,8 +8448,12 @@
           (when (>= (.-self m) 0) (aset (.-r g) (.-self m) o))
           (Meth/capture m g o)
           g))
-      ;; a reflective call (the receiver and the method's arguments evaluated)
+      ;; a reflective call (the receiver and the method's arguments evaluated); its result in the
+      ;; host's convention (Host.rawJ, rawD, rawL read it): the typed call of rm (Rt/callWorld, queue
+      ;; 613), else (no rm, Object.clone) boxed
       (method ^:public reflect [this o ^Frame f]
+        (when (and (some? rm) (not objClone))
+          (return (Rt/callWorld rm o argc (alength args) ptypes f this)))
         (let [vs (Rt/boxedC argc (alength args) ptypes f)]
           (when (nil? vs) (return nil))
           (.at this f)
@@ -8308,9 +8484,8 @@
                     (catch Throwable e (throw (Rt/unwrap e)))))))
             (throw (AbstractMethodError. (java-str (.getName (.getClass o)) "." key))))
           ;; Object.clone of an interpreted object (this.clone() without an override)
-          (when (and (identical? (.getDeclaringClass rm) Object) (.equals (.getName rm) "clone"))
-            (let [c (Rt/cloneOf o)]
-              (when (some? c) (return c))))
+          (let [c (Rt/cloneOf o)]
+            (when (some? c) (return c)))
           (.invoke Rt/HOST rm o vs)))
       (method ^:public eval [this ^Frame f]
         (let [o (.eval target f)]
@@ -8321,7 +8496,8 @@
             (if (some? m)
                 (let [g (.enter this m o f)]
                   (if (Rt/argsC m argc f g) (do (.at this f) (.run m g)) nil))
-                (.reflect this o f)))))
+                (let [v (.reflect this o f)]
+                  (if (== (.-jump f) 0) (.rawL Rt/HOST v) nil))))))
       (method ^:public evalJ ^long [this ^Frame f]
         (let [o (.eval target f)]
           (when (not (== (.-jump f) 0)) (return 0))
@@ -8331,11 +8507,12 @@
             (if (and (some? m) (== (Rt/kind (.-ret m)) \J))
                 (let [g (.enter this m o f)]
                   (if (Rt/argsC m argc f g) (do (.at this f) (.runJ m g)) 0))
-                (let [v (if (some? m)
-                            (let [g (.enter this m o f)]
-                              (if (Rt/argsC m argc f g) (do (.at this f) (.run m g)) nil))
-                            (.reflect this o f))]
-                  (if (== (.-jump f) 0) (Rt/toJ v) 0))))))
+                (if (some? m)
+                    (let [g (.enter this m o f)
+                          v (if (Rt/argsC m argc f g) (do (.at this f) (.run m g)) nil)]
+                      (if (== (.-jump f) 0) (Rt/toJ v) 0))
+                    (let [v (.reflect this o f)]
+                      (if (== (.-jump f) 0) (.rawJ Rt/HOST v) 0)))))))
       (method ^:public evalD ^double [this ^Frame f]
         (let [o (.eval target f)]
           (when (not (== (.-jump f) 0)) (return 0.0))
@@ -8345,11 +8522,12 @@
             (if (and (some? m) (== (Rt/kind (.-ret m)) \D))
                 (let [g (.enter this m o f)]
                   (if (Rt/argsC m argc f g) (do (.at this f) (.runD m g)) 0.0))
-                (let [v (if (some? m)
-                            (let [g (.enter this m o f)]
-                              (if (Rt/argsC m argc f g) (do (.at this f) (.run m g)) nil))
-                            (.reflect this o f))]
-                  (if (== (.-jump f) 0) (Rt/toD v) 0.0)))))))
+                (if (some? m)
+                    (let [g (.enter this m o f)
+                          v (if (Rt/argsC m argc f g) (do (.at this f) (.run m g)) nil)]
+                      (if (== (.-jump f) 0) (Rt/toD v) 0.0))
+                    (let [v (.reflect this o f)]
+                      (if (== (.-jump f) 0) (.rawD Rt/HOST v) 0.0))))))))
 
     ;; a call by reflection: a static method (target nil) or a method of a class that is not
     ;; interpreted
@@ -8368,16 +8546,22 @@
         (set! (.-args this) args)
         (set! (.-ptypes this) ptypes)
         (set! (.-argc this) (Cell/of args)))
-      (method ^:public eval [this ^Frame f]
+      ;; the call's result in the host's convention (Rt/callWorld, queue 613), nil when it jumped
+      (method ^:public world [this ^Frame f]
         (let [o (if (some? target) (.eval target f) nil)]
           (when (not (== (.-jump f) 0)) (return nil))
           (.at this f)
           (when (and (some? target) (nil? o)) (throw (NullPointerException.)))
-          (let [vs (Rt/boxedC argc (alength args) ptypes f)]
-            (if (nil? vs)
-                nil
-                (do (.at this f)
-                    (.invoke Rt/HOST rm o vs)))))))
+          (Rt/callWorld rm o argc (alength args) ptypes f this)))
+      (method ^:public eval [this ^Frame f]
+        (let [v (.world this f)]
+          (if (== (.-jump f) 0) (.rawL Rt/HOST v) nil)))
+      (method ^:public evalJ ^long [this ^Frame f]
+        (let [v (.world this f)]
+          (if (== (.-jump f) 0) (.rawJ Rt/HOST v) 0)))
+      (method ^:public evalD ^double [this ^Frame f]
+        (let [v (.world this f)]
+          (if (== (.-jump f) 0) (.rawD Rt/HOST v) 0.0))))
 
     ;; a super call of Object's toString, hashCode, equals or clone
     (defclass ^:public ^:static ObjectCall
@@ -9333,6 +9517,22 @@
       (method ^:public invoke [this ^java.lang.reflect.Method m o ^Object/1 args]
         (Evaluator/invokeDirect m o args))
 
+      ;; queue 613: the typed calls (Host.call0-3), m's invoker given the arguments as its Go values and
+      ;; its result as it returns it (a primitive unboxed), read by rawJ, rawD, rawL (a box too)
+      (method ^:public call0 [this ^java.lang.reflect.Method m o]
+        (Evaluator/invokeTyped0 m o))
+      (method ^:public call1 [this ^java.lang.reflect.Method m o ^char t0 ^long j0 ^double d0 a0]
+        (Evaluator/invokeTyped1 m o t0 j0 d0 a0))
+      (method ^:public call2 [this ^java.lang.reflect.Method m o ^char t0 ^long j0 ^double d0 a0
+                              ^char t1 ^long j1 ^double d1 a1]
+        (Evaluator/invokeTyped2 m o t0 j0 d0 a0 t1 j1 d1 a1))
+      (method ^:public call3 [this ^java.lang.reflect.Method m o ^char t0 ^long j0 ^double d0 a0
+                              ^char t1 ^long j1 ^double d1 a1 ^char t2 ^long j2 ^double d2 a2]
+        (Evaluator/invokeTyped3 m o t0 j0 d0 a0 t1 j1 d1 a1 t2 j2 d2 a2))
+      (method ^:public rawJ ^long [this v] (Evaluator/rawJ v))
+      (method ^:public rawD ^double [this v] (Evaluator/rawD v))
+      (method ^:public rawL [this v] (Evaluator/rawBox v))
+
       (method ^:public adaptFn [this ^Class c o] (Reflector/boxArg c o))
 
       (method ^:public objectMethod [this ^String name o arg]
@@ -10203,6 +10403,25 @@
     ;; exception propagating unwrapped (jrt's natives.ae)
     (method ^:public ^:static ^:native invokeDirect [^java.lang.reflect.Method m target
                                                      ^Object/1 args])
+
+    ;; queue 613: the interpreter's typed call of a resolved method (CF$Rt/callWorld): as invokeDirect,
+    ;; argument i its parameter type's char ti and its value a long ji (I J S B C Z), a double di (F D)
+    ;; or the object ai, converted to the parameter as invokeDirect converts a box, without the box; the
+    ;; result as the invoker returns it (a primitive as its Go value), which rawJ, rawD and rawBox read
+    ;; (as they read a box) (jrt's natives.ae)
+    (method ^:public ^:static ^:native invokeTyped0 [^java.lang.reflect.Method m target])
+    (method ^:public ^:static ^:native invokeTyped1 [^java.lang.reflect.Method m target
+                                                     ^char t0 ^long j0 ^double d0 a0])
+    (method ^:public ^:static ^:native invokeTyped2 [^java.lang.reflect.Method m target
+                                                     ^char t0 ^long j0 ^double d0 a0
+                                                     ^char t1 ^long j1 ^double d1 a1])
+    (method ^:public ^:static ^:native invokeTyped3 [^java.lang.reflect.Method m target
+                                                     ^char t0 ^long j0 ^double d0 a0
+                                                     ^char t1 ^long j1 ^double d1 a1
+                                                     ^char t2 ^long j2 ^double d2 a2])
+    (method ^:public ^:static ^:native rawJ ^long [v])
+    (method ^:public ^:static ^:native rawD ^double [v])
+    (method ^:public ^:static ^:native rawBox [v])
 
     ;; a hinted call of method m (parameter types ps) on target (nil: static) with the
     ;; evaluated arguments: what Reflector.invokeMatchingMethod does with the one method,
