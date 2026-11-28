@@ -15068,7 +15068,20 @@
                     r (if (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (abi/mptr? (abi/unq t)) (some-> a :ty abi/unq abi/mptr?)
                                (= (boolean (abi/fn? (:to (abi/unq t)))) (boolean (abi/fn? (:to (abi/unq (:ty a)))))))
                         {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr}
-                        (cast-expr ctx t a true))]
+                        ;; (cpp-read-tail, the checker: a C-style cast of a pointer to member of a derived class D to one of its
+                        ;; base B while D is incomplete -- within its own member-specification -- is no static_cast, which needs D
+                        ;; complete ([expr.static.cast]/12), so the reinterpret_cast [expr.cast]/4.4 takes: no constant expression,
+                        ;; cpp0x/ptrmem-cst1.C's `(int B::*) &C::k` in C)
+                        (if (and (checking?) (= "CStyleCastExpr" (:kind n)) (abi/mptr? (abi/unq t)) (some-> a :ty abi/unq abi/mptr?)
+                                 (= (boolean (abi/fn? (:to (abi/unq t)))) (boolean (abi/fn? (:to (abi/unq (:ty a))))))
+                                 (let [fc (:cls (abi/unq (:ty a))) tc (:cls (abi/unq t)) c (abi/cls fc)]
+                                   (and fc tc (not= fc tc) c (abi/derived-from? fc tc)
+                                        (or (:defining c) (not (:complete c))
+                                            ;; (a member static_assert-declaration, analyzed once its class is complete, is in its
+                                            ;; member-specification, no complete-class context: [class.mem.general]/7)
+                                            (and (:cx-sassert-member ctx) (:cls ctx) (contains? (set (cx-enclosing-classes (:cls ctx))) fc))))))
+                          {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr :cx-reinterpret true}
+                          (cast-expr ctx t a true)))]
                 ;; (h-cpp-consteval, the checker: a reinterpret_cast's own conversion, marked for the constant evaluation)
                 (cond
                   (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (#{:cast :reinterpret-lv} (:op r))
@@ -18462,7 +18475,7 @@ protected:
                           ;; (CX12, the checker: a namespace-scope static_assert)
                           :sassert (if-let [h *on-refusal*]
                                      (try (check-static-assert! (cond-> {:scope (:scope id) :statics (atom [])}
-                                                                  (:member id) (assoc :cls (:cls (:scope id))))
+                                                                  (:member id) (assoc :cls (:cls (:scope id)) :cx-sassert-member true))
                                                                 (:node id))
                                           (catch arbace.lang.ExceptionInfo e
                                             ;; (queue 526: and a main file's other recoverable refusal, without a rule)
@@ -18470,7 +18483,10 @@ protected:
                                                            (and *cx-dropped* (cx-recoverable? e) (some-> (:node id) header-node? not))))
                                                   (throw e)
                                                   ;; (a member's: its failure alone, any other refusal the slice's)
-                                                  (and (:member id) (not= "codegen: static assertion failed" (.getMessage e))) nil
+                                                  ;; (cpp-read-tail: but a reinterpret_cast's, no constant expression whatever the class's
+                                                  ;; completeness, cpp0x/ptrmem-cst1.C)
+                                                  (and (:member id) (not= "codegen: static assertion failed" (.getMessage e))
+                                                       (not (re-find #"'reinterpret_cast' is not a constant expression" (str (.getMessage e))))) nil
                                                   :else (h e (some-> *at* deref)))))
                                      nil)
                           :var (let [v (var* id)]
