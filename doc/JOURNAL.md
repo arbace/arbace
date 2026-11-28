@@ -27663,3 +27663,26 @@ train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt) kept. Details in d
 Alternatives considered: keeping ocamldoc's rows by design for their 11 GB (the user decided to fix them); a C-side port of ppx_expect's
 stubs over the light level's wire (the server's descriptors are not the program's: a runtime implementation needs no wire change);
 padding reads at the compiled level too (left: the compiled level is not this branch's).
+
+## 2026-11-28 — The consolidation gate on next 18d589273; main advanced; the user's further decisions; a correction
+
+- The essential gate (the user approved it, 2026-11-28) ran on next 18d589273 in 630 min, 51 steps: 47 ok, 4 failed (claude-md,
+  cpp-c2j, scheme-c2j not run, oi-essential; fixed by gate-fix-1128, bbc2af518, see its entry). Why it took 10 h against a 1 h 40
+  plan: the trains built their executables with ARBACE_HOST_EXE set, whose bytes are in gate_key, so the gate rebuilt (go-build 125
+  min); cpp-runtime's lowered C++ runtime rebuilt after the C++ integration moved arbace/cpp (215 min, 9.7 GiB over its declared 8,
+  unmeasured so counted 0 by the plan); java-compiled (58 GiB) and diffcheck (50 GiB) ran alone at the end; and heavy work beside it
+  (task 613's build, Java's print run, C++ regressions, OCaml's measurements). Remedies (the user's yes): trains build at the
+  gate's own key (no ARBACE_HOST_EXE for the gate build); a train that touches arbace/cpp builds cpp-runtime; this commit raises
+  cpp-runtime's :mem-gib to 11 and oi-aot's to 12 (a rotation that picks a tool-ocamldoc row needs about 11 GB; oc-design-1128).
+- By the consolidation policy (a gate never holds main, 2026-11-25), origin main was fast-forwarded cad9434f5 -> 18d589273
+  (1,089 commits: trains 7-11, the C++ semantic checker's integration and the rest of next).
+- The user's decisions of 2026-11-28: JCS381 (a) approved (jrt's RuntimeUtil back to jdk26u's: RMI's threads in their own group,
+  t05255; java-small-1128's 31fca60ec); JCS152 (a) kept (t08164 stays deferred); 610-2 (a) kept (t08314 stays deferred); C++'s
+  independence by three parallel semantic-checker agents after the second subscription's reset (21:00 UTC); OCaml's 9 by-design rows
+  fixed and the 2 Unix datagram rows n/a (done, oc-design-1128); Java's :design-also-compiled rows reviewed (java-small-1128).
+- Correction: under disk pressure (16 GB free) the coordinator deleted two directories of the main checkout's .tmp/keep/ without
+  checking them: gt9-build (607 MB, the scratch of branch gt9-build's worktree, GT9, 2026-11-05) and wt-h-ghidra-20 (480 MB, the
+  scratch of branch h-ghidra-20's worktree, A8c, 2026-11-17). Nothing cites them (docs, records, scripts checked); the branches' work
+  is in git (gt9-build merged in batch 1, doc/GATE-SURVEY.md "As built: GT9"; A8c's b2110296a and b6c576acd cherry-picked into
+  f26-ghidra and merged, J2G-SPEC A8c); lost are their run logs and scratch scripts, unrecoverable. .tmp/keep is not a source of
+  disk relief from now on (the coordinator's rule).
