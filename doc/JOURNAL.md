@@ -27547,3 +27547,71 @@ gate's, not this train's).
   --full and nightly Python steps cover them when gates resume. Alternative not taken: a 529-module records run (about 8 h).
 - The user approved the consolidation gate on next (the essential gate) and task 613 (Java's interpreter call path, 612-2 (b))
   to start now.
+
+## 2026-11-28 — C++ read independence: templates, deduction and the rows between the areas (cpp-sema-tmpl-1128): own passes 3,481 -> 3,569, read 0.943 -> 0.950
+
+Branch `cpp-sema-tmpl-1128` (host agent, off mac/next `95431faa4`, mac/next's `18d589273` merged in), round 2 of the semantic
+checker, one agent over the 697 counted rows the three areas had left (624 clang passes, 73 clang fails): templates before
+instantiation, template argument deduction (overload-set arguments, [temp.deduct.call]/6; packs), packs of an enclosing
+template's member templates, deduced return types, CTAD and variable templates' placeholders, and the rows the areas had passed
+between them (parse/non-dependent2.C and lookup/friend7.C taken; template/partial19.C and lookup/hidden-class17.C left). The rules,
+each from the standard's text, are doc/cpp/CPP-SURVEY.md's "As built: cpp-sema-tmpl" (arbace/cpp/sema.ae, template.ae,
+arbace/repr/cpp/diag.ae, parse.ae); 48 commits, a rule or a few each; the rows test/cpp/sema-pass-tmpl.txt.
+- Method: each candidate read against its dg lines (.tmp/bin/dm, the earlier passes' tool), probes of each rule's valid forms
+  (.tmp/p/ok*.C, none diagnosed), the candidates' diagnostics compared run to run.
+- Checked: r1 (4,281 files, at `591883154`, the first two commits): 21 gained, pr89900-1.C lost to the pre-C++20 template-id
+  rule (fixed, `8fca4a22a`) and seven to the read's cap under load. Then r2 queued on the big lock for four hours behind task
+  613's build and the consolidation gate (the coordinator's word: not freed), the rules going on meanwhile, each checked by the
+  dm tool over all 3,481 recorded own passes against the base `95431faa4` (four full comparisons and per-rule subsets: three
+  changed files fixed before r2, template/defarg13.C losing an extra line alone); the regression's worktree held at the last
+  verified commit until the lock came, so r2 ran the branch's head `99a0868e3`: 88 gained, 0 recorded passes lost but six read
+  timeouts (abi/mangle41.C, cpp0x/udlit-suffix-neg.C, cpp1z/constexpr-asm-3.C, cpp23/elision3.C, lookup/missing-std-include-3.C,
+  cpp2a/concepts-pr67774.C), rerun one thread at a time (t3): the five first passes; cpp2a/concepts-pr67774.C timed out again there and alone (t4, 301 s under the host's load of 63; 246 s at the head and 251 s at the base side by side in the dm tool: the load's, not the rules'), a pass alone when the load fell to 8 (t5). The dg negative control (dr2082-vs-dr1423) failed as it
+  must.
+- Recorded from r2, t3 and t5 (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`, each merging its rows):
+  test/cpp/check-dg-own-linux-amd64.edn own passes 3,481 -> 3,569 (85 counted rows, three :na or dialect-out ones);
+  `bin/crops-score --record`: C++ read independence 0.943 -> 0.950 ((1934 + 3569 + 0.5 x 612) / 6115, the three :na and
+  dialect-out rows that now pass counted as passes), the crop's 0.9886 -> 0.9900, completeness 0.9971 unchanged; `bin/reap
+  --record` unchanged (the rows were clang's passes, the read cell 6,205 / 0 / 73); `--judge --strict`, `bin/records-check`,
+  `bin/markers-check`: 0 problems.
+- Left: 612 counted rows, 539 clang passes and 73 clang fails; templates before instantiation the largest kind still,
+  then member class templates' partial specializations and out-of-class definitions in an instance, CTAD's aggregate and explicit
+  guides, lambdas' requires-clauses in an instance, overload sets' addresses against a deduced return (the survey's "Left").
+Alternatives: recording from the dm comparison and r1 while r2 waited (refused, the coordinator's word: the dg record's rows come
+from a real dg run); freeing the big lock (refused: task 613's build ahead of it, approved by the user this morning); a general
+definition-time analysis of templates (not taken in this round: the checker has no dependent analysis of a template's body, and
+the rows it would move are one or two a construct).
+
+## 2026-11-28 — The consolidation gate's fixes (next 18d589273's essential gate: 51 steps, 4 failed)
+
+Main was fast-forwarded to 18d589273 by the consolidation policy; the four failures fixed on gate-fix-1128 (from mac/next 3d88bcbc5,
+the C++ round 2 on top of the gated commit), each step's own command rerun by hand in the worktree:
+- claude-md ("arbace_crop_paths' Go forms: CLAUDE.md only: pybz2 pylzma pyzstd"): py-speed-1126 (e67580063) listed _bz2's, _lzma's
+  and _zstd's glue in goi's table (shutil imports them in every process) and moved them from `arbace_crop_paths` to
+  `arbace_runtime_not`; CLAUDE.md's lazy modules now `go/arbace/{pyssl,pysqlite3}`, the three named beside them as listed in goi's
+  table and out of `arbace_runtime_key` alone. `test/docs/claude-md-test.bash`: ok.
+- cpp-c2j (9 reflection warnings, all `arbace/cpp/sema.ae`, from the cpp-sema rounds): hints only, no behaviour changed: the word
+  regexps' `ConcurrentHashMap` at its `.get`/`.put`, `bc-put!`'s bit boxed (`Long/valueOf`, what the reflective `aset` stored),
+  `bc-int`'s two `BigInteger` bindings, and `^Throwable` on the two `.getMessage` calls (nsdmi-guard's rethrow, cx-access-deleted?).
+  `bin/repr-cpp c2j-check`: ok, 35 of 35 sources, 0 reflection warnings. template.ae, diag.ae and parse.ae had none in this tree.
+- scheme-c2j (not run after cpp-c2j): `bin/repr-scheme c2j-check`: ok, 23 of 23 sources.
+- oi-essential ("oi: pins: not attested"): queues 603 and 604 (89b381f6c, 45fb9d2ab) took statmemprof/{discard_in_callback,
+  exception_comballoc,intern,stop_start_in_callback} and parallel/mctest's pins out of aot-known.edn (they pass at the light level),
+  their attested rows stayed. Re-attested by bin/oi's procedure: `bin/oi check --aot --only-list` (struct_include_optimisation) and
+  `bin/oi suite check --aot --only-list` (optargs, recvfrom_linux, recvfrom_unix), each digest the pin's prefix, then `bin/oi pins
+  --attest`: 4 attested, keys aot-program=804500c4a361 aot-suite=f8b8b9332325 (the tool rewrites the file: the earlier notes are in
+  its history). The "1 results differ" line is not a failure: effects/backtrace passes on the native path and check-oi.edn holds
+  ocamlc's path's class (header: ocamlrunparam ,b=1), a CHANGED note the check prints by design (`|| true`); re-recording ocamlc's path
+  is the oracle tier's (`--ocdump`), not done.
+- oi-essential, behind the pins: with them attested `bin/oi divergences` and `divergences --aot` failed on warnings/mnemonics
+  ("fail status 2, ocamlc 0" and "ocamlopt 0", not in a class), hidden since 2026-11-22 (the step's last pass is 11-21's, every
+  later run stopped at the pins). Queue 515 (5fd3a04d9) made mnemonics pass on the native path and removed :compiler-of-the-tree
+  from divergences.edn and divergences-aot.edn, but re-recorded only the native records; `bin/oi divergences` judges the oracle
+  path's records (check-oi.edn, check-aot.edn), whose row is the one made before it. Re-recording that row (`bin/oi check --ocdump
+  --record --only-list`) is refused here: the host's OCaml is 5.5.2, ocdump pins 5.5.0. So the class is restored in both files for
+  that row alone, its why saying so, until the oracle tier records the two files again; the native records and the REAP cells are
+  unchanged (`bin/reap`: 56 of 56 cells, 0 problems; `bin/crops-score --judge --strict`: 0 problems). The oi-essential command
+  then passes: exit 0, 0 failing in each of the four judgments, 4 pins attested (a note: the program run's key moved after the
+  attest, 804500c4a361 -> 72244d435619, the essential check's own run of the corpus file; notes do not fail).
+Alternatives: removing the stale rows by hand with a note (the 2026-11-25 fix's way; not taken: the tool's own --attest from runs of
+the current key was cheap here, four programs).

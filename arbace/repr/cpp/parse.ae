@@ -286,6 +286,8 @@
 ;; template, never in a local class): the depth of the parameter-declaration-clauses being read (a function type's own parameter
 ;; of a parameter is depth 2) and the declaration's depth-1 `auto` tokens, judged once its declarator is read
 (def ^:dynamic *param-depth* 0)
+;; (cpp-sema-tmpl: a type-id's or a non-type template parameter's declarator, whose function types' parameters take no placeholder)
+(def ^:dynamic *no-auto-params* false)
 (def ^:dynamic *auto-params* nil)
 ;; (cpp-def3: true while a lambda-declarator's parameter-declaration-clause is parsed)
 (def ^:dynamic *lambda-params* false)
@@ -680,12 +682,43 @@
                                      (and first? (not member) (or (nil? e) (and (= :fn (:k e)) (not (:tmpl e))))
                                           (t= (tok-at p (inc (long lt))) "("))
                                      (and member (contains? ^HashSet (stv p MTMPL) s) (t= (tok-at p (inc (long lt))) "("))))
+                   ;; (cpp-sema-tmpl: from C++20 ([temp.names]/3, P0846), an unqualified name lookup finds functions alone for
+                   ;; followed by < is a template-name, the < a template argument list's: none closing it, `f < a;` of a function f,
+                   ;; is GCC's "invalid template-argument-list" error, at the name; cpp2a/fn-template2.C)
+                   _ (when (and (nil? lt) (is? p "<") first? (not member) (not tkw) (>= (.-year p) 2020) (= mode :parse) (empty? parts) (not g)
+                                (map? e) (= :fn (:k e)) (not (:tmpl e)) (not (skim? p)) (main-tok? p i))
+                       (soft-diag! p i (str "invalid template-argument-list for '" s "'")))
+                   ;; (cpp-sema-tmpl: before C++20 ([temp.names]/3 of C++17, P0846 not yet), an unqualified name lookup does not
+                   ;; find followed by < is no template-name: `f<3>(s)` is `f < 3 > (s)`, GCC's "'f' was not declared in this
+                   ;; scope", at the name -- the template-id read on as clang's extension; parse/fn-template2.C)
+                   _ (when (and lt first? (not member) (not tkw) (nil? e) (< (.-year p) 2020) (= mode :parse) (empty? parts) (not g)
+                                (t= (tok-at p (inc (long lt))) "(") (not (skim? p)) (main-tok? p i)
+                                ;; (not a name a namespace-scope template declaration of the file's top level declares, its declaration
+                                ;; the one in error: cpp0x/pr89900-1.C's `fk<int> (0)` after fk's undeclared parameter type)
+                                (not (let [src (str (.-src p))
+                                           m (re-matcher (re-pattern (str "\\btemplate\\s*<[^;{}]*?>[^;{}]*?\\b" (java.util.regex.Pattern/quote s) "\\s*\\(")) src)]
+                                       (loop []
+                                         (if (.find m)
+                                           (let [st (.start m)
+                                                 d (loop [k 0 d 0] (if (>= k st) d (let [c (.charAt src k)] (recur (inc k) (cond (= c \{) (inc d) (= c \}) (dec d) :else d)))))]
+                                             (if (zero? (long d)) true (recur)))
+                                           false)))))
+                       (soft-diag! p i (str "'" s "' was not declared in this scope")))
                    [args ab ae] (when tmpl?
                                   (let [ab (ix p)]
                                     (if (= mode :parse)
                                       (let [as (parse-template-args p e)] [as ab (last-ix p)])
                                       (do (seek! p (inc (long lt))) [nil ab lt]))))
                    part (cond-> {:s s :i i} tmpl? (assoc :args (or args []) :ab ab :ae ae) tkw (assoc :tkw true))]
+               ;; (cpp-sema-tmpl: [temp.names]/? with [temp.local]/1, a class template's name is a type only as its own
+               ;; injected-class-name: as a nested-name-specifier elsewhere, `A::a(2)` of `template<typename TYPE> struct A`, GCC's
+               ;; "'template<class TYPE> struct A' used without template arguments", at the name; cpp0x/decltype43.C)
+               ;; (the first part alone: a later one may be a member class a template's scope gives, parse/pr70635.C's
+               ;; `A < T >::B::type`)
+               _ (when (and (not tmpl?) (is? p "::") (= mode :parse) (not tkw) first? (empty? parts) (map? e) (:tmpl e) (:class e) (not (:inj e)) (not (:inj-full e))
+                            (not (:tparam e)) (not (skim? p)) (main-tok? p i)
+                            (not-any? #(= s (:name %)) (stv p CLS)))
+                   (soft-diag! p i (str "'" s "' used without template arguments")))
                (if (and (is? p "::") (not (is-at? p 1 "*")) (let [^T n (nxt p 1)] (or (identical? :id (.-k n)) (t= n "template") (t= n "~") (t= n "operator"))))
                  (do (adv! p) (recur (conj parts part) (if (or first? qe) e nil)))
                  {:g g :parts (conj parts part) :b b :e (last-ix p) :ent e :q qe})))
@@ -833,7 +866,9 @@
               ;; cpp-read (2026-11-22): [temp.arg]/1, an argument's kind is its parameter's: a type-id for a non-type parameter, or
               ;; a literal or a variable for a type parameter, of a class or alias template: GCC's "type/value mismatch at argument
               ;; N in template parameter list for 'X'", at the argument
-              _ (when (and tmpl (type-ent? tmpl) (seq (:tps tmpl)) (not (skim? p)) (main-tok? p b))
+              ;; (cpp-sema-tmpl: not a template with a pack expansion of an enclosing pack among its parameters, :_pexp, whose
+              ;; arguments' places the instance's pack fixes)
+              _ (when (and tmpl (type-ent? tmpl) (seq (:tps tmpl)) (not-any? :_pexp (:tps tmpl)) (not (skim? p)) (main-tok? p b))
                   (let [tps (vec (:tps tmpl)) i (count out)
                         pi (first (keep-indexed (fn [j t] (when (:isParameterPack t) j)) tps))
                         tp (if (and pi (>= i (long pi))) (tps pi) (get tps i))
@@ -849,7 +884,9 @@
                                                                            "CXXBoolLiteralExpr" "CXXNullPtrLiteralExpr"} (:kind x))
                                                               (and (= "DeclRefExpr" (:kind x)) (not defining)
                                                                    (let [en (lookup (scope p) (str (get-in x [:referencedDecl :name])))]
-                                                                     (and (= :var (:k en)) (not (:tparam en)))))))
+                                                                     ;; (cpp-sema-tmpl: a non-type template parameter's name too, a pack's
+                                                                     ;; expansion among them: cpp0x/variadic156.C's V<Is...> for V<class>)
+                                                                     (and (= :var (:k en)) (or (not (:tparam en)) (some? (:ty en))))))))
                               false)]
                     (when bad
                       (soft-diag! p b (str "type/value mismatch at argument " (inc i) " in template parameter list for '" (:name tmpl) "'")))
@@ -860,7 +897,15 @@
                                (re-find #"[*&]" (str (get-in tp [:type :qualType]))))
                       (soft-diag! p b (str "'" (tok-text p b (long (:e a))) "' is not a valid template argument for type '"
                                            (get-in tp [:type :qualType]) "' because string literals can never be used in this context")))))
-              _ (when (and tmpl (= :expr (:k a)) (seq (:tps tmpl)) (not (skim? p)) (main-tok? p b))
+              ;; (cpp-sema-tmpl: C++03's [expr.const]/1, an integral constant expression uses no comma operator outside a sizeof:
+              ;; a template argument `(3, 2)` before C++11 is GCC's error, at the argument; parse/template7.C)
+              _ (when (and (= :expr (:k a)) (< (.-year p) 2011) (not (skim? p)) (main-tok? p b)
+                           ((fn walk [m] (and (map? m) (not= "UnaryExprOrTypeTraitExpr" (:kind m)) (not= "LambdaExpr" (:kind m))
+                                              (or (and (= "BinaryOperator" (:kind m)) (= "," (:opcode m)))
+                                                  (some walk (:inner m)))))
+                            (:x a)))
+                  (soft-diag! p b "a comma operator cannot appear in a constant-expression"))
+              _ (when (and tmpl (= :expr (:k a)) (seq (:tps tmpl)) (not-any? :_pexp (:tps tmpl)) (not (skim? p)) (main-tok? p b))
                   (nttp-arg-check! p a (get (vec (:tps tmpl)) (count out))))
               ;; (queue 601: [temp.arg.template]/3, a template template parameter whose own template-parameter-list is erroneous
               ;; (`template<void> class`, a pack not last) matches no argument: GCC's "type/value mismatch at argument N in
@@ -1596,6 +1641,12 @@
       []
       (loop [out []]
         (let [x (parse-init-clause p)
+              ;; (cpp-sema-tmpl: [temp.variadic]/5, a pack expansion's pattern names a pack: one with no name at all, `f(5 ...)`,
+              ;; is GCC's "expansion pattern '5' contains no parameter packs", at the definition; cpp0x/variadic-ex13.C)
+              _ (when (and (is? p "...") (not (skim? p)) (main-tok? p (ix p)) (nb x)
+                           (not-any? (fn [i] (let [^T t (tok-at p i)] (or (identical? :id (.-k t)) (t= t "this"))))
+                                     (range (long (nb x)) (long (ix p)))))
+                  (soft-diag! p (ix p) "expansion pattern contains no parameter packs"))
               x (if (is? p "...") (let [e (ix p)] (adv! p) (node p "PackExpansionExpr" (nb x) e {:inner [x]})) x)
               out (conj out x)]
           (cond (accept! p ",") (recur out)
@@ -1904,12 +1955,25 @@
 (defn- construct-node
   "A functional cast or temporary object: T(args) or T{args}, the type `t` spelled from b."
   [^P p ^long b t builtin]
+  ;; (cpp-sema-tmpl: [expr.type.conv]/1 (C++23, P0849), a placeholder's functional cast deduces from one expression: decltype(auto)
+  ;; never ("invalid use of 'decltype(auto)'"), `auto()` and `auto(1, 2)` none ("invalid use of 'auto'"), `auto{}` none and `auto{1,
+  ;; 2}` "too many initializers for 'auto'"; cpp23/auto-fncast3.C)
+  (let [ph (when (and (map? t) (#{:auto :dta} (:t t)) (nil? (:cn t)) (not (skim? p)) (main-tok? p b)) (:t t))
+        diag! (fn [n brace?]
+                (when ph
+                  (cond (= :dta ph) (soft-diag! p b "invalid use of 'decltype(auto)'")
+                        (zero? (long n)) (soft-diag! p b "invalid use of 'auto'")
+                        (and (> (long n) 1) brace?) (soft-diag! p b "too many initializers for 'auto'")
+                        (> (long n) 1) (soft-diag! p b "invalid use of 'auto'")
+                        :else nil)))]
   (if (is? p "{")
     (let [l (designate p t (parse-braced-init p))
+          _ (diag! (count (filter map? (:inner l))) true)
           _ (when (and (empty? (:inner l)) (= :record (:k (sema/tinfo t (.-year p))))) (use-member! p (sema/class-ent t) :ctor0))]
       (node p (if (and (in-template? p) (dependent-type? t)) "CXXUnresolvedConstructExpr" "CXXFunctionalCastExpr") b (ne l)
             (assoc (type-node-fields t) :inner [l])))
     (let [as (paren-args p) e (last-ix p)
+          _ (diag! (count as) false)
           ;; a class template's arguments deduced from a closure (CTAD: Merged(l1, l2) is a Merged<(lambda ...), ...>):
           ;; a type the converter writes as the expression's text
           t (if (and (:tmpl (:ent t)) (not (some :args (:parts (:qn t))))
@@ -1922,7 +1986,7 @@
         (and (in-template? p) (dependent-type? t)) (node p "CXXUnresolvedConstructExpr" b e (assoc (type-node-fields t) :inner as))
         (and (= 1 (count as)) (not= "InitListExpr" (:kind (first as)))) (node p "CXXFunctionalCastExpr" b e (assoc (type-node-fields t) :inner as))
         (and (empty? as) builtin) (node p "CXXScalarValueInitExpr" b e (type-node-fields t))
-        :else (node p "CXXTemporaryObjectExpr" b e (assoc (type-node-fields t) :inner as))))))
+        :else (node p "CXXTemporaryObjectExpr" b e (assoc (type-node-fields t) :inner as)))))))
 
 (def ^:private named-casts
   {"static_cast" "CXXStaticCastExpr" "dynamic_cast" "CXXDynamicCastExpr" "reinterpret_cast" "CXXReinterpretCastExpr"
@@ -2572,6 +2636,8 @@
         _ (when (and init (= :auto (:t ty)) (nil? (:cn ty)) (not arr) (not (skim? p)))
             (let [x (first init)
                   n (cond (= "ParenListExpr" (:kind x)) (count (:inner x))
+                          ;; (cpp-sema-tmpl: `new auto()`, its empty parentheses; cpp23/auto-fncast3.C)
+                          (= "ImplicitValueInitExpr" (:kind x)) 0
                           (= "list" (second init)) (count (:inner x))
                           :else 1)]
               (when (not= 1 n)
@@ -2615,7 +2681,12 @@
                     (soft-diag! p (inc b) (str "expected primary-expression before '" (ts (tok-at p (inc b))) "'")))]
             (expect! p ")")
             (if (is? p "{")
-              (let [l (parse-braced-init p)] (node p "CompoundLiteralExpr" b (ne l) (assoc (type-node-fields ty) :inner [l])))
+              (let [_ (when (and (not (skim? p)) (main-tok? p b))
+                        ;; (cpp-sema-tmpl: a compound literal is GNU C++'s, GCC's pedwarn "ISO C++ forbids compound-literals",
+                        ;; an error under -pedantic-errors; parse/ctor7.C)
+                        (pedantic-diag! p b "ISO C++ forbids compound-literals"))
+                    l (parse-braced-init p)]
+                (node p "CompoundLiteralExpr" b (ne l) (assoc (type-node-fields ty) :inner [l])))
               (let [x (parse-cast-expr p)] (cast-node p "CStyleCastExpr" b ty x)))))
       (and (identical? :punct (.-k t)) (contains? unary-ops s))
       (do ;; (round 54, sixth pass: [class.dtor]/? (C++23 /14), a destructor's address is not taken: `&X::~X` is GCC's "taking
@@ -2864,7 +2935,11 @@
                          [nm c x]))
         outs (if (sep!) (section operand) [])
         ins (if (sep!) (section operand) [])
-        clob (if (sep!) (section lit) [])
+        ;; (cpp-sema-tmpl: a clobber is a string-literal too, GCC's "expected string-literal before 'X'"; ext/asm9.C)
+        clob (if (sep!) (section (fn [] (when-not (or (identical? :str (tk (cur p))) (is? p "("))
+                                          (soft-diag! p (ix p) (str "expected string-literal before '" (ts (cur p)) "'")))
+                                   (lit)))
+                 [])
         labels (if (sep!) (section (fn [] (let [s (ts (cur p))] (adv! p) s))) [])
         ;; (cpp-read-indep: the GCC manual's "Extended Asm", "Input Operands": an extended asm's template refers to its operands as
         ;; %N, N below the operands' count (the goto labels' after them); a greater N is GCC's "operand number out of range",
@@ -3507,6 +3582,18 @@
            (let [save (ix p)]
              (adv! p)
              (let [ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) r))))))
+
+(defn- qualified-guide-here?
+  "cpp-sema-tmpl: a deduction guide written with a qualified template-name, `N::A(T) -> N::A<T>;`: the index of the name
+  when N::A is a class template and ( ... ) -> follows, else nil."
+  [^P p]
+  (when (and (id? p) (is-at? p 1 "::") (identical? :id (tk (nxt p 2))) (is-at? p 3 "("))
+    (let [q (lookup (scope p) (ts (cur p)))
+          e (when (and (map? q) (:scope q)) (sc/find-in (:scope q) (ts (nxt p 2)) false))]
+      (when (and (map? e) (:tmpl e) (:class e))
+        (let [save (ix p)]
+          (adv! p) (adv! p) (adv! p)
+          (let [ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) (when r (+ save 2))))))))
 
 (defn- pack-indexed
   "A type `t` followed by C++26's pack index ...[I]: the PackIndexingType clang prints T...[I]; else `t`."
@@ -4447,7 +4534,16 @@
               (soft-diag! p (long (:b ds)) (str "types may not be defined " (or *tdef-ctx* "in a type-id")))))]
     (if (= ctx :conv)
       (reduce (fn [t op] (assoc op :of t)) base (ptr-ops p))
-      (let [d (parse-declarator p :abstract) t (build-type base d)]
+      (let [d (binding [*no-auto-params* true] (parse-declarator p :abstract)) t (build-type base d)]
+        ;; (cpp-sema-tmpl: [dcl.type.auto.deduct]/5 (C++23 [dcl.type.auto.deduct]/4), decltype(auto) is the declared type alone in
+        ;; a trailing return type too, a lambda's among them: `->decltype(auto)*`, GCC's "... as type rather than plain
+        ;; 'decltype(auto)'"; cpp1y/auto-fn57.C)
+        (when (and (= ctx :trailing) (= :dta (:t base)) (seq (:ptrs d)) (:b ds) (not (skim? p)) (main-tok? p (long (:b ds))))
+          (soft-diag! p (long (:b ds)) "'decltype(auto)' must be the declared type alone, not with a declarator operator"))
+        ;; (and no cv-qualifier with it: `-> const decltype(auto)`, GCC's "'decltype(auto)' cannot be cv-qualified";
+        ;; cpp1y/decltype-auto5.C)
+        (when (and (= ctx :trailing) (= :dta (:t base)) (or (:c ds) (:v ds)) (:b ds) (not (skim? p)) (main-tok? p (long (:b ds))))
+          (soft-diag! p (long (:b ds)) "'decltype(auto)' cannot be cv-qualified"))
         (if (and (= ctx :cast) *vector-specs*) (vectorized t (concat (:attrs ds) (:attrs d))) t)))))
 
 (defn parse-type-specs
@@ -4506,6 +4602,10 @@
                 ;; permitted in this context"; one of the outermost clause kept for its declaration, *auto-params*)
                 _ (when (and (= :auto (:t base)) (:auto-i ds) (not (skim? p)) (main-tok? p (long (:auto-i ds))))
                     (cond (>= (long *param-depth*) 2) (soft-diag! p (long (:auto-i ds)) "'auto' parameter not permitted in this context")
+                          ;; (cpp-sema-tmpl: [dcl.spec.auto.general]/2-3, a placeholder parameter declares an abbreviated function
+                          ;; template's, a function declaration's alone: in a type-id or a non-type template parameter's type,
+                          ;; `template<void(*)(auto)>`, GCC's "'auto' parameter not permitted in this context"; cpp1y/pr60311.C)
+                          (and *no-auto-params* (not *lambda-params*)) (soft-diag! p (long (:auto-i ds)) "'auto' parameter not permitted in this context")
                           ;; (cpp-def3: a generic lambda's placeholder parameter is C++14's (N3649, [expr.prim.lambda]/5): before it
                           ;; GCC's error "use of 'auto' in lambda parameter declaration only available with '-std=c++14'",
                           ;; cpp1y/lambda-generic-variadic2.C)
@@ -4997,6 +5097,15 @@
               _ (when (and qent (= :ns (:k qent)) (:scope qent) (nil? (:args lp)) (not (skim? p)) (not (:friend ds))
                            (not-any? :args (:parts qn)) (nil? (sc/find-in (:scope qent) nm true)))
                   (soft-diag! p (long (:i lp)) (str "'" nm "' in namespace '" (str/join "::" (map :s (butlast (:parts qn)))) "' does not name a class")))
+              ;; (cpp-sema-tmpl: [temp.expl.spec]/2 of C++17 with [class.mem.general]/? : an explicit specialization of a member class
+              ;; template is declared where the member may be defined, its class's namespace or an enclosing one: `template <> struct
+              ;; S::foo<int> {};` inside N::M of N's S is GCC's "specialization of '...' in different namespace"; template/spec41.C)
+              _ (when (and hdr (zero? (long (:n hdr))) qent (:class qent) (:scope qent) (:args lp) (not (skim? p)) (not (:friend ds))
+                           (main-tok? p (long (:i lp))))
+                  (let [home (sc/enclosing (sc/parent-of (:scope qent)) #{:ns})
+                        here (sc/enclosing (scope p) #{:ns})]
+                    (when (and home here (not (loop [s home] (cond (nil? s) false (identical? s here) true :else (recur (sc/enclosing (sc/parent-of s) #{:ns}))))))
+                      (soft-diag! p (long (:i lp)) (str "specialization of '" nm "' in different namespace")))))
               ;; (cpp-rind: [class.pre]/3, a class-head-name's nested-name-specifier is no `::` alone: GCC's "global qualification of
               ;; class name is invalid before '{' token"; template/crash80.C)
               _ (when (and qn (:g qn) (not (skim? p)) (main-tok? p (long (:i lp))))
@@ -5048,6 +5157,29 @@
                       ;; (the template stays the name's entity, the definition dropped as GCC drops it: a later `T t;` names the
                       ;; template without its arguments)
                       (vreset! nontmpl-redecl true))))
+              ;; (cpp-sema-tmpl: [temp.expl.spec]/1, an explicit specialization's declaration is introduced by `template <>`: a
+              ;; class-head-name that is a simple-template-id of a class template with no template-head, `struct
+              ;; iterator_traits<file_iterator> { };`, is GCC's "explicit specialization of '...' must be preceded by 'template
+              ;; <>'", at the class-key; pr62314.C)
+              ;; (cpp-sema-tmpl: [temp.alias]/? with [temp.spec.partial.general]/1, an alias template is never specialized: a
+              ;; class-head-name that is a simple-template-id of one, `template<class T> struct AA0<int, T> {};`, GCC's "partial
+              ;; specialization of alias template specialization", at the class-key; cpp0x/alias-decl-1.C)
+              _ (when (and simple (:args lp) (not (skim? p)) (not (:friend ds)) (main-tok? p (long kb)))
+                  ;; (and of no declaration at all: cpp2a/fn-template16.C's `struct undeclared<int> { };`, GCC's "'undeclared' is
+                  ;; not a class template")
+                  (when (and (nil? (lookup (scope p) nm true)) (nil? (lookup (scope p) nm false)))
+                    (soft-diag! p (long kb) (str "'" nm "' is not a class template")))
+                  (when-let [te (lookup (scope p) nm true)]
+                    (cond (and (:tmpl te) (= :type (:k te)) (not (:class te)) (not (:tparam te)) (contains? te :aty))
+                          (soft-diag! p (long kb) (str "specialization of alias template '" nm "'"))
+                          ;; (and of a function template, no class template: template/crash74.C's `struct foo<F>` of `void foo()`)
+                          (and (:tmpl te) (= :fn (:k te)))
+                          (soft-diag! p (long kb) (str "'" nm "' is not a class template"))
+                          :else nil)))
+              _ (when (and (nil? hdr) simple (:args lp) (not (skim? p)) (not (:friend ds)) (main-tok? p (long kb)))
+                  (when-let [te (lookup (scope p) nm true)]
+                    (when (and (:tmpl te) (:class te) (not (:tparam te)))
+                      (soft-diag! p (long kb) (str "explicit specialization of '" nm "<...>' must be preceded by 'template <>'")))))
               ;; (cpp-indep: an explicit specialization's definition's class-key agrees with its template's, [dcl.type.elab]/4
               ;; with [temp.expl.spec]: other/classkey1.C's `template <> union A<float> {};`)
               _ (when (and (:args lp) simple (#{"struct" "class" "union"} kw) (not (skim? p)) (main-tok? p (long kb)))
@@ -5691,6 +5823,18 @@
       :else
       (loop [out (if pre [pre] [])]
         (let [ctor (and (nil? base0) (ctor-name-here? p (if (= ctx :member) :member :top)))
+              ;; (cpp-sema-tmpl: [temp.deduct.guide]/3, a deduction-guide is declared in its class template's scope, by its
+              ;; unqualified name: `N::A(T) -> N::A<T>;` at the global scope, GCC's "deduction guide 'N::A(T)-> N::A<T>' should have
+              ;; been declared inside 'N'", at the declaration; cpp1z/class-deduction9.C)
+              _ (when-let [gi (and (nil? base0) (not (skim? p)) (main-tok? p (ix p)) (qualified-guide-here? p))]
+                  (soft-diag! p (ix p) (str "deduction guide for '" (ts (tok-at p gi)) "' should have been declared inside '" (ts (cur p)) "'")))
+              ;; (the specifiers having taken the qualified name as a type, `N::A` then `(T) ->`)
+              _ (when (and (#{:top :tmpl} ctx) (map? base0) (= :n (:t base0)) (is? p "(") (not (skim? p)) (:b ds) (main-tok? p (long (:b ds)))
+                           (let [tq (:qn base0) e (:ent base0)]
+                             (and (= 2 (count (:parts tq))) (not (:g tq)) (not-any? :args (:parts tq)) (map? e) (:tmpl e) (:class e)
+                                  (let [save (ix p) ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) r))))
+                  (let [tq (:qn base0)]
+                    (soft-diag! p (long (:b ds)) (str "deduction guide for '" (:s (second (:parts tq))) "' should have been declared inside '" (:s (first (:parts tq))) "'"))))
               guide (and (nil? base0) (guide-here? p))
               aps (ArrayList.)
               d (binding [*auto-params* aps *param-depth* 0 *ncc-noexcept* (boolean (and (= ctx :member) (:friend ds)))] (parse-declarator p (if (= ctx :member) :either :named)))
@@ -5912,6 +6056,30 @@
                            (not (:conv lp)) (not (:dtor lp)) (not ctor) (not guide))
                       (soft-diag! p (long (:b ds)) (str "'" (or (:s lp) nm) "' function with trailing return type has '"
                                                         (if (= :dta (:t base0)) "decltype(auto)" "another type") "' as its type rather than plain 'auto'"))
+                      ;; (cpp-sema-tmpl: [temp.spec.partial.general]/1 with [temp.fct.spec]: a class or variable template alone is
+                      ;; partially specialized, a function template's template-id declared under a non-empty template-parameter-list,
+                      ;; `template <class T> void foo<T,void>(T, void)`, is GCC's "non-class, non-variable partial specialization
+                      ;; 'foo<T, void>' is not allowed", at the name; template/crash11.C)
+                      (and fs tmpl (pos? (long (or (:n tmpl) 0))) (:args lp) (:s lp) (not (:friend ds)) (not (:op lp)) (not (:conv lp))
+                           (= 1 (count (:parts qn))) (not (:g qn)) (#{:top :tmpl :member} ctx))
+                      (soft-diag! p ni (str "non-class, non-variable partial specialization '" (:s lp) "<...>' is not allowed"))
+                      ;; (cpp-sema-tmpl: [dcl.spec.auto.general]/? (C++14 [dcl.spec.auto]/7), a placeholder's init-declarator-list of
+                      ;; several declarators declares variables alone: a function declarator with a deduced return type beside
+                      ;; another declarator, `auto a = 5, f2 ();`, GCC's "'auto' in declaration with more than one declarator", at
+                      ;; the specifiers; cpp1y/auto-fn34.C)
+                      (and fs (not (:trailing fs)) (map? base0) (#{:auto :dta} (:t base0)) (:b ds) (not (:typedef ds)) (= 1 (count chain))
+                           (or (some #(not= "LambdaExpr" (:kind %)) out) (is? p ",")) (#{:top :block :member} ctx))
+                      (soft-diag! p (long (:b ds)) "'auto' in declaration with more than one declarator")
+                      ;; (cpp-sema-tmpl: [dcl.fct]/2 for a nested function declarator, `int (*b)() -> bool`: its T, the decl-specifiers
+                      ;; with the ptr-operators before it, is plain auto -- GCC's "'b' function with trailing return type not declared
+                      ;; with 'auto' type specifier", "invalid use of 'decltype(auto)'"; cpp1y/auto-fn58.C)
+                      (and (> (count chain) 1) (map? base0) (:b ds)
+                           (some (fn [x] (let [s (first (:sufs x))]
+                                           (and (:f s) (:trailing s) (or (not= :auto (:t base0)) (:cn base0) (:c ds) (:v ds) (seq (:ptrs x))))))
+                                 (butlast chain)))
+                      (soft-diag! p (long (:b ds)) (if (and (= :dta (:t base0)) (not-any? #(seq (:ptrs %)) (butlast chain)))
+                                                     "invalid use of 'decltype(auto)'"
+                                                     (str "'" (or nm "") "' function with trailing return type not declared with 'auto' type specifier")))
                       ;; ([dcl.spec.auto.general]/? : a placeholder is no array's element type: GCC's "'foo' declared as array of
                       ;; 'auto'" / "unable to deduce"; cpp0x/initlist75.C, initlist80.C)
                       (and (nil? fs) (#{:auto :dta} (:t base0)) (some :a (mapcat :sufs chain)) (not (:typedef ds)))
@@ -5985,14 +6153,20 @@
                            (let [tq (:qn (:type ds)) e (:ent (:type ds))
                                  ^HashMap inf (when (map? e) (sema/info e))
                                  cs (when inf (.get inf :ctors))]
-                             (and (= :n (:t (:type ds))) (= 1 (count (:parts tq))) (not (:g tq)) (nil? (:args (first (:parts tq))))
+                             (and (= :n (:t (:type ds))) (not (:g tq)) (every? #(nil? (:args %)) (:parts tq))
                                   (map? e) (:tmpl e) (:class e) (not (:inj e)) (not (:inj-full e)) (not (:tparam e)) (not (:dep-base e))
-                                  (not (:incomplete e)) (seq cs)
+                                  (not (:incomplete e))
+                                  ;; (cpp-sema-tmpl: or none declared, the implicit default constructor's guide deducing none of a
+                                  ;; parameter with no default argument, and a namespace's member template too: template/error52.C's
+                                  ;; `A a;` and `H::B b;`)
+                                  (or (seq cs)
+                                      (and (some? inf) (nil? cs)
+                                           (some #(and (not (:isParameterPack %)) (not-any? (fn [x] (= "TemplateArgument" (:kind x))) (:inner %))) (:tps e))))
                                   ;; (a template with a parameter pack: its constructors' packs may take none; parse/error66.C)
                                   (not-any? #(or (:isParameterPack %) (:_pack %)) (:tps e))
                                   (every? #(and (pos? (long (:min % 0))) (not (:pack %)) (empty? (:mtps %))) cs)
                                   ;; (no deduction guide of the name in the main file: `A(...) -> ...`)
-                                  (not (re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote (str (:s (first (:parts tq))))) "\\s*\\([^;{}]*\\)\\s*->"))
+                                  (not (re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote (str (:s (last (:parts tq))))) "\\s*\\([^;{}]*\\)\\s*->"))
                                                 (str (.-src p)))))))
                       (soft-diag! p (long (:b ds)) "class template argument deduction failed")
                       ;; ([dcl.type.auto.deduct]/4: `auto x = {};` and `auto x{};` deduce from no element: GCC's "unable to deduce
@@ -6016,6 +6190,11 @@
                       (and fs (is? p "=") (is-at? p 1 "default") (= ctx :member) (pos? (long (or (:n tmpl) 0)))
                            (not (#{"==" "!=" "<" ">" "<=" ">=" "<=>"} (:op lp))))
                       (soft-diag! p ni "a template cannot be defaulted")
+                      ;; (cpp-sema-tmpl: [dcl.fct.def.default]/1 (C++20 /2.3), an explicitly-defaulted function has no default
+                      ;; argument: GCC's "... explicitly defaulted ... default argument", at the name; cpp0x/defaulted15.C's
+                      ;; `A (const A& = 1) = default;`)
+                      (and fs (is? p "=") (is-at? p 1 "default") (some #(= "c" (:init %)) (:params fs)))
+                      (soft-diag! p ni "an explicitly-defaulted function cannot have a default argument")
                       ;; ([dcl.type.auto.deduct]/5 (C++23 [dcl.spec.auto.general]/? ): decltype(auto) is the declared type alone, no
                       ;; cv-qualifier with it: GCC's "'decltype(auto)' cannot be cv-qualified", at the specifiers; cpp1y/auto-fn59.C)
                       (and (= :dta (:t base0)) (or (:c ds) (:v ds)) (:b ds))
@@ -7160,7 +7339,7 @@
                     ;; P0127R2): before it GCC's "'auto' parameter not permitted in this context", at the type; cpp1z/nontype-auto11.C)
                     _ (when (and (#{:auto :dta} (:t base)) (< (.-year p) 2017) (not (skim? p)) (main-tok? p (long (:b ds))))
                         (soft-diag! p (long (:b ds)) "'auto' parameter not permitted in this context"))
-                    d (parse-declarator p :either)
+                    d (binding [*no-auto-params* true] (parse-declarator p :either))
                     ;; (cpp-indep2: [dcl.array]/1, no array of void: a non-type template parameter `template<void[]>`, GCC's
                     ;; "declaration of template parameter as array of void", at the type; template/void1.C)
                     _ (when (and (= :b (:t base)) (= ["void"] (:w base)) (not (skim? p)) (main-tok? p (long (:b ds)))
@@ -7211,11 +7390,15 @@
                               (and w (or (w "void") (w "_Complex") (w "__complex__")
                                          (and (< (.-year p) 2020) (or (w "float") (w "double"))))))
                       (soft-diag! p (long (:b ds)) "the type is not a valid type for a template non-type parameter"))))
-                (when nm (sc/declare! (scope p) {:k :var :name nm :tparam true :ty ty}))
+                ;; (cpp-sema-tmpl: a non-type parameter pack marked a pack too, the init-capture rule's)
+                (when nm (sc/declare! (scope p) (cond-> {:k :var :name nm :tparam true :ty ty} pack (assoc :pack true))))
                 [(node p "NonTypeTemplateParmDecl" (:b ds) (last-ix p)
                        (cond-> {:loc (loc p ni) :type {:qualType (qt (param-type (if (and (= :pk (:t ty)) (not (:pack (:ent base))) (not (:pack (:q (:qn base))))) (:of ty) ty)))}
                                 :inner (if dflt [{:kind "TemplateArgument" :inner [dflt]}] [])}
-                         nm (assoc :name nm) pack (assoc :isParameterPack true)))
+                         nm (assoc :name nm) pack (assoc :isParameterPack true)
+                         ;; (cpp-sema-tmpl: a pack expansion of an enclosing template's pack, `Ts...` in B of A<typename... Ts>, a list
+                         ;; of parameters once A is instantiated, [temp.param]/17: no last-parameter rule for it)
+                         (and pack (:pack (:ent base))) (assoc :_pexp true)))
                  (when nm (str nm (when pack "...")))]))]
         (let [;; (n-review-cc: the parameters before the first with a default argument, [temp.param]/14, which a
               ;; concept's type-constraint may leave out: std::three_way_comparable<T, Cat = partial_ordering>; D342-3 (a): the
@@ -7241,7 +7424,7 @@
                     (when (or (t= a "using") (t= a "concept")
                               (and (or (t= a "class") (t= a "struct") (t= a "union") (t= a "typename"))
                                    (or (not (identical? :id (.-k b))) (not (t= c "<")))))
-                      (doseq [n (butlast ns) :when (:isParameterPack n)]
+                      (doseq [n (butlast ns) :when (and (:isParameterPack n) (not (:_pexp n)))]
                         (let [i (first (filter #(main-tok? p %) [(long (or (:_b n) -1))]))]
                           (when (and i (>= (long i) 0))
                             (soft-diag! p (long i) (str "parameter pack '" (or (:name n) "") "' must be at the end of the template parameter list"))))))))
@@ -7510,7 +7693,7 @@
                       ws (mapv #(cond-> (wrap-template p % hb ob ps names depth) rc (assoc :requiresClause rc)) ns)]
                   ;; (round 54: [temp.param]/14, a primary class, variable or alias template's parameter pack is its last parameter)
                   (when (and (some #(#{"ClassTemplateDecl" "VarTemplateDecl" "TypeAliasTemplateDecl"} (:kind %)) ws)
-                             (some :isParameterPack (butlast ps)))
+                             (some #(and (:isParameterPack %) (not (:_pexp %))) (butlast ps)))
                     (soft-diag! p hb (str "parameter pack " (when-let [pn (some #(when (:isParameterPack %) (:name %)) (butlast ps))] (str "'" pn "' ")) "must be at the end of the template parameter list")))
                   ;; (round 54, third pass: [temp.param]/14, a parameter after one with a default template argument has one too or
                   ;; is a pack, in a primary class, variable or alias template: GCC's "no default argument for 'U'" at the
@@ -8438,7 +8621,18 @@
                                 (pedantic-diag! p i (str "explicit by-" (if amp "reference" "copy") " capture of '" nm "' redundant with by-"
                                                          (if amp "reference" "copy") " capture default")))
                               (sc/declare! (scope p) (cond-> {:k :var :name nm} (:ty outer) (assoc :ty (:ty outer))))
-                              (cond (accept! p "=") (recur (conj inits (parse-init-clause p)))
+                              (cond (accept! p "=") (let [ib (ix p) x (parse-init-clause p) ie (ix p)]
+                                                      ;; (cpp-sema-tmpl: [temp.variadic]/5, an init-capture that is no pack, `[z = -a]`,
+                                                      ;; names no template parameter pack outside an expansion: GCC's "parameter packs not
+                                                      ;; expanded with '...'", at the initializer; cpp2a/lambda-pack-init5.C)
+                                                      (when (and (not (skim? p)) (main-tok? p ib) (not (t= (tok-at p (dec i)) "..."))
+                                                                 (not-any? #(t= (tok-at p %) "...") (range ib ie)))
+                                                        (when-let [j (first (filter (fn [j] (let [^T t (tok-at p j)]
+                                                                                              (and (identical? :id (.-k t))
+                                                                                                   (let [en (lookup (scope p) (.-s t))] (and (:tparam en) (:pack en))))))
+                                                                                    (range ib ie)))]
+                                                          (soft-diag! p j (str "parameter packs not expanded with '...' ('" (ts (tok-at p j)) "')"))))
+                                                      (recur (conj inits x)))
                                     (is? p "{") (let [bi (ix p) x (parse-braced-init p)
                                                       ;; (cpp-rind: [expr.prim.lambda.capture]/6 with [dcl.type.auto.deduct]/4, an init-capture's
                                                       ;; direct-list-initialization deduces from one element: GCC's "initializer for lambda
