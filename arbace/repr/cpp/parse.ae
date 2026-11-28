@@ -3399,7 +3399,8 @@
                         (or (id? p) (identical? :kw (tk (cur p))))
                         (let [b (ix p)
                               ns? (and (is-at? p 1 "::") (or (identical? :id (tk (nxt p 2))) (identical? :kw (tk (nxt p 2)))))
-                              nsname (when ns? (ts (cur p)))]
+                              nsname (when ns? (ts (cur p)))
+                              assume-expr (volatile! nil)]
                           (adv! p) (when ns? (adv! p) (adv! p))
                           (let [args? (is? p "(")]
                             ;; (h-cpp-read: nodiscard's and deprecated's argument is a string-literal, [dcl.attr.nodiscard]/1,
@@ -3440,6 +3441,18 @@
                                                     (contains? #{"noinline" "always_inline" "noreturn" "cold" "hot" "flatten" "leaf" "noclone" "returns_twice" "artificial" "noipa"}
                                                                (str/replace (ts (tok-at p (+ b 2))) #"^__|__$" "")))))
                               (soft-diag! p b (str "'" (str/replace (ts (tok-at p (if nsname (+ b 2) b))) #"^__|__$" "") "' attribute does not take any arguments")))
+                            ;; (cpp-read-tail: assume's argument, [dcl.attr.assume]/1's conditional-expression, parsed and kept
+                            ;; as the attribute's node for the checker's constant evaluation, the clause skipped as before; in the
+                            ;; main file outside a skimmed header, a parse error leaving it as it was)
+                            (when-let [ae (when (and args? (not (skim? p)) (main-tok? p b) (not *tentative*)
+                                                     (#{"assume" "__assume__"} (ts (tok-at p (if nsname (+ b 2) b))))
+                                                     (or (nil? nsname) (#{"gnu" "__gnu__"} nsname)))
+                                            (let [i0 (ix p)]
+                                              (try (adv! p)
+                                                   (let [e (with-gt p true (parse-assign-expr p))] (when (is? p ")") e))
+                                                   (catch arbace.lang.ExceptionInfo _ nil)
+                                                   (finally (seek! p i0)))))]
+                              (vswap! assume-expr (constantly ae)))
                             (when args? (attr-args-semicolon! p) (skip-balanced! p))
                             (when (is? p "...")
                               ;; ([dcl.attr.grammar]/4: an attribute followed by an ellipsis is a pack expansion; the
@@ -3468,9 +3481,10 @@
                                              (nil? nsname) (contains? std-attrs (ts (tok-at p b)))
                                              (#{"gnu" "__gnu__"} nsname) (known-gnu-attr? (ts (tok-at p (+ b 2))))
                                              :else (known-attr-ns? nsname))
-                                     (conj out (node p "NativeAttr" b (last-ix p) (cond (#{"gnu" "__gnu__"} nsname) {:_gnu (ts (tok-at p (+ b 2)))}
-                                                                                       nua {:_std "no_unique_address"}
-                                                                                       :else {})))
+                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) {:_gnu (ts (tok-at p (+ b 2)))}
+                                                                                                nua {:_std "no_unique_address"}
+                                                                                                :else {})
+                                                                                   @assume-expr (assoc :_assume @assume-expr))))
                                      out))))
                         :else (perr p "an attribute")))]
             (recur out)))

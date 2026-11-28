@@ -662,7 +662,7 @@
               es [{:e :fn :id id :pos -1}]]
           (swap! *fns* assoc id {:id id :name cn :kind :fn :ty (resolve-type *root* qt) :linkage :c :path [] :scope *root*
                                  :param-names [] :defaults [] :pos -1 :header true :noexcept (not= cn "abort")
-                                 :noreturn (contains? #{"abort" "exit"} cn)})
+                                 :noreturn (contains? #{"abort" "exit"} cn) :builtin nm})
           (swap! *header-cache* assoc [:builtin nm] es)
           es))))
 
@@ -6302,8 +6302,23 @@
                                                 (not-constant "a signed overflow")))))
                                       (ce-wrap (:ty x) r)))]
                  (ce-put! l nv) (if (:post e) old nv))
-       :call (if (and (checking?) (= :dtor (:kind (fnd (:fn e)))) (:obj e) (not (:virtual e)))
+       :call (cond
+               (and (checking?) (= :dtor (:kind (fnd (:fn e)))) (:obj e) (not (:virtual e)))
                (ce-explicit-dtor! e env)
+               ;; (cpp-read-tail, the checker: GCC's __builtin_strlen, evaluated in a constant expression -- the GCC manual's "Other
+               ;; Built-in Functions": the string's characters before its first null; strlen itself is no constexpr function --
+               ;; read from the array the pointer points into, past its end not a constant: cpp23/attr-assume9.C's length ())
+               (and (checking?) (= "__builtin_strlen" (:builtin (fnd (:fn e)))) (= 1 (count (:args e))))
+               (let [a (first (:args e))
+                     p (ce-eval (if (and (map? a) (= :expr (:i a))) (:e a) a) env)]
+                 (when-not (ce-ptr? p) (not-constant "__builtin_strlen of no pointer"))
+                 (let [xs (ce-elems p) i0 (long (::i p))]
+                   (loop [k i0]
+                     (cond (or (neg? k) (>= k (count xs))) (not-constant "__builtin_strlen past the array's end")
+                           (not (number? (nth xs k))) (not-constant "__builtin_strlen of an unknown character")
+                           (zero? (long (nth xs k))) (- k i0)
+                           :else (recur (inc k))))))
+               :else
                (let [f (fnd (:fn e))]
                ;; ([expr.const]/5.2: a call of a function that is not constexpr: a namespace-scope function the main file
                ;; declares, not inline -- gcc's -fimplicit-constexpr makes those constexpr -- nor a template's specialization)
@@ -6587,6 +6602,13 @@
   [s env]
   ;; (CP378 (a): an if consteval's run-time branch carries the other as ::ce-alt in its metadata, taken when the evaluation
   ;; is manifestly constant-evaluated: std::__is_constant_evaluated()'s `if consteval { return true; } else { return false; }`)
+  ;; (cpp-read-tail, the checker: an assumption that a constant evaluation finds false, [expr.const]/5's unspecified case GCC
+  ;; takes: its "failed 'assume' attribute assumption", at the assumption; one the evaluation cannot evaluate has no effect)
+  (when-let [c (:cx-assume s)]
+    (when (and (checking?)
+               (try (let [v (ce-eval c env)] (and (number? v) (zero? (long v))))
+                    (catch arbace.lang.ExceptionInfo x (if (:cx/sure (ex-data x)) (throw x) false))))
+      (throw (ex-info "not a constant: failed 'assume' attribute assumption" {:codegen/not-constant true :cx/sure true :cx/at (:cx-assume-at s)}))))
   (if-let [alt (when *ce-manifest* (::ce-alt (meta s)))]
     (if (= :refused alt) (not-constant "an if consteval's branch not analyzed") (ce-exec alt env))
   (case (:s s)
@@ -16575,7 +16597,14 @@
     "DefaultStmt" {:s :default :body (stmt ctx (first (kids n)))}
     "LabelStmt" {:s :label :name (:name n) :body (stmt ctx (first (kids n)))}
     "GotoStmt" (let [t (when-not (:label n) (node-text n)) [_ l] (re-find #"goto\s+([A-Za-z_][A-Za-z_0-9]*)" (or t ""))] {:s :goto :name (or (:label n) l)})
-    "AttributedStmt" (stmt ctx (last (kids n)))
+    ;; (cpp-read-tail, the checker: [dcl.attr.assume]/1-2, an assumption's expression, contextually converted to bool, kept on the
+    ;; statement for the constant evaluation, ce-exec's: no run-time effect; one the slice cannot analyze left out)
+    "AttributedStmt" (let [r (stmt ctx (last (kids n)))
+                           ae (when (checking?) (some #(when (= "NativeAttr" (:kind %)) (:_assume %)) (kids n)))
+                           c (when ae (try (to-bool (rv (analyze ctx ae))) (catch arbace.lang.ExceptionInfo _ nil)))]
+                       (if (and c (or (nil? r) (map? r)))
+                         (assoc (or r {:s :null}) :cx-assume c :cx-assume-at (or (:range ae) (:range n)))
+                         r))
     "CXXTryStmt" (let [[body & hs] (kids n)]
                    ;; (queue 509: the try-block's compound statement marked, cx-movable-var; its handlers are not in it)
                    {:s :try :body (stmt (if (checking?) (assoc ctx :cx-try (Object.)) ctx) body)
