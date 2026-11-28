@@ -27652,7 +27652,7 @@ train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt) kept. Details in d
   right operand out of the tail, so sexplib0's must_escape recursed 5,000,000 frames (Stack_overflow): at the light level the right
   operand is in the tail now. The compiled level's forms unchanged by all three. Then both pass by their own [%expect] blocks, with
   their negative controls failing as they must: re 582.5 and 584.4 s of CPU, sexplib0 1,123.6 and 1,132.2 (5.6 GB peak); caps 880 and
-  1,700 s; test/ocaml/check-ppx-aot.edn recorded by --record (re 576 s and sexplib0 997 s in that run), and reap's OCaml AOT cell reads
+  1,700 s; test/ocaml/check-ppx-aot.edn recorded by --record (re 583.9 s and sexplib0 996.9 s in that run), and reap's OCaml AOT cell reads
   it over the suite AOT record's rows (test/reap/cells.edn's :override, as the eval cell's check-ppx-oi.edn). Regression check of the
   two o2j changes: 14 passing rows that read strings and loop by tail calls, all pass, rows unchanged; the rows recorded before the
   changes (delayintr, signal, ocamldoc's five) were not rerun.
