@@ -3098,9 +3098,13 @@
               ;; the items call), each the export's body instantiated (core-instance) where the export has its definition
               l2-name (fn [d args] (str "lib-l2 " d (when (seq args) (pr-str args))))
               l2-one (fn [[d args sym]]
-                       (let [e (when (string? d) (get nc d))
-                             i (when e (try (in-lib #(core-instance e args)) (catch Throwable _ nil)))]
-                         [d args sym i (cond i nil e "the instance refused" :else "not exported")]))
+                       (if (= "core::ptr::drop_glue" d)
+                         ;; queue 600 (C6): drop glue's shim, elaborated as build_drop_shim does (passes/drop-shim)
+                         (try [d args sym (in-lib #(mono/drop-shim-instance n (first args))) nil]
+                              (catch Throwable x [d args sym nil (str "the drop shim: " (or (:what (ex-data x)) (.getMessage x)))]))
+                         (let [e (when (string? d) (get nc d))
+                               i (when e (try (in-lib #(core-instance e args)) (catch Throwable _ nil)))]
+                           [d args sym i (cond i nil e "the instance refused" :else "not exported")])))
               ;; queue 600 (C6 L2 grown to the whole closure): LIB_UNIT_L2_TARGETS=FILE, the symbols of the closure's defines in
               ;; CRATE's units (a symbol a line): the callees followed transitively from the items, through each built instance's
               ;; own callees, every one whose symbol FILE names built (the one-level filter below not applied)
@@ -3126,7 +3130,9 @@
                          ;; mono/unit-refs; LIB_UNIT_L2_REFS=0: calls alone)
                          callees (fn [bodies] (let [bs (with-inl bodies)]
                                                 (in-lib #(cond-> (mono/unit-callees n bs)
-                                                           (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n bs))))))]
+                                                           (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n bs))
+                                                           ;; (queue 600: and the drop glue their drops reach; LIB_UNIT_L2_GLUE=0 not)
+                                                           (not= "0" (System/getenv "LIB_UNIT_L2_GLUE")) (into (mono/unit-drop-glues n bs))))))]
                    (loop [todo (callees (keep (fn [[_ i]] (:body i)) insts)) seen #{} acc []]
                      (let [new (vec (distinct (remove (fn [[d args sym]] (or (contains? seen sym) (not (contains? l2-targets sym))
                                                                              (and (empty? args) (some #{d} defs))))
@@ -3297,7 +3303,8 @@
                               [d args sym nil why]
                               (try [d args sym (in-lib #(let [nm (l2-name d args)
                                                               rb (runtime-body (assoc (:body i) :name nm) {:name nm} nf false)]
-                                                          (tls-sym (if (= "0" (System/getenv "LIB_UNIT_O0")) rb (o0-instance-normalize rb (:body i)))))) nil]
+                                                          ;; (queue 600: a drop shim's passes are make_shim's alone, not the optimizations')
+                                                          (tls-sym (if (or (= "0" (System/getenv "LIB_UNIT_O0")) (= "core::ptr::drop_glue" d)) rb (o0-instance-normalize rb (:body i)))))) nil]
                                    (catch Throwable x [d args sym nil (str "the runtime body: " (.getMessage x))])))))
               ;; the layouts from the instances' forms, which carry their types (:tc; runtime-body's walk drops it, and form->ty
               ;; reads a type from the record's DefId texts alone), then from the runtime bodies' for what they add
