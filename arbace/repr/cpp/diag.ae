@@ -9676,18 +9676,24 @@
         fnode (fn [x] (cond (= "FunctionDecl" (:kind x)) x
                             (= "FunctionTemplateDecl" (:kind x)) (some #(when (= "FunctionDecl" (:kind %)) %) (:inner x))
                             :else nil))]
-    (letfn [(w [nodes]
+    (letfn [(w [nodes tm]
               (doseq [n nodes :when (map? n)]
                 (case (:kind n)
                   ("FunctionDecl" "FunctionTemplateDecl")
                   (when-let [f (fnode n)] (when (string? (:name f)) (.add decls [(key-of f) f false])))
+                  ;; (cpp-read-tail: a friend declaration of a class that is no template's, no definition, specifying a default
+                  ;; argument -- its own error the parser's -- likewise, GCC's second error at the later declaration:
+                  ;; parse/defarg18.C's NoTemplate's baz and `void baz (int a) {}`; a class template's is judged at its
+                  ;; instantiation, after the namespace's declarations, not here)
                   "FriendDecl" (doseq [x (:inner n) :when (map? x)]
                                  (when-let [f (fnode x)]
                                    (when (and (string? (:name f)) (not (str/includes? (str (:name f)) "::")))
-                                     (.add decls [(key-of f) f (boolean (and (dflt? f) (some #(= "CompoundStmt" (:kind %)) (:inner f))))]))))
-                  ("CXXRecordDecl" "NamespaceDecl" "LinkageSpecDecl" "ClassTemplateDecl") (w (:inner n))
+                                     (.add decls [(key-of f) f (boolean (and (dflt? f) (or (some #(= "CompoundStmt" (:kind %)) (:inner f))
+                                                                                              (and (not tm) (= "FunctionDecl" (:kind x))))))]))))
+                  ("CXXRecordDecl" "NamespaceDecl" "LinkageSpecDecl") (w (:inner n) tm)
+                  "ClassTemplateDecl" (w (:inner n) true)
                   nil)))]
-      (w (:nodes u)))
+      (w (:nodes u) false))
     (let [ds (vec (sort-by #(long (or (mine-at (second %) main) -1)) decls))]
       (doseq [[k n fd] ds :when fd
               [k2 n2 _] ds :when (and (= k k2) (not (identical? n n2)))]
