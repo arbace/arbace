@@ -2284,6 +2284,8 @@
                    (:tmpls e))))
     (catch Exception _ nil)))
 
+(declare fnaddr-explicit-specs)
+
 (defn deduce-call
   "DeduceTemplateArguments for a call ([temp.deduct.call]): the template arguments of the function template `t` for
   the call's typed arguments after the explicit ones, each parameter's P and A adjusted (adjust-for-deduction) and
@@ -2332,6 +2334,14 @@
                          (do (swap! b merge ext) true))))
               (every? true?
                     (for [[P e] (map vector ps args)
+                          ;; (cpp-sema-tmpl, the checker: [temp.arg.explicit]/4 with [temp.deduct.call]/6 (DR 115): a template-id
+                          ;; naming function templates alone whose written arguments, with the defaults, identify one specialization
+                          ;; is an lvalue of that function, deduced from as such -- template/partial11.C's def(fn<int>, f), Fn
+                          ;; int(*)(int) against f's int(*)(int, int))
+                          :let [e (if-let [fs (and (sema/checking?) (= :fnset (:op e)) (:targs-text e) (empty? (:fns e)) (seq (:tmpls e)) (not (:obj e))
+                                                   (seq (distinct (fnaddr-explicit-specs e))))]
+                                    (if (= 1 (count fs)) {:op :fnref :ty (:ty (sema/fnd (first fs))) :cat :lv} e)
+                                    e)]
                           ;; a parameter whose template parameters were all given explicitly has them substituted
                           ;; ([temp.deduct]/2-/3): nothing left to deduce, overload resolution checks the argument
                           :when (and (dependent? P) (not (every? (set (keys explicit-b)) (tparams-in P tid))))
@@ -4540,6 +4550,18 @@
                      (and cid (sema/checking?) (= "CXXConstructorDecl" (:kind n))) (for [tid (:ctor-tmpls (abi/cls cid))] {:e :tmpl :tk :fn :id tid})
                      cid (.get ^java.util.HashMap (:names scope) (:name n))
                      :else (sema/lookup scope (:name n))))
+        ;; (cpp-sema-tmpl, the checker: [temp.expl.spec]/2 of C++17 with [dcl.meaning.general]/2, an unqualified declarator-id
+        ;; declares a member of the namespace it is written in: a function template found only through a using-directive, of
+        ;; another namespace, is not the one it specializes -- no template matches, GCC's error; template/spec17.C's
+        ;; `template<> int foo<int>();` after `using namespace io;`)
+        ts (if (and (sema/checking?) (nil? cid) (= :ns (:kind scope)) (not (sema/header-node? n)) (nil? (ool-qualifier n))
+                    (empty? (try (#'sema/qualifier-before n) (catch Exception _ nil))))
+             (filter (fn [e] (let [ts (:scope (tmpl (:id e)))]
+                               (or (identical? (:names ts) (:names scope))
+                                   (and (identical? (some-> ts :parent :names) (:names scope)) (.containsKey ^java.util.HashMap (:names ts) " inline"))
+                                   (not= :ns (:kind ts)))))
+                     ts)
+             ts)
         targs (filter #(= "TemplateArgument" (:kind %)) (kids n))
         doubt (atom false)
         try1 (fn [e]
@@ -4814,7 +4836,15 @@
         _ (when-not (abi/class? cls) (fail :template "an explicit specialization of a member of " qt))
         c (abi/cls (:id cls))]
     (if (= "VarDecl" (:kind n))
-      (let [vid (or (some #(when (= (:name (sema/var* %)) (:name n)) %) (:statics c)) (fail :template "no static member " (:name n)))]
+      (let [vid (or (some #(when (= (:name (sema/var* %)) (:name n)) %) (:statics c))
+                    ;; (cpp-sema-tmpl, the checker: [temp.expl.spec]/? with [class.mem.general]/? : a specialization's member the
+                    ;; complete class does not declare at all, `template <> A<> &A<>::a;`, GCC's "no declaration matches", at the
+                    ;; declaration; template/static36.C)
+                    (when (and (sema/checking?) (:complete c) (not (:defining c)) (not (:header c)) (not (:cx-inst-refused c))
+                               (not (dependent? (:targs c))) (string? (:name n))
+                               (empty? (.get ^java.util.HashMap (:names (:scope c)) (:name n))) (empty? (:bases c)))
+                      (fail :decl "no declaration matches '" (:name n) "' in '" (:name c) "'"))
+                    (fail :template "no static member " (:name n)))]
         (if (first (kids n))
           (do (upd-var! vid #(-> % (assoc :init (first (kids n)) :init-style (:init n) :def-scope scope :defined true :linkonce false
                                           ;; (cpp-rt-own: no longer the header's declaration without an initializer, extern)

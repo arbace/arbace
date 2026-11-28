@@ -868,6 +868,14 @@
                                (re-find #"[*&]" (str (get-in tp [:type :qualType]))))
                       (soft-diag! p b (str "'" (tok-text p b (long (:e a))) "' is not a valid template argument for type '"
                                            (get-in tp [:type :qualType]) "' because string literals can never be used in this context")))))
+              ;; (cpp-sema-tmpl: C++03's [expr.const]/1, an integral constant expression uses no comma operator outside a sizeof:
+              ;; a template argument `(3, 2)` before C++11 is GCC's error, at the argument; parse/template7.C)
+              _ (when (and (= :expr (:k a)) (< (.-year p) 2011) (not (skim? p)) (main-tok? p b)
+                           ((fn walk [m] (and (map? m) (not= "UnaryExprOrTypeTraitExpr" (:kind m)) (not= "LambdaExpr" (:kind m))
+                                              (or (and (= "BinaryOperator" (:kind m)) (= "," (:opcode m)))
+                                                  (some walk (:inner m)))))
+                            (:x a)))
+                  (soft-diag! p b "a comma operator cannot appear in a constant-expression"))
               _ (when (and tmpl (= :expr (:k a)) (seq (:tps tmpl)) (not-any? :_pexp (:tps tmpl)) (not (skim? p)) (main-tok? p b))
                   (nttp-arg-check! p a (get (vec (:tps tmpl)) (count out))))
               ;; (queue 601: [temp.arg.template]/3, a template template parameter whose own template-parameter-list is erroneous
@@ -5931,6 +5939,13 @@
                            (not (:conv lp)) (not (:dtor lp)) (not ctor) (not guide))
                       (soft-diag! p (long (:b ds)) (str "'" (or (:s lp) nm) "' function with trailing return type has '"
                                                         (if (= :dta (:t base0)) "decltype(auto)" "another type") "' as its type rather than plain 'auto'"))
+                      ;; (cpp-sema-tmpl: [temp.spec.partial.general]/1 with [temp.fct.spec]: a class or variable template alone is
+                      ;; partially specialized, a function template's template-id declared under a non-empty template-parameter-list,
+                      ;; `template <class T> void foo<T,void>(T, void)`, is GCC's "non-class, non-variable partial specialization
+                      ;; 'foo<T, void>' is not allowed", at the name; template/crash11.C)
+                      (and fs tmpl (pos? (long (or (:n tmpl) 0))) (:args lp) (:s lp) (not (:friend ds)) (not (:op lp)) (not (:conv lp))
+                           (= 1 (count (:parts qn))) (not (:g qn)) (#{:top :tmpl :member} ctx))
+                      (soft-diag! p ni (str "non-class, non-variable partial specialization '" (:s lp) "<...>' is not allowed"))
                       ;; (cpp-sema-tmpl: [dcl.spec.auto.general]/? (C++14 [dcl.spec.auto]/7), a placeholder's init-declarator-list of
                       ;; several declarators declares variables alone: a function declarator with a deduced return type beside
                       ;; another declarator, `auto a = 5, f2 ();`, GCC's "'auto' in declaration with more than one declarator", at
