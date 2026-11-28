@@ -13182,6 +13182,14 @@
                 {:kind "ParenListExpr" :inner [initn] :_b (:_b initn) :_e (:_e initn)}
                 initn)
         place (vec (if initn (rest ks) ks))
+        ;; (cpp-sema-misc, the checker: [expr.new]/2 with [dcl.type.auto.deduct]/2.2, a placeholder's new-initializer is a braced
+        ;; list or a parenthesized expression-list of one assignment-expression: a pack expanded to none or several, GCC's
+        ;; "invalid use of 'auto'"; cpp0x/auto49.C's `new auto(t...)` for an empty t)
+        _ (when (and (checking?) (map? et) (= :auto (:k (abi/unq et))) initn (= "call" (:initStyle n)) (not (header-node? n))
+                     (not= "InitListExpr" (:kind initn)))
+            (let [as (analyze-args ctx (if (= "ParenListExpr" (:kind initn)) (kids initn) [initn]))]
+              (when (not= 1 (count as))
+                (fail :new-auto "invalid use of 'auto': a new-expression's placeholder deduced from " (count as) " expressions"))))
         pargs (when (:isPlacement n) (vec (analyze-args ctx place)))
         fa (find-allocation ctx (if nexpr et et) (boolean nexpr) (boolean (:isGlobal n)) (vec pargs))
         ;; (cpp-sema-types, the checker: [expr.new]/25 (C++23 /26), a new-expression creating an object of class type does
@@ -15890,6 +15898,12 @@
                     (= :str (:op a)) (assoc t :n (inc (count (str-units a))))
                     :else t))
             t)
+        ;; (cpp-sema-misc, the checker: [dcl.type.auto.deduct]/2.2, a placeholder's parenthesized initializer of a pack expansion
+        ;; expanded to no expression, `auto foo(u...)` of an empty u: GCC's "declaration of 'auto foo' has no initializer";
+        ;; cpp0x/auto31.C)
+        _ (when (and (checking?) init (has-auto? t) (= "call" (:init n)) (= "PackExpansionExpr" (:kind init)) (not (header-node? n)))
+            (when (empty? (analyze-args ctx [init]))
+              (fail :auto-noinit "declaration of 'auto " (:name n) "' has no initializer")))
         pre (cond (and init (has-auto? t) (not (#{"call" "list"} (:init n)))) (analyze ctx init)
                   ;; (cpp-rind, the checker: [dcl.type.auto.deduct]/4 since N3922, `auto x{e}` deduced from its one element e, and
                   ;; `auto x(e)` from e: the initializer's type, its constant evaluation judged; cpp0x/constexpr-95307.C)
