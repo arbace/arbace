@@ -10608,6 +10608,10 @@
               ;; copy, the implicit members' and captures', left to the code generator's refusal)
               (when (and (checking?) (not (abi/arr? (abi/unq (:ty src)))) (not (vector? src)) (some? (:ty src)))
                 (fail :array-init "array must be initialized with a brace-enclosed initializer"))
+              ;; (cpp-sema-tmpl: nor from an array prvalue, a GNU compound literal's: ext/complit3.C's `static int y[] = (int
+              ;; []) {1, 2, 3};`, GCC's error)
+              (when (and (checking?) (= :temp-obj (:op src)) (abi/arr? (abi/unq (:ty src))))
+                (fail :array-init "array must be initialized with a brace-enclosed initializer"))
               (fail :init "an array from an expression")))
       :else
       (let [e (rv src)
@@ -14964,10 +14968,23 @@
     ;; generator: a prvalue temporary list-initialized as T{...} is (clang's CompoundLiteralExpr of a C++ class, vector or
     ;; scalar type, materialized where it is used); an array's (an lvalue in GNU C++) is refused. The checker refuses it still.
     "CompoundLiteralExpr"
-    (let [t (when-not (checking?) (some->> (get-in n [:type :qualType]) (resolve-type (:scope ctx))))
+    (let [t (some->> (get-in n [:type :qualType]) (resolve-type (:scope ctx)))
           tu (some-> t abi/unq)
-          [k] (kids n)]
+          [k] (kids n)
+          ;; (cpp-sema-tmpl, the checker: an array's compound literal a prvalue of the array type, its omitted bound the braced
+          ;; list's element count, [dcl.init.aggr]/? as for an array variable; GCC's errors for a variably modified one and for
+          ;; an incomplete element type, "variable-sized compound literal", "compound literal has incomplete type" -- ext/complit10.C)
+          arr (when (and (checking?) tu (abi/arr? tu) (= "InitListExpr" (:kind k)))
+                (let [el (:of tu)
+                      elu (some-> el abi/unq)]
+                  (cond (or (:vla tu) (and (some? (:n tu)) (not (integer? (:n tu)))))
+                        (fail :complit "variable-sized compound literal")
+                        (and (abi/class? elu) (cx-incomplete-cls elu))
+                        (fail :complit "compound literal has incomplete type")
+                        (nil? (:n tu)) (assoc tu :n (count (filter map? (kids k))))
+                        :else tu)))]
       (cond
+        arr {:op :temp-obj :init (init-for arr (analyze ctx k) ctx :list) :ty arr :cat :pr}
         (or (nil? tu) (abi/ref? tu) (abi/arr? tu) (not= "InitListExpr" (:kind k)))
         (fail :expr "expression " (:kind n))
         (abi/class? tu) {:op :temp-obj :init (init-for tu (analyze ctx k) ctx :direct) :ty tu :cat :pr}
