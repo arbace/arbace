@@ -11711,7 +11711,11 @@
                           ;; (cpp-sema-tmpl: an unqualified name the parser made an implicit this->m is an unqualified name: in a
                           ;; class template's specialization no base dependent in the pattern is searched, [temp.dep.general]/3 --
                           ;; parse/non-dependent2.C's `return j;` binds to Baz::j, not ambiguous with Foo<T>::j)
-                          (method-set-of (or qcid cid) nm (boolean (and (checking?) (nil? qcid) (:implicit objn) (= "CXXThisExpr" (:kind objn))))))
+                          ;; (when that finds the name; else as before, the call's argument-dependent lookup not modelled here)
+                          (or (and (checking?) (nil? qcid) (:implicit objn) (= "CXXThisExpr" (:kind objn))
+                                   (seq (:dep-bases (abi/cls cid)))
+                                   (method-set-of cid nm true))
+                              (method-set-of (or qcid cid) nm)))
           fids (if qcid fids fids)
           ;; (round 54, fourth pass: o.B::Y whose qualifier names an enumeration of o's class, [expr.ref]/7.5: a member
           ;; enumerator, looked up in the class's scope, a prvalue after o's evaluation; enum25.C's `a.B::Y`)
@@ -12096,7 +12100,18 @@
       (when (and f (:tinst f) (not (:cls f)) (not (:this-type ctx))
                  (seq (filter #(#{:fn :tmpl} (:e %)) (binding [*cutoff* Long/MAX_VALUE] (lookup (:scope ctx) nm))))
                  (when-let [nss (sure-assoc-nss args)] (not (declared-in? nss nm))))
-        (fail :adl "call to function '" nm "' that is neither visible in the template definition nor found by argument-dependent lookup")))))
+        (fail :adl "call to function '" nm "' that is neither visible in the template definition nor found by argument-dependent lookup"))
+      ;; (cpp-sema-tmpl: [temp.dep.general]/3, in a member function of a class template's specialization an unqualified name is
+      ;; not looked up in a base dependent in the pattern: a function only such a base declares, no other declaration found by
+      ;; unqualified lookup nor by ADL of sure associated namespaces, is GCC's "... not declared in this scope, and no
+      ;; declarations were found by argument-dependent lookup at the point of instantiation" -- template/koenig9.C's h(T())
+      ;; in B<int> : A<int>)
+      (when-let [c (and f (:cls f) (abi/cls (:cls f)))]
+        (when (and (:tmpl c) (seq (:dep-bases c)) (not (:header c))
+                   (empty? (filter #(#{:fn :tmpl :var :field} (:e %)) (binding [*cutoff* Long/MAX_VALUE] (lookup (:scope ctx) nm))))
+                   (some #(#{:fn :tmpl} (:e (second %))) (try (class-lookup (:cls f) nm false) (catch arbace.lang.ExceptionInfo _ nil)))
+                   (when-let [nss (sure-assoc-nss args)] (not (declared-in? nss nm))))
+          (fail :adl "call to function '" nm "' that is neither visible in the template definition nor found by argument-dependent lookup (a dependent base's)"))))))
 
 (defn- undeclared-call!
   "CX12 (the checker): an unqualified call outside any template's specialization that unqualified lookup finds nothing
