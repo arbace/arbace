@@ -2761,6 +2761,27 @@
                        (*on-refusal* (ex-info (str "codegen: a type that is not a class, struct, or union type named in a dynamic exception specification (" t ")")
                                               {:codegen/refused :type :cx/node n})
                                      n))))))
+        ;; (cpp-read-tail, the checker: before C++17, a dynamic exception specification's pack expansion in a function template's
+        ;; signature substituted ([except.spec]/2 with [temp.variadic]/7): packs of different lengths are GCC's "mismatched
+        ;; argument pack lengths" at the function, and the candidate dropped -- cpp0x/variadic-throw.C's `throw (pair <M, N>...)`
+        ;; of foo<0, 1> in S<0, 1, 2>)
+        _ (when-let [[_ ts] (and (checking?) (cx-subst?) *on-refusal* (< (long *cxx-year*) 17) (not (header-node? n)) (:pack-scopes @hooks)
+                                 (re-find #"\bthrow\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)" (or qt "")))]
+            (doseq [t (map str/trim (loop [cs (seq ts) d 0 cur [] out []]
+                                      (if-let [c (first cs)]
+                                        (cond (and (= c \,) (zero? d)) (recur (rest cs) d [] (conj out (apply str cur)))
+                                              (#{\< \(} c) (recur (rest cs) (inc d) (conj cur c) out)
+                                              (#{\> \)} c) (recur (rest cs) (max 0 (dec d)) (conj cur c) out)
+                                              :else (recur (rest cs) d (conj cur c) out))
+                                        (conj out (apply str cur)))))
+                    :when (str/ends-with? t "...")]
+              (try ((:pack-scopes @hooks) tscope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (subs t 0 (- (count t) 3)))))
+                   (catch arbace.lang.ExceptionInfo e
+                     (when (re-find #"^codegen: mismatched argument pack lengths" (str (ex-message e)))
+                       (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding a dynamic exception specification"
+                                              {:codegen/refused :pack :cx/node n})
+                                     n)
+                       (cx-subst-fail! "mismatched argument pack lengths while expanding a dynamic exception specification"))))))
         f {:name nm :kind k :cls cid :ty ty
            ;; (cpp-sweep, the checker: C++11's [dcl.constexpr]/8, a constexpr non-static member function other than a constructor
            ;; is const, C++14 dropping it: ubsan/vptr-4.C's `t.foo()` of a constexpr object)
