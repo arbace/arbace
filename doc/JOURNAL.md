@@ -25686,3 +25686,11 @@ export); naming it by path and revealing at the run is what build-run already di
 The four crates' units at abort.rs's defines in them, rounds only, no code change (gimli went to queue 600b, the coordinator; its
 rounds had already run in this cache, its targets file not committed here). Checks once: each compare's control, own's read-back
 and both controls, own-std. Own tree 3,665 -> 4,609; abort.rs 5,392 -> 4,448 rustc's of 8,935; no case all own.
+
+## 2026-11-28 — Rust C6: L2 over the closure, slice 10, std's rounds after 600b's merge (queue 600, VM)
+
+After the coordinator's merge of 600b-gimli (a1312dc7b): std/deps/gimli-iface.edn regenerated for 02b0f0309's :ctor-value
+(the cached pass kept the old file: removed first, 8 min), std's rounds (7, converged). L2 callees 2,438 -> 2,754 equal (btree
+136 -> 235, 12a35c14c's KV); own tree 4,609 -> 4,925; abort.rs 4,448 -> 4,132 rustc's of 8,935; no case all own. Checks once:
+the compare's control, own's read-back and both controls, own-std. Keys recorded for std, core, alloc, addr2line (gimli's are
+600b's).

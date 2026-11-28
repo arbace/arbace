@@ -6341,3 +6341,12 @@ items 8 of 8; adler2 L2 38 of 44, items 2 of 2; object L2 20 of 22, items 2 of 2
 **4,609** (gimli's rounds, queue 600b's slice, also ran in this cache: L2 311 of 355); **abort.rs 5,392 -> 4,448 rustc's of
 8,935** (4,487 own: rustc_demangle 556 -> 175, gimli 473 -> 162; miniz_oxide, adler2 and object under 86 each); eval/std.rs
 6,001 -> 5,057. What is left is std's 3,626 (its rounds, the drop-glue shims) and the differences' classes.
+
+### Slice 10: std's rounds after 600b's merge (queue 600)
+
+600b-gimli's commits merged (a1312dc7b: typeck's type-relative path through a projection's item bounds, a newtype's constant
+in a pattern with the interface fact :ctor-value, mono's btree `marker::KV` in the type namespace); gimli's deps interface
+regenerated for :ctor-value (893 facts). std's rounds 7, converged (build 2,815 -> 3,183 instances); the compare's L2 callees
+2,438 of 2,920 -> **2,754 of 3,265 equal** (btree's 136 -> 235: the KV mangling), items 262 of 325; std **2,958 of 6,268
+equal**; the own tree **4,925**; **abort.rs 4,448 -> 4,132 rustc's of 8,935** (4,803 own); eval/std.rs 5,057 -> 4,741. Next:
+the drop-glue shims (std's 294 unreached, gimli's 16: L2 builds only drop glue that is its type's Drop::drop alone).
