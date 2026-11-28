@@ -1655,6 +1655,18 @@
                                  (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type s p))))
                                    (throw (ex-info "codegen: could not convert an expression of type int to a pointer in a converted constant expression"
                                                    {:codegen/refused :conversion :cx/sure-drop true})))
+                                 ;; (cpp-read-tail, the checker: in a substitution, a default of a class type with no conversion
+                                 ;; function to a scalar type for a parameter of a scalar type, [temp.arg.nontype]/1's converted constant expression
+                                 ;; ([expr.const]/12: implicit conversions alone): a substitution failure at the parameter, GCC's
+                                 ;; "could not convert", cpp2a/spaceship-err2.C's `T x = (T() <=> T())` for T = int)
+                                 (when (and (sema/cx-subst?) (map? d))
+                                   (let [pt (abi/unq (param-type s p))
+                                         dt (try (some-> (sema/analyze {:scope s} d) :ty abi/non-ref abi/unq) (catch arbace.lang.ExceptionInfo _ nil))]
+                                     (when (and (map? pt) (abi/scalar? pt) (abi/class? dt) (abi/cls (:id dt)) (:complete (abi/cls (:id dt)))
+                                                (not (:tmpl (abi/cls (:id dt))))
+                                                (not-any? #(abi/scalar? (abi/unq (abi/non-ref (:ret (:ty (sema/fnd %)))))) (sema/conv-fns (:id dt)))
+                                                (empty? (sema/conv-tmpls (:id dt))))
+                                       (sema/cx-subst-fail! "could not convert an expression of class type '" (:name (abi/cls (:id dt))) "' to a scalar type in a converted constant expression"))))
                                  (try (sema/const-int s d)
                                       (catch arbace.lang.ExceptionInfo e
                                         ;; (cpp-s8: a default that names the parameters before it, given dependent
