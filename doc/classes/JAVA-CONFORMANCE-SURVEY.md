@@ -5741,6 +5741,24 @@ by single tests and probes. Rows by cause (the train judges and records them):
   location that is not module-oriented: ServiceLoader.load through the location's class loader (ServiceLoader left the
   by-design list with GH4 (ii)).
 
+- **t04668** (StringBuffer TestSynchronization, compiled, `:jrt-strings`): the self-test's should_pass calls the empty
+  `synchronized void sync_shouldnt_be_tested() {}`, whose Go body was empty (decls/method-forms' branch for a void method
+  without body forms wrote no monitor), so the calling thread never BLOCKED. That branch now enters and exits the monitor (this,
+  or the class for a static method), as method-code-forms does. j2g unit `test-sync-empty` (fixture `test/j2g/unit/syncempty`,
+  the old code failing it). Found in the generated Go of the compiled check below.
+
+Proven at the compiled level on train 11's executables (a check worktree at `3b4c0ddb4` with next's runtime, so the gate's
+compiled namespaces serve; `bin/java-check --levels read,compiled`, one shard of 6, 30 min, 23.6 GB under the big lock): t04723,
+t04873 and t06072 pass; t04668, t04701 and t06329 fail as recorded (t04668's cause above, built after the run).
+
+Analyzed, not built: t04701 (ChainedExceptions, compiled, `:stack`) and t06329 (NullCheckLineNumberTest, compiled, `:stack`), the
+lines of the compiled frames. In t04701's Go the catch's dispatch (`if tmp1 != nil { ... panic(HighLevelException) }`) after
+the try's literal carries no line of its own: the printer lays it on the line the method's form line gives (`at-line`'s
+member line, the .ae's 55, where the Java line is 48), the //line directive before it being the try body's (46), so the
+high-level exception's frame reads 55. The fix is j2g's: the catch clause's body under the line of its first statement or
+expression (the throw's `new`, :java/line 48), not the member's; t06329 is likely the same kind (the bound method reference's
+null check on line 29 inside the statement of line 27).
+
 Not built: t05346 and t07869 (JNDI's LDAP provider, JCS234 (a)), t08097 (jdk.dynalink, a module), t08164 (a direct buffer's
 isDirect(), JCS152 (a) decided false), t05503 (538-1 (b)), t06125 (`:print-pin-casts`, open: the printer's casts or the
-converter's pin), t04816 (finalization of a compiled object), t06279 (V1), t04668, t04701, t06329 (compiled; see below).
+converter's pin), t04816 (finalization of a compiled object), t06279 (V1).
