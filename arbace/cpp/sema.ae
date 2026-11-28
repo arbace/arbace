@@ -1174,6 +1174,13 @@
               (when-let [qt (try (:ty (first (filter #(= :type (:e %)) (lookup-qualified scope (vec (butlast parts)))))) (catch arbace.lang.ExceptionInfo _ nil))]
                 (when (abi/class? (abi/unq qt))
                   (cx-no-type-named! (abi/unq qt) (last parts) f))))
+            ;; (cpp-sema-misc, the checker: a name a class's pack-expanded using-declaration declares, `using typename T::type
+            ;; ...;`, of an empty pack in this specialization ([namespace.udecl]/1 with [temp.variadic]/7: no declaration),
+            ;; named unqualified in its member: GCC's error naming the empty pack, cpp1z/using5.C's C<>)
+            (when (and (checking?) (= 1 (count parts)))
+              (when-let [cid (loop [s scope] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
+                (when (contains? (:cx-empty-pack-names (abi/cls cid)) (first parts))
+                  (fail :empty-pack "'" (first parts) "' was declared by a using-declaration whose pack expansion is an empty pack"))))
             (fail :type "unknown type " f)))))
     (seq? f)
     (case (first f)
@@ -4485,7 +4492,10 @@
                       es (if pack?
                            (if-let [ss (when-let [h (:pack-scopes @hooks)]
                                          (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str/join " " (butlast parts))))))]
-                             (vec (distinct (mapcat #(lookup-qualified % parts gq?) ss)))
+                             (do ;; (cpp-sema-misc, the checker: an empty pack's, no declaration: its name recorded on the class)
+                                 (when (and (checking?) (empty? ss) (:cls scope) (not (header-node? n)))
+                                   (abi/update-cls! (:cls scope) update :cx-empty-pack-names (fnil conj #{}) (last parts)))
+                                 (vec (distinct (mapcat #(lookup-qualified % parts gq?) ss))))
                              (lookup-qualified scope parts gq?))
                            (lookup-qualified scope parts gq?))]
                   ;; (cpp-singles, the checker: [namespace.udecl]/3, in a class template's specialization a using-declaration's (or an

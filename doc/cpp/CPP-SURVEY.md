@@ -12931,3 +12931,67 @@ target type of deduced return (cpp1y/auto-fn20.C), lambdas' requires-clauses in 
 concepts-lambda19.C), using-declarations of function templates conflicting (template/using25.C), a pack's template-template
 argument deduction (cpp0x/variadic177.C), array members from parenthesized lists (cpp0x/initlist56.C), GNU designators
 (ext/desig*.C) and the rest, each one or a few files a rule.
+
+## As built: cpp-sema-misc, the own front end's smaller kinds (2026-11-28; branch `cpp-sema-misc-1128` from mac/next `2d3ea0d72`)
+
+One of three agents over the read stage's 612 counted dg rows left at 0.950 (539 clang passes, 73 clang fails); this one took the
+smaller kinds cpp-sema-tmpl's "Left" listed (member class templates of an instance, CTAD's aggregate and explicit guides,
+lambdas' requires-clauses in an instance, using-declarations of function templates, pack deduction against template template
+arguments, parenthesized array mem-initializers, GNU designators) and the small kinds met among the candidates, the other two
+templates before instantiation and the 73 clang fails too. Each rule from the standard's text (GCC's manual for its
+designators), the checker's alone (`checking?`) unless named, the code generator's paths untouched (arbace/cpp/sema.ae,
+arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/parse.ae):
+
+- Member templates of an instance: a member class template of a class template defined outside both, `template<class B>
+  template<class U> struct C<B>::D {...}` ([temp.mem]/1): the record's text holds both template-heads, the outer one's names
+  bound to the specialization's arguments, the member template of each specialization given the definition, its parameters
+  the definition's and the declaration's default arguments kept ([temp.param]/12; lookup/hidden-class17.C, before "no member
+  class D to define"); a member of such a member template defined outside both, `template<class T> template<class U> void
+  A<T>::B2<U>::f()`, kept on A and attached to each specialization's member template (template/memfriend16.C, its body never
+  analyzed before); a partial specialization's argument `T{}`, a functional cast with a braced list in a constant's text,
+  value-initialized ([expr.type.conv]/2; template/partial19.C's inner<T{}, Vs...> in outer<int>).
+- Friends ([class.friend]/2, [temp.friend]/1): a friend class named `A<Q>::B` is B by its last name (the template-ids' arguments
+  taken out balanced, it had been A) and, in a specialization, the class it resolves to alone (template/memfriend17.C); a friend
+  class template named by a qualified name, `template<class V> friend struct A::B;`, that class's member template's
+  specializations alone (template/friend82.C); an enumerator's access error at its name, not where the instance's enumerator
+  was last analyzed.
+- CTAD ([over.match.class.deduct]): a conditional explicit-specifier, `explicit(b)`, evaluated with the deduced arguments
+  ([dcl.fct.spec]/3), an explicit guide no candidate of a copy-initialization ([over.match.copy]/1.1), GCC's "explicit deduction
+  guide" (cpp2a/explicit18.C); an unnamed class template parameter undeducible by a constructor's guide; the copy deduction
+  candidate the slice cannot build a sure drop for an argument of an unrelated class or a scalar; the aggregate deduction
+  candidate with brace elision into elements of non-dependent aggregate type (/1.5: cpp2a/class-deduction-aggr1.C's `D d1 = {1,
+  2}`, both items S<int> s's, no element left for T); a braced list a non-deduced context for a template-id P, and for P'[N] each
+  element deduced against P', N from the list's length, more elements than N a sure failure ([temp.deduct.call]/1:
+  cpp2a/class-deduction-aggr11.C's E e3{{1, 2, 3, 4}}, cpp0x/initlist103.C's narrowing after N deduced); its conversion ranked
+  ([over.ics.list]/6, below).
+- Deduction and overload sets: template template parameters' default arguments in the checker ([temp.param]/10, `S<>` of
+  `template<class...> class = fl`; not completed after a pack expansion among the arguments), a type parameter deduced from a
+  template template argument or a value a sure failure ([temp.deduct.type]/9; cpp0x/variadic177.C); an overload set's address
+  for a target function type, a placeholder return type a non-deduced context ([temp.deduct.funcaddr]/2) and the specialization's
+  deduced type compared, `&g` of templates alone keeping its set, none surely the target's GCC's "no matches converting function"
+  ([over.over]/1-2; cpp1y/auto-fn20.C); a reinterpret_cast of an overload set of a template or of several functions (overload/template2.C).
+- Declarations: a namespace's unqualified function template of the name, template-head and signature of one a
+  using-declaration there introduced from another namespace, and the using-declaration of one after such a template
+  ([namespace.udecl]/11 with [temp.over.link]/4-6; template/using25.C); a non-generic lambda's trailing requires-clause in an
+  instance surely not satisfied: no call operator viable and no conversion function declared ([expr.prim.lambda.closure]/3, /8;
+  cpp2a/concepts-lambda11.C, concepts-lambda19.C); a copy assignment defaulted on its first declaration whose `const X&` is not the
+  implicit one's X& before C++20, and an out-of-line defaulted `X(const X&)` over a member copied only from non-const, GCC's
+  "binding reference ... discards qualifiers" ([dcl.fct.def.default]/2, [class.copy.ctor]/7, /14; cpp0x/defaulted53.C, defaulted60.C).
+- Initialization: a reference bound directly to a more cv-qualified glvalue ([dcl.init.ref]/4-5, GCC's "binding reference of
+  type 'B&' to 'const B' discards qualifiers", the main file's code alone; conversion/ref4.C); a const array reference from a
+  braced list binding its temporary (the array's qualifiers its elements', [basic.type.qualifier]/3) and the list's implicit
+  conversion sequence to an array the elements' worst ([over.ics.list]/6; cpp0x/initlist-array11.C, a false "no matching function"
+  for f({1, 2}) of f(const int (&)[2]) gone); an aggregate's class element from a braced list copy-list-initialized, a designated
+  `.x{...}` direct ([dcl.init.aggr]/4.2, [over.match.list]/1; cpp2a/desig30.C); an array member's parenthesized braced
+  mem-initializer before C++20 ([dcl.init.general]/16.5, the parser marking the list; cpp0x/initlist56.C); a placeholder's
+  parenthesized initializer of a pack expanded to other than one expression, in new and in a declaration ([expr.new]/2,
+  [dcl.type.auto.deduct]/2.2; cpp0x/auto49.C, auto31.C).
+- GNU designators (the GCC manual's "Designated Initializers", [dcl.init.aggr]/3.1): a member's `.name =` for an array, an index's
+  `[i] =` for a class (ext/desig3.C, desig10.C), and a designator of an object no aggregate -- a scalar, a complex, a character
+  array from its braced string -- GCC's "C99 designator 'foo' outside aggregate initializer" (ext/desig4.C); none judged in a
+  call's braced argument, overload resolution's ([over.ics.list]/2).
+- Expressions besides: no pointer to a reference member ([dcl.mptr]/3; template/ptrmem17.C); delete's operand of a class whose one
+  conversion function template returns a pointer to its own parameter, ambiguous ([expr.delete]/1; template/conv13.C); a
+  relational or equality operator of class operands converting by such templates alone, no match ([over.built]/16;
+  template/operator12.C); a reinterpret_cast of a prvalue to a reference type ([expr.reinterpret.cast]/11; cpp0x/rv-cast6.C);
+  `&C::f` of a public member of a base C derives from by an inaccessible path ([class.access.base]/5).
