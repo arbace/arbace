@@ -14,7 +14,10 @@
  * overlay/jdk/variants/SerializedLambda.ae) is deserialize: the site found by javac's $deserializeLambda$
  * tests (the capturing class, the implementation method's name and signature, the functional interface's
  * class, method and signature, the implementation's kind and class), else jdk26u's InvalidObjectException
- * around javac's IllegalArgumentException "Invalid lambda deserialization".
+ * around javac's IllegalArgumentException "Invalid lambda deserialization". Since java-small-1128 several sites may
+ * share a capturing class and an implementation method (I1::hashCode and I2::hashCode, both Object's hashCode()I:
+ * SerializableObjectMethods), as one case of javac's $deserializeLambda$ holds several tests: each is kept, the
+ * deserialized one the site all of whose tests pass.
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package jdk.internal.jrt;
@@ -23,7 +26,9 @@ import java.io.InvalidObjectException;
 import java.io.ObjectStreamException;
 import java.lang.invoke.SerializedLambda;
 import java.lang.reflect.InvocationTargetException;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /** Serializable lambdas' sites, their objects' serial state and their deserialization. */
 public final class SerialLambdas {
@@ -77,7 +82,19 @@ public final class SerialLambdas {
         }
     }
 
-    private static final ConcurrentHashMap<String, Site> SITES = new ConcurrentHashMap<>();
+    // the sites by capturing class and implementation method, each list's sites differing by another test
+    private static final ConcurrentHashMap<String, List<Site>> SITES = new ConcurrentHashMap<>();
+
+    /** Whether site s passes $deserializeLambda$'s tests beside the key's (the kind, the interface, its method, the class). */
+    private static boolean matches(Site s, int implMethodKind, String functionalInterfaceClass,
+                                   String functionalInterfaceMethodName, String functionalInterfaceMethodSignature,
+                                   String implClass) {
+        return s.implMethodKind == implMethodKind
+                && s.functionalInterfaceClass.equals(functionalInterfaceClass)
+                && s.functionalInterfaceMethodName.equals(functionalInterfaceMethodName)
+                && s.functionalInterfaceMethodSignature.equals(functionalInterfaceMethodSignature)
+                && s.implClass.equals(implClass);
+    }
 
     private static String key(String capturingClass, String implMethodName, String implMethodSignature) {
         return capturingClass + " " + implMethodName + " " + implMethodSignature;
@@ -86,7 +103,7 @@ public final class SerialLambdas {
     /**
      * Registers a serializable lambda's site (class names with slashes, as SerializedLambda holds them; the
      * kind a MethodHandleInfo REF_ kind) and returns it. A site registered again (the REPL's class made
-     * anew) replaces the earlier one.
+     * anew) replaces the earlier one of the same tests; another of the same key is kept beside it.
      */
     public static Site register(Class<?> capturingClass, String functionalInterfaceClass,
                                 String functionalInterfaceMethodName, String functionalInterfaceMethodSignature,
@@ -95,7 +112,18 @@ public final class SerialLambdas {
         Site s = new Site(capturingClass, functionalInterfaceClass, functionalInterfaceMethodName,
                           functionalInterfaceMethodSignature, implMethodKind, implClass, implMethodName,
                           implMethodSignature, instantiatedMethodType, factory);
-        SITES.put(key(capturingClass.getName().replace('.', '/'), implMethodName, implMethodSignature), s);
+        List<Site> l = SITES.computeIfAbsent(key(capturingClass.getName().replace('.', '/'), implMethodName,
+                                                 implMethodSignature), k -> new CopyOnWriteArrayList<>());
+        synchronized (l) {
+            for (int k = 0; k < l.size(); k++) {
+                if (matches(l.get(k), implMethodKind, functionalInterfaceClass, functionalInterfaceMethodName,
+                            functionalInterfaceMethodSignature, implClass)) {
+                    l.set(k, s);
+                    return s;
+                }
+            }
+            l.add(s);
+        }
         return s;
     }
 
@@ -120,13 +148,19 @@ public final class SerialLambdas {
 
     /** SerializedLambda.readResolve: the lambda made again by its site's factory, as $deserializeLambda$. */
     public static Object deserialize(SerializedLambda sl) throws ObjectStreamException {
-        Site s = SITES.get(key(sl.getCapturingClass(), sl.getImplMethodName(), sl.getImplMethodSignature()));
-        if (s == null
-                || s.implMethodKind != sl.getImplMethodKind()
-                || !s.functionalInterfaceClass.equals(sl.getFunctionalInterfaceClass())
-                || !s.functionalInterfaceMethodName.equals(sl.getFunctionalInterfaceMethodName())
-                || !s.functionalInterfaceMethodSignature.equals(sl.getFunctionalInterfaceMethodSignature())
-                || !s.implClass.equals(sl.getImplClass())) {
+        List<Site> l = SITES.get(key(sl.getCapturingClass(), sl.getImplMethodName(), sl.getImplMethodSignature()));
+        Site s = null;
+        if (l != null) {
+            for (Site c : l) {
+                if (matches(c, sl.getImplMethodKind(), sl.getFunctionalInterfaceClass(),
+                            sl.getFunctionalInterfaceMethodName(), sl.getFunctionalInterfaceMethodSignature(),
+                            sl.getImplClass())) {
+                    s = c;
+                    break;
+                }
+            }
+        }
+        if (s == null) {
             // javac's $deserializeLambda$ throws IllegalArgumentException, which readResolve gets through
             // Method.invoke (InvocationTargetException, a ReflectiveOperationException)
             throw new InvalidObjectException("ReflectiveOperationException during deserialization",

@@ -1155,6 +1155,94 @@
            (let [old '(go/method CloneShallow [t] (panic (jrt/CloneNotSupported t)))]
              (not (has old '(set! (.-Self c) (addr c))))))))
 
+;; java-small-1128: a synchronized method whose body is empty still enters and exits its monitor (decls/method-forms'
+;; empty branch; TestSynchronization's sync_shouldnt_be_tested, t04668 compiled: its caller never BLOCKED). The fixture
+;; test/j2g/unit/syncempty/se/S.java (its forms): m synchronized, s static synchronized, n neither (the control).
+
+(defn test-sync-empty []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/syncempty" :tree true}] :variant-files []))
+        mw (let [mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        go (fn [mn] (w/with-world world
+                      (binding [m/*w* mw env/*declared* (:classes e)
+                                code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                        (try (let [mm (some #(when (= mn (:name %)) %) (:methods (a/decl "se/S")))]
+                               (binding [decls/*reached* #{["se/S" (:name mm) (:desc mm)]}]
+                                 (doall (decls/method-forms (m/pkg "se/S") "se/S" mm))))
+                             (catch Throwable t (str "threw: " t))))))
+        names (fn [f] (set (map #(when (symbol? %) (name %)) (tree-seq coll? seq f))))]
+    (check "sync-empty: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "sync-empty: m enters and exits its monitor (MonitorEnter, a deferred MonitorExit)"
+           (let [ns (names (go "m"))] (and (ns "MonitorEnter") (ns "MonitorExit")))
+           (pr-str (go "m")))
+    (check "sync-empty: the static s locks its class"
+           (let [f (go "s") ns (names f)] (and (ns "MonitorEnter") (some #(and (symbol? %) (str/ends-with? (name %) "_class")) (tree-seq coll? seq f))))
+           (pr-str (go "s")))
+    (check "sync-empty: control: n, not synchronized, stays empty"
+           (not ((names (go "n")) "MonitorEnter"))
+           (pr-str (go "n")))))
+
+;; java-small-1128: an abstract class's public constructors listed for reflection (out/member-tables' abstract-ctors) take
+;; javac's descriptor, an inner member class's outer instance first, as a concrete class's (TypeAnnotationReflection's
+;; Outer2.TestClassException2.class.getDeclaredConstructor(Outer2.class), t04723 compiled). The fixture
+;; test/j2g/unit/absinner/ai/Outer2.java (its forms): Abs, an abstract inner class; SAbs, a static one, the control.
+
+(defn test-abstract-inner-ctor []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/absinner" :tree true}] :variant-files []))
+        mw (let [mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {}}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        ctor-lines (fn [n] (w/with-world world
+                             (binding [m/*w* mw env/*declared* (:classes e) decls/*reached* #{}
+                                       code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                               (try (let [ts (out/member-tables (m/pkg n) n)] (vec (map :line (:ctors ts))))
+                                    (catch Throwable t (str "threw: " t))))))
+        abs (ctor-lines "ai/Outer2$Abs") sabs (ctor-lines "ai/Outer2$SAbs")]
+    (check "abstract-inner-ctor: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "abstract-inner-ctor: Abs's constructor is listed with its outer instance, (ai.Outer2)"
+           (and (vector? abs) (= 1 (count abs)) (str/includes? (first abs) "ai.Outer2") (str/starts-with? (first abs) "c"))
+           (pr-str abs))
+    (check "abstract-inner-ctor: control: the static SAbs's is (int) alone"
+           (and (vector? sabs) (= 1 (count sabs)) (str/includes? (first sabs) "(I)")
+                (not (str/includes? (first sabs) "ai.Outer2")))
+           (pr-str sabs))))
+
+;; java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): Outer.super.m() from an inner class
+;; where no class of the outer class's superclass chain below Object declares m is Object's m (NonDirectSuper, t06072: Go's
+;; "J_base_Base_J.Impl_ToString__String undefined"). The fixture test/j2g/unit/outersuper: zo.Outer extends zb.Base (which
+;; extends the package-private zb.Mid, declaring m), its anonymous class calls Outer.super.hashCode() and Outer.super.m()
+;; (hashCode: the fixture's world has no String).
+
+(defn test-outer-super-object []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/outersuper" :tree true} {:files ["jdk/forms/java/lang/Runnable.ae"]}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        in-w (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* (:classes e)
+                                 code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                         (try (f) (catch Throwable t (str "threw: " t))))))
+        has (fn [f x] (some #(= x %) (tree-seq coll? seq f)))
+        cls-go (fn [cls] (in-w #(doall (for [mm (:methods (a/decl cls))]
+                                        (binding [decls/*reached* #{[cls (:name mm) (:desc mm)]}]
+                                          (doall (decls/method-forms (m/pkg cls) cls mm)))))))
+        all (concat (cls-go "zo/Outer$1") (cls-go "zo/Outer"))]
+    (check "outer-super: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "outer-super: Object's own hashCode of Base (object-own?), Mid's m not (negative control)"
+           (in-w #(and (#'code/object-own? "zb/Base" "hashCode" "()I")
+                       (not (#'code/object-own? "zb/Base" "m" "()I"))))
+           (in-w #(pr-str (#'code/object-own? "zb/Base" "hashCode" "()I") (#'code/object-own? "zb/Base" "m" "()I"))))
+    (check "outer-super: Outer.super.hashCode() is jrt's IdentityHash, no Impl_HashCode__I"
+           (and (has all 'jrt/IdentityHash) (not (has all '.Impl_HashCode__I)))
+           (pr-str all))
+    (check "outer-super: control: Outer.super.m() still calls Mid's Impl_M__I through Base's struct"
+           (has all '.Impl_M__I)
+           (pr-str all))))
+
 ;; JCS122 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JCS122 (a)"): a package-private method is not overridden by
 ;; a method of the same name and descriptor in a subclass of another Java package (JVMS 5.4.5; Calendar.getSetStateFields
 ;; against the test's Koyomi, t05451). The fixture test/j2g/unit/ppover: p.A's package-private ppm, p.B's override of it,
@@ -1398,6 +1486,9 @@
   (test-class-supers-q415)
   (test-shared-secrets-q437)
   (test-ffm-1127)
+  (test-outer-super-object)
+  (test-abstract-inner-ctor)
+  (test-sync-empty)
   (test-null-up)
   (test-support-tables)
   (test-unresolved-cause)

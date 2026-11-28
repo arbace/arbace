@@ -5674,3 +5674,103 @@ classes, 0 analysis failures, the variants of TemplatesImpl (1 replaced, 1 cut),
 only stub in TemplatesImpl, JdkXmlConfig, ClassPathResources and URL the addReads above (built since); `bin/javac-vendor names` (7,192 and 10,841 classes, 0 Go names
 twice); `bin/j2g-unit`'s new test (the other 7 failures the same on next); jrt's Go printed by `bin/jrt test`'s print step, `go vet`
 and `go test` of arbace/jrt with the runtime overlay (every test but the 11 that read the JVM's test data, not made here).
+
+## As built: java-small-1128, Java's small deferred classes and print's last rows (2026-11-28; branch `java-small-1128`, from mac/next `95431faa4`)
+
+Diagnosed on train 11's executables (`3760e8b9529a688afa4e`, javac's tool `javac-5815e65e30c33941fd3b`, `REPR_JAVA_STALE_OK=1`)
+by single tests and probes. Rows by cause (the train judges and records them):
+- **t06072** (NonDirectSuper, compiled, `:j2g-go`): `OtherPackageTest.super.toString()` from an anonymous class, the owner the
+  analysis gives as the outer class's superclass (base.Base, which inherits Object's toString), translated as Base's struct's
+  `Impl_ToString__String`, which Go does not have. j2g (code.ae's `object-own?`): an outer super call of a method no class of
+  the owner's superclass chain below Object declares is Object's, as the owner Object was. j2g unit `test-outer-super-object`
+  (fixture `test/j2g/unit/outersuper`, the old code failing it).
+- **t04723** (TypeAnnotationReflection, compiled, `:reflection`): `Outer2.TestClassException2.class.getDeclaredConstructor(Outer2.class)`,
+  NoSuchMethodException: an abstract class's constructors (out/member-tables' abstract-ctors) were listed by the source's
+  descriptor, an inner member class's without its outer instance. Now javac's, as a concrete class's. j2g unit
+  `test-abstract-inner-ctor` (fixture `test/j2g/unit/absinner`, the old code failing it). What the test asks after the
+  constructor (its exception types' annotations) is not probed.
+- **t04873** (Proxy Basic1, interp and compiled, `:reflection`): `cons.newInstance(new Object[] { null })` of a proxy class must
+  throw NullPointerException (Proxy(InvocationHandler)'s requireNonNull). j2g's `Compiler$Dyn.defineCtor` of a class
+  `defineJavaProxy` registered panics with NPE for a null handler (arbace/j2g/dyn.ae; Constructor.newInstance wraps it).
+- **t08077, t08078** (javax.xml.crypto.dsig GetInstanceTests, NullParent; interp `:security`, compiled `:design-also-compiled`):
+  TransformService.getInstance(alg, "DOM") without a provider: no provider XMLDSig. javac's tool world holds java.xml.crypto
+  (java-design-1123), so its ProviderConfig variant (`overlay/jdk/javac/variants/ProviderConfig.ae`, after the Go build's)
+  makes java.security's provider 8, `org.jcp.xml.dsig.internal.dom.XMLDSigRI`, by its name and its class name.
+- **t04784** (GetObjectName, interp and compiled, `:mxbeans`): `getPlatformMXBeans(BufferPoolMXBean.class)` threw "not in the Go
+  build yet". jdk26u's buffer pools' beans (ManagementFactoryHelper's getBufferPoolMXBeans and createBufferPoolMXBean, over the
+  three pools "direct", "mapped", "mapped - 'non-volatile memory'"), each of no native memory (the Go build's direct and mapped
+  buffers are heap buffers, JCS152 (a): count, capacity and memory used 0); ManagementFactory's BUFFER_POOL component, its
+  platform interface and its beans in the platform MBean server.
+- **t04809** (MyOwnSynchronizer, interp and compiled, `:mxbeans`; t04789 ThreadMXBeanProxy, `:design-also-na`, the same check):
+  ThreadInfo's locked synchronizers listed only jrt's ReentrantLocks; HotSpot lists every AbstractOwnableSynchronizer whose
+  exclusive owner the thread is. AbstractOwnableSynchronizer's variant tells jrt each change of the owner
+  (`HostManagement.ownerChanged0`, jrt's `HostManagement_OwnerChanged0_O_Thread_Thread__V_native`: syncHeld once tracked).
+- **t05255** (CloseServerSocketOnTermination, interp and compiled, `:rmi`): the accept loop's InternalError, uncaught in RMI's
+  own thread, counted because RuntimeUtil's derivation (F27) made RMI's threads without groups, so in main's. JCS381's (a)
+  (recommended, undecided: for the user): RuntimeUtil jdk26u's again (test/jrt/derive.ae's derivation dropped, jdk26u's file in
+  rmi-sources, the overlay removed), its threads in the system group and "RMI Runtime", which run.ae's jtreg rule does not judge
+  (DECISION 517-2 (a)). JMX's three thread makers are left as derived.
+- **t04725** (annotation UnitTest, interp, `:serialization`; compiled `:design-also-compiled`): 97 "Serialization" failures, "not
+  a Java object: int32": a deserialized annotation is a Proxy over jrt's AnnotationInvocationHandler, whose invoke returned
+  equals' and hashCode's results unboxed, which Compiler$ProxyFn casts to the return type's wrapper. invoke boxes them
+  (go/arbace/jrt/annotation.ae; annotation_test.ae's calls read the boxes). Reproduced by a probe (an annotation written and
+  read by the object streams, interpreted).
+- **t06256** (SerializableObjectMethods, interp, `:serialization`): `I1::hashCode` and `I2::hashCode` share the capturing class,
+  the implementation method's name and signature, the key of jrt's SerialLambdas' sites: the second replaced the first, whose
+  deserialization then failed $deserializeLambda$'s tests. Each site is kept beside the others of its key, the deserialized one
+  the site all of whose tests pass (overlay's SerialLambdas.java).
+- **t05980** (TwrNullTests, print, `:print-classes-unnamed`): repr/java's converter elided the `return;` that is a
+  try-with-resources' whole body, and javac compiles an empty body without its exception handler. The converter keeps such a
+  body's return (convert.ae's try-stmt); no such body in jdk/'s closure or the other corpora's tests. t05980 passes print.
+- **t04943** (ReportSocketClosed, print, `:print-classes-unnamed`): DECISION 610-1 (b), the printer's definite assignment by
+  Java's rule everywhere (a catch ending in a jump leaves no path unassigned; `*da-catch-jumps*` bound true for every local, not
+  only a captured one): t04943 passes print, its difference the named kinds.
+
+- **The review of `:design-also-compiled`'s 6 deferred rows** (the user's decision of 2026-11-28): t04833 (ModuleDescriptorAccessFlagTest),
+  refused by j2g at java.lang.module.ModuleDescriptor (the module system's descriptors: `:classloading`'s modules, n/a since
+  2026-11-26, where its interp row is), moved to `:design-also-compiled-na`; the other five are blocked by features being built
+  and stay: t04725 (annotations' serialization, built above), t08077 and t08078 (XML signature, built above), t05847 and t06334
+  (javac on Arbace's file manager, built below).
+- **t05847** (T4241573, interp `:design-also`, compiled `:design-also-compiled`): javac on Arbace's file manager served
+  directories alone (JFS5 (b)), so abs.jar's j.A on the source path was "package j does not exist". It serves a jar's or zip's
+  entries on the source and class paths (`JarObj` over java.util.zip.ZipFile; javac's ZipFileObject's names and URIs). Proven
+  on the JDK's JVM: overlay/jdk/javac/jdk.compiler compiled by the JDK's javac, its Main with `-sourcepath abs.jar` compiles j.A
+  from the jar (SourceFile "A.java"), the old file manager failing as the test does.
+- **t06334** (FileManagerGetServiceLoaderTest, interp `:classloading`, compiled `:design-also-compiled`): the standard file
+  manager's getServiceLoader was JavaFileManager's default (UnsupportedOperationException). jdk26u's JavacFileManager's for a
+  location that is not module-oriented: ServiceLoader.load through the location's class loader (ServiceLoader left the
+  by-design list with GH4 (ii)).
+
+- **t04668** (StringBuffer TestSynchronization, compiled, `:jrt-strings`): the self-test's should_pass calls the empty
+  `synchronized void sync_shouldnt_be_tested() {}`, whose Go body was empty (decls/method-forms' branch for a void method
+  without body forms wrote no monitor), so the calling thread never BLOCKED. That branch now enters and exits the monitor (this,
+  or the class for a static method), as method-code-forms does. j2g unit `test-sync-empty` (fixture `test/j2g/unit/syncempty`,
+  the old code failing it). Found in the generated Go of the compiled check below.
+
+Proven at the compiled level on train 11's executables (a check worktree at `3b4c0ddb4` with next's runtime, so the gate's
+compiled namespaces serve; `bin/java-check --levels read,compiled`, one shard of 6, 30 min, 23.6 GB under the big lock): t04723,
+t04873 and t06072 pass; t04668, t04701 and t06329 fail as recorded (t04668's cause above, built after the run).
+
+Proven at the print level by a whole print run (train 11's executables, train 10's tool with the checkout's converter and
+printer, `REPR_JAVA_STALE_OK=1`; 3,325 tests, 2 jobs, 3 h 19 min, 6.6 GB) against train 10's whole run: t04943 and t05980 pass,
+no other row's status changed (3,322 pass; the control c00001, t05503, t06125 and t08314 as recorded), 52 passing rows' class
+files' notes moved among the named kinds (a local's initializer written or not: 18 added, 17 gone, 17 changed), which
+DECISION 610-1 asked the run to measure. The conversion: `bin/jrt-convert verify` (the whole closure on the stale tool, 24 min,
+11.4 GB) differs from jdk/ in the five forms the overlays change (ManagementFactory, ManagementFactoryHelper, HostManagement,
+SerialLambdas, RuntimeUtil, its sources.txt line `share:java.rmi`) and nowhere else: the converter's try-with-resources change
+moves no form of the closure. The javac step alone (sources, generate, javac: 7,683 classes, 0 errors), `bin/jrt test --package
+jrt` (ok), `bin/jrt-convert derive --check` (110 overlays), `bin/javac-vendor names` (7,192 and 10,841 classes, 0 Go names
+twice), `bin/jrt-convert predict` (vet's one refusal SHA3's, as on next; j2g's analysis; the rows analyzed), `bin/j2g-unit`'s
+four new tests (the 7 other failures as on next).
+
+Analyzed, not built: t04701 (ChainedExceptions, compiled, `:stack`) and t06329 (NullCheckLineNumberTest, compiled, `:stack`), the
+lines of the compiled frames. In t04701's Go the catch's dispatch (`if tmp1 != nil { ... panic(HighLevelException) }`) after
+the try's literal carries no line of its own: the printer lays it on the line the method's form line gives (`at-line`'s
+member line, the .ae's 55, where the Java line is 48), the //line directive before it being the try body's (46), so the
+high-level exception's frame reads 55. The fix is j2g's: the catch clause's body under the line of its first statement or
+expression (the throw's `new`, :java/line 48), not the member's; t06329 is likely the same kind (the bound method reference's
+null check on line 29 inside the statement of line 27).
+
+Not built: t05346 and t07869 (JNDI's LDAP provider, JCS234 (a)), t08097 (jdk.dynalink, a module), t08164 (a direct buffer's
+isDirect(), JCS152 (a) decided false), t05503 (538-1 (b)), t06125 (`:print-pin-casts`, open: the printer's casts or the
+converter's pin), t04816 (finalization of a compiled object), t06279 (V1).

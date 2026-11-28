@@ -85,8 +85,18 @@ public final class HostManagement {
     /** The monitors t holds, the latest entered first, each once, not the one it waits on (slice 3b). */
     public static native Object[] lockedMonitors0(Thread t);
 
-    /** The ownable synchronizers t holds (jrt's ReentrantLocks; slice 3b). */
+    /**
+     * The ownable synchronizers t holds (jrt's ReentrantLocks; slice 3b; since java-small-1128 also every
+     * AbstractOwnableSynchronizer t is the exclusive owner of, ownerChanged0).
+     */
     public static native Object[] lockedSynchronizers0(Thread t);
+
+    /**
+     * java-small-1128: the exclusive owner of the ownable synchronizer s changed from old to nu
+     * (AbstractOwnableSynchronizer.setExclusiveOwnerThread's variant), recorded once trackLocks0 ran: s held by nu,
+     * no longer by old (a synchronizer owned before is not known, as a monitor entered before).
+     */
+    public static native void ownerChanged0(Object s, Thread old, Thread nu);
 
     /**
      * t's stack as ThreadInfo reports it (slice 4): the current thread's own; a waiting thread's as it began to

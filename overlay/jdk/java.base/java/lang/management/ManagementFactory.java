@@ -38,8 +38,10 @@
  * ("As built: n-java-f13") the class loading and memory beans (sun.management's ClassLoadingImpl, MemoryImpl) and the
  * memory pools, managers and collectors (MemoryPoolImpl, MemoryManagerImpl, jdk.management's GarbageCollectorExtImpl,
  * also the com.sun.management interface: jdk26u's VM's beans, made by jrt's sun.management.JrtManagement), each
- * registered in the platform MBean server under its name; buffer pools and the HotSpot diagnostic bean are F13's
- * later slices: asking for one throws UnsupportedOperationException, naming the slice. The compilation bean is
+ * registered in the platform MBean server under its name; since java-small-1128 the buffer pools' beans (jdk26u's
+ * BUFFER_POOL component, sun.management.ManagementFactoryHelper's getBufferPoolMXBeans: pools of no native memory, the
+ * Go build's direct and mapped buffers heap buffers, JCS152 (a)); the HotSpot diagnostic bean is F13's later slice:
+ * asking for it throws UnsupportedOperationException, naming the slice. The compilation bean is
  * absent (n-java-mx, 2026-11-18): the Go build has no JIT compiler, so getCompilationMXBean answers null and
  * getPlatformMXBeans an empty list, as jdk26u's do on a VM without a compilation system (-Xint: no
  * sun.management.compiler, ManagementFactoryHelper's getCompilationMXBean null). The constants and the getters' contracts are jdk26u's. Copyright (c) Oracle and/or its affiliates, under
@@ -216,6 +218,10 @@ public class ManagementFactory {
             }
             return l;
         }
+        // java-small-1128: jdk26u's BUFFER_POOL component
+        if (n.equals("java.lang.management.BufferPoolMXBean")) {
+            return sun.management.ManagementFactoryHelper.getBufferPoolMXBeans();
+        }
         return null;
     }
 
@@ -256,6 +262,8 @@ public class ManagementFactory {
             // n-java-f13: the pools and the managers (the collectors among them), each under its own name
             beans.addAll(sun.management.ManagementFactoryHelper.getMemoryPoolMXBeans());
             beans.addAll(sun.management.ManagementFactoryHelper.getMemoryManagerMXBeans());
+            // java-small-1128: the buffer pools, each under its own name
+            beans.addAll(sun.management.ManagementFactoryHelper.getBufferPoolMXBeans());
             for (PlatformManagedObject pmo : beans) {
                 addMXBean(platformMBeanServer, pmo.getObjectName().getCanonicalName(), pmo);
             }
@@ -467,6 +475,8 @@ public class ManagementFactory {
         s.add(MemoryManagerMXBean.class);
         s.add(GarbageCollectorMXBean.class);
         s.add(com.sun.management.GarbageCollectorMXBean.class);
+        // java-small-1128
+        s.add(BufferPoolMXBean.class);
         return Collections.unmodifiableSet(s);
     }
 }
