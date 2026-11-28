@@ -27581,3 +27581,37 @@ Alternatives: recording from the dm comparison and r1 while r2 waited (refused, 
 from a real dg run); freeing the big lock (refused: task 613's build ahead of it, approved by the user this morning); a general
 definition-time analysis of templates (not taken in this round: the checker has no dependent analysis of a template's body, and
 the rows it would move are one or two a construct).
+
+## 2026-11-28 — The consolidation gate's fixes (next 18d589273's essential gate: 51 steps, 4 failed)
+
+Main was fast-forwarded to 18d589273 by the consolidation policy; the four failures fixed on gate-fix-1128 (from mac/next 3d88bcbc5,
+the C++ round 2 on top of the gated commit), each step's own command rerun by hand in the worktree:
+- claude-md ("arbace_crop_paths' Go forms: CLAUDE.md only: pybz2 pylzma pyzstd"): py-speed-1126 (e67580063) listed _bz2's, _lzma's
+  and _zstd's glue in goi's table (shutil imports them in every process) and moved them from `arbace_crop_paths` to
+  `arbace_runtime_not`; CLAUDE.md's lazy modules now `go/arbace/{pyssl,pysqlite3}`, the three named beside them as listed in goi's
+  table and out of `arbace_runtime_key` alone. `test/docs/claude-md-test.bash`: ok.
+- cpp-c2j (9 reflection warnings, all `arbace/cpp/sema.ae`, from the cpp-sema rounds): hints only, no behaviour changed: the word
+  regexps' `ConcurrentHashMap` at its `.get`/`.put`, `bc-put!`'s bit boxed (`Long/valueOf`, what the reflective `aset` stored),
+  `bc-int`'s two `BigInteger` bindings, and `^Throwable` on the two `.getMessage` calls (nsdmi-guard's rethrow, cx-access-deleted?).
+  `bin/repr-cpp c2j-check`: ok, 35 of 35 sources, 0 reflection warnings. template.ae, diag.ae and parse.ae had none in this tree.
+- scheme-c2j (not run after cpp-c2j): `bin/repr-scheme c2j-check`: ok, 23 of 23 sources.
+- oi-essential ("oi: pins: not attested"): queues 603 and 604 (89b381f6c, 45fb9d2ab) took statmemprof/{discard_in_callback,
+  exception_comballoc,intern,stop_start_in_callback} and parallel/mctest's pins out of aot-known.edn (they pass at the light level),
+  their attested rows stayed. Re-attested by bin/oi's procedure: `bin/oi check --aot --only-list` (struct_include_optimisation) and
+  `bin/oi suite check --aot --only-list` (optargs, recvfrom_linux, recvfrom_unix), each digest the pin's prefix, then `bin/oi pins
+  --attest`: 4 attested, keys aot-program=804500c4a361 aot-suite=f8b8b9332325 (the tool rewrites the file: the earlier notes are in
+  its history). The "1 results differ" line is not a failure: effects/backtrace passes on the native path and check-oi.edn holds
+  ocamlc's path's class (header: ocamlrunparam ,b=1), a CHANGED note the check prints by design (`|| true`); re-recording ocamlc's path
+  is the oracle tier's (`--ocdump`), not done.
+- oi-essential, behind the pins: with them attested `bin/oi divergences` and `divergences --aot` failed on warnings/mnemonics
+  ("fail status 2, ocamlc 0" and "ocamlopt 0", not in a class), hidden since 2026-11-22 (the step's last pass is 11-21's, every
+  later run stopped at the pins). Queue 515 (5fd3a04d9) made mnemonics pass on the native path and removed :compiler-of-the-tree
+  from divergences.edn and divergences-aot.edn, but re-recorded only the native records; `bin/oi divergences` judges the oracle
+  path's records (check-oi.edn, check-aot.edn), whose row is the one made before it. Re-recording that row (`bin/oi check --ocdump
+  --record --only-list`) is refused here: the host's OCaml is 5.5.2, ocdump pins 5.5.0. So the class is restored in both files for
+  that row alone, its why saying so, until the oracle tier records the two files again; the native records and the REAP cells are
+  unchanged (`bin/reap`: 56 of 56 cells, 0 problems; `bin/crops-score --judge --strict`: 0 problems). The oi-essential command
+  then passes: exit 0, 0 failing in each of the four judgments, 4 pins attested (a note: the program run's key moved after the
+  attest, 804500c4a361 -> 72244d435619, the essential check's own run of the corpus file; notes do not fail).
+Alternatives: removing the stale rows by hand with a note (the 2026-11-25 fix's way; not taken: the tool's own --attest from runs of
+the current key was cheap here, four programs).
