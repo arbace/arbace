@@ -3601,7 +3601,7 @@
                                    ;; defaults, are too few, [temp.arg.general]/4: GCC's "wrong number of template arguments (1,
                                    ;; should be 2)"; cpp0x/variadic-nested3.C's A<int>::B<0> of B's two parameters)
                                    (when (and (sema/checking?) (:pattern t) (not (sema/header-node? (:pattern t)))
-                                              (not-any? :pack (:params t)) (< (count args) (count (:params t)))
+                                              (not-any? :pack (:params t)) (seq args) (< (count args) (count (:params t)))
                                               (not-any? #(or (map? %) (seq? %)) (map :default (drop (count args) (:params t))))
                                               (not-any? :default (drop (count args) (:params t)))
                                               (not-any? #(and (map? %) (contains? % :pack)) args))
@@ -5647,12 +5647,26 @@
         (when-let [[_ t] (and (not (:_extern n)) (re-matches #"(?s)\s*(?:class|struct|union)\s+(.*?)\s*" (str (:_text n))))]
           (when-let [ty (try (sema/resolve-type scope t)
                              (catch arbace.lang.ExceptionInfo e
+                               ;; (cpp-sema-tmpl: and a template argument surely no constant, a volatile variable's value, [expr.const]/5.9:
+                               ;; tc1/dr76.C's `template struct K<a>;` of `volatile const int a`)
+                               (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
+                                          (re-find #"^codegen: not a constant: .* \(a volatile variable's value\)" (str (ex-message e))))
+                                 (sema/*on-refusal* e n))
                                ;; (cpp-tpl2, the checker: an explicit instantiation of a constrained class template whose
                                ;; constraints are surely not satisfied, [temp.explicit]/? with [temp.names]/7: reported at it)
                                (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
                                           (re-find #"^codegen: template constraint failure for" (str (ex-message e))))
                                  (sema/*on-refusal* e n))
                                nil))]
+            ;; (cpp-sema-tmpl, the checker: [temp.explicit]/5 (C++23 /6), a class template's explicit instantiation definition
+            ;; names a specialization of a template defined before it: one only declared, `template <int> struct K;` then
+            ;; `template struct K<a>;`, GCC's "explicit instantiation of 'struct K<5>' before definition of template"; tc1/dr76.C)
+            (when-let [c (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (abi/class? ty) (abi/cls (:id ty)))]
+              (when (and (:tmpl c) (not (:complete c)) (not (:espec c)) (not (dependent? (:targs c)))
+                         (nil? (:pattern (tmpl (:tmpl c)))) (empty? (:partials (tmpl (:tmpl c)))))
+                (sema/*on-refusal* (ex-info (str "codegen: explicit instantiation of '" (:name c) "' before definition of template")
+                                            {:codegen/refused :template})
+                                   n)))
             ;; (queue 392: not an explicit specialization's either, [temp.explicit]/4 with [temp.expl.spec]: locale-inst.cc's `template
             ;; class ctype_byname<C>;` of <bits/locale_facets.h>'s ctype_byname<char>, whose vtable is its key function's unit's, had
             ;; been written weak_odr with its members)
