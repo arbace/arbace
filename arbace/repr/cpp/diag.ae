@@ -5669,10 +5669,22 @@
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)]
     (doseq [n (:nodes u)
-            :when (and (map? n) (= "ExplicitInstantiationDecl" (:kind n)))
+            ;; (cpp-sema-body: and an explicit specialization, `template<>` before the declaration, [temp.expl.spec]/1 with
+            ;; [dcl.fct]/22: cpp1y/pr58637.C's `template<> void foo(auto);`)
+            :let [spec? (and (map? n) (= "FunctionDecl" (:kind n)) (= 0 (:_qtmpl n))
+                             (let [b (get-in n [:range :begin :offset])]
+                               (and (integer? b) (<= 0 (long b) (.length src))
+                                    (or (re-find #"template\s*<\s*>\s*$" (subs src (max 0 (- (long b) 60)) (long b)))
+                                        (re-find #"^\s*template\s*<\s*>" (subs src (long b) (min (.length src) (+ (long b) 60))))))))
+                  pre (and spec? (not (re-find #"^\s*template\s*<\s*>" (subs src (long (get-in n [:range :begin :offset])) (min (.length src) (+ (long (get-in n [:range :begin :offset])) 60))))))]
+            :when (and (map? n) (or spec? (= "ExplicitInstantiationDecl" (:kind n))))
             :let [b (get-in n [:range :begin :offset]) e (get-in n [:range :end :offset])]
             :when (and b e (= main (or (get-in n [:range :begin :file]) main)) (<= 0 (long b) (long e) (dec (.length src))))
             :let [t (subs src (long b) (inc (long e)))
+                  ;; (the explicit specialization read as an explicit instantiation's text: `template ` for its `template<>`)
+                  hm (when spec? (re-find #"^\s*template\s*<\s*>" t))
+                  t (cond pre (str "template " t) hm (str "template " (subs t (count hm))) :else t)
+                  b (cond pre (- (long b) 9) hm (+ (long b) (- (count hm) 9)) :else b)
                   ;; (the declarator's parameter list: the first parenthesis after the name, its text up to its close)
                   m (re-matcher #"(?s)^\s*(?:extern\s+)?template\s+[^<(;{]*?\(([^()]*)\)" t)]
             :when (.find m)
