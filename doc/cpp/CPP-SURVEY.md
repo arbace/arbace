@@ -13008,7 +13008,8 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
 - Expressions besides: no pointer to a reference member ([dcl.mptr]/3; template/ptrmem17.C); delete's operand of a class whose one
   conversion function template returns a pointer to its own parameter, ambiguous ([expr.delete]/1; template/conv13.C); a
   relational or equality operator of class operands converting by such templates alone, no match ([over.built]/16;
-  template/operator12.C); a reinterpret_cast of a prvalue to a reference type ([expr.reinterpret.cast]/11; cpp0x/rv-cast6.C);
+  template/operator12.C); a class template's specialization's associated namespaces known to the no-operator rule, its template's
+  and its arguments' ([basic.lookup.argdep]/3.2: other/error10.C's -A<0>(a)); a reinterpret_cast of a prvalue to a reference type ([expr.reinterpret.cast]/11; cpp0x/rv-cast6.C);
   `&C::f` of a public member of a base C derives from by an inaccessible path ([class.access.base]/5); a qualified overload set
   `C::f` converted to a pointer to function outside a member function, the function chosen checked by the naming class, a member
   declaration's default argument in its class's context ([over.over]/1, [class.access]/6-7; overload/defarg3.C).

@@ -12304,8 +12304,26 @@
           ok (atom true)
           cls! (fn cls! [cid]
                  (let [c (abi/cls cid)]
-                   (if (or (:tmpl c) (:lambda c) (nil? (:outer c)))
+                   (cond
+                     ;; (cpp-sema-misc, the checker: [basic.lookup.argdep]/3.2, a class template's specialization of a namespace
+                     ;; template -- its template arguments values, fundamental types or classes of known namespaces --
+                     ;; adds their associated namespaces: other/error10.C's -A<0>(a))
+                     (and (checking?) (:tmpl c) (not (:lambda c)) (:outer c) (vector? (:targs c))
+                          (loop [s (:outer c)] (cond (nil? s) false (= :ns (:kind s)) true (:cls s) false :else (recur (:parent s))))
+                          (every? (fn [a] (or (and (map? a) (contains? a :val) (not (:k a))) (number? a)
+                                              (and (map? a) (:k a)
+                                                   (let [t (loop [t (abi/unq (abi/non-ref a))] (if (abi/ptr? t) (recur (abi/unq (:to t))) t))]
+                                                     (or (abi/arith? t) (abi/void? t) (abi/class? t))))))
+                                  (:targs c)))
+                     (do (when-let [n (ns-of (:outer c))] (.add out n))
+                         (doseq [b (:bases c)] (cls! (:cls b)))
+                         (doseq [a (:targs c) :when (and (map? a) (:k a))
+                                 :let [t (loop [t (abi/unq (abi/non-ref a))] (if (abi/ptr? t) (recur (abi/unq (:to t))) t))]
+                                 :when (abi/class? t)]
+                           (cls! (:id t))))
+                     (or (:tmpl c) (:lambda c) (nil? (:outer c)))
                      (reset! ok false)
+                     :else
                      (do (when-let [n (ns-of (:outer c))] (.add out n))
                          (doseq [b (:bases c)] (cls! (:cls b)))))))]
       (doseq [a args
