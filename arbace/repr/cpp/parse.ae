@@ -7333,7 +7333,8 @@
                               (and w (or (w "void") (w "_Complex") (w "__complex__")
                                          (and (< (.-year p) 2020) (or (w "float") (w "double"))))))
                       (soft-diag! p (long (:b ds)) "the type is not a valid type for a template non-type parameter"))))
-                (when nm (sc/declare! (scope p) {:k :var :name nm :tparam true :ty ty}))
+                ;; (cpp-sema-tmpl: a non-type parameter pack marked a pack too, the init-capture rule's)
+                (when nm (sc/declare! (scope p) (cond-> {:k :var :name nm :tparam true :ty ty} pack (assoc :pack true))))
                 [(node p "NonTypeTemplateParmDecl" (:b ds) (last-ix p)
                        (cond-> {:loc (loc p ni) :type {:qualType (qt (param-type (if (and (= :pk (:t ty)) (not (:pack (:ent base))) (not (:pack (:q (:qn base))))) (:of ty) ty)))}
                                 :inner (if dflt [{:kind "TemplateArgument" :inner [dflt]}] [])}
@@ -8563,7 +8564,18 @@
                                 (pedantic-diag! p i (str "explicit by-" (if amp "reference" "copy") " capture of '" nm "' redundant with by-"
                                                          (if amp "reference" "copy") " capture default")))
                               (sc/declare! (scope p) (cond-> {:k :var :name nm} (:ty outer) (assoc :ty (:ty outer))))
-                              (cond (accept! p "=") (recur (conj inits (parse-init-clause p)))
+                              (cond (accept! p "=") (let [ib (ix p) x (parse-init-clause p) ie (ix p)]
+                                                      ;; (cpp-sema-tmpl: [temp.variadic]/5, an init-capture that is no pack, `[z = -a]`,
+                                                      ;; names no template parameter pack outside an expansion: GCC's "parameter packs not
+                                                      ;; expanded with '...'", at the initializer; cpp2a/lambda-pack-init5.C)
+                                                      (when (and (not (skim? p)) (main-tok? p ib) (not (t= (tok-at p (dec i)) "..."))
+                                                                 (not-any? #(t= (tok-at p %) "...") (range ib ie)))
+                                                        (when-let [j (first (filter (fn [j] (let [^T t (tok-at p j)]
+                                                                                              (and (identical? :id (.-k t))
+                                                                                                   (let [en (lookup (scope p) (.-s t))] (and (:tparam en) (:pack en))))))
+                                                                                    (range ib ie)))]
+                                                          (soft-diag! p j (str "parameter packs not expanded with '...' ('" (ts (tok-at p j)) "')"))))
+                                                      (recur (conj inits x)))
                                     (is? p "{") (let [bi (ix p) x (parse-braced-init p)
                                                       ;; (cpp-rind: [expr.prim.lambda.capture]/6 with [dcl.type.auto.deduct]/4, an init-capture's
                                                       ;; direct-list-initialization deduces from one element: GCC's "initializer for lambda
