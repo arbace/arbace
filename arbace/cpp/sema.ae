@@ -1225,14 +1225,20 @@
          (let [[_ ps r] f
                va (some #{'&} ps)
                ps (remove #{'&} ps)
-               ps (if (= ['void] (vec ps)) [] ps)]
-           (cond-> {:k :fn :ret (doto (resolve-type-form scope r) (->> (cx-formed! :ret)))
-            ;; a parameter of array or function type is a pointer ([dcl.fct]/5), a substituted one too
-            :ps (mapv (fn [t] (cond (abi/arr? t) (abi/ptr (:of t)) (abi/fn? t) (abi/ptr t) :else t))
-                      (mapcat #(if (and (seq? %) (= 'pack-expand (first %)))
-                                 (if-let [h (:pack-expand @hooks)] (h scope (second %)) (fail :pack "a pack expansion"))
-                                 [(resolve-type-form scope %)])
-                              ps))
+               ps (if (= ['void] (vec ps)) [] ps)
+               ;; a parameter of array or function type is a pointer ([dcl.fct]/5), a substituted one too
+               rps (fn [] (mapv (fn [t] (cond (abi/arr? t) (abi/ptr (:of t)) (abi/fn? t) (abi/ptr t) :else t))
+                                (mapcat #(if (and (seq? %) (= 'pack-expand (first %)))
+                                           (if-let [h (:pack-expand @hooks)] (h scope (second %)) (fail :pack "a pack expansion"))
+                                           [(resolve-type-form scope %)])
+                                        ps)))
+               ;; (cpp-sema-tmpl, the checker: [temp.deduct.general]/7 (DR 1227), substitution proceeds in lexical order: a trailing
+               ;; return type after the parameters, so a parameter's instantiation's error comes first -- cpp0x/pr57543-1.C's
+               ;; `auto g(typename A<T>::X) -> typename T::X` for int, A<int>'s `typename T::X` its hard error)
+               pv (when (and (checking?) (:cpp/trailing (meta f))) (rps))
+               rt (doto (resolve-type-form scope r) (->> (cx-formed! :ret)))]
+           (cond-> {:k :fn :ret rt
+            :ps (or pv (rps))
             :va (boolean va)}
              ;; (cpp-sema-ovl, the checker: since C++17 a function type's noexcept is part of it, [except.spec]/1 with [dcl.fct]/1
              ;; (P0012R1): `noexcept`, `noexcept(true)` and `throw()` ([except.spec]/2 of C++17), :nx as the code generator's
@@ -2009,7 +2015,7 @@
                ;; (cpp-sema-tmpl: the member's name recorded, cx-no-type-named!'s cascade)
                (when (and (:codegen/refused d) (string? (:name k))) (abi/update-cls! id update :cx-bad-names (fnil conj #{}) (:name k)))
                (throw (if (and (:codegen/refused d) (nil? (:cx/node d)) (not (:cx/reported d)))
-                        (ex-info (ex-message e) (assoc d :cx/node k) e)
+                        (ex-info (ex-message e) (assoc d :cx/node k :cx/inst-error true) e)
                         e)))))
       (f))))
 
@@ -7945,6 +7951,8 @@
         ;; noexcept away (C++17); judged when every parameter and result type is one the checker judges: GCC's "cannot convert
         ;; 'void (*)(int)' to 'void (*)()' in initialization", conversion/err-recover1.C)
         (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e))
+             ;; (cpp-sema-tmpl: not an overloaded function's address, its set's member of the target's type chosen below)
+             (not (and (= :fnaddr (:op e)) (:set e)))
              (abi/fn? (abi/unq (:to from))) (abi/fn? (abi/unq (:to to)))
              (let [a (abi/unq (:to from)) b (abi/unq (:to to))
                    sure? (fn [t] (let [t (abi/non-ref t)] (or (abi/void? (abi/unq t)) (and (not (abi/fn? (abi/unq t))) (cx-sure-scalar? t)))))]

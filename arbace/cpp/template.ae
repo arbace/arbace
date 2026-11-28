@@ -2317,7 +2317,29 @@
                                         :let [is (tparams-in P tid)
                                               pidx (filter #(:pack (nth (vec (:params t)) % nil)) is)]
                                         :when (and (dependent? P) (seq is) (seq pidx) (every? (set (keys explicit-b)) is)
-                                                   (seq (deducible-tparams P tid)) (not (#{:fnset :mptr-fnset :init-list} (:op e))))]
+                                                   (seq (deducible-tparams P tid)) (not (#{:fnset :mptr-fnset :init-list} (:op e))))
+                                        :let [es (when (and (= :fnaddr (:op e)) (:set e) (empty? (:tmpls (:set e))) (not (:obj (:set e))))
+                                                   (distinct (:fns (:set e))))]]
+                                    (if (and (sema/checking?) (>= (count es) 2)
+                                             (every? #(let [g (sema/fnd %)] (and g (abi/fn? (:ty g)) (or (not (:cls g)) (:static g)))) es))
+                                      ;; (cpp-sema-tmpl: [temp.deduct.call]/6.2 for an overloaded function's address, member by member,
+                                      ;; the explicit packs' elements a prefix of each one's: cpp0x/pr69056.C's resolver<int, char>(&funcB))
+                                      (let [tries (doall (for [fid es]
+                                                           (let [b2 (atom (apply dissoc explicit-b pidx))
+                                                                 r (when-let [[P A tdf] (adjust-for-deduction P {:op :fnaddr :fn fid :ty (abi/ptr (:ty (sema/fnd fid))) :cat :pr :one true} tid)]
+                                                                     (binding [*sure* nil *unsure* nil] (deduce-by-type-match b2 tid P A tdf :none)))
+                                                                 m (select-keys @b2 pidx)]
+                                                             (when (and r (every? (fn [[i v]] (let [ys (:pack (get explicit-b i)) xs (:pack v)]
+                                                                                                (and (vector? ys) (vector? xs) (= ys (vec (take (count ys) xs))))))
+                                                                                  m))
+                                                               m))))
+                                            oks (remove nil? tries)]
+                                        (cond (= 1 (count oks)) [true (first oks)]
+                                              (seq oks) [true {}]
+                                              (and (not-any? #(and (map? %) (#{:tdep :texpr :ttdep :dep :auto :tspec} (:k %))) (tree-seq coll? seq P))
+                                                   (every? #(cx-whole-type? (:ty (sema/fnd %))) es))
+                                              (do (sure!) [false {}])
+                                              :else (do (unsure!) [false {}])))
                                     (if-let [[P A tdf] (adjust-for-deduction P e tid)]
                                       ;; (its sure and unsure marks kept only when it fails)
                                       (let [su (atom false) un (atom false) b2 (atom (apply dissoc explicit-b pidx))
@@ -2325,7 +2347,7 @@
                                                 (deduce-by-type-match b2 tid P A tdf :none))]
                                         (when-not r (when @su (sure!)) (when @un (unsure!)))
                                         [r (select-keys @b2 pidx)])
-                                      [true {}])))
+                                      [true {}]))))
                         ext (apply merge-with (fn [x y] (if (= x y) x ::conflict)) {} (map second side))
                         prefix? (fn [[i v]] (let [ys (:pack (get explicit-b i)) xs (:pack v)]
                                               (and (vector? ys) (vector? xs) (= ys (vec (take (count ys) xs))))))]
@@ -2357,6 +2379,41 @@
                                           ;; (queue 514: a template-id too whose arguments identify no specialization,
                                           ;; cx-no-spec-identified?: still an overload set, cpp0x/variadic-ex3.C's `f<void>(f<int>)`)
                                           (do (when-let [i (and (sema/checking?) (or (nil? (:targs-text e)) (cx-no-spec-identified? e)) (bare-tparam P))] (swap! nondeduced conj i)) true)))]
+                      (if-let [fs (let [es (if (= :fnaddr (:op e)) (:set e) e)]
+                                    (when (and (sema/checking?) (= :fnset (:op es)) (empty? (:tmpls es)) (not (:obj es)) (nil? (:targs-text es))
+                                               (every? #(let [g (sema/fnd %)] (and g (abi/fn? (:ty g)) (or (not (:cls g)) (:static g)))) (:fns es))
+                                               (>= (count (distinct (map #(:ty (sema/fnd %)) (:fns es)))) 2))
+                                      (distinct (:fns es))))]
+                        ;; (cpp-sema-tmpl, the checker: [temp.deduct.call]/6.2, an overload set of functions, no template among
+                        ;; them, tried member by member: one that deduces is used, several leave a non-deduced context, none fail
+                        ;; the deduction -- cpp0x/pr69056.C's resolver(&funcA) of funcA(int, float) and funcA(double))
+                        (let [snap @b
+                              tries (for [fid fs]
+                                      (let [su (atom false)]
+                                        (reset! b snap)
+                                        (let [r (when-let [[P A tdf] (adjust-for-deduction P (if (= :fnaddr (:op e))
+                                                                                                {:op :fnaddr :fn fid :ty (abi/ptr (:ty (sema/fnd fid))) :cat :pr :one true}
+                                                                                                {:op :fnref :ty (:ty (sema/fnd fid)) :cat :lv})
+                                                                                     tid)]
+                                                  (binding [*sure* su] (deduce-by-type-match b tid P A tdf :none)))]
+                                          [(when r @b) @su])))
+                              tries (doall tries)
+                              oks (keep first tries)]
+                          (reset! b (if (= 1 (count oks)) (first oks) snap))
+                          (let [plain-P? (not-any? #(and (map? %) (#{:tdep :texpr :ttdep :dep :auto :tspec} (:k %))) (tree-seq coll? seq P))
+                                ;; (several deduce: a parameter of the template P alone names, undeduced, no pack and no default, stays
+                                ;; undeduced surely -- resolver(&funcA)'s T)
+                                stuck? (fn [] (some (fn [i] (and (not (contains? snap i)) (< (long i) (count (:params t)))
+                                                                 (not (:pack (nth (:params t) i))) (not (:default (nth (:params t) i)))
+                                                                 (not-any? (fn [P2] (and (not (identical? P2 P)) (some #{i} (tparams-in P2 tid)))) ps)))
+                                                    (tparams-in P tid)))]
+                            (cond (= 1 (count oks)) true
+                                  (seq oks) (cond (bare-tparam P) (do (swap! nondeduced conj (bare-tparam P)) true)
+                                                  (and plain-P? (stuck?)) (sure!)
+                                                  :else true)
+                                  ;; (none deduces: each member's type whole, P no dependent member's, a sure failure)
+                                  (or (every? second tries) (and plain-P? (every? #(cx-whole-type? (:ty (sema/fnd %))) fs))) (sure!)
+                                  :else (unsure!))))
                       (if-let [[P A tdf] (when-not (and (sema/checking?) (= :mptr-fnset (:op e))) (adjust-for-deduction P e tid))]
                         ;; (queue 497: an overload set's address, typed by one of its members, deduces nothing surely)
                         ;; (queue 514: but the address of one function, no template, :one)
@@ -2400,7 +2457,7 @@
                                (or (= :init-list (:op e))
                                    (and (sema/checking?) (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (>= (count (distinct (map #(:ty (sema/fnd %)) (:fns e)))) 2))))
                           (do (swap! nondeduced conj (bare-tparam P)) true)
-                          :else (unsure!))))))
+                          :else (unsure!)))))))
         ;; a trailing function parameter pack: its pattern deduced from each remaining argument, each pack the
         ;; elements so deduced ([temp.deduct.call]/1)
         (when (or (nil? pk)
@@ -4480,13 +4537,25 @@
                                                    (binding [*out* *err*] (println "template" (:name t) "does not deduce from" (pr-str (map :ty args)) "explicit" (pr-str ex)))))))
                                            (catch arbace.lang.ExceptionInfo e
                                              (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "template" (:name t) "drops out:" (.getMessage e))))
+                                             ;; (cpp-sema-tmpl, the checker: [temp.deduct.general]/8, an error in a class template's
+                                             ;; instantiation the substitution needs -- a member's, located at it -- is no failure in
+                                             ;; the immediate context but the program's, reported at the member: cpp0x/pr57543-1.C's
+                                             ;; A<int>'s `using X = typename T::X` for g<int>)
+                                             (when (and (sema/checking?) (:cx/inst-error (ex-data e)) sema/*on-refusal*
+                                                        (map? (:cx/node (ex-data e))) (not (sema/header-node? (:cx/node (ex-data e)))))
+                                               (sema/*on-refusal* e (:cx/node (ex-data e))))
                                              (when (:cx/subst (ex-data e))
                                                (swap! explain conj {:msg (ex-message e) :node (cx-first-decl-node t (or (:cx/node (ex-data e)) (cx-explain-node t (some-> at deref))))}))
                                              ;; (cpp-tpl2: a constraint not satisfied, its atoms' errors)
                                              (when (:cx/constraint-false (ex-data e))
                                                (swap! explain into (:cx/explain (ex-data e))))
                                              ;; (CP281 (a): a constraint surely false is the program's, a sure drop)
-                                             (if (or (:cx/constraint-false (ex-data e)) (:cx/sure-drop (ex-data e))) (reset! sr true) (reset! u true))
+                                             ;; (cpp-sema-tmpl: and an instantiation's own error reported above, cpp0x/alias-decl-void1.C's
+                                             ;; f(42) "no match" beside C<int>'s error)
+                                             (if (or (:cx/constraint-false (ex-data e)) (:cx/sure-drop (ex-data e))
+                                                     (and (sema/checking?) (:cx/inst-error (ex-data e)) (map? (:cx/node (ex-data e)))
+                                                          (not (sema/header-node? (:cx/node (ex-data e))))))
+                                               (reset! sr true) (reset! u true))
                                              (if (#{:template-pack :template-template} (:codegen/refused (ex-data e))) (throw e) nil))
                                            (finally (when at (reset! at at-saved))))))
                                 ;; (CX12, the checker: a template whose deduction failed by the algorithm alone)
