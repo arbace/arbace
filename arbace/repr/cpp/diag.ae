@@ -257,7 +257,11 @@
                     ;; lookup), so the same diagnostic; a call's name with a type-dependent argument waits for ADL at the
                     ;; instantiation ([temp.dep.candidate]): the literal-argument rule below covers both
                     (let [callee? (and parent (= "CallExpr" (:kind parent)) (identical? n (first (:inner parent))))]
-                      (when (and (or (not callee?) (adl-free? parent) (not (.contains ^java.util.HashSet @declared nm)))
+                      ;; (cpp-sema-tmpl: not a call one of whose arguments is a pack expansion, type-dependent: its name is looked up
+                      ;; at the instantiation alone, [temp.dep.general]/2 with [temp.dep.candidate], and GCC leaves an uninstantiated
+                      ;; template's such call alone: cpp0x/variadic-ex13.C's `h(args...)`)
+                      (when (and (or (not callee?) (adl-free? parent) (and (not (.contains ^java.util.HashSet @declared nm))
+                                                                           (not-any? #(= "PackExpansionExpr" (:kind %)) (rest (:inner parent)))))
                                  (not (contains? *params* nm)) (dunder-ok? nm)
                                  (not (and (pos? (long @in-parm)) (some #(contains? % nm) cls-stack)))
                                  ;; (a braced list's element still: its auto deduction fails on the error, GCC's "unable to
@@ -701,6 +705,8 @@
    ;; (cpp-indep2: [support.types.layout]/1, sema's __builtin_offsetof)
    [:offsetof #"^codegen: (cannot apply 'offsetof'|invalid use of incomplete type .* in offsetof)" "invalid offsetof"]
    [:template #"^codegen: partial specialization of '.*' has the wrong number of template arguments" "wrong number of template arguments"]
+   ;; (cpp-sema-tmpl: template.ae's template-id, a main file's class template's arguments too few)
+   [:template-count #"^codegen: wrong number of template arguments \(" "wrong number of template arguments"]
    [:template #"^codegen: partial specialization of '.*': parameter pack argument must be at the end" "parameter pack argument must be at the end of the template argument list"]
    ;; (cpp-tpl2: [temp.arg.template]/3-4 in a class template's template-id, template.ae's cx-ttp-arg-mismatch?)
    [:template #"^codegen: a template template argument whose parameters do not match" "type/value mismatch in a template argument list"]
@@ -5577,6 +5583,93 @@
 
 (swap! checks conj deduction-guide-access)
 
+;; cpp-sema-tmpl: [temp.deduct.guide]/3, two deduction-guide declarations of one class template in a translation unit do not have
+;; equivalent parameter-declaration-clauses: a guide that is no template declared again with the same parameter list
+;; (`explicit` aside, the return type aside as a function's: GCC's "redefinition" or "ambiguating new declaration"), a guide
+;; template again with the same template-head, parameters and return type (its return type part of the template's signature,
+;; [temp.over.link]/4, so two that differ there are two templates: SFINAE), at the later. A namespace's guides by their text,
+;; comments and spacing aside; cpp1z/class-deduction74.C.
+(defn deduction-guide-redecls
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        mine? (fn [n] (= main (get-in n [:range :begin :file])))
+        text (fn [n] (let [b (get-in n [:range :begin :offset]) e (get-in n [:range :end :offset]) l (get-in n [:range :end :tokLen])]
+                       (when (and b e (<= (long b) (+ (long e) (long (or l 0)))) (<= (+ (long e) (long (or l 0))) (count src)))
+                         (subs src (long b) (+ (long e) (long (or l 0)))))))
+        norm (fn [^String t] (-> t (str/replace #"(?s)/\*.*?\*/" " ") (str/replace #"//[^\n]*" " ") (str/replace #"\s+" " ")
+                                 (str/replace #"\s*([(),<>&*:=\[\]])\s*" "$1") str/trim))
+        seen (java.util.HashMap.)]
+    (letfn [(scan [nodes path]
+              (doseq [n nodes :when (map? n)]
+                (case (:kind n)
+                  "NamespaceDecl" (when (vector? (:inner n)) (scan (:inner n) (conj path (str (:name n)))))
+                  ("CXXDeductionGuideDecl" "FunctionTemplateDecl")
+                  (let [tmpl? (= "FunctionTemplateDecl" (:kind n))
+                        g (if tmpl? (some #(when (and (map? %) (= "CXXDeductionGuideDecl" (:kind %))) %) (:inner n)) n)
+                        t (when (and g (mine? n)) (text n))
+                        ;; (the parameter-declaration-clause, and for a template its head and its return type; explicit dropped)
+                        k (when t
+                            (let [t (norm t)
+                                  t (str/replace t #"(^|>)\s*explicit\s*(\([^()]*\))?\s*" "$1")]
+                              (if tmpl?
+                                (when-not (re-find #"=" (or (second (re-find #"^template\s*<(.*?)>\s*[A-Za-z_]" t)) "")) t)
+                                (when-let [[_ ps] (re-find #"^[A-Za-z_][\w:]*\s*(\(.*\))\s*->" t)] ps))))]
+                    (when (and k (string? (:name g)))
+                      (let [key [path tmpl? (:name g) k]]
+                        (if (.containsKey seen key)
+                          (when-let [o (get-in n [:range :begin :offset])]
+                            (let [[l c] (line-col starts (long o))]
+                              (.add out {:line l :col c :kind :error :rule :redefinition
+                                         :msg (str "redefinition of the deduction guide '" (str/trim t) "'")})))
+                          (.put seen key true)))))
+                  nil)))]
+      (scan (:nodes u) []))
+    (vec out)))
+
+(swap! checks conj deduction-guide-redecls)
+
+;; cpp-sema-tmpl: [temp.mem]/1 with [temp.pre]/? and [class.static.data]/? : an out-of-class definition of a class's static data member
+;; template is a template declaration, `template<class T> int X::x = 42;`, and one of a static data member that is no template is
+;; none: `int X::x = 42;` of X's `template <class T> static int x;` and `template <class T> int Y::y = 42;` of Y's `static int y;`
+;; are GCC's errors ("... is not a static data member of a class template", "too many template-parameter-lists"), at the
+;; definition. A main file's namespace-scope classes by name, their members by kind; cpp1y/var-templ9.C.
+(defn member-var-template-defs
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        mine? (fn [n] (= main (get-in n [:range :begin :file])))
+        cls (java.util.HashMap.)
+        at! (fn [n msg] (when-let [o (get-in n [:range :begin :offset])]
+                          (let [[l c] (line-col starts (long o))] (.add out {:line l :col c :kind :error :rule :template :msg msg}))))]
+    (doseq [n (:nodes u) :when (and (map? n) (= "CXXRecordDecl" (:kind n)) (:completeDefinition n) (string? (:name n)) (mine? n))]
+      (.put cls (:name n) (if (.containsKey cls (:name n))
+                            :many
+                            (into {} (keep (fn [m] (case (:kind m)
+                                                     "VarTemplateDecl" (when (string? (:name m)) [(:name m) :tmpl])
+                                                     "VarDecl" (when (string? (:name m)) [(:name m) :var])
+                                                     nil))
+                                           (:inner n))))))
+    (when (pos? (.size cls))
+      (doseq [n (:nodes u) :when (and (map? n) (mine? n) (#{"VarDecl" "VarTemplateDecl"} (:kind n)))
+              :let [v (if (= "VarTemplateDecl" (:kind n)) (some #(when (= "VarDecl" (:kind %)) %) (:inner n)) n)
+                    o (get-in v [:loc :offset])
+                    q (when (and o (string? (:name v))) (qualifier src (long o)))
+                    ms (when q (.get cls q))
+                    k (when (map? ms) (get ms (:name v)))]
+              :when k]
+        (cond (and (= "VarDecl" (:kind n)) (= :tmpl k)
+                   ;; (not an explicit specialization's, `template <> int X::x<int> = 3;`)
+                   (not (re-find #"^\s*<" (subs src (min (count src) (+ (long o) (count (:name v)))))))
+                   (not (re-find #"template\s*<\s*>\s*$" (subs src (max 0 (- (long (or (get-in n [:range :begin :offset]) o)) 40)) (long (or (get-in n [:range :begin :offset]) o))))))
+              (at! n (str "'" q "::" (:name v) "' is a member template, defined without its template-parameter-list"))
+              (and (= "VarTemplateDecl" (:kind n)) (= :var k)
+                   ;; (not a partial or explicit specialization's: `template<class T> int Y::y<T*>`)
+                   (not (re-find #"^\s*<" (subs src (min (count src) (+ (long o) (count (:name v))))))))
+              (at! n (str "too many template-parameter-lists: '" q "::" (:name v) "' is no static data member template"))
+              :else nil)))
+    (vec out)))
+
+(swap! checks conj member-var-template-defs)
+
 ;; cpp-def: a direct base whose destructor is private, its class befriending none: [class.dtor]/7, the derived class's implicit
 ;; destructor is deleted (the base's inaccessible from it), so with the base's destructor virtual it is a deleted function
 ;; overriding a non-deleted one, [class.virtual]/18 ("deleted function 'virtual B::~B()' overriding non-deleted function", at the
@@ -7966,13 +8059,19 @@
                           nil)
                         (.put seen (:name n) :concept))
                     "CXXRecordDecl" (do (when (and (:name n) (:completeDefinition n) (not (:isImplicit n)))
-                                          (when (= :concept (.get seen (:name n))) (at! n (str "'" (:name n) "' redeclared as different kind of entity")))
+                                          (when (#{:concept :vartmpl} (.get seen (:name n))) (at! n (str "'" (:name n) "' redeclared as different kind of entity")))
                                           (when-not (.containsKey seen (:name n)) (.put seen (:name n) :class)))
                                         (scope! (:inner n) true enclosing))
                     ("NamespaceDecl" "LinkageSpecDecl") (scope! (:inner n) false enclosing)
                     "ClassTemplateDecl" (do (tparams! n)
                                             (scope! (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)) cls? (into enclosing (tparam-names n))))
-                    ("FunctionTemplateDecl" "VarTemplateDecl" "TypeAliasTemplateDecl") (tparams! n)
+                    ("FunctionTemplateDecl" "TypeAliasTemplateDecl") (tparams! n)
+                    ;; (cpp-sema-tmpl: [basic.scope.scope]/4 (C++23 /4.2), a variable template and a class of one name in one
+                    ;; scope, GCC's "redeclared as different kind of entity", at the later; cpp1y/var-templ66.C)
+                    "VarTemplateDecl" (do (tparams! n)
+                                          (when (and (string? (:name n)) (mine? n))
+                                            (when (= :class (.get seen (:name n))) (at! n (str "'" (:name n) "' redeclared as different kind of entity")))
+                                            (when-not (.containsKey seen (:name n)) (.put seen (:name n) :vartmpl))))
                     "TypeAliasDecl" (when (re-matches #"(?:(?:const|volatile)\s+)*auto" (str/trim (str (get-in n [:type :qualType]))))
                                       (at! n "'auto' not allowed in alias declaration"))
                     "TypedefDecl" (when (re-matches #"(?:(?:const|volatile)\s+)*auto" (str/trim (str (get-in n [:type :qualType]))))

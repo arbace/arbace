@@ -273,7 +273,9 @@
   (when-not (.containsKey seen (:names x))
     (.put seen (:names x) true)
     (let [iset (loop [todo [x] out []] (if-let [s (first todo)] (recur (into (vec (rest todo)) (filter cx-inline-ns? (:usings s))) (conj out s)) out))
-          own (vec (mapcat #(cx-own % nm) iset))]
+          ;; (cpp-sema-tmpl: a friend a class declares and its namespace does not, a hidden friend, is no member qualified lookup
+          ;; finds, [namespace.memdef]/3 with [basic.lookup.qual]/1: `N::f(a)` of A's `friend void f(A) {}`, lookup/friend7.C)
+          own (vec (remove :friend-cls (mapcat #(cx-own % nm) iset)))]
       (if (seq own)
         own
         (vec (for [s iset u (:usings s) :when (and (not (cx-inline-ns? u)) (cx-udir-visible? s u))
@@ -1001,6 +1003,9 @@
   [t ^String nm f]
   (let [c (when (abi/class? (abi/unq t)) (abi/cls (:id (abi/unq t))))]
     (when (and (checking?) c (:complete c) (not (:defining c)) (not (:header c)) (not (dt-dependent? (:targs c)))
+               ;; (cpp-sema-tmpl: not an instance whose definition refused, its member's error reported at the member: the name
+               ;; missing is that error's cascade, no substitution failure of its own; cpp0x/variadic112.C's B<A>::type)
+               (not (:cx-inst-refused c)) (not (contains? (:cx-bad-names c) nm))
                (every? #(let [b (abi/cls (:cls %))] (and b (:complete b))) (:bases c))
                (not (some #(= :type (:e (second %))) (class-lookup (:id (abi/unq t)) nm false))))
       (if (cx-subst?)
@@ -1485,7 +1490,14 @@
       ;; [dcl.type.simple]/3: the nested-name-specifier's class resolved, then its member found by class member lookup)
       (if (and (seq? f) (= 'cpp/scope (first f)) (symbol? (last f)) (> (count f) 2))
         (let [pre (if (= 3 (count f)) (second f) (apply list (butlast f)))
-              t (try (abi/unq (resolve-type-form scope pre)) (catch arbace.lang.ExceptionInfo _ nil))]
+              ;; (cpp-sema-tmpl: a member's error of the instance the qualifier makes, located at the member (:cx/node), is the
+              ;; instantiation's, rethrown as ctad-compound-var does: packs of different lengths in a member template's
+              ;; instance, cpp0x/variadic10.C's X<int, double>::Y<short, char, double>::type)
+              t (try (abi/unq (resolve-type-form scope pre))
+                     (catch arbace.lang.ExceptionInfo e
+                       (if (and (checking?) (:cx/node (ex-data e)) (:codegen/refused (ex-data e))
+                                (re-find #"mismatched argument pack lengths" (str (ex-message e))))
+                         (throw e) nil)))]
           (when (abi/class? t)
             (let [nm (name (last f))
                   es (or (seq (map second (class-lookup (:id t) nm false)))
@@ -1994,6 +2006,8 @@
       (try (f)
            (catch arbace.lang.ExceptionInfo e
              (let [d (ex-data e)]
+               ;; (cpp-sema-tmpl: the member's name recorded, cx-no-type-named!'s cascade)
+               (when (and (:codegen/refused d) (string? (:name k))) (abi/update-cls! id update :cx-bad-names (fnil conj #{}) (:name k)))
                (throw (if (and (:codegen/refused d) (nil? (:cx/node d)) (not (:cx/reported d)))
                         (ex-info (ex-message e) (assoc d :cx/node k) e)
                         e)))))
@@ -4249,7 +4263,13 @@
                              ;; type as `enum E`, the unnamed enumeration or class just declared (G5c: unwind.h's
                              ;; _Unwind_Reason_Code); it takes the name for its mangling
                              ;; (only when the written type names nothing else: `typedef struct X X;` of a named X resolves)
-                             (let [t0 (try (resolve-type scope qt) (catch arbace.lang.ExceptionInfo e (if (:codegen/refused (ex-data e)) nil (throw e))))
+                             ;; (cpp-sema-tmpl: not an instance's member error located at the member, :cx/node, the instantiation's own:
+                             ;; resolved again, the instance cached unfinished gave "unknown type"; cpp0x/variadic-ex13.C's
+                             ;; zip<short>::with<unsigned short, unsigned>::type, packs of different lengths)
+                             (let [t0 (try (resolve-type scope qt) (catch arbace.lang.ExceptionInfo e (if (and (:codegen/refused (ex-data e))
+                                                                                                                (not (and (checking?) (:cx/node (ex-data e))
+                                                                                                                          (re-find #"mismatched argument pack lengths" (str (ex-message e))))))
+                                                                                                         nil (throw e))))
                                    own (when-let [[_ nm] (when-not t0 (re-matches #"(?:enum|struct|union|class) (\S+)" (str qt)))]
                                          (when (and (= nm (:name n)) la)
                                            (let [t la]
@@ -11294,14 +11314,15 @@
 
 (defn- method-set-of
   "[class-id fn-ids] of the members named `nm` of the class of object `obj`."
-  [cid nm]
-  (let [es (class-lookup cid nm)
+  ([cid nm] (method-set-of cid nm false))
+  ([cid nm unqualified?]
+  (let [es (class-lookup cid nm unqualified?)
         ;; (cpp-rt-own: a data member of the class's own name hides its injected-class-name, [basic.scope.hiding]/2 and [class.mem]/22:
         ;; libcpp's expr.cc `struct op { ...; enum cpp_ttype op; }`, `top->op = CPP_EOF`, "member op" before)
         es (if (and (= :type (:e (second (first es)))) (some #(#{:field :indirect :var :fn} (:e (second %))) es))
              (vec (remove #(= :type (:e (second %))) es))
              es)]
-    (when (seq es) [(first (first es)) (mapv (comp :id second) (filter #(= :fn (:e (second %))) es)) (second (first es))])))
+    (when (seq es) [(first (first es)) (mapv (comp :id second) (filter #(= :fn (:e (second %))) es)) (second (first es))]))))
 
 (defn- cx-type-friend?
   "The rest of CP313 (a): whether a friend declaration may grant a member type of class `cid` with access `acc` (the
@@ -11656,7 +11677,10 @@
                             (cond d [k [d] {:e :fn :id d}]
                                   (and (not (checking?)) (or (not (:complete c)) (:defining c))) [k [] {:e :late-dtor :cls k}]
                                   :else nil))
-                          (method-set-of (or qcid cid) nm))
+                          ;; (cpp-sema-tmpl: an unqualified name the parser made an implicit this->m is an unqualified name: in a
+                          ;; class template's specialization no base dependent in the pattern is searched, [temp.dep.general]/3 --
+                          ;; parse/non-dependent2.C's `return j;` binds to Baz::j, not ambiguous with Foo<T>::j)
+                          (method-set-of (or qcid cid) nm (boolean (and (checking?) (nil? qcid) (:implicit objn) (= "CXXThisExpr" (:kind objn))))))
           fids (if qcid fids fids)
           ;; (round 54, fourth pass: o.B::Y whose qualifier names an enumeration of o's class, [expr.ref]/7.5: a member
           ;; enumerator, looked up in the class's scope, a prvalue after o's evaluation; enum25.C's `a.B::Y`)
@@ -12267,6 +12291,11 @@
                       (when (and (checking?) *cx-concept-cutoff* (= (long *cutoff*) (long *cx-concept-cutoff*))
                                  (not (:qualified callee)) (not (:obj callee)) (:name callee))
                         (fail :undecl "use of undeclared identifier '" (:name callee) "'"))
+                      ;; (cpp-sema-tmpl: a qualified call whose name only hidden friends declare in the namespace, [namespace.memdef]/3
+                      ;; with [basic.lookup.qual]/1: no candidate, GCC's "'f' is not a member of 'N'"; lookup/friend7.C)
+                      (when (and (checking?) (:qualified callee) (string? (:cx-qual callee)) (seq (:fns callee)) (empty? (:tmpls callee))
+                                 (every? #(:friend-cls (fnd %)) (:fns callee)))
+                        (fail :name "'" (:name callee) "' is not a member of '" (:cx-qual callee) "'"))
                       (fail :name "unknown name " (:name callee)))
                  ;; (a function found twice, through a using-declaration and its class: one candidate; G4)
                  fid (binding [*drops* (cond-> (meta tcands) (seq nontmpl) (update :sure-drops (fnil + 0) (count (distinct nontmpl))))]
@@ -14699,7 +14728,7 @@
                             (fail :call-object "no match for call to an object of class '" (:name (abi/cls cid)) "' (no viable surrogate call function)")
                             :else nil))))))
             (fail :call "no operator()" (when (System/getenv "CPP_HDR_TRACE") (str " of " (pr-str (:op callee)) " " (pr-str (:ty callee)) " " (some-> (class-id (:ty callee)) abi/cls :name)))))
-        (analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (assoc callee :qualified true) callee) args))))))
+        (analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil)))) callee) args))))))
 )
 ))
     "MemberExpr" (member-expr ctx n)

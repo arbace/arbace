@@ -109,8 +109,9 @@
                                         ;; (n-cpp-concepts: an abbreviated template's invented parameter, [dcl.fct]/22)
                                         (:isImplicit k) (assoc :invented true))
                ;; (cpp-tpl2: its node as metadata, the place of its type's substitution failure, instantiate-fn's)
-               "NonTypeTemplateParmDecl" (with-meta {:name (:name k) :kind :value :qt (str/replace (get-in k [:type :qualType]) #"\s*\.\.\.$" "")
-                                                     :default (some-> (first (kids k)) kids first)}
+               "NonTypeTemplateParmDecl" (with-meta (cond-> {:name (:name k) :kind :value :qt (str/replace (get-in k [:type :qualType]) #"\s*\.\.\.$" "")
+                                                             :default (some-> (first (kids k)) kids first)}
+                                                      (:_pexp k) (assoc :pexp true))
                                           {:node k})
                ;; (queue 518, the checker: its own template parameters, for the template template argument's match, cx-ttp-arg-mismatch?)
                "TemplateTemplateParmDecl" (cond-> {:name (:name k) :kind :template}
@@ -138,7 +139,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Scopes binding the parameters
 
-(defn- param-type [scope p] (abi/unq (sema/resolve-type scope (:qt p))))
+(defn- param-type [scope p] (if-let [t (:pexp-ty p)] (abi/unq t) (abi/unq (sema/resolve-type scope (:qt p)))))
 
 (declare extern-member! arg-entity cx-first-decl-node)
 (declare ^:dynamic *unstable*)
@@ -156,7 +157,31 @@
                   :template {:e :ttp :i i :tid sym-tid :pos -1}
                   {:e :nttp :i i :tid sym-tid :ty (param-type s p) :pack (:pack p) :pos -1})
                 (arg-entity p (nth args i)))))
+    ;; (cpp-sema-tmpl: the parameters a pack expansion of an enclosing template's pack became, cx-expand-pexp, name that pack's
+    ;; values, [temp.param]/17)
+    (when (and (nil? sym-tid) (some :pexp-name params))
+      (doseq [[nm ixs] (group-by #(:pexp-name (nth params %)) (filter #(:pexp-name (nth params %)) (range (count params))))
+              :when (every? #(< (long %) (count args)) ixs)]
+        (enter! s nm {:e :pack :kind :value :elems (mapv #(nth args %) ixs) :pos -1})))
     s))
+
+(defn- cx-expand-pexp
+  "cpp-sema-tmpl (the checker): a member template's parameters `ps` declared in a class template's specialization's scope
+  `scope`, each non-type parameter that is a pack expansion of an enclosing template's type pack (`Ts...` in A<typename...
+  Ts>'s `template <Ts..., typename U> struct B`) replaced by one parameter per element of that pack, of the element's
+  type ([temp.param]/17, [temp.variadic]/5: once A is instantiated its list holds that many parameters). Unchanged
+  outside the checker or when the pack is not bound to types here."
+  [scope ps]
+  (if-not (and (sema/checking?) (some :pexp ps))
+    ps
+    (vec (mapcat (fn [p]
+                   (let [els (when (:pexp p)
+                               (let [e (first (try (sema/lookup scope (str/trim (str (:qt p)))) (catch Exception _ nil)))]
+                                 (when (and (= :pack (:e e)) (seq (:elems e)) (every? #(and (map? %) (:k %)) (:elems e))) (:elems e))))]
+                     (if els
+                       (map-indexed (fn [i t] (with-meta {:name (str " " (:name p) " " i) :kind :value :qt (:qt p) :pexp-ty t :pexp-name (:name p)} (meta p))) els)
+                       [p])))
+                 ps))))
 
 (defn- arg-entity
   "The entity a parameter's name stands for when bound to the argument `a`: a type, a value (an enumerator's
@@ -1750,7 +1775,12 @@
                                                            (catch arbace.lang.ExceptionInfo _ nil))))])]
                    (recur (rest fs) (into out xs)))
                  out))]
-    (when (and (not pack?) (> (count args) np)) (fail :template "too many template arguments for " (:name t)))
+    (when (and (not pack?) (> (count args) np))
+      ;; (cpp-sema-tmpl, the checker: a main file's class template's, outside a substitution, [temp.arg.general]/4: GCC's "wrong
+      ;; number of template arguments (3, should be 2)"; cpp0x/variadic74.C's X<&i, &f, &f>)
+      (when (and (sema/checking?) (= :class (:tk t)) (:pattern t) (not (sema/header-node? (:pattern t))) (not (sema/cx-subst?)))
+        (fail :template-count "wrong number of template arguments (" (count args) ", should be " np ")"))
+      (fail :template "too many template arguments for " (:name t)))
     (if (and pack? (or group-all (>= (count args) np)))
       (conj (vec (take (dec np) args)) {:pack (vec (drop (dec np) args))})
       args)))
@@ -2373,8 +2403,16 @@
                                      (let [ks (distinct (map #(count (:pack (get @b %))) packs))]
                                        (when (= 1 (count ks)) (first ks))))
                         elems (for [e (if explicit-k (drop explicit-k rest-args) rest-args)]
-                                (let [b2 (atom (apply dissoc @b packs))]
-                                  (when-let [[P A tdf] (adjust-for-deduction (:of pk) e tid)]
+                                (let [b2 (atom (apply dissoc @b packs))
+                                      es (if (= :fnaddr (:op e)) (:set e) e)
+                                      many? (and (sema/checking?) (= :fnset (:op es)) (empty? (:tmpls es)) (not (:obj es)) (nil? (:targs-text es))
+                                                 (>= (count (distinct (map #(:ty (sema/fnd %)) (:fns es)))) 2))]
+                                  ;; (cpp-sema-tmpl: [temp.deduct.call]/6, an overload set of functions of two or more types for the
+                                  ;; pack's pattern is a non-deduced context: the trailing pack is deduced from no element for it, so
+                                  ;; the argument is one the specialization does not take -- surely no candidate, GCC's "too many
+                                  ;; arguments"; cpp0x/variadic174.C's f(&g) of g(int) and g(bool))
+                                  (when many? (sure!))
+                                  (when-let [[P A tdf] (when-not many? (adjust-for-deduction (:of pk) e tid))]
                                     ;; (queue 492: no sure kind mismatch for a pack's pattern, whose parameter types the slice
                                     ;; may leave unadjusted: `T... ptr[1]`, cpp26/pack-indexing11.C)
                                     (when (binding [*sure* nil] (deduce-by-type-match b2 tid P A tdf :none)) @b2))))]
@@ -3486,7 +3524,17 @@
           ;; (:written and :qual no part of the type's identity: canonical drops them)
           (cond-> {:k :tspec :tmpl tid :name (:name t) :path (:path t) :args args :written written}
             (and (> (count parts) 1) (not in)) (assoc :qual (vec (butlast parts)))))
-        (instantiate-class tid (or (complete-args t args) (fail :template "missing template arguments for " nm)))))))))))
+        (instantiate-class tid (or (complete-args t args)
+                                   ;; (cpp-sema-tmpl, the checker: a main file's class template of no pack whose arguments, with its
+                                   ;; defaults, are too few, [temp.arg.general]/4: GCC's "wrong number of template arguments (1,
+                                   ;; should be 2)"; cpp0x/variadic-nested3.C's A<int>::B<0> of B's two parameters)
+                                   (when (and (sema/checking?) (:pattern t) (not (sema/header-node? (:pattern t)))
+                                              (not-any? :pack (:params t)) (< (count args) (count (:params t)))
+                                              (not-any? #(or (map? %) (seq? %)) (map :default (drop (count args) (:params t))))
+                                              (not-any? :default (drop (count args) (:params t)))
+                                              (not-any? #(and (map? %) (contains? % :pack)) args))
+                                     (fail :template-count "wrong number of template arguments (" (count args) ", should be " (count (:params t)) ")"))
+                                   (fail :template "missing template arguments for " nm)))))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Members defined outside their class template (template <class T> T Box<T>::get() {...})
@@ -5208,6 +5256,17 @@
                             :else nil)]
             :when why]
       (h (ex-info (str "codegen: " why " (an instance's template parameter)") {:codegen/refused :template :cx/node k}) k)))
+  ;; (cpp-sema-tmpl: the same for a pack expansion of the enclosing instance's type pack, `template <Types... Values>` in
+  ;; A<int, float> before C++20, each element's type; cpp0x/variadic74.C)
+  (when-let [h (when (and (sema/checking?) (not (sema/header-node? n)) *instance* (< (long sema/*cxx-year*) 20)) sema/*on-refusal*)]
+    (doseq [k (kids n) :when (and (= "NonTypeTemplateParmDecl" (:kind k)) (:_pexp k))
+            :let [qt (str/trim (str/replace (str (get-in k [:type :qualType])) #"\s*\.\.\.$" ""))
+                  e (when (re-matches #"[A-Za-z_][A-Za-z_0-9]*" qt) (first (try (sema/lookup scope qt) (catch Exception _ nil))))
+                  bad (when (= :pack (:e e))
+                        (first (filter #(and (map? %) (:k %) (not (dependent? [%])) (or (abi/void? (abi/unq %)) (abi/floating? (abi/unq %)))) (:elems e))))]
+            :when bad]
+      (h (ex-info (str "codegen: '" (or (some-> (abi/bn (abi/unq bad)) name) "void") "' is not a valid type for a template non-type parameter (an instance's template parameter)")
+                  {:codegen/refused :template :cx/node k}) k)))
   (when-let [h (when (and (sema/checking?) (>= (long sema/*cxx-year*) 20) (not (sema/header-node? n))) sema/*on-refusal*)]
     (doseq [k (kids n) :when (= "NonTypeTemplateParmDecl" (:kind k))
             :let [qt (str/trim (str/replace (str (get-in k [:type :qualType])) #"\s*\.\.\.$" ""))]
@@ -5309,7 +5368,7 @@
           ;; definition, by the headers' retry)
           (let [news (tparams n)]
             (upd-tmpl! tid update :params (fn [ps] (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))))))
-        (do (swap! *tmpls* assoc tid {:id tid :tk :class :name (:name n) :scope scope :path (:path scope) :params (tparams n)
+        (do (swap! *tmpls* assoc tid {:id tid :tk :class :name (:name n) :scope scope :path (:path scope) :params (cx-expand-pexp scope (tparams n))
                                       :class-constraint (:requiresClause n) :head-text (when (sema/checking?) (node-text n))
                                       :pattern (when (:completeDefinition pattern) pattern) :pos (:_b n) :insts {} :specs {} :partials [] :ool []})
             (enter! scope (:name n) (cond-> {:e :tmpl :tk :class :id tid :pos (long (or (:_b n) 0))}
