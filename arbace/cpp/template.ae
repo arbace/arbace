@@ -1327,6 +1327,12 @@
         text (str/trim text)
         amp (str/starts-with? text "&")
         nm (str/trim (if amp (subs text 1) text))]
+    ;; (cpp-sema-body, the checker: [temp.arg.nontype]/3 (C++17 [temp.arg.nontype]/2's string literal), a predefined __func__,
+    ;; __FUNCTION__ or __PRETTY_FUNCTION__ -- a string literal's array, outside a function no variable -- is no template argument:
+    ;; GCC's "... is not a valid template argument", template/function1.C's partial specializations B<__FUNCTION__, N>)
+    (when (and (sema/checking?) (#{"__func__" "__FUNCTION__" "__PRETTY_FUNCTION__"} nm) (abi/ptr? pt))
+      (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (a string literal)")
+                      {:codegen/refused :template :cx/sure-drop true})))
     (if (#{"nullptr" "0"} nm)
       (do ;; (cpp-tpl2, the checker: the literal 0 for a pointer parameter, [temp.arg.nontype]/2 with [expr.const]/12: a converted
           ;; constant expression admits no integral-to-pointer conversion (C++11's 14.3.2/5 applied only std::nullptr_t's null
@@ -1373,7 +1379,13 @@
                      ;; of a function with external linkage"), a partial specialization's argument too; template/func2.C)
                      _ (when (and (sema/checking?) (not amp) (abi/ptr? pt) (map? (:ty v)) (abi/ptr? (abi/unq (abi/non-ref (:ty v))))
                                   (not (:constexpr v)) (not (:cx-constexpr v)) (#{:global :member-static} (:storage v)))
-                         (throw (ex-info (str "codegen: '" nm "' is not a valid template argument for a pointer parameter (a variable not usable in a constant expression)")
+                         (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (a variable not usable in a constant expression)")
+                                         {:codegen/refused :template :cx/sure-drop true})))
+                     ;; (cpp-sema-body, the checker: C++03 [temp.arg.nontype]/1, an object of internal linkage -- a const or static
+                     ;; one of namespace scope, [basic.link]/3 -- is no template argument before C++11: template/function1.C's
+                     ;; `A<func, N>` of `const char func[]` at C++98)
+                     _ (when (and (sema/checking?) (< (long sema/*cxx-year*) 11) (= :global (:storage v)) (or (:internal-l v) (:internal v)))
+                         (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (an object of internal linkage before C++11)")
                                          {:codegen/refused :template :cx/sure-drop true})))
                      _ (when (abi/arr? (:ty v)) (fail :template "an array's address as an argument"))
                      m (abi/mangle-var v)]
@@ -5887,7 +5899,7 @@
                       ;; (cpp-sema-body: a non-dependent argument no constant expression gives, decl-arg's, the partial
                       ;; specialization's error at its declaration, [temp.arg.nontype]/1; template/func2.C's foo<T,zeroptr>)
                       (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
-                                 (re-find #"^codegen: '.*' is not a valid template argument for a pointer parameter" (str (ex-message x))))
+                                 (re-find #"^codegen: '.*' is not a valid template argument of the pointer parameter" (str (ex-message x))))
                         (sema/*on-refusal* x n))
                       (throw x)))]
       ;; a redeclaration of a partial specialization (its declaration, then its definition: <iterator_concepts.h>'s
