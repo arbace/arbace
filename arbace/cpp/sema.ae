@@ -3920,6 +3920,21 @@
                                         (catch arbace.lang.ExceptionInfo x (or (cx-field-vla-type cs k) (throw x))))
                               i (count (:fields (abi/cls id)))
                               _ (when (:isBitfield k) (cx-cce-type! cs (first (kids k)) "a bit-field's width"))
+                              ;; (cpp-sema-tmpl, the checker: [dcl.array]/1, a member's array bound is a converted constant expression
+                              ;; of type std::size_t, which no scoped enumerator converts to: `int arr[E::e];` of `enum class E`, GCC's
+                              ;; "size of array 'arr' has non-integral type 'E'"; cpp0x/scoped_enum2.C)
+                              _ (when (and (checking?) (not (header-node? k)) (not (:isBitfield k)))
+                                  (let [f (try (ct/parse-type (strip-type-attrs (get-in k [:type :qualType]))) (catch Exception _ nil))
+                                        bs (loop [f f acc []]
+                                             (if (and (seq? f) (#{'array '* '& '&& 'const 'volatile} (first f)))
+                                               (recur (last f) (if (and (= 'array (first f)) (= 3 (count f))) (conj acc (second f)) acc))
+                                               acc))]
+                                    (when (some (fn [b] (and (symbol? b) (namespace b)
+                                                             (some #(and (= :enumerator (:e %)) (abi/enum? (:ty %)) (:scoped (abi/enm (:id (:ty %)))))
+                                                                   (try (lookup-qualified cs (name-parts b)) (catch arbace.lang.ExceptionInfo _ nil)))))
+                                                bs)
+                                      (swap! *order* conj [:cx-error (ex-info (str "codegen: size of array '" (:name k) "' has non-integral type")
+                                                                              {:codegen/refused :vla-type :cx/node k})]))))
                               ;; (cpp-sema-tmpl, the checker: [dcl.stc]/? (C++23 [dcl.stc]/10), a mutable member is neither const nor a
                               ;; reference, its substituted type too: template/error54.C's `mutable T x;` of X<const int> and X<int&>,
                               ;; GCC's "'x' cannot be declared 'mutable'", at the member)
