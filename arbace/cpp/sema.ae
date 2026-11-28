@@ -2603,6 +2603,7 @@
    "__atomic_test_and_set" [abi/bool* nil] "__atomic_clear" [abi/void nil] "__atomic_store" [abi/void nil] "__atomic_load" [abi/void nil]
    "__atomic_exchange" [abi/void nil] "__atomic_thread_fence" [abi/void nil] "__atomic_signal_fence" [abi/void nil]})
 
+(declare copy-ctor? class-like-members)
 (defn- declare-fn!
   "A function, method, constructor or destructor declaration (or definition) in `scope`; out-of-line definitions join
   their declaration. One whose trailing requires-clause is not satisfied is not declared (nil; P14 (b), G4)."
@@ -2955,6 +2956,19 @@
                     (and (not= :trailing op) (not= :trailing np) (not= op np)
                          (string? (get-in (:node (fnd id)) [:type :qualType])) (string? (get-in n [:type :qualType]))))
             (*on-refusal* (ex-info (str "codegen: ambiguating new declaration of '" (:name n) "'") {:codegen/refused :redecl}) n))))
+      ;; (cpp-sema-misc, the checker: [dcl.fct.def.default]/2-5 with [class.copy.ctor]/14, a copy constructor `X(const X&)`
+      ;; explicitly defaulted after its first declaration is defined there as the implicit one: a base or member of class M whose
+      ;; copy constructors all take a non-const M& is no binding of the const source's subobject, GCC's "binding reference of type
+      ;; 'M&' to 'const M' discards qualifiers", at the definition; cpp0x/defaulted60.C's `W::W(const W&) = default;`)
+      (when (and (checking?) (:defaulted f) (not (header-node? n)) *on-refusal*)
+        (let [g (fnd id) c (:cls g)]
+          (when (and c (copy-ctor? g c) (:c (:to (first (:ps (:ty g))))) (not (:defaulted g)))
+            (when-let [m (some (fn [m] (let [cs (filter #(copy-ctor? (fnd %) m) (:ctors (abi/cls m)))]
+                                         (when (and (seq cs) (not-any? #(:c (:to (first (:ps (:ty (fnd %)))))) cs)) m)))
+                               (class-like-members c))]
+              (*on-refusal* (ex-info (str "codegen: binding reference of type '" (:name (abi/cls m)) "&' to 'const " (:name (abi/cls m)) "' discards qualifiers")
+                                     {:codegen/refused :init})
+                            n)))))
       (upd-fn! id (fn [g] (cond-> (merge g (select-keys pinfo (if body [:param-names :param-const] [])))
                             ;; (cpp-sema-ovl, the checker: declarations of one function whose types differ in noexcept alone --
                             ;; GCC's "declaration of ... has a different exception specifier", or its discarding a system header's
@@ -4974,6 +4988,16 @@
                   (when (and g (:defaulted g) (not (:ool-defaulted g)) (not (:out-of-line-default g)) (not (:implicit g)) (:node g)
                              (copy-ctor? g id) (:c (:to (first (:ps (:ty g))))) (not (header-node? (:node g))))
                     (*on-refusal* (ex-info (str "codegen: '" (:name g) "' is implicitly deleted because its declared type does not match the type of an implicit copy constructor")
+                                           {:codegen/refused :defaulted})
+                                  (:node g))))))
+          ;; (cpp-sema-misc, the checker: the copy assignment operator's alike, [dcl.fct.def.default]/2 before C++20 with
+          ;; [class.copy.assign]/2: `S& operator=(const S&) = default;` where a member's copy assignment takes M&: cpp0x/defaulted53.C)
+          _ (when (and (checking?) (< (long *cxx-year*) 20) (= assign-p (abi/lref t)) *on-refusal*)
+              (doseq [x (:methods (abi/cls id))]
+                (let [g (fnd x)]
+                  (when (and g (:defaulted g) (not (:ool-defaulted g)) (not (:out-of-line-default g)) (not (:implicit g)) (:node g)
+                             (copy-assign? g id) (:c (:to (first (:ps (:ty g))))) (not (header-node? (:node g))))
+                    (*on-refusal* (ex-info (str "codegen: '" (:name g) "' is implicitly deleted because its declared type does not match the type of an implicit copy assignment operator")
                                            {:codegen/refused :defaulted})
                                   (:node g))))))]
     (when-not (has-ctor-of? id copy-ctor?)
