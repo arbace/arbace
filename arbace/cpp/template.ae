@@ -4979,10 +4979,24 @@
         ;; template/friend43.C's `friend void foo<>(typename T::X);` of A<int>)
         (when (and (sema/checking?) sema/*on-refusal* (:cls scope) (seq (:targs (abi/cls (:cls scope)))) (not (#'sema/header-node? k))
                    (string? (get-in k [:type :qualType])))
-          (try (sema/resolve-type fs (get-in k [:type :qualType]))
-               (catch arbace.lang.ExceptionInfo x
-                 (when (and (:codegen/refused (ex-data x)) (not (:cpp/timeout (ex-data x))))
-                   (sema/*on-refusal* x k)))))
+          (when-let [ty (try (sema/resolve-type fs (get-in k [:type :qualType]))
+                             (catch arbace.lang.ExceptionInfo x
+                               (when (and (:codegen/refused (ex-data x)) (not (:cpp/timeout (ex-data x))))
+                                 (sema/*on-refusal* x k))
+                               nil))]
+            ;; (and [over.load]/2.1 with [basic.link]/11: a function of the namespace of that name and parameter-type-list
+            ;; returning another type, GCC's "ambiguating new declaration", at the friend; template/friend44.C's `friend int
+            ;; foo();` in A<0> beside `void foo()`)
+            (when (and (abi/fn? ty) (empty? (#'sema/qualifier-before k)) (not (pos? (long (or (:_qtmpl k) 0))))
+                       (not-any? #(= "TemplateArgument" (:kind %)) (:inner k)))
+              (let [key #'sema/cx-type-key nk (key (:ret ty))]
+                (when (and nk (every? key (:ps ty))
+                           (some (fn [e] (when (= :fn (:e e))
+                                           (let [g (sema/fnd (:id e))]
+                                             (and g (not (:cls g)) (not (:tinst g)) (= (mapv key (:ps (:ty g))) (mapv key (:ps ty)))
+                                                  (let [ok (key (:ret (:ty g)))] (and ok (not= ok nk)))))))
+                                 (.get ^java.util.HashMap (:names ns) (:name k))))
+                  (sema/*on-refusal* (ex-info (str "codegen: ambiguating new declaration of '" (:name k) "'") {:codegen/refused :redecl}) k))))))
         ;; (queue 602, the checker: an unqualified friend function declaration of a class no template's, whose name the
         ;; innermost enclosing namespace does not declare with that signature, declares that namespace's function, visible to
         ;; argument-dependent lookup alone until the namespace declares it ([namespace.memdef]/3 of C++17, [dcl.meaning.general]/2.3

@@ -12983,7 +12983,8 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
   it matches, a non-template of other parameter count or builtin types, a template whose `T*` parameter a builtin type no pointer
   takes ([dcl.meaning.general]/1, [temp.friend]/1; lookup/friend25.C, diag.ae's friend-qualified); a friend function's
   declaration in a class template's specialization, its type's substitution error reported at the friend ([temp.inst]/3;
-  template/friend43.C); a name a pack-expanded using-declaration of an empty pack would declare, named in the specialization's
+  template/friend43.C), and its return type another than the namespace's function of that parameter-type-list GCC's "ambiguating
+  new declaration" ([over.load]/2.1; template/friend44.C); a name a pack-expanded using-declaration of an empty pack would declare, named in the specialization's
   member ([temp.variadic]/7; cpp1z/using5.C); a copy assignment defaulted on its first declaration whose `const X&` is not the
   implicit one's X& before C++20, and an out-of-line defaulted `X(const X&)` over a member copied only from non-const, GCC's
   "binding reference ... discards qualifiers" ([dcl.fct.def.default]/2, [class.copy.ctor]/7, /14; cpp0x/defaulted53.C, defaulted60.C).
@@ -13004,4 +13005,6 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
   conversion function template returns a pointer to its own parameter, ambiguous ([expr.delete]/1; template/conv13.C); a
   relational or equality operator of class operands converting by such templates alone, no match ([over.built]/16;
   template/operator12.C); a reinterpret_cast of a prvalue to a reference type ([expr.reinterpret.cast]/11; cpp0x/rv-cast6.C);
-  `&C::f` of a public member of a base C derives from by an inaccessible path ([class.access.base]/5).
+  `&C::f` of a public member of a base C derives from by an inaccessible path ([class.access.base]/5); a qualified overload set
+  `C::f` converted to a pointer to function outside a member function, the function chosen checked by the naming class, a member
+  declaration's default argument in its class's context ([over.over]/1, [class.access]/6-7; overload/defarg3.C).
