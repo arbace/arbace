@@ -3408,8 +3408,25 @@
                                        (not (and (identical? :str (tk (nxt p 1)))
                                                  (loop [k 2] (if (identical? :str (tk (nxt p k))) (recur (inc k)) (is-at? p k ")"))))))
                               ;; (queue 368: in GCC's words, by what the clause holds: none, a string and more, another token)
-                              (let [an (ts (tok-at p b))]
-                                (soft-diag! p (inc (ix p))
+                              (let [an (ts (tok-at p b))
+                                    ;; (cpp-read-tail: a user-defined-string-literal is no string-literal, [lex.ext]/1, so
+                                    ;; GCC reads it as an expression, not a string, its "deprecated message is not a string" at the
+                                    ;; declaration's name, the first identifier after the attribute-specifier's `]]`; from C++26 also
+                                    ;; "string literal with user-defined suffix is invalid in this context" at the literal
+                                    ;; (cpp0x/udlit-error1.C's `[[deprecated("oof"_x)]]` over `void lol ()`)
+                                    at (if (and (= an "deprecated") (identical? :udls (tk (nxt p 1))))
+                                         (do (when (>= (.-year p) 2026)
+                                               (soft-diag! p (inc (ix p)) "string literal with user-defined suffix is invalid in this context"))
+                                             (or (loop [k 2 closed false]
+                                                   (when (< k 64)
+                                                     (let [^T t (nxt p k)]
+                                                       (cond (identical? :eof (.-k t)) nil
+                                                             (and (not closed) (t= t "]") (is-at? p (inc k) "]")) (recur (+ k 2) true)
+                                                             (and closed (identical? :id (.-k t))) (+ (ix p) k)
+                                                             :else (recur (inc k) closed)))))
+                                                 (inc (ix p))))
+                                         (inc (ix p)))]
+                                (soft-diag! p at
                                             (cond (is-at? p 1 ")") (str "parentheses must be omitted if '" an "' attribute argument list is empty")
                                                   (and (identical? :str (tk (nxt p 1))) (is-at? p 2 ",")) (str "wrong number of arguments specified for '" an "' attribute")
                                                   (= an "deprecated") "deprecated message is not a string"
@@ -8154,7 +8171,14 @@
       (do (skip-balanced! p) (expect! p ";") [])
       (do (expect! p "(")
           (let [c (with-gt p true (parse-assign-expr p))
+                m0 (when (is? p ",") (inc (ix p)))
                 m (when (accept! p ",") (with-gt p true (parse-assign-expr p)))
+                ;; (cpp-read-tail: before C++26 a static_assert-declaration's message is a string-literal ([dcl.pre]/1 of C++23,
+                ;; an unevaluated-string's grammar), so no user-defined-string-literal nor other expression: GCC's pedwarn
+                ;; "'static_assert' with non-string message only available with '-std=c++26'", cpp0x/udlit-error1.C's "foo"_x)
+                _ (when (and m m0 (< (.-year p) 2026) (main-tok? p b)
+                             (not (every? #(identical? :str (tk (tok-at p %))) (range m0 (inc (last-ix p))))))
+                    (pedantic-diag! p m0 "'static_assert' with non-string message only available with '-std=c++26'"))
                 ;; (cpp-rind: a static_assert-declaration without its message is C++17's: before it GCC's pedwarn "'static_assert'
                 ;; without a message only available with '-std=c++17'", an error under -pedantic-errors; cpp0x/static_assert8.C)
                 _ (when (and (nil? m) (is? p ")") (< (.-year p) 2017) (main-tok? p b))
