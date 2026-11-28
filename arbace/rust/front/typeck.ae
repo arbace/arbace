@@ -1316,8 +1316,13 @@
             base-name (str/join "::" (map :ident bsegs))
             psp (when (vector? sp) [(nth sp 0) (nth sp 1) (nth sp 0) (+ (long (nth sp 1)) (count base-name))])
             base-res (or (get c/*res* psp) (when (= 2 (count segs)) (:res path)))
-            bty (when (or (= 2 (count segs)) base-res)
-                  (try (body-ty {:kind :path :path {:segs bsegs :res base-res :span psp}}) (catch Throwable _ nil)))
+            bty (or (when (or (= 2 (count segs)) base-res)
+                      (try (body-ty {:kind :path :path {:segs bsegs :res base-res :span psp}}) (catch Throwable _ nil)))
+                    ;; queue 600b (C6, gimli): `R::Offset::from_u64`: the prefix a type-relative type path, a projection
+                    ;; (lower_type_relative_path at the prefix's own partial resolution)
+                    (when (= 3 (count segs))
+                      (let [t (try (body-ty {:kind :path :path {:segs bsegs :res nil :span psp}}) (catch Throwable _ nil))]
+                        (when (= :proj (first t)) t))))
             _ (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "type-relative" base-name (pr-str base-res) (some-> bty deep) (:ident (peek segs)))))
             ;; queue 472: a struct, enum or union written without arguments as a value path's self type (`Box::from_raw_in`):
             ;; every parameter a fresh variable, the defaulted ones too (a type position's lowering takes the defaults: Box's
@@ -1376,7 +1381,27 @@
                                              (do (when *assoc-const* (reset! *assoc-const* [item (vec targs) :trait]))
                                                  (erase (c/subst (c/type-of item) (vec targs))))
                                              :else nil)))))
-                        (param-env)))))))))))
+                        (param-env))))
+              ;; queue 600b (C6, gimli): a projection's item bounds and their supertraits (`R::Offset::from_u64(..)` under
+              ;; `type Offset: ReaderOffset`): the bound trait's function with Self the projection
+              (let [st (shallow bty) nm (:ident (peek segs))]
+                (when (= :proj (first st))
+                  (let [[_ sad sargs] st
+                        bounds (if (number? sad)
+                                 (try (vec (for [cl (c/item-bounds sad) :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) (catch Throwable _ []))
+                                 (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
+                                            b bs :when (= 'trait (head b))]
+                                        [:trait [(nth b 1) (erase (c/subst (mapv c/sty->ty (nth b 2)) (vec sargs)))]])))
+                        bounds (into bounds (mapcat (fn [cl] (trait-supers (second cl))) bounds))]
+                    (some (fn [cl]
+                            (when (= :trait (first cl))
+                              (let [[tr as] (second cl) targs (vec (cons st (rest as)))]
+                                (when-let [[item k] (trait-item tr nm)]
+                                  (when (= "AssocFn" (str k))
+                                    (let [own (drop (count targs) (fresh-args item))]
+                                      (when *user-args* (reset! *user-args* (vec (concat [st] (rest (fresh-args tr)) own))))
+                                      [:fndef item (into targs own)]))))))
+                          bounds)))))))))))
 
 (defn- std-value-ty
   "A std value path's type: a function item, a constructor (a tuple variant's as a function item, a unit one as its ADT)"
@@ -2537,7 +2562,16 @@
           (let [d (c/def-of (second rd)) t (erase (c/type-of (second rd)))]
             (unify ex t)
             (when-let [v (and (#{:int :uint} (first (shallow t))) (some-> (:expr (:node d)) c/const-int-value))]
-              (note! p :const-value v))))
+              (note! p :const-value v))
+            ;; queue 600b (C6, gimli): a newtype struct's constant of an integer literal (dw!'s `DW_UT_compile: DwUt =
+            ;; DwUt(0x01)`): const_to_pat's valtree, a leaf of the field's constant
+            (let [st (shallow t) x (:expr (:node d))]
+              (when (and (= :adt (first st)) (number? (second st)) (map? x) (= :call (:kind x)) (= 1 (count (:args x)))
+                         (= "Struct" (:kind (c/def-of (second st))))
+                         (= :path (:kind (:func x))) (str/starts-with? (str (nth (c/res-def (:path (:func x))) 2 nil)) "Ctor"))
+                (let [fs (adt-fields (second st) (nth st 2)) v (c/const-int-value (first (:args x)))]
+                  (when (and v (= 1 (count fs)) (#{:int :uint} (first (shallow (second (first fs))))))
+                    (note! p :const-fields [[0 v (second (first fs))]])))))))
         ;; queue 542 (C6): a path to another crate's integer constant (std's `libc::EINTR =>`): its interface fact's type and
         ;; value (the dependency's native pass evaluated it), the same constant pattern
         (when (and (= :ext (first rd)) (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))
@@ -2545,7 +2579,16 @@
             (let [t (erase (c/sty->ty (:ty f)))]
               (unify ex t)
               (when (and (#{:int :uint} (first (shallow t))) (integer? (:value f)))
-                (note! p :const-value (:value f))))))
+                (note! p :const-value (:value f)))
+              ;; queue 600b (C6, gimli): a newtype's constant (`constants::DW_UT_compile =>` in gimli's export, the constants
+              ;; its interface's): its field's value from the fact, const_to_pat's leaf
+              (when-let [[v] (:ctor-value f)]
+                (let [st (shallow t)]
+                  (when (and (= :adt (first st)) (integer? v))
+                    (when-let [[_ vk args] (std-struct-ty (second st))]
+                      (let [fs (adt-fields vk args)]
+                        (when (and (= 1 (count fs)) (#{:int :uint} (first (shallow (second (first fs))))))
+                          (note! p :const-fields [[0 v (second (first fs))]]))))))))))
         (when (and (= :local (first rd)) (not (and (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))))
           (let [[_ id k] rd d (c/def-of id)
                 ;; a constructor's resolution finds its variant (the same identifier) or struct
