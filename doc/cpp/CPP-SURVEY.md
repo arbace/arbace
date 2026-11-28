@@ -12969,7 +12969,8 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
   template template argument or a value a sure failure ([temp.deduct.type]/9; cpp0x/variadic177.C); an overload set's address
   for a target function type, a placeholder return type a non-deduced context ([temp.deduct.funcaddr]/2) and the specialization's
   deduced type compared, `&g` of templates alone keeping its set, none surely the target's GCC's "no matches converting function"
-  ([over.over]/1-2; cpp1y/auto-fn20.C); a reinterpret_cast of an overload set of a template or of several functions (overload/template2.C);
+  ([over.over]/1-2; cpp1y/auto-fn20.C); a pointer to member function argument of a noexcept parameter type the sure conversion
+  failure kept, not retried as a constant ([temp.arg.nontype]/1 with [conv.fctptr]; cpp1z/noexcept-type9.C); a reinterpret_cast of an overload set of a template or of several functions (overload/template2.C);
   an rvalue reference to class T from a class whose conversion functions to T all yield lvalue references, T converting from it by
   no constructor of its own, no conversion sequence ([dcl.init.ref]/5.4.1: cpp0x/overload3.C's f(w) of f(X&&)); a call's braced
   argument keeping the designators the parser could not place, for [over.ics.list]/2 (cpp2a/desig27.C, desig11.C); before C++17
@@ -12996,7 +12997,8 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
   `.x{...}` direct ([dcl.init.aggr]/4.2, [over.match.list]/1; cpp2a/desig30.C); an array member's parenthesized braced
   mem-initializer before C++20 ([dcl.init.general]/16.5, the parser marking the list; cpp0x/initlist56.C); a placeholder's
   parenthesized initializer of a pack expanded to other than one expression, in new and in a declaration ([expr.new]/2,
-  [dcl.type.auto.deduct]/2.2; cpp0x/auto49.C, auto31.C).
+  [dcl.type.auto.deduct]/2.2; cpp0x/auto49.C, auto31.C); an array new's omitted bound from a braced list's pack expansion counted in
+  an instance ([expr.new]/7; cpp2a/new-array2.C's new int[]{t...}).
 - GNU designators (the GCC manual's "Designated Initializers", [dcl.init.aggr]/3.1): a member's `.name =` for an array, an index's
   `[i] =` for a class (ext/desig3.C, desig10.C), and a designator of an object no aggregate -- a scalar, a complex, a character
   array from its braced string -- GCC's "C99 designator 'foo' outside aggregate initializer" (ext/desig4.C); none judged in a
