@@ -1525,7 +1525,8 @@
                        (if (and (checking?) (:cx/node (ex-data e)) (:codegen/refused (ex-data e))
                                 ;; (the same instance errors ctad-compound-var rethrows: parse/crash20.C's A<int>::Y of `typedef
                                 ;; typename T::X Y;`)
-                                (re-find #"mismatched argument pack lengths|is not a class, struct, or union type|\(a class template's instance\)" (str (ex-message e))))
+                                (or (re-find #"mismatched argument pack lengths|is not a class, struct, or union type|\(a class template's instance\)" (str (ex-message e)))
+                                    (re-find #"cannot be declared 'mutable'" (str (ex-message e)))))
                          (throw e) nil)))]
           (when (abi/class? t)
             (let [nm (name (last f))
@@ -1570,7 +1571,7 @@
                                                                                  ;; cascade of an incomplete scope stays the instance's own)
                                                                                  ;; (cpp-sema-const: and an instance's ill-formed compound
                                                                                  ;; type, cx-formed!'s, its packs of different lengths)
-                                                                                 (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths" (str (ex-message e))))
+                                                                                 (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'" (str (ex-message e))))
                                                                           (throw e) nil)))
       (try (ctad-compound! scope qt) nil
            (catch arbace.lang.ExceptionInfo e
@@ -3897,6 +3898,12 @@
                                         (catch arbace.lang.ExceptionInfo x (or (cx-field-vla-type cs k) (throw x))))
                               i (count (:fields (abi/cls id)))
                               _ (when (:isBitfield k) (cx-cce-type! cs (first (kids k)) "a bit-field's width"))
+                              ;; (cpp-sema-tmpl, the checker: [dcl.stc]/? (C++23 [dcl.stc]/10), a mutable member is neither const nor a
+                              ;; reference, its substituted type too: template/error54.C's `mutable T x;` of X<const int> and X<int&>,
+                              ;; GCC's "'x' cannot be declared 'mutable'", at the member)
+                              _ (when (and (checking?) (:mutable k) (map? ft) (not (header-node? k))
+                                           (or (abi/ref? ft) (:c ft) (and (abi/arr? ft) (:c (loop [t ft] (if (abi/arr? t) (recur (:of t)) t))))))
+                                  (throw (ex-info (str "codegen: '" (:name k) "' cannot be declared 'mutable'") {:codegen/refused :decl})))
                               bits (when (:isBitfield k) (const-int cs (first (kids k))))
                               ;; (cpp-sema-types, the checker: [class.bit]/1, a bit-field's width is not negative, and zero only for
                               ;; an unnamed bit-field: GCC's "negative width in bit-field 'x'", "zero width for bit-field 'x'", at
