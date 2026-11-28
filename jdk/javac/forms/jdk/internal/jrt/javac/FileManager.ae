@@ -5,9 +5,11 @@
 (import '(com.sun.tools.javac.api ClientCodeWrapper$Trusted)
         '(com.sun.tools.javac.file ArbaceFileObject BaseFileManager)
         '(com.sun.tools.javac.main Option)
-        '(java.io ByteArrayOutputStream
+        '(java.io ByteArrayInputStream
+                  ByteArrayOutputStream
                   File
                   FileInputStream
+                  FileNotFoundException
                   FileOutputStream
                   IOException
                   InputStream
@@ -15,7 +17,20 @@
                   OutputStreamWriter
                   Writer)
         '(java.net URI)
-        '(java.util ArrayList Arrays Collections Iterator LinkedHashMap LinkedHashSet List Map Set)
+        '(java.util ArrayList
+                    Arrays
+                    Collections
+                    Enumeration
+                    Iterator
+                    LinkedHashMap
+                    LinkedHashSet
+                    List
+                    Locale
+                    Map
+                    Objects
+                    ServiceLoader
+                    Set)
+        '(java.util.zip ZipEntry ZipFile)
         '(javax.tools FileObject
                       JavaFileManager$Location
                       JavaFileObject
@@ -79,6 +94,100 @@
     (method ^:public delete ^boolean [this] (.delete file))
 
     (method ^:public toString ^String [this] (.getPath file)))
+
+  (defclass ^:public ^:static ^:final ^{ClientCodeWrapper$Trusted true} JarObj
+    :extends ArbaceFileObject
+
+    (field ^:final ^File jar)
+
+    (field ^:final ^String entry)
+
+    (field ^:final ^String binaryName)
+
+    (field ^:final ^JavaFileObject$Kind kind)
+
+    (constructor [this ^BaseFileManager fm ^File jar ^String entry ^JavaFileObject$Kind kind
+                  ^String binaryName]
+      (super. fm (.normalize (.toPath (File. (.getAbsoluteFile jar) entry))))
+      (set! (.-jar this) jar)
+      (set! (.-entry this) entry)
+      (set! (.-binaryName this) binaryName)
+      (set! (.-kind this) kind))
+
+    (method ^:protected binaryName ^String [this] binaryName)
+
+    (method ^:protected content :throws [IOException] ^byte/1 [this]
+      (with-resources [^:final z (ZipFile. jar)]
+        (let [e (.getEntry z entry)]
+          (when (nil? e) (throw (FileNotFoundException. (java-str jar "(" entry ")"))))
+          (with-resources [^:final in (.getInputStream z e)] (.readAllBytes in)))))
+
+    (method ^:public getName ^String [this]
+      (java-str (.getPath jar) "(" entry ")"))
+
+    (method ^:public getKind ^JavaFileObject$Kind [this] kind)
+
+    (method ^:public toUri ^URI [this]
+      (URI/create (java-str "jar:" (.toURI (.getAbsoluteFile jar)) "!/" entry)))
+
+    (method ^:public openInputStream :throws [IOException] ^InputStream [this]
+      (ByteArrayInputStream. (.content this)))
+
+    (method ^:public openOutputStream :throws [IOException] ^OutputStream [this]
+      (throw (UnsupportedOperationException. (java-str "a jar's entry is read only: " this))))
+
+    (method ^:public openWriter :throws [IOException] ^Writer [this]
+      (throw (UnsupportedOperationException. (java-str "a jar's entry is read only: " this))))
+
+    (method ^:public getLastModified ^long [this]
+      (try
+        (with-resources [^:final z (ZipFile. jar)]
+          (let [e (.getEntry z entry)] (if (nil? e) 0 (.getTime e))))
+        (catch IOException x 0)))
+
+    (method ^:public delete ^boolean [this] false)
+
+    (method ^:public toString ^String [this] (.getName this)))
+
+  (method ^:static isArchive ^boolean [^File r]
+    (let [n (.toLowerCase (.getName r) Locale/ROOT)]
+      (and (.isFile r) (or (.endsWith n ".jar") (.endsWith n ".zip")))))
+
+  (method listJar ^void [this ^File jar ^String pkg ^{:tag (Set JavaFileObject$Kind)} kinds
+                         ^boolean recurse ^{:tag (List JavaFileObject)} out]
+    (let [^String dir (if (.isEmpty pkg) "" (java-str (.replace pkg \. \/) "/"))
+          ^{:tag (List String)} names (ArrayList.)]
+      (try
+        (with-resources [^:final z (ZipFile. jar)]
+          (let [^{:tag (Enumeration (? extends ZipEntry))} es (.entries z)]
+            (while (.hasMoreElements es)
+              (let [e (cast ZipEntry (.nextElement es))
+                    n (.getName e)]
+                (when-not (or (.isDirectory e) (not (.startsWith n dir)))
+                  (let [rest (.substring n (.length dir))]
+                    (when-not (and (not recurse) (>= (.indexOf rest \/) 0)) (.add names n))))))))
+        (catch IOException x (return)))
+      (Collections/sort names)
+      (for-each [^String n names]
+        (for-each [^JavaFileObject$Kind k kinds]
+          (when (and (not (identical? k JavaFileObject$Kind/OTHER)) (.endsWith n (.-extension k)))
+            (let [bn (.replace (.substring n
+                                           0
+                                           (unchecked-subtract-int
+                                             (.length n)
+                                             (.length (.-extension k))))
+                               \/
+                               \.)]
+              (.add out (JarObj. this jar n k bn))
+              (break)))))))
+
+  (method findJar ^JarObj [this ^File jar ^String relative ^JavaFileObject$Kind kind
+                           ^String binaryName]
+    (try
+      (with-resources [^:final z (ZipFile. jar)]
+        (let [e (.getEntry z relative)]
+          (when-not (or (nil? e) (.isDirectory e)) (JarObj. this jar relative kind binaryName))))
+      (catch IOException x nil)))
 
   (defclass ^:static ^:final ModuleLoc
     :implements [JavaFileManager$Location]
@@ -274,20 +383,37 @@
   (method ^:public getClassLoader ^ClassLoader [this ^JavaFileManager$Location location]
     (DirLoader. (.dirs this location) (ClassLoader/getSystemClassLoader)))
 
+  (method ^:public getServiceLoader :type-params [S] :throws [IOException] ^{:tag (ServiceLoader S)} [this
+                                                                                                      ^JavaFileManager$Location location
+                                                                                                      ^{:tag (Class S)} service]
+    (Objects/requireNonNull location)
+    (Objects/requireNonNull service)
+    (when (.isModuleOrientedLocation location)
+      (throw (UnsupportedOperationException.
+               "a module-oriented location's service loader (no module layers)")))
+    (ServiceLoader/load service (.getClassLoader this location)))
+
   (method ^:public list ^{:tag (Iterable JavaFileObject)} [this ^JavaFileManager$Location location
                                                            ^String packageName
                                                            ^{:tag (Set JavaFileObject$Kind)} kinds
                                                            ^boolean recurse]
     (let [^{:tag (List JavaFileObject)} out (ArrayList.)]
-      (for-each [^File r (.dirs this location)] (.listDir this r packageName kinds recurse out))
+      (for-each [^File r (.dirs this location)]
+        (if (FileManager/isArchive r)
+            (.listJar this r packageName kinds recurse out)
+            (.listDir this r packageName kinds recurse out)))
       out))
 
   (method ^:public inferBinaryName ^String [this ^JavaFileManager$Location location
                                             ^JavaFileObject file]
-    (when-instance [^Obj o file] (.-binaryName o)))
+    (if-instance [^Obj o file] (.-binaryName o) (when-instance [^JarObj j file] (.-binaryName j))))
 
   (method ^:public isSameFile ^boolean [this ^FileObject a ^FileObject b]
     (when-instance [^Obj x a] (when-instance [^Obj y b] (return (.equals (.-path x) (.-path y)))))
+    (when-instance [^JarObj x a]
+      (when-instance [^JarObj y b]
+        (return (and (.equals (.getAbsolutePath (.-jar x)) (.getAbsolutePath (.-jar y)))
+                     (.equals (.-entry x) (.-entry y))))))
     (identical? a b))
 
   (method ^:public handleOption ^boolean [this ^String current ^{:tag (Iterator String)} remaining]
@@ -317,8 +443,12 @@
 
   (method ^:public getJavaFileForInput ^JavaFileObject [this ^JavaFileManager$Location location
                                                         ^String className ^JavaFileObject$Kind kind]
-    (let [f (.find this location (java-str (.replace className \. \/) (.-extension kind)))]
-      (when (some? f) ^JavaFileObject (Obj. this f kind className))))
+    (let [rel (java-str (.replace className \. \/) (.-extension kind))]
+      (for-each [^File r (.dirs this location)]
+        (if (FileManager/isArchive r)
+            (let [j (.findJar this r rel kind className)] (when (some? j) (return j)))
+            (let [f (File. r rel)] (when (.isFile f) (return (Obj. this f kind className))))))
+      nil))
 
   (method ^:static besideSibling ^File [^String className ^JavaFileObject$Kind kind
                                         ^FileObject sibling]
