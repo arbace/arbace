@@ -6350,3 +6350,18 @@ regenerated for :ctor-value (893 facts). std's rounds 7, converged (build 2,815 
 2,438 of 2,920 -> **2,754 of 3,265 equal** (btree's 136 -> 235: the KV mangling), items 262 of 325; std **2,958 of 6,268
 equal**; the own tree **4,925**; **abort.rs 4,448 -> 4,132 rustc's of 8,935** (4,803 own); eval/std.rs 5,057 -> 4,741. Next:
 the drop-glue shims (std's 294 unreached, gimli's 16: L2 builds only drop glue that is its type's Drop::drop alone).
+### Slice 8b: gimli (queue 600b, beside 600's main line)
+
+gimli's unit at abort.rs's 481 gimli defines (test/rust/front/lib-unit-gimli-targets.txt, from 596's census by crate, as
+addr2line's). Its export refused 9 bodies; three fixes, one commit each: a type-relative value path through a projection's
+item bounds (`R::Offset::from_u64` under `type Offset: ReaderOffset`; typeck.ae), a newtype struct's constant in a pattern
+(dw!'s `constants::DW_UT_compile =>`, const_to_pat's leaf of the field's constant: typeck.ae, build.ae, and core_check.ae's new
+interface fact `:ctor-value`, std/deps/gimli-iface.edn regenerated for it), and an upper-case name the interface holds as an ADT
+in the type namespace (alloc's btree `marker::KV`, which mono mangled `Nv`, so L2 never matched the btree methods over KV
+handles; mono.ae). gimli's export 137 bodies and 9 refused -> 146 and none (210 after std's rounds wanted more); its rounds 4
+(355 -> 397 built), L2 355 of 397 callees and 9 of 11 items equal. std's build reading gimli's export, 5 rounds (2,815 -> 3,116
+built, still growing slowly): L2 2,708 of 3,208 callees equal (was 2,438 of 2,920). own-std on this tree: gimli 162 -> 117
+rustc's, std 3,626 -> 3,356 in abort.rs's closure; no case all own. Left in gimli's unit: 16 drop glue shims (L2 builds no
+elaborated drop shim; std has 294: one later change for both), 36 differences (the blocks-or-locals class, ub_checks'
+precondition calls, ptr::metadata), `Wrapping<u64>`'s AddAssign named upstream where rustc instantiates it locally (core's
+wrapping.rs is not among core-attrs' files: its `#[inline]` unknown; 6 defines in the closure).
