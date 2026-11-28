@@ -2566,9 +2566,11 @@
 ;; constructor). A member function's default arguments, in its class's complete-class context, are left to their calls.)
 (declare init-for analyze)
 (defn- cx-default-args!
-  [scope n]
-  (when (and (checking?) *on-refusal* (nil? *instantiating*) (= "FunctionDecl" (:kind n)) (not (:friend n))
-             (not (header-node? n)) (not (:cls scope)) (not (str/includes? (str (:name n)) "::")))
+  [scope n & [member?]]
+  (when (and (checking?) *on-refusal* (nil? *instantiating*) (not (:friend n)) (not (header-node? n))
+             (if member?
+               (#{"CXXMethodDecl" "CXXConstructorDecl"} (:kind n))
+               (and (= "FunctionDecl" (:kind n)) (not (:cls scope)) (not (str/includes? (str (:name n)) "::")))))
     ;; (the parameters in scope, [basic.scope.param]: a later default argument may name an earlier parameter in an unevaluated
     ;; operand, [dcl.fct.default]/9, DRs/dr2082.C's `int b = sizeof(a)`)
     (let [ps (new-scope :block scope)]
@@ -4047,6 +4049,13 @@
                             (assoc-in n [:range :begin] (assoc l :offset o)))
                           n))))
       (finish-class! id)
+      ;; (cpp-sema-tmpl, the checker: [dcl.fct.default]/1 with [dcl.init], a member function's default argument converts to its
+      ;; parameter's type, checked once the class is complete (a complete-class context, [class.mem.general]/7), its error at the
+      ;; default argument whether a call uses it or not: template/defarg6.C's C::func's `X &ref = a`; a class of no template)
+      (let [c (abi/cls id)]
+        (when (and (checking?) (not (:tmpl c)) (empty? (:targs c)) (not (:header c)) (not (:lambda c)) (not (header-node? n)))
+          (doseq [mid (:methods c) :let [f (fnd mid)] :when (and f (:node f) (not (:implicit f)) (= id (:cls f)))]
+            (cx-default-args! (:scope c) (:node f) true))))
       ;; (CP365 (a): finished, and the provisional instances that waited for it made again)
       (abi/update-cls! id assoc :finished true)
       ;; (cpp-sweep, the checker: C++11's [dcl.constexpr]/8, the class of a constexpr non-static member function other than a
@@ -9075,8 +9084,9 @@
                   (let [own (and (cx-p2564?) (map? d) (not (header-node? d)) (or (nil? (:fn-id ctx)) (cx-main-fn? (fnd (:fn-id ctx)))))
                         at (when own (or *cx-at-override* (some-> *at* deref :range)))
                         call-at (some-> *at* deref)]
-                    ((fn [g] (if-not (and (checking?) *at* call-at *on-refusal* (map? d) (not (header-node? d)) (not (:tinst f))
-                                          (not (some-> (:cls f) abi/cls :targs seq)))
+                    ;; (cpp-sema-tmpl: a class template's specialization's member too, its default argument's instantiation reported
+                    ;; at the default argument and at the call: template/defarg6.C's D<int>::func ())
+                    ((fn [g] (if-not (and (checking?) *at* call-at *on-refusal* (map? d) (not (header-node? d)) (not (:tinst f)))
                                (g)
                                ;; (cpp-def2, the checker: a default argument of a function that is no template's whose conversion
                                ;; to the parameter's type fails, [dcl.fct.default]/1 with [dcl.init]: GCC's error at the default
