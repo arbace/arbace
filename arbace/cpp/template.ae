@@ -5704,7 +5704,19 @@
         (when-let [[_ kw nm] (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
                                   (re-matches #"(?s)\s*(class|struct|union)\s+([A-Za-z_]\w*)\s*<.*" (str (:_text n))))]
           (when (some #(and (= :tmpl (:e %)) (= :alias (:tk %))) (try (sema/lookup scope nm) (catch Exception _ nil)))
-            (sema/*on-refusal* (ex-info (str "codegen: alias template specialization '" nm "<...>' after '" kw "'") {:codegen/refused :template}) n)))
+            (sema/*on-refusal* (ex-info (str "codegen: alias template specialization '" nm "<...>' after '" kw "'") {:codegen/refused :template}) n))
+          ;; (cpp-sema-tmpl: [temp.explicit]/? of C++11, an explicit instantiation by an unqualified name is in the namespace of its
+          ;; template (or an enclosing one, C++17 [temp.explicit]/3's "a namespace enclosing it"): a class template found through a
+          ;; using-declaration or a using-directive, another namespace's, GCC's "explicit instantiation of 'class N::bar<int>' in
+          ;; namespace '::' (which does not enclose namespace 'N')"; cpp0x/explicit-inst1.C)
+          (when (and (>= (long sema/*cxx-year*) 11) (= :ns (:kind scope)))
+            (let [es (filter #(and (= :tmpl (:e %)) (= :class (:tk %))) (try (sema/lookup scope nm) (catch Exception _ nil)))
+                  ;; (the template's namespace itself, or one whose inline namespaces lead to it, [namespace.def]/7)
+                  home? (fn [here ts] (loop [s ts] (cond (nil? s) false (identical? (:names s) (:names here)) true
+                                                         (.containsKey ^java.util.HashMap (:names s) " inline") (recur (:parent s))
+                                                         :else false)))]
+              (when (and (seq es) (every? (fn [e] (let [ts (:scope (tmpl (:id e)))] (and (= :ns (:kind ts)) (not (home? scope ts))))) es))
+                (sema/*on-refusal* (ex-info (str "codegen: explicit instantiation of '" nm "<...>' in a namespace that does not enclose its template's") {:codegen/refused :template}) n)))))
         (when-let [[_ t] (and (not (:_extern n)) (re-matches #"(?s)\s*(?:class|struct|union)\s+(.*?)\s*" (str (:_text n))))]
           (when-let [ty (try (sema/resolve-type scope t)
                              (catch arbace.lang.ExceptionInfo e
