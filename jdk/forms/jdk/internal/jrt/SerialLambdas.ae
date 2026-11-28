@@ -5,7 +5,9 @@
 (import '(java.io InvalidObjectException NotSerializableException ObjectStreamException)
         '(java.lang.invoke SerializedLambda)
         '(java.lang.reflect InvocationTargetException)
-        '(java.util.concurrent ConcurrentHashMap))
+        '(java.util List)
+        '(java.util.concurrent ConcurrentHashMap CopyOnWriteArrayList)
+        '(java.util.function Function))
 
 (defclass ^:public ^:final SerialLambdas
   (constructor ^:private [this])
@@ -58,8 +60,19 @@
       (set! (.-site this) site)
       (set! (.-capturedArgs this) capturedArgs)))
 
-  (field ^:private ^:static ^:final ^{:tag (ConcurrentHashMap String Site)} SITES
+  (field ^:private ^:static ^:final ^{:tag (ConcurrentHashMap String (List Site))} SITES
     (ConcurrentHashMap.))
+
+  (method ^:private ^:static matches ^boolean [^Site s ^int implMethodKind
+                                               ^String functionalInterfaceClass
+                                               ^String functionalInterfaceMethodName
+                                               ^String functionalInterfaceMethodSignature
+                                               ^String implClass]
+    (and (and (and (and (== (.-implMethodKind s) implMethodKind)
+                        (.equals (.-functionalInterfaceClass s) functionalInterfaceClass))
+                   (.equals (.-functionalInterfaceMethodName s) functionalInterfaceMethodName))
+              (.equals (.-functionalInterfaceMethodSignature s) functionalInterfaceMethodSignature))
+         (.equals (.-implClass s) implClass)))
 
   (method ^:private ^:static key ^String [^String capturingClass ^String implMethodName
                                           ^String implMethodSignature]
@@ -81,12 +94,29 @@
                    implMethodName
                    implMethodSignature
                    instantiatedMethodType
-                   factory)]
-      (.put SITES
-            (SerialLambdas/key (.replace (.getName capturingClass) \. \/)
-                               implMethodName
-                               implMethodSignature)
-            s)
+                   factory)
+          ^{:tag (List Site)} l (cast
+                                  List
+                                  (.computeIfAbsent
+                                    SITES
+                                    (SerialLambdas/key
+                                      (.replace (.getName capturingClass) \. \/)
+                                      implMethodName
+                                      implMethodSignature)
+                                    (lambda Function ^List [^String k] (CopyOnWriteArrayList.))))]
+      (locking l
+        (loop [^int k 0]
+          (if (< k (.size l))
+              (if (SerialLambdas/matches (cast Site (.get l k))
+                                         implMethodKind
+                                         functionalInterfaceClass
+                                         functionalInterfaceMethodName
+                                         functionalInterfaceMethodSignature
+                                         implClass)
+                  (do (.set l k s) (return s))
+                  (recur (unchecked-inc-int k)))
+              nil))
+        (.add l s))
       s))
 
   (method ^:public ^:static instance [^Site s ^Object/1 capturedArgs]
@@ -108,19 +138,24 @@
       (throw (NotSerializableException. "a functional interface's adapter of a function"))))
 
   (method ^:public ^:static deserialize :throws [ObjectStreamException] [^SerializedLambda sl]
-    (let [s (cast Site
-                  (.get SITES
-                        (SerialLambdas/key (.getCapturingClass sl)
-                                           (.getImplMethodName sl)
-                                           (.getImplMethodSignature sl))))]
-      (when (or (or (or (or (or (nil? s) (not (== (.-implMethodKind s) (.getImplMethodKind sl))))
-                            (not (.equals (.-functionalInterfaceClass s)
-                                          (.getFunctionalInterfaceClass sl))))
-                        (not (.equals (.-functionalInterfaceMethodName s)
-                                      (.getFunctionalInterfaceMethodName sl))))
-                    (not (.equals (.-functionalInterfaceMethodSignature s)
-                                  (.getFunctionalInterfaceMethodSignature sl))))
-                (not (.equals (.-implClass s) (.getImplClass sl))))
+    (let [^{:tag (List Site)} l (cast List
+                                      (.get SITES
+                                            (SerialLambdas/key
+                                              (.getCapturingClass sl)
+                                              (.getImplMethodName sl)
+                                              (.getImplMethodSignature sl))))
+          ^:mutable ^Site s nil]
+      (when (some? l)
+        (for-each [^Site c l]
+          (when (SerialLambdas/matches c
+                                       (.getImplMethodKind sl)
+                                       (.getFunctionalInterfaceClass sl)
+                                       (.getFunctionalInterfaceMethodName sl)
+                                       (.getFunctionalInterfaceMethodSignature sl)
+                                       (.getImplClass sl))
+            (set! s c)
+            (break))))
+      (when (nil? s)
         (throw (InvalidObjectException. "ReflectiveOperationException during deserialization"
                                         (InvocationTargetException.
                                           (IllegalArgumentException.
