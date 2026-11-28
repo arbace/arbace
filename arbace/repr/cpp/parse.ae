@@ -2574,7 +2574,22 @@
     (cond
       (#{:id :num :str :chr :udls :udlc} k) true
       (identical? k :kw) (not (contains? #{"else" "case" "default" "return" "throw"} s))
-      (identical? k :punct) (contains? #{"(" "*" "&" "+" "-" "!" "~" "++" "--" "::" "[" "&&"} s)
+      ;; (cpp-read-tail: `[` starts a cast-expression only as a lambda-expression's introducer, its `]` followed by what a lambda
+      ;; declarator or body starts with ([expr.prim.lambda.general]/1): `(C ())[2]` is a subscript of a parenthesized expression,
+      ;; parse/pr26997.C)
+      (and (identical? k :punct) (= s "["))
+      (loop [j 1 d 1]
+        (let [^T u (nxt p j)]
+          (cond (identical? :eof (.-k u)) false
+                (> j 400) true
+                (t= u "[") (recur (inc j) (inc d))
+                (t= u "]") (if (= d 1)
+                             (let [^T w (nxt p (inc j))]
+                               (boolean (or (contains? #{"(" "{" "<" "->" "[" "mutable" "constexpr" "consteval" "noexcept" "requires" "static"} (.-s w))
+                                            (identical? :id (.-k w)))))
+                             (recur (inc j) (dec d)))
+                :else (recur (inc j) d))))
+      (identical? k :punct) (contains? #{"(" "*" "&" "+" "-" "!" "~" "++" "--" "::" "&&"} s)
       :else false)))
 
 (declare type-attrs! attr-nodes)
@@ -2704,7 +2719,13 @@
                         (pedantic-diag! p b "ISO C++ forbids compound-literals"))
                     l (parse-braced-init p)]
                 (node p "CompoundLiteralExpr" b (ne l) (assoc (type-node-fields ty) :inner [l])))
-              (let [x (parse-cast-expr p)] (cast-node p "CStyleCastExpr" b ty x)))))
+              (let [x (parse-cast-expr p)]
+                ;; (cpp-read-tail: [dcl.ambig.res]/2 takes `(C ())` before a cast-expression for a cast to the function type
+                ;; C(), which [expr.cast]/4's conversions cannot make: GCC's "invalid cast to function type 'C()'", at the `(`;
+                ;; parse/pr26997.C's `(C ())(3)`, `(C())*var`)
+                (when (and (= :f (:t ty)) (not (skim? p)) (main-tok? p b))
+                  (soft-diag! p b "invalid cast to function type"))
+                (cast-node p "CStyleCastExpr" b ty x)))))
       (and (identical? :punct (.-k t)) (contains? unary-ops s))
       (do ;; (round 54, sixth pass: [class.dtor]/? (C++23 /14), a destructor's address is not taken: `&X::~X` is GCC's "taking
           ;; address of destructor", at the operator)
