@@ -5751,6 +5751,18 @@ Proven at the compiled level on train 11's executables (a check worktree at `3b4
 compiled namespaces serve; `bin/java-check --levels read,compiled`, one shard of 6, 30 min, 23.6 GB under the big lock): t04723,
 t04873 and t06072 pass; t04668, t04701 and t06329 fail as recorded (t04668's cause above, built after the run).
 
+Proven at the print level by a whole print run (train 11's executables, train 10's tool with the checkout's converter and
+printer, `REPR_JAVA_STALE_OK=1`; 3,325 tests, 2 jobs, 3 h 19 min, 6.6 GB) against train 10's whole run: t04943 and t05980 pass,
+no other row's status changed (3,322 pass; the control c00001, t05503, t06125 and t08314 as recorded), 52 passing rows' class
+files' notes moved among the named kinds (a local's initializer written or not: 18 added, 17 gone, 17 changed), which
+DECISION 610-1 asked the run to measure. The conversion: `bin/jrt-convert verify` (the whole closure on the stale tool, 24 min,
+11.4 GB) differs from jdk/ in the five forms the overlays change (ManagementFactory, ManagementFactoryHelper, HostManagement,
+SerialLambdas, RuntimeUtil, its sources.txt line `share:java.rmi`) and nowhere else: the converter's try-with-resources change
+moves no form of the closure. The javac step alone (sources, generate, javac: 7,683 classes, 0 errors), `bin/jrt test --package
+jrt` (ok), `bin/jrt-convert derive --check` (110 overlays), `bin/javac-vendor names` (7,192 and 10,841 classes, 0 Go names
+twice), `bin/jrt-convert predict` (vet's one refusal SHA3's, as on next; j2g's analysis; the rows analyzed), `bin/j2g-unit`'s
+four new tests (the 7 other failures as on next).
+
 Analyzed, not built: t04701 (ChainedExceptions, compiled, `:stack`) and t06329 (NullCheckLineNumberTest, compiled, `:stack`), the
 lines of the compiled frames. In t04701's Go the catch's dispatch (`if tmp1 != nil { ... panic(HighLevelException) }`) after
 the try's literal carries no line of its own: the printer lays it on the line the method's form line gives (`at-line`'s
