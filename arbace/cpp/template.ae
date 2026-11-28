@@ -6259,6 +6259,16 @@
     (boolean (and (re-find #"(?<![A-Za-z0-9_$])explicit(?![A-Za-z0-9_$])" head)
                   (not (re-find #"explicit\s*\(\s*false\s*\)" head))))))
 
+(defn- explicit-expr-text
+  "cpp-sema-misc: a deduction guide's conditional explicit-specifier's expression, `explicit(b)`, as written (nil for none,
+  `explicit`, explicit(true) or explicit(false))."
+  [n cname]
+  (let [t (or (node-text n) "")
+        m (re-matcher (re-pattern (str "(?<![A-Za-z0-9_$])" (java.util.regex.Pattern/quote cname) "\\s*\\(")) t)
+        head (if (.find m) (subs t 0 (.start m)) t)]
+    (when-let [[_ e] (re-find #"(?<![A-Za-z0-9_$])explicit\s*\(([^()]*)\)" head)]
+      (when-not (#{"true" "false"} (str/trim e)) (str/trim e)))))
+
 (defn- user-guide!
   "A deduction guide declared (a CXXDeductionGuideDecl, `n` its FunctionTemplateDecl or itself): recorded on its class
   template, nil when none is found by its name."
@@ -6266,7 +6276,8 @@
   (when-let [cn (guide-class-name gd)]
     (when-let [tid (some #(when (and (= :tmpl (:e %)) (#{:class :alias} (:tk %))) (:id %)) (sema/lookup scope cn))]
       (upd-tmpl! tid update :guides (fnil conj [])
-                 {:node gd :params params :scope scope :explicit (explicit-guide? gd cn) :constraint (:requiresClause n)})
+                 (cond-> {:node gd :params params :scope scope :explicit (explicit-guide? gd cn) :constraint (:requiresClause n)}
+                   (sema/checking?) (assoc :explicit-expr (explicit-expr-text gd cn))))
       :template)))
 
 (def ^:dynamic *ctad-unsure* nil) ; an atom: a guide the slice could not build, deduce or substitute
@@ -6349,7 +6360,9 @@
                              cps (vec (:params t))
                              names-all? (fn [c] (let [qt (str (get-in c [:type :qualType]))
                                                       ws (set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str/replace qt #"^[^(]*\(" "")))]
-                                                  (every? (fn [cp] (or (:default cp) (:pack cp) (nil? (:name cp)) (contains? ws (:name cp)))) cps)))
+                                                  ;; (cpp-sema-misc: an unnamed parameter without a default no parameter type can
+                                                  ;; name, so none deduces it: cpp2a/explicit18.C's `template<bool> struct X`)
+                                                  (every? (fn [cp] (or (:default cp) (:pack cp) (and (nil? (:name cp)) (not (sema/checking?))) (and (:name cp) (contains? ws (:name cp))))) cps)))
                              ctor (for [[c ft] cs]
                                     (let [qt (get-in c [:type :qualType])]
                                       {:kind (if ft :ctor-tmpl :ctor) :scope (:scope t) :pattern-of pat
@@ -6370,7 +6383,7 @@
                    (let [qt (get-in (:node u) [:type :qualType])]
                      {:kind :user :scope (:scope u) :params (vec (:params u)) :defaults (param-defaults (:node u))
                       :mk (fn [s] (sema/resolve-type s qt)) :explicit (:explicit u) :constraint (:constraint u)
-                      :user-node (:node u)}))
+                      :user-node (:node u) :explicit-expr (:explicit-expr u)}))
             gs (if old
                  (into old (map reg! (drop (count (filter #(= :user (:kind %)) old)) user)))
                  (mapv reg! (concat implicit user)))]
@@ -6445,7 +6458,16 @@
   (let [u (atom false) sr (atom false)
         cnt (fn [] (swap! drops update (if @u :unsure-drops :sure-drops) (fnil inc 0)) nil)]
     (if (nil? (:sig g))
-      (do (reset! u true) (cnt))
+      ;; (cpp-sema-misc, the checker: the copy deduction candidate the slice could not build, C(C<T...>), [over.match.class.deduct]/1.3:
+      ;; viable only for one argument of a specialization of C or a class derived from one; another complete class, or a
+      ;; scalar, a sure drop)
+      (do (reset! u (not (and (sema/checking?) (= :copy (:kind g)) (= 1 (count args)) (not il)
+                              (let [at (some-> (first args) :ty abi/non-ref abi/unq)]
+                                (and (map? at) (not (dependent? at))
+                                     (or (abi/scalar? at)
+                                         (and (abi/class? at) (:complete (abi/cls (:id at)))
+                                              (not-any? #(= (:ctid g) (:tmpl (abi/cls %))) (class-and-bases (:id at))))))))))
+          (cnt))
       (let [dg (if il (assoc g :sig (assoc (:sig g) :ps (vec (concat (repeat (count (:items (first args))) il) (rest (:ps (:sig g))))))) g)
             dargs (if il (vec (concat (:items (first args)) (rest args))) args)
             at sema/*at* at-saved (some-> at deref)
@@ -6470,12 +6492,18 @@
                               ;; guide returns for the alias or the derived class; false a sure drop)
                               cls (if-let [res (:result g)] (res cls) cls)
                               _ (when (= :unsure cls) (reset! u true))
-                              fid (when (map? cls) (next-id))]
-                          (when fid
+                              fid (when (map? cls) (next-id))
+                          ;; (cpp-sema-misc, the checker: a conditional explicit-specifier, explicit(b), evaluated with the deduced
+                          ;; arguments, [dcl.fct.spec]/3: true explicit, false not, else unsure)
+                          xp (if-let [e (and (sema/checking?) (:explicit-expr g))]
+                               (let [v (try (eval-text cs e) (catch arbace.lang.ExceptionInfo _ :none))]
+                                 (cond (number? v) (not (zero? (long v))) (boolean? v) v :else (do (reset! u true) ::unknown)))
+                               (:explicit g))]
+                          (when (and fid (not= ::unknown xp))
                             (swap! sema/*fns* assoc fid {:id fid :name (:name g) :kind :guide :ty {:k :fn :ps (vec (:ps ft)) :ret cls :va (:va ft)}
                                                          :defaults (:defaults g) :tinst {:tid (:id g) :args a} :guide (:kind g)
-                                                         :inherited (:inherited g) :explicit (:explicit g) :deleted-sure false}))
-                          fid))))
+                                                         :inherited (:inherited g) :explicit xp :deleted-sure false}))
+                          (when (not= ::unknown xp) fid)))))
                   (catch arbace.lang.ExceptionInfo e
                     (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide" (:name g) (:kind g) "drops out:" (.getMessage e))))
                     (when-not (or (:cx/constraint-false (ex-data e)) (:cx/sure-drop (ex-data e))) (reset! u true))
@@ -6727,6 +6755,7 @@
         inits (cond list? (:items init) (vector? init) init :else [init])
         ;; (copy-initialization not from a list: the converting guides alone, [over.match.copy]/1, [over.match.ctor]/1)
         allow-explicit (not= :copy kind)
+        explicit-out (atom false)
         gs (if alias? (alias-guides t rhs (class-guides ctid)) (vec (remove :cx-undeducible (class-guides tid))))
         ;; (CP323 (a): C++23's guides from inherited constructors, a class template's own deduction alone)
         gs (if (and (not alias?) (>= (long sema/*cxx-year*) 23) (:pattern ct)) (into gs (inherited-guides ctid)) gs)
@@ -6742,14 +6771,18 @@
                 (let [drops (atom {:sure-drops 0 :unsure-drops 0})
                       fids (vec (concat
                                  (for [g gs
-                                       :when (or allow-explicit (not (:explicit g)))
+                                       :when (or allow-explicit (not (:explicit g)) (and (sema/checking?) (:explicit-expr g)))
                                        :when (or allow-explicit (nil? (:sig g))
                                                  (let [m (guide-min-args g) ps (:ps (:sig g))]
                                                    (not (or (> m 1) (and (empty? ps) (not (:va (:sig g))))))))
                                        :let [il (when only-list (init-list-guide-elem g))]
                                        :when (or (not only-list) il)
                                        :let [fid (guide-candidate! g args il drops)]
-                                       :when fid]
+                                       :when fid
+                                       ;; (cpp-sema-misc: a guide explicit by its deduced explicit(b), no candidate of a
+                                       ;; copy-initialization, [over.match.copy]/1.1)
+                                       :when (or allow-explicit (not (:explicit-expr g)) (not (:explicit (sema/fnd fid)))
+                                                 (do (reset! explicit-out true) false))]
                                    fid)
                                  ;; [over.match.class.deduct]/1.4: the aggregate deduction candidate
                                  (when (and (>= (long sema/*cxx-year*) 20) (not has-user) (not only-list) (seq inits)
@@ -6798,6 +6831,8 @@
         (cond
           (= ::unsure r) (unsure-fail "a guide not deduced by the slice")
           (and inherits alias? (>= (long sema/*cxx-year*) 23) (keyword? r)) (unsure-fail "inherited constructors' guides")
+          (and (= ::none r) @explicit-out (sema/checking?))
+          (fail :ctad "class template argument deduction for '" cname "' failed: an explicit deduction guide is no candidate of a copy-initialization")
           (= ::none r) (fail :ctad "no viable constructor or deduction guide for deduction of template arguments of '" cname "'")
           (= ::ambiguous r) (fail :ctad "ambiguous deduction for template arguments of '" cname "'")
           :else
