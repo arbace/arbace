@@ -8629,6 +8629,14 @@
             ;; ({__first, __last}) had taken _Utf_view's copy and move constructors for viable beside its explicit
             ;; _Utf_view(_View), and refused initializing a _Utf_view from the two iterators)
             (and (abi/class? pt) (seq (ctor-candidates (:id pt)))) (when (list-ctor-viable? (:id pt) (:items e)) {:rank 3})
+            ;; (cpp-sema-misc, the checker: [over.ics.list]/6, an array of N elements (or of unknown bound) from no more items, its
+            ;; worst element conversion; a const array's reference binding the list's temporary: cpp0x/initlist-array11.C's
+            ;; f({1, 2}) of f(const int (&)[2]), f({1, "foo"}) none)
+            (and (checking?) (abi/arr? pt) (not (some :desigs (:items e)))
+                 (or (not= :ref (:k p)) (and (:c (arr-cv pt)) (not (:v (arr-cv pt)))))
+                 (or (nil? (:n pt)) (and (number? (:n pt)) (<= (count (:items e)) (long (:n pt))))))
+            (let [rs (map #(ics % (:of pt)) (:items e))]
+              (when (every? some? rs) {:rank (reduce max 0 (map #(long (:rank %)) rs))}))
             ;; (a non-const lvalue reference binds no list's temporary, [over.ics.list]/9 with [dcl.init.ref]/5)
             (and (= :ref (:k p)) (not (:c pt)) (not (and (= 1 (count (:items e))) (lv? (first (:items e)))))) nil
             (and (abi/scalar? pt) (<= (count (:items e)) 1)) {:rank (if (seq (:items e)) (or (std-rank (rv (first (:items e))) (:ty (rv (first (:items e)))) pt) 9) 0)}
@@ -10532,7 +10540,10 @@
                      (let [at (:ty (first (:items src))) pt (:to t)]
                        (or (= (arr-unq at) (arr-unq pt))
                            (and (class-id at) (class-id pt) (abi/derived-from? (class-id at) (class-id pt))))))))
-      (do (when-not (or (:c (:to t)) (= :rref (:k t))) (fail :init "a non-const reference to a list's temporary"))
+      ;; (cpp-sema-misc, the checker: a const array's qualifier its elements', [basic.type.qualifier]/3: `const int (&r)[2] = {1, 2};`
+      ;; binds; cpp0x/initlist-array11.C)
+      (do (when-not (or (:c (:to t)) (= :rref (:k t)) (and (checking?) (:c (arr-cv (:to t))) (not (:v (arr-cv (:to t))))))
+            (fail :init "a non-const reference to a list's temporary"))
           {:i :bind-temp :init (init-for (abi/unq (:to t)) src ctx :list) :ty (abi/unq (:to t))})
       (abi/ref? t)
       (let [e (if (= :init-list (:op src)) (if (= 1 (count (:items src))) (first (:items src)) (fail :init "a list for a reference")) src)
