@@ -2597,9 +2597,21 @@
                                   ;; whose C the target type void(*)(void*) does not name)
                                   ex (when (:targs-text e) (explicit-args t (:targs-text e) (:targs-scope e)))
                                   b (atom (into {} (map-indexed vector ex)))]
+                              ;; (cpp-sema-misc, the checker: [temp.deduct.funcaddr]/2, a placeholder in the return type a non-deduced
+                              ;; context, the return type determined by the specialization's instantiation)
                               (when (and (= (count (:ps sig)) (count (:ps ft)))
-                                         (every? true? (map (fn [P A] (deduce-by-type-match b tid P A #{} :none)) (cons (:ret sig) (:ps sig)) (cons (:ret ft) (:ps ft)))))
-                                (when-let [a (finish-deduction t @b)] (instantiate-fn tid a))))
+                                         (let [aret? (and (sema/checking?) (= :auto (:k (abi/unq (:ret sig)))))]
+                                           (every? true? (map (fn [P A] (deduce-by-type-match b tid P A #{} :none))
+                                                              (if aret? (:ps sig) (cons (:ret sig) (:ps sig))) (if aret? (:ps ft) (cons (:ret ft) (:ps ft)))))))
+                                (when-let [a (finish-deduction t @b)]
+                                  (let [fid (instantiate-fn tid a)]
+                                    ;; (cpp-sema-misc, the checker: [over.over]/2 with [dcl.spec.auto.general]/11, a specialization of
+                                    ;; a deduced return type deduced, its function type then compared with the target's by the caller:
+                                    ;; cpp1y/auto-fn20.C's `&f` of `auto f(T) { return 42; }` for int (*)(int))
+                                    (when (and (sema/checking?) fid (= :auto (:k (abi/unq (:ret sig)))) (= :auto (:k (some-> (sema/fnd fid) :ty :ret))))
+                                      (let [at sema/*at* saved (some-> at deref)]
+                                        (try (#'sema/deduced! fid) (catch arbace.lang.ExceptionInfo _ nil) (finally (when at (reset! at saved))))))
+                                    fid))))
                             (catch arbace.lang.ExceptionInfo _ nil))]
              :when fid]
          fid)))

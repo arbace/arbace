@@ -8152,6 +8152,22 @@
                                {:codegen/refused :narrowing :cx/node n})
                       n)))))
 
+(declare has-auto?)
+(defn- cx-fnaddr-sure-miss!
+  "cpp-sema-misc (the checker): [over.over]/1-2, an overload set converted to a pointer to the function type `ft` of which no
+  function is the target's type, surely: each non-template member a function of known type, no non-static member, and each
+  template's specialization deduced for the target with a known (deduced) type, every one another: GCC's \"no matches
+  converting function 'g' to type 'int (*)(int)'\" (cpp1y/auto-fn20.C's `p = &g;`)."
+  [e ft]
+  (when (and (checking?) (seq (:tmpls e)) (:fnaddr-specs @hooks) (not (:obj e)) (nil? (:targs-text e))
+             (every? #(let [g (fnd %)] (and g (not (and (:cls g) (not (:static g)))) (not (dt-dependent? (:ty g))))) (:fns e)))
+    (let [at *at* saved (some-> at deref)
+          sp (try ((:fnaddr-specs @hooks) e ft) (catch arbace.lang.ExceptionInfo _ nil) (finally (when at (reset! at saved))))
+          tids (set (keep #(:tid (:tinst (fnd %))) sp))]
+      (when (and (= tids (set (:tmpls e)))
+                 (every? #(let [r (:ret (:ty (fnd %)))] (and (map? r) (not (has-auto? r)) (not (dt-dependent? r)))) sp))
+        (fail :overload "no matches converting function '" (or (some-> (first sp) fnd :name) "") "' to the pointer's function type")))))
+
 (defn convert-scalar
   "The standard conversion of the prvalue `e` to the scalar type `t` (implicit or, with `explicit?`, a cast's)."
   [e t explicit?]
@@ -8179,11 +8195,16 @@
                      (not-any? (fn [a] (every? #(or (= a %) (tb a % n)) sp)) sp))
             (fail :overload "ambiguous call (converting the overloaded function to a pointer to function: " (count sp) " templates' specializations, none more specialized)"))))))
   (let [e (if (and (= :fnset (:op e)) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
-            (if-let [f (fn-matching e (:to (abi/unq t)))] {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} (fail :conversion "no function of the set matches"))
+            (if-let [f (fn-matching e (:to (abi/unq t)))]
+              {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+              (do (cx-fnaddr-sure-miss! e (:to (abi/unq t)))
+                  (fail :conversion "no function of the set matches")))
             e)
         ;; (queue 380: &f of an overload set converted to a pointer to function: the set's function of the target's type)
         e (if-let [f (when (and (= :fnaddr (:op e)) (:set e) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
-                       (fn-matching (:set e) (:to (abi/unq t))))]
+                       (or (fn-matching (:set e) (:to (abi/unq t)))
+                           ;; (cpp-sema-misc: none of it, surely, cx-fnaddr-sure-miss!)
+                           (do (when (= :fnset (:op (:set e))) (cx-fnaddr-sure-miss! (:set e) (:to (abi/unq t)))) nil)))]
             {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
             e)
         e (if (= :mptr-fnset (:op e))
@@ -14544,6 +14565,9 @@
                                              (and (empty? (:tmpls e)) (< 1 (count (distinct (:fns e))))) (assoc :set e)
                                              ;; (cpp-sema-tmpl, the checker: a template-id's set kept, the deduction's, template.ae's deduce-call)
                                              (and (checking?) (nil? f) (seq (:tmpls e)) (:targs-text e)) (assoc :tset e)
+                                             ;; (cpp-sema-misc, the checker: the address of templates alone, `&g`, its set kept for the
+                                             ;; target type's deduction, [over.over]/2: convert-scalar's)
+                                             (and (checking?) (nil? f) (seq (:tmpls e)) (nil? (:targs-text e)) (not (:obj e))) (assoc :set e)
                                              (and (checking?) (empty? (:tmpls e)) (= 1 (count (distinct (:fns e))))) (assoc :one true)))
                       ;; (queue 602, the checker: [expr.unary.op]/3, the operand an lvalue: an xvalue none, GCC's "taking address
                       ;; of rvalue", cpp0x/rv-lvalue-req.C's &declval<int>())
