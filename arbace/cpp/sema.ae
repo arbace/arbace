@@ -13433,8 +13433,18 @@
                                                ;; [expr.prim.lambda.closure]/3: consteval-prop1.C's `[] (int u = undef ()) {...}()`)
                                                (when (and (checking?) (some #(seq (kids %)) pn))
                                                  {:defaults (mapv (fn [p] (first (remove #(str/ends-with? (str (:kind %)) "Attr") (kids p)))) pn)})))
-        _ (enter! cs "operator()" {:e :fn :id fid :pos -1})
-        _ (abi/update-cls! id update :methods (fnil conj []) fid)
+        ;; (cpp-sema-misc, the checker: [expr.prim.lambda.closure]/3 with [over.match.viable]/3, a non-generic lambda's trailing
+        ;; requires-clause in a template's instance, surely not satisfied: the call operator is no viable function, and no
+        ;; conversion function is declared ([expr.prim.lambda.closure]/8, "whose constraints (if any) are satisfied"), a call of
+        ;; the closure GCC's "no match for call": cpp2a/concepts-lambda11.C's `[] () requires (N != 0) { }()` of foo<0>)
+        unsat (when (and (checking?) (:_trc n) (not (header-node? n)))
+                (let [dd (atom false)
+                      sat (try (binding [*constraint-doubt* dd] (constraint-satisfied? (:scope ctx) (:_trc n)))
+                               (catch arbace.lang.ExceptionInfo _ (reset! dd true) true))]
+                  (and (not sat) (not @dd))))
+        _ (when-not unsat (enter! cs "operator()" {:e :fn :id fid :pos -1}))
+        _ (when-not unsat (abi/update-cls! id update :methods (fnil conj []) fid))
+        _ (when unsat (abi/update-cls! id assoc :cx-unsat-callop true))
         _ (swap! *order* conj [:fn fid])
         ;; the captures written
         items (if (str/blank? intro) [] (split-top intro))
@@ -13486,7 +13496,7 @@
         inits (sort-by first @(:inits lam))
         ;; (queue 518, the checker: a closure that captures has no conversion function, [expr.prim.lambda.closure]/9)
         _ (when (and (checking?) (seq inits)) (abi/update-cls! id assoc :cx-capturing true))]
-    (when (empty? inits)
+    (when (and (empty? inits) (not unsat))
       ;; the conversion to a pointer to function and the static __invoke it returns
       ;; (cpp-sema-ovl, the checker: the function type of a noexcept call operator's conversion noexcept too,
       ;; [expr.prim.lambda.closure]/9 with [except.spec]/1: cpp1z/noexcept-type6.C)
@@ -14920,6 +14930,11 @@
                          ;; call viable, cpp0x/lambda/lambda-const-neg.C's `call([] () mutable -> void {})`)
                          (not-any? #(= :conv (:kind (fnd %))) (:methods c)))
                 (fail :call-object "no match for call to an object of class '" (or (:name c) "lambda") "' (a mutable call operator, a const object)")))
+            ;; (cpp-sema-misc, the checker: a closure whose call operator's constraints are surely not satisfied, lambda-expr's
+            ;; :cx-unsat-callop: no viable function, GCC's "no match for call"; cpp2a/concepts-lambda11.C)
+            (when-let [c (and (checking?) (some-> (class-id (:ty callee)) abi/cls))]
+              (when (and (:lambda c) (:cx-unsat-callop c))
+                (fail :call-object "no match for call to an object of class 'lambda' (its call operator's constraints not satisfied)")))
             (fail :call "no operator()" (when (System/getenv "CPP_HDR_TRACE") (str " of " (pr-str (:op callee)) " " (pr-str (:ty callee)) " " (some-> (class-id (:ty callee)) abi/cls :name)))))
         (analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil))
                                                                                                                                                                                                                     :cx-qparts (try (when-not (first (ref-qualifier cn)) (vec (second (ref-qualifier cn)))) (catch Exception _ nil)))) callee) args))))))
