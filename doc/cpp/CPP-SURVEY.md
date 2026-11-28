@@ -12969,12 +12969,22 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
   template template argument or a value a sure failure ([temp.deduct.type]/9; cpp0x/variadic177.C); an overload set's address
   for a target function type, a placeholder return type a non-deduced context ([temp.deduct.funcaddr]/2) and the specialization's
   deduced type compared, `&g` of templates alone keeping its set, none surely the target's GCC's "no matches converting function"
-  ([over.over]/1-2; cpp1y/auto-fn20.C); a reinterpret_cast of an overload set of a template or of several functions (overload/template2.C).
+  ([over.over]/1-2; cpp1y/auto-fn20.C); a reinterpret_cast of an overload set of a template or of several functions (overload/template2.C);
+  an rvalue reference to class T from a class whose conversion functions to T all yield lvalue references, T converting from it by
+  no constructor of its own, no conversion sequence ([dcl.init.ref]/5.4.1: cpp0x/overload3.C's f(w) of f(X&&)); a call's braced
+  argument keeping the designators the parser could not place, for [over.ics.list]/2 (cpp2a/desig27.C, desig11.C); before C++17
+  the copy of a copy-initialization's converted prvalue judged beside constructor templates of one by-value template parameter,
+  which [class.copy.ctor]/5 never makes X(X) (template/copy1.C's `A a = 0;` of A(A&)).
 - Declarations: a namespace's unqualified function template of the name, template-head and signature of one a
   using-declaration there introduced from another namespace, and the using-declaration of one after such a template
   ([namespace.udecl]/11 with [temp.over.link]/4-6; template/using25.C); a non-generic lambda's trailing requires-clause in an
   instance surely not satisfied: no call operator viable and no conversion function declared ([expr.prim.lambda.closure]/3, /8;
-  cpp2a/concepts-lambda11.C, concepts-lambda19.C); a copy assignment defaulted on its first declaration whose `const X&` is not the
+  cpp2a/concepts-lambda11.C, concepts-lambda19.C); a qualified friend function `N::f` of a namespace that declares no function
+  it matches, a non-template of other parameter count or builtin types, a template whose `T*` parameter a builtin type no pointer
+  takes ([dcl.meaning.general]/1, [temp.friend]/1; lookup/friend25.C, diag.ae's friend-qualified); a friend function's
+  declaration in a class template's specialization, its type's substitution error reported at the friend ([temp.inst]/3;
+  template/friend43.C); a name a pack-expanded using-declaration of an empty pack would declare, named in the specialization's
+  member ([temp.variadic]/7; cpp1z/using5.C); a copy assignment defaulted on its first declaration whose `const X&` is not the
   implicit one's X& before C++20, and an out-of-line defaulted `X(const X&)` over a member copied only from non-const, GCC's
   "binding reference ... discards qualifiers" ([dcl.fct.def.default]/2, [class.copy.ctor]/7, /14; cpp0x/defaulted53.C, defaulted60.C).
 - Initialization: a reference bound directly to a more cv-qualified glvalue ([dcl.init.ref]/4-5, GCC's "binding reference of

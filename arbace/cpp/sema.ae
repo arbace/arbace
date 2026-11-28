@@ -10542,10 +10542,17 @@
           ;; or a qualified name, `foo.g` of a static member function, converted to a pointer to function names the function
           ;; the target selects, its access checked where it is named: GCC's "'static void Foo::g()' is private within this
           ;; context"; inherit/access6.C)
-          (when (and (map? src) (= :fnset (:op src)) (or (:member-access src) (:qualified src)) (abi/ptr? tu) (abi/fn? (:to tu)))
+          (when (and (map? src) (= :fnset (:op src)) (or (:member-access src) (:qualified src) (:cx-qualified src)) (abi/ptr? tu) (abi/fn? (:to tu)))
             (when-let [f (some-> (fn-matching src (:to tu)) fnd)]
               (when (and (:cls f) (:static f) (#{:private :protected} (:access f)))
-                (cx-access! ctx (:cls f) (:name f) (:access f) (:cx-nc src) nil))))
+                ;; (cpp-sema-misc: outside a function, a member's declaration -- a default argument -- the context of its class,
+                ;; the scopes' innermost class, [class.access]/6-7)
+                (let [ctx (if (and (:cx-qualified src) (nil? (:fn-id ctx)) (nil? (:cx-member-of ctx)) (nil? (:lambda ctx)))
+                            (if-let [c (loop [s (:scope ctx)] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
+                              (assoc ctx :cx-member-of c)
+                              ctx)
+                            ctx)]
+                  (cx-access! ctx (:cls f) (:name f) (:access f) (:cx-nc src) nil)))))
           ;; (cpp-sema-types, the checker: [conv.ptr]/3 with [class.access.base]/4, a pointer to a derived class converts to a
           ;; pointer to its base only where the base is accessible -- an invented public member of it accessible as a member of
           ;; the derived class --, not in a member of the base itself: GCC's "'A' is an inaccessible base of 'B'",
@@ -11142,6 +11149,9 @@
                     (cond-> {:op :fnset :fns (mapv :id (filter #(= :fn (:e %)) es)) :tmpls (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) es))
                              :name (get-in n [:referencedDecl :name]) :ty {:k :overload} :cat :lv :implicit-this true}
                       (cx-naming-class ctx n) (assoc :cx-qcls (cx-naming-class ctx n))
+                      ;; (cpp-sema-misc, the checker: a qualified name's naming class, for cx-conversion-access!'s overload set
+                      ;; converted to a pointer to function outside a member function: overload/defarg3.C's `= C::f`)
+                      (and (checking?) (cx-naming-class ctx n) (seq (:qualifier n))) (assoc :cx-qualified true :cx-nc (cx-naming-class ctx n))
                       ;; (the rest of CP313 (a): a member function named in a member function, judged at the call)
                       (and (checking?) (some-> (:fn-id ctx) fnd :cls) (not (:lambda ctx)))
                       (assoc :member-access true :cx-nc (or (cx-naming-class ctx n) (some-> (:fn-id ctx) fnd :cls)) :cx-obj (some-> (:fn-id ctx) fnd :cls)
