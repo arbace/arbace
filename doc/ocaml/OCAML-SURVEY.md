@@ -5411,3 +5411,38 @@ and in how it is measured.
   for the call it crosses in (oicapi's boundary memory, freed at the outermost call's end), so a fix is a persistent mapping of such a
   bigarray synced before and after every call (oicapi, CApi's wire form and caml/bigarray.h's macro), not built here.
   lib-unix/common/cloexec needs Unix.execv at the light level, which OC208 (b) leaves to the compiled level.
+
+## As built: oc-design (2026-11-28, branch `oc-design-1128`, from mac/next `18d589273`): by-design rows of the light level
+
+The user's decisions of 2026-11-28 on OCaml's AOT cell (the light level, 584 / 11 by design / 15 deferred at mac/next `18d589273`):
+fix nine by-design rows (the two opam expect tests, opam/re/expect and opam/sexplib0/sexplib0_test; tool-ocamldoc's t01-t05;
+lib-threads' delayintr and signal), move the two Unix datagram rows to n/a, and accept the run hook's sleep counted from the program's
+readiness as an allowance of the light level. On stage 0 (no gate executable); the compiled level, its records and the oc-compiled
+worktree untouched; train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt) kept.
+
+- **The OS's signals at the light level** (lib-threads/delayintr and signal; `:unix-java`'s OT24 (a) half at this level). The light
+  level's runtime is Java forms interpreted by stage 0, and a Java program receives no signal of the OS; the compiled level has them
+  through its main's host (HostSys, OC216 (a)). Now the light level's runner gives the runtime a host of its own for the signals alone:
+  test/ocaml/o2j/host.ae, Go forms on goi in the runner's own process (os/signal's Notify, Ignore and Reset for Sys.signal's action,
+  a channel the watching thread's Sigwait reads, syscall.Kill for Unix.kill of another process), set by test/ocaml/o2j/run.ae as
+  HostSys's light host (`HostSys/setLight`: a Function of `[op a b]`); jdk/ocaml's HostSys asks the main's host first where one serves
+  (the compiled level), else the light one (`sigAvail`, `sigaction`, `sigwait`, `kill`), and ExtSignal and ExtUnix's kill go through it.
+  A program started in the background of a shell (the hook's `${program} &`) has SIGINT ignored; Notify takes it again, as the OCaml
+  runtime's sigaction does. Unix.sleep is otherlibs/unix's sleep.c (MPR#7903): the sleep without the runtime's lock, cut short when a
+  signal the thread's mask lets through is pending (ExtSignal/sleepUntil, woken by `post`), the handlers run, then the sleep goes on for
+  what is left (delayintr's "Received signal early" checks exactly that).
+- **The run hook's sleep from the program's readiness** (the user's decision of 2026-11-28: a light-level allowance). Both tests'
+  hooks are `${program} > ${output} & pid=$!; sleep 2; ./sigint $pid`: ocamlopt's program has its handler installed well within the
+  2 s, the light level's spends 10 to 20 s of stage 0's interpreter defining its units first. run.ae writes `O2J_READY_FILE` (bin/oi's
+  o2j_alone: `D/o2j.ready`) once the host is loaded and the units defined, before the program's main; bin/oi's hook_sleep puts a `sleep`
+  first on the hook's PATH that waits for that file (at most 600 s) and then sleeps as asked with the system's sleep. The program's own
+  timing is unchanged: the allowance moves the hook's start of the clock, as O2J_LOAD_ALLOWANCE moves the CPU cap's.
+- **Unix datagrams n/a** (the user's decision of 2026-11-28): lib-unix/unix-socket/recvfrom_linux and recvfrom_unix exchange datagrams
+  over AF_UNIX sockets; Java's API has no Unix-domain sockets and its datagram sockets carry nothing (OT23): `:na-unix-datagram` in
+  test/ocaml/divergences-suite-aot.edn (`:kind :na`), their rows unchanged (the class matches them by program).
+- **Measured and recorded** (`bin/oi check --aot --only-list`, stage 0, O2J_JOBS 2, ARBACE_CPU_LOG; the main host at load 50 to 60):
+  delayintr and signal pass by their own verdicts (delayintr's .reference, signal's check-program-output), 39.9 and 43.0 s of CPU (user +
+  system) recorded by `--record --only-list`, under OI_TIMEOUT (no cap row); their aot-known.edn entries gone. The regression check of
+  the changed runtime, the four passing rows that exercise signals, sleep and the threads' masks (lib-channels/close_during_flush,
+  lib-runtime-events/test_user_event_signal, lib-systhreads/eintr, lib-systhreads/threadsigmask): all pass, their rows unchanged. The
+  compiled level's two signal rows were not rerun (its runtime's path is the main's host, which `sigAvail` asks first).
