@@ -5220,6 +5220,65 @@
         o (or (get-in n [:loc :offset]) (get-in n [:loc :expansionLoc :offset]) (get-in n [:range :begin :offset]))]
     (when (and o (or (nil? f) (= f main))) (long o))))
 
+;; cpp-sema-body: [temp.res.general]/6 with [class.mfct]/1-2, [class.mem.general]/? and [basic.def]/5: a template member's
+;; definition outside its class, `template <class T> X<T>::...::m ...`, whose nested-name-specifier is non-dependent in what it
+;; names: X a class template the file never defines (an incomplete class, [temp.inst]/2: GCC's "invalid use of incomplete type",
+;; template/crash102.C's `A < T >::B::~B ()`), or X's member N named after it a typedef of a type that is no class
+;; (template/error37.C's `A<N>::T::foo` of `typedef int T;`), or a member class X's definition declares and nothing defines
+;; (parse/crash6.C's `struct O<T>::I::S`). At the declaration's name.
+
+(defn ool-template-qualifiers
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))
+        tmpls (group-by :name (filter #(= "ClassTemplateDecl" (:kind %)) tops))
+        aliases (group-by :name (filter #(= "TypeAliasTemplateDecl" (:kind %)) tops))
+        defined? (fn [nm] (or (some (fn [t] (some #(and (= "CXXRecordDecl" (:kind %)) (:completeDefinition %)) (:inner t))) (get tmpls nm))
+                              (some #(and (#{"ClassTemplatePartialSpecializationDecl" "ClassTemplateSpecializationDecl"} (:kind %)) (= nm (:name %))) tops)
+                              (re-find (re-pattern (str "\\b(?:struct|class|union)\\s+" (java.util.regex.Pattern/quote nm) "\\s*<[^;{}]*>\\s*(?:\\{|:(?!:))")) src)))
+        pattern (fn [nm] (some (fn [t] (some #(when (and (= "CXXRecordDecl" (:kind %)) (:completeDefinition %)) %) (:inner t))) (get tmpls nm)))
+        at! (fn [o msg] (let [[l c] (line-col starts (long o))] (.add out {:line l :col c :kind :error :rule :ool-qualifier :msg msg})))]
+    (doseq [n tops
+            :let [d (cond (#{"CXXMethodDecl" "CXXDestructorDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind n)) n
+                          (= "ClassTemplateDecl" (:kind n)) (first (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)))
+                          :else nil)
+                  b (when (= main (get-in n [:range :begin :file])) (get-in n [:range :begin :offset]))
+                  o (when d (mine-at {:loc (:loc d)} main))]
+            :when (and d b o (< (long b) (long o)) (<= (long o) (count src)))]
+      (let [t (subs src (int b) (int o))
+            m (re-find #"([A-Za-z_]\w*)\s*<([^<>;{}]*)>\s*::\s*((?:[A-Za-z_]\w*\s*::\s*)*)(~\s*)?$" t)]
+        (when (and m (or (re-find #"^\s*template\s*<" t) (and (integer? (:_qtmpl n)) (pos? (long (:_qtmpl n))))))
+          (let [[_ x args rest] m
+                parts (vec (remove str/blank? (map str/trim (str/split (str rest) #"::"))))]
+            ;; (an alias template whose type is a reference, a pointer or a scalar names no class, [temp.alias]/2: cpp0x/
+            ;; alias-decl-68.C's `bar<T>::bar` of `using bar = const T&;`)
+            (when (and (not (contains? tmpls x)) (= 1 (count (get aliases x))))
+              (let [a (first (filter #(= "TypeAliasDecl" (:kind %)) (:inner (first (get aliases x)))))
+                    at (str (get-in a [:type :qualType]))]
+                (when (or (re-find #"[&*]\s*$" at)
+                          (re-matches #"(?:(?:unsigned|signed|const|volatile|short|long)\s+)*(?:int|char|bool|float|double|void|long|short|unsigned)" at))
+                  (at! o (str "'" x "<" (str/trim args) ">' is not a class, struct, or union type")))))
+            (when (contains? tmpls x)
+              (if-not (defined? x)
+                (at! o (str "invalid use of incomplete type '" x "<" (str/trim args) ">'"))
+                (when-let [r (when (seq parts) (pattern x))]
+                  (let [nm (first parts)
+                        mem (some #(when (= nm (:name %)) %) (:inner r))]
+                    (cond
+                      (and (#{"TypedefDecl" "TypeAliasDecl"} (:kind mem))
+                           (re-matches #"(?:(?:unsigned|signed|const|volatile|short|long)\s+)*(?:int|char|bool|float|double|void|long|short|unsigned)\s*[*&]*\s*" (str (get-in mem [:type :qualType]))))
+                      (at! o (str "'" x "<" (str/trim args) ">::" nm "' is not a class, struct, or union type"))
+                      (and (= "CXXRecordDecl" (:kind mem)) (not (:completeDefinition mem))
+                           (not (some #(and (= "CXXRecordDecl" (:kind %)) (= nm (:name %)) (:completeDefinition %)) (:inner r)))
+                           (= 1 (count parts))
+                           (not (re-find (re-pattern (str "\\b(?:struct|class|union)\\s+" (java.util.regex.Pattern/quote x) "\\s*<[^;{}]*>\\s*::\\s*"
+                                                           (java.util.regex.Pattern/quote nm) "\\s*(?:\\{|:(?!:))")) src)))
+                      (at! o (str "invalid use of incomplete type '" x "<" (str/trim args) ">::" nm "'"))
+                      :else nil)))))))))
+    (vec (distinct out))))
+
+(swap! checks conj ool-template-qualifiers)
+
 ;; cpp-sema-body: [temp.res.general]/6 with [temp.dep.type]/1-2 and [class.member.lookup]: in a class template's definition a
 ;; name looked up in the current instantiation -- `A::x` by its injected-class-name, `this->x`, `o.x` of a parameter of type
 ;; A<T>& -- that no member of it declares, the class having no base (so no dependent base the lookup could reach later), names

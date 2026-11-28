@@ -684,6 +684,12 @@
              ;; template argument): GCC's "expected template-id"
              (when (and tkw (= mode :parse) (not (is? p "<")) (not (is? p "::")) (or (id? p) (is? p ";")) (not (tmpl-ent? e)) (main-tok? p i))
                (soft-diag! p i "expected template-id"))
+             ;; (cpp-sema-body: [temp.names]/5-6, and an operand of unary & -- an expression, so no class or alias template as a
+             ;; template template argument -- `&T::template i` without a template argument list: ill-formed at the template's
+             ;; definition, GCC's "'T::template i' ..." at the name; template/error26.C's `A<&T::template i>`)
+             (when (and tkw (= mode :parse) (not (is? p "<")) (not (is? p "::")) (seq parts) (not g) (t= (tok-at p (dec b)) "&")
+                        (or (is? p ">") (is? p ",") (is? p ")")) (not (skim? p)) (main-tok? p i))
+               (soft-diag! p i (str "expected template-id: '" (str/join "::" (map :s parts)) "::template " s "' has no template argument list")))
              (when (and tkw (= mode :parse) (not member) (seq parts) qe *full-headers*)
                (tkw-not-template! p e i (or (some #(dep-part? p %) parts) (some-> (lookup (scope p) (str (:s (first parts)))) :tparam))))
              (let [lt (when (is? p "<") (angle-close p (ix p)))
@@ -3860,7 +3866,11 @@
                                  ;; (the class being defined named by its injected-class-name, no dependent base, without the member:
                                  ;; [temp.dep.type]/1's current instantiation, looked up at the definition: template/crash7.C)
                                  (and (= 2 (count parts)) (:inj (:q qn)) (nil? (:ent qn)) (:s l) (:i l) (main-tok? p (long (:i l)))
-                                      (not (dep-bases? p)) (<= (count (stv p CLS)) 1))
+                                      (not (dep-bases? p))
+                                      ;; (cpp-sema-body: or in a function body, a complete-class context of every enclosing
+                                      ;; class, a nested or local class's member too: template/non-dependent34.C's B::g)
+                                      (or (<= (count (stv p CLS)) 1)
+                                          (loop [^Scope s (scope p)] (cond (nil? s) false (= :block (sc/kind-of s)) true :else (recur (sc/parent-of s))))))
                                  (soft-diag! p (long (:i l)) (str "'" (:s l) "' in '" (:s f) "' does not name a type"))
                                  :else nil)))
                            (recur (assoc ds :type {:t :tn :s (name-str p qn) :qn qn}) words)))

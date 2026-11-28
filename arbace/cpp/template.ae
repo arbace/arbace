@@ -6204,6 +6204,21 @@
                                                   (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s))))
                        (cx-names-params? (node-text (:pattern t)) (:params t)))]
       (cx-defcheck-noexcept! t))
+    ;; (and a class template's friend function templates, declared at the class's definition: cpp1y/noexcept1.C's `template
+    ;; <typename> friend int foo() noexcept(b<1>);` in C)
+    (doseq [[_ t] (sort-by key @*tmpls*)
+            :when (and (= :class (:tk t)) (map? (:pattern t)) (not (sema/header-node? (:pattern t)))
+                       (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
+                                                  (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s)))))
+            fr (kids (:pattern t)) :when (= "FriendDecl" (:kind fr))
+            ft (kids fr) :when (= "FunctionTemplateDecl" (:kind ft))
+            :let [f (first (filter #(= "FunctionDecl" (:kind %)) (kids ft)))]
+            :when f]
+      ;; (the class's own members among the names it would not find there: their names count as its parameters')
+      (cx-defcheck-noexcept! {:pattern f :scope (:scope t)
+                              :params (-> (vec (:params t)) (into (tparams ft))
+                                          (into (keep #(when (string? (:name %)) {:name (:name %)}) (kids (:pattern t))))
+                                          (conj {:name (:name t)}))}))
     (vec (for [t (cx-defcheck-candidates)
                :let [args (binding [sema/*cx-defcheck* true] (cx-defcheck-args t))
                      _ (when (System/getenv "CPP_DEFCHECK_TRACE") (binding [*out* *err*] (println "defcheck" (:name t) (pr-str args))))
