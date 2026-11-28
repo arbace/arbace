@@ -388,6 +388,23 @@ public class FileManager extends BaseFileManager {
         return new DirLoader(dirs(location), ClassLoader.getSystemClassLoader());
     }
 
+    /**
+     * java-small-1128 (FileManagerGetServiceLoaderTest, t06334): jdk26u's JavacFileManager.getServiceLoader for a location
+     * that is not module-oriented, the service loaded through the location's class loader (the tool world's ServiceLoader
+     * finds its providers in the closed world's registry); a module-oriented location's needs a module layer, which the Go
+     * build has not (JavaFileManager's default, UnsupportedOperationException). javac's Module.addUses is left out: nothing
+     * is encapsulated in the closed world.
+     */
+    @Override
+    public <S> java.util.ServiceLoader<S> getServiceLoader(Location location, Class<S> service) throws IOException {
+        java.util.Objects.requireNonNull(location);
+        java.util.Objects.requireNonNull(service);
+        if (location.isModuleOrientedLocation()) {
+            throw new UnsupportedOperationException("a module-oriented location's service loader (no module layers)");
+        }
+        return java.util.ServiceLoader.load(service, getClassLoader(location));
+    }
+
     @Override
     public Iterable<JavaFileObject> list(Location location, String packageName, Set<JavaFileObject.Kind> kinds, boolean recurse) {
         List<JavaFileObject> out = new ArrayList<>();
