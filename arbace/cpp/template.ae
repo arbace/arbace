@@ -2489,6 +2489,24 @@
                                               (deduce-by-type-match b tid P2 A2 tdf2 :none)
                                               (unsure!)))
                                     (:items e)))
+                          ;; (cpp-sema-misc, the checker: a braced list for P'[N] (cv, a reference to it) of a constant bound,
+                          ;; [temp.deduct.call]/1: P' deduced from each element in turn, a nested list for an array P' likewise;
+                          ;; more elements than N surely no conversion: cpp2a/class-deduction-aggr11.C's E e3{{1, 2, 3, 4}} of
+                          ;; the guide E(T (&&)[2][2]); a deduction that succeeds left unsure as before, the list's conversion
+                          ;; to the array reference the slice's overload resolution does not rank)
+                          (and (sema/checking?) (= :init-list (:op e)) (seq (:items e))
+                               (let [q (abi/unq (abi/non-ref (abi/unq P)))] (and (abi/arr? q) (number? (:n q)))))
+                          (letfn [(arr [q e]
+                                    (let [P1 (:of q) u1 (abi/unq P1)]
+                                      (cond (> (count (:items e)) (long (:n q))) (sure!)
+                                            :else (every? (fn [x]
+                                                            (cond (and (= :init-list (:op x)) (abi/arr? u1) (number? (:n u1)) (seq (:items x))) (arr u1 x)
+                                                                  (= :init-list (:op x)) (unsure!)
+                                                                  :else (if-let [[P2 A2 tdf2] (adjust-for-deduction P1 x tid)]
+                                                                          (deduce-by-type-match b tid P2 A2 tdf2 :none)
+                                                                          (unsure!))))
+                                                          (:items e)))))]
+                            (and (arr (abi/unq (abi/non-ref (abi/unq P))) e) (unsure!)))
                           ;; (queue 514, the checker: a name that is one function, no template and no non-static member,
                           ;; deduced from that function's type as from an lvalue of it, [temp.deduct.call]/6.2 with one member:
                           ;; template/unify7.C's Foo(f) and Baz(f) of `int &f ()`)
@@ -2505,6 +2523,14 @@
                                (or (= :init-list (:op e))
                                    (and (sema/checking?) (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (>= (count (distinct (map #(:ty (sema/fnd %)) (:fns e)))) 2))))
                           (do (swap! nondeduced conj (bare-tparam P)) true)
+                          ;; (cpp-sema-misc, the checker: [temp.deduct.call]/1, a braced list for a P that is no
+                          ;; std::initializer_list<P'> nor P'[N] makes P a non-deduced context: nothing deduced from it, a
+                          ;; parameter no other argument deduces undeduced -- the copy deduction candidate E(E<T>) of
+                          ;; cpp2a/class-deduction-aggr11.C's E e3{{1, 2, 3, 4}})
+                          (and (sema/checking?) (= :init-list (:op e)) (not (:desigs e))
+                               (let [q (abi/unq (abi/non-ref (abi/unq P)))]
+                                 (and (= :tspec (:k q)) (not= "initializer_list" (:name q)))))
+                          true
                           :else (unsure!)))))))
         ;; a trailing function parameter pack: its pattern deduced from each remaining argument, each pack the
         ;; elements so deduced ([temp.deduct.call]/1)
@@ -6390,6 +6416,46 @@
         (upd-tmpl! tid assoc :ctad-guides gs :ctad-n-user n-user)
         gs))))
 
+(defn- cx-aggr-elided
+  "cpp-sema-misc, [over.match.class.deduct]/1.5: the aggregate elements e_i the braced initializer's `items` initialize, brace
+  elision considered for an element of non-dependent aggregate class type or of array type whose bound is not
+  value-dependent, an item that is no braced list, no string literal for a character array and, for a class, no
+  expression of that class: [{:qt (a top-level element, resolved in the guide's scope) | :ty (an elided subelement's own,
+  non-dependent) :kind :plain|:rref|:clref}], or nil when an item is left over (no guide), or :unsure."
+  [elems items elem-ty]
+  (let [subs (fn [ty]
+               (cond (abi/arr? ty) (let [k (:n ty)] (when (and (number? k) (<= (long k) 256)) (repeat (long k) {:ty (:of ty)})))
+                     (abi/class? ty) (let [c (abi/cls (:id ty))]
+                                       (when (and c (:complete c) (not (:union c)) (not-any? :anon (:fields c)))
+                                         (concat (map (fn [b] {:ty {:k :class :id (:cls b)}}) (:bases c))
+                                                 (keep (fn [f] (when-not (and (:bits f) (nil? (:name f))) {:ty (:ty f)})) (:fields c)))))
+                     :else nil))]
+    (loop [es (map (fn [[qt _]] {:qt qt}) elems) items (seq items) out [] k 0]
+      (cond
+        (nil? items) out
+        (> k 4096) :unsure
+        (empty? es) nil
+        :else
+        (let [e (first es) it (first items)
+              ty (or (:ty e) (elem-ty (:qt e)))
+              braced (= :init-list (:op it)) str? (= :str (:op it))
+              at (some-> (:ty it) abi/non-ref abi/unq)]
+          (if (nil? ty)
+            :unsure
+            (let [u (abi/unq ty)
+                  elidable (and (not braced) (not (dependent? u))
+                                (or (and (abi/arr? u) (number? (:n u)) (not str?))
+                                    (and (abi/class? u) (sema/aggregate? u))))]
+              (cond
+                (and elidable (abi/class? u) (map? at) (abi/class? at))
+                (if (= (:id at) (:id u)) (recur (rest es) (next items) (conj out (assoc e :kind :plain)) (inc k)) :unsure)
+                (and elidable (or (nil? at) (= :init-list (:k at)))) :unsure
+                elidable (if-let [ss (subs u)] (recur (concat ss (rest es)) items out (inc k)) :unsure)
+                :else
+                (let [kind (cond (abi/arr? u) (cond braced :rref str? :clref (or (dependent? (:n u)) (map? (:n u))) :plain :else :unsure)
+                                 :else :plain)]
+                  (if (= :unsure kind) :unsure (recur (rest es) (next items) (conj out (assoc e :kind kind)) (inc k))))))))))))
+
 (defn- aggregate-guide
   "C++20's aggregate deduction candidate for the braced or parenthesized initializer's `items` ([over.match.class.deduct]
   /1.4-1.10; DeclareAggregateDeductionGuideFromInitList with the InitListChecker's element types): the parameters T_i of
@@ -6412,6 +6478,19 @@
       (and (sema/checking?) (some :isPackExpansion (:bases pat))) :unsure
       ;; (queue 526: more items than elements, braces elided into an element of array or aggregate class type,
       ;; [over.match.class.deduct]/1.5: cpp2a/class-deduction-aggr1.C's D d2 = {1, 2, 3}, aggr11.C's A a2{1, 2, 3}, D d1{1, 2})
+      ;; (cpp-sema-misc, the checker: [over.match.class.deduct]/1.5, brace elision considered for an element of non-dependent
+      ;; type or of array type whose bound is not value-dependent: the elements e_i the items initialize, cx-aggr-elided;
+      ;; cpp2a/class-deduction-aggr1.C's `D d1 = {1, 2}`, both items S<int> s's, no element left to deduce T)
+      (and (sema/checking?) (not-any? #(or (:desigs %) (= :pack-exp (:op %))) items)
+           (let [r (cx-aggr-elided elems items elem-ty)] (and (vector? r) (some :ty r))))
+      (let [r (cx-aggr-elided elems items elem-ty)]
+        (when-not (some #{:unsure} (map :kind r))
+          {:kind :aggr :scope (:scope t) :pattern-of pat :params (vec (:params t)) :defaults []
+           :mk (fn [s] {:k :fn :ret abi/void
+                        :ps (mapv (fn [{:keys [qt ty kind]}]
+                                    (let [ty (or ty (sema/resolve-type s qt))]
+                                      (case kind :rref (abi/rref ty) :clref (abi/lref (assoc ty :of (assoc (:of ty) :c true))) ty)))
+                                  r)})}))
       (> n (count elems)) (when (and (sema/checking?) (some (fn [[qt _]] (let [ty (elem-ty qt)] (or (nil? ty) (abi/arr? ty) (and (abi/class? ty) (sema/aggregate? ty))))) elems)) :unsure)
       ;; (queue 526: a template parameter with a default argument that no initialized element's type names, deduced from
       ;; its default, which the guide's deduction does not take: aggr11.C's A<T = void> a1{1, {2, 3}})
