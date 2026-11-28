@@ -5483,3 +5483,12 @@ worktree untouched; train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt
     the tail, `if a then b else false` as ocamlopt compiles them, and the self tail call a loop; the compiled level's forms unchanged.
   Measured (two runs each, the main host at load 10 to 40): re 582.5 and 584.4 s of CPU, sexplib0 1,123.6 and 1,132.2 (5.6 GB peak);
   caps 880 and 1,700 s.
+- **The regression check of o2j's two light-level changes** (sget past the end, `&&` and `||` in the tail): 14 passing rows that read
+  strings and loop by tail calls (basic/stringmatch, patmatch, equality, sets, tailcalls; lib-bytes/test_bytes, lib-str/t01,
+  lib-string/test_string, prim-bigstring/string_access, lib-hashtbl/htbl, lib-list/test, lib-format/pr6824, lib-scanf/tscanf,
+  lib-printf/tprintf), `bin/oi check --aot --only-list`: all pass, their rows unchanged. The rows recorded before those changes
+  (delayintr, signal, ocamldoc's five) were not rerun: the changes alter only a read past a string's end and a tail operand's frame.
+- **The AOT cell after** (bin/reap --record, bin/crops-score --record): OCaml AOT 584 / 11 / 15 -> 593 / 0 / 15 (66 -> 68 n/a); the nine
+  by-design rows pass and the two datagram rows are n/a; OCaml's completeness 0.9893 -> 0.9938 (the 15 deferred left: `:light-speed`'s
+  ten (nine and one) and `:c-api`'s two of "As built: oc-light", `:gc-and-memory`'s two and `:unix-unported`'s one). `bin/oi pins`: the attested rows of the AOT run
+  come from an older key (the caps file is in aot_key), a note, not a failure; the digests still match.

@@ -27615,3 +27615,51 @@ the C++ round 2 on top of the gated commit), each step's own command rerun by ha
   attest, 804500c4a361 -> 72244d435619, the essential check's own run of the corpus file; notes do not fail).
 Alternatives: removing the stale rows by hand with a note (the 2026-11-25 fix's way; not taken: the tool's own --attest from runs of
 the current key was cheap here, four programs).
+
+## 2026-11-28 — OCaml's light AOT level: the nine by-design rows fixed, the Unix datagrams n/a (oc-design-1128): AOT 584 / 11 / 15 -> 593 / 0 / 15
+
+The user's decisions of 2026-11-28 on OCaml's AOT cell (the light level): fix nine by-design rows (opam/re/expect and
+opam/sexplib0/sexplib0_test; tool-ocamldoc/t01-t05; lib-threads/delayintr and signal), move lib-unix/unix-socket/recvfrom_linux and
+recvfrom_unix to n/a, and accept as a light-level allowance that a run hook's `sleep 2` counts from the program's readiness. Branch
+`oc-design-1128` from mac/next `18d589273`, mac/next `bbc2af518` (the consolidation gate's fixes) merged in before the fast-forward.
+On stage 0 (no gate executable, no bin/gate, the user's rule); the compiled level, its records and the oc-compiled worktree untouched;
+train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt) kept. Details in doc/ocaml/OCAML-SURVEY.md, "As built: oc-design".
+
+- Signals: the light level's runner gives jdk/ocaml's runtime a host of its own for the OS's signals (test/ocaml/o2j/host.ae, Go forms
+  on goi in the runner's process: os/signal's Notify, Ignore, Reset, a channel for sigwait, syscall.Kill; HostSys/setLight, the main's
+  host still first at the compiled level); Unix.sleep is sleep.c's loop (woken by a pending signal, the handlers run, the sleep goes
+  on: MPR#7903, delayintr). The hook's sleep: run.ae writes O2J_READY_FILE once the units are defined and the host is up, and bin/oi's
+  hook_sleep puts a `sleep` first on the hook's PATH that waits for it (the user's allowance: the program's 10 to 20 s load on stage 0
+  is not its time). delayintr and signal pass by their own verdicts, 39.9 and 43.0 s of CPU (under OI_TIMEOUT, no cap row), recorded
+  with --record --only-list; their aot-known.edn entries gone. The four passing rows that exercise the changed runtime
+  (lib-channels/close_during_flush, lib-runtime-events/test_user_event_signal, lib-systhreads/eintr, lib-systhreads/threadsigmask): pass.
+  The compiled level's two signal rows were not rerun.
+- The datagram rows: `:na-unix-datagram` (`:kind :na`) in test/ocaml/divergences-suite-aot.edn (Java has no Unix-domain sockets, OT23).
+- ocamldoc: header.awk's ocamldoc mode at every level (DECISION 480-1 had kept the class at the AOT levels when t01 did not finish in
+  600 s with 7 GB). A first t01 beside the other runs was stopped at 7 GB resident, as the rule for it asked, and rerun under the heavy
+  lock (HEAVY_MEM_GIB 16; about 2 h in the queue); about 11 GB resident (11.1 the peak), the time the load of ocamldoc's 198 units.
+  CPU: t01 1,338.5 and 1,619.4 s, t02 1,479.0, t03 1,377.2, t04 1,414.3, t05 1,518.6; each passes by its own reference; recorded in one
+  --record run under the same lock (t01 under its first cap, the others under the temporary 3,000 s), then their caps set to 1.5 times
+  the CPU (t01 the larger run's): 2,430, 2,220, 2,070, 2,130, 2,280 s. Out of `:ocamltest-tools` in test/ocaml/divergences-aot.edn.
+  Note: the gate's oi-aot step declares 4 GiB with O2J_JOBS 4; a rotation with an ocamldoc row needs about 11 GB for it.
+- The opam expect tests: `bin/oi ppx expect --aot [--record]` (bin/lib/oi/ppx.bash) on the texts `bin/oi ppx pp` wrote (the coordinator's
+  ppx pipeline run: ci musl ensure, ppx gen, jst-config, pp, 204 files, 0 failures, and oi's expect, both passing). The first runs found
+  three gaps of the light level, fixed: (1) ppx_expect's runtime stubs reach into io.h's struct channel and dup2 the process's
+  descriptors, which at the light level are another process's (the `oi capi` server: a fault at 0x0): the four stubs are now the
+  runtime's own over its descriptor table (ExtUnixFd's ppx_expect_runtime_*, arbace.o2j's runtime-externals takes that prefix);
+  (2) re's Stream.feed reads past its subject with String.unsafe_get (an ArrayIndexOutOfBoundsException): the light level's sget past
+  the array's length is Rt/sgetPad, OCaml's padding as oi's unsafeByte (queue 547); (3) `&&` and `||` in a tail position kept their
+  right operand out of the tail, so sexplib0's must_escape recursed 5,000,000 frames (Stack_overflow): at the light level the right
+  operand is in the tail now. The compiled level's forms unchanged by all three. Then both pass by their own [%expect] blocks, with
+  their negative controls failing as they must: re 582.5 and 584.4 s of CPU, sexplib0 1,123.6 and 1,132.2 (5.6 GB peak); caps 880 and
+  1,700 s; test/ocaml/check-ppx-aot.edn recorded by --record (re 576 s and sexplib0 997 s in that run), and reap's OCaml AOT cell reads
+  it over the suite AOT record's rows (test/reap/cells.edn's :override, as the eval cell's check-ppx-oi.edn). Regression check of the
+  two o2j changes: 14 passing rows that read strings and loop by tail calls, all pass, rows unchanged; the rows recorded before the
+  changes (delayintr, signal, ocamldoc's five) were not rerun.
+- Records: bin/reap --record (OCaml AOT 584 / 11 / 15 -> 593 / 0 / 15, n/a 66 -> 68), bin/crops-score --record (OCaml completeness
+  0.9893 -> 0.9938) and --judge --strict (0 problems), records-check 0 problems, markers ok. After the merge of mac/next `bbc2af518`
+  (its re-attested pins), `bin/oi pins` notes that the AOT run's attested rows come from an older key (test/ocaml/aot-cpu-caps.tsv is
+  in aot_key): the digests still match, a note, not a failure; a run of the current key and `bin/oi pins --attest` would clear it.
+Alternatives considered: keeping ocamldoc's rows by design for their 11 GB (the user decided to fix them); a C-side port of ppx_expect's
+stubs over the light level's wire (the server's descriptors are not the program's: a runtime implementation needs no wire change);
+padding reads at the compiled level too (left: the compiled level is not this branch's).
