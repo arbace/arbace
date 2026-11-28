@@ -1289,7 +1289,13 @@
              ;; member function pointers have it; cpp1z/noexcept-type3.C's two f overloads)
              (and (checking?) (>= (long *cxx-year*) 17)
                   (let [m (meta f)] (or (true? (:noexcept m)) (and (nil? (:noexcept m)) (= "" (some-> (:cpp/throw m) str str/trim))))))
-             (assoc :nx true))))
+             (assoc :nx true)
+             ;; (cpp-sema-body, the checker: a function type's cv-qualifier-seq and ref-qualifier, [dcl.fct]/4 and /6 -- `typedef void
+             ;; FC() const;`, an abominable function type -- as member-ptr's :cq, :vq and :refq, for the rules that judge such a
+             ;; type outside a member function's declaration (typeid's operand, a pointer or a reference to it formed))
+             (and (checking?) (:const (meta f))) (assoc :cq true)
+             (and (checking?) (:volatile (meta f))) (assoc :vq true)
+             (and (checking?) (:cpp/ref (meta f))) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&")))))
       ;; (cpp-rt-own: an elaborated-type-specifier's name is looked up ignoring the names that are no types, [basic.lookup.elab]/1:
       ;; libcpp's traditional.cc, `struct block *block;` then `block = (struct block *) (exp + macro->count);`, the variable had
       ;; hidden the class, "unknown type block")
@@ -11074,6 +11080,15 @@
   (when (and (checking?) (not (:explicitTemplateArgs n)) (empty? (second (ref-qualifier n))) (not (first (ref-qualifier n)))
              (= :cx-bad-using (:e (first (lookup (:scope ctx) (get-in n [:referencedDecl :name]))))))
     (throw (ex-info (str "codegen: use of undeclared identifier '" (get-in n [:referencedDecl :name]) "'") {:codegen/refused :undecl :cx/node n})))
+  ;; (cpp-sema-body, the checker: [class.dtor]/14 with [expr.prim.id.general]/2-3 and [class.mfct.non.static]/1, a qualified
+  ;; destructor name `A::~A` -- a non-static member function -- named outside every member function, no object nor `this`: GCC's
+  ;; "cannot call member function 'A::~A()' without object"; template/crash40.C's `T::~T()` of T = A, ext/attr-tsafe1.C's
+  ;; `C::~C()` of a local class)
+  (when (and (checking?) (= "" (get-in n [:referencedDecl :name])) (seq (second (ref-qualifier n))) (nil? (:this-type ctx))
+             (not (header-node? n)))
+    (when-let [[_ d] (re-find #"::\s*~\s*([A-Za-z_]\w*)\s*$" (str (node-text n)))]
+      (when (= d (peek (vec (second (ref-qualifier n)))))
+        (throw (ex-info (str "codegen: cannot call member function '" d "::~" d "()' without object") {:codegen/refused :call :cx/node n})))))
   (let [nm (get-in n [:referencedDecl :name])
         [g q] (ref-qualifier n)
         lk #(if (or g (seq q))
@@ -15327,6 +15342,14 @@
           ;; translation): GCC's "cannot create type information for type 'int (*)[i]' because it involves types of
           ;; variable size", ext/vla4.C)
           (when (and (checking?) (cx-vm? t)) (cx-vm-typeid! n))
+          ;; (cpp-sema-body, the checker: [dcl.fct]/6, a function type with a cv-qualifier-seq or a ref-qualifier is the type of
+          ;; a non-static member function alone: no typeid's type-id, no pointer to it; GCC's "invalid use of qualified function
+          ;; type", rtti/fn-quals.C's typeid(A) and typeid(A*) of A = void() const)
+          (when (and (checking?) (not (header-node? n)))
+            (let [q? (fn [t] (and (map? t) (abi/fn? t) (or (:c t) (:v t) (:cq t) (:vq t) (:refq t))))
+                  u (abi/non-ref t)]
+              (when (or (q? u) (and (map? u) (abi/ptr? u) (q? (:to u))))
+                (fail :rtti "typeid of an invalid use of qualified function type"))))
           {:op :typeid :t (abi/unq (abi/non-ref t)) :ty ti :cat :lv})
         (let [e (analyze ctx (first (kids n)))
               ;; (cpp-sema-types, the checker: typeid's operand no non-static member function's name, [expr.prim.id.general]/2:
