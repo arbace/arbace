@@ -13576,6 +13576,14 @@
   (let [lam (:lambda lctx) lid (:cls lam) encl (:encl lam)
         e (analyze encl node)
         byref (= amp "&")
+        ;; (cpp-sema-misc, the checker: [expr.prim.lambda.capture]/6, `&x = e` declares `auto& x = e;`: an overload set of a
+        ;; template or of several functions deduces nothing, GCC's "unable to deduce 'auto&'" (cpp1y/lambda-init16.C's `[&a = f]`),
+        ;; and a prvalue binds no lvalue reference, [dcl.init.ref]/5 (cpp1y/lambda-init9.C's `[&x=1]`))
+        _ (when (and (checking?) byref (map? e) (not (header-node? node)))
+            (cond (and (= :fnset (:op e)) (or (seq (:tmpls e)) (> (count (distinct (:fns e))) 1)))
+                  (fail :deduce "unable to deduce 'auto' from the overloaded function in an init-capture by reference")
+                  (and (#{:pr :xv} (:cat e)) (map? (:ty e)) (not (abi/fn? (abi/unq (:ty e)))) (not (abi/arr? (abi/unq (:ty e)))))
+                  (fail :init "a non-const reference to a temporary (an init-capture by reference of an rvalue)")))
         ft (if byref (abi/lref (:ty e)) (deduce-auto {:k :auto} e))
         i (count (:fields (abi/cls lid)))]
     (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname nm)))

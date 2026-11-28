@@ -12998,7 +12998,9 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
   mem-initializer before C++20 ([dcl.init.general]/16.5, the parser marking the list; cpp0x/initlist56.C); a placeholder's
   parenthesized initializer of a pack expanded to other than one expression, in new and in a declaration ([expr.new]/2,
   [dcl.type.auto.deduct]/2.2; cpp0x/auto49.C, auto31.C); an array new's omitted bound from a braced list's pack expansion counted in
-  an instance ([expr.new]/7; cpp2a/new-array2.C's new int[]{t...}).
+  an instance ([expr.new]/7; cpp2a/new-array2.C's new int[]{t...}); an init-capture by reference, `auto& x = e`, of an overload set
+  of a template or several functions, or of an rvalue ([expr.prim.lambda.capture]/6, [dcl.init.ref]/5; cpp1y/lambda-init16.C,
+  lambda-init9.C).
 - GNU designators (the GCC manual's "Designated Initializers", [dcl.init.aggr]/3.1): a member's `.name =` for an array, an index's
   `[i] =` for a class (ext/desig3.C, desig10.C), and a designator of an object no aggregate -- a scalar, a complex, a character
   array from its braced string -- GCC's "C99 designator 'foo' outside aggregate initializer" (ext/desig4.C); none judged in a
