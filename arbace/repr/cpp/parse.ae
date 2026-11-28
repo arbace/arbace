@@ -1955,12 +1955,25 @@
 (defn- construct-node
   "A functional cast or temporary object: T(args) or T{args}, the type `t` spelled from b."
   [^P p ^long b t builtin]
+  ;; (cpp-sema-tmpl: [expr.type.conv]/1 (C++23, P0849), a placeholder's functional cast deduces from one expression: decltype(auto)
+  ;; never ("invalid use of 'decltype(auto)'"), `auto()` and `auto(1, 2)` none ("invalid use of 'auto'"), `auto{}` none and `auto{1,
+  ;; 2}` "too many initializers for 'auto'"; cpp23/auto-fncast3.C)
+  (let [ph (when (and (map? t) (#{:auto :dta} (:t t)) (nil? (:cn t)) (not (skim? p)) (main-tok? p b)) (:t t))
+        diag! (fn [n brace?]
+                (when ph
+                  (cond (= :dta ph) (soft-diag! p b "invalid use of 'decltype(auto)'")
+                        (zero? (long n)) (soft-diag! p b "invalid use of 'auto'")
+                        (and (> (long n) 1) brace?) (soft-diag! p b "too many initializers for 'auto'")
+                        (> (long n) 1) (soft-diag! p b "invalid use of 'auto'")
+                        :else nil)))]
   (if (is? p "{")
     (let [l (designate p t (parse-braced-init p))
+          _ (diag! (count (filter map? (:inner l))) true)
           _ (when (and (empty? (:inner l)) (= :record (:k (sema/tinfo t (.-year p))))) (use-member! p (sema/class-ent t) :ctor0))]
       (node p (if (and (in-template? p) (dependent-type? t)) "CXXUnresolvedConstructExpr" "CXXFunctionalCastExpr") b (ne l)
             (assoc (type-node-fields t) :inner [l])))
     (let [as (paren-args p) e (last-ix p)
+          _ (diag! (count as) false)
           ;; a class template's arguments deduced from a closure (CTAD: Merged(l1, l2) is a Merged<(lambda ...), ...>):
           ;; a type the converter writes as the expression's text
           t (if (and (:tmpl (:ent t)) (not (some :args (:parts (:qn t))))
@@ -1973,7 +1986,7 @@
         (and (in-template? p) (dependent-type? t)) (node p "CXXUnresolvedConstructExpr" b e (assoc (type-node-fields t) :inner as))
         (and (= 1 (count as)) (not= "InitListExpr" (:kind (first as)))) (node p "CXXFunctionalCastExpr" b e (assoc (type-node-fields t) :inner as))
         (and (empty? as) builtin) (node p "CXXScalarValueInitExpr" b e (type-node-fields t))
-        :else (node p "CXXTemporaryObjectExpr" b e (assoc (type-node-fields t) :inner as))))))
+        :else (node p "CXXTemporaryObjectExpr" b e (assoc (type-node-fields t) :inner as)))))))
 
 (def ^:private named-casts
   {"static_cast" "CXXStaticCastExpr" "dynamic_cast" "CXXDynamicCastExpr" "reinterpret_cast" "CXXReinterpretCastExpr"
@@ -2623,6 +2636,8 @@
         _ (when (and init (= :auto (:t ty)) (nil? (:cn ty)) (not arr) (not (skim? p)))
             (let [x (first init)
                   n (cond (= "ParenListExpr" (:kind x)) (count (:inner x))
+                          ;; (cpp-sema-tmpl: `new auto()`, its empty parentheses; cpp23/auto-fncast3.C)
+                          (= "ImplicitValueInitExpr" (:kind x)) 0
                           (= "list" (second init)) (count (:inner x))
                           :else 1)]
               (when (not= 1 n)
