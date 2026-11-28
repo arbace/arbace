@@ -1268,7 +1268,10 @@
   parameter {:k :ttp}."
   [scope f]
   (let [[scope f] (if (and (seq? f) (= 'cpp/global (first f))) [(loop [s scope] (if (:parent s) (recur (:parent s)) s)) (second f)] [scope f])]
-  (if (and (seq? f) (= 'cpp/scope (first f)) (= 3 (count f)) (not (symbol? (second f))))
+  ;; (cpp-sema-tmpl: `T::template B` too, a template parameter's member template: template/qualttp6.C's C<T::template B>)
+  (if (and (seq? f) (= 'cpp/scope (first f)) (= 3 (count f))
+           (or (not (symbol? (second f)))
+               (and (sema/checking?) (seq? (last f)) (= 'template (first (last f))))))
     ;; (cpp-s15: a member template of a class named by a template-id, `X<T>::template Y` ([temp.arg.template]/1, a
     ;; qualified template name): the class's member template when the class is known; while it depends on the template's
     ;; parameters, a dependent template name ({:k :ttdep}), the argument then resolved again where they are bound.
@@ -1280,9 +1283,18 @@
       (if (dependent? bt)
         {:k :ttdep :base bt :name mn}
         (let [e (when (abi/class? bt) (first (filter #(= :tmpl (:e %)) (.get ^java.util.HashMap (:names (:scope (abi/cls (:id bt)))) mn))))]
-          (if e
-            (let [t (tmpl (:id e))] {:tmpl (:id e) :name (:name t) :path (:path t)})
-            (fail :template "no member template " mn " of " (pr-str (second f)))))))
+          (cond
+            e (let [t (tmpl (:id e))] {:tmpl (:id e) :name (:name t) :path (:path t)})
+            ;; (cpp-sema-tmpl, the checker: [temp.names]/5 with [basic.lookup.qual]/1, `T::template B` for a T that is no class,
+            ;; or a complete class of the main file's, no base, that declares no member template B: GCC's "'int' is not a class,
+            ;; struct, or union type", "no class template named 'B' in 'struct E'"; template/qualttp6.C, qualttp7.C)
+            (and (sema/checking?) (map? bt) (not (abi/class? bt)) (#{:b :ptr :ref :rref :arr} (:k bt)))
+            (fail :name "'" (or (try (sema/gcc-type-str bt) (catch Exception _ nil)) (pr-str bt)) "' is not a class, struct, or union type")
+            (and (sema/checking?) (abi/class? bt)
+                 (let [c (abi/cls (:id bt))] (and (:complete c) (not (:defining c)) (not (:header c)) (empty? (:bases c))
+                                                  (empty? (.get ^java.util.HashMap (:names (:scope c)) mn)))))
+            (fail :template "no class template named '" mn "' in '" (:name (abi/cls (:id bt))) "'")
+            :else (fail :template "no member template " mn " of " (pr-str (second f)))))))
   (let [nm (if (and (seq? f) (= 'cpp/text (first f))) (symbol (str/replace (str/trim (second f)) "::" "/")) f)
         _ (when-not (symbol? nm) (fail :template "a template template argument " (pr-str f)))
         parts (if (namespace nm) (concat (str/split (namespace nm) #"/") [(name nm)]) [(name nm)])
@@ -1489,6 +1501,10 @@
     (let [;; (cpp-def3, the checker: a type-id for a non-type template parameter, [temp.arg.general]/2 with [temp.arg.nontype]/1:
           ;; GCC's "type/value mismatch", a sure failure of the template's deduction -- a fundamental type's keyword, or a name
           ;; whose lookup finds a type alone: template/typedef4.C's foo<int>() of `template<typedef> void foo();`)
+          ;; (cpp-sema-tmpl: a template's name, `T::template B`, for a non-type parameter: the same mismatch; template/qualttp2.C)
+          _ (when (and (sema/checking?) (seq? f) (= 'cpp/scope (first f)) (seq? (last f)) (= 'template (first (last f))))
+              (throw (ex-info (str "codegen: a type as the non-type template argument of " (:name p) " (a template's name)")
+                              {:codegen/refused :template :cx/sure-drop true})))
           _ (when (and (sema/checking?) (symbol? f)
                        (or (#{"int" "char" "bool" "short" "long" "unsigned" "signed" "float" "double" "void" "wchar_t" "char8_t" "char16_t" "char32_t"} (str f))
                            (let [es (try (sema/lookup scope (str f)) (catch Exception _ nil))]
