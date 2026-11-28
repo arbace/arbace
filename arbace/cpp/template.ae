@@ -115,6 +115,12 @@
                                           {:node k})
                ;; (queue 518, the checker: its own template parameters, for the template template argument's match, cx-ttp-arg-mismatch?)
                "TemplateTemplateParmDecl" (cond-> {:name (:name k) :kind :template}
+                                            ;; (cpp-sema-misc, the checker: its default template argument, [temp.param]/10, an
+                                            ;; id-expression naming a template after the `=` of its text; complete-args' :template)
+                                            (sema/checking?)
+                                            (as-> m (let [t (str (node-text k)) i (str/last-index-of t ">")
+                                                          d (when i (second (re-find #"=\s*([A-Za-z_:][A-Za-z0-9_:\s]*?)\s*$" (subs t (inc (long i))))))]
+                                                      (cond-> m (and d (not (str/blank? d))) (assoc :default d))))
                                             (and (sema/checking?) (:_tparams k)) (assoc :ttparams (tparams {:inner (:_tparams k)}))
                                             ;; (cpp-tpl2: its own requires-clause, cx-ttp-constraint-mismatch?)
                                             (and (sema/checking?) (:_treq k)) (assoc :treq (:_treq k))))
@@ -1628,7 +1634,9 @@
     (if (= i (count (:params t)))
       args
       (let [p (nth (:params t) i)
-            d (:default p)]
+            ;; (cpp-sema-misc: a template template parameter's default not after a pack expansion of the given arguments, which
+            ;; stands for the rest, [temp.arg.general]/4: as before its defaults were read)
+            d (if (and (= :template (:kind p)) (some #(and (map? %) (= :pack-exp (:k %))) given)) nil (:default p))]
         (if (:pack p)
           (recur (inc i) (conj args {:pack []}))
         (when d
@@ -1639,9 +1647,12 @@
                 ;; which <memory> includes before <bits/shared_ptr.h>, had dropped out with "not a template: shared_ptr":
                 ;; tzdb.cc's std::make_unique<time_zone::_Impl>(node))
                 a (try
-                   (if (= :type (:kind p))
+                   (cond
+                    (= :template (:kind p)) (template-arg-of s (list 'cpp/text d))
+                    (= :type (:kind p))
                     (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
                       (sema/resolve-type s d))
+                    :else
                     (value-arg (binding [sema/*cutoff* Long/MAX_VALUE]
                                  ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
                                  (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type s p))))
@@ -1914,6 +1925,12 @@
     ;; (a cv-qualified parameter, `const T` of allocator<const T>, is matched by type: [temp.deduct.type]/8; G4)
     ;; (queue 514, the checker: a non-type parameter deduced from a template-id's argument whose parameter has another
     ;; type, a sure failure, [temp.deduct.type]/20)
+    ;; (cpp-sema-misc, the checker: [temp.deduct.type]/9 with [temp.arg.general]/2, a type parameter is deduced from a type
+    ;; alone, a non-type one from no template: a template template argument or a value for a type parameter, a template for a
+    ;; non-type one, a sure failure -- cpp0x/variadic177.C's T... of f(S<T...>) against S<void, fl>)
+    (and (sema/checking?) (tparam-of? p tid) (map? a) (not (:k a))
+         (case (:k p) :tparam (or (contains? a :tmpl) (contains? a :val)) :tparam-v (contains? a :tmpl) false))
+    (sure!)
     (and (tparam-of? p tid) (not (:c p)) (not (:v p))) (if (cx-value-type-differs? tid p a) (sure!) (bind-arg! b (:i p) a))
     (and (map? p) (contains? p :val)) (or (= (:val p) (:val a))
                                           ;; (queue 497: two values, both numbers, that differ: a sure mismatch)
@@ -1944,7 +1961,13 @@
                      elems (for [a (subvec as n)] (let [b2 (atom (apply dissoc @b packs))] (when (match-arg b2 tid pat a) @b2)))]
                  (and (every? some? elems)
                       (every? true? (for [i packs] (bind-arg! b i {:pack (mapv #(get % i) elems)})))))
-               (bind-arg! b (:i lastp) {:pack (subvec as n)}))))
+               ;; (cpp-sema-misc, the checker: a type parameter pack's elements types, a non-type one's no template, match-arg's)
+               (if (and (sema/checking?)
+                        (some (fn [a] (and (map? a) (not (:k a))
+                                           (if (= :tparam (:k lastp)) (or (contains? a :tmpl) (contains? a :val)) (contains? a :tmpl))))
+                              (subvec as n)))
+                 (sure!)
+                 (bind-arg! b (:i lastp) {:pack (subvec as n)})))))
       (and (= (count ps) (count as)) (every? true? (map #(match-arg b tid %1 %2) ps as))))))
 
 (defn- cx-ttp-args
@@ -3615,6 +3638,9 @@
         (let [written (count args)
               args (if (< (count args) (count (:params t)))
                      (or (try (complete-args t args) (catch arbace.lang.ExceptionInfo e (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "defaults of" (:name t) (pr-str args) (.getMessage e)))) nil))
+                         ;; (cpp-sema-misc, the checker: a pack expansion among the arguments stands for the parameters after it,
+                         ;; a template template parameter's default not added, [temp.arg.general]/4: cpp0x/variadic177.C's S<T...>)
+                         (when (and (sema/checking?) (some #(and (map? %) (= :pack-exp (:k %))) args)) args)
                          (fail :template "a dependent template-id with default arguments"))
                      args)]
           ;; (as written, for an unresolved name's mangling: its arguments' count, the namespaces of its qualifier)
@@ -5250,6 +5276,28 @@
             (str/replace txt #"\s+" " ")
             (map-indexed vector params))))
 
+(defn same-fn-template?
+  "cpp-sema-misc, [temp.over.link]/4-6: two function templates of one name with equivalent template-heads (the parameters'
+  kinds, packs and non-type parameters' types by position), the same constraints as written and the same signature with their
+  own parameters: declarations of one template when in one scope."
+  [tid1 tid2]
+  (let [t1 (tmpl tid1) t2 (tmpl tid2)
+        pspell (fn [ps] (let [nms (keep :name ps)
+                              re (when (seq nms) (re-pattern (str "\\b(" (str/join "|" (map #(java.util.regex.Pattern/quote %) nms)) ")\\b")))
+                              ix (into {} (map-indexed (fn [i p] [(:name p) i]) ps))]
+                          (mapv (fn [p] [(:kind p) (boolean (:pack p))
+                                         (when (= :value (:kind p))
+                                           (let [q (str/replace (str (:qt p)) #"\s+" "")]
+                                             (if re (str/replace q re #(str "#" (ix (first %)))) q)))])
+                                ps)))
+        cs (fn [t] (constraint-spelling (:params t) (:constraint t) (:trailingRequiresClause (:pattern t))))]
+    (boolean (and t1 t2 (= :fn (:tk t1)) (= :fn (:tk t2))
+                  (= (pspell (:params t1)) (pspell (:params t2)))
+                  (= (cs t1) (cs t2))
+                  (let [g1 (try (sym-sig t1) (catch arbace.lang.ExceptionInfo _ nil))
+                        g2 (try (sym-sig t2) (catch arbace.lang.ExceptionInfo _ nil))]
+                    (and g1 g2 (= (unspelled (canonical g1)) (unspelled (canonical g2)))))))))
+
 (defn- class-redecl-constraints!
   "n-cpp-concepts (the checker), [temp.over.link]/7 with [temp.class.general]/2: a class template's redeclaration `n` has
   the template-head of the template `t`'s declaration, its constraints the same as written (constraint-spelling: the
@@ -5594,6 +5642,16 @@
                       (when-let [sig (try (dissoc (sema/resolve-type (bind-scope scope ps nil -1) qt) :cq) (catch arbace.lang.ExceptionInfo x (when (System/getenv "CPP_EQ_TRACE") (binding [*out* *err*] (println "equiv" (:name n) (.getMessage x)))) nil))]
                         (when (System/getenv "CPP_EQ_TRACE") (binding [*out* *err*] (println "equiv" (:name n) (pr-str (canonical sig)) (pr-str (map #(canonical (try (sym-sig (tmpl (:id %))) (catch arbace.lang.ExceptionInfo _ nil))) cands)))))
                         (some #(when (= (unspelled (canonical sig)) (unspelled (canonical (try (sym-sig (tmpl (:id %))) (catch arbace.lang.ExceptionInfo _ nil))))) (:id %)) cands)))))]
+      ;; (cpp-sema-misc, the checker: [namespace.udecl]/11 (C++20 /12) for a function template, [temp.over.link]/4-6: a namespace's
+      ;; unqualified declaration of the name, template-head and signature of a function template a using-declaration of that scope
+      ;; introduced from another namespace declares no such template, GCC's "'template<class T> void fun(T)' conflicts with a
+      ;; previous declaration": template/using25.C's `template<typename T> void fun(T);` after `using one::fun;`)
+      (when (and old (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (= :ns (:kind scope))
+                 (empty? (#'sema/qualifier-before pattern))
+                 (some #(and (:cx-using %) (= old (:id %))) named)
+                 (not-any? #(and (not (:cx-using %)) (= old (:id %))) named)
+                 (not (identical? (:names (:scope (tmpl old))) (:names scope))))
+        (sema/*on-refusal* (ex-info (str "codegen: '" (:name n) "' conflicts with a previous declaration (a using-declaration's)") {:codegen/refused :redecl}) n))
       ;; (cpp-read-indep, the checker: [dcl.fct.default]/4, default arguments are added in a later declaration of a function that
       ;; is no template's alone: a function template's redeclaration that gives one is GCC's "redeclaration of 'template<class>
       ;; void fun(int)' may not have default arguments", other/default9.C's namespace-scope `fun(int = 0)`)
