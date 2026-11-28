@@ -4039,6 +4039,22 @@
                             (abi/update-cls! id (fn [c] (if (and u (abi/class? u) (= nm (:name (abi/cls (:id u)))))
                                                           (update-in c [:cx-fcls-ids nm] (fnil conj #{}) (:id u))
                                                           (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
+                    ;; (cpp-sema-misc: [class.friend]/2 with [temp.friend]/1, a friend class template named by a qualified name,
+                    ;; `template<class V> friend struct A::B;` in a specialization, befriends that class's member template's
+                    ;; specializations alone: the template recorded by name, cx-friend-of?'s match; template/friend82.C's
+                    ;; A<int*>::C<long>, whose friends are A<int*>::B's, not A<double*>::B's)
+                    (when (and (nil? fd) (not (header-node? k)) (seq (:targs (abi/cls id))))
+                      (when-let [ct (some #(when (and (map? %) (= "ClassTemplateDecl" (:kind %))) %) (:inner k))]
+                        (let [[_ q nm] (re-find #"(?:struct|class|union)\s+((?:[A-Za-z_]\w*\s*(?:<[^<>]*>)?\s*::\s*)+)([A-Za-z_]\w*)\s*;?\s*$" (str (node-text k)))
+                              qparts (when q (vec (map str/trim (remove str/blank? (str/split (str/replace q #"\s+" "") #"::")))))
+                              qt (when (seq qparts) (try (let [e (first (filter #(= :type (:e %)) (lookup-qualified cs qparts)))] (some-> (:ty e) abi/unq))
+                                                         (catch arbace.lang.ExceptionInfo _ nil)))
+                              mt (when (and nm (= nm (:name ct)) (map? qt) (abi/class? qt))
+                                   (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope (abi/cls (:id qt)))) nm)))]
+                          (when (and q nm (= nm (:name ct)))
+                            (abi/update-cls! id (fn [c] (if mt
+                                                          (update-in c [:cx-fcls-tmpls nm] (fnil conj #{}) mt)
+                                                          (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
                     ;; (queue 502: an unqualified elaborated friend class's namespace, cx-friend-class-ns!)
                     (cx-friend-class-ns! cs id k fd)
                     ;; (queue 499: a friend declaration naming another class's inaccessible member function)
@@ -9445,8 +9461,10 @@
                           (some #(let [nm (:name (abi/cls %))]
                                    (and (contains? (:friend-class-names cl) nm) (not (cx-friend-ns-miss? cl %))
                                         ;; (cpp-sema-misc: a name every friend declaration of which named a resolved class: that class)
-                                        (or (not (checking?)) (contains? (:cx-fcls-unres cl) nm) (not (contains? (:cx-fcls-ids cl) nm))
-                                            (contains? (get (:cx-fcls-ids cl) nm) %))))
+                                        (or (not (checking?)) (contains? (:cx-fcls-unres cl) nm)
+                                            (and (not (contains? (:cx-fcls-ids cl) nm)) (not (contains? (:cx-fcls-tmpls cl) nm)))
+                                            (contains? (get (:cx-fcls-ids cl) nm) %)
+                                            (contains? (get (:cx-fcls-tmpls cl) nm) (:tmpl (abi/cls %))))))
                                 (:records cx))))))))
 
 (defn- cx-member-ok?
