@@ -7063,7 +7063,9 @@
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
                    ;; (cpp-sema-const: an automatic variable's object marked, ::lvar, for [expr.const]/13's permitted results)
-                   (cond-> {::cell c ::path []} (#{:local :param} (:storage v)) (assoc ::lvar (:id e)))))
+                   (cond-> {::cell c ::path []} (#{:local :param} (:storage v)) (assoc ::lvar (:id e))
+                     ;; (cpp-read-tail: a variable's of static storage duration marked too, ::svar, a permitted result's object)
+                     (not (#{:local :param} (:storage v))) (assoc ::svar (:id e)))))
                ;; (cpp-ce2, the checker: a namespace-scope or static member variable not usable in constant expressions, its lvalue
                ;; alone, *ce-unknown*'s: its address formed, compared, deleted -- a read or a write of it no constant)
                (and (checking?) (not (abi/ref? (:ty v))) (#{:global :member-static} (:storage v)))
@@ -17618,6 +17620,16 @@
                  (when (some #(and (ce-loc? %) (.containsKey temps (::cell (ce-res %))))
                              (tree-seq #(and (map? %) (not (ce-loc? %))) vals o))
                    (throw (ex-info "not a constant: a pointer to a temporary in a constexpr variable's value" {:codegen/not-constant true :cx/sure true})))))
+             ;; (cpp-read-tail: [expr.const]/13 (C++11's /4 with its address constant), a constexpr variable of automatic storage
+             ;; duration whose value holds a pointer or reference to an object the evaluation made or to an automatic variable --
+             ;; the variable's own object through `this`, a default member initializer's `A *ap = this;` -- not one of static storage
+             ;; duration (an unknown global's, a string literal's, a function's): no permitted result, GCC's "'(A*)(& a)' is not a
+             ;; constant expression" at the variable; cpp1y/constexpr-nsdmi6b.C's block-scope `constexpr A a = foo();`)
+             (when (and (map? o) (:cx-constexpr v) (= :local (:storage v)) (not (:static v)) (not (:tls v))
+                        (some #(and (ce-loc? %) (not (::uvar %)) (not (::gaddr %)) (not (::uref %)) (not (::svar %)))
+                              (tree-seq #(and (map? %) (not (ce-loc? %))) vals o)))
+               (throw (ex-info (str "not a constant: '&" (:name v) "' is not a constant expression (a pointer to an object of automatic storage duration in its value)")
+                               {:codegen/not-constant true :cx/sure true})))
              ;; (cpp-sweep: a constexpr variable's constant destruction, [expr.const]/7 of C++20: its destructor evaluated as
              ;; at its end, ce-destroy-cells!: cpp2a/constexpr-dtor3.C's W1 whose ~W1 meets inline assembly)
              (when (and (:cx-constexpr v) (map? o) (not (cx-non-literal (:ty v)))) (ce-destroy-cells! [(atom o)]))))
