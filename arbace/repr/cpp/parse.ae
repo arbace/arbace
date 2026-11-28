@@ -2666,7 +2666,24 @@
              (let [r (type-id-kind p :paren)]
                (seek! p save)
                (case r
-                 :true true
+                 ;; (cpp-read-tail: [expr.type.conv]/1, `(typename T::type{})` and `(typename T::type(x))` are a parenthesized
+                 ;; functional cast of a typename-specifier ([temp.res.general]/5), no cast: the type-id's qualified name followed
+                 ;; by a braced list or an argument list that starts no declarator; cpp2a/lambda-generic12.C's fold
+                 ;; `(typename S<x[Is]>::type{}, ...)`)
+                 :true (not (and (is-at? p 1 "typename")
+                                 (loop [k 2 d 0]
+                                   (let [^T u (nxt p k)]
+                                     (cond (identical? :eof (.-k u)) false
+                                           (> k 200) false
+                                           (and (pos? d) (or (t= u "<") (t= u "(") (t= u "["))) (recur (inc k) (inc d))
+                                           (and (pos? d) (or (t= u ">") (t= u ")") (t= u "]"))) (recur (inc k) (dec d))
+                                           (and (pos? d) (t= u ">>")) (recur (inc k) (max 0 (- d 2)))
+                                           (pos? d) (recur (inc k) d)
+                                           (t= u "<") (recur (inc k) 1)
+                                           (or (identical? :id (.-k u)) (t= u "::") (t= u "template")) (recur (inc k) d)
+                                           (t= u "{") true
+                                           (t= u "(") (let [^T w (nxt p (inc k))] (not (or (t= w "*") (t= w "&") (t= w "&&") (t= w "^"))))
+                                           :else false)))))
                  :false false
                  ;; ParseCXXAmbiguousParenExpression: a cast when a cast-expression follows the ), else an expression
                  (let [_ (skip-balanced! p)
