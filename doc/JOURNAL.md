@@ -25666,3 +25666,17 @@ Slice 7 finished on the WIP commits of 2026-11-27 (code unchanged since): std's 
 up to names; both controls differ), own-std over the 73 cases (abort.rs 6,401 -> 6,106 rustc's of 8,935, 2,829 own; eval/std.rs
 7,010 -> 6,715; no case all own), the wanted keys recorded (`inline-keys std|core|alloc --record`: 271, 896, 250). Next, by
 DECISION 600-1 (a): the backtrace crates' slices, addr2line first (`find_frames`' hidden type needs addr2line's own export).
+
+## 2026-11-28 — Rust C6: L2 over the closure, slice 8, addr2line and std's find_frames (queue 600, VM)
+
+addr2line's unit at abort.rs's 241 addr2line defines (test/rust/front/lib-unit-addr2line-targets.txt, from 596's census):
+4 rounds, its 8 items equal, L2 113 of 123. find_frames' hidden type, which std's symbolizer needs, was refused by addr2line's
+export; fixed in four commits (typeck.ae three: an inherent impl's predicates for an interface's function, a closure's deduced
+inputs normalized, nested opaque types in a defining body's output; core_check.ae one: another function's opaque type by its path
+and another root's closure in an exported body), probed at 1-5 keys each (/root/arbace-mac/.tmp/q600/logs/probe-a2l*.log).
+The nested definers' keys (find_function_or_location, find, dwarf_and_unit, find_range) added to addr2line's wanted keys by
+hand, as a build's `wanted` line would (their opaque types are layout refusals, not wanted callees). bin/rust-front: std's build
+reads the backtrace crates' exports. std's rounds 8 (2,129 -> 2,815 built); own tree 2,951 -> 3,665; own-std: abort.rs 6,106 ->
+5,392 rustc's of 8,935; no case all own. Checks once: compare's control, own's read-back and both controls, own-std. Alternative
+considered: inlining a nested definer's hidden type into the caller's entry (its closures are another body's: more builds per
+export); naming it by path and revealing at the run is what build-run already did for the crate's other opaque types.

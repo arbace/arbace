@@ -6318,3 +6318,17 @@ rounds 8 (build 2,027 -> 2,129 instances, 73 wanted keys left; core's wanted bod
 callees 1,837 equal, 325 items 261 equal; std **2,041 of 6,268 equal**; the own tree **2,951**; **abort.rs 6,401 -> 6,106 rustc's
 of 8,935** (2,829 own); eval/std.rs 7,010 -> 6,715. Left in std's export: `io::Error::new` (alloc's incoherent impl not in std's
 export interface), `fs_imp::FileAttr` and `AsRawFd` in std::fs, elf's `build_id` and `output_filename` (an unevaluated constant).
+
+### Slice 8: addr2line, and std's find_frames through it (queue 600)
+
+addr2line's unit (abort.rs's 241 defines: its 8 items, equal already, and 233 instances and copies of core's and alloc's
+generics) built at those targets: 4 rounds, L2 113 of 123 callees equal. Its export refused `Context::find_frames` and its
+closure; four fixes, one commit each: an inherent impl's function from an interface registers its impl's predicates
+(typeck.ae: `LoopingLookup::new_lookup`'s `F: FnMut(L::Output)`, the closure's signature), a closure's deduced inputs
+normalized (typeck.ae), a defining body's output's opaque types inside it each a hidden type variable (typeck.ae:
+`LookupResult<impl ..>`, the if's arms meet in the hidden type), and an exported body naming another function's opaque type
+(by its path, its definer's entry carrying its hidden type) or another typeck root's closure (core_check.ae). addr2line's
+export 15 bodies and 2 refused -> 34 and none; std's and the backtrace crates' builds read the backtrace crates' exports
+(bin/rust-front). std's rounds 8 (build 2,129 -> 2,815, L2 callees 2,438 of 2,920 equal, still growing slowly); std **2,642 of
+6,268 equal**; the own tree **3,665**; **abort.rs 6,106 -> 5,392 rustc's of 8,935** (3,543 own; addr2line's 233 -> 120);
+eval/std.rs 6,715 -> 6,001.
