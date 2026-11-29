@@ -1387,6 +1387,29 @@
         (and (map? t) (abi/floating? t) (number? v)) {:val (if (= 4 (long (abi/size-of t))) (double (float (double v))) (double v)) :ty t}
         :else {:val (if (= :bool (abi/bn t)) (if (zero? (long v)) 0 1) (long v)) :ty t}))
 
+;; (cpp-sema-inst (6), the checker) A non-type argument's text read for what its value alone does not show:
+;; - GNU's statement-expression with no expression statement last, `({})`, is of type void (the GCC manual, "Statements and
+;;   Declarations in Expressions"), which converts to no parameter's type ([temp.arg.nontype]/1, [expr.const]/12: GCC's "template
+;;   argument 1 is invalid"; parse/template22.C, template24.C);
+;; - a literal of an unsigned type (the parser spells a literal by its type, [lex.icon]/3: `0x8000000000000000LL` fits no long long,
+;;   so unsigned long long), negated or not, is an unsigned value ([expr.unary.op]/8: 2^n less the operand), whose conversion to a
+;;   signed parameter's type that cannot represent it narrows ([dcl.init.list]/7.4, [expr.const]/12 from C++11: other/vrp1.C's
+;;   mod<-0x8000000000000000LL> of a long long parameter).
+(defn- cx-value-arg-text! [f pt]
+  (when-let [^String t (and (sema/checking?) (seq? f) (= 'cpp/text (first f)) (string? (second f)) (map? pt) (second f))]
+    (when (re-matches #"\s*\(\s*\{\s*\}\s*\)\s*" t)
+      (throw (ex-info "codegen: could not convert an expression of type void to the parameter's type in a converted constant expression (a statement-expression's)"
+                      {:codegen/refused :conversion :cx/sure-drop true})))
+    (when-let [[_ neg digits] (and sema/*narrowing* (>= (long sema/*cxx-year*) 11) (abi/integral? pt) (not (abi/enum? pt)) (abi/signed? pt)
+                                   (re-matches #"\s*(-)?\s*([0-9]+)(?:ULL|ull|UL|ul|U|u|LLU|llu|LU|lu)\s*" t))]
+      (let [n (java.math.BigInteger. ^String digits)
+            m (.shiftLeft java.math.BigInteger/ONE 64)
+            u (if neg (.mod (.negate n) m) n)
+            mx (.subtract (.shiftLeft java.math.BigInteger/ONE (dec (* 8 (long (abi/size-of pt))))) java.math.BigInteger/ONE)]
+        (when (and (< (.bitLength n) 65) (pos? (.compareTo u mx)))
+          (throw (ex-info (str "codegen: narrowing conversion of '" (str/trim t) "' to the template parameter's type in a converted constant expression")
+                          {:codegen/refused :narrowing :cx/sure-drop true})))))))
+
 (declare template-arg-of)
 (defn- cx-transparent-alias
   "cpp-tpl2 (the checker): an alias template whose type is its target template's specialization by the alias's own parameters
@@ -1526,6 +1549,14 @@
                    (nil? f) "nullptr"
                    :else (fail :template "a pointer argument " (pr-str f)))
         text (str/trim text)
+        ;; (cpp-sema-inst (6), the checker: before C++17 a pointer parameter's argument is `& id-expression`, a name or a null
+        ;; pointer value, ignoring parentheses ([temp.arg.nontype]/1 of C++14, "excluding non-static class members"): a class
+        ;; member access, `(const char*) test.str`, is none -- GCC's "... is not a valid template argument";
+        ;; cpp0x/constexpr-template5.C)
+        _ (when (and (sema/checking?) (< (long sema/*cxx-year*) 17) (abi/ptr? pt)
+                     (re-matches #"(?:\(\s*[^()]+\)\s*)?&?\s*[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*\s*(?:\.|->)\s*[A-Za-z_]\w*.*" text))
+            (throw (ex-info (str "codegen: '" text "' is not a valid template argument of the pointer parameter (a class member access before C++17)")
+                            {:codegen/refused :template :cx/sure-drop true})))
         ;; (cpp-sema-inst, the checker: before C++17 a class prvalue, `B{}`, is no pointer parameter's argument whatever its
         ;; conversion functions ([temp.arg.nontype]/1 of C++14): GCC's "could not convert template argument 'B{}' to 'const
         ;; char*'", template/nontype-array1.C's Message<B{}>)
@@ -2208,7 +2239,8 @@
                    (catch arbace.lang.ExceptionInfo x (when (:cx/sure-drop (ex-data x)) (throw x)) nil)))
             (cx-class-object-arg scope f pt)
             (cx-member-pointer-arg scope f pt)
-            (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-form scope f)) (:name p) pt))))))
+            (do (cx-value-arg-text! f pt)
+                (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-form scope f)) (:name p) pt)))))))
 
 (defn- node-arg
   "A TemplateArgument node's argument for the parameter `p` (an explicit specialization's)."
@@ -3245,6 +3277,17 @@
             r)))))))
 
 (declare instantiate-fn)
+
+;; (cpp-sema-inst (6), the checker) The sure error of an overload set's explicit template arguments, `f<A>`, when every one of
+;; its templates refuses them surely and it has no other function: [temp.deduct.funcaddr]/1 with [temp.arg.explicit]/2 and
+;; [temp.deduct.general]/2, each template's deduction fails, so [over.over]/2 selects nothing and the conversion is ill-formed
+;; (cpp0x/constexpr-template5.C's testfunc<(const char*) test.str> before C++17); the first such error, or nil.
+(defn fnaddr-explicit-sure-error [e]
+  (when (and (sema/checking?) (:targs-text e) (seq (:tmpls e)) (empty? (:fns e)))
+    (let [errs (for [tid (:tmpls e)]
+                 (try (explicit-args (tmpl tid) (:targs-text e) (:targs-scope e)) nil
+                      (catch arbace.lang.ExceptionInfo x (if (:cx/sure-drop (ex-data x)) x ::unsure))))]
+      (when (every? #(instance? arbace.lang.ExceptionInfo %) errs) (first errs)))))
 
 (defn fnaddr-specs
   "The specializations of an overload set's function templates whose types match the function type `ft` the set's address
@@ -6000,7 +6043,16 @@
             (let [at sema/*at* saved (some-> at deref)]
               (try (let [i (binding [sema/*cutoff* Long/MAX_VALUE] (sema/global-init vid))]
                      (upd-var! vid assoc :ginit i))
-                   (catch arbace.lang.ExceptionInfo _ nil)
+                   ;; (cpp-sema-inst (6): a parenthesized initializer that is a pack expansion expanding to no expression leaves the
+                   ;; specialization with no initializer, from which [dcl.type.auto.deduct]/2 deduces nothing ([temp.variadic]/8's
+                   ;; empty expansion): GCC's "empty initializer ... 'auto'", at the template's declaration; cpp1y/var-templ60.C's
+                   ;; foo<> of `template<int... N> auto foo(N...);`)
+                   (catch arbace.lang.ExceptionInfo x
+                     (when (and sema/*on-refusal* (= "PackExpansionExpr" (:kind (first (kids pattern))))
+                                (re-find #"has no initializer" (str (ex-message x))))
+                       (sema/*on-refusal* (ex-info (str "codegen: declaration of 'auto " (:name pattern) "' has no initializer (an empty pack expansion)") {:codegen/refused :auto-noinit})
+                                          pattern))
+                     nil)
                    (finally (when at (reset! at saved))))))
           vid))))
 

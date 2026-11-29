@@ -709,7 +709,15 @@
    (let [b (ix p)
          g (and (is? p "::") (let [^T n (nxt p 1)] (or (identical? :id (.-k n)) (t= n "template") (t= n "operator") (t= n "~"))) (do (adv! p) true))]
      (loop [parts [] qe (if g (root-ent p) nil)]
-       (let [tkw (when (and (is? p "template") (or (identical? :id (tk (nxt p 1))) (is-at? p 1 "operator"))) (adv! p) true)
+       (let [tkw (when (and (is? p "template") (or (identical? :id (tk (nxt p 1))) (is-at? p 1 "operator")))
+                   ;; (cpp-sema-inst (6): the keyword template prefixes a name only after a nested-name-specifier or `.` /
+                   ;; `->` ([temp.names]/1's grammar, [temp.names]/5: nested-name-specifier `template` simple-template-id,
+                   ;; postfix-expression `. template` id-expression); `&template foo<2>` is none, GCC's "expected
+                   ;; primary-expression"; parse/template1.C)
+                   (when (and (empty? parts) (not g) (not member) (pos? (ix p))
+                              (not (#{"::" "." "->" "typename"} (.-s ^T (tok-at p (dec (ix p)))))))
+                     (soft-diag! p (ix p) "expected primary-expression before 'template'"))
+                   (adv! p) true)
              ^T t (cur p)
              first? (and (empty? parts) (not g))]
          (cond
@@ -2017,7 +2025,7 @@
       (and (= "InitListExpr" (:kind x)) (= :a (:t t))) (designate p t x)
       :else x)))
 
-(declare dependent-type? designate pack-indexed pack-index-diag! targ-nodes)
+(declare dependent-type? designate pack-indexed pack-index-diag! targ-nodes keep-decltypes!)
 
 (defn- class-type? [t]
   (and (#{:n :elab :tn} (:t t))
@@ -2549,7 +2557,11 @@
                                                         (and (= :lr (:t a)) (sema/same-class? e (sema/class-ent (:of a)))) :copy
                                                         :else nil)))))))
           ;; (its tokens' text kept: a macro's expansion has no text of its own in the file, G5)
-          (adv! p) (skip-balanced! p) (assoc (text-node p "TypeTraitExpr" b) :_text (tok-text p b (last-ix p))))
+          (adv! p) (skip-balanced! p)
+          ;; (cpp-sema-inst (6): the decltypes among its operands kept by their text as a decl-specifier's are, so the checker's
+          ;; trait reads `__is_same(int, decltype(s))` of a parameter s; a main file's alone: cpp2a/lambda-uneval12.C)
+          (when (and (main-tok? p b) (not (skim? p))) (keep-decltypes! p b (ix p)))
+          (assoc (text-node p "TypeTraitExpr" b) :_text (tok-text p b (last-ix p))))
       ;; builtins clang's AST has as expressions of their own, not calls: the converter writes them as their text
       (and (identical? k :id) (is-at? p 1 "(") (re-matches #"__(c11_|opencl_|scoped_|hip_)?atomic_[a-z_]+" s)
            (not (#{"__atomic_thread_fence" "__atomic_signal_fence" "__atomic_always_lock_free" "__atomic_is_lock_free"} s))
@@ -5202,6 +5214,37 @@
                              (not-any? #(t= (tok-at p %) "[") (range (inc db) (ix p))))
                     (when-let [i (first (filter #(t= (tok-at p %) "this") (range (inc db) (ix p))))]
                       (soft-diag! p (long i) "'this' may not be used in this context")))
+                ;; (cpp-sema-inst (6): [expr.prim.this]/3, `this` of a member function's declaration is a prvalue only "between the
+                ;; optional cv-qualifier-seq and the end of the function-definition, member-declarator, or declarator" and "shall
+                ;; not appear in any other context": a parameter's declaration outside any function body (*this-ok* nil), its type
+                ;; -- `int() noexcept(this->e())` -- among them, a lambda's aside: GCC's "invalid use of 'this' at top level", at
+                ;; it; cpp0x/noexcept59.C's f)
+                _ (when (and (nil? *this-ok*) (not (skim? p)) (main-tok? p (long (:b ds)))
+                             (not-any? #(t= (tok-at p %) "[") (range (long (:b ds)) db)))
+                    (when-let [i (first (filter #(t= (tok-at p %) "this") (range (long (:b ds)) db)))]
+                      (soft-diag! p (long i) "invalid use of 'this' at top level")))
+                ;; (cpp-sema-inst (6): and so an unqualified name of a non-static member function of the class in a noexcept-specifier
+                ;; of the parameter's type, which [expr.prim.id.general]/2 makes `(*this).e` (the class is the member's) where no
+                ;; `this` is: GCC's "cannot call member function ... without object" for a call, "invalid use of non-static member
+                ;; function" for the name alone ([expr.prim.id.general]/4), at it; cpp0x/noexcept58.C, noexcept59.C's g)
+                _ (when (and (nil? *this-ok*) (not (skim? p)) (main-tok? p (long (:b ds)))
+                             (= :class (sc/kind-of (sc/decl-scope (scope p)))))
+                    (let [^java.util.HashMap m (sc/names-of (sc/decl-scope (scope p)))
+                          hi (long db)]
+                      (loop [k (long (:b ds))]
+                        (when (< k hi)
+                          (if (and (t= (tok-at p k) "noexcept") (t= (tok-at p (inc k)) "("))
+                            (let [c (long (or (angle-paren-close p (inc k)) hi))]
+                              (doseq [j (range (+ k 2) (min c hi))
+                                      :let [^T t (tok-at p j) e (when (identical? :id (.-k t)) (.get m (.-s t)))]
+                                      :when (and (map? e) (= :fn (:k e)) (not (:static e)) (not (:tmpl e))
+                                                 (not (#{"." "->" "::" "&" "~"} (ts (tok-at p (dec j)))))
+                                                 (not (t= (tok-at p (inc j)) "::")) (main-tok? p j))]
+                                (soft-diag! p j (if (t= (tok-at p (inc j)) "(")
+                                                  (str "cannot call member function '" (.-s t) "' without object")
+                                                  (str "invalid use of non-static member function '" (.-s t) "'"))))
+                              (recur (inc c)))
+                            (recur (inc k)))))))
                 ;; (cpp-read, 2026-11-22: [dcl.fct.default]/7-9, an enclosing function's local variable or parameter in a default
                 ;; argument (a lambda's or a local declaration's): GCC's "local variable 'x' may not appear in this context", at the
                 ;; name; an unevaluated operand's aside)
