@@ -28245,3 +28245,15 @@ Alternatives considered: running the C stubs in the runtime's process (oicapi is
 fixed larger GOMEMLIMIT for every light run (the batch's four jobs and the gate's admission; the watcher raises it only for large heaps);
 GOGC=100 (more cycles for the small programs, whose limit already gives them room); counting Go's cycles by NumGC as oi does (the canary's
 counting kept, its replacement made conditional: the smaller change to the GC rows' behaviour).
+
+## 2026-11-29 — OCaml's light AOT level: ast-invariants and subarraystub recorded (oc-speed-1129): AOT 604 / 0 / 3 -> 606 / 0 / 1
+
+The user's decision of 2026-11-29 ("Record, weekly rotation"), continued. One `bin/oi check --aot --record --only-list` run (O2J_JOBS 3,
+heavy lock 14 GiB) of the regression's 120 rows, scoped as the coordinator asked (the c-api and bigarray rows, every row with C stubs, the
+GC-observing rows of oc-tail-1129's regression, the compiler-libs rows, tool-ocamldoc/t01) with ast-invariants/test and
+lib-bigarray/subarraystub: all 120 pass; the negative controls compare-vs-evaluation-order, capi-test1-vs-test2,
+cthread-parallel-vs-systhreads and re-test-vs-caml differ. ast-invariants 3,602.0 s of CPU, subarraystub 2,496.2 s ("OK": the canary's fix
+holds over its 41,001 calls), both under the caps of their alone runs (5,450 and 3,860 s, weekly). Gains measured beside them:
+tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 before), globroots_sequential 2,392.2 s (3,646.4 before). The rows' records written into a
+second worktree's tree at the merge with next (the first still runs the suite's part of the regression). bin/reap --record: OCaml AOT
+604 / 0 / 3 -> 606 / 0 / 1; bin/crops-score --record: completeness 0.9988 -> 0.9996 (--judge --strict: 0 problems); records-check 0 problems; markers ok. test_uutf's record follows.

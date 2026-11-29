@@ -5626,3 +5626,12 @@ light runtime's (jdk/ocaml), the light runner's host (test/ocaml/o2j/host.ae) or
   evaluation_order, O2J_JOBS 1, under the heavy lock at 6 GiB): pass in 3,693.2 s of CPU, the control differs as it must; its aot-slow.edn
   line gone. bin/reap --record: OCaml AOT 603 / 0 / 4 -> 604 / 0 / 3; bin/crops-score --record: completeness 0.9984 -> 0.9988 (--judge
   --strict: 0 problems); records-check 0 problems, markers ok.
+- **Recorded with the regression: ast-invariants/test and lib-bigarray/subarraystub.** One `bin/oi check --aot --record --only-list` run (O2J_JOBS
+  3, under the heavy lock at 14 GiB) of the passing rows the changed C API path, the canary's replacement and the memory watcher can
+  reach (the coordinator's scope: the c-api and bigarray rows, every row whose test has C stubs, the GC-observing rows of oc-tail-1129's
+  regression (weak-ephe-final, statmemprof, gc-roots, lib-marshal, callback, the threads), the rows that link compiler-libs, tool-ocamldoc/t01
+  for ocamldoc's five) with the two slow rows: 120 programs, all pass by their own verdicts; the negative controls compare-vs-evaluation-order,
+  capi-test1-vs-test2, cthread-parallel-vs-systhreads and re-test-vs-caml differ, as they must. ast-invariants 3,602.0 s of CPU and
+  subarraystub 2,496.2 s ("OK"), both under their caps from the alone runs (5,450, 3,860). Beside them the watcher's and the C path's gains:
+  tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 at oc-design), gc-roots/globroots_sequential 2,392.2 s (3,646.4 at oc-tail-1129's
+  record). Their aot-slow.edn lines gone. bin/reap --record: OCaml AOT 604 / 0 / 3 -> 606 / 0 / 1; completeness 0.9988 -> 0.9996.
