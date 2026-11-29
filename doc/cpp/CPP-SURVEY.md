@@ -13842,6 +13842,101 @@ n/a candidates (for the user), GCC's recovery or rules the standard does not mak
   cascade of the first, which the own front end reports: f's parameter V<Is...> erroneous, so `f(V<long>())` matches nothing in
   GCC's recovery; the enumeration `template<int> enum { e };` dropped, so A::e names nothing.
 
+### (2) cpp-last-e, the "Left" list continued (2026-11-29; branch `cpp-last-e-1129` from mac/cpp-tmpl-b-1129 `afc7ec280` with mac/next `c1c88956a` merged)
+
+The first part's "Left" rows, then the counted clang-pass rows the own record still fails among variadics, alias templates,
+instantiation and the parser, by dm triage against the record at `c1c88956a` (.tmp/an/tri.*.out). Each rule from the standard's text
+(the GCC 15.2 manual's for a GNU builtin, OpenMP 5.2's for its directive), GCC's messages for their words only; the checker's alone
+(`checking?`) unless named:
+
+- Local classes (`e60f8f7d2`): a function parameter pack's element, whose parameter is unnamed (elementwise's `:pos -1` entry), named
+  in a local class's member function is a local entity not odr-usable there ([basic.def.odr]/10 with [class.local]/1), as a named
+  parameter already was: cpp0x/error1.C's `f(x...)` in foo<4>'s local A.
+- Declarators (`e60f8f7d2`, parse.ae): [dcl.fct]/11 by the declarator's own suffixes (returns-fn-or-arr: a function suffix applied to a
+  function or array type, `A(int)()`, `int g()[3]`, through no pointer or reference): GCC's "declared as function returning a
+  function", at the name; such a declarator in a class is no constructor's ([class.ctor.general]/1: the ptr-declarator the class's
+  name alone), so it declares nothing and the class keeps its implicit constructors -- parse/crash41.C's line 8, `b ? a : 0` with no
+  A(int), is then the definition-time check's error.
+- Friends' exception specifications (`e60f8f7d2`, `83877e2ce`, template.ae's cx-friend-exc-spec!): [temp.friend]/1 with
+  [except.spec]/4 and /13, a friend function template declared in a class template's specialization redeclares its namespace's
+  template of the same head and type ([temp.over.link]/4-6, sym-sig's signatures compared without their parameters' ids); its
+  exception specification is then needed, instantiated with the class's arguments, its function parameters in scope
+  (fn-type-scope), and compared with the namespace's (sema's cx-noexcept-sure: true, false or not known): cpp0x/noexcept39.C's foo2 in
+  C<int>. Not re-entered from the classes its signatures name, nor for a specialization whose arguments hold a template template
+  parameter (concepts/template-parm12.C's B<Q> had recursed to the stack's end at b1, fixed at `83877e2ce`).
+- Variadic templates of templates (`e60f8f7d2`): a template template parameter pack expanded alone in a partial specialization's
+  arguments, `metatuple<add_pointer, Metafunctions...>`, is the pack's pattern ({:k :ttp :pack true}) taking the remaining arguments,
+  templates each ([temp.variadic]/5, [temp.deduct.type]/9) -- before, the declaration was dropped and its template's name poisoned;
+  an explicit specialization's pack arguments kept by the parser (:_elems; a template template argument's name :_tname) and keyed as
+  the pack they are ([temp.expl.spec]/1: `template<> struct mv<int>` had been keyed mv<>, a false "static assertion failed" in valid
+  code, for every variadic template's explicit specialization, the code generator's too); in partial ordering an argument that was a
+  pack expansion against a parameter that is none fails the deduction ([temp.deduct.type]/9, *partial-ordering*); two class
+  templates deduced for one template template parameter a sure conflict; more than one matching partial specialization and none more
+  specialized than the others an ambiguous use ([temp.spec.partial.match]/1.2), judged when sure (cx-sure-ambiguous?: a main file's
+  template, every other partial surely missing, the matched ones' arguments plain and unconstrained): cpp0x/variadic20.C's lines 40
+  and 42, GCC's "ambiguous template instantiation".
+- Out-of-line members (`e60f8f7d2`): [temp.class.general]/3, the class template's name in a member's definition is followed by the
+  template-head's parameters in order; arguments that are those parameters' names but not all of them in order, matching no partial
+  specialization, name no class template: parse/fused-params1.C's `template <int N,int M,typename T> void A<N,T>::foo`, the
+  declaration then dropped.
+- `83877e2ce`: OpenMP 5.2's declare simd directive (§7.7, its C/C++ syntax) is followed by a function's declaration or definition or by
+  another declare simd directive, under -fopenmp (diag.ae's pragmas: parse/pr96258.C's directive at the file's end); a qualified name
+  before a declaration's type or name, `A< struct B { }* >::SomeNonSense int y;`, is its type-specifier ([dcl.type.simple]/2), naming
+  no type, the error at the name, not at the next token (parse/no-type-defn1.C); a handler's copy of the exception object
+  ([except.handle]/15) refused at the handler, not the try statement (parse/crash68.C); a pack expansion's using-declarators naming
+  type members of different types, two corresponding declarations of one name ([namespace.udecl]/1, [basic.scope.scope]/4;
+  cpp1z/using6.C's `using typename T::type ...;` of C<B1, B2>).
+- `3984e2b21`: std::initializer_list's interface checks C++11's ([support.initlist]; parse/crash63.C under -std=c++98); under
+  -std=c++98 a braced list initializes an aggregate or a scalar alone (C++03's [dcl.init]/12-14 with [dcl.init.aggr]/1): GCC's "in C++98
+  'd' must be initialized by constructor, not by '{...}'" (crash63.C's line 8); a simple-declaration's or member-declaration's
+  declarator with ptr-operators and no declarator-id ([dcl.decl.general]/1, parse.ae): "expected unqualified-id before ';' token"
+  (cpp1y/pr85076.C's `template<typename> struct A*;`); __builtin_speculation_safe_value (the GCC 15.2 manual's "Other Built-in
+  Functions": one or two arguments, the first integral or a pointer, its type the result's) and a partial specialization's
+  decltype whose operand names none of its parameters and surely fails, the declaration's error ([temp.res.general]/6, sema's
+  *cx-partial-reg*), the partial specialization then not declared (template/builtin-speculation-overloads5.C, no redefinition of
+  the two); a pointer or reference parameter's default naming a variable or function, that entity ([temp.arg.nontype]/2 with
+  [temp.param]/10; decl-arg, not a constant value: cpp0x/pr58046.C's `typename enable_if<...>::type*& = enabler`, then "no match for
+  'operator='" of a_i = a_d).
+
+Checks (the dg-error part by the own front end, `--front native --only LIST`, from the detached worktree .tmp/reg at the batch's
+commit, outside the heavy lock, 4 threads, one run at a time; each list the batch's candidates and the recorded passes its rules can
+reach, found by grep, .tmp/an/b*.txt): b1 at `85c997b34` (653 files: local classes, declarators with two suffixes, friends with
+exception specifications, template template parameters and packs, explicit specializations of variadic templates, "ambiguous", the
+first part's 12 rows): 4 gained of mine (and the first part's 10 not recorded yet), 1 lost (concepts/template-parm12.C, the friend
+rule's recursion, fixed at `83877e2ce`); b2 at `b532256b1`, the tree of `83877e2ce` (122 files: out-of-line members of class
+templates, OpenMP pragmas, "does not name a type", pack using-declarations, b1's candidates and template-parm12.C): 9 gained, 0 lost;
+b3 at `4ce921c34`, the tree of `3984e2b21` less the default rule (112 files: every recorded pass under -std=c++98 or gnu++98,
+initializer_list, `T *;` declarations, partial specializations with decltype): 3 gained, 0 lost; b4 at `e021c269a` (4 files, pointer
+and reference parameters' defaults): 1 gained (pr58046), 0 lost; b4b (expr/ptr-comp2.C): 0 lost. The dg negative control, its pair
+alone at `e021c269a`: dr2082-vs-dr1423 failing as it must. 13 rows more in test/cpp/sema-pass-tmpl-b.txt (25 in all); the records,
+the matrix and the scores are the integration's. The explicit specialization's arguments, the parser's :_elems and :_tname, are the
+code generator's too (node-arg): the integration's run checks see it first.
+
+Left (read, not done; each its cause): cpp0x/alias-decl-62.C -- by [temp.inst]/2 and /4 the lookup `typename d::e` with d = h<int,
+int>::i, a member class declared and not defined yet, needs i complete, so i's definition is instantiated there, out of the
+enclosing instantiation's order; its `j k;` then names h<int, int>::j, whose declaration is the one under instantiation (not yet a
+member), an error inside i's instantiation, outside the immediate context of b<i>'s partial specialization's substitution
+([temp.deduct.general]/8's note): a hard error at line 18, no substitution failure -- the checker instantiates no member class's
+definition on demand and treats a substitution's member errors as the candidate's drop; cpp0x/enum11.C (the return type's `A::Mask |
+B::Mask` needs [over.match.oper]/3's candidates, the operator template itself for two enumerators, so its own substitution again
+until -ftemplate-depth=10: the text evaluator folds `|` without overload resolution); cpp0x/initlist-opt1.C (the error is in
+<list>'s instantiated bodies, construct_at's copy through the deleted constructor; the container's own requirement is a
+precondition, [container.reqmts], no diagnostic the standard asks before the instantiation); cpp0x/initlist-template2.C (the partial
+specialization's argument `typename A<F<X>{}()>::type` is no form the registration resolves while X is dependent, so the partial is
+dropped; matching F<true, int> would need F<true> -- the specialization under selection, incomplete -- in an expression needing it
+complete, a sure substitution failure, then the undefined primary's incomplete type); cpp1y/pr61636-3.C ([temp.dep.general]/4: a
+dependent base's members are not found by unqualified lookup, which the checker does not model); parse/access14.C (access to `&A::j`
+in a template argument at namespace scope, and to the private member template B<...>::D, unchecked); cpp1z/decomp35.C,
+cpp1y/auto-fn27.C, parse/error15.C, parse/pr34758.C (read only).
+
+n/a candidates (for the user):
+- parse/ambig10.C: line 15, `A(value<0>());`, is by [stmt.ambig]/1 a declaration ("the statement is a declaration"; /3: "a statement
+  disambiguated as a declaration may be an ill-formed declaration"), its declarator-id the template-id value<0> ([temp.names]/3: `<`
+  after a name lookup finds a template), which [dcl.meaning.general]/1 allows only in an explicit specialization, explicit instantiation
+  or friend: an ill-formed declaration, an error on line 15 that the test expects none of. GCC and clang take it for an expression
+  (clang's tentative parse admits no template-id as a declarator-id), and the own front end's reading of it as a declaration of
+  `value` is what made line 16's extra error. No rule of the standard's text makes line 15 an expression.
+
 ## As built: cpp-sema-rest3, the own front end's non-template groups, third part (2026-11-29; branch `cpp-sema-rest3-1129` from mac/next `e807de821` with mac/cpp-sema-rest-1129 `edd3f1a30` merged)
 
 The counted clang-pass rows left after cpp-sema-rest's two parts (355 of the 453 candidates its triage listed, less its 73 and the rows
