@@ -4813,6 +4813,19 @@
                  (seek! p save)
                  r))))))
 
+;; (cpp-tmpl-b, the parser: a name a lookup scope finds only in an enclosing class of its class -- a nested class's member function
+;; naming the enclosing class's member, [basic.lookup.unqual]/? (the enclosing class's scope searched after the nested class's) --
+;; is no member of the class whose `this` the body has: no implicit this-> ([class.mfct.non.static]/2 with [expr.prim.id.general]/3,
+;; the member of a class the nested class does not derive from); its entity, so the name is found and not searched further)
+(defn- lookup-own
+  "The entity `nm` names in the :lookup scope `s`'s own class (its bases included), not in the class's enclosing classes; when it
+  names one only there, that entity marked :outer."
+  [^Scope s ^String nm]
+  (let [cs (:scope (sc/ent-of s))]
+    (if (instance? Scope cs)
+      (or (sc/find-in cs nm) (when-let [e (sc/find-in s nm)] (assoc e :outer true)))
+      (sc/find-in s nm))))
+
 (defn- member-name?
   "Whether `nm`, looked up from the cursor's scope, is a non-static member of the class being defined (or of an
   out-of-class member's class), not a name of a scope inside it."
@@ -4825,7 +4838,7 @@
         ;; (cpp-rt-own: a namespace's lookup scope, a namespace member defined outside it, holds no member: its name is no class's)
         :lookup (if (= :ns (:k (sc/ent-of s)))
                   (if (sc/find-in s nm) false (recur (sc/parent-of s)))
-                  (let [e (sc/find-in s nm)] (and e (#{:var :fn} (:k e)) (not (:static e)))))
+                  (let [e (lookup-own s nm)] (and e (not (:outer e)) (#{:var :fn} (:k e)) (not (:static e)))))
         (if (.get ^java.util.HashMap (sc/names-of s) nm) false (recur (sc/parent-of s)))))))
 
 (defn- in-body-member?
@@ -4842,8 +4855,8 @@
         ;; (cpp-rt-own: a namespace's lookup scope, fs_ops.cc's `fs::copy(...)` calling `copy(from, to, options, ec)`, is no class's)
         :lookup (if (= :ns (:k (sc/ent-of s)))
                   (if (sc/find-in s nm) false (recur (sc/parent-of s) body))
-                  (let [e (sc/find-in s nm)]
-                    (and (or body (nil? (:k (sc/ent-of s)))) e (#{:var :fn} (:k e)) (not (:static e)) (not (:enumerator e)) (not (:anon e)) (not (:unres e)) (not (:tmpl e)))))
+                  (let [e (lookup-own s nm)]
+                    (and (or body (nil? (:k (sc/ent-of s)))) e (not (:outer e)) (#{:var :fn} (:k e)) (not (:static e)) (not (:enumerator e)) (not (:anon e)) (not (:unres e)) (not (:tmpl e)))))
         (if (.get ^java.util.HashMap (sc/names-of s) nm)
           false
           (recur (sc/parent-of s) (or body (contains? #{:fparams :block} (sc/kind-of s)))))))))

@@ -3080,9 +3080,20 @@
   (let [sig (sym-sig t)
         all (:ps sig)
         pk (when (= :pack-exp (:k (last all))) (last all))
-        ps (if pk (vec (butlast all)) all)
-        tid (:id t)
         explicit-b (into {} (map-indexed vector explicit))
+        ps (if pk (vec (butlast all)) all)
+        ;; (cpp-tmpl-b, the checker: a function parameter pack not at the end of the list is a non-deduced context
+        ;; ([temp.deduct.type]/5.7) whose type is never deduced ([temp.deduct.call]/1): with none of its packs given explicitly it
+        ;; is deduced empty ([temp.arg.explicit]/4) and takes no argument, the arguments matched to the parameters after it --
+        ;; cpp0x/variadic-nondeduce1.C's f(0,0,0) for `f(T..., int, T...)`, T deduced int, int from the trailing pack, whose
+        ;; specialization f(int, int, int, int, int) takes no three arguments)
+        ps (if (sema/checking?)
+             (vec (remove (fn [P] (and (map? P) (= :pack-exp (:k P))
+                                       (let [packs (distinct (keep #(when (and (map? %) (:pack %) (= (:id t) (:tid %))) (:i %)) (tree-seq coll? seq (:of P))))]
+                                         (and (seq packs) (not-any? #(contains? explicit-b %) packs)))))
+                          ps))
+             ps)
+        tid (:id t)
         b (atom explicit-b)
         ;; (CX12, the checker) the template parameters of parameters that are non-deduced contexts by the program's own
         ;; argument ([temp.deduct.call]/1: a braced list for a P that is no initializer_list nor array; /6: an overload
@@ -3178,8 +3189,13 @@
                                           ;; cx-no-spec-identified?: still an overload set, cpp0x/variadic-ex3.C's `f<void>(f<int>)`)
                                           (do (when-let [i (and (sema/checking?) (or (nil? (:targs-text e)) (cx-no-spec-identified? e)) (bare-tparam P))] (swap! nondeduced conj i)) true)))]
                       (if-let [fs (let [es (if (= :fnaddr (:op e)) (:set e) e)]
-                                    (when (and (sema/checking?) (= :fnset (:op es)) (empty? (:tmpls es)) (not (:obj es)) (nil? (:targs-text es))
-                                               (every? #(let [g (sema/fnd %)] (and g (abi/fn? (:ty g)) (or (not (:cls g)) (:static g)))) (:fns es))
+                                    ;; (cpp-tmpl-b: the address `&f` of an unqualified name of a set holding non-static member functions
+                                    ;; too, implicitly this->f or an enclosing class's: no pointer to member, [expr.unary.op]/4, each such
+                                    ;; member tried by its function type as the others, [temp.deduct.call]/2.2 and /6 --
+                                    ;; template/dependent-expr5.C's bindb(&barf), bindm(&barf))
+                                    (when (and (sema/checking?) (= :fnset (:op es)) (empty? (:tmpls es)) (nil? (:targs-text es))
+                                               (or (not (:obj es)) (= :fnaddr (:op e)))
+                                               (every? #(let [g (sema/fnd %)] (and g (abi/fn? (:ty g)) (or (not (:cls g)) (:static g) (= :fnaddr (:op e))))) (:fns es))
                                                (>= (count (distinct (map #(:ty (sema/fnd %)) (:fns es)))) 2))
                                       (distinct (:fns es))))]
                         ;; (cpp-sema-tmpl, the checker: [temp.deduct.call]/6.2, an overload set of functions, no template among
@@ -3222,11 +3238,16 @@
                           ;; member by member, the one that deduces used, none or several a non-deduced context
                           (and (sema/checking?) (= :mptr-fnset (:op e)))
                           (let [snap @b
-                                oks (keep (fn [fid] (reset! b snap)
-                                            (when-let [[P A tdf] (adjust-for-deduction P (sema/mptr-fn-node fid) tid)]
-                                              (when (deduce-by-type-match b tid P A tdf :none) @b)))
-                                          (:fns e))]
+                                ;; (cpp-tmpl-b: the set's static members too, each a pointer to function, :cx-statics)
+                                arg-of (fn [[k fid]] (if (= k :s) {:op :fnaddr :fn fid :ty (abi/ptr (:ty (sema/fnd fid))) :cat :pr :one true} (sema/mptr-fn-node fid)))
+                                oks (keep (fn [m] (reset! b snap)
+                                            (when-let [[P A tdf] (adjust-for-deduction P (arg-of m) tid)]
+                                              (when (binding [*sure* nil *unsure* nil] (deduce-by-type-match b tid P A tdf :none)) @b)))
+                                          (concat (map #(vector :m %) (:fns e)) (map #(vector :s %) (:cx-statics e))))]
                             (reset! b (if (= 1 (count oks)) (first oks) snap))
+                            ;; (cpp-tmpl-b: two or more deducing, a bare parameter is a non-deduced context, [temp.deduct.type]/5.5.1;
+                            ;; template/dependent-expr5.C's bind(&foo::barf))
+                            (when (and (>= (count oks) 2) (bare-tparam P)) (swap! nondeduced conj (bare-tparam P)))
                             true)
                           ;; (cpp-rt-own: a braced list for std::initializer_list<P'> (cv, a reference to it), [temp.deduct.call]/1:
                           ;; P' deduced from each element in turn, memory_resource.cc's `std::min({max_blocks, __opts.max_blocks_per_chunk,
@@ -7132,6 +7153,22 @@
                (when (and (sema/sure-failure? e) (not (:cx/reported (ex-data e))))
                  (h e (or (:cx/node (ex-data e)) init)))))))))
 
+;; cpp-tmpl-b (the checker): [temp.over.link]/5 with [basic.def.odr]/14: two expressions involving template parameters are
+;; equivalent only when two definitions holding them would satisfy the one-definition rule, each name looked up referring to the
+;; same entities; a call's unqualified function name in a decltype of the signature whose lookup finds another set of functions at
+;; the later declaration (a function of that name declared between them) makes the expressions not equivalent and the
+;; declarations two templates -- cpp0x/overload5.C's `decltype(T() + f(0)) g()` before and after `char f(int);`, g<int>()
+;; ambiguous. The lookups of a main file's declaration, by name: {name #{entity}}.
+(defn- cx-decltype-lookups [scope ^String qt]
+  (when (and qt (str/includes? qt "decltype"))
+    (let [nms (distinct (map second (re-seq #"(?<![\w:.>])([A-Za-z_]\w*)\s*\(" (str/join " " (map first (re-seq #"decltype\s*\((.*)" qt))))))]
+      (not-empty
+        (into {} (keep (fn [nm] (when-not (#{"decltype" "sizeof" "alignof" "noexcept" "typeid" "static_cast" "const_cast" "reinterpret_cast" "dynamic_cast"} nm)
+                                  (let [es (try (binding [sema/*on-refusal* nil] (sema/lookup scope nm)) (catch Exception _ nil))
+                                        fs (set (keep #(when (or (= :fn (:e %)) (and (= :tmpl (:e %)) (= :fn (:tk %)))) [(:e %) (:id %)]) es))]
+                                    (when (seq fs) [nm fs]))))
+                       nms))))))
+
 (defn- cx-lambda-in-signature?
   "cpp-read-tail3 (the checker): whether a function template's type text `qt` or its template parameters' types or defaults
   `ps` hold a lambda-expression (a lambda-introducer followed by its declarator or body)."
@@ -7319,11 +7356,18 @@
           ;; functionally equivalent are ill-formed, no diagnostic required (/7), and a call naming both ambiguous, as GCC's;
           ;; cpp2a/lambda-uneval2.C's foo, spam)
           lam-sig? (cx-lambda-in-signature? qt (tparams n))
+          ;; (cpp-tmpl-b: a main file's declarations whose decltype's function names find other functions, cx-decltype-lookups)
+          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt))
           old (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                 (= (map (juxt :kind :qt :pack) (tparams n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
-                                (same-cons? (:id %)))
+                                (same-cons? (:id %))
+                                (let [ol (:cx-dlookups (tmpl (:id %)))]
+                                  (or (nil? dlk) (nil? ol) (every? (fn [[nm fs]] (or (not (contains? ol nm)) (= fs (get ol nm)))) dlk))))
                        (:id %))
                     named)
+          lam-sig? (or lam-sig? (and dlk (some #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
+                                                     (:cx-dlookups (tmpl (:id %))) (not= (:id %) old))
+                                               named)))
           ;; a functionally equivalent redeclaration spelled otherwise ([temp.over.link]/5; G4: <type_traits>'s
           ;; `_Require<...> swap(_Tp&, _Tp&)` and <bits/move.h>'s `typename enable_if<...>::type swap(...)`): the same
           ;; signature with the template's own parameters
@@ -7422,7 +7466,8 @@
           (swap! *tmpls* assoc tid {:id tid :tk :fn :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
                                     :pos (:_b n) :insts {} :constraint (:requiresClause n)
                                     ;; (the rest of CP313 (a): a member template's access, its specializations')
-                                    :access (when (:cls scope) sema/*member-access*)})
+                                    :access (when (:cls scope) sema/*member-access*)
+                                    :cx-dlookups dlk})
           (cx-alias-pack-check! (tmpl tid))
           (cx-pack-signature-check! (tmpl tid))
           (cx-cast-signature-check! (tmpl tid))

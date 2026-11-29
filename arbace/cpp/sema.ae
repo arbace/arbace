@@ -9438,8 +9438,13 @@
                                (or (:cx-sure-none e)
                                    (when-let [ts (:cx-tset e)] (when-let [h (:fnaddr-sure-none? @hooks)] (h ts (:to mt))))))
                       (fail :overload "no matches converting function '" (or (:name (:cx-tset e)) "") "' to the pointer to member's type"))
-                  ok (filter #(let [n (mptr-fn-node %)] (= (:to (:ty n)) (:to mt))) fns)]
-              (if (and (abi/mptr? mt) (seq ok)) (mptr-fn-node (first ok)) (rv e)))
+                  ok (filter #(let [n (mptr-fn-node %)] (= (:to (:ty n)) (:to mt))) fns)
+                  ;; (cpp-tmpl-b: a static member of the set for a pointer to function, :cx-statics)
+                  sok (when (and (abi/ptr? mt) (abi/fn? (abi/unq (:to mt))))
+                        (filter #(= (:ty (fnd %)) (abi/unq (:to mt))) (:cx-statics e)))]
+              (cond (and (abi/mptr? mt) (seq ok)) (mptr-fn-node (first ok))
+                    (seq sok) {:op :fnaddr :fn (first sok) :ty (abi/ptr (:ty (fnd (first sok)))) :cat :pr}
+                    :else (rv e)))
             e)
         from (abi/unq (:ty e)) to (abi/unq t)]
     (cond
@@ -10007,6 +10012,9 @@
       ;; (queue 380: &f of an overload set, its set's function the parameter's type matches, an exact match, [over.ics.scs]/3)
       (and (= :fnaddr (:op e)) (:set e) (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))) (fn-matching (:set e) (:to (abi/unq pt))))
       {:rank 0}
+      ;; (cpp-tmpl-b, the checker: &C::f's static member of the parameter's function type, [over.over]/1, an exact match; :cx-statics)
+      (and (= :mptr-fnset (:op e)) (seq (:cx-statics e)) (abi/ptr? (abi/unq pt)) (abi/fn? (abi/unq (:to (abi/unq pt)))))
+      (when (some #(= (:ty (fnd %)) (abi/unq (:to (abi/unq pt)))) (:cx-statics e)) {:rank 0})
       :else (let [r (std-rank e (:ty (rv e)) pt)
                   ft (abi/unq (:ty (rv e))) tt (abi/unq pt)]
               ;; [over.ics.rank]/3.2.6: a pointer's qualification adjustment ranks behind the identity
@@ -16889,9 +16897,14 @@
                           ;; (cpp-ce2, the checker: the member for the constant evaluator, ce-eval's :mptr-data)
                           (checking?) (assoc :cx-cls (:cls e) :cx-i (:i e))))
                :fn (let [fs (mapv :id (filter #(= :fn (:e %)) es))
-                         ms (filter #(let [f (fnd %)] (and (:cls f) (not (:static f)))) fs)]
+                         ms (filter #(let [f (fnd %)] (and (:cls f) (not (:static f)))) fs)
+                         ;; (cpp-tmpl-b, the checker: the set's static member functions beside, [expr.unary.op]/4 with [over.over]/1:
+                         ;; &C::f of a set holding static members is a pointer to function when one of them is selected --
+                         ;; template/dependent-expr5.C's bindb(&foo::barf) of `void barf(); static void barf(int);`)
+                         ss (when (checking?) (filter #(let [f (fnd %)] (and (:cls f) (:static f) (abi/fn? (:ty f)))) fs))]
                      (when (seq ms)
-                       {:op :mptr-fnset :fns (vec ms) :ty {:k :overload} :cat :pr}))
+                       (cond-> {:op :mptr-fnset :fns (vec ms) :ty {:k :overload} :cat :pr}
+                         (seq ss) (assoc :cx-statics (vec ss)))))
                ;; (cpp-sema-inst (5), the checker: &C::f<args> or &C::f of member function templates alone, [expr.unary.op]/3 with
                ;; [over.over]: a pointer to member of the one specialization the written arguments identify -- its template the most
                ;; specialized, the constraints satisfied, fnaddr-explicit-specs' -- or, without them, the set kept for the target
