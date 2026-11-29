@@ -16959,6 +16959,16 @@
              (abi/arr? (abi/unq (abi/non-ref (or (:ty (first args)) {})))))
     (fail :array-init "array must be initialized with a brace-enclosed initializer")))
 
+(defn- cx-il-header!
+  "cpp-sema-rest3 (the checker): `auto x = {...};` deduces std::initializer_list<P>, which [dcl.init.list]/2 does not predefine: a
+  unit that declares no std::initializer_list before the use is ill-formed, GCC's \"deducing from brace-enclosed initializer list
+  requires '#include <initializer_list>'\"; cpp0x/missing-initializer_list-include.C."
+  []
+  (when (and (checking?)
+             (empty? (filter #(= :tmpl (:e %)) (try (lookup-qualified *root* ["std" "initializer_list"] true)
+                                                    (catch arbace.lang.ExceptionInfo _ nil)))))
+    (fail :auto-deduce "deducing from brace-enclosed initializer list requires '#include <initializer_list>'")))
+
 (defn- cx-il-deduce-mixed!
   "cpp-sema-rest3 (the checker): `auto x = {a, b, ...};` deduces std::initializer_list<P> from each element, [dcl.type.auto.deduct]/4
   with [temp.deduct.call]/1: elements of two different types (after the array-to-pointer and function-to-pointer conversions and
@@ -17014,6 +17024,7 @@
         ;; one type, as a braced range-for range does; it had deduced the first element's type and refused the list as "excess
         ;; elements in scalar initializer", a false error: asan/pr117845.C; elements of different types or no <initializer_list>
         ;; left to the deduction below, the refusal over auto unreported as before)
+        _ (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (not (header-node? n))) (cx-il-header!))
         il (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (seq (:items pre)))
              (let [ts (distinct (map #(abi/unq (:ty (rv %))) (:items pre)))
                    te (first (filter #(= :tmpl (:e %)) (lookup-qualified *root* ["std" "initializer_list"] true)))]
@@ -19353,6 +19364,7 @@
     ;; unit no longer stopped at an earlier refusal)
     (when (and (checking?) (:cx-decl v) (map? init) (= "InitListExpr" (:kind init)) (not (#{"list" "call"} (:init-style v)))
                (re-find #"^(?:\s*(?:static|const|constexpr|inline|extern|volatile|thread_local)\b)*\s*auto\b" (or (node-text (:cx-decl v)) "")))
+      (cx-il-header!)
       (cx-il-deduce-mixed! (try (analyze ctx init) (catch arbace.lang.ExceptionInfo _ nil)))
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
     (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom []))]
