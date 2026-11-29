@@ -6352,8 +6352,13 @@
   [scope n cls]
   (when (and (sema/checking?) (not (sema/header-node? n)) sema/*on-refusal* (= "FunctionTemplateDecl" (:kind n)))
     (let [c (when (and (map? cls) (abi/class? (abi/unq cls))) (abi/cls (:id (abi/unq cls))))
-          ts (when (and c (:complete c) (:scope c) (:targs c))
-               (keep #(when (and (= :tmpl (:e %)) (= :fn (:tk %))) (tmpl (:id %))) (.get ^java.util.HashMap (:names (:scope c)) (:name n))))
+          ;; (the class template's own member template declarations of the name, their heads evaluated in the specialization's
+          ;; scope: the specialization keeps one template of overloads that differ in their constraints alone)
+          pat (when (and c (:complete c) (:scope c) (:targs c) (:tmpl c)) (:pattern (tmpl (:tmpl c))))
+          ts (when (map? pat)
+               (for [k (kids pat) :when (and (= "FunctionTemplateDecl" (:kind k)) (= (:name n) (:name k)))]
+                 {:scope (:scope c) :params (tparams k) :requiresClause (:requiresClause k)}))
+          ts (when (and (seq ts) (every? #(nil? (:requiresClause %)) ts)) ts)
           own {:scope scope :params (tparams n)}
           key (fn [t p] (if-let [cc (concept-of t p)]
                           (if-let [fs (:tc-forms p)]
@@ -6365,7 +6370,8 @@
           head (fn [t] (mapv (fn [p] [(:kind p) (boolean (:pack p)) (when (:tc p) (key t p))]) (:params t)))
           mine (head own)
           theirs (map head ts)
-          known? (fn [h] (not-any? #(= ::unknown (nth % 2)) h))]
+          known? (fn [h] (not-any? #(= ::unknown (nth % 2)) h))
+]
       (when (and (seq ts) (known? mine) (every? known? theirs) (some #(nth % 2) mine) (nil? (:requiresClause n))
                  (not-any? #(= mine %) theirs))
         (sema/*on-refusal* (ex-info (str "codegen: explicit specialization of '" (:name n) "' matches no template declaration (a member template's template-head)")
