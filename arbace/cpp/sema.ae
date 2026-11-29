@@ -3835,7 +3835,10 @@
         ;; the member then erroneous, its uses no error of their own. Other refusals (unsure) leave it as before)
         (when (and (checking?) *on-refusal* *cx-class-inst* (= *cx-class-inst* (:cls home)) (empty? q) init (has-auto? ty)
                    (not (header-node? n)) (not *cx-inst-for-subst*) (zero? (long *constraint-depth*)))
-          (try (global-init id)
+          ;; (cpp-int3-1129: the initializer instantiated once, [temp.inst]/3, so one closure type for its lambda-expression,
+          ;; [expr.prim.lambda.closure]/1: the result kept for global-init's later call, which analyzed it again -- a second
+          ;; closure type the deduced first one has no constructor from, cpp2a/concepts-lambda2.C's Foo<int>::a)
+          (try (upd-var! id assoc :cx-inst-init (global-init id))
                (catch arbace.lang.ExceptionInfo e
                  (when (System/getenv "CPP_AUTOINST_TRACE") (binding [*out* *err*] (println "auto static" (:name n) (ex-message e) (pr-str (dissoc (ex-data e) :cx/node)))))
                  (when (and (:codegen/refused (ex-data e)) (not (:cx/reported (ex-data e)))
@@ -20182,6 +20185,10 @@
 (defn global-init
   "A namespace-scope variable's initializer."
   [vid]
+  (if-let [i (and (checking?) (:cx-inst-init (var* vid)))]
+    ;; (cpp-int3-1129: a class template's specialization's static data member of placeholder type, its initializer instantiated
+    ;; with the class, declare-var!'s [temp.inst]/3 rule: that result, not a second instantiation)
+    i
   (let [v (var* vid)
         sc (or (:def-scope v) (:scope v))
         ;; (CX12, the checker: a namespace-scope variable's own initializer, a context no friend declaration names --
@@ -20224,7 +20231,7 @@
         ;; (CP378 (a): a constexpr variable's or a const integral one's initializer manifestly constant-evaluated)
         (if (and (= :expr (:i i)) (abi/scalar? (abi/unq (:ty v))) (or (not (#{:int :float :null} (:op (:e i)))) (:ice (:e i))))
           (if-let [c (binding [*ce-fold* true] (ce-try (:e i) (boolean (or (:constexpr v) (and (:c (:ty v)) (abi/integral? (:ty v)))))))] (assoc i :e c) i)
-          i)))))
+          i))))))
 
 (def prelude-typeinfo
   ;; std::type_info as the Itanium ABI lays it out (§2.9.4: the vptr, then the name) and compares it (§2.9.4: equal
