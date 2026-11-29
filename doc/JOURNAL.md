@@ -27986,3 +27986,93 @@ The user's decisions of 2026-11-29 on oc-tail-1129's report, applied on branch `
 Alternatives considered: putting cloexec into `:na-unix-datagram` (another file and another reason: a sibling class states the
 descriptors' reason); taking the two programs out of the AOT check's universe (then no tier would run them); a `:weekly` key read by every
 rotation of the map (oi-check would have lost them nightly too).
+
+## 2026-11-29 — doc/v2-record/ and doc/v3-record/ removed from next (the user)
+
+The user asked whether doc/gate-diet/, doc/v2-record/ and doc/v3-record/ were still useful. doc/v2-record/ and doc/v3-record/ (refresh.sh and
+changes.tsv each, a few KB) generated the frozen "REAP v2's divergences" and "REAP v3's divergences" tables of doc/FULL-SUPPORT-SURVEY.md (v2's
+script already refused to run); both milestones are tagged, so they are removed from next and live at `arbace-reaps-3-crops-v2` and
+`arbace-reaps-4-crops-v1` (the survey's two passages now say so, with the `git show` that gives them back). doc/gate-diet/costs-2026-11-13.tsv
+is kept: night 13's measured cost per gate step, the data doc/GATE-DIET-SURVEY.md's decisions rest on (the user's choice "Remove v2/v3-record,
+keep gate-diet"). Alternatives offered: remove all three; keep all three.
+
+## 2026-11-29 — doc/ZED-SURVEY.md dropped from the tree (the user)
+
+The user: "drop ZED-SURVEY.md too". The survey of the Zed language (parked) is removed from next; it stays in git history
+(`git show 49d32e4bd:doc/ZED-SURVEY.md`), and doc/AGENDA.md's one line that linked it now names that commit. Nothing else in the tree referred to it.
+
+## 2026-11-29 — C++ read: the fifth round's branches merged (cpp-int3-1129): own passes 3,830 -> 3,914, 5 more n/a by the user, read deferred 14 -> 0, C++ completeness 0.9994 -> 1.0
+
+Branch `cpp-int3-1129` (off mac/next `2d6b44a25`). Three host agents' branches: `cpp-read-tail5-1129` (`d7599dd77`, already
+merged with mac/next `2d6b44a25`: a fast-forward; 4 of the read cell's deferred rows, test/cpp/sema-pass-tail5.txt, and C++23's
+`\N{}` names table arbace/cpp/unamedata.ae), `cpp-read-tail4-1129` (`d149f5180`: lazy class instantiation in the checker,
+[temp.inst]/2-3, `CPP_NO_LAZY=1` off; 8 deferred rows, test/cpp/sema-pass-tail4.txt), `cpp-sema-inst-1129` at `8e1086c0c`, the
+head mac had when this integration started (cpp-sema-inst's third and fourth parts: test/cpp/sema-pass-inst.txt 24 -> 93 rows;
+its agent still working, its later commits, from `475bb8e95`, go to a later integration). `cpp-sema-rest3-1129` (`a777f054c` at
+the start) had no pass list committed and is not merged (its list came later, at `da2a0f005`: a later integration). Their rules
+are in doc/cpp/CPP-SURVEY.md's "As built: cpp-read-tail5", "cpp-read-tail4" and "cpp-sema-inst" (its third part; the fourth's
+section is the agent's to write).
+- Merged tail5 (fast-forward), tail4 (`3abe1a63e`), inst (`52c40a369`); the survey keeps every section. Conflicts, each rule kept:
+  template.ae's decl-arg takes tail4's static_cast-of-a-base check, then inst's call and undeclared-name checks and inst (4)'s
+  constexpr-variable and temporary-object checks; an incomplete instance's condition takes tail4's lazy naming (*cx-lazy-name*) and
+  inst's main-file template not yet defined (:main-decl) as one disjunction, both [temp.inst]/2's "referenced in a context that
+  requires a completely-defined object type", so no conflict of meaning; a template's record keeps tail3's :cx-main and inst's
+  :main-decl (the same fact, each read by its own rule); inst's pack-expansion error at the alias inside tail4's lazy argument
+  binding; the declare hook takes tail4's EnumDecl ([temp.mem.enum]) and inst's CXXConversionDecl; tail4's cx-member-enum! and
+  cx-espec-member-class beside tail3's cx-lambda-in-signature?. sema.ae: inst's const/volatile on references and restrict's operand
+  rule beside tail3's pack-index; a specialization's member binds tail4's *cx-member-node* and inst's *cx-inst-member* together;
+  tail4's pack-dropped member's name record with inst's *cx-inst-trigger* binding; rest (2)'s qualified destructor rule and inst's
+  undefined conversion-function-id rule; tail3's name-independent `_` and inst's typename-less dependent-name rule. parse.ae:
+  tail2's and tail5's typename rules, tail4's non-template used as template, inst's ambiguous injected-class-name. diag.ae: tail4's
+  CPP_DIAG_PROF then inst's depth-trigger cut; "specialization of ... after instantiation", written by inst ([temp.expl.spec]/7,
+  declare-fn!) and by tail4 (a member template of a specialization, declare-template) with the same text, kept once with a comment
+  naming both. Parentheses checked over sema.ae, template.ae, diag.ae, parse.ae, abi.ae, lit.ae, host.ae, uname.ae and
+  arbace/repr/c/lex.ae; no top-level name defined twice by the merge (abi.ae's fp-subrank def and defn are mac/next's).
+- tail5 touched arbace/repr/c/lex.ae: `bin/ci dg --essential` 92 of 92, its control differing as it must.
+- Fetched by the user's allowance of 2026-11-29: the Unicode Character Database 16.0.0's NameAliases.txt,
+  https://www.unicode.org/Public/16.0.0/ucd/NameAliases.txt (header `# NameAliases-16.0.0.txt`, `# Date: 2024-04-24`; 16,533 bytes;
+  SHA-256 9953f0fcebf5ea8091c5c581e4df0e43f20d2533c84ccca7987a9bb819a896a8), pinned beside UnicodeData.txt in test/scheme/ucd.edn;
+  license the Unicode License V3, LICENSE.md's UCD 16.0.0 section, now covering arbace/cpp/unamedata.ae (generated by
+  test/cpp/unamedata.ae from the two pinned files; the 68 Hangul jamo short names as constants from Unicode 16.0.0 §3.12 Table 3-11,
+  the user's choice 'Keep the constants').
+- The n/a rows (the user, 2026-11-29, "All 5 n/a"): 5 files into `:gcc-nonconforming-expectation` (test/cpp/divergences-dg.edn,
+  `:why-each` from the surveys, `:decided` extended): cpp-sema-inst (3)'s template/member5.C (an explicit instantiation with no
+  definition, no diagnostic required), template/error42.C (line 9 in a friend of a never-instantiated template, [temp.res.general]/6,
+  NDR), template/cond2.C (GCC's mangler limit); cpp-sema-rest's warn/Wshadow-5.C (GCC's recovery after rejecting a block-scope
+  function definition); cpp-read-tail4's cpp0x/variadic-alias6.C (GCC's reading of the open CWG 1286 against [temp.alias]/2; line 12
+  given). None was in another class's list; four are clang passes, counted as before; variadic-alias6.C leaves the deferred rows.
+- The light tier's GOMEMLIMIT for the dg read (bin/lib/repr-cpp/dg, `1d31127e7`): one file at a time at 1 thread, the host's load 57
+  falling to 11 over the four runs: cpp23/ext-floating12.C at 1500MiB past the 300 s cap with 869 s of CPU (peak 2.1 GB), at 2500MiB
+  read in 173 s with 348 s of CPU (peak 2.7 GB); cpp2a/concepts-pr67774.C 226 s / 705 s CPU against 104 s / 196 s (peak 2.6 GB): the
+  read's live heap about 2 GiB, the collector thrashing under 1500MiB (the CPU, not the load, decides). --front native's read now runs
+  at 2500MiB by default; the other parts (preprocess, peak 1.1 GB; clang's dg-error) keep 1500MiB. The whole own run at 6 threads
+  (r1 below) peaked at 7.2 GB against cpp-int2's 6.9 GB at 1500MiB and took 1 h 4 min against 1 h 28 min: the steps that run the
+  read are cpp-dg's dg-error-own part alone (test/gate/steps.edn and its fragment test/gate/crops/cpp.edn; :full, rotated, 4
+  threads), declared by its step's :mem-gib 6, now :mem-gib 7 on the part (under 8: no heavy lock; gate.crops check 0 problems).
+  Alternative considered: leaving 1500MiB and ext-floating12 deferred (its pass then only on an idle host), or raising the cap.
+- One combined regression r1 at `1d31127e7`: every row of the own record (4,564 files: the 3,830 recorded passes, the three lists'
+  105 rows, the 14 deferred rows, the failing :na and dialect-out rows), 6 threads outside the heavy lock, host load 9 to 120 (Java
+  train 13's j2g beside): 83 gained (75 list rows; tail4's and tail5's 12 deferred rows among them; and alias-decl-40.C, initlist100.C,
+  var-templ44.C, concepts-friend12.C, concepts-pr68093-1.C, diagnostic/decltype1.C, template/error55.C, show-template-tree-4.C, rules of
+  the branches reaching them; the six list rows not gained already recorded passes); 7 recorded passes lost: six the read's 300 s cap
+  under the load (udlit-concat-neg.C, constexpr-asm-3.C, elision3.C, concepts-pr67774.C, missing-std-include-3.C, pr69961a.C) and
+  one interaction-like loss, cpp2a/concepts-lambda2.C (line 20, "no matching function", twice): lost by cpp-sema-inst alone too
+  (checked in a detached worktree of `8e1086c0c`; tail4 alone passes it). Its cause: inst's [temp.inst]/3 rule instantiates a
+  specialization's static data member of placeholder type with the class (global-init), and global-init's later call analyzed the
+  initializer again, a second closure type for the same lambda-expression ([expr.prim.lambda.closure]/1: one unique closure type) that
+  the deduced first one has no constructor from. Fixed (`bca1bf7c1`): the result kept (:cx-inst-init) and returned by global-init in
+  the checker. f1, the 34 files of the own record whose text has a static member with a placeholder type in a template, and the
+  control's pair, 3 threads: concepts-lambda2.C passes, 0 lost. t1, r1's 12 timeouts at 3 threads (load about 120): 4 of the lost
+  pass, pr67774 and missing-std-include-3 time out again; t2, pr67774 alone: 108 s, pass; t3, the four still timing out at 2 threads:
+  ext-floating12.C gained (365 s under the load 60, the deadline not reached before its end), missing-std-include-3.C passes (158 s),
+  show-template-tree-3.C and limits-initializer1.C recorded fails. The dg negative control (dr2082-vs-dr1423) failed as it must (r1, f1).
+- mac/next `c585fe9eb` (OCaml's and the docs' commits, no C++) merged in before recording (`52c58d627`).
+- Recorded from r1, f1, t1, t2 and t3 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`,
+  ARBACE_HOST_EXE the main checkout's stage 0): own passes 3,830 -> 3,914, 0 lost against the committed record. No row leaves a
+  deferred class's list (the one gained row a class names, template/error55.C, is :ifndr-uninstantiated-template's, an n/a class).
+  `bin/reap --record`: C++ read 6,249 / 0 / 14 (n/a 268) -> 6,262 / 0 / 0 (n/a 269); `bin/crops-score --record`: C++ completeness
+  0.9994 -> 1.0000, independence 0.9942 -> 0.9956 (read stage 0.971 -> 0.978); `--judge --strict`, `bin/records-check`,
+  `bin/markers-check`: 0 problems. No cpp-runtime build (the main session builds it at the final key, before the gate).
+- Left: no deferred row in the read cell. cpp-sema-inst's commits after `8e1086c0c` and cpp-sema-rest3 go to a later integration.
+  ext-floating12.C's read is about 3 minutes alone and passes the cap under load only narrowly: a heavily loaded host may time it out
+  in the gate's rotation.
