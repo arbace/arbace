@@ -516,7 +516,7 @@
                 :tn (str "typename " (:s t))
                 :dt (str "decltype(" (:s t) ")")
                 :auto (if (:cn t) (str (:cn t) " auto") "auto")
-                :dta "decltype(auto)"
+                :dta (if (:cn t) (str (:cn t) " decltype(auto)") "decltype(auto)")
                 :unnamed (:s t))]
         (glue-inner (if (= "" cv) b (str cv " " b)) inner))
       (:p :lr :rr :mp)
@@ -4025,8 +4025,11 @@
                                 (recur (assoc ds :type (pack-indexed p {:t :n :s (name-str p qn) :ent e :qn qn})) words))
               (and (concept-ent? e) (or (is? p "auto") (and (is? p "decltype") (is-at? p 2 "auto"))))
               (let [cn (name-str p qn)]
-                (if (is? p "auto") (adv! p) (dotimes [_ 4] (adv! p)))
-                (recur (assoc ds :type {:t :auto :cn cn}) words))
+                ;; (cpp-read-tail3: `C decltype(auto)` a constrained decltype(auto), its type deduced by decltype's rules
+                ;; ([dcl.type.auto.deduct]/5), cpp2a/concepts-decltype.C; it had been `C auto`)
+                (if (is? p "auto")
+                  (do (adv! p) (recur (assoc ds :type {:t :auto :cn cn}) words))
+                  (do (dotimes [_ 4] (adv! p)) (recur (assoc ds :type {:t :dta :cn cn}) words))))
               ;; (n-cpp-concepts, [dcl.spec.auto.general]/1 with [temp.param]/4: a concept's name where a type stands, before
               ;; a declarator's name or a parameter's end: a type concept wants `auto` after it (GCC's "expected 'auto' or
               ;; 'decltype(auto)' after"), another "does not constrain a type"; taken as its placeholder, the declaration
@@ -4723,6 +4726,11 @@
                       (let [bi (loop [i (long (:b ds))] (if (or (t= (tok-at p i) "{") (>= i (long (ix p)))) i (recur (inc i))))]
                         (soft-diag! p bi "types may not be defined in parameter types"))))
                 base (or (ds-type ds) (perr p "a parameter's type"))
+                ;; (cpp-read-tail3: [dcl.spec.auto.general]/2, a parameter's placeholder is `type-constraint(opt) auto` alone:
+                ;; decltype(auto), constrained or not, declares no parameter, GCC's "cannot declare a parameter with
+                ;; 'decltype(auto)'"; cpp2a/concepts-decltype.C's g4, g5)
+                _ (when (and (= :dta (:t base)) (:b ds) (not (skim? p)) (main-tok? p (long (:b ds))))
+                    (soft-diag! p (long (:b ds)) "cannot declare a parameter with 'decltype(auto)'"))
                 ;; (cpp-rind: a placeholder parameter of a function type's own parameter, never permitted, GCC's "'auto' parameter not
                 ;; permitted in this context"; one of the outermost clause kept for its declaration, *auto-params*)
                 _ (when (and (= :auto (:t base)) (:auto-i ds) (not (skim? p)) (main-tok? p (long (:auto-i ds))))

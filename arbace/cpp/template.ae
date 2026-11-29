@@ -1354,7 +1354,10 @@
                    :else (fail :template "a pointer argument " (pr-str f)))
         text (str/trim text)
         amp (str/starts-with? text "&")
-        nm (str/trim (if amp (subs text 1) text))]
+        nm (str/trim (if amp (subs text 1) text))
+        ;; (cpp-read-tail3, the checker: a reference parameter's lvalue argument parenthesized, `(Z)` for decltype(auto)'s const
+        ;; int& ([temp.arg.nontype]/1, [expr.prim.paren]/1: the same lvalue); cpp2a/concepts-decltype.C)
+        nm (if-let [[_ x] (and (sema/checking?) (abi/ref? pt) (not amp) (re-matches #"\(\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*\)" nm))] x nm)]
     ;; (cpp-sema-body, the checker: [temp.arg.nontype]/3 (C++17 [temp.arg.nontype]/2's string literal), a predefined __func__,
     ;; __FUNCTION__ or __PRETTY_FUNCTION__ -- a string literal's array, outside a function no variable -- is no template argument:
     ;; GCC's "... is not a valid template argument", template/function1.C's partial specializations B<__FUNCTION__, N>)
@@ -1518,6 +1521,26 @@
           (not (and P (subsumes? P A))))
         (catch arbace.lang.ExceptionInfo _ false)))))
 
+(defn- cx-placeholder-var-type
+  "cpp-read-tail3 (the checker): a placeholder non-type template parameter's type `pt` deduced from an argument `f` naming a
+  variable of integral or enumeration type, [temp.arg.nontype]/1 with [dcl.type.auto.deduct]/2-5: `auto` the variable's type
+  without its references and cv-qualifiers, `decltype(auto)` decltype of the argument -- the variable's declared type for its
+  unparenthesized name, an lvalue reference to it for `(Z)` -- the top-level cv-qualifiers then dropped ([temp.param]/6):
+  cpp2a/concepts-decltype.C's deduced_as<Z, int> and deduced_as<(Z), const int&>. Nil for any other argument."
+  [scope pt f]
+  (when (and (sema/checking?) (map? pt) (= :auto (:k pt)))
+    (let [[nm paren] (cond (and (symbol? f) (nil? (namespace f))) [(name f) false]
+                           (and (seq? f) (= 'cpp/text (first f)) (string? (second f)))
+                           (when-let [[_ n] (re-matches #"\s*\(\s*([A-Za-z_]\w*)\s*\)\s*" (second f))] [n true])
+                           :else nil)
+          e (when nm (first (try (sema/lookup scope nm) (catch Exception _ nil))))
+          vt (when (= :var (:e e)) (:ty (#'sema/var* (:id e))))
+          u (when (map? vt) (abi/unq (abi/non-ref vt)))]
+      (when (and u (or (abi/integral? u) (abi/enum? u)) (not (dependent? [vt])))
+        (cond (and (:decltype pt) paren) (abi/lref (abi/non-ref vt))
+              (and (:decltype pt) (abi/ref? vt)) vt
+              :else u)))))
+
 (defn resolve-arg
   "A template argument's form for the parameter `p` in `scope`."
   [scope p f & [pscope]]
@@ -1612,6 +1635,7 @@
                                 (when (and (map? t) (:k t) (not= :auto (:k t)) (not (dependent? t)) (or (abi/integral? t) (abi/enum? t)))
                                   (abi/unq t))))]
                vt pt)
+          pt (or (cx-placeholder-var-type scope pt f) pt)
           ;; (cpp-read-tail, the checker: C++20's [temp.param]/6 with [temp.arg.nontype]/1 (P2308R1): a parameter whose
           ;; substituted type is a class neither literal nor structural, GCC's "'I' is not a valid type for a template non-type
           ;; parameter"; a braced template argument for a placeholder parameter, no type deduced from a braced-init-list

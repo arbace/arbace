@@ -933,6 +933,9 @@
                            (tree-seq map? #(filter map? (:inner %)) n)))))
         {:k :tdep :base {:k :tparam :i -1 :tid -1 :name "decltype"} :names [(str "decltype(" t ")")]
          :dt (dt-ir scope n)}
+        ;; (cpp-read-tail3, the checker: [dcl.type.decltype]/1.2, an unparenthesized name of a non-type template parameter, its
+        ;; type after deduction: a reference parameter's reference type, name-expr's :cx-nttp-ty)
+        (and (checking?) (= "DeclRefExpr" (:kind n)) (:cx-nttp-ty x)) (:cx-nttp-ty x)
         (and (= "DeclRefExpr" (:kind n)) (= :var (:op x))) (:ty (var* (:id x)))
         ;; (cpp-tzdb: and a reference's, its declared reference type, not the referred object's -- var-node's deref of the
         ;; raw reference: a generic lambda's `auto&& __lhs` deduced from an lvalue, ranges' __make_comp_proj, `using _TL =
@@ -954,6 +957,11 @@
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
         (= :lv (:cat x)) (abi/lref (:ty x))
         (= :xv (:cat x)) (abi/rref (:ty x))
+        ;; (cpp-read-tail3, the checker: [expr.type]/2, a prvalue of cv T, T neither a class nor an array type, has type T:
+        ;; decltype(f4()) of `const int f4()` is int; cpp2a/concepts-decltype.C)
+        (and (checking?) (map? (:ty x)) (or (:c (:ty x)) (:v (:ty x))) (not (abi/class? (abi/unq (:ty x)))) (not (abi/arr? (:ty x)))
+             (not (re-find #":k :(auto|dep|tparam|tdep|tspec)" (pr-str (:ty x)))))
+        (abi/unq (:ty x))
         :else (:ty x)))))
 
 (declare cx-elab-declare!)
@@ -11287,7 +11295,7 @@
       :declconst (let [[k id] (:decl e) t (:ty e)]
                    (cond
                      (:null e) {:op :null :ty t :cat :pr}
-                     (abi/ref? t) (if (= k :var) (var-node id) (fail :template "a reference to a function as an argument"))
+                     (abi/ref? t) (if (= k :var) (cond-> (var-node id) (checking?) (assoc :cx-nttp-ty t)) (fail :template "a reference to a function as an argument"))
                      (= k :fn) {:op :fnaddr :fn id :ty t :cat :pr}
                      :else {:op :addr :e (var-node id) :ty t :cat :pr}))
       (:fn :tmpl) (cond
@@ -16135,6 +16143,22 @@
                               (let [at (if (:range node) node (first (filter :range (:inner node))))]
                                 (cond-> {:codegen/refused :placeholder} at (assoc :cx/node at))))))))))))
 
+(defn- decltype-auto-of
+  "cpp-read-tail3 (the checker): the type decltype(auto) deduces from the initializer node `e`, analyzed as `x` ([dcl.type.auto.deduct]/5:
+  decltype(E) of the initializer, [dcl.type.decltype]/1): an unparenthesized id-expression naming a variable its declared type (a
+  reference variable's reference type), an unparenthesized member access its member's type, else T& of an lvalue, T&& of an xvalue,
+  T of a prvalue -- `decltype(auto) x3 = (z);` an int&, cpp2a/concepts-decltype.C (the variables had been deduced as auto)."
+  [e x]
+  (let [e (loop [e e] (if (#{"ExprWithCleanups" "ConstantExpr"} (:kind e)) (recur (first (kids e))) e))]
+    (cond (and (= "DeclRefExpr" (:kind e)) (= :var (:op x))) (:ty (var* (:id x)))
+          (and (= "DeclRefExpr" (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op]))
+               (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw]))
+          (:ty (var* (get-in x [:e :e :id])))
+          (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (:ty x)
+          (= :lv (:cat x)) (abi/lref (:ty x))
+          (= :xv (:cat x)) (abi/rref (:ty x))
+          :else (abi/unq (:ty x)))))
+
 (defn deduce-auto
   "The type `t` with its auto deduced from the initializer `e` ([dcl.type.auto.deduct]: a plain auto drops references,
   top-level cv-qualifiers and decays; auto& keeps the initializer's cv; auto&& is a forwarding reference); with `scope`
@@ -16228,7 +16252,10 @@
                    te (first (filter #(= :tmpl (:e %)) (lookup-qualified *root* ["std" "initializer_list"] true)))]
                (when (and (= 1 (count ts)) te (not (abi/class? (first ts))) (not= :init-list (:k (first ts))))
                  (cond-> ((:instantiate-class @hooks) (:id te) [(first ts)]) (:c t) (assoc :c true) (:v t) (assoc :v true)))))
-        t (cond il il pre (deduce-auto t pre (:scope ctx) "initializer" n) :else t)
+        t (cond il il
+                (and pre (checking?) (= :auto (:k t)) (:decltype t) (not (#{"call" "list"} (:init n))))
+                (let [d (decltype-auto-of init pre)] (placeholder-check! (:scope ctx) t d "initializer" n) d)
+                pre (deduce-auto t pre (:scope ctx) "initializer" n) :else t)
         _ (upd-var! id assoc :ty t)
         ;; (CP311 (a): the initializer a deduced class type was deduced from, analyzed once)
         ci (:ctad-init (var* id))]
