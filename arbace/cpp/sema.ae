@@ -845,7 +845,7 @@
 ;; operand of a decltype among them that surely fails is the constraint's substitution failure, not a dependent type.
 (def ^:dynamic *cx-tc-args* false)
 
-(declare fnd)
+(declare fnd cx-dtor-access! cx-incomplete-cls)
 (defn- cx-nonstatic-fnset?
   "cpp-sema-types: whether `x` is an overload set of non-static member functions alone (no template), a name that is only a
   call's operand ([expr.prim.id.general]/2, [expr.ref]/6.3.2)."
@@ -940,6 +940,27 @@
       (when (and (checking?) (map? x) (not (header-node? n)) (not (:dependent-decltype x))
                  (or (= :mbound (:op x)) (cx-nonstatic-fnset? x)))
         (fail :expr "invalid use of non-static member function (a decltype's operand)"))
+      ;; (cpp-sema-rest3, the checker: [dcl.type.decltype]/2 with [expr.call]/14, a function call prvalue of class type is introduced as no
+      ;; temporary only as decltype's operand or the right operand of a comma operator that is: any other such call in the operand --
+      ;; a comma's left operand, a member access's or a member call's object, a reference's argument -- is materialized, its class
+      ;; complete and its destructor accessible and not deleted ([class.temporary]/1, [class.dtor]/15): cpp0x/decltype-call1.C's
+      ;; `decltype(f(),42)` of an incomplete A, `decltype(h().i)` of B's private destructor; outside every template)
+      (when (and (checking?) (map? x) (not (header-node? n)) (not (:dependent-decltype x))
+                 (not-any? #(= :tparams (:kind %)) (take-while some? (iterate :parent scope))))
+        (let [top (loop [y x] (if (and (map? y) (= :comma (:op y))) (recur (:r y)) y))
+              calls (atom [])
+              walk (fn walk [y] (cond (map? y) (when-not (:kind y)
+                                                  (when (and (not (identical? y top)) (integer? (:fn y)) (= :pr (:cat y))
+                                                             (class-id (:ty y)) (#{:call :mcall} (:op y)))
+                                                    (swap! calls conj y))
+                                                  (doseq [[k v] y :when (not (#{:scope :node :def-scope :parent :names :usings :ty :fty} k))] (walk v)))
+                                      (sequential? y) (doseq [z y] (walk z))
+                                      :else nil))]
+          (walk x)
+          (doseq [c @calls]
+            (when-let [ic (cx-incomplete-cls (:ty c))]
+              (fail :incomplete "invalid use of incomplete type '" (:name ic) "' (a function call's prvalue materialized in a decltype's operand)"))
+            (cx-dtor-access! {:scope scope :statics (atom [])} (abi/unq (:ty c))))))
       (cond
         ;; (cpp-s15, CP391 (a): in a function's type, an operand that analyzed but is type-dependent ([temp.dep.expr]: its
         ;; type, or a parameter it names, depends on the template's parameters) is the dependent decltype too, clang's DT
@@ -9357,6 +9378,10 @@
                                       ;; a ref-qualified one ([over.match.funcs]/5): && takes an rvalue object, & (not const) an lvalue
                                       (and (= "&&" (:refq f)) (= :lv (:cat obj))) nil
                                       (and (= "&" (:refq f)) (not (:cq f)) (not= :lv (:cat obj))) nil
+                                      ;; (cpp-sema-rest3, the checker: a const volatile & one's implicit object parameter, an lvalue reference
+                                      ;; to volatile, binds no rvalue, [over.match.funcs]/4-5 with [dcl.init.ref]/5.4: cpp2a/ptrmem1.C's
+                                      ;; S{}.cvref())
+                                      (and (checking?) (= "&" (:refq f)) (:vq f) (not= :lv (:cat obj))) nil
                                       ;; (cpp-rt-own4, the code generator: a const&& one for a non-const rvalue is worse than a && one,
                                       ;; [over.ics.rank]/3.2.6, the more cv-qualified reference, and better than a const& one, /3.2.3:
                                       ;; `*opt` of a prvalue std::optional had been ambiguous among its operator*s)
@@ -12077,7 +12102,12 @@
             ;; C++20's const & taking an rvalue too)
             _ (when (and (checking?) (abi/fn? (:to mt)))
                 (let [rq (:refq (:to mt)) lv (= :lv (:cat obj))]
-                  (when (or (and (= rq "&") (not lv) (not (:cq (:to mt)))) (and (= rq "&&") lv))
+                  ;; (cpp-sema-rest3: const alone, not const volatile, and only from C++20 (P0704R1): [expr.mptr.oper]/6 of C++11-C++17
+                  ;; takes no rvalue for any & one; cpp2a/ptrmem1.C)
+                  ;; (GCC takes the const & one before C++20 as an extension, its diagnostic an error under -pedantic-errors alone:
+                  ;; ptrmem1a.C's `(S{}.*&S::cref)()` without it)
+                  (when (or (and (= rq "&") (not lv) (or (not (:cq (:to mt))) (:vq (:to mt)) (and (< (long *cxx-year*) 20) *pedantic-errors*)))
+                            (and (= rq "&&") lv))
                     (fail :mptr "pointer-to-member function type requires an " (if lv "rvalue" "lvalue")))))
             obj (if (= :pr (:cat obj)) (materialize obj) obj)
             obj (to-base-lv obj (:cls mt))]
@@ -15124,7 +15154,15 @@
                       (if-not c
                         {:op :int :v off :ty abi/ulong* :cat :pr}
                         (if-let [nm (:f c)]
-                          (let [cid (or (class-id t) (fail :expr "offsetof in a non-class " (pr-str t)))
+                          (let [;; (cpp-sema-rest3, the checker: [support.types.layout]/1, offsetof's member-designator names a non-static
+                                ;; data member: a destructor's name `~T` none -- a class's destructor a member function, GCC's "cannot
+                                ;; apply 'offsetof' to member function", a scalar's or enumeration's pseudo-destructor "... to destructor";
+                                ;; ext/offsetof1.C)
+                                _ (when (and (checking?) (str/starts-with? (str nm) "~"))
+                                    (if (class-id t)
+                                      (fail :offsetof "cannot apply 'offsetof' to member function '" nm "'")
+                                      (fail :offsetof "cannot apply 'offsetof' to destructor '" nm "'")))
+                                cid (or (class-id t) (fail :expr "offsetof in a non-class " (pr-str t)))
                                 ;; (cpp-indep2, the checker: [support.types.layout]/1, offsetof's type a complete class: GCC's "invalid
                                 ;; use of incomplete type", in the class's own member-specification; ext/builtin-offsetof4.C,
                                 ;; template/offsetof2.C)
@@ -15160,7 +15198,13 @@
                       {:op :va-arg :e (rv (analyze ctx x)) :ty (abi/unq t) :cat :pr})
                     (if-let [x (:_bitcast n)]
                       (bit-cast-expr ctx (resolve-type (:scope ctx) (:_bctype n)) (analyze ctx x))
-                      (fail :expr "a builtin expression " (node-text n)))))
+                      (if-let [[_ ty dn] (when (checking?) (re-matches #"(?s)\s*__builtin_offsetof\s*\(\s*(.+?)\s*,\s*(~\s*[A-Za-z_]\w*)\s*\)\s*" (str (node-text n))))]
+                        ;; (cpp-sema-rest3: a destructor's name as the member-designator, which the parser keeps no path for, as above)
+                        (let [t (try (resolve-type (:scope ctx) ty) (catch arbace.lang.ExceptionInfo _ nil))]
+                          (cond (and (map? t) (class-id t)) (fail :offsetof "cannot apply 'offsetof' to member function '" dn "'")
+                                (map? t) (fail :offsetof "cannot apply 'offsetof' to destructor '" dn "'")
+                                :else (fail :expr "a builtin expression " (node-text n))))
+                        (fail :expr "a builtin expression " (node-text n))))))
     "TypeTraitExpr" (let [t (or (:_text n) (node-text n))
                           v (if-let [h (:trait-text @hooks)] (h (:scope ctx) t) (fail :expr "a type trait"))]
                       (when (map? v) (fail :expr "a dependent type trait " t))
@@ -15335,6 +15379,11 @@
                         (walk x)
                         {:op :int :v (if (and (not @thr) (every? #(let [f (fnd %)] (or (:noexcept f) (:implicit f) (:defaulted f))) @fns)) 1 0) :ty abi/bool* :cat :pr})
     "CXXNullPtrLiteralExpr" {:op :null :ty abi/nullptr-t :cat :pr}
+    ;; (cpp-sema-rest3, the checker: GCC's extensions typed for its rules, their values the code generator's refusal as before: `&&label`
+    ;; a void* prvalue (the GCC manual's "Labels as Values"), an imaginary constant `2i` a _Complex double prvalue ("Complex Numbers");
+    ;; ext/label5.C's `A() && &&b`, ext/boolcomplex-1.C's `--0i`)
+    "AddrLabelExpr" (if (checking?) {:op :addr-label :label (:_label n) :ty (abi/ptr abi/void) :cat :pr} (fail :expr "expression AddrLabelExpr"))
+    "ImaginaryLiteral" (if (checking?) {:op :imag-lit :ty {:k :complex :of abi/double*} :cat :pr} (fail :expr "expression ImaginaryLiteral"))
     "GNUNullExpr" {:op :int :v 0 :ty abi/long* :cat :pr}
     "ParenExpr" (analyze ctx (first (kids n)))
     "DeclRefExpr" (let [x (name-expr ctx n)]
@@ -15712,6 +15761,17 @@
                              t (abi/unq (:ty p))]
                          (when-not (and (abi/ptr? t) (not (abi/void? (:to t))) (not (abi/fn? (:to t))))
                            (fail :expr "__builtin_clear_padding of " (pr-str (:ty p))))
+                         ;; (cpp-sema-rest3, the checker: a pointer to a class that is not trivially copyable -- a virtual function or
+                         ;; base at any depth makes its copy constructor not trivial, [class.prop]/1, [class.copy.ctor]/11 -- whose
+                         ;; complete object's layout the pointer does not tell: GCC's "argument 1 in call to function
+                         ;; '__builtin_clear_padding' has pointer to a non-trivially-copyable type" unless the argument is an object's
+                         ;; address `&o` (as GCC takes it); cpp2a/builtin-clear-padding1.C's foo beside bar)
+                         (when-let [cid (and (checking?)
+                                             (not (let [a (loop [x (second (kids n))] (if (#{"ParenExpr" "ImplicitCastExpr"} (:kind x)) (recur (first (kids x))) x))]
+                                                    (and (= "UnaryOperator" (:kind a)) (= "&" (:opcode a)))))
+                                             (class-id (:to t)))]
+                           (when (and (abi/cls cid) (:complete (abi/cls cid)) (abi/dynamic? cid))
+                             (fail :clear-padding "argument 1 in call to function '__builtin_clear_padding' has pointer to a non-trivially-copyable type")))
                          {:op :clear-padding :p p :to (abi/unq (:to t)) :ty abi/void :cat :pr})
         ;; (CP338 (a): __atomic_always_lock_free(n, p) and __atomic_is_lock_free(n, p) with a constant size and a null pointer
         ;; (an object of n bytes aligned to n), folded as clang's x86-64 target does: lock-free for 1, 2, 4 and 8 bytes;
@@ -16570,6 +16630,31 @@
                                {:codegen/refused :constexpr :cx/node n})
                       n))))
 
+(defn- cx-cleanup-attr!
+  "cpp-sema-rest3 (the checker): GNU's cleanup attribute on an automatic variable `n` of type `ty` (the GCC 15.2 manual's \"Common
+  Variable Attributes\": `cleanup (cleanup_function)`, a function taking one parameter, a pointer to a type compatible with the
+  variable's, called with the variable's address when it goes out of scope): its argument no identifier (GCC's \"cleanup argument not an
+  identifier\"), naming no function (\"cleanup argument not a function\"), or a function no call of which with `&v` is viable (GCC's
+  \"too many arguments\", \"too few arguments\", \"cannot convert\"); ext/cleanup-1.C."
+  [ctx n storage ty]
+  (when (and (checking?) *on-refusal* (= :local storage) (map? ty) (not (header-node? n)))
+    (doseq [a (:inner n) :when (and (map? a) (= "NativeAttr" (:kind a)) (#{"cleanup" "__cleanup__"} (:_gnu a)))
+            :let [arg (str/trim (str (:_arg a)))]]
+      (let [bad (fn [msg] (*on-refusal* (ex-info (str "codegen: " msg) {:codegen/refused :cleanup :cx/node n}) n))]
+        (cond
+          (not (re-matches #"[A-Za-z_]\w*" arg)) (bad "cleanup argument not an identifier")
+          :else
+          (let [es (try (lookup (:scope ctx) arg) (catch arbace.lang.ExceptionInfo _ nil))
+                fs (keep #(when (= :fn (:e %)) (:id %)) es)]
+            (cond
+              (and (seq es) (empty? fs)) (bad "cleanup argument not a function")
+              (empty? es) (bad "cleanup argument not a function")
+              (some #(= :tmpl (:e %)) es) nil
+              :else (try (resolve-overload fs [{:op :addr-of-var :ty (abi/ptr ty) :cat :pr}] nil)
+                         (catch arbace.lang.ExceptionInfo e
+                           (when (:codegen/refused (ex-data e))
+                             (bad (str "the cleanup function's call with the variable's address: " (subs (str (ex-message e)) 9)))))))))))))
+
 (defn- local-var! [ctx n storage]
   (let [_ (cx-mptr-targ-access! ctx (get-in n [:type :qualType]) n)
         qt (get-in n [:type :qualType])
@@ -16641,6 +16726,7 @@
         ;; function only available with '-std=c++23'" at it (g++ 15.2 by hand, C++14 and C++20); a template's specialization,
         ;; a closure's member and a header's not judged: cpp2a/constexpr-dtor3.C's t4)
         _ (cx-nonlit-local! ctx n storage ty)
+        _ (cx-cleanup-attr! ctx n storage ty)
         id (next-id)
         ;; (thread_local at block scope implies static, [dcl.stc]/4)
         st (if (or (= "static" (:storageClass n)) (:tls n)) :static-local storage)

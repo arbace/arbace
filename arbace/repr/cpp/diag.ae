@@ -748,6 +748,9 @@
    [:lambda-capture #"^codegen: '.*' is not captured" "variable is not captured"]
    ;; (cpp-indep2: [support.types.layout]/1, sema's __builtin_offsetof)
    [:offsetof #"^codegen: (cannot apply 'offsetof'|invalid use of incomplete type .* in offsetof)" "invalid offsetof"]
+   ;; (cpp-sema-rest3: GNU's cleanup attribute's argument, sema's cx-cleanup-attr!; an extension's typed node's refusal)
+   [:clear-padding #"^codegen: argument 1 in call to function '__builtin_clear_padding'" "argument 1 in call to function '__builtin_clear_padding' has pointer to a non-trivially-copyable type"]
+   [:cleanup #"^codegen: (cleanup argument not an? (identifier|function)|the cleanup function's call with the variable's address)" "invalid cleanup attribute"]
    [:template #"^codegen: partial specialization of '.*' has the wrong number of template arguments" "wrong number of template arguments"]
    ;; (cpp-sema-tmpl: template.ae's template-id, a main file's class template's arguments too few)
    [:template-count #"^codegen: wrong number of template arguments \(" "wrong number of template arguments"]
@@ -5000,14 +5003,28 @@
                                         (report! c "argument is not a pointer to object type"))))))
                               :else nil))))
                       (:inner f) nil))
-        (walk-kinds #{"CallExpr"}
-                    (fn [c _]
-                      (when (launder? c)
-                        (let [args (vec (rest (:inner c)))]
-                          (cond (not= 1 (count args)) (report! c "wrong number of arguments to '__builtin_launder'")
-                                :else (when-let [t (expr-type (first args) {})]
-                                        (when-not (ptr? t) (report! c "argument is not a pointer to object type")))))))
-                    n nil)))
+        ;; (cpp-sema-rest3: in a function's body its parameters' and variables' declared types too, and a function's name or a
+        ;; pointer to cv void no pointer to an object type, [ptr.launder]/2 ("Mandates: !is_function_v<T> && !is_void_v<T>"):
+        ;; GCC's "argument to '__builtin_launder' must be pointer to object type", cpp1z/launder10.C)
+        (let [vars (when (= "FunctionDecl" (:kind n))
+                     (let [m (java.util.HashMap.)]
+                       (walk-kinds #{"ParmVarDecl" "VarDecl"} (fn [d _] (when (string? (:name d)) (.put m (:name d) (str (get-in d [:type :qualType]))))) [n] nil)
+                       (into {} m)))
+              fns (set (for [x (:nodes u) :when (= "FunctionDecl" (:kind x)) :when (string? (:name x))] (:name x)))]
+          (walk-kinds #{"CallExpr"}
+                      (fn [c _]
+                        (when (launder? c)
+                          (let [args (vec (rest (:inner c)))]
+                            (cond (not= 1 (count args)) (report! c "wrong number of arguments to '__builtin_launder'")
+                                  :else (let [a (strip (first args))
+                                              nm (when (= "DeclRefExpr" (:kind a)) (get-in a [:referencedDecl :name]))]
+                                          (if-let [t (expr-type (first args) (or vars {}))]
+                                            (cond (not (ptr? t)) (report! c "argument is not a pointer to object type")
+                                                  (and vars (re-matches #"\s*(?:(?:const|volatile)\s+)*void\s*\*\s*(?:const\s*)?" t))
+                                                  (report! c "argument to '__builtin_launder' must be pointer to object type"))
+                                            (when (and vars nm (contains? fns nm) (not (contains? vars nm)))
+                                              (report! c "argument to '__builtin_launder' must be pointer to object type"))))))))
+                      n nil))))
     (vec (distinct out))))
 
 ;; GCC's coroutine interface (cpp-gnu, 2026-11-22; the GCC 15.2 manual's coroutine support with libstdc++'s <coroutine>: the lowering of a
@@ -6006,6 +6023,51 @@
     (vec out)))
 
 (swap! checks conj alignas-value)
+
+;; cpp-sema-rest3: GCC's aligned attribute (the GCC 15.2 manual's "Common Variable Attributes": `aligned (alignment)`, the alignment
+;; an integer constant expression) whose argument is a lambda-expression, a closure prvalue, no integer: GCC's "requested alignment is
+;; not an integer constant", at the attribute (cpp0x/pr84609.C's `__attribute__((aligned([](char *) {})))` and
+;; `[[gnu::aligned([](char *) {})]]`).
+(defn aligned-lambda
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)]
+    (walk-kinds #{"NativeAttr"}
+                (fn [a _]
+                  (when (and (#{"aligned" "__aligned__"} (:_gnu a)) (= main (or (get-in a [:range :begin :file]) main)))
+                    (let [b (get-in a [:range :begin :offset]) e (get-in a [:range :end :offset])]
+                      (when (and (integer? b) (integer? e) (< (long b) (long e) (.length src)))
+                        (let [t (subs src (int b) (inc (int e)))]
+                          (when (re-find #"aligned(?:__)?\s*\(\s*\[[^\]]*\]\s*[({]" t)
+                            (let [[l c] (line-col starts (long b))]
+                              (.add out {:line l :col c :kind :error :rule :aligned
+                                         :msg "requested alignment is not an integer constant"}))))))))
+                (:nodes u) nil)
+    (vec out)))
+
+(swap! checks conj aligned-lambda)
+
+;; cpp-sema-rest3: GCC's constructor and destructor attributes' priority (the GCC 15.2 manual's "Common Function Attributes":
+;; `constructor (priority)`, an integer constant) written as an enumerator of a scoped enumeration, which converts to no integer
+;; implicitly ([dcl.enum]/10): GCC's "requested init_priority is not an integer constant", at the attribute (ext/attr-constructor1.C's
+;; `constructor(E::prio)` of `enum class E : int`).
+(defn priority-scoped-enum
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        scoped (java.util.HashSet.)]
+    (walk-kinds #{"EnumDecl"} (fn [e _] (when (and (:scopedEnumTag e) (string? (:name e))) (.add scoped (:name e)))) (:nodes u) nil)
+    (when-not (.isEmpty scoped)
+      (walk-kinds #{"NativeAttr"}
+                  (fn [a _]
+                    (when-let [[_ en] (and (#{"constructor" "destructor" "__constructor__" "__destructor__"} (:_gnu a))
+                                           (re-matches #"\s*(?:::)?\s*([A-Za-z_]\w*)\s*::\s*[A-Za-z_]\w*\s*" (str (:_arg a))))]
+                      (when (.contains scoped en)
+                        (when-let [o (mine-at a main)]
+                          (let [[l c] (line-col starts (long o))]
+                            (.add out {:line l :col c :kind :error :rule :priority :msg "requested init_priority is not an integer constant"}))))))
+                  (:nodes u) nil))
+    (vec out)))
+
+(swap! checks conj priority-scoped-enum)
 
 ;; cpp-sema-rest: [dcl.fct.default]/4, in a function's declaration each parameter after one with a default argument has one,
 ;; (cpp-sema-rest (2): and none is given a default argument again)
@@ -8577,12 +8639,12 @@
         text (fn [n] (let [b (get-in n [:range :begin :offset]) e (get-in n [:range :end :offset])]
                        (when (and b e (= main (get-in n [:range :begin :file])) (<= (long b) (long e)) (< (long e) n-src))
                          (subs src (long b) (inc (long e))))))
-        classes (java.util.HashMap.) namespaces (java.util.HashSet.) enums (java.util.HashSet.)
+        classes (java.util.HashMap.) namespaces (java.util.HashSet.) enums (java.util.HashSet.) scoped-enums (java.util.HashSet.)
         _ (walk-nodes (fn [n _]
                         (case (:kind n)
                           "CXXRecordDecl" (when (and (:name n) (:completeDefinition n)) (.put classes (:name n) (if (.containsKey classes (:name n)) :ambiguous n)))
                           "NamespaceDecl" (when (:name n) (.add namespaces (:name n)))
-                          "EnumDecl" (when (:name n) (.add enums (:name n)))
+                          "EnumDecl" (when (:name n) (.add enums (:name n)) (when (:scopedEnumTag n) (.add scoped-enums (:name n))))
                           nil))
                       (:nodes u) nil)
         base-names (fn bn [c seen]
@@ -8645,8 +8707,17 @@
                         (let [t (str/replace (str/replace t #"^\s*using\s+" "") #"^typename\s+" "")
                               parts (map str/trim (str/split (str/replace t #";\s*$" "") #"::"))
                               q (first parts)]
-                          (when (and (= 2 (count parts)) (.contains enums q) (not (.containsKey classes q)) (not (.contains namespaces q)))
-                            (at! n (str "'" q "' is not a namespace or unscoped enum")))))))
+                          (cond
+                            (and (= 2 (count parts)) (.contains enums q) (not (.containsKey classes q)) (not (.contains namespaces q)))
+                            (at! n (str "'" q "' is not a namespace or unscoped enum"))
+                            ;; (cpp-sema-rest3: [namespace.udecl]/7 of C++11-C++17, "A using-declaration shall not name a scoped
+                            ;; enumerator": `using A::E::V;` of a scoped enumeration E of the unit, at namespace or block scope;
+                            ;; cpp0x/using-enum-2.C)
+                            (and (> (count parts) 2) (not= "" (first parts))
+                                 (let [p (nth parts (- (count parts) 2))]
+                                   (and (.contains scoped-enums p) (not (.containsKey classes p)) (not (.contains namespaces p)))))
+                            (at! n (str "'" (nth parts (- (count parts) 2)) "' is not a namespace or unscoped enum (a using-declaration names a scoped enumerator)"))
+                            :else nil)))))
                   (:nodes u) nil))
     ;; (cpp-def3: [enum.udecl]/2 with [namespace.udecl]/11 and [basic.scope.scope]/4: two using-enum-declarations of one block or
     ;; namespace scope whose enumerations of the unit, found in the enclosing scopes, have an enumerator of one name introduce two
