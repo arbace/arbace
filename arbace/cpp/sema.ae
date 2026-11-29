@@ -1237,7 +1237,7 @@
       (fail :type "using typedef-name '" (str/replace (str (nth f 2)) "/" "::") "' after 'enum' (it does not name an enumeration)")))
   t)
 
-(declare resolve-type-form)
+(declare resolve-type-form cx-ondemand-complete!)
 
 (defn- cx-scope-qualifier-type
   "A qualified type name's nested-name-specifier `q` resolved; cpp-read-tail3 (the checker): one naming a class template's
@@ -1385,7 +1385,7 @@
                           (do (when-not (:cx-sinit v) (cx-static-ice-use! (:id e)))
                               (:cx-bad (var* (:id e)))))))))))
 
-(declare resolve-type-form)
+(declare resolve-type-form cx-ondemand-complete!)
 
 (defn cx-runtime-bound?
   "queue 570: the array bound's form `b` (a name, a qualified name, or (cpp/text s), as the type parser keeps it) surely is no
@@ -1728,7 +1728,8 @@
                     (symbol? p)
                     ;; (a qualified name: the class's members and its bases', dependent ones in the pattern too,
                     ;; [class.member.lookup]; G5: move_iterator<It>::iterator_category from __move_iter_cat)
-                    (let [es0 (seq (map second (class-lookup (:id (abi/unq t)) (name p) false)))
+                    (let [_ (cx-ondemand-complete! (:id (abi/unq t))) ; (cpp-last-i: [temp.inst]/4)
+                          es0 (seq (map second (class-lookup (:id (abi/unq t)) (name p) false)))
                           ;; (cpp-sema-tmpl, the checker: [temp.res.general]/4 with [class.member.lookup]/? and [basic.scope.hiding]/2,
                           ;; a typename-specifier's last name looked up as a qualified name: a class's data member, function or
                           ;; enumerator hides a class of its name there, so the name is no type -- GCC's "'int A::X', which is not a
@@ -2314,7 +2315,8 @@
                      (when (and (:cx-sure-incomplete c) (not (:complete c)) (not (:defining c)) (:tmpl c))
                        (throw (ex-info (str "codegen: an incomplete class template " (:name c)) {:codegen/refused :template :cx/sure-incomplete (:name c)}))))
                  s2 (cond (= :ns (:e e)) (:scope e)
-                          (abi/class? (:ty e)) (:scope (abi/cls-of (:ty e)))
+                          (abi/class? (:ty e)) (do (cx-ondemand-complete! (:id (abi/unq (:ty e)))) ; (cpp-last-i: [temp.inst]/4)
+                                                   (:scope (abi/cls-of (:ty e))))
                           (abi/enum? (:ty e)) (:scope (abi/enm (:id (:ty e))))
                           :else nil)]
              (if s2
@@ -4444,8 +4446,87 @@
             (abi/update-cls! id assoc :cx-lazy true :cx-lazy-fn f))
           t)))))
 
+(def ^:dynamic *cx-later-member-defs*
+  "cpp-last-i (the checker): {[class-id name] node} of the class template specializations whose members are being declared: a
+  member class declared first and defined by a later member declaration of the same class (`class i; typedef g<f<i>> j; class i
+  { j k; };`), its defining node."
+  nil)
+(def ^:dynamic *cx-members-in-progress*
+  "cpp-last-i (the checker): #{[class-id name]} of the typedef and alias members of class template specializations whose
+  declarations are being instantiated, not declared yet."
+  #{})
+
+(defn- cx-later-member-defs
+  "cpp-last-i (the checker): of the class `id`, a class template's specialization, and its member nodes `ks`, *cx-later-member-defs*'
+  entries: each named member class declared without its definition and defined by a later member declaration."
+  [id ks]
+  (when (and (checking?) (:targs (abi/cls-peek id)) (:tmpl (abi/cls-peek id)))
+    (loop [[k & more] ks fwd #{} m nil]
+      (if (nil? k)
+        m
+        (let [nm (:name k)
+              rec? (and (= "CXXRecordDecl" (:kind k)) (string? nm) (seq nm) (not (qualifier-before k)))]
+          (cond (and rec? (not (:completeDefinition k))) (recur more (conj fwd nm) m)
+                (and rec? (contains? fwd nm)) (recur more fwd (assoc m [id nm] k))
+                :else (recur more fwd m)))))))
+
+(defn- cx-ondemand-member-class!
+  "cpp-last-i (the checker), [temp.inst]/3-4: the member class of a class template's specialization is declared with the
+  specialization and its definition instantiated \"when the specialization is referenced in a context that requires the member
+  definition to exist\" ([temp.inst]/4; a qualified name's lookup in it, [basic.lookup.qual.general]/1 with
+  [class.member.lookup]/1, needs it complete): the declaration of a member class that a later member declaration defines
+  (*cx-later-member-defs*) is declared, and its definition kept to be made on demand (:cx-ondemand-fn, cx-ondemand-complete!),
+  in the bindings of the specialization's instantiation; nil when the rule does not apply."
+  [scope0 n]
+  (when-let [d (and (checking?) *cx-later-member-defs* (string? (:name n)) (= :class (:kind scope0))
+                    (get *cx-later-member-defs* [(:cls scope0) (:name n)]))]
+    (if (:completeDefinition n)
+      ;; (its defining declaration reached once the definition was made on demand: that class, not a second definition)
+      (when-let [id (some #(when (and (= :type (:e %)) (abi/class? (:ty %))) (:id (:ty %))) (.get ^java.util.HashMap (:names scope0) (:name n)))]
+        (when (:cx-ondemand-done (abi/cls-peek id)) {:k :class :id id}))
+    (let [t (binding [*cx-later-member-defs* nil] (declare-class! scope0 n))
+          id (:id t)]
+      (when (System/getenv "CPP_LAZY_TRACE") (binding [*out* *err*] (println "cx-ondemand member class" (:name n) id "declared")))
+      (when (and id (not (:complete (abi/cls-peek id))))
+        (abi/update-cls! id assoc :cx-ondemand-fn
+                         (bound-fn* (fn [inprog] (binding [*cx-no-lazy-member* true *cx-later-member-defs* nil *cx-members-in-progress* inprog]
+                                                       (declare-class! scope0 d))))))
+      t))))
+
+(defn- cx-member-in-progress
+  "cpp-last-i (the checker): of a data member `k` of a class in the scope `cs` whose type did not resolve (`x`, an unknown type),
+  the error when its type names a typedef or alias member of an enclosing class template's specialization whose declaration is
+  still being instantiated (*cx-members-in-progress*): a member class's definition instantiated on demand
+  (cx-ondemand-member-class!, [temp.inst]/4) inside that member's instantiation names a member the specialization does not have
+  yet ([temp.inst]/3: its declarations are instantiated with it, that one not yet), the member's type no type there
+  ([class.mem.general]/7, [basic.def]/5): an error of the member class's instantiation, outside any substitution's immediate
+  context, so the program's ([temp.deduct.general]/8, its note: \"the instantiation of a class template specialization ... can
+  result in ... the program being ill-formed\"); clang's \"no member 'j' in 'h<int, int>'; it has not yet been instantiated\",
+  cpp0x/alias-decl-62.C. Nil otherwise."
+  [cs k x]
+  (when-let [[_ nm] (and (checking?) (seq *cx-members-in-progress*) (not (header-node? k))
+                         (re-find #"^codegen: unknown type " (str (ex-message x)))
+                         (re-matches #"\s*(?:(?:const|volatile)\s+)*([A-Za-z_][A-Za-z_0-9]*)\s*[*&]*\s*" (str (get-in k [:type :qualType]))))]
+    (when-let [cid (some (fn [s] (when (and (:cls s) (contains? *cx-members-in-progress* [(:cls s) nm])) (:cls s)))
+                         (take-while some? (iterate :parent cs)))]
+      (ex-info (str "codegen: no member '" nm "' in '" (or (try (gcc-type-str {:k :class :id cid}) (catch Exception _ nil)) (:name (abi/cls-peek cid)))
+                    "'; it has not yet been instantiated (a member class's definition instantiated on demand)")
+               {:codegen/refused :incomplete :cx/node k}))))
+
+(defn cx-ondemand-complete!
+  "cpp-last-i (the checker): the member class `id` declared by cx-ondemand-member-class!, its definition instantiated now ([temp.inst]/4),
+  when not complete yet."
+  [id]
+  (when-let [f (and id (:cx-ondemand-fn (abi/cls-peek id)))]
+    (abi/update-cls! id #(-> % (dissoc :cx-ondemand-fn) (assoc :cx-ondemand-done true)))
+    (when (System/getenv "CPP_LAZY_TRACE") (binding [*out* *err*] (println "cx-ondemand member class" (:name (abi/cls-peek id)) id "defined")))
+    (when-not (or (:complete (abi/cls-peek id)) (:defining (abi/cls-peek id)))
+      ;; (the members under instantiation now, not at the declaration's: cx-member-in-progress)
+      (f *cx-members-in-progress*))))
+
 (defn- declare-class! [scope0 n]
   (or (cx-lazy-member-class! scope0 n)
+      (cx-ondemand-member-class! scope0 n)
   (let [;; (cpp-rt-own: an elaborated-type-specifier's class, `struct P *p;` a member of S, is declared in the smallest namespace or
         ;; block scope holding it, [basic.scope.pdecl]/7.2 (the parser's :_elab-decl, queue 505's mark, 8c2fa2b4d): libcpp's cpp_reader
         ;; `struct cpp_savedstate *savedstate;` and pch.cc's `struct cpp_savedstate { ... }` one class, two before, "no member definedhash")
@@ -4630,7 +4711,9 @@
         ;; declarations instantiate meanwhile declares its own unnamed ones, which took its place; <format>'s
         ;; _Arg_value's union, after basic_format_args' had been declared in between)
         (try
-        (binding [*last-anon* (atom nil)]
+        (binding [*last-anon* (atom nil)
+                  ;; (cpp-last-i: the member classes this specialization defines later, cx-ondemand-member-class!)
+                  *cx-later-member-defs* (if-let [m (cx-later-member-defs id (kids n))] (merge *cx-later-member-defs* m) *cx-later-member-defs*)]
         (doseq [k (kids n)]
           ;; (queue 526, 518-1 (a), the checker: a member of a main-file class that is no template's specialization, refused by
           ;; the slice or the program, is dropped and its class goes on, as GCC drops an erroneous member declaration; its name
@@ -4643,7 +4726,11 @@
             (when (string? (:name k)) (abi/update-cls! id update :cx-undeclared-names (fnil conj #{}) (:name k)))
           ;; (cpp-sema-inst (4): a main-file class's member, no specialization's, the place the instantiations it begins start
           ;; from, *cx-depth-trigger*'s)
-          (binding [*cx-inst-trigger* (or *cx-inst-trigger* (when (and (checking?) (:range k) (not (header-node? k)) (not (:targs (abi/cls id)))) k))]
+          (binding [*cx-inst-trigger* (or *cx-inst-trigger* (when (and (checking?) (:range k) (not (header-node? k)) (not (:targs (abi/cls id)))) k))
+                    ;; (cpp-last-i: a specialization's typedef or alias under instantiation, cx-member-in-progress)
+                    *cx-members-in-progress* (if (and (checking?) (#{"TypedefDecl" "TypeAliasDecl"} (:kind k)) (string? (:name k)) (:targs (abi/cls-peek id)))
+                                               (conj *cx-members-in-progress* [id (:name k)])
+                                               *cx-members-in-progress*)]
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
            (binding [*cx-lazy-name* (and (not= "FieldDecl" (:kind k)) (not (System/getenv "CPP_NO_LAZY")))]
@@ -4662,6 +4749,7 @@
                         (if-let [bad (let [_ (cx-offsetof-bound! cs k)
                                            t0 (try (resolve-type cs (get-in k [:type :qualType]))
                                                    (catch arbace.lang.ExceptionInfo x
+                                                     (or (cx-member-in-progress cs k x)
                                                      ;; (queue 570-1 (a): the error reported and the member kept with GNU's
                                                      ;; VLA type, so that its uses report nothing more; template/array9.C)
                                                      (if-let [b (cx-field-bound-error cs k)]
@@ -4675,7 +4763,7 @@
                                                        ;; cpp1z/has-unique-obj-representations2.C's `int u[sizeof (S)];`)
                                                        (if (and (checking?) (re-find #"^codegen: (invalid use of non-static member function \(a decltype's operand\)|invalid application of sizeof to incomplete type)" (str (ex-message x))))
                                                          (ex-info (ex-message x) (assoc (ex-data x) :cx/node k))
-                                                         (throw x)))))]
+                                                         (throw x))))))]
                                        (if (instance? arbace.lang.ExceptionInfo t0)
                                          t0
                                        (let [_ (cx-array-size! t0 k)

@@ -70,6 +70,10 @@
 (def ^:dynamic *scanned* nil)
 (def ^:dynamic *instance* nil) ; the class specialization being declared, or nil ; atom #{[:fn id] [:var id]} the pending scan has walked
 
+;; cpp-last-i (the checker): the class template specializations whose definition select-instance! is choosing, #{[tid
+;; canonical-args]}: each incomplete till its choice is made ([temp.inst]/2), so a list-initialization of one in a partial
+;; specialization's substituted argument is a sure failure (cx-list-init-target)
+(def ^:dynamic *cx-selecting* #{})
 (def ^:dynamic *cx-defcheck-done* "cpp-sema-body: per unit an atom, whether the definitions were checked (cx-definition-checks!)." nil)
 
 (defn tmpl [tid] (get @*tmpls* tid))
@@ -952,6 +956,25 @@
               (throw x))
             {::ptrvar (:id e)}))))))
 
+(declare resolve-args complete-args canonical)
+
+(defn- cx-list-init-target
+  "cpp-last-i (the checker): of a class template-id's text `tid-text` (`F<X>`) followed by a braced-init-list in a constant's text,
+  `F<X>{}` or `F<X>{}()`: :dep when its arguments are dependent (a type-dependent expression, [temp.dep.expr]/3, kept for the
+  substitution) or :selecting when the specialization is the one select-instance! is choosing a definition for
+  (*cx-selecting*); else nil. With the template and its arguments, [kind t args]."
+  [scope ^String tid-text]
+  (try (let [f (ct/parse-name tid-text)]
+         (when (and (seq? f) (= '<> (first f)) (symbol? (second f)) (nil? (namespace (second f))))
+           (when-let [e (first (filter #(and (= :tmpl (:e %)) (= :class (:tk %))) (sema/lookup scope (name (second f)))))]
+             (let [t (tmpl (:id e))
+                   args (complete-args t (resolve-args scope t (vec (nnext f)) false))]
+               (cond (nil? args) nil
+                     (some dependent? args) [:dep t args]
+                     (contains? *cx-selecting* [(:id t) (canonical args)]) [:selecting t args]
+                     :else nil)))))
+       (catch arbace.lang.ExceptionInfo _ nil)))
+
 (defn eval-text
   "The value of a constant expression's text in `scope` (integers, the operators, parentheses, the conditional
   operator, names of constants and of non-type parameters, members of classes (X<T>::value), sizeof(type), true and
@@ -965,6 +988,7 @@
                   (str "(" r ")")))
               s)
         ts (vec (ct/tokens s))
+        li (atom nil)
         pos (atom 0)
         peek (fn [] (nth (get ts @pos) 1 nil))
         next! (fn [] (let [t (get ts @pos)] (swap! pos inc) t))
@@ -1202,6 +1226,28 @@
                                   (= "::" (peek)) (do (next!) (when (= "template" (peek)) (next!) (reset! tkw true)) (recur (conj ps (second (next!)))))
                                   :else ps))]
                     (cond
+                      ;; (cpp-last-i, the checker: a class template's specialization list-initialized, `F<X>{}` and its calls
+                      ;; `F<X>{}()` ([expr.type.conv]/2: a prvalue of the type, its result object direct-initialized): with
+                      ;; dependent arguments a type-dependent expression ([temp.dep.expr]/3's simple-type-specifier braced-init-list
+                      ;; of a dependent type; the call too, /1), so a dependent template argument ([temp.dep.temp]/3), kept as one
+                      ;; ({:k :texpr :o :list-init}, its dependence :deps) and evaluated where the arguments are substituted -- a
+                      ;; partial specialization's `typename A<F<X>{}()>::type`, which had refused the declaration ("constant (<> F
+                      ;; X)"); of the specialization whose definition is being chosen (*cx-selecting*), an incomplete class
+                      ;; ([temp.inst]/2: not instantiated before its definition is chosen, [temp.spec.partial.match]/1), and "a
+                      ;; prvalue shall always have complete type or the void type" ([basic.lval]/9): an invalid expression in the
+                      ;; substitution's immediate context, a sure failure ([temp.spec.partial.match]/2 with
+                      ;; [temp.deduct.general]/8), the partial specialization no match; cpp0x/initlist-template2.C's F<true>)
+                      (and (sema/checking?) (= "{" (peek)) (= 1 (count parts)) (str/includes? (first parts) "<")
+                           (reset! li (cx-list-init-target scope (first parts))))
+                      (let [[kind t args] @li]
+                        (if (= :dep kind)
+                          (let [_ (next!) inner (run "{" "}")
+                                calls (loop [cs []] (if (= "(" (peek)) (do (next!) (recur (conj cs (run "(" ")")))) cs))]
+                            {:k :texpr :o :list-init :text (str (first parts) "{" inner "}" (apply str (map #(str "(" % ")") calls)))
+                             :deps (vec args)})
+                          (do (when sema/*decltype-failed* (reset! sema/*decltype-failed* :sure))
+                              (throw (ex-info (str "codegen: invalid use of incomplete type '" (:name t) "' (a list-initialization of the specialization whose definition is being chosen)")
+                                              {:codegen/refused :incomplete :cx/sure-drop true})))))
                       ;; (cpp-1123: a class type's value-initialized object `T{}` of an integral_constant ([meta.help]: its
                       ;; conversion operator gives its value), as <bits/parse_numbers.h>' _Power_help's `__valid_digit{} ? _Base
                       ;; : 1ULL`: the member `value`; the chrono literals' _Parse_int<'2', '4'> of tzdb.cc's 24h)
@@ -1268,8 +1314,18 @@
                                                         (fail :template "constant expression (a pointer's value) " s))
                                                       (recur (fold o [l r])))))
                     :else l))))]
-      (let [v (expr 0)]
-        (when (< (long @pos) (count ts)) (fail :template "constant expression " s))
+      (let [v (try (let [v (expr 0)]
+                     (when (< (long @pos) (count ts)) (fail :template "constant expression " s))
+                     v)
+                   (catch arbace.lang.ExceptionInfo x
+                     ;; (cpp-last-i, the checker: a main file's argument with a braced-init-list the parser kept, `A<A<X>{}()>`
+                     ;; with X bound: [temp.arg.nontype]/1's converted constant expression evaluated by sema -- the temporary's
+                     ;; constexpr operator() called ([expr.const]) -- where the text evaluator cannot; not a sure failure's)
+                     (or (when-let [n (and (sema/checking?) (not (:cx/sure-drop (ex-data x)))
+                                           (get sema/*decltypes* (str "targ:" (str/replace s #"\s+" ""))))]
+                           (let [r (try (sema/const-int scope n) (catch arbace.lang.ExceptionInfo _ nil))]
+                             (when (number? r) r)))
+                         (throw x))))]
         ;; (cpp-rt-own4: a 128-bit constant does not leave the text, fold-w128)
         (when (w128? v) (fail :template "a 128-bit constant expression " s))
         ;; (review 1111 #3: outside the text a value is its 64-bit pattern, a long, as sema's ce-wrap gives it)
@@ -4641,7 +4697,9 @@
   [t args cid0]
   (if-let [node (get (:specs t) args)]
     (cx-mark-sure-incomplete! (declare-instance! t args node [] [] true cid0) (when-not (:completeDefinition node) {:cx/sure-incomplete (:name t)}))
-    (let [ms (cx-valid-matches (vec (keep (fn [pt] (when-let [b (partial-match pt args)] [pt b])) (:partials t))))
+    (let [;; (cpp-last-i: the matching and its sureness judged with this specialization under selection, *cx-selecting*)
+          sel (conj *cx-selecting* [(:id t) (canonical args)])
+          ms (binding [*cx-selecting* sel] (cx-valid-matches (vec (keep (fn [pt] (when-let [b (partial-match pt args)] [pt b])) (:partials t)))))
           best (vec (filter (fn [[p _]] (every? (fn [[q _]] (or (identical? p q) (more-specialized-partial? p q))) ms)) ms))
           ;; (cpp-s8: the partial specializations' constraints, evaluated just now, may have instantiated this very
           ;; specialization (std::span's __iterator_traits<span<char>, void>: __cpp17_iterator<span> through
@@ -4658,11 +4716,11 @@
         (empty? ms) (do (when-not (:pattern t)
                           ;; (queue 500, the checker: one surely without a definition marked, cx-sure-incomplete-instance)
                           (throw (ex-info (str "codegen: an incomplete class template " (:name t))
-                                          (merge {:codegen/refused :template} (cx-sure-incomplete-instance t args [] nil)))))
+                                          (merge {:codegen/refused :template} (binding [*cx-selecting* sel] (cx-sure-incomplete-instance t args [] nil))))))
                         (declare-instance! t args (:pattern t) (:params t) args false cid0))
         (= 1 (count best)) (let [[pt b] (first best)
                                  c (cx-mark-sure-incomplete! (declare-instance! t args (:node pt) (:params pt) b false cid0)
-                                                             (cx-sure-incomplete-instance t args (mapv first ms) pt))]
+                                                             (binding [*cx-selecting* sel] (cx-sure-incomplete-instance t args (mapv first ms) pt)))]
                              ;; its out-of-line members
                              (abi/update-cls! (:id c) assoc :from-partial [(:id pt) (:params pt) b])
                              (doseq [o (:ool pt)] (attach-one! (:id t) (:id c) o [(:params pt) b]))
@@ -4673,7 +4731,7 @@
         ;; specialized than the others: the use is ambiguous, the program ill-formed -- GCC's "ambiguous template instantiation for
         ;; 'struct metatuple<add_pointer, add_pointer>'" with its "incomplete type", at the use (cpp0x/variadic20.C's metatuple<Meta,
         ;; Meta> and metatuple<add_pointer, Metafunctions...>); judged when the checker is sure, cx-sure-ambiguous?)
-        (cx-sure-ambiguous? t args ms)
+        (binding [*cx-selecting* sel] (cx-sure-ambiguous? t args ms))
         (throw (ex-info (str "codegen: ambiguous template instantiation for '" (:name t) "' (ambiguous partial specializations)")
                         {:codegen/refused :template :cx/sure-incomplete (:name t)}))
         :else (fail :template "ambiguous partial specializations of " (:name t)
