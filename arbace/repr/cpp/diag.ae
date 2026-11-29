@@ -632,6 +632,8 @@
    [:pack-element #"^codegen: __type_pack_element's index is not an integral constant" "template argument for non-type template parameter must be an expression / not an integral constant"]
    [:pack-element #"^codegen: __type_pack_element's index -?\d+ is negative" "index of __type_pack_element is negative"]
    [:pack-element #"^codegen: __type_pack_element's index \d+ is out of range" "index of __type_pack_element is out of range"]
+   ;; (cpp-read-tail3: C++26's pack indexing, [dcl.type.pack.index]/1, [expr.prim.pack.index]/2; arbace.cpp.template/pack-index-element)
+   [:pack-index #"^codegen: (cannot index an empty pack|pack index is negative|pack index is out of range|pack index is not an integral constant)" "an invalid pack index"]
    ;; (cpp-indep3: an array bound a division by zero makes no constant, arbace.cpp.sema's resolve-type-form)
    [:array-bound #"^codegen: size of array is not an integral constant-expression" "size of array is not an integral constant-expression"]
    ;; (cpp-indep3: __underlying_type of a type that is no enumeration, arbace.cpp.template's type-traits)
@@ -10434,6 +10436,75 @@
     (vec out)))
 
 (swap! checks conj alignas-functions)
+
+;; cpp-read-tail3: [dcl.align]/1, "An alignment-specifier may be applied to a variable or to a class data member, but it shall
+;; not be applied to a bit-field, a function parameter, or an exception-declaration"; it may also be applied to a class's
+;; declaration (its class-head or elaborated-type-specifier); with [dcl.attr.grammar]/5, an alignment-specifier in an
+;; attribute-specifier-seq that appertains to anything else is ill-formed. Where a declaration's attribute-specifier-seq
+;; appertains ([dcl.pre]/4: one before the decl-specifier-seq to each declared entity; [dcl.decl.general]/? one after the
+;; declarator-id to that entity; [dcl.ptr]/1, [dcl.array]/3, [dcl.fct]/1 one after a ptr-operator, an array bound or a parameter
+;; list to that type; [dcl.spec.general]/1 one after the decl-specifier-seq to its type), taken from the attribute's place in the
+;; text: GCC's errors "'alignas' on function declaration", "alignment may not be specified for 'x'" (a parameter, an
+;; enumerator), "'alignas' on bit-field", "'alignas' on a type alias", "'alignas' on enumerated type" (an enum-head's, of a
+;; definition), "'alignas' on a type other than class" (a declarator's compound type); one after the decl-specifier-seq, on its
+;; type, is GCC's warning "attribute ignored" (a diagnostic, [intro.compliance.general]/2.3), no error (cpp0x/alignas21.C).
+;; A string-literal argument has no integral type ([dcl.align]/2).
+(defn alignas-appertains
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        n-src (.length src)
+        blank? (fn [^long a ^long b] (and (<= 0 a b n-src) (str/blank? (subs src a b))))
+        prev-ch (fn [^long o] (loop [i (dec o)] (cond (neg? i) nil (Character/isWhitespace (.charAt src i)) (recur (dec i)) :else (.charAt src i))))
+        add! (fn [o msg] (let [[l c] (line-col starts (long o))] (.add out {:line l :col c :kind :error :rule :alignas :msg msg})))
+        fn-kinds #{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl"}
+        args (vec (:args u))
+        pe? (and (boolean (some #{"-pedantic-errors"} args))
+                 (not (some #{"-Wno-error=pedantic"} (drop-while #(not= "-pedantic-errors" %) args))))]
+    (walk-nodes
+     (fn [n _]
+       (when (map? n)
+         (let [k (:kind n)
+               as (filter #(and (map? %) (= "AlignedAttr" (:kind %))) (:inner n))]
+           (doseq [a as :let [ao (mine-at a main)] :when ao]
+             (when (re-find #"^\s*(?:u8|u|U|L)?R?\"" (str (:_arg a)))
+               (add! ao "'alignas' argument has non-integral type (a string literal)")))
+           (when (and (seq as) (or (fn-kinds k) (#{"VarDecl" "ParmVarDecl" "FieldDecl" "TypedefDecl" "TypeAliasDecl" "EnumConstantDecl" "EnumDecl"} k)))
+             (let [db (get-in n [:range :begin :offset])
+                   no (when (= main (get-in n [:loc :file] main)) (get-in n [:loc :offset]))
+                   nl (get-in n [:loc :tokLen])]
+               (doseq [a as
+                       :let [ao (mine-at a main)]
+                       :when (and ao db (= main (get-in n [:range :begin :file] main)))]
+                 (let [ao (long ao) db (long db)
+                       pos (cond (= ao db) :lead
+                                 (and no nl (:name n) (> ao (long no)) (blank? (+ (long no) (long nl)) ao)) :id
+                                 (and no (:name n) (> ao (long no))) :after
+                                 (#{"*" "&"} (str (prev-ch ao))) :ptr
+                                 :else :spec)
+                       nm (or (:name n) "<anonymous>")]
+                   (cond
+                     ;; (a bit-field's, before or after its width: GCC's pedwarn "'alignas' on bit-field", with "ISO C++ allows
+                     ;; bit-field attributes only before the ':' token" for one after it; errors under -pedantic-errors alone,
+                     ;; ext/bitfield9.C)
+                     (and (= "FieldDecl" k) (:isBitfield n))
+                     (when pe? (add! ao "'alignas' on bit-field"))
+                     (= "EnumDecl" k)
+                     (when (and (:_body n) no (< ao (long no)) (> ao db))
+                       (add! ao "'alignas' on enumerated type"))
+                     (#{:lead :id} pos)
+                     (cond (fn-kinds k) (add! (or no ao) "'alignas' on function declaration")
+                           (= "ParmVarDecl" k) (add! ao (str "alignment may not be specified for '" nm "'"))
+                           (= "EnumConstantDecl" k) (add! ao (str "alignment may not be specified for '" nm "'"))
+                           (#{"TypedefDecl" "TypeAliasDecl"} k) (add! ao "'alignas' on a type alias")
+                           :else nil)
+                     (#{:ptr :after} pos)
+                     (when-not (= "EnumConstantDecl" k)
+                       (add! ao "'alignas' on a type other than class"))
+                     :else nil))))))))
+     (:nodes u) nil)
+    (vec out)))
+
+(swap! checks conj alignas-appertains)
 
 ;; cpp-read-tail: [basic.lookup.qual.general]/1, void as a class template's default template argument's nested-name-specifier
 ;; (arbace.cpp.sema's lookup-qualified under *cx-default-targ*): lookup/using7.C's `bool=T::X` for T = void
