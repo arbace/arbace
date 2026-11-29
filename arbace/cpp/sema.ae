@@ -15851,6 +15851,11 @@
                        (not (abi/ptr? (abi/unq (:ty (rv a))))) (not (abi/ptr? (abi/unq (:ty (rv i))))))
               (throw (ex-info "codegen: subscripted value is neither array nor pointer" {:codegen/refused :subscript :cx/node n})))
             (cx-subscript-incomplete! p)
+            ;; (cpp-sema-rest (2), the checker: [expr.sub]/2, the other operand of unscoped enumeration or integral type: a scoped
+            ;; enumeration's or a floating one's is GCC's "array subscript is not an integer"; cpp0x/scoped_enum.C's a[color3])
+            (when-let [it (and (checking?) (abi/ptr? (:ty p)) (abi/unq (:ty ix)))]
+              (when (or (and (abi/enum? it) (:scoped (abi/enm (:id it)))) (abi/floating? it))
+                (fail :subscript "array subscript is not an integer")))
             ;; (cpp-read-indep, the checker: [expr.sub]/2 since C++17 (CWG 1213), the subscript of an array operand that is an
             ;; xvalue -- a prvalue's member array, materialized -- is an xvalue, no lvalue: so `&(a.getB().x[0])` takes the address
             ;; of an rvalue, GCC's "taking address of rvalue", pr60517.C)
@@ -17447,7 +17452,17 @@
                           t (if te ((:instantiate-class @hooks) (:id te) [e]) (fail :range-for "a braced range without <initializer_list>"))]
                       (materialize (or (std-init-list t range-e c) (fail :range-for "a braced range"))))
                     range-e)
-          at (:ty range-e)]
+          at (:ty range-e)
+          ;; (cpp-sema-rest (2), the checker: [stmt.ranged]/1, a range of an array of unknown bound or of incomplete element type
+          ;; is ill-formed, and a class range's begin and end are looked up in its complete class ([class.member.lookup]): GCC's
+          ;; "range-based 'for' expression of type 'int []' has incomplete type", at the range; cpp0x/range-for16.C)
+          _ (when-let [u (and (checking?) (map? at) (abi/unq (abi/non-ref at)))]
+              (when-let [what (cond (and (abi/arr? u) (nil? (:n u))) "an array of unknown bound"
+                                    (and (abi/arr? u) (cx-incomplete-cls (:of u))) "an array of an incomplete class"
+                                    (cx-incomplete-cls u) "an incomplete class"
+                                    :else nil)]
+                (throw (ex-info (str "codegen: invalid use of incomplete type 'range-based for expression' (" what ")")
+                                {:codegen/refused :incomplete :cx/node (first (kids (first (kids rangen))))}))))]
       ((fn [r] (if init-s {:s :block :items [init-s r]} r))
       (if (and (not (abi/arr? (abi/unq at))) (class-id at))
         (range-for-class c range-e loopd body)
