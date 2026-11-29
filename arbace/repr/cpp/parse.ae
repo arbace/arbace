@@ -171,6 +171,8 @@
 (def ^:private ^:const DIAGS 14)   ; CX12: the main file's syntax errors, one a decline: [offset why] in an ArrayList (arbace.repr.cpp.diag)
 (def ^:private ^:const SPECS 16)   ; queue 380: the explicit specializations defined, by their primary's scope (an IdentityHashMap) and arguments' text
 (def ^:private ^:const VOIDS 17)    ; cpp-read-tail2: the names of declarations read as no function, a parameter's type no type (a HashSet)
+(def ^:private ^:const LOCS 18)    ; cpp-tmpl-c: each token's location map, made once (an objects array by token index)
+(def ^:private ^:const LOCI 19)    ; cpp-tmpl-c: the location maps made, each one value kept once (a HashMap: map -> itself)
 (def ^:private ^:const PATTRS 10)   ; the attributes the ptr-operators of the declarator being parsed carried     ; the template header the next declaration is under: its parameters' names (for the injected class name)
 
 
@@ -427,13 +429,30 @@
       (when (and (.-mac t) (< -1 i (alength a)))
         (let [o (aget a i)] (when (>= o 0) o))))))
 
-(defn- loc [^P p ^long i]
+(defn- loc-intern
+  "cpp-tmpl-c: the location map `m` kept once a parse (LOCI): equal maps are one object, so the nodes over one token, or over the
+  tokens of one macro expansion, share their locations (parse/limits-initializer1.C's 2^18 operands of one expansion; the
+  nodes' values unchanged)."
+  [^P p m]
+  (if-let [^HashMap h (stv p LOCI)]
+    (or (.get h m) (do (.put h m m) m))
+    m))
+
+(defn- loc* [^P p ^long i]
   (let [^T t (tok-at p i)]
     (if-let [m (or (.-mac t) (when (and (.-glue t) (identical? :punct (.-k t)) (= ">" (.-s t))) (.-n t)))]
-      {:spellingLoc (cond-> {:offset (.-o t) :file (if (or (.-scr t) (.-glue t)) "<scratch space>" "<macro>") :tokLen (.-n t)}
-                      (spell-off p i) (assoc :_main (spell-off p i)))
-       :expansionLoc {:offset (.-o t) :file (.-f t) :tokLen (long m)}}
+      (loc-intern p {:spellingLoc (loc-intern p (cond-> {:offset (.-o t) :file (if (or (.-scr t) (.-glue t)) "<scratch space>" "<macro>") :tokLen (.-n t)}
+                                                  (spell-off p i) (assoc :_main (spell-off p i))))
+                     :expansionLoc (loc-intern p {:offset (.-o t) :file (.-f t) :tokLen (long m)})})
       {:offset (.-o t) :file (.-f t) :tokLen (.-n t)})))
+
+(defn- loc
+  "Token `i`'s location as cxxdump writes it (loc*), made once a token (cpp-tmpl-c: LOCS, the same value each time)."
+  [^P p ^long i]
+  (let [^objects c (stv p LOCS)]
+    (if (and c (< -1 i (alength c)))
+      (or (aget c i) (let [r (loc* p i)] (aset c i r) r))
+      (loc* p i))))
 
 (defn- rng [^P p ^long b ^long e] {:begin (loc p b) :end (loc p e)})
 
@@ -10115,7 +10134,8 @@
   ([toks main src year gnu] (parse-unit toks main src year gnu nil))
   ([^objects toks ^String main ^String src ^long year gnu cache-parts]
   (let [root (sc/new-scope :ns nil {:k :ns :name ""})
-        p (P. toks (alength toks) (long-array 1) (object-array 18) main src year gnu)]
+        p (P. toks (alength toks) (long-array 1) (object-array 20) main src year gnu)]
+    (st! p LOCS (object-array (alength toks))) (st! p LOCI (HashMap.))
     (st! p SCOPE root) (st! p ROOT root) (st! p SKIM false) (st! p MTMPL (HashSet.)) (st! p DECLINES 0) (st! p GTOP true)
     (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))
     (doseq [nm builtin-types] (sc/declare! root {:k :type :name nm}))
