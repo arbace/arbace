@@ -5824,3 +5824,86 @@ values for the arguments.
 Checked on the build: Java's essential interp subset (`bin/java-check --essential`) 428 of 428, as recorded, its three
 controls failing as they must; goi's essential check (`bin/goi check --essential`) 828 of 828, no regression, its controls failing as they must; Clojure's suite on the test build (`CLOJURE_TESTS_GO=... bin/clojure-tests`) 81 namespaces, 804 tests, 20,744 assertions, 0 failures, 0 errors, no regressions, its control failing as it must. No record or
 class changed: a Java train records the rows (their `:speed-hang` entries) from a whole interp run on its executable.
+
+## As built: java-world-1129, direct buffers and JNDI's LDAP provider (2026-11-29; branch `java-world-1129`, from mac/next `2d6b44a25`)
+
+The user's decisions of 2026-11-29: "Build direct buffers" (in place of JCS152 (a), a direct buffer a heap buffer with
+isDirect() false) and "Build LDAP" (in place of JCS234 (a), JNDI's LDAP provider deferred); jdk.dynalink (t08097) was made
+n/a instead. Built, waiting for a Java train's conversion, build and records (train 14):
+
+- **Direct buffers** (t08164 FindOneCharEncoderBugs, both levels, `:nio`: `ByteBuffer.allocateDirect(..).asCharBuffer()`
+  must answer isDirect() true, one failed check and a stack dump a charset). A direct buffer is now native memory, jrt's
+  (jdk.internal.misc.Unsafe's allocateMemory blocks, go/arbace/jrt/nativemem.ae), with jdk26u's semantics:
+  - `isDirect()` true, no backing array: ByteBuffer's `hb` is null, so `hasArray()` false, `array()` and `arrayOffset()`
+    UnsupportedOperationException, `base()` null; the buffer's `address` is the memory's native address, which
+    ByteBuffer's own code (bulk puts, mismatch, equals, compareTo), the views (ByteBufferAs*Buffer, isDirect() their
+    buffer's) and the foreign memory API (`MemorySegment.ofBuffer`: a native segment) read and write through
+    ScopedMemoryAccess with a null base, as jdk26u's direct buffers do. DirectByteBuffer's own accessors read the memory
+    through `mem`, the block's bytes as a byte[] sharing them (jdk.internal.jrt.NativeArrays.bytes, java-design-1122's),
+    as the heap buffer they are derived from reads its array (test/jrt/derive.ae's `direct-ops`, from the JDK build's
+    HeapByteBuffer(R).java as before).
+  - The constructors are jdk26u's Direct-X-Buffer.java.template's (`direct-ctor`): the primary one (ByteBuffer.allocateDirect)
+    reserves the memory in java.nio.Bits, allocates and zeroes it and registers a cleaner (jdk26u's java.nio.BufferCleaner:
+    a PhantomReference per buffer, an innocuous thread taking them from their queue) whose Deallocator frees the block and
+    unreserves it when the buffer is unreachable; the constructors over an address (JavaNioAccess's newDirectByteBuffer: a
+    native memory segment's asByteBuffer, JNI's NewDirectByteBuffer) share the block at the address; duplicates, slices and
+    read-only views share the memory and are attached to the buffer they are made from (`attachment()`), which keeps the
+    memory alive. `cleaner()` returns the sun.nio.Cleaner.
+  - java.nio.Bits is a derived overlay (`direct-bits-derivation`): jdk26u's reservation and count, the limit
+    Runtime.maxMemory (VM.maxDirectMemory's default; jrt's is GOMEMLIMIT, Long.MAX_VALUE without one), no boot phase, the
+    slow path pausing where jdk26u waits for the reference handler (no JavaLangRefAccess), unaligned access true. Its
+    BUFFER_POOL is the "direct" pool: JavaNioAccess's getDirectBufferPool is jdk26u's again (the derived JavaNioAccess and
+    Buffer.java, and Buffer's variant), its type jdk.internal.jrt.BufferPool (jrt's own interface with
+    jdk.internal.misc.VM.BufferPool's members: jrt's VM is Go and has no nested classes). The variant's reserveMemory,
+    unreserveMemory and pageSize are Bits' (the native segments' memory counted in the direct pool, as jdk26u's).
+  - FileChannel.map's buffers (jrt's heap copy of the region, HostFileChannels.Mapping) are direct too: the copy is made a
+    native block by `NativeArrays.adopt` (go/arbace/jrt/nativemem.ae's `NativeArrays_Adopt0_B1__J_native`, the array's
+    elements shared, not copied), counted in the "mapped" pool (HostFileChannels.mapped/unmapped) and freed by the buffer's
+    cleaner; a READ_ONLY mapping is the read-only view of it. FileChannelImpl's getMappedBufferPool and
+    getSyncMappedBufferPool are jdk26u's (no sync mapping in the Go build).
+  - ManagementFactoryHelper's getBufferPoolMXBeans and createBufferPoolMXBean are jdk26u's over the three pools (JavaNioAccess's
+    direct pool, FileChannelImpl's two), so BufferPoolMXBean's count, total capacity and memory used are the buffers'.
+  - AbstractMemorySegmentImpl.bufferRef (the derivation's op): a direct buffer, with no array, is its own reference for a
+    segment's heap session, which keeps what it is attached to alive (no sun.nio.ch.DirectBuffer in the world).
+  - Kept: heap buffers unchanged; sun.nio.ch.DirectBuffer stays outside the world, so the channels' and the JCA's
+    `instanceof DirectBuffer` branches keep jrt's array paths (IOUtil, FileChannelImpl and the zip coders copy a buffer
+    without an array, as they did for the views); GaloisCounterMode's variant copies two direct buffers. Not built:
+    `sun.misc.Unsafe.invokeCleaner` (jrt's jdk.internal.misc.Unsafe, Go, has no invokeCleaner).
+- **JNDI's LDAP provider** (t07869 CheckConfigs, both levels: LdapLoginModule's three modes against ldap://localhost:23456,
+  each LoginException caused by a CommunicationException, `ClassNotFoundException: javax.naming.CommunicationException`
+  interpreted, refused at it compiled; t05346 GetInstance, both levels: `CertStore.getInstance("LDAP", a collection's
+  parameters)` must throw InvalidAlgorithmParameterException, "LDAP CertStore not available"). java.naming is whole in the
+  world (test/jrt/jrt_sources.ae's `ldap-provider-sources`, 143 files of src/java.naming/share/classes beside the 54 of F19
+  and queue 415): com.sun.jndi.ldap (LdapCtxFactory, LdapCtx, LdapClient, Connection, BER, the pool, SASL, StartTLS's
+  response), com.sun.jndi.toolkit (contexts, directory search, URL contexts), the ldap: and ldaps: URL context factories,
+  the rest of javax.naming, javax.naming.directory, .event, .ldap, .ldap.spi and .spi, and sun.security.provider.certpath.ldap
+  (JdkLDAP, LDAPCertStore, LDAPCertStoreImpl); and java.base's sun.security.util.TlsChannelBinding and ChannelBindingException,
+  which LdapSasl's channel binding names (j2g's analysis of the world refused LdapSasl without them: "Unknown type:
+  TlsChannelBinding$TlsChannelBindingType"; javac's step compiles against the platform, which has them). JdkLDAP, java.security's provider 10, is made by ProviderConfig's variants
+  (the Go build's and javac's tool world's) by its name and its class name; java.naming's module-info provides it
+  (jdk/provides.txt, `bin/jrt provides`). No variant, no native: LdapCtxFactory is found by NamingManager's variant
+  (Class.forName through VersionHelper's), its connection a Socket to the URL's host and port.
+  - What the tests ask needs no host outside the machine: CheckConfigs connects to localhost:23456 and 23457, where no
+    server listens (the test expects the refusal: "because no LDAP server is available"), so the connection fails with
+    ConnectException, LDAP's Connection wraps it in a CommunicationException and LdapLoginModule's LoginException carries
+    it; GetInstance never connects (LDAPCertStore refuses the parameters before any). Neither is an n/a candidate.
+
+Converted (`bin/jrt-convert update`, three times: then with TlsChannelBinding, then with ChannelBindingException, as j2g's
+analysis found them; javac's tool javac-3d981a30166ececaa0f6, train 12's, `REPR_JAVA_STALE_OK=1`: its forms of every file not
+changed here equal to the committed ones): 4,015 sources, 4,015 converted, 0 failures, 0 javac errors, 7,876 javac classes;
+jdk/forms 4,274 files, 17 changed (java/nio.ae, java/nio/{Buffer,DirectByteBuffer,DirectByteBufferR,MappedByteBuffer},
+javax/naming.ae, javax/naming/{directory,ldap,spi}.ae, jdk/internal/access/JavaNioAccess,
+jdk/internal/foreign/AbstractMemorySegmentImpl, jdk/internal/jrt.ae, jdk/internal/jrt/{HostFileChannels,NativeArrays},
+sun/management/ManagementFactoryHelper, sun/nio/ch/FileChannelImpl, sun/security/util.ae) and 162 added (java.naming's 143
+classes and 12 package files; java/nio/{Bits,BufferCleaner}, jdk/internal/jrt/BufferPool, sun/nio.ae, sun/nio/Cleaner,
+sun/security/util/{TlsChannelBinding,ChannelBindingException}); jdk/provenance.edn's counts 3,866/4,112/130 to
+4,015/4,274/130; `bin/jrt modules` (12 packages of java.naming in go/arbace/jrt/module_table.ae) and `bin/jrt provides`
+(JdkLDAP) regenerated, both `--check` current.
+
+Proven by day: `bin/jrt-convert derive --check` (111 overlays, 0 not as derived; Bits new, DirectByteBuffer(R), Buffer,
+JavaNioAccess and AbstractMemorySegmentImpl re-derived); `bin/jrt-convert vet` of Buffer.ae and ProviderConfig.ae on the
+converted world (0 refused); j2g's analysis of the whole world (`bin/j2g --analyze-only --jdk jdk/forms`, J2G_MISSING over
+the new and changed classes): 7,786 classes, 0 analysis failures, no operation-level stub in com.sun.jndi, javax.naming, the
+LDAP CertStore, java.nio's direct buffers, Bits, BufferCleaner, BufferPool, NativeArrays, HostFileChannels,
+ManagementFactoryHelper, FileChannelImpl or the channel binding; `bin/jrt test --arch amd64 --package jrt -run 'TestNativeArrays|TestNativeMemory'` (the new
+TestNativeArrays: bytes0's sharing, adopt0's block over an array, its bounds, its free, an empty array refused) ok.
