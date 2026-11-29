@@ -6498,3 +6498,69 @@ disambiguator (`do_panic` 0..3 all printed `do_panic`: a path format change for 
 as an array length outside char/methods.rs' run (the interface has no value of an inherent impl's constant); align_to_offsets'
 generic inline const; from_utf8_lossy's and to_uppercase's extra goto block (a StorageDead's join block rustc keeps); bstr's and
 grow_impl_runtime's alloca order; alloc's Box::from_non_null and Vec::append_elements not exported yet.
+### Slice 12d: the backtrace crates' own units in abort.rs's closure (queue 600d, beside 600's main line)
+
+A third agent on the units of rustc_demangle, gimli, addr2line, miniz_oxide, adler2 and object (worktree q600d on 6a7ac0422).
+Its caches are a copy of q572's: the paths of 317 files were rewritten, the stdarch and portable-simd links re-pointed, and
+rust-src copied in. A build and an export under strace read no file of q572. The copy lacked native-alloc-items.edn, because q572
+was rewriting it at copy time, so alloc was exported again. The compare logs were stale (11-28), so every crate's rounds were run
+again. On the copied tree these crates held 559 of abort.rs's 2,489 rustc's defines: rustc_demangle 175, gimli 162, addr2line 120,
+miniz_oxide 76, object 20, adler2 6.
+
+Two caches were stale, and refreshing them is enough; no code changes:
+- **alloc's native interface** (alloc/native-iface-nodebug.edn, from 11-23) had no body-defined function or trait. Queue 498's
+  and 503's facts (`RawVecInner::reserve::do_reserve_and_handle`, to_vec_in's `ConvertVec` and its impls) therefore never reached
+  the export. Removed and rebuilt, RawVecInner::reserve and slice::to_vec_in are equal, and so are their nested callees with
+  rustc's symbols (`do_reserve_and_handle::<Global>`, `<u8 as ConvertVec>::to_vec`). About 150 of addr2line's defines sat below
+  them.
+- **The exports with past-the-end caller locations.** After 600c's expand fixes (cherry-picked: 2caa51739, 7ee3407fb), these
+  exports were made again: core's 117 entries (by key, with --add), and the whole exports of alloc (8 entries), rustc_demangle (1),
+  addr2line (1) and miniz_oxide (3; generate_state!'s sites).
+
+The fixes, each its own commit:
+- **core_check.ae 5855a4215.** export-entry now binds `*export-closures*` even when the typeck root has no closure of its own.
+  Iterator::any's revealed `check(f)` names the nested fn check's closure, and foreign-closure could not look it up. All 11 of
+  core's "a closure or opaque type" refusals are now exported: Iterator::{any, all, rposition, find, position, find_map, for_each,
+  eq_by}, DoubleEndedIterator::rfind, Filter::count and Map::fold. This is core's export, so core's own unit gains too.
+- **core_check.ae a068e3ae7.** native-iface's body-path now goes through a closure (`{closure#N}`). rustc_demangle's
+  try_parse_str_chars::{closure#2}::{closure#0} declares `enum Utf8FirstByteError` and a fn; both had no fact, which gave "no
+  layout". The cache std/deps/rustc_demangle-iface.edn was rebuilt.
+- **lib-unit-iface-extra.txt 4e9579234.** Adds core/slice/specialize.rs: SpecFill's facts, for slice::fill (miniz_oxide's
+  fill::<u8>, fill::<i8>).
+- **core_check.ae 4f97127b8.** ty->sty now writes an opaque output in core's and alloc's passes too, not only std's and the
+  backtrace crates'. Core's 16 body-nested `check` fns (`-> impl FnMut((), T) -> ControlFlow<..>`) were refused by native-iface,
+  so their callers mangled `check` without its two generic arguments. After 10 of core's entries were exported again, rustc_demangle
+  went from 435 to 510 equal. Every Iterator::{any, all, rposition} instance is equal, with its check and check::{closure#0},
+  and none of the 435 previously equal was lost.
+- Cherry-picked from the other lines: 2e3ec1626 (non_ssa_locals' projection scan; my own port was the same and was dropped),
+  934a7fe34 (try_const_mono_switchint; my 808f12003 was the same and was dropped), 7ad0b3c6e, 0819fad59, 4d4ca0014, 3e8fe980b,
+  9270cdb06, e10def0d9, 06f4cacfe and 8cb1b0fa9.
+- memchr is now exported for object's L2 (a lib-unit cache; lib-unit-memchr-keys.txt).
+
+The rounds (`./rounds.sh CRATE test/rust/front/lib-unit-CRATE-targets.txt 6`; OTHERS: core and alloc, plus adler2 for
+miniz_oxide, memchr for object, and gimli, object and memchr for addr2line) gave these L2 callees equal:
+
+| crate | before | after |
+|---|---|---|
+| rustc_demangle | 407 of 493 | **510 of 562** |
+| gimli | 311 of 355 | **446 of 470** |
+| addr2line | 113 of 123 | **214 of 220** |
+| miniz_oxide | 194 of 258 | **249 of 268** |
+| object | 20 of 22 | **38 of 40** |
+| adler2 | 38 of 44 | **40 of 44** |
+
+Items: gimli has 10 of 11 equal, the rest are unchanged. Every crossed control differs. The own tree has **6,984** own defines,
+read back equal, and both controls differ. **abort.rs went from 2,489 to 2,073 rustc's of 8,935.** The backtrace crates went from
+559 to 143: rustc_demangle 72, gimli 25, miniz_oxide 21, addr2line 19, adler2 4, object 2. eval/std.rs went from 3,098 to 2,682.
+No case is all own yet. Core's (174) and alloc's (86) units were not built again here (600c's).
+
+Left:
+- addr2line's Vec<u8>::extend_from_slice: alloc's export refuses it with "a method call without its callee: spec_extend", the
+  specialized SpecExtend<&T, slice::Iter<T>>. 13 defines below it, and std's units likely have the same.
+- rustc_demangle:
+  - SizeLimitedFmtAdapter's Write::write_fmt (differs; 9 below it);
+  - FromFn's Clone of a closure, a CloneShim that is not built (6);
+  - core's from_ascii_bytes_radix_impl, not exported (600c's).
+- The locals-and-blocks differences in rustc_demangle's printer, for example print_path_maybe_open_generics' 16-byte local that
+  rustc allocates first.
+- btree's alloca sizes in gimli's units.

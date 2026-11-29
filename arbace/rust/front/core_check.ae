@@ -896,7 +896,10 @@
               :opaque (let [[_ _ id args] t]
                         ;; (queue 600, C6: a backtrace crate's too, addr2line's `Context::find_frames`, its LookupResult<impl
                         ;; LookupContinuation<..>>, which std's symbolizer calls)
-                        (when-not (and id (or (= "std" *crate*) (some #{*crate*} backtrace-crates)) *late-sig* (zero? (long (first @*late-sig*))))
+                        ;; (queue 600d, C6: and core's and alloc's, a function inside a body that std's interface does not hold:
+                        ;; Iterator::any's `fn check<T>(f: impl FnMut(T) -> bool) -> impl FnMut((), T) -> ControlFlow<()>`, whose
+                        ;; fact gives its symbol its two generic arguments, `check::<u8, {closure}>`)
+                        (when-not (and id (or (#{"std" "core" "alloc"} *crate*) (some #{*crate*} backtrace-crates)) *late-sig* (zero? (long (first @*late-sig*))))
                           (throw (ex-info "opaque" {})))
                         (list 'opaque (d id)
                               (vec (concat (map s args)
@@ -1035,6 +1038,9 @@
                             :crate resolve/*crate-path*
                             (:type :value) (some-> (body-path (:parent d)) (str "::" (second (:data d))))
                             :impl (when (some? (:disamb d)) (some-> (body-path (:parent d)) (str "::{impl#" (:disamb d) "}")))
+                            ;; (queue 600d, C6: and a closure's body, `{closure#N}` under its parent's path: rustc_demangle's
+                            ;; try_parse_str_chars::{closure#2}::{closure#0}'s `enum Utf8FirstByteError` and its fn)
+                            :closure (some-> (body-path (:parent d)) (str "::{closure#" (or (:disamb d) 0) "}"))
                             nil))))
         ;; a body's ADT named by its def path (an impl's self type); its traits, functions and the ADT's own fact not
         path-of (fn [id] (or (get rev id)
@@ -1750,7 +1756,9 @@
         pbs (into {} (for [[kk pb] (get st last-pass) :when (and (str/starts-with? kk pre) (not (:error pb)))] [(:promoted pb) pb]))]
     (if (or (nil? r) (:error r))
       {:key k :refused (str "the passes: " (or (:error r) (str "no body after " last-pass)))}
-      (try (binding [*export-closures* (root-closures-of b) *export-opaques* (atom {}) *export-def* (:id (:def b))
+      ;; (queue 600d, C6: bound when the root has no closure of its own too, so that a closure of another root is looked up by
+      ;; foreign-closure: Iterator::any's revealed `check(f)`, the nested fn check's closure)
+      (try (binding [*export-closures* (or (root-closures-of b) {}) *export-opaques* (atom {}) *export-def* (:id (:def b))
                      *foreign-roots* (atom {})]
             (let [;; C6-4: each Assert's span (build's :assert-span, which the passes keep the terminator but not its metadata
                   ;; of: build-run's aspans), by its condition, expected value and message, put back on the passes' terminator as
