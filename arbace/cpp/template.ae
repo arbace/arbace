@@ -2369,6 +2369,14 @@
                     (= :type (:kind p))
                     (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
                       (sema/resolve-type s d))
+                    ;; (cpp-last-e, the checker: a pointer or reference parameter's default naming a variable or function,
+                    ;; `typename enable_if<...>::type*& = enabler`, is that entity ([temp.arg.nontype]/2, [temp.param]/10), as a
+                    ;; written argument's (decl-arg) -- not a constant value, which the variable's is not: cpp0x/pr58046.C's A<int>)
+                    (and (sema/checking?) (map? d) (= "DeclRefExpr" (:kind d)) (empty? (:qualifier d))
+                         (re-matches #"[A-Za-z_]\w*" (str (get-in d [:referencedDecl :name])))
+                         (let [pt (try (param-type s p) (catch arbace.lang.ExceptionInfo _ nil))]
+                           (and (map? pt) (not (dependent? pt)) (or (abi/ptr? pt) (abi/ref? pt)))))
+                    (decl-arg s (param-type s p) (symbol (str (get-in d [:referencedDecl :name]))))
                     :else
                     (value-arg (binding [sema/*cutoff* Long/MAX_VALUE]
                                  ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
@@ -7879,7 +7887,14 @@
                                               {:codegen/refused :template})
                                      n))))
           ss (bind-scope (:scope t) params nil pid)
-          args (try (try (partial-args ss t (template-text-args n))
+          ;; (cpp-last-e, the checker: a decltype of its arguments whose operand, naming none of its parameters, surely fails is
+          ;; the declaration's error (sema's decltype-of, *cx-partial-reg*), the partial specialization then ill-formed and not
+          ;; declared, as GCC drops it ("template argument 2 is invalid"): two such no redefinition of each other;
+          ;; template/builtin-speculation-overloads5.C)
+          pfail (when (and (sema/checking?) (not (sema/header-node? n))) (atom nil))
+          args (try (try (binding [sema/*decltype-failed* (or pfail sema/*decltype-failed*)
+                                   sema/*cx-partial-reg* (when pfail (vec (keep :name params)))]
+                           (partial-args ss t (template-text-args n)))
                     (catch arbace.lang.ExceptionInfo x
                       ;; (cpp-read-tail4, the checker: [temp.spec.partial.general]/7 ("if the enclosing class template is
                       ;; instantiated, a declaration for every member template partial specialization is also instantiated"), a
@@ -7906,7 +7921,9 @@
                         (sema/*on-refusal* x n))
                       (throw x)))
                     (catch arbace.lang.ExceptionInfo x (if (::erroneous (ex-data x)) ::erroneous (throw x))))]
-      (when-not (= ::erroneous args)
+      (when-not (or (= ::erroneous args)
+                    (and pfail (= :sure @pfail)
+                         (re-find #"\bdecltype\b" (str (:_targtext n) " " (pr-str (template-text-args n))))))
       ;; a redeclaration of a partial specialization (its declaration, then its definition: <iterator_concepts.h>'s
       ;; iterator_traits<_Tp*>) is the same one, its definition kept (G4); its requires-clause its constraint (P14 (b))
       ;; (CP311 (a)'s measure: two partial specializations of the same arguments that differ in their constraints are two,

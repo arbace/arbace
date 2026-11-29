@@ -726,6 +726,9 @@
 ;; with every argument bound that is a substitution failure ([temp.deduct.general]/8), which a partial specialization's match
 ;; reads as no match (libstdc++'s __shared_ptr::__has_esft_base<_Yp, __void_t<__esft_base_t<_Yp>>>, whose __void_t drops it)
 (def ^:dynamic *decltype-failed* nil)
+;; (cpp-last-e, the checker: the parameters' names of a class template's partial specialization whose arguments are being resolved at
+;; its declaration, arbace.cpp.template's; decltype-of reports there an operand naming none of them that surely fails)
+(def ^:dynamic *cx-partial-reg* nil)
 
 ;; (cpp-s15, CP391 (a): a dependent decltype in a function template's signature is mangled as clang mangles it, Itanium
 ;; 5.1.5.3's DT <expression> E with 5.1.6's expressions. Its operand is kept beside the stand-in as plain data (`:dt`),
@@ -1022,6 +1025,14 @@
                                                             (not (re-find #":k :(tparam|tdep|dep|auto|texpr|ttdep)" (pr-str (vec (.values m)))))
                                                             (not-any? (fn [es] (some #(contains? #{:tmpl} (:e %)) es)) (.values m)))))
                                              tps))))
+                     (*on-refusal* e (or (:cx/node (ex-data e)) n)))
+                   ;; (cpp-last-e, the checker: [temp.res.general]/6, a partial specialization's argument's decltype whose operand
+                   ;; names none of its template parameters -- non-dependent, the same in every specialization -- and surely fails
+                   ;; is the declaration's error, at the operand (GCC's at the declaration: "template argument 2 is invalid");
+                   ;; template/builtin-speculation-overloads5.C's `decltype (__builtin_speculation_safe_value ())`)
+                   (when (and (checking?) *cx-partial-reg* (not (cx-subst?)) (sure-failure? e) *on-refusal* (not (:cx/reported (ex-data e)))
+                              (not (header-node? n))
+                              (not-any? (set *cx-partial-reg*) (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str (node-text n)))))
                      (*on-refusal* e (or (:cx/node (ex-data e)) n)))
                    ;; (cpp-sema-body, the checker: in a template's definition checked by its hypothetical instantiation, every
                    ;; construct non-dependent, the operand's sure error the definition's, [temp.res.general]/6)
@@ -2741,7 +2752,7 @@
   [e]
   (let [m (str (ex-message e))]
     (boolean (and (checking?)
-                  (re-find #"^codegen: (cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template)" m)
+                  (re-find #"^codegen: (cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m)
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
 (declare const-int analyze)
@@ -12216,7 +12227,14 @@
         u (when l (abi/unq (abi/non-ref t)))]
     (when (and (checking?) l (some some? (:desigs l)) (abi/class? u) (not (aggregate? u)) (not (cx-incomplete-cls u))
                (not (:header (abi/cls (:id u)))))
-      (fail :init "designated initializers cannot be used with a non-aggregate type '" (:name (abi/cls (:id u))) "'")))
+      (fail :init "designated initializers cannot be used with a non-aggregate type '" (:name (abi/cls (:id u))) "'"))
+    ;; (cpp-last-e, the checker: C++03's [dcl.init]/12-14 with [dcl.init.aggr]/1-2, a brace-enclosed initializer list initializes
+    ;; an aggregate (or a scalar) alone -- list-initialization of a class through its constructors is C++11's [dcl.init.list] --:
+    ;; under -std=c++98 a list for a class with a user-declared constructor is GCC's "in C++98 'd' must be initialized by
+    ;; constructor, not by '{...}'", at the declaration; parse/crash63.C's `D<0> d {1, 2, 3};`)
+    (when (and (checking?) l (< (long *cxx-year*) 11) (abi/class? u) (not (aggregate? u)) (not (cx-incomplete-cls u))
+               (not (:header (abi/cls (:id u)))))
+      (fail :init "in C++98 an object of class type '" (:name (abi/cls (:id u))) "' must be initialized by constructor, not by '{...}'")))
   (let [tu (abi/unq t)]
     (cond
       ;; a semantic list's value-initialized element (the native parser's ImplicitValueInitExpr fill, [dcl.init.aggr]/5.2)
@@ -14686,6 +14704,9 @@
    ;; (cpp-sema-rest3, the checker: [ptr.launder]/3, std::launder(p) is p: its constant evaluation the pointer's,
    ;; diagnostic/constexpr3.C's `__builtin_launder (&i)` of a local)
    "__builtin_launder" :launder
+   ;; (cpp-last-e, the checker: the GCC 15.2 manual's "Other Built-in Functions", `type __builtin_speculation_safe_value (type
+   ;; val, type failval)`, failval optional, val of an integral or pointer type, the result val's type)
+   "__builtin_speculation_safe_value" :spec-safe
    ;; (cpp-tzdb: x86's spin-wait hint, <bits/atomic_wait.h>'s __thread_relax, clang's llvm.x86.sse2.pause, which the lowering drops)
    "__builtin_ia32_pause" :pause
    ;; (n-cpp-eval: GCC's __builtin_shuffle of GNU vectors, g++.dg's torture/vshuf-*.C)
@@ -17384,6 +17405,19 @@
           {:op :bitop :which which :e (convert-scalar x t false) :fb fb :ty (if (= :bswap which) t abi/int*) :cat :pr})
       (case b
         :expect (convert-scalar (rv (analyze ctx (second (kids n)))) abi/long* false)
+        ;; (cpp-last-e: its arguments one or two, the first of an integral or pointer type ("Other Built-in Functions"): GCC's "too
+        ;; few arguments to function '__builtin_speculation_safe_value'", "operand type 'float' is incompatible with argument 1 of
+        ;; '__builtin_speculation_safe_value'"; template/builtin-speculation-overloads5.C's partial specializations' decltypes)
+        :spec-safe (if (checking?)
+                     (let [as (rest (kids n))]
+                       (cond (empty? as) (fail :call "too few arguments to function '__builtin_speculation_safe_value'")
+                             (> (count as) 2) (fail :call "too many arguments to function '__builtin_speculation_safe_value'")
+                             :else (let [x (rv (analyze ctx (first as)))
+                                         u (abi/unq (abi/non-ref (:ty x)))]
+                                     (cond (dt-dependent? u) (fail :type "a dependent operand of __builtin_speculation_safe_value")
+                                           (or (and (abi/integral? u) (not (abi/enum? u))) (abi/ptr? u)) x
+                                           :else (fail :call "operand type '" (gcc-type-str u) "' is incompatible with argument 1 of '__builtin_speculation_safe_value'")))))
+                     (fail :name "unknown name __builtin_speculation_safe_value"))
         :launder (if (and (checking?) (= 2 (count (kids n))))
                    (let [x (rv (analyze ctx (second (kids n))))]
                      (if (and (abi/ptr? (abi/unq (:ty x))) (not (abi/void? (:to (abi/unq (:ty x))))) (not (abi/fn? (:to (abi/unq (:ty x))))))
