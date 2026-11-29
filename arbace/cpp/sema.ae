@@ -11114,7 +11114,22 @@
       ;; a semantic list's value-initialized element (the native parser's ImplicitValueInitExpr fill, [dcl.init.aggr]/5.2)
       (= :value-init (:op src)) (init-for t nil ctx :value)
       (and (= :init-list (:op src)) (init-list-elem t))
-      (let [a (narrow-list-check! (or (std-init-list t src ctx) (fail :init "a list's element does not convert to the initializer_list's")) src)]
+      (let [a (narrow-list-check! (or (std-init-list t src ctx)
+                                      ;; (cpp-sema-rest3, the checker: [dcl.init.list]/5, each element copy-initializes an E: a scalar
+                                      ;; element no constructor of a class E whose constructors are all known converts is the program's
+                                      ;; error, GCC's "could not convert '1' from 'int' to 'A'"; cpp0x/initlist63.C's {{1}} for a
+                                      ;; std::initializer_list<A> of `A(int*)`)
+                                      (when-let [el (and (checking?) (init-list-elem t))]
+                                        (let [c (some-> (class-id (abi/unq el)) abi/cls)]
+                                          (when (and c (:complete c) (not (:header c)) (not (:tmpl c)) (empty? (:targs c))
+                                                     (empty? (:ctor-tmpls c)) (empty? (:inherits-ctors c)) (not (:cx-ctor-dropped c)))
+                                            (when-let [x (some #(when (and (map? %) (not= :init-list (:op %)) (some? (:ty %))
+                                                                           (let [u (abi/unq (abi/non-ref (:ty %)))] (or (abi/arith? u) (abi/ptr? u)))
+                                                                           (nil? (ics % (abi/unq el))))
+                                                                  %)
+                                                               (:items src))]
+                                              (fail :conversion "cannot convert " (cx-tyname (:ty x)) " to '" (:name c) "' implicitly (an initializer_list's element)")))))
+                                      (fail :init "a list's element does not convert to the initializer_list's")) src)]
         (if (abi/ref? t) {:i :bind-temp :init {:i :expr :e a} :ty (:ty a)} {:i :expr :e a}))
       ;; [dcl.init.list]/3.10: a list for a reference that is not a single element of a reference-related type: a prvalue of
       ;; the referenced type copy-list-initialized from it, the reference bound to the temporary (a const lvalue or an
