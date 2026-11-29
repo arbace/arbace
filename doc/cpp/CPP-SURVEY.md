@@ -13458,3 +13458,75 @@ n/a candidates (the test expects GCC's behaviour where the standard asks another
   reference there.
 
 Left: none of the area's other files (cpp-read-tail2's five aside).
+
+## As built: cpp-read-tail5, the read cell's last deferred rows (2026-11-29; branch `cpp-read-tail5-1129` from mac/next `e807de821` with round 4's `cpp-read-tail2-1129` and `cpp-read-tail3-1129` merged)
+
+The rows cpp-read-tail2's "Left" gave no owner (lambda-generic-ice5, concepts-recursive-sat4, named-universal-char-escape1),
+cpp1z/typename1.C (left without a proposal, worked now), and the one row of the remaining deferred set no agent owned
+(overload/using2.C). Each rule from the standard's text, GCC's lines for the line alone:
+
+- C++23's named-universal-character (P2071R2, [lex.universal.char]/3: the character whose Name property is the n-char-sequence, or
+  whose formal name alias of type control, correction or alternate is; otherwise ill-formed): the Unicode Character Database
+  16.0.0's NameAliases.txt pinned beside UnicodeData.txt in test/scheme/ucd.edn (the user's allowance of 2026-11-29; fetched into
+  the main checkout's .tmp/scheme/ucd-16.0.0 by `bin/repr-scheme ucd fetch`), the names table arbace/cpp/unamedata.ae generated from
+  both by test/cpp/unamedata.ae (`gen DIR OUT`, `check DIR FILE`: each file checked against its pin; names front-coded, the NR2
+  ranges -- UnicodeData.txt's `<CJK Ideograph..., First>` pairs by Table 4-8 and the runs of names that are a prefix and the code
+  point's own digits -- and the Hangul range, the aliases with their types; no name written by hand), arbace.cpp.uname's exact
+  lookup over it (names, NR2's prefix and four to six upper-case digits within its range, NR1's Hangul syllable names from 3.12's
+  jamo short names, the aliases of the three types; every one of UnicodeData.txt's 40,013 names maps back to its code point).
+  The lexer (arbace/repr/c/lex.ae, C++23's feature bit F-NAMED) takes `\N{` A-Z, 0-9, space or hyphen-minus `}` in an identifier,
+  as libcpp's forms_identifier_p does whatever it names (another character: the backslash a token apart, GCC's warning); the parser's
+  lexical-diags! reports one that names nothing, GCC's "\N{NON-EXISTENT CHAR} is not a valid universal character", and judges one
+  that names a character as that character's \U; an identifier's spelling holds the character (ucn-latin1). In literals \N{...}
+  decodes to its character (lit.ae) and one that names nothing, or an unterminated one, is the error (escape-error), before C++23
+  too. cpp23/named-universal-char-escape1.C.
+- typename (cpp1z/typename1.C, C++17 only): C++17's [temp.res]/2-3 assume a qualified name whose nested-name-specifier depends on a
+  template parameter to name no type without typename, and P0634R3's implied contexts ([temp.res.general]/4-5) are C++20's: GCC's
+  "need 'typename'" also for a friend declaration's type before its declarator (`friend T::X fn7<int> ();`), an alias-declaration's
+  defining-type-id and a trailing return type (`using TT = T::X;`, `using TT2 = W<T>::M;`, `auto fn9() -> W<T>::M;`), and a member's
+  or a namespace-scope declaration's type before a pointer or reference declarator (`T::X *v4;`, which no expression can begin
+  there). A namespace-scope declaration with a named parameter of such a type has no function declarator (`(T::X p)` is neither a
+  parameter-declaration-clause nor an initializer): declined once its parameters are read, each such parameter reported
+  (other/nontype-1.C), its body unread (GCC reaches none of fn7's casts). [temp.arg]/2 with [temp.res.general]/2: such a name as
+  the template argument of a type parameter is an expression, GCC's "type/value mismatch at argument N", for a class or alias
+  template and, in a declarator-id (the friend's `fn1<T::X>`; a call's explicit arguments only fail that candidate's deduction,
+  [temp.deduct.general]/2), a function template, whose entity now keeps its parameters' kinds (:ftk).
+- Hidden friend templates' constraints (cpp2a/concepts-recursive-sat4.C): a friend function template defined in a class template
+  kept no requires-clause (the parser puts it on the FriendDecl around the template), so `template <class T> requires C<T, Rep>
+  friend void operator*(Int, T)` was an unconstrained candidate. Now its associated constraints ([temp.constr.decl]/3) are the
+  template's, checked by instantiate-fn* once its arguments are deduced and before the non-dependent parameters' conversions, the
+  order CWG 2369 gives [temp.deduct.general]/5: `0 * Int<int>{}` checks C<Int<int>, int> for the second candidate, whose `t * u`
+  checks C<Int<int>, int> again for the first, the satisfaction that depends on itself (GCC's error at the concept, line 5).
+- Nested substitution failures (cpp1y/lambda-generic-ice5.C): the text evaluator (template.ae's eval-text, the checker's) evaluates
+  a parenthesized comma expression ([expr.comma]/1: the left operand a discarded-value expression evaluated first, its failure the
+  whole's, [expr.const]/5) and `decltype(e)::m` / `decltype(e)::f(args)` (a constant member, or a static member function called on
+  constant arguments; the arguments read first: a non-constant one makes the call none whatever it names); a variable not usable in
+  constant expressions read in a function template's substituted signature is a substitution failure with its explanation
+  (:cx/subst, cx-subst-fail!'s); a candidate whose substitution failed carries the explanations of the failure it met inside (a call
+  in its signature with no viable function: GCC's nested notes give each candidate's error at its construct); a generic lambda's
+  call operator is explained at its trailing return type (sema's :_tr-loc). bar's `decltype((f(a), 0))` calls the lambda, whose
+  return type `Void<(decltype(of_type_X)::foo(f), 0)>` reads main's `f`: errors at 15 (allowed), 24 and 26.
+- Using-declarations and declarations of one name (overload/using2.C): [dcl.link]/6, two declarations of functions with C language
+  linkage of one name in different namespaces are one function, so `using std::exit;` beside `extern "C" void exit (int)` conflicts
+  with nothing ([namespace.udecl]/11's case is two different functions); a declaration conflicting with an earlier using-declaration
+  is reported and kept beside it (no redeclaration of the other namespace's function: find-redecl, the main file's declarations),
+  so `_exit (0)` is ambiguous as GCC finds it; a using-declaration conflicting with an earlier declaration is reported and
+  introduces nothing (GCC drops it), so `abort ()` finds ::abort alone.
+
+The rows that pass by the own front end now: test/cpp/sema-pass-tail5.txt.
+
+Checks (the worktree's .tmp/bin/dm and run, 6 threads, no heavy lock; each against the own record of mac/next `e807de821`, so
+round 4's own gains show as gained too): n1, the nine files that write `\N{`: 1 gained, 0 lost. t1 and t2 (the typename rules and
+the friend constraints), 345 then 351 files -- every recorded pass that writes a capitalized qualified name in a template, a
+template argument, alias or friend of that shape, or a friend template with a requires-clause, and the rows: t1 lost
+other/nontype-1.C (the declaration declined at its first such parameter, its second's error lost; declined once the clause is
+read since), t2 0 lost, typename1 and concepts-recursive-sat4 gained. t3 (the text evaluator, the explanations, the friend
+constraints in C++20's headers), 370 files -- the passes that write decltype in a template, that expect "no match" or a
+substitution failure, that write a generic lambda, the C++20 passes that include a standard header: 0 lost but five reads past
+the 300 s cap under the host's load (a load average of 30 to 50, cpp-int2-1129's regression beside); rerun at 2 threads,
+constexpr-52892-1, decltype64, lambda-generic-variadic2 and elision3 pass, and cpp2a/concepts-pr67774.C stays past the cap (the
+earlier rounds' chronic one: alone in dm, base `e6a29ec2f` 217 s and head 243 s with the same diagnostics, the head's measured
+beside t4's run). t4 (the using-declaration rules), 87 files -- every pass that writes a using-declaration, the rows: 0 lost,
+using2 gained.
+
+Left: none of the rows taken.
