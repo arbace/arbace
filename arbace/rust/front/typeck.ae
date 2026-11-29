@@ -909,15 +909,40 @@
 
 (def ^:dynamic *scope-traits* nil)   ; std's traits in scope: the edition's prelude's and those the crate imports
 
+(defn- use-traits
+  "The std traits the use items of the definitions DS name (a glob of a module, its traits)"
+  [ds]
+  (let [kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))]
+    (for [d ds u (:uses d)
+          :let [names (mapv :ident (:path u))
+                names (if (= "$crate" (first names)) (assoc names 0 (or (:krate u) "core")) names)
+                r (try (c/resolve-written names (:id d)) (catch Throwable _ nil))]
+          :when (= :ext (first r))
+          p (if (= :glob (:use u)) (kids (second r)) [(second r)])
+          :when (get (:traits c/*si*) p)]
+      p)))
+
+(defn- block-scope-traits
+  "queue 600d: the std traits the use items in the blocks around the typeck root D's body name (a use in a function's block,
+  its def that function's or a closure's, in scope there alone: print_quoted_escaped_chars' `use core::fmt::Write`, not in
+  print_path), the module-level ones being std-traits-in-scope's"
+  [d]
+  (let [up (fn [x] (take-while #(and % (not (:module %))) (iterate #(some-> (:parent %) c/def-of) x)))]
+    (use-traits (distinct (concat (up d)
+                                  ;; a use in a closure's block (its def the closure's, below D)
+                                  (for [x (c/defs) :when (and (seq (:uses x)) (not (:module x)) (not= (:id x) (:id d))
+                                                              (some #(= (:id d) (:id %)) (up x)))]
+                                    x))))))
+
 (defn- std-traits-in-scope
-  "The resolver's traits_in_scope for std's traits (crate-wide): the prelude's traits and every trait a use item names
-  (a glob of a module, its traits)"
+  "The resolver's traits_in_scope for std's traits (crate-wide): the prelude's traits and every trait a module's use item
+  names (a glob of a module, its traits); a block's, its body's alone (block-scope-traits)"
   []
   (let [pre (str c/*root-crate* "::prelude::rust_" (if (= 2015 c/*edition*) 2015 c/*edition*))
         kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))
         ;; RIND5: a macro's `use $crate::..` (simd_swizzle!'s `use $crate::simd::Swizzle` in its block): the macro's crate
         ;; (the use's :krate, else core, as res-def takes a std macro's $crate)
-        uses (for [d (c/defs) u (:uses d)
+        uses (for [d (c/defs) :when (:module d) u (:uses d)
                    :let [names (mapv :ident (:path u))
                          names (if (= "$crate" (first names)) (assoc names 0 (or (:krate u) "core")) names)
                          r (try (c/resolve-written names (:id d)) (catch Throwable _ nil))
@@ -2832,7 +2857,8 @@
   (let [n (:node d) k (:kind d)
         owner (binding [c/*in-value* true] (c/print-def-path (:id d) []))
         facts (atom [])]
-    (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *obligations* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil]
+    (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *obligations* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil
+              *scope-traits* (let [b (block-scope-traits d)] (if (and (seq b) *scope-traits*) (into *scope-traits* b) *scope-traits*))]
       (c/in-def (:id d)
        (binding [c/*body* (c/body-fn (:id d))]
         (if (#{"Fn" "AssocFn"} k)
@@ -2945,7 +2971,7 @@
   (binding [*vars* (atom {}) *next-var* (atom 0) *facts* (atom []) *obligations* (atom []) *anon-consts* (atom 0)
             *budget* (atom 200000) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {})
             *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *env* [{}] *loops* nil
-            *scope-traits* (or *scope-traits* (std-traits-in-scope))]
+            *scope-traits* (let [st (or *scope-traits* (std-traits-in-scope)) b (block-scope-traits d)] (if (seq b) (into st b) st))]
     (c/in-def (:id d) (binding [c/*body* (c/body-fn (:id d))] (f)))))
 
 (defn copy-type? [t] (copy-ty? t))
