@@ -3298,7 +3298,7 @@
                                         (catch arbace.lang.ExceptionInfo x (boolean (or (:cx/sure-drop (ex-data x)) (:cx/constraint-false (ex-data x)))))))))))))
                 (:tmpls e)))))
 
-(declare more-specialized-fn?)
+(declare more-specialized-fn? more-constrained-fn?)
 (defn fnaddr-explicit-specs
   "cpp-p2564 (the checker): the specializations an overload set's template-id names with no target type (`auto p = &f<int>;`,
   [over.over]/3 with [temp.arg.explicit]/4): each template whose arguments the written ones give all, defaults filling the rest."
@@ -3315,14 +3315,19 @@
                         :when fid]
                     fid))
         fids (with-meta fids {:sure-none (and (empty? fids) (seq (:tmpls e)) (= (long @sure) (count (:tmpls e))))})]
-    ;; (cpp-sema-inst (5), the checker: [over.over]/5, of several specializations the one whose template is more specialized
-    ;; than all the others ([temp.func.order], the more constrained of equivalent ones, /6): cpp2a/concepts-fn1.C's `&fn<X>` of
-    ;; `requires Class<T>` and `requires EmptyClass<T>`)
+    ;; (cpp-sema-inst (5), the checker: [temp.arg.explicit]/4 with [temp.constr.decl]/4, the template-id identifies one
+    ;; specialization when of several the others' templates are equivalent to its own but less constrained ([temp.func.order]/6.2,
+    ;; [temp.constr.order]): cpp2a/concepts-fn1.C's `&fn<X>` of `requires Class<T>` and `requires EmptyClass<T>`; a template
+    ;; more specialized alone identifies none, cpp0x/auto56.C's `&f<int>` of f(T) and f(T*))
     (if (and (sema/checking?) (> (count fids) 1))
       (let [tid-of #(:tid (:tinst (sema/fnd %)))
             n (fn [f] (count (:ps (:ty (sema/fnd f)))))
+            sig (fn [f] (let [t (tmpl (tid-of f))] (try (unspelled (canonical (sym-sig t))) (catch arbace.lang.ExceptionInfo _ ::bad))))
+            equiv? (fn [f g] (let [a (sig f) b (sig g)] (and (not= ::bad a) (= a b)
+                                                             (= (map (juxt :kind :pack) (:params (tmpl (tid-of f)))) (map (juxt :kind :pack) (:params (tmpl (tid-of g))))))))
             best (filter (fn [f] (every? (fn [g] (or (= f g)
-                                                    (try (more-specialized-fn? (tid-of f) (tid-of g) (n f)) (catch arbace.lang.ExceptionInfo _ false))))
+                                                    (and (equiv? f g)
+                                                         (try (more-constrained-fn? (tid-of f) (tid-of g)) (catch arbace.lang.ExceptionInfo _ false)))))
                                          fids))
                          fids)]
         (if (= 1 (count best)) (vec best) fids))
