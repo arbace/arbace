@@ -14235,6 +14235,82 @@ private base); and part (5)'s other rows as it gave them (concepts-ctad4, concep
 udlit-class-nttp-ctad-neg, enum11, crash129, class-deduction14, variadic-nondeduce1, variadic20, class-deduction-aggr3,
 alias-decl-62, dependent-expr5, explicit-args6 (its n/a candidate), show-template-tree-3).
 
+## As built: cpp-sema-rest5, the own front end's non-template groups, fifth part (2026-11-29; branch `cpp-sema-rest5-1129` from mac/cpp-sema-rest4-1129 `b210ee2bb`, mac/next `72886d176` (cpp-int4-1129 recorded) merged at `c2ece772c`)
+
+cpp-sema-rest4's "Left" and the counted clang-pass rows the own record still failed outside templates (134 at the base: rest3's,
+rest4's and cpp-sema-inst's lists aside, 88 of them template or concept rows, cpp-sema-inst's). Triage from the dm tool's output at
+the base (.tmp/an/g.*.out), each rule probed with its valid forms beside the invalid (.tmp/p/g/p/). The checker's alone
+(`checking?`) unless named; arbace/cpp/sema.ae, arbace/cpp/template.ae (one hook), arbace/repr/cpp/diag.ae, arbace/repr/cpp/parse.ae:
+
+- GNU extensions (`b98ea4832`, `376c07687`): a vector's %, bitwise and shift operators on a vector of a floating type (the GCC
+  15.2 manual's "Vector Extensions": each element's operator, which [expr.mul]/2, [expr.bit.and]/1, [expr.xor]/1, [expr.or]/1
+  and [expr.shift]/1 take on no floating operand; ext/vector8.C) and a scalar initialized by a vector expression (the manual's
+  vector results, `!v` among them in C++, and no conversion to a scalar but a cast, with [dcl.init.general]/16.9; other/error23.C),
+  in diag.ae's operand-types -- the narrow way the rest4 note asked for: the checker's *vector-specs* stays off, so no parameter's
+  nested vector spelling is read (conversion/simd1.C passes); an empty list gives a nested flexible array member no value (the
+  manual's "Arrays of Length Zero", its own `struct bar c = { { 1, { } } }; // Valid.`; warn/Wplacement-new-size-2.C); the
+  manual's __builtin_alloca_with_align: each argument converted to size_t (a pointer, array, function or class no integer,
+  "invalid conversion"), the alignment a constant power of 2 from CHAR_BIT to GCC's maximum, (UINT_MAX >> 1) + 1 as the test's
+  own comment gives it, at the call (ext/builtin_alloca.C); a statement expression under -Wpedantic, "ISO C++ forbids
+  braced-groups within expressions" ("Options to Request or Suppress Warnings": the warnings demanded by strict ISO C++ for
+  forbidden extensions), none after __extension__ (parse/template22.C, template24.C); a designator's index of a class type whose
+  conversion functions give no integral or unscoped enumeration type (the manual's "Designated Initializers", the index an
+  integral constant expression, [expr.const]/8 with [conv.integral]/1: a scoped enumeration converts to no integer), the parser
+  keeping an index that is no literal (:_didx) (`aa24d7cbe`; cpp0x/desig1.C).
+- Declarations (`b98ea4832`, `376c07687`, `ece2f9ed2`): C++03 [dcl.stc]/1-2's auto after a type (parse/semicolon3.C, the
+  integrator's identical rule kept at the merge); [dcl.fct.spec]/3, explicit(e) a contextually converted constant expression of
+  type bool: one the evaluator is sure is no constant (a call of a function not constexpr, a throw-expression evaluated) and
+  explicit(int) with no expression (cpp2a/explicit2.C lines 10-12; the row is n/a by the user's decision of round 6, line 24);
+  C++11 to C++17's [basic.link]/8 (DR 743): a function or variable of external linkage whose type uses a type without linkage (a
+  local class, a closure type, an unnamed class or enumeration no typedef names), odr-used (a potentially-evaluated call or
+  name, recorded by the checker: *cx-odr-fns*, *cx-odr-vars*) and defined nowhere in the unit, "used but never defined" at its
+  declaration, members of a class with linkage too (B<A>'s with A local), C++20's translation-unit-local entities out of it
+  (cpp2a/linkage-1.C, cpp0x/linkage2.C, cpp0x/pr61924.C); a non-static data member named in a parameter's array bound, `this->m`
+  of [expr.prim.id.general]/3 that no constant expression evaluates ([dcl.array]/1, [expr.const]/5.1) whatever the parameter's
+  adjustment (parse.ae; cpp0x/lambda/lambda-ice11.C).
+- Expressions (`b98ea4832`, `376c07687`, `ece2f9ed2`, `279638d82`): [class.copy.elision]/3 in a decltype's operand, a
+  block-scope function declaration's parameter and a default argument (the innermost try-block kept in a block's scope for an
+  operand analyzed from its scope alone; cpp2a/implicit-move4.C); [temp.names]/3, a member template's name after . or ->
+  followed by a template argument list closed before `)`, `;`, `,`, `==` or `!=`, and [expr.ref]/6.3.2 with [over.over]/1, such
+  a name of a non-static member function template as a value or discarded-value expression (template.ae's :tmpl-pattern hook;
+  other/component1.C); C++11 [expr.prim.lambda]/18 (C++23 [expr.prim.id.unqual]/3), decltype((x)) of a local entity an
+  intervening lambda would capture by copy, the closure member's access, const unless mutable (the lambda's scope's :cx-lam;
+  cpp0x/lambda/lambda-type.C), and [expr.type.conv]/2, T() of a class template's specialization surely without a definition,
+  "invalid use of incomplete type"; [over.call.object]/1-3, a non-generic closure's call operator taking none of the arguments,
+  the overload resolution's "no viable function" (cpp0x/lambda/lambda-ice32.C); [expr.prim.id.general]/2, [expr.ref]/6.3.2,
+  [expr.unary.op]/3-4 (C++23), `&s.f` or `&f` of an explicit object member function named through an object
+  (cpp23/explicit-obj-diagnostics6.C); P0847R7, a lambda's captures named through its explicit object parameter, its
+  constness theirs (`aa24d7cbe`; cpp23/explicit-obj-lambda7.C, whose `this auto` had met a false "* of a non-pointer").
+- Constant evaluation (`376c07687`): a function returning a reference to a scalar called in an array bound, its object read once
+  the return statement's temporaries end ([class.temporary]/6.11, [expr.const]/5.8; ce-call-fn keeps lifetimes in the checker;
+  cpp0x/constexpr-48324.C); an inherited constructor's call evaluates the base constructor's arguments, its default arguments
+  among them ([class.inhctor.init]/1; cpp0x/constexpr-inhctor1.C).
+
+The rows: test/cpp/sema-pass-rest5.txt, each passing in a targeted run. Checks (the user: no full regression, the integration's
+counts; the worktree's .tmp/bin/run from the detached worktree .tmp/reg at each batch's commit, `--front native --only`, 4
+threads outside the heavy lock, compared with the own record by .tmp/bin/cmp): b1 at `b98ea4832`, 304 files (the candidates,
+conversion/simd1.C, every recorded pass writing vector_size, a flexible array member, explicit(, decltype with throw, a try
+with throw, C++98's auto): 6 gained, 0 lost; b2 at `376c07687`, 662 files (every recorded pass writing constexpr, a statement
+expression or __extension__, a member template-id after . or ->, an inheriting constructor): 5 gained, 0 lost; b3 at
+`ece2f9ed2`, 1,123 files (C++11-17 passes writing a lambda, a local class or extern; a template's `>(`; decltype((; a
+parameter's array bound): 5 gained, 0 lost; b4 at `c2ece772c` after the merge, against the round-6 record, 1,906 files (b1-b3's
+lists, rest3's, rest4's and cpp-sema-inst's rows, the passes writing a GNU array designator or an explicit object parameter):
+17 gained, 0 lost; b5 at `279638d82`, 272 files (every recorded pass writing a lambda or an explicit object parameter):
+2 gained (lambda-ice32.C, explicit-obj-diagnostics6.C), 0 lost. No load timeout in b1-b5. The dg negative control: its pair alone at `279638d82`, dr2082-vs-dr1423 failing as it must.
+
+Left (read, not done): cpp0x/constexpr-array12.C (`{ a2.ar[0] }` reads an element before its initialization: the evaluator builds
+an aggregate's list functionally, without the object being initialized; an element-ordered self-read needs the list initialized
+into its object's cell); cpp23/explicit-obj-lambda10.C (a generic lambda's call operator's specialization deduced from a target
+function type, [temp.deduct.funcaddr]: cpp-sema-inst's area); cpp0x/initlist-opt1.C (an error in <list>'s instantiation, line
+0: the instances' area); parse/limits-initializer1.C (a 262,144-term expression, no expected error: in the dm tool the native parse alone took 940 s (CPP_DIAG_PROF) and the read passed its 1,200 s cap, a speed gap of the parser, no rule); the template and concept rows,
+cpp-sema-inst's.
+
+n/a candidates (for the user): cpp1y/complex_literals1a.C (GCC's manual makes -fext-numeric-literals the gnu++14 default, so
+`0.0i` is GCC's imaginary literal and no literal operator is looked up; GCC 15.2 diagnoses it as a user-defined literal with
+<complex>: the expectation against GCC's own manual); parse/pr34758.C (lines 11 and 16: a default argument calling a member whose
+default argument is later in the class -- default arguments are complete-class contexts, [class.mem.general]/7, so f's is known
+there; GCC's and clang's rule, none of the standard's; line 6 likewise: no rule makes the recursion ill-formed).
+
 ## As built: cpp-sema-rest4, the own front end's non-template groups, fourth part (2026-11-29; branch `cpp-sema-rest4-1129` from mac/cpp-sema-rest3-1129 `da2a0f005`, mac/next `b965a32da` (cpp-int3-1129 recorded) merged at `91d519690`)
 
 The counted clang-pass rows left after cpp-sema-rest3 (its "Left" first, then the 177 of its 355 candidates the own record still failed,

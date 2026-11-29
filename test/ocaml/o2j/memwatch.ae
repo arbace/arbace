@@ -1,0 +1,47 @@
+;; The light level's memory limit follows the program's live heap (oc-speed-1129; doc/ocaml/OCAML-SURVEY.md, "As built: oc-speed-1129").
+;; The light runs set GOGC off and GOMEMLIMIT (bin/oi's O2J_GOMEMLIMIT, 2500 MiB by default, DECISION 453-1 (a)): the collector runs only
+;; when the heap nears the limit. A program whose live heap is near the limit itself (the units of compiler-libs with their -g slots
+;; and events, about 2 GB live: ast-invariants/test) leaves the collector a few hundred MB between cycles, and each cycle marks the whole
+;; live heap: a Go profile of ast-invariants/test showed the collector's marking 60% of the CPU and its gctrace a cycle every 8 s, each
+;; 6 to 11 s long. This watcher, a goroutine of the runner's process (goi's Go forms, as test/ocaml/o2j/host.ae), reads the live heap
+;; the last collection left (runtime/metrics' /gc/heap/live:bytes) four times a second and sets the limit to the larger of the run's
+;; own (GOMEMLIMIT at the start) and the live heap plus as much again, at most HEADROOM MiB more (O2J_MEM_HEADROOM, default 2048; 0: no
+;; watcher): a program whose live heap stays under half the limit (most of them) keeps the limit it was given, a larger one gets a
+;; collector's headroom in proportion, as GOGC=100 gives, bounded. The limit is only raised; it never falls below the run's own.
+(ns go.ocaml.o2jmem
+  (:require [arbace.go :as go]))
+
+(go/import [debug "runtime/debug"] [metrics "runtime/metrics"] [time "time"])
+
+(go/func live ^int64 []
+  (let [s (make (slice metrics/Sample) 1)]
+    (set! (.-Name (aget s 0)) "/gc/heap/live:bytes")
+    (metrics/Read s)
+    (when (!= (.Kind (.-Value (aget s 0))) metrics/KindUint64)
+      (return 0))
+    (return (conv int64 (.Uint64 (.-Value (aget s 0)))))))
+
+(go/func NumGC "NumGC is Go's completed collections (runtime/metrics' /gc/cycles/total:gc-cycles), HostSys/gcCount's (ExtGc/gcAsked: was
+one of Go's collections run by the asked collection).\n" ^int []
+  (let [s (make (slice metrics/Sample) 1)]
+    (set! (.-Name (aget s 0)) "/gc/cycles/total:gc-cycles")
+    (metrics/Read s)
+    (when (!= (.Kind (.-Value (aget s 0))) metrics/KindUint64)
+      (return -1))
+    (return (conv int (.Uint64 (.-Value (aget s 0)))))))
+
+(go/func Watch "Watch starts the watcher with headroom MiB at most; the run's own limit is the floor.\n" ^int [^int headroom]
+  (let [base (debug/SetMemoryLimit -1)
+        most (* (conv int64 headroom) 1048576)]
+    (go ((fn []
+           (let [^int64 set base]
+             (for [] true _
+               (time/Sleep (* 250 time/Millisecond))
+               (let [l (live)
+                     h l]
+                 (when (> h most)
+                   (set! h most))
+                 (when (> (+ l h) set)
+                   (set! set (+ l h))
+                   (debug/SetMemoryLimit set))))))))
+    (return (conv int (/ base 1048576)))))
