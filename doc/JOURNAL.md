@@ -27817,3 +27817,46 @@ permerror), template/incomplete2.C (GCC's recovery after an incomplete-type erro
 to pass them), or a decision per file. The same answers: Java's t08077 and t08078 stay in :security if the bundle cannot be added;
 up to six concurrent host agents until the goal; no gate until every crop's completeness is 100%; the allowance may be spent
 within 36 hours (the Mac on the other subscription, Rust's queue 600, slice 11).
+
+## 2026-11-29 — The big lock's N slots (bin/heavy-lock); the host's set to 4
+
+The user (2026-11-29): "up to 8 agents and more lock slots". The host (64 cores, 62 GB) sat at load 10 with 46 GB free while
+jobs queued behind the two slots. `bin/heavy-lock` now takes N slots: `HEAVY_LOCK_SLOTS`, else the file `LOCK.slots`, else 2
+(the default unchanged), read again on every look; slot 1 the file `big.lock` (plain `flock big.lock` users hold it as before),
+slot k `big.lock.k`. A ticket at its turn takes the lowest free slot; it runs alone, with no memory rule, only when every other
+slot is free, else `fits()` holds with every other holder's unreached need counted at its cap (the state files' STATE the slot,
+1..N; `unreached_kib` counts every holder). Backfill is today's rule over N slots: a later ticket passes the waiting head only
+when no earlier waiting ticket fits at its cap, and only to run beside a holder. Unchanged: one slot with its small second slot,
+plain flock users on slot 1, the one-slot version's tickets, the cgroup caps; `ARBACE_HEAVY_SLOT` is 1..N, each job holding
+its own slot's descriptor alone (the others closed before exec); `--queue` lists the tickets, then every free slot.
+
+Two races the old file had at two slots became frequent with more: two tickets taking two free slots at once each judged the
+memory free of the other (case 13's FIFO admitted two where one fitted), and a holder ending during a look let a later ticket's
+backfill pass a head that then fitted (its earlier waiters judged at the look's start, its own fit at the end). Fixed: a look,
+from reading the queue to the state written, holds a flock on `LOCK.admit` (one ticket's look at a time; the old versions take
+none), and a backfill checks the earlier waiters again against the room `fits()` found.
+
+The transition: every ticket now writes a mark, `LOCK.queue/.v-TIME-PID`, before its state, so a ticket with a state and no
+mark is the two-slot version's. Those waiters (the ones queued when the file was replaced keep running f9374cfdf's loop, bash
+holding the replaced file open; and a worktree whose `bin/heavy-lock` predates this commit takes such tickets too) know slots 1
+and 2 alone: they take slot 1 or 2, read a holder of slot 3..N ahead of them as a one-slot ticket (and then leave slot 1), count
+only slots 1 and 2's holders in their memory rule, and run alone when those two are free. So beside holders of slots 3..N an old
+waiter can over-admit, ignoring their unreached need, until the old waiters run out (the cgroup caps and the user's memory
+watchdog bound the damage). The new file counts the old tickets' holders as any other, and an earlier two-slot waiter stops a
+later ticket's backfill only when slot 1 or 2 is free to it (with both held it cannot take slot 3, and the later ticket may).
+
+Tests: test/gate/heavy-lock-test.bash's cases 1-8 and 2b pass unchanged at two slots; new cases at three and four slots: 9
+(three jobs at once by the file, a fourth waits, `--queue` names slots 1-3), 10 (four at once by `HEAVY_LOCK_SLOTS` over the
+file's 2, each job holding one slot descriptor, `--queue`'s free slots 2-4 beside one holder), 11 (a 6.2 GiB head that would fit
+beside slots 1 and 2's holders but not beside slot 3's too waits for memory with slot 4 free, and a 1 GiB ticket backfills into
+slot 4), 12 (backfill at three slots past a head that fits only raw, not at its cap; cgroup v2 only, as 2b), 13 (FIFO of five
+with room for one beside two holders, one at a time, in order), 14 (with slots 1 and 2 held, a ticket passes a two-slot waiter,
+f9374cfdf's file, into slot 3; the old one runs in slot 1 when it frees; `--queue` marks it). 53 ok, four runs in a row. The
+negative proof (`HEAVY_LOCK_TEST_HL`, the test's new knob): f9374cfdf's file passes 1-8 and fails every case of 9-14.
+Deployed: the live `bin/heavy-lock` replaced as a new inode (the waiters keep the old one), `.tmp/big.lock.slots` 4.
+  Alternatives considered: a slot count fixed at the start of each ticket (as the slots file was read before; a change would
+reach only new tickets); new tickets keeping to slots 1 and 2 while a two-slot waiter is queued (no over-admission by the
+queued ones, but the new slots idle until they drain, and a stale worktree's file brings more); a fourth field in the state
+file as the version's mark (the old file reads the third field to the line's end: its need would break); detecting the old
+file by its deleted script inode (a worktree's old file is not deleted); making the admission atomic by publishing the state
+before `fits()` instead of a mutex (a refused ticket's state would flicker as a holder to the others).
