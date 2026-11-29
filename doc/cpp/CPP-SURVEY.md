@@ -13352,3 +13352,97 @@ NameAliases.txt is not; the lexer would need \N{} in identifiers); template/nont
 f drops out unsure); cpp0x/pr47416.C (line 67 given; the extra at 191 is the eager instantiation of hash_table<map<...>> the
 mem-initializer's type names, [temp.inst]/2 not requiring it, and line 187's "is not a direct base" waits behind it); and the
 second agent's large files.
+
+## As built: cpp-read-tail4, lazy class instantiation and the template-area deferred rows (2026-11-29; branch `cpp-read-tail4-1129` from mac/next `e807de821`, `cpp-read-tail2-1129` merged)
+
+The read cell's deferred rows of the template area (rows clang fails too, which the own front end must pass), one agent beside
+cpp-read-tail5 (the other deferred rows) and the two on the counted clang-pass rows. Each rule from the standard's text, GCC's lines
+for the line alone; the checker's alone (arbace/cpp/abi.ae, sema.ae, template.ae, arbace/repr/cpp/parse.ae, diag.ae):
+
+- Lazy class instantiation, [temp.inst]/2 ("the class template specialization is implicitly instantiated when the specialization is
+  referenced in a context that requires a completely-defined object type or when the completeness of the class type affects the
+  semantics of the program") and /3 (member classes' declarations, not their definitions). A class template's specialization named
+  where no complete type is needed -- a typedef's or alias's type (sema's `*cx-lazy-name*`, also around a class member typedef's
+  access checks) or a template argument (template-id's resolve-args) -- is an incomplete class marked `:cx-lazy`
+  (template.ae's cx-lazy-instance!), cached as the template's instance; abi's `cls`, the one accessor every look at a class goes
+  through, instantiates it in place on its first look (the hook cx-lazy-complete!: select-instance! with the same class id, the
+  partial specialization chosen then), `abi/cls-peek` the look that needs no complete type (a class's linkage, internal-type?; a
+  template-id's identity in deduction, deduce-template-spec; the provisional waits of declare-instance!; a definition's result type;
+  the code generator's :lazy-inst test on the cache). A template not defined yet named there is an incomplete class, not the refusal
+  (instantiate-class*'s incomplete-instance! branch), and one completed when its template is defined (template-defined!) is made
+  `:cx-lazy` instead of instantiated (<bits/stringfwd.h>'s five typedefs of basic_string). A named member class defined in a class
+  template's specialization is declared there (a forward declaration) and defined on its first look, in the bindings of the
+  instantiation (sema's cx-lazy-member-class!, `bound-fn*`; not an out-of-line definition's, attach-one!, whose errors stay the
+  instantiation's: template/crash120.C). CPP_NO_LAZY=1 turns it off, CPP_LAZY_TRACE traces it (`stack`: who looked),
+  CPP_INST_PROF times the instantiations and the headers' namespaces, CPP_DIAG_PROF diag's phases.
+  cpp0x/pr47416.C: hash_table<map<...>>, which a typedef and a mem-initializer only name, is never instantiated (its extra at 191
+  gone), map_extractor<K, ...> as an argument is an incomplete class, and line 187's "is not a direct base" is given;
+  template/nested3.C: B<char>::SubB1, whose `B _i;` names B<char> incomplete, is never defined (line 14 gone).
+- [temp.names]/4 of C++17 with [temp.res]/3 (parse.ae): before C++20 a member declaration's `A<U,SubB1>::SubA<SubB2> _a;`, a member
+  template after a nested-name-specifier that is a dependent template-id (not the current instantiation) without `template` or
+  `typename`, is GCC's "non-template 'SubA' used as template", the declaration declined (template/nested3.C's line 20).
+- [temp.names]/6 (parse.ae's targ-nontype-at?): `&T::template i` without a template argument list is judged at the definition only
+  for a type parameter's argument (template/error26.C); for a non-type parameter the name is dependent and may name a class or alias
+  template, so the definition stands, and (template.ae's eval-text) as a value it is invalid for every substitution -- a template
+  name's address is no value, a function template's overload set's is a pointer, which no converted constant expression of an
+  integral type takes ([expr.const]/12) -- a deduction failure ([temp.deduct.general]/8): template/crash70.C's explicit
+  instantiation `foo<A<0> >` matches no template (line 7, line 5's false error gone).
+- C++11 [temp.arg.nontype]/1 and C++17 /2 ("shall not be ... the address of a subobject") with [temp.res.general]/6.1 (decl-arg's
+  form rule, cx-cast-signature-check!): `static_cast<const A*>(b)` of a non-type parameter b of type pointer to D, D derived from
+  A, is a base subobject's address for every value of b, so no specialization is valid: reported at the template's declaration (the
+  signature computed for the check alone, not kept), a deduction failure in a substitution: template/nontype25.C's lines 10 and 20.
+- [temp.spec.partial.general]/7 ("if the enclosing class template is instantiated, a declaration for every member template partial
+  specialization is also instantiated"): a member template's partial specialization in a main file's class template's
+  specialization whose arguments name a member the enclosing arguments' class lacks (`typename T::template some_type<int>` of T =
+  bar<int>) is ill-formed; the member template is marked erroneous (`:cx-erroneous`) and its specializations incomplete, GCC's
+  "aggregate ... has incomplete type and cannot be defined": template/crash104.C.
+- [temp.expl.spec]/17 and /7 (template.ae's class-key-scope, cx-espec-member-class): a qualifier of non-dependent template
+  arguments after the class-key, `template <> template <> struct A<int>::B<int>;`, names A<int>'s scope (A<int> instantiated), so
+  the explicit specialization of A<int>'s member template B is declared there; `template <> template <class U> struct
+  A<int>::B {};` gives A<int>'s own member template B this definition, its other parameter lists left alone (template/spec42.C);
+  one of whose specializations a use made before is GCC's "specialization of ... after instantiation" (diag.ae's rule):
+  template/spec8.C's lines 13 and 16.
+- [basic.def.odr]/1: a second definition of a class template's partial specialization of equivalent arguments -- an alias template's
+  specialization replaced by its substitution, [temp.alias]/2 -- is a redefinition (cpp0x/variadic-alias6.C's line 12).
+- [temp.variadic]/5 (sema's name-expr, :cx-pack-dropped): a member a class template's specialization dropped for naming a pack of
+  its head unexpanded declares nothing there, so a use of its name in the class's own member, no call, is GCC's "'t' was not declared
+  in this scope"; and a bound whose static data member's initializer has that error is "size of array is not an integral
+  constant-expression" at the array, the initializer's error reported at the initializer ([dcl.array]/1): parse/crash36.C.
+
+The rows that pass by the own front end now: test/cpp/sema-pass-tail4.txt.
+
+cpp23/ext-floating12.C: the 27 lines given; its read measured with the dm tool (one process, GOMEMLIMIT=2500MiB, the host's load
+about 30), the lazy instantiation on and off (CPP_NO_LAZY=1) side by side: 3 min 15 s wall and 4 min 49 s of CPU against 5 min 29 s
+and 11 min 16 s; the checker's own analysis 50 s (the headers' declarations 34 s, against cpp-read-tail2's 107 s of 142 s), the
+native parse 75 s and diag's checks 65 s the rest (CPP_DIAG_PROF; evaluated from the checkout until a re-seed). In the dg harness
+the file passes alone (1 thread): read 164 s at GOMEMLIMIT=2500MiB, 315 s at the light tier's default 1500MiB (bin/lib/repr-cpp/dg),
+whose limit is under the read's live heap (about 2 GiB resident: 1,095 s of CPU for the one file, the collector's); at 6 threads under
+the host's load it still passed the 300 s cap in r1. The light tier's GOMEMLIMIT is the integrator's call.
+
+Checks (the worktree's .tmp/bin/dm, file by file; .tmp/bin/runr, a dg-error run of `--front native --only LIST` from a detached
+worktree of the head, .tmp/worktrees/cpp-read-tail4-run, no heavy lock, compared with the record by .tmp/bin/cmp): r1 at `b8da1cbf6`,
+1,646 files -- every recorded own pass whose source writes `template <` (1,628, what lazy instantiation and the template rules can
+reach), the 6 other passes with an undeclared-name error and an array bound (the bound rule), the rows and the control's pair; 6
+threads, 16 minutes: 7 gained, the dg negative control (dr2082-vs-dr1423) failing as it must, 3 lost -- template/crash120.C (an
+out-of-line member class's definition made lazy, its error escaping to the use: defined eagerly since) and template/spec42.C (a
+member template's explicit specialization of two parameters taking the place of the one-parameter template: kept since), fixed at
+`2d50de26d`, and cpp2a/concepts-pr67774.C's 300 s timeout under the load (the earlier rounds' too). r2 at `2d50de26d`, 14 files
+(the three, the rows, the control's pair), 4 threads: 7 gained, 0 lost (concepts-pr67774 passes), the control failing as it must.
+r3 and r4: cpp23/ext-floating12.C alone, above.
+
+n/a candidate (for the user):
+- cpp0x/variadic-alias6.C, line 19: [temp.alias]/2 ("When a template-id refers to the specialization of an alias template, it is
+  equivalent to the associated type obtained by substitution of its template-arguments for the template-parameters in the
+  defining-type-id of the alias template") makes `A<CB<T,Ts...>*>` equivalent to `A<C<B<T,Ts>...>*>`, so line 18 redefines line 17's
+  partial specialization ([basic.def.odr]/1, an error the test forbids, "IFNDR") and line 19 matches one partial specialization, no
+  ambiguity. GCC keeps a "complex" alias (T used only inside the pack expansion) distinct from its substitution, CWG 1286's open
+  question, and so reads the two as functionally equivalent but not equivalent ([temp.over.link]/7). Line 12 is given (the
+  redefinition above). (The checker's own substitution of CB<T,Ts...> is wrong besides -- a pack bound to a forwarded pack expansion,
+  `B<T,Ts>...` with Ts bound to `Ts'...`, gives C<B<T, Ts'...>> -- which keeps line 18 silent; not changed here.)
+
+Left: other/error35.C ([temp.mem.enum]'s out-of-line definition of a member enumeration of a class template, `template <typename T>
+enum S<T>::E : int { b };`, is declined by the native parser as CP352 read it, "ill-formed", which [temp.mem.enum]'s own example
+contradicts; with it, line 9's `enum S<char>::E;` -- ill-formed by [dcl.type.elab]/1 of C++14 unless an explicit specialization, a
+diagnostic -w hides, GCC reading it as one -- leaves S<char>::E without enumerators, so g<char>'s `b` is undeclared at its
+instantiation (line 12) and the static assertion fails (line 13): the parser's node, the template's out-of-line enumeration attached
+to its specializations, and an instantiation's lookup of a name the template's definition found are the pieces to build).
