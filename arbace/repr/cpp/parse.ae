@@ -300,6 +300,8 @@
 ;; (cpp-sema-tmpl: a type-id's or a non-type template parameter's declarator, whose function types' parameters take no placeholder)
 (def ^:dynamic *no-auto-params* false)
 (def ^:dynamic *auto-params* nil)
+;; cpp-read-tail3: parsing a requires-expression's parameter-declaration-clause ([expr.prim.req.general]/1)
+(def ^:dynamic *req-params* false)
 ;; (cpp-def3: true while a lambda-declarator's parameter-declaration-clause is parsed)
 (def ^:dynamic *lambda-params* false)
 
@@ -4729,6 +4731,11 @@
                           ;; template's, a function declaration's alone: in a type-id or a non-type template parameter's type,
                           ;; `template<void(*)(auto)>`, GCC's "'auto' parameter not permitted in this context"; cpp1y/pr60311.C)
                           (and *no-auto-params* (not *lambda-params*)) (soft-diag! p (long (:auto-i ds)) "'auto' parameter not permitted in this context")
+                          ;; (cpp-read-tail3: [dcl.spec.auto.general]/2 and /5, a placeholder in a parameter-declaration is a
+                          ;; function declaration's or a lambda's generic parameter type alone: a requires-expression's parameter
+                          ;; ([expr.prim.req.general]/1) is neither, GCC's "placeholder type not permitted in this context";
+                          ;; cpp2a/concepts-pr67178.C's `requires (auto x)`)
+                          (and *req-params* (not *lambda-params*) (= 1 (long *param-depth*))) (soft-diag! p (long (:auto-i ds)) "placeholder type not permitted in this context")
                           ;; (cpp-def3: a generic lambda's placeholder parameter is C++14's (N3649, [expr.prim.lambda]/5): before it
                           ;; GCC's error "use of 'auto' in lambda parameter declaration only available with '-std=c++14'",
                           ;; cpp1y/lambda-generic-variadic2.C)
@@ -8621,7 +8628,22 @@
   the code generator's mode, G4)."
   [^P p b]
   (with-scope p :block nil
-    (let [pl (when (is? p "(") (adv! p) (binding [*param-depth* 0 *auto-params* nil] (parse-param-list p)))
+    (let [pl (when (is? p "(")
+               (let [open (ix p)]
+                 (adv! p)
+                 (try (binding [*param-depth* 0 *auto-params* nil *req-params* true] (parse-param-list p))
+                      (catch arbace.lang.ExceptionInfo x
+                        ;; (cpp-read-tail3: a main-file parameter whose declaration the grammar does not derive -- `C1 auto x`
+                        ;; with C1 not declared ([basic.scope.pdecl]/14 with its note 3: a concept-definition's own
+                        ;; constraint-expression cannot use its concept-name) -- reported, the parameter-declaration-clause
+                        ;; skipped and no parameter declared, the requirements parsed on, as GCC recovers: their uses of the
+                        ;; parameters then name nothing; cpp2a/concepts-pr67178.C's `x;`)
+                        (let [at (:at (ex-data x))]
+                          (if (and (:cpp/parse (ex-data x)) at (main-tok? p (long at)) (main-tok? p (long open)) (not (skim? p)))
+                            (do (soft-diag! p (long at) (str (:why (ex-data x))))
+                                (seek! p open) (skip-balanced! p)
+                                nil)
+                            (throw x)))))))
           _ (when pl (declare-params! p (:names pl) (:types pl)))
           _ (expect! p "{")
           reqs (loop [out []]

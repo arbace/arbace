@@ -3581,8 +3581,11 @@
   (let [tid (:id t) cid (next-id)
         ps (bind-scope (:scope t) (:params t) args nil)
         cs (new-scope :class ps :cls cid :path (conj (vec (:path ps)) [:cls cid]) :internal (boolean (or (:internal ps) (internal-args? args))))]
-    (swap! abi/*classes* assoc cid {:id cid :name (:name t) :path (:path ps) :scope cs :fields [] :bases [] :outer ps
-                                    :tmpl tid :targs args})
+    (swap! abi/*classes* assoc cid (cond-> {:id cid :name (:name t) :path (:path ps) :scope cs :fields [] :bases [] :outer ps
+                                            :tmpl tid :targs args}
+                                     ;; (cpp-read-tail3, the checker: a main file's template not defined here, its specialization
+                                     ;; incomplete at this point ([temp.inst]/2), sema's cx-scope-sure-incomplete!)
+                                     (and (:cx-main t) (empty? (:partials t)) (empty? (:specs t))) (assoc :cx-waiting true)))
     (upd-tmpl! tid assoc-in [:insts args] cid)
     (when *provisional* (swap! *provisional* update-in [:templates tid] (fnil conj #{}) cid))
     ;; (queue 383: one only named, sema/*name-only*: marked, so that an explicit specialization declared after the primary's
@@ -3691,6 +3694,20 @@
           (instantiate-class (:tmpl st) args)))
       :else (fail :template "__make_integer_seq of a negative length " n))))
 
+(defn- cx-alias-located
+  "cpp-read-tail3 (the checker): runs `f`, the substitution of the alias template's pattern node `pat`; its type's qualified name
+  into a class template's specialization surely incomplete (sema's cx-scope-sure-incomplete!, [basic.lookup.qual.general]/1) is
+  located at the alias-declaration, where the ill-formed type-id is written ([temp.alias]/2: the specialization is that type-id
+  with its arguments substituted), as GCC locates it (cpp0x/alias-decl-67.C's `typename o<ab>::i`)."
+  [pat f]
+  (try (f)
+       (catch arbace.lang.ExceptionInfo e
+         (let [d (ex-data e)]
+           (throw (if (and (sema/checking?) (:range pat) (not (sema/header-node? pat)) (= :incomplete (:codegen/refused d)) (nil? (:cx/node d))
+                           (re-find #"^codegen: incomplete type '[^']*' used in nested name specifier" (str (ex-message e))))
+                    (ex-info (ex-message e) (assoc d :cx/node pat) e)
+                    e))))))
+
 (defn template-id
   "The type a template-id form (<> name args...) names in `scope`: the class template's specialization for the
   resolved arguments (instantiated), or a dependent {:k :tspec} in a template's signature."
@@ -3770,7 +3787,7 @@
                                                 (and outer-alias (not (sema/header-node? outer-alias))) (assoc :cx/node outer-alias))))
                               (throw (ex-info (str "codegen: constraints not satisfied for the alias template " (:name t))
                                               {:codegen/refused :template :cx/constraint-false (and (sema/checking?) (not @d))})))))))
-                  ty (sema/resolve-type bs (get-in (:pattern t) [:type :qualType]))]
+                  ty (cx-alias-located (:pattern t) #(sema/resolve-type bs (get-in (:pattern t) [:type :qualType])))]
               ;; (queue 506, the checker: named by a declaration's own type, its T::X's access in the alias's context)
               (when (identical? f sema/*cx-alias-check*) (sema/cx-alias-access! t bs))
               ty)))
@@ -5599,7 +5616,14 @@
    (and (sema/checking?) sema/*cx-dropped* (:cls scope) (not (sema/header-node? n))
         (let [c (abi/cls (:cls scope))] (and c (or (:tmpl c) (:targs c)) (not (:header c))))
         (try (bind-scope scope (tparams n) nil -1) false
-             (catch arbace.lang.ExceptionInfo e (sema/cx-recoverable? e))))))
+             (catch arbace.lang.ExceptionInfo e
+               ;; (cpp-read-tail3: [temp.inst]/3, the member template's declaration instantiated with the class: a non-type
+               ;; parameter's type naming a class template's specialization surely incomplete in a qualified name, sema's
+               ;; cx-scope-sure-incomplete!, is the program's error, reported, not dropped silently; cpp0x/alias-decl-67.C)
+               (if (and (= :incomplete (:codegen/refused (ex-data e)))
+                        (re-find #"^codegen: incomplete type '[^']*' used in nested name specifier" (str (ex-message e))))
+                 (throw e)
+                 (sema/cx-recoverable? e)))))))
 
 (defn- cx-not-structural
   "cpp-sema-const (the checker): why the literal class `cid` is no structural type ([temp.param]/7.3 of C++20): a base or a
@@ -5795,6 +5819,8 @@
             (upd-tmpl! tid update :params (fn [ps] (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))))))
         (do (swap! *tmpls* assoc tid {:id tid :tk :class :name (:name n) :scope scope :path (:path scope) :params (cx-expand-pexp scope (tparams n))
                                       :class-constraint (:requiresClause n) :head-text (when (sema/checking?) (node-text n))
+                                      ;; (cpp-read-tail3, the checker: a template the main file declares, incomplete-instance!'s :cx-waiting)
+                                      :cx-main (and (sema/checking?) (not (sema/header-node? n)))
                                       :pattern (when (:completeDefinition pattern) pattern) :pos (:_b n) :insts {} :specs {} :partials [] :ool []})
             (enter! scope (:name n) (cond-> {:e :tmpl :tk :class :id tid :pos (long (or (:_b n) 0))}
                                       ;; (queue 492, the checker: a member class template's access, sema's check-type-access!)

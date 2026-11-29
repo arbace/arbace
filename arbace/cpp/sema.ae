@@ -1042,6 +1042,35 @@
     (cx-subst-fail! "'" (pr-str (nth f 2)) "' resolves to " (pr-str (abi/unq t)) ", which is not a class type"))
   t)
 
+(declare resolve-type-form)
+
+(defn- cx-scope-qualifier-type
+  "A qualified type name's nested-name-specifier `q` resolved; cpp-read-tail3 (the checker): one naming a class template's
+  specialization surely without a definition (the template-id's :cx/sure-incomplete refusal) is the incomplete class of
+  [basic.lookup.qual.general]/1, cx-scope-sure-incomplete!'s error (cpp0x/alias-decl-67.C's `typename o<ab>::i`)."
+  [scope q]
+  (try (resolve-type-form scope q)
+       (catch arbace.lang.ExceptionInfo x
+         (if-let [nm (when (and (checking?) (seq? q) (= '<> (first q))) (:cx/sure-incomplete (ex-data x)))]
+           (if (cx-subst?)
+             (cx-subst-fail! "incomplete type '" nm "' used in nested name specifier")
+             (fail :incomplete "incomplete type '" nm "' used in nested name specifier"))
+           (throw x)))))
+
+(defn- cx-scope-sure-incomplete!
+  "cpp-read-tail3 (the checker): a qualified type name whose nested-name-specifier names a class template's specialization that
+  is surely without a definition here (select-instance!'s :cx-sure-incomplete: the template only declared, no partial or explicit
+  specialization) -- `typename o<ab>::i` of `template<bool> struct o;` -- [basic.lookup.qual.general]/1 with [class.member.lookup]/1:
+  a qualified name's lookup in a class needs it complete, GCC's \"incomplete type ... used in nested name specifier\"; in a
+  function template's signature substituted a substitution failure ([temp.deduct.general]/11). Nil otherwise."
+  [t]
+  (let [c (when (abi/class? (abi/unq t)) (abi/cls (:id (abi/unq t))))]
+    (when (and (checking?) c (or (:cx-sure-incomplete c) (:cx-waiting c)) (not (:complete c)) (not (:defining c)) (not (:header c))
+               (not (dt-dependent? (:targs c))))
+      (if (cx-subst?)
+        (cx-subst-fail! "incomplete type '" (:name c) "' used in nested name specifier")
+        (fail :incomplete "incomplete type '" (:name c) "' used in nested name specifier")))))
+
 (defn- cx-no-type-named!
   "cpp-tpl2 (the checker): the refusal of a qualified name of the type `nm` that the complete class `t` (its bases complete, no
   dependent argument, no header's) does not declare as a type ([temp.res.general]/3, [class.member.lookup]): in a function
@@ -1369,7 +1398,7 @@
                           (:ty (fnd (:id (first (lookup scope t)))))
                           :else (fail :type "type form " (pr-str f))))
       <> (if-let [h (:template-id @hooks)] (h scope f) (fail :template "template-id " (pr-str f)))
-      cpp/scope (loop [t (resolve-type-form scope (second f))
+      cpp/scope (loop [t (cx-scope-qualifier-type scope (second f))
                        ;; X::template Y<A>::Z: the parts after `template` (G4: __alloc_traits<_Alloc>::template rebind<_Tp>::other)
                        [p & more] (mapcat (fn [x] (if (and (seq? x) (= 'template (first x)))
                                                     (let [y (second x)] (if (and (seq? y) (= 'cpp/scope (first y))) (rest y) [y]))
@@ -1428,6 +1457,7 @@
                                  ;; [temp.deduct.general]/11's "attempting to use a type in a nested-name-specifier ... when that type
                                  ;; does not contain the specified member": enable_if<false, T>::type; GCC's "no type named")
                                  (cx-no-type-named! t (name p) f)
+                                 (cx-scope-sure-incomplete! t)
                                  ;; (cpp-tpl2, the checker: a typename-specifier naming a member class template, not a type, before
                                  ;; C++17's deduced class type ([temp.res.general]/5 with [dcl.type.simple]/3): GCC's "names ...,
                                  ;; which is not a type"; cpp1z/class-deduction107.C at C++11)
@@ -1625,7 +1655,7 @@
                                                                                  ;; cascade of an incomplete scope stays the instance's own)
                                                                                  ;; (cpp-sema-const: and an instance's ill-formed compound
                                                                                  ;; type, cx-formed!'s, its packs of different lengths)
-                                                                                 (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier" (str (ex-message e))))
+                                                                                 (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type '[^']*' used in nested name specifier" (str (ex-message e))))
                                                                           (throw e) nil)))
       (try (ctad-compound! scope qt) nil
            (catch arbace.lang.ExceptionInfo e
@@ -11335,6 +11365,11 @@
             (cx-subst-fail! "dependent-name '" (str/join "::" q) "::" nm "' is parsed as a non-type, but instantiation yields a type"))
           (:ty (first es)))))))
 
+(def ^:dynamic *cx-callee-node*
+  "cpp-read-tail3 (the checker): the postfix-expression node of the call being analyzed (its callee), whose unqualified name
+  argument-dependent lookup may still find, else nil (name-expr)."
+  nil)
+
 (defn- name-expr [ctx n]
   ;; (cpp-def2: a name a failed block-scope using-declaration of a template's specialization left undeclared)
   (when (and (checking?) (not (:explicitTemplateArgs n)) (empty? (second (ref-qualifier n))) (not (first (ref-qualifier n)))
@@ -11369,7 +11404,11 @@
     ;; (queue 492, the checker: an unqualified name no lookup finds, the parser's own lookup found nothing either (:_ent),
     ;; and no declaration of the unit has its name, so argument-dependent lookup cannot find it either, [basic.lookup.argdep]/4,
     ;; [temp.names]/3; GCC's "'x' was not declared in this scope", at the name)
-    (when (and (checking?) (empty? es) (not g) (empty? q) (:_wn n) (nil? (:_ent n)) (cx-declared-nowhere? nm))
+    ;; (cpp-read-tail3: or, a name that is no call's postfix-expression -- argument-dependent lookup applies to a call's
+    ;; unqualified-id alone, [basic.lookup.argdep]/1 -- that unqualified lookup finds nowhere from its scope and no header
+    ;; declares, cx-undeclared?: a requires-expression's parameter of another concept named alike, cpp2a/concepts-pr67178.C's `x;`)
+    (when (and (checking?) (empty? es) (not g) (empty? q) (:_wn n) (nil? (:_ent n))
+               (or (cx-declared-nowhere? nm) (and (not (identical? n *cx-callee-node*)) (cx-undeclared? (:scope ctx) nm))))
       (throw (ex-info (str "codegen: use of undeclared identifier '" nm "'") {:codegen/refused :undecl :cx/node n})))
     ;; nothing visible: a call's argument-dependent lookup may still find a function (template)
     (when (and (empty? es) (or g (seq q)))
@@ -15232,7 +15271,7 @@
           (cond (empty? args) {:op :zero-val :ty t :cat :pr}
                 (= 1 (count args)) (cast-expr ctx t (first args) true)
                 :else (fail :expr "a functional cast of a scalar type with " (count args) " arguments"))))
-    (let [callee (analyze ctx cn)
+    (let [callee (binding [*cx-callee-node* cn] (analyze ctx cn))
           args (analyze-args ctx an)]
       (if (and (abi/class? (abi/unq (:ty callee))) (not= :fnset (:op callee)))
         (or (operator-call ctx "()" (into [callee] args))
