@@ -6057,7 +6057,23 @@
                 (if (checking?)
                   (ce-sure! "the value of '" (:name v) "' is not usable in a constant expression (used in its own initializer)")
                   (not-constant "a variable in its own initializer")))
-            c (binding [*ce-wide* true *vci-active* (conj *vci-active* id)] (const-int (or (:def-scope v) *root*) (:init v)))]
+            ;; (cpp-sema-inst (5), the checker: a static data member of a main file's class template's specialization, its
+            ;; initializer instantiated with the class or at its use ([temp.inst]/3-4) -- no substitution's immediate context
+            ;; ([temp.deduct.general]/8), so an error of it is the program's, reported at the member once (the member erroneous),
+            ;; not a substitution failure of the template whose constraint or signature reads it: cpp2a/concepts-conv3a.C's
+            ;; Error<int>::value's `T::value` read by `operator U() requires Error<T>::value`)
+            inst-member? (and (checking?) *on-refusal* (= :member-static (:storage v)) (map? (:init v)) (not (header-node? (:init v)))
+                              (some-> (:cx-cls v) abi/cls :targs seq))
+            c (binding [*ce-wide* true *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)]
+                (if-not inst-member?
+                  (const-int (or (:def-scope v) *root*) (:init v))
+                  (try (const-int (or (:def-scope v) *root*) (:init v))
+                       (catch arbace.lang.ExceptionInfo e
+                         (when (and (cx-inst-member-error? (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:init v))))
+                                    (not (:cx-inst-reported (var* id))))
+                           (upd-var! id assoc :cx-inst-reported true)
+                           (*on-refusal* (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:init v))) (:init v)))
+                         (throw e)))))]
         (upd-var! id assoc :cint c)
         (if *ce-wide* c (narrow-out c))))))
 
