@@ -40,7 +40,8 @@
   (field ^:public ^int/1 so)
   (field ^:public ^int sp)
   ;; (oc-tail-1129) the objects read, [value wosize] each, while a profile may sample them (ExtGc/memprofIntern: intern.c's
-  ;; caml_memprof_sample_block of each block from the source Marshal); nil otherwise
+  ;; caml_memprof_sample_block of each block from the source Marshal), nil otherwise; and their words with their headers, counted as
+  ;; intern.c allocates them (ExtGc/internWords: Gc.counters' and Gc.minor_words' words, statmemprof/alloc_counts)
   (field ^:public ^ArrayList sampled)
   (field ^:public ^long sampledWh)
 
@@ -349,10 +350,8 @@
   (method ^:public failf [this ^String msg] (throw (Rt/failwith (java-str fun ": " msg))))
 
   (method ^:public note [this v ^long wosize]
-    (when (some? sampled)
-      (.add sampled v)
-      (.add sampled (Long/valueOf wosize))
-      (set! sampledWh (unchecked-add sampledWh (unchecked-inc wosize)))))
+    (.add sampled v)
+    (.add sampled (Long/valueOf wosize)))
 
   (method ^:public recordObj [this v]
     (when (not (nil? objs))
@@ -376,7 +375,7 @@
       (do (when (> size (long (unchecked-subtract-int end pos))) (throw (Rt/failwith "input_value: invalid read")))
           (let [blk (Block. (unchecked-int tag) (new Object/1 (unchecked-int size)))]
             (.recordObj this blk)
-            (.note this blk size)
+            (set! sampledWh (unchecked-add sampledWh (unchecked-inc size))) (when (some? sampled) (.note this blk size))
             (when (== tag 248)
               (when (< size 2) (.failf this "bad object block")))
             (.push this (.-f blk) (== tag 248))
@@ -388,7 +387,7 @@
     (let [bs (Arrays/copyOfRange src pos (unchecked-add-int pos (unchecked-int n)))]
       (set! pos (unchecked-add-int pos (unchecked-int n)))
       (.recordObj this bs)
-      (.note this bs (unchecked-inc (unchecked-divide n 8)))
+      (set! sampledWh (unchecked-add sampledWh (unchecked-inc (unchecked-inc (unchecked-divide n 8))))) (when (some? sampled) (.note this bs (unchecked-inc (unchecked-divide n 8))))
       bs))
 
   (method ^:public sharedRef [this ^long ofs0]
@@ -414,7 +413,7 @@
             (aset f i (Double/longBitsToDouble bits)))
           (recur (unchecked-inc-int i))))
       (.recordObj this f)
-      (.note this f n)
+      (set! sampledWh (unchecked-add sampledWh (unchecked-inc n))) (when (some? sampled) (.note this f n))
       f))
 
   (method ^:public readDouble [this ^boolean little]
@@ -430,7 +429,7 @@
       (set! pos (unchecked-add-int pos 8))
       (let [d (Double/valueOf (Double/longBitsToDouble bits))]
         (.recordObj this d)
-        (.note this d 1)
+        (set! sampledWh (unchecked-add sampledWh (unchecked-inc 1))) (when (some? sampled) (.note this d 1))
         d)))
 
   (method ^:public readCustom [this ^long code]
@@ -695,6 +694,7 @@
       (let [v (try (.readRec s)
                    (catch NegativeArraySizeException _ (throw (Rt/failwith "input_value: ill-formed message")))
                    (catch ArrayIndexOutOfBoundsException _ (throw (Rt/failwith "input_value: ill-formed message"))))]
+        (ExtGc/internWords (.-sampledWh s))
         (when (some? (.-sampled s)) (ExtGc/memprofIntern (.-sampled s) (.-sampledWh s)))
         v)))
 
