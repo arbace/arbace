@@ -5947,3 +5947,63 @@ t04656 on that build; `test/java/members-speed-1129.txt` names the row, the meas
 the command). Not built, for a next round from train 13's profile if the row stays over 600 s: invokers typed by
 signature (no boxing of a primitive argument or result: j2g's member tables), a table of boxed char, short and int
 values beyond Go's 256, specialized call nodes by arity and result kind (Rt/callWorld's generic branches, 6% flat).
+
+## As built: java-print-1129, print's last three deferred rows (2026-11-29; branch `java-print-1129`, from mac/next `e807de821`)
+
+The user's "Build all three" (2026-11-29): the three print rows left by queue 610 and java-small-1128. Diagnosed and checked
+on train 12's builds (executables `67ef58a13c1d9da91b60`, javac's tool `javac-3d981a30166ececaa0f6`, `REPR_JAVA_STALE_OK=1`:
+the tool loads the checkout's changed converter and printer, RT.toolSource); `bin/java-check --levels read,print --only` the
+three, before: t05503 fail, t06125 differ, t08314 differ (unnamed), as recorded; after: all three pass.
+
+- **t08314** (DefaultLocaleTestRun, `:print-classes-unnamed`; the user's 610-2 (b)). DefaultLocaleTest's main has a colon
+  switch whose first group declares `String str = null` and ends with `break`; the printer writes arrows, no initializer
+  and no breaks (the forms record none of them). Its class files differ by the initializer (aconst_null, astore), the
+  breaks' gotos and the try-with-resources locals' slots, which the arrow arms number apart: three kinds at once, so the
+  lines have unequal lengths and 538-2 (a)'s `slots-only?` (equal lengths, a one-to-one slot map) does not apply, and the
+  raw counting (`counted-kinds`) sees each moved load and store as a difference. `test/java/print.ae`'s `slot-blind-kinds`:
+  only when the raw counting names nothing, the lines' lengths differ and every method whose lines differ has a
+  tableswitch or lookupswitch on both sides, those methods' load, store and iinc slots are read as one and counted again;
+  the kinds it then names, with the local's slot, are the note. t08314 passes, its note "a value's control flow; a local's
+  initializer; a local's slot". It was the record's only print row with a `code:` reason, and the rule acts only where the
+  counting gives one, so no other recorded row's reason moves.
+- **t06125** (T7177306d, `:print-pin-casts`). `m(li, ls, c)` is pinned `^[Object Object Object]` (javac's inference rejects
+  the generic m; Arbace's resolution by erasure would choose it); java-read-1122's printer rule wrote the pin's widening
+  casts, `m((Object) li, (Object) ls, (Object) c)`, which the converter reads as hints (`^Object li`), and the pin is lost.
+  The converter turns a widening cast of a local or of an expression into a hint and drops only a literal's or a static
+  field's (`hint`), so a pinned call's bare local or expression had no cast in the source, and javac chose the pinned
+  method without one. The printer (`args-text`) writes the pin's cast only for an argument that takes no hint (t03216's
+  `v((Object) "s")` keeps it). No overload resolution in the printer was needed, and the converter and the forms are
+  unchanged. t06125 passes.
+- **t05503** (T6433170, `:print-type-arguments`; 538-1, JFS75 (b)'s model for the class instance creation).
+  `checkedList(checkedList(new ArrayList(), String.class), Object.class)` compiles only raw: the inner call is unchecked,
+  its result erased. The printer wrote `new ArrayList<>()` for every generic class, which infers `List<String>`, and javac
+  rejected the outer call. The converter (`new-class`) now records the source's type arguments on the creation's head:
+  `(^:diamond ArrayList.)`, `(^{:type-args [String (List Integer)]} HashMap.)`, the pinned `C/new` and `(.new o ^:diamond
+  Inner)` alike, nothing for a raw `new C()` (SPEC §5.1's table, §8.4). The printer (`new-text`, `class-type-args-text`)
+  writes them back as recorded; its two heuristics that guessed them (a for-each's `new ArrayList<Integer>()`,
+  `mref-new-recv-text`'s `new E<Short>()::id`) are gone, and so is the diamond for every generic class. The analyzer
+  ignores both items: `:type-args` is read only from a method symbol, `:diamond` only from an anonymous class's `Super`.
+  t05503 passes (its printed Java `checkedList(new ArrayList(), String.class)`); its interp row passes as recorded.
+  A scratch file with a diamond, explicit arguments (nested, a type variable, an array, `Map.Entry`'s), a qualified inner
+  creation with each, a pinned diamond and a raw creation reads, prints, reads back to the same forms, and reads to the same
+  forms by javac's trees, by the native trees (`--front native`), with native attribution (`--attr native`) and without
+  javac (`--no-javac`).
+
+Checked: `bin/repr-java roundtrip --corpus baseline,samples --text`: every file's levels as the references (baseline forms
+189, ae 182/7, classes 145/38, text 183; samples forms 27, ae 27, classes 17/7, text 24); 12 baseline files' and 3 samples
+files' forms now carry `^:diamond`, none a committed file. `bin/repr-java front-check --corpus samples,baseline`: the native
+trees' forms equal javac's. `attr-check` over the same: two differences beyond the known, both next's own (the same with
+next's converter on the same tool): samples' TypeAnns.java `TypeAnns<T>.@TypeUseA Inner` (a field's type, `:names/type-tree`
+without the annotation natively) and baseline's Compiler.ae `gen.EQ` (`(do gen GeneratorAdapter/EQ)` from javac's trees, the
+bare constant natively). The full print level is the train's.
+
+**What moves.** The print and judge changes (t06125, t08314) move no form. t05503's model moves every form of a source
+that writes a diamond or type arguments in a class instance creation, which is large: of jdk/sources.txt's sources found
+in jdk26u (2,462 of 3,867; the rest gensrc and overlays), 448 write one (2,260 creations); of jdk/javac/sources.txt's
+2,220, 398 (1,756); of test/java/forms/' 880 files, about 43; test/java-fixtures' few. So, as the brief asked, nothing
+was regenerated here. The train runs, after the tool's rebuild at this key: `bin/jrt-convert update` (jdk/),
+`bin/javac-vendor convert` (jdk/javac/), `bin/java-check --forms update` (test/java/forms/), `bin/clojure-tests
+--java-fixtures update`, `bin/repr-java check --jdk --update` (test/repr/java/expected/jdk26u.sha256); then the jdk corpus of
+the round trip (its F1 is jdk/forms: with unregenerated forms every creation would print raw), front-check, attr-check and
+nojavac-check whole, and the print level. The rest of JFS75 (b) (explicit type arguments of calls, `Stream.<X>of`) is not
+built: no row needs it.

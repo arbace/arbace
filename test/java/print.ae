@@ -408,6 +408,33 @@
       [kind-compound]
       (slots-only? a b) [kind-slot])))
 
+(defn- slot-blind-kinds
+  "The user's 610-2 (b) (2026-11-29, java-print-1129): when slots-only?'s equal-length test fails (a switch's
+  case-group locals in one scope against each arm's beside another named kind: t08314's colon switch with
+  String str = null and its breaks, printed as arrows without them), the code lines counted slot-blind in the
+  methods with a switch on both sides: every load's, store's and iinc's slot read as one, and counted-kinds' kinds of
+  those lines, the local's slot among them. Confined to that case: the lines of unequal length, every method whose
+  lines differ (counted as code-norm counts them) one with a tableswitch or lookupswitch on both sides, and the
+  lines' raw counting naming nothing (counted-kinds nil); looser than slots-only?'s one-to-one slot map. nil
+  otherwise."
+  [a b]
+  (when (not= (count a) (count b))
+    (let [switch? (fn [ls m] (some #(and (= m (line-method %)) (re-find #": (tableswitch|lookupswitch) " %)) ls))
+          ms (set (filter #(and (switch? a %) (switch? b %)) (distinct (map line-method (concat a b)))))
+          fa (group-by line-method a) fb (group-by line-method b)
+          differ (filter #(not= (frequencies (map code-norm (get fa %))) (frequencies (map code-norm (get fb %))))
+                         (distinct (map line-method (concat a b))))]
+      (when (and (seq differ) (every? ms differ))
+        (let [blind (fn [l] (if (ms (line-method l))
+                              (-> l
+                                  (str/replace #": ((?:wide )?[ailfd](?:load|store))[ _]\d+$" ": $1 0")
+                                  (str/replace #": ((?:wide )?iinc) \d+ " ": $1 0 "))
+                              l))
+              a' (mapv blind a) b' (mapv blind b)]
+          (when (or (not= a' a) (not= b' b))
+            (when-let [ks (counted-kinds a' b')]
+              (conj (vec (remove #{kind-slot} ks)) kind-slot))))))))
+
 (defn- lambda-dedup
   "queue 610: the code lines a and b with javac's deduplicated lambdas taken out: a lambda method (lambda$...) of one side
   only whose code is that of another lambda method of the same descriptor which both sides have, the call sites'
@@ -448,7 +475,7 @@
           ;; counting (counted-kinds: every differing instruction a flow instruction or another named kind's), unless a
           ;; switch's arms differ (fall-through repeated: any instruction); else the code difference is unnamed
           (and (has #": (goto|goto_w|[ailfd]?return) ") (not (has #": (lookupswitch|tableswitch) ")))
-          (into (or (counted-kinds a b)
+          (into (or (counted-kinds a b) (slot-blind-kinds a b)
                     ;; the unnamed difference shown by a line of no flow instruction where there is one
                     (let [nf (remove #(re-find #": (if[a-z_]*|goto|goto_w|[ailfd]?return) ?" %) (sort ds))]
                       [(str "code: " (str/trim (first (or (seq nf) (sort ds)))))])))
@@ -457,7 +484,7 @@
           (has #": ([ail]const_0|aconst_null|lconst_0|fconst_0|dconst_0) ") (conj kind-init)
           (has #": (lookupswitch|tableswitch) ") (conj "a switch's arms (fall-through repeated)")
           true (#(if (empty? %)
-                   (or (when (seq ds) (counted-kinds a b))
+                   (or (when (seq ds) (or (counted-kinds a b) (slot-blind-kinds a b)))
                        [(if (seq ds) (str "code: " (str/trim (first (sort ds)))) "the order of the code (the same instructions)")])
                    %))
           dedup? (conj kind-dedup))))))))

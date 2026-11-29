@@ -1087,16 +1087,26 @@
           [afs _ nodes] (call-args env m (attr/constructor-type t m) (tr/f t :args) ve loose?)
           encl (when (tr/f t :encl) (coerce env (ex env (tr/f t :encl)) (erasure (attr/type-of (tr/f t :encl) :types/expr))))
           pin? (pin-needed? :ctor (current-class env) c m nodes (and ve loose?))
-          cr (class-ref env c)]
+          cr (class-ref env c)
+          ;; java-print-1129 (JFS75 (b)'s model, 538-1): the class's type arguments as the source wrote them, on the
+          ;; head: ^:diamond for new C<>(...), ^{:type-args [A B]} for new C<A, B>(...), nothing for a raw new C(...)
+          ;; (SPEC §4.3, §8.4); the printer writes them back, where javac's inference needs the source's choice
+          ;; (checkedList(new ArrayList(), String.class), raw: t05503)
+          clazz (tr/skip-parens (tr/f t :clazz))
+          targs (cond
+                  (tr/diamond? t) (do (note! :form/new-diamond) :diamond)
+                  (and (tr/is? clazz :TYPEAPPLY) (seq (tr/f clazz :arguments)))
+                  (do (note! :form/new-type-args)
+                      [:type-args (mapv #(type-form env (attr/type-of % :names/type-tree)) (tr/f clazz :arguments))]))]
       (note! :form/new)
       (r (cond
            (tr/f t :encl) (do (note! :form/qualified-new)
-                         (apply list (cond-> '.new pin? (m+ (param-tags env m))) encl cr afs))
+                         (apply list (cond-> '.new pin? (m+ (param-tags env m))) encl (m+ cr targs) afs))
            ;; a class type with type annotations: (new ^{A true} (C ^{B true} T) args)
            (type-annotated? (attr/type-of (tr/f t :clazz) :names/type-tree))
            (apply list 'new (cond-> (type-form env (attr/type-of (tr/f t :clazz) :names/type-tree)) pin? (m+ (param-tags env m))) afs)
-           pin? (apply list (m+ (member cr "new") (param-tags env m)) afs)
-           :else (apply list (if (symbol? cr) (symbol (str cr ".")) (member cr ".")) afs))
+           pin? (apply list (m+ (member cr "new") (param-tags env m) targs) afs)
+           :else (apply list (m+ (if (symbol? cr) (symbol (str cr ".")) (member cr ".")) targs) afs))
          (erasure (attr/type-of t :types/new))))))
 
 (defn- annotate-dims
