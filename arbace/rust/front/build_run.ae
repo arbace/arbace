@@ -233,7 +233,7 @@
     (apply str (map #(if (zero? (long %)) "0" "1") init))
     (apply str (repeat (count bytes) "1"))))
 
-(declare iface-const-value eval-local-const)
+(declare iface-const-value eval-local-const slice-len-fn?)
 (def ^:dynamic *const-call*
   "queue 464 (462-4 (a)): within eval-local-const, a call of a const fn evaluated as CTFE does: (fn [DEF TYPE-ARGS ARG-VALUES])
   its value ({:bytes ..}), else nil (the call refused, as before)"
@@ -310,6 +310,12 @@
                                     (let [v (or (get @env (second p)) (no "a local not assigned" o))]
                                       (or (nth (:parts v) (second (nth p 2)) nil) (no "a field of a value without its fields" o)))
                                     (or (get @env (loc-of p)) (no "a local not assigned" o))))
+                    ;; queue 600c: Operand::RuntimeChecks as the compile-time machine answers it (tcx.sess.ub_checks(),
+                    ;; contract_checks()): false, std's units built without debug assertions (check_language_ub in
+                    ;; repeat_u16's wrapping_shl, str::count's SKIP_BYTES); overflow checks left to the CTFE
+                    runtime-checks (if (#{"UbChecks" "ContractChecks"} (second o))
+                                     {:bytes [0] :align 1 :ty '(ty "bool" bool)}
+                                     (no "an operand" o))
                     (no "an operand" o)))
         sk (fn [x tyf] (or (scalar-kind tyf) (no "a non-scalar operand" x)))
         binop (fn [rv dst-ty]
@@ -330,6 +336,12 @@
                             "BitXor" (val-bytes kd (.xor (biginteger x) (biginteger y)))
                             "Shl" (val-bytes kd (.shiftLeft (biginteger x) (int (mod y (second ka)))))
                             "Shr" (val-bytes kd (.shiftRight (biginteger x) (int (mod y (second ka)))))
+                            ;; queue 600c: the unchecked shifts (intrinsics::unchecked_shl and unchecked_shr lowered: wrapping_shl's
+                            ;; in repeat_u16), CTFE's error when the amount is the operand's width or more
+                            ("ShlUnchecked" "ShrUnchecked")
+                            (if (and (not fl?) (<= 0 y) (< y (second ka)))
+                              (val-bytes kd ((if (= "ShlUnchecked" op) #(.shiftLeft ^java.math.BigInteger %1 (int %2)) #(.shiftRight ^java.math.BigInteger %1 (int %2))) (biginteger x) y))
+                              (no "an unchecked shift out of range" rv))
                             "Eq" (cmp #(== x y)) "Ne" (cmp #(not (== x y))) "Lt" (cmp #(< x y)) "Le" (cmp #(<= x y))
                             "Gt" (cmp #(> x y)) "Ge" (cmp #(>= x y))
                             (no (str "a binop " op) rv))}))
@@ -349,12 +361,16 @@
                      :bytes (vec (concat vb* [ovf] (repeat (- size (count vb*) 1) 0)))
                      :parts [{:bytes vb* :align al :ty (:ty va)} {:bytes [ovf] :align 1 :ty '(ty "bool" bool)}]}))
         unop (fn [rv dst-ty]
-               (let [[_ op a] rv va (operand a) k (sk rv (:ty va)) x (scalar-val k (:bytes va))]
-                 {:ty dst-ty :align (:align va)
-                  :bytes (case op
-                           "Neg" (val-bytes k (if (= :float (first k)) (if (= 32 (second k)) (float (- (float x))) (- (double x))) (- x)))
-                           "Not" (if (= :bool (first k)) (val-bytes k (if (zero? x) 1 0)) (val-bytes k (.not (biginteger x))))
-                           (no (str "a unop " op) rv))}))
+               (let [[_ op a] rv va (operand a)]
+                 (if (and (= "PtrMetadata" op) (= 16 (count (:bytes va))))
+                   ;; queue 600c: a slice's or str's fat pointer's metadata (PtrMetadata), its length: its second word
+                   {:ty dst-ty :align 8 :bytes (subvec (vec (:bytes va)) 8 16)}
+                   (let [k (sk rv (:ty va)) x (scalar-val k (:bytes va))]
+                     {:ty dst-ty :align (:align va)
+                      :bytes (case op
+                               "Neg" (val-bytes k (if (= :float (first k)) (if (= 32 (second k)) (float (- (float x))) (- (double x))) (- x)))
+                               "Not" (if (= :bool (first k)) (val-bytes k (if (zero? x) 1 0)) (val-bytes k (.not (biginteger x))))
+                               (no (str "a unop " op) rv))}))))
         cast (fn [rv]
                (if (str/starts-with? (str (second rv)) "PointerCoercion(Unsize")
                  ;; RF16: a thin pointer to a trait object (`&Dog as &dyn Animal`): the pointer, then its vtable's allocation (mono's,
@@ -485,6 +501,13 @@
                      (do (swap! env assoc (loc-of dest) {:bytes (vec (repeat 8 0)) :align 8 :ty (local-ty (loc-of dest))})
                          (recur target (conj seen bi)))
                      ;; queue 542: `mem::needs_drop::<T>()` (the intrinsic's CTFE: Ty::needs_drop), a bool
+                     ;; queue 600c: `<[T]>::len` (slice_len_fn, LowerSliceLenCalls' in a constant's body too: fmt::num's
+                     ;; `DIG_TAB.len() as $Unsigned`), the slice's metadata
+                     (if-let [lv (let [ft (when (seq? f) (:tc (meta (nth f 2 nil))))]
+                                   (when (and target (vector? ft) (= :fndef (first ft)) (string? (second ft)) (slice-len-fn? (second ft)) (= 1 (count cargs)))
+                                     (let [va (operand (first cargs))] (when (= 16 (count (:bytes va))) va))))]
+                       (do (swap! env assoc (loc-of dest) {:bytes (subvec (vec (:bytes lv)) 8 16) :align 8 :ty (local-ty (loc-of dest))})
+                           (recur target (conj seen bi)))
                      (if-let [nd (when (and target (re-matches #"(std|core)::mem::needs_drop::<.+>" txt))
                                    (let [ft (when (seq? f) (:tc (meta (nth f 2 nil)))) ta (when (and (vector? ft) (= :fndef (first ft))) (first (nth ft 2 nil)))]
                                      (when (vector? ta) (try [(mono/needs-drop-ty ta)] (catch Throwable _ nil)))))]
@@ -504,7 +527,7 @@
                          (if cv
                            (do (swap! env assoc (loc-of dest) (assoc cv :ty (local-ty (loc-of dest))))
                                (recur target (conj seen bi)))
-                           (no "a call" t)))))))
+                           (no "a call" t))))))))
             (no "a terminator" t))))))))
 
 (defn- slice-len-fn? [d]
