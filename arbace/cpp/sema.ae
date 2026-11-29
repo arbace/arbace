@@ -63,6 +63,21 @@
 ;; CX12 (second slice): the checker's rules that the code generator does not apply (on with *on-refusal*: a program the
 ;; checker reads may be ill-formed; the code generator's programs are not, and its analysis stays as it was)
 (defn checking? [] (some? *on-refusal*))
+(def ^:dynamic *cx-call-callee*
+  "cpp-sema-rest3 (the checker): the callee node of the call being analyzed, for member-expr's *cx-odr-obj*."
+  nil)
+
+(def ^:dynamic *cx-odr-obj*
+  "cpp-sema-rest3 (the checker): the name of the variable that is the object expression of a member function call being analyzed,
+  `s` of `s.b()`, whose implicit object parameter binds it ([over.match.funcs]/4-5): an odr-use, [basic.def.odr]/5, which a lambda
+  must capture (capture-field)."
+  nil)
+
+(def ^:dynamic *cx-sassert-at*
+  "cpp-sema-rest3 (the checker): the source offset of the namespace-scope static_assert being checked, against which a main-file
+  class's definition (:cx-def-b) is judged: one defined after it incomplete there."
+  nil)
+
 ;; cpp-small (G1): the limit on the depth of nested template instantiations ([temp.inst]/17, [implimits]): clang's 1024 for the
 ;; code generator, GCC's -ftemplate-depth for the checker (arbace.repr.cpp.diag binds it: the option's N, else GCC's default 900);
 ;; and the depth of the function body being analyzed, a specialization's definition instantiated where a body of depth d uses it
@@ -3047,7 +3062,10 @@
                 ;; [dcl.fct]/5, and its variable keeps: analyze-fn!)
                 ;; (cpp-indep3: the checker's too, [dcl.fct]/5's "the type of the parameter" in its body keeping its const: an
                 ;; assignment to it is GCC's "assignment of read-only parameter", template/param3.C's `t = 1` of `const T t`)
-                true (assoc :param-const (mapv #(boolean (:_const %)) pn)))
+                true (assoc :param-const (mapv #(boolean (:_const %)) pn))
+                ;; (cpp-sema-rest3, the checker: its top-level volatile too, [dcl.fct]/5: expr/cond9.C's `volatile A a` copied by
+                ;; A's implicit copy constructor, whose const A& binds no volatile lvalue, [dcl.init.ref]/5)
+                (checking?) (assoc :param-volatile (mapv #(boolean (:_volatile %)) pn)))
         ;; (cpp-1123, the checker: a function definition's parameter or return type an abstract class, [class.abstract]/3)
         _ (when (and (checking?) body (not (header-node? n)) (not (:explicitlyDeleted n)))
             (doseq [[pt pnode] (map vector (:ps ty) pn) :when (map? pt)]
@@ -3100,7 +3118,7 @@
               (*on-refusal* (ex-info (str "codegen: binding reference of type '" (:name (abi/cls m)) "&' to 'const " (:name (abi/cls m)) "' discards qualifiers")
                                      {:codegen/refused :init})
                             n)))))
-      (upd-fn! id (fn [g] (cond-> (merge g (select-keys pinfo (if body [:param-names :param-const] [])))
+      (upd-fn! id (fn [g] (cond-> (merge g (select-keys pinfo (if body [:param-names :param-const :param-volatile] [])))
                             ;; (cpp-sema-ovl, the checker: declarations of one function whose types differ in noexcept alone --
                             ;; GCC's "declaration of ... has a different exception specifier", or its discarding a system header's
                             ;; throw(), cpp1z/noexcept-type19.C's malloc -- leave its type without noexcept, the conversions'
@@ -3930,6 +3948,7 @@
       (abi/update-cls! id assoc :mname (str (abi/source-name nm) (apply str (map #(str "B" (count %) %) tags))) :abi-tags tags))
     (when (:completeDefinition n)
       (when nm (.put ^java.util.HashMap (:names cs) nm [{:e :type :ty t :pos -1}])) ; the injected-class-name
+      (when (and (checking?) (:_b n)) (abi/update-cls! id assoc :cx-def-b (long (:_b n))))
       (abi/update-cls! id assoc :complete true :defining true
                        :bases (vec (for [[bi bs] (map-indexed vector (:bases n))
                                          ;; (cpp-s4: a pack expansion among the bases, [temp.variadic]/5's base-specifier-list:
@@ -5547,7 +5566,14 @@
                (str "'" nm "' has a non-trivial destructor")
                (and (>= (long *cxx-year*) 20) d (not (:implicit d)) (not (:defaulted d)) (not (:constexpr d)))
                (str "'" nm "' does not have 'constexpr' destructor")
-               (and (seq user-ctors) (empty? (:ctor-tmpls c)) (empty? (:inherits-ctors c)) (not (:cx-ctor-dropped c))
+               ;; (cpp-sema-rest3: a constructor template counts as a constexpr constructor when it is constexpr, [basic.types]/10 of
+               ;; C++11 ("at least one constexpr constructor or constructor template that is not a copy or move constructor"): one
+               ;; whose constructor templates are all known not constexpr judged by its constructors alone; cpp0x/inh-ctor19.C's
+               ;; `template<typename...T> A(T...) {}`)
+               (and (or (seq user-ctors) (seq (:ctor-tmpls c)))
+                    (or (empty? (:ctor-tmpls c))
+                        (and (= (count (:ctor-tmpls c)) (count (:cx-ctor-tmpl-cx c))) (not-any? true? (:cx-ctor-tmpl-cx c))))
+                    (empty? (:inherits-ctors c)) (not (:cx-ctor-dropped c))
                     (not (aggregate? t))
                     (not-any? #(or (and (:defaulted %) (empty? (:ps (:ty %))))
                                    (and (:constexpr %) (not (copy-ctor? % id)) (not (move-ctor? % id))))
@@ -8810,15 +8836,26 @@
 
 (declare conv-cands)
 
+(defn- cx-refq-viable?
+  "cpp-sema-rest3 (the checker): whether a conversion function `f`'s implicit object parameter binds an object of the value
+  category `cat` (nil: unknown, any), [over.match.funcs]/4-5: a `&&` one no lvalue, a non-const `&` one no rvalue."
+  [f cat]
+  (let [rq (or (:refq f) (:refq (:ty f)))]
+    (or (not (checking?)) (nil? cat) (nil? rq) (:xobj f)
+        (case rq
+          "&&" (not= :lv cat)
+          "&" (or (= :lv cat) (boolean (or (:cq f) (:cq (:ty f)))))
+          true))))
+
 (defn- conv-for
   "The conversion function of class `id` that converts best to the non-class type `t` (explicit ones when
   `explicit?`), or nil."
-  [id t explicit? & [obj-c]]
-  (second (first (sort-by first (conv-cands id t explicit? obj-c)))))
+  [id t explicit? & [obj-c obj-cat]]
+  (second (first (sort-by first (conv-cands id t explicit? obj-c obj-cat)))))
 
 (defn- conv-cands
   "conv-for's candidates, [rank fid] each."
-  [id t explicit? & [obj-c]]
+  [id t explicit? & [obj-c obj-cat]]
   ;; (CP301 (a): a captureless generic lambda's conversion to a pointer to function made for the target's function type)
   (when (and (:glam-conv (abi/cls id)) (abi/ptr? (abi/unq t)) (abi/fn? (abi/unq (:to (abi/unq t)))))
     (glam-conv! id (abi/unq (:to (abi/unq t)))))
@@ -8827,6 +8864,10 @@
                     ;; (CX12: a const object's conversion functions are the const ones, the implicit object parameter's
                     ;; binding, [over.match.funcs]/4-5; the checker's, since CP312 (a) the code generator's too)
                     :when (or (not obj-c) (:cq f) (:cq (:ty f)))
+                    ;; (cpp-sema-rest3, the checker: with the object's value category, the implicit object parameter of a
+                    ;; ref-qualified conversion function, [over.match.funcs]/4-5: `operator T() &&` binds no lvalue, a non-const
+                    ;; `operator T() &` no rvalue)
+                    :when (cx-refq-viable? f obj-cat)
                     ;; (CX12: in direct-initialization an explicit conversion function is a candidate only when it yields
                     ;; the type, or one a qualification conversion converts to it, [over.match.conv]/1.1; since CP312 (a) for
                     ;; the code generator too)
@@ -8872,12 +8913,13 @@
   ([temp.deduct.conv]/4) among them; an exact type before a base's; or nil; :ambiguous when no candidate is better
   than every other ([over.match.best], [over.ics.rank]/4.4.4: two results of unrelated classes derived from the
   reference's, PR c++/57948's g++.dg/conversion/ambig2.C). (A prvalue result binds through a temporary as before.)"
-  [id t & [obj-c]]
+  [id t & [obj-c obj-cat]]
   (let [pt (:to t)
         tmpl (set (conv-specs id t))
         cands (for [fid (distinct (concat (conv-fns id) (conv-specs id t)))
                     :let [f (fnd fid) r (:ret (:ty f)) rt (:to r)]
                     :when (and (not (:explicit f)) (or (not obj-c) (:cq f) (:cq (:ty f)))
+                               (cx-refq-viable? f obj-cat)
                                (= (if (= :ref (:k t)) :ref :rref) (:k r)))
                     :let [same (= (arr-unq rt) (arr-unq pt))
                           derived (and (not same) (class-id rt) (class-id pt) (abi/derived-from? (class-id rt) (class-id pt)))]
@@ -9061,7 +9103,10 @@
                                                                                        :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))}
                                                                                 derived (assoc :d2b [(class-id at) (class-id pt)]))
           ;; (cpp-s14: a class's conversion function binding the reference directly, [over.ics.ref]/1, [dcl.init.ref]/5.1.2)
-          (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (:c at))) {:rank 3}
+          (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (:c at) (:cat e)))
+          ;; (cpp-sema-rest3, the checker: with its conversion function, [over.ics.rank]/3.3, better-ics?'s :ufn; an ambiguous
+          ;; one's :ambiguous, indistinguishable from any other, [over.best.ics]/10)
+          (let [u (ref-conv-for (class-id at) p (:c at) (:cat e))] (cond-> {:rank 3} (checking?) (assoc :ufn u)))
           ;; (CX12, the checker: a reference-related type losing a qualifier binds neither directly nor to a temporary,
           ;; [dcl.init.ref]/5.4.4)
           (not cv-sup) nil
@@ -9107,7 +9152,8 @@
         ;; the source class's conversion function to the class ([over.ics.user]; G5: strong_ordering to partial_ordering)
         ;; (queue 602, the checker: explicit ones too for the temporary of a direct-initialization's constructor parameter,
         ;; cx-direct-conv?)
-        (and (class-id at) (conv-for (class-id at) (abi/unq pt) (and (checking?) (cx-direct-conv? (:id pt))) (:c at))) {:rank 3}
+        (and (class-id at) (conv-for (class-id at) (abi/unq pt) (and (checking?) (cx-direct-conv? (:id pt))) (:c at) (:cat e)))
+        (cond-> {:rank 3} (checking?) (assoc :ufn (conv-for (class-id at) (abi/unq pt) (cx-direct-conv? (:id pt)) (:c at) (:cat e))))
         :else (let [converts? (fn [cid] (let [f (fnd cid)]
                                           (and (not (:explicit f)) (>= (count (:ps (:ty f))) 1)
                                                (not (let [p0 (first (:ps (:ty f)))] (and (abi/ref? p0) (= (class-id (:to p0)) (:id pt)))))
@@ -9196,6 +9242,10 @@
   (or (< (long (:rank a)) (long (:rank b)))
       (and (= (:rank a) (:rank b))
            (cond
+             ;; (cpp-sema-rest3, the checker: [over.ics.rank]/3.3, two user-defined conversion sequences are compared only when
+             ;; they contain the same conversion function; through two different ones neither is better: cpp0x/overload-conv-3.C's
+             ;; Dest(Dest&&) by `operator Dest() &&` beside Dest(const Dest&) by `operator Dest const&() const&`, ambiguous)
+             (and (checking?) (= 3 (long (:rank a))) (:ufn a) (:ufn b) (or (not= (:ufn a) (:ufn b)) (= :ambiguous (:ufn a)))) false
              ;; (cpp-sema-ovl, the checker: [over.ics.rank]/3.2.1, the identity a proper subsequence of a function pointer
              ;; conversion's sequence, [conv.fctptr]: cpp1z/noexcept-type3.C's f(h) of a noexcept h, f(void (*)() noexcept) before
              ;; f(void (*)()))
@@ -10369,7 +10419,17 @@
       (and (= 1 (count args)) (not= :init-list (:op (first args))) (class-id (:ty (first args)))
            (not= (class-id (:ty (first args))) id) (not (abi/derived-from? (class-id (:ty (first args))) id))
            (conv-for (class-id (:ty (first args))) (abi/unq t) (and (checking?) (cx-direct-conv? id)) (:c (:ty (first args)))))
-      {:i :expr :e (let [x (and (checking?) (cx-direct-conv? id))] (binding [*cx-direct-conv* nil] (user-conv ctx (first args) (abi/unq t) x)))}
+      (do
+        ;; (cpp-sema-rest3, the checker: before C++17 a direct-initialization's constructors are considered, [dcl.init]/17.6.2 of
+        ;; C++11 and C++14 (the conversion function's prvalue initializing the object, CWG 2327's direction, is C++17's): an
+        ;; ambiguous choice among them is the program's error, GCC's "call of overloaded 'Dest(Source)' is ambiguous" --
+        ;; cpp0x/overload-conv-3.C, -5.C, the two constructors' user-defined conversions through different conversion
+        ;; functions, [over.ics.rank]/3.3; any other outcome of the constructors' resolution is left to the conversion as before)
+        (when (and (checking?) (= style :direct) (< (long *cxx-year*) 17) (not (cx-subst?)))
+          (try (binding [*on-refusal* (fn [e & _] (throw e))] (ctor-init id args ctx))
+               (catch arbace.lang.ExceptionInfo x
+                 (when (re-find #"^codegen: ambiguous call \(\d+ viable\)" (str (.getMessage x))) (throw x)))))
+        {:i :expr :e (let [x (and (checking?) (cx-direct-conv? id))] (binding [*cx-direct-conv* nil] (user-conv ctx (first args) (abi/unq t) x)))})
       ;; C++20's parenthesized initialization of an aggregate ([dcl.init.general]/16.6.2.2, P0960): no constructor viable
       ;; for the parenthesized arguments, the elements copy-initialized from them in order (CP280 (a); brace elision
       ;; and the narrowing check do not apply: the list's rules, which elide and check more, are not used for a
@@ -10967,6 +11027,14 @@
   {:op :init-list :items [...]}, or a vector of constructor arguments (direct-initialization); `style` :copy :direct
   :list :value :default."
   [t src ctx style]
+  ;; (cpp-sema-rest3, the checker: a reference bound to a constant a lambda names without capturing it, its lvalue-to-rvalue
+  ;; conversion not applied -- an odr-use, [basic.def.odr]/5, of an entity not odr-usable in the lambda, [basic.def.odr]/10 with
+  ;; [expr.prim.lambda.capture]/7-8: GCC's "'COUNT' is not captured", cpp0x/lambda/lambda-const8.C's `out(COUNT)` of
+  ;; `void out(const T&)`; reported at the name, the binding made as before)
+  (when-let [o (and (checking?) *on-refusal* (not *unevaluated*) (abi/ref? t) (map? src) (:cx-odr src))]
+    (when-let [at (:node o)]
+      (when (get-in at [:range :begin :offset])
+        (*on-refusal* (ex-info (str "codegen: '" (:name o) "' is not captured") {:codegen/refused :lambda-capture}) at))))
   ;; (cpp-read-indep, the checker: [expr.mptr.oper]/6, the result of .* or ->* with a pointer to member function is only a
   ;; call's operand, so no initializer nor argument: GCC's "invalid use of non-static member function", expr/bound-mem-fun.C's
   ;; `A a = B().*(&B::foo);` of a constructor template)
@@ -12480,7 +12548,12 @@
 
 (defn- member-expr [ctx n]
   (let [[objn] (kids n)
-        o (analyze ctx objn)
+        ;; (cpp-sema-rest3, the checker: a call's `v.f()` of a variable v, *cx-odr-obj*)
+        o (binding [*cx-odr-obj* (when (and (checking?) (identical? n *cx-call-callee*) (not (:isArrow n)))
+                                   (let [b (loop [x objn] (if (#{"ParenExpr" "ImplicitCastExpr"} (:kind x)) (recur (first (kids x))) x))]
+                                     (when (= "DeclRefExpr" (:kind b)) (get-in b [:referencedDecl :name]))))
+                    *cx-call-callee* nil]
+            (analyze ctx objn))
         ;; p->m of a class object: its operator-> applied until a pointer ([over.ref]; G4: unique_ptr)
         o (if (:isArrow n)
             (loop [o o k 0]
@@ -14130,8 +14203,12 @@
         ;; (cpp-indep3, the checker: a variable that is not captured is reported where it is named, at the node analyzed, and
         ;; the analysis goes on as if it were captured by reference, so the lambda's type stays what GCC deduces -- its
         ;; return type the variable's, cpp0x/lambda/lambda-err2.C's `[]() { return a(); }` still returning bool)
-        (if-let [at (when (and (nil? mode) (checking?) v (not (:c (abi/non-ref (:ty v)))) (not (:c (:ty v)))
-                               (string? (:name v)) (seq (:name v)))
+        (if-let [at (when (and (nil? mode) (checking?) v (string? (:name v)) (seq (:name v))
+                               (or (and (not (:c (abi/non-ref (:ty v)))) (not (:c (:ty v))))
+                                   ;; (cpp-sema-rest3: or a constant the object expression of a member function call, its
+                                   ;; implicit object parameter bound to it, an odr-use whatever its constness, [basic.def.odr]/5:
+                                   ;; cpp0x/lambda/lambda-61135.C's `[]{s.b();}` of `constexpr Super s`)
+                                   (and (= *cx-odr-obj* (:name v)) (not *unevaluated*))))
                       (let [n (some-> *at* deref)] (when (get-in n [:range :begin :offset]) n)))]
           (do (*on-refusal* (ex-info (str "codegen: '" (:name v) "' is not captured") {:codegen/refused :lambda-capture}) at)
               (capture-field (assoc ctx :lambda (assoc lam :default :ref)) k))
@@ -14151,9 +14228,12 @@
             (swap! (:inits lam) conj [i {:i :expr :e te}])
             (rv (field-node obj lid i)))
           (nil? mode)
-          (let [t (:ty v)]
+          (let [t (:ty v)
+                at0 (when (checking?) (some-> *at* deref))]
             (if-let [c (when (and (:c t) (abi/integral? t) (:init-node v)) (try (const-int (:scope encl) (:init-node v)) (catch arbace.lang.ExceptionInfo _ nil)))]
-              {:op :int :v c :ty (abi/unq t) :cat :pr}
+              ;; (cpp-sema-rest3, the checker: marked with the variable, init-for's odr-use by a reference bound to it)
+              (cond-> {:op :int :v c :ty (abi/unq t) :cat :pr}
+                (and (checking?) (string? (:name v)) (seq (:name v))) (assoc :cx-odr {:name (:name v) :node at0}))
               ;; (cpp-indep2, the checker: [expr.prim.lambda.capture]/7-8, a local entity odr-used in a lambda with no
               ;; capture-default and no capture of it, not const-qualified (whose lvalue-to-rvalue conversion may be no odr-use):
               ;; GCC's "'i' is not captured"; cpp0x/lambda/lambda-copy-neg.C, lambda-ice28.C)
@@ -14173,7 +14253,21 @@
                 ft (if (= :ref mode) (abi/lref (:ty src)) (abi/non-ref (:ty v)))]
             (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname (:name v))))
             (swap! caps assoc k i)
-            (swap! (:inits lam) conj [i (if (= :ref mode) {:i :bind :e src} (init-for ft src encl :copy))])
+            (swap! (:inits lam) conj [i (cond
+                                          (= :ref mode) {:i :bind :e src}
+                                          ;; (cpp-sema-rest3, the checker: an array captured by copy, its closure member's elements
+                                          ;; each direct-initialized from the array's corresponding element, [expr.prim.lambda.capture]/15:
+                                          ;; an element of class type by its constructor chosen for an lvalue of the element type, its
+                                          ;; deleted copy constructor GCC's "use of deleted function", cpp0x/lambda/lambda-errloc.C's
+                                          ;; `[ar]` of `A ar[4][3]`; the array's own initialization from an expression, which the slice
+                                          ;; refuses, left unmade, and the lambda analyzed on: lambda-err1.C's `[x]{} = 0`)
+                                          (and (checking?) (abi/arr? (abi/unq ft)) (abi/arr? (abi/unq (abi/non-ref (:ty src)))))
+                                          (let [st (loop [t (abi/unq (abi/non-ref (:ty src))) cv {}]
+                                                     (if (abi/arr? t) (recur (:of t) (merge cv (select-keys t [:c :v]))) (merge t cv)))]
+                                            (when (abi/class? (abi/unq st))
+                                              (init-for (abi/unq st) [{:op :opaque :id -1 :ty st :cat :lv}] encl :direct))
+                                            {:i :none})
+                                          :else (init-for ft src encl :copy))])
             (field-node obj lid i))))))))
 
 (declare cx-fnset-lv)
@@ -15732,7 +15826,7 @@
           (cond (empty? args) {:op :zero-val :ty t :cat :pr}
                 (= 1 (count args)) (cast-expr ctx t (first args) true)
                 :else (fail :expr "a functional cast of a scalar type with " (count args) " arguments"))))
-    (let [callee (analyze ctx cn)
+    (let [callee (binding [*cx-call-callee* (when (checking?) cn)] (analyze ctx cn))
           args (analyze-args ctx an)]
       (if (and (abi/class? (abi/unq (:ty callee))) (not= :fnset (:op callee)))
         (or (operator-call ctx "()" (into [callee] args))
@@ -16460,6 +16554,22 @@
                (*on-refusal* (ex-info (ex-message e) (assoc (ex-data e) :cx/node node)) node)
                (throw e)))))))
 
+(defn- cx-nonlit-local!
+  "cpp-sweep (the checker), cpp-sema-rest3's function: a local variable `n` (storage `storage`, type `ty`) of non-literal type in a
+  constexpr function's body before C++23 (local-var!'s rule, below; decl-init's for a placeholder's deduced type)."
+  [ctx n storage ty]
+  (when-let [f (and (checking?) *on-refusal* (<= 14 (long *cxx-year*) 20) (= :local storage) (:fn-id ctx) (not (:lambda ctx))
+                      (not (header-node? n)) (not= "static" (:storageClass n)) (not (:tls n)) (not (:constexpr n)) (not (abi/ref? ty))
+                      (let [f (fnd (:fn-id ctx))]
+                        (when (and (:constexpr f) (not (:tinst f)) (not (:implicit f)) (:node f) (not (header-node? (:node f)))
+                                   (or (nil? (:cls f)) (cx-plain-class? (:cls f))) (or (nil? (:friend-cls f)) (cx-plain-class? (:friend-cls f))))
+                          f)))]
+      (when-let [why (cx-non-literal ty)]
+        (*on-refusal* (ex-info (str "codegen: variable '" (:name n) "' of non-literal type in '" (if (:consteval f) "consteval" "constexpr")
+                                    "' function only available with '-std=c++23' (" why ")")
+                               {:codegen/refused :constexpr :cx/node n})
+                      n))))
+
 (defn- local-var! [ctx n storage]
   (let [_ (cx-mptr-targ-access! ctx (get-in n [:type :qualType]) n)
         qt (get-in n [:type :qualType])
@@ -16530,17 +16640,7 @@
         ;; of non-literal type in a constexpr function's body: GCC's error "variable 'v' of non-literal type 'T' in 'constexpr'
         ;; function only available with '-std=c++23'" at it (g++ 15.2 by hand, C++14 and C++20); a template's specialization,
         ;; a closure's member and a header's not judged: cpp2a/constexpr-dtor3.C's t4)
-        _ (when-let [f (and (checking?) *on-refusal* (<= 14 (long *cxx-year*) 20) (= :local storage) (:fn-id ctx) (not (:lambda ctx))
-                            (not (header-node? n)) (not= "static" (:storageClass n)) (not (:tls n)) (not (:constexpr n)) (not (abi/ref? ty))
-                            (let [f (fnd (:fn-id ctx))]
-                              (when (and (:constexpr f) (not (:tinst f)) (not (:implicit f)) (:node f) (not (header-node? (:node f)))
-                                         (or (nil? (:cls f)) (cx-plain-class? (:cls f))) (or (nil? (:friend-cls f)) (cx-plain-class? (:friend-cls f))))
-                                f)))]
-            (when-let [why (cx-non-literal ty)]
-              (*on-refusal* (ex-info (str "codegen: variable '" (:name n) "' of non-literal type in '" (if (:consteval f) "consteval" "constexpr")
-                                          "' function only available with '-std=c++23' (" why ")")
-                                     {:codegen/refused :constexpr :cx/node n})
-                            n)))
+        _ (cx-nonlit-local! ctx n storage ty)
         id (next-id)
         ;; (thread_local at block scope implies static, [dcl.stc]/4)
         st (if (or (= "static" (:storageClass n)) (:tls n)) :static-local storage)
@@ -16709,8 +16809,13 @@
                    te (first (filter #(= :tmpl (:e %)) (lookup-qualified *root* ["std" "initializer_list"] true)))]
                (when (and (= 1 (count ts)) te (not (abi/class? (first ts))) (not= :init-list (:k (first ts))))
                  (cond-> ((:instantiate-class @hooks) (:id te) [(first ts)]) (:c t) (assoc :c true) (:v t) (assoc :v true)))))
+        t0 t
         t (cond il il pre (deduce-auto t pre (:scope ctx) "initializer" n) :else t)
         _ (upd-var! id assoc :ty t)
+        ;; (cpp-sema-rest3, the checker: a placeholder's deduced type judged as local-var! judges a declared one, a closure's before
+        ;; C++17 none literal: cpp1z/constexpr-lambda15.C's `auto f = [i]{};` in a constexpr constructor in C++14)
+        _ (when (and (checking?) (has-auto? t0) (not (has-auto? t)))
+            (cx-nonlit-local! ctx n (:storage (var* id)) t))
         ;; (CP311 (a): the initializer a deduced class type was deduced from, analyzed once)
         ci (:ctad-init (var* id))]
     (when (and ci *at* (:range (init-kid n))) (reset! *at* (init-kid n)))
@@ -17976,7 +18081,10 @@
                                        ;; given to optional<int>(_Up&&) as const int&)
                                        t (if (and (= (count (:param-const f)) (count (:ps (:ty f)))) (nth (:param-const f) i false)
                                                   (not (abi/ref? t)))
-                                           (assoc t :c true) t)]
+                                           (assoc t :c true) t)
+                                       t (if (and (checking?) (= (count (:param-volatile f)) (count (:ps (:ty f)))) (nth (:param-volatile f) i false)
+                                                  (not (abi/ref? t)) (map? t))
+                                           (assoc t :v true) t)]
                                    (swap! *vars* assoc id {:id id :name nm :ty t :storage :param :fn fid})
                                    (when nm (enter! fs nm {:e :var :id id}))
                                    id))
@@ -19475,9 +19583,10 @@ protected:
                           :cx-error (when-let [h *on-refusal*] (h id nil))
                           ;; (CX12, the checker: a namespace-scope static_assert)
                           :sassert (if-let [h *on-refusal*]
-                                     (try (check-static-assert! (cond-> {:scope (:scope id) :statics (atom [])}
-                                                                  (:member id) (assoc :cls (:cls (:scope id)) :cx-sassert-member true))
-                                                                (:node id))
+                                     (try (binding [*cx-sassert-at* (when-not (:member id) (:_b (:node id)))]
+                                            (check-static-assert! (cond-> {:scope (:scope id) :statics (atom [])}
+                                                                    (:member id) (assoc :cls (:cls (:scope id)) :cx-sassert-member true))
+                                                                  (:node id)))
                                           (catch arbace.lang.ExceptionInfo e
                                             ;; (queue 526: and a main file's other recoverable refusal, without a rule)
                                             (cond (not (or (:codegen/refused (ex-data e))

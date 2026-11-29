@@ -700,7 +700,13 @@
   (let [u (abi/unq t)]
     (when (abi/class? u)
       (let [c (abi/cls (:id u))]
-        (when (and c (not (:complete c)) (not (:defining c)) (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)))
+        (when (and c (or (and (not (:complete c)) (not (:defining c)))
+                         ;; (cpp-sema-rest3: or defined after the namespace-scope static_assert being checked, which the analysis
+                         ;; takes once every declaration is declared: a class is incomplete before its class-specifier's closing
+                         ;; brace, [class.mem.general]/8 with [basic.types.general]/5; cpp1z/has-unique-obj-representations4.C's
+                         ;; `struct X;` then static_assert(__has_unique_object_representations(X), ""))
+                         (and sema/*cx-sassert-at* (:cx-def-b c) (> (long (:cx-def-b c)) (long sema/*cx-sassert-at*))))
+                   (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)))
           c)))))
 
 (def ^:private cx-trait-kinds
@@ -5976,7 +5982,10 @@
           (cx-pack-signature-check! (tmpl tid))
           ;; a constructor template is found through its class (class-init's candidates), not by name
           (if ctor?
-            (abi/update-cls! (:cls scope) update :ctor-tmpls (fnil conj []) tid)
+            (do (abi/update-cls! (:cls scope) update :ctor-tmpls (fnil conj []) tid)
+                ;; (cpp-sema-rest3, the checker: whether it is constexpr, for sema/cx-non-literal's [basic.types.general]/10)
+                (when (sema/checking?)
+                  (abi/update-cls! (:cls scope) update :cx-ctor-tmpl-cx (fnil conj []) (boolean (or (:constexpr n) (:_consteval n) (:constexpr pattern) (:_consteval pattern))))))
             (do (when conv? (abi/update-cls! (:cls scope) update :conv-tmpls (fnil conj []) tid))
                 (enter! scope (:name n) {:e :tmpl :tk :fn :id tid :pos (long (or (:_b n) 0))})))))
       :template))))
