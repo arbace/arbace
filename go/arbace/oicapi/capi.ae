@@ -385,8 +385,192 @@ is one outermost call of the boundary (its copies live until main returns). main
       (.Store64 (.-m c) a (bit-or (<< wosize 10) (conv uint64 tag)))
       (+ a 8))))
 
+;; (oc-tail-1129) bigarrays the C retains past the outermost call: a stub that keeps Caml_ba_data_val's pointer in a global of its own
+;; (unboxed-primitive-args' test_set_buffers: ocaml_buffer and c_buffer) and reads and writes the elements through it in later calls in
+;; which the bigarray does not cross. At the outermost call's end (reset) the C's static data is scanned for a word into a bigarray
+;; copy's elements; such a copy's elements are moved into static memory of their own, each word into them made the same offset there,
+;; and the bigarray retained for the run: the AOT runtime learns it with the call's result (wireRun's trailer, a handle each) and
+;; writes its elements there with each outermost call's message, reading them back from its reply, as OCaml's bigarray is the same
+;; memory on both sides.
+(go/type retainedBA "retainedBA is a bigarray the C retains: oi's mirror, its elements' static address, kind, element size and count.\n"
+  (struct ^oi/Value v ^uint64 d ^int kind ^int es ^int n ^{:tag (slice byte)} last))
+
+(go/var ^{:tag (slice retainedBA) :doc "retained is the run's retained bigarrays, by handle.\n"} retained)
+(go/var ^{:tag bool :doc "retainOn is whether the AOT runtime's wire drives the boundary (Handle's first call): oi's own level retains nothing.\n"} retainOn)
+(go/var ^{:tag (slice int) :doc "retainedNew is the handles retained at the last outermost call's end, not yet told to the runtime.\n"} retainedNew)
+
+(go/func TakeRetained "TakeRetained is the bigarrays retained since the last call, as their mirrors and handles (wireRun's trailer).\n"
+  [] :results [(slice oi/Value) (slice int)]
+  (let [^{:tag (slice oi/Value)} vs nil hs retainedNew]
+    (set! retainedNew nil)
+    (range [_ h hs]
+      (set! vs (append vs (.-v (aget retained h)))))
+    (return vs hs)))
+
+(go/func RetainedCount "RetainedCount is the number of retained bigarrays.\n" ^int [] (len retained))
+
+(go/func StoreRetained "StoreRetained writes the runtime's elements of the retained bigarray h into its static memory (the outermost call's message, getRetained).\n"
+  [^int h ^{:tag (slice oi/Value)} data]
+  (when (or (< h 0) (>= h (len retained)) (== the nil))
+    (return))
+  (let [r (aget retained h)]
+    (storeElems (.-m the) (.-kind r) (.-d r) (.-es r) (subslice data 0 (min (len data) (.-n r))))
+    (retainedMark h)))
+
+(go/func retainedMark "retainedMark keeps the retained bigarray h's bytes as both sides now hold them.\n" [^int h]
+  (let [r (aget retained h)
+        nb (conv uint64 (* (.-n r) (.-es r)))]
+    (set! (.-last (aget retained h)) (append (lit (slice byte)) (spread (.R (.-m the) (.-d r) nb))))))
+
+(go/func RetainedSame "RetainedSame tells whether the C left the retained bigarray h's bytes as they were last synchronized.\n" ^bool [^int h]
+  (when (or (< h 0) (>= h (len retained)) (== the nil))
+    (return true))
+  (let [r (aget retained h)
+        nb (conv uint64 (* (.-n r) (.-es r)))]
+    (return (and (!= (.-last r) nil) (bytes/Equal (.-last r) (.R (.-m the) (.-d r) nb))))))
+
+(go/func rawKind "rawKind tells whether a kind's elements cross as the C's bytes (wire.go's rawBA: the 8- and 16-bit integers, char).\n" ^bool [^int kind]
+  (rawBA kind))
+
+(go/func StoreRetainedRaw "StoreRetainedRaw writes the bytes b of a retained bigarray of a rawKind into its static memory (the outermost call's message, getRetained).\n"
+  [^int h ^{:tag (slice byte)} b]
+  (when (or (< h 0) (>= h (len retained)) (== the nil))
+    (return))
+  (let [r (aget retained h)]
+    (copy (.W (.-m the) (.-d r) (conv uint64 (* (.-n r) (.-es r)))) b)
+    (retainedMark h)))
+
+(go/func rawElem "rawElem is a rawKind's element i of the bytes b, as the runtime holds it.\n" ^int [^int kind ^{:tag (slice byte)} b ^int i]
+  (switch kind
+    (case [2] (return (conv int (conv int8 (aget b i)))))
+    (case [3 12] (return (conv int (aget b i))))
+    (case [4] (return (conv int (conv int16 (.Uint16 binary/LittleEndian (subslice b (* 2 i))))))))
+  (conv int (.Uint16 binary/LittleEndian (subslice b (* 2 i)))))
+
+(go/func StoreRetainedText "StoreRetainedText writes the elements of a retained bigarray of a rawKind as the runtime's java.util.Arrays/toString
+wrote them (\"[e0, e1, ...]\") into its static memory.\n" [^int h ^{:tag (slice byte)} t]
+  (when (or (< h 0) (>= h (len retained)) (== the nil))
+    (return))
+  (let [r (aget retained h)
+        b (.W (.-m the) (.-d r) (conv uint64 (* (.-n r) (.-es r))))
+        i 0
+        v 0
+        neg false
+        in false]
+    (range [_ c t]
+      (when (and (>= c \0) (<= c \9))
+        (set! v (+ (* v 10) (conv int (- c \0))))
+        (set! in true)
+        (continue))
+      (when (== c \-)
+        (set! neg true)
+        (continue))
+      (when (or (== c \,) (== c \]))
+        (when (and in (< i (.-n r)))
+          (when neg
+            (set! v (- v)))
+          (if (== (.-es r) 1)
+            (aset b i (conv byte v))
+            (.PutUint16 binary/LittleEndian (subslice b (* 2 i)) (conv uint16 v)))
+          (inc! i))
+        (set! v 0)
+        (set! neg false)
+        (set! in false)))
+    (retainedMark h)))
+
+(go/func RetainedDiff "RetainedDiff is a retained bigarray of a rawKind's elements the C changed since the last synchronization: their indexes
+and values (false for another kind, or with nothing to compare with).\n" [^int h] :results [(slice int) (slice int) bool]
+  (when (or (< h 0) (>= h (len retained)) (== the nil))
+    (return nil nil false))
+  (let [r (aget retained h)]
+    (when (or (not (rawKind (.-kind r))) (== (.-last r) nil))
+      (return nil nil false))
+    (let [cur (.R (.-m the) (.-d r) (conv uint64 (* (.-n r) (.-es r))))
+          ^{:tag (slice int)} ix nil
+          ^{:tag (slice int)} vs nil]
+      (for [i 0] (< i (.-n r)) (inc! i)
+        (let [a (rawElem (.-kind r) cur i)]
+          (when (!= a (rawElem (.-kind r) (.-last r) i))
+            (set! ix (append ix i))
+            (set! vs (append vs a)))))
+      (retainedMark h)
+      (return ix vs true))))
+
+(go/func LoadRetainedRaw "LoadRetainedRaw is the bytes of a retained bigarray of a rawKind, nil for another kind (the outermost call's reply, putRetained).\n"
+  ^{:tag (slice byte)} [^int h]
+  (when (or (< h 0) (>= h (len retained)) (== the nil))
+    (return nil))
+  (let [r (aget retained h)]
+    (when (not (rawKind (.-kind r)))
+      (return nil))
+    (retainedMark h)
+    (append (lit (slice byte)) (spread (.R (.-m the) (.-d r) (conv uint64 (* (.-n r) (.-es r))))))))
+
+(go/func LoadRetained "LoadRetained is the elements of the retained bigarray h as the C left them (the outermost call's reply, putRetained).\n" ^{:tag (slice oi/Value)} [^int h]
+  (when (or (< h 0) (>= h (len retained)) (== the nil))
+    (return nil))
+  (let [r (aget retained h)
+        data (make (slice oi/Value) (.-n r))]
+    (loadElems (.-m the) (.-kind r) (.-d r) (.-es r) data)
+    (retainedMark h)
+    data))
+
+(go/method retain "retain finds the call's bigarray copies the C's static data points into, and moves each into static memory of its own.\n"
+  [^{:tag (* capi)} c]
+  (when (or (not retainOn) (== (len (.-snaps c)) 0))
+    (return))
+  (let [m (.-m c)
+        lo (conv uint64 math/MaxUint64)
+        hi (conv uint64 0)]
+    (range [_ sn (.-snaps c)]
+      (when (< (.-d sn) lo) (set! lo (.-d sn)))
+      (when (> (+ (.-d sn) (conv uint64 (len (.-b sn)))) hi) (set! hi (+ (.-d sn) (conv uint64 (len (.-b sn)))))))
+    (when (>= lo hi)
+      (return))
+    ;; the words found: their addresses, and the copy (by its block's address) each points into
+    (let [^{:tag (slice uint64)} at nil
+          ^{:tag (slice uint64)} into nil
+          a crt/Data
+          end (.-DataNext m)]
+      (while (< a end)
+        (let [sl (.Slab m a)]
+          (when (or (== sl nil) (.-RO sl))
+            (set! a (+ (bit-and-not (+ a (- crt/PageSize 1)) (- crt/PageSize 1)) crt/PageSize))
+            (continue))
+          (let [b (.-B sl)
+                top (min (.End sl) end)]
+            (for [o (- a (.-Base sl))] (<= (+ (.-Base sl) (conv uint64 o) 8) top) (set! o (+ o 8))
+              (let [w (.Uint64 binary/LittleEndian (subslice b o (+ o 8)))]
+                (when (and (>= w lo) (< w hi))
+                  (range [ca sn (.-snaps c)]
+                    (when (and (>= w (.-d sn)) (< w (+ (.-d sn) (conv uint64 (len (.-b sn))))))
+                      (set! at (append at (+ (.-Base sl) (conv uint64 o))))
+                      (set! into (append into ca))
+                      (break))))))
+            (set! a (.End sl)))))
+      (when (== (len at) 0)
+        (return))
+      (let [moved (lit (map uint64 uint64))]
+        (range [i w at]
+          (let [ca (aget into i)
+                sn (aget (.-snaps c) ca)
+                n (conv uint64 (len (.-b sn)))
+                nd (aget moved ca)]
+            (when (== nd 0)
+              (set! nd (.Static m (max n 8) 16))
+              (copy (.W m nd n) (.R m (.-d sn) n))
+              (aset moved ca nd)
+              (let [v (aget (.-toGo c) ca)]
+                (when [(values kind _ _ data ok) (oi/BigarrayParts v)] ok
+                  (set! retainedNew (append retainedNew (len retained)))
+                  (set! retained (append retained (lit retainedBA :v v :d nd :kind kind :es (elemSize kind) :n (len data)))))))
+            (let [old (.Load64 m w)]
+              (.Store64 m w (+ nd (- old (.-d sn)))))))))))
+
 (go/method reset "reset ends the outermost call: the roots registered or modified in it rehomed, then the boundary's memory free again, the
 call's copies forgotten.\n" [^{:tag (* capi)} c]
+  ;; (oc-tail-1129) the copies the C's static data still points into, retained first
+  (.retain c)
   (when (> (len (.-dirty c)) 0)
     (let [d (.-dirty c)]
       (set! (.-dirty c) nil)

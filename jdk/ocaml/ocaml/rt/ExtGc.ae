@@ -58,6 +58,8 @@
   (method ^:static canaryRef ^WeakReference [] (WeakReference. (new Object/1 1) canaryQ))
   (field ^:static ^WeakReference canary (ExtGc/canaryRef))
   (method ^:static gcCycles ^long []
+    ;; (oc-tail-1129) the weak keys' references found collected, dropped from their queue (ephLive reads their own flag)
+    (when weakUsed (loop [] (when (some? (.poll weakQ)) (recur))))
     (loop []
       (let [r (.poll canaryQ)]
         (when (some? r)
@@ -352,12 +354,23 @@
             (instance? byte/1 v) (instance? double/1 v) (instance? Closure v) (instance? Pap v) (instance? Custom v)
             ;; (queue 438) an int64's or a nativeint's box: an object of its own, as OCaml's custom block (Int32's java.lang.Integer may be shared)
             (instance? I64 v) (instance? NInt v))
-      (do (set! weakUsed true) (WeakReference. v))
+      (do (set! weakUsed true) (WeakReference. v weakQ))
       v))
   (method ^:static ephSlot [v]
     (if (instance? WeakReference v)
       (let [y (.get (cast WeakReference v))] (if (nil? y) ephNone y))
       v))
+  ;; (oc-tail-1129) Weak.check and Ephemeron's check_key without the key: a get while Go's collector marks makes the referent strong for
+  ;; that cycle (as the canary's, gcCycles), so a program that checks a slot whose block it dropped (weak-ephe-final/weaklifetime: a
+  ;; weak pointer full two major cycles after its block's erasure) kept it alive through the collections it counted. A weak key's
+  ;; reference is on weakQ (jrt's cleanup enqueues it once its referent is collected, before a canary that dies in a later collection:
+  ;; the references are enqueued in the order their referents were found collected), and a check asks whether it was enqueued, which
+  ;; touches no referent; Weak.get still gets (a referent found collected but not yet enqueued reads as empty)
+  (field ^:static ^:final ^ReferenceQueue weakQ (ReferenceQueue.))
+  (method ^:static ephLive ^boolean [v]
+    (if (instance? WeakReference v)
+      (not (.isEnqueued (cast WeakReference v)))
+      (not (identical? v ephNone))))
   ;; ephe_clean: it reports whether it dropped a data. (oc-tail, oi's since ocaml-eval: weak_array_par) a weak array, or an ephemeron
   ;; without data, has nothing to drop: a collected key reads as unset through ephSlot, and each Weak.get scanned every key
   (method ^:static ephClean ^boolean [e]
@@ -500,9 +513,9 @@
   (method ^:public ^:static caml_ephe_get_data [e] (ExtGc/ephGet e 1 false))
   (method ^:public ^:static caml_ephe_get_data_copy [e] (ExtGc/ephGet e 1 true))
   (method ^:public ^:static caml_ephe_check_key [e n]
-    (Rt/b (not (identical? (ExtGc/ephSlot (aget (.-f (cast Block e)) (ExtGc/ephKeyOffset e n "Weak.check"))) ephNone))))
+    (Rt/b (ExtGc/ephLive (aget (.-f (cast Block e)) (ExtGc/ephKeyOffset e n "Weak.check")))))
   (method ^:public ^:static caml_weak_check [e n]
-    (Rt/b (not (identical? (ExtGc/ephSlot (aget (.-f (cast Block e)) (ExtGc/ephKeyOffset e n "Weak.check"))) ephNone))))
+    (Rt/b (ExtGc/ephLive (aget (.-f (cast Block e)) (ExtGc/ephKeyOffset e n "Weak.check")))))
   (method ^:public ^:static caml_ephe_check_data [e]
     (ExtGc/ephClean e)
     (Rt/b (not (identical? (aget (.-f (cast Block e)) 1) ephNone))))
@@ -601,6 +614,42 @@
           (let [p (ExtGc/mpDomProf)]
             (when (and (some? p) (== (ExtGc/mpStatus p) 0))
               (ExtGc/memprofDraw st p wosize v)))
+          (when (and (== combDepth 0) (> (.size (cast ArrayList (aget st 0))) 0))
+            (ExtGc/memprofRun))))))
+  ;; (oc-tail-1129) an unmarshalled value's objects (Marshal/fromBytes's sampled: [value wosize] each, whsize their words with their
+  ;; headers), as intern.c allocates them: whsize-1 at most Max_young_wosize, one bulk allocation in the minor heap that is not sampled
+  ;; itself (the simulated minor heap collected first when it does not fit), each block then sampled as a minor allocation; larger, each
+  ;; block one of the major heap's; each sample from the source Marshal (1), memprof.c's caml_memprof_sample_block, their callbacks run
+  ;; once the value is read (statmemprof/intern). Nothing is sampled in a callback, as memprofAlloc
+  ;; the words of an unmarshalled value (whsize, its blocks' with their headers) counted as intern.c allocates them: one minor allocation
+  ;; when whsize-1 is at most Max_young_wosize, else each block the major heap's (Gc.counters, Gc.minor_words: statmemprof/alloc_counts)
+  (method ^:public ^:static internWords ^void [^long whsize]
+    (when (> whsize 0)
+      (if (<= (unchecked-dec whsize) 256)
+        (set! Rt/minorWords (unchecked-add Rt/minorWords whsize))
+        (set! Rt/majorWords (unchecked-add Rt/majorWords whsize)))))
+  (method ^:public ^:static memprofIntern ^void [^ArrayList l ^long whsize]
+    (when (> whsize 0)
+      (let [st (ExtGc/mpState) minor (<= (unchecked-dec whsize) 256) cb (ExtGc/mpInCb st)]
+        (when minor
+          (set! minorUsed (unchecked-add minorUsed whsize))
+          (when (> minorUsed (Rt/l (aget gcControl 0)))
+            (set! minorUsed whsize)
+            (set! customMinorExtra 0)
+            (ExtGc/youngClear)
+            (set! minorDue true)))
+        (when (and minor youngTrack)
+          (loop [^int i 0]
+            (when (< i (.size l)) (.put youngSet (.get l i) Boolean/TRUE) (recur (unchecked-add-int i 2)))))
+        (when (not cb)
+          (when minorDue (ExtGc/memprofMinorGC st false))
+          (let [p (ExtGc/mpDomProf)]
+            (when (and (some? p) (== (ExtGc/mpStatus p) 0))
+              (loop [^int i 0]
+                (when (< i (.size l))
+                  (let [w (Rt/l (.get l (unchecked-inc-int i)))]
+                    (ExtGc/memprofDrawW st p (unchecked-inc w) w (.get l i) (not minor) 1))
+                  (recur (unchecked-add-int i 2))))))
           (when (and (== combDepth 0) (> (.size (cast ArrayList (aget st 0))) 0))
             (ExtGc/memprofRun))))))
   ;; (queue 603) a combined allocation at the light level (o2j's comb-tree?: a tree of blocks made while a profile samples): its blocks'

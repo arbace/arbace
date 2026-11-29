@@ -27860,3 +27860,106 @@ queued ones, but the new slots idle until they drain, and a stale worktree's fil
 file as the version's mark (the old file reads the third field to the line's end: its need would break); detecting the old
 file by its deleted script inode (a worktree's old file is not deleted); making the admission atomic by publishing the state
 before `fits()` instead of a mutex (a refused ticket's state would flicker as a holder to the others).
+
+## 2026-11-29 — C++ read: the fourth round's four branches merged (cpp-int2-1129): own passes 3,698 -> 3,830, 20 more n/a by the user, read deferred 53 -> 14, C++ completeness 0.9979 -> 0.9994
+
+Branch `cpp-int2-1129` (off mac/next `e807de821`). Four host agents' branches, each off mac/next `601148449`, none touching the
+shared records: `cpp-sema-rest-1129` (`edd3f1a30`: the own front end's non-template groups, conversion functions, using-declarations,
+pointer arithmetic, noexcept operands, flexible arrays and others: 73 counted rows, test/cpp/sema-pass-rest.txt; its rules pass
+overload/using2.C too, a deferred row, out of its list), `cpp-read-tail2-1129` (`66aae550a`: 8 of the read cell's deferred rows,
+test/cpp/sema-pass-tail2.txt), `cpp-read-tail3-1129` (`26ba775e0`, merging its forks `cpp-read-tail3a-1129` and `-3b-`: 14 rows
+from 18 large deferred files, test/cpp/sema-pass-tail3.txt), `cpp-sema-inst-1129` at `92cd2551c`, the head mac had when this
+integration started (template instances' checks: 24 rows, test/cpp/sema-pass-inst.txt; its agent still working, its later commits,
+from `39471d7a7`, go to a later integration). Their rules are in doc/cpp/CPP-SURVEY.md's "As built: cpp-sema-rest" (with "(2)"),
+"cpp-read-tail2", "cpp-read-tail3" and "cpp-sema-inst".
+- Merged rest (`6dbcbd2fc`), tail2 (`4bf520f2f`), tail3 (`e17cc482f`), inst (`10548eee3`); the survey keeps all four sections.
+  Conflicts, each rule kept: check-static-assert!'s condition evaluates under tail2's *ce-fnptr* retry with rest's class-type
+  condition (by its conversion function, to-bool) inside; a member function's flags keep tail3's static explicit object member and
+  rest's noexcept operand analyzed again; a using-declaration's name parts take rest (2)'s conversion-function-id rule, then tail3's
+  operator spelling (`operator !=` as `operator!=`; the two match disjoint names); a global's evaluation cell keeps tail3's
+  ce-keep-pos and rest's :cx-linit; rest's cx-conv-call-check! and cx-fnset-lv beside tail3's *cx-callee-node* and decltype-auto-of;
+  ctad-compound-var rethrows on inst's cx-inst-member-error? (the predicate it had inline) or tail3's :cx/scope-type; the declaration
+  refusal regex takes both new alternatives (rest's negative new-expression bound, inst's variable template's missing arguments); a
+  specialization's member refusal keeps inst's :cx-bad-names record and rest (2)'s incomplete-sizeof clause; the alias template's
+  type-id keeps inst's location at the alias with tail3's cx-alias-located inside; diag.ae's "without object" keeps inst's every-member
+  rule (it replaces the destructor-only one) and rest's explicit object one. tail3's fnaddr-sure-none?, written twice by its forks
+  with the same text, kept once. tail3's cx-instance-nsdmi-error? and cx-nsdmi-check! both kept: they report a specialization's
+  default member initializer's error on the same line, but no file's diagnostics hold a duplicate (cpp1z/direct-enum-init1.C,
+  cpp2a/concepts-lambda2.C checked). Parentheses checked over sema.ae, template.ae, diag.ae, parse.ae and types.ae; no top-level
+  name defined twice. No branch touched arbace/repr/c/: no C check.
+- The n/a rows (the user, 2026-11-29, "All 13 n/a" and "All 7 n/a"): 20 files into `:gcc-nonconforming-expectation`
+  (test/cpp/divergences-dg.edn, `:why-each` from the surveys' n/a lists, `:decided` extended): cpp-read-tail2's eleven,
+  parse/error32.C, error33.C, pr113788.C, pr81247-a.C, defarg18.C, defarg19.C, crash73.C, template/pr90138.C, cpp1y/pr65340.C,
+  constexpr-89285.C, cpp0x/constexpr-ref12.C; cpp-sema-rest's two (its section's candidates, counted with tail2's by the user),
+  inherit/error2.C and virtual3.C (GCC's recovery after `struct B : virtual A;`); cpp-read-tail3's seven, inherit/pr97268.C (CWG 2504),
+  cpp0x/auto9.C, cpp26/unevalstr2.C, cpp0x/constexpr-nullptr-2.C (CWG 2823), cpp2a/lambda-uneval2.C, cpp23/explicit-obj-lambda11.C and
+  -12.C. None was in another class's list. (rest's other candidate, warn/Wshadow-5.C, is not among them: not decided.)
+- One combined regression r1 at `10548eee3`: every row of the own record (4,564 files: the 3,698 recorded passes, the four lists'
+  119 rows, the 53 deferred rows, the failing :na and dialect-out rows), 6 threads outside the heavy lock (the user), 1 h 28 min,
+  6.9 GB peak, host load about 50: 131 gained (118 of the 119 list rows; overload/using2.C; and twelve no list named, rules of the
+  branches reaching them: cpp0x/decltype78.C, inh-ctor37.C, lambda/lambda-62155.C, lambda/lambda-ice22.C, nontype6.C, pr58871.C,
+  cpp23/explicit-obj-by-value4.C, explicit-obj-diagnostics4.C, ext/flexary3.C, inherit/base3.C, other/pr28304.C,
+  parse/constructor1.C); 11 recorded passes lost, each the read's 300 s cap under the load (abi/mangle41.C, cpp0x/constexpr-52892-1.C,
+  decltype64.C, initlist92.C, udlit-concat-neg.C, cpp1z/constexpr-asm-3.C, cpp23/elision3.C, diagnostic/missing-header-pr110164.C,
+  lookup/missing-std-include-3.C, template/pr69961a.C, cpp2a/concepts-pr67774.C), and tail2's list row coroutines/pr104051-0.C a timeout
+  too. The dg negative control (dr2082-vs-dr1423) failed as it must. t1, the ten and pr104051-0.C (with class-deduction14.C and
+  tm/inherit2.C, recorded fails that had timed out) at 3 threads: all ten pass, pr104051-0.C gained, 0 lost. concepts-pr67774.C alone
+  timed out twice (t2, t3, read 340 s at load 16-24): head against base `e807de821` side by side under the dg runner's limits
+  (GOMEMLIMIT 1500MiB, GOMAXPROCS 4) took 341 s and 318 s, both past the cap, the same diagnostics (2,500 MiB: 240 s and 228 s): the
+  load's, the merged rules about 5-7% slower on it; t4 alone at a lower load passed. No row was lost to a rule: no interaction to fix.
+- Recorded from r1, t1 and t4 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`, ARBACE_HOST_EXE the
+  main checkout's stage 0): own passes 3,698 -> 3,830. No row leaves a deferred class's list (the one gained row a class names,
+  cpp0x/alignas18.C, is :ifndr-uninstantiated-template's, an n/a class, whose passes stay as cpp-int-1129's did). `bin/reap --record`:
+  C++ read 6,228 / 0 / 53 (n/a 250) -> 6,249 / 0 / 14 (n/a 268; inherit/error2.C and virtual3.C are clang passes, counted as before);
+  `bin/crops-score --record`: C++ completeness 0.9979 -> 0.9994, independence 0.9918 -> 0.9942 (read stage 0.959 -> 0.971);
+  `--judge --strict`, `bin/records-check`, `bin/markers-check`: 0 problems. No cpp-runtime build (more C++ integrations follow before
+  any gate).
+- Left: the read cell's 14 deferred rows and the counted clang-pass rows the branches' "Left" name. Disk: 19 GB free at the start;
+  `bin/gate --prune` and the eight merged idle worktrees it listed (their .tmp copied to .tmp/keep/wt-*-1129) brought it to 19-27 GB
+  with the main session's removal of oc-compiled's private cache. Alternatives considered: recording each branch alone (four
+  records and no proof of the combination); recording pr67774 as the timeout (a recorded pass lost to the host's load, not to a rule,
+  the base past the cap too).
+
+## 2026-11-29 — OCaml's light AOT level: the 15 deferred rows (oc-tail-1129): AOT 593 / 0 / 15 -> 603 / 0 / 5
+
+The coordinator's brief: find each deferred row's cause in OCaml's AOT cell and fix it at the light level (o2j's code generation or a
+cap by the 1.5x rule, the C API stubs, GC behaviour, the missing Unix primitive), or list it as an n/a candidate with evidence. Branch
+`oc-tail-1129` from mac/next `be568fea1`; on stage 0 (no gate executable, no bin/gate). The compiled level, its records and the
+oc-compiled worktree untouched; o2j unchanged. Details in doc/ocaml/OCAML-SURVEY.md, "As built: oc-tail-1129".
+
+- test_unix_cmdline (`:unix-unported`): Unix.execv at the light level. The light runner's host (test/ocaml/o2j/host.ae) gets `Exec`, the
+  compiled main's execFile Close as goi's Go forms; HostSys/lightExec passes ExtProc/exec's request; the runner's process becomes the
+  program (OC208 (b) had left exec to the compiled level; the host the light level gained at oc-design makes it possible here too).
+- weaklifetime (`:gc-and-memory`): Weak.check got the key, and a get during Go's mark makes the referent strong for that cycle, so the
+  program's own checks kept dropped blocks alive. Weak keys' references now go on a queue (ExtGc/weakQ), and Weak.check and
+  Ephemeron.check_key ask isEnqueued (ExtGc/ephLive); gcCycles drains the queue.
+- intern (`:gc-and-memory`): Marshal's objects drew no Memprof sample. Marshal/fromBytes notes its objects, and ExtGc/memprofIntern samples
+  them as intern.c does (source Marshal; minor bulk or major blocks). The regression check then found statmemprof/alloc_counts' marshalling
+  row at 60 words counted against 120 sampled, so the value's words are now counted as intern.c allocates them (ExtGc/internWords).
+- unboxed-primitive-args (`:c-api`): the stubs keep Caml_ba_data_val's pointers in globals across calls, and the server's copies died with
+  the call. oicapi's `retain` (AOT wire only) scans the C's static data at an outermost call's end, moves a copy the C points into to
+  static memory and retains it. The runtime sends the retained elements with each outermost call and reads them back from its reply
+  (unchanged ones skipped; byte kinds as Arrays/toString text and index/value diffs). Alone the row ended with no mismatch in 6,115.6 s of
+  CPU; its --record run passed 7,600 s and was stopped. The coordinator declined a cap of hours, so the row stays deferred
+  (aot-slow.edn), a follow-up on the light level's call path. Bigarrays of bytes and 16-bit integers also cross as bytes ('z').
+- Speed rows (`:light-speed`), each alone under a temporary 9,000 s limit: lazy7, churn, fib_threads, arrays_in_minor, lists_in_minor and
+  minor_heap_edge pass; so does globroots_sequential, measured without a limit. Caps are 1.5 times the larger of the alone run and the
+  --record run (test/ocaml/aot-cpu-caps.tsv): lazy7 1,390, churn 1,980, fib_threads 7,940, arrays_in_minor 1,650, lists_in_minor 1,040,
+  minor_heap_edge 6,480, intern 2,030, weaklifetime 180, globroots 5,470. intext_par is a passing row
+  that the regression found past the level's 140 on this host (A/B: 227.3 s with this runtime, 217.5 s with mac/next's); its cap is 350.
+- Left (5): ast-invariants/test (timeout at 9,000 s); the suite's opam/uutf/test_uutf (33 of 36 codec passes in 9,037 s); subarraystub
+  (past 7,000 s of CPU alone); unboxed-primitive-args (above); cloexec, an n/a candidate for the user (its descriptors must be the OS's, open across exec; the light
+  runtime's are Java's, which has neither descriptor numbers nor close-on-exec; the compiled level classes it too).
+- Regression check, each record's passing rows that the changed runtime and server can reach: 112 of the main corpus (110 pass;
+  intext_par timed out, hence its cap; alloc_counts differed, hence the words), then the 10 Marshal rows again after the fix (all pass),
+  and the suite's 23 (all pass). The negative controls differ, as they must.
+- Records: one bin/oi check --aot --record --only-list run (O2J_JOBS 4, under the heavy lock) recorded the ten rows as passing (and
+  unboxed-primitive-args as `slow`). Their aot-known.edn entries and aot-slow.edn lines are gone; the classes' notes are appended.
+  bin/reap --record: OCaml AOT 593 / 0 / 15 -> 603 / 0 / 5 (68 n/a). bin/crops-score --record: OCaml's completeness 0.9938 -> 0.9979
+  (--judge --strict: 0 problems). records-check: 0 problems; markers: ok.
+- On the way: the heavy lock's backfill compared an earlier ticket's raw need while fits() used the 125% cap, so no ticket passed a head
+  that could not fit. The coordinator fixed it (f9374cfdf).
+Alternatives considered: deferring unboxed-primitive-args' and minor_heap_edge's decisions to a later collection (fewer System/gc calls,
+but callbacks out of OCaml's order); a version counter on bigarray writes (views share the data, so writes through a sub view are missed);
+recording only the rows under 2,500 s (the brief's rule names no ceiling: fib_threads' 7,940 and minor_heap_edge's 6,480 are reported
+for the user; unboxed-primitive-args' cap of about 9,200 s was declined by the coordinator).
