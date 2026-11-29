@@ -27804,3 +27804,16 @@ every backfill: nothing ran beside the holder until it ended. Fixed: the backfil
 before the case (a live heavy job's group under the host's lock failed it). The waiting tickets keep the old file's loop
 (bash holds the replaced file open), so they wait as before until requeued; the live file is replaced by a new inode.
 Alternative considered: dropping the cap from `fits()` (a job beside another would then be admitted past its real cap).
+
+## 2026-11-29 — C++ read: four tests expecting GCC's non-conforming behaviour n/a (the user's decision); the user's rules for the day
+
+The user (2026-11-29, morning, answering the decidables): cpp-read-tail's four n/a candidates are n/a ("All 4 n/a"): a new class
+`:gcc-nonconforming-expectation` in test/cpp/divergences-dg.edn (`:kind :na`, `:why-each` per file, from cpp-read-tail's review
+against the standard's text): cpp0x/implicit15.C (GCC's PR 88122 against [class.inhctor.init]/1), warn/conv5.C (C++03's string
+literal to char* conversion, removed in C++11, kept by GCC as a permerror), cpp0x/constexpr-ice20.C (GCC's evaluation after its own
+permerror), template/incomplete2.C (GCC's recovery after an incomplete-type error). `bin/reap --record`: C++ read 6,228 / 0 / 57
+(n/a 246) -> 6,228 / 0 / 53 (n/a 250); `bin/crops-score --record`: C++ completeness 0.9977 -> 0.9979, independence 0.9916 ->
+0.9918; `--judge --strict` and `bin/records-check`: 0 problems. Alternatives offered: keep them deferred (an agent imitating GCC
+to pass them), or a decision per file. The same answers: Java's t08077 and t08078 stay in :security if the bundle cannot be added;
+up to six concurrent host agents until the goal; no gate until every crop's completeness is 100%; the allowance may be spent
+within 36 hours (the Mac on the other subscription, Rust's queue 600, slice 11).
