@@ -5533,7 +5533,13 @@
                            (not (some-> (:scope e) sc/kind-of (= :enum))))
                   (soft-diag! p (long (:i (peek (:parts qn)))) (str "'" (name-str p qn) "' referred to as enum")))]
           (when (and nm (nil? e)) (sc/declare! (or (sc/enclosing (scope p) #{:ns :block}) (scope p)) {:k :type :name nm :tag true :elab-enum true :scope (sc/new-scope :enum (scope p) nil)}))
-          {:type {:t :elab :kw "enum" :s (if qn (name-str p qn) "") :ent e} :node nil})
+          {:type {:t :elab :kw "enum" :s (if qn (name-str p qn) "") :ent e}
+           ;; (cpp-read-tail4: `enum S<char>::E;` alone, a qualifier naming a class template's specialization: its node, for the
+           ;; checker's member enumerations (template.ae's cx-member-enum!), [temp.mem.enum])
+           :node (when (and qn (= ctx :top) (is? p ";") (> (count (:parts qn)) 1) (every? :s (pop (:parts qn))) (some :args (pop (:parts qn)))
+                            (not (skim? p)) (main-tok? p kb))
+                   (node p "EnumDecl" kb (last-ix p) {:name nm :loc (loc p (long (:i (peek (:parts qn)))))
+                                                      :_tqual (name-str p (assoc qn :parts (pop (:parts qn))))}))})
         (let [_ (when (and qn (> (count (:parts qn)) 1) (nil? (:ent qn))
                            ;; (cpp-rind: the class being defined named with its template arguments, `enum D2<T>::A`, is that class
                            ;; too: cpp0x/forw_enum13.C)
@@ -5613,6 +5619,10 @@
                                          ;; class or namespace whose member it defines, [dcl.enum]/1)
                                          (and qn (> (count (:parts qn)) 1) (every? :s (pop (:parts qn))) (not-any? :args (pop (:parts qn))))
                                          (assoc :_equal (mapv :s (pop (:parts qn))))
+                                         ;; (cpp-read-tail4: a qualifier naming a class template's specialization, `enum S<T>::E : int
+                                         ;; { b };` under a template header or `enum S<char>::E;`: its text, [temp.mem.enum])
+                                         (and qn (> (count (:parts qn)) 1) (every? :s (pop (:parts qn))) (some :args (pop (:parts qn))))
+                                         (assoc :_tqual (name-str p (assoc qn :parts (pop (:parts qn)))))
                                          scoped (assoc :scopedEnumTag scoped)
                                          ;; (cpp-decl2: a definition, its enumerator list written, empty or not: diag's enum-redecls)
                                          body? (assoc :_body true)
@@ -7728,6 +7738,11 @@
     (cond
       ;; CP352: an enum under a template header (ill-formed: `template <typename T> enum A<T>::E : T { e };`) has no form that keeps
       ;; the header (clang's EnumDecl does not): the converter's text form of the whole declaration, which reads again as itself
+      ;; (cpp-read-tail4: [temp.mem.enum], "An enumeration member of a class template may be defined outside the class template
+      ;; definition" -- the standard's own example `template<class T> enum A<T>::E : T { e1, e2 };` -- the definition by a
+      ;; qualifier naming the class template's specialization of the header's parameters kept, its parameters' names beside;
+      ;; template.ae attaches it to the specializations)
+      (and (= k "EnumDecl") (:_tqual n) (not explicit) (= depth 1)) (assoc n :_tnames (vec names))
       (= k "EnumDecl") (node p "NativeDecline" ob e {})
       (and explicit (= k "CXXRecordDecl"))
       (node p "ClassTemplateSpecializationDecl" ob e

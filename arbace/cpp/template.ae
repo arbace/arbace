@@ -3680,7 +3680,7 @@
             :else
             (binding [*inst-stack* (conj *inst-stack* tid)] (prof-call (str "inst " (:name t) " " (pr-str args)) (fn [] (chain-members! #(select-instance! t args nil))))))))))))
 
-(declare attach-member-template!)
+(declare attach-member-template! attach-one!)
 (defn- select-instance!
   "The class of the template `t` for `args`, its definition chosen ([temp.spec.partial.match]) and declared; `cid0` the class
   id to make it under (CP372 (a): an incomplete instance completed in place), else a new one."
@@ -4249,6 +4249,13 @@
                    (sema/declare-node! (:scope c) (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
                  (doseq [[id f] @sema/*fns* :when (and (>= (long id) first-fn) (= ncid (:cls f)) (:body f) (not (:implicit f)))]
                    (upd-fn! id assoc :lazy true :inline true)))))
+      ;; (cpp-read-tail4: a member enumeration defined outside its class template, [temp.mem.enum]: the specialization's own
+      ;; enumeration, declared in its class, given the definition's enumerators -- unless the specialization's was explicitly
+      ;; specialized (cx-member-enum!'s :cx-espec-enums), whose enumerators' names it then lacks, :cx-undeclared-names)
+      :enum (if (contains? (:cx-espec-enums (abi/cls-peek icid)) (:name n))
+              (abi/update-cls! icid update :cx-undeclared-names (fnil into #{})
+                               (keep #(when (= "EnumConstantDecl" (:kind %)) (:name %)) (kids n)))
+              (binding [sema/*cutoff* Long/MAX_VALUE] (sema/declare-node! (:scope c) n)))
       :fn (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor :method)
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
@@ -5994,6 +6001,30 @@
                (when (and (sema/sure-failure? e) (not (:cx/reported (ex-data e))))
                  (h e (or (:cx/node (ex-data e)) init)))))))))
 
+(defn- cx-member-enum!
+  "cpp-read-tail4 (the checker), [temp.mem.enum]: `template <typename T> enum S<T>::E : int { b };` (the parser's :_tnames), an
+  out-of-line definition of a member enumeration of the class template S, kept among S's out-of-line members and given to each
+  specialization made from its primary (attach-one!'s :enum); `enum S<char>::E;` (no header, no body: ill-formed by
+  [dcl.type.elab]/1 of C++14 unless an explicit specialization, which GCC takes it for, a pedantic diagnostic -w hides) marks
+  S<char>'s E as specialized without enumerators, so the template's definition is not given to it (other/error35.C). :template when
+  taken, else nil (sema declares it as before)."
+  [scope n]
+  (when (and (sema/checking?) (:_tqual n) (not (sema/header-node? n)))
+    (let [[_ cn] (re-find #"^\s*(?:::)?\s*([A-Za-z_]\w*)\s*<" (str (:_tqual n)))
+          tid (when cn (find-template scope cn :class))]
+      (cond
+        (and tid (:_tnames n) (:_body n))
+        (let [o {:k :enum :node (dissoc n :_tqual :_tnames) :pnames (vec (:_tnames n))}]
+          (upd-tmpl! tid update :ool (fnil conj []) o)
+          (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls-peek cid)) (try (attach-one! tid cid o) (catch arbace.lang.ExceptionInfo _ nil))))
+          :template)
+        (and tid (nil? (:_tnames n)) (not (:_body n)) (:name n))
+        (let [ty (try (abi/unq (sema/resolve-type scope (str (:_tqual n)))) (catch arbace.lang.ExceptionInfo _ nil))]
+          (when (and (map? ty) (abi/class? ty) (not (dependent? ty)) (= tid (:tmpl (abi/cls-peek (:id ty)))))
+            (abi/update-cls! (:id ty) update :cx-espec-enums (fnil conj #{}) (:name n))
+            :template))
+        :else nil))))
+
 (def ^:dynamic *cx-espec-member* false)
 (defn- cx-espec-member-class
   "cpp-read-tail4 (the checker): the class a ClassTemplateDecl `n` defined outside its class names by a qualifier of
@@ -6645,6 +6676,7 @@
         ;; an explicit specialization of a member of a class template's specialization (template <> int Box<int>::get())
         (re-find #"^\s*template\s*<\s*>" text) (explicit-member-spec! scope n)
         :else nil))
+    "EnumDecl" (cx-member-enum! scope n)
     nil))
 
 ;; ---------------------------------------------------------------------------------------------

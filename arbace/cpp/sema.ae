@@ -3967,7 +3967,7 @@
           ;; declared)
           (if (cx-pack-dropped-member? id k)
             ;; (cpp-read-tail4: its name recorded, name-expr's undeclared rule)
-            (when (string? (:name k)) (abi/update-cls! id update :cx-pack-dropped (fnil conj #{}) (:name k)))
+            (when (string? (:name k)) (abi/update-cls! id update :cx-undeclared-names (fnil conj #{}) (:name k)))
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
            (binding [*cx-lazy-name* (and (not= "FieldDecl" (:kind k)) (not (System/getenv "CPP_NO_LAZY")))]
@@ -6649,6 +6649,8 @@
                                 (not (some #(and (map? %) (= :decl (:s %)) (:var %) (some-> (var* (:var %)) :ty abi/unq :vla))
                                            (tree-seq #(or (map? %) (vector? %)) #(if (map? %) (vals (select-keys % [:items :then :else :body :s])) (seq %)) (:tbody f)))))
                            (ub! e "'" (:name f) "' flows off the end of a function that returns a value")
+                           ;; (cpp-read-tail4: its body's error found as the call analyzed it, analyze-fn!'s :cx-body-error)
+                           (and (checking?) (:cx-body-error (fnd (:id f)))) (ub! e "'" (:name f) "' called in a constant expression")
                            :else (not-constant "no return")))))))
        ;; (CP374 (a): pointers into string literals and arrays, as clang's ExprConstant's LValue with its designator: a
        ;; string literal's or a local array's first element by decay, moved by + and -, read by a subscript or *, compared;
@@ -11502,7 +11504,7 @@
     ;; after `static T &t;` of a pack T))
     (when (and (checking?) (empty? es) (not g) (empty? q) (not (header-node? n))
                (loop [s (:scope ctx)] (cond (nil? s) false
-                                            (and (= :class (:kind s)) (contains? (:cx-pack-dropped (abi/cls-peek (:cls s))) nm)) true
+                                            (and (= :class (:kind s)) (contains? (:cx-undeclared-names (abi/cls-peek (:cls s))) nm)) true
                                             :else (recur (:parent s)))))
       (throw (ex-info (str "codegen: use of undeclared identifier '" nm "'") {:codegen/refused :undecl :cx/node n})))
     ;; nothing visible: a call's argument-dependent lookup may still find a function (template)
@@ -16820,6 +16822,12 @@
                                                    (when (and (= :constexpr (:codegen/refused (ex-data e))) (:fn-id ctx) (:constexpr (fnd (:fn-id ctx)))
                                                               (not (:consteval (fnd (:fn-id ctx)))) (re-find #"constexpr variable '" (str (ex-message e))))
                                                      (upd-fn! (:fn-id ctx) assoc :cx-body-error true))
+                                                   ;; (cpp-read-tail4: and an undeclared name in a constexpr function's body, the main file's: no
+                                                   ;; call of it is a constant expression then ([expr.const]/5.2, the definition ill-formed), GCC's
+                                                   ;; error at the constant evaluation too, other/error35.C's static_assert of S<char>().g())
+                                                   (when (and (= :undecl (:codegen/refused (ex-data e))) (:fn-id ctx) (:constexpr (fnd (:fn-id ctx)))
+                                                              (not (:consteval (fnd (:fn-id ctx)))) (some-> (fnd (:fn-id ctx)) :node header-node? not))
+                                                     (upd-fn! (:fn-id ctx) assoc :cx-body-error true))
                                                    ;; (cpp-sema-const: the function's body now has a statement left out, its
                                                    ;; evaluation no longer the program's: :cx-stmt-refused, the flowing-off check's)
                                                    (when (:fn-id ctx) (upd-fn! (:fn-id ctx) assoc :cx-stmt-refused true))
@@ -17546,7 +17554,13 @@
   ;; (cpp-sema-const, the checker: an error reported while the body is analyzed marks it :cx-stmt-refused, the flowing-off
   ;; check's: GCC evaluates no erroneous constexpr body, cpp1y/pr63996.C's VLA in foo then `constexpr int j = foo (1);`)
   (binding [*on-refusal* (if-let [h (when (checking?) *on-refusal*)]
-                           (fn [e n] (upd-fn! fid assoc :cx-stmt-refused true) (h e n))
+                           (fn [e n] (upd-fn! fid assoc :cx-stmt-refused true)
+                             ;; (cpp-read-tail4: an undeclared name in a main file's constexpr function's body: no call of it a
+                             ;; constant expression, ce-eval's :cx-body-error, [expr.const]/5.2; other/error35.C)
+                             (when (and (= :undecl (:codegen/refused (ex-data e))) (:constexpr (fnd fid)) (not (:consteval (fnd fid)))
+                                        (some-> (fnd fid) :node header-node? not))
+                               (upd-fn! fid assoc :cx-body-error true))
+                             (h e n))
                            *on-refusal*)]
   ;; (cpp-extfloat: a body analyzed while a requirement is (an instantiation it asks) is no requirement's expression)
   (if *cx-requirement* (binding [*cx-requirement* false] (analyze-fn!* fid)) (analyze-fn!* fid))))
