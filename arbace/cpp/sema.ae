@@ -75,6 +75,12 @@
 ;; (the checker: an atom set once an infinite instantiation was reported, GCC's fatal error: the unit's analysis stops after the
 ;; entry under way, depth-fatal!)
 (def ^:dynamic *fatal* nil)
+;; (cpp-sema-inst (4), the checker: an atom (arbace.repr.cpp.diag binds it) given the main-file node whose use began the outermost
+;; instantiation that ended in an instantiation depth error, GCC's fatal error: [temp.inst]/17, "the result of an infinite
+;; recursion in instantiation is undefined", and GCC stops there, so the syntax errors after that point are never reported
+;; (arbace.repr.cpp.diag; template/crash124.C's missing `;` after the class whose member began it))
+(def ^:dynamic *cx-depth-trigger* nil)
+(def ^:dynamic *cx-inst-trigger* nil) ; the node the outermost class instantiation under way began at (arbace.cpp.template)
 
 (defn depth-fatal!
   "cpp-small (G1), the checker: an instantiation recursion found unbounded (the same substitution re-entered, or constraint
@@ -87,7 +93,8 @@
       (h (ex-info (str "codegen: recursive template instantiation exceeded maximum depth of " *max-tmpl-depth* " (" what ")")
                   {:codegen/refused :depth})
          (or n (some-> *at* deref)))
-      (when *fatal* (reset! *fatal* true))))
+      (when *fatal* (reset! *fatal* true))
+      (when (and *cx-depth-trigger* *cx-inst-trigger*) (compare-and-set! *cx-depth-trigger* nil *cx-inst-trigger*))))
   (throw (ex-info (str "codegen: recursive template instantiation exceeded maximum depth (" what ")") {:codegen/refused :depth :cx/reported true})))
 ;; CP329 (a): the dg read's time cap for one file (arbace.repr.cpp.diag binds it: System/nanoTime's deadline, 0 none); past it
 ;; every analysis step throws {:cpp/timeout true}, which the refusals' handlers may catch, so the analysis unwinds with nothing
@@ -4117,6 +4124,9 @@
           ;; (queue 573: a class template's specialization's member that names a pack unexpanded, cx-pack-dropped-member?: not
           ;; declared)
           (when-not (cx-pack-dropped-member? id k)
+          ;; (cpp-sema-inst (4): a main-file class's member, no specialization's, the place the instantiations it begins start
+          ;; from, *cx-depth-trigger*'s)
+          (binding [*cx-inst-trigger* (or *cx-inst-trigger* (when (and (checking?) (:range k) (not (header-node? k)) (not (:targs (abi/cls id)))) k))]
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
             (cx-member-type-access! cs id k)
@@ -4365,7 +4375,7 @@
                              (catch arbace.lang.ExceptionInfo x
                                (when (re-find #"^codegen: template constraint failure for" (str (ex-message x)))
                                  (*on-refusal* x (let [l (:loc n) l (if (:expansionLoc l) (:expansionLoc l) l)] (if (:offset l) {:range {:begin l}} n))))))))))
-                (binding [*member-access* @access] (declare-node! cs k)))))))))
+                (binding [*member-access* @access] (declare-node! cs k))))))))))
         (finally (abi/update-cls! id dissoc :defining))))
       ;; (round 54, the checker: at most one variant member of a union with a default member initializer,
       ;; [class.mem.general]/11: GCC's "initializations for multiple members of 'A'", at the union)
@@ -17038,7 +17048,29 @@
           (fail :expr "invalid use of non-static member function '" (:name (fnd (first (:fns x)))) "'")
           (and (= :fnset (:op x)) (> (count (:fns x)) 1) (empty? (:tmpls x)) (not (:obj x)) (#{"DeclRefExpr"} (:kind n))
                (every? #(let [f (fnd %)] (and f (not (:cls f)))) (:fns x)))
-          (fail :overload-addr "statement cannot resolve address of overloaded function '" (:name (fnd (first (:fns x)))) "'"))))
+          (fail :overload-addr "statement cannot resolve address of overloaded function '" (:name (fnd (first (:fns x)))) "'")
+          ;; (cpp-sema-inst (4), the checker: [over.over]/1 with [temp.arg.explicit]/4, a template-id naming function templates
+          ;; alone, no target type: it is a function only when its arguments identify one specialization; none -- `foo<0>` of
+          ;; `template<typename..., int> void foo()`, cpp0x/variadic150.C -- is GCC's "statement cannot resolve address of
+          ;; overloaded function"; an operator template's specialization with no parameter of class or enumeration type is no
+          ;; operator function, [over.oper.general]/7, reported at the template's declaration (template/explicit-args3.C's
+          ;; `operator+<int>;` of `template <class T> void operator+(T, T)`))
+          (and (= :fnset (:op x)) (empty? (:fns x)) (seq (:tmpls x)) (:targs-text x) (not (:obj x)) (#{"DeclRefExpr"} (:kind n))
+               (not (header-node? n)) (:fnaddr-explicit-specs @hooks))
+          (let [ss (distinct (try ((:fnaddr-explicit-specs @hooks) x) (catch arbace.lang.ExceptionInfo _ ::unknown)))
+                op-bad? (fn [fid] (let [f (fnd fid)]
+                                    (and f (not (:cls f)) (str/starts-with? (str (:name f)) "operator") (not (re-find #"operator\s*(new|delete|\"\")" (str (:name f))))
+                                         (seq (:ps (:ty f)))
+                                         (not-any? #(let [t (abi/unq (abi/non-ref %))] (or (abi/class? t) (abi/enum? t) (dt-dependent? t))) (:ps (:ty f))))))
+                bad (when (sequential? ss) (filter op-bad? ss))]
+            (when (sequential? ss)
+              (doseq [fid bad]
+                (when-let [pn (:node (fnd fid))]
+                  (when (and *on-refusal* (not (header-node? pn)))
+                    (*on-refusal* (ex-info (str "codegen: '" (:name (fnd fid)) "' must have an argument of class or enumerated type")
+                                           {:codegen/refused :overload-addr :cx/node pn}) pn))))
+              (when (empty? (remove (set bad) ss))
+                (fail :overload-addr "statement cannot resolve address of overloaded function '" (:name x) "' (its template arguments identify no specialization)")))))))
 
 (defn- stmt*
   "The typed statement of a tree node (stmt's)."
@@ -18817,7 +18849,9 @@
                                t))))
       (upd-var! id assoc :cx-bad true)
       (depth-fatal! (str "the initializer of " (:name v)) (or (:cx-decl v) (:node v))))
-    (try (binding [*cx-sinit-stack* (if k (conj *cx-sinit-stack* k) *cx-sinit-stack*)] (global-init id))
+    (try (binding [*cx-sinit-stack* (if k (conj *cx-sinit-stack* k) *cx-sinit-stack*)
+                   ;; (cpp-sema-inst (4): the point the member's class was first instantiated from, *cx-depth-trigger*'s)
+                   *cx-inst-trigger* (or *cx-inst-trigger* (some-> (:cx-cls v) abi/cls :cx-poi))] (global-init id))
          (catch arbace.lang.ExceptionInfo e
            ;; (an erroneous initializer leaves the member not usable in constant expressions, as GCC's error_mark_node)
            ;; (cpp-sema-inst: a fatal error's refusal unwinds the whole entry, not the next member's initializer analyzed again)

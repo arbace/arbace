@@ -980,6 +980,7 @@
   "The code generator's Sema's errors over the unit `u` (parsed with the headers in full) of the text `src`."
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)
+        trig (atom nil)
         _ (load-sema!)
         sema (resolve 'arbace.cpp.sema/analyze-program)
         at-var (resolve 'arbace.cpp.sema/*at*)
@@ -1130,7 +1131,8 @@
                       ;; (cpp-sema-const: -Wno-pedantic, which turns the pedantic errors off)
                       wnp (boolean (some #{"-Wno-pedantic"} (concat (:args u) *driver-args*)))
                       ;; (queue 518: GCC's -fnew-ttp-matching and -fno-new-ttp-matching, the last given)
-                      ntm (last (keep {"-fnew-ttp-matching" true "-fno-new-ttp-matching" false} (:args u)))}
+                      ntm (last (keep {"-fnew-ttp-matching" true "-fno-new-ttp-matching" false} (:args u)))
+                      (resolve 'arbace.cpp.sema/*cx-depth-trigger*) trig}
         (sema (:nodes u) (:root u) src))
       (catch arbace.lang.ExceptionInfo e
         (timed-out!)
@@ -1144,6 +1146,10 @@
         (when (System/getenv "CX12_TRACE") (.printStackTrace e))
         (throw (ex-info (str "Sema crashed: " e) {:cpp/crash true}))))
     (timed-out!)
+    ;; (cpp-sema-inst (4): the main-file node whose use began an instantiation that ended in the depth error, a marker diagnose
+    ;; reads and removes: GCC's fatal error there, no later syntax error, arbace.cpp.sema/*cx-depth-trigger*)
+    (when-let [o (some-> trig deref (get-in [:range :begin]) (#(when (= main (:file %)) (:offset %))))]
+      (let [[l c] (line-col starts (long o))] (.add out {:line l :col c :kind :marker :rule :depth-trigger :msg ""})))
     (vec out)))
 
 ;; GNU's attributes clang does not know (CP294 (a)): the native parser keeps them as data on the declaration they appertain
@@ -5571,6 +5577,44 @@
 
 (swap! checks conj partial-spec-redefinitions)
 
+;; cpp-sema-inst (4): [dcl.meaning.general]/1 with [temp.names]/? : a declarator-id qualified by a namespace and written as a
+;; template-id names a variable template's specialization of that namespace; one naming its class template (no variable template
+;; of the name) declares nothing it may, GCC's "invalid declarator", at the declaration (template/crash44.C's `struct B N::A<0> {};`).
+(defn qualified-class-template-declarators
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        ctmpls (java.util.HashMap.)
+        vtmpls (java.util.HashSet.)
+        collect (fn collect [nodes path]
+                  (doseq [n nodes :when (map? n)]
+                    (case (:kind n)
+                      "NamespaceDecl" (collect (:inner n) (conj path (or (:name n) "")))
+                      "ClassTemplateDecl" (when (string? (:name n)) (.put ctmpls (conj path (:name n)) true))
+                      "VarTemplateDecl" (when (string? (:name n)) (.add vtmpls (conj path (:name n))))
+                      nil)))
+        _ (collect (:nodes u) [])]
+    (letfn [(walk [nodes path]
+              (doseq [n nodes :when (map? n)]
+                (case (:kind n)
+                  "NamespaceDecl" (walk (:inner n) (conj path (or (:name n) "")))
+                  "VarDecl"
+                  (when-let [o (and (= main (get-in n [:loc :file])) (get-in n [:loc :offset]))]
+                    (let [o (long o) nm (:name n)]
+                      (when (and (string? nm) (< (+ o (count nm)) (.length src)))
+                        (let [rest-t (subs src (+ o (count nm)) (min (.length src) (+ o (count nm) 8)))]
+                          (when (re-find #"^\s*<" rest-t)
+                            (when-let [q (some-> (qualifier src o) str (str/split #"::") seq vec)]
+                              (let [k (into (vec path) (concat q [nm]))]
+                                (when (and (.containsKey ctmpls k) (not (.contains vtmpls k)))
+                                  (let [[l c] (line-col starts (long (or (get-in n [:range :begin :offset]) o)))]
+                                    (.add out {:line l :col c :kind :error :rule :declarator
+                                               :msg (str "invalid declarator: '" (str/join "::" (concat q [nm])) "' names a class template")}))))))))))
+                  nil)))]
+      (walk (:nodes u) []))
+    (vec out)))
+
+(swap! checks conj qualified-class-template-declarators)
+
 ;; [basic.def]/2 with [dcl.array]/5-ish ([basic.types.general]/5: an object's type is complete at its definition): a variable
 ;; defined (not extern, not a static data member's declaration in its class) with an array type of unknown bound and no
 ;; initializer to deduce the bound from: GCC's "storage size of 'a' isn't known", "array size missing in 'x'", at the name.
@@ -6826,6 +6870,8 @@
    [:var-fn-type #"^codegen: variable '.*' has function type" "variable has function type"]
    [:call-object #"^codegen: no match for call to an object of class" "no matching function for call to object"]
    [:overload-addr #"^codegen: statement cannot resolve address of overloaded function" "reference to overloaded function could not be resolved"]
+   ;; (cpp-sema-inst (4): an operator template's specialization without a class or enumeration parameter, [over.oper.general]/7)
+   [:overload-addr #"^codegen: '.*' must have an argument of class or enumerated type" "must have an argument of class or enumerated type"]
    ;; (cpp-sema-misc: [temp.variadic]/7, sema's resolve-type)
    [:empty-pack #"^codegen: '.*' was declared by a using-declaration whose pack expansion is an empty pack" "declared by a using-declaration of an empty pack"]
    ;; (cpp-sema-misc: [dcl.type.auto.deduct]/2.2, sema's decl-init)
@@ -9279,6 +9325,12 @@
                        ;; not analyzed: REPR_CPP_SEMA_DECLINED=0)
                        (when (and sema? (or (zero? (long (:declines u 0))) (not= "0" (System/getenv "REPR_CPP_SEMA_DECLINED"))))
                          (sema-errors u starts src main)))
+          ;; (cpp-sema-inst (4): sema-errors' :depth-trigger marker, the syntax errors after its line dropped, GCC's fatal error
+          ;; stopping it there ([temp.inst]/17: the result of an infinite recursion in instantiation is undefined))
+          dtl (some #(when (= :depth-trigger (:rule %)) (:line %)) sema)
+          sema (remove #(= :depth-trigger (:rule %)) sema)
+          syn (if dtl (remove #(> (long (:line %)) (long dtl)) syn) syn)
+          pps (if dtl (remove #(> (long (:line %)) (long dtl)) pps) pps)
           ds (->> (concat pps syn sema) (sort-by (juxt :line :col)) vec)
           ;; cpp-rind (2026-11-24): "used but never defined" is the symbol table's, built only from a unit without errors (an erroneous
           ;; call refers to nothing): :odr-internal dropped when the unit has another error (addr_builtin-1.C's func_arg)

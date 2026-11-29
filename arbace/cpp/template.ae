@@ -1349,7 +1349,17 @@
   variable named (&F, F, &v, v for a reference), {:decl [:fn|:var id] :ty pt :mangled s}, or a null pointer; in a
   signature a parameter passed on."
   [scope pt f]
-  (let [;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 and /3 of C++17 (C++14's /1: an object of static storage duration
+  (let [;; (cpp-sema-inst (4), the checker: [temp.arg.nontype]/1 with [expr.const]/4, a pointer parameter's argument naming a
+        ;; constexpr variable whose initializer the checker refused as no constant expression (:cx-bad) -- not usable in constant
+        ;; expressions, so no converted constant expression: GCC's "'fp' is not a valid template argument"; cpp0x/lambda/
+        ;; lambda-conv15.C's A<fp> of `constexpr auto fp = +[]{};` before C++17)
+        _ (when-let [v (and (sema/checking?) (abi/ptr? pt) (symbol? f)
+                            (let [e (first (try (sema/lookup scope (name f)) (catch Exception _ nil)))]
+                              (when (= :var (:e e)) (sema/var* (:id e)))))]
+            (when (and (:constexpr v) (:cx-bad v))
+              (throw (ex-info (str "codegen: '" (name f) "' is not a valid template argument of the pointer parameter (not usable in constant expressions)")
+                              {:codegen/refused :template :cx/sure-drop true}))))
+        ;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 and /3 of C++17 (C++14's /1: an object of static storage duration
         ;; named), a reference parameter's argument refers to no temporary object: a literal converted to a type, `(T)0` or
         ;; `T(0)`, makes one (or is no glvalue) -- GCC's "... is not a valid template argument ... because it is not an lvalue"
         ;; or "not a constant expression"; template/ref3.C's A<(T)0> and A<T(0)> of B<const int&>)
@@ -2277,7 +2287,17 @@
                     as (if (and ttp-ok (:ttp P) (not= :tspec (:k A))) (cx-ttp-args tid P c) (:targs c))]
                 (if (and ttp-ok (not= :mismatch as) (match-args b tid (:args P) as))
                   true
-                  (do (reset! b snap) (when (= :mismatch as) (sure!)) false))))]
+                  (do (reset! b snap)
+                      (when (= :mismatch as) (sure!))
+                      ;; (cpp-sema-inst (4), the checker: [temp.deduct.type]/9, P's template a template template parameter, its
+                      ;; arguments compared one for one with A's: lists of other lengths, no pack among them, A whole, surely
+                      ;; deduce nothing (cpp0x/alias-decl-2.C's h(TT<int>) for a Vector<int, Alloc<int> >, C++11's CWG150 rule)
+                      (when (and (sema/checking?) ttp-ok (:ttp P) (abi/class? A) (vector? as) (not= (count (:args P)) (count as))
+                                 (not-any? #(or (pack-pattern? % tid) (and (map? %) (contains? % :pack))) (:args P))
+                                 (not-any? #(and (map? %) (contains? % :pack)) as)
+                                 (cx-whole-type? A))
+                        (sure!))
+                      false))))]
     (and (or (abi/class? A) (= :tspec (:k A)))
          (or (one A)
              (and (tdf :derived-class) (abi/class? A)
@@ -3618,11 +3638,19 @@
   [tid args]
   (if (pos? (long *inst-depth*))
     (instantiate-class* tid args)
-    (try (instantiate-class* tid args)
-         (catch StackOverflowError _
-           (throw (ex-info (str "codegen: recursive template instantiation exceeded maximum depth (the analysis' stack, under "
-                                (:name (tmpl tid)) ")")
-                           {:codegen/refused :depth}))))))
+    (let [trig (when (and (sema/checking?) sema/*cx-depth-trigger*) (or sema/*cx-inst-trigger* (some-> sema/*at* deref)))]
+      (try (binding [sema/*cx-inst-trigger* trig]
+             (let [cid (instantiate-class* tid args)]
+               (when (and trig (integer? cid) (abi/cls cid) (not (:cx-poi (abi/cls cid)))) (abi/update-cls! cid assoc :cx-poi trig))
+               cid))
+           (catch StackOverflowError _
+             (when trig (compare-and-set! sema/*cx-depth-trigger* nil trig))
+             (throw (ex-info (str "codegen: recursive template instantiation exceeded maximum depth (the analysis' stack, under "
+                                  (:name (tmpl tid)) ")")
+                             {:codegen/refused :depth})))
+           (catch arbace.lang.ExceptionInfo e
+             (when (and trig (= :depth (:codegen/refused (ex-data e)))) (compare-and-set! sema/*cx-depth-trigger* nil trig))
+             (throw e))))))
 
 (declare type-constraints-satisfied?)
 
