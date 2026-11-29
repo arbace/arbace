@@ -4509,6 +4509,8 @@
             fid (binding [sema/*cutoff* (or sub-cut Long/MAX_VALUE) sema/*cx-concept-cutoff* (or sub-cut sema/*cx-concept-cutoff*)
                           sema/*constraint-doubt* d sema/*instantiating* {:tid tid :args args}
                           sema/*cx-subst* (and (sema/checking?) (not (dependent? args)) (not sema/*cx-defcheck*) (str (:name t)))
+                          ;; (cpp-sema-inst: the template's own parameters' names, decltype-of's hard errors)
+                          sema/*cx-subst-own* (when (sema/checking?) (set (keep :name (:params t))))
                           sema/*cx-static-subst* (and (sema/checking?) (:cls (:scope t)) (map? (:pattern t)) (= "static" (:storageClass (:pattern t))))]
                   (#'sema/declare-fn! ps (:pattern t)))
             _ (when-not fid (unsat "constraints"))
@@ -5245,7 +5247,16 @@
                     (let [rep (cx-member-spec-no-match! c n ty)]
                       (throw (ex-info (str "codegen: no member " (:name n) " to specialize")
                                       (cond-> {:codegen/refused :template} rep (assoc :cx/reported true))))))
-            pn (filter #(= "ParmVarDecl" (:kind %)) (kids n))]
+            pn (filter #(= "ParmVarDecl" (:kind %)) (kids n))
+            ;; (cpp-sema-inst, the checker: [temp.expl.spec]/7, the explicit specialization is declared before the first use that
+            ;; would cause the member's implicit instantiation: one the unit's analyzed code already references -- a variable's
+            ;; initializer, an analyzed body -- is GCC's "specialization of 'A<0>::A()' after instantiation", template/spec31.C's
+            ;; after `A<0> a;`)
+            ;; (the uses are analyzed after the declarations: the specialization's first token kept, `pending` comparing each
+            ;; analyzed body's and initializer's own with it, cx-spec-after-use!)
+            _ (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (not (:header c)) (not (dependent? (:targs c)))
+                         (integer? (:_b n)) (sema/body-of n))
+                (upd-fn! fid assoc :cx-spec-at [(long (:_b n)) n (str (:name c) "::" (:name n))]))]
         (upd-fn! fid #(-> % (assoc :body (sema/body-of n) :node n :def-scope scope
                                    :inits (filter (fn [k] (= "CXXCtorInitializer" (:kind k))) (kids n)) :param-names (mapv :name pn)
                                    :inline (boolean (:inline n)) :spec-member true)
@@ -6564,6 +6575,17 @@
                :when (and f (:lazy f) (:body f))]
            (do (upd-fn! fid #(-> % (dissoc :lazy) (assoc :cx-defcheck true))) [:fn fid])))))
 
+(defn- cx-spec-after-use!
+  "cpp-sema-inst (the checker): [temp.expl.spec]/7, of the functions `fids` an analyzed body or initializer beginning at the
+  token `pos` references, each explicit specialization of a class template specialization's member declared after it
+  (explicit-member-spec!'s :cx-spec-at) is GCC's \"specialization of 'A<0>::A()' after instantiation\", at the specialization,
+  once."
+  [pos fids]
+  (when (and (sema/checking?) sema/*on-refusal* (integer? pos))
+    (doseq [x fids :let [[b n nm] (:cx-spec-at (sema/fnd x))] :when (and b (< (long pos) (long b)))]
+      (upd-fn! x dissoc :cx-spec-at)
+      (sema/*on-refusal* (ex-info (str "codegen: specialization of '" nm "' after instantiation") {:codegen/refused :template}) n))))
+
 (defn pending
   "The :pending hook: the lazy definitions the analyzed bodies reference, made eager ([[:fn id] [:var id] ...])."
   []
@@ -6585,6 +6607,8 @@
         ;; (queue 393: a coroutine's ramp's parts too, the promise's and the copies' initializers and the returned object's)
         (walk-refs a [(:tbody f) (:tinits f) (:tassign f) (:coro f)])
         (doseq [v (:statics f)] (walk-refs a (:sinit (sema/var* v))))
+        ;; (not a template's specialization's body, whose point of instantiation may follow the specialization, [temp.point]/1)
+        (when-not (or (:tinst f) (some-> (:cls f) abi/cls :targs)) (cx-spec-after-use! (:pos f) (:fns @a)))
         (doseq [x (:fns @a)] (swap! chain-of update [:fn x] (fnil min d) d))
         (swap! (if (:cx-errored f) used-bad used-good) into (:fns @a))
         (doseq [x (:classes @a)] (swap! chain-of update [:cls x] (fnil min d) d))
@@ -6593,7 +6617,10 @@
     ;; members' and bases' destructors used, as its definition destroys them)
     (doseq [[_ f] @sema/*fns* :when (and (:out-of-line-default f) (:cls f))] (swap! acc update :classes conj (:cls f)))
     (doseq [[id v] @sema/*vars*]
-      (when (and (:ginit v) (not (contains? @*scanned* [:var id]))) (swap! *scanned* conj [:var id]) (walk-refs acc (:ginit v)))
+      (when (and (:ginit v) (not (contains? @*scanned* [:var id])))
+        (swap! *scanned* conj [:var id])
+        (walk-refs acc (:ginit v))
+        (when (sema/checking?) (let [a (atom {:fns #{}})] (walk-refs a (:ginit v)) (cx-spec-after-use! (:pos v) (:fns @a)))))
       ;; (a variable not defined, a header's not used among them, uses no class's members: G4)
       (when-not (or (:pending-def v) (and (#{:global :member-static} (:storage v)) (not (:defined v))))
         (let [t (loop [t (abi/non-ref (:ty v))] (if (abi/arr? t) (recur (:of t)) t))] (when (abi/class? (abi/unq t)) (swap! acc update :classes conj (:id t))))))

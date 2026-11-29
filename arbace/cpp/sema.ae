@@ -844,6 +844,29 @@
               (when (= 1 (count in)) (first in))))))
       (get *decltypes* k)))
 
+(def ^:dynamic *cx-subst-own*
+  "cpp-sema-inst (the checker): the names of the template parameters of the function template whose signature is substituted
+  (arbace.cpp.template's instantiate-fn), its enclosing templates' not among them; nil outside one."
+  nil)
+
+(defn- cx-member-tmpl-hard-error?
+  "cpp-sema-inst (the checker): [temp.inst]/3 with [temp.res.general]/6 and [temp.deduct.general]/8, in a member function
+  template's signature substituted within a class template's specialization of concrete arguments, a decltype operand `n` naming
+  none of the member template's own parameters (*cx-subst-own*) nor a function parameter was instantiated with the class's
+  declaration: its sure error is the program's, no substitution failure in the member template's immediate context --
+  cpp0x/decltype39.C's `decltype(T::fun())` in has_static<test>'s check<X>, GCC's \"cannot call member function ... without
+  object\"."
+  [scope n]
+  (and (cx-subst?) (set? *cx-subst-own*) (map? n) (not (header-node? n))
+       (loop [s scope]
+         (cond (nil? s) false
+               (:cls s) (let [c (abi/cls (:cls s))]
+                          (boolean (and (seq (:targs c)) (not (:header c)) (not (re-find #":k :(tparam|tdep|dep|auto)" (pr-str (:targs c)))))))
+               :else (recur (:parent s))))
+       (let [words (set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str (node-text n))))]
+         (and (seq words) (not-any? *cx-subst-own* words)
+              (not-any? (fn [w] (some #(and (= :var (:e %)) (:fpi (var* (:id %)))) (try (lookup scope w) (catch Exception _ nil)))) words)))))
+
 (def ^:dynamic *cx-defcheck*
   "cpp-sema-body (the checker): true while a template's definition is checked by a hypothetical instantiation
   (arbace.cpp.template's cx-definition-checks!): its non-dependent constructs' errors the program's, at the definition
@@ -869,6 +892,10 @@
                    ;; (cpp-tpl2, the checker: in a function template's signature substituted, an operand whose error is surely the
                    ;; program's, sure-failure?'s, is a substitution failure, [temp.deduct.general]/8 ("invalid types and expressions
                    ;; ... in the immediate context"): cx-subst-fail! with its message and node, GCC's explanation)
+                   ;; (cpp-sema-inst: one instantiated with its class's declaration, cx-member-tmpl-hard-error?, reported first)
+                   (when (and (cx-subst?) (sure-failure? e) (not (:cx/subst (ex-data e))) *on-refusal* (not (:cx/reported (ex-data e)))
+                              (cx-member-tmpl-hard-error? scope n))
+                     (binding [*cx-subst* false] (*on-refusal* e (or (:cx/node (ex-data e)) n))))
                    (when (and (cx-subst?) (sure-failure? e) (not (:cx/subst (ex-data e))))
                      (throw (ex-info (str "codegen: " (subs (str (ex-message e)) 9)) (assoc (ex-data e) :codegen/refused :subst :cx/sure-drop true :cx/subst true))))
                    (when (and (cx-subst?) (:cx/subst (ex-data e))) (throw e))
@@ -12849,6 +12876,21 @@
                  ;; function ... without object", a sure substitution failure of the atom, cpp2a/concepts-class3.C)
                  _ (when (and (checking?) *cx-constraint-of* (:qualified callee) (nil? obj) (nil? (:this-type ctx))
                               (:cls f) (not (:static f)) (= :method (:kind f)))
+                     (fail :call "cannot call member function '" (:name f) "' without object"))
+                 ;; (cpp-sema-inst, the checker: [expr.prim.id.general]/3 with [class.mfct.non.static]/2, an implicit object member
+                 ;; function named by a qualified name and called with no object, where no `this` of its class or a class derived
+                 ;; from it is (no member function, a static one, an unrelated class's), unevaluated operands too -- only a
+                 ;; non-static data member may appear there: GCC's "cannot call member function ... without object";
+                 ;; cpp0x/decltype39.C's decltype(T::fun()) of T = test in a static member template's signature)
+                 _ (when (and (checking?) (:qualified callee) (nil? obj) (not (:member-access callee)) (:cls f) (not (:static f)) (= :method (:kind f))
+                              (not (header-node? (:node f)))
+                              (nil? (:this-type ctx))
+                              ;; (no class enclosing the use that is the member's or derives from it: decltype-of's operand
+                              ;; analyzed with no `this` of its own, a member function's trailing decltype(B::f()) of a base B)
+                              (not-any? (fn [s] (when-let [c (:cls s)]
+                                                  (or (= c (:cls f)) (abi/derived-from? c (:cls f))
+                                                      (some :dependent (:bases (abi/cls c))) (dt-dependent? (:targs (abi/cls c))))))
+                                        (take-while some? (iterate :parent (:scope ctx)))))
                      (fail :call "cannot call member function '" (:name f) "' without object"))
                  ;; (cpp-read-tail, the checker: likewise in a static member function template's signature substituted, where
                  ;; no `this` is ([expr.prim.this]/2) so a non-static member function named unqualified is not transformed into
