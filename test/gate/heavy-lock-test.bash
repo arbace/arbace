@@ -66,6 +66,18 @@ before A end B start && ok "2: B (20 GiB, 10 available) waited for A" || bad "2:
 before C start B start && before C start A end && ok "2: C (1 GiB, fits beside A) backfilled ahead of B, beside A" || bad "2: C did not backfill: $(cat "$LOG")"
 [ "$(slot B)" = 1 ] && ok "2: B ran alone in slot 1" || bad "2: B's slot $(slot B)"
 
+# 2b. the head's need at its cap (cgroup v2's memory controller; skipped without): a head whose raw need fits but whose
+#     125% does not (6 GiB, 7.5 against 10 - 2 - A's 1.25) does not cancel the backfill (2026-11-29: it did, the queue idle)
+if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+  case_dir mem-cap; export HEAVY_LOCK_MEMAVAIL_KIB=$((10 * G))
+  run A 3 1; sleep 0.3; run B 0.5 6; sleep 0.3; run C 0.3 1
+  wait
+  before A end B start && ok "2b: B (6 GiB, 7.5 at its cap) waited for A" || bad "2b: B ran beside A: $(cat "$LOG")"
+  before C start A end && ok "2b: C backfilled beside A past a head that fits only raw" || bad "2b: C did not backfill: $(cat "$LOG")"
+else
+  echo "skip 2b: no cgroup v2 memory controller at /sys/fs/cgroup"
+fi
+
 # 3. FIFO with room for one job only
 case_dir fifo; export HEAVY_LOCK_MEMAVAIL_KIB=0
 for n in W1 W2 W3 W4 W5; do run $n 0.3 1; sleep 0.15; done
@@ -131,6 +143,9 @@ unset HEAVY_LOCK_MEMAVAIL_KIB
 # 8. the per-job memory cap (cgroup v2's memory controller delegated at /sys/fs/cgroup; skipped without): a job past 125% of its
 #    declaration is killed alone, with the lock's message, while a job beside it in the other slot finishes
 if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && command -v python3 > /dev/null; then
+  # the host's own jobs' groups (a heavy job running under the host's lock) are not the test's: only a group that was not
+  # there before the case counts as left (2026-11-29: a live cppi build's group failed the case)
+  pre=$(ls /sys/fs/cgroup/arbace-lock 2>/dev/null | grep -- - | sort)
   case_dir cgroup; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 2 > "$D/big.lock.slots"
   run A 3 1
   sleep 0.3
@@ -138,7 +153,8 @@ if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && command 
   wait $X; xs=$?; wait
   [ "$xs" != 0 ] && grep -q 'passed its memory cap' "$D/stderr" && ok "8: a job past its cap (2 GiB against 1.25) was killed, with the message" || bad "8: cap: status $xs, $(cat "$D/stderr")"
   [ -n "$(at A end)" ] && ok "8: the job beside it finished" || bad "8: A: $(cat "$LOG")"
-  ls /sys/fs/cgroup/arbace-lock 2>/dev/null | grep -q -- "-" && bad "8: a job group left: $(ls /sys/fs/cgroup/arbace-lock)" || ok "8: no job group left"
+  left=$(comm -13 <(echo "$pre") <(ls /sys/fs/cgroup/arbace-lock 2>/dev/null | grep -- - | sort) | grep .)
+  [ -n "$left" ] && bad "8: a job group left: $left" || ok "8: no job group left"
   unset HEAVY_LOCK_MEMAVAIL_KIB
 else
   echo "skip 8: no cgroup v2 memory controller at /sys/fs/cgroup"

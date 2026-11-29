@@ -172,15 +172,17 @@ while :; do
       *) old_ahead=1 ;;   # the one-slot version's ticket: it waits for slot 1 or holds it
     esac
   done
-  # backfill (2026-11-24): when a slot is free beside a holder and no earlier waiting ticket fits there (each needs
-  # more than MemAvailable less 2 GiB less the holders' unreached need), a later ticket that fits takes it, so a small
+  # backfill (2026-11-24): when a slot is free beside a holder and no earlier waiting ticket fits there (each needs, at its
+  # cap, more than MemAvailable less 2 GiB less the holders' unreached need), a later ticket that fits takes it, so a small
   # job runs beside a big one instead of idling behind a head that cannot fit; HEAVY_LOCK_BACKFILL=0 turns it off
   backfill=
   if [ -n "$waiting_ahead" ] && [ -z "$old_ahead" ] && [ "${HEAVY_LOCK_BACKFILL:-1}" != 0 ] && [ -n "$(lock_holders)" ]; then
     avail=${HEAVY_LOCK_MEMAVAIL_KIB:-$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)}
     room=$(( avail - 2097152 - $(unreached_kib $live_t) ))
     backfill=1
-    for nk in $ahead_needs; do slot2_ok "$nk" || continue; [ "$nk" -lt "$room" ] && { backfill=; break; }; done
+    # each earlier need at its cap, as fits() reads it (2026-11-29: the raw need here against fits()'s 125% let a head that
+    # could not fit cancel every backfill, the queue idle behind it until the holder ended)
+    for nk in $ahead_needs; do slot2_ok "$nk" || continue; [ $(( nk * $(cap_pct) / 100 )) -lt "$room" ] && { backfill=; break; }; done
     slot2_ok || backfill=
   fi
   # the head keeps its turn: a backfill tries only after the rule held on two looks in a row

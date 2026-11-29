@@ -27791,3 +27791,16 @@ test/cpp/sema-pass-tail.txt). Their rules are in doc/cpp/CPP-SURVEY.md's "As bui
   (body's and misc's "Left": mostly instance-level members and bodies). The three agents' scratch is in .tmp/keep/.
   Alternatives considered: recording each branch alone (three records, three reap runs, and no proof of the combination); a
   second whole regression after t1 and t2 (they rerun exactly r1's timeouts, the code unchanged).
+
+## 2026-11-29 — The big lock's backfill reads a head's need at its cap (bin/heavy-lock)
+
+The OCaml agent (oc-tail-1129) found the queue idle at 05:47: slot 1 held by `bin/cppi runtime-ci` (11 GiB), the head
+`.tmp/jt/comp.sh` (32 GiB, waiting since 02:36), two OCaml tickets behind it (10 and 28 GiB), MemAvailable about 51 GiB. The
+head's own rule, `fits()`, reads its need at the cgroup cap (HEAVY_LOCK_CAP_PCT, 125%: 40 GiB, not there), but the backfill's
+test of the earlier tickets compared their raw need (32 GiB) with the room, so it judged the head able to fit and cancelled
+every backfill: nothing ran beside the holder until it ended. Fixed: the backfill reads each earlier need at its cap, as
+`fits()` does. test/gate/heavy-lock-test.bash's new case 2b (a 6 GiB head, 7.5 at its cap, against 10 - 2 - the holder's
+1.25): the old file fails it (C did not backfill), the new passes; its case 8 now counts only a job group that was not there
+before the case (a live heavy job's group under the host's lock failed it). The waiting tickets keep the old file's loop
+(bash holds the replaced file open), so they wait as before until requeued; the live file is replaced by a new inode.
+Alternative considered: dropping the cap from `fits()` (a job beside another would then be admitted past its real cap).
