@@ -2986,7 +2986,9 @@
                     (*on-refusal* (ex-info (str "codegen: incomplete result type '" (:name c) "' in function definition") {:codegen/refused :incomplete}) n)
                     true)))))
         ;; (cpp-sweep: such a definition's body not analyzed, as GCC leaves it: other/return1.C's `return *wxGetEmptyString();`)
-        f (cond-> f inc-ret (assoc :cx-no-body true))
+        ;; (cpp-sema-rest3: its body analyzed but its return statements, which the erroneous return type leaves unjudged:
+        ;; expr/return1.C's `A a;` in `A foo()` of an incomplete A, GCC's error at it; ReturnStmt's :cx-inc-ret)
+        f (cond-> f inc-ret (assoc :cx-inc-ret true))
         ;; (queue 484, the checker: and a parameter's type, the same paragraph, other/crash-2.C's `void foo(A a) {}` before A's
         ;; definition; not a function template's specialization, nor a deleted function)
         _ (when (and (checking?) body (not (:explicitlyDeleted n)) (nil? *instantiating*) (not (header-node? n))
@@ -5576,6 +5578,16 @@
        ;; (cpp-sema-const: before C++17 a closure type is no literal type, [expr.prim.lambda]/3 of C++14 -- C++17's P0170R1 made
        ;; it one: cpp1z/constexpr-lambda15.C's `auto f = [i]{};` in a constexpr constructor in C++14)
        (and (< (long *cxx-year*) 17) (some-> (abi/cls (:id t)) :lambda)) "a lambda closure type is not a literal type before C++17"
+       ;; (cpp-sema-rest3: a union, CWG 2096's [basic.types.general]/10.5.2: literal only when at least one of its non-static data
+       ;; members is of non-volatile literal type -- every one volatile or surely not literal, none; its destructor as a class's;
+       ;; cpp0x/literal-type1.C's U3 of a lone `volatile int`)
+       (and (some-> (abi/cls (:id t)) :union) (:finished (abi/cls (:id t))) (string? (:name (abi/cls (:id t))))
+            (not (:header (abi/cls (:id t)))) (not (seen (:id t))))
+       (let [c (abi/cls (:id t)) nm (:name c) fs (remove :static (:fields c))]
+         (cond (and (< (long *cxx-year*) 20) (not (trivial-dtor? (:id t)))) (str "'" nm "' has a non-trivial destructor")
+               (and (seq fs) (every? #(or (:v (:ty %)) (cx-non-literal (:ty %) (conj seen (:id t)))) fs))
+               (str "'" nm "' is a union all of whose non-static data members are volatile or of non-literal type")
+               :else nil))
        :else
        (let [id (:id t) c (abi/cls id) nm (:name c)]
          (when (and c (:finished c) (string? nm) (not (:lambda c)) (not (:header c)) (not (:union c)) (not (seen id)))
@@ -11625,7 +11637,10 @@
              ;; of parameter from containing function", "use of local variable with automatic storage from containing function";
              ;; cpp0x/error1.C, cpp0x/pr85015.C; a const variable's value no odr-use, left as the lambda's rule leaves it)
              (when (and (checking?) (not (:lambda ctx)) (#{:local :param} (:storage v)) (:fn v) (:fn-id ctx) (not= (:fn v) (:fn-id ctx))
-                        (not *unevaluated*) (not (:c (abi/non-ref (:ty v)))) (not (:c (:ty v))) (string? (:name v)) (seq (:name v)))
+                        (not *unevaluated*) (string? (:name v)) (seq (:name v))
+                        ;; (cpp-sema-rest3: a const one too when odr-used by a member function call's object or a .* of no
+                        ;; constant, *cx-odr-obj*: cpp1y/pr91845.C's `a.*p` of a constexpr A in a local class's member)
+                        (or (and (not (:c (abi/non-ref (:ty v)))) (not (:c (:ty v)))) (= *cx-odr-obj* (:name v))))
                (fail :local-use "use of " (if (= :param (:storage v)) "parameter" "local variable with automatic storage") " from containing function ('" (:name v) "')"))
              (if (and (:lambda ctx) (#{:local :param} (:storage v)) (not= (:fn v) (:fn-id ctx)) (not *unevaluated*))
                (capture-field ctx (:id e))
@@ -15190,6 +15205,11 @@
                                 ;; 'operator[]' is overloaded"; parse/offsetof6.C, offsetof7.C, offsetof8.C)
                                 _ (when (and (checking?) (abi/class? at))
                                     (fail :offsetof "cannot apply 'offsetof' when 'operator[]' is overloaded"))
+                                ;; (cpp-sema-rest3, the checker: [support.types.layout]/1, `&(t.member-designator)` an address constant: a
+                                ;; pointer member subscripted none, GCC's "cannot apply 'offsetof' to a non constant address";
+                                ;; other/offsetof6.C's `a.p[1]`)
+                                _ (when (and (checking?) (abi/ptr? at))
+                                    (fail :offsetof "cannot apply 'offsetof' to a non constant address"))
                                 _ (when-not (abi/arr? at) (fail :expr "offsetof's [] of a non-array"))
                                 i (or (:v (ce-try (rv (analyze ctx (:i c))))) (fail :expr "offsetof's index not a constant"))]
                             (recur (:of at) (+ off (* (long i) (long (abi/size-of (:of at))))) cs)))))
@@ -15505,7 +15525,20 @@
                             {:op :unop :o o :e (convert-scalar r pt false) :ty pt :cat :pr})
             (fail :operator "unary " o)))))
     "BinaryOperator"
-    (let [o (:opcode n) [ln rn] (kids n) [l r] (cx-both-operands ctx ln rn)
+    (let [o (:opcode n) [ln rn] (kids n)
+          ;; (cpp-sema-rest3, the checker: `v.*pm` with pm no constant expression, v no potential result, [basic.def.odr]/4.4: an
+          ;; odr-use of v, *cx-odr-obj*)
+          strip (fn [x] (loop [x x] (if (#{"ParenExpr" "ImplicitCastExpr"} (:kind x)) (recur (first (kids x))) x)))
+          [l r] (binding [*cx-odr-obj* (if (and (checking?) (= ".*" o)
+                                                 (let [b (strip ln)] (= "DeclRefExpr" (:kind b)))
+                                                 (let [x (strip rn)]
+                                                   (not (or (and (= "UnaryOperator" (:kind x)) (= "&" (:opcode x)))
+                                                            (and (= "DeclRefExpr" (:kind x))
+                                                                 (let [e (first (try (lookup (:scope ctx) (str (get-in x [:referencedDecl :name]))) (catch arbace.lang.ExceptionInfo _ nil)))]
+                                                                   (or (not= :var (:e e)) (:c (:ty (var* (:id e)))))))))))
+                                          (get-in (strip ln) [:referencedDecl :name])
+                                          *cx-odr-obj*)]
+                  (cx-both-operands ctx ln rn))
           ;; (cpp-rind, the checker: a member function named as an assignment's left operand, `foo = 0;` with foo a member
           ;; function, [expr.ref]/6.3.2: GCC's "invalid use of member function 'void A::foo(int)'"; parse/error45.C)
           _ (when (and (checking?) (= "=" o) (= :fnset (:op l)) (seq (:fns l))
@@ -17437,7 +17470,9 @@
                      {:s :block :items (vec (mapcat #(let [x (st %)] (if (vector? x) x [x])) (kids n)))})
     "DeclStmt" {:s :block :flat true :items (decl-stmt ctx n)}
     "NullStmt" {:s :null}
-    "ReturnStmt" (binding [*cx-arms-evaluated* (checking?)]
+    "ReturnStmt" (if (and (checking?) (some-> (:fn-id ctx) fnd :cx-inc-ret))
+                   {:s :null}
+                 (binding [*cx-arms-evaluated* (checking?)]
                  (let [[e] (kids n)
                        _ (some-> (:saw-return ctx) (reset! true))
                        rt (:ret (:ty (fnd (:fn-id ctx))))
@@ -17528,7 +17563,7 @@
                                                  ;; [stmt.return]/2 with [over.match.list]/1, cx-explicit-list!; cpp0x/initlist4.C)
                                                  (binding [*cx-copy-list* (or *cx-copy-list* (and (checking?) (= :init-list (:op a)) (or (when (:range e) e) true)))]
                                                    (init-for rt a ctx (if (= :init-list (:op a)) :list :copy))))
-                              :nrvo-var (:nrvo-var a)}))))
+                              :nrvo-var (:nrvo-var a)})))))
     "IfStmt" (if (:isConsteval n)
                ;; if consteval ([stmt.if]/4): at run time the branch of a context not constant-evaluated (G4: the
                ;; headers' std::__is_constant_evaluated)
