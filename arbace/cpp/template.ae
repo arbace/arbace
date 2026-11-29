@@ -199,7 +199,8 @@
     ;; (a parameter pack's own type in a signature, {:k :tparam :pack true}, is a type, not a pack of arguments: an alias
     ;; template's argument in a pack expansion's pattern, tuple<typename __decay_and_strip<_Elements>::__type...>; CP332 (a))
     (and (contains? a :pack) (not (:k a))) {:e :pack :kind (:kind p) :elems (:pack a) :pos -1}
-    (= :type (:kind p)) {:e :type :ty a :pos -1}
+    ;; (cpp-sema-inst: marked a template parameter's binding, :targ, sema's dependent-name rule)
+    (= :type (:kind p)) {:e :type :ty a :pos -1 :targ true}
     ;; a template template parameter: the template, or in a signature the parameter itself
     (= :template (:kind p)) (if (:tmpl a) {:e :tmpl :tk :class :id (:tmpl a) :pos -1} {:e :ttp :i (:i a) :tid (:tid a) :pos -1})
     (contains? a :val) {:e :enumerator :val (:val a) :ty (:ty a) :pos -1}
@@ -1705,6 +1706,17 @@
               (throw (ex-info (str "codegen: '" (let [x (str/trim (if (seq? f) (second f) (str f)))] (cond (re-find #"[fF]$" x) "float" (re-find #"[lL]$" x) "long double" :else "double"))
                                    "' is not a valid type for a template non-type parameter (before C++20)")
                               {:codegen/refused :template :cx/sure-drop true})))
+          ;; (cpp-sema-inst, the checker: [temp.res.general]/3-5, a non-type argument written as a qualified name whose qualifier is
+          ;; a template's type parameter, without typename, is assumed to name no type: its instantiation naming a type, `C<T::X>`
+          ;; of T = B with `typedef A X;`, is GCC's "dependent-name 'T::X' is parsed as a non-type, but instantiation yields a type";
+          ;; template/non-type-template-argument-1.C)
+          _ (when-let [[q nm] (and (sema/checking?) (symbol? f) (namespace f) (not (str/includes? (namespace f) "/"))
+                                   [(namespace f) (name f)])]
+              (let [e0 (first (try (sema/lookup scope q) (catch arbace.lang.ExceptionInfo _ nil)))
+                    es (when (and (= :type (:e e0)) (:targ e0)) (try (sema/lookup-qualified scope [q nm]) (catch arbace.lang.ExceptionInfo _ nil)))]
+                (when (and (seq es) (every? #(or (= :type (:e %)) (and (= :tmpl (:e %)) (#{:class :alias} (:tk %)))) es))
+                  (throw (ex-info (str "codegen: dependent-name '" q "::" nm "' is parsed as a non-type, but instantiation yields a type")
+                                  {:codegen/refused :dependent-name :cx/sure-drop true})))))
           ;; (cpp-sema-const, the checker: [expr.const]/5.15, a cast of an address to an integer type, a reinterpret_cast, is no
           ;; constant expression: GCC's "conversion from pointer type 'int*' to arithmetic type 'long int' in a constant
           ;; expression", template/pr79650.C's `A<(intptr_t)&a>`)

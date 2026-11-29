@@ -1702,7 +1702,7 @@
   template, template/qualttp2.C, qualttp6.C)."
   [e]
   (boolean (and (:cx/node (ex-data e)) (:codegen/refused (ex-data e))
-                (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier|could not convert an expression of type pointer to member to a pointer|is not a valid template argument of the reference parameter|a type as the non-type template argument of .* \(a template's name\)|no class template named '[^']*' in '" (str (ex-message e))))))
+                (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier|could not convert an expression of type pointer to member to a pointer|is not a valid template argument of the reference parameter|a type as the non-type template argument of .* \(a template's name\)|no class template named '[^']*' in '|is parsed as a non-type, but instantiation yields a type" (str (ex-message e))))))
 
 (defn ctad-compound-var
   "CP311 (a), the checker: {:ty :ctad-error} for a variable whose type `qt` is ctad-compound!'s error (the variable
@@ -11529,6 +11529,16 @@
              (do (implicit-alloc! nm) (lk)) es)
         ;; class members found through a class's scope keep their class
         es (if (and (seq q) (seq es)) es es)]
+    ;; (cpp-sema-inst, the checker: [temp.res.general]/3-5, a qualified name whose nested-name-specifier is a template's type
+    ;; parameter, written in an expression without typename, is assumed to name no type: its instantiation naming a type or a
+    ;; class template, `T::C ()` or `T::template B<false>()` of T = A, is GCC's "dependent-name 'T::C' is parsed as a non-type,
+    ;; but instantiation yields a type"; template/qualified-id1.C)
+    (when (and (checking?) (not g) (= 1 (count q)) (seq es) (not (header-node? n))
+               (every? #(or (= :type (:e %)) (and (= :tmpl (:e %)) (#{:class :alias} (:tk %)))) es)
+               (let [e0 (first (try (lookup (:scope ctx) (first q)) (catch arbace.lang.ExceptionInfo _ nil)))]
+                 (and (= :type (:e e0)) (:targ e0))))
+      (throw (ex-info (str "codegen: dependent-name '" (first q) "::" nm "' is parsed as a non-type, but instantiation yields a type")
+                      {:codegen/refused :dependent-name :cx/node n})))
     ;; (queue 492, the checker: an unqualified name no lookup finds, the parser's own lookup found nothing either (:_ent),
     ;; and no declaration of the unit has its name, so argument-dependent lookup cannot find it either, [basic.lookup.argdep]/4,
     ;; [temp.names]/3; GCC's "'x' was not declared in this scope", at the name)
