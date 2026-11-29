@@ -13326,7 +13326,12 @@ cpp0x/alias-decl-void1.C (C<int>, instantiated for f's substitution, went on pas
 sure drop), both fixed at `c5a6d60e2` (*cx-inst-for-subst*: an instance a substitution asks for throws as before), and
 cpp2a/concepts-pr67774.C's 300 s timeout under the load (left to the integration's combined run); f2 at `c5a6d60e2`, what the fixes
 reach (the 11, the two, the 84 reachable passes naming `throw (` or `typename X::`, the control's pair; 97 files): 11 gained, 0
-lost, the control failing as it must.
+lost, the control failing as it must. The second part's (without the heavy lock, by the user's word, 6 threads, one run at a time): f3 at `509fbe242`
+(339 files: the rows so far and the recorded passes its rules reach, naming a non-type template argument, `&`, a lambda or an
+explicit instantiation; 3 minutes): 19 gained, 0 lost, the control failing as it must; f4 at `e25d8de83` (70 files, what the
+:cx-bad-names and pack-initializer rules reach): 22 gained, 0 lost; f5 at `981ba164d` (261 files: the 24 rows, the recorded passes
+the last rules reach -- member templates' defaults and cv- or ref-qualifiers, variable templates, destructor names -- and the
+control's pair; 6.5 minutes): 24 gained, 0 lost, no timeout, the control failing as it must.
 
 Left in the area (read, not done; each its cause): template/error42.C (a class template of unnamed parameters never instantiated,
 its friend's body: a hypothetical class instantiation, cpp-sema-body's kind); template/array15.C (a member's bound naming a const
