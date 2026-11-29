@@ -168,6 +168,7 @@
 (def ^:private ^:const GATTRS 15)  ; CP294 (a): the main file's GNU attributes clang does not know, by their first token (a HashMap)
 (def ^:private ^:const DIAGS 14)   ; CX12: the main file's syntax errors, one a decline: [offset why] in an ArrayList (arbace.repr.cpp.diag)
 (def ^:private ^:const SPECS 16)   ; queue 380: the explicit specializations defined, by their primary's scope (an IdentityHashMap) and arguments' text
+(def ^:private ^:const VOIDS 17)    ; cpp-read-tail2: the names of declarations read as no function, a parameter's type no type (a HashSet)
 (def ^:private ^:const PATTRS 10)   ; the attributes the ptr-operators of the declarator being parsed carried     ; the template header the next declaration is under: its parameters' names (for the injected class name)
 
 
@@ -656,6 +657,7 @@
                 (some (fn [j] (let [^T t (tok-at p j)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
                       (range (long (:ab part)) (inc (long (:ae part))))))))
 
+(declare spec-of-qualifier)
 (defn parse-name
   "A possibly qualified name at the cursor: the name map with the cursor after it, or nil (the cursor unmoved) when
   none starts there. `mode` :parse parses template arguments, :scan skips them; `member` (a name after . or ->): its
@@ -677,7 +679,10 @@
                          first? (let [e (lookup (scope p) s)]
                                   (when (and e *cm-scopes*) (note-cm-use! p s i))
                                   e)
-                         :else (find-member qe s))]
+                         ;; (cpp-read-tail2: after a qualifier naming an explicit specialization defined, X<char>::, the
+                         ;; specialization's member, spec-of-qualifier: `template <> void A<char>::g<int>()` of A<char>'s member
+                         ;; template g, the primary's g no template; template/memfriend7.C)
+                         :else (find-member (if (and (= mode :parse) (:args (peek parts))) (spec-of-qualifier p {:parts [(peek parts) nil]} qe) qe) s))]
              (adv! p)
              ;; cpp-read (2026-11-22): a name after the template keyword followed by no template argument list where a type is
              ;; declared, a declarator or ; after it ([temp.names]/5: a template-id, or a class or alias template as a template
@@ -712,14 +717,15 @@
                                 (t= (tok-at p (inc (long lt))) "(") (not (skim? p)) (main-tok? p i)
                                 ;; (not a name a namespace-scope template declaration of the file's top level declares, its declaration
                                 ;; the one in error: cpp0x/pr89900-1.C's `fk<int> (0)` after fk's undeclared parameter type)
-                                (not (let [src (str (.-src p))
+                                (not (and (not (some-> ^java.util.HashSet (stv p VOIDS) (.contains s)))
+                                          (let [src (str (.-src p))
                                            m (re-matcher (re-pattern (str "\\btemplate\\s*<[^;{}]*?>[^;{}]*?\\b" (java.util.regex.Pattern/quote s) "\\s*\\(")) src)]
                                        (loop []
                                          (if (.find m)
                                            (let [st (.start m)
                                                  d (loop [k 0 d 0] (if (>= k st) d (let [c (.charAt src k)] (recur (inc k) (cond (= c \{) (inc d) (= c \}) (dec d) :else d)))))]
                                              (if (zero? (long d)) true (recur)))
-                                           false)))))
+                                           false))))))
                        (soft-diag! p i (str "'" s "' was not declared in this scope")))
                    [args ab ae] (when tmpl?
                                   (let [ab (ix p)]
@@ -4020,6 +4026,35 @@
                                              (nil? (:args (nth ps (- n 2)))) (type-ent? (:q qn)) (not (:tparam (:q qn)))
                                              (id? p) (not (skim? p)) (main-tok? p save))
                                     (soft-diag! p save (str "'" (name-str p qn) "' names the constructor, not the type"))))
+                                ;; (cpp-read-tail2: before C++20, [temp.res.general]/3 (C++17 [temp.res]/3), a qualified name whose
+                                ;; nested-name-specifier is a dependent template-id -- `A<T>::B`, no member of the current
+                                ;; instantiation -- names a type only after typename, wherever the primary template's member B
+                                ;; is a class: a parameter's `A<T>::B*` is then an expression, the declarator `func(A<T>::B* )`
+                                ;; a variable's of type void and its initializer missing its operand, so the declaration is none
+                                ;; ([dcl.ambig.res]/1 needs a type to read a parameter): GCC's "variable or field 'func' declared
+                                ;; void" with "expected primary-expression before ')' token", the declaration dropped, the later
+                                ;; `func<void>(0)` naming nothing; parse/crash13.C)
+                                (let [f (first (:parts qn))]
+                                  (when (and (= ctx :param) (< (.-year p) 2020) (not (:friend ds)) (>= (count (:parts qn)) 2)
+                                             (not (:g qn))
+                                             (:args f) (:ab f) (:ae f) (:s f) (not (skim? p)) (main-tok? p save)
+                                             (not (t= (tok-at p (dec save)) "typename"))
+                                             (not-any? #(= (:s f) (:name %)) (stv p CLS))
+                                             (or (is? p "*") (is? p "&") (is? p "&&") (is? p ")") (is? p ","))
+                                             (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
+                                                   (range (long (:ab f)) (inc (long (:ae f))))))
+                                    ;; (the declarator's name, before the parameter list's open parenthesis, kept: its later
+                                    ;; `func<void>(0)` no template-id, so no cascade of a template's declaration to hold back)
+                                    (when-let [^java.util.HashSet vs (stv p VOIDS)]
+                                      (loop [j (dec (long save)) d 0]
+                                        (when (>= j 0)
+                                          (let [^T t (tok-at p j)]
+                                            (cond (t= t ")") (recur (dec j) (inc d))
+                                                  (and (t= t "(") (pos? d)) (recur (dec j) (dec d))
+                                                  (t= t "(") (let [^T n (tok-at p (dec j))] (when (identical? :id (.-k n)) (.add vs (.-s n))))
+                                                  (or (t= t ";") (t= t "{") (t= t "}")) nil
+                                                  :else (recur (dec j) d))))))
+                                    (perr p (str "need 'typename' before '" (name-str p qn) "' because '" (:s f) "' is a dependent scope"))))
                                 (recur (assoc ds :type (pack-indexed p {:t :n :s (name-str p qn) :ent e :qn qn})) words))
               (and (concept-ent? e) (or (is? p "auto") (and (is? p "decltype") (is-at? p 2 "auto"))))
               (let [cn (name-str p qn)]
@@ -5646,6 +5681,23 @@
                                                     "constructor delegation follows mem-initializer"))))
             (mapv #(dissoc % :_mb) out))))))
 
+(defn- qtmpl-count
+  "The template headers a qualified declarator-id's qualifier takes: its template-ids, less a first one naming an explicit
+  specialization defined (cpp-read-tail2: [temp.expl.spec]/5, a member of an explicitly specialized class is defined as one of
+  an ordinary class, so `template <class U> void A<char>::g()` is a member template's definition, its header g's;
+  template/memfriend7.C)."
+  [^P p qn]
+  (let [ps (vec (butlast (:parts qn)))]
+    (count (filter (fn [i] (let [part (ps i)]
+                             (and (:args part)
+                                  (not (and (zero? (long i)) (not (:g qn))
+                                            (let [e (lookup (scope p) (:s part))
+                                                  ^java.util.IdentityHashMap m (stv p SPECS)]
+                                              (when (and m (map? e) (:scope e))
+                                                (when-let [^HashMap byargs (.get m (:scope e))]
+                                                  (.get byargs (mapv #(arg-str p %) (:args part)))))))))))
+                   (range (count ps))))))
+
 (defn- spec-of-qualifier
   "queue 380 (W3d): the entity of the explicit specialization a qualified declarator-id's qualifier names, X<char> of
   `X<char>::f`, when one was defined ([temp.expl.spec]: its members' definitions are looked up in the specialization's
@@ -6756,6 +6808,10 @@
                            (let [names (set (map #(str/replace (str %) #"\.\.\.$" "") (:names tmpl)))
                                  q (first parts)
                                  q0 (lookup (scope p) (:s q))
+                                 ;; (cpp-read-tail2: the member of the explicit specialization the qualifier names when one is defined,
+                                 ;; spec-of-qualifier: `template <class U> void A<char>::g()` of A<char>'s member template g, not the
+                                 ;; primary's g; template/memfriend7.C)
+                                 q0 (if (map? q0) (spec-of-qualifier p {:parts [q lp]} q0) q0)
                                  m (when (and (map? q0) (:tmpl q0) (:scope q0)) (sc/find-in (:scope q0) (:s lp)))]
                              (and (map? m) (not (:tmpl m)) (#{:var :fn} (:k m))
                                   (not-any? (fn [a] (some (fn [i] (contains? names (ts (tok-at p i)))) (range (long (:b a)) (inc (long (:e a))))))
@@ -7051,7 +7107,7 @@
                   n (node p kind (:b ds) e
                           (cond-> {:name (fn-name p lp ctor guide) :loc (loc p ni) :type {:qualType fqt}
                                    :inner (vec (concat (:params fs) inits (when body [body]) (:attrs ds) (:attrs d) (:attrs (:m fs)) as1 virts as2))
-                                   :_qtmpl (count (filter :args (butlast (:parts qn))))}
+                                   :_qtmpl (qtmpl-count p qn)}
                             (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
                             (:inline ds) (assoc :inline true)
                             (:constexpr ds) (assoc :constexpr true)
@@ -7241,7 +7297,7 @@
                       (node p "VarDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
                                      :inner (vec (concat (:attrs ds) (:attrs d) as1 (when x [x])))
-                                     :_qtmpl (count (filter :args (butlast (:parts qn))))}
+                                     :_qtmpl (qtmpl-count p qn)}
                               (and (:undeclared-type ds) (= ctx :block)) (assoc :_undecltype true)
                               (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
                               (:inline ds) (assoc :inline true)
@@ -9231,9 +9287,9 @@
   ([toks main src year gnu] (parse-unit toks main src year gnu nil))
   ([^objects toks ^String main ^String src ^long year gnu cache-parts]
   (let [root (sc/new-scope :ns nil {:k :ns :name ""})
-        p (P. toks (alength toks) (long-array 1) (object-array 17) main src year gnu)]
+        p (P. toks (alength toks) (long-array 1) (object-array 18) main src year gnu)]
     (st! p SCOPE root) (st! p ROOT root) (st! p SKIM false) (st! p MTMPL (HashSet.)) (st! p DECLINES 0) (st! p GTOP true)
-    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.))
+    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))
     (doseq [nm builtin-types] (sc/declare! root {:k :type :name nm}))
     (lexical-diags! p)
     ;; clang's builtin templates (BuiltinTemplateDecl: __type_pack_element<N, T...>, __make_integer_seq<Seq, T, N>), names in
