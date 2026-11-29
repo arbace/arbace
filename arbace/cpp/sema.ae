@@ -214,7 +214,11 @@
 ;; global namespace), no block or parameter scope declaring the name; qualified, in a namespace. Judged only when every
 ;; declaration found is a variable, or every one a type the checker knows whole (cx-type-key), or (unqualified) every one a
 ;; namespace; and two of them differ. A namespace-scope directive at or after *cutoff* is not in force yet.
-(def ^:dynamic *cx-udir-pos* nil) ; IdentityHashMap: a scope's :usings list -> IdentityHashMap {nominee's :names -> the directive's position}
+(def ^:dynamic *cx-udir-pos* nil)
+;; (cpp-sema-rest: an elaborated-type-specifier's lookup is type-only, [basic.lookup.elab]/1 (C++23 [basic.lookup.general]/4's
+;; type-only lookup): the sets below judged on their types alone, a variable of the name ignored -- lookup/using17.C's `struct S
+;; s;` of ::S and M::S, `int S` beside them; lookup/using16.C's `struct ::S s;` of M::S and N::S)
+(def ^:dynamic *cx-type-only* false) ; IdentityHashMap: a scope's :usings list -> IdentityHashMap {nominee's :names -> the directive's position}
 
 (declare cx-type-key lookup-qualified lookup check-type-access! class-id cx-incomplete-cls cx-type-friend? cx-qual-type-access! cx-qual-type-names cx-sub-classes cx-access-ok? cx-const-default-constructible?)
 
@@ -263,7 +267,8 @@
         ;; however its later declaration's error left them -- init/array32.C's `extern int x[];` then `int x[] = 0;` --: no
         ;; ambiguity among them, only across the nominated namespaces)
         (let [own1 (fn [s] (let [es (cx-own s nm)] (if (and (> (count es) 1) (every? #(= :var (:e %)) es)) [(first es)] es)))
-              es (into (own1 root) (mapcat own1 us))]
+              es (into (own1 root) (mapcat own1 us))
+              es (if *cx-type-only* (filterv #(= :type (:e %)) es) es)]
           (when (cx-ambiguous-set? es true)
             (fail :ambiguous "reference to '" nm "' is ambiguous")))))))
 
@@ -437,7 +442,7 @@
 (defn- cx-qualified-ambiguous!
   [x ^String nm]
   (when (= :ns (:kind x))
-    (when (cx-ambiguous-set? (cx-qualified-set x nm (java.util.IdentityHashMap.)) false)
+    (when (cx-ambiguous-set? (cond->> (cx-qualified-set x nm (java.util.IdentityHashMap.)) *cx-type-only* (filterv #(= :type (:e %)))) false)
       (fail :ambiguous "reference to '" nm "' is ambiguous"))))
 
 (defn lookup
@@ -1319,6 +1324,15 @@
                            simple (when (and (symbol? x) (not (builtin-syms x)) (= 1 (count (name-parts x)))) (first (name-parts x)))]
                        (or (when (and simple (not (checking?)))
                              (some-> (loop [s scope] (when s (or (type-entity (find-here s simple true)) (recur (:parent s))))) :ty))
+                           ;; (cpp-sema-rest: the name's lookup type-only, *cx-type-only*: `struct S` unqualified, `struct ::S` in the
+                           ;; global namespace)
+                           (when (checking?)
+                             (binding [*cx-type-only* true]
+                               (cond (and (symbol? x) (not (builtin-syms x)) (= 1 (count (name-parts x))))
+                                     (cx-unqualified-ambiguous! scope (name x))
+                                     (and (seq? x) (= 'cpp/global (first x)) (symbol? (second x)) (nil? (namespace (second x))) (not (builtin-syms (second x))))
+                                     (cx-qualified-ambiguous! (loop [s scope] (if (:parent s) (recur (:parent s)) s)) (name (second x)))
+                                     :else nil)))
                            (if (and simple (#{'struct 'class 'union "struct" "class" "union"} (second f)))
                              ;; (cpp-rt-own: a class key and a name no declaration names declare an incomplete class in the smallest
                              ;; namespace or block scope holding it, [basic.scope.pdecl]/7.2: libcpp's symtab.h `typedef int (*ht_cb)
@@ -11392,6 +11406,16 @@
           (:ty (first es)))))))
 
 (defn- name-expr [ctx n]
+  ;; (cpp-sema-rest, the checker: an unqualified conversion-function-id `operator int` in a member function names a conversion
+  ;; function of its class found by class member lookup, [class.conv.fct]/1, [class.member.lookup]/1; a class and bases with
+  ;; none, nor a template of one, declare no such member: GCC's "'operator int' not defined", template/conv4.C's D::Foo)
+  (when-let [ct (and (checking?) (:_convid n) (= "" (get-in n [:referencedDecl :name])) (empty? (second (ref-qualifier n)))
+                     (not (first (ref-qualifier n))) (not (header-node? n)) (not (:lambda ctx)) (:this-type ctx))]
+    (when-let [c (some-> (class-id (:to ct)) abi/cls)]
+      (when (and (:complete c) (not (:lambda c)) (not (:tmpl c)) (not (:targs c)) (not (:header c))
+                 (every? #(let [b (abi/cls (:cls %))] (and b (:complete b) (not (:header b)))) (:bases c))
+                 (empty? (conv-fns (:id c))) (empty? (conv-tmpls (:id c))))
+        (fail :name "'operator " (:_convid n) "' is not defined (no conversion function of '" (:name c) "')"))))
   ;; (cpp-def2: a name a failed block-scope using-declaration of a template's specialization left undeclared)
   (when (and (checking?) (not (:explicitTemplateArgs n)) (empty? (second (ref-qualifier n))) (not (first (ref-qualifier n)))
              (= :cx-bad-using (:e (first (lookup (:scope ctx) (get-in n [:referencedDecl :name]))))))
