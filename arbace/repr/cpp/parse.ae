@@ -7875,7 +7875,22 @@
                   ty (if (and (:constexpr ds) (not field) (not (#{:lr :rr} (:t ty)))) (with-cv ty true nil) ty)
                   ;; (CP294 (a): the declarator's unknown GNU attributes, and the declaration-specifiers' for the first)
                   ga (vec (concat (when (empty? out) (gattrs-in p (long (or (:gb ds) (:b ds))) (dec (long (:b d))))) (gattrs-in p (:b d) (last-ix p))))
-                  n (if field
+                  ;; (cpp-sema-rest4: [dcl.fct]/? (C++23 [dcl.fct]/16), a typedef of function type declares a function, not an object:
+                  ;; `FIC f;` in a class a member function, at namespace scope a function, cv on the function type ignored ([dcl.fct]/9);
+                  ;; its node the function's declaration, the qualifiers in its type -- cpp0x/ref-qual7.C's `F f;` of `typedef void F()
+                  ;; &;`, other/cv_func.C, cv_func4.C)
+                  fnty (when (and nm (nil? x) (nil? bits) (not (:typedef ds)) (not (:friend ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                                  (empty? (mapcat :ptrs (name-chain d))) (empty? (mapcat :sufs (name-chain d))) (= 1 (count (:parts qn))))
+                         (let [tt (if (= :n (:t ty)) (or (:ty (:ent ty)) ty) ty)]
+                           (when (and (map? tt) (= :f (:t tt))) tt)))
+                  n (cond
+                      fnty
+                      (node p (if (= ctx :member) "CXXMethodDecl" "FunctionDecl") (:b ds) e
+                            (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
+                                     :_qtmpl (qtmpl-count p qn)}
+                              (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
+                              (:inline ds) (assoc :inline true)))
+                      field
                       (node p "FieldDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
                                      :inner (vec (concat (when bits [bits]) (when x [x]) (:attrs ds) (:attrs d) as1))}
@@ -7883,6 +7898,7 @@
                               bits (assoc :isBitfield true)
                               x (assoc :hasInClassInitializer true)
                               (seq ga) (assoc :_gattrs ga)))
+                      :else
                       (node p "VarDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
                                      :inner (vec (concat (:attrs ds) (:attrs d) as1 (when x [x])))
@@ -7911,7 +7927,8 @@
                               (and *full-headers* (:q qn) (> (count (:parts qn)) 1) (:i (first (:parts qn))))
                               (assoc :_qual (tok-text p (long (:i (first (:parts qn)))) (dec (long ni))))
                               (seq ga) (assoc :_gattrs ga))))]
-              (when (and nm (nil? (:args lp)) (not (and (:undeclared-type ds) (= ctx :block)))) (declare! p (cond-> {:k :var :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ty ty :vat ni}
+              (when fnty (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
+              (when (and nm (nil? (:args lp)) (not fnty) (not (and (:undeclared-type ds) (= ctx :block)))) (declare! p (cond-> {:k :var :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ty ty :vat ni}
                                                              ;; (cpp-indep3: a variable template's parameters, for parse-template-args' count)
                                                              (and tmpl (pos? (long (:n tmpl))) (seq (:params tmpl))) (assoc :tps (:params tmpl))
                                                              (and (= :auto (:t ty)) (= "LambdaExpr" (:kind x))) (assoc :closure true)
