@@ -15060,8 +15060,8 @@ arbace/repr/cpp/diag.ae, arbace/repr/cpp/parse.ae (`914ee72c5`):
   in the bindings of the specialization's instantiation), and a qualified lookup into the class -- a typename-specifier's last name,
   `typename d::e`, or a nested-name-specifier's class -- instantiates its definition then (cx-ondemand-complete!); the later defining
   declaration is that class, not a second definition (:cx-ondemand-done). Before, the class stayed incomplete there and the lookup's
-  failure dropped the partial specialization: by hand, `b<i, a<typename i::e>>`'s `long c` was taken for the primary's `int c` (a
-  false "cannot convert long* to int*" became g++'s and the own front end's same reading). The narrow trigger (no first look of
+  failure dropped the partial specialization: by hand, with i defining e, the primary's `int c` was taken for `b<i, a<typename
+  i::e>>`'s `long c`, so `long* q = (h<char>::j*)0;` was a false "cannot convert" (g++ accepts it); now j is long, as g++ reads it. The narrow trigger (no first look of
   abi's cls) keeps a class only named, `g<f<i>>`, from being instantiated: [temp.inst]/2's naming needs no complete type.
 - A member not instantiated yet named in that definition. The specialization's typedefs and aliases whose declarations are under
   instantiation are held (*cx-members-in-progress*, passed to the on-demand definition as it runs, not as at the forward
