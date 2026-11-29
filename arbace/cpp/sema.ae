@@ -16855,7 +16855,12 @@
     (swap! *vars* assoc id v)
     id))
 
-(defn- has-auto? [t] (cond (= :auto (:k t)) true (#{:ref :rref :ptr} (:k t)) (has-auto? (:to t)) :else false))
+(defn- has-auto? [t] (cond (= :auto (:k t)) true
+                           (#{:ref :rref :ptr} (:k t)) (or (has-auto? (:to t))
+                                                           ;; (cpp-sema-rest3, the checker: CWG 2397's array of a placeholder type under a
+                                                           ;; pointer or reference, `auto (*p)[3]`)
+                                                           (and (checking?) (= :arr (:k (:to t))) (has-auto? (:of (:to t)))))
+                           :else false))
 
 (declare deduce-auto)
 
@@ -16933,6 +16938,13 @@
             (abi/lref (:ty e))
           (if (and (= :auto (:k (:to t))) (= :lv (:cat e))) (abi/lref (:ty e)) (assoc t :to (if (= :auto (:k (:to t))) (:ty e) (deduce-auto (:to t) e)))))
     :ptr (assoc t :to (let [pt (:to (abi/unq (:ty (rv e))))] (if (= :auto (:k (:to t))) (cond-> pt (:c (:to t)) (assoc :c true)) (deduce-auto (:to t) {:op :deref :ty pt :cat :lv}))))
+    ;; (cpp-sema-rest3, the checker: CWG 2397, an array of a placeholder type under a pointer or reference declarator, `auto (*p)[3]`,
+    ;; `auto (&r)[3]`: its elements' type deduced from the initializer's array of the same bound, [temp.deduct.call]/3 with
+    ;; [dcl.type.auto.deduct]/4; cpp23/auto-array2.C)
+    :arr (let [at (abi/unq (abi/non-ref (:ty e)))]
+           (if (and (checking?) (abi/arr? at) (or (nil? (:n t)) (= (:n t) (:n at))))
+             (assoc t :n (or (:n t) (:n at)) :of (deduce-auto (:of t) {:op :deref :ty (:of at) :cat :lv}))
+             t))
     t)))
 
 (defn- cx-array-paren!
