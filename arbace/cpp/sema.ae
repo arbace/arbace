@@ -4768,7 +4768,23 @@
                               _ (when (and (checking?) (:mutable k) (map? ft) (not (header-node? k))
                                            (or (abi/ref? ft) (:c ft) (and (abi/arr? ft) (:c (loop [t ft] (if (abi/arr? t) (recur (:of t)) t))))))
                                   (throw (ex-info (str "codegen: '" (:name k) "' cannot be declared 'mutable'") {:codegen/refused :decl})))
-                              bits (when (:isBitfield k) (const-int cs (first (kids k))))
+                              bits (when (:isBitfield k)
+                                     (if (and (checking?) *on-refusal* (not (header-node? k)))
+                                       ;; (cpp-last-f, the checker: [class.bit]/1, the width an integral constant expression: one
+                                       ;; whose evaluation is surely no constant -- a specialization's `V ? 7 : a = 3` for V false
+                                       ;; modifies a, [expr.const]/5.16 -- is GCC's "width not an integer constant", at the member,
+                                       ;; the member kept as no bit-field and the class going on, its later members' errors
+                                       ;; reported; cpp2a/bitfield2.C's U<false, 10>)
+                                       (try (const-int cs (first (kids k)))
+                                            (catch arbace.lang.ExceptionInfo x
+                                              (if (or (:cx/sure (ex-data x)) (= :assign (:codegen/refused (ex-data x))))
+                                                (do (when-not (= :assign (:codegen/refused (ex-data x)))
+                                                      (*on-refusal* (ex-info (str "codegen: bit-field width not an integer constant (" (.getMessage x) ")")
+                                                                             {:codegen/refused :bitfield-width :cx/node k})
+                                                                    k))
+                                                    nil)
+                                                (throw x))))
+                                       (const-int cs (first (kids k)))))
                               ;; (cpp-sema-types, the checker: [class.bit]/1, a bit-field's width is not negative, and zero only for
                               ;; an unnamed bit-field: GCC's "negative width in bit-field 'x'", "zero width for bit-field 'x'", at
                               ;; the member; a specialization's too, its width from the template's arguments, template/bitfield2.C)
@@ -4782,7 +4798,7 @@
                                   (*on-refusal* (ex-info (str "codegen: " (if (neg? (long bits)) "negative width in" "zero width for") " bit-field '" (:name k) "'")
                                                          {:codegen/refused :bitfield-width :cx/node k})
                                                 k))
-                              init (when (:hasInClassInitializer k) (if bits (second (kids k)) (first (kids k))))]
+                              init (when (:hasInClassInitializer k) (if (:isBitfield k) (second (kids k)) (first (kids k))))]
                           (abi/update-cls! id update :fields conj (cond-> {:name (:name k) :ty ft :init init :access @access :i i :bits bits
                                                                             :anon (boolean (and (nil? (:name k)) (not bits)))
                                                                             ;; (queue 387: `mutable`, which the parser's FieldDecl carries and
@@ -6448,7 +6464,16 @@
   its floating labels, `enum?` false). The analysis goes on."
   [scope n what & [enum?]]
   (when (and (checking?) (map? n))
-    (let [t (try (abi/unq (:ty (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} n)))) (catch arbace.lang.ExceptionInfo _ nil))]
+    (let [t (try (abi/unq (:ty (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} n))))
+                 (catch arbace.lang.ExceptionInfo x
+                   ;; (cpp-last-f: a bit-field's width is the longest token sequence that forms a constant-expression,
+                   ;; [class.mem.general]/14 (C++23), so `int i : true ? 10 : b = 6;` has `b = 6` as the conditional's third
+                   ;; operand ([expr.cond]: an assignment-expression), whose left operand is no modifiable lvalue for a const b,
+                   ;; [expr.assign]/1: GCC's "assignment of read-only variable 'b'", whichever operand is evaluated;
+                   ;; cpp2a/bitfield2.C)
+                   (when (and (= what "a bit-field's width") (= :assign (:codegen/refused (ex-data x))) *on-refusal*)
+                     (*on-refusal* (if (:cx/node (ex-data x)) x (ex-info (.getMessage x) (assoc (ex-data x) :cx/node n))) n))
+                   nil))]
       (when (and (map? t) (or (abi/floating? t) (and (not= false enum?) (abi/enum? t) (:scoped (abi/enm (:id t))))))
         (*on-refusal* (ex-info (str "codegen: could not convert an expression of type " (if (abi/floating? t) "floating" "scoped enumeration")
                                     " to an integral type in a converted constant expression (" what ")")
@@ -19975,6 +20000,18 @@
                                                          (throw (if (and (checking?) (= :ambiguous (:codegen/refused (ex-data x))) (not (:cx/node (ex-data x))))
                                                                   (ex-info (.getMessage x) (assoc (ex-data x) :cx/node h))
                                                                   x))))
+                                               ;; (cpp-last-f, the checker: a noexcept-specifier in the handler's type, `catch (int ()
+                                               ;; noexcept (e))`, its constant-expression part of the program, [except.spec]/2: its
+                                               ;; operand analyzed as a function type's is, noexcept-of's, before the handler's
+                                               ;; initialization -- a statement expression's `union b a;` of an incomplete b,
+                                               ;; [basic.def]/5, eh/pr84968.C)
+                                               _ (when (checking?)
+                                                   (let [qt (str (get-in vd [:type :qualType]))]
+                                                     (when (re-find #"\bnoexcept\s*\(" qt)
+                                                       (let [nx (atom nil)]
+                                                         (binding [*cx-nx-error* nx] (noexcept-of (:scope c) qt))
+                                                         (when-let [[ex x] @nx]
+                                                           (throw (if (:cx/node (ex-data ex)) ex (ex-info (.getMessage ^Throwable ex) (assoc (ex-data ex) :cx/node x)))))))))
                                                t (:ty (var* id))
                                                ;; (queue 570, the checker: a handler of a variably modified type, [except.handle]/1:
                                                ;; GCC's "cannot catch type 'int (*)[i]' of variable size"; ext/vla4.C)
@@ -21017,6 +21054,35 @@
                 (:fields c))
           (some (fn [b] (let [x (get o [:b (:cls b)])] (when (and (map? x) (::cls x)) (cx-indeterminate-member x)))) (:bases c))))))
 
+(defn- ce-init-self
+  "cpp-last-f (the checker): the value the aggregate initializer `i` gives the variable `vid` of type `t` whose initializer reads
+  the variable itself (`constexpr A a1 = { 0, a1.ar[0] };`): [dcl.init.aggr]/7, the elements copy-initialized in order, each a
+  full-expression, so the object is filled element by element in a cell of its own that the variable's name refers to, an
+  element read before its initialization indeterminate -- [basic.life]/1 and /7 with [expr.const]/5.9 (C++11 [expr.const]/2: an
+  lvalue-to-rvalue conversion of an object not yet initialized), ce-get's sure error -- and one initialized before it its value."
+  [t i vid]
+  (let [cell (atom nil)
+        env {vid cell}
+        put! (fn [path v] (if (empty? path) (reset! cell v) (swap! cell assoc-in path v)))
+        into! (fn into! [path t i]
+                (let [u (abi/unq (abi/non-ref t))]
+                  (cond
+                    (and (= :list (:i i)) (:cls i) (not (some :agg-this (:items i))))
+                    (let [cid (:cls i) c (abi/cls cid) items (:items i) fu (:fields-used i)
+                          nb (- (count items) (count fu))]
+                      (put! path {::cls cid})
+                      (doseq [[b it] (map vector (take nb (:bases c)) items)] (into! (conj path [:b (:cls b)]) {:k :class :id (:cls b)} it))
+                      (doseq [[fi it] (map vector fu (drop nb items))] (into! (conj path fi) (:ty (nth (:fields c) fi)) it)))
+                    (and (= :list (:i i)) u (abi/arr? u) (:n u) (not (abi/ref? t)))
+                    (let [el (:of u) n (long (:n u)) items (:items i)]
+                      (put! path (vec (repeat n nil)))
+                      (doseq [[k it] (map-indexed vector (take n items))] (into! (conj path k) el it))
+                      (doseq [k (range (count items) n)]
+                        (put! (conj path k) (if (:fill i) (ce-store el (ce-init el (:fill i) env)) (ce-zero-of el)))))
+                    :else (put! path (ce-store t (ce-init t i env))))))]
+    (into! [] t i)
+    (ce-made @cell cell)))
+
 (defn cx-check-constant!
   "CX12 (the checker): a constexpr variable's scalar initializer `i` evaluated ([dcl.constexpr]/10: a constant
   expression); an evaluation the program's own operation makes not constant (ub!) diagnosed at that operation, clang's
@@ -21042,6 +21108,16 @@
         (throw (ex-info (str "codegen: constexpr variable '" (:name v) "' must be initialized by a constant expression ("
                              (if imm "constant" "immediate") " evaluation returns address of immediate function '" (:name (or imm inv)) "')")
                         {:codegen/refused :constexpr :cx/node {:range (:cx-range v)}})))))
+  ;; (cpp-last-f: a block-scope constexpr std::initializer_list<E> of automatic storage duration from a non-empty braced list:
+  ;; its backing array is an object whose lifetime is the initializer_list object's, [dcl.init.list]/6, so of automatic storage
+  ;; duration, and the object's value holds that array's address -- no address constant expression (C++11 [expr.const]/3-4),
+  ;; no permitted result of a constant expression (C++20 [expr.const]/13: a pointer to an object of static storage duration):
+  ;; GCC's "... is not a constant expression" at the variable, a function template's specialization's too;
+  ;; cpp0x/constexpr-initlist11a.C)
+  (when (and (checking?) (:cx-constexpr v) (= :local (:storage v)) (= :expr (:i i)) (= :std-init-list (:op (:e i)))
+             (pos? (long (or (:n (:e i)) 0))))
+    (cx-sure-error! v (ex-info "not a constant: a std::initializer_list's backing array of automatic storage duration is not a constant expression"
+                               {:codegen/not-constant true :cx/sure true})))
   ;; (cpp-sweep: [expr.const]/13, a reference variable of thread storage duration bound to a temporary, which shares its
   ;; storage: no constant initializer, the address of an object of thread storage duration no permitted result:
   ;; cpp2a/constinit5.C's T::r2)
@@ -21094,7 +21170,11 @@
   (when (and (checking?) (or (:cx-constexpr v) (:cx-constinit v)) (#{:ctor :zero-then :list :copy :expr} (:i i))
              (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))
     (try (binding [*ce-manifest* true *ce-point* (:cx-range v) *ce-steps* (atom 0) *ce-wide* true *ce-const* (atom #{}) *ce-pos* (atom nil) *ce-dead* (atom #{}) *ce-temps* (atom [])]
-           (let [o (ce-init (:ty v) i {})]
+           (let [o (if (and (:id v) (= :list (:i i))
+                            (some #(and (map? %) (= :var (:op %)) (= (:id v) (:id %))) (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) i)))
+                     ;; (cpp-last-f: an initializer reading the variable itself, ce-init-self: cpp0x/constexpr-array12.C)
+                     (ce-init-self (:ty v) i (:id v))
+                     (ce-init (:ty v) i {}))]
              ;; (cpp-sweep: [expr.const]/13-14, a constant expression's object has no indeterminate subobject: a scalar member
              ;; of a non-union class a constexpr constructor left uninitialized makes the variable's initializer no constant
              ;; expression, GCC's error at the variable; cpp2a/constexpr-init1.C's s2)
