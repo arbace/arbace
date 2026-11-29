@@ -4929,6 +4929,14 @@
                                              (some (fn [o] (and (#{:var :fn} (:e o)) (or (= :var (:e e)) (= :var (:e o)))
                                                                 (not= [(:e o) (:id o)] [(:e e) (:id e)])))
                                                    (.get ^java.util.HashMap (:names scope) (last parts)))))
+                                es)
+                          ;; (cpp-sema-rest3: and a class it introduces beside another class of the name the scope declares itself,
+                          ;; [basic.scope.scope]/4: lookup/builtin4.C's `using std::abort;` after `union abort;`)
+                          (some (fn [e] (and (= :type (:e e)) (class-id (:ty e))
+                                             (some (fn [o] (and (= :type (:e o)) (not (:cx-using o)) (class-id (:ty o))
+                                                                (not= (class-id (:ty o)) (class-id (:ty e)))
+                                                                (not (:header (abi/cls (class-id (:ty o)))))))
+                                                   (.get ^java.util.HashMap (:names scope) (last parts)))))
                                 es))
                       (swap! *order* conj [:cx-error (ex-info (str "codegen: '" (last parts) "' conflicts with a previous declaration (a using-declaration)")
                                                               {:codegen/refused :redecl :cx/node n})])))))
@@ -13199,6 +13207,9 @@
    "__builtin_fpclassify" :fpclassify
    "__builtin_alloca" :alloca
    "__builtin_clear_padding" :clear-padding
+   ;; (cpp-sema-rest3, the checker: [ptr.launder]/3, std::launder(p) is p: its constant evaluation the pointer's,
+   ;; diagnostic/constexpr3.C's `__builtin_launder (&i)` of a local)
+   "__builtin_launder" :launder
    ;; (cpp-tzdb: x86's spin-wait hint, <bits/atomic_wait.h>'s __thread_relax, clang's llvm.x86.sse2.pause, which the lowering drops)
    "__builtin_ia32_pause" :pause
    ;; (n-cpp-eval: GCC's __builtin_shuffle of GNU vectors, g++.dg's torture/vshuf-*.C)
@@ -15661,6 +15672,12 @@
           {:op :bitop :which which :e (convert-scalar x t false) :fb fb :ty (if (= :bswap which) t abi/int*) :cat :pr})
       (case b
         :expect (convert-scalar (rv (analyze ctx (second (kids n)))) abi/long* false)
+        :launder (if (and (checking?) (= 2 (count (kids n))))
+                   (let [x (rv (analyze ctx (second (kids n))))]
+                     (if (and (abi/ptr? (abi/unq (:ty x))) (not (abi/void? (:to (abi/unq (:ty x))))) (not (abi/fn? (:to (abi/unq (:ty x))))))
+                       x
+                       (fail :name "unknown name __builtin_launder")))
+                   (fail :name "unknown name __builtin_launder"))
         :fconst (let [nm (get-in (first (kids n)) [:referencedDecl :name]) [stem t] (fp-builtin nm)]
                   (if (= stem "nan")
                     (let [a (loop [a (second (kids n))] (if (#{"ImplicitCastExpr" "ParenExpr"} (:kind a)) (recur (first (kids a))) a))

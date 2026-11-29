@@ -6070,6 +6070,29 @@
 
 (swap! checks conj priority-scoped-enum)
 
+;; cpp-sema-rest3: [class.pre]/3, a class-head-name with a nested-name-specifier defines a class previously declared in the class or
+;; namespace it names, the class-specifier appearing in a namespace enclosing that declaration: a block scope encloses none, so a
+;; qualified class defined in a function's body is GCC's "declaration of 'struct N::A' in 'int N::f()' which does not enclose 'N'"
+;; (parse/class1.C's `struct N::A { ... };` in N::f).
+(defn local-qualified-class
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)]
+    (walk-kinds #{"CXXRecordDecl"}
+                (fn [n parent]
+                  (when (and (:completeDefinition n) (= "DeclStmt" (:kind parent)))
+                    (let [b (get-in n [:range :begin :offset]) l (get-in n [:loc :offset])]
+                      (when (and (integer? b) (integer? l) (< (long b) (long l) (.length src))
+                                 (= main (or (get-in n [:range :begin :file]) main))
+                                 (re-matches #"(?s)\s*(?:struct|class|union)\s+(?:\[\[.*?\]\]\s*)?(?:::)?\s*[A-Za-z_]\w*(?:\s*<[^{;]*>)?\s*::\s*(?:[A-Za-z_]\w*\s*::\s*)*"
+                                             (subs src (int b) (int l))))
+                        (let [[ln c] (line-col starts (long l))]
+                          (.add out {:line ln :col c :kind :error :rule :class-head
+                                     :msg (str "declaration of '" (:name n) "' in a block scope, which does not enclose the class's previous declaration")}))))))
+                (:nodes u) nil)
+    (vec out)))
+
+(swap! checks conj local-qualified-class)
+
 ;; cpp-sema-rest: [dcl.fct.default]/4, in a function's declaration each parameter after one with a default argument has one,
 ;; (cpp-sema-rest (2): and none is given a default argument again)
 ;; supplied in this or a previous declaration in the same scope: a redeclaration's, a member's out-of-class definition's
