@@ -1093,6 +1093,8 @@
                         (when-not (string? ty) (unsupported (str "store of a scalar from " (pr-str val))))
                         (cond
                           (and (:bool sc) (boolean? v)) (emit! bb (list 'store ['i8 (if v 1 0)] ['ptr ptr] :align align))
+                          ;; (queue 600: a flag already in its memory form, cxchg's)
+                          (and (:bool sc) (= ty "i8")) (emit! bb (list 'store ['i8 v] ['ptr ptr] :align align))
                           (:bool sc) (let [z (fresh!)]
                                        (emit! bb (list '= z (list 'zext (symbol ty) v 'i8)))
                                        (emit! bb (list 'store ['i8 z] ['ptr ptr] :align align)))
@@ -2477,7 +2479,8 @@
                                            (if-let [[_ op] (re-matches #"atomic_(load|store|fence|singlethreadfence|cxchg|cxchgweak|xchg|xadd|xsub|and|nand|or|xor|max|min|umax|umin)" intrinsic)]
                                              (let [ords (mapv (fn [[_ o]] (case o "Relaxed" :monotonic "Release" :release "Acquire" :acquire "AcqRel" :acq_rel "SeqCst" :seq_cst
                                                                             (unsupported (str intrinsic " ordering " o))))
-                                                              (re-seq #"AtomicOrdering::(\w+)" (str (second f))))
+                                                              ;; (queue 600: an instance's text names them by core's alias, `atomic_load::<u32, AO::Acquire>`)
+                                                              (re-seq #"(?:AtomicOrdering|AO)::(\w+)" (str (second f))))
                                                    ord (or (first ords) (unsupported (str intrinsic " without an ordering")))
                                                    el-of (fn [o] (layout lt (second (ty-struct (ty-of o)))))
                                                    sc-of (fn [l] (or (:scalar l) (unsupported (str intrinsic " of a non-scalar"))))
@@ -2502,7 +2505,13 @@
                                                                           true (concat [:align (:size el)]))))
                                                    (emit! bb (list '= v (list 'extractvalue [rt c] 0)))
                                                    (emit! bb (list '= ok (list 'extractvalue [rt c] 1)))
-                                                   (assign! bb dest {:pair [{:ty (:imm sc) :v v} {:ty "i1" :v ok}]}))
+                                                   ;; (queue 600: rustc's from_immediate of the success flag, its zext to i8 before the
+                                                   ;; result's stores, when the result is a place)
+                                                   (if (and (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
+                                                     (assign! bb dest {:pair [{:ty (:imm sc) :v v} {:ty "i1" :v ok}]})
+                                                     (let [z (fresh!)]
+                                                       (emit! bb (list '= z (list 'zext 'i1 ok 'i8)))
+                                                       (assign! bb dest {:pair [{:ty (:imm sc) :v v} {:ty "i8" :v z}]}))))
                                                  (let [p (operand! bb (first args)) v (operand! bb (second args)) el (el-of (first args)) sc (sc-of el)
                                                        r (fresh!)
                                                        k (case op "xchg" :xchg "xadd" :add "xsub" :sub "and" :and "nand" :nand "or" :or "xor" :xor
