@@ -120,15 +120,28 @@
   (reify java.util.function.Function
     (apply [_ x]
       (let [^objects x x op (aget x 0) a (aget x 1) b (aget x 2)]
-        (host!)
-        (long (case op
-                "sigaction" ((resolve 'go.ocaml.o2jhost/Sigaction) a b)
-                "sigwait" ((resolve 'go.ocaml.o2jhost/Sigwait))
-                "kill" ((resolve 'go.ocaml.o2jhost/Kill) a b)
-                ;; (oc-tail-1129) Unix.execv's request (HostSys/lightExec): returns only when the exec failed, its errno
-                "exec" ((resolve 'go.ocaml.o2jhost/Exec) a)))))))
+        (if (= op "gccount")
+          ;; (oc-speed-1129) Go's completed collections (memwatch.ae's NumGC), -1 without it; host.ae not loaded for it
+          (long (if-let [f (resolve 'go.ocaml.o2jmem/NumGC)] (f) -1))
+          (do (host!)
+              (long (case op
+                      "sigaction" ((resolve 'go.ocaml.o2jhost/Sigaction) a b)
+                      "sigwait" ((resolve 'go.ocaml.o2jhost/Sigwait))
+                      "kill" ((resolve 'go.ocaml.o2jhost/Kill) a b)
+                      ;; (oc-tail-1129) Unix.execv's request (HostSys/lightExec): returns only when the exec failed, its errno
+                      "exec" ((resolve 'go.ocaml.o2jhost/Exec) a)))))))))
 
 (defn- set-host! [] ((eval '(fn [f] (ocaml.rt.HostSys/setLight f))) (light-host)))
+
+;; (oc-speed-1129) the memory limit raised with the live heap (test/ocaml/o2j/memwatch.ae): started before the units are defined, whose
+;; load is most of a large program's live heap; O2J_MEM_HEADROOM MiB at most above it (default 2048, 0: none)
+(def ^:private memwatch-file (str (.getParent (File. ^String *file*)) "/memwatch.ae"))
+
+(defn- mem-watch! []
+  (let [h (Long/parseLong (or (System/getenv "O2J_MEM_HEADROOM") "2048"))]
+    (binding [*ns* *ns*] (load-file memwatch-file))
+    (when (pos? h)
+      ((resolve 'go.ocaml.o2jmem/Watch) h))))
 
 ;; O2J_READY_FILE (bin/oi's o2j_alone, a run hook's program): the program's load is not its time. The host loaded and the units
 ;; defined, the file is written before the program's main starts; the hook's sleep waits for it (bin/oi's hook_sleep: a run hook's
@@ -141,7 +154,8 @@
 (defn- single [argv]
   (let [[files [_ & args]] (split-with #(not= "--" %) argv)]
     (when-not
-      (try (require 'ocaml.rt)
+      (try (mem-watch!)
+           (require 'ocaml.rt)
            (set-loader!)
            (set-host!)
            (doseq [f files] (load-file f))
@@ -157,6 +171,7 @@
     (eval (list 'ocaml.u.M__main/main (list 'into-array 'String (vec (cons (or (System/getenv "O2J_ARGV0") (.getAbsolutePath (File. ^String (last files)))) args)))))))
 
 (defn- batch [list-file results timeout libdir]
+  (mem-watch!)
   (require 'ocaml.rt)
   (set-loader!)
   (set-host!)

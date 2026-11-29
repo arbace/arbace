@@ -27986,3 +27986,31 @@ The user's decisions of 2026-11-29 on oc-tail-1129's report, applied on branch `
 Alternatives considered: putting cloexec into `:na-unix-datagram` (another file and another reason: a sibling class states the
 descriptors' reason); taking the two programs out of the AOT check's universe (then no tier would run them); a `:weekly` key read by every
 rotation of the map (oi-check would have lost them nightly too).
+
+## 2026-11-29 — OCaml's light AOT level: the slow rows' speed (oc-speed-1129); unboxed-primitive-args recorded: AOT 603 / 0 / 4 -> 604 / 0 / 3
+
+Branch `oc-speed-1129` (from mac/next `bad7a1a33`), after the decisions' commit `b0973632c`. The user's decision of 2026-11-29 on the four
+slow rows (through the coordinator): "Record, weekly rotation": each at 1.5 times its measured CPU, in the weekly subset alone.
+- Profiled first (Go's CPU profile of stage 0, gctrace): ast-invariants/test spent 60% of its CPU in Go's collector, its live heap (the 74
+  units of compiler-libs defined by the interpreter, 33.6 MB of Java forms) at 1.8 to 2.5 GB under the light runs' 2500 MiB limit with GOGC
+  off: a cycle every 8 s, each 6 to 11 s long. On a mini root, 782 s; under a 4500 MiB limit, 428 s. The C API's rows: each message written
+  and read by interpreted byte-at-a-time calls (911 µs for 128 arguments on stage 0), each bigarray element an interpreted turn.
+- test/ocaml/o2j/memwatch.ae (new), started by test/ocaml/o2j/run.ae: a goroutine (goi's Go forms) raises the limit to the live heap plus
+  as much again, at most O2J_MEM_HEADROOM MiB (2048) more, never below the run's own; programs under half the limit keep theirs.
+- jdk/ocaml's CApi and go/arbace/oicapi/wire.ae: messages through DataOutputStream and ByteBuffer (911 -> 174 µs for 128 arguments); a
+  bigarray of Long or Integer elements as Arrays/toString's text to the server ('t') and big-endian values back ('w', boxed by the JDK's
+  streams); an update's bigarray after a byte, 0 when the server left a text kind's unchanged since both sides agreed.
+- ExtGc/gcAsked replaces its canary only when the asked collection ran one of Go's collections (HostSys/gcCount through the runner's light
+  host, memwatch.ae's NumGC; -1 at the compiled level, as before): subarraystub's Gc.minor after every call had left every Go cycle uncounted
+  ("Not enough GC cycles: 0, 0, 0" at the end of its first full run); a reduced copy prints OK.
+- Measured alone: unboxed-primitive-args 4,410.6 s of CPU (6,115.6 before), ast-invariants 3,633.0 (a timeout at 9,000 before),
+  subarraystub 2,568.5, the suite's test_uutf 10,763.1 (all tests succeeded). Caps (aot-cpu-caps.tsv): 6,620, 5,450, 3,860, 16,150; all four
+  in test/ocaml/subsets.edn's :weekly-aot (oi-suite-aot's :rotate takes the key too).
+- Recorded now: unboxed-primitive-args/test (a second worktree's `bin/oi check --aot --record --only-list`, 3,693.2 s, pass; the control
+  differs). bin/reap --record: OCaml AOT 603 / 0 / 4 -> 604 / 0 / 3; bin/crops-score --record: completeness 0.9984 -> 0.9988 (--judge --strict:
+  0 problems); records-check 0 problems; markers ok. ast-invariants and subarraystub are being recorded with the regression (the c-api,
+  bigarray, GC-observing and compiler-libs rows, `--record --only-list`), test_uutf after train 14's gate build (the coordinator's order).
+Alternatives considered: running the C stubs in the runtime's process (oicapi is not in stage 0's goi table: goi would interpret ci); a
+fixed larger GOMEMLIMIT for every light run (the batch's four jobs and the gate's admission; the watcher raises it only for large heaps);
+GOGC=100 (more cycles for the small programs, whose limit already gives them room); counting Go's cycles by NumGC as oi does (the canary's
+counting kept, its replacement made conditional: the smaller change to the GC rows' behaviour).
