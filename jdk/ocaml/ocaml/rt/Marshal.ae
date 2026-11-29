@@ -39,6 +39,10 @@
   (field ^:public ^int/1 si)
   (field ^:public ^int/1 so)
   (field ^:public ^int sp)
+  ;; (oc-tail-1129) the objects read, [value wosize] each, while a profile may sample them (ExtGc/memprofIntern: intern.c's
+  ;; caml_memprof_sample_block of each block from the source Marshal); nil otherwise
+  (field ^:public ^ArrayList sampled)
+  (field ^:public ^long sampledWh)
 
   (constructor ^:public [this] (set! (.-fun this) "input_val_from_string"))
 
@@ -344,6 +348,12 @@
       n))
   (method ^:public failf [this ^String msg] (throw (Rt/failwith (java-str fun ": " msg))))
 
+  (method ^:public note [this v ^long wosize]
+    (when (some? sampled)
+      (.add sampled v)
+      (.add sampled (Long/valueOf wosize))
+      (set! sampledWh (unchecked-add sampledWh (unchecked-inc wosize)))))
+
   (method ^:public recordObj [this v]
     (when (not (nil? objs))
       (when (>= counter nobjs) (throw (Rt/failwith "input_value: too many objects")))
@@ -366,6 +376,7 @@
       (do (when (> size (long (unchecked-subtract-int end pos))) (throw (Rt/failwith "input_value: invalid read")))
           (let [blk (Block. (unchecked-int tag) (new Object/1 (unchecked-int size)))]
             (.recordObj this blk)
+            (.note this blk size)
             (when (== tag 248)
               (when (< size 2) (.failf this "bad object block")))
             (.push this (.-f blk) (== tag 248))
@@ -377,6 +388,7 @@
     (let [bs (Arrays/copyOfRange src pos (unchecked-add-int pos (unchecked-int n)))]
       (set! pos (unchecked-add-int pos (unchecked-int n)))
       (.recordObj this bs)
+      (.note this bs (unchecked-inc (unchecked-divide n 8)))
       bs))
 
   (method ^:public sharedRef [this ^long ofs0]
@@ -402,6 +414,7 @@
             (aset f i (Double/longBitsToDouble bits)))
           (recur (unchecked-inc-int i))))
       (.recordObj this f)
+      (.note this f n)
       f))
 
   (method ^:public readDouble [this ^boolean little]
@@ -417,6 +430,7 @@
       (set! pos (unchecked-add-int pos 8))
       (let [d (Double/valueOf (Double/longBitsToDouble bits))]
         (.recordObj this d)
+        (.note this d 1)
         d)))
 
   (method ^:public readCustom [this ^long code]
@@ -672,14 +686,17 @@
         (throw (Rt/failwith "input_val_from_string: bad length")))
       (set! (.-end s) (unchecked-add-int ofs (unchecked-int (unchecked-add (.-headerLen s) (.-dataLen s)))))
       (set! (.-pos s) (unchecked-add-int ofs (unchecked-int (.-headerLen s))))
+      (when ExtGc/memprofSampling (set! (.-sampled s) (ArrayList.)))
       (when (> (.-numObjects s) 0)
         (set! (.-nobjs s) (unchecked-int (Math/min (.-numObjects s) (.-dataLen s))))
         (set! (.-objs s) (new Object/1 (.-nobjs s))))
       ;; a message altered on the way that the checks above let by, whose sizes the Java arrays refuse, is ill-formed (OC216 (a):
       ;; lib-marshal/fuzzy, which the Closures flag lets fuzz), as intern.c's reader fails on it
-      (try (.readRec s)
-           (catch NegativeArraySizeException _ (throw (Rt/failwith "input_value: ill-formed message")))
-           (catch ArrayIndexOutOfBoundsException _ (throw (Rt/failwith "input_value: ill-formed message"))))))
+      (let [v (try (.readRec s)
+                   (catch NegativeArraySizeException _ (throw (Rt/failwith "input_value: ill-formed message")))
+                   (catch ArrayIndexOutOfBoundsException _ (throw (Rt/failwith "input_value: ill-formed message"))))]
+        (when (some? (.-sampled s)) (ExtGc/memprofIntern (.-sampled s) (.-sampledWh s)))
+        v)))
 
   (method ^:public ^:static caml_input_value_from_bytes [b ofs] (Marshal/fromBytes (cast byte/1 b) (Rt/ii ofs)))
   (method ^:public ^:static caml_input_value_from_string [b ofs] (Marshal/fromBytes (cast byte/1 b) (Rt/ii ofs)))
