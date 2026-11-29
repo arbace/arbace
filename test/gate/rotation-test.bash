@@ -354,5 +354,27 @@ rm -f "$t/n0/toy.toy.s0.fail-lines"
 if grep -q 'GATE_FAIL_LINES=$logs/$n.fail-lines step ' "$here/bin/lib/gate-run.bash"; then ok "the runner names GATE_FAIL_LINES for each step's run"; else no "the runner sets no GATE_FAIL_LINES"; fi
 store=$t/store
 
+# oc-speed-1129 (the user, 2026-11-29: "Accept, rotate them weekly"): the ids under :rotate's :weekly-key are in no night's list (neither the
+# subset nor a slice, even after a failure), --full runs the part whole with them, and a :weekly name outside the record fails the plan
+r8=$t/root8; rm -rf "$r8"; cp -a "$r" "$r8"; mkdir -p "$t/store8/_rotation"
+plan8() { local d=$1; shift; rm -rf "$d"; mkdir -p "$d"
+  (cd "$r8" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > "$d/files.sha256"; cp "$t/hosts.edn" "$t/ancestors.txt" "$d/"
+  (cd "$here" && GATE_STEPS=$r8/test/steps.edn arbace_tool -p "$here/test" -m gate.plan plan "$r8" "$d" "$t/store8" "$@") > "$d.out" 2>&1; }
+echo '{:corpora [{:id :toy :subset ["p1.c" "p2.c" "p3.c" "p4.c"] :wk ["p39.c" "p40.c"]} {:id :whole}]}' > "$r8/test/corpora.edn"
+sed -i 's/:subset "test\/corpora.edn"/:subset "test\/corpora.edn" :weekly-key :wk/' "$r8/test/steps.edn"
+printf '1\t1793000000\ttoy/p40.c\tfail\tc0ffee\tfalse\n' > "$t/store8/_rotation/toy.toy.failed"
+wk=0 tot8=0
+for k in 0 1 2 3 4 5 6; do
+  plan8 "$t/w$k" nightly --night "$k" || no "the :weekly plan, night $k: $(head -3 "$t/w$k.out")"
+  cat "$t/w$k"/rotation/toy.toy.*.list > "$t/w$k.all" 2>"$t/w$k.err"
+  grep -qx -e toy/p39.c -e toy/p40.c "$t/w$k.all" && wk=$((wk + 1))
+  f=$t/w$k/rotation/toy.toy.s$k.list; [ -f "$f" ] && tot8=$((tot8 + $(wc -l < "$f")))
+done
+if [ "$wk" = 0 ] && [ "$tot8" = 34 ]; then ok ":weekly: its ids in no night's subset or slice (p40.c's failure too), the slices cover the other 34"; else no ":weekly: $wk nights name them, slices $tot8 of 34"; fi
+plan8 "$t/w-full" full || no "the :weekly --full plan: $(head -3 "$t/w-full.out")"
+if [ "$(col "$t/w-full" toy.toy 20)" = "bin/tool --corpus toy" ]; then ok ":weekly: --full (the weekly tier) runs the part whole"; else no ":weekly --full: $(names "$t/w-full")"; fi
+sed -i 's/"p40.c"]/"p40.c" "gone.c"]/' "$r8/test/corpora.edn"
+if ! plan8 "$t/w-bad" full && grep -q 'toy/gone.c' "$t/w-bad.out"; then ok "a :weekly name not in the record fails the plan, named"; else no "an unknown :weekly name: $(head -3 "$t/w-bad.out")"; fi
+
 echo "$((n - bad)) of $n passed"
 [ "$bad" = 0 ]

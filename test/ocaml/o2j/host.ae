@@ -6,10 +6,14 @@
 ;; kill(2): the compiled level's main (test/ocaml/o2j/main, hostDo's "sigaction", "sigwait" and "kill") as goi's Go forms, on goi's
 ;; compiled os/signal and syscall. A program started in the background of a shell (a run hook's `${program} &`) has SIGINT ignored;
 ;; Notify takes it again, as the OCaml runtime's sigaction does.
+;; (oc-tail-1129) and Unix.execv and its kin (lib-unix/common/test_unix_cmdline): jdk/ocaml's ExtProc/exec's request, the compiled level's
+;; main's execFile Close (test/ocaml/o2j/main's parseRequest, redirect, lookPath) as goi's Go forms: the working directory and the
+;; standard descriptors the request names made the process's, then syscall.Exec of the runner's process.
 (ns go.ocaml.o2jhost
   (:require [arbace.go :as go]))
 
-(go/import [os "os"] [signal "os/signal"] [syscall "syscall"])
+(go/import [errors "errors"] [os "os"] [signal "os/signal"] [filepath "path/filepath"] [strconv "strconv"] [strings "strings"]
+           [syscall "syscall"])
 
 (go/var ^{:tag (chan os/Signal)} sigCh (make (chan os/Signal) 64))
 
@@ -34,3 +38,131 @@
     (when [(values e ok) (assert syscall/Errno err)] ok
       (return (conv int e)))
     (return 5)))
+
+;; ---- exec (oc-tail-1129): test/ocaml/o2j/main/go/arbace/cmd/ocamlprog/main.ae's, the request a string of one character a byte
+
+(go/func errnoOf "errnoOf is err's errno (EIO when it carries none).\n" ^int [^error err]
+  (let [^syscall/Errno e syscall/EIO]
+    (errors/As err (addr e))
+    (return (conv int e))))
+
+(go/func lookPath "lookPath is cmd found in PATH as execvp finds it, a name holding a slash itself (oi's, ext_signal's).\n"
+  ^string [^string cmd ^{:tag (slice string)} env]
+  (when (strings/Contains cmd "/")
+    (return cmd))
+  (let [path (os/Getenv "PATH")]
+    (range [_ kv env]
+      (when (strings/HasPrefix kv "PATH=")
+        (set! path (subslice kv 5))))
+    (when (== path "")
+      (set! path "/bin:/usr/bin"))
+    (range [_ dir (filepath/SplitList path)]
+      (when (== dir "")
+        (set! dir "."))
+      (let [p (filepath/Join dir cmd)
+            ^syscall/Stat_t st (zero syscall/Stat_t)]
+        (when (and (== (syscall/Stat p (addr st)) nil) (== (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFREG)
+                   (== (syscall/Access p 1) nil))
+          (return p))))
+    cmd))
+
+(go/func dup2 "dup2 is dup2(2) as dup3 with no flags, the same descriptor twice dup2's no-op once it is open.\n" ^error [^int fd ^int fd2]
+  (when (== fd fd2)
+    (let [(values _ _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr fd) syscall/F_GETFD 0)]
+      (when (!= e 0)
+        (return e))
+      (return nil)))
+  (syscall/Dup3 fd fd2 0))
+
+(go/func redirect "redirect makes the standard descriptors the request names the process's: closed (-), a dup of another (dN, each\nsource saved first, so that a swap holds), a file at its offset (fFLAGS:POS:PATH).\n"
+  ^error [^{:tag (slice string)} std]
+  (let [^{:tag (array 3 int)} src (lit (array 3 int) -1 -1 -1)]
+    (range [i s std]
+      (when (strings/HasPrefix s "d")
+        (let [(values n err) (strconv/Atoi (subslice s 1))]
+          (when (!= err nil)
+            (return err))
+          (let [(values d err) (syscall/Dup n)]
+            (when (!= err nil)
+              (return err))
+            (aset src i d)))))
+    (range [i s std]
+      (when (== s "-")
+        (syscall/Close i)
+        (continue))
+      (when (strings/HasPrefix s "d")
+        (when [err (dup2 (aget src i) i)] (!= err nil)
+          (return err))
+        (syscall/Close (aget src i))
+        (continue))
+      (when (strings/HasPrefix s "f")
+        (let [parts (strings/SplitN (subslice s 1) ":" 3)]
+          (when (!= (len parts) 3)
+            (return (errors/New "ocaml-exec: a malformed redirection")))
+          (let [flag syscall/O_RDONLY]
+            (switch (aget parts 0)
+              (case ["rw"] (set! flag syscall/O_RDWR))
+              (case ["w"] (set! flag syscall/O_WRONLY))
+              (case ["a"] (set! flag (bit-or syscall/O_WRONLY syscall/O_APPEND))))
+            (let [(values fd err) (syscall/Open (aget parts 2) flag 0)]
+              (when (!= err nil)
+                (return err))
+              (let [(values pos _) (strconv/ParseInt (aget parts 1) 10 64)]
+                (when (> pos 0)
+                  (syscall/Seek fd pos 0)))
+              (when [err (dup2 fd i)] (!= err nil)
+                (return err))
+              (syscall/Close fd))))))
+    nil))
+
+(go/func restore "restore makes the saved descriptors the standard ones again.\n" [^{:tag (array 3 int)} saved]
+  (range [i fd saved]
+    (when (>= fd 0)
+      (dup2 fd i)
+      (syscall/Close fd))))
+
+(go/func Exec "Exec is ExtProc/exec's request req (its bytes one character each): it returns only when the exec failed, its errno,\nthe working directory and the standard descriptors as they were.\n" ^int [^string req]
+  (let [^{:tag (slice byte)} b (make (slice byte) 0 (len req))]
+    (range [_ c req]
+      (set! b (append b (conv byte c))))
+    (let [fs (strings/Split (conv string b) "\u0000")
+          i 0]
+      (when (or (< (len fs) 8) (!= (aget fs (- (len fs) 1)) ""))
+        (return (conv int syscall/EINVAL)))
+      ;; the fields after the function's name and the working directory
+      (set! i 2)
+      (let [next (fn ^string [] (let [s (aget fs i)] (inc! i) (return s)))
+            num (fn ^int [] (let [(values n err) (strconv/Atoi (next))] (when (!= err nil) (return -1)) (return n)))
+            cwd (aget fs 1)
+            prog (next)
+            search (== (next) "1")
+            na (num)]
+        (when (or (< na 0) (> (+ i na) (len fs)))
+          (return (conv int syscall/EINVAL)))
+        (let [argv (subslice fs i (+ i na))]
+          (set! i (+ i na))
+          (let [ne (num)]
+            (when (or (< ne 0) (!= (+ i ne 4) (len fs)))
+              (return (conv int syscall/EINVAL)))
+            (let [env (subslice fs i (+ i ne))
+                  std (subslice fs (+ i ne) (+ i ne 3))
+                  (values wd _) (os/Getwd)
+                  ^{:tag (array 3 int)} saved (lit (array 3 int) -1 -1 -1)]
+              (range [k _ saved]
+                (let [(values d derr) (syscall/Dup k)]
+                  (when (== derr nil)
+                    (aset saved k d)
+                    (syscall/CloseOnExec d))))
+              (when [cerr (os/Chdir cwd)] (!= cerr nil)
+                (restore saved)
+                (return (errnoOf cerr)))
+              (when [rerr (redirect std)] (!= rerr nil)
+                (restore saved)
+                (os/Chdir wd)
+                (return (errnoOf rerr)))
+              (when search
+                (set! prog (lookPath prog env)))
+              (let [xerr (syscall/Exec prog argv env)]
+                (restore saved)
+                (os/Chdir wd)
+                (return (errnoOf xerr))))))))))

@@ -3009,6 +3009,8 @@ and rewrites everything between `<!-- v2-record:begin -->` and `<!-- v2-record:e
 ARBACE_HOST_EXE=/path/to/stage0/arbace doc/v2-record/refresh.sh
 ```
 
+Since 2026-11-29 (the user) `doc/v2-record/` lives only at the tag `arbace-reaps-3-crops-v2`, its section being frozen there: `git show arbace-reaps-3-crops-v2:doc/v2-record/refresh.sh` (and `changes.tsv`) gives it back.
+
 Counts are cases, as in v1 (a case counted once per source naming it). "v1" is the count in v1's section (by design
 classes were listed there by name only: `-`). "Since v1" is computed (new, removed, shrunk, grew, reclassified) and
 carries, from changes.tsv, the tests that moved and the section that made the change.
@@ -3471,6 +3473,8 @@ output (`REAP_OUT=FILE` uses a saved one), the classes files it names and v2's g
 ```
 ARBACE_HOST_EXE=/path/to/stage0/arbace doc/v3-record/refresh.sh
 ```
+
+Since 2026-11-29 (the user) `doc/v3-record/` lives only at the tag `arbace-reaps-4-crops-v1`, its section being frozen there: `git show arbace-reaps-4-crops-v1:doc/v3-record/refresh.sh` (and `changes.tsv`) gives it back.
 
 Counts are cases, as in v1 and v2 (a case counted once per source naming it; a class only beside sources name, RPS16,
 is marked "(beside)", counted in its table and not in the matrix). C's read cell counts each corpus file once over the

@@ -823,7 +823,8 @@
    [:template #"^codegen: partial specialization of '.*' after instantiation of" "partial specialization after instantiation"]
    ;; (cpp-sema-inst: a lambda-expression as a template argument before C++20, arbace.cpp.template's decl-arg)
    [:template #"^codegen: lambda-expression in template-argument only available from C\+\+20" "lambda-expression in template-argument"]
-   ;; (cpp-sema-inst: [temp.expl.spec]/7, arbace.cpp.sema's declare-fn!)
+   ;; (cpp-sema-inst: [temp.expl.spec]/7, arbace.cpp.sema's declare-fn!; cpp-read-tail4 wrote the same rule: a member template of a
+   ;; specialization explicitly specialized after a use instantiated it, arbace.cpp.template's declare-template; kept once, cpp-int3)
    [:template #"^codegen: specialization of '.*' after instantiation$" "specialization after instantiation"]
    [:undecl #"^codegen: use of undeclared identifier" "use of undeclared identifier"]
    ;; (cpp-sema-inst (4): an unqualified conversion-function-id no conversion function of the class declares, name-expr)
@@ -3520,13 +3521,7 @@
                   qt (if-let [[_ q] (re-find #"(?s)^(.*?)\s*\bnoexcept\b" qt)] q qt)
                   tps (set (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl"} (:kind %)) (:name %)) (:inner t)))
                   m (re-matcher builtin-trait-re qt)
-                  ;; (cpp-sema-inst (5): likewise GNU's conditional with an omitted middle operand, `X ? : Y` of a template
-                  ;; parameter (the GCC 15.2 manual's "Conditionals with Omitted Operands"), which the Itanium ABI cannot mangle
-                  ;; either: GCC's "omitted middle operand of '?:' operand cannot be mangled", at the template; template/cond2.C)
-                  elvis (when-let [mm (re-find #"\?\s*:" qt)]
-                          (some #(re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote %) "\\b")) qt) tps))
-                  hit (or elvis
-                          (loop [] (when (.find m)
+                  hit (or (loop [] (when (.find m)
                                      ;; (a dependent operand: a template parameter named in what follows the trait's name)
                                      (if (some #(re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote %) "\\b")) (subs qt (.end m))) tps) true (recur))))
                           (some #(re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote %) "\\s*<")) qt) aliases))
@@ -3535,7 +3530,7 @@
             :let [o (or (get-in f [:loc :offset]) (get-in t [:range :begin :offset]))]
             :when (and o (= main (or (get-in f [:loc :file]) main)))]
       (let [[l c] (line-col starts (long o))]
-        (.add out {:line l :col c :kind :error :rule :builtin-trait :msg (if elvis "omitted middle operand of '?:' operand cannot be mangled" "use of built-in trait in function signature; use library traits instead")}))
+        (.add out {:line l :col c :kind :error :rule :builtin-trait :msg "use of built-in trait in function signature; use library traits instead"}))
       ;; (__underlying_type of a template parameter a call's explicit argument makes a fundamental type, no enumeration: the
       ;; substitution fails ([meta.trans.other]'s underlying_type is an enumeration's), so a template of that name alone has no viable
       ;; candidate, "no matching function for call", at the call; ext/underlying_type14.C)
@@ -9719,7 +9714,9 @@
           u (assoc (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
                              ;; (queue 577: the tokens' spellings, for atomic-builtin-args, in a file that calls an __atomic built-in)
                              native/*spellings* (str/includes? (latin1 path) "__atomic_")]
-                     (native/parse-file path main std args))
+                     (let [t0 (System/nanoTime) r (native/parse-file path main std args)]
+                       (when (System/getenv "CPP_DIAG_PROF") (binding [*out* *err*] (println "DPROF parse" (quot (- (System/nanoTime) t0) 1000000))))
+                       r))
                    :dir (.getParent (.getAbsoluteFile (java.io.File. path))) :std std :args (vec args))
           _ (reset! *walk-cache* {:root (:nodes u)})
           src (latin1 path)
@@ -9749,13 +9746,19 @@
                             z (if (< l (.size starts)) (long (.get starts l)) (.length src))]
                       :when (re-find #"^[ \t]*#[ \t]*[0-9]" (subs src a z))]
                   {:line l :col 1 :kind :error :rule :pp :msg "style of line directive is a GCC extension"}))
-          sema (concat lms (mapcat (fn [f] (f u starts src main)) @checks)
+          sema (concat lms (mapcat (fn [f] (if (System/getenv "CPP_DIAG_PROF")
+                                             (let [t0 (System/nanoTime) r (vec (f u starts src main)) ms (quot (- (System/nanoTime) t0) 1000000)]
+                                               (when (> ms 200) (binding [*out* *err*] (println "DPROF check" ms f))) r)
+                                             (f u starts src main))) @checks)
                        ;; (cpp-def2: a unit the parser declined a construct of is analyzed too, as GCC goes on past a syntax error
                        ;; (the GCC manual's error recovery: the rest of the file checked, a declaration that failed to parse left
                        ;; out), the declined declarations' names dropped from the start, sema-errors' *cx-dropped-seed*; before,
                        ;; not analyzed: REPR_CPP_SEMA_DECLINED=0)
                        (when (and sema? (or (zero? (long (:declines u 0))) (not= "0" (System/getenv "REPR_CPP_SEMA_DECLINED"))))
-                         (sema-errors u starts src main)))
+                         (if (System/getenv "CPP_DIAG_PROF")
+                           (let [t0 (System/nanoTime) r (vec (sema-errors u starts src main))]
+                             (binding [*out* *err*] (println "DPROF sema" (quot (- (System/nanoTime) t0) 1000000))) r)
+                           (sema-errors u starts src main))))
           ;; (cpp-sema-inst (4): sema-errors' :depth-trigger marker, the syntax errors after its line dropped, GCC's fatal error
           ;; stopping it there ([temp.inst]/17: the result of an infinite recursion in instantiation is undefined))
           dtl (some #(when (= :depth-trigger (:rule %)) (:line %)) sema)

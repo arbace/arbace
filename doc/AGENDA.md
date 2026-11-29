@@ -945,7 +945,7 @@ model's edges), 251 (pyi on goi's speed), 252 (3.15's P6-P8).
   packages; the proposals beyond 3.0 (threads WA13).
   The branches move `gate_key` once (WA1's crop paths' lists): they merge in a key window.
 - repr/haskell and repr/rust's round trips stay out of `--full` until their rows fit the budget; Zed parked
-  ([ZED-SURVEY.md](ZED-SURVEY.md)).
+  (its survey dropped from the tree on 2026-11-29 by the user: `git show 49d32e4bd:doc/ZED-SURVEY.md`).
 
 ## Done (brief; the history is in the journals)
 

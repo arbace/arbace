@@ -139,7 +139,8 @@
   ;; cannot replace its process; the compiled level's main (test/ocaml/o2j/main) can: its host serves the path execPath, a request
   ;; written there and closed is its syscall.Exec, after the working directory (ExtSys/cwd) and the standard descriptors of Fd's
   ;; table made the process's. Nothing serves execPath at the light level (a Java forms interpreter in stage 0): the open fails and
-  ;; the external is missing there, as before (OC208 (b): the light level keeps :unix-unported). Errors: Unix_error as the C
+  ;; the external is missing there, as before (OC208 (b): the light level keeps :unix-unported); since oc-tail-1129 the light level's
+  ;; runner serves it (HostSys/lightExec, test/ocaml/o2j/host.ae's Exec, the same request). Errors: Unix_error as the C
   ;; library's (the host's close answers "ocaml-exec: errno N").
 
   (field ^:static ^:final ^String execPath "/proc/self/ocaml-exec")
@@ -188,10 +189,13 @@
       (loop [^int i 0] (when (< i (.size env)) (ExtProc/field o (cast byte/1 (.get env i))) (recur (unchecked-inc-int i))))
       (loop [^int i 0] (when (< i 3) (ExtProc/field o (Rt/ofUtf8 (ExtProc/stdRedirect i fn))) (recur (unchecked-inc-int i))))
       (let [s (try (java.io.FileOutputStream. execPath) (catch IOException e nil))]
-        ;; the light level: no host serves the request
-        (when (nil? s) (throw (Rt/missing (java-str "caml_unix_" fn))))
+        ;; the light level: no main serves the request; the runner's host does since oc-tail-1129 (HostSys/lightExec), else the
+        ;; external is missing
+        (when (and (nil? s) (nil? HostSys/light)) (throw (Rt/missing (java-str "caml_unix_" fn))))
         (try (ExtIo/flushStd) (catch Throwable _ nil))
         (Main/flushStd)
+        (when (nil? s)
+          (throw (ExtUnix/error (unchecked-int (HostSys/lightExec (.toByteArray o))) fn (Rt/utf8 path))))
         (let [msg (try (.write s (.toByteArray o)) (.close s) nil (catch IOException e (.getMessage e)))
               k (if (some? msg) (.indexOf msg "errno ") -1)]
           ;; the host's close returns only when the exec failed
