@@ -1,0 +1,89 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/sasl/DefaultCallbackHandler.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.sasl)
+
+(import '(java.io IOException)
+        '(java.nio.charset StandardCharsets)
+        '(javax.security.auth.callback Callback
+                                       CallbackHandler
+                                       NameCallback
+                                       PasswordCallback
+                                       UnsupportedCallbackException)
+        '(javax.security.sasl RealmCallback RealmChoiceCallback))
+
+(defclass ^:final DefaultCallbackHandler
+  :implements [CallbackHandler]
+
+  (field ^:private ^char/1 passwd)
+
+  (field ^:private ^String authenticationID)
+
+  (field ^:private ^String authRealm)
+
+  (constructor :throws [IOException] [this ^String principal cred ^String realm]
+    (set! authenticationID principal)
+    (set! authRealm realm)
+    (cond
+      (instance? String cred) (set! passwd (.toCharArray (cast String cred)))
+      (instance? char/1 cred) (set! passwd (.clone (cast char/1 cred)))
+      (some? cred)
+        (let [orig (String. (cast byte/1 cred) StandardCharsets/UTF_8)]
+          (set! passwd (.toCharArray orig)))))
+
+  (method ^:public handle :throws [IOException UnsupportedCallbackException] ^void [this
+                                                                                    ^Callback/1 callbacks]
+    (loop [^int i 0]
+      (when (< i (alength callbacks))
+        (cond
+          (instance? NameCallback (aget callbacks i))
+            (do
+              (.setName (cast NameCallback (aget callbacks i)) authenticationID)
+              (recur (unchecked-inc-int i)))
+          (instance? PasswordCallback (aget callbacks i))
+            (do
+              (.setPassword (cast PasswordCallback (aget callbacks i)) passwd)
+              (recur (unchecked-inc-int i)))
+          (instance? RealmChoiceCallback (aget callbacks i))
+            (let [choices (.getChoices (cast RealmChoiceCallback (aget callbacks i)))
+                  ^:mutable ^int selected 0]
+              (when (and (some? authRealm) (> (.length authRealm) 0))
+                (set! selected -1)
+                (loop [^int j 0]
+                  (if (< j (alength choices))
+                      (if (.equals (aget choices j) authRealm)
+                          (do (set! selected j) (recur (unchecked-inc-int j)))
+                          (recur (unchecked-inc-int j)))
+                      nil))
+                (when (== selected -1)
+                  (let [allChoices (StringBuilder.)]
+                    (loop [^int j 0]
+                      (when (< j (alength choices))
+                        (.append (.append allChoices (aget choices j)) \,)
+                        (recur (unchecked-inc-int j))))
+                    (throw (IOException.
+                             (java-str
+                               "Cannot match 'java.naming.security.sasl.realm' property value, '"
+                               authRealm
+                               "' with choices "
+                               allChoices
+                               "in RealmChoiceCallback"))))))
+              (.setSelectedIndex (cast RealmChoiceCallback (aget callbacks i)) selected)
+              (recur (unchecked-inc-int i)))
+          (instance? RealmCallback (aget callbacks i))
+            (let [rcb (cast RealmCallback (aget callbacks i))]
+              (if (some? authRealm)
+                  (do (.setText rcb authRealm) (recur (unchecked-inc-int i)))
+                  (let [defaultRealm (.getDefaultText rcb)]
+                    (if (some? defaultRealm)
+                        (do (.setText rcb defaultRealm) (recur (unchecked-inc-int i)))
+                        (do (.setText rcb "") (recur (unchecked-inc-int i)))))))
+          :else (throw (UnsupportedCallbackException. (aget callbacks i)))))))
+
+  (method clearPassword ^void [this]
+    (when (some? passwd)
+      (loop [^int i 0]
+        (when (< i (alength passwd)) (aset passwd i \u0000) (recur (unchecked-inc-int i))))
+      (set! passwd nil)))
+
+  (method ^:protected finalize :throws [Throwable] ^void [this]
+    (.clearPassword this)))

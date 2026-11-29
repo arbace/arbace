@@ -1,0 +1,160 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/pool/Pool.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.pool)
+
+(import '(com.sun.jndi.ldap LdapPoolManager)
+        '(java.io PrintStream)
+        '(java.lang.ref Reference ReferenceQueue)
+        '(java.util ArrayList Collection Collections LinkedList Map Map$Entry WeakHashMap)
+        '(java.util.concurrent TimeUnit)
+        '(java.util.concurrent.locks ReentrantLock)
+        '(javax.naming CommunicationException NamingException))
+
+(defclass ^:public ^:final Pool
+  (field ^:static ^:final ^boolean debug LdapPoolManager/debug)
+
+  (field ^:private ^:static ^:final ^{:tag (ReferenceQueue ConnectionsRef)} queue (ReferenceQueue.))
+
+  (field ^:private ^:static ^:final ^{:tag (Collection (Reference ConnectionsRef))} weakRefs
+    (Collections/synchronizedList (LinkedList.)))
+
+  (field ^:private ^:final ^int maxSize)
+
+  (field ^:private ^:final ^int prefSize)
+
+  (field ^:private ^:final ^int initSize)
+
+  (field ^:private ^:final ^{:tag (Map Object ConnectionsRef)} map)
+
+  (field ^:private ^:final ^ReentrantLock mapLock (ReentrantLock.))
+
+  (constructor ^:public [this ^int initSize ^int prefSize ^int maxSize]
+    (set! map (WeakHashMap.))
+    (set! (.-prefSize this) prefSize)
+    (set! (.-maxSize this) maxSize)
+    (set! (.-initSize this) initSize))
+
+  (method ^:public getPooledConnection :throws [NamingException] ^PooledConnection [this id
+                                                                                    ^long timeout
+                                                                                    ^PooledConnectionFactory factory]
+    (let [^:final start (System/nanoTime)
+          ^:mutable remaining timeout]
+      (.d this "get(): " id)
+      (when debug
+        (.lock mapLock)
+        (try (.d this "size: " (.size map)) (finally (.unlock mapLock)))
+        (set! remaining (.checkRemaining this start remaining)))
+      (Pool/expungeStaleConnections)
+      (let [conns (.getOrCreateConnections this factory id)]
+        (.d this "get(): size after: " (.size map))
+        (set! remaining (.checkRemaining this start remaining))
+        (when-not (.grabLock conns remaining)
+          (throw (CommunicationException. "Timed out waiting for lock")))
+        (try
+          (set! remaining (.checkRemaining this start remaining))
+          (let [^:mutable ^PooledConnection conn nil]
+            (while (and (> remaining 0) (nil? conn))
+              (set! conn (.getOrCreatePooledConnection this factory conns start remaining))
+              (set! remaining (.checkRemaining this start timeout)))
+            conn)
+          (finally (.unlock conns))))))
+
+  (method ^:private getOrCreateConnections :throws [NamingException] ^Connections [this
+                                                                                   ^PooledConnectionFactory factory
+                                                                                   id]
+    (let [^:mutable ^Connections conns nil]
+      (.lock mapLock)
+      (try
+        (let [ref (cast ConnectionsRef (.get map id))]
+          (when (some? ref) (return (.getConnections ref)))
+          (.d this "get(): creating new connections list for " id)
+          (set! conns (Connections. id initSize prefSize maxSize factory (ReentrantLock.)))
+          (let [connsRef (ConnectionsRef. conns)]
+            (.put map id connsRef)
+            (let [^{:tag (Reference ConnectionsRef)} weakRef (ConnectionsWeakRef. connsRef queue)]
+              (.add weakRefs weakRef))))
+        (finally (.unlock mapLock)))
+      conns))
+
+  (method ^:private getOrCreatePooledConnection :throws [NamingException] ^PooledConnection [this
+                                                                                             ^PooledConnectionFactory factory
+                                                                                             ^Connections conns
+                                                                                             ^long start
+                                                                                             ^long timeout]
+    (let [^:mutable conn (.getAvailableConnection conns timeout)]
+      (if (some? conn)
+          conn
+          (do
+            (set! conn (.createConnection conns factory timeout))
+            (if (some? conn)
+                conn
+                (do
+                  (if (<= timeout 0)
+                      (.waitForAvailableConnection conns)
+                      (let [remaining (.checkRemaining this start timeout)]
+                        (.waitForAvailableConnection conns remaining)))
+                  nil))))))
+
+  (method ^:private checkRemaining :throws [CommunicationException] ^long [this ^long start
+                                                                           ^long timeout]
+    (if (> timeout 0)
+        (let [current (System/nanoTime)
+              remaining (unchecked-subtract timeout
+                                            (.toMillis
+                                              TimeUnit/NANOSECONDS
+                                              (unchecked-subtract current start)))]
+          (when (<= remaining 0)
+            (throw (CommunicationException.
+                     (java-str "Timeout exceeded while waiting for a connection: " timeout "ms"))))
+          remaining)
+        Long/MAX_VALUE))
+
+  (method ^:public expire ^void [this ^long threshold]
+    (let [^:mutable ^{:tag (Collection ConnectionsRef)} copy nil]
+      (.lock mapLock)
+      (try (set! copy (ArrayList. (.values map))) (finally (.unlock mapLock)))
+      (let [^{:tag (ArrayList ConnectionsRef)} removed (ArrayList.)
+            ^:mutable ^Connections conns nil]
+        (for-each [^ConnectionsRef ref copy]
+          (set! conns (.getConnections ref))
+          (when (.expire conns threshold) (.d this "expire(): removing " conns) (.add removed ref)))
+        (.lock mapLock)
+        (try (.removeAll (.values map) removed) (finally (.unlock mapLock)))
+        (Pool/expungeStaleConnections))))
+
+  (method ^:private ^:static expungeStaleConnections ^void []
+    (let [^:mutable ^ConnectionsWeakRef releaseRef nil]
+      (while (some? (set! releaseRef (cast ConnectionsWeakRef (.poll queue))))
+        (let [conns (.getConnections releaseRef)]
+          (when debug
+            (.println System/err (java-str "weak reference cleanup: Closing Connections:" conns)))
+          (.close conns)
+          (.remove weakRefs releaseRef)
+          (.clear releaseRef)))))
+
+  (method ^:public showStats ^void [this ^PrintStream out]
+    (let [^:mutable ^Object id nil
+          ^:mutable ^Connections conns nil]
+      (.println out "===== Pool start ======================")
+      (.println out (java-str "maximum pool size: " maxSize))
+      (.println out (java-str "preferred pool size: " prefSize))
+      (.println out (java-str "initial pool size: " initSize))
+      (.lock mapLock)
+      (try
+        (.println out (java-str "current pool size: " (.size map)))
+        (for-each [^{:tag (Map$Entry Object ConnectionsRef)} entry (.entrySet map)]
+          (set! id (.getKey entry))
+          (set! conns (.getConnections (cast ConnectionsRef (.getValue entry))))
+          (.println out (java-str "   " id ":" (.getStats conns))))
+        (finally (.unlock mapLock)))
+      (.println out "====== Pool end =====================")))
+
+  (method ^:public toString ^String [this]
+    (.lock mapLock)
+    (try (java-str (.toString super) " " map) (finally (.unlock mapLock))))
+
+  (method ^:private d ^void [this ^String msg ^int i]
+    (when debug (.println System/err (java-str this "." msg i))))
+
+  (method ^:private d ^void [this ^String msg obj]
+    (when debug (.println System/err (java-str this "." msg obj)))))

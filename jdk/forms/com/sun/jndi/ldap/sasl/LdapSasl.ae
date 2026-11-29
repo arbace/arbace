@@ -1,0 +1,128 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/sasl/LdapSasl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.sasl)
+
+(import '(com.sun.jndi.ldap Connection LdapClient LdapResult)
+        '(java.io IOException InputStream OutputStream)
+        '(java.util ArrayList Hashtable StringTokenizer)
+        '(javax.naming AuthenticationException AuthenticationNotSupportedException NamingException)
+        '(javax.naming.ldap Control)
+        '(javax.security.auth.callback CallbackHandler)
+        '(javax.security.sasl Sasl SaslClient SaslException)
+        '(sun.security.util ChannelBindingException
+                            TlsChannelBinding
+                            TlsChannelBinding$TlsChannelBindingType))
+
+(defclass ^:public ^:final LdapSasl
+  (field ^:private ^:static ^:final ^String SASL_CALLBACK "java.naming.security.sasl.callback")
+
+  (field ^:private ^:static ^:final ^String SASL_AUTHZ_ID
+    "java.naming.security.sasl.authorizationId")
+
+  (field ^:private ^:static ^:final ^String SASL_REALM "java.naming.security.sasl.realm")
+
+  (field ^:private ^:static ^:final ^int LDAP_SUCCESS 0)
+
+  (field ^:private ^:static ^:final ^int LDAP_SASL_BIND_IN_PROGRESS 14)
+
+  (field ^:private ^:static ^:final ^String CHANNEL_BINDING_TYPE "com.sun.jndi.ldap.tls.cbtype")
+
+  (field ^:private ^:static ^:final ^String CHANNEL_BINDING "jdk.internal.sasl.tlschannelbinding")
+
+  (constructor ^:private [this])
+
+  (method ^:public ^:static saslBind :throws [IOException NamingException] ^LdapResult [^LdapClient clnt
+                                                                                        ^Connection conn
+                                                                                        ^String server
+                                                                                        ^String dn
+                                                                                        pw
+                                                                                        ^String authMech
+                                                                                        ^{:tag (Hashtable ? ?)} env
+                                                                                        ^Control/1 bindCtls]
+    (let [^:mutable ^SaslClient saslClnt nil
+          ^:mutable cleanupHandler false
+          ^:mutable ^CallbackHandler cbh (when (some? env)
+                                           (cast CallbackHandler (.get env SASL_CALLBACK)))]
+      (when (nil? cbh)
+        (set! cbh (DefaultCallbackHandler. dn pw (cast String (.get env SASL_REALM))))
+        (set! cleanupHandler true))
+      (let [^String authzId (when (some? env) (cast String (.get env SASL_AUTHZ_ID)))
+            mechs (LdapSasl/getSaslMechanismNames authMech)]
+        (when (some? (.get env CHANNEL_BINDING))
+          (throw (NamingException. (java-str CHANNEL_BINDING " property cannot be set explicitly"))))
+        (let [^:mutable ^{:tag (Hashtable String Object)} envProps env]
+          (try
+            (when (.isTlsConnection conn)
+              (let [^:mutable ^TlsChannelBinding$TlsChannelBindingType cbType nil]
+                (try
+                  (set! cbType
+                        (TlsChannelBinding/parseType (cast String (.get env CHANNEL_BINDING_TYPE))))
+                  (catch ChannelBindingException e (throw (LdapSasl/wrapInNamingException e))))
+                (when (identical? cbType
+                                  TlsChannelBinding$TlsChannelBindingType/TLS_SERVER_END_POINT)
+                  (let [cert (.getTlsServerCertificate conn)]
+                    (if (some? cert)
+                        (let [^:mutable ^TlsChannelBinding tlsCB nil]
+                          (try
+                            (set! tlsCB (TlsChannelBinding/create cert))
+                            (catch ChannelBindingException e
+                              (throw (LdapSasl/wrapInNamingException e))))
+                          (set! envProps (cast Hashtable (.clone env)))
+                          (.put envProps CHANNEL_BINDING (.getData tlsCB)))
+                        (throw (SaslException.
+                                 "No suitable certificate to generate TLS Channel Binding data")))))))
+            (set! saslClnt (Sasl/createSaslClient mechs authzId "ldap" server envProps cbh))
+            (when (nil? saslClnt) (throw (AuthenticationNotSupportedException. authMech)))
+            (let [^:mutable ^LdapResult res nil
+                  mechName (.getMechanismName saslClnt)
+                  ^:mutable ^byte/1 response (when (.hasInitialResponse saslClnt)
+                                               (.evaluateChallenge saslClnt NO_BYTES))]
+              (set! res (.ldapBind clnt nil response bindCtls mechName true))
+              (while (and (not (.isComplete saslClnt))
+                          (or (== (.-status res) LDAP_SASL_BIND_IN_PROGRESS)
+                              (== (.-status res) LDAP_SUCCESS)))
+                (set! response
+                      (.evaluateChallenge saslClnt
+                                          ^byte/1 (if (some? (.-serverCreds res))
+                                                      (.-serverCreds res)
+                                                      NO_BYTES)))
+                (when (== (.-status res) LDAP_SUCCESS)
+                  (when (some? response)
+                    (throw
+                      (AuthenticationException. "SASL client generated response after success")))
+                  (break))
+                (set! res (.ldapBind clnt nil response bindCtls mechName true)))
+              (when (== (.-status res) LDAP_SUCCESS)
+                (when-not (.isComplete saslClnt)
+                  (throw (AuthenticationException.
+                           "SASL authentication not complete despite server claims")))
+                (let [qop (cast String (.getNegotiatedProperty saslClnt Sasl/QOP))]
+                  (if (and (some? qop)
+                           (or (.equalsIgnoreCase qop "auth-int")
+                               (.equalsIgnoreCase qop "auth-conf")))
+                      (let [^InputStream newIn (SaslInputStream. saslClnt (.-inStream conn))
+                            ^OutputStream newOut (SaslOutputStream. saslClnt (.-outStream conn))]
+                        (.replaceStreams conn newIn newOut))
+                      (.dispose saslClnt))))
+              res)
+            (catch SaslException e
+              (let [^NamingException ne (AuthenticationException. authMech)]
+                (.setRootCause ne e)
+                (throw ne)))
+            (finally (when cleanupHandler (.clearPassword (cast DefaultCallbackHandler cbh)))))))))
+
+  (method ^:private ^:static getSaslMechanismNames ^String/1 [^String str]
+    (let [parser (StringTokenizer. str)
+          ^{:tag (ArrayList String)} mechs (ArrayList. 10)]
+      (while (.hasMoreTokens parser) (.add mechs (.nextToken parser)))
+      (let [mechNames (new String/1 (.size mechs))]
+        (loop [^int i 0]
+          (when (< i (.size mechs))
+            (aset mechNames i (cast String (.get mechs i)))
+            (recur (unchecked-inc-int i))))
+        mechNames)))
+
+  (method ^:private ^:static wrapInNamingException ^NamingException [^Exception e]
+    (let [ne (NamingException.)] (.setRootCause ne e) ne))
+
+  (field ^:private ^:static ^:final ^byte/1 NO_BYTES (new byte/1 0)))

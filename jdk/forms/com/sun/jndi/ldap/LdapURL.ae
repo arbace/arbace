@@ -1,0 +1,143 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/LdapURL.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.toolkit.url Uri Uri$ParseMode UrlUtil)
+        '(java.io UnsupportedEncodingException)
+        '(java.net MalformedURLException URI)
+        '(java.util Locale StringTokenizer)
+        '(javax.naming NamingException)
+        '(jdk.internal.util Exceptions Exceptions$SensitiveInfo))
+
+(defclass ^:public ^:final LdapURL
+  :extends Uri
+
+  (field ^:private ^:static ^:final ^String PARSE_MODE_PROP "com.sun.jndi.ldapURLParsing")
+
+  (field ^:private ^:static ^:final ^Uri$ParseMode DEFAULT_PARSE_MODE Uri$ParseMode/COMPAT)
+
+  (field ^:public ^:static ^:final ^Uri$ParseMode PARSE_MODE)
+
+  (static-initializer
+    (let [^:mutable parseMode DEFAULT_PARSE_MODE]
+      (try
+        (let [mode (System/getProperty PARSE_MODE_PROP (.toString DEFAULT_PARSE_MODE))]
+          (set! parseMode (Uri$ParseMode/valueOf (.toUpperCase mode Locale/ROOT))))
+        (catch Throwable t (set! parseMode DEFAULT_PARSE_MODE))
+        (finally (set! PARSE_MODE parseMode)))))
+
+  (field ^:private ^boolean useSsl false)
+
+  (field ^:private ^String DN nil)
+
+  (field ^:private ^String attributes nil)
+
+  (field ^:private ^String scope nil)
+
+  (field ^:private ^String filter nil)
+
+  (field ^:private ^String extensions nil)
+
+  (constructor :throws [NamingException] ^:public [this ^String url]
+    (super.)
+    (try
+      (.init this url)
+      (set! useSsl (.equalsIgnoreCase (.-scheme this) "ldaps"))
+      (when-not (or (.equalsIgnoreCase (.-scheme this) "ldap") useSsl)
+        (throw (.newInvalidURISchemeException this url)))
+      (.parsePathAndQuery this)
+      (catch MalformedURLException e
+        (let [ne (NamingException. (java-str "Cannot parse url: " url))]
+          (.setRootCause ne e)
+          (throw ne)))
+      (catch UnsupportedEncodingException e
+        (let [ne (NamingException. (java-str "Cannot parse url: " url))]
+          (.setRootCause ne e)
+          (throw ne)))))
+
+  (method ^:protected newInvalidURISchemeException ^MalformedURLException [this ^String uri]
+    (MalformedURLException.
+      (Exceptions/formatMsg "Not an LDAP URL%s"
+                            (new Exceptions$SensitiveInfo/1
+                                 [(.prefixWith (Exceptions/filterNonSocketInfo uri) ": ")]))))
+
+  (method ^:protected isSchemeOnly ^boolean [this ^String uri]
+    (LdapURL/isLdapSchemeOnly uri))
+
+  (method ^:protected parseMode ^Uri$ParseMode [this] PARSE_MODE)
+
+  (method ^:public useSsl ^boolean [this] useSsl)
+
+  (method ^:public getDN ^String [this] DN)
+
+  (method ^:public getAttributes ^String [this] attributes)
+
+  (method ^:public getScope ^String [this] scope)
+
+  (method ^:public getFilter ^String [this] filter)
+
+  (method ^:public getExtensions ^String [this] extensions)
+
+  (method ^:public ^:static fromList :throws [NamingException] ^String/1 [^String urlList]
+    (let [urls (new String/1 (unchecked-divide-int (unchecked-add-int (.length urlList) 1) 2))
+          ^:mutable ^int i 0
+          st (StringTokenizer. urlList " ")]
+      (while (.hasMoreTokens st)
+        (aset urls i (LdapURL/validateURI (.nextToken st)))
+        (set! i (unchecked-inc-int i)))
+      (let [trimmed (new String/1 i)] (System/arraycopy urls 0 trimmed 0 i) trimmed)))
+
+  (method ^:public ^:static isLdapSchemeOnly ^boolean [^String uri]
+    (or (.equals "ldap:" uri) (.equals "ldaps:" uri)))
+
+  (method ^:public ^:static validateURI ^String [^String uri]
+    (cond
+      (identical? PARSE_MODE Uri$ParseMode/LEGACY) uri
+      (LdapURL/isLdapSchemeOnly uri) uri
+      :else (.toString (URI/create uri))))
+
+  (method ^:public ^:static hasQueryComponents ^boolean [^String url]
+    (not (== (.lastIndexOf url \?) -1)))
+
+  (method ^:static toUrlString ^String [^String host ^int port ^String dn ^boolean useSsl]
+    (try
+      (let [^:mutable ^String h (if (some? host) host "")]
+        (when (and (not (== (.indexOf h \:) -1)) (not (== (.charAt h 0) \[)))
+          (set! h (java-str "[" h "]")))
+        (let [^String p (if (not (== port -1)) (java-str ":" port) "")
+              ^String d (if (some? dn) (java-str "/" (UrlUtil/encode dn "UTF8")) "")
+              ^String uri (if useSsl (java-str "ldaps://" h p d) (java-str "ldap://" h p d))]
+          (LdapURL/validateURI uri)))
+      (catch UnsupportedEncodingException e
+        (throw (IllegalStateException. "UTF-8 encoding unavailable")))))
+
+  (method ^:private parsePathAndQuery :throws [MalformedURLException UnsupportedEncodingException] ^void [this]
+    (when-not (.isEmpty (.-path this))
+      (set! DN (if (.startsWith (.-path this) "/") (.substring (.-path this) 1) (.-path this)))
+      (when (> (.length DN) 0) (set! DN (UrlUtil/decode DN "UTF8")))
+      (when-not (or (nil? (.-query this)) (< (.length (.-query this)) 2))
+        (let [^:mutable ^int currentIndex 1
+              ^:mutable ^int nextQmark 0
+              ^:mutable ^int endIndex 0]
+          (set! nextQmark (.indexOf (.-query this) \? currentIndex))
+          (set! endIndex (if (== nextQmark -1) (.length (.-query this)) nextQmark))
+          (when (> (unchecked-subtract-int endIndex currentIndex) 0)
+            (set! attributes (.substring (.-query this) currentIndex endIndex)))
+          (set! currentIndex (unchecked-add-int endIndex 1))
+          (when-not (>= currentIndex (.length (.-query this)))
+            (set! nextQmark (.indexOf (.-query this) \? currentIndex))
+            (set! endIndex (if (== nextQmark -1) (.length (.-query this)) nextQmark))
+            (when (> (unchecked-subtract-int endIndex currentIndex) 0)
+              (set! scope (.substring (.-query this) currentIndex endIndex)))
+            (set! currentIndex (unchecked-add-int endIndex 1))
+            (when-not (>= currentIndex (.length (.-query this)))
+              (set! nextQmark (.indexOf (.-query this) \? currentIndex))
+              (set! endIndex (if (== nextQmark -1) (.length (.-query this)) nextQmark))
+              (when (> (unchecked-subtract-int endIndex currentIndex) 0)
+                (set! filter (.substring (.-query this) currentIndex endIndex))
+                (set! filter (UrlUtil/decode filter "UTF8")))
+              (set! currentIndex (unchecked-add-int endIndex 1))
+              (when-not (>= currentIndex (.length (.-query this)))
+                (when (> (unchecked-subtract-int (.length (.-query this)) currentIndex) 0)
+                  (set! extensions (.substring (.-query this) currentIndex))
+                  (set! extensions (UrlUtil/decode extensions "UTF8")))))))))))

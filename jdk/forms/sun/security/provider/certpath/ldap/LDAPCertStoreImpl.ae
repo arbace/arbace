@@ -1,0 +1,485 @@
+;; Converted from jdk26u src/java.naming/share/classes/sun/security/provider/certpath/ldap/LDAPCertStoreImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.provider.certpath.ldap)
+
+(import '(com.sun.jndi.ldap LdapReferralException)
+        '(java.io ByteArrayInputStream)
+        '(java.net URI)
+        '(java.security InvalidAlgorithmParameterException)
+        '(java.security.cert CRLException
+                             CertStoreException
+                             CertificateException
+                             CertificateFactory
+                             X509CRL
+                             X509CRLSelector
+                             X509CertSelector
+                             X509Certificate)
+        '(java.util ArrayList Collection Collections HashMap HashSet Hashtable List Map)
+        '(javax.naming CommunicationException
+                       CompositeName
+                       Context
+                       InvalidNameException
+                       NameNotFoundException
+                       NamingEnumeration
+                       NamingException)
+        '(javax.naming.directory Attribute Attributes BasicAttributes)
+        '(javax.naming.ldap InitialLdapContext LdapContext LdapName)
+        '(javax.security.auth.x500 X500Principal)
+        '(sun.security.provider.certpath X509CertificatePair)
+        '(sun.security.util Cache Debug HexDumpEncoder SecurityProperties))
+
+(defclass ^:final LDAPCertStoreImpl
+  (field ^:private ^:static ^:final ^Debug debug (Debug/getInstance "certpath"))
+
+  (field ^:private ^:static ^:final ^String USER_CERT "userCertificate;binary")
+
+  (field ^:private ^:static ^:final ^String CA_CERT "cACertificate;binary")
+
+  (field ^:private ^:static ^:final ^String CROSS_CERT "crossCertificatePair;binary")
+
+  (field ^:private ^:static ^:final ^String CRL "certificateRevocationList;binary")
+
+  (field ^:private ^:static ^:final ^String ARL "authorityRevocationList;binary")
+
+  (field ^:private ^:static ^:final ^String/1 STRING0 (new String/1 0))
+
+  (field ^:private ^:static ^:final ^byte/2 BB0 (new byte/2 0))
+
+  (field ^:private ^:static ^:final ^Attributes EMPTY_ATTRIBUTES (BasicAttributes.))
+
+  (field ^:private ^:static ^:final ^int DEFAULT_CACHE_SIZE 750)
+
+  (field ^:private ^:static ^:final ^int DEFAULT_CACHE_LIFETIME 30)
+
+  (field ^:private ^:static ^:final ^int LIFETIME)
+
+  (field ^:private ^:static ^:final ^String PROP_LIFETIME
+    "sun.security.certpath.ldap.cache.lifetime")
+
+  (field ^:private ^:static ^:final ^String PROP_DISABLE_APP_RESOURCE_FILES
+    "sun.security.certpath.ldap.disable.app.resource.files")
+
+  (field ^:private ^:static ^:final ^long MAX_CRL_DOWNLOAD_SIZE
+    (SecurityProperties/getOverridableLongProp "com.sun.security.crl.maxSize" 20971520 debug))
+
+  (static-initializer
+    (let [s (System/getProperty PROP_LIFETIME)]
+      (if (some? s) (set! LIFETIME (Integer/parseInt s)) (set! LIFETIME DEFAULT_CACHE_LIFETIME))
+      (when (some? debug)
+        (.println debug
+                  (java-str "Maximum downloadable CRL size: "
+                            MAX_CRL_DOWNLOAD_SIZE
+                            (if (< MAX_CRL_DOWNLOAD_SIZE 0) " (DISABLED)" ""))))))
+
+  (field ^:private ^CertificateFactory cf)
+
+  (field ^:private ^LdapContext ctx)
+
+  (field ^:private ^boolean communicationError false)
+
+  (field ^:private ^boolean prefetchCRLs false)
+
+  (field ^:private ^:final ^{:tag (Cache String byte/2)} valueCache)
+
+  (field ^:private ^int cacheHits 0)
+
+  (field ^:private ^int cacheMisses 0)
+
+  (field ^:private ^int requests 0)
+
+  (constructor :throws [InvalidAlgorithmParameterException] [this ^String serverName ^int port]
+    (.createInitialDirContext this serverName port)
+    (try
+      (set! cf (CertificateFactory/getInstance "X.509"))
+      (catch CertificateException e
+        (throw
+          (InvalidAlgorithmParameterException. "unable to create CertificateFactory for X.509"))))
+    (cond
+      (== LIFETIME 0) (set! valueCache (Cache/newNullCache))
+      (< LIFETIME 0) (set! valueCache (Cache/newSoftMemoryCache DEFAULT_CACHE_SIZE))
+      :else (set! valueCache (Cache/newSoftMemoryCache DEFAULT_CACHE_SIZE LIFETIME))))
+
+  (method ^:private createInitialDirContext :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                                ^String server
+                                                                                                ^int port]
+    (let [url (java-str "ldap://" server ":" port)
+          ^{:tag (Hashtable String Object)} env (Hashtable.)]
+      (.put env Context/INITIAL_CONTEXT_FACTORY "com.sun.jndi.ldap.LdapCtxFactory")
+      (.put env Context/PROVIDER_URL url)
+      (let [disableAppResourceFiles (Boolean/getBoolean PROP_DISABLE_APP_RESOURCE_FILES)]
+        (when disableAppResourceFiles
+          (when (some? debug) (.println debug "LDAPCertStore disabling app resource files"))
+          (.put env "com.sun.naming.disable.app.resource.files" "true"))
+        (try
+          (set! ctx (InitialLdapContext. env nil))
+          (.addToEnvironment ctx Context/REFERRAL "throw")
+          (catch NamingException e
+            (when (some? debug)
+              (.println
+                debug
+                "LDAPCertStore.engineInit about to throw InvalidAlgorithmParameterException")
+              (.printStackTrace e))
+            (let [^Exception ee (InvalidAlgorithmParameterException.
+                                  "unable to create InitialDirContext using supplied parameters")]
+              (.initCause ee e)
+              (throw (cast InvalidAlgorithmParameterException ee))))))))
+
+  (defclass ^:private LDAPRequest
+    (field ^:private ^:final ^LdapName name)
+
+    (field ^:private ^{:tag (Map String byte/2)} valueMap)
+
+    (field ^:private ^:final ^{:tag (List String)} requestedAttributes)
+
+    (constructor :throws [CertStoreException] [this ^String name]
+      (try
+        (set! (.-name this) (LdapName. name))
+        (catch InvalidNameException ine
+          (throw (CertStoreException. (java-str "Invalid name: " name) ine))))
+      (set! requestedAttributes (ArrayList. 5)))
+
+    (method ^:private ^:static checkName :throws [CertStoreException] ^String [^String name]
+      (when (nil? name) (throw (CertStoreException. "Name absent")))
+      (try
+        (when (> (.size (CompositeName. name)) 1)
+          (throw (CertStoreException. (java-str "Invalid name: " name))))
+        (catch InvalidNameException ine
+          (throw (CertStoreException. (java-str "Invalid name: " name) ine))))
+      name)
+
+    (method addRequestedAttribute ^void [this ^String attrId]
+      (when (some? valueMap) (throw (IllegalStateException. "Request already sent")))
+      (.add requestedAttributes attrId))
+
+    (method getValues :throws [NamingException] ^byte/2 [this ^String attrId]
+      (when (and (and (some? debug) (Debug/isVerbose))
+                 (== (unchecked-remainder-int (unchecked-add-int cacheHits cacheMisses) 50) 0))
+        (.println debug (java-str "LDAPRequest Cache hits: " cacheHits "; misses: " cacheMisses)))
+      (let [cacheKey (java-str name "|" attrId)
+            ^:mutable values (cast byte/2 (.get valueCache cacheKey))]
+        (if (some? values)
+            (do (set! cacheHits (unchecked-inc-int cacheHits)) values)
+            (do
+              (set! cacheMisses (unchecked-inc-int cacheMisses))
+              (let [^{:tag (Map String byte/2)} attrs (.getValueMap this)]
+                (set! values (cast byte/2 (.get attrs attrId)))
+                values)))))
+
+    (method ^:private getValueMap :throws [NamingException] ^{:tag (Map String byte/2)} [this]
+      (if (some? valueMap)
+          valueMap
+          (do
+            (when (and (some? debug) (Debug/isVerbose))
+              (.println debug (java-str "LDAPRequest: " name ":" requestedAttributes))
+              (set! requests (unchecked-inc-int requests))
+              (when (== (unchecked-remainder-int requests 5) 0)
+                (.println debug (java-str "LDAP requests: " requests))))
+            (set! valueMap (HashMap. 8))
+            (let [attrIds (cast String/1 (.toArray requestedAttributes STRING0))
+                  ^:mutable ^Attributes attrs nil]
+              (when communicationError (.reconnect ctx nil) (set! communicationError false))
+              (try
+                (set! attrs (.getAttributes ctx name attrIds))
+                (catch LdapReferralException ^:mutable lre
+                  (while true
+                    (try
+                      (let [newName (cast String (.getReferralInfo lre))
+                            newUri (URI. newName)]
+                        (when-not (.equalsIgnoreCase (.getScheme newUri) "ldap")
+                          (throw (IllegalArgumentException. "Not LDAP")))
+                        (let [^:mutable newDn (.getPath newUri)]
+                          (when (and (some? newDn) (== (.charAt newDn 0) \/))
+                            (set! newDn (.substring newDn 1)))
+                          (LDAPRequest/checkName newDn)))
+                      (catch Exception e
+                        (throw (NamingException.
+                                 (java-str "Cannot follow referral to " (.getReferralInfo lre))))))
+                    (let [refCtx (cast LdapContext (.getReferralContext lre))]
+                      (try
+                        (set! attrs (.getAttributes refCtx name attrIds))
+                        (break)
+                        (catch LdapReferralException re (set! lre re))
+                        (finally (.close refCtx))))))
+                (catch CommunicationException ce (set! communicationError true) (throw ce))
+                (catch NameNotFoundException e (set! attrs EMPTY_ATTRIBUTES)))
+              (for-each [^String attrId requestedAttributes]
+                (let [attr (.get attrs attrId)
+                      values (LDAPRequest/getAttributeValues attr)]
+                  (.cacheAttribute this attrId values)
+                  (.put valueMap attrId values)))
+              valueMap))))
+
+    (method ^:private cacheAttribute ^void [this ^String attrId ^byte/2 values]
+      (let [cacheKey (java-str name "|" attrId)] (.put valueCache cacheKey values)))
+
+    (method ^:private ^:static getAttributeValues :throws [NamingException] ^byte/2 [^Attribute attr]
+      (let [^:mutable ^byte/2 values nil]
+        (if (nil? attr)
+            (set! values BB0)
+            (do
+              (set! values (new byte/2 (.size attr)))
+              (let [^:mutable ^int i 0
+                    ^{:tag (NamingEnumeration ?)} enum_ (.getAll attr)]
+                (while (.hasMore enum_)
+                  (let [obj (.next enum_)]
+                    (when (some? debug)
+                      (when (instance? String obj)
+                        (.println debug
+                                  (java-str "LDAPCertStore.getAttrValues() enum.next is a string!: "
+                                            obj))))
+                    (let [value (cast byte/1 obj)]
+                      (aset values i value)
+                      (set! i (unchecked-inc-int i))))))))
+        values)))
+
+  (method ^:private getCertificates :throws [CertStoreException] ^{:tag (Collection X509Certificate)} [this
+                                                                                                       ^LDAPRequest request
+                                                                                                       ^String id
+                                                                                                       ^X509CertSelector sel]
+    (let [^:mutable ^byte/2 encodedCert nil]
+      (try
+        (set! encodedCert (.getValues request id))
+        (catch NamingException namingEx (throw (CertStoreException. namingEx))))
+      (let [n (alength encodedCert)]
+        (if (== n 0)
+            (Collections/emptySet)
+            (let [^{:tag (List X509Certificate)} certs (ArrayList. n)]
+              (loop [^int i 0]
+                (when (< i n)
+                  (let [bais (ByteArrayInputStream. (aget encodedCert i))]
+                    (try
+                      (let [cert (.generateCertificate cf bais)]
+                        (when (.match sel cert) (.add certs (cast X509Certificate cert))))
+                      (catch CertificateException e
+                        (when (some? debug)
+                          (.println
+                            debug
+                            "LDAPCertStore.getCertificates() encountered exception while parsing cert, skipping the bad data: ")
+                          (let [encoder (HexDumpEncoder.)]
+                            (.println debug
+                                      (java-str "[ "
+                                                (.encodeBuffer encoder (aget encodedCert i))
+                                                " ]"))))))
+                    (recur (unchecked-inc-int i)))))
+              certs)))))
+
+  (method ^:private getCertPairs :throws [CertStoreException] ^{:tag (Collection X509CertificatePair)} [this
+                                                                                                        ^LDAPRequest request
+                                                                                                        ^String id]
+    (let [^:mutable ^byte/2 encodedCertPair nil]
+      (try
+        (set! encodedCertPair (.getValues request id))
+        (catch NamingException namingEx (throw (CertStoreException. namingEx))))
+      (let [n (alength encodedCertPair)]
+        (if (== n 0)
+            (Collections/emptySet)
+            (let [^{:tag (List X509CertificatePair)} certPairs (ArrayList. n)]
+              (loop [^int i 0]
+                (when (< i n)
+                  (try
+                    (let [certPair (X509CertificatePair/generateCertificatePair
+                                     (aget encodedCertPair i))]
+                      (.add certPairs certPair))
+                    (catch CertificateException e
+                      (when (some? debug)
+                        (.println
+                          debug
+                          "LDAPCertStore.getCertPairs() encountered exception while parsing cert, skipping the bad data: ")
+                        (let [encoder (HexDumpEncoder.)]
+                          (.println debug
+                                    (java-str "[ "
+                                              (.encodeBuffer encoder (aget encodedCertPair i))
+                                              " ]"))))))
+                  (recur (unchecked-inc-int i))))
+              certPairs)))))
+
+  (method ^:private getMatchingCrossCerts :throws [CertStoreException] ^{:tag (Collection X509Certificate)} [this
+                                                                                                             ^LDAPRequest request
+                                                                                                             ^X509CertSelector forward
+                                                                                                             ^X509CertSelector reverse]
+    (let [^{:tag (Collection X509CertificatePair)} certPairs (.getCertPairs this request CROSS_CERT)
+          ^{:tag (ArrayList X509Certificate)} matchingCerts (ArrayList.)]
+      (for-each [^X509CertificatePair certPair certPairs]
+        (let [^:mutable ^X509Certificate cert nil]
+          (when (some? forward)
+            (set! cert (.getForward certPair))
+            (when (and (some? cert) (.match forward cert)) (.add matchingCerts cert)))
+          (when (some? reverse)
+            (set! cert (.getReverse certPair))
+            (when (and (some? cert) (.match reverse cert)) (.add matchingCerts cert)))))
+      matchingCerts))
+
+  (method ^:synchronized getCertificates :throws [CertStoreException] ^{:tag (Collection X509Certificate)} [this
+                                                                                                            ^X509CertSelector xsel
+                                                                                                            ^:mutable ^String ldapDN]
+    (when (nil? ldapDN)
+      (let [subject (.getSubject xsel)] (set! ldapDN (when (some? subject) (.getName subject)))))
+    (let [basicConstraints (.getBasicConstraints xsel)
+          issuer (.getIssuer xsel)
+          ^{:tag (HashSet X509Certificate)} certs (HashSet.)]
+      (when (some? debug)
+        (.println debug
+                  (java-str "LDAPCertStore.engineGetCertificates() basicConstraints: "
+                            basicConstraints)))
+      (if (some? ldapDN)
+          (do
+            (when (some? debug)
+              (.println debug "LDAPCertStore.engineGetCertificates()  subject is not null"))
+            (let [request (LDAPRequest. ldapDN)]
+              (when (> basicConstraints -2)
+                (.addRequestedAttribute request CROSS_CERT)
+                (.addRequestedAttribute request CA_CERT)
+                (.addRequestedAttribute request ARL)
+                (when prefetchCRLs (.addRequestedAttribute request CRL)))
+              (when (< basicConstraints 0) (.addRequestedAttribute request USER_CERT))
+              (when (> basicConstraints -2)
+                (.addAll certs (.getMatchingCrossCerts this request xsel nil))
+                (when (some? debug)
+                  (.println
+                    debug
+                    (java-str
+                      "LDAPCertStore.engineGetCertificates() after getMatchingCrossCerts(subject,xsel,null),certs.size(): "
+                      (.size certs))))
+                (.addAll certs (.getCertificates this request CA_CERT xsel))
+                (when (some? debug)
+                  (.println
+                    debug
+                    (java-str
+                      "LDAPCertStore.engineGetCertificates() after getCertificates(subject,CA_CERT,xsel),certs.size(): "
+                      (.size certs)))))
+              (when (< basicConstraints 0)
+                (.addAll certs (.getCertificates this request USER_CERT xsel))
+                (when (some? debug)
+                  (.println
+                    debug
+                    (java-str
+                      "LDAPCertStore.engineGetCertificates() after getCertificates(subject,USER_CERT, xsel),certs.size(): "
+                      (.size certs)))))))
+          (do
+            (when (some? debug)
+              (.println debug "LDAPCertStore.engineGetCertificates() subject is null"))
+            (when (== basicConstraints -2)
+              (throw (CertStoreException. "need subject to find EE certs")))
+            (when (nil? issuer)
+              (throw (CertStoreException. "need subject or issuer to find certs")))))
+      (when (some? debug)
+        (.println debug "LDAPCertStore.engineGetCertificates() about to getMatchingCrossCerts..."))
+      (when (and (some? issuer) (> basicConstraints -2))
+        (let [request (LDAPRequest. (.getName issuer))]
+          (.addRequestedAttribute request CROSS_CERT)
+          (.addRequestedAttribute request CA_CERT)
+          (.addRequestedAttribute request ARL)
+          (when prefetchCRLs (.addRequestedAttribute request CRL))
+          (.addAll certs (.getMatchingCrossCerts this request nil xsel))
+          (when (some? debug)
+            (.println
+              debug
+              (java-str
+                "LDAPCertStore.engineGetCertificates() after getMatchingCrossCerts(issuer,null,xsel),certs.size(): "
+                (.size certs))))
+          (.addAll certs (.getCertificates this request CA_CERT xsel))
+          (when (some? debug)
+            (.println
+              debug
+              (java-str
+                "LDAPCertStore.engineGetCertificates() after getCertificates(issuer,CA_CERT,xsel),certs.size(): "
+                (.size certs))))))
+      (when (some? debug) (.println debug "LDAPCertStore.engineGetCertificates() returning certs"))
+      certs))
+
+  (method ^:private getCRLs :throws [CertStoreException] ^{:tag (Collection X509CRL)} [this
+                                                                                       ^LDAPRequest request
+                                                                                       ^String id
+                                                                                       ^X509CRLSelector sel]
+    (let [^:mutable ^byte/2 encodedCRL nil]
+      (try
+        (let [tmpCrls (.getValues request id)]
+          (if (> MAX_CRL_DOWNLOAD_SIZE -1)
+              (let [^:mutable ^int totalSize 0]
+                (for-each [^byte/1 tCrl tmpCrls]
+                  (set! totalSize (unchecked-add-int totalSize (alength tCrl))))
+                (if (<= totalSize MAX_CRL_DOWNLOAD_SIZE)
+                    (set! encodedCRL tmpCrls)
+                    (do
+                      (when (some? debug)
+                        (.println debug
+                                  (java-str "Received "
+                                            (alength tmpCrls)
+                                            " CRL(s). Combined length of "
+                                            totalSize
+                                            " exceeds configured maximum.  Discarding.")))
+                      (set! encodedCRL (new byte/2 0)))))
+              (set! encodedCRL tmpCrls)))
+        (catch NamingException namingEx (throw (CertStoreException. namingEx))))
+      (let [n (alength encodedCRL)]
+        (if (== n 0)
+            (Collections/emptySet)
+            (let [^{:tag (List X509CRL)} crls (ArrayList. n)]
+              (loop [^int i 0]
+                (when (< i n)
+                  (try
+                    (let [crl (.generateCRL cf (ByteArrayInputStream. (aget encodedCRL i)))]
+                      (when (.match sel crl) (.add crls (cast X509CRL crl))))
+                    (catch CRLException e
+                      (when (some? debug)
+                        (.println
+                          debug
+                          "LDAPCertStore.getCRLs() encountered exception while parsing CRL, skipping the bad data: ")
+                        (let [encoder (HexDumpEncoder.)]
+                          (.println
+                            debug
+                            (java-str "[ " (.encodeBuffer encoder (aget encodedCRL i)) " ]"))))))
+                  (recur (unchecked-inc-int i))))
+              crls)))))
+
+  (method ^:synchronized getCRLs :throws [CertStoreException] ^{:tag (Collection X509CRL)} [this
+                                                                                            ^X509CRLSelector xsel
+                                                                                            ^String ldapDN]
+    (let [^{:tag (HashSet X509CRL)} crls (HashSet.)
+          ^:mutable ^{:tag (Collection Object)} issuerNames nil
+          certChecking (.getCertificateChecking xsel)]
+      (cond
+        (some? certChecking)
+          (do
+            (set! issuerNames (HashSet.))
+            (let [issuer (.getIssuerX500Principal certChecking)]
+              (.add issuerNames (.getName issuer X500Principal/RFC2253))))
+        (some? ldapDN) (do (set! issuerNames (HashSet.)) (.add issuerNames ldapDN))
+        :else
+          (do
+            (set! issuerNames (.getIssuerNames xsel))
+            (when (nil? issuerNames)
+              (throw (CertStoreException. "need issuerNames or certChecking to find CRLs")))))
+      (for-each [nameObject issuerNames]
+        (let [^:mutable ^String issuerName nil]
+          (cond
+            (instance? byte/1 nameObject)
+              (try
+                (let [issuer (X500Principal. (cast byte/1 nameObject))]
+                  (set! issuerName (.getName issuer X500Principal/RFC2253)))
+                (catch IllegalArgumentException e (continue)))
+            (instance? String nameObject) (set! issuerName (cast String nameObject))
+            :else (throw (CertStoreException. "unrecognized issuerName: must be String or byte[]")))
+          (let [^:mutable ^{:tag (Collection X509CRL)} entryCRLs (Collections/emptySet)]
+            (when (or (nil? certChecking) (not (== (.getBasicConstraints certChecking) -1)))
+              (let [request (LDAPRequest. issuerName)]
+                (.addRequestedAttribute request CROSS_CERT)
+                (.addRequestedAttribute request CA_CERT)
+                (.addRequestedAttribute request ARL)
+                (when prefetchCRLs (.addRequestedAttribute request CRL))
+                (try
+                  (set! entryCRLs (.getCRLs this request ARL xsel))
+                  (if (.isEmpty entryCRLs) (set! prefetchCRLs true) (.addAll crls entryCRLs))
+                  (catch CertStoreException e
+                    (when (some? debug)
+                      (.println debug
+                                (java-str
+                                  "LDAPCertStore.engineGetCRLs non-fatal error retrieving ARLs:"
+                                  e))
+                      (.printStackTrace e))))))
+            (when (or (.isEmpty entryCRLs) (nil? certChecking))
+              (let [request (LDAPRequest. issuerName)]
+                (.addRequestedAttribute request CRL)
+                (set! entryCRLs (.getCRLs this request CRL xsel))
+                (.addAll crls entryCRLs))))))
+      crls)))
