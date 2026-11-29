@@ -403,15 +403,20 @@
 ;; queue 561 (C6 L3): the interface's inherent impls of T's key; for the root file's own ADT, those of its interface path
 ;; that another module file of the crate holds (adler2's `self.compute(bytes)` in lib.rs on its Adler32, the method in
 ;; algo.rs' `impl Adler32`), the root file's own impls left to local-impls
+(defn- other-file-impls
+  "The interface's impls BY-KEY (a {self-key [impl-path]} map) of the root file's own ADT D's interface path that another module
+  file of the crate holds; the root file's own impls (local ones, or of the root module itself) left out, should the interface
+  hold them too (an out-of-line module the file declares, adler2's algo, is another file's: its impls kept)"
+  [d by-key]
+  (when-let [p (c/ext-of-local d)]
+    (let [cp @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*)]
+      (remove (fn [ip] (let [par (c/path-parent ip)] (or (c/local-def-of-ext ip) (= par cp))))
+              (get by-key p)))))
+
 (defn- inherent-paths [t]
   (let [st (shallow t)]
     (if (and (= :adt (first st)) (number? (second st)))
-      ;; the root file's own impls (local ones, or of the root module itself) left out, should the interface hold them too (an
-      ;; out-of-line module the file declares, adler2's algo, is another file's: its impls kept)
-      (when-let [p (c/ext-of-local (second st))]
-        (let [cp @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*)]
-          (remove (fn [ip] (let [par (c/path-parent ip)] (or (c/local-def-of-ext ip) (= par cp))))
-                  (get (:inherent c/*si*) p))))
+      (other-file-impls (second st) (:inherent c/*si*))
       (when-let [k (self-key t)] (get (:inherent c/*si*) k)))))
 
 (defn- std-impl-instance
@@ -491,12 +496,16 @@
   [ip args]
   (every? (fn [c]
             (if (= :proj (first c))
-              (let [[_ ad as term] c n (normalize [:proj ad as])]
+              (let [[_ ad as term] c
+                    ;; (queue 600c: normalized on while it gives another projection: `<<I as IntoIterator>::IntoIter as
+                    ;; Iterator>::Item` by IntoIter's item bound to `<I as IntoIterator>::Item`, then the where clause's `&'a T`)
+                    n (loop [x [:proj ad as] k 0]
+                        (let [y (normalize x)] (if (and (< k 4) (vector? y) (= :proj (first y)) (not= y x)) (recur y (inc k)) y)))]
                 (if (= :proj (first n)) true (unify n term)))
               (holds? c)))
           (impl-clauses ip args)))
 
-(declare has-var? param-env alias-implements? deep-normalize)
+(declare has-var? param-env alias-implements? deep-normalize specializes?)
 
 (defn- mentions-param?
   "A type with a type parameter (or an alias, an opaque type) in it: where clauses may apply to it"
@@ -527,7 +536,10 @@
                         ;; std's: those of the self type's key and the blanket ones (all when the type has no key)
                         (let [k (self-key t) by (get (:trait-impls-by c/*si*) trait)]
                           (for [ip (let [st (shallow t)]
-                                     (cond (and (= :adt (first st)) (number? (second st))) (get by :blanket)   ; the crate's own type
+                                     (cond (and (= :adt (first st)) (number? (second st)))   ; the crate's own type
+                                           ;; (queue 600c: and its trait impls another module file holds, as inherent-paths
+                                           ;; takes its inherent ones: alloc's vec/spec_extend.rs' SpecExtend for Vec)
+                                           (concat (get by :blanket) (other-file-impls (second st) by))
                                            ;; an integer (float) variable: the integral (floating) types' impls
                                            (and (tvar? st) (#{:int :float} (second st)))
                                            (concat (for [k (keys by) :when (string? k)
@@ -578,7 +590,20 @@
                                              (let [ok (try! c2)] (rollback! s) (when ok c2))))
                                   (rest cs))]
                   (if other
-                    (do (rollback! s) (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "ambiguous" trait (deep t) (deep targs) ip (first other)))) :ambiguous)
+                    ;; queue 600c: winnowing by specialization (candidate_should_be_dropped_in_favor_of): of the impls that
+                    ;; match, one that specializes every other is selected (alloc's `self.spec_extend(other.iter())`: the
+                    ;; `SpecExtend<&'a T, I>` impl over the blanket and TrustedLen ones, the trait's `&T` bound), else ambiguous
+                    (let [ms (cons c (filter (fn [c2] (when (and (not= ip (first c2)) (not= :env (first c2)))
+                                                        (rollback! s)
+                                                        (let [ok (try! c2)] (rollback! s) ok)))
+                                             (rest cs)))
+                          _ (rollback! s)
+                          leaf (when trait
+                                 (first (filter (fn [[a]] (every? (fn [[b]] (or (= a b) (specializes? a b))) ms)) ms)))]
+                      (rollback! s)
+                      (if (and leaf (try! leaf))
+                        (let [[lip largs _ ltr] leaf] [lip largs ltr])
+                        (do (rollback! s) (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "ambiguous" trait (deep t) (deep targs) ip (first other) (mapv first ms)))) :ambiguous)))
                     (do (reset! *vars* after) [ip args tr]))))
               (do (rollback! s) (recur (rest cs)))))))]
           ;; an ambiguous or failed goal's answer is the same while its variables are as they are (the evaluation
@@ -3047,10 +3072,11 @@
 
 (defn- clauses-entail?
   "queue 503: std impls A and B (equal headers, at the same parameters): every trait clause of B is one of A's, A's elaborated
-  by their traits' supertrait clauses (BytewiseEq<B>'s PartialEq<B>), Sized and MetaSized aside"
+  by their traits' supertrait clauses (BytewiseEq<B>'s PartialEq<B>), MetaSized aside (queue 600c: Sized kept, so that
+  `impl<W: Write> SpecWriteFmt for &mut W` specializes the `W: ?Sized` one: fmt::Write::write_fmt's)"
   [a b]
   (let [trait-cl (fn [ps] (for [pr ps :when (and (seq? pr) (= 'trait (first pr))
-                                                 (not (#{"core::marker::Sized" "core::marker::MetaSized"} (second pr))))]
+                                                 (not (#{"core::marker::MetaSized"} (second pr))))]
                             (sty-param-subst pr [])))
         elab (fn elab [cl depth]
                (cons cl (when (pos? depth)

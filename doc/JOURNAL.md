@@ -25809,3 +25809,30 @@ stopped at its start for the coordinator's merge. Checks, once: the compare (L2 
 differs; logs/std-compare.log); `lib-unit own` (6,902 own defines, read back equal, both controls differ; logs/own14.log);
 own-std (own-std-std10.tsv: abort.rs 2,157 of 8,935, eval/std.rs 2,764); `inline-keys --record` for std, core, alloc,
 addr2line, gimli, object.
+## 2026-11-29 — Rust C6: slice 12c, core's and alloc's units by their blocking callers (queue 600c, VM)
+
+The second 600c agent, worktree q600c on 6a7ac0422 (std's slice 12 merged with 600c's slice 11c). First core and alloc exported
+again (--add) and their rounds run on the unchanged tree (re-measure: abort.rs 3,381, core 121, alloc 72, as before). Then the
+caller classification, a script over the own tree (/root/arbace-mac/.tmp/q600c/scripts/blockers.ae: each of abort.rs's closure's
+rustc defines of core and alloc by its compare status; each absent one attributed to its nearest callers that are compared but not
+own, or another crate's, through absent ones; counts per blocker in /root/arbace-mac/.tmp/q600c/blockers-base.tsv). Blockers and
+what was done, the coordinator's split kept (600d took core_check's "a closure or opaque type" exports, the mangling of nested
+generic fns and alloc's stale cached interface; the main line the atomic orderings): passes 895616bb5 slice_get_unchecked as
+lower_intrinsics.rs lowers it; mono, build_run cc92d4fb6 const parameters and repeat counts in reprint (mono's instantiate* branch
+made public; considered: substituting in the export, which keeps the generic body); typeck 01d8a1206 the crate's own ADT's impls in
+another module file, 2349b1ee2 winnowing by specialization (select.rs' candidate_should_be_dropped_in_favor_of), 438be070c a
+projection clause normalized through the projections it gives, 5a78a5ab3 Sized kept in clauses-entail?; build_run 69c0934d7
+eval-promoted's slice length, RuntimeChecks (false: std's units without debug assertions) and unchecked shifts; core_check
+ea4388a55 a constant's promoteds exported; expand 1d86b287f and 0135e6e1d caller locations of nested macro calls at the outermost
+call (rustc's ExpnId::expansion_cause; 117 core bodies had locations past their file's end, re-exported after dropping them from
+native-core-items.edn: /root/arbace-mac/.tmp/q600c/scripts/badloc.py; reported to the other lines, which cherry-pick it); codegen
+934a7fe34 try_const_mono_switchint's rule for a local's switch (rustc 1.99.1's compiler/rustc_middle/src/mir/mod.rs) and 7ad0b3c6e
+PassMode::Cast's spill and reload (compiler/rustc_codegen_ssa/src/mir/block.rs, codegen_argument); 7ac5b683b smallsort.rs in
+lib-unit-iface-extra.txt (for the main line's quicksort; a typeck change tried for it was not needed and dropped). Alloc's cached
+native interface regenerated (backup /root/arbace-mac/.tmp/q600c/bak/alloc-1123). Probes: /root/arbace-mac/.tmp/q600c/scripts/
+probe-build.sh (a lib-unit build and compare of a few defs into q600c/probe, the cache untouched), probe-core.sh (an export at keys).
+Checks once at the slice's end: rounds core 2 (528 built), alloc 2 (260); compares' crossed controls differ (lib-unit
+core-compare.log, alloc-compare.log); no define of the previous own tree lost; `lib-unit own` (logs/s12-own.log: 5,777 own
+defines, read back equal, both controls differ); own-std over q596's list (/root/arbace-mac/.tmp/q600c/own-std.tsv): abort.rs
+3,381 -> 3,298 rustc's of 8,935 (core 121 -> 77, alloc 72 -> 33), eval/std.rs 3,981 -> 3,891; no case all own; `inline-keys
+core|alloc --record` (core +2, alloc +5). No std rounds (the main line's), no gate, no rust-front regression run (owed at 600's end).

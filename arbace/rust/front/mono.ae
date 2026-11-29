@@ -2873,6 +2873,17 @@
   [d args]
   (and (number? d) (#{"Fn" "AssocFn" "Closure"} (:kind (c/def-of d))) (seq (filter type-arg? args)) (concrete? args)))
 
+(defn const-param-at
+  "A const parameter's value (`0..R`, Y `(const TEXT TY (const-param I NAME))` with its metadata M) at the instance's ARGS: an
+  integer's scalar; Y itself when the argument is no integer value (queue 600c: build-run's reprint of a library instance too)"
+  [y m args]
+  (let [[_ i nm] (nth y 3) a (nth args i nil) tyf (nth y 2) st (nth tyf 2 nil)
+        v (when (and (vector? a) (= :cval (first a))) (bigint (parse-long (str/replace (str (second a)) #"_?[iu](8|16|32|64|128|size)$" ""))))
+        sz (when (and (seq? st) (#{'int 'uint} (first st))) (let [k (second st)] (if (str/ends-with? k "size") 8 (quot (parse-long (subs k 1)) 8))))]
+    (if (and v sz)
+      (with-meta (list 'const (str "const " v "_" (second st)) tyf (list 'scalar (mod v (reduce * 1N (repeat (* 8 sz) 2N))) sz)) m)
+      (if m (with-meta y m) y))))
+
 (defn- instantiate*
   "Our body's forms at ARGS (Instance::instantiate_mir_and_normalize_erasing_regions): each type form from its :tc substituted,
   normalized and erased, a function constant's text from its type, a named constant's arguments substituted"
@@ -2891,12 +2902,7 @@
         (let [k (c/subst (:count m) args)] (with-meta (list 'repeat (second y) (str (c/print-const k))) (assoc m :count k)))
         ;; a const parameter's value (`0..R`) at the instance's argument: an integer's scalar
         (and (= 'const (first y)) (seq? (nth y 3 nil)) (= 'const-param (first (nth y 3))))
-        (let [[_ i nm] (nth y 3) a (nth args i nil) tyf (nth y 2) st (nth tyf 2 nil)
-              v (when (and (vector? a) (= :cval (first a))) (bigint (parse-long (str/replace (str (second a)) #"_?[iu](8|16|32|64|128|size)$" ""))))
-              sz (when (and (seq? st) (#{'int 'uint} (first st))) (let [k (second st)] (if (str/ends-with? k "size") 8 (quot (parse-long (subs k 1)) 8))))]
-          (if (and v sz)
-            (with-meta (list 'const (str "const " v "_" (second st)) tyf (list 'scalar (mod v (reduce * 1N (repeat (* 8 sz) 2N))) sz)) m)
-            (if m (with-meta y m) y)))
+        (const-param-at y m args)
         (= 'const (first y))
         (let [tyf (nth y 2 nil) t (:tc (meta tyf)) v (nth y 3 nil) nc (:nc (meta v))
               text (cond (and t (= :fndef (first t))) (build/fn-const-text t)
