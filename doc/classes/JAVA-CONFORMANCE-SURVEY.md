@@ -5907,3 +5907,13 @@ the new and changed classes): 7,786 classes, 0 analysis failures, no operation-l
 LDAP CertStore, java.nio's direct buffers, Bits, BufferCleaner, BufferPool, NativeArrays, HostFileChannels,
 ManagementFactoryHelper, FileChannelImpl or the channel binding; `bin/jrt test --arch amd64 --package jrt -run 'TestNativeArrays|TestNativeMemory'` (the new
 TestNativeArrays: bytes0's sharing, adopt0's block over an array, its bounds, its free, an empty array refused) ok.
+
+Not proven on a build here: the branch's own build waited in the big lock behind three 32 GiB jobs and was withdrawn at the
+coordinator's word (the user's: cut the walltime); train 14's gate build is the verification build. To run on it: the three
+rows (`JAVA_CHECK_EXE=... bin/java-check --levels read,interp --only 't08164|t05346|t07869'`, then compiled), the probe
+`.tmp/jw/probe-src/probe/DirectProbe.java` of the branch's worktree (allocateDirect's isDirect, no array, the direct pool's
+count, capacity and memory used, the views, slices, read-only views, MemorySegment.ofBuffer native, the cleaner returning the
+pool to its count after System.gc, a mapped buffer direct and counted with its write-back, the LDAP CertStore's refusal, a
+CommunicationException from ldap://localhost:23456; read by `bin/repr-java read`, run by `EXE test/java/run.ae ROOT
+probe.DirectProbe`; on train 12's executable it stops at javax.naming.CommunicationException, outside that world), and
+Java's essential interp subset (shared jrt paths: java.nio's buffers, Unsafe's native memory).
