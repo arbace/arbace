@@ -16498,7 +16498,22 @@
           t (when (and a (:ty a)) (abi/unq (abi/non-ref (:ty a))))
           tuple-like? (seq (try (lookup-qualified *root* ["std" "tuple_size"]) (catch arbace.lang.ExceptionInfo _ nil)))
           err (fn [& m] (throw (ex-info (apply str "codegen: " m) {:codegen/refused :decomp :cx/node d})))
-          data (fn [c] (remove #(and (:bits %) (nil? (:name %))) (:fields (abi/cls c))))]
+          data (fn [c] (remove #(and (:bits %) (nil? (:name %))) (:fields (abi/cls c))))
+          ;; (cpp-sema-rest: std::tuple_size<E>'s specialization for a main-file non-template class E of a plain name: its value
+          ;; when it has one, :none when it is a complete class without one, nil when unsure)
+          tsz (memoize (fn [t] (let [c (abi/cls (:id t))]
+                                 (when (and c (string? (:name c)) (re-matches #"[A-Za-z_]\w*" (:name c)) (empty? (:path c)) (not (:targs c)) (not (:tmpl c)) (not (:header c)))
+                                   (let [st (try (resolve-type *root* (str "std::tuple_size<" (:name c) ">")) (catch arbace.lang.ExceptionInfo _ nil))
+                                         sc (some-> st class-id abi/cls)]
+                                     (when (and sc (:complete sc) (not (:header sc)))
+                                       (if (seq (class-lookup (:id sc) "value" false))
+                                         (let [nd {:kind "DeclRefExpr" :_wn true :qualifier ["std" (str "tuple_size<" (:name c) ">")] :referencedDecl {:name "value"}}]
+                                           (or (try (const-int *root* nd) (catch arbace.lang.ExceptionInfo _ nil))
+                                               (some-> (try (ce-try (rv (analyze {:scope *root*} nd)) true) (catch arbace.lang.ExceptionInfo _ nil)) :v)))
+                                         :none)))))))
+          ;; (a value outside 64 bits, an unsigned __int128's -1, no count of names: :wide)
+          tuple-value (fn [t] (let [v (tsz t)] (cond (integer? v) v (and (some? v) (not= :none v)) :wide :else nil)))
+          tuple-valueless? (fn [t] (= :none (tsz t)))]
       (cond
         ;; (cpp-indep: [dcl.struct.bind]/2-4, E an array, a tuple-like type or a class: a scalar is none, GCC's "cannot decompose
         ;; non-array non-class type 'int'", a function template's or a class template member's specialization's too, its types
@@ -16520,9 +16535,18 @@
         (and tinst t (abi/class? t) (:lambda (abi/cls (:id t))))
         (err "cannot decompose lambda closure type '" (:name (abi/cls (:id t))) "'")
         tinst nil
+        ;; (cpp-sema-rest: [dcl.struct.bind]/1, E an array of unknown bound is incomplete, the namespace scope's as decomposition!'s:
+        ;; cpp1z/decomp54.C's `auto [c] = a;` of `extern int a[];`)
+        (and t (abi/arr? t) (nil? (:n t)) (not (:vla t)))
+        (err "cannot decompose an array of unknown bound: its type is incomplete")
         (and t (abi/arr? t) (:n t) (not= (long (:n t)) (count names)))
         (err "type decomposes into " (:n t) " elements, but " (count names) " names were provided")
-        (and t (abi/class? t) (not tuple-like?) (not (abi/dynamic? (:id t))))
+        ;; (cpp-sema-rest, the checker: [dcl.struct.bind]/4, a main-file class E whose std::tuple_size<E> has a member value: as
+        ;; many names as its value, GCC's "only 1 name provided for structured binding ... while 'A' decomposes into -1
+        ;; elements", cpp1z/decomp32.C, decomp10.C's tuple_size<A2> of 5; one without a value decomposes by its members, below)
+        (and t (abi/class? t) tuple-like? (tuple-value t) (or (= :wide (tuple-value t)) (not= (long (tuple-value t)) (count names))))
+        (err "type '" (:name (abi/cls (:id t))) "' decomposes into " (if (= :wide (tuple-value t)) "18446744073709551616" (tuple-value t)) " elements, but " (count names) " names were provided")
+        (and t (abi/class? t) (or (not tuple-like?) (and (tuple-value t) false) (tuple-valueless? t)) (not (abi/dynamic? (:id t))))
         (let [E (:id t)
               holder (fn holder [c]
                        (let [bs (map :cls (:bases (abi/cls c)))]
