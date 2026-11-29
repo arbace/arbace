@@ -457,9 +457,13 @@
                            txt (fn [x] (let [b (get-in x [:range :begin :offset]) e (get-in x [:range :end :offset]) l (get-in x [:range :end :tokLen])]
                                          (when (and b e l (<= (long b) (+ (long e) (long l)) (.length src))) (str/replace (subs src b (+ (long e) (long l))) #"\s+" ""))))
                            pt (map txt ps)]
-                       (when (and (fn-kinds (:kind f)) (not (:requiresClause n)))
-                         [:fn-tmpl (fn-def? f) (when (and (every? some? pt) (not (reqs? f)) (not (some #(str/includes? % "requires") pt)))
-                                                 (str (str/join "," pt) "|" (get-in f [:type :qualType])))])))
+                       ;; (cpp-sema-inst (5): a template-head's requires-clause too, written by the same tokens -- equivalent
+                       ;; template-heads, [temp.over.link]/5-7 -- so that the same constrained definition twice is a
+                       ;; redefinition, cpp2a/concepts-fn1.C's def(); one whose text is not at hand compared by none)
+                       (let [rq (:requiresClause n) rt (when rq (txt rq))]
+                         (when (and (fn-kinds (:kind f)) (or (nil? rq) rt))
+                           [:fn-tmpl (fn-def? f) (when (and (every? some? pt) (not (reqs? f)) (not (some #(str/includes? % "requires") pt)))
+                                                   (str (str/join "," pt) "|" (get-in f [:type :qualType]) (when rt (str "|requires " rt))))]))))
         dclass (fn [n] (if (= "FunctionTemplateDecl" (:kind n))
                          (tmpl-class n)
                          (let [dc (decl-class n)] (if (and (= :fn (first dc)) (reqs? n)) (assoc dc 2 nil) dc))))
@@ -832,6 +836,8 @@
    ;; specialization explicitly specialized after a use instantiated it, arbace.cpp.template's declare-template; kept once, cpp-int3)
    [:template #"^codegen: specialization of '.*' after instantiation$" "specialization after instantiation"]
    [:undecl #"^codegen: use of undeclared identifier" "use of undeclared identifier"]
+   ;; (cpp-sema-inst (6): [dcl.spec.auto.general]/11, sema's fn-call)
+   [:auto-use #"^codegen: use of '.*' before deduction of 'auto' \(in its own instantiation\)" "use before deduction of 'auto'"]
    ;; (cpp-sema-inst (4): an unqualified conversion-function-id no conversion function of the class declares, name-expr)
    [:undecl #"^codegen: 'operator .*' not defined" "not defined"]
    ;; (cpp-sema-inst (4): GNU's restrict on a class or arithmetic type, sema's restrict form)
@@ -849,6 +855,14 @@
    [:redecl #"^codegen: redefinition of '.*' \(a friend function a class template's specialization defines\)" "redefinition of a friend function"]
    ;; (queue 484: [temp.expl.spec]/12, [temp.deduct.decl]/1)
    [:template #"^codegen: explicit specialization of '.*' matches no template declaration" "no function template matches function template specialization"]
+   ;; (cpp-sema-inst (5): [dcl.type.class.deduct]/2, a class template's placeholder with a new-expression's array declarator)
+   [:type #"^codegen: (creating array of template placeholder type|invalid use of placeholder type) '.*' in a new-expression" "creating array of template placeholder type"]
+   ;; (cpp-sema-inst (5): [temp.pre]/2, a member of a class no template's named through a class template's typedef
+   [:template #"^codegen: template definition of non-template '.*' \(a member named through a non-dependent typedef\)" "template definition of non-template"]
+   ;; (cpp-sema-inst (5): [temp.over.link]/6, a friend class template redeclared by another specialization with another head)
+   [:template #"^codegen: redeclaration of '.*' with different template parameters" "redeclared with different template parameters"]
+   ;; (cpp-sema-inst (5): [temp.friend]/1.3 with [temp.deduct.decl]/1, a friend's template-id)
+   [:template #"^codegen: template-id '.*' does not match any template declaration \(a friend's specialization\)" "template-id does not match any template declaration"]
    ;; (queue 497: an out-of-line member declaration of a class with no such member)
    [:decl #"^codegen: no declaration matches '" "out-of-line declaration does not match any declaration"]
    ;; (queue 497: an explicit instantiation's)
@@ -3555,6 +3569,9 @@
     (doseq [t (:nodes u) :when (= "FunctionTemplateDecl" (:kind t))
             :let [f (first (filter #(= "FunctionDecl" (:kind %)) (:inner t)))
                   qt (str (get-in f [:type :qualType]))
+                  ;; (cpp-sema-inst (5): not its noexcept-specifier, which the Itanium ABI's function name does not mangle:
+                  ;; cpp2a/concepts-lambda14.C's `void foo() noexcept(!__is_same(T, void))`)
+                  qt (if-let [[_ q] (re-find #"(?s)^(.*?)\s*\bnoexcept\b" qt)] q qt)
                   tps (set (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl"} (:kind %)) (:name %)) (:inner t)))
                   m (re-matcher builtin-trait-re qt)
                   hit (or (loop [] (when (.find m)
@@ -4295,10 +4312,20 @@
                               (when (= main (or (get-in n [:loc :file]) (get-in n [:range :begin :file]) main))
                                 (let [[l c] (line-col starts (long o))]
                                   (.add out {:line l :col c :kind :error :rule :object-size :msg msg})))))
+        ;; (cpp-sema-inst (5): a main file's typedef of a fundamental type names its size, GNU's mode attribute its machine
+        ;; mode's -- QI, HI, SI, DI, TI of 1, 2, 4, 8, 16 bytes (the GCC 15.2 manual's "Common Variable Attributes", mode):
+        ;; template/array30.C's `typedef int int32_t __attribute__((mode (__SI__)));`)
+        tdefs (into {} (for [t (:nodes u) :when (and (map? t) (= "TypedefDecl" (:kind t)) (string? (:name t)))
+                             :let [m (some #(when (and (= "NativeAttr" (:kind %)) (= "mode" (:_gnu %))) (str/replace (str (:_arg %)) "_" "")) (:inner t))
+                                   z (if m
+                                       ({"QI" 1 "HI" 2 "SI" 4 "DI" 8 "TI" 16} (str/upper-case m))
+                                       (int-type-size (str (get-in t [:type :qualType]))))]
+                             :when z]
+                         [(:name t) z]))
         size-of (fn [^String qt env]
                   ;; the array type's size in bytes, or nil
                   (when-let [[_ el dims] (re-matches #"(.*?)\s*((?:\[[^\[\]]+\])+)" (str/trim qt))]
-                    (let [es (or (int-type-size el) (float-type-size el))
+                    (let [es (or (int-type-size el) (float-type-size el) (get tdefs (str/trim (str/replace el #"\b(?:const|volatile)\b" ""))))
                           ds (map #(int-eval % env) (map second (re-seq #"\[([^\[\]]+)\]" dims)))]
                       (when (and es (every? some? ds))
                         (reduce #(.multiply ^java.math.BigInteger %1 ^java.math.BigInteger %2) (java.math.BigInteger/valueOf (long es)) ds)))))
@@ -10115,7 +10142,7 @@
 (alter-var-root #'sema-rules conj
   [:virtual #"^codegen: no unique final overrider for '.*' in '.*'" "no unique final overrider"])
 (alter-var-root #'sema-rules conj
-  [:virtual #"^codegen: (virtual function '.*' overriding final function|'.*' marked 'override', but does not override|'.*' marked 'final', but is not virtual|invalid covariant return type for '.*'|conflicting return type specified for '.*')" "virt-specifier rule"])
+  [:virtual #"^codegen: (virtual function '.*' overriding final function|'.*' marked 'override', but does not override|'.*' marked 'final', but is not virtual|invalid covariant return type for '.*'|conflicting return type specified for '.*'|looser exception specification on overriding virtual function '.*')" "virt-specifier rule"])
 (alter-var-root #'sema-rules conj
   [:uninit #"^codegen: uninitialized (const in 'new'|'const )" "uninitialized const in new"])
 
