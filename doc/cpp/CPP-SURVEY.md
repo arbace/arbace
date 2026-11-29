@@ -13303,13 +13303,21 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae and arbace/repr/cpp/parse.ae:
   Functions"; other/error27.C); __builtin_addressof's operand an lvalue, no bit-field, no non-static member named outside an
   object ([expr.unary.op]/3, [class.bit]/3; cpp0x/addressof2.C).
 
-The rows: test/cpp/sema-pass-rest.txt, 35 counted clang-pass rows, each passing in a targeted dg run (`--front native --only`,
-the runs b1-b4 from the detached worktree .tmp/reg, 0 recorded passes lost among their files). Checks: probes per rule with
-the valid forms beside the invalid (.tmp/p/*ok*.C and the rest), the dm tool at the head against the base `601148449`
-(.tmp/base, .tmp/bin/dmb) over the recorded passes using the constructs changed (no difference). The final targeted check
-(the user, 2026-11-29: no full regression, the integration's combined one counts): the 453 candidates, the 53 deferred rows and
-the 863 recorded passes using the constructs the rules change, 1,369 files, run `final`, in flight at this section's writing;
-the dg negative control (dr2082-vs-dr1423) still to run with both files.
+The rows: test/cpp/sema-pass-rest.txt, 38 counted clang-pass rows, each passing in a targeted dg run (`--front native --only`,
+the runs b1-b4 and `final` from the detached worktree .tmp/reg). Checks: probes per rule with the valid forms beside the invalid
+(.tmp/p/*ok*.C and the rest), the dm tool at the head against the base `601148449` (.tmp/base, .tmp/bin/dmb) over the recorded
+passes using the constructs changed (no difference). The final targeted check (the user, 2026-11-29: no full regression, the
+integration's combined one counts), run `final` at `856f057eb`, 6 threads, no heavy-lock: the 453 candidates, the 53 deferred
+rows and the 863 recorded passes using the constructs the rules change, 1,369 files; 39 gained (the 35 rows of the interim list
+and the four the dm tool had shown passing, cpp0x/initlist22.C, noexcept54.C, expr/anew6.C, lookup/missing-std-include-2.C, now
+in the list), 2 recorded passes lost: template/pr69961a.C a timeout at the 300 s cap under the load, passing alone (run `t1`, 1
+thread), and cpp0x/initlist-ref2.C, a real loss -- the diag rule for a braced list's temporary bound to a non-const lvalue
+reference (`14839cb91`) reported `D &d{s};` of `operator D &()`, where CWG 1996 (open; GCC and clang take its direction) binds
+the reference to the conversion function's lvalue directly ([dcl.init.ref]/5.1.2): sema's init-for now initializes the
+reference from such a single element (the fix's reach: the 12 recorded passes whose classes declare a conversion function to a
+reference, and cpp0x/initlist-ref-2267.C, rerun in the second part's check). overload/using2.C, which the interim list held,
+is one of the 53 deferred rows (its clang record fails too), so out of this list: the rules pass it, for the deferred rows'
+agents and the integration. The dg negative control (dr2082-vs-dr1423, run `ctl`) fails as it must.
 
 Left (read, not done): cpp0x/deleted17.C, pr58871.C (instances' members), ref-qual7.C, cpp1z/class-deduction14.C,
 cpp2a/class-deduction-aggr3.C, explicit16.C, cpp0x/sfinae58.C (CTAD and templates), cpp1y/var-templ59.C (a decltype operand
