@@ -10716,6 +10716,39 @@
               (when (and dc bc (not= dc bc) (abi/derived-from? dc bc) (= 1 (count (cx-paths dc bc))))
                 (cx-access! ctx bc (:name (abi/cls bc)) :public dc nil)))))))
 
+;; cpp-read-tail3 (the checker): [dcl.init.list]/3 for an enumeration T from a list of one element v that is no braced list: v of type
+;; T itself, or of a class type (its conversion functions, [dcl.init.general]/16.7), initializes as before; since C++17 (P0138R2,
+;; /3.8) a direct-list-initialization of an enumeration with a fixed underlying type from v of a scalar type implicitly convertible
+;; to the underlying type (an arithmetic type, an unscoped enumeration) is T(v), a narrowing conversion to the underlying type
+;; ill-formed; otherwise /3.9's copy- or direct-initialization from v, which no standard conversion makes for an enumeration
+;; ([conv.integral]/1 converts from one, never to one): GCC's "invalid conversion from 'int' to 'A'", "cannot convert 'int' to 'E'
+;; in initialization"; cpp1z/direct-enum-init1.C
+(declare narrow-check!)
+(defn cx-class-to-enum!
+  "cpp-read-tail3 (the checker): an enumeration `tu` initialized from an expression of class type `cid` ([dcl.init.general]/16.7
+  with [over.match.conv]/1: a conversion function whose type converts to the enumeration by a standard conversion sequence, so
+  one yielding the enumeration itself or a reference to it -- an explicit one only in a direct-initialization, `direct?`; a
+  static_cast, a C-style or functional cast too, [expr.static.cast]/4): none, GCC's \"invalid cast from type 'T' to type 'D'\",
+  \"cannot convert 'T' to 'D' in initialization\"."
+  [cid tu direct?]
+  (when (and (checking?) cid (abi/enum? tu) (:complete (abi/cls cid)) (empty? (conv-tmpls cid))
+             (not-any? (fn [f] (let [g (fnd f) r (some-> g :ty :ret abi/non-ref abi/unq)]
+                                 (and g (or direct? (not (:explicit g))) (= r tu))))
+                       (conv-fns cid)))
+    (fail :conversion "cannot initialize a variable of type '" (:name (abi/enm (:id tu))) "' from class '" (:name (abi/cls cid)) "' (no conversion function to it)")))
+
+(defn- cx-enum-list-init!
+  [tu x direct? ctx]
+  (when (and (checking?) (abi/enum? tu) (map? x) (not= :init-list (:op x)) (map? (:ty x)) (class-id (:ty x)))
+    (cx-class-to-enum! (class-id (:ty x)) tu direct?))
+  (when (and (checking?) (abi/enum? tu) (map? x) (not= :init-list (:op x)) (map? (:ty x)))
+    (let [ft (abi/unq (:ty x)) en (abi/enm (:id tu))]
+      (when (and en (not= ft tu) (not (abi/class? ft)) (or (abi/arith? ft) (abi/enum? ft) (abi/ptr? ft) (abi/mptr? ft) (= :nullptr (abi/bn ft))))
+        (if (and (>= (long *cxx-year*) 17) direct? (:fixed en)
+                 (or (abi/arith? ft) (and (abi/enum? ft) (not (:scoped (abi/enm (:id ft)))))))
+          (narrow-check! (init-for (abi/underlying tu) x ctx :direct) (abi/underlying tu) x)
+          (fail :conversion "cannot initialize a variable of type '" (:name en) "' with a value of another type (list-initialization)"))))))
+
 (defn init-for
   "The initializer of an object of type `t` from `src`: nil (none), a typed expression, an init-list node
   {:op :init-list :items [...]}, or a vector of constructor arguments (direct-initialization); `style` :copy :direct
@@ -10979,6 +11012,8 @@
                       ;; braced list there is GCC's "braces around scalar initializer")
                       (when (and (checking?) (= :init-list (:op (first (:items src)))) (abi/scalar? tu))
                         (fail :scalar-braces "braces around scalar initializer"))
+                      ;; (cpp-read-tail3: an enumeration from a list's single element, cx-enum-list-init!)
+                      (cx-enum-list-init! tu (first (:items src)) (and (= style :list) (not *cx-copy-list*)) ctx)
                       ;; (queue 602, the checker: by copy-initialization for copy-list-initialization, *cx-copy-list*: an
                       ;; element of class type converts by its non-explicit conversion functions alone, cpp0x/explicit15.C's
                       ;; `int n2 = {t};` of `explicit operator int()`)
@@ -11800,7 +11835,9 @@
   [ctx t items]
   (case (count items)
     0 {:op :zero-val :ty (abi/unq t) :cat :pr}
-    1 (:e (narrow-check! {:i :expr :e (cast-expr ctx t (first items) true)} t (first items)))
+    1 (do ;; (cpp-read-tail3: T{v} a direct-list-initialization, cx-enum-list-init!)
+          (cx-enum-list-init! (abi/unq t) (first items) true ctx)
+          (:e (narrow-check! {:i :expr :e (cast-expr ctx t (first items) true)} t (first items))))
     (fail :expr "a braced functional cast of a scalar type with " (count items) " elements")))
 
 (defn- cx-using-map
@@ -15621,6 +15658,10 @@
           (scalar-list-cast ctx t args))
         :else (let [a (analyze ctx k)
                     _ (cx-named-cast! (:kind n) t a)
+                    ;; (cpp-read-tail3: a cast of a class object to an enumeration, cx-class-to-enum!)
+                    _ (when (and (checking?) (#{"CXXFunctionalCastExpr" "CStyleCastExpr" "CXXStaticCastExpr"} (:kind n)) (map? (:ty a))
+                                 (not (abi/ref? t)) (abi/enum? (abi/unq t)))
+                        (cx-class-to-enum! (class-id (:ty a)) (abi/unq t) true))
                     ;; (cpp-sweep, the checker: a reinterpret_cast between pointer to member types, [expr.reinterpret.cast]/10,
                     ;; which the slice's conversions refuse: a cast of its own, no constant expression, cpp0x/pr85437-2.C)
                     r (if (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (abi/mptr? (abi/unq t)) (some-> a :ty abi/unq abi/mptr?)
@@ -15712,7 +15753,10 @@
                              (every? #(= "PackExpansionExpr" (:kind %)) (kids (first ks))))
                     (fail :expr "compound literal of non-object type 'void'"))
                   (scalar-list-cast ctx t (:items (first args))))
-              :else (cast-expr ctx t (first args) true)))))
+              :else (do ;; (cpp-read-tail3: T(x) of a class object x to an enumeration T, cx-class-to-enum!)
+                        (when (and (checking?) (= 1 (count args)) (map? (:ty (first args))) (not (abi/ref? t)) (abi/enum? (abi/unq t)))
+                          (cx-class-to-enum! (class-id (:ty (first args))) (abi/unq t) true))
+                        (cast-expr ctx t (first args) true))))))
     "CXXScalarValueInitExpr" (let [qt (get-in n [:type :qualType])
                                    t (resolve-type (:scope ctx) qt)]
                                ;; (CX12, fifth slice: T() naming a member type, its access as a declaration's, check-type-access!)
@@ -18032,10 +18076,49 @@
                   (string? (:name c)) (:cx-node c) (not (header-node? (:cx-node c))) (not (:header c)) (not (:targs c)) (not (:lambda c))
                   (re-find #"^codegen: '[^']+' is a (private|protected) member of " (str (.getMessage ^Throwable e)))))))
 
+;; cpp-read-tail3 (the checker): a default member initializer is checked as its class's constructors would use it
+;; ([class.mem.general]/? with [class.base.init]/9; [dcl.init.general]/15: `= {...}` copy-list-initializes, `{...}` direct-list-
+;; initializes), GCC at the end of a non-template class's definition (whether or not a constructor uses it) and for a class
+;; template's specialization when its default constructor is used: an implicit default constructor's analysis takes its error for
+;; the constructor's deletion, unreported. Each member's initializer analyzed once more here, its error at the initializer:
+;; cpp1z/direct-enum-init1.C's struct W, W2<0> and W3<A, B, C, D>.
+(defn cx-nsdmi-check!
+  [cid]
+  (let [c (abi/cls cid)]
+    (when (and (checking?) *on-refusal* c (:complete c) (not (:header c)) (not (:cx-nsdmi-done c)) (not (:union c))
+               (some-> (:cx-node c) header-node? not))
+      (abi/update-cls! cid assoc :cx-nsdmi-done true)
+      (let [ctx {:scope (:scope c) :cls cid :this-type (abi/ptr {:k :class :id cid})}]
+        (doseq [fl (:fields c)
+                :let [dn (:init fl)]
+                :when (and (map? dn) (:range dn) (:name fl) (not (header-node? dn)) (not (abi/ref? (:ty fl))))]
+          (let [cl (when (= "InitListExpr" (:kind dn))
+                     (when-let [b (get-in dn [:range :begin :offset])]
+                       (let [^String src *src*]
+                         (when (<= (long b) (count src))
+                           (loop [i (dec (long b))]
+                             (cond (neg? i) nil
+                                   (Character/isWhitespace (.charAt src (int i))) (recur (dec i))
+                                   (= \= (.charAt src (int i))) dn
+                                   :else nil))))))
+                at0 (some-> *at* deref)]
+            (try (binding [*cutoff* Long/MAX_VALUE *cx-no-imm* true *cx-copy-list* (or *cx-copy-list* cl)]
+                   (init-for (:ty fl) (nsdmi-guard cid fl #(analyze ctx dn)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
+                 (catch arbace.lang.ExceptionInfo e
+                   (when (and (:codegen/refused (ex-data e)) (not (:cx/reported (ex-data e))))
+                     (*on-refusal* e (if (:cx/node (ex-data e)) (:cx/node (ex-data e)) (or (some-> *at* deref) dn)))))
+                 (finally (when *at* (reset! *at* at0))))))))))
+
 (defn analyze-implicit!
   "An implicit (or defaulted) special member's definition (analyze-implicit*!); a deleted call in it is the member's
   deletion, no use of the deleted function (queue 463: cx-deleted-implicit! reports at a use only)."
   [fid]
+  ;; (cpp-read-tail3: a class template's specialization's default member initializers, its default constructor used,
+  ;; cx-nsdmi-check!)
+  (when (checking?)
+    (let [f (fnd fid)]
+      (when (and f (= :ctor (:kind f)) (empty? (:ps (:ty f))) (:cls f) (:tmpl (abi/cls (:cls f))))
+        (cx-nsdmi-check! (:cls f)))))
   (binding [*cx-in-implicit* true] (analyze-implicit*! fid))
   (cx-addr-escalation! fid))
 
@@ -19152,5 +19235,10 @@ protected:
                  (do (entry! (nth order i)) (recur (inc i)))
                  (when-let [more (seq (when-not (some-> *fatal* deref) (when-let [h (:pending @hooks)] (h))))]
                    (doseq [x more] (when-not (some-> *fatal* deref) (entry! x)))
-                   (recur i))))))))
+                   (recur i)))))
+           ;; (cpp-read-tail3, the checker: the main file's non-template classes' default member initializers, cx-nsdmi-check!)
+           (when (and (checking?) *on-refusal* (not (some-> *fatal* deref)))
+             (doseq [[cid c] (sort-by key @abi/*classes*)
+                     :when (and (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (some (comp map? :init) (:fields c)))]
+               (cx-nsdmi-check! cid))))))
       {:fns @*fns* :vars @*vars* :order @*order* :classes @abi/*classes* :enums @abi/*enums* :ns-tags @abi/*ns-tags* :root root}))))
