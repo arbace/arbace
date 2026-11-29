@@ -13442,7 +13442,11 @@ member template's explicit specialization of two parameters taking the place of 
 (the three, the rows, the control's pair), 4 threads: 7 gained, 0 lost (concepts-pr67774 passes), the control failing as it must.
 r3 and r4: cpp23/ext-floating12.C alone, above. r5 at `af2315a6b` (the member enumerations and the constexpr body's rule), 21 files -- the recorded passes the two rules reach (a constexpr function or static assertion with an undeclared-name error, a
 member enumeration named through a template-id), the rows and the control's pair, 4 threads: 8 gained, 0 lost, the dg negative
-control failing as it must.
+control failing as it must. r6 at `033e7ac0f`, the 85 recorded passes that write no `template <` but include a system header
+(the headers' class templates, which lazy instantiation reaches) and the control's pair, 6 threads: 0 gained, the control failing as
+it must, 4 lost, each the read's 300 s cap under the load (abi/mangle41.C, cpp0x/initlist92.C, cpp1z/constexpr-asm-3.C,
+cpp23/elision3.C, cpp-read-tail3's four); r7, the four at 2 threads: all pass; cpp23/elision3.C in the dm tool with the lazy
+instantiation and without, 1 min 45 s and 1 min 48 s, the same diagnostics.
 
 n/a candidate (for the user):
 - cpp0x/variadic-alias6.C, line 19: [temp.alias]/2 ("When a template-id refers to the specialization of an alias template, it is
