@@ -2820,9 +2820,14 @@
                            (doseq [pb (vals (:promoted-bodies b))] (walk (:blocks pb))))
                          @acc))
             inst (fn [{:keys [def args shim]}]
-                   (when (and def (nil? shim) (not (intrinsic? def)) (not ((:names (attrs-of def)) "inline(always)")))
-                     (when-let [sym (try (instance-symbol {:def def :args (erase-regions args)}) (catch Throwable _ nil))]
-                       [def (erase-regions args) sym])))]
+                   ;; (queue 600: a function item's FnPtrShim of Fn::call or FnMut::call_mut, a `&dyn FnMut` vtable's entry or a
+                   ;; reified operand, built by fnptr-shim-instance as a call's: `[def args symbol "fnptr-shim"]`)
+                   (let [s (first (filter type-arg? args))
+                         fp? (and def (or (nil? shim) (= "fnptr-shim" shim)) (string? def) (get fn-trait-kind (c/path-parent def))
+                                  (vector? s) (= :fndef (first s)))]
+                     (when (and def (or (nil? shim) fp?) (not (intrinsic? def)) (or fp? (not ((:names (attrs-of def)) "inline(always)"))))
+                       (when-let [sym (try (instance-symbol (cond-> {:def def :args (erase-regions args)} (and fp? shim) (assoc :shim shim))) (catch Throwable _ nil))]
+                         (cond-> [def (erase-regions args) sym] fp? (conj "fnptr-shim"))))))]
         (vec (distinct (concat
                         (for [b bodies [d0 args0] (distinct (fnconsts b))
                               :let [r (try (resolve-instance d0 (erase-regions args0)) (catch Throwable _ nil))]
