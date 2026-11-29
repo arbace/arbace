@@ -13835,13 +13835,16 @@
             (swap! (:inits lam) conj [i (if (= :ref mode) {:i :bind :e src} (init-for ft src encl :copy))])
             (field-node obj lid i))))))))
 
+(declare cx-fnset-lv)
 (defn- init-capture!
   "An init-capture ([expr.prim.lambda.capture]/6): a field of the deduced type initialized by the expression analyzed in
   the enclosing context, its name the field's in the lambda's body."
   [lctx fs amp nm node]
   (let [lam (:lambda lctx) lid (:cls lam) encl (:encl lam)
-        e (analyze encl node)
         byref (= amp "&")
+        e (analyze encl node)
+        ;; (cpp-sema-rest: `&w = g` of one function binds a reference to it, cx-fnset-lv: `w()` a call through it)
+        e (if byref (cx-fnset-lv e) e)
         ;; (cpp-sema-misc, the checker: [expr.prim.lambda.capture]/6, `&x = e` declares `auto& x = e;`: an overload set of a
         ;; template or of several functions deduces nothing, GCC's "unable to deduce 'auto&'" (cpp1y/lambda-init16.C's `[&a = f]`),
         ;; and a prvalue binds no lvalue reference, [dcl.init.ref]/5 (cpp1y/lambda-init9.C's `[&x=1]`))
@@ -16210,6 +16213,16 @@
                               (let [at (if (:range node) node (first (filter :range (:inner node))))]
                                 (cond-> {:codegen/refused :placeholder} at (assoc :cx/node at))))))))))))
 
+(defn- cx-fnset-lv
+  "cpp-sema-rest (the checker): an overload set of one non-member function and no template as the lvalue of that function
+  ([over.over]/1-2: a reference to function's initializer selects it, [dcl.type.auto.deduct]/4 deducing auto& and auto&& from it,
+  `auto& a = g;`, an init-capture `[&w = g]`); any other node as it is."
+  [e]
+  (if-let [f (when (and (checking?) (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (= 1 (count (distinct (:fns e)))))
+               (let [f (first (:fns e)) g (fnd f)] (when (and g (not (and (:cls g) (not (:static g))))) f)))]
+    {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}
+    e))
+
 (defn deduce-auto
   "The type `t` with its auto deduced from the initializer `e` ([dcl.type.auto.deduct]: a plain auto drops references,
   top-level cv-qualifiers and decays; auto& keeps the initializer's cv; auto&& is a forwarding reference); with `scope`
@@ -16243,8 +16256,10 @@
                     (if (and (:cls (fnd f)) (not (:static (fnd f)))) e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
                     e)
                 et (if (abi/class? (abi/unq (:ty e))) (abi/unq (:ty e)) (abi/unq (:ty (rv e))))] (cond-> et (:c t) (assoc :c true) (:v t) (assoc :v true)))
-    :ref (assoc t :to (if (= :auto (:k (:to t))) (cond-> (:ty e) (:c (:to t)) (assoc :c true)) (deduce-auto (:to t) e)))
-    :rref (if (and (= :auto (:k (:to t))) (= :lv (:cat e))) (abi/lref (:ty e)) (assoc t :to (if (= :auto (:k (:to t))) (:ty e) (deduce-auto (:to t) e))))
+    :ref (let [e (cx-fnset-lv e)] (assoc t :to (if (= :auto (:k (:to t))) (cond-> (:ty e) (:c (:to t)) (assoc :c true)) (deduce-auto (:to t) e))))
+    :rref (if-let [e (when (and (= :auto (:k (:to t))) (= :fnset (:op e))) (let [x (cx-fnset-lv e)] (when (not= x e) x)))]
+            (abi/lref (:ty e))
+          (if (and (= :auto (:k (:to t))) (= :lv (:cat e))) (abi/lref (:ty e)) (assoc t :to (if (= :auto (:k (:to t))) (:ty e) (deduce-auto (:to t) e)))))
     :ptr (assoc t :to (let [pt (:to (abi/unq (:ty (rv e))))] (if (= :auto (:k (:to t))) (cond-> pt (:c (:to t)) (assoc :c true)) (deduce-auto (:to t) {:op :deref :ty pt :cat :lv}))))
     t)))
 
