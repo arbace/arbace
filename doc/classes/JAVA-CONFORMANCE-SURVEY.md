@@ -5909,19 +5909,36 @@ all general (no case of the test's):
   receiver) use callWorldJ and callWorldD: no result box, no rawJ/rawD; the J and D paths pass no argument array
   (the natives' fallback makes one), the L path keeps round 1's thread arrays.
 
-Expected (not measured: no build of its own is measured here; train 13 builds round 1, java-tail-1129 and this
-branch together and measures t04656): round 1's profile left the protocol's own parts after its changes at
-about a quarter of the CPU: InvokeTypedArg 4.2%, convT32 and the boxes' allocation and collection 4-6%, RawJ
-and GoHost.RawJ 2.4%, InvokeTypedCount 2.9%, Rt/callWorld's branches 6% flat, the dispatch's assertions. These
-remove most of it: about 15-25% of round 1's expected 650-800 s, so about 500-650 s, near the 600 s threshold;
-a next round, if it stays over, from train 13's profile (the tree walk's Local, ArithJ, Cmp and Let; a call
-node per arity whose evaluation inlines its argument's when it is a local).
+- **Planned calls** (measured below, then built): the typed natives' checks were 9% of the profile with the
+  three items above (typedReady's kind and count, typedArgOK's primitive types: a ClassInfo load per argument),
+  though for a node they never change. `CallArgs.fk` holds the node's plan, made once when the node is made:
+  the host's `typedPlan` (the GoHost's `Evaluator.typedPlan`: 1 when rm's typed invoker returns the node's
+  result kind, J or D, and takes the parameters' types as they are) gives the kind, else X. callWorldJ and
+  callWorldD then call `Evaluator.invokeTypedFJ0-3` and `invokeTypedFD0-3` directly (no host's virtual call, no
+  argument array, no type char): only a reference argument is checked per call, as convertArg checks it, and a
+  null receiver of an instance method throws as before. typedArgOK reads the class's desc (not 0 for a primitive
+  only) instead of the ClassInfo's kind; CallR's evalJ and evalD read the host field in place (CallR.h's call,
+  not inlined, 2%).
 
-Checked: jrt's package built and vetted with its stand-ins (`bin/jrt build --arch amd64 --package jrt`); the
-runtime's and the JDK world's Java forms analyzed with this branch's Compiler.ae (`bin/j2g --program
---analyze-only`: 8,619 classes, 0 failures); the program translated by j2g with train 12's compiled namespaces
-and built by bin/build-go (the compile of every changed package, j2g's typed invokers in each translated class's
-table among them); the unit test `test/java/speed2/typedcalls/TypedCalls.java` (calls of the world with
-arguments and results of every primitive type, void and references, zero to five arguments, a final class, an
-interface, statics, results read as long, double and boxed, seven exceptions; 60 checks) interpreted on that
-build, its output the JDK's (`TypedCalls.expected`; on train 12's executable too). No record changed.
+Measured (one run, the 8-CPU cap, `JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`; the executable of this branch's
+compile check below, which carries round 1 and the first three items, not the planned calls; java-tail-1129 not
+merged): t04656 passes in **773 s of CPU** (744 s wall), against train 12's 1,189 s (1,112 s wall): 35% less,
+still over 600 s. Its profile (`ARBACE_CPUPROFILE`, the first 150 s): no argument array, no convT32, no RawJ; the
+calls' protocol from 81% to about 37% (callWorldJ 37% with its arguments' evaluation, the typed natives 17%:
+typedArgOK 6%, typedReady 3.4%, the dispatch to the tables' cases 1-2%); the tree walk (ArithJ, Local, Cmp,
+SetLocal, Let, Do) is the rest. The planned calls take most of the natives' checks and the host's hop: about
+10% more expected, so about 680-700 s with both rounds. Not over 600 by these alone: a next round from the tree
+walk (a call node per arity whose argument evaluation is inlined when it is a local or a constant; ArithJ's and
+Cmp's operands likewise).
+
+Checked: jrt's package printed with its stand-ins and built and vetted for linux/amd64 (`go build`, `go vet` of
+arbace/jrt, as `bin/jrt build --package jrt` does; the planned calls' natives again, printed from a tree of jrt
+alone: the whole go/ tree's print waits on a crop's 36 MB file); the runtime's and the JDK world's Java forms
+analyzed with this branch's Compiler.ae (`bin/j2g --program --analyze-only`: 8,619 classes, 0 failures, again
+with the planned calls); the program translated by j2g with train 12's compiled namespaces as its input and
+built by bin/build-go for amd64 (every changed package compiled: jrt, lang, the translated classes' 3,739 typed
+invokers, 2.4 MB of code beside the 6.7 MB of their boxed dispatch functions); on it, the unit test
+`test/java/speed2/typedcalls/TypedCalls.java` (calls of the world with arguments and results of every primitive
+type, void and references, zero to five arguments, a final class, an interface, statics, results read as long,
+double and boxed, seven exceptions; 60 checks) interpreted, its output the JDK's (`TypedCalls.expected`; on train
+12's executable too), and t04656 as above. No record changed.
