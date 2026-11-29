@@ -7962,6 +7962,30 @@
                               :params (-> (vec (:params t)) (into (tparams ft))
                                           (into (keep #(when (string? (:name %)) {:name (:name %)}) (kids (:pattern t))))
                                           (conj {:name (:name t)}))}))
+    ;; (cpp-sema-inst (5): a template whose body names its parameters, no hypothetical instantiation of it whole: its body's
+    ;; statements that are calls of an unqualified name with literal arguments alone -- constructs that depend on no template
+    ;; parameter, looked up and resolved at the definition ([temp.res.general]/6, [temp.dep.candidate]) -- analyzed there, a sure
+    ;; error of one the program's (ill-formed, no diagnostic required: GCC's diagnostic at the definition); cpp2a/concepts-fn1.C's
+    ;; caller_1's `f1(0);` of `template<typename T> requires Class<T> void f1(T)`)
+    (doseq [[_ t] (sort-by key @*tmpls*)
+            :when (and (= :fn (:tk t)) (map? (:pattern t)) (empty? (:insts t)) (not (sema/header-node? (:pattern t)))
+                       (not (:friend-cls t)) (seq (:params t)) (nil? (:cls (:scope t)))
+                       (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
+                                                  (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s)))))
+            :let [b (sema/body-of (:pattern t))]
+            :when (and (map? b) (= "CompoundStmt" (:kind b)))
+            st (kids b)
+            :when (and (= "CallExpr" (:kind st))
+                       (let [[c & as] (kids st)]
+                         (and (= "DeclRefExpr" (:kind c)) (empty? (:qualifier c)) (not (:explicitTemplateArgs c))
+                              (string? (get-in c [:referencedDecl :name]))
+                              (seq as)
+                              (every? #(#{"IntegerLiteral" "FloatingLiteral" "CharacterLiteral" "CXXBoolLiteralExpr" "StringLiteral"} (:kind %)) as))))]
+      (try (binding [sema/*at* (atom st) sema/*cutoff* (long (or (:pos t) Long/MAX_VALUE))]
+             (sema/analyze {:scope (:scope t) :statics (atom [])} st))
+           (catch arbace.lang.ExceptionInfo e
+             (when (and (sema/sure-failure? e) (re-find #"^codegen: no viable function among [1-9]" (str (ex-message e))))
+               (sema/*on-refusal* e st)))))
     (vec (for [t (cx-defcheck-candidates)
                :let [args (binding [sema/*cx-defcheck* true] (cx-defcheck-args t))
                      _ (when (System/getenv "CPP_DEFCHECK_TRACE") (binding [*out* *err*] (println "defcheck" (:name t) (pr-str args))))
