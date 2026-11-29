@@ -3988,6 +3988,13 @@
                                       (or (<= (count (stv p CLS)) 1)
                                           (loop [^Scope s (scope p)] (cond (nil? s) false (= :block (sc/kind-of s)) true :else (recur (sc/parent-of s))))))
                                  (soft-diag! p (long (:i l)) (str "'" (:s l) "' in '" (:s f) "' does not name a type"))
+                                 ;; (cpp-sema-inst (4): [temp.local]/4, the class's two bases' injected-class-names of one class
+                                 ;; template named as a type, `typename D4::Base` of D4<T> : Base<T>, Base<T*>: ambiguous in every
+                                 ;; specialization (two distinct bases, or one named twice, [class.mi]/3), so no valid specialization,
+                                 ;; [temp.res.general]/6.1, diagnosed at the definition; template/injected1.C)
+                                 (and (= 2 (count parts)) (:inj (:q qn)) (:ambig-inj (:ent qn)) (nil? (:args l)) (:s l) (:i l)
+                                      (main-tok? p (long (:i l))))
+                                 (soft-diag! p (long (:i l)) (str "reference to '" (:s l) "' is ambiguous"))
                                  :else nil)))
                            (recur (assoc ds :type {:t :tn :s (name-str p qn) :qn qn}) words)))
             (contains? attr-kws s) (let [as (attr-nodes p)] (recur (update ds :attrs into as) words))
@@ -4034,6 +4041,10 @@
                                              (nil? (:args (nth ps (- n 2)))) (type-ent? (:q qn)) (not (:tparam (:q qn)))
                                              (id? p) (not (skim? p)) (main-tok? p save))
                                     (soft-diag! p save (str "'" (name-str p qn) "' names the constructor, not the type"))))
+                                ;; (cpp-sema-inst (4): an ambiguous injected-class-name of two bases, parse-bases', named as a type:
+                                ;; GCC's "reference to 'Base' is ambiguous", at the name)
+                                (when (and (:ambig-inj e) (nil? (:args lp)) (:i lp) (not (skim? p)) (main-tok? p (long (:i lp))))
+                                  (soft-diag! p (long (:i lp)) (str "reference to '" (:s lp) "' is ambiguous")))
                                 (recur (assoc ds :type (pack-indexed p {:t :n :s (name-str p qn) :ent e :qn qn})) words))
               (and (concept-ent? e) (or (is? p "auto") (and (is? p "decltype") (is-at? p 2 "auto"))))
               (let [cn (name-str p qn)]
@@ -4291,7 +4302,9 @@
 (defn- ds-type
   "The decl-specifiers' type with their cv-qualifiers."
   [ds]
-  (when-let [t (:type ds)] (with-cv t (:c ds) (:v ds))))
+  ;; (cpp-sema-inst (4): GNU's __restrict__ among a typedef's specifiers on a dependent typename-specifier kept on the type, which
+  ;; the instance judges: template/qualttp20.C's `typedef typename T::L __restrict__ r;`)
+  (when-let [t (:type ds)] (cond-> (with-cv t (:c ds) (:v ds)) (and (:rs-spec ds) (:typedef ds) (= :tn (:t t))) (assoc :rs true))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Declarators (clang's ParseDeclarator): {:ptrs [...] :name name :ni token :nested d :sufs [...] :pack bool :b :e}
@@ -4951,6 +4964,12 @@
                  ;; (cpp-own, 2026-11-25: marked when its arguments name a template parameter, a dependent base, whose scope
                  ;; [temp.dep.general]/3 keeps out of the derived template's unqualified lookup: its injected name too)
                  (when (and (:args lp) (:ent qn))
+                   ;; (cpp-sema-inst (4): [temp.local]/4, injected-class-names of two bases' specializations of one class template
+                   ;; found by one lookup are ambiguous unless the name is used as a template-name: marked, the type's use judged
+                   ;; in parse-decl-specs*; template/injected1.C's D2 of Base<void> and Base<void*>)
+                   (let [o (get (sc/names-of cs) (:s lp))]
+                     (when (and (map? o) (:inj-full o) (not= (:inj-full o) (name-str p qn)) (identical? (:scope o) (ent-scope (:ent qn))))
+                       (.put ^HashMap (sc/names-of cs) (:s lp) (assoc o :ambig-inj true))))
                    (sc/declare! cs (cond-> {:k :type :name (:s lp) :scope (ent-scope (:ent qn)) :tmpl true :inj-full (name-str p qn)}
                                      (and (= 1 (count (:parts qn))) (:ab lp) (:ae lp)
                                           (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
@@ -7575,8 +7594,10 @@
                     ;; enumeration, pointer, lvalue reference, pointer to member, std::nullptr_t, a placeholder): GCC's
                     ;; "non-type template parameters of class type only available with '-std=c++20'"; template/operator10.C's
                     ;; `template<A, typename T>`)
-                    (when (and (< (.-year p) 2020) (= :n (:t ty)) (map? (:ent ty)) (:class (:ent ty)) (not (:tparam (:ent ty)))
-                               (main-tok? p (long (:b ds))))
+                    ;; (an elaborated-type-specifier's class too, `template<struct T>`, template/nontype16.C)
+                    (when (and (< (.-year p) 2020) (main-tok? p (long (:b ds)))
+                               (or (and (= :n (:t ty)) (map? (:ent ty)) (:class (:ent ty)) (not (:tparam (:ent ty))))
+                                   (and (= :elab (:t ty)) (#{"struct" "class" "union"} (:kw ty)))))
                       (soft-diag! p (long (:b ds)) "non-type template parameters of class type only available with '-std=c++20'"))))
                 ;; (cpp-sema-tmpl: a non-type parameter pack marked a pack too, the init-capture rule's)
                 (when nm (sc/declare! (scope p) (cond-> {:k :var :name nm :tparam true :ty ty} pack (assoc :pack true))))
@@ -7878,7 +7899,8 @@
             :else
             (do (st! p THDR {:names (vec (remove nil? names)) :n (count names) :params ps :depth depth})
                 (let [ns (try (parse-external-decl p (if (= ctx :member) :member :top)) (finally (st! p THDR nil)))
-                      ws (mapv #(cond-> (wrap-template p % hb ob ps names depth) rc (assoc :requiresClause rc)) ns)]
+                      ws (mapv #(cond-> (wrap-template p % hb ob ps names depth) rc (assoc :requiresClause rc)) ns)
+                      drop-spec (volatile! false)]
                   ;; (round 54: [temp.param]/14, a primary class, variable or alias template's parameter pack is its last parameter)
                   (when (and (some #(#{"ClassTemplateDecl" "VarTemplateDecl" "TypeAliasTemplateDecl"} (:kind %)) ws)
                              (some #(and (:isParameterPack %) (not (:_pexp %))) (butlast ps)))
@@ -7929,7 +7951,11 @@
                     (when-let [d (some #(when (and (= "CXXRecordDecl" (:kind %)) (:_args %) (:name %) (:_b %)
                                                 (or (nil? (:_qn %)) (and (= 1 (count (:parts (:_qn %)))) (not (:g (:_qn %)))))) %) ns)]
                       (when (= (:name d) (:name (class-ctx p)))
-                        (soft-diag! p (long (:_b d)) (str "specialization of '" (:name d) "' must appear at namespace scope")))))
+                        (soft-diag! p (long (:_b d)) (str "specialization of '" (:name d) "' must appear at namespace scope"))
+                        ;; (cpp-sema-inst (4): an explicit specialization so, of the enclosing class template itself, declares nothing:
+                        ;; dropped, as GCC drops it -- `S<int> s(0)` then takes the primary's constructors, "no matching function";
+                        ;; template/crash95.C)
+                        (when (empty? ps) (vreset! drop-spec true)))))
                   ;; (cpp-indep2: the same rule for a class template named by an unqualified name: one template header alone,
                   ;; `template<int> template<int> struct A;`; template/class3.C)
                   ;; (and a function's, a friend's too: template/crash65.C's `template<int> template<typename T> friend void foo(T)`)
@@ -7943,7 +7969,7 @@
                                        ns)]
                       (when-not (qualified-at? p (long (:_b d)) (long (get-in d [:loc :offset])))
                         (soft-diag! p (long (:_b d)) "too many template-parameter-lists"))))
-                  ws))))))))
+                  (if @drop-spec [] ws)))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Namespaces, linkage, using, static_assert, export

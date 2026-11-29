@@ -1307,7 +1307,14 @@
       ;; of `typedef int& r_type;` is int&, so ct<cr_type> is ct<int&>'s partial specialization; template/qualttp19.C)
       const (let [cv (fn cv [t] (cond (abi/arr? t) (assoc t :of (cv (:of t))) (and (checking?) (or (abi/fn? t) (abi/ref? t))) t :else (assoc t :c true)))] (cv (resolve-type-form scope (second f))))
       volatile (let [cv (fn cv [t] (cond (abi/arr? t) (assoc t :of (cv (:of t))) (and (checking?) (or (abi/fn? t) (abi/ref? t))) t :else (assoc t :v true)))] (cv (resolve-type-form scope (second f))))
-      restrict (resolve-type-form scope (second f))
+      ;; (cpp-sema-inst (4), the checker: GNU's restrict qualifies a pointer, or a reference, as C's restrict a pointer to an object
+      ;; type alone (ISO/IEC 9899:2018 6.7.3/2, GCC's extension's rule); a class or arithmetic type is GCC's "'__restrict__'
+      ;; qualifiers cannot be applied to 'AS::L'" (a function type's ignored, as cv on it: template/qualttp20.C's B1<AS>)
+      restrict (let [t (resolve-type-form scope (second f))]
+                 (when (and (checking?) (map? t) (#{:class :b :enum} (:k (abi/unq t))) (not (abi/void? (abi/unq t))) (not (dt-dependent? t)))
+                   (throw (ex-info (str "codegen: '__restrict__' qualifiers cannot be applied to " (pr-str (abi/unq t)))
+                                   {:codegen/refused :type :cx/restrict true})))
+                 t)
       cpp/attributed (resolve-type-form scope (last f))
       array (if (= 2 (count f))
               (abi/arr nil (doto (resolve-type-form scope (second f)) (->> (cx-formed! :arr))))
@@ -1703,7 +1710,7 @@
   template, template/qualttp2.C, qualttp6.C)."
   [e]
   (boolean (and (:cx/node (ex-data e)) (:codegen/refused (ex-data e))
-                (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier|could not convert an expression of type pointer to member to a pointer|is not a valid template argument of the reference parameter|a type as the non-type template argument of .* \(a template's name\)|no class template named '[^']*' in '|is parsed as a non-type, but instantiation yields a type" (str (ex-message e))))))
+                (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier|could not convert an expression of type pointer to member to a pointer|is not a valid template argument of the reference parameter|a type as the non-type template argument of .* \(a template's name\)|no class template named '[^']*' in '|is parsed as a non-type, but instantiation yields a type|'__restrict__' qualifiers cannot be applied to" (str (ex-message e))))))
 
 (defn ctad-compound-var
   "CP311 (a), the checker: {:ty :ctad-error} for a variable whose type `qt` is ctad-compound!'s error (the variable
@@ -4763,6 +4770,16 @@
                       ;; _Mem_fn_base<_Tp _Class::*>::_Mem_fn_base;`, whose `_Class::*` had cut the name, its constructors not inherited)
                       parts (vec (map str/trim (remove str/blank? (split-scope (str/trim target)))))
                       gq? (str/starts-with? (str/trim target) "::")
+                      ;; (cpp-sema-inst (4), the checker: [temp.inst]/3, a class template's specialization's using-declaration is
+                      ;; instantiated with the class, its conversion-function-id's conversion-type-id too ([class.conv.fct]/1): a type
+                      ;; it names that does not exist is the instantiation's error, GCC's "no type named 'X' in 'struct A<0>'", at the
+                      ;; declaration; template/using13.C's `using A<N>::operator typename A<N>::X;` in B<0>)
+                      _ (when-let [ty (and (checking?) (:cls scope) (:targs (abi/cls (:cls scope))) (not (header-node? n))
+                                           (second (re-find #"::\s*operator\s+(?:typename\s+)?([A-Za-z_][^;]*?)\s*;?\s*$" (str t))))]
+                          (try (resolve-type scope ty)
+                               (catch arbace.lang.ExceptionInfo x
+                                 (when (and (:codegen/refused (ex-data x)) (re-find #"no type named|no member named" (str (ex-message x))))
+                                   (throw (ex-info (ex-message x) (assoc (ex-data x) :cx/node n :cx/using-conv true)))))))
                       es (if pack?
                            (if-let [ss (when-let [h (:pack-scopes @hooks)]
                                          (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str/join " " (butlast parts))))))]
@@ -11559,6 +11576,27 @@
           ;; yields a type"; template/dependent-name16.C's decltype(A<sizeof(t2)>::foo()) for A<1>'s `using foo = int`)
           (when (and (checking?) (cx-subst?) (seq q) (string? (first q)) (str/includes? (first q) "<"))
             (cx-subst-fail! "dependent-name '" (str/join "::" q) "::" nm "' is parsed as a non-type, but instantiation yields a type"))
+          ;; (cpp-sema-inst (4): the same in a function template's specialization's body, [temp.res.general]/4-5 with
+          ;; [temp.dep.constexpr]/2-3: a template-id qualifier whose argument names a template parameter or a function
+          ;; parameter of a dependent type (`sizeof(t2)` of `T t2`, value-dependent) is dependent, so the name after it, written
+          ;; without typename where an expression stands, names no type; its instantiation naming one is ill-formed, GCC's
+          ;; "dependent-name 'A<sizeof (t2)>::foo' is parsed as a non-type, but instantiation yields a type";
+          ;; template/dependent-name15.C's g<char>)
+          (when (and (checking?) (not (cx-subst?)) (= 1 (count q)) (not g) (string? (first q)) (not (header-node? n)))
+            (when-let [[_ a] (re-matches #"\s*[A-Za-z_]\w*\s*<(.*)>\s*" (str (first q)))]
+              (let [dep? (fn [w]
+                           (let [e0 (first (try (lookup (:scope ctx) w) (catch arbace.lang.ExceptionInfo _ nil)))]
+                             (or (boolean (:targ e0))
+                                 (when (= :var (:e e0))
+                                   (let [v (var* (:id e0)) f (some-> (:fn v) fnd)]
+                                     (when (and (= :param (:storage v)) (:tinst f))
+                                       (let [i (let [i (.indexOf ^java.util.List (vec (:params f)) (:id e0))]
+                                                 (if (neg? i) (.indexOf ^java.util.List (vec (:param-names f)) w) i))
+                                             ps (vec (:ps (:tsig (:tinst f))))]
+                                         (and (>= i 0) (< i (count ps)) (dt-dependent? (nth ps i))))))))))]
+                (when (some dep? (re-seq #"[A-Za-z_]\w*" a))
+                  (throw (ex-info (str "codegen: dependent-name '" (first q) "::" nm "' is parsed as a non-type, but instantiation yields a type")
+                                  {:codegen/refused :dependent-name :cx/node n}))))))
           (:ty (first es)))))))
 
 (defn- name-expr [ctx n]
