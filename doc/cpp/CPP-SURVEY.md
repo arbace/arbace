@@ -14953,3 +14953,79 @@ an array bound -- and the control's pair; 1 min 26 s): 3 gained, 0 lost, the dg 
 must. The locations (`949cb93bc`): the native parse in diag's mode (full headers) of a 582-file sample of the own corpus (seeded,
 13%), each result printed and hashed (SHA-256, identity hashes masked) on the branch and on mac/next `72886d176`: 564 equal, 18 (the
 coroutines files and other deep results) overflowing the printer's stack on both trees; no dg run needed for it.
+
+## As built: cpp-last-g, GNU extensions, access, the parser's and the diagnostics' last rows (2026-11-29; branch `cpp-last-g-1129` from mac/cpp-int6-1129 `5f890d636`)
+
+Eleven counted read rows the own record failed (test/cpp/check-dg-own-linux-amd64.edn's reasons), each probed alone by the dm tool
+and reduced (.tmp/p/). The checker's alone (`checking?`) unless named; arbace/cpp/sema.ae, arbace/cpp/template.ae,
+arbace/repr/cpp/diag.ae, arbace/repr/cpp/parse.ae. The GNU rules are the GCC 15.2 manual's text (gcc/doc/extend.texi of the pinned
+gcc-15.2.0.tar.xz), clean-room: no GCC code read.
+
+- GNU extensions (`baf07a0dd`): the manual's "Vector Extensions" for `a ? b : c` with a vector `a`: "a is an integer vector", a
+  vector of a floating type converting to no bool (no vector converts to a scalar but by a cast), and "one of b or c is a scalar that
+  is then transformed into a vector" only "if the scalar could be safely converted to the vector-element type": a floating literal
+  with a fraction into a vector of an integer type ([conv.fpint]/1 discards it) is none; two scalars of one type give that type,
+  [expr.cond]/7.1, no promotion (`true ? '1' : '0'` a char), diag.ae's operand-types (ext/vector19.C; ext/vector23.C still passes);
+  `__builtin_shufflevector`'s indices, "numbered sequentially starting with the first vector, continuing into the second", -1 "a
+  don't care": an index of a known value outside -1 .. the elements' count less 1, at the call, a specialization's member's
+  template parameter's value through eval-text (ext/builtin-shufflevector-2.C's Shuffle<v2df, v2df, 4, 3>); a flexible array
+  member is GNU's extension ("Arrays of Length Zero", "Unions with Flexible Array Members"), an incomplete type in ISO C++
+  ([class.mem.general], [basic.types.general]/6): a class template's specialization's member whose substituted type is an array of
+  unknown bound is, under -pedantic-errors, GCC's "ISO C++ forbids flexible array member", as diag.ae's flexible-arrays gives it for
+  a member written so (ext/flexary30.C's A<int[]>); [meta.trans.other]'s underlying_type of no enumeration in a specialization's
+  member typedef, the instantiation's error at the member (cx-inst-member-error?), and an unqualified name in a type's spelling that
+  no declaration of the unit has (cx-declared-nowhere?, cx-undeclared?), [basic.lookup.unqual]/1 -- `underlying_type<A>`,
+  `__underlying_type(A)` -- GCC's "'A' was not declared in this scope" (ext/underlying_type1.C); [temp.arg.nontype]/1 before C++17
+  (C++11/14: "the address of an object or function with external or internal linkage", C++03: external): a member function of a
+  local class has no linkage, [basic.link]/8 and /4-5, the deduction failing, "no matching function" (ext/visibility/anon8.C's
+  call<&B2::fn2> at C++11). ext/attr-expr1.C: a block-scope declaration's last declarator followed by the block's `}` is decline!'s
+  "expected ;", placed after the previous token as GCC's cp_parser_error_1 places a missing `;` (the rule cpp-read gave the other
+  missing tokens): on line 8 with GCC's own two errors there; the row passes by that line. Its other error, `f<void>()` "no match"
+  from the assume_aligned attribute's `sizeof(int(T()))` -- a function type for every T --, is not given: the manual says nothing of
+  an attribute's argument failing a substitution, and [temp.deduct.general]/8 names the function type and its template parameter
+  types, not attributes.
+- Range-based for (`baf07a0dd`): [stmt.ranged]/1.3.2 as P0962R1 has it (a defect report GCC applies in every mode): the members
+  begin and end when the searches in the class *each* find a declaration, else begin(__range) and end(__range) by argument-dependent
+  lookup -- for the code generator too (range-for-class's members?); the synthesized calls' errors at the range, and a name the
+  non-member call does not find "was not declared" for each loop (no once-a-block undeclared name: its own message);
+  [expr.ref]/6.5, "If E2 is a nested type, the expression E1.E2 is ill-formed", GCC's "invalid use of" (cpp0x/range-for13.C).
+- Templates' declarations (`2921bdd5f`): before C++17 a template-name names no type without its template argument list
+  ([temp.names]/1 with C++14's [dcl.type.simple]/1, whose simple-type-specifier has no template-name alone; [dcl.type.class.deduct]
+  is C++17's, so ctad-template takes no placeholder there), outside the template's scope where the injected-class-name is a type,
+  judged on the declaration's own written type (*cx-decl-qt*: a namespace-scope variable's, a member's -- not a type a parser's
+  recovery made of a declined declaration and reached through another name, cpp0x/alias-decl-16.C, cpp1y/auto-fn28.C, at
+  `9e6202c11`): GCC's "invalid use of template-name 'N::A' without an argument list"; a member's sure type error -- that one, and a qualified name
+  a complete class declares no type of (cx-no-type-named!, its class now named qualified, 'N::C') -- reported at the member as at
+  namespace scope (cx-member-recover!); a declaration's own name in its text, and a name after a qualifier `Q::`, no use of a dropped
+  declaration's name (cx-poisoned?: B::f2 after a dropped `N::A f2;`, N::C::INVALID beside a class template C with a declined
+  member); a main-file class template that nothing instantiates and whose template parameters are all unnamed -- no construct of it
+  can depend on one -- checked by its hypothetical instantiation ([temp.res.general]/6) for arguments of its parameters' kinds, each
+  member's error at that member and the instantiation going on (*cx-defcheck-cls*) (parse/error15.C at gnu++14, its nine lines).
+- Expressions and access (`2921bdd5f`): [expr.ref]/6.3.2 with [expr.prim.id.general]/4, a non-static member function named without
+  a call is no mem-initializer's argument, GCC's "invalid use of non-static member function", each mem-initializer's error at it
+  and the others analyzed (diagnostic/member-fn-1.C's keys and values in C's constructor template instantiated from B::begin);
+  [temp.arg.general]/4 (C++11 [temp.arg]/3), "The name of a template-argument shall be accessible at the point where it is used as a
+  template-argument": a non-type argument `&A::j` of a private member, and a private member class template of a specialization,
+  `B<&A::i>::D<0>`, in a declaration's type at namespace scope (check-type-access!, parse/access14.C); [namespace.udecl]/19, a
+  using-declarator's introduced declarations accessible, for a member function template too (its class and access on its scope
+  entry), and [temp.names]/5 with [class.member.lookup], `typename X::template rebind<U>` of a complete class that declares and
+  inherits no member rebind, GCC's "no class template named 'rebind'", at the specialization's member -- in a data member's,
+  variable's, typedef's or alias's declaration alone, whose type the instantiation forms ([temp.inst]/3), not a partial
+  specialization's arguments, matched by deduction ([temp.spec.partial.match]/2; template/crash104.C, at `9e6202c11`)
+  (ubsan/pr61272.C).
+
+The rows: test/cpp/sema-pass-last-g.txt, each passing in a targeted run.
+
+Checks (the user: no full regression, the integration's counts; the worktree's .tmp/bin: dm, a file's diagnostics; run, a dg-error
+run of `--front native --only LIST` from the detached worktree .tmp/reg at the batch's commit, under the big lock, compared with the
+own record by cmp): b1 at `baf07a0dd`, 292 files (the candidates and every recorded pass writing vector_size, __underlying_type,
+__builtin_shufflevector or a flexible array member, expecting an undeclared or unnamed type or a missing `;`, or holding a
+range-based for), 4 threads: 7 gained, 0 lost; b2 at `2921bdd5f`, 1,167 files (b1's rows and every recorded pass expecting an error
+of a template-name, argument list, deduction, syntax, type name, non-static member function, access, class template or declaration,
+or writing an unnamed template parameter, `::template` or a member using-declaration), 4 threads, 6 min 21 s: 11 gained, 3 lost --
+cpp0x/alias-decl-16.C, cpp1y/auto-fn28.C (the template-name rule reached through a parser's recovery) and template/crash104.C (no
+class template named in a partial specialization's arguments), both rules narrowed at `9e6202c11`; b3 at `9e6202c11`, the 11 rows,
+the 3 and the control's pair, 2 threads: 11 gained, 0 lost, the dg negative control (dr2082-vs-dr1423) failing as it must. No load
+timeout in b1-b3.
+
+Left: none of the eleven. n/a candidates: none.
