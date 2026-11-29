@@ -781,7 +781,10 @@
                                      ;; before C++20 too, as clang's extension (ext_adl_only_template_id): a call's template-id
                                      (and first? (not member) (or (nil? e) (and (= :fn (:k e)) (not (:tmpl e))))
                                           (t= (tok-at p (inc (long lt))) "("))
-                                     (and member (contains? ^HashSet (stv p MTMPL) s) (t= (tok-at p (inc (long lt))) "("))))
+                                     ;; (cpp-sema-rest5: or a token no expression continues with after a `>`, `)`, `;`, `,`, `==` or `!=`:
+                                     ;; `(c.f<int>) (2)`, `c.f<int>;` of a member template f, [temp.names]/3; other/component1.C)
+                                     (and member (contains? ^HashSet (stv p MTMPL) s)
+                                          (let [^T nt (tok-at p (inc (long lt)))] (or (t= nt "(") (t= nt ")") (t= nt ";") (t= nt ",") (t= nt "==") (t= nt "!="))))))
                    ;; (cpp-sema-tmpl: from C++20 ([temp.names]/3, P0846), an unqualified name lookup finds functions alone for
                    ;; followed by < is a template-name, the < a template argument list's: none closing it, `f < a;` of a function f,
                    ;; is GCC's "invalid template-argument-list" error, at the name; cpp2a/fn-template2.C)
@@ -1843,10 +1846,14 @@
                            (let [nm (ts (nxt p 1)) di (ix p)] (adv! p) (adv! p) (let [dz (conj dz [:f nm di])] (if (or (is? p ".") (is? p "[")) (recur dz) dz)))
                            (and (is? p "[") (not (is-at? p 1 "[")))
                            (let [s (ix p) ^T n (nxt p 1)
-                                 v (when (and (identical? :num (.-k n)) (is-at? p 2 "]")) (try (Long/decode (.-s n)) (catch Exception _ nil)))]
+                                 v (when (and (identical? :num (.-k n)) (is-at? p 2 "]")) (try (Long/decode (.-s n)) (catch Exception _ nil)))
+                                 ;; (cpp-sema-rest5: an index that is no literal parsed tentatively and kept, for the checker's
+                                 ;; judgment of its type, sema's cx-desig-index!)
+                                 x (when (and (nil? v) *full-headers* (not (skim? p)) (main-tok? p s))
+                                     (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p "]") x)))))]
                              (skip-balanced! p)
                              (if (or (is? p "=") (is? p ".") (is? p "["))
-                               (let [dz (conj dz [:i v s])]
+                               (let [dz (conj dz (cond-> [:i v s] (map? x) (conj x)))]
                                  ;; (cpp-rind: GNU's C99 array designator `[i] =`, no C++ designator ([dcl.init.aggr]/3.1 names members
                                  ;; alone): GCC's pedwarn "ISO C++ does not allow C99 designated initializers", an error under
                                  ;; -pedantic-errors; an index of floating type "array index in initializer is not an integral constant-
@@ -2072,7 +2079,10 @@
                   (vec (map-indexed (fn [j k] (if (and (nil? ds) (sub-type j)) (designate p (sub-type j) k) k)) kids)))]
       ;; (cpp-sema-misc: a call's argument whose designators are not placed keeps them, the overload resolution's,
       ;; [over.ics.list]/2: cpp2a/desig27.C's f({.blah = 42}) of f(vector))
-      (or un (if (and *desig-arg* (not placeable)) (assoc x :inner inner) (assoc (dissoc x :_desigs) :inner inner)))))))
+      ;; (cpp-sema-rest5: an array index that is no literal kept for the checker, :_didx, sema's cx-desig-index!)
+      (let [didx (vec (for [d ds0 :when d e d :let [[k v _ ix] e] :when (and (= k :i) (nil? v) (map? ix))] ix))]
+        (cond-> (or un (if (and *desig-arg* (not placeable)) (assoc x :inner inner) (assoc (dissoc x :_desigs) :inner inner)))
+          (seq didx) (assoc :_didx didx)))))))
 
 (defn- paren-init
   "A direct-initialization's single parenthesized argument `x` for an object of type `t`: a braced list for a class is
@@ -2464,7 +2474,21 @@
                         (adv! p) (node p "CXXThisExpr" b b {}))
       (t= t "(")
       (cond
-        (is-at? p 1 "{") (do (adv! p) (let [c (binding [*in-if* false] (parse-compound-stmt p))] (expect! p ")") (node p "StmtExpr" b (last-ix p) {:inner [c]})))
+        (is-at? p 1 "{") (do ;; (cpp-sema-rest5: the GCC manual's "Statements and Declarations in Expressions" are a GNU extension,
+                             ;; which -Wpedantic diagnoses ("Options to Request or Suppress Warnings": "all the warnings demanded by
+                             ;; strict ISO C and ISO C++ ... forbidden extensions"): GCC's pedwarn "ISO C++ forbids braced-groups within
+                             ;; expressions", at the parenthesis, none after __extension__ (in the expression or before the
+                             ;; declaration); parse/template22.C, template24.C's `A<({})>`)
+                             (when (and (not (skim? p)) (main-tok? p b)
+                                        (not (loop [i (dec (long b)) k 0]
+                                               (if (or (neg? i) (> k 64))
+                                                 false
+                                                 (let [^T t (tok-at p i)]
+                                                   (cond (or (t= t ";") (t= t "}") (t= t "{")) false
+                                                         (t= t "__extension__") true
+                                                         :else (recur (dec i) (inc k))))))))
+                               (soft-diag! p b "pedantic-w: ISO C++ forbids braced-groups within expressions"))
+                             (adv! p) (let [c (binding [*in-if* false] (parse-compound-stmt p))] (expect! p ")") (node p "StmtExpr" b (last-ix p) {:inner [c]})))
         ;; a fold expression: an operator then ... (or ... then an operator) at the parentheses' level
         (let [e (do (let [s0 (ix p)] (skip-balanced! p) (let [e (dec (ix p))] (seek! p s0) e)))]
           (loop [j (inc b) d 0]
@@ -4192,6 +4216,12 @@
                                    (let [ob (ix p)
                                          x (when (and *full-headers* (not (skim? p)))
                                              (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x)))))]
+                                     ;; (cpp-sema-rest5: [dcl.fct.spec]/1, explicit-specifier: explicit ( constant-expression ):
+                                     ;; no expression there, `explicit(int)`, GCC's "expected primary-expression before ')'
+                                     ;; token", at the operand; cpp2a/explicit2.C)
+                                     (when (and *full-headers* (not (skim? p)) (main-tok? p ob)
+                                                (or (nil? x) (and (contains? builtin-kws (ts (tok-at p (inc (long ob))))) (t= (tok-at p (+ (long ob) 2)) ")"))))
+                                       (soft-diag! p (inc (long ob)) "expected primary-expression"))
                                      (skip-balanced! p)
                                      (when (and (map? x) (> (- (long (ix p)) 2) (long ob)))
                                        (.put ^HashMap (stv p DECLTYPES) (str "explicit:" (str/replace (tok-text p (inc (long ob)) (- (long (ix p)) 2)) #"\s+" "")) x))))
@@ -5365,6 +5395,24 @@
                            (when (and (map? x) (not (#{"UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr"} (:kind x))))
                              (if (and (= "DeclRefExpr" (:kind x)) (contains? pn (get-in x [:referencedDecl :name])) (:_b x) (main-tok? p (long (:_b x))))
                                (soft-diag! p (long (:_b x)) (str "use of parameter '" (get-in x [:referencedDecl :name]) "' outside function body"))
+                               (doseq [y (:inner x)] (w y)))))
+                         (:x sf)))))
+                ;; (cpp-sema-rest5: [dcl.array]/1, a bound is a converted constant expression: a non-static data member named in a
+                ;; parameter's array bound, potentially evaluated, is `this->m` ([expr.prim.id.general]/3), which no constant
+                ;; expression evaluates ([expr.const]/5.1), whatever the parameter's adjustment to a pointer ([dcl.fct]/5): GCC's
+                ;; "invalid use of non-static data member", at the use; cpp0x/lambda/lambda-ice11.C's `[&](int[i]){}` in a member)
+                _ (when (not (skim? p))
+                    (let [member? (fn [nm] (loop [s (scope p)]
+                                             (when s
+                                               (if-let [e (sc/find-in s nm)]
+                                                 (and (#{:class :lookup} (sc/kind-of s)) (= :var (:k e)) (not (:static e)) (not (:enumerator e)) (not (:anon e)))
+                                                 (recur (sc/parent-of s))))))]
+                      (doseq [sf (mapcat :sufs (name-chain d)) :when (and (:a sf) (map? (:x sf)))]
+                        ((fn w [x]
+                           (when (and (map? x) (not (#{"UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "MemberExpr" "LambdaExpr"} (:kind x))))
+                             (if (and (= "DeclRefExpr" (:kind x)) (:_b x) (main-tok? p (long (:_b x)))
+                                      (string? (get-in x [:referencedDecl :name])) (member? (get-in x [:referencedDecl :name])))
+                               (soft-diag! p (long (:_b x)) (str "invalid use of non-static data member '" (get-in x [:referencedDecl :name]) "'"))
                                (doseq [y (:inner x)] (w y)))))
                          (:x sf)))))
                 ;; (cpp-rind: a parameter declared as an array of references, as a variable, [dcl.array]/1; cpp0x/initlist57.C)

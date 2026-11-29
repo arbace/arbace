@@ -28217,3 +28217,55 @@ commits, from `f862031c6`, go to a later integration). Their rules are in doc/cp
   gate).
 - Left: cpp-sema-inst's fifth part (from `f862031c6`) to a later integration. ext-floating12.C and concepts-pr67774.C pass alone but
   time out at 3 threads or more under load (the re-seed before the gate compiles the native parser and the checker into stage 0).
+
+## 2026-11-29 — C++ round 7 merged and recorded (cpp-int5-1129): own passes 4,003 -> 4,092, independence 0.9972 -> 0.9988
+
+Branch `cpp-int5-1129` from mac/next `72886d176`, by the integration agent until its harness stopped it after the regression,
+then finished by the main session from its handback. Merged: mac/cpp-sema-inst-1129 `143c5b83b` (parts 5 and 6, `46b3d7fc3`:
+concepts' satisfaction and requirements, floating NTTPs, CWG 2369 and 1430, class-type template parameter objects, the operator
+lookup's non-member candidates ignoring members, a defaulted member's declared type, `auto(f)`, ...; about 70 rows) and
+mac/cpp-sema-rest5-1129 `f79ddee1c` (`199a2324d`: GNU vectors' operators in diag.ae with the checker's `*vector-specs*` left off,
+[basic.link]/8's no-linkage types used and never defined, designators of class type, captures through an explicit object
+parameter, ...; 19 rows). The one conflict was doc/cpp/CPP-SURVEY.md (inst's parts before rest5's section); no rule written twice.
+- Regression r1 at `199a2324d`: all 4,564 files of the own record, 4 threads outside heavy-lock, 56 min, peak 7.5 GB, load 9-29:
+  89 gained (86 list rows: every row of every list; concepts/fn2.C, concepts/fn8.C, template/error-recovery3.C beside), 0 lost to an
+  interaction; three recorded passes past the 300 s cap under load (concepts-pr67774, ext-floating12, pr69961a), all passing on
+  the reruns t1 (2 threads), t2 and t3 (alone); the dg negative control (dr2082-vs-dr1423) failed as it must.
+- The user's 7 n/a rows (2026-11-29: "All 5 n/a", "Both n/a") in `:gcc-nonconforming-expectation` with their evidence: GCC's
+  cascades cpp0x/vt-34755.C (line 6), template/error22.C (its cascade is on line 7, the ill-formed declaration on line 6: the
+  survey's "line 13" corrected in `:why-each`), template/crash79.C (line 9), cpp0x/variadic156.C (line 6), template/explicit-args6.C
+  (line 32, C++11); cpp1y/complex_literals1a.C (GCC's manual's imaginary literal against GCC 15.2's user-defined one) and
+  parse/pr34758.C (default arguments are complete-class contexts, [class.mem.general]/7). Each file's other expected lines are
+  given by the own front end (checked on r1).
+- Recorded from r1, t1, t2, t3 (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`): own passes 4,003 -> 4,092,
+  none lost against the committed record. `bin/reap --record`: C++ read 6,263 / 0 / 0 (n/a 268) -> 6,265 / 0 / 0 (n/a 266);
+  `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9972 -> 0.9988 (read stage 0.986 -> 0.994);
+  `--judge --strict`, records-check, markers-check: 0 problems. No cpp-runtime build and no gate (the user's rules).
+
+## 2026-11-29 — OCaml's light AOT level: the slow rows' speed (oc-speed-1129); unboxed-primitive-args recorded: AOT 603 / 0 / 4 -> 604 / 0 / 3
+
+Branch `oc-speed-1129` (from mac/next `bad7a1a33`), after the decisions' commit `b0973632c`. The user's decision of 2026-11-29 on the four
+slow rows (through the coordinator): "Record, weekly rotation": each at 1.5 times its measured CPU, in the weekly subset alone.
+- Profiled first (Go's CPU profile of stage 0, gctrace): ast-invariants/test spent 60% of its CPU in Go's collector, its live heap (the 74
+  units of compiler-libs defined by the interpreter, 33.6 MB of Java forms) at 1.8 to 2.5 GB under the light runs' 2500 MiB limit with GOGC
+  off: a cycle every 8 s, each 6 to 11 s long. On a mini root, 782 s; under a 4500 MiB limit, 428 s. The C API's rows: each message written
+  and read by interpreted byte-at-a-time calls (911 µs for 128 arguments on stage 0), each bigarray element an interpreted turn.
+- test/ocaml/o2j/memwatch.ae (new), started by test/ocaml/o2j/run.ae: a goroutine (goi's Go forms) raises the limit to the live heap plus
+  as much again, at most O2J_MEM_HEADROOM MiB (2048) more, never below the run's own; programs under half the limit keep theirs.
+- jdk/ocaml's CApi and go/arbace/oicapi/wire.ae: messages through DataOutputStream and ByteBuffer (911 -> 174 µs for 128 arguments); a
+  bigarray of Long or Integer elements as Arrays/toString's text to the server ('t') and big-endian values back ('w', boxed by the JDK's
+  streams); an update's bigarray after a byte, 0 when the server left a text kind's unchanged since both sides agreed.
+- ExtGc/gcAsked replaces its canary only when the asked collection ran one of Go's collections (HostSys/gcCount through the runner's light
+  host, memwatch.ae's NumGC; -1 at the compiled level, as before): subarraystub's Gc.minor after every call had left every Go cycle uncounted
+  ("Not enough GC cycles: 0, 0, 0" at the end of its first full run); a reduced copy prints OK.
+- Measured alone: unboxed-primitive-args 4,410.6 s of CPU (6,115.6 before), ast-invariants 3,633.0 (a timeout at 9,000 before),
+  subarraystub 2,568.5, the suite's test_uutf 10,763.1 (all tests succeeded). Caps (aot-cpu-caps.tsv): 6,620, 5,450, 3,860, 16,150; all four
+  in test/ocaml/subsets.edn's :weekly-aot (oi-suite-aot's :rotate takes the key too).
+- Recorded now: unboxed-primitive-args/test (a second worktree's `bin/oi check --aot --record --only-list`, 3,693.2 s, pass; the control
+  differs). bin/reap --record: OCaml AOT 603 / 0 / 4 -> 604 / 0 / 3; bin/crops-score --record: completeness 0.9984 -> 0.9988 (--judge --strict:
+  0 problems); records-check 0 problems; markers ok. ast-invariants and subarraystub are being recorded with the regression (the c-api,
+  bigarray, GC-observing and compiler-libs rows, `--record --only-list`), test_uutf after train 14's gate build (the coordinator's order).
+Alternatives considered: running the C stubs in the runtime's process (oicapi is not in stage 0's goi table: goi would interpret ci); a
+fixed larger GOMEMLIMIT for every light run (the batch's four jobs and the gate's admission; the watcher raises it only for large heaps);
+GOGC=100 (more cycles for the small programs, whose limit already gives them room); counting Go's cycles by NumGC as oi does (the canary's
+counting kept, its replacement made conditional: the smaller change to the GC rows' behaviour).
