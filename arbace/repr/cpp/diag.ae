@@ -6538,6 +6538,24 @@
 
 (swap! checks conj mismatched-tags)
 
+;; cpp-sema-rest (2): [dcl.stc]/2 of C++11-C++14 (`register` applies to block-scope variables and parameters alone; C++17 removed
+;; it) with the GCC manual's "Defining Global Register Variables" (a namespace-scope register variable names its register by an
+;; asm label): one without, used, is GCC's "register name not specified for 'a'", at its declaration (GCC accepts one unused,
+;; cpp1z/register2.C); ubsan/pr85029.C.
+(defn global-register
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        regs (filter #(and (= "VarDecl" (:kind %)) (:_reg-noasm %) (string? (:name %)) (mine-at % main)) (:nodes u))]
+    (when (seq regs)
+      (let [used (java.util.HashSet.)]
+        (walk-nodes (fn [n _] (when (= "DeclRefExpr" (:kind n)) (.add used (str (get-in n [:referencedDecl :name]))))) (:nodes u) nil)
+        (doseq [v regs :when (.contains used (:name v))
+                :let [[l c] (line-col starts (long (mine-at v main)))]]
+          (.add out {:line l :col c :kind :error :rule :global-register :msg (str "register name not specified for '" (:name v) "'")}))))
+    (vec out)))
+
+(swap! checks conj global-register)
+
 ;; [basic.start.main]/2-3: the global namespace's main is a function returning int, not a template, not static, inline or constexpr,
 ;; and no variable of the global namespace is named main; GCC's -Wmain under -pedantic-errors (its parameters: none, or int and
 ;; char**, GNU's third char** too). GCC's "'::main' must return 'int'", "cannot declare '::main' to be a template", "cannot declare
