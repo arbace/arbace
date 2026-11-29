@@ -10169,6 +10169,10 @@
         (if (aggregate? (abi/unq t))
           (init-for t l ctx :list)
           (cond
+            ;; (cpp-sema-rest, the checker: [dcl.init.list]/3.1, a designated-initializer-list initializes an aggregate class
+            ;; alone: GCC's "designated initializers cannot be used with a non-aggregate type 'S'", cpp2a/desig16.C)
+            (and (checking?) (some some? (:desigs l)))
+            (fail :init "designated initializers cannot be used with a non-aggregate type '" (:name (abi/cls id)) "'")
             ;; T{} with a default constructor: value-initialization ([dcl.init.list]/3.5)
             (and (empty? (:items l)) (seq (filter #(let [f (fnd %)] (<= (count (:ps (:ty f))) (count (filter some? (:defaults f))))) (ctor-candidates id))))
             (default-ctor-init id true)
@@ -10786,6 +10790,13 @@
   ;; `A a = B().*(&B::foo);` of a constructor template)
   (when (and (checking?) (or (= :mbound (:op src)) (and (vector? src) (some #(= :mbound (:op %)) src))))
     (fail :expr "invalid use of non-static member function (the result of a pointer-to-member operator not called)"))
+  ;; (cpp-sema-rest, the checker: [dcl.init.list]/3.1, a designated-initializer-list initializes an aggregate class alone, a
+  ;; list's or a direct-list-initialization's, a member's: cpp2a/desig16.C's `S s{ .a = 1, .b = 2 }` of a class with a constructor)
+  (let [l (cond (= :init-list (:op src)) src (and (vector? src) (= 1 (count src)) (= :init-list (:op (first src)))) (first src))
+        u (when l (abi/unq (abi/non-ref t)))]
+    (when (and (checking?) l (some some? (:desigs l)) (abi/class? u) (not (aggregate? u)) (not (cx-incomplete-cls u))
+               (not (:header (abi/cls (:id u)))))
+      (fail :init "designated initializers cannot be used with a non-aggregate type '" (:name (abi/cls (:id u))) "'")))
   (let [tu (abi/unq t)]
     (cond
       ;; a semantic list's value-initialized element (the native parser's ImplicitValueInitExpr fill, [dcl.init.aggr]/5.2)
