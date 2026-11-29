@@ -2231,7 +2231,18 @@
                           ;; a turbofish: the method's own arguments
                           (when-let [ga (seq (filter :ty (:args (:args (:seg e)))))]
                             (let [own (vec (take-last (count ga) (remove c/region? args)))
-                                  written (mapv #(body-ty (:ty %)) ga)]
+                                  ;; (queue 600c: a written type path naming an integer constant its value, a const argument:
+                                  ;; do_count_chars' `as_chunks::<UNROLL_INNER>()`)
+                                  const-arg (fn [t]
+                                              (when (and (= :path (:kind t)) (= 1 (count (:segs (:path t)))))
+                                                (let [r (c/res-def (:path t))]
+                                                  (when (str/starts-with? (str (nth r 2 nil)) "Const")
+                                                    (when-let [v (case (first r)
+                                                                   :local (some-> (:expr (:node (c/def-of (second r)))) c/const-int-value)
+                                                                   :ext (let [v (:value (get (:consts c/*si*) (second r)))] (when (integer? v) v))
+                                                                   nil)]
+                                                      [:cval (str v)])))))
+                                  written (mapv #(or (const-arg (:ty %)) (body-ty (:ty %))) ga)]
                               ;; RF10: instantiate_method_args' user type: the parent's arguments fresh, the method's as written
                               (when *extra*
                                 (let [fresh-parent (vec (fresh-args def))
@@ -2273,6 +2284,17 @@
                                (= :adt (first s)) (if-let [tgt (deref-target s)]
                                                     (do (adjust! (:expr e) [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) s]]]) tgt)
                                                     [:unknown])
+                               ;; queue 600c (C6, core): a type parameter's overloaded deref through its Deref bound
+                               ;; (Pin::as_ref's `&*self.pointer`, `Ptr: Deref`): `<Ptr as Deref>::Target`, the operand autoref'd
+                               (= :param (first s))
+                               (let [tr "core::ops::deref::Deref"
+                                     out (some (fn [[n k p]] (when (= n "Target") p)) (:items (get (:traits c/*si*) tr)))
+                                     sn (snapshot) ok (impls-for s tr)]
+                                 (rollback! sn)
+                                 (if (and out ok)
+                                   (do (adjust! (:expr e) [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) s]]])
+                                       (shallow [:proj out [s]]))
+                                   [:unknown]))
                                :else [:unknown])
                      ("-" "!") (if (or (int-tys (first s)) (= :float (first s)) (= :bool (first s)) (tvar? s))
                                  t
@@ -2589,6 +2611,16 @@
                       (let [fs (adt-fields vk args)]
                         (when (and (= 1 (count fs)) (#{:int :uint} (first (shallow (second (first fs))))))
                           (note! p :const-fields [[0 v (second (first fs))]]))))))))))
+        ;; queue 600c (C6, core): a type-relative path to an inherent impl's integer constant (f32::classify's
+        ;; `(0, Self::EXPONENT_MASK) =>`, a primitive's `u32::MAX =>`): the constant's type, const_to_pat's constant of its value
+        (when (and (or (nil? rd) (#{:self-alias :prim} (first rd))) (= :path (:kind p)) (>= (count (:segs (:path p))) 2))
+          (binding [*assoc-const* (atom nil)]
+            (when-let [t (type-relative-value {:kind :path :path (:path p)})]
+              (when-let [[d] @*assoc-const*]
+                (unify ex t)
+                (when-let [v (and (number? d) (#{:int :uint} (first (shallow t)))
+                                  (some-> (:expr (:node (c/def-of d))) c/const-int-value))]
+                  (note! p :const-value v))))))
         (when (and (= :local (first rd)) (not (and (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))))
           (let [[_ id k] rd d (c/def-of id)
                 ;; a constructor's resolution finds its variant (the same identifier) or struct
