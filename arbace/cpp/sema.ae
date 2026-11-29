@@ -2919,7 +2919,9 @@
         tags (not-empty (vec (sort (distinct (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"abi_tag" "__abi_tag__"} (:_gnu a)))
                                                            [_ t] (re-seq #"\"([^\"]*)\"" (str (:_arg a)))]
                                                        t)))))
-        f (cond-> f xobj (assoc :xobj xobj) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e))
+        f (cond-> f xobj (assoc :xobj xobj) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e)
+            ;; (cpp-sema-rest, the checker: a member's noexcept-specifier operand, analyzed again once its class is complete)
+            (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope))
         ;; (CX12, the checker: a deletion the program wrote, a call of which it diagnoses; a volatile member function)
         f (cond-> f (checking?) (assoc :deleted-sure (boolean (:explicitlyDeleted n)) :vq (method-volatile? (or qt ""))
                                        :access (when cid *member-access*)
@@ -4263,6 +4265,17 @@
                             (assoc-in n [:range :begin] (assoc l :offset o)))
                           n))))
       (finish-class! id)
+      ;; (cpp-sema-rest, the checker: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, its
+      ;; operand's names looked up once the class is complete -- the class's own members among them -- and, the class no
+      ;; template, its sure error the program's then, used or not: cpp0x/noexcept54.C's `noexcept(noexcept(swap(get(), get())))`
+      ;; finding the member swap(pair&))
+      (let [c (abi/cls id)]
+        (when (and (checking?) *on-refusal* (not (:tmpl c)) (empty? (:targs c)) (not (:header c)) (not (:lambda c)) (not (header-node? n)))
+          (doseq [mid (:methods c) :let [f (fnd mid)] :when (and f (:cx-nx-qt f) (not (:tinst f)))]
+            (let [e (atom nil)]
+              (binding [*cx-nx-error* e] (try (noexcept-of (:cx-nx-scope f) (:cx-nx-qt f)) (catch arbace.lang.ExceptionInfo _ nil)))
+              (when-let [[ex x] @e]
+                (when (sure-failure? ex) (*on-refusal* ex x)))))))
       ;; (cpp-sema-tmpl, the checker: [dcl.fct.default]/1 with [dcl.init], a member function's default argument converts to its
       ;; parameter's type, checked once the class is complete (a complete-class context, [class.mem.general]/7), its error at the
       ;; default argument whether a call uses it or not: template/defarg6.C's C::func's `X &ref = a`; a class of no template)
