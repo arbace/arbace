@@ -170,7 +170,18 @@
 (def ^:private ^:const SPECS 16)   ; queue 380: the explicit specializations defined, by their primary's scope (an IdentityHashMap) and arguments' text
 (def ^:private ^:const PATTRS 10)   ; the attributes the ptr-operators of the declarator being parsed carried     ; the template header the next declaration is under: its parameters' names (for the injected class name)
 
+
 (defn- stv [^P p k] (aget ^objects (.-st p) (int k)))
+
+(defn- dt-put!
+  "cpp-sema-body: a decltype's or noexcept's operand kept by its text; a second operand of the same text at another place kept
+  beside the first under \"dup:\" + its text, all of them, so the checker can take the one of the declaration it analyzes
+  (cpp0x/Wnarrowing20.C's f5 and f6, `decltype((S{id(v)}, 1))` twice)."
+  [p ^String k x]
+  (let [^HashMap m (stv p DECLTYPES) o (.get m k)]
+    (when (and (map? o) (not (identical? o x)))
+      (let [dk (str "dup:" k)] (.put m dk (conj (or (.get m dk) [o]) x))))
+    (.put m k x)))
 (defn- st! [^P p k v] (aset ^objects (.-st p) (int k) v))
 
 (defn- ix ^long [^P p] (aget ^longs (.-ix p) 0))
@@ -673,6 +684,12 @@
              ;; template argument): GCC's "expected template-id"
              (when (and tkw (= mode :parse) (not (is? p "<")) (not (is? p "::")) (or (id? p) (is? p ";")) (not (tmpl-ent? e)) (main-tok? p i))
                (soft-diag! p i "expected template-id"))
+             ;; (cpp-sema-body: [temp.names]/5-6, and an operand of unary & -- an expression, so no class or alias template as a
+             ;; template template argument -- `&T::template i` without a template argument list: ill-formed at the template's
+             ;; definition, GCC's "'T::template i' ..." at the name; template/error26.C's `A<&T::template i>`)
+             (when (and tkw (= mode :parse) (not (is? p "<")) (not (is? p "::")) (seq parts) (not g) (t= (tok-at p (dec b)) "&")
+                        (or (is? p ">") (is? p ",") (is? p ")")) (not (skim? p)) (main-tok? p i))
+               (soft-diag! p i (str "expected template-id: '" (str/join "::" (map :s parts)) "::template " s "' has no template argument list")))
              (when (and tkw (= mode :parse) (not member) (seq parts) qe *full-headers*)
                (tkw-not-template! p e i (or (some #(dep-part? p %) parts) (some-> (lookup (scope p) (str (:s (first parts)))) :tparam))))
              (let [lt (when (is? p "<") (angle-close p (ix p)))
@@ -747,7 +764,7 @@
                    (when (and (= mode :parse) *full-headers* (not (skim? p)))
                      (seek! p (inc i))
                      (let [x (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x))))]
-                       (when (map? x) (.put ^HashMap (stv p DECLTYPES) (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
+                       (when (map? x) (dt-put! p (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
                    (seek! p (+ 2 (long close))) (recur (conj parts {:s (str "decltype(" (tok-text p (+ i 2) (dec (long close))) ")") :i i :decltype true}) nil))
                (do (seek! p b) nil)))
            :else (do (seek! p b) (when (or g (seq parts)) (perr p "a name")) nil)))))))
@@ -3795,8 +3812,8 @@
                         ;; G4: the operand parsed for the code generator's decltype, keyed by its text
                         (when (and *full-headers* (not (skim? p)))
                           (let [x (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x))))]
-                            (when (map? x) (let [^HashMap m (stv p DECLTYPES)] (.put m (str/replace (tok-text p (inc ob) (dec (long (or (some-> (angle-paren-close p ob) long) ob))))
-                                                                                                  #"\s+" "") x)))))
+                            (when (map? x) (dt-put! p (str/replace (tok-text p (inc ob) (dec (long (or (some-> (angle-paren-close p ob) long) ob))))
+                                                                 #"\s+" "") x))))
                         (skip-balanced! p)
                         (recur (assoc ds :type {:t :dt :s (tok-text p (inc ob) (- (ix p) 2))}) words))))))
             ;; (cpp-gnu, 2026-11-22: GNU's typeof after unsigned, signed, short or long, no type of GNU's: GCC's "'unsigned' specified
@@ -3849,7 +3866,11 @@
                                  ;; (the class being defined named by its injected-class-name, no dependent base, without the member:
                                  ;; [temp.dep.type]/1's current instantiation, looked up at the definition: template/crash7.C)
                                  (and (= 2 (count parts)) (:inj (:q qn)) (nil? (:ent qn)) (:s l) (:i l) (main-tok? p (long (:i l)))
-                                      (not (dep-bases? p)) (<= (count (stv p CLS)) 1))
+                                      (not (dep-bases? p))
+                                      ;; (cpp-sema-body: or in a function body, a complete-class context of every enclosing
+                                      ;; class, a nested or local class's member too: template/non-dependent34.C's B::g)
+                                      (or (<= (count (stv p CLS)) 1)
+                                          (loop [^Scope s (scope p)] (cond (nil? s) false (= :block (sc/kind-of s)) true :else (recur (sc/parent-of s))))))
                                  (soft-diag! p (long (:i l)) (str "'" (:s l) "' in '" (:s f) "' does not name a type"))
                                  :else nil)))
                            (recur (assoc ds :type {:t :tn :s (name-str p qn) :qn qn}) words)))
@@ -4324,7 +4345,7 @@
                   (let [^T t (tok-at p (inc (long ob)))]
                     (when (and (identical? :id (.-k t)) (nil? (lookup (scope p) (.-s t))))
                       (soft-diag! p (inc (long ob)) (str "'" (.-s t) "' was not declared in this scope")))))
-                (when (map? x) (.put ^HashMap (stv p DECLTYPES) (str "noexcept:" (str/replace txt #"\s+" "")) x))
+                (when (map? x) (dt-put! p (str "noexcept:" (str/replace txt #"\s+" "")) x))
                 (recur (str q " noexcept(" txt ")") (assoc m :noexcept true))))
             (recur (str q " noexcept") (assoc m :noexcept true))))
       (and (is? p "throw") (is-at? p 1 "("))
@@ -7255,9 +7276,13 @@
                       (let [di (ix p)]
                         (when (and (id? p) (not (skim? p)) (main-tok? p di))
                           (let [e (lookup (scope p) (ts (cur p)))]
-                            (when (and (map? e) (= :type (:k e)) (not (:tparam e)) (not (:inj e)) (not (:inj-full e))
-                                       (or (and (not (:tmpl e)) (not (is-at? p 1 "::")) (:class e))
-                                           (and (:tmpl e) (is-at? p 1 "<")
+                            ;; (cpp-sema-body: a type template parameter's name or a typedef-name too, a type and no template, the
+                            ;; argument the name alone: template/defarg10.C's `= T` and `= I` of `typedef int I;`)
+                            (when (and (map? e) (= :type (:k e)) (not (:inj e)) (not (:inj-full e))
+                                       (or (and (not (:tmpl e)) (not (is-at? p 1 "::")) (not (:tparam e)) (:class e))
+                                           (and (not (:tmpl e)) (not (is-at? p 1 "::")) (not (is-at? p 1 "<"))
+                                                (or (is-at? p 1 ">") (is-at? p 1 ",")))
+                                           (and (:tmpl e) (not (:tparam e)) (is-at? p 1 "<")
                                                 (when-let [c (angle-close p (inc di))] (let [^T n (tok-at p (inc (long c)))] (or (t= n ">") (t= n ",")))))))
                               (soft-diag! p di (str "invalid use of type '" (ts (cur p)) "' as a default value for a template template-parameter")))))
                         (skip-targ! p)))
@@ -8473,7 +8498,7 @@
               (when (and close (not (and (t= (tok-at p (+ i 2)) "auto") (= (long close) (+ i 3)))))
                 (seek! p (inc i))
                 (let [x (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x))))]
-                  (when (map? x) (.put ^HashMap (stv p DECLTYPES) (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
+                  (when (map? x) (dt-put! p (str/replace (tok-text p (+ i 2) (dec (long close))) #"\s+" "") x))))
               (recur (inc i)))
             (recur (inc i))))))
     (seek! p save)))

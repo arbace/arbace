@@ -70,6 +70,8 @@
 (def ^:dynamic *scanned* nil)
 (def ^:dynamic *instance* nil) ; the class specialization being declared, or nil ; atom #{[:fn id] [:var id]} the pending scan has walked
 
+(def ^:dynamic *cx-defcheck-done* "cpp-sema-body: per unit an atom, whether the definitions were checked (cx-definition-checks!)." nil)
+
 (defn tmpl [tid] (get @*tmpls* tid))
 (defn- upd-tmpl! [tid f & args] (apply swap! *tmpls* update tid f args))
 
@@ -1325,6 +1327,12 @@
         text (str/trim text)
         amp (str/starts-with? text "&")
         nm (str/trim (if amp (subs text 1) text))]
+    ;; (cpp-sema-body, the checker: [temp.arg.nontype]/3 (C++17 [temp.arg.nontype]/2's string literal), a predefined __func__,
+    ;; __FUNCTION__ or __PRETTY_FUNCTION__ -- a string literal's array, outside a function no variable -- is no template argument:
+    ;; GCC's "... is not a valid template argument", template/function1.C's partial specializations B<__FUNCTION__, N>)
+    (when (and (sema/checking?) (#{"__func__" "__FUNCTION__" "__PRETTY_FUNCTION__"} nm) (abi/ptr? pt))
+      (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (a string literal)")
+                      {:codegen/refused :template :cx/sure-drop true})))
     (if (#{"nullptr" "0"} nm)
       (do ;; (cpp-tpl2, the checker: the literal 0 for a pointer parameter, [temp.arg.nontype]/2 with [expr.const]/12: a converted
           ;; constant expression admits no integral-to-pointer conversion (C++11's 14.3.2/5 applied only std::nullptr_t's null
@@ -1365,6 +1373,20 @@
                             (fail :template "no function " nm " of the parameter's type"))]
                 {:decl [:fn fid] :ty pt :mangled (abi/mangle-fn (sema/fnd fid)) :ref (boolean (abi/ref? pt))})
           :var (let [v (sema/var* (:id e))
+                     ;; (cpp-sema-body, the checker: [temp.arg.nontype]/1 with [expr.const]/4-5, a variable of pointer type named
+                     ;; without & for a pointer parameter is its value, a converted constant expression's only when the variable is
+                     ;; constexpr: GCC's "'zeroptr' is not a valid template argument for type 'void (*)()'" ("it must be the address
+                     ;; of a function with external linkage"), a partial specialization's argument too; template/func2.C)
+                     _ (when (and (sema/checking?) (not amp) (abi/ptr? pt) (map? (:ty v)) (abi/ptr? (abi/unq (abi/non-ref (:ty v))))
+                                  (not (:constexpr v)) (not (:cx-constexpr v)) (#{:global :member-static} (:storage v)))
+                         (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (a variable not usable in a constant expression)")
+                                         {:codegen/refused :template :cx/sure-drop true})))
+                     ;; (cpp-sema-body, the checker: C++03 [temp.arg.nontype]/1, an object of internal linkage -- a const or static
+                     ;; one of namespace scope, [basic.link]/3 -- is no template argument before C++11: template/function1.C's
+                     ;; `A<func, N>` of `const char func[]` at C++98)
+                     _ (when (and (sema/checking?) (< (long sema/*cxx-year*) 11) (= :global (:storage v)) (or (:internal-l v) (:internal v)))
+                         (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (an object of internal linkage before C++11)")
+                                         {:codegen/refused :template :cx/sure-drop true})))
                      _ (when (abi/arr? (:ty v)) (fail :template "an array's address as an argument"))
                      m (abi/mangle-var v)]
                  {:decl [:var (:id e)] :ty pt :ref (boolean (abi/ref? pt))
@@ -4278,7 +4300,7 @@
                       (long (:pos t)))
             fid (binding [sema/*cutoff* (or sub-cut Long/MAX_VALUE) sema/*cx-concept-cutoff* (or sub-cut sema/*cx-concept-cutoff*)
                           sema/*constraint-doubt* d sema/*instantiating* {:tid tid :args args}
-                          sema/*cx-subst* (and (sema/checking?) (not (dependent? args)) (str (:name t)))]
+                          sema/*cx-subst* (and (sema/checking?) (not (dependent? args)) (not sema/*cx-defcheck*) (str (:name t)))]
                   (#'sema/declare-fn! ps (:pattern t)))
             _ (when-not fid (unsat "constraints"))
             ;; (CP332 (a): a decltype in the signature that does not analyze with every argument bound is a substitution
@@ -5459,7 +5481,22 @@
                    (when (and (map? x) (map? (:ty x)) (abi/scalar? (abi/unq (abi/non-ref (:ty x)))) (not (dependent? [(:ty x)])))
                      (#'sema/init-for t x ctx :copy)))))
              (catch arbace.lang.ExceptionInfo e
-               (when (re-find #"^codegen: cannot convert \{" (str (ex-message e))) (h e v))))))))
+               (when (re-find #"^codegen: cannot convert \{" (str (ex-message e))) (h e v)))))
+      ;; (cpp-sema-body: a declared type's decltype that names none of them, its operand non-dependent, analyzed at the
+      ;; definition, its sure error the program's there (decltype-of under *cx-defcheck*): cpp1y/Wnarrowing1.C's `template<typename>
+      ;; decltype(int{1.1}) v;`)
+      (when (and (= "VarDecl" (:kind v)) (re-find #"\bdecltype\s*\(" qt) (not (mentions? qt)))
+        (try (binding [sema/*cx-defcheck* true sema/*at* (atom v)] (sema/resolve-type scope qt))
+             (catch arbace.lang.ExceptionInfo _ nil)))
+      ;; (and an initializer that names none of them, a non-dependent expression ([temp.res.general]/6), analyzed there, its sure
+      ;; error the program's: template/non-dependent26.C's `template<class T> void f2(decltype(n = n)::t1);`, which the parser
+      ;; reads as a variable template initialized by `(decltype(n = n)::t1)`, int& no class)
+      (when (and (= "VarDecl" (:kind v)) init (not (mentions? (str (#'sema/node-text init)))) (not (re-find #"\bauto\b" qt)))
+        (try (binding [sema/*cutoff* Long/MAX_VALUE sema/*cx-defcheck* true sema/*at* (atom v)]
+               (sema/analyze {:scope scope :statics (atom [])} init))
+             (catch arbace.lang.ExceptionInfo e
+               (when (and (sema/sure-failure? e) (not (:cx/reported (ex-data e))))
+                 (h e (or (:cx/node (ex-data e)) init)))))))))
 
 (defn declare-template
   "The :declare hook: a template's declaration node entered (nil when the node is not one of a template's)."
@@ -5602,6 +5639,24 @@
                                      (some #(and (map? %) (:kind %) (not (str/ends-with? (str (:kind %)) "Attr"))) (:inner pn))))
                        (:inner pattern)))
         (sema/*on-refusal* (ex-info (str "codegen: redeclaration of '" (:name n) "' may not have default arguments") {:codegen/refused :redecl}) n))
+      ;; (cpp-sema-body, the checker: [temp.param]/12, a template-parameter given default arguments by two declarations of one
+      ;; function template, the earlier reachable: GCC's "redefinition of default argument for 'class T'", at the later;
+      ;; template/defarg23.C, defarg23a.C's member template defined outside its class)
+      (when (and old (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (not (sema/header-node? (:pattern (tmpl old)))))
+        (let [olds (:params (tmpl old)) news (tparams n)]
+          (when (= (count olds) (count news))
+            (when-let [i (first (filter #(and (:default (nth olds %)) (:default (nth news %))) (range (count news))))]
+              (sema/*on-refusal* (ex-info (str "codegen: redefinition of default argument for '" (if (= :type (:kind (nth news i))) "class " "")
+                                               (or (:name (nth news i)) "") "'")
+                                          {:codegen/refused :redecl})
+                                 n)))))
+      ;; (and a declaration that is no definition gives its default arguments to the template too, [temp.param]/12's
+      ;; merged defaults: defarg23.C's `template<class T=int> void f();` after `template<class T> void f();`, `f()` then viable)
+      (when (and old (sema/checking?) (not body?))
+        (let [news (tparams n)]
+          (upd-tmpl! old update :params (fn [ps] (if (= (count ps) (count news))
+                                                   (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))
+                                                   ps)))))
       (if old
         ;; the definition replaces the declaration; the declarations' default arguments are kept ([dcl.fct.default]/4)
         ;; (cpp-rt-own2: `static` the declaration's, which the definition outside the class does not repeat ([class.static]/1),
@@ -5723,7 +5778,7 @@
                                ;; (cpp-sema-tmpl: and a template argument surely no constant, a volatile variable's value, [expr.const]/5.9:
                                ;; tc1/dr76.C's `template struct K<a>;` of `volatile const int a`)
                                (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
-                                          (re-find #"^codegen: not a constant: .* \(a volatile variable's value\)" (str (ex-message e))))
+                                          (re-find #"^codegen: not a constant: .* \(a volatile variable's value\)|^codegen: '.*' is not a valid template argument of the pointer parameter" (str (ex-message e))))
                                  (sema/*on-refusal* e n))
                                ;; (cpp-tpl2, the checker: an explicit instantiation of a constrained class template whose
                                ;; constraints are surely not satisfied, [temp.explicit]/? with [temp.names]/7: reported at it)
@@ -5841,6 +5896,11 @@
                             (cx-partial-nontype-involves! t (template-text-args n) params n)
                             (cx-partial-nontype-type-dependent! t (template-text-args n) params n)
                             (cx-partial-undeducible! t {:params params :forms (template-text-args n)} n)))
+                      ;; (cpp-sema-body: a non-dependent argument no constant expression gives, decl-arg's, the partial
+                      ;; specialization's error at its declaration, [temp.arg.nontype]/1; template/func2.C's foo<T,zeroptr>)
+                      (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
+                                 (re-find #"^codegen: '.*' is not a valid template argument of the pointer parameter" (str (ex-message x))))
+                        (sema/*on-refusal* x n))
                       (throw x)))]
       ;; a redeclaration of a partial specialization (its declaration, then its definition: <iterator_concepts.h>'s
       ;; iterator_traits<_Tp*>) is the same one, its definition kept (G4); its requires-clause its constraint (P14 (b))
@@ -6103,6 +6163,119 @@
       (doseq [id vars] (upd-var! id assoc :explicit-inst true))
       {:fns fns :vars vars})))
 
+;; ---------------------------------------------------------------------------------------------
+;; cpp-sema-body (the checker): a template's definition before any instantiation ([temp.res.general]/6, [temp.res]/8 of
+;; C++17): "a program is ill-formed, no diagnostic required, if ... a hypothetical instantiation of a template immediately
+;; following its definition would be ill-formed due to a construct that does not depend on a template parameter"; and the
+;; non-dependent names, types and expressions of a definition are bound and checked there ([temp.res.general]/1, /6;
+;; [temp.dep.general]/1: only a dependent construct waits for the instantiation). GCC diagnoses them at the definition. A
+;; main file's function template that no use instantiates and whose declaration names none of its template parameters (its
+;; parameters unnamed or not used: every construct of it non-dependent) is such a hypothetical instantiation for any
+;; arguments: its specialization for arguments of its parameters' kinds (int for a type, 0 of its type for a value, an empty
+;; pack) is analyzed, signature and body, its errors the definition's, at their places in the template.
+
+
+(defn- cx-names-params?
+  "Whether the text `s` names one of the parameters `ps` (an identifier token of its name)."
+  [s ps]
+  (let [nms (set (keep :name ps))]
+    (boolean (or (nil? s) (and (seq nms) (some (fn [[k v]] (and (= :id k) (contains? nms v))) (ct/tokens s)))))))
+
+(defn- cx-defcheck-args
+  "The arguments of a hypothetical instantiation of the function template `t`, or nil when its parameters are not all of a
+  kind it gives one for."
+  [t]
+  (let [ps (:params t)]
+    (when (not-any? #(or (= :template (:kind %)) (:tc %) (:invented %) (:pexp-name %) (:dparams %)) ps)
+      (try
+        (let [given (vec (for [p (take-while #(or (:pack %) (nil? (:default %))) ps)]
+                           (cond (:pack p) {:pack []}
+                                 (= :type (:kind p)) abi/int*
+                                 :else (let [s (bind-scope (:scope t) [] [] nil)
+                                             pt (when-not (cx-names-params? (:qt p) ps) (param-type s p))]
+                                         (cond (nil? pt) (throw (ex-info "codegen: no argument" {:codegen/refused :template}))
+                                               (= :auto (:k pt)) {:val 0 :ty abi/int*}
+                                               (or (abi/integral? pt) (abi/enum? pt)) {:val 0 :ty pt}
+                                               :else (throw (ex-info "codegen: no argument" {:codegen/refused :template})))))))]
+          (when (every? #(or (:pack %) (not (cx-names-params? (if (map? (:default %)) (node-text (:default %)) (str (:default %))) ps)))
+                        (drop (count given) ps))
+            (complete-args t given)))
+        (catch arbace.lang.ExceptionInfo _ nil)))))
+
+(defn- cx-defcheck-candidates
+  "The main file's function templates of a namespace's or a plain class's scope that nothing instantiated and whose
+  declaration names none of their parameters."
+  []
+  (for [[tid t] (sort-by key @*tmpls*)
+        :when (and (= :fn (:tk t)) (map? (:pattern t)) (empty? (:insts t)) (not (sema/header-node? (:pattern t)))
+                   (nil? (:constraint t)) (nil? (:trailingRequiresClause (:pattern t)))
+                   (not (:friend-cls t)) (seq (:params t))
+                   ;; (no enclosing template: its parameters would be the construct's dependence)
+                   (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
+                                              (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s))))
+                   (not (cx-names-params? (node-text (:pattern t)) (:params t)))
+                   (every? #(not (cx-names-params? (node-text %) (:params t))) (:decls t)))]
+    t))
+
+(defn- cx-defcheck-noexcept!
+  "cpp-sema-body: a main file's uninstantiated function template that names its parameters (so no hypothetical
+  instantiation checks it whole), its noexcept-specifier's operand when that names none of them nor a function parameter: a
+  non-dependent constant expression, checked at the definition ([temp.res.general]/6 with [except.spec]/2-3 and
+  [expr.const]/10): cpp0x/pr88987.C's `T pk () noexcept (sm)` of `int sm;`."
+  [t]
+  (let [pat (:pattern t)
+        qt (str (get-in pat [:type :qualType]))
+        [_ e] (re-find #"\bnoexcept\s*\((.*)\)" qt)
+        fps (keep #(when (= "ParmVarDecl" (:kind %)) {:name (:name %)}) (kids pat))]
+    (when (and e (not (cx-names-params? e (concat (:params t) fps))) (not (re-find #"\bthis\b|\.\.\." e)))
+      (let [a (atom nil)]
+        (try (binding [sema/*at* (atom pat) sema/*cx-nx-error* a sema/*cx-defcheck* true]
+               (#'sema/noexcept-of (:scope t) qt))
+             (catch arbace.lang.ExceptionInfo _ nil))
+        (when-let [[ex x] @a] (sema/*on-refusal* ex x))))))
+
+(defn- cx-definition-checks!
+  "cpp-sema-body: the hypothetical instantiations of the unit's uninstantiated, non-dependent function templates, made once
+  the analysis has nothing else pending; their definitions as pending entries ([:fn id] ...)."
+  []
+  (when (and (sema/checking?) sema/*on-refusal* *cx-defcheck-done* (not @*cx-defcheck-done*))
+    (reset! *cx-defcheck-done* true)
+    (doseq [[_ t] (sort-by key @*tmpls*)
+            :when (and (= :fn (:tk t)) (map? (:pattern t)) (empty? (:insts t)) (not (sema/header-node? (:pattern t)))
+                       (not (:friend-cls t)) (seq (:params t))
+                       (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
+                                                  (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s))))
+                       (cx-names-params? (node-text (:pattern t)) (:params t)))]
+      (cx-defcheck-noexcept! t))
+    ;; (and a class template's friend function templates, declared at the class's definition: cpp1y/noexcept1.C's `template
+    ;; <typename> friend int foo() noexcept(b<1>);` in C)
+    (doseq [[_ t] (sort-by key @*tmpls*)
+            :when (and (= :class (:tk t)) (map? (:pattern t)) (not (sema/header-node? (:pattern t)))
+                       (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
+                                                  (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s)))))
+            fr (kids (:pattern t)) :when (= "FriendDecl" (:kind fr))
+            ft (kids fr) :when (= "FunctionTemplateDecl" (:kind ft))
+            :let [f (first (filter #(= "FunctionDecl" (:kind %)) (kids ft)))]
+            :when f]
+      ;; (the class's own members among the names it would not find there: their names count as its parameters')
+      (cx-defcheck-noexcept! {:pattern f :scope (:scope t)
+                              :params (-> (vec (:params t)) (into (tparams ft))
+                                          (into (keep #(when (string? (:name %)) {:name (:name %)}) (kids (:pattern t))))
+                                          (conj {:name (:name t)}))}))
+    (vec (for [t (cx-defcheck-candidates)
+               :let [args (binding [sema/*cx-defcheck* true] (cx-defcheck-args t))
+                     _ (when (System/getenv "CPP_DEFCHECK_TRACE") (binding [*out* *err*] (println "defcheck" (:name t) (pr-str args))))
+                     fid (when args
+                           (try (binding [sema/*cx-defcheck* true sema/*at* (atom (:pattern t))] (instantiate-fn (:id t) args))
+                                (catch arbace.lang.ExceptionInfo e
+                                  (when (System/getenv "CPP_DEFCHECK_TRACE") (binding [*out* *err*] (println "defcheck refused" (:name t) (ex-message e))))
+                                  (when (and (:codegen/refused (ex-data e)) (not (:cx/constraint-false (ex-data e))))
+                                    (sema/*on-refusal* e (or (:cx/node (ex-data e)) (some-> sema/*at* deref) (:pattern t))))
+                                  nil)))
+                     f (when fid (sema/fnd fid))]
+               :when (and f (:lazy f) (:body f))]
+           (do (upd-fn! fid #(-> % (dissoc :lazy) (assoc :cx-defcheck true))) [:fn fid])))))
+
 (defn pending
   "The :pending hook: the lazy definitions the analyzed bodies reference, made eager ([[:fn id] [:var id] ...])."
   []
@@ -6116,6 +6289,9 @@
         used-bad (atom #{}) used-good (atom #{})]
     (doseq [[id f] @sema/*fns* :when (and (or (:analyzed f) (:tbody f)) (not (contains? @*scanned* [:fn id])))]
       (swap! *scanned* conj [:fn id])
+      ;; (cpp-sema-body: a template's definition checked by a hypothetical instantiation odr-uses nothing, [temp.inst]/4 and
+      ;; /11: no specialization's definition is instantiated for a template that is never instantiated itself)
+      (when-not (:cx-defcheck f)
       ;; (cpp-small, G1: what this body uses, its depth's next, chain-of)
       (let [a (atom {:fns #{} :vars #{} :classes #{}}) d (inc (long (or (:inst-chain f) 0)))]
         ;; (queue 393: a coroutine's ramp's parts too, the promise's and the copies' initializers and the returned object's)
@@ -6124,7 +6300,7 @@
         (doseq [x (:fns @a)] (swap! chain-of update [:fn x] (fnil min d) d))
         (swap! (if (:cx-errored f) used-bad used-good) into (:fns @a))
         (doseq [x (:classes @a)] (swap! chain-of update [:cls x] (fnil min d) d))
-        (swap! acc #(merge-with into % @a))))
+        (swap! acc #(merge-with into % @a)))))
     ;; (a destructor or constructor defaulted out of line, G5c's nested_exception::~nested_exception() = default: its class's
     ;; members' and bases' destructors used, as its definition destroys them)
     (doseq [[_ f] @sema/*fns* :when (and (:out-of-line-default f) (:cls f))] (swap! acc update :classes conj (:cls f)))
@@ -6173,7 +6349,8 @@
             (when-let [c (try (binding [sema/*cutoff* Long/MAX_VALUE] (sema/const-int (:def-scope v) (:init v))) (catch arbace.lang.ExceptionInfo _ nil))]
               (upd-var! id assoc :ginit {:i :expr :e {:op :int :v c :ty (abi/unq t) :cat :pr}}))))
         (swap! out conj [:var id]))
-      @out)))
+      ;; (cpp-sema-body: nothing else pending, the uninstantiated templates' definitions checked, cx-definition-checks!)
+      (or (seq @out) (cx-definition-checks!) []))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; CP311 (a): class template argument deduction ([over.match.class.deduct], [dcl.type.class.deduct]), after clang's
@@ -6930,5 +7107,5 @@
          :instantiate-class (fn [tid args] (instantiate-class tid args))
          ;; (a transform trait's name, not a function type returning a type named __x: __c_locale ())
          :is-trait (fn [nm] (contains? type-traits nm))
-         :wrap (fn [f] (binding [*tmpls* (atom {}) *conv-specs* (atom {}) *scanned* (atom #{}) *satisfaction* (atom {}) *provisional* (atom {:waits {} :remake {}})] (f)))
+         :wrap (fn [f] (binding [*tmpls* (atom {}) *cx-defcheck-done* (atom false) *conv-specs* (atom {}) *scanned* (atom #{}) *satisfaction* (atom {}) *provisional* (atom {:waits {} :remake {}})] (f)))
          :class-completed (fn [id] (class-completed! id))})

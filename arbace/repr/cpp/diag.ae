@@ -470,7 +470,10 @@
         cur-ns (atom nil)
         ns-fns (java.util.HashMap.)
         ;; (queue 580: stmt! acts only at the regions it enters; a subtree without one of their kinds skipped)
-        region? (reaches-fn #{"CompoundStmt" "LambdaExpr" "CXXRecordDecl" "FunctionDecl" "CXXMethodDecl"})]
+        region? (reaches-fn #{"CompoundStmt" "LambdaExpr" "CXXRecordDecl" "FunctionDecl" "CXXMethodDecl"})
+        ;; (cpp-sema-body: a block's declarations' path the function's own, so two functions' local classes keep their members
+        ;; apart: template/non-dependent34.C's local struct B in two namespaces' A<T>::f)
+        local-path (atom "(local)::")]
     (letfn [(enter! [^java.util.HashMap r rk n path]
               (let [nm (:name n) off (loff n) dc (when (and off (mine? n)) (dclass n))]
                 (when (and nm (not= "" nm) dc)
@@ -483,12 +486,13 @@
                       (let [b (long (or (get-in n [:range :begin :offset]) off))
                             before (str (subs src (max 0 (- b 200)) b) "\u0001" (subs src (min b (long off)) (long off)))
                             head (subs src (max 0 (- (long off) 200)) (long off))]
-                        (when-let [[_ cn args] (re-find #"(\w+)\s*<\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*>\s*::\s*$" head)]
+                        (when-let [[_ nsq cn args] (re-find #"((?:(?<![\w:])[A-Za-z_]\w*\s*::\s*)*)(\w+)\s*<\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*>\s*::\s*$" head)]
                           (when (and (re-find #"template\s*<[^<>]*[A-Za-z_][^<>]*>" (subs before (inc (.indexOf ^String before "\u0001"))))
                                      (not-any? #{"int" "char" "bool" "long" "short" "unsigned" "signed" "float" "double" "void" "wchar_t"
                                                  "char8_t" "char16_t" "char32_t" "auto"}
                                                (map str/trim (str/split args #","))))
-                            (qdef! n (str "(template)::" cn "::" nm))))))
+                            ;; (cpp-sema-body: the namespaces its qualifier names before the class, as the class's own path has them)
+                            (qdef! n (str path (str/replace (str nsq) #"\s+" "") "(template)::" cn "::" nm))))))
                     (do
                       ;; (a static data member in its class is declared, not defined: [class.static.data]/3)
                       ;; (cpp-decl2: an inline static data member's declaration is its definition, [class.static.data]/4)
@@ -555,7 +559,7 @@
                     ;; declaration of the function is not its first declaration, [dcl.fct.def.delete]/4: GCC's "redefinition of
                     ;; 'void foo()'", "deleted definition of 'void bar()' is not first declaration"; cpp0x/pr80259.C)
                     "FriendDecl" (do (when-let [nr @cur-ns]
-                                       (when-not (re-find #"\(local\)|\(template\)|\(specialization@" path)
+                                       (when-not (re-find #"\(local|\(template\)|\(specialization@" path)
                                          (doseq [f (:inner m)
                                                  :when (and (= "FunctionDecl" (:kind f)) (fn-def? f) (mine? f) (loff f) (string? (:name f))
                                                             (not (qualified-name? src (long (loff f)))))]
@@ -574,28 +578,32 @@
               (case (:kind n)
                 ("CXXRecordDecl" "ClassTemplateSpecializationDecl" "ClassTemplatePartialSpecializationDecl") (class! n path)
                 ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl")
-                (let [r (java.util.HashMap.)]
+                (let [r (java.util.HashMap.) lp0 @local-path]
                   (params! r n)
-                  (doseq [b (:inner n) :when (= "CompoundStmt" (:kind b))] (block! (java.util.HashMap. r) (:inner b))))
+                  (reset! local-path (str path "(local@" (loff n) ")::"))
+                  (doseq [b (:inner n) :when (= "CompoundStmt" (:kind b))] (block! (java.util.HashMap. r) (:inner b)))
+                  (reset! local-path lp0))
                 ;; a template's pattern: its members' paths not followed (a specialization's would share them)
                 ("ClassTemplateDecl" "FunctionTemplateDecl" "VarTemplateDecl" "TypeAliasTemplateDecl")
-                (doseq [m (:inner n)] (body! m "(template)::"))
+                ;; (cpp-sema-body: under its namespace's path, so two namespaces' class templates of one name keep their
+                ;; members apart: template/non-dependent34.C's without_dependent_base::A::f and with_dependent_base::A::f)
+                (doseq [m (:inner n)] (body! m (str path "(template)::")))
                 (stmt! n)))
             (block! [^java.util.HashMap r stmts]
               (doseq [st stmts] (in-block! r st)))
             (in-block! [^java.util.HashMap r st]
               (case (:kind st)
                 "DeclStmt" (doseq [d (:inner st)]
-                             (if (= "NativeDecline" (:kind d)) (poison! r d) (do (enter! r :block d "(local)::") (body! d "(local)::")))
+                             (if (= "NativeDecline" (:kind d)) (poison! r d) (do (enter! r :block d @local-path) (body! d @local-path)))
                              ;; (cpp-sema-tmpl: a decomposition's bindings, the conflict rule's)
                              (when (= "DecompositionDecl" (:kind d))
-                               (doseq [b (:inner d) :when (and (map? b) (= "BindingDecl" (:kind b)))] (enter! r :block b "(local)::"))))
+                               (doseq [b (:inner d) :when (and (map? b) (= "BindingDecl" (:kind b)))] (enter! r :block b @local-path))))
                 "CompoundStmt" (block! (java.util.HashMap.) (:inner st))
                 ("ForStmt" "IfStmt" "WhileStmt" "SwitchStmt" "CXXForRangeStmt" "CXXCatchStmt")
                 (let [c (java.util.HashMap.)]
                   (doseq [x (:inner st)]
                     (cond (= "DeclStmt" (:kind x)) (in-block! c x)
-                          (= "VarDecl" (:kind x)) (do (enter! c :block x "(local)::") (body! x "(local)::"))
+                          (= "VarDecl" (:kind x)) (do (enter! c :block x @local-path) (body! x @local-path))
                           (= "CompoundStmt" (:kind x)) (block! (java.util.HashMap. c) (:inner x))
                           :else (stmt! x))))
                 "NativeDecline" nil
@@ -607,7 +615,7 @@
                 (map? x) (case (:kind x)
                            "CompoundStmt" (block! (java.util.HashMap.) (:inner x))
                            "LambdaExpr" (doseq [y (:inner x)] (when-not (= "CXXRecordDecl" (:kind y)) (stmt! y)))
-                           ("CXXRecordDecl" "FunctionDecl" "CXXMethodDecl") (body! x "(local)::")
+                           ("CXXRecordDecl" "FunctionDecl" "CXXMethodDecl") (body! x @local-path)
                            (doseq [[k v] x :when (and (not= k :_ent) (coll? v))] (stmt! v)))
                 (sequential? x) (doseq [y x] (stmt! y))
                 :else nil))]
@@ -885,6 +893,10 @@
    [:member #"^codegen: member of a non-class" "member reference base type is not a structure or union"]
    [:call #"^codegen: missing argument" "too few arguments to function call"]
    [:call #"^codegen: call of a non-function" "called object type is not a function or function pointer"]
+   ;; (cpp-sema-body: a qualified destructor name called with no object, arbace.cpp.sema's name-expr)
+   [:call #"^codegen: cannot call member function '[^']*~[^']*' without object" "cannot call member function without object"]
+   ;; (cpp-sema-body: typeid of a qualified function type or a pointer to one, arbace.cpp.sema's CXXTypeidExpr)
+   [:rtti #"^codegen: typeid of an invalid use of qualified function type" "invalid use of qualified function type"]
    [:deref #"^codegen: \* of a non-pointer" "indirection requires pointer operand"]
    ;; (CP291 (a): [temp.variadic]/12, a unary fold of an empty pack over an operator with no fallback value)
    [:fold #"^codegen: a unary fold expression with an empty expansion" "unary fold expression has empty expansion for operator"]
@@ -5200,6 +5212,8 @@
 
 (def checks (atom [type-exprs undeclared redefinitions gnu-attrs constexpr-bodies constexpr-redecls jumps coroutines template-heads exception-specs unions nsdmi-uses linkage-conflicts alloc-templates tparam-shadows undeduced-uses friend-default-targs auto-void-returns unexpanded-packs builtin-fp-args reinterpret-prvalues gnu-rules changes-meaning eh-runtime musttail flexible-arrays unavailable trait-signatures pragmas labels-as-values case-values stmt-expr-constexpr gnu-asm gnu-packed gnu-interface object-sizes vla-types operand-types fixed-point-literals gnu-inline-and-abi va-arg-pack read-only-modify constexpr-options satisfaction-changes old-inheriting-ctors builtin-operator-new invocable-traits error-attr-calls builtin-values builtin-launder coroutine-handle-interface integer-pack atomic-builtin-args abi-vector-manglings]))
 
+
+
 ;; ---------------------------------------------------------------------------------------------
 ;; cpp-diag-b (2026-11-22): the checks of the burst's stream cpp-diag-b, appended to `checks` (each rule from the standard, GCC's
 ;; manual for its words; no GCC code read)
@@ -5210,6 +5224,179 @@
   (let [f (or (get-in n [:loc :file]) (get-in n [:loc :expansionLoc :file]) (get-in n [:range :begin :file]))
         o (or (get-in n [:loc :offset]) (get-in n [:loc :expansionLoc :offset]) (get-in n [:range :begin :offset]))]
     (when (and o (or (nil? f) (= f main))) (long o))))
+
+;; cpp-sema-body: [temp.explicit]/3 with [temp.names]/1 and [temp.arg.general]/4: an explicit instantiation `template X<args>::m...;`
+;; whose template-id's name X is a class the file defines as no template (GCC's "'A' is not a template", template/explicit6.C's
+;; `template A<>::A();`), or a class template whose parameters the written arguments do not fill (no pack, the parameters without a
+;; default more than the arguments, or fewer parameters: GCC's "wrong number of template arguments", template/dtor3.C's `template
+;; A<>::~A();` of `template<int> struct A`). Read off the main file's line, at the name.
+
+(defn explicit-inst-ids
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))
+        mine (filter #(mine-at % main) tops)
+        tmpls (group-by :name (filter #(= "ClassTemplateDecl" (:kind %)) tops))
+        plain (set (keep #(when (and (= "CXXRecordDecl" (:kind %)) (string? (:name %))) (:name %)) mine))
+        m (re-matcher #"(?m)^[ \t]*template[ \t]+(?!<)(?:[^;{}()<>\n]*?\s)?([A-Za-z_]\w*)\s*<([^<>;{}()]*)>\s*::" src)]
+    (while (.find m)
+      (let [x (.group m 1) args (str/trim (.group m 2)) o (.start m 1)
+            n (if (= "" args) 0 (count (str/split args #",")))]
+        (cond
+          (and (contains? plain x) (not (contains? tmpls x)))
+          (let [[l c] (line-col starts o)] (.add out {:line l :col c :kind :error :rule :explicit-inst :msg (str "'" x "' is not a template")}))
+          (= 1 (count (get tmpls x)))
+          (let [ps (filter #(#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) (:inner (first (get tmpls x))))
+                req (count (remove #(seq (filter map? (:inner %))) ps))]
+            (when (and (seq ps) (not-any? :isParameterPack ps) (or (< n req) (> n (count ps)))
+                       (not (some #(re-find #"\.\.\." (str (get-in % [:type :qualType]))) ps)))
+              (let [[l c] (line-col starts o)]
+                (.add out {:line l :col c :kind :error :rule :explicit-inst
+                           :msg (str "wrong number of template arguments (" n ", should be " (if (= req (count ps)) req (str "at least " req)) ")")}))))
+          :else nil)))
+    (vec out)))
+
+(swap! checks conj explicit-inst-ids)
+
+;; cpp-sema-body: [temp.res.general]/6 with [class.mfct]/1-2, [class.mem.general]/? and [basic.def]/5: a template member's
+;; definition outside its class, `template <class T> X<T>::...::m ...`, whose nested-name-specifier is non-dependent in what it
+;; names: X a class template the file never defines (an incomplete class, [temp.inst]/2: GCC's "invalid use of incomplete type",
+;; template/crash102.C's `A < T >::B::~B ()`), or X's member N named after it a typedef of a type that is no class
+;; (template/error37.C's `A<N>::T::foo` of `typedef int T;`), or a member class X's definition declares and nothing defines
+;; (parse/crash6.C's `struct O<T>::I::S`). At the declaration's name.
+
+(defn ool-template-qualifiers
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))
+        tmpls (group-by :name (filter #(= "ClassTemplateDecl" (:kind %)) tops))
+        aliases (group-by :name (filter #(= "TypeAliasTemplateDecl" (:kind %)) tops))
+        defined? (fn [nm] (or (some (fn [t] (some #(and (= "CXXRecordDecl" (:kind %)) (:completeDefinition %)) (:inner t))) (get tmpls nm))
+                              (some #(and (#{"ClassTemplatePartialSpecializationDecl" "ClassTemplateSpecializationDecl"} (:kind %)) (= nm (:name %))) tops)
+                              (re-find (re-pattern (str "\\b(?:struct|class|union)\\s+" (java.util.regex.Pattern/quote nm) "\\s*<[^;{}]*>\\s*(?:\\{|:(?!:))")) src)))
+        pattern (fn [nm] (some (fn [t] (some #(when (and (= "CXXRecordDecl" (:kind %)) (:completeDefinition %)) %) (:inner t))) (get tmpls nm)))
+        at! (fn [o msg] (let [[l c] (line-col starts (long o))] (.add out {:line l :col c :kind :error :rule :ool-qualifier :msg msg})))]
+    (doseq [n tops
+            :let [d (cond (#{"CXXMethodDecl" "CXXDestructorDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind n)) n
+                          (= "ClassTemplateDecl" (:kind n)) (first (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)))
+                          :else nil)
+                  b (when (= main (get-in n [:range :begin :file])) (get-in n [:range :begin :offset]))
+                  o (when d (mine-at {:loc (:loc d)} main))]
+            :when (and d b o (< (long b) (long o)) (<= (long o) (count src)))]
+      (let [t (subs src (int b) (int o))
+            m (re-find #"([A-Za-z_]\w*)\s*<([^<>;{}]*)>\s*::\s*((?:[A-Za-z_]\w*\s*::\s*)*)(~\s*)?$" t)]
+        (when (and m (or (re-find #"^\s*template\s*<" t) (and (integer? (:_qtmpl n)) (pos? (long (:_qtmpl n))))))
+          (let [[_ x args rest] m
+                parts (vec (remove str/blank? (map str/trim (str/split (str rest) #"::"))))]
+            ;; (an alias template whose type is a reference, a pointer or a scalar names no class, [temp.alias]/2: cpp0x/
+            ;; alias-decl-68.C's `bar<T>::bar` of `using bar = const T&;`)
+            (when (and (not (contains? tmpls x)) (= 1 (count (get aliases x))))
+              (let [a (first (filter #(= "TypeAliasDecl" (:kind %)) (:inner (first (get aliases x)))))
+                    at (str (get-in a [:type :qualType]))]
+                (when (or (re-find #"[&*]\s*$" at)
+                          (re-matches #"(?:(?:unsigned|signed|const|volatile|short|long)\s+)*(?:int|char|bool|float|double|void|long|short|unsigned)" at))
+                  (at! o (str "'" x "<" (str/trim args) ">' is not a class, struct, or union type")))))
+            (when (contains? tmpls x)
+              (if-not (defined? x)
+                (at! o (str "invalid use of incomplete type '" x "<" (str/trim args) ">'"))
+                (when-let [r (when (seq parts) (pattern x))]
+                  (let [nm (first parts)
+                        mem (some #(when (= nm (:name %)) %) (:inner r))]
+                    (cond
+                      (and (#{"TypedefDecl" "TypeAliasDecl"} (:kind mem))
+                           (re-matches #"(?:(?:unsigned|signed|const|volatile|short|long)\s+)*(?:int|char|bool|float|double|void|long|short|unsigned)\s*[*&]*\s*" (str (get-in mem [:type :qualType]))))
+                      (at! o (str "'" x "<" (str/trim args) ">::" nm "' is not a class, struct, or union type"))
+                      (and (= "CXXRecordDecl" (:kind mem)) (not (:completeDefinition mem))
+                           (not (some #(and (= "CXXRecordDecl" (:kind %)) (= nm (:name %)) (:completeDefinition %)) (:inner r)))
+                           (= 1 (count parts))
+                           (not (re-find (re-pattern (str "\\b(?:struct|class|union)\\s+" (java.util.regex.Pattern/quote x) "\\s*<[^;{}]*>\\s*::\\s*"
+                                                           (java.util.regex.Pattern/quote nm) "\\s*(?:\\{|:(?!:))")) src)))
+                      (at! o (str "invalid use of incomplete type '" x "<" (str/trim args) ">::" nm "'"))
+                      :else nil)))))))))
+    (vec (distinct out))))
+
+(swap! checks conj ool-template-qualifiers)
+
+;; cpp-sema-body: [temp.res.general]/6 with [temp.dep.type]/1-2 and [class.member.lookup]: in a class template's definition a
+;; name looked up in the current instantiation -- `A::x` by its injected-class-name, `this->x`, `o.x` of a parameter of type
+;; A<T>& -- that no member of it declares, the class having no base (so no dependent base the lookup could reach later), names
+;; nothing in any instantiation: GCC's "'x' is not a member of 'A<T>'" and "'class A<T>' has no member named 'x'", at the
+;; definition (template/non-dependent34.C). The class's members as declared anywhere in it (a complete-class context); a class
+;; with a using-declaration, a base, a friend class or an anonymous member not judged. A member function's local class is a
+;; class of its own, `this` in its members naming it.
+
+(defn current-inst-members
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        at! (fn [n msg] (when-let [o (mine-at n main)] (let [[l c] (line-col starts o)] (.add out {:line l :col c :kind :error :rule :current-inst :msg msg}))))
+        ;; the member names of a class definition, or nil when it is not judged
+        members (fn [r]
+                  (when (and (:completeDefinition r) (empty? (:bases r)) (vector? (:inner r)))
+                    (let [ms (:inner r)]
+                      (when-not (some #(or (#{"UsingDecl" "UsingShadowDecl" "UsingEnumDecl" "NativeDecline" "IndirectFieldDecl"} (:kind %))
+                                           (and (= "CXXRecordDecl" (:kind %)) (not (seq (:name %))))
+                                           (and (= "FriendDecl" (:kind %)) (some (fn [k] (= "CXXRecordDecl" (:kind k))) (:inner %))))
+                                      ms)
+                        (into #{} (concat (keep #(when (string? (:name %)) (:name %)) ms)
+                                          (for [e ms :when (and (= "EnumDecl" (:kind e)) (not (:scopedEnumTag e)))
+                                                k (:inner e) :when (string? (:name k))] (:name k))))))))
+        ok-name? (fn [nm] (and (string? nm) (re-matches #"[A-Za-z_]\w*" nm)))]
+    (letfn [(body [x cls tn self]
+              ;; x: a function's body subtree; cls: the member names of the class `this` names; tn: the template's name; self: the
+              ;; template's own members; the parameters of the injected type, by name
+              (cond
+                (map? x)
+                (case (:kind x)
+                  "CXXRecordDecl" (rec x tn self)
+                  ("CXXDependentScopeMemberExpr" "MemberExpr")
+                  (let [b (first (filter map? (:inner x))) nm (or (:member x) (:name x))]
+                    (when (and cls (map? b) (= "CXXThisExpr" (:kind b)) (ok-name? nm) (not (contains? cls nm)))
+                      (at! x (str "no member named '" nm "' in the current instantiation")))
+                    (when (and self (map? b) (= "DeclRefExpr" (:kind b)) (empty? (:qualifier b)) (contains? (:selfp self) (get-in b [:referencedDecl :name]))
+                               (ok-name? nm) (not (contains? (:names self) nm)))
+                      (at! x (str "no member named '" nm "' in the current instantiation")))
+                    (doseq [y (:inner x)] (body y cls tn self)))
+                  "DeclRefExpr"
+                  (let [nm (get-in x [:referencedDecl :name])]
+                    (when (and self (= [tn] (:qualifier x)) (ok-name? nm) (not (contains? (:names self) nm)))
+                      (at! x (str "'" nm "' is not a member of the current instantiation")))
+                    (doseq [y (:inner x)] (body y cls tn self)))
+                  (doseq [[k v] x :when (and (not= k :_ent) (coll? v))] (body v cls tn self)))
+                (sequential? x) (doseq [y x] (body y cls tn self))
+                :else nil))
+            (fns [r cls tn self]
+              (doseq [m (:inner r)]
+                (case (:kind m)
+                  ("CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl")
+                  (let [selfp (when self (set (keep #(when (and (= "ParmVarDecl" (:kind %)) (string? (:name %))
+                                                                 (contains? (:types self) (str/replace (str (get-in % [:type :qualType])) #"\s+" "")))
+                                                        (:name %))
+                                                     (:inner m))))
+                        self (when self (assoc self :selfp (or selfp #{})))]
+                    (doseq [b (:inner m) :when (= "CompoundStmt" (:kind b))] (body b cls tn self)))
+                  "CXXRecordDecl" (rec m tn self)
+                  nil)))
+            (rec [r tn self]
+              ;; a class inside the template: its own members name `this`; unjudged, its `this` nothing
+              (fns r (members r) tn self))]
+      (doseq [n (:nodes u)]
+        (letfn [(top [n]
+                  (case (:kind n)
+                    ("NamespaceDecl" "LinkageSpecDecl") (doseq [m (:inner n)] (top m))
+                    "ClassTemplateDecl"
+                    (let [r (first (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)))
+                          ps (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) %) (:inner n))]
+                      (when (and r (mine-at n main) (string? (:name r)) (every? #(string? (:name %)) ps)
+                                 (not-any? #(or (:isParameterPack %) (:_pexp %)) ps))
+                        (when-let [names (members r)]
+                          (let [inj (str (:name r) "<" (str/join "," (map :name ps)) ">")
+                                self {:names names :types #{(str inj "&") (str "const" inj "&") (str (:name r) "&") (str "const" (:name r) "&")}}]
+                            (fns r names (:name r) self)))))
+                    nil))]
+          (top n))))
+    (vec (distinct out))))
+
+(swap! checks conj current-inst-members)
 
 ;; [basic.scope.block]/2: a declaration binding a name in the block scope of a function body's, a function-try-block's or its
 ;; handlers', a lambda's compound-statement, or of a selection or iteration statement's substatement (not itself one) conflicts
@@ -5482,10 +5669,22 @@
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)]
     (doseq [n (:nodes u)
-            :when (and (map? n) (= "ExplicitInstantiationDecl" (:kind n)))
+            ;; (cpp-sema-body: and an explicit specialization, `template<>` before the declaration, [temp.expl.spec]/1 with
+            ;; [dcl.fct]/22: cpp1y/pr58637.C's `template<> void foo(auto);`)
+            :let [spec? (and (map? n) (= "FunctionDecl" (:kind n)) (= 0 (:_qtmpl n))
+                             (let [b (get-in n [:range :begin :offset])]
+                               (and (integer? b) (<= 0 (long b) (.length src))
+                                    (or (re-find #"template\s*<\s*>\s*$" (subs src (max 0 (- (long b) 60)) (long b)))
+                                        (re-find #"^\s*template\s*<\s*>" (subs src (long b) (min (.length src) (+ (long b) 60))))))))
+                  pre (and spec? (not (re-find #"^\s*template\s*<\s*>" (subs src (long (get-in n [:range :begin :offset])) (min (.length src) (+ (long (get-in n [:range :begin :offset])) 60))))))]
+            :when (and (map? n) (or spec? (= "ExplicitInstantiationDecl" (:kind n))))
             :let [b (get-in n [:range :begin :offset]) e (get-in n [:range :end :offset])]
             :when (and b e (= main (or (get-in n [:range :begin :file]) main)) (<= 0 (long b) (long e) (dec (.length src))))
             :let [t (subs src (long b) (inc (long e)))
+                  ;; (the explicit specialization read as an explicit instantiation's text: `template ` for its `template<>`)
+                  hm (when spec? (re-find #"^\s*template\s*<\s*>" t))
+                  t (cond pre (str "template " t) hm (str "template " (subs t (count hm))) :else t)
+                  b (cond pre (- (long b) 9) hm (+ (long b) (- (count hm) 9)) :else b)
                   ;; (the declarator's parameter list: the first parenthesis after the name, its text up to its close)
                   m (re-matcher #"(?s)^\s*(?:extern\s+)?template\s+[^<(;{]*?\(([^()]*)\)" t)]
             :when (.find m)
@@ -6173,8 +6372,22 @@
                             (cond (some #(= :no %) all) (if (some nil? all) nil :no)
                                   (every? #(= :yes %) all) :yes
                                   :else nil)))))))]
+    ;; (cpp-sema-body: not a block-scope variable of a template's definition -- a function body's, which GCC checks at the
+    ;; instantiation alone, the instance's own analysis judging it there: template/non-dependent26.C's `const int n;` in g()
+    ;; never instantiated; a class template's static data member still judged at the definition, cpp1z/inline-var2.C's var38)
+    (let [in-tmpl (java.util.IdentityHashMap.)]
+      (letfn [(w [x tm blk]
+                (cond (map? x) (let [tm (or tm (= "FunctionTemplateDecl" (:kind x)) (= "ClassTemplateDecl" (:kind x))
+                                            (= "ClassTemplatePartialSpecializationDecl" (:kind x)))
+                                     blk (or blk (and tm (= "CompoundStmt" (:kind x))))]
+                                 (when (and tm blk (= "VarDecl" (:kind x))) (.put in-tmpl x true))
+                                 (doseq [[kk v] x :when (and (not= kk :_ent) (or (map? v) (vector? v)))] (w v tm blk)))
+                      (vector? x) (doseq [y x] (w y tm blk))
+                      :else nil))]
+        (w (:nodes u) false false))
     (walk-nodes (fn [n parent]
                   (when (and (= "VarDecl" (:kind n)) (string? (:name n)) (not (:init n))
+                             (not (.containsKey in-tmpl n))
                              (not (#{"extern"} (:storageClass n)))
                              ;; (cpp-decl2: an inline static data member's declaration in its class is its definition, [dcl.inline]/?
                              ;; with [class.static.data]/4: cpp1z/inline-var2.C's `static inline const int var25;`)
@@ -6191,7 +6404,7 @@
                           (when-let [o (mine-at n main)]
                             (let [[l c] (line-col starts o)]
                               (.add out {:line l :col c :kind :error :rule :uninit-const :msg (str "uninitialized 'const " (:name n) "'")}))))))))
-                (:nodes u) nil)
+                (:nodes u) nil))
     (vec out)))
 
 (swap! checks conj uninit-consts)
@@ -6507,6 +6720,10 @@
    [:type #"^codegen: arithmetic on two vectors of different types" "invalid operands to binary expression (vectors of different types)"]
    [:new-array #"^codegen: size of array is negative \(a new-expression's" "size of array is negative"]
    [:redecl #"^codegen: redeclaration of '.*' may not have default arguments" "redeclaration may not have default arguments"]
+   ;; (cpp-sema-body: [temp.param]/12, arbace.cpp.template's declare-template)
+   [:redecl #"^codegen: redefinition of default argument for '" "redefinition of default argument"]
+   ;; (cpp-sema-body: a pointer variable's value as a pointer parameter's argument, arbace.cpp.template's decl-arg)
+   [:template #"^codegen: '.*' is not a valid template argument of the pointer parameter" "is not a valid template argument"]
    [:ptr-int-cmp #"^codegen: ISO C\+\+ forbids comparison between pointer and integer" "comparison between pointer and integer"]
    [:mptr-base #"^codegen: (pointer to member conversion via virtual base|'.*' is an (ambiguous|inaccessible) base of)" "invalid pointer to member conversion"]
    [:init #"^codegen: a reference from arguments" "invalid value-initialization of reference type"]])
@@ -7634,6 +7851,15 @@
                                      (let [o (get-in n [:range :begin :offset])]
                                        (when (and o (< (+ (long o) 4) n-src) (.startsWith src "auto" (int o)))
                                          (at! n o (str "'auto" (if (= "InitListExpr" (:kind (first (:inner n)))) "{x}" "(x)") "' only available with '-std=c++23' or '-std=gnu++23'")))))
+           ;; (cpp-sema-body: and an array bound's auto(x) in a member's or variable's declarator, which the parser keeps in the
+           ;; declared type's text, no expression node: cpp0x/auto25.C's `int a[auto(1)];` in a class template)
+           ("FieldDecl" "VarDecl")
+           (when (and (< year 23) (re-find #"\[\s*auto\s*[({]" (str (get-in n [:type :qualType]))))
+             (let [b (get-in n [:range :begin :offset]) e (get-in n [:range :end :offset])]
+               (when (and b e (< (long b) (long e) n-src))
+                 (let [m (re-matcher #"\[\s*(auto)\s*([({])" (subs src (long b) (min n-src (inc (long e)))))]
+                   (when (.find m)
+                     (at! n (+ (long b) (.start m 1)) (str "'auto" (if (= "{" (.group m 2)) "{x}" "(x)") "' only available with '-std=c++23' or '-std=gnu++23'")))))))
            "LambdaExpr" (when (< year 20)
                           (let [o (get-in n [:range :begin :offset])]
                             (when (and o (= main (get-in n [:range :begin :file])))
