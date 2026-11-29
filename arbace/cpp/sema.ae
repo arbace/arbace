@@ -1478,6 +1478,9 @@
                                      (and (re-find #"^codegen: (division by zero|overflow in a floating-integral conversion) in a constant expression" (str (ex-message x)))
                                           (nil? (some-> *at* deref)))
                                      (throw (ex-info "codegen: size of array is not an integral constant-expression" {:codegen/refused :array-bound}))
+                                     ;; (cpp-sema-rest5: an object read outside its lifetime, ce-call-fn's: cpp0x/constexpr-48324.C)
+                                     (re-find #"^not a constant: accessing an object outside its lifetime" (str (ex-message x)))
+                                     (throw (ex-info "codegen: size of array is not an integral constant-expression" {:codegen/refused :array-bound}))
                                      ;; (cpp-read-tail4: a name a static data member's initializer names undeclared, reported at that
                                      ;; initializer -- its own error, at its own node --, then the bound no constant expression,
                                      ;; [dcl.array]/1 with [expr.const]/5: GCC's two errors, parse/crash36.C's `int x[A <int>::i];`)
@@ -8507,7 +8510,13 @@
              (let [xs (mapv #(ce-store (:of u) (ce-eval % env)) (:items i))]
                (into xs (repeat (- (long (:n u)) (count xs)) (ce-zero-of (:of u)))))
              (not-constant "a vector's initializer"))
-      :none (if cls? {::cls (:id u)} 0)
+      :none (do ;; (cpp-sema-rest5, the checker: an inherited constructor's call evaluates the base constructor's arguments,
+                ;; its default arguments among them, [class.inhctor.init]/1 with [expr.call]/7: a default argument no constant
+                ;; expression makes the initialization none; cpp0x/constexpr-inhctor1.C's `constexpr B b(0);` of `A(int, int = i)`)
+                (when (and (checking?) (:cx-inh-args i))
+                  (doseq [[pt a] (map vector (:ps (:ty (fnd (:cx-inh-fn i)))) (:cx-inh-args i))]
+                    (ce-init pt a env)))
+                (if cls? {::cls (:id u)} 0))
       ;; (cpp-rt-own2: an array of characters from a string literal, its code units and zeros to its bound, [dcl.init.string]:
       ;; <charconv>'s `constexpr unsigned char __lower_letters[27] = "abcdefghijklmnopqrstuvwxyz";` in _S_make_table())
       :string (if (and u (abi/arr? u))
@@ -8552,9 +8561,19 @@
     (when-not (:constexpr f) (not-constant "a call of " (:name f)))
     (when-not (:tbody f) (when (:body f) (analyze-fn! (:id f))))
     (let [f (fnd fid)]
-      (binding [*ce-steps* (atom 0) *ce-manifest* true]
+      (binding [*ce-steps* (atom 0) *ce-manifest* true
+                ;; (cpp-sema-rest5, the checker: the temporaries' lifetimes kept, a return statement's ending at its end)
+                *ce-temps* (if (checking?) (or *ce-temps* (atom [])) *ce-temps*)
+                *ce-dead* (if (checking?) (or *ce-dead* (atom #{})) *ce-dead*)]
         (let [env (assoc (into {} (map (fn [pid a] [pid (atom (if (and (map? a) (contains? a ::cls)) a (ce-wrap (:ty (var* pid)) a)))]) (:params f) args)) ::ret (:ret (:ty f)))
-              r (ce-exec (:tbody f) env)]
+              r (ce-exec (:tbody f) env)
+              ;; (cpp-sema-rest5, the checker: a function returning a reference to a scalar, its object's value read, [conv.lval]:
+              ;; one whose lifetime ended -- a temporary of the return statement, not extended by the returned reference,
+              ;; [class.temporary]/6.11 -- no constant expression, [expr.const]/5.8 (ce-get's); cpp0x/constexpr-48324.C's
+              ;; `return S(i).val;` as an array bound)
+              r (if (and (checking?) (= :ret (first r)) (ce-loc? (second r)) (abi/ref? (:ret (:ty f))) (abi/scalar? (abi/unq (abi/non-ref (:ret (:ty f))))))
+                  [:ret (ce-get (second r))]
+                  r)]
           (if (and (= :ret (first r)) (not (ce-ptr? (second r))) (not (map? (second r)))) (ce-wrap (:ret (:ty f)) (second r)) (not-constant "no return")))))))
 
 (def ^:dynamic *ce-object-manifest* true)
@@ -8682,6 +8701,13 @@
       (and (checking?) (= :fnset (:op e)) (or (:obj e) (:implicit-this e)) (seq (:fns e)) (empty? (:tmpls e))
            (every? #(let [f (fnd %)] (and f (:cls f) (not (:static f)) (#{:method :conv} (:kind f)))) (:fns e)))
       (fail :expr "invalid use of non-static member function '" (:name (fnd (first (:fns e)))) "'")
+      ;; (cpp-sema-rest5: the same of a member function template's name, with or without its template arguments, through an
+      ;; object -- [expr.ref]/6.3.2 for each specialization, a non-static member function -- with no target type to choose one
+      ;; ([over.over]/1): `c.f;`, `c.f<int> == 1`, other/component1.C)
+      (and (checking?) (= :fnset (:op e)) (:obj e) (:member-access e) (seq (:tmpls e)) (:tmpl-pattern @hooks)
+           (every? #(let [f (fnd %)] (and f (:cls f) (not (:static f)) (#{:method :conv} (:kind f)))) (:fns e))
+           (every? #(let [pn ((:tmpl-pattern @hooks) %)] (and (map? pn) (= "CXXMethodDecl" (:kind pn)) (not= "static" (:storageClass pn)))) (:tmpls e)))
+      (fail :expr "invalid use of non-static member function '" (:name e) "'")
       (= :fnset (:op e)) (if-let [f (fn-matching e nil)] {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} e)
       (= :mptr-fnset (:op e)) (if (= 1 (count (:fns e))) (mptr-fn-node (first (:fns e))) e)
       (abi/arr? t) {:op :decay :e e :ty (abi/ptr (:of t)) :cat :pr}
@@ -11486,7 +11512,11 @@
               (let [g (fnd g)] (when (and g (or (copy-ctor? g m) (move-ctor? g m))) (cx-nx-needed! g))))))
         (cond
           (= ::inherited fid) {:i :none}
-          (and (checking?) (some #{fid} inh)) (do (cx-ctor-access! ctx {:i :ctor :fn fid}) (cx-inherited-deleted! id fid) {:i :none})
+          (and (checking?) (some #{fid} inh)) (do (cx-ctor-access! ctx {:i :ctor :fn fid}) (cx-inherited-deleted! id fid)
+                                                  ;; (cpp-sema-rest5: the base constructor's arguments, its default arguments among
+                                                  ;; them, kept for a constant evaluation, ce-init's :none: [class.inhctor.init]/1)
+                                                  (let [as (try (call-args (fnd fid) args ctx) (catch arbace.lang.ExceptionInfo _ nil))]
+                                                    (cond-> {:i :none} (seq as) (assoc :cx-inh-fn fid :cx-inh-args as))))
           ;; (CP330 (a), the code generator: the class's inheriting constructor for the chosen base constructor, called
           ;; with the arguments as that constructor's own would be, [class.inhctor.init]/1)
           ;; (a constructor inherited through a base that inherits it: that base's inheriting constructor first, cpp-s4)
@@ -18777,6 +18807,12 @@
           (and (= :fnset (:op x)) (seq (:fns x)) (empty? (:tmpls x)) (:obj x)
                (every? #(let [f (fnd %)] (and f (:cls f) (not (:static f)) (#{:method :conv} (:kind f)))) (:fns x)))
           (fail :expr "invalid use of non-static member function '" (:name (fnd (first (:fns x)))) "'")
+          ;; (cpp-sema-rest5: a member function template's name through an object too, its template arguments or not; rv's
+          ;; rule: other/component1.C's `c.f;`, `c.f<int>;`)
+          (and (= :fnset (:op x)) (:obj x) (:member-access x) (seq (:tmpls x)) (:tmpl-pattern @hooks)
+               (every? #(let [f (fnd %)] (and f (:cls f) (not (:static f)) (#{:method :conv} (:kind f)))) (:fns x))
+               (every? #(let [pn ((:tmpl-pattern @hooks) %)] (and (map? pn) (= "CXXMethodDecl" (:kind pn)) (not= "static" (:storageClass pn)))) (:tmpls x)))
+          (fail :expr "invalid use of non-static member function '" (:name x) "'")
           (and (= :fnset (:op x)) (> (count (:fns x)) 1) (empty? (:tmpls x)) (not (:obj x)) (#{"DeclRefExpr"} (:kind n))
                (every? #(let [f (fnd %)] (and f (not (:cls f)))) (:fns x)))
           (fail :overload-addr "statement cannot resolve address of overloaded function '" (:name (fnd (first (:fns x)))) "'")
@@ -20292,6 +20328,13 @@
       ;; diagnostic/constexpr3.C's `constexpr const int *p = &i;` of a constexpr local i)
       (when (and (ce-loc? r) (::lvar r) (:name (var* (::lvar r))))
         (cx-sure-error! v (ex-info (str "not a constant: pointer to '" (:name (var* (::lvar r))) "' is not a constant expression") {:codegen/not-constant true :cx/sure true})))))
+  ;; (cpp-sema-rest5: an inherited constructor's, its base constructor's arguments evaluated, ce-init's :none: the object's own
+  ;; value not judged, the base constructor not modelled there)
+  (when (and (checking?) (or (:cx-constexpr v) (:cx-constinit v)) (= :none (:i i)) (:cx-inh-args i)
+             (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))
+    (try (binding [*ce-manifest* true *ce-point* (:cx-range v) *ce-steps* (atom 0) *ce-wide* true *ce-const* (atom #{}) *ce-pos* (atom nil) *ce-dead* (atom #{}) *ce-temps* (atom [])]
+           (ce-init (:ty v) i {}))
+         (catch arbace.lang.ExceptionInfo x (cx-sure-error! v x))))
   ;; (h-cpp-consteval: a class object's initializer too, its constructor's evaluation: [dcl.constexpr]/10's full-expression)
   (when (and (checking?) (or (:cx-constexpr v) (:cx-constinit v)) (#{:ctor :zero-then :list :copy :expr} (:i i))
              (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))

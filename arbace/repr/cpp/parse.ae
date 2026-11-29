@@ -768,7 +768,10 @@
                                      ;; before C++20 too, as clang's extension (ext_adl_only_template_id): a call's template-id
                                      (and first? (not member) (or (nil? e) (and (= :fn (:k e)) (not (:tmpl e))))
                                           (t= (tok-at p (inc (long lt))) "("))
-                                     (and member (contains? ^HashSet (stv p MTMPL) s) (t= (tok-at p (inc (long lt))) "("))))
+                                     ;; (cpp-sema-rest5: or a token no expression continues with after a `>`, `)`, `;`, `,`, `==` or `!=`:
+                                     ;; `(c.f<int>) (2)`, `c.f<int>;` of a member template f, [temp.names]/3; other/component1.C)
+                                     (and member (contains? ^HashSet (stv p MTMPL) s)
+                                          (let [^T nt (tok-at p (inc (long lt)))] (or (t= nt "(") (t= nt ")") (t= nt ";") (t= nt ",") (t= nt "==") (t= nt "!="))))))
                    ;; (cpp-sema-tmpl: from C++20 ([temp.names]/3, P0846), an unqualified name lookup finds functions alone for
                    ;; followed by < is a template-name, the < a template argument list's: none closing it, `f < a;` of a function f,
                    ;; is GCC's "invalid template-argument-list" error, at the name; cpp2a/fn-template2.C)
@@ -2433,7 +2436,21 @@
                         (adv! p) (node p "CXXThisExpr" b b {}))
       (t= t "(")
       (cond
-        (is-at? p 1 "{") (do (adv! p) (let [c (binding [*in-if* false] (parse-compound-stmt p))] (expect! p ")") (node p "StmtExpr" b (last-ix p) {:inner [c]})))
+        (is-at? p 1 "{") (do ;; (cpp-sema-rest5: the GCC manual's "Statements and Declarations in Expressions" are a GNU extension,
+                             ;; which -Wpedantic diagnoses ("Options to Request or Suppress Warnings": "all the warnings demanded by
+                             ;; strict ISO C and ISO C++ ... forbidden extensions"): GCC's pedwarn "ISO C++ forbids braced-groups within
+                             ;; expressions", at the parenthesis, none after __extension__ (in the expression or before the
+                             ;; declaration); parse/template22.C, template24.C's `A<({})>`)
+                             (when (and (not (skim? p)) (main-tok? p b)
+                                        (not (loop [i (dec (long b)) k 0]
+                                               (if (or (neg? i) (> k 64))
+                                                 false
+                                                 (let [^T t (tok-at p i)]
+                                                   (cond (or (t= t ";") (t= t "}") (t= t "{")) false
+                                                         (t= t "__extension__") true
+                                                         :else (recur (dec i) (inc k))))))))
+                               (soft-diag! p b "pedantic-w: ISO C++ forbids braced-groups within expressions"))
+                             (adv! p) (let [c (binding [*in-if* false] (parse-compound-stmt p))] (expect! p ")") (node p "StmtExpr" b (last-ix p) {:inner [c]})))
         ;; a fold expression: an operator then ... (or ... then an operator) at the parentheses' level
         (let [e (do (let [s0 (ix p)] (skip-balanced! p) (let [e (dec (ix p))] (seek! p s0) e)))]
           (loop [j (inc b) d 0]
