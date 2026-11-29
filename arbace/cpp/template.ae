@@ -1375,6 +1375,10 @@
             (when (some #(and (= :type (:e %)) (abi/class? (abi/unq (:ty %)))) (sema/lookup scope cn))
               (throw (ex-info (str "codegen: could not convert an expression of type " cn " to a pointer in a converted constant expression (a class prvalue before C++17)")
                               {:codegen/refused :conversion :cx/sure-drop true}))))
+        ;; (cpp-sema-inst, the checker: before C++20 a lambda-expression appears in no template-argument ([expr.prim.lambda.general]/2
+        ;; of C++17): GCC's "lambda-expression in template-argument only available with -std=c++20"; cpp0x/lambda/lambda-conv15.C)
+        _ (when (and (sema/checking?) (< (long sema/*cxx-year*) 20) (re-matches #"\[[^\]]*\]\s*(\([^()]*\))?\s*(mutable\s*)?\{.*\}" text))
+            (throw (ex-info "codegen: lambda-expression in template-argument only available from C++20" {:codegen/refused :template :cx/sure-drop true})))
         amp (str/starts-with? text "&")
         nm (str/trim (if amp (subs text 1) text))]
     ;; (cpp-sema-body, the checker: [temp.arg.nontype]/3 (C++17 [temp.arg.nontype]/2's string literal), a predefined __func__,
@@ -1475,7 +1479,16 @@
                      ;; variable is none in any standard (no constant address, [expr.const]/10 of C++17), a block-scope static
                      ;; has no linkage before C++17 -- GCC's "... is not a valid template argument ... because ... has no
                      ;; linkage"; template/nontype-array1.C's Message<s4>, Message<s8>)
+                     ;; (cpp-sema-inst: and before C++17 a pointer variable named without & is no `& id-expression` at all,
+                     ;; constexpr or not ([temp.arg.nontype]/1 of C++14): cpp0x/lambda/lambda-conv15.C's A<fp> at C++11)
+                     _ (when (and (sema/checking?) (< (long sema/*cxx-year*) 17) (not amp) (abi/ptr? pt) (map? (:ty v))
+                                  (abi/ptr? (abi/unq (abi/non-ref (:ty v)))))
+                         (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (a pointer variable before C++17)")
+                                         {:codegen/refused :template :cx/sure-drop true})))
+                     ;; (the object itself designated: its address taken, an array's decay, a reference bound -- a pointer
+                     ;; variable named without & gives its value, judged above: cpp0x/lambda/lambda-conv15.C's constexpr fp)
                      _ (when (and (sema/checking?) (or (abi/ptr? pt) (abi/ref? pt))
+                                  (or amp (abi/ref? pt) (and (map? (:ty v)) (abi/arr? (abi/unq (abi/non-ref (:ty v))))))
                                   (or (= :local (:storage v))
                                       (and (= :static-local (:storage v)) (< (long sema/*cxx-year*) 17))))
                          (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (" (if (= :local (:storage v)) "an automatic variable" "it has no linkage") ")")
