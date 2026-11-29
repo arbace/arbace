@@ -122,6 +122,18 @@ public class TypedCalls {
         Object dob = Math.sqrt(9.0);
         p("Math.sqrt boxed", dob);
 
+        // a reference argument where the result is a long or double slot's (a planned call checks it)
+        int ix = s.indexOf("llo", 1);
+        p("indexOf(String,int) to int", ix);
+        boolean sw = s.startsWith("h\u00e9");
+        p("startsWith(String) to boolean", sw);
+        double pd = Double.parseDouble("2.5e3");
+        p("Double.parseDouble(String) to double", pd);
+        long pl = Long.parseLong("-9000000000", 10);
+        p("Long.parseLong(String,int) to long", pl);
+        int cmp = s.compareTo(null == cs ? "" : "h");
+        p("compareTo(String) to int", cmp);
+
         // void, references, more than three arguments
         sb.setLength(2);
         p("setLength(I)V", sb);

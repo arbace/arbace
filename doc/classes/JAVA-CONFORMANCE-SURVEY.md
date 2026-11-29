@@ -5940,5 +5940,5 @@ built by bin/build-go for amd64 (every changed package compiled: jrt, lang, the 
 invokers, 2.4 MB of code beside the 6.7 MB of their boxed dispatch functions); on it, the unit test
 `test/java/speed2/typedcalls/TypedCalls.java` (calls of the world with arguments and results of every primitive
 type, void and references, zero to five arguments, a final class, an interface, statics, results read as long,
-double and boxed, seven exceptions; 60 checks) interpreted, its output the JDK's (`TypedCalls.expected`; on train
+double and boxed, seven exceptions, reference arguments of calls planned to a long or double slot; 65 checks) interpreted, its output the JDK's (`TypedCalls.expected`; on train
 12's executable too), and t04656 as above. No record changed.
