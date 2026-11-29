@@ -13432,6 +13432,21 @@
                           ;; destroyed, whose _BigBlock the unit never defines, `__p->~_Up()` in allocator_traits<
                           ;; polymorphic_allocator<_Tp>>::destroy, analyzed by the lazy round though clang never instantiates it)
                           (let [k (or qcid cid) c (abi/cls k) d (:dtor c)]
+                            ;; (cpp-sema-inst (5), the checker: in a requirement, an implicit destructor not yet defined whose class
+                            ;; has a member of class type with a destructor inaccessible from it or deleted is defined as deleted
+                            ;; ([class.dtor]/7.2), its call a use of a deleted function -- the requirement false, [expr.prim.req]/5;
+                            ;; cpp2a/concepts-pr67225-1.C's `wt.~WrapT()` of WrapT<Y>, Y's destructor private)
+                            (when-let [g (and (checking?) *cx-requirement* d (fnd d))]
+                              (when (and (:implicit g) (not (:deleted g)) (:complete c) (not (:header c)))
+                                (when-let [sub (some (fn [fl] (let [t (abi/unq (loop [t (:ty fl)] (if (abi/arr? (abi/unq t)) (recur (:of (abi/unq t))) t)))
+                                                                    sc (when (and (abi/class? t) (not (abi/ref? (:ty fl)))) (abi/cls (:id t)))
+                                                                    sd (some-> sc :dtor fnd)]
+                                                                (when (and sd (not (:header sc)) (or (:deleted-sure sd)
+                                                                                                     (and (#{:private :protected} (:access sd)) (not (:implicit sd))
+                                                                                                          (not (:has-friends sc)))))
+                                                                  sd)))
+                                                     (remove :static (:fields c)))]
+                                  (fail :overload "call to a deleted function " (:name g) " (implicitly deleted: " (:name sub) ")"))))
                             (cond d [k [d] {:e :fn :id d}]
                                   (and (not (checking?)) (or (not (:complete c)) (:defining c))) [k [] {:e :late-dtor :cls k}]
                                   :else nil))
