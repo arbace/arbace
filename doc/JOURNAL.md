@@ -28217,3 +28217,27 @@ commits, from `f862031c6`, go to a later integration). Their rules are in doc/cp
   gate).
 - Left: cpp-sema-inst's fifth part (from `f862031c6`) to a later integration. ext-floating12.C and concepts-pr67774.C pass alone but
   time out at 3 threads or more under load (the re-seed before the gate compiles the native parser and the checker into stage 0).
+
+## 2026-11-29 — C++ round 7 merged and recorded (cpp-int5-1129): own passes 4,003 -> 4,092, independence 0.9972 -> 0.9988
+
+Branch `cpp-int5-1129` from mac/next `72886d176`, by the integration agent until its harness stopped it after the regression,
+then finished by the main session from its handback. Merged: mac/cpp-sema-inst-1129 `143c5b83b` (parts 5 and 6, `46b3d7fc3`:
+concepts' satisfaction and requirements, floating NTTPs, CWG 2369 and 1430, class-type template parameter objects, the operator
+lookup's non-member candidates ignoring members, a defaulted member's declared type, `auto(f)`, ...; about 70 rows) and
+mac/cpp-sema-rest5-1129 `f79ddee1c` (`199a2324d`: GNU vectors' operators in diag.ae with the checker's `*vector-specs*` left off,
+[basic.link]/8's no-linkage types used and never defined, designators of class type, captures through an explicit object
+parameter, ...; 19 rows). The one conflict was doc/cpp/CPP-SURVEY.md (inst's parts before rest5's section); no rule written twice.
+- Regression r1 at `199a2324d`: all 4,564 files of the own record, 4 threads outside heavy-lock, 56 min, peak 7.5 GB, load 9-29:
+  89 gained (86 list rows: every row of every list; concepts/fn2.C, concepts/fn8.C, template/error-recovery3.C beside), 0 lost to an
+  interaction; three recorded passes past the 300 s cap under load (concepts-pr67774, ext-floating12, pr69961a), all passing on
+  the reruns t1 (2 threads), t2 and t3 (alone); the dg negative control (dr2082-vs-dr1423) failed as it must.
+- The user's 7 n/a rows (2026-11-29: "All 5 n/a", "Both n/a") in `:gcc-nonconforming-expectation` with their evidence: GCC's
+  cascades cpp0x/vt-34755.C (line 6), template/error22.C (its cascade is on line 7, the ill-formed declaration on line 6: the
+  survey's "line 13" corrected in `:why-each`), template/crash79.C (line 9), cpp0x/variadic156.C (line 6), template/explicit-args6.C
+  (line 32, C++11); cpp1y/complex_literals1a.C (GCC's manual's imaginary literal against GCC 15.2's user-defined one) and
+  parse/pr34758.C (default arguments are complete-class contexts, [class.mem.general]/7). Each file's other expected lines are
+  given by the own front end (checked on r1).
+- Recorded from r1, t1, t2, t3 (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`): own passes 4,003 -> 4,092,
+  none lost against the committed record. `bin/reap --record`: C++ read 6,263 / 0 / 0 (n/a 268) -> 6,265 / 0 / 0 (n/a 266);
+  `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9972 -> 0.9988 (read stage 0.986 -> 0.994);
+  `--judge --strict`, records-check, markers-check: 0 problems. No cpp-runtime build and no gate (the user's rules).
