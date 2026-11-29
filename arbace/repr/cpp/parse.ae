@@ -1816,8 +1816,19 @@
                                  ;; -pedantic-errors; an index of floating type "array index in initializer is not an integral constant-
                                  ;; expression"; ext/desig9.C, desig8.C)
                                  (when (and (not (skim? p)) (main-tok? p s))
-                                   (if (and (identical? :num (.-k n)) (t= (tok-at p (+ (long s) 2)) "]") (re-find #"[.eEpP]" (.-s n)) (not (re-find #"^0[xX][0-9a-fA-F]+$" (.-s n))))
+                                   (cond
+                                     (and (identical? :num (.-k n)) (t= (tok-at p (+ (long s) 2)) "]") (re-find #"[.eEpP]" (.-s n)) (not (re-find #"^0[xX][0-9a-fA-F]+$" (.-s n))))
                                      (soft-diag! p s "array index in initializer is not an integral constant-expression")
+                                     ;; (cpp-sema-rest4: the GCC manual's "Designated Initializers", the index a constant expression:
+                                     ;; a variable named alone that is neither constexpr nor const ([expr.const]/4: not usable in
+                                     ;; constant expressions), GCC's "array index in initializer is not an integer constant
+                                     ;; expression", at the index; cpp0x/desig4.C's `[INDEX1] = ...` of `int INDEX1 = 0;`)
+                                     (and (identical? :id (.-k n)) (t= (tok-at p (+ (long s) 2)) "]")
+                                          (let [e (lookup (scope p) (.-s n))]
+                                            (and (map? e) (= :var (:k e)) (not (:enumerator e)) (not (:constexpr e)) (not (:tparam e))
+                                                 (map? (:ty e)) (not (:c (:ty e))) (not (#{:lr :rr} (:t (:ty e)))))))
+                                     (soft-diag! p (inc (long s)) "array index in initializer is not a constant expression")
+                                     :else
                                      ;; (a declaration under __extension__ spared, as GCC's pedwarns are: ext/desig2.C)
                                      (when-not (loop [i (dec (long b)) k 0]
                                                  (if (or (neg? i) (> k 64))
@@ -4977,7 +4988,13 @@
                                       ;; a qualified declarator-id naming a member function (Sema::isDeclaratorFunctionLike)
                                       (and qcls (= :fn (:k (sc/find-in (:scope qcls) (:s (peek (:parts name)))))))
                                       (is-function-declarator? p)))
-                 (let [f (parse-fn-suffix p)] (aset lastx 0 (last-ix p)) (recur (conj out f)))
+                 (let [;; (cpp-sema-rest4: [dcl.array]/1, an array's element type is no function type: a parameter list after
+                       ;; an array's bound, `int a2[]();`, GCC's "declaration of 'a2' as array of functions", at the name;
+                       ;; cpp2a/paren-init11.C)
+                       _ (when (and (seq out) (:a (peek out)) (not (skim? p)) (main-tok? p (ix p)))
+                           (soft-diag! p (or (when name (some-> (peek (:parts name)) :i long)) (ix p))
+                                       (str "declaration of '" (or (some-> name :parts peek :s) "") "' as array of functions")))
+                       f (parse-fn-suffix p)] (aset lastx 0 (last-ix p)) (recur (conj out f)))
                  :else out)))
         ;; (cpp-rt-own: a namespace's member defined outside it, `fs::path fs::absolute(const path& p)` at the global namespace
         ;; (fs an alias of std::filesystem): the rest in the namespace's scope, then its enclosing ones (arbace.repr.cpp.scope/lookup))
@@ -8754,6 +8771,10 @@
             ;; before `using` alone: GCC's "expected ';' before '[' token"; GNU's __attribute__ taken, as clang and GCC take it)
             (when (and (is? p "[") (is-at? p 1 "[") (not (skim? p)) (main-tok? p (ix p)))
               (soft-diag! p (ix p) "expected ';' before '[' token"))
+            ;; (cpp-sema-rest4: an alignment-specifier there too, an attribute-specifier ([dcl.attr.grammar]/1): GCC's "expected ';'
+            ;; before 'alignas'", cpp0x/gen-attrs-59.C)
+            (when (and (is? p "alignas") (is-at? p 1 "(") (not (skim? p)) (main-tok? p (ix p)))
+              (soft-diag! p (ix p) "expected ';' before 'alignas'"))
             (attr-nodes p)
             ;; (cpp-sema-rest (2): [namespace.udir]/1, a using-directive nominates a namespace: a name that finds none (GCC
             ;; declares std itself) is GCC's "'X' is not a namespace-name", at its last name; spellcheck-ns.C's

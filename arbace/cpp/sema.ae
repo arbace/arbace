@@ -11578,6 +11578,10 @@
 ;; (cpp-sema-types: elide-sub's empty-subaggregate rule off for a parenthesized aggregate initialization, which elides no braces,
 ;; and an array's elements, cx-empty-agg-elide!'s)
 (def ^:dynamic *cx-elide-off* false)
+;; (cpp-sema-rest4, the checker: a parenthesized aggregate initialization elides no braces at all, [dcl.init.general]/16.5 and
+;; 16.6.2.2 (P0960R3): `int a[2][2](1, 2, 3, 4);` takes 1 for the element int[2], GCC's "too many initializers" / "array must be
+;; initialized with a brace-enclosed initializer", cpp2a/paren-init11.C)
+(def ^:dynamic *cx-no-elide* false)
 
 (defn- elide-sub
   "One element of type `st` initialized from the flat items `items` ([dcl.init.aggr]/16, brace elision): a braced
@@ -11592,7 +11596,7 @@
       (and (checking?) (not *cx-elide-off*) (map? it) (:ty it) (abi/class? u) (aggregate? u) (empty? (aggr-subs u 0))
            (not (abi/class? (abi/unq (abi/non-ref (:ty it))))) (not= :init-list (:k (:ty it))))
       (fail :init "initializer for '" (:name (abi/cls (:id u))) "' must be brace-enclosed (an element with no element of its own)")
-      (and (or (abi/arr? u) (and (abi/class? u) (aggregate? u)))
+      (and (not *cx-no-elide*) (or (abi/arr? u) (and (abi/class? u) (aggregate? u)))
            (not (and (abi/class? u) (let [k (class-id (:ty it))] (or (= k (:id u)) (and k (abi/derived-from? k (:id u)))))))
            (not (and (abi/arr? u) (= :str (:op it)))))
       (let [[sub r] (elide-agg u items)] [{:op :init-list :items sub} r])
@@ -11634,7 +11638,8 @@
         src (assoc src :items items)]
     (if (and (= 1 (count items)) (abi/class? u) (= (class-id (:ty (first items))) (:id u)))
       src
-      (let [[out r] (binding [*cx-elide-off* (or *cx-elide-off* (boolean (:paren src)))] (elide-agg u items))]
+      (let [[out r] (binding [*cx-elide-off* (or *cx-elide-off* (boolean (:paren src)))
+                              *cx-no-elide* (and (checking?) (boolean (:paren src)))] (elide-agg u items))]
         (if (seq r) src (assoc src :items out))))))
 
 
@@ -11964,6 +11969,15 @@
       (cond
         (abi/class? tu) (class-init tu src ctx (if (and (empty? src) (= style :value)) :value :direct))
         (empty? src) {:i :zero}
+        ;; (cpp-sema-rest4, the checker: one expression for an array that is no string literal for an array of characters, C++20's
+        ;; parenthesized initialization of the array too, [dcl.init.general]/16.3 before /16.5: `int a4[]("raccoon");`, its element
+        ;; copy-initialized from the literal, GCC's "invalid conversion"; cpp2a/paren-init11.C)
+        (and (= 1 (count src)) (checking?) (>= (long *cxx-year*) 20) (abi/arr? tu) (map? (first src))
+             (not= :init-list (:op (first src)))
+             (if (= :str (:op (first src)))
+               (not (#{:char :schar :uchar :char8 :wchar :char16 :char32} (abi/bn (abi/unq (:of tu)))))
+               (not (abi/arr? (abi/unq (abi/non-ref (or (:ty (first src)) {})))))))
+        (init-for t {:op :init-list :items (vec src) :paren true} ctx :list)
         (= 1 (count src)) (init-for t (first src) ctx :direct)
         ;; (cpp-sema-rest3, the checker: C++20's parenthesized initialization of an array, [dcl.init.general]/16.5 (P0960R3): the
         ;; elements copy-initialized from the expression-list in order, as a braced list's without brace elision or the
