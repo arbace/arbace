@@ -12375,7 +12375,8 @@
                         (or (and (not (:c (abi/non-ref (:ty v)))) (not (:c (:ty v)))) (= *cx-odr-obj* (:name v))))
                (fail :local-use "use of " (if (= :param (:storage v)) "parameter" "local variable with automatic storage") " from containing function ('" (:name v) "')"))
              (if (and (:lambda ctx) (#{:local :param} (:storage v)) (not= (:fn v) (:fn-id ctx)) (not *unevaluated*))
-               (capture-field ctx (:id e))
+               ;; (cpp-sema-rest4, the checker: the captured variable kept beside its closure member, decltype-auto-of's)
+               (cond-> (capture-field ctx (:id e)) (checking?) (assoc :cx-cap (:id e)))
                (var-node (:id e))))
       ;; a structured binding of an array's element or a data member: the subobject's expression (decomposition!)
       :binding (if (and (:lambda ctx) (not= (:fn e) (:fn-id ctx)))
@@ -17972,6 +17973,10 @@
   [e x]
   (let [e (loop [e e] (if (#{"ExprWithCleanups" "ConstantExpr"} (:kind e)) (recur (first (kids e))) e))]
     (cond (and (= "DeclRefExpr" (:kind e)) (= :var (:op x))) (:ty (var* (:id x)))
+          ;; (cpp-sema-rest4: an entity captured by copy named unparenthesized, decltype of which is the entity's own declared type,
+          ;; the id-expression no odr-use there, [expr.prim.lambda.capture]/11 with [dcl.type.decltype]/1.3: `decltype(auto) a = x;`
+          ;; of `int& x` captured by copy an int&, its initializer then the closure's const member, cpp1y/decltype-auto8.C)
+          (and (= "DeclRefExpr" (:kind e)) (:cx-cap x) (integer? (:cx-cap x))) (:ty (var* (:cx-cap x)))
           (and (= "DeclRefExpr" (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op]))
                (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw]))
           (:ty (var* (get-in x [:e :e :id])))
