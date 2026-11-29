@@ -1098,7 +1098,8 @@ covers what.
   `createBufferPoolMXBean` (`src/java.management/share/classes/`); and the jdk26u sources the closure adds
   (`test/jrt/jrt_sources.ae`'s `direct-buffer-sources`, `java/nio/BufferCleaner.java` and `sun/nio/Cleaner.java`, and
   `ldap-provider-sources`, 143 files of `src/java.naming/share/classes`: JNDI's LDAP provider, its toolkit and URL contexts,
-  the rest of javax.naming and the JdkLDAP provider) join `jdk/forms/` (the converted closure): Copyright (c) Oracle and/or
+  the rest of javax.naming and the JdkLDAP provider; and `src/java.base/share/classes/sun/security/util/TlsChannelBinding.java`)
+  join `jdk/forms/` (the converted closure): Copyright (c) Oracle and/or
   its affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below), the derivations
   Arbace's own; the ProviderConfig variants' JdkLDAP lines, `jdk/internal/jrt/NativeArrays.java`'s `adopt`,
   `go/arbace/jrt/nativemem.ae`'s `NativeArrays_Adopt0_B1__J_native`, its test in `go/arbace/jrt/nio_fs_test.ae` and the rest
