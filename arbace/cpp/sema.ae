@@ -26,6 +26,7 @@
 ;; ([over.match.best]/2.2-2.5: a non-template over a template, the more specialized template), :pending (the lazily
 ;; instantiated definitions a round of analysis made used), :wrap (the analysis run inside the templates' state).
 (def hooks (atom {}))
+(declare cx-sure-incomplete-check!)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; State
@@ -2043,6 +2044,12 @@
                      {:e :type :ty (abi/unq (abi/non-ref (decltype-of scope (second (re-matches #"(?s)\s*decltype\s*\((.*)\)\s*" p)))))}
                      (str/includes? p "<") {:e :type :ty (tid-type)} ; a template-id (Box<int>::count)
                      :else (first (filter #(#{:ns :type} (:e %)) es)))
+                 ;; (cpp-sema-inst, the checker: a class template's specialization surely without a definition here, an incomplete
+                 ;; instance (incomplete-instance!), has no members to look up: its refusal as its instantiation's was, the
+                 ;; :cx/sure-incomplete its callers report -- other/error33.C's A<0>::B<0>::X)
+                 _ (when-let [c (and (checking?) (seq more) (map? (:ty e)) (abi/class? (:ty e)) (abi/cls-of (:ty e)))]
+                     (when (and (:cx-sure-incomplete c) (not (:complete c)) (not (:defining c)) (:tmpl c))
+                       (throw (ex-info (str "codegen: an incomplete class template " (:name c)) {:codegen/refused :template :cx/sure-incomplete (:name c)}))))
                  s2 (cond (= :ns (:e e)) (:scope e)
                           (abi/class? (:ty e)) (:scope (abi/cls-of (:ty e)))
                           (abi/enum? (:ty e)) (:scope (abi/enm (:id (:ty e))))
@@ -2814,7 +2821,7 @@
                                       ;; (cpp-tpl2, the checker: a qualifier naming a class template's specialization surely without
                                       ;; a definition, select-instance!'s :cx/sure-incomplete -- the class a partial specialization not
                                       ;; deducible declares, template/crash98.C -- is the invalid use of an incomplete type below)
-                                      (try (lookup-qualified scope q)
+                                      (try (cx-sure-incomplete-check! (lookup-qualified scope q))
                                            (catch arbace.lang.ExceptionInfo x
                                              (if-let [nm (when (checking?) (:cx/sure-incomplete (ex-data x)))]
                                                (throw (ex-info (str "codegen: invalid use of incomplete type '" nm "'")
@@ -3221,6 +3228,23 @@
 
 (declare ctad-var)
 
+(defn cx-sure-incomplete-check!
+  "cpp-sema-inst (the checker): `x` (a type, an entity or entities) when none names a class template's specialization the
+  templates surely leave without a definition here -- an incomplete instance marked :cx-sure-incomplete, arbace.cpp.template's
+  incomplete-instance!, made where such a specialization is named --, else its refusal thrown as its instantiation's was, the
+  :cx/sure-incomplete the callers report (a base-specifier, a member's out-of-line qualifier)."
+  [x]
+  (when (checking?)
+    (doseq [t (cond (and (map? x) (:k x)) [x]
+                    (and (map? x) (:e x)) [(:ty x)]
+                    (sequential? x) (keep #(when (map? %) (:ty %)) x)
+                    :else nil)
+            :let [u (when (map? t) (abi/unq t))
+                  c (when (and (map? u) (abi/class? u)) (abi/cls (:id u)))]
+            :when (and c (:cx-sure-incomplete c) (:tmpl c) (not (:complete c)) (not (:defining c)))]
+      (throw (ex-info (str "codegen: an incomplete class template " (:name c)) {:codegen/refused :template :cx/sure-incomplete (:name c)}))))
+  x)
+
 (defn- cx-incomplete-cls
   "Queue 484: the class `t` names (cv-qualified) when the checker knows it incomplete here: declared, not defined yet,
   not being defined, not a class template's specialization, a lambda's nor a header's; else nil."
@@ -3228,7 +3252,10 @@
   (let [u (when (map? t) (abi/unq t))]
     (when (abi/class? u)
       (let [c (abi/cls (:id u))]
-        (when (and c (not (:complete c)) (not (:defining c)) (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)))
+        ;; (cpp-sema-inst: or a class template's specialization the templates surely leave without a definition here, an
+        ;; incomplete instance marked :cx-sure-incomplete, arbace.cpp.template's incomplete-instance!)
+        (when (and c (not (:complete c)) (not (:defining c)) (or (and (not (:tmpl c)) (not (:targs c))) (and (checking?) (:cx-sure-incomplete c)))
+                   (not (:lambda c)) (not (:header c)))
           c)))))
 
 (defn- cx-subscript-incomplete!
@@ -4000,7 +4027,7 @@
                                                     (when-let [h (:pack-scopes @hooks)]
                                                       (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str qt))))))]
                                          bt (if ss (map #(resolve-type % qt) ss)
-                                                [(try (resolve-type scope qt)
+                                                [(try (cx-sure-incomplete-check! (resolve-type scope qt))
                                                       ;; (cpp-tpl2, the checker: a base naming a class template's specialization
                                                       ;; surely without a definition, select-instance!'s :cx/sure-incomplete,
                                                       ;; [class.derived.general]/2: GCC's "invalid use of incomplete type", at the
@@ -15846,6 +15873,12 @@
                   nt nt
                   :else (:ty x))
           t (abi/non-ref t)
+          ;; (cpp-sema-inst: such a specialization named now makes an incomplete instance marked :cx-sure-incomplete, incomplete-
+          ;; instance!, judged as its refusal was, in a function template's body too)
+          _ (when-let [c (and at (checking?) (not (cx-subst?)) (not (header-node? n))
+                              (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))] (when (abi/class? u) (abi/cls (:id u)))))]
+              (when (and (:cx-sure-incomplete c) (:tmpl c) (not (:complete c)) (not (:defining c)))
+                (fail :incomplete "invalid application of " (:name n) " to incomplete type '" (:name c) "'")))
           ;; (queue 484, the checker: [expr.sizeof]/1, [expr.alignof]/1: sizeof or alignof of an incomplete class, or an array
           ;; of one, expr/sizeof3.C; not in a function template's specialization, whose point of instantiation may follow
           ;; the class's definition)
