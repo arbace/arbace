@@ -501,7 +501,11 @@
                         ;; (cpp-diag-a: C++26's name-independent declarations, P2169 [basic.scope.scope]/5-6: a block-scope variable
                         ;; named _ of automatic storage conflicts with no earlier declaration, and takes the name's place; GCC
                         ;; accepts them before C++26 with a pedwarn, which -pedantic-errors makes an error)
-                        (if-let [m (when-not (and (= nm "_") (= rk :block) (= "VarDecl" (:kind n)) (nil? (:storageClass n)) (not (:tls n))
+                        ;; (cpp-read-tail3: and a non-static data member named _, an anonymous union's too, [basic.scope.scope]/5, P2169R4:
+                        ;; the later declaration name-independent, no conflict with the earlier members of the name)
+                        (if-let [m (when-not (and (= nm "_")
+                                                  (or (and (= rk :block) (= "VarDecl" (:kind n)) (nil? (:storageClass n)) (not (:tls n)))
+                                                      (and (= rk :class) (= "FieldDecl" (:kind n))))
                                                   (or (re-find #"(?:26|2c)$" (str (:std u))) (not (some #{"-pedantic-errors"} (:args u)))))
                                      (conflict rk o dc n))]
                           (do (report! n m)
@@ -9606,10 +9610,11 @@
         report! (fn [n nm] (when-let [o (mine-at n main)]
                              (let [[l c] (line-col starts o)]
                                (.add out {:line l :col c :kind :error :rule :anon-union :msg (str "redeclaration of '" nm "'")}))))
+        ni-ok? (or (re-find #"(?:26|2c)$" (str (:std u))) (not (some #{"-pedantic-errors"} (:args u))))
         anon-union? (fn [n] (and (= "CXXRecordDecl" (:kind n)) (= "union" (:tagUsed n)) (nil? (:name n)) (:completeDefinition n)))
         ;; (queue 580: a region reports only after an anonymous union of its own, a class; a block or statement without one skipped)
         reach? (reaches-fn #{"CXXRecordDecl"})]
-    (letfn [(region! [nodes]
+    (letfn [(region! [nodes & [blk?]]
               ;; the region's declarations in order: [name node anon?]
               (let [seen (java.util.HashMap.)
                     xs (vec (mapcat (fn [n] (if (= "DeclStmt" (:kind n)) (filter map? (:inner n)) [n])) (filter map? nodes)))]
@@ -9617,7 +9622,12 @@
                   (cond
                     ;; an anonymous union: followed by its implicit variable (not a named object of the union type)
                     (and (anon-union? n) (let [nx (get xs (inc i))] (and nx (= "VarDecl" (:kind nx)) (:isImplicit nx))))
-                    (doseq [f (:inner n) :when (and (= "FieldDecl" (:kind f)) (string? (:name f)) (seq (:name f)))]
+                    (doseq [f (:inner n) :when (and (= "FieldDecl" (:kind f)) (string? (:name f)) (seq (:name f)))
+                            ;; (cpp-read-tail3: a member _ of an anonymous union of automatic storage duration, in a block and
+                            ;; not static, is name-independent, [basic.scope.scope]/5 (P2169R4); GCC's pedwarn before C++26)
+                            :when (not (and blk? (= "_" (:name f)) ni-ok?
+                                            (let [o (mine-at (get xs (inc i)) main)]
+                                              (not (and o (re-find #"^(?:static|thread_local)\b" (subs src (long o) (min (count src) (+ (long o) 20)))))))))]
                       (if (.containsKey seen (:name f))
                         (report! n (:name f))
                         (.put seen (:name f) :anon)))
@@ -9646,7 +9656,7 @@
                 (doseq [b (:inner x) :when (= "CompoundStmt" (:kind b))] (block! b))))
             (block! [b]
               (when (reach? b)
-                (region! (:inner b))
+                (region! (:inner b) true)
                 (doseq [x (:inner b) :when (map? x)] (if (= "CompoundStmt" (:kind x)) (block! x) (stmts! x)))))
             (stmts! [x]
               (cond (not (reach? x)) nil

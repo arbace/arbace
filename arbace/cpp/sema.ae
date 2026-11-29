@@ -176,7 +176,7 @@
 
 (def ^:dynamic *last-anon* nil) ; atom: the type of the last unnamed class declared (its member's or variable's type) ; a namespace-scope name declared at or after this token is not visible yet
 
-(declare class-lookup)
+(declare class-lookup cx-name-independent-ambiguous!)
 (declare cx-constexpr-string!)
 
 (defn- own-names
@@ -11371,7 +11371,14 @@
         es (if (and (empty? q) (implicit-alloc-fns nm) (not (.containsKey ^java.util.HashMap (:names *root*) (str " implicit " nm))))
              (do (implicit-alloc! nm) (lk)) es)
         ;; class members found through a class's scope keep their class
-        es (if (and (seq q) (seq es)) es es)]
+        es (if (and (seq q) (seq es)) es es)
+        ;; (cpp-read-tail3: C::_ of a class with name-independent members _, cx-name-independent-ambiguous!; an unqualified _ in a
+        ;; member function the class's member found)
+        _ (when (and (checking?) (= "_" nm) (seq es))
+            (let [qcid (if (seq q)
+                         (try (class-id (:ty (first (filter #(= :type (:e %)) (lookup-qualified (:scope ctx) q g))))) (catch arbace.lang.ExceptionInfo _ nil))
+                         (some #(when (#{:field :indirect} (:e %)) (:cls %)) es))]
+              (cx-name-independent-ambiguous! qcid nm)))]
     ;; (queue 492, the checker: an unqualified name no lookup finds, the parser's own lookup found nothing either (:_ent),
     ;; and no declaration of the unit has its name, so argument-dependent lookup cannot find it either, [basic.lookup.argdep]/4,
     ;; [temp.names]/3; GCC's "'x' was not declared in this scope", at the name)
@@ -12078,6 +12085,24 @@
   [q qcid]
   (= (str (first q)) (str (:name (abi/cls qcid)))))
 
+;; cpp-read-tail3 (the checker): C++26's name-independent declarations (P2169R4), [basic.scope.scope]/5-6: a non-static data member
+;; named _ (an anonymous union's member too) is name-independent, so a class may declare it beside other members named _ (GCC
+;; accepts them before C++26 with a pedwarn); a name lookup in the class whose result holds more than one declaration of _ of which
+;; one is name-independent is ambiguous ([basic.lookup.general]/4 as P2169R4 words it; [class.member.lookup]/6): GCC's "request
+;; for member '_' is ambiguous", "reference to '_' is ambiguous", at the use: o._, an implicit this->_, C::_, a mem-initializer,
+;; a designator, offsetof.
+(defn- cx-ni-ambiguous? [cid]
+  (let [es (try (class-lookup cid "_") (catch arbace.lang.ExceptionInfo _ nil))
+        ents (distinct (map (fn [[c e]] (case (:e e) :field [:field (:cls e c) (:i e)] :indirect [:indirect (:chain e)] :fn [:fn (:id e)] :type [:type (:ty e)] [(:e e) e])) es))]
+    (and (>= (count ents) 2) (some #(#{:field :indirect} (first %)) ents))))
+
+(defn cx-name-independent-ambiguous!
+  "cpp-read-tail3 (the checker): a lookup of `nm` in class `cid` that finds a name-independent member _ beside another declaration
+  of _ (cx-ni-ambiguous?): ambiguous."
+  [cid nm]
+  (when (and (checking?) cid (= "_" (str nm)) (cx-ni-ambiguous? cid))
+    (throw (ex-info "codegen: reference to '_' is ambiguous (name-independent declarations)" {:codegen/refused :ambiguous}))))
+
 (defn- member-expr [ctx n]
   (let [[objn] (kids n)
         o (analyze ctx objn)
@@ -12111,6 +12136,8 @@
               (when m (vec (map str/trim (remove str/blank? (split-scope (second m))))))))
         qcid (when (seq q) (let [e (first (filter #(= :type (:e %)) (lookup-qualified (:scope ctx) q)))] (class-id (:ty e))))]
     (when-not cid (fail :member "member of a non-class"))
+    ;; (cpp-read-tail3: o._ of a class with name-independent members _, cx-name-independent-ambiguous!)
+    (cx-name-independent-ambiguous! (or qcid cid) nm)
     (if capf
       (field-node obj cid (:i capf))
     (do
@@ -14716,6 +14743,8 @@
                         {:op :int :v off :ty abi/ulong* :cat :pr}
                         (if-let [nm (:f c)]
                           (let [cid (or (class-id t) (fail :expr "offsetof in a non-class " (pr-str t)))
+                                ;; (cpp-read-tail3: a member _ among name-independent ones, cx-name-independent-ambiguous!)
+                                _ (cx-name-independent-ambiguous! cid nm)
                                 ;; (cpp-indep2, the checker: [support.types.layout]/1, offsetof's type a complete class: GCC's "invalid
                                 ;; use of incomplete type", in the class's own member-specification; ext/builtin-offsetof4.C,
                                 ;; template/offsetof2.C)
@@ -14958,6 +14987,9 @@
                  e (first es)]
              ;; (queue 502: the member's access through the qualifier's class, cx-mptr-access!)
              (cx-mptr-access! ctx es q g (get-in k [:referencedDecl :name]))
+             ;; (cpp-read-tail3: &C::_ of name-independent members _, cx-name-independent-ambiguous!)
+             (when (and (checking?) (= "_" (get-in k [:referencedDecl :name])))
+               (cx-name-independent-ambiguous! (try (class-id (:ty (type-entity (lookup-qualified (:scope ctx) q g)))) (catch arbace.lang.ExceptionInfo _ nil)) "_"))
              (case (:e e)
                :field (let [qc (class-id (:ty (type-entity (lookup-qualified (:scope ctx) q g))))
                             f (nth (:fields (abi/cls (:cls e))) (:i e))]
@@ -17228,6 +17260,13 @@
                                    [:field (get-in i [:anyInit :name])])
                                [x] (kids i)]
                            [k x])))
+        ;; (cpp-read-tail3, the checker: a mem-initializer _ of a class with name-independent members _, [class.base.init]/2's lookup
+        ;; in the class ambiguous, cx-name-independent-ambiguous!, at the mem-initializer)
+        _ (when (and (checking?) (not (:implicit f)))
+            (doseq [i (:inits f) :when (and (not (:baseInit i)) (not (:delegatingInit i)) (= "_" (get-in i [:anyInit :name])))]
+              (try (cx-name-independent-ambiguous! cid "_")
+                   (catch arbace.lang.ExceptionInfo e
+                     (throw (ex-info (.getMessage e) (cond-> (ex-data e) (:_range i) (assoc :cx/node {:range (:_range i)}))))))))
         ;; (cpp-sema-types, the checker: [class.base.init]/2, a mem-initializer-id naming a type names the constructor's class, a
         ;; direct base or a virtual base of it: another type -- a class template's specialization's `T(0)` for T = int* -- is
         ;; GCC's "type 'int*' is not a direct base of 'A<int*>'", at the mem-initializer; template/ctor5.C)
