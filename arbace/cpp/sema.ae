@@ -12528,7 +12528,11 @@
       :binding (if (and (:lambda ctx) (not= (:fn e) (:fn-id ctx)))
                  (fail :decl "a structured binding captured by a lambda")
                  (:expr e))
-      :capfield (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e))
+      :capfield (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
+                  ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
+                  ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
+                  (field-node (var-node sid) (:cls (:lambda ctx)) (:i e))
+                  (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e)))
       :field (let [tc (some-> (:fn-id ctx) fnd :cls)]
                ;; (cpp-rind, the checker: [expr.prim.id.general]/3 (C++23 /4), a non-static data member named outside an
                ;; unevaluated operand only in a member function of its class or of a class derived from it (its implicit this):
@@ -14243,6 +14247,28 @@
             :else (let [v (:v (ce-try a2))]
                     (when-not (and (number? v) (>= (long v) 8) (<= (long v) 2147483648) (= 1 (Long/bitCount (long v))))
                       (fail :builtin-arg msg)))))))))
+
+(declare conv-fns conv-tmpls)
+(defn- cx-desig-index!
+  "cpp-sema-rest5 (the checker): the GCC 15.2 manual's \"Designated Initializers\" (\"[index] =\", the index a constant
+  expression), in C++ an integral constant expression ([expr.const]/8: of integral or unscoped enumeration type, implicitly
+  converted): an index of a complete class type of the main file whose non-explicit conversion functions, none a template, give
+  no integral or unscoped enumeration type -- a scoped enumeration converts to no integer implicitly, [conv.integral]/1,
+  [conv.prom]/4 -- is GCC's \"C99 designator 'C()' is not an integral constant-expression\", at the list. The parser's kept index
+  (arbace.repr.cpp.parse's [:i nil s x]); cpp0x/desig1.C."
+  [ctx n]
+  (when (and (checking?) (or (seq (:_didx n)) (some some? (:_desigs n))) (not (header-node? n)))
+    (doseq [x (distinct (concat (:_didx n) (for [d (:_desigs n) :when d [k v _ x] d :when (and (= :i k) (nil? v) (map? x))] x)))]
+      (when-let [a (try (rv (analyze ctx x)) (catch arbace.lang.ExceptionInfo _ nil))]
+        (let [t (abi/unq (:ty a))
+              cid (when (abi/class? t) (:id t))
+              c (when cid (abi/cls cid))
+              ok? (fn [r] (let [u (abi/unq (abi/non-ref r))]
+                            (or (and (abi/integral? u) (not (abi/enum? u)))
+                                (and (abi/enum? u) (not (:scoped (abi/enm (:id u))))))))]
+          (when (and c (:complete c) (not (:header c)) (not (:tmpl c)) (empty? (:targs c)) (empty? (conv-tmpls cid))
+                     (not-any? #(let [g (fnd %)] (and g (not (:explicit g)) (ok? (:ret (:ty g))))) (distinct (conv-fns cid))))
+            (fail :desig "C99 designator '" (node-text x) "' is not an integral constant-expression")))))))
 
 (def ^:private value-builtins
   {"__builtin_expect" :expect "__builtin_expect_with_probability" :expect "__builtin_constant_p" :constant-p
@@ -17512,7 +17538,7 @@
                                  (let [f (when-let [i (:fn-id ctx)] (fnd i))]
                                    (when (and f (not (:cls f)) (not (:this-type ctx))) (check-type-access! (:scope ctx) qt n))))
                                {:op :zero-val :ty t :cat :pr})
-    "InitListExpr" (cond-> {:op :init-list :items (cond->> (if (checking?) (cx-list-items ctx (kids n)) (analyze-args ctx (kids n))) (checking?) (embed-positions n)) :ty {:k :init-list}}
+    "InitListExpr" (cond-> {:op :init-list :items (cond->> (do (cx-desig-index! ctx n) (if (checking?) (cx-list-items ctx (kids n)) (analyze-args ctx (kids n)))) (checking?) (embed-positions n)) :ty {:k :init-list}}
                      ;; (cpp-decl2: a designated list the parser left as written, an overloaded callee's argument: its
                      ;; designators, for [over.ics.list]/2 and the order check of the parameter's initialization, desig-*)
                      (and (:_desigs n) (some some? (:_desigs n))) (assoc :desigs (:_desigs n) :desig-node n)
@@ -19774,7 +19800,10 @@
         ;; and the names visible at the lambda, [temp.res])
         glam (when cls (:glam (abi/cls cls)))
         _ (when glam (doseq [[nm es] (:names glam) e es] (enter! fs nm e)))
-        ctx (cond-> {:scope fs :fn-id fid :this-type this-t :statics (atom []) :saw-return (atom false)} glam (assoc :lambda glam))]
+        ctx (cond-> {:scope fs :fn-id fid :this-type this-t :statics (atom []) :saw-return (atom false)} glam (assoc :lambda glam)
+              ;; (cpp-sema-rest5, the checker: a lambda's call operator with an explicit object parameter, its captures named
+              ;; through that parameter, [expr.prim.lambda.capture]/11 with [over.call.func]/? (P0847R7): entity-expr's :capfield)
+              (and (checking?) glam (:xobj-static f) (first pids)) (assoc :xobj-self (first pids)))]
     (binding [*cutoff* (cond glam (long (:glam-cutoff (abi/cls cls))) cls Long/MAX_VALUE :else (max (long cut) (long (or (:_b (:body f)) 0))))
               *src* (or (:src f) *src*)]
       (let [trace (fn [g] (if (System/getenv "CPP_HDR_TRACE")

@@ -1815,10 +1815,14 @@
                            (let [nm (ts (nxt p 1)) di (ix p)] (adv! p) (adv! p) (let [dz (conj dz [:f nm di])] (if (or (is? p ".") (is? p "[")) (recur dz) dz)))
                            (and (is? p "[") (not (is-at? p 1 "[")))
                            (let [s (ix p) ^T n (nxt p 1)
-                                 v (when (and (identical? :num (.-k n)) (is-at? p 2 "]")) (try (Long/decode (.-s n)) (catch Exception _ nil)))]
+                                 v (when (and (identical? :num (.-k n)) (is-at? p 2 "]")) (try (Long/decode (.-s n)) (catch Exception _ nil)))
+                                 ;; (cpp-sema-rest5: an index that is no literal parsed tentatively and kept, for the checker's
+                                 ;; judgment of its type, sema's cx-desig-index!)
+                                 x (when (and (nil? v) *full-headers* (not (skim? p)) (main-tok? p s))
+                                     (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p "]") x)))))]
                              (skip-balanced! p)
                              (if (or (is? p "=") (is? p ".") (is? p "["))
-                               (let [dz (conj dz [:i v s])]
+                               (let [dz (conj dz (cond-> [:i v s] (map? x) (conj x)))]
                                  ;; (cpp-rind: GNU's C99 array designator `[i] =`, no C++ designator ([dcl.init.aggr]/3.1 names members
                                  ;; alone): GCC's pedwarn "ISO C++ does not allow C99 designated initializers", an error under
                                  ;; -pedantic-errors; an index of floating type "array index in initializer is not an integral constant-
@@ -2044,7 +2048,10 @@
                   (vec (map-indexed (fn [j k] (if (and (nil? ds) (sub-type j)) (designate p (sub-type j) k) k)) kids)))]
       ;; (cpp-sema-misc: a call's argument whose designators are not placed keeps them, the overload resolution's,
       ;; [over.ics.list]/2: cpp2a/desig27.C's f({.blah = 42}) of f(vector))
-      (or un (if (and *desig-arg* (not placeable)) (assoc x :inner inner) (assoc (dissoc x :_desigs) :inner inner)))))))
+      ;; (cpp-sema-rest5: an array index that is no literal kept for the checker, :_didx, sema's cx-desig-index!)
+      (let [didx (vec (for [d ds0 :when d e d :let [[k v _ ix] e] :when (and (= k :i) (nil? v) (map? ix))] ix))]
+        (cond-> (or un (if (and *desig-arg* (not placeable)) (assoc x :inner inner) (assoc (dissoc x :_desigs) :inner inner)))
+          (seq didx) (assoc :_didx didx)))))))
 
 (defn- paren-init
   "A direct-initialization's single parenthesized argument `x` for an object of type `t`: a braced list for a class is
