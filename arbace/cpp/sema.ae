@@ -11535,8 +11535,14 @@
     ;; but instantiation yields a type"; template/qualified-id1.C)
     (when (and (checking?) (not g) (= 1 (count q)) (seq es) (not (header-node? n))
                (every? #(or (= :type (:e %)) (and (= :tmpl (:e %)) (#{:class :alias} (:tk %)))) es)
-               (let [e0 (first (try (lookup (:scope ctx) (first q)) (catch arbace.lang.ExceptionInfo _ nil)))]
-                 (and (= :type (:e e0)) (:targ e0))))
+               ;; (the qualifier the parameter, or a template-id one of whose arguments names a template parameter: `A<T>::type`,
+               ;; template/nontype6.C)
+               (let [q0 (str (first q))
+                     targ? (fn [w] (let [e0 (first (try (lookup (:scope ctx) w) (catch arbace.lang.ExceptionInfo _ nil)))]
+                                     (boolean (:targ e0))))]
+                 (if-let [[_ a] (re-matches #"\s*[A-Za-z_]\w*\s*<(.*)>\s*" q0)]
+                   (some targ? (re-seq #"[A-Za-z_]\w*" a))
+                   (targ? q0))))
       (throw (ex-info (str "codegen: dependent-name '" (first q) "::" nm "' is parsed as a non-type, but instantiation yields a type")
                       {:codegen/refused :dependent-name :cx/node n})))
     ;; (queue 492, the checker: an unqualified name no lookup finds, the parser's own lookup found nothing either (:_ent),
@@ -15697,7 +15703,19 @@
     ("CXXTemporaryObjectExpr" "CXXUnresolvedConstructExpr" "CXXConstructExpr")
     (if-let [ct (when-not (= "CXXConstructExpr" (:kind n)) (ctad-template (:scope ctx) (get-in n [:type :qualType])))]
       (ctad-expr ctx n ct)
-    (let [t (resolve-type (:scope ctx) (get-in n [:type :qualType]))
+    (let [;; (cpp-sema-inst, the checker: [temp.res.general]/3-5, `A<T>::type()` written in a template without typename, a
+          ;; qualified name whose qualifier names a template parameter (no class of the enclosing ones, the current instantiation's
+          ;; members aside), is assumed to name no type: the instantiation naming one is GCC's "dependent-name 'A<T>::type' is parsed
+          ;; as a non-type, but instantiation yields a type"; template/nontype6.C's func<float>)
+          _ (when-let [[_ qn a] (and (checking?) (= "CXXUnresolvedConstructExpr" (:kind n)) (not (header-node? n))
+                                     (not (re-find #"^\s*typename\b" (str (node-text n))))
+                                     (re-matches #"\s*([A-Za-z_]\w*)\s*(?:<(.*)>)?\s*::\s*[A-Za-z_]\w*\s*" (str (get-in n [:type :qualType]))))]
+              (let [targ? (fn [w] (boolean (:targ (first (try (lookup (:scope ctx) w) (catch arbace.lang.ExceptionInfo _ nil))))))
+                    encl (set (keep #(some-> % :cls abi/cls :name) (take-while some? (iterate :parent (:scope ctx)))))]
+                (when (and (not (encl qn)) (if a (some targ? (re-seq #"[A-Za-z_]\w*" a)) (targ? qn)))
+                  (throw (ex-info (str "codegen: dependent-name '" (str/trim (str (get-in n [:type :qualType]))) "' is parsed as a non-type, but instantiation yields a type")
+                                  {:codegen/refused :dependent-name :cx/node n})))))
+          t (resolve-type (:scope ctx) (get-in n [:type :qualType]))
           ;; (CX12, fifth slice: T(...) naming a member type, its access as a declaration's, check-type-access!)
           _ (when (checking?)
               (let [f (when-let [i (:fn-id ctx)] (fnd i))]
