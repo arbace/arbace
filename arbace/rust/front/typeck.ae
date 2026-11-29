@@ -403,15 +403,20 @@
 ;; queue 561 (C6 L3): the interface's inherent impls of T's key; for the root file's own ADT, those of its interface path
 ;; that another module file of the crate holds (adler2's `self.compute(bytes)` in lib.rs on its Adler32, the method in
 ;; algo.rs' `impl Adler32`), the root file's own impls left to local-impls
+(defn- other-file-impls
+  "The interface's impls BY-KEY (a {self-key [impl-path]} map) of the root file's own ADT D's interface path that another module
+  file of the crate holds; the root file's own impls (local ones, or of the root module itself) left out, should the interface
+  hold them too (an out-of-line module the file declares, adler2's algo, is another file's: its impls kept)"
+  [d by-key]
+  (when-let [p (c/ext-of-local d)]
+    (let [cp @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*)]
+      (remove (fn [ip] (let [par (c/path-parent ip)] (or (c/local-def-of-ext ip) (= par cp))))
+              (get by-key p)))))
+
 (defn- inherent-paths [t]
   (let [st (shallow t)]
     (if (and (= :adt (first st)) (number? (second st)))
-      ;; the root file's own impls (local ones, or of the root module itself) left out, should the interface hold them too (an
-      ;; out-of-line module the file declares, adler2's algo, is another file's: its impls kept)
-      (when-let [p (c/ext-of-local (second st))]
-        (let [cp @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*)]
-          (remove (fn [ip] (let [par (c/path-parent ip)] (or (c/local-def-of-ext ip) (= par cp))))
-                  (get (:inherent c/*si*) p))))
+      (other-file-impls (second st) (:inherent c/*si*))
       (when-let [k (self-key t)] (get (:inherent c/*si*) k)))))
 
 (defn- std-impl-instance
@@ -527,7 +532,10 @@
                         ;; std's: those of the self type's key and the blanket ones (all when the type has no key)
                         (let [k (self-key t) by (get (:trait-impls-by c/*si*) trait)]
                           (for [ip (let [st (shallow t)]
-                                     (cond (and (= :adt (first st)) (number? (second st))) (get by :blanket)   ; the crate's own type
+                                     (cond (and (= :adt (first st)) (number? (second st)))   ; the crate's own type
+                                           ;; (queue 600c: and its trait impls another module file holds, as inherent-paths
+                                           ;; takes its inherent ones: alloc's vec/spec_extend.rs' SpecExtend for Vec)
+                                           (concat (get by :blanket) (other-file-impls (second st) by))
                                            ;; an integer (float) variable: the integral (floating) types' impls
                                            (and (tvar? st) (#{:int :float} (second st)))
                                            (concat (for [k (keys by) :when (string? k)
