@@ -3565,6 +3565,7 @@
     nil
     (declare-enum!* scope n)))
 
+(declare user-conv)
 (defn- declare-enum!* [scope n]
   (let [;; (queue 492, the checker: an enumeration defined by a qualified name is the named class's or namespace's member,
         ;; its enumerators too, [dcl.enum]/1, [class.mem]: `enum A::B : int { x };` then A::x)
@@ -3663,8 +3664,42 @@
                                                          (kids m)))
                                               (some walk (kids m)))))
                         x))
+                ;; (cpp-sema-rest, the checker: [dcl.enum]/5, an initializer of class type: without a fixed underlying type an
+                ;; integral constant expression, the class contextually implicitly converted ([conv]/5: exactly one conversion
+                ;; function to an integral or unscoped enumeration type, else none or "ambiguous"); with one a converted constant
+                ;; expression of it ([expr.const]/12: a user-defined conversion, the conversion functions ranked by their standard
+                ;; conversions to it, [over.match.conv], no floating-integral conversion and no narrowing): cpp0x/enum29.C)
+                cbad (when (and x (checking?) (map? xt) (abi/class? xt) (not (header-node? n)))
+                       (let [cl (abi/cls (:id xt))
+                             fixed (or scoped (get-in n [:fixedUnderlyingType :qualType]))
+                             cands (for [fid (distinct (conv-fns (:id xt))) :let [g (fnd fid) r (abi/unq (abi/non-ref (:ret (:ty g))))]
+                                         :when (and (not (:explicit g)) (map? r))]
+                                     r)
+                             ints (distinct (filter #(or (abi/integral? %) (and (abi/enum? %) (not (:scoped (abi/enm (:id %)))))) cands))]
+                         (when (and cl (:complete cl) (empty? (conv-tmpls (:id xt))))
+                           (if-not fixed
+                             (cond (and (empty? ints) (seq cands)) (str "codegen: enumerator value for '" (:name c) "' must have integral or unscoped enumeration type")
+                                   (> (count ints) 1) (str "codegen: ambiguous call (the conversion of '" (:name cl) "' for the enumerator '" (:name c) "' is ambiguous)")
+                                   :else nil)
+                             (let [u (abi/unq under)
+                                   rk (for [r (distinct cands) :let [k (std-rank {:op :call :ty r} r u)] :when k] [k r])
+                                   best (when (seq rk) (reduce min (map first rk)))
+                                   tied (filter #(= best (first %)) rk)]
+                               (cond (> (count tied) 1) (str "codegen: ambiguous call (the conversion of '" (:name cl) "' for the enumerator '" (:name c) "' is ambiguous)")
+                                     (and (= 1 (count tied)) (abi/floating? (second (first tied))))
+                                     (str "codegen: narrowing conversion of an object of class '" (:name cl) "' through a floating type to the underlying type (enumerator '" (:name c) "')")
+                                     (= 1 (count tied))
+                                     (let [v (try (ce-try (user-conv {:scope bs} (rv (analyze {:scope bs} x)) (second (first tied)) false) true) (catch arbace.lang.ExceptionInfo _ nil))]
+                                       (when (and (= :int (:op v)) (integer? (:v v)) (abi/integral? u) (not= :bool (abi/bn (abi/underlying u))))
+                                         (let [bits (* 8 (abi/size-of u)) sg (abi/signed? u) xv (bigint (:v v))
+                                               lo (if sg (- (bigint (.shiftLeft java.math.BigInteger/ONE (int (dec bits))))) 0N)
+                                               hi (if sg (dec (bigint (.shiftLeft java.math.BigInteger/ONE (int (dec bits))))) (dec (bigint (.shiftLeft java.math.BigInteger/ONE (int bits)))))]
+                                           (when (and (<= bits 64) (or (< xv lo) (> xv hi)))
+                                             (str "codegen: narrowing conversion of '" xv "' to the underlying type (enumerator '" (:name c) "')")))))
+                                     :else nil))))))
                 bad (when (or xt to-self fl98)
-                      (cond fl98 (str "codegen: floating-point literal cannot appear in a constant-expression (enumerator '" (:name c) "')")
+                      (cond cbad cbad
+                            fl98 (str "codegen: floating-point literal cannot appear in a constant-expression (enumerator '" (:name c) "')")
                             to-self (str "codegen: invalid conversion to incomplete type '" nm "' in the initializer of its enumerator '" (:name c) "'")
                             (or (abi/fn? xt) (= :overload (:k xt)))
                             (str "codegen: enumerator value for '" (:name c) "' is not an integer constant")
@@ -3678,7 +3713,9 @@
                             (str "codegen: could not convert '" (:name c) "' from '" (:name (abi/enm (:id xt))) "' to '"
                                  (str/trim (str (or (get-in n [:fixedUnderlyingType :qualType]) "int"))) "'")
                             :else nil))
-                _ (when bad (*on-refusal* (ex-info bad {:codegen/refused :enum}) c))
+                _ (when bad (*on-refusal* (ex-info bad {:codegen/refused (cond (str/starts-with? bad "codegen: ambiguous call") :overload
+                                                                              (str/starts-with? bad "codegen: narrowing conversion") :narrowing
+                                                                              :else :enum)}) c))
                 x (if bad nil x)
                 v (if x
                     (if (checking?)
