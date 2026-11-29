@@ -5906,3 +5906,44 @@ Not fixed, with evidence:
 - **t08097** (BeanLinkerRecordsTest, both levels, `:invoke`): jdk.dynalink, a module outside the world (interp ClassNotFoundException
   CallSiteDescriptor, compiled refused at SimpleRelinkableCallSite). Bringing jdk.dynalink in needs its linkers' method handles and
   call sites (java.lang.invoke beyond what j2g compiles, J2G-SPEC §12): not in reach here.
+
+## As built: java-speed-1129, the world calls' protocol (2026-11-29; branch `java-speed-1129`, from mac/next `601148449`)
+
+The last row of `:speed-hang` at the interp level, t04656 (StringBuffer/ECoreIndexOf), after queue 613. Measured on train
+12's executable `67ef58a13c1d9da91b60` (one run, the 8-CPU cap, `JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`): it passes in 1,189 s
+of CPU (1,112 s wall), twice the 600 s threshold. Its profile (`ARBACE_CPUPROFILE`, the first 180 s): the test's loops
+(naiveFind's `codePointAt`, `Character.charCount`, `length()`; exhaustive's copies and buffers) are about six calls into the
+world per iteration, and the calls' protocol is 81% of the CPU (CallV.evalJ 48%, CallR.evalJ 34%), the callees' own work
+(String.codePointAt, StringBuffer.toString, Character.charCount) about 5%. Within it: the `[]any` of each typed call's
+arguments, allocated (`mallocgcSmallScanNoHeaderSC2`, 13.4%) and collected (the mark workers and the sweeper, 6.6%);
+InvokeTypedCount (2.9%, a frame made large by its error path), Rt/kind per argument per call (3.6%), CallV.lookup's
+klassOf through the host on receivers of final classes (5.3%), the member table's per-method closure
+(`decodeMembers.func1`, 4.0% with the dispatch), Local.eval's kind switch (5.0%), Rt's class-initialization checks on
+Rt/HOST (1.6%). Built (arbace/lang/Compiler.ae's CF, jrt's natives.ae, class.ae and members.ae), all general:
+
+- **The thread's argument arrays** (`CF$Thr.s1`-`s3`, Rt/callWorld, `Host.call1`-`call3`, `Evaluator.invokeTyped1`-`3`):
+  a typed world call of one to three arguments hands the invoker the thread's array of that count, taken after the
+  arguments are evaluated (the field nil while in use, so a call back into the interpreter from the callee takes a new
+  one) and given back when the call returns (not when it throws: the next call makes another); the native clears it
+  after the call. The invokers only read their arguments (jrt's convertArgs already passes a caller's own array). No
+  allocation per call. Expected: the allocation's 13% and most of the collector's 7%.
+- **The member table's dispatch called directly** (`MethodInfo.Disp`, `Index`, set by decodeMembers for a present
+  method): InvokeTypedCall calls the table's dispatch function with the method's index, without the closure (frames:
+  the closure was elided in traces, jrt's own, as the dispatch is). The typed calls' errors made apart
+  (`InvokeTypedFail`), InvokeTypedCount small; InvokeTypedArg tests the identity conversion first. Expected: 3-5%.
+- **Per-node precomputation in CallR and CallV**: the parameters' kinds (`Rt/kinds`, no Rt/kind per argument per call),
+  the host (`Rt/HOST` when the node is made, no Rt read per call), the slots of arguments that are locals of a long or
+  reference slot of their parameter's kind (`Rt/localSlots`, read from the frame without the node's evaluation) and of a
+  CallV's receiver local (`tslot`). Expected: 5-7%.
+- **No receiver lookup when it cannot be interpreted** (CallV's `world`): when the method or its class is final (String,
+  StringBuffer), no object of an interpreted class can be the receiver with a method of its own, so the call goes to the
+  world without klassOf and the inline cache. Expected: about 5%.
+- **Local's kind computed once** (`Local.k`): Local.eval without Rt/kind. Expected: 2%.
+
+Expected together: about 35-45% of t04656's CPU, 1,189 s to roughly 650-800 s; more where the allocation's collection
+was heavier (the UTF-16 halves, whose values over 255 box). Not measured here: the branch has no build of its own (the
+coordinator's decision, 2026-11-29: train 13 builds once with java-tail-1129's and this branch's changes, and measures
+t04656 on that build; `test/java/members-speed-1129.txt` names the row, the measured before and the expected after, and
+the command). Not built, for a next round from train 13's profile if the row stays over 600 s: invokers typed by
+signature (no boxing of a primitive argument or result: j2g's member tables), a table of boxed char, short and int
+values beyond Go's 256, specialized call nodes by arity and result kind (Rt/callWorld's generic branches, 6% flat).
