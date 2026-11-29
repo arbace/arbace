@@ -129,7 +129,7 @@
                                   :captured (if t (captured-fields n t) {})
                                   :method-name (:name m)
                                   :sync (has? (:flags m) Opcodes/ACC_SYNCHRONIZED))
-              c/*line* (member-line m)]
+              c/*line* (member-line m) c/*member-line?* true]
       (let [fid (:fn-id c/*f*)]
         (binding [c/*f* (assoc c/*f* :method-fn fid)]
           (let [params (vec (for [b (:params ab)] (c/binding-sym b)))
@@ -354,7 +354,7 @@
         reached (reached? n mm)
         st @(:state d)]
     (binding [c/*f* (new-fn-state pkg n :t 't :this (if leaf 't 'this) :method-ret "V" :ctor true :method-name "<init>")
-              c/*line* (member-line mm)]
+              c/*line* (member-line mm) c/*member-line?* true]
       (let [fid (:fn-id c/*f*)
             outer-p (when (:outer-instance? d) (c/fresh-raw "this_0"))
             ;; the analysis's binding of the outer instance parameter (a lambda's or a prologue
@@ -1054,9 +1054,17 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
           (concat
             [(list 'go/type (symbol g)
                    (apply list 'struct (if (code-class? n) (tag 'j2g_header 'uint64) (super-struct-type pkg n))
-                          (concat
-                            (for [f ifields] (tag (symbol (nm/field-name (:name f))) (field-go-type pkg f)))
-                            (extra-fields pkg n))))]
+                          (let [fs (concat
+                                     (for [f ifields] (tag (symbol (nm/field-name (:name f))) (field-go-type pkg f)))
+                                     (extra-fields pkg n))]
+                            ;; a class of no field of its own over jrt.Object, the header alone, 8 bytes without a
+                            ;; pointer: Go's tiny allocator packs such objects into one 16-byte block, freed only when
+                            ;; all of them are dead, so a weak or phantom reference to one may never be cleared or
+                            ;; enqueued (java-tail-1129: java/lang/ref/Basic's Sub, t04816 compiled); 8 bytes of padding
+                            ;; make it 16, as jrt's objectInstance (round 54)
+                            (if (and (empty? fs) (not (code-class? n)) (= (super-struct-type pkg n) (m/jrt-sym pkg "Object")))
+                              [(tag 'j2g_pad '(array 8 byte))]
+                              fs))))]
             (when-not leaf
               [(list 'go/type (symbol (str g "_I"))
                      (apply list 'interface (super-iface-type pkg n)

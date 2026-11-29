@@ -105,6 +105,23 @@
   the forms' positions (J2G-SPEC §4.3, §7.9.6)."
   nil)
 
+(def ^:dynamic *member-line?*
+  "Whether *line* is the member's own line (arbace.j2g.decls/member-line: its form's line in the forms
+  file), no statement's: in a class read with its Java lines a node's :java-line is then not compared
+  with it (a forms file's line and a Java line are of two files; java-tail-1129: ChainedExceptions'
+  a(), its member at the forms' line 55, its catch's throw new HighLevelException(e) at Java's 48,
+  t04701)."
+  false)
+
+(defn throw-line
+  "The Java line of a throw statement read with its Java lines, which the converter writes on the thrown
+  expression ((throw ^{:java/line 48} (HighLevelException. e))): the panic's, as javac's athrow is on the
+  throw's line (java-tail-1129, t04701); nil for any other node and in a class without Java lines."
+  [node]
+  (let [node (acc/unaccess node)]
+    (when (= :throw (:op node))
+      (:java-line (acc/unaccess (:expr node))))))
+
 (defn with-line
   "form with the current line as :j2g/line, unless it has one (lists only)."
   [form]
@@ -783,8 +800,12 @@
   later line its own line, as javac's (T7024096, t06142)."
   [node]
   (let [jl (:java-line node)]
-    (if (and jl *line* (> (long jl) (long *line*)) (#{:invoke :new} (:op node)))
-      (binding [*line* jl]
+    (if (and jl *line*
+             (or (and (#{:invoke :new} (:op node)) (or *member-line?* (> (long jl) (long *line*))))
+                 ;; a bound method reference's receiver checked for null on its own line, earlier or later
+                 ;; (javac's requireNonNull at the reference, 8172880: NullCheckLineNumberTest, t06329)
+                 (and (= :method-ref (:op node)) (= :bound (:kind node)) (not= (long jl) (long *line*)))))
+      (binding [*line* jl *member-line?* false]
         (let [r (expr* node)]
           (if (and (seq? (:x r)) (instance? arbace.lang.IObj (:x r)))
             (assoc r :x (vary-meta (:x r) assoc :j2g/line jl))
@@ -1618,8 +1639,9 @@
 (defn stmt!
   "Translates node in statement context."
   [node]
-  (binding [*line* (or (:line node) *line*)]
-    (stmt!* node)))
+  (let [l (or (:line node) (throw-line node))]
+    (binding [*line* (or l *line*) *member-line?* (and *member-line?* (nil? l))]
+      (stmt!* node))))
 
 (defn- stmt!*
   [node]
@@ -1713,8 +1735,9 @@
 (defn translate-ctx
   "Translates node in context ctx: {:k :stmt}, {:k :assign :var sym :desc d}, {:k :return}."
   [node ctx]
-  (binding [*line* (or (:line node) *line*)]
-    (translate-ctx* node ctx)))
+  (let [l (or (:line node) (throw-line node))]
+    (binding [*line* (or l *line*) *member-line?* (and *member-line?* (nil? l))]
+      (translate-ctx* node ctx))))
 
 (defn- translate-ctx*
   [node ctx]
@@ -2586,8 +2609,11 @@
         recv (when (= kind :bound)
                (let [x (expr (:recv node))]
                  (hoist-value (if (:null-check node)
-                                (assoc x :x (if (m/pointer-desc? (:t x)) (list (jsym "NN") (:x x))
-                                                (list (list 'inst (jsym "J2g_NotNull") (gotype (:t x))) (:x x))))
+                                (assoc x :x (cond-> (if (m/pointer-desc? (:t x)) (list (jsym "NN") (:x x))
+                                                        (list (list 'inst (jsym "J2g_NotNull") (gotype (:t x))) (:x x)))
+                                              ;; read with its Java lines: the check on the reference's own line (its
+                                              ;; temporary's let may be another's, folded: java-tail-1129, t06329)
+                                              (:java-line node) with-line))
                                 x))))
         [mps mr] (t/parse-method-desc (:desc node))
         psyms (vec (for [i (range (count ps))] (fresh (str "p" i))))
