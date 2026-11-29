@@ -265,6 +265,24 @@
                   :else (boolean (some walk (:inner x)))))]
     (walk n)))
 
+(defn- cx-class-init-not-constant!
+  "cpp-tmpl-c (the checker): a const variable `v` of integral or enumeration type whose initializer `(:init v)` is an object of
+  class type -- its value the result of one of the class's conversion functions -- named as a constant, when every conversion
+  function of that class (and its bases) is surely not constexpr (sema's ce-not-constexpr?): the initialization calls a function
+  that is not constexpr, [expr.const]/5.2, so it is no constant expression and the variable not usable in constant expressions
+  ([expr.const]/4), a sure failure of the template argument ([temp.arg.nontype]/1): GCC's \"'J' was not initialized with a
+  constant expression\", parse/constant4.C's Y<J> in Foo<int>. No conversion function template among them."
+  [v scope nm]
+  (when (and (sema/checking?) (map? (:ty v)) (abi/integral? (abi/unq (:ty v))))
+    (let [at sema/*at* saved (some-> at deref)
+          it (try (abi/unq (:ty (sema/analyze {:scope scope} (:init v)))) (catch arbace.lang.ExceptionInfo _ nil)
+                  (finally (when at (reset! at saved))))
+          id (when (and (map? it) (abi/class? it)) (:id it))
+          cs (when (and id (abi/cls id) (not (:incomplete (abi/cls id))) (empty? (sema/conv-tmpls id))) (seq (sema/conv-fns id)))]
+      (when (and cs (every? #(#'sema/ce-not-constexpr? (sema/fnd %)) cs))
+        (throw (ex-info (str "codegen: not a constant: " nm " (not initialized with a constant expression: its class's conversion function is not constexpr)")
+                        {:codegen/refused :template :cx/sure-drop true}))))))
+
 (defn- const-entity [scope parts]
   (let [es (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope parts))
         e (first es)]
@@ -291,15 +309,22 @@
                    (and (sema/checking?) (= 1 (count parts)) (map? (:ty v)) (abi/class? (abi/unq (:ty v))) (:constexpr v))
                    (or (cx-class-targ scope (symbol (first parts)) abi/long*) (fail :template "not a constant: " (first parts)))
                    (and (:c (:ty v)) (:init v))
-                   (try (var-value v (sema/const-int (or (:def-scope v) scope) (:init v)))
-                        (catch arbace.lang.ExceptionInfo x
-                          ;; (cpp-sema-inst (6): an initializer surely no constant expression, cx-sure-nonconst-init?: the variable
-                          ;; not usable, a sure failure; cpp0x/constexpr-70204a.C's fn1<y, I> of `const int x = I * a, y = x;`)
-                          (if (and (sema/checking?) (not (:constexpr v)) (map? (:init v)) (abi/integral? (abi/unq (:ty v)))
-                                   (cx-sure-nonconst-init? (or (:def-scope v) scope) (:init v) 0))
-                            (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
-                                            (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
-                            (throw x))))
+                   (let [at sema/*at* saved (some-> at deref)]
+                     (try (var-value v (sema/const-int (or (:def-scope v) scope) (:init v)))
+                          (catch arbace.lang.ExceptionInfo x
+                            ;; (cpp-tmpl-c: a class object whose conversion functions are surely not constexpr, cx-class-init-not-constant!,
+                            ;; reported at the argument, the analysis' position before the initializer's; parse/constant4.C's Y<J>)
+                            (let [failed (some-> at deref)]
+                              (when (and (sema/checking?) at) (reset! at saved))
+                              (cx-class-init-not-constant! v (or (:def-scope v) scope) (first parts))
+                              (when at (reset! at failed)))
+                            ;; (cpp-sema-inst (6): an initializer surely no constant expression, cx-sure-nonconst-init?: the variable
+                            ;; not usable, a sure failure; cpp0x/constexpr-70204a.C's fn1<y, I> of `const int x = I * a, y = x;`)
+                            (if (and (sema/checking?) (not (:constexpr v)) (map? (:init v)) (abi/integral? (abi/unq (:ty v)))
+                                     (cx-sure-nonconst-init? (or (:def-scope v) scope) (:init v) 0))
+                              (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
+                                              (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
+                              (throw x)))))
                    ;; (queue 514, the checker: a function parameter is never a constant expression, [expr.const]/10: a template
                    ;; argument naming one, a sure failure of the template's deduction, other/ptrmem10.C's `foo<C,m>`)
                    (and (sema/checking?) (= :param (:storage v)))
@@ -1558,6 +1583,24 @@
 
 (declare fnaddr-specs)
 (declare sym-scope)
+
+;; cpp-tmpl-c (the checker): the spelling of a non-type parameter's type when it names a typedef declared with GNU's noreturn
+;; attribute (sema's :gnu-noreturn): the GCC 15.2 manual's "Attribute Syntax", an attribute before the declaration's `;`
+;; applies to the declared entity, one that applies to function types alone given to a pointer to function type applies to
+;; its target type -- `typedef void (*fptr)() __attribute((noreturn));` is a pointer to a non-returning function -- so the
+;; argument's function must be one: a converted constant expression ([temp.arg.nontype]/1, [expr.const]/12) makes no
+;; conversion but [conv.fctptr]'s, which adds nothing to a function type. Bound by resolve-arg around decl-arg.
+(def ^:dynamic *noret-param* nil)
+
+(defn- noret-check!
+  "cpp-tmpl-c (the checker): the function `fid` named as the argument `text` of a parameter *noret-param* (above) declared
+  without noreturn: GCC's \"could not convert template argument 'foo<0>' to 'fptr' {aka 'void (*)() __attribute__((noreturn))'}\"."
+  [fid want text]
+  (when (and *noret-param* (sema/checking?) (abi/fn? want) fid (not (:noreturn (sema/fnd fid))))
+    (let [to (str "'" *noret-param* "' {aka '" (sema/gcc-type-str (abi/ptr want)) " __attribute__((noreturn))'}")]
+      (throw (ex-info (str "codegen: could not convert template argument '" (str/replace text #"\s+" "") "' to " to " (a function declared without noreturn)")
+                      {:codegen/refused :conversion :cx/sure-drop true :cx/target to})))))
+
 (defn- decl-arg
   "The argument of a pointer or reference non-type parameter of type `pt` ([temp.arg.nontype]): a function or a
   variable named (&F, F, &v, v for a reference), {:decl [:fn|:var id] :ty pt :mangled s}, or a null pointer; in a
@@ -1628,6 +1671,9 @@
         text (cond (symbol? f) (str/replace (str f) "/" "::")
                    (and (seq? f) (= 'cpp/text (first f))) (second f)
                    (nil? f) "nullptr"
+                   ;; (cpp-tmpl-c: a template-id, `foo<0>` or `&foo<0>`, its specialization taken below)
+                   (and (sema/checking?) (seq? f) (or (= '<> (first f)) (and (= '& (first f)) (= 2 (count f)) (seq? (second f)) (= '<> (first (second f))))))
+                   (pr-str f)
                    :else (fail :template "a pointer argument " (pr-str f)))
         text (str/trim text)
         ;; (cpp-sema-inst (6), the checker: before C++17 a pointer parameter's argument is `& id-expression`, a name or a null
@@ -1661,6 +1707,29 @@
     (when (and (sema/checking?) (#{"__func__" "__FUNCTION__" "__PRETTY_FUNCTION__"} nm) (abi/ptr? pt))
       (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (a string literal)")
                       {:codegen/refused :template :cx/sure-drop true})))
+    (if-let [fid (when-let [g (and (sema/checking?) (or (abi/ptr? pt) (abi/ref? pt)) (seq? f)
+                                   (let [g (if (and (= '& (first f)) (= 2 (count f))) (second f) f)
+                                         ;; (`&foo<1>` kept as its text)
+                                         g (if-let [[_ x] (and (= 'cpp/text (first g)) (string? (second g))
+                                                               (re-matches #"\s*&\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*\s*<.*>)\s*" (second g)))]
+                                             (try (ct/parse-name x) (catch Exception _ nil))
+                                             g)]
+                                     (when (and (seq? g) (= '<> (first g)) (symbol? (second g))) g)))]
+                   ;; (cpp-tmpl-c, the checker: a function template's specialization named by its template-id, `foo<0>` or
+                   ;; `&foo<0>`, for a pointer or reference to function parameter ([temp.arg.nontype]/1 with [over.over]/2 and
+                   ;; [temp.arg.explicit]/2: the arguments written first, the rest deduced from the parameter's function type),
+                   ;; an odr-use as the template's name alone is (below); template/pr34938-1.C's bar< foo<0> >)
+                   (let [want (:to (abi/unq pt))
+                         s (second g)
+                         parts (if (namespace s) (conj (vec (str/split (namespace s) #"/")) (name s)) [(name s)])
+                         es (try (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope parts))
+                                 (catch arbace.lang.ExceptionInfo _ nil))
+                         tids (keep #(when (and (= :tmpl (:e %)) (= :fn (:tk %))) (:id %)) es)]
+                     (when (and (map? want) (abi/fn? (abi/unq want)) (seq tids) (every? #(and (= :tmpl (:e %)) (= :fn (:tk %))) es))
+                       (first (fnaddr-specs {:tmpls tids :targs-forms (vec (nnext g)) :targs-scope scope} (abi/unq want))))))]
+      (do (noret-check! fid (abi/unq (:to (abi/unq pt))) (str/replace (if (= 'cpp/text (first f)) (str (second f)) (pr-str (if (= '& (first f)) (second f) f))) #"^\(<> (\S+) (.*)\)$" "$1<$2>"))
+          (upd-fn! fid assoc :cx-odr true)
+          {:decl [:fn fid] :ty pt :mangled (abi/mangle-fn (sema/fnd fid)) :ref (boolean (abi/ref? pt))})
     (if (#{"nullptr" "0"} nm)
       (do ;; (cpp-tpl2, the checker: the literal 0 for a pointer parameter, [temp.arg.nontype]/2 with [expr.const]/12: a converted
           ;; constant expression admits no integral-to-pointer conversion (C++11's 14.3.2/5 applied only std::nullptr_t's null
@@ -1723,7 +1792,9 @@
                                      (when (and (= :fn (:e %)) (same g) (or (not (and (sema/checking?) (:nx want))) (:nx (:ty g))))
                                        (:id %)))
                                   es)
-                            (fail :template "no function " nm " of the parameter's type"))]
+                            (fail :template "no function " nm " of the parameter's type"))
+                    ;; (cpp-tmpl-c: a parameter of a typedef's pointer to a non-returning function, *noret-param*)
+                    _ (noret-check! fid (abi/unq want) nm)]
                 {:decl [:fn fid] :ty pt :mangled (abi/mangle-fn (sema/fnd fid)) :ref (boolean (abi/ref? pt))})
           :var (let [v (sema/var* (:id e))
                      ;; (cpp-sema-body, the checker: [temp.arg.nontype]/1 with [expr.const]/4-5, a variable of pointer type named
@@ -1846,7 +1917,7 @@
                               {:decl [:var (:id (first (filter #(= :var (:e %)) (sema/lookup scope vn))))] :ty pt :ref false
                                :mangled (let [m (abi/mangle-var v)] (if (str/starts-with? m "_Z") m (str "_Z" (abi/source-name m))))})
                           (throw x))))))))
-            (fail :template "a pointer argument " text)))))))
+            (fail :template "a pointer argument " text))))))))
 
 (defn- cx-ttp-arg-mismatch?
   "Queue 518 (the checker): whether a class template of the parameters `aps` surely cannot be the argument of a template template
@@ -2377,7 +2448,10 @@
                                   {:codegen/refused :conversion :cx/sure-drop true})))))
 ]
       (if (or (abi/ptr? pt) (abi/ref? pt))
-        (decl-arg scope pt f)
+        (binding [*noret-param* (when-let [q (and (sema/checking?) (string? (:qt p)) (re-matches #"\s*([A-Za-z_]\w*)\s*" (:qt p)))]
+                                  (when (some :gnu-noreturn (try (sema/lookup (or pscope scope) (second q)) (catch arbace.lang.ExceptionInfo _ nil)))
+                                    (second q)))]
+          (decl-arg scope pt f))
         (or ;; (cpp-tpl2, the checker: a member function template's address for a pointer to member function, decl-arg's
             ;; odr-use, template/fn-ptr5.C)
             (when (and (sema/checking?) (abi/mptr? pt) (abi/fn? (:to pt)))
@@ -3526,7 +3600,8 @@
                                   ;; (cpp-rt-own: the template arguments written after the name first, [temp.deduct.funcaddr]/1
                                   ;; with [temp.arg.explicit]/2: cxx11-shim_facets.cc's `_M_dtor = __destroy_string<C>;`,
                                   ;; whose C the target type void(*)(void*) does not name)
-                                  ex (when (:targs-text e) (explicit-args t (:targs-text e) (:targs-scope e)))
+                                  ex (cond (:targs-forms e) (resolve-args (:targs-scope e) t (:targs-forms e) false)
+                                           (:targs-text e) (explicit-args t (:targs-text e) (:targs-scope e)))
                                   b (atom (into {} (map-indexed vector ex)))]
                               ;; (cpp-sema-misc, the checker: [temp.deduct.funcaddr]/2, a placeholder in the return type a non-deduced
                               ;; context, the return type determined by the specialization's instantiation)
@@ -3619,6 +3694,18 @@
                          fids)]
         (if (= 1 (count best)) (vec best) fids))
       fids)))
+
+(defn fnaddr-explicit-sure-drop
+  "cpp-tmpl-c (the checker): for an overload set of function templates alone named by a template-id (`bar< foo<0> >`), the
+  refusal its written template arguments surely make for every template ([temp.arg.explicit]/2-3, [temp.deduct.general]/2: an
+  explicit argument that does not match its parameter makes the deduction fail, so the set has no function for any target,
+  [over.over]/2): the first template's refusal, else nil."
+  [e]
+  (when (and (sema/checking?) (seq (:tmpls e)) (empty? (:fns e)) (:targs-text e) (not (:obj e)))
+    (let [rs (for [tid (:tmpls e)]
+               (try (explicit-args (tmpl tid) (:targs-text e) (:targs-scope e)) nil
+                    (catch arbace.lang.ExceptionInfo x (when (:cx/sure-drop (ex-data x)) x))))]
+      (when (every? some? rs) (first rs)))))
 
 ;; (cpp-int2-1129: fnaddr-sure-none? is defined once, above: cpp-read-tail3's forks A and B both wrote it, the same text)
 
@@ -9670,6 +9757,7 @@
          :fnaddr-specs fnaddr-specs
          :fnaddr-sure-none? fnaddr-sure-none?
          :fnaddr-explicit-specs fnaddr-explicit-specs
+         :fnaddr-explicit-sure-drop fnaddr-explicit-sure-drop
          :conv-candidates conv-candidates
          :instantiate-class (fn [tid args] (instantiate-class tid args))
          ;; (a transform trait's name, not a function type returning a type named __x: __c_locale ())

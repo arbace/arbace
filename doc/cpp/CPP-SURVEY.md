@@ -14880,3 +14880,76 @@ test/cpp/divergences-dg.edn's clang-only rows) or outside the area (cpp2a/spaces
 comparisons).
 
 n/a candidates: none.
+
+## As built: cpp-tmpl-c, three template rows, the native parser's locations and the large rows' cause (2026-11-29; branch `cpp-tmpl-c-1129` from mac/next `72886d176`)
+
+The third of three agents over C++'s last counted read rows (independence 0.9972, completeness 1.0); this one the rows left beside
+the other two's areas: parse/limits-initializer1.C and template/show-template-tree-3.C (timeouts), parse/constant4.C, ext/bases2.C,
+ext/bases3.C, ext/vlm1.C and template/pr34938-1.C. Each rule from the standard's text or GCC's manual, the checker's alone:
+
+- A typedef's GNU noreturn as a template parameter's type (template/pr34938-1.C, `db9fde3c8`): the GCC 15.2 manual's "Attribute
+  Syntax" -- an attribute before the declaration's `;` applies to the declared entity, and one that applies to function types alone,
+  given to a pointer to function type, applies to its target type -- makes `typedef void (*fptr)() __attribute((noreturn));` a pointer
+  to a non-returning function ("specifies the type ``pointer to ... non-returning function returning void''"); a non-type parameter of
+  that type takes a converted constant expression ([temp.arg.nontype]/1), which makes no conversion but [conv.fctptr]'s, and that adds
+  nothing to a function type, so `foo<0>`, declared without noreturn, is no argument: the set `bar< foo<0> >` has no function for any
+  target ([temp.arg.explicit]/2-3, [over.over]/2), GCC's "no matches converting function 'bar' to type 'fptr' {aka 'void (*)()
+  __attribute__((noreturn))'}". sema.ae's typedef entity carries :gnu-noreturn; template.ae's *noret-param* (bound by resolve-arg when
+  the parameter's type is spelled by such a typedef) and noret-check! (decl-arg's function branch and its new template-id branch);
+  sema's convert-scalar reports a template-id whose written arguments surely fail every template of the set (template.ae's
+  fnaddr-explicit-sure-drop, a hook). Beside it, decl-arg now takes a function template's specialization named by its template-id,
+  `foo<0>` or `&foo<0>`, for a pointer or reference to function parameter ([temp.arg.nontype]/1 with [over.over]/2 and
+  [temp.arg.explicit]/2; fnaddr-specs takes the written arguments as forms, :targs-forms), where it had refused the argument.
+- A member's template argument with an array bound that is no constant (ext/vlm1.C, `db9fde3c8`): sema's cx-field-bound-error also
+  reads the type template arguments of the class template specializations a non-static data member's type names: `A<int[s]>` of
+  `static const int s;` declared alone (its definition after the class, not reachable: [expr.const]/4) has a bound that is no
+  converted constant expression ([dcl.array]/1), and a template argument's type-id is no automatic variable's declarator, where
+  alone GNU's variable-length arrays are allowed (the manual's "Arrays of Variable Length"); the member's error, as `int a[s];`.
+- A const variable initialized through a non-constexpr conversion function, named as a template argument (parse/constant4.C,
+  `db9fde3c8`): template.ae's cx-class-init-not-constant!, when the variable's initializer is an object of class type whose every
+  conversion function (no conversion function template among them) is surely not constexpr (sema's ce-not-constexpr?), its
+  initialization calls a function that is not constexpr ([expr.const]/5.2), so the variable is not usable in constant expressions
+  ([expr.const]/4) and `Y<J>` fails ([temp.arg.nontype]/1): GCC's "'J' was not initialized with a constant expression", reported at
+  the argument in the instance Foo<int> (diag.ae's :template row for "not a constant").
+
+The native parser's locations (`949cb93bc`): parse.ae's loc made each token's location map once (LOCS, by token index) and kept each
+location value once a parse (LOCI): the nodes over one token, and all the nodes of one macro expansion's tokens, share their maps;
+the nodes' values unchanged.
+
+Rows left and why:
+
+- parse/limits-initializer1.C (1,048,599 tokens after preprocessing: `int v = X262144;`, 2^18 operands of one macro expansion). No
+  quadratic step: the native parse is linear (interpreted, no memory limit: 31 s at 2^16 operands, 128-138 s at 2^18), as
+  cpp-tmpl-b's probes found. The 768 s parse cpp-tmpl-b measured, and the dg read's timeout, are the collector's: the read runs at
+  GOMEMLIMIT=2500MiB, and the file's live heap passes it, so the collector runs without end. Measured (the worktree's .tmp/p/):
+  interpreted on stage 0, no limit, the whole own read (dm) peaks at 2,983 MB live at the base and at 1,721 MB with the locations
+  shared (above), under the limit; the parse alone at the read's GOMAXPROCS=4 and 2500MiB, 289 s and 851 s of CPU at the base, 199
+  s and 432 s with them. Compiled -- the gate executable of 9cbc398c2 (`.tmp/gate-exe/ad855c3a469f6c335a35`, its front end
+  embedded and compiled; a worktree at that commit so that RT.toolSource loads none from the checkout, diag required, not
+  load-file'd) -- at GOMAXPROCS=4 with no limit: preprocess 12 s, parse 29 s, the whole read 3 min 58 s (236 s; 24% of the samples
+  the collector's, 9.3 GB of RSS); with the read's 2500MiB and the base's parser it was still parsing after 7 min 45 s (25 min of
+  CPU), so the re-seed alone does not bring the row under the 300 s cap: the shared locations do the memory's part (the parse's
+  live heap halved), and the compiled read's 236 s leaves little margin under a loaded host (the checks' walks, each over the 2^19
+  nodes, most of the rest). The row is left to the integration's run after the re-seed.
+- template/show-template-tree-3.C: not a loop. Alone it reads in 2 min 27 s interpreted (preprocess 13.5 s, parse 11.7 s, the
+  checker 26 s, the checks' walks over <map> and <vector> the rest, flexible_arrays 15.5 s and uninit_consts 13.9 s the largest),
+  under the cap alone but past it at 4-6 threads under load; and it fails besides: converting `vector<double>()` to the parameter's
+  `vector<float>` makes the checker's instantiation of libstdc++ refuse, in <ext/alloc_traits.h> (a false "no viable function among
+  1 for 1 arguments" of a class argument, located there), which ends the unit's analysis before test()'s two calls are judged;
+  without the headers (a vector and a map of the same shape written in the file) the two lines are reported. The header's refusal
+  is the checker's instantiation gap, not reduced here.
+- ext/bases2.C and ext/bases3.C (GCC's `__bases` and `__direct_bases`, line 8: "incomplete type"): n/a candidates. The GCC 15.2
+  manual does not document either trait (no mention in extend.texi); libstdc++'s <tr2/type_traits> uses them for N2965's bases and
+  direct_bases, and N2965 (2009-09-25, "Type traits and base classes") states no requirement that T be complete -- for a class its
+  bases, for a non-class an empty list -- so no text gives the error at an incomplete class. bases2.C's Y is incomplete only by GCC's
+  recovery of `struct Y : X* {};` (its "expected" error at line 12, which the own front end gives; its recovery drops Y's
+  declaration altogether).
+
+Checks (the worktree's .tmp/bin: dm, a file's diagnostics; reg, a dg-error run of `--front native --only LIST` from the worktree, 4
+threads, no heavy lock, compared with the record by cmp; phash and hrun, the parse output's hashes): f1 at `db9fde3c8`'s rules (113
+files: the rows, the recorded passes the rules reach -- a pointer or reference non-type parameter, a typedef or alias of a pointer to
+function, an address of a template-id, a `static const` integral variable initialized by a qualified name, a template argument with
+an array bound -- and the control's pair; 1 min 26 s): 3 gained, 0 lost, the dg negative control (dr2082-vs-dr1423) failing as it
+must. The locations (`949cb93bc`): the native parse in diag's mode (full headers) of a 582-file sample of the own corpus (seeded,
+13%), each result printed and hashed (SHA-256, identity hashes masked) on the branch and on mac/next `72886d176`: 564 equal, 18 (the
+coroutines files and other deep results) overflowing the printer's stack on both trees; no dg run needed for it.
