@@ -1665,6 +1665,21 @@
                                v)))]
             (let [v (expr)] (when (= @pos (count toks)) v))))))))
 
+(defn- vector-attr-split
+  "cpp-sema-rest4: a spelling that begins with GNU's `__attribute__((__vector_size__(BYTES)))`: [whole BYTES rest], BYTES up to its
+  balanced parenthesis (a regexp's greedy match had taken a function type's parameter's own vector attribute into it, `V (int, V
+  const *)` of the declaration specifiers' vector_size, conversion/simd1.C), or nil."
+  [^String s0]
+  (when-let [pre (re-find #"^\s*__attribute__\(\(__vector_size__\(" s0)]
+    (let [n (count s0)
+          close (loop [i (count pre) d 1] (cond (>= i n) nil
+                                                (= \( (.charAt s0 i)) (recur (inc i) (inc d))
+                                                (= \) (.charAt s0 i)) (if (= d 1) i (recur (inc i) (dec d)))
+                                                :else (recur (inc i) d)))]
+      (when (and close (<= (+ (long close) 3) n) (= "))" (subs s0 (inc (long close)) (+ (long close) 3))))
+        (when-let [[_ et] (re-find #"^\s+(.*)$" (subs s0 (+ (long close) 3)))]
+          [s0 (subs s0 (count pre) close) et])))))
+
 (defn resolve-type
   "The semantic type of clang's spelling `s` in `scope`."
   [scope ^String s0]
@@ -1676,12 +1691,12 @@
   ;; (queue 439: BYTES an integer constant expression of literals, sizeof (TYPE), + - * / and parentheses, g++.dg's
   ;; ext/is_aggregate.C's `vector_size (4 * sizeof (int))`, evaluated by vector-bytes)
   (when (re-find #"vector_size__\s*\(" s0)
-    (let [[_ b et] (re-find #"^\s*__attribute__\(\(__vector_size__\((.+)\)\)\)\s+(.*)$" s0)]
+    (let [[_ b et] (vector-attr-split s0)]
       (when (or (nil? b) (nil? (vector-bytes scope b))) (fail :type "a GNU vector type (" s0 ")"))))
   ;; (cpp-vec, 2026-11-25: the checker's too, 577-1 (a): the GCC manual's "Using Vector Instructions through Built-in Functions"
   ;; -- a vector is declared, initialized from a braced list, given its size, its elements read by subscript; what the checker
   ;; does not model of it, its operators and conversions, it refuses where it meets them, as the code generator does)
-  (if-let [[_ b et] (re-find #"^\s*__attribute__\(\(__vector_size__\((.+)\)\)\)\s+(.*)$" s0)]
+  (if-let [[_ b et] (vector-attr-split s0)]
     (let [n (long (vector-bytes scope b))
           vec-of (fn [t]
                    (let [e (abi/unq t)
@@ -18091,7 +18106,13 @@
                                (cond-> {:s :static-local :var id}
                                  (checking?) (assoc :cx-at (:range d))
                                  (and (checking?) (= "extern" (:storageClass d))) (-> (dissoc :cx-at) (assoc :cx-extern true)))))
-                         (let [;; (queue 492, the checker: a variable whose initialization is refused is declared all the
+                         (let [;; (cpp-sema-rest4, the checker: [basic.scope.pdecl]/1, the variable's point of declaration is
+                               ;; before its initializer, which names it: `constexpr A a1 = { 0, a1.ar[0] };`, cpp0x/constexpr-array12.C;
+                               ;; no placeholder type's, whose initializer may not name it, [dcl.spec.auto.general]/11)
+                               pre (when (and (checking?) (:name d) (not (has-auto? (:ty (var* id)))))
+                                     (enter! (:scope ctx) (:name d) {:e :var :id id})
+                                     true)
+                               ;; (queue 492, the checker: a variable whose initialization is refused is declared all the
                                ;; same, as GCC declares it, so the block's later statements find it: `A a2 (a); a2 = a;`)
                                init (try (let [init (binding [*cx-arms-evaluated* (and (checking?) (not (:constexpr d)) (not (:c (:ty (var* id))))
                                                                                        (not (abi/ref? (:ty (var* id)))))]
@@ -18102,7 +18123,7 @@
                                            (cx-ctor-immediate! ctx (var* id) init d)
                                            init)
                                          (catch arbace.lang.ExceptionInfo x
-                                           (when (and (checking?) (:codegen/refused (ex-data x)) (:name d) (not (has-auto? (:ty (var* id)))))
+                                           (when (and (checking?) (:codegen/refused (ex-data x)) (:name d) (not (has-auto? (:ty (var* id)))) (not pre))
                                              (enter! (:scope ctx) (:name d) {:e :var :id id}))
                                            ;; (queue 508, the checker: a default-initialization's refusal, no initializer
                                            ;; analyzed to locate it, at the declaration, as GCC: it had taken the stale last
@@ -18119,7 +18140,7 @@
                                              (or (:constexpr d) (and (:c t) (abi/integral? t))))
                                       (if-let [c (ce-try (:e init) true)] (assoc init :e c) init)
                                       init)]
-                           (enter! (:scope ctx) (or (:name d) "") {:e :var :id id})
+                           (when-not pre (enter! (:scope ctx) (or (:name d) "") {:e :var :id id}))
                            (when (and (checking?) (:constexpr d) (map? init) (abi/class? (abi/unq t)))
                              (upd-var! id assoc :cx-linit init))
                            (cond-> {:s :decl :var id :init init} (and (checking?) (:range d)) (assoc :cx-at (:range d))))))
@@ -20765,5 +20786,26 @@ protected:
            (when (and (checking?) *on-refusal* (not (some-> *fatal* deref)))
              (doseq [[cid c] (sort-by key @abi/*classes*)
                      :when (and (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (some (comp map? :init) (:fields c)))]
-               (cx-nsdmi-check! cid))))))
+               (cx-nsdmi-check! cid))
+             ;; (cpp-sema-rest4, the checker: [cmp.categories.pre]/1, a comparison category type used without <compare> -- "even an
+             ;; implicit use in which the type is not named (e.g., via the auto specifier in a defaulted three-way comparison ...)" --
+             ;; is ill-formed: a main-file class's member operator<=> defaulted with the declared return type auto, its subobjects
+             ;; scalars alone, so that the deduced type is a comparison category ([class.spaceship]/2), where std declares none of
+             ;; them; GCC's "'strong_ordering' is not a member of 'std'", at the operator, whether or not it is used;
+             ;; cpp2a/spaceship-synth-neg3.C)
+             (doseq [[cid c] (sort-by key @abi/*classes*)
+                     :when (and (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (:complete c) (not (:header c)) (empty? (:bases c)))]
+               (when-let [g (some (fn [id] (let [g (fnd id)]
+                                             (when (and (:defaulted g) (= "<=>" (:op g)) (= :auto (:k (:ret (:ty g))))
+                                                        (:node g) (not (header-node? (:node g))))
+                                               g)))
+                                  (:methods c))]
+                 (when (and (every? (fn [f] (let [t (loop [t (abi/unq (:ty f))] (if (abi/arr? t) (recur (abi/unq (:of t))) t))]
+                                              (and (map? t) (abi/scalar? t) (not (abi/mptr? t)))))
+                                    (:fields c))
+                            (every? (fn [nm] (nil? (:ty (type-entity (try (lookup-qualified *root* ["std" nm] true) (catch arbace.lang.ExceptionInfo _ nil))))))
+                                    ["strong_ordering" "weak_ordering" "partial_ordering"]))
+                   (*on-refusal* (ex-info "codegen: 'strong_ordering' is not a member of 'std' (did you forget to '#include <compare>'?)"
+                                          {:codegen/refused :cmp-header :cx/node (:node g)})
+                                 (:node g)))))))))
       {:fns @*fns* :vars @*vars* :order @*order* :classes @abi/*classes* :enums @abi/*enums* :ns-tags @abi/*ns-tags* :root root}))))

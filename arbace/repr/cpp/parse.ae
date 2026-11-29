@@ -2842,7 +2842,8 @@
           (let [ty (binding [*tdef-ctx* "in casts"] (parse-type-id p :cast))
                 ;; (h-cpp-read: a cast's type-id holds no placeholder type, [dcl.spec.auto.general]/5: GCC's "expected
                 ;; primary-expression")
-                _ (when (some #(= :auto (:t %)) (tree-seq map? (comp vector :of) ty))
+                ;; (cpp-sema-rest4: a function type's return type among them, `(auto(*)())(&foo)`, cpp1y/pr60332.C)
+                _ (when (some #(= :auto (:t %)) (tree-seq map? #(remove nil? [(:of %) (when (= :f (:t %)) (:r %))]) ty))
                     (soft-diag! p (inc b) (str "expected primary-expression before '" (ts (tok-at p (inc b))) "'")))]
             (expect! p ")")
             (if (is? p "{")
@@ -7521,6 +7522,16 @@
                   late* (fn [f] (cond (= ctx :block) (f)
                                       qcls (in-scope p (sc/new-scope :lookup (scope p) qcls) (f))
                                       :else (with-late* p f)))
+                  ;; (cpp-sema-rest4: [basic.scope.pdecl]/1, a variable's point of declaration is after its complete declarator and
+                  ;; before its initializer, so the initializer names it: `int i = i;`, cpp0x/constexpr-array12.C's `constexpr A a1 =
+                  ;; { 0, a1.ar[0] };` -- a block's or a namespace's unqualified variable, declared here as below, then again with
+                  ;; its initializer's facts)
+                  _ (when (and nm (not field) (#{:block :top} ctx) (nil? (:args lp)) (= 1 (count (:parts qn))) (not (:g qn))
+                               (not (:typedef ds)) (not (:friend ds)) (not= :f (:t ty)) (not (and (:undeclared-type ds) (= ctx :block)))
+                               (not (and tmpl (pos? (long (:n tmpl))))) (or (is? p "=") (is? p "{") (is? p "(")))
+                      (declare! p (cond-> {:k :var :name nm :ty ty :vat ni}
+                                    (= "static" (:storage ds)) (assoc :static true)
+                                    (= "C" *linkage*) (assoc :clink true))))
                   ib (ix p)
                   [x init] (cond
                              (accept! p "=") [(if (skim? p) (do (skip-init! p (boolean (and tmpl (pos? (long (:n tmpl)))))) nil) (late* #(parse-init-clause p))) "c"]

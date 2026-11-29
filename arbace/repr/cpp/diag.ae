@@ -2823,7 +2823,8 @@
                           (when (seq t) (map str/trim (str/split t #"\s*,\s*(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)")))))
         vis-of (fn [n] (or (:_vis n)
                            (some #(when (= "visibility" (gnu-attr-name %)) (some->> (:_arg %) (re-find #"\"([^\"]*)\"") second)) (gnu-attrs-of n))))
-        seen-vis (java.util.HashMap.)]
+        seen-vis (java.util.HashMap.)
+        seen-tags (java.util.HashMap.)]
     (walk-nodes
      (fn [n parent]
        (let [k (:kind n)]
@@ -2835,6 +2836,25 @@
                                                 :else nil))
                                   as)]
                (report! a :gnu-rule bad))))
+         ;; (cpp-sema-rest4: the manual's "A redeclaration of an entity must not add new ABI tags, since doing so would change the
+         ;; mangled name": a namespace-scope function (by its name and type) or class declared again with a tag its first declaration
+         ;; lacks, GCC's "redeclaration of 'X' adds abi tag \"foo\"", at the later; abi/abi-tag2.C)
+         (when (and (#{"FunctionDecl" "CXXRecordDecl"} k) (string? (:name n)) (seq (:name n)) (mine? n)
+                    (or (nil? parent) (#{"TranslationUnitDecl" "NamespaceDecl" "LinkageSpecDecl"} (:kind parent))))
+           (let [key [(System/identityHashCode parent) k (:name n) (when (= "FunctionDecl" k) (strip-noexcept (get-in n [:type :qualType])))]
+                 tags (set (for [a (gnu-attrs-of n) :when (= "abi_tag" (gnu-attr-name a)) [_ t] (re-seq #"\"([^\"]*)\"" (str (:_arg a)))] t))
+                 ;; (a class's declaration without its body keeps no attribute node: its class-head's text between the class-key and
+                 ;; the name)
+                 tags (if (and (= "CXXRecordDecl" k) (empty? tags))
+                        (let [b (get-in n [:range :begin :offset]) e (get-in n [:loc :offset])]
+                          (if (and b e (<= 0 (long b) (long e) (.length src)))
+                            (set (for [[_ as] (re-seq #"\babi_tag(?:__)?\s*\(([^)]*)\)" (subs src (long b) (long e))) [_ t] (re-seq #"\"([^\"]*)\"" as)] t))
+                            tags))
+                        tags)]
+             (if-let [old (.get seen-tags key)]
+               (when-let [t (first (remove old (sort tags)))]
+                 (report! n :gnu-rule (str "redeclaration of '" (:name n) "' adds abi tag \"" t "\"")))
+               (.put seen-tags key tags))))
          ;; aligned on an enumerator
          (when (= "EnumConstantDecl" k)
            (when (some #(= "aligned" (gnu-attr-name %)) (gnu-attrs-of n))
@@ -4497,8 +4517,10 @@
                             (when (re-matches #"(?:\d[\d']*\.?[\d']*|\.\d[\d']*)(?:[eE][-+]?\d+)?(?i:u?(?:h|l|ll)?[kr])" t)
                               (let [[l c] (line-col starts (long b))]
                                 (.add out {:line l :col c :kind :error :rule :literal :msg "fixed-point types not supported in C++"}))))))))
-                  (:nodes u) nil))
-    (vec out)))
+                  ;; (cpp-sema-rest4: a decltype's operand too, which the parser keeps beside the tree, :decltypes; cpp0x/decltype-38655.C's
+                  ;; `__decltype(0r)* p`)
+                  [(:nodes u) (vec (vals (:decltypes u)))] nil))
+    (vec (distinct out))))
 
 ;; GNU's gnu_inline (cpp-gnu, 2026-11-22; the GCC 15.2 manual's "Common Function Attributes": gnu_inline with inline gives GNU C89's
 ;; inline semantics, the definition used for inlining alone, "in C++ ... it still requires the inline keyword"): the inline declarations
@@ -10136,6 +10158,45 @@
       (vec out))))
 
 (swap! checks conj internal-undefined)
+
+;; cpp-sema-rest4: [class.compare.default]/1, "A definition of a comparison operator as defaulted that appears in a class shall be the
+;; first declaration of that function": a friend comparison operator function defaulted in its class -- or the == a defaulted friend <=>
+;; declares implicitly ([class.compare.default]/5: `friend bool operator==(const X&, const X&)`, defined as defaulted in X, when X
+;; declares no == itself) -- whose function the enclosing namespace declared before (its name and parameter types, the elaborated
+;; keywords aside); GCC's "'...' defaulted after its first declaration", at the friend (cpp2a/spaceship-synth6.C).
+(defn defaulted-not-first
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        norm (fn [^String qt] (let [i (.indexOf qt "(")]
+                                (when (>= i 0) (-> (subs qt i) (str/replace #"\b(?:struct|class|union|enum)\s+" "") (str/replace #"\s+" "")))))
+        cmp-op? (fn [nm] (contains? #{"operator==" "operator!=" "operator<" "operator>" "operator<=" "operator>=" "operator<=>"} nm))
+        mine? (fn [x] (= main (get-in x [:loc :file])))]
+    (letfn [(region! [nodes]
+              (let [seen (java.util.HashMap.)]
+                (doseq [n nodes :when (map? n)]
+                  (case (:kind n)
+                    "NamespaceDecl" (region! (:inner n))
+                    "LinkageSpecDecl" (region! (:inner n))
+                    "FunctionDecl" (when (and (cmp-op? (:name n)) (not (:explicitlyDefaulted n)))
+                                     (when-let [k (norm (str (get-in n [:type :qualType])))] (.put seen [(:name n) k] n)))
+                    "CXXRecordDecl"
+                    (when (and (:completeDefinition n) (mine? n))
+                      (let [fr (for [d (:inner n) :when (= "FriendDecl" (:kind d)) f (:inner d) :when (= "FunctionDecl" (:kind f))] f)
+                            has-eq? (or (some #(= "operator==" (:name %)) fr)
+                                        (some #(and (= "CXXMethodDecl" (:kind %)) (= "operator==" (:name %))) (:inner n)))]
+                        (doseq [f fr :when (and (:explicitlyDefaulted f) (cmp-op? (:name f)) (mine? f))]
+                          (let [k (norm (str (get-in f [:type :qualType])))
+                                hit (or (when k (.get seen [(:name f) k]))
+                                        (when (and k (= "operator<=>" (:name f)) (not has-eq?)) (.get seen ["operator==" k])))]
+                            (when hit
+                              (let [[l c] (line-col starts (long (get-in f [:loc :offset])))]
+                                (.add out {:line l :col c :kind :error :rule :defaulted-first
+                                           :msg (str "'" (:name f) "' defaulted after its first declaration")})))))))
+                    nil))))]
+      (region! (:nodes u)))
+    (vec out)))
+
+(swap! checks conj defaulted-not-first)
 
 ;; cpp-rind (2026-11-24): [class.union.anon]/1, an anonymous union's member names are declared in the scope where the union is
 ;; declared and conflict with that scope's other declarations ([basic.scope.scope]/4): a namespace-scope or block-scope variable
