@@ -809,6 +809,10 @@
    [:cxstr #"^codegen: constexpr string " "constexpr string"]
    ;; (cpp-own: [temp.spec.partial.general]/1, arbace.cpp.template/cx-partial-after-instantiation!)
    [:template #"^codegen: partial specialization of '.*' after instantiation of" "partial specialization after instantiation"]
+   ;; (cpp-sema-inst: a lambda-expression as a template argument before C++20, arbace.cpp.template's decl-arg)
+   [:template #"^codegen: lambda-expression in template-argument only available from C\+\+20" "lambda-expression in template-argument"]
+   ;; (cpp-sema-inst: [temp.expl.spec]/7, arbace.cpp.sema's declare-fn!)
+   [:template #"^codegen: specialization of '.*' after instantiation$" "specialization after instantiation"]
    [:undecl #"^codegen: use of undeclared identifier" "use of undeclared identifier"]
    ;; (queue 487: [basic.lookup.general]/1 and /4 through using-directives, [namespace.udir]/2, [namespace.qual]/2)
    [:ambiguous #"^codegen: reference to '.*' is ambiguous" "reference to X is ambiguous"]
@@ -832,6 +836,8 @@
    ;; (cpp-sema-tmpl: template.ae's template-arg-of, `T::template B` of a class without it)
    [:template #"^codegen: no class template named '.*' in '" "no class template named in the class"]
    [:template #"^codegen: alias template specialization '.*' after '" "alias template specialization in an elaborated type specifier"]
+   ;; (cpp-sema-inst: an elaborated-type-specifier's `enum` naming no enumeration, arbace.cpp.sema's cx-elab-class!)
+   [:type #"^codegen: using typedef-name '.*' after 'enum'" "using typedef-name after 'enum'"]
    [:template #"^codegen: explicit instantiation of '.*' in a namespace that does not enclose its template's" "explicit instantiation in a namespace that does not enclose its template"]
    ;; (cpp-sema-tmpl: [temp.explicit]/5, template.ae's explicit class instantiation)
    [:template #"^codegen: explicit instantiation of '.*' before definition of template" "explicit instantiation of undefined template"]
@@ -850,6 +856,8 @@
    [:enum #"^codegen: no integral type can represent all of the enumerator values" "no integral type can represent all of the enumerator values"]
    ;; (round 54: [class.mi]/3)
    [:base #"^codegen: duplicate base type" "base class specified more than once as a direct base class"]
+   ;; (cpp-sema-inst: [class.derived.general]/2, arbace.cpp.sema's cx-non-class-base!)
+   [:base #"^codegen: base type '.*' fails to be a struct or class type" "base type fails to be a struct or class type"]
    ;; (CP368 (a): a member of a class being defined, clang's err_field_incomplete_or_sizeless; the instantiation depth,
    ;; clang's err_template_recursion_depth_exceeded)
    [:incomplete #"^codegen: field has incomplete type" "field has incomplete type"]
@@ -926,8 +934,9 @@
    [:call #"^codegen: missing argument" "too few arguments to function call"]
    [:call #"^codegen: call of a non-function" "called object type is not a function or function pointer"]
    ;; (cpp-sema-body: a qualified destructor name called with no object, arbace.cpp.sema's name-expr)
-   [:call #"^codegen: cannot call member function '[^']*~[^']*' without object" "cannot call member function without object"]
-   ;; (cpp-sema-rest: [over.call.func]/3, sema's analyze-call)
+   [:call #"^codegen: cannot call member function '[^']*' without object" "cannot call member function without object"]
+   ;; (cpp-sema-rest: [over.call.func]/3, sema's analyze-call; cpp-int2-1129: cpp-sema-inst's rule above, for every member
+   ;; function, has taken cpp-read's destructor-only one and covers this one, kept as rest wrote it)
    [:call #"^codegen: cannot call member function '[^']*' without object \(an explicit object member function\)" "cannot call member function without object"]
    ;; (cpp-sema-body: typeid of a qualified function type or a pointer to one, arbace.cpp.sema's CXXTypeidExpr)
    [:rtti #"^codegen: typeid of an invalid use of qualified function type" "invalid use of qualified function type"]
@@ -1912,7 +1921,17 @@
                                      (.containsKey heads [path cls]) (= (vec args) (vec (.get heads [path cls]))))
                             (let [[sig exc] (split-exc (str (get-in f [:type :qualType])))]
                               (enter! [:member path cls (str (:name f) "|" (rename-params sig args))] f
-                                      (exc-class (when exc (rename-params exc args))) nil))))
+                                      (exc-class (when exc (rename-params exc args))) nil)))
+                          ;; (cpp-sema-inst: an explicit specialization of a member of a class template's specialization,
+                          ;; `template <> void foo<int>::bar() throw(float) {}`, redeclares the member the specialization has from
+                          ;; the template ([temp.expl.spec]/? with [except.spec]/5 of C++14): compared with it when its type names
+                          ;; none of the template's parameters, template/error36.C)
+                          (when (and (= "CXXMethodDecl" (:kind f)) (not= "FunctionTemplateDecl" (:kind n))
+                                     (.containsKey heads [path cls]) (seq args) (= (count args) (count (.get heads [path cls])))
+                                     (not= (vec args) (vec (.get heads [path cls])))
+                                     (re-find #"template\s*<\s*>[^;{}]*$" (subs src (max 0 (- off 300)) off)))
+                            (let [[sig exc] (split-exc (str (get-in f [:type :qualType])))]
+                              (enter! [:member path cls (str (:name f) "|" sig)] f (exc-class exc) nil))))
                         (enter! [:ns path k] f c nil))))
                   "ClassTemplateDecl" (when-let [rec (last (:inner n))] (class! path rec (map :name (butlast (:inner n))) (:name n)))
                   "CXXRecordDecl" (class! path n nil (:name n))
