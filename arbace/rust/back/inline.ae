@@ -186,6 +186,7 @@
 (defn- const-struct [elts]
   (cond (every? #(contains? #{0 'false 'null 'zeroinitializer} (second %)) elts) 'zeroinitializer
         (every? #(= 'poison (second %)) elts) 'poison
+        (and (seq elts) (every? #(= 'undef (second %)) elts)) 'undef   ; (queue 600: ConstantStruct::get's all-undef case)
         :else (apply list 'struct elts)))
 
 (defn simplify-aggregates
@@ -240,8 +241,16 @@
             (let [vs (filter vector? o) [base & idx] vs]
               (when (and base (= 'ptr (first base)) (seq idx) (every? #(contains? #{0 'zeroinitializer} (second %)) idx))
                 (second base)))
+            ;; queue 600 (C6): simplifyMulInst's and simplifyAddInst's identities, `mul X, 1 -> X`, `add X, 0 -> X` (either side),
+            ;; `sub X, 0 -> X`: an inlined ptr::copy_nonoverlapping::<u8>'s `count * size_of::<u8>()` is the count (std's IR's
+            ;; realloc_fallback memcpys `min(old, new)` bytes, ours multiplied it by 1 first)
+            (mul add sub)
+            (let [[_ a b] (remove keyword? (rest o)) unit (if (= 'mul (first o)) 1 0)]
+              (cond (and (integer? b) (== unit b) (not (integer? a))) a
+                    (and (not= 'sub (first o)) (integer? a) (== unit a) (not (integer? b))) b
+                    :else nil))
             nil))]
-    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr} (opname i)))]
+    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub} (opname i)))]
       (let [o (subst (op-of i) (into {} (for [[k _] @sub] [k (rv k)])))]
         (vswap! defs assoc r o)
         (when-let [v (simplify o)]
