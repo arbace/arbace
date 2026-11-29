@@ -7729,6 +7729,26 @@
               ;; through the class template's member typedef of a type that depends on none of its parameters -- `double
               ;; O<T>::Q::L::j` with `typedef K Q;` -- declares a member of a class that is no template's: GCC's "template definition
               ;; of non-template", at the declaration, which then declares nothing; template/pr84789-2.C)
+              ;; (cpp-sema-inst (5), the checker: [class.access]/1-2 with [class.access.base]/1, a parameter's type named by an
+              ;; unqualified identifier in an out-of-class member definition, looked up in the class template's scope, found
+              ;; as a private member type of a non-dependent base: no member of the derived class reaches a base's
+              ;; private member, its use is GCC's "is private within this context", at the parameter (the definition itself
+              ;; declaring nothing the class declares); template/access43.C's `B<E, Alloc>::foo (Enum m)` of A's private Enum)
+              _ (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (map? (:pattern t)) (= :fn (:k o)))
+                  (let [f (if (= "FunctionTemplateDecl" (:kind n)) (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (kids n))) n)]
+                    (doseq [pv (filter #(= "ParmVarDecl" (:kind %)) (kids f))
+                            :let [q (str/trim (str (get-in pv [:type :qualType])))]
+                            :when (and (re-matches #"[A-Za-z_]\w*" q) (empty? (try (sema/lookup scope q) (catch arbace.lang.ExceptionInfo _ [:x]))))
+                            :let [hit (some (fn [b] (let [bt (try (sema/resolve-type scope (str (get-in b [:type :qualType]))) (catch arbace.lang.ExceptionInfo _ nil))
+                                                          bc (when (and (map? bt) (abi/class? (abi/unq bt)) (not (dependent? bt))) (abi/cls (:id (abi/unq bt))))
+                                                          acc (when (and bc (:complete bc) (not (:header bc)) (not (:has-friends bc)) (:scope bc))
+                                                                (some #(when (= :type (:e %)) (:access %)) (.get ^java.util.HashMap (:names (:scope bc)) q)))]
+                                                      (when (= :private acc) [bc acc])))
+                                            (:bases (:pattern t)))]
+                            :when hit]
+                      (sema/*on-refusal* (ex-info (str "codegen: '" q "' is a " (name (second hit)) " member of '" (:name (first hit)) "'")
+                                                  {:codegen/refused :access :cx/node pv})
+                                         pv))))
               bad-nested (when (and (sema/checking?) sema/*on-refusal* (seq (:nested o)) (not (sema/header-node? n)) (map? (:pattern t)))
                            (let [m (first (:nested o))
                                  td (some #(when (and (#{"TypedefDecl" "TypeAliasDecl"} (:kind %)) (= m (:name %))) %) (kids (:pattern t)))
