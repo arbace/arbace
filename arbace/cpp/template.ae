@@ -2462,6 +2462,10 @@
       (when (= (count (filter #(contains? b %) (range (count given)))) (count (filter #(contains? b %) (range n))))
         (complete-args t given))))))
 
+(def ^:dynamic *alias-active*
+  "cpp-sema-inst (the checker): the alias template specializations whose types are being formed, [tid canonical-args] each."
+  #{})
+
 (defn- explicit-args
   "The explicit template arguments written after a name (`f<int, 3>`), resolved for the template `t` in `scope`."
   [t ^String text scope]
@@ -3908,8 +3912,21 @@
       (if (= :alias (:tk t))
         ;; an alias template's specialization is its pattern's type with the arguments substituted ([temp.alias]/2)
         (let [args (or (complete-args t args) (fail :template "missing template arguments for " nm))
-              outer-alias *alias-node*]
-          (binding [*alias-node* (when (:range (:pattern t)) (:pattern t))]
+              outer-alias *alias-node*
+              ;; (cpp-sema-inst, the checker: [temp.alias]/4 (C++17 /3), the type an alias template's specialization produces
+              ;; makes no use of that specialization, directly or indirectly: B<short> substituted again while its own type is
+              ;; formed -- `using B = typename A<T>::U;` with A's `typedef B<T> U;` -- is the program's error at the alias
+              ;; template's declaration; cpp0x/alias-decl-4.C)
+              akey [(:id t) (canonical args)]
+              _ (when (and (sema/checking?) (not (dependent? args)) (contains? *alias-active* akey) (map? (:pattern t)) (:range (:pattern t))
+                           (not (sema/header-node? (:pattern t))))
+                  (let [x (ex-info (str "codegen: the alias template specialization '" (:name t) "' makes use of itself in its own type")
+                                   {:codegen/refused :alias-self :cx/node (:pattern t)})]
+                    ;; (reported here: the instantiation that meets it, A<short>'s, turns its refusal into its own)
+                    (when sema/*on-refusal* (sema/*on-refusal* x (:pattern t)))
+                    (throw (ex-info (ex-message x) (assoc (ex-data x) :cx/reported true)))))]
+          (binding [*alias-node* (when (:range (:pattern t)) (:pattern t))
+                    *alias-active* (conj *alias-active* akey)]
             (let [bs (bind-scope (:scope t) (:params t) args nil)
                   ;; (cpp-tzdb: an alias template's requires-clause, its associated constraints, [temp.alias]/2 with
                   ;; [temp.names]/7: not satisfied for non-dependent arguments, the template-id is invalid -- a
