@@ -3224,10 +3224,27 @@
                         r (try (resolve-instance d0 (erase-regions args0)) (catch Throwable _ nil))]
                   :when r
                   :let [[d args shim] r]
-                  :when (and (nil? shim) (not (intrinsic? d)) (not ((:names (attrs-of d)) "inline(always)")))
-                  :let [sym (try (instance-symbol {:def d :args (erase-regions args)}) (catch Throwable _ nil))]
+                  ;; (queue 600: and a function item's FnPtrShim, `<fn item as FnOnce<A>>::call_once`, built by fnptr-shim-instance)
+                  :let [fnptr? (and (= shim "fnptr-shim") (let [s (first (filter type-arg? args))] (and (vector? s) (= :fndef (first s)))))]
+                  :when (or fnptr? (and (nil? shim) (not (intrinsic? d)) (not ((:names (attrs-of d)) "inline(always)"))))
+                  :let [sym (try (instance-symbol (cond-> {:def d :args (erase-regions args)} fnptr? (assoc :shim shim))) (catch Throwable _ nil))]
                   :when sym]
-              [d (erase-regions args) sym])))))))
+              (cond-> [d (erase-regions args) sym] fnptr? (conj "fnptr-shim")))))))))
+
+(defn fnptr-shim-instance
+  "queue 600 (C6): within build-program's bindings, the FnPtrShim of a function item called through the Fn trait method D at
+  ARGS ([F ARGS-TUPLE], F a function item's type): passes/fnptr-shim's body, as core-instance gives an instance: {:body BODY}"
+  [n d args]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def)
+      (fn []
+        (let [[f tup] (map erase-regions (filter type-arg? args))
+              kind (get fn-trait-kind (c/path-parent d))
+              sig (c/fndef-sig (second f))
+              out (erase-regions (let [o (c/subst (:output sig) (vec (nth f 2)))] (try (tc/normalize-deep o) (catch Throwable _ o))))]
+          (when-not (and kind (= :fndef (first f)) (= :tuple (first tup)) (not= :err (first out)))
+            (throw (ex-info "mono: a FnPtrShim's types" {:what (str "fnptr shim of " (pr-str f))})))
+          {:body (passes/fnptr-shim kind f tup out)})))))
 
 (defn- drop-place-ty
   "queue 600 (C6): a drop terminator's place's type in body B: its local's, through its projections (a field's or a downcast
