@@ -5865,6 +5865,68 @@
 
 (swap! checks conj alignas-incomplete)
 
+;; cpp-sema-rest: [dcl.align]/2 and /4, alignas(constant-expression) evaluates to an alignment value -- a positive power of two --
+;; or zero, which has no effect: a negative value or one no power of two is ill-formed, GCC's "requested alignment '-1' is not a
+;; positive power of 2", at the specifier (cpp0x/alignas6.C); the constant judged when it is integer literals and + - * / and
+;; parentheses, a class template's alignas(N) of its non-type parameter N for each specialization a declaration of the main file
+;; names with such an argument.
+(defn- int-text-value
+  "The value of the integer constant `s` written with literals, + - * / and parentheses, or nil."
+  [^String s]
+  (when (and s (re-matches #"[0-9\s()+*/-]+" s) (re-find #"[0-9]" s))
+    (let [ts (vec (re-seq #"\d+|[()+*/-]" s))
+          pos (atom 0)
+          peek* (fn [] (get ts @pos))
+          next* (fn [] (let [t (get ts @pos)] (swap! pos inc) t))]
+      (letfn [(prim [] (let [t (next*)]
+                         (cond (nil? t) (throw (ex-info "x" {}))
+                               (= t "(") (let [v (expr)] (when (not= ")" (next*)) (throw (ex-info "x" {}))) v)
+                               (= t "-") (- (prim))
+                               (= t "+") (prim)
+                               (re-matches #"\d+" t) (Long/parseLong t)
+                               :else (throw (ex-info "x" {})))))
+              (term [] (loop [v (prim)] (case (peek*) "*" (do (next*) (recur (* v (prim)))) "/" (do (next*) (let [d (prim)] (if (zero? d) (throw (ex-info "x" {})) (recur (quot v d))))) v)))
+              (expr [] (loop [v (term)] (case (peek*) "+" (do (next*) (recur (+ v (term)))) "-" (do (next*) (recur (- v (term)))) v)))]
+        (try (let [v (expr)] (when (= @pos (count ts)) v)) (catch Exception _ nil))))))
+
+(defn alignas-value
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        all (java.util.ArrayList.)
+        _ (walk-nodes (fn [n _] (.add all n)) (:nodes u) nil)
+        bad? (fn [v] (and v (or (neg? (long v)) (and (pos? (long v)) (not= 1 (Long/bitCount (long v)))))))
+        alignas? (fn [a] (when-let [o (mine-at a main)] (and (< (long o) (.length src)) (.startsWith src "alignas" (int o)))))
+        report! (fn [a v] (when-let [o (mine-at a main)]
+                            (let [[l c] (line-col starts o)]
+                              (.add out {:line l :col c :kind :error :rule :alignas
+                                         :msg (str "requested alignment '" v "' is not a positive power of 2")}))))
+        tmpls (into {} (for [n all :when (and (= "ClassTemplateDecl" (:kind n)) (string? (:name n)) (= main (or (get-in n [:range :begin :file]) main)))
+                             :let [ps (vec (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) %) (:inner n)))
+                                   r (some #(when (= "CXXRecordDecl" (:kind %)) %) (:inner n))
+                                   as (for [m (:inner r) :when (map? m)
+                                            a (cons m (:inner m)) :when (and (map? a) (= "AlignedAttr" (:kind a)) (alignas? a))
+                                            :let [i (first (keep-indexed #(when (and (= "NonTypeTemplateParmDecl" (:kind %2)) (= (str/trim (str (:_arg a))) (:name %2))) %1) ps))]
+                                            :when i]
+                                        [i a])]
+                             :when (and (seq as) (not-any? #(= "TemplateTypeParmDecl" (:kind %)) ps) (not-any? :isParameterPack ps))]
+                         [(:name n) (vec as)]))]
+    (doseq [a all :when (and (map? a) (= "AlignedAttr" (:kind a)) (string? (:_arg a)) (alignas? a))
+            :let [v (int-text-value (:_arg a))]
+            :when (bad? v)]
+      (report! a v))
+    (when (seq tmpls)
+      (let [seen (java.util.HashSet.)]
+        (doseq [n all :when (and (= "VarDecl" (:kind n)) (= main (or (get-in n [:range :begin :file]) main)))
+                :let [[_ nm as] (re-matches #"(?:const\s+)?([A-Za-z_]\w*)\s*<([^<>]*)>" (str/trim (str (get-in n [:type :qualType]))))]
+                :when (and nm (get tmpls nm))
+                [i a] (get tmpls nm)
+                :let [v (int-text-value (get (mapv str/trim (str/split as #",")) i))]
+                :when (and (bad? v) (.add seen [nm i]))]
+          (report! a v))))
+    (vec out)))
+
+(swap! checks conj alignas-value)
+
 ;; cpp-sema-types: [temp.deduct.guide]/3, a deduction-guide declared in a class is declared with the same access as the member
 ;; class template it is for: GCC's "'template<class T> Y::B(T)-> Y::B<T>' has different access from 'template<class T> struct
 ;; Y::B'", at the guide; cpp1z/class-deduction94.C. A class's members walked in order with their access-specifiers (the
