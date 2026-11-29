@@ -3617,6 +3617,21 @@
         (throw (ex-info (str "codegen: recursive template instantiation exceeded maximum depth of " sema/*max-tmpl-depth* " (" (:name (tmpl tid)) ")")
                         {:codegen/refused :depth})))
       (let [t (tmpl tid)]
+        ;; (cpp-sema-inst, the checker: [temp.inst]/17, the implementation-defined limit on the depth of recursive instantiations
+        ;; (-ftemplate-depth's): a non-static data member of a main file's class template's specialization whose type is that
+        ;; template's specialization itself, `A<A> a;`, of a template with no partial or explicit specialization (every
+        ;; specialization the primary's, the same member, a complete object type needing the next one's definition, without end),
+        ;; 16 such levels nested, is GCC's fatal "template instantiation depth exceeds maximum" at the member (sema's
+        ;; depth-fatal!), not the analysis' stack's end, whose refusal left the instance unfinished and a later "no default
+        ;; constructor" in its place (template/pr16564.C))
+        (when (and (sema/checking?) (>= (count (filter #(= tid %) *inst-stack*)) 16))
+          (let [[mcid k] sema/*cx-inst-member*]
+            (when (and k (= "FieldDecl" (:kind k)) (= tid (:tmpl (abi/cls mcid)))
+                       (empty? (:partials t)) (empty? (:specs t)) (empty? (:spec-decls t))
+                       (string? (:name t))
+                       (re-matches (re-pattern (str "\\s*(?:(?:const|volatile)\\s+)*(?:::\\s*)?" (java.util.regex.Pattern/quote (:name t)) "\\s*<.*>\\s*"))
+                                   (str (get-in k [:type :qualType]))))
+              (sema/depth-fatal! (str "the member " (:name k) " of " (:name t)) k))))
         (class-constraints-check! t args)
         (when-let [nm (System/getenv "CPP_INST_TRACE")]
           (when (= nm (:name t))
@@ -7558,6 +7573,9 @@
                                        :when (not (and (= 1 (count ps)) (= {:k :class :id cid} (abi/unq (first ps)))))]
                                    fid))
                             {:explain @explain})))
+         ;; (cpp-sema-inst: whether the class template `tid` has a partial or explicit specialization, declared or defined, so
+         ;; that its specializations are not all its primary's: sema's cx-static-ice-use!)
+         :specialized? (fn [tid] (let [t (tmpl tid)] (boolean (or (seq (:partials t)) (seq (:specs t)) (seq (:spec-decls t))))))
          ;; (cpp-tzdb: the one specialization an overload set of one function template names by its written arguments and its
          ;; defaults, [temp.arg.explicit]/4, or nil: sema's deduce-auto)
          :single-spec (fn [e]

@@ -1021,6 +1021,11 @@
   candidate's sure drop (cpp0x/alias-decl-void1.C's C<int> for f(42))."
   false)
 
+(def ^:dynamic *cx-inst-member*
+  "cpp-sema-inst (the checker): [class-id member-node] of the main file's class template's specialization whose member is being
+  declared (cx-member-recover!), or nil: arbace.cpp.template's instantiate-class*, the unbounded recursion's place."
+  nil)
+
 (def ^:dynamic *cx-class-inst*
   "cpp-sema-const (the checker): the class template specialization whose member declarations are being instantiated, or nil
   (arbace.cpp.template's instantiate-class*)."
@@ -2152,7 +2157,7 @@
     ;; (the specialization's use its "required from here" note, no error): the refusal's node the member's, the class failing as
     ;; before; template/defarg13.C, cpp0x/alias-decl-4.C)
     (if (and (checking?) (not (header-node? k)) (get-in k [:range :begin :offset]) (:targs (abi/cls id)) (not (:lambda (abi/cls id))))
-      (try (f)
+      (try (binding [*cx-inst-member* [id k]] (f))
            (catch arbace.lang.ExceptionInfo e
              (let [d (ex-data e)]
                ;; (cpp-sema-tmpl: the member's name recorded, cx-no-type-named!'s cascade)
@@ -3368,6 +3373,8 @@
            (doseq [k (:inner x)] (walk k))))
        init))))
 
+(declare has-auto? global-init)
+
 (defn- declare-var!
   [scope n storage]
   (let [qt (get-in n [:type :qualType])
@@ -3599,6 +3606,25 @@
         (enter! home (:name n) {:e :var :id id :pos (:pos v)})
         (when (:cls home) (abi/update-cls! (:cls home) update :statics (fnil conj []) id))
         (swap! *order* conj [:var id])
+        ;; (cpp-sema-inst, the checker: [temp.inst]/3 with [dcl.type.auto.deduct]/1 (a variable's placeholder deduced from its
+        ;; initializer, part of its declaration's type): a static data
+        ;; member of a main file's class template's specialization declared with a placeholder type is declared with the class,
+        ;; and its declaration's type is deduced from its initializer, so the initializer is instantiated there, not when the
+        ;; member is used: a qualified name ([basic.lookup.qual.general]/1) in a class incomplete at that point (no member declared
+        ;; yet, [class.mem.general]/8) or naming no member of a complete class is the program's error at the member, GCC's "incomplete type
+        ;; 'B' used in nested name specifier" (cpp1z/static2.C's A<B> of `static constexpr auto x = T::x;` before B is defined);
+        ;; the member then erroneous, its uses no error of their own. Other refusals (unsure) leave it as before)
+        (when (and (checking?) *on-refusal* *cx-class-inst* (= *cx-class-inst* (:cls home)) (empty? q) init (has-auto? ty)
+                   (not (header-node? n)) (not *cx-inst-for-subst*) (zero? (long *constraint-depth*)))
+          (try (global-init id)
+               (catch arbace.lang.ExceptionInfo e
+                 (when (System/getenv "CPP_AUTOINST_TRACE") (binding [*out* *err*] (println "auto static" (:name n) (ex-message e) (pr-str (dissoc (ex-data e) :cx/node)))))
+                 (when (and (:codegen/refused (ex-data e)) (not (:cx/reported (ex-data e)))
+                            (or (re-find #"^codegen: (incomplete type '[^']+' used in nested name specifier|unknown name [^ ]+: no member of the complete class )" (str (ex-message e)))
+                                (cx-inst-member-error? e)))
+                   (*on-refusal* (if (:cx/node (ex-data e)) e (ex-info (ex-message e) (assoc (ex-data e) :cx/node n) e)) n)
+                   (upd-var! id assoc :cx-erroneous true))
+                 nil)))
         id))))
 
 (declare declare-enum!*)
@@ -18551,18 +18577,47 @@
 
 (declare global-init)
 
+(def ^:dynamic *cx-sinit-stack*
+  "cpp-sema-inst (the checker): the static data members of class templates' specializations whose initializers are being
+  instantiated, nested (cx-static-ice-use!), as [template-id member-name] each."
+  [])
+
 (defn cx-static-ice-use!
   "cpp-def3 (the checker): the in-class initializer of the const static data member `id` of integral type (:cx-static-ice), at
   a use of the member outside an unevaluated operand: analyzed once, as entry! does for a class's own ([temp.inst]/4: an
   implicit instantiation's initializer is instantiated when used), so that cx-check-constant! judges it ([class.static.data]/4);
-  its refusals reported, the analysis' place restored after."
+  its refusals reported, the analysis' place restored after.
+  cpp-sema-inst: [temp.inst]/17, the limit on the depth of recursive instantiations (implementation-defined, [implimits];
+  -ftemplate-depth's) -- an initializer whose instantiation needs the same member of another specialization of the same class
+  template, a template with no partial or explicit specialization (every specialization the primary's, the same member, so
+  the same need again, without end: template/recurse2.C's `X<N-1>::value`, template/crash123.C's `IP<T*>::r`), 16 levels
+  nested, is GCC's fatal \"template instantiation depth exceeds maximum\" at the member (depth-fatal!), not the analysis'
+  stack's end, which left it unreported."
   [id]
   (upd-var! id assoc :cx-sinit true)
-  (let [at0 (some-> *at* deref)]
-    (try (global-init id)
+  (let [at0 (some-> *at* deref)
+        v (var* id)
+        tid (some-> (:cx-cls v) abi/cls :tmpl)
+        k (when tid [tid (:name v)])]
+    (when (and k (>= (count (filter #(= k %) *cx-sinit-stack*)) 16)
+               (when-let [h (:specialized? @hooks)] (not (h tid)))
+               ;; (the initializer names that member of a specialization of its own template directly, `X<N-1>::value`, not
+               ;; through another template's member, `cond<N == 0, Z, X<N-1>>::type::value`, which another template's
+               ;; specialization may end)
+               (let [nm (:name (abi/cls (:cx-cls v))) t (some-> (:init v) node-text)]
+                 (and (string? nm) (string? t)
+                      (re-find (re-pattern (str "(?<![\\w:])" (java.util.regex.Pattern/quote nm) "\\s*<[^;{}]*>\\s*::\\s*"
+                                                (java.util.regex.Pattern/quote (str (:name v))) "\\b"))
+                               t))))
+      (upd-var! id assoc :cx-bad true)
+      (depth-fatal! (str "the initializer of " (:name v)) (or (:cx-decl v) (:node v))))
+    (try (binding [*cx-sinit-stack* (if k (conj *cx-sinit-stack* k) *cx-sinit-stack*)] (global-init id))
          (catch arbace.lang.ExceptionInfo e
            ;; (an erroneous initializer leaves the member not usable in constant expressions, as GCC's error_mark_node)
-           (if (:codegen/refused (ex-data e)) (do (upd-var! id assoc :cx-bad true) (*on-refusal* e (some-> *at* deref))) (throw e)))
+           ;; (cpp-sema-inst: a fatal error's refusal unwinds the whole entry, not the next member's initializer analyzed again)
+           (if (and (:codegen/refused (ex-data e)) (not (and (:cx/reported (ex-data e)) (some-> *fatal* deref))))
+             (do (upd-var! id assoc :cx-bad true) (*on-refusal* e (some-> *at* deref)))
+             (throw e)))
          (finally (when *at* (reset! *at* at0))))))
 
 (defn global-init
