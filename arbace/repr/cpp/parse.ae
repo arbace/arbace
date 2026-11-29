@@ -18,7 +18,7 @@
             [arbace.repr.cpp.sema :as sema]
             [arbace.repr.cpp.skim :as skim]
             [arbace.string :as str]
-            [arbace.cpp.nfc :as nfc])
+            [arbace.cpp.nfc :as nfc] [arbace.cpp.uname :as uname])
   (:import [arbace.repr.c.lex Tok CFile]
            [arbace.repr.cpp.scope Scope]
            [java.util ArrayList HashMap HashSet]))
@@ -87,11 +87,13 @@
   the same one written in UTF-8 are one name ([lex.name]/1, P1949R7; clang's IdentifierInfo, GCC's), cpp23/normalize7.C's
   `\\u00c0` and `À`."
   ^String [^String s]
-  (str/replace s #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})"
-               (fn [[_ a b]]
-                 (let [cp (Long/parseLong ^String (or a b) 16)]
-                   (if (or (> cp 0x10FFFF) (<= 0xD800 cp 0xDFFF))
-                     (or a b)
+  ;; (cpp-read-tail5: C++23's named-universal-character too, \\N{NAME} as the character it names, arbace.cpp.uname; one that names
+  ;; none stays as written, lexical-diags!'s error)
+  (str/replace s #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})|\\N\{([A-Z0-9 -]+)\}"
+               (fn [[w a b nm]]
+                 (let [cp (if nm (uname/lookup nm) (Long/parseLong ^String (or a b) 16))]
+                   (if (or (nil? cp) (> (long cp) 0x10FFFF) (<= 0xD800 (long cp) 0xDFFF))
+                     (if nm w (or a b))
                      (String. (.getBytes (String. (Character/toChars (int cp))) "UTF-8") "ISO-8859-1"))))))
 
 (defn tokens
@@ -168,6 +170,7 @@
 (def ^:private ^:const GATTRS 15)  ; CP294 (a): the main file's GNU attributes clang does not know, by their first token (a HashMap)
 (def ^:private ^:const DIAGS 14)   ; CX12: the main file's syntax errors, one a decline: [offset why] in an ArrayList (arbace.repr.cpp.diag)
 (def ^:private ^:const SPECS 16)   ; queue 380: the explicit specializations defined, by their primary's scope (an IdentityHashMap) and arguments' text
+(def ^:private ^:const VOIDS 17)    ; cpp-read-tail2: the names of declarations read as no function, a parameter's type no type (a HashSet)
 (def ^:private ^:const PATTRS 10)   ; the attributes the ptr-operators of the declarator being parsed carried     ; the template header the next declaration is under: its parameters' names (for the injected class name)
 
 
@@ -300,6 +303,8 @@
 ;; (cpp-sema-tmpl: a type-id's or a non-type template parameter's declarator, whose function types' parameters take no placeholder)
 (def ^:dynamic *no-auto-params* false)
 (def ^:dynamic *auto-params* nil)
+;; cpp-read-tail3: parsing a requires-expression's parameter-declaration-clause ([expr.prim.req.general]/1)
+(def ^:dynamic *req-params* false)
 ;; (cpp-def3: true while a lambda-declarator's parameter-declaration-clause is parsed)
 (def ^:dynamic *lambda-params* false)
 
@@ -514,7 +519,7 @@
                 :tn (str "typename " (:s t))
                 :dt (str "decltype(" (:s t) ")")
                 :auto (if (:cn t) (str (:cn t) " auto") "auto")
-                :dta "decltype(auto)"
+                :dta (if (:cn t) (str (:cn t) " decltype(auto)") "decltype(auto)")
                 :unnamed (:s t))]
         (glue-inner (if (= "" cv) b (str cv " " b)) inner))
       (:p :lr :rr :mp)
@@ -587,6 +592,35 @@
   [^P p e]
   (and (>= (.-year p) 2020) (or (nil? e) (and (= :fn (:k e)) (not (:tmpl e))))))
 
+;; cpp-read-tail3: [over.literal]/1 with [lex.string]/7 (translation phase 6): the literal-operator-id's string-literal may be
+;; the concatenation of several adjacent ones (`operator "" "" _x`, `operator "" ""_x`, the ud-suffix on the last); the
+;; concatenation has an encoding-prefix when any piece has one, which [over.literal]/1 forbids (GCC's "invalid encoding prefix in
+;; literal operator"), and holds no character but the terminating '\0' only when every piece is empty (GCC's "expected empty
+;; string after 'operator' keyword")
+(defn- literal-operator-part
+  "The literal-operator-id's string-literal pieces after `operator` (the cursor on the first, `i` the keyword's index): {:lit
+  suffix :i i}."
+  [^P p ^long i]
+  (let [diag? (and (not (skim? p)) (main-tok? p (ix p)))
+        j0 (ix p)
+        pieces (loop [acc []]
+                 (let [^T t (cur p)]
+                   (if (and (#{:str :udls} (tk t)) (or (empty? acc) (identical? :str (tk (tok-at p (dec (ix p)))))))
+                     (do (adv! p) (recur (conj acc [(ix p) (ts t) (tk t)])))
+                     acc)))
+        parts (for [[_ s _] pieces] (re-matches #"(?s)(u8|u|U|L)?[\"](.*)[\"]([A-Za-z_][A-Za-z0-9_]*)?" s))
+        sfx (some #(nth % 3) parts)]
+    (when diag?
+      (when-not (every? #(and % (= "" (nth % 2))) parts)
+        (soft-diag! p j0 "expected empty string after 'operator' keyword"))
+      (when (some #(and % (nth % 1)) parts)
+        (soft-diag! p j0 "invalid encoding prefix in literal operator")))
+    (if sfx
+      {:lit sfx :i i}
+      (let [nm (ts (cur p))]
+        (when-not (identical? :id (tk (cur p))) (soft-diag! p (ix p) "expected suffix identifier"))
+        (adv! p) {:lit nm :i i :spaced true}))))
+
 (defn- operator-part
   "An operator-function-id, a conversion-function-id or a literal-operator-id after `operator` (the cursor on it)."
   [^P p mode]
@@ -598,21 +632,7 @@
         (and (t= t "[") (is-at? p 1 "]")) (do (adv! p) (adv! p) {:op "[]" :i i})
         (and (or (t= t "new") (t= t "delete")) (is-at? p 1 "[") (is-at? p 2 "]")) (do (adv! p) (adv! p) (adv! p) {:op (str (ts t) "[]") :i i})
         (or (t= t "new") (t= t "delete") (t= t "co_await")) (do (adv! p) {:op (ts t) :i i})
-        (#{:str :udls} (tk t)) (let [s (ts t)]
-                                 ;; (h-cpp-read: [over.literal]/1, the literal-operator-id's string-literal is empty: GCC's
-                                 ;; "expected empty string after 'operator' keyword", the name taken)
-                                 (when-not (re-find #"^(u8|u|U|L)?[\"][\"]" s)
-                                   (soft-diag! p (ix p) "expected empty string after 'operator' keyword"))
-                                 ;; (cpp-indep: [over.literal]/1, that string-literal has no encoding-prefix: GCC's "invalid encoding
-                                 ;; prefix in literal operator", cpp1y/udlit-enc-prefix-neg.C)
-                                 (when (and (re-find #"^(u8|u|U|L)[\"][\"]" s) (not (skim? p)) (main-tok? p (ix p)))
-                                   (soft-diag! p (ix p) "invalid encoding prefix in literal operator"))
-                                 (adv! p)
-                                 (if (= s "\"\"")
-                                   (let [nm (ts (cur p))]
-                                     (when-not (identical? :id (tk (cur p))) (soft-diag! p (ix p) "expected suffix identifier"))
-                                     (adv! p) {:lit nm :i i :spaced true})
-                                   {:lit (subs s 2) :i i}))
+        (#{:str :udls} (tk t)) (literal-operator-part p i)
         (t= t ">") (cond (and (.-glue t) (is-at? p 1 ">") (.-glue (nxt p 1)) (is-at? p 2 "="))
                          (do (adv! p) (adv! p) (adv! p) {:op ">>=" :i i})
                          (and (.-glue t) (is-at? p 1 ">")) (do (adv! p) (adv! p) {:op ">>" :i i})
@@ -656,6 +676,30 @@
                 (some (fn [j] (let [^T t (tok-at p j)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
                       (range (long (:ab part)) (inc (long (:ae part))))))))
 
+(declare spec-of-qualifier)
+(defn- targ-nontype-at?
+  "cpp-read-tail4: whether token `i` begins a template argument of a class template's template-id whose parameter at that
+  position is a non-type parameter (the template found by name, its :tps; a pack parameter taking the rest)."
+  [^P p ^long i]
+  (loop [j (dec i) depth 0 commas 0]
+    (when (>= j 0)
+      (let [^T t (tok-at p j)]
+        (cond
+          (or (t= t ")") (t= t "]") (t= t ">")) (recur (dec j) (inc depth) commas)
+          (or (t= t "(") (t= t "[")) (if (zero? depth) nil (recur (dec j) (dec depth) commas))
+          (t= t "<") (if (zero? depth)
+                       (let [^T n (tok-at p (dec j))]
+                         (when (identical? :id (.-k n))
+                           (let [e (lookup (scope p) (.-s n))
+                                 tps (vec (:tps e))
+                                 tp (if (< commas (count tps)) (nth tps commas)
+                                        (let [l (peek tps)] (when (:isParameterPack l) l)))]
+                             (boolean (and tp (= "NonTypeTemplateParmDecl" (:kind tp)))))))
+                       (recur (dec j) (dec depth) commas))
+          (or (t= t ";") (t= t "{") (t= t "}")) nil
+          (and (t= t ",") (zero? depth)) (recur (dec j) depth (inc commas))
+          :else (recur (dec j) depth commas))))))
+
 (defn parse-name
   "A possibly qualified name at the cursor: the name map with the cursor after it, or nil (the cursor unmoved) when
   none starts there. `mode` :parse parses template arguments, :scan skips them; `member` (a name after . or ->): its
@@ -677,7 +721,10 @@
                          first? (let [e (lookup (scope p) s)]
                                   (when (and e *cm-scopes*) (note-cm-use! p s i))
                                   e)
-                         :else (find-member qe s))]
+                         ;; (cpp-read-tail2: after a qualifier naming an explicit specialization defined, X<char>::, the
+                         ;; specialization's member, spec-of-qualifier: `template <> void A<char>::g<int>()` of A<char>'s member
+                         ;; template g, the primary's g no template; template/memfriend7.C)
+                         :else (find-member (if (and (= mode :parse) (:args (peek parts))) (spec-of-qualifier p {:parts [(peek parts) nil]} qe) qe) s))]
              (adv! p)
              ;; cpp-read (2026-11-22): a name after the template keyword followed by no template argument list where a type is
              ;; declared, a declarator or ; after it ([temp.names]/5: a template-id, or a class or alias template as a template
@@ -687,8 +734,12 @@
              ;; (cpp-sema-body: [temp.names]/5-6, and an operand of unary & -- an expression, so no class or alias template as a
              ;; template template argument -- `&T::template i` without a template argument list: ill-formed at the template's
              ;; definition, GCC's "'T::template i' ..." at the name; template/error26.C's `A<&T::template i>`)
+             ;; (cpp-read-tail4: only where the argument's parameter is a type parameter, a kind mismatch; for a non-type parameter
+             ;; the name is dependent and may name a class or alias template ([temp.names]/6), so it is judged at the substitution:
+             ;; template/crash70.C's `template<int> struct A;` with `A<&T::template i>`, whose explicit instantiation does not match)
              (when (and tkw (= mode :parse) (not (is? p "<")) (not (is? p "::")) (seq parts) (not g) (t= (tok-at p (dec b)) "&")
-                        (or (is? p ">") (is? p ",") (is? p ")")) (not (skim? p)) (main-tok? p i))
+                        (or (is? p ">") (is? p ",") (is? p ")")) (not (skim? p)) (main-tok? p i)
+                        (not (targ-nontype-at? p (dec b))))
                (soft-diag! p i (str "expected template-id: '" (str/join "::" (map :s parts)) "::template " s "' has no template argument list")))
              (when (and tkw (= mode :parse) (not member) (seq parts) qe *full-headers*)
                (tkw-not-template! p e i (or (some #(dep-part? p %) parts) (some-> (lookup (scope p) (str (:s (first parts)))) :tparam))))
@@ -712,14 +763,15 @@
                                 (t= (tok-at p (inc (long lt))) "(") (not (skim? p)) (main-tok? p i)
                                 ;; (not a name a namespace-scope template declaration of the file's top level declares, its declaration
                                 ;; the one in error: cpp0x/pr89900-1.C's `fk<int> (0)` after fk's undeclared parameter type)
-                                (not (let [src (str (.-src p))
+                                (not (and (not (some-> ^java.util.HashSet (stv p VOIDS) (.contains s)))
+                                          (let [src (str (.-src p))
                                            m (re-matcher (re-pattern (str "\\btemplate\\s*<[^;{}]*?>[^;{}]*?\\b" (java.util.regex.Pattern/quote s) "\\s*\\(")) src)]
                                        (loop []
                                          (if (.find m)
                                            (let [st (.start m)
                                                  d (loop [k 0 d 0] (if (>= k st) d (let [c (.charAt src k)] (recur (inc k) (cond (= c \{) (inc d) (= c \}) (dec d) :else d)))))]
                                              (if (zero? (long d)) true (recur)))
-                                           false)))))
+                                           false))))))
                        (soft-diag! p i (str "'" s "' was not declared in this scope")))
                    [args ab ae] (when tmpl?
                                   (let [ab (ix p)]
@@ -785,6 +837,14 @@
   \"'>=' should be '> =' to terminate a template argument list\" ([temp.names]/4 splits no such token)."
   [^P p]
   (when (and (not (skim? p)) (main-tok? p (ix p)))
+    ;; (cpp-sema-inst (4): before C++11 `>>` is one token, the shift operator, which closes no template argument list (C++03
+    ;; [temp.names]/3, [lex.pptoken]/3's maximal munch; C++11's [temp.names]/3 split it, N1757): GCC's "'>>' should be '> >'
+    ;; within a nested template argument list", at it; template/invalid1.C's `Domain < DomainTraits < Interval < 1 > >>` of
+    ;; -std=gnu++98)
+    (let [^T t (cur p)]
+      (when (and (< (.-year p) 2011) (t= t ">") (.-glue t) (= 2 (.-n t)) (is-at? p 1 ">") (not (.-glue (nxt p 1)))
+                 (not (.-mac t)))
+        (soft-diag! p (ix p) "'>>' should be '> >' within a nested template argument list")))
     (when-let [lx (gt-lexeme-at p 0)]
       (soft-diag! p (ix p) (str "'" lx "' should be '" (if (= lx ">=") "> =" "> >=") "' to terminate a template argument list"))
       true)))
@@ -844,6 +904,16 @@
                      (not (or (nttp s)
                               (and (= "UnaryOperator" (:kind s)) (= "&" (:opcode s)) (= "DeclRefExpr" (:kind (strip (first (:inner s))))))))))
               (soft-diag! p (long (:b a)) (str "could not convert template argument '" (tok-text p (:b a) (:e a)) "' to '" pt "'")))))))))
+
+(def ^:dynamic *tn-decline*
+  "cpp-read-tail5: an atom parse-param-list binds, the index of its first parameter whose type was a dependent qualified name without
+  typename in a declaration outside a class (parse-decl-specs), so that the declaration is declined once the clause is read."
+  nil)
+
+(def ^:dynamic *declarator-id*
+  "cpp-read-tail5: true while a declarator's declarator-id is parsed (parse-declarator), where a function template's template-id names
+  the specialization the declaration declares (a friend's, an explicit specialization's), not a call's candidate."
+  false)
 
 (defn- parse-template-args*
   "A template-argument-list at its <: the arguments ({:k :type :t T}, {:k :expr :x node}, {:k :tmpl :name name}, each with
@@ -914,6 +984,24 @@
                                (re-find #"[*&]" (str (get-in tp [:type :qualType]))))
                       (soft-diag! p b (str "'" (tok-text p b (long (:e a))) "' is not a valid template argument for type '"
                                            (get-in tp [:type :qualType]) "' because string literals can never be used in this context")))))
+              ;; (cpp-read-tail5: [temp.res.general]/2-3 (C++17 [temp.res]/2-3), a qualified name whose nested-name-specifier names a
+              ;; template parameter, `T::X` without typename, is assumed to name no type, and a template-argument is none of the contexts
+              ;; where typename is implied ([temp.res.general]/4-5): for a type parameter, of a class or alias template or of a function
+              ;; template (:ftk, its parameters' kinds by the latest declaration) in a declarator-id (a call's explicit arguments only make that
+              ;; candidate's deduction fail, [temp.deduct.general]/2, not this rule's), GCC's "type/value mismatch at argument
+              ;; N in template parameter list for ...", at the argument; cpp1z/typename1.C's `friend int fn1<T::X> ();`)
+              _ (when (and tmpl (#{:type :expr} (:k a)) (not (skim? p)) (main-tok? p b) (not (t= (tok-at p b) "typename"))
+                           (let [e (long (:e a))]
+                             (and (identical? :id (.-k ^T (tok-at p b))) (:tparam (lookup (scope p) (.-s ^T (tok-at p b))))
+                                  (> e b) (even? (- e b))
+                                  (every? (fn [k] (if (odd? (- (long k) b)) (t= (tok-at p k) "::") (identical? :id (.-k ^T (tok-at p k)))))
+                                          (range (inc b) (inc e)))))
+                           (= "TemplateTypeParmDecl"
+                              (let [i (count out)]
+                                (cond (and (type-ent? tmpl) (seq (:tps tmpl)) (not-any? :_pexp (:tps tmpl)) (not-any? :isParameterPack (:tps tmpl)))
+                                      (:kind (get (vec (:tps tmpl)) i))
+                                      (and (= :fn (:k tmpl)) (:ftk tmpl) *declarator-id*) (get (:ftk tmpl) i)))))
+                  (soft-diag! p b (str "type/value mismatch at argument " (inc (count out)) " in template parameter list for '" (:name tmpl) "'")))
               ;; (cpp-sema-tmpl: C++03's [expr.const]/1, an integral constant expression uses no comma operator outside a sizeof:
               ;; a template argument `(3, 2)` before C++11 is GCC's error, at the argument; parse/template7.C)
               _ (when (and (= :expr (:k a)) (< (.-year p) 2011) (not (skim? p)) (main-tok? p b)
@@ -973,7 +1061,10 @@
    (let [lt (ix p)
          as (parse-template-args* p tmpl)]
      ;; (cpp-indep3: a variable template's template-id too, whose arguments no deduction supplies; cpp1y/var-templ15.C)
-     (when (and tmpl (or (type-ent? tmpl) (= :var (:k tmpl))) (:tmpl tmpl) (seq (:tps tmpl)) (not (:tparam tmpl)) (not (skim? p)) (main-tok? p lt)
+     ;; (cpp-sema-inst: and a template template parameter's, [temp.arg.general]/1 with [temp.param]/3: `TT<int>` of `template
+     ;; <class, class> class TT` in the template's definition, GCC's "wrong number of template arguments (1, should be 2)";
+     ;; template/qualttp4.C)
+     (when (and tmpl (or (type-ent? tmpl) (= :var (:k tmpl))) (:tmpl tmpl) (seq (:tps tmpl)) (or (not (:tparam tmpl)) (:ttp tmpl)) (not (skim? p)) (main-tok? p lt)
                 (not-any? :pack as))
        (let [tps (vec (:tps tmpl))
              dflt? (fn [x] (some #(= "TemplateArgument" (:kind %)) (:inner x)))
@@ -1781,6 +1872,10 @@
     (or
      ;; no designators: the list's semantic form by clang's InitListChecker (arbace.repr.cpp.sema), when it can be decided
      (when (nil? (:_desigs x)) (sema/semantic-list t x (.-year p) (in-template? p) (fn [t2 x2] (designate p t2 x2))))
+     ;; (cpp-sema-rest: a class with a user-declared constructor is no aggregate, [dcl.init.aggr]/1, its designators placed
+     ;; nowhere: the list kept with them, for the checker's [dcl.init.list]/3.1, cpp2a/desig16.C)
+     (when-let [ce (class-ent-of t)]
+       (when (some-> ^java.util.HashMap (sema/info ce) (.get :user-ctor)) x))
      (let [ds0 (:_desigs x)
           kids (vec (:inner x))
           ce (class-ent-of t)
@@ -1821,6 +1916,12 @@
               (doseq [d ds0 :let [[k v di g] (first d)]
                       :when (and (= k :f) (not= g :gnu) di (main-tok? p (long di)) (not (some #{v} fields)) (not (anon-path ce v)))]
                 (soft-diag! p (long di) (str "'" v "' is not a direct member of '" (or (:name ce) "<unnamed>") "'"))))
+          ;; (cpp-read-tail3: [dcl.init.aggr]/3.1's designator names a member by lookup in the class: of a class with two
+          ;; name-independent members _ (P2169R4, [basic.lookup.general]/4) ambiguous, GCC's "request for member '_' is
+          ;; ambiguous", at the designator; cpp26/name-independent-decl6.C)
+          _ (when (and ce (not arr) (not (skim? p)) (not (in-template? p)) (>= (count (filter #{"_"} fields)) 2))
+              (doseq [d ds0 :let [[k v di g] (first d)] :when (and (= k :f) (= v "_") di (main-tok? p (long di)))]
+                (soft-diag! p (long di) "request for member '_' is ambiguous")))
           ftypes (when ce (:ftypes ce))
           ;; a designator naming a member of an anonymous union or struct member designates that member first
           ;; (clang's implicit .anon.a)
@@ -1912,7 +2013,7 @@
       (and (= "InitListExpr" (:kind x)) (= :a (:t t))) (designate p t x)
       :else x)))
 
-(declare dependent-type? designate pack-indexed targ-nodes)
+(declare dependent-type? designate pack-indexed pack-index-diag! targ-nodes)
 
 (defn- class-type? [t]
   (and (#{:n :elab :tn} (:t t))
@@ -2013,6 +2114,16 @@
                         (and (> (long n) 1) brace?) (soft-diag! p b "too many initializers for 'auto'")
                         (> (long n) 1) (soft-diag! p b "invalid use of 'auto'")
                         :else nil)))]
+  ;; (cpp-sema-inst (4): [expr.type.conv]/2, a functional cast's class type is complete (its object initialized, [dcl.init.general]
+  ;; /7-9): a class only declared, no template's, is GCC's "invalid use of incomplete type", at the type, in a template's
+  ;; declaration too, where the construct depends on no parameter ([temp.res.general]/6.2); cpp2a/nontype-class14.C's
+  ;; `decltype(tuple {})` of `struct tuple;`)
+  (when (and (map? t) (= :n (:t t)) (map? (:ent t)) (:class (:ent t)) (:incomplete (:ent t)) (not (:tmpl (:ent t)))
+             (not (:tparam (:ent t))) (not (:dep (:ent t))) (not (skim? p)) (main-tok? p b)
+             ;; (the braced form alone: GCC takes `Incomplete()` in an unevaluated operand without this error, its builtin's own
+             ;; then, template/builtin-atomic-overloads6.C)
+             (is? p "{"))
+    (soft-diag! p b (str "invalid use of incomplete type '" (:s t) "'")))
   (if (is? p "{")
     (let [l (designate p t (parse-braced-init p))
           _ (diag! (count (filter map? (:inner l))) true)
@@ -2470,7 +2581,12 @@
         (if qn
           (if (or (type-ent? (:ent qn)) (and (is? p "(") false))
             (construct-node p b {:t :n :s (name-str p qn) :ent (:ent qn)} false)
-            (node p "DeclRefExpr" b (:e qn) {:referencedDecl {:name (or (:s (peek (:parts qn))) "")}}))
+            ;; (cpp-read-tail3: its written parts as a plain qualified name's, an operator's name among them: `&decltype(f)::operator()`,
+            ;; cpp23/explicit-obj-lambda11.C; the name had been "")
+            (let [lp (peek (:parts qn))]
+              (node p "DeclRefExpr" b (:e qn) (merge (written-name p qn)
+                                                     {:_ent (:ent qn)
+                                                      :referencedDecl {:name (or (:s lp) (when (:op lp) (if (re-find #"^[a-z]" (:op lp)) (str "operator " (:op lp)) (str "operator" (:op lp)))) "")}}))))
           (do (seek! p save)
               (let [ty (parse-type-specs p :expr)]
                 (if (or (is? p "(") (is? p "{")) (construct-node p b ty false) (perr p "decltype"))))))
@@ -2491,6 +2607,7 @@
           ;; C++26's pack indexing: pack...[I]
           (and (is? p "...") (is-at? p 1 "[") (= 1 (count (:parts qn))))
           (let [r (node p "DeclRefExpr" b (:e qn) {:referencedDecl {:name (or (:s lp) "")}})]
+            (when (and (:s lp) (not (:args lp))) (pack-index-diag! p (:s lp) en b))
             (adv! p) (adv! p)
             (let [i (with-gt p true (parse-expr p))]
               (expect! p "]")
@@ -2521,6 +2638,9 @@
             (soft-diag! p (long (:i lp)) (str "'::" (:s lp) "' has not been declared")))
           (node p "DeclRefExpr" b (:e qn) (merge (written-name p qn)
                                           {:_ent en
+                                           ;; (cpp-sema-rest: a conversion-function-id's conversion-type-id, the name being "" as
+                                           ;; before, for the checker's [class.conv.fct] rule)
+                                           :_convid (when (:conv lp) (qt (:conv lp)))
                                            :_this (boolean (and (= 1 (count (:parts qn))) (not (:g qn)) (:s lp)
                                                                 (or (= :var (:k en))
                                                                     (and (= :fn (:k en))
@@ -2534,7 +2654,10 @@
                                            ;; it for a functional cast ([expr.prim.id]/1: an id-expression names no type): GCC's
                                            ;; "expected primary-expression before X" (arbace.repr.cpp.diag/type-exprs over the final
                                            ;; tree, so a tentative parse's leaves none): the name's offset and the next token
-                                           :_typex (when (and (type-ent? en) (:s lp) (not (:args lp)) (main-tok? p b) (not (skim? p)))
+                                           ;; (cpp-sema-rest (2): a namespace's name alone too, [basic.namespace] with [expr.prim.id]/1:
+                                           ;; `decltype(N)`, cpp0x/decltype-100482.C)
+                                           :_typex (when (and (or (type-ent? en) (and (= :ns (:k en)) (= 1 (count (:parts qn))) (not (:g qn))))
+                                                              (:s lp) (not (:args lp)) (main-tok? p b) (not (skim? p)))
                                                      [(.-o (tok-at p b)) (ts (cur p))])
                                            ;; CX12: an unqualified name no lookup finds, not in a class template's member (Sema's
                                            ;; ActOnIdExpression -> DiagnoseEmptyLookup, "use of undeclared identifier"; a call's
@@ -2548,6 +2671,14 @@
                                                                ;; which [class.mem.general]/7 shows it, are not in the parser's scopes)
                                                                (or (not (dep-this? p)) (and (not (dep-bases? p)) (<= (count (stv p CLS)) 1))))
                                                       [(or (spell-off p b) (.-o (tok-at p b))) (:s lp) (boolean (in-template? p))])
+                                           ;; (cpp-sema-inst (4): the same name in a class template's member that may have a dependent
+                                           ;; base, or in a nested class's member: arbace.repr.cpp.diag/undeclared judges it when no
+                                           ;; declaration of the unit has its name, so no base's member can be it ([temp.res.general]/
+                                           ;; ? of C++20's [temp.res]/10, [temp.dep.general]/3); cpp0x/vt-35243.C's `T(x)...`)
+                                           :_undecl-db (when (and (nil? en) (= 1 (count (:parts qn))) (not (:g qn)) (:s lp) (not (:args lp))
+                                                                  (main-tok? p b) (not (contains? *fn-names* (:s lp)))
+                                                                  (dep-this? p) (or (dep-bases? p) (> (count (stv p CLS)) 1)))
+                                                         [(or (spell-off p b) (.-o (tok-at p b))) (:s lp)])
                                            :referencedDecl {:name (or (:s lp) (when (:op lp) (if (re-find #"^[a-z]" (:op lp)) (str "operator " (:op lp)) (str "operator" (:op lp))))
                                                                 ;; (queue 492: a literal operator's id, [over.literal]/1, as clang
                                                                 ;; names it)
@@ -2580,6 +2711,9 @@
     (node p "MemberExpr" (nb base) (:e qn)
           (cond-> (merge (written-name p qn) {:name nm :isArrow arrow :inner [base]})
             mfn (assoc :_mfn mfn :_objdep dep)
+            ;; (cpp-sema-rest (2): a conversion-function-id's conversion-type-id, the name "" as before, for the checker's
+            ;; member lookup by type, [class.conv.fct]/1)
+            (:conv lp) (assoc :_convid (qt (:conv lp)))
             ;; a member of a type-dependent object that no class of the current instantiation has: clang's
             ;; CXXDependentScopeMemberExpr (Sema::ActOnMemberAccessExpr, ActOnDependentMemberExpr)
             (and (nil? mfn) (:s lp) (= 1 (count (:parts qn))) (type-dependent? p base)
@@ -2665,6 +2799,16 @@
                                                ;; (cpp-read, 2026-11-22: a noptr-new-declarator's attribute-specifier-seq after each
                                                ;; ] , [expr.new]/1)
                                                (and (seq ds) (is? p "[") (is-at? p 1 "[")) (do (if (= 1 (count ds)) (attr-nodes p) (type-attrs! p)) (recur ds))
+                                               ;; (cpp-read-tail3: an alignment-specifier there too, [dcl.array]/3: after the first
+                                               ;; bound it appertains to the allocated array type, GCC's warning "attributes ignored on
+                                               ;; outermost array type in new expression"; after a later bound to that bound's array
+                                               ;; type, which [dcl.align]/1 refuses: GCC's "'alignas' on a type other than class")
+                                               (and (seq ds) (is? p "alignas") (is-at? p 1 "("))
+                                               (let [ai (ix p)]
+                                                 (attr-nodes p)
+                                                 (when (and (> (count ds) 1) (not (skim? p)) (main-tok? p ai))
+                                                   (soft-diag! p ai "'alignas' on a type other than class"))
+                                                 (recur ds))
                                                (is? p "[")
                                                ;; (h-cpp-read: only the first bound may be omitted, [expr.new]/1's
                                                ;; noptr-new-declarator: GCC's "expected primary-expression")
@@ -2781,6 +2925,16 @@
               (let [^T u (tok-at p j)]
                 (cond (t= u "::") (recur (inc j) (inc q))
                       (identical? :id (.-k u)) (recur (inc j) q)
+                      ;; (cpp-sema-rest (2): a template-id's arguments skipped, `&A<0>::~A`, template/dtor6.C)
+                      (and (t= u "<") (identical? :id (tk (tok-at p (dec j)))))
+                      (let [k (loop [k (inc j) d 1]
+                                (let [^T w (tok-at p k)]
+                                  (cond (or (nil? w) (> (- k j) 64) (t= w ";") (t= w "{")) nil
+                                        (t= w "<") (recur (inc k) (inc d))
+                                        (t= w ">") (if (= d 1) k (recur (inc k) (dec d)))
+                                        (t= w ">>") (if (<= d 2) k (recur (inc k) (- d 2)))
+                                        :else (recur (inc k) d))))]
+                        (when k (recur (inc k) q)))
                       (and (t= u "~") (pos? q) (identical? :id (tk (tok-at p (inc j)))) (not (t= (tok-at p (+ j 2)) "(")))
                       (soft-diag! p (ix p) (str "taking address of destructor '" (tok-text p (inc (ix p)) (inc j)) "'"))
                       :else nil))))
@@ -3341,8 +3495,17 @@
         (let [e (last-ix p)] (expect! p ";") (node p "GCCAsmStmt" b e (if a (cond-> {:_asm (dissoc a :inner :cxstrs) :inner (:inner a)}
                                                                               (seq (:cxstrs a)) (assoc :_cxstrs (:cxstrs a)))
                                                                       {}))))
-      (or (and (t= t "[") (is-at? p 1 "[")) (t= t "__attribute__") (and (t= t "__attribute") (is-at? p 1 "(")))
+      ;; (cpp-read-tail3: an alignment-specifier too, [stmt.pre]/1's attribute-specifier-seq: on a statement it appertains to the
+      ;; statement, GCC's warning "attributes at the beginning of statement are ignored" (a diagnostic, no error); on a label
+      ;; ([stmt.label]/1) GCC's error "alignment may not be specified for", [dcl.align]/1)
+      (or (and (t= t "[") (is-at? p 1 "[")) (t= t "__attribute__") (and (t= t "__attribute") (is-at? p 1 "("))
+          (and (t= t "alignas") (is-at? p 1 "(")))
       (let [as (attr-nodes p)
+            _ (when (and (not (skim? p)) (main-tok? p b)
+                         (or (is? p "case") (and (is? p "default") (is-at? p 1 ":")) (and (id? p) (is-at? p 1 ":"))))
+                (doseq [i (range b (ix p)) :when (and (t= (tok-at p i) "alignas") (t= (tok-at p (inc i)) "("))]
+                  (soft-diag! p i (str "alignment may not be specified for '" (ts (cur p)) "'"))))
+            as (vec (remove #(= "AlignedAttr" (:kind %)) as))
             ;; (cpp-read, 2026-11-22: a label's attributes, [stmt.label]/1: deprecated appertains to no label
             ;; ([dcl.attr.deprecated]/2), GCC's "'deprecated' attribute ignored"; maybe_unused to no case or default label
             ;; ([dcl.attr.unused]/2), "'maybe_unused' on 'case' or 'default' label")
@@ -3468,6 +3631,10 @@
                (when (and (:cpp/parse (ex-data x)) at (main-tok? p (long at)))
                  (soft-diag! p (long at) (str (:why (ex-data x)))))))
            (finally (seek! p b))))))
+
+;; cpp-read-tail3: whether the tokens from `i` read as a type-id (the cursor put back)
+(defn- is-type-id-at? [^P p ^long i]
+  (let [save (ix p)] (seek! p i) (let [r (try (is-type-id? p :targ) (catch arbace.lang.ExceptionInfo _ false))] (seek! p save) r)))
 
 (defn attr-nodes
   "The attribute-specifiers at the cursor: [[...]], __attribute__((...)), alignas(...): their nodes."
@@ -3625,7 +3792,21 @@
             (let [at (long (or (second e) (first e)))]
               (soft-diag! p at (str "expected ')' before '" (ts (tok-at p at)) "'"))
               (seek! p at))
-            (do (when (and (vector? e) (second e)
+            (do ;; (cpp-read-tail3: an argument neither a type-id nor an expression, [dcl.align]/1's grammar: GCC's "expected
+                ;; primary-expression before ')' token", parse/error58.C's `alignas (foo (A))` of a type A)
+                (when (= e :error) (soft-diag! p (+ b 2) "expected primary-expression in the alignment-specifier's argument"))
+                ;; (a call's argument that is a type's name alone, [expr.prim]: no primary-expression; the checker sees no alignment
+                ;; argument's expression)
+                (when (and (vector? e) *full-headers* (not (skim? p)) (main-tok? p b) (not (is-type-id-at? p (+ b 2))))
+                  (doseq [i (range (+ b 3) (long (first e)))
+                          :let [^T t (tok-at p i) ^T pv (tok-at p (dec i)) ^T nx (tok-at p (inc i))]
+                          :when (and (identical? :id (.-k t)) (or (t= pv "(") (t= pv ",")) (or (t= nx ")") (t= nx ","))
+                                     (type-ent? (lookup (scope p) (.-s t)))
+                                     (or (t= pv ",")
+                                         (let [^T f (tok-at p (- i 2))]
+                                           (and (identical? :id (.-k f)) (= :fn (:k (lookup (scope p) (.-s f))))))))]
+                    (soft-diag! p (inc i) (str "expected primary-expression before '" (.-s nx) "' token"))))
+                (when (and (vector? e) (second e)
                            (not-any? (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (let [en (lookup (scope p) (.-s t))] (or (:pack en) (= :pk (:t (:ty en))) (not (:tparam en)))))))
                                      (range (+ b 2) (long (first e)))))
                   (soft-diag! p (long (first e)) "expansion pattern contains no parameter packs"))
@@ -3714,13 +3895,58 @@
           (adv! p) (adv! p) (adv! p)
           (let [ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) (when r (+ save 2))))))))
 
+;; cpp-read-tail3: C++26's pack-index-specifier and pack-index-expression ([dcl.type.pack.index]/1, [expr.prim.pack.index]/1):
+;; "The typedef-name P in a pack-index-specifier shall denote a pack", "The id-expression P in a pack-index-expression shall be
+;; an identifier that denotes a pack" -- a template parameter declared without `...`, a function parameter not a pack, a class,
+;; or a name nothing declares: GCC's "expansion pattern 'P' contains no parameter packs"; the index a constant-expression
+;; ([dcl.type.pack.index]/1's grammar, `P ... [ constant-expression ]`): `T...[]` GCC's "pack index missing", a bracket the
+;; declaration ends inside, `Ts...[;`, GCC's "invalid" index, the cursor left at the `;`
+(defn- pack-index-names-pack?
+  "Whether the parser's entity `e` of a pack-index's P denotes a pack: true, false (surely not), or nil (not known)."
+  [e]
+  (cond (nil? e) false
+        (or (:pack e) (= :pk (get-in e [:ty :t]))) true
+        (:tparam e) false
+        (= :type (:k e)) false
+        (and (= :var (:k e)) (:ty e)) false
+        :else nil))
+
+(defn- pack-index-diag!
+  "The diagnostics of a pack index after the name P (`nm`, its parser entity `e`) at token `ni`, the cursor on its `...`."
+  [^P p ^String nm e ^long ni]
+  (when (and (not (skim? p)) (main-tok? p ni) (false? (pack-index-names-pack? e)))
+    (soft-diag! p ni (str "expansion pattern '" nm "' contains no parameter packs")))
+  (when (and (not (skim? p)) (main-tok? p (ix p)) (is-at? p 2 "]"))
+    (soft-diag! p (inc (ix p)) "pack index missing")))
+
+(defn- pack-index-skip!
+  "The cursor on a pack index's `[`: after its `]`, true; or, when the declaration ends before it (a `;`, or a brace closing
+  an outer nesting), at that token, GCC's error given, false."
+  [^P p]
+  (let [ob (ix p)]
+    (adv! p)
+    (loop [d 0]
+      (let [^T t (cur p)]
+        (cond
+          (or (identical? :eof (.-k t)) (and (zero? d) (or (t= t ";") (t= t "}") (t= t "{"))))
+          (do (when (and (not (skim? p)) (main-tok? p ob)) (soft-diag! p (ix p) "invalid pack index: expected ']'")) false)
+          (and (zero? d) (t= t "]")) (do (adv! p) true)
+          (or (t= t "(") (t= t "[")) (do (adv! p) (recur (inc d)))
+          (or (t= t ")") (t= t "]")) (do (adv! p) (recur (max 0 (dec d))))
+          :else (do (adv! p) (recur d)))))))
+
 (defn- pack-indexed
   "A type `t` followed by C++26's pack index ...[I]: the PackIndexingType clang prints T...[I]; else `t`."
   [^P p t]
   (if (and (is? p "...") (is-at? p 1 "["))
-    (let [_ (adv! p) ob (ix p)]
-      (skip-balanced! p)
-      (assoc t :s (str (:s t) "...[" (tok-text p (inc ob) (- (ix p) 2)) "]")))
+    (let [_ (when-let [qn (:qn t)]
+              (when (= 1 (count (:parts qn)))
+                (let [lp (peek (:parts qn))]
+                  (when (and (:s lp) (:i lp) (not (:args lp)))
+                    (pack-index-diag! p (:s lp) (:ent t) (long (:i lp)))))))
+          _ (adv! p) ob (ix p)
+          ok (pack-index-skip! p)]
+      (assoc t :s (str (:s t) "...[" (tok-text p (inc ob) (if ok (- (ix p) 2) (dec (ix p)))) "]")))
     t))
 
 (defn- words-type
@@ -3960,7 +4186,10 @@
                                  ;; nested-name-specifier before 'X'")
                                  (and (= 1 (count parts)) (not (:g qn)) (:i f) (main-tok? p (long (:i f))))
                                  (soft-diag! p (long (:i f)) (str "expected nested-name-specifier before '" (or (:s f) "") "'"))
+                                 ;; (cpp-sema-inst: not a decltype-specifier, `typename decltype(x)::type`, [temp.res.general]/5's
+                                 ;; nested-name-specifier of one, cpp0x/decltype21.C)
                                  (and (= 2 (count parts)) (not (:g qn)) (:s f) (not (:args f)) (nil? (:q qn)) (main-tok? p (long (:i f)))
+                                      (not (re-find #"^\s*decltype\b" (str (:s f))))
                                       (nil? (lookup (scope p) (:s f))))
                                  (soft-diag! p (long (:i f)) (str "'" (:s f) "' has not been declared"))
                                  (and (= :ns (:k (:q qn))) (nil? (:ent qn)) (:s l) (:i l) (main-tok? p (long (:i l))))
@@ -3974,9 +4203,24 @@
                                       (or (<= (count (stv p CLS)) 1)
                                           (loop [^Scope s (scope p)] (cond (nil? s) false (= :block (sc/kind-of s)) true :else (recur (sc/parent-of s))))))
                                  (soft-diag! p (long (:i l)) (str "'" (:s l) "' in '" (:s f) "' does not name a type"))
+                                 ;; (cpp-sema-inst (4): [temp.local]/4, the class's two bases' injected-class-names of one class
+                                 ;; template named as a type, `typename D4::Base` of D4<T> : Base<T>, Base<T*>: ambiguous in every
+                                 ;; specialization (two distinct bases, or one named twice, [class.mi]/3), so no valid specialization,
+                                 ;; [temp.res.general]/6.1, diagnosed at the definition; template/injected1.C)
+                                 (and (= 2 (count parts)) (:inj (:q qn)) (:ambig-inj (:ent qn)) (nil? (:args l)) (:s l) (:i l)
+                                      (main-tok? p (long (:i l))))
+                                 (soft-diag! p (long (:i l)) (str "reference to '" (:s l) "' is ambiguous"))
                                  :else nil)))
                            (recur (assoc ds :type {:t :tn :s (name-str p qn) :qn qn}) words)))
-            (contains? attr-kws s) (let [as (attr-nodes p)] (recur (update ds :attrs into as) words))
+            (contains? attr-kws s) (let [i (ix p) as (attr-nodes p)]
+                                     ;; (cpp-read-tail3: an alignment-specifier is in a standard attribute-specifier-seq too, which
+                                     ;; follows the decl-specifier-seq's last decl-specifier alone, [dcl.spec.general]/1: GCC's
+                                     ;; "standard attributes in middle of decl-specifiers", as for [[...]] below)
+                                     (when (and (= s "alignas") (> i (long (:b ds))) (not (skim? p))
+                                                (or (storage-kws (ts (cur p))) (cv-kws (ts (cur p))) (builtin-kws (ts (cur p)))
+                                                    (#{"struct" "class" "union" "enum"} (ts (cur p)))))
+                                       (soft-diag! p i "standard attributes in middle of decl-specifiers"))
+                                     (recur (update ds :attrs into as) words))
             :else (cond-> (assoc ds :e (last-ix p)) (seq words) (assoc :type (words-type p ds words))))
           (and (t= t "[") (is-at? p 1 "["))
           (let [i (ix p) as (attr-nodes p)]
@@ -4020,11 +4264,72 @@
                                              (nil? (:args (nth ps (- n 2)))) (type-ent? (:q qn)) (not (:tparam (:q qn)))
                                              (id? p) (not (skim? p)) (main-tok? p save))
                                     (soft-diag! p save (str "'" (name-str p qn) "' names the constructor, not the type"))))
+                                ;; (cpp-read-tail2: before C++20, [temp.res.general]/3 (C++17 [temp.res]/3), a qualified name whose
+                                ;; nested-name-specifier is a dependent template-id -- `A<T>::B`, no member of the current
+                                ;; instantiation -- names a type only after typename, wherever the primary template's member B
+                                ;; is a class: a parameter's `A<T>::B*` is then an expression, the declarator `func(A<T>::B* )`
+                                ;; a variable's of type void and its initializer missing its operand, so the declaration is none
+                                ;; ([dcl.ambig.res]/1 needs a type to read a parameter): GCC's "variable or field 'func' declared
+                                ;; void" with "expected primary-expression before ')' token", the declaration dropped, the later
+                                ;; `func<void>(0)` naming nothing; parse/crash13.C)
+                                (let [f (first (:parts qn))]
+                                  (when (and (= ctx :param) (< (.-year p) 2020) (not (:friend ds)) (>= (count (:parts qn)) 2)
+                                             (not (:g qn))
+                                             (:args f) (:ab f) (:ae f) (:s f) (not (skim? p)) (main-tok? p save)
+                                             (not (t= (tok-at p (dec save)) "typename"))
+                                             (not-any? #(= (:s f) (:name %)) (stv p CLS))
+                                             (or (is? p "*") (is? p "&") (is? p "&&") (is? p ")") (is? p ","))
+                                             (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
+                                                   (range (long (:ab f)) (inc (long (:ae f))))))
+                                    ;; (the declarator's name, before the parameter list's open parenthesis, kept: its later
+                                    ;; `func<void>(0)` no template-id, so no cascade of a template's declaration to hold back)
+                                    (when-let [^java.util.HashSet vs (stv p VOIDS)]
+                                      (loop [j (dec (long save)) d 0]
+                                        (when (>= j 0)
+                                          (let [^T t (tok-at p j)]
+                                            (cond (t= t ")") (recur (dec j) (inc d))
+                                                  (and (t= t "(") (pos? d)) (recur (dec j) (dec d))
+                                                  (t= t "(") (let [^T n (tok-at p (dec j))] (when (identical? :id (.-k n)) (.add vs (.-s n))))
+                                                  (or (t= t ";") (t= t "{") (t= t "}")) nil
+                                                  :else (recur (dec j) d))))))
+                                    (perr p (str "need 'typename' before '" (name-str p qn) "' because '" (:s f) "' is a dependent scope")))
+                                  ;; (cpp-read-tail5: the same name as an alias-declaration's defining-type-id or a trailing return
+                                  ;; type (both parsed as :alias), `using TT2 = W<T>::M;`, `auto fn9() -> W<T>::M;`: C++17's [temp.res]/3
+                                  ;; implies typename nowhere, GCC's "need 'typename'", the declaration kept; cpp1z/typename1.C)
+                                  (when (and (= ctx :alias) (< (.-year p) 2020) (>= (count (:parts qn)) 2) (not (:g qn))
+                                             (:args f) (:ab f) (:ae f) (:s f) (not (skim? p)) (main-tok? p save)
+                                             (not (t= (tok-at p (dec save)) "typename"))
+                                             (not-any? #(= (:s f) (:name %)) (stv p CLS))
+                                             (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
+                                                   (range (long (:ab f)) (inc (long (:ae f))))))
+                                    (soft-diag! p save (str "need 'typename' before '" (name-str p qn) "' because '" (:s f) "' is a dependent scope"))))
+                                ;; (cpp-read-tail4: before C++20, [temp.names]/4 of C++17 with [temp.res]/3, a member template named
+                                ;; after a nested-name-specifier that is a dependent template-id -- not the current instantiation --
+                                ;; without the keyword template is assumed to name a non-template, and the name names a type only after
+                                ;; typename: a member declaration's `A<U,SubB1>::SubA<SubB2> _a;` is GCC's "non-template 'SubA' used as
+                                ;; template", at the declaration; template/nested3.C)
+                                (let [ps (:parts qn) f (first ps) l (peek ps)]
+                                  (when (and (= ctx :member) (< (.-year p) 2020) (not (:friend ds)) (>= (count ps) 2) (not (:g qn))
+                                             (:args f) (:ab f) (:ae f) (:s f) (:args l) (:s l) (:i l) (not (skim? p)) (main-tok? p save)
+                                             (not (t= (tok-at p (dec save)) "typename"))
+                                             (not (t= (tok-at p (dec (long (:i l)))) "template"))
+                                             (not-any? #(= (:s f) (:name %)) (stv p CLS))
+                                             (id? p)
+                                             (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
+                                                   (range (long (:ab f)) (inc (long (:ae f))))))
+                                    (perr p (str "non-template '" (:s l) "' used as template"))))
+                                ;; (cpp-sema-inst (4): an ambiguous injected-class-name of two bases, parse-bases', named as a type:
+                                ;; GCC's "reference to 'Base' is ambiguous", at the name)
+                                (when (and (:ambig-inj e) (nil? (:args lp)) (:i lp) (not (skim? p)) (main-tok? p (long (:i lp))))
+                                  (soft-diag! p (long (:i lp)) (str "reference to '" (:s lp) "' is ambiguous")))
                                 (recur (assoc ds :type (pack-indexed p {:t :n :s (name-str p qn) :ent e :qn qn})) words))
               (and (concept-ent? e) (or (is? p "auto") (and (is? p "decltype") (is-at? p 2 "auto"))))
               (let [cn (name-str p qn)]
-                (if (is? p "auto") (adv! p) (dotimes [_ 4] (adv! p)))
-                (recur (assoc ds :type {:t :auto :cn cn}) words))
+                ;; (cpp-read-tail3: `C decltype(auto)` a constrained decltype(auto), its type deduced by decltype's rules
+                ;; ([dcl.type.auto.deduct]/5), cpp2a/concepts-decltype.C; it had been `C auto`)
+                (if (is? p "auto")
+                  (do (adv! p) (recur (assoc ds :type {:t :auto :cn cn}) words))
+                  (do (dotimes [_ 4] (adv! p)) (recur (assoc ds :type {:t :dta :cn cn}) words))))
               ;; (n-cpp-concepts, [dcl.spec.auto.general]/1 with [temp.param]/4: a concept's name where a type stands, before
               ;; a declarator's name or a parameter's end: a type concept wants `auto` after it (GCC's "expected 'auto' or
               ;; 'decltype(auto)' after"), another "does not constrain a type"; taken as its placeholder, the declaration
@@ -4046,9 +4351,15 @@
                        (and (:friend ds) (or (is? p "...") (is? p ",") (is? p ";")))))
               (do ;; (h-cpp-read: before C++20 a dependent qualified name names a type only after typename, [temp.res]/3: GCC's
                   ;; "need 'typename' before 'T::type' because 'T' is a dependent scope", for a declarator's name after it)
-                  (when (and (< (.-year p) 2020) (not (:friend ds)) (not= ctx :alias)
+                  ;; (cpp-read-tail5: [temp.res]/3 of C++17 has no context where typename is implied (P0634R3's are C++20's,
+                  ;; [temp.res.general]/4-5): also a friend declaration's type before its declarator's name, `friend T::X fn7<int> ();`,
+                  ;; an alias-declaration's defining-type-id, `using TT = T::X;`, and a member's or a namespace-scope declaration's
+                  ;; type before a pointer or reference declarator, `T::X *v4;`, which no expression can begin there; cpp1z/typename1.C)
+                  (when (and (< (.-year p) 2020) (or (not (:friend ds)) (id? p))
                              ;; (cpp-read: a parameter's abstract declarator too, `void func(A<T>::B*)`, parse/crash13.C)
-                             (or (id? p) (and (= ctx :param) (or (is? p "*") (is? p "&") (is? p "&&") (is? p ")") (is? p ","))))
+                             (or (id? p) (= ctx :alias)
+                                 (and (#{:member :top :tmpl} ctx) (or (is? p "*") (is? p "&") (is? p "&&")))
+                                 (and (= ctx :param) (or (is? p "*") (is? p "&") (is? p "&&") (is? p ")") (is? p ","))))
                              (let [f (first (:parts qn))]
                                (or (some-> (lookup (scope p) (:s f)) :tparam)
                                    ;; (cpp-read, 2026-11-22: a template-id first whose arguments name a template parameter, a
@@ -4056,7 +4367,24 @@
                                    (and (:args f) (:ab f) (:ae f) (not (skim? p))
                                         (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
                                               (range (long (:ab f)) (inc (long (:ae f)))))))))
-                    (soft-diag! p save (str "need 'typename' before '" (name-str p qn) "' because '" (:s (first (:parts qn))) "' is a dependent scope")))
+                    ;; (cpp-read-tail5: a named parameter's of a declaration outside a class, `void fn7 (T::X p) { ... }`: T::X no type,
+                    ;; `(T::X p)` is neither a parameter-declaration-clause nor an initializer, so the declarator is no function's
+                    ;; and the declaration none (as parse/crash13.C's, above): declined once its parameters are read (each such one
+                    ;; reported, other/nontype-1.C), its body unread, its name kept as declared nothing; cpp1z/typename1.C's fn7, whose
+                    ;; body's casts GCC does not reach)
+                    (if (and (= ctx :param) (id? p) (empty? (stv p CLS)) (not (skim? p)) (main-tok? p save) *tn-decline*)
+                      (do (when-let [^java.util.HashSet vs (stv p VOIDS)]
+                            (loop [j (dec (long save)) d 0]
+                              (when (>= j 0)
+                                (let [^T t (tok-at p j)]
+                                  (cond (t= t ")") (recur (dec j) (inc d))
+                                        (and (t= t "(") (pos? d)) (recur (dec j) (dec d))
+                                        (t= t "(") (let [^T n (tok-at p (dec j))] (when (identical? :id (.-k n)) (.add vs (.-s n))))
+                                        (or (t= t ";") (t= t "{") (t= t "}")) nil
+                                        :else (recur (dec j) d))))))
+                          (soft-diag! p save (str "need 'typename' before '" (name-str p qn) "' because '" (:s (first (:parts qn))) "' is a dependent scope"))
+                          (swap! *tn-decline* #(or % save)))
+                      (soft-diag! p save (str "need 'typename' before '" (name-str p qn) "' because '" (:s (first (:parts qn))) "' is a dependent scope"))))
                   ;; (cpp-read, 2026-11-22: a nested-name-specifier's first name no lookup finds, [basic.lookup.qual]/1 with
                   ;; [basic.lookup.unqual]: GCC's "'X' has not been declared" (at namespace scope "'X' does not name a type"), at the
                   ;; name, parse/crash1.C; the main file not declaring it anywhere)
@@ -4277,10 +4605,22 @@
 (defn- ds-type
   "The decl-specifiers' type with their cv-qualifiers."
   [ds]
-  (when-let [t (:type ds)] (with-cv t (:c ds) (:v ds))))
+  ;; (cpp-sema-inst (4): GNU's __restrict__ among a typedef's specifiers on a dependent typename-specifier kept on the type, which
+  ;; the instance judges: template/qualttp20.C's `typedef typename T::L __restrict__ r;`)
+  (when-let [t (:type ds)] (cond-> (with-cv t (:c ds) (:v ds)) (and (:rs-spec ds) (:typedef ds) (= :tn (:t t))) (assoc :rs true))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Declarators (clang's ParseDeclarator): {:ptrs [...] :name name :ni token :nested d :sufs [...] :pack bool :b :e}
+
+;; cpp-read-tail3: [dcl.ptr]/1, [dcl.mptr]/1, a ptr-operator's attribute-specifier-seq appertains to the pointer, reference or
+;; pointer-to-member type, to which [dcl.align]/1 lets no alignment-specifier apply: GCC's "'alignas' on a type other than class"
+(defn- ptr-alignas!
+  "The attribute nodes `as` of a ptr-operator: each alignment-specifier's error given; `as`."
+  [^P p as]
+  (when-not (skim? p)
+    (doseq [a as :when (and (= "AlignedAttr" (:kind a)) (:_b a) (main-tok? p (long (:_b a))))]
+      (soft-diag! p (long (:_b a)) "'alignas' on a type other than class")))
+  as)
 
 (defn- ptr-ops
   "The ptr-operators at the cursor, outermost first: {:t :p} {:t :lr} {:t :rr} {:t :mp :cls \"C\"} with :c :v."
@@ -4295,13 +4635,14 @@
                                 (or (is? p "__restrict") (is? p "__restrict__") (id-is? p "restrict")) (do (adv! p) (recur c v true))
                                 (is? p "__attribute__") (do (.addAll ^ArrayList (stv p PATTRS) ^java.util.Collection (attr-nodes p)) (recur c v r))
                                 (and (is? p "[") (is-at? p 1 "[")) (do (type-attrs! p) (recur c v r))
+                                (and (is? p "alignas") (is-at? p 1 "(")) (do (ptr-alignas! p (attr-nodes p)) (recur c v r))
                                 :else [c v r]))]
             (recur (conj out (cond-> (with-cv {:t :p} c v) r (assoc :rs true))))))
       ;; GNU's restrict-qualified references (`T &__restrict r`: libsupc++'s __do_upcast, clang's Sema::BuildReferenceType keeps the
       ;; qualifier, its type printed `T &__restrict`)
       (or (is? p "&") (is? p "&&"))
       (let [k (if (is? p "&") :lr :rr)]
-        (adv! p) (type-attrs! p)
+        (adv! p) (ptr-alignas! p (type-attrs! p))
         (let [r (loop [r false] (if (or (is? p "__restrict") (is? p "__restrict__")) (do (adv! p) (recur true)) r))]
           (recur (conj out (cond-> {:t k} r (assoc :rs true))))))
       (name-start? p)
@@ -4321,6 +4662,7 @@
               (let [[c v] (loop [c false v false] (cond (is? p "const") (do (adv! p) (recur true v)) (is? p "volatile") (do (adv! p) (recur c true))
                                                         ;; (cpp-read, 2026-11-22: the ptr-operator's attribute-specifier-seq, [dcl.decl.general]/4)
                                                         (and (is? p "[") (is-at? p 1 "[")) (do (type-attrs! p) (recur c v))
+                                                        (and (is? p "alignas") (is-at? p 1 "(")) (do (ptr-alignas! p (attr-nodes p)) (recur c v))
                                                         :else [c v]))]
                 (recur (conj out (with-cv {:t :mp :cls (name-str p qn)} c v)))))
           (do (seek! p save) out)))
@@ -4511,8 +4853,16 @@
         (cond
           (and (not= mode :abstract) (or (id? p) (is? p "operator") (and (is? p "~") (identical? :id (tk (nxt p 1))))
                                          (and (is? p "::") (name-start? p)) (and (is? p "template") false)))
-          (let [i (ix p) qn (parse-name p :parse)
+          (let [i (ix p) qn (binding [*declarator-id* true] (parse-name p :parse))
                 lp (peek (:parts qn))]
+            ;; (cpp-sema-rest (2): [dcl.meaning.general]/1 with [basic.lookup.qual]/1, a declarator-id's nested-name-specifier's
+            ;; first name no lookup finds, the main file declaring it nowhere: GCC's "'X' has not been declared", at the name, as a
+            ;; type's (parse-decl-specs*); spellcheck-pr116771.C's `layout_pirnter::print_newline ()`)
+            (let [f (first (:parts qn))]
+              (when (and *full-headers* (= mode :named) (not (skim? p)) (not *tentative*) (> (count (:parts qn)) 1) (not (:g qn)) (:s f) (not (:args f)) (:i f)
+                         (main-tok? p (long (:i f))) (nil? (lookup (scope p) (:s f))) (not (declared-in-main? p (:s f)))
+                         (not= "std" (:s f)))
+                (soft-diag! p (long (:i f)) (str "'" (:s f) "' has not been declared"))))
             [qn (long (:i lp)) nil])
           (and (is? p "(") (nested-declarator? p mode))
           (do (adv! p) (let [d (parse-declarator p mode)] (expect! p ")") [(:name (loop [d d] (if (:nested d) (recur (:nested d)) d))) nil d]))
@@ -4527,6 +4877,17 @@
              (loop [out []]
                (cond
                  (and (is? p "[") (is-at? p 1 "[")) (do (.addAll mid ^java.util.Collection (if (seq out) (type-attrs! p) (attr-nodes p))) (recur out))
+                 ;; (cpp-read-tail3: an alignment-specifier after the declarator-id or an array bound, [dcl.decl.general]/4,
+                 ;; [dcl.array]/3, the declarator going on: `int g2 alignas (int) [2]`; where it appertains is
+                 ;; arbace.repr.cpp.diag/alignas-appertains's)
+                 (and (seq out) (:a (peek out)) (is? p "alignas") (is-at? p 1 "("))
+                 (let [as (attr-nodes p)]
+                   ;; (an abstract declarator's, a type-id's: the array type's, [dcl.array]/3)
+                   (if (= mode :abstract) (ptr-alignas! p as) (.addAll mid ^java.util.Collection as))
+                   (recur out))
+                 (and (empty? out) name (is? p "alignas") (is-at? p 1 "(")
+                      (let [save (ix p)] (adv! p) (skip-balanced! p) (let [r (is? p "[")] (seek! p save) r)))
+                 (do (.addAll mid ^java.util.Collection (attr-nodes p)) (recur out))
                  (is? p "[")
                  (if (is-at? p 1 "[")
                    out
@@ -4691,8 +5052,19 @@
             (or (t= t ";") (t= t "{") (t= t "}")) nil
             :else (recur (inc j) d)))))
 
+(declare parse-param-list*)
+
 (defn parse-param-list
   "A parameter-declaration-clause, the ( consumed, its ) too: {:params [ParmVarDecl ...] :types [...] :names [...] :va}."
+  [^P p]
+  (let [tn (atom nil)
+        r (binding [*tn-decline* tn] (parse-param-list* p))]
+    (when-let [i @tn]
+      (seek! p (long i))
+      (perr p "a parameter's type a dependent qualified name without typename (the declarator no function's)"))
+    r))
+
+(defn- parse-param-list*
   [^P p]
   (binding [*param-depth* (inc (long *param-depth*))]
   (with-gt p true
@@ -4721,6 +5093,11 @@
                       (let [bi (loop [i (long (:b ds))] (if (or (t= (tok-at p i) "{") (>= i (long (ix p)))) i (recur (inc i))))]
                         (soft-diag! p bi "types may not be defined in parameter types"))))
                 base (or (ds-type ds) (perr p "a parameter's type"))
+                ;; (cpp-read-tail3: [dcl.spec.auto.general]/2, a parameter's placeholder is `type-constraint(opt) auto` alone:
+                ;; decltype(auto), constrained or not, declares no parameter, GCC's "cannot declare a parameter with
+                ;; 'decltype(auto)'"; cpp2a/concepts-decltype.C's g4, g5)
+                _ (when (and (= :dta (:t base)) (:b ds) (not (skim? p)) (main-tok? p (long (:b ds))))
+                    (soft-diag! p (long (:b ds)) "cannot declare a parameter with 'decltype(auto)'"))
                 ;; (cpp-rind: a placeholder parameter of a function type's own parameter, never permitted, GCC's "'auto' parameter not
                 ;; permitted in this context"; one of the outermost clause kept for its declaration, *auto-params*)
                 _ (when (and (= :auto (:t base)) (:auto-i ds) (not (skim? p)) (main-tok? p (long (:auto-i ds))))
@@ -4729,6 +5106,11 @@
                           ;; template's, a function declaration's alone: in a type-id or a non-type template parameter's type,
                           ;; `template<void(*)(auto)>`, GCC's "'auto' parameter not permitted in this context"; cpp1y/pr60311.C)
                           (and *no-auto-params* (not *lambda-params*)) (soft-diag! p (long (:auto-i ds)) "'auto' parameter not permitted in this context")
+                          ;; (cpp-read-tail3: [dcl.spec.auto.general]/2 and /5, a placeholder in a parameter-declaration is a
+                          ;; function declaration's or a lambda's generic parameter type alone: a requires-expression's parameter
+                          ;; ([expr.prim.req.general]/1) is neither, GCC's "placeholder type not permitted in this context";
+                          ;; cpp2a/concepts-pr67178.C's `requires (auto x)`)
+                          (and *req-params* (not *lambda-params*) (= 1 (long *param-depth*))) (soft-diag! p (long (:auto-i ds)) "placeholder type not permitted in this context")
                           ;; (cpp-def3: a generic lambda's placeholder parameter is C++14's (N3649, [expr.prim.lambda]/5): before it
                           ;; GCC's error "use of 'auto' in lambda parameter declaration only available with '-std=c++14'",
                           ;; cpp1y/lambda-generic-variadic2.C)
@@ -4910,7 +5292,20 @@
                      en-base (and en (= :type (:k en)) (not (:tparam en)) (some-> (:scope en) sc/kind-of (= :enum)))
                      _ (when (and en-base (:i lp) (not (skim? p)) (main-tok? p (long (:i lp))))
                          (soft-diag! p (long (:i lp)) (str "expected class-name before '" (ts (cur p)) "' token")))
-                     _ (when en-base (vreset! drop true))]
+                     _ (when en-base (vreset! drop true))
+                     ;; (cpp-sema-inst (4): [class.derived.general]/2, a class-or-decltype denotes no incompletely defined class: a
+                     ;; class still being defined -- an enclosing one, or in a template the current instantiation of an enclosing
+                     ;; class template, its injected-class-name or its name with its own parameters, [temp.dep.type]/1 -- is GCC's
+                     ;; "invalid use of incomplete type", at the name, though the template is never instantiated; template/inherit8.C's
+                     ;; `struct C : public B<U>` in B<U>)
+                     _ (when (and en (= :type (:k en)) (not (:tparam en)) (:scope en) (= 1 (count (:parts qn))) (not (:g qn)) (:i lp)
+                                  (not (skim? p)) (main-tok? p (long (:i lp))) (nil? *this-ok*))
+                         (when-let [x (some #(let [e (:ent %)] (when (and (map? e) (identical? (:scope e) (:scope en))) e)) (stv p CLS))]
+                           (when (if (:args lp)
+                                   (let [inj (or (when (vector? (:inj en)) (:inj en)) (when (vector? (:inj x)) (:inj x)))]
+                                     (and inj (= (mapv #(arg-str p %) (:args lp)) inj)))
+                                   true)
+                             (soft-diag! p (long (:i lp)) (str "invalid use of incomplete type '" (name-str p qn) "'")))))]
                  ;; (cpp-diag-b, 2026-11-22: [class.mi]/3, a class is a direct base at most once: GCC's "duplicate base type 'a'
                  ;; invalid", at the name)
                  (when (and (:s lp) (not (skim? p)) (main-tok? p (long (:i lp))) (nil? (:args lp)) (= 1 (count (:parts qn)))
@@ -4924,6 +5319,12 @@
                  ;; (cpp-own, 2026-11-25: marked when its arguments name a template parameter, a dependent base, whose scope
                  ;; [temp.dep.general]/3 keeps out of the derived template's unqualified lookup: its injected name too)
                  (when (and (:args lp) (:ent qn))
+                   ;; (cpp-sema-inst (4): [temp.local]/4, injected-class-names of two bases' specializations of one class template
+                   ;; found by one lookup are ambiguous unless the name is used as a template-name: marked, the type's use judged
+                   ;; in parse-decl-specs*; template/injected1.C's D2 of Base<void> and Base<void*>)
+                   (let [o (get (sc/names-of cs) (:s lp))]
+                     (when (and (map? o) (:inj-full o) (not= (:inj-full o) (name-str p qn)) (identical? (:scope o) (ent-scope (:ent qn))))
+                       (.put ^HashMap (sc/names-of cs) (:s lp) (assoc o :ambig-inj true))))
                    (sc/declare! cs (cond-> {:k :type :name (:s lp) :scope (ent-scope (:ent qn)) :tmpl true :inj-full (name-str p qn)}
                                      (and (= 1 (count (:parts qn))) (:ab lp) (:ae lp)
                                           (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
@@ -4967,6 +5368,15 @@
     (adv! p)
     (let [attrs (attr-nodes p)
           qn (when (name-start? p) (parse-name p :parse))
+          ;; (cpp-sema-inst (4): [dcl.type.elab]/? (C++23 /3), an elaborated-type-specifier's identifier resolves to a class-name:
+          ;; a class template's name without its arguments, no injected-class-name, names no class -- `vector<class List>` of
+          ;; `template <class T> class List` -- GCC's "template argument required for 'class List'", at the name; template/ttp3.C)
+          _ (when (and qn (nil? hdr) (= 1 (count (:parts qn))) (not (:g qn)) (nil? (:args (peek (:parts qn)))) (:s (peek (:parts qn)))
+                       (:i (peek (:parts qn))) (not (skim? p)) (main-tok? p (long (:i (peek (:parts qn))))) (not (:friend ds))
+                       (#{"class" "struct" "union"} kw) (not (is? p "{")) (not (is? p ":")) (not (is? p ";")))
+              (let [e (lookup (scope p) (:s (peek (:parts qn))) true)]
+                (when (and (map? e) (:tmpl e) (:class e) (= :type (:k e)) (not (:tparam e)) (not (:inj e)) (not (:inj-full e)))
+                  (soft-diag! p (long (:i (peek (:parts qn)))) (str "template argument required for '" kw " " (:s (peek (:parts qn))) "'")))))
           ;; (cpp-indep2: [temp.local]/6 with [dcl.pre]/5: a class-head-name `A<0>` whose A is a template template parameter of
           ;; the enclosing template-head names no class template to specialize: declared alone, GCC's "declaration does not declare
           ;; anything"; defined, "declaration of ... shadows template template parameter"; at the name; template/ttp22.C,
@@ -5165,6 +5575,15 @@
                                                        (assoc :_vis (some #(when (= "visibility" (str/replace (str (:_gnu %)) #"^__|__$" ""))
                                                                              (some->> (:_arg %) (re-find #"\"([^\"]*)\"") second))
                                                                           attrs)))))]
+          ;; (cpp-sema-inst (4): [basic.lookup.qual]/1 with [class.nest]/?, a class named by a qualified elaborated-type-specifier
+          ;; alone under a template-head, `template <typename T> class A<T>::B;`, is a member of the qualifier's class template,
+          ;; which is complete: one only declared is GCC's "declaration of 'class A<T>::B'" error, at the class-key;
+          ;; parse/specialization1.C)
+          (when (and qn hdr alone (> (count (:parts qn)) 1) (nil? (:args lp)) (not (skim? p)) (main-tok? p (long kb))
+                     (:args (nth (:parts qn) (- (count (:parts qn)) 2))))
+            (let [q (lookup (scope p) (:s (first (:parts qn))) true)]
+              (when (and (= 2 (count (:parts qn))) (map? q) (:tmpl q) (:class q) (:incomplete q) (not (:tparam q)))
+                (soft-diag! p (long kb) (str "declaration of '" kw " " (name-str p qn) "' in an incomplete class")))))
           (when (and new? (not (:friend ds)))
             (let [ent {:k :type :name nm :tag true :class true :scope (sc/new-scope :class (scope p) nil) :incomplete true :at (:i lp)
                        :union (= kw "union")
@@ -5223,12 +5642,15 @@
               ;; (cpp-sema-tmpl: [temp.expl.spec]/2 of C++17 with [class.mem.general]/? : an explicit specialization of a member class
               ;; template is declared where the member may be defined, its class's namespace or an enclosing one: `template <> struct
               ;; S::foo<int> {};` inside N::M of N's S is GCC's "specialization of '...' in different namespace"; template/spec41.C)
-              _ (when (and hdr (zero? (long (:n hdr))) qent (:class qent) (:scope qent) (:args lp) (not (skim? p)) (not (:friend ds))
+              ;; (cpp-sema-inst: the class named through an alias-declaration, `using S = ::N::S;` in N::M, is its target's:
+              ;; [dcl.typedef]/2, the typedef-name denotes the class, whose own namespace is N)
+              _ (when-let [qent (if (and (map? (:target qent)) (:class (:target qent)) (:scope (:target qent))) (:target qent) qent)]
+                  (when (and hdr (zero? (long (:n hdr))) qent (:class qent) (:scope qent) (:args lp) (not (skim? p)) (not (:friend ds))
                            (main-tok? p (long (:i lp))))
                   (let [home (sc/enclosing (sc/parent-of (:scope qent)) #{:ns})
                         here (sc/enclosing (scope p) #{:ns})]
                     (when (and home here (not (loop [s home] (cond (nil? s) false (identical? s here) true :else (recur (sc/enclosing (sc/parent-of s) #{:ns}))))))
-                      (soft-diag! p (long (:i lp)) (str "specialization of '" nm "' in different namespace")))))
+                      (soft-diag! p (long (:i lp)) (str "specialization of '" nm "' in different namespace"))))))
               ;; (cpp-rind: [class.pre]/3, a class-head-name's nested-name-specifier is no `::` alone: GCC's "global qualification of
               ;; class name is invalid before '{' token"; template/crash80.C)
               _ (when (and qn (:g qn) (not (skim? p)) (main-tok? p (long (:i lp))))
@@ -5309,7 +5731,8 @@
                   (when-let [te (lookup (scope p) nm true)]
                     (when (and (:tmpl te) (:class te) (contains? te :union) (not= (boolean (:union te)) (= kw "union")))
                       (soft-diag! p (long kb) (str "'" kw "' tag used in naming '" (if (:union te) "union" "struct") " " nm "'")))))
-              cs (sc/new-scope :class (if (:scope qent) (sc/new-scope :lookup (scope p) qent) (scope p)) nil)
+              ls (when (:scope qent) (sc/new-scope :lookup (scope p) qent))
+              cs (sc/new-scope :class (or ls (scope p)) nil)
               tmpl (boolean (and hdr (pos? (long (:n hdr))) (nil? (:args lp))))
               ent (cond-> {:k :type :name nm :tag true :class true :scope cs :fields (ArrayList.) :bases-order (ArrayList.)
                            :ftypes (java.util.HashMap.) :union (= kw "union") :info (sema/new-info kw kb)
@@ -5356,7 +5779,13 @@
                                           ;; finds as the injected class name; `bs<T2>` named another specialization, pr77550.C)
                                           (and tmpl (not= (count (:names hdr)) (:n hdr))) (assoc :inj-full nm)
                                           (:args lp) (assoc :tmpl true :inj (mapv #(arg-str p %) (:args lp))))))
-              bases (if (accept! p ":") (parse-bases p cs (:bases-order ent) (sema/info ent) kw) [])
+              ;; (cpp-sema-inst (4): a class defined by a qualified class-head-name, a member of the class its qualifier nominates,
+              ;; looks the names of its base-clause up in that class too ([basic.lookup.unqual]/? of C++17's /7, [class.member.lookup]):
+              ;; `template <class T> struct A<T>::C : A`'s A is A<T>'s injected-class-name, no "expected class-name"; template/using22.C)
+              bases (if (accept! p ":") (if (and ls (= :type (:k qent)) (:class qent))
+                                          (in-scope p ls (parse-bases p cs (:bases-order ent) (sema/info ent) kw))
+                                          (parse-bases p cs (:bases-order ent) (sema/info ent) kw))
+                        [])
               ;; (queue 599: a base-clause followed by an identifier, `struct B : A A {};`: GCC's "expected '{' before 'A'", the
               ;; class-specifier given up and the rest taken as the declaration's init-declarator -- the identifier a variable of
               ;; the scope, hiding the class of its name, so a later `A foo(...)` is "'A' does not name a type", and B, never
@@ -5402,7 +5831,16 @@
                                :loc (loc p (if lp (long (:i lp)) kb))}
                         (seq cm-uses) (assoc :_cm-uses (into {} cm-uses))
                         nm (assoc :name nm)
-                        (:args lp) (assoc :_args (:args lp) :_qn qn)))]
+                        (:args lp) (assoc :_args (:args lp) :_qn qn)))
+              ;; (cpp-sema-inst (4): a class template's specialization defined at namespace scope without `template <>` -- GCC's
+              ;; "explicit specialization ... must be preceded by 'template <>'" above ([temp.expl.spec]/1's syntax) -- taken as
+              ;; the explicit specialization it means, as GCC goes on: template/error6.C's `struct tento<0>`, the recursion's end)
+              n (if (and (nil? hdr) simple (:args lp) (not (:friend ds)) (#{:top} ctx) (not (skim? p)) (main-tok? p (long kb))
+                         (let [te (lookup (scope p) nm true)] (and (:tmpl te) (:class te) (not (:tparam te)))))
+                  (node p "ClassTemplateSpecializationDecl" kb e
+                        (-> (dissoc n :_args :_qn :kind :range)
+                            (assoc :inner (vec (concat (targ-nodes p (:args lp) (:tps (:ent qn))) (:inner n))))))
+                  n)]
           {:type (if nm {:t :n :s (if simple nm (name-str p qn)) :ent ent} (assoc (unnamed-type p kw kb) :cs cs :ent ent)) :node n})))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -5456,7 +5894,13 @@
                            (not (some-> (:scope e) sc/kind-of (= :enum))))
                   (soft-diag! p (long (:i (peek (:parts qn)))) (str "'" (name-str p qn) "' referred to as enum")))]
           (when (and nm (nil? e)) (sc/declare! (or (sc/enclosing (scope p) #{:ns :block}) (scope p)) {:k :type :name nm :tag true :elab-enum true :scope (sc/new-scope :enum (scope p) nil)}))
-          {:type {:t :elab :kw "enum" :s (if qn (name-str p qn) "") :ent e} :node nil})
+          {:type {:t :elab :kw "enum" :s (if qn (name-str p qn) "") :ent e}
+           ;; (cpp-read-tail4: `enum S<char>::E;` alone, a qualifier naming a class template's specialization: its node, for the
+           ;; checker's member enumerations (template.ae's cx-member-enum!), [temp.mem.enum])
+           :node (when (and qn (= ctx :top) (is? p ";") (> (count (:parts qn)) 1) (every? :s (pop (:parts qn))) (some :args (pop (:parts qn)))
+                            (not (skim? p)) (main-tok? p kb))
+                   (node p "EnumDecl" kb (last-ix p) {:name nm :loc (loc p (long (:i (peek (:parts qn)))))
+                                                      :_tqual (name-str p (assoc qn :parts (pop (:parts qn))))}))})
         (let [_ (when (and qn (> (count (:parts qn)) 1) (nil? (:ent qn))
                            ;; (cpp-rind: the class being defined named with its template arguments, `enum D2<T>::A`, is that class
                            ;; too: cpp0x/forw_enum13.C)
@@ -5505,7 +5949,10 @@
                          (let [b (ix p) cn (ts (cur p))]
                            (adv! p)
                            (let [as (attr-nodes p)
-                                 x (when (accept! p "=") (if (skim? p) (do (skip-until! p #{"," "}"}) nil) (parse-cond-expr p)))
+                                 ;; (cpp-sema-rest (2): [basic.scope.enum] with [dcl.enum]/2, a scoped enumeration's enumerators are
+                                 ;; in its scope, which an enumerator's initializer is in: `Indigo = Green + 2` names Color2's
+                                 ;; Green, no undeclared name; cpp0x/scoped_enum.C)
+                                 x (when (accept! p "=") (if (skim? p) (do (skip-until! p #{"," "}"}) nil) (if scoped (in-scope p es (parse-cond-expr p)) (parse-cond-expr p))))
                                  n (node p "EnumConstantDecl" b (last-ix p) {:name cn :loc (loc p b) :inner (vec (concat as (when x [x])))})]
                              (sc/declare! es {:k :var :name cn :enumerator true})
                              ;; (cpp-singles: [basic.scope.scope]/4, an unscoped enumeration's enumerator in a class scope where a
@@ -5536,6 +5983,10 @@
                                          ;; class or namespace whose member it defines, [dcl.enum]/1)
                                          (and qn (> (count (:parts qn)) 1) (every? :s (pop (:parts qn))) (not-any? :args (pop (:parts qn))))
                                          (assoc :_equal (mapv :s (pop (:parts qn))))
+                                         ;; (cpp-read-tail4: a qualifier naming a class template's specialization, `enum S<T>::E : int
+                                         ;; { b };` under a template header or `enum S<char>::E;`: its text, [temp.mem.enum])
+                                         (and qn (> (count (:parts qn)) 1) (every? :s (pop (:parts qn))) (some :args (pop (:parts qn))))
+                                         (assoc :_tqual (name-str p (assoc qn :parts (pop (:parts qn)))))
                                          scoped (assoc :scopedEnumTag scoped)
                                          ;; (cpp-decl2: a definition, its enumerator list written, empty or not: diag's enum-redecls)
                                          body? (assoc :_body true)
@@ -5646,6 +6097,23 @@
                                                     "constructor delegation follows mem-initializer"))))
             (mapv #(dissoc % :_mb) out))))))
 
+(defn- qtmpl-count
+  "The template headers a qualified declarator-id's qualifier takes: its template-ids, less a first one naming an explicit
+  specialization defined (cpp-read-tail2: [temp.expl.spec]/5, a member of an explicitly specialized class is defined as one of
+  an ordinary class, so `template <class U> void A<char>::g()` is a member template's definition, its header g's;
+  template/memfriend7.C)."
+  [^P p qn]
+  (let [ps (vec (butlast (:parts qn)))]
+    (count (filter (fn [i] (let [part (ps i)]
+                             (and (:args part)
+                                  (not (and (zero? (long i)) (not (:g qn))
+                                            (let [e (lookup (scope p) (:s part))
+                                                  ^java.util.IdentityHashMap m (stv p SPECS)]
+                                              (when (and m (map? e) (:scope e))
+                                                (when-let [^HashMap byargs (.get m (:scope e))]
+                                                  (.get byargs (mapv #(arg-str p %) (:args part)))))))))))
+                   (range (count ps))))))
+
 (defn- spec-of-qualifier
   "queue 380 (W3d): the entity of the explicit specialization a qualified declarator-id's qualifier names, X<char> of
   `X<char>::f`, when one was defined ([temp.expl.spec]: its members' definitions are looked up in the specialization's
@@ -5746,6 +6214,25 @@
 (defn- parse-decomposition
   "A structured binding declaration after its decl-specifiers: the DecompositionDecl node."
   [^P p ds ctx base]
+  ;; (cpp-sema-rest (2): [dcl.struct.bind]/1, a structured binding declaration's decl-specifier-seq holds the type-specifier auto
+  ;; and cv-qualifiers alone, since C++20 static and thread_local too ([dcl.stc]/? and P1091R3): GCC's "structured binding
+  ;; declaration cannot be 'typedef'" ('inline', 'extern', 'constinit', 'consteval'), "'explicit' outside class declaration",
+  ;; "invalid use of 'restrict'", each at the declaration; the pedwarn "structured binding declaration can be 'static' only in
+  ;; -std=c++20" before C++20 (decl-specifiers judged elsewhere aside: 'friend', 'virtual', 'constexpr' of a condition);
+  ;; cpp1z/decomp3.C)
+  (when (and (not (skim? p)) (:b ds) (main-tok? p (long (:b ds))))
+    (let [b (long (:b ds))]
+      (doseq [[k w] [[:typedef "typedef"] [:inline "inline"] [:constinit "constinit"] [:consteval "consteval"]]
+              :when (get ds k)]
+        (soft-diag! p b (str "structured binding declaration cannot be '" w "'")))
+      (when (and (:constexpr ds) (not= ctx :block-cond))
+        (soft-diag! p b "structured binding declaration cannot be 'constexpr'"))
+      (when (= "extern" (:storage ds)) (soft-diag! p b "structured binding declaration cannot be 'extern'"))
+      (when (:explicit ds) (soft-diag! p b "'explicit' outside class declaration"))
+      (when (:rs-spec ds) (soft-diag! p b "invalid use of 'restrict'"))
+      (when (< (.-year p) 2020)
+        (when (= "static" (:storage ds)) (pedantic-diag! p b "structured binding declaration can be 'static' only in -std=c++20 or -std=gnu++20"))
+        (when (:tls ds) (pedantic-diag! p b "structured binding declaration can be 'thread_local' only in -std=c++20 or -std=gnu++20")))))
   (let [ref (cond (accept! p "&") :lr (accept! p "&&") :rr :else nil)
         li (ix p)
         ;; (cpp-read, 2026-11-22: structured bindings are C++17's, [dcl.struct.bind]: GCC's pedwarn "structured bindings only
@@ -6692,6 +7179,13 @@
                            ;; (a pointer or array member too, `static int S::*m[] = {...};`, cpp0x/pr71248.C: no integral type)
                            (not (some :c (mapcat :ptrs chain))))
                       (soft-diag! p (long (:i lp)) (str "ISO C++ forbids in-class initialization of non-const static member '" (:s lp) "'"))
+                      ;; (cpp-sema-inst: and a const pointer or pointer to member, `static int A::* const p = P;`, no integral type
+                      ;; either ([class.static.data]/4): the same error; template/static2.C)
+                      (and (= ctx :member) (nil? fs) (= "static" (:storage ds)) (not (:constexpr ds)) (not (:inline ds))
+                           (not (:typedef ds)) (not (:friend ds)) (or (is? p "=") (is? p "{")) (>= (.-year p) 2011)
+                           (empty? (mapcat :sufs chain)) (seq (mapcat :ptrs chain))
+                           (let [o (last (mapcat :ptrs chain))] (and (map? o) (:c o) (not (#{:lr :rr} (:t o))))))
+                      (soft-diag! p (long (:i lp)) (str "'constexpr' needed for in-class initialization of static data member '" (:s lp) "' of non-integral type"))
                       ;; (cpp-rind: and a const one of an array type, no integral type: GCC's "'constexpr' needed for in-class
                       ;; initialization of static data member 't' of non-integral type"; template/static1.C)
                       (and (= ctx :member) (nil? fs) (= "static" (:storage ds)) (not (:constexpr ds)) (not (:inline ds)) (:c ds)
@@ -6756,6 +7250,10 @@
                            (let [names (set (map #(str/replace (str %) #"\.\.\.$" "") (:names tmpl)))
                                  q (first parts)
                                  q0 (lookup (scope p) (:s q))
+                                 ;; (cpp-read-tail2: the member of the explicit specialization the qualifier names when one is defined,
+                                 ;; spec-of-qualifier: `template <class U> void A<char>::g()` of A<char>'s member template g, not the
+                                 ;; primary's g; template/memfriend7.C)
+                                 q0 (if (map? q0) (spec-of-qualifier p {:parts [q lp]} q0) q0)
                                  m (when (and (map? q0) (:tmpl q0) (:scope q0)) (sc/find-in (:scope q0) (:s lp)))]
                              (and (map? m) (not (:tmpl m)) (#{:var :fn} (:k m))
                                   (not-any? (fn [a] (some (fn [i] (contains? names (ts (tok-at p i)))) (range (long (:b a)) (inc (long (:e a))))))
@@ -7051,7 +7549,7 @@
                   n (node p kind (:b ds) e
                           (cond-> {:name (fn-name p lp ctor guide) :loc (loc p ni) :type {:qualType fqt}
                                    :inner (vec (concat (:params fs) inits (when body [body]) (:attrs ds) (:attrs d) (:attrs (:m fs)) as1 virts as2))
-                                   :_qtmpl (count (filter :args (butlast (:parts qn))))}
+                                   :_qtmpl (qtmpl-count p qn)}
                             (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
                             (:inline ds) (assoc :inline true)
                             (:constexpr ds) (assoc :constexpr true)
@@ -7086,6 +7584,8 @@
                   (when (identical? pre (.get m nm)) (.remove m nm))))
               (when (and nm (nil? (:args lp)) (not (:friend ds)) (not ctor) (not guide))
                 (declare! p (cond-> {:k :fn :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ptys (:types fs) :qt fqt}
+                              ;; (cpp-read-tail5: a function template's parameters' kinds, for parse-template-args*' type/value rule)
+                              (and tmpl (pos? (long (:n tmpl))) (seq (:params tmpl))) (assoc :ftk (mapv :kind (:params tmpl)))
                               (= "C" *linkage*) (assoc :clink true)
                               (= "static" (:storage ds)) (assoc :static true)
                               nothrow (assoc :nothrow true)
@@ -7241,7 +7741,7 @@
                       (node p "VarDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
                                      :inner (vec (concat (:attrs ds) (:attrs d) as1 (when x [x])))
-                                     :_qtmpl (count (filter :args (butlast (:parts qn))))}
+                                     :_qtmpl (qtmpl-count p qn)}
                               (and (:undeclared-type ds) (= ctx :block)) (assoc :_undecltype true)
                               (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
                               (:inline ds) (assoc :inline true)
@@ -7249,6 +7749,8 @@
                               (:tls ds) (assoc :tls (:tls ds))
                               (:constinit ds) (assoc :_constinit true)
                               (and al (= "register" (:storage ds))) (assoc :_asmreg true)
+                              ;; (cpp-sema-rest (2): a register variable without an asm label, arbace.repr.cpp.diag/global-register)
+                              (and (not al) (= "register" (:storage ds)) (= ctx :top)) (assoc :_reg-noasm true)
                               init (assoc :init init)
                               (:args lp) (assoc :_args (:args lp))
                               ctad0 (assoc :_ctad ctad0)
@@ -7395,7 +7897,9 @@
                                             (when-let [^ArrayList d (stv p DIAGS)]
                                               (some (fn [i] (let [[o why] (.get d (int i))] (and (not (str/starts-with? (str why) "pedantic")) (<= (.-o (tok-at p b)) (long o) (.-o (tok-at p (ix p)))))))
                                                     (range (long nd0) (.size d))))))]
-                    (when nm (sc/declare! (scope p) (cond-> {:k :type :name nm :tmpl true :tparam true} bad (assoc :bad-ttp true))))
+                    ;; (cpp-sema-inst: its own parameters kept, :tps, so that a template-id of it is counted as a class
+                    ;; template's is, parse-template-args)
+                    (when nm (sc/declare! (scope p) (cond-> {:k :type :name nm :tmpl true :tparam true :ttp true :tps (vec tps)} bad (assoc :bad-ttp true))))
                     ;; (round 54, fourth pass: a pack's fact and the name's place kept apart, :_pack and :_loc, for the
                     ;; template-heads' comparison alone)
                     [(node p "TemplateTemplateParmDecl" b (last-ix p) (cond-> {:_tparams (vec tps)} nm (assoc :name nm :_loc (loc p ni)) pack (assoc :_pack true) treq (assoc :_treq treq)
@@ -7514,12 +8018,26 @@
                 ;; type or a literal class -- so void, an rvalue reference, a complex type, or before C++20 a floating type
                 ;; written as the parameter's own type is GCC's "'void' is not a valid type for a template non-type
                 ;; parameter")
+                ;; (cpp-sema-inst: and a typedef-name of such a fundamental type, `template<T> void foo();` of `typedef double T;`;
+                ;; template/crash106.C)
                 (when-not (skim? p)
-                  (let [w (when (= :b (:t ty)) (set (:w ty)))]
+                  (let [w (cond (= :b (:t ty)) (set (:w ty))
+                                (and (map? (:ent ty)) (not (:tparam (:ent ty))) (map? (:ty (:ent ty))) (= :b (:t (:ty (:ent ty)))))
+                                (set (:w (:ty (:ent ty))))
+                                :else nil)]
                     (when (or (= :rr (:t ty))
                               (and w (or (w "void") (w "_Complex") (w "__complex__")
                                          (and (< (.-year p) 2020) (or (w "float") (w "double"))))))
-                      (soft-diag! p (long (:b ds)) "the type is not a valid type for a template non-type parameter"))))
+                      (soft-diag! p (long (:b ds)) "the type is not a valid type for a template non-type parameter"))
+                    ;; (cpp-sema-inst (4): before C++20 a class type is none of them either ([temp.param]/4 of C++17: integral or
+                    ;; enumeration, pointer, lvalue reference, pointer to member, std::nullptr_t, a placeholder): GCC's
+                    ;; "non-type template parameters of class type only available with '-std=c++20'"; template/operator10.C's
+                    ;; `template<A, typename T>`)
+                    ;; (an elaborated-type-specifier's class too, `template<struct T>`, template/nontype16.C)
+                    (when (and (< (.-year p) 2020) (main-tok? p (long (:b ds)))
+                               (or (and (= :n (:t ty)) (map? (:ent ty)) (:class (:ent ty)) (not (:tparam (:ent ty))))
+                                   (and (= :elab (:t ty)) (#{"struct" "class" "union"} (:kw ty)))))
+                      (soft-diag! p (long (:b ds)) "non-type template parameters of class type only available with '-std=c++20'"))))
                 ;; (cpp-sema-tmpl: a non-type parameter pack marked a pack too, the init-capture rule's)
                 (when nm (sc/declare! (scope p) (cond-> {:k :var :name nm :tparam true :ty ty} pack (assoc :pack true))))
                 [(node p "NonTypeTemplateParmDecl" (:b ds) (last-ix p)
@@ -7630,6 +8148,11 @@
     (cond
       ;; CP352: an enum under a template header (ill-formed: `template <typename T> enum A<T>::E : T { e };`) has no form that keeps
       ;; the header (clang's EnumDecl does not): the converter's text form of the whole declaration, which reads again as itself
+      ;; (cpp-read-tail4: [temp.mem.enum], "An enumeration member of a class template may be defined outside the class template
+      ;; definition" -- the standard's own example `template<class T> enum A<T>::E : T { e1, e2 };` -- the definition by a
+      ;; qualifier naming the class template's specialization of the header's parameters kept, its parameters' names beside;
+      ;; template.ae attaches it to the specializations)
+      (and (= k "EnumDecl") (:_tqual n) (not explicit) (= depth 1)) (assoc n :_tnames (vec names))
       (= k "EnumDecl") (node p "NativeDecline" ob e {})
       (and explicit (= k "CXXRecordDecl"))
       (node p "ClassTemplateSpecializationDecl" ob e
@@ -7820,7 +8343,8 @@
             :else
             (do (st! p THDR {:names (vec (remove nil? names)) :n (count names) :params ps :depth depth})
                 (let [ns (try (parse-external-decl p (if (= ctx :member) :member :top)) (finally (st! p THDR nil)))
-                      ws (mapv #(cond-> (wrap-template p % hb ob ps names depth) rc (assoc :requiresClause rc)) ns)]
+                      ws (mapv #(cond-> (wrap-template p % hb ob ps names depth) rc (assoc :requiresClause rc)) ns)
+                      drop-spec (volatile! false)]
                   ;; (round 54: [temp.param]/14, a primary class, variable or alias template's parameter pack is its last parameter)
                   (when (and (some #(#{"ClassTemplateDecl" "VarTemplateDecl" "TypeAliasTemplateDecl"} (:kind %)) ws)
                              (some #(and (:isParameterPack %) (not (:_pexp %))) (butlast ps)))
@@ -7871,7 +8395,11 @@
                     (when-let [d (some #(when (and (= "CXXRecordDecl" (:kind %)) (:_args %) (:name %) (:_b %)
                                                 (or (nil? (:_qn %)) (and (= 1 (count (:parts (:_qn %)))) (not (:g (:_qn %)))))) %) ns)]
                       (when (= (:name d) (:name (class-ctx p)))
-                        (soft-diag! p (long (:_b d)) (str "specialization of '" (:name d) "' must appear at namespace scope")))))
+                        (soft-diag! p (long (:_b d)) (str "specialization of '" (:name d) "' must appear at namespace scope"))
+                        ;; (cpp-sema-inst (4): an explicit specialization so, of the enclosing class template itself, declares nothing:
+                        ;; dropped, as GCC drops it -- `S<int> s(0)` then takes the primary's constructors, "no matching function";
+                        ;; template/crash95.C)
+                        (when (empty? ps) (vreset! drop-spec true)))))
                   ;; (cpp-indep2: the same rule for a class template named by an unqualified name: one template header alone,
                   ;; `template<int> template<int> struct A;`; template/class3.C)
                   ;; (and a function's, a friend's too: template/crash65.C's `template<int> template<typename T> friend void foo(T)`)
@@ -7885,7 +8413,7 @@
                                        ns)]
                       (when-not (qualified-at? p (long (:_b d)) (long (get-in d [:loc :offset])))
                         (soft-diag! p (long (:_b d)) "too many template-parameter-lists"))))
-                  ws))))))))
+                  (if @drop-spec [] ws)))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Namespaces, linkage, using, static_assert, export
@@ -7910,7 +8438,13 @@
         _ (when (and inline (< (.-year p) 2011) (not (skim? p)) (main-tok? p b))
             (pedantic-diag! p b "inline namespaces only available with '-std=c++11'"))]
     (expect! p "namespace")
-    (let [a1 (attr-nodes p)]
+    (let [a1 (attr-nodes p)
+          ;; (cpp-read-tail3: an attribute-specifier-seq after `namespace` is C++17's ([namespace.def.general]/1, P0028) and
+          ;; appertains to the namespace, to which [dcl.align]/1 lets no alignment-specifier apply; before C++17 the grammar has
+          ;; none there, GCC's "expected identifier before 'alignas'")
+          _ (when-not (skim? p)
+              (doseq [a a1 :when (and (= "AlignedAttr" (:kind a)) (:_b a) (main-tok? p (long (:_b a))))]
+                (soft-diag! p (long (:_b a)) (if (< (.-year p) 2017) "expected identifier before 'alignas'" "'alignas' on a namespace"))))]
     (if (and (id? p) (is-at? p 1 "="))
       (let [nm (ts (cur p)) ni (ix p)]
         (adv! p) (adv! p)
@@ -8001,6 +8535,28 @@
                                                    (and tags (nil? (next ps))) (assoc :_abi-tags tags)))))]
         [(mk parts (loop [m members] (if (and (vector? m) (= 1 (count m)) (vector? (first m))) (recur (first m)) m)) false)])))))
 
+;; cpp-read-tail3: [dcl.link]/2 with [lex.string]/7 (translation phase 6): a linkage-specification's string-literal may be the
+;; concatenation of several, `extern "C" "+" "+"` naming "C++"; one with an encoding-prefix (L, u, U, u8) is no ordinary
+;; string-literal: C++26's unevaluated-string forbids it ([lex.string.uneval]/1, P2361R6), and before C++26 such a linkage is
+;; conditionally-supported, which Arbace does not support: GCC's "a wide string is invalid in this context"
+(defn- linkage-string-text
+  "The text of one string-literal piece `s` of a linkage-specification (its quotes and any encoding-prefix taken off), the
+  prefix diagnosed at the cursor."
+  [^P p ^String s]
+  (if-let [[_ pre body] (re-matches #"(?s)(u8|u|U|L)?[\"](.*)[\"]" s)]
+    (do (when (and pre (not (skim? p)) (main-tok? p (ix p)))
+          (soft-diag! p (ix p) "a wide string is invalid in this context"))
+        body)
+    (subs s 1 (dec (count s)))))
+
+(defn- linkage-string-rest!
+  "The linkage's language `lang` with the string-literals adjacent to its first concatenated to it (the cursor past them)."
+  [^P p ^String lang]
+  (loop [lang lang]
+    (if (identical? :str (tk (cur p)))
+      (let [x (linkage-string-text p (ts (cur p)))] (adv! p) (recur (str lang x)))
+      lang)))
+
 (defn- parse-linkage [^P p]
   (let [b (ix p)]
     (adv! p)
@@ -8015,9 +8571,9 @@
                      s (if-let [[_ q] (re-matches #"(.*[\"])[A-Za-z_][A-Za-z0-9_]*" s)]
                          (do (soft-diag! p (ix p) "expected unqualified-id before user-defined string literal") q)
                          s)]
-                 (subs s 1 (dec (count s))))]
+                 (linkage-string-text p s))]
       (adv! p)
-      (binding [*linkage* lang]
+      (binding [*linkage* (linkage-string-rest! p lang)]
       (if (accept! p "{")
         (let [ms (with-gt p true (decl-seq p :top))]
           (expect! p "}")
@@ -8069,6 +8625,14 @@
             (when (and (is? p "[") (is-at? p 1 "[") (not (skim? p)) (main-tok? p (ix p)))
               (soft-diag! p (ix p) "expected ';' before '[' token"))
             (attr-nodes p)
+            ;; (cpp-sema-rest (2): [namespace.udir]/1, a using-directive nominates a namespace: a name that finds none (GCC
+            ;; declares std itself) is GCC's "'X' is not a namespace-name", at its last name; spellcheck-ns.C's
+            ;; `using namespace outer::inner_ms;`, lookup/missing-std-include-5.C's std::complex_literals without <complex>)
+            (let [l (peek (:parts qn))]
+              (when (and *full-headers* (not (skim? p)) (nil? (:ent qn)) (:s l) (:i l) (not (:args l)) (main-tok? p (long (:i l)))
+                         (not (and (= 1 (count (:parts qn))) (= "std" (:s l))))
+                         (or (> (count (:parts qn)) 1) (not (declared-in-main? p (:s l)))))
+                (soft-diag! p (long (:i l)) (str "'" (:s l) "' is not a namespace-name"))))
             (expect! p ";")
             (when-let [s (ent-scope (:ent qn))] (sc/add-using! (sc/decl-scope (scope p)) s))
             [(node p "UsingDirectiveDecl" b e {})]))
@@ -8175,6 +8739,25 @@
                     ;; declares: a complete class without bases, no template's, that declares no member of the name (an
                     ;; operator-function-id's too) is GCC's "'operator()' has not been declared in 'struct A'", at the name;
                     ;; template/using12.C)
+                    ;; (cpp-sema-inst (4): [temp.dep.type]/1 and /6 (C++20's numbering), a using-declarator whose nested-name-specifier
+                    ;; names the current instantiation -- an enclosing class template's injected-class-name, or its name with its own
+                    ;; parameters as the arguments, `A<T>` -- names a member of it: one that declares no such member and has no base,
+                    ;; so no dependent one, makes the template ill-formed though it is never instantiated, which GCC diagnoses at
+                    ;; definition ("'A<T>::nonexist' has not been declared"); template/using22.C's members of A<T> defined outside it)
+                    (let [ps (:parts qn) q (:q qn) f (first ps) qs (when (map? q) (:scope q)) nm (:s lp)]
+                      (when (and (= 2 (count ps)) (not (:g qn)) nm (not (skim? p)) (main-tok? p (long (:b qn))) (type-ent? q) qs
+                                 (not (:tparam q)) (not (:conv lp)) (not= nm (:s f)) (= :class (sc/kind-of (sc/decl-scope (scope p)))))
+                        (let [inj-in (fn [^Scope s] (when s (let [e (get (sc/names-of s) (:s f))] (when (and (map? e) (vector? (:inj e)) (identical? (:scope e) qs)) e))))
+                              ce (loop [s (scope p)]
+                                   (when s
+                                     (or (inj-in s) (some-> (sc/ent-of s) :scope inj-in) (recur (sc/parent-of s)))))]
+                          (when (and ce (not (:incomplete ce)) (some? (:bases-order ce)) (zero? (.size ^ArrayList (:bases-order ce)))
+                                     (if (:args f)
+                                       (= (mapv #(arg-str p %) (:args f)) (:inj ce))
+                                       (or (identical? q ce) (vector? (:inj q))
+                                           (= (:inj-full q) (str (:s f) "<" (str/join ", " (:inj ce)) ">"))))
+                                     (nil? (sc/find-in qs nm false)) (nil? (sc/find-in qs nm true)))
+                            (soft-diag! p (long (or (:i lp) (:b qn))) (str "'" (name-str p qn) "' has not been declared"))))))
                     (let [ps (:parts qn) np (count ps) q (:q qn)]
                       (when (and (= 2 np) (not (:g qn)) (nil? (:args (first ps))) (not (skim? p)) (main-tok? p (long (:b qn)))
                                  (type-ent? q) (:class q) (:scope q) (not (:tparam q)) (not (:dep q)) (not (:tmpl q)) (not (:incomplete q))
@@ -8232,6 +8815,15 @@
                                 (when (and t old (= :class (sc/kind-of ds)) (:udecl old)
                                            (#{:var :type} (:k t)) (#{:var :type} (:k old)) (not (:tparam old)))
                                   (soft-diag! p (long (:i lp)) (str "redeclaration of 'using " (name-str p qn) "'")))
+                                ;; (cpp-sema-inst (4): [basic.scope.scope]/4 and /6 with [namespace.udecl]/1, a namespace's class
+                                ;; template and a using-declarator naming another namespace's class template of its name, two
+                                ;; templates of one name in one scope: GCC's "'template<class T> struct bar::A' conflicts with a
+                                ;; previous declaration"; template/using6.C)
+                                (when (and t old (= :ns (sc/kind-of ds)) (not (identical? (:scope t) (:scope old)))
+                                           (= :type (:k t)) (= :type (:k old)) (:tmpl t) (:tmpl old) (:class t) (:class old)
+                                           (:scope t) (:scope old) (not (:udecl old)) (not (:using old)) (not (:tparam old))
+                                           (main-tok? p (long (:i lp))))
+                                  (soft-diag! p (long (:i lp)) (str "'using " (name-str p qn) "' conflicts with a previous declaration")))
                                 (when (and t old (not (identical? t old)) (or (not= (dissoc t :udecl) (dissoc old :udecl)) (= :class (sc/kind-of ds))) (not (:using old)) (not (:udecl old))
                                            (or (and (= :var (:k t)) (= :var (:k old)) (not (:tparam old)) (not (:anon old)))
                                                (and (= :class (sc/kind-of ds)) (= :type (:k t)) (= :type (:k old)) (not (:tparam old))
@@ -8389,7 +8981,8 @@
       (do (attr-nodes p) (parse-using p))
       ;; (cpp-read, 2026-11-22: an attribute-specifier-seq alone before ; in a class, no member-declaration ([class.mem.general]/1
       ;; derives no attribute-declaration): GCC's "declaration does not declare anything", at the ;)
-      (and (= ctx :member) (t= t "[") (is-at? p 1 "[") (not (skim? p))
+      ;; (cpp-read-tail3: an alignment-specifier alone likewise, cpp0x/alignas21.C)
+      (and (= ctx :member) (or (and (t= t "[") (is-at? p 1 "[")) (and (t= t "alignas") (is-at? p 1 "("))) (not (skim? p))
            (let [save (ix p)] (attr-nodes p) (let [r (is? p ";")] (seek! p save) r)))
       (do (attr-nodes p) (soft-diag! p (ix p) "declaration does not declare anything") (adv! p) [])
       (or (t= t "template") (and (t= t "extern") (is-at? p 1 "template"))) (parse-template-decl p ctx b 1)
@@ -8529,6 +9122,14 @@
         base (or (ds-type ds) (perr p "a handler's type"))
         d (parse-declarator p :either)
         _ (op-param! p d)
+        ;; (cpp-read-tail3: [dcl.align]/1, no alignment-specifier on an exception-declaration: one before its decl-specifier-seq
+        ;; or after its declarator-id appertains to it, GCC's "'alignas' on exception declaration"; one after the decl-specifiers
+        ;; to their type, GCC's warning "attribute ignored")
+        _ (when (and (not (skim? p)) (main-tok? p (long (:b ds))))
+            (doseq [a (concat (filter #(= (:_b %) (:b ds)) (:attrs ds))
+                              (filter #(and (:ni d) (= (long (:_b %)) (inc (long (:ni d))))) (:attrs d)))
+                    :when (= "AlignedAttr" (:kind a))]
+              (soft-diag! p (long (:_b a)) "'alignas' on exception declaration")))
         qn (:name (last (name-chain d)))
         nm (name-plain qn)
         ty (build-type base d)
@@ -8621,7 +9222,22 @@
   the code generator's mode, G4)."
   [^P p b]
   (with-scope p :block nil
-    (let [pl (when (is? p "(") (adv! p) (binding [*param-depth* 0 *auto-params* nil] (parse-param-list p)))
+    (let [pl (when (is? p "(")
+               (let [open (ix p)]
+                 (adv! p)
+                 (try (binding [*param-depth* 0 *auto-params* nil *req-params* true] (parse-param-list p))
+                      (catch arbace.lang.ExceptionInfo x
+                        ;; (cpp-read-tail3: a main-file parameter whose declaration the grammar does not derive -- `C1 auto x`
+                        ;; with C1 not declared ([basic.scope.pdecl]/14 with its note 3: a concept-definition's own
+                        ;; constraint-expression cannot use its concept-name) -- reported, the parameter-declaration-clause
+                        ;; skipped and no parameter declared, the requirements parsed on, as GCC recovers: their uses of the
+                        ;; parameters then name nothing; cpp2a/concepts-pr67178.C's `x;`)
+                        (let [at (:at (ex-data x))]
+                          (if (and (:cpp/parse (ex-data x)) at (main-tok? p (long at)) (main-tok? p (long open)) (not (skim? p)))
+                            (do (soft-diag! p (long at) (str (:why (ex-data x))))
+                                (seek! p open) (skip-balanced! p)
+                                nil)
+                            (throw x)))))))
           _ (when pl (declare-params! p (:names pl) (:types pl)))
           _ (expect! p "{")
           reqs (loop [out []]
@@ -8804,6 +9420,15 @@
                           (let [a0 (ix p)] (attr-nodes p) (some #(contains? #{"unavailable" "__unavailable__"} (ts (tok-at p %))) (range a0 (ix p)))))
             pi0 (ix p)
             pl (when (is? p "(") (adv! p) (binding [*param-depth* 0 *auto-params* nil *lambda-params* true] (parse-param-list p)))
+            ;; (cpp-read-tail3: [expr.prim.lambda.closure]/5, a lambda with a lambda-capture whose explicit object parameter's type
+            ;; is neither the closure type, a class derived from it, nor a reference to such: one written with no placeholder and
+            ;; outside a template (so no name of the closure type, which its own declaration cannot write) is ill-formed, GCC's
+            ;; "a lambda with captures may not have an explicit object parameter of an unrelated type"; cpp23/explicit-obj-lambda11.C;
+            ;; a placeholder's, deduced or substituted, the checker's, sema's cx-xobj-lambda-check!)
+            _ (when (and pl (not (t= (tok-at p (inc b)) "]")) (not (skim? p)) (main-tok? p b) (not (in-template? p)))
+                (when-let [xp (first (filter :isExplicitObjectParameter (:params pl)))]
+                  (when-not (re-find #"\bauto\b|\bdecltype\b" (str (get-in xp [:type :qualType])))
+                    (soft-diag! p b "a lambda with captures may not have an explicit object parameter of an unrelated type"))))
             ;; (cpp-indep2: [dcl.fct]/2 for a lambda's parameters too: a parameter of type cv void other than a lone unnamed
             ;; `(void)`, GCC's "invalid use of type 'void' in parameter declaration" (cv-qualified: "invalid use of cv-qualified type
             ;; 'const void' in parameter declaration"), at it; cpp0x/lambda/lambda-ice5.C, lambda-ice21.C)
@@ -8886,8 +9511,11 @@
             generic (or tmpl (some (fn [t] (some #(= :auto (:t %)) (tree-seq map? (comp vector :of) t))) (:types pl)))
             ;; (cpp-tpl2: [dcl.decl.general]/4, a lambda's trailing requires-clause on a call operator that is no template,
             ;; outside any template: GCC's "constraints on a non-templated function", as a function declarator's below)
-            _ (when (and trq-at (not generic) (not (skim? p)) (main-tok? p trq-at) (not (in-template? p)) (not (dep-this? p)))
-                (soft-diag! p trq-at "constraints on a non-templated function"))
+            ;; (cpp-read-tail3: the clause then dropped from the closure's call operator, :_trc, as GCC goes on without it: the
+            ;; lambda's calls viable, cpp2a/concepts-lambda2.C's g3(0), g6(0), g7(0))
+            trc-bad (when (and trq-at (not generic) (not (skim? p)) (main-tok? p trq-at) (not (in-template? p)) (not (dep-this? p)))
+                      (soft-diag! p trq-at "constraints on a non-templated function")
+                      true)
             body (let [old (stv p RET)]
                    (st! p RET nil)
                    ;; (cpp-indep2: a lambda outside every function and class, a namespace-scope variable's initializer's, has no
@@ -8909,7 +9537,7 @@
                                            ;; (cpp-tpl2: a non-generic lambda's trailing requires-clause, its place)
                                            (and trq-at (not generic)) (assoc :_trq (loc p trq-at))
                                            ;; (cpp-sema-misc: and the clause itself, the checker's constraint in an instance)
-                                           (and trc (not generic)) (assoc :_trc trc)))))))
+                                           (and trc (not generic) (not trc-bad)) (assoc :_trc trc)))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Declaration sequences, recovery, skim mode, the unit
@@ -9099,13 +9727,18 @@
   a surrogate, a control or basic character (below U+00A0; $ GCC's extension before C++26, where it is basic), or a
   bidirectional control (not XID_Continue), in cpplib's words; or nil."
   [^String s ^long year]
-  (some (fn [[u h4 h8]]
-          (let [v (Long/parseLong (or h4 h8) 16)]
-            (cond (<= 0xD800 v 0xDFFF) (str u " is not a valid universal character")
+  (some (fn [[u h4 h8 nm]]
+          ;; (cpp-read-tail5: C++23's named-universal-character, [lex.universal.char]/3: an n-char-sequence that is no character's
+          ;; name nor one of its aliases of type control, correction or alternate makes the program ill-formed, GCC's
+          ;; "\\N{NON-EXISTENT CHAR} is not a valid universal character", cpp23/named-universal-char-escape1.C; one that names a
+          ;; character is judged as that character's \\U is)
+          (let [v (if nm (uname/lookup nm) (Long/parseLong (or h4 h8) 16))]
+            (cond (nil? v) (str u " is not a valid universal character")
+                  (<= 0xD800 (long v) 0xDFFF) (str u " is not a valid universal character")
                   (or (and (< v 0xA0) (not (and (= v 0x24) (< year 2026))))
                       (<= 0x202A v 0x202E) (<= 0x2066 v 0x2069) (= v 0x200E) (= v 0x200F))
                   (str "universal character " u " is not valid in an identifier"))))
-        (re-seq #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})" s)))
+        (re-seq #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})|\\N\{([A-Z0-9 -]+)\}" s)))
 
 (defn- char-literal-error
   "Round 54, fifth pass: what is wrong with a character literal token `s` (or a string literal's, `str?`) at the standard's
@@ -9175,6 +9808,16 @@
                   (recur (+ j 3) "pedantic: delimited escape sequences are only valid in C++23" hex)
                   (and (= c \o) (not (and (< (+ j 2) n) (= \{ (.charAt body (int (+ j 2)))))))
                   (recur (+ j 2) "pedantic: unknown escape sequence" hex)
+                  ;; (cpp-read-tail5: [lex.universal.char]/3, an n-char-sequence that names no character nor an alias of type control,
+                  ;; correction or alternate, ill-formed: GCC's error "\\N{...} is not a valid universal character", before C++23
+                  ;; too, where GCC takes the escape with its pedwarn; an unterminated one GCC's "'\\N{' not terminated with '}'
+                  ;; after \\N{...}")
+                  (and (= c \N) (< (+ j 2) n) (= \{ (.charAt body (int (+ j 2))))
+                       (let [e (.indexOf body "}" (int (+ j 3)))] (or (neg? e) (nil? (uname/lookup (subs body (+ j 3) e))))))
+                  (let [e (.indexOf body "}" (int (+ j 3)))]
+                    (if (neg? e)
+                      (str "'\\N{' not terminated with '}' after " (subs body j))
+                      (str (subs body j (inc e)) " is not a valid universal character")))
                   (and (= c \N) (< year 2023) (< (+ j 2) n) (= \{ (.charAt body (int (+ j 2))))) (recur (+ j 3) (or named true) hex)
                   (and (= c \x) bits (< (+ j 2) n) (not= \{ (.charAt body (int (+ j 2)))))
                   (let [k (loop [k (+ j 2)] (if (and (< k n) (>= (Character/digit (.charAt body (int k)) 16) 0)) (recur (inc k)) k))
@@ -9231,9 +9874,9 @@
   ([toks main src year gnu] (parse-unit toks main src year gnu nil))
   ([^objects toks ^String main ^String src ^long year gnu cache-parts]
   (let [root (sc/new-scope :ns nil {:k :ns :name ""})
-        p (P. toks (alength toks) (long-array 1) (object-array 17) main src year gnu)]
+        p (P. toks (alength toks) (long-array 1) (object-array 18) main src year gnu)]
     (st! p SCOPE root) (st! p ROOT root) (st! p SKIM false) (st! p MTMPL (HashSet.)) (st! p DECLINES 0) (st! p GTOP true)
-    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.))
+    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))
     (doseq [nm builtin-types] (sc/declare! root {:k :type :name nm}))
     (lexical-diags! p)
     ;; clang's builtin templates (BuiltinTemplateDecl: __type_pack_element<N, T...>, __make_integer_seq<Seq, T, N>), names in
