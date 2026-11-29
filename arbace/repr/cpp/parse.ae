@@ -586,25 +586,30 @@
   "The index of the > that closes the < at token `i` (the ones in parentheses, brackets and braces not counted), or nil
   when the list does not close before a ; or an unbalanced closer: whether `<` can open a template argument list."
   [^P p ^long i]
-  (loop [j (inc i) d 1 pd 0]
+  ;; (cpp-last-d: `bd` the braces open among them: a ; inside braces ends a statement of a lambda's body, [expr.prim.lambda.general]/1's
+  ;; compound-statement, not the list -- cpp0x/lambda/lambda-sfinae1.C's `BoolSink<false && [] { extern void tref(T&&); }>`)
+  (loop [j (inc i) d 1 pd 0 bd 0]
     (let [^T t (tok-at p j)]
       (cond
         (identical? :eof (.-k t)) nil
-        (pos? pd) (cond (or (t= t "(") (t= t "[") (t= t "{")) (recur (inc j) d (inc pd))
-                        (or (t= t ")") (t= t "]") (t= t "}")) (recur (inc j) d (dec pd))
-                        (t= t ";") nil
-                        :else (recur (inc j) d pd))
-        (or (t= t "(") (t= t "[") (t= t "{")) (recur (inc j) d 1)
+        (pos? pd) (cond (or (t= t "(") (t= t "[")) (recur (inc j) d (inc pd) bd)
+                        (t= t "{") (recur (inc j) d (inc pd) (inc bd))
+                        (or (t= t ")") (t= t "]")) (recur (inc j) d (dec pd) bd)
+                        (t= t "}") (recur (inc j) d (dec pd) (max 0 (dec bd)))
+                        (t= t ";") (when (pos? bd) (recur (inc j) d pd bd))
+                        :else (recur (inc j) d pd bd))
+        (or (t= t "(") (t= t "[")) (recur (inc j) d 1 0)
+        (t= t "{") (recur (inc j) d 1 1)
         (or (t= t ")") (t= t "]") (t= t "}") (t= t ";")) nil
         ;; (cpp-s5: a < after a ) not of `operator()` or after a number opens no template argument list, [temp.names]/3
         ;; (only a name does): <type_traits>' `__bool_constant<_Tp(-1) < _Tp(0)>`, whose class was declined)
         (t= t "<") (let [^T pv (tok-at p (dec j))]
                      (if (or (identical? :num (.-k pv))
                              (and (t= pv ")") (not (and (t= (tok-at p (- j 2)) "(") (t= (tok-at p (- j 3)) "operator")))))
-                       (recur (inc j) d pd)
-                       (recur (inc j) (inc d) pd)))
-        (t= t ">") (if (= d 1) j (recur (inc j) (dec d) pd))
-        :else (recur (inc j) d pd)))))
+                       (recur (inc j) d pd bd)
+                       (recur (inc j) (inc d) pd bd)))
+        (t= t ">") (if (= d 1) j (recur (inc j) (dec d) pd bd))
+        :else (recur (inc j) d pd bd)))))
 
 (defn- assumed-template?
   "[temp.names]/3 (C++20, P0846): an unqualified name followed by < for which lookup finds nothing or only functions."
@@ -1042,6 +1047,18 @@
                                                   (some walk (:inner m)))))
                             (:x a)))
                   (soft-diag! p b "a comma operator cannot appear in a constant-expression"))
+              ;; (cpp-last-d: before C++20 a lambda-expression appears in no template-argument, [expr.prim.lambda]/2 of C++11-C++17
+              ;; (P0315R4 lifted it): GCC's "lambda-expression in template-argument only available with '-std=c++20'", at each
+              ;; lambda of the argument (one inside another's body or in an unevaluated operand not: the outer's, decltype's own
+              ;; rule); cpp0x/lambda/lambda-sfinae1.C's `BoolSink<false && [] { ... }>`)
+              _ (when (and (= :expr (:k a)) (< (.-year p) 2020) (not (skim? p)) (main-tok? p b))
+                  (doseq [l ((fn walk [m] (cond (not (map? m)) nil
+                                                (= "LambdaExpr" (:kind m)) [m]
+                                                (#{"UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "CXXTypeidExpr"} (:kind m)) nil
+                                                :else (mapcat walk (:inner m))))
+                             (:x a))
+                          :when (:_b l)]
+                    (soft-diag! p (long (:_b l)) "lambda-expression in template-argument only available with '-std=c++20'")))
               _ (when (and tmpl (= :expr (:k a)) (seq (:tps tmpl)) (not-any? :_pexp (:tps tmpl)) (not (skim? p)) (main-tok? p b))
                   (nttp-arg-check! p a (get (vec (:tps tmpl)) (count out))))
               ;; (queue 601: [temp.arg.template]/3, a template template parameter whose own template-parameter-list is erroneous
