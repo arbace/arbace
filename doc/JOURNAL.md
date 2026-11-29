@@ -25733,3 +25733,27 @@ own-std over q596's 74 cases: abort.rs went from 4,132 to 3,448 rustc's of 8,935
 9,651. `inline-keys --record` was run for std, core, alloc and addr2line (std +9, core +25, alloc +40 keys). The survey has a
 new section, "Slice 11". Still to do in drop glue: Box<[T]>'s interior drop through a raw pointer, a closure whose upvars the
 run lacks, and arrays. Still owed: one rust-front regression run at 600's end.
+
+## 2026-11-29 — Rust C6: L2 over the closure, slice 11c, core's and alloc's own units (queue 600c, VM)
+
+A second agent beside 600's main line (the coordinator), worktree q600c on 0bfcc5445, its lib-unit caches a copy of q572's
+(317 files' paths rewritten to q600c by sed, core/lib's stdarch and portable-simd links re-pointed, rust-src copied into
+.tmp/repr-rust), one core export probe under strace reading no file of q572. Scope: core's and alloc's defines in abort.rs's
+closure (174 and 86 rustc's on the own tree of slice 11, measured by a closure script over own/own.tsv). Core's absent ones sat
+behind refused exports; probes at their keys (/root/arbace-mac/.tmp/q600c/scripts/probe-core.sh: export --add's run at a key file)
+found: core's index.edn cache stale (no module core::io::error::repr, Repr unresolved; deleted, rebuilt; the main line rebuilt
+q572's too); a type parameter's overloaded deref (Pin::as_ref; typeck 1f21d28e2); `Self::EXPONENT_MASK =>` (typeck 740d83391,
+type-relative-value at the pattern, its constant's value); `[u8; 0x051C]` (collect 73c9b25ef); a library export's evaluated static
+named by rustc's short name, so lib-unit's statics lacked it (build, build-run 100976b7d: by def path within an export, and
+build-run takes the evaluated ones; considered: deferring every static, which needs CTFE of each initializer); crate-private
+functions of module files outside an --add run, {no sig ..} (lib-unit-iface-extra.txt b5924681f, fa858e728, 35ca3a6fc, a8cabab48;
+ipnsort's open drop of :err was this, reported to the main line); `as_chunks::<UNROLL_INNER>` (typeck 29ad2f7d5); NullOp::UbChecks
+decided by the codegen crate's session, off for std's units (codegen, lib-unit 52dd0288f: +1 equal); fmt::num's MAX_DIG_N
+through ilog and a byte string's len, `Self::MAX_DIGITS` (collect 6ced2de14: the run's one inherent impl constant of that name;
+considered: typeck's resolution, which a struct field's array length does not reach). The refused entries the fixes reach were
+dropped from native-core-items.edn and exported again (--add). Rounds: core converged in 2 (527 built), alloc in 1 (216).
+Checks once: both compares' crossed controls differ (logs /root/arbace-mac/.tmp/q600c/logs/{core,alloc}-compare.log), `lib-unit
+own` 5,685 own defines read back equal with both controls differing (logs/own.log), own-std over q596's 74 cases (the six samples
+pointed at q600c's copies: /root/arbace-mac/.tmp/q600c/own-std.tsv): abort.rs 3,448 -> 3,381 rustc's of 8,935 (core 121, alloc 72),
+no case all own; `inline-keys core|alloc --record` (core +14). No std rounds (the main line's); no rust-front regression run
+(owed at 600's end, covering these shared commits).

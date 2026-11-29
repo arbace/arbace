@@ -6375,3 +6375,25 @@ rustc's, std 3,626 -> 3,356 in abort.rs's closure; no case all own. Left in giml
 elaborated drop shim; std has 294: one later change for both), 36 differences (the blocks-or-locals class, ub_checks'
 precondition calls, ptr::metadata), `Wrapping<u64>`'s AddAssign named upstream where rustc instantiates it locally (core's
 wrapping.rs is not among core-attrs' files: its `#[inline]` unknown; 6 defines in the closure).
+
+### Slice 11c: core's and alloc's own units in abort.rs's closure (queue 600c, beside 600's main line)
+
+A second agent on core's and alloc's units (worktree q600c on 0bfcc5445, its caches a copy of q572's, their paths rewritten,
+one core export under strace reading no file of q572). Core's refusals, one fix each: core's cached index.edn was stale (no
+module `core::io::error::repr`: `use self::repr::Repr` resolved to nothing; rebuilt, a cache, nothing committed); typeck: a type
+parameter's overloaded deref through its Deref bound (Pin::as_ref), a type-relative path pattern to an inherent impl's integer
+constant (f32/f64 classify's `Self::EXPONENT_MASK =>`), a method turbofish's type path naming a constant (`as_chunks::<UNROLL_INNER>`);
+collect: a hexadecimal const argument its value (`[u8; 0x051C]`), constant lengths through ilog, a byte string's len and a
+primitive's or Self's inherent constant (fmt::num's `MAX_DIG_N`, decimal_seq's `Self::MAX_DIGITS`); build and build-run: a library
+export's evaluated static by its def path (`OFFSETS`, `POW10` were "no static in the record"); codegen and lib-unit: the session's
+ub checks off in lib-unit's compare (std's units are built without debug assertions: check_language_ub stores 0); and
+lib-unit-iface-extra.txt gains the module files whose crate-private functions core's bodies name (io::error's repr and
+os_functions, ptr/mod.rs, slice::sort's shared and quicksort: ipnsort's find_existing_run, about 600 of std's sort instances
+behind it; dec2flt's common.rs and parse.rs). Core's unit: L2 418 of 477 -> **468 of 529** callees equal, items 223 -> **236 of 275**
+equal (17 differ, 22 refused); alloc's: L2 192 of 206 -> **206 of 218**, items 21 of 25; both crossed controls differ. The own tree
+5,685 own defines (read back equal, both controls differ). **abort.rs 3,448 -> 3,381 rustc's of 8,935**: core 174 -> 121, alloc
+86 -> 72 (eval/std.rs 4,057 -> 3,981). Left: escape's `[x; N]` repeat whose const parameter the passes' rebuilt forms lose (its
+:count metadata), unevaluated constants in codegen (`Self::MAX_DIGITS` operands, UTF8_CHAR_WIDTH, SKIP_BYTES), alloca alignments
+of small arrays passed as integers (from_le_bytes, repeat_u8), ptr::metadata's call order in get_unchecked, slice_get_unchecked,
+io_slice's cfg_select!-chosen module (no module file in core's list), run_utf8_validation's macro-hygiene `index += 1`, alloc's
+CString spec_new_impl (v0 of [:err ""]).
