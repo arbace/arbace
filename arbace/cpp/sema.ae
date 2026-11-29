@@ -2075,6 +2075,11 @@
 (declare declare-node! special-members! finish-class!)
 (declare ^:dynamic *nsdmi-active*)
 
+(def ^:dynamic *cx-member-node*
+  "cpp-read-tail2 (the checker): the member node a class template's specialization is declaring (cx-member-recover!), for an
+  error the text evaluator reports at it (template.ae's cx-ptr-const)."
+  nil)
+
 (defn- cx-member-recover!
   "Queue 526 (the checker): runs `f`, the declaration of the member node `k` of the class `id` (its scope `cs`); a recoverable
   refusal (cx-recoverable?) of a main-file member of a class that is no template's specialization nor a local class drops
@@ -2092,7 +2097,7 @@
     ;; (the specialization's use its "required from here" note, no error): the refusal's node the member's, the class failing as
     ;; before; template/defarg13.C, cpp0x/alias-decl-4.C)
     (if (and (checking?) (not (header-node? k)) (get-in k [:range :begin :offset]) (:targs (abi/cls id)) (not (:lambda (abi/cls id))))
-      (try (f)
+      (try (binding [*cx-member-node* k] (f))
            (catch arbace.lang.ExceptionInfo e
              (let [d (ex-data e)]
                ;; (cpp-sema-tmpl: the member's name recorded, cx-no-type-named!'s cascade)
@@ -5768,7 +5773,7 @@
   ;; (cpp-sweep, the checker: [expr.const]/5.9 with /4, a read of a namespace-scope or static member variable not usable in
   ;; constant expressions, or of its subobject -- not constexpr, not a const integral one -- sure: GCC's "the value of 'b' is not
   ;; usable in a constant expression", cpp0x/constexpr-ex3.C's b.t)
-  (when (and (= ::unknown @(::cell l)) (checking?) (::uvar l))
+  (when (and (= ::unknown @(::cell l)) (checking?) (::uvar l) (or (not (::ulocal l)) (seq (::path l))))
     (let [v (var* (::uvar l))]
       (when (and (:name v) (not (:constexpr v)) (not (:cx-constexpr v)) (not (and (:c (:ty v)) (abi/integral? (:ty v)))))
         (ce-sure! "the value of '" (:name v) "' is not usable in a constant expression"))))
@@ -6094,7 +6099,7 @@
                                                                     (let [r (bigint (.toBigInteger (java.math.BigDecimal. d)))] (or (< r lo) (> r hi))))
                                                             (ub! e "overflow in constant expression"))))
                                                       (ce-wrap t (if (and (= :fp->int (:ck e))) (fp->long v) (from-src (:ty (:e e)) t v)))))
-                 :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v)) 1 (if (zero? (double v)) 0 1))
+                 :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v) (and (map? v) (contains? v ::fnp))) 1 (if (zero? (double v)) 0 1))
                  ;; (cpp-rt-own2: a derived class's address of static storage duration to its non-virtual base's, offset by its place)
                  ;; (cpp-ce2, the checker: a pointer to an object, its base subobject's location, [conv.ptr]/3; a null pointer null)
                  :base (cond
@@ -7179,12 +7184,16 @@
                ;; (h-cpp-consteval, the checker: a constexpr class object of namespace or class scope, its initializer's value in
                ;; a cell of its own, const, [expr.const]/4)
                ;; (cpp-ce2: a constexpr static local's too, its :sinit)
-               (and (checking?) (or (:constexpr v) (:cx-constexpr v)) (map? (or (:ginit v) (:sinit v))) (not= :none (:i (or (:ginit v) (:sinit v))))
+               ;; (cpp-read-tail2: and a constexpr automatic variable's of class type named outside its function's evaluation, its
+               ;; initializer kept as :cx-linit -- a static_assert-declaration's `one()` of `constexpr auto one = monoid(1);`,
+               ;; cpp1z/constexpr-lambda6.C)
+               (and (checking?) (or (:constexpr v) (:cx-constexpr v)) (map? (or (:ginit v) (:sinit v) (:cx-linit v)))
+                    (not= :none (:i (or (:ginit v) (:sinit v) (:cx-linit v))))
                     (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))
                ;; (cpp-ce2: one cell a variable in an evaluation, so that two of its lvalues are one location: `&g == &g`)
                (if-let [c (some-> *ce-unknown* deref (get [:global (:id e)]))]
                  {::cell c ::path []}
-                 (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v)) {})))]
+                 (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v) (:cx-linit v)) {})))]
                    (ce-adopt! c [] @c)
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
@@ -7220,6 +7229,13 @@
                ;; alone, *ce-unknown*'s: its address formed, compared, deleted -- a read or a write of it no constant)
                (and (checking?) (not (abi/ref? (:ty v))) (#{:global :member-static} (:storage v)))
                (assoc (ce-unknown-loc [:var (:id e)]) ::uvar (:id e))
+               ;; (cpp-read-tail2, the checker: an automatic variable outside its function's evaluation, not usable in constant
+               ;; expressions -- a static_assert-declaration naming a local closure, `two()` of `auto two = monoid(2);` -- its
+               ;; lvalue alone, a read of a scalar subobject of it sure, [expr.const]/5.9 with /4 (ce-get's ::ulocal): GCC's "the
+               ;; value of 'two' is not usable in a constant expression", cpp1z/constexpr-lambda6.C)
+               (and (checking?) (not (abi/ref? (:ty v))) (= :local (:storage v)) (:fn v) (string? (:name v)) (seq (:name v))
+                    (abi/class? (abi/unq (:ty v))))
+               (assoc (ce-unknown-loc [:var (:id e)]) ::uvar (:id e) ::ulocal true)
 
                ;; (cpp-rt-own3: an object of a variable outside the evaluation, its lvalue alone, *ce-unknown*'s)
                (and (not (checking?)) (not (abi/ref? (:ty v))) (#{:local :param :global :static-local :member-static} (:storage v)))
@@ -8162,6 +8178,14 @@
                     (and (or (not= fc tc) (not= fv tv)) (pos? j) (not all-const)) :cv-bad
                     :else (recur (inc j) (and all-const tc))))))))))
 
+(defn- cx-defining-cls?
+  "cpp-read-tail2 (the checker): whether the class `id` is being defined and so incomplete here, [class.mem.general]/8: its
+  member-specification outside a complete-class context, as a class template's instance it declares as a member, whose
+  static data member's initializer is analyzed there (a member function's body, a default argument and a default member
+  initializer are analyzed once the class is complete). Not a template's own pattern nor a header's."
+  [id]
+  (let [c (abi/cls id)] (and c (:defining c) (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)))))
+
 (defn- cx-bad-ptr-conv?
   "Whether the prvalue of pointer type `from` surely does not convert implicitly to the pointer type `to` ([conv.ptr]/2-3:
   to cv void* and to a base class's pointer; [conv.qual]: the cv-qualifiers added only, judged at the first level, the
@@ -8173,7 +8197,8 @@
         (abi/void? t) (not (cx-cv-ok? f t))
         (abi/void? f) true
         (= (abi/unq f) (abi/unq t)) (not (cx-cv-ok? f t))
-        (and (class-id f) (class-id t)) (or (not (abi/derived-from? (class-id f) (class-id t))) (not (cx-cv-ok? f t)))
+        (and (class-id f) (class-id t)) (or (not (abi/derived-from? (class-id f) (class-id t))) (not (cx-cv-ok? f t))
+                                            (cx-defining-cls? (class-id f)))
         :else true))))
 
 (defn- cx-tyname ^String [t] (pr-str (select-keys (abi/unq t) [:k :n :id :to :cls])))
@@ -12986,6 +13011,10 @@
         tspecs (when-let [h (:call-candidates @hooks)]
                  (try (h ctx {:op :fnset :fns [] :name nm :tmpls (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) found))} args)
                       (catch arbace.lang.ExceptionInfo _ nil)))
+        ;; (cpp-read-tail2: [over.match.oper]/3.2, the non-member candidates' unqualified lookup ignores all member functions, a
+        ;; member function template's specializations too: in a generic lambda's body, whose scope is inside its closure's, `m1()`
+        ;; of another closure had found the lambda's own call operator template, cpp1z/constexpr-lambda6.C)
+        tspecs (if (checking?) (remove #(:cls (fnd %)) tspecs) tspecs)
         frees (concat (filter #(not (:cls (fnd %))) (map :id (filter #(= :fn (:e %)) found))) (adl-fns args nm) tspecs)
         ;; (cpp-sema-ovl, the checker: [over.match.oper]/3.2, no operand of class type: a non-member function is a candidate only
         ;; when an operand of enumeration type T has a parameter of type T or reference to cv T at its position, so that no
@@ -16519,6 +16548,8 @@
                                       (if-let [c (ce-try (:e init) true)] (assoc init :e c) init)
                                       init)]
                            (enter! (:scope ctx) (or (:name d) "") {:e :var :id id})
+                           (when (and (checking?) (:constexpr d) (map? init) (abi/class? (abi/unq t)))
+                             (upd-var! id assoc :cx-linit init))
                            (cond-> {:s :decl :var id :init init} (and (checking?) (:range d)) (assoc :cx-at (:range d))))))
            "CXXRecordDecl" (do (declare-class! (:scope ctx) d) {:s :null})
            ;; a block-scope function declaration (queue 445: the code generator's at its enclosing namespace, *block-fn*)
@@ -18427,7 +18458,16 @@
               e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *cx-constraint-explain* ex] (rv (analyze ctx c)))
               sure (atom nil)
               v (when-not (sassert-unsure-node? c)
-                  (try (binding [*constraint-doubt* d *ce-manifest* true *ce-point* (:range n) *cx-constraint-explain* ex] (ce-eval (convert-scalar e abi/bool* false)))
+                  ;; (cpp-read-tail2: a function's address and a call through it evaluated, *ce-fnptr*: a judgment of the
+                  ;; checker's alone, its value no constant the code generator keeps; a closure's conversion to a pointer to
+                  ;; function called, cpp1z/constexpr-lambda8.C's `Fwd(NC, 3)`)
+                  (try (let [ev (fn [fp] (binding [*constraint-doubt* d *ce-manifest* true *ce-point* (:range n) *cx-constraint-explain* ex *ce-fnptr* fp]
+                                           (ce-eval (convert-scalar e abi/bool* false))))]
+                         ;; (an operation the evaluator does not know on a function's address, not one of its refusals: the
+                         ;; evaluation again without them, as before)
+                         (try (ev true)
+                              (catch arbace.lang.ExceptionInfo x (throw x))
+                              (catch RuntimeException _ (ev false))))
                        (catch arbace.lang.ExceptionInfo x
                          (when (:cx/sure (ex-data x)) (reset! sure x)) nil)))]
           ;; (h-cpp-consteval: a condition [expr.const]/5 makes surely not constant, GCC's "non-constant condition for static

@@ -812,6 +812,28 @@
             (when (:complete c)
               (some #(when (= m (:name %)) (:ty %)) (:fields c)))))))))
 
+(defn- cx-ptr-const
+  "cpp-read-tail2 (the checker): a constexpr variable of pointer type named alone in a constant's text, whose value the text
+  evaluator does not hold: its in-class initializer analyzed now when not yet (sema's cx-static-ice-use!, its errors reported
+  there), then a marker {::ptrvar id} for eval-text's P - P ([expr.add]/5), or, the initializer ill-formed, a refusal: no
+  constant expression (CWG 2310's `int ar[p-p+1];`, cpp0x/constexpr-base6b.C's GCC \"size of array is not an integral
+  constant-expression\"). Nil for another name."
+  [scope parts]
+  (when (and (sema/checking?) (= 1 (count parts)))
+    (when-let [e (first (filter #(= :var (:e %)) (sema/lookup scope (first parts))))]
+      (let [v (sema/var* (:id e))]
+        (when (and (or (:constexpr v) (:cx-constexpr v)) (map? (:ty v)) (abi/ptr? (abi/unq (:ty v))) (or (:init v) (:ginit v)))
+          (when (and (:cx-static-use v) (not (:cx-sinit v)) sema/*on-refusal*)
+            (sema/cx-static-ice-use! (:id e)))
+          (if (:cx-bad (sema/var* (:id e)))
+            (let [x (ex-info "codegen: size of array is not an integral constant-expression" {:codegen/refused :array-bound :cx/sure-drop true})]
+              ;; (GCC's error at a member's bound, as its pedwarn for GNU's variable length arrays: under -pedantic-errors alone,
+              ;; cpp0x/constexpr-base6b.C; none in constexpr-base6.C's GNU dialect)
+              (when (and sema/*pedantic-errors* sema/*on-refusal* (map? sema/*cx-member-node*))
+                (sema/*on-refusal* x sema/*cx-member-node*))
+              (throw x))
+            {::ptrvar (:id e)}))))))
+
 (defn eval-text
   "The value of a constant expression's text in `scope` (integers, the operators, parentheses, the conditional
   operator, names of constants and of non-type parameters, members of classes (X<T>::value), sizeof(type), true and
@@ -1039,7 +1061,8 @@
                             e (first (filter #(= :type (:e %)) es))]
                         (if (and e (dependent? (:ty e)))
                           (member-constant (sema/resolve-type scope (str/join "::" (butlast parts))) (last parts))
-                          (const-entity scope parts)))))
+                          (try (const-entity scope parts)
+                               (catch arbace.lang.ExceptionInfo x (or (cx-ptr-const scope parts) (throw x))))))))
                   :else (fail :template "constant expression " s))))
             (expr [^long minp]
               (loop [l (primary)]
@@ -1057,7 +1080,16 @@
                                                  (if (and (number? v) et (abi/enum? (abi/unq et)) (= v ev)) {:k :elit :v v :ty (abi/unq et)} v)))))
                               a (typed) _ (next!) b (typed)]
                           (fold "?" [l a b])))
-                    (and p (> (long p) minp)) (do (next!) (recur (fold o [l (expr p)])))
+                    (and p (> (long p) minp)) (do (next!)
+                                                  (let [r (expr p)]
+                                                    ;; (cpp-read-tail2: a constexpr pointer variable's value, cx-ptr-const's marker:
+                                                    ;; P - P of one pointer is 0, [expr.add]/5; any other operation on it not a
+                                                    ;; constant the text evaluates)
+                                                    (if (or (::ptrvar l) (::ptrvar r))
+                                                      (if (and (= o "-") (::ptrvar l) (= (::ptrvar l) (::ptrvar r)))
+                                                        (recur 0)
+                                                        (fail :template "constant expression (a pointer's value) " s))
+                                                      (recur (fold o [l r])))))
                     :else l))))]
       (let [v (expr 0)]
         (when (< (long @pos) (count ts)) (fail :template "constant expression " s))
@@ -3056,7 +3088,7 @@
             (abi/update-cls! cid assoc :from-partial [ptid pps pb])
             (when-let [pt (some #(when (= ptid (:id %)) %) (:partials t))]
               (doseq [o (:ool pt)] (attach-one! (:id t) cid o [pps pb]))
-              (doseq [o (:ool-tmpls pt)] (attach-member-template! cid o pps)))))
+              (doseq [o (:ool-tmpls pt)] (attach-member-template! cid o pps pb)))))
         (swap! abi/*classes* (fn [m] (reduce-kv (fn [m k v] (if (:layout v) (assoc m k (dissoc v :layout)) m)) m m)))))))
 
 (declare type-constraints-satisfied?)
@@ -3584,7 +3616,7 @@
                              (abi/update-cls! (:id c) assoc :from-partial [(:id pt) (:params pt) b])
                              (doseq [o (:ool pt)] (attach-one! (:id t) (:id c) o [(:params pt) b]))
                              ;; (cpp-read-tail2: and its member templates defined outside it, ool-member-template!)
-                             (doseq [o (:ool-tmpls pt)] (attach-member-template! (:id c) o (:params pt)))
+                             (doseq [o (:ool-tmpls pt)] (attach-member-template! (:id c) o (:params pt) b))
                              c)
         :else (fail :template "ambiguous partial specializations of " (:name t)
                     (when (System/getenv "CPP_TMPL_TRACE") (str " " (pr-str (map (fn [[p b]] [(:args p) b]) ms)) " for " (pr-str args))))))))
@@ -5264,7 +5296,7 @@
 (defn- attach-member-template!
   "A member template defined outside its class (o: {:node FunctionTemplateDecl :pnames outer names}) given to the
   class `cid`'s member template of its name: its pattern, parameters and a scope binding the outer names."
-  [cid o outer-params]
+  [cid o outer-params & [bargs]]
   (let [n (:node o)
         c (abi/cls cid)
         params (tparams n)
@@ -5301,7 +5333,11 @@
                          (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds params i) p)) params)))
                :sig nil
                :scope (if (seq (:pnames o))
-                        (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil)
+                        ;; (cpp-read-tail2: a partial specialization's member template bound to the partial's deduced
+                        ;; arguments `bargs`, not the instance's own, ool-member-template!)
+                        (if bargs
+                          (bind-scope (:scope c) (mapv (fn [nm p] (cond-> {:name nm :kind (:kind p)} (:pack p) (assoc :pack true))) (:pnames o) outer-params) bargs nil)
+                          (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil))
                         (:scope c))))))
 
 (defn- ool-member-template!
@@ -5342,7 +5378,7 @@
           (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-tmpls (fnil conj []) o) %) ps)))
               (doseq [[_ cid] (:insts (tmpl tid))]
                 (when-let [pb (:from-partial (abi/cls cid))]
-                  (when (= (:id pt) (first pb)) (attach-member-template! cid o (:params pt))))))
+                  (when (= (:id pt) (first pb)) (attach-member-template! cid o (:params pt) (nth pb 2))))))
           (do (upd-tmpl! tid update :ool-tmpls (fnil conj []) o)
               (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-member-template! cid o (:params (tmpl tid)))))))))
     :template))
