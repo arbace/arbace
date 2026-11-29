@@ -2040,6 +2040,13 @@
                          (and (seq es) (every? #(and (= :tmpl (:e %)) (#{:class :alias} (:tk %))) es))))
               (throw (ex-info (str "codegen: a type as the non-type template argument of " (:name p) " (a class template's specialization)")
                               {:codegen/refused :template :cx/sure-drop true})))
+          ;; (cpp-sema-inst (5), the checker: [basic.lookup.unqual], a non-type argument written as an identifier no declaration
+          ;; visible from here declares -- a member of another class named unqualified -- is undeclared: GCC's "'SpecMbrFnPtr' was not
+          ;; declared in this scope", cpp1y/pr72759.C's `Spec::SpecMbrFnPtr<SpecMbrFnPtr>`)
+          _ (when (and (sema/checking?) (symbol? f) (nil? (namespace f)) (re-matches #"[A-Za-z_]\w*" (name f))
+                       (not (#{"true" "false" "nullptr" "this"} (name f)))
+                       (#'sema/cx-undeclared? scope (name f)))
+              (throw (ex-info (str "codegen: use of undeclared identifier '" (name f) "'") {:codegen/refused :undecl :cx/sure-drop true})))
           pt (param-type (or pscope scope) p)
           ;; (cpp-sema-const, the checker: before C++20 a non-type template parameter has no floating-point type, [temp.param]/4
           ;; of C++17: a placeholder parameter deduced from a floating literal is none, GCC's "'double' is not a valid type for a
@@ -7881,6 +7888,10 @@
   (cond
     (map? x) (when-not (:kind x)
                (when (integer? (:fn x)) (swap! acc update :fns conj (:fn x)))
+               ;; (cpp-sema-inst (5), the checker: [basic.def.odr]/5, a function named by a potentially-evaluated expression is
+               ;; odr-used though not called -- `A<0>::InnerMemberFn;` -- its definition instantiated ([temp.inst]/5))
+               (when (and (sema/checking?) (= :fnset (:op x)) (empty? (:tmpls x)) (= 1 (count (distinct (:fns x)))) (integer? (first (:fns x))))
+                 (swap! acc update :fns conj (first (:fns x))))
                (when (and (= :var (:op x)) (integer? (:id x))) (swap! acc update :vars conj (:id x)))
                (when (and (= :class (:k x)) (integer? (:id x))) (swap! acc update :classes conj (:id x)))
                (when (integer? (:var x)) (swap! acc update :vars conj (:var x)))
