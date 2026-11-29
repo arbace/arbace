@@ -300,6 +300,8 @@
 ;; template, never in a local class): the depth of the parameter-declaration-clauses being read (a function type's own parameter
 ;; of a parameter is depth 2) and the declaration's depth-1 `auto` tokens, judged once its declarator is read
 (def ^:dynamic *param-depth* 0)
+;; cpp-sema-inst (6): the token index where a named cast's type-id starts, its type-only context's name ([temp.res.general]/4.1.3)
+(def ^:dynamic *cast-type-at* -1)
 ;; (cpp-sema-tmpl: a type-id's or a non-type template parameter's declarator, whose function types' parameters take no placeholder)
 (def ^:dynamic *no-auto-params* false)
 (def ^:dynamic *auto-params* nil)
@@ -2455,7 +2457,7 @@
       (t= t "{") (parse-braced-init p)
       (and (identical? k :kw) (contains? named-casts s))
       (do (adv! p) (expect! p "<")
-          (let [ty (binding [*tdef-ctx* "in casts"] (with-gt p false (parse-type-id p :targ)))]
+          (let [ty (binding [*tdef-ctx* "in casts" *cast-type-at* (ix p)] (with-gt p false (parse-type-id p :targ)))]
             (expect! p ">")
             (expect! p "(")
             (let [x (with-gt p true (parse-expr p))]
@@ -4359,8 +4361,14 @@
                                      (str "expected 'auto' or 'decltype(auto)' after '" cn "'")))
                 (recur (assoc ds :type {:t :auto :cn cn} :bare-concept true) words))
               ;; a dependent name where only a type can stand (P0634: a parameter's, an alias's, a return type's)
-              (and (nil? e) (or (:q qn) (> (count (:parts qn)) 1)) (or decl-ctx (= ctx :alias))
+              (and (nil? e) (or (:q qn) (> (count (:parts qn)) 1))
+                   (or decl-ctx (= ctx :alias)
+                       ;; (cpp-sema-inst (6): C++20's [temp.res.general]/4.1.3, the type-id of a static_cast, const_cast,
+                       ;; reinterpret_cast or dynamic_cast, its type-specifier-seq's name (not a template argument's inside it):
+                       ;; cpp2a/typename1.C's `static_cast<T::R>(p)`)
+                       (and (= ctx :type-id) (>= (.-year p) 2020) (= save *cast-type-at*)))
                    (or (= ctx :alias) (id? p) (is? p "*") (is? p "&") (is? p "&&")
+                       (and (= ctx :type-id) (= save *cast-type-at*) (or (is? p ">") (is? p "(")))
                        ;; an abstract parameter declarator: B(T::type); (clang's implicit typename, an extension before C++20)
                        (and (= ctx :param) (or (is? p ")") (is? p ",") (is? p "=") (is? p "...")))
                        ;; a friend-type-specifier (friend Ts::Y..., Us...;)
@@ -6541,6 +6549,14 @@
                        ;; declaration of 'x2' with no type", an error, the function then taken as returning int, as for main, its
                        ;; body analyzed: parse/crash67.C's `template <x1> x2() { x0 x3 = x3.`, x3 of incomplete type)
                        (when (and (= ctx :top) qn (= 1 (count chain)) (= 1 (count (:parts qn))) (:s lp) (not (:args lp)) fs (is? p "{")
+                                  (not (skim? p)) (main-tok? p (long (:i lp))) (empty? (:ptrs (first chain))))
+                         (soft-diag! p (long (:i lp)) (str "ISO C++ forbids declaration of '" (:s lp) "' with no type"))
+                         {:t :b :w ["int"]})
+                       ;; (cpp-sema-inst (6): and a qualified one's, a member's definition outside its class, `B<T>::foo<int>(int) {`
+                       ;; ([dcl.type.general]/2 asks a type-specifier of every declaration but a constructor's, destructor's or
+                       ;; conversion function's, [dcl.spec.auto]): the same permerror at the name; cpp2a/typename14.C's line 22)
+                       (when (and (= ctx :top) qn (= 1 (count chain)) (> (count (:parts qn)) 1) (:s lp) fs (is? p "{")
+                                  (not (:conv lp)) (not (:dtor lp)) (not ctor) (not guide)
                                   (not (skim? p)) (main-tok? p (long (:i lp))) (empty? (:ptrs (first chain))))
                          (soft-diag! p (long (:i lp)) (str "ISO C++ forbids declaration of '" (:s lp) "' with no type"))
                          {:t :b :w ["int"]})
