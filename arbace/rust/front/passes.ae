@@ -1871,3 +1871,41 @@
                :term (list 'call callee (vec (for [[i t] (map-indexed vector ins)] (list 'move (mk-place 2 [(list 'field i (build/ty-form t))]))))
                            (mk-place 0 []) 1 '(continue))}
               {:cleanup false :stmts [] :after-dbg [] :term '(return)}]}))
+
+(defn closure-call-shim
+  "queue 600 (C6 L2): a closure's call shims (compiler/rustc_mir_transform/src/shim.rs' build_call_shim, then make_shim's passes),
+  C the closure's type, ARGS-TUPLE the trait's argument tuple, OUTPUT its output. KIND :vtable, the VTableShim of FnOnce::call_once
+  (a Box<dyn FnOnce> vtable's entry; Adjustment::Deref of a `*mut C` receiver): `_0 = <C as FnOnce<A>>::call_once(move (*_1),
+  move _2)`; KIND :once, the ClosureOnceShim of a Fn or FnMut closure called as FnOnce (Adjustment::RefMut): `_3 = &mut _1; _0 =
+  <C as FnMut<A>>::call_mut(move _3, move _2)`, then the drop of `_1` (on unwind too, the drop a landing pad of its own when C
+  needs drop: RemoveNoopLandingPads with the instance's facts makes a glue-less drop's pad a nop). The callee operands are the
+  trait methods' constants at [C A], which the build resolves"
+  [kind c args-tuple output needs-drop?]
+  (let [unit (fn [d] (let [f [:fndef d [c args-tuple]]] (list 'const (build/fn-const-text f) (build/ty-form f) '(zst))))
+        ty build/ty-form]
+    (case kind
+      :vtable
+      (let [rt [:ptr true c]]
+        (-> {:name (str "closure_shim vtable " (pr-str c)) :args 2 :ret (ty output)
+             :locals [{:mut true :scope 0 :ty (ty output)} {:mut false :scope 0 :ty (ty rt)} {:mut false :scope 0 :ty (ty args-tuple)}]
+             :local-tys [output rt args-tuple] :scopes [[nil nil nil nil false]] :debug []
+             :blocks [{:cleanup false :stmts [] :after-dbg []
+                       :term (list 'call (unit "core::ops::function::FnOnce::call_once")
+                                   [(list 'move (mk-place 1 [(list 'deref)])) (list 'move (mk-place 2 []))] (mk-place 0 []) 1 '(continue))}
+                      {:cleanup false :stmts [] :after-dbg [] :term '(return)}]}
+            abort-unwinding-calls add-call-guards))
+      :once
+      (let [mr [:ref [:re-erased] true c]]
+        (-> {:name (str "closure_shim once " (pr-str c)) :args 2 :ret (ty output)
+             :locals [{:mut true :scope 0 :ty (ty output)} {:mut false :scope 0 :ty (ty c)} {:mut false :scope 0 :ty (ty args-tuple)}
+                      {:mut false :scope 0 :ty (ty mr)}]
+             :local-tys [output c args-tuple mr] :scopes [[nil nil nil nil false]] :debug []
+             :blocks (cond-> [{:cleanup false :stmts [(list 'assign (mk-place 3 []) (list 'ref :mut (mk-place 1 [])))] :after-dbg []
+                               :term (list 'call (unit "core::ops::function::FnMut::call_mut")
+                                           [(list 'move (mk-place 3 [])) (list 'move (mk-place 2 []))] (mk-place 0 []) 1
+                                           (if needs-drop? '(cleanup 3) '(continue)))}
+                              {:cleanup false :stmts [] :after-dbg [] :term (list 'drop (mk-place 1 []) 2 '(continue) false nil)}
+                              {:cleanup false :stmts [] :after-dbg [] :term '(return)}]
+                       needs-drop? (into [{:cleanup true :stmts [] :after-dbg [] :term (list 'drop (mk-place 1 []) 4 '(terminate "cleanup") false nil)}
+                                          {:cleanup true :stmts [] :after-dbg [] :term '(resume)}]))}
+            simplify-cfg abort-unwinding-calls add-call-guards)))))

@@ -2837,7 +2837,12 @@
                           x)
                         (for [b bodies [_ _ c tr targs] (try (dyn-casts b) (catch Throwable _ nil))
                               [k m] (try (vtable-entries tr) (catch Throwable _ nil)) :when (= :method k)
-                              :let [i (try (vtable-instance c tr targs m) (catch Throwable _ nil)) x (when i (inst i))]
+                              :let [i (try (vtable-instance c tr targs m) (catch Throwable _ nil))
+                                    ;; (queue 600: a closure's call_once VTableShim, built by closure-shim-instance)
+                                    x (if (and i (= :vtable (:shim i)) (= "core::ops::function::FnOnce::call_once" (:def i)))
+                                        (when-let [sym (try (vtable-shim-mangle (:def i) (:args i)) (catch Throwable _ nil))]
+                                          [(:def i) (erase-regions (:args i)) sym "vtable-shim"])
+                                        (when i (inst i)))]
                               :when x]
                           x)))))))))
 
@@ -3243,11 +3248,13 @@
                   :when r
                   :let [[d args shim] r]
                   ;; (queue 600: and a function item's FnPtrShim, `<fn item as FnOnce<A>>::call_once`, built by fnptr-shim-instance)
-                  :let [fnptr? (and (= shim "fnptr-shim") (let [s (first (filter type-arg? args))] (and (vector? s) (= :fndef (first s)))))]
-                  :when (or fnptr? (and (nil? shim) (not (intrinsic? d)) (not ((:names (attrs-of d)) "inline(always)"))))
+                  :let [fnptr? (and (= shim "fnptr-shim") (let [s (first (filter type-arg? args))] (and (vector? s) (= :fndef (first s)))))
+                        ;; (queue 600: and a Fn or FnMut closure's ClosureOnceShim, built by closure-shim-instance)
+                        once? (= shim "closure-once-shim")]
+                  :when (or fnptr? once? (and (nil? shim) (not (intrinsic? d)) (not ((:names (attrs-of d)) "inline(always)"))))
                   :let [sym (try (instance-symbol (cond-> {:def d :args (erase-regions args)} fnptr? (assoc :shim shim))) (catch Throwable _ nil))]
                   :when sym]
-              (cond-> [d (erase-regions args) sym] fnptr? (conj "fnptr-shim")))))))))
+              (cond-> [d (erase-regions args) sym] fnptr? (conj "fnptr-shim") once? (conj "closure-once-shim")))))))))
 
 (defn fnptr-shim-instance
   "queue 600 (C6): within build-program's bindings, the FnPtrShim of a function item called through the Fn trait method D at
@@ -3263,6 +3270,21 @@
           (when-not (and kind (= :fndef (first f)) (= :tuple (first tup)) (not= :err (first out)))
             (throw (ex-info "mono: a FnPtrShim's types" {:what (str "fnptr shim of " (pr-str f))})))
           {:body (passes/fnptr-shim kind f tup out)})))))
+
+(defn closure-shim-instance
+  "queue 600 (C6 L2): within build-program's bindings, a closure's call shim at FnOnce::call_once's ARGS ([C ARGS-TUPLE], C a
+  closure's type): KIND \"vtable-shim\" its VTableShim (a Box<dyn FnOnce> vtable's entry), \"closure-once-shim\" the ClosureOnceShim
+  of a Fn or FnMut closure (passes/closure-call-shim), as core-instance gives an instance: {:body BODY}"
+  [n kind args]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def)
+      (fn []
+        (let [[c tup] (map erase-regions (filter type-arg? args))
+              sig (when (and (vector? c) (= :closure (first c))) (nth c 2 nil))
+              out (when (and (vector? sig) (= :fnsig (first sig))) (nth sig 2 nil))]
+          (when-not (and out (= :tuple (first tup)))
+            (throw (ex-info "mono: a closure shim's types" {:what (str kind " of " (pr-str c))})))
+          {:body (passes/closure-call-shim (if (= kind "vtable-shim") :vtable :once) c tup out (boolean (build/needs-drop? c)))})))))
 
 (defn- drop-place-ty
   "queue 600 (C6): a drop terminator's place's type in body B: its local's, through its projections (a field's or a downcast
