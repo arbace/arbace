@@ -1,0 +1,576 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/Connection.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(java.io BufferedInputStream
+                  BufferedOutputStream
+                  IOException
+                  InputStream
+                  InterruptedIOException
+                  OutputStream)
+        '(java.lang.reflect InvocationTargetException)
+        '(java.net InetSocketAddress Socket)
+        '(java.security.cert Certificate X509Certificate)
+        '(java.util Arrays)
+        '(java.util.concurrent CompletableFuture ExecutionException)
+        '(java.util.concurrent.locks Condition ReentrantLock)
+        '(javax.naming CommunicationException InterruptedNamingException NamingException)
+        '(javax.naming.ldap Control)
+        '(javax.net SocketFactory)
+        '(javax.net.ssl HandshakeCompletedEvent
+                        HandshakeCompletedListener
+                        SSLPeerUnverifiedException
+                        SSLSocket)
+        '(javax.security.sasl SaslException))
+
+(defclass ^:public ^:final Connection
+  :implements [Runnable]
+
+  (field ^:private ^:static ^:final ^boolean debug false)
+
+  (field ^:private ^:final ^Thread worker)
+
+  (field ^:private ^boolean v3 true)
+
+  (field ^:public ^:final ^String host)
+
+  (field ^:public ^:final ^int port)
+
+  (field ^:private ^boolean bound false)
+
+  (field ^:private ^OutputStream traceFile nil)
+
+  (field ^:private ^String traceTagIn nil)
+
+  (field ^:private ^String traceTagOut nil)
+
+  (field ^:public ^InputStream inStream)
+
+  (field ^:public ^OutputStream outStream)
+
+  (field ^:public ^Socket sock)
+
+  (field ^:private ^:final ^LdapClient parent)
+
+  (field ^:private ^int outMsgId 0)
+
+  (field ^:private ^LdapRequest pendingRequests nil)
+
+  (field ^:volatile ^IOException closureReason nil)
+
+  (field ^:volatile ^boolean useable true)
+
+  (field ^int readTimeout)
+
+  (field ^int connectTimeout)
+
+  (field ^:private ^:volatile ^boolean isUpgradedToStartTls)
+
+  (field ^:final ^ReentrantLock startTlsLock (ReentrantLock.))
+
+  (field ^:private ^:final ^ReentrantLock lock (ReentrantLock.))
+
+  (field ^:private ^:static ^:final ^boolean IS_HOSTNAME_VERIFICATION_DISABLED
+    (Connection/hostnameVerificationDisabledValue))
+
+  (method ^:private ^:static hostnameVerificationDisabledValue ^boolean []
+    (let [prop (System/getProperty "com.sun.jndi.ldap.object.disableEndpointIdentification")]
+      (cond (nil? prop) false (.isEmpty prop) true :else (Boolean/parseBoolean prop))))
+
+  (method setV3 ^void [this ^boolean v] (set! v3 v))
+
+  (method setBound ^void [this] (set! bound true))
+
+  (constructor :throws [NamingException] [this ^LdapClient parent ^String host ^int port
+                                          ^String socketFactory ^int connectTimeout ^int readTimeout
+                                          ^OutputStream trace]
+    (set! (.-host this) host)
+    (set! (.-port this) port)
+    (set! (.-parent this) parent)
+    (set! (.-readTimeout this) readTimeout)
+    (set! (.-connectTimeout this) connectTimeout)
+    (when (some? trace)
+      (set! traceFile trace)
+      (set! traceTagIn (java-str "<- " host ":" port "\n\n"))
+      (set! traceTagOut (java-str "-> " host ":" port "\n\n")))
+    (try
+      (set! sock (.createSocket this host port socketFactory connectTimeout))
+      (when debug (.println System/err (java-str "Connection: opening socket: " host "," port)))
+      (set! inStream (BufferedInputStream. (.getInputStream sock)))
+      (set! outStream (BufferedOutputStream. (.getOutputStream sock)))
+      (catch InvocationTargetException e
+        (let [realException (.getCause e)
+              ce (CommunicationException. (java-str host ":" port))]
+          (.setRootCause ce realException)
+          (throw ce)))
+      (catch Exception e
+        (let [ce (CommunicationException. (java-str host ":" port))]
+          (.setRootCause ce e)
+          (throw ce))))
+    (set! worker (Thread. this))
+    (.setDaemon worker true)
+    (.start worker))
+
+  (method ^:private createInetSocketAddress ^InetSocketAddress [this ^String host ^int port]
+    (InetSocketAddress. host port))
+
+  (method ^:private createSocket :throws [Exception] ^Socket [this ^String host ^int port
+                                                              ^String socketFactory
+                                                              ^int connectTimeout]
+    (let [factory (.getSocketFactory this socketFactory)]
+      (java-assert (some? factory))
+      (let [socket (.createConnectionSocket this host port factory connectTimeout)]
+        (when-instance [^SSLSocket sslSocket socket]
+          (try
+            (.initialSSLHandshake this sslSocket connectTimeout)
+            (catch Exception e (.closeOpenedSocket this socket) (throw e))))
+        socket)))
+
+  (method ^:private getSocketFactory :throws [Exception] ^SocketFactory [this
+                                                                         ^String socketFactoryName]
+    (if (nil? socketFactoryName)
+        (do
+          (when debug (.println System/err "Connection: using default SocketFactory"))
+          (SocketFactory/getDefault))
+        (do
+          (when debug
+            (.println System/err
+                      (java-str "Connection: loading supplied SocketFactory: " socketFactoryName)))
+          (let [^{:tag (Class (? extends SocketFactory))} socketFactoryClass (Class/forName
+                                                                               socketFactoryName
+                                                                               true
+                                                                               (.getContextClassLoader
+                                                                                 (Thread/currentThread)))
+                getDefault (.getMethod socketFactoryClass "getDefault")
+                factory (cast SocketFactory (.invoke getDefault nil (new Object/1 [])))]
+            factory))))
+
+  (method ^:private createConnectionSocket :throws [IOException] ^Socket [this ^String host
+                                                                          ^int port
+                                                                          ^SocketFactory factory
+                                                                          ^int connectTimeout]
+    (let [^:mutable ^Socket socket nil]
+      (when (> connectTimeout 0)
+        (when debug (.println System/err "Connection: creating socket with a connect timeout"))
+        (try
+          (set! socket (.createSocket factory))
+          (catch IOException e
+            (when debug
+              (.println System/err "Connection: unconnected socket not supported by SocketFactory"))))
+        (when (some? socket)
+          (let [endpoint (.createInetSocketAddress this host port)]
+            (.connect socket endpoint connectTimeout))))
+      (when (nil? socket)
+        (when debug
+          (.println System/err "Connection: creating connected socket with no connect timeout"))
+        (set! socket (.createSocket factory host port)))
+      socket))
+
+  (method ^:private initialSSLHandshake :throws [Exception] ^void [this ^SSLSocket sslSocket
+                                                                   ^int connectTimeout]
+    (when-not IS_HOSTNAME_VERIFICATION_DISABLED
+      (let [param (.getSSLParameters sslSocket)]
+        (.setEndpointIdentificationAlgorithm param "LDAPS")
+        (.setSSLParameters sslSocket param)))
+    (.setHandshakeCompletedListener this sslSocket)
+    (when (> connectTimeout 0)
+      (let [socketTimeout (.getSoTimeout sslSocket)]
+        (.setSoTimeout sslSocket connectTimeout)
+        (.startHandshake sslSocket)
+        (.setSoTimeout sslSocket socketTimeout))))
+
+  (method getMsgId ^int [this]
+    (.lock lock)
+    (try (set! outMsgId (unchecked-inc-int outMsgId)) (finally (.unlock lock))))
+
+  (method writeRequest :throws [IOException] ^LdapRequest [this ^BerEncoder ber ^int msgId]
+    (.writeRequest this ber msgId false -1))
+
+  (method writeRequest :throws [IOException] ^LdapRequest [this ^BerEncoder ber ^int msgId
+                                                           ^boolean pauseAfterReceipt]
+    (.writeRequest this ber msgId pauseAfterReceipt -1))
+
+  (method writeRequest :throws [IOException] ^LdapRequest [this ^BerEncoder ber ^int msgId
+                                                           ^boolean pauseAfterReceipt
+                                                           ^int replyQueueCapacity]
+    (let [req (LdapRequest. msgId pauseAfterReceipt replyQueueCapacity)]
+      (.addRequest this req)
+      (when (some? traceFile) (Ber/dumpBER traceFile traceTagOut (.getBuf ber) 0 (.getDataLen ber)))
+      (.unpauseReader this)
+      (when debug (.println System/err (java-str "Writing request to: " outStream)))
+      (try
+        (.lock lock)
+        (try
+          (.write outStream (.getBuf ber) 0 (.getDataLen ber))
+          (.flush outStream)
+          (finally (.unlock lock)))
+        (catch IOException e (.cleanup this nil true) (throw (set! closureReason e))))
+      req))
+
+  (method readReply :throws [NamingException] ^BerDecoder [this ^LdapRequest ldr]
+    (try
+      (.getReplyBer ldr readTimeout)
+      (catch InterruptedException ex
+        (throw (InterruptedNamingException. "Interrupted during LDAP operation")))
+      (catch IOException ioe
+        (.abandonRequest this ldr nil)
+        (let [ce (CommunicationException. (.getMessage ioe))] (.initCause ce ioe) (throw ce)))))
+
+  (method ^:private addRequest ^void [this ^LdapRequest ldapRequest]
+    (.lock lock)
+    (try
+      (let [ldr pendingRequests]
+        (if (nil? ldr)
+            (do (set! pendingRequests ldapRequest) (set! (.-next ldapRequest) nil))
+            (do (set! (.-next ldapRequest) pendingRequests) (set! pendingRequests ldapRequest))))
+      (finally (.unlock lock))))
+
+  (method findRequest ^LdapRequest [this ^int msgId]
+    (.lock lock)
+    (try
+      (let [^:mutable ldr pendingRequests]
+        (while (some? ldr) (when (== (.-msgId ldr) msgId) (return ldr)) (set! ldr (.-next ldr)))
+        nil)
+      (finally (.unlock lock))))
+
+  (method removeRequest ^void [this ^LdapRequest req]
+    (.lock lock)
+    (try
+      (let [^:mutable ldr pendingRequests
+            ^:mutable ^LdapRequest ldrprev nil]
+        (while (some? ldr)
+          (when (identical? ldr req)
+            (.cancel ldr)
+            (if (some? ldrprev)
+                (set! (.-next ldrprev) (.-next ldr))
+                (set! pendingRequests (.-next ldr)))
+            (set! (.-next ldr) nil))
+          (set! ldrprev ldr)
+          (set! ldr (.-next ldr))))
+      (finally (.unlock lock))))
+
+  (method abandonRequest ^void [this ^LdapRequest ldr ^Control/1 reqCtls]
+    (.removeRequest this ldr)
+    (let [ber (BerEncoder. 256)
+          abandonMsgId (.getMsgId this)]
+      (try
+        (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+        (.encodeInt ber abandonMsgId)
+        (.encodeInt ber (.-msgId ldr) LdapClient/LDAP_REQ_ABANDON)
+        (when v3 (LdapClient/encodeControls ber reqCtls))
+        (.endSeq ber)
+        (when (some? traceFile)
+          (Ber/dumpBER traceFile traceTagOut (.getBuf ber) 0 (.getDataLen ber)))
+        (.lock lock)
+        (try
+          (.write outStream (.getBuf ber) 0 (.getDataLen ber))
+          (.flush outStream)
+          (finally (.unlock lock)))
+        (catch IOException ex))))
+
+  (method abandonOutstandingReqs ^void [this ^Control/1 reqCtls]
+    (.lock lock)
+    (try
+      (let [^:mutable ldr pendingRequests]
+        (while (some? ldr)
+          (.abandonRequest this ldr reqCtls)
+          (set! pendingRequests (set! ldr (.-next ldr)))))
+      (finally (.unlock lock))))
+
+  (method ^:private ldapUnbind ^void [this ^Control/1 reqCtls]
+    (let [ber (BerEncoder. 256)
+          unbindMsgId (.getMsgId this)]
+      (try
+        (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+        (.encodeInt ber unbindMsgId)
+        (.encodeByte ber LdapClient/LDAP_REQ_UNBIND)
+        (.encodeByte ber 0)
+        (when v3 (LdapClient/encodeControls ber reqCtls))
+        (.endSeq ber)
+        (when (some? traceFile)
+          (Ber/dumpBER traceFile traceTagOut (.getBuf ber) 0 (.getDataLen ber)))
+        (.lock lock)
+        (try
+          (.write outStream (.getBuf ber) 0 (.getDataLen ber))
+          (.flush outStream)
+          (finally (.unlock lock)))
+        (catch IOException ex))))
+
+  (method cleanup ^void [this ^Control/1 reqCtls ^boolean notifyParent]
+    (let [^:mutable nparent false]
+      (.lock lock)
+      (try
+        (set! useable false)
+        (when (some? sock)
+          (when debug (.println System/err (java-str "Connection: closing socket: " host "," port)))
+          (try
+            (when-not notifyParent (.abandonOutstandingReqs this reqCtls))
+            (when bound (.ldapUnbind this reqCtls))
+            (finally
+              (.flushAndCloseOutputStream this)
+              (.closeOpenedSocket this sock)
+              (.tryUnpauseReader this)
+              (when-not notifyParent
+                (let [^:mutable ldr pendingRequests]
+                  (while (some? ldr) (.cancel ldr) (set! ldr (.-next ldr)))))
+              (when (and (.isTlsConnection this) (some? tlsHandshakeListener))
+                (if (some? closureReason)
+                    (let [ce (CommunicationException.)]
+                      (.setRootCause ce closureReason)
+                      (.completeExceptionally (.-tlsHandshakeCompleted tlsHandshakeListener) ce))
+                    (.cancel (.-tlsHandshakeCompleted tlsHandshakeListener) false)))
+              (set! sock nil)))
+          (set! nparent notifyParent))
+        (when nparent
+          (let [^:mutable ldr pendingRequests]
+            (while (some? ldr) (.close ldr) (set! ldr (.-next ldr)))))
+        (finally (.unlock lock)))
+      (when nparent (.processConnectionClosure parent))))
+
+  (method ^:private flushAndCloseOutputStream ^void [this]
+    (try
+      (.flush outStream)
+      (catch IOException ioEx
+        (when debug
+          (.println System/err
+                    (java-str "Connection.flushOutputStream: OutputStream flush problem " ioEx)))))
+    (try
+      (.close outStream)
+      (catch IOException ioEx
+        (when debug
+          (.println System/err
+                    (java-str "Connection.closeOutputStream: OutputStream close problem " ioEx))))))
+
+  (method ^:private closeOpenedSocket ^void [this ^Socket socket]
+    (try
+      (when (and (some? socket) (not (.isClosed socket))) (.close socket))
+      (catch IOException ioEx
+        (when debug
+          (.println System/err
+                    (java-str "Connection.closeConnectionSocket: Socket close problem: " ioEx))
+          (.println System/err (java-str "Socket isClosed: " (.isClosed sock)))))))
+
+  (method ^:private tryUnpauseReader ^void [this]
+    (try
+      (.unpauseReader this)
+      (catch IOException ioEx
+        (when debug
+          (.println System/err
+                    (java-str "Connection.tryUnpauseReader: unpauseReader problem " ioEx))))))
+
+  (method ^:public replaceStreams ^void [this ^InputStream newIn ^OutputStream newOut]
+    (.lock lock)
+    (try
+      (when debug
+        (.println System/err (java-str "Replacing " inStream " with: " newIn))
+        (.println System/err (java-str "Replacing " outStream " with: " newOut)))
+      (set! inStream newIn)
+      (try
+        (.flush outStream)
+        (catch IOException ie
+          (when debug (.println System/err (java-str "Connection: cannot flush outstream: " ie)))))
+      (set! outStream newOut)
+      (finally (.unlock lock))))
+
+  (method ^:public replaceStreams ^void [this ^InputStream newIn ^OutputStream newOut
+                                         ^boolean isStartTls]
+    (.lock lock)
+    (try
+      (.lock startTlsLock)
+      (try
+        (.replaceStreams this newIn newOut)
+        (set! isUpgradedToStartTls isStartTls)
+        (finally (.unlock startTlsLock)))
+      (finally (.unlock lock))))
+
+  (method ^:public isUpgradedToStartTls ^boolean [this]
+    isUpgradedToStartTls)
+
+  (method ^:private getInputStream ^InputStream [this]
+    (.lock lock)
+    (try inStream (finally (.unlock lock))))
+
+  (field ^:private ^:final ^ReentrantLock pauseLock (ReentrantLock.))
+
+  (field ^:private ^:final ^Condition pauseCondition (.newCondition pauseLock))
+
+  (field ^:private ^boolean paused false)
+
+  (method ^:private unpauseReader :throws [IOException] ^void [this]
+    (.lock pauseLock)
+    (try
+      (when paused
+        (when debug (.println System/err (java-str "Unpausing reader; read from: " inStream)))
+        (set! paused false)
+        (.signal pauseCondition))
+      (finally (.unlock pauseLock))))
+
+  (method ^:private pauseReader :throws [IOException] ^void [this]
+    (java-assert (.isHeldByCurrentThread pauseLock))
+    (when debug (.println System/err (java-str "Pausing reader;  was reading from: " inStream)))
+    (set! paused true)
+    (try
+      (while paused (.await pauseCondition))
+      (catch InterruptedException e
+        (throw (InterruptedIOException. "Pause/unpause reader has problems.")))))
+
+  (method ^:public run ^void [this]
+    (let [^:mutable ^byte/1 inbuf nil
+          ^:mutable ^int inMsgId 0
+          ^:mutable ^int bytesread 0
+          ^:mutable ^int br 0
+          ^:mutable ^int offset 0
+          ^:mutable ^int seqlen 0
+          ^:mutable ^int seqlenlen 0
+          ^:mutable ^boolean eos false
+          ^:mutable ^BerDecoder retBer nil
+          ^:mutable ^InputStream in nil]
+      (try
+        (while true
+          (try
+            (set! inbuf (new byte/1 129))
+            (set! offset 0)
+            (set! seqlen 0)
+            (set! seqlenlen 0)
+            (set! in (.getInputStream this))
+            (set! bytesread (.read in inbuf offset 1))
+            (when (< bytesread 0)
+              (if (not (identical? in (.getInputStream this))) (continue) (break)))
+            (when-not (not (== (aget inbuf
+                                     (let [old-1 offset]
+                                       (set! offset (unchecked-inc-int offset))
+                                       old-1))
+                               (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR)))
+              (set! bytesread (.read in inbuf offset 1))
+              (when (< bytesread 0) (break))
+              (let [offset-2 offset]
+                (set! offset (unchecked-inc-int offset))
+                (set! seqlen (aget inbuf offset-2)))
+              (when (== (bit-and-int seqlen 0x80) 0x80)
+                (set! seqlenlen (bit-and-int seqlen 0x7f))
+                (when (> seqlenlen 4)
+                  (throw (IOException. (java-str "Length coded with too many bytes: " seqlenlen))))
+                (set! bytesread 0)
+                (set! eos false)
+                (while (< bytesread seqlenlen)
+                  (set! br
+                        (.read in
+                               inbuf
+                               (unchecked-add-int offset bytesread)
+                               (unchecked-subtract-int seqlenlen bytesread)))
+                  (when (< br 0) (set! eos true) (break))
+                  (set! bytesread (unchecked-add-int bytesread br)))
+                (when eos (break))
+                (set! seqlen 0)
+                (loop [^int i 0]
+                  (when (< i seqlenlen)
+                    (set! seqlen
+                          (unchecked-add-int (bit-shift-left-int seqlen 8)
+                                             (bit-and-int
+                                               (aget inbuf (unchecked-add-int offset i))
+                                               0xff)))
+                    (recur (unchecked-inc-int i))))
+                (set! offset (unchecked-add-int offset bytesread)))
+              (when (> seqlenlen bytesread)
+                (throw (IOException. "Unexpected EOF while reading length")))
+              (when (< seqlen 0)
+                (throw (IOException. (java-str "Length too big: "
+                                               (bit-and (long seqlen) 0xFFFFFFFF)))))
+              (let [left (Connection/readFully in seqlen)]
+                (set! inbuf (Arrays/copyOf inbuf (unchecked-add-int offset (alength left))))
+                (System/arraycopy left 0 inbuf offset (alength left))
+                (set! offset (unchecked-add-int offset (alength left)))
+                (try
+                  (set! retBer (BerDecoder. inbuf 0 offset))
+                  (when (some? traceFile) (Ber/dumpBER traceFile traceTagIn inbuf 0 offset))
+                  (.parseSeq retBer nil)
+                  (set! inMsgId (.parseInt retBer))
+                  (.reset retBer)
+                  (let [^:mutable needPause false]
+                    (if (== inMsgId 0)
+                        (.processUnsolicited parent retBer)
+                        (let [ldr (.findRequest this inMsgId)]
+                          (when (some? ldr)
+                            (.lock pauseLock)
+                            (try
+                              (set! needPause (.addReplyBer ldr retBer))
+                              (when needPause (.pauseReader this))
+                              (finally (.unlock pauseLock)))))))
+                  (catch Ber$DecodeException e))))
+            (catch IOException ie
+              (when debug
+                (.println System/err (java-str "Connection: Inside Caught " ie))
+                (.printStackTrace ie))
+              (when-not (not (identical? in (.getInputStream this)))
+                (when debug (.println System/err (java-str "Connection: rethrowing " ie)))
+                (throw ie)))))
+        (when debug (.println System/err (java-str "Connection: end-of-stream detected: " in)))
+        (catch IOException ex
+          (when debug (.println System/err (java-str "Connection: Caught " ex)))
+          (set! closureReason ex))
+        (finally (.cleanup this nil true)))
+      (when debug (.println System/err "Connection: Thread Exiting"))))
+
+  (method ^:private ^:static readFully :throws [IOException] ^byte/1 [^InputStream is ^int length]
+    (let [^:mutable buf (new byte/1 (^[int int] Math/min length 8192))
+          ^:mutable ^int nread 0]
+      (while (< nread length)
+        (let [^:mutable ^int bytesToRead 0]
+          (if (>= nread (alength buf))
+              (do
+                (set! bytesToRead
+                      (Math/min (unchecked-subtract-int length nread)
+                                (unchecked-add-int (alength buf) 8192)))
+                (when (< (alength buf) (unchecked-add-int nread bytesToRead))
+                  (set! buf (Arrays/copyOf buf (unchecked-add-int nread bytesToRead)))))
+              (set! bytesToRead (unchecked-subtract-int (alength buf) nread)))
+          (let [count (.read is buf nread bytesToRead)]
+            (when (< count 0)
+              (when-not (== (alength buf) nread) (set! buf (Arrays/copyOf buf nread)))
+              (break))
+            (set! nread (unchecked-add-int nread count)))))
+      buf))
+
+  (method ^:public isTlsConnection ^boolean [this]
+    (or (instance? SSLSocket sock) isUpgradedToStartTls))
+
+  (field ^:private ^:volatile ^HandshakeListener tlsHandshakeListener)
+
+  (method ^:public setHandshakeCompletedListener ^void [this ^SSLSocket sslSocket]
+    (.lock lock)
+    (try
+      (when (some? tlsHandshakeListener)
+        (.cancel (.-tlsHandshakeCompleted tlsHandshakeListener) false))
+      (set! tlsHandshakeListener (HandshakeListener.))
+      (.addHandshakeCompletedListener sslSocket tlsHandshakeListener)
+      (finally (.unlock lock))))
+
+  (method ^:public getTlsServerCertificate :throws [SaslException] ^X509Certificate [this]
+    (try
+      (when (and (.isTlsConnection this) (some? tlsHandshakeListener))
+        (return (cast X509Certificate (.get (.-tlsHandshakeCompleted tlsHandshakeListener)))))
+      (catch InterruptedException iex (throw (SaslException. "TLS Handshake Exception " iex)))
+      (catch ExecutionException eex
+        (throw (SaslException. "TLS Handshake Exception " (.getCause eex)))))
+    nil)
+
+  (defclass ^:private HandshakeListener
+    :implements [HandshakeCompletedListener]
+
+    (field ^:private ^:final ^{:tag (CompletableFuture X509Certificate)} tlsHandshakeCompleted
+      (CompletableFuture.))
+
+    (method ^:public handshakeCompleted ^void [this ^HandshakeCompletedEvent event]
+      (try
+        (let [^:mutable ^X509Certificate tlsServerCert nil
+              ^Certificate/1 certs (if (.getUseClientMode (.getSocket event))
+                                       (.getPeerCertificates event)
+                                       (.getLocalCertificates event))]
+          (when (and (and (some? certs) (> (alength certs) 0))
+                     (instance? X509Certificate (aget certs 0)))
+            (set! tlsServerCert (cast X509Certificate (aget certs 0))))
+          (.complete tlsHandshakeCompleted tlsServerCert))
+        (catch SSLPeerUnverifiedException ex
+          (let [ce (CommunicationException.)]
+            (.setRootCause ce closureReason)
+            (.completeExceptionally tlsHandshakeCompleted ex)))))))

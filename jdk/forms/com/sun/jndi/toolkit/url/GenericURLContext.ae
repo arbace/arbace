@@ -1,0 +1,238 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/toolkit/url/GenericURLContext.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.toolkit.url)
+
+(import '(java.net MalformedURLException)
+        '(java.util Hashtable)
+        '(javax.naming Binding
+                       CannotProceedException
+                       CompositeName
+                       Context
+                       InvalidNameException
+                       Name
+                       NameClassPair
+                       NameParser
+                       NamingEnumeration
+                       NamingException
+                       OperationNotSupportedException)
+        '(javax.naming.spi NamingManager ResolveResult))
+
+(defclass ^:public ^:abstract GenericURLContext
+  :implements [Context]
+
+  (field ^:protected ^{:tag (Hashtable String Object)} myEnv nil)
+
+  (constructor ^:public [this ^{:tag (Hashtable ? ?)} env]
+    (set! myEnv (cast Hashtable (when (some? env) (.clone env)))))
+
+  (method ^:public close :throws [NamingException] ^void [this]
+    (set! myEnv nil))
+
+  (method ^:public getNameInNamespace :throws [NamingException] ^String [this]
+    "")
+
+  (method ^:protected ^:abstract getRootURLContext :throws [NamingException] ^ResolveResult [this
+                                                                                             ^String url
+                                                                                             ^{:tag (Hashtable ? ?)} env])
+
+  (method ^:protected getURLSuffix :throws [NamingException] ^Name [this ^String prefix ^String url]
+    (let [^:mutable suffix (.substring url (.length prefix))]
+      (if (== (.length suffix) 0)
+          (CompositeName.)
+          (do
+            (when (== (.charAt suffix 0) \/) (set! suffix (.substring suffix 1)))
+            (try
+              (.add (CompositeName.) (UrlUtil/decode suffix))
+              (catch MalformedURLException e (throw (InvalidNameException. (.getMessage e)))))))))
+
+  (method ^:protected getURLPrefix :throws [NamingException] ^String [this ^String url]
+    (let [^:mutable start (.indexOf url \:)]
+      (when (< start 0) (throw (OperationNotSupportedException. (java-str "Invalid URL: " url))))
+      (set! start (unchecked-inc-int start))
+      (when (.startsWith url "//" start)
+        (set! start (unchecked-add-int start 2))
+        (let [^:mutable slash (.indexOf url \/ start)
+              ^:mutable qmark (.indexOf url \? start)
+              fmark (.indexOf url \# start)]
+          (when (and (> fmark -1) (> qmark fmark)) (set! qmark -1))
+          (when (and (> fmark -1) (> slash fmark)) (set! slash -1))
+          (when (and (> qmark -1) (> slash qmark)) (set! slash -1))
+          (let [^int posn (if (> slash -1)
+                              slash
+                              ^:parens (if (> qmark -1)
+                                           qmark
+                                           ^:parens (if (> fmark -1) fmark (.length url))))]
+            (if (>= posn 0) (set! start posn) (set! start (.length url))))))
+      (.substring url 0 start)))
+
+  (method ^:protected urlEquals ^boolean [this ^String url1 ^String url2]
+    (.equals url1 url2))
+
+  (method ^:protected getContinuationContext :throws [NamingException] ^Context [this ^Name n]
+    (let [obj (.lookup this (.get n 0))
+          cpe (CannotProceedException.)]
+      (.setResolvedObj cpe obj)
+      (.setEnvironment cpe myEnv)
+      (NamingManager/getContinuationContext cpe)))
+
+  (method ^:public lookup :throws [NamingException] [this ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.lookup ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public lookup :throws [NamingException] [this ^Name name]
+    (if (== (.size name) 1)
+        (.lookup this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.lookup ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public bind :throws [NamingException] ^void [this ^String name obj]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.bind ctx (.getRemainingName res) obj) (finally (.close ctx)))))
+
+  (method ^:public bind :throws [NamingException] ^void [this ^Name name obj]
+    (if (== (.size name) 1)
+        (.bind this (.get name 0) obj)
+        (let [ctx (.getContinuationContext this name)]
+          (try (.bind ctx (.getSuffix name 1) obj) (finally (.close ctx))))))
+
+  (method ^:public rebind :throws [NamingException] ^void [this ^String name obj]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.rebind ctx (.getRemainingName res) obj) (finally (.close ctx)))))
+
+  (method ^:public rebind :throws [NamingException] ^void [this ^Name name obj]
+    (if (== (.size name) 1)
+        (.rebind this (.get name 0) obj)
+        (let [ctx (.getContinuationContext this name)]
+          (try (.rebind ctx (.getSuffix name 1) obj) (finally (.close ctx))))))
+
+  (method ^:public unbind :throws [NamingException] ^void [this ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.unbind ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public unbind :throws [NamingException] ^void [this ^Name name]
+    (if (== (.size name) 1)
+        (.unbind this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.unbind ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public rename :throws [NamingException] ^void [this ^String oldName ^String newName]
+    (let [oldPrefix (.getURLPrefix this oldName)
+          newPrefix (.getURLPrefix this newName)]
+      (when-not (.urlEquals this oldPrefix newPrefix)
+        (throw (OperationNotSupportedException.
+                 (java-str "Renaming using different URL prefixes not supported : "
+                           oldName
+                           " "
+                           newName))))
+      (let [res (.getRootURLContext this oldName myEnv)
+            ctx (cast Context (.getResolvedObj res))]
+        (try
+          (.rename ctx (.getRemainingName res) (.getURLSuffix this newPrefix newName))
+          (finally (.close ctx))))))
+
+  (method ^:public rename :throws [NamingException] ^void [this ^Name name ^Name newName]
+    (if (== (.size name) 1)
+        (do
+          (when-not (== (.size newName) 1)
+            (throw (OperationNotSupportedException.
+                     (java-str "Renaming to a Name with more components not supported: " newName))))
+          (.rename this (.get name 0) (.get newName 0)))
+        (do
+          (when-not (.urlEquals this (.get name 0) (.get newName 0))
+            (throw (OperationNotSupportedException.
+                     (java-str "Renaming using different URLs as first components not supported: "
+                               name
+                               " "
+                               newName))))
+          (let [ctx (.getContinuationContext this name)]
+            (try (.rename ctx (.getSuffix name 1) (.getSuffix newName 1)) (finally (.close ctx)))))))
+
+  (method ^:public list :throws [NamingException] ^{:tag (NamingEnumeration NameClassPair)} [this
+                                                                                             ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.list ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public list :throws [NamingException] ^{:tag (NamingEnumeration NameClassPair)} [this
+                                                                                             ^Name name]
+    (if (== (.size name) 1)
+        (.list this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.list ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public listBindings :throws [NamingException] ^{:tag (NamingEnumeration Binding)} [this
+                                                                                               ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.listBindings ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public listBindings :throws [NamingException] ^{:tag (NamingEnumeration Binding)} [this
+                                                                                               ^Name name]
+    (if (== (.size name) 1)
+        (.listBindings this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.listBindings ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public destroySubcontext :throws [NamingException] ^void [this ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.destroySubcontext ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public destroySubcontext :throws [NamingException] ^void [this ^Name name]
+    (if (== (.size name) 1)
+        (.destroySubcontext this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.destroySubcontext ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public createSubcontext :throws [NamingException] ^Context [this ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.createSubcontext ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public createSubcontext :throws [NamingException] ^Context [this ^Name name]
+    (if (== (.size name) 1)
+        (.createSubcontext this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.createSubcontext ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public lookupLink :throws [NamingException] [this ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.lookupLink ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public lookupLink :throws [NamingException] [this ^Name name]
+    (if (== (.size name) 1)
+        (.lookupLink this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.lookupLink ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public getNameParser :throws [NamingException] ^NameParser [this ^String name]
+    (let [res (.getRootURLContext this name myEnv)
+          ctx (cast Context (.getResolvedObj res))]
+      (try (.getNameParser ctx (.getRemainingName res)) (finally (.close ctx)))))
+
+  (method ^:public getNameParser :throws [NamingException] ^NameParser [this ^Name name]
+    (if (== (.size name) 1)
+        (.getNameParser this (.get name 0))
+        (let [ctx (.getContinuationContext this name)]
+          (try (.getNameParser ctx (.getSuffix name 1)) (finally (.close ctx))))))
+
+  (method ^:public composeName :throws [NamingException] ^String [this ^String name ^String prefix]
+    (cond (.isEmpty prefix) name (.isEmpty name) prefix :else (java-str prefix "/" name)))
+
+  (method ^:public composeName :throws [NamingException] ^Name [this ^Name name ^Name prefix]
+    (let [result (cast Name (.clone prefix))] (.addAll result name) result))
+
+  (method ^:public removeFromEnvironment :throws [NamingException] [this ^String propName]
+    (when (some? myEnv) (.remove myEnv propName)))
+
+  (method ^:public addToEnvironment :throws [NamingException] [this ^String propName propVal]
+    (when (nil? myEnv) (set! myEnv (Hashtable. 11 (float 0.75))))
+    (.put myEnv propName propVal))
+
+  (method ^:public getEnvironment :throws [NamingException] ^{:tag (Hashtable String Object)} [this]
+    (if (nil? myEnv) (Hashtable. 5 (float 0.75)) (cast Hashtable (.clone myEnv)))))

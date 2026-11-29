@@ -1,20 +1,23 @@
 /*
- * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F7 (write-ahead)"): jrt's
- * java.nio.DirectByteBuffer, in place of the JDK build's (generated from Direct-X-Buffer.java.template,
- * over memory addressed through Unsafe, which the Go build has not): a direct buffer of the Go
- * build is a heap buffer, its bytes a byte array, that is a MappedByteBuffer as the JDK's direct
- * buffers are (ByteBuffer.allocateDirect: no file; FileChannel.map: a file's region copied,
- * jdk.internal.jrt.HostFileChannels.Mapping). isDirect() answers false: the code that reads a
- * direct buffer through its address (jdk26u's isDirect branches) reads it as a heap buffer.
- * Derived mechanically from the JDK build's HeapByteBuffer.java (jdk26u at baf63fb,
- * make/modules/java.base/gensrc/GensrcBuffer.gmk from
- * src/java.base/share/classes/java/nio/Heap-X-Buffer.java.template; Copyright (c) Oracle and/or
- * its affiliates, GPL 2 with the Classpath Exception: LICENSE.md) by
- * the derivation "As built: F7 (write-ahead)" records: the class renamed, its superclass
- * MappedByteBuffer, the mapping passed to every buffer made from it, slice, duplicate and compact
- * returning a MappedByteBuffer; and DirectByteBuffer(int), ByteBuffer.allocateDirect's, the JDK's constructors over an
- * address (refusing: UnsupportedOperationException) and the static initializer giving HostFileChannels
- * the making of mapped buffers.
+ * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F7 (write-ahead)"; doc/classes/JAVA-CONFORMANCE-SURVEY.md,
+ * "As built: java-world-1129"): jrt's java.nio.DirectByteBuffer, in place of the JDK build's (generated from
+ * Direct-X-Buffer.java.template). Since java-world-1129 (the user's decision of 2026-11-29, "Build direct buffers", in
+ * place of JCS152 (a)) a direct buffer is native memory, jrt's (Unsafe.allocateMemory's blocks, go/arbace/jrt/nativemem.ae),
+ * as jdk26u's: isDirect() true, no backing array (ByteBuffer's hb null: hasArray false, base() null), its address the
+ * memory's (ByteBuffer's code and the views read and write it through ScopedMemoryAccess, the null base's native
+ * accesses), ByteBuffer.allocateDirect's memory reserved and counted by java.nio.Bits (the direct pool) and freed by
+ * the cleaner (java.nio.BufferCleaner) when the buffer is unreachable, slices and views attached to the buffer they are
+ * made from (jdk26u's constructors); FileChannel.map's buffers (jrt's heap copy of the region,
+ * jdk.internal.jrt.HostFileChannels.Mapping) are the copy made a native block (NativeArrays.adopt), counted in the
+ * mapped pool. This class reads and writes the memory through mem, an array sharing its bytes
+ * (jdk.internal.jrt.NativeArrays), as the heap buffer it is derived from reads its array. Derived mechanically from the
+ * JDK build's HeapByteBuffer.java (jdk26u at baf63fb, make/modules/java.base/gensrc/GensrcBuffer.gmk from
+ * src/java.base/share/classes/java/nio/Heap-X-Buffer.java.template; Copyright (c) Oracle and/or its affiliates, GPL 2
+ * with the Classpath Exception: LICENSE.md) by test/jrt/derive.ae: the class renamed, its superclass MappedByteBuffer,
+ * the constructors jdk26u's Direct-X-Buffer.java.template's (the primary one, over an address, for duplicates and
+ * slices; its attachment, Deallocator and cleaner) over jrt's memory and the mapped buffers' factory, slice, duplicate
+ * and compact returning a MappedByteBuffer, the heap buffer's array accesses mem's, isDirect true, heapSegment refused
+ * as jdk26u's.
  */
 package java.nio;
 
@@ -25,6 +28,8 @@ import jdk.internal.foreign.SegmentFactories;
 import jdk.internal.vm.annotation.ForceInline;
 import java.util.Objects;
 import jdk.internal.jrt.HostFileChannels;
+import jdk.internal.jrt.NativeArrays;
+import sun.nio.Cleaner;
 
 /**
 
@@ -54,133 +59,193 @@ class DirectByteBuffer
     // Cached array index scale
     private static final long ARRAY_INDEX_SCALE = UNSAFE.arrayIndexScale(byte[].class);
 
-    // For speed these fields are actually declared in X-Buffer;
-    // these declarations are here as documentation
-    /*
-    protected final byte[] hb;
-    protected final int offset;
-    */
+    // The memory (java-world-1129): MappedByteBuffer's mem, the native memory's bytes as an array, and ByteBuffer's
+    // offset, the buffer's start in it; ByteBuffer's array field is null and its address the native memory's
 
 
-    // ByteBuffer.allocateDirect's: a buffer of cap bytes, mapping no file
-    DirectByteBuffer(int cap) {                                          // package-private
-        this(cap, cap, null);
+    // java-world-1129: a direct buffer's memory is native, jrt's (jdk.internal.misc.Unsafe's allocateMemory,
+    // go/arbace/jrt/nativemem.ae), as jdk26u's; MappedByteBuffer's mem shares its bytes as an array, which this
+    // class reads and writes (ix: offset is the buffer's start in it), ByteBuffer's own code and the views through
+    // the address (ByteBuffer's array field is null: no backing array)
+
+    // An object attached to this buffer. If this buffer is a view of another
+    // buffer then we use this field to keep a reference to that buffer to
+    // ensure that its memory isn't freed before we are done with it.
+    private final Object att;
+
+    public Object attachment() {
+        return att;
     }
 
-    // The JDK's constructors over memory addresses (Buffer's JavaNioAccess: JNI's NewDirectByteBuffer,
-    // memory segments' buffers): a native memory segment's (java-design-1122) shares the bytes of jrt's
-    // native block at addr (Unsafe.allocateMemory's, go/arbace/jrt/nativemem.ae) as its array
-    DirectByteBuffer(long addr, int cap, Object obj, MemorySegment segment) {
-        this(jdk.internal.jrt.NativeArrays.bytes(addr, cap), 0, cap, segment);
+    private static final class Deallocator implements Runnable {
+        private final long address;
+        private final long size;
+        private final int capacity;
+
+        private Deallocator(long address, long size, int capacity) {
+            assert address != 0;
+            this.address = address;
+            this.size = size;
+            this.capacity = capacity;
+        }
+
+        public void run() {
+            UNSAFE.freeMemory(address);
+            Bits.unreserveMemory(size, capacity);
+        }
     }
 
-    DirectByteBuffer(long addr, int cap, Object obj, java.io.FileDescriptor fd, boolean isSync,
+    // A mapped buffer's (jrt's FileChannel.map: the region's copy, a native block of its own): its memory freed when
+    // the buffer is unreachable, as jdk26u's FileChannelImpl unmaps, and uncounted from the mapped pool
+    private static final class Unmapper implements Runnable {
+        private final long address;
+        private final int capacity;
+
+        private Unmapper(long address, int capacity) {
+            this.address = address;
+            this.capacity = capacity;
+        }
+
+        public void run() {
+            UNSAFE.freeMemory(address);
+            HostFileChannels.unmapped(capacity);
+        }
+    }
+
+    private final Cleaner cleaner;
+
+    public Cleaner cleaner() { return cleaner; }
+
+    // Primary constructor (ByteBuffer.allocateDirect's)
+    //
+    DirectByteBuffer(int cap) {                   // package-private
+        this(cap, reserve(cap));
+    }
+
+    // jdk26u's primary constructor's reservation and allocation (VM.isDirectMemoryPageAligned is false in jrt)
+    private static long reserve(int cap) {
+        long size = Math.max(1L, (long)cap);
+        Bits.reserveMemory(size, cap);
+
+        long base = 0;
+        try {
+            base = UNSAFE.allocateMemory(size);
+        } catch (OutOfMemoryError x) {
+            Bits.unreserveMemory(size, cap);
+            throw x;
+        }
+        Bits.setMemory(base, size, (byte) 0);
+        return base;
+    }
+
+    private DirectByteBuffer(int cap, long base) {
+        super(-1, 0, cap, cap, NativeArrays.bytes(base, cap), base, 0, null, null);
+        long size = Math.max(1L, (long)cap);
+        Cleaner c;
+        try {
+            c = BufferCleaner.register(this, new Deallocator(base, size, cap));
+        } catch (Throwable t) {
+            // Prevent leak if the Deallocator or Cleaner fail for any reason
+            UNSAFE.freeMemory(base);
+            Bits.unreserveMemory(size, cap);
+            throw t;
+        }
+        cleaner = c;
+        att = null;
+    }
+
+    // Invoked to construct a direct ByteBuffer referring to the block of
+    // memory. A given arbitrary object may also be attached to the buffer.
+    // (Buffer's JavaNioAccess: a native memory segment's buffer; jrt's memory at addr, within one block)
+    DirectByteBuffer(long addr, int cap, Object ob, MemorySegment segment) {
+        super(-1, 0, cap, cap, NativeArrays.bytes(addr, cap), addr, 0, segment, null);
+        cleaner = null;
+        att = ob;
+    }
+
+    // A mapped memory segment's (none is made in the Go build): as the above
+    DirectByteBuffer(long addr, int cap, Object ob, java.io.FileDescriptor fd, boolean isSync,
                      MemorySegment segment) {
-        this(addr, cap);
+        this(addr, cap, ob, segment);
     }
 
+    // Invoked only by JNI: NewDirectByteBuffer(void*, long)
+    // and JavaNioAccess.newDirectByteBuffer(int).
     DirectByteBuffer(long addr, int cap) {
-        this(0, 0, null);
-        throw new UnsupportedOperationException("no direct memory in the Go build");
+        this(addr, cap, null, null);
+    }
+
+    // A mapped buffer (jrt's FileChannel.map, HostFileChannels): the region's copy made a native block at addr
+    private DirectByteBuffer(byte[] contents, long addr, HostFileChannels.Mapping mapping) {
+        super(-1, 0, contents.length, contents.length, contents, addr, 0, null, mapping);
+        cleaner = (addr == 0) ? null : BufferCleaner.register(this, new Unmapper(addr, contents.length));
+        att = null;
     }
 
     static {
         HostFileChannels.setMappedBuffers(new HostFileChannels.MappedBuffers() {
             public MappedByteBuffer map(byte[] contents, HostFileChannels.Mapping m, boolean readOnly) {
-                int n = contents.length;
-                return readOnly
-                    ? new DirectByteBufferR(contents, -1, 0, n, n, 0, null, m)
-                    : new DirectByteBuffer(contents, -1, 0, n, n, 0, null, m);
+                long addr = NativeArrays.adopt(contents);
+                if (addr != 0)
+                    HostFileChannels.mapped(contents.length);
+                DirectByteBuffer b = new DirectByteBuffer(contents, addr, m);
+                return readOnly ? (MappedByteBuffer) b.asReadOnlyBuffer() : b;
             }
         });
     }
 
-    DirectByteBuffer(int cap, int lim, MemorySegment segment) {            // package-private
-
-        super(-1, 0, lim, cap, new byte[cap], 0, segment, null);
-        /*
-        hb = new byte[cap];
-        offset = 0;
-        */
-        this.address = ARRAY_BASE_OFFSET;
-
-
-
-
-    }
-
-    DirectByteBuffer(byte[] buf, int off, int len, MemorySegment segment) { // package-private
-
-        super(-1, off, off + len, buf.length, buf, 0, segment, null);
-        /*
-        hb = buf;
-        offset = 0;
-        */
-        this.address = ARRAY_BASE_OFFSET;
-
-
-
-
-    }
-
-    protected DirectByteBuffer(byte[] buf,
-                                   int mark, int pos, int lim, int cap,
-                                   int off, MemorySegment segment,
-                                   HostFileChannels.Mapping mapping)
+    // For duplicates and slices
+    //
+    protected DirectByteBuffer(DirectByteBuffer db,         // package-private
+                               int mark, int pos, int lim, int cap,
+                               int off, MemorySegment segment)
     {
-
-        super(mark, pos, lim, cap, buf, off, segment, mapping);
-        /*
-        hb = buf;
-        offset = off;
-        */
-        this.address = ARRAY_BASE_OFFSET + off * ARRAY_INDEX_SCALE;
-
-
-
-
+        super(mark, pos, lim, cap, db.mem, db.memAddress, off, segment, db.mapping);
+        cleaner = null;
+        Object attachment = db.att;
+        att = (attachment == null ? db : attachment);
     }
 
     public MappedByteBuffer slice() {
         int pos = this.position();
         int lim = this.limit();
         int rem = (pos <= lim ? lim - pos : 0);
-        return new DirectByteBuffer(hb,
+        return new DirectByteBuffer(this,
                                         -1,
                                         0,
                                         rem,
                                         rem,
-                                        pos + offset, segment, mapping);
+                                        pos + offset, segment);
     }
 
     @Override
     public MappedByteBuffer slice(int index, int length) {
         Objects.checkFromIndexSize(index, length, limit());
-        return new DirectByteBuffer(hb,
+        return new DirectByteBuffer(this,
                                         -1,
                                         0,
                                         length,
                                         length,
-                                        index + offset, segment, mapping);
+                                        index + offset, segment);
     }
 
     public MappedByteBuffer duplicate() {
-        return new DirectByteBuffer(hb,
+        return new DirectByteBuffer(this,
                                         this.markValue(),
                                         this.position(),
                                         this.limit(),
                                         this.capacity(),
-                                        offset, segment, mapping);
+                                        offset, segment);
     }
 
     public ByteBuffer asReadOnlyBuffer() {
 
-        return new DirectByteBufferR(hb,
+        return new DirectByteBufferR(this,
                                      this.markValue(),
                                      this.position(),
                                      this.limit(),
                                      this.capacity(),
-                                     offset, segment, mapping);
+                                     offset, segment);
 
 
 
@@ -194,16 +259,16 @@ class DirectByteBuffer
 
 
     private long byteOffset(long i) {
-        return address + i;
+        return ARRAY_BASE_OFFSET + offset + i; // Arbace: into mem (address is the native memory's)
     }
 
 
     public byte get() {
-        return hb[ix(nextGetIndex())];
+        return mem[ix(nextGetIndex())];
     }
 
     public byte get(int i) {
-        return hb[ix(checkIndex(i))];
+        return mem[ix(checkIndex(i))];
     }
 
 
@@ -218,7 +283,7 @@ class DirectByteBuffer
         int pos = position();
         if (length > limit() - pos)
             throw new BufferUnderflowException();
-        System.arraycopy(hb, ix(pos), dst, offset, length);
+        System.arraycopy(mem, ix(pos), dst, offset, length);
         position(pos + length);
         return this;
     }
@@ -227,12 +292,12 @@ class DirectByteBuffer
         checkSession();
         Objects.checkFromIndexSize(index, length, limit());
         Objects.checkFromIndexSize(offset, length, dst.length);
-        System.arraycopy(hb, ix(index), dst, offset, length);
+        System.arraycopy(mem, ix(index), dst, offset, length);
         return this;
     }
 
     public boolean isDirect() {
-        return false;
+        return true;
     }
 
 
@@ -243,7 +308,7 @@ class DirectByteBuffer
 
     public ByteBuffer put(byte x) {
 
-        hb[ix(nextPutIndex())] = x;
+        mem[ix(nextPutIndex())] = x;
         return this;
 
 
@@ -252,7 +317,7 @@ class DirectByteBuffer
 
     public ByteBuffer put(int i, byte x) {
 
-        hb[ix(checkIndex(i))] = x;
+        mem[ix(checkIndex(i))] = x;
         return this;
 
 
@@ -266,7 +331,7 @@ class DirectByteBuffer
         int pos = position();
         if (length > limit() - pos)
             throw new BufferOverflowException();
-        System.arraycopy(src, offset, hb, ix(pos), length);
+        System.arraycopy(src, offset, mem, ix(pos), length);
         position(pos + length);
         return this;
 
@@ -299,7 +364,7 @@ class DirectByteBuffer
         checkSession();
         Objects.checkFromIndexSize(index, length, limit());
         Objects.checkFromIndexSize(offset, length, src.length);
-        System.arraycopy(src, offset, hb, ix(index), length);
+        System.arraycopy(src, offset, mem, ix(index), length);
         return this;
 
 
@@ -380,7 +445,7 @@ class DirectByteBuffer
         int lim = limit();
         assert (pos <= lim);
         int rem = (pos <= lim ? lim - pos : 0);
-        System.arraycopy(hb, ix(pos), hb, ix(0), rem);
+        System.arraycopy(mem, ix(pos), mem, ix(0), rem);
         position(rem);
         limit(capacity());
         discardMark();
@@ -395,12 +460,12 @@ class DirectByteBuffer
 
 
     byte _get(int i) {                          // package-private
-        return hb[i];
+        return mem[i];
     }
 
     void _put(int i, byte b) {                  // package-private
 
-        hb[i] = b;
+        mem[i] = b;
 
 
 
@@ -411,18 +476,18 @@ class DirectByteBuffer
 
 
     public char getChar() {
-        return SCOPED_MEMORY_ACCESS.getCharUnaligned(session(), hb, byteOffset(nextGetIndex(2)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getCharUnaligned(session(), mem, byteOffset(nextGetIndex(2)), bigEndian);
     }
 
     public char getChar(int i) {
-        return SCOPED_MEMORY_ACCESS.getCharUnaligned(session(), hb, byteOffset(checkIndex(i, 2)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getCharUnaligned(session(), mem, byteOffset(checkIndex(i, 2)), bigEndian);
     }
 
 
 
     public ByteBuffer putChar(char x) {
 
-        SCOPED_MEMORY_ACCESS.putCharUnaligned(session(), hb, byteOffset(nextPutIndex(2)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putCharUnaligned(session(), mem, byteOffset(nextPutIndex(2)), x, bigEndian);
         return this;
 
 
@@ -431,7 +496,7 @@ class DirectByteBuffer
 
     public ByteBuffer putChar(int i, char x) {
 
-        SCOPED_MEMORY_ACCESS.putCharUnaligned(session(), hb, byteOffset(checkIndex(i, 2)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putCharUnaligned(session(), mem, byteOffset(checkIndex(i, 2)), x, bigEndian);
         return this;
 
 
@@ -463,18 +528,18 @@ class DirectByteBuffer
 
 
     public short getShort() {
-        return SCOPED_MEMORY_ACCESS.getShortUnaligned(session(), hb, byteOffset(nextGetIndex(2)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getShortUnaligned(session(), mem, byteOffset(nextGetIndex(2)), bigEndian);
     }
 
     public short getShort(int i) {
-        return SCOPED_MEMORY_ACCESS.getShortUnaligned(session(), hb, byteOffset(checkIndex(i, 2)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getShortUnaligned(session(), mem, byteOffset(checkIndex(i, 2)), bigEndian);
     }
 
 
 
     public ByteBuffer putShort(short x) {
 
-        SCOPED_MEMORY_ACCESS.putShortUnaligned(session(), hb, byteOffset(nextPutIndex(2)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putShortUnaligned(session(), mem, byteOffset(nextPutIndex(2)), x, bigEndian);
         return this;
 
 
@@ -483,7 +548,7 @@ class DirectByteBuffer
 
     public ByteBuffer putShort(int i, short x) {
 
-        SCOPED_MEMORY_ACCESS.putShortUnaligned(session(), hb, byteOffset(checkIndex(i, 2)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putShortUnaligned(session(), mem, byteOffset(checkIndex(i, 2)), x, bigEndian);
         return this;
 
 
@@ -515,18 +580,18 @@ class DirectByteBuffer
 
 
     public int getInt() {
-        return SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), hb, byteOffset(nextGetIndex(4)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), mem, byteOffset(nextGetIndex(4)), bigEndian);
     }
 
     public int getInt(int i) {
-        return SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), hb, byteOffset(checkIndex(i, 4)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), mem, byteOffset(checkIndex(i, 4)), bigEndian);
     }
 
 
 
     public ByteBuffer putInt(int x) {
 
-        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), hb, byteOffset(nextPutIndex(4)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), mem, byteOffset(nextPutIndex(4)), x, bigEndian);
         return this;
 
 
@@ -535,7 +600,7 @@ class DirectByteBuffer
 
     public ByteBuffer putInt(int i, int x) {
 
-        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), hb, byteOffset(checkIndex(i, 4)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), mem, byteOffset(checkIndex(i, 4)), x, bigEndian);
         return this;
 
 
@@ -567,18 +632,18 @@ class DirectByteBuffer
 
 
     public long getLong() {
-        return SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), hb, byteOffset(nextGetIndex(8)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), mem, byteOffset(nextGetIndex(8)), bigEndian);
     }
 
     public long getLong(int i) {
-        return SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), hb, byteOffset(checkIndex(i, 8)), bigEndian);
+        return SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), mem, byteOffset(checkIndex(i, 8)), bigEndian);
     }
 
 
 
     public ByteBuffer putLong(long x) {
 
-        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), hb, byteOffset(nextPutIndex(8)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), mem, byteOffset(nextPutIndex(8)), x, bigEndian);
         return this;
 
 
@@ -587,7 +652,7 @@ class DirectByteBuffer
 
     public ByteBuffer putLong(int i, long x) {
 
-        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), hb, byteOffset(checkIndex(i, 8)), x, bigEndian);
+        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), mem, byteOffset(checkIndex(i, 8)), x, bigEndian);
         return this;
 
 
@@ -619,12 +684,12 @@ class DirectByteBuffer
 
 
     public float getFloat() {
-        int x = SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), hb, byteOffset(nextGetIndex(4)), bigEndian);
+        int x = SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), mem, byteOffset(nextGetIndex(4)), bigEndian);
         return Float.intBitsToFloat(x);
     }
 
     public float getFloat(int i) {
-        int x = SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), hb, byteOffset(checkIndex(i, 4)), bigEndian);
+        int x = SCOPED_MEMORY_ACCESS.getIntUnaligned(session(), mem, byteOffset(checkIndex(i, 4)), bigEndian);
         return Float.intBitsToFloat(x);
     }
 
@@ -633,7 +698,7 @@ class DirectByteBuffer
     public ByteBuffer putFloat(float x) {
 
         int y = Float.floatToRawIntBits(x);
-        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), hb, byteOffset(nextPutIndex(4)), y, bigEndian);
+        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), mem, byteOffset(nextPutIndex(4)), y, bigEndian);
         return this;
 
 
@@ -643,7 +708,7 @@ class DirectByteBuffer
     public ByteBuffer putFloat(int i, float x) {
 
         int y = Float.floatToRawIntBits(x);
-        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), hb, byteOffset(checkIndex(i, 4)), y, bigEndian);
+        SCOPED_MEMORY_ACCESS.putIntUnaligned(session(), mem, byteOffset(checkIndex(i, 4)), y, bigEndian);
         return this;
 
 
@@ -675,12 +740,12 @@ class DirectByteBuffer
 
 
     public double getDouble() {
-        long x = SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), hb, byteOffset(nextGetIndex(8)), bigEndian);
+        long x = SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), mem, byteOffset(nextGetIndex(8)), bigEndian);
         return Double.longBitsToDouble(x);
     }
 
     public double getDouble(int i) {
-        long x = SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), hb, byteOffset(checkIndex(i, 8)), bigEndian);
+        long x = SCOPED_MEMORY_ACCESS.getLongUnaligned(session(), mem, byteOffset(checkIndex(i, 8)), bigEndian);
         return Double.longBitsToDouble(x);
     }
 
@@ -689,7 +754,7 @@ class DirectByteBuffer
     public ByteBuffer putDouble(double x) {
 
         long y = Double.doubleToRawLongBits(x);
-        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), hb, byteOffset(nextPutIndex(8)), y, bigEndian);
+        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), mem, byteOffset(nextPutIndex(8)), y, bigEndian);
         return this;
 
 
@@ -699,7 +764,7 @@ class DirectByteBuffer
     public ByteBuffer putDouble(int i, double x) {
 
         long y = Double.doubleToRawLongBits(x);
-        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), hb, byteOffset(checkIndex(i, 8)), y, bigEndian);
+        SCOPED_MEMORY_ACCESS.putLongUnaligned(session(), mem, byteOffset(checkIndex(i, 8)), y, bigEndian);
         return this;
 
 
@@ -769,7 +834,8 @@ class DirectByteBuffer
                                           long length,
                                           boolean readOnly,
                                           MemorySessionImpl bufferScope) {
-        return SegmentFactories.arrayOfByteSegment(base, offset, length, readOnly, bufferScope);
+        // Direct buffers are not backed by an array.
+        throw new UnsupportedOperationException();
     }
 
 

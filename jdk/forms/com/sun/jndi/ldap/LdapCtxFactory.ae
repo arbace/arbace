@@ -1,0 +1,145 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/LdapCtxFactory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.url.ldap ldapURLContextFactory)
+        '(java.util Enumeration Hashtable Vector)
+        '(javax.naming AuthenticationException
+                       ConfigurationException
+                       Context
+                       Name
+                       NamingException
+                       RefAddr
+                       Reference
+                       StringRefAddr)
+        '(javax.naming.directory Attribute BasicAttribute DirContext)
+        '(javax.naming.ldap Control)
+        '(javax.naming.spi InitialContextFactory ObjectFactory))
+
+(defclass ^:public ^:final LdapCtxFactory
+  :implements [ObjectFactory InitialContextFactory]
+
+  (field ^:public ^:static ^:final ^String ADDRESS_TYPE "URL")
+
+  (method ^:public getObjectInstance :throws [Exception] [this ref ^Name name ^Context nameCtx
+                                                          ^{:tag (Hashtable ? ?)} env]
+    (when-not (not (LdapCtxFactory/isLdapRef ref))
+      (let [^ObjectFactory factory (ldapURLContextFactory.)
+            urls (LdapCtxFactory/getURLs (cast Reference ref))]
+        (.getObjectInstance factory urls name nameCtx env))))
+
+  (method ^:public getInitialContext :throws [NamingException] ^Context [this
+                                                                         ^{:tag (Hashtable ? ?)} envprops]
+    (try
+      (let [^String providerUrl (when (some? envprops)
+                                  (cast String (.get envprops Context/PROVIDER_URL)))]
+        (if (nil? providerUrl)
+            (LdapCtx. "" LdapCtx/DEFAULT_HOST LdapCtx/DEFAULT_PORT envprops false)
+            (let [urls (LdapURL/fromList providerUrl)]
+              (when (== (alength urls) 0)
+                (throw (ConfigurationException.
+                         (java-str Context/PROVIDER_URL " property does not contain a URL"))))
+              (LdapCtxFactory/getLdapCtxInstance urls envprops))))
+      (catch LdapReferralException e
+        (when (and (some? envprops) (.equals "throw" (.get envprops Context/REFERRAL))) (throw e))
+        (let [^Control/1 bindCtls (when (some? envprops)
+                                    (cast Control/1 (.get envprops LdapCtx/BIND_CONTROLS)))]
+          (cast LdapCtx (.getReferralContext e envprops bindCtls))))))
+
+  (method ^:private ^:static isLdapRef ^boolean [obj]
+    (if (not (instance? Reference obj))
+        false
+        (let [thisClassName (.getName LdapCtxFactory)
+              ref (cast Reference obj)]
+          (.equals thisClassName (.getFactoryClassName ref)))))
+
+  (method ^:private ^:static getURLs :throws [NamingException] ^String/1 [^Reference ref]
+    (let [^:mutable ^int size 0
+          urls (new String/1 (.size ref))
+          ^{:tag (Enumeration RefAddr)} addrs (.getAll ref)]
+      (while (.hasMoreElements addrs)
+        (let [addr (cast RefAddr (.nextElement addrs))]
+          (when (and (instance? StringRefAddr addr) (.equals (.getType addr) ADDRESS_TYPE))
+            (aset urls size (cast String (.getContent addr)))
+            (set! size (unchecked-inc-int size)))))
+      (when (== size 0) (throw (ConfigurationException. "Reference contains no valid addresses")))
+      (if (== size (.size ref))
+          urls
+          (let [urls2 (new String/1 size)] (System/arraycopy urls 0 urls2 0 size) urls2))))
+
+  (method ^:public ^:static getLdapCtxInstance :throws [NamingException] ^DirContext [urlInfo
+                                                                                      ^{:tag (Hashtable ? ?)} env]
+    (cond
+      (instance? String urlInfo) (LdapCtxFactory/getUsingURL (cast String urlInfo) env)
+      (instance? String/1 urlInfo) (LdapCtxFactory/getUsingURLs (cast String/1 urlInfo) env)
+      :else
+        (throw (IllegalArgumentException. "argument must be an LDAP URL String or array of them"))))
+
+  (method ^:private ^:static getUsingURL :throws [NamingException] ^DirContext [^String url
+                                                                                ^{:tag (Hashtable ? ?)} env]
+    (try
+      (let [r (.lookupEndpoints (LdapDnsProviderService/getInstance) url env)
+            ^:mutable ^LdapCtx ctx nil
+            ^:mutable ^NamingException lastException nil]
+        (for-each [^String u (.getEndpoints r)]
+          (try
+            (set! ctx (LdapCtxFactory/getLdapCtxFromUrl (.getDomainName r) url (LdapURL. u) env))
+            (return ctx)
+            (catch AuthenticationException e (throw e))
+            (catch NamingException e (set! lastException e))))
+        (when (some? lastException) (throw lastException))
+        (throw (NamingException. "Could not resolve a valid ldap host")))
+      (catch NamingException e (throw e))
+      (catch Exception e (let [ex (NamingException.)] (.setRootCause ex e) (throw ex)))))
+
+  (method ^:private ^:static getLdapCtxFromUrl :throws [NamingException] ^LdapCtx [^String domain
+                                                                                   ^String url
+                                                                                   ^LdapURL u
+                                                                                   ^{:tag (Hashtable ? ?)} env]
+    (let [dn (.getDN u)
+          host (.getHost u)
+          port (.getPort u)
+          ctx (LdapCtx. dn host port env (.useSsl u))]
+      (.setDomainName ctx domain)
+      (.setProviderUrl ctx url)
+      ctx))
+
+  (method ^:private ^:static getUsingURLs :throws [NamingException] ^DirContext [^String/1 urls
+                                                                                 ^{:tag (Hashtable ? ?)} env]
+    (let [^:mutable ^NamingException ex nil]
+      (for-each [^String u urls]
+        (try
+          (return (LdapCtxFactory/getUsingURL u env))
+          (catch AuthenticationException e (throw e))
+          (catch NamingException e (set! ex e))))
+      (throw ex)))
+
+  (method ^:public ^:static createTypeNameAttr ^Attribute [^{:tag (Class ?)} cl]
+    (let [^{:tag (Vector String)} v (Vector. 10)
+          types (LdapCtxFactory/getTypeNames cl v)]
+      (when (> (alength types) 0)
+        (let [tAttr (BasicAttribute. (aget Obj/JAVA_ATTRIBUTES Obj/TYPENAME))]
+          (loop [^int i 0]
+            (when (< i (alength types)) (.add tAttr (aget types i)) (recur (unchecked-inc-int i))))
+          tAttr))))
+
+  (method ^:private ^:static getTypeNames ^String/1 [^{:tag (Class ?)} currentClass
+                                                     ^{:tag (Vector String)} v]
+    (LdapCtxFactory/getClassesAux currentClass v)
+    (let [^{:tag (array (Class ?))} members (.getInterfaces currentClass)]
+      (loop [^int i 0]
+        (when (< i (alength members))
+          (LdapCtxFactory/getClassesAux (aget members i) v)
+          (recur (unchecked-inc-int i))))
+      (let [ret (new String/1 (.size v))
+            ^:mutable ^int i 0]
+        (for-each [^String name v] (aset ret i name) (set! i (unchecked-inc-int i)))
+        ret)))
+
+  (method ^:private ^:static getClassesAux ^void [^:mutable ^{:tag (Class ?)} currentClass
+                                                  ^{:tag (Vector String)} v]
+    (when-not (.contains v (.getName currentClass)) (.addElement v (.getName currentClass)))
+    (set! currentClass (.getSuperclass currentClass))
+    (while (some? currentClass)
+      (LdapCtxFactory/getTypeNames currentClass v)
+      (set! currentClass (.getSuperclass currentClass)))))

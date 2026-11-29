@@ -1,18 +1,13 @@
 /*
- * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F7 (write-ahead)"): jrt's
- * java.nio.DirectByteBufferR, in place of the JDK build's (generated from Direct-X-Buffer.java.template,
- * over memory addressed through Unsafe, which the Go build has not): a direct buffer of the Go
- * build is a heap buffer, its bytes a byte array, that is a MappedByteBuffer as the JDK's direct
- * buffers are (ByteBuffer.allocateDirect: no file; FileChannel.map: a file's region copied,
- * jdk.internal.jrt.HostFileChannels.Mapping). isDirect() answers false: the code that reads a
- * direct buffer through its address (jdk26u's isDirect branches) reads it as a heap buffer.
- * Derived mechanically from the JDK build's HeapByteBufferR.java (jdk26u at baf63fb,
+ * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F7 (write-ahead)"; doc/classes/JAVA-CONFORMANCE-SURVEY.md,
+ * "As built: java-world-1129"): jrt's java.nio.DirectByteBufferR, in place of the JDK build's (generated from
+ * Direct-X-Buffer.java.template): a read-only direct buffer of native memory, DirectByteBuffer's (its header). Derived
+ * mechanically from the JDK build's HeapByteBufferR.java (jdk26u at baf63fb,
  * make/modules/java.base/gensrc/GensrcBuffer.gmk from
  * src/java.base/share/classes/java/nio/Heap-X-Buffer.java.template; Copyright (c) Oracle and/or
- * its affiliates, GPL 2 with the Classpath Exception: LICENSE.md) by
- * the derivation "As built: F7 (write-ahead)" records: the class renamed, its superclass
- * MappedByteBuffer, the mapping passed to every buffer made from it, slice, duplicate and compact
- * returning a MappedByteBuffer.
+ * its affiliates, GPL 2 with the Classpath Exception: LICENSE.md) by test/jrt/derive.ae: the class renamed, its one
+ * constructor jdk26u's for duplicates and slices, slice, duplicate and compact returning a MappedByteBuffer, the heap
+ * buffer's array accesses mem's, heapSegment refused as jdk26u's.
  */
 package java.nio;
 
@@ -22,7 +17,6 @@ import jdk.internal.foreign.MemorySessionImpl;
 import jdk.internal.foreign.SegmentFactories;
 import jdk.internal.vm.annotation.ForceInline;
 import java.util.Objects;
-import jdk.internal.jrt.HostFileChannels;
 
 /**
 
@@ -60,82 +54,46 @@ class DirectByteBufferR
 
 
 
-    DirectByteBufferR(int cap, int lim, MemorySegment segment) {            // package-private
-
-
-
-
-
-
-
-
-        super(cap, lim, segment);
-        this.isReadOnly = true;
-
-    }
-
-    DirectByteBufferR(byte[] buf, int off, int len, MemorySegment segment) { // package-private
-
-
-
-
-
-
-
-
-        super(buf, off, len, segment);
-        this.isReadOnly = true;
-
-    }
-
-    protected DirectByteBufferR(byte[] buf,
-                                   int mark, int pos, int lim, int cap,
-                                   int off, MemorySegment segment,
-                                   HostFileChannels.Mapping mapping)
+    // For duplicates and slices (DirectByteBuffer's)
+    //
+    protected DirectByteBufferR(DirectByteBuffer db,         // package-private
+                                int mark, int pos, int lim, int cap,
+                                int off, MemorySegment segment)
     {
-
-
-
-
-
-
-
-
-        super(buf, mark, pos, lim, cap, off, segment, mapping);
+        super(db, mark, pos, lim, cap, off, segment);
         this.isReadOnly = true;
-
     }
 
     public MappedByteBuffer slice() {
         int pos = this.position();
         int lim = this.limit();
         int rem = (pos <= lim ? lim - pos : 0);
-        return new DirectByteBufferR(hb,
+        return new DirectByteBufferR(this,
                                         -1,
                                         0,
                                         rem,
                                         rem,
-                                        pos + offset, segment, mapping);
+                                        pos + offset, segment);
     }
 
     @Override
     public MappedByteBuffer slice(int index, int length) {
         Objects.checkFromIndexSize(index, length, limit());
-        return new DirectByteBufferR(hb,
+        return new DirectByteBufferR(this,
                                         -1,
                                         0,
                                         length,
                                         length,
-                                        index + offset, segment, mapping);
+                                        index + offset, segment);
     }
 
     public MappedByteBuffer duplicate() {
-        return new DirectByteBufferR(hb,
+        return new DirectByteBufferR(this,
                                         this.markValue(),
                                         this.position(),
                                         this.limit(),
                                         this.capacity(),
-                                        offset, segment, mapping);
+                                        offset, segment);
     }
 
     public ByteBuffer asReadOnlyBuffer() {
@@ -360,7 +318,7 @@ class DirectByteBufferR
 
 
     byte _get(int i) {                          // package-private
-        return hb[i];
+        return mem[i];
     }
 
     void _put(int i, byte b) {                  // package-private
@@ -734,7 +692,8 @@ class DirectByteBufferR
                                           long length,
                                           boolean readOnly,
                                           MemorySessionImpl bufferScope) {
-        return SegmentFactories.arrayOfByteSegment(base, offset, length, readOnly, bufferScope);
+        // Direct buffers are not backed by an array.
+        throw new UnsupportedOperationException();
     }
 
 

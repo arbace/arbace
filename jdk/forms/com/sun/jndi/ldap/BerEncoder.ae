@@ -1,0 +1,285 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/BerEncoder.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(java.nio.charset StandardCharsets))
+
+(defclass ^:public ^:final BerEncoder
+  :extends Ber
+
+  (field ^:private ^int curSeqIndex)
+
+  (field ^:private ^int/1 seqOffset)
+
+  (field ^:private ^:static ^:final ^int INITIAL_SEQUENCES 16)
+
+  (field ^:private ^:static ^:final ^int DEFAULT_BUFSIZE 1024)
+
+  (field ^:private ^:static ^:final ^int BUF_GROWTH_FACTOR 8)
+
+  (constructor ^:public [this] (this. DEFAULT_BUFSIZE))
+
+  (constructor ^:public [this ^int bufsize]
+    (set! (.-buf this) (new byte/1 bufsize))
+    (set! (.-bufsize this) bufsize)
+    (set! (.-offset this) 0)
+    (set! seqOffset (new int/1 INITIAL_SEQUENCES))
+    (set! curSeqIndex 0))
+
+  (method ^:public reset ^void [this]
+    (while (> (.-offset this) 0)
+      (aset (.-buf this) (set! (.-offset this) (unchecked-dec-int (.-offset this))) 0))
+    (while (> curSeqIndex 0) (aset seqOffset (set! curSeqIndex (unchecked-dec-int curSeqIndex)) 0)))
+
+  (method ^:public getDataLen ^int [this] (.-offset this))
+
+  (method ^:public getBuf ^byte/1 [this]
+    (when-not (== curSeqIndex 0)
+      (throw (IllegalStateException. "BER encode error: Unbalanced SEQUENCEs.")))
+    (.-buf this))
+
+  (method ^:public getTrimmedBuf ^byte/1 [this]
+    (let [len (.getDataLen this)
+          trimBuf (new byte/1 len)]
+      (System/arraycopy (.getBuf this) 0 trimBuf 0 len)
+      trimBuf))
+
+  (method ^:public beginSeq ^void [this ^int tag]
+    (when (>= curSeqIndex (alength seqOffset))
+      (let [seqOffsetTmp (new int/1 (unchecked-multiply-int (alength seqOffset) 2))]
+        (loop [^int i 0]
+          (when (< i (alength seqOffset))
+            (aset seqOffsetTmp i (aget seqOffset i))
+            (recur (unchecked-inc-int i))))
+        (set! seqOffset seqOffsetTmp)))
+    (.encodeByte this tag)
+    (aset seqOffset curSeqIndex (.-offset this))
+    (.ensureFreeBytes this 3)
+    (set! (.-offset this) (unchecked-add-int (.-offset this) 3))
+    (set! curSeqIndex (unchecked-inc-int curSeqIndex)))
+
+  (method ^:public endSeq :throws [Ber$EncodeException] ^void [this]
+    (set! curSeqIndex (unchecked-dec-int curSeqIndex))
+    (when (< curSeqIndex 0)
+      (throw (IllegalStateException. "BER encode error: Unbalanced SEQUENCEs.")))
+    (let [start (unchecked-add-int (aget seqOffset curSeqIndex) 3)
+          len (unchecked-subtract-int (.-offset this) start)]
+      (cond
+        (<= len 0x7f)
+          (do
+            (.shiftSeqData this start len -2)
+            (aset (.-buf this) (aget seqOffset curSeqIndex) (unchecked-byte len)))
+        (<= len 0xff)
+          (do
+            (.shiftSeqData this start len -1)
+            (aset (.-buf this) (aget seqOffset curSeqIndex) (unchecked-byte 0x81))
+            (aset (.-buf this)
+                  (unchecked-add-int (aget seqOffset curSeqIndex) 1)
+                  (unchecked-byte len)))
+        (<= len 0xffff)
+          (do
+            (aset (.-buf this) (aget seqOffset curSeqIndex) (unchecked-byte 0x82))
+            (aset (.-buf this)
+                  (unchecked-add-int (aget seqOffset curSeqIndex) 1)
+                  (unchecked-byte (bit-shift-right-int len 8)))
+            (aset (.-buf this)
+                  (unchecked-add-int (aget seqOffset curSeqIndex) 2)
+                  (unchecked-byte len)))
+        (<= len 0xffffff)
+          (do
+            (.shiftSeqData this start len 1)
+            (aset (.-buf this) (aget seqOffset curSeqIndex) (unchecked-byte 0x83))
+            (aset (.-buf this)
+                  (unchecked-add-int (aget seqOffset curSeqIndex) 1)
+                  (unchecked-byte (bit-shift-right-int len 16)))
+            (aset (.-buf this)
+                  (unchecked-add-int (aget seqOffset curSeqIndex) 2)
+                  (unchecked-byte (bit-shift-right-int len 8)))
+            (aset (.-buf this)
+                  (unchecked-add-int (aget seqOffset curSeqIndex) 3)
+                  (unchecked-byte len)))
+        :else (throw (Ber$EncodeException. "SEQUENCE too long")))))
+
+  (method ^:private shiftSeqData ^void [this ^int start ^int len ^int shift]
+    (when (> shift 0) (.ensureFreeBytes this shift))
+    (System/arraycopy (.-buf this) start (.-buf this) (unchecked-add-int start shift) len)
+    (set! (.-offset this) (unchecked-add-int (.-offset this) shift)))
+
+  (method ^:public encodeByte ^void [this ^int b]
+    (.ensureFreeBytes this 1)
+    (aset (.-buf this)
+          (let [old-1 (.-offset this)]
+            (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+            old-1)
+          (unchecked-byte b)))
+
+  (method ^:public encodeInt ^void [this ^int i] (.encodeInt this i 0x02))
+
+  (method ^:public encodeInt ^void [this ^:mutable ^int i ^int tag]
+    (let [mask (unchecked-int 0xff800000)
+          ^:mutable ^int intsize 4]
+      (while (and (or (== (bit-and-int i mask) 0) (== (bit-and-int i mask) mask)) (> intsize 1))
+        (set! intsize (unchecked-dec-int intsize))
+        (set! i (bit-shift-left-int i 8)))
+      (.encodeInt this i tag intsize)))
+
+  (method ^:private encodeInt ^void [this ^:mutable ^int i ^int tag ^:mutable ^int intsize]
+    (when (> intsize 4) (throw (IllegalArgumentException. "BER encode error: INTEGER too long.")))
+    (.ensureFreeBytes this (unchecked-add-int 2 intsize))
+    (aset (.-buf this)
+          (let [old-2 (.-offset this)]
+            (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+            old-2)
+          (unchecked-byte tag))
+    (aset (.-buf this)
+          (let [old-3 (.-offset this)]
+            (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+            old-3)
+          (unchecked-byte intsize))
+    (let [mask (unchecked-int 0xff000000)]
+      (while (> (let [old-4 intsize] (set! intsize (unchecked-dec-int intsize)) old-4) 0)
+        (aset (.-buf this)
+              (let [old-5 (.-offset this)]
+                (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                old-5)
+              (unchecked-byte (bit-shift-right-int (bit-and-int i mask) 24)))
+        (set! i (bit-shift-left-int i 8)))))
+
+  (method ^:public encodeBoolean ^void [this ^boolean b]
+    (.encodeBoolean this b BerEncoder/ASN_BOOLEAN))
+
+  (method ^:public encodeBoolean ^void [this ^boolean b ^int tag]
+    (.ensureFreeBytes this 3)
+    (aset (.-buf this)
+          (let [old-6 (.-offset this)]
+            (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+            old-6)
+          (unchecked-byte tag))
+    (aset (.-buf this)
+          (let [old-7 (.-offset this)]
+            (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+            old-7)
+          0x01)
+    (aset (.-buf this)
+          (let [old-8 (.-offset this)]
+            (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+            old-8)
+          (if b (unchecked-byte 0xff) (unchecked-byte 0x00))))
+
+  (method ^:public encodeString :throws [Ber$EncodeException] ^void [this ^String str
+                                                                     ^boolean encodeUTF8]
+    (.encodeString this str BerEncoder/ASN_OCTET_STR encodeUTF8))
+
+  (method ^:public encodeString :throws [Ber$EncodeException] ^void [this ^String str ^int tag
+                                                                     ^boolean encodeUTF8]
+    (.encodeByte this tag)
+    (let [^:mutable ^int i 0
+          ^:mutable ^int count 0
+          ^:mutable ^byte/1 bytes nil]
+      (cond
+        (nil? str) (set! count 0)
+        encodeUTF8
+          (do (set! bytes (.getBytes str StandardCharsets/UTF_8)) (set! count (alength bytes)))
+        :else
+          (do (set! bytes (.getBytes str StandardCharsets/ISO_8859_1)) (set! count (alength bytes))))
+      (.encodeLength this count)
+      (.ensureFreeBytes this count)
+      (while (< i count)
+        (aset (.-buf this)
+              (let [old-9 (.-offset this)]
+                (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                old-9)
+              (aget bytes i))
+        (set! i (unchecked-inc-int i)))))
+
+  (method ^:public encodeOctetString :throws [Ber$EncodeException] ^void [this ^byte/1 tb ^int tag
+                                                                          ^int tboffset ^int length]
+    (.encodeByte this tag)
+    (.encodeLength this length)
+    (when (> length 0)
+      (.ensureFreeBytes this length)
+      (System/arraycopy tb tboffset (.-buf this) (.-offset this) length)
+      (set! (.-offset this) (unchecked-add-int (.-offset this) length))))
+
+  (method ^:public encodeOctetString :throws [Ber$EncodeException] ^void [this ^byte/1 tb ^int tag]
+    (.encodeOctetString this tb tag 0 (alength tb)))
+
+  (method ^:private encodeLength :throws [Ber$EncodeException] ^void [this ^int len]
+    (.ensureFreeBytes this 4)
+    (cond
+      (< len 128)
+        (aset (.-buf this)
+              (let [old-10 (.-offset this)]
+                (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                old-10)
+              (unchecked-byte len))
+      (<= len 0xff)
+        (do
+          (aset (.-buf this)
+                (let [old-11 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-11)
+                (unchecked-byte 0x81))
+          (aset (.-buf this)
+                (let [old-12 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-12)
+                (unchecked-byte len)))
+      (<= len 0xffff)
+        (do
+          (aset (.-buf this)
+                (let [old-13 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-13)
+                (unchecked-byte 0x82))
+          (aset (.-buf this)
+                (let [old-14 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-14)
+                (unchecked-byte (bit-shift-right-int len 8)))
+          (aset (.-buf this)
+                (let [old-15 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-15)
+                (unchecked-byte (bit-and-int len 0xff))))
+      (<= len 0xffffff)
+        (do
+          (aset (.-buf this)
+                (let [old-16 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-16)
+                (unchecked-byte 0x83))
+          (aset (.-buf this)
+                (let [old-17 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-17)
+                (unchecked-byte (bit-shift-right-int len 16)))
+          (aset (.-buf this)
+                (let [old-18 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-18)
+                (unchecked-byte (bit-shift-right-int len 8)))
+          (aset (.-buf this)
+                (let [old-19 (.-offset this)]
+                  (set! (.-offset this) (unchecked-inc-int (.-offset this)))
+                  old-19)
+                (unchecked-byte (bit-and-int len 0xff))))
+      :else (throw (Ber$EncodeException. "string too long"))))
+
+  (method ^:public encodeStringArray :throws [Ber$EncodeException] ^void [this ^String/1 strs
+                                                                          ^boolean encodeUTF8]
+    (when (some? strs)
+      (loop [^int i 0]
+        (when (< i (alength strs))
+          (.encodeString this (aget strs i) encodeUTF8)
+          (recur (unchecked-inc-int i))))))
+
+  (method ^:private ensureFreeBytes ^void [this ^int len]
+    (when (< (unchecked-subtract-int (.-bufsize this) (.-offset this)) len)
+      (let [^:mutable newsize (unchecked-multiply-int (.-bufsize this) BUF_GROWTH_FACTOR)]
+        (when (< (unchecked-subtract-int newsize (.-offset this)) len)
+          (set! newsize (unchecked-add-int newsize len)))
+        (let [newbuf (new byte/1 newsize)]
+          (System/arraycopy (.-buf this) 0 newbuf 0 (.-offset this))
+          (set! (.-buf this) newbuf)
+          (set! (.-bufsize this) newsize))))))
