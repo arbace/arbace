@@ -14526,3 +14526,81 @@ n/a candidate (for the user):
 
 Left: none of the area's rows; cpp23/ext-floating12.C passes alone in the harness, its timeout at 6 threads under the host's load the
 light tier's GOMEMLIMIT's (above), and cpp0x/variadic-alias6.C's line 19 is the n/a candidate above.
+
+## As built: cpp-tmpl-a, CTAD, concepts, class-type NTTPs and lambdas through templates (2026-11-29; branch `cpp-tmpl-a-1129` from mac/cpp-sema-inst-1129 `143c5b83b`)
+
+C++'s last template rows, one of two agents (cpp-tmpl-b-1129 takes variadics, alias templates, instantiation and the parser's rows):
+part (5)'s and (6)'s "Left" rows of cpp-sema-inst in this area and cpp-sema-rest4's cpp23/explicit-obj-lambda10.C, triaged by the dm
+tool at the base, each rule probed with its valid forms beside the invalid (.tmp/p/). Each rule from the standard's text, GCC's
+messages for their words only; arbace/cpp/sema.ae, arbace/cpp/template.ae, arbace/repr/cpp/diag.ae:
+
+- Init-captures (`62f667744`): [expr.prim.lambda.capture]/6 declares `auto ts (args...);` for a parenthesized init-capture, whose
+  expression-list [dcl.type.auto.deduct]/2 requires to be a single assignment-expression: a pack expansion expanding to none or to
+  several ([temp.variadic]/8) is ill-formed, "invalid initializer for lambda init-capture" (cx-init-capture-other!; cpp1y/lambda-init15a.C's
+  f() and f(1,2)); a parenthesized init-capture of one expression is now an init-capture (direct-initialization), not the slice's
+  refusal. An init-capture pack, `...args = e`, declares `auto ...args = e;` ([temp.variadic]/5), each element deduced from its element
+  of the expansion ([dcl.type.auto.deduct]/4), then left to the slice as before; an init-capture by copy deduced from an overload set
+  of function templates whose written arguments each determine a specialization ([temp.arg.explicit]/2-4), two or more, has no type
+  to deduce from and no target to select one by ([temp.deduct.call]/6, [over.over]/1): "unable to deduce 'auto'"
+  (cx-init-capture-fnset!, template.ae's explicit-args-sure-full?; cpp2a/lambda-pack-init7.C's `[...args = forward<Args>]`).
+- Class-type non-type parameters (`62f667744`): a non-type parameter declared with a placeholder for a deduced class type, `template<C
+  c>` ([temp.param]/6, [dcl.type.class.deduct]/1), is {:k :auto :ctad tid} (param-type's cx-ctad-placeholder, its class template looked
+  up past the use's cutoff: the template's declaration wrote it), and each argument's type is the one class template argument deduction
+  gives the invented `T x = E;`, copy-initialization ([temp.arg.nontype]/1; cx-ctad-nttp-type): for an integer literal, a class's
+  `A<0>{}`, or a name of a template parameter object or constexpr variable -- the deduction's refusal the error (cpp2a/nontype-class49.C's
+  X<1> whose one guide is explicit). The copy deduction candidate the slice could not build (`template<int> struct Test`, an unnamed
+  parameter) is built for one argument of a specialization of C or of a class derived from one specialization ([over.match.class.deduct]/1.3,
+  [temp.deduct.call]/4.3); a template parameter object of a specialization `Test<0>{}` is declared with its type as written, not
+  deduced from its initializer; a non-type parameter's name in a template template parameter's template-id, `T<U>` of `template<template<int>
+  class T, int U>`, is the value it stands for ([temp.arg.nontype]/1), so the partial specialization `v<T<Ts>, T>` is registered and
+  matched (template-id; before, no partial of that form was registered, for class and variable templates alike), and a template
+  parameter object bound to a non-type parameter's name is that object (cpp2a/nontype-class51.C's specialize_value<T, A>).
+- A string literal operator template ([lex.ext]/5): its suffix naming literal operator templates alone, each of one non-type parameter
+  declared with a placeholder for a deduced class type, the literal is a template argument only when CTAD gives its type from it; every
+  deduction failing surely, the literal is `operator ""X(str, len)`, which no such template takes: the first deduction's refusal
+  (udl-str-ctad-check!; cpp2a/udlit-class-nttp-ctad-neg.C).
+- CTAD's guides (`62f667744`): a constructor with a placeholder parameter, `B(T, auto... xs)`, is an abbreviated function template
+  ([dcl.fct]/22) whose invented parameters follow the class's in its guide ([over.match.class.deduct]/1.1.1; ctor-nodes); its trailing
+  requires-clause names its function parameters ([basic.scope.param]/1), declared there with the deduced types, a function parameter
+  pack as sema's :varpack: a parameter is no constant, so an atom reading one is no constant expression ([temp.constr.atomic]/3,
+  [expr.const]/5.9), reported at the atom, and the guide not viable (cpp2a/concepts-ctad4.C's B and C; A's `sizeof...(xs) != 0` holds).
+  P2082R1's aggregate pack elements ([over.match.class.deduct]/1.5, /1.8): a non-trailing base pack expansion corresponds to no item, its
+  pack deduced empty (C2<U, T...> : T... from {[]{ return 1; }}); a trailing one takes the remaining items, P deduced from a base
+  `B<P...>`'s item and from each remaining item at its position: two different classes for one element conflict ([temp.deduct.type]/2),
+  no candidate (cx-aggr-trailing-pack; cpp2a/class-deduction-aggr3.C's f3, "operator Y not considered").
+- Lambdas through templates (`62f667744`): a built-in binary operator's operands of types it does not take ([expr.add]/1-2, [expr.mul]/2
+  and the others, std::nullptr_t's among them) are a sure substitution failure in a constraint (sure-failure?), so a generic lambda's
+  `requires requires (T t, U u, V v) { t + u + v; }` for nullptr is surely not satisfied (cpp2a/concepts-lambda16.C, all six; the
+  closure's unsatisfied call operator reported at the call, not where the callee's analysis left the checker); `&C::f` of explicit
+  object member function templates alone converts to a pointer to function ([expr.unary.op]/3, [over.over]/1), every template surely
+  without a specialization of the target type an error, a P of reference type against an A of none failing the deduction
+  ([temp.deduct.funcaddr]/1, [temp.deduct.type]/8; fnaddr-sure-none?; cpp23/explicit-obj-lambda10.C's `[](this auto&& self)` for
+  int (*)(int); GCC deduces Self&& from int& as from a call, so a reference against a reference is not judged).
+- Unevaluated lambdas (`dfb6b9fd1`): a closure type is each lambda-expression's own ([expr.prim.lambda.closure]/1), so two
+  declarations of a function whose parameter types name `decltype([] { })` declare two functions (diag.ae's decl-class compares no
+  signature so written: no "redefinition"), and two declarations of one parameter-type-list whose return types are two closure types
+  ambiguate ([over.load]/2.1 with [basic.link]/11; sema's "ambiguating new declaration", the closure's identity its key):
+  cpp2a/lambda-uneval6.C, and by these cpp2a/lambda-uneval12.C (spam<int>'s parameter type a closure type, its static_assert judged).
+
+Checks (the user's "avoid redundancy and unnecessary tests": the candidates and the recorded passes the rules can reach, no full
+regression; `bin/repr-cpp dg --corpus dg-error --front native --only LIST` from a detached run worktree at the branch's head, outside
+the heavy lock, one run at a time): b1 at `62f667744`, 570 files (the 10 candidates and the 560 recorded passes in the area's
+directories -- concepts, class deduction, class-type NTTPs, udlit, lambdas, explicit object -- or whose text holds a requires, a
+template template parameter of a non-type parameter, an init-capture pack or an explicit object parameter), 4 threads under a load of
+35 to 50, 19 minutes: 9 gained, 2 lost to 300 s timeouts (cpp23/ext-floating12.C, cpp2a/concepts-pr67774.C: the latter 2 min 19 s in
+the dm tool alone, its diagnostics right); b2 at `dfb6b9fd1`, 10 files (lambda-uneval6.C, the 7 recorded passes whose text holds
+`decltype([`, the two timeouts), 2 threads: 2 gained (lambda-uneval6.C, lambda-uneval12.C), none lost, both timeouts passing. The dg
+negative control _control/dg/dr2082-vs-dr1423 run at the end (below). 11 rows in test/cpp/sema-pass-tmpl-a.txt.
+
+Left in the area (read, not done; each its cause): cpp1z/class-deduction14.C (the user guide's return type
+`std::iterator_traits<int>::value_type` names no member of a header's class: the checker trusts no header class's missing member
+-- a dropped declaration of the slice would look the same -- so the guide's drop stays unsure; a header instance's definition known
+whole, every partial specialization a sure miss and no declaration dropped, would make it sure, with a wide reach not measured here);
+cpp2a/lambda-uneval22.C (C++17's [basic.link]/8, a function whose type uses a type without linkage odr-used and not defined: the
+checker records no odr-use of a function, cpp-sema-rest4's cpp2a/linkage-1.C class); cpp0x/lambda/lambda-sfinae1.C (a lambda in a
+template argument list before C++20, the parser's: cpp-tmpl-b's area). The other counted rows the triage found here are n/a by the
+user's earlier decisions (cpp1z/class-deduction70.C, cpp2a/concepts-memfun-err.C, concepts-placeholder6.C, nontype-class46.C:
+test/cpp/divergences-dg.edn's clang-only rows) or outside the area (cpp2a/spaceship-sfinae3.C, spaceship-synth9.C: defaulted
+comparisons).
+
+n/a candidates: none.
