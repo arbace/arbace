@@ -905,7 +905,10 @@
                    ;; class), no substitution failure: reported at the operand, its candidates' explanations with it, the member's
                    ;; type then erroneous (dependent, so its uses say nothing more); cpp0x/error4.C's `typedef
                    ;; decltype(get<T>(declval<T>())) type;` for S<X>)
-                   (when (and (checking?) (not (cx-subst?)) (sure-failure? e) *on-refusal* (not (:cx/reported (ex-data e)))
+                   (when (and (checking?) (not (cx-subst?)) *on-refusal* (not (:cx/reported (ex-data e)))
+                              ;; (cpp-sema-inst: a call of a class object no operator() takes, [over.call.object]/1, as the
+                              ;; hypothetical instantiation's: cpp0x/sfinae24.C's val<const F>()() of a non-const operator())
+                              (or (sure-failure? e) (re-find #"^codegen: no match for call to an object of class" (str (ex-message e))))
                               (loop [s scope]
                                 (cond (nil? s) false
                                       (:fn-type s) false
@@ -3830,7 +3833,7 @@
     t))
 
 (declare cx-friend-member-access! cx-friend-class-ns! cx-tparam-access! cx-elab-decl-scope cx-friend-fn-ident!)
-(declare cx-tinst-member-type-access! cx-alias-member-access! cx-base-type-access! cx-member-tparam-access!) ; queue 506
+(declare cx-tinst-member-type-access! cx-alias-member-access! cx-base-type-access! cx-member-tparam-access! cx-inst-tparam-defaults!) ; queue 506
 
 (def ^:dynamic *class-ids* nil) ; cpp-tzdb: an atom {[class-id name] id}: the nested classes a remade instance reuses
 (declare cx-plain-class? cx-non-literal cx-defaulted-not-constexpr)
@@ -4384,7 +4387,8 @@
       (if (checking?)
         (try (when-not retry?
                (cx-tparam-access! scope n) ; (queue 502: a namespace-scope template's parameters' access)
-               (cx-member-tparam-access! scope n)) ; (queue 506: a member template's parameters' access)
+               (cx-member-tparam-access! scope n) ; (queue 506: a member template's parameters' access)
+               (cx-inst-tparam-defaults! scope n))
              (declare!)
              (catch arbace.lang.ExceptionInfo e
                (if-let [r (when-not (:cls scope) (cx-sure-incomplete-refusal n nil e))]
@@ -12081,6 +12085,22 @@
               :let [qt (str (get-in bs [:type :qualType]))]
               :when (and (not (:isPackExpansion bs)) (str/includes? qt "::"))]
         (cx-qual-type-access! scope qt (if (:range bs) bs n) {:records rs} (constantly true))))))
+
+(defn- cx-inst-tparam-defaults!
+  "cpp-sema-inst (the checker): [temp.inst]/3 with [temp.res.general]/6, a member function template of a class template's
+  specialization of concrete arguments: a type parameter's default argument that names none of the member template's own
+  parameters is instantiated with the class's declaration, its decltype's sure error the program's (decltype-of reports it in
+  the specialization's scope): cpp0x/sfinae24.C's `template<typename R = decltype(val<const F>()())> R f() const;` in Bind<F1>."
+  [scope n]
+  (when (and (checking?) *on-refusal* (= :class (:kind scope)) (:cls scope) (not (header-node? n)) (= "FunctionTemplateDecl" (:kind n)))
+    (let [c (abi/cls (:cls scope))]
+      (when (and (seq (:targs c)) (not (:header c)) (not (dt-dependent? (:targs c))))
+        (let [own (set (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) (:name %)) (:inner n)))]
+          (doseq [p (:inner n) :when (= "TemplateTypeParmDecl" (:kind p))
+                  :let [qt (some #(when (= "TemplateArgument" (:kind %)) (get-in % [:type :qualType])) (:inner p))]
+                  :when (and (string? qt) (str/includes? qt "decltype")
+                             (not-any? own (re-seq #"[A-Za-z_][A-Za-z_0-9]*" qt)))]
+            (try (resolve-type scope qt) (catch arbace.lang.ExceptionInfo _ nil))))))))
 
 (defn- cx-member-tparam-access!
   "Queue 506: a member template `n` of the class whose scope is `scope`: a type parameter's default and a non-type
