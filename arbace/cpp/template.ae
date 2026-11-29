@@ -5509,6 +5509,35 @@
             (sema/*on-refusal* (ex-info (str "codegen: explicit instantiation of '" fname "' matches no template declaration")
                                         {:codegen/refused :template})
                                n))]
+    ;; (cpp-sema-inst, the checker: [temp.explicit]/4 and /7 with [temp.deduct.decl]/1, the explicit instantiation of a member
+    ;; template of a main file's complete class that is no template's specialization, `template void X::foo(int) const;`: no
+    ;; member template of that name whose deduction from the written type succeeds -- its cv-qualifier the declaration's
+    ;; too, the explicit arguments of its parameters' kinds -- is GCC's "does not match any template declaration";
+    ;; template/spec12.C, spec14.C's `template void Z::foo<b>();` of foo<T1>)
+    (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) ft (abi/fn? ft) (not phm)
+               (re-find #"::" text) (not (re-find #"\b(auto|decltype)\b|&&" (str fts))))
+      (when-let [cid (try (explicit-qualifier scope text fname) (catch Exception _ nil))]
+        (let [c (abi/cls cid)
+              ms (when (and c (:complete c) (not (:defining c)) (not (:header c)) (not (:tmpl c)) (not (:targs c)) (empty? (:bases c)) (not= fname (:name c)))
+                   (seq (.get ^java.util.HashMap (:names (:scope c)) fname)))
+              cq? (fn [q] (boolean (re-find #"\)\s*const\b[^()]*$" (str q))))
+              d (atom false)]
+          (when (and ms (every? #(and (= :tmpl (:e %)) (= :fn (:tk %))) ms))
+            (let [ok (some (fn [e]
+                             (let [t (tmpl (:id e))]
+                               (and t (not-any? :pack (:params t))
+                                    (= (cq? (get-in (:pattern t) [:type :qualType])) (cq? fts))
+                                    (try (let [ex (if targs (explicit-args t targs (:scope c)) [])
+                                               b (atom (into {} (map-indexed vector ex)))]
+                                           (boolean (and (deduce-type b (:id t) (sym-sig t) ft) (finish-deduction t @b))))
+                                         (catch arbace.lang.ExceptionInfo x
+                                           (when-not (or (:cx/sure-drop (ex-data x)) (:cx/constraint-false (ex-data x))) (reset! d true))
+                                           false)))))
+                           ms)]
+              (when (and (not ok) (not @d) (every? #(not-any? :pack (:params (tmpl (:id %)))) ms))
+                (sema/*on-refusal* (ex-info (str "codegen: explicit instantiation of '" fname "' matches no template declaration")
+                                            {:codegen/refused :template})
+                                   n)))))))
     ;; (queue 367, the code generator: of several, the most specialized, as an explicit specialization's ([temp.deduct.decl]/2,
     ;; [temp.func.order]): <ostream>'s operator<<(basic_ostream<char, _Traits>&, char) over the primary's for `template
     ;; ostream& operator<<(ostream&, char);`)
