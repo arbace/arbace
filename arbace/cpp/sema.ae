@@ -3362,7 +3362,7 @@
                             (:unavailable f) (assoc :unavailable true)
                             ;; an out-of-line `= default` definition (G5c: nested_exception::~nested_exception() noexcept = default
                             ;; in nested_exception.cc): defined here, not inline, the class's key function
-                            (and (:defaulted f) (not (header-node? n))) (assoc :defaulted true :out-of-line-default true)
+                            (and (:defaulted f) (not (header-node? n))) (assoc :defaulted true :out-of-line-default true :cx-default-node n)
                             ;; (cpp-rt-own2: a header's out-of-line `= default` definition, user-provided and so not trivial,
                             ;; [dcl.fct.def.default]/5, defined where used as an inline function's, linkonce_odr: <experimental/bits/
                             ;; fs_path.h>'s `inline path::path(const path&) = default;`, `inline path::~path() = default;` and its
@@ -5584,6 +5584,18 @@
                            (not= (abi/unq rf) (abi/unq rg))
                            (not (and (abi/class? (abi/unq rf)) (abi/class? (abi/unq rg)) (= (class-id (abi/unq rf)) (class-id (abi/unq rg))))))
                   (report (str "conflicting return type specified for '" (:name f) "'")))))))
+        ;; (cpp-sema-inst (6): [except.spec]/8, a function overriding a virtual function whose exception specification is
+        ;; non-throwing has a non-throwing one too: an instance's member whose noexcept-specifier evaluates surely to false
+        ;; -- `noexcept(W<B>::t)` of W<false> --, GCC's "looser exception specification on overriding virtual function", at the
+        ;; overrider (the main file's non-template classes are diag.ae's exception-specs'); cpp0x/noexcept83.C's derived2<false>)
+        (when (and g (= :method (:kind f)) (:tmpl c) (or (:noexcept g) (:nx (:ty g))) (not (:noexcept f)) (not (:deleted f)) (:cx-nx-qt f) (:cx-nx-scope f))
+          (let [qt (str (:cx-nx-qt f))
+                [_ e] (re-find #"\bnoexcept\s*\((.*)\)\s*$" (str/replace qt #"\s*(->.*|override|final)\s*$" ""))
+                x (when e (cx-dt-node (str "noexcept:" (str/replace e #"\s+" ""))))
+                v (when (map? x) (try (ce-try (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope (:cx-nx-scope f)} x))))
+                                      (catch arbace.lang.ExceptionInfo _ nil)))]
+            (when (and (map? v) (= :int (:op v)) (zero? (long (:v v))))
+              (report (str "looser exception specification on overriding virtual function '" (:name f) "'")))))
         (cond (and g (:cx-final g)) (report (str "virtual function '" (:name f) "' overriding final function"))
               (and ov (nil? g)) (report (str "'" (:name f) "' marked 'override', but does not override"))
               (and fi (nil? g) (not (:virtual f))) (report (str "'" (:name f) "' marked 'final', but is not virtual"))
@@ -5709,7 +5721,11 @@
                              (copy-ctor? g id) (:c (:to (first (:ps (:ty g))))) (not (header-node? (:node g))))
                     (*on-refusal* (ex-info (str "codegen: '" (:name g) "' is implicitly deleted because its declared type does not match the type of an implicit copy constructor")
                                            {:codegen/refused :defaulted})
-                                  (:node g))))))
+                                  (:node g))
+                    ;; (cpp-sema-inst (6): and defined as deleted, CWG 1331's resolution of [dcl.fct.def.default]/2 ("if it is
+                    ;; explicitly defaulted on its first declaration, it is defined as deleted"), so its use is ill-formed,
+                    ;; [dcl.fct.def.delete]/2: cpp0x/defaulted58.C's `w1 = w2` of W<M>)
+                    (upd-fn! x merge {:deleted true :deleted-sure true :deleted-why "its declared type does not match the implicit one's"})))))
           ;; (cpp-sema-misc, the checker: the copy assignment operator's alike, [dcl.fct.def.default]/2 before C++20 with
           ;; [class.copy.assign]/2: `S& operator=(const S&) = default;` where a member's copy assignment takes M&: cpp0x/defaulted53.C)
           _ (when (and (checking?) (< (long *cxx-year*) 20) (= assign-p (abi/lref t)) *on-refusal*)
@@ -5719,7 +5735,11 @@
                              (copy-assign? g id) (:c (:to (first (:ps (:ty g))))) (not (header-node? (:node g))))
                     (*on-refusal* (ex-info (str "codegen: '" (:name g) "' is implicitly deleted because its declared type does not match the type of an implicit copy assignment operator")
                                            {:codegen/refused :defaulted})
-                                  (:node g))))))]
+                                  (:node g))
+                    ;; (cpp-sema-inst (6): and defined as deleted, CWG 1331's resolution of [dcl.fct.def.default]/2 ("if it is
+                    ;; explicitly defaulted on its first declaration, it is defined as deleted"), so its use is ill-formed,
+                    ;; [dcl.fct.def.delete]/2: cpp0x/defaulted58.C's `w1 = w2` of W<M>)
+                    (upd-fn! x merge {:deleted true :deleted-sure true :deleted-why "its declared type does not match the implicit one's"})))))]
     (when-not (has-ctor-of? id copy-ctor?)
       (let [fid (implicit-fn! id :ctor (:name c) {:k :fn :ret abi/void :ps [ctor-p] :va false} :trivial (trivial-copy? id))]
         (when del (upd-fn! fid merge del))
@@ -20899,6 +20919,19 @@ protected:
                                              (catch arbace.lang.ExceptionInfo e
                                                (when (System/getenv "CPP_HDR_TRACE")
                                                  (binding [*out* *err*] (println "implicit member failed:" (:name (fnd id)) (:implicit (fnd id)) (:name (abi/cls (:cls (fnd id)))) (:header (abi/cls (:cls (fnd id)))) (.getMessage e))))
+                                               ;; (cpp-sema-inst (6): [dcl.fct.def.default]/5, a function explicitly defaulted after its first
+                                               ;; declaration is user-provided and defined where it is defaulted, "if such a function is
+                                               ;; implicitly defined as deleted, the program is ill-formed": a subobject's deleted member
+                                               ;; its definition calls is GCC's "use of deleted function", at the definition (a class
+                                               ;; template's member when its specialization's is defined, used); cpp0x/deleted17.C)
+                                               (when-let [[_ dn] (and (checking?) *on-refusal* (or (:out-of-line-default (fnd id)) (:ool-defaulted (fnd id))) (some-> (fnd id) :node)
+                                                                      (not (header-node? (:node (fnd id))))
+                                                                      (re-find #"call to a deleted function (\S+)" (str (.getMessage e))))]
+                                                 (*on-refusal* (ex-info (str "codegen: call to a deleted function " dn " (a function defaulted after its first declaration defined as deleted)")
+                                                                        {:codegen/refused :overload})
+                                                               (let [dn (or (:cx-default-node (fnd id)) (:node (fnd id)))]
+                                                                 ;; (at its declarator-id, not its template-head)
+                                                                 (if (get-in dn [:loc :offset]) {:range {:begin (:loc dn) :end (:loc dn)}} dn))))
                                                (if (or
                                                     ;; (queue 510, the checker: a defaulted == or <=> whose definition refuses
                                                     ;; is defined as deleted, [class.compare.default]/1-2, [class.eq]/2,
