@@ -13408,3 +13408,80 @@ checker refuses their bodies), cpp0x/inh-ctor19.C, expr/cond9.C, has-unique-obj-
 before the class's definition), conversion/pr58046.C and parse/access14.C (pointer-to-member and reference non-type arguments:
 templates'), cpp0x/pr58080.C, pr58674.C, pr61924.C (instances'). n/a candidate for the user: warn/Wshadow-5.C (`'bar' was not
 declared` after GCC rejects a block-scope function definition: GCC's recovery, which the standard does not define).
+
+## As built: cpp-sema-rest3, the own front end's non-template groups, third part (2026-11-29; branch `cpp-sema-rest3-1129` from mac/next `e807de821` with mac/cpp-sema-rest-1129 `edd3f1a30` merged)
+
+The counted clang-pass rows left after cpp-sema-rest's two parts (355 of the 453 candidates its triage listed, less its 73 and the rows
+the other round-4 branches' lists hold), beginning with cpp-sema-rest (2)'s "Left", then the lambda, initialization, conversion,
+overload and constant-evaluation groups and whatever single rows a rule from the standard's text closes. Triage from the dm tool's
+output at the head (.tmp/an/summ.txt, .tmp/an/g.*.out), each rule probed with its valid forms beside the invalid (.tmp/p/). Each rule
+the checker's alone (`checking?`) unless named; arbace/cpp/sema.ae, arbace/cpp/template.ae, arbace/repr/cpp/diag.ae,
+arbace/repr/cpp/parse.ae and arbace/repr/cpp/native.ae:
+
+- Overload resolution and conversions (`33b42321a`): [over.ics.rank]/3.3, two user-defined conversion sequences compared only when
+  they contain the same conversion function, an ambiguous one ([over.best.ics]/10) indistinguishable from any other (ics's :ufn,
+  better-ics?); a ref-qualified conversion function's implicit object parameter binding the object's value category
+  ([over.match.funcs]/4-5, cx-refq-viable?); before C++17 a direct-initialization from another class considers the constructors
+  ([dcl.init]/17.6.2 of C++14), an ambiguous choice the program's (cpp0x/overload-conv-3.C, -5.C).
+- Constant evaluation and literal types: a static_assert's trait judged against a class defined after it ([class.mem.general]/8,
+  :cx-def-b, *cx-sassert-at*; cpp1z/has-unique-obj-representations4.C); a constructor template counts as a constexpr constructor
+  only when constexpr ([basic.types]/10 of C++11; cpp0x/inh-ctor19.C); CWG 2096's literal unions (cpp0x/literal-type1.C); a
+  placeholder variable's deduced non-literal type in a constexpr function before C++23 (cx-nonlit-local!; cpp1z/constexpr-lambda15.C);
+  a deduced constexpr variable's non-literal type at the variable rather than the evaluation's temporary (cpp0x/constexpr-nonlit2.C);
+  __builtin_launder(p) evaluated as p ([ptr.launder]/3; diagnostic/constexpr3.C).
+- Lambdas: a constant's odr-use -- a reference bound to it, a member function call's object, `v.*pm` of no constant
+  ([basic.def.odr]/4-5, *cx-odr-obj*, the folded constant's :cx-odr) -- not captured (cpp0x/lambda/lambda-61135.C, lambda-const8.C),
+  and in a local class's member (cpp1y/pr91845.C); an array captured by copy, its elements copied each ([expr.prim.lambda.capture]/15;
+  lambda-errloc.C, lambda-err1.C); before C++20 no lambda in an unevaluated operand ([expr.prim.lambda]/2 of C++17; lambda-uneval2.C).
+- Explicit object member functions: a by-value explicit object parameter, and a reference one named in the body, analyzed as a
+  static function whose first parameter the object expression initializes ([dcl.fct]/6, [over.call.func]/3; resolve-overload*'s and
+  method-call's :xobj-val; cpp23/explicit-obj-by-value4.C, explicit-obj-diagnostics4.C, torture/accessor-fixits-9-xobj.C).
+- Initialization and declarations: volatile parameters keep their volatile ([dcl.fct]/5; expr/cond9.C); auto's inconsistent
+  deduction across one declaration ([dcl.spec.auto]/7 of C++17; cpp0x/auto3.C) and its std::initializer_list from mixed elements or
+  without <initializer_list> ([dcl.type.auto.deduct]/4, [dcl.init.list]/2; initlist-n3922.C, missing-initializer_list-include.C);
+  an initializer_list's scalar element no constructor converts (initlist63.C); C++20's parenthesized array initialization in a
+  mem-initializer (init/array28.C); CWG 2397's arrays of auto under pointers and references (cpp23/auto-array2.C); an array new of a
+  deduced class type's placeholder (cpp1z/class-deduction-new1.C); an incomplete return type's body analyzed without its returns
+  (expr/return1.C); a using-declaration's class beside the scope's own ([basic.scope.scope]/4; lookup/builtin4.C) and of a scoped
+  enumerator before C++20 ([namespace.udecl]/7; cpp0x/using-enum-2.C); a block-scope qualified class definition ([class.pre]/3;
+  parse/class1.C); a template-declaration defining a class declares no variable ([temp.pre]/5; cpp1y/auto-fn28.C); a no-linkage object
+  as a reference template argument in C++11/14 ([temp.arg.nontype]/1; cpp0x/nontype6.C); an anonymous union member's designated
+  member (the parser's class-ent-of of an unnamed class; cpp2a/desig21.C).
+- Expressions: decltype's materialized call prvalues, their class complete and destructor accessible ([dcl.type.decltype]/2,
+  [expr.call]/14; cpp0x/decltype-call1.C); a `&`-qualified member function on an rvalue, const volatile ones and .* before C++20
+  ([over.match.funcs]/4-5, [expr.mptr.oper]/6; cpp2a/ptrmem1.C, ptrmem1a.C); offsetof of a destructor or a subscripted pointer member
+  ([support.types.layout]/1; ext/offsetof1.C, other/offsetof6.C); an asm input operand of incomplete type ([conv.lval]/1; ext/asm13.C);
+  a comparison category type used without <compare> ([cmp.categories.pre]/1).
+- Parser: C++26's unevaluated strings (P2361R6, [lex.string.uneval]) and adjacent string-literals in linkage-specifications and
+  literal-operator-ids (cpp26/unevalstr1.C); C++98's `>>` after a type argument ([temp.names]/3 of C++03;
+  template/double-greater-than-fixit.C); a const pointer static data member's in-class initializer ([class.static.data]/4;
+  template/static2.C); a namespace-scope dependent member type without typename before C++20 ([temp.res]/3 of C++17;
+  parse/error36.C); an abbreviated function template's `auto` parameter before C++20, GCC's pedwarn, -fconcepts aside ([dcl.fct]/22;
+  cpp0x/auto3.C); `typename decltype(...)::type` (diagnostic/decltype1.C); std's library names of a later standard than the unit's
+  (GCC's std_name_hint dialects; lookup/missing-std-include-8.C).
+- GCC's extensions (the GCC 15.2 manual): __builtin_launder of a function or cv void pointer (cpp1z/launder10.C); `aligned` of a lambda
+  (cpp0x/pr84609.C); labels as values and imaginary constants typed (ext/label5.C, boolcomplex-1.C); the cleanup attribute's argument
+  (ext/cleanup-1.C); __builtin_clear_padding of a pointer to a non-trivially-copyable class unless an object's address
+  (cpp2a/builtin-clear-padding1.C); a scoped enumerator as a constructor priority (ext/attr-constructor1.C); an unavailable member type
+  named qualified (ext/attr-unavailable-11.C).
+
+The rows: test/cpp/sema-pass-rest3.txt, 55 counted clang-pass rows, each passing in the final targeted run. Checks (the user: no full
+regression, the integration's combined one counts): a targeted dg run per batch from the detached worktree .tmp/reg at the batch's
+commit (`--front native --only`, outside heavy-lock), the candidates beside the recorded passes and cpp-sema-rest's 73 rows that use
+the constructs each batch's rules change (found by grep, .tmp/an/reach*.txt): b1 at `33b42321a` (862 files, 6 threads: 12 gained, 0
+lost but the known timeout cpp2a/concepts-pr67774.C), b2 at `a777f054c` (1,064 files: 0 lost but two timeouts), b3 at `8c111dc5a`
+(833 files: 0 lost but three timeouts), and `final` at `d5b584e84` (991 files, 5 threads, under a host load near 50: 55 candidates
+pass; 0 recorded passes lost but five timeouts at the 300 s cap -- cpp0x/udlit-suffix-neg.C, cpp1z/constexpr-asm-3.C,
+cpp2a/concepts-pr67774.C, diagnostic/missing-header-pr110164.C, lookup/missing-std-include-3.C -- rerun as `t1`, below; each such file
+read alone at the head in 95 to 115 s, as at the base); none of cpp-sema-rest's 73 rows lost; the dg negative control
+(dr2082-vs-dr1423), in `final`, fails as it must. Probes per rule (.tmp/p/) and the dm tool against the base `dbd34578d`
+(.tmp/base, .tmp/bin/dmb) for the explicit-object and unavailable recorded passes (no difference).
+
+Left (read, not done): cpp1y/static_assert3.C (a static_assert's __is_empty and noexcept conditions, which sassert-unsure-node? leaves
+unjudged), cpp2a/array-conv9.C (const_cast and static_cast between arrays of known and unknown bound), cpp0x/constexpr-array12.C,
+cpp2a/spaceship-synth6.C, -synth-neg3.C (defaulted comparisons deduced eagerly), ext/vector8.C, other/error23.C (vector_size on a
+variable, which the checker's *vector-specs* leaves off), other/cv_func.C, cv_func4.C, parse/crash46.C, ext/complit16.C,
+cpp1z/gen-attrs1.C (alternative tokens as attribute names), concepts/diagnostic11.C (parser recovery), coroutines/* (the promise type
+through <coroutine> not resolved), cpp2a/nontype-class64.C, -68.C (class-type template arguments in the textual evaluator),
+cpp0x/lambda/lambda-type.C, cpp1y/decltype-auto8.C (decltype((x)) and decltype(auto) of a capture), cpp2a/paren-init11.C, the
+template instances' rows (template/*, cpp0x/alias-decl-*, variadic*, noexcept58, -59, -89, -90, cpp2a/concepts-*) for cpp-sema-inst.
