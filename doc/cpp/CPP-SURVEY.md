@@ -13293,7 +13293,13 @@ HEAVY_MEM_GIB=10, compared with the record by .tmp/bin/cmp): per rule its rows a
 member's call; `decltype(*(T*)0)` bases; `enum B::E` of an enumeration; A4<int>'s accessible B2<T>::M). By the user's word (no
 full regression on a branch; the integration's combined one counts) the targeted check alone: the 11 rows and the 1,773 recorded
 own passes the rules can reach (every one naming `template`, "without object", a qualified call or a decltype base), with the dg
-negative control.
+negative control: f1 at `8e5ce527f` (1,786 files, 6 threads, 11 minutes): 11 gained, the control failing as it must, three
+recorded passes lost -- template/eh2.C (void's new message unread by the dynamic exception specification's rule) and
+cpp0x/alias-decl-void1.C (C<int>, instantiated for f's substitution, went on past its member's error, so the candidate was no
+sure drop), both fixed at `c5a6d60e2` (*cx-inst-for-subst*: an instance a substitution asks for throws as before), and
+cpp2a/concepts-pr67774.C's 300 s timeout under the load (left to the integration's combined run); f2 at `c5a6d60e2`, what the fixes
+reach (the 11, the two, the 84 reachable passes naming `throw (` or `typename X::`, the control's pair; 97 files): 11 gained, 0
+lost, the control failing as it must.
 
 Left in the area (read, not done; each its cause): template/error42.C (a class template of unnamed parameters never instantiated,
 its friend's body: a hypothetical class instantiation, cpp-sema-body's kind); template/array15.C (a member's bound naming a const
