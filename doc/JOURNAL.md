@@ -28076,3 +28076,22 @@ section is the agent's to write).
 - Left: no deferred row in the read cell. cpp-sema-inst's commits after `8e1086c0c` and cpp-sema-rest3 go to a later integration.
   ext-floating12.C's read is about 3 minutes alone and passes the cap under load only narrowly: a heavily loaded host may time it out
   in the gate's rotation.
+
+## 2026-11-29 — The user's decisions for the run to 100% completeness and after
+
+Asked with recommendations, 2026-11-29 afternoon:
+- **The consolidation gate:** when every crop's completeness is 100%, the main session asks first ("Ask me first"); no gate of any tier
+  until the user says (the alternatives: start `--full` at once, or the essential gate at once).
+- **A re-seed before that gate** ("Before the consolidation gate"): C++'s native parser and the checker's diagnostics run interpreted from
+  the checkout until a re-seed compiles them into stage 0 (cpp2a/ext-floating12.C passed narrowly, 365 s under load against the dg
+  read's 300 s cap); so: re-seed, then the C++ lowered runtime at the final key, then the gate on the new seed. Alternatives: after the
+  gate; not now.
+- **Slow rows** (Java t04656 against :speed-hang's 600 s, OCaml unboxed-primitive-args at 6,100-9,000 s of CPU): keep engineering speed,
+  no limit raised (alternatives: longer caps in the weekly rotation; n/a).
+- **j2g's edge without the JVM** (dropping the frozen JVM from the essential gate's `bin/j2g-edge verify`: the edge's classes, cut,
+  existence, member types and unexported packages answered from the platform's class files by Arbace's own reader, as `bin/jrt-convert`'s
+  edge at JN7): queued after the goal, alongside the Ghidra demo; HotSpot's getDeclaredMethods order of overloads (`:method-order`, in no
+  class file) stays JVM-recorded data, re-recorded by hand in the oracle tier, the own recorder checking it covers every overload j2g
+  asks about ("Keep it recorded"; the alternative: j2g's own order, every row printing reflective method lists re-judged).
+- **Priorities** (the user, same day): the goal first, then the Ghidra demo, picked up in parallel as soon as capacity allows; the order
+  of anything after that is not decided.
