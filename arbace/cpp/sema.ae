@@ -1093,6 +1093,12 @@
   reads it). Nil when the class is not such."
   [t ^String nm f]
   (let [c (when (abi/class? (abi/unq t)) (abi/cls (:id (abi/unq t))))]
+    ;; (cpp-sema-inst: in a substitution, a member the specialization's instantiation reported and dropped is missing surely: the
+    ;; candidate a sure drop with no explanation of its own, the error the member's -- cpp0x/variadic112.C's get's B<A>::type)
+    (when (and (cx-subst?) c (:targs c) (contains? (:cx-bad-names c) nm)
+               (not (some #(= :type (:e (second %))) (class-lookup (:id (abi/unq t)) nm false))))
+      (throw (ex-info (str "codegen: no type named '" nm "' in '" (:name c) "' (its declaration's error reported)")
+                      {:codegen/refused :subst :cx/sure-drop true})))
     (when (and (checking?) c (:complete c) (not (:defining c)) (not (:header c)) (not (dt-dependent? (:targs c)))
                ;; (cpp-sema-tmpl: not an instance whose definition refused, its member's error reported at the member: the name
                ;; missing is that error's cascade, no substitution failure of its own; cpp0x/variadic112.C's B<A>::type)
@@ -4392,7 +4398,12 @@
                (cond
                  ;; (cpp-tpl2: and one whose class template's template template argument surely does not match, [temp.arg.template]/3-4)
                  (re-find #"^codegen: (template constraint failure for|placeholder constraints not satisfied|reference to '.*' is ambiguous|invalid use of incomplete type|no declaration matches '|a template template argument whose parameters do not match|pack expansion argument for non-pack parameter of alias template|'.*' names a class, which is not a class template|invalid constructor: |could not convert an expression of type int to a pointer in a converted constant expression|narrowing conversion of '-?\d+' to the template parameter's type|unknown type .*: no type named '.*' in the complete class)" (str (.getMessage e)))
-                 (do (*on-refusal* e n) nil)
+                 (do ;; (cpp-sema-inst: a class template's specialization's member reported and dropped here, its name recorded,
+                     ;; cx-no-type-named!'s cascade: cpp0x/variadic112.C's B<A>::type, no explanation of its own at get's
+                     ;; return type)
+                     (when-let [c (and (:cls scope) (string? (:name n)) (abi/cls (:cls scope)))]
+                       (when (:targs c) (abi/update-cls! (:id c) update :cx-bad-names (fnil conj #{}) (:name n))))
+                     (*on-refusal* e n) nil)
                  ;; (queue 518: a namespace-scope variable's, function's or alias's declaration whose template argument is no
                  ;; constant, `S<f()> s;`, cpp0x/pr78765.C's ValueTypeInfo<var>: dropped without a word and the unit going on, as
                  ;; GCC goes on past an erroneous declaration; before, the unit stopped there, every later error of the file lost.)
@@ -15329,7 +15340,9 @@
                            ;; name" for an object of class B, template/dtor7.C)
                            (let [es (when (and c (:complete c) (re-matches #"[A-Za-z_]\w*" nm) (not= nm (:name c)))
                                       (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil)))]
-                             (when (and (seq es) (empty? (try (lookup (:scope c) nm) (catch arbace.lang.ExceptionInfo _ [:unknown])))
+                             ;; (cpp-sema-inst: the class's own members and bases, class-lookup, not the scopes enclosing it,
+                             ;; whose ::A the lookup had found: template/dtor7.C)
+                             (when (and (seq es) (empty? (try (class-lookup (:id c) nm false) (catch arbace.lang.ExceptionInfo _ [:unknown])))
                                         (every? #(and (= :type (:e %)) (abi/class? (abi/unq (:ty %))) (not= (:id (abi/unq (:ty %))) (:id c))) es))
                                (fail :pseudo-dtor "the type being destroyed is not the one the destructor names: '~" nm "' does not match destructor name"))))))
                      (when-not (class-id (:ty o)) o)))]
@@ -16264,7 +16277,8 @@
     (throw e))
   (let [t (:ty (var* id))
         init (init-kid n)
-        t (if (and (abi/arr? t) (nil? (:n t)) init)
+        ;; (cpp-sema-inst: not a parenthesized pack expansion, which sizes no array: the branch below judges it)
+        t (if (and (abi/arr? t) (nil? (:n t)) init (not (and (checking?) (= "PackExpansionExpr" (:kind init)))))
             (let [a (analyze ctx init)]
               (cond (= :init-list (:op a)) (if (and (= 1 (count (:items a))) (= :str (:op (first (:items a))))) (assoc t :n (inc (count (str-units (first (:items a)))))) (assoc t :n (count (:items a))))
                     (= :str (:op a)) (assoc t :n (inc (count (str-units a))))
@@ -16320,8 +16334,17 @@
            (let [as (if (= "ParenListExpr" (:kind init)) (kids init) [init])] (and (= 1 (count as)) (= "InitListExpr" (:kind (first as))))))
       (fail :conversion "cannot convert '<brace-enclosed initializer list>' implicitly to a scalar in a parenthesized initializer")
       (and (checking?) (= "call" (:init n)) (abi/arr? (abi/unq t)) (not= "ParenListExpr" (:kind init)) (not= "CXXConstructExpr" (:kind init))
+           (not= "PackExpansionExpr" (:kind init))
            (let [a (analyze ctx init)] (cx-array-paren! t [a]) false))
       nil
+      ;; (cpp-sema-inst: a parenthesized initializer that is one pack expansion, `T t(create<Args>()...);`, is as many arguments
+      ;; as the pack has, none a value-initialization ([temp.variadic]/7, [dcl.init.general]/16.4), as new's and a mem-initializer's
+      ;; are: cpp0x/variadic103.C's test<int[]>(), the value-initialized array of unknown bound GCC's incomplete type)
+      (= "PackExpansionExpr" (:kind init))
+      (let [as (vec (analyze-args ctx [init]))]
+        (when (and (checking?) (empty? as) (abi/arr? (abi/unq t)) (nil? (:n (abi/unq t))))
+          (fail :incomplete "variable has incomplete type (an array of unknown bound value-initialized by an empty pack expansion)"))
+        (init-for t (when (seq as) as) ctx (if (seq as) :direct :value)))
       (= "call" (:init n)) (init-for t (cond (= "ParenListExpr" (:kind init)) (analyze-args ctx (kids init))
                                              ;; (cpp-s11: `U u({3, 4});`, the native parser's CXXConstructExpr of the
                                              ;; declaration's own type, untyped, around its arguments: they are the
