@@ -396,6 +396,15 @@
                        sym (or (when (and src *closure-fnptr*) (*closure-fnptr* src)) (no "a closure's reified pointer without its shim" rv))
                        fa (or (when *fn-alloc* (*fn-alloc* sym)) (no "a function's allocation outside a promoted" rv))]
                    {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :relocs [[0 fa]]})
+               (if (= "PtrToPtr" (str (second rv)))
+                 ;; queue 600: a pointer to a pointer of another pointee (`m as *const _ as *mut ()`, repr_bitpacked's
+                 ;; new_simple_message under io::const_error!): the same address, its provenance kept; a fat pointer to a thin
+                 ;; one keeps its first word
+                 (let [[_ _ a tyf] rv va (operand a)
+                       l (when layout-of (layout-or-nil tyf))
+                       n (or (:size l) (count (:bytes va)))]
+                   (when-not (and (#{8 16} n) (<= n (count (:bytes va)))) (no "a pointer cast between sizes" rv))
+                   {:ty tyf :align 8 :bytes (subvec (vec (:bytes va)) 0 n) :relocs (vec (filter #(< (first %) n) (:relocs va)))})
                (if (= "Transmute" (str (second rv)))
                  ;; queue 464: a transmute (the niche types' new_unchecked): the same bytes at the target type, sizes equal
                  (let [[_ _ a tyf] rv va (operand a)
@@ -409,7 +418,7 @@
                            "IntToFloat" (val-bytes kd (if (= 32 (second kd)) (float (.doubleValue (biginteger x))) (.doubleValue (biginteger x))))
                            "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
                            "FloatToInt" (val-bytes kd (f->int kd x))
-                           (no (str "a cast " kind) rv))})))))]
+                           (no (str "a cast " kind) rv))}))))))]
     (loop [bi 0 seen #{}]
       (when (seen bi) (no "a loop" bi))
       (let [blk (nth (:blocks pb) bi)]
@@ -476,6 +485,16 @@
                                nest-alloc (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))]
                                             (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty l)}))
                                :else (no "a borrow but _0's" rv)))
+                       ;; queue 600: a raw borrow (`&raw const *p`, `m as *const _`): of a pointer's pointee the same
+                       ;; pointer, as a reborrow; of another local its value a nested allocation, as a borrow's
+                       rawptr (let [tp (nth rv 2)
+                                    deref? (and (seq? tp) (= 3 (count tp)) (= '(deref) (nth tp 2)))]
+                                (cond
+                                  deref? (swap! env assoc l (assoc (or (get @env (second tp)) (no "a raw reborrow of a local not assigned" rv)) :ty (local-ty l)))
+                                  (and nest-alloc (seq? tp) (= 2 (count tp)))
+                                  (let [v (or (get @env (loc-of tp)) (no "a raw borrow of a local not assigned" rv))]
+                                    (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty l)}))
+                                  :else (no "a raw borrow" rv)))
                        (no (str "an rvalue " (first rv)) rv)))
             (no "a statement" st)))
         (let [t (:term blk)]
