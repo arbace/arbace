@@ -2681,6 +2681,16 @@
                                                ;; (cpp-read, 2026-11-22: a noptr-new-declarator's attribute-specifier-seq after each
                                                ;; ] , [expr.new]/1)
                                                (and (seq ds) (is? p "[") (is-at? p 1 "[")) (do (if (= 1 (count ds)) (attr-nodes p) (type-attrs! p)) (recur ds))
+                                               ;; (cpp-read-tail3: an alignment-specifier there too, [dcl.array]/3: after the first
+                                               ;; bound it appertains to the allocated array type, GCC's warning "attributes ignored on
+                                               ;; outermost array type in new expression"; after a later bound to that bound's array
+                                               ;; type, which [dcl.align]/1 refuses: GCC's "'alignas' on a type other than class")
+                                               (and (seq ds) (is? p "alignas") (is-at? p 1 "("))
+                                               (let [ai (ix p)]
+                                                 (attr-nodes p)
+                                                 (when (and (> (count ds) 1) (not (skim? p)) (main-tok? p ai))
+                                                   (soft-diag! p ai "'alignas' on a type other than class"))
+                                                 (recur ds))
                                                (is? p "[")
                                                ;; (h-cpp-read: only the first bound may be omitted, [expr.new]/1's
                                                ;; noptr-new-declarator: GCC's "expected primary-expression")
@@ -3357,8 +3367,17 @@
         (let [e (last-ix p)] (expect! p ";") (node p "GCCAsmStmt" b e (if a (cond-> {:_asm (dissoc a :inner :cxstrs) :inner (:inner a)}
                                                                               (seq (:cxstrs a)) (assoc :_cxstrs (:cxstrs a)))
                                                                       {}))))
-      (or (and (t= t "[") (is-at? p 1 "[")) (t= t "__attribute__") (and (t= t "__attribute") (is-at? p 1 "(")))
+      ;; (cpp-read-tail3: an alignment-specifier too, [stmt.pre]/1's attribute-specifier-seq: on a statement it appertains to the
+      ;; statement, GCC's warning "attributes at the beginning of statement are ignored" (a diagnostic, no error); on a label
+      ;; ([stmt.label]/1) GCC's error "alignment may not be specified for", [dcl.align]/1)
+      (or (and (t= t "[") (is-at? p 1 "[")) (t= t "__attribute__") (and (t= t "__attribute") (is-at? p 1 "("))
+          (and (t= t "alignas") (is-at? p 1 "(")))
       (let [as (attr-nodes p)
+            _ (when (and (not (skim? p)) (main-tok? p b)
+                         (or (is? p "case") (and (is? p "default") (is-at? p 1 ":")) (and (id? p) (is-at? p 1 ":"))))
+                (doseq [i (range b (ix p)) :when (and (t= (tok-at p i) "alignas") (t= (tok-at p (inc i)) "("))]
+                  (soft-diag! p i (str "alignment may not be specified for '" (ts (cur p)) "'"))))
+            as (vec (remove #(= "AlignedAttr" (:kind %)) as))
             ;; (cpp-read, 2026-11-22: a label's attributes, [stmt.label]/1: deprecated appertains to no label
             ;; ([dcl.attr.deprecated]/2), GCC's "'deprecated' attribute ignored"; maybe_unused to no case or default label
             ;; ([dcl.attr.unused]/2), "'maybe_unused' on 'case' or 'default' label")
@@ -3484,6 +3503,10 @@
                (when (and (:cpp/parse (ex-data x)) at (main-tok? p (long at)))
                  (soft-diag! p (long at) (str (:why (ex-data x)))))))
            (finally (seek! p b))))))
+
+;; cpp-read-tail3: whether the tokens from `i` read as a type-id (the cursor put back)
+(defn- is-type-id-at? [^P p ^long i]
+  (let [save (ix p)] (seek! p i) (let [r (try (is-type-id? p :targ) (catch arbace.lang.ExceptionInfo _ false))] (seek! p save) r)))
 
 (defn attr-nodes
   "The attribute-specifiers at the cursor: [[...]], __attribute__((...)), alignas(...): their nodes."
@@ -3641,7 +3664,21 @@
             (let [at (long (or (second e) (first e)))]
               (soft-diag! p at (str "expected ')' before '" (ts (tok-at p at)) "'"))
               (seek! p at))
-            (do (when (and (vector? e) (second e)
+            (do ;; (cpp-read-tail3: an argument neither a type-id nor an expression, [dcl.align]/1's grammar: GCC's "expected
+                ;; primary-expression before ')' token", parse/error58.C's `alignas (foo (A))` of a type A)
+                (when (= e :error) (soft-diag! p (+ b 2) "expected primary-expression in the alignment-specifier's argument"))
+                ;; (a call's argument that is a type's name alone, [expr.prim]: no primary-expression; the checker sees no alignment
+                ;; argument's expression)
+                (when (and (vector? e) *full-headers* (not (skim? p)) (main-tok? p b) (not (is-type-id-at? p (+ b 2))))
+                  (doseq [i (range (+ b 3) (long (first e)))
+                          :let [^T t (tok-at p i) ^T pv (tok-at p (dec i)) ^T nx (tok-at p (inc i))]
+                          :when (and (identical? :id (.-k t)) (or (t= pv "(") (t= pv ",")) (or (t= nx ")") (t= nx ","))
+                                     (type-ent? (lookup (scope p) (.-s t)))
+                                     (or (t= pv ",")
+                                         (let [^T f (tok-at p (- i 2))]
+                                           (and (identical? :id (.-k f)) (= :fn (:k (lookup (scope p) (.-s f))))))))]
+                    (soft-diag! p (inc i) (str "expected primary-expression before '" (.-s nx) "' token"))))
+                (when (and (vector? e) (second e)
                            (not-any? (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (let [en (lookup (scope p) (.-s t))] (or (:pack en) (= :pk (:t (:ty en))) (not (:tparam en)))))))
                                      (range (+ b 2) (long (first e)))))
                   (soft-diag! p (long (first e)) "expansion pattern contains no parameter packs"))
@@ -4037,7 +4074,15 @@
                                  (soft-diag! p (long (:i l)) (str "'" (:s l) "' in '" (:s f) "' does not name a type"))
                                  :else nil)))
                            (recur (assoc ds :type {:t :tn :s (name-str p qn) :qn qn}) words)))
-            (contains? attr-kws s) (let [as (attr-nodes p)] (recur (update ds :attrs into as) words))
+            (contains? attr-kws s) (let [i (ix p) as (attr-nodes p)]
+                                     ;; (cpp-read-tail3: an alignment-specifier is in a standard attribute-specifier-seq too, which
+                                     ;; follows the decl-specifier-seq's last decl-specifier alone, [dcl.spec.general]/1: GCC's
+                                     ;; "standard attributes in middle of decl-specifiers", as for [[...]] below)
+                                     (when (and (= s "alignas") (> i (long (:b ds))) (not (skim? p))
+                                                (or (storage-kws (ts (cur p))) (cv-kws (ts (cur p))) (builtin-kws (ts (cur p)))
+                                                    (#{"struct" "class" "union" "enum"} (ts (cur p)))))
+                                       (soft-diag! p i "standard attributes in middle of decl-specifiers"))
+                                     (recur (update ds :attrs into as) words))
             :else (cond-> (assoc ds :e (last-ix p)) (seq words) (assoc :type (words-type p ds words))))
           (and (t= t "[") (is-at? p 1 "["))
           (let [i (ix p) as (attr-nodes p)]
@@ -4343,6 +4388,16 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Declarators (clang's ParseDeclarator): {:ptrs [...] :name name :ni token :nested d :sufs [...] :pack bool :b :e}
 
+;; cpp-read-tail3: [dcl.ptr]/1, [dcl.mptr]/1, a ptr-operator's attribute-specifier-seq appertains to the pointer, reference or
+;; pointer-to-member type, to which [dcl.align]/1 lets no alignment-specifier apply: GCC's "'alignas' on a type other than class"
+(defn- ptr-alignas!
+  "The attribute nodes `as` of a ptr-operator: each alignment-specifier's error given; `as`."
+  [^P p as]
+  (when-not (skim? p)
+    (doseq [a as :when (and (= "AlignedAttr" (:kind a)) (:_b a) (main-tok? p (long (:_b a))))]
+      (soft-diag! p (long (:_b a)) "'alignas' on a type other than class")))
+  as)
+
 (defn- ptr-ops
   "The ptr-operators at the cursor, outermost first: {:t :p} {:t :lr} {:t :rr} {:t :mp :cls \"C\"} with :c :v."
   [^P p]
@@ -4356,13 +4411,14 @@
                                 (or (is? p "__restrict") (is? p "__restrict__") (id-is? p "restrict")) (do (adv! p) (recur c v true))
                                 (is? p "__attribute__") (do (.addAll ^ArrayList (stv p PATTRS) ^java.util.Collection (attr-nodes p)) (recur c v r))
                                 (and (is? p "[") (is-at? p 1 "[")) (do (type-attrs! p) (recur c v r))
+                                (and (is? p "alignas") (is-at? p 1 "(")) (do (ptr-alignas! p (attr-nodes p)) (recur c v r))
                                 :else [c v r]))]
             (recur (conj out (cond-> (with-cv {:t :p} c v) r (assoc :rs true))))))
       ;; GNU's restrict-qualified references (`T &__restrict r`: libsupc++'s __do_upcast, clang's Sema::BuildReferenceType keeps the
       ;; qualifier, its type printed `T &__restrict`)
       (or (is? p "&") (is? p "&&"))
       (let [k (if (is? p "&") :lr :rr)]
-        (adv! p) (type-attrs! p)
+        (adv! p) (ptr-alignas! p (type-attrs! p))
         (let [r (loop [r false] (if (or (is? p "__restrict") (is? p "__restrict__")) (do (adv! p) (recur true)) r))]
           (recur (conj out (cond-> {:t k} r (assoc :rs true))))))
       (name-start? p)
@@ -4382,6 +4438,7 @@
               (let [[c v] (loop [c false v false] (cond (is? p "const") (do (adv! p) (recur true v)) (is? p "volatile") (do (adv! p) (recur c true))
                                                         ;; (cpp-read, 2026-11-22: the ptr-operator's attribute-specifier-seq, [dcl.decl.general]/4)
                                                         (and (is? p "[") (is-at? p 1 "[")) (do (type-attrs! p) (recur c v))
+                                                        (and (is? p "alignas") (is-at? p 1 "(")) (do (ptr-alignas! p (attr-nodes p)) (recur c v))
                                                         :else [c v]))]
                 (recur (conj out (with-cv {:t :mp :cls (name-str p qn)} c v)))))
           (do (seek! p save) out)))
@@ -4588,6 +4645,17 @@
              (loop [out []]
                (cond
                  (and (is? p "[") (is-at? p 1 "[")) (do (.addAll mid ^java.util.Collection (if (seq out) (type-attrs! p) (attr-nodes p))) (recur out))
+                 ;; (cpp-read-tail3: an alignment-specifier after the declarator-id or an array bound, [dcl.decl.general]/4,
+                 ;; [dcl.array]/3, the declarator going on: `int g2 alignas (int) [2]`; where it appertains is
+                 ;; arbace.repr.cpp.diag/alignas-appertains's)
+                 (and (seq out) (:a (peek out)) (is? p "alignas") (is-at? p 1 "("))
+                 (let [as (attr-nodes p)]
+                   ;; (an abstract declarator's, a type-id's: the array type's, [dcl.array]/3)
+                   (if (= mode :abstract) (ptr-alignas! p as) (.addAll mid ^java.util.Collection as))
+                   (recur out))
+                 (and (empty? out) name (is? p "alignas") (is-at? p 1 "(")
+                      (let [save (ix p)] (adv! p) (skip-balanced! p) (let [r (is? p "[")] (seek! p save) r)))
+                 (do (.addAll mid ^java.util.Collection (attr-nodes p)) (recur out))
                  (is? p "[")
                  (if (is-at? p 1 "[")
                    out
@@ -7971,7 +8039,13 @@
         _ (when (and inline (< (.-year p) 2011) (not (skim? p)) (main-tok? p b))
             (pedantic-diag! p b "inline namespaces only available with '-std=c++11'"))]
     (expect! p "namespace")
-    (let [a1 (attr-nodes p)]
+    (let [a1 (attr-nodes p)
+          ;; (cpp-read-tail3: an attribute-specifier-seq after `namespace` is C++17's ([namespace.def.general]/1, P0028) and
+          ;; appertains to the namespace, to which [dcl.align]/1 lets no alignment-specifier apply; before C++17 the grammar has
+          ;; none there, GCC's "expected identifier before 'alignas'")
+          _ (when-not (skim? p)
+              (doseq [a a1 :when (and (= "AlignedAttr" (:kind a)) (:_b a) (main-tok? p (long (:_b a))))]
+                (soft-diag! p (long (:_b a)) (if (< (.-year p) 2017) "expected identifier before 'alignas'" "'alignas' on a namespace"))))]
     (if (and (id? p) (is-at? p 1 "="))
       (let [nm (ts (cur p)) ni (ix p)]
         (adv! p) (adv! p)
@@ -8472,7 +8546,8 @@
       (do (attr-nodes p) (parse-using p))
       ;; (cpp-read, 2026-11-22: an attribute-specifier-seq alone before ; in a class, no member-declaration ([class.mem.general]/1
       ;; derives no attribute-declaration): GCC's "declaration does not declare anything", at the ;)
-      (and (= ctx :member) (t= t "[") (is-at? p 1 "[") (not (skim? p))
+      ;; (cpp-read-tail3: an alignment-specifier alone likewise, cpp0x/alignas21.C)
+      (and (= ctx :member) (or (and (t= t "[") (is-at? p 1 "[")) (and (t= t "alignas") (is-at? p 1 "("))) (not (skim? p))
            (let [save (ix p)] (attr-nodes p) (let [r (is? p ";")] (seek! p save) r)))
       (do (attr-nodes p) (soft-diag! p (ix p) "declaration does not declare anything") (adv! p) [])
       (or (t= t "template") (and (t= t "extern") (is-at? p 1 "template"))) (parse-template-decl p ctx b 1)
@@ -8612,6 +8687,14 @@
         base (or (ds-type ds) (perr p "a handler's type"))
         d (parse-declarator p :either)
         _ (op-param! p d)
+        ;; (cpp-read-tail3: [dcl.align]/1, no alignment-specifier on an exception-declaration: one before its decl-specifier-seq
+        ;; or after its declarator-id appertains to it, GCC's "'alignas' on exception declaration"; one after the decl-specifiers
+        ;; to their type, GCC's warning "attribute ignored")
+        _ (when (and (not (skim? p)) (main-tok? p (long (:b ds))))
+            (doseq [a (concat (filter #(= (:_b %) (:b ds)) (:attrs ds))
+                              (filter #(and (:ni d) (= (long (:_b %)) (inc (long (:ni d))))) (:attrs d)))
+                    :when (= "AlignedAttr" (:kind a))]
+              (soft-diag! p (long (:_b a)) "'alignas' on exception declaration")))
         qn (:name (last (name-chain d)))
         nm (name-plain qn)
         ty (build-type base d)
