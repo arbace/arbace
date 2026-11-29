@@ -898,7 +898,19 @@
     (let [outer *decltype-failed*
           ;; (the failures of the decltypes the operand's analysis meets on the way, overload candidates' signatures, are
           ;; theirs: only this decltype's own is its caller's, cpp-s2)
-          x (try (binding [*decltype-failed* nil *unevaluated* true] (analyze {:scope scope :statics (atom [])} n))
+          x (try (let [x (binding [*decltype-failed* nil *unevaluated* true] (analyze {:scope scope :statics (atom [])} n))]
+                   ;; (cpp-sema-inst (5), the checker: [temp.inst]/8 with [expr.const]/21, an immediate subexpression of a
+                   ;; braced-init-list is potentially constant evaluated, unevaluated operand or not: a constexpr function
+                   ;; template's specialization it names is needed for constant evaluation, its definition instantiated (an
+                   ;; odr-use's, pending's :cx-odr) -- cpp2a/constexpr-inst1.C's h<false, int>'s decltype(int{B ? f<T>() : 0}),
+                   ;; f<int>'s `T::value` then the program's error)
+                   (when (and (checking?) (some #(and (map? %) (= "InitListExpr" (:kind %))) (tree-seq #(or (map? %) (vector? %)) #(if (map? %) (:inner %) (seq %)) n)))
+                     (doseq [m (tree-seq #(or (map? %) (sequential? %)) #(if (map? %) (vals (dissoc % :ty :scope :node)) (seq %)) x)
+                             :when (and (map? m) (= :call (:op m)) (integer? (:fn m)))
+                             :let [g (fnd (:fn m))]
+                             :when (and g (:tinst g) (:constexpr g) (not (:analyzed g)) (:node g) (not (header-node? (:node g))))]
+                       (upd-fn! (:fn m) assoc :cx-odr true)))
+                   x)
                  ;; (an operand that does not analyze, a template's parameters in it: a dependent type, the decltype
                  ;; analyzed again where the arguments are bound; G4: __void_t<decltype(declval<_Alloc&>().allocate(...))>)
                  (catch arbace.lang.ExceptionInfo e
