@@ -902,6 +902,20 @@
 ;; (572-1 (a))
 (def ^:dynamic *int-bitops* true)
 
+;; queue 600c (C6, core): a byte string literal's length, through a path to the crate's constant (fmt::num's DIG_TAB), or nil
+(defn- byte-str-len [x]
+  (case (:kind x)
+    :lit (let [l (:lit x) sym (str (:symbol l))]
+           (when (and (= "ByteStr" (str (:lit-kind l))) (not (str/includes? sym "\\")))
+             (if (:bytes l) (count (:bytes l)) (count (.getBytes sym "UTF-8")))))
+    (:paren :group) (some-> (:expr x) byte-str-len)
+    :path (when (< (long *const-depth*) 16)
+            (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
+              (when (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
+                (binding [*const-depth* (inc (long *const-depth*))]
+                  (some-> (:expr (:node (def-of (second r)))) byte-str-len)))))
+    nil))
+
 (defn- eval-int-expr
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -955,9 +969,21 @@
             (when (and v (not (neg? v)) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
                        (re-matches #"[iu](8|16|32|64|128|size)" (str (:ident (first (:segs (:path t)))))))
               v))
-    :method (when (and (= "ilog10" (str (:ident (:seg x)))) (empty? (:args x)))
-              (when-let [v (eval-int-expr (:receiver x))]
-                (when (pos? v) (bigint (dec (count (str (biginteger v))))))))
+    :method (let [m (str (:ident (:seg x)))]
+              (cond
+                (and (= "ilog10" m) (empty? (:args x)))
+                (when-let [v (eval-int-expr (:receiver x))]
+                  (when (pos? v) (bigint (dec (count (str (biginteger v)))))))
+                ;; queue 600c (C6, core): fmt::num's `const MAX_DIG_N: usize = $Unsigned::MAX.ilog(BASE) as usize + 1` with
+                ;; `const BASE: $Unsigned = DIG_TAB.len() as $Unsigned` and `const DIG_TAB: &[u8] = b"0123456789abcdef"`: ilog
+                ;; and ilog2 of a positive value, the length of a byte string constant
+                (and (#{"ilog" "ilog2"} m) (= (if (= "ilog" m) 1 0) (count (:args x))))
+                (let [v (eval-int-expr (:receiver x)) b (if (= "ilog" m) (eval-int-expr (first (:args x))) 2N)]
+                  (when (and v b (pos? v) (>= b 2))
+                    (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
+                (and (= "len" m) (empty? (:args x)))
+                (some-> (byte-str-len (:receiver x)) bigint)
+                :else nil))
     ;; round 52: a path to a constant of the crate, its own expression's value (btree's `[MaybeUninit<K>; CAPACITY]`,
     ;; `CAPACITY = 2 * B - 1`, `B = 6`: rustc's type_of writes the length evaluated, 11)
     :path (or
@@ -968,6 +994,18 @@
                (let [t (str (:ident (first segs))) n (if (str/ends-with? t "size") 64 (parse-long (subs t 1)))
                      signed? (str/starts-with? t "i") m (reduce * 1N (repeat (if signed? (dec n) n) 2N))]
                  (if (= "MAX" (str (:ident (second segs)))) (dec m) (if signed? (- m) 0N)))))
+          ;; queue 600c (C6, core): `Self::MAX_DIGITS` (decimal_seq's `[u8; Self::MAX_DIGITS]`), `char::MAX_LEN_UTF8`: an inherent
+          ;; impl's constant of the crate, when one inherent impl of the run defines a constant of that name (or all agree)
+          (let [segs (:segs (:path x))]
+            (when (and (= 2 (count segs)) (< (long *const-depth*) 16) (nil? (:args (first segs)))
+                       (re-matches #"Self|char|bool|[iuf](8|16|32|64|128|size)" (str (:ident (first segs)))))
+              (let [nm (str (:ident (second segs)))
+                    cands (for [d (filter #(= [:value nm] (:data %)) @*defs*)
+                                :when (str/starts-with? (str (:kind d)) "AssocConst")
+                                :let [pd (some-> (:parent d) def-of)]
+                                :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd))))]
+                            (binding [*const-depth* (inc (long *const-depth*))] (some-> (:expr (:node d)) eval-int-expr)))]
+                (when (and (seq cands) (every? some? cands) (apply = cands)) (first cands)))))
           (when (< (long *const-depth*) 16)
             (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
               (cond (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
