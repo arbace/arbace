@@ -6350,6 +6350,16 @@ regenerated for :ctor-value (893 facts). std's rounds 7, converged (build 2,815 
 2,438 of 2,920 -> **2,754 of 3,265 equal** (btree's 136 -> 235: the KV mangling), items 262 of 325; std **2,958 of 6,268
 equal**; the own tree **4,925**; **abort.rs 4,448 -> 4,132 rustc's of 8,935** (4,803 own); eval/std.rs 5,057 -> 4,741. Next:
 the drop-glue shims (std's 294 unreached, gimli's 16: L2 builds only drop glue that is its type's Drop::drop alone).
+### Slice 11: drop glue's shims (queue 600)
+
+L2 now follows drop glue (it skipped shims and drop terminators). The shim is built as rustc's shim.rs build_drop_shim does it:
+`drop(*_1)`, then elaborate-drops in its shim mode, then make_shim's passes, with DropCtxt's drop loop for a slice (passes.ae
+55efb572f, mono.ae 642ffaff5, build_run.ae 11c67f75d). std's rounds ran 6 and converged: the build went from 3,183 to 3,941
+instances. The compare's L2 callees went from 2,754 of 3,265 to **3,440 of 4,023 equal** (411 differ, 172 refused). Drop glue
+was 0 built before; now **239 compared, 214 equal, 25 differ, none refused**. Items are unchanged at 262 of 325. The own tree
+holds **5,609** own defines, up from 4,925 (50 units, read back equal, both controls differ). **abort.rs went from 4,132 to
+3,448 rustc's of 8,935**; eval/std.rs went from 4,741 to 4,057 of 9,651. Left in drop glue: a Box<[T]>'s interior drop
+through `*mut [T]` (rustc's drop_glue::<[T]>), a closure whose upvars the run lacks, and arrays (none seen).
 ### Slice 8b: gimli (queue 600b, beside 600's main line)
 
 gimli's unit at abort.rs's 481 gimli defines (test/rust/front/lib-unit-gimli-targets.txt, from 596's census by crate, as

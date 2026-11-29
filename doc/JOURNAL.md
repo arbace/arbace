@@ -25722,3 +25722,14 @@ switch). Probes on std's build (logs/glue-probe1-2, glue-cmp1-2): drop glue 0 ->
 loop; with it 206 built in round 1 of the rounds (stopped in round 2). Left: a Box<[T]>'s interior drop through a raw pointer
 (ours skips drop_glue::<[T]>, 6), a closure whose upvars the run lacks, then the rounds and the slice's checks. Also
 core-attrs gets core/num/wrapping.rs (600b's note, 62c45c376).
+
+## 2026-11-29 — Rust C6: slice 11 done, drop glue's shims (queue 600, VM)
+
+This resumes the WIP be8f1e5e9; no code changed. std's rounds ran 6 and converged
+(`OTHERS="core alloc addr2line gimli" rounds.sh std std-targets.txt 8`). The build went from 3,183 to 3,941 instances, and
+the L2 callees from 2,754 of 3,265 to 3,440 of 4,023 equal. Drop glue: 239 compared, 214 equal, 25 differ, 0 refused. The
+compare's crossed control differs. `lib-unit own`: 5,609 own defines (was 4,925), read back equal, and both controls differ.
+own-std over q596's 74 cases: abort.rs went from 4,132 to 3,448 rustc's of 8,935, and eval/std.rs from 4,741 to 4,057 of
+9,651. `inline-keys --record` was run for std, core, alloc and addr2line (std +9, core +25, alloc +40 keys). The survey has a
+new section, "Slice 11". Still to do in drop glue: Box<[T]>'s interior drop through a raw pointer, a closure whose upvars the
+run lacks, and arrays. Still owed: one rust-front regression run at 600's end.
