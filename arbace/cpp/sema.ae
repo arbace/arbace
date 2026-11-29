@@ -5257,14 +5257,28 @@
                                (catch arbace.lang.ExceptionInfo x
                                  (when (and (:codegen/refused (ex-data x)) (re-find #"no type named|no member named" (str (ex-message x))))
                                    (throw (ex-info (ex-message x) (assoc (ex-data x) :cx/node n :cx/using-conv true)))))))
+                      ;; (cpp-tmpl-b, the checker: a pack expansion of a conversion-function-id, `using Base::operator typename
+                      ;; Ts::target_type...;`, [namespace.udecl]/1 with [temp.variadic]/5 and [class.conv.fct]/1: per element of its
+                      ;; packs the conversion function of the nominated class whose conversion-type-id is that element's type,
+                      ;; entered by its own name (its using-declaration's access, [namespace.udecl]/19); cpp1z/using-variadic1b.C)
+                      cpk (when-let [[_ qs tt] (and pack? (checking?) (:cls scope) (not (header-node? n))
+                                                    (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s+(.+?)\s*" (str target)))]
+                            (when-let [ss (when-let [h (:pack-scopes @hooks)]
+                                            (try (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str qs " " tt)))) (catch arbace.lang.ExceptionInfo _ nil)))]
+                              (let [r (for [s ss]
+                                        (let [t (try (resolve-type s (str/replace tt #"^typename\s+" "")) (catch arbace.lang.ExceptionInfo _ nil))
+                                              q (try (class-id (resolve-type s qs)) (catch arbace.lang.ExceptionInfo _ nil))
+                                              f (when (and (map? t) q) (some #(when (= t (some-> (fnd %) :ty :ret)) %) (conv-fns q)))]
+                                          (when f {:e :fn :id f})))]
+                                (when (every? some? r) (vec (distinct r))))))
                       es (if pack?
-                           (if-let [ss (when-let [h (:pack-scopes @hooks)]
-                                         (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str/join " " (butlast parts))))))]
+                           (if-let [ss (when-not cpk (when-let [h (:pack-scopes @hooks)]
+                                         (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str/join " " (butlast parts)))))))]
                              (do ;; (cpp-sema-misc, the checker: an empty pack's, no declaration: its name recorded on the class)
                                  (when (and (checking?) (empty? ss) (:cls scope) (not (header-node? n)))
                                    (abi/update-cls! (:cls scope) update :cx-empty-pack-names (fnil conj #{}) (last parts)))
                                  (vec (distinct (mapcat #(lookup-qualified % parts gq?) ss))))
-                             (lookup-qualified scope parts gq?))
+                             (or cpk (lookup-qualified scope parts gq?)))
                            ;; (cpp-sema-rest (2): a conversion-function-id whose conversion-type-id the qualified lookup cannot read
                            ;; (`operator typename S<T>::I*` in a specialization) finds nothing -- not a refusal of the class --,
                            ;; the rule below resolving the type itself)
@@ -5400,7 +5414,7 @@
                                                                         (and h (= (:cls h) (:cls scope)) (not= (:cls g) (:cls h))
                                                                              (same-sig? g h) (= (rq (:node g)) (rq (:node h)))))))
                                                          (.get ^java.util.HashMap (:names scope) (last parts)))))))]
-                    (enter! scope (last parts) (cond-> (assoc e :pos (long (or (:_b n) 0)))
+                    (enter! scope (if (and cpk (= :fn (:e e))) (:name (fnd (:id e))) (last parts)) (cond-> (assoc e :pos (long (or (:_b n) 0)))
                                                              (and (checking?) (:cls scope) (#{:enumerator :type :field} (:e e)))
                                                              (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))
                                                              ;; (CP324 (a): a member function's synonym has the using-declaration's
@@ -10324,6 +10338,7 @@
 
 (declare init-for args-for default-ctor-init method-call materialize ctor-init)
 (declare cx-movable-var cx-implicit-move-init)
+(declare cx-paths)
 
 (defn user-conv
   "The class object `e` converted to the non-class type `t` by a conversion function: the call's value."
@@ -10410,12 +10425,21 @@
     ;; private conversion function template's specialization an exact match beside a public non-template's promotion,
     ;; template/conv12.C's `int ic2 = c2;` -- is accessible where the conversion is made, its rank better than every other
     ;; candidate's)
+    ;; (cpp-tmpl-b: and a public one of a base whose path is not public, as a member of the class converted -- a using-declaration
+    ;; of the class naming it giving it that declaration's access, [namespace.udecl]/19 -- [class.access.base]/5; cpp1z/using-variadic1b.C's
+    ;; `bool* a2 = v2;` of nested<B> : private C with `using C::operator long*` alone)
     (when-let [f (and (checking?) (fnd fid))]
-      (when (and (:cls f) (#{:private :protected} (:access f)) (not (abi/class? (abi/unq (abi/non-ref t)))) (not (header-node? at0)))
-        (let [cs (conv-cands cid t explicit? (:c (:ty e)))
-              r (some (fn [[r g]] (when (= g fid) r)) cs)]
-          (when (and r (every? (fn [[r2 g]] (or (= g fid) (< (long r) (long r2)))) cs))
-            (cx-access! ctx (:cls f) (:name f) (:access f) cid cid)))))
+      (let [ue (when (and (:cls f) (not= cid (:cls f)) (abi/derived-from? cid (:cls f)))
+                 (some (fn [[_ x]] (when (and (= :fn (:e x)) (= fid (:id x)) (:ucls x) (:uaccess x)) x))
+                       (try (class-lookup cid (:name f)) (catch arbace.lang.ExceptionInfo _ nil))))
+            base? (and (:cls f) (not= cid (:cls f)) (abi/derived-from? cid (:cls f)) (= 1 (count (cx-paths cid (:cls f)))))]
+        (when (and (:cls f) (or (#{:private :protected} (:access f)) base?) (not (abi/class? (abi/unq (abi/non-ref t)))) (not (header-node? at0)))
+          (let [cs (conv-cands cid t explicit? (:c (:ty e)))
+                r (some (fn [[r g]] (when (= g fid) r)) cs)]
+            (when (and r (every? (fn [[r2 g]] (or (= g fid) (< (long r) (long r2)))) cs))
+              (if ue
+                (cx-access! ctx (:ucls ue) (:name f) (:uaccess ue) cid cid)
+                (cx-access! ctx (:cls f) (:name f) (:access f) cid cid)))))))
     (rv (method-call ctx fid obj [] true))))
 
 (defn ctor-candidates
