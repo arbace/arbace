@@ -4688,8 +4688,9 @@
                       ;; _Mem_fn_base<_Tp _Class::*>::_Mem_fn_base;`, whose `_Class::*` had cut the name, its constructors not inherited)
                       parts (vec (map str/trim (remove str/blank? (split-scope (str/trim target)))))
                       ;; (cpp-sema-rest (2): a conversion-function-id's conversion-type-id is one name however many `::` it
-                      ;; holds, `using S<T>::operator typename S<T>::I*;`: the qualifier's parts and the whole id)
-                      parts (if-let [[_ qs tt] (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s+([A-Za-z_].*?)\s*" (str target))]
+                      ;; holds, `using S<T>::operator typename S<T>::I*;`: the qualifier's parts and the whole id; not a pack expansion's,
+                      ;; whose packs the parts name, cpp1z/using-variadic2.C)
+                      parts (if-let [[_ qs tt] (and (not pack?) (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s+([A-Za-z_].*?)\s*" (str target)))]
                               (conj (vec (map str/trim (remove str/blank? (split-scope qs)))) (str "operator " tt))
                               parts)
                       gq? (str/starts-with? (str/trim target) "::")
@@ -5052,6 +5053,27 @@
                    (some #(let [g (fnd %)] (and (= (:kind g) (:kind f)) (or (= :dtor (:kind f)) (and (= (:name g) (:name f)) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))) bv))
           (upd-fn! mid assoc :virtual true)
           (abi/update-cls! id update :virtuals (fnil conj []) mid))))
+    ;; (cpp-sema-rest (2), the checker: [class.virtual]/2, in a class each virtual member function has a unique final overrider:
+    ;; of a virtual base's virtual function (one subobject of it), the classes on the paths to it that override it, none
+    ;; derived from another and the class itself not overriding it, are two final overriders -- GCC's "no unique final
+    ;; overrider for 'virtual void B::foo()' in 'D'", at the class; warn/pr21983.C's D of D1 and D2, each overriding B::foo of
+    ;; their virtual base B. A destructor aside, every class having its own; a class template's pattern not judged)
+    (when (and (checking?) *on-refusal* (:cx-node c) (not (header-node? (:cx-node c))) (not (:tmpl c)) (empty? (:targs c)))
+      (let [same? (fn [g f] (and (= (:kind g) (:kind f)) (= (:name g) (:name f)) (= (:cq g) (:cq f))
+                                 (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f))))))
+            own (fn [x g] (some #(let [f (fnd %)] (and f (#{:method} (:kind f)) (same? g f))) (:methods (abi/cls x))))
+            all-bases (distinct ((fn walk [x] (mapcat #(cons (:cls %) (walk (:cls %))) (:bases (abi/cls x)))) id))]
+        (when-let [[g ovs] (first (for [v (abi/vbases id)
+                                        gid (:virtuals (abi/cls v))
+                                        :let [g (fnd gid)]
+                                        :when (and g (= :method (:kind g)) (= v (:cls g)) (not (own id g)))
+                                        :let [xs (filter #(and (not= % v) (abi/derived-from? % v) (own % g)) all-bases)
+                                              top (remove (fn [x] (some #(and (not= % x) (abi/derived-from? % x)) xs)) xs)]
+                                        :when (> (count top) 1)]
+                                    [g top]))]
+          (*on-refusal* (ex-info (str "codegen: no unique final overrider for 'virtual " (:name g) "' in '" (:name c) "'")
+                                 {:codegen/refused :virtual :cx/node (:cx-node c)})
+                        (:cx-node c)))))
     ;; (cpp-decl2, the checker: [class.virtual]/18 (C++23 /20), a function with a deleted definition overrides none without
     ;; one and one without a deleted definition overrides none with one: GCC's "non-deleted function 'virtual void D::f()'
     ;; overriding deleted function", "deleted function ... overriding non-deleted function", at the overrider; the written
@@ -15276,7 +15298,8 @@
           ;; E1 takes no pointer E2: GCC's "invalid operands of types 'float' and 'int*' to binary 'operator-'",
           ;; diagnostic/bad-binary-ops2.C's `a -= b`)
           (when (checking?)
-            (let [lt (abi/unq (:ty (rv l))) rt (abi/unq (:ty (rv r))) ob (subs o 0 (dec (count o)))
+            (let [ty (fn [x] (let [t (abi/unq (abi/non-ref (:ty x)))] (cond (abi/arr? t) (abi/ptr (:of t)) (abi/fn? t) (abi/ptr t) :else t)))
+                  lt (ty l) rt (ty r) ob (subs o 0 (dec (count o)))
                   p? (fn [t] (or (abi/ptr? t) (abi/mptr? t)))]
               (when (and (not (dt-dependent? lt)) (not (dt-dependent? rt))
                          (or (and (#{"*" "/" "%" "&" "|" "^" "<<" ">>"} ob) (or (p? lt) (p? rt)))
