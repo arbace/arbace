@@ -365,15 +365,22 @@
         visit-place (fn [p ctx loc]
                       (let [projs (place-projs p) l (place-local p)]
                         (doseq [e projs] (when (= "index" (proj-kind e)) (use! (second e) :copy loc)))
-                        ;; a downcast makes even a zero-sized local live in memory
-                        (when (and (= :zst (nth @kinds l)) (some #(= "downcast" (proj-kind %)) projs)) (vswap! kinds assoc l :mem))
                         (cond
                           (empty? projs) (use! l ctx loc)
                           (= :mem (nth @kinds l)) nil
                           (= "deref" (proj-kind (first projs))) (use! l :copy loc)
                           (#{:store :call :borrow :rawborrow} ctx) (vswap! kinds assoc l :mem)
-                          (and (every? #(#{"field" "downcast"} (proj-kind %)) projs)
-                               (or (not-any? #(= "downcast" (proj-kind %)) projs) (= :single (:kind (:variants (layout lt (:ty (nth locs l)))))))) (use! l ctx loc)
+                          ;; queue 600 (analyze.rs's process_place): the projections maybe_codegen_consume_direct takes, each
+                          ;; step's layout: a field's, or a downcast to the variant of a Variants::Single layout (its index; a
+                          ;; zero-sized Result<Infallible, E>'s Err): any other makes the local, a zero-sized one too, memory
+                          (loop [t (:ty (nth locs l)) es projs]
+                            (if-let [e (first es)]
+                              (case (proj-kind e)
+                                "field" (recur (nth e 2) (rest es))
+                                "downcast" (let [v (:variants (layout lt t))]
+                                             (and (= :single (:kind v)) (= (:index v) (nth e 2)) (recur t (rest es))))
+                                false)
+                              true)) (use! l ctx loc)
                           :else (vswap! kinds assoc l :mem))))
         visit-operand (fn [o loc]
                         (case (name (first o))
