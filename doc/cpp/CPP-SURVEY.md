@@ -13404,10 +13404,22 @@ for the line alone; the checker's alone (arbace/cpp/abi.ae, sema.ae, template.ae
   template/spec8.C's lines 13 and 16.
 - [basic.def.odr]/1: a second definition of a class template's partial specialization of equivalent arguments -- an alias template's
   specialization replaced by its substitution, [temp.alias]/2 -- is a redefinition (cpp0x/variadic-alias6.C's line 12).
-- [temp.variadic]/5 (sema's name-expr, :cx-pack-dropped): a member a class template's specialization dropped for naming a pack of
+- [temp.variadic]/5 (sema's name-expr, :cx-undeclared-names): a member a class template's specialization dropped for naming a pack of
   its head unexpanded declares nothing there, so a use of its name in the class's own member, no call, is GCC's "'t' was not declared
   in this scope"; and a bound whose static data member's initializer has that error is "size of array is not an integral
   constant-expression" at the array, the initializer's error reported at the initializer ([dcl.array]/1): parse/crash36.C.
+
+- [temp.mem.enum] ("An enumeration member of a class template may be defined outside the class template definition", its own
+  example `template<class T> enum A<T>::E : T { e1, e2 };`): the native parser keeps such a definition (it had declined it, CP352
+  reading it ill-formed) with its header's names (:_tnames) and its qualifier's text (:_tqual), and `enum S<char>::E;` alone
+  (parse.ae); template.ae's cx-member-enum! keeps the definition among the class template's out-of-line members, given to each
+  specialization made from its primary (attach-one!'s :enum: the specialization's enumeration given the enumerators), and takes
+  `enum S<char>::E;` -- ill-formed by [dcl.type.elab]/1 of C++14 unless an explicit specialization, which GCC takes it for, its
+  pedantic diagnostic hidden by the test's -w -- as S<char>'s E specialized without enumerators, so the definition is not given to
+  S<char>, whose class records the enumerators' names as undeclared (:cx-undeclared-names, name-expr's rule above): g<char>'s `b` is
+  "not declared" (line 12); and an undeclared name in a main file's constexpr function's body makes its calls no constant
+  expression ([expr.const]/5.2; analyze-fn!'s :cx-body-error, also read after the call's own analysis of the body), GCC's error at
+  the static assertion (line 13): other/error35.C.
 
 The rows that pass by the own front end now: test/cpp/sema-pass-tail4.txt.
 
@@ -13428,7 +13440,9 @@ out-of-line member class's definition made lazy, its error escaping to the use: 
 member template's explicit specialization of two parameters taking the place of the one-parameter template: kept since), fixed at
 `2d50de26d`, and cpp2a/concepts-pr67774.C's 300 s timeout under the load (the earlier rounds' too). r2 at `2d50de26d`, 14 files
 (the three, the rows, the control's pair), 4 threads: 7 gained, 0 lost (concepts-pr67774 passes), the control failing as it must.
-r3 and r4: cpp23/ext-floating12.C alone, above.
+r3 and r4: cpp23/ext-floating12.C alone, above. r5 at `af2315a6b` (the member enumerations and the constexpr body's rule), 21 files -- the recorded passes the two rules reach (a constexpr function or static assertion with an undeclared-name error, a
+member enumeration named through a template-id), the rows and the control's pair, 4 threads: 8 gained, 0 lost, the dg negative
+control failing as it must.
 
 n/a candidate (for the user):
 - cpp0x/variadic-alias6.C, line 19: [temp.alias]/2 ("When a template-id refers to the specialization of an alias template, it is
@@ -13440,9 +13454,5 @@ n/a candidate (for the user):
   redefinition above). (The checker's own substitution of CB<T,Ts...> is wrong besides -- a pack bound to a forwarded pack expansion,
   `B<T,Ts>...` with Ts bound to `Ts'...`, gives C<B<T, Ts'...>> -- which keeps line 18 silent; not changed here.)
 
-Left: other/error35.C ([temp.mem.enum]'s out-of-line definition of a member enumeration of a class template, `template <typename T>
-enum S<T>::E : int { b };`, is declined by the native parser as CP352 read it, "ill-formed", which [temp.mem.enum]'s own example
-contradicts; with it, line 9's `enum S<char>::E;` -- ill-formed by [dcl.type.elab]/1 of C++14 unless an explicit specialization, a
-diagnostic -w hides, GCC reading it as one -- leaves S<char>::E without enumerators, so g<char>'s `b` is undeclared at its
-instantiation (line 12) and the static assertion fails (line 13): the parser's node, the template's out-of-line enumeration attached
-to its specializations, and an instantiation's lookup of a name the template's definition found are the pieces to build).
+Left: none of the area's rows; cpp23/ext-floating12.C passes alone in the harness, its timeout at 6 threads under the host's load the
+light tier's GOMEMLIMIT's (above), and cpp0x/variadic-alias6.C's line 19 is the n/a candidate above.
