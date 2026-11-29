@@ -19374,6 +19374,12 @@
         pt (some-> (type-entity (map second (class-lookup (class-id tt) "promise_type"))) :ty abi/unq)
         _ (when-not (class-id pt) (fail :coroutine "no promise_type in std::coroutine_traits"))
         pc (class-id pt)
+        ;; (cpp-sema-rest4, the checker: [dcl.fct.def.coroutine]/6, return_void and return_value looked up in the promise type's
+        ;; scope, both found: ill-formed, GCC's "the coroutine promise type 'P' declares both 'return_value' and 'return_void'", at
+        ;; the coroutine's name; coroutines/pr105301.C)
+        _ (when (and (checking?) (seq (class-lookup pc "return_void")) (seq (class-lookup pc "return_value")) (get-in (:node f) [:loc :offset]))
+            (throw (ex-info (str "codegen: the coroutine promise type '" (:name (abi/cls pc)) "' declares both 'return_value' and 'return_void'")
+                            {:codegen/refused :coroutine-promise :cx/node {:range {:begin (get-in (:node f) [:loc]) :end (get-in (:node f) [:loc])}}})))
         _ (doseq [m ["get_return_object_on_allocation_failure" "operator new" "operator delete"]]
             (when (seq (class-lookup pc m)) (fail :coroutine "a promise type's " m)))
         sc (new-scope :block (:scope ctx))
@@ -19444,13 +19450,17 @@
     (let [x (try (binding [*on-refusal* (fn [& _] nil)] (coroutine-body ctx fid pids (:body f)) nil)
                  (catch arbace.lang.ExceptionInfo x x)
                  (finally (upd-fn! fid dissoc :coro)))]
-      (when (and x (= :final (:cx/coro-awaiter (ex-data x))))
+      ;; (cpp-sema-rest4: the initial suspend point's `co_await p.initial_suspend()` likewise, [dcl.fct.def.coroutine]/5: GCC's
+      ;; "'initial_suspend()' awaitable type 'double' is not a structure" at the body's opening brace; coroutines/pr104051-1.C)
+      (when (and x (#{:final :initial} (:cx/coro-awaiter (ex-data x))))
         (let [t (abi/unq (:cx/coro-awaiter-ty (ex-data x)))
-              nm (when (= :b (:k t)) (get cx-gcc-type-name (:n t)))]
-          (when nm
-            (*on-refusal* (ex-info (str "codegen: 'final_suspend()' awaitable type '" nm "' is not a structure")
-                                   {:codegen/refused :coroutine :cx/node {:range {:begin (get-in (:body f) [:range :end])}}})
-                          {:range {:begin (get-in (:body f) [:range :end])}})))))))
+              nm (when (= :b (:k t)) (get cx-gcc-type-name (:n t)))
+              ini (= :initial (:cx/coro-awaiter (ex-data x)))
+              at (if ini (get-in (:body f) [:range :begin]) (get-in (:body f) [:range :end]))]
+          (when (and nm at)
+            (*on-refusal* (ex-info (str "codegen: '" (if ini "initial_suspend()" "final_suspend()") "' awaitable type '" nm "' is not a structure")
+                                   {:codegen/refused :coroutine :cx/node {:range {:begin at}}})
+                          {:range {:begin at}})))))))
 
 (defn- cx-coro-buildable?
   "cpp-sema-rest4 (the checker): whether the coroutine `fid`'s body is built by coroutine-body for the check: a probe of the build

@@ -5598,6 +5598,15 @@
                            (not= tn (some-> (:target te) :name))
                            (or (not alone) qual? (identical? te (sc/find-in (sc/decl-scope (scope p)) tn true))))
                   (soft-diag! p (long (:i lp)) (str "using typedef-name '" tn "' after '" kw "'")))
+              ;; (cpp-sema-rest4: [basic.lookup.elab]/1, an elaborated-type-specifier's lookup is type-only, so a namespace of its
+              ;; name is not found and `struct N*` in a declaration declares the class N in the scope, [dcl.type.elab]/3, which
+              ;; conflicts with that namespace, [basic.scope.scope]/4: GCC's "'struct N' redeclared as different kind of entity",
+              ;; at the name; parse/crash38.C)
+              _ (when (and (not alone) qn (= 1 (count (:parts qn))) (not (:g qn)) tn (nil? (:args lp)) (not (skim? p))
+                           (#{"struct" "class" "union"} kw) (main-tok? p (long (:i lp)))
+                           (= :ns (:k (sc/find-in (sc/decl-scope (scope p)) tn true)))
+                           (= :ns (:k (sc/find-in (sc/decl-scope (scope p)) tn false))))
+                  (soft-diag! p (long (:i lp)) (str "'" kw " " tn "' redeclared as different kind of entity")))
               ;; (cpp-read, 2026-11-22: [dcl.type.elab]/2, an elaborated-type-specifier naming an alias template's
               ;; specialization: GCC's "using alias template specialization 'X<int>' after 'struct'", at the name)
               _ (when (and lp (:args lp) e (= :type (:k e)) (:tmpl e) (not (:tag e)) (not (:class e)) (not (:tparam e)) (not (:inj e))
@@ -6521,7 +6530,12 @@
             [n]))
       :else
       (loop [out (if pre [pre] [])]
-        (let [ctor (and (nil? base0) (ctor-name-here? p (if (= ctx :member) :member :top)))
+        (let [ctor (and (nil? base0) (or (ctor-name-here? p (if (= ctx :member) :member :top))
+                                         ;; (cpp-sema-rest4: in a class its own constructor's name qualified by the class, `foo::foo (int);`,
+                                         ;; [class.qual]/2 naming the constructor; the extra qualification GCC's permerror, below;
+                                         ;; warn/pr26785.C)
+                                         (and (= ctx :member) (ctor-name-here? p :top)
+                                              (= (ts (cur p)) (some-> (class-ctx p) :name)))))
               ;; (cpp-sema-tmpl: [temp.deduct.guide]/3, a deduction-guide is declared in its class template's scope, by its
               ;; unqualified name: `N::A(T) -> N::A<T>;` at the global scope, GCC's "deduction guide 'N::A(T)-> N::A<T>' should have
               ;; been declared inside 'N'", at the declaration; cpp1z/class-deduction9.C)
