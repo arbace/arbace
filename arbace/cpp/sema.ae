@@ -15566,11 +15566,22 @@
         dealloc (if placement?
                   ;; the placement deallocation function whose parameters after the first are the allocation function's
                   ;; after the size ([expr.new]/28)
-                  (let [want (into [:void-ptr] (map abi/unq (drop 1 (:ps (:ty f)))))]
+                  (let [want (into [:void-ptr] (map abi/unq (drop 1 (:ps (:ty f)))))
+                        ;; (cpp-last-f, the checker: [expr.new]/30.1 (C++26; [temp.deduct.decl]/1 since C++98), a function
+                        ;; template among the candidates replaced by its specialization deduced from the allocation function's
+                        ;; parameter types, so `template<typename T> void operator delete(void*, Pool<T>&)` matches
+                        ;; `operator new(size_t, Pool<int>&)`; the one selected is named by the new-expression ([basic.def.odr]/5),
+                        ;; odr-used, its definition instantiated ([temp.inst]/11): init/placement4.C's `undef<T> t;`)
+                        tspecs (when (and (checking?) f (:dealloc-tmpl @hooks))
+                                 (let [es (if (= :class dscope) (map second (class-lookup cid dnm)) (lookup *root* dnm))
+                                       tids (distinct (keep #(when (and (= :tmpl (:e %)) (= :fn (:tk %))) (:id %)) es))]
+                                   (keep #(try ((:dealloc-tmpl @hooks) % (into [(abi/ptr abi/void)] (drop 1 (:ps (:ty f)))))
+                                               (catch arbace.lang.ExceptionInfo _ nil))
+                                         tids)))]
                     (first (keep (fn [id] (let [g (fnd id) ps (:ps (:ty g))]
                                             (when (and (= (count ps) (count want)) (void-ptr? (first ps)) (= (map abi/unq (rest ps)) (rest want)) (= (boolean (:va (:ty g))) (boolean (:va (:ty f)))))
-                                              {:fn id :place true})))
-                                 dids)))
+                                              (cond-> {:fn id :place true} (some #{id} tspecs) (assoc :tspec true)))))
+                                 (concat dids tspecs))))
                   (let [target {:size (= :global dscope) :align over}]
                     (or (when (seq dids) (resolve-dealloc dids target)) (when (= :global dscope) (implicit-dealloc array? target)))))]
     ;; (cpp-sema-rest (2), the checker: [expr.new]/28 (C++23 /30), a usual deallocation function that, taken as a placement one,
