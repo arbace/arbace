@@ -955,6 +955,13 @@
                           :else nil)))
               a (if (accept! p "...") (assoc a :pack true) a)
               out (conj out a)]
+          ;; (cpp-sema-rest3: before C++11 a `>>` lexeme is the shift operator alone, [temp.names]/3 of C++03 (C++11's N1757 splits
+          ;; it): after a type argument, closing the list by its first `>` is GCC's "'>>' should be '> >' within a nested template
+          ;; argument list" ("spurious '>>'" at the outermost); template/double-greater-than-fixit.C's `foo<foo<int>> i;` in C++98,
+          ;; template/error10.C -- an expression argument's `>>`, `B<256 >> 4>`, the shift GCC reads, not judged)
+          (when (and (< (.-year p) 2011) (#{:type :tmpl} (:k a)) (not (skim? p)) (main-tok? p (ix p)) (nil? (gt-lexeme-at p 0))
+                     (let [^T t (nxt p 0) ^T n (nxt p 1)] (and (t= t ">") (.-glue t) (= 2 (.-n t)) (t= n ">"))))
+            (soft-diag! p (ix p) "'>>' should be '> >' within a nested template argument list"))
           (cond (accept! p ",") (recur out)
                 (gt-close! p) out
                 :else (perr p "a template argument list"))))))]
@@ -6757,6 +6764,12 @@
                            ;; (a pointer or array member too, `static int S::*m[] = {...};`, cpp0x/pr71248.C: no integral type)
                            (not (some :c (mapcat :ptrs chain))))
                       (soft-diag! p (long (:i lp)) (str "ISO C++ forbids in-class initialization of non-const static member '" (:s lp) "'"))
+                      ;; (cpp-sema-rest3: and a const pointer or pointer to member, no integral or enumeration type, [class.static.data]/4:
+                      ;; template/static2.C's `static int A::* const p = P;`)
+                      (and (= ctx :member) (nil? fs) (= "static" (:storage ds)) (not (:constexpr ds)) (not (:inline ds))
+                           (not (:typedef ds)) (not (:friend ds)) (nil? tmpl) (or (is? p "=") (is? p "{"))
+                           (seq (mapcat :ptrs chain)) (some :c (mapcat :ptrs chain)) (empty? (mapcat :sufs chain)) (>= (.-year p) 2011))
+                      (soft-diag! p (long (:i lp)) (str "'constexpr' needed for in-class initialization of static data member '" (:s lp) "' of non-integral type"))
                       ;; (cpp-rind: and a const one of an array type, no integral type: GCC's "'constexpr' needed for in-class
                       ;; initialization of static data member 't' of non-integral type"; template/static1.C)
                       (and (= ctx :member) (nil? fs) (= "static" (:storage ds)) (not (:constexpr ds)) (not (:inline ds)) (:c ds)
