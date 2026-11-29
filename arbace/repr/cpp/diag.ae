@@ -3320,13 +3320,18 @@
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)
         unav? (fn [n] (some #(= "unavailable" (gnu-attr-name %)) (gnu-attrs-of n)))
-        types (java.util.HashSet.) values (java.util.HashMap.) members (java.util.HashMap.) lams (java.util.HashSet.)
+        types (java.util.HashSet.) values (java.util.HashMap.) members (java.util.HashMap.) lams (java.util.HashSet.) qtypes (java.util.HashSet.)
         note! (fn [^java.util.HashMap m nm u?] (let [[a b] (or (.get m nm) [0 0])] (.put m nm [(inc (long a)) (+ (long b) (if u? 1 0))])))
         _ (walk-nodes (fn [n parent]
                         (let [k (:kind n) nm (:name n)]
                           (when (string? nm)
                             (case k
-                              ("TypedefDecl" "TypeAliasDecl" "EnumDecl") (when (unav? n) (.add types nm))
+                              ("TypedefDecl" "TypeAliasDecl" "EnumDecl") (when (unav? n)
+                                                                           (.add types nm)
+                                                                           ;; (cpp-sema-rest3: a member type named qualified, `S2::B`, its
+                                                                           ;; class's name and, for a template's, any arguments: ext/attr-unavailable-11.C)
+                                                                           (when (and (= "CXXRecordDecl" (:kind parent)) (string? (:name parent)))
+                                                                             (.add qtypes [(:name parent) nm])))
                               "CXXRecordDecl" (when (unav? n) (.add types nm))
                               "ClassTemplateDecl" (when (some #(and (= "CXXRecordDecl" (:kind %)) (unav? %)) (:inner n)) (.add types nm))
                               "FunctionTemplateDecl" (note! values nm (some #(and (= "FunctionDecl" (:kind %)) (unav? %)) (:inner n)))
@@ -3341,7 +3346,9 @@
                               (when (= main (or (get-in n [:loc :file]) (get-in n [:range :begin :file]) main))
                                 (let [[l c] (line-col starts (long o))]
                                   (.add out {:line l :col c :kind :error :rule :unavailable :msg msg})))))
-        type-hit (fn [^String qt hidden] (first (filter #(and (not (contains? hidden %)) (re-find (re-pattern (str "(?<![\\w:])" (java.util.regex.Pattern/quote %) "\\b")) qt)) types)))
+        type-hit (fn [^String qt hidden] (or (first (filter #(and (not (contains? hidden %)) (re-find (re-pattern (str "(?<![\\w:])" (java.util.regex.Pattern/quote %) "\\b")) qt)) types))
+                                             (some (fn [[pn nm]] (when (re-find (re-pattern (str "(?<![\\w:])" (java.util.regex.Pattern/quote pn) "(?:<[^<>]*>)?::" (java.util.regex.Pattern/quote nm) "\\b")) qt) nm))
+                                                   qtypes)))
         ;; (queue 580: the kinds reported at below, the types' only when there is an unavailable type; a subtree without one skipped)
         reach? (reaches-fn (into #{"DeclRefExpr" "MemberExpr"}
                                  (when (seq types)
