@@ -13328,3 +13328,83 @@ inherit/using6.C (qualified and using-declared conversion-function-ids), cpp1z/d
 decomp3.C, lookup/missing-std-include-8.C. n/a candidates for the user: inherit/error2.C, virtual3.C (GCC's recovery after
 `struct B : virtual A;`, which declares B incomplete; the standard defines no recovery). Other areas' rows met: template
 instances (cpp0x/noexcept39.C, noexcept83.C, linkage2.C, template/pr54858.C).
+
+(2) The second part (2026-11-29, the same branch, a second agent after the first's harness stopped it): the first part's "Left"
+and the counted clang-pass rows its triage (.tmp/an/summ.txt) had not attempted, the non-template groups. Each rule from the
+standard's text (the GCC manual's for its extensions and warnings), the checker's alone unless named:
+
+- Conversion-function-ids: a member using-declarator naming no conversion function of the nominated class of that
+  conversion-type-id (and no conversion function template), [namespace.udecl]/1 with [class.qual]/1 and [class.conv.fct]/1 --
+  the type read whole, `operator typename S<T>::I*`, its lookup's refusal no refusal of the class, a pack expansion's parts kept
+  (inherit/using6.C, other/error5.C); a qualified conversion-function-id called with arguments, a conversion function having no
+  parameters ([class.conv.fct]/1, [over.match.viable]/2; conversion/op1.C); `o.operator T()` named by its type among the class's
+  and bases' conversion functions (the parser's :_convid on member expressions; cpp0x/rv-init1.C's
+  `a.operator volatile int&()`); an out-of-class definition of a conversion function no non-template one of the class
+  corresponds to ([dcl.meaning.general]/2.1; lookup/decl1.C).
+- References: a const volatile lvalue reference binds no xvalue ([dcl.init.ref]/5.2; conversion/pr100635.C); a reference to T1
+  from a class whose conversion functions to T1 all yield an lvalue for an rvalue reference or more cv-qualifiers than T1, none
+  binding directly and no constructor of T1 converting ([dcl.init.ref]/5.4.1, /5.4.3-5.4.4, CWG 1604, 1571, 1572), and from a
+  cv-qualified class prvalue T(...) (the temp-obj's :cx-cv; cpp0x/rv-init1.C); a braced reference from one element of a class whose
+  conversion function binds it directly is initialized from that element (CWG 1996, open; the first part's final check's loss,
+  cpp0x/initlist-ref2.C).
+- Overload resolution and initialization: copy-initialization's candidates the converting constructors alone, an explicit copy
+  constructor none ([over.match.ctor]/1; tc1/dr152.C); argument-dependent lookup's functions that are no templates no candidates
+  of a template-id ([temp.names]/3; the structured binding's get<0>(e) of cpp1z/decomp10.C); a using-declarator naming the
+  constructor of no direct base inherits nothing ([namespace.udecl]/3; cpp0x/inh-ctor33.C); an inherited constructor whose first
+  parameter is a reference to a class reference-related to both its own and the constructed class no candidate for one argument
+  ([over.match.funcs]/9; cpp1z/inh-ctor32.C); flexible array members' non-static initialization -- a block-scope variable, a
+  compound literal, a temporary, a mem-initializer -- an error (the GCC manual's "Arrays of Length Zero"; pr69338.C, pr69697.C;
+  -Wno-pedantic after -pedantic-errors turning the pedantic one off); a usual deallocation function matching a placement
+  allocation function ([expr.new]/28, a class's operator delete(void*, size_t) usual when it declares no one-parameter one,
+  [basic.stc.dynamic.deallocation]/2 of C++11; init/placement5.C).
+- Lookup and declarations: a using-declaration's variable beside another variable or function of the scope or another
+  using-declaration's ([basic.scope.scope]/4; lookup/using-decl1.C); a qualified destructor name in a member function of X,
+  `X::~A` naming no destructor of X and `A::~A` of a class no base of X without object ([expr.prim.id.dtor]/2,
+  [expr.prim.id.general]/2-3; lookup/dtor1.C); a declarator-id's qualifier no lookup finds, declared nowhere in the main file
+  (spellcheck-pr116771.C); a using-directive naming no namespace, std aside ([namespace.udir]/1; spellcheck-ns.C,
+  lookup/missing-std-include-5.C); a namespace's name where an expression's primary stands ([expr.prim.id]/1, the parser's
+  :_typex; cpp0x/decltype-100482.C); a scoped enumeration's enumerators in its enumerator-list's scope ([basic.scope.enum]; a
+  false undeclared name in cpp0x/scoped_enum.C); a virtual base's function with two final overriders ([class.virtual]/2;
+  warn/pr21983.C); a constructor no duplicate member of its class's name, and an explicit specialization's members of the class
+  template's name ([class.mem.general]/22; other/field1.C); default arguments redefined by a later declaration
+  ([dcl.fct.default]/4, diag.ae's default-arg-order; overload/new1.C); structured bindings' decl-specifiers, typedef, inline,
+  extern, constinit, consteval, explicit, __restrict, and static and thread_local before C++20 ([dcl.struct.bind]/1;
+  cpp1z/decomp3.C); std::tuple_element<i, E> incomplete or without `type` ([dcl.struct.bind]/4, not a header's; decomp10.C);
+  before C++20 a union's defaulted constexpr default constructor initializing no variant member ([dcl.constexpr]/4 of C++11-C++17,
+  [dcl.fct.def.default]/2; cpp0x/constexpr-union2.C); in C++11 an implicit or defaulted assignment operator no constexpr function
+  (C++14's [class.copy]/26; cpp0x/constexpr-trivial2.C).
+- Expressions: pointers to members compared through their composite type, the conversion through a virtual or ambiguous base
+  ([expr.eq]/4, [conv.mem]/2; conversion/ptrmem9.C); a pointer's floating other operand of + and -, and a compound assignment's
+  operands as the binary operator's, an arithmetic E1 taking no pointer ([expr.add]/1-2, [expr.assign]/7;
+  diagnostic/bad-binary-ops2.C); GNU vectors of different sizes ("Vector Extensions"; conversion/simd2.C); an array subscript of
+  scoped enumeration or floating type ([expr.sub]/2); a range-based for over an array of unknown bound, of incomplete elements or an
+  incomplete class ([stmt.ranged]/1; cpp0x/range-for16.C); sizeof of an incomplete class in an array bound, a variable's or a
+  member's ([expr.sizeof]/1; cpp1z/has-unique-obj-representations2.C); `&A<0>::~A` a destructor's address (template/dtor6.C).
+- GCC's own: -Wreturn-local-addr under -Werror or -Werror=return-local-addr (warn/Wreturn-local-addr.C); -Wmismatched-tags where
+  its `#pragma GCC diagnostic error` is in force (warn/Wmismatched-tags-8.C); a namespace-scope register variable without an asm
+  label, used ("Defining Global Register Variables"; [dcl.stc]/2 of C++14 makes any ill-formed, GCC rejects the used one alone,
+  cpp1z/register2.C; ubsan/pr85029.C).
+
+The rows: 35 more in test/cpp/sema-pass-rest.txt (73 in all). Checks: probes per rule with the valid forms beside the invalid
+(.tmp/q/*.C), the dm tool per candidate, and a targeted dg run per batch from the detached worktree .tmp/reg at the batch's
+commit (the candidates, the earlier batches' losses and the recorded passes using the constructs the batch changes, found by
+grep): c1 at `66d3f60b6` (134 files: 9 gained; lost cpp1z/using-variadic2.C, a pack expansion's conversion-function-id, and
+cpp2a/constinit1.C, a compound assignment's rv, both fixed in `b66ea1b73`), c2 at `45169acdb` (196 files, those two among them:
+6 more gained, 0 lost), c3 at `16ae2b77f` (678 files: 6 gained; ext/flexary6.C lost, an enumeration's sizeof refusal reported
+twice, fixed in `033d4aee3`), c4 at `9f36ce8ca` (372 files: 5 gained, flexary6.C passing; cpp2a/concepts-pr67774.C a timeout at
+the 300 s cap, the integration's), c5 at `4deb4ca41` (238 files: 7 gained; cpp1z/register2.C and register3.C lost, a register
+variable's error at its declaration, fixed in `c9ac33c2c` by GCC's used-only rule), c6 at `c9ac33c2c` (84 files: the last
+batch's rows, register2.C and register3.C passing again, 3 gained, 0 lost). Every recorded pass a batch's rules lost was rerun
+passing in a later batch; no full regression (the user: the integration's combined one counts). The dg negative control
+(dr2082-vs-dr1423), in c6, fails as it must.
+
+Left (read, not done): cpp0x/overload-conv-3.C, -5.C (two user-defined conversion sequences through different conversion
+functions indistinguishable, [over.ics.rank]/3.3, beside the checker's conv-for, which takes no ref-qualifier into account),
+cpp0x/constexpr-array12.C (a variable's point of declaration before its initializer, [basic.scope.pdecl]/1: tried in the parser
+and the checker, the constant evaluation then needing the partially initialized aggregate's elements, `a2.ar[0]` uninitialized
+beside `a1.ar[0]` initialized, reverted), the lambdas' odr-use of constants (lambda-61135.C, lambda-const8.C: a capture's need
+decided by the name's context, [basic.def.odr]/5), explicit object member functions by value (cpp23/explicit-obj-*.C: the
+checker refuses their bodies), cpp0x/inh-ctor19.C, expr/cond9.C, has-unique-obj-representations4.C (a static_assert's trait
+before the class's definition), conversion/pr58046.C and parse/access14.C (pointer-to-member and reference non-type arguments:
+templates'), cpp0x/pr58080.C, pr58674.C, pr61924.C (instances'). n/a candidate for the user: warn/Wshadow-5.C (`'bar' was not
+declared` after GCC rejects a block-scope function definition: GCC's recovery, which the standard does not define).
