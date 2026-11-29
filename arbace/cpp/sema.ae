@@ -8565,7 +8565,18 @@
       (or (get (:glam-convs c) F)
           ;; (the checker's position stays the conversion's: the call operator's specialization is analyzed here)
           (when-let [fid (let [a *at* saved (some-> a deref)]
-                           (try (some-> (when-let [h (:glam-spec @hooks)] (h tid F)) deduced!) (finally (when a (reset! a saved)))))]
+                           (try (some-> (when-let [h (:glam-spec @hooks)]
+                                          (try (h tid F)
+                                               ;; (cpp-read-tail3, the checker: the call operator's specialization deduced from F
+                                               ;; whose constraints are surely not satisfied: the conversion function template's
+                                               ;; specialization has the same associated constraints ([expr.prim.lambda.closure]/9
+                                               ;; with [temp.deduct.conv]), so no conversion function for F, conv-unsat-glam!)
+                                               (catch arbace.lang.ExceptionInfo e
+                                                 (if (:cx/constraint-false (ex-data e))
+                                                   (do (abi/update-cls! cid update :cx-glam-unsat (fnil conj #{}) F) nil)
+                                                   (throw e)))))
+                                        deduced!)
+                                (finally (when a (reset! a saved)))))]
             (let [f (fnd fid)
                   ret (let [r (:ret (:ty f))] (if (= :auto (:k r)) abi/void r))
                   ps (:ps (:ty f))
@@ -9269,6 +9280,13 @@
                   (when (and (checking?) fnp? (empty? (conv-tmpls cid)) (not (:glam-conv (abi/cls cid)))
                              (conv-for cid (update u :to dissoc :nx) explicit? (:c (:ty e))))
                     (fail :noconv "no viable conversion from '" (:name (abi/cls cid)) "' to " (pr-str (select-keys t [:k :n])) " (a function pointer conversion adds no noexcept)")))
+                ;; (cpp-read-tail3, the checker: a captureless generic lambda whose call operator's specialization for the target
+                ;; function type has constraints surely not satisfied, glam-conv!: no conversion, GCC's "cannot convert";
+                ;; cpp2a/concepts-lambda2.C's `Func f2 = [](auto a) requires false { return a; };`)
+                (let [u (abi/unq t)]
+                  (when (and (checking?) (abi/ptr? u) (abi/fn? (abi/unq (:to u)))
+                             (contains? (:cx-glam-unsat (abi/cls cid)) (abi/unq (:to u))))
+                    (fail :noconv "no viable conversion from '" (:name (abi/cls cid)) "' to a pointer to function (the call operator's constraints not satisfied)")))
                 (fail :conversion "no conversion function of " (:name (abi/cls cid)) " to " (pr-str t)))
         obj (if (= :pr (:cat e)) (materialize e) e)]
     ;; (cpp-sema-ovl, the checker: [dcl.fct.def.delete]/2 with [over.match.conv], the conversion function chosen deleted -- a
@@ -10638,6 +10656,16 @@
       (let [[out r] (binding [*cx-elide-off* (or *cx-elide-off* (boolean (:paren src)))] (elide-agg u items))]
         (if (seq r) src (assoc src :items out))))))
 
+
+(defn- cx-instance-nsdmi-error?
+  "cpp-read-tail3 (the checker): whether the refusal `e` of the default member initializer `dn` of the class `c`, a main file's
+  class template's specialization, is the program's own error ([temp.inst]/3 and /11: the default member initializer is
+  instantiated where a constructor uses it, its errors those of that instantiation, at the initializer -- GCC's \"no match\" at
+  cpp2a/concepts-lambda2.C's `char b2 = [](char t) requires false { return t; }('b');` in Bar<long long>): a sure failure, the
+  constructor's other members initialized on."
+  [c dn e]
+  (boolean (and (:tmpl c) (:targs c) (not (:header c)) (not (header-node? dn)) (not (:cx/reported (ex-data e)))
+                (or (sure-failure? e) (re-find #"^codegen: no match for call to an object of class" (str (ex-message e)))))))
 
 (def ^:dynamic *nsdmi-active* #{})
 
@@ -17290,8 +17318,9 @@
                                                                    d (binding [*cx-no-imm* (not own) *cx-at-override* (if own (or *cx-at-override* at) *cx-at-override*)] (nsdmi-guard cid fl #(analyze ctx dn)))] (if (= :init-list (:op d)) d d)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
                                         (catch arbace.lang.ExceptionInfo e
                                           (if (and (checking?) *on-refusal* (map? dn) (:range dn)
-                                                   (or (:cx/conv-explicit (ex-data e)) (re-find #"from initializer list would use explicit constructor" (str (.getMessage e)))))
-                                            (do (*on-refusal* e dn) {:i :none})
+                                                   (or (:cx/conv-explicit (ex-data e)) (re-find #"from initializer list would use explicit constructor" (str (.getMessage e)))
+                                                       (cx-instance-nsdmi-error? c dn e)))
+                                            (do (*on-refusal* e (or (:cx/node (ex-data e)) dn)) {:i :none})
                                             (throw e)))))
                                  ;; (cpp-decl2, the checker: a user-provided constructor leaving a member of reference type or of
                                  ;; const-qualified non-class type (or an array of it) without initialization, [class.base.init]/9.3
