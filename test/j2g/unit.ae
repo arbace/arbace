@@ -1184,6 +1184,48 @@
            (not ((names (go "n")) "MonitorEnter"))
            (pr-str (go "n")))))
 
+;; java-tail-1129: in a class read with its Java lines, a call or creation inside a statement with no Java line of its own (a
+;; throw: the converter puts the line on its expression) is written on its Java line whatever the member's forms line
+;; (ChainedExceptions' a(), member at the forms' 55, its catch's new HighLevelException(e) at Java's 48, t04701); a bound
+;; method reference's null check on its own line, earlier than its statement's too (NullCheckLineNumberTest's b::equals
+;; at 29 in the statement of line 30, t06329). The fixture test/j2g/unit/lines/ln/L.java (its forms, L.ae).
+
+(defn- lines-of
+  "The :j2g/line of every list in Go form f, with the list's head."
+  [f]
+  (for [x (tree-seq coll? seq f) :when (and (seq? x) (:j2g/line (meta x)))] [(:j2g/line (meta x)) (first x)]))
+
+(defn test-java-lines []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/lines" :tree true}] :variant-files []))
+        mw (let [mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        go (fn [n f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* (:classes e)
+                                 code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                         (try (binding [decls/*reached* (set (for [mm (:methods (a/decl n))]
+                                                                [n (:name mm) (:desc mm)]))]
+                                (doall (f n)))
+                              (catch Throwable t (str "threw: " t))))))
+        a-forms (go "ln/L" (fn [n] (decls/method-forms (m/pkg n) n (some #(when (= "a" (:name %)) %) (:methods (a/decl n))))))
+        ctor-forms (go "ln/L" (fn [n] (decls/ctor-forms (m/pkg n) n (some #(when (= "<init>" (:name %)) %) (:methods (a/decl n))))))]
+    (when (System/getenv "J2G_UNIT_SHOW") (prn a-forms) (prn (lines-of a-forms)) (prn ctor-forms) (prn (lines-of ctor-forms)))
+    (check "java-lines: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "java-lines: a()'s catch throws new X(e) on its Java line, 10, under the member's forms line 31"
+           (some #(= [10 'panic] %) (lines-of a-forms)) (pr-str (lines-of a-forms)))
+    (check "java-lines: the constructor's bound method reference checks q on its line, 18, in the statement of line 19"
+           (some (fn [x] (and (seq? x) (= 18 (:j2g/line (meta x)))
+                              (some #(and (symbol? %) (#{"NN" "J2g_NotNull"} (name %))) (tree-seq coll? seq x))))
+                 (tree-seq coll? seq ctor-forms))
+           (pr-str (lines-of ctor-forms)))
+    ;; a class of no field over jrt.Object is padded to 16 bytes (Go's tiny allocator: t04816), one with a field is not
+    (let [struct-of (fn [n] (some #(when (and (seq? %) (= 'go/type (first %)) (seq? (nth % 2 nil)) (= 'struct (first (nth % 2)))) (nth % 2))
+                                  (go n (fn [n] (decls/class-forms n)))))
+          padded? (fn [st] (boolean (some #(and (symbol? %) (= "j2g_pad" (name %))) (tree-seq coll? seq st))))]
+      (check "java-lines: Q, of no field, has the 8 bytes of padding (j2g_pad)" (padded? (struct-of "ln/Q")) (pr-str (struct-of "ln/Q")))
+      (check "java-lines: control: F, with an int field, has none" (not (padded? (struct-of "ln/F"))) (pr-str (struct-of "ln/F"))))))
+
 ;; java-small-1128: an abstract class's public constructors listed for reflection (out/member-tables' abstract-ctors) take
 ;; javac's descriptor, an inner member class's outer instance first, as a concrete class's (TypeAnnotationReflection's
 ;; Outer2.TestClassException2.class.getDeclaredConstructor(Outer2.class), t04723 compiled). The fixture
@@ -1489,6 +1531,7 @@
   (test-outer-super-object)
   (test-abstract-inner-ctor)
   (test-sync-empty)
+  (test-java-lines)
   (test-null-up)
   (test-support-tables)
   (test-unresolved-cause)
