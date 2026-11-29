@@ -14590,7 +14590,7 @@ template template parameter of a non-type parameter, an init-capture pack or an 
 35 to 50, 19 minutes: 9 gained, 2 lost to 300 s timeouts (cpp23/ext-floating12.C, cpp2a/concepts-pr67774.C: the latter 2 min 19 s in
 the dm tool alone, its diagnostics right); b2 at `dfb6b9fd1`, 10 files (lambda-uneval6.C, the 7 recorded passes whose text holds
 `decltype([`, the two timeouts), 2 threads: 2 gained (lambda-uneval6.C, lambda-uneval12.C), none lost, both timeouts passing. The dg
-negative control _control/dg/dr2082-vs-dr1423 run at the end (below). 11 rows in test/cpp/sema-pass-tmpl-a.txt.
+negative control _control/dg/dr2082-vs-dr1423 at `cd1b4c736`, its two files at 2 threads: failing as it must (both). 11 rows in test/cpp/sema-pass-tmpl-a.txt.
 
 Left in the area (read, not done; each its cause): cpp1z/class-deduction14.C (the user guide's return type
 `std::iterator_traits<int>::value_type` names no member of a header's class: the checker trusts no header class's missing member
