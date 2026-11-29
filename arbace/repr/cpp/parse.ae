@@ -1322,7 +1322,13 @@
              :false
              (type-ent? en)
              (if (and (:tmpl en) (not (:inj en)) (nil? (:args lp)))
-               (case ak :id :true :paren :ambig :brace braced :false) ; a class template's name: deduced arguments
+               ;; (cpp-tmpl-b: before C++17 a class template's name without a template argument list is no type-specifier --
+               ;; [dcl.type.simple]/2 of C++14 names a type by a type-name or a simple-template-id; the deduced class type is C++17's
+               ;; [dcl.type.class.deduct] -- so the parentheses after a declarator `f (A ())` are an initializer, not a parameter
+               ;; list; other/pr88187.C's "variable or field 'f' declared void")
+               (if (and (< (.-year p) 2017) (= ak :paren) (not (:ttp en)))
+                 :false
+                 (case ak :id :true :paren :ambig :brace braced :false)) ; a class template's name: deduced arguments
                (case ak :paren :ambig :brace braced :true))
              ;; (n-cpp-concepts: and before a name: a concept's name meant as a type, parse-decl-specs' "expected 'auto'" /
              ;; "does not constrain a type"; no expression has a concept-id followed by a name)
@@ -7291,6 +7297,13 @@
                                                          (str "reference to '" (:s (first parts)) "::" nm "' is ambiguous")))))
                       (and (= ctx :member) (>= np 2) cls (= cls (:s (nth parts (- np 2)))) (not (:friend ds)) (= 2 np) (not (:g qn)))
                       (soft-diag! p (long (:i (nth parts (- np 2)))) (str "extra qualification '" cls "::' on member '" (or (:s lp) (some->> (:dtor lp) (str "~")) "") "'"))
+                      ;; (cpp-tmpl-b: [temp.friend]/1, a friend function declarator whose declarator-id is a template-id names a
+                      ;; specialization of a function template: one of a variable template, `friend int A<>();`, is none, GCC's
+                      ;; "specialization of variable template 'template<class> int A<>' declared as function"; at its name;
+                      ;; diagnostic/not-a-function-template-1.C)
+                      (and (= ctx :member) (:friend ds) fs (:s lp) (:args lp) (= 1 np)
+                           (let [e (lookup (scope p) (:s lp))] (and (= :var (:k e)) (:tmpl e))))
+                      (soft-diag! p (long (:i lp)) (str "specialization of variable template '" (:s lp) "' declared as function"))
                       (and (= ctx :member) (:friend ds) (not fs) (:s lp) (not (:typedef ds))
                            ;; (cpp-rind: a function typedef's type declares a function, `friend F f;`)
                            (not= :f (:t (some-> base0 :ent :ty))))
@@ -8604,6 +8617,15 @@
                 (let [ts (loop [i b0 out []] (let [^T t (tok-at p i)] (if (or (t= t ";") (identical? :eof (.-k t)) (> (count out) 64)) out (recur (inc i) (conj out [i (.-s t)])))))]
                   (when-let [[bi] (and (#{"struct" "class" "union"} (second (first ts))) (first (filter #(= "{" (second %)) ts)))]
                     (soft-diag! p (long bi) "explicit instantiation cannot have a definition"))
+                  ;; (cpp-tmpl-b: [temp.explicit]/4-5, an explicit instantiation with a function declarator names a function
+                  ;; template's specialization: the template-id of a variable template, `template int A<>();`, names none, GCC's
+                  ;; "'template<class> int A<>' is not a function template", at its name; diagnostic/not-a-function-template-1.C)
+                  (when-let [[vi] (first (filter (fn [[i s]] (and (re-matches #"[A-Za-z_]\w*" s) (t= (tok-at p (inc (long i))) "<")
+                                                                  (not (t= (tok-at p (dec (long i))) "::"))
+                                                                  (let [e (lookup (scope p) s)] (and (= :var (:k e)) (:tmpl e)))
+                                                                  (when-let [c (angle-close p (inc (long i)))] (t= (tok-at p (inc (long c))) "("))))
+                                                 ts))]
+                    (soft-diag! p (long vi) (str "'" (.-s ^T (tok-at p (long vi))) "' is not a function template")))
                   (when-let [[oi] (first (filter #(= "operator" (second %)) ts))]
                     (when (and (not-any? #(= "(" (second %)) (drop-while #(<= (long (first %)) (+ (long oi) 1)) ts)))
                       (soft-diag! p (long oi) (str "declaration of 'operator" (second (second (drop-while #(< (long (first %)) (long oi)) ts))) "' as non-function"))))))
