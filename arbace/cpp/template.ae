@@ -1460,6 +1460,18 @@
   initializer, a value no constant (cpp0x/pr78765.C's `ValueTypeInfo<var>` of `static constexpr ValueType var = 0;`, which had
   read the initializer's 0 as the argument). Nil when `f` names no such variable."
   [scope f pt]
+  ;; (cpp-sema-rest, the checker: likewise a value-initialized prvalue of a class, `X{}` or `X()` -- [expr.type.conv]/2 --,
+  ;; converted by its conversion function and evaluated, a narrowing judged by value-arg: cpp0x/Wnarrowing8.C's C<X{}> of
+  ;; `constexpr operator int () { return 1000; }` for template<signed char>)
+  (if-let [[_ cn] (when (and (sema/checking?) (map? pt) (abi/integral? (abi/unq pt)) (seq? f) (= 'cpp/text (first f)) (string? (second f)))
+                    (re-matches #"\s*([A-Za-z_]\w*)\s*(?:\{\s*\}|\(\s*\))\s*" (second f)))]
+    (let [t (try (sema/resolve-type scope cn) (catch arbace.lang.ExceptionInfo _ nil))
+          c (when (and (map? t) (abi/class? (abi/unq t))) (abi/cls (:id (abi/unq t))))]
+      (when (and c (:complete c) (not (:header c)) (seq (sema/conv-fns (:id c))))
+        (let [x (try (sema/user-conv {:scope scope} {:op :temp-obj :init (sema/init-for (abi/unq t) nil {:scope scope} :value) :ty (abi/unq t) :cat :pr} pt false)
+                     (catch arbace.lang.ExceptionInfo _ nil))
+              v (when x (sema/ce-try x true))]
+          (when (and (map? v) (= :int (:op v)) (number? (:v v))) (:v v)))))
   (when (and (sema/checking?) (symbol? f) (nil? (namespace f)) (map? pt))
     (when-let [e (first (filter #(= :var (:e %)) (sema/lookup scope (name f))))]
       (let [vid (:id e) v (sema/var* vid)]
@@ -1476,7 +1488,7 @@
                 c (sema/ce-try x true)]
             (if (and (map? c) (= :int (:op c)) (number? (:v c)))
               (:v c)
-              (fail :template "not a constant: " (name f) " (an object of class type converted)"))))))))
+              (fail :template "not a constant: " (name f) " (an object of class type converted)")))))))))
 
 (declare cx-whole-type? unspelled sym-scope cx-not-structural)
 (defn- cx-ttp-value-types-differ?
