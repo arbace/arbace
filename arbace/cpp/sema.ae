@@ -14495,7 +14495,9 @@
   (when (and (checking?) (seq args) (:name callee) (not (:qualified callee)) (not (:obj callee)))
     (let [f (when-let [i (:fn-id ctx)] (fnd i))
           nm (:name callee)]
-      (when (and f (:tinst f) (not (:cls f)) (not (:this-type ctx))
+      (when (and f (or (and (:tinst f) (not (:cls f)) (not (:this-type ctx)))
+                       ;; (cpp-last-d: a lambda's call operator in such a specialization, :cx-lam-tinst)
+                       (some-> (:cls f) abi/cls :cx-lam-tinst))
                  (seq (filter #(#{:fn :tmpl} (:e %)) (binding [*cutoff* Long/MAX_VALUE] (lookup (:scope ctx) nm))))
                  (when-let [nss (sure-assoc-nss args)] (not (declared-in? nss nm))))
         (fail :adl "call to function '" nm "' that is neither visible in the template definition nor found by argument-dependent lookup"))
@@ -16085,6 +16087,14 @@
         _ (swap! abi/*classes* assoc id (cond-> {:id id :name nil :mname mname :dollar-key (when-not ul? [:fn (:fn-id ctx)]) :path path :scope cs :fields [] :bases [] :outer (:scope ctx) :lambda true}
                                           ;; (cpp-p2564: the lambda-expression's place, cx-main-fn?)
                                           (and (checking?) (:range n)) (assoc :cx-lambda-node {:range (:range n)})
+                                          ;; (cpp-last-d, the checker: in a non-member function template's specialization, or in a lambda
+                                          ;; of one, the compound-statement is the template's own ([temp.res.general]/1, [expr.prim.lambda.closure]/?
+                                          ;; the closure's call operator defined by the lambda-expression where it appears): its dependent names'
+                                          ;; unqualified lookup at the template's definition, [temp.dep.candidate]/1 with [over.match.oper]/3.2 --
+                                          ;; the enclosing body's cutoff, analyze-fn!'s, and adl-not-found!'s rule; lookup/operator-1.C's `!x`)
+                                          (and (checking?) encl-f (or (and (:tinst encl-f) (not (:cls encl-f)))
+                                                                      (some-> (:cls encl-f) abi/cls :cx-lam-tinst)))
+                                          (assoc :cx-lam-tinst true :cx-lam-cutoff (long *cutoff*))
                                           ;; (cpp-rt-own2: the parameters, mangled in the enclosing name's substitutions, abi's part-name)
                                           ul? (assoc :ul [ps k])))
         fid (next-id)
@@ -16156,7 +16166,7 @@
                 (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
                 (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm))))))))))
-        body-s (binding [*cutoff* Long/MAX_VALUE] (stmt lctx body))
+        body-s (binding [*cutoff* (if (checking?) (long (or (:cx-lam-cutoff (abi/cls id)) Long/MAX_VALUE)) Long/MAX_VALUE)] (stmt lctx body))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
         _ (upd-fn! fid #(-> % (assoc-in [:ty :ret] ret) (assoc :params pids :tbody body-s :nrvo (nrvo-var body-s) :statics @(:statics lctx))))
@@ -20361,7 +20371,7 @@
               ;; (cpp-sema-rest5, the checker: a lambda's call operator with an explicit object parameter, its captures named
               ;; through that parameter, [expr.prim.lambda.capture]/11 with [over.call.func]/? (P0847R7): entity-expr's :capfield)
               (and (checking?) glam (:xobj-static f) (first pids)) (assoc :xobj-self (first pids)))]
-    (binding [*cutoff* (cond glam (long (:glam-cutoff (abi/cls cls))) cls Long/MAX_VALUE :else (max (long cut) (long (or (:_b (:body f)) 0))))
+    (binding [*cutoff* (cond glam (long (:glam-cutoff (abi/cls cls))) cls (if (checking?) (long (or (:cx-lam-cutoff (abi/cls cls)) Long/MAX_VALUE)) Long/MAX_VALUE) :else (max (long cut) (long (or (:_b (:body f)) 0))))
               *src* (or (:src f) *src*)]
       (let [trace (fn [g] (if (System/getenv "CPP_HDR_TRACE")
                             (try (g) (catch arbace.lang.ExceptionInfo e
