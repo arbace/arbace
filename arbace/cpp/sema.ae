@@ -1062,7 +1062,7 @@
          (if-let [nm (when (and (checking?) (seq? q) (= '<> (first q))) (:cx/sure-incomplete (ex-data x)))]
            (if (cx-subst?)
              (cx-subst-fail! "incomplete type '" nm "' used in nested name specifier")
-             (fail :incomplete "incomplete type '" nm "' used in nested name specifier"))
+             (throw (ex-info (str "codegen: incomplete type '" nm "' used in nested name specifier") {:codegen/refused :incomplete :cx/scope-type true})))
            (throw x)))))
 
 (defn- cx-scope-sure-incomplete!
@@ -1077,7 +1077,7 @@
                (not (dt-dependent? (:targs c))))
       (if (cx-subst?)
         (cx-subst-fail! "incomplete type '" (:name c) "' used in nested name specifier")
-        (fail :incomplete "incomplete type '" (:name c) "' used in nested name specifier")))))
+        (throw (ex-info (str "codegen: incomplete type '" (:name c) "' used in nested name specifier") {:codegen/refused :incomplete :cx/scope-type true}))))))
 
 (defn- cx-no-type-named!
   "cpp-tpl2 (the checker): the refusal of a qualified name of the type `nm` that the complete class `t` (its bases complete, no
@@ -1665,7 +1665,10 @@
                                                                                  ;; cascade of an incomplete scope stays the instance's own)
                                                                                  ;; (cpp-sema-const: and an instance's ill-formed compound
                                                                                  ;; type, cx-formed!'s, its packs of different lengths)
-                                                                                 (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type '[^']*' used in nested name specifier" (str (ex-message e))))
+                                                                                 (or (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier" (str (ex-message e)))
+                                                                                     ;; (cpp-read-tail3: a qualified type name's incomplete scope,
+                                                                                     ;; cx-scope-sure-incomplete!'s, not an expression's)
+                                                                                     (:cx/scope-type (ex-data e))))
                                                                           (throw e) nil)))
       (try (ctad-compound! scope qt) nil
            (catch arbace.lang.ExceptionInfo e
@@ -11591,11 +11594,11 @@
     ;; (queue 492, the checker: an unqualified name no lookup finds, the parser's own lookup found nothing either (:_ent),
     ;; and no declaration of the unit has its name, so argument-dependent lookup cannot find it either, [basic.lookup.argdep]/4,
     ;; [temp.names]/3; GCC's "'x' was not declared in this scope", at the name)
-    ;; (cpp-read-tail3: or, a name that is no call's postfix-expression -- argument-dependent lookup applies to a call's
+    ;; (cpp-read-tail3: or, in a requires-expression's expression requirement (*cx-requirement*), a name that is no call's postfix-expression -- argument-dependent lookup applies to a call's
     ;; unqualified-id alone, [basic.lookup.argdep]/1 -- that unqualified lookup finds nowhere from its scope and no header
     ;; declares, cx-undeclared?: a requires-expression's parameter of another concept named alike, cpp2a/concepts-pr67178.C's `x;`)
     (when (and (checking?) (empty? es) (not g) (empty? q) (:_wn n) (nil? (:_ent n))
-               (or (cx-declared-nowhere? nm) (and (not (identical? n *cx-callee-node*)) (cx-undeclared? (:scope ctx) nm))))
+               (or (cx-declared-nowhere? nm) (and *cx-requirement* (get-in n [:range :begin :offset]) (not (header-node? n)) (not (identical? n *cx-callee-node*)) (cx-undeclared? (:scope ctx) nm))))
       (throw (ex-info (str "codegen: use of undeclared identifier '" nm "'") {:codegen/refused :undecl :cx/node n})))
     ;; nothing visible: a call's argument-dependent lookup may still find a function (template)
     (when (and (empty? es) (or g (seq q)))
