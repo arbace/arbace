@@ -1927,6 +1927,8 @@
             export-keys (when-let [f (System/getenv "CORE_EXPORT_KEYS")]
                           (set (for [l (str/split-lines (slurp f)) :let [l (str/trim l)] :when (seq l)] l)))
             exported (atom [])
+            ;; queue 600 (for 600c): the export keys some module file's run reached (built or not), for the list of those none reached
+            reached (atom #{})
             ;; core's native interface so far (this run's modules, and the last run's: native-iface.edn)
             native-file (File. (str cache-dir (if *debug-assertions* "/native-iface.edn" "/native-iface-nodebug.edn")))
             ;; RF12-P2 (b): core's interface in one collection pass over the files (CORE_IFACE_FILES: a file listing others,
@@ -1970,9 +1972,12 @@
                                 _ (when (and t w (nil? @control) (= t (oracle-text w))) (reset! control [k t]))]
                             (when (and dump t) (.mkdirs (File. ^String dump)) (spit (str dump "/" k ".mir") t))
                             (when-let [rd (System/getenv "CORE_RAW")] (when b (.mkdirs (File. ^String rd)) (spit (str rd "/" k ".edn") (binding [*print-meta* true] (pr-str b)))))
-                            ;; queue 600: CORE_VERBOSE also names why a wanted body was not built (its error, nothing exported)
-                            (when (and verbose (nil? b) export-keys (export-keys k))
-                              (println "   not built:" k (subs (str err) 0 (min 300 (count (str err))))))
+                            ;; queue 600: why a wanted body was not built (its error and detail, nothing exported), with or without
+                            ;; CORE_VERBOSE
+                            (when (and export-keys (export-keys k)) (swap! reached conj k))
+                            (when (and (nil? b) export-keys (export-keys k))
+                              (println "   not built:" k (subs (str err) 0 (min 300 (count (str err))))
+                                       (if (and detail (not= "nil" detail)) (subs (str detail) 0 (min 400 (count (str detail)))) "")))
                             (let [row (if (nil? w) [:no-oracle nm k] (judge nm (oracle-text w) t err detail))]
                               (when (and b (or (and export-re (re-find export-re (str nm))) (and export-keys (export-keys k))))
                                 (when-let [e (cond-> (export-entry b k (contains? #{:equal :equal-alloc-ids :equal-allocs} (first row)))
@@ -1998,6 +2003,10 @@
             (flush)
             (when verbose (doseq [r rows :when (not= :equal (first r))] (println "  " (pr-str r))))
             (println "  refusals:" (pr-str (frequencies (for [r rows :when (= :refused (first r))] (nth r 2)))))))
+        ;; queue 600 (for 600c): the export keys no module file's run reached at all (no body of that key in the module files)
+        (when export-keys
+          (doseq [k (sort (remove @reached export-keys))]
+            (println "   not built:" k "no body of that key in the module files")))
         ;; the negative control (GTS81 (a)): an equal body's text judged against another body's rustc text, which must differ
         (when-let [[k t] @control]
           (let [other (first (filter #(not= k %) (sort (keys oracle))))
