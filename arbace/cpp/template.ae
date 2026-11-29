@@ -4973,6 +4973,15 @@
                   ;; class template, [temp.names]/4-5: GCC's "names 'struct A<int>::D', which is not a class template")
                   (when (and (sema/checking?) in (some #(and (= :type (:e %)) (abi/class? (:ty %))) es))
                     (fail :template "'" (name nm) "' names a class, which is not a class template"))
+                  ;; (cpp-last-g, the checker: [temp.names]/5 with [class.member.lookup], `typename X::template rebind<U>` whose X is a
+                  ;; complete class (its bases complete, its arguments concrete, no header's) that declares and inherits no member of
+                  ;; that name: GCC's "no class template named 'rebind' in ...", a specialization's member's error at the member
+                  ;; (cx-inst-member-error?'s); ubsan/pr61272.C's _Vector_base's typedef over __alloc_traits<...>)
+                  (when-let [c (and (sema/checking?) in (empty? es) (integer? (:cls in)) (abi/cls (:cls in)))]
+                    (when (and (:complete c) (not (:defining c)) (not (:header c)) (not (dependent? (:targs c)))
+                               (not (:cx-inst-refused c)) (not (contains? (:cx-bad-names c) (name nm)))
+                               (every? #(let [b (abi/cls (:cls %))] (and b (:complete b))) (:bases c)))
+                      (fail :template "no class template named '" (name nm) "' in '" (:name c) "'")))
                   (fail :template "not a template: " nm))
         t (tmpl tid)]
     (when-not (#{:class :alias} (:tk t)) (fail :template "not a class or alias template: " nm))
@@ -7832,7 +7841,11 @@
                 (when (sema/checking?)
                   (abi/update-cls! (:cls scope) update :cx-ctor-tmpl-cx (fnil conj []) (boolean (or (:constexpr n) (:_consteval n) (:constexpr pattern) (:_consteval pattern))))))
             (do (when conv? (abi/update-cls! (:cls scope) update :conv-tmpls (fnil conj []) tid))
-                (enter! scope (:name n) {:e :tmpl :tk :fn :id tid :pos (long (or (:_b n) 0))})))))
+                ;; (cpp-last-g, the checker: a member function template's class and access, for a using-declaration's
+                ;; [namespace.udecl]/19 check, sema's)
+                (enter! scope (:name n) (cond-> {:e :tmpl :tk :fn :id tid :pos (long (or (:_b n) 0))}
+                                          (and (sema/checking?) (:cls scope) sema/*member-access*)
+                                          (assoc :cx-cls (:cls scope) :cx-access sema/*member-access*)))))))
       :template))))
     "CXXDeductionGuideDecl" (or (user-guide! scope n [] n) :template)
     ;; a concept ([temp.concept]): its parameters and constraint expression; a concept-id is its satisfaction (G4)
@@ -8678,6 +8691,21 @@
            (catch arbace.lang.ExceptionInfo e
              (when (and (sema/sure-failure? e) (re-find #"^codegen: no viable function among [1-9]" (str (ex-message e))))
                (sema/*on-refusal* e st)))))
+    ;; (cpp-last-g: a main file's class template no use instantiates whose template parameters are all unnamed, so no construct
+    ;; of its definition can depend on one: its hypothetical instantiation ([temp.res.general]/6) for arguments of its parameters'
+    ;; kinds is its definition's check, each member's error at that member (sema/*cx-defcheck-cls*), nothing of it odr-used;
+    ;; parse/error15.C's `template <int> struct C` with `N::A f2;`, `N::C::INVALID f4;`, `typename N::A f7;` at gnu++14)
+    (doseq [[tid t] (sort-by key @*tmpls*)
+            :when (and (= :class (:tk t)) (map? (:pattern t)) (empty? (:insts t)) (not (sema/header-node? (:pattern t)))
+                       (seq (:params t)) (every? #(nil? (:name %)) (:params t))
+                       (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
+                                                  (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s)))))
+            :let [args (binding [sema/*cx-defcheck* true] (cx-defcheck-args t))]
+            :when args]
+      (try (binding [sema/*cx-defcheck* true sema/*cx-defcheck-cls* true sema/*at* (atom (:pattern t))] (instantiate-class tid args))
+           (catch arbace.lang.ExceptionInfo e
+             (when (and (:codegen/refused (ex-data e)) (:cx/node (ex-data e)) (not (:cx/reported (ex-data e))))
+               (sema/*on-refusal* e (:cx/node (ex-data e)))))))
     (vec (for [t (cx-defcheck-candidates)
                :let [args (binding [sema/*cx-defcheck* true] (cx-defcheck-args t))
                      _ (when (System/getenv "CPP_DEFCHECK_TRACE") (binding [*out* *err*] (println "defcheck" (:name t) (pr-str args))))
