@@ -1834,6 +1834,10 @@
     (or
      ;; no designators: the list's semantic form by clang's InitListChecker (arbace.repr.cpp.sema), when it can be decided
      (when (nil? (:_desigs x)) (sema/semantic-list t x (.-year p) (in-template? p) (fn [t2 x2] (designate p t2 x2))))
+     ;; (cpp-sema-rest: a class with a user-declared constructor is no aggregate, [dcl.init.aggr]/1, its designators placed
+     ;; nowhere: the list kept with them, for the checker's [dcl.init.list]/3.1, cpp2a/desig16.C)
+     (when-let [ce (class-ent-of t)]
+       (when (some-> ^java.util.HashMap (sema/info ce) (.get :user-ctor)) x))
      (let [ds0 (:_desigs x)
           kids (vec (:inner x))
           ce (class-ent-of t)
@@ -2586,6 +2590,9 @@
             (soft-diag! p (long (:i lp)) (str "'::" (:s lp) "' has not been declared")))
           (node p "DeclRefExpr" b (:e qn) (merge (written-name p qn)
                                           {:_ent en
+                                           ;; (cpp-sema-rest: a conversion-function-id's conversion-type-id, the name being "" as
+                                           ;; before, for the checker's [class.conv.fct] rule)
+                                           :_convid (when (:conv lp) (qt (:conv lp)))
                                            :_this (boolean (and (= 1 (count (:parts qn))) (not (:g qn)) (:s lp)
                                                                 (or (= :var (:k en))
                                                                     (and (= :fn (:k en))
@@ -2599,7 +2606,10 @@
                                            ;; it for a functional cast ([expr.prim.id]/1: an id-expression names no type): GCC's
                                            ;; "expected primary-expression before X" (arbace.repr.cpp.diag/type-exprs over the final
                                            ;; tree, so a tentative parse's leaves none): the name's offset and the next token
-                                           :_typex (when (and (type-ent? en) (:s lp) (not (:args lp)) (main-tok? p b) (not (skim? p)))
+                                           ;; (cpp-sema-rest (2): a namespace's name alone too, [basic.namespace] with [expr.prim.id]/1:
+                                           ;; `decltype(N)`, cpp0x/decltype-100482.C)
+                                           :_typex (when (and (or (type-ent? en) (and (= :ns (:k en)) (= 1 (count (:parts qn))) (not (:g qn))))
+                                                              (:s lp) (not (:args lp)) (main-tok? p b) (not (skim? p)))
                                                      [(.-o (tok-at p b)) (ts (cur p))])
                                            ;; CX12: an unqualified name no lookup finds, not in a class template's member (Sema's
                                            ;; ActOnIdExpression -> DiagnoseEmptyLookup, "use of undeclared identifier"; a call's
@@ -2645,6 +2655,9 @@
     (node p "MemberExpr" (nb base) (:e qn)
           (cond-> (merge (written-name p qn) {:name nm :isArrow arrow :inner [base]})
             mfn (assoc :_mfn mfn :_objdep dep)
+            ;; (cpp-sema-rest (2): a conversion-function-id's conversion-type-id, the name "" as before, for the checker's
+            ;; member lookup by type, [class.conv.fct]/1)
+            (:conv lp) (assoc :_convid (qt (:conv lp)))
             ;; a member of a type-dependent object that no class of the current instantiation has: clang's
             ;; CXXDependentScopeMemberExpr (Sema::ActOnMemberAccessExpr, ActOnDependentMemberExpr)
             (and (nil? mfn) (:s lp) (= 1 (count (:parts qn))) (type-dependent? p base)
@@ -2856,6 +2869,16 @@
               (let [^T u (tok-at p j)]
                 (cond (t= u "::") (recur (inc j) (inc q))
                       (identical? :id (.-k u)) (recur (inc j) q)
+                      ;; (cpp-sema-rest (2): a template-id's arguments skipped, `&A<0>::~A`, template/dtor6.C)
+                      (and (t= u "<") (identical? :id (tk (tok-at p (dec j)))))
+                      (let [k (loop [k (inc j) d 1]
+                                (let [^T w (tok-at p k)]
+                                  (cond (or (nil? w) (> (- k j) 64) (t= w ";") (t= w "{")) nil
+                                        (t= w "<") (recur (inc k) (inc d))
+                                        (t= w ">") (if (= d 1) k (recur (inc k) (dec d)))
+                                        (t= w ">>") (if (<= d 2) k (recur (inc k) (- d 2)))
+                                        :else (recur (inc k) d))))]
+                        (when k (recur (inc k) q)))
                       (and (t= u "~") (pos? q) (identical? :id (tk (tok-at p (inc j)))) (not (t= (tok-at p (+ j 2)) "(")))
                       (soft-diag! p (ix p) (str "taking address of destructor '" (tok-text p (inc (ix p)) (inc j)) "'"))
                       :else nil))))
@@ -4745,6 +4768,14 @@
                                          (and (is? p "::") (name-start? p)) (and (is? p "template") false)))
           (let [i (ix p) qn (binding [*declarator-id* true] (parse-name p :parse))
                 lp (peek (:parts qn))]
+            ;; (cpp-sema-rest (2): [dcl.meaning.general]/1 with [basic.lookup.qual]/1, a declarator-id's nested-name-specifier's
+            ;; first name no lookup finds, the main file declaring it nowhere: GCC's "'X' has not been declared", at the name, as a
+            ;; type's (parse-decl-specs*); spellcheck-pr116771.C's `layout_pirnter::print_newline ()`)
+            (let [f (first (:parts qn))]
+              (when (and *full-headers* (= mode :named) (not (skim? p)) (not *tentative*) (> (count (:parts qn)) 1) (not (:g qn)) (:s f) (not (:args f)) (:i f)
+                         (main-tok? p (long (:i f))) (nil? (lookup (scope p) (:s f))) (not (declared-in-main? p (:s f)))
+                         (not= "std" (:s f)))
+                (soft-diag! p (long (:i f)) (str "'" (:s f) "' has not been declared"))))
             [qn (long (:i lp)) nil])
           (and (is? p "(") (nested-declarator? p mode))
           (do (adv! p) (let [d (parse-declarator p mode)] (expect! p ")") [(:name (loop [d d] (if (:nested d) (recur (:nested d)) d))) nil d]))
@@ -5487,12 +5518,15 @@
               ;; (cpp-sema-tmpl: [temp.expl.spec]/2 of C++17 with [class.mem.general]/? : an explicit specialization of a member class
               ;; template is declared where the member may be defined, its class's namespace or an enclosing one: `template <> struct
               ;; S::foo<int> {};` inside N::M of N's S is GCC's "specialization of '...' in different namespace"; template/spec41.C)
-              _ (when (and hdr (zero? (long (:n hdr))) qent (:class qent) (:scope qent) (:args lp) (not (skim? p)) (not (:friend ds))
+              ;; (cpp-sema-inst: the class named through an alias-declaration, `using S = ::N::S;` in N::M, is its target's:
+              ;; [dcl.typedef]/2, the typedef-name denotes the class, whose own namespace is N)
+              _ (when-let [qent (if (and (map? (:target qent)) (:class (:target qent)) (:scope (:target qent))) (:target qent) qent)]
+                  (when (and hdr (zero? (long (:n hdr))) qent (:class qent) (:scope qent) (:args lp) (not (skim? p)) (not (:friend ds))
                            (main-tok? p (long (:i lp))))
                   (let [home (sc/enclosing (sc/parent-of (:scope qent)) #{:ns})
                         here (sc/enclosing (scope p) #{:ns})]
                     (when (and home here (not (loop [s home] (cond (nil? s) false (identical? s here) true :else (recur (sc/enclosing (sc/parent-of s) #{:ns}))))))
-                      (soft-diag! p (long (:i lp)) (str "specialization of '" nm "' in different namespace")))))
+                      (soft-diag! p (long (:i lp)) (str "specialization of '" nm "' in different namespace"))))))
               ;; (cpp-rind: [class.pre]/3, a class-head-name's nested-name-specifier is no `::` alone: GCC's "global qualification of
               ;; class name is invalid before '{' token"; template/crash80.C)
               _ (when (and qn (:g qn) (not (skim? p)) (main-tok? p (long (:i lp))))
@@ -5769,7 +5803,10 @@
                          (let [b (ix p) cn (ts (cur p))]
                            (adv! p)
                            (let [as (attr-nodes p)
-                                 x (when (accept! p "=") (if (skim? p) (do (skip-until! p #{"," "}"}) nil) (parse-cond-expr p)))
+                                 ;; (cpp-sema-rest (2): [basic.scope.enum] with [dcl.enum]/2, a scoped enumeration's enumerators are
+                                 ;; in its scope, which an enumerator's initializer is in: `Indigo = Green + 2` names Color2's
+                                 ;; Green, no undeclared name; cpp0x/scoped_enum.C)
+                                 x (when (accept! p "=") (if (skim? p) (do (skip-until! p #{"," "}"}) nil) (if scoped (in-scope p es (parse-cond-expr p)) (parse-cond-expr p))))
                                  n (node p "EnumConstantDecl" b (last-ix p) {:name cn :loc (loc p b) :inner (vec (concat as (when x [x])))})]
                              (sc/declare! es {:k :var :name cn :enumerator true})
                              ;; (cpp-singles: [basic.scope.scope]/4, an unscoped enumeration's enumerator in a class scope where a
@@ -6027,6 +6064,25 @@
 (defn- parse-decomposition
   "A structured binding declaration after its decl-specifiers: the DecompositionDecl node."
   [^P p ds ctx base]
+  ;; (cpp-sema-rest (2): [dcl.struct.bind]/1, a structured binding declaration's decl-specifier-seq holds the type-specifier auto
+  ;; and cv-qualifiers alone, since C++20 static and thread_local too ([dcl.stc]/? and P1091R3): GCC's "structured binding
+  ;; declaration cannot be 'typedef'" ('inline', 'extern', 'constinit', 'consteval'), "'explicit' outside class declaration",
+  ;; "invalid use of 'restrict'", each at the declaration; the pedwarn "structured binding declaration can be 'static' only in
+  ;; -std=c++20" before C++20 (decl-specifiers judged elsewhere aside: 'friend', 'virtual', 'constexpr' of a condition);
+  ;; cpp1z/decomp3.C)
+  (when (and (not (skim? p)) (:b ds) (main-tok? p (long (:b ds))))
+    (let [b (long (:b ds))]
+      (doseq [[k w] [[:typedef "typedef"] [:inline "inline"] [:constinit "constinit"] [:consteval "consteval"]]
+              :when (get ds k)]
+        (soft-diag! p b (str "structured binding declaration cannot be '" w "'")))
+      (when (and (:constexpr ds) (not= ctx :block-cond))
+        (soft-diag! p b "structured binding declaration cannot be 'constexpr'"))
+      (when (= "extern" (:storage ds)) (soft-diag! p b "structured binding declaration cannot be 'extern'"))
+      (when (:explicit ds) (soft-diag! p b "'explicit' outside class declaration"))
+      (when (:rs-spec ds) (soft-diag! p b "invalid use of 'restrict'"))
+      (when (< (.-year p) 2020)
+        (when (= "static" (:storage ds)) (pedantic-diag! p b "structured binding declaration can be 'static' only in -std=c++20 or -std=gnu++20"))
+        (when (:tls ds) (pedantic-diag! p b "structured binding declaration can be 'thread_local' only in -std=c++20 or -std=gnu++20")))))
   (let [ref (cond (accept! p "&") :lr (accept! p "&&") :rr :else nil)
         li (ix p)
         ;; (cpp-read, 2026-11-22: structured bindings are C++17's, [dcl.struct.bind]: GCC's pedwarn "structured bindings only
@@ -7536,6 +7592,8 @@
                               (:tls ds) (assoc :tls (:tls ds))
                               (:constinit ds) (assoc :_constinit true)
                               (and al (= "register" (:storage ds))) (assoc :_asmreg true)
+                              ;; (cpp-sema-rest (2): a register variable without an asm label, arbace.repr.cpp.diag/global-register)
+                              (and (not al) (= "register" (:storage ds)) (= ctx :top)) (assoc :_reg-noasm true)
                               init (assoc :init init)
                               (:args lp) (assoc :_args (:args lp))
                               ctad0 (assoc :_ctad ctad0)
@@ -8384,6 +8442,14 @@
             (when (and (is? p "[") (is-at? p 1 "[") (not (skim? p)) (main-tok? p (ix p)))
               (soft-diag! p (ix p) "expected ';' before '[' token"))
             (attr-nodes p)
+            ;; (cpp-sema-rest (2): [namespace.udir]/1, a using-directive nominates a namespace: a name that finds none (GCC
+            ;; declares std itself) is GCC's "'X' is not a namespace-name", at its last name; spellcheck-ns.C's
+            ;; `using namespace outer::inner_ms;`, lookup/missing-std-include-5.C's std::complex_literals without <complex>)
+            (let [l (peek (:parts qn))]
+              (when (and *full-headers* (not (skim? p)) (nil? (:ent qn)) (:s l) (:i l) (not (:args l)) (main-tok? p (long (:i l)))
+                         (not (and (= 1 (count (:parts qn))) (= "std" (:s l))))
+                         (or (> (count (:parts qn)) 1) (not (declared-in-main? p (:s l)))))
+                (soft-diag! p (long (:i l)) (str "'" (:s l) "' is not a namespace-name"))))
             (expect! p ";")
             (when-let [s (ent-scope (:ent qn))] (sc/add-using! (sc/decl-scope (scope p)) s))
             [(node p "UsingDirectiveDecl" b e {})]))
