@@ -6370,6 +6370,29 @@
       (swap! *tmpls* assoc tid {:id tid :tk tk :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
                                 :pos (:_b n) :insts {} :constraint (:requiresClause n)})
       (enter! scope (:name n) {:e :tmpl :tk tk :id tid :pos (long (or (:_b n) 0))})
+      ;; (cpp-sema-inst, the checker: [temp.inst]/3, a member alias template's declaration is instantiated with its class's
+      ;; specialization: a template-id of its defining-type-id whose template is then an alias template, given a pack expansion
+      ;; for a parameter that is no pack with no pack before it -- `using type = T<Y..., Z...>;` of T = C, `template <class X,
+      ;; class Y> using C = ...` -- is ill-formed (CWG 1430, [temp.alias]/2), GCC's "pack expansion argument for non-pack
+      ;; parameter", at the member alias template; cpp0x/alias-decl-37.C's D<C>)
+      (when-let [cid (and (sema/checking?) sema/*on-refusal* (= :alias tk) (:cls scope) (:targs (abi/cls (:cls scope)))
+                          (map? pattern) (not (sema/header-node? n)) (:cls scope))]
+        (let [f (try (ct/parse-type (str (get-in pattern [:type :qualType]))) (catch Exception _ nil))
+              bad (some (fn [x]
+                          (when (and (seq? x) (= '<> (first x)) (symbol? (second x)) (nil? (namespace (second x))))
+                            (let [e (first (try (sema/lookup scope (str (second x))) (catch arbace.lang.ExceptionInfo _ nil)))
+                                  at (when (and e (= :tmpl (:e e))) (let [t (tmpl (:id e))] (when (= :alias (:tk t)) t)))
+                                  ps (vec (:params at))]
+                              (when at
+                                (some (fn [[i a]] (and (seq? a) (= 'pack-expand (first a)) (< i (count ps)) (not-any? :pack (subvec ps 0 (inc i)))
+                                                       (:name at)))
+                                      (map-indexed vector (nnext x)))))))
+                        (tree-seq seq? seq f))]
+          (when bad
+            (let [at (if (get-in pattern [:loc :offset]) {:range {:begin (:loc pattern)}} n)]
+              (sema/*on-refusal* (ex-info (str "codegen: pack expansion argument for non-pack parameter of alias template " bad)
+                                          {:codegen/refused :template :cx/node at})
+                                 at)))))
       :template)
     ;; (CP338 (a): a variable template's partial specialization, kept as a class template's is: its arguments as written
     ;; after its name, matched when a specialization is named, var-template-inst)
