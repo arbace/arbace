@@ -5418,7 +5418,27 @@
         ;; (the spellings with the parameters' names replaced by their positions: _InIterator and _FwdIterator alike)
         norm (fn [x ps] (reduce (fn [t [i p]] (if (:name p) (str/replace t (re-pattern (str "\\b" (java.util.regex.Pattern/quote (:name p)) "\\b")) (str "#P" i)) t))
                                 (str/replace (str x) #"\s+" " ") (map-indexed vector ps)))
-        mid (:id (or (first (filter #(= (norm qt params) (norm (get-in (:pattern (tmpl (:id %))) [:type :qualType]) (:params (tmpl (:id %))))) cands)) (first cands)))]
+        exact (first (filter #(= (norm qt params) (norm (get-in (:pattern (tmpl (:id %))) [:type :qualType]) (:params (tmpl (:id %))))) cands))
+        ;; (cpp-sema-inst, the checker: [temp.mem]/1 with [dcl.meaning.general]/1 and [temp.over.link]/6-7, a member template
+        ;; defined outside its main file's class redeclares one of its member templates, the same template-head and an
+        ;; equivalent signature: none of the name with as many template parameters, or none whose type, its parameters' names
+        ;; by position, is the definition's where both types are spelled with those parameters and fundamental types alone
+        ;; (`void (T *)` against `void (T)`), is GCC's "no declaration matches", a member function template's
+        ;; "does not match any template declaration"; template/error18.C, error21.C)
+        simple? (fn [t] (let [t (str t)]
+                          (and (re-matches #"[\s\w#*&(),]*" t)
+                               (every? #(or (re-matches #"#P\d+" %) (#{"void" "int" "char" "bool" "long" "short" "unsigned" "signed" "float" "double" "const" "volatile"} %))
+                                       (re-seq #"#?[A-Za-z_]\w*" t)))))
+        _ (when (and (sema/checking?) (not (sema/header-node? n)) (not (:header c)) (:complete c) (not= "CXXConstructorDecl" (:kind pat)))
+            (let [all (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) (.get ^java.util.HashMap (:names (:scope c)) (:name n)))]
+              (when (and (seq all) (not exact) (not-any? :pack params)
+                         (not-any? #(some :pack (:params (tmpl (:id %)))) all)
+                         (or (empty? cands)
+                             (and (simple? (norm qt params))
+                                  (every? #(simple? (norm (get-in (:pattern (tmpl (:id %))) [:type :qualType]) (:params (tmpl (:id %))))) cands))))
+                (throw (ex-info (str "codegen: no declaration matches '" (:name n) "' in '" (:name c) "' (an out-of-class member template's definition)")
+                                {:codegen/refused :decl :cx/node (if (get-in pat [:loc :offset]) {:range {:begin (:loc pat)}} pat)})))))
+        mid (:id (or exact (first cands)))]
     (when-not (or mid (sema/header-node? n)) (fail :template "no member template " (:name n) " to define"))
     ;; (a header's whose declaration in the class was dropped: none to define, G4)
     (when mid
