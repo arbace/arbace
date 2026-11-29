@@ -27919,3 +27919,84 @@ from `39471d7a7`, go to a later integration). Their rules are in doc/cpp/CPP-SUR
   with the main session's removal of oc-compiled's private cache. Alternatives considered: recording each branch alone (four
   records and no proof of the combination); recording pr67774 as the timeout (a recorded pass lost to the host's load, not to a rule,
   the base past the cap too).
+
+## 2026-11-29 — OCaml's light AOT level: the 15 deferred rows (oc-tail-1129): AOT 593 / 0 / 15 -> 603 / 0 / 5
+
+The coordinator's brief: find each deferred row's cause in OCaml's AOT cell and fix it at the light level (o2j's code generation or a
+cap by the 1.5x rule, the C API stubs, GC behaviour, the missing Unix primitive), or list it as an n/a candidate with evidence. Branch
+`oc-tail-1129` from mac/next `be568fea1`; on stage 0 (no gate executable, no bin/gate). The compiled level, its records and the
+oc-compiled worktree untouched; o2j unchanged. Details in doc/ocaml/OCAML-SURVEY.md, "As built: oc-tail-1129".
+
+- test_unix_cmdline (`:unix-unported`): Unix.execv at the light level. The light runner's host (test/ocaml/o2j/host.ae) gets `Exec`, the
+  compiled main's execFile Close as goi's Go forms; HostSys/lightExec passes ExtProc/exec's request; the runner's process becomes the
+  program (OC208 (b) had left exec to the compiled level; the host the light level gained at oc-design makes it possible here too).
+- weaklifetime (`:gc-and-memory`): Weak.check got the key, and a get during Go's mark makes the referent strong for that cycle, so the
+  program's own checks kept dropped blocks alive. Weak keys' references now go on a queue (ExtGc/weakQ), and Weak.check and
+  Ephemeron.check_key ask isEnqueued (ExtGc/ephLive); gcCycles drains the queue.
+- intern (`:gc-and-memory`): Marshal's objects drew no Memprof sample. Marshal/fromBytes notes its objects, and ExtGc/memprofIntern samples
+  them as intern.c does (source Marshal; minor bulk or major blocks). The regression check then found statmemprof/alloc_counts' marshalling
+  row at 60 words counted against 120 sampled, so the value's words are now counted as intern.c allocates them (ExtGc/internWords).
+- unboxed-primitive-args (`:c-api`): the stubs keep Caml_ba_data_val's pointers in globals across calls, and the server's copies died with
+  the call. oicapi's `retain` (AOT wire only) scans the C's static data at an outermost call's end, moves a copy the C points into to
+  static memory and retains it. The runtime sends the retained elements with each outermost call and reads them back from its reply
+  (unchanged ones skipped; byte kinds as Arrays/toString text and index/value diffs). Alone the row ended with no mismatch in 6,115.6 s of
+  CPU; its --record run passed 7,600 s and was stopped. The coordinator declined a cap of hours, so the row stays deferred
+  (aot-slow.edn), a follow-up on the light level's call path. Bigarrays of bytes and 16-bit integers also cross as bytes ('z').
+- Speed rows (`:light-speed`), each alone under a temporary 9,000 s limit: lazy7, churn, fib_threads, arrays_in_minor, lists_in_minor and
+  minor_heap_edge pass; so does globroots_sequential, measured without a limit. Caps are 1.5 times the larger of the alone run and the
+  --record run (test/ocaml/aot-cpu-caps.tsv): lazy7 1,390, churn 1,980, fib_threads 7,940, arrays_in_minor 1,650, lists_in_minor 1,040,
+  minor_heap_edge 6,480, intern 2,030, weaklifetime 180, globroots 5,470. intext_par is a passing row
+  that the regression found past the level's 140 on this host (A/B: 227.3 s with this runtime, 217.5 s with mac/next's); its cap is 350.
+- Left (5): ast-invariants/test (timeout at 9,000 s); the suite's opam/uutf/test_uutf (33 of 36 codec passes in 9,037 s); subarraystub
+  (past 7,000 s of CPU alone); unboxed-primitive-args (above); cloexec, an n/a candidate for the user (its descriptors must be the OS's, open across exec; the light
+  runtime's are Java's, which has neither descriptor numbers nor close-on-exec; the compiled level classes it too).
+- Regression check, each record's passing rows that the changed runtime and server can reach: 112 of the main corpus (110 pass;
+  intext_par timed out, hence its cap; alloc_counts differed, hence the words), then the 10 Marshal rows again after the fix (all pass),
+  and the suite's 23 (all pass). The negative controls differ, as they must.
+- Records: one bin/oi check --aot --record --only-list run (O2J_JOBS 4, under the heavy lock) recorded the ten rows as passing (and
+  unboxed-primitive-args as `slow`). Their aot-known.edn entries and aot-slow.edn lines are gone; the classes' notes are appended.
+  bin/reap --record: OCaml AOT 593 / 0 / 15 -> 603 / 0 / 5 (68 n/a). bin/crops-score --record: OCaml's completeness 0.9938 -> 0.9979
+  (--judge --strict: 0 problems). records-check: 0 problems; markers: ok.
+- On the way: the heavy lock's backfill compared an earlier ticket's raw need while fits() used the 125% cap, so no ticket passed a head
+  that could not fit. The coordinator fixed it (f9374cfdf).
+Alternatives considered: deferring unboxed-primitive-args' and minor_heap_edge's decisions to a later collection (fewer System/gc calls,
+but callbacks out of OCaml's order); a version counter on bigarray writes (views share the data, so writes through a sub view are missed);
+recording only the rows under 2,500 s (the brief's rule names no ceiling: fib_threads' 7,940 and minor_heap_edge's 6,480 are reported
+for the user; unboxed-primitive-args' cap of about 9,200 s was declined by the coordinator).
+
+## 2026-11-29 — OCaml's AOT cell: the user's decisions on cloexec and the two long rows (oc-speed-1129): AOT 603 / 0 / 5 -> 603 / 0 / 4
+
+The user's decisions of 2026-11-29 on oc-tail-1129's report, applied on branch `oc-speed-1129` (from mac/next `bad7a1a33`):
+- lib-unix/common/cloexec is n/a: it needs the OS's descriptor numbers across exec, and the light level's descriptors are Java objects
+  (a RandomAccessFile, the runtime's Pipe, Java sockets) with no descriptor of the OS behind them; Java's API has neither descriptor
+  numbers nor close-on-exec. A class of its own beside the datagrams' (`:na-unix-datagram`, divergences-suite-aot.edn, OT23):
+  `:na-unix-descriptors` in test/ocaml/divergences-aot.edn (`:kind :na`, matched by program before `:c-api`, whose header row it was).
+- parallel/fib_threads (cap 7,940 s) and statmemprof/minor_heap_edge (cap 6,480 s) are accepted, rotated weekly. The rotation had no
+  weekly subset: every id of a rotated part was in the nightly subset or one of the seven nightly slices. test/gate/plan.ae's
+  rotation-lists now reads :rotate's `:weekly-key K`, the corpus map's key of ids that are in neither the subset nor a slice (even after
+  a failure); the weekly tier, `--full`, runs the part whole and so runs them. oi-aot's :rotate (test/gate/crops/ocaml.edn and its
+  spliced copy in test/gate/steps.edn) names `:weekly-key :weekly-aot`, and test/ocaml/subsets.edn's `:run` map lists the two programs
+  under it; oi-check rotates the same `:run` map without the key, so oi's own nightly slices keep them (their oi caps are minutes).
+  rotation-problems names a `:weekly-key` id outside the record, and the table check rejects a key that is not a keyword.
+  test/gate/rotation-test.bash: three cases (no night's subset or slice names the weekly ids, a failed one included, and the slices
+  cover the other 34; --full runs the part whole; an unknown weekly name fails the plan): 68 of 68 pass. The real table planned for
+  nights 0, 2, 3 and 5 (the two ids' slices are 5 and 2): no oi-aot list names them; oi-check's s2 and s5 do.
+- bin/reap --record: OCaml AOT 603 / 0 / 5 -> 603 / 0 / 4 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9979 -> 0.9984
+  (--judge --strict: 0 problems); records-check 0 problems; markers ok.
+Alternatives considered: putting cloexec into `:na-unix-datagram` (another file and another reason: a sibling class states the
+descriptors' reason); taking the two programs out of the AOT check's universe (then no tier would run them); a `:weekly` key read by every
+rotation of the map (oi-check would have lost them nightly too).
+
+## 2026-11-29 — doc/v2-record/ and doc/v3-record/ removed from next (the user)
+
+The user asked whether doc/gate-diet/, doc/v2-record/ and doc/v3-record/ were still useful. doc/v2-record/ and doc/v3-record/ (refresh.sh and
+changes.tsv each, a few KB) generated the frozen "REAP v2's divergences" and "REAP v3's divergences" tables of doc/FULL-SUPPORT-SURVEY.md (v2's
+script already refused to run); both milestones are tagged, so they are removed from next and live at `arbace-reaps-3-crops-v2` and
+`arbace-reaps-4-crops-v1` (the survey's two passages now say so, with the `git show` that gives them back). doc/gate-diet/costs-2026-11-13.tsv
+is kept: night 13's measured cost per gate step, the data doc/GATE-DIET-SURVEY.md's decisions rest on (the user's choice "Remove v2/v3-record,
+keep gate-diet"). Alternatives offered: remove all three; keep all three.
+
+## 2026-11-29 — doc/ZED-SURVEY.md dropped from the tree (the user)
+
+The user: "drop ZED-SURVEY.md too". The survey of the Zed language (parked) is removed from next; it stays in git history
+(`git show 49d32e4bd:doc/ZED-SURVEY.md`), and doc/AGENDA.md's one line that linked it now names that commit. Nothing else in the tree referred to it.
