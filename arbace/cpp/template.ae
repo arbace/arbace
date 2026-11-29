@@ -255,8 +255,11 @@
                    ;; not usable in a constant expression")
                    (and (sema/checking?) (#{:local :static-local :global :member-static} (:storage v)) (:name v)
                         (not (:c (:ty v))) (not (:constexpr v)) (not (:cx-constexpr v)) (not (abi/ref? (:ty v))) (not (abi/arr? (:ty v))))
+                   ;; (cpp-read-tail5: in a function template's signature substituted, a substitution failure whose message is the
+                   ;; candidate's explanation, cx-subst-fail!'s :cx/subst; cpp1y/lambda-generic-ice5.C's `f` in a generic lambda's
+                   ;; return type)
                    (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
-                                   {:codegen/refused :template :cx/sure-drop true}))
+                                   (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
                    :else (fail :template "not a constant: " (str/join "::" parts))))
       ;; (cpp-read-tail, the checker: in a substitution, a pack bound to its elements named as one constant, outside an expansion
       ;; ([temp.variadic]/5, the declaration's own error): the template surely drops out; cpp0x/variadic164.C's
@@ -936,7 +939,41 @@
                            (and (= k :id) (not (template-name? scope t)) (some #(= :type (:e %)) (sema/lookup scope t)))))
                   (let [_ (next!) v (if (= "}" (peek)) 0 (expr 0)) _ (next!)]
                     (if (contains? cast-types t) (cast-to t v) (cast-named t v)))
+                  ;; (cpp-read-tail5, the checker: [expr.comma]/1, `(E1, E2)`: E1 a discarded-value expression evaluated first (a
+                  ;; constant evaluation's, [expr.const]/5: its own failure the whole's), the value E2's; cpp1y/lambda-generic-ice5.C's
+                  ;; `Void<(decltype(of_type_X)::foo(f), 0)>`)
+                  (and (= t "(") (sema/checking?))
+                  (let [v (loop [v (expr 0)] (if (= "," (peek)) (do (next!) (recur (expr 0))) v))] (next!) v)
                   (= t "(") (let [v (expr 0)] (next!) v)
+                  ;; (cpp-read-tail5, the checker: [dcl.type.decltype]/1 with [basic.lookup.qual.general]/1, `decltype(e)::m` names
+                  ;; the member m of the class decltype(e) denotes: a constant member's value, or a call of its static member
+                  ;; function on constant arguments, evaluated as a constexpr call (the arguments first, [expr.call]/7, a
+                  ;; non-constant one the failure); cpp1y/lambda-generic-ice5.C's `decltype(of_type_X)::foo(f)`)
+                  (and (= t "decltype") (= "(" (peek)) (sema/checking?))
+                  (let [_ (next!) r (run "(" ")")
+                        _ (when-not (= "::" (peek)) (fail :template "constant expression " s))
+                        _ (next!)
+                        [k2 nm] (next!)
+                        _ (when-not (= :id k2) (fail :template "constant expression " s))
+                        ;; (a call's arguments read before the class: a non-constant argument makes the call no constant
+                        ;; expression whatever it names, [expr.const]/5)
+                        args (when (= "(" (peek))
+                               (next!)
+                               (if (= ")" (peek)) (do (next!) [])
+                                   (loop [as []] (let [a (expr 0) [_ x] (next!)] (if (= x ",") (recur (conj as a)) (conj as a))))))
+                        ty (abi/unq (abi/non-ref (sema/resolve-type scope (str "decltype(" r ")"))))]
+                    (let []
+                      (cond
+                        (dependent? ty) (fail :template "a dependent decltype qualifier in " s)
+                        (not (abi/class? ty)) (fail :template "a member of a non-class decltype in " s)
+                        args
+                        (let [_ (when-not (every? number? args) (fail :template "constant call " s))
+                              cands (filter #(and (= :fn (:e %)) (:static (sema/fnd (:id %)))
+                                                  (= (count args) (count (:ps (:ty (sema/fnd (:id %)))))))
+                                            (map second (sema/class-lookup (:id ty) nm false)))]
+                          (when-not (= 1 (count cands)) (fail :template "constant call " s))
+                          (sema/ce-call-fn (:id (first cands)) args))
+                        :else (member-constant ty nm))))
                   (= t "-") (fold "neg" [(primary)])
                   (= t "+") (primary)
                   (= t "!") (fold "!" [(primary)])
@@ -4988,6 +5025,9 @@
                         (and b db de (= (get-in n [:range :begin :file]) (get-in d [:range :begin :file])) (<= (long db) (long b) (long de)))))]
     (cond (and at p (in? at p)) at
           (and at (:node t) (in? at (:node t))) at
+          ;; (cpp-read-tail5: a generic lambda's call operator, which has no name of its own to point at: its trailing return type,
+          ;; sema's :_tr-loc)
+          (and p (get-in p [:_tr-loc :offset])) (assoc p :range {:begin (:_tr-loc p)})
           (and p (get-in p [:loc :offset])) (assoc p :range {:begin (:loc p)})
           :else (or p at))))
 
@@ -5062,7 +5102,12 @@
                                                         (map? (:cx/node (ex-data e))) (not (sema/header-node? (:cx/node (ex-data e)))))
                                                (sema/*on-refusal* e (:cx/node (ex-data e))))
                                              (when (:cx/subst (ex-data e))
-                                               (swap! explain conj {:msg (ex-message e) :node (cx-first-decl-node t (or (:cx/node (ex-data e)) (cx-explain-node t (some-> at deref))))}))
+                                               (swap! explain conj {:msg (ex-message e) :node (cx-first-decl-node t (or (:cx/node (ex-data e)) (cx-explain-node t (some-> at deref))))})
+                                               ;; (cpp-read-tail5, the checker: and the explanations of the failure it met inside, a call
+                                               ;; in the signature with no viable function whose candidates dropped out, as GCC's nested
+                                               ;; notes give each one's error at its construct; cpp1y/lambda-generic-ice5.C's lambda's
+                                               ;; return type under bar's `decltype((f(a), 0))`)
+                                               (when (sema/checking?) (swap! explain into (:cx/explain (ex-data e)))))
                                              ;; (cpp-tpl2: a constraint not satisfied, its atoms' errors)
                                              (when (:cx/constraint-false (ex-data e))
                                                (swap! explain into (:cx/explain (ex-data e))))
@@ -5428,7 +5473,14 @@
             (let [tid (next-id)]
               (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name (:name k) :scope fs :path (:path ns) :params (tparams k) :pattern pat
                                                 :pos (:_b k) :insts {}}
-                                         (:cls scope) (assoc :friend-cls (:cls scope))))
+                                         (:cls scope) (assoc :friend-cls (:cls scope))
+                                         ;; (cpp-read-tail5, the checker: its requires-clause, the template's associated constraints
+                                         ;; ([temp.constr.decl]/3) as a namespace-scope template's, checked by instantiate-fn* before the
+                                         ;; non-dependent parameters' conversions (CWG 2369): cpp2a/concepts-recursive-sat4.C's
+                                         ;; `template <class T> requires C<T, Rep> friend void operator*(T, Int)`; the parser keeps it on
+                                         ;; the FriendDecl around the template)
+                                         (and (sema/checking?) (or (:requiresClause k) (:requiresClause n)))
+                                         (assoc :constraint (or (:requiresClause k) (:requiresClause n)))))
               (enter! ns (:name k) (cond-> {:e :tmpl :tk :fn :id tid :pos (long (or (:_b k) 0))} (:cls scope) (assoc :friend-cls (:cls scope))))))))
       nil)
     :template))
