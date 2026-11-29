@@ -870,7 +870,9 @@
                    (when (and (checking?) (not (cx-subst?)) (sure-failure? e) *on-refusal* (not (:cx/reported (ex-data e)))
                               (not (header-node? n))
                               (let [chain (take-while some? (iterate :parent scope))]
-                                (and (some #(= :block (:kind %)) chain) (not-any? #(or (= :tparams (:kind %)) (:fn-type %)) chain))))
+                                ;; (cpp-sema-misc: or a namespace scope's declaration, cpp0x/decltype3.C's `decltype(aa.*&A::b) zz;`)
+                                (and (or (some #(= :block (:kind %)) chain) (every? #(= :ns (:kind %)) chain))
+                                     (not-any? #(or (= :tparams (:kind %)) (:fn-type %)) chain))))
                      (*on-refusal* e (or (:cx/node (ex-data e)) n)))
                    (if (:codegen/refused (ex-data e))
                      (do (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "decltype(" t ") dependent:" (.getMessage e))))
@@ -2279,7 +2281,7 @@
   [e]
   (let [m (str (ex-message e))]
     (boolean (and (checking?)
-                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class)" m)
+                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member)" m)
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
 (declare const-int analyze)
@@ -3367,7 +3369,7 @@
                :constinit (boolean (or (:_constinit n) (some #(= "ConstInitAttr" (:kind %)) (:inner n))))
                :pos (long (or (:_b n) 0))}
             ;; (CX12, the checker: a constexpr variable, its initializer checked as a constant expression)
-            v (cond-> v (and (checking?) (:constexpr n)) (assoc :cx-constexpr true :cx-range (:range n)))
+            v (cond-> v (and (checking?) (:constexpr n)) (assoc :cx-constexpr true :cx-range (:range n) :cx-init-range (:range (init-kid n))))
             ;; (cpp-rt-own4, the code generator: a constexpr variable of namespace or class scope marked for the evaluator alone,
             ;; ce-lv's read of a constexpr class object)
             v (cond-> v (and (not (checking?)) (:constexpr n)) (assoc :cg-constexpr true))
@@ -15877,7 +15879,7 @@
             (and (checking?) (true? bad-inc)) (assoc :cx-erroneous true)
             ;; (queue 509: the innermost try-block it is declared in, for cx-movable-var)
             (and (checking?) (:cx-try ctx)) (assoc :cx-try (:cx-try ctx))
-            (and (checking?) (:constexpr n)) (assoc :cx-constexpr true :cx-range (:range n))
+            (and (checking?) (:constexpr n)) (assoc :cx-constexpr true :cx-range (:range n) :cx-init-range (:range (init-kid n)))
             (and (checking?) (not (:constexpr n)) (or (:_constinit n) (some #(= "ConstInitAttr" (:kind %)) (:inner n)))) (assoc :cx-constinit true :cx-range (:range n)))
         ;; a constant local's initializer, for constant expressions (an array bound, a template argument)
         v (if (and (:c ty) (abi/integral? (abi/unq ty)) (init-kid n)) (assoc v :init (init-kid n) :def-scope (:scope ctx)) v)
@@ -17701,7 +17703,12 @@
             ;; expression" error at the call alone, the function's own construct a -Winvalid-constexpr warning:
             ;; cpp23/constexpr-nonlit13.C)
             (throw (ex-info (str "codegen: constexpr variable '" (:name v) "' must be initialized by a constant expression (" m ")")
-                            {:codegen/refused :constexpr :cx/node {:range (or (when-not (and (:cx/pce d) (>= (long *cxx-year*) 23) *invalid-constexpr-warned*) (:cx/at d)) (:cx-range v))}}))))))))
+                            {:codegen/refused :constexpr :cx/node {:range (or (when-not (and (:cx/pce d) (>= (long *cxx-year*) 23) *invalid-constexpr-warned*) (:cx/at d))
+                                                                             ;; (cpp-sema-misc: a constructor that is not defined, called by the
+                                                                             ;; initialization itself, no place of its own: at the initializer, GCC's
+                                                                             ;; "used before its definition"; cpp1z/constexpr-array2.C)
+                                                                             (when (and (re-find #"used before its definition" m) (not (:cx/at d))) (:cx-init-range v))
+                                                                             (:cx-range v))}}))))))))
 
 (defn- cx-indeterminate-member
   "cpp-sweep (the checker): the name of a scalar non-static data member of the evaluated object `o` (a class's value, its
