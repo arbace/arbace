@@ -2449,11 +2449,15 @@
                            (= [:never] (shallow t)) @brk
                            :else (do (unify t @brk) t)))
                    (check-block (:block e) expected))
+          ;; queue 600d: the branches checked with try_structurally_resolve_and_adjust_for_branches' expectation (resolved before
+          ;; the then branch; an unresolved variable none), so `let x = if .. { &a } else if .. { &b } ..`'s inner `if` has a type
+          ;; of its own and the LUB reborrows it (`_2 = &(*_8)`)
           :if (let [ct (check-expr (:cond e) [:bool])
-                    tt (check-expr (:then e) (when (:else e) expected))]
+                    bx (when (and expected (not (tvar? (shallow expected)))) expected)
+                    tt (check-expr (:then e) (when (:else e) bx))]
                 (if (:else e)
-                  (let [et (check-expr (:else e) expected)]
-                    (lub! [[(:then e) tt] [(:else e) et]] (when (and expected (not (tvar? (shallow expected)))) expected)))
+                  (let [et (check-expr (:else e) bx)]
+                    (lub! [[(:then e) tt] [(:else e) et]] bx))
                   (do (coerce! (:then e) tt unit) unit)))
           ;; the enclosing breakable scopes (loops, labeled blocks) by label: a `break` without one leaves the innermost loop
           :loop (let [brk (atom nil)]
@@ -2469,15 +2473,17 @@
           :continue [:never]
           :ret (do (when-let [x (:expr e)] (let [t (check-expr x *ret*)] (ret-coerce! x t))) [:never])
           :match (let [st (check-expr (:expr e) nil)
+                       ;; queue 600d: the arms' expectation adjusted for branches before they are checked (as `if`'s)
+                       bx (when (and expected (not (tvar? (shallow expected)))) expected)
                        arms (vec (for [a (:arms e)]
                                    (binding [*env* (conj *env* {})]
                                      (let [env (atom {})]
                                        (check-pat (:pat a) st env :none)
                                        (binding [*env* (conj *env* @env)]
                                          (when (:guard a) (check-expr (:guard a) [:bool]))
-                                         [(:body a) (check-expr (:body a) expected)])))))]
+                                         [(:body a) (check-expr (:body a) bx)])))))]
                    ;; RF13b: a match without arms is `!` (check_expr_match), coerced where it is used (NeverToAny)
-                   (if (empty? arms) [:never] (lub! arms (when (and expected (not (tvar? (shallow expected)))) expected))))
+                   (if (empty? arms) [:never] (lub! arms bx)))
           :let (let [t (check-expr (:init e) nil) env (atom {})]
                  (check-pat (:pat e) t env :none)
                  (set! *env* (conj *env* @env))
