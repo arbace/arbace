@@ -3242,7 +3242,10 @@
                                 arg-of (fn [[k fid]] (if (= k :s) {:op :fnaddr :fn fid :ty (abi/ptr (:ty (sema/fnd fid))) :cat :pr :one true} (sema/mptr-fn-node fid)))
                                 oks (keep (fn [m] (reset! b snap)
                                             (when-let [[P A tdf] (adjust-for-deduction P (arg-of m) tid)]
-                                              (when (binding [*sure* nil *unsure* nil] (deduce-by-type-match b tid P A tdf :none)) @b)))
+                                              (when (if (seq (:cx-statics e))
+                                                      (binding [*sure* nil *unsure* nil] (deduce-by-type-match b tid P A tdf :none))
+                                                      (deduce-by-type-match b tid P A tdf :none))
+                                                @b)))
                                           (concat (map #(vector :m %) (:fns e)) (map #(vector :s %) (:cx-statics e))))]
                             (reset! b (if (= 1 (count oks)) (first oks) snap))
                             ;; (cpp-tmpl-b: two or more deducing, a bare parameter is a non-deduced context, [temp.deduct.type]/5.5.1;
@@ -7159,9 +7162,24 @@
 ;; the later declaration (a function of that name declared between them) makes the expressions not equivalent and the
 ;; declarations two templates -- cpp0x/overload5.C's `decltype(T() + f(0)) g()` before and after `char f(int);`, g<int>()
 ;; ambiguous. The lookups of a main file's declaration, by name: {name #{entity}}.
-(defn- cx-decltype-lookups [scope ^String qt]
+(defn- cx-decltype-lookups [scope ^String qt tps]
   (when (and qt (str/includes? qt "decltype"))
-    (let [nms (distinct (map second (re-seq #"(?<![\w:.>])([A-Za-z_]\w*)\s*\(" (str/join " " (map first (re-seq #"decltype\s*\((.*)" qt))))))]
+    (let [txt (str/join " " (map second (re-seq #"decltype\s*\((.*)" qt)))
+          tpn (set (keep :name tps))
+          ;; (only a call no argument of which names a template parameter: two dependent names are equivalent by the name alone,
+          ;; [temp.over.link]/5's "only the name itself is considered, not the result of name lookup" (CWG1321) --
+          ;; cpp0x/overload2.C's f1 of `g1(T())` before and after `int g1();`, one template)
+          m (re-matcher #"(?<![\w:.>])([A-Za-z_]\w*)\s*\(" txt)
+          nms (distinct (loop [out []]
+                          (if (.find m)
+                            (let [nm (.group m 1)
+                                  a (loop [i (.end m) d 1]
+                                      (cond (>= i (count txt)) (subs txt (.end m))
+                                            (= \( (.charAt txt i)) (recur (inc i) (inc d))
+                                            (= \) (.charAt txt i)) (if (= d 1) (subs txt (.end m) i) (recur (inc i) (dec d)))
+                                            :else (recur (inc i) d)))]
+                              (recur (if (some tpn (re-seq #"[A-Za-z_]\w*" a)) out (conj out nm))))
+                            out)))]
       (not-empty
         (into {} (keep (fn [nm] (when-not (#{"decltype" "sizeof" "alignof" "noexcept" "typeid" "static_cast" "const_cast" "reinterpret_cast" "dynamic_cast"} nm)
                                   (let [es (try (binding [sema/*on-refusal* nil] (sema/lookup scope nm)) (catch Exception _ nil))
@@ -7357,7 +7375,7 @@
           ;; cpp2a/lambda-uneval2.C's foo, spam)
           lam-sig? (cx-lambda-in-signature? qt (tparams n))
           ;; (cpp-tmpl-b: a main file's declarations whose decltype's function names find other functions, cx-decltype-lookups)
-          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt))
+          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt (tparams n)))
           old (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                 (= (map (juxt :kind :qt :pack) (tparams n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
                                 (same-cons? (:id %))
@@ -8232,6 +8250,21 @@
              (catch arbace.lang.ExceptionInfo _ nil))
         (when-let [[ex x] @a] (sema/*on-refusal* ex x))))))
 
+(defn- cx-defcheck-void-vars!
+  "cpp-tmpl-b: a main file's uninstantiated function template that names its parameters, its body's block-scope variables declared
+  of type cv void -- a construct no template argument changes, [temp.res.general]/6 with [basic.types.general]/5 (an object of an
+  incomplete type) and [dcl.type.general]: GCC's \"variable or field declared void\", at the variable; cpp2a/typename1.C's
+  `void g(T::X);`, T::X no type at block scope ([temp.res.general]/4-5), so a variable initialized with it."
+  [t]
+  (let [pat (:pattern t)]
+    (doseq [b (kids pat) :when (= "CompoundStmt" (:kind b))
+            v (tree-seq #(and (map? %) (not (#{"LambdaExpr" "CXXRecordDecl" "FunctionTemplateDecl" "ClassTemplateDecl"} (:kind %))))
+                        #(filter map? (:inner %)) b)
+            :when (and (= "VarDecl" (:kind v)) (re-matches #"(?:(?:const|volatile)\s+)*void(?:\s+(?:const|volatile))*" (str/trim (str (get-in v [:type :qualType]))))
+                       (not (sema/header-node? v)))]
+      (sema/*on-refusal* (ex-info (str "codegen: variable or field '" (:name v) "' declared void") {:codegen/refused :incomplete})
+                         (if (get-in v [:loc :offset]) (assoc-in v [:range :begin] (merge (get-in v [:range :begin]) (:loc v))) v)))))
+
 (defn- cx-definition-checks!
   "cpp-sema-body: the hypothetical instantiations of the unit's uninstantiated, non-dependent function templates, made once
   the analysis has nothing else pending; their definitions as pending entries ([:fn id] ...)."
@@ -8244,7 +8277,8 @@
                        (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
                                                   (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s))))
                        (cx-names-params? (node-text (:pattern t)) (:params t)))]
-      (cx-defcheck-noexcept! t))
+      (cx-defcheck-noexcept! t)
+      (cx-defcheck-void-vars! t))
     ;; (and a class template's friend function templates, declared at the class's definition: cpp1y/noexcept1.C's `template
     ;; <typename> friend int foo() noexcept(b<1>);` in C)
     (doseq [[_ t] (sort-by key @*tmpls*)

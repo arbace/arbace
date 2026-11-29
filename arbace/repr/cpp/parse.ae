@@ -317,6 +317,9 @@
 ;; template, never in a local class): the depth of the parameter-declaration-clauses being read (a function type's own parameter
 ;; of a parameter is depth 2) and the declaration's depth-1 `auto` tokens, judged once its declarator is read
 (def ^:dynamic *param-depth* 0)
+;; cpp-tmpl-b: a block-scope simple-declaration's declarator (is-function-declarator?'s non-type-only context, *dep-nontype*)
+(def ^:dynamic *block-decl* false)
+(def ^:dynamic *dep-nontype* false)
 ;; cpp-sema-inst (6): the token index where a named cast's type-id starts, its type-only context's name ([temp.res.general]/4.1.3)
 (def ^:dynamic *cast-type-at* -1)
 ;; (cpp-sema-tmpl: a type-id's or a non-type template parameter's declarator, whose function types' parameters take no placeholder)
@@ -1310,6 +1313,13 @@
                lp (peek (:parts qn))
                ak (after-name-kind p e)]
            (cond
+             ;; (cpp-tmpl-b: C++20's [temp.res.general]/4-5, a qualified name whose nested-name-specifier is dependent names a type
+             ;; only after typename or in a type-only context, and a parameter-declaration of a block-scope declaration's
+             ;; declarator is none: `void g(T::X);` is a variable initialized with T::X, `void (*pf)(T::X);` likewise;
+             ;; cpp2a/typename1.C's g, "declared void")
+             (and *dep-nontype* (not (:g qn)) (> (count (:parts qn)) 1) (nil? (:args (first (:parts qn))))
+                  (some-> (lookup (scope p) (:s (first (:parts qn)))) :tparam))
+             :false
              (type-ent? en)
              (if (and (:tmpl en) (not (:inj en)) (nil? (:args lp)))
                (case ak :id :true :paren :ambig :brace braced :false) ; a class template's name: deduced arguments
@@ -1538,6 +1548,7 @@
   "isCXXFunctionDeclarator: the ( at the cursor opens a parameter list (not a direct initializer)."
   [^P p]
   (let [r (tentatively p (fn [p]
+                         (binding [*dep-nontype* (and *block-decl* (zero? (long *param-depth*)) (>= (.-year p) 2020))]
                            (adv! p)
                            (let [r (if (and (>= (.-year p) 2023) (is? p "auto") (is-at? p 1 "{"))
                                      ;; (cpp-sema-rest4: C++23's `auto{x}`, a functional cast (P0849R8, [expr.type.conv]/1): no
@@ -1553,7 +1564,7 @@
                                            (t= n "[") (t= n "{") (t= n "try") (t= n "=") (t= n "->")
                                            (and (identical? :id (.-k n)) (#{"override" "final"} (.-s n))))
                                      :true :ambig)))
-                               r))))]
+                               r)))))]
     (not= r :false)))
 
 (defn- type-id-kind
@@ -6696,7 +6707,7 @@
                     (soft-diag! p (long (:b ds)) (str "deduction guide for '" (:s (second (:parts tq))) "' should have been declared inside '" (:s (first (:parts tq))) "'"))))
               guide (and (nil? base0) (guide-here? p))
               aps (ArrayList.)
-              d (binding [*auto-params* aps *param-depth* 0 *ncc-noexcept* (boolean (and (= ctx :member) (:friend ds)))] (parse-declarator p (if (= ctx :member) :either :named)))
+              d (binding [*auto-params* aps *param-depth* 0 *ncc-noexcept* (boolean (and (= ctx :member) (:friend ds))) *block-decl* (= ctx :block)] (parse-declarator p (if (= ctx :member) :either :named)))
               ;; (cpp-rind: the declaration's own placeholder parameters, permitted for a function declared at namespace scope or as a
               ;; member of a class that is no local class; a pointer's, a block-scope function's, a local class's member's not)
               _ (when (and (seq aps) (not (skim? p))
