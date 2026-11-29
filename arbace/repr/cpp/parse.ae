@@ -785,6 +785,14 @@
   \"'>=' should be '> =' to terminate a template argument list\" ([temp.names]/4 splits no such token)."
   [^P p]
   (when (and (not (skim? p)) (main-tok? p (ix p)))
+    ;; (cpp-sema-inst (4): before C++11 `>>` is one token, the shift operator, which closes no template argument list (C++03
+    ;; [temp.names]/3, [lex.pptoken]/3's maximal munch; C++11's [temp.names]/3 split it, N1757): GCC's "'>>' should be '> >'
+    ;; within a nested template argument list", at it; template/invalid1.C's `Domain < DomainTraits < Interval < 1 > >>` of
+    ;; -std=gnu++98)
+    (let [^T t (cur p)]
+      (when (and (< (.-year p) 2011) (t= t ">") (.-glue t) (= 2 (.-n t)) (is-at? p 1 ">") (not (.-glue (nxt p 1)))
+                 (not (.-mac t)))
+        (soft-diag! p (ix p) "'>>' should be '> >' within a nested template argument list")))
     (when-let [lx (gt-lexeme-at p 0)]
       (soft-diag! p (ix p) (str "'" lx "' should be '" (if (= lx ">=") "> =" "> >=") "' to terminate a template argument list"))
       true)))
@@ -4916,7 +4924,20 @@
                      en-base (and en (= :type (:k en)) (not (:tparam en)) (some-> (:scope en) sc/kind-of (= :enum)))
                      _ (when (and en-base (:i lp) (not (skim? p)) (main-tok? p (long (:i lp))))
                          (soft-diag! p (long (:i lp)) (str "expected class-name before '" (ts (cur p)) "' token")))
-                     _ (when en-base (vreset! drop true))]
+                     _ (when en-base (vreset! drop true))
+                     ;; (cpp-sema-inst (4): [class.derived.general]/2, a class-or-decltype denotes no incompletely defined class: a
+                     ;; class still being defined -- an enclosing one, or in a template the current instantiation of an enclosing
+                     ;; class template, its injected-class-name or its name with its own parameters, [temp.dep.type]/1 -- is GCC's
+                     ;; "invalid use of incomplete type", at the name, though the template is never instantiated; template/inherit8.C's
+                     ;; `struct C : public B<U>` in B<U>)
+                     _ (when (and en (= :type (:k en)) (not (:tparam en)) (:scope en) (= 1 (count (:parts qn))) (not (:g qn)) (:i lp)
+                                  (not (skim? p)) (main-tok? p (long (:i lp))) (nil? *this-ok*))
+                         (when-let [x (some #(let [e (:ent %)] (when (and (map? e) (identical? (:scope e) (:scope en))) e)) (stv p CLS))]
+                           (when (if (:args lp)
+                                   (let [inj (or (when (vector? (:inj en)) (:inj en)) (when (vector? (:inj x)) (:inj x)))]
+                                     (and inj (= (mapv #(arg-str p %) (:args lp)) inj)))
+                                   true)
+                             (soft-diag! p (long (:i lp)) (str "invalid use of incomplete type '" (name-str p qn) "'")))))]
                  ;; (cpp-diag-b, 2026-11-22: [class.mi]/3, a class is a direct base at most once: GCC's "duplicate base type 'a'
                  ;; invalid", at the name)
                  (when (and (:s lp) (not (skim? p)) (main-tok? p (long (:i lp))) (nil? (:args lp)) (= 1 (count (:parts qn)))
@@ -5318,7 +5339,8 @@
                   (when-let [te (lookup (scope p) nm true)]
                     (when (and (:tmpl te) (:class te) (contains? te :union) (not= (boolean (:union te)) (= kw "union")))
                       (soft-diag! p (long kb) (str "'" kw "' tag used in naming '" (if (:union te) "union" "struct") " " nm "'")))))
-              cs (sc/new-scope :class (if (:scope qent) (sc/new-scope :lookup (scope p) qent) (scope p)) nil)
+              ls (when (:scope qent) (sc/new-scope :lookup (scope p) qent))
+              cs (sc/new-scope :class (or ls (scope p)) nil)
               tmpl (boolean (and hdr (pos? (long (:n hdr))) (nil? (:args lp))))
               ent (cond-> {:k :type :name nm :tag true :class true :scope cs :fields (ArrayList.) :bases-order (ArrayList.)
                            :ftypes (java.util.HashMap.) :union (= kw "union") :info (sema/new-info kw kb)
@@ -5365,7 +5387,13 @@
                                           ;; finds as the injected class name; `bs<T2>` named another specialization, pr77550.C)
                                           (and tmpl (not= (count (:names hdr)) (:n hdr))) (assoc :inj-full nm)
                                           (:args lp) (assoc :tmpl true :inj (mapv #(arg-str p %) (:args lp))))))
-              bases (if (accept! p ":") (parse-bases p cs (:bases-order ent) (sema/info ent) kw) [])
+              ;; (cpp-sema-inst (4): a class defined by a qualified class-head-name, a member of the class its qualifier nominates,
+              ;; looks the names of its base-clause up in that class too ([basic.lookup.unqual]/? of C++17's /7, [class.member.lookup]):
+              ;; `template <class T> struct A<T>::C : A`'s A is A<T>'s injected-class-name, no "expected class-name"; template/using22.C)
+              bases (if (accept! p ":") (if (and ls (= :type (:k qent)) (:class qent))
+                                          (in-scope p ls (parse-bases p cs (:bases-order ent) (sema/info ent) kw))
+                                          (parse-bases p cs (:bases-order ent) (sema/info ent) kw))
+                        [])
               ;; (queue 599: a base-clause followed by an identifier, `struct B : A A {};`: GCC's "expected '{' before 'A'", the
               ;; class-specifier given up and the rest taken as the declaration's init-declarator -- the identifier a variable of
               ;; the scope, hiding the class of its name, so a later `A foo(...)` is "'A' does not name a type", and B, never
@@ -7542,7 +7570,14 @@
                     (when (or (= :rr (:t ty))
                               (and w (or (w "void") (w "_Complex") (w "__complex__")
                                          (and (< (.-year p) 2020) (or (w "float") (w "double"))))))
-                      (soft-diag! p (long (:b ds)) "the type is not a valid type for a template non-type parameter"))))
+                      (soft-diag! p (long (:b ds)) "the type is not a valid type for a template non-type parameter"))
+                    ;; (cpp-sema-inst (4): before C++20 a class type is none of them either ([temp.param]/4 of C++17: integral or
+                    ;; enumeration, pointer, lvalue reference, pointer to member, std::nullptr_t, a placeholder): GCC's
+                    ;; "non-type template parameters of class type only available with '-std=c++20'"; template/operator10.C's
+                    ;; `template<A, typename T>`)
+                    (when (and (< (.-year p) 2020) (= :n (:t ty)) (map? (:ent ty)) (:class (:ent ty)) (not (:tparam (:ent ty)))
+                               (main-tok? p (long (:b ds))))
+                      (soft-diag! p (long (:b ds)) "non-type template parameters of class type only available with '-std=c++20'"))))
                 ;; (cpp-sema-tmpl: a non-type parameter pack marked a pack too, the init-capture rule's)
                 (when nm (sc/declare! (scope p) (cond-> {:k :var :name nm :tparam true :ty ty} pack (assoc :pack true))))
                 [(node p "NonTypeTemplateParmDecl" (:b ds) (last-ix p)
@@ -8198,6 +8233,25 @@
                     ;; declares: a complete class without bases, no template's, that declares no member of the name (an
                     ;; operator-function-id's too) is GCC's "'operator()' has not been declared in 'struct A'", at the name;
                     ;; template/using12.C)
+                    ;; (cpp-sema-inst (4): [temp.dep.type]/1 and /6 (C++20's numbering), a using-declarator whose nested-name-specifier
+                    ;; names the current instantiation -- an enclosing class template's injected-class-name, or its name with its own
+                    ;; parameters as the arguments, `A<T>` -- names a member of it: one that declares no such member and has no base,
+                    ;; so no dependent one, makes the template ill-formed though it is never instantiated, which GCC diagnoses at
+                    ;; definition ("'A<T>::nonexist' has not been declared"); template/using22.C's members of A<T> defined outside it)
+                    (let [ps (:parts qn) q (:q qn) f (first ps) qs (when (map? q) (:scope q)) nm (:s lp)]
+                      (when (and (= 2 (count ps)) (not (:g qn)) nm (not (skim? p)) (main-tok? p (long (:b qn))) (type-ent? q) qs
+                                 (not (:tparam q)) (not (:conv lp)) (not= nm (:s f)) (= :class (sc/kind-of (sc/decl-scope (scope p)))))
+                        (let [inj-in (fn [^Scope s] (when s (let [e (get (sc/names-of s) (:s f))] (when (and (map? e) (vector? (:inj e)) (identical? (:scope e) qs)) e))))
+                              ce (loop [s (scope p)]
+                                   (when s
+                                     (or (inj-in s) (some-> (sc/ent-of s) :scope inj-in) (recur (sc/parent-of s)))))]
+                          (when (and ce (not (:incomplete ce)) (some? (:bases-order ce)) (zero? (.size ^ArrayList (:bases-order ce)))
+                                     (if (:args f)
+                                       (= (mapv #(arg-str p %) (:args f)) (:inj ce))
+                                       (or (identical? q ce) (vector? (:inj q))
+                                           (= (:inj-full q) (str (:s f) "<" (str/join ", " (:inj ce)) ">"))))
+                                     (nil? (sc/find-in qs nm false)) (nil? (sc/find-in qs nm true)))
+                            (soft-diag! p (long (or (:i lp) (:b qn))) (str "'" (name-str p qn) "' has not been declared"))))))
                     (let [ps (:parts qn) np (count ps) q (:q qn)]
                       (when (and (= 2 np) (not (:g qn)) (nil? (:args (first ps))) (not (skim? p)) (main-tok? p (long (:b qn)))
                                  (type-ent? q) (:class q) (:scope q) (not (:tparam q)) (not (:dep q)) (not (:tmpl q)) (not (:incomplete q))

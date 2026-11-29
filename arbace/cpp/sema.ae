@@ -8686,6 +8686,11 @@
   [id]
   (let [c (abi/cls id)
         own (filter #(= :conv (:kind (fnd %))) (:methods c))
+        ;; (cpp-sema-inst (4), the checker: an explicit specialization of a conversion function template is no candidate of its
+        ;; own: name lookup finds the template ([temp.expl.spec]/1; [over.match.funcs.general]/8: a template's candidates are the
+        ;; specializations deduction makes, [temp.deduct.conv]), so `template <> A::operator D&();` converts A to B& by no
+        ;; deduction (cpp0x/fntmpdefarg2a.C: f(A()) takes f(long), f2(A()) has no conversion to const B&))
+        own (if (checking?) (remove #(let [f (fnd %)] (and (:cx-espec f) (:tinst f))) own) own)
         names (set (map #(:name (fnd %)) own))]
     (concat own (remove #(names (:name (fnd %))) (mapcat #(conv-fns (:cls %)) (:bases c))))))
 
@@ -10251,6 +10256,35 @@
   (boolean (and (map? a) (not= :init-list (:op a))
                 (let [c (class-id (:ty a))] (and c (not= c id) (not (abi/derived-from? c id))))))) ; cpp-tzdb: a copy-initialization from the class's own type, class-init's: no explicit template
 
+(defn- cx-copy-conv-ambiguous!
+  "cpp-sema-inst (4), the checker: a copy-initialization of class `id` (type `t`) from the expression `a` of another class S
+  that has a conversion function to it ([dcl.init.general]/16.6.3, [over.match.copy]/1): the candidates are T's converting
+  constructors and S's conversion functions together, the initializer the argument, compared for the implicit object
+  parameter ([over.match.funcs.general]/4-5). A converting constructor whose first parameter takes S itself by a standard
+  conversion ([over.best.ics]/4: no user-defined one) and a conversion function of S yielding T itself, their argument's
+  sequences ranked by no rule of [over.ics.rank] and the result's conversion the identity for both ([over.match.best.general]
+  /2.2), are ambiguous unless exactly one is a template's specialization (/2.4); a constructor template's and a conversion
+  function template's are ordered by no types ([temp.func.order]/3: a call's parameter types or a conversion's return
+  types, the pair neither): GCC's \"conversion from 'Bar' to 'Foo' is ambiguous\" (template/spec22.C, spec23.C)."
+  [id t a]
+  (when (and (checking?) (map? a) (not (some-> *at* deref header-node?)))
+    (let [sid (class-id (:ty a))
+          fc (conv-for sid (abi/unq t) false (:c (:ty a)))
+          f (some-> fc fnd)]
+      (when (and f (= sid (:cls f)) (nil? (:refq f)) (= (abi/unq (:ret (:ty f))) (abi/unq t)))
+        (let [cs (remove #(:explicit (fnd %)) (concat (ctor-candidates id) (when-let [h (:ctor-candidates @hooks)] (h id [a]))))
+              fk (try (binding [*no-user* true] (resolve-overload cs [a] nil)) (catch arbace.lang.ExceptionInfo _ nil))
+              k (some-> fk fnd)
+              p (first (:ps (:ty k)))]
+          (when (and k (not (:explicit k)) (map? p) (= sid (class-id (abi/non-ref p))))
+            (let [ik (ics a p)
+                  ;; (the implicit object parameter an lvalue reference to S, const for a const member, that an rvalue binds too)
+                  ot (cond-> (abi/unq (:ty a)) (or (:cq f) (:cq (:ty f))) (assoc :c true))
+                  io (some-> (or (ics a {:k :ref :to ot}) (ics a {:k :rref :to ot})) (assoc :noref true))]
+              (when (and ik io (not (better-ics? ik io)) (not (better-ics? io ik))
+                         (= (boolean (:tinst k)) (boolean (:tinst f))))
+                (fail :overload "conversion from " (cx-tyname (:ty a)) " to '" (:name (abi/cls id)) "' is ambiguous (a converting constructor and a conversion function)")))))))))
+
 (defn- class-init
   "The initialization of an object of class type `t` by the arguments `args` (typed expressions or an init-list)."
   [t args ctx style]
@@ -10301,7 +10335,9 @@
       (and (= 1 (count args)) (not= :init-list (:op (first args))) (class-id (:ty (first args)))
            (not= (class-id (:ty (first args))) id) (not (abi/derived-from? (class-id (:ty (first args))) id))
            (conv-for (class-id (:ty (first args))) (abi/unq t) (and (checking?) (cx-direct-conv? id)) (:c (:ty (first args)))))
-      {:i :expr :e (let [x (and (checking?) (cx-direct-conv? id))] (binding [*cx-direct-conv* nil] (user-conv ctx (first args) (abi/unq t) x)))}
+      {:i :expr :e (let [x (and (checking?) (cx-direct-conv? id))]
+                     (when (= style :copy) (cx-copy-conv-ambiguous! id t (first args)))
+                     (binding [*cx-direct-conv* nil] (user-conv ctx (first args) (abi/unq t) x)))}
       ;; C++20's parenthesized initialization of an aggregate ([dcl.init.general]/16.6.2.2, P0960): no constructor viable
       ;; for the parenthesized arguments, the elements copy-initialized from them in order (CP280 (a); brace elision
       ;; and the narrowing check do not apply: the list's rules, which elide and check more, are not used for a
@@ -11539,6 +11575,17 @@
     (when-let [[_ d] (re-find #"::\s*~\s*([A-Za-z_]\w*)\s*$" (str (node-text n)))]
       (when (= d (peek (vec (second (ref-qualifier n)))))
         (throw (ex-info (str "codegen: cannot call member function '" d "::~" d "()' without object") {:codegen/refused :call :cx/node n})))))
+  ;; (cpp-sema-inst (4), the checker: an unqualified conversion-function-id is looked up in the class of the member function it
+  ;; is named in ([basic.lookup.unqual]/? with [class.conv.fct]/1 and [temp.deduct.conv]); a class and bases that declare no
+  ;; conversion function nor conversion function template have none to find: GCC's "'operator int' not defined";
+  ;; template/conv4.C's D::Foo)
+  (when (and (checking?) (= "" (get-in n [:referencedDecl :name])) (empty? (second (ref-qualifier n))) (not (first (ref-qualifier n)))
+             (not (header-node? n)) (:this-type ctx))
+    (when-let [[_ t] (re-find #"^\s*operator\s+([A-Za-z_][\w\s:<>,*&]*?)\s*$" (str (node-text n)))]
+      (when-let [cid (some-> (:this-type ctx) abi/unq :to class-id)]
+        (when (and (not (#{"new" "delete"} (first (str/split (str/trim t) #"\s+"))))
+                   (empty? (conv-fns cid)) (empty? (conv-tmpls cid)))
+          (throw (ex-info (str "codegen: 'operator " t "' not defined") {:codegen/refused :undecl :cx/node n}))))))
   (let [nm (get-in n [:referencedDecl :name])
         [g q] (ref-qualifier n)
         lk #(if (or g (seq q))

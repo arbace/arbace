@@ -1855,9 +1855,21 @@
     (cond-> (assoc p :default (:default q))
       (not= (map :name dps) (map :name (subvec (vec to) 0 i))) (assoc :dparams dps))))
 
+(declare complete-args*)
 (defn- complete-args
   "The arguments `given` (a vector, maybe shorter) completed by the template's default arguments, each resolved in a
   scope binding the parameters before it ([temp.arg]/9); nil when one is missing."
+  [t given]
+  ;; (cpp-sema-inst (4): the checker's position (sema/*at*) put back after the defaults are analyzed, on a normal return alone:
+  ;; a default's own nodes are its template's declaration, so a later error of the use with no node of its own -- an ambiguous
+  ;; call of `B<A<int> >().f()`, A's `int N=0` filled -- is the use's, not the default's (template/error40.C); an error of the
+  ;; default itself still at the default)
+  (let [a sema/*at* saved (some-> a deref)
+        r (complete-args* t given)]
+    (when (and a (< (count given) (count (:params t)))) (reset! a saved))
+    r))
+
+(defn- complete-args*
   [t given]
   (loop [i (count given) args (vec given)]
     (if (= i (count (:params t)))
@@ -2884,7 +2896,23 @@
   "isAtLeastAsSpecializedAs for a call: the template tid2's parameters deduced from tid1's, pair by pair, with
   TDF_None in the partial ordering of a call (the references' and qualifiers' rules inside the match)."
   [tid2 p2s p1s]
-  (let [b (atom {})]
+  (let [b (atom {})
+        ;; (cpp-sema-inst (4), the checker: [temp.deduct.partial]/12, a template parameter may remain without a value only when
+        ;; it is not used in the types being ordered, and one used in a non-deduced context is used: tid2's parameters named in
+        ;; a non-deduced context of its parameters -- a dependent qualified type, a non-type argument's expression -- that the
+        ;; deduction leaves without a value make it fail; f(A<42>) and f(A<T::value>) for f<B>(a) are ambiguous
+        ;; (template/nontype30.C))
+        nd (when (sema/checking?)
+             (let [out (volatile! #{})
+                   walk (fn walk [x in]
+                          (cond (map? x) (let [in (or in (#{:texpr :tdep} (:k x)))]
+                                           (when (and in (#{:tparam :tparam-v} (:k x)) (= tid2 (:tid x)) (not (:pack x)))
+                                             (vswap! out conj (:i x)))
+                                           (doseq [v (vals x)] (walk v in)))
+                                (coll? x) (doseq [v x] (walk v in))))]
+               (walk (vec p2s) nil)
+               @out))]
+    (and
     ;; (cpp-s4: a function parameter pack's pattern against each parameter it stands for, [temp.deduct.partial]/8 and /11:
     ;; deduced apart; a pack against a non-pack fails -- any's `_S_create(_Storage&, _Up&&)` over its
     ;; `_S_create(_Storage&, _Args&&...)`)
@@ -2900,7 +2928,8 @@
                                  (not= (boolean (abi/ref? p2)) (boolean (abi/ref? p1)))
                                  (deduce-by-type-match b tid2 (abi/unq (abi/non-ref p2)) (abi/unq (abi/non-ref p1)) #{} :call)
                                  :else (deduce-by-type-match b tid2 p2 p1 #{} :call))))
-                       p2s p1s))))
+                       p2s p1s))
+    (every? #(contains? @b %) nd))))
 
 (declare concept-of)
 
@@ -6065,7 +6094,16 @@
       (if old
         ;; the definition's parameters, the earlier declarations' default arguments kept ([temp.param]/12; G4:
         ;; basic_string's defaults are on its declaration in <stringfwd.h>)
-        (if (:completeDefinition pattern)
+        (cond
+          ;; (cpp-sema-inst (4), the checker: a definition whose template-head has another number of parameters than the earlier
+          ;; declaration's, no pack in either, is ill-formed ([temp.over.link]/6 with [temp.class.general]/1: diag.ae's
+          ;; template-heads reports "redeclared with N template parameters") and defines no template: the template stays
+          ;; incomplete, as GCC drops the definition (template/crash58.C's `A<0> a;` "incomplete type"))
+          (and (:completeDefinition pattern) (sema/checking?) (not (sema/header-node? n))
+               (let [olds (:params (tmpl tid)) news (tparams n)]
+                 (and (not= (count olds) (count news)) (not-any? :pack olds) (not-any? :pack news))))
+          nil
+          (:completeDefinition pattern)
           (let [olds (:params (tmpl tid)) news (tparams n)]
             (upd-tmpl! tid assoc :pattern pattern
                        :params (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p))
@@ -6074,6 +6112,7 @@
             (template-defined! tid))
           ;; a later declaration's defaults merged (G5: <iosfwd>'s istreambuf_iterator declared again after its
           ;; definition, by the headers' retry)
+          :else
           (let [news (tparams n)]
             (upd-tmpl! tid update :params (fn [ps] (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))))))
         (do (swap! *tmpls* assoc tid {:id tid :tk :class :name (:name n) :scope scope :path (:path scope) :params (cx-expand-pexp scope (tparams n))
@@ -6640,6 +6679,17 @@
         ;; an explicit specialization of a member of a class template's specialization (template <> int Box<int>::get())
         (re-find #"^\s*template\s*<\s*>" text) (explicit-member-spec! scope n)
         :else nil))
+    ;; (cpp-sema-inst (4), the checker: an explicit specialization of a conversion function template of a class named by a plain
+    ;; qualifier, `template <> A::operator D&();` ([temp.expl.spec]/1), the template's specialization, as a member function
+    ;; template's above: before, a member declared anew, a candidate of its own (cpp0x/fntmpdefarg2a.C))
+    "CXXConversionDecl"
+    (let [text (or (node-text n) "")]
+      (when (and (sema/checking?) (re-find #"^\s*template\s*<\s*>" text) (not (re-find #"^\s*template\s*<\s*>\s*template" text))
+                 (not (ool-class-name n)))
+        (when-let [q (seq (#'sema/qualifier-before n))]
+          (let [e (first (filter #(= :type (:e %)) (sema/lookup-qualified scope (vec q))))]
+            (when (and e (abi/class? (:ty e)) (not (:tmpl (abi/cls (:id (:ty e))))))
+              (explicit-fn-spec! (:scope (abi/cls (:id (:ty e)))) n (:id (:ty e))))))))
     nil))
 
 ;; ---------------------------------------------------------------------------------------------
