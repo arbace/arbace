@@ -5572,3 +5572,12 @@ light runtime's (jdk/ocaml), the light runner's host (test/ocaml/o2j/host.ae) or
   of the run corpus now, kept as the earlier rounds kept `:light-unfinished`). bin/reap --record: OCaml AOT 593 / 0 / 15 -> 603 / 0 / 5
   (68 n/a); bin/crops-score --record: OCaml's completeness 0.9938 -> 0.9979 (--judge --strict: 0 problems); records-check 0 problems,
   markers ok. `bin/oi pins` notes the attested rows' older keys (the caps file is in aot_key), as after oc-design.
+
+## As built: oc-speed-1129 (2026-11-29, branch `oc-speed-1129`, from mac/next `bad7a1a33`): the user's decisions, the slow rows
+
+- **The user's decisions of 2026-11-29.** lib-unix/common/cloexec is n/a: `:na-unix-descriptors` in test/ocaml/divergences-aot.edn
+  (the OS's descriptor numbers and close-on-exec across exec; the light level's descriptors are Java objects, as OT23's datagrams,
+  `:na-unix-datagram`). parallel/fib_threads (cap 7,940 s) and statmemprof/minor_heap_edge (cap 6,480 s) are accepted and rotated weekly:
+  test/gate/plan.ae's rotation-lists reads :rotate's `:weekly-key`, the corpus map's ids in neither the nightly subset nor a slice;
+  oi-aot's `:weekly-key :weekly-aot` names test/ocaml/subsets.edn's two programs, which only the weekly tier's whole part runs (oi-check,
+  rotating the same map without the key, keeps them nightly). OCaml AOT 603 / 0 / 5 -> 603 / 0 / 4, completeness 0.9979 -> 0.9984.

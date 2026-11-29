@@ -27963,3 +27963,26 @@ Alternatives considered: deferring unboxed-primitive-args' and minor_heap_edge's
 but callbacks out of OCaml's order); a version counter on bigarray writes (views share the data, so writes through a sub view are missed);
 recording only the rows under 2,500 s (the brief's rule names no ceiling: fib_threads' 7,940 and minor_heap_edge's 6,480 are reported
 for the user; unboxed-primitive-args' cap of about 9,200 s was declined by the coordinator).
+
+## 2026-11-29 — OCaml's AOT cell: the user's decisions on cloexec and the two long rows (oc-speed-1129): AOT 603 / 0 / 5 -> 603 / 0 / 4
+
+The user's decisions of 2026-11-29 on oc-tail-1129's report, applied on branch `oc-speed-1129` (from mac/next `bad7a1a33`):
+- lib-unix/common/cloexec is n/a: it needs the OS's descriptor numbers across exec, and the light level's descriptors are Java objects
+  (a RandomAccessFile, the runtime's Pipe, Java sockets) with no descriptor of the OS behind them; Java's API has neither descriptor
+  numbers nor close-on-exec. A class of its own beside the datagrams' (`:na-unix-datagram`, divergences-suite-aot.edn, OT23):
+  `:na-unix-descriptors` in test/ocaml/divergences-aot.edn (`:kind :na`, matched by program before `:c-api`, whose header row it was).
+- parallel/fib_threads (cap 7,940 s) and statmemprof/minor_heap_edge (cap 6,480 s) are accepted, rotated weekly. The rotation had no
+  weekly subset: every id of a rotated part was in the nightly subset or one of the seven nightly slices. test/gate/plan.ae's
+  rotation-lists now reads :rotate's `:weekly-key K`, the corpus map's key of ids that are in neither the subset nor a slice (even after
+  a failure); the weekly tier, `--full`, runs the part whole and so runs them. oi-aot's :rotate (test/gate/crops/ocaml.edn and its
+  spliced copy in test/gate/steps.edn) names `:weekly-key :weekly-aot`, and test/ocaml/subsets.edn's `:run` map lists the two programs
+  under it; oi-check rotates the same `:run` map without the key, so oi's own nightly slices keep them (their oi caps are minutes).
+  rotation-problems names a `:weekly-key` id outside the record, and the table check rejects a key that is not a keyword.
+  test/gate/rotation-test.bash: three cases (no night's subset or slice names the weekly ids, a failed one included, and the slices
+  cover the other 34; --full runs the part whole; an unknown weekly name fails the plan): 68 of 68 pass. The real table planned for
+  nights 0, 2, 3 and 5 (the two ids' slices are 5 and 2): no oi-aot list names them; oi-check's s2 and s5 do.
+- bin/reap --record: OCaml AOT 603 / 0 / 5 -> 603 / 0 / 4 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9979 -> 0.9984
+  (--judge --strict: 0 problems); records-check 0 problems; markers ok.
+Alternatives considered: putting cloexec into `:na-unix-datagram` (another file and another reason: a sibling class states the
+descriptors' reason); taking the two programs out of the AOT check's universe (then no tier would run them); a `:weekly` key read by every
+rotation of the map (oi-check would have lost them nightly too).
