@@ -5862,6 +5862,9 @@
 ;; initializer's constant evaluation (constant initialization makes it manifestly constant-evaluated, [expr.const]/20).
 ;; *ce-fnptr*: the evaluator's function addresses ({::fnp id}) and calls through them, in that judgment alone.
 (def ^:dynamic *cx-consteval-unit* false)
+;; cpp-sema-rest3 (the checker): {decl-specifier offset [name type]}: the type a placeholder declaration's first declarator deduced,
+;; decl-init's [dcl.type.auto.deduct]/? check of the others
+(def ^:dynamic *cx-auto-decls* nil)
 (def ^:dynamic *cx-at-override* nil)
 (def ^:dynamic *cx-imm-pending* nil)
 (def ^:dynamic *ce-fnptr* false)
@@ -16935,6 +16938,25 @@
         ;; C++17 none literal: cpp1z/constexpr-lambda15.C's `auto f = [i]{};` in a constexpr constructor in C++14)
         _ (when (and (checking?) (has-auto? t0) (not (has-auto? t)))
             (cx-nonlit-local! ctx n (:storage (var* id)) t))
+        ;; (cpp-sema-rest3, the checker: [dcl.spec.auto.general]/? (C++17 [dcl.spec.auto]/7, C++20 [dcl.type.auto.deduct]/?), the
+        ;; declarators of one declaration whose decl-specifiers hold `auto` deduce one type for it: GCC's "inconsistent deduction for
+        ;; 'auto': 'int' and then 'double'", cpp0x/auto3.C's `auto i = 42, j = 42.0;` -- `auto`, `auto&` and `auto*` declarators, the
+        ;; type the placeholder stands for compared)
+        _ (when-let [[m n] (let [n (if (get-in n [:range :begin :offset]) n (or (:cx-decl (var* id)) n))]
+                             (when (and (checking?) (has-auto? t0) (not (has-auto? t)) (not (header-node? n))
+                                        (get-in n [:range :begin :offset]) (string? (:name (var* id))) *cx-auto-decls*)
+                               [*cx-auto-decls* n]))]
+            (let [ph (fn ph [a b] (cond (and (= :auto (:k a)) (map? b)) (abi/unq b)
+                                        (and (#{:ref :ptr} (:k a)) (= (:k a) (:k b))) (ph (:to a) (:to b))
+                                        :else nil))
+                  ;; (keyed by the function too: each specialization of a template deduces its own)
+                  k [(get-in n [:range :begin :offset]) (:fn-id ctx)]
+                  r (ph t0 t)]
+              (when (and r (not (:decltype t0)))
+                (if-let [[nm0 r0] (get @m k)]
+                  (when (and (not= nm0 (:name (var* id))) (not= r0 r))
+                    (fail :auto-deduce "inconsistent deduction for 'auto': '" (cx-tyname r0) "' and then '" (cx-tyname r) "'"))
+                  (swap! m assoc k [(:name (var* id)) r])))))
         ;; (CP311 (a): the initializer a deduced class type was deduced from, analyzed once)
         ci (:ctad-init (var* id))]
     (when (and ci *at* (:range (init-kid n))) (reset! *at* (init-kid n)))
@@ -19539,7 +19561,8 @@ protected:
             *cx-all-names* (when (checking?) (cx-all-names nodes))
             *fatal* (when (checking?) (atom false))
             ;; (cpp-p2564: P2564's escalation judged in a unit that names consteval)
-            *cx-consteval-unit* (boolean (and (checking?) (re-find #"\bconsteval\b" src)))]
+            *cx-consteval-unit* (boolean (and (checking?) (re-find #"\bconsteval\b" src)))
+            *cx-auto-decls* (when (checking?) (atom {}))]
     (do
       ((or (:wrap @hooks) (fn [f] (f)))
        (fn []
