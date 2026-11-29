@@ -18857,6 +18857,36 @@ protected:
                                    {:codegen/refused :constexpr :cx/node at})
                           at)))))))
 
+(defn- cx-anon-member-inits!
+  "cpp-sema-rest (the checker): a constructor's mem-initializers of the members of its class's anonymous members
+  ([class.union.anon]/1: their members the class's own for initialization): of one anonymous union's members two or more is
+  ill-formed ([class.base.init]: \"an attempt to initialize more than one non-static data member of a union renders the
+  program ill-formed\"), GCC's \"initializations for multiple members of 'One::<unnamed union>'\"; and before C++20 a
+  constexpr constructor initializes exactly one variant member of each anonymous union and every member of each anonymous
+  struct ([dcl.constexpr]/4 of C++11-C++17: \"for each of its anonymous union members having variant members, exactly one of
+  them shall be initialized\"; \"every non-variant non-static data member ... shall be initialized\"), GCC's \"constexpr
+  constructor for union 'One::<unnamed union>' must initialize exactly one non-static data member\" and \"member 'Two::<unnamed
+  struct>::b' must be initialized by mem-initializer in 'constexpr' constructor\": cpp0x/pr79118.C. A member's default member
+  initializer counts as its initialization; a delegating, implicit or defaulted constructor and a template's not judged."
+  [id]
+  (let [f (fnd id) c (some-> (:cls f) abi/cls) n (:node f)]
+    (when (and (checking?) *on-refusal* (= :ctor (:kind f)) c n (not (header-node? n)) (not (:tinst f)) (not (:implicit f)) (not (:defaulted f))
+               (not (:delegate (:tinits f))) (cx-plain-class? (:cls f)))
+      (let [named (set (keep #(when (= "CXXCtorInitializer" (:kind %)) (get-in % [:anyInit :name])) (:inner n)))
+            report! (fn [m] (*on-refusal* (ex-info (str "codegen: " m) {:codegen/refused :constexpr :cx/node n}) n))]
+        (doseq [fl (:fields c) :when (and (:anon fl) (abi/class? (abi/unq (:ty fl))))
+                :let [ac (abi/cls (:id (abi/unq (:ty fl))))
+                      ms (filter #(and (string? (:name %)) (seq (:name %)) (not (:static %))) (:fields ac))
+                      inited (filter #(or (contains? named (:name %)) (some? (:init %))) ms)]
+                :when (seq ms)]
+          (cond (and (:union ac) (> (count (filter #(contains? named (:name %)) ms)) 1))
+                (report! (str "initializations for multiple members of an anonymous union of '" (:name c) "'"))
+                (and (:constexpr f) (< (long *cxx-year*) 20) (:union ac) (not= 1 (count inited)))
+                (report! (str "constexpr constructor for an anonymous union of '" (:name c) "' must initialize exactly one non-static data member"))
+                (and (:constexpr f) (< (long *cxx-year*) 20) (not (:union ac)) (not= (count inited) (count ms)))
+                (report! (str "member '" (:name c) "::<unnamed struct>::" (:name (first (remove (set inited) ms))) "' must be initialized by mem-initializer in 'constexpr' constructor"))
+                :else nil))))))
+
 (defn- cx-potential-constant!
   "The potential constant check of the constexpr function `id`'s analyzed body (above), its finding an error."
   [id]
@@ -19000,6 +19030,7 @@ protected:
                                                        (analyze-fn! id)
                                                        (cx-potential-constant! id)
                                                        (cx-ctor-c17-inits! id)
+                                                       (cx-anon-member-inits! id)
                                                        (catch arbace.lang.ExceptionInfo e
                                                          ;; (queue 526: a main-file function's body refused for a constant the evaluation
                                                          ;; does not reach or a type's gap ends that body, not the unit; no rule names them)
