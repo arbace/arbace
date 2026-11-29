@@ -27861,6 +27861,66 @@ file as the version's mark (the old file reads the third field to the line's end
 file by its deleted script inode (a worktree's old file is not deleted); making the admission atomic by publishing the state
 before `fits()` instead of a mutex (a refused ticket's state would flicker as a holder to the others).
 
+## 2026-11-29 — Train 13 recorded (Java): eval 3,249 / 0 / 9 -> 3,250 / 0 / 6, AOT 3,264 / 0 / 11 -> 3,264 / 0 / 8; Java 0.9982 -> 0.9987
+
+Branch `train-13` (mac) from mac/next `e807de821`, train 12's method (scripts in .tmp/t13/: convert-13.sh, train-13.sh, rec-13.sh,
+s2.sh; train 12's in .tmp/keep/train12/t12). Members, merged one by one: java-tail-1129 `81cd89cd7` (doc/classes/JAVA-CONFORMANCE-SURVEY.md,
+"As built: java-tail-1129"; test/java/members-1129.txt: the interpreter's vtable leaving out an interface's abstract redeclaration of a
+method its superclass of the world implements, t06256; java.xml.crypto's three resources in jdk/data by bin/jrt-convert's xml_clean, and
+j2g's System.getSecurityManager, t08077 t08078; the Java lines of compiled throws and bound method references' null checks, t04701
+t06329; fieldless classes padded past Go's tiny allocator, `j2g_pad [8]byte`, t04816; LICENSE.md) and java-speed-1129 `6db4df9ff` (round 1
+of t04656's interpreter speed, "As built: java-speed-1129": the world calls without an allocation per call in arbace/lang/Compiler.ae's
+CF, CallR, CallV and Rt, jrt's natives.ae, class.ae and members.ae); one conflict, the survey's two sections appended at its end, both
+kept. java-speed2-1129 (round 2) was not in: at the gate build's start its branch was still iterating (`7e072aa41`, a build of its own
+running), so the train went without it, as planned. markers-check, records-check (9 pairs, 0 problems), bin/javac-vendor names (7,192
+and 10,842 classes, 0 Go names twice).
+
+Java's conversion on train 12's javac tool (`javac-3d981a30166ececaa0f6`, REPR_JAVA_STALE_OK=1), one big-lock ticket (13 GiB; train
+12's peak 11.7 GB): `b618ec954` bin/jrt-convert update (29 min): jdk/data as java-tail committed it, 133 files, the provenance's :host
+alone changed; bin/j2g-edge update, bin/javac-vendor edge, bin/jrt modules and provides unchanged; bin/javac-vendor convert not run
+(javac's world, overlay/jdk/javac and jdk/javac, did not move). provenance-check ok (the reader did not move).
+
+Built once under the big lock (HEAVY_MEM_GIB 32), by the user's rule of 2026-11-28 without ARBACE_HOST_EXE (stage 0 the worktree's,
+kept): KEY20 `ad855c3a469f6c335a35` at `9cbc398c2`, 2 h 50 min, 29.0 GB peak, smoke ok.
+
+The plan shrunk (the coordinator, for the user's request of 2026-11-29 to cut the walltime to 100% completeness): train 14 rebuilds
+javac's tool and reruns the records on top of this train, and the consolidation gate after it runs every corpus-wide level. So this
+train built no javac tool (its ticket cancelled before it ran: no check --from, javac-vendor verify or jrt-convert verify on a fresh
+tool), read its records on train 12's tool (the reader did not change), and dropped the whole interp level. Its compiled run of
+java-tail's five rows (t04701 t06329 t04816 t08077 t08078) with java-tail's 41 samples (stack, line, null-check, reference,
+finalization and WeakHashMap rows) was killed at its 25 GiB cap in the javac-world shard (java-tail's own run of it peaked at 36.6
+GB); its rerun at 38 GiB was cancelled before it started: train 14 carries the same j2g padding and support functions and records the
+same rows and samples at the compiled level, and a second 1.5 h of a 38 GiB slot would have held up train 14's jdk step and the third
+speed round's build. t08077 and t08078 interp need the tool world's data (javac's tool rebuilt): train 14's too.
+
+Records on the train's executable (.tmp/t13/rec-13.sh, judged by `--judge --partial --record`, 0 regressions):
+- interp t06256 (SerializableObjectMethods) passes (java-tail's vtable); it was in :serialization by the class's :match alone, so no
+  class changes.
+- t04656 (StringBuffer/ECoreIndexOf) alone under the 8-CPU cap as bin/java-speed rerun interp runs it (--timeout 120, JAVA_CHECK_ONCE=1,
+  ARBACE_CPU_LOG): a timeout at 601 s of CPU (train 12: 1,189 s; java-speed-1129 expected 650-800 s), as recorded; it stays in
+  :speed-hang, the 600 s threshold kept (612-2 (b)). An uncapped run beside it (--timeout 400) is for information only, reported to the coordinator, not recorded.
+- the call-path guards on the train's build: Java's essential interp subset 428 of 428 as recorded (its three controls failing, as
+  they must), goi's essential check 828 of 828 (no regression, its controls failing), Clojure's suite on the test build (81
+  namespaces, 20,744 assertions, no regressions against test/arbace-go-results.edn).
+The classes (the user's decisions of 2026-11-29):
+- t03640 (longcountedloops/TestAssertWhenOuterStripMinedLoopRemoved), both levels, n/a: a C2 loop-strip-mining test of 2 x 10^9
+  MemorySegment stores, the kind :jit-loops holds; :jit-loops is n/a (JD6), so it moved there from :speed-hang and :speed-hang-compiled.
+- t06279 (LambdaTest5) compiled n/a: it expects StackOverflowError from unbounded recursion, and Go's stack overflow is fatal (J2G-SPEC's
+  V1, JCS121 (c)). Its class :j2g-deep-stack names no :tests: its :match ("goroutine stack exceeds") takes that one row alone in
+  check-compiled.edn, and its reason is V1, the decision's, so the class's kind became :na (title and :decided updated) rather than a
+  new class beside it; a new class would have left an empty deferred class whose only reason the user had just made n/a.
+- t08097 (BeanLinkerRecordsTest), both levels, n/a: jdk.dynalink, a module outside the world, its linkers needing invokedynamic
+  linkage j2g lacks; a new n/a class :dynalink-na (by :tests), before :invoke, whose :match took it.
+bin/reap --record (56 of 56 cells, 0 problems): Java eval 3,249 / 0 / 9 -> 3,250 / 0 / 6 (n/a 67 -> 69), AOT 3,264 / 0 / 11 -> 3,264 / 0 /
+8 (n/a 50 -> 53), read and print unchanged; bin/crops-score --record (Java 0.9982 -> 0.9987) and --judge --strict 0 problems;
+records-check 0, markers ok. No bin/gate (the user's rule until Python is complete).
+Left deferred: train 14's (the compiled rows above, t08077 t08078 interp; the print rows t08314, t05503 and t06125, direct buffers for
+t08164, JNDI's LDAP for t05346 and t07869, built by other agents for it), t04656 (:speed-hang: the speed rounds 2 and 3), and the
+consolidation gate's: the whole interp and compiled levels on the speed members' call path and the padding.
+Alternatives considered: recording the compiled rows from java-tail's own run on train 12's build (not the train's executable: the
+padding and the support functions are in the program j2g makes, so they need the train's own run); a 38 GiB rerun here (the
+coordinator's call: train 14 does the same run).
+
 ## 2026-11-29 — C++ read: the fourth round's four branches merged (cpp-int2-1129): own passes 3,698 -> 3,830, 20 more n/a by the user, read deferred 53 -> 14, C++ completeness 0.9979 -> 0.9994
 
 Branch `cpp-int2-1129` (off mac/next `e807de821`). Four host agents' branches, each off mac/next `601148449`, none touching the
@@ -27919,3 +27979,179 @@ from `39471d7a7`, go to a later integration). Their rules are in doc/cpp/CPP-SUR
   with the main session's removal of oc-compiled's private cache. Alternatives considered: recording each branch alone (four
   records and no proof of the combination); recording pr67774 as the timeout (a recorded pass lost to the host's load, not to a rule,
   the base past the cap too).
+
+## 2026-11-29 — OCaml's light AOT level: the 15 deferred rows (oc-tail-1129): AOT 593 / 0 / 15 -> 603 / 0 / 5
+
+The coordinator's brief: find each deferred row's cause in OCaml's AOT cell and fix it at the light level (o2j's code generation or a
+cap by the 1.5x rule, the C API stubs, GC behaviour, the missing Unix primitive), or list it as an n/a candidate with evidence. Branch
+`oc-tail-1129` from mac/next `be568fea1`; on stage 0 (no gate executable, no bin/gate). The compiled level, its records and the
+oc-compiled worktree untouched; o2j unchanged. Details in doc/ocaml/OCAML-SURVEY.md, "As built: oc-tail-1129".
+
+- test_unix_cmdline (`:unix-unported`): Unix.execv at the light level. The light runner's host (test/ocaml/o2j/host.ae) gets `Exec`, the
+  compiled main's execFile Close as goi's Go forms; HostSys/lightExec passes ExtProc/exec's request; the runner's process becomes the
+  program (OC208 (b) had left exec to the compiled level; the host the light level gained at oc-design makes it possible here too).
+- weaklifetime (`:gc-and-memory`): Weak.check got the key, and a get during Go's mark makes the referent strong for that cycle, so the
+  program's own checks kept dropped blocks alive. Weak keys' references now go on a queue (ExtGc/weakQ), and Weak.check and
+  Ephemeron.check_key ask isEnqueued (ExtGc/ephLive); gcCycles drains the queue.
+- intern (`:gc-and-memory`): Marshal's objects drew no Memprof sample. Marshal/fromBytes notes its objects, and ExtGc/memprofIntern samples
+  them as intern.c does (source Marshal; minor bulk or major blocks). The regression check then found statmemprof/alloc_counts' marshalling
+  row at 60 words counted against 120 sampled, so the value's words are now counted as intern.c allocates them (ExtGc/internWords).
+- unboxed-primitive-args (`:c-api`): the stubs keep Caml_ba_data_val's pointers in globals across calls, and the server's copies died with
+  the call. oicapi's `retain` (AOT wire only) scans the C's static data at an outermost call's end, moves a copy the C points into to
+  static memory and retains it. The runtime sends the retained elements with each outermost call and reads them back from its reply
+  (unchanged ones skipped; byte kinds as Arrays/toString text and index/value diffs). Alone the row ended with no mismatch in 6,115.6 s of
+  CPU; its --record run passed 7,600 s and was stopped. The coordinator declined a cap of hours, so the row stays deferred
+  (aot-slow.edn), a follow-up on the light level's call path. Bigarrays of bytes and 16-bit integers also cross as bytes ('z').
+- Speed rows (`:light-speed`), each alone under a temporary 9,000 s limit: lazy7, churn, fib_threads, arrays_in_minor, lists_in_minor and
+  minor_heap_edge pass; so does globroots_sequential, measured without a limit. Caps are 1.5 times the larger of the alone run and the
+  --record run (test/ocaml/aot-cpu-caps.tsv): lazy7 1,390, churn 1,980, fib_threads 7,940, arrays_in_minor 1,650, lists_in_minor 1,040,
+  minor_heap_edge 6,480, intern 2,030, weaklifetime 180, globroots 5,470. intext_par is a passing row
+  that the regression found past the level's 140 on this host (A/B: 227.3 s with this runtime, 217.5 s with mac/next's); its cap is 350.
+- Left (5): ast-invariants/test (timeout at 9,000 s); the suite's opam/uutf/test_uutf (33 of 36 codec passes in 9,037 s); subarraystub
+  (past 7,000 s of CPU alone); unboxed-primitive-args (above); cloexec, an n/a candidate for the user (its descriptors must be the OS's, open across exec; the light
+  runtime's are Java's, which has neither descriptor numbers nor close-on-exec; the compiled level classes it too).
+- Regression check, each record's passing rows that the changed runtime and server can reach: 112 of the main corpus (110 pass;
+  intext_par timed out, hence its cap; alloc_counts differed, hence the words), then the 10 Marshal rows again after the fix (all pass),
+  and the suite's 23 (all pass). The negative controls differ, as they must.
+- Records: one bin/oi check --aot --record --only-list run (O2J_JOBS 4, under the heavy lock) recorded the ten rows as passing (and
+  unboxed-primitive-args as `slow`). Their aot-known.edn entries and aot-slow.edn lines are gone; the classes' notes are appended.
+  bin/reap --record: OCaml AOT 593 / 0 / 15 -> 603 / 0 / 5 (68 n/a). bin/crops-score --record: OCaml's completeness 0.9938 -> 0.9979
+  (--judge --strict: 0 problems). records-check: 0 problems; markers: ok.
+- On the way: the heavy lock's backfill compared an earlier ticket's raw need while fits() used the 125% cap, so no ticket passed a head
+  that could not fit. The coordinator fixed it (f9374cfdf).
+Alternatives considered: deferring unboxed-primitive-args' and minor_heap_edge's decisions to a later collection (fewer System/gc calls,
+but callbacks out of OCaml's order); a version counter on bigarray writes (views share the data, so writes through a sub view are missed);
+recording only the rows under 2,500 s (the brief's rule names no ceiling: fib_threads' 7,940 and minor_heap_edge's 6,480 are reported
+for the user; unboxed-primitive-args' cap of about 9,200 s was declined by the coordinator).
+
+## 2026-11-29 — OCaml's AOT cell: the user's decisions on cloexec and the two long rows (oc-speed-1129): AOT 603 / 0 / 5 -> 603 / 0 / 4
+
+The user's decisions of 2026-11-29 on oc-tail-1129's report, applied on branch `oc-speed-1129` (from mac/next `bad7a1a33`):
+- lib-unix/common/cloexec is n/a: it needs the OS's descriptor numbers across exec, and the light level's descriptors are Java objects
+  (a RandomAccessFile, the runtime's Pipe, Java sockets) with no descriptor of the OS behind them; Java's API has neither descriptor
+  numbers nor close-on-exec. A class of its own beside the datagrams' (`:na-unix-datagram`, divergences-suite-aot.edn, OT23):
+  `:na-unix-descriptors` in test/ocaml/divergences-aot.edn (`:kind :na`, matched by program before `:c-api`, whose header row it was).
+- parallel/fib_threads (cap 7,940 s) and statmemprof/minor_heap_edge (cap 6,480 s) are accepted, rotated weekly. The rotation had no
+  weekly subset: every id of a rotated part was in the nightly subset or one of the seven nightly slices. test/gate/plan.ae's
+  rotation-lists now reads :rotate's `:weekly-key K`, the corpus map's key of ids that are in neither the subset nor a slice (even after
+  a failure); the weekly tier, `--full`, runs the part whole and so runs them. oi-aot's :rotate (test/gate/crops/ocaml.edn and its
+  spliced copy in test/gate/steps.edn) names `:weekly-key :weekly-aot`, and test/ocaml/subsets.edn's `:run` map lists the two programs
+  under it; oi-check rotates the same `:run` map without the key, so oi's own nightly slices keep them (their oi caps are minutes).
+  rotation-problems names a `:weekly-key` id outside the record, and the table check rejects a key that is not a keyword.
+  test/gate/rotation-test.bash: three cases (no night's subset or slice names the weekly ids, a failed one included, and the slices
+  cover the other 34; --full runs the part whole; an unknown weekly name fails the plan): 68 of 68 pass. The real table planned for
+  nights 0, 2, 3 and 5 (the two ids' slices are 5 and 2): no oi-aot list names them; oi-check's s2 and s5 do.
+- bin/reap --record: OCaml AOT 603 / 0 / 5 -> 603 / 0 / 4 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9979 -> 0.9984
+  (--judge --strict: 0 problems); records-check 0 problems; markers ok.
+Alternatives considered: putting cloexec into `:na-unix-datagram` (another file and another reason: a sibling class states the
+descriptors' reason); taking the two programs out of the AOT check's universe (then no tier would run them); a `:weekly` key read by every
+rotation of the map (oi-check would have lost them nightly too).
+
+## 2026-11-29 — doc/v2-record/ and doc/v3-record/ removed from next (the user)
+
+The user asked whether doc/gate-diet/, doc/v2-record/ and doc/v3-record/ were still useful. doc/v2-record/ and doc/v3-record/ (refresh.sh and
+changes.tsv each, a few KB) generated the frozen "REAP v2's divergences" and "REAP v3's divergences" tables of doc/FULL-SUPPORT-SURVEY.md (v2's
+script already refused to run); both milestones are tagged, so they are removed from next and live at `arbace-reaps-3-crops-v2` and
+`arbace-reaps-4-crops-v1` (the survey's two passages now say so, with the `git show` that gives them back). doc/gate-diet/costs-2026-11-13.tsv
+is kept: night 13's measured cost per gate step, the data doc/GATE-DIET-SURVEY.md's decisions rest on (the user's choice "Remove v2/v3-record,
+keep gate-diet"). Alternatives offered: remove all three; keep all three.
+
+## 2026-11-29 — doc/ZED-SURVEY.md dropped from the tree (the user)
+
+The user: "drop ZED-SURVEY.md too". The survey of the Zed language (parked) is removed from next; it stays in git history
+(`git show 49d32e4bd:doc/ZED-SURVEY.md`), and doc/AGENDA.md's one line that linked it now names that commit. Nothing else in the tree referred to it.
+
+## 2026-11-29 — C++ read: the fifth round's branches merged (cpp-int3-1129): own passes 3,830 -> 3,914, 5 more n/a by the user, read deferred 14 -> 0, C++ completeness 0.9994 -> 1.0
+
+Branch `cpp-int3-1129` (off mac/next `2d6b44a25`). Three host agents' branches: `cpp-read-tail5-1129` (`d7599dd77`, already
+merged with mac/next `2d6b44a25`: a fast-forward; 4 of the read cell's deferred rows, test/cpp/sema-pass-tail5.txt, and C++23's
+`\N{}` names table arbace/cpp/unamedata.ae), `cpp-read-tail4-1129` (`d149f5180`: lazy class instantiation in the checker,
+[temp.inst]/2-3, `CPP_NO_LAZY=1` off; 8 deferred rows, test/cpp/sema-pass-tail4.txt), `cpp-sema-inst-1129` at `8e1086c0c`, the
+head mac had when this integration started (cpp-sema-inst's third and fourth parts: test/cpp/sema-pass-inst.txt 24 -> 93 rows;
+its agent still working, its later commits, from `475bb8e95`, go to a later integration). `cpp-sema-rest3-1129` (`a777f054c` at
+the start) had no pass list committed and is not merged (its list came later, at `da2a0f005`: a later integration). Their rules
+are in doc/cpp/CPP-SURVEY.md's "As built: cpp-read-tail5", "cpp-read-tail4" and "cpp-sema-inst" (its third part; the fourth's
+section is the agent's to write).
+- Merged tail5 (fast-forward), tail4 (`3abe1a63e`), inst (`52c40a369`); the survey keeps every section. Conflicts, each rule kept:
+  template.ae's decl-arg takes tail4's static_cast-of-a-base check, then inst's call and undeclared-name checks and inst (4)'s
+  constexpr-variable and temporary-object checks; an incomplete instance's condition takes tail4's lazy naming (*cx-lazy-name*) and
+  inst's main-file template not yet defined (:main-decl) as one disjunction, both [temp.inst]/2's "referenced in a context that
+  requires a completely-defined object type", so no conflict of meaning; a template's record keeps tail3's :cx-main and inst's
+  :main-decl (the same fact, each read by its own rule); inst's pack-expansion error at the alias inside tail4's lazy argument
+  binding; the declare hook takes tail4's EnumDecl ([temp.mem.enum]) and inst's CXXConversionDecl; tail4's cx-member-enum! and
+  cx-espec-member-class beside tail3's cx-lambda-in-signature?. sema.ae: inst's const/volatile on references and restrict's operand
+  rule beside tail3's pack-index; a specialization's member binds tail4's *cx-member-node* and inst's *cx-inst-member* together;
+  tail4's pack-dropped member's name record with inst's *cx-inst-trigger* binding; rest (2)'s qualified destructor rule and inst's
+  undefined conversion-function-id rule; tail3's name-independent `_` and inst's typename-less dependent-name rule. parse.ae:
+  tail2's and tail5's typename rules, tail4's non-template used as template, inst's ambiguous injected-class-name. diag.ae: tail4's
+  CPP_DIAG_PROF then inst's depth-trigger cut; "specialization of ... after instantiation", written by inst ([temp.expl.spec]/7,
+  declare-fn!) and by tail4 (a member template of a specialization, declare-template) with the same text, kept once with a comment
+  naming both. Parentheses checked over sema.ae, template.ae, diag.ae, parse.ae, abi.ae, lit.ae, host.ae, uname.ae and
+  arbace/repr/c/lex.ae; no top-level name defined twice by the merge (abi.ae's fp-subrank def and defn are mac/next's).
+- tail5 touched arbace/repr/c/lex.ae: `bin/ci dg --essential` 92 of 92, its control differing as it must.
+- Fetched by the user's allowance of 2026-11-29: the Unicode Character Database 16.0.0's NameAliases.txt,
+  https://www.unicode.org/Public/16.0.0/ucd/NameAliases.txt (header `# NameAliases-16.0.0.txt`, `# Date: 2024-04-24`; 16,533 bytes;
+  SHA-256 9953f0fcebf5ea8091c5c581e4df0e43f20d2533c84ccca7987a9bb819a896a8), pinned beside UnicodeData.txt in test/scheme/ucd.edn;
+  license the Unicode License V3, LICENSE.md's UCD 16.0.0 section, now covering arbace/cpp/unamedata.ae (generated by
+  test/cpp/unamedata.ae from the two pinned files; the 68 Hangul jamo short names as constants from Unicode 16.0.0 §3.12 Table 3-11,
+  the user's choice 'Keep the constants').
+- The n/a rows (the user, 2026-11-29, "All 5 n/a"): 5 files into `:gcc-nonconforming-expectation` (test/cpp/divergences-dg.edn,
+  `:why-each` from the surveys, `:decided` extended): cpp-sema-inst (3)'s template/member5.C (an explicit instantiation with no
+  definition, no diagnostic required), template/error42.C (line 9 in a friend of a never-instantiated template, [temp.res.general]/6,
+  NDR), template/cond2.C (GCC's mangler limit); cpp-sema-rest's warn/Wshadow-5.C (GCC's recovery after rejecting a block-scope
+  function definition); cpp-read-tail4's cpp0x/variadic-alias6.C (GCC's reading of the open CWG 1286 against [temp.alias]/2; line 12
+  given). None was in another class's list; four are clang passes, counted as before; variadic-alias6.C leaves the deferred rows.
+- The light tier's GOMEMLIMIT for the dg read (bin/lib/repr-cpp/dg, `1d31127e7`): one file at a time at 1 thread, the host's load 57
+  falling to 11 over the four runs: cpp23/ext-floating12.C at 1500MiB past the 300 s cap with 869 s of CPU (peak 2.1 GB), at 2500MiB
+  read in 173 s with 348 s of CPU (peak 2.7 GB); cpp2a/concepts-pr67774.C 226 s / 705 s CPU against 104 s / 196 s (peak 2.6 GB): the
+  read's live heap about 2 GiB, the collector thrashing under 1500MiB (the CPU, not the load, decides). --front native's read now runs
+  at 2500MiB by default; the other parts (preprocess, peak 1.1 GB; clang's dg-error) keep 1500MiB. The whole own run at 6 threads
+  (r1 below) peaked at 7.2 GB against cpp-int2's 6.9 GB at 1500MiB and took 1 h 4 min against 1 h 28 min: the steps that run the
+  read are cpp-dg's dg-error-own part alone (test/gate/steps.edn and its fragment test/gate/crops/cpp.edn; :full, rotated, 4
+  threads), declared by its step's :mem-gib 6, now :mem-gib 7 on the part (under 8: no heavy lock; gate.crops check 0 problems).
+  Alternative considered: leaving 1500MiB and ext-floating12 deferred (its pass then only on an idle host), or raising the cap.
+- One combined regression r1 at `1d31127e7`: every row of the own record (4,564 files: the 3,830 recorded passes, the three lists'
+  105 rows, the 14 deferred rows, the failing :na and dialect-out rows), 6 threads outside the heavy lock, host load 9 to 120 (Java
+  train 13's j2g beside): 83 gained (75 list rows; tail4's and tail5's 12 deferred rows among them; and alias-decl-40.C, initlist100.C,
+  var-templ44.C, concepts-friend12.C, concepts-pr68093-1.C, diagnostic/decltype1.C, template/error55.C, show-template-tree-4.C, rules of
+  the branches reaching them; the six list rows not gained already recorded passes); 7 recorded passes lost: six the read's 300 s cap
+  under the load (udlit-concat-neg.C, constexpr-asm-3.C, elision3.C, concepts-pr67774.C, missing-std-include-3.C, pr69961a.C) and
+  one interaction-like loss, cpp2a/concepts-lambda2.C (line 20, "no matching function", twice): lost by cpp-sema-inst alone too
+  (checked in a detached worktree of `8e1086c0c`; tail4 alone passes it). Its cause: inst's [temp.inst]/3 rule instantiates a
+  specialization's static data member of placeholder type with the class (global-init), and global-init's later call analyzed the
+  initializer again, a second closure type for the same lambda-expression ([expr.prim.lambda.closure]/1: one unique closure type) that
+  the deduced first one has no constructor from. Fixed (`bca1bf7c1`): the result kept (:cx-inst-init) and returned by global-init in
+  the checker. f1, the 34 files of the own record whose text has a static member with a placeholder type in a template, and the
+  control's pair, 3 threads: concepts-lambda2.C passes, 0 lost. t1, r1's 12 timeouts at 3 threads (load about 120): 4 of the lost
+  pass, pr67774 and missing-std-include-3 time out again; t2, pr67774 alone: 108 s, pass; t3, the four still timing out at 2 threads:
+  ext-floating12.C gained (365 s under the load 60, the deadline not reached before its end), missing-std-include-3.C passes (158 s),
+  show-template-tree-3.C and limits-initializer1.C recorded fails. The dg negative control (dr2082-vs-dr1423) failed as it must (r1, f1).
+- mac/next `c585fe9eb` (OCaml's and the docs' commits, no C++) merged in before recording (`52c58d627`).
+- Recorded from r1, f1, t1, t2 and t3 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`,
+  ARBACE_HOST_EXE the main checkout's stage 0): own passes 3,830 -> 3,914, 0 lost against the committed record. No row leaves a
+  deferred class's list (the one gained row a class names, template/error55.C, is :ifndr-uninstantiated-template's, an n/a class).
+  `bin/reap --record`: C++ read 6,249 / 0 / 14 (n/a 268) -> 6,262 / 0 / 0 (n/a 269); `bin/crops-score --record`: C++ completeness
+  0.9994 -> 1.0000, independence 0.9942 -> 0.9956 (read stage 0.971 -> 0.978); `--judge --strict`, `bin/records-check`,
+  `bin/markers-check`: 0 problems. No cpp-runtime build (the main session builds it at the final key, before the gate).
+- Left: no deferred row in the read cell. cpp-sema-inst's commits after `8e1086c0c` and cpp-sema-rest3 go to a later integration.
+  ext-floating12.C's read is about 3 minutes alone and passes the cap under load only narrowly: a heavily loaded host may time it out
+  in the gate's rotation.
+
+## 2026-11-29 — The user's decisions for the run to 100% completeness and after
+
+Asked with recommendations, 2026-11-29 afternoon:
+- **The consolidation gate:** when every crop's completeness is 100%, the main session asks first ("Ask me first"); no gate of any tier
+  until the user says (the alternatives: start `--full` at once, or the essential gate at once).
+- **A re-seed before that gate** ("Before the consolidation gate"): C++'s native parser and the checker's diagnostics run interpreted from
+  the checkout until a re-seed compiles them into stage 0 (cpp2a/ext-floating12.C passed narrowly, 365 s under load against the dg
+  read's 300 s cap); so: re-seed, then the C++ lowered runtime at the final key, then the gate on the new seed. Alternatives: after the
+  gate; not now.
+- **Slow rows** (Java t04656 against :speed-hang's 600 s, OCaml unboxed-primitive-args at 6,100-9,000 s of CPU): keep engineering speed,
+  no limit raised (alternatives: longer caps in the weekly rotation; n/a).
+- **j2g's edge without the JVM** (dropping the frozen JVM from the essential gate's `bin/j2g-edge verify`: the edge's classes, cut,
+  existence, member types and unexported packages answered from the platform's class files by Arbace's own reader, as `bin/jrt-convert`'s
+  edge at JN7): queued after the goal, alongside the Ghidra demo; HotSpot's getDeclaredMethods order of overloads (`:method-order`, in no
+  class file) stays JVM-recorded data, re-recorded by hand in the oracle tier, the own recorder checking it covers every overload j2g
+  asks about ("Keep it recorded"; the alternative: j2g's own order, every row printing reflective method lists re-judged).
+- **Priorities** (the user, same day): the goal first, then the Ghidra demo, picked up in parallel as soon as capacity allows; the order
+  of anything after that is not decided.

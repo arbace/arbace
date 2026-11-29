@@ -252,7 +252,13 @@
                 (seq? x) (doseq [y x] (w y parent levels))
                 :else nil))
             (f [n parent levels]
-                  (when-let [[off nm] (:_undecl n)]
+                  (when-let [[off nm] (or (:_undecl n)
+                                          ;; (cpp-sema-inst (4): parse.ae's :_undecl-db, a name no declaration of the unit has, not
+                                          ;; under -fpermissive, nor a call's name)
+                                          (when-let [[o nm] (:_undecl-db n)]
+                                            (when (and (not (.contains ^java.util.HashSet @declared nm)) (not (some #{"-fpermissive"} (:args u)))
+                                                       (not (and parent (= "CallExpr" (:kind parent)) (identical? n (first (:inner parent))))))
+                                              [o nm])))]
                     ;; in a template a non-dependent name is bound at its definition ([temp.res.general]/1, clang's two-phase
                     ;; lookup), so the same diagnostic; a call's name with a type-dependent argument waits for ADL at the
                     ;; instantiation ([temp.dep.candidate]): the literal-argument rule below covers both
@@ -682,6 +688,8 @@
    ;; (cpp-p2564: an escalated function's address outside an immediate function context, arbace.cpp.sema/cx-addr-report!)
    [:constexpr #"^codegen: taking address of an immediate function" "taking address of an immediate function"]
    [:overload #"^codegen: ambiguous call" "call is ambiguous"]
+   ;; (cpp-sema-inst (4): a copy-initialization's converting constructor and conversion function ranked by no rule, [over.match.copy]/1)
+   [:overload #"^codegen: conversion from .* is ambiguous \(a converting constructor and a conversion function\)" "conversion is ambiguous"]
    ;; (cpp-sweep: [dcl.link]/6, one C function's declarations giving another default argument, arbace.cpp.sema/resolve-overload*)
    [:overload #"^codegen: default argument mismatch in overload resolution" "default argument mismatch in overload resolution"]
    ;; (queue 412, round 7: [dcl.init.list]/7)
@@ -811,9 +819,14 @@
    [:template #"^codegen: partial specialization of '.*' after instantiation of" "partial specialization after instantiation"]
    ;; (cpp-sema-inst: a lambda-expression as a template argument before C++20, arbace.cpp.template's decl-arg)
    [:template #"^codegen: lambda-expression in template-argument only available from C\+\+20" "lambda-expression in template-argument"]
-   ;; (cpp-sema-inst: [temp.expl.spec]/7, arbace.cpp.sema's declare-fn!)
+   ;; (cpp-sema-inst: [temp.expl.spec]/7, arbace.cpp.sema's declare-fn!; cpp-read-tail4 wrote the same rule: a member template of a
+   ;; specialization explicitly specialized after a use instantiated it, arbace.cpp.template's declare-template; kept once, cpp-int3)
    [:template #"^codegen: specialization of '.*' after instantiation$" "specialization after instantiation"]
    [:undecl #"^codegen: use of undeclared identifier" "use of undeclared identifier"]
+   ;; (cpp-sema-inst (4): an unqualified conversion-function-id no conversion function of the class declares, name-expr)
+   [:undecl #"^codegen: 'operator .*' not defined" "not defined"]
+   ;; (cpp-sema-inst (4): GNU's restrict on a class or arithmetic type, sema's restrict form)
+   [:type #"^codegen: '__restrict__' qualifiers cannot be applied to" "restrict qualifiers cannot be applied"]
    ;; (queue 487: [basic.lookup.general]/1 and /4 through using-directives, [namespace.udir]/2, [namespace.qual]/2)
    [:ambiguous #"^codegen: reference to '.*' is ambiguous" "reference to X is ambiguous"]
    [:name #"^codegen: '.*' is not a member of '" "no member named in the namespace"]
@@ -890,6 +903,12 @@
    ;; (queue 484: a value trait's precondition, [meta.unary.prop], [meta.rel])
    [:incomplete #"^codegen: incomplete type '.*' in the type trait" "incomplete type used in type trait expression"]
    [:depth #"^codegen: recursive template instantiation exceeded maximum depth" "template instantiation depth exceeds maximum"]
+   ;; (cpp-sema-inst: a variable written with template arguments, arbace.cpp.sema's name analysis)
+   [:not-template #"^codegen: '.*' is not a template$" "is not a template"]
+   ;; (cpp-sema-inst: an alias template's specialization formed from itself, arbace.cpp.template's template-id)
+   [:alias-self #"^codegen: the alias template specialization '.*' makes use of itself" "invalid use of an alias template specialization in its own type"]
+   ;; (cpp-sema-inst: a dependent qualified name in an expression whose instantiation names a type, arbace.cpp.sema's name analysis)
+   [:dependent-name #"^codegen: dependent-name '.*' is parsed as a non-type, but instantiation yields a type" "dependent-name is parsed as a non-type, but instantiation yields a type"]
    [:nomatch #"^codegen: no match for 'operator" "invalid operands: no viable overloaded operator"]
    ;; (cpp-read-tail3: [over.match.oper]/9, a rewritten operator== selected whose return type is not cv bool, sema's cx-not-bool-rewritten!)
    [:nomatch #"^codegen: return type of '.*' is not 'bool'" "return type of rewritten operator== is not bool"]
@@ -997,6 +1016,7 @@
   "The code generator's Sema's errors over the unit `u` (parsed with the headers in full) of the text `src`."
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)
+        trig (atom nil)
         _ (load-sema!)
         sema (resolve 'arbace.cpp.sema/analyze-program)
         at-var (resolve 'arbace.cpp.sema/*at*)
@@ -1149,7 +1169,8 @@
                       ;; (cpp-sema-const: -Wno-pedantic, which turns the pedantic errors off)
                       wnp (boolean (some #{"-Wno-pedantic"} (concat (:args u) *driver-args*)))
                       ;; (queue 518: GCC's -fnew-ttp-matching and -fno-new-ttp-matching, the last given)
-                      ntm (last (keep {"-fnew-ttp-matching" true "-fno-new-ttp-matching" false} (:args u)))}
+                      ntm (last (keep {"-fnew-ttp-matching" true "-fno-new-ttp-matching" false} (:args u)))
+                      (resolve 'arbace.cpp.sema/*cx-depth-trigger*) trig}
         (sema (:nodes u) (:root u) src))
       (catch arbace.lang.ExceptionInfo e
         (timed-out!)
@@ -1163,6 +1184,10 @@
         (when (System/getenv "CX12_TRACE") (.printStackTrace e))
         (throw (ex-info (str "Sema crashed: " e) {:cpp/crash true}))))
     (timed-out!)
+    ;; (cpp-sema-inst (4): the main-file node whose use began an instantiation that ended in the depth error, a marker diagnose
+    ;; reads and removes: GCC's fatal error there, no later syntax error, arbace.cpp.sema/*cx-depth-trigger*)
+    (when-let [o (some-> trig deref (get-in [:range :begin]) (#(when (= main (:file %)) (:offset %))))]
+      (let [[l c] (line-col starts (long o))] (.add out {:line l :col c :kind :marker :rule :depth-trigger :msg ""})))
     (vec out)))
 
 ;; GNU's attributes clang does not know (CP294 (a)): the native parser keeps them as data on the declaration they appertain
@@ -5707,6 +5732,72 @@
 
 (swap! checks conj block-redeclarations)
 
+;; cpp-sema-inst (4): [basic.def.odr]/1, no translation unit holds two definitions of a template, a class template's partial
+;; specialization among them ([temp.spec.partial.general]/1): two definitions in one namespace of one class template's partial
+;; specialization, the same template-head (its parameters' kinds and names) and the same arguments as written, no constraints
+;; -- GCC's "redefinition of 'struct X<T::template B>'", at the second's name (template/qualttp15.C).
+(defn partial-spec-redefinitions
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        seen (java.util.HashMap.)
+        walk (fn walk [nodes path]
+               (doseq [n nodes :when (map? n)]
+                 (case (:kind n)
+                   "NamespaceDecl" (walk (:inner n) (conj path (or (:name n) "")))
+                   "ClassTemplatePartialSpecializationDecl"
+                   (when (and (:completeDefinition n) (= main (get-in n [:loc :file])) (get-in n [:loc :offset]) (:_targtext n)
+                              (not (:requiresClause n)) (not (some #(= "ConceptSpecializationExpr" (:kind %)) (mapcat :inner (:inner n)))))
+                     (let [ps (mapv (juxt :kind :name :isParameterPack) (filter #(str/ends-with? (str (:kind %)) "ParmDecl") (:inner n)))
+                           k [path (:name n) (str/replace (str (:_targtext n)) #"\s+" "") ps]]
+                       (if (.containsKey seen k)
+                         (let [[l c] (line-col starts (long (get-in n [:loc :offset])))]
+                           (.add out {:line l :col c :kind :error :rule :redefinition
+                                      :msg (str "redefinition of '" (:tagUsed n) " " (:name n) (str/replace (str (:_targtext n)) #"\s+" "") "'")}))
+                         (.put seen k n))))
+                   nil)))]
+    (walk (:nodes u) [])
+    (vec out)))
+
+(swap! checks conj partial-spec-redefinitions)
+
+;; cpp-sema-inst (4): [dcl.meaning.general]/1 with [temp.names]/? : a declarator-id qualified by a namespace and written as a
+;; template-id names a variable template's specialization of that namespace; one naming its class template (no variable template
+;; of the name) declares nothing it may, GCC's "invalid declarator", at the declaration (template/crash44.C's `struct B N::A<0> {};`).
+(defn qualified-class-template-declarators
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        ctmpls (java.util.HashMap.)
+        vtmpls (java.util.HashSet.)
+        collect (fn collect [nodes path]
+                  (doseq [n nodes :when (map? n)]
+                    (case (:kind n)
+                      "NamespaceDecl" (collect (:inner n) (conj path (or (:name n) "")))
+                      "ClassTemplateDecl" (when (string? (:name n)) (.put ctmpls (conj path (:name n)) true))
+                      "VarTemplateDecl" (when (string? (:name n)) (.add vtmpls (conj path (:name n))))
+                      nil)))
+        _ (collect (:nodes u) [])]
+    (letfn [(walk [nodes path]
+              (doseq [n nodes :when (map? n)]
+                (case (:kind n)
+                  "NamespaceDecl" (walk (:inner n) (conj path (or (:name n) "")))
+                  "VarDecl"
+                  (when-let [o (and (= main (get-in n [:loc :file])) (get-in n [:loc :offset]))]
+                    (let [o (long o) nm (:name n)]
+                      (when (and (string? nm) (< (+ o (count nm)) (.length src)))
+                        (let [rest-t (subs src (+ o (count nm)) (min (.length src) (+ o (count nm) 8)))]
+                          (when (re-find #"^\s*<" rest-t)
+                            (when-let [q (some-> (qualifier src o) str (str/split #"::") seq vec)]
+                              (let [k (into (vec path) (concat q [nm]))]
+                                (when (and (.containsKey ctmpls k) (not (.contains vtmpls k)))
+                                  (let [[l c] (line-col starts (long (or (get-in n [:range :begin :offset]) o)))]
+                                    (.add out {:line l :col c :kind :error :rule :declarator
+                                               :msg (str "invalid declarator: '" (str/join "::" (concat q [nm])) "' names a class template")}))))))))))
+                  nil)))]
+      (walk (:nodes u) []))
+    (vec out)))
+
+(swap! checks conj qualified-class-template-declarators)
+
 ;; [basic.def]/2 with [dcl.array]/5-ish ([basic.types.general]/5: an object's type is complete at its definition): a variable
 ;; defined (not extern, not a static data member's declaration in its class) with an array type of unknown bound and no
 ;; initializer to deduce the bound from: GCC's "storage size of 'a' isn't known", "array size missing in 'x'", at the name.
@@ -7175,11 +7266,15 @@
    [:ptr-cmp #"^codegen: comparison between distinct pointer types" "comparison between distinct pointer types lacks a cast"]
    [:nullptr-operands #"^codegen: invalid operands of types" "invalid operands to binary expression"]
    [:pseudo-dtor #"^codegen: the (object of a pseudo-destructor|type being destroyed|pseudo-destructor's qualifier)" "invalid pseudo-destructor name"]
+   ;; (cpp-sema-inst (4): a member function's name the object of a member access, [expr.prim.id.general]/4)
+   [:pseudo-dtor #"^codegen: invalid use of member function '" "invalid use of member function"]
    [:default-arg #"^codegen: invalid use of non-static data member in a default argument" "invalid use of non-static data member"]
    [:enum #"^codegen: invalid conversion to incomplete type '.*' in the initializer of its enumerator" "invalid conversion to incomplete type"]
    [:var-fn-type #"^codegen: variable '.*' has function type" "variable has function type"]
    [:call-object #"^codegen: no match for call to an object of class" "no matching function for call to object"]
    [:overload-addr #"^codegen: statement cannot resolve address of overloaded function" "reference to overloaded function could not be resolved"]
+   ;; (cpp-sema-inst (4): an operator template's specialization without a class or enumeration parameter, [over.oper.general]/7)
+   [:overload-addr #"^codegen: '.*' must have an argument of class or enumerated type" "must have an argument of class or enumerated type"]
    ;; (cpp-sema-misc: [temp.variadic]/7, sema's resolve-type)
    [:empty-pack #"^codegen: '.*' was declared by a using-declaration whose pack expansion is an empty pack" "declared by a using-declaration of an empty pack"]
    ;; (cpp-sema-misc: [dcl.type.auto.deduct]/2.2, sema's decl-init)
@@ -7205,6 +7300,8 @@
    [:redecl #"^codegen: redefinition of default argument for '" "redefinition of default argument"]
    ;; (cpp-sema-body: a pointer variable's value as a pointer parameter's argument, arbace.cpp.template's decl-arg)
    [:template #"^codegen: '.*' is not a valid template argument of the pointer parameter" "is not a valid template argument"]
+   ;; (cpp-sema-inst: a reference variable or a temporary for a reference parameter, decl-arg)
+   [:template #"^codegen: '.*' is not a valid template argument of the reference parameter" "is not a valid template argument for the reference parameter"]
    [:ptr-int-cmp #"^codegen: ISO C\+\+ forbids comparison between pointer and integer" "comparison between pointer and integer"]
    [:mptr-base #"^codegen: (pointer to member conversion via virtual base|'.*' is an (ambiguous|inaccessible) base of)" "invalid pointer to member conversion"]
    [:init #"^codegen: a reference from arguments" "invalid value-initialization of reference type"]])
@@ -9596,7 +9693,9 @@
           u (assoc (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
                              ;; (queue 577: the tokens' spellings, for atomic-builtin-args, in a file that calls an __atomic built-in)
                              native/*spellings* (str/includes? (latin1 path) "__atomic_")]
-                     (native/parse-file path main std args))
+                     (let [t0 (System/nanoTime) r (native/parse-file path main std args)]
+                       (when (System/getenv "CPP_DIAG_PROF") (binding [*out* *err*] (println "DPROF parse" (quot (- (System/nanoTime) t0) 1000000))))
+                       r))
                    :dir (.getParent (.getAbsoluteFile (java.io.File. path))) :std std :args (vec args))
           _ (reset! *walk-cache* {:root (:nodes u)})
           src (latin1 path)
@@ -9626,13 +9725,25 @@
                             z (if (< l (.size starts)) (long (.get starts l)) (.length src))]
                       :when (re-find #"^[ \t]*#[ \t]*[0-9]" (subs src a z))]
                   {:line l :col 1 :kind :error :rule :pp :msg "style of line directive is a GCC extension"}))
-          sema (concat lms (mapcat (fn [f] (f u starts src main)) @checks)
+          sema (concat lms (mapcat (fn [f] (if (System/getenv "CPP_DIAG_PROF")
+                                             (let [t0 (System/nanoTime) r (vec (f u starts src main)) ms (quot (- (System/nanoTime) t0) 1000000)]
+                                               (when (> ms 200) (binding [*out* *err*] (println "DPROF check" ms f))) r)
+                                             (f u starts src main))) @checks)
                        ;; (cpp-def2: a unit the parser declined a construct of is analyzed too, as GCC goes on past a syntax error
                        ;; (the GCC manual's error recovery: the rest of the file checked, a declaration that failed to parse left
                        ;; out), the declined declarations' names dropped from the start, sema-errors' *cx-dropped-seed*; before,
                        ;; not analyzed: REPR_CPP_SEMA_DECLINED=0)
                        (when (and sema? (or (zero? (long (:declines u 0))) (not= "0" (System/getenv "REPR_CPP_SEMA_DECLINED"))))
-                         (sema-errors u starts src main)))
+                         (if (System/getenv "CPP_DIAG_PROF")
+                           (let [t0 (System/nanoTime) r (vec (sema-errors u starts src main))]
+                             (binding [*out* *err*] (println "DPROF sema" (quot (- (System/nanoTime) t0) 1000000))) r)
+                           (sema-errors u starts src main))))
+          ;; (cpp-sema-inst (4): sema-errors' :depth-trigger marker, the syntax errors after its line dropped, GCC's fatal error
+          ;; stopping it there ([temp.inst]/17: the result of an infinite recursion in instantiation is undefined))
+          dtl (some #(when (= :depth-trigger (:rule %)) (:line %)) sema)
+          sema (remove #(= :depth-trigger (:rule %)) sema)
+          syn (if dtl (remove #(> (long (:line %)) (long dtl)) syn) syn)
+          pps (if dtl (remove #(> (long (:line %)) (long dtl)) pps) pps)
           ds (->> (concat pps syn sema) (sort-by (juxt :line :col)) vec)
           ;; cpp-rind (2026-11-24): "used but never defined" is the symbol table's, built only from a unit without errors (an erroneous
           ;; call refers to nothing): :odr-internal dropped when the unit has another error (addr_builtin-1.C's func_arg)
@@ -10614,7 +10725,12 @@
                                  ;; (a variable template's explicit specialization with an initializer: its definition, cpp1y/var-templ13.C)
                                  (and (:init n) (not= "extern" (:storageClass n)))
                                  (or (:explicitlyDeleted n) (:explicitlyDefaulted n) (some #(= "CompoundStmt" (:kind %)) (:inner n)))))
-                      (let [k [path (:name n) (str (get-in n [:type :qualType])) (mapv targ-text targs)]]
+                      ;; (cpp-sema-inst: the declarator's qualifier in the key too, its text before the name: `int Y<float>::x<int>`
+                      ;; and `int Z<float>::ZZ<int>::x<int>` are two members' specializations, cpp1y/var-templ11.C)
+                      (let [b (get-in n [:range :begin :offset]) e (mine-at n main)
+                            qual (when (and (integer? b) (integer? e) (<= 0 (long b) (long e) (count src)))
+                                   (str/replace (subs src b e) #"\s+" ""))
+                            k [path (:name n) (str (get-in n [:type :qualType])) (mapv targ-text targs) qual]]
                         (if (.contains seen k)
                           (let [[l c] (line-col starts (long (mine-at n main)))]
                             (.add out {:line l :col c :kind :error :rule :redefinition :msg (str "redefinition of the explicit specialization '" (:name n) "'")}))

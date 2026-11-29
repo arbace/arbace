@@ -5492,3 +5492,92 @@ worktree untouched; train 9's two holds (typing-labels/mixin2, opam/fmt/test_fmt
   by-design rows pass and the two datagram rows are n/a; OCaml's completeness 0.9893 -> 0.9938 (the 15 deferred left: `:light-speed`'s
   ten (nine and one) and `:c-api`'s two of "As built: oc-light", `:gc-and-memory`'s two and `:unix-unported`'s one). `bin/oi pins`: the attested rows of the AOT run
   come from an older key (the caps file is in aot_key), a note, not a failure; the digests still match.
+
+## As built: oc-tail-1129 (2026-11-29, branch `oc-tail-1129`, from mac/next `be568fea1`): the AOT cell's 15 deferred rows
+
+The light level's deferred rows after oc-design (OCaml AOT 593 / 0 / 15): `:light-speed`'s nine and the suite's test_uutf, `:c-api`'s
+two (lib-unix/common/cloexec by its header, unboxed-primitive-args/test), `:gc-and-memory`'s two (statmemprof/intern,
+weak-ephe-final/weaklifetime) and `:unix-unported`'s one (lib-unix/common/test_unix_cmdline). On stage 0 (no gate executable, no
+bin/gate); the compiled level, its records and the oc-compiled worktree untouched; o2j's code generation unchanged: every change is the
+light runtime's (jdk/ocaml), the light runner's host (test/ocaml/o2j/host.ae) or the C API server's (go/arbace/oicapi).
+
+- **Unix.execv at the light level** (test_unix_cmdline). OC208 (b) had left exec to the compiled level, whose main serves ExtProc/exec's
+  request on the path execPath. Since oc-design the light runner gives the runtime a host of its own; its `Exec` is now the compiled
+  main's execFile Close as goi's Go forms (parseRequest, redirect, lookPath, syscall.Exec), the request passed as a string of one
+  character a byte (HostSys/lightExec), and the runner's process becomes the program, as ocamlopt's does. ExtProc/exec flushes the
+  standard channels first, as before; an exec that fails returns its errno (Unix_error), the working directory and the standard
+  descriptors restored. The row passes (its helper cmdline_prog.exe a light-level program, OC206 (a)) under OI_TIMEOUT: no cap row.
+- **Weak.check without the key** (weaklifetime). caml_weak_check got the key (WeakReference.get), and a get while Go's collector marks
+  makes the referent strong for that cycle (the canary's reason, ExtGc/gcCycles): the program's checks of slots whose blocks it had
+  dropped kept some alive through the collections it counted, a weak pointer still full two major cycles after the erasure. A weak key's
+  reference is now on a queue (ExtGc/weakQ: jrt's cleanup enqueues it once the referent is collected, in the order the referents were
+  found collected, so before a canary that dies in a later collection), and Weak.check and Ephemeron.check_key ask whether it was
+  enqueued (ExtGc/ephLive), which touches no referent; gcCycles drains the queue; Weak.get still gets (a referent found collected but
+  not yet enqueued reads as empty).
+- **Marshal's objects sampled by Gc.Memprof and counted** (intern). The light level's intern drew no sample, so check_distrib's count of
+  Marshal samples was zero. Marshal/fromBytes notes each object it makes while a profile may sample (`sampled`), and ExtGc/memprofIntern
+  samples them as intern.c's intern_alloc_obj does (caml_memprof_sample_block, source Marshal): a value of whsize-1 at most
+  Max_young_wosize one bulk minor allocation, not sampled itself (the simulated minor heap collected first when it does not fit), each
+  block then a minor sample; a larger one each block a major one; the callbacks once the value is read; none in a callback. The value's
+  words are counted as intern.c allocates them (ExtGc/internWords, Gc.counters' and Gc.minor_words'): without it the regression check
+  found statmemprof/alloc_counts' "marshalling" row at 60 words counted against 120 sampled.
+- **Bigarrays the C retains** (unboxed-primitive-args/test). test_set_buffers keeps Caml_ba_data_val's pointers in the stubs' globals and
+  later stubs read and write through them in calls the bigarrays do not cross; the light level's server copied a bigarray only into the
+  boundary's memory of the call it crossed in (582,777 bytes of mismatches in the record). At an outermost call's end the server
+  (oicapi's capi `retain`, on the AOT wire only: oi's own level unchanged) scans the C's static data for words into the call's bigarray
+  copies, moves each such copy into static memory of its own (the words into it moved by the same offset) and retains it for the run; the
+  runtime learns it from the call's reply (the node's id and a handle) and sends the retained bigarrays' elements with each outermost
+  call's message, reading the C's back from its reply (CApi/retainedPut, retainedGet; wire.go's getRetained, putRetained). One neither
+  side changed since the last synchronization is sent as unchanged (the runtime's snapshot compared by java.util.Arrays, the server's
+  bytes by bytes.Equal); a byte or 16-bit one is sent as java.util.Arrays/toString's text (one compiled call, not an interpreted turn an
+  element) and read back as the elements the C changed, index and value. The test runs its 1,109 externals 1,000 times each (2.2 million
+  C calls, the buffers cleared, copied and compared around each): alone it ends with no mismatch printed, status 0, in 6,115.6 s of CPU
+  (the server's included); a second, --record, run passed 7,600 s and was stopped: a cap of hours, which the coordinator declined
+  (2026-11-29). The row stays deferred, in aot-slow.edn (`:light-speed`), its aot-known.edn entry gone: a follow-up on the light
+  level's call path (each C call a round trip to the server, the OCaml around it interpreted), not o2j's code generation.
+- **Bigarrays of bytes and 16-bit integers cross as bytes** ('z' in place of 'B', CApi/rawBA and wire.go's rawBA; their updates too):
+  their elements (Longs) one interpreted turn each instead of a value's wire form. lib-bigarray/subarraystub (41,001 calls, each 131,008
+  int16 elements in and 90,068 out) still did not finish in 7,200 s of wall (about 7,000 s of CPU) alone.
+- **Caps** (test/ocaml/aot-cpu-caps.tsv, the user's 1.5x rule; each row alone as o2j_alone runs it: stage 0, GOMAXPROCS=1, 2500MiB, GOGC
+  off; the main host at load 5 to 10): lazy/lazy7 872.6 s of CPU, parallel/churn 1,168.6, parallel/fib_threads 5,178.9,
+  statmemprof/arrays_in_minor 1,026.6, lists_in_minor 675.2 and minor_heap_edge 4,273.4 by bin/oi check --aot --only-list under a
+  temporary 9,000 s limit; weaklifetime 115.1, intern 1,223.1 and gc-roots/globroots_sequential 2,822.5 (its 20,000 turns of 1,024 C
+  calls, the server's CPU in the figure) by the same command line without a limit; each cap 1.5 times the larger of that figure and the
+  --record run's (lazy7 923.3: 1,390; churn 1,319.1: 1,980; fib_threads 5,288.5: 7,940;
+  arrays_in_minor 1,093.4: 1,650; lists_in_minor 689.8: 1,040; minor_heap_edge 4,313.8: 6,480; intern 1,349.7: 2,030; globroots
+  3,646.4: 5,470; weaklifetime 180); lib-marshal/intext_par, a passing row the regression check found past the level's 140 on this host (an
+  A/B: 227.3 s with this runtime, 217.5 s with mac/next's, its record's pass the VM's, queue 527), 350. The large ones are the light
+  level's speed at the programs' scale: fib_threads' 3.5 billion calls, minor_heap_edge's 2,800 simulated minor collections each a
+  System/gc over stage 0's heap (its callbacks' 5 million allocations fill a 2,000-word minor heap).
+- **Left** (deferred, 5): ast-invariants/test (a timeout at 9,000 s of CPU, no output to measure progress by); the suite's
+  opam/uutf/test_uutf (33 of its 36 codec passes in 9,037 s, a timeout); lib-bigarray/subarraystub and unboxed-primitive-args/test
+  (above); lib-unix/common/cloexec (below).
+- **n/a candidate** (the user's decision): lib-unix/common/cloexec execs a helper of OCaml and C (fdstatus_aux.c) that fstat()s the
+  descriptor numbers the test passes, and needs each of Unix.openfile's, dup's, pipe's, socket's and socketpair's descriptors to be the
+  OS's own, open across exec unless made close-on-exec. The light runtime's descriptors are Java's (a RandomAccessFile, the runtime's own
+  Pipe, Java sockets) in Fd's table, numbers of its own with no descriptor of the OS behind them, every file Go opens close-on-exec; Java's
+  API has neither descriptor numbers nor close-on-exec (as OT23's datagrams). The compiled level classes it too (its helper programs'
+  class); oi passes it (Go's syscalls). A fix would move the light level's Unix descriptors onto the runner's host, a port.
+- **The regression check**: the passing rows the changed runtime and server can reach, each record's: the main corpus's 112 (weak-ephe-final,
+  statmemprof, lib-marshal, callback, c-api, lib-unix, lib-threads, lib-systhreads, lib-bigarray, gc-roots, the programs using Weak,
+  Ephemeron, Gc.Memprof, Marshal or C stubs, and asmcomp/compare and evaluation_order for the negative control), bin/oi check --aot
+  --only-list: 110 pass, intext_par a timeout (its cap above) and alloc_counts a difference (the words above); after both fixes the
+  Marshal rows again (alloc_counts, lib-marshal's five, intern, arrays_in_major, custom, effects/marshal): all pass; the suite's 23, suite
+  check --aot --only-list: all pass. The negative controls compare-vs-evaluation-order, capi-test1-vs-test2,
+  cthread-parallel-vs-systhreads, re-test-vs-caml, main-vs-usemultdef and chorus-vs-astring-test differ, as they must.
+- **Records**: one `bin/oi check --aot --record --only-list` run (O2J_JOBS 4, under the heavy lock) of the ten rows and
+  unboxed-primitive-args (a timeout at the level's 140 there, `slow`) with asmcomp/compare and evaluation_order: test_unix_cmdline,
+  weaklifetime, intern, lists_in_minor, lazy7, arrays_in_minor, churn, minor_heap_edge, fib_threads and globroots_sequential pass; their
+  aot-known.edn entries and aot-slow.edn lines gone, the classes' notes appended (`:unix-unported` and `:gc-and-memory` hold no program
+  of the run corpus now, kept as the earlier rounds kept `:light-unfinished`). bin/reap --record: OCaml AOT 593 / 0 / 15 -> 603 / 0 / 5
+  (68 n/a); bin/crops-score --record: OCaml's completeness 0.9938 -> 0.9979 (--judge --strict: 0 problems); records-check 0 problems,
+  markers ok. `bin/oi pins` notes the attested rows' older keys (the caps file is in aot_key), as after oc-design.
+
+## As built: oc-speed-1129 (2026-11-29, branch `oc-speed-1129`, from mac/next `bad7a1a33`): the user's decisions, the slow rows
+
+- **The user's decisions of 2026-11-29.** lib-unix/common/cloexec is n/a: `:na-unix-descriptors` in test/ocaml/divergences-aot.edn
+  (the OS's descriptor numbers and close-on-exec across exec; the light level's descriptors are Java objects, as OT23's datagrams,
+  `:na-unix-datagram`). parallel/fib_threads (cap 7,940 s) and statmemprof/minor_heap_edge (cap 6,480 s) are accepted and rotated weekly:
+  test/gate/plan.ae's rotation-lists reads :rotate's `:weekly-key`, the corpus map's ids in neither the nightly subset nor a slice;
+  oi-aot's `:weekly-key :weekly-aot` names test/ocaml/subsets.edn's two programs, which only the weekly tier's whole part runs (oi-check,
+  rotating the same map without the key, keeps them nightly). OCaml AOT 603 / 0 / 5 -> 603 / 0 / 4, completeness 0.9979 -> 0.9984.
