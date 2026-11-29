@@ -11277,3 +11277,38 @@
 ;; cpp-read-tail: P2308R1's braced template argument for a placeholder parameter (arbace.cpp.template's resolve-arg)
 (alter-var-root #'sema-rules conj
   [:template #"^codegen: unable to deduce 'auto' from '\{.*\}' \(a braced template argument\)" "unable to deduce 'auto' from a braced template argument"])
+
+;; cpp-int4 (2026-11-29): the Itanium C++ ABI's thread-local wrapper and initialization functions, the symbols `_ZTW` and `_ZTH`
+;; followed by a namespace-scope thread_local variable's <name> (its encoding without `_Z`: `5mytls`, `N1n5mytlsE`), are names
+;; the implementation defines for the variable (Arbace's own target follows that ABI, c/target/abi.edn); a function the unit
+;; declares with one of those names -- an identifier reserved to the implementation, [lex.name]/3 -- has the variable's
+;; wrapper's symbol: GCC's error at the variable (PR c++/67533, tls/thread_local-ice5.C's `void _ZTW5mytls();` beside
+;; `thread_local Tls mytls = mytls;`, which the point of declaration before the initializer, cpp-sema-rest4, no longer rejects).
+(defn tls-wrapper-symbols
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        fns (java.util.HashSet.)
+        vars (java.util.ArrayList.)
+        src-name (fn [^String s] (str (count s) s))]
+    (letfn [(scope [nodes path]
+              (doseq [n nodes :when (map? n)]
+                (case (:kind n)
+                  "FunctionDecl" (when (string? (:name n)) (.add fns (:name n)))
+                  "VarDecl" (when (and (= "dynamic" (:tls n)) (string? (:name n)) (seq (:name n)))
+                              (.add vars [n (if (seq path)
+                                              (str "N" (apply str (map src-name path)) (src-name (:name n)) "E")
+                                              (src-name (:name n)))]))
+                  "NamespaceDecl" (when (seq (:name n)) (scope (:inner n) (conj path (:name n))))
+                  "LinkageSpecDecl" (scope (:inner n) path)
+                  nil)))]
+      (scope (:nodes u) []))
+    (doseq [[v enc] vars
+            :let [hit (some #(when (.contains fns (str % enc)) (str % enc)) ["_ZTW" "_ZTH"])
+                  o (mine-at v main)]
+            :when (and hit o)]
+      (let [[l c] (line-col starts o)]
+        (.add out {:line l :col c :kind :error :rule :abi-mangling
+                   :msg (str "'" (:name v) "': its thread-local " (if (str/starts-with? hit "_ZTW") "wrapper" "initialization") " function's symbol '" hit "' conflicts with a previous declaration")})))
+    (vec out)))
+
+(swap! checks conj tls-wrapper-symbols)

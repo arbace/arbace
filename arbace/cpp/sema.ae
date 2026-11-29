@@ -2801,7 +2801,7 @@
                 (or (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"unavailable" "__unavailable__"} (:_gnu %))) (:inner n))
                     (some #(#{"unavailable" "__unavailable__"} (:name %)) (:_gattrs n))))))
 
-(declare explicit-spec* to-bool)
+(declare explicit-spec* to-bool sassert-unsure-node?)
 
 (defn- explicit-spec
   "A function declaration's explicit-specifier ([dcl.fct.spec]/3): `explicit`, or `explicit(constant-expression)` true
@@ -2854,6 +2854,35 @@
           (if (number? v) [(not (zero? (double v))) true] [true false]))
         [true true])
       [false true])))
+
+(defn- cx-explicit-spec-check!
+  "cpp-int4 (the checker): an explicit-specifier's constant-expression is a contextually converted constant expression of
+  type bool ([dcl.fct.spec]/4, C++20): one the evaluation surely finds no core constant expression ([expr.const]/5: a call
+  of a function not constexpr, /5.2; a throw-expression, /5.24) is reported at the declaration, GCC's \"call to
+  non-'constexpr' function\" and \"... is not a constant expression\"; the declaration kept, explicit as explicit-spec counts
+  it (cpp2a/explicit2.C lines 10 and 12)."
+  [scope n]
+  (when-let [[_ rest] (and (checking?) *on-refusal* (>= (long *cxx-year*) 20) (not (header-node? n))
+                           (re-find #"(?s)^\s*(?:inline\s+|constexpr\s+)*explicit\s*(\(.*)" (or (node-text n) "")))]
+    (let [end (loop [i 0 d 0] (when (< i (count rest))
+                                (let [c (.charAt ^String rest i)]
+                                  (cond (= c \() (recur (inc i) (inc d))
+                                        (= c \)) (if (= 1 d) i (recur (inc i) (dec d)))
+                                        :else (recur (inc i) d)))))
+          x (when end (subs rest 1 end))]
+      (when-let [xn (and x (get *decltypes* (str "explicit:" (str/replace x #"\s+" ""))))]
+        (let [d (atom false)
+              e (try (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d] (rv (analyze {:scope scope :statics (atom [])} xn)))
+                     (catch Exception _ nil))
+              m (when (and e (not (sassert-unsure-node? xn)))
+                  (try (binding [*constraint-doubt* d *ce-manifest* true]
+                         (ce-eval (if (abi/class? (abi/unq (:ty e))) (to-bool e) (convert-scalar e abi/bool* false)))
+                         nil)
+                       (catch arbace.lang.ExceptionInfo x
+                         (when (:cx/sure (ex-data x)) (subs (str (.getMessage ^Throwable x)) (count "not a constant: "))))
+                       (catch RuntimeException _ nil)))]
+          (when (and m (not @d))
+            (*on-refusal* (ex-info (str "codegen: expression is not a constant expression (" m ")") {:codegen/refused :constexpr :cx/node n}) n)))))))
 
 (defn- unfinished-targs?
   "cpp-s11: whether `scope` is a class template specialization's (or within one) whose template arguments name a class
@@ -3270,6 +3299,8 @@
            :explicit (explicit-spec scope (node-text n))
            ;; (queue 497, the checker: whether that is the program's value, not the slice's default)
            :explicit-sure (or (not (checking?)) (second (explicit-spec* scope (node-text n))))
+           ;; (cpp-int4: the explicit-specifier's constant expression judged once, at the declaration, reported and kept)
+           :cx-explicit-checked (when (checking?) (cx-explicit-spec-check! scope n) nil)
            :defaulted (when (:explicitlyDefaulted n) true) :deleted (boolean (:explicitlyDeleted n))
            :pos (long (or (:_b n) 0))
            :src *src*}
@@ -8941,6 +8972,15 @@
   (when (and (checking?) (= "CXXConstCastExpr" kind) (abi/ref? t) (map? (:ty e)) (not (= :fnset (:op e))))
     (when (if (= :rref (:k t)) (and (= :pr (:cat e)) (not (abi/class? (abi/unq (:ty e))))) (#{:pr :xv} (:cat e)))
       (fail :named-cast "invalid 'const_cast' from type " (cx-tyname (abi/unq (:ty e))) " to type " (cx-tyname t) ": of an rvalue")))
+  ;; (cpp-int4, the checker: [expr.const.cast]/4 with /3, a const_cast to a reference to T2 from an lvalue of T1 is the one a
+  ;; const_cast from a pointer to T1 to a pointer to T2 allows, and that one needs each Pi of the cv-decompositions the same
+  ;; ([conv.qual]/1's similarity allows an array of N against an array of unknown bound, /3 does not): an array of another or
+  ;; unknown bound of the same element type, GCC's "invalid 'const_cast' from type 'int*' to type 'int (&)[]'"; cpp2a/array-conv9.C
+  ;; line 11)
+  (when (and (checking?) (= "CXXConstCastExpr" kind) (abi/ref? t) (map? (:ty e)) (not (= :fnset (:op e))))
+    (let [to (abi/unq (:to t)) f (abi/unq (abi/non-ref (:ty e)))]
+      (when (and (abi/arr? to) (abi/arr? f) (not= (:n to) (:n f)) (= (abi/unq (:of to)) (abi/unq (:of f))))
+        (fail :named-cast "invalid 'const_cast' from type " (cx-tyname f) " to type " (cx-tyname t) ": an array of another bound"))))
   ;; (cpp-sema-rest, the checker: [expr.static.cast] between pointers to two classes neither derived from the other -- one
   ;; incomplete is neither -- makes no implicit conversion (/4, [conv.ptr]/3) nor a downcast (/11), and a reference likewise to
   ;; an lvalue of a class neither derived nor converting (/2, /4 with [dcl.init.ref]/5): GCC's "invalid 'static_cast' from type
@@ -10284,6 +10324,16 @@
           (if (:unavailable (fnd fid))
             (fail :unavailable "'" (:name (fnd fid)) "' is unavailable")
             (fail :overload "call to a deleted function " (:name (fnd fid)))))))
+    ;; (cpp-sema-inst (4), the checker: [class.access.general]/? with [over.match.conv], the conversion function chosen -- a
+    ;; private conversion function template's specialization an exact match beside a public non-template's promotion,
+    ;; template/conv12.C's `int ic2 = c2;` -- is accessible where the conversion is made, its rank better than every other
+    ;; candidate's)
+    (when-let [f (and (checking?) (fnd fid))]
+      (when (and (:cls f) (#{:private :protected} (:access f)) (not (abi/class? (abi/unq (abi/non-ref t)))) (not (header-node? at0)))
+        (let [cs (conv-cands cid t explicit? (:c (:ty e)))
+              r (some (fn [[r g]] (when (= g fid) r)) cs)]
+          (when (and r (every? (fn [[r2 g]] (or (= g fid) (< (long r) (long r2)))) cs))
+            (cx-access! ctx (:cls f) (:name f) (:access f) cid cid)))))
     (rv (method-call ctx fid obj [] true))))
 
 (defn ctor-candidates
@@ -18417,7 +18467,15 @@
                                              :else [(analyze ctx init)]) ctx :direct)
       (= "list" (:init n)) (init-for t (analyze ctx init) ctx :list)
       ;; (queue 492, the checker: `T t = {...};`, a copy-list-initialization, cx-explicit-list!)
-      :else (let [a (analyze ctx init)] (binding [*cx-copy-list* (and (checking?) (= :init-list (:op a)) (or (when (:range init) init) true))]
+      :else (let [a (analyze ctx init)
+                  ;; (cpp-int4, the checker: [dcl.init.general]/16.5, an array copy-initialized from an expression that is no
+                  ;; braced list nor string literal -- another array's lvalue, `class {...} b[2] = b;` now that b's point of
+                  ;; declaration is before its initializer ([basic.scope.pdecl]/1, cpp-sema-rest4) -- is ill-formed: GCC's
+                  ;; "array must be initialized with a brace-enclosed initializer"; init/array49.C)
+                  _ (when (and (checking?) (abi/arr? (abi/unq t)) (map? a) (not (#{:init-list :str :temp-obj} (:op a)))
+                               (map? (:ty a)) (abi/arr? (abi/unq (:ty a))) (not (header-node? n)))
+                      (fail :array-init "array must be initialized with a brace-enclosed initializer (from an array)"))]
+              (binding [*cx-copy-list* (and (checking?) (= :init-list (:op a)) (or (when (:range init) init) true))]
                                           (init-for t a ctx (if (= :init-list (:op a)) :list :copy)))))))
 
 

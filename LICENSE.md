@@ -1784,6 +1784,12 @@ covers what.
     each under its W3C notice as jdk26u's `src/java.xml/share/legal/` records it (`schema10part1.md`, `schema10part2.md`,
     `xhtml10.md`, `xhtml10schema.md`, `xhtml11.md`, `xhtml11schema.md`, `xmlspec.md`, `xmlxsd.md`; texts in "The JDK
     catalog's W3C files: the W3C notices" below);
+  - java.xml.crypto's resources (java-tail-1129; `bin/jrt-convert`'s `xml_clean`, as `make/modules/java.xml.crypto/Java.gmk`
+    puts them into the module, the `.properties` file cleaned by the same rule), from jdk26u's
+    `src/java.xml.crypto/share/classes`: `com/sun/org/apache/xml/internal/security/resource/xmlsecurity_en.properties`,
+    `config.dtd` and `config.xml`, Apache Santuario's (jdk26u's `src/java.xml.crypto/share/legal/santuario.md`; their notice
+    "Licensed to the Apache Software Foundation (ASF)"), under the Apache License 2.0 (text in "Murmur3 (Guava): Apache
+    License 2.0" below);
   - `conf/security/java.security` (doc/go/JRT-NOTES.md, "Security"), the security properties,
     generated as the JDK build generates them (`make/modules/java.base/Gendata.gmk`: jdk26u's
     build tool `make/jdk/src/classes/build/tools/makejavasecurity/MakeJavaSecurity.java` run on
