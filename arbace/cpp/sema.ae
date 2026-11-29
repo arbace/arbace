@@ -7208,9 +7208,17 @@
                   (when (and (checking?) (< (long *cxx-year*) 20) (not (:placement e)) (not (some-> (:alloc e) fnd :cls)))
                     (ub! e "call to non-'constexpr' function 'void* operator new(std::size_t)'"))
                   (not-constant "a new-expression")))
-       :delete (if (and (checking?) (>= (long *cxx-year*) 20) *ce-heap*)
-                 (ce-delete e env)
-                 (not-constant "a delete-expression"))
+       :delete (cond (and (checking?) (>= (long *cxx-year*) 20) *ce-heap*) (ce-delete e env)
+                     ;; (cpp-sema-rest4, the checker: before C++20 a delete-expression is no core constant expression, [expr.const]/2
+                     ;; of C++17 (P0784R7 allowed one in C++20): cpp0x/constexpr-delete2.C's `f((delete[] ap, 42))`)
+                     ;; (GCC's error at the constexpr variable too, :cx/pce, the operation's line its note)
+                     (and (checking?) (< (long *cxx-year*) 20))
+                     (throw (ex-info "not a constant: 'delete' is not a constant expression before C++20"
+                                     {:codegen/not-constant true :cx/sure true :cx/pce true :cx/at (or (:cx-at e) (some-> *ce-pos* deref))}))
+                     :else (not-constant "a delete-expression"))
+       ;; (cpp-sema-rest4, the checker: [expr.const]/5.27 (C++23), an await-expression is no core constant expression:
+       ;; coroutines/pr118903.C's `constexpr int x = co_await awaitable{};`)
+       :co-await (if (checking?) (ub! e "'co_await' is not a constant expression") (not-constant "an await-expression"))
        ;; (h-cpp-consteval, the checker: [expr.const]/5.24, a throw-expression)
        :throw (if (checking?) (ub! e "'<throw-expression>' is not a constant expression") (not-constant "a throw"))
        ;; (cpp-ce2, the checker: a pointer to data member, {::mdata [class path]}: the path from its class's object to the member,
@@ -19066,12 +19074,23 @@
         g (coro-promise-call c "get_return_object" [])
         rt (:ret (:ty f))
         gt (abi/unq (:ty g))
+        ;; (cpp-sema-rest4, the checker: the returned object's initialization from get_return_object()'s result, [dcl.fct.def.coroutine]/7,
+        ;; failing -- `Thing` to `int`, a void result to `int` -- is GCC's error at the coroutine's name: coro-bad-gro-00, -01)
+        at-name (fn [thunk] (if (and (checking?) (get-in (:node f) [:loc :offset]))
+                              (try (thunk)
+                                   (catch arbace.lang.ExceptionInfo x
+                                     (if (:codegen/refused (ex-data x))
+                                       (throw (ex-info (.getMessage x) (assoc (ex-data x) :cx/node {:range {:begin (get-in (:node f) [:loc]) :end (get-in (:node f) [:loc])}}) x))
+                                       (throw x))))
+                              (thunk)))
         gro (cond (abi/void? rt) {:k :void :e g}
-                  (if (class-id gt) (= (class-id gt) (class-id rt)) (= gt (abi/unq rt))) {:k :eager :init (init-for rt g c :copy)}
+                  (if (class-id gt) (= (class-id gt) (class-id rt)) (= gt (abi/unq rt))) {:k :eager :init (at-name #(init-for rt g c :copy))}
+                  (and (checking?) (abi/void? gt))
+                  (at-name #(fail :conversion "cannot convert 'void' to the return type implicitly (no viable conversion from 'void' provided by 'get_return_object')"))
                   :else (let [gid (next-id)]
                           (swap! *vars* assoc gid {:id gid :name "__coro_gro" :ty gt :storage :local :fn fid})
                           {:k :deferred :var gid :init (init-for gt g c :copy)
-                           :ret (init-for rt {:op :var :id gid :ty gt :cat :xv} c :copy)}))
+                           :ret (at-name #(init-for rt {:op :var :id gid :ty gt :cat :xv} c :copy))}))
         init-aw (coro-await c (coro-promise-call c "initial_suspend" []) :initial)
         body (stmt c body-n)
         fall (when (seq (class-lookup pc "return_void")) {:s :expr :e (coro-promise-call c "return_void" [])})
@@ -19105,6 +19124,18 @@
             (*on-refusal* (ex-info (str "codegen: 'final_suspend()' awaitable type '" nm "' is not a structure")
                                    {:codegen/refused :coroutine :cx/node {:range {:begin (get-in (:body f) [:range :end])}}})
                           {:range {:begin (get-in (:body f) [:range :end])}})))))))
+
+(defn- cx-coro-buildable?
+  "cpp-sema-rest4 (the checker): whether the coroutine `fid`'s body is built by coroutine-body for the check: a probe of the build
+  with the checker's reports held ends without a refusal of class :coroutine (a construct the build does not make, a std
+  template <coroutine> does not give); a refusal of another class, the program's own error, or none: true. The probe's marks on
+  the function undone."
+  [ctx fid pids f]
+  (when (and (checking?) *on-refusal* (coroutine-node? (:body f)) (not (header-node? (:node f))) (not= "0" (System/getenv "CPP_CORO_CHECK")))
+    (let [x (try (binding [*on-refusal* (fn [& _] nil)] (coroutine-body ctx fid pids (:body f)) nil)
+                 (catch arbace.lang.ExceptionInfo x x)
+                 (finally (upd-fn! fid dissoc :coro)))]
+      (not (and x (= :coroutine (:codegen/refused (ex-data x))))))))
 
 (declare analyze-fn!*)
 
@@ -19188,6 +19219,12 @@
                                        {:s :block :items []}
                                        ;; (queue 393, W4: a coroutine's body, by the code generator; the checker's analysis as before)
                                        (and (not (checking?)) (coroutine-node? (:body f))) (trace #(coroutine-body ctx fid pids (:body f)))
+                                       ;; (cpp-sema-rest4, the checker: a coroutine's body as the code generator builds it,
+                                       ;; [dcl.fct.def.coroutine]/5-13 with [expr.await] and [stmt.return.coroutine], when a probe of
+                                       ;; it with the reports held meets no construct the build does not make (a refusal of class
+                                       ;; :coroutine): its errors the program's -- the returned object's conversion, an awaiter of
+                                       ;; no class type, an await-expression in a constant expression; else the plain analysis)
+                                       (cx-coro-buildable? ctx fid pids f) (trace #(coroutine-body ctx fid pids (:body f)))
                                        :else (do (cx-coro-final-check! ctx fid pids f) (trace #(stmt ctx (:body f))))))
             ;; (queue 499: a user-provided destructor destroying a subobject whose destructor is deleted, cx-user-dtor-subs!)
             _ (when body (cx-user-dtor-subs! f cls))
