@@ -7688,6 +7688,20 @@
               _ (ool-head-check! t n)
               pnames (header-params text)
               o {:k (if (= "VarDecl" (:kind n)) :var :fn) :node n :pnames pnames :nested (nth (ool-qualifier n) 2 nil)}
+              ;; (cpp-sema-inst (5), the checker: [temp.pre]/2 with [dcl.meaning.general]/1, a template-head before a member named
+              ;; through the class template's member typedef of a type that depends on none of its parameters -- `double
+              ;; O<T>::Q::L::j` with `typedef K Q;` -- declares a member of a class that is no template's: GCC's "template definition
+              ;; of non-template", at the declaration, which then declares nothing; template/pr84789-2.C)
+              bad-nested (when (and (sema/checking?) sema/*on-refusal* (seq (:nested o)) (not (sema/header-node? n)) (map? (:pattern t)))
+                           (let [m (first (:nested o))
+                                 td (some #(when (and (#{"TypedefDecl" "TypeAliasDecl"} (:kind %)) (= m (:name %))) %) (kids (:pattern t)))
+                                 ty (when td (try (sema/resolve-type (sym-scope t) (str (get-in td [:type :qualType]))) (catch arbace.lang.ExceptionInfo _ nil)))]
+                             (when (and (map? ty) (abi/class? (abi/unq ty)) (not (dependent? ty))
+                                        (not (:tmpl (abi/cls (:id (abi/unq ty))))) (not (:targs (abi/cls (:id (abi/unq ty))))))
+                               (sema/*on-refusal* (ex-info (str "codegen: template definition of non-template '" (:name n) "' (a member named through a non-dependent typedef)")
+                                                           {:codegen/refused :template})
+                                                  (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
+                               true)))
               ;; a partial specialization's member: the qualifier's arguments, with the header's names standing for the
               ;; partial's parameters, are the partial's
               forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
@@ -7697,10 +7711,13 @@
                                     qa (try (resolve-args ss t forms true) (catch arbace.lang.ExceptionInfo _ nil))]
                               :when (and qa (= (canonical qa) (canonical (:args pt))))]
                           pt))]
-          (if pt
+          (cond
+            bad-nested nil
+            pt
             (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o) %) ps)))
                 (doseq [[_ cid] (:insts (tmpl tid))]
                   (when-let [pb (:from-partial (abi/cls cid))] (when (= (:id pt) (first pb)) (attach-one! tid cid o (rest pb))))))
+            :else
             (do (upd-tmpl! tid update :ool conj o)
                 (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o)))))
           :template)
