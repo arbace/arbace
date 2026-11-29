@@ -9625,6 +9625,50 @@
                                          (.get ^java.util.HashMap (:names s) nm))))))
                        ss))))))
 
+(defn- cx-friend-member-miss?
+  "cpp-read-tail2 (the checker): whether the member function `f` is surely not the member a template friend `e` ({:k :member :tid
+  :u :mtmpl :qt}, cx-friend-fn-ident!) befriends, [temp.friend]/5: f's class no specialization of the template :tid, or the friend
+  declaration with U deduced from f's class no valid redeclaration of f -- a member template for a non-template member or the
+  reverse, a member template's non-type parameter of another type, another function type (parameters or return type). Nil
+  where the substitution names U in the function type or the class has several arguments (not judged)."
+  [e f]
+  (let [c (some-> (:cls f) abi/cls)]
+    (cond
+      (nil? c) false
+      (not= (:tmpl c) (:tid e)) true
+      (not= 1 (count (:targs c))) false
+      :else
+      (let [a (first (:targs c))
+            ti (:tinst f)
+            uword (re-pattern (str "\\b" (java.util.regex.Pattern/quote (str (:u e))) "\\b"))]
+        (cond
+          (and (nil? (:mtmpl e)) ti) true
+          (and (:mtmpl e) (nil? ti)) true
+          (re-find uword (str (:qt e))) false
+          :else
+          (let [ft (try (abi/unq (resolve-type *root* (str (:qt e)))) (catch arbace.lang.ExceptionInfo _ nil))
+                same-ty? (and (map? ft) (abi/fn? ft) (map? (:ty f))
+                              (= (abi/unq (:ret ft)) (abi/unq (:ret (:ty f))))
+                              (= (mapv abi/unq (:ps ft)) (mapv abi/unq (:ps (:ty f))))
+                              (= (boolean (:va ft)) (boolean (:va (:ty f)))))]
+            (cond
+              (not (map? ft)) false
+              (not same-ty?) true
+              ;; (a member template: its template-head's kinds and, the friend's non-type parameters of type U substituted, their
+              ;; types)
+              (:mtmpl e)
+              (let [t (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'tmpl) (apply [(:tid ti)]))
+                    mps (:params t)]
+                (boolean
+                  (and (seq mps) (= (count mps) (count (:mtmpl e)))
+                       (some (fn [[[k pt] mp]]
+                               (or (not= k (:kind mp))
+                                   (and (= k :value) (string? (:qt mp)) (= pt (str (:u e))) (map? a)
+                                        (let [mt (try (resolve-type *root* (:qt mp)) (catch arbace.lang.ExceptionInfo _ nil))]
+                                          (and (map? mt) (not= (abi/unq a) (abi/unq mt)))))))
+                             (map vector (:mtmpl e) mps)))))
+              :else false)))))))
+
 (defn- cx-friend-fn-miss?
   "Queue 505 (the checker; 502-1 (a)): whether the function `f`, of the name of a friend function of the class `cl`, is
   surely none of the functions its friend declarations name, by the identities cx-friend-fn-ident! recorded under that
@@ -9642,6 +9686,7 @@
                          (case (:k e)
                            :plain (and (nil? (:cls f)) (nil? ti) (= (:ns e) p) (= (:ps e) ps))
                            :tmpl (and (nil? (:cls f)) (some? ti) (= (:ns e) p))
+                           :member (not (cx-friend-member-miss? e f))
                            :spec (and (some? ti) (contains? (:tids e) (:tid ti)) (= (:ps e) ps)
                                       (or (nil? (:targs e)) (not (vector? (:args ti)))
                                           (not= (count (:targs e)) (count (:args ti)))
@@ -9762,7 +9807,25 @@
                          (catch arbace.lang.ExceptionInfo _ nil)))
           qual? (or (and (string? (:_qual fd)) (seq (str/trim (:_qual fd))))
                     (some #(and (string? (:_qual %)) (seq (str/trim (:_qual %)))) (:inner fd)))
+          ;; (cpp-read-tail2: a template friend naming a member of a class template's specialization of its own parameter,
+          ;; `template <class U> friend void A<U>::h();` or, a member template, `template <class U> template <class V> friend
+          ;; void A<U>::f(V);`: [temp.friend]/5, a member of a specialization S of A is a friend when deducing U from S succeeds
+          ;; and the friend declaration substituted is a valid redeclaration of that member -- its template-head and its
+          ;; function type the same, [basic.link]/? with [temp.over.link]: {:k :member :tid :u :mtmpl :qt}, judged by
+          ;; cx-friend-fn-miss?; template/memfriend7.C's members of A<T*> and of A<char> none of C's friends)
+          mem (when (and (= "FunctionTemplateDecl" (:kind fd)) (not (header-node? k)) ns)
+                (let [ff (first (filter #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner fd)))
+                      [_ tn u] (when (string? (:_qual ff)) (re-matches #"\s*([A-Za-z_]\w*)\s*<\s*([A-Za-z_]\w*)\s*>\s*::\s*" (:_qual ff)))
+                      tps (filter #(#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) (:inner fd))
+                      te (when tn (first (filter #(and (= :tmpl (:e %)) (= :class (:tk %)))
+                                                 (try (lookup cs tn) (catch arbace.lang.ExceptionInfo _ nil)))))]
+                  (when (and te u (string? (get-in ff [:type :qualType])) (not-any? :isParameterPack tps))
+                    {:k :member :tid (:id te) :u u
+                     :mtmpl (when-not (some #(= u (:name %)) tps)
+                              (mapv #(case (:kind %) "TemplateTypeParmDecl" [:type] "NonTypeTemplateParmDecl" [:value (str/trim (str (get-in % [:type :qualType])))] [:template]) tps))
+                     :qt (get-in ff [:type :qualType])})))
           ent (cond
+                mem mem
                 (or (nil? ns) qual? (:header (abi/cls id)) (header-node? k)) :any
                 (= "FunctionTemplateDecl" (:kind fd)) {:k :tmpl :ns (vec (:path ns))}
                 (not= "FunctionDecl" (:kind fd)) :any

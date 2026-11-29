@@ -1430,7 +1430,21 @@
                   (when (and ct (abi/ptr? ct) (abi/fn? (:to ct)) (seq fs) (every? #(= :fn (:e %)) fs)
                              (not-any? #(= (abi/unq (:ty (sema/fnd (:id %)))) (abi/unq (:to ct))) fs))
                     (throw (ex-info (str "codegen: a reinterpret_cast as a template argument: " text)
-                                    {:codegen/refused :template :cx/sure-drop true}))))))
+                                    {:codegen/refused :template :cx/sure-drop true})))))
+              ;; (cpp-read-tail2, the checker: before C++20 the argument of a pointer parameter designates a complete object
+              ;; (C++11 [temp.arg.nontype]/1, C++17 [temp.arg.nontype]/2 "shall not be the address of a subobject"; P1907R1
+              ;; lifted it): `static_cast<const A*>(&b)` or `(const A*)&b` of a variable b of a class derived from A is its
+              ;; base subobject's address, GCC's "... is not a valid template argument", template/nontype25.C's C<...>)
+              (when (< (long sema/*cxx-year*) 20)
+                (when-let [[_ ty vn] (or (re-matches #"static_cast\s*<\s*([^<>()]+?)\s*>\s*\(\s*&\s*([A-Za-z_]\w*)\s*\)" text)
+                                         (re-matches #"\(\s*([^()]+?)\s*\)\s*&\s*([A-Za-z_]\w*)" text))]
+                  (let [ct (try (abi/unq (sema/resolve-type scope ty)) (catch arbace.lang.ExceptionInfo _ nil))
+                        v (some #(when (= :var (:e %)) (sema/var* (:id %))) (sema/lookup scope vn))
+                        bc (when (and ct (abi/ptr? ct)) (:id (abi/unq (:to ct))))
+                        dc (when (and v (map? (:ty v)) (abi/class? (abi/unq (:ty v)))) (:id (abi/unq (:ty v))))]
+                    (when (and bc dc (abi/class? (abi/unq (:to ct))) (not= bc dc) (abi/derived-from? dc bc))
+                      (throw (ex-info (str "codegen: '" text "' is not a valid template argument of the pointer parameter (the address of a base subobject)")
+                                      {:codegen/refused :template :cx/sure-drop true})))))))
             (fail :template "a pointer argument " text)))))))
 
 (defn- cx-ttp-arg-mismatch?
@@ -2919,7 +2933,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Class templates: instantiation, explicit and partial specializations
 
-(declare attach-ool! attach-one! instantiate-fn internal-args?)
+(declare attach-ool! attach-one! attach-member-template! instantiate-fn internal-args?)
 
 (declare name-pack-params!)
 
@@ -3041,7 +3055,8 @@
           (when-let [[ptid pps pb] (:from-partial fp)]
             (abi/update-cls! cid assoc :from-partial [ptid pps pb])
             (when-let [pt (some #(when (= ptid (:id %)) %) (:partials t))]
-              (doseq [o (:ool pt)] (attach-one! (:id t) cid o [pps pb])))))
+              (doseq [o (:ool pt)] (attach-one! (:id t) cid o [pps pb]))
+              (doseq [o (:ool-tmpls pt)] (attach-member-template! cid o pps)))))
         (swap! abi/*classes* (fn [m] (reduce-kv (fn [m k v] (if (:layout v) (assoc m k (dissoc v :layout)) m)) m m)))))))
 
 (declare type-constraints-satisfied?)
@@ -3536,6 +3551,7 @@
             (lazy-instance! t args)
             (binding [*inst-stack* (conj *inst-stack* tid)] (chain-members! #(select-instance! t args nil))))))))))
 
+(declare attach-member-template!)
 (defn- select-instance!
   "The class of the template `t` for `args`, its definition chosen ([temp.spec.partial.match]) and declared; `cid0` the class
   id to make it under (CP372 (a): an incomplete instance completed in place), else a new one."
@@ -3567,6 +3583,8 @@
                              ;; its out-of-line members
                              (abi/update-cls! (:id c) assoc :from-partial [(:id pt) (:params pt) b])
                              (doseq [o (:ool pt)] (attach-one! (:id t) (:id c) o [(:params pt) b]))
+                             ;; (cpp-read-tail2: and its member templates defined outside it, ool-member-template!)
+                             (doseq [o (:ool-tmpls pt)] (attach-member-template! (:id c) o (:params pt)))
                              c)
         :else (fail :template "ambiguous partial specializations of " (:name t)
                     (when (System/getenv "CPP_TMPL_TRACE") (str " " (pr-str (map (fn [[p b]] [(:args p) b]) ms)) " for " (pr-str args))))))))
@@ -5292,14 +5310,41 @@
   [scope n [cn qt]]
   ;; the pattern's range starts at the outer template header (the FunctionTemplateDecl's at the inner one)
   (let [text (or (node-text (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))) "")]
-    (if (re-find #"^\s*template\s*<\s*>" text)
+    (if (or (re-find #"^\s*template\s*<\s*>" text)
+            ;; (cpp-read-tail2: one template-head and a qualifier naming none of its parameters, `template <class U> void
+            ;; A<char>::g()`: a member template of the explicit specialization A<char>, defined as a member of an ordinary
+            ;; class is, [temp.expl.spec]/5 -- for that class only, not the primary's members; template/memfriend7.C)
+            (and (not (re-find #"^\s*template\b" text)) (str/includes? (str qt) "<")
+                 (let [c (try (sema/resolve-type scope qt) (catch arbace.lang.ExceptionInfo _ nil))
+                       cc (when (abi/class? c) (abi/cls (:id c)))]
+                   (and cc (:tmpl cc) (seq (:targs cc)) (not (:from-primary cc)) (not (:from-partial cc))
+                        (contains? (:specs (tmpl (:tmpl cc))) (:targs cc))))))
       (let [cls (sema/resolve-type scope qt)]
         (attach-member-template! (:id cls) {:node n :pnames []} []))
       (let [tid (ool-class-template scope cn qt)
             _ (ool-head-check! (tmpl tid) n)
-            o {:node n :pnames (header-params text)}]
-        (upd-tmpl! tid update :ool-tmpls (fnil conj []) o)
-        (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-member-template! cid o (:params (tmpl tid)))))))
+            o {:node n :pnames (header-params text)}
+            ;; (cpp-read-tail2: a partial specialization's member template, `template <class T> template <class U> void
+            ;; A<T*>::g()`: the qualifier's arguments, the outer header's names standing for the partial's parameters, are the
+            ;; partial's ([temp.spec.partial.member]/1: its members are unrelated to the primary's), given to the instances
+            ;; made from it, as attach-one! gives a partial's other members; template/memfriend7.C's A<T*>::g and ::j)
+            t (tmpl tid)
+            pnames (:pnames o)
+            forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
+            pt (when (sema/checking?)
+                 (first (for [pt (:partials t)
+                              :when (= (count pnames) (count (:params pt)))
+                              :let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames (:params pt)) nil (:id pt))
+                                    qa (try (resolve-args ss t forms true) (catch arbace.lang.ExceptionInfo _ nil))]
+                              :when (and qa (= (canonical qa) (canonical (:args pt))))]
+                          pt)))]
+        (if pt
+          (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-tmpls (fnil conj []) o) %) ps)))
+              (doseq [[_ cid] (:insts (tmpl tid))]
+                (when-let [pb (:from-partial (abi/cls cid))]
+                  (when (= (:id pt) (first pb)) (attach-member-template! cid o (:params pt))))))
+          (do (upd-tmpl! tid update :ool-tmpls (fnil conj []) o)
+              (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-member-template! cid o (:params (tmpl tid)))))))))
     :template))
 
 (defn- explicit-qualifier
@@ -6251,6 +6296,18 @@
               (explicit-fn-spec! (:scope (abi/cls (:id (:ty e)))) n (:id (:ty e)))
               (explicit-fn-spec! scope n)))
           (explicit-fn-spec! scope n))
+        ;; (cpp-read-tail2: an explicit specialization of a member template of an explicitly specialized class, one template<> for
+        ;; the member alone, `template <> void A<char>::g<int>()` ([temp.expl.spec]/5: the class's members are defined as an
+        ;; ordinary class's): explicit-fn-spec! in that class's scope; template/memfriend7.C)
+        (and (= "CXXMethodDecl" (:kind n)) (some #(= "TemplateArgument" (:kind %)) (kids n))
+             (re-find #"^\s*template\s*<\s*>" text) (not (re-find #"^\s*template\s*<\s*>\s*template" text))
+             (when-let [[_ qt] (ool-qualifier n)]
+               (let [c (try (sema/resolve-type scope qt) (catch arbace.lang.ExceptionInfo _ nil))
+                     cc (when (abi/class? c) (abi/cls (:id c)))]
+                 (and cc (:tmpl cc) (seq (:targs cc)) (not (:from-primary cc)) (not (:from-partial cc))
+                      (contains? (:specs (tmpl (:tmpl cc))) (:targs cc))))))
+        (let [[_ qt] (ool-qualifier n) cls (sema/resolve-type scope qt)]
+          (explicit-fn-spec! (:scope (abi/cls (:id cls))) n (:id cls)))
         ;; (cpp-sema-misc, the checker: a member of a member class template of a class template, both defined outside,
         ;; `template<class T> template<class U> void A<T>::B2<U>::f()`: kept on A, attach-nested! at A's specializations)
         (and (sema/checking?) (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl"} (:kind n)) (ool-class-name n)
