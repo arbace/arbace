@@ -369,6 +369,9 @@
                   (when-let [st (:sites @*virtual*)] (get @st m)))
                 :else nil))))))
 
+(def ^:private ^:dynamic *cause-depth* 0)
+(declare root-span?)
+
 (defn virtual-cause
   "C6-4 (a): span_as_caller_location's topmost for a span of the virtual file: the root call site [l1 c1 l2 c2] of the
   expansion its first token came from (ExpnId::expansion_cause, its mark's recorded site), or nil (a span of the root file's
@@ -383,7 +386,13 @@
               ^longs ms (:marks seg)
               m (when (and a ms (< -1 (long a) (alength ms))) (aget ms (int a)))]
           (when (and m (pos? (long m)))
-            (when-let [st (:sites @*virtual*)] (some-> (get @st m) vec))))))))
+            (when-let [st (:sites @*virtual*)]
+              (when-let [site (some-> (get @st m) vec)]
+                ;; queue 600c: a site itself in the virtual file (a macro call another macro's expansion made: fmt::num's
+                ;; radix_integer! within radix_integers!'s) walked on to its own expansion's site, the outermost call
+                (or (when (and (= 4 (count site)) (not (root-span? site)) (< (long *cause-depth*) 16))
+                      (binding [*cause-depth* (inc (long *cause-depth*))] (virtual-cause site)))
+                    site)))))))))
 
 (defn root-span?
   "C6-4 (a): a span [l1 c1 l2 c2] of the virtual file's root text (the module file's own lines, before the expansions laid
