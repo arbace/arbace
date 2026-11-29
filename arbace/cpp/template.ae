@@ -911,11 +911,33 @@
               (throw x))
             {::ptrvar (:id e)}))))))
 
+(defn- cx-closure-ref-local
+  "cpp-last-d (the checker): the name of a variable of automatic storage duration that the lambda-expression `s` (the whole text,
+  its closure object the value) captures by reference -- an explicit `&x` capture, or the capture-default `&` and its body naming a
+  local or a parameter of the enclosing function in scope (no unevaluated operand in the body, no member access of that name) --,
+  else nil."
+  [scope ^String s]
+  (when-let [[_ caps body] (re-matches #"(?s)\s*\[([^\[\]]*)\]\s*(?:\([^()]*\)\s*)?(?:mutable\s*)?\{(.*)\}\s*" s)]
+    (let [items (map str/trim (str/split caps #","))
+          local? (fn [nm] (some #(and (= :var (:e %))
+                                      (let [v (sema/var* (:id %))] (and v (#{:local :param} (:storage v)) (not (:constexpr v)) (not (abi/ref? (:ty v))))))
+                                (try (sema/lookup scope nm) (catch arbace.lang.ExceptionInfo _ nil))))]
+      (or (some (fn [it] (when-let [[_ nm] (re-matches #"&\s*([A-Za-z_]\w*)" it)] (when (local? nm) nm))) items)
+          (when (and (= "&" (first items)) (not (re-find #"\b(sizeof|decltype|noexcept|alignof|typeid|requires)\b" body)))
+            (some (fn [[_ pre nm]] (when (and (not (re-find #"(\.|->|::)\s*$" pre)) (local? nm)) nm))
+                  (re-seq #"(^|[^A-Za-z0-9_]+)([A-Za-z_]\w*)" body)))))))
+
 (defn eval-text
   "The value of a constant expression's text in `scope` (integers, the operators, parentheses, the conditional
   operator, names of constants and of non-type parameters, members of classes (X<T>::value), sizeof(type), true and
   false): a number, or in a template's signature the dependent expression standing for it."
   [scope ^String s]
+  ;; (cpp-last-d, the checker: a lambda-expression whose closure object is the value, capturing a variable of automatic storage
+  ;; duration by reference: its reference member refers to no permitted result of a constant expression, [expr.const]/11 of C++20
+  ;; (/13 of C++23), so it is none -- GCC's "... is not a constant expression"; cpp2a/concepts-err2.C's `v<[&] { x++; }>`)
+  (when-let [nm (when (sema/checking?) (cx-closure-ref-local scope s))]
+    (throw (ex-info (str "codegen: '<lambda>' is not a constant expression (its closure's reference member refers to '" nm "', a variable of automatic storage duration)")
+                    {:codegen/refused :constexpr :cx/sure-drop true})))
   (let [;; (cpp-read-tail3, the checker: [expr.comma]/1, a comma expression whose left operand is a captureless lambda-expression
         ;; with an empty body, a prvalue discarded with no side effect: the right operand's value -- cpp2a/lambda-uneval2.C's
         ;; `[([]{}, N)]` array bound)
