@@ -16916,6 +16916,20 @@
              (abi/arr? (abi/unq (abi/non-ref (or (:ty (first args)) {})))))
     (fail :array-init "array must be initialized with a brace-enclosed initializer")))
 
+(defn- cx-il-deduce-mixed!
+  "cpp-sema-rest3 (the checker): `auto x = {a, b, ...};` deduces std::initializer_list<P> from each element, [dcl.type.auto.deduct]/4
+  with [temp.deduct.call]/1: elements of two different types (after the array-to-pointer and function-to-pointer conversions and
+  top-level cv-qualifiers dropped, [temp.deduct.call]/2) deduce no P, GCC's \"unable to deduce 'std::initializer_list<auto>' from
+  '{1, 2.0e+0}'\"; cpp0x/initlist-n3922.C's `auto x2 = { 1, 2.0 };`. `l` the analyzed list, or nil."
+  [l]
+  (when (and (checking?) (map? l) (= :init-list (:op l)) (seq (:items l))
+             (every? #(and (map? %) (some? (:ty %)) (not= :init-list (:op %)) (not= :fnset (:op %))) (:items l)))
+    (let [ts (distinct (map #(let [t (abi/unq (abi/non-ref (:ty %)))]
+                               (cond (abi/arr? t) (abi/ptr (:of t)) (abi/fn? t) (abi/ptr t) :else t))
+                            (:items l)))]
+      (when (and (> (count ts) 1) (every? #(and (map? %) (not (re-find #":k :(tparam|auto|dep|tdep|texpr)" (pr-str %)))) ts))
+        (fail :auto-deduce "unable to deduce 'std::initializer_list<auto>' from a braced list of elements of different types")))))
+
 (defn- decl-init
   "A local declaration's initializer from its node (`:init` c, call or list)."
   [ctx id n]
@@ -16963,6 +16977,7 @@
                (when (and (= 1 (count ts)) te (not (abi/class? (first ts))) (not= :init-list (:k (first ts))))
                  (cond-> ((:instantiate-class @hooks) (:id te) [(first ts)]) (:c t) (assoc :c true) (:v t) (assoc :v true)))))
         t0 t
+        _ (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (not il)) (cx-il-deduce-mixed! pre))
         t (cond il il pre (deduce-auto t pre (:scope ctx) "initializer" n) :else t)
         _ (upd-var! id assoc :ty t)
         ;; (cpp-sema-rest3, the checker: a placeholder's deduced type judged as local-var! judges a declared one, a closure's before
@@ -19288,6 +19303,7 @@
     ;; unit no longer stopped at an earlier refusal)
     (when (and (checking?) (:cx-decl v) (map? init) (= "InitListExpr" (:kind init)) (not (#{"list" "call"} (:init-style v)))
                (re-find #"^(?:\s*(?:static|const|constexpr|inline|extern|volatile|thread_local)\b)*\s*auto\b" (or (node-text (:cx-decl v)) "")))
+      (cx-il-deduce-mixed! (try (analyze ctx init) (catch arbace.lang.ExceptionInfo _ nil)))
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
     (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom []))]
       (let [i (cond
