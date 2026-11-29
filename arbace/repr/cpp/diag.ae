@@ -903,6 +903,8 @@
    ;; (CP311 (a): class template argument deduction, SemaInit.cpp's DeduceTemplateSpecializationFromInitializer)
    [:ctad #"^codegen: no viable constructor or deduction guide" "no viable constructor or deduction guide for deduction of template arguments"]
    [:ctad #"^codegen: ambiguous deduction for template arguments" "ambiguous deduction for template arguments"]
+   ;; (cpp-sema-misc: [over.match.copy]/1.1, an explicit deduction guide no candidate of a copy-initialization, arbace.cpp.template/ctad)
+   [:ctad #"^codegen: class template argument deduction for '.*' failed: an explicit deduction guide" "class template argument deduction failed: an explicit deduction guide is no candidate in copy-initialization"]
    [:ctad #"^codegen: class template argument deduction for '.*' selected an explicit" "class template argument deduction selected an explicit constructor or deduction guide for copy-list-initialization"]
    [:ctad #"^codegen: class template argument deduction for alias templates is a C\+\+20 extension" "class template argument deduction for alias templates is a C++20 extension"]
    [:ctad #"^codegen: template '.*' has no definition and no deduction guides" "template has no definition and no deduction guides"]
@@ -5594,6 +5596,37 @@
                       (when (and k (seq cands) (every? in-main? cands)
                                  (every? (fn [x] (let [kx (nparams (fdecl x))] (and kx (not= kx k)))) cands))
                         (report! o (str "no declaration matches '" (get-in f [:type :qualType]) "' named '::" nm "'"))))
+                    ;; (cpp-sema-misc: N::f of a namespace of the main file, [dcl.meaning.general]/1 with [temp.friend]/1: no function
+                    ;; of N matches -- a non-template's parameter count or builtin types other, a template's parameter `T*` for a
+                    ;; builtin type no pointer, which no deduction gives --: GCC's "... does not match any template declaration" when
+                    ;; N declares templates of the name, else "no declaration matches"; lookup/friend25.C)
+                    (and (re-matches #"[A-Za-z_]\w*\s*::\s*" qual) (not= "FunctionTemplateDecl" (:kind d)) (zero? heads))
+                    (let [ns (second (re-matches #"([A-Za-z_]\w*)\s*::\s*" qual))
+                          nsn (filter #(and (= "NamespaceDecl" (:kind %)) (= ns (:name %)) (in-main? %)) top)
+                          members (mapcat :inner nsn)
+                          cands (for [x members :when (#{"FunctionDecl" "FunctionTemplateDecl"} (:kind x)) :when (= nm (:name x))
+                                      :when (< (long (or (get-in x [:range :begin :offset]) 0)) (long b))] x)
+                          k (nparams f)
+                          pts (fn [g] (mapv #(str/replace (str (get-in % [:type :qualType])) #"\s+" " ") (params g)))
+                          fts (pts f)
+                          plain? (fn [^String t] (and (builtin? t) (not (re-find #"[*&]" t))))]
+                      (when (and k (seq nsn) (seq cands) (every? in-main? cands) (every? plain? fts)
+                                 (not-any? #(#{"UsingDecl" "UsingDirectiveDecl" "UsingShadowDecl"} (:kind %)) members)
+                                 (not-any? #(and (= "NamespaceDecl" (:kind %)) (:isInline %)) members)
+                                 (every? (fn [x]
+                                           (let [g (fdecl x) kx (nparams g)]
+                                             (cond (nil? kx) false
+                                                   (not= kx k) true
+                                                   (= "FunctionTemplateDecl" (:kind x))
+                                                   (let [tps (set (keep #(when (= "TemplateTypeParmDecl" (:kind %)) (:name %)) (:inner x)))]
+                                                     (some (fn [[t ft]] (when-let [[_ tn] (re-matches #"\s*(?:const\s+)?([A-Za-z_]\w*)\s*\*\s*(?:const\s*)?" t)]
+                                                                          (and (contains? tps tn) (plain? ft))))
+                                                           (map vector (pts g) fts)))
+                                                   :else (let [gt (pts g)] (and (every? builtin? gt) (not= gt fts))))))
+                                         cands))
+                        (report! o (if (some #(= "FunctionTemplateDecl" (:kind %)) cands)
+                                     (str "'" (get-in f [:type :qualType]) "' named '" ns "::" nm "' does not match any template declaration")
+                                     (str "no declaration matches '" (get-in f [:type :qualType]) "' named '" ns "::" nm "'")))))
                     ;; A<...>::f, a member of a class template's specialization
                     :else
                     (when-let [[_ cn] (re-find #"(?:^|::\s*)([A-Za-z_]\w*)\s*<[^;{}()]*>\s*::\s*$" qual)]
@@ -6701,6 +6734,8 @@
    [:void-value #"^codegen: void value not ignored" "void value not ignored as it ought to be"]
    [:unary-type #"^codegen: wrong type argument to unary" "wrong type argument to unary operator"]
    [:string-long #"^codegen: initializer-string for" "initializer-string is too long"]
+   ;; (cpp-sema-misc: [expr.reinterpret.cast]/11, sema's cx-named-cast!)
+   [:named-cast #"^codegen: invalid cast from type .*: a prvalue expression to a reference" "invalid cast of a prvalue expression"]
    [:named-cast #"^codegen: invalid ('const_cast' from|cast from) type" "invalid cast"]
    [:fn-arith #"^codegen: pointer to a function used in arithmetic" "pointer to a function used in arithmetic"]
    [:delete-arg #"^codegen: (type of the argument given to 'delete'|cannot delete a function|ambiguous default type conversion)" "invalid argument to delete"]
@@ -6713,6 +6748,18 @@
    [:var-fn-type #"^codegen: variable '.*' has function type" "variable has function type"]
    [:call-object #"^codegen: no match for call to an object of class" "no matching function for call to object"]
    [:overload-addr #"^codegen: statement cannot resolve address of overloaded function" "reference to overloaded function could not be resolved"]
+   ;; (cpp-sema-misc: [temp.variadic]/7, sema's resolve-type)
+   [:empty-pack #"^codegen: '.*' was declared by a using-declaration whose pack expansion is an empty pack" "declared by a using-declaration of an empty pack"]
+   ;; (cpp-sema-misc: [dcl.type.auto.deduct]/2.2, sema's decl-init)
+   [:auto-noinit #"^codegen: declaration of 'auto .*' has no initializer" "declaration of 'auto' has no initializer"]
+   ;; (cpp-sema-misc: [expr.new]/2, sema's new-expr)
+   [:new-auto #"^codegen: invalid use of 'auto': a new-expression" "invalid use of 'auto'"]
+   ;; (cpp-sema-misc: [dcl.mptr]/3)
+   [:mptr-ref #"^codegen: cannot create pointer to reference member" "cannot create pointer to reference member"]
+   ;; (cpp-sema-misc: [dcl.init.ref]/4-5, a reference to a less cv-qualified type than the glvalue it binds)
+   [:init #"^codegen: binding reference of type '.*' to '.*' discards qualifiers" "binding reference discards qualifiers"]
+   ;; (cpp-sema-misc: [over.over]/1-2, sema's cx-fnaddr-sure-miss!)
+   [:overload #"^codegen: no matches converting function '" "no matches converting function to type"]
    [:udl #"^codegen: unable to find (numeric|character) literal operator" "no matching literal operator"]
    [:no-rtti #"^codegen: '(dynamic_cast|typeid)' not permitted with -fno-rtti" "not permitted with -fno-rtti"]
    [:local-use #"^codegen: use of (parameter|local variable with automatic storage) from containing function" "reference to local variable declared in enclosing function"]

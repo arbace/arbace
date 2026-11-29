@@ -1717,8 +1717,12 @@
                            (and (empty? dz) (identical? :id (tk (cur p))) (is-at? p 1 ":"))
                            (let [nm (ts (cur p)) di (ix p)] (adv! p) (adv! p) [[:f nm di :gnu]])
                            :else dz))
-                _ (when (and (is? p "=") (> (ix p) (inc b))) (let [^T pv (tok-at p (dec (ix p)))] (when (or (identical? :id (.-k pv)) (t= pv "]")) (adv! p))))
+                eq (atom false)
+                _ (when (and (is? p "=") (> (ix p) (inc b))) (let [^T pv (tok-at p (dec (ix p)))] (when (or (identical? :id (.-k pv)) (t= pv "]")) (reset! eq true) (adv! p))))
                 x (parse-init-clause p)
+                ;; (cpp-sema-misc: a designated element's braced-init-list without `=`, `.x{}`, its brace-or-equal-initializer a
+                ;; direct-list-initialization, [dcl.init.aggr]/4.2 with [dcl.init.general]/15: marked for the checker)
+                x (if (and (seq dz) (not @eq) (= "InitListExpr" (:kind x))) (assoc x :_dlist true) x)
                 x (if (is? p "...") (let [e (ix p)] (adv! p) (node p "PackExpansionExpr" (nb x) e {:inner [x]})) x)
                 out (conj out x)
                 desigs (conj desigs (when (seq dz) dz))]
@@ -1759,6 +1763,11 @@
                                                        ">"))))
                                          (:parts qn)))))))
 
+(def ^:dynamic *desig-arg*
+  "cpp-sema-misc: true while a call's braced argument is designated by its parameter's type: the designators' kinds not judged
+  there, the argument's conversion is overload resolution's ([over.ics.list]/2)."
+  false)
+
 (defn- designate
   "An initializer list `x` for an object of type `t` in clang's semantic form: its designated elements put at their
   members' (an aggregate's, as declared) or their indices' (an array's) places, the members or elements skipped
@@ -1786,6 +1795,25 @@
                       (and ce (not (some #{v} fields)) (not (anon-path ce v)))
                       (soft-diag! p (long di) (str "'" (or (:name ce) "<unnamed>") "' has no non-static data member named '" v "'"))
                       :else nil)))
+          ;; (cpp-sema-misc: [dcl.init.aggr]/3.1 with the GCC manual's "Designated Initializers", a designator of the other
+          ;; kind than the object's: a member's `.name =` for an array, GCC's "name 'foo' used in a GNU-style designated
+          ;; initializer for an array", and an index's `[i] =` for a class, "'[0] =' used in a GNU-style designated initializer
+          ;; for class 'A'"; at the designator, ext/desig3.C)
+          _ (when-not (or (skim? p) *desig-arg*)
+              (doseq [d ds0 :let [[k v di g] (first d)] :when (and di (not= g :gnu) (main-tok? p (long di)))]
+                (cond (and arr (= k :f)) (soft-diag! p (long di) (str "name '" v "' used in a GNU-style designated initializer for an array"))
+                      (and ce (not arr) (= k :i))
+                      (soft-diag! p (long di) (str "'[" (if (some? v) v "...") "] =' used in a GNU-style designated initializer for class '" (or (:name ce) "<unnamed>") "'"))
+                      :else nil)))
+          ;; (cpp-sema-misc: [dcl.init.general]/16.9 and [dcl.init.string]/1, an object no aggregate -- a scalar, a complex --
+          ;; or a character array initialized by its braced string literal takes its initializers undesignated: GCC's "C99
+          ;; designator 'foo' outside aggregate initializer", at each designated element's designator; ext/desig4.C)
+          _ (when (and (not (skim? p)) (not *desig-arg*) (nil? ce)
+                       (or (and (#{:b :p :mp} (:t t)) (not= ["void"] (:w t)))
+                           (and arr (= 1 (count kids)) (= "StringLiteral" (:kind (kids 0)))
+                                (let [e (:of t)] (and (= :b (:t e)) (some #{"char" "wchar_t" "char8_t" "char16_t" "char32_t"} (:w e)))))))
+              (doseq [d ds0 :let [[k v di] (first d)] :when (and di (main-tok? p (long di)))]
+                (soft-diag! p (long di) (str "C99 designator '" (if (some? v) v "...") "' outside aggregate initializer"))))
           ;; (cpp-sema-types: [dcl.init.aggr]/3.1, a designator names a direct non-static data member of the class, not a base's
           ;; member nor one a using-declaration names: GCC's "'A::a' is not a direct member of 'B'", at the designator;
           ;; cpp2a/desig20.C)
@@ -1866,7 +1894,9 @@
                                                 :else (dissoc k :_nested :_desigs))))
                           (range n)))
                   (vec (map-indexed (fn [j k] (if (and (nil? ds) (sub-type j)) (designate p (sub-type j) k) k)) kids)))]
-      (or un (assoc (dissoc x :_desigs) :inner inner))))))
+      ;; (cpp-sema-misc: a call's argument whose designators are not placed keeps them, the overload resolution's,
+      ;; [over.ics.list]/2: cpp2a/desig27.C's f({.blah = 42}) of f(vector))
+      (or un (if (and *desig-arg* (not placeable)) (assoc x :inner inner) (assoc (dissoc x :_desigs) :inner inner)))))))
 
 (defn- paren-init
   "A direct-initialization's single parenthesized argument `x` for an object of type `t`: a braced list for a class is
@@ -2205,7 +2235,7 @@
   [^P p x as]
   (let [ps (when (= "DeclRefExpr" (:kind x)) (let [e (:_ent x)] (when (and (= :fn (:k e)) (not (:ovl e)) (not (:tmpl e))) (:ptys e))))]
     (if (and ps (some #(= "InitListExpr" (:kind %)) as) (<= (count as) (count ps)))
-      (mapv (fn [a t] (if (= "InitListExpr" (:kind a)) (designate p (if (#{:lr :rr} (:t t)) (:of t) t) a) a)) as ps)
+      (mapv (fn [a t] (if (= "InitListExpr" (:kind a)) (binding [*desig-arg* true] (designate p (if (#{:lr :rr} (:t t)) (:of t) t) a)) a)) as ps)
       as)))
 
 (defn- object-class
@@ -5512,7 +5542,10 @@
                   (let [l (parse-braced-init p)] (if mt (designate p mt l) l)))
               (let [as (paren-args p)]
                 (cond (and (empty? as)) {:kind "ImplicitValueInitExpr"}
-                      (and (= 1 (count as)) (not (is? p "..."))) (if mt (paren-init p mt (first as)) (first as))
+                      ;; (cpp-sema-misc: a braced list in the parentheses marked, `a({1, 2})`, for the checker's array rule)
+                      (and (= 1 (count as)) (not (is? p "...")))
+                      (let [x (if mt (paren-init p mt (first as)) (first as))]
+                        (if (and (map? x) (= "InitListExpr" (:kind x)) (= "InitListExpr" (:kind (first as)))) (assoc x :_paren true) x))
                       :else (node p "ParenListExpr" ib (last-ix p) {:inner as}))))
           ;; (cpp-read-indep: [temp.variadic]/5, a pack expansion's pattern names a pack; outside every template a mem-initializer
           ;; names none: GCC's "cannot expand initializer for member", other/error21.C's `B() : A()... {}`)
@@ -8795,7 +8828,9 @@
                                           hrc (assoc :rc hrc) trc (assoc :trc trc))))]
         (node p "LambdaExpr" b (ne body) (cond-> {:inner (vec (concat [rec] inits [body]))} @cexpr (assoc :_cexpr true) lam-unavail (assoc :_unavailable true)
                                            ;; (cpp-tpl2: a non-generic lambda's trailing requires-clause, its place)
-                                           (and trq-at (not generic)) (assoc :_trq (loc p trq-at))))))))
+                                           (and trq-at (not generic)) (assoc :_trq (loc p trq-at))
+                                           ;; (cpp-sema-misc: and the clause itself, the checker's constraint in an instance)
+                                           (and trc (not generic)) (assoc :_trc trc)))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Declaration sequences, recovery, skim mode, the unit
