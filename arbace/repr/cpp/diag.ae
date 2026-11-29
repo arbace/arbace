@@ -1189,6 +1189,53 @@
        "'no_dangling' argument must be an expression that evaluates to true or false"
        :else nil))})
 
+(defn no-dangling-args
+  "cpp-read-tail3: [[gnu::no_dangling(E)]]'s argument as GCC treats it (the GCC 15 manual's \"C++-Specific Variable, Function,
+  and Type Attributes\": E an expression that evaluates to true or false, a converted constant expression of type bool, instantiated
+  with a function template's specialization):
+  - in a function template, E naming a template parameter pack without expanding it, [temp.variadic]/5's rule: GCC's
+    \"parameter packs not expanded with '...'\", at the attribute;
+  - with -Wdangling-reference (which evaluates E at a call of the function whose result initializes a reference), a call of a
+    function returning a reference whose E is an integer literal other than 0 and 1, a narrowing conversion to bool
+    ([dcl.init.list]/7, [expr.const]/12): GCC's \"narrowing conversion of '20' from 'int' to 'bool'\" at the call; and whose E is
+    a call of a function of the unit that is not constexpr, no constant expression ([expr.const]/5.2): GCC's \"call to
+    non-'constexpr' function\" at the attribute (ext/attr-no-dangling7.C)."
+  [u starts _ _]
+  (let [out (java.util.ArrayList.)
+        at! (fn [o msg] (let [[l c] (line-col starts (long o))] (.add out {:line l :col c :kind :error :rule :gnu-attr :msg msg})))
+        nd (fn [n] (first (filter #(and (= "no_dangling" (:name %)) (= 1 (count (:args %)))) (:_gattrs n))))
+        fns (java.util.HashMap.)
+        nonce (java.util.HashSet.)]
+    (walk-nodes (fn [n _]
+                  (case (:kind n)
+                    "FunctionTemplateDecl"
+                    (let [packs (set (keep #(when (and (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl"} (:kind %)) (:isParameterPack %)) (:name %)) (:inner n)))
+                          f (first (filter #(= "FunctionDecl" (:kind %)) (:inner n)))
+                          a (when f (nd f))]
+                      (when (and a (contains? packs (str/trim (str (first (:args a))))))
+                        (at! (:off a) "parameter packs not expanded with '...'")))
+                    "FunctionDecl"
+                    (do (when (and (string? (:name n)) (not (:constexpr n)) (not (:_consteval n))) (.add nonce (:name n)))
+                        (when-let [a (nd n)] (when (string? (:name n)) (.put fns (:name n) [n a]))))
+                    nil))
+                (:nodes u) nil)
+    (when (and (seq fns) (some #{"-Wdangling-reference"} (:args u)))
+      (walk-nodes (fn [n _]
+                    (when (= "CallExpr" (:kind n))
+                      (let [c (first (:inner n))
+                            nm (when (= "DeclRefExpr" (:kind c)) (get-in c [:referencedDecl :name]))]
+                        (when-let [[f a] (when nm (.get fns nm))]
+                          (when (re-find #"&" (str (first (str/split (str (get-in f [:type :qualType])) #"\("))))
+                            (let [x (str/trim (str (first (:args a))))]
+                              (cond (and (re-matches #"[0-9]+" x) (not (#{"0" "1"} x)))
+                                    (when-let [o (get-in n [:range :begin :offset])]
+                                      (at! o (str "narrowing conversion of '" x "' from 'int' to 'bool'")))
+                                    (when-let [[_ g] (re-matches #"([A-Za-z_]\w*)\s*\(\s*\)" x)] (.contains nonce g))
+                                    (at! (:off a) (str "call to non-'constexpr' function '" (second (re-matches #"([A-Za-z_]\w*)\s*\(\s*\)" x)) "'")))))))))
+                  (:nodes u) nil))
+    (vec (distinct out))))
+
+
 (defn gnu-attrs
   "CP294 (a): the unknown GNU attributes' rules (gattr-rules) over the declarations that carry them, each error at the
   attribute's name."
@@ -5235,6 +5282,7 @@
     (vec out)))
 
 (def checks (atom [type-exprs undeclared redefinitions gnu-attrs constexpr-bodies constexpr-redecls jumps coroutines template-heads exception-specs unions nsdmi-uses linkage-conflicts alloc-templates tparam-shadows undeduced-uses friend-default-targs auto-void-returns unexpanded-packs builtin-fp-args reinterpret-prvalues gnu-rules changes-meaning eh-runtime musttail flexible-arrays unavailable trait-signatures pragmas labels-as-values case-values stmt-expr-constexpr gnu-asm gnu-packed gnu-interface object-sizes vla-types operand-types fixed-point-literals gnu-inline-and-abi va-arg-pack read-only-modify constexpr-options satisfaction-changes old-inheriting-ctors builtin-operator-new invocable-traits error-attr-calls builtin-values builtin-launder coroutine-handle-interface integer-pack atomic-builtin-args abi-vector-manglings]))
+(swap! checks conj no-dangling-args) ; cpp-read-tail3
 
 
 

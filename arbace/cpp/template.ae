@@ -4529,12 +4529,33 @@
                  (sema/depth-fatal! what @a))))))
     (instantiate-fn* tid args)))
 
+(defn- cx-no-dangling-subst!
+  "cpp-read-tail3 (the checker): a function template's [[gnu::no_dangling(E)]] instantiated with its specialization (the GCC 15
+  manual's \"C++-Specific ... Attributes\": E a constant expression of the template's parameters, substituted with the
+  declaration): `T::x` for a T bound to a type that is no class, [temp.deduct.general]/11's failure, GCC's error at the attribute
+  and the specialization no candidate (\"no matching function\"; ext/attr-no-dangling7.C's foo<int>)."
+  [t ps]
+  (when (sema/checking?)
+    (when-let [pat (:pattern t)]
+      (when-not (sema/header-node? pat)
+        (doseq [a (:_gattrs pat) :when (and (= "no_dangling" (:name a)) (= 1 (count (:args a))) (:off a))]
+          (when-let [[_ q] (re-matches #"\s*([A-Za-z_]\w*)\s*::\s*[A-Za-z_]\w*\s*" (str (first (:args a))))]
+            (when (some #(and (= q (:name %)) (= :type (:kind %))) (:params t))
+              (let [qt (try (sema/resolve-type ps q) (catch arbace.lang.ExceptionInfo _ nil))
+                    u (when (map? qt) (abi/unq qt))]
+                (when (and u (not (dependent? [qt])) (not (abi/class? u)) (not (abi/enum? u)))
+                  (let [m (str "'" (or (try (#'sema/gcc-type-str u) (catch Exception _ nil)) (pr-str u)) "' is not a class, struct, or union type")]
+                    (throw (ex-info (str "codegen: " m " (no_dangling's argument substituted)")
+                                    {:codegen/refused :template :cx/sure-drop true :cx/subst true
+                                     :cx/node {:kind "Attr" :range {:begin {:offset (:off a) :file (get-in pat [:range :begin :file])} :end {:offset (:off a)}}}}))))))))))))
+
 (defn- instantiate-fn*
   [tid args]
   (sema/tick!)
   (or (get-in @*tmpls* [tid :insts args])
       (let [t (tmpl tid)
             ps (bind-scope (:scope t) (:params t) args nil)
+            _ (cx-no-dangling-subst! t ps)
             ;; the template's associated constraints ([temp.constr.decl]/3: its requires-clause, then the trailing one;
             ;; P14 (b)): not satisfied, no specialization ([temp.deduct]/5, [over.match.viable]/3)
             ;; (CX12, CP281 (a), the checker: a constraint that evaluated to false with no doubt is a sure failure)
