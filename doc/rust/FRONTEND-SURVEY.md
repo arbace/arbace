@@ -6360,6 +6360,38 @@ was 0 built before; now **239 compared, 214 equal, 25 differ, none refused**. It
 holds **5,609** own defines, up from 4,925 (50 units, read back equal, both controls differ). **abort.rs went from 4,132 to
 3,448 rustc's of 8,935**; eval/std.rs went from 4,741 to 4,057 of 9,651. Left in drop glue: a Box<[T]>'s interior drop
 through `*mut [T]` (rustc's drop_glue::<[T]>), a closure whose upvars the run lacks, and arrays (none seen).
+
+### Slice 12: std's unreached callees (queue 600)
+
+Of abort.rs's 2,626 rustc's defines in std's units, 2,010 were never built. The L2 walk had not reached them. Each one's callers
+in std's IR (a call graph of the units) placed the frontier: built callers whose callee the walk missed, refused callers, and
+exports that refused a body. The fixes, one commit each:
+
+- v0's impl path printed the instantiated header unnormalized (mono.ae 6000ddf09). gimli's `impl<R: Reader> Unit<R>` has a
+  defaulted `Offset = R::Offset`, which then equalled its default and was dropped. Dwarf::unit called Unit::new by a symbol
+  rustc's IR does not define, so 404 defines hung below it.
+- FnPtrShims (`<fn item as FnOnce<A>>::call_once`, the shim make_shim builds with an untupled spread argument) are now built:
+  passes.ae 1b6f78ddf, mono.ae 436f3cd0a, build_run.ae f175abf66. 62 compared, 52 equal.
+- The backtrace crates' macro-made constants and functions are among the deps' names (alloc_check.ae 95f4bbdb4). These are
+  gimli's `dw!` constants, which addr2line reaches through `gimli::DW_AT_low_pc`. addr2line's ResUnits::parse and both
+  Function::parse exported, after 1,000+ defines' worth of refusal; object went into the rounds' OTHERS.
+- Drop glue:
+  - a drop place's type through raw-pointer derefs and indexes (build_run.ae: Box<[T]>'s interior, the slice loop's element);
+  - a library closure's upvars from its type (passes.ae);
+  - the glue's type normalized (mono.ae: Cow<Path>'s `<Path as ToOwned>::Owned`).
+- Items:
+  - a deferred static's path is std's module before the alloc crate (build_run.ae 639390ea0);
+  - the inliner's mul/add/sub identities (inline.ae be02f8c73);
+  - ConstantStruct::get's all-undef case (codegen.ae 7aa289329).
+- core's ipnsort is exported again by 600c's lib-unit-iface-extra (b5924681f and fa858e728, cherry-picked); the stale core
+  index was rebuilt.
+
+std's rounds ran 8, stopping at the limit with 52 keys still wanted. The build went from 3,941 to 5,066 instances. The L2
+callees went from 3,440 of 4,023 to **4,398 of 5,137 equal** (564 differ, 175 refused). Drop glue: **243 equal, 17 differ**.
+Items: 263 of 325. The crossed control differs. The own tree: **6,568** own defines, up from 5,609 (read back equal, both
+controls differ). **abort.rs went from 3,448 to 2,489 rustc's of 8,935** (std's units 2,626 -> 1,667; of those, unbuilt 2,010
+-> 896, L2 differing 411 -> 564, L2 refused 172 -> 175, items 33 -> 32). eval/std.rs went from 4,057 to 3,098 of 9,651. No
+case is all own yet.
 ### Slice 8b: gimli (queue 600b, beside 600's main line)
 
 gimli's unit at abort.rs's 481 gimli defines (test/rust/front/lib-unit-gimli-targets.txt, from 596's census by crate, as

@@ -25733,3 +25733,30 @@ own-std over q596's 74 cases: abort.rs went from 4,132 to 3,448 rustc's of 8,935
 9,651. `inline-keys --record` was run for std, core, alloc and addr2line (std +9, core +25, alloc +40 keys). The survey has a
 new section, "Slice 11". Still to do in drop glue: Box<[T]>'s interior drop through a raw pointer, a closure whose upvars the
 run lacks, and arrays. Still owed: one rust-front regression run at 600's end.
+
+## 2026-11-29 — Rust C6: slice 12, std's unreached callees (queue 600, VM)
+
+Of abort.rs's rustc's defines in std's units, 2,010 of 2,626 were unbuilt. A call graph of std's IR units (`.tmp/q600/s12/bin/
+callgraph.pl`, `why.pl`, `front.pl`) classed each by its callers: a built caller the L2 walk did not follow, a refused caller, or
+none.
+
+The fixes, one commit each (named in the survey's "Slice 12"):
+- mono.ae: v0's impl path at its header normalized (print_impl_path's normalize_erasing_regions), for gimli's Unit<R, usize>.
+  The alternative was dropping the default-equality test, but rustc keeps that test and compares normalized arguments.
+- passes.ae, mono.ae, build_run.ae: FnPtrShim bodies (shim.rs make_shim, build_call_shim with CallKind::Indirect). The callee
+  operand is the item's constant, which codegen calls directly as it calls a FnDef `move _1`.
+- alloc_check.ae: with-value-names for the backtrace deps' names. This was gated on those crates, to leave libc's and
+  hashbrown's names as before.
+- Drop glue's place types through raw pointers and indexes (build_run.ae), a library closure's upvars (passes.ae), the glue's
+  type normalized (mono.ae).
+- A deferred static's path is CRATE's module before a crate of the same name (build_run.ae).
+- inline.ae's simplifyInstruction identities and the all-undef struct (inline.ae, codegen.ae).
+
+The coordinator's notes: q572's stale core index was rebuilt (core-check --attrs into a scratch out), and 600c's b5924681f and
+fa858e728 were cherry-picked. ipnsort's refused entry was removed, and the rounds' `export core --add` exported it.
+
+Probes: addr2line's three parse bodies and object's FileHeader::endian export. Rounds: `OTHERS="core alloc addr2line gimli
+object" rounds.sh std std-targets.txt 8`, 8 rounds, the build at 5,066. The checks, once each: the compare (L2 4,398 of 5,137,
+items 263 of 325, control differs); `lib-unit own` (6,568 own defines, read back equal, controls differ); own-std
+(own-std-std9.tsv: abort.rs 2,489 of 8,935, eval/std.rs 3,098); `inline-keys --record` for std, core, alloc, addr2line, gimli
+and object.
