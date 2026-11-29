@@ -225,6 +225,29 @@
   nil)
 
 (declare cx-class-targ)
+;; (cpp-sema-inst (6), the checker) [expr.const]/4-5: a const integral variable is usable in constant expressions only when its
+;; initializer is a constant expression; an initializer that reads -- an lvalue-to-rvalue conversion, [expr.const]/5.9 -- a
+;; variable not usable in constant expressions (neither const nor constexpr, not a reference, or a function parameter; or a
+;; const one whose own initializer is such) is none, surely. Unevaluated operands and the operand of & read nothing.
+(defn- cx-sure-nonconst-init?
+  [scope n depth]
+  (letfn [(walk [x]
+            (cond (not (map? x)) false
+                  (#{"UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "LambdaExpr"} (:kind x)) false
+                  (and (= "UnaryOperator" (:kind x)) (= "&" (:opcode x))) false
+                  (and (= "DeclRefExpr" (:kind x)) (string? (get-in x [:referencedDecl :name])))
+                  (let [e (first (try (sema/lookup scope (get-in x [:referencedDecl :name])) (catch Exception _ nil)))
+                        v (when (= :var (:e e)) (sema/var* (:id e)))]
+                    (boolean (and v (:name v) (not (abi/ref? (:ty v))) (not (abi/arr? (:ty v))) (map? (:ty v))
+                                  (or (= :param (:storage v))
+                                      (and (#{:local :static-local :global :member-static} (:storage v))
+                                           (not (:c (:ty v))) (not (:v (:ty v))) (not (:constexpr v)) (not (:cx-constexpr v))
+                                           (abi/integral? (abi/unq (:ty v))))
+                                      (and (< (long depth) 4) (:c (:ty v)) (not (:constexpr v)) (abi/integral? (abi/unq (:ty v)))
+                                           (map? (:init v)) (cx-sure-nonconst-init? (or (:def-scope v) scope) (:init v) (inc (long depth))))))))
+                  :else (boolean (some walk (:inner x)))))]
+    (walk n)))
+
 (defn- const-entity [scope parts]
   (let [es (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope parts))
         e (first es)]
@@ -250,7 +273,16 @@
                    ;; conversion function, [expr.arith.conv] after [over.match.oper]/7: init/new43.C's `[s1 - 3 * 2]`)
                    (and (sema/checking?) (= 1 (count parts)) (map? (:ty v)) (abi/class? (abi/unq (:ty v))) (:constexpr v))
                    (or (cx-class-targ scope (symbol (first parts)) abi/long*) (fail :template "not a constant: " (first parts)))
-                   (and (:c (:ty v)) (:init v)) (var-value v (sema/const-int (or (:def-scope v) scope) (:init v)))
+                   (and (:c (:ty v)) (:init v))
+                   (try (var-value v (sema/const-int (or (:def-scope v) scope) (:init v)))
+                        (catch arbace.lang.ExceptionInfo x
+                          ;; (cpp-sema-inst (6): an initializer surely no constant expression, cx-sure-nonconst-init?: the variable
+                          ;; not usable, a sure failure; cpp0x/constexpr-70204a.C's fn1<y, I> of `const int x = I * a, y = x;`)
+                          (if (and (sema/checking?) (not (:constexpr v)) (map? (:init v)) (abi/integral? (abi/unq (:ty v)))
+                                   (cx-sure-nonconst-init? (or (:def-scope v) scope) (:init v) 0))
+                            (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
+                                            (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
+                            (throw x))))
                    ;; (queue 514, the checker: a function parameter is never a constant expression, [expr.const]/10: a template
                    ;; argument naming one, a sure failure of the template's deduction, other/ptrmem10.C's `foo<C,m>`)
                    (and (sema/checking?) (= :param (:storage v)))
@@ -6443,7 +6475,13 @@
     ;; _S_construct<_FwdIterator>, defined in <bits/basic_string.tcc>, had been a member call on no object, "codegen:
     ;; lvalue": cow-stdexcept.cc, the old ABI's locale-inst.cc and the COW string units)
     (upd-tmpl! mid assoc :pattern (let [op (:pattern (tmpl mid))]
-                                    (cond-> pat (and (= "static" (:storageClass op)) (not (:storageClass pat))) (assoc :storageClass "static")))
+                                    (cond-> pat (and (= "static" (:storageClass op)) (not (:storageClass pat))) (assoc :storageClass "static")
+                                            ;; (cpp-sema-inst (6): and the explicit-specifier, the declaration's in its class alone
+                                            ;; ([dcl.fct.spec]/4, [class.conv.fct]/2), `explicit(static_cast<U>(true))` evaluated for
+                                            ;; each specialization: cpp2a/explicit16.C's conversion function template defined outside)
+                                            (and (sema/checking?) op (not= "CXXConstructorDecl" (:kind pat)) (not (sema/header-node? pat))
+                                                 (re-find #"(?s)^\s*(?:inline\s+|constexpr\s+)*explicit(?![A-Za-z0-9_$])" (str (node-text op))))
+                                            (assoc :cx-explicit-text (node-text op))))
                ;; (cpp-tzdb: and the declaration's own pattern among its declarations, its default arguments the call's,
                ;; [dcl.fct.default]/4: path::string's `const _Allocator& __a = _Allocator()`, too-few-args? and instantiate-fn)
                :decls (let [op (:pattern (tmpl mid))] (cond-> (vec (:decls (tmpl mid))) (and op (not (identical? op pat))) (conj op)))
@@ -6600,7 +6638,18 @@
   [scope n]
   (let [fname (:_fname n)
         text (str (:_text n))
-        qcid (when-not (sema/checking?) (explicit-qualifier scope text fname))
+        qcid (if-not (sema/checking?)
+               (explicit-qualifier scope text fname)
+               ;; (cpp-sema-inst (6), the checker: [temp.explicit]/10, `template void C3::get<C3>();` instantiates the definition
+               ;; of a member template of a main file's complete class that is no template's specialization, its errors judged
+               ;; there; cpp0x/lambda/lambda-template17.C)
+               (when (re-find #"::" text)
+                 (when-let [cid (try (explicit-qualifier scope text fname) (catch Exception _ nil))]
+                   (let [c (abi/cls cid)]
+                     (when (and c (:complete c) (not (:defining c)) (not (:header c)) (not (:tmpl c)) (not (:targs c)) (not= fname (:name c))
+                                (seq (.get ^java.util.HashMap (:names (:scope c)) fname))
+                                (every? #(and (= :tmpl (:e %)) (= :fn (:tk %))) (.get ^java.util.HashMap (:names (:scope c)) fname)))
+                       cid)))))
         qc (when qcid (abi/cls qcid))
         ctor? (and qc (= fname (:name qc)))
         ;; the written template arguments after the name: `f<int, int, char>`
@@ -8978,11 +9027,16 @@
             m *conv-specs*]
         (or (when m (get @m k))
             (let [r (vec (for [tid tids
-                               :let [fid (try (when-let [a (deduce-conv (tmpl tid) A)] (instantiate-fn tid a))
+                               ;; (cpp-sema-inst (6): the analysis' position kept, the specialization's declaration not the place of the
+                               ;; conversion's own error -- a copy-initialization's "no viable function" had been reported at the
+                               ;; conversion function template's line)
+                               :let [at sema/*at* saved (some-> at deref)
+                                     fid (try (when-let [a (deduce-conv (tmpl tid) A)] (instantiate-fn tid a))
                                               (catch arbace.lang.ExceptionInfo e
                                                 (when (System/getenv "CPP_TMPL_TRACE")
                                                   (binding [*out* *err*] (println "conversion template of" (:name (abi/cls cid)) "drops out:" (.getMessage e))))
-                                                nil))]
+                                                nil)
+                                              (finally (when (and at (sema/checking?)) (reset! at saved))))]
                                :when fid]
                            fid))]
               (when m (swap! m assoc k r))

@@ -3170,9 +3170,9 @@
            :inline (boolean (or (:inline n) (:constexpr n) (:_consteval n) (and cid (= scope home) (or body (:explicitlyDefaulted n)))))
            :path (:path home)
            :scope home
-           :explicit (explicit-spec scope (node-text n))
+           :explicit (explicit-spec scope (or (:cx-explicit-text n) (node-text n)))
            ;; (queue 497, the checker: whether that is the program's value, not the slice's default)
-           :explicit-sure (or (not (checking?)) (second (explicit-spec* scope (node-text n))))
+           :explicit-sure (or (not (checking?)) (second (explicit-spec* scope (or (:cx-explicit-text n) (node-text n)))))
            :defaulted (when (:explicitlyDefaulted n) true) :deleted (boolean (:explicitlyDeleted n))
            :pos (long (or (:_b n) 0))
            :src *src*}
@@ -14513,7 +14513,19 @@
                  (try ((:call-candidates @hooks) ctx {:op :fnset :fns [] :name nm :tmpls mtmpls :obj l} more)
                       (catch arbace.lang.ExceptionInfo _ nil)))
         members (when lc (concat (second (method-set-of lc nm)) mspecs))
-        found (let [acls (adl-classes args)] (filter #(friend-visible? acls %) (lookup (:scope ctx) nm)))
+        found (let [acls (adl-classes args)]
+                (filter #(friend-visible? acls %)
+                        ;; (cpp-sema-inst (6): [over.match.oper]/3.2, the non-member candidates' unqualified lookup ignores all member
+                        ;; functions, so a class scope's ambiguity among its bases' members ([class.member.lookup]/6) is none of it:
+                        ;; the lookup goes on outside the classes; cpp0x/lambda/lambda-template17.C's `+x` in C3 : C1, C2)
+                        (try (lookup (:scope ctx) nm)
+                             (catch arbace.lang.ExceptionInfo x
+                               (if (and (checking?) (= :ambiguous (:codegen/refused (ex-data x))) (re-find #"found in several base classes" (str (ex-message x))))
+                                 (let [chain (vec (take-while some? (iterate :parent (:scope ctx))))
+                                       i (last (keep-indexed (fn [i sc] (when (= :class (:kind sc)) i)) chain))
+                                       outer (when i (get chain (inc (long i))))]
+                                   (if outer (lookup outer nm) []))
+                                 (throw x))))))
         ;; the operator function templates found by lookup and ADL, their specializations deduced from the operands
         ;; (G4: <bits/stl_iterator.h>'s operator- of two __normal_iterators)
         tspecs (when-let [h (:call-candidates @hooks)]
