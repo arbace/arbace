@@ -9181,7 +9181,9 @@
           u (assoc (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
                              ;; (queue 577: the tokens' spellings, for atomic-builtin-args, in a file that calls an __atomic built-in)
                              native/*spellings* (str/includes? (latin1 path) "__atomic_")]
-                     (native/parse-file path main std args))
+                     (let [t0 (System/nanoTime) r (native/parse-file path main std args)]
+                       (when (System/getenv "CPP_DIAG_PROF") (binding [*out* *err*] (println "DPROF parse" (quot (- (System/nanoTime) t0) 1000000))))
+                       r))
                    :dir (.getParent (.getAbsoluteFile (java.io.File. path))) :std std :args (vec args))
           _ (reset! *walk-cache* {:root (:nodes u)})
           src (latin1 path)
@@ -9211,13 +9213,19 @@
                             z (if (< l (.size starts)) (long (.get starts l)) (.length src))]
                       :when (re-find #"^[ \t]*#[ \t]*[0-9]" (subs src a z))]
                   {:line l :col 1 :kind :error :rule :pp :msg "style of line directive is a GCC extension"}))
-          sema (concat lms (mapcat (fn [f] (f u starts src main)) @checks)
+          sema (concat lms (mapcat (fn [f] (if (System/getenv "CPP_DIAG_PROF")
+                                             (let [t0 (System/nanoTime) r (vec (f u starts src main)) ms (quot (- (System/nanoTime) t0) 1000000)]
+                                               (when (> ms 200) (binding [*out* *err*] (println "DPROF check" ms f))) r)
+                                             (f u starts src main))) @checks)
                        ;; (cpp-def2: a unit the parser declined a construct of is analyzed too, as GCC goes on past a syntax error
                        ;; (the GCC manual's error recovery: the rest of the file checked, a declaration that failed to parse left
                        ;; out), the declined declarations' names dropped from the start, sema-errors' *cx-dropped-seed*; before,
                        ;; not analyzed: REPR_CPP_SEMA_DECLINED=0)
                        (when (and sema? (or (zero? (long (:declines u 0))) (not= "0" (System/getenv "REPR_CPP_SEMA_DECLINED"))))
-                         (sema-errors u starts src main)))
+                         (if (System/getenv "CPP_DIAG_PROF")
+                           (let [t0 (System/nanoTime) r (vec (sema-errors u starts src main))]
+                             (binding [*out* *err*] (println "DPROF sema" (quot (- (System/nanoTime) t0) 1000000))) r)
+                           (sema-errors u starts src main))))
           ds (->> (concat pps syn sema) (sort-by (juxt :line :col)) vec)
           ;; cpp-rind (2026-11-24): "used but never defined" is the symbol table's, built only from a unit without errors (an erroneous
           ;; call refers to nothing): :odr-internal dropped when the unit has another error (addr_builtin-1.C's func_arg)
