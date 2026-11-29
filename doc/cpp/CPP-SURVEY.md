@@ -12990,6 +12990,18 @@ for their words only), its valid forms probed beside the invalid ones (.tmp/p/).
 
 The rows that pass by the own front end now: test/cpp/sema-pass-tail.txt.
 
+Checks (the worktree's .tmp/bin/dm, cmp and jrr, the runs from a detached worktree, .tmp/worktrees/cpp-read-tail-run, under
+`bin/heavy-lock` HEAVY_MEM_GIB=10, 6 threads): the regression at `b51918e6e` over the 3,569 recorded own passes, the 73 rows and the
+files the rules aim at ([[assume]], static_assert messages, __builtin_strlen, #line, deprecated, member pointer casts), 3,654 files:
+15 gained, the dg negative control (dr2082-vs-dr1423) failing as it must, 6 lost -- three to the read's 300 s cap under the host's
+load (abi/mangle41.C, cpp1z/constexpr-asm-3.C, cpp2a/concepts-pr67774.C) and three to the rules, fixed at `e7d4d8dd5`: ext/type_pack_element2.C
+(a written negative index stays "negative" outside a substitution), cpp2a/nontype-class25.C (a parameter declared with the class
+itself is judged at its declaration alone, not again at each use), cpp23/attr-assume8.C (no assume clause holding a statement
+expression is parsed: its label stays unparsed for the goto check). The rerun at `e7d4d8dd5` of what the fixes reach (the 15, the
+6, every assume and __type_pack_element file, every cpp2a, cpp23, cpp26 and ext file of the list: 734 files): 15 gained, 0 lost
+but four read timeouts under the load (the three above and cpp23/elision3.C), rerun together (abi/mangle41.C, cpp1z/constexpr-asm-3.C,
+cpp23/elision3.C pass) and cpp2a/concepts-pr67774.C alone (a pass, 250 s).
+
 n/a candidates (GCC's own rules or recovery, the standard requiring another outcome or none; for the user):
 - cpp0x/implicit15.C: GCC (PR 88122) initializes the base of an inherited C-variadic constructor B(...) by A() with no arguments,
   ambiguous with A(...), so B(...) is deleted and `b{3}` a "use of deleted function"; [class.inhctor.init]/1 initializes the base by
