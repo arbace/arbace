@@ -13240,3 +13240,72 @@ deferred), name-independent-decl6, pack-indexing2, unevalstr2, concepts-decltype
 lambda-uneval2, spaceship-eq15, explicit-obj-lambda11/12/13, constexpr-new3, memfriend7, attr-no-dangling7, inherit/pr97268,
 cpp0x/pr47416.C, constexpr-ref12, alias-decl-67, nontype25, parse/crash13.C, crash73.C, cpp23/ext-floating12.C (the read's
 timeout)).
+
+## As built: cpp-sema-inst, the checks of templates' instantiations (2026-11-29; branch `cpp-sema-inst-1129` from mac/next `601148449`)
+
+One of three parallel agents over the read stage's counted dg rows at 0.958 (3,698 own passes; about 450 clang passes left, 53
+clang fails); this one the checks made when a class or function template is instantiated: the members declared with a class
+template's specialization, instantiated bodies, explicit specializations after a use or in another namespace. Each rule from the
+standard's text (GCC's messages for their words only), the checker's alone, in arbace/cpp/sema.ae, arbace/cpp/template.ae,
+arbace/repr/cpp/diag.ae and arbace/repr/cpp/parse.ae:
+
+- Members of a specialization ([temp.inst]/3): an ill-formed data member, typedef or alias of a main file's class template's
+  specialization -- one of the errors an instantiation reports, sema's cx-inst-member-error? (a qualifier of no class, an
+  ill-formed compound type, packs of different lengths, a mutable const, void as a nested-name-specifier, a pointer to member
+  for a pointer parameter) -- is reported at the member, the member dropped and the instantiation going on to the next one
+  (cx-member-recover!; before, the first member's error ended the class and the others were lost: template/pr54858.C's twelve
+  members); a typedef's or alias's type rethrows such an error as a variable's did, so `typedef add_ref<FC>::type t;` reports
+  add_ref<FC>'s `T& type` (template/pr51199.C, [dcl.fct]/6); a member declared `typedef typename X<A>::M N;` judges M's access in
+  the specialization's context, every base known ([class.access]/1-2, [class.protected]/1: template/typedef22.C's protected
+  B<char>::M in A<int> : B<int>); `typename T::X` of T = void in a specialization's member is "'void' is not a class, struct, or
+  union type" too ([basic.lookup.qual.general]/1: template/sfinae-dr1227.C's A<void>, a hard error outside h's immediate context).
+- Non-type template arguments ([temp.arg.nontype]/1 with [expr.const]/12): `&C::m` of a non-static data member for a pointer
+  parameter is a pointer to member, which no conversion makes a pointer (template/pr54858.C); a variable of arithmetic or
+  enumeration type named for a pointer parameter (template/nontype21.C's Something<xyz> of `extern char const xyz;`), the base
+  dropped and reported at its base-specifier.
+- Bases ([class.derived.general]/2): a base-specifier resolved to a type that is no class -- a specialization's
+  `decltype(*foo((T*)0))` of type wrap<int>&, a T bound to int -- is GCC's "base type ... fails to be a struct or class type", at
+  the base-specifier, the base dropped (cx-non-class-base!; cpp0x/decltype37.C).
+- Elaborated type specifiers ([dcl.type.elab]/6 with [basic.lookup.elab]/1): `enum I::t` whose name is a typedef or a class, in an
+  instantiated body (template/error16.C) or anywhere, GCC's "using typedef-name ... after 'enum'"; a substitution's failure there.
+- Explicit specializations: [temp.expl.spec]/7, a member function of a class template's implicit specialization specialized after
+  a use the unit's analyzed code makes before it (a variable's initializer, a body that is no template's specialization's), GCC's
+  "specialization of ... after instantiation" (template.ae's explicit-member-spec! keeps the specialization's first token,
+  `pending` compares each analyzed user's; template/spec31.C); a member class template's explicit specialization named through an
+  alias-declaration of its class, `template <> struct S::foo<int>` in N::M of `using S = ::N::S;`, is in another namespace than
+  the class's (parse.ae, the alias's target; template/spec41.C).
+- Member templates' signatures ([temp.inst]/3 with [temp.deduct.general]/8): a decltype operand of a member function template
+  of a specialization that names none of the member template's own parameters nor a function parameter was instantiated with the
+  class's declaration, so its sure error is the program's, reported when the signature is substituted (sema's *cx-subst-own*,
+  cx-member-tmpl-hard-error?); with [expr.prim.id.general]/3, an implicit object member function named by a qualified name and
+  called with no object where no enclosing class is its class or derives from it, unevaluated operands too, GCC's "cannot call
+  member function ... without object" (cpp0x/decltype39.C's `decltype(T::fun())` in has_static<test>).
+- Alias templates ([temp.alias]/2): a specialization's defining-type-id substituted outside a substitution into an ill-formed
+  type -- a member a complete class surely lacks, a qualifier of no class -- is reported at the alias template's declaration
+  (cpp0x/alias-decl-70.C's meow<int> of `typename enable_if<sizeof(X) == 0, R>::type`).
+
+The rows that pass by the own front end now (the dm tool, every expected line and no other): test/cpp/sema-pass-inst.txt, 11.
+
+Checks (the worktree's .tmp/bin/dm, a file's diagnostics with the checker's refusals; .tmp/bin/run, a dg-error run of
+`--front native --only LIST` from a detached worktree of the head, .tmp/worktrees/cpp-sema-inst-run, under `bin/heavy-lock`
+HEAVY_MEM_GIB=10, compared with the record by .tmp/bin/cmp): per rule its rows and probes of the valid forms beside the invalid ones
+(.tmp/p/: a use after the specialization, an unused member specialized; `B::f()` in a member of a class derived from B, a static
+member's call; `decltype(*(T*)0)` bases; `enum B::E` of an enumeration; A4<int>'s accessible B2<T>::M). By the user's word (no
+full regression on a branch; the integration's combined one counts) the targeted check alone: the 11 rows and the 1,773 recorded
+own passes the rules can reach (every one naming `template`, "without object", a qualified call or a decltype base), with the dg
+negative control.
+
+Left in the area (read, not done; each its cause): template/error42.C (a class template of unnamed parameters never instantiated,
+its friend's body: a hypothetical class instantiation, cpp-sema-body's kind); template/array15.C (a member's bound naming a const
+static data member declared alone: the evaluator reads it, no refusal reaches cx-field-bound-error); cpp1z/static2.C and the like
+(a specialization made while an argument is incomplete is provisional, made again once it is complete, so `T::x` of the
+incomplete B is never refused); template/error19.C (`U::x()` of U = P<S>, a specialization surely without a definition, refused
+"an incomplete class template" without a rule: the same refusal also meets mere naming, `P<K>* p`); template/dtor7.C (the
+destructor-name rule of cpp-read-indep not reached for `t.~A()` of an ambiguous A); cpp0x/variadic112.C (its line-13 explanation:
+B<A>'s member record lost before the substitution reads it); cpp0x/alias-decl-4.C (an alias template's recursive specialization),
+cpp0x/alignas10.C (an alignas pack expansion of a member template), template/fn-ptr3b.C (a class NTTP braced from a function
+template's name), cpp0x/variadic103.C (a pack expansion in a variable's parenthesized initializer). Rows of the other areas met:
+template/access43.C (an out-of-class definition's parameter type found in a private base: the access of member types in
+function parameter types, not judged for any class); cpp23/explicit-obj-diagnostics11.C (explicit object member functions called
+without object); template/crash104.C, cpp0x/variadic-alias6.C, template/spec8.C, template/nested3.C, other/error35.C,
+parse/crash36.C, template/crash70.C (clang fails them too: the deferred rows' agent); template/non-dependent26.C already passes.
