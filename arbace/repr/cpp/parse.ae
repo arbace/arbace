@@ -211,6 +211,23 @@
   statement's body and a lambda's resets it): a compound statement there ends at an `else`."
   false)
 
+(declare uneval-str-check!)
+
+(def ^:private std-later-names
+  "cpp-sema-rest3: names of the standard library first declared by a later standard than C++98 (C++11 and on), with the year of
+  that standard: GCC's std_name_hint table's dialects (gcc/cp/name-lookup.cc), the names the unit's earlier headers cannot declare."
+  {"array" 2011 "tuple" 2011 "unordered_map" 2011 "unordered_set" 2011 "unordered_multimap" 2011 "unordered_multiset" 2011
+   "shared_ptr" 2011 "unique_ptr" 2011 "weak_ptr" 2011 "make_shared" 2011 "forward_list" 2011 "thread" 2011 "mutex" 2011
+   "condition_variable" 2011 "future" 2011 "promise" 2011 "atomic" 2011 "function" 2011 "regex" 2011 "initializer_list" 2011
+   "make_unique" 2014 "shared_timed_mutex" 2014 "exchange" 2014 "integer_sequence" 2014
+   "string_view" 2017 "optional" 2017 "variant" 2017 "any" 2017 "byte" 2017 "shared_mutex" 2017 "apply" 2017
+   "span" 2020 "jthread" 2020 "source_location" 2020 "format" 2020})
+
+(def ^:dynamic *fconcepts*
+  "cpp-sema-rest3: -fconcepts given (native.ae's parse-file), which takes an abbreviated function template's placeholder parameter
+  below C++20 as GCC does."
+  false)
+
 (def ^:dynamic *exec-latin1*
   "cpp-read (2026-11-22): the ordinary literals' encoding is ISO-8859-1 (-fexec-charset=ISO-8859-1, the dg check's own front end
   given the test's option, arbace.repr.cpp.native): a character past U+00FF has no code unit, [lex.ccon]/3, [lex.string]/10
@@ -605,6 +622,8 @@
   [^P p ^long i]
   (let [diag? (and (not (skim? p)) (main-tok? p (ix p)))
         j0 (ix p)
+        ;; (cpp-sema-rest3: the unevaluated-string's escapes, C++26's [over.literal]/1 with [lex.string.uneval])
+        _ (uneval-str-check! p j0 true)
         pieces (loop [acc []]
                  (let [^T t (cur p)]
                    (if (and (#{:str :udls} (tk t)) (or (empty? acc) (identical? :str (tk (tok-at p (dec (ix p)))))))
@@ -1048,6 +1067,13 @@
                           :else nil)))
               a (if (accept! p "...") (assoc a :pack true) a)
               out (conj out a)]
+          ;; (cpp-sema-rest3: before C++11 a `>>` lexeme is the shift operator alone, [temp.names]/3 of C++03 (C++11's N1757 splits
+          ;; it): after a type argument, closing the list by its first `>` is GCC's "'>>' should be '> >' within a nested template
+          ;; argument list" ("spurious '>>'" at the outermost); template/double-greater-than-fixit.C's `foo<foo<int>> i;` in C++98,
+          ;; template/error10.C -- an expression argument's `>>`, `B<256 >> 4>`, the shift GCC reads, not judged)
+          (when (and (< (.-year p) 2011) (#{:type :tmpl} (:k a)) (not (skim? p)) (main-tok? p (ix p)) (nil? (gt-lexeme-at p 0))
+                     (let [^T t (nxt p 0) ^T n (nxt p 1)] (and (t= t ">") (.-glue t) (= 2 (.-n t)) (t= n ">"))))
+            (soft-diag! p (ix p) "'>>' should be '> >' within a nested template argument list"))
           (cond (accept! p ",") (recur out)
                 (gt-close! p) out
                 :else (perr p "a template argument list"))))))]
@@ -1513,7 +1539,12 @@
   [^P p]
   (let [r (tentatively p (fn [p]
                            (adv! p)
-                           (let [r (tp-param-clause! p false)]
+                           (let [r (if (and (>= (.-year p) 2023) (is? p "auto") (is-at? p 1 "{"))
+                                     ;; (cpp-sema-rest4: C++23's `auto{x}`, a functional cast (P0849R8, [expr.type.conv]/1): no
+                                     ;; parameter-declaration begins `auto {`, so the parentheses are an initializer,
+                                     ;; [dcl.ambig.res]/1; cpp23/auto-fncast13.C's `int v2 (auto{42});`)
+                                     :false
+                                     (tp-param-clause! p false))]
                              (if (= r :ambig)
                                (if (not (is? p ")"))
                                  :false
@@ -1804,8 +1835,19 @@
                                  ;; -pedantic-errors; an index of floating type "array index in initializer is not an integral constant-
                                  ;; expression"; ext/desig9.C, desig8.C)
                                  (when (and (not (skim? p)) (main-tok? p s))
-                                   (if (and (identical? :num (.-k n)) (t= (tok-at p (+ (long s) 2)) "]") (re-find #"[.eEpP]" (.-s n)) (not (re-find #"^0[xX][0-9a-fA-F]+$" (.-s n))))
+                                   (cond
+                                     (and (identical? :num (.-k n)) (t= (tok-at p (+ (long s) 2)) "]") (re-find #"[.eEpP]" (.-s n)) (not (re-find #"^0[xX][0-9a-fA-F]+$" (.-s n))))
                                      (soft-diag! p s "array index in initializer is not an integral constant-expression")
+                                     ;; (cpp-sema-rest4: the GCC manual's "Designated Initializers", the index a constant expression:
+                                     ;; a variable named alone that is neither constexpr nor const ([expr.const]/4: not usable in
+                                     ;; constant expressions), GCC's "array index in initializer is not an integer constant
+                                     ;; expression", at the index; cpp0x/desig4.C's `[INDEX1] = ...` of `int INDEX1 = 0;`)
+                                     (and (identical? :id (.-k n)) (t= (tok-at p (+ (long s) 2)) "]")
+                                          (let [e (lookup (scope p) (.-s n))]
+                                            (and (map? e) (= :var (:k e)) (not (:enumerator e)) (not (:constexpr e)) (not (:tparam e))
+                                                 (map? (:ty e)) (not (:c (:ty e))) (not (#{:lr :rr} (:t (:ty e)))))))
+                                     (soft-diag! p (inc (long s)) "array index in initializer is not a constant expression")
+                                     :else
                                      ;; (a declaration under __extension__ spared, as GCC's pedwarns are: ext/desig2.C)
                                      (when-not (loop [i (dec (long b)) k 0]
                                                  (if (or (neg? i) (> k 64))
@@ -1838,7 +1880,9 @@
 (defn- class-ent-of
   "The class entity a type names (through a typedef or an alias), or nil."
   [t]
-  (when (#{:n :elab} (:t t))
+  ;; (cpp-sema-rest3: an unnamed class's too, an anonymous union member's type, whose designated member its list's semantic `field`
+  ;; names: cpp2a/desig21.C's `A non = { .c = "c++" };`)
+  (when (#{:n :elab :unnamed} (:t t))
     (let [e (:ent t)]
       (cond (:fields e) e
             (:fields (:target e)) (:target e)
@@ -2918,7 +2962,8 @@
           (let [ty (binding [*tdef-ctx* "in casts"] (parse-type-id p :cast))
                 ;; (h-cpp-read: a cast's type-id holds no placeholder type, [dcl.spec.auto.general]/5: GCC's "expected
                 ;; primary-expression")
-                _ (when (some #(= :auto (:t %)) (tree-seq map? (comp vector :of) ty))
+                ;; (cpp-sema-rest4: a function type's return type among them, `(auto(*)())(&foo)`, cpp1y/pr60332.C)
+                _ (when (some #(= :auto (:t %)) (tree-seq map? #(remove nil? [(:of %) (when (= :f (:t %)) (:r %))]) ty))
                     (soft-diag! p (inc b) (str "expected primary-expression before '" (ts (tok-at p (inc b))) "'")))]
             (expect! p ")")
             (if (is? p "{")
@@ -3666,18 +3711,29 @@
     (cond
       (and (is? p "[") (is-at? p 1 "["))
       (do (adv! p) (adv! p)
-          (when (and (is? p "using") (identical? :id (tk (nxt p 1))) (is-at? p 2 ":")) (adv! p) (adv! p) (adv! p))
+          ;; (cpp-sema-rest4: [dcl.attr.grammar]/4-5, an attribute-token's or attribute-namespace's identifier may be spelled as a
+          ;; keyword or an alternative token (`[[ using bitand: bitor, xor]]`), and an attribute-list after an attribute-using-prefix
+          ;; holds no attribute-scoped-token: GCC's "attribute using prefix used together with scoped attribute token", at the
+          ;; token; cpp1z/gen-attrs1.C)
+          (let [word? (fn [^T t] (or (identical? :id (.-k t)) (identical? :kw (.-k t))
+                                     (and (identical? :punct (.-k t)) (some #{(.-s t)} (vals alt-ops)) (> (.-n t) (count (.-s t))))))
+                upre (when (and (is? p "using") (word? (nxt p 1)) (is-at? p 2 ":")) (adv! p) (adv! p) (adv! p) true)]
           (let [out (loop [out out]
                       (cond
                         (and (is? p "]") (is-at? p 1 "]")) (do (adv! p) (adv! p) out)
                         (is? p ",") (do (adv! p) (recur out))
-                        (or (id? p) (identical? :kw (tk (cur p))))
+                        (word? (cur p))
                         (let [b (ix p)
-                              ns? (and (is-at? p 1 "::") (or (identical? :id (tk (nxt p 2))) (identical? :kw (tk (nxt p 2)))))
+                              ns? (and (is-at? p 1 "::") (word? (nxt p 2)))
+                              _ (when (and upre ns? (not (skim? p)) (main-tok? p b))
+                                  (soft-diag! p b "attribute using prefix used together with scoped attribute token"))
                               nsname (when ns? (ts (cur p)))
                               assume-expr (volatile! nil)]
                           (adv! p) (when ns? (adv! p) (adv! p))
                           (let [args? (is? p "(")]
+                            ;; (cpp-sema-rest3: an unevaluated-string, C++26's [dcl.attr.deprecated]/1, [dcl.attr.nodiscard]/1)
+                            (when (and args? (nil? nsname) (#{"nodiscard" "deprecated"} (ts (tok-at p b))))
+                              (uneval-str-check! p (inc (ix p))))
                             ;; (h-cpp-read: nodiscard's and deprecated's argument is a string-literal, [dcl.attr.nodiscard]/1,
                             ;; [dcl.attr.deprecated]/1: GCC's "expected string-literal")
                             (when (and args? (nil? nsname) (#{"nodiscard" "deprecated"} (ts (tok-at p b)))
@@ -3765,7 +3821,7 @@
                                                                                    @assume-expr (assoc :_assume @assume-expr))))
                                      out))))
                         :else (perr p "an attribute")))]
-            (recur out)))
+            (recur out))))
       (and (or (is? p "__attribute__") (is? p "__attribute")) (is-at? p 1 "("))
       (do (adv! p) (expect! p "(") (expect! p "(")
           (let [out (loop [out out]
@@ -4109,6 +4165,13 @@
             ;; noexcept-specifier's: the checker evaluates it, [dcl.fct.spec]/3)
             (= s "explicit") (let [i (ix p)] (adv! p)
                                  (when (is? p "(")
+                                   ;; (cpp-int4: C++20's explicit-specifier takes a constant-expression, [dcl.fct.spec]/4: a lone
+                                   ;; simple type keyword, `explicit(int)`, is none, GCC's "expected primary-expression before
+                                   ;; 'int'"; cpp2a/explicit2.C line 11)
+                                   (when (and (>= (.-year p) 2020) (not (skim? p)) (main-tok? p (inc (long (ix p))))
+                                              (contains? builtin-kws (.-s ^T (tok-at p (inc (long (ix p))))))
+                                              (is-at? p 2 ")"))
+                                     (soft-diag! p (inc (long (ix p))) (str "expected primary-expression before '" (.-s ^T (tok-at p (inc (long (ix p))))) "'")))
                                    (let [ob (ix p)
                                          x (when (and *full-headers* (not (skim? p)))
                                              (tentatively p (fn [p] (adv! p) (let [x (with-gt p true (parse-expr p))] (when (is? p ")") x)))))]
@@ -4137,6 +4200,9 @@
                   (pedantic-diag! p (ix p) "ISO C++ does not support '__int128'"))
                 (adv! p) (recur ds (conj words s)))
             (and (= s "auto") (not has-type)) (do (adv! p) (recur (assoc ds :type (if (< (.-year p) 2011) {:t :b :w ["int"]} {:t :auto}) :auto-i (last-ix p)) words))
+            ;; (cpp-int4: before C++11 auto is a storage-class-specifier, [dcl.stc]/1-2 of C++03, so it may follow the type, a
+            ;; class-specifier's among them: `struct OK10 { int a; } auto ok10 = { 0 };` at block scope; parse/semicolon3.C line 54)
+            (and (= s "auto") has-type (< (.-year p) 2011)) (do (adv! p) (recur ds words))
             ;; (n-cpp-concepts: `C const auto`, the placeholder after its cv-qualifier, the error given at C: the auto taken)
             (and (= s "auto") (:bare-concept ds)) (do (adv! p) (recur (dissoc ds :bare-concept) words))
             (and (= s "__auto_type") (not has-type)) (do (adv! p) (recur (assoc ds :type {:t :auto}) words))
@@ -4153,6 +4219,11 @@
                   (do (seek! p save) (let [qn (parse-name p :parse)] (recur (assoc ds :type {:t :n :s (name-str p qn)}) words)))
                   (do (seek! p save) (adv! p)
                       (unclosed-paren! p)
+                      ;; (cpp-sema-rest3: before C++20 a lambda-expression is no unevaluated operand, [expr.prim.lambda]/2 of C++17:
+                      ;; GCC's "lambda-expression in unevaluated context only available with '-std=c++20'", a decltype's operand that
+                      ;; starts with one (sema's own rule judges sizeof's and noexcept's); cpp0x/lambda/lambda-uneval2.C)
+                      (when (and (< (.-year p) 2020) (is-at? p 1 "[") (not (is-at? p 2 "[")) (not (skim? p)) (main-tok? p (inc (ix p))))
+                        (soft-diag! p (inc (ix p)) "lambda-expression in unevaluated context only available with '-std=c++20'"))
                       (let [ob (ix p)]
                         ;; (h-cpp-read: decltype's operand is an expression, [dcl.type.decltype]/1: none, or a keyword that
                         ;; begins none, is GCC's "expected primary-expression")
@@ -4287,6 +4358,18 @@
                                              (nil? (:args (nth ps (- n 2)))) (type-ent? (:q qn)) (not (:tparam (:q qn)))
                                              (id? p) (not (skim? p)) (main-tok? p save))
                                     (soft-diag! p save (str "'" (name-str p qn) "' names the constructor, not the type"))))
+                                ;; (cpp-sema-rest3: before C++20, a namespace-scope declaration's decl-specifier naming a member type of a
+                                ;; template-id whose arguments name a template parameter -- an out-of-class static data member's definition,
+                                ;; its declarator-id after it, so no current instantiation yet -- needs typename, [temp.res]/3 of C++17:
+                                ;; GCC's "need 'typename' before 'A<T>::B' because 'A<T>' is a dependent scope", parse/error36.C's
+                                ;; `template <class T> A<T>::B A<T>::b;`; the declaration taken all the same)
+                                (when (and (= ctx :top) (< (.-year p) 2020) (not (skim? p)) (main-tok? p save) (id? p)
+                                           (= 2 (count (:parts qn))) (not (:friend ds)) (not (:typedef ds))
+                                           (let [f (first (:parts qn))]
+                                             (and (:args f) (:ab f) (:ae f)
+                                                  (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
+                                                        (range (long (:ab f)) (inc (long (:ae f))))))))
+                                  (soft-diag! p save (str "need 'typename' before '" (name-str p qn) "' because '" (:s (first (:parts qn))) "' is a dependent scope")))
                                 ;; (cpp-read-tail2: before C++20, [temp.res.general]/3 (C++17 [temp.res]/3), a qualified name whose
                                 ;; nested-name-specifier is a dependent template-id -- `A<T>::B`, no member of the current
                                 ;; instantiation -- names a type only after typename, wherever the primary template's member B
@@ -4435,6 +4518,16 @@
                                (nil? (sc/find-in (stv p ROOT) (:s f) true)) (nil? (sc/find-in (stv p ROOT) (:s f) false))
                                (not (declared-at-top-in-main? p (:s f))))
                       (soft-diag! p (long (:i f)) (str "'::" (:s f) "' has not been declared"))))
+                  ;; (cpp-sema-rest3: and std's, for the library's names of a later standard than the unit's -- [namespace.std] with the
+                  ;; headers of the unit's standard, which declare none of them: GCC's "'array' is not a member of 'std'" ("... is only
+                  ;; available from C++11 onwards", its std_name_hint table); lookup/missing-std-include-8.C in C++98)
+                  (let [l (peek (:parts qn)) q (:q qn)
+                        since (get std-later-names (:s l))]
+                    (when (and since *full-headers* (not (skim? p)) (= 2 (count (:parts qn))) (not (:g qn)) (nil? (:ent qn)) (:i l)
+                               (< (.-year p) (long since)) (main-tok? p (long (:i l)))
+                               (map? q) (= :ns (:k q)) (:scope q) (= "std" (:name q))
+                               (nil? (sc/find-in (:scope q) (:s l) true)) (nil? (sc/find-in (:scope q) (:s l) false)))
+                      (soft-diag! p (long (:i l)) (str "'" (:s l) "' is not a member of 'std'"))))
                   ;; (cpp-rind: a name qualified by a namespace that declares no such member, its inline namespaces' and nominated
                   ;; ones' aside: GCC's "'A::nonexistent' has not been declared", at the name; diagnostic/undeclared1.C)
                   (let [l (peek (:parts qn)) q (:q qn)]
@@ -4923,10 +5016,24 @@
                  (if (is-at? p 1 "[")
                    out
                    (do (adv! p)
+                       ;; (cpp-sema-rest4: [dcl.array]/4, an array's element type is no array of unknown bound: a bound omitted
+                       ;; after the first, `double[][]`, GCC's "multidimensional array must have bounds for all dimensions except
+                       ;; the first", at the bound; other/array1.C)
+                       (when (and (is? p "]") (seq out) (:a (peek out)) (not (skim? p)) (main-tok? p (dec (ix p))))
+                         (soft-diag! p (dec (ix p)) "multidimensional array must have bounds for all dimensions except the first"))
                        (let [s0 (ix p)
                              x (if (is? p "]") nil (if (skim? p) (do (skip-until! p #{"]"}) nil) (with-gt p true (parse-expr p))))
                              ;; a skimmed bound's text (an aggregate's initialization asks the bound: arbace.repr.cpp.sema)
                              sn (when (and (nil? x) (> (ix p) s0)) (tok-text p s0 (dec (ix p))))
+                             ;; (cpp-sema-rest4: a type-id's bound, which no node of the tree keeps, an unqualified name no lookup
+                             ;; finds, [basic.lookup.unqual]/1 with [expr.prim.id.unqual]: GCC's "'i' was not declared in this
+                             ;; scope", at the name, as arbace.repr.cpp.diag/undeclared reports a declaration's; parse/crash47.C's
+                             ;; compound literal `(int[i]) { 0 }`)
+                             _ (when (and (= mode :abstract) (map? x) (not (skim? p)) (not *tentative*))
+                                 (let [y (loop [y x] (if (and (= "ParenExpr" (:kind y)) (= 1 (count (:inner y)))) (recur (first (:inner y))) y))]
+                                   (when-let [[off nm tpl] (when (= "DeclRefExpr" (:kind y)) (:_undecl y))]
+                                     (when-not tpl
+                                       (soft-diag! p s0 (str "'" nm "' was not declared in this scope"))))))
                              e (ix p)]
                          (expect! p "]")
                          (aset lastx 0 (last-ix p))
@@ -4935,7 +5042,13 @@
                                       ;; a qualified declarator-id naming a member function (Sema::isDeclaratorFunctionLike)
                                       (and qcls (= :fn (:k (sc/find-in (:scope qcls) (:s (peek (:parts name)))))))
                                       (is-function-declarator? p)))
-                 (let [f (parse-fn-suffix p)] (aset lastx 0 (last-ix p)) (recur (conj out f)))
+                 (let [;; (cpp-sema-rest4: [dcl.array]/1, an array's element type is no function type: a parameter list after
+                       ;; an array's bound, `int a2[]();`, GCC's "declaration of 'a2' as array of functions", at the name;
+                       ;; cpp2a/paren-init11.C)
+                       _ (when (and (seq out) (:a (peek out)) (not (skim? p)) (main-tok? p (ix p)))
+                           (soft-diag! p (or (when name (some-> (peek (:parts name)) :i long)) (ix p))
+                                       (str "declaration of '" (or (some-> name :parts peek :s) "") "' as array of functions")))
+                       f (parse-fn-suffix p)] (aset lastx 0 (last-ix p)) (recur (conj out f)))
                  :else out)))
         ;; (cpp-rt-own: a namespace's member defined outside it, `fs::path fs::absolute(const path& p)` at the global namespace
         ;; (fs an alias of std::filesystem): the rest in the namespace's scope, then its enclosing ones (arbace.repr.cpp.scope/lookup))
@@ -5147,6 +5260,11 @@
                           ;; cpp1y/lambda-generic-variadic2.C)
                           (and *lambda-params* (< (.-year p) 2014))
                           (soft-diag! p (long (:auto-i ds)) "use of 'auto' in lambda parameter declaration only available with '-std=c++14' or '-std=gnu++14'")
+                          ;; (cpp-sema-rest3: an abbreviated function template's placeholder parameter is C++20's ([dcl.fct]/22, P1141R2):
+                          ;; before it GCC's pedwarn "use of 'auto' in parameter declaration only available with '-std=c++20' or
+                          ;; '-fconcepts'", an error under -pedantic-errors; cpp0x/auto3.C's `void bar(auto i)` in C++11)
+                          ;; (cpp-sema-inst (6), merging cpp-sema-rest4: the pedwarn given once the declarator is read, below, an
+                          ;; `auto` before a trailing return type being no placeholder)
                           (some? *auto-params*) (.add ^ArrayList *auto-params* (long (:auto-i ds)))
                           :else nil))
                 d (parse-declarator p :either)
@@ -5157,6 +5275,22 @@
                     (when (and (:f s0) (or (:const m) (:volatile m) (:ref m)) (empty? (:ptrs d)) (nil? (:nested d))
                                (= 1 (long *param-depth*)) (not (skim? p)) (main-tok? p (long (:b d))))
                       (soft-diag! p (long (:b d)) "a parameter of function type cannot have a cv-qualifier or ref-qualifier ('const' qualifier)")))
+                ;; (cpp-sema-rest4: [dcl.fct]/2, a declarator with a trailing return type, `auto(int) -> char`, makes the auto no
+                ;; placeholder of the parameter (its type char(int), adjusted to a pointer), so no abbreviated template's parameter,
+                ;; [dcl.fct]/22: taken out again; cpp23/auto-fncast13.C's f1 and f9)
+                _ (when (and (some? *auto-params*) (= :auto (:t base)) (:auto-i ds)
+                             ;; (a trailing return type with no placeholder of its own: `auto fp() -> auto` stays one, abbrev-fn3.C)
+                             (some #(some (fn [sf] (when-let [tr (:trailing sf)]
+                                                     (not-any? (fn [t] (#{:auto :dta} (:t t)))
+                                                               (tree-seq map? (fn [t] (remove nil? [(:of t) (:r t)])) tr))))
+                                          (:sufs %))
+                                   (name-chain d)))
+                    (.remove ^ArrayList *auto-params* (Long/valueOf (long (:auto-i ds)))))
+                ;; (cpp-sema-rest3's pedwarn, after the declarator: a placeholder parameter still one -- cpp0x/trailing12.C's `auto
+                ;; (*)(int) -> R` in C++11 none, [dcl.fct]/2)
+                _ (when (and (some? *auto-params*) (= :auto (:t base)) (:auto-i ds) (< (.-year p) 2020) (not *fconcepts*)
+                             (.contains ^ArrayList *auto-params* (Long/valueOf (long (:auto-i ds)))))
+                    (pedantic-diag! p (long (:auto-i ds)) "use of 'auto' in parameter declaration only available with '-std=c++20' or '-fconcepts'"))
                 ;; (cpp-decl2: [dcl.inline]/1, no inline parameter: GCC's "'var31' declared as an 'inline' parameter")
                 _ (when (and (:inline ds) (not (skim? p)) (main-tok? p (long (:b ds))))
                     (when-let [pn (:s (last (:parts (:name (last (name-chain d))))))]
@@ -5296,6 +5430,8 @@
                            ;; prints leaves out, [dcl.fct]/5, and its variable keeps: the code generator's sema; a :_ key, the
                            ;; tree compared with clang's unchanged)
                            (and (:c ty) (not (#{:a :f} (:t ty)))) (assoc :_const true)
+                           ;; (cpp-sema-rest3: and volatile, for the checker's variable alike)
+                           (and (:v ty) (not (#{:a :f} (:t ty)))) (assoc :_volatile true)
                            ;; (cpp-singles: an erroneous parameter, its name declared by nothing, parse-decl-specs's :bad-types)
                            (:bad-types ds) (assoc :_badtypes true)))
                 ;; (cpp-diag-b, round 2: [dcl.fct]/? with [basic.scope.param]: two parameters of one clause named alike, GCC's
@@ -5587,6 +5723,15 @@
                            (not= tn (some-> (:target te) :name))
                            (or (not alone) qual? (identical? te (sc/find-in (sc/decl-scope (scope p)) tn true))))
                   (soft-diag! p (long (:i lp)) (str "using typedef-name '" tn "' after '" kw "'")))
+              ;; (cpp-sema-rest4: [basic.lookup.elab]/1, an elaborated-type-specifier's lookup is type-only, so a namespace of its
+              ;; name is not found and `struct N*` in a declaration declares the class N in the scope, [dcl.type.elab]/3, which
+              ;; conflicts with that namespace, [basic.scope.scope]/4: GCC's "'struct N' redeclared as different kind of entity",
+              ;; at the name; parse/crash38.C)
+              _ (when (and (not alone) qn (= 1 (count (:parts qn))) (not (:g qn)) tn (nil? (:args lp)) (not (skim? p))
+                           (#{"struct" "class" "union"} kw) (main-tok? p (long (:i lp)))
+                           (= :ns (:k (sc/find-in (sc/decl-scope (scope p)) tn true)))
+                           (= :ns (:k (sc/find-in (sc/decl-scope (scope p)) tn false))))
+                  (soft-diag! p (long (:i lp)) (str "'" kw " " tn "' redeclared as different kind of entity")))
               ;; (cpp-read, 2026-11-22: [dcl.type.elab]/2, an elaborated-type-specifier naming an alias template's
               ;; specialization: GCC's "using alias template specialization 'X<int>' after 'struct'", at the name)
               _ (when (and lp (:args lp) e (= :type (:k e)) (:tmpl e) (not (:tag e)) (not (:class e)) (not (:tparam e)) (not (:inj e))
@@ -6152,6 +6297,14 @@
                 (and qn ce (type-ent? (:ent qn)) (= (:name (:ent qn)) (:name ce)) (= 1 (count (:parts qn))) (nil? (:args (peek (:parts qn)))) (not (or (in-template? p) (dep-this? p))))
                 {:delegatingInit {:qualType (name-str p qn)}}
                 :else {:baseInit {:qualType (if qn (name-str p qn) "decltype")}})
+          ;; (cpp-sema-rest4: [class.base.init]/2, a mem-initializer-id names the constructor's class, a non-static data member of it
+          ;; or a direct or virtual base: an identifier no member of the class declares and no type, GCC's "class 'D' does not have
+          ;; any field named 'integer'", at the name; outside templates, a class whose members the parser knows; parse/saved1.C)
+          _ (when (and (:anyInit who) ce (some? (:fields ce)) (not (in-template? p)) (not (dep-this? p)) (not (skim? p)) (main-tok? p mb)
+                       (nil? (:ent qn)) (= 1 (count (:parts qn))) (not (:g qn)))
+              (let [nm (name-plain qn)]
+                (when (and (string? nm) (not (some #{nm} (:fields ce))) (not (anon-path ce nm)))
+                  (soft-diag! p mb (str "class '" (or (:name ce) "<unnamed>") "' does not have any field named '" nm "'")))))
           ;; (cpp-ce3: its range, the checker's place of its constructor call's errors; a private key, no tree check reads it)
           out (conj out (merge {:kind "CXXCtorInitializer" :inner [x] :_range (rng p mb (last-ix p))} (assoc who :_mb mb)))]
       (if (accept! p ",")
@@ -6364,6 +6517,12 @@
         _ (when (and tmpl (pos? (long (or (:n tmpl) 0))) (:typedef ds) (not (skim? p)) (main-tok? p b0))
             (soft-diag! p (long (or (first (filter #(t= (tok-at p %) "typedef") (range b0 (ix p)))) b0)) "template declaration of 'typedef'"))
         pre (:tag-node ds)
+        ;; (cpp-sema-rest3: [temp.pre]/5 (C++20 /4), a template-declaration that defines a class declares nothing else: a declarator
+        ;; after the class-specifier, `template <typename> struct A { ... } foldl;`, GCC's "template declaration of 'A<...> foldl'",
+        ;; at the declarator; cpp1y/auto-fn28.C)
+        _ (when (and tmpl (pos? (long (or (:n tmpl) 0))) pre (:completeDefinition pre) (= ctx :top) (not (:typedef ds))
+                     (not (skim? p)) (id? p) (main-tok? p (ix p)))
+            (soft-diag! p (ix p) (str "template declaration of '" (ts (cur p)) "'")))
         base0 (ds-type ds)]
     (cond
       ;; (cpp-indep2: and one whose `;` is missing, GCC's "expected ';' after union definition" inserting it: the anonymous
@@ -6504,7 +6663,12 @@
             [n]))
       :else
       (loop [out (if pre [pre] [])]
-        (let [ctor (and (nil? base0) (ctor-name-here? p (if (= ctx :member) :member :top)))
+        (let [ctor (and (nil? base0) (or (ctor-name-here? p (if (= ctx :member) :member :top))
+                                         ;; (cpp-sema-rest4: in a class its own constructor's name qualified by the class, `foo::foo (int);`,
+                                         ;; [class.qual]/2 naming the constructor; the extra qualification GCC's permerror, below;
+                                         ;; warn/pr26785.C)
+                                         (and (= ctx :member) (ctor-name-here? p :top)
+                                              (= (ts (cur p)) (some-> (class-ctx p) :name)))))
               ;; (cpp-sema-tmpl: [temp.deduct.guide]/3, a deduction-guide is declared in its class template's scope, by its
               ;; unqualified name: `N::A(T) -> N::A<T>;` at the global scope, GCC's "deduction guide 'N::A(T)-> N::A<T>' should have
               ;; been declared inside 'N'", at the declaration; cpp1z/class-deduction9.C)
@@ -6772,7 +6936,10 @@
                                                      (str "'" (or nm "") "' function with trailing return type not declared with 'auto' type specifier")))
                       ;; ([dcl.spec.auto.general]/? : a placeholder is no array's element type: GCC's "'foo' declared as array of
                       ;; 'auto'" / "unable to deduce"; cpp0x/initlist75.C, initlist80.C)
-                      (and (nil? fs) (#{:auto :dta} (:t base0)) (some :a (mapcat :sufs chain)) (not (:typedef ds)))
+                      ;; (cpp-sema-rest3: CWG 2397, a pointer or reference to an array of a placeholder type deduces from the
+                      ;; initializer: the declared entity itself an array alone, its own declarator level's suffix --
+                      ;; cpp23/auto-array2.C's `auto (*p)[3] = &a;`, `auto (&r)[3] = a;`)
+                      (and (nil? fs) (#{:auto :dta} (:t base0)) (some :a (:sufs (last chain))) (not (:typedef ds)))
                       (soft-diag! p ni (str "'" (or nm "") "' declared as array of 'auto'"))
                       ;; ([dcl.fct]/6: a function type with a cv-qualifier-seq or ref-qualifier, named by a typedef, is the type of no
                       ;; non-member function: `FIC f;` at namespace scope or as a friend is GCC's "non-member function 'f' cannot have
@@ -6782,6 +6949,17 @@
                       (and (nil? fs) (not (:typedef ds)) (= 1 (count chain)) (seq (:ptrs d)) (#{:p :lr :rr} (:t (first (:ptrs d))))
                            (let [tt (some-> base0 :ent :ty)] (and (map? tt) (= :f (:t tt)) (re-find #"const|volatile|&" (str (:q tt))))))
                       (soft-diag! p ni (str "forming " (if (= :p (:t (first (:ptrs d)))) "pointer" "reference") " to qualified function type"))
+                      ;; (cpp-sema-rest4: the same rule, [dcl.fct]/6, for a function type with a cv-qualifier-seq or ref-qualifier
+                      ;; written in the declarator, the pointer or reference of a nested declarator applying to it -- `void (*A::*
+                      ;; fp)() const;`, its leftmost `*` the function type's ([dcl.ptr]/1), a pointer to member applied after: GCC's
+                      ;; "qualifiers ... invalid in variable declaration", at the name; other/ptrmem9.C)
+                      (and ni (not (skim? p)) (main-tok? p ni)
+                           (some (fn [[x y]] (let [s (first (:sufs x))]
+                                               (and (:f s) (re-find #"\b(const|volatile)\b|&" (first (str/split (str (:q s)) #"\b(noexcept|throw)\b")))
+                                                    (#{:p :lr :rr} (:t (first (:ptrs y)))))))
+                                 (partition 2 1 chain)))
+                      (soft-diag! p ni (str "function qualifiers invalid in variable declaration (forming "
+                                            (if (= :p (:t (first (:ptrs (second chain))))) "pointer" "reference") " to qualified function type)"))
                       (and (nil? fs) (not (:typedef ds)) (or (#{:top :block} ctx) (and (= ctx :member) (:friend ds)))
                            (empty? (mapcat :ptrs chain)) (empty? (mapcat :sufs chain))
                            (let [tt (some-> base0 :ent :ty)] (and (map? tt) (= :f (:t tt)) (re-find #"const|volatile|&" (str (:q tt))))))
@@ -7723,6 +7901,20 @@
                   late* (fn [f] (cond (= ctx :block) (f)
                                       qcls (in-scope p (sc/new-scope :lookup (scope p) qcls) (f))
                                       :else (with-late* p f)))
+                  ;; (cpp-sema-rest4: [basic.scope.pdecl]/1, a variable's point of declaration is after its complete declarator and
+                  ;; before its initializer, so the initializer names it: `int i = i;`, cpp0x/constexpr-array12.C's `constexpr A a1 =
+                  ;; { 0, a1.ar[0] };` -- a block's or a namespace's unqualified variable, declared here as below, then again with
+                  ;; its initializer's facts)
+                  _ (when (and nm (not field) (#{:block :top} ctx) (nil? (:args lp)) (= 1 (count (:parts qn))) (not (:g qn))
+                               (not (:typedef ds)) (not (:friend ds)) (not= :f (:t ty)) (not (and (:undeclared-type ds) (= ctx :block)))
+                               (not (and tmpl (pos? (long (:n tmpl))))) (or (is? p "=") (is? p "{") (is? p "("))
+                               ;; (not a placeholder's -- auto, decltype(auto), a deduced class type -- whose initializer may not name
+                               ;; it, [dcl.spec.auto.general]/11, [dcl.type.class.deduct]: as before, its name undeclared there)
+                               (not-any? #(or (#{:auto :dta} (:t %)) (and (= :n (:t %)) (:tmpl (:ent %)) (not (:args (peek (:parts (:qn %)))))))
+                                         (tree-seq map? (fn [t] (remove nil? [(:of t) (:r t)])) ty)))
+                      (declare! p (cond-> {:k :var :name nm :ty ty :vat ni}
+                                    (= "static" (:storage ds)) (assoc :static true)
+                                    (= "C" *linkage*) (assoc :clink true))))
                   ib (ix p)
                   [x init] (cond
                              (accept! p "=") [(if (skim? p) (do (skip-init! p (boolean (and tmpl (pos? (long (:n tmpl)))))) nil) (late* #(parse-init-clause p))) "c"]
@@ -7807,7 +7999,22 @@
                   ty (if (and (:constexpr ds) (not field) (not (#{:lr :rr} (:t ty)))) (with-cv ty true nil) ty)
                   ;; (CP294 (a): the declarator's unknown GNU attributes, and the declaration-specifiers' for the first)
                   ga (vec (concat (when (empty? out) (gattrs-in p (long (or (:gb ds) (:b ds))) (dec (long (:b d))))) (gattrs-in p (:b d) (last-ix p))))
-                  n (if field
+                  ;; (cpp-sema-rest4: [dcl.fct]/? (C++23 [dcl.fct]/16), a typedef of function type declares a function, not an object:
+                  ;; `FIC f;` in a class a member function, at namespace scope a function, cv on the function type ignored ([dcl.fct]/9);
+                  ;; its node the function's declaration, the qualifiers in its type -- cpp0x/ref-qual7.C's `F f;` of `typedef void F()
+                  ;; &;`, other/cv_func.C, cv_func4.C)
+                  fnty (when (and nm (nil? x) (nil? bits) (not (:typedef ds)) (not (:friend ds)) (nil? (:args lp)) (#{:member :top :block} ctx)
+                                  (empty? (mapcat :ptrs (name-chain d))) (empty? (mapcat :sufs (name-chain d))) (= 1 (count (:parts qn))))
+                         (let [tt (if (= :n (:t ty)) (or (:ty (:ent ty)) ty) ty)]
+                           (when (and (map? tt) (= :f (:t tt))) tt)))
+                  n (cond
+                      fnty
+                      (node p (if (= ctx :member) "CXXMethodDecl" "FunctionDecl") (:b ds) e
+                            (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt (dissoc fnty :c :v))} :inner (vec (concat (:attrs ds) (:attrs d) as1))
+                                     :_qtmpl (qtmpl-count p qn)}
+                              (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
+                              (:inline ds) (assoc :inline true)))
+                      field
                       (node p "FieldDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
                                      :inner (vec (concat (when bits [bits]) (when x [x]) (:attrs ds) (:attrs d) as1))}
@@ -7815,6 +8022,7 @@
                               bits (assoc :isBitfield true)
                               x (assoc :hasInClassInitializer true)
                               (seq ga) (assoc :_gattrs ga)))
+                      :else
                       (node p "VarDecl" (:b ds) e
                             (cond-> {:name nn :loc (loc p ni) :type {:qualType (qt ty)}
                                      :inner (vec (concat (:attrs ds) (:attrs d) as1 (when x [x])))
@@ -7843,7 +8051,8 @@
                               (and *full-headers* (:q qn) (> (count (:parts qn)) 1) (:i (first (:parts qn))))
                               (assoc :_qual (tok-text p (long (:i (first (:parts qn)))) (dec (long ni))))
                               (seq ga) (assoc :_gattrs ga))))]
-              (when (and nm (nil? (:args lp)) (not (and (:undeclared-type ds) (= ctx :block)))) (declare! p (cond-> {:k :var :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ty ty :vat ni}
+              (when fnty (declare! p (cond-> {:k :fn :name nm :ptys (:ps fnty) :qt (qt fnty)} (= "static" (:storage ds)) (assoc :static true))))
+              (when (and nm (nil? (:args lp)) (not fnty) (not (and (:undeclared-type ds) (= ctx :block)))) (declare! p (cond-> {:k :var :name nm :tmpl (boolean (and tmpl (pos? (long (:n tmpl))))) :ty ty :vat ni}
                                                              ;; (cpp-indep3: a variable template's parameters, for parse-template-args' count)
                                                              (and tmpl (pos? (long (:n tmpl))) (seq (:params tmpl))) (assoc :tps (:params tmpl))
                                                              (and (= :auto (:t ty)) (= "LambdaExpr" (:kind x))) (assoc :closure true)
@@ -8669,6 +8878,8 @@
                          (do (soft-diag! p (ix p) "expected unqualified-id before user-defined string literal") q)
                          s)]
                  (linkage-string-text p s))]
+      ;; (cpp-sema-rest3: the unevaluated-string's escapes, C++26's [lex.string.uneval], each adjacent piece)
+      (uneval-str-check! p (ix p))
       (adv! p)
       (binding [*linkage* (linkage-string-rest! p lang)]
       (if (accept! p "{")
@@ -8721,6 +8932,10 @@
             ;; before `using` alone: GCC's "expected ';' before '[' token"; GNU's __attribute__ taken, as clang and GCC take it)
             (when (and (is? p "[") (is-at? p 1 "[") (not (skim? p)) (main-tok? p (ix p)))
               (soft-diag! p (ix p) "expected ';' before '[' token"))
+            ;; (cpp-sema-rest4: an alignment-specifier there too, an attribute-specifier ([dcl.attr.grammar]/1): GCC's "expected ';'
+            ;; before 'alignas'", cpp0x/gen-attrs-59.C)
+            (when (and (is? p "alignas") (is-at? p 1 "(") (not (skim? p)) (main-tok? p (ix p)))
+              (soft-diag! p (ix p) "expected ';' before 'alignas'"))
             (attr-nodes p)
             ;; (cpp-sema-rest (2): [namespace.udir]/1, a using-directive nominates a namespace: a name that finds none (GCC
             ;; declares std itself) is GCC's "'X' is not a namespace-name", at its last name; spellcheck-ns.C's
@@ -8975,6 +9190,36 @@
         (and (not want-id) (t= t ";")) (and (pos? colons) (not (t= (tok-at p (ix p)) "::")))
         :else false))))
 
+(defn- uneval-str-check!
+  "cpp-sema-rest3: C++26's [lex.string.uneval] (P2361R6): the string-literal tokens from index `b` while they last, the parts of an
+  unevaluated-string -- a static_assert-declaration's message, a linkage-specification's, deprecated's and nodiscard's argument --
+  have no encoding-prefix and hold no numeric-escape-sequence nor conditional-escape-sequence: GCC's \"a wide string is invalid in
+  this context\", \"numeric escape sequence in unevaluated string\", \"unknown escape sequence\" (cpp26/unevalstr1.C); the index
+  past them."
+  ([^P p ^long b] (uneval-str-check! p b false))
+  ([^P p ^long b udls?]
+  (loop [i b]
+    (let [^T t (tok-at p i)]
+      (if (and t (or (identical? :str (.-k t)) (and udls? (identical? :udls (.-k t)))))
+        (let [s (cond-> (.-s t) (identical? :udls (.-k t)) (str/replace #"[A-Za-z_][A-Za-z0-9_]*$" ""))]
+          (when (and (>= (.-year p) 2026) (not (skim? p)) (main-tok? p i))
+            (cond
+              (re-find #"^(u8|u|U|L)R?\"" s) (soft-diag! p i "a wide string is invalid in this context")
+              :else
+              (let [body (second (re-matches #"(?s)\"(.*)\"" s))]
+                (when body
+                  (loop [k 0]
+                    (let [j (.indexOf ^String body "\\" (int k))]
+                      (when (and (>= j 0) (< (inc j) (count body)))
+                        (let [c (.charAt ^String body (inc j))]
+                          (cond
+                            (or (Character/isDigit c) (= c \x) (= c \o))
+                            (soft-diag! p i "numeric escape sequence in unevaluated string")
+                            (contains? #{\' \" \? \\ \a \b \f \n \r \t \v \u \U \N} c) (recur (+ j 2))
+                            :else (soft-diag! p i "unknown escape sequence"))))))))))
+          (recur (inc i)))
+        i)))))
+
 (defn- parse-static-assert [^P p]
   (let [b (ix p)]
     (adv! p)
@@ -8983,6 +9228,7 @@
       (do (expect! p "(")
           (let [c (with-gt p true (parse-assign-expr p))
                 m0 (when (is? p ",") (inc (ix p)))
+                _ (when m0 (uneval-str-check! p m0))
                 m (when (accept! p ",") (with-gt p true (parse-assign-expr p)))
                 ;; (cpp-read-tail: before C++26 a static_assert-declaration's message is a string-literal ([dcl.pre]/1 of C++23,
                 ;; an unevaluated-string's grammar), so no user-defined-string-literal nor other expression: GCC's pedwarn

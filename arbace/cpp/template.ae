@@ -466,6 +466,19 @@
         (w128? v) (if (str/includes? ty "__int128") (w128 (:v v) (str/includes? ty "unsigned")) (fail :template "a 128-bit constant converted to " ty))
         (map? v) {:k :texpr :o "cast" :type ty :args [v]}
         (str/starts-with? ty "bool") (if (falsy? v) 0 1)
+        ;; (cpp-sema-rest4, the checker: [conv.fpint]/1, a floating value converted to an integer type whose truncated value the
+        ;; type cannot represent is undefined, so no constant expression, [expr.const]/5.8: ubsan/pr81530.C's `int a[(long) 4e20];`,
+        ;; GCC's "size of array 'a' is not an integral constant-expression")
+        (and (sema/checking?) (float? v) (not (str/includes? ty "float")) (not (str/includes? ty "double"))
+             (let [d (double v)
+                   [lo hi] (cond (#{"char" "signed char"} ty) [-128.0 127.0] (= ty "unsigned char") [0.0 255.0]
+                                 (#{"short" "signed short" "short int"} ty) [-32768.0 32767.0] (#{"unsigned short" "unsigned short int"} ty) [0.0 65535.0]
+                                 (#{"int" "signed" "signed int"} ty) [-2147483648.0 2147483647.0] (#{"unsigned" "unsigned int"} ty) [0.0 4294967295.0]
+                                 (str/includes? ty "unsigned") [0.0 1.8446744073709552E19]
+                                 :else [-9.223372036854775808E18 9.223372036854775807E18])
+                   t (if (neg? d) (Math/ceil d) (Math/floor d))]
+               (or (Double/isNaN d) (< t (double lo)) (if (>= (double hi) 9.0E18) (>= t (double hi)) (> t (double hi))))))
+        (fail :template "overflow in a floating-integral conversion in a constant expression")
         ;; (gf-cpp: a floating type's value a double, float's rounded to float; long double's held as a double)
         (= ty "float") (double (float (dbl v)))
         (str/includes? ty "double") (dbl v)
@@ -736,7 +749,13 @@
   (let [u (abi/unq t)]
     (when (abi/class? u)
       (let [c (abi/cls (:id u))]
-        (when (and c (not (:complete c)) (not (:defining c)) (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)))
+        (when (and c (or (and (not (:complete c)) (not (:defining c)))
+                         ;; (cpp-sema-rest3: or defined after the namespace-scope static_assert being checked, which the analysis
+                         ;; takes once every declaration is declared: a class is incomplete before its class-specifier's closing
+                         ;; brace, [class.mem.general]/8 with [basic.types.general]/5; cpp1z/has-unique-obj-representations4.C's
+                         ;; `struct X;` then static_assert(__has_unique_object_representations(X), ""))
+                         (and sema/*cx-sassert-at* (:cx-def-b c) (> (long (:cx-def-b c)) (long sema/*cx-sassert-at*))))
+                   (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)))
           c)))))
 
 (def ^:private cx-trait-kinds
@@ -7409,7 +7428,10 @@
           (cx-cast-signature-check! (tmpl tid))
           ;; a constructor template is found through its class (class-init's candidates), not by name
           (if ctor?
-            (abi/update-cls! (:cls scope) update :ctor-tmpls (fnil conj []) tid)
+            (do (abi/update-cls! (:cls scope) update :ctor-tmpls (fnil conj []) tid)
+                ;; (cpp-sema-rest3, the checker: whether it is constexpr, for sema/cx-non-literal's [basic.types.general]/10)
+                (when (sema/checking?)
+                  (abi/update-cls! (:cls scope) update :cx-ctor-tmpl-cx (fnil conj []) (boolean (or (:constexpr n) (:_consteval n) (:constexpr pattern) (:_consteval pattern))))))
             (do (when conv? (abi/update-cls! (:cls scope) update :conv-tmpls (fnil conj []) tid))
                 (enter! scope (:name n) {:e :tmpl :tk :fn :id tid :pos (long (or (:_b n) 0))})))))
       :template))))
