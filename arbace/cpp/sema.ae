@@ -1410,7 +1410,7 @@
                                  (catch arbace.lang.ExceptionInfo x
                                    ;; (a declaration analyzed outside any expression, no node analyzed yet: the refusal its entry's,
                                    ;; reported at the declaration)
-                                   (if (and (re-find #"^codegen: division by zero in a constant expression" (str (ex-message x)))
+                                   (if (and (re-find #"^codegen: (division by zero|overflow in a floating-integral conversion) in a constant expression" (str (ex-message x)))
                                             (nil? (some-> *at* deref)))
                                      (throw (ex-info "codegen: size of array is not an integral constant-expression" {:codegen/refused :array-bound}))
                                      (throw x))))
@@ -3284,6 +3284,15 @@
                     (and (not= :trailing op) (not= :trailing np) (not= op np)
                          (string? (get-in (:node (fnd id)) [:type :qualType])) (string? (get-in n [:type :qualType]))))
             (*on-refusal* (ex-info (str "codegen: ambiguating new declaration of '" (:name n) "'") {:codegen/refused :redecl}) n))))
+      ;; (cpp-sema-rest4, the checker: [basic.def.odr]/1, a second definition of one namespace-scope function, its parameter types
+      ;; spelled otherwise -- a typedef's name, which names the same type, [dcl.typedef]/1 -- so that the text's check
+      ;; (arbace.repr.cpp.diag/conflict) does not see it: GCC's "redefinition of", at the later; ext/attrib32.C's foo2(U1) and
+      ;; foo2(U2) of `typedef union U1 {...} U2 __attribute__((transparent_union));`, the attribute ignored on a defined union)
+      (when (and (checking?) body (= :fn k) (nil? cid) (not (header-node? n)) (nil? *instantiating*) *on-refusal*
+                 (not (:tinst (fnd id))) (not (:tinst f)) (:body (fnd id)) (not (header-node? (:node (fnd id))))
+                 (not (:deleted (fnd id))) (not (:defaulted (fnd id))) (not (:explicitlyDeleted n)) (not (:explicitlyDefaulted n))
+                 (not= (get-in (:node (fnd id)) [:type :qualType]) (get-in n [:type :qualType])))
+        (*on-refusal* (ex-info (str "codegen: redefinition of '" (:name n) "' (its parameters spelled otherwise)") {:codegen/refused :redecl}) n))
       ;; (cpp-sema-misc, the checker: [dcl.fct.def.default]/2-5 with [class.copy.ctor]/14, a copy constructor `X(const X&)`
       ;; explicitly defaulted after its first declaration is defined there as the implicit one: a base or member of class M whose
       ;; copy constructors all take a non-const M& is no binding of the const source's subobject, GCC's "binding reference of type
@@ -9736,6 +9745,11 @@
                            oc (cond
                                 (and obj (:cls f) (not (:static f)) (not= :ctor (:kind f)))
                                 (cond (and (:c (:ty obj)) (not (:cq f))) nil
+                                      ;; (cpp-sema-rest4, the checker: a volatile object's, likewise: the implicit object parameter an
+                                      ;; lvalue reference to the function's cv X, [over.match.funcs]/4, which binds no volatile object
+                                      ;; when not volatile, [dcl.init.ref]/5 -- GCC's "passing 'volatile foo' as 'this' argument discards
+                                      ;; qualifiers"; parse/pr56961.C's `b.fields = foo()` of a volatile member)
+                                      (and (checking?) (:v (:ty obj)) (not (:vq f))) nil
                                       ;; a ref-qualified one ([over.match.funcs]/5): && takes an rvalue object, & (not const) an lvalue
                                       (and (= "&&" (:refq f)) (= :lv (:cat obj))) nil
                                       (and (= "&" (:refq f)) (not (:cq f)) (not= :lv (:cat obj))) nil
@@ -20014,13 +20028,33 @@
             (swap! *cx-imm-pending* conj [node f r]))))))
   node)
 
+(defn- sassert-sure-noexcept?
+  "cpp-sema-rest4 (the checker): a noexcept operator whose value the checker knows ([expr.unary.noexcept]/3 with
+  [except.spec]/5-6): its operand a call, with no argument but literals, of a function the unit names unqualified (no
+  builtin, no member, no implicit special member): potentially-throwing exactly when the function's declaration has no
+  non-throwing exception specification (cpp1y/static_assert3.C's `noexcept(might_throw ())`)."
+  [n]
+  (letfn [(strip [x] (if (and (map? x) (#{"ParenExpr" "ImplicitCastExpr"} (:kind x)) (= 1 (count (kids x)))) (strip (first (kids x))) x))]
+    (and (= "CXXNoexceptExpr" (:kind n))
+         (let [c (strip (first (kids n)))]
+           (and (= "CallExpr" (:kind c))
+                (let [[f & args] (kids c) f (strip f)]
+                  (and (= "DeclRefExpr" (:kind f)) (empty? (:qualifier f)) (= :fn (get-in f [:_ent :k]))
+                       (let [nm (or (:name f) (get-in f [:referencedDecl :name]))] (and (string? nm) (not (str/starts-with? nm "__"))))
+                       (every? #(#{"IntegerLiteral" "CXXBoolLiteralExpr" "CharacterLiteral" "FloatingLiteral" "StringLiteral"}
+                                 (:kind (strip %))) args))))))))
+
 (defn- sassert-unsure-node?
   "Whether a static_assert's condition holds a node whose value the slice approximates: a type trait, sizeof or alignof
   (the layouts of the slice's types), a call through the trait hook's text."
   [n]
   (boolean (some #(and (map? %) (#{"TypeTraitExpr" "UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "OffsetOfExpr"} (:kind %))
-                       ;; (cpp-sema-const: __is_same, which compares two types, no layout: judged, cpp2a/lambda-uneval12.C)
-                       (not (and (= "TypeTraitExpr" (:kind %)) (re-find #"^\s*__is_same(_as)?\s*\(" (str (or (:_text %) (node-text %)))))))
+                       ;; (cpp-sema-const: __is_same, which compares two types, no layout: judged, cpp2a/lambda-uneval12.C;
+                       ;; cpp-sema-rest4: __is_empty too, [meta.unary.prop]'s is_empty a property of the class's declaration alone
+                       ;; -- no non-static data member but zero-size ones, no virtual function or base, no non-empty base --
+                       ;; no layout, abi/empty-class?; cpp1y/static_assert3.C)
+                       (not (and (= "TypeTraitExpr" (:kind %)) (re-find #"^\s*__is_(same(_as)?|empty)\s*\(" (str (or (:_text %) (node-text %))))))
+                       (not (sassert-sure-noexcept? %)))
                  (tree-seq #(or (map? %) (vector? %)) #(if (map? %) (vals (dissoc % :_t :_ent :range :loc)) (seq %)) n))))
 
 (defn- sassert-false-conjunct

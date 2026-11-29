@@ -4803,10 +4803,24 @@
                  (if (is-at? p 1 "[")
                    out
                    (do (adv! p)
+                       ;; (cpp-sema-rest4: [dcl.array]/4, an array's element type is no array of unknown bound: a bound omitted
+                       ;; after the first, `double[][]`, GCC's "multidimensional array must have bounds for all dimensions except
+                       ;; the first", at the bound; other/array1.C)
+                       (when (and (is? p "]") (seq out) (:a (peek out)) (not (skim? p)) (main-tok? p (dec (ix p))))
+                         (soft-diag! p (dec (ix p)) "multidimensional array must have bounds for all dimensions except the first"))
                        (let [s0 (ix p)
                              x (if (is? p "]") nil (if (skim? p) (do (skip-until! p #{"]"}) nil) (with-gt p true (parse-expr p))))
                              ;; a skimmed bound's text (an aggregate's initialization asks the bound: arbace.repr.cpp.sema)
                              sn (when (and (nil? x) (> (ix p) s0)) (tok-text p s0 (dec (ix p))))
+                             ;; (cpp-sema-rest4: a type-id's bound, which no node of the tree keeps, an unqualified name no lookup
+                             ;; finds, [basic.lookup.unqual]/1 with [expr.prim.id.unqual]: GCC's "'i' was not declared in this
+                             ;; scope", at the name, as arbace.repr.cpp.diag/undeclared reports a declaration's; parse/crash47.C's
+                             ;; compound literal `(int[i]) { 0 }`)
+                             _ (when (and (= mode :abstract) (map? x) (not (skim? p)) (not *tentative*))
+                                 (let [y (loop [y x] (if (and (= "ParenExpr" (:kind y)) (= 1 (count (:inner y)))) (recur (first (:inner y))) y))]
+                                   (when-let [[off nm tpl] (when (= "DeclRefExpr" (:kind y)) (:_undecl y))]
+                                     (when-not tpl
+                                       (soft-diag! p s0 (str "'" nm "' was not declared in this scope"))))))
                              e (ix p)]
                          (expect! p "]")
                          (aset lastx 0 (last-ix p))
@@ -6558,6 +6572,17 @@
                       (and (nil? fs) (not (:typedef ds)) (= 1 (count chain)) (seq (:ptrs d)) (#{:p :lr :rr} (:t (first (:ptrs d))))
                            (let [tt (some-> base0 :ent :ty)] (and (map? tt) (= :f (:t tt)) (re-find #"const|volatile|&" (str (:q tt))))))
                       (soft-diag! p ni (str "forming " (if (= :p (:t (first (:ptrs d)))) "pointer" "reference") " to qualified function type"))
+                      ;; (cpp-sema-rest4: the same rule, [dcl.fct]/6, for a function type with a cv-qualifier-seq or ref-qualifier
+                      ;; written in the declarator, the pointer or reference of a nested declarator applying to it -- `void (*A::*
+                      ;; fp)() const;`, its leftmost `*` the function type's ([dcl.ptr]/1), a pointer to member applied after: GCC's
+                      ;; "qualifiers ... invalid in variable declaration", at the name; other/ptrmem9.C)
+                      (and ni (not (skim? p)) (main-tok? p ni)
+                           (some (fn [[x y]] (let [s (first (:sufs x))]
+                                               (and (:f s) (re-find #"\b(const|volatile)\b|&" (first (str/split (str (:q s)) #"\b(noexcept|throw)\b")))
+                                                    (#{:p :lr :rr} (:t (first (:ptrs y)))))))
+                                 (partition 2 1 chain)))
+                      (soft-diag! p ni (str "function qualifiers invalid in variable declaration (forming "
+                                            (if (= :p (:t (first (:ptrs (second chain))))) "pointer" "reference") " to qualified function type)"))
                       (and (nil? fs) (not (:typedef ds)) (or (#{:top :block} ctx) (and (= ctx :member) (:friend ds)))
                            (empty? (mapcat :ptrs chain)) (empty? (mapcat :sufs chain))
                            (let [tt (some-> base0 :ent :ty)] (and (map? tt) (= :f (:t tt)) (re-find #"const|volatile|&" (str (:q tt))))))
