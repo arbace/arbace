@@ -1349,7 +1349,23 @@
   variable named (&F, F, &v, v for a reference), {:decl [:fn|:var id] :ty pt :mangled s}, or a null pointer; in a
   signature a parameter passed on."
   [scope pt f]
-  (let [;; (cpp-sema-inst (4), the checker: [temp.arg.nontype]/1 with [expr.const]/4, a pointer parameter's argument naming a
+  (let [;; (cpp-sema-inst (4), the checker: [temp.arg.nontype]/1 with [expr.const]/5.15, a reinterpret_cast is no core constant
+        ;; expression, so no pointer's or reference's converted constant expression -- `reinterpret_cast<voidfn*>(a)`, and the
+        ;; C-style cast `(voidfn&)a` of a function of another type, which is one ([expr.cast]/4): GCC's "... is not a valid
+        ;; template argument"; template/fn-ptr2.C)
+        _ (when (and (sema/checking?) (or (abi/ptr? pt) (abi/ref? pt)) (seq? f)
+                     (or (some #{'reinterpret_cast} (tree-seq coll? seq f))
+                         (and (= 'cpp/text (first f)) (string? (second f)) (re-find #"\breinterpret_cast\s*<" (second f)))
+                         (when-let [[_ _ nm] (and (= 'cpp/text (first f)) (string? (second f))
+                                                  (re-matches #"\s*\(\s*([^()]+?)\s*\)\s*([A-Za-z_]\w*)\s*" (second f)))]
+                           (let [es (try (sema/lookup scope nm) (catch Exception _ nil))
+                                 ft (abi/unq (:to (abi/unq pt)))]
+                             (and (= 1 (count es)) (= :fn (:e (first es))) (abi/fn? ft)
+                                  (let [g (sema/fnd (:id (first es)))]
+                                    (and g (map? (:ty g)) (not= (dissoc (abi/unq (:ty g)) :nx) (dissoc ft :nx)))))))))
+            (throw (ex-info "codegen: a reinterpret_cast is not a valid template argument (no constant expression)"
+                            {:codegen/refused :template :cx/sure-drop true})))
+        ;; (cpp-sema-inst (4), the checker: [temp.arg.nontype]/1 with [expr.const]/4, a pointer parameter's argument naming a
         ;; constexpr variable whose initializer the checker refused as no constant expression (:cx-bad) -- not usable in constant
         ;; expressions, so no converted constant expression: GCC's "'fp' is not a valid template argument"; cpp0x/lambda/
         ;; lambda-conv15.C's A<fp> of `constexpr auto fp = +[]{};` before C++17)
