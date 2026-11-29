@@ -2845,7 +2845,16 @@
         ;; implicit object one with that ref-qualifier and cv ([over.match.funcs]/4: the same object parameter), the
         ;; parameter's type kept for the mangling (Itanium's H <prefix> <name> E with it first among the parameters);
         ;; explicit-obj-default2.C's defaulted assignments. By value, deduced (this auto&&) or named in a body: refused
-        xobj (when (and cid (:isExplicitObjectParameter (first pn)))
+        ;; (cpp-sema-rest3, the checker: an explicit object parameter of a non-reference type that is no template's, [dcl.fct]/6
+        ;; with [over.match.funcs]/4-5: the function analyzed as a static one whose first parameter, kept, is initialized from the
+        ;; object expression -- [over.call.func]/3's implied object argument --, its body naming the parameter (no `this`,
+        ;; [expr.prim.this]/3); resolve-overload*'s and method-call's :xobj-val: cpp23/explicit-obj-by-value4.C's `s.f()` of `void
+        ;; f(this int)`, explicit-obj-diagnostics4.C's `+s` in `void f(this S s)`)
+        xval (when (and (checking?) cid (:isExplicitObjectParameter (first pn)))
+               (let [o (first (:ps ty))]
+                 (when (and (map? o) (not (abi/ref? o)) (not (re-find #":k :(tparam|auto|dep|tdep|texpr|pack-exp)" (pr-str o))))
+                   o)))
+        xobj (when (and cid (:isExplicitObjectParameter (first pn)) (not xval))
                (let [o (first (:ps ty))]
                  (when-not (and (abi/ref? o) (abi/class? (abi/unq (:to o)))
                                 (or (= cid (:id (abi/unq (:to o))))
@@ -2967,7 +2976,7 @@
         tags (not-empty (vec (sort (distinct (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"abi_tag" "__abi_tag__"} (:_gnu a)))
                                                            [_ t] (re-seq #"\"([^\"]*)\"" (str (:_arg a)))]
                                                        t)))))
-        f (cond-> f xobj (assoc :xobj xobj) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e)
+        f (cond-> f xobj (assoc :xobj xobj) xval (assoc :xobj-val xval :static true) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e)
             ;; (cpp-sema-rest, the checker: a member's noexcept-specifier operand, analyzed again once its class is complete)
             (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope))
         ;; (CX12, the checker: a deletion the program wrote, a call of which it diagnoses; a volatile member function)
@@ -9390,13 +9399,18 @@
         cands (map first cs)
         viable (for [[cid args obj prefix] cs
                      :let [f (fnd cid)
-                           ps (:ps (:ty f))
+                           ;; (cpp-sema-rest3, the checker: an explicit object parameter by value, its object's conversion the
+                           ;; implicit object parameter's, the other parameters the arguments')
+                           xv (when (checking?) (:xobj-val f))
+                           ps (if xv (vec (rest (:ps (:ty f)))) (:ps (:ty f)))
                            nreq (- (count ps) (count (filter some? (take-last (count ps) (concat (repeat (count ps) nil) (:defaults f))))))
                            n (count args)]
                      :when (and (>= n nreq) (or (<= n (count ps)) (:va (:ty f))) (trailing-ok? f))
                      :let [convs (map-indexed (fn [i a] (if (< i (count ps)) (ics a (nth ps i)) {:rank 4})) args)
                            ;; the implicit object parameter: a const method takes a const object, a non-const prefers a non-const one
-                           oc (if (and obj (:cls f) (not (:static f)) (not= :ctor (:kind f)))
+                           oc (cond
+                                xv (when obj (ics obj xv))
+                                (and obj (:cls f) (not (:static f)) (not= :ctor (:kind f)))
                                 (cond (and (:c (:ty obj)) (not (:cq f))) nil
                                       ;; a ref-qualified one ([over.match.funcs]/5): && takes an rvalue object, & (not const) an lvalue
                                       (and (= "&&" (:refq f)) (= :lv (:cat obj))) nil
@@ -9412,7 +9426,7 @@
                                       (and (= "&&" (:refq f))) {:rank 0 :sub -1}
                                       (and (:cq f) (not (:c (:ty obj)))) (cond-> {:rank 0 :sub 1} (and (checking?) (nil? (:refq f))) (assoc :noref true))
                                       :else (cond-> {:rank 0 :sub 0} (and (checking?) (nil? (:refq f))) (assoc :noref true)))
-                                {:rank 0 :sub 0})
+                                :else {:rank 0 :sub 0})
                            ;; (cpp-rt-own: an object of a class derived from the member's binds the implicit object parameter by a
                            ;; derived-to-base Conversion, [over.match.funcs]/5 with [over.best.ics]/6: complex_io.cc's `__s << '('` of
                            ;; a basic_ostringstream, basic_ostream's member operator<<(int) by promotion against the non-member
@@ -12782,7 +12796,7 @@
     ;; (cpp-sweep, the checker: a member function's immediate invocation evaluated as a free function's is, cx-immediate-eval!:
     ;; cpp2a/consteval-memfn1.C's `s.size(-1)` whose body throws)
     (cx-immediate-eval! ctx f
-      {:op :call :fn fid :obj o :args (call-args f args ctx) :virtual (and virtual-ok (:virtual f) (not (:static f)))
+      {:op :call :fn fid :obj o :args (call-args f (if (and (checking?) (:xobj-val f)) (into [obj] args) args) ctx) :virtual (and virtual-ok (:virtual f) (not (:static f)))
        :ty (abi/non-ref (:ret (:ty f))) :cat (let [r (:ret (:ty f))] (case (:k r) :ref :lv :rref :xv :pr))})))
 
 (defn- cx-immediate-call!
@@ -13416,7 +13430,7 @@
                {:op :int :v 0 :ice true :ty abi/bool* :cat :pr}
                (= std-builtin :addr) (let [e (first args)] {:op :addr :e e :ty (abi/ptr (:ty e)) :cat :pr})
                :else
-             (if (and (:cls f) (not (:static f)))
+             (if (or (and (:cls f) (not (:static f))) (and (checking?) (:xobj-val f) obj))
                (method-call ctx fid obj args (not (:qualified callee)))
                (fn-call ctx fid args))))
     (let [p (rv callee)
