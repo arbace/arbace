@@ -13314,7 +13314,10 @@ cpp23's passes, the files with explicit object parameters, a decltype-qualified 
 template with a function pointer, t1's eight: 12 gained, the control failing, 5 lost, each the read's 300 s cap (abi/mangle41.C,
 cpp1z/constexpr-asm-3.C, cpp23/elision3.C, cpp2a/concepts-pr67774.C, the four earlier agents met, and cpp0x/initlist92.C). t3 at
 `2905b5f39` (the lambda signatures), 39 files -- the passes writing a lambda in a template's signature, the rows, the control: 14
-gained, 0 lost, the control failing. t4 the five timeouts alone (one a thread).
+gained, 0 lost, the control failing. t4 the five timeouts alone (one a thread, 7.5 minutes): cpp0x/initlist92.C passes, the other
+four time out again under the host's load (14-16); in the dm tool, base `601148449` and head side by side, cpp23/elision3.C,
+abi/mangle41.C and cpp1z/constexpr-asm-3.C take the same time (2.0, 2.7 and 2.9 minutes) with the same diagnostics: the load's, not
+the rules'.
 
 n/a candidates (the test expects GCC's behaviour where the standard asks another; for the user):
 - inherit/pr97268.C: GCC's "use of deleted function" for `Object<CACHED>("", 0, env, 0)` in BetterObject's mem-initializers.
