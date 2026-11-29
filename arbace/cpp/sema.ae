@@ -4801,7 +4801,17 @@
                   ;; (CP323 (a): `using B::B;` inherits B's constructors, [namespace.udecl]/3 and [class.inhctor.init]: the
                   ;; class marked with the bases' names, their constructors candidates of its initializations, ctor-init)
                   (when (and (:cls scope) (>= (count parts) 2)
-                             (= (last parts) (str/trim (str/replace (nth parts (- (count parts) 2)) #"<.*$" ""))))
+                             (= (last parts) (str/trim (str/replace (nth parts (- (count parts) 2)) #"<.*$" "")))
+                             ;; (cpp-sema-rest (2), the checker: [namespace.udecl]/3, a using-declarator naming a constructor
+                             ;; names a direct base: one of a complete class that is no direct base of a main-file class
+                             ;; inherits nothing (its error the diag's "not a direct base"), so `Z z{3};` finds no constructor
+                             ;; of Z from int; cpp0x/inh-ctor33.C)
+                             (not (and (checking?) (not (header-node? n))
+                                       (let [c (abi/cls (:cls scope))
+                                             q (try (let [t (resolve-type scope (str/join "::" (butlast parts)))] (when (abi/class? (abi/unq t)) (:id (abi/unq t))))
+                                                    (catch arbace.lang.ExceptionInfo _ nil))]
+                                         (and q (:complete (abi/cls q)) (not (:tmpl c)) (empty? (:targs c)) (empty? (:dep-bases c))
+                                              (not-any? #(= q (:cls %)) (:bases c)))))))
                     (abi/update-cls! (:cls scope) update :inherits-ctors (fnil conj #{}) (last parts))
                     ;; (queue 509, the checker: the using-declaration's node, where cx-inherited-deleted! reports)
                     (when (checking?) (abi/update-cls! (:cls scope) assoc-in [:cx-inh-nodes (last parts)] n))
@@ -7670,6 +7680,11 @@
   member, no template's specialization, no builtin."
   [f]
   (boolean (or
+            ;; (cpp-sema-rest (2): in C++11 an implicitly-defined or defaulted copy or move assignment operator is not constexpr --
+            ;; C++14's [class.copy]/26 (N3652) made it one: GCC's "call to non-'constexpr' function", cpp0x/constexpr-trivial2.C's
+            ;; `constexpr T t = (T{} = T{});` at -std=c++11; a main-file class's)
+            (and (checking?) f (= 11 (long *cxx-year*)) (= "operator=" (:name f)) (or (:implicit f) (:defaulted f))
+                 (not (:constexpr f)) (:cls f) (not (:header (abi/cls (:cls f)))) (not (some-> (abi/cls (:cls f)) :lambda)))
             ;; (cpp-def2: a constexpr constructor or destructor of a class with a virtual base, [dcl.constexpr]/3 (C++11-C++23 /4):
             ;; ill-formed, GCC's error at it and the function no constexpr one, so its call is "call to non-'constexpr' function";
             ;; cpp0x/constexpr-ice21.C)
@@ -10577,7 +10592,15 @@
                                               (inh-of bc (conj seen cid))))
                                 :let [f (fnd fid)]
                                 :when (and (seq (:ps (:ty f))) (not (copy-ctor? f (:cls f))) (not (move-ctor? f (:cls f)))
-                                           (or (checking?) (not= cid id) (not (contains? own-ps (mapv abi/unq (:ps (:ty f)))))))]
+                                           (or (checking?) (not= cid id) (not (contains? own-ps (mapv abi/unq (:ps (:ty f))))))
+                                           ;; (cpp-sema-rest (2), the checker: [over.match.funcs]/9 (C++23; /8 of C++17), an inherited
+                                           ;; constructor of C whose first parameter is a reference to P is no candidate for one
+                                           ;; argument when C is reference-related to P and P to the class constructed:
+                                           ;; cpp1z/inh-ctor32.C's A(const B&, int = 0) inherited by B, `B b2{b};` of a const B)
+                                           (not (and (checking?) (= 1 (count args))
+                                                     (let [p0 (first (:ps (:ty f))) pc (when (abi/ref? p0) (class-id (abi/non-ref p0)))]
+                                                       (and pc (or (= (:cls f) pc) (abi/derived-from? pc (:cls f)))
+                                                            (or (= pc id) (abi/derived-from? id pc)))))))]
                             fid)))))
         inh (inh-of id #{})
         cands (concat cands inh)
