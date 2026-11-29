@@ -27995,3 +27995,8 @@ script already refused to run); both milestones are tagged, so they are removed 
 `arbace-reaps-4-crops-v1` (the survey's two passages now say so, with the `git show` that gives them back). doc/gate-diet/costs-2026-11-13.tsv
 is kept: night 13's measured cost per gate step, the data doc/GATE-DIET-SURVEY.md's decisions rest on (the user's choice "Remove v2/v3-record,
 keep gate-diet"). Alternatives offered: remove all three; keep all three.
+
+## 2026-11-29 — doc/ZED-SURVEY.md dropped from the tree (the user)
+
+The user: "drop ZED-SURVEY.md too". The survey of the Zed language (parked) is removed from next; it stays in git history
+(`git show 49d32e4bd:doc/ZED-SURVEY.md`), and doc/AGENDA.md's one line that linked it now names that commit. Nothing else in the tree referred to it.
