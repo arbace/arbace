@@ -837,6 +837,8 @@
    [:redecl #"^codegen: redefinition of '.*' \(a friend function a class template's specialization defines\)" "redefinition of a friend function"]
    ;; (queue 484: [temp.expl.spec]/12, [temp.deduct.decl]/1)
    [:template #"^codegen: explicit specialization of '.*' matches no template declaration" "no function template matches function template specialization"]
+   ;; (cpp-sema-inst (5): [dcl.type.class.deduct]/2, a class template's placeholder with a new-expression's array declarator)
+   [:type #"^codegen: (creating array of template placeholder type|invalid use of placeholder type) '.*' in a new-expression" "creating array of template placeholder type"]
    ;; (cpp-sema-inst (5): [temp.friend]/1.3 with [temp.deduct.decl]/1, a friend's template-id)
    [:template #"^codegen: template-id '.*' does not match any template declaration \(a friend's specialization\)" "template-id does not match any template declaration"]
    ;; (queue 497: an out-of-line member declaration of a class with no such member)
@@ -3509,6 +3511,9 @@
     (doseq [t (:nodes u) :when (= "FunctionTemplateDecl" (:kind t))
             :let [f (first (filter #(= "FunctionDecl" (:kind %)) (:inner t)))
                   qt (str (get-in f [:type :qualType]))
+                  ;; (cpp-sema-inst (5): not its noexcept-specifier, which the Itanium ABI's function name does not mangle:
+                  ;; cpp2a/concepts-lambda14.C's `void foo() noexcept(!__is_same(T, void))`)
+                  qt (if-let [[_ q] (re-find #"(?s)^(.*?)\s*\bnoexcept\b" qt)] q qt)
                   tps (set (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl"} (:kind %)) (:name %)) (:inner t)))
                   m (re-matcher builtin-trait-re qt)
                   hit (or (loop [] (when (.find m)
@@ -4249,10 +4254,20 @@
                               (when (= main (or (get-in n [:loc :file]) (get-in n [:range :begin :file]) main))
                                 (let [[l c] (line-col starts (long o))]
                                   (.add out {:line l :col c :kind :error :rule :object-size :msg msg})))))
+        ;; (cpp-sema-inst (5): a main file's typedef of a fundamental type names its size, GNU's mode attribute its machine
+        ;; mode's -- QI, HI, SI, DI, TI of 1, 2, 4, 8, 16 bytes (the GCC 15.2 manual's "Common Variable Attributes", mode):
+        ;; template/array30.C's `typedef int int32_t __attribute__((mode (__SI__)));`)
+        tdefs (into {} (for [t (:nodes u) :when (and (map? t) (= "TypedefDecl" (:kind t)) (string? (:name t)))
+                             :let [m (some #(when (and (= "NativeAttr" (:kind %)) (= "mode" (:_gnu %))) (str/replace (str (:_arg %)) "_" "")) (:inner t))
+                                   z (if m
+                                       ({"QI" 1 "HI" 2 "SI" 4 "DI" 8 "TI" 16} (str/upper-case m))
+                                       (int-type-size (str (get-in t [:type :qualType]))))]
+                             :when z]
+                         [(:name t) z]))
         size-of (fn [^String qt env]
                   ;; the array type's size in bytes, or nil
                   (when-let [[_ el dims] (re-matches #"(.*?)\s*((?:\[[^\[\]]+\])+)" (str/trim qt))]
-                    (let [es (or (int-type-size el) (float-type-size el))
+                    (let [es (or (int-type-size el) (float-type-size el) (get tdefs (str/trim (str/replace el #"\b(?:const|volatile)\b" ""))))
                           ds (map #(int-eval % env) (map second (re-seq #"\[([^\[\]]+)\]" dims)))]
                       (when (and es (every? some? ds))
                         (reduce #(.multiply ^java.math.BigInteger %1 ^java.math.BigInteger %2) (java.math.BigInteger/valueOf (long es)) ds)))))
