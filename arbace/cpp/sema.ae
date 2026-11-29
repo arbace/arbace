@@ -1191,12 +1191,21 @@
         (boolean (or (and (map? t) (not (abi/ref? t))
                           (or (= :param (:storage v))
                               (not (:c (loop [t t] (if (abi/arr? t) (recur (:of t)) t))))))
+                     ;; (cpp-sema-inst, the checker: [expr.const]/4, a const variable of integral or enumeration type is usable in
+                     ;; constant expressions only when its initializing declaration is reachable: a static data member declared in
+                     ;; its class without an initializer, or an extern one, and defined nowhere before, is not -- template/array15.C's
+                     ;; `char c[A<N>::i]` of A's `static const int i;`)
+                     (and (checking?) (map? t) (:c t) (not (abi/ref? t)) (abi/integral? (abi/unq t)) (nil? (:init v))
+                          (not (:constexpr v)) (not (:cx-constexpr v)) (#{:member-static :global} (:storage v))
+                          (or (= :member-static (:storage v)) (:extern v)))
                      ;; (cpp-def3: a const static data member whose in-class initializer is erroneous or surely no constant,
                      ;; [class.static.data]/4, cx-static-ice-use!'s :cx-bad: template/crash2.C's `static const EnumType size = max;`,
                      ;; max declared nowhere its template's definition sees, then `int table[size];`)
                      (and (checking?) (:cx-static-ice v) *on-refusal*
                           (do (when-not (:cx-sinit v) (cx-static-ice-use! (:id e)))
                               (:cx-bad (var* (:id e)))))))))))
+
+(declare resolve-type-form)
 
 (defn cx-runtime-bound?
   "queue 570: the array bound's form `b` (a name, a qualified name, or (cpp/text s), as the type parser keeps it) surely is no
@@ -1210,7 +1219,16 @@
                             :when (and (re-matches #"[A-Za-z_]\w*" t) (not (#{"->" "."} p)))]
                         [t]))
                     :else nil)]
-    (boolean (some #(cx-runtime-var? scope %) names))))
+    (boolean (or (some #(cx-runtime-var? scope %) names)
+                 ;; (cpp-sema-inst: a qualified name of a template's specialization, `A<N>::i` in an instance: its class
+                 ;; resolved, the member found there, judged as cx-runtime-var? judges a variable)
+                 (when (and (checking?) (seq? b) (= 'cpp/scope (first b)) (= 3 (count b)) (symbol? (nth b 2)))
+                   (let [t (try (abi/unq (resolve-type-form scope (second b))) (catch arbace.lang.ExceptionInfo _ nil))
+                         es (when (and (map? t) (abi/class? t)) (class-lookup (:id t) (str (nth b 2))))]
+                     (when (and (= 1 (count es)) (= :var (:e (second (first es)))))
+                       (let [v (var* (:id (second (first es)))) vt (:ty v)]
+                         (and (map? vt) (:c vt) (not (abi/ref? vt)) (abi/integral? (abi/unq vt)) (nil? (:init v))
+                              (not (:constexpr v)) (not (:cx-constexpr v)) (= :member-static (:storage v)))))))))))
 
 (def ^:private cx-type-words
   #{"char" "short" "int" "long" "unsigned" "signed" "bool" "float" "double" "void" "wchar_t" "char8_t" "char16_t" "char32_t"
@@ -3346,6 +3364,23 @@
                   n)
     true))
 
+(declare resolve-type)
+
+(defn- cx-offsetof-bound!
+  "cpp-sema-inst (the checker): [class.mem.general]/8 with [support.types.layout]/1, a class is incomplete within its own
+  member-specification outside its complete-class contexts, and a data member's array bound is none of them: a
+  `__builtin_offsetof(A, m)` there naming the class being defined (a class template's specialization being instantiated
+  too) is GCC's \"invalid use of incomplete type\", reported at the member, the declaration going on (template/offsetof2.C's
+  `int ar[__builtin_offsetof(A,j)];` in A<int>)."
+  [cs k]
+  (when (and (checking?) *on-refusal* (= :class (:kind cs)) (not (header-node? k)))
+    (when-let [m (re-find #"\b__builtin_offsetof\s*\(\s*((?:::\s*)?[A-Za-z_]\w*(?:\s*<[^()]*>)?)\s*," (str (get-in k [:type :qualType])))]
+      (let [t (try (resolve-type cs (second m)) (catch arbace.lang.ExceptionInfo _ nil))
+            u (when (map? t) (abi/unq t))
+            c (when (and (map? u) (abi/class? u)) (abi/cls (:id u)))]
+        (when (and c (:defining c) (not (:lambda c)) (not (:header c)))
+          (*on-refusal* (ex-info (str "codegen: invalid use of incomplete type '" (:name c) "' in offsetof") {:codegen/refused :offsetof :cx/node k}) k))))))
+
 (defn- cx-defining-in-init!
   "cpp-sema-types (the checker): [class.mem]/8 with [basic.types.general]/5, a class is incomplete within its own
   member-specification outside its complete-class contexts, and a static data member's initializer in the class is none
@@ -4058,7 +4093,8 @@
                           ;; class's layout refused "no size for nil": <format>'s _Arg_value's union)
                           (do (.incrementAndGet ^java.util.concurrent.atomic.AtomicLong drop-count)
                               (when (System/getenv "CPP_HDR_TRACE") (binding [*out* *err*] (println "header drop: an anonymous member of" (:name n) "(its class dropped)"))))
-                        (if-let [bad (let [t0 (try (resolve-type cs (get-in k [:type :qualType]))
+                        (if-let [bad (let [_ (cx-offsetof-bound! cs k)
+                                           t0 (try (resolve-type cs (get-in k [:type :qualType]))
                                                    (catch arbace.lang.ExceptionInfo x
                                                      ;; (queue 570-1 (a): the error reported and the member kept with GNU's
                                                      ;; VLA type, so that its uses report nothing more; template/array9.C)
