@@ -27861,6 +27861,66 @@ file as the version's mark (the old file reads the third field to the line's end
 file by its deleted script inode (a worktree's old file is not deleted); making the admission atomic by publishing the state
 before `fits()` instead of a mutex (a refused ticket's state would flicker as a holder to the others).
 
+## 2026-11-29 — Train 13 recorded (Java): eval 3,249 / 0 / 9 -> 3,250 / 0 / 6, AOT 3,264 / 0 / 11 -> 3,264 / 0 / 8; Java 0.9982 -> 0.9987
+
+Branch `train-13` (mac) from mac/next `e807de821`, train 12's method (scripts in .tmp/t13/: convert-13.sh, train-13.sh, rec-13.sh,
+s2.sh; train 12's in .tmp/keep/train12/t12). Members, merged one by one: java-tail-1129 `81cd89cd7` (doc/classes/JAVA-CONFORMANCE-SURVEY.md,
+"As built: java-tail-1129"; test/java/members-1129.txt: the interpreter's vtable leaving out an interface's abstract redeclaration of a
+method its superclass of the world implements, t06256; java.xml.crypto's three resources in jdk/data by bin/jrt-convert's xml_clean, and
+j2g's System.getSecurityManager, t08077 t08078; the Java lines of compiled throws and bound method references' null checks, t04701
+t06329; fieldless classes padded past Go's tiny allocator, `j2g_pad [8]byte`, t04816; LICENSE.md) and java-speed-1129 `6db4df9ff` (round 1
+of t04656's interpreter speed, "As built: java-speed-1129": the world calls without an allocation per call in arbace/lang/Compiler.ae's
+CF, CallR, CallV and Rt, jrt's natives.ae, class.ae and members.ae); one conflict, the survey's two sections appended at its end, both
+kept. java-speed2-1129 (round 2) was not in: at the gate build's start its branch was still iterating (`7e072aa41`, a build of its own
+running), so the train went without it, as planned. markers-check, records-check (9 pairs, 0 problems), bin/javac-vendor names (7,192
+and 10,842 classes, 0 Go names twice).
+
+Java's conversion on train 12's javac tool (`javac-3d981a30166ececaa0f6`, REPR_JAVA_STALE_OK=1), one big-lock ticket (13 GiB; train
+12's peak 11.7 GB): `b618ec954` bin/jrt-convert update (29 min): jdk/data as java-tail committed it, 133 files, the provenance's :host
+alone changed; bin/j2g-edge update, bin/javac-vendor edge, bin/jrt modules and provides unchanged; bin/javac-vendor convert not run
+(javac's world, overlay/jdk/javac and jdk/javac, did not move). provenance-check ok (the reader did not move).
+
+Built once under the big lock (HEAVY_MEM_GIB 32), by the user's rule of 2026-11-28 without ARBACE_HOST_EXE (stage 0 the worktree's,
+kept): KEY20 `ad855c3a469f6c335a35` at `9cbc398c2`, 2 h 50 min, 29.0 GB peak, smoke ok.
+
+The plan shrunk (the coordinator, for the user's request of 2026-11-29 to cut the walltime to 100% completeness): train 14 rebuilds
+javac's tool and reruns the records on top of this train, and the consolidation gate after it runs every corpus-wide level. So this
+train built no javac tool (its ticket cancelled before it ran: no check --from, javac-vendor verify or jrt-convert verify on a fresh
+tool), read its records on train 12's tool (the reader did not change), and dropped the whole interp level. Its compiled run of
+java-tail's five rows (t04701 t06329 t04816 t08077 t08078) with java-tail's 41 samples (stack, line, null-check, reference,
+finalization and WeakHashMap rows) was killed at its 25 GiB cap in the javac-world shard (java-tail's own run of it peaked at 36.6
+GB); its rerun at 38 GiB was cancelled before it started: train 14 carries the same j2g padding and support functions and records the
+same rows and samples at the compiled level, and a second 1.5 h of a 38 GiB slot would have held up train 14's jdk step and the third
+speed round's build. t08077 and t08078 interp need the tool world's data (javac's tool rebuilt): train 14's too.
+
+Records on the train's executable (.tmp/t13/rec-13.sh, judged by `--judge --partial --record`, 0 regressions):
+- interp t06256 (SerializableObjectMethods) passes (java-tail's vtable); it was in :serialization by the class's :match alone, so no
+  class changes.
+- t04656 (StringBuffer/ECoreIndexOf) alone under the 8-CPU cap as bin/java-speed rerun interp runs it (--timeout 120, JAVA_CHECK_ONCE=1,
+  ARBACE_CPU_LOG): a timeout at 601 s of CPU (train 12: 1,189 s; java-speed-1129 expected 650-800 s), as recorded; it stays in
+  :speed-hang, the 600 s threshold kept (612-2 (b)). An uncapped run beside it (--timeout 400) is for information only, reported to the coordinator, not recorded.
+- the call-path guards on the train's build: Java's essential interp subset 428 of 428 as recorded (its three controls failing, as
+  they must), goi's essential check 828 of 828 (no regression, its controls failing), Clojure's suite on the test build (81
+  namespaces, 20,744 assertions, no regressions against test/arbace-go-results.edn).
+The classes (the user's decisions of 2026-11-29):
+- t03640 (longcountedloops/TestAssertWhenOuterStripMinedLoopRemoved), both levels, n/a: a C2 loop-strip-mining test of 2 x 10^9
+  MemorySegment stores, the kind :jit-loops holds; :jit-loops is n/a (JD6), so it moved there from :speed-hang and :speed-hang-compiled.
+- t06279 (LambdaTest5) compiled n/a: it expects StackOverflowError from unbounded recursion, and Go's stack overflow is fatal (J2G-SPEC's
+  V1, JCS121 (c)). Its class :j2g-deep-stack names no :tests: its :match ("goroutine stack exceeds") takes that one row alone in
+  check-compiled.edn, and its reason is V1, the decision's, so the class's kind became :na (title and :decided updated) rather than a
+  new class beside it; a new class would have left an empty deferred class whose only reason the user had just made n/a.
+- t08097 (BeanLinkerRecordsTest), both levels, n/a: jdk.dynalink, a module outside the world, its linkers needing invokedynamic
+  linkage j2g lacks; a new n/a class :dynalink-na (by :tests), before :invoke, whose :match took it.
+bin/reap --record (56 of 56 cells, 0 problems): Java eval 3,249 / 0 / 9 -> 3,250 / 0 / 6 (n/a 67 -> 69), AOT 3,264 / 0 / 11 -> 3,264 / 0 /
+8 (n/a 50 -> 53), read and print unchanged; bin/crops-score --record (Java 0.9982 -> 0.9987) and --judge --strict 0 problems;
+records-check 0, markers ok. No bin/gate (the user's rule until Python is complete).
+Left deferred: train 14's (the compiled rows above, t08077 t08078 interp; the print rows t08314, t05503 and t06125, direct buffers for
+t08164, JNDI's LDAP for t05346 and t07869, built by other agents for it), t04656 (:speed-hang: the speed rounds 2 and 3), and the
+consolidation gate's: the whole interp and compiled levels on the speed members' call path and the padding.
+Alternatives considered: recording the compiled rows from java-tail's own run on train 12's build (not the train's executable: the
+padding and the support functions are in the program j2g makes, so they need the train's own run); a 38 GiB rerun here (the
+coordinator's call: train 14 does the same run).
+
 ## 2026-11-29 — C++ read: the fourth round's four branches merged (cpp-int2-1129): own passes 3,698 -> 3,830, 20 more n/a by the user, read deferred 53 -> 14, C++ completeness 0.9979 -> 0.9994
 
 Branch `cpp-int2-1129` (off mac/next `e807de821`). Four host agents' branches, each off mac/next `601148449`, none touching the
