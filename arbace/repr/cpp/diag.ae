@@ -643,7 +643,11 @@
 ;; analysis was at (its line), the function's later errors not looked for (the analysis stops at its first). Each rule:
 ;; [class message-regex clang's diagnostic].
 (def sema-rules
-  [;; (CP332 (a): clang's builtin template __type_pack_element, its index checked as clang's checkBuiltinTemplateIdType does)
+  [;; (cpp-sema-rest5: the GCC manual's __builtin_alloca_with_align, arbace.cpp.sema's cx-alloca-align-check!; [dcl.fct.spec]/3's
+   ;; explicit-specifier, explicit-spec*)
+   [:builtin-arg #"^codegen: (invalid conversion to 'long unsigned int' \(|second argument to function '__builtin_alloca_with_align' must be)" "an invalid argument to __builtin_alloca_with_align"]
+   [:constexpr #"^codegen: explicit-specifier is not a constant expression" "explicit specifier argument is not a constant expression"]
+   ;; (CP332 (a): clang's builtin template __type_pack_element, its index checked as clang's checkBuiltinTemplateIdType does)
    [:pack-element #"^codegen: __type_pack_element's index is not an integral constant" "template argument for non-type template parameter must be an expression / not an integral constant"]
    [:pack-element #"^codegen: __type_pack_element's index -?\d+ is negative" "index of __type_pack_element is negative"]
    [:pack-element #"^codegen: __type_pack_element's index \d+ is out of range" "index of __type_pack_element is out of range"]
@@ -3357,7 +3361,12 @@
                                                 (when-let [k (fam-at mc)]
                                                   (let [e (get els j)]
                                                     (cond (nil? e) false
-                                                          (= "InitListExpr" (:kind e)) (> (count (:inner e)) (long k))
+                                                          ;; (cpp-sema-rest5: an empty list for it gives it no value, the
+                                                          ;; manual's own `struct bar c = { { 1, { } } }; // Valid.`;
+                                                          ;; warn/Wplacement-new-size-2.C's `{ 1, { 2, {} } }`)
+                                                          (= "InitListExpr" (:kind e)) (and (> (count (:inner e)) (long k))
+                                                                                            (let [x (nth (vec (:inner e)) k)]
+                                                                                              (not (and (= "InitListExpr" (:kind x)) (empty? (:inner x))))))
                                                           :else (> (count els) (+ (long j) (long k))))))))
                                             (map-indexed vector (members r)))
                                   (end!))
@@ -4509,10 +4518,34 @@
                       ;; (cpp-sema-rest (2): or of different sizes, the manual's "Vector Extensions": the operands of a binary
                       ;; operator are two vectors of the same type, so the same number of elements; conversion/simd2.C's `d + b`
                       ;; of an 8-byte and a 16-byte vector)
-                      (when (and (= :vector (:k ka)) (= :vector (:k kb))
-                                 (or (not= (:el ka) (:el kb)) (and (:vs ka) (:vs kb) (not= (:vs ka) (:vs kb))))
-                                 (#{"+" "-" "*" "/" "%" "&" "|" "^" "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^="} (:opcode x)))
+                      (when (or (and (= :vector (:k ka)) (= :vector (:k kb))
+                                     (or (not= (:el ka) (:el kb)) (and (:vs ka) (:vs kb) (not= (:vs ka) (:vs kb))))
+                                     (#{"+" "-" "*" "/" "%" "&" "|" "^" "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^="} (:opcode x)))
+                                ;; (cpp-sema-rest5: a vector's operators apply its elements' operator to each element, the manual's
+                                ;; "Vector Extensions", so %, the bitwise and the shift operators take no vector of a floating type, as
+                                ;; [expr.mul]/2, [expr.bit.and]/1, [expr.xor]/1, [expr.or]/1 and [expr.shift]/1 take no floating
+                                ;; operand: GCC's "invalid operands to binary |"; ext/vector8.C's `a | b` of two float vectors)
+                                (and (or (and (= :vector (:k ka)) (:fl ka)) (and (= :vector (:k kb)) (:fl kb)))
+                                     (#{"%" "&" "|" "^" "<<" ">>" "%=" "&=" "|=" "^=" "<<=" ">>="} (:opcode x))))
                         (report! x (str "invalid operands to binary " (str/replace (str (:opcode x)) #"=$" "")))))
+                    ;; (cpp-sema-rest5: a variable of arithmetic type initialized by an expression of vector type: the manual's
+                    ;; "Vector Extensions" gives a vector's unary and binary operators (in C++ `!v` too, `v == 0`) a vector result
+                    ;; and converts a vector to no scalar but by a cast, and [dcl.init.general]/16.9 initializes a scalar by
+                    ;; standard conversions alone: GCC's "could not convert '__vector(2) int' to 'bool' in initialization", at the
+                    ;; initializer; other/error23.C's `bool b = !(v - v);`)
+                    "VarDecl"
+                    (let [qt (str/trim (str/replace (str (get-in x [:type :qualType])) #"\b(?:const|volatile)\b" ""))
+                          e (when (:init x) (last (:inner x)))
+                          vk (fn vk [e]
+                               (let [e (some-> e strip)]
+                                 (case (:kind e)
+                                   "DeclRefExpr" (= :vector (:k (kd e)))
+                                   "UnaryOperator" (and (#{"+" "-" "~" "!"} (:opcode e)) (vk (first (:inner e))))
+                                   "BinaryOperator" (and (#{"+" "-" "*" "/" "%" "&" "|" "^" "<<" ">>" "==" "!=" "<" ">" "<=" ">="} (:opcode e))
+                                                         (or (vk (first (:inner e))) (vk (second (:inner e)))))
+                                   false)))]
+                      (when (and (map? e) (or (= qt "bool") (int-type-size qt) (float-type-size qt)) (vk e))
+                        (report! e (str "could not convert a vector to '" qt "' in initialization"))))
                     nil)
                   (doseq [[kk v] x :when (and (not= kk :_ent) (or (map? v) (vector? v)))] (w v vars)))
                 (vector? x) (loop [ys x vars vars]

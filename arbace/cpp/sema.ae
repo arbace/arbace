@@ -958,8 +958,11 @@
                               (let [chain (take-while some? (iterate :parent scope))]
                                 ;; (cpp-sema-misc: or a namespace scope's declaration, cpp0x/decltype3.C's `decltype(aa.*&A::b) zz;`; cpp-read-tail's
                                 ;; rule too, cpp0x/variadic164.C's `decltype(zip_with(0)) d;`)
+                                ;; (cpp-sema-rest5: a function's scope (:fn-type) outside the innermost block too: a block-scope
+                                ;; function declaration's parameter, cpp2a/implicit-move4.C's `void g (decltype(throw x, true));`)
                                 (and (or (some #(= :block (:kind %)) chain) (every? #(= :ns (:kind %)) chain))
-                                     (not-any? #(or (= :tparams (:kind %)) (:fn-type %)) chain))))
+                                     (not-any? #(= :tparams (:kind %)) chain)
+                                     (not-any? :fn-type (take-while #(not= :block (:kind %)) chain)))))
                      (*on-refusal* e (or (:cx/node (ex-data e)) n)))
                    ;; (cpp-sema-body, the checker: in a template's definition checked by its hypothetical instantiation, every
                    ;; construct non-dependent, the operand's sure error the definition's, [temp.res.general]/6)
@@ -2796,6 +2799,18 @@
               ;; explicit(W()), is-constant-evaluated8.C)
               v (when-let [xn (and x (checking?) (get *decltypes* (str "explicit:" (str/replace x #"\s+" ""))))]
                   (try (let [a (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope :statics (atom [])} xn))
+                             ;; (cpp-sema-rest5: [dcl.fct.spec]/3, the constant-expression is a contextually converted constant
+                             ;; expression of type bool: one the evaluator is sure is not constant ([expr.const]/5: a call to a
+                             ;; function not constexpr, a throw-expression evaluated) is GCC's "explicit-specifier ... not a
+                             ;; constant expression", at the operation, else at the expression; cpp2a/explicit2.C's
+                             ;; `explicit(foo())` and `explicit(false ? 1 : throw 1)`)
+                             _ (when-let [h *on-refusal*]
+                                 (try (binding [*ce-manifest* true] (ce-eval (to-bool a)))
+                                      (catch arbace.lang.ExceptionInfo ex
+                                        (when (:cx/sure (ex-data ex))
+                                          (h (ex-info (str "codegen: explicit-specifier is not a constant expression (" (.getMessage ex) ")")
+                                                      {:codegen/refused :constexpr :cx/node {:range (or (:cx/at (ex-data ex)) (:range xn))}})
+                                             nil)))))
                              r (ce-try (to-bool a) true)]
                          (when (and (= :int (:op r)) (number? (:v r))) (:v r)))
                        (catch Exception _ nil)))
@@ -14116,6 +14131,34 @@
             :ty (case which (:load :xchg) (if (or (:rp ops) (:vp ops)) abi/void vt) :rmw vt (:cmpxchg :tas) abi/bool* abi/void)}
            ops))))
 
+(defn- cx-alloca-align-check!
+  "cpp-sema-rest5 (the checker): the GCC 15.2 manual's \"Other Built-in Functions\", `void *__builtin_alloca_with_align (size_t
+  size, size_t alignment)`: each argument converts implicitly to size_t, so a pointer, array, function or class is GCC's \"invalid
+  conversion\" ([conv.integral]: no standard conversion from them to an integer type); the alignment \"must be a constant integer
+  expression that evaluates to a power of 2 greater than or equal to CHAR_BIT and less than some unspecified maximum\" (in bits;
+  GCC's maximum, (UINT_MAX >> 1) + 1, as the test's own comment gives it): otherwise GCC's \"second argument to function
+  '__builtin_alloca_with_align' must be a constant integer power of 2 between '8' and '2147483648'\". At the call; an argument the
+  checker cannot analyze (a template's pattern) judges nothing. ext/builtin_alloca.C."
+  [ctx n]
+  (when (and (checking?) (= "DeclRefExpr" (:kind (first (kids n))))
+             (= "__builtin_alloca_with_align" (get-in (first (kids n)) [:referencedDecl :name])))
+    (let [args (vec (rest (kids n)))]
+      (when (= 2 (count args))
+        (let [an (fn [a] (try (rv (analyze ctx a)) (catch Exception _ nil)))
+              [a1 a2] (mapv an args)
+              bad? (fn [e] (let [t (abi/unq (:ty e))] (or (abi/ptr? t) (#{:arr :fn :class :nullptr} (:k t)))))
+              msg "second argument to function '__builtin_alloca_with_align' must be a constant integer power of 2 between '8' and '2147483648'"
+              ;; (at the call: an argument of a macro's expansion would place it at the macro's definition)
+              fail (fn [_ & m] (throw (ex-info (str "codegen: " (apply str m)) {:codegen/refused :builtin-arg :cx/node n})))]
+          (cond
+            (or (nil? a1) (nil? a2)) nil
+            (bad? a1) (fail :builtin-arg "invalid conversion to 'long unsigned int' (__builtin_alloca_with_align's size)")
+            (bad? a2) (fail :builtin-arg "invalid conversion to 'long unsigned int' (" msg ")")
+            (not (abi/integral? (abi/unq (:ty a2)))) (fail :builtin-arg msg)
+            :else (let [v (:v (ce-try a2))]
+                    (when-not (and (number? v) (>= (long v) 8) (<= (long v) 2147483648) (= 1 (Long/bitCount (long v))))
+                      (fail :builtin-arg msg)))))))))
+
 (def ^:private value-builtins
   {"__builtin_expect" :expect "__builtin_expect_with_probability" :expect "__builtin_constant_p" :constant-p
    "__builtin_is_constant_evaluated" :is-constant-evaluated
@@ -16765,7 +16808,7 @@
           r (cond-node ctx (to-bool ov) ov (binding [*cx-no-imm* (not *cx-arms-evaluated*)] (analyze ctx y)))]
       {:op :bind-opaque :id k :e x :body r :ty (:ty r) :cat (:cat r)})
     "CallExpr"
-    (if-let [op (when (do (cx-conv-call-check! ctx n) (= "DeclRefExpr" (:kind (first (kids n)))))
+    (if-let [op (when (do (cx-conv-call-check! ctx n) (cx-alloca-align-check! ctx n) (= "DeclRefExpr" (:kind (first (kids n)))))
                   ({"__builtin_operator_new" "operator new" "__builtin_operator_delete" "operator delete"}
                    (get-in (first (kids n)) [:referencedDecl :name])))]
       ;; __builtin_operator_new/delete: the global operator new or delete called as by a new- or delete-expression
@@ -17705,13 +17748,22 @@
               nil)
         v (when vid (var* vid))
         vt (:ty v)]
-    (when (and v (>= y 11) (some? (:fn-id ctx)) (= (:fn v) (:fn-id ctx)) (not (:static v)) (not (:v (abi/unq (abi/non-ref vt))))
+    (when (and v (>= y 11)
+               (or (and (some? (:fn-id ctx)) (= (:fn v) (:fn-id ctx)))
+                   ;; (cpp-sema-rest5: [expr.throw]/? (C++23 [class.copy.elision]/3) holds in an unevaluated operand too, a decltype's
+                   ;; operand analyzed from its scope alone (decltype-of), in a declaration of the function's body or of its
+                   ;; parameters: the entity lookup found there is a local or parameter of the enclosing function, the innermost
+                   ;; try-block the scope's; cpp2a/implicit-move4.C's `void g (decltype(throw x, true));` and `int =
+                   ;; decltype(throw x, true){}`)
+                   ;; (a default argument's parameters, cx-default-args!'s, belong to no function record)
+                   (and *cx-uneval-operand* (nil? (:fn-id ctx)) (or (some? (:fn v)) (= :param (:storage v)))))
+               (not (:static v)) (not (:v (abi/unq (abi/non-ref vt))))
                (or (and (= :var (:op a)) (not (abi/ref? vt)))
                    (and (= :deref (:op a)) (= :rref (:k vt)) (not (abi/fn? (:to vt)))))
                (if (>= y 20)
                  (#{:local :param} (:storage v))
                  (and (= :local (:storage v)) (not (:cx-handler v))))
-               (= (:cx-try v) (:cx-try ctx)))
+               (= (:cx-try v) (if (:fn-id ctx) (:cx-try ctx) (some :cx-try (take-while some? (iterate :parent (:scope ctx)))))))
       vid)))
 
 (defn- cx-implicit-move-init
@@ -18587,7 +18639,11 @@
                                   {:s :null})
            (fail :decl "local declaration " (:kind d)))))))
 
-(defn- block-ctx [ctx] (assoc ctx :scope (new-scope :block (:scope ctx))))
+(defn- block-ctx
+  [ctx]
+  ;; (cpp-sema-rest5, the checker: the innermost try-block's mark kept in the block's scope too, for an unevaluated operand
+  ;; analyzed from its scope alone, decltype-of's, cx-movable-var)
+  (assoc ctx :scope (cond-> (new-scope :block (:scope ctx)) (and (checking?) (:cx-try ctx)) (assoc :cx-try (:cx-try ctx)))))
 
 (defn- full [e] {:s :expr :e e})
 
