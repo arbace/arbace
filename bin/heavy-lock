@@ -1,27 +1,38 @@
 #!/bin/bash
 # The host's big-job lock taken in turn (doc/GATE-SURVEY.md, GTS32 (a), "As built: GT5"; two slots since 2026-11-23, "As
-# built: the big lock's two slots"): a FIFO of tickets in front of two flock slots, flock(1) being unfair (an audit queued
-# behind four gates waited three hours). Slot 1 is a plain flock on ARBACE_HEAVY_LOCK (default the main checkout's
-# .tmp/big.lock), so that this and `flock big.lock CMD` exclude each other as before; slot 2 a plain flock on LOCK.2.
+# built: the big lock's two slots"; N slots since 2026-11-29, "As built: N slots"): a FIFO of tickets in front of N flock
+# slots, flock(1) being unfair (an audit queued behind four gates waited three hours). N is HEAVY_LOCK_SLOTS, else the file
+# LOCK.slots, else 2, read again on every look (a change reaches the waiters already queued). Slot 1 is a plain flock on
+# ARBACE_HEAVY_LOCK (default the main checkout's .tmp/big.lock), so that this and `flock big.lock CMD` exclude each other as
+# before; slot k (2..N) a plain flock on LOCK.k.
 #
 # Usage: bin/heavy-lock CMD [ARG...]
-#   Takes a ticket (LOCK.queue/TIME-PID holding the process's start time, TIME the nanoseconds of the arrival: the order)
-#   and its state beside it (LOCK.queue/.s-TIME-PID: "STARTTIME STATE NEED-KIB", STATE wait, 1 or 2), waits until no
-#   earlier ticket is waiting (a holder's does not count; a ticket whose process is gone is removed by the next waiter),
-#   then takes a slot: slot 1 when free, else slot 2. A job that would run beside another (the other slot held) is admitted
-#   only when its declared need fits: MemAvailable less 2 GiB, less what the other slot's holders declared and have not
-#   reached yet (their declared need less their process tree's RSS), above HEAVY_MEM_GIB (default 24: a gate build peaks
-#   at about 22 GiB; `all`: the host's MemTotal, a job that never runs beside another). The head that does not fit waits;
-#   a later ticket that fits passes it only to run beside a holder (backfill, since 2026-11-24). CMD runs with ARBACE_HEAVY_HELD=1 (the tools inside take no lock of their own: GTS31
-#   (b), bin/lib/heavy.bash) and ARBACE_HEAVY_SLOT, its status the command's; the ticket goes when CMD ends.
+#   Takes a ticket (LOCK.queue/TIME-PID holding the process's start time, TIME the nanoseconds of the arrival: the order),
+#   its state beside it (LOCK.queue/.s-TIME-PID: "STARTTIME STATE NEED-KIB", STATE wait or the slot held, 1..N) and its
+#   version's mark (LOCK.queue/.v-TIME-PID, written first: a ticket with a state and no mark is the two-slot version's),
+#   waits until no earlier ticket is waiting (a holder's does not count; a ticket whose process is gone is removed by the
+#   next waiter), then takes the lowest free slot. It runs alone, with no memory rule, only when every other slot is free;
+#   a job that would run beside others is admitted only when its declared need fits: MemAvailable less 2 GiB, less what
+#   every other slot's holder declared and has not reached yet (their declared need less their process tree's RSS), above
+#   HEAVY_MEM_GIB (default 24: a gate build peaks at about 22 GiB; `all`: the host's MemTotal, a job that never runs beside
+#   another). The head that does not fit waits; a later ticket that fits passes it only to run beside a holder, and only
+#   when no earlier waiting ticket fits (backfill, since 2026-11-24). CMD runs with ARBACE_HEAVY_HELD=1 (the tools inside
+#   take no lock of their own: GTS31 (b), bin/lib/heavy.bash) and ARBACE_HEAVY_SLOT (1..N), holding its own slot's
+#   descriptor alone, its status the command's; the ticket goes when CMD ends.
 #   With ARBACE_HEAVY_HELD set already, CMD runs at once (the caller holds the lock).
 #
 # With plain flock: an agent running `flock LOCK CMD` takes no ticket. It competes for slot 1 with the head of the
 # queue alone (it may come before the head, flock's unfairness, once, never before the rest), it never waits for the
 # queue, and a ticket beside it needs the memory to fit. A ticket of the one-slot version (no state file beside it,
 # 2026-11-23's waiters during the change) waits for every earlier ticket and then for slot 1: a waiter after one takes
-# slot 2 only (never slot 1 before it), and always under the memory rule (the older one will hold slot 1).
-# The queue's state: `bin/heavy-lock --queue` lists the live tickets, each with its slot or "waiting".
+# slot 2..N only (never slot 1 before it), and always under the memory rule (the older one will hold slot 1).
+# A ticket of the two-slot version (a state, no mark: the waiters queued when this file replaced it, bash keeping the
+# replaced file open, and a worktree whose bin/heavy-lock predates N slots) knows slots 1 and 2 alone: it takes slot 1 or
+# 2, reads a holder of slot 3..N ahead of it as a one-slot ticket (it then leaves slot 1), counts only slots 1 and 2's
+# holders in its memory rule and runs alone when those two are free. This file counts its holders as any, and an earlier
+# two-slot waiter stops a later ticket's backfill only when a slot it can take (1, 2) is free to it. While such a waiter
+# is queued beside holders of slot 3..N it can over-admit (their unreached need ignored), until the old waiters run out.
+# The queue's state: `bin/heavy-lock --queue` lists the live tickets, each with its slot or "waiting", then each free slot.
 # Environment: ARBACE_HEAVY_LOCK, HEAVY_MEM_GIB, HEAVY_LOCK_POLL (seconds between looks at the queue, default 2),
 # HEAVY_LOCK_WAITS (a file the seconds waited are appended to), HEAVY_LOCK_MEMAVAIL_KIB (MemAvailable's stand-in: the tests).
 set -uo pipefail
@@ -32,9 +43,23 @@ main_root() {
     && [ "$(basename "$common")" = .git ] && dirname "$common" || echo "$root"
 }
 lock=${ARBACE_HEAVY_LOCK:-$(main_root)/.tmp/big.lock}
-lock2=$lock.2
 q=$lock.queue
 mkdir -p "$q" "$(dirname "$lock")" || exit 1
+# slot K's file: LOCK for 1, LOCK.K for 2..N
+slot_file() { if [ "$1" = 1 ]; then echo "$lock"; else echo "$lock.$1"; fi; }
+# the host's slots (2026-11-25, after an OOM; the user; N since 2026-11-29, the user: "more lock slots"): HEAVY_LOCK_SLOTS, else
+# the file LOCK.slots, else 2, read on every look; at 1 a ticket takes slot 1 alone (no job beside another, no backfill), so one
+# heavy job runs at a time whatever its declaration, but for the small slot 2 (slot_ok). nslot: the slots a ticket may take (at
+# least 2: slot 1 and the small one); mslot: the slot files looked at, nslot and every LOCK.K above it there (a lowered N's
+# holders still seen)
+read_slots() {
+  slots=${HEAVY_LOCK_SLOTS:-$(cat "$lock.slots" 2>/dev/null || echo 2)}
+  case $slots in ''|*[!0-9]*) slots=2 ;; esac
+  slots=$(( 10#$slots )); [ "$slots" -ge 1 ] || slots=2
+  nslot=$slots; [ "$nslot" -ge 2 ] || nslot=2
+  mslot=$nslot; while [ -e "$lock.$(( mslot + 1 ))" ]; do mslot=$(( mslot + 1 )); done
+}
+read_slots
 
 # a process's start time (field 22 of /proc/PID/stat), so that a reused PID is not taken for the waiter
 starttime() { local s; s=$(cat "/proc/$1/stat" 2>"$q/.err") || return 1; s=${s##*) }; set -- $s; echo "${20}"; }
@@ -48,6 +73,8 @@ live() {
 }
 # a ticket's state file (written before the ticket, so a ticket without one is the one-slot version's)
 state() { cat "$q/.s-$1" 2>"$q/.err"; }
+# a ticket of this version (its mark, written before its state: a state without a mark is the two-slot version's)
+marked() { [ -e "$q/.v-$1" ]; }
 # the live tickets in order, the dead removed, and the state files of processes gone
 tickets() {
   local t s st
@@ -55,9 +82,9 @@ tickets() {
     case $t in .*) continue ;; esac
     if live "$t"; then echo "$t"; else rm -f "${q:?}/$t"; fi
   done
-  for s in "$q"/.s-*; do
+  for s in "$q"/.s-* "$q"/.v-*; do
     [ -e "$s" ] || continue
-    t=${s##*/.s-}
+    t=${s##*/.[sv]-}
     read -r st _ < "$s" 2>"$q/.err" || continue
     [ "$(starttime "${t##*-}")" = "$st" ] || rm -f "$s"
   done
@@ -68,12 +95,12 @@ need_kib() {
   if [ "$1" = all ]; then memtotal_kib; return; fi
   awk -v g="$1" 'BEGIN { if (g !~ /^[0-9]+(\.[0-9]+)?$/) exit 1; printf "%d\n", g * 1048576 }'
 }
-# the slots held by plain flocks seen in /proc/locks (their holders' PIDs, a line a slot: "SLOT PID")
+# the slots held by flocks seen in /proc/locks (the PIDs that took them, a line a slot: "SLOT PID"), slots 1..mslot
 lock_holders() {
-  local i1 i2
-  i1=$(stat -c %i "$lock" 2>"$q/.err"); i2=$(stat -c %i "$lock2" 2>"$q/.err")
-  awk -v i1="${i1:--}" -v i2="${i2:--}" '$3 != "->" && $2 == "FLOCK" {
-      n = split($6, f, ":"); if (f[n] == i1) print 1, $5; else if (f[n] == i2) print 2, $5 }' /proc/locks
+  local k ins=
+  for (( k = 1; k <= mslot; k++ )); do ins="$ins $k:$(stat -c %i "$(slot_file "$k")" 2>"$q/.err" || echo -)"; done
+  awk -v ins="$ins" 'BEGIN { n = split(ins, a, " "); for (i = 1; i <= n; i++) { split(a[i], b, ":"); if (b[2] != "-") sl[b[2]] = b[1] } }
+    $3 != "->" && $2 == "FLOCK" { n = split($6, f, ":"); if (f[n] in sl) print sl[f[n]], $5 }' /proc/locks
 }
 
 if [ "${1:-}" = --queue ]; then
@@ -81,9 +108,10 @@ if [ "${1:-}" = --queue ]; then
   for t in $(tickets); do
     pid=${t##*-}
     read -r _ s nk <<< "$(state "$t")"
+    ver=; [ -n "${s:-}" ] && ! marked "$t" && ver=", two-slot version"
     case ${s:-} in
-      wait) what="waiting (needs $(( nk / 1048576 )) GiB)" ;;
-      1|2) what="slot $s (needs $(( nk / 1048576 )) GiB)" ;;
+      wait) what="waiting (needs $(( nk / 1048576 )) GiB$ver)" ;;
+      [1-9]|[1-9][0-9]) what="slot $s (needs $(( nk / 1048576 )) GiB$ver)" ;;
       *) # the one-slot version's: its flock(1), a child, holds slot 1, or it waits
          what="waiting (one-slot version)"
          for c in $(cat /proc/"$pid"/task/*/children 2>"$q/.err"); do
@@ -99,6 +127,10 @@ if [ "${1:-}" = --queue ]; then
     ls "$q" | grep -q -- "-$pp\$" && continue
     echo "(no ticket) slot $s: $(tr '\0' ' ' < "/proc/$p/cmdline" 2>"$q/.err" | cut -c1-160)"
   done <<< "$holders"
+  # every slot no flock holds
+  for (( k = 1; k <= nslot; k++ )); do
+    grep -q "^$k " <<< "$holders" || echo "slot $k: free ($(slot_file "$k"))"
+  done
   exit 0
 fi
 [ $# -gt 0 ] || { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
@@ -109,22 +141,48 @@ t0=$(date +%s)
 me=$(date +%s%N)-$$
 st0=$(starttime $$) || exit 1
 put_state() { echo "$st0 $1 $need" > "$q/.t-$me" && mv -f "$q/.t-$me" "$q/.s-$me"; }
+trap 'rm -f "${q:?}/$me" "${q:?}/.s-$me" "${q:?}/.t-$me" "${q:?}/.v-$me" "${q:?}/.u-$me"' EXIT
+echo "$st0 $slots" > "$q/.u-$me" && mv -f "$q/.u-$me" "$q/.v-$me" || exit 1
 put_state wait || exit 1
 echo "$st0" > "$q/.$me" && mv "$q/.$me" "$q/$me" || exit 1
-trap 'rm -f "${q:?}/$me" "${q:?}/.s-$me" "${q:?}/.t-$me"' EXIT
 trap 'exit 143' TERM INT HUP
-exec {f1}>>"$lock" {f2}>>"$lock2" || exit 1
+# the slots' descriptors, fd[K] for slot K, opened as the slots appear (N read on every look)
+declare -a fd
+open_slots() {
+  local k x
+  for (( k = 1; k <= mslot; k++ )); do
+    [ -n "${fd[k]:-}" ] && continue
+    exec {x}>>"$(slot_file "$k")" || return 1
+    fd[k]=$x
+  done
+}
+open_slots || exit 1
+# the admission's mutex (2026-11-29), a flock on LOCK.admit: a look, from reading the queue to a slot taken and its state written, is one ticket's at a
+# time, so that two tickets taking two free slots at once never each find the memory free of the other (with N slots two looks
+# meet often: a FIFO of five passed out of order, two admitted where one fitted); the two-slot and one-slot versions take none
+exec {fa}>>"$lock.admit" || exit 1
 poll=${HEAVY_LOCK_POLL:-2}
-# the host's slots (2026-11-25, after an OOM; the user): HEAVY_LOCK_SLOTS, else the file LOCK.slots, else 2; at 1 a ticket takes
-# slot 1 alone (no job beside another, no backfill), so one heavy job runs at a time whatever its declaration
-slots=${HEAVY_LOCK_SLOTS:-$(cat "$lock.slots" 2>/dev/null || echo 2)}
 # at 1 the second slot still takes a small job (declared at most HEAVY_LOCK_SMALL_GIB, 8; the user, 2026-11-25), under the memory rule
 # the small slot's limit: HEAVY_LOCK_SMALL_GIB, else the file LOCK.small_gib, else 8 (the user, 2026-11-26: 16 by the file); read again
 # on every look, so a change reaches the waiters already in the queue
 small_gib() { echo "${HEAVY_LOCK_SMALL_GIB:-$(cat "$lock.small_gib" 2>/dev/null || echo 8)}"; }
-slot2_ok() { [ "$slots" != 1 ] || [ "${1:-$need}" -le "$(( $(small_gib) * 1048576 ))" ]; }
+# may a need (default this ticket's) take slot K: slot 1 always, 2..nslot at N > 1, at N = 1 slot 2 a small need alone
+slot_ok() {
+  [ "$1" = 1 ] && return 0
+  [ "$1" -le "$nslot" ] || return 1
+  [ "$slots" != 1 ] || [ "${2:-$need}" -le "$(( $(small_gib) * 1048576 ))" ]
+}
+# every slot but the one held ($slot) free: each taken and let go at once
+others_free() {
+  local k
+  for (( k = 1; k <= mslot; k++ )); do
+    [ "$k" = "$slot" ] && continue
+    flock -n "${fd[k]}" || return 1
+    flock -u "${fd[k]}"
+  done
+}
 
-# the KiB the other holders (state 1 or 2) declared and have not reached yet: their need less their process tree's RSS
+# the KiB the other holders (state 1..N) declared and have not reached yet: their need less their process tree's RSS
 # a hard memory cap per job (the user, 2026-11-26): when cgroup v2's memory controller is delegated at /sys/fs/cgroup (mounted by
 # hand: `mount -t cgroup2 cgroup2 /sys/fs/cgroup; echo +memory > /sys/fs/cgroup/cgroup.subtree_control`), each job runs in a group
 # of its own, arbace-lock/TICKET, with memory.max at HEAVY_LOCK_CAP_PCT (125) percent of HEAVY_MEM_GIB and memory.oom.group 1: a job
@@ -138,7 +196,7 @@ unreached_kib() {
   for t in "$@"; do
     [ "$t" = "$me" ] && continue
     read -r _ s nk <<< "$(state "$t")"
-    case ${s:-} in 1|2) hs+=("${t##*-}:${nk:-0}") ;; esac
+    case ${s:-} in [1-9]|[1-9][0-9]) hs+=("${t##*-}:${nk:-0}") ;; esac
   done
   [ ${#hs[@]} -gt 0 ] || { echo 0; return; }
   pg=$(( $(getconf PAGESIZE) / 1024 ))
@@ -155,60 +213,83 @@ fits() {
   local avail un
   avail=${HEAVY_LOCK_MEMAVAIL_KIB:-$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)}
   un=$(unreached_kib "$@")
+  fitroom=$(( avail - 2097152 - un ))
   memmsg="MemAvailable $(( avail / 1048576 )) GiB less 2 GiB less $(( un / 1048576 )) GiB the other holders have not reached, against $(( need / 1048576 )) GiB (HEAVY_MEM_GIB)"
-  [ $(( avail - 2097152 - un )) -gt $(( need * $(cap_pct) / 100 )) ]
+  [ "$fitroom" -gt $(( need * $(cap_pct) / 100 )) ]
+}
+# does an earlier waiter (ahead_needs) fit in ROOM KiB, at its cap as fits() reads it, in a slot it can take ($holders: the
+# slots held when the look began): each earlier need at its cap (2026-11-29: the raw need here against fits()'s 125% let a
+# head that could not fit cancel every backfill, the queue idle behind it until the holder ended); a two-slot waiter only
+# when slot 1 or 2 is free to it (with both held it cannot take slot 3..N, and a later ticket may)
+ahead_fit() {
+  local e nk
+  for e in $ahead_needs; do
+    nk=${e#*:}
+    case ${e%%:*} in
+      n) slot_ok 2 "$nk" || continue ;;
+      o) { ! grep -q '^1 ' <<< "$holders" || { ! grep -q '^2 ' <<< "$holders" && slot_ok 2 "$nk"; }; } || continue ;;
+      ox) { ! grep -q '^2 ' <<< "$holders" && slot_ok 2 "$nk"; } || continue ;;
+    esac
+    [ $(( nk * $(cap_pct) / 100 )) -lt "$1" ] && return 0
+  done
+  return 1
 }
 
-announced= memsaid= slot= backfill= bf_seen=0 memmsg=
+announced= memsaid= slot= backfill= bf_seen=0 memmsg= fitroom= holders=
 while :; do
+  read_slots; open_slots || exit 1
+  flock "$fa"
   live_t=$(tickets)
-  waiting_ahead= old_ahead= ahead_needs=
+  # ahead_needs: each earlier waiter, KIND:NEED-KIB, KIND n (this version), o (the two-slot version's: slot 1 or 2), ox (the
+  # two-slot version's behind a holder of slot 3..N or a one-slot ticket, which it reads as one-slot: slot 2 alone)
+  waiting_ahead= old_ahead= ahead_needs= odd=
   for t in $live_t; do
     [ "$t" = "$me" ] && break
     read -r _ s nk <<< "$(state "$t")"
     case ${s:-} in
-      wait) waiting_ahead=1; ahead_needs="$ahead_needs ${nk:-0}" ;;
-      1|2) ;;
-      *) old_ahead=1 ;;   # the one-slot version's ticket: it waits for slot 1 or holds it
+      wait) waiting_ahead=1
+            if marked "$t"; then ahead_needs="$ahead_needs n:${nk:-0}"; else ahead_needs="$ahead_needs o${odd:+x}:${nk:-0}"; fi ;;
+      [1-9]|[1-9][0-9]) [ "$s" -le 2 ] || odd=1 ;;
+      *) old_ahead=1; odd=1 ;;   # the one-slot version's ticket: it waits for slot 1 or holds it
     esac
   done
   # backfill (2026-11-24): when a slot is free beside a holder and no earlier waiting ticket fits there (each needs, at its
   # cap, more than MemAvailable less 2 GiB less the holders' unreached need), a later ticket that fits takes it, so a small
   # job runs beside a big one instead of idling behind a head that cannot fit; HEAVY_LOCK_BACKFILL=0 turns it off
   backfill=
-  if [ -n "$waiting_ahead" ] && [ -z "$old_ahead" ] && [ "${HEAVY_LOCK_BACKFILL:-1}" != 0 ] && [ -n "$(lock_holders)" ]; then
+  if [ -n "$waiting_ahead" ] && [ -z "$old_ahead" ] && [ "${HEAVY_LOCK_BACKFILL:-1}" != 0 ] && holders=$(lock_holders) && [ -n "$holders" ]; then
     avail=${HEAVY_LOCK_MEMAVAIL_KIB:-$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)}
     room=$(( avail - 2097152 - $(unreached_kib $live_t) ))
     backfill=1
-    # each earlier need at its cap, as fits() reads it (2026-11-29: the raw need here against fits()'s 125% let a head that
-    # could not fit cancel every backfill, the queue idle behind it until the holder ended)
-    for nk in $ahead_needs; do slot2_ok "$nk" || continue; [ $(( nk * $(cap_pct) / 100 )) -lt "$room" ] && { backfill=; break; }; done
-    slot2_ok || backfill=
+    ahead_fit "$room" && backfill=
+    slot_ok 2 || backfill=
   fi
   # the head keeps its turn: a backfill tries only after the rule held on two looks in a row
   if [ -n "$backfill" ]; then bf_seen=$(( bf_seen + 1 )); [ "$bf_seen" -ge 2 ] || backfill=; else bf_seen=0; fi
   if [ -z "$waiting_ahead" ] || [ -n "$backfill" ]; then
-    # slot 1 unless a one-slot ticket is ahead (it takes slot 1 when its turn comes), else slot 2
-    if [ -z "$old_ahead" ] && flock -n "$f1"; then slot=1
-    elif slot2_ok && flock -n "$f2"; then slot=2
-    fi
+    # the lowest free slot, not slot 1 when a one-slot ticket is ahead (it takes slot 1 when its turn comes)
+    for (( k = 1; k <= nslot; k++ )); do
+      [ "$k" = 1 ] && [ -n "$old_ahead" ] && continue
+      slot_ok "$k" || continue
+      flock -n "${fd[k]}" && { slot=$k; break; }
+    done
     if [ -n "$slot" ]; then
       if [ -n "$backfill" ]; then
-        # a backfill runs only beside a holder: with the other slot free the head may run alone, so give way
-        if [ "$slot" = 1 ]; then other=$f2; else other=$f1; fi
-        if ! flock -n "$other"; then fits $live_t && break
-        else flock -u "$other"; fi
+        # a backfill runs only beside a holder: with every other slot free the head may run alone, so give way; and only
+        # while no earlier waiter fits in the room fits() found (a holder may have ended since the look began)
+        others_free || { fits $live_t && ! ahead_fit "$fitroom" && break; }
       else
-      # alone (slot 1 taken, slot 2 free): no memory rule; beside another: its need must fit
-      if [ "$slot" = 1 ] && flock -n "$f2" && flock -u "$f2"; then break; fi
-      fits $live_t && break
+        # alone (slot 1 taken, every other slot free): no memory rule; beside others: its need must fit
+        [ "$slot" = 1 ] && others_free && break
+        fits $live_t && break
       fi
-      [ "$slot" = 1 ] && flock -u "$f1" || flock -u "$f2"
+      flock -u "${fd[slot]}"
       slot=
-      [ -z "$memsaid" ] && [ -n "$memmsg" ] && echo "heavy-lock: next in turn for $lock, waiting for memory to run beside the other slot's job ($memmsg)" >&2
+      [ -z "$memsaid" ] && [ -n "$memmsg" ] && echo "heavy-lock: next in turn for $lock, waiting for memory to run beside the other slots' jobs ($memmsg)" >&2
       memsaid=1
     fi
   fi
+  flock -u "$fa"
   if [ -z "$announced" ]; then
     echo "heavy-lock: waiting in turn for $lock ($(grep -n -x "$me" <<< "$live_t" | cut -d: -f1) in the queue)" >&2
     announced=1
@@ -216,8 +297,9 @@ while :; do
   sleep "$poll"
 done
 put_state "$slot" || exit 1
+flock -u "$fa"
 # the slot held: the seconds waited appended to HEAVY_LOCK_WAITS when set (bin/gate's step's .waits: the summary's "its
-# tools waited ... for the lock"), then CMD, which inherits the held slot's descriptor (as flock(1)'s child did), not the other's
+# tools waited ... for the lock"), then CMD, which inherits the held slot's descriptor (as flock(1)'s child did), not the others'
 [ -z "${HEAVY_LOCK_WAITS:-}" ] || echo $(( $(date +%s) - t0 )) >> "$HEAVY_LOCK_WAITS"
 cg=
 if cg_on && [ "${HEAVY_MEM_GIB:-24}" != all ]; then
@@ -227,13 +309,9 @@ if cg_on && [ "${HEAVY_MEM_GIB:-24}" != all ]; then
   if mkdir "$cg" 2>/dev/null && echo $(( need * 1024 * $(cap_pct) / 100 )) > "$cg/memory.max" 2>/dev/null \
      && echo 1 > "$cg/memory.oom.group" 2>/dev/null; then :; else rmdir "$cg" 2>/dev/null; cg=; fi
 fi
-if [ "$slot" = 1 ]; then
-  ( [ -z "$cg" ] || echo "$BASHPID" > "$cg/cgroup.procs" || exit 125
-    export ARBACE_HEAVY_HELD=1 ARBACE_HEAVY_LOCK="$lock" ARBACE_HEAVY_SLOT=1; exec "$@" {f2}>&- )
-else
-  ( [ -z "$cg" ] || echo "$BASHPID" > "$cg/cgroup.procs" || exit 125
-    export ARBACE_HEAVY_HELD=1 ARBACE_HEAVY_LOCK="$lock" ARBACE_HEAVY_SLOT=2; exec "$@" {f1}>&- )
-fi
+( [ -z "$cg" ] || echo "$BASHPID" > "$cg/cgroup.procs" || exit 125
+  for k in "${!fd[@]}"; do [ "$k" = "$slot" ] || eval "exec ${fd[k]}>&-"; done; eval "exec $fa>&-"
+  export ARBACE_HEAVY_HELD=1 ARBACE_HEAVY_LOCK="$lock" ARBACE_HEAVY_SLOT="$slot"; exec "$@" )
 st=$?
 if [ -n "$cg" ]; then
   grep -q '^oom_kill [1-9]' "$cg/memory.events" 2>/dev/null \
