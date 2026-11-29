@@ -1780,7 +1780,13 @@
                            ;; with one of the same set of types alone, not with noexcept(false) or a non-throwing one; a
                            ;; declaration without one is not judged, as GCC)
                            dyn (or (and (map? oc) (map? c) (not= oc c))
-                                   (and (map? oc) (#{:nfalse :nothrow} c)) (and (#{:nfalse :nothrow} oc) (map? c)))
+                                   (and (map? oc) (#{:nfalse :nothrow} c)) (and (#{:nfalse :nothrow} oc) (map? c))
+                                   ;; (cpp-sema-rest: and a function template's redeclaration without one after a dynamic one
+                                   ;; naming types, C++11's [except.spec]/3 -- "all declarations ... shall have a compatible
+                                   ;; exception-specification" --, GCC's "declaration of 'void foo()' has a different exception
+                                   ;; specifier", eh/spec8.C's foo and its friend)
+                                   (and (map? oc) (seq (:dyn oc)) (= :none c) (vector? k) (string? (peek k)) (str/starts-with? (peek k) "<")))
+                           keep (and (map? oc) (= :none c))
                            oc (if (= :nfalse oc) :none oc) c (if (= :nfalse c) :none c)
                            bad (or dyn
                                    (and (#{:none :nothrow} oc) (#{:none :nothrow} c) (not= oc c))
@@ -1793,7 +1799,7 @@
                          ;; (cpp-decl2: the later declaration's specification is the one the next is held to, as GCC's
                          ;; merged declaration keeps it: cpp0x/noexcept46.C's friend g() noexcept(true) after friend g()
                          ;; noexcept(false) after g() noexcept(true))
-                         (when-not (or (#{:inst :uninst} friend-of) (#{:inst :uninst} ofr))
+                         (when-not (or keep (#{:inst :uninst} friend-of) (#{:inst :uninst} ofr))
                            (.put decls k [f c friend-of]))))
                      (.put decls k [f c friend-of]))))
         instantiated? (fn [rec nm]
@@ -1845,11 +1851,42 @@
                         bs (bases rec #{cname})]
                     (doseq [m (:inner rec)
                             :when (and (= "CXXMethodDecl" (:kind m)) (mine? m) (not (:explicitlyDeleted m)) (get-in m [:loc :offset]))
-                            :let [[sig exc] (split-exc (str (get-in m [:type :qualType])))]
-                            :when (#{:none :nfalse} (exc-class exc))]
+                            :let [[sig exc] (split-exc (str (get-in m [:type :qualType])))
+                                  oc (exc-class exc)]
+                            :when (or (#{:none :nfalse} oc) (map? oc))]
+                      ;; (cpp-sema-rest: before C++17, [except.spec]/5 of C++11 and C++14, the overrider allows only the exceptions
+                      ;; the base's allows: a base's dynamic exception specification against an overrider that may throw anything,
+                      ;; and a base's non-throwing one or a dynamic one against an overrider's dynamic one naming a type outside it
+                      ;; -- judged for fundamental types alone, a class's handler matching left; cpp0x/noexcept08.C's j and E::g)
                       (when (some (fn [br] (some (fn [bm] (and (= "CXXMethodDecl" (:kind bm)) (:virtual bm) (= (:name bm) (:name m))
-                                                                (let [[bsig bexc] (split-exc (str (get-in bm [:type :qualType])))]
-                                                                  (and (= bsig sig) (= :nothrow (exc-class bexc))))))
+                                                                (let [[bsig bexc] (split-exc (str (get-in bm [:type :qualType])))
+                                                                      bc (exc-class bexc)
+                                                                      fund? (fn [t] (re-matches #"(?:(?:unsigned|signed|short|long|int|char|bool|float|double|wchar_t|char8_t|char16_t|char32_t)\s*)+" t))]
+                                                                  (and (= bsig sig)
+                                                                       (cond (= :nothrow bc) (or (#{:none :nfalse} oc) (and (map? oc) (seq (:dyn oc))))
+                                                                             (map? bc) (or (#{:none :nfalse} oc)
+                                                                                           (and (map? oc)
+                                                                                                (some #(and (not (contains? (:dyn bc) %))
+                                                                                                            (or (fund? %)
+                                                                                                                ;; (a class of the region, every base known, none of the
+                                                                                                                ;; base's types an unambiguous public base of it,
+                                                                                                                ;; [except.handle]/3: eh/shadow1.C's throw (D) of D :
+                                                                                                                ;; private B against throw (B))
+                                                                                                                (let [pub (fn pub [cn seen]
+                                                                                                                            (let [r (.get recs [path cn])]
+                                                                                                                              (cond (nil? r) nil
+                                                                                                                                    (contains? seen cn) #{}
+                                                                                                                                    :else (reduce (fn [a b] (when a
+                                                                                                                                                              (let [bn (str/trim (str (get-in b [:type :qualType])))
+                                                                                                                                                                    acc (:writtenAccess b)
+                                                                                                                                                                    p? (or (= "public" acc) (and (contains? #{nil "none"} acc) (not= "class" (:tagUsed r))))
+                                                                                                                                                                    sub (pub bn (conj seen cn))]
+                                                                                                                                                                (when sub (if p? (into (conj a bn) sub) a)))))
+                                                                                                                                                  #{} (:bases r)))))
+                                                                                                                      ps (pub % #{})]
+                                                                                                                  (and ps (not-any? ps (:dyn bc))))))
+                                                                                                      (:dyn oc))))
+                                                                             :else false)))))
                                                  (:inner br)))
                                   bs)
                         (let [[l c] (line-col starts (long (get-in m [:loc :offset])))
