@@ -13808,4 +13808,13 @@ earlier rounds' chronic one: alone in dm, base `e6a29ec2f` 217 s and head 243 s 
 beside t4's run). t4 (this branch's using-declaration rules, since taken out for cpp-sema-rest's), 87 files -- every pass that
 writes a using-declaration, the rows: 0 lost, using2 gained.
 
+The final check at `bb3619c3e` (mac/next `2d6b44a25`, cpp-int2-1129 recorded, merged): the four rows, other/nontype-1.C, overload/using2.C
+(cpp-sema-rest's rules) and the dg negative control's pair, 8 files: the four rows gained, 0 lost, the control
+(dr2082-vs-dr1423) failing as it must.
+
+The remaining deferred set, `bin/reap --entries` at that merge: the C++ read cell 6,249 / 0 / 14, its 14 :own-diag rows these four
+and cpp-read-tail4-1129's ten (cpp0x/pr47416.C, cpp0x/variadic-alias6.C, cpp23/ext-floating12.C, other/error35.C,
+parse/crash36.C, template/crash104.C, template/crash70.C, template/nested3.C, template/nontype25.C, template/spec8.C): once
+these four are recorded, no deferred row is left without an owner.
+
 Left: none of the rows taken.
