@@ -298,6 +298,17 @@
                    ;; return type)
                    (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
                                    (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
+                   ;; (cpp-tmpl-b, the checker: [expr.const]/4, a const integral variable is usable in constant expressions only
+                   ;; once its initializing declaration is reachable: a static data member declared in its class without an
+                   ;; initializer, or a main file's `extern const` variable, with no definition giving one before -- no template
+                   ;; argument, a sure failure (sema's ce rule for the reads, cpp-sema-rest4's); cpp0x/pr58674.C's B<T::i> of
+                   ;; `static const int i;`)
+                   (and (sema/checking?) (:c (:ty v)) (nil? (:init v)) (nil? (:init-node v)) (:name v) (not (:constexpr v)) (not (:cx-constexpr v))
+                        (abi/integral? (abi/unq (:ty v))) (not (abi/ref? (:ty v)))
+                        (#{:global :member-static} (:storage v)) (or (:cx-decl v) (= :member-static (:storage v)))
+                        (not (some-> (:node v) sema/header-node?)))
+                   (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
+                                   (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
                    :else (fail :template "not a constant: " (str/join "::" parts))))
       ;; (cpp-read-tail, the checker: in a substitution, a pack bound to its elements named as one constant, outside an expansion
       ;; ([temp.variadic]/5, the declaration's own error): the template surely drops out; cpp0x/variadic164.C's
@@ -319,7 +330,9 @@
         (let [e (first (map second (sema/class-lookup (:id t) nm false)))]
           (if (= :var (:e e))
             (let [v (sema/var* (:id e))]
-              (if (and (:c (:ty v)) (:init v)) (var-value v (sema/const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v))) (fail :template "not a constant: " nm)))
+              (if (and (:c (:ty v)) (:init v)) (var-value v (sema/const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v)))
+                  ;; (cpp-tmpl-b: a static data member with no initializer yet, const-entity's rule)
+                  (if (sema/checking?) (const-entity (:scope (abi/cls (:id t))) [nm]) (fail :template "not a constant: " nm))))
             (const-entity (:scope (abi/cls (:id t))) [nm]))))))
 
 (def ^:private binary-fns
