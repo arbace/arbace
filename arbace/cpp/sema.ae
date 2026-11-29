@@ -10702,6 +10702,18 @@
                                       (or (= 1 (count viable)) (every? #(zero? (long (:rank %))) (second (first best)))))
                              (cx-deleted-implicit! f)
                              (cx-cmp-explain! (:id f))
+                             ;; (cpp-last-h, the checker: the call in a system header's function instantiated for the program -- an
+                             ;; odr-use, [temp.inst]/5 -- of a function the main file declares deleted, `A(const A&) = delete;`: the
+                             ;; program refers to a deleted function, [dcl.fct.def.delete]/2, an error in that header (GCC's "use of
+                             ;; deleted function" there, an error outside the main file); not in a substitution, a constraint, a
+                             ;; template definition's hypothetical instantiation nor an implicit member's definition.
+                             ;; cpp0x/initlist-opt1.C's std::list<A> v = {1,2,3}: list's initializer-list constructor copies the
+                             ;; list's const elements, [dcl.init.list]/5, by allocator construct's new-expression)
+                             (when (and (not (:implicit f)) (map? (:node f)) (:range (:node f)) (not (header-node? (:node f)))
+                                        (not (cx-subst?)) (nil? *cx-constraint-of*) (not *cx-defcheck*) (not *cx-in-implicit*)
+                                        (some-> *at* deref header-node?))
+                               (throw (ex-info (str "codegen: call to a deleted function " (:name f))
+                                               {:codegen/refused :overload :cx/header-error "use of deleted function"})))
                              (fail :overload "call to a deleted function " (:name f) (if (:implicit f) " (implicitly deleted)" "")))
                            ;; (queue 497, the checker: [class.compare.default]/2, a defaulted == of a class with a member of
                            ;; reference type or with variant members (a union, an anonymous union member) is defined as
@@ -15424,6 +15436,28 @@
               (fail :overload "ambiguous call (a reversed operator== and the built-in operator==)"))))
         :else nil))))
 
+(def ^:dynamic *op-adl-enum-tmpls*
+  "cpp-last-h (the checker): true while an operator of a template argument's constant expression text on enumerators is resolved
+  (arbace.cpp.template/enum-operator): operator-call's candidates then also take the operator function templates that
+  argument-dependent lookup finds through the enumerations ([over.match.oper]/3.2 with [basic.lookup.argdep]/2-4: the lookup of
+  an unqualified function call's, its associated namespaces and classes', templates included; [temp.dep.candidate]: a
+  dependent operand's at the point of instantiation), adl-enum-templates."
+  false)
+
+(defn- adl-enum-templates
+  "cpp-last-h (the checker): the function templates named `nm` that argument-dependent lookup finds for the arguments of
+  enumeration type ([basic.lookup.argdep]/3.3: an enumeration's innermost enclosing namespace, and its class when it is a
+  member, whose friends are visible to the lookup, /4.3)."
+  [args nm]
+  (let [acls (adl-classes args)]
+    (distinct
+     (for [a args
+           :let [t (abi/unq (abi/non-ref (:ty a)))] :when (abi/enum? t)
+           ns (adl-class-nss t)
+           e (binding [*cutoff* Long/MAX_VALUE] (own-names ns nm))
+           :when (and (= :tmpl (:e e)) (= :fn (:tk e)) (friend-visible? acls e))]
+       (:id e)))))
+
 (defn operator-call
   "An overloaded operator's call ([over.match.oper]): the members of the first operand's class and the non-members found
   by unqualified lookup and ADL; nil when none is viable (the built-in operator then)."
@@ -15462,7 +15496,10 @@
         ;; the operator function templates found by lookup and ADL, their specializations deduced from the operands
         ;; (G4: <bits/stl_iterator.h>'s operator- of two __normal_iterators)
         tspecs (when-let [h (:call-candidates @hooks)]
-                 (try (h ctx {:op :fnset :fns [] :name nm :tmpls (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) found))} args)
+                 (try (h ctx {:op :fnset :fns [] :name nm
+                              :tmpls (vec (distinct (concat (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) found))
+                                                            (when (and *op-adl-enum-tmpls* (checking?)) (adl-enum-templates args nm)))))}
+                         args)
                       (catch arbace.lang.ExceptionInfo _ nil)))
         ;; (cpp-read-tail2: [over.match.oper]/3.2, the non-member candidates' unqualified lookup ignores all member functions, a
         ;; member function template's specializations too: in a generic lambda's body, whose scope is inside its closure's, `m1()`
@@ -17227,6 +17264,25 @@
       (or (try (gcc-pretty-function f) (catch Exception _ nil)) bare)
       (if f bare ""))))
 
+(defn- cx-call-refusal-at
+  "cpp-last-h (the checker): the call `n` of the main file analyzed by `g`, its overload resolution's own refusal -- \"no viable
+  function\", no node of its own -- located at the call ([over.match.general]/3: the call is ill-formed when no function is
+  viable; GCC's error at the call or its argument), not where the analysis of the candidates' conversions last stood: an
+  argument's implicit conversion sequence considers the parameter's class's constructors ([over.best.ics]/4,
+  [over.match.copy]), whose instantiation analyzes nodes of a system header (template/show-template-tree-3.C's `vector<double>`
+  for `vector<float>`: the error had been located in <ext/alloc_traits.h>, outside the main file, and dropped)."
+  [n g]
+  (if-not (and (checking?) *at* (get-in n [:range :begin :offset]) (not (header-node? n)))
+    (g)
+    (try (g)
+         (catch arbace.lang.ExceptionInfo x
+           (let [d (ex-data x) a (some-> *at* deref)]
+             (when (and (= :overload (:codegen/refused d)) (nil? (:cx/node d)) (not (:cx/reported d))
+                        (re-find #"^codegen: no viable function among" (str (ex-message x)))
+                        (map? a) (header-node? a))
+               (reset! *at* n)))
+           (throw x)))))
+
 (defn- analyze-node
   [ctx n]
   (tick!)
@@ -18235,8 +18291,8 @@
                 (when (and (:lambda c) (not (:glam c)) (seq ops) (not (some #(= :pack-exp (:op %)) args)))
                   (resolve-overload ops args nil))))
             (fail :call "no operator()" (when (System/getenv "CPP_HDR_TRACE") (str " of " (pr-str (:op callee)) " " (pr-str (:ty callee)) " " (some-> (class-id (:ty callee)) abi/cls :name)))))
-        (analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil))
-                                                                                                                                                                                                                    :cx-qparts (try (when-not (first (ref-qualifier cn)) (vec (second (ref-qualifier cn)))) (catch Exception _ nil)))) callee) args))))))
+        (cx-call-refusal-at n #(analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil))
+                                                                                                                                                                                                                    :cx-qparts (try (when-not (first (ref-qualifier cn)) (vec (second (ref-qualifier cn)))) (catch Exception _ nil)))) callee) args)))))))
 )
 ))
     "MemberExpr" (member-expr ctx n)
