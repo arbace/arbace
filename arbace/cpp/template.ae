@@ -1796,6 +1796,32 @@
               (and (:decltype pt) (abi/ref? vt)) vt
               :else u)))))
 
+(defn- cx-member-pointer-arg
+  "cpp-sema-inst (5), the checker: a pointer to data member template argument, `&S::i` for `int S::*` ([temp.arg.nontype]/1,
+  [expr.unary.op]/3: the member's pointer, of type `int S::*` though named through a derived class, [conv.mem]): the member
+  itself, {:decl [:mfield class index]}, two arguments equivalent when they name one member ([temp.type]/2.5). Nil for any
+  other argument."
+  [scope f pt]
+  (when (and (sema/checking?) (map? pt) (abi/mptr? (abi/unq pt)) (map? (:to (abi/unq pt))) (not (abi/fn? (abi/unq (:to (abi/unq pt)))))
+             (seq? f) (= 'cpp/text (first f)) (string? (second f)))
+    (when-let [[_ q m] (re-matches #"\s*&\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*::\s*([A-Za-z_]\w*)\s*" (second f))]
+      (let [qs (mapv str/trim (str/split q #"::"))
+            es (try (sema/lookup-qualified scope (conj qs m)) (catch Exception _ nil))
+            e (first es)
+            u (abi/unq pt)
+            pc (let [c (:cls u)] (if (map? c) (:id c) c))]
+        ;; (a member of a class that is neither the parameter's class nor a base of it: no conversion makes the pointer to member
+        ;; the parameter's, [conv.mem]/2 converting to a derived class's alone; template/ptrmem7.C's X<&R::i, S>)
+        (when (and e (= 1 (count es)) (= :field (:e e)) (integer? (:cls e)) (integer? pc) (abi/cls pc) (:complete (abi/cls pc))
+                   (abi/cls (:cls e)) (:complete (abi/cls (:cls e)))
+                   (not= pc (:cls e)) (not (abi/derived-from? pc (:cls e))))
+          (throw (ex-info "codegen: could not convert an expression of type pointer to member of another class to the parameter's type in a converted constant expression"
+                          {:codegen/refused :conversion :cx/sure-drop true})))
+        (when (and e (= 1 (count es)) (= :field (:e e)) (integer? (:cls e)) (integer? pc)
+                   (or (= pc (:cls e)) (abi/derived-from? pc (:cls e)))
+                   (= (abi/unq (:to u)) (abi/unq (:ty (nth (:fields (abi/cls (:cls e))) (:i e) nil)))))
+          {:decl [:mfield (:cls e) (:i e)] :ty pt :mangled (str "_ZTAM" (:cls e) "_" (:i e))})))))
+
 (declare fnaddr-specs)
 (defn- cx-class-object-arg
   "cpp-sema-inst (5), the checker: C++20's non-type template parameter of class type ([temp.param]/6's structural type): the
@@ -2078,6 +2104,7 @@
               (try (let [r (decl-arg scope pt f)] (when (= :fn (first (:decl r))) r))
                    (catch arbace.lang.ExceptionInfo x (when (:cx/sure-drop (ex-data x)) (throw x)) nil)))
             (cx-class-object-arg scope f pt)
+            (cx-member-pointer-arg scope f pt)
             (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-form scope f)) (:name p) pt))))))
 
 (defn- node-arg
@@ -2935,14 +2962,19 @@
                           ;; int(*)(int) against f's int(*)(int, int))
                           :let [addr? (and (= :fnaddr (:op e)) (:tset e))
                                 es (if addr? (:tset e) e)
-                                fs (when (and (sema/checking?) (= :fnset (:op es)) (:targs-text es) (empty? (:fns es)) (seq (:tmpls es)) (not (:obj es)))
-                                     (seq (distinct (fnaddr-explicit-specs es))))
+                                ss (when (and (sema/checking?) (= :fnset (:op es)) (:targs-text es) (empty? (:fns es)) (seq (:tmpls es)) (not (:obj es)))
+                                     (fnaddr-explicit-specs es))
+                                fs (seq (distinct ss))
                                 e (cond (= 1 (count fs)) (if addr?
                                                            {:op :fnaddr :fn (first fs) :ty (abi/ptr (:ty (sema/fnd (first fs)))) :cat :pr :one true}
                                                            {:op :fnref :ty (:ty (sema/fnd (first fs))) :cat :lv})
                                         ;; (two or more identified: still an overload set, a non-deduced context, [temp.deduct.call]/6;
                                         ;; template/explicit-args5.C's apply(&multi<int>, 7))
                                         (and fs addr?) (do (when-let [i (bare-tparam P)] (swap! nondeduced conj i)) es)
+                                        ;; (cpp-sema-inst (5): none, every template's specialization surely without its constraints
+                                        ;; satisfied, [over.over]/5: an overload set naming no function, a non-deduced context
+                                        ;; that leaves a bare parameter undeduced, a sure failure; cpp2a/concepts-fn1.C's g(&err<int>))
+                                        (and (nil? fs) addr? (:sure-none (meta ss))) (do (when-let [i (bare-tparam P)] (swap! nondeduced conj i)) es)
                                         :else e)]
                           ;; a parameter whose template parameters were all given explicitly has them substituted
                           ;; ([temp.deduct]/2-/3): nothing left to deduce, overload resolution checks the argument
@@ -6953,7 +6985,23 @@
     ;; its members are the library's, clang emitting none of them at -O0 but the always-inline ones,
     ;; CodeGenModule::shouldEmitFunction with TSK_ExplicitInstantiationDeclaration)
     "ExplicitInstantiationDecl"
-    (do (when (and (not (:_extern n)) (:_fname n) (or (:_ftype n) (and (:_fctype n) (not (sema/checking?)))))
+    (do ;; (cpp-sema-inst (5), the checker: [temp.explicit]/4 with [temp.constr.decl]/4, an explicit instantiation of a member
+        ;; function of a class template's specialization names one of its members whose constraints are satisfied: the class's
+        ;; definition declaring members of that name whose trailing requires-clauses all fail for these arguments, so that the
+        ;; specialization has none of them, matches no declaration -- GCC's "does not match"; cpp2a/concepts-explicit-inst4.C's
+        ;; `template void S<int>::g();` of `void g() requires C<T>` and `requires D<T>`)
+        (when (and (sema/checking?) (not (:_extern n)) (:_fname n) (:_ftype n) (not (sema/header-node? n)) sema/*on-refusal*)
+          (when-let [cid (explicit-qualifier scope (str (:_text n)) (:_fname n))]
+            (let [c (abi/cls cid) t (some-> (:tmpl c) tmpl)
+                  pat (:pattern t)
+                  declared (when (map? pat) (filter #(and (= "CXXMethodDecl" (:kind %)) (= (:_fname n) (:name %))) (kids pat)))]
+              (when (and c (:complete c) (seq (:targs c)) (not (:header c)) (seq declared)
+                         (every? :trailingRequiresClause declared)
+                         (not-any? #(= (:_fname n) (:name (sema/fnd %))) (:methods c)))
+                (sema/*on-refusal* (ex-info (str "codegen: explicit instantiation of '" (:_fname n) "' matches no template declaration (no member of the specialization satisfies its constraints)")
+                                            {:codegen/refused :template})
+                                   n)))))
+        (when (and (not (:_extern n)) (:_fname n) (or (:_ftype n) (and (:_fctype n) (not (sema/checking?)))))
           (explicit-fn-instantiation! scope n))
         (when (and (:_extern n) (not (re-find #"^\s*(?:class|struct)\b" (str (:_text n)))) (not (str/includes? (str (:_text n)) "(")))
           (extern-member! scope (str (:_text n))))

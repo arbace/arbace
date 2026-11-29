@@ -4291,7 +4291,20 @@
       ;; (and GNU's aligned, G5c: unwind.h's `struct _Unwind_Exception { ... } __attribute__((__aligned__))`, without an
       ;; argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
       ;; getDefaultAlignForAttributeAligned)
-      (when-let [as (seq (concat (keep :_arg (filter #(= "AlignedAttr" (:kind %)) (:inner n)))
+      ;; (cpp-sema-inst (5), the checker: [dcl.align]/4 with [temp.variadic]/7, an alignas pack expansion's packs expand
+      ;; together, of one length: an instance's two of different lengths is GCC's "mismatched argument pack lengths", at the
+      ;; class; cpp0x/alignas10.C's alignas(alignof(A) * alignof(B)...) of outer<int>::inner<>. A pack expansion's alignment
+      ;; itself not taken)
+      (when (and (checking?) *on-refusal* (not (header-node? n)))
+        (doseq [a (filter #(= "AlignedAttr" (:kind %)) (:inner n))
+                :let [x (str (:_arg a))]
+                :when (re-find #"\.\.\.\s*$" x)
+                :let [lens (distinct (keep (fn [nm] (let [e (first (try (lookup scope nm) (catch arbace.lang.ExceptionInfo _ nil)))]
+                                                      (when (and (= :pack (:e e)) (vector? (:elems e))) (count (:elems e)))))
+                                           (distinct (re-seq #"[A-Za-z_]\w*" x))))]
+                :when (> (count lens) 1)]
+          (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
+      (when-let [as (seq (concat (keep :_arg (remove #(re-find #"\.\.\.\s*$" (str (:_arg %))) (filter #(= "AlignedAttr" (:kind %)) (:inner n))))
                                  (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
                                    (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16")))))]
         (abi/update-cls! id assoc :align-attr
@@ -9110,7 +9123,17 @@
                 (fail :overload "no matches converting function '" (or (:name (:tset e)) "") "' to the pointer's function type"))))
         e (if (= :mptr-fnset (:op e))
             (let [mt (abi/unq t)
-                  ok (filter #(let [n (mptr-fn-node %)] (= (:to (:ty n)) (:to mt))) (:fns e))]
+                  ;; (cpp-sema-inst (5): a member template's set, its specializations of the target's function type,
+                  ;; [temp.deduct.funcaddr]; none surely, or a template-id's none, GCC's "no matches converting function")
+                  fns (if-let [ts (and (checking?) (abi/mptr? mt) (:cx-tset e))]
+                        (filter #(let [f (fnd %)] (and (:cls f) (not (:static f))))
+                                (distinct (or (when-let [h (:fnaddr-specs @hooks)] (h ts (:to mt))) [])))
+                        (:fns e))
+                  _ (when (and (checking?) (abi/mptr? mt) (empty? fns)
+                               (or (:cx-sure-none e)
+                                   (when-let [ts (:cx-tset e)] (when-let [h (:fnaddr-sure-none? @hooks)] (h ts (:to mt))))))
+                      (fail :overload "no matches converting function '" (or (:name (:cx-tset e)) "") "' to the pointer to member's type"))
+                  ok (filter #(let [n (mptr-fn-node %)] (= (:to (:ty n)) (:to mt))) fns)]
               (if (and (abi/mptr? mt) (seq ok)) (mptr-fn-node (first ok)) (rv e)))
             e)
         from (abi/unq (:ty e)) to (abi/unq t)]
@@ -12259,6 +12282,9 @@
       :declconst (let [[k id] (:decl e) t (:ty e)]
                    (cond
                      (:null e) {:op :null :ty t :cat :pr}
+                     ;; (cpp-sema-inst (5): a pointer to data member argument, template.ae's cx-member-pointer-arg: its value the
+                     ;; slice does not form, a refusal)
+                     (= k :mfield) (fail :template "a pointer to data member template argument as a value")
                      (abi/ref? t) (if (= k :var) (cond-> (var-node id) (checking?) (assoc :cx-nttp-ty t)) (fail :template "a reference to a function as an argument"))
                      (= k :fn) {:op :fnaddr :fn id :ty t :cat :pr}
                      :else {:op :addr :e (var-node id) :ty t :cat :pr}))
@@ -16338,6 +16364,19 @@
                          ms (filter #(let [f (fnd %)] (and (:cls f) (not (:static f)))) fs)]
                      (when (seq ms)
                        {:op :mptr-fnset :fns (vec ms) :ty {:k :overload} :cat :pr}))
+               ;; (cpp-sema-inst (5), the checker: &C::f<args> or &C::f of member function templates alone, [expr.unary.op]/3 with
+               ;; [over.over]: a pointer to member of the one specialization the written arguments identify -- its template the most
+               ;; specialized, the constraints satisfied, fnaddr-explicit-specs' -- or, without them, the set kept for the target
+               ;; type's deduction ([temp.deduct.funcaddr]); cpp2a/concepts-fn1.C's `&S2::ok<int>`, `&S3::fn<X>`)
+               :tmpl (when (and (checking?) (every? #(and (= :tmpl (:e %)) (= :fn (:tk %))) es))
+                       (let [x (try (analyze ctx k) (catch arbace.lang.ExceptionInfo _ nil))]
+                         (when (and (= :fnset (:op x)) (seq (:tmpls x)) (empty? (:fns x)))
+                           (if (:targs-text x)
+                             (let [ss (when-let [h (:fnaddr-explicit-specs @hooks)] (h (dissoc x :obj)))
+                                   ms (filter #(let [f (fnd %)] (and (:cls f) (not (:static f)))) (distinct ss))]
+                               (when (or (seq ms) (:sure-none (meta ss)))
+                                 {:op :mptr-fnset :fns (vec ms) :ty {:k :overload} :cat :pr :cx-sure-none (boolean (:sure-none (meta ss)))}))
+                             {:op :mptr-fnset :fns [] :ty {:k :overload} :cat :pr :cx-tset (dissoc x :obj)}))))
                nil)))))
     (let [o (:opcode n) e (analyze ctx (first (kids n)))]
       (or (when (and (class-operand? e) (not= o "&")) (operator-call ctx o (if (and (#{"++" "--"} o) (:isPostfix n)) [e {:op :int :v 0 :ty abi/int* :cat :pr}] [e])))
@@ -17744,6 +17783,10 @@
   ;; with no target type: cpp0x/ref-qual10.C, cpp0x/auto56.C)
   (when (and (checking?) (= :mptr-fnset (:op e)) (> (count (distinct (:fns e))) 1))
     (fail :deduce "unable to deduce 'auto' from the overloaded function '" (:name (fnd (first (:fns e)))) "'"))
+  ;; (cpp-sema-inst (5): a member template-id naming no specialization, every one's constraints surely unsatisfied: no function
+  ;; to deduce from, [over.over]/5; cpp2a/concepts-fn1.C's `auto p8 = &S2::err<int>;`)
+  (when (and (checking?) (= :mptr-fnset (:op e)) (empty? (:fns e)) (:cx-sure-none e))
+    (fail :deduce "unable to deduce 'auto' from the overloaded function template-id (no specialization)"))
   (when (and (checking?) (= :fnaddr (:op e)) (:set e) (> (count (distinct (:fns (:set e)))) 1) (empty? (:tmpls (:set e))))
     (fail :deduce "unable to deduce 'auto' from the overloaded function '" (:name (fnd (first (:fns (:set e))))) "'"))
   (when-let [ts (and (checking?) (= :fnaddr (:op e)) (nil? (:fn e)) (:tset e))]

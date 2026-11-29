@@ -457,9 +457,13 @@
                            txt (fn [x] (let [b (get-in x [:range :begin :offset]) e (get-in x [:range :end :offset]) l (get-in x [:range :end :tokLen])]
                                          (when (and b e l (<= (long b) (+ (long e) (long l)) (.length src))) (str/replace (subs src b (+ (long e) (long l))) #"\s+" ""))))
                            pt (map txt ps)]
-                       (when (and (fn-kinds (:kind f)) (not (:requiresClause n)))
-                         [:fn-tmpl (fn-def? f) (when (and (every? some? pt) (not (reqs? f)) (not (some #(str/includes? % "requires") pt)))
-                                                 (str (str/join "," pt) "|" (get-in f [:type :qualType])))])))
+                       ;; (cpp-sema-inst (5): a template-head's requires-clause too, written by the same tokens -- equivalent
+                       ;; template-heads, [temp.over.link]/5-7 -- so that the same constrained definition twice is a
+                       ;; redefinition, cpp2a/concepts-fn1.C's def(); one whose text is not at hand compared by none)
+                       (let [rq (:requiresClause n) rt (when rq (txt rq))]
+                         (when (and (fn-kinds (:kind f)) (or (nil? rq) rt))
+                           [:fn-tmpl (fn-def? f) (when (and (every? some? pt) (not (reqs? f)) (not (some #(str/includes? % "requires") pt)))
+                                                   (str (str/join "," pt) "|" (get-in f [:type :qualType]) (when rt (str "|requires " rt))))]))))
         dclass (fn [n] (if (= "FunctionTemplateDecl" (:kind n))
                          (tmpl-class n)
                          (let [dc (decl-class n)] (if (and (= :fn (first dc)) (reqs? n)) (assoc dc 2 nil) dc))))
@@ -3516,7 +3520,13 @@
                   qt (if-let [[_ q] (re-find #"(?s)^(.*?)\s*\bnoexcept\b" qt)] q qt)
                   tps (set (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl"} (:kind %)) (:name %)) (:inner t)))
                   m (re-matcher builtin-trait-re qt)
-                  hit (or (loop [] (when (.find m)
+                  ;; (cpp-sema-inst (5): likewise GNU's conditional with an omitted middle operand, `X ? : Y` of a template
+                  ;; parameter (the GCC 15.2 manual's "Conditionals with Omitted Operands"), which the Itanium ABI cannot mangle
+                  ;; either: GCC's "omitted middle operand of '?:' operand cannot be mangled", at the template; template/cond2.C)
+                  elvis (when-let [mm (re-find #"\?\s*:" qt)]
+                          (some #(re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote %) "\\b")) qt) tps))
+                  hit (or elvis
+                          (loop [] (when (.find m)
                                      ;; (a dependent operand: a template parameter named in what follows the trait's name)
                                      (if (some #(re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote %) "\\b")) (subs qt (.end m))) tps) true (recur))))
                           (some #(re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote %) "\\s*<")) qt) aliases))
@@ -3525,7 +3535,7 @@
             :let [o (or (get-in f [:loc :offset]) (get-in t [:range :begin :offset]))]
             :when (and o (= main (or (get-in f [:loc :file]) main)))]
       (let [[l c] (line-col starts (long o))]
-        (.add out {:line l :col c :kind :error :rule :builtin-trait :msg "use of built-in trait in function signature; use library traits instead"}))
+        (.add out {:line l :col c :kind :error :rule :builtin-trait :msg (if elvis "omitted middle operand of '?:' operand cannot be mangled" "use of built-in trait in function signature; use library traits instead")}))
       ;; (__underlying_type of a template parameter a call's explicit argument makes a fundamental type, no enumeration: the
       ;; substitution fails ([meta.trans.other]'s underlying_type is an enumeration's), so a template of that name alone has no viable
       ;; candidate, "no matching function for call", at the call; ext/underlying_type14.C)
