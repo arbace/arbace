@@ -949,6 +949,34 @@
               (throw x))
             {::ptrvar (:id e)}))))))
 
+(declare ^:dynamic *fn-substs*)
+(def ^:private enum-operators #{"|" "&" "^" "+" "-" "*" "/" "%" "<<" ">>" "<" ">" "<=" ">=" "==" "!=" "&&" "||"})
+
+(defn- enum-operator
+  "cpp-last-h (the checker): a binary operator `o` of a constant expression's text whose two operands are enumerators, `l` of
+  the enumeration type `lt` and `r` of `rt`: [over.match.oper]/2, an operand of enumeration type makes the operator's
+  expression an operator function's call when overload resolution selects one, its candidates the non-members found by
+  unqualified lookup and argument-dependent lookup ([over.match.oper]/3.2; [basic.lookup.argdep]/3: an enumeration's
+  associated namespace its innermost enclosing one, its class when a member) beside the built-in candidates
+  ([over.match.oper]/3.3), a function template's among them by deduction and substitution ([temp.over]/1) -- sema's
+  operator-call. The value of the selected function's call evaluated ([expr.const]); nil when the built-in operator is
+  selected (no candidate viable). cpp0x/enum11.C's `A::Mask | B::Mask` in operator|'s own return type: its substitution needs
+  itself again, an infinite recursion of instantiations ([temp.inst]/17), GCC's \"template instantiation depth exceeds
+  maximum\"."
+  [scope o l lt r rt]
+  (when (and (sema/checking?) (enum-operators o) (number? l) (number? r))
+    ;; (the text has no node of its own: in a function template's signature substitution, its errors located at the template's
+    ;; declaration in the main file, where its text is -- GCC's "template instantiation depth exceeds maximum" at enum11.C's
+    ;; line 7 -- the position put back after)
+    (when-let [x (let [at sema/*at* saved (some-> at deref)
+                       pat (when-let [[tid] (peek *fn-substs*)] (:pattern (tmpl tid)))]
+                   (when (and at (map? pat) (not (sema/header-node? pat))) (reset! at pat))
+                   (try (binding [sema/*op-adl-enum-tmpls* true]
+                          (sema/operator-call {:scope scope} o [{:op :int :v l :ty lt :cat :pr} {:op :int :v r :ty rt :cat :pr}]))
+                        (finally (when at (reset! at saved)))))]
+      (let [v (sema/ce-eval x)]
+        (if (number? v) v (fail :template "constant expression (an operator function's value) " o))))))
+
 (defn eval-text
   "The value of a constant expression's text in `scope` (integers, the operators, parentheses, the conditional
   operator, names of constants and of non-type parameters, members of classes (X<T>::value), sizeof(type), true and
@@ -1238,8 +1266,18 @@
                           (try (const-entity scope parts)
                                (catch arbace.lang.ExceptionInfo x (or (cx-ptr-const scope parts) (throw x))))))))
                   :else (fail :template "constant expression " s))))
-            (expr [^long minp]
-              (loop [l (primary)]
+            ;; (cpp-last-h, the checker: an operand that is an enumerator's name alone, its value and its enumeration type, so that a
+            ;; binary operator on two such operands is resolved as [over.match.oper]/2-3 says: its operands of enumeration type
+            ;; make the operator functions found by lookup and ADL candidates beside the built-in one, enum-operator)
+            (enum-primary []
+              (let [start @pos a (atom nil) v (binding [*enum-lit* a] (primary))]
+                [v (when-let [[ev et] (and (sema/checking?) (number? v) @a)]
+                     (when (and (= v ev) (map? et) (abi/enum? (abi/unq et))
+                                (every? (fn [[k x]] (or (= k :id) (= x "::"))) (subvec ts start @pos)))
+                       (abi/unq et)))]))
+            (expr [^long minp] (first (expr2 minp)))
+            (expr2 [^long minp]
+              (loop [[l lt] (enum-primary)]
                 (let [o (peek) p (get prec o)]
                   (cond
                     (and (= o "?") (<= minp 0))
@@ -1253,18 +1291,18 @@
                                                (let [v (expr 0) [ev et] @*enum-lit*]
                                                  (if (and (number? v) et (abi/enum? (abi/unq et)) (= v ev)) {:k :elit :v v :ty (abi/unq et)} v)))))
                               a (typed) _ (next!) b (typed)]
-                          (fold "?" [l a b])))
+                          [(fold "?" [l a b]) nil]))
                     (and p (> (long p) minp)) (do (next!)
-                                                  (let [r (expr p)]
+                                                  (let [[r rt] (expr2 p)]
                                                     ;; (cpp-read-tail2: a constexpr pointer variable's value, cx-ptr-const's marker:
                                                     ;; P - P of one pointer is 0, [expr.add]/5; any other operation on it not a
                                                     ;; constant the text evaluates)
                                                     (if (or (::ptrvar l) (::ptrvar r))
                                                       (if (and (= o "-") (::ptrvar l) (= (::ptrvar l) (::ptrvar r)))
-                                                        (recur 0)
+                                                        (recur [0 nil])
                                                         (fail :template "constant expression (a pointer's value) " s))
-                                                      (recur (fold o [l r])))))
-                    :else l))))]
+                                                      (recur [(if-some [v (when (and lt rt) (enum-operator scope o l lt r rt))] v (fold o [l r])) nil]))))
+                    :else [l lt]))))]
       (let [v (expr 0)]
         (when (< (long @pos) (count ts)) (fail :template "constant expression " s))
         ;; (cpp-rt-own4: a 128-bit constant does not leave the text, fold-w128)
@@ -2487,6 +2525,29 @@
     (cond-> (assoc p :default (:default q))
       (not= (map :name dps) (map :name (subvec (vec to) 0 i))) (assoc :dparams dps))))
 
+(defn- cx-placeholder-default-check!
+  "cpp-last-h (the checker): a constrained placeholder non-type parameter's default argument of class type, `C<T> auto = A{}`
+  filled in for a template-id: the parameter's type is deduced from the default as from a written argument
+  ([temp.arg.nontype]/1, [temp.arg.general]/9: the default used as the argument), the class of the default's expression
+  ([dcl.type.auto.deduct]/2, its cv-qualifiers dropped), and the immediately-declared constraint of the type-constraint for that
+  type is satisfied ([dcl.type.auto.deduct]/2, [temp.param]/4): `C<A, float>`, else GCC's \"placeholder constraints not satisfied\"
+  at the template-id (cpp26/pack-indexing15.C's Set<float>). Only a default whose type the analysis gives as a complete class;
+  a doubt leaves it alone."
+  [s p d t]
+  (when (and (sema/checking?) (map? d) (:type-constraint @sema/hooks))
+    (let [pt (try (param-type s p) (catch arbace.lang.ExceptionInfo _ nil))]
+      (when (and (map? pt) (= :auto (:k pt)) (not (:decltype pt)) (:tc pt))
+        (let [dt (try (some-> (sema/analyze {:scope s} d) :ty abi/non-ref abi/unq) (catch arbace.lang.ExceptionInfo _ nil))
+              c (when (and (map? dt) (abi/class? dt) (not (dependent? [dt]))) (abi/cls (:id dt)))]
+          (when (and c (:complete c))
+            (let [doubt (atom false)
+                  ok (try (binding [sema/*constraint-doubt* doubt sema/*no-user* false sema/*cutoff* Long/MAX_VALUE]
+                            ((:type-constraint @sema/hooks) s (str/trim (str (:tc pt))) dt))
+                          (catch arbace.lang.ExceptionInfo _ (reset! doubt true) true))]
+              (when (and (false? ok) (not @doubt))
+                (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "' (placeholder constraints not satisfied)")
+                                {:codegen/refused :template :cx/sure-drop true}))))))))))
+
 (declare complete-args*)
 (defn- complete-args
   "The arguments `given` (a vector, maybe shorter) completed by the template's default arguments, each resolved in a
@@ -2536,6 +2597,7 @@
                     (decl-arg s (param-type s p) (symbol (str (get-in d [:referencedDecl :name]))))
                     :else
                     (value-arg (binding [sema/*cutoff* Long/MAX_VALUE]
+                                 (cx-placeholder-default-check! s p d t)
                                  ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
                                  (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type s p))))
                                    (throw (ex-info "codegen: could not convert an expression of type int to a pointer in a converted constant expression"
