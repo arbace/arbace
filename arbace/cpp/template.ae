@@ -6166,6 +6166,28 @@
                                          (and (sema/checking?) (or (:requiresClause k) (:requiresClause n)))
                                          (assoc :constraint (or (:requiresClause k) (:requiresClause n)))))
               (enter! ns (:name k) (cond-> {:e :tmpl :tk :fn :id tid :pos (long (or (:_b k) 0))} (:cls scope) (assoc :friend-cls (:cls scope))))))))
+      ;; (cpp-sema-inst (5), the checker: [temp.friend]/1 with [temp.over.link]/6, a friend class template declaration in a class
+      ;; template's specialization declares its namespace's class template, each specialization's declaration redeclaring it: two
+      ;; whose template-heads differ once substituted -- `template <T> friend class N;` of A<int> and A<short>, a non-type
+      ;; parameter of int then of short -- are no redeclaration of one template, GCC's error at the friend ("template parameter
+      ;; ... redeclared here"); template/pr59930-2.C)
+      "ClassTemplateDecl"
+      (when (and (sema/checking?) sema/*on-refusal* (:cls scope) (seq (:targs (abi/cls (:cls scope)))) (not (sema/header-node? k))
+                 (string? (:name k)))
+        (let [ct (some-> (abi/cls (:cls scope)) :tmpl tmpl)
+              head (try (mapv (fn [p] [(:kind p) (boolean (:pack p))
+                                       (when (= :value (:kind p)) (let [t (abi/unq (sema/resolve-type fs (str (:qt p))))] (when-not (dependent? t) (unspelled t))))])
+                              (tparams k))
+                        (catch arbace.lang.ExceptionInfo _ nil))
+              k0 [(:path ns) (:name k)]
+              old (when ct (get-in ct [:cx-friend-heads k0]))]
+          (when (and ct head (not-any? #(and (= :value (first %)) (nil? (nth % 2))) head))
+            (cond (nil? old) (upd-tmpl! (:id ct) assoc-in [:cx-friend-heads k0] head)
+                  (not= old head)
+                  (sema/*on-refusal* (ex-info (str "codegen: redeclaration of '" (:name k) "' with different template parameters (template parameter of another type)")
+                                              {:codegen/refused :template :cx/node k})
+                                     k)
+                  :else nil))))
       nil)
     :template))
 
