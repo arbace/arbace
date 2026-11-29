@@ -4572,6 +4572,12 @@
                       ;; (cpp-rt-own: split outside template argument lists, split-scope's: <functional>'s `using
                       ;; _Mem_fn_base<_Tp _Class::*>::_Mem_fn_base;`, whose `_Class::*` had cut the name, its constructors not inherited)
                       parts (vec (map str/trim (remove str/blank? (split-scope (str/trim target)))))
+                      ;; (cpp-read-tail3: an operator function's name as the declarations spell it, `operator !=` of the tokens'
+                      ;; text `operator!=`, so that unqualified lookup finds the using-declaration's synonym: [over.match.oper]/4's
+                      ;; search for operator!=, cpp2a/spaceship-eq15.C's `using U1::operator!=;`)
+                      parts (if-let [[_ op] (some->> (peek parts) (re-matches #"operator\s+([^\w\s].*)"))]
+                              (conj (pop parts) (str "operator" (str/replace op #"\s+" "")))
+                              parts)
                       gq? (str/starts-with? (str/trim target) "::")
                       es (if pack?
                            (if-let [ss (when-let [h (:pack-scopes @hooks)]
@@ -12903,6 +12909,127 @@
   [ctx args]
   (binding [*reversing-eq* [(:ty (second args)) (:ty (first args))]] (operator-call ctx "==" [(second args) (first args)])))
 
+;; ---------------------------------------------------------------------------------------------
+;; cpp-read-tail3 (the checker): C++20's rewritten and reversed equality candidates ([over.match.oper]/3.4.4, /4 as P2468R2
+;; words it, /9; [over.match.best]/2.8)
+
+(defn- cx-would-correspond?
+  "cpp-read-tail3 (the checker): whether the operator!= entity `e` would correspond to the operator== function `g` (fnd) if its
+  name were operator== ([basic.scope.scope]/4): two non-template functions of the same parameter-type-list (top-level cv-qualifiers
+  dropped, [dcl.fct]/5), both members with the same cv-qualifiers and ref-qualifier or both not, equivalent trailing requires-clauses;
+  two function templates (g a specialization of one) of equivalent template-heads and parameter-type-lists ([temp.over.link]/6-7:
+  template parameters equivalent by position), template.ae's tmpl-head."
+  [g e]
+  (if-let [tid (:tid (:tinst g))]
+    (boolean (and (= :tmpl (:e e)) (= :fn (:tk e)) (:tmpl-head @hooks)
+                  (let [a ((:tmpl-head @hooks) tid) b ((:tmpl-head @hooks) (:id e))] (and a (= a b)))))
+    (boolean (when (= :fn (:e e))
+               (when-let [h (fnd (:id e))]
+                 (and (not (:tinst h))
+                      (= (boolean (:cls g)) (boolean (:cls h)))
+                      (= (boolean (:static g)) (boolean (:static h)))
+                      (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty h))))
+                      (= (boolean (:va (:ty g))) (boolean (:va (:ty h))))
+                      (or (not (:cls g)) (and (= (boolean (:cq g)) (boolean (:cq h))) (= (:refq g) (:refq h))))
+                      (= (some-> (:trailing-defer g) second str) (some-> (:trailing-defer h) second str))))))))
+
+(defn- cx-eq-rewrite-target?
+  "cpp-read-tail3 (the checker): [over.match.oper]/4 (P2468R2): the operator== function `fid` is a rewrite target with first operand
+  o unless a search for operator!= in the scope S finds a function or function template that would correspond to it: S the scope
+  of o's class `ocid` for a member (a class's search, its bases' members too, [class.member.lookup]), else the namespace scope of
+  the function, searched from the expression (its using-declarations replaced by what they name, [basic.lookup.general]/3; the
+  members of an inline namespace taken as the enclosing namespace's, [namespace.def.general]/7). A specialization of a function
+  template is one when its template is."
+  [ctx fid ocid]
+  (let [g (fnd fid)
+        es (if (:cls g)
+             (when ocid (map second (class-lookup ocid "operator!=")))
+             ;; (from the expression: a namespace's declarations after it not yet declared, *cutoff* at the last node analyzed)
+             (let [p (some-> *at* deref :_b)]
+               (binding [*cutoff* (if (and p (pos? (long p))) (min (long *cutoff*) (long p)) *cutoff*)]
+                 (try (lookup (:scope ctx) "operator!=") (catch arbace.lang.ExceptionInfo _ nil)))))]
+    (not-any? #(cx-would-correspond? g %) es)))
+
+(defn- cx-eq-objics
+  "cpp-read-tail3 (the checker): the implicit object parameter's conversion of the operand `o` for the member `g`
+  ([over.match.funcs]/4-5): an lvalue reference to its class, const for a const member; a member declared without a
+  ref-qualifier binds an rvalue too (so the operand is taken as an lvalue); nil for a ref-qualified one (not judged)."
+  [o g]
+  (when (and (:cls g) (not (:static g)) (not (:refq g)) (not (:explicit-obj g)))
+    (ics (assoc o :cat :lv) {:k :ref :to (cond-> {:k :class :id (:cls g)} (:cq g) (assoc :c true))})))
+
+(defn- cx-not-bool-rewritten!
+  "cpp-read-tail3 (the checker): [over.match.oper]/9, a rewritten operator== candidate selected for an operator @ (x != y's
+  !(x == y), or a reversed y == x) whose return type is not cv bool: GCC's \"return type of '...' is not 'bool'\"."
+  [fid]
+  (when-let [g (fnd fid)]
+    (let [rt (:ret (:ty g))]
+      (when (and rt (not= abi/bool* (abi/unq rt)) (not (some #(and (map? %) (= :auto (:k %))) (tree-seq coll? seq rt))))
+        (throw (ex-info (str "codegen: return type of '" (:name g) "' is not 'bool' (used as rewritten candidate)")
+                        {:codegen/refused :nomatch}))))))
+
+(defn- cx-eq-reversed!
+  "cpp-read-tail3 (the checker): x == y whose non-rewritten candidates are none viable ([over.match.oper]/3.4.4, /4, /9): the
+  reversed candidates y == x that are rewrite targets with first operand y, members of y's class (y.operator==(x)) and the
+  non-members found by unqualified lookup and argument-dependent lookup (templates deduced from y, x); none viable while the
+  operands of class type have no conversion function (so no built-in candidate, [over.built]) and none is an enumeration: GCC's
+  \"no match for 'operator=='\" (`sure?` false when the non-rewritten candidates' templates had an unsure drop); one best: its
+  return type cv bool (/9), and a built-in candidate operator==(P, P) of a pointer type P the class operand's conversion function
+  yields, better for one operand and worse for the other, the call ambiguous ([over.match.best]/2)."
+  [ctx args sure?]
+  (let [[l r] args
+        nm "operator=="
+        rcid (class-id (:ty r))
+        cc (:call-candidates @hooks)
+        unsure (volatile! false)
+        specs (fn [callee as]
+                (when cc
+                  (let [x (try (cc ctx callee as) (catch arbace.lang.ExceptionInfo _ (vreset! unsure true) nil))]
+                    (when (pos? (long (or (:unsure-drops (meta x)) 0))) (vreset! unsure true))
+                    x)))
+        rtm (when rcid (vec (keep (fn [[_ x]] (when (and (= :tmpl (:e x)) (= :fn (:tk x))) (:id x))) (class-lookup rcid nm))))
+        rms (when rcid (concat (second (method-set-of rcid nm)) (when (seq rtm) (specs {:op :fnset :fns [] :name nm :tmpls rtm :obj r} [l]))))
+        acls (adl-classes args)
+        found (filter #(friend-visible? acls %) (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil)))
+        ftm (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) found))
+        frees (distinct (concat (filter #(not (:cls (fnd %))) (map :id (filter #(= :fn (:e %)) found)))
+                                (adl-fns args nm)
+                                (when (seq ftm) (specs {:op :fnset :fns [] :name nm :tmpls ftm} [r l]))))
+        cands (concat
+                (for [f (distinct rms) :let [g (fnd f) ps (:ps (:ty g))]
+                      :when (and g (:cls g) (not (:static g)) (= 1 (count ps)) (not (:va (:ty g))) (not (:explicit-obj g))
+                                 (trailing-ok? g) (cx-eq-rewrite-target? ctx f rcid))]
+                  [f [(ics l (first ps)) (cx-eq-objics r g)]])
+                (for [f frees :let [g (fnd f) ps (:ps (:ty g))]
+                      :when (and g (not (:cls g)) (= 2 (count ps)) (not (:va (:ty g))) (trailing-ok? g) (cx-eq-rewrite-target? ctx f nil))]
+                  [f [(ics l (second ps)) (ics r (first ps))]]))
+        viable (vec (filter #(every? some? (second %)) cands))
+        better (fn [a b] (and (every? true? (map #(not (better-ics? %2 %1)) a b)) (boolean (some true? (map better-ics? a b)))))
+        bests (filter (fn [[f a]] (every? (fn [[h b]] (or (= f h) (better a b))) viable)) viable)
+        cids (keep #(class-id (:ty %)) args)]
+    (when-not @unsure
+      (cond
+        (empty? viable)
+        (when (and sure? (seq cids)
+                   (every? #(and (empty? (conv-fns %)) (empty? (conv-tmpls %)) (not (:glam-conv (abi/cls %)))) cids)
+                   (not (some #(abi/enum? (abi/unq (abi/non-ref (:ty %)))) args)))
+          (throw (ex-info (str "codegen: no match for 'operator==' (no viable candidate, reversed or not, operand types "
+                               (pr-str (mapv #(select-keys (abi/unq (abi/non-ref (:ty %))) [:k :n :id]) args)) ")")
+                          {:codegen/refused :nomatch})))
+        (= 1 (count bests))
+        (let [[f rc] (first bests)]
+          (cx-not-bool-rewritten! f)
+          ;; (the built-in operator==(P, P) of a pointer type P: an operand's class converting to P by a conversion function, the
+          ;; other operand to P by a standard conversion)
+          (doseq [cid cids
+                  cf (conv-fns cid) :let [h (fnd cf) p (some-> h :ty :ret abi/non-ref abi/unq)]
+                  :when (and h (not (:explicit h)) p (abi/ptr? p))
+                  :let [bc [(ics l p) (ics r p)]]
+                  :when (and (every? some? bc) (not-any? #(= 3 (long (or (:rank %) 0))) (map (fn [a c] (when-not (class-id (:ty a)) c)) args bc)))]
+            (when (and (some true? (map better-ics? rc bc)) (some true? (map better-ics? bc rc)))
+              (fail :overload "ambiguous call (a reversed operator== and the built-in operator==)"))))
+        :else nil))))
+
 (defn operator-call
   "An overloaded operator's call ([over.match.oper]): the members of the first operand's class and the non-members found
   by unqualified lookup and ADL; nil when none is viable (the built-in operator then)."
@@ -12964,9 +13091,16 @@
                              (pr-str (mapv #(select-keys (abi/unq (abi/non-ref (:ty %))) [:k :n :id]) args)) ")")
                         (cond-> {:codegen/refused :nomatch}
                           (seq (mapcat #(:explain (meta %)) [mspecs tspecs])) (assoc :cx/explain (vec (distinct (mapcat #(:explain (meta %)) [mspecs tspecs])))))))
+        ;; (cpp-read-tail3, the checker: x == y with no candidate, its reversed ones, cx-eq-reversed!; the clause never taken)
+        (and (checking?) (= o "==") (= 2 (count args)) (>= (long *cxx-year*) 20) (some class-operand? args)
+             (do (cx-eq-reversed! ctx args true) false))
+        nil
         (= o "=") (fail :assign "no operator=")
         ;; C++20's rewritten candidate: a != b as !(a == b)
-        (= o "!=") (when-let [c (operator-call ctx "==" args)] {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
+        (= o "!=") (when-let [c (operator-call ctx "==" args)]
+                     ;; (cpp-read-tail3, the checker: the rewritten operator== selected returns cv bool, [over.match.oper]/9)
+                     (when (and (checking?) (>= (long *cxx-year*) 20) (= :call (:op c))) (cx-not-bool-rewritten! (:fn c)))
+                     {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
         (#{"<" ">" "<=" ">="} o) (rewritten-relational ctx o args)
         (reversible-eq? o args) (reversed-eq ctx args)
         :else nil)
@@ -13054,7 +13188,8 @@
             (let [[l r] args
                   ;; (a member's implicit object parameter, [over.match.funcs]/4: an lvalue reference to its class, const for a
                   ;; const member function)
-                  objics (fn [o g] (when (not (:refq g)) (ics o {:k :ref :to (cond-> {:k :class :id (:cls g)} (:cq g) (assoc :c true))})))
+                  ;; (cpp-read-tail3: one declared without a ref-qualifier binds an rvalue too, [over.match.funcs]/5, cx-eq-objics)
+                  objics (fn [o g] (when (not (:refq g)) (ics (assoc o :cat :lv) {:k :ref :to (cond-> {:k :class :id (:cls g)} (:cq g) (assoc :c true))})))
                   bg (fnd best)
                   bps (:ps (:ty bg))
                   bc (if (contains? ms best) [(objics l bg) (ics r (first bps))] [(ics l (first bps)) (ics r (second bps))])
@@ -13077,7 +13212,11 @@
                            ;; that these are ambiguous, even though the second is reversed", an error under -pedantic-errors)
                            (when (and (every? some? rc) (some true? (map better-ics? rc bc)) (some true? (map better-ics? bc rc))
                                       (or (not (same? f)) *pedantic-errors*))
-                             (fail :overload "ambiguous call (operator== and a reversed candidate)")))]
+                             (fail :overload "ambiguous call (operator== and a reversed candidate)"))
+                           ;; (cpp-read-tail3: a reversed candidate better than the best taken in order is selected, its return
+                           ;; type cv bool, [over.match.oper]/9)
+                           (when (and (every? some? rc) (not-any? true? (map better-ics? bc rc)) (some true? (map better-ics? rc bc)))
+                             (cx-not-bool-rewritten! f)))]
               (when (every? some? bc)
                 (doseq [f (distinct frees) :let [g (fnd f) ps (:ps (:ty g))]
                         :when (and (not (:tinst g)) (not (:cls g)) (= 2 (count ps)) (not (:va (:ty g))) (not (ne g)))]
@@ -13085,17 +13224,21 @@
                   (judge! f [(ics l (second ps)) (ics r (first ps))]))
                 (doseq [f (distinct rms) :let [g (fnd f) ps (:ps (:ty g))]
                         :when (and g (:cls g) (not (:static g)) (= 1 (count ps)) (not (:va (:ty g))) (not (:explicit-obj g))
-                                   ;; (no operator!= member corresponding to it, [over.match.oper]/4)
-                                   (not-any? #(let [h (fnd %)] (and h (= (mapv (fn [t] (abi/unq (abi/non-ref t))) (:ps (:ty h)))
-                                                                         (mapv (fn [t] (abi/unq (abi/non-ref t))) ps))
-                                                                    (= (boolean (:cq h)) (boolean (:cq g)))))
-                                             (second (method-set-of (:cls g) "operator!="))))]
+                                   ;; (no operator!= member corresponding to it, [over.match.oper]/4; cpp-read-tail3: searched in
+                                   ;; the class of y, the reversed candidate's first operand, cx-eq-rewrite-target?)
+                                   (cx-eq-rewrite-target? ctx f rcid))]
                   (judge! f [(ics l (first ps)) (objics r g)])))))]
         (cond
           (nil? best) (cond (#{"<" ">" "<=" ">="} o) (rewritten-relational ctx o args)
+                            ;; (cpp-read-tail3, the checker: x == y none viable, its reversed candidates, cx-eq-reversed!; never taken)
+                            (and (checking?) (= o "==") (= 2 (count args)) (>= (long *cxx-year*) 20) (some class-operand? args)
+                                 (do (cx-eq-reversed! ctx args (every? #(zero? (long (or (:unsure-drops (meta %)) 0))) [mspecs tspecs])) false))
+                            nil
                             ;; (CP338 (a): none viable, a != b's rewritten candidate !(a == b), [over.match.oper]/3.4: a
                             ;; class's defaulted operator!= visible in a defaulted <=>'s body, (x <=> y) != 0 of std::strong_ordering)
-                            (= o "!=") (when-let [c (operator-call ctx "==" args)] {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
+                            (= o "!=") (when-let [c (operator-call ctx "==" args)]
+                                         (when (and (checking?) (>= (long *cxx-year*) 20) (= :call (:op c))) (cx-not-bool-rewritten! (:fn c)))
+                                         {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
                             (reversible-eq? o args) (reversed-eq ctx args))
           ;; (cpp-rt-own4, the code generator: the built-in candidate for two operands of one enumeration type, [over.built]/16's
           ;; operator==(T, T) and the relational ones, exact matches, better than a function reached through a user-defined
