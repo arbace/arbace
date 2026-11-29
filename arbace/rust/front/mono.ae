@@ -3399,6 +3399,7 @@
                   (let [[d' a' shim] (resolve-instance d (erase-regions args))] (when (and (not shim) (not= d' d)) [d' (vec a')]))))))
        (catch Throwable _ nil)))
 
+(declare ctor-body)
 (defn ctor-shim-body
   "RF17: a std ADT's tuple constructor used as a function value and instantiated in the program's crate (the record names it
   `mir/external`: rustc builds its MIR as a shim, shim.rs' build_ctor, which the helper does not dump): its body built as
@@ -3417,7 +3418,12 @@
                           (let [ad (std-def (c/path-parent path))]
                             (when (and (string? ad) (tc/enum? ad))
                               [ad (some #(let [p (if (map? %) (:path %) %)] (when (= (c/path-name path) (c/path-name p)) p)) (tc/variants-any ad))])))]
-          (when (and adt vid (= "fn" (tc/variant-ctor-kind vid)))
+          (ctor-body path adt vid args))))))
+
+(defn- ctor-body
+  "build_ctor's body of the tuple constructor VID of ADT at ARGS (see ctor-shim-body), or nil when VID is no fn constructor"
+  [path adt vid args]
+  (when (and adt vid (= "fn" (tc/variant-ctor-kind vid)))
             (let [vidx (if (tc/enum? adt) (tc/variant-index vid) 0)
                   fields (tc/all-fields-of-variant vid)
                   ftys (mapv #(erase-regions (c/subst (second %) args)) fields)
@@ -3430,7 +3436,25 @@
                :scopes [[nil nil nil nil false]] :debug []
                :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'aggregate kind (vec (for [i (range (count ftys))] (list 'move (list 'place (inc i)))))))]
                          :after-dbg [] :term '(return)}]
-               :allocs "" :alloc-data []})))))))
+               :allocs "" :alloc-data []})))
+
+(defn ctor-shim-instance
+  "queue 600 (C6 L2): within build-program's bindings, the shim of the tuple constructor D (`core::option::Option::Some::{constructor#0}`,
+  `gimli::common::DebugInfoOffset::{constructor#0}`: a constructor used as a function value, `map(Some)`) at ARGS: build_ctor's body,
+  {:body BODY :ctor true} (a runtime body already: the build takes it as it is)"
+  [n d args]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def)
+      (fn []
+        (let [vid (str/replace (str d) #"::\{constructor#0\}$" "")
+              [adt vid] (if (get (:adts c/*si*) vid)
+                          [vid vid]
+                          (let [ad (c/path-parent vid)]
+                            (when (and (string? ad) (tc/enum? ad))
+                              [ad (some #(let [p (if (map? %) (:path %) %)] (when (= (c/path-name vid) (c/path-name p)) p)) (tc/variants-any ad))])))
+              b (ctor-body (print-path vid) adt vid (erase-regions (vec args)))]
+          (when-not b (throw (ex-info "mono: a constructor's shim" {:what (str "ctor shim of " d)})))
+          {:body b :ctor true})))))
 
 (defn needs-drop-ty
   "queue 542: Ty::needs_drop of the type T (the needs_drop intrinsic's CTFE: an inline const's `if needs_drop::<T>()`), within a

@@ -3128,6 +3128,10 @@
                          ;; queue 600 (C6): drop glue's shim, elaborated as build_drop_shim does (passes/drop-shim)
                          (try [d args sym (in-lib #(mono/drop-shim-instance n (first args))) nil]
                               (catch Throwable x [d args sym nil (str "the drop shim: " (or (:what (ex-data x)) (.getMessage x)))]))
+                         ;; queue 600 (C6 L2): a tuple constructor used as a function value, its shim (build_ctor)
+                         (re-find #"::\{constructor#0\}$" (str d))
+                         (try [d args sym (in-lib #(mono/ctor-shim-instance n d args)) nil]
+                              (catch Throwable x [d args sym nil (str "the constructor's shim: " (or (:what (ex-data x)) (.getMessage x)))]))
                          ;; queue 600 (C6): a function item's FnPtrShim (passes/fnptr-shim)
                          (= "fnptr-shim" shim)
                          (try [d args sym (in-lib #(mono/fnptr-shim-instance n d args)) nil]
@@ -3341,13 +3345,16 @@
               l2-out (vec (for [[d args sym i why] l2]
                             (if-not i
                               [d args sym nil why]
+                              (if (:ctor i)
+                                ;; (queue 600: a constructor's shim is a runtime body already, build_ctor's MIR as codegen takes it)
+                                [d args sym (assoc (:body i) :name (l2-name d args)) nil]
                               (try [d args sym (in-lib #(let [nm (l2-name d args)
                                                               ;; (queue 600: a FnPtrShim's spread argument kept)
                                                               rb (runtime-body (assoc (:body i) :name nm) (cond-> {:name nm} (:spread-arg (:body i)) (assoc :spread-arg (:spread-arg (:body i)))) nf false)]
                                                           ;; (queue 600: a drop shim's passes are make_shim's alone, not the optimizations')
                                                           (tls-sym (if (or (= "0" (System/getenv "LIB_UNIT_O0")) (= "core::ptr::drop_glue" d)
                                                                             (str/starts-with? (str (:name (:body i))) "fnptr_shim ")) rb (o0-instance-normalize rb (:body i)))))) nil]
-                                   (catch Throwable x [d args sym nil (str "the runtime body: " (.getMessage x))])))))
+                                   (catch Throwable x [d args sym nil (str "the runtime body: " (.getMessage x))]))))))
               ;; the layouts from the instances' forms, which carry their types (:tc; runtime-body's walk drops it, and form->ty
               ;; reads a type from the record's DefId texts alone), then from the runtime bodies' for what they add
               ;; C6-4: each layout with its LLVM type without names (std's IR's -Z fewer-names: mono/*llty*)
