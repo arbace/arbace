@@ -5150,6 +5150,19 @@
         t3 (if (:nested d) (build-type t2 (:nested d)) t2)]
     (if (and (:pack d) (not (:nested d))) {:t :pk :of t3} t3)))
 
+;; (cpp-last-e: [dcl.fct]/11, "Functions shall not have a return type of type array or function": the declarator's own
+;; suffixes, `A(int)()`, `int g()[3]`, `int (h)(int)()` -- a function suffix applied to a function or an array type; a pointer
+;; or a reference between them, `int (*f())()`, makes none; a typedef-name's type is the rule below's, at the declaration)
+(defn- returns-fn-or-arr
+  "The kind, :f or :a, of the return type of the first function in the type `t` (built by build-type) that returns a function
+  or an array, through pointers, references, arrays and return types; nil when none does."
+  [t]
+  (loop [t t k 0]
+    (when (and (map? t) (< k 64))
+      (if (and (= :f (:t t)) (map? (:r t)) (#{:f :a} (:t (:r t))))
+        (:t (:r t))
+        (recur (if (= :f (:t t)) (:r t) (:of t)) (inc k))))))
+
 (defn- skimmed-bounds
   "cpp-indep: the type `t` with each array bound a skim kept as text only (:sn) written as its bound (:n)."
   [t]
@@ -6822,6 +6835,13 @@
               ty (build-type (cond-> base *vector-specs* (vectorized (:attrs ds))) d)
               ni (if qn (long (:i lp)) (ix p))
               nm (when qn (name-plain qn))
+              ;; (cpp-last-e: [dcl.fct]/11 by the declarator's own suffixes, returns-fn-or-arr: GCC's "'A' declared as function
+              ;; returning a function" ("... an array"), at the name; such a declarator in a class is no constructor's, whose
+              ;; function declarator's ptr-declarator is the class's name alone ([class.ctor.general]/1), so it declares no
+              ;; constructor: dropped (rfa-drop), the class's constructors its implicit ones; parse/crash41.C's `A(int)();`)
+              rfa (when (and (not (skim? p)) (main-tok? p ni)) (returns-fn-or-arr ty))
+              _ (when rfa
+                  (soft-diag! p ni (str "'" (or nm "") "' declared as function returning " (if (= :a rfa) "an array" "a function"))))
               ;; (cpp-indep2: the GCC manual's vector_size attribute ("Specifying Attributes of Variables"; "Using Vector
               ;; Instructions through Built-in Functions"): its base type an integral or floating scalar but bool, which C++'s
               ;; vectors do not take: GCC's "invalid vector type for attribute 'vector_size'", at the name; ext/vector15.C)
@@ -7939,11 +7959,12 @@
                 (let [on (fn-name p lp false false)]
                   (when-not (sc/find-in (sc/decl-scope (scope p)) on false)
                     (declare! p {:k :fn :name on :op true}))))
-              (cond
-                body? (conj out n)
-                (decl-comma! p) (recur (conj out n))
-                (accept! p ";") (conj out n)
-                :else (perr p "a function declaration")))
+              (let [out' (if (and ctor rfa) out (conj out n))]
+                (cond
+                  body? out'
+                  (decl-comma! p) (recur out')
+                  (accept! p ";") out'
+                  :else (perr p "a function declaration"))))
             ;; a variable, a data member
             :else
             (let [field (and (= ctx :member) (not= "static" (:storage ds)) (not (:friend ds)))
@@ -8482,7 +8503,13 @@
                           (boolean? v) (if v 1 0)
                           :else v)]
               (if (some? v) {:kind "TemplateArgument" :value v} {:kind "TemplateArgument" :isExpr true :inner [(:x a)]}))
-      {:kind "TemplateArgument"})))
+      ;; (cpp-last-e: a template template argument's name as written, :_tname, `add_pointer` of metatuple<add_pointer>, for the
+      ;; checker's explicit specialization, arbace.cpp.template's node-arg; qualified, its parts joined by "::")
+      (let [qn (when (= :tmpl (:k a)) (:name a))
+            parts (:parts qn)]
+        (if (and (seq parts) (every? #(and (string? (:s %)) (nil? (:args %))) parts))
+          {:kind "TemplateArgument" :_tname (str (when (:g qn) "::") (str/join "::" (map :s parts)))}
+          {:kind "TemplateArgument"})))))
 
 (defn- default-targ
   "A template parameter's default argument as its TemplateArgument, or nil."
@@ -8505,7 +8532,10 @@
        (let [prm (first ps)]
          (cond
            (nil? prm) (into out (map #(targ-node % nil) as))
-           (:isParameterPack prm) (conj out {:kind "TemplateArgument" :isPack true})
+           ;; (cpp-last-e: the pack's arguments kept as :_elems, the checker's explicit specialization's -- `template<> struct
+           ;; mv<int>` had been keyed as mv<>, [temp.expl.spec]/1 --; a template template parameter pack's too, marked :_pack)
+           (or (:isParameterPack prm) (and (= "TemplateTemplateParmDecl" (:kind prm)) (true? (:_pack prm))))
+           (conj out {:kind "TemplateArgument" :isPack true :_elems (mapv #(targ-node % nil) as)})
            (nil? as) (if-let [d (default-targ prm)] (recur nil (next ps) (conj out d)) out)
            :else (recur (next as) (next ps) (conj out (targ-node (first as) prm)))))))))
 

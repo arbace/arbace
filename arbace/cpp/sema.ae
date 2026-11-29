@@ -2670,6 +2670,36 @@
                                      (catch arbace.lang.ExceptionInfo _ nil))]
                           (and (number? v) (not (zero? (double v))))))))))))
 
+(defn cx-noexcept-sure
+  "cpp-last-e (the checker): the exception specification a function type's spelling `qt` gives, as a sure value: true
+  (non-throwing: noexcept, noexcept(true), throw(), noexcept(e) of a constant e true), false (potentially-throwing: none, or
+  noexcept(e) of a constant e false), nil when not known here -- an operand no constant in `scope` (a dependent one), a dynamic
+  exception specification naming types ([except.spec]/1-3)."
+  [scope ^String qt]
+  (let [qt (or qt "")
+        m (re-matcher #"\bnoexcept\b" qt)]
+    (if-not (.find m)
+      (cond (re-find #"\bthrow\s*\(\s*\)" qt) true
+            (re-find #"\bthrow\s*\(" qt) nil
+            :else false)
+      (let [i (.end m)
+            j (loop [j i] (if (and (< j (count qt)) (Character/isWhitespace (.charAt qt j))) (recur (inc j)) j))]
+        (if (or (>= j (count qt)) (not= \( (.charAt qt j)))
+          true
+          (let [k (loop [k (inc j) d 1] (cond (>= k (count qt)) nil (= \( (.charAt qt k)) (recur (inc k) (inc d))
+                                               (= \) (.charAt qt k)) (if (= d 1) k (recur (inc k) (dec d))) :else (recur (inc k) d)))
+                e (when k (str/trim (subs qt (inc j) k)))
+                key (when e (str "noexcept:" (str/replace e #"\s+" "")))]
+            (cond (nil? e) nil
+                  (= e "true") true
+                  (= e "false") false
+                  (get *decltypes* key)
+                  (let [x (cx-dt-node key)
+                        v (try (ce-try (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} x))))
+                               (catch arbace.lang.ExceptionInfo _ nil))]
+                    (when (and v (= :int (:op v))) (not (zero? (long (:v v))))))
+                  :else nil)))))))
+
 (def ^:dynamic *constraint-depth* 0)
 ;; (cpp-small: the function templates' specializations whose associated constraints are being checked, [tid args] outermost first,
 ;; arbace.cpp.template/instantiate-fn's)
@@ -12765,11 +12795,14 @@
              ;; of parameter from containing function", "use of local variable with automatic storage from containing function";
              ;; cpp0x/error1.C, cpp0x/pr85015.C; a const variable's value no odr-use, left as the lambda's rule leaves it)
              (when (and (checking?) (not (:lambda ctx)) (#{:local :param} (:storage v)) (:fn v) (:fn-id ctx) (not= (:fn v) (:fn-id ctx))
-                        (not *unevaluated*) (string? (:name v)) (seq (:name v))
+                        (not *unevaluated*)
+                        ;; (cpp-last-e: a function parameter pack's element too, whose parameter is unnamed, the pack's name
+                        ;; standing for it (:pos -1, elementwise's): cpp0x/error1.C's `f(x...)` of foo<4>'s `int... x[N]`)
+                        (or (and (string? (:name v)) (seq (:name v))) (= -1 (:pos e)))
                         ;; (cpp-sema-rest3: a const one too when odr-used by a member function call's object or a .* of no
                         ;; constant, *cx-odr-obj*: cpp1y/pr91845.C's `a.*p` of a constexpr A in a local class's member)
                         (or (and (not (:c (abi/non-ref (:ty v)))) (not (:c (:ty v)))) (= *cx-odr-obj* (:name v))))
-               (fail :local-use "use of " (if (= :param (:storage v)) "parameter" "local variable with automatic storage") " from containing function ('" (:name v) "')"))
+               (fail :local-use "use of " (if (= :param (:storage v)) "parameter" "local variable with automatic storage") " from containing function ('" (or (not-empty (:name v)) (get-in n [:referencedDecl :name])) "')"))
              (if (and (:lambda ctx) (#{:local :param} (:storage v)) (not= (:fn v) (:fn-id ctx)) (not *unevaluated*))
                ;; (cpp-sema-rest4, the checker: the captured variable kept beside its closure member, decltype-auto-of's)
                (cond-> (capture-field ctx (:id e)) (checking?) (assoc :cx-cap (:id e)))
