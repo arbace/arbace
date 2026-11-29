@@ -16915,6 +16915,25 @@
       (or (try (gcc-pretty-function f) (catch Exception _ nil)) bare)
       (if f bare ""))))
 
+(defn- cx-call-refusal-at
+  "cpp-last-h (the checker): the call `n` of the main file analyzed by `g`, its overload resolution's own refusal -- \"no viable
+  function\", no node of its own -- located at the call ([over.match.general]/3: the call is ill-formed when no function is
+  viable; GCC's error at the call or its argument), not where the analysis of the candidates' conversions last stood: an
+  argument's implicit conversion sequence considers the parameter's class's constructors ([over.best.ics]/4,
+  [over.match.copy]), whose instantiation analyzes nodes of a system header (template/show-template-tree-3.C's `vector<double>`
+  for `vector<float>`: the error had been located in <ext/alloc_traits.h>, outside the main file, and dropped)."
+  [n g]
+  (if-not (and (checking?) *at* (get-in n [:range :begin :offset]) (not (header-node? n)))
+    (g)
+    (try (g)
+         (catch arbace.lang.ExceptionInfo x
+           (let [d (ex-data x) a (some-> *at* deref)]
+             (when (and (= :overload (:codegen/refused d)) (nil? (:cx/node d)) (not (:cx/reported d))
+                        (re-find #"^codegen: no viable function among" (str (ex-message x)))
+                        (map? a) (header-node? a))
+               (reset! *at* n)))
+           (throw x)))))
+
 (defn- analyze-node
   [ctx n]
   (tick!)
@@ -17914,8 +17933,8 @@
                 (when (and (:lambda c) (not (:glam c)) (seq ops) (not (some #(= :pack-exp (:op %)) args)))
                   (resolve-overload ops args nil))))
             (fail :call "no operator()" (when (System/getenv "CPP_HDR_TRACE") (str " of " (pr-str (:op callee)) " " (pr-str (:ty callee)) " " (some-> (class-id (:ty callee)) abi/cls :name)))))
-        (analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil))
-                                                                                                                                                                                                                    :cx-qparts (try (when-not (first (ref-qualifier cn)) (vec (second (ref-qualifier cn)))) (catch Exception _ nil)))) callee) args))))))
+        (cx-call-refusal-at n #(analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil))
+                                                                                                                                                                                                                    :cx-qparts (try (when-not (first (ref-qualifier cn)) (vec (second (ref-qualifier cn)))) (catch Exception _ nil)))) callee) args)))))))
 )
 ))
     "MemberExpr" (member-expr ctx n)
