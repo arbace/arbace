@@ -6744,6 +6744,24 @@
              (catch arbace.lang.ExceptionInfo e
                (when (re-find #"^codegen: pack expansion argument for non-pack parameter of alias template" (str (ex-message e)))
                  (h e p)))))
+      ;; (cpp-sema-inst (5): and in its template parameters' default arguments, the same CWG 1430 rule ([temp.alias]/2's note):
+      ;; an alias template's template-id given a pack expansion at a position whose parameter is no pack and none before it is one
+      ;; -- cpp0x/vt-57626.C's `typename = decltype(bar<Term,Args...>(&Term::multiply))` of bar's `template <typename ...> class
+      ;; TT` -- GCC's "pack expansion argument for non-pack parameter" at the default argument)
+      (when (and p (not (sema/header-node? p)))
+        (doseq [prm (:params t)
+                :let [d (:default prm) dt (cond (map? d) (node-text d) (string? d) d :else nil) nd (:node (meta prm))]
+                :when (and dt (map? nd) (re-find #"\.\.\." dt))
+                [_ an args] (re-seq #"(?<![\w:])([A-Za-z_]\w*)\s*<([^<>]*)>" dt)
+                :let [at (some #(when (and (= :tmpl (:e %)) (= :alias (:tk %))) (tmpl (:id %)))
+                               (try (sema/lookup (:scope t) an) (catch arbace.lang.ExceptionInfo _ nil)))
+                      as (mapv str/trim (str/split args #","))
+                      i (first (keep-indexed (fn [i a] (when (str/ends-with? a "...") i)) as))]
+                :when (and at i (< (long i) (count (:params at)))
+                           (not-any? :pack (subvec (vec (:params at)) 0 (inc (long i)))))]
+          (h (ex-info (str "codegen: pack expansion argument for non-pack parameter of alias template " an)
+                      {:codegen/refused :template :cx/node nd})
+             nd)))
       ;; (and a concept-id of its requires-clause with a pack expansion for a concept's first parameter that is no pack,
       ;; CWG 1430 for concepts ([temp.concept]/? with [temp.names]/8): GCC's "pack expansion" error at the clause; the template
       ;; then no candidate of a call, :cx-bad, call-candidates: cpp2a/concepts-dr1430.C)
