@@ -2652,12 +2652,14 @@
   argument's narrowing in its converted constant expression, [temp.arg.nontype]/1 -- a concept-id's parameter mapping whose
   substitution fails, [temp.constr.atomic]/3, cpp2a/concepts-narrowing1.C's Geometry<INIT::n> of -1 for unsigned char; and a
   nested-name-specifier naming a class template's specialization surely without a definition, [basic.lookup.qual.general]/1
-  (template/pr99425.C's is_nothrow_destructible<_Iter>::value); never over a type
+  (template/pr99425.C's is_nothrow_destructible<_Iter>::value); cpp-tmpl-a: a built-in binary operator's operands of types it does
+  not take, [expr.add]/1-2, [expr.mul]/2 and the others (builtin-binop's, std::nullptr_t's among them: cpp2a/concepts-lambda16.C's
+  `t + u + v` of nullptr); never over a type
   the slice left dependent or undeduced."
   [e]
   (let [m (str (ex-message e))]
     (boolean (and (checking?)
-                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template)" m)
+                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator)" m)
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
 (declare const-int analyze)
@@ -9426,6 +9428,20 @@
             (when-let [h (:fnaddr-sure-none? @hooks)]
               (when (h (:tset e) (:to (abi/unq t)))
                 (fail :overload "no matches converting function '" (or (:name (:tset e)) "") "' to the pointer's function type"))))
+        ;; (cpp-tmpl-a, the checker: [expr.unary.op]/3, `&C::f` of explicit object member function templates alone is the address
+        ;; of a function, its target a pointer to function ([over.over]/1); every template surely without a specialization of the
+        ;; target's function type, its explicit object parameter's P deduced from A as any other ([temp.deduct.funcaddr]/1 with
+        ;; [temp.deduct.type]/8: `Self&&` from `int`, a reference against no reference, fails): GCC's "no matches converting
+        ;; function"; cpp23/explicit-obj-lambda10.C's `&decltype(f1)::operator()` of `[](this auto&& self)` for int (*)(int))
+        _ (when-let [ts (and (checking?) (= :mptr-fnset (:op e)) (empty? (:fns e)) (:cx-tset e))]
+            (let [mt (abi/unq t)]
+              (when (and (abi/ptr? mt) (abi/fn? (abi/unq (:to mt))) (seq (:tmpls ts))
+                         (every? (fn [tid] (let [pat (some-> (resolve 'arbace.cpp.template/tmpl) (apply [tid]) :pattern)]
+                                             (:isExplicitObjectParameter (first (param-nodes pat)))))
+                                 (:tmpls ts)))
+                (when-let [h (:fnaddr-sure-none? @hooks)]
+                  (when (h ts (abi/unq (:to mt)))
+                    (fail :overload "no matches converting function '" (or (:name ts) "") "' to the pointer's function type"))))))
         e (if (= :mptr-fnset (:op e))
             (let [mt (abi/unq t)
                   ;; (cpp-sema-inst (5): a member template's set, its specializations of the target's function type,
@@ -15734,13 +15750,27 @@
             (field-node obj lid i))))))))
 
 (declare cx-fnset-lv)
+;; (cpp-tmpl-a, the checker) [dcl.type.auto.deduct]/4 with [temp.deduct.call]/6 and [over.over]/1: an init-capture by copy,
+;; `auto x = e;`, deduces its type from e, and an overload set of more than one function -- or of function templates whose
+;; written template arguments, `forward<Args>`, each determine a specialization, two or more -- has no type to deduce from
+;; and no target to select one by: GCC's "unable to deduce 'auto' from ...", at the initializer (cpp2a/lambda-pack-init7.C's
+;; `[...args = forward<Args>]` of `T&& forward(T&)` and `T&& forward(T&&)`).
+(defn- cx-init-capture-fnset! [e]
+  (when (and (= :fnset (:op e)) (:targs-text e) (empty? (:fns e)) (> (count (distinct (:tmpls e))) 1))
+    (let [ea (resolve 'arbace.cpp.template/explicit-args-sure-full?)]
+      (when (and ea (every? #(ea % (:targs-text e) (:targs-scope e)) (distinct (:tmpls e))))
+        (fail :deduce "unable to deduce 'auto' from the overloaded function in an init-capture")))))
+
+(declare cx-init-capture-item)
+
 (defn- init-capture!
   "An init-capture ([expr.prim.lambda.capture]/6): a field of the deduced type initialized by the expression analyzed in
   the enclosing context, its name the field's in the lambda's body."
-  [lctx fs amp nm node]
+  ([lctx fs amp nm node] (init-capture! lctx fs amp nm node nil :copy))
+  ([lctx fs amp nm node pre mode]
   (let [lam (:lambda lctx) lid (:cls lam) encl (:encl lam)
         byref (= amp "&")
-        e (analyze encl node)
+        e (or pre (analyze encl node))
         ;; (cpp-sema-rest: `&w = g` of one function binds a reference to it, cx-fnset-lv: `w()` a call through it)
         e (if byref (cx-fnset-lv e) e)
         ;; (cpp-sema-misc, the checker: [expr.prim.lambda.capture]/6, `&x = e` declares `auto& x = e;`: an overload set of a
@@ -15751,11 +15781,51 @@
                   (fail :deduce "unable to deduce 'auto' from the overloaded function in an init-capture by reference")
                   (and (#{:pr :xv} (:cat e)) (map? (:ty e)) (not (abi/fn? (abi/unq (:ty e)))) (not (abi/arr? (abi/unq (:ty e)))))
                   (fail :init "a non-const reference to a temporary (an init-capture by reference of an rvalue)")))
+        _ (when (and (checking?) (not byref) (map? e) (not (header-node? node))) (cx-init-capture-fnset! e))
         ft (if byref (abi/lref (:ty e)) (deduce-auto {:k :auto} e))
         i (count (:fields (abi/cls lid)))]
     (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname nm)))
-    (swap! (:inits lam) conj [i (if byref {:i :bind :e e} (init-for ft e encl :copy))])
-    (enter! fs nm {:e :capfield :i i})))
+    (swap! (:inits lam) conj [i (if byref {:i :bind :e e} (init-for ft e encl mode))])
+    (enter! fs nm {:e :capfield :i i}))))
+
+;; (cpp-tmpl-a, the checker) The init-captures the `name = e` form does not cover ([expr.prim.lambda.capture]/1, /6): a
+;; parenthesized initializer, `ts (args...)`, and an init-capture pack, `...args = e`; a braced one is left to the slice.
+(defn- cx-init-capture-item [it]
+  (when (checking?)
+    (or (when-let [[_ amp nm] (re-matches #"(?s)(&?)\s*\.\.\.\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)] {:amp amp :nm nm :pack true :form :eq})
+        (when-let [[_ amp dots nm inner] (re-matches #"(?s)(&?)\s*(\.\.\.)?\s*([A-Za-z_][A-Za-z_0-9]*)\s*\((.*)\)\s*" it)]
+          {:amp amp :nm nm :pack (some? dots) :form :paren :inner inner})
+        (when-let [[_ amp dots nm] (re-matches #"(?s)(&?)\s*(\.\.\.)?\s*([A-Za-z_][A-Za-z_0-9]*)\s*\{.*\}\s*" it)]
+          {:amp amp :nm nm :pack (some? dots) :form :brace}))))
+
+(defn- cx-init-capture-other!
+  "cpp-tmpl-a, the checker: an init-capture of cx-init-capture-item's forms. [expr.prim.lambda.capture]/6 declares `auto
+  ts (args...);`, whose parenthesized expression-list [dcl.type.auto.deduct]/2 requires to be a single assignment-expression:
+  a pack expansion that expands to none or to several ([temp.variadic]/8) is ill-formed (cpp1y/lambda-init15a.C's f() and
+  f(1,2)). An init-capture pack, `...args = e`, declares `auto ...args = e;`, each element's type deduced from its element of
+  the expansion ([temp.variadic]/5, [dcl.type.auto.deduct]/4); judged, then left to the slice as before."
+  [lctx fs ic node]
+  (let [{:keys [amp nm pack form inner]} ic
+        encl (:encl (:lambda lctx))]
+    (cond (or (= :brace form) (nil? node) (and (= :paren form) (str/blank? inner)))
+          (fail :lambda "capture of " nm)
+          pack
+          (let [pe (if (= "PackExpansionExpr" (:kind node)) node {:kind "PackExpansionExpr" :inner [node] :range (:range node)})
+                es (analyze-args encl [pe])]
+            (doseq [e es]
+              (when (and (= amp "") (map? e) (not (header-node? node))) (cx-init-capture-fnset! e))
+              (when (= amp "") (deduce-auto {:k :auto} e)))
+            (fail :lambda "an init-capture pack " nm))
+          (= "PackExpansionExpr" (:kind node))
+          (let [es (analyze-args encl [node])]
+            (when (and (not= 1 (count es)) (not (header-node? node)))
+              (fail :init-capture "invalid initializer for lambda init-capture '" nm "': a parenthesized expression list of "
+                    (count es) " expressions, not one"))
+            (if (= 1 (count es))
+              (init-capture! lctx fs amp nm node (first es) :direct)
+              (fail :lambda "capture of " nm)))
+          (> (count (split-top inner)) 1) (fail :lambda "capture of " nm)
+          :else (init-capture! lctx fs amp nm node nil :direct))))
 
 (declare generic-lambda-expr)
 
@@ -15833,7 +15903,7 @@
                                             pid))
                                ps))
         lctx {:scope fs :fn-id fid :this-type (abi/ptr (cond-> t (not mutable) (assoc :c true))) :statics (atom []) :lambda lam}
-        explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "="))
+        explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "=")) :when (not (cx-init-capture-item it))
                                 :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]]
                             (cond (= nm "this")
                                   ;; (queue 602, the checker: [expr.prim.lambda.capture]/3, the simple-capture `this` needs a
@@ -15858,8 +15928,10 @@
         _ (doseq [it items :when (not (#{"=" "&"} it))]
             (if-let [[_ amp nm _] (re-matches #"(?s)(&?)\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)]
               (init-capture! lctx fs amp nm (nth init-nodes (swap! init-i inc)))
+              (if-let [ic (cx-init-capture-item it)]
+                (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
-                (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))))))))
+                (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm))))))))))
         body-s (binding [*cutoff* Long/MAX_VALUE] (stmt lctx body))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
@@ -16012,7 +16084,7 @@
         fs (new-scope :fn (:scope ctx))
         lam {:cls id :caps (atom {}) :inits (atom []) :default default :encl ctx :explicit {} :sealed (atom false)}
         lctx {:scope fs :fn-id nil :this-type (abi/ptr (cond-> t (not mutable) (assoc :c true))) :statics (atom []) :lambda lam}
-        explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "="))
+        explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "=")) :when (not (cx-init-capture-item it))
                                 :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]]
                             (cond (= nm "this")
                                   ;; (queue 602, the checker: [expr.prim.lambda.capture]/3, the simple-capture `this` needs a
@@ -16036,8 +16108,10 @@
         _ (doseq [it items :when (not (#{"=" "&"} it))]
             (if-let [[_ amp nm _] (re-matches #"(?s)(&?)\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)]
               (init-capture! lctx fs amp nm (nth init-nodes (swap! init-i inc)))
+              (if-let [ic (cx-init-capture-item it)]
+                (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [nm (str/trim (str/replace it #"^&" ""))]
-                (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))))))))
+                (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm))))))))))
         ;; the implicit captures of a capture-default: what the body names, in order
         _ (when default
             (let [own (into (glam-declared body) (keep :name pn))
@@ -16575,6 +16649,12 @@
                   (when (and want (seq es) (every? #(= :fn (:e %)) es)
                              (not-any? #(let [ps (:ps (:ty (fnd (:id %))))] (and (= 1 (count ps)) (= want (abi/bn (abi/unq (first ps)))))) es))
                     (fail :udl "unable to find character literal operator '" opname "' with '" (:ty u) "' argument"))))
+            _ (when (and (checking?) (= :str (:k u)) (not (header-node? n)))
+                (let [es (try (lookup (:scope ctx) opname) (catch arbace.lang.ExceptionInfo _ nil))]
+                  (when (and (seq es) (every? #(= :tmpl (:e %)) es))
+                    (when-let [h (resolve 'arbace.cpp.template/udl-str-ctad-check!)]
+                      (h (:scope ctx) (map :id es)
+                         (abi/arr (:n u) (assoc (resolve-type (:scope ctx) (str (:ty u))) :c true)))))))
             args (case (:k u)
                    :str [{:kind "StringLiteral" :value (:value u) :type {:qualType (str "const " (:ty u) "[" (:n u) "]")} :valueCategory "lvalue" :range (:range n)}
                          {:kind "IntegerLiteral" :value (str (dec (long (:n u)))) :type {:qualType "unsigned long"} :valueCategory "prvalue"}]
@@ -17468,7 +17548,10 @@
             ;; :cx-unsat-callop: no viable function, GCC's "no match for call"; cpp2a/concepts-lambda11.C)
             (when-let [c (and (checking?) (some-> (class-id (:ty callee)) abi/cls))]
               (when (and (:lambda c) (:cx-unsat-callop c))
-                (fail :call-object "no match for call to an object of class 'lambda' (its call operator's constraints not satisfied)")))
+                ;; (cpp-tmpl-a: at the call, not at the place an instantiation the callee's analysis made last left: GCC's location;
+                ;; cpp2a/concepts-lambda16.C's `b<int>(0)(nullptr)()()`)
+                (throw (ex-info "codegen: no match for call to an object of class 'lambda' (its call operator's constraints not satisfied)"
+                                (cond-> {:codegen/refused :call-object} (get-in n [:range :begin :offset]) (assoc :cx/node n))))))
             (fail :call "no operator()" (when (System/getenv "CPP_HDR_TRACE") (str " of " (pr-str (:op callee)) " " (pr-str (:ty callee)) " " (some-> (class-id (:ty callee)) abi/cls :name)))))
         (analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil))
                                                                                                                                                                                                                     :cx-qparts (try (when-not (first (ref-qualifier cn)) (vec (second (ref-qualifier cn)))) (catch Exception _ nil)))) callee) args))))))

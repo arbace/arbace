@@ -147,7 +147,24 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Scopes binding the parameters
 
-(defn- param-type [scope p] (if-let [t (:pexp-ty p)] (abi/unq t) (abi/unq (sema/resolve-type scope (:qt p)))))
+;; (cpp-tmpl-a, the checker: C++20's [temp.param]/6 with [dcl.type.class.deduct]/1, a non-type parameter declared with a
+;; placeholder for a deduced class type, `template<C c>` of a class template C: {:k :auto :ctad tid}, its type deduced for each
+;; argument by cx-ctad-nttp-type, [temp.arg.nontype]/1)
+(defn- cx-ctad-placeholder [scope qt]
+  (when (and (sema/checking?) (>= (long sema/*cxx-year*) 20))
+    (when-let [nm (re-matches #"[A-Za-z_]\w*" (str/trim (str qt)))]
+      ;; (the parameter's type as its template's declaration wrote it, looked up past the point a use's lookup stops at: a
+      ;; partial specialization substituted, declared before that class template, cpp2a/nontype-class51.C)
+      (let [es (try (binding [sema/*cutoff* Long/MAX_VALUE] (sema/lookup scope nm)) (catch Exception _ nil))]
+        (when (and (= 1 (count es)) (= :tmpl (:e (first es))) (= :class (:tk (first es))))
+          {:k :auto :ctad (:id (first es))})))))
+
+(defn- param-type [scope p]
+  (if-let [t (:pexp-ty p)]
+    (abi/unq t)
+    (abi/unq (try (sema/resolve-type scope (:qt p))
+                  (catch arbace.lang.ExceptionInfo e
+                    (or (cx-ctad-placeholder scope (:qt p)) (throw e)))))))
 
 (declare extern-member! arg-entity cx-first-decl-node)
 (declare ^:dynamic *unstable*)
@@ -1985,7 +2002,63 @@
                    (= (abi/unq (:to u)) (abi/unq (:ty (nth (:fields (abi/cls (:cls e))) (:i e) nil)))))
           {:decl [:mfield (:cls e) (:i e)] :ty pt :mangled (str "_ZTAM" (:cls e) "_" (:i e))})))))
 
+(declare ctad)
+(defn- cx-ctad-nttp-type
+  "cpp-tmpl-a, the checker: [temp.arg.nontype]/1, the type of a non-type parameter declared with a placeholder for a deduced
+  class type is the type class template argument deduction gives the invented declaration `T x = E;` ([dcl.type.class.deduct]/1,
+  [over.match.class.deduct]), copy-initialization, for the argument E: an integer literal, an int prvalue, or a class's
+  explicit type conversion `A<0>{}`, a prvalue of that class. Its refusals are the deduction's (cpp2a/nontype-class49.C's X<1> of
+  `template<C c>` whose one guide is explicit); any other argument is left to the slice."
+  [scope pt f]
+  (let [tid (:ctad pt)
+        e (cond (and (integer? f) (<= Integer/MIN_VALUE f Integer/MAX_VALUE)) {:op :int :v (long f) :ty abi/int* :cat :pr}
+                (and (symbol? f) (re-matches #"\d+" (str f)) (< (count (str f)) 10)) {:op :int :v (Long/parseLong (str f)) :ty abi/int* :cat :pr}
+                (and (seq? f) (= 'cpp/text (first f)) (string? (second f)))
+                (when-let [[_ cn] (re-matches #"(?s)\s*([A-Za-z_]\w*\s*<[^{}]*>)\s*\{\s*\}\s*" (second f))]
+                  (let [t (try (sema/resolve-type scope cn) (catch arbace.lang.ExceptionInfo _ nil))]
+                    (when (and (map? t) (abi/class? (abi/unq t)) (not (dependent? [t])))
+                      {:op :declval :ty (abi/unq t) :cat :pr})))
+                ;; (a name of a template parameter object or of a constexpr variable, an lvalue of its type: the partial
+                ;; specialization's A<Ts> substituted with Ts's object)
+                (and (symbol? f) (nil? (namespace f)))
+                (let [en (first (try (sema/lookup scope (name f)) (catch Exception _ nil)))
+                      t (case (:e en)
+                          :declconst (:ty en)
+                          :var (let [v (sema/var* (:id en))] (when (or (:constexpr v) (:cx-constexpr v)) (:ty v)))
+                          nil)
+                      u (when (map? t) (abi/non-ref t))]
+                  (when (and (map? u) (abi/class? (abi/unq u)) (not (dependent? [u])))
+                    {:op :declval :ty u :cat :lv}))
+                :else nil)]
+    (if e
+      (let [t (ctad {:scope scope} tid :copy e)]
+        (when-not (and (map? t) (abi/class? (abi/unq t)) (not (dependent? [t])))
+          (throw (ex-info "codegen: a deduced class type as a non-type parameter's type, not deduced by the slice" {:codegen/refused :template})))
+        (abi/unq t))
+      (throw (ex-info "codegen: a deduced class type as a non-type parameter's type, its argument's form" {:codegen/refused :template})))))
+
 (declare fnaddr-specs)
+;; (cpp-tmpl-a, the checker) [lex.ext]/5: a string literal's suffix names literal operator templates alone, each of one non-type
+;; parameter declared with a placeholder for a deduced class type; the literal str is a well-formed template argument for one
+;; only when class template argument deduction gives its type from str ([temp.arg.nontype]/1, the invented `T x = str;`). When
+;; every one's deduction fails surely, the literal is the call operator ""X(str, len), which no template of no function
+;; parameters takes: the first deduction's refusal is the error (cpp2a/udlit-class-nttp-ctad-neg.C's "test"_udl of `template
+;; <fixed_string fs>` with no deduction guide).
+(declare sym-scope)
+(defn udl-str-ctad-check! [scope tids str-ty]
+  (when (and (sema/checking?) (seq tids))
+    (let [rs (for [tid tids
+                   :let [t (tmpl tid) ps (:params t)]]
+               (if (and t (= :fn (:tk t)) (= 1 (count ps)) (= :value (:kind (first ps))) (not (:pack (first ps))))
+                 (let [pt (try (param-type (sym-scope t) (first ps)) (catch arbace.lang.ExceptionInfo _ nil))]
+                   (if (and (map? pt) (:ctad pt))
+                     (try (ctad {:scope scope} (:ctad pt) :copy {:op :declval :ty str-ty :cat :lv}) ::ok
+                          (catch arbace.lang.ExceptionInfo e (if (= :ctad (:codegen/refused (ex-data e))) e ::unsure)))
+                     ::unsure))
+                 ::unsure))]
+      (when (every? #(instance? arbace.lang.ExceptionInfo %) rs)
+        (throw (first rs))))))
+
 (defn- cx-class-object-arg
   "cpp-sema-inst (5), the checker: C++20's non-type template parameter of class type ([temp.param]/6's structural type): the
   argument a template parameter object, a static object of type const T ([temp.param]/8) copy-initialized from it
@@ -2015,13 +2088,19 @@
                         {:codegen/refused :template :cx/sure-drop true})))
       (when (and c (:complete c) (not (:header c)))
         (cond
+          ;; (cpp-tmpl-a: a non-type parameter's name bound to a template parameter object of this class, that object)
+          (and (symbol? f) (nil? (namespace f))
+               (let [en (first (try (sema/lookup scope (name f)) (catch arbace.lang.ExceptionInfo _ nil)))]
+                 (and (= :declconst (:e en)) (vector? (:decl en)) (= :var (first (:decl en)))
+                      (= cid (:id (abi/unq (abi/non-ref (:ty en))))))))
+          (obj (second (:decl (first (sema/lookup scope (name f))))))
           (and (symbol? f) (nil? (namespace f)))
           (when-let [e (first (filter #(= :var (:e %)) (try (sema/lookup scope (name f)) (catch arbace.lang.ExceptionInfo _ nil))))]
             (let [v (sema/var* (:id e))]
               (when (and (map? (:ty v)) (not (abi/ref? (:ty v))) (= cid (:id (abi/unq (:ty v)))) (or (:constexpr v) (:cx-constexpr v)))
                 (obj (:id e)))))
           (and (seq? f) (= 'cpp/text (first f)) (string? (second f)))
-          (when-let [[_ cn body] (re-matches #"(?s)\s*([A-Za-z_]\w*)?\s*\{(.*)\}\s*" (second f))]
+          (when-let [[_ cn body] (re-matches #"(?s)\s*([A-Za-z_]\w*(?:\s*<[^{}]*>)?)?\s*\{(.*)\}\s*" (second f))]
             (when (and (or (nil? cn) (let [t (try (sema/resolve-type scope cn) (catch arbace.lang.ExceptionInfo _ nil))]
                                        (and (map? t) (= cid (:id (abi/unq t))))))
                        (sema/aggregate? u) (empty? (:bases c)) (not (str/includes? body "{")) (not (str/includes? body ".")))
@@ -2055,7 +2134,10 @@
                                                (if (= :bool (abi/bn t))
                                                  {:kind "CXXBoolLiteralExpr" :value (not (zero? (long v))) :type {:qualType "bool"}}
                                                  {:kind "IntegerLiteral" :value (str v) :type {:qualType "long"}})))
-                              n {:kind "VarDecl" :name (str " tpo " cid " " (str/join " " vals)) :type {:qualType (str "const " (:name c))}
+                              n {:kind "VarDecl" :name (str " tpo " cid " " (str/join " " vals))
+                                 ;; (cpp-tmpl-a: a specialization's object, `Test<0>{}`, of the type as written, not deduced from its
+                                 ;; initializer as the template's name alone would be)
+                                 :type {:qualType (str "const " (if (and cn (str/includes? cn "<")) cn (:name c)))}
                                  :constexpr true :init "list"
                                  :inner [{:kind "InitListExpr" :inner (mapv lit fs vals)}]}
                               vid (binding [sema/*cutoff* Long/MAX_VALUE] (#'sema/declare-var! sema/*root* n :global))
@@ -2130,6 +2212,7 @@
                        (#'sema/cx-undeclared? scope (name f)))
               (throw (ex-info (str "codegen: use of undeclared identifier '" (name f) "'") {:codegen/refused :undecl :cx/sure-drop true})))
           pt (param-type (or pscope scope) p)
+          pt (if (and (map? pt) (:ctad pt)) (cx-ctad-nttp-type scope pt f) pt)
           ;; (cpp-sema-const, the checker: before C++20 a non-type template parameter has no floating-point type, [temp.param]/4
           ;; of C++17: a placeholder parameter deduced from a floating literal is none, GCC's "'double' is not a valid type for a
           ;; template non-type parameter"; cpp1z/nontype-auto3.C's B<2.5>)
@@ -2974,6 +3057,15 @@
           forms (when (and (seq? f) (= '<> (first f))) (nnext f))]
       (resolve-args scope t forms false))))
 
+;; (cpp-tmpl-a, the checker) Whether the template arguments written after a function template's name, `forward<S>`, name
+;; one for each of its parameters, none a pack, so that they determine one specialization ([temp.arg.explicit]/2-/4; the
+;; deduction of an init-capture from an overload set, sema's cx-init-capture-fnset!).
+(defn explicit-args-sure-full? [tid text scope]
+  (let [t (tmpl tid)]
+    (boolean (and t (= :fn (:tk t)) (seq (:params t)) (not-any? :pack (:params t))
+                  (let [ex (try (explicit-args t text scope) (catch arbace.lang.ExceptionInfo _ ::no))]
+                    (and (not= ::no ex) (= (count ex) (count (:params t))) (not (dependent? ex))))))))
+
 (defn- forwarding-reference?
   "isForwardingReference: an rvalue reference to a cv-unqualified parameter of the template itself."
   [P tid]
@@ -3390,13 +3482,24 @@
                     (and sig (not= ::bad ex) (not (:va sig)) (not-any? #(= :pack-exp (:k %)) (:ps sig)) (not-any? :pack (:params t))
                          (or (not= (count (:ps sig)) (count (:ps ft)))
                              (let [b (atom (into {} (map-indexed vector ex)))
-                                   aret? (= :auto (:k (abi/unq (:ret sig))))]
-                               (when (every? true? (map (fn [P A] (deduce-by-type-match b tid P A #{} :none))
-                                                        (if aret? (:ps sig) (cons (:ret sig) (:ps sig))) (if aret? (:ps ft) (cons (:ret ft) (:ps ft)))))
+                                   aret? (= :auto (:k (abi/unq (:ret sig))))
+                                   u (atom false) sr (atom false)
+                                   ok (binding [*unsure* u *sure* sr]
+                                        (every? true? (map (fn [P A] (deduce-by-type-match b tid P A #{} :none))
+                                                           (if aret? (:ps sig) (cons (:ret sig) (:ps sig))) (if aret? (:ps ft) (cons (:ret ft) (:ps ft))))))]
+                               ;; (cpp-tmpl-a: a deduction that fails surely gives no specialization, [temp.deduct.funcaddr]/1: a
+                               ;; parameter of reference type in P against one of no reference type in A, which no form of
+                               ;; [temp.deduct.type]/8 matches -- cpp23/explicit-obj-lambda10.C's Self&& from int; GCC deduces
+                               ;; Self&& from int& as from a call, so a reference against a reference is not judged)
+                               (if (and (not ok) (not @u)
+                                        (some (fn [[P A]] (and (map? P) (map? A) (abi/ref? P) (not (abi/ref? A)) (not (dependent? [A]))))
+                                              (map vector (:ps sig) (:ps ft))))
+                                 true
+                               (when ok
                                  (when-let [a (finish-deduction t @b)]
                                    (try (let [g (sema/fnd (instantiate-fn tid a))]
                                           (and g (not= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft)))))
-                                        (catch arbace.lang.ExceptionInfo x (boolean (or (:cx/sure-drop (ex-data x)) (:cx/constraint-false (ex-data x)))))))))))))
+                                        (catch arbace.lang.ExceptionInfo x (boolean (or (:cx/sure-drop (ex-data x)) (:cx/constraint-false (ex-data x))))))))))))))
                 (:tmpls e)))))
 
 (declare more-specialized-fn? more-constrained-fn?)
@@ -4651,6 +4754,12 @@
        ;; (CP338 (a): a pack expansion among them, Op<A...> of a partial specialization's __void_t<_Op<_Args...>>, pr77550:
        ;; the pack's elements, or the dependent {:k :pack-exp})
        :args (vec (mapcat #(cond (number? %) [{:val (long %) :ty abi/int*}]
+                                 ;; (cpp-tmpl-a, the checker: a non-type parameter's name, `T<U>` of `template<template<int> class T,
+                                 ;; int U>`, the value it stands for, [temp.arg.nontype]/1 -- not a type: a partial specialization's
+                                 ;; arguments, cpp2a/nontype-class51.C's is_specialize_value_v<T<Ts>, T>)
+                                 (and (sema/checking?) (symbol? %) (nil? (namespace %))
+                                      (= :nttp (:e (first (try (sema/lookup scope (name %)) (catch arbace.lang.ExceptionInfo _ nil))))))
+                                 [(const-entity scope [(name %)])]
                                  (and (seq? %) (= 'cpp/text (first %))) [(sema/resolve-type scope (second %))]
                                  (and (seq? %) (= 'pack-expand (first %))) (expand-type-pack scope (second %))
                                  :else [(sema/resolve-type-form scope %)])
@@ -8409,8 +8518,14 @@
 (defn- ctor-nodes
   "The pattern's declared constructors: [node ctor-template-node-or-nil] each."
   [pattern]
-  (for [k (kids pattern)
-        :let [ft (when (= "FunctionTemplateDecl" (:kind k)) k)
+  (for [k0 (kids pattern)
+        ;; (cpp-tmpl-a, the checker: a constructor with a placeholder parameter, `B(T, auto... xs)`, an abbreviated function
+        ;; template whose invented parameters ([dcl.fct]/22) its guide's template parameters follow the class's,
+        ;; [over.match.class.deduct]/1.1.1; cpp2a/concepts-ctad4.C)
+        :let [k (or (when (and (sema/checking?) (#{"CXXConstructorDecl" "FunctionTemplateDecl"} (:kind k0)))
+                      (#'sema/abbreviated-template k0))
+                    k0)
+              ft (when (= "FunctionTemplateDecl" (:kind k)) k)
               c (if ft (first (filter #(= "CXXConstructorDecl" (:kind %)) (kids ft))) k)]
         :when (= "CXXConstructorDecl" (:kind c))]
     [c ft]))
@@ -8457,7 +8572,7 @@
                                sig (try (let [s (guide-scope (:scope g) (:params g) nil gid (:pattern-of g))]
                                           (binding [sema/*cutoff* Long/MAX_VALUE] (dissoc ((:mk g) s) :cq)))
                                         (catch arbace.lang.ExceptionInfo e
-                                          (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide" gname (:kind g) "not built:" (.getMessage e))))
+                                          (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide" gname (:kind g) "not built:" (.getMessage e) (pr-str (:params g)))))
                                           nil))
                                g (assoc g :sig sig)]
                            (swap! *tmpls* assoc gid g)
@@ -8483,7 +8598,9 @@
                                        :defaults (param-defaults c) :explicit (explicit-guide? c (:name t))
                                        ;; (not for an alias template's deduction, whose guides fix such parameters, alias-guides)
                                        :cx-undeducible (and (sema/checking?) (not (names-all? c)))
-                                       :constraint (:requiresClause ft) :trailing (:trailingRequiresClause c)}))
+                                       :constraint (:requiresClause ft) :trailing (:trailingRequiresClause c)
+                                       :pnames (when (sema/checking?) (mapv :name (#'sema/param-nodes c)))
+                                       :ppacks (when (sema/checking?) (mapv #(boolean (re-find #"\.\.\.\s*$" (str (get-in % [:type :qualType])))) (#'sema/param-nodes c)))}))
                              self (self-text t)]
                          (concat ctor
                                  (when (empty? cs)
@@ -8542,6 +8659,42 @@
                                  :else :plain)]
                   (if (= :unsure kind) :unsure (recur (rest es) (next items) (conj out (assoc e :kind kind)) (inc k))))))))))))
 
+(defn- cx-aggr-trailing-pack
+  "cpp-tmpl-a, the checker: P2082R1's [over.match.class.deduct]/1.5 and /1.8 for an aggregate whose last element is a base pack
+  expansion `P...`, the other elements bases: that trailing element corresponds to all the remaining items and its parameters are
+  one function parameter pack P..., the items before initialize the elements before. A base `B<P...>` deduces P from its item's
+  specialization of B ([temp.deduct.type]/9), and each remaining item of a class type deduces P's element at its position
+  ([temp.deduct.call]/1, /4: a by-value P, no conversion considered): two different classes for one element are conflicting
+  deductions, [temp.deduct.type]/2, so the candidate is not added (nil; cpp2a/class-deduction-aggr3.C's
+  F f3 = {Types<X, Y, Z>{}, X{}, W{}}, 'operator Y not considered'). :unsure otherwise, as before."
+  [t elems0 items]
+  (let [[pqt _ last-pk] (last elems0)
+        pnm (str/trim (str pqt))
+        pre (vec (butlast elems0))
+        k (count pre)]
+    (or (when (and last-pk (re-matches #"[A-Za-z_]\w*" pnm) (every? (fn [[_ nm pk]] (and (= :base nm) (not pk))) pre)
+                   (> (count items) k)
+                   (some #(and (:pack %) (= pnm (:name %))) (:params t)))
+          (let [ded (some (fn [[[qt] it]]
+                            (when-let [[_ bn] (re-matches #"\s*([A-Za-z_]\w*)\s*<\s*([A-Za-z_]\w*)\s*\.\.\.\s*>\s*" (str qt))]
+                              (when (= pnm (nth (re-matches #"\s*([A-Za-z_]\w*)\s*<\s*([A-Za-z_]\w*)\s*\.\.\.\s*>\s*" (str qt)) 2))
+                                (let [at (some-> it :ty abi/non-ref abi/unq)
+                                      c (when (and (map? at) (abi/class? at)) (abi/cls (:id at)))
+                                      bt (first (filter #(and (= :tmpl (:e %)) (= :class (:tk %))) (try (sema/lookup (:scope t) bn) (catch Exception _ nil))))]
+                                  (let [as (vec (:targs c))
+                                        as (if (and (= 1 (count as)) (map? (first as)) (contains? (first as) :pack) (not (:k (first as)))) (vec (:pack (first as))) as)]
+                                    (when (and c bt (= (:id bt) (:tmpl c)) (every? #(and (map? %) (:k %)) as))
+                                      (mapv abi/unq as)))))))
+                          (map vector pre items))]
+            (when (and ded
+                       (some (fn [[i it]]
+                               (let [at (some-> it :ty abi/non-ref abi/unq) d (get ded i)]
+                                 (and (not= :init-list (:op it)) (map? at) (abi/class? at) (not (dependent? [at]))
+                                      (map? d) (abi/class? d) (not (dependent? [d])) (not= (:id at) (:id d)))))
+                             (map-indexed vector (drop k items))))
+              ::conflict)))
+        :unsure)))
+
 (defn- aggregate-guide
   "C++20's aggregate deduction candidate for the braced or parenthesized initializer's `items` ([over.match.class.deduct]
   /1.4-1.10; DeclareAggregateDeductionGuideFromInitList with the InitListChecker's element types): the parameters T_i of
@@ -8551,17 +8704,28 @@
   [tid items]
   (let [t (tmpl tid)
         pat (:pattern t)
-        elems (concat (map (fn [b] [(get-in b [:type :qualType]) :base]) (:bases pat))
-                      (keep (fn [k] (when (and (= "FieldDecl" (:kind k)) (not (and (:isBitfield k) (nil? (:name k))))) [(get-in k [:type :qualType]) (:name k)]))
-                            (kids pat)))
+        elems0 (concat (map (fn [b] [(get-in b [:type :qualType]) :base (boolean (:isPackExpansion b))]) (:bases pat))
+                       (keep (fn [k] (when (and (= "FieldDecl" (:kind k)) (not (and (:isBitfield k) (nil? (:name k))))) [(get-in k [:type :qualType]) (:name k) false]))
+                             (kids pat)))
+        ;; (cpp-tmpl-a, the checker: P2082R1's [over.match.class.deduct]/1.5, a non-trailing aggregate element that is a pack
+        ;; expansion corresponds to no item, its parameter pack a non-trailing function parameter pack of the candidate, deduced
+        ;; empty ([temp.deduct.call]/1, [temp.arg.explicit]/4): it is dropped from the elements; cpp2a/class-deduction-aggr3.C's
+        ;; `C2<U, T...> : T... { U a; }` from {[]{ return 1; }}, U the closure's type, T empty)
+        pk-plain? (fn [[qt _ pk]] (and pk (re-matches #"[A-Za-z_]\w*" (str/trim (str qt)))
+                                        (some #(and (:pack %) (= (:name %) (str/trim (str qt)))) (:params t))))
+        elems0 (if (and (sema/checking?) (seq elems0) (every? (fn [e] (or (not (nth e 2)) (pk-plain? e))) (butlast elems0)))
+                 (concat (remove #(nth % 2) (butlast elems0)) [(last elems0)])
+                 elems0)
+        elems (map #(subvec (vec %) 0 2) elems0)
         n (count items)
         ss (delay (guide-scope (:scope t) (vec (:params t)) nil -2 pat))
         elem-ty (fn [qt] (try (binding [sema/*cutoff* Long/MAX_VALUE] (sema/resolve-type @ss qt)) (catch arbace.lang.ExceptionInfo _ nil)))]
     (cond
+      (and (sema/checking?) (some #(nth % 2) elems0)) (let [r (cx-aggr-trailing-pack t elems0 items)] (when-not (= ::conflict r) r))
       (some (fn [[qt nm]] (or (nil? qt) (nil? nm) (re-find #"\.\.\.|\(anonymous|\(unnamed" qt))) (take n elems)) :unsure
       ;; (queue 526, the checker, these three: a pack expansion among the bases, P2082R1's pack elements, which the slice does not model:
       ;; cpp2a/class-deduction-aggr3.C's C2<U, T...> : T..., T deduced empty)
-      (and (sema/checking?) (some :isPackExpansion (:bases pat))) :unsure
+      (and (sema/checking?) (some #(nth % 2) elems0)) :unsure
       ;; (queue 526: more items than elements, braces elided into an element of array or aggregate class type,
       ;; [over.match.class.deduct]/1.5: cpp2a/class-deduction-aggr1.C's D d2 = {1, 2, 3}, aggr11.C's A a2{1, 2, 3}, D d1{1, 2})
       ;; (cpp-sema-misc, the checker: [over.match.class.deduct]/1.5, brace elision considered for an element of non-dependent
@@ -8621,7 +8785,21 @@
   list's elements, [temp.deduct.call]/1), its specialization registered as a function, or nil (a drop, counted in `drops`)."
   [g args il drops]
   (let [u (atom false) sr (atom false)
-        cnt (fn [] (swap! drops update (if @u :unsure-drops :sure-drops) (fnil inc 0)) nil)]
+        cnt (fn [] (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide drop" (:kind g) (if @u :unsure :sure) (pr-str (map #(some-> % :ty) args)))))
+              (swap! drops update (if @u :unsure-drops :sure-drops) (fnil inc 0)) nil)]
+    (if-let [bt (when (and (nil? (:sig g)) (sema/checking?) (= :copy (:kind g)) (= 1 (count args)) (not il))
+                  (let [at (some-> (first args) :ty abi/non-ref abi/unq)]
+                    (when (and (map? at) (abi/class? at) (not (dependent? at)) (abi/cls (:id at)))
+                      (let [bs (distinct (filter #(= (:ctid g) (:tmpl (abi/cls %))) (class-and-bases (:id at))))]
+                        (when (= 1 (count bs)) {:k :class :id (first bs)})))))]
+      ;; (cpp-tmpl-a, the checker: the copy deduction candidate the slice could not build, `template<P...> C(C<P...>) -> C<P...>`
+      ;; ([over.match.class.deduct]/1.3), for one argument of a specialization of C or of a class derived from one specialization
+      ;; of C: its P deduced from that specialization ([temp.deduct.call]/4.3), the candidate C<P...>(C<P...>); cpp2a/nontype-class51.C's
+      ;; A<Test<0>{}> of `template<Test>`)
+      (let [fid (next-id)]
+        (swap! sema/*fns* assoc fid {:id fid :name (:name g) :kind :guide :ty {:k :fn :ps [bt] :ret bt :va false}
+                                     :defaults [] :guide :copy :explicit false :deleted-sure false})
+        fid)
     (if (nil? (:sig g))
       ;; (cpp-sema-misc, the checker: the copy deduction candidate the slice could not build, C(C<T...>), [over.match.class.deduct]/1.3:
       ;; viable only for one argument of a specialization of C or a class derived from one; another complete class, or a
@@ -8646,8 +8824,41 @@
                           ok (fn [rc] (or (nil? rc)
                                           (let [d (atom false)
                                                 v (binding [sema/*cutoff* Long/MAX_VALUE sema/*constraint-doubt* d] (sema/constraint-satisfied? fs rc))]
-                                            (cond v true @d (do (reset! u true) false) :else false))))]
-                      (when (and (ok (:class-constraint (tmpl (:ctid g)))) (ok (:constraint g)) (ok (:trailing g)))
+                                            (cond v true @d (do (reset! u true) false) :else false))))
+                          ;; (cpp-tmpl-a, the checker: a constructor's trailing requires-clause names its function parameters,
+                          ;; [basic.scope.param]/1, in scope there as the guide's own, of the deduced types ([over.match.class.deduct]/1.1.3:
+                          ;; the guide's constraints the constructor's): a parameter is no constant, so an atom that reads one is
+                          ;; no constant expression, [temp.constr.atomic]/3 with [expr.const]/5.9 -- cpp2a/concepts-ctad4.C's
+                          ;; `C(T, auto x) requires (f(x))`)
+                          tfs (if-let [pn (and (sema/checking?) (:trailing g) (seq (:pnames g)) (:pnames g))]
+                                (let [ft0 (try (binding [sema/*cutoff* Long/MAX_VALUE] ((:mk g) cs)) (catch arbace.lang.ExceptionInfo _ nil))
+                                      pts (:ps ft0)]
+                                  ;; (a function parameter pack, `auto... xs`, its parameters those the pack expanded to, its name
+                                  ;; standing for them, sema's :varpack)
+                                  (let [pk (vec (:ppacks g)) npk (count (filter true? pk))
+                                        n-pack (when (= 1 npk) (- (count pts) (dec (count pn))))]
+                                    (if (and ft0 (not-any? #(= :pack-exp (:k %)) pts) (not (dependent? pts))
+                                             (or (and (zero? npk) (= (count pts) (count pn))) (and n-pack (>= (long n-pack) 0))))
+                                      (let [s (new-scope :block fs)
+                                            var! (fn [nm pt] (let [id (next-id)] (swap! sema/*vars* assoc id {:id id :name nm :ty pt :storage :param}) id))]
+                                        (loop [i 0 j 0]
+                                          (when (< i (count pn))
+                                            (let [nm (nth pn i)]
+                                              (if (nth pk i false)
+                                                (let [ids (mapv #(var! nm (nth pts %)) (range j (+ j (long n-pack))))]
+                                                  (when nm (enter! s nm {:e :varpack :ids ids}))
+                                                  (recur (inc i) (+ j (long n-pack))))
+                                                (do (when nm (enter! s nm {:e :var :id (var! nm (nth pts j))}))
+                                                    (recur (inc i) (inc j)))))))
+                                        s)
+                                      fs)))
+                                fs)
+                          ok-t (fn [rc] (or (nil? rc)
+                                            (let [d (atom false)
+                                                  v (binding [sema/*cutoff* Long/MAX_VALUE sema/*constraint-doubt* d] (sema/constraint-satisfied? tfs rc))]
+                                              (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide trailing" (:kind g) (identical? tfs fs) (pr-str (:pnames g)) (pr-str (:ppacks g)) v @d)))
+                                              (cond v true @d (do (reset! u true) false) :else false))))]
+                      (when (and (ok (:class-constraint (tmpl (:ctid g)))) (ok (:constraint g)) (ok-t (:trailing g)))
                         (let [ft (binding [sema/*cutoff* Long/MAX_VALUE] ((:mk g) cs))
                               cls (if (= :user (:kind g))
                                     (abi/unq (:ret ft))
@@ -8674,7 +8885,7 @@
                     (when-not (or (:cx/constraint-false (ex-data e)) (:cx/sure-drop (ex-data e))) (reset! u true))
                     nil)
                   (finally (when at (reset! at at-saved)))))]
-      (or r (cnt))))))
+      (or r (cnt)))))))
 
 (defn- init-list-guide-elem
   "E when the guide's first parameter is std::initializer_list<E> or a reference to one and the rest have default
@@ -8975,6 +9186,7 @@
                     :else (try (binding [sema/*drops* drops] (sema/resolve-overload fids args nil))
                                (catch arbace.lang.ExceptionInfo e
                                  (let [m (.getMessage e)]
+                                   (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "ctad resolve:" m)))
                                    (cond
                                      (re-find #"^codegen: no viable function among" m) ::none
                                      (re-find #"^codegen: ambiguous call" m) ::ambiguous
