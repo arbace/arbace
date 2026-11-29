@@ -887,6 +887,8 @@
    [:init #"^codegen: several values for a scalar" "excess elements in scalar initializer"]
    ;; (cpp-singles: a class template's specialization's using-declaration naming no base, arbace.cpp.sema's UsingDecl)
    [:using #"^codegen: type '.*' is not a base type for type '.*'" "not a base type"]
+   ;; (cpp-sema-rest (2): a member using-declaration's conversion-function-id naming no conversion function, sema's UsingDecl)
+   [:using #"^codegen: no members matching '.*' in '.*'" "no members matching"]
    [:ctor-init #"^codegen: type '.*' is not a direct base of '.*'" "not a direct base"]
    ;; (cpp-def2: a block scope's dependent using-declaration in a function template's specialization, sema's)
    [:using #"^codegen: '.*' is not a class, namespace, or enumeration" "is not a class, namespace, or enumeration"]
@@ -4208,14 +4210,18 @@
                         td (get tds qt)
                         vec? (or (some #(= "vector_size" (gnu-attr-name %)) (gnu-attrs-of d))
                                  (and td (some #(= "vector_size" (gnu-attr-name %)) (gnu-attrs-of td))))
+                        ;; (cpp-sema-rest (2): the vector's size in bytes when its attribute's argument is a literal)
+                        vs (when vec? (some #(when (= "vector_size" (gnu-attr-name %))
+                                               (when-let [[_ d] (re-matches #"\s*\(?\s*(\d+)\s*\)?\s*" (str (:_arg %)))] (Long/parseLong d)))
+                                            (concat (gnu-attrs-of d) (when td (gnu-attrs-of td)))))
                         ;; (a vector typedef's spelling carries its attribute, `__attribute__((__vector_size__(16))) float`)
                         base (str/trim (str/replace (if td (str/replace (str (get-in td [:type :qualType])) #"\b(?:const|volatile)\b" "") qt)
                                                     #"^\s*__attribute__\s*\(\(.*\)\)\s*" ""))]
                     (cond
                       (re-find #"\]$" base) (if vec? nil {:k :array})
                       (re-find #"[*&]$" base) (if vec? nil {:k :ptr})
-                      (float-type-size base) {:k (if vec? :vector :float) :el base :fl true}
-                      (int-type-size base) {:k (if vec? :vector :int) :el base :fl false}
+                      (float-type-size base) (cond-> {:k (if vec? :vector :float) :el base :fl true} vs (assoc :vs vs))
+                      (int-type-size base) (cond-> {:k (if vec? :vector :int) :el base :fl false} vs (assoc :vs vs))
                       :else nil)))
         strip (fn strip [x] (if (#{"ImplicitCastExpr" "ParenExpr"} (:kind x)) (strip (first (:inner x))) x))
         globals (into {} (for [n (:nodes u) :when (and (= "VarDecl" (:kind n)) (string? (:name n)))] [(:name n) n]))
@@ -4300,7 +4306,11 @@
                                       (let [t (kd (first (:inner x)))] (when (and t (:fl t) (#{:float :vector} (:k t))) (report! x "wrong type argument to bit-complement"))))
                     ("BinaryOperator" "CompoundAssignOperator")
                     (let [[a b] (:inner x) ka (kd a) kb (kd b)]
-                      (when (and (= :vector (:k ka)) (= :vector (:k kb)) (not= (:el ka) (:el kb))
+                      ;; (cpp-sema-rest (2): or of different sizes, the manual's "Vector Extensions": the operands of a binary
+                      ;; operator are two vectors of the same type, so the same number of elements; conversion/simd2.C's `d + b`
+                      ;; of an 8-byte and a 16-byte vector)
+                      (when (and (= :vector (:k ka)) (= :vector (:k kb))
+                                 (or (not= (:el ka) (:el kb)) (and (:vs ka) (:vs kb) (not= (:vs ka) (:vs kb))))
                                  (#{"+" "-" "*" "/" "%" "&" "|" "^" "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^="} (:opcode x)))
                         (report! x (str "invalid operands to binary " (str/replace (str (:opcode x)) #"=$" "")))))
                     nil)

@@ -2767,7 +2767,19 @@
                             (let [c (abi/cls-of (:ty e))]
                               (and c (:complete c) (not (:defining c)) (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c))
                                    (if (= "CXXConversionDecl" (:kind n))
-                                     (not-any? #(= :conv (:kind (fnd %))) (:methods c))
+                                     (or (not-any? #(= :conv (:kind (fnd %))) (:methods c))
+                                         ;; (cpp-sema-rest (2): or none of its conversion functions of that conversion type,
+                                         ;; [dcl.meaning.general]/2.1 with [basic.scope.scope]/4, the definition corresponding to
+                                         ;; no member -- a conversion function template no non-template definition matches,
+                                         ;; [temp.mem]: lookup/decl1.C's `A::operator short ()`)
+                                         (and (str/starts-with? (:name n) "operator ")
+                                              (not (re-find #"^\s*template\b" (str (node-text n))))
+                                              (let [ct (try (resolve-type scope (subs (:name n) 9)) (catch arbace.lang.ExceptionInfo _ nil))]
+                                                (and (map? ct) (not (dt-dependent? ct))
+                                                     (not-any? #(let [g (fnd %)]
+                                                                  (and (= :conv (:kind g))
+                                                                       (or (= (:name g) (:name n)) (= ct (some-> g :ty :ret)))))
+                                                               (:methods c))))))
                                      (empty? (.get ^java.util.HashMap (:names (:scope c)) (:name n)))))))
                        (throw (ex-info (str "codegen: no declaration matches '" (:name n) "' in '" (:name (abi/cls-of (:ty e))) "'")
                                        {:codegen/refused :decl :cx/node n}))
@@ -4311,6 +4323,22 @@
                                       "' because the implicit declaration is not 'constexpr' (" (cx-defaulted-not-constexpr id f) ")")
                                  {:codegen/refused :constexpr :cx/node (:node f)})
                         (:node f))))
+      ;; (cpp-sema-rest (2), the checker: before C++20, [dcl.constexpr]/4 of C++11-C++17, a constexpr constructor of a union with
+      ;; variant members initializes exactly one of them, so a union's default constructor defaulted on its first declaration and
+      ;; declared constexpr, whose implicit definition initializes none when no member has a default member initializer, is not
+      ;; constexpr -- [dcl.fct.def.default]/2 of C++11-C++17 ("only if it would have been implicitly declared as constexpr"): GCC's
+      ;; "explicitly defaulted function 'constexpr bar::bar()' cannot be declared 'constexpr' because the implicit declaration is
+      ;; not 'constexpr'", at it; cpp0x/constexpr-union2.C)
+      (when (and (checking?) *on-refusal* (< (long *cxx-year*) 20) (not (header-node? n)) (cx-plain-class? id) (:union (abi/cls id)))
+        (let [ms (filter #(and (string? (:name %)) (seq (:name %)) (not (:static %))) (:fields (abi/cls id)))]
+          (when (and (seq ms) (not-any? :anon (:fields (abi/cls id))) (not-any? #(some? (:init %)) ms))
+            (doseq [fid (:ctors (abi/cls id))
+                    :let [f (fnd fid)]
+                    :when (and (:constexpr f) (not (:consteval f)) (:defaulted f) (not (:ool-defaulted f)) (not (:out-of-line-default f))
+                               (not (:implicit f)) (empty? (:ps (:ty f))) (:node f) (not (header-node? (:node f))))]
+              (*on-refusal* (ex-info (str "codegen: explicitly defaulted function '" (:name f) "' cannot be declared 'constexpr' because the implicit declaration is not 'constexpr' (a union's default constructor initializing no variant member)")
+                                     {:codegen/refused :constexpr :cx/node (:node f)})
+                            (:node f))))))
       (when-let [h (:class-completed @hooks)] (h id))
       (when-not nm (reset! *last-anon* t)))
     t))
@@ -4659,6 +4687,11 @@
                       ;; (cpp-rt-own: split outside template argument lists, split-scope's: <functional>'s `using
                       ;; _Mem_fn_base<_Tp _Class::*>::_Mem_fn_base;`, whose `_Class::*` had cut the name, its constructors not inherited)
                       parts (vec (map str/trim (remove str/blank? (split-scope (str/trim target)))))
+                      ;; (cpp-sema-rest (2): a conversion-function-id's conversion-type-id is one name however many `::` it
+                      ;; holds, `using S<T>::operator typename S<T>::I*;`: the qualifier's parts and the whole id)
+                      parts (if-let [[_ qs tt] (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s+([A-Za-z_].*?)\s*" (str target))]
+                              (conj (vec (map str/trim (remove str/blank? (split-scope qs)))) (str "operator " tt))
+                              parts)
                       gq? (str/starts-with? (str/trim target) "::")
                       es (if pack?
                            (if-let [ss (when-let [h (:pack-scopes @hooks)]
@@ -4668,7 +4701,16 @@
                                    (abi/update-cls! (:cls scope) update :cx-empty-pack-names (fnil conj #{}) (last parts)))
                                  (vec (distinct (mapcat #(lookup-qualified % parts gq?) ss))))
                              (lookup-qualified scope parts gq?))
-                           (lookup-qualified scope parts gq?))]
+                           ;; (cpp-sema-rest (2): a conversion-function-id whose conversion-type-id the qualified lookup cannot read
+                           ;; (`operator typename S<T>::I*` in a specialization) finds nothing -- not a refusal of the class --,
+                           ;; the rule below resolving the type itself)
+                           (if (and (checking?) (str/starts-with? (str (peek parts)) "operator ") (:cls scope))
+                             (try (lookup-qualified scope parts gq?)
+                                  (catch arbace.lang.ExceptionInfo x
+                                    (if (= :type (:codegen/refused (ex-data x)))
+                                      []
+                                      (throw x))))
+                             (lookup-qualified scope parts gq?)))]
                   ;; (cpp-singles, the checker: [namespace.udecl]/3, in a class template's specialization a using-declaration's (or an
                   ;; access declaration's) nested-name-specifier names a base class: one naming another class is GCC's "type 'X' is
                   ;; not a base type for type 'C<void>'", at the declaration, as at its instantiation -- template/crash13.C's `X::Y;`
@@ -4694,6 +4736,25 @@
                                  (not (and (>= (long *cxx-year*) 20) (seq es) (every? #(= :enumerator (:e %)) es))))
                         (swap! *order* conj [:cx-error (ex-info (str "codegen: type '" (:name (abi/cls q)) "' is not a base type for type '" (:name (abi/cls cid)) "'")
                                                                 {:codegen/refused :using :cx/node n})]))))
+                  ;; (cpp-sema-rest (2), the checker: [namespace.udecl]/1 with [class.qual]/1 and [class.conv.fct]/1, a member
+                  ;; using-declarator that is a conversion-function-id names the conversion functions of the nominated class (and
+                  ;; its bases) whose conversion-type-id is that type: a complete class with none, and no conversion function
+                  ;; template, has no such member -- GCC's "no members matching 'A::operator float' in 'struct A'", at the
+                  ;; declaration; inherit/using6.C's `using A::operator T;` of TPL<float>, other/error5.C's of S2<int>)
+                  (when-let [[_ qs tt] (and (checking?) (:cls scope) (not (header-node? n)) (>= (count parts) 2) (not gq?) (empty? es) (not pack?)
+                                            (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s+([A-Za-z_].*?)\s*" (str target)))]
+                    (when-let [q (try (let [t (resolve-type scope qs)] (when (abi/class? (abi/unq t)) (:id (abi/unq t))))
+                                      (catch arbace.lang.ExceptionInfo _ nil))]
+                      (let [qc (abi/cls q)
+                            t (try (resolve-type scope (str/replace tt #"^typename\s+" "")) (catch arbace.lang.ExceptionInfo _ nil))]
+                        (when (and (map? t) (not (dt-dependent? t)) (:complete qc) (not (:header qc))
+                                   ;; (a class template's specialization by its arguments, not its pattern)
+                                   (or (not (:tmpl qc)) (and (seq (:targs qc)) (not (dt-dependent? (:targs qc)))))
+                                   (not (cx-dropped-class? q))
+                                   (empty? (conv-tmpls q))
+                                   (not-any? #(= t (some-> (fnd %) :ty :ret)) (conv-fns q)))
+                          (swap! *order* conj [:cx-error (ex-info (str "codegen: no members matching '" (:name qc) "::operator " (gcc-type-str t) "' in '" (:name qc) "'")
+                                                                  {:codegen/refused :using :cx/node n})])))))
                   ;; (the rest of CP313 (a): a using-declaration names its members with their access where they were found,
                   ;; [namespace.udecl]/19, and gives them its own as members of its class, [class.access]/... ; enumerators
                   ;; and types alone, the others keep their own)
@@ -10916,6 +10977,12 @@
               ;; of foo (unsigned int &), tree-ssa/pr20280.C's g (b ? x.i : x.j) of g (long&))
               (when (and (checking?) (= :ref (:k t)) (or (not (:c pt)) (:v pt)) (cx-bitfield-lv? e))
                 (fail :init "cannot bind bit-field to a non-const lvalue reference"))
+              ;; (cpp-sema-rest (2), the checker: [dcl.init.ref]/5.2, an lvalue reference binds no xvalue directly ([dcl.init.ref]
+              ;; /5.1 takes lvalues), and through /5.3-5.4 only when it is to a const non-volatile type: a `const volatile int&`
+              ;; from an xvalue, GCC's "cannot bind lvalue reference of type 'const volatile int&' to an rvalue of type
+              ;; 'volatile int'"; conversion/pr100635.C)
+              (when (and (checking?) (= :ref (:k t)) (= :xv (:cat e)) (:c pt) (:v pt) (let [a (some-> *at* deref)] (and (map? a) (:range a) (not (header-node? a)))))
+                (fail :init "a non-const reference to a temporary (a const volatile lvalue reference from an xvalue)"))
               ;; (cpp-sema-misc, the checker: [dcl.init.ref]/4-5, a reference binds directly a glvalue whose type is reference-
               ;; compatible with its own, cv1 T1 as cv-qualified as cv2 T2 or more: a const or volatile glvalue bound to a reference
               ;; to a less qualified type, GCC's "binding reference of type 'B&' to 'const B' discards qualifiers"; in the main
@@ -11509,6 +11576,26 @@
             (cx-subst-fail! "dependent-name '" (str/join "::" q) "::" nm "' is parsed as a non-type, but instantiation yields a type"))
           (:ty (first es)))))))
 
+(defn- cx-conv-call-check!
+  "cpp-sema-rest (2), the checker: [class.conv.fct]/1, a conversion function has no parameters, so a call naming one by a
+  qualified conversion-function-id with arguments, `C::operator float(c)`, has no viable function ([over.match.viable]/2):
+  GCC's \"no matching function for call to 'C::operator float(C&)'\", when the qualifier names a complete class that declares a
+  conversion function or a conversion function template (one that declares none names no member, its own error)."
+  [ctx n]
+  (when (checking?)
+    (let [f (loop [k (first (kids n))] (if (and (map? k) (= "ParenExpr" (:kind k)) (= 1 (count (kids k)))) (recur (first (kids k))) k))]
+      (when (and (map? f) (= "DeclRefExpr" (:kind f)) (:_convid f) (= "" (get-in f [:referencedDecl :name])) (seq (rest (kids n)))
+                 (not (header-node? n)))
+        (let [[g q] (ref-qualifier f)]
+          (when (seq q)
+            (when-let [cid (try (class-id (resolve-type (:scope ctx) (str (when g "::") (str/join "::" q))))
+                                (catch arbace.lang.ExceptionInfo _ nil))]
+              (let [c (abi/cls cid)]
+                (when (and (:complete c) (not (:header c)) (or (not (:tmpl c)) (and (seq (:targs c)) (not (dt-dependent? (:targs c)))))
+                           (or (seq (conv-fns cid)) (seq (conv-tmpls cid))))
+                  (fail :overload "no viable function among 1 for " (count (rest (kids n))) " arguments: '" (:name c) "::operator "
+                        (:_convid f) "' (a conversion function has no parameters)"))))))))))
+
 (defn- name-expr [ctx n]
   ;; (cpp-sema-rest, the checker: an unqualified conversion-function-id `operator int` in a member function names a conversion
   ;; function of its class found by class member lookup, [class.conv.fct]/1, [class.member.lookup]/1; a class and bases with
@@ -11718,7 +11805,11 @@
           (when (or (and (#{"*" "/" "%" "&" "|" "^" "<<" ">>"} o) (or (p? lt) (p? rt)))
                     (and (= "+" o) (p? lt) (p? rt))
                     (and (= "-" o) (abi/arith? (abi/unq lt)) (p? rt))
-                    (and (#{"+" "-"} o) (or (abi/mptr? (abi/unq lt)) (abi/mptr? (abi/unq rt)))))
+                    (and (#{"+" "-"} o) (or (abi/mptr? (abi/unq lt)) (abi/mptr? (abi/unq rt))))
+                    ;; (cpp-sema-rest (2): [expr.add]/1-2, a pointer's other operand of + and - is of integral or unscoped
+                    ;; enumeration type: a floating one is GCC's "invalid operands of types 'float' and 'int*' to binary
+                    ;; 'operator-'")
+                    (and (#{"+" "-"} o) (or (and (p? lt) (abi/floating? (abi/unq rt))) (and (p? rt) (abi/floating? (abi/unq lt))))))
             (fail :nullptr-operands "invalid operands of types '" (cx-tyname lt) "' and '" (cx-tyname rt) "' to binary 'operator" o "'")))))
     (case o
       "<=>" (three-way l r)
@@ -11771,7 +11862,22 @@
             (when bad (fail :ptr-cmp "comparison between distinct pointer types lacks a cast"))))
         (cond
           (or (abi/mptr? lt) (abi/mptr? rt))
-          (let [pt (abi/unq (if (abi/mptr? lt) lt rt))]
+          (let [pt (abi/unq (if (abi/mptr? lt) lt rt))
+                ;; (cpp-sema-rest (2), the checker: [expr.eq]/4 with [expr.type]/5, two pointers to members of one member type
+                ;; compared through their composite pointer type, the one to a member of the derived class when one class is
+                ;; derived from the other, the other converted by [conv.mem]/2 -- through no virtual or ambiguous base
+                ;; (cx-mptr-base!): GCC's "pointer to member conversion via virtual base 'BV'";
+                ;; conversion/ptrmem9.C's `pd == pbv`)
+                both (and (checking?) (abi/mptr? lt) (abi/mptr? rt) (not (null-constant? l)) (not (null-constant? r))
+                          (= (:to (abi/unq lt)) (:to (abi/unq rt))))
+                cid (fn [t] (let [c (:cls (abi/unq t))] (if (map? c) (:id c) c)))
+                pt (if (and both (number? (cid lt)) (number? (cid rt)) (not= (cid lt) (cid rt)) (abi/derived-from? (cid rt) (cid lt)))
+                     (abi/unq rt)
+                     pt)]
+            (when (and both (number? (cid lt)) (number? (cid rt)) (not= (cid lt) (cid rt)))
+              (let [d (cid pt) b (if (= d (cid lt)) (cid rt) (cid lt))]
+                ;; (the access judged where the comparison is is not modelled here: none)
+                (when (abi/derived-from? d b) (cx-mptr-base! d b false))))
             {:op :cmp :o o :l (convert-scalar l pt false) :r (convert-scalar r pt false) :ct pt :ty abi/bool* :cat :pr})
           (or (abi/ptr? lt) (abi/ptr? rt))
           (let [pt (if (abi/ptr? lt) lt rt)]
@@ -12277,6 +12383,14 @@
         obj (if (:isArrow n) (deref-node o) o)
         cid (class-id (:ty obj))
         nm (:name n)
+        ;; (cpp-sema-rest (2), the checker: `o.operator int()` names the conversion functions of o's class and its bases whose
+        ;; conversion-type-id is that type, [class.conv.fct]/1 with [basic.lookup.general]/? and C++20's
+        ;; [basic.lookup.classref]/7 (the conversion-type-id looked up in the class of the object and in the context): their
+        ;; member name; none, the name "" as before)
+        nm (or (when-let [ct (and (checking?) cid (str/blank? (str nm)) (empty? (:qualifier n)) (:_convid n))]
+                 (when-let [t (try (resolve-type (:scope ctx) ct) (catch arbace.lang.ExceptionInfo _ nil))]
+                   (some #(let [f (fnd %)] (when (= t (some-> f :ty :ret)) (:name f))) (conv-fns cid))))
+               nm)
         ;; (cpp-sweep, the checker: GCC names a closure's capture member `__x` for the capture x, a name the program can
         ;; reach (the closure type's members unspecified, [expr.prim.lambda.closure]/2 and /10): `lambda.__val` is that
         ;; member as g++ 15.2 takes it, pr85515-1.C)
@@ -15157,6 +15271,18 @@
               {:op :ccompound :o (subs o 0 1) :l l :r (convert-scalar r et false) :ty (:ty l) :cat :lv}))
           (when (or (class-operand? l) (class-operand? r)) (operator-call ctx o [l r]))
           (when (or (class-operand? l) (class-operand? r)) (no-operator! ctx o [l r]))
+          ;; (cpp-sema-rest (2), the checker: [expr.assign]/7, E1 op= E2 is E1 = E1 op E2 but for E1's single evaluation, so
+          ;; its operands are the binary operator's ([expr.add]/1-2, [expr.mul]/2 and the rest), and for += and -= an arithmetic
+          ;; E1 takes no pointer E2: GCC's "invalid operands of types 'float' and 'int*' to binary 'operator-'",
+          ;; diagnostic/bad-binary-ops2.C's `a -= b`)
+          (when (checking?)
+            (let [lt (abi/unq (:ty (rv l))) rt (abi/unq (:ty (rv r))) ob (subs o 0 (dec (count o)))
+                  p? (fn [t] (or (abi/ptr? t) (abi/mptr? t)))]
+              (when (and (not (dt-dependent? lt)) (not (dt-dependent? rt))
+                         (or (and (#{"*" "/" "%" "&" "|" "^" "<<" ">>"} ob) (or (p? lt) (p? rt)))
+                             (and (#{"+" "-"} ob) (or (abi/arith? lt) (abi/mptr? lt)) (p? rt))
+                             (and (#{"+" "-"} ob) (p? lt) (or (p? rt) (abi/floating? rt)))))
+                (fail :nullptr-operands "invalid operands of types '" (cx-tyname lt) "' and '" (cx-tyname rt) "' to binary 'operator" ob "'"))))
           (compound-node (subs o 0 (dec (count o))) l (class->scalar ctx r) ctx)))
     "ConditionalOperator"
     ;; (cpp-rt-own: an operand naming one function, an overload set of one, is its address, [expr.cond]/7 after the
@@ -15200,7 +15326,7 @@
           r (cond-node ctx (to-bool ov) ov (binding [*cx-no-imm* (not *cx-arms-evaluated*)] (analyze ctx y)))]
       {:op :bind-opaque :id k :e x :body r :ty (:ty r) :cat (:cat r)})
     "CallExpr"
-    (if-let [op (when (= "DeclRefExpr" (:kind (first (kids n))))
+    (if-let [op (when (do (cx-conv-call-check! ctx n) (= "DeclRefExpr" (:kind (first (kids n)))))
                   ({"__builtin_operator_new" "operator new" "__builtin_operator_delete" "operator delete"}
                    (get-in (first (kids n)) [:referencedDecl :name])))]
       ;; __builtin_operator_new/delete: the global operator new or delete called as by a new- or delete-expression
