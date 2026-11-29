@@ -1746,6 +1746,21 @@
                          (and (seq es) (every? #(or (= :fn (:e %)) (and (= :tmpl (:e %)) (= :fn (:tk %)))) es))))
               (throw (ex-info (str "codegen: could not convert a function's name to the non-type template argument of " (:name p))
                               {:codegen/refused :template :cx/sure-drop true})))
+          ;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 with [expr.const]/12, an enumerator for a non-type parameter of
+          ;; another enumeration type, or of an integral type when its enumeration is scoped: no implicit conversion makes the
+          ;; converted constant expression ([conv.integral]/1, [conv.prom]/4: an enumeration is no conversion's target, a scoped one
+          ;; no promotion's source) -- GCC's "could not convert", a sure drop; template/spec14.C's Z::foo<b> of `template <T1 i>`)
+          _ (when (and (sema/checking?) (symbol? f) (map? pt) (not (dependent? pt)))
+              (let [es (try (if (namespace f) (sema/lookup-qualified scope (conj (vec (str/split (namespace f) #"/")) (name f))) (sema/lookup scope (str f)))
+                            (catch Exception _ nil))
+                    e (first es)
+                    u (abi/unq pt)
+                    et (when (and e (= 1 (count es)) (= :enumerator (:e e))) (abi/unq (:ty e)))]
+                (when (and (map? et) (abi/enum? et)
+                           (or (and (abi/enum? u) (not= (:id u) (:id et)))
+                               (and (abi/integral? u) (not (abi/enum? u)) (:scoped (abi/enm (:id et))))))
+                  (throw (ex-info (str "codegen: could not convert an expression of type " (or (:name (abi/enm (:id et))) "enum") " to the parameter's type in a converted constant expression (an enumerator for " (:name p) ")")
+                                  {:codegen/refused :conversion :cx/sure-drop true})))))
           ;; (cpp-sema-ovl, the checker: `&C::m`, a pointer to a data member, for a parameter of an arithmetic, enumeration or
           ;; class type, or of a pointer to a member of another type ([temp.arg.nontype]/1's converted constant expression,
           ;; [expr.const]/12: no conversion between them, [conv.mem] keeping the member's type): GCC's "could not convert",
