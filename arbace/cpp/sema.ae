@@ -15238,7 +15238,25 @@
                                        anorm asub))))]
           (convert-scalar (rv (analyze ctx node)) abi/int* false))
         ;; __builtin_addressof(x): x's address, no operator& ([specialized.addressof])
-        :addressof (let [e (analyze ctx (second (kids n)))] {:op :addr :e e :ty (abi/ptr (:ty e)) :cat :pr})
+        ;; (cpp-sema-rest, the checker: the GCC manual's __builtin_addressof is the address-of operator's result without an
+        ;; overloaded operator&, so [expr.unary.op]/3's operand rules hold: an lvalue, no bit-field ([class.bit]/3), and a
+        ;; qualified name of a non-static member no pointer to member, an object's member outside any object
+        ;; ([expr.prim.id.general]/3): cpp0x/addressof2.C)
+        :addressof (let [k (second (kids n))
+                         e (try (analyze ctx k)
+                                (catch arbace.lang.ExceptionInfo x
+                                  (if (and (checking?) (re-find #"^codegen: this outside a method" (str (ex-message x))))
+                                    (fail :addr "invalid use of non-static data member in __builtin_addressof")
+                                    (throw x))))]
+                     (when (checking?)
+                       (cond (and (= :fnset (:op e)) (seq (:fns e)) (every? #(let [g (fnd %)] (and (:cls g) (not (:static g)))) (:fns e)) (not (:obj e)))
+                             (fail :addr "invalid use of non-static member function in __builtin_addressof")
+                             (and (map? (:ty e)) (not= :fnset (:op e)) (#{:pr :xv} (:cat e)) (not (header-node? k)))
+                             (fail :addr "& of an rvalue (__builtin_addressof)")
+                             (and (lv? e) (cx-bitfield-lv? e))
+                             (fail :addr "attempt to take address of bit-field")
+                             :else nil))
+                     {:op :addr :e e :ty (abi/ptr (:ty e)) :cat :pr})
         ;; __builtin_alloca(n): n bytes of the frame (clang's alloca i8, i64 n, align 16)
         ;; va_start, va_end, va_copy: LLVM's intrinsics on the va_list's address (x86-64: __va_list_tag[1], decayed)
         (:va-start :va-end :va-copy)
