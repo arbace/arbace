@@ -6500,6 +6500,40 @@
 
 (swap! checks conj return-local-addr)
 
+;; cpp-sema-rest (2): GCC's -Wmismatched-tags (the GCC 15.2 manual's invoke.texi: "Warn for declarations of structs, classes,
+;; and class templates and their specializations with a class-key that does not match either the definition or the first
+;; declaration if no definition is provided"), an error where `#pragma GCC diagnostic error "-Wmismatched-tags"` is in force
+;; (push and pop kept) or under -Werror=mismatched-tags: a namespace-scope class declared `class` then `struct` or back, at the
+;; later declaration (the definition's key, else the first declaration's, the reference); warn/Wmismatched-tags-8.C.
+(defn mismatched-tags
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        flag (some #{"-Werror=mismatched-tags"} (:args u))
+        err-lines (loop [ls (str/split-lines src) i 1 st (if flag :error :off) stack () acc {}]
+                    (if-let [l (first ls)]
+                      (let [[st stack] (cond (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+push\b" l) [st (cons st stack)]
+                                             (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+pop\b" l) [(if (seq stack) (first stack) (if flag :error :off)) (rest stack)]
+                                             (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+error\s+\"-Wmismatched-tags\"" l) [:error stack]
+                                             (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+(warning|ignored)\s+\"-Wmismatched-tags\"" l) [:off stack]
+                                             :else [st stack])]
+                        (recur (rest ls) (inc i) st stack (assoc acc i st)))
+                      acc))]
+    (when (some #(= :error %) (vals err-lines))
+      (let [recs (filter #(and (= "CXXRecordDecl" (:kind %)) (string? (:name %)) (seq (:name %)) (#{"class" "struct"} (:tagUsed %)) (mine-at % main))
+                         (:nodes u))
+            by-name (group-by :name recs)]
+        (doseq [[_ ds] by-name :when (> (count ds) 1)
+                :let [ds (sort-by #(long (mine-at % main)) ds)
+                      ref (or (some #(when (:completeDefinition %) %) ds) (first ds))]
+                d ds :when (and (not (identical? d ref)) (not= (:tagUsed d) (:tagUsed ref)))
+                :let [[l c] (line-col starts (long (mine-at d main)))]
+                :when (= :error (get err-lines l))]
+          (.add out {:line l :col c :kind :error :rule :mismatched-tags
+                     :msg (str "'" (:tagUsed d) " " (:name d) "' declared with a mismatched class-key '" (:tagUsed d) "' [-Werror=mismatched-tags]")}))))
+    (vec out)))
+
+(swap! checks conj mismatched-tags)
+
 ;; [basic.start.main]/2-3: the global namespace's main is a function returning int, not a template, not static, inline or constexpr,
 ;; and no variable of the global namespace is named main; GCC's -Wmain under -pedantic-errors (its parameters: none, or int and
 ;; char**, GNU's third char** too). GCC's "'::main' must return 'int'", "cannot declare '::main' to be a template", "cannot declare

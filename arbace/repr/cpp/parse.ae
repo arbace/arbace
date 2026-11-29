@@ -2794,6 +2794,16 @@
               (let [^T u (tok-at p j)]
                 (cond (t= u "::") (recur (inc j) (inc q))
                       (identical? :id (.-k u)) (recur (inc j) q)
+                      ;; (cpp-sema-rest (2): a template-id's arguments skipped, `&A<0>::~A`, template/dtor6.C)
+                      (and (t= u "<") (identical? :id (tk (tok-at p (dec j)))))
+                      (let [k (loop [k (inc j) d 1]
+                                (let [^T w (tok-at p k)]
+                                  (cond (or (nil? w) (> (- k j) 64) (t= w ";") (t= w "{")) nil
+                                        (t= w "<") (recur (inc k) (inc d))
+                                        (t= w ">") (if (= d 1) k (recur (inc k) (dec d)))
+                                        (t= w ">>") (if (<= d 2) k (recur (inc k) (- d 2)))
+                                        :else (recur (inc k) d))))]
+                        (when k (recur (inc k) q)))
                       (and (t= u "~") (pos? q) (identical? :id (tk (tok-at p (inc j)))) (not (t= (tok-at p (+ j 2)) "(")))
                       (soft-diag! p (ix p) (str "taking address of destructor '" (tok-text p (inc (ix p)) (inc j)) "'"))
                       :else nil))))
@@ -4526,6 +4536,14 @@
                                          (and (is? p "::") (name-start? p)) (and (is? p "template") false)))
           (let [i (ix p) qn (parse-name p :parse)
                 lp (peek (:parts qn))]
+            ;; (cpp-sema-rest (2): [dcl.meaning.general]/1 with [basic.lookup.qual]/1, a declarator-id's nested-name-specifier's
+            ;; first name no lookup finds, the main file declaring it nowhere: GCC's "'X' has not been declared", at the name, as a
+            ;; type's (parse-decl-specs*); spellcheck-pr116771.C's `layout_pirnter::print_newline ()`)
+            (let [f (first (:parts qn))]
+              (when (and *full-headers* (= mode :named) (not (skim? p)) (not *tentative*) (> (count (:parts qn)) 1) (not (:g qn)) (:s f) (not (:args f)) (:i f)
+                         (main-tok? p (long (:i f))) (nil? (lookup (scope p) (:s f))) (not (declared-in-main? p (:s f)))
+                         (not= "std" (:s f)))
+                (soft-diag! p (long (:i f)) (str "'" (:s f) "' has not been declared"))))
             [qn (long (:i lp)) nil])
           (and (is? p "(") (nested-declarator? p mode))
           (do (adv! p) (let [d (parse-declarator p mode)] (expect! p ")") [(:name (loop [d d] (if (:nested d) (recur (:nested d)) d))) nil d]))
@@ -7164,6 +7182,12 @@
                   ;; variable, which names its register by an asm label)
                   _ (when (and (= "register" (:storage ds)) (>= (.-year p) 2017) (not al) (not (skim? p)) (main-tok? p (long (:b ds))))
                       (pedantic-diag! p (long (:b ds)) "ISO C++17 does not allow 'register' storage class specifier"))
+                  ;; (cpp-sema-rest (2): [dcl.stc]/2 of C++14 (`register` only on block-scope variables and parameters) with the GCC
+                  ;; manual's "Defining Global Register Variables" (`register int *foo asm ("r12");`, the register named by an asm
+                  ;; label): a namespace-scope register variable without one is GCC's "register name not specified for 'a'", at
+                  ;; its name; ubsan/pr85029.C)
+                  _ (when (and (= "register" (:storage ds)) (= ctx :top) (not al) nm (not field) (not= :f (:t ty)) (not (skim? p)) (main-tok? p (long ni)))
+                      (soft-diag! p (long ni) (str "register name not specified for '" nm "'")))
                   _ (skip-asm-label! p)
                   as1 (into as1 (attr-nodes p))
                   ;; (cpp-rt-own4: the class's complete scope looked up first for a member's initializer alone, [class.mem]/7; a
@@ -8101,6 +8125,14 @@
             (when (and (is? p "[") (is-at? p 1 "[") (not (skim? p)) (main-tok? p (ix p)))
               (soft-diag! p (ix p) "expected ';' before '[' token"))
             (attr-nodes p)
+            ;; (cpp-sema-rest (2): [namespace.udir]/1, a using-directive nominates a namespace: a name that finds none (GCC
+            ;; declares std itself) is GCC's "'X' is not a namespace-name", at its last name; spellcheck-ns.C's
+            ;; `using namespace outer::inner_ms;`, lookup/missing-std-include-5.C's std::complex_literals without <complex>)
+            (let [l (peek (:parts qn))]
+              (when (and *full-headers* (not (skim? p)) (nil? (:ent qn)) (:s l) (:i l) (not (:args l)) (main-tok? p (long (:i l)))
+                         (not (and (= 1 (count (:parts qn))) (= "std" (:s l))))
+                         (or (> (count (:parts qn)) 1) (not (declared-in-main? p (:s l)))))
+                (soft-diag! p (long (:i l)) (str "'" (:s l) "' is not a namespace-name"))))
             (expect! p ";")
             (when-let [s (ent-scope (:ent qn))] (sc/add-using! (sc/decl-scope (scope p)) s))
             [(node p "UsingDirectiveDecl" b e {})]))
