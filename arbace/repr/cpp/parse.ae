@@ -208,6 +208,8 @@
   statement's body and a lambda's resets it): a compound statement there ends at an `else`."
   false)
 
+(declare uneval-str-check!)
+
 (def ^:dynamic *fconcepts*
   "cpp-sema-rest3: -fconcepts given (native.ae's parse-file), which takes an abbreviated function template's placeholder parameter
   below C++20 as GCC does."
@@ -612,12 +614,27 @@
                                  ;; prefix in literal operator", cpp1y/udlit-enc-prefix-neg.C)
                                  (when (and (re-find #"^(u8|u|U|L)[\"][\"]" s) (not (skim? p)) (main-tok? p (ix p)))
                                    (soft-diag! p (ix p) "invalid encoding prefix in literal operator"))
+                                 ;; (cpp-sema-rest3: the unevaluated-string's escapes, C++26's [over.literal]/1)
+                                 (uneval-str-check! p (ix p) true)
                                  (adv! p)
+                                 ;; (cpp-sema-rest3: adjacent string-literals concatenated in translation phase 6, `operator "" ""
+                                 ;; _x` and `operator "" ""_x` one literal-operator-id, each part empty and without prefix as above;
+                                 ;; cpp26/unevalstr1.C)
+                                 (let [s (loop [s s]
+                                           (if (and (= s "\"\"") (#{:str :udls} (tk (cur p))))
+                                             (let [s2 (ts (cur p))]
+                                               (when-not (re-find #"^(u8|u|U|L)?[\"][\"]" s2)
+                                                 (soft-diag! p (ix p) "expected empty string after 'operator' keyword"))
+                                               (when (and (re-find #"^(u8|u|U|L)[\"][\"]" s2) (not (skim? p)) (main-tok? p (ix p)))
+                                                 (soft-diag! p (ix p) "invalid encoding prefix in literal operator"))
+                                               (adv! p)
+                                               (recur (str/replace-first s2 #"^(u8|u|U|L)" "")))
+                                             s))]
                                  (if (= s "\"\"")
                                    (let [nm (ts (cur p))]
                                      (when-not (identical? :id (tk (cur p))) (soft-diag! p (ix p) "expected suffix identifier"))
                                      (adv! p) {:lit nm :i i :spaced true})
-                                   {:lit (subs s 2) :i i}))
+                                   {:lit (subs s 2) :i i})))
         (t= t ">") (cond (and (.-glue t) (is-at? p 1 ">") (.-glue (nxt p 1)) (is-at? p 2 "="))
                          (do (adv! p) (adv! p) (adv! p) {:op ">>=" :i i})
                          (and (.-glue t) (is-at? p 1 ">")) (do (adv! p) (adv! p) {:op ">>" :i i})
@@ -3523,6 +3540,9 @@
                               assume-expr (volatile! nil)]
                           (adv! p) (when ns? (adv! p) (adv! p))
                           (let [args? (is? p "(")]
+                            ;; (cpp-sema-rest3: an unevaluated-string, C++26's [dcl.attr.deprecated]/1, [dcl.attr.nodiscard]/1)
+                            (when (and args? (nil? nsname) (#{"nodiscard" "deprecated"} (ts (tok-at p b))))
+                              (uneval-str-check! p (inc (ix p))))
                             ;; (h-cpp-read: nodiscard's and deprecated's argument is a string-literal, [dcl.attr.nodiscard]/1,
                             ;; [dcl.attr.deprecated]/1: GCC's "expected string-literal")
                             (when (and args? (nil? nsname) (#{"nodiscard" "deprecated"} (ts (tok-at p b)))
@@ -8107,8 +8127,15 @@
                      s (if-let [[_ q] (re-matches #"(.*[\"])[A-Za-z_][A-Za-z0-9_]*" s)]
                          (do (soft-diag! p (ix p) "expected unqualified-id before user-defined string literal") q)
                          s)]
-                 (subs s 1 (dec (count s))))]
-      (adv! p)
+                 (subs s 1 (dec (count s))))
+          ;; (cpp-sema-rest3: an unevaluated-string, [dcl.link]/2 since C++26, its adjacent string-literals concatenated in
+          ;; translation phase 6: `extern "C" "+" "+"` is `extern "C++"`, cpp26/unevalstr1.C)
+          nx (uneval-str-check! p (ix p))
+          lang (if (> (long nx) (inc (long (ix p))))
+                 (apply str lang (for [k (range (inc (long (ix p))) nx)]
+                                   (let [x (ts (tok-at p k))] (or (second (re-matches #"(?s)(?:u8|u|U|L)?\"(.*)\"" x)) ""))))
+                 lang)]
+      (dotimes [_ (max 1 (- (long nx) (long (ix p))))] (adv! p))
       (binding [*linkage* lang]
       (if (accept! p "{")
         (let [ms (with-gt p true (decl-seq p :top))]
@@ -8377,6 +8404,36 @@
         (and (not want-id) (t= t ";")) (and (pos? colons) (not (t= (tok-at p (ix p)) "::")))
         :else false))))
 
+(defn- uneval-str-check!
+  "cpp-sema-rest3: C++26's [lex.string.uneval] (P2361R6): the string-literal tokens from index `b` while they last, the parts of an
+  unevaluated-string -- a static_assert-declaration's message, a linkage-specification's, deprecated's and nodiscard's argument --
+  have no encoding-prefix and hold no numeric-escape-sequence nor conditional-escape-sequence: GCC's \"a wide string is invalid in
+  this context\", \"numeric escape sequence in unevaluated string\", \"unknown escape sequence\" (cpp26/unevalstr1.C); the index
+  past them."
+  ([^P p ^long b] (uneval-str-check! p b false))
+  ([^P p ^long b udls?]
+  (loop [i b]
+    (let [^T t (tok-at p i)]
+      (if (and t (or (identical? :str (.-k t)) (and udls? (identical? :udls (.-k t)))))
+        (let [s (cond-> (.-s t) (identical? :udls (.-k t)) (str/replace #"[A-Za-z_][A-Za-z0-9_]*$" ""))]
+          (when (and (>= (.-year p) 2026) (not (skim? p)) (main-tok? p i))
+            (cond
+              (re-find #"^(u8|u|U|L)R?\"" s) (soft-diag! p i "a wide string is invalid in this context")
+              :else
+              (let [body (second (re-matches #"(?s)\"(.*)\"" s))]
+                (when body
+                  (loop [k 0]
+                    (let [j (.indexOf ^String body "\\" (int k))]
+                      (when (and (>= j 0) (< (inc j) (count body)))
+                        (let [c (.charAt ^String body (inc j))]
+                          (cond
+                            (or (Character/isDigit c) (= c \x) (= c \o))
+                            (soft-diag! p i "numeric escape sequence in unevaluated string")
+                            (contains? #{\' \" \? \\ \a \b \f \n \r \t \v \u \U \N} c) (recur (+ j 2))
+                            :else (soft-diag! p i "unknown escape sequence"))))))))))
+          (recur (inc i)))
+        i)))))
+
 (defn- parse-static-assert [^P p]
   (let [b (ix p)]
     (adv! p)
@@ -8385,6 +8442,7 @@
       (do (expect! p "(")
           (let [c (with-gt p true (parse-assign-expr p))
                 m0 (when (is? p ",") (inc (ix p)))
+                _ (when m0 (uneval-str-check! p m0))
                 m (when (accept! p ",") (with-gt p true (parse-assign-expr p)))
                 ;; (cpp-read-tail: before C++26 a static_assert-declaration's message is a string-literal ([dcl.pre]/1 of C++23,
                 ;; an unevaluated-string's grammar), so no user-defined-string-literal nor other expression: GCC's pedwarn
