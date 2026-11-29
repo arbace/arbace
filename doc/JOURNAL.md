@@ -25783,3 +25783,50 @@ own` 5,685 own defines read back equal with both controls differing (logs/own.lo
 pointed at q600c's copies: /root/arbace-mac/.tmp/q600c/own-std.tsv): abort.rs 3,448 -> 3,381 rustc's of 8,935 (core 121, alloc 72),
 no case all own; `inline-keys core|alloc --record` (core +14). No std rounds (the main line's); no rust-front regression run
 (owed at 600's end, covering these shared commits).
+## 2026-11-29 — Rust C6: L2 over the closure, slice 12d, the backtrace crates' own units (queue 600d, VM)
+
+A third agent beside 600's main line and 600c, worktree q600d (branch 600d-backtrace) on 6a7ac0422. Its lib-unit caches are a copy
+of q572's: the paths of 317 files were rewritten to q600d by sed, core/lib's stdarch and portable-simd re-pointed, rust-src
+copied into .tmp/repr-rust. One object build and one export under strace -s 4096 read no file of q572 (logs/p1.strace,
+logs/p2.strace). The copy had no native-alloc-items.edn (q572 was rewriting it), so alloc was exported again. Scope: the defines
+of rustc_demangle, gimli, addr2line, miniz_oxide, adler2 and object in abort.rs's closure, 559 on the copied tree, counted by a
+closure script (/root/arbace-mac/.tmp/q600d/scripts/blockers.ae: each define's compare status, each absent one by the rustc
+callers that block it). Shared front-end files:
+- core_check.ae 5855a4215 (export-entry's *export-closures*), a068e3ae7 (native-iface's body-path through a closure) and
+  4f97127b8 (ty->sty's opaque output in core's and alloc's passes);
+- test/rust/front/lib-unit-iface-extra.txt 4e9579234 (slice/specialize.rs).
+Cherry-picked from the other lines: 2caa51739 and 7ee3407fb (expand.ae), c8f169ad1, 72e3636e5, 4d6d29e92 and b1985c36e
+(codegen.ae), and 6cc7d0e98, d6f63693f, bf7b96287, 344acf7ae, 989656f5c and 721acafe2 (mono.ae, build_run.ae). Two of my own
+changes were the same as commits already on the other lines and were dropped for them: non_ssa_locals' scan (2e3ec1626) and
+try_const_mono_switchint's constant-only rule (934a7fe34).
+
+Caches refreshed, nothing committed:
+- alloc/native-iface-nodebug.edn and native-opaques.edn (from 11-23, without queue 498's and 503's body-defined facts);
+- std/deps/rustc_demangle-iface.edn;
+- the entries whose :call-loc is past the file's end after 600c's expand fixes: core's 117 by key with --add, and the whole
+  exports of alloc, rustc_demangle, addr2line and miniz_oxide. The scanner is /root/arbace-mac/.tmp/q600d/scripts/bad-callloc.py;
+- core's refused closure entries and its entries naming a nested fn without its fact, dropped and exported with --add
+  (scripts/drop-core-keys.sh);
+- memchr exported for object's L2 callee (memchr-keys.txt holds memchr::memchr).
+
+Considered and left alone:
+- a CloneShim for closures (shim.rs build_clone_shim's tuple_like_shim), only 6 of rustc_demangle's defines;
+- alloc's SpecExtend refusal (Vec::extend_from_slice), alloc's export and std's too;
+- merging 3e0d87a16 before the checks, which would have meant every crate's rounds again (the coordinator merges the line).
+
+The rounds ran with ./rounds.sh, OTHERS as in the survey, at most 6 rounds each, all converged. L2 equal:
+- rustc_demangle 407 of 493 -> 510 of 562;
+- gimli 311 of 355 -> 446 of 470;
+- addr2line 113 of 123 -> 214 of 220;
+- miniz_oxide 194 of 258 -> 249 of 268;
+- object 20 of 22 -> 38 of 40;
+- adler2 38 of 44 -> 40 of 44.
+
+The checks, once each:
+- every compare's crossed control differs (.tmp/rust-front/lib-unit/CRATE-compare.log);
+- `lib-unit own`: 6,984 own defines, read back equal, both controls differ (logs/own1.log);
+- own-std over q596's 74 cases, the six samples pointed at q600d's copies (own-std1.tsv): abort.rs 2,489 -> 2,073 rustc's of
+  8,935, the backtrace crates 559 -> 143, eval/std.rs 3,098 -> 2,682, no case all own;
+- `inline-keys --record` for the six crates, core, alloc and memchr (core's and alloc's lists grow, memchr's is new).
+
+No gate and no rust-front regression run; the one owed at 600's end covers these shared commits.
