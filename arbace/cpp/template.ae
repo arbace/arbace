@@ -1384,7 +1384,14 @@
                     (do (upd-fn! fid assoc :cx-odr true)
                         {:decl [:fn fid] :ty pt :mangled (abi/mangle-fn (sema/fnd fid)) :ref (boolean (abi/ref? pt))})
                     (fail :template "a pointer argument " text)))
-          :declconst {:decl (:decl e) :ty pt :mangled (:mangled e) :ref (boolean (abi/ref? pt))}
+          ;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 with [dcl.init.ref]/5, an enclosing template's reference parameter
+          ;; `const int& i` names a const lvalue, which a reference parameter to a non-const type binds not: template/nontype26.C's
+          ;; doit<i>() of `template<int& i>` in X<i>)
+          :declconst (if (and (sema/checking?) (abi/ref? pt) (map? (:ty e)) (abi/ref? (:ty e)) (map? (:to pt)) (map? (:to (:ty e)))
+                              (:c (:to (:ty e))) (not (:c (:to pt))))
+                       (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the reference parameter (it discards qualifiers)")
+                                       {:codegen/refused :template :cx/sure-drop true}))
+                       {:decl (:decl e) :ty pt :mangled (:mangled e) :ref (boolean (abi/ref? pt))})
           ;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 with [expr.const]/12 and [conv.ptr], `&C::m` of a non-static data
           ;; member is a pointer to member, which no standard conversion makes a pointer: for a pointer parameter no converted
           ;; constant expression, GCC's "could not convert '&C<int>::c0' from 'A<0> C<int>::*' to 'A<0>*'"; template/pr54858.C's
@@ -1401,6 +1408,16 @@
                                  (some #(and (= :fn (:e %)) (same (sema/fnd (:id %)))) es)
                                  (not-any? #(and (= :fn (:e %)) (same (sema/fnd (:id %))) (:nx (:ty (sema/fnd (:id %))))) es))
                         (throw (ex-info "codegen: could not convert an expression of type pointer to function to a pointer to noexcept function in a converted constant expression"
+                                        {:codegen/refused :conversion :cx/sure-drop true})))
+                    ;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 with [expr.const]/12, a pointer to member parameter's
+                    ;; converted constant expression makes no base-to-derived pointer to member conversion: `&B::I` for `int
+                    ;; (D::*)() const` of D : B is no argument, nor a member function of other cv-qualifiers; template/ptrmem8.C)
+                    _ (when (and (sema/checking?) (abi/mptr? pt) (integer? (:cls pt)) (abi/fn? want)
+                                 (some #(and (= :fn (:e %)) (same (sema/fnd (:id %)))) es)
+                                 (not-any? #(let [g (sema/fnd (:id %))]
+                                              (and (= :fn (:e %)) (same g) (= (:cls g) (:cls pt)) (= (boolean (:cq g)) (boolean (:cq want)))))
+                                           es))
+                        (throw (ex-info (str "codegen: could not convert an expression of type pointer to member to a pointer to member of another class or qualification in a converted constant expression (" nm ")")
                                         {:codegen/refused :conversion :cx/sure-drop true})))
                     fid (or (some #(let [g (sema/fnd (:id %))]
                                      (when (and (= :fn (:e %)) (same g) (or (not (and (sema/checking?) (:nx want))) (:nx (:ty g))))
@@ -1436,6 +1453,21 @@
                  {:decl [:var (:id e)] :ty pt :ref (boolean (abi/ref? pt))
                   :mangled (if (str/starts-with? m "_Z") m (str "_Z" (abi/source-name m)))})
           (do
+            ;; (cpp-sema-inst, the checker: before C++17 a pointer parameter's argument is `& id-expression` alone ([temp.arg.nontype]/1
+            ;; of C++14), so `&a[2]`, `&s.m` and `&s.s` are none; in C++17 it is no subobject's address ([temp.arg.nontype]/2 of
+            ;; C++17): an array element, a non-static data member through an object -- GCC's "'& a[2]' is not a valid template
+            ;; argument", template/nontype8.C; C++20 allows subobjects)
+            (when (and (sema/checking?) amp (abi/ptr? pt) (< (long sema/*cxx-year*) 20))
+              (when-let [[_ obj sep mem] (re-matches #"([A-Za-z_]\w*)\s*(\[|\.|->)\s*([A-Za-z_]\w*)?.*" nm)]
+                (when (or (< (long sema/*cxx-year*) 17) (= "[" sep)
+                          (let [e (first (sema/lookup scope obj))
+                                v (when (= :var (:e e)) (sema/var* (:id e)))
+                                ot (some-> (:ty v) abi/non-ref abi/unq)
+                                ot (if (and (= "->" sep) (abi/ptr? ot)) (abi/unq (:to ot)) ot)]
+                            (and mem (abi/class? ot)
+                                 (some #(#{:field :indirect} (:e (second %))) (sema/class-lookup (:id ot) mem false)))))
+                  (throw (ex-info (str "codegen: '" text "' is not a valid template argument of the pointer parameter (" (if (< (long sema/*cxx-year*) 17) "not & id-expression" "a subobject's address") ")")
+                                  {:codegen/refused :template :cx/sure-drop true})))))
             ;; (CX12, the checker: `(T)f`, a function cast to a pointer to function of another type, is a reinterpret_cast
             ;; ([expr.cast]/4), never a converted constant expression ([temp.arg.nontype]/2, [expr.const]/5.15): the
             ;; explicit argument is invalid, the template surely no candidate)
