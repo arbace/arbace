@@ -315,6 +315,17 @@
                    ;; return type)
                    (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
                                    (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
+                   ;; (cpp-tmpl-b, the checker: [expr.const]/4, a const integral variable is usable in constant expressions only
+                   ;; once its initializing declaration is reachable: a static data member declared in its class without an
+                   ;; initializer, or a main file's `extern const` variable, with no definition giving one before -- no template
+                   ;; argument, a sure failure (sema's ce rule for the reads, cpp-sema-rest4's); cpp0x/pr58674.C's B<T::i> of
+                   ;; `static const int i;`)
+                   (and (sema/checking?) (:c (:ty v)) (nil? (:init v)) (nil? (:init-node v)) (:name v) (not (:constexpr v)) (not (:cx-constexpr v))
+                        (abi/integral? (abi/unq (:ty v))) (not (abi/ref? (:ty v)))
+                        (#{:global :member-static} (:storage v)) (or (:cx-decl v) (= :member-static (:storage v)))
+                        (not (some-> (:node v) sema/header-node?)))
+                   (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
+                                   (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
                    :else (fail :template "not a constant: " (str/join "::" parts))))
       ;; (cpp-read-tail, the checker: in a substitution, a pack bound to its elements named as one constant, outside an expansion
       ;; ([temp.variadic]/5, the declaration's own error): the template surely drops out; cpp0x/variadic164.C's
@@ -336,7 +347,9 @@
         (let [e (first (map second (sema/class-lookup (:id t) nm false)))]
           (if (= :var (:e e))
             (let [v (sema/var* (:id e))]
-              (if (and (:c (:ty v)) (:init v)) (var-value v (sema/const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v))) (fail :template "not a constant: " nm)))
+              (if (and (:c (:ty v)) (:init v)) (var-value v (sema/const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v)))
+                  ;; (cpp-tmpl-b: a static data member with no initializer yet, const-entity's rule)
+                  (if (sema/checking?) (const-entity (:scope (abi/cls (:id t))) [nm]) (fail :template "not a constant: " nm))))
             (const-entity (:scope (abi/cls (:id t))) [nm]))))))
 
 (def ^:private binary-fns
@@ -2382,7 +2395,10 @@
   (cond
     (get-in n [:type :qualType]) (sema/resolve-type scope (get-in n [:type :qualType]))
     (contains? n :value) (value-arg (let [v (:value n)] (if (boolean? v) (if v 1 0) (long v))) (:name p) (param-type scope p))
-    (:isPack n) {:pack (mapv #(node-arg scope p %) (filter (fn [k] (= "TemplateArgument" (:kind k))) (kids n)))}
+    ;; (cpp-last-e: the parser's elements of a pack, :_elems, `template<> struct mv<int>` of `template<class... T>`, [temp.expl.spec]/1)
+    (:isPack n) {:pack (mapv #(node-arg scope (dissoc p :pack) %) (or (:_elems n) (filter (fn [k] (= "TemplateArgument" (:kind k))) (kids n))))}
+    ;; (cpp-last-e: a template template argument by its name, the parser's :_tname, template-arg-of's)
+    (and (:_tname n) (= :template (:kind p))) (template-arg-of scope (symbol (str/replace (str/replace (:_tname n) #"^::" "") "::" "/")))
     (seq (kids n)) (value-arg (sema/const-int scope (first (kids n))) (:name p) (param-type scope p))
     :else (fail :template "template argument " (pr-str (dissoc n :inner)))))
 
@@ -2436,6 +2452,14 @@
                     (= :type (:kind p))
                     (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
                       (sema/resolve-type s d))
+                    ;; (cpp-last-e, the checker: a pointer or reference parameter's default naming a variable or function,
+                    ;; `typename enable_if<...>::type*& = enabler`, is that entity ([temp.arg.nontype]/2, [temp.param]/10), as a
+                    ;; written argument's (decl-arg) -- not a constant value, which the variable's is not: cpp0x/pr58046.C's A<int>)
+                    (and (sema/checking?) (map? d) (= "DeclRefExpr" (:kind d)) (empty? (:qualifier d))
+                         (re-matches #"[A-Za-z_]\w*" (str (get-in d [:referencedDecl :name])))
+                         (let [pt (try (param-type s p) (catch arbace.lang.ExceptionInfo _ nil))]
+                           (and (map? pt) (not (dependent? pt)) (or (abi/ptr? pt) (abi/ref? pt)))))
+                    (decl-arg s (param-type s p) (symbol (str (get-in d [:referencedDecl :name]))))
                     :else
                     (value-arg (binding [sema/*cutoff* Long/MAX_VALUE]
                                  ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
@@ -2570,7 +2594,15 @@
                (if (seq fs)
                  (let [f (first fs)
                        p (or (param (count out)) (fail :template "too many template arguments for " (:name t)))
-                       xs (if (and (seq? f) (= 'pack-expand (first f)))
+                       ;; (cpp-last-e, the checker: a template template parameter pack expanded alone, `Metafunctions...` of
+                       ;; `template<class T> class... Metafunctions` in a partial specialization's arguments, still dependent: the
+                       ;; pack's pattern, {:k :ttp :pack true}, which takes the remaining arguments, templates each
+                       ;; ([temp.variadic]/5, [temp.deduct.type]/9); cpp0x/variadic20.C's metatuple<add_pointer, Metafunctions...>)
+                       ttpx (when (and (sema/checking?) (seq? f) (= 'pack-expand (first f)) (= :template (:kind p)) (symbol? (second f))
+                                       (nil? (namespace (second f))))
+                              (let [e (first (sema/lookup scope (name (second f))))]
+                                (when (= :ttp (:e e)) [{:k :ttp :i (:i e) :tid (:tid e) :pack true}])))
+                       xs (if ttpx ttpx (if (and (seq? f) (= 'pack-expand (first f)))
                             (if (= :type (:kind p))
                               (expand-type-pack scope (second f))
                               ;; (round 54: a pattern that is no name, GCC's `__integer_pack(num)...`, the slice's refusal, not a crash)
@@ -2610,7 +2642,7 @@
                                   (catch arbace.lang.ExceptionInfo x
                                     (if (= "codegen: placeholder constraints not satisfied" (ex-message x))
                                       (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "' (placeholder constraints not satisfied)") (ex-data x)))
-                                      (throw x))))])]
+                                      (throw x))))]))]
                    (recur (rest fs) (into out xs)))
                  out))]
     (when (and (not pack?) (> (count args) np))
@@ -2680,8 +2712,14 @@
   [x y]
   (boolean
     (and (sema/checking?) (map? x) (map? y)
-         (if (or (contains? x :val) (contains? y :val))
+         (cond
+           (or (contains? x :val) (contains? y :val))
            (and (number? (:val x)) (number? (:val y)) (not= (:val x) (:val y)))
+           ;; (cpp-last-e: two templates, a template template parameter's deductions, that are two class templates:
+           ;; cpp0x/variadic20.C's Meta of metatuple<Meta, Meta> from <add_pointer, add_reference>)
+           (and (integer? (:tmpl x)) (integer? (:tmpl y)) (not (:k x)) (not (:k y)))
+           (not= (:tmpl x) (:tmpl y))
+           :else
            (and (cx-whole-type? x) (cx-whole-type? y)
                 (not= (unspelled (abi/unq x)) (unspelled (abi/unq y))))))))
 
@@ -2753,7 +2791,18 @@
 (defn- pack-pattern?
   "A trailing pack expansion of an argument list: a parameter pack of tid, or {:k :pack-exp}."
   [p tid]
-  (and (map? p) (or (and (:pack p) (#{:tparam :tparam-v} (:k p)) (= tid (:tid p))) (= :pack-exp (:k p)))))
+  (and (map? p) (or (and (:pack p) (#{:tparam :tparam-v :ttp} (:k p)) (= tid (:tid p))) (= :pack-exp (:k p)))))
+
+(def ^:dynamic *partial-ordering*
+  "cpp-last-e (the checker): true while two partial specializations' arguments are deduced from each other, more-specialized-partial?
+  ([temp.spec.partial.order]/1 with [temp.deduct.type]/9)."
+  false)
+
+(defn- pack-expansion-arg?
+  "cpp-last-e: whether the argument `a` (another template's argument list in partial ordering) was a pack expansion: a parameter pack
+  of that template named alone, `Ms...`, or {:k :pack-exp}."
+  [a]
+  (and (map? a) (or (and (:pack a) (#{:tparam :tparam-v :ttp} (:k a))) (= :pack-exp (:k a)))))
 
 (defn match-args
   "Argument lists matched ([temp.deduct.type]/9-10): a trailing pack expansion takes the remaining arguments, each
@@ -2763,6 +2812,10 @@
     (if (and lastp (pack-pattern? lastp tid))
       (let [n (dec (count ps))]
         (and (>= (count as) n)
+             ;; (cpp-last-e, the checker: [temp.deduct.type]/9, in partial ordering an argument Ai that was a pack expansion
+             ;; against a parameter Pi that is none fails the deduction: cpp0x/variadic20.C's metatuple<First, Second,
+             ;; Metafunctions...> from metatuple<add_pointer, Metafunctions...>, neither more specialized)
+             (not (and *partial-ordering* (sema/checking?) (some pack-expansion-arg? (subvec as 0 n))))
              (every? true? (map #(match-arg b tid %1 %2) (subvec ps 0 n) (subvec as 0 n)))
              (if (= :pack-exp (:k lastp))
                (let [pat (:of lastp)
@@ -2772,12 +2825,18 @@
                       (every? true? (for [i packs] (bind-arg! b i {:pack (mapv #(get % i) elems)})))))
                ;; (cpp-sema-misc, the checker: a type parameter pack's elements types, a non-type one's no template, match-arg's)
                (if (and (sema/checking?)
-                        (some (fn [a] (and (map? a) (not (:k a))
-                                           (if (= :tparam (:k lastp)) (or (contains? a :tmpl) (contains? a :val)) (contains? a :tmpl))))
+                        (some (fn [a] (and (map? a)
+                                           (case (:k lastp)
+                                             :tparam (and (not (:k a)) (or (contains? a :tmpl) (contains? a :val)))
+                                             ;; (cpp-last-e: a template template parameter pack's elements templates, no value nor type)
+                                             :ttp (or (contains? a :val) (and (:k a) (not (#{:ttp :ttdep} (:k a)))))
+                                             (and (not (:k a)) (contains? a :tmpl)))))
                               (subvec as n)))
                  (sure!)
                  (bind-arg! b (:i lastp) {:pack (subvec as n)})))))
-      (and (= (count ps) (count as)) (every? true? (map #(match-arg b tid %1 %2) ps as))))))
+      (and (= (count ps) (count as))
+           (not (and *partial-ordering* (sema/checking?) (some pack-expansion-arg? as)))
+           (every? true? (map #(match-arg b tid %1 %2) ps as))))))
 
 (defn- cx-ttp-args
   "Queue 518 (the checker): the arguments of the class `c` (A, a specialization of a class template) as P, a template-id of the
@@ -3172,9 +3231,20 @@
   (let [sig (sym-sig t)
         all (:ps sig)
         pk (when (= :pack-exp (:k (last all))) (last all))
-        ps (if pk (vec (butlast all)) all)
-        tid (:id t)
         explicit-b (into {} (map-indexed vector explicit))
+        ps (if pk (vec (butlast all)) all)
+        ;; (cpp-tmpl-b, the checker: a function parameter pack not at the end of the list is a non-deduced context
+        ;; ([temp.deduct.type]/5.7) whose type is never deduced ([temp.deduct.call]/1): with none of its packs given explicitly it
+        ;; is deduced empty ([temp.arg.explicit]/4) and takes no argument, the arguments matched to the parameters after it --
+        ;; cpp0x/variadic-nondeduce1.C's f(0,0,0) for `f(T..., int, T...)`, T deduced int, int from the trailing pack, whose
+        ;; specialization f(int, int, int, int, int) takes no three arguments)
+        ps (if (sema/checking?)
+             (vec (remove (fn [P] (and (map? P) (= :pack-exp (:k P))
+                                       (let [packs (distinct (keep #(when (and (map? %) (:pack %) (= (:id t) (:tid %))) (:i %)) (tree-seq coll? seq (:of P))))]
+                                         (and (seq packs) (not-any? #(contains? explicit-b %) packs)))))
+                          ps))
+             ps)
+        tid (:id t)
         b (atom explicit-b)
         ;; (CX12, the checker) the template parameters of parameters that are non-deduced contexts by the program's own
         ;; argument ([temp.deduct.call]/1: a braced list for a P that is no initializer_list nor array; /6: an overload
@@ -3270,8 +3340,13 @@
                                           ;; cx-no-spec-identified?: still an overload set, cpp0x/variadic-ex3.C's `f<void>(f<int>)`)
                                           (do (when-let [i (and (sema/checking?) (or (nil? (:targs-text e)) (cx-no-spec-identified? e)) (bare-tparam P))] (swap! nondeduced conj i)) true)))]
                       (if-let [fs (let [es (if (= :fnaddr (:op e)) (:set e) e)]
-                                    (when (and (sema/checking?) (= :fnset (:op es)) (empty? (:tmpls es)) (not (:obj es)) (nil? (:targs-text es))
-                                               (every? #(let [g (sema/fnd %)] (and g (abi/fn? (:ty g)) (or (not (:cls g)) (:static g)))) (:fns es))
+                                    ;; (cpp-tmpl-b: the address `&f` of an unqualified name of a set holding non-static member functions
+                                    ;; too, implicitly this->f or an enclosing class's: no pointer to member, [expr.unary.op]/4, each such
+                                    ;; member tried by its function type as the others, [temp.deduct.call]/2.2 and /6 --
+                                    ;; template/dependent-expr5.C's bindb(&barf), bindm(&barf))
+                                    (when (and (sema/checking?) (= :fnset (:op es)) (empty? (:tmpls es)) (nil? (:targs-text es))
+                                               (or (not (:obj es)) (= :fnaddr (:op e)))
+                                               (every? #(let [g (sema/fnd %)] (and g (abi/fn? (:ty g)) (or (not (:cls g)) (:static g) (= :fnaddr (:op e))))) (:fns es))
                                                (>= (count (distinct (map #(:ty (sema/fnd %)) (:fns es)))) 2))
                                       (distinct (:fns es))))]
                         ;; (cpp-sema-tmpl, the checker: [temp.deduct.call]/6.2, an overload set of functions, no template among
@@ -3314,11 +3389,19 @@
                           ;; member by member, the one that deduces used, none or several a non-deduced context
                           (and (sema/checking?) (= :mptr-fnset (:op e)))
                           (let [snap @b
-                                oks (keep (fn [fid] (reset! b snap)
-                                            (when-let [[P A tdf] (adjust-for-deduction P (sema/mptr-fn-node fid) tid)]
-                                              (when (deduce-by-type-match b tid P A tdf :none) @b)))
-                                          (:fns e))]
+                                ;; (cpp-tmpl-b: the set's static members too, each a pointer to function, :cx-statics)
+                                arg-of (fn [[k fid]] (if (= k :s) {:op :fnaddr :fn fid :ty (abi/ptr (:ty (sema/fnd fid))) :cat :pr :one true} (sema/mptr-fn-node fid)))
+                                oks (keep (fn [m] (reset! b snap)
+                                            (when-let [[P A tdf] (adjust-for-deduction P (arg-of m) tid)]
+                                              (when (if (seq (:cx-statics e))
+                                                      (binding [*sure* nil *unsure* nil] (deduce-by-type-match b tid P A tdf :none))
+                                                      (deduce-by-type-match b tid P A tdf :none))
+                                                @b)))
+                                          (concat (map #(vector :m %) (:fns e)) (map #(vector :s %) (:cx-statics e))))]
                             (reset! b (if (= 1 (count oks)) (first oks) snap))
+                            ;; (cpp-tmpl-b: two or more deducing, a bare parameter is a non-deduced context, [temp.deduct.type]/5.5.1;
+                            ;; template/dependent-expr5.C's bind(&foo::barf))
+                            (when (and (>= (count oks) 2) (bare-tparam P)) (swap! nondeduced conj (bare-tparam P)))
                             true)
                           ;; (cpp-rt-own: a braced list for std::initializer_list<P'> (cv, a reference to it), [temp.deduct.call]/1:
                           ;; P' deduced from each element in turn, memory_resource.cc's `std::min({max_blocks, __opts.max_blocks_per_chunk,
@@ -4244,7 +4327,7 @@
   "[temp.class.order]: the partial specialization p1 more specialized than p2 (p2's arguments deduced from p1's, not
   the reverse)."
   [p1 p2]
-  (let [ded (fn [pa pb] (and (match-args (atom {}) (:id pa) (:args pa) (:args pb))
+  (let [ded (fn [pa pb] (and (binding [*partial-ordering* true] (match-args (atom {}) (:id pa) (:args pa) (:args pb)))
                              (not (cx-ordering-texpr-mismatch? (:id pa) (:args pa) (:args pb)))))
         a (ded p2 p1)]
     (or (and a (not (ded p1 p2)))
@@ -4444,6 +4527,23 @@
             :else
             (binding [*inst-stack* (conj *inst-stack* tid)] (prof-call (str "inst " (:name t) " " (pr-str args)) (fn [] (chain-members! #(select-instance! t args nil))))))))))))
 
+(defn- cx-sure-ambiguous?
+  "cpp-last-e (the checker): whether the matches `ms` ([pt bindings] pairs, more than one, none more specialized than the others) of
+  the class template `t`'s partial specializations for `args` surely make the use ambiguous ([temp.spec.partial.match]/1.2): a
+  main file's template, no explicit specialization of `args`, every other partial specialization surely missing
+  (cx-partial-sure-miss?), and each matched one's arguments plain -- template parameters (packs among them), templates, whole types
+  and values, no dependent name, expression or pattern (whose deduction and ordering the slice approximates) -- and unconstrained."
+  [t args ms]
+  (let [plain? (fn plain? [x] (cond (map? x) (and (not (#{:tdep :texpr :pack-exp :ttdep :auto :dep :tspec} (:k x)))
+                                                   (or (not (contains? x :k)) (#{:tparam :tparam-v :ttp} (:k x)) (cx-whole-type? x))
+                                                   (every? plain? (vals (dissoc x :ty))))
+                                    (sequential? x) (every? plain? x)
+                                    :else true))]
+    (boolean
+      (and (sema/checking?) (:cx-main t) (> (count ms) 1) (not (contains? (:specs t) args)) (not (dependent? args))
+           (every? (fn [[pt _]] (and (nil? (:constraint pt)) (empty? (:nx pt)) (not-any? :tc (:params pt)) (plain? (:args pt)))) ms)
+           (every? (fn [pt] (or (some #(identical? pt (first %)) ms) (cx-partial-sure-miss? pt args))) (:partials t))))))
+
 (declare attach-member-template! attach-one!)
 (defn- select-instance!
   "The class of the template `t` for `args`, its definition chosen ([temp.spec.partial.match]) and declared; `cid0` the class
@@ -4479,6 +4579,13 @@
                              ;; (cpp-read-tail2: and its member templates defined outside it, ool-member-template!)
                              (doseq [o (:ool-tmpls pt)] (attach-member-template! (:id c) o (:params pt) b))
                              c)
+        ;; (cpp-last-e, the checker: [temp.spec.partial.match]/1.2, more than one matching partial specialization and none more
+        ;; specialized than the others: the use is ambiguous, the program ill-formed -- GCC's "ambiguous template instantiation for
+        ;; 'struct metatuple<add_pointer, add_pointer>'" with its "incomplete type", at the use (cpp0x/variadic20.C's metatuple<Meta,
+        ;; Meta> and metatuple<add_pointer, Metafunctions...>); judged when the checker is sure, cx-sure-ambiguous?)
+        (cx-sure-ambiguous? t args ms)
+        (throw (ex-info (str "codegen: ambiguous template instantiation for '" (:name t) "' (ambiguous partial specializations)")
+                        {:codegen/refused :template :cx/sure-incomplete (:name t)}))
         :else (fail :template "ambiguous partial specializations of " (:name t)
                     (when (System/getenv "CPP_TMPL_TRACE") (str " " (pr-str (map (fn [[p b]] [(:args p) b]) ms)) " for " (pr-str args))))))))
 
@@ -6258,6 +6365,48 @@
 (declare declare-template user-guide!)
 
 
+(def ^:dynamic *cx-friend-exc* "cpp-last-e: true inside cx-friend-exc-spec! (no second one from the classes its signatures name)" false)
+
+(defn- cx-friend-exc-spec!
+  "cpp-last-e (the checker): [temp.friend]/1 with [except.spec]/4 (C++17 /4, C++14 /3) and /13: a friend function template
+  declared in a class template's specialization, unqualified, redeclares its namespace's function template of the same name,
+  template-head and function type ([temp.over.link]/4-6): its exception specification, then needed (\"compared to that of
+  another declaration\", /13), is instantiated with the class's arguments, its function parameters in scope ([basic.scope.param]),
+  and the two compatible: both non-throwing or both potentially-throwing. Not so, GCC's \"declaration of '...' has a different
+  exception specifier\", at the friend; cpp0x/noexcept39.C's `friend void foo2(T t) noexcept(sizeof(decltype(t)) < 1)` in C<int>
+  against `template <int N> void foo2(int i) noexcept`. Judged when both are sure (cx-noexcept-sure); the class's own friends of
+  the name, another specialization's, are not the namespace's declaration."
+  [fs ns k pat]
+  (when (and (string? (:name k)) (re-matches #"[A-Za-z_]\w*" (:name k)) (empty? (#'sema/qualifier-before pat))
+             (not-any? #(= "TemplateArgument" (:kind %)) (:inner pat)))
+    (let [olds (keep #(when (and (= :tmpl (:e %)) (= :fn (:tk %)) (nil? (:friend-cls %))) (tmpl (:id %)))
+                     (.get ^java.util.HashMap (:names ns) (:name k)))]
+      (when (seq olds)
+        (let [ps (tparams k)
+              norm (fn norm [x] (cond (map? x) (let [x (if (= :tparam (:k x)) (dissoc x :tid :name) x)]
+                                                 (into {} (map (fn [[a b]] [a (norm b)])) (dissoc x :nx)))
+                                      (vector? x) (mapv norm x)
+                                      (seq? x) (map norm x)
+                                      :else x))
+              head (fn [ps] (mapv (juxt :kind (comp boolean :pack) #(when (= :value (:kind %)) (str/replace (str (:qt %)) #"\s+" ""))) ps))
+              tid (next-id)
+              _ (swap! *tmpls* assoc tid {:id tid :tk :fn :name (:name k) :scope fs :params ps :pattern pat :pos (:_b k) :insts {}})
+              sig (try (norm (sym-sig (tmpl tid)))
+                       (catch arbace.lang.ExceptionInfo _ nil)
+                       (finally (swap! *tmpls* dissoc tid)))]
+          (when (and sig (map? sig))
+            (when-let [o (first (filter (fn [o] (and (= (head ps) (head (:params o)))
+                                                    (= sig (try (norm (sym-sig o)) (catch arbace.lang.ExceptionInfo _ nil)))))
+                                        olds))]
+              (let [qt (str (get-in pat [:type :qualType]))
+                    oqt (str (get-in (:pattern o) [:type :qualType]))
+                    mine (try (sema/cx-noexcept-sure (sema/fn-type-scope fs pat) qt) (catch arbace.lang.ExceptionInfo _ nil))
+                    theirs (try (sema/cx-noexcept-sure (sema/fn-type-scope (:scope o) (:pattern o)) oqt) (catch arbace.lang.ExceptionInfo _ nil))]
+                (when (and (some? mine) (some? theirs) (not= mine theirs))
+                  (sema/*on-refusal* (ex-info (str "codegen: declaration of '" (:name k) "' has a different exception specifier (a friend of a class template's specialization)")
+                                              {:codegen/refused :redecl :cx/node pat})
+                                     pat))))))))))
+
 (defn- friend!
   "A friend declaration in a class: a function (or function template) defined there is a member of the innermost
   enclosing namespace ([class.friend]/6-7), inline, its body's names those of the class; a declaration alone or a
@@ -6380,6 +6529,11 @@
           (when *instance* (upd-fn! id assoc :lazy true)))))
       "FunctionTemplateDecl"
       (let [pat (first (filter #(= "FunctionDecl" (:kind %)) (kids k)))]
+        (when (and pat (sema/checking?) sema/*on-refusal* (not *cx-friend-exc*) (:cls scope) (seq (:targs (abi/cls (:cls scope))))
+                   (not (dependent? (:targs (abi/cls (:cls scope)))))
+                   (not-any? #(and (map? %) (#{:ttp :ttdep} (:k %))) (tree-seq coll? seq (:targs (abi/cls (:cls scope)))))
+                   (not (sema/header-node? k)))
+          (binding [*cx-friend-exc* true] (cx-friend-exc-spec! fs ns k pat)))
         ;; each class specialization's friend template is a template of its own (its signature names the class)
         (when (sema/body-of pat)
           ;; or the definition of the namespace's earlier declaration of the template
@@ -7241,6 +7395,37 @@
                (when (and (sema/sure-failure? e) (not (:cx/reported (ex-data e))))
                  (h e (or (:cx/node (ex-data e)) init)))))))))
 
+;; cpp-tmpl-b (the checker): [temp.over.link]/5 with [basic.def.odr]/14: two expressions involving template parameters are
+;; equivalent only when two definitions holding them would satisfy the one-definition rule, each name looked up referring to the
+;; same entities; a call's unqualified function name in a decltype of the signature whose lookup finds another set of functions at
+;; the later declaration (a function of that name declared between them) makes the expressions not equivalent and the
+;; declarations two templates -- cpp0x/overload5.C's `decltype(T() + f(0)) g()` before and after `char f(int);`, g<int>()
+;; ambiguous. The lookups of a main file's declaration, by name: {name #{entity}}.
+(defn- cx-decltype-lookups [scope ^String qt tps]
+  (when (and qt (str/includes? qt "decltype"))
+    (let [txt (str/join " " (map second (re-seq #"decltype\s*\((.*)" qt)))
+          tpn (set (keep :name tps))
+          ;; (only a call no argument of which names a template parameter: two dependent names are equivalent by the name alone,
+          ;; [temp.over.link]/5's "only the name itself is considered, not the result of name lookup" (CWG1321) --
+          ;; cpp0x/overload2.C's f1 of `g1(T())` before and after `int g1();`, one template)
+          m (re-matcher #"(?<![\w:.>])([A-Za-z_]\w*)\s*\(" txt)
+          nms (distinct (loop [out []]
+                          (if (.find m)
+                            (let [nm (.group m 1)
+                                  a (loop [i (.end m) d 1]
+                                      (cond (>= i (count txt)) (subs txt (.end m))
+                                            (= \( (.charAt txt i)) (recur (inc i) (inc d))
+                                            (= \) (.charAt txt i)) (if (= d 1) (subs txt (.end m) i) (recur (inc i) (dec d)))
+                                            :else (recur (inc i) d)))]
+                              (recur (if (some tpn (re-seq #"[A-Za-z_]\w*" a)) out (conj out nm))))
+                            out)))]
+      (not-empty
+        (into {} (keep (fn [nm] (when-not (#{"decltype" "sizeof" "alignof" "noexcept" "typeid" "static_cast" "const_cast" "reinterpret_cast" "dynamic_cast"} nm)
+                                  (let [es (try (binding [sema/*on-refusal* nil] (sema/lookup scope nm)) (catch Exception _ nil))
+                                        fs (set (keep #(when (or (= :fn (:e %)) (and (= :tmpl (:e %)) (= :fn (:tk %)))) [(:e %) (:id %)]) es))]
+                                    (when (seq fs) [nm fs]))))
+                       nms))))))
+
 (defn- cx-lambda-in-signature?
   "cpp-read-tail3 (the checker): whether a function template's type text `qt` or its template parameters' types or defaults
   `ps` hold a lambda-expression (a lambda-introducer followed by its declarator or body)."
@@ -7428,11 +7613,18 @@
           ;; functionally equivalent are ill-formed, no diagnostic required (/7), and a call naming both ambiguous, as GCC's;
           ;; cpp2a/lambda-uneval2.C's foo, spam)
           lam-sig? (cx-lambda-in-signature? qt (tparams n))
+          ;; (cpp-tmpl-b: a main file's declarations whose decltype's function names find other functions, cx-decltype-lookups)
+          dlk (when (and (sema/checking?) (not (sema/header-node? n))) (cx-decltype-lookups scope qt (tparams n)))
           old (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                 (= (map (juxt :kind :qt :pack) (tparams n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
-                                (same-cons? (:id %)))
+                                (same-cons? (:id %))
+                                (let [ol (:cx-dlookups (tmpl (:id %)))]
+                                  (or (nil? dlk) (nil? ol) (every? (fn [[nm fs]] (or (not (contains? ol nm)) (= fs (get ol nm)))) dlk))))
                        (:id %))
                     named)
+          lam-sig? (or lam-sig? (and dlk (some #(and (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
+                                                     (:cx-dlookups (tmpl (:id %))) (not= (:id %) old))
+                                               named)))
           ;; a functionally equivalent redeclaration spelled otherwise ([temp.over.link]/5; G4: <type_traits>'s
           ;; `_Require<...> swap(_Tp&, _Tp&)` and <bits/move.h>'s `typename enable_if<...>::type swap(...)`): the same
           ;; signature with the template's own parameters
@@ -7531,7 +7723,8 @@
           (swap! *tmpls* assoc tid {:id tid :tk :fn :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
                                     :pos (:_b n) :insts {} :constraint (:requiresClause n)
                                     ;; (the rest of CP313 (a): a member template's access, its specializations')
-                                    :access (when (:cls scope) sema/*member-access*)})
+                                    :access (when (:cls scope) sema/*member-access*)
+                                    :cx-dlookups dlk})
           (cx-alias-pack-check! (tmpl tid))
           (cx-pack-signature-check! (tmpl tid))
           (cx-cast-signature-check! (tmpl tid))
@@ -7803,7 +7996,14 @@
                                               {:codegen/refused :template})
                                      n))))
           ss (bind-scope (:scope t) params nil pid)
-          args (try (try (partial-args ss t (template-text-args n))
+          ;; (cpp-last-e, the checker: a decltype of its arguments whose operand, naming none of its parameters, surely fails is
+          ;; the declaration's error (sema's decltype-of, *cx-partial-reg*), the partial specialization then ill-formed and not
+          ;; declared, as GCC drops it ("template argument 2 is invalid"): two such no redefinition of each other;
+          ;; template/builtin-speculation-overloads5.C)
+          pfail (when (and (sema/checking?) (not (sema/header-node? n))) (atom nil))
+          args (try (try (binding [sema/*decltype-failed* (or pfail sema/*decltype-failed*)
+                                   sema/*cx-partial-reg* (when pfail (vec (keep :name params)))]
+                           (partial-args ss t (template-text-args n)))
                     (catch arbace.lang.ExceptionInfo x
                       ;; (cpp-read-tail4, the checker: [temp.spec.partial.general]/7 ("if the enclosing class template is
                       ;; instantiated, a declaration for every member template partial specialization is also instantiated"), a
@@ -7830,7 +8030,9 @@
                         (sema/*on-refusal* x n))
                       (throw x)))
                     (catch arbace.lang.ExceptionInfo x (if (::erroneous (ex-data x)) ::erroneous (throw x))))]
-      (when-not (= ::erroneous args)
+      (when-not (or (= ::erroneous args)
+                    (and pfail (= :sure @pfail)
+                         (re-find #"\bdecltype\b" (str (:_targtext n) " " (pr-str (template-text-args n))))))
       ;; a redeclaration of a partial specialization (its declaration, then its definition: <iterator_concepts.h>'s
       ;; iterator_traits<_Tp*>) is the same one, its definition kept (G4); its requires-clause its constraint (P14 (b))
       ;; (CP311 (a)'s measure: two partial specializations of the same arguments that differ in their constraints are two,
@@ -8014,6 +8216,21 @@
                           pt))]
           (cond
             bad-nested nil
+            ;; (cpp-last-e, the checker: [temp.class.general]/3, a member defined outside its class template is a template
+            ;; definition with the class template's template-head, "the class template name in the member definition ... followed
+            ;; by the template argument list of the template-head": a qualifier whose arguments are the head's parameters' names but
+            ;; not all of them in order, `template <int N,int M,typename T> void A<N,T>::foo` of `template <int N,typename T> struct
+            ;; A`, names no class template nor partial specialization (none matched, pt): GCC's and clang's error at the declaration
+            ;; ("nested name specifier 'A<N, T>' for declaration does not refer into a class, class template or class template partial
+            ;; specialization"), which declares nothing; parse/fused-params1.C)
+            (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (seq pnames) (seq forms) (empty? (:nested o))
+                 (every? #(and (symbol? %) (nil? (namespace %)) (some #{(name %)} (map str pnames))) forms)
+                 (not= (mapv name forms) (mapv str pnames))
+                 (not-any? #(str/ends-with? (str %) "...") pnames))
+            (do (sema/*on-refusal* (ex-info (str "codegen: nested name specifier '" qt "' for declaration does not refer into a class template or partial specialization")
+                                            {:codegen/refused :template})
+                                   (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
+                nil)
             pt
             (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o) %) ps)))
                 (doseq [[_ cid] (:insts (tmpl tid))]
@@ -8296,6 +8513,21 @@
              (catch arbace.lang.ExceptionInfo _ nil))
         (when-let [[ex x] @a] (sema/*on-refusal* ex x))))))
 
+(defn- cx-defcheck-void-vars!
+  "cpp-tmpl-b: a main file's uninstantiated function template that names its parameters, its body's block-scope variables declared
+  of type cv void -- a construct no template argument changes, [temp.res.general]/6 with [basic.types.general]/5 (an object of an
+  incomplete type) and [dcl.type.general]: GCC's \"variable or field declared void\", at the variable; cpp2a/typename1.C's
+  `void g(T::X);`, T::X no type at block scope ([temp.res.general]/4-5), so a variable initialized with it."
+  [t]
+  (let [pat (:pattern t)]
+    (doseq [b (kids pat) :when (= "CompoundStmt" (:kind b))
+            v (tree-seq #(and (map? %) (not (#{"LambdaExpr" "CXXRecordDecl" "FunctionTemplateDecl" "ClassTemplateDecl"} (:kind %))))
+                        #(filter map? (:inner %)) b)
+            :when (and (= "VarDecl" (:kind v)) (re-matches #"(?:(?:const|volatile)\s+)*void(?:\s+(?:const|volatile))*" (str/trim (str (get-in v [:type :qualType]))))
+                       (not (sema/header-node? v)))]
+      (sema/*on-refusal* (ex-info (str "codegen: variable or field '" (:name v) "' declared void") {:codegen/refused :incomplete})
+                         (if (get-in v [:loc :offset]) (assoc-in v [:range :begin] (merge (get-in v [:range :begin]) (:loc v))) v)))))
+
 (defn- cx-definition-checks!
   "cpp-sema-body: the hypothetical instantiations of the unit's uninstantiated, non-dependent function templates, made once
   the analysis has nothing else pending; their definitions as pending entries ([:fn id] ...)."
@@ -8308,7 +8540,8 @@
                        (loop [s (:scope t)] (cond (nil? s) true (= :tparams (:kind s)) false
                                                   (some-> (:cls s) abi/cls :tmpl) false :else (recur (:parent s))))
                        (cx-names-params? (node-text (:pattern t)) (:params t)))]
-      (cx-defcheck-noexcept! t))
+      (cx-defcheck-noexcept! t)
+      (cx-defcheck-void-vars! t))
     ;; (and a class template's friend function templates, declared at the class's definition: cpp1y/noexcept1.C's `template
     ;; <typename> friend int foo() noexcept(b<1>);` in C)
     (doseq [[_ t] (sort-by key @*tmpls*)

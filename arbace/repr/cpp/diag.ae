@@ -3699,6 +3699,20 @@
                     (vector? x) (doseq [y x] (w y tmpl))
                     :else nil))]
           (w (:nodes u) nil))
+        ;; (cpp-last-e: under -fopenmp, OpenMP 5.2's declare simd directive (§7.7, its C/C++ syntax: the directives "function
+        ;; definition or declaration") is followed by a function's declaration or definition, or by another declare simd directive
+        ;; before one: nothing after it, or another declaration, is GCC's "'#pragma omp declare simd' not immediately followed by
+        ;; function declaration or definition", at that declaration, else at the directive; parse/pr96258.C's directive at the end of the file)
+        (when (some #{"-fopenmp" "-fopenmp-simd"} (:args u))
+          (let [simd? (fn [t] (re-find #"^#\s*pragma\s+omp\s+declare\s+simd\b" (str t)))
+                fn-kinds #{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl" "FunctionTemplateDecl"}
+                offs (sort (keep #(when (simd? (:text %)) (long (:off %))) prs))]
+            (doseq [o offs]
+              (let [next-pragma (first (filter #(> (long %) o) offs))
+                    nxt (reduce (fn [best [b _ k :as sp]] (if (and (> (long b) o) (or (nil? best) (< (long b) (long (first best))))) sp best)) nil spans)]
+                (when-not (and next-pragma (or (nil? nxt) (< (long next-pragma) (long (first nxt)))))
+                  (when-not (and nxt (fn-kinds (nth nxt 2)))
+                    (report! (if nxt (long (first nxt)) o) "'#pragma omp declare simd' not immediately followed by function declaration or definition")))))))
         (doseq [{:keys [off text]} prs
                 :let [o (long off)
                       [_ ns verb arg] (re-matches #"#\s*pragma\s+(?:(GCC)\s+)?(\w+)\s*(.*?)\s*" (str text))
@@ -4209,7 +4223,9 @@
         (cond (seq (:bases r)) (report! r (str "'" (:name r) "' has base classes"))
               (not-any? #(= "FieldDecl" (:kind %)) (:inner r)) (report! r (str "'" (:name r) "' does not have any fields"))
               :else nil))
-      (doseq [t (:inner nsd) :when (and (= "ClassTemplateDecl" (:kind t)) (= "initializer_list" (:name t)))
+      ;; (cpp-last-e: [support.initlist] is C++11's: before it a class std::initializer_list is no library class the compiler
+      ;; knows, judged as any other -- parse/crash63.C's `template <class E> class initializer_list {};` under -std=c++98)
+      (doseq [t (:inner nsd) :when (and (>= (long year) 11) (= "ClassTemplateDecl" (:kind t)) (= "initializer_list" (:name t)))
               :let [e (some #(when (= "TemplateTypeParmDecl" (:kind %)) (:name %)) (:inner t))
                     r (some #(when (and (= "CXXRecordDecl" (:kind %)) (:completeDefinition %)) %) (:inner t))]
               :when r]
@@ -4227,7 +4243,7 @@
       ;; (cpp-sweep: [support.initlist]/1, std::initializer_list is a class template: a class of that name declared in std that is
       ;; no template is GCC's "declaration of 'std::initializer_list' does not match '#include <initializer_list>', isn't a
       ;; template", at its name: cpp0x/initlist85.C, initlist97.C)
-      (doseq [r (:inner nsd) :when (and (= "CXXRecordDecl" (:kind r)) (= "initializer_list" (:name r)) (not (:isImplicit r)))]
+      (doseq [r (:inner nsd) :when (and (>= (long year) 11) (= "CXXRecordDecl" (:kind r)) (= "initializer_list" (:name r)) (not (:isImplicit r)))]
         (report! r "declaration of 'std::initializer_list' does not match '#include <initializer_list>', isn't a template")))
     ;; -Werror=deprecated-copy-dtor
     (when (and (>= (long year) 11) (or (contains? args "-Werror=deprecated-copy-dtor") (and (contains? args "-Werror") (contains? args "-Wdeprecated-copy-dtor"))))
@@ -7461,6 +7477,8 @@
    [:named-cast #"^codegen: invalid cast from type .*: a prvalue expression to a reference" "invalid cast of a prvalue expression"]
    [:named-cast #"^codegen: invalid ('const_cast' from|cast from) type" "invalid cast"]
    [:fn-arith #"^codegen: pointer to a function used in arithmetic" "pointer to a function used in arithmetic"]
+   ;; (cpp-tmpl-b: [expr.add]/1 under -pedantic-errors, sema's binop)
+   [:void-arith #"^codegen: pointer of type 'void \*' used in arithmetic" "pointer of type 'void *' used in arithmetic"]
    [:delete-arg #"^codegen: (type of the argument given to 'delete'|cannot delete a function|ambiguous default type conversion)" "invalid argument to delete"]
    [:cond-void #"^codegen: an operand of the conditional operator is of type 'void'" "void operand of the conditional operator"]
    [:ptr-cmp #"^codegen: comparison between distinct pointer types" "comparison between distinct pointer types lacks a cast"]
@@ -7494,6 +7512,19 @@
    [:udl #"^codegen: unable to find (numeric|character) literal operator" "no matching literal operator"]
    [:no-rtti #"^codegen: '(dynamic_cast|typeid)' not permitted with -fno-rtti" "not permitted with -fno-rtti"]
    [:local-use #"^codegen: use of (parameter|local variable with automatic storage) from containing function" "reference to local variable declared in enclosing function"]
+   ;; (cpp-last-e: [namespace.udecl]/1 with [basic.scope.scope]/4, sema's using-declaration of a pack expansion)
+   [:redecl #"^codegen: redeclaration of 'using .*' \(a pack expansion's using-declarators naming different types\)" "redeclaration of the using-declaration"]
+   ;; (cpp-last-e: the GCC manual's __builtin_speculation_safe_value, sema's value builtins)
+   [:call #"^codegen: too (few|many) arguments to function '__builtin_speculation_safe_value'" "too few arguments to function"]
+   [:call #"^codegen: operand type '.*' is incompatible with argument 1 of '__builtin_speculation_safe_value'" "operand type is incompatible with argument 1"]
+   ;; (cpp-last-e: C++03's [dcl.init]/12-14, sema's init-for)
+   [:init #"^codegen: in C\+\+98 an object of class type '.*' must be initialized by constructor, not by" "in C++98 must be initialized by constructor, not by '{...}'"]
+   ;; (cpp-last-e: [temp.class.general]/3, arbace.cpp.template's out-of-line member)
+   [:template #"^codegen: nested name specifier '.*' for declaration does not refer into a class template or partial specialization" "nested name specifier for declaration does not refer into a class template"]
+   ;; (cpp-last-e: [temp.spec.partial.match]/1.2, arbace.cpp.template's cx-sure-ambiguous?)
+   [:template #"^codegen: ambiguous template instantiation for '.*' \(ambiguous partial specializations\)" "ambiguous template instantiation"]
+   ;; (cpp-last-e: [temp.friend]/1 with [except.spec]/4, arbace.cpp.template's cx-friend-exc-spec!)
+   [:redecl #"^codegen: declaration of '.*' has a different exception specifier" "declaration has a different exception specifier"]
    [:nonstatic-use #"^codegen: invalid use of non-static data member \(no object" "invalid use of non-static data member"]
    [:type #"^codegen: arithmetic on two vectors of different types" "invalid operands to binary expression (vectors of different types)"]
    [:new-array #"^codegen: size of array is negative \(a new-expression's" "size of array is negative"]
