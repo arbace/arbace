@@ -658,6 +658,29 @@
                       (range (long (:ab part)) (inc (long (:ae part))))))))
 
 (declare spec-of-qualifier)
+(defn- targ-nontype-at?
+  "cpp-read-tail4: whether token `i` begins a template argument of a class template's template-id whose parameter at that
+  position is a non-type parameter (the template found by name, its :tps; a pack parameter taking the rest)."
+  [^P p ^long i]
+  (loop [j (dec i) depth 0 commas 0]
+    (when (>= j 0)
+      (let [^T t (tok-at p j)]
+        (cond
+          (or (t= t ")") (t= t "]") (t= t ">")) (recur (dec j) (inc depth) commas)
+          (or (t= t "(") (t= t "[")) (if (zero? depth) nil (recur (dec j) (dec depth) commas))
+          (t= t "<") (if (zero? depth)
+                       (let [^T n (tok-at p (dec j))]
+                         (when (identical? :id (.-k n))
+                           (let [e (lookup (scope p) (.-s n))
+                                 tps (vec (:tps e))
+                                 tp (if (< commas (count tps)) (nth tps commas)
+                                        (let [l (peek tps)] (when (:isParameterPack l) l)))]
+                             (boolean (and tp (= "NonTypeTemplateParmDecl" (:kind tp)))))))
+                       (recur (dec j) (dec depth) commas))
+          (or (t= t ";") (t= t "{") (t= t "}")) nil
+          (and (t= t ",") (zero? depth)) (recur (dec j) depth (inc commas))
+          :else (recur (dec j) depth commas))))))
+
 (defn parse-name
   "A possibly qualified name at the cursor: the name map with the cursor after it, or nil (the cursor unmoved) when
   none starts there. `mode` :parse parses template arguments, :scan skips them; `member` (a name after . or ->): its
@@ -692,8 +715,12 @@
              ;; (cpp-sema-body: [temp.names]/5-6, and an operand of unary & -- an expression, so no class or alias template as a
              ;; template template argument -- `&T::template i` without a template argument list: ill-formed at the template's
              ;; definition, GCC's "'T::template i' ..." at the name; template/error26.C's `A<&T::template i>`)
+             ;; (cpp-read-tail4: only where the argument's parameter is a type parameter, a kind mismatch; for a non-type parameter
+             ;; the name is dependent and may name a class or alias template ([temp.names]/6), so it is judged at the substitution:
+             ;; template/crash70.C's `template<int> struct A;` with `A<&T::template i>`, whose explicit instantiation does not match)
              (when (and tkw (= mode :parse) (not (is? p "<")) (not (is? p "::")) (seq parts) (not g) (t= (tok-at p (dec b)) "&")
-                        (or (is? p ">") (is? p ",") (is? p ")")) (not (skim? p)) (main-tok? p i))
+                        (or (is? p ">") (is? p ",") (is? p ")")) (not (skim? p)) (main-tok? p i)
+                        (not (targ-nontype-at? p (dec b))))
                (soft-diag! p i (str "expected template-id: '" (str/join "::" (map :s parts)) "::template " s "' has no template argument list")))
              (when (and tkw (= mode :parse) (not member) (seq parts) qe *full-headers*)
                (tkw-not-template! p e i (or (some #(dep-part? p %) parts) (some-> (lookup (scope p) (str (:s (first parts)))) :tparam))))
@@ -4055,6 +4082,21 @@
                                                   (or (t= t ";") (t= t "{") (t= t "}")) nil
                                                   :else (recur (dec j) d))))))
                                     (perr p (str "need 'typename' before '" (name-str p qn) "' because '" (:s f) "' is a dependent scope"))))
+                                ;; (cpp-read-tail4: before C++20, [temp.names]/4 of C++17 with [temp.res]/3, a member template named
+                                ;; after a nested-name-specifier that is a dependent template-id -- not the current instantiation --
+                                ;; without the keyword template is assumed to name a non-template, and the name names a type only after
+                                ;; typename: a member declaration's `A<U,SubB1>::SubA<SubB2> _a;` is GCC's "non-template 'SubA' used as
+                                ;; template", at the declaration; template/nested3.C)
+                                (let [ps (:parts qn) f (first ps) l (peek ps)]
+                                  (when (and (= ctx :member) (< (.-year p) 2020) (not (:friend ds)) (>= (count ps) 2) (not (:g qn))
+                                             (:args f) (:ab f) (:ae f) (:s f) (:args l) (:s l) (:i l) (not (skim? p)) (main-tok? p save)
+                                             (not (t= (tok-at p (dec save)) "typename"))
+                                             (not (t= (tok-at p (dec (long (:i l)))) "template"))
+                                             (not-any? #(= (:s f) (:name %)) (stv p CLS))
+                                             (id? p)
+                                             (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
+                                                   (range (long (:ab f)) (inc (long (:ae f))))))
+                                    (perr p (str "non-template '" (:s l) "' used as template"))))
                                 (recur (assoc ds :type (pack-indexed p {:t :n :s (name-str p qn) :ent e :qn qn})) words))
               (and (concept-ent? e) (or (is? p "auto") (and (is? p "decltype") (is-at? p 2 "auto"))))
               (let [cn (name-str p qn)]
