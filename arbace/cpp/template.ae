@@ -1385,6 +1385,14 @@
                         {:decl [:fn fid] :ty pt :mangled (abi/mangle-fn (sema/fnd fid)) :ref (boolean (abi/ref? pt))})
                     (fail :template "a pointer argument " text)))
           :declconst {:decl (:decl e) :ty pt :mangled (:mangled e) :ref (boolean (abi/ref? pt))}
+          ;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 with [expr.const]/12 and [conv.ptr], `&C::m` of a non-static data
+          ;; member is a pointer to member, which no standard conversion makes a pointer: for a pointer parameter no converted
+          ;; constant expression, GCC's "could not convert '&C<int>::c0' from 'A<0> C<int>::*' to 'A<0>*'"; template/pr54858.C's
+          ;; B<A<0>, &C::c0> in C<int>)
+          :field (if (and (sema/checking?) amp (= 2 (count parts)) (abi/ptr? pt))
+                   (throw (ex-info (str "codegen: could not convert an expression of type pointer to member to a pointer in a converted constant expression (" text ")")
+                                   {:codegen/refused :conversion :cx/sure-drop true}))
+                   (fail :template "a pointer argument " text))
           :fn (let [want (if (abi/ptr? pt) (:to pt) (:to pt))
                     same (fn [g] (and (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps want))) (= (abi/unq (:ret (:ty g))) (abi/unq (:ret want)))))
                     ;; (cpp-sema-ovl, the checker: [temp.arg.nontype]/1's converted constant expression with [conv.fctptr]: a
@@ -1415,6 +1423,14 @@
                      _ (when (and (sema/checking?) (< (long sema/*cxx-year*) 11) (= :global (:storage v)) (or (:internal-l v) (:internal v)))
                          (throw (ex-info (str "codegen: '" nm "' is not a valid template argument of the pointer parameter (an object of internal linkage before C++11)")
                                          {:codegen/refused :template :cx/sure-drop true})))
+                     ;; (cpp-sema-inst, the checker: [temp.arg.nontype]/1 with [expr.const]/12, a variable of arithmetic or enumeration
+                     ;; type named without & for a pointer parameter converts to no pointer, a null pointer constant being no such
+                     ;; variable's value since C++11 ([conv.ptr]/1): GCC's "could not convert 'xyz' from 'const char' to 'const char*'",
+                     ;; template/nontype21.C's Something<xyz>)
+                     _ (when (and (sema/checking?) (not amp) (abi/ptr? pt) (map? (:ty v))
+                                  (let [u (abi/unq (abi/non-ref (:ty v)))] (and (map? u) (or (= :b (:k u)) (= :enum (:k u))))))
+                         (throw (ex-info (str "codegen: could not convert an expression of type " (pr-str (abi/unq (abi/non-ref (:ty v)))) " to a pointer in a converted constant expression (" nm ")")
+                                         {:codegen/refused :conversion :cx/sure-drop true})))
                      _ (when (abi/arr? (:ty v)) (fail :template "an array's address as an argument"))
                      m (abi/mangle-var v)]
                  {:decl [:var (:id e)] :ty pt :ref (boolean (abi/ref? pt))
