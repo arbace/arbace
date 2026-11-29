@@ -13807,7 +13807,7 @@ conversion functions with non-public bases, using-declarations' packs, decltype 
 (using-variadic1, 1a, 1b, pack-indexing12), 0 lost; b4 at `fa41ac715` (160 files: static and extern const integral variables in
 templates, void pointers): 2 gained (pr58080, pr58674), 0 lost; b5 at `fa41ac715` (the 50 triage rows, its gains against the
 base record mostly cpp-sema-inst's and rest5's, mine pr58080 and pr58674 again): 0 lost; b6 at `ede14e74c` (87 files: C++98 to C++14 passes naming a class template before `(`, explicit instantiations and friends' template-ids): 2 gained (pr88187, not-a-function-template-1), 0 lost.
-The dg negative control: its pair alone at `ede14e74c`, dr2082-vs-dr1423 failing as it must. 16 rows in all (test/cpp/sema-pass-tmpl-b.txt); no load timeout in b1-b6. The records, the matrix and the scores are the integration's.
+The dg negative control: its pair alone at `ede14e74c`, dr2082-vs-dr1423 failing as it must. 12 rows in all (test/cpp/sema-pass-tmpl-b.txt; using-variadic1.C and 1a.C among them, gained against the record but passing at the base already); no load timeout in b1-b6. The records, the matrix and the scores are the integration's.
 
 Left (read, not done; each its cause): cpp0x/variadic20.C (a class template whose parameter is a template template parameter
 pack: no static_assert on metatuple<...>::value is judged at all, its partial specializations' ordering over template template
