@@ -73,6 +73,11 @@
   must capture (capture-field)."
   nil)
 
+(def ^:dynamic *cx-uneval-operand*
+  "cpp-sema-rest3 (the checker): true inside a decltype's, sizeof's or noexcept's operand, an unevaluated operand
+  ([expr.context]/1) as the program writes it (not the analysis' own probes that bind *unevaluated*)."
+  false)
+
 (def ^:dynamic *cx-sassert-at*
   "cpp-sema-rest3 (the checker): the source offset of the namespace-scope static_assert being checked, against which a main-file
   class's definition (:cx-def-b) is judged: one defined after it incomplete there."
@@ -882,7 +887,7 @@
     (let [outer *decltype-failed*
           ;; (the failures of the decltypes the operand's analysis meets on the way, overload candidates' signatures, are
           ;; theirs: only this decltype's own is its caller's, cpp-s2)
-          x (try (binding [*decltype-failed* nil *unevaluated* true] (analyze {:scope scope :statics (atom [])} n))
+          x (try (binding [*decltype-failed* nil *unevaluated* true *cx-uneval-operand* true] (analyze {:scope scope :statics (atom [])} n))
                  ;; (an operand that does not analyze, a template's parameters in it: a dependent type, the decltype
                  ;; analyzed again where the arguments are bound; G4: __void_t<decltype(declval<_Alloc&>().allocate(...))>)
                  (catch arbace.lang.ExceptionInfo e
@@ -15442,7 +15447,7 @@
                                                 (:inner n))) 1 0) :ty abi/bool* :cat :pr}))
     ;; noexcept(e) ([expr.unary.noexcept]): e unevaluated, true when no function it calls may throw (an implicit or
     ;; defaulted special member counted as not throwing; G4)
-    "CXXNoexceptExpr" (let [x (binding [*unevaluated* true] (analyze ctx (first (kids n))))
+    "CXXNoexceptExpr" (let [x (binding [*unevaluated* true *cx-uneval-operand* true] (analyze ctx (first (kids n))))
                             fns (atom #{})
                             ;; (cpp-rt-own4, the code generator: a call through a pointer to member function of a type not
                             ;; non-throwing may throw, [except.spec]/6, since C++17 when noexcept is the type's (its :nx):
@@ -16348,7 +16353,7 @@
           ;; (queue 380, W3d: an operand the parser read as an expression that names a type, type-named-by)
           at (get-in n [:argType :qualType])
           nt (when-not at (type-named-by ctx (first (kids n))))
-          x (when-not (or at nt) (binding [*unevaluated* true] (analyze ctx (first (kids n)))))
+          x (when-not (or at nt) (binding [*unevaluated* true *cx-uneval-operand* true] (analyze ctx (first (kids n)))))
           t (cond at (try (resolve-type (:scope ctx) at)
                           ;; (cpp-sema-body, the checker: [expr.sizeof]/1, [expr.alignof]/1 with [temp.inst]/2: a class
                           ;; template's specialization that the templates surely leave without a definition, select-instance!'s
@@ -16458,7 +16463,12 @@
                        :cookie (boolean (and arr (or (and c (not (trivial-dtor? c))) (:size d))))
                        :ty abi/void :cat :pr})
     "ExprWithCleanups" (analyze ctx (first (kids n)))
-    "LambdaExpr" (lambda-expr ctx n)
+    ;; (cpp-sema-rest3, the checker: before C++20 a lambda-expression appears in no unevaluated operand, [expr.prim.lambda]/2 of
+    ;; C++17 (P0315R4 lifted it): GCC's "lambda-expression in unevaluated context only available with '-std=c++20'";
+    ;; cpp0x/lambda/lambda-uneval2.C's decltype operand)
+    "LambdaExpr" (if (and (checking?) *cx-uneval-operand* (< (long *cxx-year*) 20) (not (header-node? n)))
+                   (fail :lambda-uneval "lambda-expression in unevaluated context only available with '-std=c++20'")
+                   (lambda-expr ctx n))
     "CXXTypeidExpr"
     (let [ti (let [es (lookup-qualified *root* ["std" "type_info"] true)] (:ty (type-entity es)))
           _ (when-not ti (fail :rtti "typeid without std::type_info"))
