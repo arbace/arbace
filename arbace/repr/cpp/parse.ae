@@ -3683,14 +3683,22 @@
     (cond
       (and (is? p "[") (is-at? p 1 "["))
       (do (adv! p) (adv! p)
-          (when (and (is? p "using") (identical? :id (tk (nxt p 1))) (is-at? p 2 ":")) (adv! p) (adv! p) (adv! p))
+          ;; (cpp-sema-rest4: [dcl.attr.grammar]/4-5, an attribute-token's or attribute-namespace's identifier may be spelled as a
+          ;; keyword or an alternative token (`[[ using bitand: bitor, xor]]`), and an attribute-list after an attribute-using-prefix
+          ;; holds no attribute-scoped-token: GCC's "attribute using prefix used together with scoped attribute token", at the
+          ;; token; cpp1z/gen-attrs1.C)
+          (let [word? (fn [^T t] (or (identical? :id (.-k t)) (identical? :kw (.-k t))
+                                     (and (identical? :punct (.-k t)) (some #{(.-s t)} (vals alt-ops)) (> (.-n t) (count (.-s t))))))
+                upre (when (and (is? p "using") (word? (nxt p 1)) (is-at? p 2 ":")) (adv! p) (adv! p) (adv! p) true)]
           (let [out (loop [out out]
                       (cond
                         (and (is? p "]") (is-at? p 1 "]")) (do (adv! p) (adv! p) out)
                         (is? p ",") (do (adv! p) (recur out))
-                        (or (id? p) (identical? :kw (tk (cur p))))
+                        (word? (cur p))
                         (let [b (ix p)
-                              ns? (and (is-at? p 1 "::") (or (identical? :id (tk (nxt p 2))) (identical? :kw (tk (nxt p 2)))))
+                              ns? (and (is-at? p 1 "::") (word? (nxt p 2)))
+                              _ (when (and upre ns? (not (skim? p)) (main-tok? p b))
+                                  (soft-diag! p b "attribute using prefix used together with scoped attribute token"))
                               nsname (when ns? (ts (cur p)))
                               assume-expr (volatile! nil)]
                           (adv! p) (when ns? (adv! p) (adv! p))
@@ -3785,7 +3793,7 @@
                                                                                    @assume-expr (assoc :_assume @assume-expr))))
                                      out))))
                         :else (perr p "an attribute")))]
-            (recur out)))
+            (recur out))))
       (and (or (is? p "__attribute__") (is? p "__attribute")) (is-at? p 1 "("))
       (do (adv! p) (expect! p "(") (expect! p "(")
           (let [out (loop [out out]
