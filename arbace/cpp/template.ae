@@ -1913,9 +1913,24 @@
   (a :declconst), so `V.value` in a constraint or an instance reads it; the objects of equal values one ([temp.type]/2.7,
   template-argument-equivalent: one per class and value). Nil for any other argument, as before."
   [scope f pt]
+  (let [;; (a placeholder parameter, `template<auto n>`, deduced from a class prvalue `J1{}` as that class, [dcl.type.auto.deduct])
+        pt (or (when-let [[_ cn] (and (sema/checking?) (map? pt) (= :auto (:k (abi/unq pt))) (nil? (:tc (abi/unq pt)))
+                                      (seq? f) (= 'cpp/text (first f)) (string? (second f))
+                                      (re-matches #"(?s)\s*([A-Za-z_]\w*)\s*\{.*\}\s*" (second f)))]
+                 (let [t (try (sema/resolve-type scope cn) (catch arbace.lang.ExceptionInfo _ nil))]
+                   (when (and (map? t) (abi/class? (abi/unq t))) (abi/unq t))))
+               pt)]
   (when (and (sema/checking?) (>= (long sema/*cxx-year*) 20) (map? pt) (abi/class? (abi/unq pt)) (not (dependent? pt)))
     (let [u (abi/unq pt) cid (:id u) c (abi/cls cid)
           obj (fn [vid] {:decl [:var vid] :ty (abi/lref (assoc u :c true)) :ref true :mangled (str "_ZTAX" vid "E")})]
+      ;; (a member of pointer type its default member initializer `this` makes the argument's value point to the object it
+      ;; initializes, no object of static storage duration -- no permitted result of a constant expression, [expr.const]/13,
+      ;; so no converted constant expression for the template parameter object, [temp.arg.nontype]/1; cpp2a/nontype-class68.C's
+      ;; B<J1{}>, B<J2{}>)
+      (when (and c (:complete c) (not (:header c)) (seq? f) (= 'cpp/text (first f))
+                 (some #(and (map? (:init %)) (= "CXXThisExpr" (:kind (:init %))) (abi/ptr? (abi/unq (:ty %)))) (remove :static (:fields c))))
+        (throw (ex-info (str "codegen: not a constant: " (str/replace (str (second f)) #"\s+" "") " (a variable not usable in constant expressions)")
+                        {:codegen/refused :template :cx/sure-drop true})))
       (when (and c (:complete c) (not (:header c)))
         (cond
           (and (symbol? f) (nil? (namespace f)))
@@ -1968,7 +1983,7 @@
                           (when (integer? vid)
                             (abi/update-cls! cid assoc-in [:cx-tpos vals] vid)
                             (obj vid)))))))))
-          :else nil)))))
+          :else nil))))))
 
 (defn resolve-arg
   "A template argument's form for the parameter `p` in `scope`."
