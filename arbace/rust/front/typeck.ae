@@ -501,7 +501,7 @@
               (holds? c)))
           (impl-clauses ip args)))
 
-(declare has-var? param-env alias-implements? deep-normalize)
+(declare has-var? param-env alias-implements? deep-normalize specializes?)
 
 (defn- mentions-param?
   "A type with a type parameter (or an alias, an opaque type) in it: where clauses may apply to it"
@@ -586,7 +586,20 @@
                                              (let [ok (try! c2)] (rollback! s) (when ok c2))))
                                   (rest cs))]
                   (if other
-                    (do (rollback! s) (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "ambiguous" trait (deep t) (deep targs) ip (first other)))) :ambiguous)
+                    ;; queue 600c: winnowing by specialization (candidate_should_be_dropped_in_favor_of): of the impls that
+                    ;; match, one that specializes every other is selected (alloc's `self.spec_extend(other.iter())`: the
+                    ;; `SpecExtend<&'a T, I>` impl over the blanket and TrustedLen ones, the trait's `&T` bound), else ambiguous
+                    (let [ms (cons c (filter (fn [c2] (when (and (not= ip (first c2)) (not= :env (first c2)))
+                                                        (rollback! s)
+                                                        (let [ok (try! c2)] (rollback! s) ok)))
+                                             (rest cs)))
+                          _ (rollback! s)
+                          leaf (when trait
+                                 (first (filter (fn [[a]] (every? (fn [[b]] (or (= a b) (specializes? a b))) ms)) ms)))]
+                      (rollback! s)
+                      (if (and leaf (try! leaf))
+                        (let [[lip largs _ ltr] leaf] [lip largs ltr])
+                        (do (rollback! s) (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "ambiguous" trait (deep t) (deep targs) ip (first other) (mapv first ms)))) :ambiguous)))
                     (do (reset! *vars* after) [ip args tr]))))
               (do (rollback! s) (recur (rest cs)))))))]
           ;; an ambiguous or failed goal's answer is the same while its variables are as they are (the evaluation
