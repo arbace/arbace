@@ -1178,6 +1178,11 @@
   candidate's sure drop (cpp0x/alias-decl-void1.C's C<int> for f(42))."
   false)
 
+(def ^:dynamic *cx-decl-qt*
+  "cpp-last-g (the checker): the type's spelling of the declaration being declared -- a namespace-scope variable, a class's
+  member (cx-member-recover!) -- for a rule judging the declaration's own written type (resolve-type-form's template-name)."
+  nil)
+
 (def ^:dynamic *cx-inst-member*
   "cpp-sema-inst (the checker): [class-id member-node] of the main file's class template's specialization whose member is being
   declared (cx-member-recover!), or nil: arbace.cpp.template's instantiate-class*, the unbounded recursion's place."
@@ -1500,8 +1505,12 @@
             ;; placeholder for a deduced class type is the first), outside the template's own scope, where the injected-class-name
             ;; is a type ([temp.local]/1, a :type entry found first): GCC's "invalid use of template-name 'N::A' without an argument
             ;; list", a member's declaration's too (:cx/member-report); parse/error15.C at gnu++14)
+            ;; (the name written in the declaration's own type, *cx-decl-qt*: not a type a parser's recovery made
+            ;; of a declined declaration and reached through another name, cpp0x/alias-decl-16.C's A1 over `struct B1`,
+            ;; cpp1y/auto-fn28.C's foldl of `struct A {...} foldl;`)
             (when (and (checking?) (< (long *cxx-year*) 17) (seq es) (every? #(re-matches #"[A-Za-z_]\w*" %) parts)
-                       (some #(= :tmpl (:e %)) es) (not-any? #(#{:type :var :fn :field} (:e %)) es))
+                       (some #(= :tmpl (:e %)) es) (not-any? #(#{:type :var :fn :field} (:e %)) es)
+                       (when-let [t *cx-decl-qt*] (re-find (cx-word-re (last parts)) (str t))))
               (throw (ex-info (str "codegen: invalid use of template-name '" (str/join "::" parts) "' without an argument list")
                               {:codegen/refused :template-name :cx/member-report true})))
             ;; (cpp-last-g, the checker: an unqualified name in a type's spelling that no declaration of the unit has, so no
@@ -2479,7 +2488,8 @@
   "Queue 526 (the checker): runs `f`, the declaration of the member node `k` of the class `id` (its scope `cs`); a recoverable
   refusal (cx-recoverable?) of a main-file member of a class that is no template's specialization nor a local class drops
   the member and records its names (cx-dropped!)."
-  [cs id k f]
+  [cs id k f0]
+  (let [f (if (checking?) (fn [] (binding [*cx-decl-qt* (get-in k [:type :qualType])] (f0))) f0)]
   (if (and (checking?) *cx-dropped* (not (header-node? k))
            (let [c (abi/cls id)] (and c (not (:tmpl c)) (not (:targs c)) (not (:header c)) (not (:lambda c))))
            ;; (not a local class's: its refusal is its function's, reported there by its rule as before)
@@ -2526,7 +2536,7 @@
                           (identical? k (:cx/node (ex-data x))))
                    (do (*on-refusal* x k) nil)
                    (throw x))))))
-      (f))))
+      (f)))))
 
 (defn cx-unexpanded-packs
   "Queue 573 (the checker): the names of `packs` (a set) the type text `s` names outside a pack expansion, [temp.variadic]/5
@@ -5308,7 +5318,7 @@
                       (doseq [k (kids n)] (declare-node! s k)))
     "LinkageSpecDecl" (let [s (assoc scope :extern-c (= "C" (:language n)))] (doseq [k (kids n)] (declare-node! s k)))
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (let [r (declare-fn! scope n)] (cx-default-args! scope n) r)
-    "VarDecl" (declare-var! scope n :global)
+    "VarDecl" (binding [*cx-decl-qt* (when (checking?) (get-in n [:type :qualType]))] (declare-var! scope n :global))
     "CXXRecordDecl" (declare-class! scope n)
     "EnumDecl" (declare-enum! scope n)
     ("TypedefDecl" "TypeAliasDecl")
