@@ -1262,6 +1262,47 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
   [d]
   (str/replace d "/" "."))
 
+;; java-speed2-1129: the typed invokers (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-speed2-1129").
+;; A class's member table has a fifth dispatch function, C_tinvoke, for the methods of at most three
+;; parameters with a primitive parameter or a primitive result (typed-member?): argument i is the long ji
+;; (I J S B C Z), the double di (F D) or the object ai, by its parameter's type, and the result is
+;; returned as (long, double, object): a primitive in the slot of its kind, a reference (nil for void) in
+;; the third. No primitive is boxed into an interface value on the way in or out (the interpreter's
+;; typed calls, Compiler$Evaluator.invokeTypedJ0-3, invokeTypedD0-3, invokeTyped1-3: jrt's natives.ae).
+;; jrt's decodeMembers applies the same rule to each line's descriptor (MethodInfo.TDisp, TRet): keep
+;; them in step.
+
+(defn typed-member?
+  "Whether a method of parameters ps and result r (descriptors) has a case in its class's typed invoker:
+  at most three parameters, and a primitive parameter or a primitive result (jrt's typedMember)."
+  [ps r]
+  (and (<= (count ps) 3) (or (some t/prim? ps) (t/prim? r))))
+
+(defn- typed-arg
+  "Parameter i of type p in the typed invoker: its long, double or object argument as p's Go value."
+  [pkg p i]
+  (let [j (symbol (str "j" i)) d (symbol (str "d" i)) a (symbol (str "a" i))]
+    (case p
+      "Z" (list '!= j 0)
+      "B" (list 'conv 'int8 j)
+      "C" (list 'conv 'uint16 j)
+      "S" (list 'conv 'int16 j)
+      "I" (list 'conv 'int32 j)
+      "J" j
+      "F" (list 'conv 'float32 d)
+      "D" d
+      (arg-conv pkg p a))))
+
+(defn- typed-body
+  "The typed invoker's case of a method of result r whose call is call: the result in its kind's slot."
+  [pkg r call]
+  (case r
+    "V" [call '(return 0 0.0 nil)]
+    "Z" [(list 'if call '(return 1 0.0 nil) '(return 0 0.0 nil))]
+    ("B" "C" "S" "I" "J") [(list 'return (list 'conv 'int64 call) 0.0 nil)]
+    ("F" "D") [(list 'return 0 (list 'conv 'float64 call) nil)]
+    [(list 'return 0 0.0 (result-any pkg r call))]))
+
 (defn member-table-form
   "The MemberTable of class g's tables {:methods :ctors :fields} (amendment SZ3): the members'
   lines as data, and per kind one dispatch function, a switch over the member's index among
@@ -1277,16 +1318,28 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                        (apply list 'switch 'i cases)
                                        (when ret ['(return nil)]))]))))
           inv (dispatch "invoke" [(tag 'i 'int32) (tag 'this 'any) (tag 'args '(slice any))] 'any (map :body methods))
+          ;; java-speed2-1129: the typed invoker (typed-member?), its results (long, double, object)
+          tinv (let [cases (keep-indexed (fn [i b] (when b (apply list 'case [i] b))) (map :tbody methods))]
+                 (when (seq cases)
+                   (let [sym (symbol (str g "_tinvoke"))]
+                     [sym (list 'go/func sym
+                                [(tag 'i 'int32) (tag 'this 'any) (tag 'j0 'int64) (tag 'j1 'int64) (tag 'j2 'int64)
+                                 (tag 'd0 'float64) (tag 'd1 'float64) (tag 'd2 'float64)
+                                 (tag 'a0 'any) (tag 'a1 'any) (tag 'a2 'any)]
+                                :results '[int64 float64 any]
+                                (apply list 'switch 'i cases)
+                                '(return 0 0.0 nil))])))
           nw (dispatch "new" [(tag 'i 'int32) (tag 'args '(slice any))] 'any (map :body ctors))
           gt (dispatch "get" [(tag 'i 'int32) (tag 'o 'any)] 'any (map :get fields))
           st (dispatch "set" [(tag 'i 'int32) (tag 'o 'any) (tag 'v 'any)] nil (map :set fields))]
-      [(keep second [inv nw gt st])
+      [(keep second [inv tinv nw gt st])
        (list 'addr
              (apply list 'lit (m/jrt-sym pkg "MemberTable")
                     (concat
                       [:Data (str/join "\n" (map :line (concat methods ctors fields)))]
                       (when cut [:Cut true])
                       (when inv [:Invoke (first inv)])
+                      (when tinv [:TInvoke (first tinv)])
                       (when nw [:New (first nw)])
                       (when gt [:Get (first gt)])
                       (when st [:Set (first st)]))))])))
@@ -1326,17 +1379,21 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                               private (m/private? mm)
                               args (map-indexed (fn [i p] (arg-conv pkg p (list 'aget 'args i))) ps)
                               recv (list 'assert rty 'this)
-                              call (cond static (apply list (symbol (str g "_" base)) args)
-                                         ;; private methods are not virtual (code/invoke-val): an
-                                         ;; interface's its function, a non-leaf class's its Impl_
-                                         (and private iface) (apply list (symbol (str g "_" base)) recv args)
-                                         (and private (not leaf))
-                                         (apply list (symbol (str ".Impl_" base)) (list (symbol (str ".Self_" g)) recv) recv args)
-                                         :else (apply list (symbol (str "." base)) recv args))
-                              ]]
+                              call-of (fn [args]
+                                        (cond static (apply list (symbol (str g "_" base)) args)
+                                              ;; private methods are not virtual (code/invoke-val): an
+                                              ;; interface's its function, a non-leaf class's its Impl_
+                                              (and private iface) (apply list (symbol (str g "_" base)) recv args)
+                                              (and private (not leaf))
+                                              (apply list (symbol (str ".Impl_" base)) (list (symbol (str ".Self_" g)) recv) recv args)
+                                              :else (apply list (symbol (str "." base)) recv args)))
+                              call (call-of args)]]
                     (do (run! cls ps) (cls r)
                         {:line (str "M" (bit-and (:flags mm) 0x1fff) " " (:name mm) " " (dotted-desc (:desc mm)))
-                         :body (if (= "V" r) [call '(return nil)] [(list 'return (result-any pkg r call))])}))
+                         :body (if (= "V" r) [call '(return nil)] [(list 'return (result-any pkg r call))])
+                         ;; java-speed2-1129: the typed invoker's case (typed-body), for typed-member?'s methods
+                         :tbody (when (typed-member? ps r)
+                                  (typed-body pkg r (call-of (map-indexed (fn [i p] (typed-arg pkg p i)) ps))))}))
           ;; --program: the public methods that do not exist in Go (their descriptors name
           ;; classes outside the world), as entries that throw, so that code naming them
           ;; analyzes (RT/toUrl) and fails when run (EVAL-NOTES.md, "Cut classes")

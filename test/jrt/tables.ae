@@ -74,6 +74,47 @@
   (str/join "" (map-indexed (fn [i p] (str " " (arg-expr defs p i))) params)))
 
 ;; ---------------------------------------------------------------------------------------
+;; The typed invokers (java-speed2-1129; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built:
+;; java-speed2-1129"): a method of at most three parameters with a primitive parameter or a primitive
+;; result has a TDisp, its argument k the long jk, the double dk or the object ak by its parameter's
+;; type, its result in the slot of its kind (TRet), as j2g's C_tinvoke cases (arbace.j2g.out) and by
+;; the same rule (jrt's typedMember, j2g's typed-member?).
+
+(defn typed-member? [params ^Class ret]
+  (and (<= (count params) 3)
+       (or (some #(.isPrimitive ^Class %) params) (and (.isPrimitive ret) (not= ret Void/TYPE)))))
+
+(def prim-typed
+  {Boolean/TYPE "(!= j%d 0)" Byte/TYPE "(conv int8 j%d)" Character/TYPE "(conv uint16 j%d)"
+   Short/TYPE "(conv int16 j%d)" Integer/TYPE "(conv int32 j%d)" Long/TYPE "j%d"
+   Float/TYPE "(conv float32 d%d)" Double/TYPE "d%d"})
+
+(defn typed-arg-expr
+  "Argument i of a typed invoker, converted to the parameter's Go type."
+  [defs ^Class p i]
+  (let [a (format "a%d" i)
+        t (go-type defs p)]
+    (cond
+      (.isPrimitive p) (format (prim-typed p) i)
+      (nil? t) a
+      :else (format "((inst As %s) %s)" t a))))
+
+(defn- typed-args [defs params]
+  (str/join "" (map-indexed (fn [i p] (str " " (typed-arg-expr defs p i))) params)))
+
+(defn typed-entry
+  "The :TDisp and :TRet of a method of result ret whose typed call is call (a form's text)."
+  [^Class ret call]
+  (let [[body k] (cond
+                   (= ret Void/TYPE) [(str call " (return 0 0.0 nil)") "L"]
+                   (= ret Boolean/TYPE) [(format "(if %s (return 1 0.0 nil) (return 0 0.0 nil))" call) "J"]
+                   (#{Float/TYPE Double/TYPE} ret) [(format "(return 0 (conv float64 %s) nil)" call) "D"]
+                   (.isPrimitive ret) [(format "(return (conv int64 %s) 0.0 nil)" call) "J"]
+                   :else [(format "(return 0 0.0 %s)" call) "L"])]
+    (format "\n         :TDisp (fn [^int32 i ^any this ^int64 j0 ^int64 j1 ^int64 j2 ^float64 d0 ^float64 d1 ^float64 d2 ^any a0 ^any a1 ^any a2] :results [int64 float64 any] %s) :TRet \\%s"
+            body k)))
+
+;; ---------------------------------------------------------------------------------------
 ;; Entries
 
 (defn method-entry [defs ^Class c ^Method mt]
@@ -83,12 +124,15 @@
         t (m/go-type-name (.getName c))
         static? (Modifier/isStatic (.getModifiers mt))
         fname (str t "_" g)
-        call (if static?
-               (format "(%s%s)" (if (contains? (:values defs) fname) fname (str fname "_native")) (args defs params))
-               (format "(.%s %s%s)" g (receiver-expr defs c) (args defs params)))]
-    (format "(lit MethodInfo :Name %s :Params %s :Return %s :Modifiers 0x%x\n         :Invoke (fn ^any [^any this ^{:tag (slice any)} args] %s))"
+        call-of (fn [as]
+                  (if static?
+                    (format "(%s%s)" (if (contains? (:values defs) fname) fname (str fname "_native")) as)
+                    (format "(.%s %s%s)" g (receiver-expr defs c) as)))
+        call (call-of (args defs params))]
+    (format "(lit MethodInfo :Name %s :Params %s :Return %s :Modifiers 0x%x\n         :Invoke (fn ^any [^any this ^{:tag (slice any)} args] %s)%s)"
             (pr-str (.getName mt)) (params-expr params) (class-expr ret) (.getModifiers mt)
-            (if (= ret Void/TYPE) (str call " nil") call))))
+            (if (= ret Void/TYPE) (str call " nil") call)
+            (if (typed-member? params ret) (typed-entry ret (call-of (typed-args defs params))) ""))))
 
 (defn ctor-entry [defs ^Class c ^Constructor k]
   (let [params (.getParameterTypes k)
@@ -169,6 +213,13 @@
    "wait(JI)V" "(WaitTimeout this (assert int64 (aget args 0)) (assert int32 (aget args 1))) nil"
    "clone()Ljava/lang/Object;" "(.Clone__O (asObject this))"})
 
+(def object-tcalls
+  "The typed calls (typed-entry) of object-calls' methods typed-member? admits."
+  {"equals(Ljava/lang/Object;)Z" "(Equals this a0)"
+   "hashCode()I" "(HashCode this)"
+   "wait(J)V" "(WaitTimeout this j0 0)"
+   "wait(JI)V" "(WaitTimeout this j0 (conv int32 j1))"})
+
 (defn object-table []
   (let [ms (sort-by (fn [^Method x] [(.getName x) (m/descriptor (.getParameterTypes x) (.getReturnType x))])
                     (filter #(object-calls (str (.getName ^Method %) (m/descriptor (.getParameterTypes ^Method %) (.getReturnType ^Method %))))
@@ -179,9 +230,12 @@
                    (for [^Method mt ms
                          :let [params (.getParameterTypes mt)
                                d (str (.getName mt) (m/descriptor params (.getReturnType mt)))]]
-                     (format "(lit MethodInfo :Name %s :Params %s :Return %s :Modifiers 0x%x\n         :Invoke (fn ^any [^any this ^{:tag (slice any)} args] %s))"
+                     (format "(lit MethodInfo :Name %s :Params %s :Return %s :Modifiers 0x%x\n         :Invoke (fn ^any [^any this ^{:tag (slice any)} args] %s)%s)"
                              (pr-str (.getName mt)) (params-expr params) (class-expr (.getReturnType mt))
-                             (.getModifiers mt) (object-calls d))))
+                             (.getModifiers mt) (object-calls d)
+                             (if (typed-member? params (.getReturnType mt))
+                               (typed-entry (.getReturnType mt) (object-tcalls d))
+                               ""))))
          "))\n"
          "  (set! (.-Ctors (.Info Object_class))\n    (lit (slice CtorInfo) (lit CtorInfo :Modifiers 0x1 :New (fn ^any [^{:tag (slice any)} args] (Object_New)))))\n")))
 
