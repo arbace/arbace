@@ -12931,3 +12931,97 @@ target type of deduced return (cpp1y/auto-fn20.C), lambdas' requires-clauses in 
 concepts-lambda19.C), using-declarations of function templates conflicting (template/using25.C), a pack's template-template
 argument deduction (cpp0x/variadic177.C), array members from parenthesized lists (cpp0x/initlist56.C), GNU designators
 (ext/desig*.C) and the rest, each one or a few files a rule.
+
+## As built: cpp-sema-body, templates' definitions checked before instantiation (2026-11-28; branch `cpp-sema-body-1128` from mac/next `2d3ea0d72`)
+
+One of three parallel agents over the read stage's 612 counted rows (539 clang passes, 73 clang fails) after cpp-sema-tmpl; this one
+the definitions of templates never instantiated ([temp.res.general]/1 and /6, [temp.res]/8 of C++17: a non-dependent construct's
+names are bound and its meaning checked at the definition; "a hypothetical instantiation of a template immediately following its
+definition would be ill-formed due to a construct that does not depend on a template parameter"), the other two partial
+specializations of member templates, CTAD, lambdas' requires-clauses, GNU designators and using-declaration conflicts, and the 73
+rows clang fails too. Each rule from the standard's text (GCC's documented behaviour where the test pins its timing), the checker's
+alone (`checking?`, the code generator's paths untouched), in arbace/cpp/template.ae, arbace/cpp/sema.ae, arbace/repr/cpp/diag.ae
+and arbace/repr/cpp/parse.ae:
+
+- The hypothetical instantiation (template.ae's cx-definition-checks!, run once from `pending` when the analysis has nothing else
+  pending): a main file's function template of a namespace's or a plain class's scope, no enclosing template, no constraint, that no
+  use instantiated and whose declaration names none of its template parameters (unnamed, or named and unused: every construct
+  non-dependent) is instantiated for arguments of its parameters' kinds (int for a type, 0 of its type for a value, an empty pack;
+  the defaults that name no parameter substituted, so a default's own error is the definition's), signature and body analyzed, its
+  errors at their places in the template. The signature's errors are the program's there, no substitution failure (sema's
+  `*cx-defcheck*`: instantiate-fn* binds no `*cx-subst*`), decltype's sure errors reported (decltype-of, also "no match for call to an
+  object", [over.call.object]/1): cpp0x/Wnarrowing15.C, 16.C, 19.C, 20.C, decltype76.C (a default argument's), decltype-77338.C,
+  warn/Wconversion5.C, template/non-dependent26.C. The instance odr-uses nothing ([temp.inst]/4, /11: `pending` walks no reference of
+  it), and reports no constant evaluation's or static assertion's error (GCC's at an instantiation alone, P2593R1; cpp2a/consteval9.C's
+  quux, "not instantiated so NDR", kept quiet) nor an uninitialized const (also left out of diag.ae's uninit-consts for every
+  template's variable: template/non-dependent26.C's `const int n;`).
+- Non-dependent pieces of templates that name their parameters: the noexcept-specifier's operand that names none of them nor a
+  function parameter (cx-defcheck-noexcept!: cpp0x/pr88987.C's `T pk () noexcept (sm)`), a class template's friend function templates'
+  too, the class's members counted as names it would not find (cpp1y/noexcept1.C); a variable template's declared type's decltype and
+  its initializer naming none of them ([temp.res.general]/6: cpp1y/Wnarrowing1.C, non-dependent26.C's `void f2(decltype(n = n)::t1)`,
+  which the parser reads as a variable template).
+- Lookup into the current instantiation ([temp.dep.type]/1-2 with [temp.res.general]/6; diag.ae's current-inst-members): in a class
+  template of no base (no dependent base a later lookup could reach), `A::x`, `this->x` and `o.x` of a parameter of type A<T>& that
+  no member declares: GCC's "'x' is not a member of 'A<T>'", "has no member named 'x'"; a local class's `this` its own; a class with a
+  using-declaration, a friend class or an anonymous member not judged; and parse.ae's `typename A::m` of the current instantiation in
+  a nested or local class's member body, a complete-class context (template/non-dependent34.C).
+- Out-of-class definitions of templates' members (diag.ae's ool-template-qualifiers, [class.mfct]/1-2, [basic.def]/5, [temp.alias]):
+  a qualifier naming a class template the file never defines (template/crash102.C), a member typedef of no class type
+  (template/error37.C), a member class nothing defines (parse/crash6.C), an alias template of a reference, pointer or scalar
+  (cpp0x/alias-decl-68.C); `&T::template i` with no template argument list ([temp.names]/5-6, template/error26.C).
+- Rules the hypothetical instantiations met that hold everywhere: noexcept's operand of pointer, pointer-to-member, function or
+  std::nullptr_t type, no boolean conversion of a converted constant expression ([expr.const]/10-12: cpp0x/pr86397-1.C, -2.C,
+  template/local-fn4.C); sizeof and alignof of a class template's specialization surely without a definition ([expr.sizeof]/1 with
+  [temp.inst]/2: template/sizeof11.C); auto(x) in a member's array bound before C++23 (cpp0x/auto25.C's class template); a
+  qualified destructor name called with no object ([class.dtor]/14, [expr.prim.id.general]/2: template/crash40.C, ext/attr-tsafe1.C);
+  a function type's cv-qualifier-seq and ref-qualifier kept in the checker's types, typeid of such a type or a pointer to it
+  ([dcl.fct]/6: rtti/fn-quals.C); decltype and noexcept operands of one text at two places kept apart (parse.ae's "dup:" entries,
+  sema's cx-dt-node choosing the one inside the declaration analyzed: Wnarrowing20.C's f5 and f6).
+- The redefinition check's paths (diag.ae's redefinitions): a class template's members under their namespace's path, and an
+  out-of-class one's with the namespaces its qualifier names; a function's local classes under that function's own path (two
+  namespaces' A<T>::f with a local struct B each, non-dependent34.C's false "redefinition of 'g'").
+- Templates' heads and their declarations: a function template's parameter given default arguments by two declarations
+  ([temp.param]/12: GCC's "redefinition of default argument", template/defarg23.C, defarg23a.C's member template defined outside
+  its class), a declaration's defaults merged into the template (defarg23.C's `f()` no longer a false no-match); a type template
+  parameter or a typedef-name as a template template parameter's default ([temp.param]/? with [temp.arg.template]/1,
+  template/defarg10.C); an explicit instantiation's template-id of a class that is no template, or of too few or too many
+  arguments ([temp.explicit]/3, [temp.arg.general]/4: template/explicit6.C, dtor3.C); an explicit specialization's placeholder
+  parameter, an abbreviated template's ([temp.expl.spec]/1 with [dcl.fct]/22: cpp1y/pr58637.C, as cpp-def2's rule for an explicit
+  instantiation).
+- Non-type template arguments of pointer parameters (template.ae's decl-arg, [temp.arg.nontype]/1-3 with [expr.const]/4-5): a
+  pointer variable not constexpr named without & (its value, no constant: template/func2.C's partial specialization foo<T,zeroptr>,
+  tc1/dr49.C's explicit instantiations R<ptr> and S<ptr>), a predefined __func__, __FUNCTION__ or __PRETTY_FUNCTION__ (a string
+  literal), before C++11 an object of internal linkage (template/function1.C); a partial specialization's and a class template's
+  explicit instantiation's such argument reported at the declaration.
+
+Checks (the worktree's .tmp/own/, .tmp/bin/dm a file's diagnostics with the checker's refusals, .tmp/bin/reg a dg-error run of
+`--front native --only LIST` from a detached worktree of the commit, .tmp/worktrees/cpp-sema-body-run, compared with the record by
+.tmp/bin/cmp): per rule its rows and probes of the valid forms (.tmp/p/ok*.C: an abominable function type declaring and defining
+members, `= P` of a template template parameter, X::t1 of a class's typedef, `this->m` of a declared member, none diagnosed); the
+dm tool over the 1,610 recorded own passes that name a template, a noexcept operand or sizeof, at the first commit against the base
+`2d3ea0d72` (one file changed, cpp2a/consteval9.C's uninstantiated quux, fixed: no constant evaluation's error in a hypothetical
+instantiation) and over the 612 counted candidates. r1 at `d064967ba` (every rule but the last fix), the 3,569 recorded own passes
+and the 612 counted candidates (4,181 files, 6 threads under `bin/heavy-lock`): 35 rows gained, the dg negative control
+(dr2082-vs-dr1423) failing as it must, five recorded passes lost: cpp1z/inline-var2.C's var38 (`static inline const int var38;` in
+a class template, which the uninitialized-const exemption had taken for a template's local: the exemption kept to block scope,
+`808a65e01`) and four read timeouts under the host's load (abi/mangle41.C, cpp1z/constexpr-asm-3.C,
+diagnostic/missing-header-pr110164.C, cpp2a/concepts-pr67774.C). r2 at `808a65e01`, the branch's head: those four and inline-var2.C,
+the 52 recorded passes whose text declares a const without an initializer in a file with a template (the exemption's reach), and
+the 383 failing rows of the :na classes and test/cpp/dg-dialect-out.edn (438 files, 4 threads): 0 lost, 26 gained, of which 21
+by these rules (the dm tool at the base against the head; the other five pass at the base too, other branches' work), most of
+them :ifndr-uninstantiated-template rows (template/sizeof11.C, cast3.C, crash28.C, cpp1y/var-templ76.C, cpp0x/decltype80.C).
+r3 at `808a65e01`, cpp2a/concepts-pr67774.C alone (one thread): a pass (170 s in the dm tool at the head). So at the head: 0
+recorded passes lost, the four timeouts the load's.
+The rows are test/cpp/sema-pass-body.txt: 56, the 35 counted clang-pass rows and 21 of the :na classes; with them the read stage
+would be about (1934 + 3604 + 0.5 x 577 + 21) / 6136 = 0.953 (the record and test/crops/scores.edn left to the three branches'
+merge).
+
+Left in the area: the rows these rules do not reach are mostly instances, not definitions (a class template's member declarations
+instantiated with it, template/pr54858.C's `B<A<0>, &C::c0>`, typedef22.C's protected member, pr51199.C's reference to an
+abominable type, decltype39.C, nontype21.C's base-specifier argument; instantiated function bodies, error16.C's `enum I::t`,
+cpp0x/auto31.C, auto49.C, lambda-init16.C), then definitions of class templates whose parameters are unnamed (template/error42.C's
+friend: a hypothetical class instantiation would also see `f(*this)`'s dependent calls, not taken), explicit specializations after
+instantiation (template/spec31.C) or in another namespace (spec41.C), `need typename` contexts before C++20 (cpp1z/typename1.C's
+six lines, a parser's), and the access of an out-of-class definition's parameter through a private base (template/access43.C).
+Rows of the other areas met: partial specializations of member templates (template/partial19.C, lookup/hidden-class17.C), CTAD
+(cpp2a/class-deduction-aggr*.C), lambdas' requires-clauses (cpp2a/concepts-lambda11.C, 19.C), template/using25.C.
