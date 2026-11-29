@@ -28155,3 +28155,65 @@ Asked with recommendations, 2026-11-29 afternoon:
   asks about ("Keep it recorded"; the alternative: j2g's own order, every row printing reflective method lists re-judged).
 - **Priorities** (the user, same day): the goal first, then the Ghidra demo, picked up in parallel as soon as capacity allows; the order
   of anything after that is not decided.
+
+## 2026-11-29 — C++ read: the sixth round's branches merged (cpp-int4-1129): own passes 3,914 -> 4,003, 9 more n/a by the user, C++ independence 0.9956 -> 0.9972
+
+Branch `cpp-int4-1129` (off mac/next `e8786551e`). Three host agents' branches: `cpp-sema-rest4-1129` at `b210ee2bb` (39 rows,
+test/cpp/sema-pass-rest4.txt; it already merged `cpp-sema-rest3-1129` `da2a0f005`, 50 rows, test/cpp/sema-pass-rest3.txt, and mac/next
+`b965a32da` and `e8786551e`), and `cpp-sema-inst-1129` at `475bb8e95`, the head mac had when this integration started (cpp-sema-inst's
+fourth part, `774b1345f` and its survey, test/cpp/sema-pass-inst.txt 93 -> 95 rows; its agent still working on the fifth part, whose
+commits, from `f862031c6`, go to a later integration). Their rules are in doc/cpp/CPP-SURVEY.md's "As built: cpp-sema-rest3",
+"cpp-sema-rest4" and "cpp-sema-inst" (parts 3 and 4).
+- Merged rest4 (`85a9e1b77`, no conflict), then inst (`10a038b55`). Conflicts, each rule kept once: the survey keeps inst's fourth part
+  right after its third, before rest4's section; template.ae's decl-arg takes cpp-read-tail4's static_cast-of-a-base check, then inst
+  (4)'s reinterpret_cast check ([temp.arg.nontype]/1 with [expr.const]/5.15) opening the let; a template's record keeps :cx-main and
+  :main-decl as cpp-int3 kept them (the base's nested conflict); sema.ae's specialization member binding (*cx-member-node* with
+  *cx-inst-member*, the same two bindings in two orders) and the unqualified conversion-function-id rule, which inst placed earlier and
+  next after cpp-sema-rest (2)'s destructor rule, once, at next's place; parse.ae's ambiguous injected-class-name rule, likewise placed
+  twice, once after tail4's non-template rule, beside rest3's typename rule. Parentheses checked over sema.ae, template.ae, parse.ae,
+  diag.ae, scope.ae, native.ae and arbace/repr/c/pp.ae; no top-level name defined twice by the merge; the two messages newly written
+  twice in sema.ae ("redefinition of" and "the type of 'constexpr' variable") are rest4's own, two rules each.
+- rest4 touched arbace/repr/c/pp.ae (C++ only): `bin/ci dg --essential` 92 of 92, its control differing as it must.
+- The user's ten n/a rows of 2026-11-29 read against their files before recording: three corrections, the main session agreeing.
+  (1) parse/semicolon3.C (the survey's "semicolon3"): its extra error at line 54 was the native parser's, not GCC's recovery: before
+  C++11 auto is a storage-class-specifier and may follow the type ([dcl.stc]/1-2 of C++03), `struct OK10 { int a; } auto ok10 = { 0 };`
+  at block scope (parse.ae, `3c3457f1b`); the file is an own pass, so not n/a. (2) cpp2a/array-conv9.C's line 11 is the standard's
+  error, a const_cast to a reference to an array of another or unknown bound ([expr.const.cast]/3-4: each Pi of the cv-decompositions
+  the same; sema.ae, `3c3457f1b`); line 26 alone is the n/a reading. (3) the brief's explicit2 is cpp2a/explicit2.C (cpp0x/explicit2.C
+  is a recorded pass); its lines 10-12 are the standard's errors, built rather than hidden by the n/a (the main session's direction):
+  C++20's explicit-specifier's constant-expression judged once at the declaration, a call of a function not constexpr and a
+  throw-expression surely no core constant expression ([dcl.fct.spec]/4 with [expr.const]/5.2, /5.24; sema.ae's
+  cx-explicit-spec-check!, reported and the declaration kept), and `explicit(int)` GCC's "expected primary-expression" (parse.ae;
+  `1cc97250b`); probe p2 over the 17 recorded files with an explicit-specifier's operand: line 24 alone missed, 15 of 15 recorded passes
+  pass.
+- The n/a rows (the user, 2026-11-29, "All 8 n/a" and "Follow the standard, both n/a"): 9 files into `:gcc-nonconforming-expectation`
+  (test/cpp/divergences-dg.edn, `:why-each` from rest4's survey and the files, `:decided` extended): cpp1y/auto-fn44.C (line 12, GCC's
+  dropping of the second `operator auto()`), cpp2a/explicit2.C (line 24, GCC's recovery of `explicit(int)`), expr/string-1.C,
+  expr/string-2.C, parse/crash46.C (also `_Bool`, a keyword of the C lexer the C++ read shares, noted), ext/complit16.C,
+  parse/colon-autocorrect-1.C (each an expectation only GCC's recovery gives), lookup/using18.C (C++23's [basic.lookup.general]/4) and
+  cpp2a/array-conv9.C (line 26, [expr.static.cast]/7's letter). None was in another class's list; all nine are clang passes, so the read
+  cell counts them as before.
+- One combined regression r1 at `3c3457f1b` (the semicolon3 and array-conv9 fixes in): every row of the own record (4,564 files: the
+  3,914 recorded passes, every list's rows, the failing :na and dialect-out rows, the ten), 6 threads outside the heavy lock, the dg read
+  at its 2500MiB, host load 13 to 20, 53 min, peak 7.0 GB: 89 gained (rest3's 50 and rest4's 39 list rows less template/pr16564.C,
+  which timed out, plus parse/semicolon3.C), 9 recorded passes lost: seven the read's 300 s cap under the load (missing-std-include-3,
+  elision3, constexpr-asm-3, pr69961a, concepts-pr67774, ext-floating12, template/pr16564.C) and two interactions of rest4's point of
+  declaration ([basic.scope.pdecl]/1) with rows that had passed by a false "use of undeclared identifier" for the variable named in its
+  own initializer: init/array49.C (`class {...} b[2] = b;`: an array copy-initialized from an array is ill-formed, [dcl.init.general]/16.5,
+  GCC's "array must be initialized with a brace-enclosed initializer"; decl-init) and tls/thread_local-ice5.C (`void _ZTW5mytls();`
+  beside `thread_local Tls mytls = mytls;`: the function has the variable's thread-local wrapper symbol, the Itanium C++ ABI's `_ZTW` and
+  `_ZTH` names the own target follows, an identifier reserved to the implementation, [lex.name]/3; diag.ae's tls-wrapper-symbols, GCC's
+  error at the variable). Fixed (`8d28e420b`). f1, the 94 files these two rules reach (a thread_local or a `]` declarator with `=` before
+  a non-brace), 3 threads: both pass, 0 lost of their 82 recorded passes. t1, r1's 7 timeouts at 3 threads: 6 pass, ext-floating12 times
+  out again; t2, concepts-pr67774 alone: 2 min 22 s, pass (peak 2.6 GB); t3, ext-floating12 alone: 3 min 30 s, pass (peak 2.8 GB). The
+  dg negative control (dr2082-vs-dr1423) failed as it must (r1).
+- mac/next `bfca9d053` (train 13, Java only) merged in before recording (`bb9be7683`). The branch's commits before it were rewritten
+  once, unpushed, to carry the attribution lines (same trees; r1's head `624abf927` is `3c3457f1b`).
+- Recorded from r1, f1, t1, t2, t3 and p2 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`,
+  ARBACE_HOST_EXE the main checkout's stage 0): own passes 3,914 -> 4,003, 0 lost against the committed record. `bin/reap --record`:
+  C++ read 6,262 / 0 / 0 (n/a 269) -> 6,263 / 0 / 0 (n/a 268: coroutines/ramp-return-b.C, :gcc-dialect's, now an own pass);
+  `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9956 -> 0.9972 (read stage 0.978 -> 0.986); `--judge --strict`,
+  `bin/records-check`, `bin/markers-check`: 0 problems. No cpp-runtime build (the main session builds it at the final key, before the
+  gate).
+- Left: cpp-sema-inst's fifth part (from `f862031c6`) to a later integration. ext-floating12.C and concepts-pr67774.C pass alone but
+  time out at 3 threads or more under load (the re-seed before the gate compiles the native parser and the checker into stage 0).
