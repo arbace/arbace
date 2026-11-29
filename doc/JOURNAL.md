@@ -27986,3 +27986,12 @@ The user's decisions of 2026-11-29 on oc-tail-1129's report, applied on branch `
 Alternatives considered: putting cloexec into `:na-unix-datagram` (another file and another reason: a sibling class states the
 descriptors' reason); taking the two programs out of the AOT check's universe (then no tier would run them); a `:weekly` key read by every
 rotation of the map (oi-check would have lost them nightly too).
+
+## 2026-11-29 — doc/v2-record/ and doc/v3-record/ removed from next (the user)
+
+The user asked whether doc/gate-diet/, doc/v2-record/ and doc/v3-record/ were still useful. doc/v2-record/ and doc/v3-record/ (refresh.sh and
+changes.tsv each, a few KB) generated the frozen "REAP v2's divergences" and "REAP v3's divergences" tables of doc/FULL-SUPPORT-SURVEY.md (v2's
+script already refused to run); both milestones are tagged, so they are removed from next and live at `arbace-reaps-3-crops-v2` and
+`arbace-reaps-4-crops-v1` (the survey's two passages now say so, with the `git show` that gives them back). doc/gate-diet/costs-2026-11-13.tsv
+is kept: night 13's measured cost per gate step, the data doc/GATE-DIET-SURVEY.md's decisions rest on (the user's choice "Remove v2/v3-record,
+keep gate-diet"). Alternatives offered: remove all three; keep all three.
