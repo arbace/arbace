@@ -13806,8 +13806,13 @@ lost but the known timeout cpp2a/concepts-pr67774.C), b2 at `a777f054c` (1,064 f
 (833 files: 0 lost but three timeouts), and `final` at `d5b584e84` (991 files, 5 threads, under a host load near 50: 55 candidates
 pass; 0 recorded passes lost but five timeouts at the 300 s cap -- cpp0x/udlit-suffix-neg.C, cpp1z/constexpr-asm-3.C,
 cpp2a/concepts-pr67774.C, diagnostic/missing-header-pr110164.C, lookup/missing-std-include-3.C -- rerun as `t1`, below; each such file
-read alone at the head in 95 to 115 s, as at the base); none of cpp-sema-rest's 73 rows lost; the dg negative control
-(dr2082-vs-dr1423), in `final`, fails as it must. Probes per rule (.tmp/p/) and the dm tool against the base `dbd34578d`
+read alone at the head in 95 to 115 s, as at the base; `t1`, 2 threads: four pass, concepts-pr67774.C a timeout again under a
+host load near 70); none of cpp-sema-rest's 73 rows lost; the dg negative control (dr2082-vs-dr1423), in `final`, fails as it must.
+After the merge of mac/next, `final2` at `2d979582d` (1,037 files: `final`'s and cpp-sema-inst's, cpp-read-tail2's and -tail3's
+lists, 5 threads, the host's load 70 to 135): the 50 rows pass, every row of the other three lists passes but
+coroutines/pr104051-0.C, and the recorded passes lost are seven timeouts at the 300 s cap alone (pr104051-0.C, cpp0x/initlist92.C,
+udlit-suffix-neg.C, cpp1z/constexpr-asm-3.C, cpp2a/concepts-pr67774.C, diagnostic/missing-header-pr110164.C,
+lookup/missing-std-include-3.C: the load's, for the integration's run); the control fails as it must. Probes per rule (.tmp/p/) and the dm tool against the base `dbd34578d`
 (.tmp/base, .tmp/bin/dmb) for the explicit-object and unavailable recorded passes (no difference).
 
 Left (read, not done): cpp1y/static_assert3.C (a static_assert's __is_empty and noexcept conditions, which sassert-unsure-node? leaves
