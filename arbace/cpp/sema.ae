@@ -1266,6 +1266,15 @@
         (cx-subst-fail! "incomplete type '" (:name c) "' used in nested name specifier")
         (throw (ex-info (str "codegen: incomplete type '" (:name c) "' used in nested name specifier") {:codegen/refused :incomplete :cx/scope-type true}))))))
 
+(defn- cx-header-known?
+  "cpp-last-d (the checker): whether the header's class `c` is known whole: a class template's specialization whose definition is
+  surely the one instantiated and whose declaration dropped nothing (template.ae's cx-known-instance!, :cx-known), each base so
+  too or no header's -- so that a name it does not declare is surely not a member ([class.member.lookup]/1-2), as of a main file's
+  class."
+  [c]
+  (boolean (and c (:complete c) (not (:defining c)) (or (not (:header c)) (and (:cx-known-if c) ((requiring-resolve 'arbace.cpp.template/cx-known?) c)))
+                (every? #(cx-header-known? (abi/cls (:cls %))) (:bases c)))))
+
 (defn- cx-no-type-named!
   "cpp-tpl2 (the checker): the refusal of a qualified name of the type `nm` that the complete class `t` (its bases complete, no
   dependent argument, no header's) does not declare as a type ([temp.res.general]/3, [class.member.lookup]): in a function
@@ -1280,7 +1289,10 @@
                (not (some #(= :type (:e (second %))) (class-lookup (:id (abi/unq t)) nm false))))
       (throw (ex-info (str "codegen: no type named '" nm "' in '" (:name c) "' (its declaration's error reported)")
                       {:codegen/refused :subst :cx/sure-drop true})))
-    (when (and (checking?) c (:complete c) (not (:defining c)) (not (:header c)) (not (dt-dependent? (:targs c)))
+    ;; (cpp-last-d: a header's class known whole too, cx-header-known?: cpp1z/class-deduction14.C's guide returning
+    ;; `container<typename std::iterator_traits<Iter>::value_type>` for Iter = int, iterator_traits<int> and its base
+    ;; __iterator_traits<int> empty, the guide a sure drop)
+    (when (and (checking?) c (:complete c) (not (:defining c)) (or (not (:header c)) (cx-header-known? c)) (not (dt-dependent? (:targs c)))
                ;; (cpp-sema-tmpl: not an instance whose definition refused, its member's error reported at the member: the name
                ;; missing is that error's cascade, no substitution failure of its own; cpp0x/variadic112.C's B<A>::type)
                (not (:cx-inst-refused c)) (not (contains? (:cx-bad-names c) nm))
@@ -3664,9 +3676,18 @@
           (when cid (abi/update-cls! cid update :methods (fnil conj []) id))
           (swap! *order* conj [:fn id])
           ;; a defaulted <=> declares a defaulted == alongside it ([class.compare.default]/5)
+          ;; (cpp-last-d: "except that the return type is replaced with bool": a written comparison category type too, and a
+          ;; trailing return type dropped; before, `std::strong_ordering operator<=>(...) = default` declared an == returning
+          ;; strong_ordering, deleted by [class.compare.default]/1; cpp2a/spaceship-synth9.C)
           (when (and cid (:explicitlyDefaulted n) (= "operator<=>" nm)
+                     (not (and (checking?) (:cx-decl-eq (abi/cls cid))))
                      (not (some #(= :fn (:e %)) (.get ^java.util.HashMap (:names home) "operator=="))))
-            (declare-fn! scope (assoc n :name "operator==" :type {:qualType (str/replace (str qt) #"^\s*auto\b" "bool")})))))
+            (declare-fn! scope (assoc n :name "operator==" :type {:qualType (if (checking?)
+                                                                              (-> (str qt)
+                                                                                  (str/replace #"^\s*(?:decltype\s*\(\s*auto\s*\)|auto)\b" "bool")
+                                                                                  (str/replace #"\s*->\s*[^()]*$" "")
+                                                                                  (str/replace #"^[^()]*?(?=\s*\()" "bool"))
+                                                                              (str/replace (str qt) #"^\s*auto\b" "bool"))})))))
     (when defer (upd-fn! id assoc :trailing-defer [rps rc]))
     ;; (cpp-rt-own3, DECISION cpp-rt-own2-2 (a): a templated member function's trailing requires-clause mangled after its
     ;; parameters, as clang 23 does, its types resolved in its class's constraint scope: :tq; a function template's is its
@@ -4661,6 +4682,17 @@
                                          (contains? (:dep-bases (abi/cls id)) bi) (assoc :dependent true)))))
       ;; (queue 463, the checker: the class's definition, where an implicitly deleted special member's reason is reported)
       (when (and (checking?) (:range n)) (abi/update-cls! id assoc :cx-node {:range (:range n)}))
+      ;; (cpp-last-d, the checker: [class.compare.default]/5, whether the class definition explicitly declares an == operator
+      ;; function -- a member or a friend, not a template ([over.oper]/1) --, anywhere in it: a defaulted <=> declares one
+      ;; implicitly only when it does not; before, any operator== already in the class's scope or, for a friend, in the
+      ;; namespace -- another class's -- decided)
+      (when (checking?)
+        (abi/update-cls! id assoc :cx-decl-eq
+                         (boolean (some (fn [k] (case (:kind k)
+                                                  "CXXMethodDecl" (= "operator==" (:name k))
+                                                  "FriendDecl" (some #(and (#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (= "operator==" (:name %))) (:inner k))
+                                                  false))
+                                        (:inner n)))))
       (cx-base-type-access! scope id n) ; (queue 506: a base-specifier's names in the derived class's context)
       ;; (round 54, the checker: [class.mi]/3, a class named twice as a direct base: reported at the class, the later one dropped)
       (when (checking?)
@@ -8873,6 +8905,19 @@
         (some (fn [b] (ce-mutable-member (:cls b) (inc depth))) (:bases c))
         (some (fn [fl] (let [t (abi/unq (:ty fl))] (when (and (abi/class? t) (not (:mutable fl))) (ce-mutable-member (:id t) (inc depth))))) (:fields c)))))
 
+(defn- ce-scalar-subobject?
+  "cpp-last-d: whether a copy of an object of type `t` reads a scalar: a scalar, or a class (no union) or array (of a known non-zero
+  bound) with a non-static data member, base or element that does; a reference member or a union not judged (false)."
+  [t]
+  (let [u (abi/unq t)]
+    (cond (abi/ref? t) false
+          (abi/arr? u) (boolean (and (:n u) (pos? (long (:n u))) (ce-scalar-subobject? (:of u))))
+          (abi/class? u) (let [c (abi/cls (:id u))]
+                           (boolean (and c (:complete c) (not (:union c))
+                                         (or (some #(ce-scalar-subobject? {:k :class :id (:cls %)}) (:bases c))
+                                             (some #(and (not (:static %)) (ce-scalar-subobject? (:ty %))) (:fields c))))))
+          :else (abi/scalar? u))))
+
 (defn- ce-init
   "CP378 (a): the value an initializer (init-for's) gives an object, a reference or a parameter of type `t` (nil: the
   initializer's own expression's type)."
@@ -8897,7 +8942,17 @@
               ;; constant: GCC's "mutable 'S::n' is not usable in a constant expression"; cpp0x/constexpr-mutable2.C)
               (when (and (checking?) cls? (= :var (:op (:e i))) (not (contains? env (:id (:e i)))))
                 (when-let [[c f] (ce-mutable-member (:id u) 0)]
-                  (ub! (:e i) "mutable '" c "::" f "' is not usable in a constant expression")))
+                  (ub! (:e i) "mutable '" c "::" f "' is not usable in a constant expression"))
+                ;; (cpp-last-d, the checker: [expr.const]/5.9 with [class.copy.ctor]/14, the trivial copy's memberwise reads are
+                ;; lvalue-to-rvalue conversions of the source's subobjects: a variable not usable in constant expressions
+                ;; ([expr.const]/4: of class type, one declared constexpr alone) whose lifetime began outside the evaluation,
+                ;; a class with a scalar subobject to read, is none -- at the evaluation's top, GCC's "the value of 'x' is not
+                ;; usable in a constant expression"; cpp2a/spaceship-synth9.C's `x == x` of a consteval operator== taking X by value)
+                (let [v (var* (:id (:e i)))]
+                  (when (and v (:name v) (not (:constexpr v)) (not (:cx-constexpr v)) (not (abi/ref? (:ty v)))
+                             (#{:global :local :static-local :member-static :param} (:storage v))
+                             (ce-scalar-subobject? u))
+                    (ce-top-sure! "the value of '" (:name v) "' is not usable in a constant expression"))))
               (ce-glvalue (:e i) env))
       :zero (if u (ce-zero-of u) 0)
       ;; (cpp-vec: a vector from a braced list, its lanes' values and zeros to its length, as an array's)
@@ -14692,7 +14747,9 @@
   (when (and (checking?) (seq args) (:name callee) (not (:qualified callee)) (not (:obj callee)))
     (let [f (when-let [i (:fn-id ctx)] (fnd i))
           nm (:name callee)]
-      (when (and f (:tinst f) (not (:cls f)) (not (:this-type ctx))
+      (when (and f (or (and (:tinst f) (not (:cls f)) (not (:this-type ctx)))
+                       ;; (cpp-last-d: a lambda's call operator in such a specialization, :cx-lam-tinst)
+                       (some-> (:cls f) abi/cls :cx-lam-tinst))
                  (seq (filter #(#{:fn :tmpl} (:e %)) (binding [*cutoff* Long/MAX_VALUE] (lookup (:scope ctx) nm))))
                  (when-let [nss (sure-assoc-nss args)] (not (declared-in? nss nm))))
         (fail :adl "call to function '" nm "' that is neither visible in the template definition nor found by argument-dependent lookup"))
@@ -15275,6 +15332,14 @@
                  (try ((:call-candidates @hooks) ctx {:op :fnset :fns [] :name nm :tmpls mtmpls :obj l} more)
                       (catch arbace.lang.ExceptionInfo _ nil)))
         members (when lc (concat (second (method-set-of lc nm)) mspecs))
+        ;; (cpp-last-d, the checker: [over.match.oper]/3.4.3-3.4.4 (C++20), a relational operator's rewritten candidates are the
+        ;; non-rewritten candidates of x <=> y and, reversed, of y <=> x: the qualified lookups of T1::operator<=> and
+        ;; T2::operator<=> are made whichever candidate wins, each, ambiguous among bases' members, ill-formed
+        ;; ([class.member.lookup]/6, class-lookup's error; GCC's "request for member 'operator<=>' is ambiguous");
+        ;; cpp2a/spaceship-sfinae3.C's `u < v` of C : A, B, A's operator< the best)
+        _ (when (and (checking?) (#{"<" ">" "<=" ">="} o) (= 2 (count args)) (>= (long *cxx-year*) 20))
+            (doseq [a args :let [cid (class-id (:ty a))] :when (and cid (some-> (abi/cls cid) :complete))]
+              (class-lookup cid "operator<=>")))
         found (let [acls (adl-classes args)]
                 (filter #(friend-visible? acls %)
                         ;; (cpp-sema-inst (6): [over.match.oper]/3.2, the non-member candidates' unqualified lookup ignores all member
@@ -16288,6 +16353,14 @@
         _ (swap! abi/*classes* assoc id (cond-> {:id id :name nil :mname mname :dollar-key (when-not ul? [:fn (:fn-id ctx)]) :path path :scope cs :fields [] :bases [] :outer (:scope ctx) :lambda true}
                                           ;; (cpp-p2564: the lambda-expression's place, cx-main-fn?)
                                           (and (checking?) (:range n)) (assoc :cx-lambda-node {:range (:range n)})
+                                          ;; (cpp-last-d, the checker: in a non-member function template's specialization, or in a lambda
+                                          ;; of one, the compound-statement is the template's own ([temp.res.general]/1, [expr.prim.lambda.closure]/?
+                                          ;; the closure's call operator defined by the lambda-expression where it appears): its dependent names'
+                                          ;; unqualified lookup at the template's definition, [temp.dep.candidate]/1 with [over.match.oper]/3.2 --
+                                          ;; the enclosing body's cutoff, analyze-fn!'s, and adl-not-found!'s rule; lookup/operator-1.C's `!x`)
+                                          (and (checking?) encl-f (or (and (:tinst encl-f) (not (:cls encl-f)))
+                                                                      (some-> (:cls encl-f) abi/cls :cx-lam-tinst)))
+                                          (assoc :cx-lam-tinst true :cx-lam-cutoff (long *cutoff*))
                                           ;; (cpp-rt-own2: the parameters, mangled in the enclosing name's substitutions, abi's part-name)
                                           ul? (assoc :ul [ps k])))
         fid (next-id)
@@ -16359,7 +16432,7 @@
                 (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
                 (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm))))))))))
-        body-s (binding [*cutoff* Long/MAX_VALUE] (stmt lctx body))
+        body-s (binding [*cutoff* (if (checking?) (long (or (:cx-lam-cutoff (abi/cls id)) Long/MAX_VALUE)) Long/MAX_VALUE)] (stmt lctx body))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
         _ (upd-fn! fid #(-> % (assoc-in [:ty :ret] ret) (assoc :params pids :tbody body-s :nrvo (nrvo-var body-s) :statics @(:statics lctx))))
@@ -17166,6 +17239,14 @@
                                 :else (fail :expr "a builtin expression " (node-text n))))
                         (fail :expr "a builtin expression " (node-text n))))))
     "TypeTraitExpr" (let [t (or (:_text n) (node-text n))
+                          ;; (cpp-last-d, the checker: GCC's __is_deducible (template, type) -- the GCC manual's "Type Traits": its
+                          ;; template a class template or an alias template -- of an unqualified name that names functions or
+                          ;; function templates alone, no class or alias template: GCC's "'f' is not a class or alias template";
+                          ;; ext/is_deducible1.C)
+                          _ (when-let [[_ nm] (when (checking?) (re-find #"^\s*__is_deducible\s*\(\s*([A-Za-z_]\w*)\s*," t))]
+                              (let [es (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil))]
+                                (when (and (seq es) (every? #(or (= :fn (:e %)) (and (= :tmpl (:e %)) (= :fn (:tk %)))) es))
+                                  (fail :trait "'" nm "' is not a class or alias template (__is_deducible)"))))
                           v (if-let [h (:trait-text @hooks)] (h (:scope ctx) t) (fail :expr "a type trait"))]
                       (when (map? v) (fail :expr "a dependent type trait " t))
                       {:op :int :v (long v) :ty (if (re-find #"^\s*__(is|has|reference)_" t) abi/bool* abi/ulong*) :cat :pr})
@@ -18959,7 +19040,17 @@
   "The type `t` with its auto deduced from the initializer `e` ([dcl.type.auto.deduct]: a plain auto drops references,
   top-level cv-qualifiers and decays; auto& keeps the initializer's cv; auto&& is a forwarding reference); with `scope`
   (the checker) a constrained placeholder's constraint checked too (placeholder-check!)."
-  ([t e scope what node] (let [d (deduce-auto t e)] (placeholder-check! scope t d what node) d))
+  ([t e scope what node] (let [d (deduce-auto t e)]
+                           ;; (cpp-last-d, the checker: [dcl.type.auto.deduct]/4, a variable's placeholder deduced as U from a call whose
+                           ;; argument is the initializer: an expression of type void is no argument, the deduction fails, the declaration
+                           ;; ill-formed -- GCC's "'void t' has incomplete type", at the declaration's name, not where the initializer's
+                           ;; analysis left off (a callee's deduced return type); cpp1y/auto-fn27.C's `auto t = foo (J::K (), 0);` of foo's
+                           ;; deduced void. A return statement's void operand deduces void, [dcl.type.auto.deduct]/3: not here)
+                           (when (and (checking?) (= "initializer" what) (= :auto (:k t)) (map? d) (abi/void? (abi/unq d)) (map? node) (= "VarDecl" (:kind node)))
+                             (throw (ex-info (str "codegen: 'void " (:name node) "' has incomplete type (unable to deduce 'auto' from an expression of type 'void')")
+                                             {:codegen/refused :deduce
+                                              :cx/node (if (get-in node [:loc :offset]) (assoc-in node [:range :begin] (merge (get-in node [:range :begin]) (:loc node))) node)})))
+                           (placeholder-check! scope t d what node) d))
   ([t e]
   ;; (cpp-read-indep, the checker: [dcl.type.auto.deduct]/4 with [temp.deduct.call]/6, a placeholder deduced from an overload set
   ;; of several functions, none a template, deduces nothing: GCC's "unable to deduce 'auto' from 'f'", cpp0x/lambda/lambda-deduce2.C's
@@ -18996,7 +19087,8 @@
                                (when-let [h (:single-spec @hooks)] (h e)))]
                     (if (and (:cls (fnd f)) (not (:static (fnd f)))) e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
                     e)
-                et (if (abi/class? (abi/unq (:ty e))) (abi/unq (:ty e)) (abi/unq (:ty (rv e))))] (cond-> et (:c t) (assoc :c true) (:v t) (assoc :v true)))
+                et (if (abi/class? (abi/unq (:ty e))) (abi/unq (:ty e)) (abi/unq (:ty (rv e))))]
+            (cond-> et (:c t) (assoc :c true) (:v t) (assoc :v true)))
     :ref (let [e (cx-fnset-lv e)] (assoc t :to (if (= :auto (:k (:to t))) (cond-> (:ty e) (:c (:to t)) (assoc :c true)) (deduce-auto (:to t) e))))
     :rref (if-let [e (when (and (= :auto (:k (:to t))) (= :fnset (:op e))) (let [x (cx-fnset-lv e)] (when (not= x e) x)))]
             (abi/lref (:ty e))
@@ -20608,7 +20700,7 @@
               ;; (cpp-sema-rest5, the checker: a lambda's call operator with an explicit object parameter, its captures named
               ;; through that parameter, [expr.prim.lambda.capture]/11 with [over.call.func]/? (P0847R7): entity-expr's :capfield)
               (and (checking?) glam (:xobj-static f) (first pids)) (assoc :xobj-self (first pids)))]
-    (binding [*cutoff* (cond glam (long (:glam-cutoff (abi/cls cls))) cls Long/MAX_VALUE :else (max (long cut) (long (or (:_b (:body f)) 0))))
+    (binding [*cutoff* (cond glam (long (:glam-cutoff (abi/cls cls))) cls (if (checking?) (long (or (:cx-lam-cutoff (abi/cls cls)) Long/MAX_VALUE)) Long/MAX_VALUE) :else (max (long cut) (long (or (:_b (:body f)) 0))))
               *src* (or (:src f) *src*)]
       (let [trace (fn [g] (if (System/getenv "CPP_HDR_TRACE")
                             (try (g) (catch arbace.lang.ExceptionInfo e
