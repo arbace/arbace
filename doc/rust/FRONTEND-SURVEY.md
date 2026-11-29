@@ -6429,3 +6429,34 @@ equal (17 differ, 22 refused); alloc's: L2 192 of 206 -> **206 of 218**, items 2
 of small arrays passed as integers (from_le_bytes, repeat_u8), ptr::metadata's call order in get_unchecked, slice_get_unchecked,
 io_slice's cfg_select!-chosen module (no module file in core's list), run_utf8_validation's macro-hygiene `index += 1`, alloc's
 CString spec_new_impl (v0 of [:err ""]).
+
+### Slice 12c: core's and alloc's units after the caller classification (queue 600c)
+
+On 6a7ac0422 (std's slice 12 merged), core and alloc exported again (--add) and measured before any fix: unchanged (abort.rs
+3,381; core 121, alloc 72). The classification (/root/arbace-mac/.tmp/q600c/scripts/blockers.ae: each rustc define of core and
+alloc in abort.rs's closure by its compare status, each absent one attributed to its nearest compared or foreign callers) put
+core's absent ones behind Filter::count and Map::fold ("a closure or opaque type": 600d's core_check fix, 20), std's callers and
+slice_index_fail; alloc's behind custom_owner_from_box (a nested generic fn's symbol without its arguments: 600d's, a stale
+cached interface), Vec::extend and Vec::extend_from_slice (21-22 each). Fixes, one shared commit each: lower-intrinsics'
+slice_get_unchecked (passes); a library instance's const parameters and repeat counts at its arguments (mono's const-param-at,
+build-run's reprint: as_chunks::<4>, skip_search, escape's `[x; N]`); typeck: the crate's own ADT's trait impls in another
+module file (vec/spec_extend.rs' SpecExtend for Vec), winnowing by specialization in impls-for (`SpecExtend<&'a T, I>` over the
+blanket and TrustedLen impls), a projection clause normalized on (`<<I as IntoIterator>::IntoIter as Iterator>::Item` to the
+where clause's `&'a T`), Sized kept in clauses-entail? (SpecWriteFmt's Sized impl specializes the ?Sized one); build-run's
+eval-promoted: a slice's length (PtrMetadata, `<[T]>::len`: fmt::num's BASE), RuntimeChecks as the compile-time machine answers
+them, the unchecked shifts (repeat_u16: SKIP_BYTES); core-check: a constant's promoteds exported (UTF8_CHAR_WIDTH's); expand:
+virtual-cause walked on through a site in the virtual file to the outermost call, and a site of root tokens at their place (117
+of core's exported bodies had caller locations beyond their file's end: fmt::num's, convert::num's, the num and atomic macros',
+slice::iter's, slice_index_fail's); codegen: mono reachability folds a local's switch only when a constant's use assigns it
+(rustc's try_const_mono_switchint: `_1 = UbChecks()` leaves the precondition_check arm codegened), and a PassMode::Cast argument
+spilled to a scratch of the cast's alignment and loaded (codegen_argument: from_le_bytes, repeat_u8, fmt::write); and
+lib-unit-iface-extra.txt gains slice/sort/shared/smallsort.rs (quicksort's `T::small_sort_threshold()`, std's sorts). Alloc's
+cached native interface was regenerated (backup /root/arbace-mac/.tmp/q600c/bak/alloc-1123). Core's unit: L2 468 -> **495 of 530**
+callees equal, items 236 -> **262 of 275**; alloc's L2 206 of 218 -> **245 of 263**, items 21 of 25; no define of the earlier own
+tree lost; both crossed controls differ. The own tree 5,685 -> 5,777 own defines (read back equal, both controls differ).
+**abort.rs 3,381 -> 3,298 rustc's of 8,935**: core 121 -> 77, alloc 72 -> 33 (eval/std.rs 3,981 -> 3,891). Left: Filter::count and
+Map::fold (600d's 5855a4215, with the merge); slice_index_fail's four `do_panic`s, whose def paths carry no value-namespace
+disambiguator (`do_panic` 0..3 all printed `do_panic`: a path format change for export keys and mono's def-key); `char::MAX_LEN_UTF8`
+as an array length outside char/methods.rs' run (the interface has no value of an inherent impl's constant); align_to_offsets'
+generic inline const; from_utf8_lossy's and to_uppercase's extra goto block (a StorageDead's join block rustc keeps); bstr's and
+grow_impl_runtime's alloca order; alloc's Box::from_non_null and Vec::append_elements not exported yet.
