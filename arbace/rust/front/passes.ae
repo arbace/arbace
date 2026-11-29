@@ -1909,3 +1909,57 @@
                        needs-drop? (into [{:cleanup true :stmts [] :after-dbg [] :term (list 'drop (mk-place 1 []) 4 '(terminate "cleanup") false nil)}
                                           {:cleanup true :stmts [] :after-dbg [] :term '(resume)}]))}
             simplify-cfg abort-unwinding-calls add-call-guards)))))
+
+(defn- trivially-pure-clone-copy?
+  "Ty::is_trivially_pure_clone_copy: a type whose Clone is a copy InstSimplify may make (bool, char, !, the numbers, a function
+  item, a shared reference, a raw pointer; an array of such, a tuple of at most three)"
+  [t]
+  (case (when (vector? t) (first t))
+    (:bool :char :never :int :uint :float :fndef :ptr) true
+    :ref (not (nth t 2))
+    :array (trivially-pure-clone-copy? (second t))
+    :tuple (and (<= (count (second t)) 3) (every? trivially-pure-clone-copy? (second t)))
+    false))
+
+(defn clone-shim
+  "queue 600d (C6 L2): Clone::clone's CloneShim for T (compiler/rustc_mir_transform/src/shim.rs' build_clone_shim, then
+  make_shim's passes), `_1: &T`: a function item's or pointer's copy_shim (`_0 = copy (*_1)`); a closure's or tuple's
+  tuple_like_shim over FIELD-TYS (the upvars' or the fields' types): bb0 a goto to the first clone, bb1 the resume, bb2 the
+  return, then clone_fields' blocks, each field's `_k = &(*_1).i; _0.i = <Ti as Clone>::clone(move _k)` unwinding to the drop
+  of the fields cloned before it. Then RemoveNoopLandingPads (no instance facts: a drop is no nop), SimplifyCfg, InstSimplify's
+  simplify_primitive_clone (a trivially pure clone copy's call `_0.i = copy (*_k)` and a goto), AbortUnwindingCalls,
+  CriticalCallEdges"
+  [t field-tys]
+  (let [ty build/ty-form rt [:ref [:re-erased] false t]
+        base {:name (str "closure_shim clone " (pr-str t)) :args 1 :ret (ty t)
+              :locals [{:mut true :scope 0 :ty (ty t)} {:mut false :scope 0 :ty (ty rt)}]
+              :local-tys [t rt] :scopes [[nil nil nil nil false]] :debug []}
+        blk (fn [term & [cleanup stmts]] {:cleanup (boolean cleanup) :stmts (vec stmts) :after-dbg [] :term term})]
+    (if (nil? field-tys)
+      (-> base (assoc :blocks [(blk '(return) false [(list 'assign (mk-place 0 []) (list 'use (list 'copy (mk-place 1 [(list 'deref)]))))])]))
+      (let [n (count field-tys)
+            fcall (fn [ft] (let [f [:fndef "core::clone::Clone::clone" [ft]]] (list 'const (build/fn-const-text f) (ty f) '(zst))))
+            ;; clone_fields: field i's clone block 3+2i, its drop's cleanup block 4+2i; each clone unwinds to the previous drop
+            ;; (the first to bb1's resume), each drop to the one before it
+            fields (vec (mapcat (fn [i ft]
+                                  (let [r (+ 2 i) dest (mk-place 0 [(list 'field i (ty ft))]) unwind (if (zero? i) 1 (+ 2 (* 2 i)))]
+                                    [(blk (list 'call (fcall ft) [(list 'move (mk-place r []))] dest (+ 5 (* 2 i)) (list 'cleanup unwind)) false
+                                          [(list 'assign (mk-place r []) (list 'ref :shared (mk-place 1 [(list 'deref) (list 'field i (ty ft))])))])
+                                     (blk (list 'drop dest unwind '(terminate "cleanup") false nil) true)]))
+                                (range) field-tys))
+            refs (for [ft field-tys] [:ref [:re-erased] false ft])
+            b (-> base
+                  (update :locals into (for [r refs] {:mut false :scope 0 :ty (ty r)}))
+                  (update :local-tys into refs)
+                  (assoc :blocks (-> [(blk (list 'goto 3)) (blk '(resume) true) (blk '(return))] (into fields) (conj (blk '(goto 2))))))
+            pure (set (for [ft field-tys :when (trivially-pure-clone-copy? ft)] (fcall ft)))
+            prim (fn [body]
+                   (update body :blocks
+                           (fn [bs] (mapv (fn [b] (let [t (:term b)]
+                                                    (if (and (seq? t) (= "call" (k t)) (pure (nth t 1)) (nth t 4))
+                                                      (let [[_ _ [arg] dest target] t]
+                                                        (-> b (update :stmts conj (list 'assign dest (list 'use (list 'copy (mk-place (place-local (second arg)) [(list 'deref)])))))
+                                                            (assoc :term (list 'goto target))))
+                                                      b)))
+                                          bs))))]
+        (-> b remove-noop-landing-pads simplify-cfg prim abort-unwinding-calls add-call-guards)))))
