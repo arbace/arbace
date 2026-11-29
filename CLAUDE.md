@@ -572,7 +572,11 @@ Prior art:
   slot taking only a job declared at most `HEAVY_LOCK_SMALL_GIB`, else the file `big.lock.small_gib`, else 8; 16 since
   2026-11-26, the user; since the evening of 2026-11-26 (the user) two slots again, each job in a cgroup v2 group of its own whose
   memory.max is 125% of its declaration (`HEAVY_LOCK_CAP_PCT`), the memory rule counting every job at its cap; the cgroup2 mount is by hand,
-  for the boot, `HEAVY_LOCK_CGROUP=0` without) and the
+  for the boot, `HEAVY_LOCK_CGROUP=0` without; since 2026-11-29 (the user: "more lock slots") N slots, `big.lock.K` for K of 2..N, N
+  `HEAVY_LOCK_SLOTS`, else `big.lock.slots` (4 on the host), else 2, read on every look, the lowest free slot taken, a job alone only when
+  every other slot is free, backfill and the memory rule over every holder, one look at a time under `big.lock.admit`, the two-slot
+  version's waiters (a state, no `.v-` mark) able to over-admit beside slots 3..N until they run out; doc/GATE-SURVEY.md, "As built: N
+  slots") and the
   gate itself does not (a caller that holds the lock sets `GATE_HEAVY_CMD=env`, else the gate waits for it),
   the `:heavy :inner` ones not: their tools take the lock around their heavy process alone (since GT5,
   GTS31 (b), `bin/lib/heavy.bash`: `bin/j2g`, repr/go's native reader and converter, repr/java's corpus

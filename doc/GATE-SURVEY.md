@@ -5295,3 +5295,32 @@ Tested by `test/gate/heavy-lock-test.bash` (seconds, sleep jobs on a scratch loc
 that would fit does not pass it; FIFO of five with room for one; a dead ticket and state file removed; plain flock beside a
 slot-2 ticket, and waiting for a slot-1 one; and the one-slot version (`903b053e4`'s file) holding, waiting at the head, and
 queued after a new holder.
+
+## As built: N slots (branch `hl-slots-1129`, 2026-11-29)
+
+The user (2026-11-29): "up to 8 agents and more lock slots"; the host (64 cores, 62 GB) sat at load 10 with 46 GB free
+while jobs queued behind two slots. `bin/heavy-lock` takes N slots: `HEAVY_LOCK_SLOTS`, else the file `LOCK.slots`, else 2,
+now read again on every look (a change reaches the waiters already queued); slot 1 is `big.lock` (plain `flock big.lock`
+users still hold it), slot k `big.lock.k`. A ticket at its turn takes the lowest free slot; it runs alone, with no memory
+rule, only when every other slot is free, else the memory rule holds with every other holder's unreached need counted at
+its cap (state files' STATE is the slot, 1..N). Backfill is the same rule over N slots: a later ticket passes the waiting
+head only when no earlier waiting ticket fits at its cap, and only beside a holder; the earlier waiters are checked again
+against the room `fits()` found, after the slot is taken (a holder ending during the look let a later ticket pass a head
+that then fitted). One look at a time: a flock on `LOCK.admit` covers a look from reading the queue to the state written
+(without it two tickets taking two free slots at once each found the memory free of the other). The job holds its own
+slot's descriptor alone (`ARBACE_HEAVY_SLOT` 1..N); `--queue` lists the tickets, then every free slot. Unchanged: one slot
+with its small second slot, the one-slot version's tickets, the cgroup caps.
+
+The transition: each ticket now writes a mark, `LOCK.queue/.v-TIME-PID`, before its state, so a ticket with a state and no
+mark is the two-slot version's (the waiters queued when the file was replaced, bash keeping the old file open, and any
+worktree whose `bin/heavy-lock` predates this). Such a waiter takes slot 1 or 2 alone, reads a holder of slot 3..N ahead of
+it as a one-slot ticket (it then leaves slot 1), counts only slots 1 and 2's holders in its memory rule and runs alone when
+those two are free: beside holders of slots 3..N it can over-admit, until the old waiters run out. The new file counts its
+holders as any other and lets an earlier two-slot waiter stop a backfill only when slot 1 or 2 is free to it.
+
+Deployed with `big.lock.slots` 4; the memory rule still gates admission, and the user's memory watchdog stays on. Tested by
+`test/gate/heavy-lock-test.bash`'s cases 9-14 (the earlier cases unchanged, at two slots): three jobs at once at three
+slots; four at once at four, each holding its slot's descriptor alone, and `--queue`'s free slots; a head held out by slot
+3's holder's unreached need with slot 4 free, a later ticket backfilling into slot 4; backfill at three slots past a head
+that fits only raw; FIFO with room for one beside two holders; a two-slot waiter (`f9374cfdf`'s file) passed into slot 3,
+then run in slot 1. Each fails on `f9374cfdf`'s file (`HEAVY_LOCK_TEST_HL`).

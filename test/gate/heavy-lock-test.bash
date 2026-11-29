@@ -1,5 +1,6 @@
 #!/bin/bash
-# The host's big lock's two slots (bin/heavy-lock, 2026-11-23, doc/GATE-SURVEY.md "As built: the big lock's two slots"), on a
+# The host's big lock's slots (bin/heavy-lock, 2026-11-23, doc/GATE-SURVEY.md "As built: the big lock's two slots", "As built:
+# N slots"), on a
 # scratch lock under $TMPDIR/heavy-lock-test (ARBACE_HEAVY_LOCK), never the host's, with sleep jobs and MemAvailable's
 # stand-in HEAVY_LOCK_MEMAVAIL_KIB:
 #   1. two jobs run at once, a third waits for one of them; --queue names the slots and the waiter;
@@ -12,7 +13,19 @@
 #      with an old ticket at the head waiting for slot 1, a later ticket takes slot 2, never slot 1, and the old one gets slot 1;
 #      an old ticket after a new holder runs when it ends;
 #   7. one slot (LOCK.slots 1, the user, 2026-11-25): a big ticket does not run beside a holder, a small one (at most
-#      HEAVY_LOCK_SMALL_GIB) does, in slot 2, and a small one behind a big waiter backfills beside the holder.
+#      HEAVY_LOCK_SMALL_GIB) does, in slot 2, and a small one behind a big waiter backfills beside the holder;
+#   8. the per-job memory cap (cgroup v2);
+#   N slots (2026-11-29, the user: "more lock slots"):
+#   9. three slots (LOCK.slots 3): three jobs at once in slots 1, 2, 3, a fourth waits; --queue names the three slots;
+#  10. four slots (HEAVY_LOCK_SLOTS 4 over the file's 2): --queue names the free slots, four jobs at once, each holding its
+#      own slot's descriptor alone, a fifth waits;
+#  11. the memory rule at four slots counts every holder: a head that would fit but for slot 3's holder waits with slot 4
+#      free, and a later small ticket backfills into slot 4;
+#  12. backfill at three slots past a head that fits only raw, not at its cap (cgroup v2; skipped without);
+#  13. FIFO at four slots with room for one job beside two holders: five waiters run in order, one at a time, beside them;
+#  14. the two-slot version's waiters (the file at f9374cfdf): with slots 1 and 2 held, a later ticket passes an old waiter
+#      that fits into slot 3; --queue marks the old ticket; the old one runs when slot 1 frees.
+# HEAVY_LOCK_TEST_HL: another bin/heavy-lock to test (the negative proof: f9374cfdf's fails 9-14).
 # Usage: test/gate/heavy-lock-test.bash
 # gate-tests: alone (its jobs hold on each other by time)
 set -uo pipefail
@@ -23,21 +36,23 @@ rm -rf "$T"; mkdir -p "$T"
 fail=0
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
-HL=$here/bin/heavy-lock
+HL=${HEAVY_LOCK_TEST_HL:-$here/bin/heavy-lock}
 export HEAVY_LOCK_POLL=0.1
-unset ARBACE_HEAVY_HELD ARBACE_HEAVY_CMD HEAVY_LOCK_WAITS HEAVY_MEM_GIB
+unset ARBACE_HEAVY_HELD ARBACE_HEAVY_CMD HEAVY_LOCK_WAITS HEAVY_MEM_GIB HEAVY_LOCK_SLOTS HEAVY_LOCK_SMALL_GIB HEAVY_LOCK_BACKFILL
 G=1048576
 
-# a job: NAME's start and end (nanoseconds) and its slot in $T/N/log
+# a job: NAME's start and end (nanoseconds), its slot and the slot files it holds open in $T/N/log
 cat > "$T/job" <<'EOF'
 #!/bin/bash
-echo "$1 start $(date +%s%N) ${ARBACE_HEAVY_SLOT:-0} ${ARBACE_HEAVY_HELD:-}" >> "$LOG"
+fds=$(ls -l /proc/$$/fd 2>/dev/null | grep -cE 'big\.lock(\.[0-9]+)?$')
+echo "$1 start $(date +%s%N) ${ARBACE_HEAVY_SLOT:-0} ${ARBACE_HEAVY_HELD:-} $fds" >> "$LOG"
 sleep "$2"
 echo "$1 end $(date +%s%N)" >> "$LOG"
 EOF
 chmod +x "$T/job"
 at() { awk -v n="$1" -v w="$2" '$1 == n && $2 == w {print $3}' "$LOG"; }
 slot() { awk -v n="$1" '$1 == n && $2 == "start" {print $4}' "$LOG"; }
+lockfds() { awk -v n="$1" '$1 == n && $2 == "start" {print $6}' "$LOG"; }
 before() { local a b; a=$(at "$1" "$2"); b=$(at "$3" "$4"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -le "$b" ]; }
 case_dir() { D=$T/$1; mkdir -p "$D"; export LOG=$D/log ARBACE_HEAVY_LOCK=$D/big.lock; : > "$LOG"; }
 run() {  # run NAME SECONDS NEED [heavy-lock]: in the background
@@ -65,6 +80,18 @@ wait
 before A end B start && ok "2: B (20 GiB, 10 available) waited for A" || bad "2: B ran beside A: $(cat "$LOG")"
 before C start B start && before C start A end && ok "2: C (1 GiB, fits beside A) backfilled ahead of B, beside A" || bad "2: C did not backfill: $(cat "$LOG")"
 [ "$(slot B)" = 1 ] && ok "2: B ran alone in slot 1" || bad "2: B's slot $(slot B)"
+
+# 2b. the head's need at its cap (cgroup v2's memory controller; skipped without): a head whose raw need fits but whose
+#     125% does not (6 GiB, 7.5 against 10 - 2 - A's 1.25) does not cancel the backfill (2026-11-29: it did, the queue idle)
+if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+  case_dir mem-cap; export HEAVY_LOCK_MEMAVAIL_KIB=$((10 * G))
+  run A 3 1; sleep 0.3; run B 0.5 6; sleep 0.3; run C 0.3 1
+  wait
+  before A end B start && ok "2b: B (6 GiB, 7.5 at its cap) waited for A" || bad "2b: B ran beside A: $(cat "$LOG")"
+  before C start A end && ok "2b: C backfilled beside A past a head that fits only raw" || bad "2b: C did not backfill: $(cat "$LOG")"
+else
+  echo "skip 2b: no cgroup v2 memory controller at /sys/fs/cgroup"
+fi
 
 # 3. FIFO with room for one job only
 case_dir fifo; export HEAVY_LOCK_MEMAVAIL_KIB=0
@@ -131,6 +158,9 @@ unset HEAVY_LOCK_MEMAVAIL_KIB
 # 8. the per-job memory cap (cgroup v2's memory controller delegated at /sys/fs/cgroup; skipped without): a job past 125% of its
 #    declaration is killed alone, with the lock's message, while a job beside it in the other slot finishes
 if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && command -v python3 > /dev/null; then
+  # the host's own jobs' groups (a heavy job running under the host's lock) are not the test's: only a group that was not
+  # there before the case counts as left (2026-11-29: a live cppi build's group failed the case)
+  pre=$(ls /sys/fs/cgroup/arbace-lock 2>/dev/null | grep -- - | sort)
   case_dir cgroup; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 2 > "$D/big.lock.slots"
   run A 3 1
   sleep 0.3
@@ -138,11 +168,89 @@ if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && command 
   wait $X; xs=$?; wait
   [ "$xs" != 0 ] && grep -q 'passed its memory cap' "$D/stderr" && ok "8: a job past its cap (2 GiB against 1.25) was killed, with the message" || bad "8: cap: status $xs, $(cat "$D/stderr")"
   [ -n "$(at A end)" ] && ok "8: the job beside it finished" || bad "8: A: $(cat "$LOG")"
-  ls /sys/fs/cgroup/arbace-lock 2>/dev/null | grep -q -- "-" && bad "8: a job group left: $(ls /sys/fs/cgroup/arbace-lock)" || ok "8: no job group left"
+  left=$(comm -13 <(echo "$pre") <(ls /sys/fs/cgroup/arbace-lock 2>/dev/null | grep -- - | sort) | grep .)
+  [ -n "$left" ] && bad "8: a job group left: $left" || ok "8: no job group left"
   unset HEAVY_LOCK_MEMAVAIL_KIB
 else
   echo "skip 8: no cgroup v2 memory controller at /sys/fs/cgroup"
 fi
+
+# N slots (2026-11-29). The cap the memory rule reads each job at: 125% with cgroup v2's memory controller, else 100%; the
+# figures below hold at both
+cg=; grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && cg=1
+
+# 9. three slots by the file
+case_dir three; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 3 > "$D/big.lock.slots"
+run A 2 1; sleep 0.3; run B 2 1; sleep 0.3; run C 2 1; sleep 0.3; run E 0.3 1; sleep 0.4
+qs=$("$HL" --queue); wait
+before C start A end && before C start B end && ok "9: three jobs at once (C started while A and B ran)" || bad "9: C did not run beside A and B: $(cat "$LOG")"
+[ "$(slot A) $(slot B) $(slot C)" = "1 2 3" ] && ok "9: slots A 1, B 2, C 3" || bad "9: slots $(slot A) $(slot B) $(slot C)"
+before A end E start && ! before E start A end && ok "9: a fourth (E) waited for a slot" || bad "9: E did not wait: $(cat "$LOG")"
+grep -q 'slot 1 (needs' <<< "$qs" && grep -q 'slot 2 (needs' <<< "$qs" && grep -q 'slot 3 (needs' <<< "$qs" && grep -q 'waiting' <<< "$qs" \
+  && ok "9: --queue names slots 1, 2, 3 and the waiter" || bad "9: --queue: $qs"
+
+# 10. four slots by HEAVY_LOCK_SLOTS over the file's 2; --queue names the free slots; each job holds its slot's descriptor alone
+case_dir four; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)) HEAVY_LOCK_SLOTS=4; echo 2 > "$D/big.lock.slots"
+run A 2.5 1; sleep 0.4; q0=$("$HL" --queue); run B 2.5 1; sleep 0.3; run C 2.5 1; sleep 0.3; run F 2.5 1; sleep 0.3; run E 0.3 1; sleep 0.4
+qs=$("$HL" --queue); wait
+grep -q 'slot 1 (needs' <<< "$q0" && grep -q 'slot 2: free' <<< "$q0" && grep -q 'slot 3: free' <<< "$q0" && grep -q 'slot 4: free' <<< "$q0" \
+  && ok "10: --queue names slot 1's holder and the free slots 2, 3, 4" || bad "10: --queue with one holder: $q0"
+before F start A end && ok "10: four jobs at once (F started while A ran)" || bad "10: F did not run beside A: $(cat "$LOG")"
+[ "$(slot A) $(slot B) $(slot C) $(slot F)" = "1 2 3 4" ] && ok "10: slots A 1, B 2, C 3, F 4" || bad "10: slots $(slot A) $(slot B) $(slot C) $(slot F)"
+[ "$(lockfds A) $(lockfds B) $(lockfds C) $(lockfds F)" = "1 1 1 1" ] && ok "10: each job holds its own slot's descriptor alone" || bad "10: slot descriptors $(lockfds A) $(lockfds B) $(lockfds C) $(lockfds F)"
+before A end E start && ok "10: a fifth (E) waited for a slot" || bad "10: E did not wait: $(cat "$LOG")"
+for k in 1 2 3 4; do grep -q "slot $k (needs" <<< "$qs" || k=; [ -n "$k" ] || break; done
+[ -n "$k" ] && grep -q waiting <<< "$qs" && ok "10: --queue names slots 1 to 4 and the waiter" || bad "10: --queue: $qs"
+unset HEAVY_LOCK_SLOTS
+
+# 11. the memory rule at four slots counts every holder: A, B, C (4 GiB each) hold slots 1-3 with 20 available; D (6.2 GiB)
+#     fits beside A and B (18 - 8 at 100%, 18 - 10 at 125%) but not beside all three (18 - 12, 18 - 15), so it waits with
+#     slot 4 free; E (1 GiB) backfills into slot 4
+case_dir mem4; export HEAVY_LOCK_MEMAVAIL_KIB=$((20 * G)); echo 4 > "$D/big.lock.slots"
+run A 3 4; sleep 0.3; run B 3 4; sleep 0.3; run C 3 4; sleep 0.3; run D 0.3 6.2; sleep 0.3; run E 0.3 1; wait
+[ "$(slot A) $(slot B) $(slot C)" = "1 2 3" ] && ok "11: A, B, C in slots 1, 2, 3" || bad "11: slots $(slot A) $(slot B) $(slot C)"
+before A end D start && grep -q 'waiting for memory' "$D/stderr" && ok "11: D waited for memory with slot 4 free (slot 3's holder counted)" || bad "11: D: $(cat "$LOG") $(cat "$D/stderr")"
+before E start A end && [ "$(slot E)" = 4 ] && ok "11: E backfilled into slot 4 past D, beside A, B, C" || bad "11: E: $(cat "$LOG")"
+
+# 12. backfill at three slots past a head that fits only raw (cgroup v2): A, B (1 GiB) hold slots 1, 2 with 10 available;
+#     C (5 GiB, 6.25 at its cap, against 10 - 2 - 2.5) waits; D (1 GiB) backfills into slot 3
+if [ -n "$cg" ]; then
+  case_dir mem3-cap; export HEAVY_LOCK_MEMAVAIL_KIB=$((10 * G)); echo 3 > "$D/big.lock.slots"
+  run A 3 1; sleep 0.3; run B 3 1; sleep 0.3; run C 0.3 5; sleep 0.3; run D 0.3 1; wait
+  before A end C start && ok "12: C (5 GiB, 6.25 at its cap) waited" || bad "12: C ran beside A and B: $(cat "$LOG")"
+  before D start A end && [ "$(slot D)" = 3 ] && ok "12: D backfilled into slot 3 past a head that fits only raw" || bad "12: D: $(cat "$LOG")"
+else
+  echo "skip 12: no cgroup v2 memory controller at /sys/fs/cgroup"
+fi
+
+# 13. FIFO at four slots with room for one job beside two holders: A, B (1 GiB) hold slots 1, 2 with 7.5 available; one
+#     2 GiB job fits beside them (3.5 at 100%, 3 at 125%), two do not; W1-W5 run in order, one at a time, beside them
+case_dir fifo4; export HEAVY_LOCK_MEMAVAIL_KIB=$((15 * G / 2)); echo 4 > "$D/big.lock.slots"
+run A 4 1; sleep 0.3; run B 4 1; sleep 0.3
+for n in W1 W2 W3 W4 W5; do run $n 0.3 2; sleep 0.15; done
+wait
+order=$(awk '$2 == "start" && $1 ~ /^W/ {print $1}' "$LOG" | tr '\n' ' ')
+[ "$order" = "W1 W2 W3 W4 W5 " ] && ok "13: FIFO: $order" || bad "13: order $order"
+# one at a time (the room), each beside A and B in slot 3 or 4 (slot 3 while its last holder's waiter exits)
+seq_ok=1; for i in 1 2 3 4; do before W$i end W$((i + 1)) start || seq_ok=; done
+[ -n "$seq_ok" ] && ok "13: one at a time (room for one)" || bad "13: two ran at once: $(cat "$LOG")"
+[ -z "$(for n in W1 W2 W3 W4 W5; do case $(slot $n) in 3|4) ;; *) echo x ;; esac; done)" ] && before W1 start A end \
+  && ok "13: each beside A and B (slot 3 or 4)" || bad "13: slots $(slot W1) $(slot W2) $(slot W3) $(slot W4) $(slot W5): $(cat "$LOG")"
+
+# 14. the two-slot version's waiters
+OLD2=$T/old2/bin/heavy-lock; mkdir -p "$T/old2/bin"
+if git -C "$here" show f9374cfdf:bin/heavy-lock > "$OLD2" 2>"$T/git.err"; then
+  chmod +x "$OLD2"
+  case_dir old2; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 3 > "$D/big.lock.slots"
+  run A 2 1; sleep 0.3; run B 2 1; sleep 0.3; run O 0.3 1 "$OLD2"; sleep 0.3; run N 0.3 1; sleep 0.4
+  qs=$("$HL" --queue); wait
+  before N start A end && [ "$(slot N)" = 3 ] && ok "14: with slots 1 and 2 held, a ticket passed a two-slot waiter into slot 3" || bad "14: N: $(cat "$LOG")"
+  before A end O start && [ "$(slot O)" = 1 ] && ok "14: the two-slot waiter ran in slot 1 when it freed" || bad "14: O: $(cat "$LOG")"
+  grep -q 'two-slot version' <<< "$qs" && ok "14: --queue marks the two-slot ticket" || bad "14: --queue: $qs"
+else
+  echo "skip 14: the two-slot version (f9374cfdf) is not in this clone's history"
+fi
+unset HEAVY_LOCK_MEMAVAIL_KIB
 
 [ "$fail" = 0 ] && echo "heavy-lock-test: passed" || echo "heavy-lock-test: FAILED"
 exit "$fail"
