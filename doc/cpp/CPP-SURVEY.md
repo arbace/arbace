@@ -14953,3 +14953,94 @@ an array bound -- and the control's pair; 1 min 26 s): 3 gained, 0 lost, the dg 
 must. The locations (`949cb93bc`): the native parse in diag's mode (full headers) of a 582-file sample of the own corpus (seeded,
 13%), each result printed and hashed (SHA-256, identity hashes masked) on the branch and on mac/next `72886d176`: 564 equal, 18 (the
 coroutines files and other deep results) overflowing the printer's stack on both trees; no dg run needed for it.
+
+## As built: cpp-last-f, incomplete types, constant evaluation and noexcept: C++'s last counted read rows, sixth share (2026-11-29; branch `cpp-last-f-1129` from mac/cpp-int6-1129 `5f890d636`)
+
+One of four agents over C++'s last counted read rows (independence 0.9988; cpp-last-d: lambdas, CTAD, defaulted comparisons and
+lookup; cpp-last-g: GNU extensions, access and the parser; cpp-last-h: header instantiation and speed). The rows: thirteen of the
+own record's failing rows, incomplete types (cpp0x/alias-decl-62.C, gen-attrs-17.2.C, initlist-template2.C, cpp1z/decomp35.C,
+cpp2a/is-layout-compatible2.C, eh/pr84968.C, init/placement4.C), constant evaluation (cpp0x/constexpr-array12.C,
+constexpr-initlist11a.C, cpp2a/constexpr-new25.C, bitfield2.C) and noexcept (cpp0x/noexcept89.C, noexcept90.C). Each rule from the
+standard's text (N5008's numbering unless named; the GCC 15.2 manual's for a GNU builtin), GCC's messages for their words only;
+the checker's alone (`checking?`) unless named; arbace/cpp/sema.ae, arbace/cpp/template.ae, arbace/repr/cpp/diag.ae,
+arbace/repr/cpp/parse.ae:
+
+- Bit-fields (`62caf8e2f`): a bit-field's width is "the longest sequence of tokens that could syntactically form a
+  constant-expression" ([class.mem.general]/14), and a conditional-expression's third operand is an assignment-expression
+  ([expr.cond]), so `int i : true ? 10 : b = 6;` has `b = 6` in its width: [expr.assign]/1's modifiable lvalue, a const b none,
+  "assignment of read-only variable 'b'" whichever operand is evaluated (cx-cce-type!'s analysis of the width, its :assign refusal
+  reported); the width "an integral constant expression" ([class.bit]/1): one whose evaluation is surely no constant -- U<false,
+  10>'s `V ? 7 : a = 3` modifies a, [expr.const]/10.16 (C++11 [expr.const]/2: an assignment) -- is "bit-field width not an integer
+  constant", the member kept as no bit-field and the class going on, so its later members' zero widths ([class.bit]/2: "Only when
+  declaring an unnamed bit-field may the width be zero") are reported too; [class.bit]/2's "Unnamed bit-fields are not members and
+  cannot be initialized": a brace-or-equal-initializer after an unnamed bit-field's width, "default member initializer for unnamed
+  bit-field" (parse.ae). cpp2a/bitfield2.C's eight lines.
+- Constant evaluation (`62caf8e2f`): an aggregate initializer that reads the variable it initializes, `constexpr A a2 = { a2.ar[0]
+  };`: its elements copy-initialized in order, each a full-expression ([dcl.init.aggr]/7), so the object is filled element by
+  element in a cell the variable's name refers to (ce-init-self); an element read before its initialization is no object in its
+  lifetime ([basic.life]/1, /7) and its lvalue-to-rvalue conversion no constant ([expr.const]/10.9; C++11 [expr.const]/2),
+  "accessing uninitialized array element"; an element initialized before it gives its value (`{ 0, a1.ar[0] }` stays valid). A
+  block-scope constexpr std::initializer_list<E> of automatic storage duration from a non-empty braced list: its backing array
+  lives as long as the initializer_list object ([dcl.init.list]/6), so it has automatic storage duration, and the object's value
+  holds its address -- no permitted result of a constant expression ([expr.const]/22: a pointer to an object of static storage
+  duration; C++11's address constant expression), at the variable, a function template's specialization's too
+  (cpp0x/constexpr-initlist11a.C; `constexpr std::initializer_list<int> l { };` value-initialized, [dcl.init.list]/3.5,
+  untouched). cpp2a/constexpr-new25.C (`(long)&a`, [expr.const]/10.15's reinterpret_cast) passes at the base already: the own
+  record's row predates it.
+- Incomplete types (`62caf8e2f`, `ff21c1d85`, `d61804ebe`): P0466R5's __is_layout_compatible(T, U) takes [meta.rel]'s precondition
+  of is_layout_compatible, "T and U shall be complete types, cv void, or arrays of unknown bound", as GCC's finish_trait_expr
+  checks each argument (cx-trait-kinds :k1, queue 484's table; cpp2a/is-layout-compatible2.C, its variable template's line); a
+  noexcept-specifier in a handler's exception-declaration, `catch (int () noexcept (({ union b a; true; })))`, has its
+  constant-expression in the program ([except.spec]/2), analyzed as a function type's is (noexcept-of) before the handler's
+  initialization, so its statement expression's `union b a;` is an object defined with an incomplete type ([basic.def]/5: "In the
+  definition of an object, the type of that object shall not be an incomplete type"), at S::a<int>'s explicit instantiation
+  (eh/pr84968.C); a new-expression's placement deallocation function: [expr.new]/30.1, "each candidate that is a function template
+  is replaced by the function template specializations (if any) generated using template argument deduction"
+  ([temp.deduct.decl]/1's "whether a deallocation function template specialization matches a placement operator new" since C++98),
+  deduced from the allocation function's parameter types (template.ae's :dealloc-tmpl hook); the one selected is named by the
+  new-expression ([basic.def.odr]/5), so odr-used and its definition instantiated ([temp.inst]/11): init/placement4.C's operator
+  delete<int> and its `undef<int> t;`; a structured binding of a class the checker knows incomplete -- a class template's
+  specialization surely without a definition (cx-incomplete-cls) --: [dcl.struct.bind]/8 makes each binding name the member mi of
+  e, a class member access, and [expr.ref]/4 asks "the class type shall be complete unless the class member access appears in the
+  definition of that class": "cannot decompose incomplete type", cpp1z/decomp35.C's `auto & [ a ]` of D<L, B>& through C<K, B>'s
+  begin().
+
+The rows: test/cpp/sema-pass-last-f.txt, each passing in a targeted run.
+
+Checks (the user: no full regression, the integration's counts; the dg-error part by the own front end, `--front native --only
+LIST`, from the detached worktree .tmp/reg at the batch's commit, under the heavy lock at 4 threads, compared with the own record
+by .tmp/bin/cmp; single-file dm probes outside it): one batch, b1 at `d61804ebe`, 215 files -- the thirteen rows and every
+recorded pass the rules can reach, found by grep (.tmp/an/b12.txt): a class with a bit-field, an initializer_list, a handler with
+noexcept, __is_layout_compatible, a constexpr variable's braced initializer, `operator delete`, a structured binding,
+cpp1z/decomp*.C -- 8 gained (the eight rows), 0 lost, no load timeout. The dg negative control: its pair alone at `d61804ebe`,
+dr2082-vs-dr1423 failing as it must. 8 rows (test/cpp/sema-pass-last-f.txt; constexpr-new25.C among them, gained against the
+record but passing at the base already). The records, the matrix and the scores are the integration's. A member's alignas and GNU
+aligned attribute in the layout (gen-attrs-17.2.C's B, and [[gnu::aligned(x)]]'s argument the parser had not kept) were written
+and taken out again: the row needs GCC's recovery (below), so no row asked for them.
+
+Left (read, not done; each its cause): cpp0x/alias-decl-62.C -- cpp-last-e's reading stands: by [temp.inst]/4 the member class
+h<int, int>::i, needed complete by the partial specialization's `typename d::e`, is instantiated on demand, out of the enclosing
+instantiation's order, and its `j k;` names the typedef under instantiation, a hard error outside the substitution's immediate
+context ([temp.deduct.general]/8's note); the checker instantiates no member class's definition on demand and treats the
+substitution's member errors as the candidate's drop. cpp0x/initlist-template2.C -- the partial specialization's argument
+`typename A<F<X>{}()>::type` does not register: the text evaluator cannot form `A<X>{}()`, a call of a class's operator() on a
+temporary, with X dependent (template.ae's const-form, "constant (<> A X)"), so the declaration is dropped and F's name recorded
+as dropped, the later `F<true> f;` then the cascade's; the rule it needs is a sure substitution failure
+([temp.spec.partial.match]/2 with [temp.deduct.general]/8: F<true> is the specialization under selection, incomplete, and
+`F<true>{}` needs it complete, [dcl.init.list]/3 with [basic.types.general]/5) once the argument is kept as a dependent expression
+and evaluated by sema rather than by the text evaluator.
+
+n/a candidates (for the user):
+- cpp0x/noexcept89.C and noexcept90.C: a noexcept-specifier is a complete-class context ([class.mem.general]/10.4), where the
+  class is complete ([class.mem.general]/11); a specialization's noexcept-specifier is instantiated when needed ([except.spec]/13,
+  [temp.inst]/16), and neither text nor [except.spec]/2-3 makes one needed before the closing brace ill-formed. foo<int>'s
+  `noexcept(noexcept(x))` (x declared before it) is noexcept(true) at line 8, and S5<int>::f1's `noexcept(noexcept(i))` too at
+  line 11 (S5<int> complete there; Note 4 of [class.mem.general]/10 makes it a complete-class context of S as well, but S's later
+  members change nothing), so `static_assert (noexcept(s5.f1()), "")` holds. GCC's "not available until end of class" (and clang's
+  "exception specification is not available until end of class definition") come from their delayed parsing of such specifiers;
+  the open core issues on members used before their class is complete (CWG1890, CWG2335) have no adopted wording.
+- cpp0x/gen-attrs-17.2.C: line 19's error depends on how line 7's malformed attribute-specifier is recovered. With the attribute
+  written correctly, `[[gnu::aligned(alignof(double))]]`, alignof(A) == alignof(B) == 8 and line 19 is valid; with it removed,
+  alignof(A) is 1 and line 19 is the incomplete StaticAssert<false>. The expectation picks GCC's recovery (the declaration kept,
+  the attribute dropped); the own parser declines the declaration at its syntax error (line 7, passing), and A's members are then
+  dropped.
