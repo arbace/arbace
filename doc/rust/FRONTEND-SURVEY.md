@@ -6392,6 +6392,44 @@ Items: 263 of 325. The crossed control differs. The own tree: **6,568** own defi
 controls differ). **abort.rs went from 3,448 to 2,489 rustc's of 8,935** (std's units 2,626 -> 1,667; of those, unbuilt 2,010
 -> 896, L2 differing 411 -> 564, L2 refused 172 -> 175, items 33 -> 32). eval/std.rs went from 4,057 to 3,098 of 9,651. No
 case is all own yet.
+### Slice 13: std's L2 differences and shims (queue 600)
+
+First the caches the merged core/alloc line had made stale: 48 core bodies 600c's typeck and collect commits change were
+dropped and re-exported (`export core --add`), alloc exported again; alloc's interface rebuilt (it lacked the body-defined
+`do_reserve_and_handle` and `ConvertVec`, so RawVecInner::reserve and slice::to_vec_in mangled their nested callees wrong);
+600c's 1d86b287f and 0135e6e1d (expand.ae: a nested macro call's caller location) cherry-picked, and the export entries whose
+`:call-loc` line passed their file's end dropped and re-exported (core 114 -> 1, std 24 -> 1, alloc 8 -> 0, addr2line and
+rustc_demangle 1 -> 0, miniz_oxide 3 -> 3).
+
+std's L2 differences, classed by their first differing line (`LIB_UNIT_DUMP` over a unit of slice 12's differing defines,
+`.tmp/q600/s13/bin/subset.ae`), and the refusals, fixed one commit each:
+
+- codegen.ae: non_ssa_locals' projection scan as process_place's (a downcast to a Variants::Single layout's own variant keeps
+  a local, a zero-sized one too, out of memory: Result<Infallible, E>'s from_residual, 32 callees); size_of_val and
+  align_of_val emit size_and_align_of_dst's both values (13); a spread argument's pair field carries each half's align
+  attribute; the atomic intrinsics read core's `AO::` alias for their orderings (24 refused) and cxchg's flag is zext'd at once
+  when its result is a place.
+- mono.ae: repr(packed) of a known std struct (Unaligned<T>: align 1, in memory); a constructor's symbol carries the
+  instantiating crate (DefKind::Ctor is globally shared); unit-refs keeps a function item's Fn/FnMut FnPtrShim.
+- build_run.ae: o0-normalize ends with AddCallGuards (CriticalCallEdges), after SimplifyCfg-final, as rustc runs it
+  (Vec::push_mut's grow_one: 22 callees); a generic body's constant of its parameters (`if T::IS_ZST`) is not folded by
+  SimplifyConstCondition, which runs on rustc's generic MIR, but by codegen's try_const_mono_switchint.
+- typeck.ae: resolve-assoc-fn skips the reservation impl `impl<T> From<!> for T`.
+- L2 builds the shims std's closure reaches: tuple constructors' (build_ctor, mono/ctor-shim-instance; 51 built) and
+  closures' VTableShims and ClosureOnceShims (passes/closure-call-shim: build_call_shim with Deref of a `*mut` receiver, or
+  RefMut with the receiver's drop and its landing pad; make_shim's passes).
+- 600c's 895616bb5 (slice_get_unchecked lowered), 934a7fe34, 7ac5b683b (quicksort's interface file) and 7ad0b3c6e (a cast
+  argument's scratch) cherry-picked.
+
+std's rounds ran 3 (stopped at the fourth's start for the merge): 5,066 -> 5,131 instances. The L2 callees went from 4,398 of
+5,137 to **4,724 of 5,193 equal** (358 differ, 111 refused). Drop glue 243 equal, 17 differ. FnOnce::call_once 62 equal, 20
+differ; constructors 17 equal. Items 263 -> **273 of 325**. The crossed control differs. The own tree: **6,902** own defines (read
+back equal, both controls differ). **abort.rs went from 2,489 to 2,157 rustc's of 8,935** (std's units 1,667 -> 1,335: unbuilt
+896 -> 840, L2 differing 558 -> 354, L2 refused 171 -> 107, items 42 -> 34). eval/std.rs went from 3,098 to 2,764 of 9,651. No case
+is all own yet. Left at the frontier: core's sort functions (quicksort's `IndexMut for :slice` selection, partition not
+exported), std's unevaluated reference constants (NUL_ERR, WRITE_ALL_EOF), the closure-taking Iterator methods (600d's
+nested-`check` facts), items' local-layout differences (an extra or missing memory local: Components::next, section, register).
+
 ### Slice 8b: gimli (queue 600b, beside 600's main line)
 
 gimli's unit at abort.rs's 481 gimli defines (test/rust/front/lib-unit-gimli-targets.txt, from 596's census by crate, as

@@ -25783,3 +25783,29 @@ own` 5,685 own defines read back equal with both controls differing (logs/own.lo
 pointed at q600c's copies: /root/arbace-mac/.tmp/q600c/own-std.tsv): abort.rs 3,448 -> 3,381 rustc's of 8,935 (core 121, alloc 72),
 no case all own; `inline-keys core|alloc --record` (core +14). No std rounds (the main line's); no rust-front regression run
 (owed at 600's end, covering these shared commits).
+
+## 2026-11-29 — Rust C6: slice 13, std's L2 differences and shims (queue 600, VM)
+
+Stale caches first: q572's core bodies that 600c's merged typeck/collect commits change (48, found by comparing each key's
+body with q600c's export) were dropped and re-exported with `export core --add`; alloc exported again. At the coordinator's
+word alloc's interface was rebuilt (`rm alloc/native-iface-nodebug.edn alloc/native-opaques.edn`, then `export alloc`): it
+lacked the body-defined `do_reserve_and_handle` and `ConvertVec`. 600c's expand.ae fixes 1d86b287f and 0135e6e1d were
+cherry-picked. The export entries whose `:call-loc` line passed their file's end (`.tmp/q600/s13/bin/badloc.pl`, the same
+counts as 600d's bad-callloc.py) were dropped and re-exported: core 114 -> 1, std 24 -> 1, alloc 8 -> 0, miniz_oxide 3 -> 3.
+
+The differences: a unit of slice 12's 330 differing defines (`subset.ae`) compared with LIB_UNIT_DUMP (its file names now cut at
+160 characters, lib_unit.ae), each class traced to rustc 1.99.1's source (rustc_codegen_ssa's analyze.rs, size_of_val.rs and
+intrinsic.rs; rustc_mir_transform's add_call_guards.rs, simplify_branches.rs, shim.rs and remove_noop_landing_pads.rs;
+rustc_symbol_mangling's lib.rs; rustc_abi's layout.rs). One commit each, listed in the survey's "Slice 13": codegen.ae
+2e3ec1626, c7236de72, 87194037e, 0819fad59; mono.ae 4d4ca0014, 3e8fe980b, 9270cdb06; build_run.ae e10def0d9, 06f4cacfe;
+mono.ae+build_run.ae 8cb1b0fa9 (constructor shims); typeck.ae e2a166ee7; passes.ae+mono.ae+build_run.ae 8818a4573 (closure
+shims); lib_unit.ae b795abafe. Alternatives weighed: AddCallGuards could have been kept from the runtime pipeline and the
+o0 SimplifyCfg taught to leave guard blocks, but rustc runs it after SimplifyCfg-final, so it moved there; the reservation impl
+could have come from the interface's attributes, which it does not keep (core's one reservation impl matched by its header).
+600c's 895616bb5, 934a7fe34, 7ac5b683b and 7ad0b3c6e were cherry-picked as they landed. slice_get_unchecked is 600c's.
+
+Rounds: `OTHERS="core alloc addr2line gimli object" rounds.sh std std-targets.txt 10`, three rounds (5,131 instances), the fourth
+stopped at its start for the coordinator's merge. Checks, once: the compare (L2 4,724 of 5,193, items 273 of 325, control
+differs; logs/std-compare.log); `lib-unit own` (6,902 own defines, read back equal, both controls differ; logs/own14.log);
+own-std (own-std-std10.tsv: abort.rs 2,157 of 8,935, eval/std.rs 2,764); `inline-keys --record` for std, core, alloc,
+addr2line, gimli, object.
