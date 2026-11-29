@@ -7521,6 +7521,25 @@
           t (tmpl tid)
           pid (next-id)
           params (tparams n)
+          ;; (cpp-sema-inst (5), the checker: [temp.arg.template]/3 without P0522 (C++11's rule, cx-ttp-arg-mismatch?), a
+          ;; partial specialization's template template parameter written as the argument of the primary's template template
+          ;; parameter whose own parameters it does not match -- `template<template<typename...> class... B> struct A<B...>` of
+          ;; `template<template<typename> class...> struct A` -- GCC's "type/value mismatch", at the partial specialization;
+          ;; cpp0x/variadic79.C)
+          _ (when (and (sema/checking?) sema/*on-refusal* (not (sema/new-ttp-matching?)) (not (sema/header-node? n)))
+              (let [forms (vec (template-text-args n))
+                    pps (vec (:params t))]
+                (doseq [[i f] (map-indexed vector forms)
+                        :let [nm (cond (symbol? f) (name f)
+                                       (and (seq? f) (= 'pack-expand (first f)) (symbol? (second f))) (name (second f))
+                                       :else nil)
+                              a (when nm (some #(when (and (= :template (:kind %)) (= nm (:name %))) %) params))
+                              pp (or (get pps i) (when (:pack (peek pps)) (peek pps)))]
+                        :when (and a pp (= :template (:kind pp)) (:ttparams pp) (:ttparams a)
+                                   (cx-ttp-arg-mismatch? (vec (:ttparams pp)) (vec (:ttparams a))))]
+                  (sema/*on-refusal* (ex-info (str "codegen: a template template argument whose parameters do not match " (or (:name pp) "the parameter") " (a partial specialization's)")
+                                              {:codegen/refused :template})
+                                     n))))
           ss (bind-scope (:scope t) params nil pid)
           args (try (try (partial-args ss t (template-text-args n))
                     (catch arbace.lang.ExceptionInfo x
