@@ -2741,6 +2741,14 @@
 ;; queue 497 (the checker): GNU's unavailable attribute ("the entity is available for declaration but not for use":
 ;; __attribute__((unavailable)), [[gnu::unavailable]]), whose use GCC rejects ("'f' is unavailable"), as clang's
 ;; err_unavailable: a declaration that carries it.
+(defn- weak-node?
+  "cpp-sema-rest4: whether the declaration `n` has GNU's weak attribute (the GCC manual's \"weak\": a weak symbol not defined
+  resolves to a null address)."
+  [n]
+  (boolean (and (map? n)
+                (or (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"weak" "__weak__"} (:_gnu %))) (:inner n))
+                    (some #(#{"weak" "__weak__"} (:name %)) (:_gattrs n))))))
+
 (defn- unavailable-node? [n]
   (boolean (and (map? n)
                 (or (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"unavailable" "__unavailable__"} (:_gnu %))) (:inner n))
@@ -3815,6 +3823,7 @@
             cq (loop [t ty] (cond (:c t) true (abi/arr? t) (recur (:of t)) :else false))
             v {:id id :name (:name n) :ty ty :storage st :init init :init-style (:init n) :path (:path home)
                :unavailable (and (checking?) (unavailable-node? n))
+               :cx-weak (and (checking?) (weak-node? n))
                :linkage (if (linkage-c? home) :c :cpp)
                ;; (queue 351: `extern` with an initializer is a definition, [basic.def]/2: hashtable-aux.cc's `extern const
                ;; unsigned long __prime_list[] = {...}`, external though const, [basic.link]/3)
@@ -6723,7 +6732,13 @@
        :this (ce-res (or (::this env) (not-constant "this outside a member's evaluation")))
        :addr (do (when (and (checking?) (:cx-outer (:e e)) (not (and (= :var (:op (:e e))) (contains? env (:id (:e e))))))
                    (ub! e "'" (:cx-outer (:e e)) "' is odr-used in a lambda: its closure's member is no constant expression"))
-                 (or (when *ce-gaddr* (ce-static-addr (:e e) env)) (ce-lv (:e e) env)))
+                 (let [r (or (when *ce-gaddr* (ce-static-addr (:e e) env)) (ce-lv (:e e) env))]
+                   ;; (cpp-sema-rest4, the checker: the address of a weak variable the unit does not define may be null, the GCC
+                   ;; manual's "weak": marked, so that its comparison with a null pointer or its conversion to bool is no constant
+                   ;; expression, cpp0x/constexpr-array-ptr10.C's WeakRefTest1)
+                   (if (and (checking?) (map? r) (= :var (:op (:e e))) (:cx-weak (var* (:id (:e e)))) (not (:defined (var* (:id (:e e))))) (nil? (:init (var* (:id (:e e))))))
+                     (assoc r ::weak (:name (var* (:id (:e e)))))
+                     r)))
        ;; (cpp-sweep, the checker: a temporary of a type surely not literal, GCC's "temporary of non-literal type 'T' in a
        ;; constant expression" in every standard (g++ 15.2 by hand), at the evaluation's position: cpp0x/constexpr-friend.C)
        :temp-obj (do (when (and (checking?) (abi/class? (abi/unq (:ty e))) (cx-non-literal (:ty e)))
@@ -6767,7 +6782,13 @@
                                                                     (let [r (bigint (.toBigInteger (java.math.BigDecimal. d)))] (or (< r lo) (> r hi))))
                                                             (ub! e "overflow in constant expression"))))
                                                       (ce-wrap t (if (and (= :fp->int (:ck e))) (fp->long v) (from-src (:ty (:e e)) t v)))))
-                 :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v) (and (map? v) (contains? v ::fnp))) 1 (if (zero? (double v)) 0 1))
+                 :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v) (and (map? v) (contains? v ::fnp)))
+                            (if (and (checking?) (map? v) (::weak v))
+                              ;; (no place of its own: at the variable the evaluation is for)
+                              (throw (ex-info (str "not a constant: the address of '" (::weak v) "' may be null (a weak symbol)")
+                                              {:codegen/not-constant true :cx/sure true :cx/at (:cx-at e)}))
+                              1)
+                            (if (zero? (double v)) 0 1))
                  ;; (cpp-rt-own2: a derived class's address of static storage duration to its non-virtual base's, offset by its place)
                  ;; (cpp-ce2, the checker: a pointer to an object, its base subobject's location, [conv.ptr]/3; a null pointer null)
                  :base (cond
@@ -6863,6 +6884,8 @@
                   ;; (CP374 (a): pointers of one array by their indices; a pointer and a null pointer unequal)
                   ;; (CP378 (a): pointers to objects equal when they locate the same subobject)
                   a (ce-res a) b (ce-res b)
+                  _ (when (and (checking?) (#{"==" "!="} (:o e)) (or (and (map? a) (::weak a) (= 0 b)) (and (map? b) (::weak b) (= 0 a))))
+                      (ub! e "the address of '" (or (and (map? a) (::weak a)) (::weak b)) "' may be null (a weak symbol): not a constant expression"))
                   [a b] (cond (and (ce-loc? a) (ce-loc? b) (#{"==" "!="} (:o e)))
                               (do ;; (cpp-sweep: [expr.eq]/3.1 as below, two local arrays' elements by their cells)
                                   (when (and (checking?) (not (identical? (::cell a) (::cell b))))
@@ -7366,6 +7389,10 @@
                  ;; (h-cpp-consteval: a pointer to an object, an array of one element, [expr.add]/4: moved by 0, itself)
                  :else
                  (if (and (ce-loc? p) (zero? (long (ce-num (ev (:n e)))))) p
+                 (if (and (checking?) (ce-loc? p) (::weak p) (= 1 (long (ce-num (ev (:n e))))) (not= "-" (:o e)))
+                   ;; (cpp-sema-rest4: one past a weak variable not defined, its address's null-ness unknown as the variable's:
+                   ;; kept marked, cpp0x/constexpr-array-ptr10.C's WeakRefTest2 `&i + 1`)
+                   (assoc p ::past-weak true)
                  (do
                  ;; (cpp-rind, the checker: moved below 0 or past one beyond its one element, undefined, [expr.add]/4.3: GCC's
                  ;; error naming the index; cpp0x/constexpr-ptrsub2.C's `*(&c - 1)`)
@@ -7373,7 +7400,7 @@
                    (let [n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n)]
                      (when-not (<= 0 n 1) (ce-sure! "pointer arithmetic outside the bounds of its object (index " n ")"))))
                  (when-not (ce-ptr? p) (not-constant "pointer arithmetic"))
-                 (let [n (long (ev (:n e)))] (ce-ptr-add p (if (= "-" (:o e)) (- n) n)))))))
+                 (let [n (long (ev (:n e)))] (ce-ptr-add p (if (= "-" (:o e)) (- n) n))))))))
        ;; (h-cpp-consteval: a new-expression's array size evaluated first, its own errors; the allocation not evaluated)
        ;; (cpp-ce2, the checker: from C++20 a new-expression of the global allocation function allocates, ce-new)
        :new (if (and (checking?) (>= (long *cxx-year*) 20) *ce-heap*)
