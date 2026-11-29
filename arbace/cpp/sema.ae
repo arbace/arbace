@@ -16796,7 +16796,17 @@
       (or (when (and (class-operand? e) (not= o "&")) (operator-call ctx o (if (and (#{"++" "--"} o) (:isPostfix n)) [e {:op :int :v 0 :ty abi/int* :cat :pr}] [e])))
           (when (class-operand? e) (no-operator! ctx o [e]))
           (case o
-            "&" (cond (= :fnset (:op e)) (let [f (or (first (:fns e))
+            "&" (cond ;; (cpp-sema-rest5, the checker: [expr.prim.id.general]/2 with [expr.ref]/6.3.2 and [expr.unary.op]/3-4 (C++23):
+                      ;; a member function named through an object -- `s.f`, or `f` alone, transformed into (*this).f -- is
+                      ;; only a call's operand, and only `&C::f` forms a pointer to member (or, for an explicit object member
+                      ;; function, a pointer to function): GCC's "ISO C++ forbids taking the address of a bound member function
+                      ;; ..." / "... of an unqualified or parenthesized non-static member function ...", explicit object member
+                      ;; functions among them (kept static, :xobj-static); cpp23/explicit-obj-diagnostics6.C)
+                      (and (checking?) (= :fnset (:op e)) (or (:obj e) (:implicit-this e)) (seq (:fns e)) (empty? (:tmpls e))
+                           (every? #(let [f (fnd %)] (and f (:cls f) (or (not (:static f)) (:xobj-static f)) (#{:method :conv} (:kind f)))) (:fns e))
+                           (some #(let [f (fnd %)] (or (:xobj-static f) (:xobj f))) (:fns e)))
+                      (fail :addr "ISO C++ forbids taking the address of a bound member function to form a pointer to explicit object member function")
+                      (= :fnset (:op e)) (let [f (or (first (:fns e))
                                                      ;; (cpp-p2564, the checker: a template-id naming one specialization, fn-matching)
                                                      (when (and (empty? (:fns e)) (cx-p2564?)) (fn-matching e nil))
                                                      ;; (cpp-sema-tmpl, the checker: [temp.arg.explicit]/4 (DR 115), the same in every
@@ -17354,6 +17364,14 @@
             (when-let [c (and (checking?) (some-> (class-id (:ty callee)) abi/cls))]
               (when (and (:lambda c) (:cx-unsat-callop c))
                 (fail :call-object "no match for call to an object of class 'lambda' (its call operator's constraints not satisfied)")))
+            ;; (cpp-sema-rest5, the checker: [over.call.object]/1-3, a closure's call operator (no template) and, for a captureless
+            ;; one, the surrogate call function of its conversion, of the same parameter types ([expr.prim.lambda.closure]/8): the
+            ;; arguments converting to none, the overload resolution's own "no viable function"; cpp0x/lambda/lambda-ice32.C's
+            ;; `f(f)` of `[](const struct __lambda0 &self) {...}`)
+            (when-let [c (and (checking?) (some-> (class-id (:ty callee)) abi/cls))]
+              (let [ops (filter #(= "operator()" (:name (fnd %))) (:methods c))]
+                (when (and (:lambda c) (not (:glam c)) (seq ops) (not (some #(= :pack-exp (:op %)) args)))
+                  (resolve-overload ops args nil))))
             (fail :call "no operator()" (when (System/getenv "CPP_HDR_TRACE") (str " of " (pr-str (:op callee)) " " (pr-str (:ty callee)) " " (some-> (class-id (:ty callee)) abi/cls :name)))))
         (analyze-call ctx (if (and (= :fnset (:op callee)) (if (:_wn cn) (boolean (or (:globalQualifier cn) (seq (:qualifier cn)))) (str/includes? (or (node-text cn) "") "::"))) (cond-> (assoc callee :qualified true) (checking?) (assoc :cx-qual (try (last (second (ref-qualifier cn))) (catch Exception _ nil))
                                                                                                                                                                                                                     :cx-qparts (try (when-not (first (ref-qualifier cn)) (vec (second (ref-qualifier cn)))) (catch Exception _ nil)))) callee) args))))))
