@@ -13013,3 +13013,33 @@ arbace/cpp/template.ae, arbace/repr/cpp/diag.ae's sema-rules, arbace/repr/cpp/pa
   `&C::f` of a public member of a base C derives from by an inaccessible path ([class.access.base]/5); a qualified overload set
   `C::f` converted to a pointer to function outside a member function, the function chosen checked by the naming class, a member
   declaration's default argument in its class's context ([over.over]/1, [class.access]/6-7; overload/defarg3.C).
+
+Checks (the worktree's .tmp/own/, the earlier passes' .tmp/bin/dm, cmp and reg, the regressions run from a detached worktree,
+.tmp/reg, moved to the branch's head while its ticket waited for the big lock): the candidates read with the dm tool (every one of
+the 539 left rows, .tmp/an/all.*.out and g.*.out), probes per rule with the valid forms beside the invalid ones (.tmp/p/*ok*.C:
+template template defaults, designators of arrays, classes and scalars, CTAD's explicit(false) guides and brace elision,
+friends of instances, `auto (*)(T)` targets, ADL of specializations, init-captures of lvalues), and the base `2d3ea0d72` beside
+them (.tmp/base, .tmp/bin/dmb) for each probe's false error found (those pre-existing left). Regressions over the 3,569
+recorded own passes and the 539 candidates (4,108 files, `--front native --only`, 6 threads under `bin/heavy-lock`
+HEAVY_MEM_GIB=10): r1 at `53ce31f9e` (the first ten commits): 16 gained, 0 lost but seven read timeouts under the host's
+load; r2 at `7cb20ed4e`: 49 gained, two lost and fixed (cpp0x/decltype3.C, whose error had come from the decltype the new
+pointer-to-reference-member rule now refuses -- a decltype operand's sure error at namespace scope reported, the rule a sure
+failure --; cpp1z/constexpr-array2.C, whose constructor the array reference's new conversion sequence now chooses, its
+"used before its definition" at the initializer), three timeouts; r3 at `29f526bff`, the branch's code: 51 gained, 0 recorded
+passes lost but four read timeouts under the host's load (abi/mangle41.C, cpp0x/initlist92.C, cpp1z/constexpr-asm-3.C,
+cpp2a/concepts-pr67774.C), rerun one thread at a time (t1, t2); the dg negative control (dr2082-vs-dr1423) failed as it must in
+each run. The 51 rows are test/cpp/sema-pass-misc.txt (one CORPUS/FILE a line), every one a counted row clang passes; the rules
+reach beside those aimed at: cpp0x/constexpr-array23.C, initlist69.C, decltype4.C, pr60249.C, other/ptrmem2.C. Not recorded here
+(the three branches are merged and recorded once): with them the read stage would be (1934 + 3620 + 0.5 x 561) / 6115 = 0.954.
+
+Left in the area (read, not done): member templates' members defined outside an instance that GCC instantiates only when used
+(cpp0x/deleted17.C's `M<I>::M(M&&) = default`), a class template's specialization's base of a non-class type, whose refusal
+the instance swallows (cpp0x/pr58871.C), FieldDecls of a function typedef (cpp0x/ref-qual7.C), CTAD's iterator guides and
+aggregates of pack bases (cpp1z/class-deduction14.C, cpp2a/class-deduction-aggr3.C, a false "member of a non-class" for
+`c2.len` of an unsure deduction), conversion function templates' conditional explicit (cpp2a/explicit16.C), access in an alias
+template's discarded argument during partial specialization matching (cpp0x/sfinae58.C), elaborated-type-specifiers ambiguous
+through using-directives (lookup/using16.C, using17.C), conversion-function-ids the parser leaves unnamed (template/conv4.C),
+class constant arguments through constexpr conversion functions (cpp0x/Wnarrowing8.C), a variable template named without its
+arguments in a decltype (cpp1y/var-templ59.C), and GNU designators' indices that are no literals (cpp0x/desig1.C). Rows of the
+other areas met here: templates before instantiation (template/inherit8.C, cpp0x/pr88987.C, cpp1y/auto-fn29.C,
+template/crash102.C, error16.C, error37.C).
