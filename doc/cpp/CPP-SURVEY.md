@@ -15044,3 +15044,62 @@ n/a candidates (for the user):
   alignof(A) is 1 and line 19 is the incomplete StaticAssert<false>. The expectation picks GCC's recovery (the declaration kept,
   the attribute dropped); the own parser declines the declaration at its syntax error (line 7, passing), and A's members are then
   dropped.
+
+## As built: cpp-last-i, a member class instantiated on demand and a list-initialized partial specialization argument (2026-11-29; branch `cpp-last-i-1129` from mac/cpp-last-f-1129 `889eb9e0b`)
+
+The two rows cpp-last-f left (above, "Left"), built as features of the checker (`checking?`), each rule from the standard's text
+(N5008's numbering unless named), GCC's and clang's messages for their words only; arbace/cpp/sema.ae, arbace/cpp/template.ae,
+arbace/repr/cpp/diag.ae, arbace/repr/cpp/parse.ae (`914ee72c5`):
+
+- A member class's definition instantiated on demand. [temp.inst]/3: the implicit instantiation of a class template specialization
+  instantiates the declarations, not the definitions, of its member classes; [temp.inst]/4: a member's specialization is instantiated
+  "when the specialization is referenced in a context that requires the member definition to exist". A qualified name's lookup in a
+  class needs it complete ([basic.lookup.qual.general]/1 with [class.member.lookup]/1). So in a class template's specialization whose
+  member class is declared first and defined by a later member declaration (`class i; typedef g<f<i>> j; class i { j k; };`), the
+  forward declaration is declared with the definition kept (sema's cx-later-member-defs, cx-ondemand-member-class!: :cx-ondemand-fn,
+  in the bindings of the specialization's instantiation), and a qualified lookup into the class -- a typename-specifier's last name,
+  `typename d::e`, or a nested-name-specifier's class -- instantiates its definition then (cx-ondemand-complete!); the later defining
+  declaration is that class, not a second definition (:cx-ondemand-done). Before, the class stayed incomplete there and the lookup's
+  failure dropped the partial specialization: by hand, `b<i, a<typename i::e>>`'s `long c` was taken for the primary's `int c` (a
+  false "cannot convert long* to int*" became g++'s and the own front end's same reading). The narrow trigger (no first look of
+  abi's cls) keeps a class only named, `g<f<i>>`, from being instantiated: [temp.inst]/2's naming needs no complete type.
+- A member not instantiated yet named in that definition. The specialization's typedefs and aliases whose declarations are under
+  instantiation are held (*cx-members-in-progress*, passed to the on-demand definition as it runs, not as at the forward
+  declaration); a data member of the on-demand definition whose type is such a member's bare name, not declared in the
+  specialization yet ([temp.inst]/3: its declarations instantiated with it, that one not yet), names no type there
+  ([class.mem.general]/7, [basic.def]/5). It is an error of the member class's instantiation, outside any substitution's immediate
+  context, so the program's ([temp.deduct.general]/8 and its note: an instantiation's error makes the program ill-formed),
+  reported at the member (cx-member-in-progress; diag.ae's "member not yet instantiated"), clang's words "no member 'j' in
+  'h<int, int>'; it has not yet been instantiated". cpp0x/alias-decl-62.C's line 18 (g++ reports the same line by another
+  reading, "invalid use of incomplete type 'struct b<h<int, int>::i, void>'": b<i, void> under its own selection again).
+- A partial specialization's list-initialized argument kept dependent. `F<X>{}` and its calls `F<X>{}()` ([expr.type.conv]/2: a
+  prvalue whose result object is direct-initialized) with dependent arguments are type-dependent ([temp.dep.expr]/3; the call too,
+  /1), so a dependent template argument ([temp.dep.temp]/3): the text evaluator keeps them as one ({:k :texpr :o :list-init}, the
+  arguments their dependence) instead of refusing ("constant (<> F X)", which had dropped `struct F<X, typename A<F<X>{}()>::type>`
+  and made F's later uses the cascade's). At matching ([temp.spec.partial.match]/2) the arguments are substituted again: of the
+  specialization whose definition select-instance! is choosing (*cx-selecting*), still incomplete ([temp.inst]/2), `F<true>{}` is a
+  prvalue of incomplete type, which "shall always have complete type or the void type" ([basic.lval]/9): an invalid expression in
+  the immediate context, a sure failure ([temp.deduct.general]/8; sema's *decltype-failed* :sure, cx-partial-sure-miss?), so no
+  partial specialization matches, the primary only declared: `F<true> f;` is a variable of incomplete type ([basic.def]/5),
+  cpp0x/initlist-template2.C's line 20.
+- Evaluated by sema where the text evaluator cannot. The parser keeps a main file's non-type template argument with a braced-init-list
+  as its node (DECLTYPES "targ:"); when the text evaluator refuses such an argument (not a sure failure), sema analyzes and evaluates
+  it as a converted constant expression ([temp.arg.nontype]/1; const-int, the temporary's constexpr operator() called): the test's
+  "should be" form `A<A<X>{}()>` with X bound gives true, its partial specialization matched (by hand: `F<true>::v == 1` holds and
+  `== 0` is reported); without it the newly registered partial specialization would have fallen to the primary unsurely.
+
+The rows: test/cpp/sema-pass-last-i.txt (cpp0x/alias-decl-62.C, cpp0x/initlist-template2.C).
+
+Checks (the user: no full regression, the integration's counts; the dg-error part by the own front end, `--front native --only
+LIST`, from the detached worktree .tmp/reg at the batch's commit, under the heavy lock at 4 threads, compared with the own record
+by .tmp/bin/cmp; single-file dm probes outside it): one batch, b1 at `914ee72c5`, 193 files -- the two rows and every recorded pass
+the changes can reach, found by grep (.tmp/b1.txt): list-initialization in template arguments and array bounds, partial
+specializations (every recorded pass declaring one), class templates with a member class declared first and defined later -- 2
+gained (the two rows), 0 lost, no timeout or crash, 1m38s, 2.7 GB. The dg negative control: its pair alone, dr2082-vs-dr1423 failing
+as it must. The records, the matrix and the scores are the integration's.
+
+Left: none of the two rows. Not built (no row asks): `T{}` of a class not under selection whose value the text evaluator cannot
+form, in a header's argument (the parser keeps the node for the main file only); a member in progress named by anything but a data
+member's bare type name.
+
+n/a candidates: none.
