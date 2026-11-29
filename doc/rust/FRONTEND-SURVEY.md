@@ -6564,3 +6564,50 @@ Left:
 - The locals-and-blocks differences in rustc_demangle's printer, for example print_path_maybe_open_generics' 16-byte local that
   rustc allocates first.
 - btree's alloca sizes in gimli's units.
+
+### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
+
+The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
+and the six crates' rounds were run again before any fix. alloc's whole export takes 2349b1ee2: Vec<u8>::extend_from_slice and
+Vec::extend are built, and so is addr2line's chain below them (229 of 233). 600c's 5a78a5ab3 (a Sized impl specializes its ?Sized
+twin) settles rustc_demangle's SizeLimitedFmtAdapter Write::write_fmt, which is now SpecWriteFmt's Sized impl. L2 equal after the
+merge: rustc_demangle 524 of 571, gimli 452 of 470, addr2line 229 of 233, miniz_oxide 253 of 268, object 38 of 40, adler2 40 of 44.
+
+The fixes, each its own commit:
+- **6e27df7e2: the CloneShim** (passes.ae, mono.ae, build_run.ae). resolve-instance now takes Clone::clone's builtin candidate
+  for a function item or pointer, a closure or a tuple (resolve_associated_item's Clone arm) as `[d args "clone-shim"]`, the
+  helper's kind. unit-callees keeps it. mono/clone-shim-instance builds passes/clone-shim, a port of shim.rs' build_clone_shim:
+  - copy_shim for a function item or pointer;
+  - tuple_like_shim over the upvars' or the fields' types, with clone_fields' blocks and unwind chain;
+  - then make_shim's passes: RemoveNoopLandingPads (no instance facts, so a drop is no nop), SimplifyCfg, InstSimplify's
+    simplify_primitive_clone (a trivially pure clone copy becomes `_0.i = copy (*_k)` and a goto), AbortUnwindingCalls and
+    CriticalCallEdges.
+
+  FromFn's clone, the three closures' shims and Map's clones are equal (rustc_demangle 531 of 577).
+- **a70953bb1: typeck.ae's alias-implements?** now elaborates a projection's item bounds through every level of supertraits.
+  `<R as Reader>::Offset: Clone` holds by ReaderOffset's Copy's Clone, so gimli's derived Clone of IncompleteLineProgram<R,
+  R::Offset> applies. addr2line's LazyLines::borrow closure therefore calls <IncompleteLineProgram<R> as Clone>::clone, not <&T
+  as Clone> by autoref. This was std's walk-missed gimli line::{impl#54}::clone, found by the main agent. gimli and addr2line were
+  re-exported, and their own units are unchanged.
+- **53e871204: build_run.ae's o0-instance-normalize** now passes the runtime body's debug info, {:name :scope :value} maps, to
+  o0-normalize as `(debug VALUE)` forms, and converts them back after. map-locals, CopyProp's rule and SingleUseConsts' rule do
+  not handle the maps. So after SimplifyLocals' first renumbering the debug info named other locals, and a `?`'s `val` (a use in
+  rustc: var_debug_info) went away with its ControlFlow's downcast read. The ControlFlow then stayed an SSA pair where rustc gives
+  it an alloca. These were the printer's alloca shifts: print_path's `self.print_sep_list(..)?;`, print_const,
+  print_path_maybe_open_generics, print_type's closures and try_small_punycode_decode's closure. rustc_demangle went to 537 of
+  577, items 39 of 45, and none was lost.
+
+Checks, once each: every compare's crossed control differs, and no callee equal before differs now. `lib-unit own` has **7,036**
+own defines, read back equal, with both controls differing. own-std: **abort.rs went from 2,073 to 2,021 rustc's of 8,935**, the
+backtrace crates from 143 to 94 (rustc_demangle 45, gimli 19, miniz_oxide 17, the other three 13), and eval/std.rs from 2,682 to
+2,630. `inline-keys --record` was run for the six crates, core, alloc and memchr. No gate, and no rust-front regression run.
+
+Left:
+- core's from_ascii_bytes_radix_impl is wanted but never exported (`num-{impl#33,#39,#41}-from_ascii_bytes_radix_impl`). These are
+  macro-made fns in a macro-made `impl $int_ty`; this is core's export, so it is 600c's.
+- rustc_demangle:
+  - legacy::demangle and legacy's Display::fmt;
+  - try_parse_str_chars (a 16-byte alloca where rustc's is 40);
+  - print_const_str_literal's and print_path's block order;
+  - core's instances inside its units (slice_get_unchecked, MAX_LEN_UTF8 repeats, NonNull::from_ref's align attributes).
+- gimli's btree instances (alloc's, 18 differ).

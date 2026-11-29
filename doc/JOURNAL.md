@@ -25883,3 +25883,26 @@ The checks, once each:
 - `inline-keys --record` for the six crates, core, alloc and memchr (core's and alloc's lists grow, memchr's is new).
 
 No gate and no rust-front regression run; the one owed at 600's end covers these shared commits.
+
+## 2026-11-29 — lib-unit slice 13d: the backtrace crates after 013260606, CloneShim, alias bounds, debug info (queue 600d, VM)
+
+On 600d-backtrace fast-forwarded to 013260606, core was re-exported with --add and alloc whole, then the six crates' rounds were run
+again (/root/arbace-mac/.tmp/q600d/chain8.sh; logs in .tmp/q600d/logs/s13/). alloc's export with 2349b1ee2 builds
+Vec::extend_from_slice, so addr2line reached 229 of 233. 600c's 5a78a5ab3 settled SizeLimitedFmtAdapter's write_fmt.
+
+Three fixes, each its own commit:
+- 6e27df7e2, the CloneShim (passes/clone-shim, mono/clone-shim-instance, resolve-instance's "clone-shim"), ported from
+  compiler/rustc_mir_transform/src/shim.rs' build_clone_shim and make_shim's passes (rust-src 1.99.1, as vendored in the apks).
+  It is built the way the main agent's 8818a4573 builds the VTableShim and ClosureOnceShim. Alternative considered: keep refusing
+  it (the 12d decision); with the shims' pattern in place it took one function.
+- a70953bb1, typeck.ae: alias-implements? elaborates supertraits transitively. The main agent found the symptom: std's unit missed
+  gimli line::{impl#54}::clone. 600c's typeck commits (438be070c, 5a78a5ab3) were checked first; neither touches item bounds.
+- 53e871204, build_run.ae: o0-instance-normalize converts the debug-info maps to `(debug VALUE)` forms for o0-normalize. To find
+  it, a temporary dump of print_path's runtime body was used (not committed): its debug info was unrenamed after locals went from
+  528 to 220. Alternative considered: making every o0 pass handle maps. The conversion keeps pack-compare's representation the
+  only one.
+
+Numbers: rustc_demangle 510/562 (12d) -> 524/571 (after the merge) -> 537/577, items 39 of 45; gimli 452/470; addr2line 229/233;
+miniz_oxide 253/268; object 38/40; adler2 40/44. Own tree 7,036. abort.rs 2,073 -> 2,021 rustc's of 8,935 (backtrace crates
+143 -> 94), eval/std.rs 2,682 -> 2,630. Checks once each: the controls differ, nothing that was equal is lost, own read back
+equal, own-std (own-std2.tsv), inline-keys --record. No gate.
