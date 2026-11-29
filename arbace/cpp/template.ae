@@ -817,7 +817,14 @@
   operator, names of constants and of non-type parameters, members of classes (X<T>::value), sizeof(type), true and
   false): a number, or in a template's signature the dependent expression standing for it."
   [scope ^String s]
-  (let [ts (vec (ct/tokens s))
+  (let [;; (cpp-read-tail3, the checker: [expr.comma]/1, a comma expression whose left operand is a captureless lambda-expression
+        ;; with an empty body, a prvalue discarded with no side effect: the right operand's value -- cpp2a/lambda-uneval2.C's
+        ;; `[([]{}, N)]` array bound)
+        s (or (when (sema/checking?)
+                (when-let [[_ r] (re-matches #"(?s)\s*\(\s*\[\s*\]\s*(?:\(\s*\)\s*)?\{\s*\}\s*,(.*)\)\s*" s)]
+                  (str "(" r ")")))
+              s)
+        ts (vec (ct/tokens s))
         pos (atom 0)
         peek (fn [] (nth (get ts @pos) 1 nil))
         next! (fn [] (let [t (get ts @pos)] (swap! pos inc) t))
@@ -5928,6 +5935,15 @@
                (when (and (sema/sure-failure? e) (not (:cx/reported (ex-data e))))
                  (h e (or (:cx/node (ex-data e)) init)))))))))
 
+(defn- cx-lambda-in-signature?
+  "cpp-read-tail3 (the checker): whether a function template's type text `qt` or its template parameters' types or defaults
+  `ps` hold a lambda-expression (a lambda-introducer followed by its declarator or body)."
+  [qt ps]
+  (boolean
+   (and (sema/checking?)
+        (some #(re-find #"\[[^\[\]]*\]\s*(?:\(|\{|mutable\b|->|<)" (str %))
+              (cons qt (mapcat (fn [p] [(:qt p) (when (string? (:default p)) (:default p))]) ps))))))
+
 (defn declare-template
   "The :declare hook: a template's declaration node entered (nil when the node is not one of a template's)."
   [scope n]
@@ -6033,7 +6049,12 @@
           ;; `locale loc2(loc, facetp.get())` "ambiguous call (2 viable)")
           named (concat (.get ^java.util.HashMap (:names scope) (:name n))
                         (when (and ctor? (:cls scope)) (for [tid (:ctor-tmpls (abi/cls (:cls scope)))] {:e :tmpl :tk :fn :id tid})))
-          old (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
+          ;; (cpp-read-tail3, the checker: [temp.over.link]/5, two lambda-expressions are never equivalent: a declaration whose
+          ;; signature or template-head holds one declares a template of its own, never another's redeclaration; two such
+          ;; functionally equivalent are ill-formed, no diagnostic required (/7), and a call naming both ambiguous, as GCC's;
+          ;; cpp2a/lambda-uneval2.C's foo, spam)
+          lam-sig? (cx-lambda-in-signature? qt (tparams n))
+          old (some #(when (and (not lam-sig?) (= :tmpl (:e %)) (= :fn (:tk %)) (= qt (get-in (:pattern (tmpl (:id %))) [:type :qualType]))
                                 (= (map (juxt :kind :qt :pack) (tparams n)) (map (juxt :kind :qt :pack) (:params (tmpl (:id %)))))
                                 (same-cons? (:id %)))
                        (:id %))
@@ -6053,6 +6074,7 @@
                                                (if re (str/replace q re #(str "#" (ix (first %)))) q)))])
                                   ps)))
           old (or old
+                  (when-not lam-sig?
                   (let [ps (tparams n)
                         cands (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))
                                             (= (pspell ps) (pspell (:params (tmpl (:id %)))))
@@ -6069,7 +6091,7 @@
                     (when (seq cands)
                       (when-let [sig (try (dissoc (sema/resolve-type (bind-scope scope ps nil -1) qt) :cq) (catch arbace.lang.ExceptionInfo x (when (System/getenv "CPP_EQ_TRACE") (binding [*out* *err*] (println "equiv" (:name n) (.getMessage x)))) nil))]
                         (when (System/getenv "CPP_EQ_TRACE") (binding [*out* *err*] (println "equiv" (:name n) (pr-str (canonical sig)) (pr-str (map #(canonical (try (sym-sig (tmpl (:id %))) (catch arbace.lang.ExceptionInfo _ nil))) cands)))))
-                        (some #(when (= (unspelled (canonical sig)) (unspelled (canonical (try (sym-sig (tmpl (:id %))) (catch arbace.lang.ExceptionInfo _ nil))))) (:id %)) cands)))))]
+                        (some #(when (= (unspelled (canonical sig)) (unspelled (canonical (try (sym-sig (tmpl (:id %))) (catch arbace.lang.ExceptionInfo _ nil))))) (:id %)) cands))))))]
       ;; (cpp-sema-misc, the checker: [namespace.udecl]/11 (C++20 /12) for a function template, [temp.over.link]/4-6: a namespace's
       ;; unqualified declaration of the name, template-head and signature of a function template a using-declaration of that scope
       ;; introduced from another namespace declares no such template, GCC's "'template<class T> void fun(T)' conflicts with a
