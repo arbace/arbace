@@ -3786,7 +3786,17 @@
                                                 (and outer-alias (not (sema/header-node? outer-alias))) (assoc :cx/node outer-alias))))
                               (throw (ex-info (str "codegen: constraints not satisfied for the alias template " (:name t))
                                               {:codegen/refused :template :cx/constraint-false (and (sema/checking?) (not @d))})))))))
-                  ty (sema/resolve-type bs (get-in (:pattern t) [:type :qualType]))]
+                  ;; (cpp-sema-inst, the checker: [temp.alias]/2, the specialization is the defining-type-id substituted, whose
+                  ;; ill-formed type outside a substitution -- a member a complete class surely does not declare, a qualifier of
+                  ;; no class -- is GCC's error at the alias template's declaration: cpp0x/alias-decl-70.C's
+                  ;; `using meow = typename enable_if<sizeof(X) == 0, R>::type;` named meow<int> in foo<long>::bar)
+                  ty (try (sema/resolve-type bs (get-in (:pattern t) [:type :qualType]))
+                          (catch arbace.lang.ExceptionInfo e
+                            (throw (if (and (sema/checking?) (not (sema/cx-subst?)) (map? (:pattern t)) (:range (:pattern t))
+                                            (not (sema/header-node? (:pattern t))) (nil? (:cx/node (ex-data e))) (not (dependent? args))
+                                            (re-find #"^codegen: (unknown type .*: no type named '.*' in the complete class|'[^']*' is not a class, struct, or union type)" (str (ex-message e))))
+                                     (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:pattern t)) e)
+                                     e))))]
               ;; (queue 506, the checker: named by a declaration's own type, its T::X's access in the alias's context)
               (when (identical? f sema/*cx-alias-check*) (sema/cx-alias-access! t bs))
               ty)))
