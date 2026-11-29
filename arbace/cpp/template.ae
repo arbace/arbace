@@ -1328,7 +1328,12 @@
       (when-not ok?
         (throw (ex-info (str "codegen: narrowing conversion of '" v "' to the template parameter's type in a converted constant expression")
                         {:codegen/refused :narrowing :cx/sure-drop true})))))
-  (if (map? v) v {:val (if (= :bool (abi/bn t)) (if (zero? (long v)) 0 1) (long v)) :ty t}))
+  ;; (cpp-sema-inst (5): a parameter of floating type, C++20's [temp.param]/6, keeps its value ([temp.arg.nontype]/1's converted
+  ;; constant expression, [conv.fpprom], [conv.double]: a float's rounded) -- two such arguments equivalent only when their values
+  ;; are identical ([temp.type]/2.3), so A<int, 1.1> is no A<T, 1.0>: cpp2a/nontype-float3.C, whose 1.1 had been read as 1)
+  (cond (map? v) v
+        (and (map? t) (abi/floating? t) (number? v)) {:val (if (= 4 (long (abi/size-of t))) (double (float (double v))) (double v)) :ty t}
+        :else {:val (if (= :bool (abi/bn t)) (if (zero? (long v)) 0 1) (long v)) :ty t}))
 
 (declare template-arg-of)
 (defn- cx-transparent-alias
@@ -4761,6 +4766,17 @@
                     (every? #(concept-satisfied? c [%]) (:pack a)))
                   true)
                 true)
+              ;; (cpp-sema-inst (5), the checker: and a constrained pack whose type-constraint has further arguments, C<A...>
+              ;; Ts..., each element's immediately-declared constraint C<T, A...> ([temp.param]/4's fold (C<Ts, A...> && ...)):
+              ;; cpp2a/concepts-pr78752-2.C's `Same<int> auto... ints` called with "")
+              (and (sema/checking?) (:tc p) (:pack p) (:tc-args p) (:tc-forms p) (map? a) (vector? (:pack a)) (not (dependent? (:pack a))))
+              (if-let [c (concept-of t p)]
+                (let [rest-args (try (resolve-args scope (assoc c :params (vec (rest (:params c)))) (:tc-forms p) true)
+                                     (catch arbace.lang.ExceptionInfo _ (sema/doubt!) ::unresolved))]
+                  (if (or (= ::unresolved rest-args) (:pack (first (:params c))))
+                    true
+                    (every? #(concept-satisfied? c (into [%] rest-args)) (:pack a))))
+                true)
               (or (not (:tc p)) (:pack p)) true
               ;; (C<A...> T: C<T, A...>, the arguments resolved where the parameters are bound, cpp-s2: std::tuple's
               ;; `template<__eligible_tuple_like<tuple> _UTuple>`; arguments the text does not show: not checked, as before)
@@ -4922,6 +4938,11 @@
   (let [seen (java.util.HashSet.)]
     (boolean (some #(sema/internal-type? % seen) args))))
 
+(def ^:dynamic *cx-call-conv*
+  "cpp-sema-inst (5), the checker: the call whose deduced specialization instantiate-fn* makes, [tid args call-args], for
+  [temp.deduct.general]/5's conversion check."
+  nil)
+
 (def ^:dynamic *fn-substs*
   "cpp-indep (the checker): the function templates' signatures being substituted, nested, [tid args] outermost first."
   [])
@@ -5018,6 +5039,23 @@
                                                                (when-let [c (and (sema/checking?) (:cls (:scope t)))] (abi/ptr {:k :class :id c})))]
                             (sema/constraint-satisfied? ps rc))
                   (unsat "constraints")))
+            ;; (cpp-sema-inst (5), the checker: [temp.deduct.general]/5 after CWG 2369, in a call the constraints satisfied, each
+            ;; function parameter whose type has no template parameter is checked for the argument's implicit conversion before
+            ;; anything is substituted into the function type: a scalar argument that surely converts to no scalar parameter
+            ;; fails the deduction, so `template <C T> typename Z<T>::xx f(void *, T)` called as f(1, a) never instantiates
+            ;; Z<A>; cpp2a/concepts-nondep1a.C)
+            _ (when-let [[ctid cargs call-args] (when (sema/checking?) *cx-call-conv*)]
+                (when (and (= ctid tid) (= cargs args) (not (dependent? args)))
+                  (let [sig (try (sym-sig t) (catch arbace.lang.ExceptionInfo _ nil))
+                        ps (vec (take-while #(not= :pack-exp (:k %)) (:ps sig)))]
+                    (doseq [[P a] (map vector ps call-args)
+                            :when (and (map? P) (map? a) (map? (:ty a)) (not (dependent? P)) (not (dependent? (:ty a)))
+                                       (not (#{:fnset :init-list} (:op a)))
+                                       (#'sema/cx-sure-scalar? (abi/non-ref P)) (#'sema/cx-sure-scalar? (abi/non-ref (:ty a)))
+                                       (not (abi/class? (abi/unq (abi/non-ref P)))) (not (abi/class? (abi/unq (abi/non-ref (:ty a))))))]
+                      (when (nil? (try (sema/ics a P) (catch arbace.lang.ExceptionInfo _ ::unknown)))
+                        (throw (ex-info (str "codegen: no conversion of an argument to a parameter of " (:name t) " (the conversion check before substitution)")
+                                        {:codegen/refused :template :cx/sure-drop true})))))))
             ;; (cpp-tpl2, the checker: the non-type parameters' types substituted with the arguments, [temp.deduct.general]/5
             ;; ("the deduced template argument values are then substituted"): `typename T::type M` for T = void a substitution
             ;; failure, cx-subst-fail!'s; the other refusals left to the slice as before)
@@ -5306,6 +5344,15 @@
         ;; (cpp-s8: a hidden friend template only by ADL, its class associated: sema's friend-visible?)
         tids (distinct (concat (filter #(#'sema/friend-visible? acls (tmpl %)) (:tmpls callee))
                                (when (and (not (:obj callee)) (not (:qualified callee)) (:name callee)) (adl-templates args (:name callee)))))]
+    ;; (cpp-sema-inst (5), the checker: an unqualified call whose name only hidden friends declare -- friend function templates
+    ;; and functions defined in classes none of the call's arguments is associated with -- finds nothing: [namespace.memdef]/3
+    ;; of C++17 ([basic.lookup.argdep]/4.3 since C++20), a friend declaration alone makes its name visible to argument-dependent
+    ;; lookup alone; GCC's "'f' was not declared in this scope", cpp2a/concepts-friend1.C's f(x) of Nt's `friend void f(T)`)
+    (when (and (sema/checking?) (empty? tids) (seq (:tmpls callee)) (not (:obj callee)) (not (:qualified callee)) (string? (:name callee))
+               (nil? (:targs-text callee))
+               (every? #(some? (:friend-cls (tmpl %))) (:tmpls callee))
+               (every? #(when-let [f (sema/fnd %)] (and (:friend-cls f) (not (contains? acls (:friend-cls f))))) (:fns callee)))
+      (throw (ex-info (str "codegen: use of undeclared identifier '" (:name callee) "' (only hidden friends declare it)") {:codegen/refused :undecl})))
     (let [sure (atom 0) doubt (atom 0)
           ;; (cpp-tpl2, the checker: each sure drop's substitution failure, cx-subst-fail!'s, with the node the analysis was at:
           ;; GCC's explanation, an error there, when the call finds no viable function; sema's resolve-overload)
@@ -5336,7 +5383,7 @@
                                                  (when (and (sema/checking?) (cx-ttp-types-differ? t a))
                                                    (throw (ex-info (str "codegen: a template template argument of another non-type parameter type for " (:name t))
                                                                    {:codegen/refused :template :cx/sure-drop true})))
-                                                 (instantiate-fn tid a))
+                                                 (binding [*cx-call-conv* [tid a args]] (instantiate-fn tid a)))
                                                (do
                                                  ;; (cpp-small, G1, the checker: the explicit arguments substituted into the signature first)
                                                  (when (sema/checking?) (cx-explicit-subst! t ex))
@@ -5665,6 +5712,32 @@
                                                   (let [ok (key (:ret (:ty g)))] (and ok (not= ok nk)))))))
                                  (.get ^java.util.HashMap (:names ns) (:name k))))
                   (sema/*on-refusal* (ex-info (str "codegen: ambiguating new declaration of '" (:name k) "'") {:codegen/refused :redecl}) k))))))
+        ;; (cpp-sema-inst (5), the checker: [temp.friend]/1.3 with [temp.deduct.decl]/1, an unqualified friend declarator that is a
+        ;; template-id, `friend void proc<>(S*);`, names the specialization of a function template of its namespace that deduction
+        ;; from its type finds, the template's associated constraints satisfied ([temp.deduct.general]/5): in a class template's
+        ;; specialization, every template of that name failing surely -- its deduction by the algorithm, its constraints with no
+        ;; doubt -- is GCC's "template-id 'proc<>' for 'void proc(S<X>*)' does not match any template declaration", at the friend;
+        ;; cpp2a/concepts-friend1.C's S<X> of `template<Eq T> void proc(S<T>*)`)
+        (when (and (sema/checking?) sema/*on-refusal* (:cls scope) (seq (:targs (abi/cls (:cls scope)))) (not (#'sema/header-node? k))
+                   (string? (:name k)) (re-matches #"[A-Za-z_]\w*" (:name k)) (empty? (#'sema/qualifier-before k))
+                   (re-find (re-pattern (str "\\b" (:name k) "\\s*<")) (str (#'sema/node-text k))))
+          (let [ts (keep #(when (and (= :tmpl (:e %)) (= :fn (:tk %))) (tmpl (:id %))) (.get ^java.util.HashMap (:names ns) (:name k)))
+                ty (try (dissoc (sema/resolve-type fs (get-in k [:type :qualType])) :cq) (catch arbace.lang.ExceptionInfo _ nil))
+]
+            (when (and (seq ts) (abi/fn? ty) (not (dependent? ty))
+                       (every? (fn [t]
+                                 (try (let [b (atom {})]
+                                        (if (deduce-type b (:id t) (sym-sig t) ty)
+                                          (if-let [args (finish-deduction t @b)]
+                                            (do (instantiate-fn (:id t) args) false)
+                                            false)
+                                          (not (dependent? (sym-sig t)))))
+                                      (catch arbace.lang.ExceptionInfo x
+                                        (boolean (or (:cx/constraint-false (ex-data x)) (:cx/sure-drop (ex-data x)))))))
+                               ts))
+              (sema/*on-refusal* (ex-info (str "codegen: template-id '" (:name k) "<>' does not match any template declaration (a friend's specialization)")
+                                          {:codegen/refused :template :cx/node k})
+                                 k))))
         ;; (queue 602, the checker: an unqualified friend function declaration of a class no template's, whose name the
         ;; innermost enclosing namespace does not declare with that signature, declares that namespace's function, visible to
         ;; argument-dependent lookup alone until the namespace declares it ([namespace.memdef]/3 of C++17, [dcl.meaning.general]/2.3
@@ -5728,8 +5801,13 @@
                              (.get ^java.util.HashMap (:names ns) (:name k)))]
             (upd-tmpl! old assoc :pattern pat :params (tparams k) :scope fs :sig nil)
             (let [tid (next-id)]
+              ;; (cpp-sema-inst (5), the checker: with its requires-clause, the friend template's associated constraints as any
+              ;; function template's ([temp.constr.decl]/3; [temp.friend]/9 allows a constrained friend template defined in its
+              ;; class; the parser puts its template-head's requires-clause on the FriendDecl): `template <typename t2> requires false
+              ;; friend void foobar(S, t2) {}` no candidate, cpp2a/concepts-pr68093-1.C)
               (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name (:name k) :scope fs :path (:path ns) :params (tparams k) :pattern pat
                                                 :pos (:_b k) :insts {}}
+                                         (and (sema/checking?) (or (:requiresClause k) (:requiresClause n))) (assoc :constraint (or (:requiresClause k) (:requiresClause n)))
                                          (:cls scope) (assoc :friend-cls (:cls scope))))
               (enter! ns (:name k) (cond-> {:e :tmpl :tk :fn :id tid :pos (long (or (:_b k) 0))} (:cls scope) (assoc :friend-cls (:cls scope))))))))
       nil)

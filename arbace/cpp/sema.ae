@@ -2523,12 +2523,14 @@
   too few arguments, `*` of a non-pointer, a member of a non-class; queue 584: a unary operator's operand of a type it does not
   take, [expr.unary.op]/7-10; a nested-name-specifier's type that is no class, [temp.deduct.general]/11.3; cpp-sema-const: a call
   through a pointer to function of too many arguments, [expr.call]/7, an implicit conversion no standard conversion makes,
-  [conv]/1), and a qualified name no complete class without bases declares (name-expr's); never over a type
+  [conv]/1), and a qualified name no complete class without bases declares (name-expr's); cpp-sema-inst (5): a template
+  argument's narrowing in its converted constant expression, [temp.arg.nontype]/1 -- a concept-id's parameter mapping whose
+  substitution fails, [temp.constr.atomic]/3, cpp2a/concepts-narrowing1.C's Geometry<INIT::n> of -1 for unsigned char; never over a type
   the slice left dependent or undeduced."
   [e]
   (let [m (str (ex-message e))]
     (boolean (and (checking?)
-                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template)" m)
+                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template)" m)
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
 (declare const-int analyze)
@@ -2639,7 +2641,8 @@
                       (map? rc) (= "DeclRefExpr" (:kind rc)) (not (header-node? rc))))
            (do ;; (cpp-tpl2: the error recorded as GCC's explanation of the unsatisfied constraint, at the atom, when a caller asks,
                ;; *cx-constraint-explain*: the template constraint failure's or the call's report carries it)
-               (when-let [x *cx-constraint-explain*]
+               ;; (cpp-sema-inst (5): not a parameter mapping's narrowing, which GCC explains in a note alone)
+               (when-let [x (when-not (re-find #"^codegen: narrowing conversion of '[^']*' to the template parameter's type" (str (ex-message e))) *cx-constraint-explain*)]
                  (swap! x conj {:msg (ex-message e) :node (or (:cx/node (ex-data e)) rc)}))
                false)
            (doubt!))))))
@@ -12706,6 +12709,26 @@
           {:op :mfield :obj obj :m m :ty (cond-> (:to mt) (:c (:ty obj)) (assoc :c true)) :cat (if (= :lv (:cat obj)) :lv :xv)}))
       (fail :operator "binary " o))))
 
+(defn- cx-sure-throwing?
+  "cpp-sema-inst (5), the checker: whether the typed expression `x` surely is potentially-throwing ([except.spec]/6.1): it calls
+  a function of the user's own code, neither implicit, defaulted nor deleted nor a destructor, declared without any
+  exception specification ([except.spec]/1: no noexcept-specifier, no throw()), so its exception specification is
+  potentially-throwing ([except.spec]/5)."
+  [x]
+  (let [found (atom false)]
+    ((fn walk [x] (cond (map? x) (when-not (:kind x)
+                                   (when-let [f (when (integer? (:fn x)) (fnd (:fn x)))]
+                                     (let [nd (:node f) qt (str (get-in nd [:type :qualType]))]
+                                       (when (and nd (not (:implicit f)) (not (:defaulted f)) (not (:deleted f)) (not (:noexcept f))
+                                                  (not (:nx (:ty f))) (not (header-node? nd)) (= "FunctionDecl" (:kind nd))
+                                                  (not (re-find #"\bnoexcept\b|\bthrow\s*\(" qt)))
+                                         (reset! found true))))
+                                   (doseq [[k v] x :when (not (#{:scope :node :def-scope :parent :names :usings :ty} k))] (walk v)))
+                        (sequential? x) (doseq [y x] (walk y))
+                        :else nil))
+     x)
+    @found))
+
 (defn- cx-read-only!
   "h-cpp-consteval (the checker): [expr.assign]/1, the left operand of an assignment a modifiable lvalue: not a variable of a
   const-qualified scalar type (GCC's \"assignment of read-only variable\")."
@@ -12721,8 +12744,12 @@
   ;; (only in the user's own code: a function's body that is neither implicit nor defaulted -- an implicitly declared copy
   ;; assignment's memberwise `=` of a const member is the deletion's business, [class.copy.assign]/10, its unit's analysis
   ;; otherwise refused; init/uninitialized1.C, cpp1y/constexpr-tracking-const4.C)
+  ;; (cpp-sema-inst (5): and a requirement's expression, a requires-expression's in the user's code, [expr.prim.req.simple]/1:
+  ;; the substitution's ill-formed assignment makes the requirement false; concepts/diagnostic15.C's `R<Out>(*o) = N` of a
+  ;; const int&)
   (when (and (checking?) (not= :var (:op l)) (#{:lv :xv} (:cat l)) ctx
-             (let [f (some-> (:fn-id ctx) fnd)] (and f (not (:implicit f)) (not (:defaulted f)) (not (:header f)))))
+             (or (and *cx-requirement* (not (:fn-id ctx)))
+                 (let [f (some-> (:fn-id ctx) fnd)] (and f (not (:implicit f)) (not (:defaulted f)) (not (:header f))))))
     (let [t (abi/non-ref (:ty l))]
       (when (and (map? t) (:c t) (abi/scalar? (abi/unq t)))
         (fail :assign (or what "assignment") " of read-only location")))))
@@ -16117,6 +16144,11 @@
                                                     ;; (a false met with a doubt: for the code generator true, as before)
                                                     (and (not ok) @d (not (checking?))) true
                                                     :else ok))
+                                            ;; (cpp-sema-inst (5): a noexcept requirement, [expr.prim.req.compound]/1.2, of an
+                                            ;; expression that surely is potentially-throwing, [except.spec]/6.1: a call of a
+                                            ;; function the user declared without any exception specification -- false;
+                                            ;; cpp2a/concepts-noexcept1.C's `{ f1(t) } noexcept;` of `void f1(int);`)
+                                            (and (checking?) (:_noexcept r) (nil? (:_ret r)) (cx-sure-throwing? x)) false
                                             (or (:_ret r) (:_noexcept r)) (do (doubt!) true)
                                             ;; (cpp-tpl2, the checker: a non-static member function named by a class member access
                                             ;; and not called, [expr.ref]/6.3.2 ("can be used only as the left-hand operand of a

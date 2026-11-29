@@ -7656,6 +7656,11 @@
                 ;; assume_semicolon: no skipping into a later member's body)
                 (and (= ctx :member) (not (skim? p)) (not (eof? p)))
                 (do (soft-diag! p (last-ix p) "expected ';' at end of member declaration") (conj out (assoc n :_semi-missing true)))
+                ;; (cpp-sema-inst (5): a declaration whose type no lookup found, "'B' does not name a type" reported: the rest
+                ;; of it skipped to its end, no second error of the same declaration -- C++17's `template <bool B> requires B
+                ;; void foo() { }`, concepts/diagnostic11.C, [temp.pre]/1 of C++17 having no requires-clause)
+                (and (:undeclared-type ds) (not= ctx :block) (not (skim? p)))
+                (do (skip-statement! p (ix p)) (conj out n))
                 :else (perr p "a declaration")))))))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -8198,6 +8203,16 @@
                              (let [x (tentatively p (fn [p] (seek! p cb) (let [x (with-gt p true (parse-expr p))] (when (= (ix p) ce) x))))]
                                (when (map? x) x)))
                         e (last-ix p)]
+                    ;; (cpp-sema-inst (5): [basic.scope.pdecl]/14 with its note 3, a concept-definition's constraint-expression
+                    ;; cannot use its own concept-name: its own name in its constraint-expression, unqualified and named by no
+                    ;; earlier declaration, is undeclared ([basic.lookup.unqual]): GCC's "'Recursive' was not declared in this
+                    ;; scope", at the first; cpp2a/concepts.C)
+                    (when (and *full-headers* (not (skim? p)) (main-tok? p ni) (nil? (lookup (scope p) nm)))
+                      (when-let [i (first (filter (fn [i] (let [^T t (tok-at p i)]
+                                                            (and (identical? :id (.-k t)) (= nm (.-s t))
+                                                                 (not (contains? #{"::" "." "->"} (ts (tok-at p (dec (long i)))))))))
+                                                  (range cb ce)))]
+                        (soft-diag! p i (str "'" nm "' was not declared in this scope"))))
                     (expect! p ";")
                     ;; (queue 336: its parameters' count and whether the last is a pack, for a type-constraint's arguments)
                     (sc/declare! (sc/decl-scope (scope p)) {:k :concept :name nm :nparams (count ps)
@@ -8207,6 +8222,11 @@
                                                             ;; first template parameter a type parameter)
                                                             :type-concept (= "TemplateTypeParmDecl" (:kind (first ps)))})
                     [(node p "ConceptDecl" hb e (cond-> {:name nm :loc (loc p ni) :inner ps} cx (assoc :constraintExpr cx)))])))
+            ;; (cpp-sema-inst (5): [temp.pre]/2, the declaration of a template-declaration declares or defines a function, a
+            ;; class, a variable, a member or an alias: an empty-declaration none, GCC's "expected unqualified-id before ';'
+            ;; token" at the semicolon; concepts/diagnostic18.C's `template <auto = 0> requires ([]{}());`)
+            (and (is? p ";") (main-tok? p (ix p)) (not (skim? p)))
+            (do (soft-diag! p (ix p) "expected unqualified-id before ';' token") (adv! p) [])
             :else
             (do (st! p THDR {:names (vec (remove nil? names)) :n (count names) :params ps :depth depth})
                 (let [ns (try (parse-external-decl p (if (= ctx :member) :member :top)) (finally (st! p THDR nil)))
@@ -9045,6 +9065,18 @@
   (let [b (ix p)
         _ (skip-requires-clause! p)
         e (ix p)]
+    ;; (cpp-sema-inst (5): GNU's statement-expression, which the GCC manual allows inside a function alone ("Statements and
+    ;; Declarations in Expressions"): in a requires-clause outside any function body, GCC's "statement-expressions are not
+    ;; allowed outside functions nor in template-argument lists", at its parenthesis; concepts/diagnostic18.C's `requires({})`)
+    (when (and (nil? *fn-start*) (not (skim? p)) (main-tok? p b))
+      (loop [i (inc b) d 0]
+        (when (< i e)
+          (let [^T t (tok-at p i)]
+            (cond (and (zero? d) (t= t "(") (t= (tok-at p (inc i)) "{"))
+                  (soft-diag! p i "statement-expressions are not allowed outside functions nor in template-argument lists")
+                  (t= t "{") (recur (inc i) (inc d))
+                  (t= t "}") (recur (inc i) (dec d))
+                  :else (recur (inc i) d))))))
     (when (and *full-headers* (not (skim? p)))
       (let [x (tentatively p (fn [p] (seek! p (inc b)) (let [x (with-gt p true (parse-expr p))] (when (= (ix p) e) x))))
             ;; (cpp-tpl2: else by its own grammar, [temp.pre]/1's constraint-logical-or-expression of primary expressions joined
