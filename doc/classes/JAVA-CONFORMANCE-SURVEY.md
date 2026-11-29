@@ -5824,3 +5824,85 @@ values for the arguments.
 Checked on the build: Java's essential interp subset (`bin/java-check --essential`) 428 of 428, as recorded, its three
 controls failing as they must; goi's essential check (`bin/goi check --essential`) 828 of 828, no regression, its controls failing as they must; Clojure's suite on the test build (`CLOJURE_TESTS_GO=... bin/clojure-tests`) 81 namespaces, 804 tests, 20,744 assertions, 0 failures, 0 errors, no regressions, its control failing as it must. No record or
 class changed: a Java train records the rows (their `:speed-hang` entries) from a whole interp run on its executable.
+
+## As built: java-tail-1129, Java's deferred rows after train 12 (2026-11-29; branch `java-tail-1129`, from mac/next `be568fea1`)
+
+Diagnosed on train 12's executables (`67ef58a13c1d9da91b60`, javac's tool `javac-3d981a30166ececaa0f6`, `REPR_JAVA_STALE_OK=1`)
+by single tests, j2g unit fixtures, Go probes and two compiled runs. The deferred rows after train 12 were interp 9, compiled 11
+and print 3. t04656 (ECoreIndexOf, interp, `:speed-hang`) went to java-speed-1129 (the coordinator, 2026-11-29). The other 22,
+by cause:
+
+- **t06256** (SerializableObjectMethods, interp, `:serialization`). `I2::hashCode` is deserialized, then called on `new I2() {}`. The call
+  reached I2's redeclared `int hashCode();` (abstract, no body). The cause was in interp.ae's vtable!: it put an interface's abstract
+  method into the vtable of a class whose superclass of the world (Object) implements it. CallV.lookup found the abstract method and
+  compiled it ("has no body"). Now an interface's abstract method that the class's nearest superclass of the world implements is no
+  longer the class's (`world-implements?`: the reflective method, not abstract). The call falls to the world's method by reflection
+  (JLS 8.4.8). Proven on train 12's executable with the checkout on ARBACE_PATH: t06256 passes interpreted. Java's essential interp
+  subset is 428 of 428 as recorded, and its three controls fail as they must.
+- **t08077, t08078** (GetInstanceTests, NullParent; interp and compiled, `:security`). XMLDSigRI's initializer (Init.init) failed on two
+  things, past java-small's ProviderConfig:
+  - java.xml.crypto's message bundle `com/sun/org/apache/xml/internal/security/resource/xmlsecurity` was missing (jdk26u has only its
+    `_en`);
+  - `JavaUtils.checkRegisterPermission` calls `System.getSecurityManager()`, which jrt lacks.
+
+  Built:
+  - bin/jrt-convert's data step puts java.xml.crypto's three resources into jdk/data, as make/modules/java.xml.crypto/Java.gmk puts
+    them into the module (`xml_clean SRC DATA all`: its one bundle is the English one). The three files are byte for byte the JDK
+    build's modules/java.xml.crypto, and generated.edn's :data now compares them with that module. jdk/data and the provenance's
+    count (130 -> 133) are committed by hand, as java-ffm-1127 did; `xml_clean` without `all` still makes java.xml's resources byte
+    for byte jdk/data's. LICENSE.md has an item for them (Apache Santuario, Apache License 2.0).
+  - `System.getSecurityManager()` and `setSecurityManager(sm)` are j2g-static functions when SecurityManager is translated (model.ae's
+    j2g-static?, out.ae's support code): jdk26u's null and UnsupportedOperationException.
+
+  Proven at the compiled level: both pass in a javac-world shard (the checkout's j2g and jdk/data). At the interp level, a probe got
+  the run past the bundle (the cleaned properties on ARBACE_PATH). It then stopped at the missing getSecurityManager, which the
+  compiled shard's identical translation of javac's world passes. The interp rows need javac's tool rebuilt; no tool was built here.
+- **t04701** (ChainedExceptions, compiled, `:stack`) and **t06329** (NullCheckLineNumberTest, compiled, `:stack`): the lines of compiled
+  frames in a class read with its Java lines. The converter puts a throw's line on its expression (`(throw ^{:java/line 48}
+  (HighLevelException. e))`), so the panic took the enclosing line. Here that was the member's own forms line (decls' member-line,
+  the .ae's 55), and the new's Java line was compared with it (only a later line was written). j2g now:
+  - gives a throw statement its expression's Java line (code.ae's throw-line);
+  - writes a call or creation under the member's forms line (no statement's line yet, `*member-line?*`) on its Java line;
+  - writes a bound method reference's null check on its own Java line, earlier or later than its statement's (javac's
+    requireNonNull at the reference, 8172880). Its temporary's form is lined, so that a folded let does not move it.
+
+  Classes without Java lines (jdk/, the runtime, c2j's) are unchanged: :java-line is set only in a class read with them. j2g unit
+  `test-java-lines` uses the fixture test/j2g/unit/lines; the old code fails both line checks. Proven at the compiled level: t04701
+  and t06329 pass, and a regression sample of 26 passing stack-trace, line and null-check rows all pass as recorded (t04377 t04402
+  t04611-t04615 t04618 t04684 t04688 t04702 t04704-t04707 t05253 t05254 t05766 t05859 t06142 t06296 t06304 t06314 t06326-t06328).
+- **t04816** (java/lang/ref/Basic, compiled, `:references`). The run dequeued 2 of its 3 references: Basic's weak and phantom
+  references, never the phantom reference to its field's `new Sub()`. Sub has no field of its own, so its Go struct is jrt.Object's
+  header alone: 8 bytes without a pointer. Go's tiny allocator packs such objects into one 16-byte block, freed only when all of them
+  are dead, so its cleanup (runtime.AddCleanup, the phantom's enqueue) never runs. A Go probe reproduces this with Basic's shape (a
+  finalizer, two cleanups and weak pointers on the header, an 8-byte Sub): Sub's cleanup never runs, and with 8 bytes of padding it
+  runs in the next cycle. The interpreted run passes: an interpreted object is a Dyn. j2g pads a translated class of no field of its
+  own over jrt.Object with `j2g_pad [8]byte` (decls.ae's class struct), as round 54 padded jrt's objectInstance (`new Object()`).
+  The cost is 8 bytes on each object of a fieldless class; c2j's code classes keep their header alone. j2g unit: Q (no field) is
+  padded and F (an int field) is not; the old code fails the first check. Proven at the compiled level (a second run, the whole
+  program translated with the padding, 23.3 GB): t04816 passes, and 19 passing rows pass as recorded: java/lang/ref's (t04817-t04819,
+  t04821-t04827), finalization's (t04275 t04682 t04683), WeakHashMap's (t05674 t05675), t04702 t04706 t04611 t06142.
+
+The compiled runs used train 12's compiled namespaces with `JAVA_CHECK_AOT_STALE_OK=1` (jdk/data moves the runtime's key; jrt and
+the runtime's sources are unchanged). The first run (32 GiB ticket, 1 h 28 min, 36.6 GB peak, the javac shard's j2g the largest)
+covered t04701 t06329 t04816 t08077 t08078 and the 26-row sample: 30 pass, t04816 failing as recorded before the padding. Judged by
+`bin/java-check --judge --partial`: 0 regressions in either run. j2g's unit tests: the 7 failures other than these are as on next.
+
+Not fixed, with evidence:
+- **t03640** (TestAssertWhenOuterStripMinedLoopRemoved; interp `:speed-hang`, compiled `:speed-hang-compiled`): n/a candidate.
+  It is HotSpot's C2 regression test for an assertion in loop strip mining. Its main runs `test()` 10,000 times, each a loop of 100,000
+  iterations with two `MemorySegment.setAtIndex(JAVA_LONG, ...)` stores: 2 x 10^9 foreign-memory stores through the layouts' var
+  handles, a loop only an optimizing JIT finishes in jtreg's time. It is the kind `:jit-loops` (n/a, the user's JD6) names, and it
+  times out at both levels (train 10's record: 603 s of CPU interpreted under the cap).
+- **t06279** (LambdaTest5, compiled, `:j2g-deep-stack`): n/a candidate. It expects a StackOverflowError from unbounded recursion.
+  This is J2G-SPEC's V1, kept by JCS121 (c) (2026-10-28): Go's stack overflow is fatal and not recoverable.
+- **t08164** (FindOneCharEncoderBugs, both levels, `:nio`): a direct buffer's isDirect() is false by JCS152 (a), which the user kept
+  on 2026-11-28 (the row stays deferred).
+- **t08314** (print, `:print-classes-unnamed`): DECISION 610-2 (a), the user's: the slot rule stays and the row stays deferred.
+- **t05503** (print, `:print-type-arguments`): DECISION 538-1 (b), the user's: deferred until JFS75 (b)'s model carries type arguments.
+- **t06125** (print, `:print-pin-casts`): left. The choice is open from t4-print-1125 (the printer leaving out casts javac's choice does
+  not need, or the converter pinning a call whose casts chose it), and making it is the user's.
+- **t05346** (both levels) and **t07869** (both levels; compiled refused at javax.naming.CommunicationException): JNDI's LDAP provider,
+  JCS234 (a): deferred until JNDI's providers have tests of their own.
+- **t08097** (BeanLinkerRecordsTest, both levels, `:invoke`): jdk.dynalink, a module outside the world (interp ClassNotFoundException
+  CallSiteDescriptor, compiled refused at SimpleRelinkableCallSite). Bringing jdk.dynalink in needs its linkers' method handles and
+  call sites (java.lang.invoke beyond what j2g compiles, J2G-SPEC §12): not in reach here.
