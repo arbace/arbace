@@ -6039,7 +6039,7 @@
   (when (and (checking?) (not *ce-in-call*) (not *ce-fold*))
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/top (some-> *ce-pos* deref)}))))
 
-(declare ce-loop-limit! ce-undefined? ce-lv ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end!)
+(declare ce-loop-limit! ce-undefined? ce-lv ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
 
 (def ^:dynamic *ce-analyzing*
   "h-cpp-read: the functions whose bodies a constant evaluation is analyzing (their ids), so that a call of one from within
@@ -6492,6 +6492,10 @@
                ;; (cpp-read-tail, the checker: GCC's __builtin_strlen, evaluated in a constant expression -- the GCC manual's "Other
                ;; Built-in Functions": the string's characters before its first null; strlen itself is no constexpr function --
                ;; read from the array the pointer points into, past its end not a constant: cpp23/attr-assume9.C's length ())
+               ;; (cpp-read-tail3, the checker: std::allocator<T>::allocate and deallocate, [expr.const]/5.20 (P0784R7), evaluated as
+               ;; the allocation they are, not by their bodies: ce-std-allocator-call)
+               (and (checking?) (>= (long *cxx-year*) 20) *ce-heap* (ce-std-allocator-fn (:fn e)))
+               (ce-std-allocator-call e env (ce-std-allocator-fn (:fn e)))
                (and (checking?) (= "__builtin_strlen" (:builtin (fnd (:fn e)))) (= 1 (count (:args e))))
                (let [a (first (:args e))
                      p (ce-eval (if (and (map? a) (= :expr (:i a))) (:e a) a) env)]
@@ -7082,6 +7086,67 @@
     (boolean (and f (not (:cls f)) (= "std" (some (fn [p] (when (= :ns (first p)) (second p))) (:path f)))
                   (re-matches #"construct_at(<.*)?" (str (:name f)))))))
 
+(declare ce-store ce-init)
+
+(defn- ce-std-allocator-fn
+  "cpp-read-tail3: :allocate or :deallocate when the function `fid` is std::allocator<T>'s member of that name, else nil."
+  [fid]
+  (let [f (when fid (fnd fid)) c (some-> f :cls abi/cls)]
+    (when (and c (:targs c) (= "allocator" (str/replace (str (:name c)) #"<.*$" ""))
+               (= [[:ns "std"]] (filterv #(= :ns (first %)) (:path c)))
+               (#{"allocate" "deallocate"} (:name f)) (not (:static f)))
+      (keyword (:name f)))))
+
+(defn- ce-std-allocator-call
+  "cpp-read-tail3 (the checker): a call of std::allocator<T>::allocate(n) or deallocate(p, n) in a constant evaluation, which
+  [expr.const]/5.20 (P0784R7) admits as the allocation it is ([allocator.members]/5: the storage of an array of n T, the array's
+  lifetime begun and none of its elements'): a cell of n elements with no value, the evaluation's allocation (freed by
+  deallocate, which takes no storage it did not allocate: GCC's \"deallocation of storage that was not previously allocated\"),
+  its element type kept for a placement new into it (ce-new). cpp26/constexpr-new3.C."
+  [e env which]
+  (let [arg (fn [a] (ce-eval (if (and (map? a) (= :expr (:i a))) (:e a) a) env))
+        f (fnd (:fn e)) c (abi/cls (:cls f))]
+    (case which
+      :allocate (let [n (long (ce-num (arg (first (:args e)))))
+                      _ (when (or (neg? n) (> n 100000)) (not-constant "an allocation of " n " elements"))
+                      v (vec (repeat n nil))
+                      cell (atom v)]
+                  (ce-adopt! cell [] v)
+                  (swap! *ce-heap* assoc cell {:array true :at (:cx-at e) :alloc-et (first (:targs c))})
+                  {::base {::cell cell ::path []} ::i 0 ::n n})
+      :deallocate (let [p (arg (first (:args e)))
+                        cell (ce-heap-cell p)
+                        h (when cell (get @*ce-heap* cell))]
+                    (cond (nil? h) (ub! e "deallocation of storage that was not previously allocated")
+                          (:freed h) (ub! e "deallocation of already deallocated storage"))
+                    (swap! *ce-heap* assoc-in [cell :freed] true)
+                    (ce-kill! [cell])
+                    0))))
+
+(defn- ce-placement-in-allocation
+  "cpp-read-tail3 (the checker): a placement new from C++26 (P2747R2) into storage std::allocator<T>::allocate gave (its cell's
+  :alloc-et T), [expr.const]/5.18 of C++26: the placement argument points to an object of a type similar to the allocated type,
+  or for an array new to the first element of an object of an array type similar to it -- one of another element type GCC's
+  \"accessing value of 'heap ' through a 'long int' glvalue\", an array past the storage's end \"array subscript value 'K' is outside
+  the bounds of array 'heap '\" (cpp26/constexpr-new3.C); an array new's elements initialized in place. Nil when the location is
+  no such storage's (ce-new's own rules)."
+  [e env l]
+  (let [h (when *ce-heap* (get @*ce-heap* (::cell l)))
+        at (:alloc-et h)]
+    (when (and at (= 1 (count (::path l))) (integer? (first (::path l))))
+      (let [et (:et e) i (long (first (::path l))) cnt (count @(::cell l))
+            tn (fn [t] (or (try (gcc-type-str (abi/unq t)) (catch Exception _ nil)) (pr-str (abi/unq t))))]
+        (when-not (= (abi/unq et) (abi/unq at))
+          (ub! e "accessing value of 'heap ' through a '" (tn et) "' glvalue in a constant expression"))
+        (if (:n e)
+          (let [n (long (ce-num (ce-eval (:n e) env)))]
+            (when (> (+ i n) cnt)
+              (ub! e "array subscript value '" (- cnt i) "' is outside the bounds of array 'heap ' of type '" (tn at) " [" cnt "]'"))
+            (let [vs (ce-init (abi/arr n et) (:init e) env)]
+              (dotimes [k n] (ce-put! {::cell (::cell l) ::path [(+ i k)]} (ce-store et (nth vs k nil))))
+              {::base {::cell (::cell l) ::path []} ::i i ::n cnt}))
+          nil)))))
+
 (defn- ce-new
   "cpp-ce2 (the checker): a new-expression in a constant evaluation, [expr.new], [expr.const]/5.20 (P0784R7): the global
   replaceable allocation function's storage, an object of its own cell, initialized ([expr.new]/22: default-initialized, a
@@ -7105,7 +7170,10 @@
             l (cond (ce-loc? p) (ce-res p)
                     (and (ce-ptr? p) (ce-loc? (::base p))) (ce-res (update (::base p) ::path conj (::i p)))
                     :else (not-constant "a placement new at " (pr-str (type p))))
-            et (:et e) u (abi/unq et)]
+            et (:et e) u (abi/unq et)
+            arr (when (and (checking?) (>= (long *cxx-year*) 26)) (ce-placement-in-allocation e env l))]
+       (or arr
+       (do
         (when (:n e) (not-constant "an array placement new"))
         (ce-union-write! e nil l true)
         (let [i (:init e)
@@ -7113,7 +7181,7 @@
           (when (and *ce-dead* (empty? (::path l))) (swap! *ce-dead* disj (::cell l)))
           (ce-adopt! (::cell l) (vec (::path l)) v)
           (ce-put! l v)
-          l))
+          l))))
     (let [et (:et e) u (abi/unq et)
           at (:cx-at e)]
       (if (:n e)
