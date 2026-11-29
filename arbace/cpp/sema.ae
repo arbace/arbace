@@ -14310,7 +14310,9 @@
         a (if (and (= how :await) (:await-transform co)) (coro-promise-call ctx "await_transform" [e]) e)
         aw (or (when (class-operand? a) (operator-call ctx " co_await" [a])) a)
         aw (if (and (= :pr (:cat aw)) (abi/class? (abi/unq (:ty aw)))) (materialize aw) aw)
-        _ (when-not (and (lv? aw) (class-id (:ty aw))) (fail :coroutine "an awaiter of type " (pr-str (:ty aw))))
+        _ (when-not (and (lv? aw) (class-id (:ty aw)))
+            (throw (ex-info (str "codegen: an awaiter of type " (pr-str (:ty aw)))
+                            {:codegen/refused :coroutine :cx/coro-awaiter how :cx/coro-awaiter-ty (:ty aw)})))
         k (swap! opaque-ids inc)
         ov {:op :opaque :id k :ty (:ty aw) :cat :lv}
         call (fn [m args] (analyze ctx (member-call-node ov m args)))
@@ -17463,6 +17465,30 @@
                        {:s :try :body {:s :block :items (cond-> [body] fall (conj fall))} :handlers [{:body ue}]}
                        {:s :label :name "__coro_final" :body {:s :expr :e fin-aw}}]}))
 
+(def ^:private cx-gcc-type-name {:bool "bool" :int "int" :void "void" :char "char" :long "long int" :double "double" :float "float"})
+
+(defn- cx-coro-final-check!
+  "cpp-read-tail2 (the checker, whose analysis of a coroutine's body stays the plain one): [dcl.fct.def.coroutine]/5 with
+  [expr.await]/3.3-3.7, the final suspend point's `co_await p.final_suspend()`: its awaiter -- final_suspend's result, no
+  await_transform, an operator co_await's when one applies -- needs await_ready, await_suspend and await_resume, so one of a
+  non-class type is ill-formed: GCC's \"'final_suspend()' awaitable type 'bool' is not a structure\" at the body's closing
+  brace. Probed by the code generator's coroutine-body with the checker's other reports held, its side effects on the function
+  undone; a body the probe refuses before the final suspend judges nothing (GCC checks the final awaiter after the body).
+  coroutines/pr104051-0.C."
+  [ctx fid pids f]
+  (when (and (checking?) *on-refusal* (coroutine-node? (:body f)) (not (header-node? (:node f)))
+             (get-in (:body f) [:range :end :offset]))
+    (let [x (try (binding [*on-refusal* (fn [& _] nil)] (coroutine-body ctx fid pids (:body f)) nil)
+                 (catch arbace.lang.ExceptionInfo x x)
+                 (finally (upd-fn! fid dissoc :coro)))]
+      (when (and x (= :final (:cx/coro-awaiter (ex-data x))))
+        (let [t (abi/unq (:cx/coro-awaiter-ty (ex-data x)))
+              nm (when (= :b (:k t)) (get cx-gcc-type-name (:n t)))]
+          (when nm
+            (*on-refusal* (ex-info (str "codegen: 'final_suspend()' awaitable type '" nm "' is not a structure")
+                                   {:codegen/refused :coroutine :cx/node {:range {:begin (get-in (:body f) [:range :end])}}})
+                          {:range {:begin (get-in (:body f) [:range :end])}})))))))
+
 (declare analyze-fn!*)
 
 (defn analyze-fn!
@@ -17542,7 +17568,7 @@
                                        {:s :block :items []}
                                        ;; (queue 393, W4: a coroutine's body, by the code generator; the checker's analysis as before)
                                        (and (not (checking?)) (coroutine-node? (:body f))) (trace #(coroutine-body ctx fid pids (:body f)))
-                                       :else (trace #(stmt ctx (:body f)))))
+                                       :else (do (cx-coro-final-check! ctx fid pids f) (trace #(stmt ctx (:body f))))))
             ;; (queue 499: a user-provided destructor destroying a subobject whose destructor is deleted, cx-user-dtor-subs!)
             _ (when body (cx-user-dtor-subs! f cls))
             ;; a constructor's or destructor's function-try-block: control reaching a handler's end rethrows the exception

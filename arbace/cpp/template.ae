@@ -1509,10 +1509,26 @@
   (when (and (sema/checking?) (symbol? f) (nil? (namespace f)) (map? pt))
     (when-let [e (first (filter #(= :var (:e %)) (sema/lookup scope (name f))))]
       (let [vid (:id e) v (sema/var* vid)]
+        ;; (cpp-read-tail2: a constrained placeholder parameter, `P auto`, takes the variable's class type ([dcl.type.auto.deduct]),
+        ;; which satisfies its type-constraint ([temp.param]/4), else GCC's "placeholder constraints not satisfied" -- the
+        ;; constraint's atoms' errors its explanations, class-constraints-check!'s; cpp2a/concepts-pr97093.C's m<cc>)
+        (let [u (abi/unq pt)]
+          (when (and (= :auto (:k u)) (:tc u) (map? (:ty v)) (abi/class? (abi/unq (:ty v))) (:type-constraint @sema/hooks))
+            (let [d (atom false) ex (atom [])
+                  ok (try (binding [sema/*constraint-doubt* d sema/*no-user* false sema/*cutoff* Long/MAX_VALUE sema/*cx-constraint-explain* ex]
+                            ((:type-constraint @sema/hooks) scope (str/trim (str (:tc u))) (abi/unq (:ty v))))
+                          (catch arbace.lang.ExceptionInfo _ (reset! d true) true))]
+              (when (and (false? ok) (not @d))
+                (throw (ex-info "codegen: placeholder constraints not satisfied"
+                                (cond-> {:codegen/refused :template :cx/sure-drop true :cx/constraint-false true}
+                                  (seq @ex) (assoc :cx/explain (vec (distinct @ex))))))))))
         ;; (cpp-read-tail: not for a parameter of the variable's own class type, C++20's class-type template parameter copy-initialized
         ;; from it, which is no conversion: `B<ca>` of `template<A>` and `constexpr A ca{3};` had been "no viable conversion")
         (when (and (map? (:ty v)) (abi/class? (abi/unq (:ty v)))
-                   (not (and (abi/class? (abi/unq pt)) (= (:id (abi/unq pt)) (:id (abi/unq (:ty v)))))))
+                   (not (and (abi/class? (abi/unq pt)) (= (:id (abi/unq pt)) (:id (abi/unq (:ty v))))))
+                   ;; (cpp-read-tail2: nor a placeholder parameter's, `P auto`, whose type is deduced from the argument's own,
+                   ;; [temp.arg.nontype]/1 with [dcl.type.auto.deduct]: no conversion; cpp2a/concepts-pr97093.C's m<cc>)
+                   (not (= :auto (:k (abi/unq pt)))))
           (when (and (nil? (:ginit v)) (:init v))
             (let [i (try (sema/global-init vid)
                          (catch arbace.lang.ExceptionInfo _
@@ -1939,9 +1955,15 @@
                                                                 scope))
                                                           p))])))
                             ;; a non-type parameter's type may name the parameters before it (template <class T, T v>)
-                            [(resolve-arg scope p f (let [i (min (count out) (dec np))]
-                                                      (try (bind-scope (:scope t) (subvec ps 0 i) (subvec out 0 i) nil)
-                                                           (catch arbace.lang.ExceptionInfo _ nil))))])]
+                            [(try (resolve-arg scope p f (let [i (min (count out) (dec np))]
+                                                           (try (bind-scope (:scope t) (subvec ps 0 i) (subvec out 0 i) nil)
+                                                                (catch arbace.lang.ExceptionInfo _ nil))))
+                                  ;; (cpp-read-tail2: cx-class-targ's placeholder constraint, named by the template as
+                                  ;; class-constraints-check! names it)
+                                  (catch arbace.lang.ExceptionInfo x
+                                    (if (= "codegen: placeholder constraints not satisfied" (ex-message x))
+                                      (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "' (placeholder constraints not satisfied)") (ex-data x)))
+                                      (throw x))))])]
                    (recur (rest fs) (into out xs)))
                  out))]
     (when (and (not pack?) (> (count args) np))
