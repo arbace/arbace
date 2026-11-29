@@ -6449,6 +6449,57 @@
 
 (swap! checks conj same-name-members)
 
+;; cpp-sema-rest (2): GCC's -Wreturn-local-addr (the GCC 15.2 manual's invoke.texi: "Warn about returning a pointer (or in C++,
+;; a reference) to a variable that goes out of scope after the function returns"), an error under -Werror=return-local-addr
+;; or -Werror: a function returning a reference whose return statement names a local variable or parameter of the function
+;; that is no reference and not static ("reference to local variable 'x' returned"), or a prvalue -- a literal, a T() -- for a
+;; reference to const ("returning reference to temporary"); one returning a pointer whose return statement takes such a
+;; variable's address ("address of local variable 'x' returned"); at the return statement. warn/Wreturn-local-addr.C.
+(defn return-local-addr
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        args (vec (:args u))
+        on? (and (or (some #{"-Werror=return-local-addr"} args) (some #{"-Werror"} args))
+                 (not (some #{"-Wno-return-local-addr" "-Wno-error=return-local-addr" "-w"} args)))
+        strip (fn strip [x] (if (and (map? x) (#{"ImplicitCastExpr" "ParenExpr"} (:kind x))) (strip (first (:inner x))) x))
+        report! (fn [n msg] (when-let [o (mine-at n main)]
+                              (let [[l c] (line-col starts o)] (.add out {:line l :col c :kind :error :rule :return-local-addr :msg msg}))))]
+    (when on?
+      (walk-nodes
+        (fn [f _]
+          (when (and (#{"FunctionDecl" "CXXMethodDecl"} (:kind f)) (mine-at f main))
+            (let [qt (str (get-in f [:type :qualType]))
+                  ret (str/trim (or (second (re-find #"^(.*?)\s*\(" qt)) ""))
+                  body (some #(when (= "CompoundStmt" (:kind %)) %) (:inner f))]
+              (when (and body (re-find #"[&*]$" ret) (not (re-find #"\(" ret)))
+                (let [locals (java.util.HashMap.)]
+                  (doseq [p (:inner f) :when (and (= "ParmVarDecl" (:kind p)) (string? (:name p)))
+                          :when (not (re-find #"[&]\s*$" (str (get-in p [:type :qualType]))))]
+                    (.put locals (:name p) true))
+                  (walk-nodes (fn [v _]
+                                (when (and (= "VarDecl" (:kind v)) (string? (:name v)) (not (#{"static" "extern"} (:storageClass v)))
+                                           (not (:tls v)) (not (re-find #"&\s*$" (str (get-in v [:type :qualType])))))
+                                  (.put locals (:name v) true)))
+                              body nil)
+                  (walk-nodes (fn [r _]
+                                (when (= "ReturnStmt" (:kind r))
+                                  (let [x (strip (first (:inner r)))]
+                                    (cond
+                                      (and (str/ends-with? ret "&") (= "DeclRefExpr" (:kind x)) (.get locals (get-in x [:referencedDecl :name])))
+                                      (report! r (str "reference to local variable '" (get-in x [:referencedDecl :name]) "' returned"))
+                                      (and (str/ends-with? ret "&") (not (str/ends-with? ret "&&")) (re-find #"\bconst\b" ret)
+                                           (#{"IntegerLiteral" "FloatingLiteral" "CXXScalarValueInitExpr" "CXXBoolLiteralExpr" "CharacterLiteral"} (:kind x)))
+                                      (report! r "returning reference to temporary")
+                                      (and (str/ends-with? ret "*") (= "UnaryOperator" (:kind x)) (= "&" (:opcode x))
+                                           (let [y (strip (first (:inner x)))] (and (= "DeclRefExpr" (:kind y)) (.get locals (get-in y [:referencedDecl :name])))))
+                                      (report! r (str "address of local variable '" (get-in (strip (first (:inner x))) [:referencedDecl :name]) "' returned"))
+                                      :else nil))))
+                              body nil))))))
+        (:nodes u) nil))
+    (vec out)))
+
+(swap! checks conj return-local-addr)
+
 ;; [basic.start.main]/2-3: the global namespace's main is a function returning int, not a template, not static, inline or constexpr,
 ;; and no variable of the global namespace is named main; GCC's -Wmain under -pedantic-errors (its parameters: none, or int and
 ;; char**, GNU's third char** too). GCC's "'::main' must return 'int'", "cannot declare '::main' to be a template", "cannot declare
