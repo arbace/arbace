@@ -13138,3 +13138,105 @@ class constant arguments through constexpr conversion functions (cpp0x/Wnarrowin
 arguments in a decltype (cpp1y/var-templ59.C), and GNU designators' indices that are no literals (cpp0x/desig1.C). Rows of the
 other areas met here: templates before instantiation (template/inherit8.C, cpp0x/pr88987.C, cpp1y/auto-fn29.C,
 template/crash102.C, error16.C, error37.C).
+
+## As built: cpp-read-tail, the read cell's 73 deferred rows (2026-11-28; branch `cpp-read-tail-1128` from mac/next `2d3ea0d72`)
+
+The 73 dg rows neither the own front end nor clang passes (the read cell's deferred, 6,205 / 0 / 73 at the base), one agent beside
+cpp-sema-body (templates before instantiation) and cpp-sema-misc (partial specializations, CTAD, lambdas' requires, GNU
+designators, using-declaration conflicts). Each row read against its dg lines and g++ 15.2's recorded lines
+(test/cpp/ref-dg-gxx15.edn), the own diagnostics by the worktree's .tmp/bin/dm, each rule from the standard's text (GCC's messages
+for their words only), its valid forms probed beside the invalid ones (.tmp/p/). The rules, by file:
+
+- arbace/repr/c/pp.ae (C++ only, C's pp unchanged): [cpp.line]/3-5, a #line whose first token is neither a pp-number nor a name a
+  macro may replace (`#line ""_x`, GCC's "is not a positive integer"); [cpp.include]/4 with [lex.ext]/1, a user-defined-string-literal
+  is no header-name: GCC's "#include expects \"FILENAME\" or <FILENAME>", the directive dropped and the unit read on (it had closed
+  the unit as a missing file).
+- arbace/repr/cpp/parse.ae: before C++26 a static_assert-declaration's message is a string-literal ([dcl.pre]/1 of C++23), GCC's
+  pedwarn "'static_assert' with non-string message only available with '-std=c++26'"; deprecated's user-defined-string-literal
+  argument is no string-literal, GCC's "deprecated message is not a string" at the declaration's name, from C++26 also "string literal
+  with user-defined suffix is invalid in this context" at the literal (cpp0x/udlit-error1.C); [[assume]]'s conditional-expression
+  ([dcl.attr.assume]/1) parsed and kept on the attribute's node, `:_assume`, for the checker (the clause skipped as before);
+  `(typename T::type{})` and `(typename T::type(x))` a parenthesized functional cast ([expr.type.conv]/1), no cast
+  (cpp2a/lambda-generic12.C's fold); [dcl.ambig.res]/2's cast to a function type, `(C ())(3)`, GCC's "invalid cast to function type";
+  `[` starts a cast operand only as a lambda-introducer whose `]` a lambda declarator or body follows, so `(C ())[2]` is a subscript
+  (parse/pr26997.C).
+- arbace/repr/cpp/diag.ae: [temp.variadic]/5 in a template type parameter's default template argument, at a typename-specifier's
+  last name (cpp0x/variadic164.C); [dcl.fct.default]/4, a friend declaration of a non-template class specifying a default argument
+  and no definition, its later declaration GCC's "isn't the only declaration" (parse/defarg18.C's line 43, the row still failing on
+  the class template's friends).
+- arbace/cpp/sema.ae, the checker: CWG 2267, a list-initialized reference's temporary is copy-list-initialized whatever the
+  reference's own initialization, so an explicit constructor chosen is ill-formed and an explicit conversion function no candidate
+  (cpp0x/initlist-ref-2267.C); [basic.lookup.qual.general]/1, void as a nested-name-specifier in a class template's default template
+  argument outside a substitution, GCC's "incomplete type 'void' used in nested name specifier", reported at the base-specifier, the
+  base dropped and the class declared on (lookup/using7.C, its `using A<T>::i;` the second error); [[assume]] in a constant evaluation,
+  an assumption evaluated false GCC's "failed 'assume' attribute assumption" ([expr.const]/5's unspecified case GCC takes; one the
+  evaluation cannot evaluate has no effect), and GCC's __builtin_strlen evaluated (the builtin entities now carry :builtin)
+  (cpp23/attr-assume9.C); [expr.prim.this]/2 with [class.mfct.non.static]/2, a non-static member function named unqualified in a
+  static member function template's substituted signature, a substitution failure, GCC's "cannot call member function ... without
+  object" (cpp0x/constexpr-this1.C; *cx-static-subst*, also in template.ae's static-call-value); [expr.const]/13, a block-scope
+  constexpr variable whose value holds a pointer or reference to an object the evaluation made or to an automatic variable (the
+  object's own `this` through `A *ap = this;`) is no permitted result, the locations of variables of static storage duration now
+  marked ::svar (cpp1y/constexpr-nsdmi6b.C); [expr.static.cast]/12 needs the derived class complete, so a C-style cast of a pointer
+  to member of a class to its base's within the class's member-specification is [expr.cast]/4.4's reinterpret_cast, no constant
+  expression (a member static_assert-declaration, analyzed once the class is complete, is still in its member-specification:
+  :cx-sassert-member) (cpp0x/ptrmem-cst1.C); [except.spec]/2 with [temp.variadic]/7, before C++17 a dynamic exception
+  specification's pack expansion in a substituted signature of packs of different lengths, GCC's "mismatched argument pack lengths"
+  and the candidate dropped (cpp0x/variadic-throw.C); a namespace-scope declaration's decltype operand's sure error reported as a
+  block's was (cpp0x/variadic164.C's `decltype(zip_with(0)) d;`); an array of unknown bound, a global's or a flexible array member
+  of an object of unknown value, its first element's address alone in a constant expression, an element past it out of bounds
+  (cpp0x/pr83993.C).
+- arbace/cpp/template.ae: a class-type default of a non-type template parameter of scalar type with no conversion function to a
+  scalar type, a converted constant expression no conversion makes ([temp.arg.nontype]/1, [expr.const]/12), a substitution failure
+  (cpp2a/spaceship-err2.C's `T x = (T() <=> T())`); __type_pack_element's index is a std::size_t, a negative long the pattern of a
+  value past every pack, a sure substitution failure (ext/type_pack_element4.C); a class or alias template's simple-template-id for a
+  non-type template parameter, a type/value mismatch (cpp2a/lambda-generic12.C's foo<X<...>>()); a pack bound to its elements named
+  as one constant in a substitution, a sure drop (cpp0x/variadic164.C); C++20's class-type non-type parameters (P2308R1): a
+  substituted parameter type of a main-file class neither literal nor structural, no deduction of a placeholder from a braced
+  template argument, a braced argument's element names read for their sure errors (cpp2a/nontype-class72.C), and an argument of the
+  parameter's own class no conversion (`B<ca>` had been "no viable conversion").
+
+The rows that pass by the own front end now: test/cpp/sema-pass-tail.txt.
+
+Checks (the worktree's .tmp/bin/dm, cmp and jrr, the runs from a detached worktree, .tmp/worktrees/cpp-read-tail-run, under
+`bin/heavy-lock` HEAVY_MEM_GIB=10, 6 threads): the regression at `b51918e6e` over the 3,569 recorded own passes, the 73 rows and the
+files the rules aim at ([[assume]], static_assert messages, __builtin_strlen, #line, deprecated, member pointer casts), 3,654 files:
+15 gained, the dg negative control (dr2082-vs-dr1423) failing as it must, 6 lost -- three to the read's 300 s cap under the host's
+load (abi/mangle41.C, cpp1z/constexpr-asm-3.C, cpp2a/concepts-pr67774.C) and three to the rules, fixed at `e7d4d8dd5`: ext/type_pack_element2.C
+(a written negative index stays "negative" outside a substitution), cpp2a/nontype-class25.C (a parameter declared with the class
+itself is judged at its declaration alone, not again at each use), cpp23/attr-assume8.C (no assume clause holding a statement
+expression is parsed: its label stays unparsed for the goto check). The rerun at `e7d4d8dd5` of what the fixes reach (the 15, the
+6, every assume and __type_pack_element file, every cpp2a, cpp23, cpp26 and ext file of the list: 734 files): 15 gained, 0 lost
+but four read timeouts under the load (the three above and cpp23/elision3.C), rerun together (abi/mangle41.C, cpp1z/constexpr-asm-3.C,
+cpp23/elision3.C pass) and cpp2a/concepts-pr67774.C alone (a pass, 250 s).
+
+n/a candidates (GCC's own rules or recovery, the standard requiring another outcome or none; for the user):
+- cpp0x/implicit15.C: GCC (PR 88122) initializes the base of an inherited C-variadic constructor B(...) by A() with no arguments,
+  ambiguous with A(...), so B(...) is deleted and `b{3}` a "use of deleted function"; [class.inhctor.init]/1 initializes the base by
+  the inherited constructor A(...) itself with the arguments: `b{3}` is well-formed.
+- warn/conv5.C: GCC keeps C++03's deprecated string-literal-to-char* conversion in C++11 as a permerror, so f stays viable and g(0)
+  is found, its one error "invalid conversion" at line 9; since C++11 the conversion does not exist ([conv.array], Annex C
+  [diff.cpp03.conv]), g's decltype substitution fails and g(0) has no viable function, a required diagnostic at line 11 the test
+  forbids.
+- cpp0x/constexpr-ice20.C: line 5's "not a constant expression" is GCC's evaluation after its own permerror at line 8 (the call
+  `check(2, check)` converts bool(*)(int, Function) to Function, no conversion): the program is ill-formed at line 8 alone.
+- template/incomplete2.C: line 12's error is GCC's recovery after `A a;`'s incomplete type (the variable erroneous); binding the
+  template parameter A& to an lvalue of the incomplete type A is well-formed ([dcl.init.ref]/5, [temp.arg.nontype]/1).
+
+Left (each its cause; the other agents' areas noted): coroutines/pr104051-0.C (the checker analyzes no coroutine body: the final
+awaiter's non-class type needs coroutine-body in the checker); cpp0x/constexpr-base6.C, 6b (the evaluator reads no pointer
+constexpr variable's value in a bound, `gp - gp`: the derived-to-base conversion of an incomplete class not reached);
+cpp1z/constexpr-lambda8.C, constexpr-lambda6.C (a generic lambda's conversion to a function pointer in the evaluator; a nested
+generic lambda's return type deduced void when a return statement refused); template/crash70.C (a dependent `&T::template i` in the
+text evaluator); cpp1y/lambda-generic-ice5.C (an explanation nested in another candidate's substitution); cpp2a/concepts-pr97093.C
+(a placeholder non-type parameter deduced from a class-type argument); cpp2a/concepts-recursive-sat4.C (CWG 2369's order,
+constraints before the non-dependent parameters' conversions); cpp23/named-universal-char-escape1.C (no \N{} names table);
+template/spec8.C (explicit specializations of member templates); template/crash104.C, cpp0x/variadic-alias6.C (partial
+specializations: cpp-sema-misc's area); overload/using2.C (using-declaration conflicts: cpp-sema-misc's area); template/nested3.C,
+non-dependent26.C, other/error35.C, parse/crash36.C (definition-time checks: cpp-sema-body's area); parse/defarg18.C, defarg19.C,
+parse/pr81247-a.C, parse/pr113788.C, parse/error32.C, error33.C, template/pr90138.C, cpp1y/pr65340.C (GCC's recovery after syntax
+or declaration errors); cpp1y/constexpr-89285.C (GCC's errors of an implicit constructor at the class head); and the large files
+whose many lines each need their own rule (alignas21, auto9, constexpr-nullptr-2, direct-enum-init1, typename1 (the user: stays
+deferred), name-independent-decl6, pack-indexing2, unevalstr2, concepts-decltype, concepts-lambda2, concepts-pr67178,
+lambda-uneval2, spaceship-eq15, explicit-obj-lambda11/12/13, constexpr-new3, memfriend7, attr-no-dangling7, inherit/pr97268,
+cpp0x/pr47416.C, constexpr-ref12, alias-decl-67, nontype25, parse/crash13.C, crash73.C, cpp23/ext-floating12.C (the read's
+timeout)).

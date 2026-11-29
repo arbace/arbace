@@ -2552,6 +2552,18 @@
                              (when (#{"CXXConstructorDecl" "CXXConversionDecl"} k)
                                (when-let [bad (unexpanded-in-text packs (explicit-text src (get-in x [:range :begin :offset]) (get-in x [:loc :offset])))]
                                  (report! here (str "'" (first bad) "'"))))
+                             ;; (cpp-read-tail: a template type parameter's default template argument, [temp.param]/17 with
+                             ;; [temp.variadic]/5: a pack of the head named unexpanded in it; at a typename-specifier's last name,
+                             ;; GCC's place: cpp0x/variadic164.C's `typename = typename tuple<slice_result<ElementIndices,
+                             ;; Tuples...>, ...>::type`)
+                             (when (seq ps)
+                               (doseq [q ps :when (and (= "TemplateTypeParmDecl" (:kind q)) (not (:isParameterPack q)))
+                                       d (take 1 (filter #(and (map? %) (get-in % [:type :qualType])) (:inner q)))]
+                                 (let [dt (str (get-in d [:type :qualType]))]
+                                   (when-let [bad (unexpanded-in-text packs dt)]
+                                     (let [b (or (get-in d [:range :begin]) (get-in q [:range :begin])) e (or (get-in d [:range :end]) (get-in q [:range :end]))]
+                                       (report! (if (and (str/starts-with? (str/triml dt) "typename") (:offset e)) {:range {:begin e}} (if (:offset b) {:range {:begin b}} here))
+                                                (str "'" (first bad) "'")))))))
                              (when-let [ft (get-in x [:fixedUnderlyingType :qualType])]
                                (when-let [bad (unexpanded-in-text packs ft)] (report! here (str "'" (first bad) "'"))))
                              (when (= "CXXRecordDecl" k)
@@ -9937,18 +9949,24 @@
         fnode (fn [x] (cond (= "FunctionDecl" (:kind x)) x
                             (= "FunctionTemplateDecl" (:kind x)) (some #(when (= "FunctionDecl" (:kind %)) %) (:inner x))
                             :else nil))]
-    (letfn [(w [nodes]
+    (letfn [(w [nodes tm]
               (doseq [n nodes :when (map? n)]
                 (case (:kind n)
                   ("FunctionDecl" "FunctionTemplateDecl")
                   (when-let [f (fnode n)] (when (string? (:name f)) (.add decls [(key-of f) f false])))
+                  ;; (cpp-read-tail: a friend declaration of a class that is no template's, no definition, specifying a default
+                  ;; argument -- its own error the parser's -- likewise, GCC's second error at the later declaration:
+                  ;; parse/defarg18.C's NoTemplate's baz and `void baz (int a) {}`; a class template's is judged at its
+                  ;; instantiation, after the namespace's declarations, not here)
                   "FriendDecl" (doseq [x (:inner n) :when (map? x)]
                                  (when-let [f (fnode x)]
                                    (when (and (string? (:name f)) (not (str/includes? (str (:name f)) "::")))
-                                     (.add decls [(key-of f) f (boolean (and (dflt? f) (some #(= "CompoundStmt" (:kind %)) (:inner f))))]))))
-                  ("CXXRecordDecl" "NamespaceDecl" "LinkageSpecDecl" "ClassTemplateDecl") (w (:inner n))
+                                     (.add decls [(key-of f) f (boolean (and (dflt? f) (or (some #(= "CompoundStmt" (:kind %)) (:inner f))
+                                                                                              (and (not tm) (= "FunctionDecl" (:kind x))))))]))))
+                  ("CXXRecordDecl" "NamespaceDecl" "LinkageSpecDecl") (w (:inner n) tm)
+                  "ClassTemplateDecl" (w (:inner n) true)
                   nil)))]
-      (w (:nodes u)))
+      (w (:nodes u) false))
     (let [ds (vec (sort-by #(long (or (mine-at (second %) main) -1)) decls))]
       (doseq [[k n fd] ds :when fd
               [k2 n2 _] ds :when (and (= k k2) (not (identical? n n2)))]
@@ -10416,3 +10434,12 @@
     (vec out)))
 
 (swap! checks conj alignas-functions)
+
+;; cpp-read-tail: [basic.lookup.qual.general]/1, void as a class template's default template argument's nested-name-specifier
+;; (arbace.cpp.sema's lookup-qualified under *cx-default-targ*): lookup/using7.C's `bool=T::X` for T = void
+(alter-var-root #'sema-rules conj
+  [:name #"^codegen: incomplete type 'void' used in nested name specifier" "incomplete type 'void' used in nested name specifier"])
+
+;; cpp-read-tail: P2308R1's braced template argument for a placeholder parameter (arbace.cpp.template's resolve-arg)
+(alter-var-root #'sema-rules conj
+  [:template #"^codegen: unable to deduce 'auto' from '\{.*\}' \(a braced template argument\)" "unable to deduce 'auto' from a braced template argument"])

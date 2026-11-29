@@ -2621,7 +2621,22 @@
     (cond
       (#{:id :num :str :chr :udls :udlc} k) true
       (identical? k :kw) (not (contains? #{"else" "case" "default" "return" "throw"} s))
-      (identical? k :punct) (contains? #{"(" "*" "&" "+" "-" "!" "~" "++" "--" "::" "[" "&&"} s)
+      ;; (cpp-read-tail: `[` starts a cast-expression only as a lambda-expression's introducer, its `]` followed by what a lambda
+      ;; declarator or body starts with ([expr.prim.lambda.general]/1): `(C ())[2]` is a subscript of a parenthesized expression,
+      ;; parse/pr26997.C)
+      (and (identical? k :punct) (= s "["))
+      (loop [j 1 d 1]
+        (let [^T u (nxt p j)]
+          (cond (identical? :eof (.-k u)) false
+                (> j 400) true
+                (t= u "[") (recur (inc j) (inc d))
+                (t= u "]") (if (= d 1)
+                             (let [^T w (nxt p (inc j))]
+                               (boolean (or (contains? #{"(" "{" "<" "->" "[" "mutable" "constexpr" "consteval" "noexcept" "requires" "static"} (.-s w))
+                                            (identical? :id (.-k w)))))
+                             (recur (inc j) (dec d)))
+                :else (recur (inc j) d))))
+      (identical? k :punct) (contains? #{"(" "*" "&" "+" "-" "!" "~" "++" "--" "::" "&&"} s)
       :else false)))
 
 (declare type-attrs! attr-nodes)
@@ -2713,7 +2728,24 @@
              (let [r (type-id-kind p :paren)]
                (seek! p save)
                (case r
-                 :true true
+                 ;; (cpp-read-tail: [expr.type.conv]/1, `(typename T::type{})` and `(typename T::type(x))` are a parenthesized
+                 ;; functional cast of a typename-specifier ([temp.res.general]/5), no cast: the type-id's qualified name followed
+                 ;; by a braced list or an argument list that starts no declarator; cpp2a/lambda-generic12.C's fold
+                 ;; `(typename S<x[Is]>::type{}, ...)`)
+                 :true (not (and (is-at? p 1 "typename")
+                                 (loop [k 2 d 0]
+                                   (let [^T u (nxt p k)]
+                                     (cond (identical? :eof (.-k u)) false
+                                           (> k 200) false
+                                           (and (pos? d) (or (t= u "<") (t= u "(") (t= u "["))) (recur (inc k) (inc d))
+                                           (and (pos? d) (or (t= u ">") (t= u ")") (t= u "]"))) (recur (inc k) (dec d))
+                                           (and (pos? d) (t= u ">>")) (recur (inc k) (max 0 (- d 2)))
+                                           (pos? d) (recur (inc k) d)
+                                           (t= u "<") (recur (inc k) 1)
+                                           (or (identical? :id (.-k u)) (t= u "::") (t= u "template")) (recur (inc k) d)
+                                           (t= u "{") true
+                                           (t= u "(") (let [^T w (nxt p (inc k))] (not (or (t= w "*") (t= w "&") (t= w "&&") (t= w "^"))))
+                                           :else false)))))
                  :false false
                  ;; ParseCXXAmbiguousParenExpression: a cast when a cast-expression follows the ), else an expression
                  (let [_ (skip-balanced! p)
@@ -2734,7 +2766,13 @@
                         (pedantic-diag! p b "ISO C++ forbids compound-literals"))
                     l (parse-braced-init p)]
                 (node p "CompoundLiteralExpr" b (ne l) (assoc (type-node-fields ty) :inner [l])))
-              (let [x (parse-cast-expr p)] (cast-node p "CStyleCastExpr" b ty x)))))
+              (let [x (parse-cast-expr p)]
+                ;; (cpp-read-tail: [dcl.ambig.res]/2 takes `(C ())` before a cast-expression for a cast to the function type
+                ;; C(), which [expr.cast]/4's conversions cannot make: GCC's "invalid cast to function type 'C()'", at the `(`;
+                ;; parse/pr26997.C's `(C ())(3)`, `(C())*var`)
+                (when (and (= :f (:t ty)) (not (skim? p)) (main-tok? p b))
+                  (soft-diag! p b "invalid cast to function type"))
+                (cast-node p "CStyleCastExpr" b ty x)))))
       (and (identical? :punct (.-k t)) (contains? unary-ops s))
       (do ;; (round 54, sixth pass: [class.dtor]/? (C++23 /14), a destructor's address is not taken: `&X::~X` is GCC's "taking
           ;; address of destructor", at the operator)
@@ -3446,7 +3484,8 @@
                         (or (id? p) (identical? :kw (tk (cur p))))
                         (let [b (ix p)
                               ns? (and (is-at? p 1 "::") (or (identical? :id (tk (nxt p 2))) (identical? :kw (tk (nxt p 2)))))
-                              nsname (when ns? (ts (cur p)))]
+                              nsname (when ns? (ts (cur p)))
+                              assume-expr (volatile! nil)]
                           (adv! p) (when ns? (adv! p) (adv! p))
                           (let [args? (is? p "(")]
                             ;; (h-cpp-read: nodiscard's and deprecated's argument is a string-literal, [dcl.attr.nodiscard]/1,
@@ -3455,8 +3494,25 @@
                                        (not (and (identical? :str (tk (nxt p 1)))
                                                  (loop [k 2] (if (identical? :str (tk (nxt p k))) (recur (inc k)) (is-at? p k ")"))))))
                               ;; (queue 368: in GCC's words, by what the clause holds: none, a string and more, another token)
-                              (let [an (ts (tok-at p b))]
-                                (soft-diag! p (inc (ix p))
+                              (let [an (ts (tok-at p b))
+                                    ;; (cpp-read-tail: a user-defined-string-literal is no string-literal, [lex.ext]/1, so
+                                    ;; GCC reads it as an expression, not a string, its "deprecated message is not a string" at the
+                                    ;; declaration's name, the first identifier after the attribute-specifier's `]]`; from C++26 also
+                                    ;; "string literal with user-defined suffix is invalid in this context" at the literal
+                                    ;; (cpp0x/udlit-error1.C's `[[deprecated("oof"_x)]]` over `void lol ()`)
+                                    at (if (and (= an "deprecated") (identical? :udls (tk (nxt p 1))))
+                                         (do (when (>= (.-year p) 2026)
+                                               (soft-diag! p (inc (ix p)) "string literal with user-defined suffix is invalid in this context"))
+                                             (or (loop [k 2 closed false]
+                                                   (when (< k 64)
+                                                     (let [^T t (nxt p k)]
+                                                       (cond (identical? :eof (.-k t)) nil
+                                                             (and (not closed) (t= t "]") (is-at? p (inc k) "]")) (recur (+ k 2) true)
+                                                             (and closed (identical? :id (.-k t))) (+ (ix p) k)
+                                                             :else (recur (inc k) closed)))))
+                                                 (inc (ix p))))
+                                         (inc (ix p)))]
+                                (soft-diag! p at
                                             (cond (is-at? p 1 ")") (str "parentheses must be omitted if '" an "' attribute argument list is empty")
                                                   (and (identical? :str (tk (nxt p 1))) (is-at? p 2 ",")) (str "wrong number of arguments specified for '" an "' attribute")
                                                   (= an "deprecated") "deprecated message is not a string"
@@ -3470,6 +3526,21 @@
                                                     (contains? #{"noinline" "always_inline" "noreturn" "cold" "hot" "flatten" "leaf" "noclone" "returns_twice" "artificial" "noipa"}
                                                                (str/replace (ts (tok-at p (+ b 2))) #"^__|__$" "")))))
                               (soft-diag! p b (str "'" (str/replace (ts (tok-at p (if nsname (+ b 2) b))) #"^__|__$" "") "' attribute does not take any arguments")))
+                            ;; (cpp-read-tail: assume's argument, [dcl.attr.assume]/1's conditional-expression, parsed and kept
+                            ;; as the attribute's node for the checker's constant evaluation, the clause skipped as before; in the
+                            ;; main file outside a skimmed header, a parse error leaving it as it was)
+                            (when-let [ae (when (and args? (not (skim? p)) (main-tok? p b) (not *tentative*)
+                                                     (#{"assume" "__assume__"} (ts (tok-at p (if nsname (+ b 2) b))))
+                                                     (or (nil? nsname) (#{"gnu" "__gnu__"} nsname))
+                                                     ;; (no statement expression's braces among the clause's tokens: its labels
+                                                     ;; and statements stay unparsed, cpp23/attr-assume8.C's `({ l1:; 1; })`)
+                                                     (not (some #(t= (tok-at p %) "{") (range (ix p) (min (+ (ix p) 400) (or (loop [j (inc (ix p)) d 1] (let [^T u (tok-at p j)] (cond (identical? :eof (.-k u)) j (t= u "(") (recur (inc j) (inc d)) (t= u ")") (if (= d 1) j (recur (inc j) (dec d))) :else (recur (inc j) d)))) (ix p)))))))
+                                            (let [i0 (ix p)]
+                                              (try (adv! p)
+                                                   (let [e (with-gt p true (parse-assign-expr p))] (when (is? p ")") e))
+                                                   (catch arbace.lang.ExceptionInfo _ nil)
+                                                   (finally (seek! p i0)))))]
+                              (vswap! assume-expr (constantly ae)))
                             (when args? (attr-args-semicolon! p) (skip-balanced! p))
                             (when (is? p "...")
                               ;; ([dcl.attr.grammar]/4: an attribute followed by an ellipsis is a pack expansion; the
@@ -3498,9 +3569,10 @@
                                              (nil? nsname) (contains? std-attrs (ts (tok-at p b)))
                                              (#{"gnu" "__gnu__"} nsname) (known-gnu-attr? (ts (tok-at p (+ b 2))))
                                              :else (known-attr-ns? nsname))
-                                     (conj out (node p "NativeAttr" b (last-ix p) (cond (#{"gnu" "__gnu__"} nsname) {:_gnu (ts (tok-at p (+ b 2)))}
-                                                                                       nua {:_std "no_unique_address"}
-                                                                                       :else {})))
+                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) {:_gnu (ts (tok-at p (+ b 2)))}
+                                                                                                nua {:_std "no_unique_address"}
+                                                                                                :else {})
+                                                                                   @assume-expr (assoc :_assume @assume-expr))))
                                      out))))
                         :else (perr p "an attribute")))]
             (recur out)))
@@ -8212,7 +8284,14 @@
       (do (skip-balanced! p) (expect! p ";") [])
       (do (expect! p "(")
           (let [c (with-gt p true (parse-assign-expr p))
+                m0 (when (is? p ",") (inc (ix p)))
                 m (when (accept! p ",") (with-gt p true (parse-assign-expr p)))
+                ;; (cpp-read-tail: before C++26 a static_assert-declaration's message is a string-literal ([dcl.pre]/1 of C++23,
+                ;; an unevaluated-string's grammar), so no user-defined-string-literal nor other expression: GCC's pedwarn
+                ;; "'static_assert' with non-string message only available with '-std=c++26'", cpp0x/udlit-error1.C's "foo"_x)
+                _ (when (and m m0 (< (.-year p) 2026) (main-tok? p b)
+                             (not (every? #(identical? :str (tk (tok-at p %))) (range m0 (inc (last-ix p))))))
+                    (pedantic-diag! p m0 "'static_assert' with non-string message only available with '-std=c++26'"))
                 ;; (cpp-rind: a static_assert-declaration without its message is C++17's: before it GCC's pedwarn "'static_assert'
                 ;; without a message only available with '-std=c++17'", an error under -pedantic-errors; cpp0x/static_assert8.C)
                 _ (when (and (nil? m) (is? p ")") (< (.-year p) 2017) (main-tok? p b))
