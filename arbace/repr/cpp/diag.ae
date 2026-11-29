@@ -393,7 +393,12 @@
       (= :fn-tmpl oc c) (when (and (not= rk :class) (:def o) def sig (= sig (:sig o))) (str "redefinition of '" nm "'"))
       (= :var-tmpl oc c) (when (and (not= rk :class) (:def o) def) (str "redefinition of '" nm "'"))
       (= :field oc c) (str "duplicate member '" nm "'")
-      (and (= rk :class) (#{[:field :var] [:var :field] [:field :fn] [:fn :field]} [oc c])) (str "duplicate member '" nm "'")
+      (and (= rk :class) (#{[:field :var] [:var :field] [:field :fn] [:fn :field]} [oc c])
+           ;; (cpp-sema-rest (2): a constructor is no member of the class's name, [class.ctor.general]/1 with
+           ;; [class.mem.general]/22: a data member of that name beside it is the same-name rule's error alone,
+           ;; other/field1.C's `char test; test();`)
+           (not (some #(= "CXXConstructorDecl" (:kind %)) [n (:node o)])))
+      (str "duplicate member '" nm "'")
       (= :tag oc c) (when (and (:def o) def (not= "EnumDecl" (:kind n)) (= (:kind n) (:kind (:node o)))) (str "redefinition of '" nm "'"))
       (= :ns oc c) nil
       ;; (cpp-gnu, 2026-11-22: [dcl.typedef]/... a typedef-name redeclared names the same type: one naming a fundamental type and the
@@ -654,7 +659,7 @@
    [:decomp #"^codegen: cannot decompose" "cannot decompose"]
    ;; (cpp-def: a structured binding declaration as a condition, sema's cx-decomp-condition!)
    [:decomp #"^codegen: (array initializer for structured binding declaration in condition|could not convert '<structured bindings>'|switch quantity not an integer)" "a structured binding declaration as a condition"]
-   [:decomp #"^codegen: .*decomposes into \d+ elements" "type decomposes into N elements, but M names were provided"]
+   [:decomp #"^codegen: .*decomposes into -?\d+ elements" "type decomposes into N elements, but M names were provided"]
    [:conversion #"^codegen: incompatible member function pointer types" "assigning to X from incompatible type X"]
    [:conversion #"^codegen: ambiguous conversion from derived class '.*' to base class" "ambiguous conversion from derived class X to base class X"]
    [:conversion #"^codegen: cannot initialize a variable of type '.*' with a value of another type" "cannot initialize a variable of type X with a value of type X"]
@@ -678,6 +683,10 @@
    ;; unary '&' operand", "lvalue required as increment operand")
    [:addr #"^codegen: & of an rvalue" "lvalue required as unary '&' operand"]
    [:addr #"^codegen: attempt to take address of bit-field" "attempt to take address of bit-field"]
+   ;; (cpp-sema-rest: sema's __builtin_addressof)
+   [:addr #"^codegen: invalid use of non-static (data member|member function) in __builtin_addressof" "invalid use of non-static member"]
+   ;; (cpp-sema-rest: [dcl.init.list]/3.1, sema's class-init)
+   [:init #"^codegen: designated initializers cannot be used with a non-aggregate type" "designated initializers cannot be used with a non-aggregate type"]
    [:bitfield-type #"^codegen: bit-field .* with non-integral type \(a specialization's member\)" "bit-field with non-integral type"]
    [:bitfield-width #"^codegen: (negative width in|zero width for) bit-field" "zero or negative width for a bit-field"]
    [:incdec #"^codegen: \+\+ of an rvalue" "lvalue required as increment operand"]
@@ -713,6 +722,8 @@
    [:constexpr #"^codegen: the type of 'constexpr' variable '.*' is not literal" "constexpr variable cannot have non-literal type"]
    [:constexpr #"^codegen: variable '.*' of non-literal type in '(constexpr|consteval)' function only available with" "variable of non-literal type in a constexpr function is a C++23 extension"]
    [:constexpr #"^codegen: member '.*' must be initialized by mem-initializer in 'constexpr' constructor" "constexpr constructor must initialize every member"]
+   ;; (cpp-sema-rest: sema's cx-anon-member-inits!)
+   [:constexpr #"^codegen: (initializations for multiple members of an anonymous union|constexpr constructor for an anonymous union of '.*' must initialize exactly one)" "an anonymous union's members initialized by more or fewer than one mem-initializer"]
    [:constexpr #"^codegen: explicitly defaulted function '.*' cannot be declared '(constexpr|consteval)' because the implicit declaration is not 'constexpr'" "defaulted definition of special member function cannot be constexpr"]
    [:noconv #"^codegen: no viable conversion from" "no viable conversion"]
    ;; (n-cpp-concepts: a constrained placeholder's deduced type, [dcl.type.auto.deduct]/2)
@@ -761,6 +772,8 @@
    [:expr #"^codegen: compound literal of non-object type 'void'" "compound literal of non-object type 'void'"]
    ;; (cpp-def2: [expr.sub]/2, sema's built-in subscript)
    [:subscript #"^codegen: subscripted value is neither array nor pointer" "subscripted value is neither array nor pointer"]
+   ;; (cpp-sema-rest (2): [expr.sub]/2, sema's ArraySubscriptExpr)
+   [:subscript #"^codegen: array subscript is not an integer" "array subscript is not an integer"]
    ;; (cpp-def2: a default template argument's error, template.ae's complete-args)
    [:template #"^codegen: template argument \d+ is invalid" "template argument is invalid"]
    ;; (cpp-def2: [temp.param]/6-7 and [over.literal]/5, template.ae's cx-structural-params!)
@@ -868,9 +881,14 @@
    [:init #"^codegen: no default constructor for " "no matching constructor for initialization"]
    ;; (queue 510: a placement new-expression with no allocation function declared at all)
    [:new #"^codegen: no matching operator new" "no matching function for call to operator new"]
+   ;; (cpp-sema-rest (2): [expr.new]/28, sema's find-allocation)
+   [:new #"^codegen: '.*' is a usual \(non-placement\) deallocation function" "usual deallocation function matching a placement allocation function"]
    ;; (cpp-sweep: [expr.new]/8, a floating array bound, in a template's specialization too)
    [:new #"^codegen: size in array new must have integral type" "size in array new must have integral type"]
    [:init #"^codegen: a non-const reference to a temporary" "non-const lvalue reference cannot bind to a temporary"]
+   ;; (cpp-sema-rest: [dcl.init.list]/3.10, a braced list's temporary binds no lvalue reference to a non-const type: sema's init-for,
+   ;; cpp0x/initlist22.C's `int& r3{ };`)
+   [:init #"^codegen: a non-const reference to a list's temporary" "non-const lvalue reference cannot bind to an initializer list temporary"]
    [:init #"^codegen: reference initialization is ambiguous" "reference initialization of type X with initializer of type X is ambiguous"]
    [:init #"^codegen: too many initializers" "excess elements in initializer"]
    ;; (queue 492: [over.match.list]/1, an explicit constructor chosen by a copy-list-initialization)
@@ -878,6 +896,8 @@
    [:init #"^codegen: several values for a scalar" "excess elements in scalar initializer"]
    ;; (cpp-singles: a class template's specialization's using-declaration naming no base, arbace.cpp.sema's UsingDecl)
    [:using #"^codegen: type '.*' is not a base type for type '.*'" "not a base type"]
+   ;; (cpp-sema-rest (2): a member using-declaration's conversion-function-id naming no conversion function, sema's UsingDecl)
+   [:using #"^codegen: no members matching '.*' in '.*'" "no members matching"]
    [:ctor-init #"^codegen: type '.*' is not a direct base of '.*'" "not a direct base"]
    ;; (cpp-def2: a block scope's dependent using-declaration in a function template's specialization, sema's)
    [:using #"^codegen: '.*' is not a class, namespace, or enumeration" "is not a class, namespace, or enumeration"]
@@ -895,6 +915,8 @@
    [:call #"^codegen: call of a non-function" "called object type is not a function or function pointer"]
    ;; (cpp-sema-body: a qualified destructor name called with no object, arbace.cpp.sema's name-expr)
    [:call #"^codegen: cannot call member function '[^']*~[^']*' without object" "cannot call member function without object"]
+   ;; (cpp-sema-rest: [over.call.func]/3, sema's analyze-call)
+   [:call #"^codegen: cannot call member function '[^']*' without object \(an explicit object member function\)" "cannot call member function without object"]
    ;; (cpp-sema-body: typeid of a qualified function type or a pointer to one, arbace.cpp.sema's CXXTypeidExpr)
    [:rtti #"^codegen: typeid of an invalid use of qualified function type" "invalid use of qualified function type"]
    [:deref #"^codegen: \* of a non-pointer" "indirection requires pointer operand"]
@@ -1780,7 +1802,13 @@
                            ;; with one of the same set of types alone, not with noexcept(false) or a non-throwing one; a
                            ;; declaration without one is not judged, as GCC)
                            dyn (or (and (map? oc) (map? c) (not= oc c))
-                                   (and (map? oc) (#{:nfalse :nothrow} c)) (and (#{:nfalse :nothrow} oc) (map? c)))
+                                   (and (map? oc) (#{:nfalse :nothrow} c)) (and (#{:nfalse :nothrow} oc) (map? c))
+                                   ;; (cpp-sema-rest: and a function template's redeclaration without one after a dynamic one
+                                   ;; naming types, C++11's [except.spec]/3 -- "all declarations ... shall have a compatible
+                                   ;; exception-specification" --, GCC's "declaration of 'void foo()' has a different exception
+                                   ;; specifier", eh/spec8.C's foo and its friend)
+                                   (and (map? oc) (seq (:dyn oc)) (= :none c) (vector? k) (string? (peek k)) (str/starts-with? (peek k) "<")))
+                           keep (and (map? oc) (= :none c))
                            oc (if (= :nfalse oc) :none oc) c (if (= :nfalse c) :none c)
                            bad (or dyn
                                    (and (#{:none :nothrow} oc) (#{:none :nothrow} c) (not= oc c))
@@ -1793,7 +1821,7 @@
                          ;; (cpp-decl2: the later declaration's specification is the one the next is held to, as GCC's
                          ;; merged declaration keeps it: cpp0x/noexcept46.C's friend g() noexcept(true) after friend g()
                          ;; noexcept(false) after g() noexcept(true))
-                         (when-not (or (#{:inst :uninst} friend-of) (#{:inst :uninst} ofr))
+                         (when-not (or keep (#{:inst :uninst} friend-of) (#{:inst :uninst} ofr))
                            (.put decls k [f c friend-of]))))
                      (.put decls k [f c friend-of]))))
         instantiated? (fn [rec nm]
@@ -1845,11 +1873,42 @@
                         bs (bases rec #{cname})]
                     (doseq [m (:inner rec)
                             :when (and (= "CXXMethodDecl" (:kind m)) (mine? m) (not (:explicitlyDeleted m)) (get-in m [:loc :offset]))
-                            :let [[sig exc] (split-exc (str (get-in m [:type :qualType])))]
-                            :when (#{:none :nfalse} (exc-class exc))]
+                            :let [[sig exc] (split-exc (str (get-in m [:type :qualType])))
+                                  oc (exc-class exc)]
+                            :when (or (#{:none :nfalse} oc) (map? oc))]
+                      ;; (cpp-sema-rest: before C++17, [except.spec]/5 of C++11 and C++14, the overrider allows only the exceptions
+                      ;; the base's allows: a base's dynamic exception specification against an overrider that may throw anything,
+                      ;; and a base's non-throwing one or a dynamic one against an overrider's dynamic one naming a type outside it
+                      ;; -- judged for fundamental types alone, a class's handler matching left; cpp0x/noexcept08.C's j and E::g)
                       (when (some (fn [br] (some (fn [bm] (and (= "CXXMethodDecl" (:kind bm)) (:virtual bm) (= (:name bm) (:name m))
-                                                                (let [[bsig bexc] (split-exc (str (get-in bm [:type :qualType])))]
-                                                                  (and (= bsig sig) (= :nothrow (exc-class bexc))))))
+                                                                (let [[bsig bexc] (split-exc (str (get-in bm [:type :qualType])))
+                                                                      bc (exc-class bexc)
+                                                                      fund? (fn [t] (re-matches #"(?:(?:unsigned|signed|short|long|int|char|bool|float|double|wchar_t|char8_t|char16_t|char32_t)\s*)+" t))]
+                                                                  (and (= bsig sig)
+                                                                       (cond (= :nothrow bc) (or (#{:none :nfalse} oc) (and (map? oc) (seq (:dyn oc))))
+                                                                             (map? bc) (or (#{:none :nfalse} oc)
+                                                                                           (and (map? oc)
+                                                                                                (some #(and (not (contains? (:dyn bc) %))
+                                                                                                            (or (fund? %)
+                                                                                                                ;; (a class of the region, every base known, none of the
+                                                                                                                ;; base's types an unambiguous public base of it,
+                                                                                                                ;; [except.handle]/3: eh/shadow1.C's throw (D) of D :
+                                                                                                                ;; private B against throw (B))
+                                                                                                                (let [pub (fn pub [cn seen]
+                                                                                                                            (let [r (.get recs [path cn])]
+                                                                                                                              (cond (nil? r) nil
+                                                                                                                                    (contains? seen cn) #{}
+                                                                                                                                    :else (reduce (fn [a b] (when a
+                                                                                                                                                              (let [bn (str/trim (str (get-in b [:type :qualType])))
+                                                                                                                                                                    acc (:writtenAccess b)
+                                                                                                                                                                    p? (or (= "public" acc) (and (contains? #{nil "none"} acc) (not= "class" (:tagUsed r))))
+                                                                                                                                                                    sub (pub bn (conj seen cn))]
+                                                                                                                                                                (when sub (if p? (into (conj a bn) sub) a)))))
+                                                                                                                                                  #{} (:bases r)))))
+                                                                                                                      ps (pub % #{})]
+                                                                                                                  (and ps (not-any? ps (:dyn bc))))))
+                                                                                                      (:dyn oc))))
+                                                                             :else false)))))
                                                  (:inner br)))
                                   bs)
                         (let [[l c] (line-col starts (long (get-in m [:loc :offset])))
@@ -3126,10 +3185,25 @@
                                                               (get-in il [:range :begin :offset]))]
                                               (let [d (.get out (dec (.size out)))]
                                                 (.set out (dec (.size out)) (assoc d :suppress [(first (line-col starts (long b))) (:line d)]))))))]
+                          ;; (cpp-sema-rest: the GCC manual's flexible array members are a GNU extension, their initialization
+                          ;; ISO C++ forbids: under -pedantic-errors GCC's "ISO C++ forbids initialization of a flexible array member"
+                          ;; for any initializer of one, an empty list too, at the declaration: ext/flexary27.C)
+                          ;; (-Wno-pedantic after -pedantic-errors turns them off, pr69338.C)
+                          (when (and r (some #{"-pedantic-errors"} (:args u))
+                                     (not (some #{"-Wno-pedantic"} (drop-while #(not= "-pedantic-errors" %) (:args u)))))
+                            (when-let [k (fam-at r)]
+                              (when (if arr?
+                                      (some #(and (= "InitListExpr" (:kind %)) (> (count (:inner %)) (long k))) els)
+                                      (> (count els) (long k)))
+                                (report! v "ISO C++ forbids initialization of a flexible array member"))))
                           (when r
                             (if arr?
                               (when-let [k (fam-at r)]
-                                (when (some #(and (= "InitListExpr" (:kind %)) (> (count (:inner %)) (long k))) els)
+                                ;; (cpp-sema-rest: an empty braced list for it initializes no element, GCC's zero-length
+                                ;; initializer it accepts in a nested context: ext/flexary25.C's `T f[] { 1, {}, 3, {} }`)
+                                (when (some #(and (= "InitListExpr" (:kind %)) (> (count (:inner %)) (long k))
+                                                  (let [x (nth (vec (:inner %)) k)] (not (and (= "InitListExpr" (:kind x)) (empty? (:inner x))))))
+                                            els)
                                   (end!)))
                               (do
                                 ;; a member of class type whose own flexible array member the list reaches
@@ -3187,6 +3261,43 @@
                           (when (holds? (resolve (str/replace (str/trim qt) #"\*$" "") nil) #{})
                             (report! n "flexible array member does not have well defined padding bits for '__builtin_clear_padding'"))))))
                   (:nodes u) nil))
+    ;; (cpp-sema-rest (2): the GCC manual's "Arrays of Length Zero": GCC allows the static initialization of flexible array members
+    ;; alone, so a list that gives one a value initializing an object of automatic storage -- a block-scope variable neither
+    ;; static nor extern, a compound literal, a temporary T{...} or T({...}), a member's mem-initializer -- is GCC's "non-static
+    ;; initialization of a flexible array member", at the declaration or the expression; an empty list for it gives none.
+    ;; pr69338.C, pr69697.C)
+    (let [fam-at (fn [r] (first (keep-indexed (fn [i x] (when (fam-type? (str (get-in x [:type :qualType]))) i)) (members r))))
+          reaches? (fn [r il] (when-let [k (fam-at r)]
+                                (and (> (count (:inner il)) (long k))
+                                     (let [x (nth (vec (:inner il)) k)] (not (and (= "InitListExpr" (:kind x)) (empty? (:inner x))))))))
+          list-of (fn [x] (first (filter #(= "InitListExpr" (:kind %)) (:inner x))))
+          msg "non-static initialization of a flexible array member"]
+      (letfn [(w [x in-fn rec]
+                (cond
+                  (map? x)
+                  (let [k (:kind x)
+                        in-fn (or in-fn (contains? #{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl" "LambdaExpr"} k))
+                        rec (if (and (= "CXXRecordDecl" k) (:completeDefinition x)) x rec)]
+                    (case k
+                      "VarDecl" (when (and in-fn (not (#{"static" "extern"} (:storageClass x))) (not (:tls x)))
+                                  (let [qt (str (get-in x [:type :qualType]))]
+                                    (when-let [il (list-of x)]
+                                      (when-let [r (when-not (re-find #"\]\s*$" qt) (resolve qt (.get parent-of x)))]
+                                        (when (reaches? r il) (report! x msg))))))
+                      ("CompoundLiteralExpr" "CXXTemporaryObjectExpr" "CXXFunctionalCastExpr")
+                      (let [qt (str (get-in x [:type :qualType]))
+                            il (or (list-of x) (when (= 1 (count (:inner x))) (some-> (first (:inner x)) list-of)))]
+                        (when-let [r (when (and il (not (re-find #"\]\s*$" qt))) (resolve qt rec))]
+                          (when (reaches? r il) (report! x msg))))
+                      "CXXCtorInitializer" (when-let [il (list-of x)]
+                                             (when-let [m (when rec (first (filter #(= (get-in x [:anyInit :name]) (:name %)) (members rec))))]
+                                               (when-let [r (resolve (str (get-in m [:type :qualType])) rec)]
+                                                 (when (reaches? r il) (report! {:range (or (:range x) (:_range x) (:range il))} msg)))))
+                      nil)
+                    (doseq [[kk v] x :when (and (not= kk :_ent) (or (map? v) (vector? v)))] (w v in-fn rec)))
+                  (vector? x) (doseq [y x] (w y in-fn rec))
+                  :else nil))]
+        (w (:nodes u) false nil)))
     (vec (distinct out))))
 
 ;; GNU's unavailable attribute (cpp-gnu, 2026-11-22; the GCC 15.2 manual's "Common Function Attributes", "Common Variable Attributes"
@@ -4147,14 +4258,18 @@
                         td (get tds qt)
                         vec? (or (some #(= "vector_size" (gnu-attr-name %)) (gnu-attrs-of d))
                                  (and td (some #(= "vector_size" (gnu-attr-name %)) (gnu-attrs-of td))))
+                        ;; (cpp-sema-rest (2): the vector's size in bytes when its attribute's argument is a literal)
+                        vs (when vec? (some #(when (= "vector_size" (gnu-attr-name %))
+                                               (when-let [[_ d] (re-matches #"\s*\(?\s*(\d+)\s*\)?\s*" (str (:_arg %)))] (Long/parseLong d)))
+                                            (concat (gnu-attrs-of d) (when td (gnu-attrs-of td)))))
                         ;; (a vector typedef's spelling carries its attribute, `__attribute__((__vector_size__(16))) float`)
                         base (str/trim (str/replace (if td (str/replace (str (get-in td [:type :qualType])) #"\b(?:const|volatile)\b" "") qt)
                                                     #"^\s*__attribute__\s*\(\(.*\)\)\s*" ""))]
                     (cond
                       (re-find #"\]$" base) (if vec? nil {:k :array})
                       (re-find #"[*&]$" base) (if vec? nil {:k :ptr})
-                      (float-type-size base) {:k (if vec? :vector :float) :el base :fl true}
-                      (int-type-size base) {:k (if vec? :vector :int) :el base :fl false}
+                      (float-type-size base) (cond-> {:k (if vec? :vector :float) :el base :fl true} vs (assoc :vs vs))
+                      (int-type-size base) (cond-> {:k (if vec? :vector :int) :el base :fl false} vs (assoc :vs vs))
                       :else nil)))
         strip (fn strip [x] (if (#{"ImplicitCastExpr" "ParenExpr"} (:kind x)) (strip (first (:inner x))) x))
         globals (into {} (for [n (:nodes u) :when (and (= "VarDecl" (:kind n)) (string? (:name n)))] [(:name n) n]))
@@ -4239,7 +4354,11 @@
                                       (let [t (kd (first (:inner x)))] (when (and t (:fl t) (#{:float :vector} (:k t))) (report! x "wrong type argument to bit-complement"))))
                     ("BinaryOperator" "CompoundAssignOperator")
                     (let [[a b] (:inner x) ka (kd a) kb (kd b)]
-                      (when (and (= :vector (:k ka)) (= :vector (:k kb)) (not= (:el ka) (:el kb))
+                      ;; (cpp-sema-rest (2): or of different sizes, the manual's "Vector Extensions": the operands of a binary
+                      ;; operator are two vectors of the same type, so the same number of elements; conversion/simd2.C's `d + b`
+                      ;; of an 8-byte and a 16-byte vector)
+                      (when (and (= :vector (:k ka)) (= :vector (:k kb))
+                                 (or (not= (:el ka) (:el kb)) (and (:vs ka) (:vs kb) (not= (:vs ka) (:vs kb))))
                                  (#{"+" "-" "*" "/" "%" "&" "|" "^" "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^="} (:opcode x)))
                         (report! x (str "invalid operands to binary " (str/replace (str (:opcode x)) #"=$" "")))))
                     nil)
@@ -5826,6 +5945,119 @@
 
 (swap! checks conj alignas-incomplete)
 
+;; cpp-sema-rest: [dcl.align]/2 and /4, alignas(constant-expression) evaluates to an alignment value -- a positive power of two --
+;; or zero, which has no effect: a negative value or one no power of two is ill-formed, GCC's "requested alignment '-1' is not a
+;; positive power of 2", at the specifier (cpp0x/alignas6.C); the constant judged when it is integer literals and + - * / and
+;; parentheses, a class template's alignas(N) of its non-type parameter N for each specialization a declaration of the main file
+;; names with such an argument.
+(defn- int-text-value
+  "The value of the integer constant `s` written with literals, + - * / and parentheses, or nil."
+  [^String s]
+  (when (and s (re-matches #"[0-9\s()+*/-]+" s) (re-find #"[0-9]" s))
+    (let [ts (vec (re-seq #"\d+|[()+*/-]" s))
+          pos (atom 0)
+          peek* (fn [] (get ts @pos))
+          next* (fn [] (let [t (get ts @pos)] (swap! pos inc) t))]
+      (letfn [(prim [] (let [t (next*)]
+                         (cond (nil? t) (throw (ex-info "x" {}))
+                               (= t "(") (let [v (expr)] (when (not= ")" (next*)) (throw (ex-info "x" {}))) v)
+                               (= t "-") (- (prim))
+                               (= t "+") (prim)
+                               (re-matches #"\d+" t) (Long/parseLong t)
+                               :else (throw (ex-info "x" {})))))
+              (term [] (loop [v (prim)] (case (peek*) "*" (do (next*) (recur (* v (prim)))) "/" (do (next*) (let [d (prim)] (if (zero? d) (throw (ex-info "x" {})) (recur (quot v d))))) v)))
+              (expr [] (loop [v (term)] (case (peek*) "+" (do (next*) (recur (+ v (term)))) "-" (do (next*) (recur (- v (term)))) v)))]
+        (try (let [v (expr)] (when (= @pos (count ts)) v)) (catch Exception _ nil))))))
+
+(defn alignas-value
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        all (java.util.ArrayList.)
+        _ (walk-nodes (fn [n _] (.add all n)) (:nodes u) nil)
+        bad? (fn [v] (and v (or (neg? (long v)) (and (pos? (long v)) (not= 1 (Long/bitCount (long v)))))))
+        alignas? (fn [a] (when-let [o (mine-at a main)] (and (< (long o) (.length src)) (.startsWith src "alignas" (int o)))))
+        report! (fn [a v] (when-let [o (mine-at a main)]
+                            (let [[l c] (line-col starts o)]
+                              (.add out {:line l :col c :kind :error :rule :alignas
+                                         :msg (str "requested alignment '" v "' is not a positive power of 2")}))))
+        tmpls (into {} (for [n all :when (and (= "ClassTemplateDecl" (:kind n)) (string? (:name n)) (= main (or (get-in n [:range :begin :file]) main)))
+                             :let [ps (vec (keep #(when (#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"} (:kind %)) %) (:inner n)))
+                                   r (some #(when (= "CXXRecordDecl" (:kind %)) %) (:inner n))
+                                   as (for [m (:inner r) :when (map? m)
+                                            a (cons m (:inner m)) :when (and (map? a) (= "AlignedAttr" (:kind a)) (alignas? a))
+                                            :let [i (first (keep-indexed #(when (and (= "NonTypeTemplateParmDecl" (:kind %2)) (= (str/trim (str (:_arg a))) (:name %2))) %1) ps))]
+                                            :when i]
+                                        [i a])]
+                             :when (and (seq as) (not-any? #(= "TemplateTypeParmDecl" (:kind %)) ps) (not-any? :isParameterPack ps))]
+                         [(:name n) (vec as)]))]
+    (doseq [a all :when (and (map? a) (= "AlignedAttr" (:kind a)) (string? (:_arg a)) (alignas? a))
+            :let [v (int-text-value (:_arg a))]
+            :when (bad? v)]
+      (report! a v))
+    (when (seq tmpls)
+      (let [seen (java.util.HashSet.)]
+        (doseq [n all :when (and (= "VarDecl" (:kind n)) (= main (or (get-in n [:range :begin :file]) main)))
+                :let [[_ nm as] (re-matches #"(?:const\s+)?([A-Za-z_]\w*)\s*<([^<>]*)>" (str/trim (str (get-in n [:type :qualType]))))]
+                :when (and nm (get tmpls nm))
+                [i a] (get tmpls nm)
+                :let [v (int-text-value (get (mapv str/trim (str/split as #",")) i))]
+                :when (and (bad? v) (.add seen [nm i]))]
+          (report! a v))))
+    (vec out)))
+
+(swap! checks conj alignas-value)
+
+;; cpp-sema-rest: [dcl.fct.default]/4, in a function's declaration each parameter after one with a default argument has one,
+;; (cpp-sema-rest (2): and none is given a default argument again)
+;; supplied in this or a previous declaration in the same scope: a redeclaration's, a member's out-of-class definition's
+;; (cpp's parser judges a first declaration alone): GCC's "default argument missing for parameter 2 of 'void f3(int, int)'",
+;; other/default3.C, default5.C. A function is its scope (the namespaces and classes enclosing it, an out-of-class definition's
+;; qualifier's class), name, template head's length and parameter types; a pack's not judged.
+(defn default-arg-order
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        acc (java.util.HashMap.)
+        decls (java.util.ArrayList.)]
+    (letfn [(fn! [path n tn]
+              (when (and (string? (:name n)) (mine-at n main) (not (str/includes? (str (get-in n [:type :qualType])) "...")))
+                (let [ps (filterv #(= "ParmVarDecl" (:kind %)) (:inner n))
+                      own (set (keep-indexed (fn [i x] (when (some map? (:inner x)) i)) ps))
+                      o (long (mine-at n main))
+                      q (when-let [[cls] (out-of-class src o)] cls)
+                      k [(if q (conj (vec (remove #(str/starts-with? % "ns:") path)) q) path) (:name n) tn (str (get-in n [:type :qualType]))]]
+                  (.add decls [k own (count ps) n]))))
+            (walk! [path xs]
+              (doseq [x xs :when (map? x)]
+                (case (:kind x)
+                  "NamespaceDecl" (walk! (conj path (str "ns:" (:name x))) (:inner x))
+                  "LinkageSpecDecl" (walk! path (:inner x))
+                  "CXXRecordDecl" (when (:name x) (walk! (conj path (:name x)) (:inner x)))
+                  "ClassTemplateDecl" (when-let [r (some #(when (= "CXXRecordDecl" (:kind %)) %) (:inner x))] (walk! (conj path (:name x)) (:inner r)))
+                  ("FunctionDecl" "CXXMethodDecl") (fn! path x 0)
+                  "FunctionTemplateDecl" (when-let [f (last (:inner x))]
+                                           (when (map? f) (fn! path f (count (remove #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner x))))))
+                  nil)))]
+      (walk! [] (:nodes u)))
+    (doseq [[k own np n] (sort-by #(long (mine-at (nth % 3) main)) decls)]
+      (let [prev (or (.get acc k) #{})
+            u (into prev own)]
+        (.put acc k u)
+        ;; (cpp-sema-rest (2): [dcl.fct.default]/4, "a default argument shall not be redefined by a later declaration (not even
+        ;; to the same value)": GCC's "redefinition of default argument", at the later declaration; overload/new1.C)
+        (when (some #(contains? prev %) own)
+          (let [[l c] (line-col starts (long (mine-at n main)))]
+            (.add out {:line l :col c :kind :error :rule :default-arg
+                       :msg (str "redefinition of default argument of '" (:name n) "'")})))
+        (when (seq own)
+          (let [i (reduce min u)]
+            (when (some #(not (contains? u %)) (range i np))
+              (let [[l c] (line-col starts (long (mine-at n main)))]
+                (.add out {:line l :col c :kind :error :rule :default-arg
+                           :msg (str "default argument missing for a parameter of '" (:name n) "' after one given a default argument")})))))))
+    (vec out)))
+
+(swap! checks conj default-arg-order)
+
 ;; cpp-sema-types: [temp.deduct.guide]/3, a deduction-guide declared in a class is declared with the same access as the member
 ;; class template it is for: GCC's "'template<class T> Y::B(T)-> Y::B<T>' has different access from 'template<class T> struct
 ;; Y::B'", at the guide; cpp1z/class-deduction94.C. A class's members walked in order with their access-specifiers (the
@@ -6200,7 +6432,9 @@
                               (let [[l c] (line-col starts o)]
                                 (.add out {:line l :col c :kind :error :rule :same-name :msg (str "'" (:name n) "' has the same name as the class '" cls "' in which it is declared")}))))]
     (walk-nodes (fn [n _]
-                  (when (and (= "CXXRecordDecl" (:kind n)) (:completeDefinition n) (string? (:name n)) (seq (:name n)))
+                  ;; (cpp-sema-rest (2): an explicit specialization's members too, of the class template's name, other/field1.C's
+                  ;; `template <> struct X<int> { char X; X(); };`)
+                  (when (and (#{"CXXRecordDecl" "ClassTemplateSpecializationDecl"} (:kind n)) (:completeDefinition n) (string? (:name n)) (seq (:name n)))
                     (let [cls (:name n)
                           ms (:inner n)
                           ctor? (some #(and (= "CXXConstructorDecl" (:kind %)) (not (:isImplicit %))) ms)]
@@ -6218,6 +6452,109 @@
     (vec (distinct out))))
 
 (swap! checks conj same-name-members)
+
+;; cpp-sema-rest (2): GCC's -Wreturn-local-addr (the GCC 15.2 manual's invoke.texi: "Warn about returning a pointer (or in C++,
+;; a reference) to a variable that goes out of scope after the function returns"), an error under -Werror=return-local-addr
+;; or -Werror: a function returning a reference whose return statement names a local variable or parameter of the function
+;; that is no reference and not static ("reference to local variable 'x' returned"), or a prvalue -- a literal, a T() -- for a
+;; reference to const ("returning reference to temporary"); one returning a pointer whose return statement takes such a
+;; variable's address ("address of local variable 'x' returned"); at the return statement. warn/Wreturn-local-addr.C.
+(defn return-local-addr
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        args (vec (:args u))
+        on? (and (or (some #{"-Werror=return-local-addr"} args) (some #{"-Werror"} args))
+                 (not (some #{"-Wno-return-local-addr" "-Wno-error=return-local-addr" "-w"} args)))
+        strip (fn strip [x] (if (and (map? x) (#{"ImplicitCastExpr" "ParenExpr"} (:kind x))) (strip (first (:inner x))) x))
+        report! (fn [n msg] (when-let [o (mine-at n main)]
+                              (let [[l c] (line-col starts o)] (.add out {:line l :col c :kind :error :rule :return-local-addr :msg msg}))))]
+    (when on?
+      (walk-nodes
+        (fn [f _]
+          (when (and (#{"FunctionDecl" "CXXMethodDecl"} (:kind f)) (mine-at f main))
+            (let [qt (str (get-in f [:type :qualType]))
+                  ret (str/trim (or (second (re-find #"^(.*?)\s*\(" qt)) ""))
+                  body (some #(when (= "CompoundStmt" (:kind %)) %) (:inner f))]
+              (when (and body (re-find #"[&*]$" ret) (not (re-find #"\(" ret)))
+                (let [locals (java.util.HashMap.)]
+                  (doseq [p (:inner f) :when (and (= "ParmVarDecl" (:kind p)) (string? (:name p)))
+                          :when (not (re-find #"[&]\s*$" (str (get-in p [:type :qualType]))))]
+                    (.put locals (:name p) true))
+                  (walk-nodes (fn [v _]
+                                (when (and (= "VarDecl" (:kind v)) (string? (:name v)) (not (#{"static" "extern"} (:storageClass v)))
+                                           (not (:tls v)) (not (re-find #"&\s*$" (str (get-in v [:type :qualType])))))
+                                  (.put locals (:name v) true)))
+                              body nil)
+                  (walk-nodes (fn [r _]
+                                (when (= "ReturnStmt" (:kind r))
+                                  (let [x (strip (first (:inner r)))]
+                                    (cond
+                                      (and (str/ends-with? ret "&") (= "DeclRefExpr" (:kind x)) (.get locals (get-in x [:referencedDecl :name])))
+                                      (report! r (str "reference to local variable '" (get-in x [:referencedDecl :name]) "' returned"))
+                                      (and (str/ends-with? ret "&") (not (str/ends-with? ret "&&")) (re-find #"\bconst\b" ret)
+                                           (#{"IntegerLiteral" "FloatingLiteral" "CXXScalarValueInitExpr" "CXXBoolLiteralExpr" "CharacterLiteral"} (:kind x)))
+                                      (report! r "returning reference to temporary")
+                                      (and (str/ends-with? ret "*") (= "UnaryOperator" (:kind x)) (= "&" (:opcode x))
+                                           (let [y (strip (first (:inner x)))] (and (= "DeclRefExpr" (:kind y)) (.get locals (get-in y [:referencedDecl :name])))))
+                                      (report! r (str "address of local variable '" (get-in (strip (first (:inner x))) [:referencedDecl :name]) "' returned"))
+                                      :else nil))))
+                              body nil))))))
+        (:nodes u) nil))
+    (vec out)))
+
+(swap! checks conj return-local-addr)
+
+;; cpp-sema-rest (2): GCC's -Wmismatched-tags (the GCC 15.2 manual's invoke.texi: "Warn for declarations of structs, classes,
+;; and class templates and their specializations with a class-key that does not match either the definition or the first
+;; declaration if no definition is provided"), an error where `#pragma GCC diagnostic error "-Wmismatched-tags"` is in force
+;; (push and pop kept) or under -Werror=mismatched-tags: a namespace-scope class declared `class` then `struct` or back, at the
+;; later declaration (the definition's key, else the first declaration's, the reference); warn/Wmismatched-tags-8.C.
+(defn mismatched-tags
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        flag (some #{"-Werror=mismatched-tags"} (:args u))
+        err-lines (loop [ls (str/split-lines src) i 1 st (if flag :error :off) stack () acc {}]
+                    (if-let [l (first ls)]
+                      (let [[st stack] (cond (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+push\b" l) [st (cons st stack)]
+                                             (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+pop\b" l) [(if (seq stack) (first stack) (if flag :error :off)) (rest stack)]
+                                             (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+error\s+\"-Wmismatched-tags\"" l) [:error stack]
+                                             (re-find #"^\s*#\s*pragma\s+GCC\s+diagnostic\s+(warning|ignored)\s+\"-Wmismatched-tags\"" l) [:off stack]
+                                             :else [st stack])]
+                        (recur (rest ls) (inc i) st stack (assoc acc i st)))
+                      acc))]
+    (when (some #(= :error %) (vals err-lines))
+      (let [recs (filter #(and (= "CXXRecordDecl" (:kind %)) (string? (:name %)) (seq (:name %)) (#{"class" "struct"} (:tagUsed %)) (mine-at % main))
+                         (:nodes u))
+            by-name (group-by :name recs)]
+        (doseq [[_ ds] by-name :when (> (count ds) 1)
+                :let [ds (sort-by #(long (mine-at % main)) ds)
+                      ref (or (some #(when (:completeDefinition %) %) ds) (first ds))]
+                d ds :when (and (not (identical? d ref)) (not= (:tagUsed d) (:tagUsed ref)))
+                :let [[l c] (line-col starts (long (mine-at d main)))]
+                :when (= :error (get err-lines l))]
+          (.add out {:line l :col c :kind :error :rule :mismatched-tags
+                     :msg (str "'" (:tagUsed d) " " (:name d) "' declared with a mismatched class-key '" (:tagUsed d) "' [-Werror=mismatched-tags]")}))))
+    (vec out)))
+
+(swap! checks conj mismatched-tags)
+
+;; cpp-sema-rest (2): [dcl.stc]/2 of C++11-C++14 (`register` applies to block-scope variables and parameters alone; C++17 removed
+;; it) with the GCC manual's "Defining Global Register Variables" (a namespace-scope register variable names its register by an
+;; asm label): one without, used, is GCC's "register name not specified for 'a'", at its declaration (GCC accepts one unused,
+;; cpp1z/register2.C); ubsan/pr85029.C.
+(defn global-register
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        regs (filter #(and (= "VarDecl" (:kind %)) (:_reg-noasm %) (string? (:name %)) (mine-at % main)) (:nodes u))]
+    (when (seq regs)
+      (let [used (java.util.HashSet.)]
+        (walk-nodes (fn [n _] (when (= "DeclRefExpr" (:kind n)) (.add used (str (get-in n [:referencedDecl :name]))))) (:nodes u) nil)
+        (doseq [v regs :when (.contains used (:name v))
+                :let [[l c] (line-col starts (long (mine-at v main)))]]
+          (.add out {:line l :col c :kind :error :rule :global-register :msg (str "register name not specified for '" (:name v) "'")}))))
+    (vec out)))
+
+(swap! checks conj global-register)
 
 ;; [basic.start.main]/2-3: the global namespace's main is a function returning int, not a template, not static, inline or constexpr,
 ;; and no variable of the global namespace is named main; GCC's -Wmain under -pedantic-errors (its parameters: none, or int and
@@ -6746,6 +7083,8 @@
    [:void-value #"^codegen: void value not ignored" "void value not ignored as it ought to be"]
    [:unary-type #"^codegen: wrong type argument to unary" "wrong type argument to unary operator"]
    [:string-long #"^codegen: initializer-string for" "initializer-string is too long"]
+   ;; (cpp-sema-rest: [dcl.init.string]/1, sema's cx-string-fits!)
+   [:string-type #"^codegen: cannot initialize array of '.*' from a string literal" "cannot initialize array from a string literal of another character type"]
    ;; (cpp-sema-misc: [expr.reinterpret.cast]/11, sema's cx-named-cast!)
    [:named-cast #"^codegen: invalid cast from type .*: a prvalue expression to a reference" "invalid cast of a prvalue expression"]
    [:named-cast #"^codegen: invalid ('const_cast' from|cast from) type" "invalid cast"]
@@ -6770,6 +7109,8 @@
    [:mptr-ref #"^codegen: cannot create pointer to reference member" "cannot create pointer to reference member"]
    ;; (cpp-sema-misc: [dcl.init.ref]/4-5, a reference to a less cv-qualified type than the glvalue it binds)
    [:init #"^codegen: binding reference of type '.*' to '.*' discards qualifiers" "binding reference discards qualifiers"]
+   ;; (cpp-sema-rest (2): [dcl.init.ref]/5.4.1, sema's init-for)
+   [:init #"^codegen: binding reference of type '.*' to the result of a conversion function of '.*' \(cannot bind" "cannot bind the reference to the conversion function's result"]
    ;; (cpp-sema-misc: [over.over]/1-2, sema's cx-fnaddr-sure-miss!)
    [:overload #"^codegen: no matches converting function '" "no matches converting function to type"]
    [:udl #"^codegen: unable to find (numeric|character) literal operator" "no matching literal operator"]
@@ -9368,7 +9709,9 @@
   [:uninit #"^codegen: uninitialized (const|reference) member '.*' in a constructor" "uninitialized const or reference member in a constructor"])
 (alter-var-root #'sema-rules conj
   ;; (a non-member operator=, (), [] or -> the checker did not declare, arbace.cpp.sema/declare-fn!: GCC's "'operator=' not defined")
-  [:name #"^codegen: unknown name operator(=|\(\)|\[\]|->)$" "not defined"])
+  [:name #"^codegen: unknown name operator(=|\(\)|\[\]|->)$" "not defined"]
+  ;; (cpp-sema-rest: [class.conv.fct]/1, sema's name-expr)
+  [:name #"^codegen: 'operator .*' is not defined \(no conversion function" "not defined"])
 (alter-var-root #'sema-rules conj
   [:incomplete #"^codegen: invalid use of cv-qualified type 'void' in parameter declaration" "invalid use of cv-qualified type 'void' in parameter declaration"])
 (alter-var-root #'sema-rules conj
@@ -9436,6 +9779,9 @@
 (swap! checks conj namespace-ambiguity)
 (alter-var-root #'sema-rules conj
   [:virtual #"^codegen: (non-)?deleted function '.*' overriding (non-)?deleted function" "deleted and non-deleted functions overriding each other"])
+;; (cpp-sema-rest (2): [class.virtual]/2, sema's finish-class!)
+(alter-var-root #'sema-rules conj
+  [:virtual #"^codegen: no unique final overrider for '.*' in '.*'" "no unique final overrider"])
 (alter-var-root #'sema-rules conj
   [:virtual #"^codegen: (virtual function '.*' overriding final function|'.*' marked 'override', but does not override|'.*' marked 'final', but is not virtual|invalid covariant return type for '.*'|conflicting return type specified for '.*')" "virt-specifier rule"])
 (alter-var-root #'sema-rules conj
