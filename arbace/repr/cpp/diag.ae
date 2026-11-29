@@ -393,7 +393,12 @@
       (= :fn-tmpl oc c) (when (and (not= rk :class) (:def o) def sig (= sig (:sig o))) (str "redefinition of '" nm "'"))
       (= :var-tmpl oc c) (when (and (not= rk :class) (:def o) def) (str "redefinition of '" nm "'"))
       (= :field oc c) (str "duplicate member '" nm "'")
-      (and (= rk :class) (#{[:field :var] [:var :field] [:field :fn] [:fn :field]} [oc c])) (str "duplicate member '" nm "'")
+      (and (= rk :class) (#{[:field :var] [:var :field] [:field :fn] [:fn :field]} [oc c])
+           ;; (cpp-sema-rest (2): a constructor is no member of the class's name, [class.ctor.general]/1 with
+           ;; [class.mem.general]/22: a data member of that name beside it is the same-name rule's error alone,
+           ;; other/field1.C's `char test; test();`)
+           (not (some #(= "CXXConstructorDecl" (:kind %)) [n (:node o)])))
+      (str "duplicate member '" nm "'")
       (= :tag oc c) (when (and (:def o) def (not= "EnumDecl" (:kind n)) (= (:kind n) (:kind (:node o)))) (str "redefinition of '" nm "'"))
       (= :ns oc c) nil
       ;; (cpp-gnu, 2026-11-22: [dcl.typedef]/... a typedef-name redeclared names the same type: one naming a fundamental type and the
@@ -3179,7 +3184,9 @@
                           ;; (cpp-sema-rest: the GCC manual's flexible array members are a GNU extension, their initialization
                           ;; ISO C++ forbids: under -pedantic-errors GCC's "ISO C++ forbids initialization of a flexible array member"
                           ;; for any initializer of one, an empty list too, at the declaration: ext/flexary27.C)
-                          (when (and r (some #{"-pedantic-errors"} (:args u)))
+                          ;; (-Wno-pedantic after -pedantic-errors turns them off, pr69338.C)
+                          (when (and r (some #{"-pedantic-errors"} (:args u))
+                                     (not (some #{"-Wno-pedantic"} (drop-while #(not= "-pedantic-errors" %) (:args u)))))
                             (when-let [k (fam-at r)]
                               (when (if arr?
                                       (some #(and (= "InitListExpr" (:kind %)) (> (count (:inner %)) (long k))) els)
@@ -3250,6 +3257,43 @@
                           (when (holds? (resolve (str/replace (str/trim qt) #"\*$" "") nil) #{})
                             (report! n "flexible array member does not have well defined padding bits for '__builtin_clear_padding'"))))))
                   (:nodes u) nil))
+    ;; (cpp-sema-rest (2): the GCC manual's "Arrays of Length Zero": GCC allows the static initialization of flexible array members
+    ;; alone, so a list that gives one a value initializing an object of automatic storage -- a block-scope variable neither
+    ;; static nor extern, a compound literal, a temporary T{...} or T({...}), a member's mem-initializer -- is GCC's "non-static
+    ;; initialization of a flexible array member", at the declaration or the expression; an empty list for it gives none.
+    ;; pr69338.C, pr69697.C)
+    (let [fam-at (fn [r] (first (keep-indexed (fn [i x] (when (fam-type? (str (get-in x [:type :qualType]))) i)) (members r))))
+          reaches? (fn [r il] (when-let [k (fam-at r)]
+                                (and (> (count (:inner il)) (long k))
+                                     (let [x (nth (vec (:inner il)) k)] (not (and (= "InitListExpr" (:kind x)) (empty? (:inner x))))))))
+          list-of (fn [x] (first (filter #(= "InitListExpr" (:kind %)) (:inner x))))
+          msg "non-static initialization of a flexible array member"]
+      (letfn [(w [x in-fn rec]
+                (cond
+                  (map? x)
+                  (let [k (:kind x)
+                        in-fn (or in-fn (contains? #{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl" "LambdaExpr"} k))
+                        rec (if (and (= "CXXRecordDecl" k) (:completeDefinition x)) x rec)]
+                    (case k
+                      "VarDecl" (when (and in-fn (not (#{"static" "extern"} (:storageClass x))) (not (:tls x)))
+                                  (let [qt (str (get-in x [:type :qualType]))]
+                                    (when-let [il (list-of x)]
+                                      (when-let [r (when-not (re-find #"\]\s*$" qt) (resolve qt (.get parent-of x)))]
+                                        (when (reaches? r il) (report! x msg))))))
+                      ("CompoundLiteralExpr" "CXXTemporaryObjectExpr" "CXXFunctionalCastExpr")
+                      (let [qt (str (get-in x [:type :qualType]))
+                            il (or (list-of x) (when (= 1 (count (:inner x))) (some-> (first (:inner x)) list-of)))]
+                        (when-let [r (when (and il (not (re-find #"\]\s*$" qt))) (resolve qt rec))]
+                          (when (reaches? r il) (report! x msg))))
+                      "CXXCtorInitializer" (when-let [il (list-of x)]
+                                             (when-let [m (when rec (first (filter #(= (get-in x [:anyInit :name]) (:name %)) (members rec))))]
+                                               (when-let [r (resolve (str (get-in m [:type :qualType])) rec)]
+                                                 (when (reaches? r il) (report! {:range (or (:range x) (:_range x) (:range il))} msg)))))
+                      nil)
+                    (doseq [[kk v] x :when (and (not= kk :_ent) (or (map? v) (vector? v)))] (w v in-fn rec)))
+                  (vector? x) (doseq [y x] (w y in-fn rec))
+                  :else nil))]
+        (w (:nodes u) false nil)))
     (vec (distinct out))))
 
 ;; GNU's unavailable attribute (cpp-gnu, 2026-11-22; the GCC 15.2 manual's "Common Function Attributes", "Common Variable Attributes"
@@ -6376,7 +6420,9 @@
                               (let [[l c] (line-col starts o)]
                                 (.add out {:line l :col c :kind :error :rule :same-name :msg (str "'" (:name n) "' has the same name as the class '" cls "' in which it is declared")}))))]
     (walk-nodes (fn [n _]
-                  (when (and (= "CXXRecordDecl" (:kind n)) (:completeDefinition n) (string? (:name n)) (seq (:name n)))
+                  ;; (cpp-sema-rest (2): an explicit specialization's members too, of the class template's name, other/field1.C's
+                  ;; `template <> struct X<int> { char X; X(); };`)
+                  (when (and (#{"CXXRecordDecl" "ClassTemplateSpecializationDecl"} (:kind n)) (:completeDefinition n) (string? (:name n)) (seq (:name n)))
                     (let [cls (:name n)
                           ms (:inner n)
                           ctor? (some #(and (= "CXXConstructorDecl" (:kind %)) (not (:isImplicit %))) ms)]

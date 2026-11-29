@@ -4861,6 +4861,16 @@
                                                (some (fn [o] (and (= :tmpl (:e o)) (= :fn (:tk o)) (not (:cx-using o)) (not= (:id o) (:id e))
                                                                   (same? (:id e) (:id o))))
                                                      (.get ^java.util.HashMap (:names scope) (last parts))))))
+                                es)
+                          ;; (cpp-sema-rest (2): [basic.scope.scope]/4 with [namespace.udecl]/1, a variable the using-declaration
+                          ;; introduces beside another variable or a function of the name the scope declares or another
+                          ;; using-declaration introduced, or a function beside such a variable -- declarations that correspond,
+                          ;; of distinct entities, neither a function's overload of the other: lookup/using-decl1.C's `int i;
+                          ;; using B::i;` and `using B::g; ... using A::g;` (a class name of the name aside, which they hide))
+                          (some (fn [e] (and (#{:var :fn} (:e e))
+                                             (some (fn [o] (and (#{:var :fn} (:e o)) (or (= :var (:e e)) (= :var (:e o)))
+                                                                (not= [(:e o) (:id o)] [(:e e) (:id e)])))
+                                                   (.get ^java.util.HashMap (:names scope) (last parts)))))
                                 es))
                       (swap! *order* conj [:cx-error (ex-info (str "codegen: '" (last parts) "' conflicts with a previous declaration (a using-declaration)")
                                                               {:codegen/refused :redecl :cx/node n})])))))
@@ -10535,7 +10545,11 @@
   (let [copy? *copy-init-ctors*]
   (binding [*copy-init-ctors* nil]
   (let [hc (when-let [h (:ctor-candidates @hooks)] (cond->> (h id args) copy? (remove #(:explicit (fnd %)))))
-        cands (concat (ctor-candidates id) hc)
+        ;; (cpp-sema-rest (2), the checker: and none of the class's own, [over.match.ctor]/1 -- for copy-initialization the
+        ;; candidates are the converting constructors, [class.conv.ctor]/1-2: tc1/dr152.C's f(x) and `X y = x;` of `explicit
+        ;; X(const X&)` no matching function; an explicit-specifier the slice knows)
+        own (cond->> (ctor-candidates id) (and copy? (checking?)) (remove #(let [f (fnd %)] (and (:explicit f) (:explicit-sure f)))))
+        cands (concat own hc)
         ;; (CP323 (a), the checker: the constructors a class inherits by `using B::B;` ([namespace.udecl]/3,
         ;; [over.match.funcs]/8-9: B's constructors but its copy and move constructors and a default constructor), its
         ;; own declared beside them; one chosen is checked for its access as B's member ([namespace.udecl]/19) and the
