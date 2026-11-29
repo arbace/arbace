@@ -3323,7 +3323,10 @@
         ;; __width_edges[] = {...}` given to std::end(T (&)[N]), whose N had been nil)
         ty (let [i (init-kid n)]
              (cond
-               (and (abi/arr? ty) (nil? (:n ty)) (abi/scalar? (abi/unq (:of ty))) (= "InitListExpr" (:kind i)))
+               (and (abi/arr? ty) (nil? (:n ty)) (abi/scalar? (abi/unq (:of ty))) (= "InitListExpr" (:kind i))
+                    ;; (cpp-sema-rest: not a braced string literal of characters, below: cpp2a/char8_t3.C's `const char a4[] = {
+                    ;; u8"text" };`, whose bound had been 1, a false "initializer-string ... is too long")
+                    (not (and (abi/integral? (abi/unq (:of ty))) (= 1 (count (kids i))) (= "StringLiteral" (:kind (first (kids i)))))))
                (do ;; (round 54, the checker: [dcl.init.aggr]/9: an array of unknown bound initialized by an empty list has no element,
                    ;; [dcl.array]/1's bound greater than zero: GCC's "zero-size array")
                    ;; (queue 365: GCC's extension, accepted silently unless -pedantic, -Wpedantic or -pedantic-errors: g++ 15.2 gives
@@ -8040,6 +8043,42 @@
     (let [to (abi/unq (:to t)) f (abi/unq (abi/non-ref (:ty e)))]
       (when (and (abi/arr? to) (:n to) (abi/arr? f) (not= (:n to) (:n f)) (= (abi/unq (:of to)) (abi/unq (:of f))))
         (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname to) ": a reference to an array of another bound (static_cast)"))))
+  ;; (cpp-sema-rest, the checker: [expr.const.cast]/4, const_cast to an lvalue reference takes an lvalue, to an rvalue reference
+  ;; a glvalue or a prvalue of class type: GCC's "invalid 'const_cast' of an rvalue of type 'int' to type 'int&'", cpp0x/rv-cast2.C)
+  (when (and (checking?) (= "CXXConstCastExpr" kind) (abi/ref? t) (map? (:ty e)) (not (= :fnset (:op e))))
+    (when (if (= :rref (:k t)) (and (= :pr (:cat e)) (not (abi/class? (abi/unq (:ty e))))) (#{:pr :xv} (:cat e)))
+      (fail :named-cast "invalid 'const_cast' from type " (cx-tyname (abi/unq (:ty e))) " to type " (cx-tyname t) ": of an rvalue")))
+  ;; (cpp-sema-rest, the checker: [expr.static.cast] between pointers to two classes neither derived from the other -- one
+  ;; incomplete is neither -- makes no implicit conversion (/4, [conv.ptr]/3) nor a downcast (/11), and a reference likewise to
+  ;; an lvalue of a class neither derived nor converting (/2, /4 with [dcl.init.ref]/5): GCC's "invalid 'static_cast' from type
+  ;; 'C*' to type 'A1*'", expr/static_cast8.C; and an object of a complete class with no conversion function to a scalar type
+  ;; (/4: `T t(e)` has no conversion; a closure with a capture has none, [expr.prim.lambda.closure]/8 -- cpp1y/lambda-conv1.C)
+  (when (and (checking?) (= "CXXStaticCastExpr" kind) (map? (:ty e)))
+    (let [tu (abi/unq t) f (abi/unq (abi/non-ref (:ty e)))
+          unrelated? (fn [x y] (let [a (class-id x) b (class-id y)
+                                     ok? (fn [c] (let [k (abi/cls c)] (and k (not (:header k)) (or (:complete k) (cx-incomplete-cls x) (cx-incomplete-cls y)))))]
+                                 (and a b (not= a b) (ok? a) (ok? b) (or (cx-incomplete-cls x) (cx-incomplete-cls y) (and (:complete (abi/cls a)) (:complete (abi/cls b))))
+                                      (not (abi/derived-from? a b)) (not (abi/derived-from? b a)))))]
+      (cond
+        (and (abi/ptr? tu) (abi/ptr? f) (abi/class? (abi/unq (:to tu))) (abi/class? (abi/unq (:to f))) (unrelated? (abi/unq (:to tu)) (abi/unq (:to f))))
+        (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname tu) " (static_cast between pointers to unrelated classes)")
+        ;; (and between pointers to two arithmetic or enumeration types not the same, which no standard conversion relates, /4, /7:
+        ;; cpp2a/char8_t3.C's static_cast<const char *>(u8""))
+        (and (not (abi/ref? t)) (abi/ptr? tu) (let [g (if (abi/arr? f) (abi/ptr (:of f)) f)]
+                                               (and (abi/ptr? g) (let [a (abi/unq (:to tu)) b (abi/unq (:to g))]
+                                                                   (and (or (abi/arith? a) (abi/enum? a)) (or (abi/arith? b) (abi/enum? b)) (not= a b))))))
+        (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname tu) " (static_cast between pointers to unrelated types)")
+        (and (abi/ref? t) (abi/class? (abi/unq (:to t))) (abi/class? f) (= :lv (:cat e))
+             (or (cx-incomplete-cls f) (and (empty? (conv-fns (class-id f))) (empty? (conv-tmpls (class-id f)))))
+             (or (cx-incomplete-cls (:to t)) (and (= :ref (:k t)) (not (:c (:to t)))))
+             (unrelated? (abi/unq (:to t)) f))
+        (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname t) " (static_cast to a reference to an unrelated class)")
+        (and (not (abi/ref? t)) (or (abi/ptr? tu) (abi/arith? tu) (abi/enum? tu) (abi/mptr? tu)) (abi/class? f)
+             (let [c (abi/cls (class-id f))]
+               (and c (or (:complete c) (:lambda c)) (not (:defining c)) (not (:header c)) (not (:glam-conv c))
+                    (empty? (conv-fns (class-id f))) (empty? (conv-tmpls (class-id f))))))
+        (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname tu) " (static_cast: no conversion function)")
+        :else nil)))
   (when (and (checking?) (#{"CXXStaticCastExpr" "CStyleCastExpr"} kind) (some? (:ty e)))
     ;; ([expr.static.cast]/11: a pointer or reference to a base cast to its derived class's, the base neither virtual nor ambiguous:
     ;; GCC's "cannot convert from pointer to base class 'A' to pointer to derived class 'B' because the base is virtual")
@@ -8289,7 +8328,9 @@
         (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e))
              ;; (a string literal's decay to char*: ISO C++11's ill-formed conversion GCC gives as a warning unless
              ;; -pedantic-errors, -Wwrite-strings; not judged here)
-             (not (and (= :decay (:op e)) (= :str (:op (:e e)))))
+             ;; (cpp-sema-rest: but a literal of another character type converts to no pointer to char, [conv.ptr]/2-3: u8""'s
+             ;; const char8_t* to const char*, GCC's "invalid conversion from 'const char8_t*' to 'const char*'", ext/char8_t-init-2.C)
+             (not (and (= :decay (:op e)) (= :str (:op (:e e))) (= (abi/unq (:to from)) (abi/unq (:to to)))))
              (cx-bad-ptr-conv? from to))
         (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (no pointer conversion)")
         :else nil))))
@@ -10634,6 +10675,21 @@
   "cpp-diag-b (2026-11-22): [dcl.init.string]/2, no more initializers than the array has elements, the string literal's
   terminating null among them: GCC's \"initializer-string for 'char [4]' is too long\"."
   [e tu]
+  ;; (cpp-sema-rest, the checker: [dcl.init.string]/1, an array of ordinary character type, of char8_t, char16_t, char32_t or
+  ;; wchar_t is initialized by an ordinary, UTF-8, UTF-16, UTF-32 or wide string literal respectively, and an array of char or
+  ;; unsigned char also by a UTF-8 one (P2513R4, C++20's char8_t; before it, or without -fchar8_t, a UTF-8 literal is an
+  ;; ordinary one's array of char): any other pair GCC's "cannot initialize array of 'char' from a string literal with type
+  ;; array of 'char16_t'", ext/utf-array.C, ext/char8_t-init-2.C, cpp2a/char8_t3.C)
+  (when (checking?)
+    (let [lb (some-> (:ty e) abi/unq :of abi/unq abi/bn)
+          ab (some-> tu abi/unq :of abi/unq abi/bn)
+          ok (case lb
+               :char #{:char :schar :uchar}
+               :char8 #{:char8 :char :uchar}
+               :char16 #{:char16} :char32 #{:char32} :wchar #{:wchar}
+               nil)]
+      (when (and ok ab (#{:char :schar :uchar :char8 :char16 :char32 :wchar} ab) (not (ok ab)))
+        (fail :string-type "cannot initialize array of '" (name ab) "' from a string literal with type array of '" (name lb) "'"))))
   (when (and (checking?) (:n tu) (= :arr (:k (abi/unq (:ty e)))) (:n (abi/unq (:ty e)))
              (> (long (:n (abi/unq (:ty e)))) (long (:n tu))))
     (fail :string-long "initializer-string for an array of " (:n tu) " elements is too long")))
@@ -13859,7 +13915,9 @@
         inits (sort-by first @(:inits lam))
         ;; (queue 518, the checker: a closure that captures has no conversion function, [expr.prim.lambda.closure]/9)
         _ (when (and (checking?) (seq inits)) (abi/update-cls! id assoc :cx-capturing true))]
-    (when (and (empty? inits) (not unsat))
+    ;; (cpp-sema-rest, the checker: only a lambda with no lambda-capture has the conversion, [expr.prim.lambda.closure]/8; a
+    ;; capture-default that captures nothing is a lambda-capture: cpp0x/lambda/lambda-conv11.C's static_cast<void(*)()>([=]{}))
+    (when (and (empty? inits) (not unsat) (or (not (checking?)) (str/blank? intro)))
       ;; the conversion to a pointer to function and the static __invoke it returns
       ;; (cpp-sema-ovl, the checker: the function type of a noexcept call operator's conversion noexcept too,
       ;; [expr.prim.lambda.closure]/9 with [except.spec]/1: cpp1z/noexcept-type6.C)
