@@ -13506,12 +13506,12 @@ cpp1z/typename1.C (left without a proposal, worked now), and the one row of the 
   in its signature with no viable function: GCC's nested notes give each candidate's error at its construct); a generic lambda's
   call operator is explained at its trailing return type (sema's :_tr-loc). bar's `decltype((f(a), 0))` calls the lambda, whose
   return type `Void<(decltype(of_type_X)::foo(f), 0)>` reads main's `f`: errors at 15 (allowed), 24 and 26.
-- Using-declarations and declarations of one name (overload/using2.C): [dcl.link]/6, two declarations of functions with C language
-  linkage of one name in different namespaces are one function, so `using std::exit;` beside `extern "C" void exit (int)` conflicts
-  with nothing ([namespace.udecl]/11's case is two different functions); a declaration conflicting with an earlier using-declaration
-  is reported and kept beside it (no redeclaration of the other namespace's function: find-redecl, the main file's declarations),
-  so `_exit (0)` is ambiguous as GCC finds it; a using-declaration conflicting with an earlier declaration is reported and
-  introduces nothing (GCC drops it), so `abort ()` finds ::abort alone.
+- overload/using2.C, the one row of the remaining deferred set no agent was named for, was built here too ([dcl.link]/6's one C
+  function across namespaces; a declaration after a conflicting using-declaration reported and kept beside it, so `_exit (0)` is
+  ambiguous; a conflicting using-declaration reported and introducing nothing, so `abort ()` finds ::abort alone; checked by t4
+  below), then found already built the same way by cpp-sema-rest (`dca404cd0`, its list's "a deferred row out"): this branch's
+  version taken out again (`git checkout` of sema.ae's base, the lambda's :_tr-loc reapplied), cpp-sema-rest's kept, the row not in
+  this branch's list.
 
 The rows that pass by the own front end now: test/cpp/sema-pass-tail5.txt.
 
@@ -13526,7 +13526,7 @@ substitution failure, that write a generic lambda, the C++20 passes that include
 the 300 s cap under the host's load (a load average of 30 to 50, cpp-int2-1129's regression beside); rerun at 2 threads,
 constexpr-52892-1, decltype64, lambda-generic-variadic2 and elision3 pass, and cpp2a/concepts-pr67774.C stays past the cap (the
 earlier rounds' chronic one: alone in dm, base `e6a29ec2f` 217 s and head 243 s with the same diagnostics, the head's measured
-beside t4's run). t4 (the using-declaration rules), 87 files -- every pass that writes a using-declaration, the rows: 0 lost,
-using2 gained.
+beside t4's run). t4 (this branch's using-declaration rules, since taken out for cpp-sema-rest's), 87 files -- every pass that
+writes a using-declaration, the rows: 0 lost, using2 gained.
 
 Left: none of the rows taken.
