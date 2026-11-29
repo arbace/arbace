@@ -5756,6 +5756,25 @@
 (defn- parse-decomposition
   "A structured binding declaration after its decl-specifiers: the DecompositionDecl node."
   [^P p ds ctx base]
+  ;; (cpp-sema-rest (2): [dcl.struct.bind]/1, a structured binding declaration's decl-specifier-seq holds the type-specifier auto
+  ;; and cv-qualifiers alone, since C++20 static and thread_local too ([dcl.stc]/? and P1091R3): GCC's "structured binding
+  ;; declaration cannot be 'typedef'" ('inline', 'extern', 'constinit', 'consteval'), "'explicit' outside class declaration",
+  ;; "invalid use of 'restrict'", each at the declaration; the pedwarn "structured binding declaration can be 'static' only in
+  ;; -std=c++20" before C++20 (decl-specifiers judged elsewhere aside: 'friend', 'virtual', 'constexpr' of a condition);
+  ;; cpp1z/decomp3.C)
+  (when (and (not (skim? p)) (:b ds) (main-tok? p (long (:b ds))))
+    (let [b (long (:b ds))]
+      (doseq [[k w] [[:typedef "typedef"] [:inline "inline"] [:constinit "constinit"] [:consteval "consteval"]]
+              :when (get ds k)]
+        (soft-diag! p b (str "structured binding declaration cannot be '" w "'")))
+      (when (and (:constexpr ds) (not= ctx :block-cond))
+        (soft-diag! p b "structured binding declaration cannot be 'constexpr'"))
+      (when (= "extern" (:storage ds)) (soft-diag! p b "structured binding declaration cannot be 'extern'"))
+      (when (:explicit ds) (soft-diag! p b "'explicit' outside class declaration"))
+      (when (:rs-spec ds) (soft-diag! p b "invalid use of 'restrict'"))
+      (when (< (.-year p) 2020)
+        (when (= "static" (:storage ds)) (pedantic-diag! p b "structured binding declaration can be 'static' only in -std=c++20 or -std=gnu++20"))
+        (when (:tls ds) (pedantic-diag! p b "structured binding declaration can be 'thread_local' only in -std=c++20 or -std=gnu++20")))))
   (let [ref (cond (accept! p "&") :lr (accept! p "&&") :rr :else nil)
         li (ix p)
         ;; (cpp-read, 2026-11-22: structured bindings are C++17's, [dcl.struct.bind]: GCC's pedwarn "structured bindings only

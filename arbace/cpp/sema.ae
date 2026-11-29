@@ -4041,7 +4041,9 @@
                                                        ;; (cpp-sema-types: a member's decltype of a non-static member function's name,
                                                        ;; decltype-of's error: the member left out, reported, the class going on;
                                                        ;; cpp0x/decltype50.C's `decltype(zip) bar0;`)
-                                                       (if (and (checking?) (re-find #"^codegen: invalid use of non-static member function \(a decltype's operand\)" (str (ex-message x))))
+                                                       ;; (cpp-sema-rest (2): and a bound's sizeof of an incomplete type, [expr.sizeof]/1:
+                                                       ;; cpp1z/has-unique-obj-representations2.C's `int u[sizeof (S)];`)
+                                                       (if (and (checking?) (re-find #"^codegen: (invalid use of non-static member function \(a decltype's operand\)|invalid application of sizeof to incomplete type)" (str (ex-message x))))
                                                          (ex-info (ex-message x) (assoc (ex-data x) :cx/node k))
                                                          (throw x)))))]
                                        (if (instance? arbace.lang.ExceptionInfo t0)
@@ -4425,7 +4427,7 @@
                ;; (queue 497: and an out-of-line member declaration no member of its class matches)
                (cond
                  ;; (cpp-tpl2: and one whose class template's template template argument surely does not match, [temp.arg.template]/3-4)
-                 (re-find #"^codegen: (template constraint failure for|placeholder constraints not satisfied|reference to '.*' is ambiguous|invalid use of incomplete type|no declaration matches '|a template template argument whose parameters do not match|pack expansion argument for non-pack parameter of alias template|'.*' names a class, which is not a class template|invalid constructor: |could not convert an expression of type int to a pointer in a converted constant expression|narrowing conversion of '-?\d+' to the template parameter's type|unknown type .*: no type named '.*' in the complete class)" (str (.getMessage e)))
+                 (re-find #"^codegen: (template constraint failure for|placeholder constraints not satisfied|reference to '.*' is ambiguous|invalid use of incomplete type|no declaration matches '|a template template argument whose parameters do not match|pack expansion argument for non-pack parameter of alias template|'.*' names a class, which is not a class template|invalid constructor: |could not convert an expression of type int to a pointer in a converted constant expression|narrowing conversion of '-?\d+' to the template parameter's type|unknown type .*: no type named '.*' in the complete class|invalid application of sizeof to incomplete type)" (str (.getMessage e)))
                  (do (*on-refusal* e n) nil)
                  ;; (queue 518: a namespace-scope variable's, function's or alias's declaration whose template argument is no
                  ;; constant, `S<f()> s;`, cpp0x/pr78765.C's ValueTypeInfo<var>: dropped without a word and the unit going on, as
@@ -11035,7 +11037,13 @@
                 (cx-access! ctx (class-id pt) (:name (abi/cls (class-id pt))) :public (class-id at) nil))
               {:i :bind :e (if derived {:op :base-lv :e e :to (class-id pt) :ty (assoc (abi/unq pt) :c (:c at)) :cat (:cat e)} e)})
           (and (= :pr (:cat e)) (or same derived) (abi/class? (abi/unq at)))
-          (do ;; (cpp-diag-b, 2026-11-22: [dcl.init.ref]/5.4, an lvalue reference binds an rvalue only when it is to a const
+          (do ;; (cpp-sema-rest (2), the checker: [dcl.init.ref]/5.3.1 with /4, a class prvalue of more cv-qualifiers than the
+              ;; reference's type, `Banana &&banana1 = ConstBanana();`, is not reference-compatible, /5.4.4: GCC's "binding reference
+              ;; of type 'Banana&&' to 'const Banana' discards qualifiers"; cpp0x/rv-init1.C)
+              (when-let [cv (and (checking?) (:cx-cv e))]
+                (when (or (and (:c cv) (not (:c pt))) (and (:v cv) (not (:v pt))))
+                  (fail :init "binding reference of type '" (gcc-type-str t) "' to '" (gcc-type-str (merge (abi/unq at) cv)) "' discards qualifiers")))
+              ;; (cpp-diag-b, 2026-11-22: [dcl.init.ref]/5.4, an lvalue reference binds an rvalue only when it is to a const
               ;; non-volatile type: GCC's "cannot bind non-const lvalue reference of type 'bar&' to an rvalue of type 'bar'")
               (when (and (checking?) (= :ref (:k t)) (or (not (:c pt)) (:v pt)))
                 (fail :init "a non-const reference to a temporary"))
@@ -11058,6 +11066,29 @@
                  (or same derived
                      (and (abi/ptr? au) (abi/ptr? pu) (= (abi/unq (:to au)) (abi/unq (:to pu)))))))
           (fail :init "cannot bind rvalue reference to an lvalue")
+          ;; (cpp-sema-rest (2), the checker: [dcl.init.ref]/5.4.1 (CWG 1604, 1571, 1572), a reference to T1 from an object of
+          ;; an unrelated class whose conversion functions to T1 (or a class derived from it) bind it directly none of them --
+          ;; ref-conv-for above -- converts it by [over.match.copy]/[over.match.conv], the result then direct-initializing the
+          ;; reference with no user-defined conversion: a result of more cv-qualifiers than T1 (a reference's or a class
+          ;; prvalue's) or an lvalue for an rvalue reference binds it not (/5.4.4, /5.4.3), when each such conversion function
+          ;; does so and no constructor of T1 converts: GCC's "cannot bind ...", "binding reference ... discards qualifiers";
+          ;; cpp0x/rv-init1.C's `Banana &&banana2 = Enigma();`, `banana3 = Doof()`, `const int & ir2a = a;`, `int&& rri2 = X();`)
+          (and (checking?) (not *no-user*) (class-id at) (not same) (not derived) (or (= :rref (:k t)) (:c pt))
+               (not (abi/fn? (abi/unq pt))) (not (vector? src))
+               (let [ac (class-id at) pc (class-id pt)
+                     rel (fn [r] (let [u (abi/unq (abi/non-ref r))]
+                                   (if pc (and (abi/class? u) (or (= (:id u) pc) (abi/derived-from? (:id u) pc))) (= u (abi/unq pt)))))
+                     cfs (filter #(let [g (fnd %)] (and (not (:explicit g)) (rel (:ret (:ty g))))) (distinct (conv-fns ac)))
+                     bad? (fn [fid] (let [r (:ret (:ty (fnd fid))) u (abi/non-ref r) ucv (arr-cv u) pcv (arr-cv pt)]
+                                      (or (and (or (abi/ref? r) (abi/class? (abi/unq u)))
+                                               (or (and (:c ucv) (not (:c pcv))) (and (:v ucv) (not (:v pcv)))))
+                                          (and (= :rref (:k t)) (= :ref (:k r))))))]
+                 (and (seq cfs) (empty? (conv-tmpls ac)) (every? bad? cfs) (not (:header (abi/cls ac)))
+                      (or (nil? pc)
+                          (and (not (:header (abi/cls pc))) (empty? (:ctor-tmpls (abi/cls pc)))
+                               (every? #(let [g (fnd %)] (or (:implicit g) (copy-ctor? g pc) (move-ctor? g pc) (not= 1 (count (:ps (:ty g))))))
+                                       (ctor-candidates pc)))))))
+          (fail :init "binding reference of type '" (gcc-type-str t) "' to the result of a conversion function of '" (:name (abi/cls (class-id at))) "' (cannot bind: an lvalue for an rvalue reference, or discarding qualifiers)")
           (or (and (:c pt) (not (and (checking?) (:v pt)))) (= :rref (:k t)))
           {:i :bind-temp :init (if (and (checking?) (vector? src) (>= (long *cxx-year*) 20) (abi/class? (abi/unq pt)) (aggregate? (abi/unq pt))
                                         (not (class-id at)))
@@ -11656,6 +11687,26 @@
     (when-let [[_ d] (re-find #"::\s*~\s*([A-Za-z_]\w*)\s*$" (str (node-text n)))]
       (when (= d (peek (vec (second (ref-qualifier n)))))
         (throw (ex-info (str "codegen: cannot call member function '" d "::~" d "()' without object") {:codegen/refused :call :cx/node n})))))
+  ;; (cpp-sema-rest (2), the checker: in a member function of class X, a qualified destructor name `Q::~D` -- [expr.prim.id.dtor]/2
+  ;; (C++23; [class.dtor]/14 before), D the class Q names, else no destructor of Q is named: GCC's "'X::~A' ... does not match"
+  ;; error; and `A::~A` of a class A that is not X nor a base of X names a non-static member of A where no implicit (*this) of A
+  ;; is, [expr.prim.id.general]/2-3, [class.mfct.non.static]/2: "cannot call member function 'A::~A()' without object";
+  ;; lookup/dtor1.C)
+  (when-let [x (and (checking?) (= "" (get-in n [:referencedDecl :name])) (seq (second (ref-qualifier n))) (:this-type ctx)
+                    (not (header-node? n)) (not (:lambda ctx)) (class-id (abi/non-ref (:to (:this-type ctx)))))]
+    (when-let [[_ d] (re-find #"::\s*~\s*([A-Za-z_]\w*)\s*$" (str (node-text n)))]
+      (let [q (peek (vec (second (ref-qualifier n))))
+            qc (try (class-id (resolve-type (:scope ctx) q)) (catch arbace.lang.ExceptionInfo _ nil))
+            dc (try (class-id (resolve-type (:scope ctx) d)) (catch arbace.lang.ExceptionInfo _ nil))
+            xc (abi/cls x)]
+        (when (and qc dc (:complete (abi/cls qc)) (not (:tmpl xc)) (empty? (:targs xc)) (not (:tmpl (abi/cls qc))) (empty? (:targs (abi/cls qc))))
+          (cond
+            (not= qc dc)
+            (throw (ex-info (str "codegen: no member named '~" d "' in '" q "' (the destructor name does not match the qualifier)")
+                            {:codegen/refused :member :cx/node n}))
+            (and (not= qc x) (not (abi/derived-from? x qc)))
+            (throw (ex-info (str "codegen: cannot call member function '" q "::~" d "()' without object") {:codegen/refused :call :cx/node n}))
+            :else nil)))))
   (let [nm (get-in n [:referencedDecl :name])
         [g q] (ref-qualifier n)
         lk #(if (or g (seq q))
@@ -13114,7 +13165,11 @@
                                        (recur (:parent sc))))))))
                  cands (concat (let [acls (if (and (checking?) (or no-adl (:qualified callee))) #{} (adl-classes args))] (filter #(friend-visible? acls (fnd %)) own-fns)) tcands (when (and (not (:obj callee)) (not any-method) (not (and (:qualified callee) (not (checking?)))))
                                  (cond->> (if no-adl [] (adl-fns args (or (:name callee) (:name (first ms)))))
-                                   (and (checking?) (:qualified callee)) (remove #(:friend-cls (fnd %))))))
+                                   (and (checking?) (:qualified callee)) (remove #(:friend-cls (fnd %)))
+                                   ;; (cpp-sema-rest (2), the checker: argument-dependent lookup's functions that are no templates
+                                   ;; are no candidates of a template-id either, [temp.names]/3 as nontmpl above: cpp1z/decomp10.C's
+                                   ;; get<0>(e) of a structured binding finding `int get(A3b&&)`)
+                                   (and (checking?) (:targs-text callee)) (remove #(let [f (fnd %)] (and (not (:tinst f)) (not (:tid f))))))))
                  _ (when (and (empty? cands) (System/getenv "CPP_TMPL_TRACE"))
                      (binding [*out* *err*] (println "call of" (:name callee) "no candidates:" (count (:fns callee)) "fns" (count (:tmpls callee)) "templates" (pr-str (map :ty args)))))
                  ;; (queue 588, the checker: a template argument-dependent lookup found, dropped by its deduction or constraints,
@@ -15893,7 +15948,10 @@
                       (= (:offset (loc-of (get-in n [:range :end]))) (:offset (loc-of (get-in (first ks) [:range :end])))))
           args (analyze-args ctx ks)]
       (if (abi/class? (abi/unq t))
-        {:op :temp-obj :init (if brace? (init-for t (first args) ctx :direct) (init-for t args ctx (if (empty? args) :value :direct))) :ty (abi/unq t) :cat :pr}
+        (cond-> {:op :temp-obj :init (if brace? (init-for t (first args) ctx :direct) (init-for t args ctx (if (empty? args) :value :direct))) :ty (abi/unq t) :cat :pr}
+          ;; (cpp-sema-rest (2), the checker: a class prvalue keeps the cv-qualifiers T(...) names, [expr.type.conv]/1 with
+          ;; [basic.lval]/? (C++23 [expr.type]/2 strips them from non-class prvalues alone), for a reference's binding, init-for)
+          (and (checking?) (or (:c t) (:v t))) (assoc :cx-cv (select-keys t [:c :v])))
         (cond (empty? args) {:op :zero-val :ty t :cat :pr}
               ;; (cpp-s8: T{...} of a scalar type in a template, its one argument the braced list)
               (and (= 1 (count args)) (= :init-list (:op (first args))) (not (abi/ref? t)))
@@ -16711,7 +16769,25 @@
                                                     (catch arbace.lang.ExceptionInfo _ nil))]
                                         (when (and (map? ti) (= abi/void (abi/unq ti)))
                                           (throw (ex-info (str "codegen: cannot decompose: 'std::tuple_element<" i ", " (or (:name (abi/cls (:id E))) "E") ">::type' is 'void'")
-                                                          {:codegen/refused :decomp :cx/node d})))))
+                                                          {:codegen/refused :decomp :cx/node d})))
+                                        ;; (cpp-sema-rest (2): and Ti is std::tuple_element<i, E>::type whatever get<i> returns: a
+                                        ;; specialization the unit leaves incomplete -- the primary template declared, no definition
+                                        ;; for E -- is GCC's "invalid use of incomplete type 'struct std::tuple_element<0, A4>'",
+                                        ;; a complete one without a member `type` its "no type named 'type' in ..."; cpp1z/decomp10.C)
+                                        (when-not (map? ti)
+                                          (let [tc (try (binding [*name-only* true] (resolve-type (:scope ctx) (str "std::tuple_element<" i ", __bindingE" eid ">")))
+                                                        (catch arbace.lang.ExceptionInfo _ nil))
+                                                tcls (when (and (map? tc) (abi/class? (abi/unq tc))) (abi/cls (:id (abi/unq tc))))
+                                                en (or (:name (abi/cls (:id E))) "E")]
+                                            (cond
+                                              (and tcls (not (:complete tcls)) (not (:header tcls)) (not (:header (abi/cls (:id E)))))
+                                              (throw (ex-info (str "codegen: cannot decompose: invalid use of incomplete type 'std::tuple_element<" i ", " en ">'")
+                                                              {:codegen/refused :decomp :cx/node d}))
+                                              (and tcls (:complete tcls) (not (:header tcls)) (empty? (:bases tcls))
+                                                   (nil? (.get ^java.util.HashMap (:names (:scope tcls)) "type")))
+                                              (throw (ex-info (str "codegen: cannot decompose: no type named 'type' in 'std::tuple_element<" i ", " en ">'")
+                                                              {:codegen/refused :decomp :cx/node d}))
+                                              :else nil)))))
                                   r (if member?
                                       (analyze ctx {:kind "CallExpr" :inner [{:kind "MemberExpr" :name "get" :isArrow false :_wn true :explicitTemplateArgs [(str i)] :inner [ref]}]})
                                       (analyze-call ctx (analyze ctx {:kind "DeclRefExpr" :referencedDecl {:name "get"} :_wn true :explicitTemplateArgs [(str i)]}) [ev]))
