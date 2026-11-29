@@ -25883,3 +25883,30 @@ The checks, once each:
 - `inline-keys --record` for the six crates, core, alloc and memchr (core's and alloc's lists grow, memchr's is new).
 
 No gate and no rust-front regression run; the one owed at 600's end covers these shared commits.
+
+## 2026-11-29 — Rust C6: slice 14 (WIP), std's rounds and the frontier's first items (queue 600, VM)
+
+Stopped for the VM's suspension before the slice's compare and checks; the shared commits below are each small and probed.
+Done:
+- After the coordinator's merge of 600d's slice 12d (013260606): core's ten Iterator entries dropped from the cache and
+  `export core --add` (35 bodies) and `export alloc --add` (405 bodies, spec_from_iter_nested's from_iter refused).
+- quicksort's "IndexMut for :slice" refusal was core's exported quicksort naming choose_pivot without a signature
+  (`{no sig ..}`): test/rust/front/lib-unit-iface-extra.txt 2ce96756d (slice/sort/shared/pivot.rs, slice/sort/unstable/heapsort.rs,
+  slice/cmp.rs) and 02058566c (char/convert.rs, str/validations.rs, str/mod.rs, num/imp/int_log10.rs, num/imp/dec2flt/slow.rs; the
+  coordinator made this file mine alone), the 21 entries with `no sig` dropped and added again. quicksort and heapsort build now.
+- NUL_ERR (io::const_error! in std): core_check.ae 32b9cab2e exports an inline constant's promoteds; build_run.ae b9fdf9172:
+  eval-promoted's raw borrows (`&raw const *p`) and PtrToPtr casts (repr_bitpacked's new_simple_message). Probe:
+  run_with_cstr_allocating<FileAttr> equal (it was refused).
+- A function item's VTableShim (a `&dyn Fn` vtable's call_once of `&stat`): mono.ae b400c49dd; passes.ae 5748a02cf gives both
+  closure-call-shim shims `:spread-arg 2` (build_call_shim's spread_arg of the "rust-call" ABI: `_2` arrives spread and is rebuilt
+  in memory; before, a tuple of a fat pointer went as a pair). Probe: the shim equal.
+- core_check.ae ff6f7a5d3 (with 600c's two lines): an export at keys prints each wanted key not built with its error and the
+  unsupported form's detail, and the keys no module file reached.
+- Cherry-picked 600d's a70953bb1 (54c8a4248, typeck.ae alias-implements?) and 53e871204 (e1131a365, build_run.ae debug
+  entries); addr2line and gimli exported whole after the first.
+Considered and left: a collect.ae `$crate` fix for core's WRITE_ALL_EOF (did not resolve the type-relative path; 600c's
+f25569bbe and d3d1211ed do it); partition's `const { inst_partition::<T, F>() }` call through a function-pointer constant (needs
+CTFE's ReifyFnPointer, a generic inline constant's evaluation, the fn allocation's symbol, the walk seeing the constant's
+function, and codegen calling it); the gimli clone (600d's typeck fix).
+Rounds: built 5,131 (slice 13) -> 5,197, 4,370 (round 2 raced my addr2line/gimli exports), 5,347, 5,403, 5,462; wanted 25 at
+round 5, stopped at round 6's start. No compare, no own, no own-std yet: the next session's first steps.
