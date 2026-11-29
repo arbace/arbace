@@ -27750,3 +27750,44 @@ redeclared Object method, java.xml.crypto's resources in javac's tool world (t08
 t04701 and t06329 (the compiled frames' lines, analyzed), t05346 t07869 (JCS234 (a)), t08097, t08164, t05503, t06125, t04816, t06279.
 Alternatives considered: a class of its own for t08077 and t08078 (a missing resource bundle; :security names the providers' world they
 belong to); recording t04656 at 613's longer limit (612-2 (b) keeps the 600 s threshold of :speed-hang).
+
+## 2026-11-29 — C++ read: the third round's three areas merged (cpp-int-1129): own passes 3,569 -> 3,698, read 0.950 -> 0.958, C++ completeness 0.9971 -> 0.9977
+
+Branch `cpp-int-1129` (off mac/next `be568fea1`, train 12), merged into next by fast-forward. The read stage's 612 counted rows
+left at 0.950 (539 clang passes, 73 clang fails too: the read cell's deferred rows) were split among three host agents, each off
+mac/next `2d3ea0d72`, none touching the shared records: `cpp-sema-body-1128` (`6b171a68f`: templates' definitions checked before
+instantiation, [temp.res.general]/6, by instantiating an uninstantiated function template with stand-in arguments, no constant
+evaluation or static_assert error there (P2593); non-dependent pieces of templates that name their parameters; lookup into the
+current instantiation; out-of-class member qualifiers; template heads; pointer non-type arguments: 56 rows, 35 counted, 21 of the
+:na classes, test/cpp/sema-pass-body.txt), `cpp-sema-misc-1128` (`f0958d39d`: member templates of an instance, friends, CTAD's
+explicit and aggregate guides, deduction, conflicting using-declarations, lambda requires-clauses in an instance, initialization,
+GNU designators: 51 counted rows, test/cpp/sema-pass-misc.txt), `cpp-read-tail-1128` (`6d12a05fe`: of the 73 deferred rows, 15 by
+CWG 2267, user-defined string literals in the preprocessor's directives (arbace/repr/c/pp.ae, C++-gated; C unchanged),
+[[assume]] evaluated, [expr.const]/13, __type_pack_element, P2308 braced template arguments and others,
+test/cpp/sema-pass-tail.txt). Their rules are in doc/cpp/CPP-SURVEY.md's "As built: cpp-sema-body", "cpp-sema-misc",
+"cpp-read-tail".
+- Merged body, misc (`7f7fc7c4a`; the survey only), then tail (`8e23fcfb0`): sema.ae's namespace-scope decltype rule, written by
+  misc and tail both, kept once; the list-initialized reference keeps misc's const-array rule and tail's CWG 2267 binding;
+  template.ae's template-template default under tail's *cx-default-targ* binding, body's *cx-defcheck* and tail's
+  *cx-static-subst* both kept.
+- One combined regression r1 at `8e23fcfb0` (the integration agent): the 3,569 recorded own passes, the 612 counted candidates
+  and the 383 failing :na and dialect-out rows, 4,564 files, 6 threads under heavy-lock, 1 h 02 min, 6.9 GB peak: 129 gained (all
+  122 rows of the three lists, cpp1y/constexpr-nsdmi6a.C, which tail's nsdmi6b rule reaches, and six :na rows:
+  concepts/generic-fn-err.C, pr67595.C, pr84330.C, cpp2a/concepts-placeholder9.C, overload/builtin5.C, parse/pragma-recovery.C),
+  none lost to a rule, five recorded passes timed out at the 300 s cap under a load of about 10 (abi/mangle41.C,
+  cpp0x/initlist92.C, cpp1z/constexpr-asm-3.C, lookup/missing-std-include-3.C, cpp2a/concepts-pr67774.C): the first four rerun
+  together at 3 threads (t1) and pr67774 alone (t2) pass. The dg negative control (dr2082-vs-dr1423) failed as it must. No
+  interaction between the branches needed a fix. C's check for pp.ae: `bin/ci dg --essential` 92 of 92.
+- Recorded from r1, t1 and t2 (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`, in that order; r1's four
+  timeouts replaced by t1 and t2): own passes 3,569 -> 3,698; `bin/reap --record`: C++ read 6,205 / 0 / 73 (n/a 253) -> 6,228 /
+  0 / 57 (n/a 246); `bin/crops-score --record`: C++ completeness 0.9971 -> 0.9977, independence 0.9900 -> 0.9916 (read stage
+  0.950 -> 0.958); `--judge --strict`, `bin/records-check`, `bin/markers-check`: 0 problems.
+- For the user, not reclassed (reclassing is the user's): tail's four n/a candidates, the tests expecting what GCC does rather
+  than what the standard requires: cpp0x/implicit15.C (GCC's PR 88122 against [class.inhctor.init]/1), warn/conv5.C (C++03's
+  string literal to char* conversion, removed in C++11, kept by GCC as a permerror), cpp0x/constexpr-ice20.C (GCC's evaluation
+  after its own permerror), template/incomplete2.C (GCC's recovery after an incomplete-type error).
+- Left: the read cell's 57 deferred rows (tail's "Left": coroutine bodies, constexpr pointers in array bounds, generic lambdas'
+  conversions, \N{} names, GCC's recovery and placement, large files needing many rules) and about 400 counted clang-pass rows
+  (body's and misc's "Left": mostly instance-level members and bodies). The three agents' scratch is in .tmp/keep/.
+  Alternatives considered: recording each branch alone (three records, three reap runs, and no proof of the combination); a
+  second whole regression after t1 and t2 (they rerun exactly r1's timeouts, the code unchanged).
