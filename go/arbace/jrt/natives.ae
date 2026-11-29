@@ -213,22 +213,23 @@ NullPointerException.\n"
   "Compiler_Evaluator_InvokeTypedArg is one typed argument (the char t of its parameter's type; a long j for I
 J S B C Z, a double d for F D, else the object a) as parameter p's Go value, as convertArg converts the
 box: an identity or widening conversion for a primitive parameter, IllegalArgumentException when there is
-none; boxed for a reference parameter, which it must be an instance of.\n"
+none; boxed for a reference parameter, which it must be an instance of. java-speed-1129: the identity
+(the interpreter's calls pass each argument as its parameter's type) tested first.\n"
   ^any [^{:tag (* Class)} p ^uint16 t ^int64 j ^float64 d ^any a]
   (let [^any v nil]
     (switch t
       (case [\I] (set! v (conv int32 j)))
       (case [\J] (set! v j))
-      (case [\S] (set! v (conv int16 j)))
-      (case [\B] (set! v (conv int8 j)))
       (case [\C] (set! v (conv uint16 j)))
       (case [\Z] (set! v (!= j 0)))
-      (case [\F] (set! v (conv float32 d)))
       (case [\D] (set! v d))
+      (case [\S] (set! v (conv int16 j)))
+      (case [\B] (set! v (conv int8 j)))
+      (case [\F] (set! v (conv float32 d)))
       (default (return (convertArg p a))))
+    (when (== (.-desc p) (conv byte t))
+      (return v))
     (when (.IsPrimitive__Z p)
-      (when (== (.-desc p) (conv byte t))
-        (return v))
       (let [(values w ok) (widen v (conv byte t) (.-desc p))]
         (when (not ok)
           (panic (IllegalArgumentException_New_String (Str "argument type mismatch"))))
@@ -239,22 +240,44 @@ none; boxed for a reference parameter, which it must be an instance of.\n"
   "Compiler_Evaluator_InvokeTypedCall calls resolved method m on obj with its Go arguments through its
 invoker, as InvokeDirect's native does after converting a boxed array (the count checked by
 InvokeTypedCount): a null receiver of an instance method NullPointerException; its result as the invoker
-returns it.\n"
+returns it. java-speed-1129: a member table's method through the table's dispatch function directly
+(MethodInfo.Disp), without its closure; the errors made apart (InvokeTypedFail), so the call's own frame
+stays small.\n"
   ^any [^{:tag (* Method)} m ^any obj ^{:tag (slice any)} args]
   (let [info (.-info m)]
     (when (and (== (bit-and (.-mods m) AccStatic) 0) (== obj nil))
-      (panic (NPE)))
+      (Compiler_Evaluator_InvokeTypedFail m 0 0))
+    (when (!= (.-Disp info) nil)
+      (return ((.-Disp info) (.-Index info) obj args)))
     (when (== (.-Invoke info) nil)
-      (panic (AbstractMethodError_New_String (Str (+ (.GoName (.-clazz m)) "." (.-Name info))))))
+      (Compiler_Evaluator_InvokeTypedFail m 1 0))
     ((.-Invoke info) obj args)))
+
+(go/func Compiler_Evaluator_InvokeTypedFail
+  "Compiler_Evaluator_InvokeTypedFail throws a typed call's error: why 0 the null receiver's
+NullPointerException, 1 the AbstractMethodError of a method without an invoker, 2 the IllegalArgumentException
+of n arguments for m's parameters, as convertArgs throws it.\n"
+  [^{:tag (* Method)} m ^int why ^int n]
+  (switch why
+    (case [0] (panic (NPE)))
+    (case [1] (panic (AbstractMethodError_New_String (Str (+ (.GoName (.-clazz m)) "." (.-Name (.-info m))))))))
+  (panic (IllegalArgumentException_New_String
+           (Str (+ "wrong number of arguments: " (strconv/Itoa n) " expected: " (strconv/Itoa (len (.-params m))))))))
 
 (go/func Compiler_Evaluator_InvokeTypedCount
   "Compiler_Evaluator_InvokeTypedCount: m's parameters are n, else IllegalArgumentException as convertArgs
-throws it.\n"
+throws it (InvokeTypedFail).\n"
   [^{:tag (* Method)} m ^int n]
   (when (!= n (len (.-params m)))
-    (panic (IllegalArgumentException_New_String
-             (Str (+ "wrong number of arguments: " (strconv/Itoa n) " expected: " (strconv/Itoa (len (.-params m)))))))))
+    (Compiler_Evaluator_InvokeTypedFail m 2 n)))
+
+(go/func Compiler_Evaluator_InvokeTypedArgs
+  "Compiler_Evaluator_InvokeTypedArgs is the slice of n arguments a typed call hands the invoker: the thread's
+array s (CF$Thr.s1-s3, java-speed-1129) when it has n elements, else a new one.\n"
+  ^{:tag (slice any)} [^{:tag (* RefArray)} s ^int n]
+  (when (and (!= s nil) (== (len (.-A s)) n))
+    (return (.-A s)))
+  (make (slice any) n))
 
 (go/func Compiler_Evaluator_InvokeTyped0_Method_O__O_native
   "Compiler_Evaluator_InvokeTyped0_Method_O__O_native is the interpreter's typed call of m without arguments.\n"
@@ -262,36 +285,48 @@ throws it.\n"
   (Compiler_Evaluator_InvokeTypedCount m 0)
   (Compiler_Evaluator_InvokeTypedCall m obj nil))
 
-(go/func Compiler_Evaluator_InvokeTyped1_Method_O_C_J_D_O__O_native
-  "Compiler_Evaluator_InvokeTyped1_Method_O_C_J_D_O__O_native is the interpreter's typed call of m with one
-argument.\n"
-  ^any [^{:tag (* Method)} m ^any obj ^uint16 t0 ^int64 j0 ^float64 d0 ^any a0]
+(go/func Compiler_Evaluator_InvokeTyped1_Method_O_O1_C_J_D_O__O_native
+  "Compiler_Evaluator_InvokeTyped1_Method_O_O1_C_J_D_O__O_native is the interpreter's typed call of m with one
+argument, handed in the thread's array s, cleared after the call.\n"
+  ^any [^{:tag (* Method)} m ^any obj ^{:tag (* RefArray)} s ^uint16 t0 ^int64 j0 ^float64 d0 ^any a0]
   (Compiler_Evaluator_InvokeTypedCount m 1)
-  (Compiler_Evaluator_InvokeTypedCall m obj
-    (lit (slice any) (Compiler_Evaluator_InvokeTypedArg (aget (.-params m) 0) t0 j0 d0 a0))))
+  (let [args (Compiler_Evaluator_InvokeTypedArgs s 1)]
+    (aset args 0 (Compiler_Evaluator_InvokeTypedArg (aget (.-params m) 0) t0 j0 d0 a0))
+    (let [r (Compiler_Evaluator_InvokeTypedCall m obj args)]
+      (aset args 0 nil)
+      r)))
 
-(go/func Compiler_Evaluator_InvokeTyped2_Method_O_C_J_D_O_C_J_D_O__O_native
-  "Compiler_Evaluator_InvokeTyped2_Method_O_C_J_D_O_C_J_D_O__O_native is the interpreter's typed call of m
-with two arguments.\n"
-  ^any [^{:tag (* Method)} m ^any obj ^uint16 t0 ^int64 j0 ^float64 d0 ^any a0
+(go/func Compiler_Evaluator_InvokeTyped2_Method_O_O1_C_J_D_O_C_J_D_O__O_native
+  "Compiler_Evaluator_InvokeTyped2_Method_O_O1_C_J_D_O_C_J_D_O__O_native is the interpreter's typed call of m
+with two arguments, handed in the thread's array s, cleared after the call.\n"
+  ^any [^{:tag (* Method)} m ^any obj ^{:tag (* RefArray)} s ^uint16 t0 ^int64 j0 ^float64 d0 ^any a0
         ^uint16 t1 ^int64 j1 ^float64 d1 ^any a1]
   (Compiler_Evaluator_InvokeTypedCount m 2)
-  (let [ps (.-params m)]
-    (Compiler_Evaluator_InvokeTypedCall m obj
-      (lit (slice any) (Compiler_Evaluator_InvokeTypedArg (aget ps 0) t0 j0 d0 a0)
-                       (Compiler_Evaluator_InvokeTypedArg (aget ps 1) t1 j1 d1 a1)))))
+  (let [ps (.-params m)
+        args (Compiler_Evaluator_InvokeTypedArgs s 2)]
+    (aset args 0 (Compiler_Evaluator_InvokeTypedArg (aget ps 0) t0 j0 d0 a0))
+    (aset args 1 (Compiler_Evaluator_InvokeTypedArg (aget ps 1) t1 j1 d1 a1))
+    (let [r (Compiler_Evaluator_InvokeTypedCall m obj args)]
+      (aset args 0 nil)
+      (aset args 1 nil)
+      r)))
 
-(go/func Compiler_Evaluator_InvokeTyped3_Method_O_C_J_D_O_C_J_D_O_C_J_D_O__O_native
-  "Compiler_Evaluator_InvokeTyped3_Method_O_C_J_D_O_C_J_D_O_C_J_D_O__O_native is the interpreter's typed call
-of m with three arguments.\n"
-  ^any [^{:tag (* Method)} m ^any obj ^uint16 t0 ^int64 j0 ^float64 d0 ^any a0
+(go/func Compiler_Evaluator_InvokeTyped3_Method_O_O1_C_J_D_O_C_J_D_O_C_J_D_O__O_native
+  "Compiler_Evaluator_InvokeTyped3_Method_O_O1_C_J_D_O_C_J_D_O_C_J_D_O__O_native is the interpreter's typed call
+of m with three arguments, handed in the thread's array s, cleared after the call.\n"
+  ^any [^{:tag (* Method)} m ^any obj ^{:tag (* RefArray)} s ^uint16 t0 ^int64 j0 ^float64 d0 ^any a0
         ^uint16 t1 ^int64 j1 ^float64 d1 ^any a1 ^uint16 t2 ^int64 j2 ^float64 d2 ^any a2]
   (Compiler_Evaluator_InvokeTypedCount m 3)
-  (let [ps (.-params m)]
-    (Compiler_Evaluator_InvokeTypedCall m obj
-      (lit (slice any) (Compiler_Evaluator_InvokeTypedArg (aget ps 0) t0 j0 d0 a0)
-                       (Compiler_Evaluator_InvokeTypedArg (aget ps 1) t1 j1 d1 a1)
-                       (Compiler_Evaluator_InvokeTypedArg (aget ps 2) t2 j2 d2 a2)))))
+  (let [ps (.-params m)
+        args (Compiler_Evaluator_InvokeTypedArgs s 3)]
+    (aset args 0 (Compiler_Evaluator_InvokeTypedArg (aget ps 0) t0 j0 d0 a0))
+    (aset args 1 (Compiler_Evaluator_InvokeTypedArg (aget ps 1) t1 j1 d1 a1))
+    (aset args 2 (Compiler_Evaluator_InvokeTypedArg (aget ps 2) t2 j2 d2 a2))
+    (let [r (Compiler_Evaluator_InvokeTypedCall m obj args)]
+      (aset args 0 nil)
+      (aset args 1 nil)
+      (aset args 2 nil)
+      r)))
 
 (go/func Compiler_Evaluator_RawJ_O__J_native
   "Compiler_Evaluator_RawJ_O__J_native is a typed call's result (or a box) as a long slot's value, as
