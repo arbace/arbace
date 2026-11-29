@@ -5403,6 +5403,17 @@
                                  (not (and (>= (long *cxx-year*) 20) (seq es) (every? #(= :enumerator (:e %)) es))))
                         (swap! *order* conj [:cx-error (ex-info (str "codegen: type '" (:name (abi/cls q)) "' is not a base type for type '" (:name (abi/cls cid)) "'")
                                                                 {:codegen/refused :using :cx/node n})]))))
+                  ;; (cpp-last-e, the checker: [namespace.udecl]/1 with [temp.variadic]/5 and [basic.scope.scope]/4, a pack expansion's
+                  ;; using-declarators in a class template's specialization, one per element, that name type members of different
+                  ;; types -- `using typename T::type ...;` of C<B1, B2>, int and double -- declare two corresponding declarations of
+                  ;; one name in the class's scope, of distinct entities: GCC's "redeclaration of 'using B2::type'", at the declaration;
+                  ;; cpp1z/using6.C)
+                  (when (and (checking?) pack? (:cls scope) (not (header-node? n)) (seq (:targs (abi/cls (:cls scope))))
+                             (not (dt-dependent? (:targs (abi/cls (:cls scope))))) (seq es) (every? #(= :type (:e %)) es))
+                    (let [ks (map #(cx-type-key (:ty %)) es)]
+                      (when (and (every? some? ks) (> (count (distinct ks)) 1))
+                        (swap! *order* conj [:cx-error (ex-info (str "codegen: redeclaration of 'using " (str/join "::" parts) "' (a pack expansion's using-declarators naming different types)")
+                                                                {:codegen/refused :redecl :cx/node n})]))))
                   ;; (cpp-sema-types, the checker: [namespace.udecl]/3, a member using-declaration's nested-name-specifier names a
                   ;; base class, not the class itself: GCC's "'B' is not a base of 'B'", at the declaration; inherit/using5.C's
                   ;; `using B::f;` in B (an enumerator's aside, C++20's P1099))
@@ -19831,9 +19842,16 @@
                                                    (throw (ex-info "codegen: cannot catch a type of variable size" {:codegen/refused :vla-type :cx/node h})))
                                                ct (abi/unq (abi/non-ref t))
                                                src {:op :exn-obj :ty ct :cat :lv}
-                                               init (cond (abi/ref? t) {:i :bind :e src}
-                                                          (abi/ptr? ct) {:i :expr :e {:op :exn-ptr :ty ct :cat :pr}}
-                                                          :else (init-for t src c :copy))]
+                                               ;; (cpp-last-e, the checker: the exception object's copy into the handler's variable,
+                                               ;; [except.handle]/15, refused at the handler too -- `catch (struct c {})`'s incomplete c,
+                                               ;; whose definition the parser rejected, not at the try statement: parse/crash68.C)
+                                               init (try (cond (abi/ref? t) {:i :bind :e src}
+                                                               (abi/ptr? ct) {:i :expr :e {:op :exn-ptr :ty ct :cat :pr}}
+                                                               :else (init-for t src c :copy))
+                                                         (catch arbace.lang.ExceptionInfo x
+                                                           (throw (if (and (checking?) (:codegen/refused (ex-data x)) (not (:cx/node (ex-data x))))
+                                                                    (ex-info (.getMessage x) (assoc (ex-data x) :cx/node h))
+                                                                    x))))]
                                            (enter! (:scope c) (:name vd) {:e :var :id id})
                                            (when (checking?) (swap! *vars* assoc-in [id :cx-handler] true))
                                            {:ty ct :var id :init init :body (stmt c b)})

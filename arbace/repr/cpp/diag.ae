@@ -3696,6 +3696,20 @@
                     (vector? x) (doseq [y x] (w y tmpl))
                     :else nil))]
           (w (:nodes u) nil))
+        ;; (cpp-last-e: under -fopenmp, OpenMP 5.2's declare simd directive (§7.7, its C/C++ syntax: the directives "function
+        ;; definition or declaration") is followed by a function's declaration or definition, or by another declare simd directive
+        ;; before one: nothing after it, or another declaration, is GCC's "'#pragma omp declare simd' not immediately followed by
+        ;; function declaration or definition", at that declaration, else at the directive; parse/pr96258.C's directive at the end of the file)
+        (when (some #{"-fopenmp" "-fopenmp-simd"} (:args u))
+          (let [simd? (fn [t] (re-find #"^#\s*pragma\s+omp\s+declare\s+simd\b" (str t)))
+                fn-kinds #{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl" "FunctionTemplateDecl"}
+                offs (sort (keep #(when (simd? (:text %)) (long (:off %))) prs))]
+            (doseq [o offs]
+              (let [next-pragma (first (filter #(> (long %) o) offs))
+                    nxt (reduce (fn [best [b _ k :as sp]] (if (and (> (long b) o) (or (nil? best) (< (long b) (long (first best))))) sp best)) nil spans)]
+                (when-not (and next-pragma (or (nil? nxt) (< (long next-pragma) (long (first nxt)))))
+                  (when-not (and nxt (fn-kinds (nth nxt 2)))
+                    (report! (if nxt (long (first nxt)) o) "'#pragma omp declare simd' not immediately followed by function declaration or definition")))))))
         (doseq [{:keys [off text]} prs
                 :let [o (long off)
                       [_ ns verb arg] (re-matches #"#\s*pragma\s+(?:(GCC)\s+)?(\w+)\s*(.*?)\s*" (str text))
@@ -7491,6 +7505,8 @@
    [:udl #"^codegen: unable to find (numeric|character) literal operator" "no matching literal operator"]
    [:no-rtti #"^codegen: '(dynamic_cast|typeid)' not permitted with -fno-rtti" "not permitted with -fno-rtti"]
    [:local-use #"^codegen: use of (parameter|local variable with automatic storage) from containing function" "reference to local variable declared in enclosing function"]
+   ;; (cpp-last-e: [namespace.udecl]/1 with [basic.scope.scope]/4, sema's using-declaration of a pack expansion)
+   [:redecl #"^codegen: redeclaration of 'using .*' \(a pack expansion's using-declarators naming different types\)" "redeclaration of the using-declaration"]
    ;; (cpp-last-e: [temp.class.general]/3, arbace.cpp.template's out-of-line member)
    [:template #"^codegen: nested name specifier '.*' for declaration does not refer into a class template or partial specialization" "nested name specifier for declaration does not refer into a class template"]
    ;; (cpp-last-e: [temp.spec.partial.match]/1.2, arbace.cpp.template's cx-sure-ambiguous?)
