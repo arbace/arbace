@@ -1479,6 +1479,12 @@
               (when-let [cid (loop [s scope] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
                 (when (contains? (:cx-empty-pack-names (abi/cls cid)) (first parts))
                   (fail :empty-pack "'" (first parts) "' was declared by a using-declaration whose pack expansion is an empty pack"))))
+            ;; (cpp-last-g, the checker: an unqualified name in a type's spelling that no declaration of the unit has, so no
+            ;; lookup finds ([basic.lookup.unqual]/1, [temp.arg.general]/2: a template argument's name that is neither a type
+            ;; nor an expression): GCC's "'A' was not declared in this scope" -- a template argument `underlying_type<A>`,
+            ;; __underlying_type(A); ext/underlying_type1.C lines 11 and 16)
+            (when (and (checking?) (= 1 (count parts)) (cx-declared-nowhere? (first parts)) (cx-undeclared? scope (first parts)))
+              (fail :undecl "use of undeclared identifier '" (first parts) "'"))
             (fail :type "unknown type " f)))))
     (seq? f)
     (case (first f)
@@ -1959,10 +1965,11 @@
   mutable const, void as a nested-name-specifier (cpp-read-indep, cpp-sema-const, cpp-read-tail; ctad-compound-var's, and
   cpp-sema-inst's: a typedef's or alias's type, template/pr51199.C's `typedef add_ref<FC>::type ref_type;`; a reference
   parameter's invalid argument, template/ref5.C; a template for a non-type parameter and `T::template B` naming no member
-  template, template/qualttp2.C, qualttp6.C)."
+  template, template/qualttp2.C, qualttp6.C; cpp-last-g: [meta.trans.other]'s underlying_type of a type no enumeration,
+  ext/underlying_type1.C's `typedef __underlying_type(T) type;` of underlying_type<int>)."
   [e]
   (boolean (and (:cx/node (ex-data e)) (:codegen/refused (ex-data e))
-                (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier|could not convert an expression of type pointer to member to a pointer|is not a valid template argument of the reference parameter|a type as the non-type template argument of .* \(a template's name\)|no class template named '[^']*' in '|is parsed as a non-type, but instantiation yields a type|'__restrict__' qualifiers cannot be applied to|^codegen: not a constant: \S+ \(a variable not usable in constant expressions\)" (str (ex-message e))))))
+                (re-find #"is not a class, struct, or union type|\(a class template's instance\)|mismatched argument pack lengths|cannot be declared 'mutable'|incomplete type 'void' used in nested name specifier|could not convert an expression of type pointer to member to a pointer|is not a valid template argument of the reference parameter|a type as the non-type template argument of .* \(a template's name\)|no class template named '[^']*' in '|is parsed as a non-type, but instantiation yields a type|'__restrict__' qualifiers cannot be applied to|^codegen: not a constant: \S+ \(a variable not usable in constant expressions\)|^codegen: '[^']*' is not an enumeration type" (str (ex-message e))))))
 
 (defn ctad-compound-var
   "CP311 (a), the checker: {:ty :ctad-error} for a variable whose type `qt` is ctad-compound!'s error (the variable
@@ -4711,6 +4718,17 @@
                                        ;; GCC's "variable or field declared void"; template/error2.C)
                                        (when (and (checking?) (map? et) (abi/void? (abi/unq et)) (not (header-node? k)))
                                          (ex-info (str "codegen: variable or field '" (:name k) "' declared void")
+                                                  {:codegen/refused :incomplete :cx/node k}))
+                                       ;; (cpp-last-g, the checker: a class template's specialization's member whose substituted type is
+                                       ;; an array of unknown bound -- a flexible array member, GNU's extension (the GCC 15.2 manual's
+                                       ;; "Arrays of Length Zero", "Unions with Flexible Array Members"), an incomplete type in ISO C++
+                                       ;; ([class.mem.general]/? : a non-static data member of incomplete type ill-formed,
+                                       ;; [basic.types.general]/6): under -pedantic-errors GCC's pedwarn "ISO C++ forbids flexible array
+                                       ;; member 'x'" an error, at the member, as diag.ae's flexible-arrays rule gives it for a member
+                                       ;; written so; ext/flexary30.C's A<int[]> of `union A { T x; }`)
+                                       (when (and (checking?) *pedantic-errors* (not *cx-wno-pedantic*) (not (header-node? k))
+                                                  (seq (:targs (abi/cls id))) (abi/arr? t0) (nil? (:n t0)) (string? (:name k)))
+                                         (ex-info (str "codegen: field has incomplete type (ISO C++ forbids flexible array member '" (:name k) "', a specialization's member)")
                                                   {:codegen/refused :incomplete :cx/node k}))
                                        ;; (cpp-decl2, the checker: a bit-field of a type neither integral nor an enumeration,
                                        ;; [class.bit]/3 (the parser's error, GCC's "bit-field 'i' with non-integral type"): left
@@ -14166,6 +14184,9 @@
             (and (seq tm) (:_wn n) (:explicitTemplateArgs n)) (assoc :targs-text (written-targs n nm) :targs-scope (:scope ctx))
             (and (seq tm) (not (:_wn n)) (re-find #"<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*$" t)) (assoc :targs-text (second (re-find #"(?:\.|->)\s*(?:template\s+)?(.*)$" t)) :targs-scope (:scope ctx))))
         (= :enumerator (:e e)) {:op :int :v (:val e) :ty (:ty e) :cat :pr}
+        ;; (cpp-last-g, the checker: [expr.ref]/6.5, "If E2 is a nested type, the expression E1.E2 is ill-formed": GCC's "invalid
+        ;; use of 'container5::begin'"; cpp0x/range-for13.C's typedef members begin and end, range.begin())
+        (and (checking?) (= :type (:e e))) (fail :member "invalid use of the nested type '" nm "' in a class member access")
         :else (fail :member "member " nm)))))))
 
 (declare analyze-fn! has-auto?)
@@ -16635,6 +16656,37 @@
 
 (declare analyze*)
 
+;; cpp-last-g (the checker): GNU's __builtin_shufflevector(vec1, vec2, index...), the GCC 15.2 manual's "Vector Extensions": "The
+;; index arguments are a list of integers that specify the elements indices of the first two vectors ... numbered sequentially
+;; starting with the first vector, continuing into the second vector. An index of -1 can be used to indicate ... a don't care":
+;; an index of a known value outside -1 .. the two vectors' element count less 1 indexes no element -- GCC's "invalid element
+;; index" error, at the call; the vectors named by variables or parameters of vector type, each index's value known in the
+;; scope (a template parameter's in a specialization's member); ext/builtin-shufflevector-2.C's Shuffle<v2df, v2df, 4, 3>.
+(defn- cx-shufflevector!
+  [ctx n]
+  (when-let [[_ body] (re-matches #"(?s)\s*__builtin_shufflevector\s*\((.*)\)\s*" (str (node-text n)))]
+    (let [args (loop [i 0 d 0 st 0 out []]
+                 (if (>= i (count body))
+                   (conj out (subs body st))
+                   (let [c (.charAt ^String body i)]
+                     (cond (#{\( \[ \{} c) (recur (inc i) (inc d) st out)
+                           (#{\) \] \}} c) (recur (inc i) (dec d) st out)
+                           (and (= c \,) (zero? d)) (recur (inc i) d (inc i) (conj out (subs body st i)))
+                           :else (recur (inc i) d st out)))))
+          lanes (fn [a] (when-let [[_ nm] (re-matches #"\s*([A-Za-z_]\w*)\s*" a)]
+                          (when-let [e (first (filter #(= :var (:e %)) (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil))))]
+                            (let [t (some-> (var* (:id e)) :ty abi/non-ref abi/unq)]
+                              (when (and (map? t) (= :vec (:k t)) (integer? (:n t))) (long (:n t)))))))]
+      (when (>= (count args) 3)
+        (let [[a b & ixs] args na (lanes a) nb (lanes b)]
+          (when (and na nb)
+            (doseq [x ixs]
+              (let [v (try (when-let [h (:trait-text @hooks)] (binding [*cutoff* Long/MAX_VALUE] (h (:scope ctx) x)))
+                           (catch arbace.lang.ExceptionInfo _ nil))]
+                (when (and (integer? v) (or (< (long v) -1) (>= (long v) (+ (long na) (long nb)))))
+                  (throw (ex-info (str "codegen: invalid element index " v " to '__builtin_shufflevector' (of " (+ (long na) (long nb)) " elements)")
+                                  {:codegen/refused :vector :cx/node n})))))))))))
+
 (defn analyze
   "The typed expression of the tree node `n` in the context `ctx` ({:scope :fn :this-type ...})."
   [ctx n]
@@ -17037,7 +17089,8 @@
                           (cond (and (map? t) (class-id t)) (fail :offsetof "cannot apply 'offsetof' to member function '" dn "'")
                                 (map? t) (fail :offsetof "cannot apply 'offsetof' to destructor '" dn "'")
                                 :else (fail :expr "a builtin expression " (node-text n))))
-                        (fail :expr "a builtin expression " (node-text n))))))
+                        (do (when (checking?) (cx-shufflevector! ctx n))
+                            (fail :expr "a builtin expression " (node-text n)))))))
     "TypeTraitExpr" (let [t (or (:_text n) (node-text n))
                           v (if-let [h (:trait-text @hooks)] (h (:scope ctx) t) (fail :expr "a type trait"))]
                       (when (map? v) (fail :expr "a dependent type trait " t))
@@ -19441,8 +19494,10 @@
   "A range-based for over a class ([stmt.ranged]/1: auto&& __range = e; auto __begin = __range.begin(), __end =
   __range.end(); for (; __begin != __end; ++__begin) { T x = *__begin; body }), the members begin and end (G4: the
   headers' containers), their operators by overload resolution."
-  [c range-e loopd body]
-  (let [ref (fn [nm] {:kind "DeclRefExpr" :referencedDecl {:name nm}})
+  [c range-e loopd body & [rn]]
+  ;; (cpp-last-g, the checker: the synthesized begin and end calls at the range's place, each loop's errors at its own line)
+  (let [rr (when (and (checking?) (:range rn)) {:range (:range rn)})
+        ref (fn [nm] {:kind "DeclRefExpr" :referencedDecl {:name nm}})
         local! (fn [nm t]
                  (let [id (next-id)]
                    (swap! *vars* assoc id {:id id :name nm :ty t :storage :local :fn (:fn-id c)})
@@ -19454,11 +19509,22 @@
         ;; (cpp-rt-own: [stmt.ranged]/1.3, a class without members named begin or end: begin(__range) and end(__range) by
         ;; argument-dependent lookup, fs_ops.cc's `for (const directory_entry& x : directory_iterator(from, ec))` of
         ;; std::filesystem's non-member begin and end; "no member begin" before)
+        ;; (cpp-last-g: [stmt.ranged]/1.3.2 as P0962R1 has it, a defect report GCC applies in every mode: the members when the
+        ;; searches for begin and end in the class *each* find a declaration, else begin(__range) and end(__range) by
+        ;; argument-dependent lookup; cpp0x/range-for13.C's N::container11, a member begin alone, and N's begin and end)
         cid (class-id (abi/unq (abi/non-ref (:ty range-e))))
-        members? (or (nil? cid) (seq (class-lookup cid "begin")) (seq (class-lookup cid "end")))
-        call (fn [m] (analyze c (if members?
-                                  {:kind "CallExpr" :inner [{:kind "MemberExpr" :name m :isArrow false :inner [(ref "__range1")]}]}
-                                  {:kind "CallExpr" :inner [(ref m) (ref "__range1")]})))
+        members? (or (nil? cid) (and (seq (class-lookup cid "begin")) (seq (class-lookup cid "end"))))
+        call (fn [m] (try (analyze c (if members?
+                                       {:kind "CallExpr" :inner [{:kind "MemberExpr" :name m :isArrow false :inner [(ref "__range1")]}]}
+                                       {:kind "CallExpr" :inner [(ref m) (ref "__range1")]}))
+                          (catch arbace.lang.ExceptionInfo e
+                            ;; (the name begin-expr's call does not find is not declared in the block by that, as an
+                            ;; undeclared name's first use is (diag.ae's once-a-block rule): GCC's error for each loop)
+                            (if (and rr (not (get-in (ex-data e) [:cx/node :range])))
+                              (throw (ex-info (str/replace (str (ex-message e)) #"^codegen: use of undeclared identifier '([^']+)'"
+                                                           "codegen: use of undeclared identifier: '$1' was not declared, the range-based for's $1(__range)")
+                                              (assoc (ex-data e) :cx/node rn)))
+                              (throw e)))))
         be (call "begin") ee (call "end")
         bt (abi/unq (abi/non-ref (:ty be))) et (abi/unq (abi/non-ref (:ty ee)))
         bid (local! "__begin1" bt) eid (local! "__end1" et)
@@ -19842,7 +19908,7 @@
                                 {:codegen/refused :incomplete :cx/node (first (kids (first (kids rangen))))}))))]
       ((fn [r] (if init-s {:s :block :items [init-s r]} r))
       (if (and (not (abi/arr? (abi/unq at))) (class-id at))
-        (range-for-class c range-e loopd body)
+        (range-for-class c range-e loopd body (first (kids (first (kids rangen)))))
       (do
       ;; (queue 492, the checker: a range of arithmetic or pointer type: begin-expr is begin(__range) found by
       ;; argument-dependent lookup alone, [stmt.ranged]/1.3 with [basic.lookup.argdep]/3 (a fundamental type, or a pointer
