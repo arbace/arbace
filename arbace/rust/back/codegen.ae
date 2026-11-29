@@ -2349,37 +2349,27 @@
                                        (emit! bb (list '= r (list 'getelementptr (backend-type lt gl (second (ty-struct (ty-of (first args))))) ['ptr (:v pv)] [(symbol (:ty nv)) (:v nv)])))
                                        (assign! bb dest {:ty "ptr" :v r})
                                        (when target (br-or-merge bb t target)))
-                                     "size_of_val"
-                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args)))) k (ty-kind pt)]
-                                       (cond
-                                         (not (#{"slice" "str" "dyn"} k))
-                                         (do (assign! bb dest {:ty "i64" :v (:size (layout lt pt))})
-                                             (when target (br-or-merge bb t target)))
-                                         (= k "dyn")
-                                         (let [g (fresh!) r (fresh!)]
-                                           (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v (second (:pair a)))] ['i64 8])))
-                                           (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
-                                           (assign! bb dest {:ty "i64" :v r})
-                                           (when target (br-or-merge bb t target)))
-                                         :else
-                                       (let [unit (if (= k "str") 1 (:size (layout lt (second (ty-struct pt)))))
-                                             len (second (:pair a)) r (fresh!)]
-                                         (if (number? (:v len))
-                                           (assign! bb dest {:ty "i64" :v (* unit (:v len))})
-                                           (do (emit! bb (list '= r (list 'mul :nuw :nsw 'i64 (:v len) unit)))
-                                               (assign! bb dest {:ty "i64" :v r})))
-                                         (when target (br-or-merge bb t target)))))
-                                     "align_of_val"
-                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args)))) k (ty-kind pt)]
-                                       (if (= k "dyn")
-                                         (let [g (fresh!) r (fresh!)]
-                                           (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v (second (:pair a)))] ['i64 16])))
-                                           (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
-                                           (assign! bb dest {:ty "i64" :v r}))
-                                         (assign! bb dest {:ty "i64" :v (case k
-                                                                          "str" 1
-                                                                          "slice" (:align (layout lt (second (ty-struct pt))))
-                                                                          (:align (layout lt pt)))}))
+                                     ("size_of_val" "align_of_val")
+                                     ;; queue 600: size_and_align_of_dst's both values, as rustc emits them whichever the intrinsic
+                                     ;; takes: a dyn's size (the vtable's entry 1) and then its align (entry 2) loaded, a slice's or
+                                     ;; str's size the length times the unit (unchecked_sumul, emitted for a unit of 1 too)
+                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args)))) k (ty-kind pt)
+                                           [size align]
+                                           (case k
+                                             "dyn" (vec (for [off [8 16]]
+                                                          (let [g (fresh!) r (fresh!)]
+                                                            (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v (second (:pair a)))] ['i64 off])))
+                                                            (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
+                                                            r)))
+                                             ("slice" "str")
+                                             (let [ul (if (= k "str") {:size 1 :align 1} (layout lt (second (ty-struct pt))))
+                                                   len (second (:pair a))]
+                                               [(if (number? (:v len))
+                                                  (* (:size ul) (:v len))
+                                                  (let [r (fresh!)] (emit! bb (list '= r (list 'mul :nuw :nsw 'i64 (:v len) (:size ul)))) r))
+                                                (:align ul)])
+                                             (let [l (layout lt pt)] [(:size l) (:align l)]))]
+                                       (assign! bb dest {:ty "i64" :v (if (= intrinsic "size_of_val") size align)})
                                        (when target (br-or-merge bb t target)))
                                      "compare_bytes"
                                      (let [a (operand! bb (first args)) b (operand! bb (second args)) n (operand! bb (nth args 2))
