@@ -13027,7 +13027,8 @@ pointer-to-reference-member rule now refuses -- a decltype operand's sure error 
 failure --; cpp1z/constexpr-array2.C, whose constructor the array reference's new conversion sequence now chooses, its
 "used before its definition" at the initializer), three timeouts; r3 at `29f526bff`, the branch's code: 51 gained, 0 recorded
 passes lost but four read timeouts under the host's load (abi/mangle41.C, cpp0x/initlist92.C, cpp1z/constexpr-asm-3.C,
-cpp2a/concepts-pr67774.C), rerun one thread at a time (t1, t2); the dg negative control (dr2082-vs-dr1423) failed as it must in
+cpp2a/concepts-pr67774.C), rerun one thread at a time: the first three passes (t1), concepts-pr67774.C a pass alone (t2, 256 s
+against the 300 s cap); the dg negative control (dr2082-vs-dr1423) failed as it must in
 each run. The 51 rows are test/cpp/sema-pass-misc.txt (one CORPUS/FILE a line), every one a counted row clang passes; the rules
 reach beside those aimed at: cpp0x/constexpr-array23.C, initlist69.C, decltype4.C, pr60249.C, other/ptrmem2.C. Not recorded here
 (the three branches are merged and recorded once): with them the read stage would be (1934 + 3620 + 0.5 x 561) / 6115 = 0.954.
