@@ -2024,6 +2024,13 @@
                         (and (> (long n) 1) brace?) (soft-diag! p b "too many initializers for 'auto'")
                         (> (long n) 1) (soft-diag! p b "invalid use of 'auto'")
                         :else nil)))]
+  ;; (cpp-sema-inst (4): [expr.type.conv]/2, a functional cast's class type is complete (its object initialized, [dcl.init.general]
+  ;; /7-9): a class only declared, no template's, is GCC's "invalid use of incomplete type", at the type, in a template's
+  ;; declaration too, where the construct depends on no parameter ([temp.res.general]/6.2); cpp2a/nontype-class14.C's
+  ;; `decltype(tuple {})` of `struct tuple;`)
+  (when (and (map? t) (= :n (:t t)) (map? (:ent t)) (:class (:ent t)) (:incomplete (:ent t)) (not (:tmpl (:ent t)))
+             (not (:tparam (:ent t))) (not (:dep (:ent t))) (not (skim? p)) (main-tok? p b))
+    (soft-diag! p b (str "invalid use of incomplete type '" (:s t) "'")))
   (if (is? p "{")
     (let [l (designate p t (parse-braced-init p))
           _ (diag! (count (filter map? (:inner l))) true)
@@ -2559,6 +2566,14 @@
                                                                ;; which [class.mem.general]/7 shows it, are not in the parser's scopes)
                                                                (or (not (dep-this? p)) (and (not (dep-bases? p)) (<= (count (stv p CLS)) 1))))
                                                       [(or (spell-off p b) (.-o (tok-at p b))) (:s lp) (boolean (in-template? p))])
+                                           ;; (cpp-sema-inst (4): the same name in a class template's member that may have a dependent
+                                           ;; base, or in a nested class's member: arbace.repr.cpp.diag/undeclared judges it when no
+                                           ;; declaration of the unit has its name, so no base's member can be it ([temp.res.general]/
+                                           ;; ? of C++20's [temp.res]/10, [temp.dep.general]/3); cpp0x/vt-35243.C's `T(x)...`)
+                                           :_undecl-db (when (and (nil? en) (= 1 (count (:parts qn))) (not (:g qn)) (:s lp) (not (:args lp))
+                                                                  (main-tok? p b) (not (contains? *fn-names* (:s lp)))
+                                                                  (dep-this? p) (or (dep-bases? p) (> (count (stv p CLS)) 1)))
+                                                         [(or (spell-off p b) (.-o (tok-at p b))) (:s lp)])
                                            :referencedDecl {:name (or (:s lp) (when (:op lp) (if (re-find #"^[a-z]" (:op lp)) (str "operator " (:op lp)) (str "operator" (:op lp))))
                                                                 ;; (queue 492: a literal operator's id, [over.literal]/1, as clang
                                                                 ;; names it)
@@ -5458,7 +5473,16 @@
                                :loc (loc p (if lp (long (:i lp)) kb))}
                         (seq cm-uses) (assoc :_cm-uses (into {} cm-uses))
                         nm (assoc :name nm)
-                        (:args lp) (assoc :_args (:args lp) :_qn qn)))]
+                        (:args lp) (assoc :_args (:args lp) :_qn qn)))
+              ;; (cpp-sema-inst (4): a class template's specialization defined at namespace scope without `template <>` -- GCC's
+              ;; "explicit specialization ... must be preceded by 'template <>'" above ([temp.expl.spec]/1's syntax) -- taken as
+              ;; the explicit specialization it means, as GCC goes on: template/error6.C's `struct tento<0>`, the recursion's end)
+              n (if (and (nil? hdr) simple (:args lp) (not (:friend ds)) (#{:top} ctx) (not (skim? p)) (main-tok? p (long kb))
+                         (let [te (lookup (scope p) nm true)] (and (:tmpl te) (:class te) (not (:tparam te)))))
+                  (node p "ClassTemplateSpecializationDecl" kb e
+                        (-> (dissoc n :_args :_qn :kind :range)
+                            (assoc :inner (vec (concat (targ-nodes p (:args lp) (:tps (:ent qn))) (:inner n))))))
+                  n)]
           {:type (if nm {:t :n :s (if simple nm (name-str p qn)) :ent ent} (assoc (unnamed-type p kw kb) :cs cs :ent ent)) :node n})))))
 
 ;; ---------------------------------------------------------------------------------------------

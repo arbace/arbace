@@ -5411,7 +5411,11 @@
   (when (and (sema/checking?) c (:complete c) (not (:defining c)) (not (:cx-inst-refused c)) (:tmpl c)
              (map? ty) (not (dependent? ty))
              (not (re-find #"\b(auto|decltype)\b" (str (get-in n [:type :qualType]))))
-             (not-any? #(= :tmpl (:e %)) (sema/lookup (:scope c) (:name n))))
+             ;; (cpp-sema-inst (4): a member template of the name is no match either, one `template <>` specializing the class
+             ;; alone, [temp.expl.spec]/17 of C++17 (the member template needs its own `template <>`): template/spec15.C's
+             ;; `template <> void A<int>::f (int);` of `template <class U> void f (U);`)
+             (or (not (:main-decl (tmpl (:tmpl c)))) (not (string? (:name n)))
+                 (not-any? #(= :tmpl (:e %)) (sema/lookup (:scope c) (:name n)))))
     (sema/*on-refusal* (ex-info (str "codegen: explicit specialization of '" (:name n) "' matches no template declaration")
                                 {:codegen/refused :template})
                        (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
@@ -5425,7 +5429,32 @@
         cls (sema/resolve-type scope qt)
         _ (when-not (abi/class? cls) (fail :template "an explicit specialization of a member of " qt))
         c (abi/cls (:id cls))]
-    (if (= "VarDecl" (:kind n))
+    ;; (cpp-sema-inst (4), the checker: [temp.expl.spec]/5, the members of an explicitly specialized class template are defined
+    ;; as a normal class's, not with `template <>`: a member function of one so declared matches no template, GCC's
+    ;; "template-id ... does not match any template declaration"; template/spec15.C's `template <> void A<float>::g2 (float);`)
+    (when (and (sema/checking?) (not (= "VarDecl" (:kind n))) (not (sema/header-node? n)) sema/*on-refusal*
+               (string? (:name n)) (:tmpl c) (:main-decl (tmpl (:tmpl c)))
+               (if (:espec c)
+                 (or (not-any? #(= :tmpl (:e %)) (sema/lookup (:scope c) (:name n)))
+                     (re-find #"^\s*template\s*<\s*>\s*template\s*<\s*>" (or (node-text n) "")))
+                 ;; (and a member that is only a member template in the primary's definition, specialized by one `template <>`,
+                 ;; which specializes the class alone: [temp.expl.spec]/17 of C++17; template/spec15.C's A<int>::f(int))
+                 (let [ks (kids (:pattern (tmpl (:tmpl c))))]
+                   (and (seq ks) (not-any? #(= "TemplateArgument" (:kind %)) (kids n))
+                        (some #(and (= "FunctionTemplateDecl" (:kind %)) (= (:name %) (:name n))) ks)
+                        (not-any? #(and (#{"CXXMethodDecl" "FunctionDecl"} (:kind %)) (= (:name %) (:name n))) ks)))))
+      (sema/*on-refusal* (ex-info (str "codegen: explicit specialization of '" (:name n) "' matches no template declaration")
+                                  {:codegen/refused :template})
+                         (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
+      (throw (ex-info "codegen: a member of an explicit specialization declared with template <>" {:codegen/refused :template :cx/reported true})))
+    (cond
+    ;; (cpp-sema-inst (4), the checker: a member template of an explicitly specialized class specialized by one `template <>`,
+    ;; [temp.expl.spec]/5: the member template's specialization, as a normal class's (template/spec15.C's `template <> void
+    ;; A<float>::g (float);`, before refused as no member and its name dropped)
+    (and (sema/checking?) (:espec c) (not= "VarDecl" (:kind n)) (string? (:name n))
+         (some #(= :tmpl (:e %)) (sema/lookup (:scope c) (:name n))))
+    (explicit-fn-spec! (:scope c) n (:id cls))
+    (= "VarDecl" (:kind n))
       (let [vid (or (some #(when (= (:name (sema/var* %)) (:name n)) %) (:statics c))
                     ;; (cpp-sema-tmpl, the checker: [temp.expl.spec]/? with [class.mem.general]/? : a specialization's member the
                     ;; complete class does not declare at all, `template <> A<> &A<>::a;`, GCC's "no declaration matches", at the
@@ -5453,6 +5482,7 @@
           ;; without an initializer a declaration, not a definition ([temp.expl.spec]/14): defined elsewhere (G5:
           ;; <locale_facets_nonio.h>'s template<> const char* __timepunct_cache<char>::_S_timezones[14];)
           (upd-var! vid #(-> % (assoc :extern true :defined false :linkonce false :internal false :internal-l false) (dissoc :pending-def)))))
+      :else
       (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor :method)
             q (get-in n [:type :qualType])
             ty (sema/resolve-type (:scope c) q)
@@ -6657,6 +6687,15 @@
           ;; template declaration"; cpp1y/var-templ11.C)
           (when (and (sema/checking?) (= "VarDecl" (:kind n)))
             (fail :template "an explicit specialization of a member variable template"))
+          ;; (cpp-sema-inst (4), the checker: [temp.expl.spec]/5 and /17, a member template of an explicitly specialized class is
+          ;; specialized with one `template <>`, its class's members being a normal class's: two match no template;
+          ;; template/spec15.C's `template <> template <> void A<float>::g(float);`)
+          (when (and (sema/checking?) (:espec (abi/cls (:id cls))) (not (sema/header-node? n)) sema/*on-refusal* (string? (:name n))
+                     (some-> (abi/cls (:id cls)) :tmpl tmpl :main-decl))
+            (sema/*on-refusal* (ex-info (str "codegen: explicit specialization of '" (:name n) "' matches no template declaration")
+                                        {:codegen/refused :template})
+                               (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
+            (throw (ex-info "codegen: too many template headers for a member of an explicit specialization" {:codegen/refused :template :cx/reported true})))
           (explicit-fn-spec! (:scope (abi/cls (:id cls))) n (:id cls)))
         (re-find #"^\s*template\s*<\s*>\s*template" text) (fail :template "an explicit specialization of a member template")
         ;; (cpp-s13: an explicit specialization of a variable template, [temp.expl.spec]/1: <compare>'s template<> inline constexpr

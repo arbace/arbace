@@ -15517,7 +15517,14 @@
           ;; std::destroy_at<int>)
           cn (if (= "CXXDependentScopeMemberExpr" (:kind cn)) (-> cn (assoc :kind "MemberExpr" :name (:member cn)) (dissoc :member)) cn)
           pseudo (when (and (= "MemberExpr" (:kind cn)) (str/starts-with? (str (:name cn)) "~") (empty? an))
-                   (let [o (analyze ctx (first (kids cn))) o (if (:isArrow cn) (deref-node o) o)]
+                   (let [o (analyze ctx (first (kids cn)))
+                         ;; (cpp-sema-inst (4), the checker: [expr.prim.id.general]/4 with [expr.ref]/1, a name of non-static member
+                         ;; functions is called or has its address taken, no object of a member access: `foo.~T ()` of a member
+                         ;; function foo, GCC's "invalid use of member function"; template/pseudodtor3.C)
+                         _ (when (and (checking?) (= :fnset (:op o)) (seq (:fns o)) (not (:isArrow cn))
+                                      (every? #(let [g (fnd %)] (and g (:cls g) (not (:static g)))) (:fns o)))
+                             (fail :pseudo-dtor "invalid use of member function '" (:name (fnd (first (:fns o)))) "' (did you forget the '()' ?)"))
+                         o (if (:isArrow cn) (deref-node o) o)]
                      ;; (cpp-read-indep, the checker: [expr.prim.id.dtor]/2 and [expr.ref]/3, a pseudo-destructor's object is
                      ;; of scalar type, and in `T1::~T2` the type-names T1 and T2 denote its type, cv-unqualified: GCC's
                      ;; "the type being destroyed is 'C', but the destructor refers to 'D'", expr/dtor4.C's `o.D::~C ()`;
@@ -15544,6 +15551,13 @@
                      ;; its class's destructor: a T that denotes a scalar type is no destructor of it, GCC's "the type being
                      ;; destroyed is 'Z', but the destructor refers to 'int'"/"is not of type", template/pseudodtor2.C's
                      ;; `foo ().~T()` of T int)
+                     ;; (cpp-sema-inst (4), the checker: [expr.prim.id.dtor]/? with [basic.lookup.qual]/? : `t.T::~X()`, a
+                     ;; qualified destructor name whose type-name no declaration of the unit has, looked up in the qualifier's class
+                     ;; and the enclosing scopes, names no type: GCC's "no type named 'X' in 'struct A'"; lookup/crash8.C's foo<A>)
+                     (when (and (checking?) (class-id (:ty o)) (seq (:qualifier cn)))
+                       (let [nm (subs (str (:name cn)) 1)]
+                         (when (and (re-matches #"[A-Za-z_]\w*" nm) (cx-declared-nowhere? nm))
+                           (fail :pseudo-dtor "the type being destroyed is not the one the destructor names: no type named '" nm "'"))))
                      (when (and (checking?) (class-id (:ty o)) (empty? (:qualifier cn)))
                        (let [nm (subs (str (:name cn)) 1)
                              dt (when (re-matches #"[A-Za-z_]\w*" nm)
