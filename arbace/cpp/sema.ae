@@ -5683,11 +5683,22 @@
   [e & msg]
   (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/at (or (:cx-at e) (some-> *ce-pos* deref))})))
 
+;; cpp-read-tail3 (the checker): a variable's value read from its initializer evaluated in the evaluation of another expression
+;; leaves the evaluation's last position the reading expression's, so that a later sure error is reported there (GCC's error at the
+;; constexpr variable whose initializer reads it): cpp0x/constexpr-nullptr-2.C's `pa2->pa1->pa0->i`, reported at a2's initializer
+(declare ^:dynamic *ce-in-call*)
+(defn ce-keep-pos [f]
+  (let [p0 (some-> *ce-pos* deref) r (f)]
+    (when *ce-pos* (reset! *ce-pos* p0))
+    r))
+
 (defn- ce-sure!
   "h-cpp-consteval (the checker): ub! at the evaluation's last position; outside the checker, not a constant."
   [& msg]
   (if (checking?)
-    (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/at (some-> *ce-pos* deref)}))
+    (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/at (some-> *ce-pos* deref)
+                                                        ;; (cpp-read-tail3: outside every call, the variable's own expression)
+                                                        :cx/outside-calls (not *ce-in-call*)}))
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true}))))
 
 ;; (cpp-def, the checker: [expr.eq]/3, two functions' addresses compared by == or != -- each operand a function's name, its
@@ -6676,11 +6687,19 @@
                               (let [path (vec (::path p)) up (pop path)
                                     a (let [v @(::cell p)] (if (seq up) (get-in v up) v))]
                                 (when (vector? a) [path a])))]
-                 (if-let [[path a] arr-el]
-                   (let [n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
+                 (cond
+                   ;; (cpp-read-tail3, the checker: [expr.add]/4.1, a null pointer value plus or minus 0 is a null pointer value (as
+                   ;; before, below); any other integer added to or subtracted from it undefined, [expr.const]/5.8: GCC's "arithmetic
+                   ;; involving a null pointer"; cpp0x/constexpr-nullptr-2.C)
+                   (and (checking?) (number? p) (zero? (double p)) (number? (ce-num (ev (:n e)))) (not (zero? (long (ce-num (ev (:n e)))))))
+                   (ce-sure! "arithmetic involving a null pointer")
+                   arr-el
+                   (let [[path a] arr-el
+                         n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
                      (when-not (<= 0 j (count a)) (ce-sure! "pointer arithmetic outside the bounds of its array (index " j ")"))
                      (assoc p ::path (conj (pop path) j)))
                  ;; (h-cpp-consteval: a pointer to an object, an array of one element, [expr.add]/4: moved by 0, itself)
+                 :else
                  (if (and (ce-loc? p) (zero? (long (ce-num (ev (:n e)))))) p
                  (do
                  ;; (cpp-rind, the checker: moved below 0 or past one beyond its one element, undefined, [expr.add]/4.3: GCC's
@@ -7190,7 +7209,7 @@
                ;; (cpp-ce2: one cell a variable in an evaluation, so that two of its lvalues are one location: `&g == &g`)
                (if-let [c (some-> *ce-unknown* deref (get [:global (:id e)]))]
                  {::cell c ::path []}
-                 (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v)) {})))]
+                 (let [c (atom (ce-keep-pos #(binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v)) {}))))]
                    (ce-adopt! c [] @c)
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
@@ -7215,7 +7234,7 @@
                        ;; read, not evaluated again -- cpp0x/overflow1.C's Fib<i>::value, each reading two others)
                        memo? (contains? v :cx-ice-val)
                        x (when-not memo? (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope (or (:def-scope v) *root*)} init))))
-                       c (atom (if memo? (:cx-ice-val v) (ce-wrap (:ty v) (binding [*ce-manifest* true *ce-in-call* true] (ce-eval x {})))))]
+                       c (atom (if memo? (:cx-ice-val v) (ce-wrap (:ty v) (ce-keep-pos #(binding [*ce-manifest* true *ce-in-call* true] (ce-eval x {}))))))]
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
                    ;; (cpp-sema-const: an automatic variable's object marked, ::lvar, for [expr.const]/13's permitted results)
@@ -8053,6 +8072,10 @@
           [dc bc] (cond (and (abi/ptr? tu) (abi/ptr? f)) [(class-id (:to tu)) (class-id (:to f))]
                         (abi/ref? t) [(class-id (:to t)) (class-id f)]
                         :else nil)]
+      ;; (cpp-read-tail3: [expr.static.cast]/4 with [conv.ptr]/3, a static_cast of a pointer to a class to a pointer to a base of
+      ;; it, an implicit conversion, the base unambiguous: GCC's "'A' is an ambiguous base of 'D'"; cpp0x/constexpr-nullptr-2.C)
+      (when (and (= kind "CXXStaticCastExpr") dc bc (not= dc bc) (abi/ptr? tu) (abi/derived-from? bc dc) (> (count (base-subobjects bc dc)) 1))
+        (fail :mptr-base "'" (:name (abi/cls dc)) "' is an ambiguous base of '" (:name (abi/cls bc)) "'"))
       (when (and dc bc (not= dc bc) (abi/derived-from? dc bc))
         (cond (> (count (base-subobjects dc bc)) 1) (fail :mptr-base "'" (:name (abi/cls bc)) "' is an ambiguous base of '" (:name (abi/cls dc)) "'")
               (some? (nth (abi/base-path dc bc) 2))
@@ -8292,6 +8315,16 @@
         ;; (cpp-diag-b, round 2: pointers to arrays, [conv.qual]/3 with DR 330)
         (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e)) (not (abi/void? (abi/unq (:to to)))) (cx-array-qual-bad? from to))
         (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (no qualification conversion of arrays)")
+        ;; (cpp-read-tail3: [conv.ptr]/3, a pointer to a class converts to a pointer to a base only when the base is unambiguous:
+        ;; GCC's "'A' is an ambiguous base of 'D'"; cpp0x/constexpr-nullptr-2.C's `constexpr A *pa3 = pd0;`)
+        (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e))
+             (let [fc (class-id (:to from)) tc (class-id (:to to))]
+               (and fc tc (not= fc tc) (abi/derived-from? fc tc) (> (count (base-subobjects fc tc)) 1))))
+        (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls (class-id (:to from)))) "' to base class '" (:name (abi/cls (class-id (:to to)))) "'")
+        ;; (cpp-read-tail3: [conv.ptr]/2, no standard conversion takes cv void* to a pointer to an object type, its pointee a class
+        ;; complete or not: GCC's "invalid conversion from 'void*' to 'X*'"; cpp0x/constexpr-nullptr-2.C's `constexpr X *px4 = pv0;`)
+        (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e)) (abi/void? (abi/unq (:to from))) (class-id (:to to)))
+        (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (no pointer conversion from void*)")
         (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e))
              ;; (a string literal's decay to char*: ISO C++11's ill-formed conversion GCC gives as a warning unless
              ;; -pedantic-errors, -Wwrite-strings; not judged here)
@@ -11549,6 +11582,14 @@
                     (and (= "-" o) (abi/arith? (abi/unq lt)) (p? rt))
                     (and (#{"+" "-"} o) (or (abi/mptr? (abi/unq lt)) (abi/mptr? (abi/unq rt)))))
             (fail :nullptr-operands "invalid operands of types '" (cx-tyname lt) "' and '" (cx-tyname rt) "' to binary 'operator" o "'")))))
+    ;; (cpp-read-tail3, the checker: [expr.add]/1-2, pointer arithmetic on a pointer to a completely-defined object type: one to a
+    ;; class not complete is GCC's "invalid use of incomplete type 'struct X'"; cpp0x/constexpr-nullptr-2.C's `px0 + 0`)
+    (when (and (checking?) (#{"+" "-"} o))
+      (doseq [t [lt rt] :let [u (abi/unq t)]
+              :when (and (abi/ptr? u) (abi/class? (abi/unq (:to u))))
+              :let [c (abi/cls (:id (abi/unq (:to u))))]
+              :when (and c (not (:complete c)) (not (:defining c)) (not (:tmpl c)) (not (:header c)))]
+        (fail :incomplete "invalid use of incomplete type '" (:name c) "'")))
     (case o
       "<=>" (three-way l r)
       ("+" "-")
@@ -14429,7 +14470,10 @@
     ;; (h-cpp-consteval: and an assignment's, an increment's)
     ;; (a begin inside a macro's expansion, its expansion's location: the line the diagnostic is on)
     ;; (cpp-p2564: a default argument's or a default member initializer's at its use, *cx-at-override*)
-    (if (and (checking?) (map? r) (:op r) (not (#{:int :float :str :null} (:op r))) (:range n) (or *cx-at-override* (not (:cx-at r))))
+    ;; (cpp-read-tail3: a name's own, not the position its variable's folded initializer carried -- cpp0x/constexpr-nullptr-2.C's
+    ;; `pa2->pa1->pa0->i`, whose null indirection was put at pa2's initializer `&a2`)
+    (if (and (checking?) (map? r) (:op r) (not (#{:int :float :str :null} (:op r))) (:range n)
+             (or *cx-at-override* (not (:cx-at r)) (and (= "DeclRefExpr" (:kind n)) (= :addr (:op r)))))
       (assoc r :cx-at (or *cx-at-override* (let [b (get-in n [:range :begin])] (if-let [x (:expansionLoc b)] (assoc (:range n) :begin x) (:range n)))))
       r)))
 
@@ -18058,7 +18102,17 @@
             ;; expression" error at the call alone, the function's own construct a -Winvalid-constexpr warning:
             ;; cpp23/constexpr-nonlit13.C)
             (throw (ex-info (str "codegen: constexpr variable '" (:name v) "' must be initialized by a constant expression (" m ")")
-                            {:codegen/refused :constexpr :cx/node {:range (or (when-not (and (:cx/pce d) (>= (long *cxx-year*) 23) *invalid-constexpr-warned*) (:cx/at d))
+                            {:codegen/refused :constexpr :cx/node {:range (or (when-not (and (:cx/pce d) (>= (long *cxx-year*) 23) *invalid-constexpr-warned*)
+                                                                               ;; (cpp-read-tail3: an error outside every call placed before the
+                                                                               ;; variable -- in another variable's initializer its value was read
+                                                                               ;; from -- is the variable's own, at the variable)
+                                                                               (if (and (:cx/outside-calls d) (:cx-range v)
+                                                                                        (some-> (:cx/at d) :begin :offset number?)
+                                                                                        (some-> (:cx-range v) :begin :offset number?)
+                                                                                        (= (get-in d [:cx/at :begin :file]) (get-in (:cx-range v) [:begin :file]))
+                                                                                        (< (long (get-in d [:cx/at :begin :offset])) (long (get-in (:cx-range v) [:begin :offset]))))
+                                                                                 (:cx-range v)
+                                                                                 (:cx/at d)))
                                                                              ;; (cpp-sema-misc: a constructor that is not defined, called by the
                                                                              ;; initialization itself, no place of its own: at the initializer, GCC's
                                                                              ;; "used before its definition"; cpp1z/constexpr-array2.C)
