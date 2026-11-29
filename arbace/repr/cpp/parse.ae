@@ -587,6 +587,35 @@
   [^P p e]
   (and (>= (.-year p) 2020) (or (nil? e) (and (= :fn (:k e)) (not (:tmpl e))))))
 
+;; cpp-read-tail3: [over.literal]/1 with [lex.string]/7 (translation phase 6): the literal-operator-id's string-literal may be
+;; the concatenation of several adjacent ones (`operator "" "" _x`, `operator "" ""_x`, the ud-suffix on the last); the
+;; concatenation has an encoding-prefix when any piece has one, which [over.literal]/1 forbids (GCC's "invalid encoding prefix in
+;; literal operator"), and holds no character but the terminating '\0' only when every piece is empty (GCC's "expected empty
+;; string after 'operator' keyword")
+(defn- literal-operator-part
+  "The literal-operator-id's string-literal pieces after `operator` (the cursor on the first, `i` the keyword's index): {:lit
+  suffix :i i}."
+  [^P p ^long i]
+  (let [diag? (and (not (skim? p)) (main-tok? p (ix p)))
+        j0 (ix p)
+        pieces (loop [acc []]
+                 (let [^T t (cur p)]
+                   (if (and (#{:str :udls} (tk t)) (or (empty? acc) (identical? :str (tk (tok-at p (dec (ix p)))))))
+                     (do (adv! p) (recur (conj acc [(ix p) (ts t) (tk t)])))
+                     acc)))
+        parts (for [[_ s _] pieces] (re-matches #"(?s)(u8|u|U|L)?[\"](.*)[\"]([A-Za-z_][A-Za-z0-9_]*)?" s))
+        sfx (some #(nth % 3) parts)]
+    (when diag?
+      (when-not (every? #(and % (= "" (nth % 2))) parts)
+        (soft-diag! p j0 "expected empty string after 'operator' keyword"))
+      (when (some #(and % (nth % 1)) parts)
+        (soft-diag! p j0 "invalid encoding prefix in literal operator")))
+    (if sfx
+      {:lit sfx :i i}
+      (let [nm (ts (cur p))]
+        (when-not (identical? :id (tk (cur p))) (soft-diag! p (ix p) "expected suffix identifier"))
+        (adv! p) {:lit nm :i i :spaced true}))))
+
 (defn- operator-part
   "An operator-function-id, a conversion-function-id or a literal-operator-id after `operator` (the cursor on it)."
   [^P p mode]
@@ -598,21 +627,7 @@
         (and (t= t "[") (is-at? p 1 "]")) (do (adv! p) (adv! p) {:op "[]" :i i})
         (and (or (t= t "new") (t= t "delete")) (is-at? p 1 "[") (is-at? p 2 "]")) (do (adv! p) (adv! p) (adv! p) {:op (str (ts t) "[]") :i i})
         (or (t= t "new") (t= t "delete") (t= t "co_await")) (do (adv! p) {:op (ts t) :i i})
-        (#{:str :udls} (tk t)) (let [s (ts t)]
-                                 ;; (h-cpp-read: [over.literal]/1, the literal-operator-id's string-literal is empty: GCC's
-                                 ;; "expected empty string after 'operator' keyword", the name taken)
-                                 (when-not (re-find #"^(u8|u|U|L)?[\"][\"]" s)
-                                   (soft-diag! p (ix p) "expected empty string after 'operator' keyword"))
-                                 ;; (cpp-indep: [over.literal]/1, that string-literal has no encoding-prefix: GCC's "invalid encoding
-                                 ;; prefix in literal operator", cpp1y/udlit-enc-prefix-neg.C)
-                                 (when (and (re-find #"^(u8|u|U|L)[\"][\"]" s) (not (skim? p)) (main-tok? p (ix p)))
-                                   (soft-diag! p (ix p) "invalid encoding prefix in literal operator"))
-                                 (adv! p)
-                                 (if (= s "\"\"")
-                                   (let [nm (ts (cur p))]
-                                     (when-not (identical? :id (tk (cur p))) (soft-diag! p (ix p) "expected suffix identifier"))
-                                     (adv! p) {:lit nm :i i :spaced true})
-                                   {:lit (subs s 2) :i i}))
+        (#{:str :udls} (tk t)) (literal-operator-part p i)
         (t= t ">") (cond (and (.-glue t) (is-at? p 1 ">") (.-glue (nxt p 1)) (is-at? p 2 "="))
                          (do (adv! p) (adv! p) (adv! p) {:op ">>=" :i i})
                          (and (.-glue t) (is-at? p 1 ">")) (do (adv! p) (adv! p) {:op ">>" :i i})
@@ -1912,7 +1927,7 @@
       (and (= "InitListExpr" (:kind x)) (= :a (:t t))) (designate p t x)
       :else x)))
 
-(declare dependent-type? designate pack-indexed targ-nodes)
+(declare dependent-type? designate pack-indexed pack-index-diag! targ-nodes)
 
 (defn- class-type? [t]
   (and (#{:n :elab :tn} (:t t))
@@ -2491,6 +2506,7 @@
           ;; C++26's pack indexing: pack...[I]
           (and (is? p "...") (is-at? p 1 "[") (= 1 (count (:parts qn))))
           (let [r (node p "DeclRefExpr" b (:e qn) {:referencedDecl {:name (or (:s lp) "")}})]
+            (when (and (:s lp) (not (:args lp))) (pack-index-diag! p (:s lp) en b))
             (adv! p) (adv! p)
             (let [i (with-gt p true (parse-expr p))]
               (expect! p "]")
@@ -3714,13 +3730,58 @@
           (adv! p) (adv! p) (adv! p)
           (let [ok (skip-balanced! p) r (and ok (is? p "->"))] (seek! p save) (when r (+ save 2))))))))
 
+;; cpp-read-tail3: C++26's pack-index-specifier and pack-index-expression ([dcl.type.pack.index]/1, [expr.prim.pack.index]/1):
+;; "The typedef-name P in a pack-index-specifier shall denote a pack", "The id-expression P in a pack-index-expression shall be
+;; an identifier that denotes a pack" -- a template parameter declared without `...`, a function parameter not a pack, a class,
+;; or a name nothing declares: GCC's "expansion pattern 'P' contains no parameter packs"; the index a constant-expression
+;; ([dcl.type.pack.index]/1's grammar, `P ... [ constant-expression ]`): `T...[]` GCC's "pack index missing", a bracket the
+;; declaration ends inside, `Ts...[;`, GCC's "invalid" index, the cursor left at the `;`
+(defn- pack-index-names-pack?
+  "Whether the parser's entity `e` of a pack-index's P denotes a pack: true, false (surely not), or nil (not known)."
+  [e]
+  (cond (nil? e) false
+        (or (:pack e) (= :pk (get-in e [:ty :t]))) true
+        (:tparam e) false
+        (= :type (:k e)) false
+        (and (= :var (:k e)) (:ty e)) false
+        :else nil))
+
+(defn- pack-index-diag!
+  "The diagnostics of a pack index after the name P (`nm`, its parser entity `e`) at token `ni`, the cursor on its `...`."
+  [^P p ^String nm e ^long ni]
+  (when (and (not (skim? p)) (main-tok? p ni) (false? (pack-index-names-pack? e)))
+    (soft-diag! p ni (str "expansion pattern '" nm "' contains no parameter packs")))
+  (when (and (not (skim? p)) (main-tok? p (ix p)) (is-at? p 2 "]"))
+    (soft-diag! p (inc (ix p)) "pack index missing")))
+
+(defn- pack-index-skip!
+  "The cursor on a pack index's `[`: after its `]`, true; or, when the declaration ends before it (a `;`, or a brace closing
+  an outer nesting), at that token, GCC's error given, false."
+  [^P p]
+  (let [ob (ix p)]
+    (adv! p)
+    (loop [d 0]
+      (let [^T t (cur p)]
+        (cond
+          (or (identical? :eof (.-k t)) (and (zero? d) (or (t= t ";") (t= t "}") (t= t "{"))))
+          (do (when (and (not (skim? p)) (main-tok? p ob)) (soft-diag! p (ix p) "invalid pack index: expected ']'")) false)
+          (and (zero? d) (t= t "]")) (do (adv! p) true)
+          (or (t= t "(") (t= t "[")) (do (adv! p) (recur (inc d)))
+          (or (t= t ")") (t= t "]")) (do (adv! p) (recur (max 0 (dec d))))
+          :else (do (adv! p) (recur d)))))))
+
 (defn- pack-indexed
   "A type `t` followed by C++26's pack index ...[I]: the PackIndexingType clang prints T...[I]; else `t`."
   [^P p t]
   (if (and (is? p "...") (is-at? p 1 "["))
-    (let [_ (adv! p) ob (ix p)]
-      (skip-balanced! p)
-      (assoc t :s (str (:s t) "...[" (tok-text p (inc ob) (- (ix p) 2)) "]")))
+    (let [_ (when-let [qn (:qn t)]
+              (when (= 1 (count (:parts qn)))
+                (let [lp (peek (:parts qn))]
+                  (when (and (:s lp) (:i lp) (not (:args lp)))
+                    (pack-index-diag! p (:s lp) (:ent t) (long (:i lp)))))))
+          _ (adv! p) ob (ix p)
+          ok (pack-index-skip! p)]
+      (assoc t :s (str (:s t) "...[" (tok-text p (inc ob) (if ok (- (ix p) 2) (dec (ix p)))) "]")))
     t))
 
 (defn- words-type
@@ -8001,6 +8062,28 @@
                                                    (and tags (nil? (next ps))) (assoc :_abi-tags tags)))))]
         [(mk parts (loop [m members] (if (and (vector? m) (= 1 (count m)) (vector? (first m))) (recur (first m)) m)) false)])))))
 
+;; cpp-read-tail3: [dcl.link]/2 with [lex.string]/7 (translation phase 6): a linkage-specification's string-literal may be the
+;; concatenation of several, `extern "C" "+" "+"` naming "C++"; one with an encoding-prefix (L, u, U, u8) is no ordinary
+;; string-literal: C++26's unevaluated-string forbids it ([lex.string.uneval]/1, P2361R6), and before C++26 such a linkage is
+;; conditionally-supported, which Arbace does not support: GCC's "a wide string is invalid in this context"
+(defn- linkage-string-text
+  "The text of one string-literal piece `s` of a linkage-specification (its quotes and any encoding-prefix taken off), the
+  prefix diagnosed at the cursor."
+  [^P p ^String s]
+  (if-let [[_ pre body] (re-matches #"(?s)(u8|u|U|L)?[\"](.*)[\"]" s)]
+    (do (when (and pre (not (skim? p)) (main-tok? p (ix p)))
+          (soft-diag! p (ix p) "a wide string is invalid in this context"))
+        body)
+    (subs s 1 (dec (count s)))))
+
+(defn- linkage-string-rest!
+  "The linkage's language `lang` with the string-literals adjacent to its first concatenated to it (the cursor past them)."
+  [^P p ^String lang]
+  (loop [lang lang]
+    (if (identical? :str (tk (cur p)))
+      (let [x (linkage-string-text p (ts (cur p)))] (adv! p) (recur (str lang x)))
+      lang)))
+
 (defn- parse-linkage [^P p]
   (let [b (ix p)]
     (adv! p)
@@ -8015,9 +8098,9 @@
                      s (if-let [[_ q] (re-matches #"(.*[\"])[A-Za-z_][A-Za-z0-9_]*" s)]
                          (do (soft-diag! p (ix p) "expected unqualified-id before user-defined string literal") q)
                          s)]
-                 (subs s 1 (dec (count s))))]
+                 (linkage-string-text p s))]
       (adv! p)
-      (binding [*linkage* lang]
+      (binding [*linkage* (linkage-string-rest! p lang)]
       (if (accept! p "{")
         (let [ms (with-gt p true (decl-seq p :top))]
           (expect! p "}")

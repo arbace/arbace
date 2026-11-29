@@ -3667,6 +3667,68 @@
         (bad "__type_pack_element's index " n " is out of range for " (count ts) " types"))
       :else (nth ts (long n)))))
 
+;; cpp-read-tail3: C++26's pack indexing (P2662R3): a pack-index-specifier `P...[I]` ([dcl.type.pack.index]/1-2) denotes the
+;; type of the pack P's I-th element, a pack-index-expression `P...[I]` ([expr.prim.pack.index]/1-2) the I-th element of the
+;; pack: I "shall be a converted constant expression of type std::size_t whose value V, termed the index, is such that
+;; 0 <= V < sizeof...(P)". The checker's errors are GCC's words: "cannot index an empty pack" (sizeof...(P) is 0), "pack index is
+;; negative" (a negative constant, no std::size_t a converted constant expression makes, [expr.const]/12), "pack index is out of
+;; range", "pack index is not an integral constant" (no constant expression); in a deduction's substitution a sure failure
+;; ([temp.deduct.general]/8). A pack still a template's own parameter (a signature, before substitution) is dependent.
+(defn- pack-index-fail [kind & m]
+  (if (sema/cx-subst?)
+    (throw (ex-info (apply str "codegen: " m) {:codegen/refused :subst :cx/sure-drop true :cx/subst true}))
+    (throw (ex-info (apply str "codegen: " m) {:codegen/refused (if (sema/checking?) :pack-index kind)}))))
+
+(defn pack-index-element
+  "The element of the pack named `nm` in `scope` that the index form `f` selects: [entity-of-the-pack index], or for a pack
+  still dependent {:dep the-pack-entity :n index-or-form}; `kind` :type or :expr (the refusal's class outside the checker)."
+  [scope ^String nm f kind]
+  (let [e (first (sema/lookup scope nm))
+        k (cond (= :varpack (:e e)) (count (:ids e)) (= :pack (:e e)) (count (:elems e)) :else nil)]
+    (if (nil? k)
+      (if (and e (or (dependent? (:ty e)) (#{:nttp :texpr} (:e e))))
+        {:dep e :n (try (const-form scope f) (catch arbace.lang.ExceptionInfo _ f))}
+        (sema/fail kind "a pack index of " nm ", no pack"))
+      (let [n (try (const-form scope f)
+                   (catch arbace.lang.ExceptionInfo x
+                     (if (sema/checking?)
+                       (pack-index-fail kind "pack index is not an integral constant (" (ex-message x) ")")
+                       (throw x))))]
+        (cond
+          (map? n) (if (or (contains? n :decl) (contains? n :tmpl))
+                     (pack-index-fail kind "pack index is not an integral constant")
+                     {:dep e :n n})
+          (not (integer? n)) (pack-index-fail kind "pack index is not an integral constant")
+          (zero? (long k)) (pack-index-fail kind "cannot index an empty pack")
+          (neg? (long n)) (pack-index-fail kind "pack index is negative")
+          (>= (long n) (long k)) (pack-index-fail kind "pack index is out of range (" n " for a pack of " k ")")
+          :else [e (long n)])))))
+
+(defn- pack-index-type
+  "The :pack-index hook's type: P...[I] of a type pack."
+  [scope nm f]
+  (let [r (pack-index-element scope nm f :type)]
+    (if (map? r)
+      {:k :tdep :trait "pack-index" :base (or (:ty (:dep r)) {:k :texpr :o :pack-index}) :types [] :names [] :n (:n r)}
+      (let [[e n] r]
+        (if (and (= :pack (:e e)) (= :type (:kind e)))
+          (nth (:elems e) n)
+          (sema/fail :type "a pack index of " nm ": its pack is no type pack"))))))
+
+(defn- pack-index-expr
+  "The :pack-index-expr hook: a PackIndexingExpr (P, I) analyzed as the element it selects."
+  [ctx n]
+  (let [[r ix] (kids n)
+        nm (get-in r [:referencedDecl :name])
+        f (list 'cpp/text (or (node-text ix) (sema/fail :expr "a pack index without its text")))
+        res (pack-index-element (:scope ctx) nm f :expr)]
+    (if (map? res)
+      (sema/fail :expr "a pack index of a dependent pack")
+      (let [[e i] res
+            s (new-scope :tparams (:scope ctx) :internal (:internal (:scope ctx)) :cls (:cls (:scope ctx)))]
+        (enter! s nm (if (= :varpack (:e e)) {:e :var :id (nth (:ids e) i) :pos -1} (arg-entity {:kind (:kind e)} (nth (:elems e) i))))
+        (sema/analyze (assoc ctx :scope s) r)))))
+
 (declare template-id)
 
 (defn- make-integer-seq
@@ -4615,7 +4677,13 @@
     (try
       (let [sig (sym-sig t) all (vec (:ps sig))
             xobj (:isExplicitObjectParameter (first (filter #(= "ParmVarDecl" (:kind %)) (:inner (:pattern t)))))]
-        (and (not xobj) (not (:va sig)) (not-any? :pack (:params t))
+        ;; (cpp-read-tail3: a template parameter pack named in the signature only by C++26's pack indexing, `void f(T...[1])`,
+        ;; expands into no function parameter, [dcl.type.pack.index]: the parameters' count is fixed; [diff.cpp23.dcl.dcl]'s
+        ;; f<int, double>(nullptr, nullptr))
+        (and (not xobj) (not (:va sig))
+             (or (not-any? :pack (:params t))
+                 (let [qt (str (get-in (:pattern t) [:type :qualType]))]
+                   (and (re-find #"\.\.\.\[" qt) (not (re-find #"\.\.\.(?!\[)" qt)))))
              (not-any? #(and (map? %) (= :pack-exp (:k %))) all)
              (> (count args) (count all))))
       (catch arbace.lang.ExceptionInfo _ false))))
@@ -7399,6 +7467,9 @@
          :ctor-tmpls-need-args? (fn [cid] (every? #(too-few-args? (tmpl %) []) (:ctor-tmpls (abi/cls cid))))
          :pack-expand expand-type-pack
          :expand-pack expand-expr-pack
+         ;; (cpp-read-tail3: C++26's pack indexing, pack-index-type and pack-index-expr)
+         :pack-index pack-index-type
+         :pack-index-expr pack-index-expr
          ;; (cpp-s4: a using-declaration's pack expansion, [namespace.udecl]/1's `using B<Ts>::f...;`: the scopes binding the
          ;; packs its names name to each element, nil when it names none)
          :pack-scopes (fn [scope nms] (let [packs (packs-named scope nms)] (when (seq packs) (elementwise scope packs))))
