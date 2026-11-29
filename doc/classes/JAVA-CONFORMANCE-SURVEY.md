@@ -5942,3 +5942,39 @@ invokers, 2.4 MB of code beside the 6.7 MB of their boxed dispatch functions); o
 type, void and references, zero to five arguments, a final class, an interface, statics, results read as long,
 double and boxed, seven exceptions, reference arguments of calls planned to a long or double slot; 65 checks) interpreted, its output the JDK's (`TypedCalls.expected`; on train
 12's executable too), and t04656 as above. No record changed.
+
+## As built: java-speed3-1129, the tree walk (2026-11-29; branch `java-speed3-1129`, from mac/java-speed2-1129 `339347909`)
+
+Round 3 for t04656 (StringBuffer/ECoreIndexOf). Round 2's last profile (its compile check's build, without the planned
+calls) put the tree walk at about 40% of the CPU: ArithJ, Local, Cmp, SetLocal, Let, Do and If of arbace/lang/Compiler.ae's
+CF, each node an interface call of its children (Local's 4%: called almost only by ArithJ and Cmp), and the calls' path
+at 37% (callWorldJ alone 10% flat: a large function with its host's fallbacks). Built, all general (by the nodes' shapes
+when they are made, nothing of the test's), in Compiler.ae's CF and one line of jrt:
+
+- **Operands in place** (`Rt/jslot`, `Rt/jconst`): ArithJ and a long Cmp read an operand that is a local of a long slot
+  (`ai`, `bi`) from the frame, and a second operand that is a constant (`bc`, `bj`) from the node, without the child's
+  evaluation or a jump check; ArithJ's operation, type and exactness are one code (0-15 int, 16-31 long, 32-47 exact),
+  one switch.
+- **Direct calls by shape**: If calls its test directly when it is a long Cmp (`cm`: no interface dispatch), and its exec
+  and test choose the branch in place (no call of branch); SetLocal calls its value directly when it is an ArithJ (`va`:
+  `x += e`, `i = i + 1`).
+- **Planned calls apart** (`Rt/planJ`, `Rt/planD`): a call whose CallArgs.fk is planned goes from CallV (a final
+  receiver's path first, the rest in `evalJSlow`/`evalDSlow`, a smaller function on the hot path) and CallR (no receiver
+  node evaluated for a static call) straight to the typed natives, through a function without callWorldJ's host fallbacks
+  and argument arrays.
+- **Loops**: Recur's first value read from fields (count, node, kind, slot) without the arrays; Let's bindings a chain of
+  `Bind` cells (node, slot, kind), init without the slots' and kinds' arrays.
+- **jrt**: Constructor.newInstance reads the class's modifiers once (GetModifiers looks up its InnerClasses data: 2% of
+  the run, every new of a class of the world, called twice before).
+
+Measured (one run, the 8-CPU cap, `JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`, bin/java-check's interp level narrowed to the
+row, as round 2 measured): on this branch's build at `ab2de8cfb` (rounds 1 and 2 with round 2's planned calls, and this
+round; j2g --program with train 12's compiled namespaces, bin/build-go for amd64), t04656 passes in **539 s of CPU**
+(509 s wall), against train 12's 1,189 s and round 2's 773 s without its planned calls: under the 600 s of `:speed-hang`.
+Round 2's planned calls were not measured apart (the coordinator's decision: round 2's queued build was redundant with
+this one, which carries it). Checked: the runtime's and the JDK world's Java forms analyzed with this branch's Compiler.ae
+(`bin/j2g --program --analyze-only`: 8,619 classes, 0 failures, for each batch); on the build, round 2's unit test
+(`test/java/speed2/typedcalls`, 65 checks) interpreted, its output the JDK's (`TypedCalls.expected`), Java's essential
+interp subset (`bin/java-check --levels interp --essential`: 428 of 428 pass, its controls as they must) and a Clojure smoke test (the CF evaluator's nodes are the
+Java forms', Clojure's evaluator shares the build). No record changed but `test/java/members-speed-1129.txt`'s row; the
+broad checks are the Java train's.
