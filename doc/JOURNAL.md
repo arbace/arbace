@@ -27686,3 +27686,67 @@ padding reads at the compiled level too (left: the compiled level is not this br
   is in git (gt9-build merged in batch 1, doc/GATE-SURVEY.md "As built: GT9"; A8c's b2110296a and b6c576acd cherry-picked into
   f26-ghidra and merged, J2G-SPEC A8c); lost are their run logs and scratch scripts, unrecoverable. .tmp/keep is not a source of
   disk relief from now on (the coordinator's rule).
+
+## 2026-11-29 — Train 12 recorded (Java): eval 3,239 / 0 / 17 -> 3,249 / 0 / 9, AOT 3,253 / 0 / 22 -> 3,264 / 0 / 11, print 3,320 / 0 / 5 -> 3,322 / 0 / 3
+
+Branch `train-12` (mac) from mac/next `2d3ea0d72`, train 10's method (scripts in .tmp/t12/: convert-12.sh, train-12.sh, tool-12.sh,
+rec-12.sh; the lists rows.list, speed.list, print.list). Members, merged one by one: java-small-1128 `62ccac7de` (Java's small
+deferred classes and print's last rows; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128") and java-interp-613 at
+`5c4ad60cc` (`f785a4ac9`, task 613: the interpreter's call path, pooled call frames and typed world calls in arbace/lang/Compiler.ae's
+CF with jrt's natives; "As built: queue 613"); one conflict, the survey's two sections appended at its end, both kept. markers-check,
+records-check (9 pairs, 0 problems), bin/javac-vendor names (7,192 and 10,841 classes, 0 Go names twice).
+
+Java's conversion on train 10's javac tool (`javac-5815e65e30c33941fd3b`, REPR_JAVA_STALE_OK=1), under one big-lock ticket (20 GiB):
+`94671d6cc` (bin/jrt-convert update, 24 min: the five forms java-small's verify predicted, ManagementFactory, ManagementFactoryHelper,
+HostManagement, SerialLambdas and RuntimeUtil, with RuntimeUtil's sources.txt line; its javac step compiled), `0cee661df` (bin/javac-vendor
+convert, 9 min: FileManager's form alone, java-small's jar entries and getServiceLoader), `f1b741d83` (bin/jrt modules: sun.rmi.runtime
+in java.rmi); bin/j2g-edge update and bin/javac-vendor edge unchanged. bin/provenance-check then failed: java-small's convert.ae
+(`aa10f611c`) moves the reader's hash, so test/java-fixtures/provenance.edn and test/java/forms/provenance.edn named the old reader;
+`ff359a582`: bin/clojure-tests --java-fixtures update (36 s, no form changed) and bin/java-check --forms update (91 s: t05980's
+TwrNullTests form keeps its try-with-resources' `(return)`, the fix itself), provenance-check ok.
+
+Built once under the big lock (HEAVY_MEM_GIB 30), by the user's rule of 2026-11-28 without ARBACE_HOST_EXE, as bin/gate runs it (stage
+0 the worktree's, the main checkout's kept by bin/seed --link, bin/seed --build --no-aot): KEY20 `67ef58a13c1d9da91b60` at `ff359a582`,
+2 h 16 min, 30.5 GB peak, smoke ok; a gate's own bin/arbace-go --gate-build --check-cached in the worktree is a hit, so a later gate at
+this tree's key reuses it. javac's tool likewise (HEAVY_MEM_GIB 32): `javac-3d981a30166ececaa0f6`, 1 h 22 min, 36.5 GB peak; check --from
+no failures; javac-vendor verify differing only in the platform and ct.sym pin files and the provenance's :host (trains 4, 8 and 10);
+jrt-convert verify on the fresh tool ok (23 min, 11.3 GB). Disk: under the 25 GB floor during the test build's go build (23 GB);
+java-interp-613's own target/arbace-go (5.3 GB, the merged member's build) and the train's regenerable .tmp/j2g-edge and .tmp/t12/jv
+removed, the coordinator removed next's target/arbace-go and the old gate key's executables (9e50ce549bc3).
+
+Records (`.tmp/t12/rec-12.sh` on the train's executable and tool, one 32 GiB ticket, 1 h 20 min; judged by `--judge --partial --record`,
+0 regressions):
+- interp of java-small's 13 rows and t04789 (the check of t04809's synchronizers), 8 jobs under the 8-CPU cap: 11 pass, 8 of them now
+  (t04725 t04784 t04789 t04809 t04873 t05255 t05847 t06334; t04668 t04723 t06072 passed before). Not passing, further on:
+  t06256 (SerializableObjectMethods): SerialLambdas' sites now deserialize `I2::hashCode`, whose call then reaches the interpreter's
+  compile of I2's redeclared, body-less `int hashCode()` (arbace/classes/interp.ae's "has no body") where virtual dispatch would reach
+  Object's (compiled passes, as recorded); still in :serialization by its :match. t08077 (GetInstanceTests) and t08078 (NullParent),
+  both levels: XMLDSig is found (java-small's ProviderConfig variant), XMLDSigRI's initializer then needs java.xml.crypto's bundle
+  com/sun/org/apache/xml/internal/security/resource/xmlsecurity, which javac's tool world's data does not carry; their new reason no longer
+  matched :security's :match, so they are in its :tests (deferred, a reclass within the class's kind).
+- interp of task 613's three :speed-hang rows under the cap, as bin/java-speed rerun interp runs them (--timeout 120: 600 s of CPU,
+  JAVA_CHECK_ONCE=1, ARBACE_CPU_LOG): t04494 (Character/Supplementary) passes at 306 s of CPU, t04620 (StrictMath/ExhaustingTests) at
+  501 s (613's own measurement: 321 and 534), t04656 (StringBuffer/ECoreIndexOf) a timeout at 600 s (613: 1,218 s alone); bin/java-speed
+  record interp: test/java/speed-measured.tsv, test/java/timeouts.txt's lines 154 and 251.
+- compiled of the same 14 rows: 12 pass, 11 now (t04668 t04723 t04725 t04784 t04789 t04809 t04873 t05255 t05847 t06072 t06334; t06256
+  as recorded), t08077 t08078 above.
+- Java's essential interp subset once (613 moves the core evaluator): 428 of 428 as recorded, its three controls failing as they must.
+- print of t04943 and t05980: both pass (t04943's note the named kinds, DECISION 610-1 (b)'s definite assignment; java-small measured the
+  whole print level on train 11's executables: no other row's status changed, 52 passing rows' class-file notes moved among the named
+  kinds, a local's initializer written or not: 18 added, 17 gone, 17 changed).
+- bin/repr-java roundtrip --corpus baseline,samples --text --record (the printer changed): baseline's classes level 143 -> 145
+  (clojure/asm/ClassWriter and Constants byte for byte, 610-1 (b)), none added or gone; samples as recorded.
+The classes: the passing ids out of :speed-hang (t04494 t04620), :design-also-na and :design-also-compiled-na (t04789; t04833 stays in
+the latter, java-small's move of 2026-11-28), :design-also (t05847), :design-also-compiled (t04725 t05847 t06334), :serialization
+(t04725), :mxbeans (t04809), :reflection (t04723), :classloading (t06334), :jrt-strings (t04668) and :rmi (t05255: its :tests emptied,
+its :match kept, as train 10 kept :buffer-exports'); none dropped. bin/reap --record (56 of 56 cells, 0 problems): Java eval 3,239 / 0 / 17
+-> 3,249 / 0 / 9 (n/a 69 -> 67: t04789 and t06334 pass), AOT 3,253 / 0 / 22 -> 3,264 / 0 / 11, print 3,320 / 0 / 5 -> 3,322 / 0 / 3.
+bin/crops-score --record (Java 0.9966 -> 0.9982) and --judge --strict 0 problems; records-check 0, markers ok. No bin/gate (the user
+approves gates).
+The user's decisions this train applied: JCS381 (a) (RuntimeUtil jdk26u's again, the RMI runtime's threads in the system group: t05255),
+JCS152 (a) kept (a direct buffer's isDirect() false: t08164 stays deferred), 610-2 (a) kept (t08314 stays deferred), 612-2 (b) (task 613:
+t04494 and t04620 out of :speed-hang, t04656 stays), 610-1 (b) as java-small measured it. Left for later: t06256's interpreted call of a
+redeclared Object method, java.xml.crypto's resources in javac's tool world (t08077 t08078), t04656's speed, and java-small's not built:
+t04701 and t06329 (the compiled frames' lines, analyzed), t05346 t07869 (JCS234 (a)), t08097, t08164, t05503, t06125, t04816, t06279.
+Alternatives considered: a class of its own for t08077 and t08078 (a missing resource bundle; :security names the providers' world they
+belong to); recording t04656 at 613's longer limit (612-2 (b) keeps the 600 s threshold of :speed-hang).
