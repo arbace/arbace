@@ -996,6 +996,9 @@
    [:assign #"^codegen: (invalid array assignment|assigning to an array from an initializer list)" "array type is not assignable"]
    [:member #"^codegen: '.*' is not a base of '" "is not a base of"]
    [:member #"^codegen: no member " "no member named in the class"]
+   [:member #"^codegen: invalid use of the nested type '" "invalid use of a nested type"]
+   [:vector #"^codegen: invalid element index .* to '__builtin_shufflevector'" "invalid element index"]
+   [:template-name #"^codegen: invalid use of template-name '" "invalid use of template-name without an argument list"]
    [:member #"^codegen: member of a non-class" "member reference base type is not a structure or union"]
    [:call #"^codegen: missing argument" "too few arguments to function call"]
    [:call #"^codegen: call of a non-function" "called object type is not a function or function pointer"]
@@ -4526,6 +4529,15 @@
                                                                                                             (kind-of (update-in v [:type :qualType] #(str/replace (str %) #"\s*\*\s*$" ""))))))
                                              (kd o))]
                                    (when (= :vector (:k o)) o))))
+                          ;; (cpp-last-g: a vector operand, a vector variable or `*p` of a pointer to one)
+                          vx (fn [e] (let [e (some-> e strip)]
+                                       (if (and (= "UnaryOperator" (:kind e)) (= "*" (:opcode e)))
+                                         (let [d (some-> (first (:inner e)) strip)]
+                                           (when (= "DeclRefExpr" (:kind d))
+                                             (when-let [v (or (get vars (get-in d [:referencedDecl :name])) (get globals (get-in d [:referencedDecl :name])))]
+                                               (let [k (kind-of (update-in v [:type :qualType] #(str/replace (str %) #"\s*\*\s*$" "")))]
+                                                 (when (and (= :vector (:k k)) (re-find #"\*\s*$" (str (get-in v [:type :qualType])))) k)))))
+                                         (let [k (kd e)] (when (= :vector (:k k)) k)))))
                           sty (fn [e] (let [e (strip e)]
                                         (case (:kind e)
                                           ("IntegerLiteral" "CharacterLiteral" "FloatingLiteral") [(str/trim (str (get-in e [:type :qualType]))) true]
@@ -4533,14 +4545,35 @@
                                                           (let [t (str/trim (str/replace (str (get-in d [:type :qualType])) #"\b(?:const|volatile)\b" ""))]
                                                             (when (or (int-type-size t) (float-type-size t)) [t false])))
                                           nil)))]
+                      ;; (cpp-last-g: the manual's "Vector Extensions": in a?b:c with a vector a, "a is an integer vector"; a vector of a
+                      ;; floating type converts to no bool either (no vector converts to a scalar but by a cast), GCC's "could not
+                      ;; convert ... to 'bool'"; and "this syntax is also accepted when one of b or c is a scalar that is then
+                      ;; transformed into a vector", as for a binary operation, where "the transformation happens only if the
+                      ;; scalar could be safely converted to the vector-element type": a floating literal with a fraction into a
+                      ;; vector of an integer type is no safe conversion ([conv.fpint]/1 discards the fraction), GCC's "conversion of
+                      ;; scalar 'double' to vector ... involves truncation"; ext/vector19.C's lines 36-38)
+                      (let [ca (vx cnd)]
+                        (when (and ca (:fl ca)) (report! cnd "could not convert a vector of a floating type to 'bool'")))
+                      (when (or cv (vx cnd))
+                        (let [frac? (fn [e] (let [e (some-> e strip)]
+                                              (when (= "FloatingLiteral" (:kind e))
+                                                (when-let [v (try (Double/parseDouble (str/replace (str (:value e)) #"[fFlL]$" "")) (catch Exception _ nil))]
+                                                  (not= (Math/floor (double v)) (double v))))))]
+                          (doseq [[vv ss] [[b c] [c b]]]
+                            (let [k (vx vv)]
+                              (when (and k (not (:fl k)) (frac? ss))
+                                (report! ss (str "conversion of scalar 'double' to vector of '" (:el k) "' involves truncation")))))))
                       (when cv
                         (let [[tb lb] (sty b) [tc lc] (sty c)]
                           (when (and tb tc)
                             (let [fl? (fn [t] (some? (float-type-size t)))
                                   rank (fn [t] (let [t (str/replace t #"^unsigned |^signed " "")] (case t ("char" "bool" "short" "short int" "char8_t" "char16_t" "wchar_t") 1 ("int" "char32_t") 2 ("long" "long int") 3 ("long long" "long long int") 4 ("__int128") 5 2)))
                                   prom (fn [t] (if (and (not (fl? t)) (< (long (rank t)) 2)) "int" t))
+                                  ;; (cpp-last-g: two operands of the same type give that type, [expr.cond]/7.1, no promotion:
+                                  ;; true?'1':'0' is a char; ext/vector19.C's line 39)
                                   ct (let [b2 (prom tb) c2 (prom tc)]
-                                       (cond (and (fl? b2) (fl? c2)) (if (>= (long (float-type-size b2)) (long (float-type-size c2))) b2 c2)
+                                       (cond (= tb tc) tb
+                                             (and (fl? b2) (fl? c2)) (if (>= (long (float-type-size b2)) (long (float-type-size c2))) b2 c2)
                                              (fl? b2) b2 (fl? c2) c2
                                              (> (long (rank b2)) (long (rank c2))) b2 (< (long (rank b2)) (long (rank c2))) c2
                                              (str/starts-with? b2 "unsigned") b2 :else c2))
