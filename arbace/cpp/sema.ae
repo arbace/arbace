@@ -2348,7 +2348,7 @@
   [e]
   (let [m (str (ex-message e))]
     (boolean (and (checking?)
-                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member)" m)
+                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound)" m)
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
 (declare const-int analyze)
@@ -7517,7 +7517,10 @@
   (boolean (and (checking?) f (or (:constexpr f) (:consteval f))
                 (or (and (not (:body f)) (not (:tbody f)))
                     (when-let [pt *ce-point*]
-                      (let [a (some-> (get-in (:node f) [:range :begin]) loc-of) b (some-> (:begin pt) loc-of)]
+                      ;; (cpp-sema-rest: the point's end, the declaration's initializer: a declaration whose decl-specifiers
+                      ;; define the class, `static constexpr struct S { constexpr S (int); ... } s1 (-1);`, begins before the
+                      ;; constructor it calls but evaluates after it, init/new43.C)
+                      (let [a (some-> (get-in (:node f) [:range :begin]) loc-of) b (some-> (or (:end pt) (:begin pt)) loc-of)]
                         (and (:body f) (:offset a) (:offset b) (= (:file a) (:file b))
                              (or (> (long (:offset a)) (long (:offset b)))
                                  ;; (cpp-sema-const: [class.mem.general]/7, a member function's body inside its class is a
@@ -13573,10 +13576,13 @@
     ;; ill-formed (the run-time check is for the others): GCC's "size of array is negative", cpp0x/new6.C's `new int[-1]`)
     (when (and nexpr (checking?))
       (let [nv (try (analyze ctx nexpr) (catch arbace.lang.ExceptionInfo _ nil))
+            ;; (cpp-sema-rest: its value, a variable's read and a class's converted, [expr.new]/8: init/new43.C's `new char [i1]`
+            ;; of a `static const signed char i1 = -1`, `new char [s1]` of a constexpr object with operator int)
+            nv (when (map? nv) (try (rv (if (abi/class? (abi/unq (or (:ty nv) {}))) (class->scalar ctx nv) nv)) (catch arbace.lang.ExceptionInfo _ nil)))
             nv (when (map? nv) (try (ce-try nv true) (catch Exception _ nil)))]
         (when (and (map? nv) (= :int (:op nv)) (integer? (:v nv)) (neg? (long (:v nv))) (abi/integral? (abi/unq (:ty nv)))
                    (not (contains? abi/unsigned-ns (abi/bn (abi/unq (:ty nv))))))
-          (fail :new-array "size of array is negative (a new-expression's constant bound " (:v nv) ")"))))
+          (throw (ex-info (str "codegen: size of array is negative (a new-expression's constant bound " (:v nv) ")") {:codegen/refused :new-array :cx/node nexpr})))))
     ;; (cpp-indep, the checker: the same of a braced new-initializer with fewer elements than the bound, [dcl.init.aggr]/5.2:
     ;; an element with no initializer copy-initialized from {}, expr/anew7.C's new S[1]{} of `explicit S()`)
     (when (and nexpr (checking?) initn (= "InitListExpr" (:kind initn)) (not= "call" (:initStyle n)))
