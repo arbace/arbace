@@ -11277,6 +11277,11 @@
         (abi/class? tu) (class-init tu src ctx (if (and (empty? src) (= style :value)) :value :direct))
         (empty? src) {:i :zero}
         (= 1 (count src)) (init-for t (first src) ctx :direct)
+        ;; (cpp-sema-rest3, the checker: C++20's parenthesized initialization of an array, [dcl.init.general]/16.5 (P0960R3): the
+        ;; elements copy-initialized from the expression-list in order, as a braced list's without brace elision or the
+        ;; narrowing check -- a mem-initializer's too: init/array28.C's `x(Foo(4), Foo(5))` of `Foo x[2]`)
+        (and (checking?) (>= (long *cxx-year*) 20) (abi/arr? tu) (not-any? #(= :init-list (:op %)) src))
+        (init-for t {:op :init-list :items (vec src) :paren true} ctx :list)
         :else (fail :init "several values for a scalar"))
       (nil? src)
       (cond
@@ -18757,6 +18762,13 @@
                   (h (ex-info (str "codegen: expression is not a constant expression (" m ")") {:codegen/refused :constexpr :cx/node {:range p}}) nil)))
               (throw (ex-info (str "codegen: constinit variable '" (:name v) "' does not have a constant initializer (" m ")")
                               {:codegen/refused :constexpr :cx/node {:range (:cx-range v)}})))
+          ;; (cpp-sema-rest3: a temporary of a non-literal type made by the initializer of a constexpr variable whose own type, a
+          ;; placeholder's deduced one, is not literal: the variable's error alone, [dcl.constexpr]/10 (C++11 /9), GCC's "the type
+          ;; 'const W<A>' of 'constexpr' variable 'w' is not literal" at the variable -- cx-check-constant!'s, which the evaluation
+          ;; had preempted; cpp0x/constexpr-nonlit2.C's `constexpr auto w = make_w(a);`)
+          (and (:cx-constexpr v) (re-find #"^temporary of non-literal type" m) (not (abi/ref? (:ty v))) (cx-non-literal (:ty v)))
+          (throw (ex-info (str "codegen: the type of 'constexpr' variable '" (:name v) "' is not literal (" (cx-non-literal (:ty v)) ")")
+                          {:codegen/refused :constexpr :cx/node {:range (:cx-range v)}}))
           :else (do
             ;; (the variable's own line too, GCC's "in 'constexpr' expansion of" there, an error where the evaluation's
             ;; failure is the variable's: cpp23/constexpr-nonlit6.C)
