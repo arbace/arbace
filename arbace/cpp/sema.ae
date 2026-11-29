@@ -2175,7 +2175,15 @@
     (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e))))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
-                             (not (and (checking?) (:ucls e) (:cls f) (not= (:cls (fnd (:id e))) (:cls f)))))
+                             (not (and (checking?) (:ucls e) (:cls f) (not= (:cls (fnd (:id e))) (:cls f))))
+                             ;; (cpp-sema-rest, the checker: nor one a namespace's using-declaration introduced from another
+                             ;; namespace, which that scope's declaration does not redeclare but conflicts with, [namespace.udecl]/11,
+                             ;; unless both are one C function, [dcl.link]/6: overload/using2.C's `_exit (0)` then ambiguous)
+                             (not (and (checking?) (:cx-using e) (not (:cls f))
+                                       (let [g (fnd (:id e))
+                                             hns (loop [s scope] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))]
+                                         (and g (:scope g) hns (not (identical? (:names (:scope g)) (:names hns)))
+                                              (not (and (= :c (:linkage g)) (= :c (:linkage f)))))))))
                     (:id e)))
           (.get m (case (:kind f) :ctor " ctor" :dtor " dtor" (:name f))))))
 
@@ -2982,9 +2990,15 @@
             (let [us (filter #(and (= :fn (:e %)) (:cx-using %)) (.get ^java.util.HashMap (:names scope) (or nm "")))
                   ;; (a block's function declaration declares its innermost enclosing namespace's, [dcl.meaning.general]/3.5)
                   hns (loop [s home] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))]
-              (when-let [u (some #(let [g (fnd (:id %))] (when (and g hns (same-sig? g f) (:scope g) (not (identical? (:names (:scope g)) (:names hns)))) g)) us)]
-                (throw (ex-info (str "codegen: '" nm "' conflicts with a previous declaration (a using-declaration's)")
-                                {:codegen/refused :redecl :cx/node n})))))
+              ;; (cpp-sema-rest: two declarations of a function of C language linkage of one name in different namespaces declare
+              ;; one function, [dcl.link]/6 (C++23 /7): `using std::exit; extern "C" void exit (int);` no conflict; the conflicting
+              ;; declaration reported and still made, so a call sees both, overload/using2.C's `_exit (0)` ambiguous)
+              (when-let [u (some #(let [g (fnd (:id %))] (when (and g hns (same-sig? g f) (:scope g) (not (identical? (:names (:scope g)) (:names hns)))
+                                                                   (not (and (= :c (:linkage g)) (= :c (:linkage f)))))
+                                                          g)) us)]
+                (let [x (ex-info (str "codegen: '" nm "' conflicts with a previous declaration (a using-declaration's)")
+                                 {:codegen/refused :redecl :cx/node n})]
+                  (if *on-refusal* (*on-refusal* x n) (throw x))))))
         ;; (cpp-sema-ovl, the checker: a namespace-scope declaration of one of GCC's built-in functions, implicitly declared with
         ;; the type the GCC 15.2 manual gives it ("Other Built-in Functions": void __builtin_trap (void); "Built-in Functions for
         ;; Memory Model Aware Atomic Operations": bool __atomic_compare_exchange (type *, type *, type *, bool, int, int), ...), whose
@@ -4675,6 +4689,16 @@
                       (abi/update-cls! (:cls scope) update :inherits-ctors conj bn)
                       (when (checking?) (abi/update-cls! (:cls scope) assoc-in [:cx-inh-nodes bn] n))))
                   (doseq [e es
+                          ;; (cpp-sema-rest, the checker: a function the using-declaration would introduce in conflict with the scope's
+                          ;; own, [namespace.udecl]/11, reported above and not introduced, as GCC drops it: overload/using2.C's `abort
+                          ;; ();` after the conflicting `using std::abort;` no ambiguous call)
+                          :when (not (and (checking?) (not (:cls scope)) (#{:ns :block} (:kind scope)) (not (header-node? n)) (= :fn (:e e))
+                                          (let [g (fnd (:id e))]
+                                            (and g (not (:cls g))
+                                                 (some (fn [o] (and (= :fn (:e o)) (not (:cx-using o)) (not= (:id o) (:id e))
+                                                                    (let [h (fnd (:id o))] (and h (not (:cls h)) (not (:friend-cls h)) (same-sig? g h)
+                                                                                                (not (and (= :c (:linkage g)) (= :c (:linkage h))))))))
+                                                       (.get ^java.util.HashMap (:names scope) (last parts)))))))
                           ;; (cpp-decl2, the checker: a base member hidden by the class's own declared before the using-declaration,
                           ;; [namespace.udecl]/14, cx-udecl-hide!'s rule in the other order)
                           :when (not (and (checking?) (:cls scope) (= :fn (:e e))
@@ -4706,7 +4730,9 @@
                                              (let [g (fnd (:id e))]
                                                (and g (not (:cls g))
                                                     (some (fn [o] (and (= :fn (:e o)) (not (:cx-using o)) (not= (:id o) (:id e))
-                                                                       (let [h (fnd (:id o))] (and h (not (:cls h)) (not (:friend-cls h)) (same-sig? g h)))))
+                                                                       (let [h (fnd (:id o))] (and h (not (:cls h)) (not (:friend-cls h)) (same-sig? g h)
+                                                                                                   ;; (cpp-sema-rest: not one C function, [dcl.link]/6)
+                                                                                                   (not (and (= :c (:linkage g)) (= :c (:linkage h))))))))
                                                           (.get ^java.util.HashMap (:names scope) (last parts)))))))
                                 es)
                           ;; (cpp-sema-misc: a function template the using-declaration introduces, of the name, template-head and

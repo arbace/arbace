@@ -223,6 +223,7 @@
   dependent condition kept typed, {:k :elit}."
   nil)
 
+(declare cx-class-targ)
 (defn- const-entity [scope parts]
   (let [es (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope parts))
         e (first es)]
@@ -244,6 +245,10 @@
                         (abi/floating? (abi/unq (:ty v))))
                    (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
                                    {:codegen/refused :template :cx/sure-drop true}))
+                   ;; (cpp-sema-rest, the checker: a constexpr object of class type in a constant's arithmetic, converted by its
+                   ;; conversion function, [expr.arith.conv] after [over.match.oper]/7: init/new43.C's `[s1 - 3 * 2]`)
+                   (and (sema/checking?) (= 1 (count parts)) (map? (:ty v)) (abi/class? (abi/unq (:ty v))) (:constexpr v))
+                   (or (cx-class-targ scope (symbol (first parts)) abi/long*) (fail :template "not a constant: " (first parts)))
                    (and (:c (:ty v)) (:init v)) (var-value v (sema/const-int (or (:def-scope v) scope) (:init v)))
                    ;; (queue 514, the checker: a function parameter is never a constant expression, [expr.const]/10: a template
                    ;; argument naming one, a sure failure of the template's deduction, other/ptrmem10.C's `foo<C,m>`)
@@ -7356,7 +7361,11 @@
 (reset! sema/hooks
         {:declare declare-template
          :template-id template-id
-         :const-bound (fn [scope f] (let [v (const-form scope f)] (if (map? v) v (long v))))
+         :const-bound (fn [scope f] (let [v (or ;; (cpp-sema-rest, the checker: an array bound a converted constant expression of type
+                                                 ;; std::size_t, [dcl.array]/1, [expr.const]/12: a variable of class type converted by
+                                                 ;; its conversion function, cx-class-targ's, init/new43.C's `new char [2][s3]`)
+                                                 (when (sema/checking?) (cx-class-targ scope f abi/ulong*))
+                                                 (const-form scope f))] (if (map? v) v (long v))))
          :call-candidates (fn [ctx callee args] (when (or (seq (:tmpls callee)) (and (not (:obj callee)) (:name callee))) (call-candidates ctx callee args)))
          :tiebreak tiebreak
          :ctad ctad
