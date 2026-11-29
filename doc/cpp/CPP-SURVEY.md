@@ -14953,3 +14953,98 @@ an array bound -- and the control's pair; 1 min 26 s): 3 gained, 0 lost, the dg 
 must. The locations (`949cb93bc`): the native parse in diag's mode (full headers) of a 582-file sample of the own corpus (seeded,
 13%), each result printed and hashed (SHA-256, identity hashes masked) on the branch and on mac/next `72886d176`: 564 equal, 18 (the
 coroutines files and other deep results) overflowing the printer's stack on both trees; no dg run needed for it.
+
+## As built: cpp-last-h, the hardest of the last counted read rows and the checks' walks (2026-11-29; branch `cpp-last-h-1129` from mac/cpp-int6-1129 `5f890d636`)
+
+One of four agents over C++'s last counted read rows (independence 0.9988); this one template/show-template-tree-3.C,
+cpp0x/initlist-opt1.C, cpp0x/enum11.C, cpp26/pack-indexing15.C and parse/limits-initializer1.C. Each rule from the standard's
+text, the checker's alone:
+
+- A constrained placeholder parameter's default argument of class type (cpp26/pack-indexing15.C, `8196322d3`): `template<class T,
+  C<T> auto = A{}> struct Set {};` and `Set<float>`: the default is the argument ([temp.arg.general]/9), the parameter's type is
+  deduced from it as from a written argument ([temp.arg.nontype]/1 with [dcl.type.auto.deduct]/2: A, its cv-qualifiers dropped),
+  and the immediately-declared constraint of the type-constraint for that type, `C<A, float>`, must be satisfied
+  ([dcl.type.auto.deduct]/2, [temp.param]/4): `sizeof(float) == 1` is false, GCC's "placeholder constraints not satisfied" at the
+  template-id. template.ae's cx-placeholder-default-check!, in complete-args' value branch before the default is evaluated (whose
+  class value is no number: a non-sure refusal, as before, for Set<bool>); a doubt leaves it alone.
+- An operator of enumerators in a template argument's text (cpp0x/enum11.C, `8196322d3`): eval-text had folded `A::Mask | B::Mask`
+  with the built-in `|` alone. [over.match.oper]/2-3: an operand of enumeration type makes the non-member operator functions found
+  by unqualified lookup and argument-dependent lookup candidates beside the built-in ones, function templates by deduction and
+  substitution ([temp.over]/1); [basic.lookup.argdep]/3.3: an enumeration's associated namespace is its innermost enclosing
+  namespace, its class too when a member; [temp.dep.candidate]: for a dependent operand the lookup at the point of instantiation.
+  eval-text now knows an operand that is an enumerator's name alone with its enumeration type (enum-primary) and resolves a binary
+  operator on two such operands by sema's operator-call (template.ae's enum-operator, the selected function's call evaluated; the
+  built-in operator when none is viable), under sema's *op-adl-enum-tmpls*, which adds the operator templates ADL finds through
+  the enumerations (adl-enum-templates). In enum11.C operator| (Foo, Foo)'s return type needs `Foo::<enum> | Foo::<enum>`, whose
+  candidate is operator| itself with A = B = the enumeration, whose return type needs the same substitution again: an infinite
+  recursion of instantiations ([temp.inst]/17, -ftemplate-depth=10), the existing depth-fatal! of instantiate-fn, reported at the
+  template's declaration (line 7) while the text has no node of its own. Beside it, `constexpr int operator|(Foo::E, Foo::E)` now
+  gives `Pair<A::Mask | A::Mask>` its value, where the built-in fold had made a false "no viable function".
+- A main-file call's own "no viable function" located at the call (template/show-template-tree-3.C, `145995095`): the refusal of
+  `takes_vf (vector<double> ())` was sure but located where the analysis of the candidates' conversions last stood, in
+  <ext/alloc_traits.h> (the parameter class's constructors considered for the argument's implicit conversion sequence,
+  [over.best.ics]/4, [over.match.copy], instantiate nodes of the header), and dropped as a header's; [over.match.general]/3 makes the
+  call ill-formed, GCC's error at the call. sema.ae's cx-call-refusal-at, around a CallExpr's analyze-call: an :overload refusal
+  "no viable function among" with no node of its own, the position in a system header, the call in the main file: at the call. Both
+  of test()'s calls (lines 25 and 31) are reported; the "false refusal" the brief names was this location, not a mis-resolved header
+  construct.
+- A deleted function the main file declares, called in a system header's instantiated function (cpp0x/initlist-opt1.C,
+  `ac22b6256`): `std::list<A> v = {1,2,3};` with `A(const A&) = delete;`: list's initializer-list constructor copies the list's
+  const elements ([dcl.init.list]/5) by the allocator's construct, whose new-expression selects A's deleted copy constructor; the
+  definition is instantiated for the program ([temp.inst]/5) and refers to a deleted function ([dcl.fct.def.delete]/2): an error in
+  that header, GCC's "use of deleted function" (the test's line-0 dg-error "deleted|construct_at"). sema.ae's resolve-overload*,
+  where CX12 already trusts the deleted choice: when the function is explicitly deleted in the main file and the position is a
+  system header's, not in a substitution, a constraint, a template definition's hypothetical instantiation or an implicit member's
+  definition, the refusal carries :cx/header-error, diag's line-0 error.
+
+The checks' walks (`b9d300a5b`), every check's results the same:
+
+- walk-root-kinds: the walk cache's entries indexed by kind once a unit (:by-kind), and walk-kinds at the unit's root replays only the
+  entries of its kinds, each with its parent and *params*; 132 walk-nodes calls whose function acts at named kinds alone (a `when`
+  or `case` on the node's kind, with a nil default, any conjunct before the kind's free of side effects) made walk-kinds,
+  mechanically by that rule; at a subtree walk-kinds prunes by the kind index as before.
+- The custom recursive walks guarded by the kind index (reaches-fn): musttail (ReturnStmt), constexpr-redecls (DeclStmt), co-nodes
+  and first-co (the co_ kinds), returns-in (ReturnStmt), uninit-consts' template-variable walk (VarDecl), fallthroughs
+  (AttributedStmt; its declined-construct scan only where the index holds a NativeDecline), flexible-arrays' initialization walk.
+- kind-index's pseudo-kinds: "_undecl" (a node with :_undecl or :_undecl-db, undeclared's) and "_builtin" (a DeclRefExpr naming a
+  __builtin_, builtin-values').
+- Walks that cannot report skipped: unavailable (no unavailable type, value, member or lambda), immediate-addresses (no consteval
+  function, so no escalation), name-independent-uses (no declaration named _), operand-types (no vector_size attribute: its
+  conditional, binary and compound-assignment operators report vector operands alone), flexible-arrays (no record with a flexible
+  array member), vla-types (no function template, no DeclRefExpr walked); type-exprs' walk of the unit and the decltypes split so
+  that the cache replays the unit; memos in operand-types (a declaration's kind) and builtin-values (a name's judgment).
+
+Measured (the worktree's .tmp/p; interpreted on stage 0, the read's GOMEMLIMIT=2500MiB and GOMAXPROCS=4 unless named):
+
+- The walks: a scaled copy of parse/limits-initializer1.C at 2^16 operands (196,617 nodes), the whole own read 164.8 s at the base
+  (`145995095`) and 91.2 s at `b9d300a5b` (parse 40 s and 39 s, sema 21 s and 20 s, the checks above 200 ms 75.7 s and 11.7 s, of
+  which constexpr-bodies' first call is a constant 10 s); the checks alone (no sema) at 2^14 operands 31.9 s and 12.3 s. The full
+  file at the base, with no memory pressure (GOMEMLIMIT=6GiB): parse 177 s, sema 83 s, the checks 350 s (coroutine-rules,
+  flexible-arrays, uninit-consts, musttail, constexpr-redecls each about 20 s). A compiled profile at 2^16 (the gate executable of
+  9cbc398c2, a worktree at that commit): the checks 11.6 s of 51 s, the walks' replays and recursions most of them, the collector
+  about a fifth.
+- template/show-template-tree-3.C alone: 98.7 s (2 min 27 s before; type-exprs' 9 s is the walk cache's one-time build).
+- Identical results: the 160 checks of a seeded 300-file sample of the own corpus (seed 20261129), each file parsed in diag's mode
+  and each check's results printed and hashed (SHA-256, identity hashes masked), at `145995095` and `b9d300a5b`: 300 of 300 equal
+  (71 files with check diagnostics); the sum of the files' times 265 s and 216 s. The same digest on the 2^14 copy at each step.
+- parse/limits-initializer1.C whole, at `b9d300a5b`, interpreted at the read's settings: 574.8 s (parse 253 s, sema 187 s -- the
+  collector's at 2500MiB, 83 s without the limit --, the checks above 200 ms 115 s, of which type-exprs' 20 s is the walk cache's
+  build and undeclared's 17 s the kind index's and its names' replay; unexpanded-packs 10.7 s and read-only-modify 8.6 s the largest
+  walks left), peak RSS 3.4 GB.
+
+Checks (the worktree's .tmp/bin: dm, a file's diagnostics; reg, a dg-error run of `--front native --only LIST`, 4 threads under the
+heavy lock, compared with the record by cmp; chash, the checks' results hashed): b1 at `ac22b6256`, 52 files (the four candidates,
+the recorded passes the rules reach -- a placeholder parameter with a default, an operator function with an enumeration, a
+diagnosed call with a standard header, a deleted function with a header -- and the control's pair), 4 min 18 s: 4 gained, 0 lost,
+the dg negative control (dr2082-vs-dr1423) failing as it must. The walks by the 300-file digest above, no dg run of its own. 4 rows in
+test/cpp/sema-pass-last-h.txt.
+
+Rows left and why:
+
+- parse/limits-initializer1.C: interpreted it stays past the 300 s cap whatever the checks cost (its parse alone 253 s at 2500MiB);
+  compiled, the base measured 236 s with no limit (cpp-tmpl-c, the checks about a fifth to a quarter of it by the 2^16 profile), and
+  the checks' share is now about a third of what it was interpreted (350 s to 115 s), so the compiled read should come to about
+  200 s with no limit; at 2500MiB the collector's share is not measured compiled. Left to the integration's run after the re-seed;
+  not claimed.
+
+No n/a candidates.
