@@ -18,7 +18,7 @@
             [arbace.repr.cpp.sema :as sema]
             [arbace.repr.cpp.skim :as skim]
             [arbace.string :as str]
-            [arbace.cpp.nfc :as nfc])
+            [arbace.cpp.nfc :as nfc] [arbace.cpp.uname :as uname])
   (:import [arbace.repr.c.lex Tok CFile]
            [arbace.repr.cpp.scope Scope]
            [java.util ArrayList HashMap HashSet]))
@@ -87,11 +87,13 @@
   the same one written in UTF-8 are one name ([lex.name]/1, P1949R7; clang's IdentifierInfo, GCC's), cpp23/normalize7.C's
   `\\u00c0` and `À`."
   ^String [^String s]
-  (str/replace s #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})"
-               (fn [[_ a b]]
-                 (let [cp (Long/parseLong ^String (or a b) 16)]
-                   (if (or (> cp 0x10FFFF) (<= 0xD800 cp 0xDFFF))
-                     (or a b)
+  ;; (cpp-read-tail5: C++23's named-universal-character too, \\N{NAME} as the character it names, arbace.cpp.uname; one that names
+  ;; none stays as written, lexical-diags!'s error)
+  (str/replace s #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})|\\N\{([A-Z0-9 -]+)\}"
+               (fn [[w a b nm]]
+                 (let [cp (if nm (uname/lookup nm) (Long/parseLong ^String (or a b) 16))]
+                   (if (or (nil? cp) (> (long cp) 0x10FFFF) (<= 0xD800 (long cp) 0xDFFF))
+                     (if nm w (or a b))
                      (String. (.getBytes (String. (Character/toChars (int cp))) "UTF-8") "ISO-8859-1"))))))
 
 (defn tokens
@@ -9374,13 +9376,18 @@
   a surrogate, a control or basic character (below U+00A0; $ GCC's extension before C++26, where it is basic), or a
   bidirectional control (not XID_Continue), in cpplib's words; or nil."
   [^String s ^long year]
-  (some (fn [[u h4 h8]]
-          (let [v (Long/parseLong (or h4 h8) 16)]
-            (cond (<= 0xD800 v 0xDFFF) (str u " is not a valid universal character")
+  (some (fn [[u h4 h8 nm]]
+          ;; (cpp-read-tail5: C++23's named-universal-character, [lex.universal.char]/3: an n-char-sequence that is no character's
+          ;; name nor one of its aliases of type control, correction or alternate makes the program ill-formed, GCC's
+          ;; "\\N{NON-EXISTENT CHAR} is not a valid universal character", cpp23/named-universal-char-escape1.C; one that names a
+          ;; character is judged as that character's \\U is)
+          (let [v (if nm (uname/lookup nm) (Long/parseLong (or h4 h8) 16))]
+            (cond (nil? v) (str u " is not a valid universal character")
+                  (<= 0xD800 (long v) 0xDFFF) (str u " is not a valid universal character")
                   (or (and (< v 0xA0) (not (and (= v 0x24) (< year 2026))))
                       (<= 0x202A v 0x202E) (<= 0x2066 v 0x2069) (= v 0x200E) (= v 0x200F))
                   (str "universal character " u " is not valid in an identifier"))))
-        (re-seq #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})" s)))
+        (re-seq #"\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})|\\N\{([A-Z0-9 -]+)\}" s)))
 
 (defn- char-literal-error
   "Round 54, fifth pass: what is wrong with a character literal token `s` (or a string literal's, `str?`) at the standard's
@@ -9450,6 +9457,16 @@
                   (recur (+ j 3) "pedantic: delimited escape sequences are only valid in C++23" hex)
                   (and (= c \o) (not (and (< (+ j 2) n) (= \{ (.charAt body (int (+ j 2)))))))
                   (recur (+ j 2) "pedantic: unknown escape sequence" hex)
+                  ;; (cpp-read-tail5: [lex.universal.char]/3, an n-char-sequence that names no character nor an alias of type control,
+                  ;; correction or alternate, ill-formed: GCC's error "\\N{...} is not a valid universal character", before C++23
+                  ;; too, where GCC takes the escape with its pedwarn; an unterminated one GCC's "'\\N{' not terminated with '}'
+                  ;; after \\N{...}")
+                  (and (= c \N) (< (+ j 2) n) (= \{ (.charAt body (int (+ j 2))))
+                       (let [e (.indexOf body "}" (int (+ j 3)))] (or (neg? e) (nil? (uname/lookup (subs body (+ j 3) e))))))
+                  (let [e (.indexOf body "}" (int (+ j 3)))]
+                    (if (neg? e)
+                      (str "'\\N{' not terminated with '}' after " (subs body j))
+                      (str (subs body j (inc e)) " is not a valid universal character")))
                   (and (= c \N) (< year 2023) (< (+ j 2) n) (= \{ (.charAt body (int (+ j 2))))) (recur (+ j 3) (or named true) hex)
                   (and (= c \x) bits (< (+ j 2) n) (not= \{ (.charAt body (int (+ j 2)))))
                   (let [k (loop [k (+ j 2)] (if (and (< k n) (>= (Character/digit (.charAt body (int k)) 16) 0)) (recur (inc k)) k))
