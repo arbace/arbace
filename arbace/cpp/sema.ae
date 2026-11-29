@@ -2709,6 +2709,22 @@
    "__atomic_exchange" [abi/void nil] "__atomic_thread_fence" [abi/void nil] "__atomic_signal_fence" [abi/void nil]})
 
 (declare copy-ctor? class-like-members)
+
+(defn- cx-xobj-lambda-check!
+  "cpp-read-tail3 (the checker): [expr.prim.lambda.closure]/5, a lambda with a lambda-capture whose call operator (a template's
+  specialization among them) has an explicit object parameter of a type neither the closure type, a class derived from it, nor a
+  reference to such: ill-formed, in a specialization a substitution failure (GCC's \"a lambda with captures may not have an explicit
+  object parameter of an unrelated type\", its explanation at the lambda); cpp23/explicit-obj-lambda11.C."
+  [cid o]
+  (let [c (abi/cls cid)]
+    (when (and (:lambda c) (:cx-has-capture c) (map? o) (not (re-find #":k :(auto|dep|tparam|tdep|tspec)" (pr-str o))))
+      (let [u (abi/unq (if (abi/ref? o) (:to o) o))
+            oid (when (abi/class? u) (:id u))]
+        (when-not (and oid (or (= oid cid) (abi/derived-from? oid cid)))
+          (throw (ex-info "codegen: a lambda with captures may not have an explicit object parameter of an unrelated type"
+                          (cond-> {:codegen/refused :template :cx/sure-drop true :cx/subst true}
+                            (:cx-lambda-node c) (assoc :cx/node (:cx-lambda-node c))))))))))
+
 (defn- declare-fn!
   "A function, method, constructor or destructor declaration (or definition) in `scope`; out-of-line definitions join
   their declaration. One whose trailing requires-clause is not satisfied is not declared (nil; P14 (b), G4)."
@@ -2812,7 +2828,18 @@
         ;; implicit object one with that ref-qualifier and cv ([over.match.funcs]/4: the same object parameter), the
         ;; parameter's type kept for the mangling (Itanium's H <prefix> <name> E with it first among the parameters);
         ;; explicit-obj-default2.C's defaulted assignments. By value, deduced (this auto&&) or named in a body: refused
-        xobj (when (and cid (:isExplicitObjectParameter (first pn)))
+        ;; (cpp-read-tail3, the checker: an explicit object parameter of another type than a reference to a class -- by value,
+        ;; `this auto` deduced as the closure or substituted as int, or a reference to a non-class type -- the member function
+        ;; kept with every parameter and called as a static one on its object as the first argument ([over.match.funcs.general]/4:
+        ;; the implied object argument matched against the explicit object parameter by an ordinary implicit conversion
+        ;; sequence, a user-defined one among them, [over.best.ics]; resolve-overload*, analyze-call, method-call); a lambda's with
+        ;; a lambda-capture of a type neither the closure, a class derived from it nor a reference to such, the substitution's
+        ;; failure ([expr.prim.lambda.closure]/5), cx-xobj-lambda-check!)
+        xobj-stat (when (and (checking?) cid (:isExplicitObjectParameter (first pn)))
+                    (let [o (first (:ps ty))]
+                      (cx-xobj-lambda-check! cid o)
+                      (when-not (and (abi/ref? o) (abi/class? (abi/unq (:to o)))) o)))
+        xobj (when (and cid (:isExplicitObjectParameter (first pn)) (not xobj-stat))
                (let [o (first (:ps ty))]
                  (when-not (and (abi/ref? o) (abi/class? (abi/unq (:to o)))
                                 (or (= cid (:id (abi/unq (:to o))))
@@ -2934,7 +2961,7 @@
         tags (not-empty (vec (sort (distinct (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"abi_tag" "__abi_tag__"} (:_gnu a)))
                                                            [_ t] (re-seq #"\"([^\"]*)\"" (str (:_arg a)))]
                                                        t)))))
-        f (cond-> f xobj (assoc :xobj xobj) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e))
+        f (cond-> f xobj (assoc :xobj xobj) xobj-stat (assoc :xobj-static true :static true :cq false :refq nil) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e))
         ;; (CX12, the checker: a deletion the program wrote, a call of which it diagnoses; a volatile member function)
         f (cond-> f (checking?) (assoc :deleted-sure (boolean (:explicitlyDeleted n)) :vq (method-volatile? (or qt ""))
                                        :access (when cid *member-access*)
@@ -8476,6 +8503,22 @@
                  (every? #(let [r (:ret (:ty (fnd %)))] (and (map? r) (not (has-auto? r)) (not (dt-dependent? r)))) sp))
         (fail :overload "no matches converting function '" (or (some-> (first sp) fnd :name) "") "' to the pointer's function type")))))
 
+(defn- cx-fnaddr-ambiguous!
+  "cpp-sema-ovl (the checker, cpp-read-tail3 its own function): an overload set `e` converted to the pointer to function type `t`."
+  [e t]
+  (when (and (checking?) (= :fnset (:op e)) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))) (>= (count (:tmpls e)) 2))
+    (let [ft (:to (abi/unq t))
+          same? #(let [g (fnd %)] (and (not (and (:cls g) (not (:static g))))
+                                       (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft))) (= (abi/unq (:ret (:ty g))) (abi/unq (:ret ft)))))]
+      (when (and (not-any? same? (:fns e)) (:fnaddr-specs @hooks) (:tiebreak @hooks))
+        (let [sp (distinct (filter same? (try ((:fnaddr-specs @hooks) e ft) (catch arbace.lang.ExceptionInfo _ nil))))
+              sp (vals (into {} (map (fn [f] [(:tid (:tinst (fnd f))) f]) sp)))
+              tb (:tiebreak @hooks)
+              n (count (:ps ft))]
+          (when (and (>= (count sp) 2) (every? #(:tid (:tinst (fnd %))) sp)
+                     (not-any? (fn [a] (every? #(or (= a %) (tb a % n)) sp)) sp))
+            (fail :overload "ambiguous call (converting the overloaded function to a pointer to function: " (count sp) " templates' specializations, none more specialized)")))))))
+
 (defn convert-scalar
   "The standard conversion of the prvalue `e` to the scalar type `t` (implicit or, with `explicit?`, a cast's)."
   [e t explicit?]
@@ -8490,18 +8533,9 @@
   ;; (cpp-sema-ovl, the checker: [over.over]/3-5, no non-template function of the set of the target's type, and specializations of
   ;; two or more of its templates deduced for it of which partial ordering ([temp.func.order]) makes none the most specialized:
   ;; GCC's "converting overloaded function 'f' to type ... is ambiguous", template/overload10.C)
-  (when (and (checking?) (= :fnset (:op e)) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))) (>= (count (:tmpls e)) 2))
-    (let [ft (:to (abi/unq t))
-          same? #(let [g (fnd %)] (and (not (and (:cls g) (not (:static g))))
-                                       (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft))) (= (abi/unq (:ret (:ty g))) (abi/unq (:ret ft)))))]
-      (when (and (not-any? same? (:fns e)) (:fnaddr-specs @hooks) (:tiebreak @hooks))
-        (let [sp (distinct (filter same? (try ((:fnaddr-specs @hooks) e ft) (catch arbace.lang.ExceptionInfo _ nil))))
-              sp (vals (into {} (map (fn [f] [(:tid (:tinst (fnd f))) f]) sp)))
-              tb (:tiebreak @hooks)
-              n (count (:ps ft))]
-          (when (and (>= (count sp) 2) (every? #(:tid (:tinst (fnd %))) sp)
-                     (not-any? (fn [a] (every? #(or (= a %) (tb a % n)) sp)) sp))
-            (fail :overload "ambiguous call (converting the overloaded function to a pointer to function: " (count sp) " templates' specializations, none more specialized)"))))))
+  (cx-fnaddr-ambiguous! e t)
+  ;; (cpp-read-tail3: and the address of such a set, `&S::operator()`, :fnaddr of its :set)
+  (when (and (checking?) (= :fnaddr (:op e)) (= :fnset (:op (:set e)))) (cx-fnaddr-ambiguous! (:set e) t))
   (let [e (if (and (= :fnset (:op e)) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
             (if-let [f (fn-matching e (:to (abi/unq t)))]
               {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
@@ -8512,7 +8546,14 @@
         e (if-let [f (when (and (= :fnaddr (:op e)) (:set e) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
                        (or (fn-matching (:set e) (:to (abi/unq t)))
                            ;; (cpp-sema-misc: none of it, surely, cx-fnaddr-sure-miss!)
-                           (do (when (= :fnset (:op (:set e))) (cx-fnaddr-sure-miss! (:set e) (:to (abi/unq t)))) nil)))]
+                           (do (when (= :fnset (:op (:set e))) (cx-fnaddr-sure-miss! (:set e) (:to (abi/unq t))))
+                               ;; (cpp-read-tail3, the checker: every template of the set surely without a specialization of
+                               ;; the target's type, template.ae's fnaddr-sure-none?, the set no non-template function: GCC's
+                               ;; "no matches converting function"; cpp23/explicit-obj-lambda11.C's `&decltype(f)::operator()`)
+                               (when (and (checking?) (= :fnset (:op (:set e))) (empty? (:fns (:set e)))
+                                          (when-let [h (:fnaddr-sure-none? @hooks)] (h (:set e) (:to (abi/unq t)))))
+                                 (fail :overload "no matches converting function '" (or (:name (:set e)) "") "' to the pointer's function type"))
+                               nil)))]
             {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
             e)
         e (if (= :mptr-fnset (:op e))
@@ -9203,10 +9244,13 @@
         cands (map first cs)
         viable (for [[cid args obj prefix] cs
                      :let [f (fnd cid)
-                           ps (:ps (:ty f))
+                           ;; (cpp-read-tail3, the checker: an explicit object member function kept static, :xobj-static: its object
+                           ;; argument matched against its first parameter, the rest against the arguments, declare-fn!)
+                           xo (when (and obj (:xobj-static f) (seq (:ps (:ty f)))) (ics obj (first (:ps (:ty f)))))
+                           ps (if (and obj (:xobj-static f)) (vec (rest (:ps (:ty f)))) (:ps (:ty f)))
                            nreq (- (count ps) (count (filter some? (take-last (count ps) (concat (repeat (count ps) nil) (:defaults f))))))
                            n (count args)]
-                     :when (and (>= n nreq) (or (<= n (count ps)) (:va (:ty f))) (trailing-ok? f))
+                     :when (and (>= n nreq) (or (<= n (count ps)) (:va (:ty f))) (trailing-ok? f) (or (not (and obj (:xobj-static f))) xo))
                      :let [convs (map-indexed (fn [i a] (if (< i (count ps)) (ics a (nth ps i)) {:rank 4})) args)
                            ;; the implicit object parameter: a const method takes a const object, a non-const prefers a non-const one
                            oc (if (and obj (:cls f) (not (:static f)) (not= :ctor (:kind f)))
@@ -9240,7 +9284,8 @@
                                     mc (or ucls (:cls f))]
                                 (if (and oid (not= oid mc) (abi/derived-from? oid mc))
                                   (assoc oc :rank 2 :d2b [oid mc])
-                                  oc))]
+                                  oc))
+                           oc (if xo xo oc)]
                      :when (and oc (every? some? convs))]
                  ;; (a member operator's object is the first operand, a non-member's first operand its first argument:
                  ;; `prefix` false)
@@ -12487,9 +12532,14 @@
 
 (declare cx-immediate-call! cx-immediate-eval!)
 
+(declare fn-call)
+
 (defn- method-call
   "A call of the method `fid` on the object glvalue `obj` with the typed arguments."
   [ctx fid obj args virtual-ok]
+  (if (and (:xobj-static (fnd fid)) obj)
+    ;; (cpp-read-tail3: an explicit object member function kept static, its object the first argument, declare-fn!)
+    (fn-call ctx fid (cons obj args))
   (let [f (fnd (deduced! fid))
         _ (cx-nx-needed! f)
         _ (cx-immediate-call! ctx f)
@@ -12499,7 +12549,7 @@
     ;; cpp2a/consteval-memfn1.C's `s.size(-1)` whose body throws)
     (cx-immediate-eval! ctx f
       {:op :call :fn fid :obj o :args (call-args f args ctx) :virtual (and virtual-ok (:virtual f) (not (:static f)))
-       :ty (abi/non-ref (:ret (:ty f))) :cat (let [r (:ret (:ty f))] (case (:k r) :ref :lv :rref :xv :pr))})))
+       :ty (abi/non-ref (:ret (:ty f))) :cat (let [r (:ret (:ty f))] (case (:k r) :ref :lv :rref :xv :pr))}))))
 
 (defn- cx-immediate-call!
   "CP310 (b), the checker: an immediate invocation ([expr.const]/16: a call of an immediate function outside one) is a
@@ -13107,9 +13157,11 @@
                {:op :int :v 0 :ice true :ty abi/bool* :cat :pr}
                (= std-builtin :addr) (let [e (first args)] {:op :addr :e e :ty (abi/ptr (:ty e)) :cat :pr})
                :else
-             (if (and (:cls f) (not (:static f)))
-               (method-call ctx fid obj args (not (:qualified callee)))
-               (fn-call ctx fid args))))
+             (cond
+               ;; (cpp-read-tail3: an explicit object member function kept static, its object the first argument)
+               (and (:xobj-static f) obj) (fn-call ctx fid (cons obj args))
+               (and (:cls f) (not (:static f))) (method-call ctx fid obj args (not (:qualified callee)))
+               :else (fn-call ctx fid args))))
     (let [p (rv callee)
           ft (let [t (abi/unq (:ty p))] (if (abi/ptr? t) (:to t) t))]
       ;; (queue 526, the checker: a callee whose type the slice left undeduced or dependent -- a class template's
@@ -14366,7 +14418,9 @@
         cs (new-scope :class (:scope ctx) :cls id :path (conj path [:cls id]) :internal (not inline?))
         t {:k :class :id id}
         _ (swap! abi/*classes* assoc id (cond-> {:id id :name nil :mname nil :dollar-key (when-not ul? [:fn (:fn-id ctx)]) :path path :scope cs :fields [] :bases [] :outer (:scope ctx) :lambda true}
-                                          (and (checking?) (:range n)) (assoc :cx-lambda-node {:range (:range n)})))
+                                          (and (checking?) (:range n)) (assoc :cx-lambda-node {:range (:range n)})
+                                          ;; (cpp-read-tail3: a lambda-capture written, cx-xobj-lambda-check!)
+                                          (and (checking?) (not (str/blank? intro))) (assoc :cx-has-capture true)))
         ;; the call operator template, declared in the closure as a member template is (the :declare hook)
         _ (let [h (or (:declare @hooks) (fail :generic-lambda "a generic lambda without templates"))]
             (h cs (cond-> {:kind "FunctionTemplateDecl" :name "operator()" :inner (conj tps pattern) :_b (:_b n)}

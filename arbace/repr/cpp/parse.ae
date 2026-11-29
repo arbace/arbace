@@ -2493,7 +2493,12 @@
         (if qn
           (if (or (type-ent? (:ent qn)) (and (is? p "(") false))
             (construct-node p b {:t :n :s (name-str p qn) :ent (:ent qn)} false)
-            (node p "DeclRefExpr" b (:e qn) {:referencedDecl {:name (or (:s (peek (:parts qn))) "")}}))
+            ;; (cpp-read-tail3: its written parts as a plain qualified name's, an operator's name among them: `&decltype(f)::operator()`,
+            ;; cpp23/explicit-obj-lambda11.C; the name had been "")
+            (let [lp (peek (:parts qn))]
+              (node p "DeclRefExpr" b (:e qn) (merge (written-name p qn)
+                                                     {:_ent (:ent qn)
+                                                      :referencedDecl {:name (or (:s lp) (when (:op lp) (if (re-find #"^[a-z]" (:op lp)) (str "operator " (:op lp)) (str "operator" (:op lp)))) "")}}))))
           (do (seek! p save)
               (let [ty (parse-type-specs p :expr)]
                 (if (or (is? p "(") (is? p "{")) (construct-node p b ty false) (perr p "decltype"))))))
@@ -9006,6 +9011,15 @@
                           (let [a0 (ix p)] (attr-nodes p) (some #(contains? #{"unavailable" "__unavailable__"} (ts (tok-at p %))) (range a0 (ix p)))))
             pi0 (ix p)
             pl (when (is? p "(") (adv! p) (binding [*param-depth* 0 *auto-params* nil *lambda-params* true] (parse-param-list p)))
+            ;; (cpp-read-tail3: [expr.prim.lambda.closure]/5, a lambda with a lambda-capture whose explicit object parameter's type
+            ;; is neither the closure type, a class derived from it, nor a reference to such: one written with no placeholder and
+            ;; outside a template (so no name of the closure type, which its own declaration cannot write) is ill-formed, GCC's
+            ;; "a lambda with captures may not have an explicit object parameter of an unrelated type"; cpp23/explicit-obj-lambda11.C;
+            ;; a placeholder's, deduced or substituted, the checker's, sema's cx-xobj-lambda-check!)
+            _ (when (and pl (not (t= (tok-at p (inc b)) "]")) (not (skim? p)) (main-tok? p b) (not (in-template? p)))
+                (when-let [xp (first (filter :isExplicitObjectParameter (:params pl)))]
+                  (when-not (re-find #"\bauto\b|\bdecltype\b" (str (get-in xp [:type :qualType])))
+                    (soft-diag! p b "a lambda with captures may not have an explicit object parameter of an unrelated type"))))
             ;; (cpp-indep2: [dcl.fct]/2 for a lambda's parameters too: a parameter of type cv void other than a lone unnamed
             ;; `(void)`, GCC's "invalid use of type 'void' in parameter declaration" (cv-qualified: "invalid use of cv-qualified type
             ;; 'const void' in parameter declaration"), at it; cpp0x/lambda/lambda-ice5.C, lambda-ice21.C)

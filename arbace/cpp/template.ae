@@ -2729,6 +2729,29 @@
              :when fid]
          fid)))
 
+(defn fnaddr-sure-none?
+  "cpp-read-tail3 (the checker): whether no function template of the overload set `e` surely has a specialization of the function
+  type `ft` ([over.over]/2 with [temp.deduct.funcaddr]): for each, its parameter count other than ft's (no pack among them), or its
+  deduction from ft giving a specialization of another type, or a substitution that surely fails (a :cx/sure-drop refusal: an
+  explicit object parameter of a capturing lambda deduced as an unrelated type, sema's cx-xobj-lambda-check!). Nil when one may."
+  [e ft]
+  (boolean
+   (and (sema/checking?) (seq (:tmpls e)) (nil? (:targs-text e))
+        (every? (fn [tid]
+                  (let [t (tmpl tid)
+                        sig (try (sym-sig t) (catch arbace.lang.ExceptionInfo _ nil))]
+                    (and sig (not (:va sig)) (not-any? #(= :pack-exp (:k %)) (:ps sig)) (not-any? :pack (:params t))
+                         (or (not= (count (:ps sig)) (count (:ps ft)))
+                             (let [b (atom {})
+                                   aret? (= :auto (:k (abi/unq (:ret sig))))]
+                               (when (every? true? (map (fn [P A] (deduce-by-type-match b tid P A #{} :none))
+                                                        (if aret? (:ps sig) (cons (:ret sig) (:ps sig))) (if aret? (:ps ft) (cons (:ret ft) (:ps ft)))))
+                                 (when-let [a (finish-deduction t @b)]
+                                   (try (let [g (sema/fnd (instantiate-fn tid a))]
+                                          (and g (not= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft)))))
+                                        (catch arbace.lang.ExceptionInfo x (boolean (:cx/sure-drop (ex-data x))))))))))))
+                (:tmpls e)))))
+
 (defn fnaddr-explicit-specs
   "cpp-p2564 (the checker): the specializations an overload set's template-id names with no target type (`auto p = &f<int>;`,
   [over.over]/3 with [temp.arg.explicit]/4): each template whose arguments the written ones give all, defaults filling the rest."
@@ -2741,6 +2764,29 @@
                             (catch arbace.lang.ExceptionInfo _ nil))]
              :when fid]
          fid)))
+
+(defn fnaddr-sure-none?
+  "cpp-read-tail3 (the checker): whether no function template of the overload set `e` surely has a specialization of the function
+  type `ft` ([over.over]/2 with [temp.deduct.funcaddr]): for each, its parameter count other than ft's (no pack among them), or its
+  deduction from ft giving a specialization of another type, or a substitution that surely fails (a :cx/sure-drop refusal: an
+  explicit object parameter of a capturing lambda deduced as an unrelated type, sema's cx-xobj-lambda-check!). Nil when one may."
+  [e ft]
+  (boolean
+   (and (sema/checking?) (seq (:tmpls e)) (nil? (:targs-text e))
+        (every? (fn [tid]
+                  (let [t (tmpl tid)
+                        sig (try (sym-sig t) (catch arbace.lang.ExceptionInfo _ nil))]
+                    (and sig (not (:va sig)) (not-any? #(= :pack-exp (:k %)) (:ps sig)) (not-any? :pack (:params t))
+                         (or (not= (count (:ps sig)) (count (:ps ft)))
+                             (let [b (atom {})
+                                   aret? (= :auto (:k (abi/unq (:ret sig))))]
+                               (when (every? true? (map (fn [P A] (deduce-by-type-match b tid P A #{} :none))
+                                                        (if aret? (:ps sig) (cons (:ret sig) (:ps sig))) (if aret? (:ps ft) (cons (:ret ft) (:ps ft)))))
+                                 (when-let [a (finish-deduction t @b)]
+                                   (try (let [g (sema/fnd (instantiate-fn tid a))]
+                                          (and g (not= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft)))))
+                                        (catch arbace.lang.ExceptionInfo x (boolean (:cx/sure-drop (ex-data x))))))))))))
+                (:tmpls e)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Partial ordering ([temp.func.order], [temp.deduct.partial])
@@ -4858,6 +4904,11 @@
           (and p (get-in p [:loc :offset])) (assoc p :range {:begin (:loc p)})
           :else (or p at))))
 
+(defn- cx-xobj-template?
+  "cpp-read-tail3: whether the function template `t`'s pattern declares an explicit object parameter."
+  [t]
+  (boolean (:isExplicitObjectParameter (first (filter #(= "ParmVarDecl" (:kind %)) (:inner (:pattern t)))))))
+
 (defn call-candidates
   "The specializations the function templates of a call's overload set deduce from its arguments (a template whose
   deduction or substitution fails is not a candidate: [temp.deduct]/8, SFINAE)."
@@ -4884,7 +4935,11 @@
                                 few (or (too-few-args? t args) (and (sema/checking?) (:cx-bad t)))
                                 fid (when-not few
                                      (binding [*unsure* u *sure* sr]
-                                      (try (let [ex (explicit-args t (:targs-text callee) (or (:targs-scope callee) (:scope ctx)))]
+                                      (try (let [ex (explicit-args t (:targs-text callee) (or (:targs-scope callee) (:scope ctx)))
+                                                 ;; (cpp-read-tail3, the checker: an explicit object member function template's object
+                                                 ;; is the argument of its explicit object parameter, deduced as any argument,
+                                                 ;; [temp.deduct.call]/1 with [over.match.funcs.general]/4)
+                                                 args (if (and (sema/checking?) (:obj callee) (cx-xobj-template? t)) (cons (:obj callee) args) args)]
                                              (if-let [a (deduce-call t ex args)]
                                                (do
                                                  ;; (queue 518, the checker: a deduced template template argument whose non-type
@@ -7627,6 +7682,7 @@
                                    (when (and (sema/checking?) (:cx/constraint-false (ex-data e))) (throw e))
                                    nil))))))
          :fnaddr-specs fnaddr-specs
+         :fnaddr-sure-none? fnaddr-sure-none?
          :fnaddr-explicit-specs fnaddr-explicit-specs
          :conv-candidates conv-candidates
          :instantiate-class (fn [tid args] (instantiate-class tid args))
