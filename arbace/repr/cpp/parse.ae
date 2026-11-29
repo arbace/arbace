@@ -996,6 +996,11 @@
                   (is-type-id? p :targ) {:k :type :t (binding [*tdef-ctx* "in template arguments"] (parse-type-id p :targ))}
                   :else {:k :expr :x (parse-cond-expr p)})
               a (assoc a :b b :e (last-ix p))
+              ;; (cpp-last-i: a main file's non-type argument with a braced-init-list, `A<F<X>{}()>`, kept by its text for the checker,
+              ;; which evaluates it by sema where the text evaluator cannot (arbace.cpp.template's eval-text, "targ:"))
+              _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p)) (main-tok? p b)
+                           (some #(t= (tok-at p %) "{") (range b (inc (long (:e a))))))
+                  (.put ^HashMap (stv p DECLTYPES) (str "targ:" (str/replace (tok-text p b (long (:e a))) #"\s+" "")) (:x a)))
               ;; (round 54, second pass: [dcl.spec.auto.general]/5, a placeholder is no template argument's type-id: GCC's
               ;; "invalid use of 'auto' in template argument")
               ;; (cpp-indep2: and a type-id whose type-specifier is auto, `t<auto(&)(const int*) -> auto&>`; concepts/auto8.C)
@@ -8064,6 +8069,11 @@
                              (and (is? p "(") (not field)) (if (skim? p) (do (skip-balanced! p) [nil nil])
                                                                (let [ab (ix p) as (paren-args p)] [(if (= 1 (count as)) (first as) (node p "ParenListExpr" ab (last-ix p) {:inner as})) "call"]))
                              :else [nil nil])
+                  ;; (cpp-last-f: [class.bit]/2, "Unnamed bit-fields are not members and cannot be initialized": a
+                  ;; brace-or-equal-initializer after an unnamed bit-field's width is GCC's "default member initializer for unnamed
+                  ;; bit-field", at the initializer; cpp2a/bitfield2.C)
+                  _ (when (and bits (nil? nm) init (not (skim? p)) (main-tok? p ib))
+                      (soft-diag! p ib "default member initializer for unnamed bit-field"))
                   _ (when (and field nm init (skim? p))
                       (when-let [^HashMap i (sema/info (:ent (class-ctx p)))] (.put i :dmi true) (.add ^HashSet (.get i :finit) nm)))
                   ;; (cpp-indep3: [basic.def.odr]/10 (C++23 /? ) with [class.local]/1, a local class's default member initializer names no
