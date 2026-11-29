@@ -1215,7 +1215,10 @@
         ;; queue 472: a const generic argument (build/arg-form's `(cst N)` with its :tc) at the instance's value
         (and (= 'cst (first y)) (:tc m)) (build/arg-form (c/subst (:tc m) args))
         (and (= 'adt (first y)) (= 7 (count y)) (string? (nth y 2)) (vector? (nth y 3))) (reprint-agg-adt (if m (with-meta y m) y))
-        (and (= 'unevaluated (first y)) (:nc m)) (with-meta y (update m :nc (fn [[d as]] [d (mapv #(c/subst % args) as)])))
+        ;; (queue 600: :nc-generic, the generic body's constant named its parameters: rustc's optimized MIR keeps it unevaluated)
+        (and (= 'unevaluated (first y)) (:nc m)) (with-meta y (cond-> (update m :nc (fn [[d as]] [d (mapv #(c/subst % args) as)]))
+                                                                (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq (second (:nc m))))
+                                                                (assoc :nc-generic true)))
         (= 'const (first y))
         (let [tyf (nth y 2 nil) t (:tc (meta tyf)) v (nth y 3 nil) nc (:nc (meta v))
               [itext ival isfx] (when (and nc (nil? (first nc))) (inline-const tyf v args))
@@ -1473,7 +1476,10 @@
                  val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{})))
                  ;; queue 542: a dependency's integer constant by its interface fact's value
                  val (or val (when (and (nil? nm) (empty? args) (string? d)) (iface-const-value d)))]
-             (if val (with-meta (apply list (concat (take 3 x) [val])) (meta x)) x)))))
+             ;; (queue 600: a constant of the generic body's parameters marked :mono-const: SimplifyConstCondition, which runs on
+             ;; rustc's generic MIR, cannot fold its switch (`if T::IS_ZST` in slice::Iter::new); codegen's
+             ;; try_const_mono_switchint does)
+             (if val (with-meta (apply list (concat (take 3 x) [val])) (cond-> (meta x) (:nc-generic (meta v)) (assoc :mono-const true))) x)))))
      body)))
 
 (defn- generic-zst?
@@ -1875,7 +1881,7 @@
   [body changed?]"
   [body]
   (let [fold (fn [t] (if-let [[_ op targets otherwise] (when (and (seq? t) (= 'switch (first t))) t)]
-                       (let [v (when (and (seq? op) (= 'const (first op))) (nth op 3 nil))
+                       (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))) (nth op 3 nil))
                              bits (when (and (seq? v) (= 'scalar (first v)) (integer? (second v))) (second v))]
                          (if (and bits (vector? targets) (integer? otherwise))
                            (list 'goto (or (some (fn [[k b]] (when (= (bigint k) (bigint bits)) b)) targets) otherwise))
