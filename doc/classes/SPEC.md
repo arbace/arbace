@@ -674,6 +674,7 @@ bodies.
 | `x.f`, `C.f`, `super.f`, own field `f` | `(.-f x)`, `C/f`, `(.-f super)`, `f` |
 | `x.m(a)`, `C.m(a)`, `super.m(a)` | `(.m x a)`, `(C/m a)`, `(.m super a)` |
 | `new C(a)`, `o.new I(a)` | `(C. a)` or `(new C a)`, `(.new o I a)` |
+| `new C<>(a)`, `new C<A, B>(a)` | `(^:diamond C. a)`, `(^{:type-args [A B]} C. a)` (§8.4) |
 | `new C(a) { ... }` | `(anon C [a] ...)` |
 | `new int[n]`, `new int[n][]`, `new int[n][m]` | `(new int/1 n)`, `(new int/2 n)`, `(new int/2 n m)` |
 | `new int[] {1, 2}`, `new int[][] {{1}, {2}}` | `(new int/1 [1 2])`, `(new int/2 [[1] [2]])` |
@@ -1345,11 +1346,22 @@ they describe the class files the forms are equivalent to):
 
 ### 8.4 Language features without class file traces
 
-`var`, the diamond, explicit type arguments of calls (except their type annotations, which go on
+`var`, explicit type arguments of calls (except their type annotations, which go on
 the call's method symbol as `^{:type-args [...]}`), static and module imports, text blocks,
 `@Override`, unnamed variables, compact source files (an implicitly declared class is a final
 `defclass` with `:package ""` and its `main`), instance main methods, and `strictfp` leave
 nothing beyond what their translation shows.
+
+A class instance creation's type arguments are recorded as the source wrote them (java-print-1129,
+2026-11-29: JFS75 (b)'s model for the class instance creation, DECISION 538-1), though they leave no
+trace in the class file of the creation itself: on the creation's head (`C.`, `C/new` when pinned,
+or the class of `(.new o C ...)`), `^:diamond` for `new C<>(...)` and `^{:type-args [A B]}` for
+`new C<A, B>(...)` (type forms, §4.3), nothing for a raw `new C(...)`. javac's inference of an
+enclosing generic call depends on that choice (`checkedList(new ArrayList(), String.class)` is an
+unchecked call whose result is erased; with `new ArrayList<>()` it infers `List<String>`), so the
+printer (§14) writes them back as recorded. A class type with type annotations keeps its type form
+as the operand of `new` (§4.4), and an anonymous class its `Super` (§4.8). The compiler ignores
+both items.
 
 ## 9. Compilation model
 
