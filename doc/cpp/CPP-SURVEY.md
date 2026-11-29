@@ -13793,7 +13793,12 @@ arbace/repr/cpp/parse.ae and arbace/repr/cpp/native.ae:
   (cpp2a/builtin-clear-padding1.C); a scoped enumerator as a constructor priority (ext/attr-constructor1.C); an unavailable member type
   named qualified (ext/attr-unavailable-11.C).
 
-The rows: test/cpp/sema-pass-rest3.txt, 55 counted clang-pass rows, each passing in the final targeted run. Checks (the user: no full
+The rows: test/cpp/sema-pass-rest3.txt, 50 counted clang-pass rows, each passing in the final targeted run (55 before mac/next's
+cpp-int2-1129 was merged, `2d979582d`: five of them -- cpp0x/nontype6.C, cpp23/explicit-obj-by-value4.C, explicit-obj-diagnostics4.C,
+ext/flexary3.C, parse/constructor1.C -- that branch had recorded, cpp-read-tail3 and cpp-sema-inst having made the same rules: the
+merge keeps their explicit object functions kept static and their no-linkage argument rule, with this branch's extension to a
+reference explicit object parameter named in the body, and tail3's concatenation of linkage and literal-operator strings with this
+branch's unevaluated-string escapes added). Checks (the user: no full
 regression, the integration's combined one counts): a targeted dg run per batch from the detached worktree .tmp/reg at the batch's
 commit (`--front native --only`, outside heavy-lock), the candidates beside the recorded passes and cpp-sema-rest's 73 rows that use
 the constructs each batch's rules change (found by grep, .tmp/an/reach*.txt): b1 at `33b42321a` (862 files, 6 threads: 12 gained, 0
