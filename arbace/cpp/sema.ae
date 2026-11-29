@@ -1369,10 +1369,18 @@
                                  (catch arbace.lang.ExceptionInfo x
                                    ;; (a declaration analyzed outside any expression, no node analyzed yet: the refusal its entry's,
                                    ;; reported at the declaration)
-                                   (if (and (re-find #"^codegen: division by zero in a constant expression" (str (ex-message x)))
-                                            (nil? (some-> *at* deref)))
+                                   (cond
+                                     (and (re-find #"^codegen: division by zero in a constant expression" (str (ex-message x)))
+                                          (nil? (some-> *at* deref)))
                                      (throw (ex-info "codegen: size of array is not an integral constant-expression" {:codegen/refused :array-bound}))
-                                     (throw x))))
+                                     ;; (cpp-read-tail4: a name a static data member's initializer names undeclared, reported at that
+                                     ;; initializer -- its own error, at its own node --, then the bound no constant expression,
+                                     ;; [dcl.array]/1 with [expr.const]/5: GCC's two errors, parse/crash36.C's `int x[A <int>::i];`)
+                                     (and (= :undecl (:codegen/refused (ex-data x))) (:cx/node (ex-data x)) *on-refusal*
+                                          (not (header-node? (:cx/node (ex-data x)))))
+                                     (do (*on-refusal* x (:cx/node (ex-data x)))
+                                         (throw (ex-info "codegen: size of array is not an integral constant-expression" {:codegen/refused :array-bound})))
+                                     :else (throw x))))
                             (and b (:const-bound @hooks)) ((:const-bound @hooks) scope b) :else nil)]
                 ;; (cpp-tpl2, the checker: [temp.deduct.general]/11's "attempting to create an array with ... a size that
                 ;; is zero or negative", [dcl.array]/1; GCC's words)
@@ -2173,7 +2181,7 @@
                (and (contains? t :pack) (nil? (:k t)) (sequential? (:pack t))) (boolean (some ty? (:pack t)))
                (= :class (:k t)) (let [id (:id t)]
                                    (and (.add seen id)
-                                        (let [c (abi/cls id)]
+                                        (let [c (abi/cls-peek id)] ; (cpp-read-tail4: identity alone, no instantiation)
                                           (boolean (or (:internal (:scope c)) (and (:lambda c) (:dollar-key c))
                                                        (some ty? (:targs c)))))))
                (= :enum (:k t)) (boolean (some #(= [:anon] %) (:path (abi/enm (:id t)))))
@@ -2203,6 +2211,10 @@
   "cpp-read-tail2 (the checker): the member node a class template's specialization is declaring (cx-member-recover!), for an
   error the text evaluator reports at it (template.ae's cx-ptr-const)."
   nil)
+
+;; cpp-read-tail4 (the checker): a type resolved where it is only named, no complete type needed ([temp.inst]/2: a typedef's or
+;; alias's type), so a class template's specialization it names is not instantiated yet (template.ae's cx-lazy-instance!)
+(def ^:dynamic *cx-lazy-name* false)
 
 (defn- cx-member-recover!
   "Queue 526 (the checker): runs `f`, the declaration of the member node `k` of the class `id` (its scope `cs`); a recoverable
@@ -3092,7 +3104,7 @@
         inc-ret (when (and (checking?) body (not (:explicitlyDeleted n)))
             (let [r (:ret (:ty f))]
               (when (abi/class? r)
-                (let [c (abi/cls (:id r))]
+                (let [c (abi/cls-peek (:id r))]
                   (when (and c (not (:tmpl c)) (not (:lambda c)) (not (:defining c)) (not (:complete c)))
                     (*on-refusal* (ex-info (str "codegen: incomplete result type '" (:name c) "' in function definition") {:codegen/refused :incomplete}) n)
                     true)))))
@@ -4002,7 +4014,28 @@
 (def ^:dynamic *class-ids* nil) ; cpp-tzdb: an atom {[class-id name] id}: the nested classes a remade instance reuses
 (declare cx-plain-class? cx-non-literal cx-defaulted-not-constexpr)
 
+(declare declare-class!)
+(def ^:dynamic *cx-no-lazy-member* false)
+(defn- cx-lazy-member-class!
+  "cpp-read-tail4 (the checker), [temp.inst]/3: \"The implicit instantiation of a class template specialization causes ... the
+  implicit instantiation of the declarations, but not of the definitions, ... of ... member classes\": a named member class
+  defined in a class template's specialization being instantiated is declared there (a forward declaration), its definition
+  made in place on its first look (abi's cls, :cx-lazy-fn), in the bindings of the specialization's instantiation; nil when
+  the rule does not apply. template/nested3.C's B<char>::SubB1, whose `B _i;` names B<char> incomplete, never defined."
+  [scope0 n]
+  (when (and (checking?) (not *cx-no-lazy-member*) (:completeDefinition n) (string? (:name n)) (seq (:name n)) (= :class (:kind scope0))
+             (not (System/getenv "CPP_NO_LAZY")) (not (qualifier-before n)))
+    (let [oc (abi/cls-peek (:cls scope0))]
+      (when (and oc (:targs oc) (not (:espec oc)) (not (:lambda oc)) (:tmpl oc))
+        (let [t (declare-class! scope0 (-> n (dissoc :inner :bases) (assoc :completeDefinition false)))
+              id (:id t)
+              f (bound-fn* (fn [] (binding [*cx-no-lazy-member* true] (declare-class! scope0 n))))]
+          (when (and id (not (:complete (abi/cls-peek id))))
+            (abi/update-cls! id assoc :cx-lazy true :cx-lazy-fn f))
+          t)))))
+
 (defn- declare-class! [scope0 n]
+  (or (cx-lazy-member-class! scope0 n)
   (let [;; (cpp-rt-own: an elaborated-type-specifier's class, `struct P *p;` a member of S, is declared in the smallest namespace or
         ;; block scope holding it, [basic.scope.pdecl]/7.2 (the parser's :_elab-decl, queue 505's mark, 8c2fa2b4d): libcpp's cpp_reader
         ;; `struct cpp_savedstate *savedstate;` and pch.cc's `struct cpp_savedstate { ... }` one class, two before, "no member definedhash")
@@ -4181,12 +4214,15 @@
           ;; the class, the class's declaration was refused, and the unit with it)
           ;; (queue 573: a class template's specialization's member that names a pack unexpanded, cx-pack-dropped-member?: not
           ;; declared)
-          (when-not (cx-pack-dropped-member? id k)
+          (if (cx-pack-dropped-member? id k)
+            ;; (cpp-read-tail4: its name recorded, name-expr's undeclared rule)
+            (when (string? (:name k)) (abi/update-cls! id update :cx-undeclared-names (fnil conj #{}) (:name k)))
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
+           (binding [*cx-lazy-name* (and (not= "FieldDecl" (:kind k)) (not (System/getenv "CPP_NO_LAZY")))]
             (cx-member-type-access! cs id k)
             (cx-tinst-member-type-access! cs id k) ; (queue 506: T::X's access in a class template's specialization)
-            (cx-alias-member-access! cs k))        ; (queue 506: an alias template's T::X in its own context)
+            (cx-alias-member-access! cs k)))       ; (queue 506: an alias template's T::X in its own context)
           (case (:kind k)
             "AccessSpecDecl" (reset! access (keyword (:access k)))
             "FieldDecl" (if (and (nil? @*last-anon*) (header-node? k)
@@ -4509,7 +4545,7 @@
                             (:node f))))))
       (when-let [h (:class-completed @hooks)] (h id))
       (when-not nm (reset! *last-anon* t)))
-    t))
+    t)))
 
 (declare declare-node*! cx-access! cx-using-map)
 (declare init-for cx-decomposition!) ; cpp-def: ce-eval's global arrays, namespace-scope structured bindings
@@ -4774,7 +4810,8 @@
       ;; (queue 383: a header's typedef names its type, [temp.inst]/2: std::string declared in the headers' first pass, so
       ;; that <bits/locale_facets.h>'s numpunct<char>, instantiated there, keeps its `virtual string do_grouping() const`,
       ;; dropped as "unknown type string" until the retry had declared the typedef -- its vtable a slot short)
-      (binding [*name-only* (and (not (checking?)) (= "TypedefDecl" (:kind n)) (header-node? n))]
+      (binding [*name-only* (and (not (checking?)) (= "TypedefDecl" (:kind n)) (header-node? n))
+                *cx-lazy-name* (and (checking?) (not (System/getenv "CPP_NO_LAZY")))]
       (enter! scope (:name n)
               (cond-> {:e :type
                        ;; (a typedef or alias declaration's name: a dependent expression's qualifier written with it is
@@ -7009,6 +7046,8 @@
                                 (not (some #(and (map? %) (= :decl (:s %)) (:var %) (some-> (var* (:var %)) :ty abi/unq :vla))
                                            (tree-seq #(or (map? %) (vector? %)) #(if (map? %) (vals (select-keys % [:items :then :else :body :s])) (seq %)) (:tbody f)))))
                            (ub! e "'" (:name f) "' flows off the end of a function that returns a value")
+                           ;; (cpp-read-tail4: its body's error found as the call analyzed it, analyze-fn!'s :cx-body-error)
+                           (and (checking?) (:cx-body-error (fnd (:id f)))) (ub! e "'" (:name f) "' called in a constant expression")
                            :else (not-constant "no return")))))))
        ;; (CP374 (a): pointers into string literals and arrays, as clang's ExprConstant's LValue with its designator: a
        ;; string literal's or a local array's first element by decay, moved by + and -, read by a subscript or *, compared;
@@ -12215,6 +12254,15 @@
     ;; declares, cx-undeclared?: a requires-expression's parameter of another concept named alike, cpp2a/concepts-pr67178.C's `x;`)
     (when (and (checking?) (empty? es) (not g) (empty? q) (:_wn n) (nil? (:_ent n))
                (or (cx-declared-nowhere? nm) (and *cx-requirement* (get-in n [:range :begin :offset]) (not (header-node? n)) (not (identical? n *cx-callee-node*)) (cx-undeclared? (:scope ctx) nm))))
+      (throw (ex-info (str "codegen: use of undeclared identifier '" nm "'") {:codegen/refused :undecl :cx/node n})))
+    ;; (cpp-read-tail4, the checker: a name whose member declaration a class template's specialization dropped -- it named a pack
+    ;; of the template's head unexpanded, [temp.variadic]/5, cx-pack-dropped-member? -- declares nothing there, so in the class's
+    ;; own member a use of it, no call, finds nothing: GCC's "'t' was not declared in this scope" (parse/crash36.C's `sizeof (++t)`
+    ;; after `static T &t;` of a pack T))
+    (when (and (checking?) (empty? es) (not g) (empty? q) (not (header-node? n))
+               (loop [s (:scope ctx)] (cond (nil? s) false
+                                            (and (= :class (:kind s)) (contains? (:cx-undeclared-names (abi/cls-peek (:cls s))) nm)) true
+                                            :else (recur (:parent s)))))
       (throw (ex-info (str "codegen: use of undeclared identifier '" nm "'") {:codegen/refused :undecl :cx/node n})))
     ;; nothing visible: a call's argument-dependent lookup may still find a function (template)
     (when (and (empty? es) (or g (seq q)))
@@ -17984,6 +18032,12 @@
                                                    (when (and (= :constexpr (:codegen/refused (ex-data e))) (:fn-id ctx) (:constexpr (fnd (:fn-id ctx)))
                                                               (not (:consteval (fnd (:fn-id ctx)))) (re-find #"constexpr variable '" (str (ex-message e))))
                                                      (upd-fn! (:fn-id ctx) assoc :cx-body-error true))
+                                                   ;; (cpp-read-tail4: and an undeclared name in a constexpr function's body, the main file's: no
+                                                   ;; call of it is a constant expression then ([expr.const]/5.2, the definition ill-formed), GCC's
+                                                   ;; error at the constant evaluation too, other/error35.C's static_assert of S<char>().g())
+                                                   (when (and (= :undecl (:codegen/refused (ex-data e))) (:fn-id ctx) (:constexpr (fnd (:fn-id ctx)))
+                                                              (not (:consteval (fnd (:fn-id ctx)))) (some-> (fnd (:fn-id ctx)) :node header-node? not))
+                                                     (upd-fn! (:fn-id ctx) assoc :cx-body-error true))
                                                    ;; (cpp-sema-const: the function's body now has a statement left out, its
                                                    ;; evaluation no longer the program's: :cx-stmt-refused, the flowing-off check's)
                                                    (when (:fn-id ctx) (upd-fn! (:fn-id ctx) assoc :cx-stmt-refused true))
@@ -18728,7 +18782,13 @@
   ;; (cpp-sema-const, the checker: an error reported while the body is analyzed marks it :cx-stmt-refused, the flowing-off
   ;; check's: GCC evaluates no erroneous constexpr body, cpp1y/pr63996.C's VLA in foo then `constexpr int j = foo (1);`)
   (binding [*on-refusal* (if-let [h (when (checking?) *on-refusal*)]
-                           (fn [e n] (upd-fn! fid assoc :cx-stmt-refused true) (h e n))
+                           (fn [e n] (upd-fn! fid assoc :cx-stmt-refused true)
+                             ;; (cpp-read-tail4: an undeclared name in a main file's constexpr function's body: no call of it a
+                             ;; constant expression, ce-eval's :cx-body-error, [expr.const]/5.2; other/error35.C)
+                             (when (and (= :undecl (:codegen/refused (ex-data e))) (:constexpr (fnd fid)) (not (:consteval (fnd fid)))
+                                        (some-> (fnd fid) :node header-node? not))
+                               (upd-fn! fid assoc :cx-body-error true))
+                             (h e n))
                            *on-refusal*)]
   ;; (cpp-extfloat: a body analyzed while a requirement is (an instantiation it asks) is no requirement's expression)
   (if *cx-requirement* (binding [*cx-requirement* false] (analyze-fn!* fid)) (analyze-fn!* fid))))
@@ -20159,7 +20219,10 @@ protected:
          (binding [*retry* (atom [])]
            (let [retry! (fn [] (let [r @*retry*] (reset! *retry* []) (doseq [[sc n] r] (declare-node! sc n))))
                  [hs ms] (split-with header-node? nodes)]
-             (doseq [n hs] (declare-node! root n))
+             (doseq [n hs] (if (System/getenv "CPP_INST_PROF")
+                             (let [t0 (System/nanoTime)] (declare-node! root n)
+                               (binding [*out* *err*] (println "PROF-TOP" (quot (- (System/nanoTime) t0) 1000000) (:kind n) (:name n) (get-in n [:loc :file]) (get-in n [:loc :line]))))
+                             (declare-node! root n)))
              ;; rounds until one declares nothing more
              (let [rounds! (fn [] (loop [k 0]
                                     (let [before (count @*retry*)]

@@ -919,6 +919,21 @@
             (primary []
               (let [[k t] (next!)]
                 (cond
+                  ;; (cpp-read-tail4, the checker: `&X::template m` with no template argument list after m, a value: the name must
+                  ;; refer to a class or alias template ([temp.names]/6), whose address no operator takes, or it names a function
+                  ;; template's overload set, whose address is a pointer, which no converted constant expression of the integral or
+                  ;; enumeration type this text gives converts ([expr.const]/12 admits no pointer-to-integral conversion); a
+                  ;; variable template needs its arguments. So the argument is invalid for every substitution, a deduction failure
+                  ;; ([temp.deduct.general]/8): template/crash70.C's `A<&T::template i>` of `template<int> struct A;`, whose
+                  ;; explicit instantiation `foo<A<0> >` then matches no template)
+                  (and (= t "&") (sema/checking?)
+                       (loop [j @pos tkw false]
+                         (let [[k2 x] (get ts j) [_ y] (get ts (inc j))]
+                           (cond (and (= :id k2) (= "::" y)) (if (= "template" (nth (get ts (+ j 2)) 1 nil)) (recur (+ j 3) true) (recur (+ j 2) false))
+                                 (= :id k2) (and tkw (not= "<" y) (not= "(" y) (not= "::" y))
+                                 :else false))))
+                  (throw (ex-info (str "codegen: the address of a template name without template arguments as a value: " s)
+                                  {:codegen/refused :template :cx/sure-drop true}))
                   ;; a C-style cast to a builtin type: (bool)(x)
                   (and (= t "(") (contains? cast-types (peek)))
                   (let [ws (loop [ws []] (let [[_ x] (next!)] (if (= x ")") ws (recur (conj ws x)))))]
@@ -1432,11 +1447,24 @@
       (fail :template "not a template: " nm))))))
 
 (declare fnaddr-specs)
+(declare sym-scope)
 (defn- decl-arg
   "The argument of a pointer or reference non-type parameter of type `pt` ([temp.arg.nontype]): a function or a
   variable named (&F, F, &v, v for a reference), {:decl [:fn|:var id] :ty pt :mangled s}, or a null pointer; in a
   signature a parameter passed on."
   [scope pt f]
+  ;; (cpp-read-tail4, the checker: the same rule (below) for the form a signature keeps, `(fn [b] (<> static_cast T))`)
+  (when (and (sema/checking?) (< (long sema/*cxx-year*) 20) (seq? f) (= 'fn (first f)) (vector? (second f)) (= 1 (count (second f)))
+             (symbol? (first (second f))) (seq? (nth f 2 nil)) (= '<> (first (nth f 2))) (= 'static_cast (second (nth f 2))) (= 3 (count (nth f 2))))
+    (let [ct (try (abi/unq (sema/resolve-type-form scope (nth (nth f 2) 2))) (catch arbace.lang.ExceptionInfo _ nil))
+          e (first (filter #(= :nttp (:e %)) (sema/lookup scope (str (first (second f))))))
+          tp (when e (some-> (tmpl (:tid e)) :params vec (nth (:i e) nil)))
+          vt (when tp (try (abi/unq (param-type (sym-scope (tmpl (:tid e))) tp)) (catch arbace.lang.ExceptionInfo _ nil)))
+          bc (when (and (map? ct) (abi/ptr? ct) (abi/class? (abi/unq (:to ct)))) (:id (abi/unq (:to ct))))
+          dc (when (and (map? vt) (abi/ptr? vt) (abi/class? (abi/unq (:to vt)))) (:id (abi/unq (:to vt))))]
+      (when (and bc dc (not= bc dc) (abi/derived-from? dc bc))
+        (throw (ex-info (str "codegen: 'static_cast<...>(" (first (second f)) ")' is not a valid template argument of the pointer parameter (a base subobject's address for every value)")
+                        {:codegen/refused :template :cx/sure-drop true})))))
   (let [;; (cpp-sema-inst, the checker: before C++17 a pointer parameter's argument is `& id-expression`, a name or a null
         ;; pointer value ([temp.arg.nontype]/1 of C++14): a call, `f()`, the type parser's (fn [] f), is none -- GCC's "'f2()' is
         ;; not a valid template argument", template/nontype-array1.C's A<f2()>, Message<f()>)
@@ -1620,6 +1648,22 @@
               ;; (C++11 [temp.arg.nontype]/1, C++17 [temp.arg.nontype]/2 "shall not be the address of a subobject"; P1907R1
               ;; lifted it): `static_cast<const A*>(&b)` or `(const A*)&b` of a variable b of a class derived from A is its
               ;; base subobject's address, GCC's "... is not a valid template argument", template/nontype25.C's C<...>)
+              ;; (cpp-read-tail4: the same cast of a non-type template parameter `b` of type pointer to D, D derived from A: for
+              ;; every value of b the result is a base subobject's address, never a complete object's, so no specialization is
+              ;; valid ([temp.res.general]/6.1), GCC's error at the template's declaration; in a substitution a deduction failure:
+              ;; template/nontype25.C's f, lines 10 and 20)
+              (when (< (long sema/*cxx-year*) 20)
+                (when-let [[_ ty vn] (or (re-matches #"static_cast\s*<\s*([^<>()]+?)\s*>\s*\(\s*([A-Za-z_]\w*)\s*\)" text)
+                                         (re-matches #"\(\s*([^()]+?)\s*\)\s*([A-Za-z_]\w*)" text))]
+                  (let [ct (try (abi/unq (sema/resolve-type scope ty)) (catch arbace.lang.ExceptionInfo _ nil))
+                        e (first (filter #(= :nttp (:e %)) (sema/lookup scope vn)))
+                        tps (when e (some-> (tmpl (:tid e)) :params (nth (:i e) nil)))
+                        vt (when tps (try (abi/unq (param-type (sym-scope (tmpl (:tid e))) tps)) (catch arbace.lang.ExceptionInfo _ nil)))
+                        bc (when (and ct (abi/ptr? ct) (abi/class? (abi/unq (:to ct)))) (:id (abi/unq (:to ct))))
+                        dc (when (and vt (abi/ptr? vt) (abi/class? (abi/unq (:to vt)))) (:id (abi/unq (:to vt))))]
+                    (when (and bc dc (not= bc dc) (abi/derived-from? dc bc))
+                      (throw (ex-info (str "codegen: '" text "' is not a valid template argument of the pointer parameter (the address of a base subobject for every value)")
+                                      {:codegen/refused :template :cx/sure-drop true}))))))
               (when (< (long sema/*cxx-year*) 20)
                 (when-let [[_ ty vn] (or (re-matches #"static_cast\s*<\s*([^<>()]+?)\s*>\s*\(\s*&\s*([A-Za-z_]\w*)\s*\)" text)
                                          (re-matches #"\(\s*([^()]+?)\s*\)\s*&\s*([A-Za-z_]\w*)" text))]
@@ -2385,7 +2429,7 @@
   [b tid P A tdf]
   (let [one (fn [A]
               ;; A a class, or (in partial ordering) another signature's template-id
-              (let [c (if (= :tspec (:k A)) {:tmpl (:tmpl A) :targs (:args A)} (abi/cls (:id A))) snap @b
+              (let [c (if (= :tspec (:k A)) {:tmpl (:tmpl A) :targs (:args A)} (abi/cls-peek (:id A))) snap @b ; (identity alone, cpp-read-tail4)
                     ;; P's template a template template parameter of tid: deduced as A's template
                     ttp-ok (if-let [tt (:ttp P)]
                              (and (= tid (:tid tt)) (:tmpl c) (bind-arg! b (:i tt) (let [t (tmpl (:tmpl c))] {:tmpl (:tmpl c) :name (:name t) :path (:path t)})))
@@ -3247,7 +3291,7 @@
         cs (new-scope :class ps :cls cid :path (conj (vec (:path ps)) [:cls cid]) :internal (boolean (or (:internal ps) (internal-args? args))))
         first-fn (inc (long @sema/*ids*))
         ;; (CP365 (a): the argument classes not complete yet, declared only or still being defined)
-        waits (set (for [a args :when (map? a) :let [u (abi/unq a)] :when (abi/class? u) :let [c (abi/cls (:id u))]
+        waits (set (for [a args :when (map? a) :let [u (abi/unq a)] :when (abi/class? u) :let [c (abi/cls-peek (:id u))]
                          :when (or (not (:complete c)) (:defining c))]
                      (:id u)))]
     ;; (queue 392: an explicit specialization marked :espec, a class with a key function, codegen's key-fn)
@@ -3715,7 +3759,7 @@
   err_template_recursion_depth_exceeded)."
   0)
 
-(declare instantiate-class* select-instance! incomplete-instance! lazy-instance! drop-layouts!)
+(declare instantiate-class* select-instance! incomplete-instance! lazy-instance! cx-lazy-instance! drop-layouts!)
 
 (def ^:dynamic *inst-stack*
   "cpp-rt-own4: the class templates whose specializations are being instantiated, outermost first (a vector of ids)."
@@ -3730,6 +3774,18 @@
   [tid]
   (and sema/*in-signature* (not (sema/checking?))
        (>= (count (filter #(= tid %) *inst-stack*)) 2)))
+
+(def ^:dynamic *prof-depth* 0)
+(defn prof-call
+  "cpp-read-tail4: CPP_INST_PROF's timing of `f` (an instantiation of `what`), printed when it takes over 300 ms."
+  [what f]
+  (if (System/getenv "CPP_INST_PROF")
+    (let [t0 (System/nanoTime)
+          r (binding [*prof-depth* (inc (long *prof-depth*))] (f))
+          ms (quot (- (System/nanoTime) t0) 1000000)]
+      (when (> ms 300) (binding [*out* *err*] (println "PROF" *prof-depth* ms what)))
+      r)
+    (f)))
 
 (defn instantiate-class
   "The class of the class template `tid` for the complete arguments `args`: an explicit specialization's, the most
@@ -3813,7 +3869,7 @@
   (or (when-let [cid (get-in @*tmpls* [tid :insts args])]
         ;; (cpp-rt-own4: one named lazily, named again outside any class's instantiation and any member function's type, a use
         ;; of the unit's own code: instantiated now, in place; inside one it stays named only, its layout refused if needed)
-        (when (and (:lazy-inst (abi/cls cid)) (not sema/*in-signature*) (empty? *inst-stack*))
+        (when (and (:lazy-inst (abi/cls-peek cid)) (not sema/*in-signature*) (empty? *inst-stack*))
           (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "lazy instance" (:name (tmpl tid)) cid "instantiated")))
           (abi/update-cls! cid dissoc :lazy-inst)
           (binding [*inst-depth* (inc (long *inst-depth*)) *inst-stack* (conj *inst-stack* tid)]
@@ -3829,9 +3885,13 @@
         (class-constraints-check! t args)
         (when-let [nm (System/getenv "CPP_INST_TRACE")]
           (when (= nm (:name t))
-            (binding [*out* *err*] (println "instance miss" (:name t) tid (pr-str args) (System/identityHashCode *tmpls*) (count (:insts t))))))
+            (binding [*out* *err*] (println "instance miss" (:name t) tid (pr-str args) (System/identityHashCode *tmpls*) (count (:insts t)))
+              (when (System/getenv "CPP_INST_STACK") (doseq [f (take 80 (.getStackTrace (Throwable.)))] (when (re-find #"arbace.cpp" (str f)) (println "    at" (str f))))))))
         (if (or (and (empty? (:partials t)) (nil? (:pattern t)) (not (contains? (:specs t) args))
-                     (or (and *provisional* (or sema/*main-retry* sema/*incomplete-ok*)) sema/*name-only*))
+                     (or (and *provisional* (or sema/*main-retry* sema/*incomplete-ok*)) sema/*name-only*
+                         ;; (cpp-read-tail4: named where no complete type is needed, [temp.inst]/2: an incomplete class, not the
+                         ;; refusal a use that needs it complete makes; cpp0x/pr47416.C's map_extractor<K, ...> as an argument)
+                         (and sema/*cx-lazy-name* (sema/checking?) (not (dependent? args)))))
                 ;; (cpp-rt-own: an explicit specialization declared and not defined yet is that specialization, incomplete
                 ;; till its definition, never the primary's instance, [temp.expl.spec]/7: <complex>'s `template<> class
                 ;; complex<double>;` named by complex<float>'s constructors before complex<double>'s definition, whose
@@ -3845,11 +3905,18 @@
                                               ;; specialization incomplete here, [temp.inst]/2; template/crash99.C's A<int>::i)
                                               (and (empty? (:partials t)) (nil? (:pattern t)) (not (contains? (:specs t) args))))
                                       {:cx/sure-incomplete (:name t)}))
-          (if (and (lazy-here? tid) (:pattern t) (not (contains? (:specs t) args)))
+          (cond
+            (and (lazy-here? tid) (:pattern t) (not (contains? (:specs t) args)))
             (lazy-instance! t args)
-            (binding [*inst-stack* (conj *inst-stack* tid)] (chain-members! #(select-instance! t args nil))))))))))
+            ;; (cpp-read-tail4, the checker: named where no complete type is needed, [temp.inst]/2, sema's *cx-lazy-name*: not
+            ;; instantiated, cx-lazy-instance!)
+            (and sema/*cx-lazy-name* (sema/checking?) (or (:pattern t) (seq (:partials t)))
+                 (not (contains? (:specs t) args)) (not (get-in t [:spec-decls args])) (not (dependent? args)))
+            (cx-lazy-instance! t args)
+            :else
+            (binding [*inst-stack* (conj *inst-stack* tid)] (prof-call (str "inst " (:name t) " " (pr-str args)) (fn [] (chain-members! #(select-instance! t args nil))))))))))))
 
-(declare attach-member-template!)
+(declare attach-member-template! attach-one!)
 (defn- select-instance!
   "The class of the template `t` for `args`, its definition chosen ([temp.spec.partial.match]) and declared; `cid0` the class
   id to make it under (CP372 (a): an incomplete instance completed in place), else a new one."
@@ -3868,7 +3935,7 @@
         made {:k :class :id made}
         ;; (cpp-tpl2, the checker: a partial specialization not deducible, cx-partial-undeducible!, whose arguments are these:
         ;; the class it declares, without its definition, GCC's incomplete type)
-        (and (sema/checking?) (some #(and (:cx-undeducible %) (= (canonical (:args %)) (canonical args))) (:partials t)))
+        (and (sema/checking?) (or (:cx-erroneous t) (some #(and (:cx-undeducible %) (= (canonical (:args %)) (canonical args))) (:partials t))))
         (throw (ex-info (str "codegen: an incomplete class template " (:name t)) {:codegen/refused :template :cx/sure-incomplete (:name t)}))
         (empty? ms) (do (when-not (:pattern t)
                           ;; (queue 500, the checker: one surely without a definition marked, cx-sure-incomplete-instance)
@@ -3928,6 +3995,49 @@
       (binding [*out* *err*] (println "lazy instance" (:name t) cid)))
     {:k :class :id cid}))
 
+(defn- cx-lazy-instance!
+  "cpp-read-tail4 (the checker), [temp.inst]/2: \"the class template specialization is implicitly instantiated when the
+  specialization is referenced in a context that requires a completely-defined object type or when the completeness of the
+  class type affects the semantics of the program\": a specialization named where no complete type is needed (a typedef's
+  or an alias's type, sema's *cx-lazy-name*) is an incomplete class marked :cx-lazy, cached as the template's instance, and
+  instantiated in place on its first look (abi's cls, cx-lazy-complete!). GCC's and clang's order: cpp0x/pr47416.C's
+  hash_table<map<...>>, which a typedef and a mem-initializer only name, never instantiated; C++23's <string> and
+  <string_view>, whose pmr typedefs no longer instantiate basic_string."
+  [t args]
+  (let [tid (:id t) cid (next-id)
+        ps (bind-scope (:scope t) (:params t) args nil)
+        cs (new-scope :class ps :cls cid :path (conj (vec (:path ps)) [:cls cid]) :internal (boolean (or (:internal ps) (internal-args? args))))]
+    (swap! abi/*classes* assoc cid {:id cid :name (:name t) :path (:path ps) :scope cs :fields [] :bases [] :outer ps
+                                    :tmpl tid :targs args :cx-lazy true})
+    (upd-tmpl! tid assoc-in [:insts args] cid)
+    (when (System/getenv "CPP_LAZY_TRACE")
+      (binding [*out* *err*] (println "cx-lazy instance" (:name t) cid)))
+    {:k :class :id cid}))
+
+(defn- cx-lazy-complete!
+  "cpp-read-tail4: the :cx-lazy instance `cid` instantiated in place, its definition chosen now ([temp.spec.partial.match]),
+  as instantiate-class* instantiates one named where a complete type is needed."
+  [cid]
+  (if-let [f (:cx-lazy-fn (abi/cls-peek cid))]
+    ;; (a member class's definition, sema's cx-lazy-member-class!)
+    (do (abi/update-cls! cid dissoc :cx-lazy :cx-lazy-fn)
+        (when (System/getenv "CPP_LAZY_TRACE") (binding [*out* *err*] (println "cx-lazy member class" (:name (abi/cls-peek cid)) cid "defined")))
+        (f)
+        nil)
+  (let [c (abi/cls-peek cid) t (tmpl (:tmpl c)) args (:targs c)]
+    (abi/update-cls! cid dissoc :cx-lazy)
+    (when (System/getenv "CPP_LAZY_TRACE")
+      (binding [*out* *err*]
+        (println "cx-lazy instance" (:name t) cid "instantiated")
+        (when (= "stack" (System/getenv "CPP_LAZY_TRACE"))
+          (doseq [f (take 25 (.getStackTrace (Throwable.)))] (when (re-find #"cpp" (str f)) (println "    at" (str f)))))))
+    (binding [sema/*cx-lazy-name* false sema/*decltype-failed* nil sema/*cx-subst* false
+              *inst-depth* (inc (long *inst-depth*)) *inst-stack* (conj *inst-stack* (:id t))]
+      (prof-call (str "lazy " (:name t) " " (pr-str args)) (fn [] (chain-members! #(select-instance! t args cid)))))
+    nil)))
+
+(reset! abi/cx-lazy-hook cx-lazy-complete!)
+
 (defn- drop-layouts! []
   (swap! abi/*classes* (fn [m] (reduce-kv (fn [m k v] (if (:layout v) (assoc m k (dissoc v :layout)) m)) m m))))
 
@@ -3952,8 +4062,14 @@
   [tid]
   (when-let [p *provisional*]
     (doseq [cid (sort (get-in @p [:templates tid]))
-            :let [t (tmpl tid) args (:targs (abi/cls cid))]]
-      (complete-instance! t cid #(select-instance! t args cid)))))
+            :let [t (tmpl tid) args (:targs (abi/cls-peek cid))]]
+      (if (and (sema/checking?) (not (System/getenv "CPP_NO_LAZY")))
+        ;; (cpp-read-tail4, the checker: completed on its first look instead, [temp.inst]/2 -- <bits/stringfwd.h>'s `typedef
+        ;; basic_string<char> string;` and its four siblings, named before basic_string's definition, no longer instantiated
+        ;; when <bits/basic_string.h> defines it: cx-lazy-instance!'s :cx-lazy)
+        (do (swap! p update-in [:templates tid] disj cid)
+            (abi/update-cls! cid #(-> % (dissoc :cx-sure-incomplete) (assoc :cx-lazy true))))
+        (complete-instance! t cid #(select-instance! t args cid))))))
 
 (defn- tmpl-of-entity [es]
   (or (some #(when (and (= :tmpl (:e %)) (#{:class :alias} (:tk %))) (:id %)) es)
@@ -4130,7 +4246,10 @@
         (doseq [[i f] (map-indexed vector forms)]
           (when (and (seq? f) (= 'pack-expand (first f)) (< i (count ps)) (not-any? :pack (subvec ps 0 (inc i))))
             (fail :template "pack expansion argument for non-pack parameter of alias template " nm)))))
-    (let [args (resolve-args scope t forms true)]
+    (let [args (binding [sema/*cx-lazy-name* (and (sema/checking?) (not (System/getenv "CPP_NO_LAZY")))]
+                 ;; (cpp-read-tail4: a template argument only names its type, [temp.inst]/2: a class template's specialization
+                 ;; among them not instantiated for it, cx-lazy-instance!)
+                 (resolve-args scope t forms true))]
       (if (= :alias (:tk t))
         ;; an alias template's specialization is its pattern's type with the arguments substituted ([temp.alias]/2)
         (let [args (or (complete-args t args) (fail :template "missing template arguments for " nm))
@@ -4381,9 +4500,20 @@
   a namespace defined outside it, [class.pre]/3, [temp.spec.partial.general]/7; cpp-s5: <format>), else `scope`."
   [scope n]
   (let [t (sema/text-before-name n)
-        m (when t (re-find #"\b(?:class|struct|union)\s+((?:[A-Za-z_][A-Za-z_0-9]*\s*::\s*)+)$" t))]
-    (if-not m
+        m (when t (re-find #"\b(?:class|struct|union)\s+((?:[A-Za-z_][A-Za-z_0-9]*\s*::\s*)+)$" t))
+        ;; (cpp-read-tail4, the checker: a qualifier naming a class template's specialization of non-dependent arguments,
+        ;; `template <> template <> struct A<int>::B<int>;` -- an explicit specialization of a member template of the
+        ;; specialization A<int>, [temp.expl.spec]/1 and /17 --: that specialization's scope, A<int> instantiated)
+        mt (when (and t (not m) (sema/checking?))
+             (second (re-find #"\b(?:class|struct|union)\s+((?:[A-Za-z_][A-Za-z_0-9]*\s*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>)?\s*::\s*)+)$" t)))
+        mc (when (and mt (str/includes? mt "<"))
+             (let [ty (try (abi/unq (sema/resolve-type scope (str/replace (str/trim mt) #"\s*::\s*$" ""))) (catch arbace.lang.ExceptionInfo _ nil))]
+               (when (and (map? ty) (abi/class? ty) (not (dependent? ty))) ty)))]
+    (cond
+      mc (:scope (abi/cls (:id mc)))
+      (not m)
       scope
+      :else
       (let [q (vec (map str/trim (remove str/blank? (str/split (second m) #"::"))))
             e (first (filter #(#{:ns :type} (:e %)) (sema/lookup-qualified scope q)))]
         (cond (= :ns (:e e)) (:scope e)
@@ -4440,10 +4570,18 @@
              (let [ncid (or (nested-id icid (:name n)) (fail :template "no member class " (:name n) " of " (:name c) " to define"))
                    first-fn (inc (long @sema/*ids*))]
                (when-not (:complete (abi/cls ncid))
-                 (binding [sema/*cutoff* Long/MAX_VALUE *instance* ncid]
+                 ;; (cpp-read-tail4: defined here, not lazily, sema's cx-lazy-member-class!: its errors the instantiation's)
+                 (binding [sema/*cutoff* Long/MAX_VALUE *instance* ncid sema/*cx-no-lazy-member* true]
                    (sema/declare-node! (:scope c) (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
                  (doseq [[id f] @sema/*fns* :when (and (>= (long id) first-fn) (= ncid (:cls f)) (:body f) (not (:implicit f)))]
                    (upd-fn! id assoc :lazy true :inline true)))))
+      ;; (cpp-read-tail4: a member enumeration defined outside its class template, [temp.mem.enum]: the specialization's own
+      ;; enumeration, declared in its class, given the definition's enumerators -- unless the specialization's was explicitly
+      ;; specialized (cx-member-enum!'s :cx-espec-enums), whose enumerators' names it then lacks, :cx-undeclared-names)
+      :enum (if (contains? (:cx-espec-enums (abi/cls-peek icid)) (:name n))
+              (abi/update-cls! icid update :cx-undeclared-names (fnil into #{})
+                               (keep #(when (= "EnumConstantDecl" (:kind %)) (:name %)) (kids n)))
+              (binding [sema/*cutoff* Long/MAX_VALUE] (sema/declare-node! (:scope c) n)))
       :fn (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor :method)
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
@@ -6119,6 +6257,22 @@
                  (sema/cx-unexpanded-packs packs (sema/cx-sans-noexcept (str (get-in p [:type :qualType])))))
         (upd-tmpl! (:id t) assoc :cx-bad true)))))
 
+(defn- cx-cast-signature-check!
+  "cpp-read-tail4 (the checker): a main file's function template whose declared type casts one of its non-type parameters
+  into a template argument no value makes valid (decl-arg's base subobject rule, [temp.res.general]/6.1): reported at the
+  template's declaration, as GCC does (template/nontype25.C's f, line 10); the signature, computed for the check alone, not
+  kept (sym-sig computes it again at its first use)."
+  [t]
+  (when (sema/checking?)
+    (let [p (:pattern t)]
+      (when (and p (not (sema/header-node? p)) sema/*on-refusal* (some #(= :value (:kind %)) (:params t))
+                 (re-find #"static_cast\s*<" (str (get-in p [:type :qualType]))))
+        (try (sym-sig t)
+             (catch arbace.lang.ExceptionInfo e
+               (when (re-find #"a base subobject's address for every value" (str (ex-message e)))
+                 (sema/*on-refusal* (ex-info (ex-message e) (assoc (ex-data e) :cx/node p)) p))))
+        (upd-tmpl! (:id t) dissoc :sig)))))
+
 (defn- cx-bad-member-template?
   "Queue 526 (the checker): whether the FunctionTemplateDecl `n`, a member of a main file's class template's specialization
   (the class scope `scope`), has a template parameter list that does not resolve there (a non-type parameter's type refused)."
@@ -6280,6 +6434,43 @@
         (some #(re-find #"\[[^\[\]]*\]\s*(?:\(|\{|mutable\b|->|<)" (str %))
               (cons qt (mapcat (fn [p] [(:qt p) (when (string? (:default p)) (:default p))]) ps))))))
 
+(defn- cx-member-enum!
+  "cpp-read-tail4 (the checker), [temp.mem.enum]: `template <typename T> enum S<T>::E : int { b };` (the parser's :_tnames), an
+  out-of-line definition of a member enumeration of the class template S, kept among S's out-of-line members and given to each
+  specialization made from its primary (attach-one!'s :enum); `enum S<char>::E;` (no header, no body: ill-formed by
+  [dcl.type.elab]/1 of C++14 unless an explicit specialization, which GCC takes it for, a pedantic diagnostic -w hides) marks
+  S<char>'s E as specialized without enumerators, so the template's definition is not given to it (other/error35.C). :template when
+  taken, else nil (sema declares it as before)."
+  [scope n]
+  (when (and (sema/checking?) (:_tqual n) (not (sema/header-node? n)))
+    (let [[_ cn] (re-find #"^\s*(?:::)?\s*([A-Za-z_]\w*)\s*<" (str (:_tqual n)))
+          tid (when cn (find-template scope cn :class))]
+      (cond
+        (and tid (:_tnames n) (:_body n))
+        (let [o {:k :enum :node (dissoc n :_tqual :_tnames) :pnames (vec (:_tnames n))}]
+          (upd-tmpl! tid update :ool (fnil conj []) o)
+          (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls-peek cid)) (try (attach-one! tid cid o) (catch arbace.lang.ExceptionInfo _ nil))))
+          :template)
+        (and tid (nil? (:_tnames n)) (not (:_body n)) (:name n))
+        (let [ty (try (abi/unq (sema/resolve-type scope (str (:_tqual n)))) (catch arbace.lang.ExceptionInfo _ nil))]
+          (when (and (map? ty) (abi/class? ty) (not (dependent? ty)) (= tid (:tmpl (abi/cls-peek (:id ty)))))
+            (abi/update-cls! (:id ty) update :cx-espec-enums (fnil conj #{}) (:name n))
+            :template))
+        :else nil))))
+
+(def ^:dynamic *cx-espec-member* false)
+(defn- cx-espec-member-class
+  "cpp-read-tail4 (the checker): the class a ClassTemplateDecl `n` defined outside its class names by a qualifier of
+  non-dependent template arguments, `template <> template <class U> struct A<int>::B {...}` (an explicit specialization of the
+  member template B of A<int>, [temp.expl.spec]/17): A<int> ({:k :class}), else nil."
+  [n scope]
+  (when (and (sema/checking?) (not *cx-espec-member*) (:completeDefinition (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))))
+    (when-let [t (sema/text-before-name n)]
+      (when-let [mt (second (re-find #"\b(?:class|struct|union)\s+((?:[A-Za-z_][A-Za-z_0-9]*\s*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>)?\s*::\s*)+)$" t))]
+        (when (str/includes? mt "<")
+          (let [ty (try (abi/unq (sema/resolve-type scope (str/replace (str/trim mt) #"\s*::\s*$" ""))) (catch arbace.lang.ExceptionInfo _ nil))]
+            (when (and (map? ty) (abi/class? ty) (not (dependent? ty))) ty)))))))
+
 (defn declare-template
   "The :declare hook: a template's declaration node entered (nil when the node is not one of a template's)."
   [scope n]
@@ -6288,7 +6479,21 @@
   (when (= "VarTemplateDecl" (:kind n)) (cx-var-template-placeholder! scope n))
   (case (:kind n)
     "ClassTemplateDecl"
-    (if-let [[cn qt nested] (when (:completeDefinition (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))) (ool-qualifier n))]
+    (if-let [ec (cx-espec-member-class n scope)]
+      ;; (cpp-read-tail4, the checker: [temp.expl.spec]/17, `template <> template <class U> struct A<int>::B { ... };` explicitly
+      ;; specializes the member template B of the implicit specialization A<int>: A<int>'s own member template takes this
+      ;; definition (its other specializations keep the primary's); one of A<int>'s member template's specializations already
+      ;; made by a use before it is GCC's "specialization ... after instantiation", [temp.expl.spec]/7: template/spec8.C)
+      (let [cs (:scope (abi/cls (:id ec)))
+            old (find-template cs (:name n) :class)]
+        (when (and old (seq (:insts (tmpl old))) sema/*on-refusal* (not (sema/header-node? n)))
+          (sema/*on-refusal* (ex-info (str "codegen: specialization of '" (:name n) "' after instantiation") {:codegen/refused :template :cx/node n}) n))
+        ;; (a template-parameter-list of other kinds than the member template's is the parser's "redeclared with N template
+        ;; parameters" ([temp.class.general]/? with [temp.over.link]/6): the member template kept as it was; template/spec42.C)
+        (when (or (nil? old) (= (map (juxt :kind :pack) (tparams n)) (map (juxt :kind :pack) (:params (tmpl old)))))
+          (binding [*cx-espec-member* true] (declare-template cs n)))
+        :template)
+    (if-let [[cn qt nested] (when (and (not *cx-espec-member*) (:completeDefinition (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n))))) (ool-qualifier n))]
       ;; a member class of a class template defined outside it (G5: basic_ostream<_CharT, _Traits>::sentry)
       (let [tid (ool-class-template scope cn qt)
             _ (ool-head-check! (tmpl tid) n)
@@ -6345,7 +6550,7 @@
             (enter! scope (:name n) (cond-> {:e :tmpl :tk :class :id tid :pos (long (or (:_b n) 0))}
                                       ;; (queue 492, the checker: a member class template's access, sema's check-type-access!)
                                       (and (sema/checking?) (:cls scope) sema/*member-access*) (assoc :access sema/*member-access*)))))
-      :template))
+      :template)))
     "FunctionTemplateDecl"
     (if (cx-bad-member-template? scope n)
       ;; (queue 526, 518-1 (a), the checker: a class template's specialization's member template whose template parameters
@@ -6488,6 +6693,7 @@
                                     :access (when (:cls scope) sema/*member-access*)})
           (cx-alias-pack-check! (tmpl tid))
           (cx-pack-signature-check! (tmpl tid))
+          (cx-cast-signature-check! (tmpl tid))
           ;; a constructor template is found through its class (class-init's candidates), not by name
           (if ctor?
             (abi/update-cls! (:cls scope) update :ctor-tmpls (fnil conj []) tid)
@@ -6695,8 +6901,19 @@
           pid (next-id)
           params (tparams n)
           ss (bind-scope (:scope t) params nil pid)
-          args (try (partial-args ss t (template-text-args n))
+          args (try (try (partial-args ss t (template-text-args n))
                     (catch arbace.lang.ExceptionInfo x
+                      ;; (cpp-read-tail4, the checker: [temp.spec.partial.general]/7 ("if the enclosing class template is
+                      ;; instantiated, a declaration for every member template partial specialization is also instantiated"), a
+                      ;; partial specialization of a member template of a main file's class template's specialization whose
+                      ;; arguments name a member the enclosing arguments' class lacks -- `typename T::template some_type<int>` of T =
+                      ;; bar<int> -- is ill-formed; GCC marks the member template erroneous, its specializations incomplete, so a
+                      ;; variable of one is "aggregate ... has incomplete type and cannot be defined": template/crash104.C)
+                      (when (and (sema/checking?) (not (sema/header-node? n)) (:cls scope)
+                                 (some-> (abi/cls-peek (:cls scope)) :targs) (not (some-> (abi/cls-peek (:cls scope)) :header))
+                                 (re-find #"^codegen: (not a template: |no member named |no type named )" (str (ex-message x))))
+                        (upd-tmpl! tid assoc :cx-erroneous true)
+                        (throw (ex-info "cpp-read-tail4: an erroneous member partial specialization" {::erroneous true})))
                       ;; (queue 567: arguments the slice cannot evaluate -- `A<T, T{}>`'s T{} -- judged for deducibility first,
                       ;; [temp.spec.partial.match]/3, GCC's error at the declaration before the refusal: cpp0x/nondeduced7.C)
                       (when (sema/checking?)
@@ -6709,7 +6926,9 @@
                       (when (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n))
                                  (re-find #"^codegen: '.*' is not a valid template argument of the pointer parameter" (str (ex-message x))))
                         (sema/*on-refusal* x n))
-                      (throw x)))]
+                      (throw x)))
+                    (catch arbace.lang.ExceptionInfo x (if (::erroneous (ex-data x)) ::erroneous (throw x))))]
+      (when-not (= ::erroneous args)
       ;; a redeclaration of a partial specialization (its declaration, then its definition: <iterator_concepts.h>'s
       ;; iterator_traits<_Tp*>) is the same one, its definition kept (G4); its requires-clause its constraint (P14 (b))
       ;; (CP311 (a)'s measure: two partial specializations of the same arguments that differ in their constraints are two,
@@ -6730,6 +6949,13 @@
                                                         (re-find (re-pattern (str "\\bnoexcept\\s*\\(\\s*" (java.util.regex.Pattern/quote (:name p)) "\\s*\\)")) atext))
                                                i))
                                   params))
+            ;; (cpp-read-tail4, the checker: a second definition of the same partial specialization -- its arguments equivalent,
+            ;; an alias template's specialization replaced by its substitution ([temp.alias]/2) -- is a redefinition,
+            ;; [basic.def.odr]/1, as the variable template's (below); GCC's "redefinition of 'struct A<T (*)(Ts ...)>'":
+            ;; cpp0x/variadic-alias6.C's A<Fn<T,Ts...>*> and A<T(*)(Ts...)>)
+            _ (when (and same (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (:completeDefinition n)
+                         (:completeDefinition (:node same)) (not (identical? n (:node same))))
+                (sema/*on-refusal* (ex-info (str "codegen: redefinition of the partial specialization of '" (:name t) "'") {:codegen/refused :redefinition :cx/node n}) n))
             pt (cond-> {:id pid :params params :args args :node n :constraint (:requiresClause n) :scope (:scope t)
                         :forms (template-text-args n) :tmpl t}
                  (seq nx) (assoc :nx nx))]
@@ -6746,7 +6972,7 @@
           (when (:completeDefinition n)
             (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (identical? % same) pt %) ps))))
           :else
-          (upd-tmpl! tid update :partials conj pt)))))
+          (upd-tmpl! tid update :partials conj pt))))))
       :template)
     "ClassTemplateSpecializationDecl"
     (let [tid (or (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (sema/lookup (class-key-scope scope n) (:name n))) (fail :template "no primary template " (:name n)))
@@ -6892,6 +7118,7 @@
         ;; an explicit specialization of a member of a class template's specialization (template <> int Box<int>::get())
         (re-find #"^\s*template\s*<\s*>" text) (explicit-member-spec! scope n)
         :else nil))
+    "EnumDecl" (cx-member-enum! scope n)
     nil))
 
 ;; ---------------------------------------------------------------------------------------------
