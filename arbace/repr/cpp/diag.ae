@@ -5927,6 +5927,49 @@
 
 (swap! checks conj alignas-value)
 
+;; cpp-sema-rest: [dcl.fct.default]/4, in a function's declaration each parameter after one with a default argument has one,
+;; supplied in this or a previous declaration in the same scope: a redeclaration's, a member's out-of-class definition's
+;; (cpp's parser judges a first declaration alone): GCC's "default argument missing for parameter 2 of 'void f3(int, int)'",
+;; other/default3.C, default5.C. A function is its scope (the namespaces and classes enclosing it, an out-of-class definition's
+;; qualifier's class), name, template head's length and parameter types; a pack's not judged.
+(defn default-arg-order
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        acc (java.util.HashMap.)
+        decls (java.util.ArrayList.)]
+    (letfn [(fn! [path n tn]
+              (when (and (string? (:name n)) (mine-at n main) (not (str/includes? (str (get-in n [:type :qualType])) "...")))
+                (let [ps (filterv #(= "ParmVarDecl" (:kind %)) (:inner n))
+                      own (set (keep-indexed (fn [i x] (when (some map? (:inner x)) i)) ps))
+                      o (long (mine-at n main))
+                      q (when-let [[cls] (out-of-class src o)] cls)
+                      k [(if q (conj (vec (remove #(str/starts-with? % "ns:") path)) q) path) (:name n) tn (str (get-in n [:type :qualType]))]]
+                  (.add decls [k own (count ps) n]))))
+            (walk! [path xs]
+              (doseq [x xs :when (map? x)]
+                (case (:kind x)
+                  "NamespaceDecl" (walk! (conj path (str "ns:" (:name x))) (:inner x))
+                  "LinkageSpecDecl" (walk! path (:inner x))
+                  "CXXRecordDecl" (when (:name x) (walk! (conj path (:name x)) (:inner x)))
+                  "ClassTemplateDecl" (when-let [r (some #(when (= "CXXRecordDecl" (:kind %)) %) (:inner x))] (walk! (conj path (:name x)) (:inner r)))
+                  ("FunctionDecl" "CXXMethodDecl") (fn! path x 0)
+                  "FunctionTemplateDecl" (when-let [f (last (:inner x))]
+                                           (when (map? f) (fn! path f (count (remove #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner x))))))
+                  nil)))]
+      (walk! [] (:nodes u)))
+    (doseq [[k own np n] (sort-by #(long (mine-at (nth % 3) main)) decls)]
+      (let [u (into (or (.get acc k) #{}) own)]
+        (.put acc k u)
+        (when (seq own)
+          (let [i (reduce min u)]
+            (when (some #(not (contains? u %)) (range i np))
+              (let [[l c] (line-col starts (long (mine-at n main)))]
+                (.add out {:line l :col c :kind :error :rule :default-arg
+                           :msg (str "default argument missing for a parameter of '" (:name n) "' after one given a default argument")})))))))
+    (vec out)))
+
+(swap! checks conj default-arg-order)
+
 ;; cpp-sema-types: [temp.deduct.guide]/3, a deduction-guide declared in a class is declared with the same access as the member
 ;; class template it is for: GCC's "'template<class T> Y::B(T)-> Y::B<T>' has different access from 'template<class T> struct
 ;; Y::B'", at the guide; cpp1z/class-deduction94.C. A class's members walked in order with their access-specifiers (the
