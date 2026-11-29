@@ -176,7 +176,7 @@
 
 (def ^:dynamic *last-anon* nil) ; atom: the type of the last unnamed class declared (its member's or variable's type) ; a namespace-scope name declared at or after this token is not visible yet
 
-(declare class-lookup)
+(declare class-lookup cx-name-independent-ambiguous!)
 (declare cx-constexpr-string!)
 
 (defn- own-names
@@ -4612,6 +4612,12 @@
                       ;; (cpp-rt-own: split outside template argument lists, split-scope's: <functional>'s `using
                       ;; _Mem_fn_base<_Tp _Class::*>::_Mem_fn_base;`, whose `_Class::*` had cut the name, its constructors not inherited)
                       parts (vec (map str/trim (remove str/blank? (split-scope (str/trim target)))))
+                      ;; (cpp-read-tail3: an operator function's name as the declarations spell it, `operator !=` of the tokens'
+                      ;; text `operator!=`, so that unqualified lookup finds the using-declaration's synonym: [over.match.oper]/4's
+                      ;; search for operator!=, cpp2a/spaceship-eq15.C's `using U1::operator!=;`)
+                      parts (if-let [[_ op] (some->> (peek parts) (re-matches #"operator\s+([^\w\s].*)"))]
+                              (conj (pop parts) (str "operator" (str/replace op #"\s+" "")))
+                              parts)
                       gq? (str/starts-with? (str/trim target) "::")
                       es (if pack?
                            (if-let [ss (when-let [h (:pack-scopes @hooks)]
@@ -5717,11 +5723,22 @@
   [e & msg]
   (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/at (or (:cx-at e) (some-> *ce-pos* deref))})))
 
+;; cpp-read-tail3 (the checker): a variable's value read from its initializer evaluated in the evaluation of another expression
+;; leaves the evaluation's last position the reading expression's, so that a later sure error is reported there (GCC's error at the
+;; constexpr variable whose initializer reads it): cpp0x/constexpr-nullptr-2.C's `pa2->pa1->pa0->i`, reported at a2's initializer
+(declare ^:dynamic *ce-in-call*)
+(defn ce-keep-pos [f]
+  (let [p0 (some-> *ce-pos* deref) r (f)]
+    (when *ce-pos* (reset! *ce-pos* p0))
+    r))
+
 (defn- ce-sure!
   "h-cpp-consteval (the checker): ub! at the evaluation's last position; outside the checker, not a constant."
   [& msg]
   (if (checking?)
-    (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/at (some-> *ce-pos* deref)}))
+    (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/at (some-> *ce-pos* deref)
+                                                        ;; (cpp-read-tail3: outside every call, the variable's own expression)
+                                                        :cx/outside-calls (not *ce-in-call*)}))
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true}))))
 
 ;; (cpp-def, the checker: [expr.eq]/3, two functions' addresses compared by == or != -- each operand a function's name, its
@@ -6714,11 +6731,19 @@
                               (let [path (vec (::path p)) up (pop path)
                                     a (let [v @(::cell p)] (if (seq up) (get-in v up) v))]
                                 (when (vector? a) [path a])))]
-                 (if-let [[path a] arr-el]
-                   (let [n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
+                 (cond
+                   ;; (cpp-read-tail3, the checker: [expr.add]/4.1, a null pointer value plus or minus 0 is a null pointer value (as
+                   ;; before, below); any other integer added to or subtracted from it undefined, [expr.const]/5.8: GCC's "arithmetic
+                   ;; involving a null pointer"; cpp0x/constexpr-nullptr-2.C)
+                   (and (checking?) (number? p) (zero? (double p)) (number? (ce-num (ev (:n e)))) (not (zero? (long (ce-num (ev (:n e)))))))
+                   (ce-sure! "arithmetic involving a null pointer")
+                   arr-el
+                   (let [[path a] arr-el
+                         n (long (ce-num (ev (:n e)))) n (if (= "-" (:o e)) (- n) n) j (+ (long (peek path)) n)]
                      (when-not (<= 0 j (count a)) (ce-sure! "pointer arithmetic outside the bounds of its array (index " j ")"))
                      (assoc p ::path (conj (pop path) j)))
                  ;; (h-cpp-consteval: a pointer to an object, an array of one element, [expr.add]/4: moved by 0, itself)
+                 :else
                  (if (and (ce-loc? p) (zero? (long (ce-num (ev (:n e)))))) p
                  (do
                  ;; (cpp-rind, the checker: moved below 0 or past one beyond its one element, undefined, [expr.add]/4.3: GCC's
@@ -7292,7 +7317,7 @@
                ;; (cpp-ce2: one cell a variable in an evaluation, so that two of its lvalues are one location: `&g == &g`)
                (if-let [c (some-> *ce-unknown* deref (get [:global (:id e)]))]
                  {::cell c ::path []}
-                 (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v)) {})))]
+                 (let [c (atom (ce-keep-pos #(binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v)) {}))))]
                    (ce-adopt! c [] @c)
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
@@ -7317,7 +7342,7 @@
                        ;; read, not evaluated again -- cpp0x/overflow1.C's Fib<i>::value, each reading two others)
                        memo? (contains? v :cx-ice-val)
                        x (when-not memo? (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope (or (:def-scope v) *root*)} init))))
-                       c (atom (if memo? (:cx-ice-val v) (ce-wrap (:ty v) (binding [*ce-manifest* true *ce-in-call* true] (ce-eval x {})))))]
+                       c (atom (if memo? (:cx-ice-val v) (ce-wrap (:ty v) (ce-keep-pos #(binding [*ce-manifest* true *ce-in-call* true] (ce-eval x {}))))))]
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
                    ;; (cpp-sema-const: an automatic variable's object marked, ::lvar, for [expr.const]/13's permitted results)
@@ -8155,6 +8180,10 @@
           [dc bc] (cond (and (abi/ptr? tu) (abi/ptr? f)) [(class-id (:to tu)) (class-id (:to f))]
                         (abi/ref? t) [(class-id (:to t)) (class-id f)]
                         :else nil)]
+      ;; (cpp-read-tail3: [expr.static.cast]/4 with [conv.ptr]/3, a static_cast of a pointer to a class to a pointer to a base of
+      ;; it, an implicit conversion, the base unambiguous: GCC's "'A' is an ambiguous base of 'D'"; cpp0x/constexpr-nullptr-2.C)
+      (when (and (= kind "CXXStaticCastExpr") dc bc (not= dc bc) (abi/ptr? tu) (abi/derived-from? bc dc) (> (count (base-subobjects bc dc)) 1))
+        (fail :mptr-base "'" (:name (abi/cls dc)) "' is an ambiguous base of '" (:name (abi/cls bc)) "'"))
       (when (and dc bc (not= dc bc) (abi/derived-from? dc bc))
         (cond (> (count (base-subobjects dc bc)) 1) (fail :mptr-base "'" (:name (abi/cls bc)) "' is an ambiguous base of '" (:name (abi/cls dc)) "'")
               (some? (nth (abi/base-path dc bc) 2))
@@ -8394,6 +8423,16 @@
         ;; (cpp-diag-b, round 2: pointers to arrays, [conv.qual]/3 with DR 330)
         (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e)) (not (abi/void? (abi/unq (:to to)))) (cx-array-qual-bad? from to))
         (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (no qualification conversion of arrays)")
+        ;; (cpp-read-tail3: [conv.ptr]/3, a pointer to a class converts to a pointer to a base only when the base is unambiguous:
+        ;; GCC's "'A' is an ambiguous base of 'D'"; cpp0x/constexpr-nullptr-2.C's `constexpr A *pa3 = pd0;`)
+        (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e))
+             (let [fc (class-id (:to from)) tc (class-id (:to to))]
+               (and fc tc (not= fc tc) (abi/derived-from? fc tc) (> (count (base-subobjects fc tc)) 1))))
+        (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls (class-id (:to from)))) "' to base class '" (:name (abi/cls (class-id (:to to)))) "'")
+        ;; (cpp-read-tail3: [conv.ptr]/2, no standard conversion takes cv void* to a pointer to an object type, its pointee a class
+        ;; complete or not: GCC's "invalid conversion from 'void*' to 'X*'"; cpp0x/constexpr-nullptr-2.C's `constexpr X *px4 = pv0;`)
+        (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e)) (abi/void? (abi/unq (:to from))) (class-id (:to to)))
+        (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (no pointer conversion from void*)")
         (and (abi/ptr? to) (abi/ptr? from) (not (null-constant? e))
              ;; (a string literal's decay to char*: ISO C++11's ill-formed conversion GCC gives as a warning unless
              ;; -pedantic-errors, -Wwrite-strings; not judged here)
@@ -10813,6 +10852,39 @@
               (when (and dc bc (not= dc bc) (abi/derived-from? dc bc) (= 1 (count (cx-paths dc bc))))
                 (cx-access! ctx bc (:name (abi/cls bc)) :public dc nil)))))))
 
+;; cpp-read-tail3 (the checker): [dcl.init.list]/3 for an enumeration T from a list of one element v that is no braced list: v of type
+;; T itself, or of a class type (its conversion functions, [dcl.init.general]/16.7), initializes as before; since C++17 (P0138R2,
+;; /3.8) a direct-list-initialization of an enumeration with a fixed underlying type from v of a scalar type implicitly convertible
+;; to the underlying type (an arithmetic type, an unscoped enumeration) is T(v), a narrowing conversion to the underlying type
+;; ill-formed; otherwise /3.9's copy- or direct-initialization from v, which no standard conversion makes for an enumeration
+;; ([conv.integral]/1 converts from one, never to one): GCC's "invalid conversion from 'int' to 'A'", "cannot convert 'int' to 'E'
+;; in initialization"; cpp1z/direct-enum-init1.C
+(declare narrow-check!)
+(defn cx-class-to-enum!
+  "cpp-read-tail3 (the checker): an enumeration `tu` initialized from an expression of class type `cid` ([dcl.init.general]/16.7
+  with [over.match.conv]/1: a conversion function whose type converts to the enumeration by a standard conversion sequence, so
+  one yielding the enumeration itself or a reference to it -- an explicit one only in a direct-initialization, `direct?`; a
+  static_cast, a C-style or functional cast too, [expr.static.cast]/4): none, GCC's \"invalid cast from type 'T' to type 'D'\",
+  \"cannot convert 'T' to 'D' in initialization\"."
+  [cid tu direct?]
+  (when (and (checking?) cid (abi/enum? tu) (:complete (abi/cls cid)) (empty? (conv-tmpls cid))
+             (not-any? (fn [f] (let [g (fnd f) r (some-> g :ty :ret abi/non-ref abi/unq)]
+                                 (and g (or direct? (not (:explicit g))) (= r tu))))
+                       (conv-fns cid)))
+    (fail :conversion "cannot initialize a variable of type '" (:name (abi/enm (:id tu))) "' from class '" (:name (abi/cls cid)) "' (no conversion function to it)")))
+
+(defn- cx-enum-list-init!
+  [tu x direct? ctx]
+  (when (and (checking?) (abi/enum? tu) (map? x) (not= :init-list (:op x)) (map? (:ty x)) (class-id (:ty x)))
+    (cx-class-to-enum! (class-id (:ty x)) tu direct?))
+  (when (and (checking?) (abi/enum? tu) (map? x) (not= :init-list (:op x)) (map? (:ty x)))
+    (let [ft (abi/unq (:ty x)) en (abi/enm (:id tu))]
+      (when (and en (not= ft tu) (not (abi/class? ft)) (or (abi/arith? ft) (abi/enum? ft) (abi/ptr? ft) (abi/mptr? ft) (= :nullptr (abi/bn ft))))
+        (if (and (>= (long *cxx-year*) 17) direct? (:fixed en)
+                 (or (abi/arith? ft) (and (abi/enum? ft) (not (:scoped (abi/enm (:id ft)))))))
+          (narrow-check! (init-for (abi/underlying tu) x ctx :direct) (abi/underlying tu) x)
+          (fail :conversion "cannot initialize a variable of type '" (:name en) "' with a value of another type (list-initialization)"))))))
+
 (defn init-for
   "The initializer of an object of type `t` from `src`: nil (none), a typed expression, an init-list node
   {:op :init-list :items [...]}, or a vector of constructor arguments (direct-initialization); `style` :copy :direct
@@ -11076,6 +11148,8 @@
                       ;; braced list there is GCC's "braces around scalar initializer")
                       (when (and (checking?) (= :init-list (:op (first (:items src)))) (abi/scalar? tu))
                         (fail :scalar-braces "braces around scalar initializer"))
+                      ;; (cpp-read-tail3: an enumeration from a list's single element, cx-enum-list-init!)
+                      (cx-enum-list-init! tu (first (:items src)) (and (= style :list) (not *cx-copy-list*)) ctx)
                       ;; (queue 602, the checker: by copy-initialization for copy-list-initialization, *cx-copy-list*: an
                       ;; element of class type converts by its non-explicit conversion functions alone, cpp0x/explicit15.C's
                       ;; `int n2 = {t};` of `explicit operator int()`)
@@ -11506,7 +11580,14 @@
         es (if (and (empty? q) (implicit-alloc-fns nm) (not (.containsKey ^java.util.HashMap (:names *root*) (str " implicit " nm))))
              (do (implicit-alloc! nm) (lk)) es)
         ;; class members found through a class's scope keep their class
-        es (if (and (seq q) (seq es)) es es)]
+        es (if (and (seq q) (seq es)) es es)
+        ;; (cpp-read-tail3: C::_ of a class with name-independent members _, cx-name-independent-ambiguous!; an unqualified _ in a
+        ;; member function the class's member found)
+        _ (when (and (checking?) (= "_" nm) (seq es))
+            (let [qcid (if (seq q)
+                         (try (class-id (:ty (first (filter #(= :type (:e %)) (lookup-qualified (:scope ctx) q g))))) (catch arbace.lang.ExceptionInfo _ nil))
+                         (some #(when (#{:field :indirect} (:e %)) (:cls %)) es))]
+              (cx-name-independent-ambiguous! qcid nm)))]
     ;; (queue 492, the checker: an unqualified name no lookup finds, the parser's own lookup found nothing either (:_ent),
     ;; and no declaration of the unit has its name, so argument-dependent lookup cannot find it either, [basic.lookup.argdep]/4,
     ;; [temp.names]/3; GCC's "'x' was not declared in this scope", at the name)
@@ -11681,6 +11762,14 @@
                     (and (= "-" o) (abi/arith? (abi/unq lt)) (p? rt))
                     (and (#{"+" "-"} o) (or (abi/mptr? (abi/unq lt)) (abi/mptr? (abi/unq rt)))))
             (fail :nullptr-operands "invalid operands of types '" (cx-tyname lt) "' and '" (cx-tyname rt) "' to binary 'operator" o "'")))))
+    ;; (cpp-read-tail3, the checker: [expr.add]/1-2, pointer arithmetic on a pointer to a completely-defined object type: one to a
+    ;; class not complete is GCC's "invalid use of incomplete type 'struct X'"; cpp0x/constexpr-nullptr-2.C's `px0 + 0`)
+    (when (and (checking?) (#{"+" "-"} o))
+      (doseq [t [lt rt] :let [u (abi/unq t)]
+              :when (and (abi/ptr? u) (abi/class? (abi/unq (:to u))))
+              :let [c (abi/cls (:id (abi/unq (:to u))))]
+              :when (and c (not (:complete c)) (not (:defining c)) (not (:tmpl c)) (not (:header c)))]
+        (fail :incomplete "invalid use of incomplete type '" (:name c) "'")))
     (case o
       "<=>" (three-way l r)
       ("+" "-")
@@ -11891,7 +11980,9 @@
   [ctx t items]
   (case (count items)
     0 {:op :zero-val :ty (abi/unq t) :cat :pr}
-    1 (:e (narrow-check! {:i :expr :e (cast-expr ctx t (first items) true)} t (first items)))
+    1 (do ;; (cpp-read-tail3: T{v} a direct-list-initialization, cx-enum-list-init!)
+          (cx-enum-list-init! (abi/unq t) (first items) true ctx)
+          (:e (narrow-check! {:i :expr :e (cast-expr ctx t (first items) true)} t (first items))))
     (fail :expr "a braced functional cast of a scalar type with " (count items) " elements")))
 
 (defn- cx-using-map
@@ -12217,6 +12308,24 @@
   [q qcid]
   (= (str (first q)) (str (:name (abi/cls qcid)))))
 
+;; cpp-read-tail3 (the checker): C++26's name-independent declarations (P2169R4), [basic.scope.scope]/5-6: a non-static data member
+;; named _ (an anonymous union's member too) is name-independent, so a class may declare it beside other members named _ (GCC
+;; accepts them before C++26 with a pedwarn); a name lookup in the class whose result holds more than one declaration of _ of which
+;; one is name-independent is ambiguous ([basic.lookup.general]/4 as P2169R4 words it; [class.member.lookup]/6): GCC's "request
+;; for member '_' is ambiguous", "reference to '_' is ambiguous", at the use: o._, an implicit this->_, C::_, a mem-initializer,
+;; a designator, offsetof.
+(defn- cx-ni-ambiguous? [cid]
+  (let [es (try (class-lookup cid "_") (catch arbace.lang.ExceptionInfo _ nil))
+        ents (distinct (map (fn [[c e]] (case (:e e) :field [:field (:cls e c) (:i e)] :indirect [:indirect (:chain e)] :fn [:fn (:id e)] :type [:type (:ty e)] [(:e e) e])) es))]
+    (and (>= (count ents) 2) (some #(#{:field :indirect} (first %)) ents))))
+
+(defn cx-name-independent-ambiguous!
+  "cpp-read-tail3 (the checker): a lookup of `nm` in class `cid` that finds a name-independent member _ beside another declaration
+  of _ (cx-ni-ambiguous?): ambiguous."
+  [cid nm]
+  (when (and (checking?) cid (= "_" (str nm)) (cx-ni-ambiguous? cid))
+    (throw (ex-info "codegen: reference to '_' is ambiguous (name-independent declarations)" {:codegen/refused :ambiguous}))))
+
 (defn- member-expr [ctx n]
   (let [[objn] (kids n)
         o (analyze ctx objn)
@@ -12250,6 +12359,8 @@
               (when m (vec (map str/trim (remove str/blank? (split-scope (second m))))))))
         qcid (when (seq q) (let [e (first (filter #(= :type (:e %)) (lookup-qualified (:scope ctx) q)))] (class-id (:ty e))))]
     (when-not cid (fail :member "member of a non-class"))
+    ;; (cpp-read-tail3: o._ of a class with name-independent members _, cx-name-independent-ambiguous!)
+    (cx-name-independent-ambiguous! (or qcid cid) nm)
     (if capf
       (field-node obj cid (:i capf))
     (do
@@ -13048,6 +13159,127 @@
   [ctx args]
   (binding [*reversing-eq* [(:ty (second args)) (:ty (first args))]] (operator-call ctx "==" [(second args) (first args)])))
 
+;; ---------------------------------------------------------------------------------------------
+;; cpp-read-tail3 (the checker): C++20's rewritten and reversed equality candidates ([over.match.oper]/3.4.4, /4 as P2468R2
+;; words it, /9; [over.match.best]/2.8)
+
+(defn- cx-would-correspond?
+  "cpp-read-tail3 (the checker): whether the operator!= entity `e` would correspond to the operator== function `g` (fnd) if its
+  name were operator== ([basic.scope.scope]/4): two non-template functions of the same parameter-type-list (top-level cv-qualifiers
+  dropped, [dcl.fct]/5), both members with the same cv-qualifiers and ref-qualifier or both not, equivalent trailing requires-clauses;
+  two function templates (g a specialization of one) of equivalent template-heads and parameter-type-lists ([temp.over.link]/6-7:
+  template parameters equivalent by position), template.ae's tmpl-head."
+  [g e]
+  (if-let [tid (:tid (:tinst g))]
+    (boolean (and (= :tmpl (:e e)) (= :fn (:tk e)) (:tmpl-head @hooks)
+                  (let [a ((:tmpl-head @hooks) tid) b ((:tmpl-head @hooks) (:id e))] (and a (= a b)))))
+    (boolean (when (= :fn (:e e))
+               (when-let [h (fnd (:id e))]
+                 (and (not (:tinst h))
+                      (= (boolean (:cls g)) (boolean (:cls h)))
+                      (= (boolean (:static g)) (boolean (:static h)))
+                      (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty h))))
+                      (= (boolean (:va (:ty g))) (boolean (:va (:ty h))))
+                      (or (not (:cls g)) (and (= (boolean (:cq g)) (boolean (:cq h))) (= (:refq g) (:refq h))))
+                      (= (some-> (:trailing-defer g) second str) (some-> (:trailing-defer h) second str))))))))
+
+(defn- cx-eq-rewrite-target?
+  "cpp-read-tail3 (the checker): [over.match.oper]/4 (P2468R2): the operator== function `fid` is a rewrite target with first operand
+  o unless a search for operator!= in the scope S finds a function or function template that would correspond to it: S the scope
+  of o's class `ocid` for a member (a class's search, its bases' members too, [class.member.lookup]), else the namespace scope of
+  the function, searched from the expression (its using-declarations replaced by what they name, [basic.lookup.general]/3; the
+  members of an inline namespace taken as the enclosing namespace's, [namespace.def.general]/7). A specialization of a function
+  template is one when its template is."
+  [ctx fid ocid]
+  (let [g (fnd fid)
+        es (if (:cls g)
+             (when ocid (map second (class-lookup ocid "operator!=")))
+             ;; (from the expression: a namespace's declarations after it not yet declared, *cutoff* at the last node analyzed)
+             (let [p (some-> *at* deref :_b)]
+               (binding [*cutoff* (if (and p (pos? (long p))) (min (long *cutoff*) (long p)) *cutoff*)]
+                 (try (lookup (:scope ctx) "operator!=") (catch arbace.lang.ExceptionInfo _ nil)))))]
+    (not-any? #(cx-would-correspond? g %) es)))
+
+(defn- cx-eq-objics
+  "cpp-read-tail3 (the checker): the implicit object parameter's conversion of the operand `o` for the member `g`
+  ([over.match.funcs]/4-5): an lvalue reference to its class, const for a const member; a member declared without a
+  ref-qualifier binds an rvalue too (so the operand is taken as an lvalue); nil for a ref-qualified one (not judged)."
+  [o g]
+  (when (and (:cls g) (not (:static g)) (not (:refq g)) (not (:explicit-obj g)))
+    (ics (assoc o :cat :lv) {:k :ref :to (cond-> {:k :class :id (:cls g)} (:cq g) (assoc :c true))})))
+
+(defn- cx-not-bool-rewritten!
+  "cpp-read-tail3 (the checker): [over.match.oper]/9, a rewritten operator== candidate selected for an operator @ (x != y's
+  !(x == y), or a reversed y == x) whose return type is not cv bool: GCC's \"return type of '...' is not 'bool'\"."
+  [fid]
+  (when-let [g (fnd fid)]
+    (let [rt (:ret (:ty g))]
+      (when (and rt (not= abi/bool* (abi/unq rt)) (not (some #(and (map? %) (= :auto (:k %))) (tree-seq coll? seq rt))))
+        (throw (ex-info (str "codegen: return type of '" (:name g) "' is not 'bool' (used as rewritten candidate)")
+                        {:codegen/refused :nomatch}))))))
+
+(defn- cx-eq-reversed!
+  "cpp-read-tail3 (the checker): x == y whose non-rewritten candidates are none viable ([over.match.oper]/3.4.4, /4, /9): the
+  reversed candidates y == x that are rewrite targets with first operand y, members of y's class (y.operator==(x)) and the
+  non-members found by unqualified lookup and argument-dependent lookup (templates deduced from y, x); none viable while the
+  operands of class type have no conversion function (so no built-in candidate, [over.built]) and none is an enumeration: GCC's
+  \"no match for 'operator=='\" (`sure?` false when the non-rewritten candidates' templates had an unsure drop); one best: its
+  return type cv bool (/9), and a built-in candidate operator==(P, P) of a pointer type P the class operand's conversion function
+  yields, better for one operand and worse for the other, the call ambiguous ([over.match.best]/2)."
+  [ctx args sure?]
+  (let [[l r] args
+        nm "operator=="
+        rcid (class-id (:ty r))
+        cc (:call-candidates @hooks)
+        unsure (volatile! false)
+        specs (fn [callee as]
+                (when cc
+                  (let [x (try (cc ctx callee as) (catch arbace.lang.ExceptionInfo _ (vreset! unsure true) nil))]
+                    (when (pos? (long (or (:unsure-drops (meta x)) 0))) (vreset! unsure true))
+                    x)))
+        rtm (when rcid (vec (keep (fn [[_ x]] (when (and (= :tmpl (:e x)) (= :fn (:tk x))) (:id x))) (class-lookup rcid nm))))
+        rms (when rcid (concat (second (method-set-of rcid nm)) (when (seq rtm) (specs {:op :fnset :fns [] :name nm :tmpls rtm :obj r} [l]))))
+        acls (adl-classes args)
+        found (filter #(friend-visible? acls %) (try (lookup (:scope ctx) nm) (catch arbace.lang.ExceptionInfo _ nil)))
+        ftm (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) found))
+        frees (distinct (concat (filter #(not (:cls (fnd %))) (map :id (filter #(= :fn (:e %)) found)))
+                                (adl-fns args nm)
+                                (when (seq ftm) (specs {:op :fnset :fns [] :name nm :tmpls ftm} [r l]))))
+        cands (concat
+                (for [f (distinct rms) :let [g (fnd f) ps (:ps (:ty g))]
+                      :when (and g (:cls g) (not (:static g)) (= 1 (count ps)) (not (:va (:ty g))) (not (:explicit-obj g))
+                                 (trailing-ok? g) (cx-eq-rewrite-target? ctx f rcid))]
+                  [f [(ics l (first ps)) (cx-eq-objics r g)]])
+                (for [f frees :let [g (fnd f) ps (:ps (:ty g))]
+                      :when (and g (not (:cls g)) (= 2 (count ps)) (not (:va (:ty g))) (trailing-ok? g) (cx-eq-rewrite-target? ctx f nil))]
+                  [f [(ics l (second ps)) (ics r (first ps))]]))
+        viable (vec (filter #(every? some? (second %)) cands))
+        better (fn [a b] (and (every? true? (map #(not (better-ics? %2 %1)) a b)) (boolean (some true? (map better-ics? a b)))))
+        bests (filter (fn [[f a]] (every? (fn [[h b]] (or (= f h) (better a b))) viable)) viable)
+        cids (keep #(class-id (:ty %)) args)]
+    (when-not @unsure
+      (cond
+        (empty? viable)
+        (when (and sure? (seq cids)
+                   (every? #(and (empty? (conv-fns %)) (empty? (conv-tmpls %)) (not (:glam-conv (abi/cls %)))) cids)
+                   (not (some #(abi/enum? (abi/unq (abi/non-ref (:ty %)))) args)))
+          (throw (ex-info (str "codegen: no match for 'operator==' (no viable candidate, reversed or not, operand types "
+                               (pr-str (mapv #(select-keys (abi/unq (abi/non-ref (:ty %))) [:k :n :id]) args)) ")")
+                          {:codegen/refused :nomatch})))
+        (= 1 (count bests))
+        (let [[f rc] (first bests)]
+          (cx-not-bool-rewritten! f)
+          ;; (the built-in operator==(P, P) of a pointer type P: an operand's class converting to P by a conversion function, the
+          ;; other operand to P by a standard conversion)
+          (doseq [cid cids
+                  cf (conv-fns cid) :let [h (fnd cf) p (some-> h :ty :ret abi/non-ref abi/unq)]
+                  :when (and h (not (:explicit h)) p (abi/ptr? p))
+                  :let [bc [(ics l p) (ics r p)]]
+                  :when (and (every? some? bc) (not-any? #(= 3 (long (or (:rank %) 0))) (map (fn [a c] (when-not (class-id (:ty a)) c)) args bc)))]
+            (when (and (some true? (map better-ics? rc bc)) (some true? (map better-ics? bc rc)))
+              (fail :overload "ambiguous call (a reversed operator== and the built-in operator==)"))))
+        :else nil))))
+
 (defn operator-call
   "An overloaded operator's call ([over.match.oper]): the members of the first operand's class and the non-members found
   by unqualified lookup and ADL; nil when none is viable (the built-in operator then)."
@@ -13109,9 +13341,16 @@
                              (pr-str (mapv #(select-keys (abi/unq (abi/non-ref (:ty %))) [:k :n :id]) args)) ")")
                         (cond-> {:codegen/refused :nomatch}
                           (seq (mapcat #(:explain (meta %)) [mspecs tspecs])) (assoc :cx/explain (vec (distinct (mapcat #(:explain (meta %)) [mspecs tspecs])))))))
+        ;; (cpp-read-tail3, the checker: x == y with no candidate, its reversed ones, cx-eq-reversed!; the clause never taken)
+        (and (checking?) (= o "==") (= 2 (count args)) (>= (long *cxx-year*) 20) (some class-operand? args)
+             (do (cx-eq-reversed! ctx args true) false))
+        nil
         (= o "=") (fail :assign "no operator=")
         ;; C++20's rewritten candidate: a != b as !(a == b)
-        (= o "!=") (when-let [c (operator-call ctx "==" args)] {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
+        (= o "!=") (when-let [c (operator-call ctx "==" args)]
+                     ;; (cpp-read-tail3, the checker: the rewritten operator== selected returns cv bool, [over.match.oper]/9)
+                     (when (and (checking?) (>= (long *cxx-year*) 20) (= :call (:op c))) (cx-not-bool-rewritten! (:fn c)))
+                     {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
         (#{"<" ">" "<=" ">="} o) (rewritten-relational ctx o args)
         (reversible-eq? o args) (reversed-eq ctx args)
         :else nil)
@@ -13199,7 +13438,8 @@
             (let [[l r] args
                   ;; (a member's implicit object parameter, [over.match.funcs]/4: an lvalue reference to its class, const for a
                   ;; const member function)
-                  objics (fn [o g] (when (not (:refq g)) (ics o {:k :ref :to (cond-> {:k :class :id (:cls g)} (:cq g) (assoc :c true))})))
+                  ;; (cpp-read-tail3: one declared without a ref-qualifier binds an rvalue too, [over.match.funcs]/5, cx-eq-objics)
+                  objics (fn [o g] (when (not (:refq g)) (ics (assoc o :cat :lv) {:k :ref :to (cond-> {:k :class :id (:cls g)} (:cq g) (assoc :c true))})))
                   bg (fnd best)
                   bps (:ps (:ty bg))
                   bc (if (contains? ms best) [(objics l bg) (ics r (first bps))] [(ics l (first bps)) (ics r (second bps))])
@@ -13222,7 +13462,11 @@
                            ;; that these are ambiguous, even though the second is reversed", an error under -pedantic-errors)
                            (when (and (every? some? rc) (some true? (map better-ics? rc bc)) (some true? (map better-ics? bc rc))
                                       (or (not (same? f)) *pedantic-errors*))
-                             (fail :overload "ambiguous call (operator== and a reversed candidate)")))]
+                             (fail :overload "ambiguous call (operator== and a reversed candidate)"))
+                           ;; (cpp-read-tail3: a reversed candidate better than the best taken in order is selected, its return
+                           ;; type cv bool, [over.match.oper]/9)
+                           (when (and (every? some? rc) (not-any? true? (map better-ics? bc rc)) (some true? (map better-ics? rc bc)))
+                             (cx-not-bool-rewritten! f)))]
               (when (every? some? bc)
                 (doseq [f (distinct frees) :let [g (fnd f) ps (:ps (:ty g))]
                         :when (and (not (:tinst g)) (not (:cls g)) (= 2 (count ps)) (not (:va (:ty g))) (not (ne g)))]
@@ -13230,17 +13474,21 @@
                   (judge! f [(ics l (second ps)) (ics r (first ps))]))
                 (doseq [f (distinct rms) :let [g (fnd f) ps (:ps (:ty g))]
                         :when (and g (:cls g) (not (:static g)) (= 1 (count ps)) (not (:va (:ty g))) (not (:explicit-obj g))
-                                   ;; (no operator!= member corresponding to it, [over.match.oper]/4)
-                                   (not-any? #(let [h (fnd %)] (and h (= (mapv (fn [t] (abi/unq (abi/non-ref t))) (:ps (:ty h)))
-                                                                         (mapv (fn [t] (abi/unq (abi/non-ref t))) ps))
-                                                                    (= (boolean (:cq h)) (boolean (:cq g)))))
-                                             (second (method-set-of (:cls g) "operator!="))))]
+                                   ;; (no operator!= member corresponding to it, [over.match.oper]/4; cpp-read-tail3: searched in
+                                   ;; the class of y, the reversed candidate's first operand, cx-eq-rewrite-target?)
+                                   (cx-eq-rewrite-target? ctx f rcid))]
                   (judge! f [(ics l (first ps)) (objics r g)])))))]
         (cond
           (nil? best) (cond (#{"<" ">" "<=" ">="} o) (rewritten-relational ctx o args)
+                            ;; (cpp-read-tail3, the checker: x == y none viable, its reversed candidates, cx-eq-reversed!; never taken)
+                            (and (checking?) (= o "==") (= 2 (count args)) (>= (long *cxx-year*) 20) (some class-operand? args)
+                                 (do (cx-eq-reversed! ctx args (every? #(zero? (long (or (:unsure-drops (meta %)) 0))) [mspecs tspecs])) false))
+                            nil
                             ;; (CP338 (a): none viable, a != b's rewritten candidate !(a == b), [over.match.oper]/3.4: a
                             ;; class's defaulted operator!= visible in a defaulted <=>'s body, (x <=> y) != 0 of std::strong_ordering)
-                            (= o "!=") (when-let [c (operator-call ctx "==" args)] {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
+                            (= o "!=") (when-let [c (operator-call ctx "==" args)]
+                                         (when (and (checking?) (>= (long *cxx-year*) 20) (= :call (:op c))) (cx-not-bool-rewritten! (:fn c)))
+                                         {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
                             (reversible-eq? o args) (reversed-eq ctx args))
           ;; (cpp-rt-own4, the code generator: the built-in candidate for two operands of one enumeration type, [over.built]/16's
           ;; operator==(T, T) and the relational ones, exact matches, better than a function reached through a user-defined
@@ -14404,7 +14652,10 @@
     ;; (h-cpp-consteval: and an assignment's, an increment's)
     ;; (a begin inside a macro's expansion, its expansion's location: the line the diagnostic is on)
     ;; (cpp-p2564: a default argument's or a default member initializer's at its use, *cx-at-override*)
-    (if (and (checking?) (map? r) (:op r) (not (#{:int :float :str :null} (:op r))) (:range n) (or *cx-at-override* (not (:cx-at r))))
+    ;; (cpp-read-tail3: a name's own, not the position its variable's folded initializer carried -- cpp0x/constexpr-nullptr-2.C's
+    ;; `pa2->pa1->pa0->i`, whose null indirection was put at pa2's initializer `&a2`)
+    (if (and (checking?) (map? r) (:op r) (not (#{:int :float :str :null} (:op r))) (:range n)
+             (or *cx-at-override* (not (:cx-at r)) (and (= "DeclRefExpr" (:kind n)) (= :addr (:op r)))))
       (assoc r :cx-at (or *cx-at-override* (let [b (get-in n [:range :begin])] (if-let [x (:expansionLoc b)] (assoc (:range n) :begin x) (:range n)))))
       r)))
 
@@ -14718,6 +14969,8 @@
                         {:op :int :v off :ty abi/ulong* :cat :pr}
                         (if-let [nm (:f c)]
                           (let [cid (or (class-id t) (fail :expr "offsetof in a non-class " (pr-str t)))
+                                ;; (cpp-read-tail3: a member _ among name-independent ones, cx-name-independent-ambiguous!)
+                                _ (cx-name-independent-ambiguous! cid nm)
                                 ;; (cpp-indep2, the checker: [support.types.layout]/1, offsetof's type a complete class: GCC's "invalid
                                 ;; use of incomplete type", in the class's own member-specification; ext/builtin-offsetof4.C,
                                 ;; template/offsetof2.C)
@@ -14960,6 +15213,9 @@
                  e (first es)]
              ;; (queue 502: the member's access through the qualifier's class, cx-mptr-access!)
              (cx-mptr-access! ctx es q g (get-in k [:referencedDecl :name]))
+             ;; (cpp-read-tail3: &C::_ of name-independent members _, cx-name-independent-ambiguous!)
+             (when (and (checking?) (= "_" (get-in k [:referencedDecl :name])))
+               (cx-name-independent-ambiguous! (try (class-id (:ty (type-entity (lookup-qualified (:scope ctx) q g)))) (catch arbace.lang.ExceptionInfo _ nil)) "_"))
              (case (:e e)
                :field (let [qc (class-id (:ty (type-entity (lookup-qualified (:scope ctx) q g))))
                             f (nth (:fields (abi/cls (:cls e))) (:i e))]
@@ -15547,6 +15803,10 @@
           (scalar-list-cast ctx t args))
         :else (let [a (analyze ctx k)
                     _ (cx-named-cast! (:kind n) t a)
+                    ;; (cpp-read-tail3: a cast of a class object to an enumeration, cx-class-to-enum!)
+                    _ (when (and (checking?) (#{"CXXFunctionalCastExpr" "CStyleCastExpr" "CXXStaticCastExpr"} (:kind n)) (map? (:ty a))
+                                 (not (abi/ref? t)) (abi/enum? (abi/unq t)))
+                        (cx-class-to-enum! (class-id (:ty a)) (abi/unq t) true))
                     ;; (cpp-sweep, the checker: a reinterpret_cast between pointer to member types, [expr.reinterpret.cast]/10,
                     ;; which the slice's conversions refuse: a cast of its own, no constant expression, cpp0x/pr85437-2.C)
                     r (if (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (abi/mptr? (abi/unq t)) (some-> a :ty abi/unq abi/mptr?)
@@ -15638,7 +15898,10 @@
                              (every? #(= "PackExpansionExpr" (:kind %)) (kids (first ks))))
                     (fail :expr "compound literal of non-object type 'void'"))
                   (scalar-list-cast ctx t (:items (first args))))
-              :else (cast-expr ctx t (first args) true)))))
+              :else (do ;; (cpp-read-tail3: T(x) of a class object x to an enumeration T, cx-class-to-enum!)
+                        (when (and (checking?) (= 1 (count args)) (map? (:ty (first args))) (not (abi/ref? t)) (abi/enum? (abi/unq t)))
+                          (cx-class-to-enum! (class-id (:ty (first args))) (abi/unq t) true))
+                        (cast-expr ctx t (first args) true))))))
     "CXXScalarValueInitExpr" (let [qt (get-in n [:type :qualType])
                                    t (resolve-type (:scope ctx) qt)]
                                ;; (CX12, fifth slice: T() naming a member type, its access as a declaration's, check-type-access!)
@@ -17251,6 +17514,13 @@
                                    [:field (get-in i [:anyInit :name])])
                                [x] (kids i)]
                            [k x])))
+        ;; (cpp-read-tail3, the checker: a mem-initializer _ of a class with name-independent members _, [class.base.init]/2's lookup
+        ;; in the class ambiguous, cx-name-independent-ambiguous!, at the mem-initializer)
+        _ (when (and (checking?) (not (:implicit f)))
+            (doseq [i (:inits f) :when (and (not (:baseInit i)) (not (:delegatingInit i)) (= "_" (get-in i [:anyInit :name])))]
+              (try (cx-name-independent-ambiguous! cid "_")
+                   (catch arbace.lang.ExceptionInfo e
+                     (throw (ex-info (.getMessage e) (cond-> (ex-data e) (:_range i) (assoc :cx/node {:range (:_range i)}))))))))
         ;; (cpp-sema-types, the checker: [class.base.init]/2, a mem-initializer-id naming a type names the constructor's class, a
         ;; direct base or a virtual base of it: another type -- a class template's specialization's `T(0)` for T = int* -- is
         ;; GCC's "type 'int*' is not a direct base of 'A<int*>'", at the mem-initializer; template/ctor5.C)
@@ -17973,10 +18243,49 @@
                   (string? (:name c)) (:cx-node c) (not (header-node? (:cx-node c))) (not (:header c)) (not (:targs c)) (not (:lambda c))
                   (re-find #"^codegen: '[^']+' is a (private|protected) member of " (str (.getMessage ^Throwable e)))))))
 
+;; cpp-read-tail3 (the checker): a default member initializer is checked as its class's constructors would use it
+;; ([class.mem.general]/? with [class.base.init]/9; [dcl.init.general]/15: `= {...}` copy-list-initializes, `{...}` direct-list-
+;; initializes), GCC at the end of a non-template class's definition (whether or not a constructor uses it) and for a class
+;; template's specialization when its default constructor is used: an implicit default constructor's analysis takes its error for
+;; the constructor's deletion, unreported. Each member's initializer analyzed once more here, its error at the initializer:
+;; cpp1z/direct-enum-init1.C's struct W, W2<0> and W3<A, B, C, D>.
+(defn cx-nsdmi-check!
+  [cid]
+  (let [c (abi/cls cid)]
+    (when (and (checking?) *on-refusal* c (:complete c) (not (:header c)) (not (:cx-nsdmi-done c)) (not (:union c))
+               (some-> (:cx-node c) header-node? not))
+      (abi/update-cls! cid assoc :cx-nsdmi-done true)
+      (let [ctx {:scope (:scope c) :cls cid :this-type (abi/ptr {:k :class :id cid})}]
+        (doseq [fl (:fields c)
+                :let [dn (:init fl)]
+                :when (and (map? dn) (:range dn) (:name fl) (not (header-node? dn)) (not (abi/ref? (:ty fl))))]
+          (let [cl (when (= "InitListExpr" (:kind dn))
+                     (when-let [b (get-in dn [:range :begin :offset])]
+                       (let [^String src *src*]
+                         (when (<= (long b) (count src))
+                           (loop [i (dec (long b))]
+                             (cond (neg? i) nil
+                                   (Character/isWhitespace (.charAt src (int i))) (recur (dec i))
+                                   (= \= (.charAt src (int i))) dn
+                                   :else nil))))))
+                at0 (some-> *at* deref)]
+            (try (binding [*cutoff* Long/MAX_VALUE *cx-no-imm* true *cx-copy-list* (or *cx-copy-list* cl)]
+                   (init-for (:ty fl) (nsdmi-guard cid fl #(analyze ctx dn)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
+                 (catch arbace.lang.ExceptionInfo e
+                   (when (and (:codegen/refused (ex-data e)) (not (:cx/reported (ex-data e))))
+                     (*on-refusal* e (if (:cx/node (ex-data e)) (:cx/node (ex-data e)) (or (some-> *at* deref) dn)))))
+                 (finally (when *at* (reset! *at* at0))))))))))
+
 (defn analyze-implicit!
   "An implicit (or defaulted) special member's definition (analyze-implicit*!); a deleted call in it is the member's
   deletion, no use of the deleted function (queue 463: cx-deleted-implicit! reports at a use only)."
   [fid]
+  ;; (cpp-read-tail3: a class template's specialization's default member initializers, its default constructor used,
+  ;; cx-nsdmi-check!)
+  (when (checking?)
+    (let [f (fnd fid)]
+      (when (and f (= :ctor (:kind f)) (empty? (:ps (:ty f))) (:cls f) (:tmpl (abi/cls (:cls f))))
+        (cx-nsdmi-check! (:cls f)))))
   (binding [*cx-in-implicit* true] (analyze-implicit*! fid))
   (cx-addr-escalation! fid))
 
@@ -18043,7 +18352,17 @@
             ;; expression" error at the call alone, the function's own construct a -Winvalid-constexpr warning:
             ;; cpp23/constexpr-nonlit13.C)
             (throw (ex-info (str "codegen: constexpr variable '" (:name v) "' must be initialized by a constant expression (" m ")")
-                            {:codegen/refused :constexpr :cx/node {:range (or (when-not (and (:cx/pce d) (>= (long *cxx-year*) 23) *invalid-constexpr-warned*) (:cx/at d))
+                            {:codegen/refused :constexpr :cx/node {:range (or (when-not (and (:cx/pce d) (>= (long *cxx-year*) 23) *invalid-constexpr-warned*)
+                                                                               ;; (cpp-read-tail3: an error outside every call placed before the
+                                                                               ;; variable -- in another variable's initializer its value was read
+                                                                               ;; from -- is the variable's own, at the variable)
+                                                                               (if (and (:cx/outside-calls d) (:cx-range v)
+                                                                                        (some-> (:cx/at d) :begin :offset number?)
+                                                                                        (some-> (:cx-range v) :begin :offset number?)
+                                                                                        (= (get-in d [:cx/at :begin :file]) (get-in (:cx-range v) [:begin :file]))
+                                                                                        (< (long (get-in d [:cx/at :begin :offset])) (long (get-in (:cx-range v) [:begin :offset]))))
+                                                                                 (:cx-range v)
+                                                                                 (:cx/at d)))
                                                                              ;; (cpp-sema-misc: a constructor that is not defined, called by the
                                                                              ;; initialization itself, no place of its own: at the initializer, GCC's
                                                                              ;; "used before its definition"; cpp1z/constexpr-array2.C)
@@ -19083,5 +19402,10 @@ protected:
                  (do (entry! (nth order i)) (recur (inc i)))
                  (when-let [more (seq (when-not (some-> *fatal* deref) (when-let [h (:pending @hooks)] (h))))]
                    (doseq [x more] (when-not (some-> *fatal* deref) (entry! x)))
-                   (recur i))))))))
+                   (recur i)))))
+           ;; (cpp-read-tail3, the checker: the main file's non-template classes' default member initializers, cx-nsdmi-check!)
+           (when (and (checking?) *on-refusal* (not (some-> *fatal* deref)))
+             (doseq [[cid c] (sort-by key @abi/*classes*)
+                     :when (and (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (some (comp map? :init) (:fields c)))]
+               (cx-nsdmi-check! cid))))))
       {:fns @*fns* :vars @*vars* :order @*order* :classes @abi/*classes* :enums @abi/*enums* :ns-tags @abi/*ns-tags* :root root}))))
