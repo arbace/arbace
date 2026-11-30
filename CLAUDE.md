@@ -92,7 +92,8 @@ Prior art:
   pinned by `test/oracle/frozen-jar.sha256`; `bin/lib/frozen.bash`, its tools' namespaces from the
   checkout as `.clj` links before the jar, repr/java's not among them since JN6): the oracle's
   reference, the back end of `bin/repr-java check --suite` (the converted baseline compiled by the
-  jar's own compiler, Clojure's suite run on it), the edges' recordings (`bin/j2g-edge`,
+  jar's own compiler, Clojure's suite run on it), the edges' JVM recordings (`bin/j2g-edge --jvm`, the oracle tier's since
+  2026-11-30: HotSpot's orders of `getDeclaredMethods` and the frozen jar's Arbace classes, which the own recorder keeps;
   `bin/javac-vendor edge`) and the data generators (`bin/jrt testdata|manifest|standins`,
   `jrt-coverage`); a JDK is the reference javac `bin/javac-vendor classes` compares javac on Arbace
   with. Nothing of repr/java starts a JVM (JN6, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built:
@@ -421,7 +422,9 @@ Prior art:
   `jdk/provenance.edn`; `bin/jrt-convert update` regenerates them, `verify` checks them, the vendoring tools reading
   without javac by default since JN9f (`bin/lib/repr-java/host.bash`'s `repr_java_vendor_read`; `REPR_JAVA_VENDOR_READ=javac`
   the old read; `bin/repr-java read --no-javac`); standalone S1); `jdk/edge.edn`, the JVM's answers j2g needs, so j2g uses no JVM reflection or ASM
-  (`bin/j2g-edge update`, `verify`, `trace`; S2, doc/STANDALONE-NOTES.md); `bin/jrt`); `overlay/go/` patches Go's runtime.
+  (`bin/j2g-edge update`, `verify`, `trace`; S2, doc/STANDALONE-NOTES.md; since 2026-11-30 recorded without the JVM: each j2g run
+  writes what it asked of its edge, `OUT/edge-asked.edn`, which `test/j2g/edge_own.ae` answers from the platform's class files,
+  A8c's declarations, doc/go/J2G-SPEC.md "As built: the own recorder"; `--jvm` the frozen JVM's record); `bin/jrt`); `overlay/go/` patches Go's runtime.
   `jdk/javac/`: javac's Java forms (jdk26u's jdk.compiler with its generated sources,
   java.compiler, `CommandLine` and the java.base classes javac's world needs, unpatched; jrt's
   own Java and j2g variants for that world in `overlay/jdk/javac/`; since JN7 also the JDK build's
@@ -650,9 +653,10 @@ Prior art:
   interpreted from their committed forms against the JDK's recorded runs), and the generated variants'
   check (`bin/generated-check`, F7.3: `arbace/lang/go/CompilerNodes.ae` and `CompilerAOTFn.ae`, and
   since GP7 repr/go's generated Go forms, the dumper `go/arbace/repr/go/godump` and the renamed copy of gc's
-  syntax `go/arbace/repr/go/internal/syntax`, regenerated and compared with the committed files), and since 2026-10-24 `bin/j2g-edge verify` on the
-  frozen JVM (j2g's edge recorded afresh: an embedded namespace's new JDK class makes `jdk/edge.edn`
-  stale), and `bin/reap` (REAP1: the REAP matrix judged from the checks' recorded results, seconds), and since REAP8 the new levels' essential subsets (doc/FULL-SUPPORT-SURVEY.md, "As built: REAP8"): `bin/goi check --aot --essential` (`test/goi/essential-aot.txt`), `bin/java-check --essential-compiled` (the essential tests that pass compiled, one program cached by key) and `bin/clojure-tests --aot --essential` (`test/clojure/essential-aot.txt`'s namespaces compiled alone, cached by key), and since REAP7b `bin/arbace-go --build-program --check mixed` (a user's program of the three languages, its Go package compiled through its own goi table, built on the gate's executable, cached by key, and run; `--weekly` all of `test/programs/`), and since SM9 Scheme's essential subsets, about 1.5 minutes in two chains (`si-essential`: `bin/si unit`, `test --si`, `check --only test/scheme/essential-check.txt` with the negative controls, `r7rs`, `srfi`, then `check --aot --only test/scheme/essential-aot.txt`, si-aot-essential's before the crops tier; `scheme-read-essential`: repr/scheme's read check and round trip over every corpus but whimsical, `spec-check`, `bin/si corpora files`; on stage 0 and Go alone, Chez's dumps of the essential corpora from `test/scheme/records/essential/`, SCS2 (a); the hosts `:chez` and `:chibi`, `test/gate/steps.edn`'s `:host-ids`, the oracle tier's), and since O8 OCaml's essential subsets, about 1.5 minutes in two chains (`oi-essential`: `bin/oi test`, `repl-check`, `check --only-list test/ocaml/essential-check.txt`, OC67 (a), with the negative control, then the four judgments of the records, OC160 (a), oi-divergences' before the crops tier; `ocaml-read-essential`: `bin/repr-ocaml corpus check`, `roundtrip --text samples stdlib`, `menhir --check`, `embed-check`, `ocamllex-check`, `ocamlyacc-check`, `own-read --check`; no AOT step, OC95 (a); on stage 0 and Go alone, the host `:ocaml` the oracle tier's), the heavy steps, the whole-program j2g runs among them, one at a time under the heavy lock. Since the crops tier (the user, 2026-11-17;
+  syntax `go/arbace/repr/go/internal/syntax`, regenerated and compared with the committed files), and since 2026-10-24 `bin/j2g-edge verify`
+  (j2g's edge recorded afresh: an embedded namespace's new JDK class makes `jdk/edge.edn` stale; on the frozen JVM until
+  2026-11-30, since on stage 0: the gate build's two j2g runs' questions, `KEY20/amd64/{j2g,j2g-tests}/edge-asked.edn`, answered from
+  the platform's class files, with its negative control; the JVM's record the oracle tier's `j2g-edge-jvm`), and `bin/reap` (REAP1: the REAP matrix judged from the checks' recorded results, seconds), and since REAP8 the new levels' essential subsets (doc/FULL-SUPPORT-SURVEY.md, "As built: REAP8"): `bin/goi check --aot --essential` (`test/goi/essential-aot.txt`), `bin/java-check --essential-compiled` (the essential tests that pass compiled, one program cached by key) and `bin/clojure-tests --aot --essential` (`test/clojure/essential-aot.txt`'s namespaces compiled alone, cached by key), and since REAP7b `bin/arbace-go --build-program --check mixed` (a user's program of the three languages, its Go package compiled through its own goi table, built on the gate's executable, cached by key, and run; `--weekly` all of `test/programs/`), and since SM9 Scheme's essential subsets, about 1.5 minutes in two chains (`si-essential`: `bin/si unit`, `test --si`, `check --only test/scheme/essential-check.txt` with the negative controls, `r7rs`, `srfi`, then `check --aot --only test/scheme/essential-aot.txt`, si-aot-essential's before the crops tier; `scheme-read-essential`: repr/scheme's read check and round trip over every corpus but whimsical, `spec-check`, `bin/si corpora files`; on stage 0 and Go alone, Chez's dumps of the essential corpora from `test/scheme/records/essential/`, SCS2 (a); the hosts `:chez` and `:chibi`, `test/gate/steps.edn`'s `:host-ids`, the oracle tier's), and since O8 OCaml's essential subsets, about 1.5 minutes in two chains (`oi-essential`: `bin/oi test`, `repl-check`, `check --only-list test/ocaml/essential-check.txt`, OC67 (a), with the negative control, then the four judgments of the records, OC160 (a), oi-divergences' before the crops tier; `ocaml-read-essential`: `bin/repr-ocaml corpus check`, `roundtrip --text samples stdlib`, `menhir --check`, `embed-check`, `ocamllex-check`, `ocamlyacc-check`, `own-read --check`; no AOT step, OC95 (a); on stage 0 and Go alone, the host `:ocaml` the oracle tier's), the heavy steps, the whole-program j2g runs among them, one at a time under the heavy lock. Since the crops tier (the user, 2026-11-17;
   doc/GATE-DIET-SURVEY.md, "As built: the crops tier") the essential gate is the core (makefile, markers, seed, stage0, go-build, go-smoke,
   diffcheck, suite-go, oracle-go, goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential,
   programs, generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
@@ -702,8 +706,8 @@ Prior art:
   and repr/rust (`bin/repr-haskell`, `bin/repr-rust` round trips), unparked 2026-11-03, are in `--full` again (`haskell-roundtrip`,
   `rust-roundtrip` and their crops' chains). Run it when the Java forms'
   front end, repr/java, repr/go, j2g or jrt change (after a change to `overlay/jdk/java.base`, jrt's closure
-  or repr/java, `bin/jrt-convert update` first; after a change to what j2g asks of the JVM,
-  `bin/j2g-edge update`). `--full` is serial by default since GT3 (GTS13 (a); at once its chains overload a 62 GB host:
+  or repr/java, `bin/jrt-convert update` first; after a change to what j2g asks of its edge,
+  `bin/j2g-edge update`, after a gate build of the change). `--full` is serial by default since GT3 (GTS13 (a); at once its chains overload a 62 GB host:
   REAP9's runs, 2026-10-26). Since GD1 (doc/GATE-DIET-SURVEY.md, GDS1-GDS20 decided 2026-11-13, "As built: GD1") the night
   runs `bin/night` (its header the contract: a clean checkout at its upstream, the disk at most 85%, one gate, a pass
   fast-forwarding `--ff DIR`): `bin/gate --nightly` (GT8.4's subsets and slices; since GD2 every rotated subset by one rule, `bin/gate-subsets`; since
