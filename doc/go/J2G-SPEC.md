@@ -270,12 +270,14 @@ jdk.internal.event.Event or jdk.jfr.Event declaring none of them gains public sy
 `shouldCommit`); `:cut` the class file's public members in the member tables' order (`Class.toString`'s spelling of the
 types), a constant only where `Field.get` may read it (a public class of an exported package); `:member-types` `getMethods`',
 `getFields`' and `getConstructors`' types over the class files' hierarchy; `:unexported` the modules' `module-info.class`
-(Module's unqualified exports, ModulePackages); `:exists` a class file of the platform, or for `arbace.*` the checkout's
-source declaring the class (`(defclass ... Name` in its file). Kept recorded, taken from jdk/edge.edn: HotSpot's order of
-`getDeclaredMethods`, in no class file (`:method-order`, and the methods of a class whose recorded order is not the sorted one, a
-class of the JDK's CDS archive), and `:cut` and `:member-types` of the frozen jar's Arbace classes (`arbace/lang/XMLHandler`); the
-recorder checks they cover what the runs asked (every overload asked, every member of an ordered class, the order's lists the
-class file's declared methods) and reports a problem otherwise. `bin/j2g-edge verify` (the essential step `j2g-edge`, on
+(Module's unqualified exports, ModulePackages); `:exists` a class file of the platform. Kept recorded, taken from
+jdk/edge.edn: HotSpot's order of `getDeclaredMethods`, in no class file (`:method-order`, and the methods of a class whose
+recorded order is not the sorted one, a class of the JDK's CDS archive), and the answers about the frozen jar's Arbace classes
+(`:exists` of `arbace.*`, `:cut` and `:member-types` of `arbace/lang/XMLHandler`: the jar is pinned, so the JVM's answer cannot
+change; the checkout's sources define 71 asked classes the jar lacked, `Compiler$CF$*`, `CInterp`, `GoInterp`, `SchemeInterp`,
+which the recorder counts apart and answers as the jar does); the recorder checks they cover what the runs asked (a name the class
+declares has its recorded order, whose lists are the class file's declared methods; every member of an ordered class; a recorded
+answer for each Arbace class asked of `:cut` and `:member-types`) and reports a problem otherwise. `bin/j2g-edge verify` (the essential step `j2g-edge`, on
 `:gate` and `:stage0`) records the questions of the gate build's two runs (`KEY20/amd64/j2g/edge-asked.edn`,
 `KEY20/amd64/j2g-tests/edge-asked.edn`, which `bin/arbace-go`'s gate build keeps) and compares the record with jdk/edge.edn byte
 for byte, then its negative control (jdk/edge.edn with a class's flags and an `:exists` answer changed must differ); `update`
