@@ -26025,3 +26025,36 @@ the TSV's symbols per unit crate, `LC_ALL=C sort -u`. Union 10,131 defines. core
 6,268 -> 6,840, hashbrown new (21); the backtrace crates are unchanged (no eval case reaches more of them than abort.rs). Every old
 line is kept. The keys files are not touched: each crate's owner records its keys with inline-keys --record after its rounds.
 The alternative, the union over all 74 cases, was left out again: only the six eval cases score.
+
+## 2026-11-30 — Rust C6: slice 14c, core's and alloc's units over the union targets (queue 600c, VM)
+
+Slice 14c started from slice 13c's end (59e6db3a1). It cherry-picked 600f's union targets (f669c6e9a) and, later, the main
+agent's 8056fcdf1: the five iface-extras lines found by this slice's probes (unit.rs, io/io_slice/repr_iovec.rs,
+num/imp/dec2flt/table.rs, core_simd's masks.rs, char/methods.rs). The probes (core-check at the keys, against a scratch copy
+of the tree) cleared the silent keys: from_ascii_bytes_radix_impl (three of them), io_slice's advance and deref, lemire's
+compute_product_approx, fmt's Pointer for *const T, core_simd's resize, and char::MAX_LEN_UTF8.
+
+The shared commits, one change each, are listed in the survey's "Slice 14c". The causes:
+- **from_ascii_bytes_radix_impl.** A macro_rules! defined in a statement (run_unchecked_loop!) could not see the locals of its
+  definition site: our hygiene keyed locals by the expansion's mark alone. rustc's late resolution removes the mark at the
+  macro's MacroDefinition rib. We record the definition's context, map each expansion's mark to it, and let the local lookup
+  fall back along that chain.
+- **The core module list.** core_check's #[path] rule now applies to every crate, which brought in io_slice's repr module.
+- **slice::Iter's extra alloca.** rustc keeps the switch on `T::IS_ZST`: SimplifyConstCondition runs on the generic MIR.
+  build-run's reprint marked such constants, but mono's instantiate*, which lib-unit uses, did not, so the switch was folded.
+- **call_once.** Natively built rust-call bodies had no spread argument.
+- **Optional overflow Asserts.** These are gotos in a crate without overflow checks, as in rustc's codegen_assert_terminator.
+- Smaller ones: the bool-to-i8 transmute in pair aggregates, the constant GEP folding into globals, and the assert message of a
+  macro body with a metavariable.
+
+Alternatives considered:
+- For the hygiene fix, renaming the macro's body identifiers to the definition's mark at transcription. That was rejected:
+  bindings made inside the expansion must stay distinct.
+- For _mm_pause, adding stdarch's vendored macro files to core's index. That was left: sse2.rs then needs the SIMD types, which
+  is far more than one key.
+
+Numbers (s14a, one run): core L2 513 -> 760 of 848 equal (the union targets: 554 -> 848 built), items 265 -> 267 of 275; alloc L2
+268 -> 339 of 351, items 25 of 25. eval/std.rs 3,843 -> 3,542 (core 421 -> 186), intrinsics.rs 3,482 -> 3,330, vectors.rs 3,528 ->
+3,385, abort.rs 3,252 -> 3,250. The own tree has 6,137 own defines. The controls differ, and nothing equal was lost. inline-keys
+--record: core +118 keys and num-{impl#11}-leading_zeros (hashbrown's, by hand); alloc +1. No gate.
+
