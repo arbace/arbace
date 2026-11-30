@@ -26168,3 +26168,22 @@ rustc_codegen_ssa mir/{analyze,rvalue,block}.rs, rustc_mir_transform unreachable
   difference is not where the previous probe looked. The real stages are dumped for the next attempt.
 Numbers: std's L2 went 5,032 -> 5,184 equal and 365 -> 260 differ. abort.rs went 1,646 -> 1,491 rustc's of 8,935. Checks,
 once each: the crossed control, own read-back with both controls, own-std (73 down, 0 up). No gate.
+
+## 2026-11-30 — std's differing L2 callees, slice 16e (queue 600e, VM)
+
+The main line bf9a76302 was merged into 600e-std-diffs (0482823e9; keys files as their sorted unions, the journal both sides;
+every branch commit's hunks checked present in the merged files). Core's index and attributes and alloc's native interface
+were rebuilt for the merged core_check, typeck and build_run. The previous agent's four commits were judged by one std build
+(b3r against slice 14e's measure, by symbol): e71b5aec0 (constant alignments: callback's ELFMAG, IoSlice's empty slice) and
+f2bf4c429 (assert!'s match text: merge_tracking_child_edge) gained their rows. 91cfcec33 (typeck, reference Fn impls after
+step 0) left trace_fn as it was. d964caad5 (upstream instances) lost 254 equal rows: it gave core's symbol to every instance
+core's IR defines. Fixed by 8d9659e40 (mono.ae). rustc's upstream_monomorphization without share-generics reuses only an
+`#[inline(never)]` item's instance (compiler/rustc_middle/src/ty/instance.rs, rust 1.99.1's source in the rust-src apk).
+Alternative considered: reverting d964caad5. Kept with the condition instead, because assert_failed's rows need it.
+Measured on b4: L2 5,203 equal / 245 differ / 144 refused of 5,592 (was 5,184 / 260), items 293 of 325, none lost; own
+7,611, read back equal with both controls; own-std 73 down, 0 up; abort.rs 1,491 -> 1,470 rustc's of 8,935.
+The drop flag stays open. Our generic ElaborateDrops equals the host's rustc 1.100 on a reduction, and 1.100 -O0 keeps the
+flag at the instance. 1.99.1's codegen skips no-op landing pads per instance (find_noop_landing_pads with ExtraInfo), which
+explains the missing personality and cleanups but not the missing flag stores (survey, "Slice 16e"). Alternatives not
+taken: porting the per-instance no-op landing pads alone (the flag would still differ), or guessing a flag removal without
+1.99.1's binary to check it.

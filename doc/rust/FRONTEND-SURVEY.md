@@ -6849,3 +6849,47 @@ Left (std's differing callees):
 - one-offs: assert! message newlines, "ELF" c-string alignment, a dangling inttoptr, share-generics assert_failed, and
   UnwindTerminate's panic_cannot_unwind in callback/thread_start. (libc timespec Default's local instance and
   MAPPINGS_CACHE's mangled name went to the main line's slice 16.)
+
+### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
+
+The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
+both sides). Core's index and attributes (core-attrs.txt now holds ops/bit.rs) and alloc's native interface were rebuilt
+first, because the merge changed core_check, typeck and build_run. The probes ran over std's unit with the targets of slice
+14e, so the rows compare by symbol with that measure.
+
+The rules, each after rustc 1.99.1's source:
+- build_run (e71b5aec0): a promoted's array and a scalar constant of an aggregate type are aligned as their type. `&ELFMAG`
+  is now at 1 (dl_iterate_phdr's callback) and an empty `&[IoSlice]` at 8 (`<&[IoSlice] as Default>::default`).
+- expand (f2bf4c429): assert!'s message writes a match expression as rustc's pretty printer does, its arms on lines of
+  their own (btree's merge_tracking_child_edge).
+- mono and build_run (d964caad5, then 8d9659e40): Instance::upstream_monomorphization. Without share-generics (std's
+  reference is `-Zshare-generics=no`), only an `#[inline(never)]` item reuses the upstream crate's instance;
+  LIB_UNIT_UPSTREAM_DEFS lists the defines core's and alloc's IR export. d964caad5 alone gave every instance core's IR
+  defines core's symbol, and the probe lost 254 equal rows (`MaybeDangling::new`, `<[u8]>::is_empty`, ...).
+  8d9659e40 restores them, and `assert_failed::<Option<usize>, Option<usize>>` stays core's, so both
+  `ExactSizeIterator::len` rows are equal.
+- typeck (91cfcec33): an overloaded call through a reference after the first autoderef step takes the reference's Fn or
+  FnMut impl. It did not change trace_fn's row: ours still calls the vtable, rustc calls
+  `<&mut dyn FnMut(&Frame) -> bool as FnMut>::call_mut`. Left.
+
+Numbers: std's L2 went 5,184 -> **5,203** equal of 5,592, and differs 260 -> **245**. The items went 291 -> 293 of 325.
+By symbol against slice 14e's measure: 17 rows became equal, none was lost, and 14 rows are new (3 equal, 11 refused). The
+refusals are callees reached since the merge that this copy's exports lack: core's ops::bit impls behind the Shr
+track_caller fix, core::error::Error's default methods, and `str`'s and Path's Borrow. The own tree went 7,590 -> 7,611.
+own-std: 73 of 74 cases went down and none went up. **abort.rs went 1,491 -> 1,470 rustc's of 8,935** (std 862 -> 841), and
+eval/std.rs 2,079 -> 2,058. No case is all own. Checks, once each: the compare's crossed control differs; the own tree reads
+back equal with both controls differing; own-std. No gate.
+
+The drop flag (Box<[MaybeUninit<T>], A>::assume_init, 10 rows; btree's mem::replace, 3 rows) is not solved. What is known:
+- Our generic ElaborateDrops output (work/stages-ai.edn) equals rustc 1.100's, line for line, on a reduction (the host's
+  rustc, `-Zdump-mir`). rustc 1.100 at -O0 keeps the flag at the instance as well: the `_7` alloca, its stores, and three
+  unreachable cleanup blocks. So the port of MoveData, MaybeInitializedPlaces and is_unwind_dead is not where 1.99.1 differs.
+- rustc 1.99.1's codegen (rustc_codegen_ssa/src/mir/mod.rs) finds no-op landing pads per instance (find_noop_landing_pads
+  with ExtraInfo: a cleanup drop of a type with no drop glue, `A = Global`, is a no-op), skips them in its reachability, and
+  sets the personality only when a reachable cleanup is not a no-op. That accounts for rustc's missing personality and
+  cleanup blocks, but not for the missing flag stores: the flag is assigned four times in reachable blocks, so
+  non_ssa_locals makes it Memory.
+- The reference IR (no flag, no cleanup, no personality) is what rustc's opt-level-3 MIR of the same body gives (GVN and
+  SimplifyConstCondition fold the flag). Which of 1.99.1's -O0 passes or codegen steps removes it is still open. A 1.99.1
+  binary would settle it, and the VM has none.
+- UnwindTerminate needs no fix: panic_cannot_unwind appears as often in ours as in rustc's.
