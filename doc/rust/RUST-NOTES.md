@@ -1235,3 +1235,40 @@ The user chose RIND11 (a): the pinned toolchain held outside apk.
   `ARBACE_RUSTC_HOME` elsewhere (exit 0); `bin/repr-rust helper` built against the pinned rustc-dev (18 s, 0.7 GB; `RUNPATH` the
   tree's `usr/lib`, the driver and libLLVM 23.1.3 from it); `bin/repr-rust test --samples` passed (1 min 14 s, 0.6 GB); `bin/gate
   --pins`: rust's pin held (the haskell and oracle-packs pins fail as before, unrelated).
+
+## C3 on the main host: no mono fact from the record for the six (2026-11-30, branch `rust-host-1129`)
+
+The Mac's coordinator offered the host part 1 of queue 600's answer (2026-11-29 20:10 UTC): C3 of 542/558, no mono fact from the
+record, measured by rsi-build's batch.log. Base `mac/600-rust-l2-whole-closure` f74bd303c, worktree `.tmp/worktrees/rust-host-1129`.
+
+**Where C3 stood.** The task's list (core's macro-made atomic and accumulate methods, locs, hashbrown's identity before round 2,
+RFP48/RFP49's rest, try_process's bounds, opaque returns) is 542's of 2026-11-23: 558 (462 -> 9) and 565 (9 -> 0, the Mac's rsi20)
+made them native. The host's last measure (rust-l1-1124, 2026-11-24; `test/rust/eval-inputs-linux-amd64.edn`) had C3 own on five,
+vectors taking 16 facts from the record: 8 callees and 8 fn-symbols, all `core::core_simd::swizzle::{impl#1}::resize::<N>` (for
+`Mask<i8, 16>` and `Mask<i32, 4>`, called by `Mask::to_bitmask`, core_simd/masks.rs:314), "attributes are not in core's sources
+(a macro-made item)".
+
+**Cause.** `Mask::resize` is hand-written (core_simd/swizzle.rs:642), not macro-made. mono's `ext-attrs` finds an impl's method in
+the sources by its index among the file's impls when the impl's header names (`src-header-names`: each path's last segment, so
+`Mask<T, N>` gives Mask, T, N) equal the interface's (`si-header-names`); the latter counted a type parameter `(param I "T")` but
+not a const parameter `(cparam I "N")` (#{"Mask" "T"}), so no impl with a const parameter in its header ever fit, and its method
+fell to RF13's once-named fallback, which fails for a name two impls of the file share (Simd's and Mask's `resize`). The Mac's
+rsi20 had 0 because its core-attrs cache (`*macro-attrs*`) happened to hold the path.
+
+**Fix** (5c3269c07, mono.ae `si-header-names`): a const parameter's name counts as a type parameter's. Over std-iface-native's
+1,515 methods of `core`/`alloc`/`std` impls with a const parameter in their header, ext-attrs knows 228 before and 396 after; the
+168 that changed were all unknown before (no known answer moved; the most in core_simd's swizzle, masks and cmp, core::array, slice
+iterators). 1,119 stay unknown (macro-made impls and the like); none is called by the six.
+
+**Measure** (rsi-build at this head, `RF_FACT_TRACE=1 RF_NATIVE_IFACE=1 RF_NATIVE_NAMES=np5 RF_EXTRA_IFACE=core whole pass:core
+native-iface:hashbrown:libc:unwind RF_DROP_GLUE=1 RF11_BATCH=1 rsi-build --native-core`, under the big lock; vectors 41 min, the
+five 68 min, peak 3.6 GB): `fact-refused` lines **16 -> 0** (vectors 0, intrinsics 0, panics 0, std 0, threads 0, unwind 0); every
+`build-run: NAME: facts native` count full (vectors callees 1611/1611, fn-symbols 902/902; std callees 1975/1975, layouts
+4691/4691, locs 2002/2002; threads callees 1451/1451, layouts 6189/6189); 6 of 6 own in front.tsv, 0 stub calls. The case-inputs
+writer's C3 rule (`arbace.rust.check`: own when every `a/b` of the why is full) gives C3 own on all six.
+
+Inputs, made at this head on the host: the 542 caches (queue assets `542-c6-caches.tar.xz`, `542-rust-inputs.tar.xz`, paths
+rewritten) for core's whole pass, alloc's and std's passes, std's deps and np5's names; `std-iface-native` assembled from them
+(core 27,199 equal / 164 differ / 135 missing, rust-l1's figures; alloc and std all equal); the exports re-made: `core-export --rsi`
+(511 bodies, 16 min), `--rsi-outside` with 565's regex (404, 39 min), `lib-export --rsi std` (64), the two CTFE keys (2); core-attrs
+rebuilt by rsi-build (its key holds mono.ae).
