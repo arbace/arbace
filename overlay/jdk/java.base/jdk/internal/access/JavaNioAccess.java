@@ -1,10 +1,10 @@
 /*
  * Arbace (overlay/jdk, doc/classes/JAVA-CONFORMANCE-SURVEY.md, java-ffm-1127): jdk26u's jdk.internal.access.JavaNioAccess
  * (https://github.com/openjdk/jdk26u at baf63fb, src/java.base/share/classes/jdk/internal/access/JavaNioAccess.java),
- * derived mechanically (test/jrt/derive.ae, each replacement asserted once): without getDirectBufferPool, whose
- * VM.BufferPool is a nested interface of jrt's hand-written jdk.internal.misc.VM (the direct buffers' pool of the
- * management beans, outside the Go build). The change Copyright (c) the Arbace authors; Eclipse Public License 1.0.
- * jdk26u's notice follows.
+ * derived mechanically (test/jrt/derive.ae, the replacement asserted once): getDirectBufferPool's BufferPool is
+ * jdk.internal.jrt.BufferPool (java-world-1129), VM.BufferPool's members, VM.BufferPool being a nested interface of jrt's
+ * hand-written jdk.internal.misc.VM (Go, no nested class): the direct buffers' pool of the management beans. The change
+ * Copyright (c) the Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
  */
 /*
  * Copyright (c) 2007, 2024, Oracle and/or its affiliates. All rights reserved.
@@ -37,12 +37,18 @@ import jdk.internal.access.foreign.MappedMemoryUtilsProxy;
 import jdk.internal.access.foreign.UnmapperProxy;
 import jdk.internal.foreign.AbstractMemorySegmentImpl;
 import jdk.internal.foreign.MemorySessionImpl;
+import jdk.internal.jrt.BufferPool;
 
 import java.lang.foreign.MemorySegment;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 
 public interface JavaNioAccess {
+
+    /**
+     * Used by {@code jdk.internal.misc.VM}.
+     */
+    BufferPool getDirectBufferPool();
 
     /**
      * Constructs a direct ByteBuffer referring to the block of memory starting

@@ -1086,6 +1086,24 @@ covers what.
   exact replacements `test/jrt/derive.ae` makes (the `ffm-*-derivation` tables and `nio-buffer-derivation`, which hold their
   replaced text; each file's header says so): Copyright (c) Oracle and/or its affiliates, under the GNU General Public License
   version 2 with the Classpath Exception (text below), the derivations Arbace's own (Eclipse Public License 1.0).
+- Direct buffers and JNDI's LDAP provider (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-world-1129"; the user's
+  decisions of 2026-11-29; recorded by the rule of B7): the derived overlay `overlay/jdk/java.base/java/nio/Bits.java` is
+  jdk26u's file of the same path (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.base/share/classes/`) with the
+  exact replacements `test/jrt/derive.ae` makes (`direct-bits-derivation`, which holds its replaced text; its header says
+  so); `java/nio/DirectByteBuffer.java` and `DirectByteBufferR.java`, derived from the JDK build's `HeapByteBuffer.java` and
+  `HeapByteBufferR.java` as before, hold jdk26u's `src/java.base/share/classes/java/nio/Direct-X-Buffer.java.template`'s
+  constructors, attachment, Deallocator and cleaner (`direct-ctor`); `jdk/internal/jrt/BufferPool.java` holds the members of
+  jdk26u's `jdk.internal.misc.VM.BufferPool`, `sun/nio/ch/FileChannelImpl.java` jdk26u's `getMappedBufferPool` and
+  `getSyncMappedBufferPool` and `sun/management/ManagementFactoryHelper.java` jdk26u's `getBufferPoolMXBeans` and
+  `createBufferPoolMXBean` (`src/java.management/share/classes/`); and the jdk26u sources the closure adds
+  (`test/jrt/jrt_sources.ae`'s `direct-buffer-sources`, `java/nio/BufferCleaner.java` and `sun/nio/Cleaner.java`, and
+  `ldap-provider-sources`, 143 files of `src/java.naming/share/classes`: JNDI's LDAP provider, its toolkit and URL contexts,
+  the rest of javax.naming and the JdkLDAP provider; and `src/java.base/share/classes/sun/security/util/{TlsChannelBinding,ChannelBindingException}.java`)
+  join `jdk/forms/` (the converted closure): Copyright (c) Oracle and/or
+  its affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below), the derivations
+  Arbace's own; the ProviderConfig variants' JdkLDAP lines, `jdk/internal/jrt/NativeArrays.java`'s `adopt`,
+  `go/arbace/jrt/nativemem.ae`'s `NativeArrays_Adopt0_B1__J_native`, its test in `go/arbace/jrt/nio_fs_test.ae` and the rest
+  of those files are Arbace's own, under the Eclipse Public License 1.0.
 - JMX's core, AccessFlag and type annotations (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JMX-1 (write-ahead)", "As built:
   JCS273 (write-ahead)", "As built: JCS271 (b) (write-ahead)"; recorded by the rule of B7): the derived overlays
   `overlay/jdk/java.base/{com/sun/jmx,javax/management}/...` (21 files), `java/lang/management/ThreadInfo.java`,

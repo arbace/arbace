@@ -1,0 +1,1016 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/LdapClient.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.ldap.pool PoolCallback PooledConnection)
+        '(com.sun.jndi.ldap.sasl LdapSasl SaslInputStream)
+        '(java.io IOException OutputStream)
+        '(java.nio.charset StandardCharsets)
+        '(java.util ArrayList Hashtable Locale Set Vector)
+        '(java.util.concurrent.locks ReentrantLock)
+        '(javax.naming AuthenticationException
+                       AuthenticationNotSupportedException
+                       CommunicationException
+                       NamingEnumeration
+                       NamingException)
+        '(javax.naming.directory Attribute
+                                 Attributes
+                                 BasicAttributes
+                                 InvalidAttributeValueException)
+        '(javax.naming.ldap Control UnsolicitedNotification))
+
+(defclass ^:public ^:final LdapClient
+  :implements [PooledConnection]
+
+  (field ^:private ^:static ^:final ^int debug 0)
+
+  (field ^:static ^:final ^boolean caseIgnore true)
+
+  (field ^:private ^:static ^:final ^{:tag (Set String)} defaultBinaryAttrs
+    (Set/of (new String/1
+                 ["userpassword" "javaserializeddata" "javaserializedobject" "jpegphoto" "audio"
+                  "thumbnailphoto" "thumbnaillogo" "usercertificate" "cacertificate"
+                  "certificaterevocationlist" "authorityrevocationlist" "crosscertificatepair"
+                  "photo" "personalsignature" "x500uniqueidentifier"])))
+
+  (field ^:private ^:static ^:final ^String DISCONNECT_OID "1.3.6.1.4.1.1466.20036")
+
+  (field ^boolean isLdapv3)
+
+  (field ^int referenceCount 1)
+
+  (field ^:final ^Connection conn)
+
+  (field ^:private ^:final ^PoolCallback pcb)
+
+  (field ^:private ^:final ^boolean pooled)
+
+  (field ^:private ^boolean authenticateCalled false)
+
+  (field ^:final ^ReentrantLock lock (ReentrantLock.))
+
+  (constructor :throws [NamingException] [this ^String host ^int port ^String socketFactory
+                                          ^int connectTimeout ^int readTimeout ^OutputStream trace
+                                          ^PoolCallback pcb]
+    (when (> debug 0)
+      (.println System/err (java-str "LdapClient: constructor called " host ":" port)))
+    (set! conn (Connection. this host port socketFactory connectTimeout readTimeout trace))
+    (set! (.-pcb this) pcb)
+    (set! pooled (some? pcb)))
+
+  (method authenticateCalled ^boolean [this]
+    (.lock lock)
+    (try authenticateCalled (finally (.unlock lock))))
+
+  (method authenticate :throws [NamingException] ^LdapResult [this ^boolean initial
+                                                              ^:mutable ^String name ^:mutable pw
+                                                              ^int version ^String authMechanism
+                                                              ^Control/1 ctls
+                                                              ^{:tag (Hashtable ? ?)} env]
+    (.lock lock)
+    (try
+      (let [readTimeout (.-readTimeout conn)]
+        (set! (.-readTimeout conn) (.-connectTimeout conn))
+        (let [^:mutable ^LdapResult res nil]
+          (try
+            (set! authenticateCalled true)
+            (try
+              (.ensureOpen this)
+              (catch IOException e
+                (let [^NamingException ne (CommunicationException.)]
+                  (.setRootCause ne e)
+                  (throw ne))))
+            (switch version
+              (LDAP_VERSION3_VERSION2 LDAP_VERSION3) (set! isLdapv3 true)
+              LDAP_VERSION2 (set! isLdapv3 false)
+              (throw (CommunicationException.
+                       (java-str "Protocol version " version " not supported"))))
+            (cond
+              (or (.equalsIgnoreCase authMechanism "none")
+                  (.equalsIgnoreCase authMechanism "anonymous"))
+                (if (or (or (or (not initial) (== version LDAP_VERSION2))
+                            (== version LDAP_VERSION3_VERSION2))
+                        (and (some? ctls) (> (alength ctls) 0)))
+                    (try
+                      (set! res
+                            (.ldapBind this
+                                       (set! name nil)
+                                       (cast byte/1 (set! pw nil))
+                                       ctls
+                                       nil
+                                       false))
+                      (when (== (.-status res) LdapClient/LDAP_SUCCESS) (.setBound conn))
+                      (catch IOException e
+                        (let [^NamingException ne (CommunicationException.
+                                                    (java-str
+                                                      "anonymous bind failed: "
+                                                      (.-host conn)
+                                                      ":"
+                                                      (.-port conn)))]
+                          (.setRootCause ne e)
+                          (throw ne))))
+                    (do (set! res (LdapResult.)) (set! (.-status res) LdapClient/LDAP_SUCCESS)))
+              (.equalsIgnoreCase authMechanism "simple")
+                (let [^:mutable ^byte/1 encodedPw nil]
+                  (try
+                    (set! encodedPw (LdapClient/encodePassword pw isLdapv3))
+                    (set! res (.ldapBind this name encodedPw ctls nil false))
+                    (when (== (.-status res) LdapClient/LDAP_SUCCESS) (.setBound conn))
+                    (catch IOException e
+                      (let [^NamingException ne (CommunicationException.
+                                                  (java-str
+                                                    "simple bind failed: "
+                                                    (.-host conn)
+                                                    ":"
+                                                    (.-port conn)))]
+                        (.setRootCause ne e)
+                        (throw ne)))
+                    (finally
+                      (when (and (not (identical? encodedPw pw)) (some? encodedPw))
+                        (loop [^int i 0]
+                          (when (< i (alength encodedPw))
+                            (aset encodedPw i 0)
+                            (recur (unchecked-inc-int i))))))))
+              isLdapv3
+                (try
+                  (set! res
+                        (LdapSasl/saslBind this conn (.-host conn) name pw authMechanism env ctls))
+                  (when (== (.-status res) LdapClient/LDAP_SUCCESS) (.setBound conn))
+                  (catch IOException e
+                    (let [^NamingException ne (CommunicationException.
+                                                (java-str
+                                                  "SASL bind failed: "
+                                                  (.-host conn)
+                                                  ":"
+                                                  (.-port conn)))]
+                      (.setRootCause ne e)
+                      (throw ne))))
+              :else (throw (AuthenticationNotSupportedException. authMechanism)))
+            (when (and (and (and initial (== (.-status res) LdapClient/LDAP_PROTOCOL_ERROR))
+                            (== version LdapClient/LDAP_VERSION3_VERSION2))
+                       (or (or (.equalsIgnoreCase authMechanism "none")
+                               (.equalsIgnoreCase authMechanism "anonymous"))
+                           (.equalsIgnoreCase authMechanism "simple")))
+              (let [^:mutable ^byte/1 encodedPw nil]
+                (try
+                  (set! isLdapv3 false)
+                  (set! encodedPw (LdapClient/encodePassword pw false))
+                  (set! res (.ldapBind this name encodedPw ctls nil false))
+                  (when (== (.-status res) LdapClient/LDAP_SUCCESS) (.setBound conn))
+                  (catch IOException e
+                    (let [^NamingException ne (CommunicationException.
+                                                (java-str
+                                                  authMechanism
+                                                  ":"
+                                                  (.-host conn)
+                                                  ":"
+                                                  (.-port conn)))]
+                      (.setRootCause ne e)
+                      (throw ne)))
+                  (finally
+                    (when (and (not (identical? encodedPw pw)) (some? encodedPw))
+                      (loop [^int i 0]
+                        (when (< i (alength encodedPw))
+                          (aset encodedPw i 0)
+                          (recur (unchecked-inc-int i)))))))))
+            (when (== (.-status res) LdapClient/LDAP_NO_SUCH_OBJECT)
+              (throw (AuthenticationException.
+                       (LdapClient/getErrorMessage (.-status res) (.-errorMessage res)))))
+            (.setV3 conn isLdapv3)
+            res
+            (finally (set! (.-readTimeout conn) readTimeout)))))
+      (finally (.unlock lock))))
+
+  (method ^:public ldapBind :throws [IOException NamingException] ^LdapResult [this ^String dn
+                                                                               ^byte/1 toServer
+                                                                               ^Control/1 bindCtls
+                                                                               ^String auth
+                                                                               ^boolean pauseAfterReceipt]
+    (.lock lock)
+    (try
+      (.ensureOpen this)
+      (.abandonOutstandingReqs conn nil)
+      (let [ber (BerEncoder.)
+            curMsgId (.getMsgId conn)
+            res (LdapResult.)]
+        (set! (.-status res) LDAP_OPERATIONS_ERROR)
+        (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+        (.encodeInt ber curMsgId)
+        (.beginSeq ber LdapClient/LDAP_REQ_BIND)
+        (.encodeInt ber (if isLdapv3 LDAP_VERSION3 LDAP_VERSION2))
+        (.encodeString ber dn isLdapv3)
+        (cond
+          (some? auth)
+            (do
+              (.beginSeq ber (bit-or-int (bit-or-int Ber/ASN_CONTEXT Ber/ASN_CONSTRUCTOR) 3))
+              (.encodeString ber auth isLdapv3)
+              (when (some? toServer) (.encodeOctetString ber toServer Ber/ASN_OCTET_STR))
+              (.endSeq ber))
+          (some? toServer) (.encodeOctetString ber toServer Ber/ASN_CONTEXT)
+          :else (.encodeOctetString ber nil Ber/ASN_CONTEXT 0 0))
+        (.endSeq ber)
+        (when isLdapv3 (LdapClient/encodeControls ber bindCtls))
+        (.endSeq ber)
+        (let [req (.writeRequest conn ber curMsgId pauseAfterReceipt)]
+          (when (some? toServer) (.reset ber))
+          (let [rber (.readReply conn req)]
+            (.parseSeq rber nil)
+            (.parseInt rber)
+            (if (not (== (.parseByte rber) LDAP_REP_BIND))
+                res
+                (do
+                  (.parseLength rber)
+                  (LdapClient/parseResult rber res isLdapv3)
+                  (when (and (and isLdapv3 (> (.bytesLeft rber) 0))
+                             (== (.peekByte rber) (bit-or-int Ber/ASN_CONTEXT 7)))
+                    (set! (.-serverCreds res)
+                          (.parseOctetString rber (bit-or-int Ber/ASN_CONTEXT 7) nil)))
+                  (set! (.-resControls res) (when isLdapv3 (LdapClient/parseControls rber)))
+                  (.removeRequest conn req)
+                  res)))))
+      (finally (.unlock lock))))
+
+  (method usingSaslStreams ^boolean [this]
+    (instance? SaslInputStream (.-inStream conn)))
+
+  (method isUpgradedToStartTls ^boolean [this]
+    (.isUpgradedToStartTls conn))
+
+  (method incRefCount ^void [this]
+    (.lock lock)
+    (try
+      (set! referenceCount (unchecked-inc-int referenceCount))
+      (when (> debug 1)
+        (.println System/err (java-str "LdapClient.incRefCount: " referenceCount " " this)))
+      (finally (.unlock lock))))
+
+  (method ^:private ^:static encodePassword :throws [IOException] ^byte/1 [^:mutable pw ^boolean v3]
+    (when (instance? char/1 pw) (set! pw (String. (cast char/1 pw))))
+    (if (instance? String pw)
+        (if v3
+            (.getBytes (cast String pw) StandardCharsets/UTF_8)
+            (.getBytes (cast String pw) StandardCharsets/ISO_8859_1))
+        (cast byte/1 pw)))
+
+  (method close ^void [this ^Control/1 reqCtls ^boolean hardClose]
+    (.lock lock)
+    (try
+      (set! referenceCount (unchecked-dec-int referenceCount))
+      (when (> debug 1)
+        (.println System/err (java-str "LdapClient: " this))
+        (.println System/err (java-str "LdapClient: close() called: " referenceCount))
+        (.printStackTrace (Throwable.)))
+      (when (<= referenceCount 0)
+        (when (> debug 0) (.println System/err (java-str "LdapClient: closed connection " this)))
+        (cond
+          (not pooled) (.cleanup conn reqCtls false)
+          hardClose (do (.cleanup conn reqCtls false) (.removePooledConnection pcb this))
+          :else (.releasePooledConnection pcb this)))
+      (finally (.unlock lock))))
+
+  (method ^:private forceClose ^void [this ^boolean cleanPool]
+    (set! referenceCount 0)
+    (when (> debug 1) (.println System/err (java-str "LdapClient: forceClose() of " this)))
+    (when (> debug 0)
+      (.println System/err (java-str "LdapClient: forced close of connection " this)))
+    (.cleanup conn nil false)
+    (when cleanPool (.removePooledConnection pcb this)))
+
+  (method ^:protected finalize ^void [this]
+    (when (> debug 0) (.println System/err (java-str "LdapClient: finalize " this)))
+    (.forceClose this pooled))
+
+  (method ^:public closeConnection ^void [this]
+    (.lock lock)
+    (try (.forceClose this false) (finally (.unlock lock))))
+
+  (method processConnectionClosure ^void [this]
+    (when (> (.size unsolicited) 0)
+      (let [^String msg (if (some? conn)
+                            (java-str (.-host conn) ":" (.-port conn) " connection closed")
+                            "Connection closed")]
+        (.notifyUnsolicited this (CommunicationException. msg))))
+    (when pooled (.removePooledConnection pcb this)))
+
+  (field ^:static ^:final ^int SCOPE_BASE_OBJECT 0)
+
+  (field ^:static ^:final ^int SCOPE_ONE_LEVEL 1)
+
+  (field ^:static ^:final ^int SCOPE_SUBTREE 2)
+
+  (method search :throws [IOException NamingException] ^LdapResult [this ^String dn ^int scope
+                                                                    ^int deref ^int sizeLimit
+                                                                    ^int timeLimit
+                                                                    ^boolean attrsOnly
+                                                                    ^String/1 attrs ^String filter
+                                                                    ^int batchSize
+                                                                    ^Control/1 reqCtls
+                                                                    ^{:tag (Hashtable String Boolean)} binaryAttrs
+                                                                    ^boolean waitFirstReply
+                                                                    ^int replyQueueCapacity]
+    (.ensureOpen this)
+    (let [^:mutable res (LdapResult.)
+          ber (BerEncoder.)
+          curMsgId (.getMsgId conn)]
+      (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+      (.encodeInt ber curMsgId)
+      (.beginSeq ber LDAP_REQ_SEARCH)
+      (.encodeString ber ^String (if (nil? dn) "" dn) isLdapv3)
+      (.encodeInt ber scope LBER_ENUMERATED)
+      (.encodeInt ber deref LBER_ENUMERATED)
+      (.encodeInt ber sizeLimit)
+      (.encodeInt ber timeLimit)
+      (.encodeBoolean ber attrsOnly)
+      (Filter/encodeFilterString ber filter isLdapv3)
+      (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+      (.encodeStringArray ber attrs isLdapv3)
+      (.endSeq ber)
+      (.endSeq ber)
+      (when isLdapv3 (LdapClient/encodeControls ber reqCtls))
+      (.endSeq ber)
+      (let [req (.writeRequest conn ber curMsgId false replyQueueCapacity)]
+        (set! (.-msgId res) curMsgId)
+        (set! (.-status res) LdapClient/LDAP_SUCCESS)
+        (when waitFirstReply (set! res (.getSearchReply this req batchSize res binaryAttrs)))
+        res)))
+
+  (method clearSearchReply ^void [this ^LdapResult res ^Control/1 ctls]
+    (when (some? res)
+      (let [req (.findRequest conn (.-msgId res))]
+        (when (some? req)
+          (if (.hasSearchCompleted req) (.removeRequest conn req) (.abandonRequest conn req ctls))))))
+
+  (method getSearchReply :throws [IOException NamingException] ^LdapResult [this ^int batchSize
+                                                                            ^LdapResult res
+                                                                            ^{:tag (Hashtable String Boolean)} binaryAttrs]
+    (.ensureOpen this)
+    (let [^:mutable ^LdapRequest req nil]
+      (when (some? (set! req (.findRequest conn (.-msgId res))))
+        (.getSearchReply this req batchSize res binaryAttrs))))
+
+  (method ^:private getSearchReply :throws [IOException NamingException] ^LdapResult [this
+                                                                                      ^LdapRequest req
+                                                                                      ^:mutable ^int batchSize
+                                                                                      ^LdapResult res
+                                                                                      ^{:tag (Hashtable String Boolean)} binaryAttrs]
+    (when (== batchSize 0) (set! batchSize Integer/MAX_VALUE))
+    (if (some? (.-entries res))
+        (.setSize (.-entries res) 0)
+        (set! (.-entries res)
+              (^:diamond Vector. (if (== batchSize Integer/MAX_VALUE) 32 batchSize))))
+    (when (some? (.-referrals res)) (.setSize (.-referrals res) 0))
+    (let [^:mutable ^BerDecoder replyBer nil
+          ^:mutable ^int seq 0
+          ^:mutable ^Attributes lattrs nil
+          ^:mutable ^Attribute la nil
+          ^:mutable ^String DN nil
+          ^:mutable ^LdapEntry le nil
+          ^:mutable ^int/1 seqlen nil
+          ^:mutable ^int endseq 0]
+      (let [^:mutable ^int i 0]
+        (while (< i batchSize)
+          (set! replyBer (.readReply conn req))
+          (.parseSeq replyBer nil)
+          (.parseInt replyBer)
+          (set! seq (.parseSeq replyBer nil))
+          (cond
+            (== seq LDAP_REP_SEARCH)
+              (do
+                (set! lattrs (BasicAttributes. caseIgnore))
+                (set! DN (.parseString replyBer isLdapv3))
+                (set! le (LdapEntry. DN lattrs))
+                (set! seqlen (new int/1 1))
+                (.parseSeq replyBer seqlen)
+                (set! endseq (unchecked-add-int (.getParsePosition replyBer) (aget seqlen 0)))
+                (while (and (< (.getParsePosition replyBer) endseq) (> (.bytesLeft replyBer) 0))
+                  (set! la (.parseAttribute this replyBer binaryAttrs))
+                  (.put lattrs la))
+                (set! (.-respCtls le) (when isLdapv3 (LdapClient/parseControls replyBer)))
+                (.addElement (.-entries res) le)
+                (set! i (unchecked-inc-int i)))
+            (and (== seq LDAP_REP_SEARCH_REF) isLdapv3)
+              (let [^{:tag (Vector String)} URLs (^:diamond Vector. 4)]
+                (when (== (.peekByte replyBer) (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+                  (.parseSeq replyBer nil))
+                (while (and (> (.bytesLeft replyBer) 0) (== (.peekByte replyBer) Ber/ASN_OCTET_STR))
+                  (.addElement URLs (.parseString replyBer isLdapv3)))
+                (when (nil? (.-referrals res)) (set! (.-referrals res) (^:diamond Vector. 4)))
+                (.addElement (.-referrals res) URLs)
+                (set! (.-resControls res) (when isLdapv3 (LdapClient/parseControls replyBer))))
+            (== seq LDAP_REP_EXTENSION) (.parseExtResponse this replyBer res)
+            :else
+              (when (== seq LDAP_REP_RESULT)
+                (LdapClient/parseResult replyBer res isLdapv3)
+                (set! (.-resControls res) (when isLdapv3 (LdapClient/parseControls replyBer)))
+                (.removeRequest conn req)
+                (return res)))))
+      res))
+
+  (method ^:private parseAttribute :throws [IOException] ^Attribute [this ^BerDecoder ber
+                                                                     ^{:tag (Hashtable String Boolean)} binaryAttrs]
+    (let [len (new int/1 1)
+          ^:mutable seq (.parseSeq ber nil)
+          attrid (.parseString ber isLdapv3)
+          hasBinaryValues (.isBinaryValued this attrid binaryAttrs)
+          ^Attribute la (LdapAttribute. attrid)]
+      (if (== (set! seq (.parseSeq ber len)) LBER_SET)
+          (let [^:mutable attrlen (aget len 0)]
+            (while (and (> (.bytesLeft ber) 0) (> attrlen 0))
+              (try
+                (set! attrlen
+                      (unchecked-subtract-int attrlen
+                                              (.parseAttributeValue this ber la hasBinaryValues)))
+                (catch IOException ex (.seek ber attrlen) (break)))))
+          (.seek ber (aget len 0)))
+      la))
+
+  (method ^:private parseAttributeValue :throws [IOException] ^int [this ^BerDecoder ber
+                                                                    ^Attribute la
+                                                                    ^boolean hasBinaryValues]
+    (let [len (new int/1 1)]
+      (if hasBinaryValues
+          (.add la (.parseOctetString ber (.peekByte ber) len))
+          (.add la (.parseStringWithTag ber Ber/ASN_SIMPLE_STRING isLdapv3 len)))
+      (aget len 0)))
+
+  (method ^:private isBinaryValued ^boolean [this ^String attrid
+                                             ^{:tag (Hashtable String Boolean)} binaryAttrs]
+    (let [id (.toLowerCase attrid Locale/ENGLISH)]
+      (or (or (.contains id ";binary") (.contains defaultBinaryAttrs id))
+          (and (some? binaryAttrs) (.containsKey binaryAttrs id)))))
+
+  (method ^:static parseResult :throws [IOException] ^void [^BerDecoder replyBer ^LdapResult res
+                                                            ^boolean isLdapv3]
+    (set! (.-status res) (.parseEnumeration replyBer))
+    (set! (.-matchedDN res) (.parseString replyBer isLdapv3))
+    (set! (.-errorMessage res) (.parseString replyBer isLdapv3))
+    (when (and (and isLdapv3 (> (.bytesLeft replyBer) 0))
+               (== (.peekByte replyBer) LDAP_REP_REFERRAL))
+      (let [^{:tag (Vector String)} URLs (^:diamond Vector. 4)
+            seqlen (new int/1 1)]
+        (.parseSeq replyBer seqlen)
+        (let [endseq (unchecked-add-int (.getParsePosition replyBer) (aget seqlen 0))]
+          (while (and (< (.getParsePosition replyBer) endseq) (> (.bytesLeft replyBer) 0))
+            (.addElement URLs (.parseString replyBer isLdapv3)))
+          (when (nil? (.-referrals res)) (set! (.-referrals res) (^:diamond Vector. 4)))
+          (.addElement (.-referrals res) URLs)))))
+
+  (method ^:static parseControls :throws [IOException] ^{:tag (Vector Control)} [^BerDecoder replyBer]
+    (when (and (> (.bytesLeft replyBer) 0) (== (.peekByte replyBer) LDAP_CONTROLS))
+      (let [^{:tag (Vector Control)} ctls (^:diamond Vector. 4)
+            ^:mutable ^String controlOID nil
+            ^:mutable criticality false
+            ^:mutable ^byte/1 controlValue nil
+            seqlen (new int/1 1)]
+        (.parseSeq replyBer seqlen)
+        (let [endseq (unchecked-add-int (.getParsePosition replyBer) (aget seqlen 0))]
+          (while (and (< (.getParsePosition replyBer) endseq) (> (.bytesLeft replyBer) 0))
+            (.parseSeq replyBer nil)
+            (set! controlOID (.parseString replyBer true))
+            (when (and (> (.bytesLeft replyBer) 0) (== (.peekByte replyBer) Ber/ASN_BOOLEAN))
+              (set! criticality (.parseBoolean replyBer)))
+            (when (and (> (.bytesLeft replyBer) 0) (== (.peekByte replyBer) Ber/ASN_OCTET_STR))
+              (set! controlValue (.parseOctetString replyBer Ber/ASN_OCTET_STR nil)))
+            (when (some? controlOID)
+              (.addElement ctls (BasicControl. controlOID criticality controlValue))))
+          ctls))))
+
+  (method ^:private parseExtResponse :throws [IOException] ^void [this ^BerDecoder replyBer
+                                                                  ^LdapResult res]
+    (LdapClient/parseResult replyBer res isLdapv3)
+    (when (and (> (.bytesLeft replyBer) 0) (== (.peekByte replyBer) LDAP_REP_EXT_OID))
+      (set! (.-extensionId res) (.parseStringWithTag replyBer LDAP_REP_EXT_OID isLdapv3 nil)))
+    (when (and (> (.bytesLeft replyBer) 0) (== (.peekByte replyBer) LDAP_REP_EXT_VAL))
+      (set! (.-extensionValue res) (.parseOctetString replyBer LDAP_REP_EXT_VAL nil)))
+    (set! (.-resControls res) (LdapClient/parseControls replyBer)))
+
+  (method ^:static encodeControls :throws [IOException] ^void [^BerEncoder ber ^Control/1 reqCtls]
+    (when-not (or (nil? reqCtls) (== (alength reqCtls) 0))
+      (let [^:mutable ^byte/1 controlVal nil]
+        (.beginSeq ber LdapClient/LDAP_CONTROLS)
+        (loop [^int i 0]
+          (when (< i (alength reqCtls))
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeString ber (.getID (aget reqCtls i)) true)
+            (when (.isCritical (aget reqCtls i)) (.encodeBoolean ber true))
+            (when (some? (set! controlVal (.getEncodedValue (aget reqCtls i))))
+              (.encodeOctetString ber controlVal Ber/ASN_OCTET_STR))
+            (.endSeq ber)
+            (recur (unchecked-inc-int i))))
+        (.endSeq ber))))
+
+  (method ^:private processReply :throws [IOException NamingException] ^LdapResult [this
+                                                                                    ^LdapRequest req
+                                                                                    ^LdapResult res
+                                                                                    ^int responseType]
+    (let [rber (.readReply conn req)]
+      (.parseSeq rber nil)
+      (.parseInt rber)
+      (if (not (== (.parseByte rber) responseType))
+          res
+          (do
+            (.parseLength rber)
+            (LdapClient/parseResult rber res isLdapv3)
+            (set! (.-resControls res) (when isLdapv3 (LdapClient/parseControls rber)))
+            (.removeRequest conn req)
+            res))))
+
+  (field ^:static ^:final ^int ADD 0)
+
+  (field ^:static ^:final ^int DELETE 1)
+
+  (field ^:static ^:final ^int REPLACE 2)
+
+  (method modify :throws [IOException NamingException] ^LdapResult [this ^String dn
+                                                                    ^int/1 operations
+                                                                    ^Attribute/1 attrs
+                                                                    ^Control/1 reqCtls]
+    (.ensureOpen this)
+    (let [res (LdapResult.)]
+      (set! (.-status res) LDAP_OPERATIONS_ERROR)
+      (if (or (nil? dn) (not (== (alength operations) (alength attrs))))
+          res
+          (let [ber (BerEncoder.)
+                curMsgId (.getMsgId conn)]
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeInt ber curMsgId)
+            (.beginSeq ber LDAP_REQ_MODIFY)
+            (.encodeString ber dn isLdapv3)
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (loop [^int i 0]
+              (when (< i (alength operations))
+                (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+                (.encodeInt ber (aget operations i) LBER_ENUMERATED)
+                (if (and (== (aget operations i) ADD) (LdapClient/hasNoValue (aget attrs i)))
+                    (throw (InvalidAttributeValueException.
+                             (java-str "'" (.getID (aget attrs i)) "' has no values.")))
+                    (.encodeAttribute this ber (aget attrs i)))
+                (.endSeq ber)
+                (recur (unchecked-inc-int i))))
+            (.endSeq ber)
+            (.endSeq ber)
+            (when isLdapv3 (LdapClient/encodeControls ber reqCtls))
+            (.endSeq ber)
+            (let [req (.writeRequest conn ber curMsgId)]
+              (.processReply this req res LDAP_REP_MODIFY))))))
+
+  (method ^:private encodeAttribute :throws [IOException NamingException] ^void [this
+                                                                                 ^BerEncoder ber
+                                                                                 ^Attribute attr]
+    (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+    (.encodeString ber (.getID attr) isLdapv3)
+    (.beginSeq ber (bit-or-int (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR) 1))
+    (let [^{:tag (NamingEnumeration ?)} enum_ (.getAll attr)
+          ^:mutable ^Object val nil]
+      (while (.hasMore enum_)
+        (set! val (.next enum_))
+        (cond
+          (instance? String val) (.encodeString ber (cast String val) isLdapv3)
+          (instance? byte/1 val) (.encodeOctetString ber (cast byte/1 val) Ber/ASN_OCTET_STR)
+          (some? val)
+            (throw (InvalidAttributeValueException.
+                     (java-str "Malformed '" (.getID attr) "' attribute value")))))
+      (.endSeq ber)
+      (.endSeq ber)))
+
+  (method ^:private ^:static hasNoValue :throws [NamingException] ^boolean [^Attribute attr]
+    (or (== (.size attr) 0) (and (== (.size attr) 1) (nil? (.get attr)))))
+
+  (method add :throws [IOException NamingException] ^LdapResult [this ^LdapEntry entry
+                                                                 ^Control/1 reqCtls]
+    (.ensureOpen this)
+    (let [res (LdapResult.)]
+      (set! (.-status res) LDAP_OPERATIONS_ERROR)
+      (if (or (nil? entry) (nil? (.-DN entry)))
+          res
+          (let [ber (BerEncoder.)
+                curMsgId (.getMsgId conn)
+                ^:mutable ^Attribute attr nil]
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeInt ber curMsgId)
+            (.beginSeq ber LDAP_REQ_ADD)
+            (.encodeString ber (.-DN entry) isLdapv3)
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (let [^{:tag (NamingEnumeration (? extends Attribute))} enum_ (.getAll
+                                                                            (.-attributes entry))]
+              (while (.hasMore enum_)
+                (set! attr (cast Attribute (.next enum_)))
+                (if (LdapClient/hasNoValue attr)
+                    (throw (InvalidAttributeValueException.
+                             (java-str "'" (.getID attr) "' has no values.")))
+                    (.encodeAttribute this ber attr)))
+              (.endSeq ber)
+              (.endSeq ber)
+              (when isLdapv3 (LdapClient/encodeControls ber reqCtls))
+              (.endSeq ber)
+              (let [req (.writeRequest conn ber curMsgId)]
+                (.processReply this req res LDAP_REP_ADD)))))))
+
+  (method delete :throws [IOException NamingException] ^LdapResult [this ^String DN
+                                                                    ^Control/1 reqCtls]
+    (.ensureOpen this)
+    (let [res (LdapResult.)]
+      (set! (.-status res) LDAP_OPERATIONS_ERROR)
+      (if (nil? DN)
+          res
+          (let [ber (BerEncoder.)
+                curMsgId (.getMsgId conn)]
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeInt ber curMsgId)
+            (.encodeString ber DN LDAP_REQ_DELETE isLdapv3)
+            (when isLdapv3 (LdapClient/encodeControls ber reqCtls))
+            (.endSeq ber)
+            (let [req (.writeRequest conn ber curMsgId)]
+              (.processReply this req res LDAP_REP_DELETE))))))
+
+  (method moddn :throws [IOException NamingException] ^LdapResult [this ^String DN ^String newrdn
+                                                                   ^boolean deleteOldRdn
+                                                                   ^String newSuperior
+                                                                   ^Control/1 reqCtls]
+    (.ensureOpen this)
+    (let [changeSuperior (and (some? newSuperior) (> (.length newSuperior) 0))
+          res (LdapResult.)]
+      (set! (.-status res) LDAP_OPERATIONS_ERROR)
+      (if (or (nil? DN) (nil? newrdn))
+          res
+          (let [ber (BerEncoder.)
+                curMsgId (.getMsgId conn)]
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeInt ber curMsgId)
+            (.beginSeq ber LDAP_REQ_MODRDN)
+            (.encodeString ber DN isLdapv3)
+            (.encodeString ber newrdn isLdapv3)
+            (.encodeBoolean ber deleteOldRdn)
+            (when (and isLdapv3 changeSuperior)
+              (.encodeString ber newSuperior LDAP_SUPERIOR_DN isLdapv3))
+            (.endSeq ber)
+            (when isLdapv3 (LdapClient/encodeControls ber reqCtls))
+            (.endSeq ber)
+            (let [req (.writeRequest conn ber curMsgId)]
+              (.processReply this req res LDAP_REP_MODRDN))))))
+
+  (method compare :throws [IOException NamingException] ^LdapResult [this ^String DN ^String type
+                                                                     ^String value
+                                                                     ^Control/1 reqCtls]
+    (.ensureOpen this)
+    (let [res (LdapResult.)]
+      (set! (.-status res) LDAP_OPERATIONS_ERROR)
+      (if (or (or (nil? DN) (nil? type)) (nil? value))
+          res
+          (let [ber (BerEncoder.)
+                curMsgId (.getMsgId conn)]
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeInt ber curMsgId)
+            (.beginSeq ber LDAP_REQ_COMPARE)
+            (.encodeString ber DN isLdapv3)
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeString ber type isLdapv3)
+            (let [^byte/1 val (if isLdapv3
+                                  (.getBytes value StandardCharsets/UTF_8)
+                                  (.getBytes value StandardCharsets/ISO_8859_1))]
+              (.encodeOctetString ber
+                                  (Filter/unescapeFilterValue val 0 (alength val))
+                                  Ber/ASN_OCTET_STR)
+              (.endSeq ber)
+              (.endSeq ber)
+              (when isLdapv3 (LdapClient/encodeControls ber reqCtls))
+              (.endSeq ber)
+              (let [req (.writeRequest conn ber curMsgId)]
+                (.processReply this req res LDAP_REP_COMPARE)))))))
+
+  (method extendedOp :throws [IOException NamingException] ^LdapResult [this ^String id
+                                                                        ^byte/1 request
+                                                                        ^Control/1 reqCtls
+                                                                        ^boolean pauseAfterReceipt]
+    (.ensureOpen this)
+    (let [res (LdapResult.)]
+      (set! (.-status res) LDAP_OPERATIONS_ERROR)
+      (if (nil? id)
+          res
+          (let [ber (BerEncoder.)
+                curMsgId (.getMsgId conn)]
+            (.beginSeq ber (bit-or-int Ber/ASN_SEQUENCE Ber/ASN_CONSTRUCTOR))
+            (.encodeInt ber curMsgId)
+            (.beginSeq ber LDAP_REQ_EXTENSION)
+            (.encodeString ber id (bit-or-int Ber/ASN_CONTEXT 0) isLdapv3)
+            (when (some? request) (.encodeOctetString ber request (bit-or-int Ber/ASN_CONTEXT 1)))
+            (.endSeq ber)
+            (LdapClient/encodeControls ber reqCtls)
+            (.endSeq ber)
+            (let [req (.writeRequest conn ber curMsgId pauseAfterReceipt)
+                  rber (.readReply conn req)]
+              (.parseSeq rber nil)
+              (.parseInt rber)
+              (if (not (== (.parseByte rber) LDAP_REP_EXTENSION))
+                  res
+                  (do
+                    (.parseLength rber)
+                    (.parseExtResponse this rber res)
+                    (.removeRequest conn req)
+                    res)))))))
+
+  (field ^:static ^:final ^int LDAP_VERSION3_VERSION2 32)
+
+  (field ^:static ^:final ^int LDAP_VERSION2 0x02)
+
+  (field ^:static ^:final ^int LDAP_VERSION3 0x03)
+
+  (field ^:static ^:final ^int LDAP_VERSION LDAP_VERSION3)
+
+  (field ^:static ^:final ^int LDAP_REF_FOLLOW 0x01)
+
+  (field ^:static ^:final ^int LDAP_REF_THROW 0x02)
+
+  (field ^:static ^:final ^int LDAP_REF_IGNORE 0x03)
+
+  (field ^:static ^:final ^int LDAP_REF_FOLLOW_SCHEME 0x04)
+
+  (field ^:static ^:final ^String LDAP_URL "ldap://")
+
+  (field ^:static ^:final ^String LDAPS_URL "ldaps://")
+
+  (field ^:static ^:final ^int LBER_BOOLEAN 0x01)
+
+  (field ^:static ^:final ^int LBER_INTEGER 0x02)
+
+  (field ^:static ^:final ^int LBER_BITSTRING 0x03)
+
+  (field ^:static ^:final ^int LBER_OCTETSTRING 0x04)
+
+  (field ^:static ^:final ^int LBER_NULL 0x05)
+
+  (field ^:static ^:final ^int LBER_ENUMERATED 0x0a)
+
+  (field ^:static ^:final ^int LBER_SEQUENCE 0x30)
+
+  (field ^:static ^:final ^int LBER_SET 0x31)
+
+  (field ^:static ^:final ^int LDAP_SUPERIOR_DN 0x80)
+
+  (field ^:static ^:final ^int LDAP_REQ_BIND 0x60)
+
+  (field ^:static ^:final ^int LDAP_REQ_UNBIND 0x42)
+
+  (field ^:static ^:final ^int LDAP_REQ_SEARCH 0x63)
+
+  (field ^:static ^:final ^int LDAP_REQ_MODIFY 0x66)
+
+  (field ^:static ^:final ^int LDAP_REQ_ADD 0x68)
+
+  (field ^:static ^:final ^int LDAP_REQ_DELETE 0x4a)
+
+  (field ^:static ^:final ^int LDAP_REQ_MODRDN 0x6c)
+
+  (field ^:static ^:final ^int LDAP_REQ_COMPARE 0x6e)
+
+  (field ^:static ^:final ^int LDAP_REQ_ABANDON 0x50)
+
+  (field ^:static ^:final ^int LDAP_REQ_EXTENSION 0x77)
+
+  (field ^:static ^:final ^int LDAP_REP_BIND 0x61)
+
+  (field ^:static ^:final ^int LDAP_REP_SEARCH 0x64)
+
+  (field ^:static ^:final ^int LDAP_REP_SEARCH_REF 0x73)
+
+  (field ^:static ^:final ^int LDAP_REP_RESULT 0x65)
+
+  (field ^:static ^:final ^int LDAP_REP_MODIFY 0x67)
+
+  (field ^:static ^:final ^int LDAP_REP_ADD 0x69)
+
+  (field ^:static ^:final ^int LDAP_REP_DELETE 0x6b)
+
+  (field ^:static ^:final ^int LDAP_REP_MODRDN 0x6d)
+
+  (field ^:static ^:final ^int LDAP_REP_COMPARE 0x6f)
+
+  (field ^:static ^:final ^int LDAP_REP_EXTENSION 0x78)
+
+  (field ^:static ^:final ^int LDAP_REP_REFERRAL 0xa3)
+
+  (field ^:static ^:final ^int LDAP_REP_EXT_OID 0x8a)
+
+  (field ^:static ^:final ^int LDAP_REP_EXT_VAL 0x8b)
+
+  (field ^:static ^:final ^int LDAP_CONTROLS 0xa0)
+
+  (field ^:static ^:final ^String LDAP_CONTROL_MANAGE_DSA_IT "2.16.840.1.113730.3.4.2")
+
+  (field ^:static ^:final ^String LDAP_CONTROL_PREFERRED_LANG "1.3.6.1.4.1.1466.20035")
+
+  (field ^:static ^:final ^String LDAP_CONTROL_PAGED_RESULTS "1.2.840.113556.1.4.319")
+
+  (field ^:static ^:final ^String LDAP_CONTROL_SERVER_SORT_REQ "1.2.840.113556.1.4.473")
+
+  (field ^:static ^:final ^String LDAP_CONTROL_SERVER_SORT_RES "1.2.840.113556.1.4.474")
+
+  (field ^:static ^:final ^int LDAP_SUCCESS 0)
+
+  (field ^:static ^:final ^int LDAP_OPERATIONS_ERROR 1)
+
+  (field ^:static ^:final ^int LDAP_PROTOCOL_ERROR 2)
+
+  (field ^:static ^:final ^int LDAP_TIME_LIMIT_EXCEEDED 3)
+
+  (field ^:static ^:final ^int LDAP_SIZE_LIMIT_EXCEEDED 4)
+
+  (field ^:static ^:final ^int LDAP_COMPARE_FALSE 5)
+
+  (field ^:static ^:final ^int LDAP_COMPARE_TRUE 6)
+
+  (field ^:static ^:final ^int LDAP_AUTH_METHOD_NOT_SUPPORTED 7)
+
+  (field ^:static ^:final ^int LDAP_STRONG_AUTH_REQUIRED 8)
+
+  (field ^:static ^:final ^int LDAP_PARTIAL_RESULTS 9)
+
+  (field ^:static ^:final ^int LDAP_REFERRAL 10)
+
+  (field ^:static ^:final ^int LDAP_ADMIN_LIMIT_EXCEEDED 11)
+
+  (field ^:static ^:final ^int LDAP_UNAVAILABLE_CRITICAL_EXTENSION 12)
+
+  (field ^:static ^:final ^int LDAP_CONFIDENTIALITY_REQUIRED 13)
+
+  (field ^:static ^:final ^int LDAP_SASL_BIND_IN_PROGRESS 14)
+
+  (field ^:static ^:final ^int LDAP_NO_SUCH_ATTRIBUTE 16)
+
+  (field ^:static ^:final ^int LDAP_UNDEFINED_ATTRIBUTE_TYPE 17)
+
+  (field ^:static ^:final ^int LDAP_INAPPROPRIATE_MATCHING 18)
+
+  (field ^:static ^:final ^int LDAP_CONSTRAINT_VIOLATION 19)
+
+  (field ^:static ^:final ^int LDAP_ATTRIBUTE_OR_VALUE_EXISTS 20)
+
+  (field ^:static ^:final ^int LDAP_INVALID_ATTRIBUTE_SYNTAX 21)
+
+  (field ^:static ^:final ^int LDAP_NO_SUCH_OBJECT 32)
+
+  (field ^:static ^:final ^int LDAP_ALIAS_PROBLEM 33)
+
+  (field ^:static ^:final ^int LDAP_INVALID_DN_SYNTAX 34)
+
+  (field ^:static ^:final ^int LDAP_IS_LEAF 35)
+
+  (field ^:static ^:final ^int LDAP_ALIAS_DEREFERENCING_PROBLEM 36)
+
+  (field ^:static ^:final ^int LDAP_INAPPROPRIATE_AUTHENTICATION 48)
+
+  (field ^:static ^:final ^int LDAP_INVALID_CREDENTIALS 49)
+
+  (field ^:static ^:final ^int LDAP_INSUFFICIENT_ACCESS_RIGHTS 50)
+
+  (field ^:static ^:final ^int LDAP_BUSY 51)
+
+  (field ^:static ^:final ^int LDAP_UNAVAILABLE 52)
+
+  (field ^:static ^:final ^int LDAP_UNWILLING_TO_PERFORM 53)
+
+  (field ^:static ^:final ^int LDAP_LOOP_DETECT 54)
+
+  (field ^:static ^:final ^int LDAP_NAMING_VIOLATION 64)
+
+  (field ^:static ^:final ^int LDAP_OBJECT_CLASS_VIOLATION 65)
+
+  (field ^:static ^:final ^int LDAP_NOT_ALLOWED_ON_NON_LEAF 66)
+
+  (field ^:static ^:final ^int LDAP_NOT_ALLOWED_ON_RDN 67)
+
+  (field ^:static ^:final ^int LDAP_ENTRY_ALREADY_EXISTS 68)
+
+  (field ^:static ^:final ^int LDAP_OBJECT_CLASS_MODS_PROHIBITED 69)
+
+  (field ^:static ^:final ^int LDAP_AFFECTS_MULTIPLE_DSAS 71)
+
+  (field ^:static ^:final ^int LDAP_OTHER 80)
+
+  (field ^:static ^:final ^String/1 ldap_error_message
+    (new String/1
+         ["Success" "Operations Error" "Protocol Error" "Timelimit Exceeded" "Sizelimit Exceeded"
+          "Compare False" "Compare True" "Authentication Method Not Supported"
+          "Strong Authentication Required" nil "Referral" "Administrative Limit Exceeded"
+          "Unavailable Critical Extension" "Confidentiality Required" "SASL Bind In Progress" nil
+          "No Such Attribute" "Undefined Attribute Type" "Inappropriate Matching"
+          "Constraint Violation" "Attribute Or Value Exists" "Invalid Attribute Syntax" nil nil nil
+          nil nil nil nil nil nil nil "No Such Object" "Alias Problem" "Invalid DN Syntax" nil
+          "Alias Dereferencing Problem" nil nil nil nil nil nil nil nil nil nil nil
+          "Inappropriate Authentication" "Invalid Credentials" "Insufficient Access Rights" "Busy"
+          "Unavailable" "Unwilling To Perform" "Loop Detect" nil nil nil nil nil nil nil nil nil
+          "Naming Violation" "Object Class Violation" "Not Allowed On Non-leaf" "Not Allowed On RDN"
+          "Entry Already Exists" "Object Class Modifications Prohibited" nil "Affects Multiple DSAs"
+          nil nil nil nil nil nil nil nil "Other" nil nil nil nil nil nil nil nil nil nil]))
+
+  (method ^:static getErrorMessage ^String [^int errorCode ^String errorMessage]
+    (let [^:mutable message (java-str "[LDAP: error code " errorCode)]
+      (if (and (some? errorMessage) (not (== (.length errorMessage) 0)))
+          (set! message (java-str message " - " errorMessage "]"))
+          (try
+            (when (some? (aget ldap_error_message errorCode))
+              (set! message (java-str message " - " (aget ldap_error_message errorCode) "]")))
+            (catch ArrayIndexOutOfBoundsException ex (set! message (java-str message "]")))))
+      message))
+
+  (field ^:private ^:final ^{:tag (Vector LdapCtx)} unsolicited (^:diamond Vector. 3))
+
+  (field ^:private ^:final ^ReentrantLock unsolicitedLock (ReentrantLock.))
+
+  (method addUnsolicited ^void [this ^LdapCtx ctx]
+    (when (> debug 0) (.println System/err (java-str "LdapClient.addUnsolicited" ctx)))
+    (.addElement unsolicited ctx))
+
+  (method removeUnsolicited ^void [this ^LdapCtx ctx]
+    (when (> debug 0) (.println System/err (java-str "LdapClient.removeUnsolicited" ctx)))
+    (.removeElement unsolicited ctx))
+
+  (method processUnsolicited ^void [this ^BerDecoder ber]
+    (when (> debug 0) (.println System/err "LdapClient.processUnsolicited"))
+    (try
+      (let [res (LdapResult.)]
+        (.parseSeq ber nil)
+        (.parseInt ber)
+        (when-not (== (.parseByte ber) LDAP_REP_EXTENSION)
+          (throw (IOException. "Unsolicited Notification must be an Extended Response")))
+        (.parseLength ber)
+        (.parseExtResponse this ber res)
+        (when (.equals DISCONNECT_OID (.-extensionId res)) (.forceClose this pooled))
+        (let [^:mutable ^LdapCtx first nil
+              ^:mutable ^UnsolicitedNotification notice nil]
+          (.lock unsolicitedLock)
+          (try
+            (when (> (.size unsolicited) 0)
+              (set! first (cast LdapCtx (.elementAt unsolicited 0)))
+              (set! notice
+                    (UnsolicitedResponseImpl. (.-extensionId res)
+                                              (.-extensionValue res)
+                                              (.-referrals res)
+                                              (.-status res)
+                                              (.-errorMessage res)
+                                              (.-matchedDN res)
+                                              ^Control/1 (when (some? (.-resControls res))
+                                                           (.convertControls
+                                                             first
+                                                             (.-resControls res))))))
+            (finally (.unlock unsolicitedLock)))
+          (when (some? notice)
+            (.notifyUnsolicited this notice)
+            (when (.equals DISCONNECT_OID (.-extensionId res))
+              (.notifyUnsolicited this (CommunicationException. "Connection closed"))))))
+      (catch IOException e
+        (let [^NamingException ne (CommunicationException.
+                                    "Problem parsing unsolicited notification")]
+          (.setRootCause ne e)
+          (.notifyUnsolicited this ne)))
+      (catch NamingException e (.notifyUnsolicited this e))))
+
+  (method ^:private notifyUnsolicited ^void [this e]
+    (let [^:mutable ^{:tag (ArrayList LdapCtx)} unsolicitedCopy nil]
+      (.lock unsolicitedLock)
+      (try
+        (set! unsolicitedCopy (^:diamond ArrayList. unsolicited))
+        (when (instance? NamingException e) (.setSize unsolicited 0))
+        (finally (.unlock unsolicitedLock)))
+      (loop [^int i 0]
+        (when (< i (.size unsolicitedCopy))
+          (.fireUnsolicited (cast LdapCtx (.get unsolicitedCopy i)) e)
+          (recur (unchecked-inc-int i))))))
+
+  (method ^:private ensureOpen :throws [IOException] ^void [this]
+    (when (or (nil? conn) (not (.-useable conn)))
+      (if (and (some? conn) (some? (.-closureReason conn)))
+          (throw (.-closureReason conn))
+          (throw (IOException. "connection closed")))))
+
+  (method ^:static getInstance :throws [NamingException] ^LdapClient [^boolean usePool
+                                                                      ^String hostname ^int port
+                                                                      ^String factory
+                                                                      ^int connectTimeout
+                                                                      ^int readTimeout
+                                                                      ^OutputStream trace
+                                                                      ^int version
+                                                                      ^String authMechanism
+                                                                      ^Control/1 ctls
+                                                                      ^String protocol ^String user
+                                                                      passwd
+                                                                      ^{:tag (Hashtable ? ?)} env]
+    (when usePool
+      (when (LdapPoolManager/isPoolingAllowed factory trace authMechanism protocol env)
+        (let [answer (LdapPoolManager/getLdapClient
+                       hostname
+                       port
+                       factory
+                       connectTimeout
+                       readTimeout
+                       trace
+                       version
+                       authMechanism
+                       ctls
+                       protocol
+                       user
+                       passwd
+                       env)]
+          (set! (.-referenceCount answer) 1)
+          (return answer))))
+    (LdapClient. hostname port factory connectTimeout readTimeout trace nil)))

@@ -1,9 +1,10 @@
 /*
  * Arbace (overlay/jdk, doc/classes/JAVA-CONFORMANCE-SURVEY.md, java-ffm-1127, train 10): jdk26u's java.nio.Buffer
  * (https://github.com/openjdk/jdk26u at baf63fb, src/java.base/share/classes/java/nio/Buffer.java), derived mechanically
- * (test/jrt/derive.ae, each replacement asserted once): its JavaNioAccess without getDirectBufferPool, as the derived
- * jdk.internal.access.JavaNioAccess (VM.BufferPool is a nested interface of jrt's hand-written jdk.internal.misc.VM).
- * The change Copyright (c) the Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
+ * (test/jrt/derive.ae, the replacement asserted once): its JavaNioAccess's getDirectBufferPool returns
+ * jdk.internal.jrt.BufferPool (java-world-1129), as the derived jdk.internal.access.JavaNioAccess (VM.BufferPool is a
+ * nested interface of jrt's hand-written jdk.internal.misc.VM). The change Copyright (c) the Arbace authors; Eclipse
+ * Public License 1.0. jdk26u's notice follows.
  */
 /*
  * Copyright (c) 2000, 2024, Oracle and/or its affiliates. All rights reserved.
@@ -40,6 +41,7 @@ import jdk.internal.foreign.AbstractMemorySegmentImpl;
 import jdk.internal.foreign.MemorySessionImpl;
 import jdk.internal.misc.ScopedMemoryAccess;
 import jdk.internal.misc.Unsafe;
+import jdk.internal.jrt.BufferPool;
 import jdk.internal.util.Preconditions;
 import jdk.internal.vm.annotation.ForceInline;
 
@@ -830,6 +832,11 @@ public abstract sealed class Buffer
         // setup access to this package in SharedSecrets
         SharedSecrets.setJavaNioAccess(
             new JavaNioAccess() {
+
+                @Override
+                public BufferPool getDirectBufferPool() {
+                    return Bits.BUFFER_POOL;
+                }
 
                 @Override
                 public ByteBuffer newDirectByteBuffer(long addr, int cap, Object obj, MemorySegment segment) {

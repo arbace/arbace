@@ -1469,7 +1469,15 @@
                                               ;; parameter (v((Object) "s") pinned ^[Object]): the source's
                                               ;; widening cast, which chose the overload and the converter
                                               ;; dropped (the pin records the choice)
+                                              ;; java-print-1129 (t06125): only for an argument that takes no hint (a
+                                              ;; literal, a static field): the converter reads a widening cast of a
+                                              ;; local or of an expression as its hint (^Object li), so a pinned call's
+                                              ;; bare local or expression had no cast in the source, which javac's
+                                              ;; choice of the pinned method needed none for (m(li, ls, c) pinned
+                                              ;; ^[Object Object Object]); its cast would read back as a hint, the pin
+                                              ;; lost
                                               (and (:pinned (first cands)) (= 1 (count cands)) (some? a)
+                                                   (not (or (seq? a) (and (symbol? a) (nil? (namespace a)))))
                                                    (not (get (:ctvar-ps (first cands)) i))
                                                    (not (and (seq? a) (#{"lambda" "method-ref"} (str (head a)))))
                                                    (let [p (param-at (first cands) i) at (nth ats i nil)]
@@ -1666,9 +1674,19 @@
         (str (cond recv-t (str recv-t ".") ta "this." :else "") ta (ident m)
              (if spread (args-text env spread nil) (args-text env args cands)))))))
 
+(defn- class-type-args-text
+  "java-print-1129 (JFS75 (b)'s model, 538-1): a class instance creation's type arguments as the forms record them on
+  its head or class (meta `hm`): ^:diamond <>, ^{:type-args [A B]} <A, B>, none raw (the converter records what the source
+  wrote, SPEC §8.4)."
+  [sc hm]
+  (cond
+    (:diamond hm) "<>"
+    (seq (:type-args hm)) (str "<" (str/join ", " (map #(type-text sc %) (:type-args hm))) ">")
+    :else nil))
+
 (defn- new-text [env cls args]
   (let [sc (:scope env)
-        diamond (when (and (symbol? cls) (or (generic-class? sc cls) (= cls (:diamond-for env)))) "<>")
+        diamond (when (symbol? cls) (class-type-args-text sc (merge (meta cls) (:head-meta env))))
         env (dissoc env :diamond-for)
         bin (when (symbol? cls) (class-binary sc cls))
         pins (or (:param-tags (meta cls)) (:param-tags (:head-meta env)))
@@ -2649,7 +2667,7 @@
                 ;; o.new Inner(...): Inner's simple name, in o's class
                 simple (last (str/split (str c) #"[.$]"))]
             (e P-POSTFIX (str (ex-text env o P-POSTFIX) ".new " simple
-                              (when (generic-class? (:scope env) c) "<>") (args-text env more))))
+                              (class-type-args-text (:scope env) (meta c)) (args-text env more))))
           (and (namespace h) (= "new" hn)) (new-text env (symbol (namespace h)) args)
           (and (str/ends-with? hn ".") (> (count hn) 1) (not (#{"this." "super."} hn)) (nil? (namespace h)))
           (new-text (assoc env :head-meta (meta h)) (symbol (subs hn 0 (dec (count hn)))) args)
@@ -3870,19 +3888,6 @@
                                                   (when-not (local? env coll) (decl-form-of env coll)))]
                                        (or (nil? lt) (symbol? lt)))))]
     (cond
-      ;; a new collection of a generic class of one type parameter for a typed binding: its type
-      ;; argument the binding's (for (int x : new ArrayList<Integer>()), where the diamond would
-      ;; infer Object)
-      (and t (seq? coll) (nil? (meta-tag coll)) (symbol? (head coll)) (nil? (namespace (head coll)))
-           (str/ends-with? (name (head coll)) ".") (> (count (name (head coll))) 1)
-           (not= "java.lang.Object" (erase sc t))
-           (let [c (symbol (subs (name (head coll)) 0 (dec (count (name (head coll))))))
-                 b (class-binary sc c)]
-             (and b (generic1? b))))
-      (let [c (symbol (subs (name (head coll)) 0 (dec (count (name (head coll))))))
-            b (class-binary sc c)]
-        (str "new " (type-text sc c) "<" (type-text sc (get boxes (str t) t)) ">"
-             (args-text env (rest coll) (ctor-cands b (count (rest coll))))))
       ;; a lambda or method reference as the Iterable: Java's cast to it,
       ;; (Iterable<T>) s::iterator, the binding's type its argument
       fn-coll?
@@ -4200,35 +4205,6 @@
     (with-meta (symbol (str (namespace s) "/" d) n) (meta s))
     s))
 
-(defn- mref-new-recv-text
-  "A method reference's receiver (C.) of a generic class: new C<A...>() with the type arguments
-  its method's parameters take from the functional interface's (new E<Short>()::id of an ISi's
-  m(Short), E's id(T)), as the source wrote them; the diamond would infer Object there; else nil."
-  [env recv fi mname]
-  (when (and (seq? recv) (nil? (meta-tag recv)) (symbol? (head recv)) (nil? (namespace (head recv)))
-             (symbol? fi) (nil? (namespace fi)))
-    (let [n (name (head recv))]
-      (when (and (str/ends-with? n ".") (> (count n) 1))
-        (let [sc (:scope env)
-              c (symbol (subs n 0 (dec (count n))))
-              b (class-binary sc c)
-              tps (mapv str (:tparams (get *decls* b)))
-              fd (some-> (class-binary sc fi) (#(get *decls* %)))
-              sam (first (for [[nm ms] (:methods fd) :when (not (#{"equals" "hashCode" "toString"} nm))
-                               m ms :when (:abstract? m)] m))
-              ms (when sam (filter #(= b (:owner %)) (find-methods b mname (count (:pforms sam)))))
-              m (first ms)]
-          (when (and b (seq tps) sam (= 1 (count ms)))
-            (let [binds (reduce (fn [acc [pf sf]]
-                                  (if (and (symbol? pf) (nil? (namespace pf)) (some #{(str pf)} tps) (some? sf)
-                                           (not (contains? acc (str pf))))
-                                    (assoc acc (str pf) (get boxes (str sf) sf))
-                                    acc))
-                                {} (map vector (:pforms m) (:pforms sam)))]
-              (when (= (count binds) (count tps))
-                (str "new " (type-text sc c) "<" (str/join ", " (map #(type-text sc (get binds %)) tps)) ">"
-                     (args-text env (rest recv) (ctor-cands b (count (rest recv)))))))))))))
-
 (defn method-ref-text [env [_ fi & more]]
   (let [sc (:scope env)
         more (if (vector? (first more)) (rest more) more)
@@ -4252,7 +4228,7 @@
        (str
         (fi-cast-text env fi)
         (cond
-         recv (let [rt (or (mref-new-recv-text env recv fi mname) (receiver-text env recv) "this")]
+         recv (let [rt (or (receiver-text env recv) "this")]
                 ;; ^:null-check: the source's parentheses, which make javac null-check the new (queue 538)
                 (str (if (:null-check (meta recv)) (str "(" rt ")") rt) "::" ta mname))
          qual (str qual "::" ta mname)

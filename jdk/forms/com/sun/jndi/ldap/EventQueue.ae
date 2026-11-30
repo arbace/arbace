@@ -1,0 +1,95 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/EventQueue.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(java.util EventObject Vector)
+        '(java.util.concurrent.locks Condition ReentrantLock)
+        '(javax.naming.event NamingEvent NamingExceptionEvent NamingListener)
+        '(javax.naming.ldap UnsolicitedNotificationEvent UnsolicitedNotificationListener))
+
+(defclass ^:final EventQueue
+  :implements [Runnable]
+
+  (field ^:private ^:static ^:final ^boolean debug false)
+
+  (field ^:private ^:final ^ReentrantLock lock (ReentrantLock.))
+
+  (field ^:private ^:final ^Condition condition (.newCondition lock))
+
+  (defclass ^:private ^:static QueueElement
+    (field ^QueueElement next nil)
+
+    (field ^QueueElement prev nil)
+
+    (field ^EventObject event nil)
+
+    (field ^{:tag (Vector NamingListener)} vector nil)
+
+    (constructor [this ^EventObject event ^{:tag (Vector NamingListener)} vector]
+      (set! (.-event this) event)
+      (set! (.-vector this) vector)))
+
+  (field ^:private ^QueueElement head nil)
+
+  (field ^:private ^QueueElement tail nil)
+
+  (field ^:private ^Thread qThread)
+
+  (constructor [this]
+    (set! qThread (Thread. this))
+    (.setDaemon qThread true)
+    (.start qThread))
+
+  (method enqueue ^void [this ^EventObject event ^{:tag (Vector NamingListener)} vector]
+    (.lock lock)
+    (try
+      (let [newElt (QueueElement. event vector)]
+        (if (nil? head)
+            (do (set! head newElt) (set! tail newElt))
+            (do (set! (.-next newElt) head) (set! (.-prev head) newElt) (set! head newElt)))
+        (.signal condition))
+      (finally (.unlock lock))))
+
+  (method ^:private dequeue :throws [InterruptedException] ^QueueElement [this]
+    (.lock lock)
+    (try
+      (while (nil? tail) (.await condition))
+      (let [elt tail]
+        (set! tail (.-prev elt))
+        (if (nil? tail) (set! head nil) (set! (.-next tail) nil))
+        (set! (.-prev elt) (set! (.-next elt) nil))
+        elt)
+      (finally (.unlock lock))))
+
+  (method ^:public run ^void [this]
+    (let [^:mutable ^QueueElement qe nil]
+      (try
+        (while (some? (set! qe (.dequeue this)))
+          (let [^:mutable e (.-event qe)
+                ^:mutable ^{:tag (Vector NamingListener)} v (.-vector qe)]
+            (loop [^int i 0]
+              (when (< i (.size v))
+                (cond
+                  (instance? NamingEvent e)
+                    (do
+                      (.dispatch (cast NamingEvent e) (cast NamingListener (.elementAt v i)))
+                      (recur (unchecked-inc-int i)))
+                  (instance? NamingExceptionEvent e)
+                    (do
+                      (.dispatch (cast NamingExceptionEvent e)
+                                 (cast NamingListener (.elementAt v i)))
+                      (recur (unchecked-inc-int i)))
+                  (instance? UnsolicitedNotificationEvent e)
+                    (do
+                      (.dispatch (cast UnsolicitedNotificationEvent e)
+                                 (cast UnsolicitedNotificationListener (.elementAt v i)))
+                      (recur (unchecked-inc-int i)))
+                  :else (recur (unchecked-inc-int i)))))
+            (set! qe nil)
+            (set! e nil)
+            (set! v nil)))
+        (catch InterruptedException e))))
+
+  (method stop ^void [this]
+    (when debug (.println System/err "EventQueue stopping"))
+    (when (some? qThread) (.interrupt qThread) (set! qThread nil))))

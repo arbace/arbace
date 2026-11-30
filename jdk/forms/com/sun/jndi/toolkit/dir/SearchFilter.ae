@@ -1,0 +1,390 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/toolkit/dir/SearchFilter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.toolkit.dir)
+
+(import '(java.util Enumeration HexFormat Locale StringTokenizer Vector)
+        '(javax.naming NamingEnumeration NamingException OperationNotSupportedException)
+        '(javax.naming.directory Attribute Attributes BasicAttributes InvalidSearchFilterException))
+
+(defclass ^:public SearchFilter
+  :implements [AttrFilter]
+
+  (defclass ^:interface StringFilter
+    :extends [AttrFilter]
+
+    (method ^:public parse :throws [InvalidSearchFilterException] ^void [this]))
+
+  (field ^String filter)
+
+  (field ^int pos)
+
+  (field ^:private ^StringFilter rootFilter)
+
+  (field ^:protected ^:static ^:final ^boolean debug false)
+
+  (field ^:protected ^:static ^:final ^char BEGIN_FILTER_TOKEN \()
+
+  (field ^:protected ^:static ^:final ^char END_FILTER_TOKEN \))
+
+  (field ^:protected ^:static ^:final ^char AND_TOKEN \&)
+
+  (field ^:protected ^:static ^:final ^char OR_TOKEN \|)
+
+  (field ^:protected ^:static ^:final ^char NOT_TOKEN \!)
+
+  (field ^:protected ^:static ^:final ^char EQUAL_TOKEN \=)
+
+  (field ^:protected ^:static ^:final ^char APPROX_TOKEN \~)
+
+  (field ^:protected ^:static ^:final ^char LESS_TOKEN \<)
+
+  (field ^:protected ^:static ^:final ^char GREATER_TOKEN \>)
+
+  (field ^:protected ^:static ^:final ^char EXTEND_TOKEN \:)
+
+  (field ^:protected ^:static ^:final ^char WILDCARD_TOKEN \*)
+
+  (constructor :throws [InvalidSearchFilterException] ^:public [this ^String filter]
+    (set! (.-filter this) filter)
+    (set! pos 0)
+    (.normalizeFilter this)
+    (set! rootFilter (.createNextFilter this)))
+
+  (method ^:public check :throws [NamingException] ^boolean [this ^Attributes targetAttrs]
+    (if (nil? targetAttrs) false (.check rootFilter targetAttrs)))
+
+  (method ^:protected normalizeFilter ^void [this]
+    (.skipWhiteSpace this)
+    (when-not (== (.getCurrentChar this) BEGIN_FILTER_TOKEN)
+      (set! filter (java-str BEGIN_FILTER_TOKEN filter END_FILTER_TOKEN)))
+    (when debug (.println System/out (java-str "SearchFilter: normalized filter:" filter))))
+
+  (method ^:private skipWhiteSpace ^void [this]
+    (while (Character/isWhitespace (.getCurrentChar this)) (.consumeChar this)))
+
+  (method ^:protected createNextFilter :throws [InvalidSearchFilterException] ^StringFilter [this]
+    (let [^:mutable ^StringFilter filter nil]
+      (.skipWhiteSpace this)
+      (try
+        (when-not (== (.getCurrentChar this) BEGIN_FILTER_TOKEN)
+          (throw (InvalidSearchFilterException.
+                   (java-str (java-str (java-str "expected \"" BEGIN_FILTER_TOKEN)
+                                       "\" at position ")
+                             pos))))
+        (.consumeChar this)
+        (.skipWhiteSpace this)
+        (switch (.getCurrentChar this)
+          AND_TOKEN
+            (do
+              (when debug (.println System/out "SearchFilter: creating AND"))
+              (set! filter (CompoundFilter. true))
+              (.parse filter))
+          OR_TOKEN
+            (do
+              (when debug (.println System/out "SearchFilter: creating OR"))
+              (set! filter (CompoundFilter. false))
+              (.parse filter))
+          NOT_TOKEN
+            (do
+              (when debug (.println System/out "SearchFilter: creating OR"))
+              (set! filter (NotFilter.))
+              (.parse filter))
+          (do
+            (when debug (.println System/out "SearchFilter: creating SIMPLE"))
+            (set! filter (AtomicFilter.))
+            (.parse filter)))
+        (.skipWhiteSpace this)
+        (when-not (== (.getCurrentChar this) END_FILTER_TOKEN)
+          (throw (InvalidSearchFilterException.
+                   (java-str (java-str (java-str "expected \"" END_FILTER_TOKEN) "\" at position ")
+                             pos))))
+        (.consumeChar this)
+        (catch InvalidSearchFilterException e
+          (when debug (.println System/out "rethrowing e"))
+          (throw e))
+        (catch Exception e
+          (when debug (.println System/out (.getMessage e)) (.printStackTrace e))
+          (throw (InvalidSearchFilterException.
+                   (java-str "Unable to parse character " pos " in \"" (.-filter this) "\"")))))
+      filter))
+
+  (method ^:protected getCurrentChar ^char [this] (.charAt filter pos))
+
+  (method ^:protected relCharAt ^char [this ^int i]
+    (.charAt filter (unchecked-add-int pos i)))
+
+  (method ^:protected consumeChar ^void [this]
+    (set! pos (unchecked-inc-int pos)))
+
+  (method ^:protected consumeChars ^void [this ^int i]
+    (set! pos (unchecked-add-int pos i)))
+
+  (method ^:protected relIndexOf ^int [this ^int ch]
+    (unchecked-subtract-int (.indexOf filter ch pos) pos))
+
+  (method ^:protected relSubstring ^String [this ^int beginIndex ^int endIndex]
+    (when debug (.println System/out (java-str "relSubString: " beginIndex " " endIndex)))
+    (.substring filter (unchecked-add-int beginIndex pos) (unchecked-add-int endIndex pos)))
+
+  (defclass ^:final CompoundFilter
+    :implements [StringFilter]
+
+    (field ^:private ^{:tag (Vector StringFilter)} subFilters)
+
+    (field ^:private ^boolean polarity)
+
+    (constructor [this ^boolean polarity]
+      (set! subFilters (^:diamond Vector.))
+      (set! (.-polarity this) polarity))
+
+    (method ^:public parse :throws [InvalidSearchFilterException] ^void [this]
+      (.consumeChar SearchFilter/this)
+      (while (not (== (.getCurrentChar SearchFilter/this) END_FILTER_TOKEN))
+        (when debug (.println System/out "CompoundFilter: adding"))
+        (let [filter (.createNextFilter SearchFilter/this)]
+          (.addElement subFilters filter)
+          (.skipWhiteSpace SearchFilter/this))))
+
+    (method ^:public check :throws [NamingException] ^boolean [this ^Attributes targetAttrs]
+      (loop [^int i 0]
+        (when (< i (.size subFilters))
+          (let [filter (cast StringFilter (.elementAt subFilters i))]
+            (if (not (= (.check filter targetAttrs) (.-polarity this)))
+                (return (not polarity))
+                (recur (unchecked-inc-int i))))))
+      polarity))
+
+  (defclass ^:final NotFilter
+    :implements [StringFilter]
+
+    (field ^:private ^StringFilter filter)
+
+    (method ^:public parse :throws [InvalidSearchFilterException] ^void [this]
+      (.consumeChar SearchFilter/this)
+      (set! filter (.createNextFilter SearchFilter/this)))
+
+    (method ^:public check :throws [NamingException] ^boolean [this ^Attributes targetAttrs]
+      (not (.check filter targetAttrs))))
+
+  (field ^:static ^:final ^int EQUAL_MATCH 1)
+
+  (field ^:static ^:final ^int APPROX_MATCH 2)
+
+  (field ^:static ^:final ^int GREATER_MATCH 3)
+
+  (field ^:static ^:final ^int LESS_MATCH 4)
+
+  (defclass ^:final AtomicFilter
+    :implements [StringFilter]
+
+    (field ^:private ^String attrID)
+
+    (field ^:private ^String value)
+
+    (field ^:private ^int matchType)
+
+    (method ^:public parse :throws [InvalidSearchFilterException] ^void [this]
+      (.skipWhiteSpace SearchFilter/this)
+      (try
+        (let [endPos (.relIndexOf SearchFilter/this END_FILTER_TOKEN)
+              i (.relIndexOf SearchFilter/this EQUAL_TOKEN)]
+          (when debug (.println System/out (java-str "AtomicFilter: = at " i)))
+          (let [^int qualifier (.relCharAt SearchFilter/this (unchecked-subtract-int i 1))]
+            (switch qualifier
+              APPROX_TOKEN
+                (do
+                  (when debug (.println System/out "Atomic: APPROX found"))
+                  (set! matchType APPROX_MATCH)
+                  (set! attrID (.relSubstring SearchFilter/this 0 (unchecked-subtract-int i 1)))
+                  (set! value (.relSubstring SearchFilter/this (unchecked-add-int i 1) endPos)))
+              GREATER_TOKEN
+                (do
+                  (when debug (.println System/out "Atomic: GREATER found"))
+                  (set! matchType GREATER_MATCH)
+                  (set! attrID (.relSubstring SearchFilter/this 0 (unchecked-subtract-int i 1)))
+                  (set! value (.relSubstring SearchFilter/this (unchecked-add-int i 1) endPos)))
+              LESS_TOKEN
+                (do
+                  (when debug (.println System/out "Atomic: LESS found"))
+                  (set! matchType LESS_MATCH)
+                  (set! attrID (.relSubstring SearchFilter/this 0 (unchecked-subtract-int i 1)))
+                  (set! value (.relSubstring SearchFilter/this (unchecked-add-int i 1) endPos)))
+              EXTEND_TOKEN
+                (do
+                  (when debug (.println System/out "Atomic: EXTEND found"))
+                  (throw (OperationNotSupportedException. "Extensible match not supported")))
+              (do
+                (when debug (.println System/out "Atomic: EQUAL found"))
+                (set! matchType EQUAL_MATCH)
+                (set! attrID (.relSubstring SearchFilter/this 0 i))
+                (set! value (.relSubstring SearchFilter/this (unchecked-add-int i 1) endPos))))
+            (set! attrID (.trim attrID))
+            (set! value (.trim value))
+            (.consumeChars SearchFilter/this endPos)))
+        (catch Exception e
+          (when debug (.println System/out (.getMessage e)) (.printStackTrace e))
+          (let [sfe (InvalidSearchFilterException.
+                      (java-str "Unable to parse character "
+                                (.-pos SearchFilter/this)
+                                " in \""
+                                (.-filter SearchFilter/this)
+                                "\""))]
+            (.setRootCause sfe e)
+            (throw sfe))))
+      (when debug (.println System/out (java-str "AtomicFilter: " attrID "=" value))))
+
+    (method ^:public check ^boolean [this ^Attributes targetAttrs]
+      (let [^:mutable ^{:tag (Enumeration ?)} candidates nil]
+        (try
+          (let [attr (.get targetAttrs attrID)]
+            (when (nil? attr) (return false))
+            (set! candidates (.getAll attr)))
+          (catch NamingException ne
+            (when debug (.println System/out "AtomicFilter: should never here"))
+            (return false)))
+        (while (.hasMoreElements candidates)
+          (let [val (.toString (.nextElement candidates))]
+            (when debug (.println System/out (java-str "Atomic: comparing: " val)))
+            (switch matchType
+              (APPROX_MATCH EQUAL_MATCH)
+                (when (.substringMatch this (.-value this) val)
+                  (when debug (.println System/out "Atomic: EQUAL match"))
+                  (return true))
+              GREATER_MATCH
+                (do
+                  (when debug (.println System/out "Atomic: GREATER match"))
+                  (when (>= (.compareTo val (.-value this)) 0) (return true)))
+              LESS_MATCH
+                (do
+                  (when debug (.println System/out "Atomic: LESS match"))
+                  (when (<= (.compareTo val (.-value this)) 0) (return true)))
+              (when debug (.println System/out "AtomicFilter: unknown matchType")))))
+        false))
+
+    (method ^:private substringMatch ^boolean [this ^String proto ^String value]
+      (cond
+        (.equals proto (Character/toString WILDCARD_TOKEN))
+          (do (when debug (.println System/out "simple presence assertion")) true)
+        (== (.indexOf proto WILDCARD_TOKEN) -1) (.equalsIgnoreCase proto value)
+        :else
+          (do
+            (when debug (.println System/out "doing substring comparison"))
+            (let [^:mutable ^int currentPos 0
+                  subStrs (StringTokenizer. proto "*" false)]
+              (if (and (not (== (.charAt proto 0) WILDCARD_TOKEN))
+                       (not (.startsWith (.toLowerCase value Locale/ENGLISH)
+                                         (.toLowerCase (.nextToken subStrs) Locale/ENGLISH))))
+                  (do (when debug (.println System/out "failed initial test")) false)
+                  (do
+                    (while (.hasMoreTokens subStrs)
+                      (let [currentStr (.nextToken subStrs)]
+                        (when debug
+                          (.println System/out (java-str "looking for \"" currentStr "\"")))
+                        (set! currentPos
+                              (.indexOf (.toLowerCase value Locale/ENGLISH)
+                                        (.toLowerCase currentStr Locale/ENGLISH)
+                                        currentPos))
+                        (when (== currentPos -1) (return false))
+                        (set! currentPos (unchecked-add-int currentPos (.length currentStr)))))
+                    (if (and (not (== (.charAt proto (unchecked-subtract-int (.length proto) 1))
+                                      WILDCARD_TOKEN))
+                             (not (== currentPos (.length value))))
+                        (do (when debug (.println System/out "failed final test")) false)
+                        true))))))))
+
+  (method ^:public ^:static format :throws [NamingException] ^String [^Attributes attrs]
+    (if (or (nil? attrs) (== (.size attrs) 0))
+        "objectClass=*"
+        (let [^:mutable ^String answer nil]
+          (set! answer "(& ")
+          (let [^:mutable ^Attribute attr nil]
+            (loop [^{:tag (NamingEnumeration (? extends Attribute))} e (.getAll attrs)]
+              (when (.hasMore e)
+                (set! attr (cast Attribute (.next e)))
+                (if (or (== (.size attr) 0) (and (== (.size attr) 1) (nil? (.get attr))))
+                    (do
+                      (set! answer (java-str answer (java-str "(" (.getID attr) "=*)")))
+                      (recur e))
+                    (do
+                      (loop [^{:tag (NamingEnumeration ?)} ve (.getAll attr)]
+                        (when (.hasMore ve)
+                          (let [val (SearchFilter/getEncodedStringRep (.next ve))]
+                            (if (some? val)
+                                (do
+                                  (set! answer
+                                        (java-str answer (java-str "(" (.getID attr) "=" val ")")))
+                                  (recur ve))
+                                (recur ve)))))
+                      (recur e)))))
+            (set! answer (java-str answer ")"))
+            answer))))
+
+  (method ^:private ^:static getEncodedStringRep :throws [NamingException] ^String [obj]
+    (let [^:mutable ^String str nil]
+      (when (some? obj)
+        (if (instance? byte/1 obj)
+            (let [hex (.withPrefix (.withUpperCase (HexFormat/of)) "\\")
+                  bytes (cast byte/1 obj)]
+              (.formatHex hex bytes))
+            (do
+              (if (not (instance? String obj))
+                  (set! str (.toString obj))
+                  (set! str (cast String obj)))
+              (let [len (.length str)
+                    sb (StringBuilder. len)
+                    ^:mutable ^char ch (unchecked-char 0)]
+                (loop [^int i 0]
+                  (when (< i len)
+                    (switch (set! ch (.charAt str i))
+                      \* (do (.append sb "\\2a") (recur (unchecked-inc-int i)))
+                      \( (do (.append sb "\\28") (recur (unchecked-inc-int i)))
+                      \) (do (.append sb "\\29") (recur (unchecked-inc-int i)))
+                      \\ (do (.append sb "\\5c") (recur (unchecked-inc-int i)))
+                      0 (do (.append sb "\\00") (recur (unchecked-inc-int i)))
+                      (do (.append sb ch) (recur (unchecked-inc-int i))))))
+                (.toString sb)))))))
+
+  (method ^:public ^:static findUnescaped ^int [^char ch ^String val ^:mutable ^int start]
+    (let [len (.length val)]
+      (while (< start len)
+        (let [where (.indexOf val ch start)]
+          (when (or (or (== where start) (== where -1))
+                    (not (== (.charAt val (unchecked-subtract-int where 1)) \\)))
+            (return where))
+          (set! start (unchecked-add-int where 1))))
+      -1))
+
+  (method ^:public ^:static format :throws [NamingException] ^String [^String expr ^Object/1 args]
+    (let [^:mutable ^int param 0
+          ^:mutable ^int where 0
+          ^:mutable ^int start 0
+          answer (StringBuilder. (.length expr))]
+      (while (>= (set! where (SearchFilter/findUnescaped \{ expr start)) 0)
+        (let [pstart (unchecked-add-int where 1)
+              pend (.indexOf expr \} pstart)]
+          (when (< pend 0) (throw (InvalidSearchFilterException. (java-str "unbalanced {: " expr))))
+          (try
+            (set! param (Integer/parseInt (.substring expr pstart pend)))
+            (catch NumberFormatException e
+              (throw (InvalidSearchFilterException. (java-str "integer expected inside {}: " expr)))))
+          (when (>= param (alength args))
+            (throw
+              (InvalidSearchFilterException. (java-str "number exceeds argument list: " param))))
+          (.append (.append answer (.substring expr start where))
+                   (SearchFilter/getEncodedStringRep (aget args param)))
+          (set! start (unchecked-add-int pend 1))))
+      (when (< start (.length expr)) (.append answer (.substring expr start)))
+      (.toString answer)))
+
+  (method ^:public ^:static selectAttributes :throws [NamingException] ^Attributes [^Attributes originals
+                                                                                    ^String/1 attrIDs]
+    (if (nil? attrIDs)
+        originals
+        (let [^Attributes result (BasicAttributes.)]
+          (loop [^int i 0]
+            (when (< i (alength attrIDs))
+              (let [attr (.get originals (aget attrIDs i))]
+                (if (some? attr)
+                    (do (.put result attr) (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i))))))
+          result))))

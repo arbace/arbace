@@ -1,0 +1,221 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/pool/Connections.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.pool)
+
+(import '(com.sun.jndi.ldap LdapPoolManager)
+        '(java.lang.ref Reference SoftReference)
+        '(java.util ArrayList List)
+        '(java.util.concurrent TimeUnit)
+        '(java.util.concurrent.locks Condition ReentrantLock)
+        '(javax.naming InterruptedNamingException NamingException))
+
+(defclass ^:final Connections
+  :implements [PoolCallback]
+
+  (field ^:private ^:static ^:final ^boolean debug Pool/debug)
+
+  (field ^:private ^:static ^:final ^boolean trace LdapPoolManager/trace)
+
+  (field ^:private ^:static ^:final ^int DEFAULT_SIZE 10)
+
+  (field ^:private ^:final ^int initSize)
+
+  (field ^:private ^:final ^int maxSize)
+
+  (field ^:private ^:final ^int prefSize)
+
+  (field ^:private ^:final ^{:tag (List ConnectionDesc)} conns)
+
+  (field ^:private ^:final ^PooledConnectionFactory factory)
+
+  (field ^:private ^boolean closed false)
+
+  (field ^:private ^{:tag (Reference Object)} ref)
+
+  (field ^:private ^boolean initialized false)
+
+  (field ^:private ^:final ^ReentrantLock lock)
+
+  (field ^:private ^:final ^Condition connectionsAvailable)
+
+  (constructor :throws [NamingException] [this id ^int initSize ^int prefSize ^int maxSize
+                                          ^PooledConnectionFactory factory ^ReentrantLock lock]
+    (set! (.-maxSize this) maxSize)
+    (set! (.-lock this) lock)
+    (set! (.-connectionsAvailable this) (.newCondition lock))
+    (set! (.-factory this) factory)
+    (if (> maxSize 0)
+        (do
+          (set! (.-prefSize this) (Math/min prefSize maxSize))
+          (set! (.-initSize this) (Math/min initSize maxSize)))
+        (do (set! (.-prefSize this) prefSize) (set! (.-initSize this) initSize)))
+    (set! (.-conns this) (^:diamond ArrayList. (if (> maxSize 0) maxSize DEFAULT_SIZE)))
+    (set! (.-initialized this) (<= initSize 0))
+    (set! (.-ref this) (^:diamond SoftReference. id))
+    (.d this "init size=" initSize)
+    (.d this "max size=" maxSize)
+    (.d this "preferred size=" prefSize))
+
+  (method waitForAvailableConnection :throws [InterruptedNamingException] ^void [this]
+    (try
+      (.d this "get(): waiting")
+      (.await connectionsAvailable)
+      (catch InterruptedException e
+        (throw (InterruptedNamingException. "Interrupted while waiting for a connection")))))
+
+  (method waitForAvailableConnection :throws [InterruptedNamingException] ^void [this ^long waitTime]
+    (try
+      (.d this "get(): waiting")
+      (.await connectionsAvailable waitTime TimeUnit/MILLISECONDS)
+      (catch InterruptedException e
+        (throw (InterruptedNamingException. "Interrupted while waiting for a connection")))))
+
+  (method getAvailableConnection :throws [NamingException] ^PooledConnection [this ^long timeout]
+    (if (not initialized)
+        (let [conn (.createConnection this factory timeout)]
+          (when (>= (.size conns) initSize) (set! (.-initialized this) true))
+          conn)
+        (let [size (.size conns)]
+          (when (or (<= prefSize 0) (>= size prefSize))
+            (let [^:mutable ^ConnectionDesc entry nil]
+              (for-each [^ConnectionDesc connectionDesc conns]
+                (let [^:mutable ^PooledConnection conn nil]
+                  (set! entry connectionDesc)
+                  (when (some? (set! conn (.tryUse entry)))
+                    (.d this "get(): use " conn)
+                    (.td this "Use " conn)
+                    (return conn))))))
+          nil)))
+
+  (method createConnection :throws [NamingException] ^PooledConnection [this
+                                                                        ^PooledConnectionFactory factory
+                                                                        ^long timeout]
+    (let [size (.size conns)]
+      (when (or (== maxSize 0) (< size maxSize))
+        (let [conn (.createPooledConnection factory this timeout)]
+          (.td this "Create and use " conn factory)
+          (.add conns (ConnectionDesc. conn true))
+          conn))))
+
+  (method ^:public releasePooledConnection ^boolean [this ^PooledConnection conn]
+    (.lock lock)
+    (try
+      (let [^:mutable ^ConnectionDesc entry nil
+            loc (.indexOf conns (set! entry (ConnectionDesc. conn)))]
+        (.d this "release(): " conn)
+        (when (>= loc 0)
+          (if (or closed (and (> prefSize 0) (> (.size conns) prefSize)))
+              (do
+                (.d this "release(): closing " conn)
+                (.td this "Close " conn)
+                (.remove conns entry)
+                (.closeConnection conn))
+              (do
+                (.d this "release(): release " conn)
+                (.td this "Release " conn)
+                (set! entry (cast ConnectionDesc (.get conns loc)))
+                (.release entry)))
+          (.signalAll connectionsAvailable)
+          (.d this "release(): notify")
+          (return true)))
+      (finally (.unlock lock)))
+    false)
+
+  (method ^:public removePooledConnection ^boolean [this ^PooledConnection conn]
+    (.lock lock)
+    (try
+      (if (.remove conns (ConnectionDesc. conn))
+          (do
+            (.d this "remove(): " conn)
+            (.signalAll connectionsAvailable)
+            (.d this "remove(): notify")
+            (.td this "Remove " conn)
+            (when (.isEmpty conns) (set! ref nil))
+            (return true))
+          (.d this "remove(): not found " conn))
+      (finally (.unlock lock)))
+    false)
+
+  (method expire ^boolean [this ^long threshold]
+    (let [^:mutable ^{:tag (List ConnectionDesc)} clonedConns nil]
+      (.lock lock)
+      (try (set! clonedConns (^:diamond ArrayList. conns)) (finally (.unlock lock)))
+      (let [^{:tag (List ConnectionDesc)} expired (^:diamond ArrayList.)]
+        (for-each [^ConnectionDesc entry clonedConns]
+          (.d this "expire(): " entry)
+          (when (.expire entry threshold)
+            (.add expired entry)
+            (.td this "expire(): Expired " entry)))
+        (.lock lock)
+        (try (.removeAll conns expired) (.isEmpty conns) (finally (.unlock lock))))))
+
+  (method close ^void [this]
+    (.lock lock)
+    (try (.expire this (System/currentTimeMillis)) (set! closed true) (finally (.unlock lock))))
+
+  (method getStats ^String [this]
+    (let [^:mutable ^int idle 0
+          ^:mutable ^int busy 0
+          ^:mutable ^int expired 0
+          ^:mutable use 0
+          ^:mutable ^int len 0]
+      (.lock lock)
+      (try
+        (set! len (.size conns))
+        (let [^:mutable ^ConnectionDesc entry nil]
+          (loop [^int i 0]
+            (when (< i len)
+              (set! entry (cast ConnectionDesc (.get conns i)))
+              (set! use (unchecked-add use (.getUseCount entry)))
+              (switch (.getState entry)
+                ConnectionDesc/BUSY
+                  (do (set! busy (unchecked-inc-int busy)) (recur (unchecked-inc-int i)))
+                ConnectionDesc/IDLE
+                  (do (set! idle (unchecked-inc-int idle)) (recur (unchecked-inc-int i)))
+                ConnectionDesc/EXPIRED
+                  (do (set! expired (unchecked-inc-int expired)) (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i))))))
+        (finally (.unlock lock)))
+      (java-str "size=" len "; use=" use "; busy=" busy "; idle=" idle "; expired=" expired)))
+
+  (method grabLock :throws [InterruptedNamingException] ^boolean [this ^long timeout]
+    (let [^:final start (System/nanoTime)
+          ^:mutable current start
+          ^:mutable remaining timeout
+          ^:mutable locked false]
+      (while (and (not locked) (> remaining 0))
+        (try
+          (set! locked (.tryLock lock remaining TimeUnit/MILLISECONDS))
+          (set! remaining
+                (unchecked-subtract remaining
+                                    (.toMillis TimeUnit/NANOSECONDS
+                                               (unchecked-subtract current start))))
+          (catch InterruptedException ignore
+            (throw (InterruptedNamingException.
+                     "Interrupted while waiting for the connection pool lock"))))
+        (set! current (System/nanoTime))
+        (set! remaining
+              (unchecked-subtract remaining
+                                  (.toMillis TimeUnit/NANOSECONDS
+                                             (unchecked-subtract current start)))))
+      locked))
+
+  (method unlock ^void [this] (.unlock lock))
+
+  (method ^:private d ^void [this ^String msg o1]
+    (when debug (.d this (java-str msg o1))))
+
+  (method ^:private d ^void [this ^String msg ^int i]
+    (when debug (.d this (java-str msg i))))
+
+  (method ^:private d ^void [this ^String msg]
+    (when debug (.println System/err (java-str this "." msg "; size: " (.size conns)))))
+
+  (method ^:private td ^void [this ^String msg o1 o2]
+    (when trace (.td this (java-str msg o1 "[" o2 "]"))))
+
+  (method ^:private td ^void [this ^String msg o1]
+    (when trace (.td this (java-str msg o1))))
+
+  (method ^:private td ^void [this ^String msg]
+    (when trace (.println System/err msg))))

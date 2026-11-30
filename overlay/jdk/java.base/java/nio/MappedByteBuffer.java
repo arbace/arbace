@@ -6,17 +6,20 @@
  * buffer's bytes are a byte array, as a heap buffer's, read from the file when mapped, written
  * back to it by force and when the mapping's channel closes (a READ_WRITE mapping; READ_ONLY and
  * PRIVATE ones never are). A direct buffer (ByteBuffer.allocateDirect) is one too, with no file:
- * jrt's DirectByteBuffer, this class's one subclass, as in the JDK. The public members are
+ * jrt's DirectByteBuffer, this class's one subclass, as in the JDK. Since java-world-1129 (the user's decision of
+ * 2026-11-29, "Build direct buffers") the bytes are native memory, jrt's (the copy made a native block, NativeArrays.adopt;
+ * a direct buffer's allocated), the buffer direct (isDirect true, no backing array), read and written through the
+ * array mem that shares them; the mapped buffers are counted in the "mapped" pool. The public members are
  * jdk26u's, with their documented results (https://github.com/openjdk/jdk26u at baf63fb,
  * src/java.base/share/classes/java/nio/MappedByteBuffer.java; Copyright (c) Oracle and/or its
  * affiliates, GPL 2 with the Classpath Exception: LICENSE.md): isLoaded is true and load does
  * nothing (the copy is in memory), force(index, length) writes the region back; unmapper answers
  * null (no unmapping of a heap copy). The class is non-sealed, where jdk26u's is sealed with
  * DirectByteBuffer, which implements sun.nio.ch.DirectBuffer, as its one subclass: jrt's
- * DirectByteBuffer is a heap buffer and not a DirectBuffer (no address), and the JCA's casts of a
- * direct buffer to DirectBuffer (GaloisCounterMode's overlapDetection, behind isDirect, which is
- * false) must still compile against it (F1 with F7: doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built:
- * F7 (write-ahead)").
+ * DirectByteBuffer is not a DirectBuffer (sun.nio.ch.DirectBuffer is outside the world: the channels' and the JCA's
+ * casts to it stay jrt's array paths), and the JCA's casts of a direct buffer to DirectBuffer
+ * (GaloisCounterMode's overlapDetection, behind isDirect, whose variant copies) must still compile against it (F1 with
+ * F7: doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F7 (write-ahead)").
  * The rest Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package java.nio;
@@ -43,11 +46,22 @@ public abstract non-sealed class MappedByteBuffer
     // is not mapped (jdk26u's field)
     private final FileDescriptor fd;
 
-    // Invoked by DirectByteBuffer's constructors: a buffer over the heap copy hb from offset
+    // java-world-1129: the buffer's memory, native (a direct buffer's, ByteBuffer.allocateDirect's or a native memory
+    // segment's: jrt's Unsafe.allocateMemory blocks; a mapped buffer's: the region's copy made a block,
+    // jdk.internal.jrt.NativeArrays.adopt), as an array sharing its bytes, mem[0] at the native address memAddress.
+    // ByteBuffer's hb is null (no backing array: hasArray false, array() refused, base() null), its address the
+    // memory's, which ByteBuffer's own code and the views read through ScopedMemoryAccess as jdk26u's direct buffers
+    final byte[] mem;
+    final long memAddress;
+
+    // Invoked by DirectByteBuffer's constructors: a buffer over the memory mem from offset
     MappedByteBuffer(int mark, int pos, int lim, int cap, // package-private
-                     byte[] hb, int offset, MemorySegment segment,
+                     byte[] mem, long memAddress, int offset, MemorySegment segment,
                      HostFileChannels.Mapping mapping) {
-        super(mark, pos, lim, cap, hb, offset, segment);
+        super(mark, pos, lim, cap, (byte[]) null, offset, segment);
+        this.mem = mem;
+        this.memAddress = memAddress;
+        this.address = memAddress + offset;
         this.mapping = mapping;
         this.fd = (mapping == null) ? null : mapping.fd();
     }
@@ -101,7 +115,7 @@ public abstract non-sealed class MappedByteBuffer
                                                 + ", length " + length + ", capacity " + capacity);
         }
         try {
-            mapping.force(hb, offset + index, length);
+            mapping.force(mem, offset + index, length);
         } catch (IOException x) {
             throw new UncheckedIOException(x);
         }

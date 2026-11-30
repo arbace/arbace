@@ -8,7 +8,8 @@
  * monitor (FileChannelImpl takes the same for its own position); locks are the process's own,
  * checked against each other as the JDK's FileLockTable checks a JVM's (OverlappingFileLockException),
  * not against other processes; a mapping is a copy of the file's bytes, which other writers of the
- * file do not change. Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+ * file do not change (since java-world-1129 made a native block, the mapped buffer a direct buffer over it, counted in
+ * the "mapped" pool). Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package jdk.internal.jrt;
 
@@ -203,5 +204,33 @@ public final class HostFileChannels {
         if (mappedBuffers == null)
             ByteBuffer.allocateDirect(0); // initializes DirectByteBuffer
         return mappedBuffers.map(contents, m, readOnly);
+    }
+
+    // java-world-1129: the mapped buffers' count, as jdk26u's FileChannelImpl.DefaultUnmapper keeps it for the "mapped"
+    // pool (FileChannelImpl.getMappedBufferPool): a mapping counted when DirectByteBuffer makes its buffer, its memory
+    // (the copy made a native block, NativeArrays.adopt) its capacity, and uncounted by the buffer's cleaner
+    private static final java.util.concurrent.atomic.AtomicLong mappedCount = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong mappedCapacity = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Counts a mapped buffer of capacity cap (DirectByteBuffer's mapped buffers). */
+    public static void mapped(long cap) {
+        mappedCount.incrementAndGet();
+        mappedCapacity.addAndGet(cap);
+    }
+
+    /** Uncounts a mapped buffer of capacity cap (its cleaner). */
+    public static void unmapped(long cap) {
+        mappedCount.decrementAndGet();
+        mappedCapacity.addAndGet(-cap);
+    }
+
+    /** The mapped buffers' count (the "mapped" pool's). */
+    public static long mappedCount() {
+        return mappedCount.get();
+    }
+
+    /** The mapped buffers' total capacity, their memory used too (the "mapped" pool's). */
+    public static long mappedCapacity() {
+        return mappedCapacity.get();
     }
 }

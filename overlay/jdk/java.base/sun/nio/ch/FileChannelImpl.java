@@ -13,7 +13,8 @@
  * moves a position beyond the new size, transfers move bytes through a buffer, a lock is checked
  * against the process's other locks of the file (OverlappingFileLockException) but not against
  * other processes', and map copies the region into a heap buffer (jrt's MappedByteBuffer), written
- * back by force and when this channel closes. Interruption is AbstractInterruptibleChannel's (its
+ * back by force and when this channel closes (since java-world-1129 the copy is a native block, the buffer direct, and
+ * the mapped pools of the management beans are jdk26u's getMappedBufferPool and getSyncMappedBufferPool). Interruption is AbstractInterruptibleChannel's (its
  * variant: a thread interrupted before or during an operation closes the channel and gets
  * ClosedByInterruptException). The rest Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
@@ -749,5 +750,58 @@ public class FileChannelImpl
     void release(FileLockImpl fli) throws IOException {
         ensureOpen();
         HostFileChannels.removeLock(lockKey, fli);
+    }
+
+    // -- the mapped buffers' pools (java-world-1129): jdk26u's, over HostFileChannels' count of the mapped buffers
+    // (each mapping's memory its capacity: a copy of the region, no page rounding); no sync mapping in the Go build
+
+    /**
+     * Invoked by sun.management.ManagementFactoryHelper to create the management
+     * interface for mapped buffers.
+     */
+    public static jdk.internal.jrt.BufferPool getMappedBufferPool() {
+        return new jdk.internal.jrt.BufferPool() {
+            @Override
+            public String getName() {
+                return "mapped";
+            }
+            @Override
+            public long getCount() {
+                return HostFileChannels.mappedCount();
+            }
+            @Override
+            public long getTotalCapacity() {
+                return HostFileChannels.mappedCapacity();
+            }
+            @Override
+            public long getMemoryUsed() {
+                return HostFileChannels.mappedCapacity();
+            }
+        };
+    }
+
+    /**
+     * Invoked by sun.management.ManagementFactoryHelper to create the management
+     * interface for sync mapped buffers.
+     */
+    public static jdk.internal.jrt.BufferPool getSyncMappedBufferPool() {
+        return new jdk.internal.jrt.BufferPool() {
+            @Override
+            public String getName() {
+                return "mapped - 'non-volatile memory'";
+            }
+            @Override
+            public long getCount() {
+                return 0L;
+            }
+            @Override
+            public long getTotalCapacity() {
+                return 0L;
+            }
+            @Override
+            public long getMemoryUsed() {
+                return 0L;
+            }
+        };
     }
 }

@@ -42,10 +42,11 @@
  * may not read java.logging's module).
  *
  * java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): jdk26u's buffer pools' beans,
- * getBufferPoolMXBeans and createBufferPoolMXBean, over the three pools of jdk26u's VM.getBufferPools by their names
- * (java.nio.Bits' "direct", FileChannelImpl's "mapped" and "mapped - 'non-volatile memory'"), each holding no native
- * memory: the Go build's direct and mapped buffers are heap buffers (JCS152 (a), java.nio's MappedByteBuffer), so a
- * pool's count, total capacity and memory used are 0, as a JDK's pool before any buffer is allocated.
+ * getBufferPoolMXBeans and createBufferPoolMXBean, over the three pools of jdk26u's VM.getBufferPools (java.nio.Bits'
+ * "direct", FileChannelImpl's "mapped" and "mapped - 'non-volatile memory'"). Since java-world-1129 (the user's decision of
+ * 2026-11-29, "Build direct buffers", in place of JCS152 (a)) the pools are jdk26u's objects, jdk.internal.jrt.BufferPool
+ * (VM.BufferPool's members): the direct buffers' native memory counted by java.nio.Bits (JavaNioAccess's
+ * getDirectBufferPool), the mapped buffers' by FileChannelImpl (jrt's HostFileChannels), no sync mapping.
  */
 package sun.management;
 
@@ -149,17 +150,17 @@ public class ManagementFactoryHelper {
         return names;
     }
 
-    // java-small-1128: jdk26u's buffer pools (the header), made once
-    private static final String[] BUFFER_POOL_NAMES = { "direct", "mapped", "mapped - 'non-volatile memory'" };
+    // java-small-1128, java-world-1129: jdk26u's buffer pools (the header), made once, over jdk26u's VM.getBufferPools'
+    // three pools (VM.BufferPoolsHolder: jrt's VM is Go, its BufferPool jdk.internal.jrt's)
     private static volatile List<BufferPoolMXBean> bufferPools;
     public static List<BufferPoolMXBean> getBufferPoolMXBeans() {
         if (bufferPools == null) {
             synchronized (ManagementFactoryHelper.class) {
                 if (bufferPools == null) {
-                    List<BufferPoolMXBean> l = new ArrayList<>(BUFFER_POOL_NAMES.length);
-                    for (String name : BUFFER_POOL_NAMES) {
-                        l.add(createBufferPoolMXBean(name));
-                    }
+                    List<BufferPoolMXBean> l = new ArrayList<>(3);
+                    l.add(createBufferPoolMXBean(jdk.internal.access.SharedSecrets.getJavaNioAccess().getDirectBufferPool()));
+                    l.add(createBufferPoolMXBean(sun.nio.ch.FileChannelImpl.getMappedBufferPool()));
+                    l.add(createBufferPoolMXBean(sun.nio.ch.FileChannelImpl.getSyncMappedBufferPool()));
                     bufferPools = l;
                 }
             }
@@ -169,8 +170,12 @@ public class ManagementFactoryHelper {
 
     private static final String BUFFER_POOL_MXBEAN_NAME = "java.nio:type=BufferPool";
 
-    // jdk26u's, over a pool that holds no native memory (the header)
-    private static BufferPoolMXBean createBufferPoolMXBean(final String poolName) {
+    /**
+     * Creates management interface for the given buffer pool.
+     */
+    private static BufferPoolMXBean
+        createBufferPoolMXBean(final jdk.internal.jrt.BufferPool pool)
+    {
         return new BufferPoolMXBean() {
             private volatile javax.management.ObjectName objname;  // created lazily
             @Override
@@ -181,7 +186,7 @@ public class ManagementFactoryHelper {
                         result = objname;
                         if (result == null) {
                             result = Util.newObjectName(BUFFER_POOL_MXBEAN_NAME +
-                                ",name=" + poolName);
+                                ",name=" + pool.getName());
                             objname = result;
                         }
                     }
@@ -190,19 +195,19 @@ public class ManagementFactoryHelper {
             }
             @Override
             public String getName() {
-                return poolName;
+                return pool.getName();
             }
             @Override
             public long getCount() {
-                return 0L;
+                return pool.getCount();
             }
             @Override
             public long getTotalCapacity() {
-                return 0L;
+                return pool.getTotalCapacity();
             }
             @Override
             public long getMemoryUsed() {
-                return 0L;
+                return pool.getMemoryUsed();
             }
         };
     }
