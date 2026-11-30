@@ -73,7 +73,9 @@
         (= ak "scalar") (assoc :scalar (scalar-of (second abi)))
         (= ak "pair") (assoc :pair [(scalar-of (second abi)) (scalar-of (nth abi 2)) (nth abi 3)])
         (= ak "vector") (assoc :vector {:elem (scalar-of (second abi)) :n (nth abi 2)})
-        true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))))))
+        true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))
+        ;; queue 600e: LayoutData's uninhabited (codegen_return_terminator's and codegen_tag_value's abort)
+        (:uninhabited e) (assoc :uninhabited true)))))
 
 (defn zst? [l] (= :zst (:kind l)))
 
@@ -1707,9 +1709,23 @@
                                     (= "aggregate" (name (first r)))
                                     (let [ops (nth r 2)
                                           kind (second r)
-                                          variant (if (= "adt" (name (first kind))) (nth kind 5) 0)]
-                                      (if ssa-dest
+                                          variant (if (= "adt" (name (first kind))) (nth kind 5) 0)
+                                          vr (:variants dly)]
+                                      (cond
+                                        ;; queue 600e: a zero-sized aggregate of an uninhabited variant (Result<Infallible, !>::Err,
+                                        ;; ControlFlow::Break of one: Result<T, !>::branch's Err arm): its operands, then
+                                        ;; codegen_tag_value's UninhabitedVariantError (codegen_set_discr's in memory), bx.abort()
+                                        (and (zst? dly) (case (:kind vr)
+                                                          :empty true
+                                                          :single (or (:uninhabited dly) (not= (long variant) (long (:index vr))))
+                                                          :multiple (boolean (:uninhabited (nth (:vs vr) variant)))
+                                                          false))
+                                        (do (doseq [o ops] (operand! bb o))
+                                            (declare! gl (symbol "g" "llvm.trap") 'void [])
+                                            (emit! bb (list 'call 'void (symbol "g" "llvm.trap") [])))
+                                        ssa-dest
                                         (when-let [v (aggregate-value bb dly ops variant)] (assign! bb p v))
+                                        :else
                                         (when-not (zst? dly)
                                           (let [pl (place-of! bb p)]
                                             (when-not (const-aggregate! bb pl kind ops variant)
