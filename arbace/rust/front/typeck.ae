@@ -1881,6 +1881,23 @@
                                                  tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
                                                  out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
                                              (when tr [i st (first tr) (second (second tr)) out]))
+                                           ;; queue 600e: a reference after the first step (try_overloaded_call_step skips one only at
+                                           ;; step 0) to a Fn trait object or parameter: the reference's own impl, `impl FnMut for &mut F`
+                                           ;; (F: FnMut) or `impl Fn for &F` (F: Fn): trace_fn's `cb(&cx)`, cb `&mut &mut dyn FnMut`,
+                                           ;; calls `<&mut dyn FnMut as FnMut>::call_mut`, not the vtable
+                                           (and (pos? i) (= :ref (first st)))
+                                           (let [mut? (nth st 2) inner (shallow (nth st 3))
+                                                 [t targs out] (cond (= :dyn (first inner))
+                                                                     (let [{:keys [principal projections]} (second inner)]
+                                                                       (when (and principal (fn-traits (first principal)))
+                                                                         [(first principal) (shallow (first (second principal)))
+                                                                          (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
+                                                                     (= :param (first inner))
+                                                                     (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound inner)))
+                                                 trn (cond (nil? t) nil
+                                                           (not mut?) (when (= t "core::ops::function::Fn") t)
+                                                           (#{"core::ops::function::Fn" "core::ops::function::FnMut"} t) "core::ops::function::FnMut")]
+                                             (when trn [i st trn targs out]))
                                            :else nil)))
                       (map-indexed vector steps))]
         (if-let [[i st tr targs out] hit]
