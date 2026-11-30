@@ -26011,3 +26011,17 @@ slice_index_fail do_panic#N runtimes are equal. abort.rs went 3,259 -> 3,252 of 
 3,843. The own tree has 5,825 own defines. Both controls differ, and no L2 symbol that was equal on 013260606 was lost
 (compared with the s13a compare logs). test/rust/front/lib-unit-core-keys.txt gains 16 keys; alloc's is unchanged.
 
+## 2026-11-30 — lib-unit's L2 targets over the union of the seven closures (queue 600f, VM)
+
+The eval score needs C2 and C6 own on all six eval cases, not only on synthetic/abort.rs. 600f measured, from the own trees'
+union (q572, q600c, q600d) and their compare logs, with no rounds, what each eval case's closure needs beyond abort.rs's
+(.tmp/q600f/600f-report.md). Every case's closure holds abort.rs's 1,488 rustc defines, and adds intrinsics 230, panics 37,
+std 589, threads 435, unwind 44, vectors 275 (1,052 distinct: core 375, std 549, alloc 107, hashbrown 21). 1,031 of them were
+unbuilt only because test/rust/front/lib-unit-CRATE-targets.txt held abort.rs's census alone, so no build asked for them.
+The coordinator's go: the targets become the union of the seven closures, and 600f is their only writer from now on.
+Made by `lib-unit census STD-IR abort=... intrinsics=... panics=... std=... threads=... unwind=... vectors=...` with LIB_UNIT_TSV
+(std's pinned IR at test/rust/runtime/ir.sha256; abort.rs's IR from q596's synthetic samples, the six from test/rust/ir/samples),
+the TSV's symbols per unit crate, `LC_ALL=C sort -u`. Union 10,131 defines. core 687 -> 1,179, alloc 296 -> 407, std
+6,268 -> 6,840, hashbrown new (21); the backtrace crates are unchanged (no eval case reaches more of them than abort.rs). Every old
+line is kept. The keys files are not touched: each crate's owner records its keys with inline-keys --record after its rounds.
+The alternative, the union over all 74 cases, was left out again: only the six eval cases score.
