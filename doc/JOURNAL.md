@@ -28155,3 +28155,42 @@ Asked with recommendations, 2026-11-29 afternoon:
   asks about ("Keep it recorded"; the alternative: j2g's own order, every row printing reflective method lists re-judged).
 - **Priorities** (the user, same day): the goal first, then the Ghidra demo, picked up in parallel as soon as capacity allows; the order
   of anything after that is not decided.
+
+## 2026-11-30 — Train 14 recorded (java-print, java-world, speed2, speed3): Java eval 3,250 / 0 / 6 -> 3,255 / 0 / 1, AOT 3,264 / 0 / 8 -> 3,271 / 0 / 1, print 3,322 / 0 / 3 -> 3,325 / 0 / 0; Java's completeness 0.9987 -> 0.9998
+
+Branch `train-14` (off mac/next; the merges of mac/java-print-1129, mac/java-world-1129, mac/java-speed2-1129, mac/java-speed3-1129
+and mac/next, the regenerations they need: `bin/jrt-convert update` (java-print-1129's type arguments on new, c279cb8d4, and
+java-world-1129's world: java.naming whole, direct buffers), arbace.j2g.names' renames for java-world's nine namesakes, `bin/javac-vendor
+convert`, the fixtures', the essential forms' and repr/java's expected forms, `bin/j2g-edge update`; the commits of the branch name each).
+The train's gate build `gate-exe/4e4fe01538da0839eb49` at e7168df8c and its javac tool `gate-exe/javac-732172c4d08fb92a1413`
+(`bin/javac-vendor tool`, `check --from`: no failures; `bin/jrt-convert update` on the fresh tool: jdk/ byte for byte, 9242f3ceb the
+provenance's host). The lean train (the user, 2026-11-29: the whole levels are the consolidation gate's), its records on that build and
+tool, saved and judged by hand (`bin/java-check --judge --partial --record`):
+- S: t04656 (ECoreIndexOf#id0) read,interp alone under JAVA_CHECK_INTERP_CPUS=8 at 600 s of CPU: pass in 536 s of CPU (602.9 and a
+  timeout before; java-speed's three rounds); `test/java/speed-measured.tsv` and `timeouts.txt` (269) recorded.
+- C: read,compiled of 49 tests (t08164 t05346 t07869 and train 13's 48): 48 pass, 7 now passing (t04701, t04816, t05346, t06329,
+  t08077, t08078, t08164), 41 as recorded; t07869 fails (below). 4,647 s (the javac-world shard's j2g 22 GB).
+- I: read,interp of t08164 t05346 t07869 t08077 t08078: 4 now passing (with S: t04656, t05346, t08077, t08078, t08164), t07869
+  load-failed (below).
+- P: read,print of t08314 t05503 t06125: 3 now passing (t08314 stays n/a at interp and compiled, :launcher-tests).
+- read: 58 as recorded. The oracle tier's agreement (not counted): compiled 47 of 49 (t04615 and t08164 pass by their own verdict,
+  stdout differs from the JDK's), interp 5 of 6.
+The classes (test/java/divergences.edn): the ids out of :speed-hang (t04656), :design-also-compiled and :security (t08077 t08078),
+:nio (t08164), :stack (t04701 t06329), :references (t04816); :print-pin-casts names no test (t06125). bin/reap --record: Java eval
+3,250 / 0 / 6 -> 3,255 / 0 / 1, AOT 3,264 / 0 / 8 -> 3,271 / 0 / 1, print 3,322 / 0 / 3 -> 3,325 / 0 / 0; bin/crops-score --record:
+Java's completeness 0.9987 -> 0.9998 (--judge --strict 0 problems); records-check 0 problems; markers ok.
+Left deferred, both levels: t07869 (jdk/com/sun/security/auth/module/LdapLoginModule/CheckConfigs.java, :security): it logs in through
+LdapLoginModule to no LDAP server and expects each LoginException's cause to be javax.naming.CommunicationException. Compiled: the cause
+is ClassNotFoundException of com.sun.jndi.ldap.LdapCtxFactory, which LdapLoginModule names only as a string (its environment's
+java.naming.factory.initial), so j2g's reachability leaves it out of the program although java.naming is whole in the world since
+java-world-1129. Interpreted: "No accessible constructor of javax.security.auth.login.Configuration" (the test's LdapConfiguration
+extends the abstract Configuration, whose constructor is protected). Both taken next by an agent of their own.
+Left to the consolidation gate: Java's essential interp subset, goi's essential check, Clojure's suite, java-speed2's unit test,
+java-world's probe, `--forms verify`, the whole interp and compiled levels, the front, attr and nojavac checks, `bin/javac-vendor verify`.
+The jdk round trip (`bin/repr-java check --jdk --update`): on train 12's tool (REPR_JAVA_STALE_OK=1, before this train's existed) it
+failed twice the same way in java.base's patch chunk 11 (java/lang/classfile, java/nio/file, sun/security/provider: 4 files failed,
+155 javac errors on jdk26u's own sources: cyclic inheritance of AnnotationImpl and TerminalCodeBuilder, a class read as a package); the
+other 67 modules' forms differ from test/repr/java/expected/jdk26u.sha256 in 2,488 files and many modules' fallbacks to javac exceed
+jdk26u-fallbacks.edn's ceilings, but that record dates from 2026-10-28 (2a2925fce, 135 repr/java commits since) and a stale tool's
+reader is not the train's: nothing recorded. The run on this train's own tool follows (no gate step or score reads the record). The
+fallbacks' declines, ":names/hoist: no symbol" and ":names/type-tree: -", are also the 21 of the Ghidra demo's nread (1 on 2026-11-16).
