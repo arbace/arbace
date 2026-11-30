@@ -28269,3 +28269,68 @@ Alternatives considered: running the C stubs in the runtime's process (oicapi is
 fixed larger GOMEMLIMIT for every light run (the batch's four jobs and the gate's admission; the watcher raises it only for large heaps);
 GOGC=100 (more cycles for the small programs, whose limit already gives them room); counting Go's cycles by NumGC as oi does (the canary's
 counting kept, its replacement made conditional: the smaller change to the GC rows' behaviour).
+
+## 2026-11-29 — OCaml's light AOT level: ast-invariants and subarraystub recorded (oc-speed-1129): AOT 604 / 0 / 3 -> 606 / 0 / 1
+
+The user's decision of 2026-11-29 ("Record, weekly rotation"), continued. One `bin/oi check --aot --record --only-list` run (O2J_JOBS 3,
+heavy lock 14 GiB) of the regression's 120 rows, scoped as the coordinator asked (the c-api and bigarray rows, every row with C stubs, the
+GC-observing rows of oc-tail-1129's regression, the compiler-libs rows, tool-ocamldoc/t01) with ast-invariants/test and
+lib-bigarray/subarraystub: all 120 pass; the negative controls compare-vs-evaluation-order, capi-test1-vs-test2,
+cthread-parallel-vs-systhreads and re-test-vs-caml differ. ast-invariants 3,602.0 s of CPU, subarraystub 2,496.2 s ("OK": the canary's fix
+holds over its 41,001 calls), both under the caps of their alone runs (5,450 and 3,860 s, weekly). Gains measured beside them:
+tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 before), globroots_sequential 2,392.2 s (3,646.4 before). The rows' records written into a
+second worktree's tree at the merge with next (the first still runs the suite's part of the regression). bin/reap --record: OCaml AOT
+604 / 0 / 3 -> 606 / 0 / 1; bin/crops-score --record: completeness 0.9988 -> 0.9996 (--judge --strict: 0 problems); records-check 0 problems; markers ok. test_uutf's record follows.
+
+## 2026-11-29/30 — OCaml's light AOT level: test_uutf recorded (oc-speed-1129): AOT 606 / 0 / 1 -> 607 / 0 / 0, OCaml's completeness 1.0
+
+The user's decision of 2026-11-29 on the four slow rows ("Record, weekly rotation"), completed. The suite's opam/uutf/test_uutf recorded by
+`bin/oi suite check --aot --record --only-list` in a third worktree (with basic-modules/main and basic-multdef/usemultdef for the control;
+heavy lock 5 GiB, queued after train 14's gate build as the coordinator asked): pass in 10,171.3 s of CPU, under its cap of 16,150 s (1.5
+times its alone run's 10,763.1 s), weekly (test/ocaml/subsets.edn's `:suite` map, oi-suite-aot's `:weekly-key :weekly-aot`); the control
+differs. The suite's part of the regression (24 rows: the C API, bigarray and GC rows, parsetree/test, the controls' subjects): all pass,
+main-vs-usemultdef and chorus-vs-astring-test differ; parsetree/test 346.8 s (1,004 to 1,051 before: the memory watcher). The classes' notes
+(divergences-aot.edn's and divergences-suite-aot.edn's `:light-speed`) appended; aot-slow.edn holds none of the four. Not rerun: the
+compiled level (the same jdk/ocaml compiled by j2g; HostSys/gcCount -1 there keeps the canary's old rule). bin/reap --record: OCaml AOT
+606 / 0 / 1 -> 607 / 0 / 0 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9996 -> 1.0 (--judge --strict: 0 problems);
+records-check 0 problems; markers ok. test_uutf stays a speed target (the survey's "Left"): the interpreter's frames and value-then arrays,
+o2j's code generation, untouched this round.
+
+## 2026-11-30 — C++ round 8 merged and recorded (cpp-int6-1129): own passes 4,092 -> 4,130, independence 0.9988 -> 0.9994
+
+Branch `cpp-int6-1129` from mac/next `c1c88956a` (round 7). The main session merged, the integration agent checked, fixed one
+resolution and recorded. Merged: `d7937cfa0` (cpp-tmpl-a `ae3350edf` with next merged by cpp-last-d; sema's call-object checks
+kept both), mac/cpp-last-e-1129 `a8914b998` (cpp-tmpl-b with its part (2); in sema.ae's codegen-message regex the union of both
+alternations), mac/cpp-tmpl-c-1129 `f46c4b9cb` (in sema.ae's convert-scalar inst (6)'s fnaddr-explicit-sure-error check, then
+tmpl-c's fnaddr-explicit-sure-drop; in template.ae both new defns, the const variable's catch running tmpl-c's
+cx-class-init-not-constant! at the argument's position, the position then restored, before inst (6)'s cx-sure-nonconst-init?
+rule) and tmpl-c's parser memory fix `949cb93bc` (the loc maps interned). Pass lists test/cpp/sema-pass-tmpl-{a,b,c}.txt, 39 rows.
+- Regression r1 at `5f890d636`: all 4,564 files of the own record (`bin/repr-cpp dg --corpus dg-error --front native`, 4 threads
+  under heavy-lock, HEAVY_MEM_GIB=9, beside train 14's javac build), 55 min: 37 gained (35 list rows; cpp2a/constexpr-new25.C and
+  gomp/pr35328.C beside; three list rows, cpp1z/using-variadic1.C, using-variadic1a.C, cpp2a/lambda-uneval12.C, were own passes
+  already), one list row not passing, three recorded passes past the 300 s cap (cpp1z/constexpr-asm-3.C, cpp2a/concepts-pr67774.C,
+  cpp23/ext-floating12.C); the dg negative control (dr2082-vs-dr1423) failed as it must.
+- The row not passing, template/pr34938-1.C (passing at f46c4b9cb alone): the merge's order in convert-scalar ran inst (6)'s check
+  first, whose condition holds wherever tmpl-c's does (but for an object's set) and which rethrows the template's refusal itself;
+  noret-check!'s "codegen: could not convert template argument ..." is none of the counted codegen messages, so the file was
+  accepted. Fixed (`aa01012e3`): tmpl-c's check first, inst (6)'s after it for the rest (cpp0x/constexpr-template5.C, the only row
+  inst (6) gave it for, an error on the same line). Rerun n1: the inst and tmpl lists and every own pass of r1 whose text names a
+  template-id as a value (388 files): all pass, pr34938-1.C among them. The timeouts rerun t1 at 2 threads: all three pass (the
+  longest read 331 s); no run alone needed.
+- Extra checks, because cpp-last-e's explicit-specialization keys changed the parser's node data (node-arg), which the lowering
+  reads: `bin/cppi lower-essential` 6 of 6 pass (the lowered runtime rebuilt first: its key holds the namespaces it loads, sema,
+  template and parse among them; 3 h 8 min beside the host's other jobs, one restart after the fix), `bin/cppi check --only
+  test/cpp/essential-check.txt` 8 of 8 (samples 4, runtime 4), both as recorded.
+- The user's n/a rows in `:gcc-nonconforming-expectation` with their evidence: "All 4 n/a" (`5f890d636`): cpp-tmpl-b's
+  template/pr64100.C and template/crash129.C, cpp-tmpl-c's ext/bases2.C and ext/bases3.C; "Both n/a" (`a28e21077`): cpp-last-e's
+  parse/ambig10.C (line 15's `A(value<0>());` a declaration by [stmt.ambig]/1 and /3 whose declarator-id is a template-id,
+  ill-formed by [dcl.meaning.general]/1; the test expects no error there) and cpp-last-d's cpp2a/lambda-uneval22.C (its five errors
+  are C++17's [basic.link]/8, which C++20 removed; the test runs only in C++20). On r1 the own front end gives ambig10.C's line 18;
+  its line 16 is an extra from reading line 15 as a declaration, and line 19 is missed.
+- Recorded from r1, n1, t1 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`, ARBACE_HOST_EXE the
+  main checkout's stage 0): own passes 4,092 -> 4,130, none lost against the committed record. `bin/reap --record`: C++ read
+  6,265 / 0 / 0 (n/a 266) -> 6,266 / 0 / 0 (n/a 265); `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9988 ->
+  0.9994 (read stage 0.994 -> 0.997); `--judge --strict`, records-check, markers-check: 0 problems. No gate (the user's rules).
+Alternatives considered: keeping inst (6)'s check first and making its rethrown refusal a counted error (two messages for one
+rule, where tmpl-c's already gives GCC's "no matches converting function"); rerunning the whole record after the fix (the change
+reaches only a set named by a template-id converted to a pointer to function, which the 388 files cover).
