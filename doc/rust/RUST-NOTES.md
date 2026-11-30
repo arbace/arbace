@@ -1272,3 +1272,17 @@ rewritten) for core's whole pass, alloc's and std's passes, std's deps and np5's
 (core 27,199 equal / 164 differ / 135 missing, rust-l1's figures; alloc and std all equal); the exports re-made: `core-export --rsi`
 (511 bodies, 16 min), `--rsi-outside` with 565's regex (404, 39 min), `lib-export --rsi std` (64), the two CTFE keys (2); core-attrs
 rebuilt by rsi-build (its key holds mono.ae).
+
+**The six run** (the C1-C7 table's cases): std's IR at the pin from the queue asset `542-std-sgn-ir.tar.xz` (all 120 units equal
+to test/rust/runtime/ir.sha256; the main checkout's `.tmp/rsi/std` holds the pre-re-pin 110), `bin/rsi runtime-ci` (104 units
+lowered, 0 refused; 65 min at 4 jobs), then `RSI_FRONT_DIR=<the build's six> bin/rsi check --record --front own --corpus samples`
+under the big lock (14 min): **6 of 6 pass**, the std-vs-panics control differs; test/rust/check-linux-amd64.edn unchanged. The
+case inputs (test/rust/eval-inputs-linux-amd64.edn, rewritten by the run): C3 own on all six (vectors' row was "the record
+rust-front-rsi's facts where mono's are refused (callees 1592/1600, fn-symbols 884/892)"); C1, C4, C5, C7 own as before; C2 still
+the pack's (133 to 1,940 of std's instances' bodies rustc's) and C6 std's IR, so 0 of 6 cases own in all seven and Rust's
+independence stays 80. `bin/crops-score --judge --strict` 0 problems, `bin/records-check` 9 pairs 0 problems. The AOT inputs
+(test/rust/aot-inputs-linux-amd64.edn) were not re-recorded (`check --aot --record` not run: targeted runs only); its vectors row
+still names the 16.
+
+What is left of C3: nothing for the six. Beyond them, 1,119 methods of const-parameter impls still have no attributes from the
+sources (macro-made impls); a case that calls one would refuse its facts again.
