@@ -73,7 +73,9 @@
         (= ak "scalar") (assoc :scalar (scalar-of (second abi)))
         (= ak "pair") (assoc :pair [(scalar-of (second abi)) (scalar-of (nth abi 2)) (nth abi 3)])
         (= ak "vector") (assoc :vector {:elem (scalar-of (second abi)) :n (nth abi 2)})
-        true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))))))
+        true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))
+        ;; queue 600e: LayoutData's uninhabited (codegen_return_terminator's and codegen_tag_value's abort)
+        (:uninhabited e) (assoc :uninhabited true)))))
 
 (defn zst? [l] (= :zst (:kind l)))
 
@@ -692,7 +694,8 @@
         ;; C6-4: the layout table's pointee_info_at answer for an ADT (mono's :pointee-aligns, lib-unit's), when it has one
         tpa (when (= k "adt") (:pointee-aligns (get lt (second t))))]
     (cond
-      (and tpa (first tpa) (> (long (first tpa)) 1)) (first tpa)
+      ;; (queue 600e: the table's answer whatever it is: NonNull<&T>'s raw pointer has none, not its argument's reference's)
+      (vector? tpa) (when (and (first tpa) (> (long (first tpa)) 1)) (first tpa))
       (= k "ref") (let [pt (pointee-type t) pk (ty-kind pt)]
                     (cond
                       (= pk "slice") (let [el (layout lt (second (ty-struct pt)))] (when (and (not (zst? el)) (> (:align el) 1)) (:align el)))
@@ -741,7 +744,11 @@
           order (map first (sort-by second (map-indexed vector offs)))
           live (filter #(not (zst? (layout lt (nth fts %)))) order)
           ft (when-let [f (nth live i nil)] (nth fts f))]
-      (when ft (ref-align lt ft)))
+      ;; (queue 600e: a closure of one upvar that is itself a pair, a `&dyn Fn`, passed as that pair: its halves' attributes,
+      ;; MaybeDangling::new's closure of lang_start_internal's `main`)
+      (if (and (= 1 (count live)) (= :pair (:kind (layout lt (nth fts (first live))))))
+        (pair-align lt (nth fts (first live)) i)
+        (when ft (ref-align lt ft))))
   (if (= "tuple" (ty-kind t))
     (let [offs (:offsets (layout lt t))
           order (map first (sort-by second (map-indexed vector offs)))
@@ -1715,9 +1722,29 @@
                                     (= "aggregate" (name (first r)))
                                     (let [ops (nth r 2)
                                           kind (second r)
-                                          variant (if (= "adt" (name (first kind))) (nth kind 5) 0)]
-                                      (if ssa-dest
+                                          variant (if (= "adt" (name (first kind))) (nth kind 5) 0)
+                                          vr (:variants dly)]
+                                      (cond
+                                        ;; queue 600e: a zero-sized aggregate of an uninhabited variant (Result<Infallible, !>::Err,
+                                        ;; ControlFlow::Break of one: Result<T, !>::branch's Err arm): its operands, then
+                                        ;; codegen_tag_value's UninhabitedVariantError (codegen_set_discr's in memory), bx.abort()
+                                        ;; (an SSA scalar or pair: then the poison value, Result<&T, !>::Err's `ret ptr poison`)
+                                        (and (or (zst? dly) (and ssa-dest (#{:scalar :pair} (:kind dly))))
+                                             (case (:kind vr)
+                                               :empty true
+                                               :single (or (:uninhabited dly) (not= (long variant) (long (:index vr))))
+                                               :multiple (boolean (:uninhabited (nth (:vs vr) variant)))
+                                               false))
+                                        (do (doseq [o ops] (operand! bb o))
+                                            (declare! gl (symbol "g" "llvm.trap") 'void [])
+                                            (emit! bb (list 'call 'void (symbol "g" "llvm.trap") []))
+                                            (case (:kind dly)
+                                              :scalar (assign! bb p {:ty (:imm (:scalar dly)) :v 'poison})
+                                              :pair (let [[sa sb] (:pair dly)] (assign! bb p {:pair [{:ty (:imm sa) :v 'poison} {:ty (:imm sb) :v 'poison}]}))
+                                              nil))
+                                        ssa-dest
                                         (when-let [v (aggregate-value bb dly ops variant)] (assign! bb p v))
+                                        :else
                                         (when-not (zst? dly)
                                           (let [pl (place-of! bb p)]
                                             (when-not (const-aggregate! bb pl kind ops variant)
@@ -1807,7 +1834,12 @@
         ret-value! (fn [bb]
                      (let [ly (first lay)
                            v (if (indirect? ly) nil (if (contains? mem 0) (load-place! bb {:ptr (get-in @st [:allocas 0]) :align (:align ly) :ly ly}) (get-in @st [:vals 0])))]
-                       (case (if (indirect? ly) :indirect (:kind ly))
+                       (case (cond (:uninhabited ly) :uninhabited (indirect? ly) :indirect :else (:kind ly))
+                         ;; queue 600e: an uninhabited return value never returns (codegen_return_terminator: bx.abort(),
+                         ;; unreachable; __rust_end_short_backtrace::<_, !>'s `result`)
+                         :uninhabited (do (declare! gl (symbol "g" "llvm.trap") 'void [])
+                                          (emit! bb (list 'call 'void (symbol "g" "llvm.trap") []))
+                                          (emit! bb '(unreachable)))
                          :indirect (emit! bb '(ret void))
                          :zst (emit! bb '(ret void))
                          ;; a return place never assigned a value (a union built from its zero-sized field: MaybeUninit::uninit):
@@ -1984,7 +2016,14 @@
                                    (emit! bb (list '= i0 (list 'insertvalue [ty 'poison] ['ptr a] 0)))
                                    (emit! bb (list '= i1 (list 'insertvalue [ty i0] ['i32 c] 1)))
                                    (emit! bb (list 'resume ty i1)))
-                        "terminate" (emit! bb (list 'br (terminate-block! (second t))))
+                        ;; queue 600e: an UnwindTerminate terminator calls its panic entry in its own block
+                        ;; (codegen_terminate_terminator, the call's unwind Unreachable), no branch to a landing pad's
+                        ;; terminate block (a cleanup's `terminate` after do_catch's pad: `call panic_cannot_unwind`)
+                        "terminate" (let [callee (symbol "g" (let [k (if (= (second t) "cleanup") "panic_in_cleanup" "panic_cannot_unwind")]
+                                                               (or (get-in @gl [:langs k]) (str "panicking." k))))]
+                                      (declare! gl callee 'void [])
+                                      (emit! bb (list 'call 'void callee []))
+                                      (emit! bb '(unreachable)))
                         "drop" (let [[_ p target unwind _ _ glue] t
                                      ;; C1 (the drop glue's first bug): a trait object's drop is virtual (rustc_codegen_ssa's
                                      ;; codegen_drop_terminator, ty::Dynamic: the vtable's drop_in_place slot, VirtualIndex 0's
@@ -2030,10 +2069,12 @@
                                        dv (operand! bb d) sc (scalar-of-op d)
                                        key (fn [v] (as-num (sext-const (:bits sc) v)))
                                        empty-unreachable (fn [b] (let [blk (nth blocks b)] (and (empty? (:stmts blk)) (= "unreachable" (name (first (:term blk)))))))
-                                       cmpbr (fn [v lt* lf]
-                                               (let [c (fresh!)]
-                                                 (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v))))
-                                                 (emit! bb (list 'br 'i1 c lt* lf))))]
+                                       ;; queue 600e: the builder's ConstantFolder, an icmp of a poison discriminant (codegen_get_discr's
+                                       ;; of an uninhabited enum) poison (Result<T, F>::from_residual at F = !: `br i1 poison`)
+                                       eq! (fn [v] (if (= 'poison (:v dv))
+                                                     'poison
+                                                     (let [c (fresh!)] (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v)))) c)))
+                                       cmpbr (fn [v lt* lf] (emit! bb (list 'br 'i1 (eq! v) lt* lf)))]
                                    (cond
                                      (or (number? (:v dv)) (boolean? (:v dv)))
                                      (let [dvv (cond (true? (:v dv)) 1 (false? (:v dv)) 0 :else (let [x (bigint (:v dv))] (if (neg? x) (+ x (.pow (java.math.BigInteger/valueOf 2) (:bits sc))) x)))
@@ -2058,9 +2099,7 @@
                                      (and (= 2 (count vals)) (empty-unreachable other))
                                      (let [[v1 t1] (first vals) [_ t2] (second vals)
                                            l1 (llbb! t1) l2 (llbb! t2)]
-                                       (let [c (fresh!)]
-                                         (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v1))))
-                                         (emit! bb (list 'br 'i1 c l1 l2))))
+                                       (emit! bb (list 'br 'i1 (eq! v1) l1 l2)))
                                      :else
                                      (let [ld (llbb! other)
                                            cases (mapv (fn [[v target]] [(symbol (:ty dv)) (key v) (llbb! target)]) vals)]
@@ -2679,15 +2718,16 @@
                                    :else (emit! bb '(unreachable)))))))
                         (unsupported (str "terminator " (first t)))))]
     (llbb! 0)
-    (doseq [l (concat (range 1 (inc (:args body))) [0] (range (inc (:args body)) (count locs)))]
-      (when (and (contains? mem l)
-                 ;; an argument passed by pointer and an sret return live in the caller's memory
-                 (not (and (indirect? (nth lay l)) (or (= l 0) (<= 1 l (:args body))) (not= l spread))))
-        (alloca! l)))
+    ;; queue 600e: the allocas in mir/mod.rs' order: each argument's (arg_local_refs), with the scratch its store makes right
+    ;; after it (PassMode::Cast's store_cast), then the return place's, then the other locals' (allocate_local)
+    (let [alloca? (fn [l] (and (contains? mem l)
+                               ;; an argument passed by pointer and an sret return live in the caller's memory
+                               (not (and (indirect? (nth lay l)) (or (= l 0) (<= 1 l (:args body))) (not= l spread)))))]
     (when (indirect? (first lay)) (vswap! st assoc-in [:allocas 0] (symbol "%_0")))
     ;; arguments: parameters; memory ones stored into their alloca
     (let [params (vec (mapcat
                        (fn [a]
+                         (when (alloca? a) (alloca! a))
                          (let [ly (nth lay a)]
                            (if (= a spread)
                              ;; a "rust-call" ABI tuple argument arrives spread over one parameter per field and is rebuilt in
@@ -2744,7 +2784,8 @@
                                            (store-cast! "start" ci nm {:ptr (get-in @st [:allocas a]) :align (:align ly)} (:size ly))
                                            [[ci nm]])))
                              (unsupported "aggregate parameter")))))
-                       (range 1 (inc (:args body)))))]
+                       (range 1 (inc (:args body)))))
+          _ (doseq [l (cons 0 (range (inc (:args body)) (count locs)))] (when (alloca? l) (alloca! l)))]
       (doseq [b order]
         (when-not (contains? (:skip @st) b)
           (let [bb (if (zero? b) "start" (str "bb" b))]
@@ -2787,4 +2828,4 @@
                                                       (and (seq? u) (= "terminate" (name (first u)))))))
                                        (range (count blocks))))
                          [:personality ['ptr (symbol "g" "rust_eh_personality")]])
-                       [:body (vec bbs)]))))))
+                       [:body (vec bbs)])))))))

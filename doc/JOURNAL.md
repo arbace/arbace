@@ -26149,3 +26149,23 @@ Numbers (s14c, one run): core L2 795 of 891, items 269 of 275; alloc L2 354 of 3
 (core 186 -> 150), intrinsics.rs 3,304, vectors.rs 3,363, abort.rs 3,248. The own tree has 6,189 own defines. The controls
 differ, and nothing equal was lost. inline-keys --record: core +28 keys. No gate.
 
+
+## 2026-11-30 — std's differing L2 callees, slice 14e (queue 600e, VM)
+
+Done on 600e-std-diffs, over 13945815d. All of it was checked against rustc 1.99's compiler source (rust-src apk:
+rustc_codegen_ssa mir/{analyze,rvalue,block}.rs, rustc_mir_transform unreachable_enum_branching.rs, elaborate_drops.rs).
+- UnreachableEnumBranching ran on lib-unit's instances with the instance's layouts. That dropped the Err arm of
+  `Result<T, !>::branch` and of once_lock's initialize closure, which rustc keeps: rustc runs the pass on the generic body,
+  where layout_of fails and it falls back to variant_range. core-instance now records the generic body's concrete locals,
+  and a generic local's enum keeps all of its discriminants. A first version gave none, which turned 104 `ok`/`is_some`
+  switches into icmp. The b1 compare caught it, and it was fixed before b2.
+- codegen: an aggregate of an uninhabited variant aborts. `layout` now carries `uninhabited`, without which the earlier
+  return rule was dead code. An icmp of a poison discriminant folds to poison.
+- o0-normalize: SimplifyLocals now runs before SimplifyCfg-final, as rustc's -O0 pipeline does. Dead drop flags' goto
+  blocks then collapse.
+- Alternative considered for the enum-branching rule: dropping the pass at instances altogether. Rejected: rustc's generic
+  bodies apply it to enums whose types are concrete there.
+- Box::assume_init's drop flag is left open. Our ElaborateDrops matches rustc's dataflow code line for line, so the
+  difference is not where the previous probe looked. The real stages are dumped for the next attempt.
+Numbers: std's L2 went 5,032 -> 5,184 equal and 365 -> 260 differ. abort.rs went 1,646 -> 1,491 rustc's of 8,935. Checks,
+once each: the crossed control, own read-back with both controls, own-std (73 down, 0 up). No gate.
