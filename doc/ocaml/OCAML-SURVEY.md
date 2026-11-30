@@ -5635,3 +5635,18 @@ light runtime's (jdk/ocaml), the light runner's host (test/ocaml/o2j/host.ae) or
   subarraystub 2,496.2 s ("OK"), both under their caps from the alone runs (5,450, 3,860). Beside them the watcher's and the C path's gains:
   tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 at oc-design), gc-roots/globroots_sequential 2,392.2 s (3,646.4 at oc-tail-1129's
   record). Their aot-slow.edn lines gone. bin/reap --record: OCaml AOT 604 / 0 / 3 -> 606 / 0 / 1; completeness 0.9988 -> 0.9996.
+- **The suite's part of the regression** (`bin/oi suite check --aot --only-list`, O2J_JOBS 2): the C API and bigarray rows (callback's,
+  lib-bigarray/specialized), the GC-observing rows of oc-tail-1129's suite list, parsetree/test (compiler-libs) and the two controls' subjects:
+  24 programs, all pass; main-vs-usemultdef and chorus-vs-astring-test differ, as they must. parsetree/test 346.8 s of CPU (1,004 to 1,051
+  at oc-light: the watcher's gain).
+- **Not rerun:** the compiled level (its runtime is the same jdk/ocaml, CApi's wire and ExtGc's canary compiled by j2g; its main serves
+  the wire through test/ocaml/o2j/capi; HostSys/gcCount is -1 there, the canary's old rule), as earlier rounds left it; oi's own level
+  (oicapi's in-process path unchanged).
+- **Recorded: the suite's opam/uutf/test_uutf** (a third worktree, `bin/oi suite check --aot --record --only-list` with the control's two
+  programs, O2J_JOBS 1, the heavy lock at 5 GiB, after train 14's gate build was admitted): pass ("All tests succeeded.") in 10,171.3 s
+  of CPU, under its cap (16,150 s); main-vs-usemultdef differs. Its aot-slow.edn line gone. bin/reap --record: OCaml AOT 606 / 0 / 1 ->
+  607 / 0 / 0 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9996 -> 1.0.
+- **Left:** none of the AOT cell's rows. opam/uutf/test_uutf stays a speed target (10,763 s alone: its 36 codec passes of every Unicode
+  scalar value, the interpreter's calls and frames; the collector about a quarter of it even with the watcher, its codec maps' live heap):
+  the next gains are the interpreter's own (frames, value-then arrays: o2j's code generation, which this round left unchanged), as are
+  ast-invariants' (method frames 23% of its CPU with the watcher).

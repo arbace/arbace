@@ -28281,3 +28281,17 @@ holds over its 41,001 calls), both under the caps of their alone runs (5,450 and
 tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 before), globroots_sequential 2,392.2 s (3,646.4 before). The rows' records written into a
 second worktree's tree at the merge with next (the first still runs the suite's part of the regression). bin/reap --record: OCaml AOT
 604 / 0 / 3 -> 606 / 0 / 1; bin/crops-score --record: completeness 0.9988 -> 0.9996 (--judge --strict: 0 problems); records-check 0 problems; markers ok. test_uutf's record follows.
+
+## 2026-11-29/30 — OCaml's light AOT level: test_uutf recorded (oc-speed-1129): AOT 606 / 0 / 1 -> 607 / 0 / 0, OCaml's completeness 1.0
+
+The user's decision of 2026-11-29 on the four slow rows ("Record, weekly rotation"), completed. The suite's opam/uutf/test_uutf recorded by
+`bin/oi suite check --aot --record --only-list` in a third worktree (with basic-modules/main and basic-multdef/usemultdef for the control;
+heavy lock 5 GiB, queued after train 14's gate build as the coordinator asked): pass in 10,171.3 s of CPU, under its cap of 16,150 s (1.5
+times its alone run's 10,763.1 s), weekly (test/ocaml/subsets.edn's `:suite` map, oi-suite-aot's `:weekly-key :weekly-aot`); the control
+differs. The suite's part of the regression (24 rows: the C API, bigarray and GC rows, parsetree/test, the controls' subjects): all pass,
+main-vs-usemultdef and chorus-vs-astring-test differ; parsetree/test 346.8 s (1,004 to 1,051 before: the memory watcher). The classes' notes
+(divergences-aot.edn's and divergences-suite-aot.edn's `:light-speed`) appended; aot-slow.edn holds none of the four. Not rerun: the
+compiled level (the same jdk/ocaml compiled by j2g; HostSys/gcCount -1 there keeps the canary's old rule). bin/reap --record: OCaml AOT
+606 / 0 / 1 -> 607 / 0 / 0 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9996 -> 1.0 (--judge --strict: 0 problems);
+records-check 0 problems; markers ok. test_uutf stays a speed target (the survey's "Left"): the interpreter's frames and value-then arrays,
+o2j's code generation, untouched this round.
