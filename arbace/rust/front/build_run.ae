@@ -1372,7 +1372,7 @@
   evaluates it: its exported body (const-bodies) reprinted in the program's crate and evaluated by eval-promoted (a constant's
   own body: _0's value), the constants it names in turn, size_of and align_of by mono's layout: `(scalar BITS SIZE)` for a
   scalar's bytes, else nil (the constant stays unevaluated and the body refused, as before)"
-  [d seen]
+  [d seen & [indirect?]]
   (when-let [cb (and (string? d) (not (seen d)) (get (const-bodies) d))]
     (try
       (let [b (binding [*instance-def* d] (reprint cb []))   ; rust-l1: its inline consts named under it (thread_local!'s closure)
@@ -1391,8 +1391,14 @@
                             nil)
                           (finally (swap! depth dec)))))
             r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
-            bs (:bytes r)]
-        (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
+            bs (:bytes r)
+            ;; (queue 600c: a constant of a memory layout, align_offset's mod_inv's `INV_TABLE_MOD_16: [u8; 8]`: its bytes an
+            ;; immutable allocation, `(indirect-bytes HEX ALIGN)` as sized-const-eval's LAYOUT, not a scalar)
+            l (when (and indirect? (vector? bs) (seq bs)) (try (lay (:ret b)) (catch Throwable _ nil)))]
+        (cond
+          (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory)} (first (:abi l))) (= (count bs) (:size l)))
+          (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l))
+          (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
           (list 'scalar (bytes->int bs) (count bs))))
       (catch Throwable e
         (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const:" d (.getMessage e))))
@@ -1547,7 +1553,7 @@
                                                        "core::ptr::swap_nonoverlapping_bytes::CHUNK_SIZE" '(scalar 8 8)}
                                                       d)))
                  ;; queue 462: another constant of the library's own, by its exported body
-                 val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{})))
+                 val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{} true)))
                  ;; queue 600c: an associated constant of a generic impl whose body names none of its parameters (escape's
                  ;; `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START: u8 = 128`): its value whatever the arguments
                  val (or val (when (and (nil? nm) (seq args) (string? d)
