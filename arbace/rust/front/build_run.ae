@@ -41,11 +41,16 @@
 (defn- control? [] (or *control* (System/getenv "RF10_CONTROL")))
 
 (defn- walk [f x]
-  (let [x (f x)]
-    (cond (seq? x) (apply list (map #(walk f %) x))
-          (vector? x) (mapv #(walk f %) x)
-          (map? x) (into {} (for [[k v] x] [k (walk f v)]))
-          :else x)))
+  (let [x0 x
+        x (f x)
+        r (cond (seq? x) (apply list (map #(walk f %) x))
+                (vector? x) (mapv #(walk f %) x)
+                (map? x) (into {} (for [[k v] x] [k (walk f v)]))
+                :else x)]
+    ;; (queue 600c: a constant's :mono-const mark kept (sized-const-eval's, a generic body's `T::IS_ZST`): runtime-body's walk
+    ;; made it a plain constant, which o0-instance-normalize's SimplifyConstCondition then folded, slice::Iter's switch gone
+    ;; where rustc's codegen keeps it, try_const_mono_switchint's `br`)
+    (if (and (seq? r) (:mono-const (meta x0))) (with-meta r {:mono-const true}) r)))
 
 (defn- record-facts
   "From the record's bodies: each function constant's text -> its symbol; each callee's const text -> [callee loc]; each
@@ -1567,7 +1572,13 @@
              ;; (queue 600: a constant of the generic body's parameters marked :mono-const: SimplifyConstCondition, which runs on
              ;; rustc's generic MIR, cannot fold its switch (`if T::IS_ZST` in slice::Iter::new); codegen's
              ;; try_const_mono_switchint does)
-             (if val (with-meta (apply list (concat (take 3 x) [val])) (cond-> (meta x) (:nc-generic (meta v)) (assoc :mono-const true))) x)))))
+             ;; (queue 600c: the mark in the value too, `(scalar BITS SIZE :mono-const)`, which the passes' rebuilt forms keep: the
+             ;; runtime body's walks and o0-normalize's passes drop the metadata, so lib-unit's instances still folded the switch)
+             (if val
+               (let [mc? (:nc-generic (meta v))
+                     val (if (and mc? (seq? val) (= 'scalar (first val))) (apply list (concat val [:mono-const])) val)]
+                 (with-meta (apply list (concat (take 3 x) [val])) (cond-> (meta x) mc? (assoc :mono-const true))))
+               x)))))
      body)))
 
 (defn- generic-zst?
@@ -2020,6 +2031,7 @@
                                     repl (and (<= (count left) 1) (not (empty-unreachable? otherwise)))]
                                 (when (or (seq dead) repl)
                                   (reset! used true)
+                             v (when-not (and (seq? v) (some #{:mono-const} v)) v)
                                   (let [targets (cond-> (vec targets) (and repl (= 1 (count left))) (conj [(first left) otherwise]))
                                         targets (reduce (fn [ts i] (assoc-in ts [i 1] unr)) targets dead)]
                                     (assoc b :term (list 'switch op targets (if repl unr otherwise)))))))))
