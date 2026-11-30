@@ -6564,3 +6564,48 @@ Left:
 - The locals-and-blocks differences in rustc_demangle's printer, for example print_path_maybe_open_generics' 16-byte local that
   rustc allocates first.
 - btree's alloca sizes in gimli's units.
+
+### Slice 13c (WIP): core's and alloc's units on 013260606, `name#N` paths (queue 600c)
+
+This slice is unfinished: the VM was suspended before its last round. Re-measure on 013260606, the main line after slice 13
+and 600d's slice 12d, after export --add and rounds, with 11 Iterator entries that a closure or opaque type had refused dropped
+first:
+
+| unit | slice 12c | 013260606 |
+|---|---|---|
+| core L2 | 495 of 530 | 508 of 549 |
+| core items | 262 of 275 | 262 of 275 |
+| alloc L2 | 245 of 263 | 267 of 275 |
+| alloc items | 21 of 25 | 23 of 25 |
+
+abort.rs went from 3,298 to 3,262 rustc's of 8,935 (core 64, alloc out of the top six), and eval/std.rs to 3,854.
+
+Shared commits:
+- 94d1de1d3 (core_check, mono, lib_unit, collect): when one parent has a second item of the same name, a string def path
+  writes its segment `name#N`, N being rustc's disambiguator (slice_index_fail's four const_panic! `do_panic`s, v0 `s_`,
+  `s0_`, `s1_`). core-check's body-key already wrote keys that way (RF13b).
+- 91f58f03a: reverts that commit's path-name hunk. Without `#N` in their printed texts, the four runtimes collided and the
+  L2 build called the last one from all four blocks.
+- f25569bbe (collect res-def): a written `$crate` path to the root file's own definition resolves to the local definition,
+  so fmt-{impl#48}-fmt builds.
+- d3d1211ed (lower): an associated constant's inline consts are indexed, so io::Error's WRITE_ALL_EOF and INVALID_UTF8
+  build.
+- Cherry-picked: ff6f7a5d3 (the export names every wanted key it did not build) and 600d's 53e871204.
+
+Verification of 94d1de1d3 and f25569bbe:
+- No key was lost from native-{core,alloc}-items.edn, and no previously equal symbol was lost.
+- core L2 is 513 of 554 equal and items 264 of 275; alloc L2 is 268 of 275.
+- abort.rs is at 3,259.
+- The four do_panic runtimes are `l2 equal`.
+- slice_index_fail is equal only after 91f58f03a, which the last round did not reach.
+
+Left:
+- The causes of the keys that are not built: from_ascii_bytes_radix_impl ×3 ("an overloaded deref without its autoref"),
+  io_slice's advance and deref (callee not found), lemire's POWER_OF_FIVE_128 static path, fmt-{impl#23} ("a qualified
+  path"), core_simd swizzle's `T::TRUE`, and four keys that have no body (_mm_pause, Fn::call, FnMut::call_mut, Some's
+  constructor).
+- bstr Display's two extra 16-byte allocas.
+- grow_impl_runtime.
+- MAX_LEN_UTF8 as an array length outside char/methods.rs's run.
+- align_to_offsets' inline const.
+- The escape constants.

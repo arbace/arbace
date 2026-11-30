@@ -25910,3 +25910,28 @@ CTFE's ReifyFnPointer, a generic inline constant's evaluation, the fn allocation
 function, and codegen calling it); the gimli clone (600d's typeck fix).
 Rounds: built 5,131 (slice 13) -> 5,197, 4,370 (round 2 raced my addr2line/gimli exports), 5,347, 5,403, 5,462; wanted 25 at
 round 5, stopped at round 6's start. No compare, no own, no own-std yet: the next session's first steps.
+## 2026-11-29 — Rust C6: slice 13c (WIP), core's and alloc's units, `name#N` def paths (queue 600c, VM)
+
+Fast-forwarded 600c-core-alloc to 013260606. Dropped 11 entries for Iterator default methods that a closure or opaque type
+had refused (600d's core_check commits now export them), then re-measured: export --add of core and alloc, rounds, own,
+own-std. abort.rs went from 3,298 to 3,262.
+
+The biggest core blocker was slice_index_fail: its four const_panic! `do_panic`s shared one def path, so all four calls
+mangled to disambiguator 0. The coordinator approved the format: a string def path writes a segment `name#N` when rustc's
+disambiguator N is above 0 (core_check's def-path-string, mono's def-key, lib-unit's v0 decode; body-key already did, RF13b).
+Alternatives considered:
+- a separate :dis field beside the path in every :tc, which changes the shape of every export;
+- keying the runtimes by symbol, which the export cannot do, since it has no symbols.
+
+Dropping `#N` from printed paths (collect's path-name) made the runtimes' function-constant texts collide, so 91f58f03a
+reverts that hunk.
+
+The export's new reports (ff6f7a5d3, written by the main agent) named 15 keys that were silently not built. Two fixes so far:
+- `$crate` paths written to core's own definitions now resolve locally (collect's res-def, nil branch, through local-of-ext);
+- associated constants' inline consts are indexed (lower-assoc-item).
+
+The other causes are listed in the survey's "Slice 13c (WIP)".
+
+Verified on 94d1de1d3 and f25569bbe: no export key was lost, no previously equal symbol was lost, both crossed controls of
+the own tree differ, and abort.rs is at 3,259. The last round (s13d: export --add with 91f58f03a and d3d1211ed, then rounds)
+was stopped for the VM's suspension after its exports.
