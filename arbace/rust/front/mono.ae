@@ -2507,9 +2507,10 @@
 (defn- prim-llty [p] (case (first p) :int (symbol (str "i" (second p))) :float (if (= 32 (second p)) 'float 'double) :ptr 'ptr))
 
 (defn- padding-filler-ty
-  "type_padding_filler: an array of the integer approximate_align picks for ALIGN (x86_64: i128 aligned 16), SIZE bytes"
+  "type_padding_filler: an array of the integer approximate_align picks for ALIGN, SIZE bytes (queue 600e: its candidates are
+  I64, I32 and I16, then I8, its FIXME's \"maybe include I128 in the future\": an alignment of 16 fills with i64, as std's IR)"
   [size align]
-  (let [u (cond (>= align 16) 16 (>= align 8) 8 (>= align 4) 4 (>= align 2) 2 :else 1)]
+  (let [u (cond (>= align 8) 8 (>= align 4) 4 (>= align 2) 2 :else 1)]
     (list 'array (quot size u) (symbol (str "i" (* 8 u))))))
 
 (declare llvm-type-of)
@@ -2559,6 +2560,11 @@
                  (when (and fts (= (count fts) (count (:offsets f))))
                    (let [lts (mapv (fn [ft] [(layout-of ft) (llvm-type-of ft)]) fts)]
                      (when (every? second lts) (struct-llfields l (fn [i] (nth lts i))))))))
+             ;; queue 600e: an enum of several variants of a scalar pair layout likewise, its one field the tag with rustc's
+             ;; filler (Option<usize> `{ i64, [1 x i64] }`, an Option<&[T]>'s `{ ptr, [1 x i64] }`), as the memory case below
+             (when (and *pair-struct-llty* (= :adt (first t)) (map? f) (= :multiple (first (:variants l))))
+               (let [tag (:tag (second (:variants l)))]
+                 (struct-llfields l (fn [_] [{:size (prim-size (:prim tag)) :align (prim-align (:prim tag))} (prim-llty (:prim tag))]))))
              (list 'struct (prim-llty (:prim (nth abi 1))) (prim-llty (:prim (nth abi 2)))))
       (cond
         (or (= :primitive f) (and (vector? f) (= :union (first f)))) (list 'struct (padding-filler-ty (:size l) (:align l)))
