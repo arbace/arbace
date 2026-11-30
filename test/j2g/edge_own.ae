@@ -249,6 +249,11 @@
 
 (def ^:dynamic *problems* nil)
 
+(def ^:dynamic *newer*
+  "An atom: the Arbace classes asked whether they exist that the checkout's sources define and the
+  frozen jar lacked (answered as the jar does)."
+  nil)
+
 (defn- problem! [& xs] (swap! *problems* conj (apply str xs)))
 
 (defn- canonical? [ms] (= ms (sort-by (juxt :name :desc) ms)))
@@ -448,26 +453,25 @@
                :else (dotted (t/desc->internal p))))))
 
 (defn- method-order
-  "The recorded :method-order of class n for the overloads asked ({name [desc ...]}; :all: every
-  name recorded), checked: the recorded lists hold every overload asked and are the class file's
-  declared methods of each name."
+  "The recorded :method-order of class n for the names asked with overloads ({name [desc ...]}; :all:
+  every name recorded), checked: HotSpot's getDeclaredMethods order of the methods n declares (arbace.j2g.out's
+  method-order: the asked overloads it does not declare, inherited or absent, are ordered after them), so
+  a name n declares is recorded, its list n's declared methods of that name, and one it does not is not."
   [n overloads]
   (when-let [rec (get-in *base* [:method-order n])]
     (let [names (if (= :all overloads) (keys rec) (keys overloads))
           declared (fn [nme] (when-let [{:keys [c]} (klass n)]
                                (set (map #(jparams (:desc %)) (filter #(= nme (:name %)) (:methods c))))))
           v (into {} (for [nme names :let [ps (get rec nme)] :when ps] [nme ps]))]
-      (doseq [nme names]
-        (if-let [ps (get rec nme)]
-          (do (when-not (= (set ps) (declared nme))
-                (problem! "the recorded :method-order of " n "." nme " " (pr-str ps) " is not the class file's declared methods "
-                          (pr-str (sort (declared nme))) ": bin/j2g-edge update --jvm (the oracle tier)"))
-              (when (map? overloads)
-                (doseq [d (get overloads nme) :when (not (some #{(jparams d)} ps))]
-                  (problem! "the recorded :method-order of " n "." nme " lacks the overload " d
-                            ": bin/j2g-edge update --jvm (the oracle tier)"))))
-          (problem! "the recorded :method-order of " n " lacks the name " nme " asked with overloads "
-                    (pr-str (get overloads nme)) ": bin/j2g-edge update --jvm (the oracle tier)")))
+      (doseq [nme names
+              :let [ps (get rec nme) ds (declared nme)]]
+        (cond
+          (and ps (not= (set ps) ds))
+          (problem! "the recorded :method-order of " n "." nme " " (pr-str ps) " is not the class file's declared methods "
+                    (pr-str (sort ds)) ": bin/j2g-edge update --jvm (the oracle tier)")
+          (and (nil? ps) (seq ds))
+          (problem! "the recorded :method-order of " n " lacks the name " nme " (declared " (pr-str (sort ds))
+                    "), asked with overloads " (pr-str (get overloads nme)) ": bin/j2g-edge update --jvm (the oracle tier)")))
       (when (seq v) v))))
 
 (def ^:dynamic *root* "The checkout (Arbace's sources)." ".")
@@ -484,11 +488,14 @@
                (let [text (slurp f)] (every? #(decl? text %) (cons top nested)))))))
 
 (defn- exists?
-  "Class.forName of binary name n on the frozen JVM: a class of the platform, or of Arbace's runtime
-  (arbace.*: the checkout's source, source-class?)."
+  "Class.forName of binary name n on the frozen JVM: a class of the platform; for Arbace's runtime
+  (arbace.*) the frozen jar's answer, kept recorded (the jar is pinned: the JVM's answer cannot change),
+  the checkout's sources that define a class the jar lacks (source-class?) counted apart (*newer*)."
   [n]
   (if (str/starts-with? n "arbace.")
-    (source-class? n)
+    (let [r (contains? (set (:exists *base*)) n)]
+      (when (and (not r) (source-class? n)) (swap! *newer* conj n))
+      r)
     (some? (klass (str/replace n "." "/")))))
 
 (defn- recorded
@@ -508,10 +515,12 @@
   "The union of edge-asked.edn's data."
   [asks]
   (reduce (fn [a b]
-            (-> a
-                (update :classes #(merge-with into % (:classes b)))
-                (merge-with (fn [x y] (if (set? x) (into x y) (merge-with (fn [p q] (merge-with (comp vec sort distinct concat) p q)) x y)))
-                            (dissoc b :classes :world))))
+            (merge-with (fn [x y]
+                          (cond (set? x) (into x y)
+                                ;; :classes {n #{facet}}, :method-order {n {name [desc]}}
+                                :else (merge-with (fn [p q] (if (set? p) (into p q) (merge-with (comp vec sort distinct concat) p q)))
+                                                  x y)))
+                        a b))
           {:classes {}}
           asks))
 
@@ -559,6 +568,7 @@
 (defn -main [cmd plat base out & asked-files]
   (binding [*platform* (platform plat)
             *root* (System/getProperty "user.dir")
+            *newer* (atom #{})
             *base* (read-data base)
             *problems* (atom [])]
     (if (= cmd "control")
@@ -577,6 +587,10 @@
                     (str/join ", " (for [k [:exists :unexported :cut :member-types :method-order]]
                                      (str (count (get asked k)) " " (name k))))
                     "): " (count (:classes e)) " classes in " out))
+      (when (seq @*newer*)
+        (println (str "   " (count @*newer*) " of Arbace's classes asked whether they exist are the checkout's and not the frozen jar's"
+                      " (answered as the jar does, kept recorded): " (str/join " " (take 5 (sort @*newer*)))
+                      (when (> (count @*newer*) 5) " ..."))))
       (doseq [p (distinct @*problems*)] (println (str "j2g-edge: " p)))
       (shutdown-agents)
       (System/exit (if (seq @*problems*) 1 0))))))
