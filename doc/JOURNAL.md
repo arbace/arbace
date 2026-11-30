@@ -28156,6 +28156,185 @@ Asked with recommendations, 2026-11-29 afternoon:
 - **Priorities** (the user, same day): the goal first, then the Ghidra demo, picked up in parallel as soon as capacity allows; the order
   of anything after that is not decided.
 
+## 2026-11-29 — C++ read: the sixth round's branches merged (cpp-int4-1129): own passes 3,914 -> 4,003, 9 more n/a by the user, C++ independence 0.9956 -> 0.9972
+
+Branch `cpp-int4-1129` (off mac/next `e8786551e`). Three host agents' branches: `cpp-sema-rest4-1129` at `b210ee2bb` (39 rows,
+test/cpp/sema-pass-rest4.txt; it already merged `cpp-sema-rest3-1129` `da2a0f005`, 50 rows, test/cpp/sema-pass-rest3.txt, and mac/next
+`b965a32da` and `e8786551e`), and `cpp-sema-inst-1129` at `475bb8e95`, the head mac had when this integration started (cpp-sema-inst's
+fourth part, `774b1345f` and its survey, test/cpp/sema-pass-inst.txt 93 -> 95 rows; its agent still working on the fifth part, whose
+commits, from `f862031c6`, go to a later integration). Their rules are in doc/cpp/CPP-SURVEY.md's "As built: cpp-sema-rest3",
+"cpp-sema-rest4" and "cpp-sema-inst" (parts 3 and 4).
+- Merged rest4 (`85a9e1b77`, no conflict), then inst (`10a038b55`). Conflicts, each rule kept once: the survey keeps inst's fourth part
+  right after its third, before rest4's section; template.ae's decl-arg takes cpp-read-tail4's static_cast-of-a-base check, then inst
+  (4)'s reinterpret_cast check ([temp.arg.nontype]/1 with [expr.const]/5.15) opening the let; a template's record keeps :cx-main and
+  :main-decl as cpp-int3 kept them (the base's nested conflict); sema.ae's specialization member binding (*cx-member-node* with
+  *cx-inst-member*, the same two bindings in two orders) and the unqualified conversion-function-id rule, which inst placed earlier and
+  next after cpp-sema-rest (2)'s destructor rule, once, at next's place; parse.ae's ambiguous injected-class-name rule, likewise placed
+  twice, once after tail4's non-template rule, beside rest3's typename rule. Parentheses checked over sema.ae, template.ae, parse.ae,
+  diag.ae, scope.ae, native.ae and arbace/repr/c/pp.ae; no top-level name defined twice by the merge; the two messages newly written
+  twice in sema.ae ("redefinition of" and "the type of 'constexpr' variable") are rest4's own, two rules each.
+- rest4 touched arbace/repr/c/pp.ae (C++ only): `bin/ci dg --essential` 92 of 92, its control differing as it must.
+- The user's ten n/a rows of 2026-11-29 read against their files before recording: three corrections, the main session agreeing.
+  (1) parse/semicolon3.C (the survey's "semicolon3"): its extra error at line 54 was the native parser's, not GCC's recovery: before
+  C++11 auto is a storage-class-specifier and may follow the type ([dcl.stc]/1-2 of C++03), `struct OK10 { int a; } auto ok10 = { 0 };`
+  at block scope (parse.ae, `3c3457f1b`); the file is an own pass, so not n/a. (2) cpp2a/array-conv9.C's line 11 is the standard's
+  error, a const_cast to a reference to an array of another or unknown bound ([expr.const.cast]/3-4: each Pi of the cv-decompositions
+  the same; sema.ae, `3c3457f1b`); line 26 alone is the n/a reading. (3) the brief's explicit2 is cpp2a/explicit2.C (cpp0x/explicit2.C
+  is a recorded pass); its lines 10-12 are the standard's errors, built rather than hidden by the n/a (the main session's direction):
+  C++20's explicit-specifier's constant-expression judged once at the declaration, a call of a function not constexpr and a
+  throw-expression surely no core constant expression ([dcl.fct.spec]/4 with [expr.const]/5.2, /5.24; sema.ae's
+  cx-explicit-spec-check!, reported and the declaration kept), and `explicit(int)` GCC's "expected primary-expression" (parse.ae;
+  `1cc97250b`); probe p2 over the 17 recorded files with an explicit-specifier's operand: line 24 alone missed, 15 of 15 recorded passes
+  pass.
+- The n/a rows (the user, 2026-11-29, "All 8 n/a" and "Follow the standard, both n/a"): 9 files into `:gcc-nonconforming-expectation`
+  (test/cpp/divergences-dg.edn, `:why-each` from rest4's survey and the files, `:decided` extended): cpp1y/auto-fn44.C (line 12, GCC's
+  dropping of the second `operator auto()`), cpp2a/explicit2.C (line 24, GCC's recovery of `explicit(int)`), expr/string-1.C,
+  expr/string-2.C, parse/crash46.C (also `_Bool`, a keyword of the C lexer the C++ read shares, noted), ext/complit16.C,
+  parse/colon-autocorrect-1.C (each an expectation only GCC's recovery gives), lookup/using18.C (C++23's [basic.lookup.general]/4) and
+  cpp2a/array-conv9.C (line 26, [expr.static.cast]/7's letter). None was in another class's list; all nine are clang passes, so the read
+  cell counts them as before.
+- One combined regression r1 at `3c3457f1b` (the semicolon3 and array-conv9 fixes in): every row of the own record (4,564 files: the
+  3,914 recorded passes, every list's rows, the failing :na and dialect-out rows, the ten), 6 threads outside the heavy lock, the dg read
+  at its 2500MiB, host load 13 to 20, 53 min, peak 7.0 GB: 89 gained (rest3's 50 and rest4's 39 list rows less template/pr16564.C,
+  which timed out, plus parse/semicolon3.C), 9 recorded passes lost: seven the read's 300 s cap under the load (missing-std-include-3,
+  elision3, constexpr-asm-3, pr69961a, concepts-pr67774, ext-floating12, template/pr16564.C) and two interactions of rest4's point of
+  declaration ([basic.scope.pdecl]/1) with rows that had passed by a false "use of undeclared identifier" for the variable named in its
+  own initializer: init/array49.C (`class {...} b[2] = b;`: an array copy-initialized from an array is ill-formed, [dcl.init.general]/16.5,
+  GCC's "array must be initialized with a brace-enclosed initializer"; decl-init) and tls/thread_local-ice5.C (`void _ZTW5mytls();`
+  beside `thread_local Tls mytls = mytls;`: the function has the variable's thread-local wrapper symbol, the Itanium C++ ABI's `_ZTW` and
+  `_ZTH` names the own target follows, an identifier reserved to the implementation, [lex.name]/3; diag.ae's tls-wrapper-symbols, GCC's
+  error at the variable). Fixed (`8d28e420b`). f1, the 94 files these two rules reach (a thread_local or a `]` declarator with `=` before
+  a non-brace), 3 threads: both pass, 0 lost of their 82 recorded passes. t1, r1's 7 timeouts at 3 threads: 6 pass, ext-floating12 times
+  out again; t2, concepts-pr67774 alone: 2 min 22 s, pass (peak 2.6 GB); t3, ext-floating12 alone: 3 min 30 s, pass (peak 2.8 GB). The
+  dg negative control (dr2082-vs-dr1423) failed as it must (r1).
+- mac/next `bfca9d053` (train 13, Java only) merged in before recording (`bb9be7683`). The branch's commits before it were rewritten
+  once, unpushed, to carry the attribution lines (same trees; r1's head `624abf927` is `3c3457f1b`).
+- Recorded from r1, f1, t1, t2, t3 and p2 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`,
+  ARBACE_HOST_EXE the main checkout's stage 0): own passes 3,914 -> 4,003, 0 lost against the committed record. `bin/reap --record`:
+  C++ read 6,262 / 0 / 0 (n/a 269) -> 6,263 / 0 / 0 (n/a 268: coroutines/ramp-return-b.C, :gcc-dialect's, now an own pass);
+  `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9956 -> 0.9972 (read stage 0.978 -> 0.986); `--judge --strict`,
+  `bin/records-check`, `bin/markers-check`: 0 problems. No cpp-runtime build (the main session builds it at the final key, before the
+  gate).
+- Left: cpp-sema-inst's fifth part (from `f862031c6`) to a later integration. ext-floating12.C and concepts-pr67774.C pass alone but
+  time out at 3 threads or more under load (the re-seed before the gate compiles the native parser and the checker into stage 0).
+
+## 2026-11-29 — C++ round 7 merged and recorded (cpp-int5-1129): own passes 4,003 -> 4,092, independence 0.9972 -> 0.9988
+
+Branch `cpp-int5-1129` from mac/next `72886d176`, by the integration agent until its harness stopped it after the regression,
+then finished by the main session from its handback. Merged: mac/cpp-sema-inst-1129 `143c5b83b` (parts 5 and 6, `46b3d7fc3`:
+concepts' satisfaction and requirements, floating NTTPs, CWG 2369 and 1430, class-type template parameter objects, the operator
+lookup's non-member candidates ignoring members, a defaulted member's declared type, `auto(f)`, ...; about 70 rows) and
+mac/cpp-sema-rest5-1129 `f79ddee1c` (`199a2324d`: GNU vectors' operators in diag.ae with the checker's `*vector-specs*` left off,
+[basic.link]/8's no-linkage types used and never defined, designators of class type, captures through an explicit object
+parameter, ...; 19 rows). The one conflict was doc/cpp/CPP-SURVEY.md (inst's parts before rest5's section); no rule written twice.
+- Regression r1 at `199a2324d`: all 4,564 files of the own record, 4 threads outside heavy-lock, 56 min, peak 7.5 GB, load 9-29:
+  89 gained (86 list rows: every row of every list; concepts/fn2.C, concepts/fn8.C, template/error-recovery3.C beside), 0 lost to an
+  interaction; three recorded passes past the 300 s cap under load (concepts-pr67774, ext-floating12, pr69961a), all passing on
+  the reruns t1 (2 threads), t2 and t3 (alone); the dg negative control (dr2082-vs-dr1423) failed as it must.
+- The user's 7 n/a rows (2026-11-29: "All 5 n/a", "Both n/a") in `:gcc-nonconforming-expectation` with their evidence: GCC's
+  cascades cpp0x/vt-34755.C (line 6), template/error22.C (its cascade is on line 7, the ill-formed declaration on line 6: the
+  survey's "line 13" corrected in `:why-each`), template/crash79.C (line 9), cpp0x/variadic156.C (line 6), template/explicit-args6.C
+  (line 32, C++11); cpp1y/complex_literals1a.C (GCC's manual's imaginary literal against GCC 15.2's user-defined one) and
+  parse/pr34758.C (default arguments are complete-class contexts, [class.mem.general]/7). Each file's other expected lines are
+  given by the own front end (checked on r1).
+- Recorded from r1, t1, t2, t3 (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`): own passes 4,003 -> 4,092,
+  none lost against the committed record. `bin/reap --record`: C++ read 6,263 / 0 / 0 (n/a 268) -> 6,265 / 0 / 0 (n/a 266);
+  `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9972 -> 0.9988 (read stage 0.986 -> 0.994);
+  `--judge --strict`, records-check, markers-check: 0 problems. No cpp-runtime build and no gate (the user's rules).
+
+## 2026-11-29 — OCaml's light AOT level: the slow rows' speed (oc-speed-1129); unboxed-primitive-args recorded: AOT 603 / 0 / 4 -> 604 / 0 / 3
+
+Branch `oc-speed-1129` (from mac/next `bad7a1a33`), after the decisions' commit `b0973632c`. The user's decision of 2026-11-29 on the four
+slow rows (through the coordinator): "Record, weekly rotation": each at 1.5 times its measured CPU, in the weekly subset alone.
+- Profiled first (Go's CPU profile of stage 0, gctrace): ast-invariants/test spent 60% of its CPU in Go's collector, its live heap (the 74
+  units of compiler-libs defined by the interpreter, 33.6 MB of Java forms) at 1.8 to 2.5 GB under the light runs' 2500 MiB limit with GOGC
+  off: a cycle every 8 s, each 6 to 11 s long. On a mini root, 782 s; under a 4500 MiB limit, 428 s. The C API's rows: each message written
+  and read by interpreted byte-at-a-time calls (911 µs for 128 arguments on stage 0), each bigarray element an interpreted turn.
+- test/ocaml/o2j/memwatch.ae (new), started by test/ocaml/o2j/run.ae: a goroutine (goi's Go forms) raises the limit to the live heap plus
+  as much again, at most O2J_MEM_HEADROOM MiB (2048) more, never below the run's own; programs under half the limit keep theirs.
+- jdk/ocaml's CApi and go/arbace/oicapi/wire.ae: messages through DataOutputStream and ByteBuffer (911 -> 174 µs for 128 arguments); a
+  bigarray of Long or Integer elements as Arrays/toString's text to the server ('t') and big-endian values back ('w', boxed by the JDK's
+  streams); an update's bigarray after a byte, 0 when the server left a text kind's unchanged since both sides agreed.
+- ExtGc/gcAsked replaces its canary only when the asked collection ran one of Go's collections (HostSys/gcCount through the runner's light
+  host, memwatch.ae's NumGC; -1 at the compiled level, as before): subarraystub's Gc.minor after every call had left every Go cycle uncounted
+  ("Not enough GC cycles: 0, 0, 0" at the end of its first full run); a reduced copy prints OK.
+- Measured alone: unboxed-primitive-args 4,410.6 s of CPU (6,115.6 before), ast-invariants 3,633.0 (a timeout at 9,000 before),
+  subarraystub 2,568.5, the suite's test_uutf 10,763.1 (all tests succeeded). Caps (aot-cpu-caps.tsv): 6,620, 5,450, 3,860, 16,150; all four
+  in test/ocaml/subsets.edn's :weekly-aot (oi-suite-aot's :rotate takes the key too).
+- Recorded now: unboxed-primitive-args/test (a second worktree's `bin/oi check --aot --record --only-list`, 3,693.2 s, pass; the control
+  differs). bin/reap --record: OCaml AOT 603 / 0 / 4 -> 604 / 0 / 3; bin/crops-score --record: completeness 0.9984 -> 0.9988 (--judge --strict:
+  0 problems); records-check 0 problems; markers ok. ast-invariants and subarraystub are being recorded with the regression (the c-api,
+  bigarray, GC-observing and compiler-libs rows, `--record --only-list`), test_uutf after train 14's gate build (the coordinator's order).
+Alternatives considered: running the C stubs in the runtime's process (oicapi is not in stage 0's goi table: goi would interpret ci); a
+fixed larger GOMEMLIMIT for every light run (the batch's four jobs and the gate's admission; the watcher raises it only for large heaps);
+GOGC=100 (more cycles for the small programs, whose limit already gives them room); counting Go's cycles by NumGC as oi does (the canary's
+counting kept, its replacement made conditional: the smaller change to the GC rows' behaviour).
+
+## 2026-11-29 — OCaml's light AOT level: ast-invariants and subarraystub recorded (oc-speed-1129): AOT 604 / 0 / 3 -> 606 / 0 / 1
+
+The user's decision of 2026-11-29 ("Record, weekly rotation"), continued. One `bin/oi check --aot --record --only-list` run (O2J_JOBS 3,
+heavy lock 14 GiB) of the regression's 120 rows, scoped as the coordinator asked (the c-api and bigarray rows, every row with C stubs, the
+GC-observing rows of oc-tail-1129's regression, the compiler-libs rows, tool-ocamldoc/t01) with ast-invariants/test and
+lib-bigarray/subarraystub: all 120 pass; the negative controls compare-vs-evaluation-order, capi-test1-vs-test2,
+cthread-parallel-vs-systhreads and re-test-vs-caml differ. ast-invariants 3,602.0 s of CPU, subarraystub 2,496.2 s ("OK": the canary's fix
+holds over its 41,001 calls), both under the caps of their alone runs (5,450 and 3,860 s, weekly). Gains measured beside them:
+tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 before), globroots_sequential 2,392.2 s (3,646.4 before). The rows' records written into a
+second worktree's tree at the merge with next (the first still runs the suite's part of the regression). bin/reap --record: OCaml AOT
+604 / 0 / 3 -> 606 / 0 / 1; bin/crops-score --record: completeness 0.9988 -> 0.9996 (--judge --strict: 0 problems); records-check 0 problems; markers ok. test_uutf's record follows.
+
+## 2026-11-29/30 — OCaml's light AOT level: test_uutf recorded (oc-speed-1129): AOT 606 / 0 / 1 -> 607 / 0 / 0, OCaml's completeness 1.0
+
+The user's decision of 2026-11-29 on the four slow rows ("Record, weekly rotation"), completed. The suite's opam/uutf/test_uutf recorded by
+`bin/oi suite check --aot --record --only-list` in a third worktree (with basic-modules/main and basic-multdef/usemultdef for the control;
+heavy lock 5 GiB, queued after train 14's gate build as the coordinator asked): pass in 10,171.3 s of CPU, under its cap of 16,150 s (1.5
+times its alone run's 10,763.1 s), weekly (test/ocaml/subsets.edn's `:suite` map, oi-suite-aot's `:weekly-key :weekly-aot`); the control
+differs. The suite's part of the regression (24 rows: the C API, bigarray and GC rows, parsetree/test, the controls' subjects): all pass,
+main-vs-usemultdef and chorus-vs-astring-test differ; parsetree/test 346.8 s (1,004 to 1,051 before: the memory watcher). The classes' notes
+(divergences-aot.edn's and divergences-suite-aot.edn's `:light-speed`) appended; aot-slow.edn holds none of the four. Not rerun: the
+compiled level (the same jdk/ocaml compiled by j2g; HostSys/gcCount -1 there keeps the canary's old rule). bin/reap --record: OCaml AOT
+606 / 0 / 1 -> 607 / 0 / 0 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9996 -> 1.0 (--judge --strict: 0 problems);
+records-check 0 problems; markers ok. test_uutf stays a speed target (the survey's "Left"): the interpreter's frames and value-then arrays,
+o2j's code generation, untouched this round.
+
+## 2026-11-30 — C++ round 8 merged and recorded (cpp-int6-1129): own passes 4,092 -> 4,130, independence 0.9988 -> 0.9994
+
+Branch `cpp-int6-1129` from mac/next `c1c88956a` (round 7). The main session merged, the integration agent checked, fixed one
+resolution and recorded. Merged: `d7937cfa0` (cpp-tmpl-a `ae3350edf` with next merged by cpp-last-d; sema's call-object checks
+kept both), mac/cpp-last-e-1129 `a8914b998` (cpp-tmpl-b with its part (2); in sema.ae's codegen-message regex the union of both
+alternations), mac/cpp-tmpl-c-1129 `f46c4b9cb` (in sema.ae's convert-scalar inst (6)'s fnaddr-explicit-sure-error check, then
+tmpl-c's fnaddr-explicit-sure-drop; in template.ae both new defns, the const variable's catch running tmpl-c's
+cx-class-init-not-constant! at the argument's position, the position then restored, before inst (6)'s cx-sure-nonconst-init?
+rule) and tmpl-c's parser memory fix `949cb93bc` (the loc maps interned). Pass lists test/cpp/sema-pass-tmpl-{a,b,c}.txt, 39 rows.
+- Regression r1 at `5f890d636`: all 4,564 files of the own record (`bin/repr-cpp dg --corpus dg-error --front native`, 4 threads
+  under heavy-lock, HEAVY_MEM_GIB=9, beside train 14's javac build), 55 min: 37 gained (35 list rows; cpp2a/constexpr-new25.C and
+  gomp/pr35328.C beside; three list rows, cpp1z/using-variadic1.C, using-variadic1a.C, cpp2a/lambda-uneval12.C, were own passes
+  already), one list row not passing, three recorded passes past the 300 s cap (cpp1z/constexpr-asm-3.C, cpp2a/concepts-pr67774.C,
+  cpp23/ext-floating12.C); the dg negative control (dr2082-vs-dr1423) failed as it must.
+- The row not passing, template/pr34938-1.C (passing at f46c4b9cb alone): the merge's order in convert-scalar ran inst (6)'s check
+  first, whose condition holds wherever tmpl-c's does (but for an object's set) and which rethrows the template's refusal itself;
+  noret-check!'s "codegen: could not convert template argument ..." is none of the counted codegen messages, so the file was
+  accepted. Fixed (`aa01012e3`): tmpl-c's check first, inst (6)'s after it for the rest (cpp0x/constexpr-template5.C, the only row
+  inst (6) gave it for, an error on the same line). Rerun n1: the inst and tmpl lists and every own pass of r1 whose text names a
+  template-id as a value (388 files): all pass, pr34938-1.C among them. The timeouts rerun t1 at 2 threads: all three pass (the
+  longest read 331 s); no run alone needed.
+- Extra checks, because cpp-last-e's explicit-specialization keys changed the parser's node data (node-arg), which the lowering
+  reads: `bin/cppi lower-essential` 6 of 6 pass (the lowered runtime rebuilt first: its key holds the namespaces it loads, sema,
+  template and parse among them; 3 h 8 min beside the host's other jobs, one restart after the fix), `bin/cppi check --only
+  test/cpp/essential-check.txt` 8 of 8 (samples 4, runtime 4), both as recorded.
+- The user's n/a rows in `:gcc-nonconforming-expectation` with their evidence: "All 4 n/a" (`5f890d636`): cpp-tmpl-b's
+  template/pr64100.C and template/crash129.C, cpp-tmpl-c's ext/bases2.C and ext/bases3.C; "Both n/a" (`a28e21077`): cpp-last-e's
+  parse/ambig10.C (line 15's `A(value<0>());` a declaration by [stmt.ambig]/1 and /3 whose declarator-id is a template-id,
+  ill-formed by [dcl.meaning.general]/1; the test expects no error there) and cpp-last-d's cpp2a/lambda-uneval22.C (its five errors
+  are C++17's [basic.link]/8, which C++20 removed; the test runs only in C++20). On r1 the own front end gives ambig10.C's line 18;
+  its line 16 is an extra from reading line 15 as a declaration, and line 19 is missed.
+- Recorded from r1, n1, t1 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`, ARBACE_HOST_EXE the
+  main checkout's stage 0): own passes 4,092 -> 4,130, none lost against the committed record. `bin/reap --record`: C++ read
+  6,265 / 0 / 0 (n/a 266) -> 6,266 / 0 / 0 (n/a 265); `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9988 ->
+  0.9994 (read stage 0.994 -> 0.997); `--judge --strict`, records-check, markers-check: 0 problems. No gate (the user's rules).
+Alternatives considered: keeping inst (6)'s check first and making its rethrown refusal a counted error (two messages for one
+rule, where tmpl-c's already gives GCC's "no matches converting function"); rerunning the whole record after the fix (the change
+reaches only a set named by a template-id converted to a pointer to function, which the 388 files cover).
+
 ## 2026-11-30 — Train 14 recorded (java-print, java-world, speed2, speed3): Java eval 3,250 / 0 / 6 -> 3,255 / 0 / 1, AOT 3,264 / 0 / 8 -> 3,271 / 0 / 1, print 3,322 / 0 / 3 -> 3,325 / 0 / 0; Java's completeness 0.9987 -> 0.9998
 
 Branch `train-14` (off mac/next; the merges of mac/java-print-1129, mac/java-world-1129, mac/java-speed2-1129, mac/java-speed3-1129

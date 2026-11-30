@@ -5581,3 +5581,72 @@ light runtime's (jdk/ocaml), the light runner's host (test/ocaml/o2j/host.ae) or
   test/gate/plan.ae's rotation-lists reads :rotate's `:weekly-key`, the corpus map's ids in neither the nightly subset nor a slice;
   oi-aot's `:weekly-key :weekly-aot` names test/ocaml/subsets.edn's two programs, which only the weekly tier's whole part runs (oi-check,
   rotating the same map without the key, keeps them nightly). OCaml AOT 603 / 0 / 5 -> 603 / 0 / 4, completeness 0.9979 -> 0.9984.
+- **Measured first** (each slow row alone as o2j_alone runs it: stage 0, GOMAXPROCS=1, GOMEMLIMIT 2500MiB, GOGC off; Go's CPU profile,
+  ARBACE_CPUPROFILE; the main host at load 40 to 70). ast-invariants/test on a mini root (its own `parsing/`, 34 files): 782 s of CPU, of
+  which Go's collector's marking 60% (scanSpan, scanObjectsSmall, the allocations' assists); its gctrace: a live heap of 1.8 to 2.5 GB (the
+  74 units of compiler-libs with their -g slots and events, 33.6 MB of Java forms, defined by the interpreter), a cycle every 8 s, each 6 to
+  11 s long, the collector at 50 to 56% of the time. The same run under a 4500 MiB limit: 428 s. The rest of the profile is the interpreter
+  itself: method frames (Compiler$CF$Frame's arrays, 23% with their allocations' share of the collector), the analyser of the units' methods
+  at their first call, value-then arrays. The C API's rows: each message written byte by byte by interpreted calls (u64 eleven interpreted
+  calls, about 7 µs an argument: a 128-argument call 911 µs in a benchmark on stage 0), each bigarray element an interpreted turn (about
+  600 ns), both directions.
+- **The light level's memory limit follows the live heap** (test/ocaml/o2j/memwatch.ae, started by test/ocaml/o2j/run.ae before the units
+  are defined, single and batch runs alike): a goroutine of the runner's process (goi's Go forms, as host.ae) reads the live heap the last
+  collection left (runtime/metrics' /gc/heap/live:bytes) four times a second and raises the limit to the live heap plus as much again, at
+  most O2J_MEM_HEADROOM MiB more (default 2048; 0: none), never below the run's own GOMEMLIMIT; a program whose live heap stays under half
+  the limit keeps its limit. Its load costs about 0.7 s of CPU a process. ast-invariants' live heap reaches 3.3 GB at its load, its peak
+  5.8 GB (was about 4.1 GB with the collector thrashing); uutf's codec maps raise its limit too (4.4 GB peak).
+- **The C API's messages in bulk** (jdk/ocaml/ocaml/rt/CApi.ae, go/arbace/oicapi/wire.ae; both levels share the wire): a message is
+  written through a DataOutputStream (writeByte, writeInt, writeLong: one compiled call of stage 0's JDK each) and read through a
+  ByteBuffer (getInt, getLong at the position): 911 -> 174 µs for 128 arguments in the benchmark. A bigarray whose elements are Longs or
+  Integers (the 8- and 16-bit integers, char, OCaml's int, int32) crosses as java.util.Arrays/toString's text of its elements to the server
+  ('t') and as big-endian 64-bit (int32: 32-bit) values back ('w'), read by a LongBuffer (IntBuffer) and boxed by LongStream's
+  (IntStream's) boxed().toArray(): a few compiled calls a bigarray (131,008 elements: 11 ms to text, 11 ms back, against about 80 ms an
+  interpreted loop each way). The updates carry a byte before a bigarray's contents, and the server writes 0 and nothing for a text kind's
+  bigarray it left unchanged since both sides last agreed on its elements (the session's snapshots, wideEncode compared by bytes.Equal):
+  subarraystub's argument (131,008 elements) is no longer sent back after every call. The retained bigarrays' synchronization
+  (oc-tail-1129) unchanged.
+- **Major collections counted under a minor collection a turn** (jdk/ocaml/ocaml/rt/ExtGc.ae's gcAsked, HostSys/gcCount): the light level
+  counts Go's own collections in Gc's major_collections by a canary (OC216 (a)), replaced after every asked collection so that the asked
+  one's own collection is not counted. subarraystub asks for a minor collection after every stub call (Gc.minor), so the canary a Go
+  collection had cleared was enqueued by jrt's cleanup after the next replacement and never counted: its full run ended "Not enough GC
+  cycles: 0, 0, 0". The canary is now replaced only when the asked collection ran one of Go's collections (Go's completed cycles, runtime/
+  metrics' /gc/cycles/total:gc-cycles, through the runner's light host; -1, as before, at the compiled level); oi counts Go's cycles less
+  those its asked collections ran (gcAbsorbed). A reduced copy of the test (300, 1,500 and 4,500 calls in place of 1,000, 10,000 and 30,000)
+  prints OK.
+- **The four slow rows, measured alone** (the same command line without a limit, /usr/bin/time with the C API server its child; the user's
+  decision of 2026-11-29 on them: "Record, weekly rotation", each at 1.5 times its measured CPU, in test/ocaml/subsets.edn's `:weekly-aot`):
+  unboxed-primitive-args/test 4,410.6 s (6,115.6 before), no mismatch printed, status 0; ast-invariants/test 3,633.0 s, no output (its
+  .reference), where 9,000 s stopped it before; lib-bigarray/subarraystub 2,568.5 s (not finished in about 7,000 before), its output
+  "Not enough GC cycles" until the canary's fix above; the suite's opam/uutf/test_uutf 10,763.1 s, "All tests succeeded." (33 of 36 codec
+  passes in 9,037 s before). Caps (test/ocaml/aot-cpu-caps.tsv, 1.5 times the larger of the alone run and the --record run's, rounded up to
+  10 s): unboxed 6,620, ast-invariants 5,450, subarraystub 3,860, test_uutf 16,150; all four weekly (oi-suite-aot's :rotate takes
+  `:weekly-key :weekly-aot` too, test/ocaml/subsets.edn's `:suite` map naming test_uutf).
+- **Recorded: unboxed-primitive-args/test** (a second worktree, `bin/oi check --aot --record --only-list` with asmcomp/compare and
+  evaluation_order, O2J_JOBS 1, under the heavy lock at 6 GiB): pass in 3,693.2 s of CPU, the control differs as it must; its aot-slow.edn
+  line gone. bin/reap --record: OCaml AOT 603 / 0 / 4 -> 604 / 0 / 3; bin/crops-score --record: completeness 0.9984 -> 0.9988 (--judge
+  --strict: 0 problems); records-check 0 problems, markers ok.
+- **Recorded with the regression: ast-invariants/test and lib-bigarray/subarraystub.** One `bin/oi check --aot --record --only-list` run (O2J_JOBS
+  3, under the heavy lock at 14 GiB) of the passing rows the changed C API path, the canary's replacement and the memory watcher can
+  reach (the coordinator's scope: the c-api and bigarray rows, every row whose test has C stubs, the GC-observing rows of oc-tail-1129's
+  regression (weak-ephe-final, statmemprof, gc-roots, lib-marshal, callback, the threads), the rows that link compiler-libs, tool-ocamldoc/t01
+  for ocamldoc's five) with the two slow rows: 120 programs, all pass by their own verdicts; the negative controls compare-vs-evaluation-order,
+  capi-test1-vs-test2, cthread-parallel-vs-systhreads and re-test-vs-caml differ, as they must. ast-invariants 3,602.0 s of CPU and
+  subarraystub 2,496.2 s ("OK"), both under their caps from the alone runs (5,450, 3,860). Beside them the watcher's and the C path's gains:
+  tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 at oc-design), gc-roots/globroots_sequential 2,392.2 s (3,646.4 at oc-tail-1129's
+  record). Their aot-slow.edn lines gone. bin/reap --record: OCaml AOT 604 / 0 / 3 -> 606 / 0 / 1; completeness 0.9988 -> 0.9996.
+- **The suite's part of the regression** (`bin/oi suite check --aot --only-list`, O2J_JOBS 2): the C API and bigarray rows (callback's,
+  lib-bigarray/specialized), the GC-observing rows of oc-tail-1129's suite list, parsetree/test (compiler-libs) and the two controls' subjects:
+  24 programs, all pass; main-vs-usemultdef and chorus-vs-astring-test differ, as they must. parsetree/test 346.8 s of CPU (1,004 to 1,051
+  at oc-light: the watcher's gain).
+- **Not rerun:** the compiled level (its runtime is the same jdk/ocaml, CApi's wire and ExtGc's canary compiled by j2g; its main serves
+  the wire through test/ocaml/o2j/capi; HostSys/gcCount is -1 there, the canary's old rule), as earlier rounds left it; oi's own level
+  (oicapi's in-process path unchanged).
+- **Recorded: the suite's opam/uutf/test_uutf** (a third worktree, `bin/oi suite check --aot --record --only-list` with the control's two
+  programs, O2J_JOBS 1, the heavy lock at 5 GiB, after train 14's gate build was admitted): pass ("All tests succeeded.") in 10,171.3 s
+  of CPU, under its cap (16,150 s); main-vs-usemultdef differs. Its aot-slow.edn line gone. bin/reap --record: OCaml AOT 606 / 0 / 1 ->
+  607 / 0 / 0 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9996 -> 1.0.
+- **Left:** none of the AOT cell's rows. opam/uutf/test_uutf stays a speed target (10,763 s alone: its 36 codec passes of every Unicode
+  scalar value, the interpreter's calls and frames; the collector about a quarter of it even with the watcher, its codec maps' live heap):
+  the next gains are the interpreter's own (frames, value-then arrays: o2j's code generation, which this round left unchanged), as are
+  ast-invariants' (method frames 23% of its CPU with the watcher).
