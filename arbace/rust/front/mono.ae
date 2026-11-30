@@ -2065,10 +2065,35 @@
   instantiated in the program's crate; nil without the list (load-upstream)"
   nil)
 
+(def ^:dynamic *upstream-defs*
+  "queue 600e: the symbols the upstream crates' IR defines and exports (core's and alloc's units, LIB_UNIT_UPSTREAM_DEFS, a
+  symbol a line): a generic instance whose symbol with an upstream crate as its instantiating crate is among them is that
+  crate's (share-generics' upstream_monomorphizations: `assert_failed::<Option<usize>, Option<usize>>`, core's `..EB4_`);
+  nil: none"
+  nil)
+
+(def ^:private upstream-defs-memo (atom {}))
+
+(defn load-upstream-defs [file]
+  (when (and file (.exists (java.io.File. ^String file)))
+    (set (remove str/blank? (map str/trim (str/split-lines (slurp file)))))))
+
 (defn upstream-symbol
-  "RF18: the upstream crate's symbol of the instance of D at ARGS when *upstream* lists it, else nil"
+  "RF18: the upstream crate's symbol of the instance of D at ARGS when *upstream* lists it, else nil; queue 600e: or one
+  *upstream-defs* holds"
   [d args]
-  (when (and *upstream* (string? d)) (get *upstream* [d (erase-regions (vec args))])))
+  (when (string? d)
+    (or (when *upstream* (get *upstream* [d (erase-regions (vec args))]))
+        (when (and *upstream-defs* *local* (some #(not (and (vector? %) (#{:re-erased :re-static :re-early :re-bound} (first %)))) args))
+          (let [k [(:name *local*) d (erase-regions (vec args))]]
+            (if (contains? @upstream-defs-memo k)
+              (get @upstream-defs-memo k)
+              (let [r (some (fn [c] (when (not= c (:name *local*))
+                                      (let [sy (try (binding [*local* (assoc *local* :name c)] (v0-mangle d args true)) (catch Throwable _ nil))]
+                                        (when (and sy (contains? *upstream-defs* sy)) sy))))
+                            (distinct [(first (str/split d #"::")) "core" "alloc"]))]
+                (swap! upstream-defs-memo assoc k r)
+                r)))))))
 
 (defn instance-symbol
   "symbol_name: the attributes' names (a weak lang item's link name, rustc_std_internal_symbol's, export_name, no_mangle),
