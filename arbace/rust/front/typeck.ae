@@ -569,8 +569,25 @@
                       (unify self t)
                       (or (nil? targs) (unify-all (vec (rest (second tr))) (vec (take (dec (count (second tr))) targs))))
                       (impl-predicates-hold? ip args)))]
-      (let [key (when (and vars? *select-cache* (not *evaluating*) (zero? (long *depth*))) [trait (deep t) (deep targs)])]
+      (let [key (when (and vars? *select-cache* (not *evaluating*) (zero? (long *depth*))) [trait (deep t) (deep targs)])
+            ;; queue 600c: an alias bound candidate (assemble_candidates_from_projected_tys), which winnowing prefers over impls:
+            ;; a projection self type whose associated type's own bounds name the trait at its arguments (alloc's Cow::deref,
+            ;; `owned.borrow()` on <B as ToOwned>::Owned: ToOwned's `type Owned: Borrow<Self>`, not the blanket Borrow<T> for T)
+            abound (when (and trait (empty? envs) (= :proj (first st)))
+                     (let [[_ sad sargs] st]
+                       (when (string? sad)
+                         (some (fn [[_ _ p bs]]
+                                 (when (= p sad)
+                                   (some (fn [b] (when (and (= 'trait (head b)) (= trait (nth b 1)))
+                                                   (let [bargs (erase (c/subst (mapv c/sty->ty (nth b 2)) (vec sargs)))
+                                                         s (snapshot)]
+                                                     (if (or (nil? targs) (unify-all (vec (rest bargs)) (vec (take (dec (count bargs)) targs))))
+                                                       [trait (vec bargs)]
+                                                       (do (rollback! s) nil)))))
+                                         bs)))
+                               (:items (get (:traits c/*si*) (c/path-parent sad)))))))]
        (cond
+        abound [:env [] abound]
         (= 1 (count (distinct envs)))
         (let [cl (first envs)] (when targs (unify-all (vec (rest (second (second cl)))) (vec (take (dec (count (second (second cl)))) targs)))) [:env [] (second cl)])
         (seq envs) :ambiguous
