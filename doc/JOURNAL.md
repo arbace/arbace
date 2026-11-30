@@ -28730,3 +28730,51 @@ gate's audit of the five steps.
 Incident: a first `check --jvm` in the worktree started the frozen jar's build (frozen_jar builds into the checkout's own
 .tmp/oracle-frozen when it has no jar; the tag's bin/build-arbace at -Xmx8g): stopped within two minutes by its PIDs, its
 detached worktree removed; then `FROZEN_JAR` named the main checkout's pinned jar. A worktree's frozen paths want `FROZEN_JAR`.
+
+## 2026-11-30 — javac's edge without the JVM; jrt-convert's stale frozen hosts (javac-edge-own-1130)
+
+The user's 2026-11-30 "yes, please", item 2 of the JVM-free gate. Base mac/post-gate-1130 (947b26b1d: next 1800a7023 with
+j2g-edge-own-1130 and jvm-free-1130 merged). Commits 6ce7e6a14 (code, steps, tests) and 2774f7df5 (docs).
+
+What was done. `jdk/javac/edge.edn` (javac's world's edge beyond `jdk/edge.edn`) is recorded as `jdk/edge.edn` is since
+j2g-edge-own-1130: javac's tool build's j2g run already writes what it asked of both edges (`target/arbace-go/j2g-javac/
+edge-asked.edn`); `bin/javac-vendor tool DIR` now keeps it beside the tool (`DIR/edge-asked.edn`, required for a hit), and
+`test/j2g/edge_own.ae`'s new `javac-record` answers it from the platform's class files with the kept answers (HotSpot's
+orders, the frozen jar's Arbace classes) taken from the union of both edges, then less `jdk/edge.edn` (`subtract-edge` on the
+record read back from its text). `javac-asked-of` answers the committed edge's own questions; `javac-control` is the negative
+control (a class's flags and an `:unexported` answer changed; `control` generalized: the first answer of `:exists`, else of
+`:unexported`, dropped). `bin/javac-vendor`: `edge [--jvm]`, a new `edge-verify [--jvm]`, `convert` and `verify` on the own
+record (the questions found before the conversion writes; `verify` runs the control after the diff), the old record kept as
+`record_edge_jvm`; `bin/j2g-edge update [--jvm]` calls `edge` in its own mode. The provenance's `:edge :recorded-by` names the
+own recorder (`jdk/javac/provenance.edn`'s line changed by hand to the text `provenance` now writes). Steps: `javac-verify` on
+`:javac :stage0 :jdk` (no `:frozen`, no frozen variables; `:jdk` kept for the generate step's reads of the JDK build tree,
+support/gensrc and spec.gmk, which `bin/javac-vendor` still makes with the own pin), the oracle tier's `javac-edge-jvm`
+(`bin/javac-vendor edge-verify --jvm`, chain java-oracle, 9 GiB as javac-verify's measured peak with the JVM record);
+`jrt-convert` without `:frozen`, `:jdk` and the frozen variables: read for the claim, nothing of `bin/jrt-convert`'s verify
+(sources, generate, convert, javac, check, edge, report) nor the scripts it runs (`bin/repr-java`, `bin/javac-vendor platform`,
+`bin/lib/{tools,host,heavy,repr-java/host,repr-java/platform}.bash`) sources `frozen.bash` or `java26.bash` or runs a JDK, and
+with the own pin (`# kind: own`) it reads nothing of the build tree (conf emptied, the gensrc reference the own pack's, cacerts
+from `jdk/javac/platform-records/`). `test/gate/frozen-env-test.bash`'s classifier knows `bin/javac-vendor edge --jvm` and
+`edge-verify --jvm` (self-test: verify and edge-verify none). `test/gate/j2g-edge-record-test.bash` calls `verify --jvm`: it
+tests the JVM record's lock and staleness with a fake frozen JVM, and since j2g-edge-own-1130's merge its plain `verify` took
+the own path and the test failed 4 of 5 (found here, fixed). Docs: JAVA-FRONTEND-SURVEY "As built: javac's edge on the own
+recorder", J2G-SPEC's own recorder paragraph, CLAUDE.md's two sentences, the Makefile's `javac-edge-verify`.
+
+Alternatives considered: the questions from `bin/javac-vendor check`'s own j2g run (the JVM record's world exactly, no
+compiled reader) instead of the tool build's (a second whole-program j2g run, about 29 GiB, for what javac-tool already ran);
+`arbace.j2g.edge subtract` on stage 0 (its `read-edge-data` canonicalizes by the running JVM's CDS archive, none on stage 0,
+so an archived class's methods would be sorted: the raw subtraction instead).
+
+Proven (light, stage 0 at the branch, gate key 237146d010ca8a42c380, javac key 2cef2b66b90112cb6730): `javac-asked-of` over the
+committed edges, 34 classes asked (4 :unexported, 1 :cut), `jdk/javac/edge.edn` byte for byte (3 s, 0.9 GB); `bin/javac-vendor
+edge-verify` with `JAVAC_EDGE_ASKED` those questions: byte for byte and its control differs (a class's flags and the
+`:unexported` answer `jdk.javadoc.internal.doclint`); j2g's `control` still differs from `jdk/edge.edn` (8 diff lines);
+`edge-verify` without a tool of the key refuses (arbace_javac_fresh); frozen-env-test passed (4 steps use the frozen JVM:
+j2g-edge-jvm javac-edge-jvm oracle-go-jvm repr-java), frozen-test, j2g-edge-record-test, declared-env-test,
+stale-comments-test, chain-needs-test, edge-mark-test, edge-verdict-test and claude-md-test passed. javac-platform-test fails one
+check on the base too ("own true false" expected of `own-pin?` on the checkout, whose pin is own since the switch): not this
+branch's.
+
+Owed (heavy, after the consolidation gate): the gate build at 237146d010ca8a42c380, javac's tool at 2cef2b66b90112cb6730 (its
+run's questions), then `edge-verify` on them (the real proof: the tool build's questions answered to the committed edge, or a
+difference if its compiled reader asks more than the JVM's record did), `verify`, and `bin/gate --audit jrt-convert`.
