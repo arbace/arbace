@@ -2344,6 +2344,39 @@
                                                           {:ty "i1" :v r}
                                                           (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 r 'i32))) {:ty "i32" :v z})))
                                        (when target (br-or-merge bb t target)))
+                                     ;; queue 600c: carrying_mul_add (rustc_codegen_llvm's intrinsic.rs): the four operands cast to
+                                     ;; the double width by the type's signedness, `mul`/`add` nuw (nsw when signed), the low half
+                                     ;; and the high half (lshr, trunc) inserted into a pair, its two values extracted again
+                                     ;; (from_immediate_or_packed_pair)
+                                     "carrying_mul_add"
+                                     (let [sc (scalar-of-op (first args)) n (:ibits sc) nt (symbol (:imm sc)) wt (symbol (str "i" (* 2 n)))
+                                           signed (:signed sc)
+                                           wide (fn [o] (let [v (operand! bb o)]
+                                                          (if (number? (:v v))
+                                                            (if signed (:v v) (as-num (.mod (biginteger (:v v)) (.pow (biginteger 2) (int n)))))
+                                                            (let [r (fresh!)] (emit! bb (list '= r (list (if signed 'sext 'zext) nt (:v v) wt))) r))))
+                                           [a b c d] (mapv wide args)
+                                           fl (if signed :nsw :nuw)
+                                           p (fresh!) q (fresh!) w (fresh!) lo (fresh!) h (fresh!) hi (fresh!) pt (list 'struct nt nt)
+                                           i0 (fresh!) i1 (fresh!) x0 (fresh!) x1 (fresh!)]
+                                       (emit! bb (list '= p (list 'mul fl wt a b)))
+                                       (emit! bb (list '= q (list 'add fl wt p c)))
+                                       (emit! bb (list '= w (list 'add fl wt q d)))
+                                       (emit! bb (list '= lo (list 'trunc wt w nt)))
+                                       (emit! bb (list '= h (list 'lshr wt w n)))
+                                       (emit! bb (list '= hi (list 'trunc wt h nt)))
+                                       (emit! bb (list '= i0 (list 'insertvalue [pt 'poison] [nt lo] 0)))
+                                       (emit! bb (list '= i1 (list 'insertvalue [pt i0] [nt hi] 1)))
+                                       (emit! bb (list '= x0 (list 'extractvalue [pt i1] 0)))
+                                       (emit! bb (list '= x1 (list 'extractvalue [pt i1] 1)))
+                                       (assign! bb dest {:pair [{:ty (:imm sc) :v x0} {:ty (:imm sc) :v x1}]})
+                                       (when target (br-or-merge bb t target)))
+                                     ;; queue 600c: disjoint_bitor, `or disjoint`
+                                     "disjoint_bitor"
+                                     (let [sc (scalar-of-op (first args)) x (operand! bb (first args)) y (operand! bb (second args)) r (fresh!)]
+                                       (emit! bb (list '= r (list 'or :disjoint (symbol (:imm sc)) (:v x) (:v y))))
+                                       (assign! bb dest {:ty (:imm sc) :v r})
+                                       (when target (br-or-merge bb t target)))
                                      ;; RF13: exact_div (intrinsic.rs: `sdiv exact` / `udiv exact` by the operands' signedness)
                                      "exact_div"
                                      (let [sc (scalar-of-op (first args)) x (operand! bb (first args)) y (operand! bb (second args)) r (fresh!)]
