@@ -363,12 +363,16 @@
    :summary ["ok|FAIL" 1]}
   {:name suite-go :heavy true :mem-gib 19 :phase :essential :needs [go-build]
    :cmd "env CLOJURE_TESTS_GO=\"$GATE_TESTS\" bin/clojure-tests -j \"$GATE_JOBS\""
-   :hosts [:prog :stage0 :jdk] :never-loads [arbace.j2g] :inputs [:tools :suite] :env ["GATE_TEST_JOBS" "ARBACE_FROZEN_JAVA_HOME"]
+   ;; no JDK since 2026-11-30: bin/clojure-tests checks it (java -version, bin/lib/java26.bash) for the baseline on the JVM alone
+   :hosts [:prog :stage0] :never-loads [arbace.j2g] :inputs [:tools :suite] :env ["GATE_TEST_JOBS"]
    :summary ["TOTAL|regressions" 2]}
+  ;; the oracle without the JVM (2026-11-30; doc/go/ORACLE.md, "As built: the runner on stage 0"): the runner on stage 0, the
+  ;; expected files the frozen JVM recorded read and printed back byte for byte first (its reader and printer the reference's on
+  ;; them), the executable's runs compared with them; until 2026-11-30 the runner on the frozen JVM (now oracle-go-jvm, the oracle tier's)
   {:name oracle-go :mem-gib 10 :phase :essential :needs [go-build]
    :cmd "bin/oracle check \"$GATE_EXE -\" --timeout 900 --expected test/oracle/known-go-amd64-frozen.edn"
-   :hosts [:prog :stage0 :frozen :jdk] :never-loads [arbace.j2g] :inputs [:lib-tools "bin/oracle" "test/oracle/"]
-   :env ["ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG" "ARBACE_ORACLE_EXPECTED"] :summary ["^== " 2]}
+   :hosts [:prog :stage0] :never-loads [arbace.j2g] :inputs [:lib-tools "bin/oracle" "test/oracle/"]
+   :env ["ARBACE_ORACLE_EXPECTED"] :summary ["^== " 3]}
   {:name diffcheck :heavy :inner :mem-gib 50 :phase :essential :needs [go-build] :cmd "bin/diffcheck"
    :hosts [:gate :stage0] :inputs [:tools :build "bin/diffcheck" "test/diffcheck/" "test/oracle/" "test/j2g/"]
    :summary ["^== |^diffcheck: the runs" 5]}
@@ -400,7 +404,7 @@
    :summary ["^java-check essential-compiled:|not passing|refused" 4]}
   {:name suite-aot-essential :heavy :inner :mem-gib 32 :phase :essential :needs [go-build]
    :cmd "env CLOJURE_TESTS_AOT_EXES=\"$GATE_CACHE/amd64\" bin/clojure-tests --aot --essential -j 8"
-   :hosts [:gate :stage0 :jdk] :env ["ARBACE_FROZEN_JAVA_HOME"] :inputs [:tools :suite :build "arbace/" "test/java-fixtures/provenance.edn"] :summary ["TOTAL|regressions" 2]}
+   :hosts [:gate :stage0] :inputs [:tools :suite :build "arbace/" "test/java-fixtures/provenance.edn"] :summary ["TOTAL|regressions" 2]}
   {:name programs :heavy :inner :mem-gib 49 :phase :essential :needs [go-build]
    :cmd "env ARBACE_PROGRAM_BASE=\"$GATE_CACHE/amd64\" bin/arbace-go --build-program --check mixed bad-go"
    :hosts [:gate :stage0 :go] :inputs [:tools :build "test/programs/mixed/" "test/programs-fail/bad-go/" "tamago/goroot/" "tools/godump/" "jdk/ocaml/"]
@@ -1219,6 +1223,15 @@
    :hosts [:stage0] :never-loads [arbace.j2g]
    :inputs [:lib-tools :tools "bin/java-check" "test/java/check.ae" "test/java/ref-jdk26.edn" "test/java/sources.edn"]
    :summary ["^java-check sources|^   (differ|not-own|control)" 6]}
+  ;; the oracle's runner on the frozen JVM (2026-11-30, doc/go/ORACLE.md, "As built: the runner on stage 0"): the same check as
+  ;; the essential oracle-go, its runner the reference's own Arbace (the one that recorded the expected files) in place of
+  ;; stage 0, the same report: a cross-check of stage 0 as the runner's host (a fault of its reader, printer or regex shared with
+  ;; the executable under test would hide itself; oracle-go's read-back of the expected files catches it on their values),
+  ;; by hand at a tag (bin/gate --oracle), on the executable of the checkout's key the last gate built (absent: no identity)
+  {:name oracle-go-jvm :mem-gib 10 :phase :oracle :chain java-oracle
+   :cmd "bin/oracle check \"$GATE_EXE -\" --jvm --timeout 900 --expected test/oracle/known-go-amd64-frozen.edn"
+   :hosts [:prog :frozen :jdk] :never-loads [arbace.j2g] :inputs [:lib-base "bin/oracle" "bin/lib/frozen.bash" "bin/lib/java26.bash" "test/oracle/"]
+   :env ["ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG" "ARBACE_ORACLE_EXPECTED"] :summary ["^== " 3]}
   ;; repr/java's checks on javac's tool executable (JFS9 (a), JN5); its tree checks per corpus (GT5)
   {:name repr-java :heavy true :mem-gib 16 :phase :full :chain java :start-after javac-tool :needs [javac-tool]
    :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" REPR_JAVA_TEST_JOBS=\"$GATE_JOBS\" bin/repr-java check --suite"
@@ -1246,7 +1259,7 @@
    :summary ["^verify:|^jrt-convert:" 2]}
   {:name java-fixtures :mem-gib 2 :phase :full :chain java :needs [javac-tool]
    :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/clojure-tests --java-fixtures verify"
-   :hosts [:javac-prog :stage0 :jdk] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"] :env ["ARBACE_FROZEN_JAVA_HOME"]
+   :hosts [:javac-prog :stage0] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    ;; arbace/lang/: bin/repr-java declarations reads the runtime's Java forms (javac's class path for the fixtures;
    ;; GT7's fix round's audit)
    :inputs [:tools :repr-java :suite "bin/javac-vendor" "test/java-fixtures/provenance.edn" "arbace/lang/"]
@@ -1439,10 +1452,10 @@
     ;; the cover (doc/GATE-DIET-SURVEY.md, "The cover and unit keys", GDS21): in a run where it runs whole, suite-aot-essential is covered: the whole compiled suite holds test/clojure/essential-aot.txt's namespaces and their controls
     :subsumes [suite-aot-essential]
    :cmd "env CLOJURE_TESTS_AOT_EXES=\"$GATE_CACHE/amd64\" REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/clojure-tests --aot -j \"$GATE_JOBS\""
-   :hosts [:gate :stage0 :jdk :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
+   :hosts [:gate :stage0 :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    :inputs [:tools :suite :build :repr-java-checks "arbace/" "test/java-fixtures/provenance.edn" "bin/java-project" "test/java/project.ae"
             "overlay/jdk/javac/variants/SecuritySupport.ae" "overlay/jdk/javac/variants/JdkXmlConfig.ae" "jdk/javac/provenance.edn" "jdk/javac/edge.edn"]
-   :env ["GATE_TEST_JOBS" "ARBACE_FROZEN_JAVA_HOME" "CLOJURE_TESTS_JDK_EXTRA" "CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
+   :env ["GATE_TEST_JOBS" "CLOJURE_TESTS_JDK_EXTRA" "CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
    :summary ["TOTAL|regressions|^levels:" 3]}
   ;; CDR16 (a) (the user, 2026-11-23; doc/CLOJURE-DESIGN-REVIEW.md): the eval level's java.xml rows, test/clojure/jdk-extra/
   ;; namespaces.txt's, on the extended test executable (bin/clojure-tests --jdk-extra-build's, the one suite-aot compiles on:
@@ -1450,10 +1463,10 @@
   ;; suite-go, on the test build alone, skips them (test/clojure/jdk-extra/eval-plain.edn)
   {:name suite-go-xml :heavy :inner :mem-gib 24 :phase :full :chain go :needs [go-build javac-tool suite-aot]
    :cmd "env CLOJURE_TESTS_AOT_EXES=\"$GATE_CACHE/amd64\" REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/clojure-tests --jdk-extra-build && env CLOJURE_TESTS_GO=\"$GATE_TESTS\" CLOJURE_TESTS_GO_EXTRA=.tmp/clojure-tests/jdk-extra/eval-build/arbace-tests-extra bin/clojure-tests -j 2 $(grep -v '^#' test/clojure/jdk-extra/namespaces.txt)"
-   :hosts [:gate :prog :stage0 :jdk :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
+   :hosts [:gate :prog :stage0 :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    :inputs [:tools :suite :build :repr-java-checks "arbace/" "bin/java-project" "test/java/project.ae"
             "overlay/jdk/javac/variants/SecuritySupport.ae" "overlay/jdk/javac/variants/JdkXmlConfig.ae" "jdk/javac/provenance.edn" "jdk/javac/edge.edn"]
-   :env ["ARBACE_FROZEN_JAVA_HOME" "CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
+   :env ["CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
    :summary ["TOTAL|regressions|REGRESSION" 3]}
   ;; since 2026-11-10 (doc/go/BUILD.md, "Java sources by module") java-project's Java sources read by repr/java on
   ;; javac's tool (bin/java-project read), so javac-tool too

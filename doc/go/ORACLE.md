@@ -19,8 +19,8 @@ Under `test/oracle/`:
 | classes | `classes/*.ae` | operation scripts on the runtime's classes, by reflection | 8,943 steps, 18 files |
 | regex | `regex/*.ae` | patterns × flag sets × inputs for `java.util.regex` | 1,233 patterns × flag sets, 11,682 inputs, 11 files |
 
-and `driver.ae` (sent to the implementation under test), `runner.ae` (the runner, on the JVM
-Arbace), `harvest.ae` (the harvest), and the recorded results in `expected/<part>/<file>.edn`,
+and `driver.ae` (sent to the implementation under test), `runner.ae` (the runner: its check on
+stage 0 since 2026-11-30, "As built: the runner on stage 0" below; its record on the frozen JVM Arbace), `harvest.ae` (the harvest), and the recorded results in `expected/<part>/<file>.edn`,
 one per source file. Expected files total 5.8 MB (forms 1.7 MB, classes 2.5 MB, regex 1.6 MB).
 Counts and sizes as of 2026-10-10 (after `gosec`): 22,118 cases in all; 22,558 on 2026-10-15
 (the expected files' `:count`s: forms 9,193, harvest 3,189, classes 8,943, regex 1,233).
@@ -230,8 +230,8 @@ all matched by the rule; `bin/oracle check jvm` matches all cases with none of t
 
 ### The reference: the frozen jar
 
-Since standalone S4 the JVM Arbace the runner runs on, and that `record` and `check jvm` use,
-is the frozen one alone (the survey's D4; [../STANDALONE-NOTES.md](../STANDALONE-NOTES.md), "S4:
+Since standalone S4 the JVM Arbace the runner records on (and checks on until 2026-11-30; since, with
+`check --jvm`), and that `record` and `check jvm` use, is the frozen one alone (the survey's D4; [../STANDALONE-NOTES.md](../STANDALONE-NOTES.md), "S4:
 the oracle's reference", "S4: the JVM removed"): the jar of the frozen branch's last release
 (`ARBACE_ORACLE_TAG`, default `arbace-for-java-26-v4`), built once from its tag into
 `.tmp/oracle-frozen/` and checked against `test/oracle/frozen-jar.sha256`, run by `java` alone
@@ -248,6 +248,44 @@ The expected files were recorded from v4 at S4 (SA60): the cases where main had 
 are v4's, and the Go build's reference of known mismatches, `test/oracle/known-go-amd64-frozen.edn`,
 records them with their reasons (the gate's reference since S4; `known-go-amd64.edn`, against
 main's JVM, is gone); the noisy cases keep their stable values (below).
+
+### As built: the runner on stage 0
+
+2026-11-30 (branch `jvm-free-1130`; the user's direction that the gate's own checks start no JVM, the
+frozen jar staying the reference that records, as `bin/j2g-edge verify` on branch `j2g-edge-own-1130`):
+`bin/oracle check IMPL` runs the runner on stage 0, the tools' Go host (`bin/lib/host.bash`'s
+`arbace_host_exe`), with `ARBACE_PATH` the checkout's `test/` alone, as `bin/diffcheck` has run it
+since F2 (the embedded `arbace.*` namespaces are stage 0's; the runner reads no file of `arbace/`).
+The runner is the same code on both hosts (`test/oracle/runner.ae`): it reads the expected files,
+starts `IMPL` once per corpus file (`ProcessBuilder`, `bash -c`, a fixed thread pool), reads the
+`@@oracle` records it prints, normalizes them (regexes) and compares them as printed (`canon`, the
+driver's `emit`); a known mismatch's `:got` is a digest of that text (`String.hashCode`). Where the
+two hosts could differ is the host's own reader, printer and regex engine: a host that read two
+different texts to one value, or printed a value otherwise, could equate what differs, and stage 0 is
+an older build of the runtime under test, so a fault common to both would hide itself. Hence check,
+on either host, first reads and prints back every expected file it checks (`expected-text`, as
+`record` wrote it on the frozen JVM) and requires the file byte for byte: `== the runner reads and
+prints back N of the N expected files checked byte for byte`, else an error per file and the exit
+status 1 (all 86 files, 6 MB, 6 s on stage 0, beside the runs). The expected files hold every
+value the comparison sees on the reference's side, so on them stage 0's reading and printing is the
+reference's. Its negative control: a value spelt otherwise but read alike (`"\u0032.0"` for `"2.0"`
+in `expected/forms/numbers.edn`) fails it.
+
+`check --jvm` runs the runner on the frozen JVM as before (`bin/lib/frozen.bash`), the same report:
+the oracle tier's step `oracle-go-jvm` (`bin/gate --oracle`, by hand at a tag), a cross-check of
+stage 0 as the runner's host on the actual records too. `check jvm` (the frozen jar under test)
+needs the jar but runs the runner on stage 0 unless `--jvm`. `record` and `harvest` stay on the
+frozen JVM: the reference. The essential step `oracle-go` is on `:prog :stage0` (no `:frozen`, no
+`:jdk`, none of the frozen jar's variables).
+
+Proofs at the branch (the gate's executable `5d15493d06c8`, next's): the stage-0 runner and the JVM
+runner over the same corpora, the report and `.tmp/oracle/check.txt` identical but for the times
+(forms/security, forms/collections, classes/Strings, regex/basics: 1,543 of 1,544, the known
+security.ae:172 as recorded, the control differing); classes and regex whole on stage 0 (10,176 of
+10,176); the known file unchanged; `test/oracle/list-test.bash` on stage 0 (7 of 7); the control
+compared with itself (control-1's reference set to its subject) fails the run, `control passed`, exit
+1; `strace -f -e trace=execve` of a check: no `java`. The whole check on both runners (every corpus,
+every case) is owed to the night after the consolidation gate.
 
 ## Formats
 

@@ -2,19 +2,24 @@
 # The differential oracle for Arbace on Go (B1a, doc/go/ORACLE.md): corpora of forms, class
 # scripts and regex cases under test/oracle/, their expected results recorded from the frozen
 # JVM Arbace (below) in test/oracle/expected/, and a runner that checks any implementation
-# against them. The runner (test/oracle/runner.ae) runs on the frozen JVM Arbace; each corpus file is one run of the implementation, fed the driver
-# test/oracle/driver.ae and then the cases on its standard input.
+# against them. The runner (test/oracle/runner.ae) checks on stage 0, the tools' Go host (bin/lib/host.bash's
+# arbace_host_exe; since 2026-11-30, doc/go/ORACLE.md, "As built: the runner on stage 0"), and records on the frozen
+# JVM Arbace; each corpus file is one run of the implementation, fed the driver test/oracle/driver.ae and then the cases
+# on its standard input.
 #
 # Usage: bin/oracle record [-j JOBS] [--timeout S] [--goi IMPL] [SEL...]
 #            regenerate the expected files from the frozen JVM Arbace (and its JDK, for regex);
 #            the output is byte-identical across runs (but for the noisy cases, ORACLE.md); the
 #            files of Go forms (their first line ";; oracle: recorded by goi", forms/go.ae) from
 #            the Go build IMPL with --goi, reviewed (doc/go/GOI-SPEC.md S54), else skipped
-#        bin/oracle check IMPL [-j JOBS] [--timeout S] [--expected FILE | --write-expected FILE]
+#        bin/oracle check IMPL [--jvm] [-j JOBS] [--timeout S] [--expected FILE | --write-expected FILE]
 #                         [--exclude PART]... [--only FILE] [SEL...]
 #            run the expected files against IMPL, a shell command that evaluates the forms on
 #            its standard input as `arbace.main -` does and lets them print to its standard
-#            output; `jvm` stands for the frozen jar's `arbace.lang.Main -`. Reports the mismatches (all of them in
+#            output; `jvm` stands for the frozen jar's `arbace.lang.Main -`. The runner runs on stage 0
+#            (no JVM unless IMPL is jvm; it first reads and prints back each expected file checked, byte for
+#            byte, its reader and printer the reference's on them); --jvm runs it on the frozen JVM instead
+#            (the oracle tier's oracle-go-jvm, the same report). Reports the mismatches (all of them in
 #            .tmp/oracle/check.txt); exit status 0 when every case matches, or with
 #            --expected FILE when the mismatching cases are exactly those FILE records (a
 #            reference of known mismatches with their reasons, e.g. test/oracle/known-go-amd64-frozen.edn)
@@ -82,24 +87,48 @@ if [ "${1:-}" = ids ]; then
   done
   exit 0
 fi
-. bin/lib/frozen.bash
+cmd=${1:-}
+case $cmd in
+  record|check|harvest) shift ;;
+  *) sed -n '10,53p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+# check: the runner on stage 0 (2026-11-30), unless --jvm; IMPL (its first operand) jvm needs the frozen jar all the same
+runner=stage0 impl= args=()
+if [ "$cmd" = check ]; then
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --jvm) runner=jvm ;;
+      -j|--timeout|--expected|--write-expected|--exclude|--goi|--only) args+=("$1" "${2:-}"); shift ;;
+      *) [ -z "$impl" ] && impl=$1; args+=("$1") ;;
+    esac
+    shift
+  done
+  set -- "${args[@]}"
+fi
 case ${ARBACE_ORACLE_REF:-frozen} in
   frozen) ;;
   *) echo "bin/oracle: the reference is the frozen jar only since S4 (ARBACE_ORACLE_REF=$ARBACE_ORACLE_REF)" >&2; exit 2 ;;
 esac
+if [ "$cmd" = check ] && [ "$runner" = stage0 ] && [ "$impl" != jvm ]; then
+  # no JVM: the runner's namespaces from test/ alone (ARBACE_PATH: the embedded arbace.* are stage 0's, as diffcheck's)
+  . bin/lib/host.bash
+  exe=$(arbace_host_exe) || exit 1
+  ARBACE_PATH=$root/test exec "$exe" -m oracle.runner check "$@"
+fi
+. bin/lib/frozen.bash
 jar=$(frozen_jar) || exit 1
-view=$(frozen_view test) || exit 1
 # as Arbace's jar ran: compact object headers; the reference keeps its messages under load
 # (runner.ae's default-impl)
 export ARBACE_ORACLE_JVM="java -XX:+UseCompactObjectHeaders -XX:-OmitStackTraceInFastThrow -cp $jar arbace.lang.Main -"
+if [ "$cmd" = check ] && [ "$runner" = stage0 ]; then   # check jvm: the frozen jar under test, the runner on stage 0
+  . bin/lib/host.bash
+  exe=$(arbace_host_exe) || exit 1
+  ARBACE_PATH=$root/test exec "$exe" -m oracle.runner check "$@"
+fi
+view=$(frozen_view test) || exit 1
 jvm() { java -XX:+UseCompactObjectHeaders -cp "$jar:$view:$root/test" arbace.lang.Main "$@"; }
-cmd=${1:-}
-case $cmd in
-  record|check) shift ;;
-  harvest)
-    shift
-    suite=${1:-$root/.tmp/clojure-tests/go/suite}
-    jvm -m oracle.harvest "$suite"; exit ;;
-  *) sed -n '8,36p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
-esac
+if [ "$cmd" = harvest ]; then
+  suite=${1:-$root/.tmp/clojure-tests/go/suite}
+  jvm -m oracle.harvest "$suite"; exit
+fi
 jvm -m oracle.runner "$cmd" "$@"
