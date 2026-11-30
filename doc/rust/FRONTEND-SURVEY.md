@@ -6609,6 +6609,24 @@ Left:
 - MAX_LEN_UTF8 as an array length outside char/methods.rs's run.
 - align_to_offsets' inline const.
 - The escape constants.
+
+#### Slice 13c's end (2026-11-30, after the suspension)
+
+The main line's 13945815d (std's slice 14 WIP, 600d's e557d23c7, the host's C3 and 91f58f03a restored) was measured once: core
+and alloc re-exported with --add (core 2 bodies), their rounds (each converged in its first round), lib-unit own and own-std.
+
+| unit | 013260606 + 13c's fixes | 13945815d |
+|---|---|---|
+| core L2 | 513 of 554 | 513 of 554 |
+| core items | 264 of 275 | 265 of 275 |
+| alloc L2 | 268 of 275 | 268 of 275 |
+| alloc items | 23 of 25 | 25 of 25 |
+
+The four slice_index_fail `do_panic#N` runtimes are equal. abort.rs is at 3,252 rustc's of 8,935 (core 62 -> 57), eval/std.rs
+at 3,843 (3,850). The own tree has 5,825 own defines, read back equal; both controls differ. No L2 symbol equal on 013260606
+was lost. abort.rs's blockers (core: 32 differ, 12 refused, 13 absent; alloc: 7 differ) are in the agent's blockers-s13e.tsv.
+inline-keys --record: core +16 keys (Filter::count's and Map::fold's chains, the four do_panic#N), alloc unchanged.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

@@ -25995,3 +25995,19 @@ Checks, once each: the controls differ, nothing equal was lost, own read back eq
 
 Left for 600c: the core and alloc instances in our units, with counts in the survey's "Slice 14d". For the main line: gimli's
 abbrev::new needs core's share-generics instance of assert_failed::<u64, u64> (lib-unit binds no mono/*upstream*).
+
+## 2026-11-30 — Rust C6: slice 13c's end, core's and alloc's units on the merged line (queue 600c, VM)
+
+The VM was suspended before slice 13c's last round (2026-11-29). On resuming, the branch 600c-core-alloc was fast-forwarded to
+the main line's 13945815d: std's slice 14 WIP merged with 600c's c6cfa1baa, 600d's e557d23c7, the host's C3 6dd940482 (mono.ae
+5c3269c07) and 91f58f03a restored after the merge. Shared code had moved since c6cfa1baa, so core and alloc were re-exported
+(--add) before the rounds, rather than resuming the interrupted rounds on stale exports.
+
+Done, once each: the exports (core 2 bodies added), core's rounds (no new key in round 1), alloc's rounds (likewise), the
+compares, lib-unit own, own-std over the 74 cases, blockers.ae for abort.rs and inline-keys --record for core and alloc.
+
+Numbers: core L2 513 of 554 and items 264 -> 265 of 275; alloc L2 268 of 275 and items 23 -> 25 of 25. The four
+slice_index_fail do_panic#N runtimes are equal. abort.rs went 3,259 -> 3,252 of 8,935 (core 62 -> 57) and eval/std.rs 3,850 ->
+3,843. The own tree has 5,825 own defines. Both controls differ, and no L2 symbol that was equal on 013260606 was lost
+(compared with the s13a compare logs). test/rust/front/lib-unit-core-keys.txt gains 16 keys; alloc's is unchanged.
+
