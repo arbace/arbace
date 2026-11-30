@@ -26058,3 +26058,21 @@ Numbers (s14a, one run): core L2 513 -> 760 of 848 equal (the union targets: 554
 3,385, abort.rs 3,252 -> 3,250. The own tree has 6,137 own defines. The controls differ, and nothing equal was lost. inline-keys
 --record: core +118 keys and num-{impl#11}-leading_zeros (hashbrown's, by hand); alloc +1. No gate.
 
+## 2026-11-30 — Rust C6: slice 14c's second half, core and alloc after the alias bound, core-attrs and the extras (queue 600c, VM)
+
+These commits followed slice 14c's first measure. Their causes are in the survey's "Slice 14c".
+- 600e's Cow::deref finding: typeck now prefers a projection's alias bound over impls, as select.rs'
+  assemble_candidates_from_projected_tys does. It takes the bound from std's interface, or from a local associated type's
+  item bounds when alloc itself is being built: that second case was a follow-up commit, after the first re-export still
+  showed the blanket impl.
+- core-attrs gains the files that use forward_ref_binop and forward_ref_unop, for the track_caller location argument.
+- Two more silent keys: ops/try_trait.rs in the extras (the main agent's 43ecb91f5) and `Self::Int::ZERO`.
+
+The alternative to re-exporting alloc whole was dropping only the three Cow entries and re-adding them. alloc's export is
+whole by design, so it was re-run. The s14c run's tail was restarted by hand (s14c-tail.sh) after f17b54406, so that alloc's
+export took the fix.
+
+Numbers (s14c, one run): core L2 795 of 891, items 269 of 275; alloc L2 354 of 368, items 25 of 25. eval/std.rs 3,542 -> 3,491
+(core 186 -> 150), intrinsics.rs 3,304, vectors.rs 3,363, abort.rs 3,248. The own tree has 6,189 own defines. The controls
+differ, and nothing equal was lost. inline-keys --record: core +28 keys. No gate.
+

@@ -6664,6 +6664,39 @@ threads.rs 3,687 -> 3,672, unwind.rs 3,296 -> 3,287, panics.rs 3,289 -> 3,278, a
 defines (it had 5,825). No L2 symbol that was equal before was lost, and every control differs. Core's fourth round still wanted
 9 keys.
 
+After s14a, these commits, each one change:
+- f99be1336 core_check: native-iface writes a crate-private static's type.
+- 55b979d3d and f17b54406 typeck: the alias bound candidate before impls, from std's interface and from a local associated
+  type's item bounds. Alloc's Cow::deref now calls `<<B as ToOwned>::Owned as Borrow<B>>::borrow`, 600e's finding.
+- 63a7850af codegen: the carrying_mul_add and disjoint_bitor intrinsics.
+- 3a0012605 build_run: a generic impl's associated constant whose body names no parameter (escape's LITERAL_ESCAPE_START).
+- 67cf0203b typeck: `Self::Int::ZERO` through a projection's bounds.
+- eecaf6aac core-attrs.txt: ops/bit.rs, num/nonzero.rs and num/saturating.rs, for forward_ref_binop's track_caller impls
+  (600e). core-attrs.edn regenerated: 10,117 functions.
+- The extras lines ops/try_trait.rs (43ecb91f5, array's map).
+
+s14b measured core alone. s14c re-exported core with --add and alloc whole, then ran core rounds 4, alloc rounds 1, own and
+own-std:
+
+| unit | s14a | s14c |
+|---|---|---|
+| core L2 | 760 of 848 | 795 of 891 |
+| core items | 267 of 275 | 269 of 275 |
+| alloc L2 | 339 of 351 | 354 of 368 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+eval/std.rs went 3,542 -> 3,491 (core 186 -> 150), intrinsics.rs 3,330 -> 3,304, vectors.rs 3,385 -> 3,363, abort.rs 3,250 -> 3,248.
+The own tree has 6,189 own defines. No L2 symbol equal at s14a was lost, and every control differs. Keys: core +28.
+
+Left:
+- map_fold's returned closure is laid out i64 where rustc's is void: the instance's opaque `impl FnMut` return is not revealed to
+  its zero-sized closure in mono's layout (Filter::count, bstr's sum).
+- _fmt_inner: rustc passes `true` to assert_unchecked's precondition_check, we pass the comparison.
+- FloatExt::integer_decode: `.cast()` on a projection expression has no callee.
+- _mm_pause: stdarch's macro files are not in core's index.
+- HEX_DIGITS, SKIP_BYTES and align_to_offsets' inline const are left unevaluated.
+- The backtrace crates' alloca-order differs, which 600e's baba02730 should take.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
