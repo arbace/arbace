@@ -26090,3 +26090,43 @@ Numbers (s14a, one run): core L2 513 -> 760 of 848 equal (the union targets: 554
 3,385, abort.rs 3,252 -> 3,250. The own tree has 6,137 own defines. The controls differ, and nothing equal was lost. inline-keys
 --record: core +118 keys and num-{impl#11}-leading_zeros (hashbrown's, by hand); alloc +1. No gate.
 
+
+## 2026-11-30 — Rust C6: slice 15, std's rounds on the union targets (queue 600, VM)
+
+On the coordinator's merge of 600c's 1c96b3040 (245726d7e). That merge brought the union targets: 600f's 210b55843, the content of
+f669c6e9a.
+Shared commits:
+- ba125a5e9 typeck.ae: the method probe proves an impl's clauses on a parameter by the parameter environment alone
+  (`*strict-params*`, as consider_probe evaluates the impl's nested obligations). gimli's `self.find` on `&mut Self` is
+  Reader::find, not `<&mut R as Iterator>::find`.
+- c9e9e2ef6 passes.ae: a closure's FnOnce shim (ClosureOnceShim) keeps its cleanup blocks whether or not the closure needs drop.
+  rustc's build_call_shim adds them, and its IR keeps them unreachable after a nounwind call.
+- 43ecb91f5 lib-unit-iface-extra.txt: ops/try_trait.rs, for 600c.
+- Not applied: the staged mono.ae edit for a multi-variant scalar-pair enum. 600e's 277b6a4ac is the same fix, and it comes with
+  600e's line.
+The keys:
+- std's item keys were rebuilt over the union, with `lib-unit keys std intrinsics panics std threads unwind vectors`: 385 items
+  (+60: thread, sync::{mpmc, barrier, nonpoison}, futex parking, time). This is the cache's std-keys.txt. The committed wanted
+  list does not hold these items, so a fresh export needs that `keys` line, with threads among the samples.
+- Exports: core --add (132 bodies), alloc (413), gimli whole (372, for the typeck change), std whole in round 1 (778 bodies, the
+  same 3 refused).
+Rounds (s15/go.sh, on the union targets, without the heavy lock from round 6's compare on): built 5,646, 5,843, 5,954, 5,990,
+5,996, 5,999. They converged with 9 wanted.
+Compare:
+- L2: 5,497 of 6,028 equal (slice 14: 5,048 of 5,544); 397 differ, 134 refused.
+- Items: 341 of 385 equal; 25 differ, 18 refused, 1 no-symbol.
+- The crossed control differs.
+Checks, once each:
+- own: 7,738 own defines (was 7,238), read back equal, and both controls differ.
+- own-std: own-std-std12.tsv, 74 cases, none all own.
+- `inline-keys --record`: std +32, core +34, alloc +17, gimli +10; addr2line and object are unchanged.
+Numbers:
+- abort.rs went 1,823 -> 1,784 rustc's of 8,935 (std's units 1,001 -> 962).
+- eval/std.rs went 2,429 -> 2,282 of 9,651 (std 1,116 -> 969).
+- eval/threads.rs went 2,257 -> 1,883 (std 1,405 -> 1,031). It is now 600g's.
+Partition is still refused: 12 instances, "no callee for const ...partition::<T, F>::{constant#0}". The call's operand is a
+generic inline constant of fn-pointer type. Two ways were considered:
+- (a) CTFE of a generic inline constant at the instance: the export of `partition::{constant#0}` and inst_partition,
+  eval-promoted's branches, size_of and ReifyFnPointer, and the value turned into a fndef operand at reprint.
+- (b) an inline-const rule like needs_drop's and TypeId::of's: inst_partition's choice by size_of::<T>() <= 96.
+Left to the next slice. rustc's IR calls the chosen partition_* instance directly, with no call attributes.
