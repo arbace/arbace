@@ -6755,6 +6755,61 @@ Left:
 - From 600g: core's Zip specialization (ZipImpl's builtin candidate) and TypeId::of::<Box<dyn Any + Send>>'s inline const.
 - _mm_pause (stdarch's macros).
 
+### Slice 16c: trait constants at a concrete type, DECIMAL_PAIRS, LITERAL_ESCAPE_START, Zip's ZipImpl (queue 600c)
+
+Branch 600c-core-alloc on b82709ad3 (slice 15c's end), with 600g's bd25f23cc cherry-picked (fb35108d3: an associated constant
+through a type-relative path, alloc's SpecFromIterNested::from_iter). The fixes, each its own commit:
+- d4f874370 typeck, mono, build_run, core_check: a library trait's associated constant at a concrete type, `<f64 as
+  Float>::BITS`. mono/resolve-assoc-const resolves it as resolve_associated_item does for CTFE (typeck's resolve-assoc-fn now
+  takes a library trait's AssocConst by the interface's kinds): the impl's constant, or the trait's default value. build_run's
+  eval-assoc-const evaluates either (the default at the instance's arguments: `SIG_BITS = Self::SIG_TOTAL_BITS - 1`, resolved
+  in turn) under `*resolve-const*`, bound beside `*resolve-call*`. A constant or const fn the export lacks is logged `lib-unit
+  const wanted` (LOG2_10, pow2_to_pow10, ilog10). core_check's export-consts exports a local trait constant's default value and
+  its impls' constants when a body names it at arguments, seven levels deep (EXP_BIAS's chain).
+- ca9e6ebcc build_run: a library static holding pointers by CTFE. eval-static-body evaluates a byte string's allocation into
+  the relocation's value; static-value keeps such relocations (it refused any) and marks a non-mut static of a Freeze type (by
+  its form) `:constant`; static-ptr lays the nested allocation out and the static `internal constant`, whose load the clone's
+  InstSimplify (b21ff0a6f) folds: DECIMAL_PAIRS in _fmt_inner and enc_16lsd.
+- 844cef752 core_check, build_run: an inherent impl's constant named at its impl's arguments exported (escape's
+  `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START`, its arguments typeck's inference variables); sized-const-eval's test
+  "the body names no parameter" now also reads a named constant's :nc.
+- d67bf0c83 typeck: concrete-impls takes a trait argument the export left an inference variable (`<Zip<A, B> as ZipImpl<_,
+  _>>::next` in Zip's Iterator::next) as a fresh variable of the solver, which the impls' headers bind. std's build found no
+  impl ("a builtin candidate (ZipImpl for :adt)", 600g's threads.rs); core's instances were equal before and stay so. Not
+  probed in std (600g's or the main line's next std rounds).
+
+The cache: the 8 core entries naming a trait constant at parameters (integer_decode, dec2flt's fast path, compute_float,
+biased_fp_to_float, zip's nth, swizzle's resize, fmt::{impl#23}) and the 4 naming LITERAL_ESCAPE_START or simd's LEN were
+dropped and re-exported (backup q600c/bak/native-core-items-pre-s16.edn).
+
+Measured once (s16): export core --add (4), export alloc --add, core rounds 3 (round 3 wanted no new key), alloc rounds 1, own,
+own-std:
+
+| unit | s15a | s16 |
+|---|---|---|
+| core L2 | 896 of 925 | 906 of 926 |
+| core items | 269 of 275 | 270 of 275 |
+| alloc L2 | 365 of 368 | 365 of 368 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+Per eval case, rustc's defines: eval/std.rs 3,379 -> 3,368 (core 49 -> 38), intrinsics.rs 3,222 -> 3,215 (core 31 -> 24),
+vectors.rs 3,281 -> 3,277 (core 30 -> 26), abort.rs 3,211 -> 3,209. The 74 cases' sum went from 236,314 to 236,070. The own
+tree has 6,312 own defines (it had 6,301); both controls differ (the statics' control now swaps DECIMAL_PAIRS). Nothing equal
+at s15a was lost and no key was lost; `inline-keys --record`: core +5 (LOG2_10, pow2_to_pow10, ilog10, checked_ilog10,
+parse_long_mantissa's closure), alloc unchanged.
+
+Left:
+- dec2flt's try_fast_path calls `fpu_precision::set_precision::<f64>` by its path, not its instance's symbol; float_parse's
+  from_str waits for it (dec2flt's inline(always) callee).
+- HEX_DIGITS (`*b"..".as_ascii().unwrap()`: CTFE of as_ascii, unwrap and a deref copy) and flt2dec::MAX_SIG_DIGITS as a repeat
+  count.
+- PadAdapter::wrap's closure: "store of a scalar from a pair", the `&mut dyn Write` stored into a place laid out as a thin
+  pointer (PadAdapter's field `buf` by its interface type, unconfirmed).
+- compute_product_approx's `<{unknown} as Index<usize>>`: overlapping impls, none the most specialized.
+- TypeId::of::<Box<dyn Any + Send>>'s inline const (a TypeId's hash: the record's value, not computed).
+- The allocas of bstr's fmt, Result::expect, parse_long_mantissa's closure and maybe_dangling::new (600e's class); the
+  NeverShortCircuit family (array::try_map, ControlFlow::branch and from_residual).
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

@@ -26111,3 +26111,30 @@ eval/std.rs 3,491 -> 3,379 rustc's defines (core 150 -> 49), intrinsics.rs 3,304
 own tree has 6,301 own defines. Nothing equal or keyed was lost, and both controls differ. inline-keys --record: core +19.
 No gate. The run was taken under bin/heavy-lock; from the next run on lib-unit work runs unlocked at 2 jobs (the coordinator's
 rule change).
+
+## 2026-11-30 — Rust C6: slice 16c, core and alloc: trait constants at a concrete type, DECIMAL_PAIRS, ZipImpl (queue 600c, VM)
+
+What was done: 600g's bd25f23cc was cherry-picked (fb35108d3). Four changes followed, each its own commit, named in the
+survey's "Slice 16c": d4f874370 (typeck, mono, build_run, core_check: `<f64 as Float>::BITS` and the trait's default values
+evaluated as CTFE resolves them, resolve_associated_item at the instance's arguments), ca9e6ebcc (build_run: a library static
+holding pointers by CTFE, laid out `internal constant` when it is not mut and its type is Freeze by its form, as
+codegen_static does; DECIMAL_PAIRS' load then folds), 844cef752 (core_check, build_run: an inherent impl's constant named at
+inference-variable arguments exported, LITERAL_ESCAPE_START), d67bf0c83 (typeck: concrete-impls replaces a stale inference
+variable among a trait's arguments with a fresh one, `<Zip<A, B> as ZipImpl<_, _>>`). Sources: rustc-1.99.1's
+rustc_ty_utils/instance.rs (resolve_associated_item), rustc_codegen_llvm/consts.rs (codegen_static's constness), library/core
+src/num/imp/traits.rs, dec2flt/mod.rs, fmt/num.rs, escape.rs, iter/adapters/zip.rs.
+
+Alternatives considered:
+- For the trait constants, folding them in core_check at export time per impl. That was rejected: the generic bodies name
+  `<Self as Float>::C` and only the instance knows Self; the run resolves it as rustc's CTFE does.
+- For the default values' constants in other modules (Lemire's, Float's in another file), exporting every module's constants.
+  That was rejected for the wanted mechanism the rounds already use (`lib-unit const wanted`), which exported 6 bodies here.
+- For the statics' constness, a Freeze query through mono's layout. Rejected for now: a type's form decides the cases met
+  (references, scalars, arrays); an ADT stays writable as before.
+- For Zip, making typeck's selection bind the trait's arguments in the generic body. Left: the instance's resolution is where
+  the impls' headers are concrete, and core's instances were already equal.
+
+Numbers (s16, one run): core L2 896/925 -> 906/926 equal, items 269/275 -> 270/275; alloc unchanged (365/368, 25/25). Per case:
+eval/std.rs 3,379 -> 3,368 rustc's defines (core 49 -> 38), intrinsics.rs 3,222 -> 3,215 (core 31 -> 24), vectors.rs 3,281 ->
+3,277 (core 30 -> 26), abort.rs 3,211 -> 3,209. The 74 cases' sum went from 236,314 to 236,070; the own tree has 6,312 own
+defines. Nothing equal or keyed was lost, and both controls differ. inline-keys --record: core +5. No gate.
