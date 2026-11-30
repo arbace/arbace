@@ -745,10 +745,28 @@
                                       :when (= p sad)
                                       b bs :when (= 'proj (head b))]
                                   [:proj (nth b 1) (mapv c/sty->ty (nth b 2)) (c/sty->ty (nth b 3))])))]
-              (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
-                               (let [cl (erase (c/subst cl (vec sargs))) s (snapshot)]
-                                 (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
-                    bounds))
+              (or (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
+                                   (let [cl (erase (c/subst cl (vec sargs))) s (snapshot)]
+                                     (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
+                        bounds)
+                  ;; (queue 600c: else the projection clauses of the trait bounds' supertraits, every level, as elaborate.rs
+                  ;; does: `<<Self as Float>::Int as BitAnd>::Output` under `type Int: Int`, Int's `BitAnd<Output = Self>`)
+                  (let [tbs (vec (for [cl (if (number? sad)
+                                            bounds
+                                            (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
+                                                       b bs :when (= 'trait (head b))]
+                                                   [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))
+                                       :when (= :trait (first cl))]
+                                   (erase (c/subst cl (vec sargs)))))]
+                    (loop [todo tbs seen #{} n 0]
+                      (when (and (seq todo) (<= n 8))
+                        (let [sups (mapcat #(trait-supers (second %)) todo)]
+                          (or (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
+                                               (let [s (snapshot)]
+                                                 (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
+                                    sups)
+                              (let [seen (into seen todo)]
+                                (recur (vec (distinct (remove seen (filter #(= :trait (first %)) sups)))) seen (inc n))))))))))
       (:opaque :ext-opaque) (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl))) (nth cl 3))) (opaque-clauses self))
       nil)))
 
@@ -1004,7 +1022,14 @@
                    (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
                               b bs :when (= 'trait (head b))]
                           [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))]
-      (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl)))) (erase (c/subst (second (second cl)) (vec sargs))))) bounds))))
+      (or (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl)))) (erase (c/subst (second (second cl)) (vec sargs))))) bounds)
+          ;; (queue 600c: else through the bounds' supertraits, every level, as elaborate.rs does: FloatExt::integer_decode's
+          ;; `bits & Self::EXP_MASK` on `<Self as Float>::Int` under `type Int: Int`, Int's `BitAnd<Output = Self>`)
+          (loop [todo (vec (for [cl bounds :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) seen #{} n 0]
+            (when (and (seq todo) (<= n 8))
+              (or (some (fn [cl] (when (= tr (first (second cl))) (second (second cl)))) todo)
+                  (let [seen (into seen todo)]
+                    (recur (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo))))) seen (inc n))))))))))
 
 (defn- alias-implements?
   "An alias self type's item bounds name the trait: a projection's (the crate's associated type's bounds, std's from
