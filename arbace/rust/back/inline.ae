@@ -39,6 +39,19 @@
   [x k]
   (let [v (vec x) i (.indexOf ^java.util.List v k)] (when (>= i 0) (nth v (inc i) nil))))
 
+(def ^:dynamic *const-globals*
+  "queue 600c: within inline-module, {SYMBOL [TYPE VALUE]} of the module's constant globals with a definitive initializer (an
+  internal `constant`), whose loads in a clone InstSimplify folds (const-globals)"
+  nil)
+
+(defn const-globals
+  "queue 600c: GLOBALS' (llvm/global forms) constant ones with an initializer, for *const-globals*: {SYMBOL [TYPE VALUE]}"
+  [globals]
+  (into {} (for [g globals :when (and (seq? g) (= 'llvm/global (first g)))
+                 :let [[_ sy ty v] g] :when (and (not (keyword? v)) (some? v) (true? (kv-after g :constant))
+                                                 (not (#{:external :extern_weak} (kv-after g :linkage))))]
+             [sy [ty v]])))
+
 (def ^:dynamic *useq*
   "rust-c6c: within inline-module, an atom counting the call instructions' creation: each call or invoke carries `:useq N` (its
   place in its callee's use list, LLVM's newest first: Value::users), a clone's calls and an invoke made of a call fresh numbers"
@@ -259,6 +272,14 @@
               (when (and (symbol? x) (seq? e) (= 'zext (first e)))
                 (let [[_ zty zx zto] (remove keyword? e)]
                   (when (and (= zto fty) (= zty tty)) zx))))
+            ;; queue 600c: simplifyLoadInst's ConstantFoldLoadFromConstPtr: a load from a constant global the module defines
+            ;; (*const-globals*), of its own type, is its initializer: an inlined write_quad's `&DECIMAL_PAIRS[..]` is the
+            ;; static's pointer to its bytes (std's IR's _fmt_inner), the caller's own loads kept
+            load
+            (let [[_ ty [pty p]] (remove keyword? o)]
+              (when (and *const-globals* (= 'ptr pty) (symbol? p) (= "g" (namespace p)) (not (some #{:volatile} o)))
+                (when-let [[gty v] (get *const-globals* p)]
+                  (when (= gty ty) v))))
             ;; queue 600c: simplifyICmpWithConstant's unsigned range of the left operand (computeConstantRange's
             ;; setLimitsForBinOp: `urem X, C` [0, C), `and X, C` [0, C], `lshr X, C` [0, MAX >> C], `udiv X, C` [0, MAX / C]),
             ;; the comparison with a constant true or false over the whole range: an inlined write_quad's
@@ -291,7 +312,7 @@
                     :ne (when (< hi b) 'true)
                     nil))))
             nil))]
-    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub 'sdiv 'udiv 'trunc 'icmp} (opname i)))]
+    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub 'sdiv 'udiv 'trunc 'icmp 'load} (opname i)))]
       (let [o (subst (op-of i) (into {} (for [[k _] @sub] [k (rv k)])))]
         (vswap! defs assoc r o)
         (when-let [v (simplify o)]
