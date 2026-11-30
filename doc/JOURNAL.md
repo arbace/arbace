@@ -28502,3 +28502,20 @@ print the relation, bound a read process at 1.5 GiB, and compare byte for byte t
 jdk/javac/forms'. Run alone (the four round 53 checks extracted, on next's tree with javac's newest tool 732172c4 and
 REPR_JAVA_STALE_OK=1, no tool at the branch's key): 4 of 4 pass, the peak 1,090,876 kB over 17 chunks, the 254 shared forms equal.
 The whole `bin/java-project test` not rerun (the coordinator's next job 1 is that run).
+
+## 2026-11-30 — The jdk round trip on train 14's own tool: java.base's patch chunk 11 fails the same way (a fault of its own, left until after the goal)
+
+Train 14's entry above left the jdk round trip to a run on the train's own javac tool. `bin/repr-java check --jdk --update` over jdk26u's
+68 modules on `gate-exe/javac-732172c4d08fb92a1413` (train-14 at 9242f3ceb, no REPR_JAVA_STALE_OK; 45 min): 67 modules convert, java.base
+fails exactly as on train 12's tool, twice before: patch chunk 11 (`.tmp/repr-java-patch/java.base-11`: java/lang/classfile 47 files,
+java/nio/file 50, sun/security/provider 46) gives 155 javac errors on jdk26u's unmodified sources (javac on Arbace's attribution:
+"cyclic inheritance involving jdk.internal.classfile.impl..." at java/lang/classfile/Annotation.java:69 and CodeBuilder.java:96, "cannot
+find symbol" at CodeBuilder.java:369, 396, 416, java/nio/file/FileTreeWalker.java:69, 233, Files.java:503, and the rest), and 4 files
+fail to convert (Files, StandardWatchEventKinds, AttributedElement: AssertionError in javac_model's method-type?; AnnotationValue: "No
+descriptor for type java.lang.classfile.Annotation"). So it is no stale tool's mismatch but a fault of its own, deterministic (three runs),
+on every tool since at least train 12; test/repr/java/expected/jdk26u.sha256 (last written 2026-10-28, 2a2925fce) stays as it is, the update
+refused by the failure. The reads without javac: 12,730 files, 11,832 native, 898 fallbacks to javac (java.base 133: ":names/type-tree: -" 89,
+":names/hoist: no symbol" 44), many modules over jdk26u-fallbacks.edn's ceilings of 2026-10-28; the same two declines as the Ghidra demo's
+21. No gate step or score reads either record (check --jdk is by hand), so both wait until after the goal. Repro: in a worktree at next,
+`REPR_JAVA_EXE=<a javac tool at its key> bin/repr-java check --jdk java.base` (about 4 min); the logs `.tmp/repr-java-jdk/log/convert-java.base.log`.
+The run's logs kept in the main checkout's `.tmp/keep/train14/` when train 14's worktree goes.
