@@ -259,8 +259,39 @@
               (when (and (symbol? x) (seq? e) (= 'zext (first e)))
                 (let [[_ zty zx zto] (remove keyword? e)]
                   (when (and (= zto fty) (= zty tty)) zx))))
+            ;; queue 600c: simplifyICmpWithConstant's unsigned range of the left operand (computeConstantRange's
+            ;; setLimitsForBinOp: `urem X, C` [0, C), `and X, C` [0, C], `lshr X, C` [0, MAX >> C], `udiv X, C` [0, MAX / C]),
+            ;; the comparison with a constant true or false over the whole range: an inlined write_quad's
+            ;; `assert_unchecked(quad < 10_000)` of the caller's `remain % 10_000` is `true` (std's IR's u128 _fmt_inner)
+            icmp
+            (let [pred (first (filter keyword? (rest o))) [_ ty a b] (remove keyword? o)
+                  bits (when (symbol? ty) (some-> (re-matches #"i(\d+)" (name ty)) second parse-long))
+                  [pred a b] (if (and (integer? a) (not (integer? b)))
+                               [(get {:ult :ugt :ugt :ult :ule :uge :uge :ule :eq :eq :ne :ne} pred) b a]
+                               [pred a b])
+                  e (def-of a)
+                  hi (when (and bits (<= bits 64) (integer? b) (seq? e) (symbol? a))
+                       (let [[eop ety x c] (remove keyword? e) mx (dec (.shiftLeft (biginteger 1) (int bits)))]
+                         (when (and (= ety ty) (integer? c) (not (integer? x)))
+                           (let [c (biginteger c)]
+                             (case eop
+                               urem (when (pos? (.signum c)) (dec c))
+                               and (when (>= (.signum c) 0) c)
+                               lshr (when (< -1 c bits) (.shiftRight mx (int c)))
+                               udiv (when (pos? (.signum c)) (.divide mx c))
+                               nil)))))]
+              (when (and hi (>= b 0))
+                (let [b (biginteger b)]
+                  (case pred
+                    :ult (when (< hi b) 'true)
+                    :ule (when (<= hi b) 'true)
+                    :ugt (when (<= hi b) 'false)
+                    :uge (when (< hi b) 'false)
+                    :eq (when (< hi b) 'false)
+                    :ne (when (< hi b) 'true)
+                    nil))))
             nil))]
-    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub 'sdiv 'udiv 'trunc} (opname i)))]
+    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub 'sdiv 'udiv 'trunc 'icmp} (opname i)))]
       (let [o (subst (op-of i) (into {} (for [[k _] @sub] [k (rv k)])))]
         (vswap! defs assoc r o)
         (when-let [v (simplify o)]
