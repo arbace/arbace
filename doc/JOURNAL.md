@@ -28591,3 +28591,24 @@ bin/crops-score --record: Java's completeness 0.9998 -> 1.0 (--judge --strict 0 
 Left to the consolidation gate: the whole interp and compiled levels (Configuration non-leaf, the LDAP provider in the shipped
 executable and in every program reaching JNDI's lookups), Java's essential subset, goi's, the suite, the diffcheck, javac's tool
 at the branch's javac key (`bin/javac-vendor tool`, check --from: overlay/jdk/variants changed).
+
+## 2026-11-30 — The consolidation's re-seed (seed c8aea390) and C++'s last own read row, limits-initializer1
+
+The user's pre-gate sequence (2026-11-29: "Before the consolidation gate"; 2026-11-30: started without asking once every crop's
+completeness was 1.0, the gate itself essential only), as 2026-11-17's re-seed: a worktree reseed-1130 at next's sources
+(a53c2f839, java-last-1130's sources merged; next's later commits only test/ and doc/), driven by .tmp/goal/reseed-1130.sh:
+G1 the gate's build at its gate_key (gate-exe/5d15493d06c80e720e3f, built for java-last-1130), `bin/arbace-go --fixpoint --g1 G1`
+(G2 by G1, G3 by G2: holds, G2 = G3, 2 h 10 min under the big lock at HEAVY_MEM_GIB=26; a first try at 20 was killed by its cgroup
+cap of 25 GiB while a build's goi table step passed 24.6 GiB: the declaration raised, no other change),
+`ARBACE_SEED_GO_BUILD=target/arbace-go/fixpoint/g3 bin/seed --make` (c8aea39087caf569...), then `bin/seed --verify`: printed again
+at a53c2f839 from the new seed's own stage 0, the same tree and the same archive, stage 0 = G1 = G2 = G3 byte for byte
+(89883e75..., 849,113,248 bytes; 9,700 s). Committed 8334716aa, merged into next 199d62928. Every build since the 11-17 seed paid a
+second j2g pass (the seed's runtime not the checkout's); stage 0 now carries the checkout's runtime, and the namespaces embedded
+since then (C++'s parser, sema and code generator among them) run compiled on stage 0 instead of evaluated from the checkout.
+The first use: limits-initializer1 (gxx-dg/parse), C++'s last read row not judged by Arbace alone (recorded as a timeout past the
+own front end's 300 s: 575 s interpreted at GOMEMLIMIT 2500MiB, doc/JOURNAL.md 2026-11-29, cpp-last-h), read on the new stage 0 by
+`bin/repr-cpp dg --corpus dg-error --front native --only LIST --record` (the one file; the own record's other rows kept): passes by
+its own dg-error lines, own x clang pass/pass, 2 min 5 s in all, peak 2.9 GB. test/cpp/check-dg-own-linux-amd64.edn's row
+:fail "timeout ..." -> :pass "own"; C++'s read stage 4,163 of 4,163 pass rows own (the half credit gone): C++'s independence 1.0
+exactly (test/crops/scores.edn printed 1.0000 before, rounded, and is unchanged). bin/reap --record, bin/crops-score --record (no
+change to either file), --judge --strict 0 problems, records-check 0, markers ok.
