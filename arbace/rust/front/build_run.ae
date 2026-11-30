@@ -239,6 +239,7 @@
     (apply str (repeat (count bytes) "1"))))
 
 (declare iface-const-value eval-local-const slice-len-fn?)
+(declare ^:dynamic *type-layout*)
 (def ^:dynamic *const-call*
   "queue 464 (462-4 (a)): within eval-local-const, a call of a const fn evaluated as CTFE does: (fn [DEF TYPE-ARGS ARG-VALUES])
   its value ({:bytes ..}), else nil (the call refused, as before)"
@@ -256,6 +257,10 @@
   (fn [{:keys [bytes align relocs]}] ALLOC): a nested allocation of the body's data (CTFE's interned memory), its name, for a
   library constant whose value holds pointers (a &str, a &[&str], LocalKey's function pointer, io::const_error!'s
   &SimpleMessage)"
+  nil)
+(def ^:dynamic *alloc-store*
+  "queue 600 (slice 16): within eval-const-whole, an atom {ALLOC VALUE} of the nested allocations *data-alloc* made, so that a
+  constant's body reads through a pointer into one (MAIN_SEPARATOR_STR's `(*SEPARATORS_STR)[0]`)"
   nil)
 (def ^:dynamic *closure-fnptr*
   "queue 542: (fn [CLOSURE-TYPE-FORM] SYMBOL), a closure's ClosureOnceShim's symbol (mono's closure-once-symbol), for CTFE's
@@ -315,11 +320,29 @@
                                   {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 a]] :ty tyf}))
                               :else (no "a constant's value" o)))
                     (copy move) (let [p (second o)]
-                                  (if (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
+                                  (cond
+                                  ;; queue 600 (slice 16): an element of a slice or array behind a pointer into a nested
+                                  ;; allocation (`copy (*_1)[_2]`, MAIN_SEPARATOR_STR = SEPARATORS_STR[0]): the element's bytes at
+                                  ;; the index times its size (*type-layout*), its relocations with them, as CTFE reads memory
+                                  (and *alloc-store* (seq? p) (= 4 (count p)) (= '(deref) (nth p 2)) (seq? (nth p 3)) (= 'index (first (nth p 3))))
+                                  (let [v (or (get @env (second p)) (no "a local not assigned" o))
+                                        a (some (fn [[off n]] (when (zero? (long off)) n)) (:relocs v))
+                                        m (or (when a (get @*alloc-store* a)) (no "a pointer into no known allocation" o))
+                                        lt (:tc (meta (local-ty (second p))))
+                                        pt (when (and (vector? lt) (#{:ref :ptr} (first lt))) (last lt))
+                                        et (when (and (vector? pt) (#{:slice :array} (first pt))) (second pt))
+                                        sz (or (when (and et *type-layout*) (:size (*type-layout* et))) (no "an element without its layout" o))
+                                        iv (or (get @env (second (nth p 3))) (no "an index not assigned" o))
+                                        i (long (bytes->int (:bytes iv)))
+                                        lo (* i (long sz)) hi (+ lo (long sz))]
+                                    (when (> hi (count (:bytes m))) (no "an index out of the allocation" o))
+                                    {:bytes (subvec (vec (:bytes m)) lo hi) :align (:align m)
+                                     :relocs (vec (for [[ro n] (:relocs m) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))})
+                                  (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
                                     ;; RF16: a field of a value whose fields are kept (a checked operator's (T, bool))
                                     (let [v (or (get @env (second p)) (no "a local not assigned" o))]
                                       (or (nth (:parts v) (second (nth p 2)) nil) (no "a field of a value without its fields" o)))
-                                    (or (get @env (loc-of p)) (no "a local not assigned" o))))
+                                  :else (or (get @env (loc-of p)) (no "a local not assigned" o))))
                     ;; queue 600c: Operand::RuntimeChecks as the compile-time machine answers it (tcx.sess.ub_checks(),
                     ;; contract_checks()): false, std's units built without debug assertions (check_language_ub in
                     ;; repeat_u16's wrapping_shl, str::count's SKIP_BYTES); overflow checks left to the CTFE
@@ -1537,6 +1560,11 @@
   nested allocation of the body's data (*data-alloc*), the constants it names in turn and the const fns it calls by their
   exported bodies (eight calls deep at most): {:bytes :align :relocs}, else nil. Only within *data-alloc*"
   [d unit-variant lay]
+  (if (and *data-alloc* (nil? *alloc-store*))
+    ;; (queue 600 (slice 16): the nested allocations recorded, for a body reading through a pointer into one)
+    (let [store (atom {}) da *data-alloc*]
+      (binding [*alloc-store* store *data-alloc* (fn [v] (let [n (da v)] (swap! store assoc n v) n))]
+        (eval-const-whole d unit-variant lay)))
   (when (and *data-alloc* (string? d) (< @const-whole-depth 6))
     (when-let [b (or (const-whole-body d)
                      ;; queue 566 (566-1 (a)): a constant the export lacks, wanted
@@ -1580,7 +1608,7 @@
         (catch Throwable e
           (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-const-whole:" d (.getMessage e))))
           nil)
-        (finally (swap! const-whole-depth dec))))))
+        (finally (swap! const-whole-depth dec)))))))
 
 ;; queue 600 (slice 16): the bodies of the inline consts inline-fn-item evaluates (their exported body at the instance)
 (defn- inline-fn-item
