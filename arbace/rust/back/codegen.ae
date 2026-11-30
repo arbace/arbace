@@ -1133,9 +1133,19 @@
                         ;; a constant that is all uninitialized copies nothing
                         undef? (and (symbol? (:ptr src)) (= "g" (namespace (:ptr src)))
                                     (some (fn [[[_ v _] n]] (and (= n (:ptr src)) (= 'undef v))) (:consts @gl)))]
-                    (when-not undef?
+                    (cond
+                      undef? nil
+                      ;; queue 600e (slice 17e): a SIMD vector (BackendRepr::SimdVector) is an LLVM immediate, load_operand's
+                      ;; OperandValue::Immediate: its copy a vector load and store, not a memcpy (core_simd's masks)
+                      (and (:vector (:ly src)) (= size (:size (:ly src))) (not (seq? (:ptr src)))
+                           (not (and (symbol? (:ptr src)) (= "g" (namespace (:ptr src))))))
+                      (let [v (:vector (:ly src)) vt (list 'vector (:n v) (symbol (:mem (:elem v)))) r (fresh!)]
+                        (emit! bb (list '= r (list 'load vt ['ptr (:ptr src)] :align (:align src))))
+                        (emit! bb (list 'store [vt r] ['ptr (:ptr dst)] :align (:align dst))))
+                      :else
+                      (do
                       (declare! gl nm 'void [['ptr] ['ptr] ['i64] ['i1]])
-                      (emit! bb (list 'call 'void nm [['ptr (list :align (:align dst)) (:ptr dst)] ['ptr (list :align (:align src)) (:ptr src)] ['i64 size] ['i1 'false]])))))
+                      (emit! bb (list 'call 'void nm [['ptr (list :align (:align dst)) (:ptr dst)] ['ptr (list :align (:align src)) (:ptr src)] ['i64 size] ['i1 'false]]))))))
         store-val! (fn [bb {:keys [ptr align ly] :as dstpl} val]
                      (case (:kind ly)
                        :zst nil
