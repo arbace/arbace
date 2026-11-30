@@ -2622,15 +2622,16 @@
                                    :else (emit! bb '(unreachable)))))))
                         (unsupported (str "terminator " (first t)))))]
     (llbb! 0)
-    (doseq [l (concat (range 1 (inc (:args body))) [0] (range (inc (:args body)) (count locs)))]
-      (when (and (contains? mem l)
-                 ;; an argument passed by pointer and an sret return live in the caller's memory
-                 (not (and (indirect? (nth lay l)) (or (= l 0) (<= 1 l (:args body))) (not= l spread))))
-        (alloca! l)))
+    ;; queue 600e: the allocas in mir/mod.rs' order: each argument's (arg_local_refs), with the scratch its store makes right
+    ;; after it (PassMode::Cast's store_cast), then the return place's, then the other locals' (allocate_local)
+    (let [alloca? (fn [l] (and (contains? mem l)
+                               ;; an argument passed by pointer and an sret return live in the caller's memory
+                               (not (and (indirect? (nth lay l)) (or (= l 0) (<= 1 l (:args body))) (not= l spread)))))]
     (when (indirect? (first lay)) (vswap! st assoc-in [:allocas 0] (symbol "%_0")))
     ;; arguments: parameters; memory ones stored into their alloca
     (let [params (vec (mapcat
                        (fn [a]
+                         (when (alloca? a) (alloca! a))
                          (let [ly (nth lay a)]
                            (if (= a spread)
                              ;; a "rust-call" ABI tuple argument arrives spread over one parameter per field and is rebuilt in
@@ -2687,7 +2688,8 @@
                                            (store-cast! "start" ci nm {:ptr (get-in @st [:allocas a]) :align (:align ly)} (:size ly))
                                            [[ci nm]])))
                              (unsupported "aggregate parameter")))))
-                       (range 1 (inc (:args body)))))]
+                       (range 1 (inc (:args body)))))
+          _ (doseq [l (cons 0 (range (inc (:args body)) (count locs)))] (when (alloca? l) (alloca! l)))]
       (doseq [b order]
         (when-not (contains? (:skip @st) b)
           (let [bb (if (zero? b) "start" (str "bb" b))]
@@ -2730,4 +2732,4 @@
                                                       (and (seq? u) (= "terminate" (name (first u)))))))
                                        (range (count blocks))))
                          [:personality ['ptr (symbol "g" "rust_eh_personality")]])
-                       [:body (vec bbs)]))))))
+                       [:body (vec bbs)])))))))
