@@ -256,6 +256,11 @@
   "queue 542: (fn [CLOSURE-TYPE-FORM] SYMBOL), a closure's ClosureOnceShim's symbol (mono's closure-once-symbol), for CTFE's
   ClosureFnPointer cast"
   nil)
+(def ^:dynamic *reify-fn-item*
+  "queue 600 (slice 16): within inline-fn-item, a function item reified to a function pointer (PointerCoercion(ReifyFnPointer))
+  evaluates to a value that names the item ({:fn-item [:fndef PATH ARGS]}, no allocation: the value is read back as the item,
+  never written into memory); elsewhere such a cast is refused, as before"
+  false)
 
 (defn eval-promoted
   "RF11 (RF10's slice 5's first part): a promoted constant's body evaluated as rustc's CTFE evaluates it into its allocation, for
@@ -372,6 +377,13 @@
                                "Not" (if (= :bool (first k)) (val-bytes k (if (zero? x) 1 0)) (val-bytes k (.not (biginteger x))))
                                (no (str "a unop " op) rv))}))))
         cast (fn [rv]
+               (if (and *reify-fn-item* (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                 ;; queue 600 (slice 16): a function item reified to a function pointer (inst_partition's
+                 ;; `partition_lomuto_branchless_cyclic::<T, F>` as `fn(..)`), CTFE's ptr_to_fn of Instance::resolve_for_fn_ptr:
+                 ;; the item itself, which inline-fn-item reads back (an ordinary function: its instance is the item at its arguments)
+                 (let [[_ _ a tyf] rv ft (when (and (seq? a) (= 'const (first a))) (:tc (meta (nth a 2 nil))))]
+                   (when-not (and (vector? ft) (= :fndef (first ft)) (string? (second ft))) (no "a reified function pointer of no function item" rv))
+                   {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :fn-item ft})
                (if (str/starts-with? (str (second rv)) "PointerCoercion(Unsize")
                  ;; RF16: a thin pointer to a trait object (`&Dog as &dyn Animal`): the pointer, then its vtable's allocation (mono's,
                  ;; as the runtime body's casts take theirs)
@@ -418,7 +430,7 @@
                            "IntToFloat" (val-bytes kd (if (= 32 (second kd)) (float (.doubleValue (biginteger x))) (.doubleValue (biginteger x))))
                            "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
                            "FloatToInt" (val-bytes kd (f->int kd x))
-                           (no (str "a cast " kind) rv))}))))))]
+                           (no (str "a cast " kind) rv))})))))))]
     (loop [bi 0 seen #{}]
       (when (seen bi) (no "a loop" bi))
       (let [blk (nth (:blocks pb) bi)]
@@ -1203,6 +1215,7 @@
   "queue 479: the def path of the exported body core-instance reprints (an inline const's parent: build's *body-def*)"
   nil)
 
+(declare inline-fn-item)
 (defn- inline-const
   "queue 479: an exported body's inline const (build's `:const-block`: `(unevaluated \"mem::needs_drop::<T>::{constant#0}\" [] nil)`,
   :nc [nil []], printed in the export's crate at the parent's identity arguments) at the instance: its text as rustc prints the
@@ -1230,7 +1243,14 @@
                       ;; allocation (runtime-body's fix-static); nil for a type it refuses
                       (and (re-matches #"core::any::\{impl#\d+\}::of" (str *instance-def*)) (= "::{constant#0}" sfx)
                            (= 1 (count args)) (vector? (first args)) (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq (first args)))))
-                      (when-let [hx (mono/type-id-hash (first args))] (list 'indirect-type-id hx)))]
+                      (when-let [hx (mono/type-id-hash (first args))] (list 'indirect-type-id hx))
+                      ;; queue 600 (slice 16): a generic inline const of function pointer type (quicksort's partition:
+                      ;; `(const { inst_partition::<T, F>() })(v, is_less)`) evaluated at the instance as CTFE evaluates it (its
+                      ;; exported body and the const fns it calls, inline-fn-item): the function item it reifies, which reprint makes
+                      ;; the call's callee, as codegen calls a constant function pointer (rustc's IR: a direct call of the instance)
+                      (and (vector? t) (= :fnptr (first t)) (seq args)
+                           (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
+                      (when-let [ft (inline-fn-item (str *instance-def* sfx) args)] (list 'fn-item ft)))]
         [text val sfx]))))
 
 (defn- promoted-text
@@ -1277,6 +1297,9 @@
                          (and nc (nil? (first nc))) (throw (ex-info (str "an inline const outside the reprinted body (" (pr-str (second v)) ")") {}))
                          nc (str "const " (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path (first nc) (second nc))))
                          :else (second y))]
+          (if (and (seq? ival) (= 'fn-item (first ival)))
+            ;; queue 600 (slice 16): the function item the inline const evaluated to, a function constant of its own
+            (let [ft (second ival)] (with-meta (list 'const (build/fn-const-text ft) (build/ty-form ft) '(zst)) m))
           (with-meta (apply list 'const text (concat (take 1 (drop 2 y))
                                                      (cond ival [ival]
                                                            ;; rust-l1 (C6): an inline const of a non-generic item, its export's
@@ -1285,7 +1308,7 @@
                                                            (and isfx (empty? args) (seq? (nth y 3 nil)))
                                                            (cons (vary-meta (nth y 3) assoc :inline-def (str *instance-def* isfx)) (drop 4 y))
                                                            :else (drop 3 y))))
-                     m))
+                     m)))
         :else (if m (with-meta y m) y)))
     (vector? x) (let [y (mapv #(reprint % args) x)] (if (meta x) (with-meta y (meta x)) y))
     (map? x) (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))]))
@@ -1452,6 +1475,37 @@
           (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-const-whole:" d (.getMessage e))))
           nil)
         (finally (swap! const-whole-depth dec))))))
+
+;; queue 600 (slice 16): the bodies of the inline consts inline-fn-item evaluates (their exported body at the instance)
+(defn- inline-fn-item
+  "queue 600 (slice 16): a generic inline const of function pointer type IP (`ITEM::{constant#N}`, its export's entry: an inline
+  const's arguments are its parent's) at the instance's ARGS evaluated as CTFE evaluates it: its body at ARGS by eval-promoted,
+  the const fns it calls by their exported bodies at the call's arguments (four calls deep at most), size_of by mono's layout,
+  switches on the values, and the function item it reifies (*reify-fn-item*): [:fndef PATH ARGS], else nil (the call stays
+  through the unevaluated constant, refused at codegen as before); a body the export lacks is wanted (*const-wanted*)"
+  [ip args]
+  (let [e (get (native-core-map) ip)]
+    (if-not e
+      (do (when *const-wanted* (swap! *const-wanted* conj [ip []])) nil)
+      (try
+        (let [lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
+              lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (and (string? d2) (empty? as)) (or (iface-const-value d2) (eval-local-const d2 #{})))))
+              depth (atom 0)
+              call (fn [cd targs vals]
+                     (let [ce (get (native-core-map) cd)]
+                       (when (and (nil? ce) *const-wanted*) (swap! *const-wanted* conj [cd (vec targs)]))
+                       (when (and ce (< @depth 4))
+                         (swap! depth inc)
+                         (try (binding [*arg-values* vals]
+                                (eval-promoted (:body (core-instance ce (vec targs))) nil nil nil nil nil lay lc true))
+                              (finally (swap! depth dec))))))
+              b (:body (core-instance e (vec args)))
+              r (binding [*reify-fn-item* true *const-call* call *arg-values* nil]
+                  (eval-promoted b nil nil nil nil nil lay lc true))]
+          (:fn-item r))
+        (catch Throwable x
+          (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "inline-fn-item:" ip (.getMessage x))))
+          nil)))))
 
 (defn- eval-static-body
   "queue 542 (C6): a static's initializer body CB (the export's, construct_const's) evaluated as CTFE evaluates it into the
@@ -3166,7 +3220,9 @@
           (let [[si std] (with-extra-iface c/*si* c/*std*)] (set! c/*si* si) (set! c/*std* std)))
         (let [facts (mono/program-facts n bodies)
               nc (native-core-map)
-              in-lib (fn [f] (binding [mono/*lib-crate* crate
+              const-wanted (atom #{})  ; queue 566 (566-1 (a)): what a constant's whole evaluation wanted (eval-const-whole)
+              ;; (queue 600, slice 16: and an inline const's, inline-fn-item, within any instance's reprint)
+              in-lib (fn [f] (binding [mono/*lib-crate* crate *const-wanted* const-wanted
                                        *type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                        *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                        *resolve-call* (fn [d args] (mono/resolve-call n d args))]
@@ -3273,7 +3329,6 @@
                       acc))
               inl-name (fn [d args] (str "lib-inline " d (when (seq args) (pr-str args))))
               ctfe-wanted (atom #{})   ; queue 542: the const fns a static's evaluation wanted
-              const-wanted (atom #{})  ; queue 566 (566-1 (a)): what a constant's whole evaluation wanted (eval-const-whole)
               ;; rust-l1 (C6): a constant's aggregates laid out by mono, its types' layouts (eval-const-whole)
               unit-variant* (fn [tyf vidx fields] (variant-bytes (in-lib #(mono/type-layout-form n tyf)) vidx fields))
               lay* (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
