@@ -25995,3 +25995,36 @@ Checks, once each: the controls differ, nothing equal was lost, own read back eq
 
 Left for 600c: the core and alloc instances in our units, with counts in the survey's "Slice 14d". For the main line: gimli's
 abbrev::new needs core's share-generics instance of assert_failed::<u64, u64> (lib-unit binds no mono/*upstream*).
+
+## 2026-11-30 — Rust C6: slice 14 done, std's rounds converged, std's setup with alloc's incoherent impls (queue 600, VM)
+
+Resumed slice 14 after the coordinator's merges of 600c's slice 13c, 600d's 13d and 14d and the host's rust-host-1129
+(dfeca900e, 216d85ac4, 21c3d401a).
+Done:
+- 13945815d collect.ae: path-name keeps a segment's `#N` again. 91f58f03a had added it, and the merge of 600d's e557d23c7 undid it,
+  because that line's cherry-pick 6d6964d1c of 94d1de1d3 predates the fix.
+- Core's `slice-index-slice_index_fail` entry was dropped from the cache. Then `export core --add` (6 bodies; `_mm_pause` has no
+  body in the module files because core_arch is not among them, which is 600c's area), `export alloc --add` (408 bodies, 1 refused)
+  and `export std` whole (32b9cab2e's inline promoteds need it).
+- 3bd883b71 alloc_check.ae: std's setup takes alloc's `#[rustc_allow_incoherent_impl]` impls on core's types from alloc's native
+  pass (alloc/native-iface-nodebug.edn). Before, `io::Error::new` did not resolve, because alloc's impl on core's Error was not
+  found. Now get_access_mode and get_creation_mode export, and std's export gives 705 bodies, 3 refused.
+- 8056fcdf1 lib-unit-iface-extra.txt: 600c's five lines.
+Rounds (s14/go.sh): built 5,484, 5,489, 5,494, 5,498, 5,505; they converged at round 5.
+Compare: std's L2 is 5,048 of 5,544 equal (slice 13: 4,724 of 5,193), with 366 differing and 130 refused. Items are 288 of 325
+equal (was 273). The crossed control differs.
+Checks, once each:
+- own: 7,238 own defines (was 6,902), read back equal, and both controls differ.
+- own-std: own-std-std11.tsv, 74 cases, none all own.
+- `inline-keys --record`: core +69, alloc +5, gimli +5; std, addr2line and object are unchanged.
+Numbers: abort.rs went 2,157 -> 1,823 rustc's of 8,935. Std's units went 1,335 -> 1,001: 487 unbuilt (was 840), 365 L2 differing,
+126 L2 refused, 23 items. eval/std.rs went 2,764 -> 2,429 of 9,651.
+The walk-missed gimli `line::{impl#54}::clone` (106 unbuilt from it down in slice 13) is now L2 equal and own. Of the 106, 95 are
+own; the 11 left are rustc's, all L2 differing.
+Next frontier (s14/st14/front.tsv):
+- core's small_sort_general/small_sort_network, which are walk-missed under partition's fn-pointer constant;
+- BTreeMap::get;
+- gimli's `line::{impl#8}::parse` refused;
+- the FnOnce::call_once shims with no caller.
+Considered: keeping std's incoherent-impl lookup to core's own impls. That was rejected, because rustc's coherence lets alloc's
+`#[rustc_allow_incoherent_impl]` impls of core's types be seen from every crate that links alloc.
