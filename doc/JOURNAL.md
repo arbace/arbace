@@ -28502,3 +28502,61 @@ print the relation, bound a read process at 1.5 GiB, and compare byte for byte t
 jdk/javac/forms'. Run alone (the four round 53 checks extracted, on next's tree with javac's newest tool 732172c4 and
 REPR_JAVA_STALE_OK=1, no tool at the branch's key): 4 of 4 pass, the peak 1,090,876 kB over 17 chunks, the 254 shared forms equal.
 The whole `bin/java-project test` not rerun (the coordinator's next job 1 is that run).
+
+## 2026-11-30 — Java's last deferred test, LdapLoginModule/CheckConfigs (t07869), at eval and AOT (java-last-1130): Java's completeness 0.9998 -> 1.0
+
+Branch `java-last-1130` (off mac/next 8011cb61d, mac/next ec19074e2 merged before the build). t07869 is jdk26u's
+test/jdk/com/sun/security/auth/module/LdapLoginModule/CheckConfigs.java: three LoginContexts over the test's own
+`LdapConfiguration extends javax.security.auth.login.Configuration`, each logging in through LdapLoginModule to
+ldap://localhost:23456 with no server, each LoginException's cause required to be javax.naming.CommunicationException. Train 14
+left it deferred at both levels (its entry, "Left deferred"). Two causes, both generic:
+- Interpreted, "No accessible constructor of javax.security.auth.login.Configuration": the implicit super() of an interpreted
+  subclass. JLS 6.6.2's access holds in the analysis (arbace/classes/env.ae's accessible?: protected, from a subclass); the
+  constructor was not there to find: jrt's reflection lists no constructor of an abstract class, and the world's signatures
+  (arbace.classes.go's constructors and protected-members, generics.edn's :ctors and :protected) list a class's protected
+  constructors only for a class interpreted classes may extend, one with a DynSub type (and only such a class passes
+  interp.ae's "cannot extend ... yet"). Fixed as every such class before it (FileLock, StandardMBean, RemoteStub): Configuration
+  in arbace/j2g/model.ae's class-supers. Alternative: every abstract class of the world with a protected constructor extendable
+  (a DynSub each, the executable's size), not taken; the message itself could name the extendability rather than the access.
+- Compiled, "ClassNotFoundException: com.sun.jndi.ldap.LdapCtxFactory" (and, once the class was rooted, interpreted "not
+  translated: LdapCtxFactory.getInitialContext"): LdapLoginModule names its initial context factory only as a string
+  (java.naming.factory.initial; also LDAPCertStoreImpl and LdapAttribute), which NamingManager.getFactory loads by
+  VersionHelper.loadClass and Class.newInstance (jdk26u src/java.naming/share/classes/javax/naming/spi/NamingManager.java,
+  getFactory; com/sun/naming/internal/VersionHelper.java, loadClass; ResourceManager.java, getFactory for the URL context
+  factories PREFIX.SCHEME.SCHEMEURLContextFactory with the default prefix com.sun.jndi.url): reachability does not follow it,
+  so java.naming whole in the world (java-world-1129) left the LDAP provider out of every program. Fixed as ProviderConfig's
+  variant makes the providers: overlay/jdk/variants/VersionHelper.ae adds platformFactory, which constructs the platform's own
+  JNDI factories directly (com.sun.jndi.ldap.LdapCtxFactory, com.sun.jndi.url.ldap.ldapURLContextFactory,
+  com.sun.jndi.url.ldaps.ldapsURLContextFactory) and answers nil for any other name; NamingManager's variant's getFactory and a
+  new ResourceManager variant's getFactory (jdk26u's method as repr/java converts it, the one change) ask it before loading by
+  name. The provider is in a program exactly when JNDI's lookup of a factory by name is reached (in the shipped executable:
+  javax.naming's public API is rooted). A first attempt resolved the names to class literals in VersionHelper.loadClass
+  (e7882057a), counting on reach.ae's class literal rule (queue 517's finding 1: a literal roots its class's initializer and a
+  concrete class's constructors, instantiated): the build at 98fbd2804 had LdapCtxFactory's constructor but stubbed its virtual
+  methods. Finding, not fixed here: that rule lives only in reach.ae's scan-node!; the planned path every batch runs
+  (plan-node's `(:cast :instance? :class-lit)` case) treats a literal as a plain use of its class, so the rule does not apply in
+  the runs that use plans (all whole-program runs); making plan-node apply it would change every program's reach (size, j2g's
+  memory) and is the consolidation's to weigh. Not done: StartTlsRequest's com.sun.jndi.ldap.ext.StartTlsResponseImpl, which
+  jdk26u also loads by name (the same platformFactory would serve it; no test asks).
+- With LDAP reached, com.sun.jndi.ldap.LdapName$1 (getAll's anonymous Enumeration) and javax.naming.ldap.LdapName$1 were both
+  LdapName_1 in package jrt (bin/j2g-edge verify's program world): arbace/j2g/names.ae renames the former Jndi_LdapName_1 beside
+  its class's Jndi_LdapName (test/j2g/gonames.ae checks defclass forms, not anonymous classes: the gap that let it through).
+Commits: e7882057a (class-supers, the first variant, bin/j2g-unit's checks), 8a91d8592 (edge), 98fbd2804 (the merge),
+1bcc5364d (platformFactory, the ResourceManager variant), dfed84598 (the rename), 07c08b3d7 (edge). Regenerations: none of
+jdk/forms (no java.base overlay or closure change); jdk/edge.edn by `bin/j2g-edge update` on the frozen JVM (net against mac/next:
+com.sun.jndi.ldap.LdapResult's entry gone, the LDAP provider now translated), jdk/javac/provenance.edn's :jdk-edge with it, then
+`bin/j2g-edge verify` passed on the commit (the JVM's answer byte for byte; also after the merge). bin/j2g-unit: the
+java-last-1130 checks pass (Configuration listed and extendable, platformFactory's table each name's own class of jdk/forms,
+every URL context factory of com.sun.jndi.url and every class jdk/forms names as java.naming.factory.initial in it, the two
+lookups asking it, negative controls), the same 7 failures as mac/next's (type annotations, invokers). `bin/j2g --analyze-only`
+over jdk/forms with the variants: 0 failures.
+The branch's gate build `gate-exe/5d15493d06c80e720e3f` at 07c08b3d7 (bin/arbace-go --gate-build without ARBACE_HOST_EXE, 3 h 13
+min under the queue, peak 24.2 GB); the read on train 14's javac tool (732172c4, REPR_JAVA_STALE_OK=1). t07869: read pass, interp
+pass, compiled pass. The neighbours (20 tests: javax.naming's, LdapLoginModule's, JAAS login's and Configuration's users, the LDAP
+CertStore's GetInstance t05346), interp and compiled: 19 pass, t07867 (AllPlatforms) failing as recorded (n/a, JMS3); none lost.
+Recorded with `bin/java-check --judge --partial --record`: interp and compiled t07869 now passing (no class lists it: :security
+matched it by :match). bin/reap --record: Java eval 3,255 / 0 / 1 -> 3,256 / 0 / 0, AOT 3,271 / 0 / 1 -> 3,272 / 0 / 0;
+bin/crops-score --record: Java's completeness 0.9998 -> 1.0 (--judge --strict 0 problems); records-check 0 problems; markers ok.
+Left to the consolidation gate: the whole interp and compiled levels (Configuration non-leaf, the LDAP provider in the shipped
+executable and in every program reaching JNDI's lookups), Java's essential subset, goi's, the suite, the diffcheck, javac's tool
+at the branch's javac key (`bin/javac-vendor tool`, check --from: overlay/jdk/variants changed).
