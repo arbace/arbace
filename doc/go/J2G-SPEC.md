@@ -232,6 +232,11 @@ Java forms files and a jrt manifest:
    its Java declaration (supertypes, the members jrt implements, with descriptors and
    modifiers). j2g enters these as declarations and checks every use against them.
 
+A Java forms file without an `in-ns` holds classes of Java's unnamed package (repr/java writes a unit without a package
+declaration so): its imports are entered in the namespace `arbace.j2g.unnamed-package` and its top-level classes get
+`:package ""`, named by their simple names (`arbace.j2g.world/unnamed-package`, 2026-11-30; until then such a file was
+dropped without a word: the Ghidra demo's `AntlrGradle` driver, "root class not found").
+
 j2g enters all classes into one class environment (classes/SPEC.md §9.2: the compilation set,
 then sources), runs the analyzer over every class body (`resolve-members!`, `analyze-class!`,
 `add-bridges!`, as `arbace.classes.compiler` did before emitting, on `arbace-for-java-26` since

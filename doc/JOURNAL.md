@@ -28337,3 +28337,22 @@ checkout's); the 12 new checks (test-derived-name-collisions and two in test-pro
 reproducer printing the names before and after: `C_set` -> `C_set_f`, javax.swing.Timer `Timer` -> `Cut_javax_swing_Timer`, the
 index `META-INF/arbace/roots` -> `META-INF/arbace/roots-index`. Not run: a whole-program j2g (the demo's rerun of sleighcompile
 is the proof) and `bin/jrt-convert verify` (the forms' one literal edited by hand beside the Java's).
+
+## 2026-11-30 — j2g: Java's unnamed package entered, not dropped (ghidra-j2g-1130)
+
+The Ghidra demo's job 2 (the ANTLR tool, `antlr-g1` build in ghidra-g1i at ff359a582, 234 minutes) failed in j2g with "root
+class not found: AntlrGradle" after analyzing 45,768 classes with 3 failures. AntlrGradle is the demo's driver
+(`bin/ref-g1.d/antlr/AntlrGradle.java` in the demo's repo), a class of Java's unnamed package; repr/java converted it into
+`forms.all/AntlrGradle.ae` as it writes any unit without a package declaration: no `in-ns` (names.ae's unit-text), no
+`:package` option. j2g's world entered only files with an `in-ns` (world.ae's enter!: `(if-not ns acc ...)`), so the file was
+dropped without a failure: AntlrGradle was not one of the 3 (a light load of a fixture on mac/next: the classes undeclared, the
+failures empty). A generic gap, not the demo's spec. Fixed in j2g's reader (world.ae's unnamed-package): a file with classes and
+no `in-ns` is entered in the namespace `arbace.j2g.unnamed-package` (its imports there, as a package's file's in its namespace)
+and its top-level classes get `:package ""` (classes/SPEC.md §2's option for the unnamed package, as c2j's unnamed-package
+writes it), so they are named by their simple names and resolve one another in the unnamed package (analyze's resolution by
+the class's own package). Alternative: the converter writing `:package ""` itself, which changes repr/java's recorded output
+(round-trip references, forms hashes); left as it is, j2g reads what it writes. Fixture test/j2g/unit/unnamed (Top calling
+Helper by its simple name; the control u/Named with its in-ns), bin/j2g-unit's test-unnamed-package, 4 checks: before
+(mac/next) Top and Helper undeclared, no failure recorded; after, declared, the call's owner Helper. bin/j2g-unit: 261 pass, the
+same 7 failures as mac/next's tree on stage 0. Not checked lightly: the translated program's run of a class without a package
+(jrt's Class.getPackageName and kin for it): the demo's rerun of its antlr job.
