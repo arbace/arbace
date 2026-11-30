@@ -28612,3 +28612,72 @@ its own dg-error lines, own x clang pass/pass, 2 min 5 s in all, peak 2.9 GB. te
 :fail "timeout ..." -> :pass "own"; C++'s read stage 4,163 of 4,163 pass rows own (the half credit gone): C++'s independence 1.0
 exactly (test/crops/scores.edn printed 1.0000 before, rounded, and is unchanged). bin/reap --record, bin/crops-score --record (no
 change to either file), --judge --strict 0 problems, records-check 0, markers ok.
+
+## 2026-11-30 — j2g's edge without the JVM: the own recorder, `bin/j2g-edge verify` on stage 0 (j2g-edge-own-1130)
+
+The user's decision of 2026-11-29 ("The user's decisions for the run to 100% completeness and after", the bullet "j2g's edge without
+the JVM"): drop the frozen JVM from the essential gate's `bin/j2g-edge verify`. Branch `j2g-edge-own-1130` (off mac/next `5f8b9aeb9`).
+
+- **The questions.** Until now `bin/j2g-edge verify` ran j2g twice on the frozen JVM with `--record-edge` (the program, then the test
+  build's fixtures; 87-190 s, 7-8 GiB): `arbace.classes.env` recorded each class reflection loaded and each facet it gave, j2g its own
+  questions (`arbace.j2g.edge/jvm`, `jvm?`). Now every run with the edge notes what it asks and writes it beside its output,
+  `OUT/edge-asked.edn` (`arbace.classes.env/*asked*`: a class asked where a recording run loads one, `load-class`, `known?`, `reflected`,
+  `info`, never one compiled from source, with the facets asked; `arbace.j2g.edge/*asked*`: `:exists`, `:unexported`, `:cut`,
+  `:member-types`, and for `:method-order` the overloads asked, `arbace.j2g.out`'s call passing them; `edge/asked-text`, written by
+  `arbace.j2g.main/run`). `bin/arbace-go`'s gate build keeps the test build's beside the program's (`KEY20/amd64/j2g-tests/edge-asked.edn`).
+  So the gate's own build is the run whose questions are checked: no j2g run in the step.
+- **The answers** (`test/j2g/edge_own.ae`, `j2g.edge-own`, on the tools' host): from the platform's class files (jdk/javac/platform.sha256's
+  own platform, `bin/javac-vendor platform`), as `jrt.jrt-edge` reads the JDK's classes since JN7. A class's `:info`, `:generics` and facets
+  are A8c's declarations (`arbace.j2g.outside`'s `info-data`, `generics-data`, `facets-data` over `arbace.repr.java.classfile`, 2026-11-17,
+  J2G-SPEC §4.1 "A8c"), with what reflection takes from the class file beside them read here: the methods' declaration annotations in
+  `arbace.classes.jvm`'s form (ASM's visitor: visible then invisible, chars as codes, a primitive array as an array of constants), the fields'
+  Deprecated and Synthetic bits ASM adds to their flags, NestHost. `:cut`: the public members in `cut-class-members`' order (the sort keys
+  spelled as `Class.toString` spells them, which needs each type's interface bit). `:member-types`: `getMethods`', `getFields`' and
+  `getConstructors`' types over the class files' hierarchy. `:unexported`: the modules' `module-info.class` (Module's unqualified exports,
+  ModulePackages; java.se has none). `:exists`: a class file of the platform.
+- **What the JVM answers otherwise, and how it is resolved** (found by answering the committed edge's own questions first, `asked-of`,
+  then the gate build's): (1) HotSpot's JFR adds `begin`, `end`, `commit`, `isEnabled`, `shouldCommit` (public synthetic) to a concrete
+  subclass of jdk.internal.event.Event at its load (jdk26u `src/hotspot/share/jfr/instrumentation/jfrEventClassTransformer.cpp`,
+  `add_method_infos`, `on_klass_creation`, `invalid_preconditions_for_subklass_on_initial_load`): FileReadEvent, FileWriteEvent and
+  ProcessStartEvent had them in `:info` and `:generics`; the recorder applies the same rule (its fields come from the class file, as
+  `read-fields` read them). (2) `Field.get` refuses a constant of a class in a package its module does not export (IllegalAccessException,
+  caught: no `:const`): `sun.security.krb5.internal.LoginOptions`'s `:cut` fields; the recorder gives a constant only where the access is
+  allowed (a public class of an exported package). (3) Arbace's own classes are the frozen jar's on the JVM: `:cut` and `:member-types` of
+  `arbace/lang/XMLHandler`, and `:exists` of `arbace.*`, where the checkout's sources define 71 classes the jar lacked (`Compiler$CF$*`,
+  `Compiler$AOT`, `CInterp`, `GoInterp`, `SchemeInterp`, ...): kept recorded, the jar being pinned (the JVM's answer cannot change), the
+  newer ones counted apart in the step's log. (4) HotSpot's order of `getDeclaredMethods` is in no class file: `:method-order` and the
+  methods of the 79 classes whose recorded `:info` order is not the sorted one (the CDS archive's) are taken from jdk/edge.edn ("Keep it
+  recorded"), checked: a name the class declares has its recorded order and the order's lists are the class file's declared methods
+  (an asked overload the class inherits or lacks is ordered after them, as `out/method-order` does), every member of an ordered class
+  is in its recorded order; else a problem that fails the step and names `bin/j2g-edge update --jvm`. No hand edit of the data.
+- **Proof** (this tree, mac/next `5f8b9aeb9` with these commits): a gate build at its key (`b88fa7f67922`, by hand under the heavy lock,
+  about 4 h with the lock's wait; the seed's runtime is not the checkout's, so the program's j2g ran twice, without and with the
+  compiled namespaces) gave three question files: the first program run's (3,558 classes asked, 473 `:exists`, 224 `:unexported`, 163
+  `:cut`, 20 `:member-types`, 8,599 `:method-order`; the questions of the JVM's own record, a program without compiled namespaces), the
+  shipped program's (3,562) and the test build's; `bin/j2g-edge verify` (`J2G_EDGE_ASKED` naming the first two, then the gate build's
+  two): **jdk/edge.edn is the own record, byte for byte**, each alone and together (3,573 classes asked; 365 recorded, 299 `:exists`, 121
+  `:unexported`, 163 `:cut`, 20 `:member-types`, 356 `:method-order`, as the committed file), no problem; the compiled namespaces ask
+  nothing the edge lacks. The committed edge's own questions answered alone (`j2g.edge-own asked-of`) equal it too. About 30 s (the
+  platform's links 10 s, the record 12 s, about 1 GiB).
+- **The control** (GTS81 (a)): in every verify, jdk/edge.edn with java/awt/AWTEvent's flags (ACC_FINAL flipped) and the existence of
+  arbace.lang.AFunction changed (`j2g.edge-own control`) must differ from the record, and does; by hand, jdk/edge.edn with one
+  `:unexported` package dropped fails the verify (status 1, the diff and "bin/j2g-edge update").
+- **The table** (test/gate/steps.edn): `j2g-edge` on `[:gate :stage0]` (`:needs [go-build]`, the platform's pins, `:mem-gib 2`: about 1 GiB
+  and 12 s), off `:frozen` and `:jdk`; the frozen JVM's record is `j2g-edge-jvm` (`:phase :oracle`, chain java-oracle: `bin/j2g-edge
+  verify --jvm`), which re-records the kept orders (`update --jvm`). `bin/gate --plan` and `--oracle --plan` accept it (on a copy of the
+  table: next's own oi-aot.run, `:mem-gib 20` without `:heavy`, stops the planner on next as it is, not this change); `gate.crops check` 0
+  problems; test/gate/frozen-test.bash on `verify --jvm`, frozen-env-test.bash's rule for `bin/j2g-edge` now its `--jvm` and `trace` (both
+  pass, with declared-env-test.bash).
+- **Checks**: `bin/j2g-unit` 261 pass, the same 7 failures as next on stage 0 (type annotations, invokers).
+- **Left**: javac's edge (`bin/javac-vendor edge`, jdk/javac/edge.edn, still the frozen JVM's): the tool build's j2g run writes its
+  `edge-asked.edn` too, so the same recorder over it less jdk/edge.edn (`edge/subtract-edge`) would answer it, a later step. A question no
+  recorded order covers that j2g never asked before (a new CDS-archived class with overloads) is found only by the oracle tier's
+  `j2g-edge-jvm`; the alternative, j2g's own order of overloads, re-judging every row that prints reflective method lists, stays the
+  user's "Keep it recorded". Alternatives considered: a j2g run of its own in the step (two whole-program runs on the Go host, about 22
+  GiB each, against seconds); answering Arbace's classes from the checkout's sources (the better answer, but jdk/edge.edn would then
+  differ from the JVM's record by the 71 newer classes, and the oracle tier's check could never pass).
+- **The gate's path and the JVM's** (after the build had put the questions in `ARBACE_GATE_EXES/b88fa7f67922.../amd64/`): `bin/j2g-edge
+  verify` with nothing set, as the step runs it, passes in 30 s; `bin/j2g-edge verify --jvm` (the frozen JVM, under the heavy lock) passes
+  too: the JVM's record of the two runs is jdk/edge.edn byte for byte with j2g's questions now noted (the record mode is unchanged).
+  mac/next had not moved when this was done (`5f8b9aeb9`); java-last-1130's jdk/edge.edn (one more `:cut` class) answered from its own
+  questions (`asked-of`) is its own record byte for byte as well.

@@ -255,6 +255,36 @@ questions as data. With it j2g loads no class, reflects on none and writes no cl
 not exist. `--jvm-reflection` asks the JVM instead. j2g first advances the runtime's id counter
 to a fixed value (`id-floor`), so that its output depends on its inputs alone.
 
+**As built: the own recorder** (2026-11-30, the user's decision of 2026-11-29, "j2g's edge without the JVM"). The edge is
+recorded without the JVM. Every j2g run with the edge writes what it asked of it, `OUT/edge-asked.edn` (`edge/asked-text`):
+the classes `arbace.classes.env` was asked where a recording run loads a class (`load-class`, `known?`, `reflected`,
+`info`; never one compiled from source) with the facets asked (`env/*asked*`), and j2g's own questions (`edge/*asked*`:
+`:exists`, `:unexported`, `:cut`, `:member-types`, and for `:method-order` the overloads asked). `test/j2g/edge_own.ae`
+(`j2g.edge-own`, on the tools' host) answers them from the platform's class files (jdk/javac/platform.sha256's, `bin/javac-vendor
+platform`) as `--record-edge` answers them from the frozen JVM's reflection: a class's `:info`, `:generics` and facets are A8c's
+declarations (`arbace.j2g.outside`'s `info-data`, `generics-data`, `facets-data`, read by `arbace.repr.java.classfile`), with what
+reflection takes from a class file beside them read by the recorder (the methods' declaration annotations as ASM's visitor gave
+them to `arbace.classes.jvm`, visible then invisible, the parameters' likewise; the fields' Deprecated and Synthetic bits ASM adds
+to their flags; NestHost) and what HotSpot adds at a class's load (jfrEventClassTransformer.cpp: a concrete subclass of
+jdk.internal.event.Event or jdk.jfr.Event declaring none of them gains public synthetic `begin`, `end`, `commit`, `isEnabled`,
+`shouldCommit`); `:cut` the class file's public members in the member tables' order (`Class.toString`'s spelling of the
+types), a constant only where `Field.get` may read it (a public class of an exported package); `:member-types` `getMethods`',
+`getFields`' and `getConstructors`' types over the class files' hierarchy; `:unexported` the modules' `module-info.class`
+(Module's unqualified exports, ModulePackages); `:exists` a class file of the platform. Kept recorded, taken from
+jdk/edge.edn: HotSpot's order of `getDeclaredMethods`, in no class file (`:method-order`, and the methods of a class whose
+recorded order is not the sorted one, a class of the JDK's CDS archive), and the answers about the frozen jar's Arbace classes
+(`:exists` of `arbace.*`, `:cut` and `:member-types` of `arbace/lang/XMLHandler`: the jar is pinned, so the JVM's answer cannot
+change; the checkout's sources define 71 asked classes the jar lacked, `Compiler$CF$*`, `CInterp`, `GoInterp`, `SchemeInterp`,
+which the recorder counts apart and answers as the jar does); the recorder checks they cover what the runs asked (a name the class
+declares has its recorded order, whose lists are the class file's declared methods; every member of an ordered class; a recorded
+answer for each Arbace class asked of `:cut` and `:member-types`) and reports a problem otherwise. `bin/j2g-edge verify` (the essential step `j2g-edge`, on
+`:gate` and `:stage0`) records the questions of the gate build's two runs (`KEY20/amd64/j2g/edge-asked.edn`,
+`KEY20/amd64/j2g-tests/edge-asked.edn`, which `bin/arbace-go`'s gate build keeps) and compares the record with jdk/edge.edn byte
+for byte, then its negative control (jdk/edge.edn with a class's flags and an `:exists` answer changed must differ); `update`
+writes the record. The frozen JVM's record is the oracle tier's (`bin/j2g-edge verify --jvm`, `update --jvm`: the step
+`j2g-edge-jvm`, `:phase :oracle`), which re-records the kept orders. A question no recorded order covers (a new CDS-archived
+class with overloads j2g has not asked before) is found only by it.
+
 **The run** has four phases, each timed in `report.edn`'s `:times` (with the translation's and
 the writing's steps in `:steps`): the load (reading, entering and analyzing every class: the
 analysis is complete before any translation, `analyze-class!` of all of them), the reach

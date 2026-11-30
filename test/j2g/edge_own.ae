@@ -1,0 +1,596 @@
+(ns j2g.edge-own
+  "j2g's edge recorded without the JVM (bin/j2g-edge verify and update; the user's decision of
+  2026-11-29, \"j2g's edge without the JVM\"; doc/go/J2G-SPEC.md, \"As built: the own recorder\"):
+  what a j2g run asked of its edge (edge-asked.edn, written by every run with the edge:
+  arbace.classes.env/*asked*, arbace.j2g.edge/*asked*) answered from the platform's class files
+  (jdk/javac/platform.sha256's, bin/javac-vendor platform) as j2g --record-edge answers it from the
+  frozen JVM's reflection: the edge's :classes (each class's :info, :generics and the facets asked:
+  A8c's declarations, arbace.j2g.outside, read by arbace.repr.java.classfile, with what reflection
+  takes from a class file beside them read here: the methods' declaration annotations, the fields'
+  Deprecated and Synthetic bits, NestHost), :exists, :cut, :member-types and :unexported (the
+  modules' descriptors), as bin/jrt-convert's edge step reads the JDK's classes since JN7.
+
+  Kept recorded (the JVM's, re-recorded by hand in the oracle tier: bin/j2g-edge update --jvm):
+  HotSpot's order of getDeclaredMethods, in no class file: the edge's :method-order (the overloads'
+  order of a class in the JDK's CDS archive) and the order of such a class's :info and :generics
+  methods. Both are taken from the recorded edge (BASE); this checks that they cover what the run
+  asked: every overload of a :method-order question, every member of an ordered class, and that the
+  order's lists are the class file's declared methods.
+
+  Usage: -m j2g.edge-own record PLATFORM BASE OUT ASKED... (writes OUT; prints the checks' problems
+  and exits 1 on one); asked-of PLATFORM BASE OUT: the questions BASE answers yes to, answered (a
+  quick check of the answers alone, no j2g run); control PLATFORM BASE OUT: BASE with wrong answers."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.classes.types :as t]
+            [arbace.j2g.edge :as edge]
+            [arbace.j2g.outside :as outside]
+            [arbace.repr.java.classfile :as cf])
+  (:import (java.io File)
+           (java.util.concurrent ConcurrentHashMap)))
+
+;; ---------------------------------------------------------------------------------------
+;; the platform
+
+(def ^:dynamic *platform*
+  "{:dir PLATFORM :modules [name ...] :pkgs ConcurrentHashMap}: the exploded modules."
+  nil)
+
+(defn platform [dir]
+  {:dir (str dir)
+   :modules (vec (sort (for [^File m (or (.listFiles (File. (str dir))) (make-array File 0))
+                             :when (.isFile (File. m "module-info.class"))]
+                         (.getName m))))
+   :pkgs (ConcurrentHashMap.)})
+
+(defn- package-dir [^String n] (let [i (.lastIndexOf n "/")] (if (neg? i) "" (subs n 0 i))))
+
+(defn- class-file
+  "The platform's class file of internal name n, or nil."
+  ^File [^String n]
+  (let [{:keys [dir modules ^ConcurrentHashMap pkgs]} *platform*
+        pd (package-dir n)
+        ms (or (.get pkgs pd)
+               (let [ms (vec (filter #(.isDirectory (File. (str dir "/" % "/" pd))) modules))]
+                 (.putIfAbsent pkgs pd ms)
+                 ms))]
+    (some (fn [m] (let [f (File. (str dir "/" m "/" n ".class"))] (when (.isFile f) f))) ms)))
+
+;; ---------------------------------------------------------------------------------------
+;; what reflection reads of a class file beyond A8c's declarations
+
+(defn- u1 ^long [^bytes b ^long i] (bit-and (long (aget b i)) 0xff))
+(defn- u2 ^long [^bytes b ^long i] (bit-or (bit-shift-left (u1 b i) 8) (u1 b (inc i))))
+(defn- u4 ^long [^bytes b ^long i] (bit-or (bit-shift-left (u2 b i) 16) (u2 b (+ i 2))))
+(defn- s4 ^long [^bytes b ^long i] (long (unchecked-int (u4 b i))))
+
+(defn- pool
+  "The constant pool: an object array (utf8 entries as strings, the rest [tag operand ...]) and the
+  offset after it."
+  [^bytes b]
+  (let [n (u2 b 8)
+        out (object-array n)]
+    (loop [k 1 i 10]
+      (if (>= k n)
+        [out i]
+        (let [tag (u1 b i)]
+          (case (int tag)
+            1 (let [len (u2 b (inc i))
+                    s (String. b (int (+ i 3)) (int len) "UTF-8")]
+                ;; modified UTF-8 differs from UTF-8 only for NUL and supplementary characters, which no
+                ;; name or annotation string of the edge holds (a check: no 0xC0 0x80, no 0xED pair)
+                (aset out k s)
+                (recur (inc k) (long (+ (+ i 3) len))))
+            3 (do (aset out k [:integer (s4 b (inc i))]) (recur (inc k) (+ i 5)))
+            4 (do (aset out k [:float (Float/intBitsToFloat (unchecked-int (u4 b (inc i))))]) (recur (inc k) (+ i 5)))
+            5 (do (aset out k [:long (bit-or (bit-shift-left (u4 b (inc i)) 32) (u4 b (+ i 5)))]) (recur (+ k 2) (+ i 9)))
+            6 (do (aset out k [:double (Double/longBitsToDouble (bit-or (bit-shift-left (u4 b (inc i)) 32) (u4 b (+ i 5))))])
+                  (recur (+ k 2) (+ i 9)))
+            (7 8 16 19 20) (do (aset out k [tag (u2 b (inc i))]) (recur (inc k) (+ i 3)))
+            (9 10 11 12 17 18) (recur (inc k) (+ i 5))
+            15 (recur (inc k) (+ i 4))
+            (throw (ex-info (str "class file: constant pool tag " tag " at " i) {:tag tag :offset i}))))))))
+
+(defn- utf ^String [^objects p ^long k] (aget p k))
+(defn- named [^objects p ^long k] (when (pos? k) (utf p (second (aget p k)))))
+
+(defn- attributes
+  "The attributes at offset i: [{name [start length]} offset-after]."
+  [^objects p ^bytes b ^long i]
+  (let [n (u2 b i)]
+    (loop [k 0 i (+ i 2) out {}]
+      (if (= k n)
+        [out i]
+        (let [len (u4 b (+ i 2))]
+          (recur (inc k) (long (+ (+ i 6) len)) (assoc out (utf p (u2 b i)) [(+ i 6) len])))))))
+
+(declare annotation)
+
+(defn- const-of [^objects p ^long k]
+  (let [e (aget p k)] (if (string? e) e (second e))))
+
+(defn- element
+  "An element_value at i (JVMS 4.7.16.1) as ASM's visitor gives it to arbace.classes.jvm's reader
+  (chars as their codes, as the edge writes them): [value offset-after]."
+  [^objects p ^bytes b ^long i]
+  (let [tag (char (u1 b i))
+        c (fn [ty v] {:const {:val v :type ty}})]
+    (case tag
+      (\B \S \I) [(c (str tag) (long (const-of p (u2 b (inc i))))) (+ i 3)]
+      \C [(c "C" (long (const-of p (u2 b (inc i))))) (+ i 3)]
+      \Z [(c "Z" (not (zero? (long (const-of p (u2 b (inc i))))))) (+ i 3)]
+      \J [(c "J" (long (const-of p (u2 b (inc i))))) (+ i 3)]
+      \F [(c "F" (const-of p (u2 b (inc i)))) (+ i 3)]
+      \D [(c "D" (const-of p (u2 b (inc i)))) (+ i 3)]
+      \s [(c "Ljava/lang/String;" (utf p (u2 b (inc i)))) (+ i 3)]
+      \e [{:enum (utf p (u2 b (inc i))) :name (utf p (u2 b (+ i 3)))} (+ i 5)]
+      \c [{:class (utf p (u2 b (inc i)))} (+ i 3)]
+      \@ (let [[a j] (annotation p b (inc i))] [{:annotation (assoc a :nested true)} j])
+      \[ (let [n (u2 b (inc i))]
+           (loop [k 0 j (+ i 3) out []]
+             (if (= k n)
+               [{:array out} j]
+               (let [[v j] (element p b j)] (recur (inc k) (long j) (conj out v)))))))))
+
+(defn- annotation [^objects p ^bytes b ^long i]
+  (let [n (u2 b (+ i 2))]
+    (loop [k 0 j (+ i 4) vals {}]
+      (if (= k n)
+        [{:type (utf p (u2 b i)) :values vals} j]
+        (let [nm (utf p (u2 b j))
+              [v j] (element p b (+ j 2))]
+          (recur (inc k) (long j) (assoc vals nm v)))))))
+
+(defn- annotations-at [^objects p ^bytes b ^long i visible]
+  (let [n (u2 b i)]
+    (loop [k 0 j (+ i 2) out []]
+      (if (= k n)
+        [out j]
+        (let [[a j] (annotation p b j)] (recur (inc k) (long j) (conj out (assoc a :visible visible))))))))
+
+(defn- method-annotations
+  "A method's declaration annotations as arbace.classes.jvm/read-method-annotations reads them with
+  ASM (the visible ones, then the invisible ones; the parameters' likewise, by the attribute's index):
+  {:annotations [...] :param-annotations [[...] ...]}, one vector per parameter of desc."
+  [^objects p ^bytes b attrs desc]
+  (let [n (count (first (t/parse-method-desc desc)))
+        anns (vec (for [[an vis] [["RuntimeVisibleAnnotations" true] ["RuntimeInvisibleAnnotations" false]]
+                        :let [[i _] (get attrs an)] :when i
+                        a (first (annotations-at p b i vis))]
+                    a))
+        pas (reduce (fn [pa [an vis]]
+                      (if-let [[i _] (get attrs an)]
+                        (loop [pa pa k 0 j (inc i)]
+                          (if (= k (u1 b i))
+                            pa
+                            (let [[as j] (annotations-at p b j vis)]
+                              (recur (reduce (fn [pa a] (update pa k (fnil conj []) a)) pa as) (inc k) (long j)))))
+                        pa))
+                    (vec (repeat n []))
+                    [["RuntimeVisibleParameterAnnotations" true] ["RuntimeInvisibleParameterAnnotations" false]])]
+    {:annotations anns :param-annotations pas}))
+
+(defn- extra
+  "What reflection takes from class file bytes b beyond A8c's declarations: {:field-bits {name bits}
+  (ASM's ACC_DEPRECATED and ACC_SYNTHETIC of the Deprecated and Synthetic attributes, which
+  arbace.classes.jvm/read-fields reports), :method-anns {[name desc] annotations}, :nest-host n}."
+  [^bytes b]
+  (let [[p i] (pool b)
+        ni (u2 b (+ i 6))
+        members (fn [i f]
+                  (let [n (u2 b i)]
+                    (loop [k 0 j (+ i 2) out []]
+                      (if (= k n)
+                        [out j]
+                        (let [[attrs after] (attributes p b (+ j 6))]
+                          (recur (inc k) (long after)
+                                 (conj out (f (utf p (u2 b (+ j 2))) (utf p (u2 b (+ j 4))) attrs))))))))
+        [fs i] (members (+ i 8 (* 2 ni))
+                        (fn [nm _ attrs]
+                          [nm (bit-or (if (contains? attrs "Deprecated") 0x20000 0)
+                                      (if (contains? attrs "Synthetic") 0x1000 0))]))
+        [ms i] (members i (fn [nm desc attrs] [[nm desc] (method-annotations p b attrs desc)]))
+        [cattrs _] (attributes p b i)]
+    {:field-bits (into {} fs)
+     :method-anns (into {} ms)
+     :nest-host (when-let [[j _] (get cattrs "NestHost")] (named p (u2 b j)))}))
+
+(def ^:private none (Object.))
+(def ^:private ^ConcurrentHashMap classes (ConcurrentHashMap.))
+
+(declare klass)
+
+(def ^:private jfr-methods
+  "The methods HotSpot's JFR adds to an event class at its load (jfrEventClassTransformer.cpp's
+  add_method_infos: public and synthetic), which its reflection then reports as declared."
+  [["begin" "()V"] ["end" "()V"] ["commit" "()V"] ["isEnabled" "()Z"] ["shouldCommit" "()Z"]])
+
+(defn- jfr-instrumented?
+  "Does HotSpot extend class c's schema when it loads it (jdk26u's
+  src/hotspot/share/jfr/instrumentation/jfrEventClassTransformer.cpp, on_klass_creation and
+  schema_extend_event_subklass_bytes): a concrete subclass of jdk.internal.event.Event or jdk.jfr.Event
+  that declares none of jfr-methods (else it is untagged and loads as it is)."
+  [c]
+  (and (zero? (bit-and (long (:flags c)) 0x0600))
+       (loop [s (:super c)]
+         (cond (nil? s) false
+               (#{"jdk/internal/event/Event" "jdk/jfr/Event"} s) true
+               :else (recur (some-> (klass s) :c :super))))
+       (not-any? (fn [[nm d]] (some #(and (= nm (:name %)) (= d (:desc %))) (:methods c))) jfr-methods)))
+
+(defn- as-loaded
+  "Class file c as HotSpot loads it: an instrumented event class with jfr-methods."
+  [c]
+  (if (jfr-instrumented? c)
+    (update c :methods into (for [[nm d] jfr-methods]
+                              {:name nm :desc d :flags 0x1001 :signature nil :annotations [] :exceptions []}))
+    c))
+
+(defn klass
+  "The platform's class n: {:c (classfile/parse's declarations) :x (extra's)}, or nil."
+  [n]
+  (let [v (.get classes n)]
+    (if (some? v)
+      (when-not (identical? v none) v)
+      (let [r (or (when-let [f (class-file n)]
+                    (let [b (java.nio.file.Files/readAllBytes (.toPath f))
+                          c (cf/parse b)]
+                      (when (= n (:this c)) {:c (as-loaded c) :x (extra b)})))
+                  none)]
+        (.putIfAbsent classes n r)
+        (when-not (identical? r none) r)))))
+
+;; ---------------------------------------------------------------------------------------
+;; the order of the methods (the JVM's, kept recorded)
+
+(def ^:dynamic *base*
+  "The recorded edge (jdk/edge.edn as data): HotSpot's orders, which no class file holds."
+  nil)
+
+(def ^:dynamic *problems* nil)
+
+(def ^:dynamic *newer*
+  "An atom: the Arbace classes asked whether they exist that the checkout's sources define and the
+  frozen jar lacked (answered as the jar does)."
+  nil)
+
+(defn- problem! [& xs] (swap! *problems* conj (apply str xs)))
+
+(defn- canonical? [ms] (= ms (sort-by (juxt :name :desc) ms)))
+
+(defn- ordered
+  "Methods ms (sorted by name, descriptor) in the recorded order of class n's methods at path in the
+  recorded edge when that order is not the sorted one (a class of the JDK's CDS archive: HotSpot's
+  getDeclaredMethods); a member it lacks after the others, and a problem."
+  [n path ms]
+  (let [rec (get-in *base* (into [:classes n] path))]
+    (if (or (nil? rec) (canonical? rec))
+      ms
+      (let [idx (into {} (map-indexed (fn [i m] [[(:name m) (:desc m)] i]) rec))
+            unknown (remove #(contains? idx [(:name %) (:desc %)]) ms)]
+        (when (seq unknown)
+          (problem! "the JVM's order of " n "'s methods (" (str/join " " (map name path)) ") lacks "
+                    (str/join ", " (map #(str (:name %) (:desc %)) unknown))
+                    ": bin/j2g-edge update --jvm (the oracle tier)"))
+        (vec (sort-by #(get idx [(:name %) (:desc %)] Long/MAX_VALUE) ms))))))
+
+;; ---------------------------------------------------------------------------------------
+;; a class's facets
+
+(defn- info-data
+  "Class n's :info as the edge holds it (arbace.j2g.edge/info-data's form of env/reflect-info)."
+  [n {:keys [c x]}]
+  (let [base (outside/info-data c)
+        ms (vec (for [m (:methods base)]
+                  (if (= "<init>" (:name m))
+                    m
+                    (let [{:keys [annotations param-annotations]} (get (:method-anns x) [(:name m) (:desc m)])]
+                      (cond-> m
+                        (seq annotations) (assoc :annotations annotations)
+                        (some seq param-annotations) (assoc :param-annotations param-annotations))))))]
+    (assoc base
+           :nest-host (or (:nest-host x) n)
+           :fields (mapv #(update % :flags bit-or (get (:field-bits x) (:name %) 0)) (:fields base))
+           :methods (ordered n [:info :methods] ms))))
+
+(defn facets
+  "Class n's entry of the edge's :classes: :exists, :info, :generics, and the facets asked."
+  [n asked]
+  (when-let [k (klass n)]
+    (let [all (outside/facets-data (:c k) nil #(some-> (klass %) :c outside/info-data))
+          g (update (:generics all) :methods #(ordered n [:generics :methods] %))]
+      (merge (select-keys all (disj (set asked) :exists :info :generics :outside))
+             {:exists true :info (info-data n k) :generics g}))))
+
+;; ---------------------------------------------------------------------------------------
+;; j2g's own questions
+
+(defn- dotted [^String s] (str/replace s "/" "."))
+
+(defn- elem-desc [^String d] (if (str/starts-with? d "[") (recur (subs d 1)) d))
+
+(defn- interface? [n] (boolean (some-> (klass n) :c :flags (bit-and 0x200) pos?)))
+
+(defn- modifiers
+  "Class.getModifiers of class n (the InnerClasses entry's flags for a member class), from A8c's info."
+  [n]
+  (some-> (klass n) :c outside/info-data :flags))
+
+(defn- class-str
+  "Class.toString of the class of descriptor d: \"interface p.C\", \"class p.C\", \"class [I\", \"int\", \"void\"."
+  [^String d]
+  (cond (= d "V") "void"
+        (t/prim? d) (t/prim-desc->name d)
+        (str/starts-with? d "[") (str "class " (dotted d))
+        :else (let [n (t/desc->internal d)] (str (if (interface? n) "interface " "class ") (dotted n)))))
+
+(defn- public? [m] (pos? (bit-and (long (:flags m)) 0x0001)))
+(defn- static? [m] (pos? (bit-and (long (:flags m)) 0x0008)))
+(defn- method? [m] (not (str/starts-with? (:name m) "<")))
+
+(declare unexported? recorded)
+
+(defn- cut
+  "The edge's :cut of class n (arbace.j2g.out's cut-class-members by reflection): its public
+  methods, fields and constructors, each with its descriptor's types, in the member tables' order. A
+  constant's value is Field.get's: none when the JVM refuses the access (a class that is not public,
+  or a package its module does not export: IllegalAccessException)."
+  [n]
+  (if (str/starts-with? n "arbace/")
+    (recorded :cut n)
+  (when-let [{:keys [c]} (klass n)]
+    (let [accessible (and (some-> (modifiers n) (bit-and 0x0001) pos?)
+                          (not (unexported? (dotted (package-dir n)))))
+          jvm-const (fn [f]
+                      (let [v (:const f) d (:desc f)]
+                        (when (and accessible (some? v) (static? f) (pos? (bit-and (long (:flags f)) 0x10)))
+                          (case d
+                            ("I" "J" "S" "B" "C") (long v)
+                            "Z" (not (zero? (long v)))
+                            "Ljava/lang/String;" v
+                            nil))))]
+      {:methods (vec (for [m (sort-by (fn [m] (let [[ps r] (t/parse-method-desc (:desc m))]
+                                                (str (:name m) (vec (map class-str ps)) " " (class-str r))))
+                                      (filter #(and (public? %) (method? %)) (:methods c)))
+                           :let [[ps r] (t/parse-method-desc (:desc m))]]
+                       {:mods (:flags m) :name (:name m) :params (vec ps) :ret r}))
+       :fields (vec (for [f (sort-by :name (filter public? (:fields c)))
+                          :let [v (jvm-const f)]]
+                      (cond-> {:mods (:flags f) :name (:name f) :type (:desc f)}
+                        (some? v) (assoc :const v))))
+       :ctors (vec (for [m (sort-by #(vec (map class-str (first (t/parse-method-desc (:desc %)))))
+                                    (filter #(and (public? %) (= "<init>" (:name %))) (:methods c)))]
+                     {:mods (:flags m) :params (vec (first (t/parse-method-desc (:desc m))))}))}))))
+
+(def ^:private ^ConcurrentHashMap memo (ConcurrentHashMap.))
+
+(defn- memoized [k f]
+  (let [v (.get memo k)]
+    (if (some? v) v (let [r (f)] (.putIfAbsent memo k r) r))))
+
+(defn- public-methods
+  "Class.getMethods of class n, as a list of the methods (descriptors): its own public ones, its
+  superclass's and its superinterfaces' (but their static ones)."
+  [n]
+  (memoized [:methods n]
+            (fn []
+              (if-let [{:keys [c]} (klass n)]
+                (vec (concat (filter #(and (public? %) (method? %)) (:methods c))
+                             (when (and (:super c) (zero? (bit-and (long (:flags c)) 0x200))) (public-methods (:super c)))
+                             (mapcat #(remove static? (public-methods %)) (:interfaces c))))
+                []))))
+
+(defn- public-fields
+  "Class.getFields of class n: its public fields, its superinterfaces' and its superclass's."
+  [n]
+  (memoized [:fields n]
+            (fn []
+              (if-let [{:keys [c]} (klass n)]
+                (vec (concat (filter public? (:fields c))
+                             (mapcat public-fields (:interfaces c))
+                             (when (:super c) (public-fields (:super c)))))
+                []))))
+
+(defn- member-types
+  "The edge's :member-types of class n (arbace.j2g.embed/with-member-types by reflection): the JDK's
+  public classes its public members (getMethods, getFields, getConstructors) name."
+  [n]
+  (if (str/starts-with? n "arbace/")
+    (recorded :member-types n)
+  (when-let [{:keys [c]} (klass n)]
+    (let [descs (concat (mapcat #(let [[ps r] (t/parse-method-desc (:desc %))] (cons r ps)) (public-methods n))
+                        (map :desc (public-fields n))
+                        (mapcat #(first (t/parse-method-desc (:desc %)))
+                                (filter #(and (public? %) (= "<init>" (:name %))) (:methods c))))]
+      (vec (sort (distinct (for [d (map elem-desc descs)
+                                 :when (t/class-desc? d)
+                                 :let [tn (t/desc->internal d)]
+                                 :when (and (re-find #"^(java|javax|jdk|sun|org/xml/sax|org/w3c/dom)/" tn)
+                                            (some-> (modifiers tn) (bit-and 0x0001) pos?))]
+                             tn))))))))
+
+(def ^:private exports
+  "The platform's modules' packages: {package (dotted) exported-unqualified?}, from module-info.class's
+  Module and ModulePackages attributes."
+  (memoize
+    (fn [dir]
+      (into {}
+            (for [m (:modules *platform*)
+                  :let [b (java.nio.file.Files/readAllBytes (.toPath (File. (str dir "/" m "/module-info.class"))))
+                        [p i] (pool b)
+                        ni (u2 b (+ i 6))
+                        i (+ i 8 (* 2 ni))
+                        _ (assert (zero? (u2 b i)) "module-info.class: fields")
+                        _ (assert (zero? (u2 b (+ i 2))) "module-info.class: methods")
+                        [attrs _] (attributes p b (+ i 4))
+                        [mi _] (get attrs "Module")
+                        pkg (fn [k] (dotted (named p k)))
+                        ;; Module: name, flags, version; requires (6 bytes each); exports
+                        j (+ mi 6)
+                        j (+ j 2 (* 6 (u2 b j)))
+                        exported (loop [k 0 j (+ j 2) out #{}]
+                                   (if (= k (u2 b (+ mi 6 2 (* 6 (u2 b (+ mi 6))))))
+                                     out
+                                     (let [to (u2 b (+ j 4))]
+                                       (recur (inc k) (+ j 6 (* 2 to)) (if (zero? to) (conj out (pkg (u2 b j))) out)))))
+                        pkgs (if-let [[pi _] (get attrs "ModulePackages")]
+                               (for [k (range (u2 b pi))] (pkg (u2 b (+ pi 2 (* 2 k)))))
+                               ;; an aggregator (java.se) has no package
+                               [])]
+                  p pkgs]
+              [p (contains? exported p)])))))
+
+(defn- unexported? [pkg]
+  (let [e (exports (:dir *platform*))]
+    (and (contains? e pkg) (not (get e pkg)))))
+
+(defn- jparams
+  "A descriptor's parameters as Class.getName gives them: java.lang.Object, int, [Ljava.lang.Object;."
+  [desc]
+  (vec (for [p (first (t/parse-method-desc desc))]
+         (cond (t/prim? p) (t/prim-desc->name p)
+               (str/starts-with? p "[") (dotted p)
+               :else (dotted (t/desc->internal p))))))
+
+(defn- method-order
+  "The recorded :method-order of class n for the names asked with overloads ({name [desc ...]}; :all:
+  every name recorded), checked: HotSpot's getDeclaredMethods order of the methods n declares (arbace.j2g.out's
+  method-order: the asked overloads it does not declare, inherited or absent, are ordered after them), so
+  a name n declares is recorded, its list n's declared methods of that name, and one it does not is not."
+  [n overloads]
+  (when-let [rec (get-in *base* [:method-order n])]
+    (let [names (if (= :all overloads) (keys rec) (keys overloads))
+          declared (fn [nme] (when-let [{:keys [c]} (klass n)]
+                               (set (map #(jparams (:desc %)) (filter #(= nme (:name %)) (:methods c))))))
+          v (into {} (for [nme names :let [ps (get rec nme)] :when ps] [nme ps]))]
+      (doseq [nme names
+              :let [ps (get rec nme) ds (declared nme)]]
+        (cond
+          (and ps (not= (set ps) ds))
+          (problem! "the recorded :method-order of " n "." nme " " (pr-str ps) " is not the class file's declared methods "
+                    (pr-str (sort ds)) ": bin/j2g-edge update --jvm (the oracle tier)")
+          (and (nil? ps) (seq ds))
+          (problem! "the recorded :method-order of " n " lacks the name " nme " (declared " (pr-str (sort ds))
+                    "), asked with overloads " (pr-str (get overloads nme)) ": bin/j2g-edge update --jvm (the oracle tier)")))
+      (when (seq v) v))))
+
+(def ^:dynamic *root* "The checkout (Arbace's sources)." ".")
+
+(defn- source-class?
+  "Does the checkout's source define Arbace's class of binary name n (arbace.lang.Compiler$C:
+  arbace/lang/Compiler.ae declaring Compiler and in it C), which the frozen jar held as a class?"
+  [^String n]
+  (let [i (.lastIndexOf n ".")
+        [top & nested] (str/split (subs n (inc i)) #"\$")
+        f (io/file *root* (str (str/replace (subs n 0 i) "." "/") "/" top ".ae"))
+        decl? (fn [text nm] (re-find (re-pattern (str "\\(defclass(\\s+\\^[^\\s()]+)*\\s+" (java.util.regex.Pattern/quote nm) "[\\s)]")) text))]
+    (boolean (when (.isFile f)
+               (let [text (slurp f)] (every? #(decl? text %) (cons top nested)))))))
+
+(defn- exists?
+  "Class.forName of binary name n on the frozen JVM: a class of the platform; for Arbace's runtime
+  (arbace.*) the frozen jar's answer, kept recorded (the jar is pinned: the JVM's answer cannot change),
+  the checkout's sources that define a class the jar lacks (source-class?) counted apart (*newer*)."
+  [n]
+  (if (str/starts-with? n "arbace.")
+    (let [r (contains? (set (:exists *base*)) n)]
+      (when (and (not r) (source-class? n)) (swap! *newer* conj n))
+      r)
+    (some? (klass (str/replace n "." "/")))))
+
+(defn- recorded
+  "The recorded edge's answer to question k of section about Arbace's class n (the frozen jar's,
+  pinned: kept recorded), a problem when it has none."
+  [section k]
+  (or (get-in *base* [section k])
+      (do (problem! "no recorded " (name section) " of Arbace's class " k " (the frozen jar's): bin/j2g-edge update --jvm (the oracle tier)")
+          nil)))
+
+;; ---------------------------------------------------------------------------------------
+;; the record
+
+(defn- read-data [f] (binding [*read-eval* false] (read-string (slurp f))))
+
+(defn- merge-asked
+  "The union of edge-asked.edn's data."
+  [asks]
+  (reduce (fn [a b]
+            (merge-with (fn [x y]
+                          (cond (set? x) (into x y)
+                                ;; :classes {n #{facet}}, :method-order {n {name [desc]}}
+                                :else (merge-with (fn [p q] (if (set? p) (into p q) (merge-with (comp vec sort distinct concat) p q)))
+                                                  x y)))
+                        a b))
+          {:classes {}}
+          asks))
+
+(defn record
+  "The edge of the questions `asked` (merge-asked's), answered from the platform."
+  [asked]
+  (let [cs (into {} (for [[n fs] (:classes asked)
+                          :let [e (if (str/starts-with? n "[")
+                                    (when (klass (let [d (elem-desc n)] (if (t/class-desc? d) (t/desc->internal d) "java/lang/Object")))
+                                      (when (seq fs) (problem! "facets " (pr-str fs) " asked of the array class " n))
+                                      {:exists true})
+                                    (facets n fs))]
+                          :when e]
+                      [n e]))
+        sect (fn [k f] (into {} (for [x (get asked k) :let [v (f x)] :when (some? v)] [x v])))
+        e (merge {:classes cs}
+                 {:exists (set (filter exists? (:exists asked)))
+                  :unexported (set (filter unexported? (:unexported asked)))
+                  :cut (sect :cut cut)
+                  :member-types (sect :member-types member-types)
+                  :method-order (into {} (for [[n o] (:method-order asked) :let [v (method-order n o)] :when v] [n v]))})]
+    (into {} (remove (fn [[k v]] (and (not= k :classes) (empty? v))) e))))
+
+(defn- asked-of
+  "The questions edge e answers yes to, as edge-asked.edn's data (the answers checked alone)."
+  [e]
+  {:classes (into {} (for [[n f] (:classes e)] [n (disj (set (keys f)) :exists :info :generics)]))
+   :exists (set (:exists e))
+   :unexported (set (:unexported e))
+   :cut (set (keys (:cut e)))
+   :member-types (set (keys (:member-types e)))
+   :method-order (into {} (for [n (keys (:method-order e))] [n :all]))})
+
+(defn control
+  "The negative control's edge (GTS81 (a)): edge e with two answers wrong, the first class's :info flags
+  (ACC_FINAL flipped) and its first :exists answer dropped; [edge description]."
+  [e]
+  (let [n (first (sort (keys (:classes e))))
+        x (first (sort (:exists e)))]
+    [(-> e
+         (update-in [:classes n :info :flags] #(bit-xor (long %) 0x10))
+         (update :exists disj x))
+     (str "jdk/edge.edn with " n "'s flags and the existence of " x " changed")]))
+
+(defn -main [cmd plat base out & asked-files]
+  (binding [*platform* (platform plat)
+            *root* (System/getProperty "user.dir")
+            *newer* (atom #{})
+            *base* (read-data base)
+            *problems* (atom [])]
+    (if (= cmd "control")
+      (let [[e what] (control *base*)]
+        (edge/write-edge! out e)
+        (println what)
+        (shutdown-agents)
+        (System/exit 0))
+    (let [asked (case cmd
+                  "record" (do (when (empty? asked-files) (throw (ex-info "j2g.edge-own record: no edge-asked.edn" {})))
+                               (merge-asked (map read-data asked-files)))
+                  "asked-of" (asked-of *base*))
+          e (record asked)]
+      (edge/write-edge! out e)
+      (println (str "j2g-edge: the own record of " (count (:classes asked)) " classes asked ("
+                    (str/join ", " (for [k [:exists :unexported :cut :member-types :method-order]]
+                                     (str (count (get asked k)) " " (name k))))
+                    "): " (count (:classes e)) " classes in " out))
+      (when (seq @*newer*)
+        (println (str "   " (count @*newer*) " of Arbace's classes asked whether they exist are the checkout's and not the frozen jar's"
+                      " (answered as the jar does, kept recorded): " (str/join " " (take 5 (sort @*newer*)))
+                      (when (> (count @*newer*) 5) " ..."))))
+      (doseq [p (distinct @*problems*)] (println (str "j2g-edge: " p)))
+      (shutdown-agents)
+      (System/exit (if (seq @*problems*) 1 0))))))
