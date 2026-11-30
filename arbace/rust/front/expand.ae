@@ -78,7 +78,7 @@
 (defn- root-src ^Src [] (:src *root*))
 
 (declare split-commas fget)
-(declare eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text concat-text attr-name)
+(declare eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text pp-match-text concat-text attr-name)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Tokens
@@ -962,7 +962,7 @@
                       :span (foreign-span m) :attrs [])
                 (list 'Expr :kind (list 'If (list 'Expr :kind (list 'Unary 'Not c) :span (foreign-span m) :attrs [])
                                         (list 'Block :stmts [(list 'Stmt :kind (list 'Expr (list 'Expr :kind (list 'Call (list 'Expr :kind (list 'Path 'None (path-form ["$crate" "panicking" "panic"] m)) :span (foreign-span m) :attrs [])
-                                                                                                                  [(list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (str "assertion failed: " (items-text cond-items))) :suffix 'None)) :span nil :attrs [])])
+                                                                                                                  [(list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (str "assertion failed: " (pp-match-text (items-text cond-items)))) :suffix 'None)) :span nil :attrs [])])
                                                                                                 :span (foreign-span m) :attrs []))
                                                                     :span (foreign-span m))]
                                               :rules 'Default :span (foreign-span m))
@@ -1065,6 +1065,26 @@
 
 (defn items->stream [items]
   (let [ctx (assemble items)] (cstream ctx 0 (:eof ctx))))
+
+(defn pp-match-text
+  "queue 600e: a `match` expression's text as rustc's pretty printer writes it (pprust's print_expr_match: the arms each on a line
+  of their own, indented 4, the block closed on its own line; std's btree `assert!(match track_edge_idx { .. })`), for arms
+  without braces; any other text as it is"
+  [^String s]
+  (if-let [[_ scrut body] (re-matches #"match (.+?) \{ (.*?),? \}" s)]
+    (let [arms (loop [i 0 depth 0 start 0 out []]
+                 (if (>= i (count body))
+                   (conj out (str/trim (subs body start)))
+                   (let [c (.charAt body i)]
+                     (cond (#{\( \[} c) (recur (inc i) (inc depth) start out)
+                           (#{\) \]} c) (recur (inc i) (dec depth) start out)
+                           (and (= c \,) (zero? depth)) (recur (inc i) depth (inc i) (conj out (str/trim (subs body start i))))
+                           :else (recur (inc i) depth start out)))))
+          arms (remove str/blank? arms)]
+      (if (or (some #(re-find #"[{}]" %) arms) (re-find #"[{}]" scrut))
+        s
+        (str "match " scrut " {\n" (apply str (map #(str "    " % ",\n") arms)) "}")))
+    s))
 
 (defn items-text
   "The items' text as rustc's pretty printer joins tokens (an approximation: the root's text where the items are
