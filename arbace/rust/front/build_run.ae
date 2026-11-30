@@ -1186,6 +1186,11 @@
   (mono/resolve-call), else nil; nil outside a run"
   nil)
 
+(def ^:dynamic *resolve-const*
+  "queue 600c: within a run, a library trait's associated constant [DEF ARGS] at concrete arguments resolved by mono
+  (mono/resolve-assoc-const: the impl's constant, or DEF itself for the trait's default); nil outside a run"
+  nil)
+
 (def ^:dynamic *normalize-ty*
   "queue n-rust-dyn (448-4 (a) 4): within a run, a type's projections normalized by mono (mono/normalize-ty: the solver over
   std's interface and the program); nil outside a run"
@@ -1421,22 +1426,34 @@
           (swap! const-bodies-cache assoc (System/identityHashCode m) cs)
           cs))))
 
-(declare core-instance)
+(declare core-instance eval-assoc-const)
 (defn- eval-local-const
   "queue 462 (448-4 (a) 5, DECISION 448-3 (a)): the value of a library crate's constant D (its def path, no arguments) as CTFE
   evaluates it: its exported body (const-bodies) reprinted in the program's crate and evaluated by eval-promoted (a constant's
   own body: _0's value), the constants it names in turn, size_of and align_of by mono's layout: `(scalar BITS SIZE)` for a
   scalar's bytes, else nil (the constant stays unevaluated and the body refused, as before)"
-  [d seen & [indirect?]]
+  [d seen & [indirect? args]]
+  (when (and (System/getenv "RF_CONST_TRACE") (string? d) (not (get (const-bodies) d)))
+    (binding [*out* *err*] (println "eval-local-const: no body" d)))
   (when-let [cb (and (string? d) (not (seen d)) (get (const-bodies) d))]
     (try
-      (let [b (binding [*instance-def* d] (reprint cb []))   ; rust-l1: its inline consts named under it (thread_local!'s closure)
-            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (empty? as) (eval-local-const d2 (conj seen d)))))
+      (let [b (binding [*instance-def* d] (reprint cb (vec args)))   ; rust-l1: its inline consts named under it (thread_local!'s closure)
+            ;; (queue 600c: a trait's associated constant at concrete arguments, `<Self as Float>::SIG_TOTAL_BITS` in a default
+            ;; value evaluated at f64: eval-assoc-const)
+            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))]
+                             ;; (and another module's constant it names that the export lacks, `f64::MANTISSA_DIGITS` in
+                             ;; `impl Float for f64`'s SIG_TOTAL_BITS: wanted, its key for the next export)
+                             (when (and (string? d2) (empty? as) *inline-const-wanted* (not (get (const-bodies) d2)))
+                               (swap! *inline-const-wanted* conj [d2 []]))
+                             (if (empty? as) (eval-local-const d2 (conj seen d)) (eval-assoc-const d2 as (conj seen d) false))))
             lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
             ;; queue 464 (462-4 (a)): a call of a const fn (alloc's ZERO_CAP = Cap::new_unchecked(0)): its exported body at
             ;; the call's arguments, evaluated with the arguments' values (three calls deep at most)
             depth (atom 0)
             call (fn call [cd targs vals]
+                   ;; (queue 600c: a const fn the export lacks wanted, `Float::LARGEST_POWER_OF_TEN`'s pow2_to_pow10)
+                   (when (and *inline-const-wanted* (string? cd) (nil? (get (native-core-map) cd)))
+                     (swap! *inline-const-wanted* conj [cd []]))
                    (when-let [e (and (< @depth 3) (get (native-core-map) cd))]
                      (swap! depth inc)
                      (try (binding [*arg-values* vals]
@@ -1454,7 +1471,8 @@
           (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory)} (first (:abi l))) (= (count bs) (:size l)))
           (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l))
           (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
-          (list 'scalar (bytes->int bs) (count bs))))
+          (list 'scalar (bytes->int bs) (count bs))
+          (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const: no scalar" d (pr-str (select-keys r [:bytes :relocs]))))))
       (catch Throwable e
         (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const:" d (.getMessage e))))
         nil))))
@@ -1562,6 +1580,31 @@
                         (finally (swap! depth dec))))))]
     (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil unit-variant nil nil lay lc true))))
 
+(defn- concrete-args? [as]
+  (not-any? #(and (vector? %) (#{:param :infer :proj :ext-opaque} (first %))) (tree-seq coll? seq as)))
+
+(defn- eval-assoc-const
+  "queue 600c: a library trait's associated constant D at ARGS (`<f64 as core::num::imp::traits::Float>::BITS`, integer_decode's
+  and dec2flt's at an instance) as CTFE evaluates it: resolved by *resolve-const* (resolve_associated_item) to the impl's
+  constant, evaluated at the impl's arguments (eval-local-const), or to the trait's default value, its exported body evaluated at
+  ARGS (Self the instance's type: `SIG_BITS = Self::SIG_TOTAL_BITS - 1`); nil when the arguments are not concrete or nothing
+  resolves (the constant stays unevaluated and the body refused, as before)"
+  [d as seen indirect?]
+  (let [as (mapv instance-normalize as)]
+    (when (and (System/getenv "RF_CONST_TRACE") (not (and *resolve-const* (string? d) (seq as) (concrete-args? as))))
+      (binding [*out* *err*] (println "eval-assoc-const: not resolved" (pr-str d) (pr-str as) (some? *resolve-const*))))
+    (when (and *resolve-const* (string? d) (seq as) (concrete-args? as))
+      (when-let [[d' as'] (*resolve-const* d as)]
+        (let [as' (vec (remove c/region? as'))]
+          (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-assoc-const:" d (pr-str as) "->" d' (pr-str as'))))
+          ;; (a constant of another module the export lacks, `Lemire::MAX_EXPONENT_FAST_PATH` named from decimal.rs: wanted,
+          ;; its key for the next export, as an inline const's)
+          (when (and *inline-const-wanted* (not (get (const-bodies) d')))
+            (swap! *inline-const-wanted* conj [d' []]))
+          (if (= d' d)
+            (eval-local-const d seen indirect? as)
+            (eval-local-const d' seen indirect? as')))))))
+
 (defn- sized-const-eval
   "queue 448: core::mem::SizedTypeProperties' constants at a native instance (`<String as SizedTypeProperties>::MAX_SLICE_LEN`,
   the instance's type known) evaluated as CTFE evaluates them for the record (library/core/src/mem/mod.rs: SIZE size_of, ALIGN
@@ -1617,6 +1660,9 @@
                                                           (and (vector? %) (= :param (first %))))
                                                      (tree-seq coll? seq cb)))))
                                (eval-local-const d #{})))
+                 ;; queue 600c: a library trait's associated constant at concrete arguments (`<f64 as Float>::BITS`): the impl's
+                 ;; constant or the trait's default value (eval-assoc-const)
+                 val (or val (when (and (nil? nm) (seq args)) (eval-assoc-const d args #{} true)))
                  ;; queue 542: a dependency's integer constant by its interface fact's value
                  val (or val (when (and (nil? nm) (empty? args) (string? d)) (iface-const-value d)))]
              ;; (queue 600: a constant of the generic body's parameters marked :mono-const: SimplifyConstCondition, which runs on
@@ -2690,6 +2736,7 @@
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))
                                          *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                         *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
                                          ;; queue 464: the program's closures as the instances' arguments, written and laid out
                                          build/*closure-form* closure-form
                                          mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
@@ -3265,7 +3312,8 @@
                                        *inline-const-wanted* inline-const-wanted
                                        *type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                        *normalize-ty* (fn [t] (mono/normalize-ty n t))
-                                       *resolve-call* (fn [d args] (mono/resolve-call n d args))]
+                                       *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                       *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
                                (f)))
               ;; each item at its identity, printed in the program's crate as a native core instance is (build-run's reprint)
               insts (vec (for [d defs]

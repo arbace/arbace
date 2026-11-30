@@ -1636,15 +1636,47 @@
                         [k (if (#{:local-tys} k) (mapv ext-ty v) (externalize v))]))
     :else x))
 
+(def ^:private trait-const-impls-cache (atom nil))
+
+(defn- trait-const-impls
+  "queue 600c: a local trait's associated constant D's own id (its default value) and each of the crate's trait impls' constants
+  of its name (`impl Float for f64 { const BITS: u32 = 64; }`), whose values a generic body's `<Self as Float>::BITS` takes at an
+  instance; nil for another definition and SizedTypeProperties' (sized-const-eval's)"
+  [d]
+  (let [x (try (collect/def-of d) (catch Throwable _ nil))
+        tr (:parent x)
+        trd (when tr (try (collect/def-of tr) (catch Throwable _ nil)))]
+    (when (and x (str/starts-with? (str (:kind x)) "AssocConst") (= "Trait" (:kind trd))
+               (not= "core::mem::SizedTypeProperties" (def-path-string tr)))
+      (let [ds (collect/defs)
+            c @trait-const-impls-cache
+            by (if (identical? (first c) ds)
+                 (second c)
+                 (let [m (group-by first
+                                   (for [im ds
+                                         :when (str/starts-with? (str (:kind im)) "Impl { of_trait: true")
+                                         :let [t (try (first (second (collect/impl-header (:id im)))) (catch Throwable _ nil))]
+                                         :when (number? t)]
+                                     [t (:id im)]))
+                       m (into {} (for [[t ims] m] [t (set (map second ims))]))]
+                   (reset! trait-const-impls-cache [ds m])
+                   m))
+            ims (get by tr)
+            nm (str (second (:data x)))]
+        (cons d (for [c ds :when (and (contains? ims (:parent c)) (str/starts-with? (str (:kind c)) "AssocConst") (= nm (str (second (:data c)))))]
+                  (:id c)))))))
+
 (defn- local-const-ids
   "queue 462 (448-4 (a) 5): the crate's own constants FORMS name by their local def id, with no arguments (`(unevaluated \"14\"
-  ..)`, :nc [14 []]: core::str::validations::CONT_MASK)"
+  ..)`, :nc [14 []]: core::str::validations::CONT_MASK); queue 600c: a local trait's associated constant named at arguments, its
+  default value and its impls' constants (trait-const-impls)"
   [forms]
   (set (for [x (tree-seq coll? seq forms)
              :when (and (seq? x) (= 'unevaluated (first x)))
              :let [[d as] (:nc (meta x))]
-             :when (and (number? d) (empty? as))]
-         d)))
+             :when (number? d)
+             i (if (empty? as) [d] (trait-const-impls d))]
+         i)))
 
 (defn- deferred-static-ids
   "queue 542 (C6): the crate's statics FORMS point at with their value deferred (build's `static: PATH, deferred` allocations),
@@ -1675,7 +1707,8 @@
   [r]
   (try
   (loop [todo (into (local-const-ids [r]) (deferred-static-ids [r])) seen #{} acc {} depth 0]
-    (if (or (empty? todo) (> depth 2))
+    ;; (queue 600c: seven levels, a trait's default values in a chain: EXP_BIAS, EXP_SAT, EXP_BITS, SIG_BITS, SIG_TOTAL_BITS, MANTISSA_DIGITS)
+    (if (or (empty? todo) (> depth 6))
       acc
       (let [built (for [id todo
                         :let [d (try (collect/def-of id) (catch Throwable _ nil))]
