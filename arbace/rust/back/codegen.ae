@@ -1186,16 +1186,22 @@
                                                       (:v (get-in @st [:vals (second e)])))
                                                 r (fresh!)]
                                             (when-not (:array (:ly pl)) (unsupported "index of a non-array"))
-                                            (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])))
+                                            (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
+                                                  ;; (queue 600c: a constant index into a global is a constant expression, IRBuilder's
+                                                  ;; ConstantFolder: no instruction; dragon's `POW10[9]`)
+                                                  r (if (and (integer? idx) (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl))))
+                                                      (if (zero? (long idx)) (:ptr pl) g)
+                                                      (do (emit! bb (list '= r g)) r))]
                                             {:ptr r :align (restrict-align (:align pl) (if (and *const-index-align* (integer? idx)) (* (long idx) (long (:size el))) (:size el)))
-                                             :ly el :ty (second (ty-struct (:ty pl)))})
+                                             :ly el :ty (second (ty-struct (:ty pl)))}))
                                   "cindex" (let [[_ off _ from-end] e
                                                  _ (when-not (:array (:ly pl)) (unsupported "constant index of a slice"))
                                                  el (layout lt (second (ty-struct (:ty pl))))
                                                  idx (if from-end (- (:count (:array (:ly pl))) off) off)
                                                  r (fresh!)]
-                                             (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])))
-                                             {:ptr r :align (restrict-align (:align pl) (* idx (:size el))) :ly el :ty (second (ty-struct (:ty pl)))})
+                                             (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
+                                                   r (if (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl))) (if (zero? (long idx)) (:ptr pl) g) (do (emit! bb (list '= r g)) r))]
+                                               {:ptr r :align (restrict-align (:align pl) (* idx (:size el))) :ly el :ty (second (ty-struct (:ty pl)))}))
                                   ;; place.rs's project_subslice: project_index by `from` (a constant gep, folded when 0); the
                                   ;; metadata of a slice's subslice is the reference's (rvalue ref below)
                                   "subslice" (let [[_ from to from-end] e
