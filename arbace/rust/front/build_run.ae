@@ -277,6 +277,12 @@
   ([pb raw-alloc nest-alloc unit-variant anon-discr vt-alloc layout-of local-const value?]
   (let [env (atom (into {} (map-indexed (fn [i v] [(inc i) v]) *arg-values*))) result (atom nil)
         no (fn [what x] (throw (ex-info (str "promoted: " what (when (System/getenv "RF_PROMOTED_TRACE") (str " " (pr-str x)))) {:x x})))
+        ;; queue 600c: the bytes of the allocations this evaluation made (a byte string's, a borrowed local's), by the
+        ;; relocation's target, so a pointer to one reads back (as_ascii's check, `*p` of an array: HEX_DIGITS)
+        mem (atom {})
+        pointee-bytes (fn [v] (let [[[o a]] (:relocs v)]
+                                (when (and (= 8 (count (:bytes v))) (= 1 (count (:relocs v))) (= 0 o))
+                                  (or (get @mem a) (when (and (map? a) (vector? (:bytes a)) (empty? (:relocs a))) (:bytes a))))))
         loc-of (fn [p] (if (and (seq? p) (= 'place (first p)) (= 2 (count p))) (second p) (no "a projected place" p)))
         local-ty (fn [l] (:ty (nth (:locals pb) l nil)))
         operand (fn [o]
@@ -304,17 +310,22 @@
                               {:bytes [] :align 1 :ty tyf}
                               ;; RF15: `&"two"` (a &str: its bytes' allocation and length) and `&b"ab"` (a pointer)
                               (and (seq? v) (#{'raw-str 'raw-bytes} (first v)) raw-alloc)
-                              (let [[a n] (raw-alloc (first v) (second v))]
+                              (let [[a n] (raw-alloc (first v) (second v))
+                                    _ (when-let [bs (try (alloc-bytes pb (second v)) (catch Throwable _ nil))] (swap! mem assoc a bs))]
                                 (if (= 'raw-str (first v))
                                   {:bytes (vec (concat (repeat 8 0) (le-bytes n 8))) :align 8 :relocs [[0 a]] :ty tyf}
                                   {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 a]] :ty tyf}))
                               :else (no "a constant's value" o)))
                     (copy move) (let [p (second o)]
+                                  (if-let [bs (when (and (seq? p) (= 3 (count p)) (= '(deref) (nth p 2)))
+                                                (some-> (get @env (second p)) pointee-bytes))]
+                                    ;; queue 600c: `*p` of a pointer to an allocation this evaluation knows (HEX_DIGITS' array)
+                                    {:bytes (vec bs) :align 1}
                                   (if (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
                                     ;; RF16: a field of a value whose fields are kept (a checked operator's (T, bool))
                                     (let [v (or (get @env (second p)) (no "a local not assigned" o))]
                                       (or (nth (:parts v) (second (nth p 2)) nil) (no "a field of a value without its fields" o)))
-                                    (or (get @env (loc-of p)) (no "a local not assigned" o))))
+                                    (or (get @env (loc-of p)) (no "a local not assigned" o)))))
                     ;; queue 600c: Operand::RuntimeChecks as the compile-time machine answers it (tcx.sess.ub_checks(),
                     ;; contract_checks()): false, std's units built without debug assertions (check_language_ub in
                     ;; repeat_u16's wrapping_shl, str::count's SKIP_BYTES); overflow checks left to the CTFE
@@ -575,7 +586,18 @@
                                                     (.shiftRight (biginteger (scalar-val [(first k) (* 8 n)] (:bytes v))) (int sh)))]
                                             {:bytes (le-bytes (.and (biginteger x) (.subtract (.shiftLeft (biginteger 1) (int (* 8 n))) (biginteger 1))) n)
                                              :align (scalar-align n)}))))
-                                    nil))
+                                    ;; queue 600c: escape's `HEX_DIGITS = *b"0123456789abcdef".as_ascii().unwrap()`, as CTFE runs
+                                    ;; them: `<[u8; N]>::as_ascii` of a pointer to known bytes the same pointer when every byte is
+                                    ;; ASCII (Option<&T>'s niche), else None; `Option::<&T>::unwrap` of a non-null pointer the pointer
+                                    (cond
+                                      (and (re-find #"^core::array::ascii::\{impl#\d+\}::as_ascii$" fd) (= 1 (count cargs)))
+                                      (let [v (operand (first cargs)) bs (pointee-bytes v)]
+                                        (when bs (if (every? #(< (long %) 128) bs) (select-keys v [:bytes :align :relocs]) {:bytes (vec (repeat 8 0)) :align 8})))
+                                      (and (= fd "core::option::{impl#0}::unwrap") (= 1 (count cargs))
+                                           (let [ta (first (nth ft 2 nil))] (and (vector? ta) (#{:ref :fnptr} (first ta)))))
+                                      (let [v (operand (first cargs))]
+                                        (when (and (= 8 (count (:bytes v))) (seq (:relocs v))) (select-keys v [:bytes :align :relocs])))
+                                      :else nil)))
                              cv (or iv
                                     (when (and fd *const-call*)
                                       (*const-call* fd (nth ft 2) (mapv operand cargs))))]
