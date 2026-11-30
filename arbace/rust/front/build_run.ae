@@ -419,8 +419,10 @@
                            "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
                            "FloatToInt" (val-bytes kd (f->int kd x))
                            (no (str "a cast " kind) rv))}))))))]
-    (loop [bi 0 seen #{}]
-      (when (seen bi) (no "a loop" bi))
+    ;; (queue 600c: a loop evaluated as CTFE runs it, each block visit counted, 20000 at most: repeat_u16's `while`, the
+    ;; visits in order in SEEN)
+    (loop [bi 0 seen []]
+      (when (> (count seen) 20000) (no "a loop" bi))
       (let [blk (nth (:blocks pb) bi)]
         (doseq [st (:stmts blk)]
           (case (first st)
@@ -541,8 +543,29 @@
                          (recur target (conj seen bi)))
                        ;; queue 464 (462-4 (a)): a const fn whose exported body evaluates straight through (*const-call*)
                        (let [ft (when (seq? f) (:tc (meta (nth f 2 nil))))
-                             cv (when (and target *const-call* (vector? ft) (= :fndef (first ft)) (string? (second ft)))
-                                  (*const-call* (second ft) (nth ft 2) (mapv operand cargs)))]
+                             fd (when (and target (vector? ft) (= :fndef (first ft)) (string? (second ft))) (second ft))
+                             iv (when fd
+                                  (case fd
+                                    "core::ub_checks::check_language_ub" (when (empty? cargs) {:bytes [0] :align 1})
+                                    "core::intrinsics::ctpop"
+                                    (when (= 1 (count cargs))
+                                      (let [v (operand (first cargs))]
+                                        {:bytes (le-bytes (.bitCount (biginteger (bytes->int (:bytes v)))) 4) :align 4}))
+                                    ("core::intrinsics::unchecked_shl" "core::intrinsics::unchecked_shr")
+                                    (when (= 2 (count cargs))
+                                      (let [v (operand (first cargs)) r (operand (second cargs)) n (count (:bytes v))
+                                            sh (long (bytes->int (:bytes r)))
+                                            k (or (scalar-kind (:ty v)) (let [ta (first (nth ft 2 nil))] (when (vector? ta) [(first ta) (* 8 n)])))]
+                                        (when (and (#{:int :uint} (first k)) (< -1 sh (* 8 n)))
+                                          (let [x (if (= fd "core::intrinsics::unchecked_shl")
+                                                    (.shiftLeft (biginteger (bytes->int (:bytes v))) (int sh))
+                                                    (.shiftRight (biginteger (scalar-val [(first k) (* 8 n)] (:bytes v))) (int sh)))]
+                                            {:bytes (le-bytes (.and (biginteger x) (.subtract (.shiftLeft (biginteger 1) (int (* 8 n))) (biginteger 1))) n)
+                                             :align (scalar-align n)}))))
+                                    nil))
+                             cv (or iv
+                                    (when (and fd *const-call*)
+                                      (*const-call* fd (nth ft 2) (mapv operand cargs))))]
                          (if cv
                            (do (swap! env assoc (loc-of dest) (assoc cv :ty (local-ty (loc-of dest))))
                                (recur target (conj seen bi)))
@@ -550,6 +573,9 @@
             (no "a terminator" t))))))))
 
 (defn- slice-len-fn? [d]
+                       ;; (queue 600c: and as CTFE evaluates them, check_language_ub false (its `if const` arm), the intrinsics
+                       ;; ctpop, unchecked_shl and unchecked_shr: str::count's `SKIP_BYTES = usize::repeat_u16(0x00ff)`, through
+                       ;; wrapping_shl, count_ones and unchecked_shl)
   (or (= d "core::slice::<impl [T]>::len")
       ;; queue 483: a native library instance's callee, by its def path (std-names' slice_len_fn, also outside a run)
       (= d "core::slice::{impl#0}::len")
