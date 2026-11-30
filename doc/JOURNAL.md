@@ -28373,3 +28373,54 @@ other 67 modules' forms differ from test/repr/java/expected/jdk26u.sha256 in 2,4
 jdk26u-fallbacks.edn's ceilings, but that record dates from 2026-10-28 (2a2925fce, 135 repr/java commits since) and a stale tool's
 reader is not the train's: nothing recorded. The run on this train's own tool follows (no gate step or score reads the record). The
 fallbacks' declines, ":names/hoist: no symbol" and ":names/type-tree: -", are also the 21 of the Ghidra demo's nread (1 on 2026-11-16).
+
+## 2026-11-30 — C++ round 9 merged and recorded (cpp-int7-1129): own passes 4,130 -> 4,162, independence 0.9994 -> 1.0000
+
+Branch `cpp-int7-1129` from round 8's code head `aa01012e3`. The main session merged, the integration agent reviewed the resolutions,
+fixed one branch's rules and recorded. Merged: mac/cpp-last-i-1129 `2b31393e3` (with cpp-last-f-1129 `889eb9e0b`; `b40ba4c1b`),
+mac/cpp-last-d-1129 `bf64ed6a3` (`01591c410`), mac/cpp-last-g-1129 `5e4dca2d7` (`73fa4b58a`, no code conflict), mac/cpp-last-h-1129
+`07413bda4` with its walk speedup `b9d300a5b` (`e6b6a16ba`), then mac/next `5566e62f0` (round 8 recorded; `cd5457c5a`). Pass lists
+test/cpp/sema-pass-last-{f,i,g,h}.txt and cpp-last-d's 8 rows added to sema-pass-tmpl-a.txt (the survey's "As built: cpp-tmpl-a (2)"):
+33 rows, cpp2a/constexpr-new25.C an own pass already.
+- The resolutions in arbace/cpp/template.ae, each compared with both parents, all kept as made: the declarations' hunk the union
+  (`(declare resolve-args complete-args canonical)` with cpp-last-i's cx-list-init-target, cpp-last-d's cx-closure-ref-local,
+  cpp-last-h's enum-operators and enum-operator); select-instance with cpp-last-d's cx-known-instance! thunks and cpp-last-i's
+  `(binding [*cx-selecting* sel] ...)` around both cx-sure-incomplete-instance calls (cpp-last-e's ambiguity check kept: cpp-last-d's
+  base `d7937cfa0` predates it); the text evaluator with cpp-last-h's typed loop (enum-primary, expr2, `[l lt]`) and cpp-last-i's
+  try/catch around `(expr 0)` with its sema fallback (`expr` still the value, `(first (expr2 minp))`); doc/cpp/CPP-SURVEY.md the
+  union of the sections.
+- Regression r1 at `cd5457c5a`: all 4,564 files of the own record (`bin/repr-cpp dg --corpus dg-error --front native`, 4 threads,
+  under heavy-lock at HEAVY_MEM_GIB=8: at 9 the lock's rule asks 125% of it, 11.25 GiB, where train 14's 38 GiB records left 11),
+  45 min: 32 gained (every list row), 11 recorded passes lost: three past the 300 s cap (cpp1z/constexpr-asm-3.C,
+  cpp23/ext-floating12.C, template/pr69961a.C) and 8 regressions; the dg negative control (dr2082-vs-dr1423) failed as it must.
+- The 8 (template/error8.C, parse/template2.C, pr92542.C, cpp0x/initlist-ref2.C, cpp0x/decltype28.C, decltype29.C,
+  template/array9.C, parse/semicolon4.C): run alone at each merge, they pass at `b40ba4c1b` and `01591c410` and fail at `73fa4b58a`
+  and at cpp-last-g's own head `5e4dca2d7` (its regression b3 ran 16 files). No resolution was wrong; three of cpp-last-g's rules
+  reached too far, each narrowed (`ebbdc4aed`, arbace/cpp/sema.ae):
+  ctad-template's "no placeholder before C++17" now only for the declaration's own written type (*cx-decl-qt*), where the
+  template-name rule judges it, elsewhere the hook's "missing template arguments" again (`throw S ();`, `N::C();`, `S s(...)` at
+  C++14); resolve-type-form's undeclared-name rule leaves out a name an elaborated-type-specifier of the main file declares
+  ([basic.scope.pdecl]/7's class of `operator struct D &()` and of a template argument's `struct a*`, and parse/semicolon4.C's
+  classes defined in a parameter's type that the parser declined: GCC knows each as a type); a specialization's flexible array
+  member only for the array the substitution made (`T x;` of T = int[]), not a member written with an array declarator whose bound
+  is not a constant (`Tree* L[subtrees];`, its own error).
+- Rerun n1 after the fix (93 files: the 8, the 33 list rows, every r1 file whose errors name an undeclared name that an
+  elaborated-type-specifier of its text declares, a template-name or missing template arguments, or a flexible array member; 4 threads
+  at HEAVY_MEM_GIB=8): all pass. The timeouts rerun t1 at 2 threads, at r1's code: all three pass (84, 197 and 91 s).
+- ext/attr-expr1.C (cpp-last-g's row) passes on the line-based judge by the missing-';' error cpp-last-g's parser rule now places on
+  line 8, GCC's position (cp_parser_error_1 after the previous token), not by a "no match" error.
+- Recorded from r1, t1, n1 in that order (`bin/repr-cpp dg --corpus dg-error --front native --judge --record`, ARBACE_HOST_EXE the
+  main checkout's stage 0): own passes 4,130 -> 4,162, none lost against the committed record. Then mac/next `8011cb61d` (train 14)
+  merged, no conflict. `bin/reap --record`: the matrix unchanged (C++ read 6,266 / 0 / 0, n/a 265: the read cell counts clang's
+  records, the own record only the independence); `bin/crops-score --record`: C++ completeness 1.0000, independence 0.9994 -> 1.0000
+  (read stage 0.997 -> 1.000 as rounded: 6,098 of 6,100 cases, 4,162 of the 4,166 counted dg rows own, 0.99967); `--judge --strict`,
+  records-check, markers-check: 0 problems. No gate (the user's rules).
+- Not run this round: `bin/cppi lower-essential` and `bin/cppi check --only test/cpp/essential-check.txt`. The lowered runtime's key
+  holds the namespaces it loads (sema, template and parse among them), so each round's change asks a 3 h rebuild; it is made once at
+  the final key before the consolidation gate (round 8 passed both at `aa01012e3`).
+- The 4 counted dg rows still not own: parse/limits-initializer1.C (past the 300 s cap interpreted, its parse alone 253 s; left to
+  the compiled read after the re-seed, cpp-last-h's survey), cpp0x/noexcept89.C, cpp0x/noexcept90.C and cpp0x/gen-attrs-17.2.C (n/a
+  candidates awaiting the user's decision).
+Alternatives considered: reverting cpp-last-g's three rules (its rows error15.C, underlying_type1.C and flexary30.C need them; the
+narrowed rules keep all three, n1); rerunning the whole record after the fix (the changes only take errors away where the 93 files'
+errors show them, and give back base behaviour elsewhere).
