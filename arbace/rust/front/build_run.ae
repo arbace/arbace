@@ -3316,6 +3316,40 @@
 ;; first slice"): a library crate's non-generic items, built from source and lowered by Arbace as that crate's own unit compiles
 ;; them, for arbace.rust.front.lib-unit's compare with std's IR item by item
 
+(defn- named-const-bodies
+  "queue 600c (C6 L2): the exported initializer bodies of the statics (their allocations' `static: PATH`) and the non-generic
+  constants (an unevaluated constant's :nc) BODIES name, and of those theirs in turn, each reprinted in the program's crate
+  as eval-static-body and const-whole-body reprint them; a body the export lacks or that does not reprint left out"
+  [crate bodies]
+  (loop [todo (vec bodies) seen #{} acc []]
+    (if-let [b (peek todo)]
+      (let [named (distinct
+                   (concat
+                    (for [[_ t] (:alloc-texts b)
+                          :let [p (second (re-find #"^\s*alloc\d+ \(static: ([^,]+), (?:deferred\)|size: )" (str t)))]
+                          :when p
+                          fp [(str crate "::" p) p]
+                          :when (get (const-bodies) fp)]
+                      [:static fp])
+                    (let [acc (volatile! [])]
+                      (letfn [(walk [x]
+                                (when (and (seq? x) (= 'unevaluated (first x)))
+                                  (let [[d as] (:nc (meta x))]
+                                    (when (and (string? d) (empty? as)) (vswap! acc conj [:const d]))))
+                                (cond (seq? x) (doseq [y x] (walk y)) (vector? x) (doseq [y x] (walk y))
+                                      (map? x) (doseq [y (vals x)] (walk y))))]
+                        (walk (:blocks b))
+                        (doseq [pb (vals (:promoted-bodies b))] (walk (:blocks pb))))
+                      @acc)))
+            new (remove #(contains? seen (second %)) named)
+            nb (vec (keep (fn [[k d]] (try (if (= k :static)
+                                              (let [cb (get (const-bodies) d)] (when-not (:foreign-static cb) (reprint cb [])))
+                                              (const-whole-body d))
+                                            (catch Throwable _ nil)))
+                          new))]
+        (recur (into (pop todo) nb) (into seen (map second new)) (into acc nb)))
+      acc)))
+
 (defn lib-unit-run
   "The exported bodies of RF_CORE_NATIVE whose definitions DEFS names, each at its identity (a non-generic item: no arguments),
   made the runtime bodies codegen takes as CRATE's own unit makes them: mono's facts with CRATE the local crate
@@ -3415,7 +3449,11 @@
                                                            (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n bs))
                                                            ;; (queue 600: and the drop glue their drops reach; LIB_UNIT_L2_GLUE=0 not)
                                                            (not= "0" (System/getenv "LIB_UNIT_L2_GLUE")) (into (mono/unit-drop-glues n bs))))))]
-                   (loop [todo (callees (keep (fn [[_ i]] (:body i)) insts)) seen #{} acc []]
+                   (loop [todo (let [bs (keep (fn [[_ i]] (:body i)) insts)]
+                                 ;; (queue 600c: and the instances the initializers of the statics and constants they name take
+                                 ;; by reference, transitively: OS_FUNCTIONS' OsFunctions::DEFAULT, its closures' ClosureOnceShims)
+                                 (into (callees bs) (let [cbs (in-lib #(named-const-bodies crate bs))] (when (seq cbs) (callees cbs)))))
+                          seen #{} acc []]
                      (let [new (vec (distinct (remove (fn [[d args sym]] (or (contains? seen sym) (not (contains? l2-targets sym))
                                                                              (and (empty? args) (some #{d} defs))))
                                                       todo)))]

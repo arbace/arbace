@@ -2853,7 +2853,25 @@
                                           [(:def i) (erase-regions (:args i)) sym "vtable-shim"])
                                         (when i (inst i)))]
                               :when x]
-                          x)))))))))
+                          x)
+                        ;; (queue 600c: a closure reified to a function pointer, the ClosureFnPointer cast's ClosureOnceShim,
+                        ;; `<{closure} as FnOnce<(ARGS,)>>::call_once`: OsFunctions::DEFAULT's closures, built by
+                        ;; closure-shim-instance)
+                        (for [b bodies pb (cons b (vals (:promoted-bodies b))) blk (:blocks pb) s (:stmts blk)
+                              :when (and (seq? s) (= 'assign (first s)))
+                              :let [rv (nth s 2 nil)]
+                              :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ClosureFnPointer"))
+                              :let [op (nth rv 2)
+                                    pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))
+                                    src (when (and (seq? pl) (= 2 (count pl))) (:ty (nth (:locals pb) (second pl) nil)))
+                                    c (some-> (:tc (meta src)) erase-regions)
+                                    sig (when (and (vector? c) (= :closure (first c))) (nth c 2 nil))
+                                    ins (cond (and (vector? sig) (= :fnsig (first sig)) (vector? (second sig))) (second sig)
+                                              (and (map? sig) (vector? (:inputs sig))) (:inputs sig))
+                                    tup (when ins [:tuple (erase-regions ins)])
+                                    sym (when tup (try (v0-mangle "core::ops::function::FnOnce::call_once" [c tup] true) (catch Throwable _ nil)))]
+                              :when sym]
+                          ["core::ops::function::FnOnce::call_once" [c tup] sym "closure-once-shim"])))))))))
 
 (defn vtable-alloc-in
   "rust-c6c: within build-program's bindings (program N's crate, a layout cache, the solver), vtable-alloc of C as a TR object at
