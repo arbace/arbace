@@ -1,0 +1,59 @@
+;; Go-build variant of com.sun.naming.internal.ResourceManager (J2G-SPEC §4.6): read by j2g only. getFactory, the
+;; lookup of a URL context factory (NamingManager.getURLContext's and getURLObject's: the class PREFIX.SCHEME.SCHEMEURLContextFactory
+;; for each package prefix of java.naming.factory.url.pkgs, then the default com.sun.jndi.url), makes a factory of the
+;; platform's own by VersionHelper's variant's platformFactory (java-last-1130: the ldap: and ldaps: URL context
+;; factories, in the world since java-world-1129), which jdk26u's Class.forName and Class.newInstance would not reach;
+;; any other name is loaded as jdk26u loads it. The replacing member is jdk26u's (baf63fb; Copyright (c) Oracle and/or
+;; its affiliates, GPL 2 with the Classpath Exception: LICENSE.md) as repr/java converts it, with the change named; the
+;; rest Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(in-ns 'com.sun.naming.internal)
+
+(j2g/variant ResourceManager
+  (method ^:public ^:static getFactory :throws [NamingException] [^String propName
+                                                                  ^{:tag (Hashtable ? ?)} env
+                                                                  ^Context ctx ^String classSuffix
+                                                                  ^String defaultPkgPrefix]
+    (let [^:mutable facProp (ResourceManager/getProperty propName env ctx true)]
+      (if (some? facProp)
+          (set! facProp (java-str facProp (java-str ":" defaultPkgPrefix)))
+          (set! facProp defaultPkgPrefix))
+      (let [loader (.getContextClassLoader helper)
+            key (java-str classSuffix " " facProp)
+            ^:mutable ^{:tag (Map String (WeakReference Object))} perLoaderCache nil]
+        (locking urlFactoryCache
+          (set! perLoaderCache (cast Map (.get urlFactoryCache loader)))
+          (when (nil? perLoaderCache)
+            (set! perLoaderCache (^:diamond HashMap. 11))
+            (.put urlFactoryCache loader perLoaderCache)))
+        (locking perLoaderCache
+          (let [^:mutable ^Object factory nil
+                ^{:tag (WeakReference Object)} factoryRef (cast
+                                                            WeakReference
+                                                            (.get perLoaderCache key))]
+            (when-not (identical? factoryRef NO_FACTORY)
+              (when (some? factoryRef)
+                (set! factory (.get factoryRef))
+                (when (some? factory) (return factory)))
+              (let [parser (StringTokenizer. facProp ":")
+                    ^:mutable ^String className nil]
+                (while (and (nil? factory) (.hasMoreTokens parser))
+                  (set! className (java-str (.nextToken parser) classSuffix))
+                  (try
+                    (let [^:mutable tmp (VersionHelper/platformFactory className)]
+                      (when (nil? tmp) (set! tmp (.newInstance (.loadClass helper className loader))))
+                      (set! factory tmp))
+                    (catch InstantiationException e
+                      (let [ne (NamingException. (java-str "Cannot instantiate " className))]
+                        (.setRootCause ne e)
+                        (throw ne)))
+                    (catch IllegalAccessException e
+                      (let [ne (NamingException. (java-str "Cannot access " className))]
+                        (.setRootCause ne e)
+                        (throw ne)))
+                    (catch Exception e)))
+                (.put perLoaderCache
+                      key
+                      ^WeakReference (if (some? factory)
+                                         (^:diamond WeakReference. factory)
+                                         NO_FACTORY))
+                factory))))))))
