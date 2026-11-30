@@ -28597,3 +28597,8 @@ the JVM"): drop the frozen JVM from the essential gate's `bin/j2g-edge verify`. 
   user's "Keep it recorded". Alternatives considered: a j2g run of its own in the step (two whole-program runs on the Go host, about 22
   GiB each, against seconds); answering Arbace's classes from the checkout's sources (the better answer, but jdk/edge.edn would then
   differ from the JVM's record by the 71 newer classes, and the oracle tier's check could never pass).
+- **The gate's path and the JVM's** (after the build had put the questions in `ARBACE_GATE_EXES/b88fa7f67922.../amd64/`): `bin/j2g-edge
+  verify` with nothing set, as the step runs it, passes in 30 s; `bin/j2g-edge verify --jvm` (the frozen JVM, under the heavy lock) passes
+  too: the JVM's record of the two runs is jdk/edge.edn byte for byte with j2g's questions now noted (the record mode is unchanged).
+  mac/next had not moved when this was done (`5f8b9aeb9`); java-last-1130's jdk/edge.edn (one more `:cut` class) answered from its own
+  questions (`asked-of`) is its own record byte for byte as well.
