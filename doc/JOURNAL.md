@@ -28356,3 +28356,20 @@ Helper by its simple name; the control u/Named with its in-ns), bin/j2g-unit's t
 (mac/next) Top and Helper undeclared, no failure recorded; after, declared, the call's owner Helper. bin/j2g-unit: 261 pass, the
 same 7 failures as mac/next's tree on stage 0. Not checked lightly: the translated program's run of a class without a package
 (jrt's Class.getPackageName and kin for it): the demo's rerun of its antlr job.
+
+## 2026-11-30 — bin/java-project test: round 53's java.xml checks held to the current sets (ghidra-j2g-1130)
+
+The Ghidra demo's job 1 (`bin/java-project test` in ghidra-g1i at ff359a582) passed 64 checks and failed 3, all round 53's
+(test/java/project/test.bash: the suite's java.xml plan, its class set, its chunked read). They fail on mac/next too: the
+inputs are the same files there (test/clojure/jdk-extra/java-xml-classes.txt, java-xml.edn, overlay/jdk/javac/closure.txt,
+bin/java-project and the test byte for byte). The test was stale, not the tool: it held round 53's numbers (246 classes, javac's
+tool world's 221 java.xml files all among them, StAX's 25 beside, a read process under 1 GiB) while the set grew to 273
+(8761f6df5, StAX's event reader for `:xml-stream`) and the tool world's java.xml part became java-tail3's static XML closure
+(eb408fb7f, 7172c7346: 1,488 files, 254 of the 273 among them, 19 the set's own: StAX's readers and factory, XMLConstants, QName,
+and SecuritySupport, a variant there). The read's processes start at the tool's own footprint, about 0.81 GiB now (round 53's
+whole peak), so a chunk of 19 files peaks at 1.04-1.16 GiB (1.25 on train 12's tool). The checks now count the classes file
+(the plan's :classes and the kept files equal to it), require most of the set in the tool world's part with StAX's factory kept,
+print the relation, bound a read process at 1.5 GiB, and compare byte for byte the forms of every file both hold with
+jdk/javac/forms'. Run alone (the four round 53 checks extracted, on next's tree with javac's newest tool 732172c4 and
+REPR_JAVA_STALE_OK=1, no tool at the branch's key): 4 of 4 pass, the peak 1,090,876 kB over 17 chunks, the 254 shared forms equal.
+The whole `bin/java-project test` not rerun (the coordinator's next job 1 is that run).
