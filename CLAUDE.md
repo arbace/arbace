@@ -91,7 +91,8 @@ Prior art:
   `arbace_tool`, `ARBACE_PATH`). The JVM (Java 26 explicitly, the JDK of the jdk26u checkout's own build, `${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk`, or `ARBACE_FROZEN_JAVA_HOME`, never the system default: `bin/lib/java26.bash`) runs only the frozen jar of `arbace-for-java-26-v4` (built from its tag,
   pinned by `test/oracle/frozen-jar.sha256`; `bin/lib/frozen.bash`, its tools' namespaces from the
   checkout as `.clj` links before the jar, repr/java's not among them since JN6): the oracle's
-  reference, the back end of `bin/repr-java check --suite` (the converted baseline compiled by the
+  reference (its recording, `bin/oracle record`; its check's runner on stage 0 since 2026-11-30, the frozen JVM's runner,
+  `bin/oracle check --jvm`, the oracle tier's `oracle-go-jvm`: doc/go/ORACLE.md, "As built: the runner on stage 0"), the back end of `bin/repr-java check --suite` (the converted baseline compiled by the
   jar's own compiler, Clojure's suite run on it), the edges' JVM recordings (`bin/j2g-edge --jvm`, the oracle tier's since
   2026-11-30: HotSpot's orders of `getDeclaredMethods` and the frozen jar's Arbace classes, which the own recorder keeps;
   `bin/javac-vendor edge`) and the data generators (`bin/jrt testdata|manifest|standins`,
@@ -106,7 +107,7 @@ Prior art:
   JFS52 (b)") `FlagsEnum` too, flagsgenerator compiling `Flags.java` through javax.tools' API on javac
   on Arbace (`jdk.internal.jrt.javac.SystemCompiler`): no generated source is copied.
 - `bin/clojure-tests` runs Clojure's upstream test suite against a Clojure, by default the
-  frozen baseline on the JVM (`test/baseline-results.edn`), or with `CLOJURE_TESTS_GO` the Go
+  frozen baseline on the JVM (`test/baseline-results.edn`; the JDK its alone since 2026-11-30), or with `CLOJURE_TESTS_GO` the Go
   build's test executable (`test/arbace-go-results.edn`; repr/clojure's translation and the report on the
   tools' host); `--aot` (REAP3, doc/FULL-SUPPORT-SURVEY.md, "As built: REAP3"): Clojure's AOT level, the
   suite and its libraries compiled by c2j with the runtime's namespaces on the gate's test build, j2g and
@@ -483,7 +484,9 @@ Prior art:
   (`--print-cache`, `.tmp/repr-go-print-cache`); `--fixpoint` builds G1 by the host, G2 by G1, G3 by G2 into
   `target/arbace-go/fixpoint/` and requires G2 = G3. The oracle (`bin/oracle`, `test/oracle/`,
   `doc/go/ORACLE.md`) checks it against the frozen JVM Arbace (the v4 jar's expected results,
-  `test/oracle/expected`), against its known mismatches `test/oracle/known-go-amd64-frozen.edn`.
+  `test/oracle/expected`), against its known mismatches `test/oracle/known-go-amd64-frozen.edn`; the runner
+  on stage 0 since 2026-11-30 (no JVM: the expected files read and printed back byte for byte first), the
+  frozen JVM only recording them.
   Notes in `doc/go/`.
 - The box (B1b, `doc/go/BOX-SURVEY.md`, `doc/go/BOX-NOTES.md`): the same program built with
   TamaGo (`GOOS=tamago`) as a guest of a monitor on /dev/kvm (amd64) and Hypervisor.framework
@@ -647,7 +650,7 @@ Prior art:
   minutes, 40 s cached; run by hand, `bin/diffcheck`, `bin/generated-check` without EXE and `bin/clojure-tests --aot` without
   `CLOJURE_TESTS_AOT_EXES` call `bin/arbace-go --gate-build` themselves and take its executables from that same
   `ARBACE_GATE_EXES/KEY20`, a hit after a gate run of the checkout's key, else two Go-hosted builds), Clojure's suite on the test build (`test/arbace-go-results.edn`),
-  the oracle against the frozen reference, and goi's essential check (`bin/goi check
+  the oracle against the frozen reference (its runner on stage 0 since 2026-11-30: no JVM), and goi's essential check (`bin/goi check
   --essential`: `$GOROOT/test`'s programs of `test/goi/essential.txt` interpreted against gc), Java's
   essential check (`bin/java-check --essential`: the jtreg tests of `test/java/essential.txt`
   interpreted from their committed forms against the JDK's recorded runs), and the generated variants'

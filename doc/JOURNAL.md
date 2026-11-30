@@ -28681,3 +28681,52 @@ the JVM"): drop the frozen JVM from the essential gate's `bin/j2g-edge verify`. 
   too: the JVM's record of the two runs is jdk/edge.edn byte for byte with j2g's questions now noted (the record mode is unchanged).
   mac/next had not moved when this was done (`5f8b9aeb9`); java-last-1130's jdk/edge.edn (one more `:cut` class) answered from its own
   questions (`asked-of`) is its own record byte for byte as well.
+
+## 2026-11-30 — The essential gate without the JVM, part 2 (jvm-free-1130): the oracle's runner on stage 0, the suite's steps without the JDK
+
+The user's direction (2026-11-30, through the main session): the essential gate starts no JVM; the frozen JVM (the jar of
+`arbace-for-java-26-v4`, bin/lib/frozen.bash) stays the reference that records, and the oracle tier. Part 1 is branch
+`j2g-edge-own-1130` (bin/j2g-edge verify on stage 0, its JVM record the oracle tier's `j2g-edge-jvm`), the model followed here;
+not merged into this branch (both change test/gate/frozen-env-test.bash's classifier, the same line: the merge keeps both
+alternatives, oracle's frozen paths and j2g-edge's `--jvm|trace`).
+- `oracle-go` (essential): `bin/oracle check` ran the runner `test/oracle/runner.ae` on the frozen JVM (bin/oracle's `jvm()`,
+  `frozen_view test`) while the implementation under test was the gate's executable and the expected results data
+  (test/oracle/expected, recorded by the frozen jar). Since this commit check runs the runner on stage 0
+  (`arbace_host_exe`, `ARBACE_PATH` the checkout's `test/` alone, as bin/diffcheck has run oracle.runner's run-impl, pool-map
+  and check-known since F2: no file of `arbace/` read, strace's opens); `--jvm` runs it on the frozen JVM as before; `check
+  jvm` (the frozen jar under test) still needs the jar, its runner on stage 0 unless `--jvm`; `record` and `harvest` stay on
+  the frozen JVM. Alternatives weighed: no JVM-side step at all (the runner is the same Clojure on both hosts) against keeping
+  one; kept, as the oracle tier's `oracle-go-jvm` (`check --jvm`, `:hosts [:prog :frozen :jdk]`, chain java-oracle, by hand at
+  a tag), because where the hosts can differ is their own reader, printer and regex engine, and stage 0 is an older build of
+  the runtime under test: a fault common to both could equate what differs and hide itself. The essential check guards it on
+  the reference's values: check (on either host) first reads and prints back every expected file it checks (`expected-text`,
+  as record wrote it) and requires the file byte for byte (`== the runner reads and prints back N of the N expected files
+  checked byte for byte`, else an error per file, exit 1): on stage 0 all 86 files, 6 MB, 6 s, beside the runs. `oracle-go`:
+  `:hosts [:prog :stage0]`, `:env ["ARBACE_ORACLE_EXPECTED"]` (the frozen jar's five variables gone), `:summary ["^== " 3]`.
+- `suite-go` and `suite-aot-essential` (essential), `suite-aot`, `suite-go-xml`, `java-fixtures` (full): bin/clojure-tests called
+  `arbace_use_java26` (bin/lib/java26.bash: `java -version` of the JDK, its bin/ first on PATH) for every mode but
+  `--jdk-extra-plan` and `--run-one` since 24585ae84 (2026-11-02, "Java 26 explicitly"), and the steps declared `:jdk` and
+  `ARBACE_FROZEN_JAVA_HOME` for it (suite-go had neither before). Read: the Go modes (CLOJURE_TESTS_GO, --aot, --jdk-extra-build)
+  run java and javac only in the baseline's branches (steps 3-7, each behind `[ -n "$go_exe" ]`); --java-fixtures reads with
+  repr/java on javac's tool (bin/repr-java, no JDK since JN6); java-project, j2g, build-go, program.bash and repr-clojure source
+  neither java26.bash nor frozen.bash; the suite's own process tests run bash and ls. Now the check runs for the baseline alone
+  (`[ -z "$rename" ]`, not --run-one), after the modes are parsed; the five steps without `:jdk` and `ARBACE_FROZEN_JAVA_HOME`.
+Proofs at ae6a0d477 on the gate's executable of next's key (.tmp/gate-exe/5d15493d06c80e720e3f, built at 07c08b3d7), stage 0
+linked from the main checkout's (bin/seed --link): the stage-0 runner and the JVM runner over forms/security, forms/collections,
+classes/Strings and regex/basics with --expected test/oracle/known-go-amd64-frozen.edn: the report and .tmp/oracle/check.txt
+identical but for the times (1,543 of 1,544, security.ae:172 as recorded, control-1 differing; 10 s and 0.8 GB on stage 0, 60 s on
+the JVM); classes and regex whole on stage 0, 10,176 of 10,176; the known file unchanged; the control set against its own subject
+fails the run ("control passed", exit 1); the read-back's negative control (`"2.0"` for `"2.0"` in
+expected/forms/numbers.edn) fails it; test/oracle/list-test.bash on stage 0, 7 of 7; strace -f -e trace=execve of a check: no
+java. `CLOJURE_TESTS_GO=<the gate's arbace-tests> ARBACE_FROZEN_JAVA_HOME=/nonexistent bin/clojure-tests -j 2 --no-generative
+clojure.test-clojure.macros clojure.test-clojure.string` under strace: no regressions, the control as it must, no java, javac or
+JDK path executed (72 s, 1.9 GB). test/gate/frozen-env-test.bash (its classifier: bin/oracle's frozen paths are record, harvest,
+check --jvm and check jvm, with a self-check), declared-env-test, frozen-test and test/docs/claude-md-test.bash pass; bin/gate
+--plan, --full --plan and --oracle --plan accept the table. Owed to the night after the consolidation gate (heavier than the
+4 GiB allowed tonight): the whole check on both runners (`bin/oracle check "$GATE_EXE -" --timeout 900 --expected
+test/oracle/known-go-amd64-frozen.edn` and the same with --jvm, about 10 GiB each as oracle-go's declaration, minutes),
+their reports compared; `--aot --essential` under strace without a JDK (the j2g build, about 32 GiB, heavy), or the next
+gate's audit of the five steps.
+Incident: a first `check --jvm` in the worktree started the frozen jar's build (frozen_jar builds into the checkout's own
+.tmp/oracle-frozen when it has no jar; the tag's bin/build-arbace at -Xmx8g): stopped within two minutes by its PIDs, its
+detached worktree removed; then `FROZEN_JAR` named the main checkout's pinned jar. A worktree's frozen paths want `FROZEN_JAR`.

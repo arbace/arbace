@@ -1,6 +1,7 @@
 #!/bin/bash
 # Test of bin/oracle's --only FILE and ids (GT8.4's rotation): about 40 s, on stage 0 (ARBACE_HOST_EXE, default
-# target/seed/amd64/arbace) as the implementation and the frozen jar (bin/lib/frozen.bash) as the runner's JVM.
+# target/seed/amd64/arbace) as the implementation and, since 2026-11-30, as the runner's host too (bin/oracle check's
+# runner on stage 0: no JVM; until then the frozen jar, bin/lib/frozen.bash, the runner's JVM).
 # Not in bin/gate-tests (it runs the corpus files it lists). Prints "ok NAME" per case; exit status 1 when one fails.
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
