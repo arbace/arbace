@@ -1715,14 +1715,20 @@
                                         ;; queue 600e: a zero-sized aggregate of an uninhabited variant (Result<Infallible, !>::Err,
                                         ;; ControlFlow::Break of one: Result<T, !>::branch's Err arm): its operands, then
                                         ;; codegen_tag_value's UninhabitedVariantError (codegen_set_discr's in memory), bx.abort()
-                                        (and (zst? dly) (case (:kind vr)
-                                                          :empty true
-                                                          :single (or (:uninhabited dly) (not= (long variant) (long (:index vr))))
-                                                          :multiple (boolean (:uninhabited (nth (:vs vr) variant)))
-                                                          false))
+                                        ;; (an SSA scalar or pair: then the poison value, Result<&T, !>::Err's `ret ptr poison`)
+                                        (and (or (zst? dly) (and ssa-dest (#{:scalar :pair} (:kind dly))))
+                                             (case (:kind vr)
+                                               :empty true
+                                               :single (or (:uninhabited dly) (not= (long variant) (long (:index vr))))
+                                               :multiple (boolean (:uninhabited (nth (:vs vr) variant)))
+                                               false))
                                         (do (doseq [o ops] (operand! bb o))
                                             (declare! gl (symbol "g" "llvm.trap") 'void [])
-                                            (emit! bb (list 'call 'void (symbol "g" "llvm.trap") [])))
+                                            (emit! bb (list 'call 'void (symbol "g" "llvm.trap") []))
+                                            (case (:kind dly)
+                                              :scalar (assign! bb p {:ty (:imm (:scalar dly)) :v 'poison})
+                                              :pair (let [[sa sb] (:pair dly)] (assign! bb p {:pair [{:ty (:imm sa) :v 'poison} {:ty (:imm sb) :v 'poison}]}))
+                                              nil))
                                         ssa-dest
                                         (when-let [v (aggregate-value bb dly ops variant)] (assign! bb p v))
                                         :else
@@ -2047,10 +2053,12 @@
                                        dv (operand! bb d) sc (scalar-of-op d)
                                        key (fn [v] (as-num (sext-const (:bits sc) v)))
                                        empty-unreachable (fn [b] (let [blk (nth blocks b)] (and (empty? (:stmts blk)) (= "unreachable" (name (first (:term blk)))))))
-                                       cmpbr (fn [v lt* lf]
-                                               (let [c (fresh!)]
-                                                 (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v))))
-                                                 (emit! bb (list 'br 'i1 c lt* lf))))]
+                                       ;; queue 600e: the builder's ConstantFolder, an icmp of a poison discriminant (codegen_get_discr's
+                                       ;; of an uninhabited enum) poison (Result<T, F>::from_residual at F = !: `br i1 poison`)
+                                       eq! (fn [v] (if (= 'poison (:v dv))
+                                                     'poison
+                                                     (let [c (fresh!)] (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v)))) c)))
+                                       cmpbr (fn [v lt* lf] (emit! bb (list 'br 'i1 (eq! v) lt* lf)))]
                                    (cond
                                      (or (number? (:v dv)) (boolean? (:v dv)))
                                      (let [dvv (cond (true? (:v dv)) 1 (false? (:v dv)) 0 :else (let [x (bigint (:v dv))] (if (neg? x) (+ x (.pow (java.math.BigInteger/valueOf 2) (:bits sc))) x)))
@@ -2075,9 +2083,7 @@
                                      (and (= 2 (count vals)) (empty-unreachable other))
                                      (let [[v1 t1] (first vals) [_ t2] (second vals)
                                            l1 (llbb! t1) l2 (llbb! t2)]
-                                       (let [c (fresh!)]
-                                         (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v1))))
-                                         (emit! bb (list 'br 'i1 c l1 l2))))
+                                       (emit! bb (list 'br 'i1 (eq! v1) l1 l2)))
                                      :else
                                      (let [ld (llbb! other)
                                            cases (mapv (fn [[v target]] [(symbol (:ty dv)) (key v) (llbb! target)]) vals)]
