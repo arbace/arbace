@@ -888,7 +888,9 @@
     (when *mark-crates*
       (swap! *mark-crates* assoc mark (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
       ;; RF12: a macro 2.0's tokens resolve at its definition (def-site hygiene)
-      (when-let [m (:def-site mac)] (swap! *mark-crates* assoc [:def-site mark] m)))
+      (when-let [m (:def-site mac)] (swap! *mark-crates* assoc [:def-site mark] m))
+      ;; queue 600c: a macro a statement defines: its expansion's mark -> the definition's context (resolve's lexical)
+      (when (contains? mac :def-ctxt) (swap! *mark-crates* assoc [:local-def mark] (:def-ctxt mac))))
     (or (some (fn [[m t]]
                 (when-let [[_ env] (first (filter #(= (count input) (first %)) (m-seq m 0 input 0 {})))]
                   (transcribe t env mark)))
@@ -1199,7 +1201,11 @@
           (let [ik (fget (second k) :kind)]
             (when (and (seq? ik) (= 'MacroDef (first ik)))
               (let [[_ idf md] ik]
-                (swap! *macros* assoc (second idf) {:name (second idf) :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})))))
+                ;; (queue 600c: with the definition's syntax context, :def-ctxt, so that its expansions' identifiers resolve
+                ;; to the locals in scope where it is defined: late.rs' MacroDefinition rib, which removes the expansion's mark;
+                ;; from_ascii_bytes_radix_impl's `digits` and `result` in run_unchecked_loop!)
+                (swap! *macros* assoc (second idf) {:name (second idf) :def-ctxt (if (and (seq? idf) (= 'id (first idf))) (nth idf 2 0) 0)
+                                                    :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})))))
         [(apply list (map expand-form st))]))))
 
 (declare attr-name)
