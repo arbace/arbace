@@ -6697,6 +6697,64 @@ Left:
 - HEX_DIGITS, SKIP_BYTES and align_to_offsets' inline const are left unevaluated.
 - The backtrace crates' alloca-order differs, which 600e's baba02730 should take.
 
+### Slice 15c: core's and alloc's units, the closures' layouts, CTFE's loops and the IS_ZST switch (queue 600c)
+
+Branch 600c-core-alloc on c01d9a967 (slice 14c's end). The fixes, each its own commit:
+- 0be5b7db1 core_check: ext-closure's upvars at the closure type's arguments. A closure revealed in another body (Map::fold's
+  `map_fold(self.f, g)`) kept its root's identity parameters, `[:param 4] [:param 3]`, which Map::fold reads as G and Acc: the
+  instance's closure was laid out as a usize where rustc's is zero-sized (Filter::count's and bstr's sum). 17 core entries
+  naming another function's closure (copied, cloned, Map::fold, Filter::count, Iterator's any, all, find, position,
+  try_for_each, cmp_by, iter_compare ...) were dropped and re-exported.
+- 26bde9455 inline: InstSimplify's icmp of a ranged operand against a constant in the clone (computeConstantRange's urem,
+  and, lshr, udiv). An inlined write_quad's `assert_unchecked(quad < 10_000)` passes `true`, as std's IR does.
+- b21ff0a6f inline, lib_unit: InstSimplify's load from a constant global in the clone. It waits for DECIMAL_PAIRS' bytes (see
+  Left).
+- 8f6e4d9bc typeck: a projection's alias bounds elaborated through their supertraits, for operators and normalization:
+  FloatExt::integer_decode's `(bits & Self::EXP_MASK) >> Self::SIG_BITS` on `type Int: Int` now exports.
+- adeedd734 codegen: ShlUnchecked and ShrUnchecked as build_shift_expr_rhs writes them: no mask, a zext or a `trunc nuw`.
+- f50b9aecb build_run: CTFE's check_language_ub (false), ctpop and the unchecked shifts, and loops (20,000 block visits at
+  most) in a constant's evaluation: SKIP_BYTES and LSB_SHORTS (`usize::repeat_u16`).
+- 90774316e build_run: a library constant of a memory layout an immutable allocation of its bytes (mod_inv's
+  INV_TABLE_MOD_16).
+- b220f353d build_run: the :mono-const mark kept through lib-unit's runtime body, in the value too (`(scalar BITS SIZE
+  :mono-const)`): runtime-body's walk and o0-normalize's passes dropped the metadata, so slice::Iter's `T::IS_ZST` switch was
+  still folded. slice::Iter's next, CharIndices::next and align_offset are equal in the probes.
+- 0872f03d8 build_run: an empty array's alignment in a constant's evaluation its type's (align_to's `&[]` of [usize; 0]).
+- 47e0cbe6a build_run: a generic body's inline const of an integer type evaluated at the instance (align_to_offsets' gcd), the
+  bodies the export lacks logged `lib-unit const wanted`.
+
+The cache: 13 entries exported before their files were in the extras (their callees printed `{no sig ..}`: str's index
+impls, from_utf8, from_u32, ilog2, char_count_general_case's closure, fill, contains, the sorts, dec2flt) were dropped with the
+17 above and re-exported (backup bak/native-core-items-pre-s15.edn).
+
+Measured once (s15a): the dropped entries and the new keys exported (core --add, 33 bodies; alloc whole), core rounds 6
+(round 4 wanted no new key), alloc rounds 3 (round 1 wanted nothing), own, own-std:
+
+| unit | s14c | s15a |
+|---|---|---|
+| core L2 | 795 of 891 | 896 of 925 |
+| core items | 269 of 275 | 269 of 275 |
+| alloc L2 | 354 of 368 | 365 of 368 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+Per eval case, rustc's defines (and core's among them): eval/std.rs 3,491 -> 3,379 (core 150 -> 49, alloc 3),
+intrinsics.rs 3,304 -> 3,222 (core 109 -> 31), vectors.rs 3,363 -> 3,281 (core 108 -> 30), abort.rs 3,248 -> 3,211 (core 53 ->
+20, alloc 3). Across the 74 cases rustc's defines summed went from 240,316 to 236,314. The own tree has 6,301 own defines (it had
+6,189). No L2 symbol that was equal at s14c was lost, no key was lost, and both controls differ. Keys: core +19.
+
+Left:
+- DECIMAL_PAIRS: lib-unit's static-value refuses a static with relocations (`&[u8; 200]`) and lays statics out writable,
+  so the clone's load of it is not folded (u128 _fmt_inner, enc_16lsd).
+- HEX_DIGITS (`*b"..".as_ascii().unwrap()`, an array constant through const fns) and `<f64 as Float>::SIG_BITS`-like trait
+  constants at a concrete self (dec2flt's fast path, compute_float, biased_fp_to_float, and now FloatExt::integer_decode,
+  which exports but stops at `<f64 as Float>::BITS`).
+- PadAdapter::wrap's closure: "store of a scalar from a pair" (its `&mut PadAdapter` to `&mut dyn Write` unsizing).
+- io::error's OsFunctions::DEFAULT closures, bstr's index impls, assert_failed and the Debug impls of usize and Option<usize>
+  are absent from the units (not reached by the targets).
+- bstr's Display::fmt and Result::expect's allocas (600e's alloca order).
+- From 600g: core's Zip specialization (ZipImpl's builtin candidate) and TypeId::of::<Box<dyn Any + Send>>'s inline const.
+- _mm_pause (stdarch's macros).
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
