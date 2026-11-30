@@ -37,7 +37,7 @@
 (defn kv-after
   "The value after keyword K in the form X's elements"
   [x k]
-  (let [v (vec x) i (.indexOf ^java.util.List v k)] (when (pos? i) (nth v (inc i) nil))))
+  (let [v (vec x) i (.indexOf ^java.util.List v k)] (when (>= i 0) (nth v (inc i) nil))))
 
 (def ^:dynamic *useq*
   "rust-c6c: within inline-module, an atom counting the call instructions' creation: each call or invoke carries `:useq N` (its
@@ -244,13 +244,23 @@
             ;; queue 600 (C6): simplifyMulInst's and simplifyAddInst's identities, `mul X, 1 -> X`, `add X, 0 -> X` (either side),
             ;; `sub X, 0 -> X`: an inlined ptr::copy_nonoverlapping::<u8>'s `count * size_of::<u8>()` is the count (std's IR's
             ;; realloc_fallback memcpys `min(old, new)` bytes, ours multiplied it by 1 first)
-            (mul add sub)
-            (let [[_ a b] (remove keyword? (rest o)) unit (if (= 'mul (first o)) 1 0)]
+            ;; (queue 600d: simplifyDivInst's `X / 1 -> X`, sdiv and udiv: an inlined ptr::offset_from::<u8>'s exact division by
+            ;; the size, memchr's Pointer::distance)
+            (mul add sub sdiv udiv)
+            (let [[_ a b] (remove keyword? (rest o)) unit (if ('#{mul sdiv udiv} (first o)) 1 0)]
               (cond (and (integer? b) (== unit b) (not (integer? a))) a
-                    (and (not= 'sub (first o)) (integer? a) (== unit a) (not (integer? b))) b
+                    (and ('#{mul add} (first o)) (integer? a) (== unit a) (not (integer? b))) b
                     :else nil))
+            ;; queue 600d: simplifyCastInst's eliminable cast pair, `trunc (zext X to iN) to T` X when X is a T: an inlined
+            ;; Result::unwrap's switch on its discriminant, `trunc nuw i64 (zext i1 %tag)`, is the tag (rustc_demangle's legacy
+            ;; Display::fmt; checked with the host's rustc at -C opt-level=0: `br i1 %2` on the inlined `zext i1 %2`)
+            trunc
+            (let [[_ fty x tty] (remove keyword? o) e (def-of x)]
+              (when (and (symbol? x) (seq? e) (= 'zext (first e)))
+                (let [[_ zty zx zto] (remove keyword? e)]
+                  (when (and (= zto fty) (= zty tty)) zx))))
             nil))]
-    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub} (opname i)))]
+    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub 'sdiv 'udiv 'trunc} (opname i)))]
       (let [o (subst (op-of i) (into {} (for [[k _] @sub] [k (rv k)])))]
         (vswap! defs assoc r o)
         (when-let [v (simplify o)]
@@ -581,7 +591,11 @@
                               :when (= s (callee-of i))]
                           [(useq-of i) fi bi ii])]
               (when-let [[_ fi bi ii] (when (seq sites) (apply max-key first sites))]
-                (let [[sym ret params opts body] (def-parts (nth @fs fi))]
+                (let [[sym ret params opts body] (def-parts (nth @fs fi))
+                      ;; queue 600d: InlineFunctionImpl gives a caller without a personality the callee's (whether or not the
+                      ;; call unwinds: legacy Display::fmt's inlined Result::unwrap, rust_eh_personality)
+                      cp (kv-after (nth (def-parts callee) 3) :personality)
+                      opts (if (and cp (not (kv-after opts :personality))) (conj opts :personality cp) opts)]
                   (vswap! fs assoc fi (make-def sym ret params opts (inline-call body bi ii callee))))
                 (recur)))))))
     ;; the inlined functions nothing calls any more removed (isDefTriviallyDead)

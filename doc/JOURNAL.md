@@ -25935,3 +25935,63 @@ The other causes are listed in the survey's "Slice 13c (WIP)".
 Verified on 94d1de1d3 and f25569bbe: no export key was lost, no previously equal symbol was lost, both crossed controls of
 the own tree differ, and abort.rs is at 3,259. The last round (s13d: export --add with 91f58f03a and d3d1211ed, then rounds)
 was stopped for the VM's suspension after its exports.
+## 2026-11-29 — lib-unit slice 13d: the backtrace crates after 013260606, CloneShim, alias bounds, debug info (queue 600d, VM)
+
+On 600d-backtrace fast-forwarded to 013260606, core was re-exported with --add and alloc whole, then the six crates' rounds were run
+again (/root/arbace-mac/.tmp/q600d/chain8.sh; logs in .tmp/q600d/logs/s13/). alloc's export with 2349b1ee2 builds
+Vec::extend_from_slice, so addr2line reached 229 of 233. 600c's 5a78a5ab3 settled SizeLimitedFmtAdapter's write_fmt.
+
+Three fixes, each its own commit:
+- 6e27df7e2, the CloneShim (passes/clone-shim, mono/clone-shim-instance, resolve-instance's "clone-shim"), ported from
+  compiler/rustc_mir_transform/src/shim.rs' build_clone_shim and make_shim's passes (rust-src 1.99.1, as vendored in the apks).
+  It is built the way the main agent's 8818a4573 builds the VTableShim and ClosureOnceShim. Alternative considered: keep refusing
+  it (the 12d decision); with the shims' pattern in place it took one function.
+- a70953bb1, typeck.ae: alias-implements? elaborates supertraits transitively. The main agent found the symptom: std's unit missed
+  gimli line::{impl#54}::clone. 600c's typeck commits (438be070c, 5a78a5ab3) were checked first; neither touches item bounds.
+- 53e871204, build_run.ae: o0-instance-normalize converts the debug-info maps to `(debug VALUE)` forms for o0-normalize. To find
+  it, a temporary dump of print_path's runtime body was used (not committed): its debug info was unrenamed after locals went from
+  528 to 220. Alternative considered: making every o0 pass handle maps. The conversion keeps pack-compare's representation the
+  only one.
+
+Numbers: rustc_demangle 510/562 (12d) -> 524/571 (after the merge) -> 537/577, items 39 of 45; gimli 452/470; addr2line 229/233;
+miniz_oxide 253/268; object 38/40; adler2 40/44. Own tree 7,036. abort.rs 2,073 -> 2,021 rustc's of 8,935 (backtrace crates
+143 -> 94), eval/std.rs 2,682 -> 2,630. Checks once each: the controls differ, nothing that was equal is lost, own read back
+equal, own-std (own-std2.tsv), inline-keys --record. No gate.
+
+## 2026-11-29 — lib-unit slice 14d: rustc_demangle's items equal: needs-drop, branch expectations, the inliner, block uses, opaque drops (queue 600d, VM)
+
+On 600d-backtrace from cd2723a02, the items left in rustc_demangle (legacy::demangle, legacy Display::fmt, try_parse_str_chars,
+print_const_str_literal, print_path) were taken first, then object's memchr callees. Each was diagnosed from LIB_UNIT_DUMP. When
+the reason was not plain, it was checked against the host's rustc 1.100 compiling the vendored
+rustc-demangle-0.1.28/src/lib.rs (-Zdump-mir built and SimplifyCfg-pre-optimizations, llvm-ir with and without
+prepopulated passes; scratch in .tmp/q600d/rs). The rustc sources read are rust-src 1.99.1's compiler/rustc_hir_typeck
+(coercion.rs try_find_coercion_lub and coerce_to_ref, expr.rs check_expr_if, _match.rs, expectation.rs) and
+rustc_codegen_ssa/src/mir/block.rs.
+
+Commits:
+- cf0418cdf build.ae: the needs-drop? cycle stack holds types.
+- 6f057de7c typeck.ae: branch expectations are adjusted before the branches are checked.
+- 0229170b2, 20962543a, f1e076425 and 302022a16 inline.ae:
+  - trunc(zext) folds;
+  - division by 1 folds;
+  - the callee's personality goes to the caller;
+  - kv-after finds index 0.
+- ac946b0a3 typeck.ae: a block's use items are scoped to their body.
+- f70fd5bb2 passes.ae: ElaborateDrops reveals opaque types, and hidden-type looks inside the output.
+- Taken from 600c: 6d6964d1c and e0a1b0081. Core's slice_index_fail entries were dropped (no crate of ours wants them).
+
+Alternatives considered:
+- For the branch expectations, keeping the late resolution and adding the reborrow in lub! by region inequality. That was
+  rejected: rustc's regions differ for every `&` expression, so the shape lies in the expectation.
+- For the block uses, rustc's full module scoping of traits (glob imports of `super::*`, privacy). That was left: it is riskier
+  for every crate, and only block-level uses were wrong here.
+- For the trunc fold, a codegen rule. That was rejected: the local rustc shows the fold only in inlined code (290 unfolded
+  pairs against 2 folded in the dumps), which is LLVM's InlineFunction simplifying the clone.
+
+Numbers: rustc_demangle 537 -> 542 of 577, items 39 -> 44 of 45; object 38 -> 40 of 40; the others are unchanged. The own tree
+went 7,036 -> 7,044. abort.rs went 2,021 -> 2,013 of 8,935 and eval/std.rs 2,630 -> 2,622; 73 cases went down and none went up.
+Checks, once each: the controls differ, nothing equal was lost, own read back equal, own-std (own-std3.tsv), inline-keys --record
+(unchanged). No gate.
+
+Left for 600c: the core and alloc instances in our units, with counts in the survey's "Slice 14d". For the main line: gimli's
+abbrev::new needs core's share-generics instance of assert_failed::<u64, u64> (lib-unit binds no mono/*upstream*).

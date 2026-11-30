@@ -1112,6 +1112,22 @@
                                 :else x))]
           (walk t))))))
 
+(defn- opaque-in
+  "queue 600d: the opaque type of definition ID in the type T (an output's `Option<impl Trait>`), nil when none"
+  [t id]
+  (cond (and (vector? t) (= :opaque (first t)) (= id (nth t 2 nil))) t
+        (coll? t) (some #(opaque-in % id) (if (map? t) (vals t) t))
+        :else nil))
+
+(defn- at-opaque
+  "queue 600d: the part of the type BT at the place the opaque type of definition ID has in the type PAT (BT an instance
+  of PAT), nil when the shapes part"
+  [bt pat id]
+  (cond (and (vector? pat) (= :opaque (first pat)) (= id (nth pat 2 nil))) bt
+        (and (vector? pat) (vector? bt) (= (count pat) (count bt)) (or (not (keyword? (first pat))) (= (first pat) (first bt))))
+        (some (fn [[p b]] (when (opaque-in p id) (at-opaque b p id))) (map vector pat bt))
+        :else nil))
+
 (defn- hidden-type [op]
   (let [cache (or *opaque-cache* (atom {}))]
     (if (contains? @cache op)
@@ -1123,10 +1139,13 @@
         (let [d (c/def-of (:parent od))
               out (when (and d (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d)))
                     (:output (try (tc/erased-sig (:id d)) (catch Throwable _ nil))))
-              h (when (and (vector? out) (= :opaque (first out)) (= (nth out 2 nil) (nth op 2 nil)))
+              ;; (queue 600d: an opaque type inside the output, `Option<impl Iterator>`: the body's type at its place)
+              oo (opaque-in out (nth op 2 nil))
+              h (when oo
                   (let [res (tc/body-results d)]
-                    (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty (close-definer-closures (:id d))
-                            (subst-map (param-args (nth out 3 nil) (nth op 3 nil))))))]
+                    (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty (at-opaque out (nth op 2 nil))
+                            (close-definer-closures (:id d))
+                            (subst-map (param-args (nth oo 3 nil) (nth op 3 nil))))))]
           (swap! cache assoc op h)
           h)
       (let [ds (filter (fn [d] (and (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d))
@@ -1145,6 +1164,11 @@
         (map? t) (into {} (for [[a b] t] [a (reveal b)]))
         (seq? t) (apply list (map reveal t))
         :else t))
+
+(defn- reveal-safe
+  "queue 600d: T revealed (reveal), T itself when its opaque types' definers are not at hand"
+  [t]
+  (try (reveal t) (catch Throwable _ t)))
 
 (defn- has-opaque? [t] (boolean (some #(and (vector? %) (= :opaque (first %))) (tree-seq coll? seq t))))
 
@@ -1769,9 +1793,10 @@
       ;; return, its unwind a resume block
       (when shim?
         (elaborate-drop {:place (mk-place 1 [(list 'deref)]) :path :shim :succ 1 :unwind [:to (resume-block!)]} 0))
-      ;; collect_drop_flags
+      ;; collect_drop_flags (queue 600d: a place that needs no drop, an opaque type revealed, has none, its drop removed
+      ;; below: print_const_str_literal's `Option<impl Iterator>`, its hidden type's)
       (doseq [[bb blk] (when-not shim? (map-indexed vector (:blocks body)))
-              :let [t (:term blk)] :when (= "drop" (k t))
+              :let [t (:term blk)] :when (and (= "drop" (k t)) (build/needs-drop? (reveal-safe (place-tc body (second t)))))
               :let [[r path] (find-path md (second t))] :when (= :exact r)]
         (seek! [bb (count (:stmts blk))])
         (doseq [c (children md path)]
@@ -1780,7 +1805,8 @@
       (doseq [[bb blk] (when-not shim? (map-indexed vector (:blocks body)))
               :let [t (:term blk)] :when (= "drop" (k t))
               :let [[_ p target u _ dropline] t]]
-        (if-not (build/needs-drop? (place-tc body p))
+        ;; (queue 600d: ElaborateDrops' typing env is post-analysis: an opaque type revealed, its hidden type's need)
+        (if-not (build/needs-drop? (reveal-safe (place-tc body p)))
           (patch-term! bb (list 'goto target))
           (let [[r path] (find-path md p)]
             (when (= :exact r)
@@ -1910,3 +1936,57 @@
                        needs-drop? (into [{:cleanup true :stmts [] :after-dbg [] :term (list 'drop (mk-place 1 []) 4 '(terminate "cleanup") false nil)}
                                           {:cleanup true :stmts [] :after-dbg [] :term '(resume)}]))}
             simplify-cfg abort-unwinding-calls add-call-guards)))))
+
+(defn- trivially-pure-clone-copy?
+  "Ty::is_trivially_pure_clone_copy: a type whose Clone is a copy InstSimplify may make (bool, char, !, the numbers, a function
+  item, a shared reference, a raw pointer; an array of such, a tuple of at most three)"
+  [t]
+  (case (when (vector? t) (first t))
+    (:bool :char :never :int :uint :float :fndef :ptr) true
+    :ref (not (nth t 2))
+    :array (trivially-pure-clone-copy? (second t))
+    :tuple (and (<= (count (second t)) 3) (every? trivially-pure-clone-copy? (second t)))
+    false))
+
+(defn clone-shim
+  "queue 600d (C6 L2): Clone::clone's CloneShim for T (compiler/rustc_mir_transform/src/shim.rs' build_clone_shim, then
+  make_shim's passes), `_1: &T`: a function item's or pointer's copy_shim (`_0 = copy (*_1)`); a closure's or tuple's
+  tuple_like_shim over FIELD-TYS (the upvars' or the fields' types): bb0 a goto to the first clone, bb1 the resume, bb2 the
+  return, then clone_fields' blocks, each field's `_k = &(*_1).i; _0.i = <Ti as Clone>::clone(move _k)` unwinding to the drop
+  of the fields cloned before it. Then RemoveNoopLandingPads (no instance facts: a drop is no nop), SimplifyCfg, InstSimplify's
+  simplify_primitive_clone (a trivially pure clone copy's call `_0.i = copy (*_k)` and a goto), AbortUnwindingCalls,
+  CriticalCallEdges"
+  [t field-tys]
+  (let [ty build/ty-form rt [:ref [:re-erased] false t]
+        base {:name (str "closure_shim clone " (pr-str t)) :args 1 :ret (ty t)
+              :locals [{:mut true :scope 0 :ty (ty t)} {:mut false :scope 0 :ty (ty rt)}]
+              :local-tys [t rt] :scopes [[nil nil nil nil false]] :debug []}
+        blk (fn [term & [cleanup stmts]] {:cleanup (boolean cleanup) :stmts (vec stmts) :after-dbg [] :term term})]
+    (if (nil? field-tys)
+      (-> base (assoc :blocks [(blk '(return) false [(list 'assign (mk-place 0 []) (list 'use (list 'copy (mk-place 1 [(list 'deref)]))))])]))
+      (let [n (count field-tys)
+            fcall (fn [ft] (let [f [:fndef "core::clone::Clone::clone" [ft]]] (list 'const (build/fn-const-text f) (ty f) '(zst))))
+            ;; clone_fields: field i's clone block 3+2i, its drop's cleanup block 4+2i; each clone unwinds to the previous drop
+            ;; (the first to bb1's resume), each drop to the one before it
+            fields (vec (mapcat (fn [i ft]
+                                  (let [r (+ 2 i) dest (mk-place 0 [(list 'field i (ty ft))]) unwind (if (zero? i) 1 (+ 2 (* 2 i)))]
+                                    [(blk (list 'call (fcall ft) [(list 'move (mk-place r []))] dest (+ 5 (* 2 i)) (list 'cleanup unwind)) false
+                                          [(list 'assign (mk-place r []) (list 'ref :shared (mk-place 1 [(list 'deref) (list 'field i (ty ft))])))])
+                                     (blk (list 'drop dest unwind '(terminate "cleanup") false nil) true)]))
+                                (range) field-tys))
+            refs (for [ft field-tys] [:ref [:re-erased] false ft])
+            b (-> base
+                  (update :locals into (for [r refs] {:mut false :scope 0 :ty (ty r)}))
+                  (update :local-tys into refs)
+                  (assoc :blocks (-> [(blk (list 'goto 3)) (blk '(resume) true) (blk '(return))] (into fields) (conj (blk '(goto 2))))))
+            pure (set (for [ft field-tys :when (trivially-pure-clone-copy? ft)] (fcall ft)))
+            prim (fn [body]
+                   (update body :blocks
+                           (fn [bs] (mapv (fn [b] (let [t (:term b)]
+                                                    (if (and (seq? t) (= "call" (k t)) (pure (nth t 1)) (nth t 4))
+                                                      (let [[_ _ [arg] dest target] t]
+                                                        (-> b (update :stmts conj (list 'assign dest (list 'use (list 'copy (mk-place (place-local (second arg)) [(list 'deref)])))))
+                                                            (assoc :term (list 'goto target))))
+                                                      b)))
+                                          bs))))]
+        (-> b remove-noop-landing-pads simplify-cfg prim abort-unwinding-calls add-call-guards)))))

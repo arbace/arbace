@@ -2311,6 +2311,10 @@
               (= fk :fn-once) [d args "closure-once-shim"]
               :else (throw (ex-info "mono: a closure of a lesser kind" {:fact :callee}))))
       (and fk (vector? self) (#{:fndef :fnptr} (first self))) [d args "fnptr-shim"]
+      ;; queue 600d (C6 L2): Clone::clone's builtin candidate for a function item or pointer, a closure, a tuple
+      ;; (resolve_associated_item's Clone arm): InstanceKind::Shim(Clone), built by clone-shim-instance
+      (and (= tr "core::clone::Clone") (= d "core::clone::Clone::clone") (vector? self) (#{:fndef :fnptr :closure :tuple} (first self)))
+      [d args "clone-shim"]
       :else
      (let [r (try (tc/resolve-assoc-fn tr d (vec args))
                  (catch Throwable e (throw (ex-info (str "mono: a trait method's resolution (" (.getMessage e) ")") {:fact :callee}))))]
@@ -3259,11 +3263,13 @@
                   ;; (queue 600: and a function item's FnPtrShim, `<fn item as FnOnce<A>>::call_once`, built by fnptr-shim-instance)
                   :let [fnptr? (and (= shim "fnptr-shim") (let [s (first (filter type-arg? args))] (and (vector? s) (= :fndef (first s)))))
                         ;; (queue 600: and a Fn or FnMut closure's ClosureOnceShim, built by closure-shim-instance)
-                        once? (= shim "closure-once-shim")]
-                  :when (or fnptr? once? (and (nil? shim) (not (intrinsic? d)) (not ((:names (attrs-of d)) "inline(always)"))))
+                        once? (= shim "closure-once-shim")
+                        ;; (queue 600d: and Clone::clone's CloneShim, built by clone-shim-instance)
+                        clone? (= shim "clone-shim")]
+                  :when (or fnptr? once? clone? (and (nil? shim) (not (intrinsic? d)) (not ((:names (attrs-of d)) "inline(always)"))))
                   :let [sym (try (instance-symbol (cond-> {:def d :args (erase-regions args)} fnptr? (assoc :shim shim))) (catch Throwable _ nil))]
                   :when sym]
-              (cond-> [d (erase-regions args) sym] fnptr? (conj "fnptr-shim") once? (conj "closure-once-shim")))))))))
+              (cond-> [d (erase-regions args) sym] fnptr? (conj "fnptr-shim") once? (conj "closure-once-shim") clone? (conj "clone-shim")))))))))
 
 (defn fnptr-shim-instance
   "queue 600 (C6): within build-program's bindings, the FnPtrShim of a function item called through the Fn trait method D at
@@ -3299,6 +3305,23 @@
           (when-not (and out (= :tuple (first tup)))
             (throw (ex-info "mono: a closure shim's types" {:what (str kind " of " (pr-str c))})))
           {:body (passes/closure-call-shim (if (= kind "vtable-shim") :vtable :once) c tup out (and (= :closure (first c)) (boolean (build/needs-drop? c))))})))))
+
+(defn clone-shim-instance
+  "queue 600d (C6 L2): within build-program's bindings, Clone::clone's CloneShim at ARGS ([T]): a function item's or pointer's
+  copy, a closure's over its upvars' types (a library closure's data, a local one's built body), a tuple's over its fields
+  (passes/clone-shim), as core-instance gives an instance: {:body BODY}"
+  [n args]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def)
+      (fn []
+        (let [t (erase-regions (first (filter type-arg? args)))
+              fields (case (first t)
+                       (:fndef :fnptr) nil
+                       :tuple (vec (second t))
+                       :closure (or (when (c/lib-closure? t) (mapv erase-regions (rest (nth t 4))))
+                                    (get *closure-upvars* (second t))
+                                    (throw (ex-info "mono: a clone shim's upvars" {:what (str "clone shim of " (pr-str t))}))))]
+          {:body (passes/clone-shim t fields)})))))
 
 (defn- drop-place-ty
   "queue 600 (C6): a drop terminator's place's type in body B: its local's, through its projections (a field's or a downcast

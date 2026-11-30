@@ -6609,3 +6609,120 @@ Left:
 - MAX_LEN_UTF8 as an array length outside char/methods.rs's run.
 - align_to_offsets' inline const.
 - The escape constants.
+### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
+
+The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
+and the six crates' rounds were run again before any fix. alloc's whole export takes 2349b1ee2: Vec<u8>::extend_from_slice and
+Vec::extend are built, and so is addr2line's chain below them (229 of 233). 600c's 5a78a5ab3 (a Sized impl specializes its ?Sized
+twin) settles rustc_demangle's SizeLimitedFmtAdapter Write::write_fmt, which is now SpecWriteFmt's Sized impl. L2 equal after the
+merge: rustc_demangle 524 of 571, gimli 452 of 470, addr2line 229 of 233, miniz_oxide 253 of 268, object 38 of 40, adler2 40 of 44.
+
+The fixes, each its own commit:
+- **6e27df7e2: the CloneShim** (passes.ae, mono.ae, build_run.ae). resolve-instance now takes Clone::clone's builtin candidate
+  for a function item or pointer, a closure or a tuple (resolve_associated_item's Clone arm) as `[d args "clone-shim"]`, the
+  helper's kind. unit-callees keeps it. mono/clone-shim-instance builds passes/clone-shim, a port of shim.rs' build_clone_shim:
+  - copy_shim for a function item or pointer;
+  - tuple_like_shim over the upvars' or the fields' types, with clone_fields' blocks and unwind chain;
+  - then make_shim's passes: RemoveNoopLandingPads (no instance facts, so a drop is no nop), SimplifyCfg, InstSimplify's
+    simplify_primitive_clone (a trivially pure clone copy becomes `_0.i = copy (*_k)` and a goto), AbortUnwindingCalls and
+    CriticalCallEdges.
+
+  FromFn's clone, the three closures' shims and Map's clones are equal (rustc_demangle 531 of 577).
+- **a70953bb1: typeck.ae's alias-implements?** now elaborates a projection's item bounds through every level of supertraits.
+  `<R as Reader>::Offset: Clone` holds by ReaderOffset's Copy's Clone, so gimli's derived Clone of IncompleteLineProgram<R,
+  R::Offset> applies. addr2line's LazyLines::borrow closure therefore calls <IncompleteLineProgram<R> as Clone>::clone, not <&T
+  as Clone> by autoref. This was std's walk-missed gimli line::{impl#54}::clone, found by the main agent. gimli and addr2line were
+  re-exported, and their own units are unchanged.
+- **53e871204: build_run.ae's o0-instance-normalize** now passes the runtime body's debug info, {:name :scope :value} maps, to
+  o0-normalize as `(debug VALUE)` forms, and converts them back after. map-locals, CopyProp's rule and SingleUseConsts' rule do
+  not handle the maps. So after SimplifyLocals' first renumbering the debug info named other locals, and a `?`'s `val` (a use in
+  rustc: var_debug_info) went away with its ControlFlow's downcast read. The ControlFlow then stayed an SSA pair where rustc gives
+  it an alloca. These were the printer's alloca shifts: print_path's `self.print_sep_list(..)?;`, print_const,
+  print_path_maybe_open_generics, print_type's closures and try_small_punycode_decode's closure. rustc_demangle went to 537 of
+  577, items 39 of 45, and none was lost.
+
+Checks, once each: every compare's crossed control differs, and no callee equal before differs now. `lib-unit own` has **7,036**
+own defines, read back equal, with both controls differing. own-std: **abort.rs went from 2,073 to 2,021 rustc's of 8,935**, the
+backtrace crates from 143 to 94 (rustc_demangle 45, gimli 19, miniz_oxide 17, the other three 13), and eval/std.rs from 2,682 to
+2,630. `inline-keys --record` was run for the six crates, core, alloc and memchr. No gate, and no rust-front regression run.
+
+Left:
+- core's from_ascii_bytes_radix_impl is wanted but never exported (`num-{impl#33,#39,#41}-from_ascii_bytes_radix_impl`). These are
+  macro-made fns in a macro-made `impl $int_ty`; this is core's export, so it is 600c's.
+- rustc_demangle:
+  - legacy::demangle and legacy's Display::fmt;
+  - try_parse_str_chars (a 16-byte alloca where rustc's is 40);
+  - print_const_str_literal's and print_path's block order;
+  - core's instances inside its units (slice_get_unchecked, MAX_LEN_UTF8 repeats, NonNull::from_ref's align attributes).
+- gimli's btree instances (alloc's, 18 differ).
+
+### Slice 14d: rustc_demangle's own items all equal, object's L2 all equal (queue 600d)
+
+Every fix is its own commit on 600d-backtrace (cd2723a02..), each found from LIB_UNIT_DUMP's two sides and, where the reason was
+not plain, checked against the host's rustc 1.100 compiling the vendored rustc-demangle-0.1.28 (`-Zdump-mir`, `--emit llvm-ir`,
+`-C no-prepopulate-passes`):
+- **cf0418cdf, build.ae's needs-drop?**: the cycle stack held a std ADT's path, so `Map<Map<I, F>, G>` looked like a cycle and
+  was assumed to need a drop. It holds the types now. try_parse_str_chars' `FromFn<{closure#2}>` needs no drop: no drop flag, no
+  invoke, and the 40-byte alloca is rustc's.
+- **6f057de7c, typeck.ae**: `if`'s and `match`'s branches are checked with the expectation that
+  try_structurally_resolve_and_adjust_for_branches gives, resolved before the then branch, so an unresolved variable is none. In
+  `let inner = if .. { &s[3..] } else if .. { &s[2..] } ..` the inner `if` was checked against the let's variable, so it had the
+  outer branches' type and the LUB added no reborrow. rustc's built MIR has `_2 = &(*_8)` (legacy::demangle's extra 16-byte
+  temporary).
+- **0229170b2, 20962543a, f1e076425, 302022a16, inline.ae** (the always-inliner):
+  - simplifyInstruction's eliminable cast pair, `trunc (zext X)` to X's type is X: an inlined Result::unwrap's switch;
+  - simplifyDivInst's `X / 1`: an inlined offset_from::<u8>, memchr's Pointer::distance;
+  - InlineFunctionImpl gives a caller without a personality the callee's. kv-after missed a key at index 0, and a define's
+    options start with :personality.
+
+  These made legacy Display::fmt and memchr::memchr equal.
+- **ac946b0a3, typeck.ae**: a `use` in a function's block now puts its traits in scope in that body alone: block-scope-traits,
+  the body's non-module ancestors and the closures below it. It used to put them in scope crate-wide. print_quoted_escaped_chars'
+  `use core::fmt::Write` had made print_path's `out.write_str("[")` the trait's method at autoderef step 0. Rustc takes Formatter's
+  inherent method at step 1.
+- **f70fd5bb2, passes.ae**:
+  - ElaborateDrops reveals opaque types (its typing env is post-analysis), in collect_drop_flags and in the drop's own test;
+  - hidden-type finds an opaque type inside its definer's output (`Option<impl Iterator>`, the body type's part at that
+    place).
+
+  print_const_str_literal had no drop flag left and its return block merges as rustc's.
+
+Shared commits taken from 600c: 6d6964d1c (94d1de1d3, `name#N`) and e0a1b0081 (f25569bbe). Core's three slice_index_fail
+entries were dropped. None of the six crates wants them.
+
+Numbers, after alloc, memchr and the five other crates were re-exported whole (each keeps its body count) and the rounds were
+run (chain10.sh, one round each, no new key):
+
+| crate          | L2 equal, before | L2 equal, after | items equal |
+|----------------|------------------|-----------------|-------------|
+| rustc_demangle | 537 of 577       | 542 of 577      | 44 of 45    |
+| object         | 38 of 40         | 40 of 40        |             |
+| gimli          | 452 of 470       | unchanged       | 10 of 11    |
+| addr2line      | 229 of 233       | unchanged       |             |
+| miniz_oxide    | 253 of 268       | unchanged       |             |
+| adler2         | 40 of 44         | unchanged       |             |
+
+rustc_demangle's one item that is not equal is the refused closure instance. The own tree has **7,044** defines (it had 7,036),
+read back equal, and both controls differ. own-std: 73 of 74 cases went down and none went up (584 defines in all). **abort.rs
+went from 2,021 to 2,013 rustc's of 8,935** (rustc_demangle 45 to 39), and eval/std.rs from 2,630 to 2,622. No case is all own.
+Every compare's crossed control differs, and no callee that was equal before differs now. `inline-keys --record` over the six
+crates, core, alloc and memchr changed no key. No gate, and no rust-front regression run.
+
+Left, all of them core's or alloc's instances (600c's), counted from the compares:
+- rustc_demangle has 35 core instances:
+  - slice::iter's new (9 in all six crates), {impl#171}::next (6) and as_slice (3);
+  - call_once of the try_parse_str_chars closures (3);
+  - Result::ok and unwrap_or_default's alloca alignments;
+  - from_residual's insertvalue;
+  - str's index;
+  - MAX_LEN_UTF8 in into_searcher and write_char;
+  - the escape constants (LITERAL_ESCAPE_START, HEX_DIGITS) not evaluated;
+  - from_ascii_bytes_radix_impl and fmt::Error's Debug, not exported.
+- gimli has 5 core instances and 13 alloc instances, the btree ones.
+- miniz_oxide has 15 core instances.
+- addr2line has 3 core instances and 1 alloc instance (grow_impl_runtime).
+- adler2 has 4 core instances.
+
+gimli's one item that is not equal, abbrev::Abbreviation::new, calls `assert_failed::<u64, u64>`. rustc takes core's instance
+(`..EB4_`, share-generics), and we take a local copy. lib-unit binds no mono/*upstream* (std's exported instances). That is a
+mono question for the main line or 600c, not a backtrace one.
