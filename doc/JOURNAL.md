@@ -28424,3 +28424,81 @@ test/cpp/sema-pass-last-{f,i,g,h}.txt and cpp-last-d's 8 rows added to sema-pass
 Alternatives considered: reverting cpp-last-g's three rules (its rows error15.C, underlying_type1.C and flexary30.C need them; the
 narrowed rules keep all three, n1); rerunning the whole record after the fix (the changes only take errors away where the 93 files'
 errors show them, and give back base behaviour elsewhere).
+
+## 2026-11-30 — j2g: three generic faults the Ghidra demo's sleighcompile hit (ghidra-j2g-1130)
+
+The Ghidra demo's job 3 (`bin/run-g1 build`, sleighcompile, in worktree ghidra-g1i at ff359a582 on train 12's gate build
+67ef58a13c1d and javac's tool 3d981a30166e) failed in j2g after 96 minutes (peak 23 GiB): 52,454 classes and 274,837 methods
+reached, then four duplicate Go names and an ENOTDIR writing the resources. Each is a generic j2g fault, fixed by construction
+on the branch ghidra-j2g-1130 (from mac/next 3a35e0baa); nothing Ghidra-specific enters Arbace.
+
+- **A static field named as a member table's dispatch function.** Ghidra 12.2's
+  `Ghidra/Framework/Project/src/main/java/ghidra/framework/data/TransientDataManager.java` (the release tarball under the demo's
+  `.tmp/ghidra/src/ghidra-Ghidra_12.2_build/`) declares `private static CopyOnWriteArraySet<DomainFileProxy> set`: its Go var
+  `J_..._TransientDataManager_J_set` met the class's member table's setter `C_set` (`out/member-table-form`'s `C_invoke`,
+  `C_new`, `C_get`, `C_set`), which JCS43 (a)'s reserved suffixes (`names/derived-suffix`) did not list. Listed now, with the
+  other suffixes j2g derives package members from and had left out (`SerialNew`, `AnnNew`, the annotation type's `ann`): such a
+  field is `C_set_f`. No static field of jdk/, jdk/javac/, overlay/ or arbace/ has one of the new names (grep of their forms), so
+  the shipped program's names are unchanged.
+- **A cut class named as a class of the world.** jrt's package names the JDK's classes by their simple names; a class outside
+  the world that code names (a cut class, J2G-SPEC §4.1) took its simple name even when a world class had it: javax.swing.Timer's
+  `Timer_class` beside java.util.Timer's, java.awt.Frame's beside jdk.internal.net.http.websocket.Frame's, javax.help.Map's beside
+  java.util.Map's (j2g_cut.go against j2g_classes.go). Beyond the duplicate, a class literal of the cut class would have named the
+  world's class. Now `model/go-name` names such a class by its binary name after `Cut_` (`names/cut-class-name`), from an index of
+  the world's Go names by package (`model/taken-go-names`: T's and jrt's classes, jrt's hand-written types and Class vars) built
+  once reachability has fixed T (main.ae's world state); a cut class whose name no world class has keeps its simple name, so a
+  program that built before builds the same names. The cut candidates' filter keeps judging member types by their simple names
+  (java.sql.Date's exclusion unchanged). Alternatives: renaming every cut class (churn in every program's j2g_cut.go), or a
+  rename-table row per pair (the table is for the world's own pairs; cut classes depend on the program).
+- **The resource roots' index was the copies' directory.** A resource two `--resources` directories hold (log4j-api's and
+  log4j-core's `META-INF/DEPENDENCIES`) is a root copy at `META-INF/arbace/roots/K/PATH` (A5), and the index of the roots was the
+  file `META-INF/arbace/roots`: no file system holds both, and the write failed with ENOTDIR (main.ae's write-resources!). The
+  index is `META-INF/arbace/roots-index` now (`meta/roots-resource`, read by jrt's own
+  `overlay/jdk/java.base/jdk/internal/jrt/ClassPathResources.java` and its committed forms, the literal alone changed), and
+  write-resources! refuses names where one is another's directory before writing any (`meta/path-clashes`), each clash named.
+  The weekly sample `test/programs/resources` has a root copy and would have failed the same way; the gate's store holds no pass
+  of that part. The dangling 127eac68c (bin/java-project's META-INF merge) was not taken: its substance is on next as 008003192,
+  and it is a different layer (java-project's resources.all), not j2g's per-directory root copies.
+
+Checks, light: `bin/j2g-unit` on stage 0 (ARBACE_HOST_EXE=main's target/seed/amd64/arbace): 257 pass, 7 fail, the same 7 as
+mac/next's tree on the same host (type annotations' known rows, the invokers fixture: the seed's analysis is older than the
+checkout's); the 12 new checks (test-derived-name-collisions and two in test-program-meta, each with its control) pass. A
+reproducer printing the names before and after: `C_set` -> `C_set_f`, javax.swing.Timer `Timer` -> `Cut_javax_swing_Timer`, the
+index `META-INF/arbace/roots` -> `META-INF/arbace/roots-index`. Not run: a whole-program j2g (the demo's rerun of sleighcompile
+is the proof) and `bin/jrt-convert verify` (the forms' one literal edited by hand beside the Java's).
+
+## 2026-11-30 — j2g: Java's unnamed package entered, not dropped (ghidra-j2g-1130)
+
+The Ghidra demo's job 2 (the ANTLR tool, `antlr-g1` build in ghidra-g1i at ff359a582, 234 minutes) failed in j2g with "root
+class not found: AntlrGradle" after analyzing 45,768 classes with 3 failures. AntlrGradle is the demo's driver
+(`bin/ref-g1.d/antlr/AntlrGradle.java` in the demo's repo), a class of Java's unnamed package; repr/java converted it into
+`forms.all/AntlrGradle.ae` as it writes any unit without a package declaration: no `in-ns` (names.ae's unit-text), no
+`:package` option. j2g's world entered only files with an `in-ns` (world.ae's enter!: `(if-not ns acc ...)`), so the file was
+dropped without a failure: AntlrGradle was not one of the 3 (a light load of a fixture on mac/next: the classes undeclared, the
+failures empty). A generic gap, not the demo's spec. Fixed in j2g's reader (world.ae's unnamed-package): a file with classes and
+no `in-ns` is entered in the namespace `arbace.j2g.unnamed-package` (its imports there, as a package's file's in its namespace)
+and its top-level classes get `:package ""` (classes/SPEC.md §2's option for the unnamed package, as c2j's unnamed-package
+writes it), so they are named by their simple names and resolve one another in the unnamed package (analyze's resolution by
+the class's own package). Alternative: the converter writing `:package ""` itself, which changes repr/java's recorded output
+(round-trip references, forms hashes); left as it is, j2g reads what it writes. Fixture test/j2g/unit/unnamed (Top calling
+Helper by its simple name; the control u/Named with its in-ns), bin/j2g-unit's test-unnamed-package, 4 checks: before
+(mac/next) Top and Helper undeclared, no failure recorded; after, declared, the call's owner Helper. bin/j2g-unit: 261 pass, the
+same 7 failures as mac/next's tree on stage 0. Not checked lightly: the translated program's run of a class without a package
+(jrt's Class.getPackageName and kin for it): the demo's rerun of its antlr job.
+
+## 2026-11-30 — bin/java-project test: round 53's java.xml checks held to the current sets (ghidra-j2g-1130)
+
+The Ghidra demo's job 1 (`bin/java-project test` in ghidra-g1i at ff359a582) passed 64 checks and failed 3, all round 53's
+(test/java/project/test.bash: the suite's java.xml plan, its class set, its chunked read). They fail on mac/next too: the
+inputs are the same files there (test/clojure/jdk-extra/java-xml-classes.txt, java-xml.edn, overlay/jdk/javac/closure.txt,
+bin/java-project and the test byte for byte). The test was stale, not the tool: it held round 53's numbers (246 classes, javac's
+tool world's 221 java.xml files all among them, StAX's 25 beside, a read process under 1 GiB) while the set grew to 273
+(8761f6df5, StAX's event reader for `:xml-stream`) and the tool world's java.xml part became java-tail3's static XML closure
+(eb408fb7f, 7172c7346: 1,488 files, 254 of the 273 among them, 19 the set's own: StAX's readers and factory, XMLConstants, QName,
+and SecuritySupport, a variant there). The read's processes start at the tool's own footprint, about 0.81 GiB now (round 53's
+whole peak), so a chunk of 19 files peaks at 1.04-1.16 GiB (1.25 on train 12's tool). The checks now count the classes file
+(the plan's :classes and the kept files equal to it), require most of the set in the tool world's part with StAX's factory kept,
+print the relation, bound a read process at 1.5 GiB, and compare byte for byte the forms of every file both hold with
+jdk/javac/forms'. Run alone (the four round 53 checks extracted, on next's tree with javac's newest tool 732172c4 and
+REPR_JAVA_STALE_OK=1, no tool at the branch's key): 4 of 4 pass, the peak 1,090,876 kB over 17 chunks, the 254 shared forms equal.
+The whole `bin/java-project test` not rerun (the coordinator's next job 1 is that run).

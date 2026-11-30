@@ -10,7 +10,7 @@
  * Since A5 of the Ghidra case study's G1 plan (doc/go/J2G-SPEC.md §10.3, "Resources by URL"): a resource
  * that several of a program's resource directories hold (the jars of its class path) is embedded once
  * a directory, the first at its path, directory K's at META-INF/arbace/roots/K/PATH, listed in the index
- * META-INF/arbace/roots (j2g, arbace.j2g.meta), so that getResources enumerates one URL a directory, in
+ * META-INF/arbace/roots-index (j2g, arbace.j2g.meta), so that getResources enumerates one URL a directory, in
  * the class path's order; and a translated class's class file has a URL, "jar:...!/p/C.class", as the
  * JDK's class path gives one, though no bytes (the Go build has no class files: opening it fails, so
  * getResourceAsStream answers null, as the JDK's does for a URL it cannot open). ClassLoader's resource
@@ -120,14 +120,14 @@ public final class ClassPathResources {
         return bytes0(name);
     }
 
-    /** The resource roots' index (META-INF/arbace/roots: "K NAME" a line), read once: the K's in order. */
+    /** The resource roots' index (META-INF/arbace/roots-index: "K NAME" a line; not META-INF/arbace/roots, the copies' directory), read once: the K's in order. */
     private static List<String> roots;
 
     private static List<String> roots() {
         synchronized (ClassPathResources.class) {
             if (roots == null) {
                 List<String> ks = new ArrayList<>();
-                byte[] b = bytes0("META-INF/arbace/roots");
+                byte[] b = bytes0("META-INF/arbace/roots-index");
                 if (b != null) {
                     for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
                         int i = line.indexOf(' ');
