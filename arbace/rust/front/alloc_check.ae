@@ -232,6 +232,29 @@
            want (cond (= "1" b) (set cc/backtrace-crates) (seq b) (set (str/split b #",")) :else #{})]
        (remove #(and (some #{%} cc/backtrace-crates) (not (want %))) cc/dep-crates)))))
 
+(defn- incoherent-impls
+  "queue 600 (slice 15): alloc's inherent impls of another crate's type (#[rustc_allow_incoherent_impl]: core's io::Error's
+  new, other, downcast, into_inner; CStr's, ByteStr's, Wtf8's, dyn Error's) with their functions, from alloc's native pass in
+  CACHE-DIR's sibling alloc/ (native-iface-nodebug.edn, else native-iface.edn): the helper's std-iface writes a type's inherent
+  impls of its own crate alone (rustc's inherent_impls; the incoherent ones are incoherent_impls'), so std's
+  `io::Error::new(..)` (sys/fs/unix.rs' get_access_mode) had no candidate and its type was unknown; {:impls :fns} for
+  with-native-iface, nil without the file"
+  [^String cache-dir]
+  (let [d (File. (.getParentFile (.getAbsoluteFile (File. cache-dir))) "alloc")
+        f (first (filter #(.exists ^File %) [(File. d "native-iface-nodebug.edn") (File. d "native-iface.edn")]))]
+    (when f
+      (let [nat (read-string (slurp f))
+            imps (into {} (for [[p m] (:impls nat)
+                                :when (and (nil? (:trait m)) (not (:negative m))
+                                           (let [s (:self m)]
+                                             (case (first s)
+                                               adt (not (str/starts-with? (str (second s)) "alloc::"))
+                                               dyn true
+                                               false)))]
+                            [p m]))]
+        {:impls imps
+         :fns (into {} (for [[_ m] imps [_ _ fp] (:items m) :let [fm (get (:fns nat) fp)] :when fm] [fp fm]))}))))
+
 (defn crate-setup
   "The pass's inputs over front-dir's std-names and std-iface, the crate's index (cached in CACHE-DIR/index.edn): {:std-file
   :std :si (std's interface less the crate's facts) :helper (the crate's facts) :table :names}; queue 400: for std with
@@ -252,7 +275,8 @@
         names (cc/with-core-names base (:names index))
         std (assoc (cc/with-core-kinds (cond-> (collect/load-std std-file) deps (cc/with-core-kinds (:names deps))) (:names index)) :mods names)
         std (cond-> std deps (cc/with-native-std (:native deps)))
-        si (cond-> (without-crate si-full crate) deps (cc/with-native-iface (:native deps)))]
+        si (cond-> (without-crate si-full crate) deps (cc/with-native-iface (:native deps)))
+        si (if-let [inc (when (= "std" crate) (incoherent-impls cache-dir))] (cc/with-native-iface si inc) si)]
     {:std-file std-file :std std :si si :helper (crate-facts si-full crate)
      ;; C4 (2026-11-22): core's vendored portable-simd modules' own macro_rules! beside the index's (non-vendored) ones, nearest
      ;; first as macros-for picks them (vendor.rs' from_transmute! for vendor/x86.rs: core_simd::vendor::x86 unexpanded before,

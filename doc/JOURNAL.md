@@ -25996,6 +25996,159 @@ Checks, once each: the controls differ, nothing equal was lost, own read back eq
 Left for 600c: the core and alloc instances in our units, with counts in the survey's "Slice 14d". For the main line: gimli's
 abbrev::new needs core's share-generics instance of assert_failed::<u64, u64> (lib-unit binds no mono/*upstream*).
 
+## 2026-11-30 — Rust C6: slice 14 done, std's rounds converged, std's setup with alloc's incoherent impls (queue 600, VM)
+
+Resumed slice 14 after the coordinator's merges of 600c's slice 13c, 600d's 13d and 14d and the host's rust-host-1129
+(dfeca900e, 216d85ac4, 21c3d401a).
+Done:
+- 13945815d collect.ae: path-name keeps a segment's `#N` again. 91f58f03a had added it, and the merge of 600d's e557d23c7 undid it,
+  because that line's cherry-pick 6d6964d1c of 94d1de1d3 predates the fix.
+- Core's `slice-index-slice_index_fail` entry was dropped from the cache. Then `export core --add` (6 bodies; `_mm_pause` has no
+  body in the module files because core_arch is not among them, which is 600c's area), `export alloc --add` (408 bodies, 1 refused)
+  and `export std` whole (32b9cab2e's inline promoteds need it).
+- 3bd883b71 alloc_check.ae: std's setup takes alloc's `#[rustc_allow_incoherent_impl]` impls on core's types from alloc's native
+  pass (alloc/native-iface-nodebug.edn). Before, `io::Error::new` did not resolve, because alloc's impl on core's Error was not
+  found. Now get_access_mode and get_creation_mode export, and std's export gives 705 bodies, 3 refused.
+- 8056fcdf1 lib-unit-iface-extra.txt: 600c's five lines.
+Rounds (s14/go.sh): built 5,484, 5,489, 5,494, 5,498, 5,505; they converged at round 5.
+Compare: std's L2 is 5,048 of 5,544 equal (slice 13: 4,724 of 5,193), with 366 differing and 130 refused. Items are 288 of 325
+equal (was 273). The crossed control differs.
+Checks, once each:
+- own: 7,238 own defines (was 6,902), read back equal, and both controls differ.
+- own-std: own-std-std11.tsv, 74 cases, none all own.
+- `inline-keys --record`: core +69, alloc +5, gimli +5; std, addr2line and object are unchanged.
+Numbers: abort.rs went 2,157 -> 1,823 rustc's of 8,935. Std's units went 1,335 -> 1,001: 487 unbuilt (was 840), 365 L2 differing,
+126 L2 refused, 23 items. eval/std.rs went 2,764 -> 2,429 of 9,651.
+The walk-missed gimli `line::{impl#54}::clone` (106 unbuilt from it down in slice 13) is now L2 equal and own. Of the 106, 95 are
+own; the 11 left are rustc's, all L2 differing.
+Next frontier (s14/st14/front.tsv):
+- core's small_sort_general/small_sort_network, which are walk-missed under partition's fn-pointer constant;
+- BTreeMap::get;
+- gimli's `line::{impl#8}::parse` refused;
+- the FnOnce::call_once shims with no caller.
+Considered: keeping std's incoherent-impl lookup to core's own impls. That was rejected, because rustc's coherence lets alloc's
+`#[rustc_allow_incoherent_impl]` impls of core's types be seen from every crate that links alloc.
+## 2026-11-30 — Rust C6: slice 13c's end, core's and alloc's units on the merged line (queue 600c, VM)
+
+The VM was suspended before slice 13c's last round (2026-11-29). On resuming, the branch 600c-core-alloc was fast-forwarded to
+the main line's 13945815d: std's slice 14 WIP merged with 600c's c6cfa1baa, 600d's e557d23c7, the host's C3 6dd940482 (mono.ae
+5c3269c07) and 91f58f03a restored after the merge. Shared code had moved since c6cfa1baa, so core and alloc were re-exported
+(--add) before the rounds, rather than resuming the interrupted rounds on stale exports.
+
+Done, once each: the exports (core 2 bodies added), core's rounds (no new key in round 1), alloc's rounds (likewise), the
+compares, lib-unit own, own-std over the 74 cases, blockers.ae for abort.rs and inline-keys --record for core and alloc.
+
+Numbers: core L2 513 of 554 and items 264 -> 265 of 275; alloc L2 268 of 275 and items 23 -> 25 of 25. The four
+slice_index_fail do_panic#N runtimes are equal. abort.rs went 3,259 -> 3,252 of 8,935 (core 62 -> 57) and eval/std.rs 3,850 ->
+3,843. The own tree has 5,825 own defines. Both controls differ, and no L2 symbol that was equal on 013260606 was lost
+(compared with the s13a compare logs). test/rust/front/lib-unit-core-keys.txt gains 16 keys; alloc's is unchanged.
+
+## 2026-11-30 — lib-unit's L2 targets over the union of the seven closures (queue 600f, VM)
+
+The eval score needs C2 and C6 own on all six eval cases, not only on synthetic/abort.rs. 600f measured, from the own trees'
+union (q572, q600c, q600d) and their compare logs, with no rounds, what each eval case's closure needs beyond abort.rs's
+(.tmp/q600f/600f-report.md). Every case's closure holds abort.rs's 1,488 rustc defines, and adds intrinsics 230, panics 37,
+std 589, threads 435, unwind 44, vectors 275 (1,052 distinct: core 375, std 549, alloc 107, hashbrown 21). 1,031 of them were
+unbuilt only because test/rust/front/lib-unit-CRATE-targets.txt held abort.rs's census alone, so no build asked for them.
+The coordinator's go: the targets become the union of the seven closures, and 600f is their only writer from now on.
+Made by `lib-unit census STD-IR abort=... intrinsics=... panics=... std=... threads=... unwind=... vectors=...` with LIB_UNIT_TSV
+(std's pinned IR at test/rust/runtime/ir.sha256; abort.rs's IR from q596's synthetic samples, the six from test/rust/ir/samples),
+the TSV's symbols per unit crate, `LC_ALL=C sort -u`. Union 10,131 defines. core 687 -> 1,179, alloc 296 -> 407, std
+6,268 -> 6,840, hashbrown new (21); the backtrace crates are unchanged (no eval case reaches more of them than abort.rs). Every old
+line is kept. The keys files are not touched: each crate's owner records its keys with inline-keys --record after its rounds.
+The alternative, the union over all 74 cases, was left out again: only the six eval cases score.
+
+## 2026-11-30 — Rust C6: slice 14c, core's and alloc's units over the union targets (queue 600c, VM)
+
+Slice 14c started from slice 13c's end (59e6db3a1). It cherry-picked 600f's union targets (f669c6e9a) and, later, the main
+agent's 8056fcdf1: the five iface-extras lines found by this slice's probes (unit.rs, io/io_slice/repr_iovec.rs,
+num/imp/dec2flt/table.rs, core_simd's masks.rs, char/methods.rs). The probes (core-check at the keys, against a scratch copy
+of the tree) cleared the silent keys: from_ascii_bytes_radix_impl (three of them), io_slice's advance and deref, lemire's
+compute_product_approx, fmt's Pointer for *const T, core_simd's resize, and char::MAX_LEN_UTF8.
+
+The shared commits, one change each, are listed in the survey's "Slice 14c". The causes:
+- **from_ascii_bytes_radix_impl.** A macro_rules! defined in a statement (run_unchecked_loop!) could not see the locals of its
+  definition site: our hygiene keyed locals by the expansion's mark alone. rustc's late resolution removes the mark at the
+  macro's MacroDefinition rib. We record the definition's context, map each expansion's mark to it, and let the local lookup
+  fall back along that chain.
+- **The core module list.** core_check's #[path] rule now applies to every crate, which brought in io_slice's repr module.
+- **slice::Iter's extra alloca.** rustc keeps the switch on `T::IS_ZST`: SimplifyConstCondition runs on the generic MIR.
+  build-run's reprint marked such constants, but mono's instantiate*, which lib-unit uses, did not, so the switch was folded.
+- **call_once.** Natively built rust-call bodies had no spread argument.
+- **Optional overflow Asserts.** These are gotos in a crate without overflow checks, as in rustc's codegen_assert_terminator.
+- Smaller ones: the bool-to-i8 transmute in pair aggregates, the constant GEP folding into globals, and the assert message of a
+  macro body with a metavariable.
+
+Alternatives considered:
+- For the hygiene fix, renaming the macro's body identifiers to the definition's mark at transcription. That was rejected:
+  bindings made inside the expansion must stay distinct.
+- For _mm_pause, adding stdarch's vendored macro files to core's index. That was left: sse2.rs then needs the SIMD types, which
+  is far more than one key.
+
+Numbers (s14a, one run): core L2 513 -> 760 of 848 equal (the union targets: 554 -> 848 built), items 265 -> 267 of 275; alloc L2
+268 -> 339 of 351, items 25 of 25. eval/std.rs 3,843 -> 3,542 (core 421 -> 186), intrinsics.rs 3,482 -> 3,330, vectors.rs 3,528 ->
+3,385, abort.rs 3,252 -> 3,250. The own tree has 6,137 own defines. The controls differ, and nothing equal was lost. inline-keys
+--record: core +118 keys and num-{impl#11}-leading_zeros (hashbrown's, by hand); alloc +1. No gate.
+
+
+## 2026-11-30 — Rust C6: slice 15, std's rounds on the union targets (queue 600, VM)
+
+On the coordinator's merge of 600c's 1c96b3040 (245726d7e). That merge brought the union targets: 600f's 210b55843, the content of
+f669c6e9a.
+Shared commits:
+- ba125a5e9 typeck.ae: the method probe proves an impl's clauses on a parameter by the parameter environment alone
+  (`*strict-params*`, as consider_probe evaluates the impl's nested obligations). gimli's `self.find` on `&mut Self` is
+  Reader::find, not `<&mut R as Iterator>::find`.
+- c9e9e2ef6 passes.ae: a closure's FnOnce shim (ClosureOnceShim) keeps its cleanup blocks whether or not the closure needs drop.
+  rustc's build_call_shim adds them, and its IR keeps them unreachable after a nounwind call.
+- 43ecb91f5 lib-unit-iface-extra.txt: ops/try_trait.rs, for 600c.
+- Not applied: the staged mono.ae edit for a multi-variant scalar-pair enum. 600e's 277b6a4ac is the same fix, and it comes with
+  600e's line.
+The keys:
+- std's item keys were rebuilt over the union, with `lib-unit keys std intrinsics panics std threads unwind vectors`: 385 items
+  (+60: thread, sync::{mpmc, barrier, nonpoison}, futex parking, time). This is the cache's std-keys.txt. The committed wanted
+  list does not hold these items, so a fresh export needs that `keys` line, with threads among the samples.
+- Exports: core --add (132 bodies), alloc (413), gimli whole (372, for the typeck change), std whole in round 1 (778 bodies, the
+  same 3 refused).
+Rounds (s15/go.sh, on the union targets, without the heavy lock from round 6's compare on): built 5,646, 5,843, 5,954, 5,990,
+5,996, 5,999. They converged with 9 wanted.
+Compare:
+- L2: 5,497 of 6,028 equal (slice 14: 5,048 of 5,544); 397 differ, 134 refused.
+- Items: 341 of 385 equal; 25 differ, 18 refused, 1 no-symbol.
+- The crossed control differs.
+Checks, once each:
+- own: 7,738 own defines (was 7,238), read back equal, and both controls differ.
+- own-std: own-std-std12.tsv, 74 cases, none all own.
+- `inline-keys --record`: std +32, core +34, alloc +17, gimli +10; addr2line and object are unchanged.
+Numbers:
+- abort.rs went 1,823 -> 1,784 rustc's of 8,935 (std's units 1,001 -> 962).
+- eval/std.rs went 2,429 -> 2,282 of 9,651 (std 1,116 -> 969).
+- eval/threads.rs went 2,257 -> 1,883 (std 1,405 -> 1,031). It is now 600g's.
+Partition is still refused: 12 instances, "no callee for const ...partition::<T, F>::{constant#0}". The call's operand is a
+generic inline constant of fn-pointer type. Two ways were considered:
+- (a) CTFE of a generic inline constant at the instance: the export of `partition::{constant#0}` and inst_partition,
+  eval-promoted's branches, size_of and ReifyFnPointer, and the value turned into a fndef operand at reprint.
+- (b) an inline-const rule like needs_drop's and TypeId::of's: inst_partition's choice by size_of::<T>() <= 96.
+Left to the next slice. rustc's IR calls the chosen partition_* instance directly, with no call attributes.
+
+## 2026-11-30 — Rust C6: slice 14c's second half, core and alloc after the alias bound, core-attrs and the extras (queue 600c, VM)
+
+These commits followed slice 14c's first measure. Their causes are in the survey's "Slice 14c".
+- 600e's Cow::deref finding: typeck now prefers a projection's alias bound over impls, as select.rs'
+  assemble_candidates_from_projected_tys does. It takes the bound from std's interface, or from a local associated type's
+  item bounds when alloc itself is being built: that second case was a follow-up commit, after the first re-export still
+  showed the blanket impl.
+- core-attrs gains the files that use forward_ref_binop and forward_ref_unop, for the track_caller location argument.
+- Two more silent keys: ops/try_trait.rs in the extras (the main agent's 43ecb91f5) and `Self::Int::ZERO`.
+
+The alternative to re-exporting alloc whole was dropping only the three Cow entries and re-adding them. alloc's export is
+whole by design, so it was re-run. The s14c run's tail was restarted by hand (s14c-tail.sh) after f17b54406, so that alloc's
+export took the fix.
+
+Numbers (s14c, one run): core L2 795 of 891, items 269 of 275; alloc L2 354 of 368, items 25 of 25. eval/std.rs 3,542 -> 3,491
+(core 186 -> 150), intrinsics.rs 3,304, vectors.rs 3,363, abort.rs 3,248. The own tree has 6,189 own defines. The controls
+differ, and nothing equal was lost. inline-keys --record: core +28 keys. No gate.
+
 ## 2026-11-30 — std's differing L2 callees, slice 14e (queue 600e, VM)
 
 Done on 600e-std-diffs, over 13945815d. All of it was checked against rustc 1.99's compiler source (rust-src apk:

@@ -575,8 +575,32 @@
                       (unify self t)
                       (or (nil? targs) (unify-all (vec (rest (second tr))) (vec (take (dec (count (second tr))) targs))))
                       (impl-predicates-hold? ip args)))]
-      (let [key (when (and vars? *select-cache* (not *evaluating*) (zero? (long *depth*))) [trait (deep t) (deep targs)])]
+      (let [key (when (and vars? *select-cache* (not *evaluating*) (zero? (long *depth*))) [trait (deep t) (deep targs)])
+            ;; queue 600c: an alias bound candidate (assemble_candidates_from_projected_tys), which winnowing prefers over impls:
+            ;; a projection self type whose associated type's own bounds name the trait at its arguments (alloc's Cow::deref,
+            ;; `owned.borrow()` on <B as ToOwned>::Owned: ToOwned's `type Owned: Borrow<Self>`, not the blanket Borrow<T> for T)
+            abound (when (and trait (empty? envs) (= :proj (first st)))
+                     (let [[_ sad sargs] st]
+                       (if (number? sad)
+                         ;; the crate's own associated type (alloc's ToOwned::Owned while alloc is built): its item bounds
+                         (some (fn [cl] (when (and (= :trait (first cl)) (= trait (first (second cl))))
+                                          (let [bargs (vec (second (second cl))) s (snapshot)]
+                                            (if (or (nil? targs) (unify-all (vec (rest bargs)) (vec (take (dec (count bargs)) targs))))
+                                              [trait bargs]
+                                              (do (rollback! s) nil)))))
+                               (try (vec (for [cl (c/item-bounds sad) :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) (catch Throwable _ [])))
+                         (some (fn [[_ _ p bs]]
+                                 (when (= p sad)
+                                   (some (fn [b] (when (and (= 'trait (head b)) (= trait (nth b 1)))
+                                                   (let [bargs (erase (c/subst (mapv c/sty->ty (nth b 2)) (vec sargs)))
+                                                         s (snapshot)]
+                                                     (if (or (nil? targs) (unify-all (vec (rest bargs)) (vec (take (dec (count bargs)) targs))))
+                                                       [trait (vec bargs)]
+                                                       (do (rollback! s) nil)))))
+                                         bs)))
+                               (:items (get (:traits c/*si*) (c/path-parent sad)))))))]
        (cond
+        abound [:env [] abound]
         (= 1 (count (distinct envs)))
         (let [cl (first envs)] (when targs (unify-all (vec (rest (second (second cl)))) (vec (take (dec (count (second (second cl)))) targs)))) [:env [] (second cl)])
         (seq envs) :ambiguous
@@ -1113,7 +1137,11 @@
                                 (dyn-implements? self tr)
                                 ;; an alias's item bounds (a projection's, an opaque type's)
                                 (alias-implements? self tr)
-                                (let [sn (snapshot) ok (impls-for self tr (vec (rest targs)))]
+                                ;; queue 600 (slice 15): the impl's clauses on a parameter proven by the parameter environment
+                                ;; alone (consider_probe evaluates the impl's nested obligations): gimli's `self.find(0)` on
+                                ;; `&mut Self` (Self: Reader) is not `<&mut Self as Iterator>::find` by `impl<I: Iterator +
+                                ;; ?Sized> Iterator for &mut I` at autoref, Self no Iterator; it is Reader::find at the next step
+                                (let [sn (snapshot) ok (binding [*strict-params* true] (impls-for self tr (vec (rest targs))))]
                                   (when (> (count targs) 1) (rollback! sn))
                                   ok)))
                      (do (when (and *obligations* (> (count targs) 1)) (swap! *obligations* conj [:trait [tr targs]])) r)
@@ -1446,6 +1474,13 @@
                                              (and (str/starts-with? (str k) "AssocConst") (number? item))
                                              (do (when *assoc-const* (reset! *assoc-const* [item (vec targs) :trait]))
                                                  (erase (c/subst (c/type-of item) (vec targs))))
+                                             ;; queue 600c: another module's trait constant, its type from the interface
+                                             ;; (core_simd's `T::TRUE` under `T: MaskElement`, PrivateMethods' TRUE)
+                                             (and (str/starts-with? (str k) "AssocConst") (string? item)
+                                                  (or (get (:consts c/*si*) item) (nth (some #(when (= nm (first %)) %) (:items (get (:traits c/*si*) tr))) 3 nil)))
+                                             (let [sty (or (:ty (get (:consts c/*si*) item)) (nth (some #(when (= nm (first %)) %) (:items (get (:traits c/*si*) tr))) 3 nil))]
+                                               (when *assoc-const* (reset! *assoc-const* [item (vec targs) :trait]))
+                                               (erase (c/subst (c/sty->ty sty) (vec targs))))
                                              :else nil)))))
                         (param-env))))
               ;; queue 600b (C6, gimli): a projection's item bounds and their supertraits (`R::Offset::from_u64(..)` under
@@ -1463,10 +1498,22 @@
                             (when (= :trait (first cl))
                               (let [[tr as] (second cl) targs (vec (cons st (rest as)))]
                                 (when-let [[item k] (trait-item tr nm)]
-                                  (when (= "AssocFn" (str k))
+                                  (cond
+                                    (= "AssocFn" (str k))
                                     (let [own (drop (count targs) (fresh-args item))]
                                       (when *user-args* (reset! *user-args* (vec (concat [st] (rest (fresh-args tr)) own))))
-                                      [:fndef item (into targs own)]))))))
+                                      [:fndef item (into targs own)])
+                                    ;; queue 600c: the bound trait's constant (FloatExt::integer_decode's `Self::Int::ZERO` under
+                                    ;; `type Int: Integer`): NamedConst with Self the projection
+                                    (str/starts-with? (str k) "AssocConst")
+                                    (let [sty (when (string? item)
+                                                (or (:ty (get (:consts c/*si*) item)) (nth (some #(when (= nm (first %)) %) (:items (get (:traits c/*si*) tr))) 3 nil)))
+                                          t (cond (number? item) (erase (c/subst (c/type-of item) targs))
+                                                  sty (erase (c/subst (c/sty->ty sty) targs)))]
+                                      (when t
+                                        (when *assoc-const* (reset! *assoc-const* [item targs :trait]))
+                                        t))
+                                    :else nil)))))
                           bounds)))))))))))
 
 (defn- std-value-ty

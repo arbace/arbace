@@ -151,6 +151,13 @@
 ;; off; lib-unit's compare binds it so)
 (def ^:dynamic *ub-checks* true)
 
+(def ^:dynamic *overflow-checks*
+  "queue 600c: the codegen crate's check_overflow (-C overflow-checks): without it an Assert whose message is an optional
+  overflow check (AssertKind::is_optional_overflow_check: Overflow of Add, Sub, Mul, Shl, Shr, OverflowNeg) is a goto, as
+  codegen_assert_terminator makes it (a #[rustc_inherit_overflow_checks] body's checks, accum's sum closure, in std's units,
+  built without overflow checks: lib-unit binds it false)"
+  true)
+
 (def ^:dynamic *fewer-names*
   "C6-4: true where the IR to match was written with -Z fewer-names (std's build): an ADT's or a closure's LLVM type is the
   literal struct of its fields (the layout table's :llty, mono's llvm-type-of), not a named one"
@@ -1186,16 +1193,22 @@
                                                       (:v (get-in @st [:vals (second e)])))
                                                 r (fresh!)]
                                             (when-not (:array (:ly pl)) (unsupported "index of a non-array"))
-                                            (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])))
+                                            (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
+                                                  ;; (queue 600c: a constant index into a global is a constant expression, IRBuilder's
+                                                  ;; ConstantFolder: no instruction; dragon's `POW10[9]`)
+                                                  r (if (and (integer? idx) (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl))))
+                                                      (if (zero? (long idx)) (:ptr pl) g)
+                                                      (do (emit! bb (list '= r g)) r))]
                                             {:ptr r :align (restrict-align (:align pl) (if (and *const-index-align* (integer? idx)) (* (long idx) (long (:size el))) (:size el)))
-                                             :ly el :ty (second (ty-struct (:ty pl)))})
+                                             :ly el :ty (second (ty-struct (:ty pl)))}))
                                   "cindex" (let [[_ off _ from-end] e
                                                  _ (when-not (:array (:ly pl)) (unsupported "constant index of a slice"))
                                                  el (layout lt (second (ty-struct (:ty pl))))
                                                  idx (if from-end (- (:count (:array (:ly pl))) off) off)
                                                  r (fresh!)]
-                                             (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])))
-                                             {:ptr r :align (restrict-align (:align pl) (* idx (:size el))) :ly el :ty (second (ty-struct (:ty pl)))})
+                                             (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
+                                                   r (if (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl))) (if (zero? (long idx)) (:ptr pl) g) (do (emit! bb (list '= r g)) r))]
+                                               {:ptr r :align (restrict-align (:align pl) (* idx (:size el))) :ly el :ty (second (ty-struct (:ty pl)))}))
                                   ;; place.rs's project_subslice: project_index by `from` (a constant gep, folded when 0); the
                                   ;; metadata of a slice's subslice is the reference's (rvalue ref below)
                                   "subslice" (let [[_ from to from-end] e
@@ -1958,7 +1971,10 @@
                         "return" (ret-value! bb)
                         "unreachable" (emit! bb '(unreachable))
                         "assert" (let [[_ c expected msg target unwind loc scope] t v (operand! bb c)]
-                                   (if (and (boolean? (:v v)) (= (:v v) expected))
+                                   (if (or (and (boolean? (:v v)) (= (:v v) expected))
+                                           (and (not *overflow-checks*)
+                                                (or (= "overflow-neg" (name (first msg)))
+                                                    (and (= "overflow" (name (first msg))) (#{"Add" "Sub" "Mul" "Shl" "Shr"} (str (nth msg 1)))))))
                                      (br-or-merge bb t target)
                                      (let [lltarget (llbb! target)
                                            pb (new-block! "panic")
@@ -2366,6 +2382,39 @@
                                        (assign! bb dest (if (= "i1" (:imm (:scalar (layout lt (place-type body dest)))))
                                                           {:ty "i1" :v r}
                                                           (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 r 'i32))) {:ty "i32" :v z})))
+                                       (when target (br-or-merge bb t target)))
+                                     ;; queue 600c: carrying_mul_add (rustc_codegen_llvm's intrinsic.rs): the four operands cast to
+                                     ;; the double width by the type's signedness, `mul`/`add` nuw (nsw when signed), the low half
+                                     ;; and the high half (lshr, trunc) inserted into a pair, its two values extracted again
+                                     ;; (from_immediate_or_packed_pair)
+                                     "carrying_mul_add"
+                                     (let [sc (scalar-of-op (first args)) n (:ibits sc) nt (symbol (:imm sc)) wt (symbol (str "i" (* 2 n)))
+                                           signed (:signed sc)
+                                           wide (fn [o] (let [v (operand! bb o)]
+                                                          (if (number? (:v v))
+                                                            (if signed (:v v) (as-num (.mod (biginteger (:v v)) (.pow (biginteger 2) (int n)))))
+                                                            (let [r (fresh!)] (emit! bb (list '= r (list (if signed 'sext 'zext) nt (:v v) wt))) r))))
+                                           [a b c d] (mapv wide args)
+                                           fl (if signed :nsw :nuw)
+                                           p (fresh!) q (fresh!) w (fresh!) lo (fresh!) h (fresh!) hi (fresh!) pt (list 'struct nt nt)
+                                           i0 (fresh!) i1 (fresh!) x0 (fresh!) x1 (fresh!)]
+                                       (emit! bb (list '= p (list 'mul fl wt a b)))
+                                       (emit! bb (list '= q (list 'add fl wt p c)))
+                                       (emit! bb (list '= w (list 'add fl wt q d)))
+                                       (emit! bb (list '= lo (list 'trunc wt w nt)))
+                                       (emit! bb (list '= h (list 'lshr wt w n)))
+                                       (emit! bb (list '= hi (list 'trunc wt h nt)))
+                                       (emit! bb (list '= i0 (list 'insertvalue [pt 'poison] [nt lo] 0)))
+                                       (emit! bb (list '= i1 (list 'insertvalue [pt i0] [nt hi] 1)))
+                                       (emit! bb (list '= x0 (list 'extractvalue [pt i1] 0)))
+                                       (emit! bb (list '= x1 (list 'extractvalue [pt i1] 1)))
+                                       (assign! bb dest {:pair [{:ty (:imm sc) :v x0} {:ty (:imm sc) :v x1}]})
+                                       (when target (br-or-merge bb t target)))
+                                     ;; queue 600c: disjoint_bitor, `or disjoint`
+                                     "disjoint_bitor"
+                                     (let [sc (scalar-of-op (first args)) x (operand! bb (first args)) y (operand! bb (second args)) r (fresh!)]
+                                       (emit! bb (list '= r (list 'or :disjoint (symbol (:imm sc)) (:v x) (:v y))))
+                                       (assign! bb dest {:ty (:imm sc) :v r})
                                        (when target (br-or-merge bb t target)))
                                      ;; RF13: exact_div (intrinsic.rs: `sdiv exact` / `udiv exact` by the operands' signedness)
                                      "exact_div"
