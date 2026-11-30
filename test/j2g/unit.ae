@@ -1136,18 +1136,24 @@
 
 ;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
 ;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
-;; javax.security.auth.login.Configuration"); (2) VersionHelper's variant resolves the platform's own classes JNDI names by
-;; string alone (the initial context factory LDAP's users put in java.naming.factory.initial, the URL context factories of
-;; the default package prefix com.sun.jndi.url, StartTLS's response) to their class literals, which root them (the compiled
-;; level's "ClassNotFoundException: com.sun.jndi.ldap.LdapCtxFactory"); the table must hold every such class of jdk/forms
+;; javax.security.auth.login.Configuration"); (2) VersionHelper's variant's platformFactory makes the platform's own JNDI
+;; factories that JNDI names by string alone (the initial context factory LDAP's users put in java.naming.factory.initial,
+;; the URL context factories of the default package prefix com.sun.jndi.url) directly, so that they and their virtual
+;; methods are reached (the compiled level's "ClassNotFoundException: com.sun.jndi.ldap.LdapCtxFactory"); its table must
+;; hold every such factory of jdk/forms
 (defn- version-helper-table
-  "[[name class-symbol] ...] of overlay/jdk/variants/VersionHelper.ae's platformClass switch."
+  "[[name class-symbol] ...] of overlay/jdk/variants/VersionHelper.ae's platformFactory: each
+  (when (.equals NAME className) (return (CLASS.)))."
   [file]
-  (let [forms (binding [*read-eval* false] (read-string (str "[" (slurp file) "]")))
-        sw (first (for [f forms x (tree-seq coll? seq f)
-                        :when (and (seq? x) (= 'switch (first x)) (= 'className (second x)))]
-                    x))]
-    (vec (partition 2 (butlast (drop 2 sw))))))
+  (let [forms (binding [*read-eval* false] (read-string (str "[" (slurp file) "]")))]
+    (vec (for [f forms x (tree-seq coll? seq f)
+               :when (and (seq? x) (= 'when (first x)) (= 3 (count x)))
+               :let [[_ t r] x]
+               :when (and (seq? t) (= '.equals (first t)) (= 'className (nth t 2 nil))
+                          (seq? r) (= 'return (first r)) (seq? (second r)))
+               :let [ctor (first (second r))]
+               :when (and (symbol? ctor) (str/ends-with? (str ctor) "."))]
+           [(second t) (symbol (subs (str ctor) 0 (dec (count (str ctor)))))]))))
 
 (defn- jndi-table-ok?
   "Is each pair a name and the class literal of that very name, a class of jdk/forms?"
@@ -1183,13 +1189,16 @@
                         [_ s] (re-seq #"Context/INITIAL_CONTEXT_FACTORY \"([A-Za-z0-9_.$]+)\"" txt)
                         :when (.exists (io/file (str "jdk/forms/" (str/replace s "." "/") ".ae")))]
                     s))]
-    (check "java-last-1130: VersionHelper's table pairs each name with its own class literal, a class of jdk/forms"
+    (check "java-last-1130: VersionHelper's platformFactory makes each name's own class, a class of jdk/forms"
            (jndi-table-ok? pairs) (pr-str pairs))
     (check "java-last-1130: the table holds every URL context factory of com.sun.jndi.url in jdk/forms"
            (and (seq url-factories) (every? names url-factories)) (pr-str (remove names url-factories)))
     (check "java-last-1130: the table holds every class jdk/forms names as java.naming.factory.initial (LdapCtxFactory)"
            (and (some #{"com.sun.jndi.ldap.LdapCtxFactory"} initial) (every? names initial)) (pr-str (remove names initial)))
-    (check "java-last-1130: negative controls: a name with another class's literal, and a class jdk/forms lacks, fail the judge"
+    (check "java-last-1130: the lookups by name ask it first (NamingManager's getFactory, ResourceManager's getFactory)"
+           (every? #(str/includes? (slurp (str "overlay/jdk/variants/" % ".ae")) "(VersionHelper/platformFactory className)")
+                   ["NamingManager" "ResourceManager"]))
+    (check "java-last-1130: negative controls: a name made as another class, and a class jdk/forms lacks, fail the judge"
            (and (not (jndi-table-ok? [["com.sun.jndi.ldap.LdapCtxFactory" 'com.sun.jndi.ldap.LdapCtx]]))
                 (not (jndi-table-ok? [["com.sun.jndi.dns.DnsContextFactory" 'com.sun.jndi.dns.DnsContextFactory]]))))))
 
