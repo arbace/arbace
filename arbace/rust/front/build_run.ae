@@ -1628,7 +1628,14 @@
                                     (or (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq g))
                                         (generic-zst? g)))
                          :when (= 0 (:size (try (*type-layout* t) (catch Throwable _ nil))))]
-                     i)))]
+                     i)))
+        ;; queue 600e: the locals whose type is concrete in the generic body (no parameter): rustc's -O0 passes ran on that body,
+        ;; so UnreachableEnumBranching knew only these enums' variants (Result<T, E>::branch's switch keeps its Err arm at
+        ;; E = !, codegen_set_discr's abort there); nil for a body without parameters
+        conc (when (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq gt))
+               (set (for [i (range (count gt)) :let [g (nth gt i)]
+                          :when (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq g))]
+                      i)))]
     ;; LowerIntrinsics again at the instance (its own port may have grown since the export); queue 483: then LowerSliceLenCalls,
     ;; rustc's optimized_mir's (the record's: `_n = PtrMetadata(copy _s)` where the built body calls `<[T]>::len`, str::len's and
     ;; every slice method's), as runtime-body lowers the program's own bodies: the instance is our lowering of what codegen
@@ -1640,7 +1647,8 @@
                                                           (remap-const-eval-select (assoc b :promoted-bodies (into {} (for [[i pb] (:promoted entry)] [i (reprint pb args)])))))]
                                                   ;; queue 503: a library closure's aggregate as the instance writes it
                                                   (closure-aggregates (prune-const-arms (update lb :blocks lower-slice-len-calls))))
-                                          (seq zst) (assoc :zst-locals zst))})))
+                                          (seq zst) (assoc :zst-locals zst)
+                                          conc (assoc :concrete-locals conc))})))
 
 (defn- drop-shim-body
   "RF12-P6: drop_glue::<T>'s shim body (shim.rs' build_drop_shim, the drop elaborated: `_2 = copy _1; <T as Drop>::drop(move
@@ -1969,7 +1977,7 @@
                                 l (when (and (seq? pl) (= 'place (first pl)) (number? (second pl))) (second pl))
                                 proj (when l (drop 2 pl))
                                 allowed (cond (and l *switch-variants* (or (empty? proj) (= ['(deref)] (vec proj))))
-                                              (try (*switch-variants* [(lt l) (boolean (seq proj))]) (catch Throwable _ nil))
+                                              (try (*switch-variants* [(lt l) (boolean (seq proj)) l]) (catch Throwable _ nil))
                                               (and l *switch-place-variants* (seq proj)
                                                    (let [e (last proj)] (and (seq? e) (= 'field (first e)))))
                                               (try (*switch-place-variants* (nth (last proj) 2 nil)) (catch Throwable _ nil)))]
@@ -2064,7 +2072,9 @@
                                         :when (and (seq? x) (= 'field (first x)) (:tc (meta (nth x 2 nil))))]
                                     [(knorm (nth x 2)) (:tc (meta (nth x 2)))])))]
     (binding [*freeze-ty?* (fn [t] (boolean (get fz (knorm t))))
-              *switch-variants* (when (seq sv) (fn [[t d]] (get sv [(knorm t) d])))
+              ;; (queue 600e: a local of the generic body whose type has a parameter none: core-instance's :concrete-locals)
+              *switch-variants* (when (seq sv) (let [cl (:concrete-locals ib) n (count locs)]
+                                                 (fn [[t d l]] (when-not (and cl l (< l n) (not (contains? cl l))) (get sv [(knorm t) d])))))
               ;; queue 561: switches on a field place's discriminant too (gated on the backtrace crates by 561, ungated by queue 586,
               ;; 581-3 (a))
               *switch-place-variants* (when *type-layout*
