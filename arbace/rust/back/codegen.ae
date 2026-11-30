@@ -1973,7 +1973,14 @@
                                    (emit! bb (list '= i0 (list 'insertvalue [ty 'poison] ['ptr a] 0)))
                                    (emit! bb (list '= i1 (list 'insertvalue [ty i0] ['i32 c] 1)))
                                    (emit! bb (list 'resume ty i1)))
-                        "terminate" (emit! bb (list 'br (terminate-block! (second t))))
+                        ;; queue 600e: an UnwindTerminate terminator calls its panic entry in its own block
+                        ;; (codegen_terminate_terminator, the call's unwind Unreachable), no branch to a landing pad's
+                        ;; terminate block (a cleanup's `terminate` after do_catch's pad: `call panic_cannot_unwind`)
+                        "terminate" (let [callee (symbol "g" (let [k (if (= (second t) "cleanup") "panic_in_cleanup" "panic_cannot_unwind")]
+                                                               (or (get-in @gl [:langs k]) (str "panicking." k))))]
+                                      (declare! gl callee 'void [])
+                                      (emit! bb (list 'call 'void callee []))
+                                      (emit! bb '(unreachable)))
                         "drop" (let [[_ p target unwind _ _ glue] t
                                      ;; C1 (the drop glue's first bug): a trait object's drop is virtual (rustc_codegen_ssa's
                                      ;; codegen_drop_terminator, ty::Dynamic: the vtable's drop_in_place slot, VirtualIndex 0's
