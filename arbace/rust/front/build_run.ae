@@ -41,11 +41,16 @@
 (defn- control? [] (or *control* (System/getenv "RF10_CONTROL")))
 
 (defn- walk [f x]
-  (let [x (f x)]
-    (cond (seq? x) (apply list (map #(walk f %) x))
-          (vector? x) (mapv #(walk f %) x)
-          (map? x) (into {} (for [[k v] x] [k (walk f v)]))
-          :else x)))
+  (let [x0 x
+        x (f x)
+        r (cond (seq? x) (apply list (map #(walk f %) x))
+                (vector? x) (mapv #(walk f %) x)
+                (map? x) (into {} (for [[k v] x] [k (walk f v)]))
+                :else x)]
+    ;; (queue 600c: a constant's :mono-const mark kept (sized-const-eval's, a generic body's `T::IS_ZST`): runtime-body's walk
+    ;; made it a plain constant, which o0-instance-normalize's SimplifyConstCondition then folded, slice::Iter's switch gone
+    ;; where rustc's codegen keeps it, try_const_mono_switchint's `br`)
+    (if (and (seq? r) (:mono-const (meta x0))) (with-meta r {:mono-const true}) r)))
 
 (defn- record-facts
   "From the record's bodies: each function constant's text -> its symbol; each callee's const text -> [callee loc]; each
@@ -431,8 +436,10 @@
                            "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
                            "FloatToInt" (val-bytes kd (f->int kd x))
                            (no (str "a cast " kind) rv))})))))))]
-    (loop [bi 0 seen #{}]
-      (when (seen bi) (no "a loop" bi))
+    ;; (queue 600c: a loop evaluated as CTFE runs it, each block visit counted, 20000 at most: repeat_u16's `while`, the
+    ;; visits in order in SEEN)
+    (loop [bi 0 seen []]
+      (when (> (count seen) 20000) (no "a loop" bi))
       (let [blk (nth (:blocks pb) bi)]
         (doseq [st (:stmts blk)]
           (case (first st)
@@ -450,7 +457,12 @@
                                      (and (seq? kind) (= 'array (first kind)))
                                      (let [vs (map operand ops)
                                            offs (reductions + 0 (map (comp count :bytes) vs))]
-                                       (swap! env assoc l {:bytes (vec (mapcat :bytes vs)) :align (if (seq vs) (apply max (map :align vs)) 1)
+                                       ;; (queue 600c: an empty array's alignment its type's, `&[]` of [usize; 0] a dangling pointer
+                                       ;; at 8, as CTFE's allocation of the layout: align_to's `(self, &[], &[])`)
+                                       (swap! env assoc l {:bytes (vec (mapcat :bytes vs))
+                                                           :align (if (seq vs)
+                                                                    (apply max (map :align vs))
+                                                                    (or (when layout-of (try (:align (layout-of (local-ty l))) (catch Throwable _ nil))) 1))
                                                            :relocs (vec (for [[v o] (map vector vs offs) [ro a] (:relocs v)] [(+ o ro) a]))}))
                                      ;; RF15: an enum's variant (`Enum::Variant`'s path), fieldless (`&Color::Blue`) or with fields
                                      ;; (`&Some(1.5)`): its layout's bytes, the tag as mono lays it out
@@ -552,9 +564,33 @@
                          (swap! env assoc (loc-of dest) {:bytes (le-bytes (if (str/includes? txt "size_of") (:size l) (:align l)) 8) :align 8 :ty (local-ty (loc-of dest))})
                          (recur target (conj seen bi)))
                        ;; queue 464 (462-4 (a)): a const fn whose exported body evaluates straight through (*const-call*)
+                       ;; (queue 600c: and as CTFE evaluates them, check_language_ub false (its `if const` arm), the intrinsics
+                       ;; ctpop, unchecked_shl and unchecked_shr: str::count's `SKIP_BYTES = usize::repeat_u16(0x00ff)`, through
+                       ;; wrapping_shl, count_ones and unchecked_shl)
                        (let [ft (when (seq? f) (:tc (meta (nth f 2 nil))))
-                             cv (when (and target *const-call* (vector? ft) (= :fndef (first ft)) (string? (second ft)))
-                                  (*const-call* (second ft) (nth ft 2) (mapv operand cargs)))]
+                             fd (when (and target (vector? ft) (= :fndef (first ft)) (string? (second ft))) (second ft))
+                             iv (when fd
+                                  (case fd
+                                    "core::ub_checks::check_language_ub" (when (empty? cargs) {:bytes [0] :align 1})
+                                    "core::intrinsics::ctpop"
+                                    (when (= 1 (count cargs))
+                                      (let [v (operand (first cargs))]
+                                        {:bytes (le-bytes (.bitCount (biginteger (bytes->int (:bytes v)))) 4) :align 4}))
+                                    ("core::intrinsics::unchecked_shl" "core::intrinsics::unchecked_shr")
+                                    (when (= 2 (count cargs))
+                                      (let [v (operand (first cargs)) r (operand (second cargs)) n (count (:bytes v))
+                                            sh (long (bytes->int (:bytes r)))
+                                            k (or (scalar-kind (:ty v)) (let [ta (first (nth ft 2 nil))] (when (vector? ta) [(first ta) (* 8 n)])))]
+                                        (when (and (#{:int :uint} (first k)) (< -1 sh (* 8 n)))
+                                          (let [x (if (= fd "core::intrinsics::unchecked_shl")
+                                                    (.shiftLeft (biginteger (bytes->int (:bytes v))) (int sh))
+                                                    (.shiftRight (biginteger (scalar-val [(first k) (* 8 n)] (:bytes v))) (int sh)))]
+                                            {:bytes (le-bytes (.and (biginteger x) (.subtract (.shiftLeft (biginteger 1) (int (* 8 n))) (biginteger 1))) n)
+                                             :align (scalar-align n)}))))
+                                    nil))
+                             cv (or iv
+                                    (when (and fd *const-call*)
+                                      (*const-call* fd (nth ft 2) (mapv operand cargs))))]
                          (if cv
                            (do (swap! env assoc (loc-of dest) (assoc cv :ty (local-ty (loc-of dest))))
                                (recur target (conj seen bi)))
@@ -1216,6 +1252,46 @@
   nil)
 
 (declare inline-fn-item)
+(def ^:dynamic *inline-const-wanted*
+  "queue 600c: within lib-unit's run, an atom of what a generic inline const's evaluation at an instance wanted that no export
+  holds: [DEF []] of the inline const's body (`ITEM::{constant#N}`) and of the const fns it called, logged as `lib-unit const
+  wanted DEF` (their keys for the next export)"
+  nil)
+
+(declare eval-local-const core-instance)
+(defn- eval-inline-const-at
+  "queue 600c: the value of a generic body's inline const D (`ITEM::{constant#N}`, its export's body) at its parent's instance
+  ARGS, as CTFE evaluates it there: the body at ARGS evaluated by eval-promoted, size_of and align_of by mono's layout, the
+  constants it names (eval-local-const) and the const fns it calls by their exported bodies (eight calls deep at most):
+  `(scalar BITS SIZE)`, else nil; the export's missing bodies wanted (*inline-const-wanted*). align_to_offsets' `const {
+  gcd(size_of::<T>(), size_of::<U>()) }`"
+  [d args]
+  (if-let [e (get (native-core-map) d)]
+    (try
+      (let [b (:body (core-instance e (vec args)))
+            lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
+            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (and (string? d2) (empty? as)) (eval-local-const d2 #{}))))
+            depth (atom 0)
+            call (fn call [cd targs vals]
+                   (let [ce (get (native-core-map) cd)]
+                     (when (and (nil? ce) *inline-const-wanted*) (swap! *inline-const-wanted* conj [cd []]))
+                     (when (and ce (< @depth 8))
+                       (swap! depth inc)
+                       (try (binding [*arg-values* vals]
+                              (eval-promoted (:body (core-instance ce (vec targs))) nil nil nil nil nil lay lc true))
+                            (catch Throwable x
+                              (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-inline-const-at: the call of" cd (.getMessage x))))
+                              nil)
+                            (finally (swap! depth dec))))))
+            r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
+            bs (:bytes r)]
+        (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
+          (list 'scalar (bytes->int bs) (count bs))))
+      (catch Throwable x
+        (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-inline-const-at:" d (.getMessage x))))
+        nil))
+    (do (when *inline-const-wanted* (swap! *inline-const-wanted* conj [d []])) nil)))
+
 (defn- inline-const
   "queue 479: an exported body's inline const (build's `:const-block`: `(unevaluated \"mem::needs_drop::<T>::{constant#0}\" [] nil)`,
   :nc [nil []], printed in the export's crate at the parent's identity arguments) at the instance: its text as rustc prints the
@@ -1250,7 +1326,12 @@
                       ;; the call's callee, as codegen calls a constant function pointer (rustc's IR: a direct call of the instance)
                       (and (vector? t) (= :fnptr (first t)) (seq args)
                            (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
-                      (when-let [ft (inline-fn-item (str *instance-def* sfx) args)] (list 'fn-item ft)))]
+                      (when-let [ft (inline-fn-item (str *instance-def* sfx) args)] (list 'fn-item ft))
+                      ;; queue 600c: another of a generic parent's at a concrete instance, an integer or a bool, by its export's
+                      ;; body evaluated there (align_to_offsets' gcd of the two sizes)
+                      (and (seq args) (#{:int :uint :bool} (first t))
+                           (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
+                      (eval-inline-const-at (str *instance-def* sfx) args))]
         [text val sfx]))))
 
 (defn- promoted-text
@@ -1369,7 +1450,7 @@
   evaluates it: its exported body (const-bodies) reprinted in the program's crate and evaluated by eval-promoted (a constant's
   own body: _0's value), the constants it names in turn, size_of and align_of by mono's layout: `(scalar BITS SIZE)` for a
   scalar's bytes, else nil (the constant stays unevaluated and the body refused, as before)"
-  [d seen]
+  [d seen & [indirect?]]
   (when-let [cb (and (string? d) (not (seen d)) (get (const-bodies) d))]
     (try
       (let [b (binding [*instance-def* d] (reprint cb []))   ; rust-l1: its inline consts named under it (thread_local!'s closure)
@@ -1388,8 +1469,14 @@
                             nil)
                           (finally (swap! depth dec)))))
             r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
-            bs (:bytes r)]
-        (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
+            bs (:bytes r)
+            ;; (queue 600c: a constant of a memory layout, align_offset's mod_inv's `INV_TABLE_MOD_16: [u8; 8]`: its bytes an
+            ;; immutable allocation, `(indirect-bytes HEX ALIGN)` as sized-const-eval's LAYOUT, not a scalar)
+            l (when (and indirect? (vector? bs) (seq bs)) (try (lay (:ret b)) (catch Throwable _ nil)))]
+        (cond
+          (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory)} (first (:abi l))) (= (count bs) (:size l)))
+          (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l))
+          (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
           (list 'scalar (bytes->int bs) (count bs))))
       (catch Throwable e
         (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const:" d (.getMessage e))))
@@ -1594,7 +1681,7 @@
                                                        "core::ptr::swap_nonoverlapping_bytes::CHUNK_SIZE" '(scalar 8 8)}
                                                       d)))
                  ;; queue 462: another constant of the library's own, by its exported body
-                 val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{})))
+                 val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{} true)))
                  ;; queue 600c: an associated constant of a generic impl whose body names none of its parameters (escape's
                  ;; `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START: u8 = 128`): its value whatever the arguments
                  val (or val (when (and (nil? nm) (seq args) (string? d)
@@ -1608,7 +1695,13 @@
              ;; (queue 600: a constant of the generic body's parameters marked :mono-const: SimplifyConstCondition, which runs on
              ;; rustc's generic MIR, cannot fold its switch (`if T::IS_ZST` in slice::Iter::new); codegen's
              ;; try_const_mono_switchint does)
-             (if val (with-meta (apply list (concat (take 3 x) [val])) (cond-> (meta x) (:nc-generic (meta v)) (assoc :mono-const true))) x)))))
+             ;; (queue 600c: the mark in the value too, `(scalar BITS SIZE :mono-const)`, which the passes' rebuilt forms keep: the
+             ;; runtime body's walks and o0-normalize's passes drop the metadata, so lib-unit's instances still folded the switch)
+             (if val
+               (let [mc? (:nc-generic (meta v))
+                     val (if (and mc? (seq? val) (= 'scalar (first val))) (apply list (concat val [:mono-const])) val)]
+                 (with-meta (apply list (concat (take 3 x) [val])) (cond-> (meta x) mc? (assoc :mono-const true))))
+               x)))))
      body)))
 
 (defn- generic-zst?
@@ -2019,6 +2112,7 @@
   [body]
   (let [fold (fn [t] (if-let [[_ op targets otherwise] (when (and (seq? t) (= 'switch (first t))) t)]
                        (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))) (nth op 3 nil))
+                             v (when-not (and (seq? v) (some #{:mono-const} v)) v)
                              bits (when (and (seq? v) (= 'scalar (first v)) (integer? (second v))) (second v))]
                          (if (and bits (vector? targets) (integer? otherwise))
                            (list 'goto (or (some (fn [[k b]] (when (= (bigint k) (bigint bits)) b)) targets) otherwise))
@@ -3264,8 +3358,10 @@
         (let [facts (mono/program-facts n bodies)
               nc (native-core-map)
               const-wanted (atom #{})  ; queue 566 (566-1 (a)): what a constant's whole evaluation wanted (eval-const-whole)
+              inline-const-wanted (atom #{})   ; queue 600c: what a generic inline const's evaluation wanted
               ;; (queue 600, slice 16: and an inline const's, inline-fn-item, within any instance's reprint)
               in-lib (fn [f] (binding [mono/*lib-crate* crate *const-wanted* const-wanted
+                                       *inline-const-wanted* inline-const-wanted
                                        *type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                        *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                        *resolve-call* (fn [d args] (mono/resolve-call n d args))]
@@ -3538,7 +3634,7 @@
            :layout-refusals (vec (for [[t l] lt :when (mono/error? l)] [t (second l)]))
            :langsyms (into {} (for [[k v] (:langsyms facts) :when (not (mono/error? v))] [k v]))
            :ctfe-wanted (vec (sort-by str @ctfe-wanted))
-           :const-wanted (vec (sort-by str @const-wanted))})))))
+           :const-wanted (vec (sort-by str (into @const-wanted @inline-const-wanted)))})))))
 
 (defn lib-unit-main
   "lib-unit CRATES FRONT-DIR N CRATE DEFS-FILE OUT: lib-unit-run over DEFS-FILE's definitions (a def path a line) into OUT"

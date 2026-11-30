@@ -26169,3 +26169,37 @@ rustc_codegen_ssa mir/{analyze,rvalue,block}.rs, rustc_mir_transform unreachable
   difference is not where the previous probe looked. The real stages are dumped for the next attempt.
 Numbers: std's L2 went 5,032 -> 5,184 equal and 365 -> 260 differ. abort.rs went 1,646 -> 1,491 rustc's of 8,935. Checks,
 once each: the crossed control, own read-back with both controls, own-std (73 down, 0 up). No gate.
+## 2026-11-30 — Rust C6: slice 15c, core and alloc: closures revealed in other bodies, CTFE's loops, the IS_ZST switch (queue 600c, VM)
+
+What was done: the survey's "Slice 15c" lists the commits, each its own change in a shared file: core_check (0be5b7db1),
+inline (26bde9455, b21ff0a6f with lib_unit), typeck (8f6e4d9bc), codegen (adeedd734), build_run (f50b9aecb, 90774316e,
+b220f353d, 0872f03d8, 47e0cbe6a). The largest cause was in ext-closure. A closure of another function that a body names, such
+as a revealed `impl FnMut` or a nested fn's closure (map_fold's, position::check's, try_for_each::call's), carried its upvars in
+its own root's identity parameters. At the instance those parameters read as the wrong arguments, or as none: the closure was
+laid out as a usize, or had no layout at all. That accounts for most of core's L2 refusals and differences in the iterator
+family. The fix needs the affected entries re-exported, so 17 entries of core's cache were dropped and exported again, with 13
+entries whose callees printed `{no sig ..}`. A detector, q600c/t15/foreign-closures.py, lists such entries in a cache.
+0be5b7db1 and the list went to the coordinator for std's cache (19 entries there).
+
+The other fixes, from rustc and LLVM sources at rustc-1.99.1:
+- InstSimplify in the clone: computeConstantRange's ranges in icmp, and ConstantFoldLoadFromConstPtr.
+- Elaborating a projection's alias bounds through their supertraits (elaborate.rs).
+- build_shift_expr_rhs for the unchecked shifts.
+- In CTFE: check_language_ub's `if const` arm, ctpop, the unchecked shifts and loops, and an empty array's alignment.
+- The :mono-const mark carried in the constant's value, because the runtime body's walks drop metadata.
+- Generic inline consts evaluated at the instance, with their missing bodies logged as wanted.
+
+Alternatives considered:
+- For the upvars, substituting at mono's layout time from the closure's ARGS. That was rejected: a lib closure's ARGS are its
+  root's arguments, and the upvar types must be in the same terms. The export is where the root's identity is known.
+- For the IS_ZST switch, making runtime-body's walk keep all metadata. That was rejected: o0-normalize's passes rebuild the
+  forms anyway. A mark in the value survives both.
+- DECIMAL_PAIRS' load fold needs the static's relocations taken by lib-unit's static-value. That was left (see the survey's
+  Left).
+
+Numbers (s15a, one run): core L2 795/891 -> 896/925 equal, items 269/275; alloc L2 354/368 -> 365/368, items 25/25. Per case:
+eval/std.rs 3,491 -> 3,379 rustc's defines (core 150 -> 49), intrinsics.rs 3,304 -> 3,222 (core 109 -> 31), vectors.rs
+3,363 -> 3,281 (core 108 -> 30), abort.rs 3,248 -> 3,211 (core 53 -> 20). The 74 cases' sum went from 240,316 to 236,314. The
+own tree has 6,301 own defines. Nothing equal or keyed was lost, and both controls differ. inline-keys --record: core +19.
+No gate. The run was taken under bin/heavy-lock; from the next run on lib-unit work runs unlocked at 2 jobs (the coordinator's
+rule change).
