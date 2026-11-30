@@ -95,7 +95,7 @@ Prior art:
   `bin/oracle check --jvm`, the oracle tier's `oracle-go-jvm`: doc/go/ORACLE.md, "As built: the runner on stage 0"), the back end of `bin/repr-java check --suite` (the converted baseline compiled by the
   jar's own compiler, Clojure's suite run on it), the edges' JVM recordings (`bin/j2g-edge --jvm`, the oracle tier's since
   2026-11-30: HotSpot's orders of `getDeclaredMethods` and the frozen jar's Arbace classes, which the own recorder keeps;
-  `bin/javac-vendor edge`) and the data generators (`bin/jrt testdata|manifest|standins`,
+  `bin/javac-vendor edge --jvm` and `edge-verify --jvm`, the oracle tier's `javac-edge-jvm` since 2026-11-30 likewise) and the data generators (`bin/jrt testdata|manifest|standins`,
   `jrt-coverage`); a JDK is the reference javac `bin/javac-vendor classes` compares javac on Arbace
   with. Nothing of repr/java starts a JVM (JN6, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built:
   JN6"), and since JN7 ("As built: JN7") nothing of `bin/jrt-convert` either: the JDK build's
@@ -440,8 +440,11 @@ Prior art:
   one, against the platform), its source list, provenance
   and edge (`jdk/javac/edge.edn`: what javac's world asks beyond `jdk/edge.edn`), made by
   `bin/javac-vendor convert`: since JN5 read by javac on Arbace (the fixpoint: javac's tool reads
-  javac's own sources into these forms; javac's read left to the cases `--no-javac` falls back on, JN9f), the edge recorded on the frozen JVM (`verify` byte for
-  byte, `check`: j2g translates javac's world; doc/classes/JAVA-FRONTEND-SURVEY.md, JN2, JN5); the input of javac's tool build,
+  javac's own sources into these forms; javac's read left to the cases `--no-javac` falls back on, JN9f), the edge recorded without the JVM
+  since 2026-11-30 (the questions of javac's tool build's j2g run, its `edge-asked.edn`, kept beside the tool by `bin/javac-vendor tool`,
+  answered by `test/j2g/edge_own.ae`'s `javac-record` less `jdk/edge.edn`; `edge`, `edge-verify` with its negative control;
+  doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: javac's edge on the own recorder"; the frozen JVM's `edge --jvm`) (`verify` byte for
+  byte, no JVM, `check`: j2g translates javac's world; doc/classes/JAVA-FRONTEND-SURVEY.md, JN2, JN5); the input of javac's tool build,
   `bin/arbace-go --build-java` (`target/arbace-go/<arch>/arbace-javac`, not shipped). javac runs on
   it (JN3) through its command line on Arbace, `jdk.internal.jrt.javac.Main` with an Arbace file
   manager (jrt's own Java in `overlay/jdk/javac/jdk.compiler`), against the platform: the JDK build
