@@ -28270,6 +28270,32 @@ fixed larger GOMEMLIMIT for every light run (the batch's four jobs and the gate'
 GOGC=100 (more cycles for the small programs, whose limit already gives them room); counting Go's cycles by NumGC as oi does (the canary's
 counting kept, its replacement made conditional: the smaller change to the GC rows' behaviour).
 
+## 2026-11-29 — OCaml's light AOT level: ast-invariants and subarraystub recorded (oc-speed-1129): AOT 604 / 0 / 3 -> 606 / 0 / 1
+
+The user's decision of 2026-11-29 ("Record, weekly rotation"), continued. One `bin/oi check --aot --record --only-list` run (O2J_JOBS 3,
+heavy lock 14 GiB) of the regression's 120 rows, scoped as the coordinator asked (the c-api and bigarray rows, every row with C stubs, the
+GC-observing rows of oc-tail-1129's regression, the compiler-libs rows, tool-ocamldoc/t01) with ast-invariants/test and
+lib-bigarray/subarraystub: all 120 pass; the negative controls compare-vs-evaluation-order, capi-test1-vs-test2,
+cthread-parallel-vs-systhreads and re-test-vs-caml differ. ast-invariants 3,602.0 s of CPU, subarraystub 2,496.2 s ("OK": the canary's fix
+holds over its 41,001 calls), both under the caps of their alone runs (5,450 and 3,860 s, weekly). Gains measured beside them:
+tool-ocamldoc/t01 704.1 s (1,338.5 to 1,619.4 before), globroots_sequential 2,392.2 s (3,646.4 before). The rows' records written into a
+second worktree's tree at the merge with next (the first still runs the suite's part of the regression). bin/reap --record: OCaml AOT
+604 / 0 / 3 -> 606 / 0 / 1; bin/crops-score --record: completeness 0.9988 -> 0.9996 (--judge --strict: 0 problems); records-check 0 problems; markers ok. test_uutf's record follows.
+
+## 2026-11-29/30 — OCaml's light AOT level: test_uutf recorded (oc-speed-1129): AOT 606 / 0 / 1 -> 607 / 0 / 0, OCaml's completeness 1.0
+
+The user's decision of 2026-11-29 on the four slow rows ("Record, weekly rotation"), completed. The suite's opam/uutf/test_uutf recorded by
+`bin/oi suite check --aot --record --only-list` in a third worktree (with basic-modules/main and basic-multdef/usemultdef for the control;
+heavy lock 5 GiB, queued after train 14's gate build as the coordinator asked): pass in 10,171.3 s of CPU, under its cap of 16,150 s (1.5
+times its alone run's 10,763.1 s), weekly (test/ocaml/subsets.edn's `:suite` map, oi-suite-aot's `:weekly-key :weekly-aot`); the control
+differs. The suite's part of the regression (24 rows: the C API, bigarray and GC rows, parsetree/test, the controls' subjects): all pass,
+main-vs-usemultdef and chorus-vs-astring-test differ; parsetree/test 346.8 s (1,004 to 1,051 before: the memory watcher). The classes' notes
+(divergences-aot.edn's and divergences-suite-aot.edn's `:light-speed`) appended; aot-slow.edn holds none of the four. Not rerun: the
+compiled level (the same jdk/ocaml compiled by j2g; HostSys/gcCount -1 there keeps the canary's old rule). bin/reap --record: OCaml AOT
+606 / 0 / 1 -> 607 / 0 / 0 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9996 -> 1.0 (--judge --strict: 0 problems);
+records-check 0 problems; markers ok. test_uutf stays a speed target (the survey's "Left"): the interpreter's frames and value-then arrays,
+o2j's code generation, untouched this round.
+
 ## 2026-11-30 — C++ round 8 merged and recorded (cpp-int6-1129): own passes 4,092 -> 4,130, independence 0.9988 -> 0.9994
 
 Branch `cpp-int6-1129` from mac/next `c1c88956a` (round 7). The main session merged, the integration agent checked, fixed one
