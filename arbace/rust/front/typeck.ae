@@ -855,6 +855,32 @@
 
 (def ^:dynamic *strict-params* false)   ; RF12: a parameter's clause holds by the parameter environment alone (copy-ty?)
 
+(declare variants-any all-fields-of-variant)
+(defn- freeze?
+  "queue 600 (slice 16): the auto trait Freeze (lang freeze, library/core/src/marker.rs) of a type, as rustc's auto trait
+  candidates evaluate it structurally: UnsafeCell (`impl !Freeze for UnsafeCell<T>`) and a trait object (no Freeze bound) not;
+  references, raw pointers, PhantomData, scalars, functions not (marker_impls!'s impls); a tuple, an array, a slice, a closure's
+  upvars and an ADT's fields at its arguments by their elements; a parameter, a variable or an alias assumed (as holds? assumes
+  them); an ADT already on the path (a recursive type) holds, as the coinductive auto trait cycle does"
+  [t seen]
+  (let [t (shallow t)]
+    (if-not (and (vector? t) (keyword? (first t)))
+      true
+      (case (first t)
+        :adt (let [d (second t) args (vec (nth t 2 []))]
+               (cond (#{(c/lang "unsafe_cell") "core::cell::UnsafeCell"} d) false
+                     (#{(c/lang "phantom_data") "core::marker::PhantomData"} d) true
+                     (contains? seen t) true
+                     :else (try (every? (fn [v] (every? (fn [[_ ft]] (freeze? (c/subst ft args) (conj seen t)))
+                                                        (all-fields-of-variant (if (map? v) (or (:path v) (:id v)) v))))
+                                        (variants-any d))
+                                (catch Throwable _ true))))
+        (:tuple) (every? #(freeze? % seen) (second t))
+        (:array :slice) (freeze? (second t) seen)
+        :dyn false
+        :closure (every? #(freeze? % seen) (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t)))
+        true))))
+
 (defn holds?
   "Selection of a trait clause [TRAIT ARGS] (the solver's slice, RF8): Sized by the self type, a variable or a parameter
   assumed (an accepted program's obligation), else an impl whose header unifies and whose own clauses hold"
@@ -870,6 +896,10 @@
       ;; impls, Box's `impl<Args: Tuple, F: Fn<Args> + ?Sized, A: Allocator> Fn<Args> for Box<F, A>`); a variable or a
       ;; parameter falls through to the rules below, any other type has no candidate
       (and (= (or (c/ext-of-local tr) tr) (c/lang "tuple_trait")) (= :tuple (first self))) true
+      ;; queue 600 (slice 16): the auto trait Freeze of a concrete type, structurally (freeze?): the small sorts' specialization on
+      ;; `T: FreezeMarker` (`impl<T: Freeze> FreezeMarker for T`, smallsort's UnstableSmallSortTypeImpl's impl for T: FreezeMarker),
+      ;; which rustc selects for a type without interior mutability
+      (and (= (or (c/ext-of-local tr) tr) (c/lang "freeze")) (not (tvar? self)) (not= :param (first self))) (freeze? self #{})
       (dyn-implements? self tr) true
       ;; an alias's item bounds (assemble_candidates_from_projected_tys)
       (alias-implements? self tr) true
