@@ -28519,3 +28519,17 @@ refused by the failure. The reads without javac: 12,730 files, 11,832 native, 89
 21. No gate step or score reads either record (check --jdk is by hand), so both wait until after the goal. Repro: in a worktree at next,
 `REPR_JAVA_EXE=<a javac tool at its key> bin/repr-java check --jdk java.base` (about 4 min); the logs `.tmp/repr-java-jdk/log/convert-java.base.log`.
 The run's logs kept in the main checkout's `.tmp/keep/train14/` when train 14's worktree goes.
+
+## 2026-11-30 — C++: the user's last three n/a rows (cpp-na-1130): cpp0x/noexcept89.C, noexcept90.C, gen-attrs-17.2.C
+
+The user's decisions of 2026-11-30 on cpp-last-f's n/a candidates (doc/cpp/CPP-SURVEY.md, "As built: cpp-last-f", its n/a candidates):
+"Both n/a" for cpp0x/noexcept89.C and cpp0x/noexcept90.C (GCC's "not available until end of class": a noexcept-specifier is a
+complete-class context, [class.mem.general]/10.4 and /11, instantiated when needed, [except.spec]/13 and [temp.inst]/16; GCC's and clang's
+errors come from their delayed parsing; CWG1890 and CWG2335 have no adopted wording) and "n/a" for cpp0x/gen-attrs-17.2.C (line 19's
+error exists only through GCC's recovery of line 7's malformed attribute-specifier, the declaration kept and the attribute dropped; the
+own parser declines the declaration at the syntax error, line 7's expected error given). The three into test/cpp/divergences-dg.edn's
+`:gcc-nonconforming-expectation` (`:tests`, `:why-each` with each file's lines and reasons, `:decided` extended): 54 tests, 54 reasons.
+bin/reap --record: the matrix unchanged (C++ read 6,266 / 0 / 0: the read cell counts clang's records); bin/crops-score --record:
+test/crops/scores.edn unchanged at four places (C++ independence 1.0000 as before; the read stage's own cases now 6,096 of 6,097, the
+one left parse/limits-initializer1.C, past the 300 s cap interpreted, which waits for the compiled read after the re-seed); --judge
+--strict 0 problems; records-check 0; markers ok.
