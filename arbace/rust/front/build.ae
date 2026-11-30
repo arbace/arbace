@@ -504,12 +504,14 @@
           (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
           (and (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2)) "Const")) (mk e :named-const ty :def (second rd) :args [])
           ;; a static: the deref of its allocation's pointer (StaticRef: `&T`, `*mut T` for a mutable one)
-          (and (= :local (first rd)) (str/starts-with? (str (nth rd 2)) "Static"))
+          ;; (queue 600c: another module's static in a library's export, [:ext PATH KIND]: core's lemire.rs' POWER_OF_FIVE_128
+          ;; of dec2flt::table; its value deferred, the allocation named by its def path)
+          (and (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2)) "Static"))
           (let [mut? (str/includes? (str (nth rd 2)) "mutability: Mut")
                 pt (if mut? [:ptr true ty] [:ref [:re-erased] false ty])
                 ;; queue 542: a `#[thread_local]` static (thread_local!'s `__RUST_STD_INTERNAL_VAL`): ThreadLocalRef, an rvalue
                 ;; (`&/*tls*/ VAL`), not an allocation's pointer
-                tls? (some #(= "thread_local" (:unparsed %)) (:attrs (:node (c/def-of (second rd)))))]
+                tls? (and (= :local (first rd)) (some #(= "thread_local" (:unparsed %)) (:attrs (:node (c/def-of (second rd))))))]
             (mk e :deref ty :arg (mk e (if tls? :thread-local-ref :static-ref) pt :def (second rd) :mut mut?)))
           ;; RF13d: `Self` as a unit struct's value (Res::SelfCtor): a ZstLiteral with its user type (`const ZeroSized: T`)
           (and (= :self-alias (first rd)) (= :adt (first ty)))
@@ -3355,6 +3357,9 @@
   "Builder::finish: the body map in MIR forms"
   [d name kind n-args ret]
   (let [b (finish* d name kind n-args ret)
+        ;; queue 600c: construct_fn's spread_arg, an `extern "rust-call"` function's last argument (not a closure's: the HACK that
+        ;; makes a closure's ABI Rust), untupled by codegen (core's `impl FnOnce<A> for &mut F`'s call_once in a dependency's unit)
+        b (if (and (map? (:node d)) (not= "Closure" (str (:kind d))) (= "rust-call" (get-in (:node d) [:header :abi]))) (assoc b :spread-arg n-args) b)
         ;; queue 565: the values' drop spans by local (schedule-drop!'s), for ElaborateDrops' Drop::drop calls
         b (if-let [ds (not-empty (:drop-spans (st)))] (assoc b :drop-spans ds) b)]
     (if *after-finish* (*after-finish* b) b)))
@@ -3486,6 +3491,7 @@
       :else (unsupported "a static's value" (:kind x)))))
 
 (defn static-bytes [def]
+  (when (string? def) (unsupported "a static's value" [:ext def]))
   (let [d (c/def-of def) x (:expr (:node d)) t (tc/erase-ty (c/type-of def))]
     ;; a string's allocation interned before the static's (the static's body built first)
     (when (and (= :lit (:kind x)) (#{"Str" "StrRaw"} (str (:lit-kind (:lit x))))) (lit-const (:lit x) false t))

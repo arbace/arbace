@@ -6609,6 +6609,61 @@ Left:
 - MAX_LEN_UTF8 as an array length outside char/methods.rs's run.
 - align_to_offsets' inline const.
 - The escape constants.
+
+#### Slice 13c's end (2026-11-30, after the suspension)
+
+The main line's 13945815d (std's slice 14 WIP, 600d's e557d23c7, the host's C3 and 91f58f03a restored) was measured once: core
+and alloc re-exported with --add (core 2 bodies), their rounds (each converged in its first round), lib-unit own and own-std.
+
+| unit | 013260606 + 13c's fixes | 13945815d |
+|---|---|---|
+| core L2 | 513 of 554 | 513 of 554 |
+| core items | 264 of 275 | 265 of 275 |
+| alloc L2 | 268 of 275 | 268 of 275 |
+| alloc items | 23 of 25 | 25 of 25 |
+
+The four slice_index_fail `do_panic#N` runtimes are equal. abort.rs is at 3,252 rustc's of 8,935 (core 62 -> 57), eval/std.rs
+at 3,843 (3,850). The own tree has 5,825 own defines, read back equal; both controls differ. No L2 symbol equal on 013260606
+was lost. abort.rs's blockers (core: 32 differ, 12 refused, 13 absent; alloc: 7 differ) are in the agent's blockers-s13e.tsv.
+inline-keys --record: core +16 keys (Filter::count's and Map::fold's chains, the four do_panic#N), alloc unchanged.
+
+### Slice 14c: core's and alloc's units over the seven closures' targets (queue 600c)
+
+Branch 600c-core-alloc on 59e6db3a1 (slice 13c's end), with 600f's union targets (f669c6e9a: core 1,179, alloc 407) and the main
+agent's five extras lines (8056fcdf1). The fixes, each its own commit:
+- 8e6256236 core_check: an outline module's `#[path]` is relative to the declaring file for every crate, as rustc's module.rs
+  joins it. core's list gains core::io::io_slice::repr, io_slice's cfg_select!-chosen module (IoSlice's advance and deref).
+- 891cceee2 expand, resolve: a macro_rules! a statement defines records its definition's context, and its expansions' marks
+  map to it; a local lookup falls back along that chain (late.rs' MacroDefinition rib). from_ascii_bytes_radix_impl's
+  run_unchecked_loop! names `digits`, `result` and `radix`.
+- d5bf48a0f build: another module's static is a StaticRef with its value deferred (lemire's POWER_OF_FIVE_128).
+- c4b1da417 typeck: a parameter's bound trait constant of another module by the interface (core_simd's `T::TRUE`).
+- 9d322d714 codegen: a bool field going into a pair's non-bool scalar is zero-extended (insert_field's transmute_scalar:
+  Result::from_residual<u8, ParseError>).
+- aeaa15302 build, build_run: an `extern "rust-call"` function's body carries its spread argument (impls' call_once).
+- e3db89b58 mono: instantiate* marks a constant of the generic body's parameters :nc-generic. Its switch stays to codegen's
+  try_const_mono_switchint, so `if T::IS_ZST` in slice::Iter's new, as_slice and len! keeps rustc's alloca.
+- 5153dccb9 core_check, collect: a primitive's inherent integer constant of another module file as an array length
+  (char::MAX_LEN_UTF8).
+- eec647ce5 codegen, lib_unit: without the crate's overflow checks, an optional overflow Assert is a goto. lib-unit binds that
+  off, std being built without overflow checks (accum's sum closure).
+- 3050eb4e2 codegen: a constant index into a global is a constant GEP expression (dragon's POW10).
+- fa92914c9 expand: items-text's root run needs adjacent tokens (Big32x40::mul_pow2's debug_assert! message).
+
+Measured once (s14a: core and alloc export --add, core rounds 4, alloc rounds 2, own, own-std):
+
+| unit | slice 13c's end | s14a |
+|---|---|---|
+| core L2 | 513 of 554 | 760 of 848 |
+| core items | 265 of 275 | 267 of 275 |
+| alloc L2 | 268 of 275 | 339 of 351 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+eval/std.rs went 3,843 -> 3,542 rustc's of 9,651 (core 421 -> 186), intrinsics.rs 3,482 -> 3,330, vectors.rs 3,528 -> 3,385,
+threads.rs 3,687 -> 3,672, unwind.rs 3,296 -> 3,287, panics.rs 3,289 -> 3,278, abort.rs 3,252 -> 3,250. The own tree has 6,137 own
+defines (it had 5,825). No L2 symbol that was equal before was lost, and every control differs. Core's fourth round still wanted
+9 keys.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

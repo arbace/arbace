@@ -355,8 +355,9 @@
                           ;; round 54: an outline module's #[path] is relative to the directory of the file that declares
                           ;; it (module.rs' mod_file_path_from_attr: the file's directory, not its module's): backtrace's
                           ;; gimli.rs `#[path = "gimli/mmap_unix.rs"] mod mmap;`, core's io_slice.rs `#[path =
-                          ;; "io_slice/repr_iovec.rs"] mod repr;`: std's alone until core's check is rerun
-                          base (if (and pa (nil? inline-dir) (or cpa (std-like? *crate*))) (.getParent (File. ^String file)) base)
+                          ;; "io_slice/repr_iovec.rs"] mod repr;`; queue 600c: core's too, every crate's, as rustc's (core::io::io_slice::repr,
+                          ;; the one module it adds to core's list)
+                          base (if (and pa (nil? inline-dir)) (.getParent (File. ^String file)) base)
                           f (cond pa (str base "/" pa)
                                   (.exists (File. (str base "/" nm ".rs"))) (str base "/" nm ".rs")
                                   :else (str base "/" nm "/mod.rs"))
@@ -1113,6 +1114,20 @@
                      (do (when (System/getenv "CORE_TRACE") (println "native-iface: impl" ip "not written: self" (pr-str self) "trait" (pr-str tr) (pr-str self-ty)
                                                                  (when (and (vector? self-ty) (number? (second self-ty))) (pr-str (select-keys (collect/def-of (second self-ty)) [:kind :data :parent :disamb])))))
                          acc)))))
+             ;; queue 600c: an inherent impl's integer constant of a primitive (char/methods.rs' `char::MAX_LEN_UTF8`), its value
+             ;; at its `{impl#N}::NAME` path, for an array length another module file's run names (eval-int-expr)
+             (and (str/starts-with? (str (:kind d)) "AssocConst") (:parent d)
+                  (let [pd (collect/def-of (:parent d))]
+                    (and (str/starts-with? (str (:kind pd)) "Impl") (some? (:disamb pd)) (nil? (:of-trait (:node pd)))
+                         (vector? (first (collect/impl-header (:id pd)))) (#{:int :uint :char :bool :float} (first (first (collect/impl-header (:id pd))))))))
+             (let [pd (collect/def-of (:parent d))
+                   mp (body-path (:parent pd))
+                   kp (when mp (str mp "::{impl#" (:disamb pd) "}::" (second (:data d))))
+                   v (try (some-> (:expr (:node d)) collect/const-int-value) (catch Throwable _ nil))
+                   t (ty->sty (collect/type-of (:id d)) path-of)]
+               (if (and kp (integer? v) t (not (get-in si [:consts kp :value])))
+                 (assoc-in acc [:consts kp] {:kind (str (:kind d)) :ty t :value v :native true})
+                 acc))
              (nil? p) acc
              ;; RF20: a type alias std's names lack (`pub(crate) type ChangeOutputType<T, V> = <T::Residual as Residual<V>>::TryType`):
              ;; its type and generics as the helper's --std-names writes an alias, which collect expands at its arguments
@@ -1130,7 +1145,8 @@
                  acc))
              ;; RF20: a crate-private constant (`const MAX_ONE_B: u32 = 0x80` in char/mod.rs): its type, and an integer one's value
              ;; (its expression of literals) for a pattern that names it (`..MAX_ONE_B =>`)
-             (and (= "Const { is_type_const: false }" (str (:kind d))) (not (get (:consts si) p)))
+             ;; (queue 600c: a crate-private static too, its type alone: dec2flt::table's POWER_OF_FIVE_128 in lemire.rs' run)
+             (and (or (= "Const { is_type_const: false }" (str (:kind d))) (str/starts-with? (str (:kind d)) "Static")) (not (get (:consts si) p)))
              (let [t (ty->sty (collect/type-of (:id d)) path-of)
                    v (try (some-> (:expr (:node d)) collect/const-int-value) (catch Throwable _ nil))
                    ;; queue 600b (C6, gimli): a newtype's constant of an integer literal (dw!'s `DW_UT_compile: DwUt = DwUt(0x01)`):
