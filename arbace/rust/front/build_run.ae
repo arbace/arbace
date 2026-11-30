@@ -1944,6 +1944,12 @@
        true]
       [body false])))
 
+(def ^:dynamic *mono-const-texts*
+  "queue 600e (slice 17e): within o0-instance-normalize, the texts of the instance body's constants sized-const-eval marked
+  :mono-const (`const <usize as SizedTypeProperties>::IS_ZST`): the runtime body runtime-body makes keeps no metadata, so
+  o0-simplify-const-condition knows them by their text; nil: none"
+  nil)
+
 (defn- o0-simplify-const-condition
   "SimplifyConstCondition (simplify_branches.rs, -O0's AfterConstProp after SingleUseConsts, and Final): a switch whose
   operand is a constant scalar made a goto to the target its value selects (queue 479: assert_unsafe_precondition!'s
@@ -1952,7 +1958,9 @@
   [body changed?]"
   [body]
   (let [fold (fn [t] (if-let [[_ op targets otherwise] (when (and (seq? t) (= 'switch (first t))) t)]
-                       (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))) (nth op 3 nil))
+                       (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))
+                                         (not (and *mono-const-texts* (contains? *mono-const-texts* (second op)))))
+                                (nth op 3 nil))
                              bits (when (and (seq? v) (= 'scalar (first v)) (integer? (second v))) (second v))]
                          (if (and bits (vector? targets) (integer? otherwise))
                            (list 'goto (or (some (fn [[k b]] (when (= (bigint k) (bigint bits)) b)) targets) otherwise))
@@ -2099,6 +2107,12 @@
                                         :when (and (seq? x) (= 'field (first x)) (:tc (meta (nth x 2 nil))))]
                                     [(knorm (nth x 2)) (:tc (meta (nth x 2)))])))]
     (binding [*freeze-ty?* (fn [t] (boolean (get fz (knorm t))))
+              ;; (queue 600e, slice 17e: the constants of the generic body's parameters, by their text: rustc's SimplifyConstCondition
+              ;; ran on the generic MIR and left their switch to codegen (`T::IS_ZST || count == 0` in ptr::copy's precondition,
+              ;; ptr::sub's `if T::IS_ZST`): the join's local stays two assignments, an alloca by non_ssa_locals' dominators)
+              *mono-const-texts* (not-empty (set (for [x (tree-seq coll? seq (:blocks ib))
+                                                       :when (and (seq? x) (= 'const (first x)) (:mono-const (meta x)))]
+                                                   (second x))))
               ;; (queue 600e: a local of the generic body whose type has a parameter none: core-instance's :concrete-locals)
               *switch-variants* (when (seq sv) (let [cl (:concrete-locals ib) n (count locs)]
                                                  (fn [[t d l]] (if (and cl l (< l n) (not (contains? cl l)))
