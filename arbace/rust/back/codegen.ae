@@ -1984,7 +1984,13 @@
                                    (emit! bb (list '= i0 (list 'insertvalue [ty 'poison] ['ptr a] 0)))
                                    (emit! bb (list '= i1 (list 'insertvalue [ty i0] ['i32 c] 1)))
                                    (emit! bb (list 'resume ty i1)))
-                        "terminate" (emit! bb (list 'br (terminate-block! (second t))))
+                        ;; (queue 600g: an UnwindTerminate terminator, codegen_terminate_block: its lang item's call in the block
+                        ;; itself, then unreachable (thread_start's `extern "C"` cleanup); terminate-block! is the unwind action's)
+                        "terminate" (let [k (if (= (second t) "cleanup") "panic_in_cleanup" "panic_cannot_unwind")
+                                          callee (symbol "g" (or (get-in @gl [:langs k]) (str "panicking." k)))]
+                                      (declare! gl callee 'void [])
+                                      (emit! bb (list 'call 'void callee []))
+                                      (emit! bb '(unreachable)))
                         "drop" (let [[_ p target unwind _ _ glue] t
                                      ;; C1 (the drop glue's first bug): a trait object's drop is virtual (rustc_codegen_ssa's
                                      ;; codegen_drop_terminator, ty::Dynamic: the vtable's drop_in_place slot, VirtualIndex 0's
@@ -2591,8 +2597,17 @@
                                        ;; the function its vtable's slot (meth.rs' VirtualIndex::get_fn: a load at slot x 8 bytes)
                                        virt (when (= "virtual" (:kind ci))
                                               (let [slot (or (:slot ci) (unsupported "virtual call without a vtable slot"))
-                                                    rv (operand! bb (first args))
-                                                    [dp vp] (or (:pair rv) (unsupported "virtual call on a receiver that is not a pair"))
+                                                    ;; (queue 600g: a by-value receiver of an unsized type, `move (*p)` of a fat pointer,
+                                                    ;; Box<dyn FnOnce()>'s call_once: rustc's OperandValue::Ref with its metadata, the
+                                                    ;; data pointer passed and the slot read from the pointer's vtable)
+                                                    a0 (first args)
+                                                    dpl (when (and (seq? a0) (#{"move" "copy"} (name (first a0)))) (second a0))
+                                                    fat (when (and (seq? dpl) (seq (place-projs dpl)) (= "deref" (proj-kind (last (place-projs dpl)))))
+                                                          (let [base (apply list (first dpl) (place-local dpl) (butlast (place-projs dpl)))]
+                                                            (when (= "dyn" (ty-kind (place-type body dpl)))
+                                                              (:pair (operand! bb (list 'copy base))))))
+                                                    rv (when-not fat (operand! bb a0))
+                                                    [dp vp] (or fat (:pair rv) (unsupported "virtual call on a receiver that is not a pair"))
                                                     g (fresh!) fp (fresh!)]
                                                 (if (zero? slot)
                                                   (emit! bb (list '= fp (list 'load 'ptr ['ptr (:v vp)] :align 8)))
