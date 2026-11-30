@@ -1061,6 +1061,65 @@
              (extendable-translated? manifest n) n)
       (println (str "skip  class-supers-q415: jdk/forms has no " n " yet (bin/jrt-convert update)")))))
 
+;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
+;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
+;; javax.security.auth.login.Configuration"); (2) VersionHelper's variant resolves the platform's own classes JNDI names by
+;; string alone (the initial context factory LDAP's users put in java.naming.factory.initial, the URL context factories of
+;; the default package prefix com.sun.jndi.url, StartTLS's response) to their class literals, which root them (the compiled
+;; level's "ClassNotFoundException: com.sun.jndi.ldap.LdapCtxFactory"); the table must hold every such class of jdk/forms
+(defn- version-helper-table
+  "[[name class-symbol] ...] of overlay/jdk/variants/VersionHelper.ae's platformClass switch."
+  [file]
+  (let [forms (binding [*read-eval* false] (read-string (str "[" (slurp file) "]")))
+        sw (first (for [f forms x (tree-seq coll? seq f)
+                        :when (and (seq? x) (= 'switch (first x)) (= 'className (second x)))]
+                    x))]
+    (vec (partition 2 (butlast (drop 2 sw))))))
+
+(defn- jndi-table-ok?
+  "Is each pair a name and the class literal of that very name, a class of jdk/forms?"
+  [pairs]
+  (and (seq pairs)
+       (every? (fn [[s c]] (and (string? s) (symbol? c) (= s (str c))
+                                (.exists (io/file (str "jdk/forms/" (str/replace s "." "/") ".ae")))))
+               pairs)))
+
+(defn test-java-last-1130 []
+  (let [manifest (set (map str (keys (read-string (slurp "go/arbace/jrt/manifest.edn")))))
+        listed (set dyn/sub-supers)
+        n "javax/security/auth/login/Configuration"]
+    (check "java-last-1130: JAAS's Configuration is listed (model/class-supers, dyn/sub-supers)" (listed n) "not listed")
+    (check "java-last-1130: Configuration is a translated class of jdk/forms, not final, not an interface, not jrt's"
+           (extendable-translated? manifest n) n)
+    (check "java-last-1130: negative control: ConfigurationSpi, which no test extends, is not listed"
+           (not (listed "javax/security/auth/login/ConfigurationSpi"))))
+  (let [pairs (version-helper-table "overlay/jdk/variants/VersionHelper.ae")
+        names (set (map first pairs))
+        url-factories (for [^java.io.File d (some-> (io/file "jdk/forms/com/sun/jndi/url") .listFiles)
+                            :when (.isDirectory d)
+                            ^java.io.File f (.listFiles d)
+                            :let [nm (.getName f)]
+                            :when (str/ends-with? nm "URLContextFactory.ae")]
+                        (str "com.sun.jndi.url." (.getName d) "." (subs nm 0 (- (count nm) 3))))
+        ;; the string constants jdk/forms puts in java.naming.factory.initial that name a class of jdk/forms
+        initial (distinct
+                  (for [^java.io.File f (file-seq (io/file "jdk/forms"))
+                        :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))
+                        :let [txt (slurp f)]
+                        :when (str/includes? txt "Context/INITIAL_CONTEXT_FACTORY \"")
+                        [_ s] (re-seq #"Context/INITIAL_CONTEXT_FACTORY \"([A-Za-z0-9_.$]+)\"" txt)
+                        :when (.exists (io/file (str "jdk/forms/" (str/replace s "." "/") ".ae")))]
+                    s))]
+    (check "java-last-1130: VersionHelper's table pairs each name with its own class literal, a class of jdk/forms"
+           (jndi-table-ok? pairs) (pr-str pairs))
+    (check "java-last-1130: the table holds every URL context factory of com.sun.jndi.url in jdk/forms"
+           (and (seq url-factories) (every? names url-factories)) (pr-str (remove names url-factories)))
+    (check "java-last-1130: the table holds every class jdk/forms names as java.naming.factory.initial (LdapCtxFactory)"
+           (and (some #{"com.sun.jndi.ldap.LdapCtxFactory"} initial) (every? names initial)) (pr-str (remove names initial)))
+    (check "java-last-1130: negative controls: a name with another class's literal, and a class jdk/forms lacks, fail the judge"
+           (and (not (jndi-table-ok? [["com.sun.jndi.ldap.LdapCtxFactory" 'com.sun.jndi.ldap.LdapCtx]]))
+                (not (jndi-table-ok? [["com.sun.jndi.dns.DnsContextFactory" 'com.sun.jndi.dns.DnsContextFactory]]))))))
+
 (defn test-shared-secrets-q437
   "Queue task 437: SharedSecrets.getJavaAWTFontAccess is j2g's support code (m/serial-accessors) once
   JavaAWTFontAccess is translated, its owner java.awt.font.TextAttribute outside the world (the getter
@@ -1526,6 +1585,7 @@
   (test-dynsub-clone)
   (test-class-supers-r54)
   (test-class-supers-q415)
+  (test-java-last-1130)
   (test-shared-secrets-q437)
   (test-ffm-1127)
   (test-outer-super-object)
