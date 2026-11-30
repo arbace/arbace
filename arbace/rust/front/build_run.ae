@@ -1395,6 +1395,25 @@
         (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const:" d (.getMessage e))))
         nil))))
 
+(defn- native-inherent-path
+  "queue 600 (slice 16): a static's def path printed under an inherent method's self type (`std::..::gimli::Cache::with_global::
+  MAPPINGS_CACHE`, a private type std's interface has no :inherent entry of, so mono's inherent-def-path keeps it) with that method's
+  impl path from the export's entries (`std::..::gimli::{impl#1}::with_global::MAPPINGS_CACHE`): the one exported function
+  `MODULE::{impl#N}::METHOD` for the first upper-case segment followed by a function; else P"
+  [^String p]
+  (let [segs (str/split p #"::") m (native-core-map)]
+    (or (first (for [i (range 1 (dec (count segs)))
+                     :let [adt (nth segs i) meth (nth segs (inc i))]
+                     :when (re-matches #"[A-Z][A-Za-z0-9_]*" adt)
+                     :let [pre (str (str/join "::" (take i segs)) "::{impl#")
+                           hits (distinct (for [k (keys m) :when (and (string? k) (str/starts-with? k pre))
+                                                :let [[_ n mm] (re-matches #"\{impl#(\d+)\}::([^:]+)" (subs k (- (count pre) 6)))]
+                                                :when (= mm meth)]
+                                            n))]
+                     :when (= 1 (count hits))]
+                 (str/join "::" (concat (take i segs) [(str "{impl#" (first hits) "}")] (drop (inc i) segs)))))
+        p)))
+
 (def ^:dynamic *ctfe-wanted*
   "queue 542 (C6): an atom of the const fns a static's evaluation called that no export holds (their keys for the next export,
   logged as `lib-unit inline wanted DEF` so that lib-unit inline-keys takes them)"
@@ -3417,7 +3436,7 @@
                                            ;; holding its address (check_and_apply_linkage)
                                            {:symbol (:name fs) :def (str "DefId(?:? ~ " fp ")") :extern-linkage (:linkage fs)
                                             :extern-crate-id (get-in mono/*crates* [:crates crate :stable-crate-id])}
-                                           (try {:symbol (in-lib #(mono/std-static-symbol n fp)) :def (str "DefId(?:? ~ " fp ")")}
+                                           (try {:symbol (in-lib #(mono/std-static-symbol n (native-inherent-path fp))) :def (str "DefId(?:? ~ " fp ")")}
                                                 (catch Throwable x [:error (.getMessage x)])))]))
                   ;; queue 542 (C6): a deferred static's value, its exported initializer evaluated (eval-static-body); nil when the
                   ;; export has no body for it or the evaluation refuses (the static then declared, as before)
