@@ -1529,7 +1529,13 @@
             ;; lookup finds ([basic.lookup.unqual]/1, [temp.arg.general]/2: a template argument's name that is neither a type
             ;; nor an expression): GCC's "'A' was not declared in this scope" -- a template argument `underlying_type<A>`,
             ;; __underlying_type(A); ext/underlying_type1.C lines 11 and 16)
-            (when (and (checking?) (= 1 (count parts)) (cx-declared-nowhere? (first parts)) (cx-undeclared? scope (first parts)))
+            ;; (cpp-int7: not a name an elaborated-type-specifier of the main file declares, which no declaration node of the
+            ;; unit carries -- [basic.scope.pdecl]/7's class declared by `operator struct D &()` (cpp0x/initlist-ref2.C) or by a
+            ;; template argument's `struct a*` (cpp0x/decltype28.C, decltype29.C), and a class defined in a parameter's type that
+            ;; the parser declined (parse/semicolon4.C's E2, E3): a type GCC knows, so its use is no undeclared name)
+            (when (and (checking?) (= 1 (count parts)) (cx-declared-nowhere? (first parts)) (cx-undeclared? scope (first parts))
+                       (not (re-find (re-pattern (str "\\b(?:struct|class|union|enum)\\s+" (java.util.regex.Pattern/quote (first parts)) "(?![A-Za-z0-9_$])"))
+                                     (str *src*))))
               (fail :undecl "use of undeclared identifier '" (first parts) "'"))
             (fail :type "unknown type " f)))))
     (seq? f)
@@ -1959,7 +1965,13 @@
   [scope s]
   ;; (cpp-last-g, the checker: no placeholder for a deduced class type before C++17 ([dcl.type.class.deduct] is C++17's): the
   ;; template-name alone then resolve-type-form's "invalid use of template-name"; parse/error15.C at gnu++14)
-  (when (and (string? s) (:ctad @hooks) (not (and (checking?) (< (long *cxx-year*) 17))))
+  ;; (cpp-int7: only for the declaration's own written type, *cx-decl-qt*, where that rule judges it; elsewhere -- an expression's
+  ;; `S ()`, a block-scope declaration's `S s(...)` -- the hook's "missing template arguments" as before: template/error8.C,
+  ;; parse/template2.C, pr92542.C at C++14)
+  (when (and (string? s) (:ctad @hooks)
+             (not (and (checking?) (< (long *cxx-year*) 17) *cx-decl-qt*
+                       (when-let [nm (last (remove #{"const" "volatile"} (re-seq #"[A-Za-z_]\w*" s)))]
+                         (re-find (cx-word-re nm) (str *cx-decl-qt*))))))
     (let [f (try (ct/parse-type (strip-type-attrs s)) (catch Exception _ nil))
           [f cv] (loop [f f cv #{}] (if (and (seq? f) (#{'const 'volatile} (first f))) (recur (second f) (conj cv (first f))) [f cv]))]
       ;; (CP327 (a): a member template named through a class, `T<double>::AFoo`, [temp.res.general]/1 and
@@ -4893,7 +4905,11 @@
                                        ;; member 'x'" an error, at the member, as diag.ae's flexible-arrays rule gives it for a member
                                        ;; written so; ext/flexary30.C's A<int[]> of `union A { T x; }`)
                                        (when (and (checking?) *pedantic-errors* (not *cx-wno-pedantic*) (not (header-node? k))
-                                                  (seq (:targs (abi/cls id))) (abi/arr? t0) (nil? (:n t0)) (string? (:name k)))
+                                                  (seq (:targs (abi/cls id))) (abi/arr? t0) (nil? (:n t0)) (string? (:name k))
+                                                  ;; (cpp-int7: the array of unknown bound the substitution made, `T x;` of T = int[]:
+                                                  ;; not a member written with an array declarator, whose bound not a constant is
+                                                  ;; its own error, template/array9.C's `Tree* L[subtrees];`)
+                                                  (not (str/includes? (str (get-in k [:type :qualType])) "[")))
                                          (ex-info (str "codegen: field has incomplete type (ISO C++ forbids flexible array member '" (:name k) "', a specialization's member)")
                                                   {:codegen/refused :incomplete :cx/node k}))
                                        ;; (cpp-decl2, the checker: a bit-field of a type neither integral nor an enumeration,
