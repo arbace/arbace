@@ -6726,3 +6726,38 @@ Left, all of them core's or alloc's instances (600c's), counted from the compare
 gimli's one item that is not equal, abbrev::Abbreviation::new, calls `assert_failed::<u64, u64>`. rustc takes core's instance
 (`..EB4_`, share-generics), and we take a local copy. lib-unit binds no mono/*upstream* (std's exported instances). That is a
 mono question for the main line or 600c, not a backtrace one.
+
+### Slice 14e (queue 600e): std's differing L2 callees
+
+On 13945815d (the main line's s14 round-1 unit, same targets on both sides). The rules, each after rustc 1.99's source:
+- codegen: allocas in mir/mod.rs' order; ref-align trusts mono's pointee aligns; a one-pair-upvar closure's halves;
+  UnwindTerminate's panic entry in its own block; an uninhabited return aborts (llvm.trap, unreachable), now live because
+  `layout` carries LayoutData's `uninhabited`; an aggregate of an uninhabited variant aborts (codegen_tag_value's
+  UninhabitedVariantError: Result<T, !>'s Err arm, its `ret ptr poison`); an icmp of a poison discriminant folds to poison.
+- build_run (o0-instance-normalize): UnreachableEnumBranching ran at the instance, with the instance's layouts. rustc runs it
+  on the generic body, so it now sees only the generic body's concrete locals' enums (core-instance's :concrete-locals). A
+  generic one keeps every variant's discriminant (variant_range), so `Result<T, !>::branch`, `from_residual` and once_lock's
+  initialize closure keep their dead Err arms, as rustc's code does.
+- build_run (o0-normalize): SimplifyLocals before SimplifyCfg-final, as run_optimization_passes orders them at -O0. A dead drop
+  flag's store goes, and its emptied goto block collapses (map_result's drop switch, gimli's Dwarf::load ladders).
+- typeck: two evaluated array lengths that differ do not unify. core_check: object's cfg core_error (its ReadError impls).
+- mono (277b6a4ac): a multi-variant enum of a scalar pair layout is typed `{tag, filler}`. It was tested by the b2 build: no
+  row was lost, and the enum-typed differs went 13 -> 12.
+
+Numbers: std's L2 went 5,032 -> **5,184** equal of 5,578, and differs 365 -> **260**. The items went 288 -> 291 of 325. By
+symbol against the previous measure, 60 became equal, none was lost, and 51 rows are new (45 equal). The own tree went 7,435
+-> 7,590. own-std: 73 of 73 cases went down and none went up (11,315 defines). **abort.rs went 1,646 -> 1,491 rustc's of
+8,935** (std 1,017 -> 862), and eval/std.rs 2,234 -> 2,079. Both sides of the own-std count use the same other-crate own
+files. No case is all own. Checks, once each: the compare's crossed control differs; the own tree reads back equal with both
+controls differing; own-std. No gate.
+
+Left (std's differing callees):
+- Box<[MaybeUninit<T>], A>::assume_init (10) and btree's mem::replace (3) keep a drop flag and dead cleanups that rustc
+  lacks. The pattern is a tuple temp from a call, `let (a, b) = f()`, its needs-drop field moved out, then drop(temp) whose
+  unwind reaches the binding's drop. Our ElaborateDrops (a faithful port of is_unwind_dead) finds the bindings' drop
+  conditional. The real pre-elaboration MIR (passes/stages, Subtyper) is in .tmp/q600e/work/stages-ai.edn. Not solved.
+- forward_ref_binop's `#[inline] #[track_caller]` (`<&u8 as Shr<i32>>::shr` in locate_build_id). core-attrs lacked ops/bit.rs;
+  the main line's eecaf6aac adds it.
+- one-offs: assert! message newlines, "ELF" c-string alignment, a dangling inttoptr, share-generics assert_failed, and
+  UnwindTerminate's panic_cannot_unwind in callback/thread_start. (libc timespec Default's local instance and
+  MAPPINGS_CACHE's mangled name went to the main line's slice 16.)
