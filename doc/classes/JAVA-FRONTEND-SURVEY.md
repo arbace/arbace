@@ -7534,3 +7534,12 @@ The admission (`plan.ae`'s `admission`: the larger of `:mem-gib` and 1.1 x the l
 peaks until those passes leave the store. Proposed: the layout of a long left-nested chain (IndicConjunctBreak's
 `(or (or ...))`) in linear memory, a change of the reader (its hash, the four provenance files' writers in the same commit);
 then every chunk's process is under 4.5 GiB and three or four at once fit in 16 GiB at the old wall times.
+
+## Proposed: `check --suite` without the JVM (2026-11-30; branch `suite-note-1130`)
+
+A design note for the user's decision, in its own file: [REPR-JAVA-SUITE-SURVEY.md](REPR-JAVA-SUITE-SURVEY.md). What
+`bin/repr-java check --suite` checks today (the converted baseline compiled by the frozen v4 jar's Java forms compiler,
+Clojure's suite run on it on the JDK, the full step `repr-java` at 16 GiB), what the JVM contributes, three options (A: the
+run to the oracle tier as `repr-java-suite-jvm`, its verdict a record tied to `baseline.sha256` that the full step checks;
+A+: the round trip's "same code" judged by Arbace each run; B: upstream Clojure run on Arbace's Java forms interpreter and
+bytecode loader) and the recommendation, A now, A+ next, B only after a probe; open questions RJS1-RJS3.
