@@ -673,12 +673,24 @@
                                                               :align (or (when-let [sv (:static-value facts)] (when-not (alloc-bytes+relocs ours id) (:align (sv nm))))
                                                                          (parse-long (or (second (re-find #"align: (\d+)\)" (get (:alloc-texts ours) id))) "1")))
                                                               :relocs (vec (for [[off tid] rs]
+                                                                             (if (map? tid)
+                                                                               ;; queue 600c: a CTFE value's nested allocation (static-value's)
+                                                                               [off (letfn [(lay! [v] (let [a (str "allocV" (Math/abs (long (hash v))))]
+                                                                                                        (swap! static-data conj [a {:kind :memory :align (or (:align v) 1) :mutable false
+                                                                                                                                    :bytes (apply str (map #(format "%02x" %) (:bytes v)))
+                                                                                                                                    :init (init-text v)
+                                                                                                                                    :relocs (vec (for [[o t] (:relocs v)] [o (lay! t)]))}])
+                                                                                                        a))]
+                                                                                     (lay! tid))]
                                                                              (let [tb (or (alloc-bytes ours tid) (throw (ex-info (str "no bytes for allocation " tid) {})))
                                                                                    ta (str "allocB" tid)]
                                                                                (swap! static-data conj [ta {:kind :memory :align 1 :mutable false :bytes (apply str (map #(format "%02x" %) tb))
                                                                                                             :init (apply str (repeat (count tb) "1")) :relocs []}])
-                                                                               [off ta])))
-                                                              :mutable true}))]))   ; the record does not say `mut`; writable either way at -O0
+                                                                               [off ta]))))
+                                                              ;; the record does not say `mut`; writable either way at -O0 (queue 600c: but
+                                                              ;; a CTFE value static-value marks :constant, whose loads the inliner folds)
+                                                              :mutable (not (and (nil? (alloc-bytes+relocs ours id)) (:static-value facts)
+                                                                                 (:constant ((:static-value facts) nm))))}))]))
                          (list 'ptr (symbol a) 0 8))
                        (if (and (seq? x) (#{'raw-str 'raw-bytes} (first x)))
                          ;; a string's or byte string's bytes (allocate_bytes_dedup): rustc's (slice allocN LEN) for &str, a
@@ -1558,6 +1570,17 @@
           nil)
         (finally (swap! const-whole-depth dec))))))
 
+(defn- freeze-ty?
+  "queue 600c: a type Freeze by its form alone (no UnsafeCell possible): a reference or raw pointer, a scalar, an array or tuple of
+  such; false for another (an ADT: conservatively not)"
+  [t]
+  (and (vector? t)
+       (case (first t)
+         (:ref :ptr :int :uint :float :bool :char) true
+         :array (freeze-ty? (second t))
+         :tuple (every? freeze-ty? (second t))
+         false)))
+
 (defn- eval-static-body
   "queue 542 (C6): a static's initializer body CB (the export's, construct_const's) evaluated as CTFE evaluates it into the
   static's allocation: eval-promoted on its own body (_0's value) with UNIT-VARIANT laying out its aggregates and LAY the types'
@@ -1566,6 +1589,11 @@
   [cb unit-variant lay]
   (let [b (reprint cb [])
         lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (and (string? d2) (empty? as)) (or (iface-const-value d2) (eval-local-const d2 #{})))))
+        ;; queue 600c: a byte string's or a borrowed temporary's allocation (`static DECIMAL_PAIRS: &[u8; 200] = b"..."`) the
+        ;; value of a relocation itself, {:bytes :align :relocs :init}, which the run's static-ptr lays out as a nested allocation
+        raw-alloc (fn [_ id] (let [bs (or (alloc-bytes b id) (throw (ex-info (str "no bytes for allocation " id) {})))]
+                               [{:bytes bs :align 1 :relocs []} (count bs)]))
+        nest-alloc (fn [v] (select-keys v [:bytes :align :relocs :init]))
         depth (atom 0)
         call (fn call [cd targs vals]
                (let [e (get (native-core-map) cd)]
@@ -1578,7 +1606,7 @@
                           (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-static-body: the call of" cd (.getMessage x))))
                           nil)
                         (finally (swap! depth dec))))))]
-    (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil unit-variant nil nil lay lc true))))
+    (binding [*const-call* call *arg-values* nil] (eval-promoted b raw-alloc nest-alloc unit-variant nil nil lay lc true))))
 
 (defn- concrete-args? [as]
   (not-any? #(and (vector? %) (#{:param :infer :proj :ext-opaque} (first %))) (tree-seq coll? seq as)))
@@ -3500,7 +3528,12 @@
                                                        (println (str "lib-unit static refused " fp ": " (.getMessage x)))
                                                        (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (.printStackTrace x)))
                                                        nil)))
-                                            v (when (and v (vector? (:bytes v)) (empty? (:relocs v))) v)]
+                                            ;; (queue 600c: relocations to the value's own nested allocations kept, and a
+                                            ;; static that is not mut of a Freeze type marked :constant, as codegen_static
+                                            ;; defines it: `internal constant ptr @alloc_..` for DECIMAL_PAIRS)
+                                            nested? (fn nested? [v] (every? (fn [[_ a]] (and (map? a) (vector? (:bytes a)) (nested? a))) (:relocs v)))
+                                            v (when (and v (vector? (:bytes v)) (nested? v))
+                                                (cond-> v (and (= :static (:kind cb)) (freeze-ty? (:tc (meta (:ret cb))))) (assoc :constant true)))]
                                         (when-not cb (println (str "lib-unit static without its initializer's body " fp)))
                                         (swap! memo assoc p v)
                                         v))))
