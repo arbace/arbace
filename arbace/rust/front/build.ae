@@ -1818,7 +1818,28 @@
       (let [[bb t] (as-temp bb scope x :mut)] [bb [:move (place t)]]))))
 
 (defn- as-local-operand [bb x] (as-operand bb (local-scope) x :maybe))
-(defn- as-local-call-operand [bb x] (as-operand bb (local-scope) x :maybe))
+(defn- unsized-ty?
+  "!is_sized for an argument's type: a slice, str or trait object, or a parameter of the body's generics bounded `?Sized` (its
+  clauses MetaSized, not Sized: Box's `F: FnOnce<Args> + ?Sized`)"
+  [t]
+  (or (boolean (#{:dyn :slice :str} (first t)))
+      (and (= :param (first t)) (number? *body-def*)
+           (let [ds (loop [d *body-def* acc []] (if (number? d) (recur (:parent (c/def-of d)) (conj acc d)) acc))
+                 cls (mapcat #(try (c/explicit-clauses %) (catch Throwable _ [])) ds)
+                 on (fn [lg] (some #(and (= :trait (first %)) (= (c/lang lg) (first (second %)))
+                                         (let [s (first (second (second %)))] (and (vector? s) (= (take 2 s) (take 2 t)))))
+                                   cls))]
+             (boolean (and (on "meta_sized") (not (on "sized"))))))))
+
+(defn- as-local-call-operand
+  "as_call_operand: an argument of an unsized type that is a deref (unsized_fn_params, Box<dyn FnOnce()>'s call_once's
+  `*self`): its pointer in a temporary, the argument `move (*tmp)` (queue 600g); else as_operand"
+  [bb x]
+  (if (= :scope (:k x))
+    (in-scope-x x (as-local-call-operand bb (:value x)))
+    (if (and (= :deref (:k x)) (unsized-ty? (:ty x)))
+      (let [[bb t] (as-temp bb (local-scope) (:arg x) :mut)] [bb [:move (place t [:deref])]])
+      (as-operand bb (local-scope) x :maybe))))
 
 (defn- min-const [t] (int-const (- (pow2 (dec (int-bits (second t))))) t))
 
