@@ -270,7 +270,29 @@
   (or (when *w*
         (when-let [jc (get (:jrt-classes *w*) n)]
           (when-not (translated? n) (:go jc))))
-      (nm/go-class-name n)))
+      (let [g (nm/go-class-name n)]
+        ;; a class outside the world (a cut class, J2G-SPEC §4.1) whose name a class of the world has in its
+        ;; Go package (javax.swing.Timer beside java.util.Timer, javax.help.Map beside java.util.Map: the
+        ;; Ghidra demo's sleighcompile, 2026-11-30) is named by its binary name, Cut_..., so that its
+        ;; C_class and members never meet the world's and a class literal of it never names the other class
+        (if-let [taken (some-> (:taken-go-names *w*) (get (nm/pkg-of n)))]
+          (if (and (contains? taken g) (not (in-world? n)))
+            (nm/cut-class-name n)
+            g)
+          g))))
+
+(defn taken-go-names
+  "The Go names the world's classes take, by Go package: {pkg #{type-name ...}}, every class of T and
+  jrt's (by go-name, w bound, before the index joins it) and, in jrt's package, the types jrt's
+  hand-written Go declares. go-name gives a class outside the world whose name is among its package's
+  its binary name (nm/cut-class-name)."
+  [w]
+  (binding [*w* (dissoc w :taken-go-names)]
+    (let [cs (concat (T) (keys (:jrt-classes w)))
+          by (reduce (fn [m c] (update m (nm/pkg-of c) (fnil conj #{}) (go-name c))) {} cs)]
+      (update by :jrt (fnil into #{}) (concat (keys (:types (:jrt w)))
+                                              (keep #(when (str/ends-with? % "_class") (subs % 0 (- (count %) 6)))
+                                                    (:vars (:jrt w))))))))
 (defn pkg [n] (nm/pkg-of n))
 
 (defn abstract? [n] (has? (:flags (info n)) Opcodes/ACC_ABSTRACT))

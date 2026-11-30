@@ -232,6 +232,11 @@ Java forms files and a jrt manifest:
    its Java declaration (supertypes, the members jrt implements, with descriptors and
    modifiers). j2g enters these as declarations and checks every use against them.
 
+A Java forms file without an `in-ns` holds classes of Java's unnamed package (repr/java writes a unit without a package
+declaration so): its imports are entered in the namespace `arbace.j2g.unnamed-package` and its top-level classes get
+`:package ""`, named by their simple names (`arbace.j2g.world/unnamed-package`, 2026-11-30; until then such a file was
+dropped without a word: the Ghidra demo's `AntlrGradle` driver, "root class not found").
+
 j2g enters all classes into one class environment (classes/SPEC.md §9.2: the compilation set,
 then sources), runs the analyzer over every class body (`resolve-members!`, `analyze-class!`,
 `add-bridges!`, as `arbace.classes.compiler` did before emitting, on `arbace-for-java-26` since
@@ -926,11 +931,20 @@ members `C_class`, `C_Init`, `C_init`, `C_clinit` (the static initializer, §6.2
 `C_InstanceOf`, `C_Cast`, `C_New...` and `Up_C_I` (§5.6) are generated. **Reserved suffixes**
 (JCS43 (a), doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JC2b"): a static field (or enum
 constant) whose munged name is one of the suffixes j2g derives package members from (`class`,
-`Init`, `init`, `clinit`, `clinit_pK`, `I`, `InstanceOf`, `Cast`, `members`, `New...`, `Fn...`;
+`Init`, `init`, `clinit`, `clinit_pK`, `I`, `InstanceOf`, `Cast`, `members`, `New...`, `Fn...`, and since 2026-11-30 the member
+table's dispatch functions `invoke`, `new`, `get`, `set` (§5.11), `SerialNew`, `AnnNew` and `ann`: the Ghidra demo's
+`ghidra.framework.data.TransientDataManager.set` was `C_set` beside its table's `C_set`;
 after any `_f` of its own; an enum's `C__VALUES` is its own field `$VALUES`) gets `_f` appended, as locals get `_`: `static int init` of
 `C` is `C_init_f`, beside `C`'s initialization state `C_init` (`arbace.j2g.names/reserved-member`).
 Static methods need no mark: their names hold the descriptor's `__` and return code, which no
 derived suffix does.
+
+**Cut classes named as the world's** (2026-11-30): a class outside the world that code names (a cut class, §4.1)
+whose Go name a class of the world has in its Go package, or one of jrt's hand-written types or Class variables, is named
+by its binary name after `Cut_` (`javax.swing.Timer` beside `java.util.Timer` is `Cut_javax_swing_Timer`;
+`arbace.j2g.names/cut-class-name`, applied by `arbace.j2g.model/go-name` once reachability has fixed the world, from the
+index `model/taken-go-names`): its `C_class` and member table never meet the world class's, and a class literal of it
+never names the other class. A cut class whose name no class of the world has keeps its simple name.
 
 **Package-private methods across packages.** A package-private method is not overridden by a
 method of a subclass in another package (JVMS 5.4.5); with the same Go name it would be. When
@@ -3101,7 +3115,8 @@ nothing there). Fixture: `test/programs/classpath`; unit tests in `test/j2g/unit
 Ghidra case study's G1 plan, GH4 (iii) in part; on branch `ghidra-run`, write-ahead). `--resources DIR` is the
 class path's jar: a data file several of them hold is embedded once each, the first directory's at its path,
 directory K's (K its index among the `--resources`) at `META-INF/arbace/roots/K/PATH`, and the index
-`META-INF/arbace/roots` (`K NAME` a line) lists the directories with copies (`arbace.j2g.embed/user-resources`;
+`META-INF/arbace/roots-index` (`K NAME` a line; not `META-INF/arbace/roots`, a file the copies' directory would
+shadow: ENOTDIR at the write, 2026-11-30) lists the directories with copies (`arbace.j2g.embed/user-resources`;
 a namespace's source held twice stays an error). `ClassPathResources.findAll` (getResources) gives one URL a
 copy, in the directories' order, `jar:file:EXE!/META-INF/arbace/roots/K/PATH` for the copies; `find`
 (getResource) the first. A translated class's class file (`p/C.class`, p.C in jrt's registry) has a URL,

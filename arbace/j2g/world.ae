@@ -117,6 +117,32 @@
   (let [f (first (filter #(and (seq? %) (symbol? (first %)) (= "in-ns" (name (first %)))) forms))]
     (when f (let [n (second f)] (if (seq? n) (second n) n)))))
 
+(def unnamed-package-ns
+  "The namespace a file of Java forms in Java's unnamed package is entered in (unnamed-package)."
+  'arbace.j2g.unnamed-package)
+
+(defn- unnamed-package
+  "The forms of a file of Java forms in Java's unnamed package: repr/java writes such a file (javac's
+  unit without a package declaration) with no in-ns, which j2g's world dropped without a word (the Ghidra
+  demo's AntlrGradle driver, 2026-11-30: \"root class not found\"). Its imports are entered in
+  unnamed-package-ns, as another file's in its package's namespace, and its top-level classes get
+  :package \"\" (SPEC.md §2's option; c2j's unnamed-package), so that they are named by their simple names
+  and resolve each other in the unnamed package. A file with an in-ns, or without classes, as it is."
+  [forms]
+  (if (or (ns-of-forms forms) (empty? (class-forms forms)))
+    forms
+    (letfn [(mark [f]
+              (cond
+                (and (seq? f) (= 'do (first f))) (with-meta (apply list 'do (map mark (rest f))) (meta f))
+                (class-form? f)
+                (let [[h nm & more] f
+                      [v more] (if (vector? (first more)) [[(first more)] (rest more)] [[] more])]
+                  (if (contains? (first (p/split-options more)) :package)
+                    f
+                    (with-meta (apply list h nm (concat v [:package ""] more)) (meta f))))
+                :else f))]
+      (cons (list 'in-ns (list 'quote unnamed-package-ns)) (map mark forms)))))
+
 (defn- top-names
   "The internal names of the top-level classes of a file's Java forms."
   [nsname forms]
@@ -426,7 +452,7 @@
         parse (fn [ins]
                 (let [fs (vec (mapcat source-files ins))]
                   (join-continued
-                    (m/par-mapv (m/jobs) (fn [f] (try (let [forms (read-forms f)] {:file f :forms forms :ns (ns-of-forms forms)})
+                    (m/par-mapv (m/jobs) (fn [f] (try (let [forms (unnamed-package (read-forms f))] {:file f :forms forms :ns (ns-of-forms forms)})
                                                       ;; a file the reader refuses is its own failure, not
                                                       ;; the run's (doc/classes/JAVA-CONFORMANCE-SURVEY.md,
                                                       ;; JC2: an array type of more than nine dimensions)

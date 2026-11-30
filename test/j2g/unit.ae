@@ -425,6 +425,16 @@
     (check "resources: the roots' index names root 1, the directory b"
            (= "1 b\n" (meta/roots-index-text (keys data) (embed/resource-dir-names specs)))
            (pr-str (meta/roots-index-text (keys data) (embed/resource-dir-names specs))))
+    ;; 2026-11-30 (the Ghidra demo's sleighcompile: ENOTDIR at roots/1/META-INF/DEPENDENCIES.z): the generated
+    ;; resources and the root copies can all be written together, none a file where another needs a directory
+    (let [gen [meta/services-resource meta/roots-resource meta/classpath-resource meta/owners-resource meta/entries-resource]
+          ns (concat (keys data) gen)]
+      (check "resources: the generated resources and the root copies clash nowhere (the index is not the copies' directory)"
+             (empty? (meta/path-clashes ns)) (pr-str (meta/path-clashes ns)))
+      (check "resources: control: an index at META-INF/arbace/roots, the copies' directory, is a clash"
+             (= [["META-INF/arbace/roots" "META-INF/arbace/roots/1/META-INF/services/svc.Greeter"]]
+                (meta/path-clashes (conj (vec (keys data)) "META-INF/arbace/roots")))
+             (pr-str (meta/path-clashes (conj (vec (keys data)) "META-INF/arbace/roots")))))
     ;; GH4 (iii): the class path's entries by name, the owners of the plain paths
     (check "classpath: the entries' index lists every directory, in order"
            (= (meta/classpath-index-text (embed/resource-dir-names specs)) "0 a\n1 b\n2 lib\n")
@@ -542,6 +552,69 @@
     (check "collisions: control: a generated file beside an architecture's is"
            (= #{"sysStatx"} (names (chk/collisions {[:jrt "j2g_cut.go"] ['(go/const [sysStatx 1])]}
                                                     (scan ["x_amd64.ae" "sysStatx"])))))))
+
+;; 2026-11-30 (the Ghidra demo's sleighcompile, job 3: j2g's "Go name ... declared more than once"): two names j2g
+;; derived that other names it derives could take. (1) A static field named as a member table's dispatch function:
+;; ghidra.framework.data.TransientDataManager's `private static CopyOnWriteArraySet<DomainFileProxy> set` was C_set
+;; beside the table's C_set; the dispatch functions are out/member-table-form's own, asked of it here. (2) A cut class
+;; (outside the world) whose simple name a class of the world has: javax.swing.Timer's Timer_class beside
+;; java.util.Timer's, java.awt.Frame's beside the websocket Frame's, javax.help.Map's beside java.util.Map's.
+
+(defn test-derived-name-collisions []
+  (let [stmt ['(return nil)]
+        [fns _] (out/member-table-form :lang "C" {:methods [{:line "M1 m ()V" :body stmt}]
+                                                 :ctors [{:line "C1 ()V" :body stmt}]
+                                                 :fields [{:line "F9 x I" :get stmt :set stmt}]})
+        dispatch (set (map (comp str second) fns))
+        fields ["invoke" "new" "get" "set" "members" "class" "Init" "ann" "SerialNew" "AnnNew"]]
+    (check "derived names: the member table's dispatch functions are C_invoke, C_new, C_get, C_set"
+           (= dispatch #{"C_invoke" "C_new" "C_get" "C_set"}) (pr-str dispatch))
+    (check "derived names: a static field named as one of them (TransientDataManager.set) takes none of them"
+           (not-any? #(contains? dispatch (nm/static-field-name "C" %)) fields)
+           (pr-str (filter #(contains? dispatch (nm/static-field-name "C" %)) fields)))
+    (check "derived names: static fields set, get, invoke, ann, SerialNew, AnnNew are C_X_f"
+           (= ["C_set_f" "C_get_f" "C_invoke_f" "C_ann_f" "C_SerialNew_f" "C_AnnNew_f"]
+              (map #(nm/static-field-name "C" %) ["set" "get" "invoke" "ann" "SerialNew" "AnnNew"])))
+    (check "derived names: control: a field settings, getter or annotation keeps its name"
+           (= ["C_settings" "C_getter" "C_annotation"] (map #(nm/static-field-name "C" %) ["settings" "getter" "annotation"]))))
+  (let [world {:T #{"java/util/Timer" "java/util/Map" "jdk/internal/net/http/websocket/Frame" "p/Main"}
+               :jrt-classes {} :jrt {:types {"Hand" {}} :vars #{"Hand_class" "Other_class"}}}
+        world (assoc world :taken-go-names (m/taken-go-names world))
+        gn #(binding [m/*w* world] (m/go-name %))]
+    (check "cut names: javax.swing.Timer outside the world beside java.util.Timer is Cut_javax_swing_Timer"
+           (= "Cut_javax_swing_Timer" (gn "javax/swing/Timer")) (gn "javax/swing/Timer"))
+    (check "cut names: javax.help.Map and java.awt.Frame likewise (java.util.Map, the websocket Frame in the world)"
+           (= ["Cut_javax_help_Map" "Cut_java_awt_Frame"] [(gn "javax/help/Map") (gn "java/awt/Frame")])
+           (pr-str [(gn "javax/help/Map") (gn "java/awt/Frame")]))
+    (check "cut names: a cut class named as jrt's hand-written type or Class var is Cut_ too"
+           (= ["Cut_javax_x_Hand" "Cut_javax_x_Other"] [(gn "javax/x/Hand") (gn "javax/x/Other")]))
+    (check "cut names: control: the world's own classes keep their names (Timer, Map, Frame)"
+           (= ["Timer" "Map" "Frame"] (map gn ["java/util/Timer" "java/util/Map" "jdk/internal/net/http/websocket/Frame"])))
+    (check "cut names: control: a cut class whose name no class of the world has keeps it (javax.swing.JFrame)"
+           (= "JFrame" (gn "javax/swing/JFrame")))
+    (check "cut names: control: without the index (before reachability) the simple name, as before"
+           (= "Timer" (binding [m/*w* (dissoc world :taken-go-names)] (m/go-name "javax/swing/Timer"))))))
+
+;; 2026-11-30 (the Ghidra demo's antlr tool, job 2: "j2g: root class not found: AntlrGradle"): a file of Java's unnamed
+;; package, which repr/java writes with no in-ns, was dropped by j2g's world without a word. The fixture
+;; test/j2g/unit/unnamed: Top and Helper in the unnamed package, Top calling Helper by its simple name; the control u/Named,
+;; a file with its in-ns.
+
+(defn test-unnamed-package []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/unnamed" :tree true}] :variant-files []))
+        body (fn [cls nm] (w/with-world world (some (fn [[[n _] b]] (when (= n nm) b)) (:bodies @(:state (a/decl cls))))))
+        call (first (filter #(= :invoke (:op %)) (nodes-of (body "Top" "run"))))]
+    (check "unnamed package: Top and Helper are declared by their simple names, nothing failed"
+           (and (w/with-world world (and (a/decl "Top") (a/decl "Helper"))) (empty? (:failed world)))
+           (pr-str (:failed world)))
+    (check "unnamed package: Top's Helper.twice(21) resolves to the unnamed package's Helper"
+           (and (= "Helper" (:owner call)) (= "twice" (:name call))) (pr-str (select-keys call [:owner :name])))
+    (check "unnamed package: no class lands in the namespace's package (arbace/j2g/unnamed_package/...)"
+           (w/with-world world (not-any? #(str/starts-with? % "arbace/j2g/") @(:order a/*unit*))))
+    (check "unnamed package: control: u/Named, its file's in-ns, is u/Named"
+           (w/with-world world (and (a/decl "u/Named") (nil? (a/decl "Named")))))))
 
 ;; B2 (2026-11-15): an accessor of an inherited protected static (DigestMD5Base's nested classes calling
 ;; AbstractSaslImpl.traceOutput): j2g's unaccess gives the call of the declaring class, the one with a Go function
@@ -1609,6 +1682,8 @@
   (test-reflective-sites)
   (test-properties)
   (test-arch-collisions)
+  (test-derived-name-collisions)
+  (test-unnamed-package)
   (test-inherited-static-accessor)
   (test-forname)
   (test-entries)
