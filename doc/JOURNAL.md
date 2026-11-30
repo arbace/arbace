@@ -28295,3 +28295,45 @@ compiled level (the same jdk/ocaml compiled by j2g; HostSys/gcCount -1 there kee
 606 / 0 / 1 -> 607 / 0 / 0 (69 n/a); bin/crops-score --record: OCaml's completeness 0.9996 -> 1.0 (--judge --strict: 0 problems);
 records-check 0 problems; markers ok. test_uutf stays a speed target (the survey's "Left"): the interpreter's frames and value-then arrays,
 o2j's code generation, untouched this round.
+
+## 2026-11-30 — j2g: three generic faults the Ghidra demo's sleighcompile hit (ghidra-j2g-1130)
+
+The Ghidra demo's job 3 (`bin/run-g1 build`, sleighcompile, in worktree ghidra-g1i at ff359a582 on train 12's gate build
+67ef58a13c1d and javac's tool 3d981a30166e) failed in j2g after 96 minutes (peak 23 GiB): 52,454 classes and 274,837 methods
+reached, then four duplicate Go names and an ENOTDIR writing the resources. Each is a generic j2g fault, fixed by construction
+on the branch ghidra-j2g-1130 (from mac/next 3a35e0baa); nothing Ghidra-specific enters Arbace.
+
+- **A static field named as a member table's dispatch function.** Ghidra 12.2's
+  `Ghidra/Framework/Project/src/main/java/ghidra/framework/data/TransientDataManager.java` (the release tarball under the demo's
+  `.tmp/ghidra/src/ghidra-Ghidra_12.2_build/`) declares `private static CopyOnWriteArraySet<DomainFileProxy> set`: its Go var
+  `J_..._TransientDataManager_J_set` met the class's member table's setter `C_set` (`out/member-table-form`'s `C_invoke`,
+  `C_new`, `C_get`, `C_set`), which JCS43 (a)'s reserved suffixes (`names/derived-suffix`) did not list. Listed now, with the
+  other suffixes j2g derives package members from and had left out (`SerialNew`, `AnnNew`, the annotation type's `ann`): such a
+  field is `C_set_f`. No static field of jdk/, jdk/javac/, overlay/ or arbace/ has one of the new names (grep of their forms), so
+  the shipped program's names are unchanged.
+- **A cut class named as a class of the world.** jrt's package names the JDK's classes by their simple names; a class outside
+  the world that code names (a cut class, J2G-SPEC §4.1) took its simple name even when a world class had it: javax.swing.Timer's
+  `Timer_class` beside java.util.Timer's, java.awt.Frame's beside jdk.internal.net.http.websocket.Frame's, javax.help.Map's beside
+  java.util.Map's (j2g_cut.go against j2g_classes.go). Beyond the duplicate, a class literal of the cut class would have named the
+  world's class. Now `model/go-name` names such a class by its binary name after `Cut_` (`names/cut-class-name`), from an index of
+  the world's Go names by package (`model/taken-go-names`: T's and jrt's classes, jrt's hand-written types and Class vars) built
+  once reachability has fixed T (main.ae's world state); a cut class whose name no world class has keeps its simple name, so a
+  program that built before builds the same names. The cut candidates' filter keeps judging member types by their simple names
+  (java.sql.Date's exclusion unchanged). Alternatives: renaming every cut class (churn in every program's j2g_cut.go), or a
+  rename-table row per pair (the table is for the world's own pairs; cut classes depend on the program).
+- **The resource roots' index was the copies' directory.** A resource two `--resources` directories hold (log4j-api's and
+  log4j-core's `META-INF/DEPENDENCIES`) is a root copy at `META-INF/arbace/roots/K/PATH` (A5), and the index of the roots was the
+  file `META-INF/arbace/roots`: no file system holds both, and the write failed with ENOTDIR (main.ae's write-resources!). The
+  index is `META-INF/arbace/roots-index` now (`meta/roots-resource`, read by jrt's own
+  `overlay/jdk/java.base/jdk/internal/jrt/ClassPathResources.java` and its committed forms, the literal alone changed), and
+  write-resources! refuses names where one is another's directory before writing any (`meta/path-clashes`), each clash named.
+  The weekly sample `test/programs/resources` has a root copy and would have failed the same way; the gate's store holds no pass
+  of that part. The dangling 127eac68c (bin/java-project's META-INF merge) was not taken: its substance is on next as 008003192,
+  and it is a different layer (java-project's resources.all), not j2g's per-directory root copies.
+
+Checks, light: `bin/j2g-unit` on stage 0 (ARBACE_HOST_EXE=main's target/seed/amd64/arbace): 257 pass, 7 fail, the same 7 as
+mac/next's tree on the same host (type annotations' known rows, the invokers fixture: the seed's analysis is older than the
+checkout's); the 12 new checks (test-derived-name-collisions and two in test-program-meta, each with its control) pass. A
+reproducer printing the names before and after: `C_set` -> `C_set_f`, javax.swing.Timer `Timer` -> `Cut_javax_swing_Timer`, the
+index `META-INF/arbace/roots` -> `META-INF/arbace/roots-index`. Not run: a whole-program j2g (the demo's rerun of sleighcompile
+is the proof) and `bin/jrt-convert verify` (the forms' one literal edited by hand beside the Java's).

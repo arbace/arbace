@@ -400,7 +400,15 @@
   "Writes the embedded resources ps ([path bytes-fn] in order) under dir, compressed in
   parallel (resource-file), written in order. Returns the names written."
   [dir ps]
-  (let [files (m/par-mapv (m/jobs) (fn [[p bf]] (resource-file p (bf))) ps)]
+  (let [files (m/par-mapv (m/jobs) (fn [[p bf]] (resource-file p (bf))) ps)
+        ;; a name that is another's directory cannot be written beside it (the roots' index once was the copies'
+        ;; directory: ENOTDIR deep in the write, 2026-11-30): refused up front, every clash named
+        clashes (meta/path-clashes (map first files))]
+    (when (seq clashes)
+      (throw (ex-info (str "j2g: embedded resources clash, a file where another needs a directory: "
+                           (str/join ", " (for [[d p] (take 10 clashes)] (str d " (under it: " p ")")))
+                           (when (> (count clashes) 10) (str " and " (- (count clashes) 10) " more")))
+                      {:clashes clashes})))
     (doall
       (for [[nme ^bytes data] files]
         (let [f (io/file dir nme)]
@@ -1314,6 +1322,8 @@
                        ;; for deserialization of these alone, whose constructors RTA reached)
                        :inst (:inst res))
             wst (assoc wst :subclass-index (m/make-subclass-index wst))
+            ;; the world's Go names by package: a cut class whose name one of them has is named Cut_... (m/go-name)
+            wst (assoc wst :taken-go-names (m/taken-go-names wst))
             ;; built once here rather than by the first threads of the translation to ask
             _ ((:subclass-index wst))
             t-reach (secs t1)
@@ -1428,10 +1438,12 @@
                       :when (or (not (m/in-world? n))
                                 (and (m/hand-written? n)
                                      (not (contains? (:vars (:jrt m/*w*)) (str (m/go-name n) "_class")))))
-                      ;; a member type whose Go name another class has (java.sql.Date) is left out
+                      ;; a member type whose Go name another class has (java.sql.Date) is left out (by its
+                      ;; simple name: m/go-name names such a class Cut_..., which a candidate itself takes)
+                      :let [simple #(if (m/in-world? %) (m/go-name %) (nm/go-class-name %))]
                       :when (or (contains? cands n)
-                                (not (or (taken (m/go-name n)) (taken (str (m/go-name n) "_class"))
-                                         (some #(and (not= % n) (= (m/go-name %) (m/go-name n))) @cuts))))]
+                                (not (or (taken (simple n)) (taken (str (simple n) "_class"))
+                                         (some #(and (not= % n) (= (simple %) (simple n))) @cuts))))]
                 (swap! cuts conj n))))
             (swap! files assoc [pkg "j2g_cut.go"]
                    (vec (concat (out/cut-forms pkg (filter #(= pkg (m/pkg %)) @cuts))
