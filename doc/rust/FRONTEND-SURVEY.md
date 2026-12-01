@@ -6755,6 +6755,156 @@ Left:
 - From 600g: core's Zip specialization (ZipImpl's builtin candidate) and TypeId::of::<Box<dyn Any + Send>>'s inline const.
 - _mm_pause (stdarch's macros).
 
+### Slice 16c: trait constants at a concrete type, DECIMAL_PAIRS, LITERAL_ESCAPE_START, Zip's ZipImpl (queue 600c)
+
+Branch 600c-core-alloc on b82709ad3 (slice 15c's end), with 600g's bd25f23cc cherry-picked (fb35108d3: an associated constant
+through a type-relative path, alloc's SpecFromIterNested::from_iter). The fixes, each its own commit:
+- d4f874370 typeck, mono, build_run, core_check: a library trait's associated constant at a concrete type, `<f64 as
+  Float>::BITS`. mono/resolve-assoc-const resolves it as resolve_associated_item does for CTFE (typeck's resolve-assoc-fn now
+  takes a library trait's AssocConst by the interface's kinds): the impl's constant, or the trait's default value. build_run's
+  eval-assoc-const evaluates either (the default at the instance's arguments: `SIG_BITS = Self::SIG_TOTAL_BITS - 1`, resolved
+  in turn) under `*resolve-const*`, bound beside `*resolve-call*`. A constant or const fn the export lacks is logged `lib-unit
+  const wanted` (LOG2_10, pow2_to_pow10, ilog10). core_check's export-consts exports a local trait constant's default value and
+  its impls' constants when a body names it at arguments, seven levels deep (EXP_BIAS's chain).
+- ca9e6ebcc build_run: a library static holding pointers by CTFE. eval-static-body evaluates a byte string's allocation into
+  the relocation's value; static-value keeps such relocations (it refused any) and marks a non-mut static of a Freeze type (by
+  its form) `:constant`; static-ptr lays the nested allocation out and the static `internal constant`, whose load the clone's
+  InstSimplify (b21ff0a6f) folds: DECIMAL_PAIRS in _fmt_inner and enc_16lsd.
+- 844cef752 core_check, build_run: an inherent impl's constant named at its impl's arguments exported (escape's
+  `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START`, its arguments typeck's inference variables); sized-const-eval's test
+  "the body names no parameter" now also reads a named constant's :nc.
+- d67bf0c83 typeck: concrete-impls takes a trait argument the export left an inference variable (`<Zip<A, B> as ZipImpl<_,
+  _>>::next` in Zip's Iterator::next) as a fresh variable of the solver, which the impls' headers bind. std's build found no
+  impl ("a builtin candidate (ZipImpl for :adt)", 600g's threads.rs); core's instances were equal before and stay so. Not
+  probed in std (600g's or the main line's next std rounds).
+
+The cache: the 8 core entries naming a trait constant at parameters (integer_decode, dec2flt's fast path, compute_float,
+biased_fp_to_float, zip's nth, swizzle's resize, fmt::{impl#23}) and the 4 naming LITERAL_ESCAPE_START or simd's LEN were
+dropped and re-exported (backup q600c/bak/native-core-items-pre-s16.edn).
+
+Measured once (s16): export core --add (4), export alloc --add, core rounds 3 (round 3 wanted no new key), alloc rounds 1, own,
+own-std:
+
+| unit | s15a | s16 |
+|---|---|---|
+| core L2 | 896 of 925 | 906 of 926 |
+| core items | 269 of 275 | 270 of 275 |
+| alloc L2 | 365 of 368 | 365 of 368 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+Per eval case, rustc's defines: eval/std.rs 3,379 -> 3,368 (core 49 -> 38), intrinsics.rs 3,222 -> 3,215 (core 31 -> 24),
+vectors.rs 3,281 -> 3,277 (core 30 -> 26), abort.rs 3,211 -> 3,209. The 74 cases' sum went from 236,314 to 236,070. The own
+tree has 6,312 own defines (it had 6,301); both controls differ (the statics' control now swaps DECIMAL_PAIRS). Nothing equal
+at s15a was lost and no key was lost; `inline-keys --record`: core +5 (LOG2_10, pow2_to_pow10, ilog10, checked_ilog10,
+parse_long_mantissa's closure), alloc unchanged.
+
+Left:
+- dec2flt's try_fast_path calls `fpu_precision::set_precision::<f64>` by its path, not its instance's symbol; float_parse's
+  from_str waits for it (dec2flt's inline(always) callee).
+- HEX_DIGITS (`*b"..".as_ascii().unwrap()`: CTFE of as_ascii, unwrap and a deref copy) and flt2dec::MAX_SIG_DIGITS as a repeat
+  count.
+- PadAdapter::wrap's closure: "store of a scalar from a pair", the `&mut dyn Write` stored into a place laid out as a thin
+  pointer (PadAdapter's field `buf` by its interface type, unconfirmed).
+- compute_product_approx's `<{unknown} as Index<usize>>`: overlapping impls, none the most specialized.
+- TypeId::of::<Box<dyn Any + Send>>'s inline const (a TypeId's hash: the record's value, not computed).
+- The allocas of bstr's fmt, Result::expect, parse_long_mantissa's closure and maybe_dangling::new (600e's class); the
+  NeverShortCircuit family (array::try_map, ControlFlow::branch and from_residual).
+
+### Slice 17c: OsFunctions::DEFAULT's closures, PadAdapter's cast, HEX_DIGITS, primitive clones (queue 600c)
+
+Branch 600c-core-alloc on 0ef08e416 (slice 16c's end). Ranked by scripts/blockers.ae over eval/std.rs, intrinsics.rs,
+vectors.rs and abort.rs, the fixes, each its own commit:
+- 3401b947a mono, build_run: OsFunctions::DEFAULT's three closures (and their ClosureOnceShims), absent from every case's
+  closure: nothing built reached them, only OS_FUNCTIONS' initializer. mono/unit-refs now takes a body's ClosureFnPointer
+  casts (the shim `<{closure} as FnOnce<(ARGS,)>>::call_once`, closure-shim-instance), and lib-unit-run's transitive L2 also
+  follows the initializers of the statics and constants the items name (named-const-bodies). The closures are equal; their
+  shims differ (`ret i1` where rustc branches first).
+- 435464a8f build_run: fix-cast gives a cast from a trait-object pointer no vtable of mono's queue (mono collects none for it).
+  PadAdapter::wrap's closure coerces `&mut (dyn Write + 'b)` to the field's `+ 'buf`; by target type it took the closure's
+  later `&mut PadAdapter` cast's vtable, codegen built a pair of a pair ("store of a scalar from a pair", not a thin `buf` as
+  16c guessed) and the real cast went without one. Equal now.
+- 4566b9cb2 build_run: eval-promoted keeps the bytes of the byte strings it allocates by their relocation target (`*p` reads
+  them back), `<[u8; N]>::as_ascii` (the pointer when every byte is ASCII, else None) and `Option::<&T>::unwrap` of a non-null
+  pointer: HEX_DIGITS evaluates, escape_unicode::<10> is equal.
+- a58bdeb5c codegen: a ScalarPair return's i1 immediate zero-extended into its i8 element (from_immediate):
+  ControlFlow<ControlFlow<Ordering, Ordering>, ()>'s from_residual (intrinsics.rs, vectors.rs) is equal.
+- 6093e90fe build_run: InstSimplify's simplify_primitive_clone in o0-normalize, a call of core's Clone impl of `&T`, the raw
+  pointers or a primitive made `dest = copy (*arg)` and SimplifyCfg after, for an instance whose arguments are regions alone
+  (rustc runs it on the generic MIR: Range<usize>'s clone keeps `<Idx as Clone>::clone`, a probe's regression). Formatted's
+  derived clone is equal.
+
+dec2flt's try_fast_path and set_precision are equal with `num/imp/dec2flt/fpu.rs` (set_precision's signature) and
+`num/imp/dec2flt/mod.rs` (Lemire, which an `export core --add` over few files lacked) among lib-unit's interface extras: the
+main agent adds them to test/rust/front/lib-unit-iface-extra.txt; this slice exported with them by CORE_IFACE_EXTRA.
+
+Measured once (s17): export core and alloc --add, core rounds 2 (round 2 wanted no new key), alloc rounds 1, own, own-std:
+
+| unit | s16 | s17 |
+|---|---|---|
+| core L2 | 906 of 926 | 915 of 933 |
+| core items | 270 of 275 | 270 of 275 |
+| alloc L2 | 365 of 368 | 365 of 368 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+Per eval case, rustc's defines: eval/std.rs 3,368 -> 3,359 (core 38 -> 29), intrinsics.rs 3,215 -> 3,208, vectors.rs 3,277 ->
+3,270, abort.rs 3,209 -> 3,204. The 74 cases' sum went from 236,070 to 235,641; the own tree has 6,321 own defines. Both controls
+differ; nothing equal at s16 was lost; `inline-keys --record`: core +5 (DEFAULT, its three closures, set_precision), alloc
+unchanged.
+
+Left:
+- float_parse's from_str: dec2flt::<f64> (its #[inline(always)] callee) not built.
+- run_utf8_validation (from_utf8, all four cases): within the `next!` macro's expansion typeck types `index`, `v` and `len`
+  [:unknown] (the export's `<{unknown} as AddAssign<i32>>`); compute_product_approx's `<{unknown} as Index<usize>>` on
+  POWER_OF_FIVE_128.
+- flt2dec::MAX_SIG_DIGITS as a repeat count stays `[:cexpr ..]`: collect's eval-int-expr gives nil for the path, flt2dec's
+  mod.rs among the extras or not.
+- DEFAULT's closures' call_once shims; last_mut::<u8> (`gep -1` where rustc subtracts from the length first).
+- TypeId::of::<Box<dyn Any + Send>>'s inline const: rustc's type_id_hash of a trait object (its existential predicates'
+  stable hash), beyond mono's port (524-1 (a)).
+- 600e's allocas (bstr's fmt, Result::expect, parse_long_mantissa's closure); the NeverShortCircuit family (in none of the four
+  cases' closures).
+
+### Slice 18c: dec2flt's if-let guard and powers of five, last_mut, the ClosureOnceShims' pads (queue 600c)
+
+Branch 600c-core-alloc on 93118b8a9 (slice 17c's end). A correction to 17c first: run_utf8_validation's `{unknown}` was no
+typeck failure within `next!`'s expansion but a stale body in the export cache (native-core-items.edn); exported afresh it has
+no unknown, and its body, dec2flt's and compute_product_approx's were replaced by fresh exports. The changes, each its own
+commit:
+- 19f4a98e9: the main agent's da8a87d8f, dec2flt's fpu.rs and mod.rs among lib-unit's interface extras (no CORE_IFACE_EXTRA).
+- f892434ac resolve: an if-let guard's bindings are visible in its arm's body (dec2flt's `None if let Some(value) =
+  parse_inf_nan(..) => return Ok(value)`, typed `{unknown}` and `parse_inf_nan::<_>` before).
+- 26aa8be73 collect: eval-int* through a unary minus and a negative difference (eval-int-expr still gives only values >= 0):
+  N_POWERS_OF_FIVE = 651, POWER_OF_FIVE_128's type known: compute_product_approx is equal.
+- 5c251ebb1 codegen: a Repeat whose count MIR prints unevaluated (`flt2dec::MAX_SIG_DIGITS`) takes the destination array's
+  length. Not enough: float_to_{decimal,exponential}_common_shortest are still refused, at the Unsize cast of `&mut
+  [MaybeUninit<u8>; flt2dec::MAX_SIG_DIGITS]`, whose type's length is the same unevaluated path.
+- 644783cb0 codegen: place.rs' ConstantIndex from the end of a slice, `sub len, off` then the gep, the length the SSA fat
+  pointer's metadata (a slice without a known length refused): last_mut is equal.
+- 14e7f7b4f mono: a library closure's upvars instantiated at its arguments (for 600e's Iterator::position rows in std; core's
+  closures unchanged, not probed in std).
+- d05eca53b passes: a ClosureOnceShim's landing pad also when the closure needs no drop, its drop marked `:param-drop` (a shim
+  runs no ElaborateDrops, RemoveNoopLandingPads keeps a pad with a Drop): OsFunctions::DEFAULT's three call_once shims are equal.
+
+Measured once (s18): export core and alloc --add, core rounds 1, alloc rounds 1, own, own-std:
+
+| unit | s17 | s18 |
+|---|---|---|
+| core L2 | 915 of 933 | 919 of 934 |
+| core items | 270 of 275 | 273 of 275 |
+| alloc L2 | 365 of 368 | 365 of 368 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+Newly equal: last_mut, from_utf8, compute_product_approx, float_parse's from_str and DEFAULT's three call_once shims. Per eval
+case, rustc's defines: eval/std.rs 3,359 -> 3,352 (core 29 -> 22), intrinsics.rs 3,208 -> 3,203, vectors.rs 3,270 -> 3,265,
+abort.rs 3,204 -> 3,200. The 74 cases' sum went from 235,641 to 235,312; the own tree has 6,328 own defines. Both controls differ;
+nothing equal at s17 was lost; `inline-keys --record`: core +1 (parse_inf_nan, wanted, not exported), alloc unchanged.
+
+Left:
+- parse_inf_nan::<f64>: its export refuses the path `F::INFINITY` (an associated constant of a type parameter).
+- The four float_to_*_common_shortest: MAX_SIG_DIGITS in the Unsize cast's array type (above).
+- TypeId::of::<Box<dyn Any + Send>>'s inline const (17c); 600e's allocas (bstr's fmt, Result::expect, parse_long_mantissa's
+  closure, maybe_dangling::new); the NeverShortCircuit family; Box<Custom>'s and Box<dyn Error>'s drop glue, Box::assume_init.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

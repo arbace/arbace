@@ -26231,3 +26231,83 @@ Prepared for slice 17, after the measure:
   crate that needs it; a hard-coded symbol, rejected. core-check binds the rule for libc alone.
 - 440e934e3 (core_check.ae): a constant's inline consts become bodies in run-module, as a fn's are. core's export --add
   wanted io::Error's `INVALID_UTF8::{constant#0}` (and two more) and found no body of that key.
+## 2026-11-30 — Rust C6: slice 16c, core and alloc: trait constants at a concrete type, DECIMAL_PAIRS, ZipImpl (queue 600c, VM)
+
+What was done: 600g's bd25f23cc was cherry-picked (fb35108d3). Four changes followed, each its own commit, named in the
+survey's "Slice 16c": d4f874370 (typeck, mono, build_run, core_check: `<f64 as Float>::BITS` and the trait's default values
+evaluated as CTFE resolves them, resolve_associated_item at the instance's arguments), ca9e6ebcc (build_run: a library static
+holding pointers by CTFE, laid out `internal constant` when it is not mut and its type is Freeze by its form, as
+codegen_static does; DECIMAL_PAIRS' load then folds), 844cef752 (core_check, build_run: an inherent impl's constant named at
+inference-variable arguments exported, LITERAL_ESCAPE_START), d67bf0c83 (typeck: concrete-impls replaces a stale inference
+variable among a trait's arguments with a fresh one, `<Zip<A, B> as ZipImpl<_, _>>`). Sources: rustc-1.99.1's
+rustc_ty_utils/instance.rs (resolve_associated_item), rustc_codegen_llvm/consts.rs (codegen_static's constness), library/core
+src/num/imp/traits.rs, dec2flt/mod.rs, fmt/num.rs, escape.rs, iter/adapters/zip.rs.
+
+Alternatives considered:
+- For the trait constants, folding them in core_check at export time per impl. That was rejected: the generic bodies name
+  `<Self as Float>::C` and only the instance knows Self; the run resolves it as rustc's CTFE does.
+- For the default values' constants in other modules (Lemire's, Float's in another file), exporting every module's constants.
+  That was rejected for the wanted mechanism the rounds already use (`lib-unit const wanted`), which exported 6 bodies here.
+- For the statics' constness, a Freeze query through mono's layout. Rejected for now: a type's form decides the cases met
+  (references, scalars, arrays); an ADT stays writable as before.
+- For Zip, making typeck's selection bind the trait's arguments in the generic body. Left: the instance's resolution is where
+  the impls' headers are concrete, and core's instances were already equal.
+
+Numbers (s16, one run): core L2 896/925 -> 906/926 equal, items 269/275 -> 270/275; alloc unchanged (365/368, 25/25). Per case:
+eval/std.rs 3,379 -> 3,368 rustc's defines (core 49 -> 38), intrinsics.rs 3,222 -> 3,215 (core 31 -> 24), vectors.rs 3,281 ->
+3,277 (core 30 -> 26), abort.rs 3,211 -> 3,209. The 74 cases' sum went from 236,314 to 236,070; the own tree has 6,312 own
+defines. Nothing equal or keyed was lost, and both controls differ. inline-keys --record: core +5. No gate.
+
+## 2026-12-01 — Rust C6: slice 17c, core: DEFAULT's closures, PadAdapter's cast, HEX_DIGITS, primitive clones (queue 600c, VM)
+
+What was done: five changes, each its own commit, named in the survey's "Slice 17c": 3401b947a (mono, build_run: L2 follows
+ClosureFnPointer casts to their ClosureOnceShims and the initializers of the statics and constants the items name:
+OsFunctions::DEFAULT's closures), 435464a8f (build_run: no queued vtable for a cast from a trait-object pointer: PadAdapter::
+wrap's closure), 4566b9cb2 (build_run: CTFE reads back the byte strings it allocated, as_ascii and Option<&T>::unwrap:
+HEX_DIGITS), a58bdeb5c (codegen: a pair return's i1 zero-extended into an i8 element: ControlFlow's from_residual), 6093e90fe
+(build_run: -O0 InstSimplify's simplify_primitive_clone for instances of region arguments alone: Formatted's clone). The
+interface extras dec2flt/fpu.rs and dec2flt/mod.rs were used through CORE_IFACE_EXTRA; the main agent commits them to its list.
+Sources: rustc-1.99.1's rustc_mir_transform/src/instsimplify.rs (simplify_primitive_clone), rustc_codegen_ssa/src/mir/operand.rs
+(from_immediate), rustc_monomorphize's collector (ClosureFnPointer, statics' initializers), library/core/src/io/error.rs,
+fmt/builders.rs, escape.rs, num/imp/fmt.rs, num/imp/dec2flt/fpu.rs.
+
+Alternatives considered:
+- For DEFAULT's closures, evaluating OS_FUNCTIONS' static by CTFE first (its function pointers to the shims). Left: the defines
+  only need the closures reached; the static's own value stays rustc's.
+- For PadAdapter, comparing the trait objects by :tc in codegen. It did not apply: the cast had taken a wrong vtable upstream.
+- For the primitive clones, matching by the callee's :tc. Rejected: the runtime body carries no metadata, so the callee's def is
+  read from its (callee {...}) form; a generic instance is excluded, as the generic MIR rustc instantiates keeps its call.
+- For MAX_SIG_DIGITS, evaluating a module path in lower-const-arg. Tried and reverted: eval-int-expr gives nil for it.
+
+Numbers (s17, one run): core L2 906/926 -> 915/933 equal, items 270/275; alloc unchanged. eval/std.rs 3,368 -> 3,359 rustc's
+defines (core 38 -> 29), intrinsics.rs 3,215 -> 3,208, vectors.rs 3,277 -> 3,270, abort.rs 3,209 -> 3,204; the 74 cases' sum
+236,070 -> 235,641; the own tree has 6,321 own defines. Nothing equal or keyed was lost; both controls differ. inline-keys
+--record: core +5. No gate.
+
+## 2026-12-01 — Rust C6: slice 18c, core: dec2flt's if-let guard and powers of five, last_mut, the ClosureOnceShims' pads (queue 600c, VM)
+
+What was done: six changes, each its own commit, named in the survey's "Slice 18c": 19f4a98e9 (the main agent's da8a87d8f,
+dec2flt's fpu.rs and mod.rs among lib-unit's interface extras), f892434ac (resolve: an if-let guard's bindings visible in its
+arm), 26aa8be73 (collect: eval-int* through a unary minus and a negative difference: N_POWERS_OF_FIVE), 5c251ebb1 (codegen: a
+Repeat's unevaluated count from the destination array), 644783cb0 (codegen: ConstantIndex from the end of a slice, `sub len, off`),
+14e7f7b4f (mono: a library closure's upvars at its arguments), d05eca53b (passes: a ClosureOnceShim's landing pad also when the
+closure needs no drop, its drop marked :param-drop). Sources: rustc-1.99.1's rustc_codegen_ssa/src/mir/place.rs
+(project_constant_index), rustc_mir_transform/src/shim.rs (build_call_shim) and remove_noop_landing_pads.rs,
+library/core/src/num/imp/dec2flt/{mod.rs,parse.rs,lemire.rs,table.rs}, fmt/float.rs, slice/mod.rs.
+
+A correction to slice 17c's entry: run_utf8_validation's `{unknown}` (from_utf8 in all four cases) was not typeck within `next!`'s
+expansion; the body in the export cache, native-core-items.edn, was stale. Exported afresh it has no unknown; its body,
+dec2flt's and compute_product_approx's were replaced by the fresh exports (the old file kept as q600c's
+bak/native-core-items-pre-s18.edn).
+
+Alternatives considered:
+- For the shim's pad, marking its drop :param-drop whether the closure needs drop or not (600e's 5b63c9ef4 on the same code).
+  Equivalent: a drop with glue is never a no-op pad, so the mark only matters when the closure needs no drop.
+- For MAX_SIG_DIGITS, evaluating the module path in collect. Left: the Repeat's destination gives the length; the Unsize cast's
+  array type still carries the path and refuses the four common_shortest functions (Left).
+
+Numbers (s18, one run): core L2 915/933 -> 919/934 equal, items 270/275 -> 273/275; alloc unchanged (365/368, 25/25). Newly
+equal: last_mut, from_utf8, compute_product_approx, float_parse's from_str, DEFAULT's three call_once shims. eval/std.rs 3,359 ->
+3,352 rustc's defines (core 29 -> 22), intrinsics.rs 3,208 -> 3,203, vectors.rs 3,270 -> 3,265, abort.rs 3,204 -> 3,200; the 74
+cases' sum 235,641 -> 235,312; the own tree has 6,328 own defines. Nothing equal at s17 was lost; both controls differ.
+inline-keys --record: core +1 (parse_inf_nan, wanted; its export refuses `F::INFINITY`), alloc unchanged. No gate.

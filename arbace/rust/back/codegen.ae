@@ -1172,8 +1172,11 @@
                                              (:v (load-scalar! bb (:scalar (nth lay l)) (get-in @st [:allocas l]) (:align (nth lay l))))
                                              :else (let [v (get-in @st [:vals l])] (if (:pair v) (:v (first (:pair v))) (:v v))))
                                        pt (pointee-type (:ty (nth locs l)))
-                                       pl (layout lt pt)]
-                                   {:ptr ptr :align (:align pl) :ly pl :ty pt :rest (rest projs)})
+                                       pl (layout lt pt)
+                                       ;; (queue 600c: an SSA fat pointer's metadata, a slice's length for a constant index from
+                                       ;; its end: place.rs' ConstantIndex, `len - offset`; last_mut's `[.., last]`)
+                                       len (when-not (contains? mem l) (let [v (get-in @st [:vals l])] (when (:pair v) (:v (second (:pair v))))))]
+                                   (cond-> {:ptr ptr :align (:align pl) :ly pl :ty pt :rest (rest projs)} len (assoc :len len)))
                                  (do (when-not (contains? mem l) (unsupported "place of an SSA local"))
                                      {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l) :ty (:ty (nth locs l)) :rest projs}))]
                       (reduce (fn [pl e]
@@ -1204,11 +1207,15 @@
                                   "cindex" (let [[_ off _ from-end] e
                                                  _ (when-not (:array (:ly pl)) (unsupported "constant index of a slice"))
                                                  el (layout lt (second (ty-struct (:ty pl))))
-                                                 idx (if from-end (- (:count (:array (:ly pl))) off) off)
+                                                 slice? (= "slice" (ty-kind (:ty pl)))
+                                                 _ (when (and from-end slice? (not (:len pl))) (unsupported "constant index from the end of a slice without its length"))
+                                                 idx (cond (and from-end slice?) (let [t (fresh!)] (emit! bb (list '= t (list 'sub 'i64 (:len pl) off))) t)
+                                                           from-end (- (:count (:array (:ly pl))) off)
+                                                           :else off)
                                                  r (fresh!)]
                                              (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
-                                                   r (if (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl))) (if (zero? (long idx)) (:ptr pl) g) (do (emit! bb (list '= r g)) r))]
-                                               {:ptr r :align (restrict-align (:align pl) (* idx (:size el))) :ly el :ty (second (ty-struct (:ty pl)))}))
+                                                   r (if (and (integer? idx) (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl)))) (if (zero? (long idx)) (:ptr pl) g) (do (emit! bb (list '= r g)) r))]
+                                               {:ptr r :align (restrict-align (:align pl) (if (integer? idx) (* idx (:size el)) (:size el))) :ly el :ty (second (ty-struct (:ty pl)))}))
                                   ;; place.rs's project_subslice: project_index by `from` (a constant gep, folded when 0); the
                                   ;; metadata of a slice's subslice is the reference's (rvalue ref below)
                                   "subslice" (let [[_ from to from-end] e
@@ -1773,7 +1780,15 @@
                                     ;; repeat_loop_header / repeat_loop_body / repeat_loop_next storing the element at each index, the MIR
                                     ;; block's later code continued in repeat_loop_next
                                     (= "repeat" (name (first r)))
-                                    (let [n (Long/parseLong (str (nth r 2)))]
+                                    (let [c (str (nth r 2))
+                                          ;; (queue 600c: a count MIR prints unevaluated, a path to a constant, `[x; flt2dec::MAX_SIG_DIGITS]`
+                                          ;; in fmt::float: the destination array's length, its size over its element's)
+                                          n (if (re-matches #"[0-9]+" c)
+                                              (Long/parseLong c)
+                                              (let [es (:size (layout lt (second (ty-struct (place-type body p)))))]
+                                                (if (and (integer? es) (pos? es) (integer? (:size dly)))
+                                                  (quot (:size dly) es)
+                                                  (unsupported (str "repeat count " c)))))]
                                       (when-not (or (zst? dly) (zero? n))
                                         (let [pl (place-of! bb p)
                                               v (operand! bb (second r))
@@ -1852,6 +1867,13 @@
                          :scalar (if (:ty v) (emit! bb (list 'ret (symbol (:ty v)) (:v v))) (emit! bb (list 'ret (symbol (:imm (:scalar ly))) 'undef)))
                          :pair (let [ty (llvm-type ly)
                                      [a b] (:pair v)
+                                     ;; (queue 600c: a bool immediate (i1) into an i8 element, from_immediate's zext: ControlFlow's
+                                     ;; 0..=1 tag in from_residual's `{i8, i8}`)
+                                     widen (fn [x et] (if (and (= "i1" (:ty x)) (= 'i8 et) (not (const-operand? (:v x))))
+                                                        (let [r (fresh!)] (emit! bb (list '= r (list 'zext 'i1 (:v x) 'i8))) {:ty "i8" :v r})
+                                                        x))
+                                     a (if (and (seq? ty) (= 'struct (first ty))) (widen a (nth ty 1 nil)) a)
+                                     b (if (and (seq? ty) (= 'struct (first ty))) (widen b (nth ty 2 nil)) b)
                                      ;; immediate_or_packed_pair's two insert_value through LLVM's IRBuilder, whose ConstantFolder
                                      ;; folds an insertvalue of constants into a constant struct (`{i64 1, i64 poison}`, a whole
                                      ;; constant pair returned as `ret {ptr, i64} {ptr @alloc, i64 17}`)

@@ -919,7 +919,7 @@
                   (some-> (:expr (:node (def-of (second r)))) byte-str-len)))))
     nil))
 
-(defn- eval-int-expr
+(defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
   [x]
@@ -932,7 +932,7 @@
                  (re-matches #"0o[0-7]+" t) (bigint (java.math.BigInteger. (subs t 2) 8))
                  (re-matches #"0b[01]+" t) (bigint (java.math.BigInteger. (subs t 2) 2))
                  :else nil))
-    :block (when (empty? (:stmts (:block x))) (some-> (:expr (:block x)) eval-int-expr))
+    :block (when (empty? (:stmts (:block x))) (some-> (:expr (:block x)) eval-int*))
     ;; RF13c: `size_of::<T>()` of a thin pointer, a unit or a primitive (TypeId's `16 / size_of::<*const ()>()`): its
     ;; layout's size on the target (x86_64: 8-byte pointers)
     :call (when (empty? (:args x))
@@ -955,9 +955,10 @@
                                 (and (#{:ptr :ref} (:kind t)) (thin? (:ty (:mt t)))) 8
                                 :else nil)
                           bigint)))))
-    :binary (let [a (eval-int-expr (:lhs x)) b (eval-int-expr (:rhs x))]
+    :binary (let [a (eval-int* (:lhs x)) b (eval-int* (:rhs x))]
               (when (and a b)
-                (case (:op x) "+" (+ a b) "-" (when (>= a b) (- a b)) "*" (* a b)
+                ;; (queue 600c: a difference may be negative inside the expression, eval-int-expr refusing a negative value)
+                (case (:op x) "+" (+ a b) "-" (- a b) "*" (* a b)
                       "/" (when (pos? b) (quot a b)) "%" (when (pos? b) (rem a b))
                       "<<" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftLeft (biginteger a) (int b))))
                       ">>" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftRight (biginteger a) (int b))))
@@ -965,23 +966,26 @@
                       "|" (when *int-bitops* (bigint (.or (biginteger a) (biginteger b))))
                       "^" (when *int-bitops* (bigint (.xor (biginteger a) (biginteger b))))
                       nil)))
-    (:paren :group) (some-> (:expr x) eval-int-expr)
+    (:paren :group) (some-> (:expr x) eval-int*)
+    ;; queue 600c (C6, core): a negation (dec2flt::table's `SMALLEST_POWER_OF_FIVE: i32 = -342` in
+    ;; `N_POWERS_OF_FIVE: usize = (LARGEST_POWER_OF_FIVE - SMALLEST_POWER_OF_FIVE + 1) as usize`, POWER_OF_FIVE_128's length)
+    :unary (when (= "-" (:op x)) (some-> (eval-int* (:expr x)) -))
     ;; C4 (2026-11-22): num_buffer's `$signed::MAX.ilog10() as usize + 2` (the helper's Buf `[MaybeUninit<u8>; 20]` for isize):
     ;; a cast to an integer type of a non-negative value, `.ilog10()` of a positive one, and an integer type's MAX and MIN
-    :cast (let [v (eval-int-expr (:expr x)) t (:ty x)]
+    :cast (let [v (eval-int* (:expr x)) t (:ty x)]
             (when (and v (not (neg? v)) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
                        (re-matches #"[iu](8|16|32|64|128|size)" (str (:ident (first (:segs (:path t)))))))
               v))
     :method (let [m (str (:ident (:seg x)))]
               (cond
                 (and (= "ilog10" m) (empty? (:args x)))
-                (when-let [v (eval-int-expr (:receiver x))]
+                (when-let [v (eval-int* (:receiver x))]
                   (when (pos? v) (bigint (dec (count (str (biginteger v)))))))
                 ;; queue 600c (C6, core): fmt::num's `const MAX_DIG_N: usize = $Unsigned::MAX.ilog(BASE) as usize + 1` with
                 ;; `const BASE: $Unsigned = DIG_TAB.len() as $Unsigned` and `const DIG_TAB: &[u8] = b"0123456789abcdef"`: ilog
                 ;; and ilog2 of a positive value, the length of a byte string constant
                 (and (#{"ilog" "ilog2"} m) (= (if (= "ilog" m) 1 0) (count (:args x))))
-                (let [v (eval-int-expr (:receiver x)) b (if (= "ilog" m) (eval-int-expr (first (:args x))) 2N)]
+                (let [v (eval-int* (:receiver x)) b (if (= "ilog" m) (eval-int* (first (:args x))) 2N)]
                   (when (and v b (pos? v) (>= b 2))
                     (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
                 (and (= "len" m) (empty? (:args x)))
@@ -1007,7 +1011,7 @@
                                 :when (str/starts-with? (str (:kind d)) "AssocConst")
                                 :let [pd (some-> (:parent d) def-of)]
                                 :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd))))]
-                            (binding [*const-depth* (inc (long *const-depth*))] (some-> (:expr (:node d)) eval-int-expr)))]
+                            (binding [*const-depth* (inc (long *const-depth*))] (some-> (:expr (:node d)) eval-int*)))]
                 (or (when (and (seq cands) (every? some? cands) (apply = cands)) (first cands))
                     ;; queue 600c: another module file's (the interface's native constant at `{impl#N}::NAME`, core_check's
                     ;; native-iface: char/methods.rs' MAX_LEN_UTF8 in str/pattern.rs' `[0; char::MAX_LEN_UTF8]`)
@@ -1024,13 +1028,18 @@
             (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
               (cond (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
                     (binding [*const-depth* (inc (long *const-depth*))]
-                      (some-> (:expr (:node (def-of (second r)))) eval-int-expr))
+                      (some-> (:expr (:node (def-of (second r)))) eval-int*))
                     ;; queue 542 (round 10): a constant of another module file of a dependency's pass (libc's
                     ;; `crate::__SIZEOF_PTHREAD_MUTEX_T`, b64/mod.rs's `40`, in linux/mod.rs's `pthread_mutex_t`): the integer
                     ;; value the pass's earlier round wrote in the interface's facts
                     (and (= :ext (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
                     (let [v (:value (get (:consts *si*) (second r)))] (when (integer? v) (bigint v)))))))
     nil))
+
+(defn- eval-int-expr
+  "eval-int*'s value when it is not negative (a length, a count, an unsigned constant), else nil"
+  [x]
+  (let [v (eval-int* x)] (when (and v (not (neg? v))) v)))
 
 (defn const-int-value
   "RF13e: a constant's integer value from its expression of literals (eval-int-expr), or nil"
