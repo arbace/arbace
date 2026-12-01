@@ -1751,7 +1751,7 @@
     (when (and (System/getenv "RF_CONST_TRACE") (not (and *resolve-const* (string? d) (seq as) (concrete-args? as))))
       (binding [*out* *err*] (println "eval-assoc-const: not resolved" (pr-str d) (pr-str as) (some? *resolve-const*))))
     (when (and *resolve-const* (string? d) (seq as) (concrete-args? as))
-      (when-let [[d' as'] (*resolve-const* d as)]
+      (if-let [[d' as'] (*resolve-const* d as)]
         (let [as' (vec (remove c/region? as'))]
           (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-assoc-const:" d (pr-str as) "->" d' (pr-str as'))))
           ;; (a constant of another module the export lacks, `Lemire::MAX_EXPONENT_FAST_PATH` named from decimal.rs: wanted,
@@ -1760,7 +1760,15 @@
             (swap! *inline-const-wanted* conj [d' []]))
           (if (= d' d)
             (eval-local-const d seen indirect? as)
-            (eval-local-const d' seen indirect? as')))))))
+            (eval-local-const d' seen indirect? as')))
+        ;; queue 600g: an inherent impl's constant (`RawVec::<T, A>::MIN_NON_ZERO_CAP`, THIR's NamedConst at the impl's
+        ;; arguments, its :nc), which no trait resolves: its own body evaluated at those arguments (spec_from_iter_nested's
+        ;; `cmp::max(RawVec::<T>::MIN_NON_ZERO_CAP, ..)` at Box<dyn FnOnce()>, ParsedSym, Component)
+        (when (re-find #"::\{impl#\d+\}::[^:]+$" d)
+          (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-assoc-const: an inherent impl's" d (pr-str as))))
+          (when (and *inline-const-wanted* (not (get (const-bodies) d)))
+            (swap! *inline-const-wanted* conj [d []]))
+          (eval-local-const d seen indirect? as))))))
 
 (defn- sized-const-eval
   "queue 448: core::mem::SizedTypeProperties' constants at a native instance (`<String as SizedTypeProperties>::MAX_SLICE_LEN`,
