@@ -6945,6 +6945,54 @@ Left:
   codegen's local analysis); from_residual reads an uninhabited enum's discriminant (`icmp poison`).
 - str::pattern's {impl#26}::next_match and {impl#29}::into_searcher: listed keys the fresh export no longer builds.
 
+### Slice 20c: the strict parameter check's blanket impls, a trait object's TypeId, threads.rs' core and alloc items (queue 600c)
+
+Branch 600c-core-alloc fast-forwarded to 272e28491 (the coordinator's merge of 7b253c0de, 600g's 9d8daa282 and 600e's 922678834).
+The merge changed typeck, build, build_run, codegen, passes and mono after the caches were exported (core 11:56, alloc 11:41), so
+both were exported afresh (whole): core 1,780 bodies (the ten constant keys of slice 19c put in the cache's wanted keys first, so the
+whole export keeps them), alloc 441. The changes, each its own commit:
+- f744fcb55 typeck (shared): under `*strict-params*` (ba125a5e9, the method probe's nested obligations of an impl) a parameter's
+  clause held only by the parameter environment. A blanket impl whose own clauses hold proves it too, as rustc's candidate assembly
+  does: `impl<F> Pattern for F where F: FnMut(char) -> bool`'s `MultiCharEqPattern(self).into_searcher(..)` needs `F: MultiCharEq`
+  by `impl<F: FnMut(char) -> bool> MultiCharEq for F`. str::pattern's {impl#26}::next_match and {impl#29}::into_searcher are built
+  again ("a method call without its callee" before). The main agent made the same fix on the main line (ee2c88449): the merge keeps
+  one. The same cause is behind std's fs::{impl#24} file_type/len and as_raw_fd.
+- b6640aef4 mono: type-id-hash of a trait object, TyKind::Dynamic (variant 16): the list of `Binder<ExistentialPredicate>` as its
+  Fingerprint, the principal `Trait(def_id, args, ())` (0) first, then each `AutoTrait(def_id)` (2) by DefPathHash, each Binder with
+  its bound vars' empty list, then the region (erased, 6); a projection refused. TypeId::of::<Box<dyn Any + Send>>'s inline const
+  is 05947a94..6354, the bytes std's IR has (`@anon.fd10..0`). A std row (threads.rs), not in core's or alloc's units.
+- 44175fed9 lib-unit-iface-extra.txt: fmt/builders.rs. An `export core --add` over fmt/mod.rs alone had no DebugTuple, so
+  debug_tuple_field2_finish refused "a method call without its callee: field" (the whole export has builders.rs among its files).
+
+threads.rs' 17 absent core and alloc items (600g's slice 18g): the targets list them, but no item of the units reaches them (their
+callers are std's instances), and the defs are the census of the five default samples, which leave threads.rs out. The census
+with threads.rs (`bin/rust-front lib-unit keys CRATE intrinsics panics std unwind vectors threads`) adds three alloc items
+(sync::arcinner_layout_for_value_layout, vec's remove::assert_failed, `From<String> for Vec<u8>`) and three core items
+(Alignment::max, Formatter::debug_tuple_field2_finish, overflow_panic::pow); L2 reaches the rest from them. All are equal; alloc's
+build wanted core's Layout::extend and pad_to_align (cross-crate inlined into alloc), exported by a further core round.
+
+The measure (one run, then one alloc round for the two wanted core keys):
+| | s18 | s20 |
+|---|---|---|
+| core L2 | 919/934 | 932/937 |
+| core items | 273/275 | 277/278 |
+| alloc L2 | 365/368 | 378/379 |
+| alloc items | 25/25 | 28/28 |
+| own defines | 6,328 | 6,361 |
+| rustc's defines, the 74 cases | 235,312 | 234,664 |
+threads.rs 3,622 -> 3,598 rustc's, std.rs 3,352 -> 3,337 (core out of its six largest crates), abort.rs 3,200 -> 3,193,
+intrinsics.rs 3,203 -> 3,193, vectors.rs 3,265 -> 3,253. The brief's left list after the merge: run_utf8_validation,
+compute_product_approx, dec2flt, DEFAULT's closures and shims, last_mut, parse_inf_nan, the four shortest are all equal (no change
+needed). Core's not-equal rows: the NeverShortCircuit family (four, parked), parse_long_mantissa's closure (rustc's allocas, 600e's
+class), `fmt::builders::{impl#1}::wrap` (generic: not an item). alloc's: Box<[u8]>::assume_init (the drop flag, parked).
+
+### Slice 21c: the census with threads.rs (queue 600c)
+
+bin/rust-front's lib_samples takes threads.rs by default (intrinsics panics std threads unwind vectors), so `lib-unit keys` lists
+threads.rs' non-generic core and alloc items as the units' defs: core 278 keys, alloc 28, the same files as slice 20c's explicit
+census (cmp equal), whose round and compare already judged them (core items 277/278, alloc 28/28, the 17 of 600g's slice 18g
+equal); no rerun.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
