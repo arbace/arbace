@@ -891,9 +891,17 @@
         ;; queue 581: but an edge rustc's MIR of a generic body's instance keeps (nop-landing-pads' MIR?: a parameter's drop) is
         ;; one: codegen_terminator's mergeable_succ counts it (Ord::min::<usize>'s, cvt::<i32>'s `br` after the call)
         mir-nops (nop-landing-pads blocks true)
-        real-succs (fn [t] (vec (remove mir-nops (successors t))))
-        preds (reduce (fn [m b] (reduce (fn [m s] (update m s (fnil conj []) b)) m (real-succs (:term (nth blocks b))))) {} (range (count blocks)))
-        mergeable (fn [t] (let [ss (real-succs t)] (when (and (= 1 (count ss)) (= 1 (count (get preds (first ss))))) (first ss))))
+        ;; queue 600e: only the unwind edge into a nop pad is dropped (RemoveNoopLandingPads' `UnwindAction::Continue`); another
+        ;; successor that is one (a cleanup drop's target, a kept parameter drop's `-> resume`) stays an edge, redirected to the one
+        ;; resume block (its successors_mut fold), so the pads count as one block for the predecessors (gimli's LineProgramHeader
+        ;; clone, Successors::next: the last parameter drop and its resume one LLVM block)
+        real-succs (fn [t] (let [ss (successors t) u (unwind-cleanup t)]
+                             (if (and u (mir-nops u))
+                               (let [i (.lastIndexOf ^java.util.List ss u)] (into (subvec ss 0 i) (subvec ss (inc i))))
+                               ss)))
+        canon (fn [s] (if (mir-nops s) ::resume s))
+        preds (reduce (fn [m b] (reduce (fn [m s] (update m (canon s) (fnil conj []) b)) m (real-succs (:term (nth blocks b))))) {} (range (count blocks)))
+        mergeable (fn [t] (let [ss (real-succs t)] (when (and (= 1 (count ss)) (= 1 (count (get preds (canon (first ss)))))) (first ss))))
         allocs (into {} (:alloc-data body))
         alloc-sym! (fn alloc-sym! [id]
                      (if (and (vector? id) (= :str (first id)))
