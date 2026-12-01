@@ -7294,6 +7294,72 @@ threads.rs's alloc 19 and core 11 rows (600c's units). In 600c's compares of 12-
   `Arguments::new::<47, 2>`; String::into_bytes; Vec::remove's assert_failed; and `From<String> for Vec<u8>`. In core:
   Alignment::max, Formatter::debug_tuple_field2_finish and overflow_panic::pow.
 
+### Slice 19g: threads.rs after the slice 18 merge, measured (queue 600g)
+
+On the slice 18 merge line (272e28491: 600c's slices 18c-19c, 600g's 18g, 600e's 17e-18e). The merge changed typeck, build,
+build_run, codegen, passes, mono and expand, so the caches were made again before any probe:
+- alloc and std exported again (440 and 820 bodies; alloc's with `raw_vec-{impl#2}-MIN_NON_ZERO_CAP` in its inline keys);
+- core's export taken from 600c's run on the same merge (1,780 bodies, with 600c's `:spread-arg`), then `export core --add`
+  for this cache's own keys (1 body);
+- std/deps' `libc-iface.edn` taken from the main line's cache (it predated 345364beb's libc derive numbering).
+
+The DerefMut duplicate: the merge kept 600e's `:deref-mut` mark over 47f531b2f. Its `field-derefs-mutable!` reaches
+`lock.count += 1`'s base as 47f531b2f did; probed (b25): Barrier::wait and MutexGuard's `deref_mut` instance are equal, so
+600e's version needed no fix. 47f531b2f's writeback of a third adjustment element stays and is inert.
+
+One commit, 8d488d9aa (mono.ae). `<timespec as Default>::default` (libc::unix::{impl#86}) had no attributes: derive-attrs
+looked for timespec's item among the module file's items, but libc declares timespec and timeval inside `s! { .. }`. It was
+then not cross-crate inlinable and its symbol lacked std's instantiating crate (rustc: GloballyShared { may_conflict: true },
+`..Default7defaultCsddYV2PBJW9h_3std`). macro-body-derives reads the derives written before `struct NAME` in a macro call's
+tokens. sleep and Timespec::to_timespec are equal (b27).
+
+The merged lines' fixes settled the rest of this line's rows, as probed (b25: ten std roots, L2 to the std targets, 850
+callees, 836 equal): Box<dyn FnOnce>'s IntoIter next, size_hint and len (len's `assert_failed::<Option<usize>>` now core's
+`EB4_`, 600e's upstream defines), IterMut<i8>'s new and size_hint, new_cap and Zip::next (the `:mono-const` switches), the
+two thread_local! FnOnce::call_once shims (600c's ClosureOnceShim pad), `impl FnOnce for &F`'s call_once (600c's
+`:spread-arg`), run_spawn_hooks' `{closure#2}` and SpawnHooks::drop.
+
+The measure: std's rounds (2 at most; built 6,386, then 6,392), one compare, own (with 600c's alloc and core own files of
+12-01 07:45), threads.rs's and abort.rs's closures:
+- std L2 5,568 -> **6,197 equal** of 6,407 (differs 394 -> 158, refused 132 -> 52); items 342 -> 355 of 385 (12 differ, 17
+  refused). No equal row of slice 15g's was lost (366 gained).
+- own tree 9,204 own defines, read back equal, both controls differ.
+- **threads.rs: 1,766 (slice 15g) -> 899 rustc's of 9,383** (slice 16's main line: 1,319). std 914 -> 332, alloc 105 -> 1,
+  core 185 -> 4 (600c's units); the backtrace crates unchanged (addr2line 120, gimli 162, rustc_demangle 175, miniz_oxide 76,
+  object 20, adler2 6).
+- abort.rs: 1,698 -> 887 rustc's of 8,935 (std 876 -> 320).
+- Beyond abort.rs: 68 -> **12**, all std. The alloc 19 and core 11 are own (600c's builds reached them: no key needed).
+  - 600e's classes: extend_desugared, Successors::next, resume_unwind and ThreadInit::init (an extra goto or cleanup
+    block); Context::new, Parker::new_in_place and Arc::<Inner>::new (allocas); spec_from_iter_nested's Box<dyn FnOnce>
+    collect (block numbering only, `block %v80` against `%v81`).
+  - parked: Box::leak and initialize_arcinner (the drop flag).
+  - TypeId::of refused (600c's).
+  - MaybeUninit<*mut c_void>::zeroed, built now and differing: rustc's GVN folds write_bytes' `T::IS_ZST || count == 0`
+    after inlining (count 1) to the constant local; ours keeps `icmp eq i64 1 0`. Unowned.
+
+Keys the builds wanted beyond the committed lists (not recorded): alloc `raw_vec-{impl#2}-MIN_NON_ZERO_CAP`,
+`collections-btree-node-MIN_LEN_AFTER_SPLIT`, `vec-set_len_on_drop-{impl#1}-drop`; core `core_simd-masks-private_methods-
+PrivateMethods-FALSE`, `-TRUE`, `core_simd-vector-{impl#0}-LEN`, `iter-traits-iterator-Iterator-for_each-call-{closure#0}`,
+`ops-index_range-{impl#0}-next_unchecked`, `ops-index_range-{impl#3}-len`, `ptr-from_ref`, `slice-index-{impl#3}-get_unchecked_mut`,
+`unit-IsUnit-IS_UNIT`; std the ten of std-inline-keys.txt (slice 15g's three, OUTPUT_CAPTURE's closure, is_interrupted, and
+the thread_local destructors' and eager's).
+
+### Slice 20g: a fold to `false` in the always-inliner (queue 600g)
+
+MaybeUninit<*mut c_void>::zeroed (and its four other std instances) kept `icmp eq i64 1, 0` where rustc's IR stores `i8 0`.
+The fold is not in rustc's MIR: `<*mut T>::write_bytes` and `ptr::write_bytes` are `#[inline(always)]`, so LLVM's
+AlwaysInliner inlines them into zeroed, and InlineFunction's CloneAndPrune folds the callee's `count == 0` (`T::IS_ZST ||
+count == 0`, its switch already folded at codegen) once `count` is the caller's 1, then the zext, leaving `store i8 0` to the
+callee's `zero_size` alloca. Our clone-prune (arbace/rust/back/inline.ae) folded it too, but dropped the result: the reader's
+`'false` is the boolean false, so `(and c (res-of i))` kept every instruction that folds to false, and `(#{'true 'false} c)`
+never pruned a `br i1 false`. One commit, bdc86d4cd (inline.ae): `some?` and `contains?`.
+
+Probed: b28 (Thread::new, L2 to the std targets) has the three zeroed instances it reaches equal. Then std's compare over
+slice 19g's unit (the inliner runs in the compare): L2 6,197 -> **6,221 equal** of 6,407, 24 rows differs -> equal (the five
+zeroed instances, six slice::swap_unchecked, swap_if_less and twelve quicksort partition_lomuto_branchless_cyclic closures),
+none lost; items unchanged (355 of 385). simplify-aggregates' icmp range rule (`(when-let [v (simplify o)] ..)`) has the same
+`'false` blind spot and is left as it is (no row of std's compare shows it). Not remeasured: the main line's slice 19 carries it.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
