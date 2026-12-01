@@ -944,6 +944,10 @@ model's edges), 251 (pyi on goi's speed), 252 (3.15's P6-P8).
   (Arbace's own js build, at the key window), then the scene from Arbace with the REPL in the page; a persistent cache of shape
   packages; the proposals beyond 3.0 (threads WA13).
   The branches move `gate_key` once (WA1's crop paths' lists): they merge in a key window.
+- MLIR, a new crop surveyed (2026-12-01, [mlir/MLIR-SURVEY.md](mlir/MLIR-SURVEY.md), branch `mlir-survey-1201`; design only):
+  repr/mlir driven by ODS through Arbace's TableGen, a shared `arbace.filecheck`, mliri and m2g, the llvm dialect through
+  repr/llvm and llvmi; ML1-ML11 about 62-105 working days; MLS1-MLS22 for the user (MLS2: enter `cells.edn` and
+  `crops.edn` only when the row is ready).
 - repr/haskell and repr/rust's round trips stay out of `--full` until their rows fit the budget; Zed parked
   (its survey dropped from the tree on 2026-11-29 by the user: `git show 49d32e4bd:doc/ZED-SURVEY.md`).
 
