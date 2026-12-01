@@ -28951,3 +28951,59 @@ Clojure on Arbace's interpreter and bytecode loader) not now, by RJS1; RJS2 (b),
 rejected by the user for keeping the guarantee. In the record: the reference's hash and the jar's pin are recorded but only
 warned on (RJS2 names the forms; the jar is frozen); a record without a date (git's history its date) rejected for being
 less readable, the date-only rewrite skipped instead.
+
+## 2026-12-01 — The consolidation gate of 11-30/12-01: failed 42 of 46, main advanced; the proofs owed on next; javac's edge recorded afresh
+
+The essential consolidation gate on next 1800a7023 (started 2026-11-30 23:20 UTC in next's worktree, `bin/gate`, log
+`.tmp/gate-1130.log` there) **failed** after 182 m 33 s, 42 of its 46 steps passing:
+- `cpp-c2j`: c2j's two reflection warnings on `(.-year p)` at `arbace/repr/cpp/parse.ae` lines 1601 and 1603, an unhinted inner
+  fn. Fixed by 932723e52 (`is-function-declarator?`'s tentative fn hints its parameter `^P`); `bin/repr-cpp c2j-check` then passed by
+  hand (10 m 20 s, 4.8 GB), and `scheme-c2j`, which the gate did not run for want of `cpp-c2j`, passed too (43 s).
+- `diffcheck`: its c2j compile was killed by a SIGTERM at 00:21 UTC, when MemAvailable fell to 5.5 GB. This was my scheduling
+  error. I had started javac's tool build (about 35 GB in its Go compile) beside the gate, under the big lock but outside the gate.
+  The gate's essential lane admitted `diffcheck` (34 GB) beside it, and `diffcheck`'s compile is `:heavy :inner` and took no lock
+  of its own at that moment. Neither `dmesg` nor the logs name the sender of the TERM. The lesson: no heavy job outside a running
+  gate.
+- `j2g-edge` and `scheme-c2j`: not run, after the failures above.
+
+By the user's rule (a consolidation gate never holds main: pass or fail, main advances and its faults are fixed in the next cycle),
+origin/main was fast-forwarded from 18d589273 to 1800a7023. Next then took the post-gate branch post-gate-1130 (7ee3e80f4), which
+holds:
+- j2g-edge-own-1130 (ec878a02e) and jvm-free-1130 (947b26b1d);
+- the cpp-c2j fix 932723e52;
+- javac-edge-own-1130 (f80c63e8e) and suite-note-1130 (7ee3e80f4).
+
+Today the two surveys (MLIR, f1c303fd0; marmot, 8f51da493) and suite-jvm-1201 (f4978ccee) followed on next, each with its own
+entry above.
+
+The proofs owed on next 7ee3e80f4 (`.tmp/goal/postgate-1201.sh` in next's worktree, each heavy step under the main checkout's
+`bin/heavy-lock` at its measured need, logs in next's `.tmp/postgate/`):
+- The gate build at `gate_key` e53a84f31395854525eb (28 GiB declared): passed in 1 h 17 m 16 s, peak 24.5 GB.
+- `bin/j2g-edge verify`, the own recorder over that build's questions: passed (`jdk/edge.edn` the record byte for byte, its control
+  differing; 22 s).
+- The oracle on the gate's executable, as `oracle-go` runs it: passed (1 known mismatch, 0 new; the control differing; 72 s). The
+  same with `--jvm` on the frozen jar, as `oracle-go-jvm` runs it: passed (74 s).
+- `bin/clojure-tests --aot --essential` with no JDK reachable (`JDK` and `ARBACE_FROZEN_JAVA_HOME` naming an empty directory):
+  passed, no regressions; 16 m, peak 22.6 GiB.
+- javac's tool at javac key 9ca3867c019561db2d88 (36 GiB declared): built in 1 h 29 m 5 s, peak 34.8 GiB.
+- `bin/javac-vendor edge-verify` and `verify` on that tool: **failed**, both on one difference. The own recorder, over the
+  tool's questions (its j2g run's `edge-asked.edn`), answers a top-level `:exists` set of seven classes beyond `jdk/edge.edn`'s:
+  `java.lang.annotation.Annotation`, `java.lang.annotation.RetentionPolicy`, `java.lang.ref.WeakReference`,
+  `javax.tools.Diagnostic`, `javax.tools.Diagnostic$Kind`, `javax.tools.DiagnosticCollector` and `javax.tools.JavaFileObject`.
+  The committed `jdk/javac/edge.edn` lacks that set. Its content was last recorded at train-10 (842aefbcc, on the frozen JVM), and
+  javac-edge-own-1130 found the own record equal to it on its own tool's questions. Next's tool is the first built from all of
+  this cycle's merges. Which of them added the questions is not determined: no other tool with an `edge-asked.edn` is kept.
+- `bin/diffcheck` (52 GiB, alone): waiting in the lock; its result will follow in a later entry.
+
+The fix (this commit): `jdk/javac/edge.edn` recorded afresh by `bin/javac-vendor edge` (the own recorder on the tools' host, 22 s,
+with `REPR_JAVA_EXE` naming next's tool). The new record is byte for byte the `edge.edn` that `verify`'s fresh conversion wrote.
+The rest of `verify`'s difference was the provenance's `:host` (the tool's key, which `verify` does not compare) and the platform
+files that `convert` does not write.
+
+`jdk/javac/edge.edn` is in `arbace_javac_key`, so this commit moves the javac key, and `edge-verify` on the tool at 9ca3867c now
+refuses it as stale. javac's tool is rebuilt at the next gate (`javac-tool`, about 1.5 h at 36 GiB), whose `javac-edge-verify`
+holds the record to that tool's questions. `gate_key` is unchanged. The merge of j2g-method-refuse-1201, which moves `gate_key`,
+would rebuild the tool anyway.
+
+The alternative of keeping the record and calling the questions noise was rejected: the seven answers are the platform's (the
+classes exist), and the step's contract is the own record of what the tool asks.
