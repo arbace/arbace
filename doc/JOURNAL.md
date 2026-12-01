@@ -26523,6 +26523,87 @@ which is after SimplifyCfg and would keep the blocks; for DerefMut, adding a thi
 the typeck facts would compare with rustc's lists. The DerefMut rule overlaps 600g's 47f531b2f (the coordinator was told);
 the merge keeps one.
 
+## 2026-12-01 — Rust C6: slice 17, std measured after the merge; three lost callees fixed for slice 18 (queue 600, VM)
+
+What was done: on fe7aa5112 (slice 16's line with 600c's 1efc41630, 600g's f45433e6c and 600r's ba2375355 merged), std's
+caches refreshed (std exported whole, alloc --add, core's 45 entries that differed from 600c's and 600g's caches beyond
+positions dropped and re-exported), then std's rounds on the union targets with a cap of 12. They converged at round 7
+(6,369 -> 6,408 built). One compare, one check run (own, own-std, the three closures), unlocked at the cycle's rule.
+
+Numbers: std's L2 6,051/6,347 -> 6,182/6,413 equal (differs 232 -> 189, refused 64 -> 42), items 356 -> 357 of 385; own
+8,304 -> 8,436 own defines; abort.rs 1,245 -> 1,134 rustc's of 8,935 (std 423 -> 312); eval/std.rs 1,741 -> 1,626 of 9,651
+(std 428 -> 313); eval/threads.rs 1,319 -> 1,191 of 9,383 (std 467 -> 339). No equal row of slice 16 was lost, the crossed
+control differs, own reads back equal with both controls differing, own-std has no case all own. inline-keys --record
+(de9c4e396): std +10 (600g's four constant closures among them), core +12, alloc +4.
+
+Three "a method call without its callee" refusals examined during the run, with TYPECK_TRACE probes on a shadow root (the
+worktree's files symlinked, the patched ones copied, so the running rounds read nothing new):
+- Metadata's file_type/len/permissions (5bc4ba507, alloc_check.ae): the field type `fs_imp::FileAttr` was unresolved, not the
+  method probe. The export resolved names with the native ADTs but not the index's re-exports again, as the interface pass's
+  later rounds do (queue 417's fix lived only in the pass). Alternative considered: adding FileAttr to the index by expanding
+  cfg_has_statx!; rejected, the pass already has the general rule.
+- as_raw_fd (13805c2d5, typeck.ae): AsRawFd is the root file's trait, and impls-for looked its interface impls up by the
+  local id, finding none of another file's. Now by its interface path, the root file's own impls left out (no duplicates
+  with local-impls, which would read as ambiguity).
+- core's str::pattern {impl#26}::next_match and {impl#29}::into_searcher (ee2c88449, typeck.ae), reported by 600c after the
+  merge: bisected by probing the two merge parents' front ends (600c's tip builds them, this line's 1602aaddd does not) to
+  ba125a5e9 (slice 15's *strict-params* in the method probe), which proves a parameter's clause by the environment alone. A
+  blanket impl (`impl<F: FnMut(char) -> bool> MultiCharEq for F`) is now tried too, strictly. Not reverted: gimli's
+  `self.find(0)` still needs the strictness, and its body is unchanged up to region numbers.
+Probed after the commits on this worktree: std's three keys and core's two build (core's bodies byte for byte 600c's line's).
+Not remeasured (slice 18). Shared files: typeck.ae (13805c2d5, ee2c88449); alloc_check.ae is not on the shared list.
+
+## 2026-12-01 — Rust C6: slice 18, std measured after the second merge (queue 600, VM)
+
+What was done: on 1fe7a9e20 (600c's 7b253c0de, 600g's 9d8daa282 and 600e's 922678834 merged, then slice 17's 3e68956a3 with
+its three fixes), the caches regenerated for the merged code: core's 158 entries that differed beyond numbers from all three
+side lines' caches dropped and re-exported with the coordinator's 15 keys of 600c's slices; std, alloc, gimli, object and
+addr2line exported whole (none refused). Then std's rounds on the union targets, cap 12, unlocked: they converged at round 2
+(6,432 -> 6,433 built). One compare, one check run (own, own-std, the three closures).
+
+Numbers: std's L2 6,182/6,413 -> 6,239/6,437 equal (differs 189 -> 161, refused 42 -> 37), items 357 -> 362 of 385; own
+8,436 -> 8,498 own defines; abort.rs 1,134 -> 1,095 rustc's of 8,935 (std 312 -> 273); eval/std.rs 1,626 -> 1,587 of 9,651
+(std 313 -> 274); eval/threads.rs 1,191 -> 1,138 of 9,383 (std 339 -> 286). No equal row of slice 17 was lost (the equal rows
+taken from the lib-unit compare log, as slice 17's; the rounds' own copy filters the item-equal lines out, so it cannot be
+used for that). Slice 18's fixes are in: Metadata's file_type and len equal, as_raw_fd an equal L2 callee. The crossed control
+differs, own reads back equal with both controls differing, own-std has no case all own. inline-keys --record: std +1, core
++16 (the coordinator's 15 and core_simd's vector LEN), alloc +1. The coordinator's list of 600g's slice 19g keys was checked
+against the caches' lists: all 22 were in them, 20 already committed, the other two recorded now.
+No shared front-end file changed in this slice's commit (keys and docs only).
+
+## 2026-12-01 — Rust C6: slice 20c, core and alloc: the strict check's blanket impls, a trait object's TypeId, threads.rs' items (queue 600c, VM)
+
+What was done: on 272e28491 (the coordinator's slice 18 merge), core and alloc exported afresh, whole (the merge changed the
+front end after the caches: core 1,780 bodies, alloc 441; slice 19c's ten constant keys put in the cache's wanted list first so the
+whole export keeps them). Three commits, named in the survey's "Slice 20c": f744fcb55 (typeck.ae, shared: under ba125a5e9's
+`*strict-params*` a parameter's clause holds by the parameter environment or by a blanket impl whose clauses hold; str::pattern's
+next_match and into_searcher built again; the main agent's ee2c88449 is the same fix, the merge keeps one), b6640aef4 (mono.ae,
+shared: type-id-hash of TyKind::Dynamic; TypeId::of::<Box<dyn Any + Send>> equal to std's IR's bytes), 44175fed9
+(lib-unit-iface-extra.txt: fmt/builders.rs, for an --add's debug_tuple_field2_finish). threads.rs' absent items: the defs' census
+taken over the five default samples and threads.rs adds 3 alloc and 3 core items; with them every one of 600g's 17 is equal.
+One measure (core 932/937 L2, 277/278 items; alloc 378/379, 28/28; 6,361 own; the 74 cases 235,312 -> 234,664 rustc's
+defines). Sources: rustc-1.99.1-src's rustc_type_ir/src/ty_kind.rs (TyKind's order), predicate.rs (ExistentialPredicate,
+ExistentialTraitRef), binder.rs (Binder's fields), rustc_middle/src/ty/impls_ty.rs (a List's Fingerprint), rustc_span/src/def_id.rs;
+library/core/src/str/pattern.rs, fmt/mod.rs, fmt/builders.rs; std's IR (std-sgn) for the TypeId bytes.
+
+Why: the brief's order: the str::pattern regression, the left list, 600g's absent items. The left list's other rows are equal
+after the merge with no change (measured, not probed one by one).
+
+Alternatives considered: for the strict check, dropping *strict-params* for clauses whose trait has a blanket impl (would bring
+back gimli's `<&mut Self as Iterator>::find`); for the absent items, recording their keys in lib-unit-CRATE-keys.txt (exported
+but not items: nothing in the units calls them), so the census over threads.rs is the way, left to the main agent (it changes
+every crate's defs). For the TypeId of a dyn with several auto traits, rustc's stable_cmp orders them by DefPathHash; only one
+was checked against rustc. No gate.
+
+## 2026-12-01 — Rust C6: slice 21c, lib-unit's census with threads.rs (queue 600c, VM)
+
+What was done: bin/rust-front's lib_samples default is now intrinsics panics std threads unwind vectors (one commit), so `lib-unit
+keys CRATE` takes threads.rs' closure too: core 278 keys, alloc 28, byte for byte the files slice 20c's explicit census wrote
+(cmp). Their round and compare ran in slice 20c's measure (core items 277/278, alloc 28/28; 600g's 17 absent items equal), so
+nothing was rerun. Why: the six non-generic items threads.rs needs are called only from std's instances, so no core or alloc item
+reaches them; as defs they are built, and L2 reaches the other eleven. Alternative considered: recording them as export keys alone
+(exported, never items). The main agent agreed (the coordinator, 2026-12-01).
+
 ## 2026-12-01 — Rust C6: slice 19g, threads.rs after the slice 18 merge, measured (queue 600g, VM)
 
 On the coordinator's slice 18 merge (272e28491). The caches the merge made stale were refreshed first: alloc and std exported
@@ -26596,3 +26677,49 @@ Measured once (scripts/go21.sh: std export, one round, compare, own, closures): 
 6,242 equal of 6,415, no equal row lost; own 9,258; threads.rs 899 -> 842 rustc's of 9,368 (std 332 -> 275); abort.rs 887 ->
 831 of 8,920; beyond abort.rs 12 -> 11. The core and alloc compares were not rerun (600c's units): typeck's and build's
 pattern changes reach them too, for 600c's next run. Survey: "Slice 21g".
+
+## 2026-12-01 — std's differing L2 callees, slice 19e (queue 600e, VM)
+
+After the slice 18 merge (272e28491) the caches were exported again (core whole, 1,768 bodies, plus 2 of the old cache by key;
+alloc 437; std 742) and the merge's control was built and compared on 272e28491 itself (b9, mine11; a second worktree on the
+dev branch, its `.tmp` the main one's, held the work meanwhile so the control stayed the merge's). By symbol against mine10
+no row was lost; L2 5,332 -> 5,724 equal of 5,917 callees. trace_fn's binder, the DerefMut rows and 600c's kept duplicates
+(slice::last, the closures' call_once shims, `[IoSlice; 0]`) are equal; the quicksort rows are built with the fresh core export.
+Three commits, each after rustc 1.99.1's behaviour:
+- codegen c7d42b7bc: MergingSucc drops only the unwind edge into a nop landing pad (RemoveNoopLandingPads' Continue); another
+  edge into one stays, counted as the one resume block. gimli's LineProgramHeader clone equal.
+- build_run 6e2157576: o0-opaque-drops, a concrete local's glue-less drop in an exported body is a goto (the export could not
+  reveal panic_output's `impl Write`; rustc's post-analysis ElaborateDrops does). resume_unwind, panic_with_hook,
+  default_alloc_error_hook, print_to equal. Alternative tried and dropped: revealing in passes' ElaborateDrops (the export's
+  process has no hidden type for another module's opaque type).
+- codegen f42fe3115: a memory slice pointer's constant index from the end reads its length; `&(*_l)[from:-to]` consumes the
+  pointer once with project_subslice's unfolded gep. object's Note::name equal (refused since the merge kept 600c's SSA-only
+  rule).
+Measure (d2, dev2; once): against mine11 14 rows gained, none lost; L2 5,735 equal, 118 differ, 64 refused of 5,917; items 300 of
+325; own 8,150 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 1,339 -> 932 rustc's of 8,935 (most of
+it the merge). Also tried: re-folding the inliner's clone after its phis for ptr::copy's `count == 0` (21 rows): no effect,
+reverted. Left in the survey's "Slice 19e".
+
+## 2026-12-01 — Rust C6: slice 19, std measured after the third merge (queue 600, VM)
+
+What was done: on 1a7cbb2a8 (slice 18's 4cb2a0593 with 600c's 526cc9520, 600g's 06b492a3c and 600e's 93f3e8b34 merged), first
+pack-compare-test's two stale negatives rewritten (86972e36c, the coordinator's decision ANSWERS 600-5, slice 18's bisect to 600e's
+7776b0ba5): their witnesses, the unread `_3 = &mut _1` and the unread `_1 = const true`, were dead stores the new SimplifyLocals
+removes as rustc's does; now the borrow is passed to a second call of f and the arms' bool is returned, and both negatives differ
+for the reason they test (CopyProp refused; the arm's block kept). pack-compare-test passes, run alone once. Then the caches
+checked against the merge: the export path is unchanged (typeck no diff; mono's derive-attrs and type-id-hash are build-time;
+build_run's o0-opaque-drops compare-time; codegen and inline the back end's), so only the census (threads.rs, 600c's 530b89e65)
+and core's interface extras (builders.rs) changed the caches: keys core 275 -> 278 and alloc 25 -> 28, core --add 3 bodies,
+alloc exported whole (446, none refused). std's rounds, cap 12, unlocked, converged at round 1; one compare, one check run (own,
+own-std, the three closures).
+
+Numbers: std's L2 6,239/6,437 -> 6,278/6,438 equal (differs 161 -> 124, refused 37 -> 36), items 362 -> 368 of 385; own 8,498 ->
+8,543 own defines; abort.rs 1,095 -> 1,058 rustc's of 8,935 (std 273 -> 236); eval/std.rs 1,587 -> 1,549 of 9,651 (std 274 ->
+236); eval/threads.rs 1,138 -> 1,094 of 9,383 (std 286 -> 242). No equal row of slice 18 was lost (45 gained, taken from the
+lib-unit compare log), so there is no loss to name by commit. The crossed control differs, own reads back equal with both
+controls differing, own-std has no case all own. inline-keys --record changed no list.
+
+Why: the brief's order: the regression slice 18 found, the caches the merge made stale, the measure. Alternatives considered:
+for the negatives, reverting 7776b0ba5's order (would lose map_result's equal goto collapse); for the caches, exporting every
+crate whole again as slice 18 did (about 50 minutes; redundant where no export-path code changed, so std, gimli, object and
+addr2line were kept and the reasoning recorded instead). Shared front-end files changed in this slice: none (a test file and docs).
