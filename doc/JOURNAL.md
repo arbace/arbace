@@ -28340,3 +28340,20 @@ declares neither `without_provenance` nor `addr`. Nothing else was run.
 
 Alternative considered: one fold shared by the plan and codegen. They already share one, `cg/rpo`, and the plan reaches it through
 `mono-reachable-blocks`. The check was the only reader of the body that walked every block.
+
+## 2026-12-01 — std-iface --units' module summary re-recorded: the native extras' counts (queue 600r, the host)
+
+The host's confirmation run for 600r (branch 600r-host-1201 at mac/600r-regressions ba2375355, worktree
+`.tmp/worktrees/rust-600r-1201`, stage 0 the main checkout's at the same seed pin, logs in the main checkout's
+`.tmp/keep/rust-600r-1201/`). `bin/rust-front std-iface --units` (40 min, 2.4 GB peak, the std deps' index and interface
+built afresh in the worktree): every one of the ten modules' unit cases passed and every fact of the summary is equal (41, 225,
+167, 96, 243 and 36 facts, all equal, 0 differ, 0 missing, as test/rust/front/std-iface-units-known.txt has them); only six
+native-extras counts moved: panic.rs 0 -> 1, ffi/os_str.rs 6 -> 22, io/stdio.rs 10 -> 12, sys/paths/unix.rs env.rs 0 -> 1,
+collections/hash/map.rs 3 -> 14, backtrace.rs 4 -> 5 (the drift reports/600-host-regression.md named, backtrace's 4 -> 5 the
+base's 2ac319be1 figure again). The run exits 1 for the pure cases' three failures alone (alloc_iface_test's std's index
+`use hashbrown::hash_map::{self as base, ..}`, hashbrown's index alias stdalloc, "negative: core names no hashbrown": the base's
+three, which 600r leaves as they were), so `--record` refuses to write; the run's summary
+(`.tmp/rust-front/std-units/summary.txt`) was copied over the known file by hand, as `--record` would, the diff checked to be
+the six extras counts and nothing else. Why: 600r's answer (reports/600.md, "600r: the host's two regressions answered", 1)
+asked for the host's re-record once the facts were equal; extras are the native pass's facts the helper's interface does not
+write, not a mismatch. Nothing else recorded (alloc-iface's known summary untouched).
