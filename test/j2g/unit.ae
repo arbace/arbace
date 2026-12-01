@@ -1602,6 +1602,64 @@
                (and (str/includes? f "META-INF/arbace/entries") (str/includes? f "JarURLConnection")))
         (println "skip  entries: jdk/forms' ClassPathResources predates A17 (bin/jrt-convert predict, then the night's update)")))))
 
+;; jar-manifest-1201: a class path jar's manifest gives the packages of its classes their attributes, as jdk26u's
+;; BuiltinClassLoader.definePackage(String, Manifest, URL) does (the package's section first, then the main section)
+(defn test-package-manifest []
+  (let [mf (str "Manifest-Version: 1.0\r\n"
+                "Implementation-Title: toy\r\nimplementation-version: 1.0\r\n"
+                "Implementation-Vendor: Example Org with a long name that a manifest writer wraps at seventy-two \r\n"
+                " bytes\r\n"
+                "Specification-Version: 2\r\n"
+                "\r\n"
+                "Name: org/example/toylib/\r\nSpecification-Title: Toylib API\r\nImplementation-Version: 1.0-sec\r\nSealed: TRUE\r\n"
+                "\r\n\r\n"
+                "Name: org/example/very/long/package/path/that/a/manifest/writer/wraps/at/sevent\r\n y-two/\r\n"
+                "Specification-Title: Wrapped\r\n"
+                "\r\n"
+                "Name: org/example/toylib/\r\nSpecification-Vendor: merged\r\n\r\n")
+        m (meta/parse-manifest mf)
+        toylib (meta/manifest-package m "org.example.toylib")
+        other (meta/manifest-package m "org.example.other")
+        wrapped (meta/manifest-package m "org.example.very.long.package.path.that.a.manifest.writer.wraps.at.seventy-two")
+        ps (meta/manifest-packages [[mf ["org/example/toylib/Greeter" "org/example/toylib/Greeter$1" "org/example/other/X" "Top"] "002-toylib"]
+                                    [(str "Manifest-Version: 1.0\nImplementation-Version: 9\n") ["org/example/other/Y" "org/example/b/Z"] "003-b"]])
+        pm @#'jm/program-main-forms
+        main (out/form-text (last (pm false "p.Main" [] nil ps)))
+        none (out/form-text (last (pm false "p.Main" [] nil nil)))]
+    (check "manifest: the main section's names ignore case, a wrapped value continues"
+           (and (= "1.0" (get-in m [:main "implementation-version"]))
+                (= "Example Org with a long name that a manifest writer wraps at seventy-two bytes"
+                   (get-in m [:main "implementation-vendor"])))
+           (pr-str (:main m)))
+    (check "manifest: the package's section first, the main section for what it lacks; Sealed in any case"
+           (= toylib {:spec-title "Toylib API" :spec-version "2" :spec-vendor "merged" :impl-title "toy"
+                      :impl-version "1.0-sec" :impl-vendor "Example Org with a long name that a manifest writer wraps at seventy-two bytes"
+                      :sealed true})
+           (pr-str toylib))
+    (check "manifest: a package without a section takes the main section's, absent ones nil, not sealed"
+           (= other {:spec-title nil :spec-version "2" :spec-vendor nil :impl-title "toy" :impl-version "1.0"
+                     :impl-vendor "Example Org with a long name that a manifest writer wraps at seventy-two bytes" :sealed false})
+           (pr-str other))
+    (check "manifest: a wrapped Name: continues" (= "Wrapped" (:spec-title wrapped)) (pr-str wrapped))
+    (check "manifest: the jars' packages sorted, the unnamed package none, a package two jars hold the first's"
+           (= (map first ps) ["org.example.b" "org.example.other" "org.example.toylib"])
+           (pr-str (map first ps)))
+    (check "manifest: the second jar's own package its manifest's"
+           (and (= "9" (:impl-version (second (first ps)))) (= "1.0" (:impl-version (second (second ps)))) (= "003-b" (nth (first ps) 2))))
+    (check "manifest: main defines them by the application loader, before the host; the sealed one's seal base the jar's name"
+           (and (str/includes? main "ClassLoader_GetSystemClassLoader__ClassLoader")
+                (str/includes? main "(jrt/Str \"org.example.toylib\") (jrt/Str \"Toylib API\") (jrt/Str \"2\") (jrt/Str \"merged\")")
+                (str/includes? main "(jrt/Str \"1.0-sec\")")
+                (re-find #"\(jrt/Str \"org\.example\.other\"\) nil " main)
+                (str/includes? main "(jrt/Str \"002-toylib\"))")
+                (< (.indexOf ^String main "DefinePackage") (.indexOf ^String main "ProgramHost")))
+           main)
+    (check "manifest: control: no jars, no definePackage" (not (str/includes? none "DefinePackage")))
+    (check "manifest: control: a header without \": \" is an error, as Manifest.read's"
+           (try (meta/parse-manifest "Manifest-Version: 1.0\nBroken\n") false (catch Exception e (str/includes? (.getMessage e) "invalid header"))))
+    (check "manifest: control: a section not beginning with Name: is an error"
+           (try (meta/parse-manifest "Manifest-Version: 1.0\n\nFoo: bar\n") false (catch Exception e (str/includes? (.getMessage e) "invalid manifest format"))))))
+
 ;; Queue 399: a class gen-class made (:arbace/gen-class, arbace/genclass.ae) lists every member in its member table,
 ;; its private static Var fields among them (Clojure's suite's name-munging reads them by getDeclaredField), and its
 ;; forwarding method of an interface's default method falls back on the interface's default function (Iface.super,
@@ -1764,6 +1822,7 @@
   (test-inherited-static-accessor)
   (test-forname)
   (test-entries)
+  (test-package-manifest)
   (test-rank)
   (test-outside)
   (test-outside-completion)

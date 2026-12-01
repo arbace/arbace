@@ -170,6 +170,108 @@
   (str/join (for [[k n] listing] (str k " " n "\n"))))
 
 ;; ---------------------------------------------------------------------------------------
+;; the packages a jar defines (jar-manifest-1201): a class path jar's manifest gives the packages of its
+;; classes their specification and implementation title, version and vendor and their sealing, as jdk26u's
+;; jdk.internal.loader.BuiltinClassLoader.defineOrCheckPackage and definePackage(String, Manifest, URL) define
+;; a class path jar's package when its first class loads
+
+(defn- ascii-lower
+  "s with A-Z lowered alone (Attributes.Name's case-insensitive compare, Manifest.toLower)."
+  [^String s]
+  (apply str (map (fn [c] (if (<= (int \A) (int c) (int \Z)) (char (+ (int c) 32)) c)) s)))
+
+(defn- manifest-lines
+  "The manifest's lines as java.util.jar.Manifest's FastInputStream reads them: ended by CR LF, LF or CR. A last
+  line without its end is dropped (Manifest.read fails on it: \"line too long\")."
+  [^String text]
+  (vec (butlast (str/split text #"\r\n|\n|\r" -1))))
+
+(defn- manifest-section
+  "jdk26u's Attributes.read over lines from i: the headers up to an empty line (consumed) or the end, a line
+  beginning with a space continuing the previous header's value, a later header of a name replacing the earlier;
+  [{lower-cased-name value} next-i]. A header without \": \" or a continuation with no header before it is an
+  error (Manifest.read's IOException), ex-info naming the line."
+  [lines i where]
+  (loop [i i attrs {} last-name nil]
+    (if (>= i (count lines))
+      [attrs i]
+      (let [^String l (nth lines i)]
+        (cond
+          (= "" l) [attrs (inc i)]
+          (str/starts-with? l " ")
+          (if last-name
+            (recur (inc i) (update attrs last-name str (subs l 1)) last-name)
+            (throw (ex-info (str "manifest " where ": misplaced continuation line " (inc i)) {:line (inc i)})))
+          :else
+          (let [c (.indexOf l ":")]
+            (when-not (and (pos? c) (< (inc c) (count l)) (= \space (.charAt l (inc c))))
+              (throw (ex-info (str "manifest " where ": invalid header field, line " (inc i) ": " (pr-str l)) {:line (inc i)})))
+            (let [n (ascii-lower (subs l 0 c))]
+              (recur (inc i) (assoc attrs n (subs l (+ c 2))) n))))))))
+
+(defn parse-manifest
+  "A jar's META-INF/MANIFEST.MF (its text, UTF-8) as jdk26u's java.util.jar.Manifest.read reads it: {:main
+  {name value} :entries {entry-name {name value}}}, names lower-cased (Attributes.Name compares them ignoring
+  ASCII case). The main section is the lines up to the first empty line; then each section, after empty lines,
+  begins with Name: (any case) whose value may continue on lines beginning with a space, its headers merged
+  into those of an earlier section of that name. where names the manifest in errors."
+  ([text] (parse-manifest text "META-INF/MANIFEST.MF"))
+  ([text where]
+   (let [lines (manifest-lines text)
+         [main i] (manifest-section lines 0 where)]
+     (loop [i i entries {}]
+       (cond
+         (>= i (count lines)) {:main main :entries entries}
+         (= "" (nth lines i)) (recur (inc i) entries)
+         :else
+         (let [^String l (nth lines i)]
+           (when-not (and (>= (count l) 6) (= "name: " (ascii-lower (subs l 0 6))))
+             (throw (ex-info (str "manifest " where ": invalid manifest format, line " (inc i) ": " (pr-str l)) {:line (inc i)})))
+           (let [[nme j] (loop [nme (subs l 6) j (inc i)]
+                           (if (and (< j (count lines)) (str/starts-with? (nth lines j) " "))
+                             (recur (str nme (subs (nth lines j) 1)) (inc j))
+                             [nme j]))
+                 [attrs k] (manifest-section lines j where)]
+             (recur k (update entries nme merge attrs)))))))))
+
+(def package-attributes
+  "The attributes a package takes from its jar's manifest, as Package's fields: [key attribute-name] in
+  definePackage's order, then Sealed."
+  [[:spec-title "Specification-Title"] [:spec-version "Specification-Version"] [:spec-vendor "Specification-Vendor"]
+   [:impl-title "Implementation-Title"] [:impl-version "Implementation-Version"] [:impl-vendor "Implementation-Vendor"]
+   [:sealed "Sealed"]])
+
+(defn manifest-package
+  "Package pkg's attributes from manifest mf (parse-manifest's) as jdk26u's BuiltinClassLoader.definePackage(String,
+  Manifest, URL) gives them: each attribute of the section named pkg's path (p/q/) when it has it, else of the main
+  section, else nil; :sealed true when Sealed so found is \"true\" in any case (the seal base: the jar), else false."
+  [mf ^String pkg]
+  (let [sec (get (:entries mf) (str (str/replace pkg "." "/") "/"))
+        v (fn [an] (let [k (ascii-lower an)] (if (some? (get sec k)) (get sec k) (get (:main mf) k))))
+        m (into {} (for [[k an] package-attributes] [k (v an)]))]
+    (assoc m :sealed (= "true" (some-> (:sealed m) str/lower-case)))))
+
+(defn class-package
+  "The package (binary, dotted) of internal class name n, nil for the unnamed package."
+  [^String n]
+  (let [i (.lastIndexOf n "/")]
+    (when (pos? i) (str/replace (subs n 0 i) "/" "."))))
+
+(defn manifest-packages
+  "The packages the jars define, [[package attrs jar] ...] sorted by package, from jars [[manifest-text
+  class-names jar] ...] in the class path's order (class-names the internal names of the jar's classes, jar its
+  name, the seal base): each named package of a jar's classes with that jar's manifest-package attributes, a
+  package two jars hold the first's (the class path's first class of it defines it: a later jar's classes of
+  it are in a package already defined, Package's attributes not changed)."
+  [jars]
+  (vec (sort-by first
+                (vals (reduce (fn [acc [text names jar]]
+                                (let [mf (parse-manifest text jar)]
+                                  (reduce (fn [acc p] (if (contains? acc p) acc (assoc acc p [p (manifest-package mf p) jar])))
+                                          acc (sort (distinct (keep class-package names))))))
+                              {} jars)))))
+
+;; ---------------------------------------------------------------------------------------
 ;; services (GH4 (ii))
 
 (defn- java-name? [^String s]

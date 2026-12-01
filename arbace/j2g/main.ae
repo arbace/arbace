@@ -49,6 +49,16 @@
                        name) holds the classes of the Java forms tree DIR: its listing
                        (META-INF/arbace/entries) names their class files, p/C.class (A17 of
                        the Ghidra case study's G2 plan; repeated)
+    --package-manifest MANIFEST=DIR
+                       with --program, a class path jar's manifest (its META-INF/MANIFEST.MF)
+                       and the Java forms tree DIR of the classes it holds: each named package
+                       of those classes defined by the application loader at the start with the
+                       manifest's specification and implementation title, version and vendor
+                       and sealing, as the JDK's class path loader defines a jar's package
+                       (repeated, in the class path's order: a package two jars hold the
+                       first's; bin/arbace-go --build-program gives each :java module with a
+                       binary jar its manifest and its forms; J2G-SPEC §10.3, \"Packages from
+                       a jar's manifest\")
     --own-roots all|entry
                        with --program, the program's own classes (nm/own-class?: a user's Java
                        forms) rooted every member (all, the default: the REPL's world) or only
@@ -182,6 +192,8 @@
       "--resources" (recur (rest more) (update opts :resources (fnil conj []) (first more)))
       ;; A17: a class-path entry's classes, NAME=DIR
       "--entry-classes" (recur (rest more) (update opts :entry-classes (fnil conj []) (first more)))
+      ;; a class path jar's manifest and its classes' forms, MANIFEST=DIR (jar-manifest-1201)
+      "--package-manifest" (recur (rest more) (update opts :package-manifests (fnil conj []) (first more)))
       ;; --program: a Java forms tree's package namespaces embedded as no-op loaders (REAP7b, RPS93)
       "--java-namespaces" (recur (rest more) (update opts :java-namespaces (fnil conj []) (first more)))
       "--record-edge" (recur (rest more) (assoc opts :record-edge (first more)))
@@ -438,10 +450,38 @@
   (for [[k v] properties]
     (list 'jrt/System_SetProperty_String_String__String (list 'jrt/Str k) (list 'jrt/Str v))))
 
+(defn- package-forms
+  "The packages the program's jars define (j2g --package-manifest, meta/manifest-packages' [[package attrs
+  jar] ...]): one ClassLoader.definePackage of the application loader a package, its manifest's attributes (an
+  absent one nil), the seal base the jar's name as a String when it is sealed (Package.isSealed: a seal base
+  given), else nil. None: no form."
+  [packages]
+  (when (seq packages)
+    (let [s (fn [v] (if (some? v) (list 'jrt/Str v) nil))]
+      [(apply list 'let '[l (.Self_ClassLoader (jrt/ClassLoader_GetSystemClassLoader__ClassLoader))]
+              (for [[p a jar] packages]
+                (list '.DefinePackage_String_String_String_String_String_String_String_URL__Package 'l (list 'jrt/Str p)
+                      (s (:spec-title a)) (s (:spec-version a)) (s (:spec-vendor a))
+                      (s (:impl-title a)) (s (:impl-version a)) (s (:impl-vendor a))
+                      (if (:sealed a) (list 'jrt/Str jar) nil))))])))
+
+(defn- package-manifests
+  "--package-manifest's jars, MANIFEST=DIR each, as meta/manifest-packages takes them: [[manifest-text
+  class-names jar] ...] in order, jar the manifest file's name less .MF (bin/arbace-go's NNN-MODULE, the class
+  path entry's name)."
+  [opts]
+  (vec (for [spec (:package-manifests opts)
+             :let [i (.indexOf ^String spec "=")
+                   _ (when-not (pos? i) (throw (ex-info (str "j2g: --package-manifest " spec ": not MANIFEST=DIR") {})))
+                   f (io/file (subs spec 0 i))
+                   d (subs spec (inc i))
+                   _ (when-not (.isFile f) (throw (ex-info (str "j2g: --package-manifest " spec ": no file " f) {})))]]
+         [(slurp f) (meta/tree-class-names d) (str/replace (.getName f) #"\.MF$" "")])))
+
 (defn- program-entry-main
   "A user's program's main (program-main-forms with an entry): Main's start but rlwrap, the
   command line after entry-args, entry's main (default arbace.lang.Main's)."
-  [entry entry-args properties]
+  [entry entry-args properties & [packages]]
   (let [internal (str/replace (or entry "arbace.lang.Main") "." "/")
         pkg (nm/pkg-of internal)
         _ (when-not (= :lang pkg)
@@ -454,6 +494,7 @@
           '(when (!= arbaceVersion "")
              (jrt/System_SetProperty_String_String__String (jrt/Str "arbace.version") (jrt/Str arbaceVersion))))
      (property-forms properties)
+     (package-forms packages)
      (list
           '(let [(values sub err) (fs/Sub resources "res")]
              (when (== err nil)
@@ -480,8 +521,9 @@
   With entry (a class's binary name) its static main(String[]) is called in place of Main's,
   with entry-args (strings) those arguments put before the command line's: a user's program
   (bin/arbace-go --build-program, REAP7), whose command line is its own (no rlwrap). properties
-  ([K V] pairs, j2g --property) are set after arbace.version."
-  [gotable? & [entry entry-args properties]]
+  ([K V] pairs, j2g --property) are set after arbace.version, then the packages the jars define
+  (package-forms of packages, j2g --package-manifest)."
+  [gotable? & [entry entry-args properties packages]]
   [(list 'go/file "main.go" :imports (vec (concat '[[embed "embed"] [fs "io/fs"] [os "os"] [jrt "arbace/jrt"] [lang "arbace/lang"]]
                                                  (when gotable? '[[_ "arbace/gotable"]])
                                                  ;; the compiled namespaces' packages, for their classes' registration (S6)
@@ -497,7 +539,7 @@
               :doc "arbaceVersion is Arbace's version, the map *arbace-version* reads from the system property arbace.version: empty in j2g's output, set by bin/arbace-go's link (go build -ldflags -X main.arbaceVersion=...).\n"}
       arbaceVersion)
    (if (or entry (seq entry-args))
-     (program-entry-main entry entry-args properties)
+     (program-entry-main entry entry-args properties packages)
      (let [[f nm params rlwrap version & body]
            '(go/func main []
               (execRlwrap)
@@ -513,7 +555,7 @@
                 (let [status (jrt/RunMain (fn [] (lang/Main_Main_String1__V args)))]
                   (finishImage)
                   (os/Exit status))))]
-       (apply list (concat [f nm params rlwrap version] (property-forms properties) body))))])
+       (apply list (concat [f nm params rlwrap version] (property-forms properties) (package-forms packages) body))))])
 
 (defn- source-top
   "The name a Go file is named after (§4.3): in arbace/lang the Java forms file of top-level
@@ -996,6 +1038,12 @@
                         (not-any? #(= "java.class.path" (first %)) (:properties opts)))
                  (update opts :properties (fnil conj []) ["java.class.path" (meta/classpath-property names)])
                  opts))
+        ;; the packages the class path's jars define from their manifests (--package-manifest; jar-manifest-1201)
+        opts (if (and (:program opts) (seq (:package-manifests opts)))
+               (let [ps (meta/manifest-packages (package-manifests opts))]
+                 (println (str "j2g: " (count ps) " packages defined from " (count (:package-manifests opts)) " jar manifests"))
+                 (assoc opts :manifest-packages ps))
+               opts)
         root-dir "."
         ;; the converted JDK: --jdk, else $JRT_CONV, else the committed forms (jdk/README.md)
         jdk (or (:jdk opts) (System/getenv "JRT_CONV") "jdk/forms")
@@ -1682,7 +1730,8 @@
                       "The main package's embedded sources (j2g --program): data, not Go forms.\n")
               (write! (str prog-dir "/go/arbace/cmd/arbace/main.ae")
                       (str ";; Generated by j2g --program (J2G-SPEC §10.6).\n(in-ns 'go.arbace.cmd.arbace)\n\n"
-                           (str/join "\n\n" (map out/form-text (program-main-forms (some? (:gotable opts)) (:entry opts) (:entry-args opts) (:properties opts)))) "\n"))
+                           (str/join "\n\n" (map out/form-text (program-main-forms (some? (:gotable opts)) (:entry opts) (:entry-args opts) (:properties opts)
+                                                                                (:manifest-packages opts)))) "\n"))
               ;; the image of prepared namespaces (EXEC-NOTES.md): its encoding (hand-written
               ;; forms of the main package), the program's types, and an empty image, which
               ;; bin/arbace-go --build replaces

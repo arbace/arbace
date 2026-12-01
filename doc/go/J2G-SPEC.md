@@ -3207,6 +3207,25 @@ directory for it), so its classes are listed nowhere; a scanner that opens the j
 `ResolverUtil`'s `JarInputStream` over `extractPath(url)`) finds the executable, no jar. Fixtures: `test/programs/scan`,
 `test/j2g/unit/scan` (`bin/j2g-unit`'s `entries:`).
 
+**Packages from a jar's manifest** (jar-manifest-1201, 2026-12-01). jrt makes a class's `java.lang.Package` on demand
+with its name alone (`go/arbace/jrt/classloader.ae`'s `classPackage`), the JDK's answer for a class path directory; a
+class path jar's packages the JDK defines from the jar's manifest (jdk26u's `BuiltinClassLoader.defineOrCheckPackage` and
+`definePackage(String, Manifest, URL)`: each of `Specification-Title`, `-Version`, `-Vendor`, `Implementation-Title`,
+`-Version`, `-Vendor` and `Sealed` from the section `Name: p/q/` of the package's path when it has it, else from the main
+section; sealed, the seal base the jar's URL, when `Sealed` is `true` in any case). `--package-manifest MANIFEST=DIR`
+(repeated, in the class path's order) names a jar's manifest and the Java forms tree of its classes: j2g parses the
+manifest as `java.util.jar.Manifest.read` does (`arbace.j2g.meta/parse-manifest`: lines ended by CR LF, LF or CR,
+continuations, names ignoring case, sections of one name merged; a malformed header an error, as Manifest's
+`IOException`), takes each named package of the tree's classes (`meta/manifest-packages`; a package two jars hold the
+first's, as the class path's first class of it defines it) and the main package's `main` defines them, before the host
+and any class of the program, by the application loader's `ClassLoader.definePackage` (jrt's, an absent attribute
+null; the seal base, which jrt holds as a value and no method returns, the jar's name as a `String`): `classPackage`,
+`Package.getPackage` and `getDefinedPackage` find the loader's own package first. Unlike the JDK the packages are
+defined at the start, not as their first class loads (`getDefinedPackages` lists them all from the start). jrt is
+unchanged (no runtime key moves). `bin/arbace-go --build-program` gives each `:java` module whose binary jar has a
+manifest its own (BUILD.md, "Java sources by module"). Unit tests: `test/j2g/unit.ae`'s `test-package-manifest`;
+fixture `test/programs/java-project`.
+
 **The JDK's resource data** (amendment RD1, accepted 2026-10-10; JRT-NOTES.md, "The JDK's
 resource data"). Besides the sources, `--program` embeds the data that `bin/jrt-convert` makes
 (the directory `data` beside the `--jdk` input: `jdk/data` beside the default `jdk/forms`, the
