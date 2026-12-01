@@ -28843,3 +28843,14 @@ no Arbace executable built or run, no lock, nothing installed or downloaded.
   optional. Open for the user: MLS1-MLS22, first MLS1-MLS3 (the row; MLS2 (a): enter cells.edn and crops.edn only at ML11, so
   the standing goal of 100 on every crop stays met; the tiered scope), MLS4-MLS6 (forms, ODS, the shared TableGen), MLS8 (the
   shared FileCheck), MLS10, MLS11, MLS13 (eval's scope, mliri's route, AOT), MLS18 (the oracle build: not now).
+
+## 2026-12-01: MLIR parked: the user's decisions on the survey
+
+The user decided on doc/mlir/MLIR-SURVEY.md's first proposals (asked with the survey's recommendations as the defaults):
+MLS1 (a), MLIR its own crop `:mlir` with its own REAP row (not part of LLVM IR's row, not a tool without a row); MLS2 (a), it
+enters `test/reap/cells.edn` and `test/crops/crops.edn` only at ML11, when its four cells are checked with none failing, so the
+standing goal (100 on every listed crop) is not lowered by a building row (the alternatives: a visible 0 from ML1, or a
+`:status :building` outside the goal's mean); MLS18 (b), no mlir-opt/mlir-translate/mlir-runner built from the pinned tarball
+now (not "never"). Asked when ML1 should start (after the goal, now with light agents, or parked), the user chose to park it:
+no start date. The other proposals (MLS3-MLS17, MLS19-MLS22) stay open, recorded as the survey's recommendations, to decide
+when MLIR is unparked. The survey's head and doc/AGENDA.md's line say so.

@@ -6,6 +6,11 @@ its own, read, eval, AOT and print, independent from day one. This is a design d
 adopted: the decisions are the user's, as proposals MLS1-MLS22 (§15). The milestones are ML1-ML11 (§14), with three optional
 ones.
 
+**The user's decisions (2026-12-01): MLIR is parked**, with no start date. MLS1 (a): its own crop `:mlir`. MLS2 (a): it enters
+`cells.edn` and `crops.edn` only at ML11, built and scored apart before then. MLS18 (b): no oracle build now; the host's
+FileCheck and llvm-tblgen serve as oracles by hand. MLS3-MLS17 and MLS19-MLS22 stay open (the recommendations below) until
+MLIR is unparked; the survey may need refreshing by then (the pinned tarball, the corpus's numbers).
+
 Base: branch `mlir-survey-1201` from `mac/next` `7ee3e80f4`. The work was reading and light counting:
 
 - this repo's doc/CROPS-SCORE.md, `test/crops/{crops,independence,scores}.edn`, doc/llvm/LLVM-CROP-SURVEY.md and SPEC.md,
