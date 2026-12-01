@@ -73,6 +73,9 @@
         (= ak "scalar") (assoc :scalar (scalar-of (second abi)))
         (= ak "pair") (assoc :pair [(scalar-of (second abi)) (scalar-of (nth abi 2)) (nth abi 3)])
         (= ak "vector") (assoc :vector {:elem (scalar-of (second abi)) :n (nth abi 2)})
+        ;; queue 600e: BackendRepr::SimdVector whatever its size (adjust_for_rust_abi makes it indirect before the
+        ;; aggregates' cast to an integer: Simd<i8, 8>'s splat returns through its sret)
+        (#{"vector" "other"} ak) (assoc :simd true)
         true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))
         ;; queue 600e: LayoutData's uninhabited (codegen_return_terminator's and codegen_tag_value's abort)
         (:uninhabited e) (assoc :uninhabited true)))))
@@ -779,9 +782,9 @@
     nil))
 
 (defn indirect?
-  "A memory aggregate the Rust ABI passes and returns by pointer (larger than a pointer)."
+  "A memory aggregate the Rust ABI passes and returns by pointer (larger than a pointer, or a SIMD vector)."
   [l]
-  (or (and (= :memory (:kind l)) (> (:size l) 8))
+  (or (and (= :memory (:kind l)) (or (> (:size l) 8) (:simd l)))
       ;; a scalar pair larger than two registers (an i128 and a bool) is returned through a pointer
       (and (= :pair (:kind l)) (> (:size l) 16))))
 
@@ -2332,12 +2335,15 @@
                                                      (store-vec! r))))
                                          ;; RIND5: the reductions (rustc_codegen_llvm's generic_simd_intrinsic, bitwise_red!, minmax_red!,
                                          ;; arith_red!): llvm.vector.reduce.OP over the vector; all and any over the lanes made <N x i1>
+                                         ;; (bitwise_red!'s boolean input: vector_mask_to_bitmask, each lane's most significant bit
+                                         ;; shifted down, lshr by its width less one, then the trunc)
                                          ("simd_reduce_all" "simd_reduce_any")
-                                         (let [[l a] (load-vec (first args)) n (:n (:vector l)) tr (fresh!) r (fresh!)
+                                         (let [[l a] (load-vec (first args)) el (:elem (:vector l)) n (:n (:vector l)) s (fresh!) tr (fresh!) r (fresh!)
                                                op (if (= intrinsic "simd_reduce_all") "and" "or")
                                                iname (symbol "g" (str "llvm.vector.reduce." op ".v" n "i1"))]
                                            (declare! gl iname 'i1 [[(list 'vector n 'i1)]])
-                                           (emit! bb (list '= tr (list 'trunc (vty l) a (list 'vector n 'i1))))
+                                           (emit! bb (list '= s (list 'lshr (vty l) a (list 'splat [(symbol (:imm el)) (dec (:bits el))]))))
+                                           (emit! bb (list '= tr (list 'trunc (vty l) s (list 'vector n 'i1))))
                                            (emit! bb (list '= r (list 'call 'i1 iname [[(list 'vector n 'i1) tr]])))
                                            (assign! bb dest {:ty "i1" :v r}))
                                          ("simd_reduce_and" "simd_reduce_or" "simd_reduce_xor" "simd_reduce_max" "simd_reduce_min" "simd_reduce_add_ordered")
