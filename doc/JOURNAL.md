@@ -29591,3 +29591,31 @@ cyclic and Go's imports may not be, so it is j2g design work. Runs, logs and scr
 `.tmp/goal/ghidra-slots/runs/1201-job3-cutiface`, `1201-job3b-cutiface` (with `gotimes.txt`, each compile's seconds and peak),
 `1201-job4-cutiface`, `1201-job4b-cutiface`, `retry-34-1201.sh`; the slot tables compared in `.tmp/keep/dynslots-1201/`. The essential
 gate on next e89f5c3b5 started at 22:24 UTC, once the jobs were stopped.
+
+## 2026-12-01 — what fills arbace/lang's 6.67 GB object: the proxies' promoted wrappers (a read-only survey)
+
+A read-only survey (subagent, no build; its note, scripts and outputs in the main checkout's `.tmp/keep/lang-split-1201/`,
+NOTE.md) read the failing object in place (Go's cache, `2f/2f151330...-d`) and the printed module. Measured (M), estimated (E):
+- The limit is 4 GiB per object: every block offset is a uint32 (`cmd/internal/goobj/objfile.go` :35, :215, :543, :606, written
+  at `cmd/internal/obj/objfile.go` :77-215); no 2 GiB limit in the reader; the linker's whole-executable limits are far off
+  (all of lang's machine code is 124 MB, M).
+- The object is mostly bookkeeping, not code: names (1.2 GB), symbol tables, relocations (1.4 GB), aux entries, over 47.4M
+  symbols (M). Its size follows the number of functions (2.88M, about 2.3 KB each, DWARF about 555 bytes of that), not Go's bytes.
+- 54% of it (3.6 GB, M) are the wrappers gc makes for the 183 `DynSub_C` types: each embeds `dynCore` (arbace/j2g/dyn.ae,
+  `sub-forms`: `type DynSub_RestFn struct{ RestFn; dynCore }`), whose 11,232 methods (checked) are promoted, so each type gets a
+  wrapper for every one: about 2.06M functions. The program's interfaces about double dynCore's methods.
+- The same pattern is 74% (1.75 of 2.36 GB, M) of a runtime-only lang object (the shipped/test build's shape, cache
+  `68/68f006dc...`): it costs every normal gate build too.
+- The levers of option (a), E: no DWARF about 1.6 GB; DynSub without the program's interfaces about 1.8 GB; DynSub only for the
+  classes a program proxies up to 3.4 GB more (but the REPL's proxies of the rest go); reflection switches 0.2 GB or less; one
+  shared slot map about 0.07 GB. Without cutting DynSub, about 3.5 GB: (a) alone is not enough with a margin, and junitg1 grows.
+- Option (b), E: j2g already works per Go package (`pkg-of`, `qualify`/`class-sym`, main.ae's per-package state; the c2j
+  namespaces `aot_*` are separate packages importing lang). The runtime in lang names no program class, and the program's files
+  use no unexported lang name (M). Splitting by the class graph's strongly connected components: the largest is 25.5% of the
+  program's Go (M, 4,878 files); by Java package one group holds 68%. Recommended staging: all program classes in one package
+  (`arbace/jp`) with a generated `arbace/jpdyn` for the program interfaces' Dyn (Java's Proxy and annotation parsing proxy program
+  annotation types) and a hook in lang, byte for byte today's output under a size threshold (E: lang about 2 GB, jp about 1.6 GB
+  without DWARF; 600-900 lines of j2g, 2-4 agent-days), then the components before junitg1.
+- Open for the user: whether program builds need all 183 proxyable classes and proxies of runtime/JDK classes implementing
+  program interfaces; DWARF off in program builds only or every build; the threshold and names; whether the DynSub wrappers'
+  cost in the shipped build is fixed too (about halving the shipped lang's object; it changes the shipped build: a re-seed).
