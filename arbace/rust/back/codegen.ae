@@ -1187,13 +1187,15 @@
                                              (let [e2 (second projs)] (and e2 (= "cindex" (proj-kind e2)) (nth e2 3 nil)))
                                              (= "slice" (ty-kind (pointee-type (:ty (nth locs l))))))
                                     (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})))
+                          ;; queue 572: a memory local's fat pointer consumed whole (codegen_consume's load_operand: both
+                          ;; halves loaded, the metadata's load unused but for an unsized place's drop, queue 600e)
+                          whole (when (and (not end-len) (seq projs) (= "deref" (proj-kind (first projs)))
+                                           *consume-fat-pair* (contains? mem l) (= :pair (:kind (nth lay l))))
+                                  (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})))
+                          end-len (or end-len whole)
                           base (if (and (seq projs) (= "deref" (proj-kind (first projs))))
                                  (let [ptr (cond
                                              end-len (:v (first end-len))
-                                             ;; queue 572: a memory local's fat pointer consumed whole (codegen_consume's
-                                             ;; load_operand: both halves loaded, the metadata's load unused) for a backtrace crate
-                                             (and *consume-fat-pair* (contains? mem l) (= :pair (:kind (nth lay l))))
-                                             (:v (first (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)}))))
                                              (and (contains? mem l) (= :pair (:kind (nth lay l))))
                                              (:v (load-scalar! bb (first (:pair (nth lay l))) (get-in @st [:allocas l]) (:align (nth lay l))))
                                              (contains? mem l)
@@ -2146,6 +2148,11 @@
                                    (let [pl (place-of! bb p)
                                          callee (symbol "g" (:symbol (second glue)))
                                          argv [(vec (concat ['ptr] (when (> (:align (:ly pl)) 1) [(list :align (:align (:ly pl)))]) [(:ptr pl)]))]
+                                         ;; queue 600e: an unsized place's drop passes its metadata too (codegen_drop_terminator's
+                                         ;; `[llval, llextra]`): Box<[T]>'s drop glue calls drop_glue::<[T]> with the slice's length
+                                         argv (if (and (= 1 (count projs)) (:len pl) (#{"slice" "str"} (ty-kind (:ty pl))))
+                                                (conj argv ['i64 (:len pl)])
+                                                argv)
                                          unw (unwind-block! b unwind)]
                                      (if unw
                                        (let [ret-bb (llbb-wc! b target)]
