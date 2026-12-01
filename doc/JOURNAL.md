@@ -28939,3 +28939,19 @@ doc/classes/JAVA-FRONTEND-SURVEY.md's last section), at `mac/post-gate-1130` 947
   `IsHeldByCurrentThread__Z`, `GetHoldCount__I`, `IsLocked__Z` ... with `Lock__V` only through `jrt/Lock`, Seg's own
   `Unlock__V` once and no `GetOwner` (the struct has none), and the dyn results `r`, `jrt.As[*jrt.RefArray]`,
   `jrt.As[*jrt.ReentrantLock]`, the control `jrt/Number_Cast`.
+- The reproducer end to end (the worktree's `.tmp/repro/cutworld`, a `--build-program` layout, kept there; Java forms:
+  `cw.Amount`, abstract, extends Number, implements EventListener, and `cw.Listener`, EventListener and Serializable, both
+  refused by j2g for a field of `java.awt.datatransfer.Clipboard` and named by class literals, so cut classes of lang; `cw.Seg`,
+  abstract over ReentrantLock, extended by `cw.StrongSeg`; `cw.Main` locking twice, calling Seg's methods and ReentrantLock's
+  through it, unlocking through a `Lock`, printing the cut classes' names, `Amount`'s superclass and
+  `EventListener.isAssignableFrom(Listener)`): `bin/arbace-go --build-program` under `bin/heavy-lock` (HEAVY_MEM_GIB=30), on
+  next's gate executable and compiled namespaces (`ARBACE_PROGRAM_BASE`, a directory linking them with the worktree's aot key:
+  the runtime key is next's, only arbace/j2g and arbace/classes differ, which the base loads from the checkout), j2g 4,482 s,
+  build-go 1,270 s: it builds, and runs to the expected output (`held true count 2 locked true kind strong`, `after one unlock
+  1`, `held false true`, `cw.Amount`, `cw.Listener`, `java.lang.Number true`). Its `lang/j2g_cut.go` names
+  `jrt.Number_class`, `jrt.EventListener_class`, `jrt.Serializable_class`; `J_cw_Seg_J_I` embeds `jrt.Object_I`, `jrt.Lock`,
+  `jrt.Serializable` and lists GetHoldCount__I, GetWaitQueueLength_Condition__I, HasWaiters_Condition__Z, IsFair__Z,
+  IsHeldByCurrentThread__Z, IsLocked__Z. The scan of its module finds no `jrt.X` undefined from lang. The dynamic-result
+  kind is covered by the unit test alone (the reproducer has no interpreted class over an interface returning a cut type).
+- Ghidra's other programs: job 4 (Ghidra's tests through `bin/test-g1`) translates the same libraries (Guava, the docking
+  module) and cuts the same classes, so it would have hit all three kinds; with this change both jobs need their rerun.
