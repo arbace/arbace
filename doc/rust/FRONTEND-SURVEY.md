@@ -7245,3 +7245,120 @@ threads.rs's alloc 19 and core 11 rows (600c's units). In 600c's compares of 12-
   size_rounded_up_to_custom_alignment and extend; `new_display::<usize>`; NonNull<usize>'s `cast` and `from_ref`;
   `Arguments::new::<47, 2>`; String::into_bytes; Vec::remove's assert_failed; and `From<String> for Vec<u8>`. In core:
   Alignment::max, Formatter::debug_tuple_field2_finish and overflow_panic::pow.
+
+### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
+
+The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
+both sides). Core's index and attributes (core-attrs.txt now holds ops/bit.rs) and alloc's native interface were rebuilt
+first, because the merge changed core_check, typeck and build_run. The probes ran over std's unit with the targets of slice
+14e, so the rows compare by symbol with that measure.
+
+The rules, each after rustc 1.99.1's source:
+- build_run (e71b5aec0): a promoted's array and a scalar constant of an aggregate type are aligned as their type. `&ELFMAG`
+  is now at 1 (dl_iterate_phdr's callback) and an empty `&[IoSlice]` at 8 (`<&[IoSlice] as Default>::default`).
+- expand (f2bf4c429): assert!'s message writes a match expression as rustc's pretty printer does, its arms on lines of
+  their own (btree's merge_tracking_child_edge).
+- mono and build_run (d964caad5, then 8d9659e40): Instance::upstream_monomorphization. Without share-generics (std's
+  reference is `-Zshare-generics=no`), only an `#[inline(never)]` item reuses the upstream crate's instance;
+  LIB_UNIT_UPSTREAM_DEFS lists the defines core's and alloc's IR export. d964caad5 alone gave every instance core's IR
+  defines core's symbol, and the probe lost 254 equal rows (`MaybeDangling::new`, `<[u8]>::is_empty`, ...).
+  8d9659e40 restores them, and `assert_failed::<Option<usize>, Option<usize>>` stays core's, so both
+  `ExactSizeIterator::len` rows are equal.
+- typeck (91cfcec33): an overloaded call through a reference after the first autoderef step takes the reference's Fn or
+  FnMut impl. It did not change trace_fn's row: ours still calls the vtable, rustc calls
+  `<&mut dyn FnMut(&Frame) -> bool as FnMut>::call_mut`. Left.
+
+Numbers: std's L2 went 5,184 -> **5,203** equal of 5,592, and differs 260 -> **245**. The items went 291 -> 293 of 325.
+By symbol against slice 14e's measure: 17 rows became equal, none was lost, and 14 rows are new (3 equal, 11 refused). The
+refusals are callees reached since the merge that this copy's exports lack: core's ops::bit impls behind the Shr
+track_caller fix, core::error::Error's default methods, and `str`'s and Path's Borrow. The own tree went 7,590 -> 7,611.
+own-std: 73 of 74 cases went down and none went up. **abort.rs went 1,491 -> 1,470 rustc's of 8,935** (std 862 -> 841), and
+eval/std.rs 2,079 -> 2,058. No case is all own. Checks, once each: the compare's crossed control differs; the own tree reads
+back equal with both controls differing; own-std. No gate.
+
+The drop flag (Box<[MaybeUninit<T>], A>::assume_init, 10 rows; btree's mem::replace, 3 rows) is not solved. What is known:
+- Our generic ElaborateDrops output (work/stages-ai.edn) equals rustc 1.100's, line for line, on a reduction (the host's
+  rustc, `-Zdump-mir`). rustc 1.100 at -O0 keeps the flag at the instance as well: the `_7` alloca, its stores, and three
+  unreachable cleanup blocks. So the port of MoveData, MaybeInitializedPlaces and is_unwind_dead is not where 1.99.1 differs.
+- rustc 1.99.1's codegen (rustc_codegen_ssa/src/mir/mod.rs) finds no-op landing pads per instance (find_noop_landing_pads
+  with ExtraInfo: a cleanup drop of a type with no drop glue, `A = Global`, is a no-op), skips them in its reachability, and
+  sets the personality only when a reachable cleanup is not a no-op. That accounts for rustc's missing personality and
+  cleanup blocks, but not for the missing flag stores: the flag is assigned four times in reachable blocks, so
+  non_ssa_locals makes it Memory.
+- The reference IR (no flag, no cleanup, no personality) is what rustc's opt-level-3 MIR of the same body gives (GVN and
+  SimplifyConstCondition fold the flag). Which of 1.99.1's -O0 passes or codegen steps removes it is still open. A 1.99.1
+  binary would settle it, and the VM has none.
+- UnwindTerminate needs no fix: panic_cannot_unwind appears as often in ours as in rustc's.
+
+### Slice 17e (queue 600e): std's differing L2 callees, round 2
+
+One std build (b5) and one compare (mine7) measured eight commits, by symbol against slice 16e's b4 (the same targets).
+The rules, each after rustc 1.99.1's source:
+- bin/rust-front (58f8163d0): `lib-unit build` derives LIB_UNIT_UPSTREAM_DEFS itself from the std IR's core and alloc
+  defines outside internal and private linkage (the coordinator's decision (a) of slice 16e). The env var still overrides it,
+  and `none` turns it off.
+- typeck (4757081f4): the auto trait Freeze holds structurally for a concrete type, so core's sort selects the FreezeMarker
+  specializations. This duplicates the main line's fix, which is the one kept at the merge.
+- build_run (ad8d11d0c): o0-instance-normalize's SimplifyConstCondition no longer folds a switch on a constant marked
+  :mono-const (`T::IS_ZST`). rustc ran that pass on the generic MIR and left the switch to codegen. The runtime body keeps
+  no metadata, so the marked constants are known by their text (*mono-const-texts*). This was the root cause of the
+  ~100-row "rustc has an alloca and an extra br and block" class: slice Iter::new, next and size_hint, ptr::copy's
+  precondition, slice reverse, btree slice_shl and insert, MaybeUninit::zeroed, as_slice.
+- passes (5b63c9ef4): the ClosureOnceShim's cleanup drop is marked :param-drop. make_shim's RemoveNoopLandingPads has no
+  instance, so rustc keeps the pad: the `br`, two unreachable blocks and the personality.
+- codegen (57ac6e54d): an aggregate stored into memory with a variant that its Variants::Single layout lacks gets a trap
+  after its fields (codegen_set_discr's UninhabitedVariantError): `Result<T, !>::branch`.
+- codegen (1d26e6e34): a slice's constant index from the end, through an SSA fat pointer, is `sub len, off` before the
+  gep (slice::last, last_mut).
+- codegen (1a8c25de2): an integer field put into the pointer scalar of an SSA pair gets an inttoptr
+  (`Result<usize, io::Error>::Ok`).
+- codegen (1cc78fa82): a SIMD vector is copied with a vector load and store, not a memcpy (core_simd's masks).
+- std was exported again: the export predated 91cfcec33. trace_fn now calls
+  `<&mut dyn FnMut(&Frame) -> bool as FnMut>::call_mut` as rustc does, but under our symbol without v0's binder: rustc
+  mangles `dyn for<'a> FnMut(&'a Frame)` with `DG_` and `RL0_`. Left.
+
+Numbers: std's L2 went 5,203 -> **5,319** equal of 5,592, and differs 245 -> **123**; refused 144 -> 150. The items went
+293 -> 294 of 325. By symbol, 117 rows became equal, none was lost, and no row is new. Of the 7 rows that went from differs to
+refused, 6 are the quicksort instances that now select the FreezeMarker small_sort: its `#[inline(always)]` callee is not
+built yet. The 7th is one of Components::next's two rows, which swapped with the other (refused -> differs). Both
+ExactSizeIterator::len rows (assert_failed) stay equal. The own tree went 7,611 -> 7,728.
+own-std: 73 of 74 cases went down and none went up. **abort.rs went 1,470 -> 1,353 rustc's of 8,935** (std 841 -> 724), and
+eval/std.rs 2,058 -> 1,941. No case is all own. Checks, once each: the compare's crossed control differs; the own tree reads
+back equal with both controls differing; own-std. No gate.
+
+### Slice 18e (queue 600e): std's differing L2 callees, round 3
+
+Four commits from the Left list, measured by symbol against slice 17e's mine7:
+- codegen (b3cf6e16e): a call's `extern "C"` pair cast now checks only the callee's own ABI, at the head of its type's
+  text (`^(for<..> )?(unsafe )?extern "C(-unwind)?" fn`). Before, an `extern "C"` fn type among its generic arguments
+  matched too (`from_raw_parts_mut::<[(*mut u8, unsafe extern "C" fn(*mut u8))]>`), and its `(struct ptr i64)` return
+  was cast to `(struct i64 i64)`. rust-call's untupling is anchored the same way. This gained 7 rows: slice_from_raw_parts_mut,
+  cast_slice, and `Vec<(*mut u8, unsafe extern "C" fn(*mut u8))>`'s new_in, pop, try_reserve and drop, plus thread_local's
+  destructors::list::register.
+- build_run and passes (312af4d9d): InstSimplify's simplify_primitive_clone (instsimplify.rs, BeforeInline, before
+  RemoveZsts and SimplifyCfg), as o0-primitive-clone in o0-normalize. A `<T as Clone>::clone(_k)` call with a target,
+  where `_k: &T` is a concrete local of the generic body and T is trivially pure clone copy, becomes `dest = copy (*_k)`
+  and a goto. The locals come from o0-instance-normalize (*prim-clone-locals*: the instance body's :tc and core-instance's
+  :concrete-locals), and passes' trivially-pure-clone-copy? is now public. Before, `[u8; 16]`'s clone stayed a call, and
+  u64's was inlined by our always-inliner, which left its blocks. This gained 3 rows: gimli's derived FileEntry::clone,
+  EndianSlice::clone and Components::clone.
+- typeck and build (42148e663, b8c786c9d): convert_place_derefs_to_mutable for the overloaded autoderefs of a field chain.
+  It applies to a method's `&mut` autoref (place-mutable!), a `&mut` operand, and an assignment's or compound assignment's
+  left side (field-derefs-mutable!, Needs::MutPlace). typeck marks the expression :deref-mut in the builder's table only
+  (the facts keep rustc's adjustment list), and build's apply-adjustment and its use visitor read the mark. Before, the
+  autoderef took Deref even under a mutable use. alloc and std were exported again. BTreeMap::into_iter now calls
+  ManuallyDrop's deref_mut three times and deref once, as rustc does (`me.root.take()`, both `&mut me.alloc`). This
+  gained 2 rows. 600g's 47f531b2f covers the same rule for assignments; the merge keeps one of the two.
+
+Numbers (b8, mine10): std's L2 went 5,319 -> **5,332** equal of 5,595, and differs 123 -> **112**; refused 150 -> 151. The
+items went 294 -> 295 of 325. By symbol against mine7, 12 rows became equal and none was lost. 3 rows are new: 2 are
+MaybeDangling::as_mut instances (equal), and 1 is DropGuard::deref_mut (refused, not exported: std's append_to_string now
+takes DerefMut, and core's export lacks the body). The own tree went 7,728 -> 7,742. own-std: 73 of 74 cases went down and
+none went up. **abort.rs went 1,353 -> 1,339 rustc's of 8,935** (std 724 -> 710), and eval/std.rs 1,941 -> 1,927. No case is
+all own. Checks, once each: the crossed controls of compares mine8, mine9 and mine10 differ; the own tree reads back
+equal with both controls differing; own-std. No gate.
+
+Left: trace_fn's symbol lacks v0's binder. Our instance's `dyn FnMut(&Frame)` has its region erased where rustc's is
+bound (`DG_`, `RL0_`), so the type that reaches mono's mangler has lost the binder. gimli's derived impl#49 clone has an
+extra `br` into its resume block. Core's export predates the DerefMut commits; a core export would add DropGuard::deref_mut
+and update core's own field-place derefs.

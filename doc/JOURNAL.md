@@ -26150,6 +26150,7 @@ Numbers (s14c, one run): core L2 795 of 891, items 269 of 275; alloc L2 354 of 3
 differ, and nothing equal was lost. inline-keys --record: core +28 keys. No gate.
 
 
+
 ## 2026-11-30 — std's differing L2 callees, slice 14e (queue 600e, VM)
 
 Done on 600e-std-diffs, over 13945815d. All of it was checked against rustc 1.99's compiler source (rust-src apk:
@@ -26468,3 +26469,56 @@ crate's defs names them, and nothing built reaches them.
 
 The cache's native-std-items.edn now holds Barrier::wait's re-export, and native-alloc-items.edn the appended constant body.
 Both are probe splices. The main agent's next exports supersede them.
+
+
+## 2026-11-30 — std's differing L2 callees, slice 16e (queue 600e, VM)
+
+The main line bf9a76302 was merged into 600e-std-diffs (0482823e9; keys files as their sorted unions, the journal both sides;
+every branch commit's hunks checked present in the merged files). Core's index and attributes and alloc's native interface
+were rebuilt for the merged core_check, typeck and build_run. The previous agent's four commits were judged by one std build
+(b3r against slice 14e's measure, by symbol): e71b5aec0 (constant alignments: callback's ELFMAG, IoSlice's empty slice) and
+f2bf4c429 (assert!'s match text: merge_tracking_child_edge) gained their rows. 91cfcec33 (typeck, reference Fn impls after
+step 0) left trace_fn as it was. d964caad5 (upstream instances) lost 254 equal rows: it gave core's symbol to every instance
+core's IR defines. Fixed by 8d9659e40 (mono.ae). rustc's upstream_monomorphization without share-generics reuses only an
+`#[inline(never)]` item's instance (compiler/rustc_middle/src/ty/instance.rs, rust 1.99.1's source in the rust-src apk).
+Alternative considered: reverting d964caad5. Kept with the condition instead, because assert_failed's rows need it.
+Measured on b4: L2 5,203 equal / 245 differ / 144 refused of 5,592 (was 5,184 / 260), items 293 of 325, none lost; own
+7,611, read back equal with both controls; own-std 73 down, 0 up; abort.rs 1,491 -> 1,470 rustc's of 8,935.
+The drop flag stays open. Our generic ElaborateDrops equals the host's rustc 1.100 on a reduction, and 1.100 -O0 keeps the
+flag at the instance. 1.99.1's codegen skips no-op landing pads per instance (find_noop_landing_pads with ExtraInfo), which
+explains the missing personality and cleanups but not the missing flag stores (survey, "Slice 16e"). Alternatives not
+taken: porting the per-instance no-op landing pads alone (the flag would still differ), or guessing a flag removal without
+1.99.1's binary to check it.
+
+## 2026-12-01 — std's differing L2 callees, slice 17e (queue 600e, VM)
+
+Eight commits on 600e-std-diffs (58f8163d0..1cc78fa82) were measured by one std build (b5) and one compare (mine7, run again
+once after the first compare died with its agent). The measure is by symbol against slice 16e's b4:
+- `lib-unit build` derives LIB_UNIT_UPSTREAM_DEFS itself (the coordinator's decision (a)).
+- Freeze holds structurally (typeck; it duplicates the main line's fix, which is kept at the merge).
+- SimplifyConstCondition spares :mono-const switches (build_run). This is rustc's generic-MIR order and is the ~100-row
+  alloca class.
+- The ClosureOnceShim's pad is kept (passes).
+- Four codegen rules: an uninhabited variant's trap, an index from the end, inttoptr into a pair's pointer, and SIMD copies.
+L2 went 5,203 -> 5,319 equal and 245 -> 123 differ of 5,592; 117 rows became equal and none was lost. The own tree went
+7,611 -> 7,728, read back equal with both controls; own-std 73 down, 0 up; abort.rs 1,470 -> 1,353 rustc's of 8,935.
+trace_fn now calls the right function, but its symbol lacks v0's `for<'a>` binder (`DG_`, `RL0_`). Left. Alternative
+considered for the alloca class: keeping the folded switch and patching codegen's non_ssa_locals. Rejected, because
+rustc's order (SimplifyConstCondition on the generic MIR) is the cause.
+
+## 2026-12-01 — std's differing L2 callees, slice 18e (queue 600e, VM)
+
+Four commits from slice 17e's Left list, each after rustc 1.99.1's source, measured by three std builds and compares
+(b6/mine8: codegen and InstSimplify; b7/mine9 and b8/mine10: the DerefMut rule, with alloc's and std's exports re-run):
+- codegen b3cf6e16e: the `extern "C"` pair cast checks the callee's own ABI at the head of its type's text, not an
+  `extern "C"` anywhere in it. A generic argument's fn pointer type had matched. 7 rows gained.
+- build_run/passes 312af4d9d: InstSimplify's simplify_primitive_clone before SimplifyCfg. 3 rows gained.
+- typeck/build 42148e663 and b8c786c9d: convert_place_derefs_to_mutable for a field chain's overloaded autoderefs, under a
+  `&mut` autoref, a `&mut` operand or an assignment's left side. The rule is a mark in the builder's table, so the typeck
+  facts compared with rustc's are unchanged. 2 rows gained (BTreeMap::into_iter).
+Totals: L2 5,319 -> 5,332 equal, 123 -> 112 differ of 5,595; none lost; own 7,742, read back equal with both controls; own-std
+73 down, 0 up; abort.rs 1,353 -> 1,339 rustc's of 8,935. Alternatives considered: for the cast, using the callee's
+signature ABI from its callee info, which this path does not carry for constants; for the clone, folding it in codegen,
+which is after SimplifyCfg and would keep the blocks; for DerefMut, adding a third element to the adjustment pairs, which
+the typeck facts would compare with rustc's lists. The DerefMut rule overlaps 600g's 47f531b2f (the coordinator was told);
+the merge keeps one.

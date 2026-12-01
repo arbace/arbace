@@ -311,7 +311,11 @@
                                     v)]
                             (cond
                               (and (seq? v) (= 'scalar (first v)))
-                              (let [[_ bits size] v] {:bytes (le-bytes bits size) :align (scalar-align size) :ty tyf})
+                              ;; (queue 600e: an array's or an aggregate's scalar value aligned as its type, `&ELFMAG`'s [u8; 4] at 1)
+                              (let [[_ bits size] v
+                                    tl (when (and layout-of (seq? tyf) (seq? (nth tyf 2 nil)) (#{"array" "adt" "tuple"} (name (first (nth tyf 2)))))
+                                         (try (layout-of tyf) (catch Throwable _ nil)))]
+                                {:bytes (le-bytes bits size) :align (or (:align tl) (scalar-align size)) :ty tyf})
                               ;; queue 542: a local constant's whole value (thread_local!'s LocalKey: a function pointer), as
                               ;; local-const evaluated it
                               (map? v) (assoc v :ty tyf)
@@ -2273,6 +2277,44 @@
        true]
       [body false])))
 
+;; queue 600e (slice 18e): InstSimplify's simplify_primitive_clone
+(def ^:dynamic *prim-clone-locals*
+  "queue 600e (slice 18e): within o0-instance-normalize, the locals whose type is `&T` with T trivially pure clone copy in the
+  generic body (concrete there: rustc's InstSimplify ran on that body); nil: none"
+  nil)
+
+(defn- o0-primitive-clone
+  "InstSimplify's simplify_primitive_clone (instsimplify.rs, 1.99.1, BeforeInline, before SimplifyCfg): a call of
+  `<T as Clone>::clone(_k)` with a target, _k one of *prim-clone-locals*, is `dest = copy (*_k)` and a goto (`[u8; 16]`'s
+  clone in gimli's derived FileEntry::clone a memcpy, usize's no call: our always-inliner left its blocks); [body changed?]"
+  [body]
+  (if-not (seq *prim-clone-locals*)
+    [body false]
+    (let [changed (atom false)
+          f (fn [b]
+              (let [t (:term b)]
+                (if-let [[dest target l] (when (and (seq? t) (= 'call (first t)))
+                                           (let [[_ fc args dest target] t
+                                                 st (when (and (seq? fc) (= 'const (first fc))) (let [ft (nth fc 2 nil)] (when (seq? ft) (nth ft 2 nil))))
+                                                 a (when (and (sequential? args) (= 1 (count args))) (first args))
+                                                 l (when (and (seq? a) (#{'copy 'move} (first a))) (plain-place (second a)))]
+                                             (when (and target l (contains? *prim-clone-locals* l)
+                                                        (seq? st) (= 'fndef (first st)) (string? (second st))
+                                                        (re-matches #"<.+ as (std|core)::clone::Clone>::clone" (second st)))
+                                               [dest target l])))]
+                  (do (reset! changed true)
+                      (-> b (update :stmts (fnil conj []) (list 'assign dest (list 'use (list 'copy (list 'place l '(deref))))))
+                          (assoc :term (list 'goto target))))
+                  b)))
+          b (update body :blocks #(mapv f %))]
+      [b @changed])))
+
+(def ^:dynamic *mono-const-texts*
+  "queue 600e (slice 17e): within o0-instance-normalize, the texts of the instance body's constants sized-const-eval marked
+  :mono-const (`const <usize as SizedTypeProperties>::IS_ZST`): the runtime body runtime-body makes keeps no metadata, so
+  o0-simplify-const-condition knows them by their text; nil: none"
+  nil)
+
 (defn- o0-simplify-const-condition
   "SimplifyConstCondition (simplify_branches.rs, -O0's AfterConstProp after SingleUseConsts, and Final): a switch whose
   operand is a constant scalar made a goto to the target its value selects (queue 479: assert_unsafe_precondition!'s
@@ -2281,7 +2323,10 @@
   [body changed?]"
   [body]
   (let [fold (fn [t] (if-let [[_ op targets otherwise] (when (and (seq? t) (= 'switch (first t))) t)]
-                       (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))) (nth op 3 nil))
+                       (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))
+                                         ;; (queue 600e's twin of 600c's mark: the constant's text in *mono-const-texts*)
+                                         (not (and *mono-const-texts* (contains? *mono-const-texts* (second op)))))
+                                 (nth op 3 nil))
                              v (when-not (and (seq? v) (some #{:mono-const} v)) v)
                              bits (when (and (seq? v) (= 'scalar (first v)) (integer? (second v))) (second v))]
                          (if (and bits (vector? targets) (integer? otherwise))
@@ -2353,6 +2398,9 @@
   (let [kinds (atom #{})
         b (update body :blocks (fn [bs] (mapv #(update % :stmts strip-storage) bs)))
         _ (when (not= (:blocks b) (:blocks body)) (swap! kinds conj :storage))
+        ;; queue 600e (slice 18e): InstSimplify-before-inline's primitive clones, before RemoveZsts and SimplifyCfg (rustc's order)
+        [b cp] (o0-primitive-clone b)
+        _ (when cp (swap! kinds conj :primitive-clone))
         [b cz] (o0-remove-zsts b zst)
         _ (when cz (swap! kinds conj :zsts))
         ;; queue 493: UnreachableEnumBranching, after RemoveZsts and before SimplifyCfg (rustc's order)
@@ -2431,6 +2479,18 @@
                                         :when (and (seq? x) (= 'field (first x)) (:tc (meta (nth x 2 nil))))]
                                     [(knorm (nth x 2)) (:tc (meta (nth x 2)))])))]
     (binding [*freeze-ty?* (fn [t] (boolean (get fz (knorm t))))
+              ;; (queue 600e, slice 17e: the constants of the generic body's parameters, by their text: rustc's SimplifyConstCondition
+              ;; ran on the generic MIR and left their switch to codegen (`T::IS_ZST || count == 0` in ptr::copy's precondition,
+              ;; ptr::sub's `if T::IS_ZST`): the join's local stays two assignments, an alloca by non_ssa_locals' dominators)
+              ;; (queue 600e, slice 18e: the generic body's concrete `&T` locals, T trivially pure clone copy: o0-primitive-clone)
+              *prim-clone-locals* (let [cl (:concrete-locals ib) pure? (requiring-resolve 'arbace.rust.front.passes/trivially-pure-clone-copy?)]
+                                    (not-empty (set (for [i (range (count locs)) :let [t (:tc (meta (:ty (nth locs i))))]
+                                                          :when (and (vector? t) (= :ref (first t)) (not (nth t 2)) (or (nil? cl) (contains? cl i))
+                                                                     (pure? (nth t 3)))]
+                                                      i))))
+              *mono-const-texts* (not-empty (set (for [x (tree-seq coll? seq (:blocks ib))
+                                                       :when (and (seq? x) (= 'const (first x)) (:mono-const (meta x)))]
+                                                   (second x))))
               ;; (queue 600e: a local of the generic body whose type has a parameter none: core-instance's :concrete-locals)
               *switch-variants* (when (seq sv) (let [cl (:concrete-locals ib) n (count locs)]
                                                  (fn [[t d l]] (if (and cl l (< l n) (not (contains? cl l)))
@@ -3550,6 +3610,8 @@
   [crates front-dir n crate defs]
   (binding [mono/*crates* (mono/load-crates crates) mono/*lib-dir* (System/getenv "RF_MONO_LIB")
             mono/*macro-attrs* (mono/load-macro-attrs (System/getenv "RF_CORE_ATTRS"))
+            ;; queue 600e: the upstream crates' exported symbols (share-generics' upstream instances)
+            mono/*upstream-defs* (mono/load-upstream-defs (System/getenv "LIB_UNIT_UPSTREAM_DEFS"))
             ;; rust-c6c: the crates' module paths (their module lists' first column), each in the type namespace
             mono/*lib-modules* (set (for [^String f (str/split (or (System/getenv "RF_LIB_MODULES") "") #":") :when (and (seq f) (.exists (File. f)))
                                           l (str/split-lines (slurp f)) :let [p (first (str/split (str/trim l) #"\s+"))] :when (seq p)]

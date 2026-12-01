@@ -1133,9 +1133,19 @@
                         ;; a constant that is all uninitialized copies nothing
                         undef? (and (symbol? (:ptr src)) (= "g" (namespace (:ptr src)))
                                     (some (fn [[[_ v _] n]] (and (= n (:ptr src)) (= 'undef v))) (:consts @gl)))]
-                    (when-not undef?
+                    (cond
+                      undef? nil
+                      ;; queue 600e (slice 17e): a SIMD vector (BackendRepr::SimdVector) is an LLVM immediate, load_operand's
+                      ;; OperandValue::Immediate: its copy a vector load and store, not a memcpy (core_simd's masks)
+                      (and (:vector (:ly src)) (= size (:size (:ly src))) (not (seq? (:ptr src)))
+                           (not (and (symbol? (:ptr src)) (= "g" (namespace (:ptr src))))))
+                      (let [v (:vector (:ly src)) vt (list 'vector (:n v) (symbol (:mem (:elem v)))) r (fresh!)]
+                        (emit! bb (list '= r (list 'load vt ['ptr (:ptr src)] :align (:align src))))
+                        (emit! bb (list 'store [vt r] ['ptr (:ptr dst)] :align (:align dst))))
+                      :else
+                      (do
                       (declare! gl nm 'void [['ptr] ['ptr] ['i64] ['i1]])
-                      (emit! bb (list 'call 'void nm [['ptr (list :align (:align dst)) (:ptr dst)] ['ptr (list :align (:align src)) (:ptr src)] ['i64 size] ['i1 'false]])))))
+                      (emit! bb (list 'call 'void nm [['ptr (list :align (:align dst)) (:ptr dst)] ['ptr (list :align (:align src)) (:ptr src)] ['i64 size] ['i1 'false]]))))))
         store-val! (fn [bb {:keys [ptr align ly] :as dstpl} val]
                      (case (:kind ly)
                        :zst nil
@@ -1422,11 +1432,17 @@
                                           ;; queue 600c: OperandRefBuilder::insert_field's transmute_scalar, a field's bool (i1) into
                                           ;; a pair's scalar that is not one (`Result<u8, E>`'s payload, E a two-variant enum):
                                           ;; from_immediate's zext to i8
-                                          widen (fn [v sc] (if (and (= "i1" (:ty v)) (not= "i1" (:imm sc)))
+                                          widen (fn [v sc] (cond
+                                                             (and (= "i1" (:ty v)) (not= "i1" (:imm sc)))
                                                              (cond (= 'true (:v v)) {:ty (:imm sc) :v 1}
                                                                    (= 'false (:v v)) {:ty (:imm sc) :v 0}
                                                                    :else (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 (:v v) (symbol (:imm sc))))) {:ty (:imm sc) :v z}))
-                                                             v))
+                                                             ;; queue 600e (slice 17e): an integer field into a pair's pointer scalar
+                                                             ;; (`Result<usize, io::Error>`'s Ok, the error's repr a pointer):
+                                                             ;; transmute_scalar's inttoptr (a value, not a constant)
+                                                             (and (= "i64" (:ty v)) (= "ptr" (:imm sc)) (symbol? (:v v)))
+                                                             (let [z (fresh!)] (emit! bb (list '= z (list 'inttoptr 'i64 (:v v) 'ptr))) {:ty "ptr" :v z})
+                                                             :else v))
                                           at (fn [off sc] (if-let [v (some (fn [[o v]] (when (= o off) v)) live)] (widen v sc) {:ty (:imm sc) :v 'undef}))
                                           whole (some (fn [[_ v]] (when (:pair v) v)) live)]
                                       ;; a field that is itself the whole pair (Option<&str>'s Some)
@@ -1760,7 +1776,14 @@
                                         (when-not (zst? dly)
                                           (let [pl (place-of! bb p)]
                                             (when-not (const-aggregate! bb pl kind ops variant)
-                                              (aggregate-into! bb pl ops variant))))))
+                                              (aggregate-into! bb pl ops variant))
+                                            ;; queue 600e (slice 17e): in memory, a variant a Variants::Single layout lacks (its
+                                            ;; fields uninhabited: ControlFlow::Break of Result<Infallible, !>, Result<T, !>::branch's
+                                            ;; Err arm into its sret): codegen_set_discr's UninhabitedVariantError after the fields,
+                                            ;; bx.abort()
+                                            (when (and (= :single (:kind vr)) (or (:uninhabited dly) (not= (long variant) (long (:index vr)))))
+                                              (declare! gl (symbol "g" "llvm.trap") 'void [])
+                                              (emit! bb (list 'call 'void (symbol "g" "llvm.trap") [])))))))
                                     ;; a transmute of a scalar or a pair into a memory place: stored with the place's alignment
                                     (and (= "cast" (name (first r))) (#{"Transmute" "BoxDerefTransmute"} (second r)) (not ssa-dest) (= :memory (:kind dly))
                                          (#{:scalar :pair} (:kind (layout lt (ty-of (nth r 2))))))
@@ -2145,7 +2168,7 @@
                                                 lst (last args)
                                                 lt0 (when (seq args) (ty-of lst))
                                                 fields (when (and (seq? lt0) (seq? (nth lt0 2 nil)) (= "tuple" (name (first (nth lt0 2))))) (rest (nth lt0 2)))]
-                                            (if (and (seq? tt) (string? (second tt)) (re-find #"extern \"rust-call\"" (second tt))
+                                            (if (and (seq? tt) (string? (second tt)) (re-find #"^(for<[^>]*> )?(unsafe )?extern \"rust-call\" fn" (second tt))
                                                      fields (#{"copy" "move"} (name (first lst))))
                                               (let [p (second lst)]
                                                 (vec (concat (butlast args)
@@ -2704,8 +2727,10 @@
                                      ;; integer register a eightbyte (`{ i64, i64 }`), stored through a scratch and copied into a
                                      ;; place of the layout, then read back (rustc_codegen_ssa's store_return: DirectOperand under a
                                      ;; cast, store_arg's store_cast, load_operand)
+                                     ;; (queue 600e, slice 18e: the callee's own ABI, at the head of its type's text: an `extern "C"` in a
+                                     ;; generic argument, `from_raw_parts_mut::<[(*mut u8, unsafe extern "C" fn(*mut u8))]>`, is no cast)
                                      c-cast (let [tt (when (and (seq? f) (= "const" (name (first f)))) (nth f 2 nil))]
-                                              (when (and (seq? tt) (string? (second tt)) (re-find #"extern \"C(-unwind)?\"" (second tt))
+                                              (when (and (seq? tt) (string? (second tt)) (re-find #"^(for<[^>]*> )?(unsafe )?extern \"C(-unwind)?\" fn" (second tt))
                                                          (= :pair (:kind dl)) (not (indirect? dl)) (= 16 (:size dl))
                                                          (every? #(#{:int :ptr} (:prim %)) (take 2 (:pair dl)))
                                                          (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
