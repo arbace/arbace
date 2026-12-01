@@ -26522,3 +26522,27 @@ signature ABI from its callee info, which this path does not carry for constants
 which is after SimplifyCfg and would keep the blocks; for DerefMut, adding a third element to the adjustment pairs, which
 the typeck facts would compare with rustc's lists. The DerefMut rule overlaps 600g's 47f531b2f (the coordinator was told);
 the merge keeps one.
+
+## 2026-12-01 — Rust C6: slice 20c, core and alloc: the strict check's blanket impls, a trait object's TypeId, threads.rs' items (queue 600c, VM)
+
+What was done: on 272e28491 (the coordinator's slice 18 merge), core and alloc exported afresh, whole (the merge changed the
+front end after the caches: core 1,780 bodies, alloc 441; slice 19c's ten constant keys put in the cache's wanted list first so the
+whole export keeps them). Three commits, named in the survey's "Slice 20c": f744fcb55 (typeck.ae, shared: under ba125a5e9's
+`*strict-params*` a parameter's clause holds by the parameter environment or by a blanket impl whose clauses hold; str::pattern's
+next_match and into_searcher built again; the main agent's ee2c88449 is the same fix, the merge keeps one), b6640aef4 (mono.ae,
+shared: type-id-hash of TyKind::Dynamic; TypeId::of::<Box<dyn Any + Send>> equal to std's IR's bytes), 44175fed9
+(lib-unit-iface-extra.txt: fmt/builders.rs, for an --add's debug_tuple_field2_finish). threads.rs' absent items: the defs' census
+taken over the five default samples and threads.rs adds 3 alloc and 3 core items; with them every one of 600g's 17 is equal.
+One measure (core 932/937 L2, 277/278 items; alloc 378/379, 28/28; 6,361 own; the 74 cases 235,312 -> 234,664 rustc's
+defines). Sources: rustc-1.99.1-src's rustc_type_ir/src/ty_kind.rs (TyKind's order), predicate.rs (ExistentialPredicate,
+ExistentialTraitRef), binder.rs (Binder's fields), rustc_middle/src/ty/impls_ty.rs (a List's Fingerprint), rustc_span/src/def_id.rs;
+library/core/src/str/pattern.rs, fmt/mod.rs, fmt/builders.rs; std's IR (std-sgn) for the TypeId bytes.
+
+Why: the brief's order: the str::pattern regression, the left list, 600g's absent items. The left list's other rows are equal
+after the merge with no change (measured, not probed one by one).
+
+Alternatives considered: for the strict check, dropping *strict-params* for clauses whose trait has a blanket impl (would bring
+back gimli's `<&mut Self as Iterator>::find`); for the absent items, recording their keys in lib-unit-CRATE-keys.txt (exported
+but not items: nothing in the units calls them), so the census over threads.rs is the way, left to the main agent (it changes
+every crate's defs). For the TypeId of a dyn with several auto traits, rustc's stable_cmp orders them by DefPathHash; only one
+was checked against rustc. No gate.
