@@ -29294,3 +29294,51 @@ jar-manifest-1201 merged on top of j2g-method-refuse-1201.
   `work/antlr-g1-1201m`. The demo records the pass in its `plan/G1.md` §13 (`44a01bb`, branch g1i).
 
 Jobs 3 (SleighCompile) and 4 (Ghidra's tests) are queued on next 8ce0c4174, with j2g-cut-world-1201's fix in.
+
+## 2026-12-01 — RISC-V (riscv64) assembly as a crop: a survey (riscv-survey-1201)
+
+The user's request of 2026-12-01 (through the main session), with the framing "RISC-V is nice, but we do not have real hardware
+for now not even soon, it may have theoretical value though": a design document, no implementation, for RISC-V's 64-bit assembly
+as a new crop. Written as doc/asm/RISCV64-SURVEY.md on branch `riscv-survey-1201` from `mac/next` ba2910069, with one AGENDA line
+under "Open" beside MLIR's. Nothing under `arbace/`, `go/`, `bin/`, `tools/`, `asm/` or `test/` changed; no Arbace executable built
+or run, no lock, nothing installed, cloned or downloaded. One cross-build of a Go hello for linux/riscv64 was refused by the
+session's permissions and is marked "to verify" (P6).
+
+- Sources: `llvm-project-23.1.5.src.tar.xz` (test/asm/corpora.edn's `:llvmorg-23.1.5`, SHA-256 fb50b1ea...), listed whole and its
+  RISC-V parts extracted into the worktree's `.tmp/rv/`: `llvm/lib/Target/RISCV` (93 `.td`, AsmParser, Disassembler, MCTargetDesc,
+  RISCVProfiles.td), `llvm/test/MC/RISCV`, `llvm/test/MC/Disassembler/RISCV`, `lld/ELF/Arch/RISCV.cpp`, `lld/test/ELF/riscv*`,
+  `ELFRelocs/RISCV.def`, `clang/lib/Basic/Targets/RISCV.h`, clang's `isSignedCharDefault`; musl 1.2.6's 38 riscv64 files
+  (`:musl-1.2.6`); gcc 15.2.0's `gcc.target/riscv` in the main checkout's `.tmp/repr-c` (counted); TamaGo's go1.27.1
+  (`cmd/internal/obj/riscv`, `cmd/link/internal/riscv64`, `cmd/asm` testdata, `cmd/vendor/golang.org/x/arch/riscv64/riscv64asm`,
+  the runtime's riscv64 files, `internal/buildcfg`); the TamaGo module v1.27.1's riscv64, soc/sifive and board/qemu/sifive_u; the
+  host read only (`apk info`, `apk search --no-network`, `/etc/apk/world`). The host's llvm-tblgen 23.1.6 `--dump-json` over
+  RISCV.td once (43 s, 11.7 GB peak, 245,043 records) for the instruction counts.
+- Numbers: 3,122 encodable instruction records (2,150 standard, 972 vendor; 113 compressed, 25 of 6 bytes); RV64GC 271 (39
+  compressed), with B 311, with V 898, RVA23U64 about 1,048, V alone 627; 415 aliases, 147 CompressPats, 268 extensions, 579 CSR
+  names; 58 standard relocations (x86-64 44, AArch64 235). MC/RISCV 604 files, 66,815 lines, 7,617 stated encodings, 4,021 error
+  lines, 316 object tests, 143 vendor files; Disassembler/RISCV 1,565 byte strings; lld 53 riscv tests (13 relaxation); musl 12
+  `.s`/`.S` (311 lines); Go 47 riscv64 `.s` (8,902 lines), `riscv64.s` 1,802 stated encodings, 1,030 errors; gcc.target/riscv 5,597
+  files, 1,084 run tests (1,012 vector), 626 check-function-bodies files.
+- The host: llvm-mc/objdump/readelf/tblgen 23.1.6 with riscv64, ld.lld 23.1.6, GNU riscv-none-elf binutils 2.45.1, gcc 16.2.0 and
+  newlib (bare metal, from `gcc-cross-embedded`); no qemu-riscv64, qemu-system-riscv64, Spike, OpenSBI or riscv64 kernel (Alpine
+  offers qemu-riscv64 and qemu-system-riscv64 11.1.3 and spike 1.1.0). No RISC-V machine anywhere.
+- Probes: musl's 12 files by llvm-mc and riscv-none-elf-as, `.text` equal on 10 (`li`'s materialization, addi against addiw; a
+  branch to a global symbol relaxed in the assembler by llvm-mc and left under R_RISCV_BRANCH by gas); a static program linked by
+  ld.lld, its `call` relaxed to `jal` (30 to 26 bytes), not runnable here.
+- Findings: riscv64 Linux uses the generic system-call table (arm64's), so emu's table serves rv64i; Go's riscv64 assembler is
+  already forms in tamago/cmd; the new mechanisms are the compressed encoding, the ISA string as the reader's state, expanding
+  pseudos and above all linker relaxation (the linker deletes bytes). Without a machine eval is judged only by stated verdicts
+  (synthetic programs, torture packs, Go's `$GOROOT/test` built by TamaGo's go against `.out` and gc's runs, Go's tools on rv64i
+  against their amd64-hosted bytes) and by the agreement of independent descriptions (LLVM's .td, riscv-opcodes through riscv64asm,
+  Go's obj/riscv); silicon agreement on unstated behaviour, RVWMO, the kernel's ABI and performance stay unproven (§8.2).
+- Recommended shape: its own crop `:asm-riscv64` in repr/asm's family; RV64GC for eval and AOT, every standard extension for read,
+  print and encoding; vendor extensions at RV4's end, V after the row. Plan RV0-RV9 about 29-52 working days (read and print
+  RV0-RV4 11-19, no machine needed); optional RV10 V, RV11 RVA22/23 scalars, RV12 the oracle tier's emulators, RV13 rv64i's system
+  mode for a TamaGo/riscv64 guest. A riscv64 C target estimated at 6-12 days, outside the crop.
+- Alternatives weighed: a third architecture inside an existing asm crop's row; entering the scores at RV1 (arm64's AX10 path,
+  before the goal); qemu-riscv64 at check time as the CPU's stand-in (ARS33's precedent, no independence cost, but with no
+  hardware it would become the definition of RISC-V for unstated cases); riscv-opcodes as the table's primary source; never
+  relaxing in the linker.
+- Open for the user: RVS1-RVS21, first RVS21 (recommended (a): parked as MLIR is, with RV0-RV4 the cheap start if wanted), RVS1-RVS3
+  (the crop, entering the scores only at RV9, the first subset), RVS6-RVS7 (eval's judge with no machine; QEMU or Spike only at the
+  oracle tier and only with the user's approval of the packages), RVS10 (relaxation), RVS12-RVS13 (packs, fetches).

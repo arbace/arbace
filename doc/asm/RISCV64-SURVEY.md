@@ -1,0 +1,746 @@
+# RISC-V (riscv64) assembly as a crop: survey and plan
+
+Status: survey and plan, 2026-12-01, at the user's request: RISC-V's 64-bit assembly language as a new crop, read, eval, AOT and
+print, beside the two assembly crops (`:asm-amd64`, `:asm-arm64`). This is a design document only. No code under `arbace/`, `go/`,
+`bin/`, `tools/`, `asm/` or `test/` changed. The only files written are this one, a journal entry and one AGENDA line. Nothing here is
+adopted: the decisions are the user's, as proposals RVS1-RVS21 (§15). The milestones are RV0-RV9 (§14), with four optional ones.
+
+The user's framing (2026-12-01): "RISC-V is nice, but we do not have real hardware for now not even soon, it may have theoretical
+value though." §1 and §8 say plainly what a crop with no RISC-V machine can prove and what it cannot. §13 says what the user would get
+for the effort.
+
+Base: branch `riscv-survey-1201` from `mac/next` `ba2910069`. The work was reading and light counting:
+
+- this repo's doc/asm/AMD64-SURVEY.md (with "As built: AX10"), doc/asm/ARM64-SURVEY.md, doc/asm/SPEC.md, doc/mlir/MLIR-SURVEY.md (the
+  model), doc/CROPS-SCORE.md, `test/crops/{crops,independence,scores}.edn`, `test/gate/crops/asm.edn`, `test/asm/corpora.edn`,
+  `arbace/asm/tablegen.ae`, `go/arbace/emu/arm64.ae`, `c/target/abi.edn`;
+- the pinned `llvm-project-23.1.5.src.tar.xz` (`test/asm/corpora.edn`'s `:llvmorg-23.1.5`, SHA-256 `fb50b1ea...`), listed whole
+  (197,239 entries) and its RISC-V parts extracted into the worktree's `.tmp/rv/` (14 MB): `llvm/lib/Target/RISCV`,
+  `llvm/test/MC/RISCV`, `llvm/test/MC/Disassembler/RISCV`, `lld/ELF/Arch/RISCV.cpp`, `lld/test/ELF/riscv*`,
+  `llvm/include/llvm/BinaryFormat/ELFRelocs/RISCV.def`, `clang/lib/Basic/Targets/RISCV.h`, the target-independent `.td`;
+- the pinned musl 1.2.6 tarball's riscv64 files (38), and gcc 15.2.0's `gcc.target/riscv` already extracted in the main checkout
+  (`.tmp/repr-c/gcc-15.2.0`);
+- TamaGo's go1.27.1 tree (`/root/tamago-go`, pinned by `seed/goroot.sha256`) and the TamaGo module v1.27.1 in the module cache, read
+  in place;
+- the host, read only: `apk info`, `apk search --no-network`, `/usr/lib/llvm23/bin`, `/usr/bin`;
+- six probes of seconds each (§3), and one run of the host's `llvm-tblgen` 23.1.6 `--dump-json` over `RISCVInstrInfo`'s records
+  (43 s, **11.7 GB peak**: heavier than the brief's "nothing heavy" meant; it is recorded so that nobody repeats it, §11).
+
+No Arbace executable was built or run, no Go program was built (one cross-build of a Go hello for linux/riscv64 was attempted and
+refused by the session's permissions: §3's P6 is therefore marked **to verify**), no lock was taken, nothing was installed, cloned or
+downloaded. A count from a heuristic is marked **approximate**. A fact read from memory and not from the tarball or the host is marked
+**to verify**.
+
+Words used throughout:
+
+- **RISC-V forms**: RISC-V assembly text as Arbace's assembly forms (doc/asm/SPEC.md's frame: `asm/unit`, items, `:full`'s layer),
+  with RISC-V's instructions, operands and directives (§4).
+- **repr/asm**: the bridge, `bin/repr-asm --arch riscv64 read|print|roundtrip|encode-check|...`, the same tool family as amd64's and
+  arm64's (SH1/AS1).
+- **rv64i**: the evaluator, a user-mode interpreter of riscv64 Linux programs on `go/arbace/emu`, as x86i and a64i are (the name is
+  RVS18's: it clashes with the ISA's base name RV64I, which this document always writes in capitals).
+- **RV64GC**: RV64I with M, A, F, D, C, Zicsr and Zifencei; in LLVM's profile table the extensions of **RVA20U64**
+  (`llvm/lib/Target/RISCV/RISCVProfiles.td`: I, M, A, F, D, C, Zicsr, Zicntr, Ziccif, Ziccrse, Ziccamoa, Zicclsm, Za128rs).
+- **The machine**: a RISC-V CPU running an executable natively. **There is none**: not on this host, not on the Mac, not planned.
+- **Own verdict**: a test's verdict that no toolchain made (the user's ruling of 2026-11-07): a stated encoding, a stated text or
+  message, an exit status, an expected output written in the test.
+
+Contents: Summary · 1 What parity means without a machine · 2 RISC-V, precisely · 3 The host, the sources and the probes · 4 Read and
+print · 5 AOT: the encoder, the objects and the linker's relaxation · 6 eval: rv64i · 7 The corpora · 8 The judges and what they
+cannot prove · 9 Independence and the oracle tier · 10 Relations to the rest of Arbace · 11 Layout, keys, row, gate and budget ·
+12 The standing goal and when the crop enters the scores · 13 What the effort buys · 14 Plan (RV0-RV9) · 15 Proposals (RVS1-RVS21) ·
+16 What to decide first · 17 Risks · 18 Sources · Appendix A: the scratch.
+
+## Summary
+
+- **Most of the machinery carries over.** The assembly crops' frame is architecture-neutral: the lexer and GNU's directive language
+  (`arbace.repr.asm.{lex,gnu,full}`), Arbace's TableGen (`arbace.asm.tablegen`, which already reads LLVM's X86 and AArch64 `.td`),
+  the ELF writer and reader and the static linker (`arbace.asm.{elf,obj,link}`), the emulator's frame (`go/arbace/emu`: address
+  space, loader, Linux by name, signals, threads), the judges' readers in `test/reap/main.ae`, the controls and the gate fragment.
+  **riscv64 Linux uses the generic system-call table, arm64's** (`asm-generic/unistd.h`), so emu's `Syscall` table and a64i's kernel
+  needs serve rv64i almost unchanged. Go's own riscv64 assembler is already Arbace forms (`tamago/cmd/go/cmd/internal/obj/riscv`, from
+  the 11,075 lines of `cmd/internal/obj/riscv`), and TamaGo's tree vendors a riscv64 decoder with GNU and Plan 9 printers
+  (`golang.org/x/arch/riscv64/riscv64asm`, 7,040 lines, BSD, generated from riscv-opcodes).
+- **What is new is what x86-64 and arm64 do not exercise**: the **compressed encoding** (16-bit and 32-bit instructions mixed in one
+  stream, 2-byte alignment, the assembler choosing the short form: LLVM's 147 `CompressPat` records), the **modular ISA** (an
+  extension string on the command line, in `.option arch`, in `.attribute arch` and in mapping symbols decides what the reader
+  accepts), **pseudo-instructions that materialize constants** (`li` up to eight instructions, `la`, `call`, `tail`), and above all
+  **linker relaxation**: the assembler marks relaxable sequences (`R_RISCV_RELAX`), pads alignment with NOPs the linker removes
+  (`R_RISCV_ALIGN`), writes label differences as relocation pairs (`R_RISCV_ADD*`/`SUB*`, `SET_ULEB128`/`SUB_ULEB128`), and the
+  linker **deletes bytes** and moves every symbol and relocation after them. Neither existing crop's linker ever shrinks code.
+- **The tests state their own verdicts** (§7): `llvm/test/MC/RISCV` holds 604 test files (66,815 lines), **7,617 stated encodings**,
+  4,021 `error:` lines and about 32,000 `CHECK` lines (approximate); `MC/Disassembler/RISCV` 1,565 byte strings with their texts;
+  lld's 53 riscv tests (13 of relaxation) state the linked bytes' disassembly; Go's `riscv64.s` states 1,802 encodings and its two
+  error files 1,030 errors. Read, print and AOT's encoding and linking can therefore be judged **with no host toolchain and no
+  machine**, exactly as the other assembly crops are.
+- **eval without a machine** (§6, §8): rv64i, Arbace's own interpreter of RV64GC, judged only by stated verdicts: synthetic programs
+  with stated exit statuses, gcc's torture as riscv64 assembly packs (their `abort`/exit 0), and **Go's `$GOROOT/test` programs built
+  for linux/riscv64 by TamaGo's go** (the 1,178 programs a64i runs; `.out` files and gc's recorded runs, gc being TamaGo's pinned go,
+  judge 1), plus Go's own tools run on rv64i (`compile`'s objects byte for byte equal to the amd64-hosted `compile`'s, a deterministic
+  cross-architecture check). A second implementation can be added by hand at the oracle tier (QEMU user mode or Spike, both packaged by
+  Alpine, neither installed: RVS6, RVS7).
+- **What no machine means** (§8): the crop proves that Arbace reads, writes, encodes, links and runs RISC-V code **as the tests' authors
+  and the specification's tables state it**, and that Arbace's several descriptions of the ISA agree with each other (LLVM's `.td`,
+  riscv-opcodes through Go's decoder, Go's encoder). It cannot prove agreement with silicon where nothing is stated: implementation-
+  defined behaviour (misaligned accesses, the vector unit's agnostic policies, NaN and counter details), the RVWMO memory model under
+  real concurrency, Linux kernel behaviour (signal frames, `riscv_hwprobe`, auxv), and performance.
+- **The host** (§3.1): LLVM 23.1.6's `llvm-mc`, `llvm-objdump`, `llvm-readelf` and `llvm-tblgen` with riscv32/riscv64 registered;
+  `ld.lld` (lld23) with RISC-V relaxation; GNU's **riscv-none-elf** binutils 2.45.1, gcc 16.2.0 and newlib (bare-metal, from
+  `gcc-cross-embedded`, rv64imafdc/lp64d among the multilibs); **no qemu-riscv64, no qemu-system-riscv64, no Spike, no OpenSBI, no
+  Linux kernel image** (Alpine offers qemu-riscv64 11.1.3, qemu-system-riscv64 11.1.3 and spike 1.1.0 by package).
+- **Recommended shape** (RVS1-RVS3): its own crop `:asm-riscv64`, a REAP row of its own in the assembly tool family (as arm64's: one
+  tool, one row per architecture); the first row RV64GC for all four cells, with read, print and encoding over every standard
+  extension LLVM's table describes (table-driven, nearly free), vendor extensions recorded later and V (the vector extension, 627
+  records) after the row.
+- **Plan: RV0-RV9, about 30 to 50 working days** to a full row (§14), read and print first (RV0-RV4, about 12-20, none of which needs
+  any machine). Optional: V (RV10, 10-18), the RVA22 and RVA23 scalar extensions in rv64i (RV11, 2-4), the oracle tier's emulators
+  (RV12, 2-4, with the user's approval of the packages), rv64i's system mode running a TamaGo/riscv64 guest (RV13, 10-20, theoretical).
+  arm64's calibration: estimated at 40-66 working days, its AR1-AR10 were built in two calendar days and AR24 in nine, by parallel
+  agents; RISC-V reuses that frame.
+- **The standing goal**: like MLIR (MLS2 (a)), the crop should enter `test/reap/cells.edn` and `test/crops/crops.edn` only at RV9,
+  scored apart on its branch line until then (RVS2 (a); §12).
+
+## 1. What parity means without a machine
+
+The rule of the assembly crops (doc/asm/AMD64-SURVEY.md §1, doc/asm/ARM64-SURVEY.md §1): the subject is the assembly text, any
+producer's; the reference is the assembler's and the machine's reading of it, stated by the tests wherever they can. For x86-64 the
+CPU is on this host; for arm64 the Mac's M2 is a real CPU and qemu-aarch64 its stand-in here (ARS33; audit 344's DECISION 4 (a)). For
+RISC-V **there is no machine at all**: the reference is the tests' stated verdicts and the agreement of independent descriptions.
+
+| cell | in Arbace (proposed) | corpus | own verdict | oracle tier (by hand, records) |
+|---|---|---|---|---|
+| **riscv64 read** | repr/asm `read` (GNU syntax, Go's Plan 9 syntax), the assembler's checks under an ISA string (an instruction of a disabled extension rejected with LLVM's message) | MC/RISCV, Disassembler/RISCV's texts, musl's 12 `.s`/`.S`, Go's 47 riscv64 `.s` and three testdata files, gcc's packs | the forms read again equal; each stated encoding met; each rejected line rejected with its stated message | llvm-mc 23.1.6 and riscv-none-elf-as 2.45.1 accept and reject the same files |
+| **riscv64 eval** | rv64i: the forms laid out by Arbace's assembler and linker, run at user level, Linux by name | synthetic programs, gcc's torture packs, Go's `$GOROOT/test` built for linux/riscv64, Go's tools | exit status and stated output; gc's recorded runs; the tools' outputs equal to their amd64-hosted runs | QEMU user mode or Spike (not installed; RVS6, RVS7) |
+| **riscv64 AOT** | Arbace's encoder, ELF writer and static linker with relaxation: objects and executables; the executables' bytes decoded and run by rv64i | MC/RISCV's object tests, lld's riscv tests, every eval program | the stated encodings in the object's bytes; the object tests' and lld's tests' CHECK lines over Arbace's ELF reader; the run's own verdict | llvm-mc's objects and ld.lld's executables, section by section |
+| **riscv64 print** | repr/asm `print`: canonical (LLVM's spelling, aliases on or off), `:full` | every read corpus | `:full` byte for byte; the CHECK texts; the print read again to the same forms and encodings | llvm-mc's canonical text |
+
+linux/riscv64 for eval and AOT (ELF, the LP64D psABI, Linux's generic system calls). Read and print take RV32 too (MC's `rv32*`
+files), as amd64's take 32-bit and 16-bit code; rv64i runs RV64 only.
+
+**What differs from the other assembly crops.** The CPU judge (x86-64's runs and lockstep; arm64's runs on the Mac and on qemu-aarch64)
+has no RISC-V counterpart. What replaces it is weaker for programs that state nothing, and no weaker for everything that states its
+verdict, which is nearly all of read, print and AOT and, by the choice of corpora (§7.3), all of eval. §8 lists what stays unproven.
+
+## 2. RISC-V, precisely
+
+### 2.1 The ISA as LLVM describes it
+
+`llvm/lib/Target/RISCV` holds 93 `.td` files (59,406 lines, 2.5 MB; X86's are 4.2 MB, AArch64's 5.1 MB). Read by llvm-tblgen they make
+245,043 records, most of them codegen's vector pseudos (§11's memory). The encodable instructions (Instruction records not pseudo, not
+codegen-only, with an assembly string), counted from llvm-tblgen's JSON by `.tmp/scripts/insts.py` and `profiles.py` (Appendix A):
+
+| set | instruction records | of which compressed |
+|---|---:|---:|
+| all, RV32 and RV64 | 3,122 (sizes: 2,984 of 4 bytes, 113 of 2, 25 of 6) | 113 |
+| standard extensions | 2,150 | |
+| vendor extensions (Xqci, XCV, XTHead, XSf, XAndes, XMIPS, ...) | 972 | |
+| RV64GC (RVA20U64's instructions) | 271 | 39 |
+| RV64GC with B (Zba, Zbb, Zbs: RVA22U64's instruction core) | 311 | 39 |
+| RV64GC with V | 898 | 39 |
+| RVA23U64 (approximate: the profile's extensions mapped to LLVM's predicates by hand) | 1,048 | 59 |
+| V alone (`HasVInstructions`, `AnyF`, `I64`) | 627 | |
+
+LLVM counts each A-extension ordering as its own record (`amoadd.w`, `.aq`, `.rl`, `.aqrl`): RV64GC's 271 records are about 160
+mnemonics. Beside them: 415 `InstAlias` records (the canonical printer's aliases: `mv`, `li`, `ret`, `beqz`, ...), 147 `CompressPat`
+records (the compression and decompression mapping, from which LLVM generates both the compressor and the uncompressor), 268
+`RISCVExtension` records with their versions and descriptions (the reader's messages quote them: "instruction requires the
+following: 'V' (Vector Extension for Application Processors), ..."), 11 profiles, 579 `SysReg` records (CSR names), 54 processor
+models.
+
+Compared with the other two: RV64GC is small (x86-64's table runs to about 1,500 mnemonics with AVX-512; arm64's base and NEON to
+several hundred), regular (six base formats, R, I, S, B, U, J, and nine compressed ones), with no condition flags. The cost moves
+from breadth to the mechanisms of §2.3.
+
+### 2.2 The profiles (from `RISCVProfiles.td`, the tarball's)
+
+- **RVA20U64**: I, M, A, F, D, C, Zicsr, Zicntr, Ziccif, Ziccrse, Ziccamoa, Zicclsm, Za128rs. Go's default (`GORISCV64=rva20u64`,
+  `cmd/internal/obj/riscv/doc.go`).
+- **RVA22U64**: RVA20U64's base with Za64rs, Zihpm, Zihintpause, B (Zba, Zbb, Zbs), Zic64b, Zicbom, Zicbop, Zicboz, Zfhmin, Zkt.
+- **RVA23U64**: RVA22U64 with **V**, Zvfhmin, Zvbb, Zvkt, Zihintntl, Zicond, Zimop, Zcmop, Zcb, Zfa, Zawrs, Supm. RVA23S64 adds the
+  supervisor's Svnapot, Sstc, Sscofpmf, Ssnpm, Ssu64xl and Sha (the hypervisor).
+- Go builds for all three (`GORISCV64=rva20u64|rva22u64|rva23u64`, `internal/buildcfg/cfg.go`), and with rva23u64 five of its
+  runtime's and crypto's assembly files take vector paths (`hasV`: `internal/bytealg/{equal,indexbyte,compare}_riscv64.s`,
+  `internal/chacha8rand`, `crypto/internal/fips140/subtle`).
+
+### 2.3 The mechanisms the other crops do not exercise
+
+1. **The compressed encoding (C, Zca, Zcb, Zcd, ...).** A 16-bit instruction is a short form of a 32-bit one. The assembler, when C is
+   enabled, chooses the short form whenever the operands fit (llvm-mc's `RISCVMCCodeEmitter` through the generated compressor); the
+   disassembler reads 16-, 32- and 48-bit lengths from the low bits. The encoder's choice is visible in every stated encoding. Go 1.27's
+   assembler compresses automatically too (`doc.go`, "Compressed instructions"; `-d=compressinstructions=0` disables it).
+2. **The modular ISA in the text.** `-mattr`/`-march`, `.option arch, +zba`, `.option push/pop`, `.option rvc/norvc`, `.attribute arch,
+   "rv64i2p1_m2p0..."` and the mapping symbols (`$x<isa>`, `$d`) change what the reader accepts mid-file, and the ELF writer records
+   them (`.riscv.attributes`, e_flags' RVC, float ABI and TSO bits). A probe's attribute (P5) reads
+   `rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0_zca1p0_zcd1p0`.
+3. **Pseudo-instructions that expand.** `li` materializes a 64-bit constant in up to eight instructions (LLVM's `RISCVMatInt.cpp`,
+   630 lines: the expansion is the assembler's choice, and gas and llvm-mc choose differently, P2); `la`/`lla`, `call`/`tail` (an
+   `auipc`+`jalr` pair under one relocation), `%hi`/`%lo`/`%pcrel_hi`/`%pcrel_lo` (whose `%pcrel_lo` names the *label of the auipc*,
+   not the symbol), branch relaxation in the assembler (a conditional branch to an unknown or far target becomes an inverted branch
+   over a `j`, P2).
+4. **Linker relaxation.** 58 standard relocations (`ELFRelocs/RISCV.def`, plus 64 vendor and custom numbers; x86-64 has 44, AArch64
+   235). With relaxation the object is not final: `R_RISCV_RELAX` beside `CALL_PLT`, `PCREL_HI20`/`LO12`, `HI20`/`LO12`, `TPREL_*`,
+   `TLSDESC_*` lets the linker shorten `auipc`+`jalr` to `jal` (or `c.j`), `lui`+`addi` to a `gp`-relative access, drop TLS
+   sequences; `R_RISCV_ALIGN` marks NOP padding the linker shrinks to the real alignment; label differences become
+   `ADD8/16/32/64`+`SUB*` pairs and `SET_ULEB128`+`SUB_ULEB128` (DWARF, `.eh_frame`'s `DW_CFA_advance_loc`) because the distance is
+   only known after relaxation. The linker iterates to a fixed point, deleting bytes and adjusting every later symbol, relocation
+   and size (lld's `lld/ELF/Arch/RISCV.cpp`, 1,640 lines, 87 lines mentioning relaxation). The probe P4 links a three-instruction
+   `call` into a `jal` (text 30 to 26 bytes).
+5. **Floating point's state.** NaN-boxing of narrower values in wider registers, the rounding mode in every instruction's `rm` field
+   (`dyn` reads `frm`), `fflags` accrued, the canonical NaN. Specified, small, unlike x87.
+6. **The vector extension (V).** Vector-length agnostic: `vsetvli` sets `vl` and `vtype` (SEW, LMUL, the tail and mask policies), and
+   the code must work for any VLEN. arm64's SVE is the same idea, and a64i does not run it (the M2 has no SVE). The tail- and
+   mask-agnostic policies allow an implementation either to keep or to fill with ones: a test that observes them has no single
+   verdict.
+7. **The privileged ISA is small and open.** M, S and U modes, the CSRs, Sv39/Sv48 paging, traps, CLINT and PLIC: a system-mode
+   emulator is a modest step (RV13), unlike x86's or arm64's system architectures.
+
+## 3. The host, the sources and the probes
+
+### 3.1 The host (read only, 2026-12-01)
+
+- LLVM 23.1.6 (`llvm23-23.1.6-r0`) in `/usr/lib/llvm23/bin`: `llvm-mc --version` lists riscv32, riscv32be, riscv64 and riscv64be;
+  `llvm-objdump`, `llvm-readelf`, `llvm-readobj`, `llvm-objcopy`, `llvm-tblgen`, `FileCheck`, `not`, `split-file`, `lit`. clang 23.
+- `ld.lld` (lld23 23.1.5-r0 in `/etc/apk/world`, `ld.lld --version` LLD 23.1.6): links riscv64 and relaxes.
+- GNU's riscv-none-elf toolchain through `gcc-cross-embedded` (in `/etc/apk/world`): `binutils-riscv-none-elf-2.45.1-r0`
+  (`riscv-none-elf-as`, `-ld`, `-objdump`, ...), `gcc-riscv-none-elf-16.2.0-r0`, `newlib-riscv-none-elf-4.6.0.20260123-r0`; multilibs
+  from rv32e to rv64imafdc_zicsr_zmmul_zaamo_zalrsc_zca_zcd/lp64d. Bare metal (newlib), not Linux: it assembles and links, it does not
+  build Linux programs against musl. GPL: run only, never read for porting.
+- Emulators: `qemu-aarch64`, `qemu-system-aarch64` 11.1.3. **No riscv64 emulator, no Spike, no OpenSBI firmware** in
+  `/usr/share/qemu`, no riscv64 Linux kernel image. Alpine's index (`apk search --no-network`) offers `qemu-riscv64-11.1.3-r1`,
+  `qemu-system-riscv64-11.1.3-r1`, `spike-1.1.0-r0`, `binutils-riscv64-2.45.1-r1` (GNU binutils for riscv64 Linux),
+  `picolibc-riscv-none-elf`, `g++-riscv-none-elf`; no riscv-pk (Spike's proxy kernel) and no riscv64-linux-musl gcc was found.
+- TamaGo's go1.27.1 (`/root/tamago-go`, not a host toolchain): `GOARCH=riscv64` for linux and for `GOOS=tamago` (its runtime has
+  `rt0_tamago_riscv64.s`, `os_tamago_riscv64.go`, `sys_tamago_riscv64.s`).
+- **No RISC-V machine anywhere**: this host is amd64, the Mac is arm64.
+
+### 3.2 Sources (pinned, offline)
+
+- `llvm-project-23.1.5.src.tar.xz` (§18): RISC-V's `.td`, `AsmParser/RISCVAsmParser.cpp` (4,633 lines),
+  `Disassembler/RISCVDisassembler.cpp` (728), `MCTargetDesc/` (5,137: `RISCVAsmBackend.cpp` 1,044 with the fixups and relaxation,
+  `RISCVMCCodeEmitter.cpp` 997, `RISCVMatInt.cpp` 630, `RISCVInstPrinter.cpp` 400, `RISCVELFStreamer.cpp` 306), `RISCVProfiles.td`,
+  `RISCVFeatures.td`, `lld/ELF/Arch/RISCV.cpp` (1,640), `ELFRelocs/RISCV.def`; the tests of §7.
+- musl 1.2.6 (`:musl-1.2.6`): `arch/riscv64/` (13 headers: `bits/signal.h`'s `mcontext_t` and `__riscv_mc_fp_state`,
+  `syscall_arch.h`, `crt_arch.h`, `reloc.h`, `atomic_arch.h`, ...) and 12 assembly files (311 lines: `clone`, `syscall_cp`, `vfork`,
+  `setjmp`, `longjmp`, `sigsetjmp`, `restore`, `__set_thread_area`, `__unmapself`, `dlsym`, `tlsdesc`, `fenv.S`).
+- gcc 15.2.0 (`:gcc-15.2.0`): `gcc.target/riscv`, 5,597 files, 3,603 under `rvv/`, 1,084 `dg-do run` (1,012 of them vector),
+  626 `check-function-bodies` files with 15,977 `**` body lines (310 of the files vector). GPL test data: read as data, never ported.
+- TamaGo's go1.27.1: `cmd/internal/obj/riscv` (11,075 lines with tests; as forms in `tamago/cmd/go/cmd/internal/obj/riscv`),
+  `cmd/link/internal/riscv64` (778 lines in `asm.go`; as forms), `cmd/asm/internal/arch/riscv64.go` (as forms),
+  `cmd/vendor/golang.org/x/arch/riscv64/riscv64asm` (7,040 lines: `decode.go`, `gnu.go`, `plan9x.go`, `tables.go` generated "by 'go
+  run ../riscv64spec riscv-opcodes'", `vector.go`, `csr_string.go`; not yet forms), 47 `*_riscv64.s` files outside testdata (8,902
+  lines), `cmd/asm/internal/asm/testdata/riscv64{,error,validation}.s` (2,191, 460, 605 lines), `runtime/defs_linux_riscv64.go` and
+  `signal_linux_riscv64.go` (the Linux ABI as Go states it), `$GOROOT/test` (the programs a64i's goroot check runs; `test/codegen`'s
+  278 `riscv64:` asmcheck lines in 10 files, a compiler's checks, not this crop's).
+- The TamaGo module v1.27.1 (module cache): `riscv64/` (exception, irq, pmp, smp, timer, features), `soc/sifive/{fu540,clint,uart,
+  physicalfilter}`, `board/qemu/sifive_u` ("the QEMU sifive_u emulated machine configured with a single U54 core"), `board/milkv/vega`,
+  `board/nuclei/eval_soc`, `board/aifoundry/{sys_emu,erbium_emu}`, `user/linux/syscall_riscv64.s`. `tamago/goos/` converts the
+  architecture-neutral packages and amd64's and arm64's, not `riscv64/` (GPS32's rule: what go build builds for the architecture).
+
+### 3.3 Prior art (licences checked where on the host; else to verify)
+
+| project | what | relevance | licence | use |
+|---|---|---|---|---|
+| **LLVM's RISCV target** (`.td`, AsmParser, MCTargetDesc, Disassembler) and **lld's `Arch/RISCV.cpp`** | the reference assembler's semantics, the table, the compressor, the fixups, the relaxation | the table through Arbace's TableGen; the rest read rule for rule | Apache-2.0 WITH LLVM-exception (in LICENSE.md) | table, reference, port where needed |
+| **Go's `cmd/internal/obj/riscv`, `cmd/link/internal/riscv64`** | Go's riscv64 assembler and linker (Plan 9 syntax, automatic compression, its own instruction choices) | the Plan 9 reader's encoder, a second encoder to cross-check | BSD-3 (Go's, in LICENSE.md) | already forms (`tamago/cmd`) |
+| **`riscv64asm`** (`golang.org/x/arch`, in TamaGo's `cmd/vendor`) | a decoder generated from riscv-opcodes, GNU and Plan 9 printers | an independent second decoder (another machine-readable source than LLVM's) | BSD-3 | convert by repr/go (as AX5 planned x86asm) |
+| **riscv-opcodes** (`riscv/riscv-opcodes`) | the ISA's encodings, machine-readable, the source of riscv64asm's tables | a third description | BSD-3 (to verify) | fetch (RVS13), or through riscv64asm |
+| **Sail RISC-V** (`riscv/sail-riscv`) | the formal, executable specification; the golden model of the architecture tests | the semantics' statement for floats, CSRs, traps; read, not run | BSD-2 (to verify) | reference (fetch) |
+| **Spike** (`riscv-software-src/riscv-isa-sim`) | the reference ISA simulator; `--log-commits` traces | an oracle-tier second implementation, bare-metal (HTIF) | BSD-3 (to verify) | run by hand (Alpine `spike-1.1.0`) |
+| **riscv-tests** (`riscv-software-src/riscv-tests`) | self-checking ISA tests (`RVTEST_PASS`/`FAIL` through `tohost`) | own verdicts for rv64i's breadth, once an env header maps PASS/FAIL to a Linux exit (to verify) | BSD-3 (to verify) | fetch (RVS13) |
+| **riscv-arch-test** (ACT) | the architecture compliance tests, signatures against Sail's references | a recorded reference (0.5) | Apache-2.0 / BSD-3 (to verify) | fetch, later |
+| **QEMU** (`linux-user`, `target/riscv`) | an emulator, user and system mode, with a gdbstub | an oracle-tier stand-in for the absent CPU | GPL-2.0 | run only (RVS6), never read for porting |
+| **GNU binutils** (`gas/config/tc-riscv.c`, `bfd/elfnn-riscv.c`) | the other assembler and linker | run only | GPL-3.0-or-later | oracle tier (riscv-none-elf-as is installed) |
+| **The psABI** (`riscv-non-isa/riscv-elf-psabi-doc`) | calling convention, relocations, relaxation's rules | the text the relocations and the C target follow | CC-BY-4.0 (to verify) | reference (fetch, or read through LLVM's and Go's sources) |
+
+### 3.4 The probes (seconds each, in the worktree's `.tmp/rv/probe/`)
+
+- **P1, llvm-mc against gas on musl**: musl's 12 riscv64 files (`.S` through clang's preprocessor), `llvm-mc -triple=riscv64
+  -mattr=+m,+a,+f,+d,+c` against `riscv-none-elf-as -march=rv64gc -mabi=lp64d`: the `.text` bytes equal on **10 of 12**.
+- **P2, where they differ**: `process/riscv64/vfork.s`: `li a0, 0x4111` is `lui`+`addi` for llvm-mc, `lui`+`addiw` for gas (both
+  correct on RV64: two materializations of one constant), and the `j __syscall_ret` under `R_RISCV_JAL` carries different
+  in-place bits (llvm-mc 0, gas -16; RELA relocations make both right after linking). `thread/riscv64/syscall_cp.s`: `bnez t0,
+  __cp_cancel` to a global symbol: llvm-mc relaxes it in the assembler to `beqz +8; j __cp_cancel` (44 bytes), gas keeps the branch
+  under `R_RISCV_BRANCH` (40 bytes) and adds `R_RISCV_RELAX` to the `call`. As on x86-64 (AMD64-SURVEY's P2), **the two reference
+  assemblers disagree on ordinary code**, so the encoder's reference is per corpus (MC's tests: llvm-mc's choices) and gas's choices
+  are a mode, if ever (RVS9).
+- **P3, relaxation in the object**: the same file with `+relax`: `R_RISCV_RELAX` beside the `R_RISCV_JAL`; without it none. llvm-mc's
+  default is no relaxation, gas's is relaxation: the MC tests state the option they use.
+- **P4, a static program linked by ld.lld**: `_start: call f; li a7, 93; ecall` with `f: lla t0, msg; li a0, 42; ret`: with relaxation
+  the `call` becomes `jal` (7 instructions, `.text` 26 bytes), without 8 and 30, `--no-relax` 30. `file`: "ELF 64-bit LSB executable,
+  UCB RISC-V, RVC, double-float ABI". **It cannot be run here.**
+- **P5, the build attributes**: gas's object carries `.riscv.attributes` with `Tag_RISCV_arch` (the string in §2.3); llvm-mc writes
+  the same section (the MC tests `attribute*.s` state it).
+- **P6, Go's linux/riscv64 hello (to verify)**: TamaGo's go cross-builds linux/riscv64 as it does linux/arm64 (4 s for arm64, ARM64
+  survey §3); not run here (the session refused the build). Expected from `doc.go`: compressed instructions throughout, no vector
+  instruction under `rva20u64`, vector paths in `internal/bytealg` under `rva23u64`.
+
+## 4. Read and print
+
+### 4.1 The forms (to settle in doc/asm/SPEC.md, RV1)
+
+The frame is doc/asm/SPEC.md's: `(asm/unit {:arch :riscv64 :syntax :gnu})` (and `:syntax :plan9` for Go's text), one item a line,
+`:full`'s layer. What RISC-V adds:
+
+- **Registers** by architectural number with the spelling kept in `:full`: `(reg x 10)` printed `a0` canonically (`-M numeric`
+  prints `x10`), `(reg f 8)` (`fs0`, `f8`), `(reg v 4)`, the ABI names an alias table (`fp` is `s0`; `-M emit-x8-as-fp`).
+- **Operands**: immediates, `(mem {:base (reg x 11) :disp -2048})` for `-2048(a1)`, relocation operators as forms `(hi sym)`,
+  `(lo sym)`, `(pcrel-hi sym)`, `(pcrel-lo label)`, `(got-pcrel-hi sym)`, `(tprel-hi sym)`, `(tprel-lo sym)`, `(tprel-add sym)`,
+  `(tls-ie-pcrel-hi sym)`, `(tls-gd-pcrel-hi sym)`, `(tlsdesc-* ...)`, rounding modes `(rm rne)`, fence sets `(fence-set rw)`, AMO
+  orderings as part of the mnemonic (`amoadd.w.aqrl`), vector operands (`(vreg 8)`, `v0.t` as `(mask v0)`, `vtype` as
+  `(vtype {:sew 32 :lmul 1 :ta true :ma false})`).
+- **Pseudo-instructions stay as written** at the forms' level (`(li (reg x 10) 0x4111)`), as `call` and `tail` do; their expansion
+  is the encoder's (§5.1). The `.ae` keeps what the author wrote, and the canonical print is LLVM's (pseudo kept where llvm-mc prints
+  it, `-M no-aliases` expanded).
+- **Directives**: GNU's generic set as the other crops have it, with RISC-V's `.option {push, pop, rvc, norvc, relax, norelax, pic,
+  nopic, arch, exact, noexact}`, `.attribute`, `.insn` (raw encodings by format: `insn.s`, `insn_c.s`), `.variant_cc`, `.reloc`.
+- **The ISA string** is the reader's state: the file's (`-mattr`, `-march`, `.attribute arch`), changed by `.option arch` within
+  push/pop scopes. The acceptance of an instruction is a function of the state.
+
+### 4.2 The reader's acceptance and its messages
+
+MC/RISCV states the message of every rejected line it tests (4,021 `error:` lines), LLVM's wording: operand ranges ("immediate must
+be an integer in the range [-2048, 2047]"), the feature list ("instruction requires the following: 'Zbb' (Basic Bit-Manipulation)"),
+pseudo misuse, relocation-operator misuse. The vector tests state, for each instruction, the error without `+v`. The messages come
+from `RISCVAsmParser.cpp`'s diagnostics (generated predicates' `DiagnosticString`s and hand-written ones) and the extensions'
+descriptions in `RISCVFeatures.td` (read by the table, §5.1, as arm64's `showMatchError` messages are read as text, ARS24 (a)).
+
+### 4.3 Print
+
+Canonical (LLVM's `RISCVInstPrinter`: aliases by `InstAlias` priority, `-M no-aliases`, `-M numeric`, hex immediates on request);
+`:full` byte for byte; the print read again to equal forms and equal encodings. Plan 9's print through Go's printer forms where the
+encoder is Go's (as arm64's AR9).
+
+## 5. AOT: the encoder, the objects and the linker's relaxation
+
+### 5.1 The table and the encoder
+
+Arbace's TableGen (`arbace.asm.tablegen`, lazy: a record's field evaluated when first read) over `RISCV.td` into
+`asm/riscv64/table.edn`: each encodable instruction's operands, encoding bits, predicates (extensions), assembly string and
+`DiagnosticString`s; the aliases; the `CompressPat`s; the extensions with versions and descriptions; the CSR names; the profiles.
+`table check` regenerates it byte for byte; `table oracle` compares with llvm-tblgen by hand (§11's memory warning). The vector
+pseudos (most of the 245,043 records) are never read by the generator: laziness means they are parsed but not evaluated.
+
+The encoder: an instruction's forms to its 32-bit word (or 48-bit, Xqci's), then **compression** when C is on and a `CompressPat`
+matches (the order of the patterns is LLVM's), then fixups for symbolic operands. Pseudo expansion: `li` by a port of
+`RISCVMatInt` (the stated encodings fix its choices; gas's choices, P2, are not the reference), `call`/`tail`/`la`/`lla` by the
+psABI's sequences, branch relaxation for far or unknown targets as llvm-mc does (P2).
+
+### 5.2 Objects
+
+The ELF writer gains RISC-V's relocations (58 standard), RELA addends with zero in-place bits (P2), `R_RISCV_RELAX` and
+`R_RISCV_ALIGN` when relaxation is on, the label-difference pairs (`ADD*`/`SUB*`, `SET_ULEB128`/`SUB_ULEB128`) for `.word a-b`,
+DWARF and `.eh_frame` when relaxation can move either label, `.riscv.attributes`, e_flags (RVC, float ABI single/double/quad, RVE, TSO),
+mapping symbols. The judge is the arm64 crop's object verdict (judge-rest): MC/RISCV's 316 object tests' CHECK lines (`llvm-objdump
+-d -r`, `llvm-readobj -r`, `llvm-readelf -s`) read as views over Arbace's ELF reader and decoder, and the stated encodings held to
+the object's bytes.
+
+### 5.3 The static linker and relaxation
+
+`arbace.asm.link` gains riscv64's relocations and a relaxation pass: candidates from `R_RISCV_RELAX` (call to `jal`/`c.j`/`c.jal`,
+`lui`+`addi` to `gp`-relative when `__global_pointer$` is in range, `auipc`-based accesses, TLS LE and TLSDESC), `R_RISCV_ALIGN`'s
+padding shrunk, bytes deleted, then every symbol value, symbol size, relocation offset, `ADD`/`SUB` difference and ULEB128 rewritten,
+iterated to a fixed point. lld's algorithm (`RISCV.cpp`'s `relax`, `relaxCall`, `relaxHi20Lo12`, `relaxTlsLe`, `finalizeRelax`) is
+the reference read for its semantics; GNU ld's (GPL) is never read. The judges: lld's 53 riscv tests (4,561 lines, 13 of relaxation:
+`riscv-relax-{align,align-rvc,call,call2,call-intra-sec,call-mixed-rvc,call-stress,emit-relocs,hi20-lo12,hi20-lo12-pie,
+synthetic-in-text,wrap}.s`, `riscv-tlsdesc-relax.s`) by their CHECK lines over Arbace's linked image, their inputs assembled by
+Arbace; and every eval program linked both with and without relaxation, the two runs' verdicts equal (a differential of the
+relaxation pass, own).
+
+## 6. eval: rv64i
+
+### 6.1 Shape
+
+A light driver of hand-written Go forms, `go/arbace/rvi` or `go/arbace/rv64i` (RVS18), on `go/arbace/emu`'s frame, as a64i is
+(`go/arbace/a64i`: 12,101 lines of forms with NEON, crypto and the lockstep; x86i 6,304). RV64GC is much smaller than A64 with NEON:
+an estimate of **3,000-5,000 lines** for the decoder (a table generated from `asm/riscv64/table.edn` and the `CompressPat`s, as a64i's
+`decode.ae` from its table), the integer, multiply, atomic (LR/SC reservations, AMOs) and floating-point (NaN-boxing, the five rounding
+modes, `fflags`, `fcsr`) semantics, `Zicsr`'s user CSRs (`fflags`, `frm`, `fcsr`, `cycle`, `time`, `instret` from the driver's
+counters), `fence`/`fence.i` (no-ops for one hart with no cache model), and `ecall` into the kernel.
+
+### 6.2 Linux, by the generic table
+
+riscv64's system-call numbers are the generic table's, arm64's: emu's `Syscall` table (by name, generic and x86-64 numbers) serves
+both; the open flags are asm-generic's (no arm64-style difference to map). What differs from arm64: the signal frame (`ucontext` with
+`__riscv_mc_fp_state`, from musl's `arch/riscv64/bits/signal.h` and Go's `defs_linux_riscv64.go`), `AT_HWCAP`'s letter bits (I, M, A,
+F, D, C: bit `'x' - 'a'`, to verify) and `riscv_hwprobe` (syscall 258, to verify), the stack and mmap tops (Sv48's 47-bit user
+space with ASLR off, Arbace's stated choice, RVS11), `tp` as the thread pointer (`__set_thread_area`), `clone`'s argument order. arm64
+read its layout off the Mac's Linux (`/proc/PID/maps`, auxv), never the kernel's source; with no riscv64 Linux anywhere, the facts
+come from musl's and Go's sources (pinned, permissive) and the choices are written as choices (RVS11).
+
+### 6.3 Eval and AOT meet, as on arm64
+
+eval runs the forms: laid out by Arbace's assembler and linker, never encoded, each instruction lowered by rv64i from its forms. AOT
+runs the bytes: encoded, compressed, relaxed, linked, decoded by rv64i. Their agreement on every program is a differential check of
+the encoder, the compressor, the relaxation pass and the decoder (arm64's AR5 rule).
+
+### 6.4 Breadth, in order
+
+RV64GC (RV7); Go's programs (RV8: the runtime exercises LR/SC, AMOs, `fence`, the FP environment, signals for preemption, `clone`
+threads); B and the RVA22 scalars (RV11); V (RV10, a VLEN of 128 first, then a second VLEN to show a program's verdict does not depend
+on it); the system mode (RV13).
+
+## 7. The corpora
+
+### 7.1 Read and print
+
+| corpus | files | content | judge |
+|---|---:|---|---|
+| `llvm/test/MC/RISCV` | 604 (66,815 lines) | by the classifier of Appendix A (approximate): RV64GC and its CSR names 87 files (13,309 lines, 1,368 encodings, 817 error lines); V 96 (10,144; 1,644; 49, its per-instruction errors "requires 'V'" written without `error:`); P 6 (2,991; 774; 150); F-family (Zfh, Zfa, Zfinx, Zdinx, Zhinx, Q) 45 (3,728; 591; 542); Zb 19, Zk 26, Zc 19, H 6, other Zi/Za/Sm 50; directives and attributes 80 (4,561); relaxation and alignment 16 (1,379); relocations 11 (666); **vendor 143 (24,916 lines; 2,503 encodings; 1,845 errors)** | `:full`, stated encodings, CHECK texts, stated errors |
+| its RUN lines | 4,186 | 1,400 `llvm-mc`, 452 `not llvm-mc`, 645 `llvm-objdump`, 102 `llvm-readobj`, 10 `llvm-readelf`, 1,862 `FileCheck`; 316 files write objects | |
+| `llvm/test/MC/Disassembler/RISCV` | 17 (+ a lit config) | 1,565 byte strings with their texts, 87 CHECK lines beside | the decoder's own verdicts |
+| musl 1.2.6 riscv64 | 12 | 311 lines (§3.2) | `:full`; the bytes against P1's view by hand |
+| Go's riscv64 assembly | 47 + 3 testdata | 8,902 + 3,256 lines; `riscv64.s` 1,802 stated encodings (`// 9382f27f`), `riscv64error.s` 447 and `riscv64validation.s` 583 `ERROR` lines | Plan 9: `:full`, Go's encodings and errors |
+| gcc's `check-function-bodies` | 626 files (310 vector) | 15,977 `**` lines: gcc's riscv64 output stated as text | read and print of gcc's assembly (as arm64's) |
+| TamaGo's riscv64 `.s` | 8 | the bare-metal runtime's (`riscv64/*.s`, `goos_riscv64.s`, `reg_riscv64.s`, `user/linux/syscall_riscv64.s`, board timers) | `:full` |
+
+### 7.2 AOT
+
+MC/RISCV's 316 object tests (their CHECK lines over Arbace's objects); lld's 53 riscv tests; every eval program (§7.3) assembled,
+relaxed, linked and run; `llvm/test/tools/llvm-objdump/ELF/RISCV` (23 files) where they test object layout Arbace writes.
+
+### 7.3 Eval (every case stating its verdict)
+
+- **Synthetic programs** generated by Arbace (a64i's `test/asm/a64i/gen.ae` shape): each instruction family against computed
+  expected values, the program's exit status its verdict. RV64GC's 271 records make a small generator.
+- **gcc's torture as riscv64 assembly packs**: the C crop's torture programs compiled by hand to riscv64 assembly by clang 23
+  (`--target=riscv64-linux-musl -S`, musl's riscv64 headers assembled by C's sysroot script) and by riscv-none-elf-gcc 16.2.0
+  (`-march=rv64gc -mabi=lp64d -S`), committed as pinned packs (LLS27 (a): an input in the crop's own language, not a stand-in for a
+  front end). They link against musl for riscv64, whose C must be compiled to riscv64 assembly by the same pack (musl's 12 `.s`/`.S`
+  are read as they are); the pack's shape is RVS12's to settle. Verdicts: `abort` or exit 0.
+- **Go's `$GOROOT/test` built for linux/riscv64** by TamaGo's go (not a host toolchain): 1,178 run programs in a64i's goroot record;
+  the reference is each program's `.out` file and exit status where it has one, else gc's run recorded by goi's check on linux/amd64
+  (gc is TamaGo's pinned go: judge 1, CROPS-SCORE's refinement "Go's judge is gc"). Arch-dependent outputs (riscv64 fuses `x*y+z` into
+  `fmadd` where amd64 does not, `runtime.GOARCH`, `unsafe` layouts that differ) are classed by reason (to measure at RV8).
+- **Go's tools on rv64i** (a64i-go-tools' shape): `gofmt`, `go vet`, and `cmd/compile`, `cmd/asm`, `cmd/link` built for
+  linux/riscv64 and run on rv64i over a fixed input, their outputs and objects **byte for byte equal to the same tools' runs on this
+  amd64 host** (Go's toolchain is deterministic across host architectures): a strong own verdict that needs no RISC-V machine.
+- **Later**: riscv-tests' `rv64u*-p-*` (self-checking, fetched: RVS13), once an env header maps `RVTEST_PASS`/`FAIL` to a Linux exit.
+
+## 8. The judges and what they cannot prove
+
+### 8.1 What the judges prove
+
+- **read, print**: everything a test states. No machine is involved in text.
+- **AOT's encoding, objects and linking**: the stated bytes, relocations, sections and disassembly; relaxation's results as lld's tests
+  state them. No machine is involved in bytes either.
+- **eval and AOT's runs**: that each program computes what its author stated (an exit status, an output, an `.out` file, gc's run, the
+  amd64-hosted tool's bytes). Beside it, **N-version agreement** where nothing is stated: rv64i's decoder against riscv64asm's (Go's,
+  generated from riscv-opcodes, another machine-readable source than LLVM's); Arbace's encoder against Go's `obj/riscv` on Go's
+  syntax; eval's forms against AOT's bytes; relaxed against unrelaxed links. Three descriptions of the ISA written by different people
+  from different sources agreeing is the strongest check available without silicon.
+
+### 8.2 What no judge here can prove (stated plainly)
+
+- **Agreement with any real RISC-V core** where a test states nothing. QEMU and Spike, if installed (RVS6), are emulations: a second
+  implementation, not hardware (ARS12's words for arm64's qemu).
+- **Implementation-defined behaviour**: misaligned loads and stores (trap or not), the vector unit's tail- and mask-agnostic choice,
+  VLEN, the counters' values, `fence.i` and self-modifying code with real caches, Zicbo*'s cache effects, WFI. rv64i fixes one choice
+  each and states it; programs whose verdicts depend on them are classed `:host` (the 2026-11-20 refinement: out of the judge's cases
+  with a reason).
+- **The memory model**: RVWMO under real concurrency. rv64i interleaves harts or goroutine threads sequentially-consistently (as a64i
+  does); a weak outcome a real core can show is never produced, so a program that is wrong under RVWMO may pass. Only a model checker
+  over litmus tests (RVWMO's axiomatic model is formal) or hardware would find it.
+- **The Linux kernel's behaviour**: the signal frame's exact layout and alignment, `riscv_hwprobe`'s answers, auxv, the vDSO, the
+  address-space limits. Taken from musl's and Go's sources, not observed.
+- **Performance**: nothing here measures a RISC-V core.
+- **The box on riscv64** with its own monitor: there is no RISC-V hypervisor to run on (KVM/riscv needs the H extension in hardware).
+  QEMU's system emulator emulates H, so a nested emulated stack is possible in theory (as `bin/box-arm64-vm` does for arm64); RV13 is
+  the in-Arbace alternative.
+
+## 9. Independence and the oracle tier
+
+| stage | pipeline (check time) | judge (check time) | score (proposed) |
+|---|---|---|---|
+| read | repr/asm and the table, Arbace's (the table generated by Arbace's TableGen from the pinned `.td`) | stated encodings, texts, messages | 1 |
+| eval | rv64i on TamaGo's go; Go's programs built by TamaGo's go | stated exits and outputs, `.out`, gc's runs, the amd64-hosted tools' bytes | 1 |
+| AOT | Arbace's encoder, compressor, ELF writer, linker with relaxation; rv64i on the bytes | stated encodings and CHECK lines over Arbace's ELF reader; the runs' verdicts | 1 |
+| print | repr/asm's printers | `:full` bytes, CHECK texts, the forms | 1 |
+| judge | `test/reap/main.ae`'s readers, the crop's check namespaces | | 1 |
+
+- No step at check time runs llvm-mc, llvm-objdump, ld.lld, gas, gcc, QEMU or Spike. The packs (gcc's and clang's `-S` output) are
+  inputs in the crop's language (LLS27 (a)); their making is by hand.
+- If an object check keeps llvm-mc's recorded objects for files that state nothing (arm64's 31, judge-rest), those cases are 0.5 until
+  their own round trip judges them (arm64's `object-roundtrip`), as arm64's judge reached 0.9993 and then 1.
+- **The oracle tier** (`:phase :oracle`, `bin/gate --oracle`, host `:llvm-mc` which already carries llvm-mc, llvm-tblgen and ld.lld):
+  `asm-riscv64-table-oracle` (Arbace's records against llvm-tblgen's; **11.7 GB peak** for the whole JSON dump, so the step either
+  declares `:mem-gib 13` and runs alone or dumps only the instruction classes), `asm-riscv64-object-oracle` (llvm-mc's objects
+  byte for byte), `asm-riscv64-link-oracle` (ld.lld's executables), `asm-riscv64-gas-oracle` (riscv-none-elf-as's acceptance and,
+  per corpus, its bytes: a new host `:riscv-none-elf`, a toolchain host). With RVS6 (b) or (c), a host `:qemu-riscv64` (user mode:
+  Arbace's AOT executables run, their verdicts against rv64i's; its gdbstub as a lockstep tracer, RVS7) and `:spike` (bare-metal images,
+  commit logs) as the CPU's stand-ins.
+
+## 10. Relations to the rest of Arbace
+
+- **Go's linux/riscv64 port.** Go's compiler, assembler and linker for riscv64 are already Arbace forms in `tamago/cmd` (`compile`
+  imports every back end). rv64i running Go's programs and Go's tools (§7.3) makes Arbace's riscv64 machine an executor of Go's own
+  output; goi's `$GOROOT/test` corpus gains a third architecture's runs.
+- **TamaGo's riscv64.** TamaGo supports `GOOS=tamago GOARCH=riscv64` (QEMU's `sifive_u` with one U54 core in machine mode, SiFive's
+  FU540 drivers, the Milk-V Vega, Nuclei's and AI Foundry's emulated boards). The box's guest could be built for tamago/riscv64 today
+  (`tamago/goos` would need its `riscv64/` and `soc/sifive/fu540` converted, GPS32), but run only under an emulator: QEMU's system
+  mode (not installed, plus OpenSBI is not needed for TamaGo's machine-mode entry, to verify) or rv64i's own system mode (RV13: M-mode,
+  CLINT, the SiFive UART, enough of `sifive_u` for TamaGo). The latter would be Arbace running Arbace's guest on Arbace's own machine
+  of an open ISA: theoretical value, no hardware value.
+- **LLVM IR (repr/llvm, llvmi).** The intrinsic table already lists `llvm.riscv.*` (`arbace/repr/llvm/intr_table.ae`); llvmi does not
+  run target intrinsics. `llvm/test/CodeGen/RISCV` (2,603 files, 79.8 MB) is LLVM's code generator's tests (IR in, RISC-V assembly
+  CHECK lines out): not this crop's (a compiler port), but its CHECK lines are RISC-V text a read check could take later. A riscv64
+  back end for llvmi's AOT is out of scope.
+- **C's own target (an estimate only).** A `riscv64-linux-musl` target beside `x86_64-linux-musl`: `c/target/abi.edn` for LP64D (char
+  **unsigned**, long double **IEEE binary128**, `wchar_t` signed int, 16-byte `SuitableAlign`, from `clang/lib/Basic/Targets/RISCV.h`
+  and clang's `isSignedCharDefault`), the psABI's struct passing (the hardware floating-point convention's two-field flattening), the
+  predefined macros (`__riscv`, `__riscv_xlen`, `__riscv_flen`, `__riscv_float_abi_double`, the extension macros with versions),
+  musl's `arch/riscv64` headers into the sysroot; ci would need binary128 `long double`. About **6-12 working days**, not part of this
+  crop, and only worth it if the C crop wants a second target or the torture packs are made by Arbace's own C back end some day.
+- **The other assembly crops gain**: the linker's relaxation pass and label-difference relocations are LoongArch's too (its ELF
+  psABI relaxes likewise, to verify), and they make `arbace.asm.link` a general linker; the ISA-string state is a general mechanism
+  (arm64's `.arch_extension` is a smaller one).
+
+## 11. Layout, keys, row, gate and budget
+
+### 11.1 Layout
+
+| piece | proposed |
+|---|---|
+| reader, printer | `arbace.repr.asm.riscv64.{gnu,enc,encheck,table,tablegen}` (`arbace/repr/asm/riscv64/`), as arm64's |
+| assembler, objects, linker | `arbace.asm.riscv64.{gen,obj,objcheck,objrt,relax,eval}` (`arbace/asm/riscv64/`); `arbace.asm.link`'s relaxation generic |
+| table | `asm/riscv64/table.edn` (generated, committed, checked by regeneration) |
+| engine | `go/arbace/rvi` or `go/arbace/rv64i` (RVS18), on `go/arbace/emu` (`emu/riscv64.ae`: the layout, the stack, the kernel's differences) |
+| records | `test/asm/` (`corpora.edn`'s new `:tables` and `:corpora` entries on the existing pins, `*-riscv64.edn` results, `controls-*-riscv64.txt`, `divergences-*-riscv64.edn`, `subsets.edn`'s `:rv64i`) |
+| commands | `bin/repr-asm --arch riscv64 ...`, `bin/rv64i check|go-check|table-check`; Makefile `asm-riscv64-*`, `rv64i-*` |
+
+### 11.2 Keys
+
+Every new path in `bin/lib/version.bash`'s `arbace_crop_paths` (repr/asm and `arbace/asm/` are there; `go/arbace/{x86i,emu,a64i}`
+too): the new engine directory added. No executable's key moves; `test/gate/gate-key-crops-test.bash` proves it.
+
+### 11.3 The row (at RV9; §12)
+
+`test/reap/cells.edn` gains `:asm-riscv64` ("riscv64 asm") after arm64's row, its four cells reading bin/repr-asm's records through
+the readers `:asm-rows`, `:asm-counts` and an `:asm-riscv64` reader shaped as `:asm-arm64`'s. `test/crops/crops.edn` gains the crop
+(`:steps #"^(asm-riscv64|rv64i)-"`, `:branches #"^mac/asm-(rv|riscv)"`, a control per check family), `independence.edn` its five
+stages.
+
+### 11.4 Gate steps (`test/gate/crops/asm.edn`, the fragment the other two share)
+
+On `[:stage0]` (and `:go` for rv64i's light driver and Go's programs), `:never-loads [arbace.j2g]`, the pin `test/asm/corpora.edn`,
+every check with its negative control (GTS81 (a)). Estimates from arm64's measured steps (0.5-1.5 GiB each):
+
+| step | phase | command (sketch) | memory, time (estimates) |
+|---|---|---|---|
+| `asm-riscv64-essential` | essential (`:essential-when-changed :asm-riscv64`) | `bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 roundtrip && ... encode-check && ... object-check && ... object-verdict && ... run-check` | 2 GiB, 1-2 min |
+| `rv64i-essential` | essential, same chain | `bin/rv64i check --essential && bin/rv64i table-check && bin/rv64i go-check` | 2-3 GiB, 1-2 min |
+| `asm-riscv64-table` | full | `bin/repr-asm --arch riscv64 table check` | 2-3 GiB (to measure: RISC-V's records are many), 2-4 min |
+| `asm-riscv64-link` | full | lld's riscv tests by their CHECK lines; every program linked with and without relaxation | 1 GiB, 1-3 min |
+| `rv64i-check` | full, `:rotate` | the synthetic programs and the torture packs | 1-2 GiB, 5-15 min whole |
+| `rv64i-goroot` | full, `:rotate` a seventh nightly | Go's `$GOROOT/test` on rv64i | 1-2 GiB, 15-30 min whole |
+| `rv64i-go-tools` | weekly | gofmt, vet, compile, asm, link on rv64i | 1-2 GiB, 10-20 min |
+| `asm-riscv64-*-oracle` | oracle | §9 | by hand |
+
+Controls: a case judged against another case's stated encoding, text, message, object CHECK lines or verdict (each must fail); a
+compressed instruction's word against its uncompressed twin's; a relaxed link's image against the unrelaxed one's CHECK lines; an
+injected fault in rv64i (`add` computing `sub`) the essential programs must catch; a self-pair reported "same" and failing.
+
+### 11.5 The budget
+
+Half a crop's share, as the other assembly crops, LLVM IR's and WebAssembly's (AXS16 (a), ARS15): essential under 2 minutes in one
+chain, nightly 30-40 minutes with the rotations.
+
+## 12. The standing goal and when the crop enters the scores
+
+The user's goal since 2026-11-21: 100 on every crop's completeness and independence (memory: goal-comain). `test/crops/scores.edn`
+records 100 on all three for both assembly crops. A crop listed in `crops.edn` with a cell of no check scores that cell 0, so a
+`:asm-riscv64` row entered at RV1 would show eval and AOT at 0 and the goal unmet until RV9. arm64 entered at 49.9% on 2026-11-10 (the
+user's AX10 decision, CSP7 reversed), but that was before the goal. **Recommended (RVS2 (a))**: as MLIR's MLS2 (a), build RV0-RV8 on
+a branch line (`mac/asm-rv*`), scored apart (`bin/crops-score --ref`), and add the row to `cells.edn` and the crop to `crops.edn` at
+RV9, in one commit, when the four cells are checked with none failing and each non-pass in a class, so that it enters at or near
+100. Completeness is measured on the recorded corpora: what is out of scope (vendor extensions until RV4's end, V until RV10) is not
+recorded rather than counted n/a.
+
+## 13. What the effort buys
+
+With no hardware, the crop's value is in what it proves about Arbace's machinery and in what it prepares, not in running anything a
+user deploys.
+
+1. **A third ISA through the same machinery**, at a measured cost: it shows that repr/asm, the TableGen route, the ELF writer, the
+   linker, emu and the judges are architecture-neutral, and what an ISA costs once they exist (RISC-V should cost about half of arm64).
+2. **Two mechanisms the other crops never needed**: compressed encodings and linker relaxation. A linker that shrinks code and keeps
+   every symbol, size, relocation and DWARF difference right is a real step in Arbace's "own toolchain" (LoongArch relaxes too).
+3. **An open ISA down to the metal.** RISC-V is the one ISA with a formal executable specification (Sail), a machine-readable
+   encoding source (riscv-opcodes), ratified profiles and no proprietary manual. For CLAUDE.md's long-term goal ("Arbace all the way
+   down to the bare metal ISA, in the way of Go plus TamaGo"), it is the ISA Arbace can know entirely; RV13 would make Arbace's own
+   machine the "metal" for a TamaGo guest. That is theoretical value, as the user said.
+4. **The own-verdict method in its purest form.** With no machine to fall back on, every verdict is stated or comes from the agreement
+   of independent descriptions. If it holds at 100 here, it is a demonstration that the crops' judges do not secretly lean on
+   hardware.
+5. **Go everywhere.** Go's toolchain on rv64i producing byte-identical objects to its amd64 runs extends Arbace's cross-architecture
+   determinism check (a64i's, against the M2) to an architecture with no hardware, through Arbace alone.
+6. **Readiness.** If RISC-V hardware arrives later (a board, an RVA23 server), the crop's records become the reference its runs are
+   checked against on day one, as the Mac's runs were for a64i.
+
+What it does not buy: proof on silicon (§8.2), speed, a deployment target, or any user of Arbace on RISC-V today. Its cost after RV9 is
+a permanent half share in the gate and keeping a fifteenth crop at 100.
+
+## 14. Plan (RV0-RV9)
+
+Working days, as the other surveys give them. Each milestone ends with its check green and its records written. Every step light
+(under 3 GiB), on stage 0 and TamaGo's go; no heavy lock, no re-seed, no key moved (§11.2).
+
+| milestone | content | exit criteria (measurable) | days |
+|---|---|---|---:|
+| **RV0** spec and corpora | doc/asm/SPEC.md's riscv64 sections; `test/asm/corpora.edn`'s RISC-V entries on the existing pins (`:riscv-td`, MC/RISCV, Disassembler/RISCV, lld's riscv tests, musl's riscv64, Go's riscv64 `.s`) | `corpus lists` lists 604 + 17 + 53 + 12 + 50 files | 1-2 |
+| **RV1** read and `:full` | the RISC-V GNU syntax (registers, relocation operators, `.option`, `.attribute`, `.insn`), Plan 9's lexically | **every file of §7.1 printed `:full` byte for byte and read again to equal forms** | 2-3 |
+| **RV2** the table | `arbace.asm.tablegen` over `RISCV.td` (what it lacks for RISC-V's `.td`), `asm/riscv64/table.edn`, `table check`, `table oracle` by hand | the 3,122 encodable records, 415 aliases, 147 compress patterns, 268 extensions equal to llvm-tblgen's | 2-4 |
+| **RV3** the encoder and acceptance | encoding with compression, the ISA-string state, pseudo expansion (`RISCVMatInt`'s port), branch relaxation, LLVM's messages; Go's syntax through Go's `obj/riscv` forms | **MC/RISCV's standard files: every stated encoding met, every stated error given with its text; `riscv64.s`'s 1,802 encodings, its error files' 1,030** | 4-7 |
+| **RV4** decoder and canonical print | the decoder from the table, the canonical printer with aliases, `-M no-aliases`/`numeric`; riscv64asm as forms, the cross-check; the vendor extensions recorded if the table covers them | **Disassembler/RISCV's 1,565 byte strings; every CHECK text of MC/RISCV's standard files**; rv64i's future decoder equal to riscv64asm's on the corpus | 2-3 |
+| **RV5** objects | relocations, RELAX and ALIGN, label-difference pairs, `.riscv.attributes`, e_flags, mapping symbols; the object verdict | **MC/RISCV's 316 object tests by their CHECK lines over Arbace's objects** (the files that state nothing by their round trip) | 3-6 |
+| **RV6** the linker's relaxation | `arbace.asm.link` for riscv64, the relaxation pass to a fixed point, `--no-relax` | **lld's 53 riscv tests by their CHECK lines**; P4's program 26 bytes relaxed, 30 not | 4-8 |
+| **RV7** rv64i | the engine (§6) for RV64GC, emu's riscv64 part, the synthetic generator, the torture packs (RVS12) | **every synthetic and torture program by its verdict, eval (forms) and AOT (bytes) equal**; the controls | 5-9 |
+| **RV8** Go on rv64i | `$GOROOT/test` built for linux/riscv64 and run; Go's tools | **the 1,178 programs: each passes or is classed (arch-dependent outputs by reason)**; the tools' outputs and objects byte for byte the amd64-hosted runs' | 4-7 |
+| **RV9** the row | `cells.edn`, `crops.edn`, `independence.edn`, classes, controls, the fragment spliced, Makefile, the budget measured, AGENDA | `bin/reap`: four cells checked, none failing; `bin/crops-score --crop asm-riscv64` 100/100/100 | 2-3 |
+| *RV10* (optional) V | rv64i's vector unit (627 records; VLEN 128, then 256 with the same verdicts), Go's `rva23u64` builds, MC's `rvv/` in eval-adjacent checks | Go's programs under `rva23u64` equal to `rva20u64`'s verdicts; the vector synthetic programs | 10-18 |
+| *RV11* (optional) RVA22/RVA23 scalars | B, Zicond, Zfa, Zcb, Zicbo* in rv64i; Go's `rva22u64` builds | Go's programs under `rva22u64` | 2-4 |
+| *RV12* (optional) the oracle tier's emulators | with the user's approval of `qemu-riscv64` (and `spike`): packs of runs, a GDB-remote lockstep tracer of Arbace's own | the packs recorded; rv64i's runs equal to QEMU's on every program | 2-4 |
+| *RV13* (optional) system mode | rv64i's M/S modes, Sv39, traps, CLINT, SiFive UART; a TamaGo/riscv64 `sifive_u` image run on it | a TamaGo guest's hello and the box's smoke subset on rv64i | 10-20 |
+
+**Total RV0-RV9: about 29 to 52 working days**, read and print (RV0-RV4) about 11-19 of them and needing no machine of any kind. With
+V and the scalars, about 41 to 74. The least known: RV2 (Arbace's TableGen on RISC-V's record-heavy `.td`), RV6 (relaxation's fixed
+point and DWARF), RV8 (how many Go programs are arch-dependent). Re-estimate at RV3's end. Sonnet for RV0, RV1, RV4's printer, RV9;
+Opus for RV2's TableGen gaps, RV3's compression and `RISCVMatInt`, RV5-RV6, RV7's floating point and atomics.
+
+## 15. Proposals (RVS1-RVS21)
+
+Each with options, the recommended one named.
+
+- **RVS1 The crop.** (a) its own crop `:asm-riscv64`, its own REAP row, in the assembly tool family (`bin/repr-asm --arch riscv64`,
+  shared namespaces), as arm64 is beside amd64 (SH1); (b) a third architecture inside an existing assembly crop's row (one row's
+  cells over two ISAs: the scores would mix a machine-backed ISA with one that has none); (c) no row, read and print as a tool beside
+  the asm crops. *Recommended: (a)*.
+- **RVS2 When it enters `cells.edn` and `crops.edn`.** (a) at RV9, in one commit, once the four cells are checked with none failing,
+  scored apart on its branch line before (MLS2 (a)'s precedent); (b) at RV1, eval and AOT 0, the goal visibly unmet until RV9 (arm64's
+  AX10 path, before the goal); (c) a `:status :building` in `crops.edn` outside the goal's mean (a crops-score change). *Recommended:
+  (a)*.
+- **RVS3 The first subset.** (a) RV64GC (RVA20U64) for eval and AOT's runs; read, print and encoding over every standard extension the
+  table describes (B, Zk, Zfh, Zfa, Zc*, H, P, V's encodings), all table-driven; (b) RVA22U64 for all four cells; (c) RVA23U64 with V
+  from the start. *Recommended: (a)*: Go's default, every widely available core, about 160 mnemonics to run; the profiles follow as
+  RV11 and RV10.
+- **RVS4 Vendor extensions** (143 files, 24,916 lines, 972 records, 64 custom relocation numbers). (a) recorded in read and print at
+  RV4's end when the table covers them, never in eval; (b) never recorded; (c) from RV1. *Recommended: (a)*: the table makes them
+  cheap, but Xqci's 48-bit instructions and vendor relocations are their own work.
+- **RVS5 The vector extension.** (a) after the row (RV10), VLEN 128 then a second VLEN with equal verdicts, agnostic policies fixed to
+  "undisturbed" and stated; (b) in the row from RV7. *Recommended: (a)*: 627 records, the largest single block, and a64i never needed
+  SVE.
+- **RVS6 eval's judge without a machine.** (a) stated verdicts only (§7.3), with the N-version agreements of §8.1, no emulator at check
+  time; (b) (a) plus `qemu-riscv64` installed and run at check time on Arbace's AOT executables, as qemu-aarch64 is for arm64 (ARS33;
+  audit 344's DECISION 4 (a): a CPU's stand-in, not a toolchain, so no independence cost); (c) (a) plus QEMU (and Spike) only at the
+  oracle tier, recorded by hand. *Recommended: (a) now, (c) at RV12 if the user approves the packages*: with no hardware anywhere,
+  QEMU at check time would quietly become the definition of RISC-V for every unstated case; by hand it stays a crossed check.
+- **RVS7 A lockstep without ptrace.** x86i and a64i step against the CPU by `ptrace`. (a) none at check time; at the oracle tier an
+  Arbace Go program single-stepping `qemu-riscv64 -g PORT` over GDB's remote protocol, register files compared per instruction; (b)
+  Spike's `--log-commits` on bare-metal images, recorded; (c) none. *Recommended: (a)* with RVS6 (c), else (c).
+- **RVS8 The table's source.** (a) LLVM's `RISCV.td` through Arbace's TableGen (as amd64 and arm64), riscv64asm (Go's, from
+  riscv-opcodes) converted as a second decoder for the cross-check; (b) riscv-opcodes fetched as the primary; (c) by hand. *Recommended:
+  (a)*.
+- **RVS9 Whose choices the encoder makes.** (a) llvm-mc's (the MC tests state them: `RISCVMatInt`, compression's pattern order,
+  branch relaxation), gas's never a reference (P2); (b) llvm-mc's, with a gas mode later for gcc-made corpora whose bytes gas fixed.
+  *Recommended: (a)*: the packs are judged by their runs, not by gas's bytes.
+- **RVS10 Linker relaxation.** (a) Arbace's static linker relaxes (RV6), lld's semantics read, judged by lld's tests' CHECK lines and the
+  relaxed/unrelaxed differential, `--no-relax` beside; (b) never relax (relaxation is optional: objects keep their RELAX marks, the
+  linker ignores them); (c) relax in the assembler only. *Recommended: (a)*, with (b) as RV6's first slice: relaxation is the
+  mechanism that gives the crop its technical value (§13.2).
+- **RVS11 The Linux ABI's facts with no Linux.** (a) from pinned permissive sources (musl's `arch/riscv64`, Go's `*_linux_riscv64.go`),
+  the address-space layout (Sv48, 47-bit user space, ASLR off) stated as Arbace's choice, programs' verdicts kept independent of it, the
+  kernel's source never read (GPL), as arm64's rule; (b) read off an emulated Linux (`qemu-system-riscv64` with a fetched kernel and
+  OpenSBI) as arm64's were read off the Mac. *Recommended: (a)*; (b) only with RV12.
+- **RVS12 gcc's torture packs.** (a) the C crop's torture programs compiled by hand to riscv64 assembly by clang 23
+  (`riscv64-linux-musl`, Arbace's C sysroot with musl's riscv64 headers) and riscv-none-elf-gcc 16.2.0, with musl's C compiled the same
+  way, committed as pinned packs (LLS27 (a)), refreshed by hand; (b) no packs: synthetic and Go programs only; (c) packs made later by
+  Arbace's own C back end (none exists for riscv64). *Recommended: (a)* at RV7, clang's the primary (its musl target matches eval's
+  Linux), gcc's for a second producer.
+- **RVS13 Fetches** (each by pin, the user's go-ahead). (a) none before RV7; then riscv-tests (self-checking) and riscv-opcodes; Sail's
+  model read as reference; the psABI document; (b) none at all: LLVM's, Go's and musl's sources suffice; (c) all now.
+  *Recommended: (b) until RV7, then (a)'s riscv-tests if rv64i's breadth needs more than RV64GC's synthetic programs*.
+- **RVS14 The box on riscv64.** (a) not part of the crop: noted as theoretical, RV13 the in-Arbace route; (b) `tamago/goos`'s
+  `riscv64/` and `soc/sifive/fu540` converted and a tamago/riscv64 guest built now, run nowhere. *Recommended: (a)*: the box is parked
+  (2026-10-26).
+- **RVS15 C's riscv64 target.** (a) not in this crop; the estimate (6-12 days, §10) kept for when the C crop wants it; (b) with RV12.
+  *Recommended: (a)*.
+- **RVS16 RV32.** (a) read, print and encoding take RV32 (MC's `rv32*` files), eval and AOT RV64 only, as amd64's 32-bit files;
+  (b) RV64 only everywhere (RV32's files not recorded). *Recommended: (a)*.
+- **RVS17 Go's Plan 9 syntax.** (a) in the row: read lexically at RV1, encoded through Go's `obj/riscv` forms at RV3 (amd64's AX9,
+  arm64's AR9); (b) after the row. *Recommended: (a)*: the forms exist and `riscv64.s` states 1,802 encodings.
+- **RVS18 Names.** (a) `rv64i` (`bin/rv64i`, `go/arbace/rv64i`), as the brief and the family (x86i, a64i) suggest, the ISA's base always
+  written RV64I; (b) `rvi`; (c) `r64i`. *Recommended: (a)*, the clash noted; (b) if the user prefers no clash.
+- **RVS19 The budget.** (a) half a crop's share; (b) a full share. *Recommended: (a)*.
+- **RVS20 The keys.** (a) every new path in `arbace_crop_paths`, no key moving; (b) rv64i embedded in the executable (goi's table) for
+  the REPL later. *Recommended: (a)*.
+- **RVS21 Whether to start.** (a) parked as MLIR is, design only, until the user unparks it; (b) RV0-RV4 only (read, print, encoding:
+  about 11-19 days, no machine question at all) on a branch line as capacity allows, scored apart; (c) the whole plan now.
+  *Recommended: (a)*, with (b) as the cheap first step whenever the user wants the crop's theoretical value without committing to
+  eval.
+
+## 16. What to decide first
+
+1. **RVS21**: whether to start at all, and how far.
+2. **RVS1, RVS2, RVS3**: the crop, when it enters the scores, its first subset.
+3. **RVS6, RVS7**: how eval is judged with no machine, and whether QEMU or Spike may be installed for the oracle tier.
+4. **RVS10**: relaxation in the linker (the crop's main technical novelty).
+5. **RVS12, RVS13**: the packs and the fetches, when eval begins.
+
+## 17. Risks
+
+- **No machine is the risk.** A shared misreading of the specification by LLVM's tables, Go's tables and Arbace would pass every check.
+  The N-version agreements reduce it (three sources by different authors); only hardware, or Sail by hand, would remove it.
+- **RISC-V's record-heavy `.td`.** llvm-tblgen made 245,043 records and needed 11.7 GB for the JSON dump. Arbace's TableGen is lazy and
+  reads only instruction records, but it still parses everything: its time and memory on `RISCV.td` are unmeasured (RV2's first
+  measurement; if too heavy, restrict the include set as the AArch64 table restricts its inputs).
+- **Relaxation's fixed point.** Deleting bytes moves everything after them; alignment interacts with compression
+  (`riscv-relax-align-rvc.s`); DWARF's ULEB128 differences change size. lld's tests are byte-exact, which is good for honesty and
+  costly.
+- **Version churn.** RISC-V's extensions move fast (Zvfofp8min, Zibi, Zilsd, the P extension's 608 records are 2025-2026 drafts in
+  23.1.5). The crop is pinned to 23.1.5; a draft extension's encodings may change at a re-pin. Ratified extensions only in the row
+  (the P extension and other drafts outside until ratified, to verify per extension).
+- **Arch-dependent Go outputs.** FMA fusion and similar differences may class more of `$GOROOT/test` than expected; each needs a reason.
+- **The ABI facts.** Without a riscv64 Linux to observe, a mistake in the signal frame or auxv is found only when a Go program's
+  signal path breaks on rv64i. Go's own `defs_linux_riscv64.go` is the best statement available.
+- **Scope creep.** 3,122 records, 972 of them vendor; V; the privileged ISA. The tiers (RVS3-RVS5) and recording only what is in scope
+  keep completeness meaningful.
+
+## 18. Sources
+
+- `llvm-project-23.1.5.src.tar.xz` (llvmorg-23.1.5, SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`;
+  `test/asm/corpora.edn`'s `:llvmorg-23.1.5`, in the main checkout's `.tmp/llvm/`), listed whole and read from the worktree's
+  extraction: `llvm/lib/Target/RISCV/*.td` (93 files; `RISCVProfiles.td`, `RISCVFeatures.td`, `RISCVInstrInfo*.td`),
+  `llvm/lib/Target/RISCV/{AsmParser,Disassembler,MCTargetDesc}/*`, `llvm/include/llvm/{Target,CodeGen,IR,TableGen}/*.td`,
+  `llvm/include/llvm/BinaryFormat/ELFRelocs/{RISCV,AArch64,x86_64}.def`, `llvm/test/MC/RISCV/**` (604 files, counted),
+  `llvm/test/MC/Disassembler/RISCV/*`, `llvm/test/tools/llvm-objdump/ELF/RISCV/*`, `lld/ELF/Arch/RISCV.cpp`, `lld/test/ELF/riscv*`
+  (53), `clang/lib/Basic/Targets/RISCV.h`, `clang/lib/Driver/ToolChains/Clang.cpp` (`isSignedCharDefault`); counted from the listing:
+  `llvm/test/CodeGen/RISCV` (2,603 files), `llvm/test/tools/llvm-mca/RISCV` (312), `bolt/test/RISCV` (40).
+- musl 1.2.6 (`.tmp/c1/musl/musl-1.2.6.tar.gz`, SHA-256 `d585fd3b...`, `test/c/corpora.edn`'s `:musl-1.2.6`): its 38 riscv64 files.
+- gcc 15.2.0 (`:gcc-15.2.0`, SHA-256 `438fd996...`), `gcc/testsuite/gcc.target/riscv` read in the main checkout's
+  `.tmp/repr-c/gcc-15.2.0` (counted only).
+- TamaGo's go1.27.1 (`/root/tamago-go`, pinned by `seed/goroot.sha256`): `src/cmd/internal/obj/riscv/*` (`doc.go`'s profiles and
+  compression), `src/cmd/link/internal/riscv64/asm.go`, `src/cmd/asm/internal/asm/testdata/riscv64*.s`,
+  `src/cmd/vendor/golang.org/x/arch/riscv64/riscv64asm/*`, `src/runtime/*riscv64*`, `src/internal/buildcfg/cfg.go`, the `*_riscv64.s`
+  files (counted), `test/codegen` (counted).
+- The TamaGo module v1.27.1 (`/root/go/pkg/mod/github.com/usbarmory/tamago@v1.27.1`, BSD-3): `riscv64/`, `soc/sifive/`,
+  `board/qemu/sifive_u/README.md`, `board/{milkv,nuclei,aifoundry}`, `user/linux/syscall_riscv64.s`.
+- The host's `/usr/lib/llvm23/bin/{llvm-mc,llvm-objdump,llvm-objcopy,llvm-readelf,llvm-size,llvm-tblgen}` 23.1.6, `ld.lld` 23.1.6,
+  `riscv-none-elf-as` 2.45.1, `riscv-none-elf-gcc --print-multi-lib` 16.2.0, `clang -E` (the probes); `apk info`, `apk info -r`,
+  `apk search --no-network`, `/etc/apk/world`.
+- This repo at `mac/next` `ba2910069`: the files named in the Status paragraph.
+- Not consulted (unchecked, named for a fetch decision): the RISC-V ISA manuals, the psABI document, riscv-opcodes, Sail RISC-V,
+  Spike, riscv-tests, riscv-arch-test, the Linux kernel's riscv64 ABI. Their licences above are **to verify**.
+
+## Appendix A: the scratch
+
+In the worktree's `.tmp/` (gitignored, kept until the branch is removed):
+
+- `.tmp/rv/list.txt`: `tar -tvJf` of the LLVM tarball (197,239 lines, 9 s).
+- `.tmp/rv/llvm-project-23.1.5.src/`: the extraction (`tar -xJf ... --wildcards` of the paths in §18, 14 MB, 6 s).
+- `.tmp/rv/riscv.json` and `tblgen.time`: `llvm-tblgen --dump-json -I llvm/include -I llvm/lib/Target/RISCV RISCV.td` (264 MB, 43 s,
+  11.7 GB peak: do not repeat on a busy host).
+- `.tmp/scripts/insts.py`, `profiles.py` (`python3 -I SCRIPT riscv.json`, 12 s and 1.5 GB each): the encodable instructions by
+  predicate and size, the profiles' subsets (an "A or B" predicate met by either; RVA23U64's mapping approximate); the record counts by
+  class were an inline `python3 -I -c`.
+- `.tmp/scripts/classify.sh` (`classify.sh MCDIR > classes.tsv`): each MC/RISCV file's group by its name (§7.1's groups,
+  approximate), lines, stated encodings (`[0x..,` or `[0b........,`), `error:` lines; instruction-bearing and CHECK lines by `grep`.
+- `.tmp/rv/musl/`: musl's riscv64 files; `.tmp/rv/probe/`: P1-P5's sources, objects and the linked P4 executables.
