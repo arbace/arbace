@@ -26203,3 +26203,41 @@ eval/std.rs 3,491 -> 3,379 rustc's defines (core 150 -> 49), intrinsics.rs 3,304
 own tree has 6,301 own defines. Nothing equal or keyed was lost, and both controls differ. inline-keys --record: core +19.
 No gate. The run was taken under bin/heavy-lock; from the next run on lib-unit work runs unlocked at 2 jobs (the coordinator's
 rule change).
+
+## 2026-12-01 — The rust-front regression run's two regressions examined (queue 600r, VM)
+
+The main host's regression run at 600-rust-l2-whole-closure bf9a76302 (reports/600-host-regression.md on the queue branch) named
+two regressions; both examined at the line's head da8a87d8f in .tmp/worktrees/q600r.
+
+1. alloc_iface_test.ae's "negative: core's opaque types as before (no fact), and outside a signature" (fails since 4f97127b8,
+   600d). Reproduced (`bin/rust-front alloc-iface --units`: 4 failed, the base's three plus this). 4f97127b8 made ty->sty write
+   an opaque output in core's and alloc's passes on purpose (Iterator::any's body-nested `check`, the 16 refusals of core's); the
+   case's core half was queue 417's "as before" for core. A narrower code rule (core's body-nested functions alone) was
+   considered and not taken: no top-level item of core was refused, so it would add a distinction and change nothing. The
+   expectation was the obsolete part: core's in a signature is now a positive case, the negative keeps a dependency's
+   (hashbrown's) opaque type in a signature and core's and std's outside one (9ef3dedf9, the test alone). Pure cases after: 3
+   failed (the base's three, hashbrown's index). The modules' part of the same run differs from alloc-iface-units-known.txt by
+   native-extras counts (alloc::alloc 2 -> 10, alloc::slice), every fact equal: drift, not this regression, left for the host.
+2. rsi own, samples: std.rs exit 101 and unwind.rs's stdout. Not a code regression: a configuration difference. The 6 of 6 at
+   6dd940482 (rust-host-1129, doc/rust/RUST-NOTES.md "The six run") was checked with RSI_FRONT_DIR from a hand-made rsi-build
+   under `RF_FACT_TRACE=1 RF_NATIVE_IFACE=1 RF_NATIVE_NAMES=np5 RF_EXTRA_IFACE=... RF_DROP_GLUE=1 RF11_BATCH=1 rsi-build
+   --native-core`; the regression run let `bin/rsi check --front own` build with rsi-build's defaults, where RF_DROP_GLUE is
+   unset and every drop of a program's own body is a plain branch (C6-4 (a), unchanged since 5c3269c07). Shown on the IR
+   (rsi-build of std and unwind at da8a87d8f, compared with the samples pack's x.ll): by default unwind's `deep` has no drop of its
+   guard and std's `main` 0 drop_glue calls (rustc's 38): its `r.borrow_mut()` RefMut is never released, so `r.borrow()` panics,
+   status 101. With RF_DROP_GLUE=1: unwind's `deep` invokes drop_glue::<Noisy> with its landing pad and `main`'s glue calls are
+   rustc's, no undefined callee; std's `main` has rustc's glue calls plus two of types the helper's interface cannot decide
+   (core::str::iter::SplitWhitespace through a Pattern::Searcher projection, hash_map::Iter through hashbrown's RawIterRange),
+   whose needs-drop is assumed true and whose glue nobody defines; the native interface (RF_NATIVE_IFACE, RF_EXTRA_IFACE's
+   hashbrown) decides them, which is also why layouts were 4,691 of 4,691 then and 4,672 of 4,696 now (the 24 are those types'
+   and body-nested DropGuards', taken from the record). Considered: making RF_DROP_GLUE=1 rsi-build's default (tried, reverted:
+   alone it turns std.rs's wrong output into two undefined functions under the helper's interface); a code change: none needed.
+   Left as a DECISION for the coordinator (the host's runs with the record's configuration).
+3. The synthetic four, classified from rsi-build at da8a87d8f with RF_DROP_GLUE=1: rc-refcell's and drops' 101 are the same
+   cause (RefCell borrows never released without drops); with the glue their IR has no undefined callee. generics: no
+   undefined callee with the glue, main's glue calls rustc's; its 101 without them not explained from the IR (needs a run).
+   errors.rs: main's `From::from("boxed message")` (line 31) calls `<Box<dyn Error + Send + Sync> as From<&str>>::from` by the
+   upstream symbol, while the module defines the #[inline] method's local copy with the instantiating crate's suffix
+   (`..4fromCs4mnquxVp34G_6errors`, rustc's); a call-site symbol fact, a separate cause, not fixed here.
+
+No gate; nothing recorded; the VM has no rsi std build (no pinned rustc), so the runs themselves are the host's.
