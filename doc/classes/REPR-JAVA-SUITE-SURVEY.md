@@ -1,6 +1,6 @@
 # `bin/repr-java check --suite` without the JVM — design note
 
-Status: a note for the user's decision, 2026-11-30 (item 3 of the JVM-free gate; branch `suite-note-1130`, at
+Status: decided by the user 2026-12-01 (RJS1 A, RJS2 (a), RJS3 the interpreter) and built (§5); first a note for the user's decision, 2026-11-30 (item 3 of the JVM-free gate; branch `suite-note-1130`, at
 `mac/post-gate-1130` 947b26b1d). The precedents are `jvm-free-1130` (the oracle's runner on stage 0, the JVM run the
 oracle tier's `oracle-go-jvm`; doc/go/ORACLE.md, "As built: the runner on stage 0") and `j2g-edge-own-1130` /
 `javac-edge-own-1130` (the edges answered from the platform's class files, the JVM records the oracle tier's). Nothing
@@ -125,3 +125,38 @@ plan before it.
   oracle tier's `repr-java-suite-jvm` records the new hash, or (b) pass with a warning, the run owed to the next tag?
   (a) keeps the guarantee; (b) keeps a re-record from blocking a night. Today's forms are such a case (9b5edc401).
 - **RJS3**: for B, the interpreter (the executable, light builds) or j2g's program (B', faster runs, a heavy build)?
+
+## 5. As built: option A (2026-12-01)
+
+The user's decisions of 2026-12-01: **RJS1 A** (A+ not now, B not now); **RJS2 (a)**: a `baseline.sha256` without a JVM run on
+it fails the full gate until the oracle tier records it; **RJS3**: if B is ever probed, on the interpreter (not j2g's program).
+Branch `suite-jvm-1201`, at `mac/next` 7ee3e80f4.
+
+- `bin/lib/repr-java/check`: step 4 (`--suite`) as before, its build's and suite's output kept (`build.log`, `suite.log` in the
+  work directory); on a pass of steps 1-4 it writes **`test/repr/java/suite-jvm.edn`**: `:baseline-sha256` (the SHA-256 of
+  `test/repr/java/expected/baseline.sha256` it ran on), `:frozen-jar` (the jar's pin line, `frozen_jar`'s), `:jdk` and
+  `:jdk-source` (the JDK image's `release`: `JAVA_RUNTIME_VERSION`, `SOURCE`), `:reference-sha256` (`test/baseline-results.edn`),
+  `:build` (files, classes), `:totals` (namespaces, load errors, skipped, tests, assertions, pass, fail, error, the generative
+  specs) and `:date`; a record that differs only by its date is left as it is; a failing run writes nothing. A new **step 5**,
+  run by the plain `check` (not `--suite`, not `--update`): the record's `:baseline-sha256` must be the current
+  `baseline.sha256`'s, else the check fails naming the oracle step to run (RJS2 (a)); a record of another jar pin or reference is
+  reported as a warning. `--update` says when the record no longer names the forms it wrote.
+- `test/gate/steps.edn`: the full step **`repr-java`** is `bin/repr-java check` on javac's tool, `:hosts [:javac :stage0]`, not
+  heavy, `:mem-gib 3` (measured by hand: 70 s, 1.7 GiB peak), no frozen `:env`, its inputs `[:tools :repr-java
+  "test/baseline-results.edn" "test/oracle/frozen-jar.sha256"]` (`:suite` gone: nothing of the suite runs). The new oracle step
+  **`repr-java-suite-jvm`** (`:phase :oracle`, chain `java-oracle`, heavy, `:hosts [:javac :frozen :stage0 :jdk]`, the frozen
+  variables and `REPR_JAVA_JVM_OPTS` in `:env`) runs `bin/repr-java check --suite` on the javac tool of the checkout's key the
+  last `--full` built (absent without one), `bin/gate --oracle`.
+- `test/gate/frozen-env-test.bash`: `bin/repr-java check --suite` is a frozen path, plain `check` and `check --jdk` are not
+  (the classifier and its self-test); 4 steps use the frozen JVM: j2g-edge-jvm, javac-edge-jvm, oracle-go-jvm,
+  repr-java-suite-jvm. `bin/lib/frozen.bash`'s header unchanged (it names `check --suite` as the jar's back end, still true; a
+  change to it would move `gate_key`). CLAUDE.md's JVM sentence and `--full`'s list, `bin/gate`'s header, the Makefile's
+  `repr-java-check` and a new `repr-java-suite-jvm` target.
+- The first record, the run owed on the forms of 9b5edc401 (train-14's `--update`, 2026-11-29), 2026-12-01 by hand under
+  `bin/heavy-lock` (`HEAVY_MEM_GIB=16`; javac's tool at main's key, `javac-3cd222edc473b33e161d`; the frozen v4 jar; 12 test
+  JVMs): **passed**, no regression against `test/baseline-results.edn`, the negative control failing as it must. `baseline.sha256`
+  SHA-256 `c6cfee70...6862`; 189 files compiled, 812 classes; 83 namespaces (0 failed to load, 2 skipped), 809 tests, 20,750
+  assertions (20,718 pass, 32 fail, 0 error: the baseline's own), 27 generative specs, 0 failures; JDK
+  `26.0.2.1-internal-adhoc.root.jdk26u` (`.:git:baf63fbe42b8+`). 205 s wall, 5,337 CPU s, the tree's peak 13.4 GiB (largest
+  process 5.3 GiB). The same totals as the store's 11-20 pass on the forms before 9b5edc401. The plain check with it: 70 s,
+  1.7 GiB, passed; with the record's hash altered it fails naming the oracle step.

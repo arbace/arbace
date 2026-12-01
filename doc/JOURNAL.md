@@ -28896,3 +28896,58 @@ On doc/go/MARMOT-SURVEY.md (marmot at 2b5f838622d0, no license), the user chose 
 and MAS7 (a), no change to goi's REPL (GS2 (b), standard packages imported by name on first use, stays a deferred option in
 doc/go/GOI-SPEC.md). MAS1 and MAS3-MAS6 recommend no action and were not asked: nothing is done; marmot stays prior art to
 read, cited in doc/mlir/MLIR-SURVEY.md and, by MAS5 (a), in a future survey of Arbace's own runtime.
+
+## 2026-12-01 — `bin/repr-java check --suite` to the oracle tier, its pass a record the full gate checks (suite-jvm-1201)
+
+The user's decisions of 2026-12-01 on doc/classes/REPR-JAVA-SUITE-SURVEY.md's open questions (through the main session):
+**RJS1: A** (A+ not now, B not now); **RJS2: (a) fail**: when `test/repr/java/expected/baseline.sha256` changes without a JVM
+run on it, the full gate fails until the oracle tier's `repr-java-suite-jvm` records the new hash; **RJS3**: if B is ever
+probed, on **the interpreter** (the executable's Java forms interpreter with Bytecode's loader), not j2g's program (B'); nothing
+built for it now. And the JVM run owed on today's forms (no suite run since 11-20, 42494a700; `baseline.sha256` changed on
+11-29 at 9b5edc401): run today, its pass the first record. Branch `suite-jvm-1201` from `mac/next` 7ee3e80f4.
+
+What was built (the note's option A, §5 "As built: option A"):
+- `bin/lib/repr-java/check`: `--suite` (step 4) unchanged in what it runs, its compile's and suite's output now kept
+  (`build.log`, `suite.log`); on a pass of steps 1-4 it writes `test/repr/java/suite-jvm.edn` (`:baseline-sha256`, the SHA-256 of
+  `baseline.sha256` it ran on; `:frozen-jar`, the jar's pin line; `:jdk` and `:jdk-source` from the JDK image's `release`;
+  `:reference-sha256`, `test/baseline-results.edn`'s; `:build`; `:totals`; `:date`), left as it is when only the date would
+  change; a failing run writes nothing. A new step 5 in the plain `check`: the record's hash must be the current
+  `baseline.sha256`'s, else a failure naming `repr-java-suite-jvm` (RJS2 (a)); another jar pin or reference only warns.
+  `--update` says when it leaves the record naming other forms.
+- `test/gate/steps.edn`: the full `repr-java` is `bin/repr-java check` (`:hosts [:javac :stage0]`, not heavy, `:mem-gib 3`, no
+  frozen `:env`, inputs `[:tools :repr-java "test/baseline-results.edn" "test/oracle/frozen-jar.sha256"]`); the new
+  `repr-java-suite-jvm` (`:phase :oracle`, chain `java-oracle`, heavy, `:mem-gib 16`, `:hosts [:javac :frozen :stage0 :jdk]`,
+  `:env` the frozen variables, `GATE_TEST_JOBS` and `REPR_JAVA_JVM_OPTS`) runs `check --suite` on `$GATE_JAVAC`, after the
+  templates `oracle-go-jvm` and `javac-edge-jvm`.
+- `test/gate/frozen-env-test.bash`: `bin/repr-java check --suite` is a frozen path (the classifier), plain `check` and
+  `check --jdk` are not (its self-test); 4 steps use the frozen JVM: j2g-edge-jvm, javac-edge-jvm, oracle-go-jvm,
+  repr-java-suite-jvm. CLAUDE.md's JVM sentence and `--full`'s list, `bin/gate`'s header, the Makefile (`repr-java-check`'s line,
+  a `repr-java-suite-jvm` target), JAVA-FRONTEND-SURVEY's pointer. `bin/lib/frozen.bash`'s header left as it was: it names
+  `check --suite` as the jar's back end, still true, and the file is in `gate_key` (a comment there moved the key: tried,
+  reverted).
+
+The first record (2026-12-01 07:11-07:15 UTC, `env HEAVY_MEM_GIB=16 bin/heavy-lock` around `/usr/bin/time -v env
+REPR_JAVA_EXE=.tmp/gate-exe/javac-3cd222edc473b33e161d/arbace-javac REPR_JAVA_TEST_JOBS=12
+FROZEN_JAR=.tmp/oracle-frozen/arbace-for-java-26-v4.jar bin/repr-java check --suite`; next's tool javac-9ca3867c... not built
+yet, so main's, the convert's hash check proving the forms the pinned ones): **passed**. `baseline.sha256`'s SHA-256
+c6cfee70626de8f2422eee82c337dd64351ef52205bab1d832c96719df086862; 189 files compiled by the frozen jar, 812 classes; 83
+namespaces (0 failed to load, 2 skipped), 809 tests, 20,750 assertions, 20,718 pass, 32 fail, 0 error (the baseline's own: no
+regressions against test/baseline-results.edn), the negative control failing as it must, 27 generative specs, 0 failures; JDK
+26.0.2.1-internal-adhoc.root.jdk26u (SOURCE .:git:baf63fbe42b8+); the jar 4b6f0319...640a. 205 s wall, 4,796 user + 541 system
+CPU s, the process tree's peak 13.4 GiB by a 2 s sampler (largest single process 5.3 GiB): `:mem-gib` 16 kept (the store's ten
+passes 12.0-16.1 GiB). The totals equal the 11-20 pass's (42494a700, before 9b5edc401): the 11-29 re-record changed no outcome.
+
+Checks run (light): plain `bin/repr-java check` before the record (fails at step 5, "no test/repr/java/suite-jvm.edn"; steps 1-3
+pass; 70 s, 1.7 GiB), with it (passes), with its hash altered (fails naming the oracle step; restored); the record read by stage
+0's reader; frozen-env-test, declared-env-test, chain-needs-test, frozen-test, stale-comments-test, caches-test and
+claude-md-test passed; crops-test fails its "steps.edn's chains" check on next's base too (not this branch's); `gate.crops check`
+0 problems; `bin/gate --plan`, `--full --plan` (397 steps) and `--oracle --plan` (98 steps, repr-java-suite-jvm "never passed")
+parse the table. Keys: `gate_key` unchanged (e53a84f3...), the javac keys unchanged (bin/lib/repr-* is out of them); the steps
+whose inputs hold `test/repr/` or `bin/lib/repr-java/` (repr-java, repr/java's tree checks, repr-java-closure, reap,
+records-check) move, as any change there does.
+
+Alternatives (the note's §2): A+ (the round trip's "same code" judged by an own class-file comparison each run) and B (upstream
+Clojure on Arbace's interpreter and bytecode loader) not now, by RJS1; RJS2 (b), a warning and the run owed to the next tag,
+rejected by the user for keeping the guarantee. In the record: the reference's hash and the jar's pin are recorded but only
+warned on (RJS2 names the forms; the jar is frozen); a record without a date (git's history its date) rejected for being
+less readable, the date-only rewrite skipped instead.
