@@ -247,8 +247,12 @@
     (concat
       (when (and (:outer-instance? d) (m/in-world? (:outer d)))
         [(tag (symbol (nm/field-name (a/this0-name n))) (gt pkg (str "L" (:outer d) ";")))])
+      ;; a captured local of a class declared outside the world too (A8, Go's any), as the constructor, which
+      ;; decls/class-methods keeps by m/member-mdesc? of its real descriptor, sets it and the code reads it (the
+      ;; Ghidra demo's DockingWindowManager's anonymous listener capturing a java.awt.Component; sleighcompile,
+      ;; 2026-12-01)
       (when (#{:local :anon} (:nesting d))
-        (for [b (:captures @(:state d)) :when (m/desc-in-world? (:type b))]
+        (for [b (:captures @(:state d)) :when (m/member-desc? n (:type b))]
           (tag (symbol (nm/field-name (capture-field-name n b))) (gt pkg (:type b))))))))
 
 (defn synthetic-fields
@@ -332,6 +336,13 @@
           (cond
             (or (nil? sup) (= sup "java/lang/Object")) nil
             (not (m/in-world? sup)) (c/emit! (c/missing-expr (str "superclass " sup) "V"))
+            ;; a superclass jrt writes by hand whose struct has no such constructor method (ReentrantReadWriteLock, which
+            ;; jrt makes only by ReentrantReadWriteLock_New: Ghidra's ghidra.util.Lock extends it; the Ghidra demo's
+            ;; sleighcompile, 2026-12-01): a J2g_Missing stub, as code/missing-reason's "jrt lacks constructor" of a new
+            (and (m/hand-written? sup)
+                 (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name sup)) (nm/ctor-base (:desc (:ctor node))))))
+            (c/emit! (c/missing-expr (str "jrt lacks constructor " (str/replace sup "/" ".") (:desc (:ctor node))
+                                          " for a subclass") "V"))
             :else
             (let [ss (list (symbol (str ".-" (m/go-name sup))) 't)
                   sctor (:ctor node)

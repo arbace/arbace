@@ -29353,3 +29353,50 @@ Jobs 3 (SleighCompile) and 4 (Ghidra's tests) are queued on next 8ce0c4174, with
   (control: `type.isAssignableFrom` stays a method call); ISet.Caching's bridge calls no `Impl_` and throws
   `'r.UIter r.ISet.iterator()'`, the control CSet.Caching's calls `Impl_Iterator__J_r_UIter_J`.
 - Not rerun: the Ghidra build (the caller reruns job 3); no gate. gate_key moves (arbace/j2g).
+
+## 2026-12-01 — j2g-cut-iface-1201 (2): every error of the Ghidra module, three more kinds
+
+- The whole error list: a copy of the failed module (`work-amd64/mod`) type-checked with TamaGo's Go, `go build -trimpath
+  -buildvcs=false -overlay .tmp/jrt-go/overlay/overlay.json -gcflags=arbace/lang=-e ./lang` (the build's environment,
+  GOMAXPROCS 16), under `bin/heavy-lock` (HEAVY_MEM_GIB=24; 37 s once admitted): 313 errors (the worktree's
+  `.tmp/fullerr/errs.txt`). 267 are kind (1) of the entry above (63 interface methods, every one naming a class outside
+  the world: java.awt's, javax.swing's, java.beans', jdom2's, jung's, commons-collections4's ...) and the ImmutableSet bridge
+  (3); 16 are kind (2) (15 `GetClass__Class`, one `Equals_O__Z` on `any`). The rest, three more kinds:
+  4. 21 `t.F_val_X undefined`: an anonymous class's captured local of a class declared outside the world
+     (DockingWindowManager's HierarchyListener capturing its `Component`, the constraint editors' `JSpinner` and
+     `JTextField`, commons-collections4's `Predicate`): its constructor (kept by `class-methods`, its real descriptor's
+     classes members by `m/member-mdesc?`) sets the field and its code reads it, but `decls/extra-fields` left it out of
+     the struct by `m/desc-in-world?`.
+  5. 5 `t.F_this_0 undefined` and 3 `undefined: ..._New_...`: inner classes of a class j2g refuses (ThemeColorTree,
+     VersionHistoryPanel, GraphViewer: their JPanel and jung superclasses), translated without `this$0` (its class is not
+     in the world) and without constructors (their real descriptors name it), while their code read `Outer.this`
+     (`:this-path`) and created a sibling inner class (`new ColorValueNode(colorValue)`): `code/missing-reason` checked a
+     `new` by its declared descriptor alone and had no case for the enclosing instance.
+  6. 1 `t.ReentrantReadWriteLock.Ctor undefined`: Ghidra's `ghidra.util.Lock extends ReentrantReadWriteLock`, jrt's
+     hand-written class, whose struct has no constructor method (jrt makes it by `ReentrantReadWriteLock_New` alone;
+     ReentrantLock has `Ctor` since B2, 2026-11-16).
+- The fix (arbace/j2g): (4) `extra-fields` keeps a captured local by `m/member-desc?` (Go's `any` for an outside class), as
+  the constructor; (5) `missing-reason`: a `new` of a translated class also by its real descriptor (`a/ctor-real-desc`,
+  as `class-methods`), and `:this-path`/`:outer-param-path` through a class whose outer class is not in the world are
+  `J2g_Missing` naming that class's refusal (no instance of such an inner class exists: it has no constructor);
+  (6) `ctor-call-translator`: a `super(...)` of jrt's hand-written class whose struct (jrt's scan, promoted methods
+  included) lacks the constructor's method is `J2g_Missing` "jrt lacks constructor C(desc) for a subclass", the test
+  `dyn`'s constructors already make. Without outside declarations none of the six changes what the shipped build writes:
+  every case they change was a Go compile error before. J2G-SPEC §4.1 (A8) says so.
+- Alternatives: for (5), keeping `this$0` as `any` and the constructors would make classes of a refused outer creatable
+  from nowhere (the outer has no instance); for (6), a `Ctor` and `Ctor_Z` for jrt's `ReentrantReadWriteLock` (as
+  ReentrantLock's) is the complete answer, so that `ghidra.util.Lock` works, but it changes the runtime (its key and every
+  build); left open for the user: with this change `new ghidra.util.Lock(...)` throws UnsupportedOperationException when
+  reached.
+- Checked against the module: every concrete type of it (6,746 with `Ref`) that has the marker `Is_I` of an interface of
+  kind (1) already has each of the 63 methods (a text scan of the printed Go, promotion through embedded structs and jrt's
+  included), so the interfaces' new elements make no type stop implementing them; a scan of its 4,643 calls through an
+  embedded struct (`t.S.M(`) finds the ImmutableSet bridge alone.
+- Tests: `test-cut-iface` grows the fixtures `r.Watch` (an anonymous Runnable capturing a `Component`), `r.Panel` (a
+  JPanel, taken out of the world as j2g refuses it, with inner classes `Leaf` and `Root`, Root creating a Leaf and returning
+  `Panel.this`) and `r.RwLock` over ReentrantReadWriteLock with the control `r.RLock` over ReentrantLock: the captured
+  field is in the struct and every field the class reads or sets is; Root reads no `F_this_0`, `Panel.this` is J2g_Missing
+  naming `class r.Panel is not in the closed world`, no `Leaf_J_New` is called and Leaf has none (control: with Panel in
+  the world Root has `F_this_0` and calls Leaf's New); RwLock's constructor calls no `.Ctor` and stubs with the text,
+  RLock's calls `.Ctor`. `bin/j2g-unit` on the same executable: with next's j2g 310 pass, 19 FAIL (the 7 known and 12 of
+  the new); with this branch 322 pass, the same 7 FAIL.
