@@ -28854,3 +28854,45 @@ standing goal (100 on every listed crop) is not lowered by a building row (the a
 now (not "never"). Asked when ML1 should start (after the goal, now with light agents, or parked), the user chose to park it:
 no start date. The other proposals (MLS3-MLS17, MLS19-MLS22) stay open, recorded as the survey's recommendations, to decide
 when MLIR is unparked. The survey's head and doc/AGENDA.md's line say so.
+
+## 2026-12-01 — marmot, a Go compiler on MLIR and LLVM: a survey (marmot-survey-1201)
+
+The user asked (2026-12-01) for a survey of https://github.com/Gaurav-Gosain/marmot: what it is and what it could bring to
+Arbace; a design document only, nothing implemented or vendored. Written as doc/go/MARMOT-SURVEY.md (doc/go/: marmot is a Go
+toolchain, and the parts of Arbace it touches are goi, the Go build, the Go runtime and its long-term design), at `mac/next`
+7ee3e80f4.
+- Read: one shallow clone into `.tmp/prior-art/marmot` at `2b5f838622d096c6d9c99053614e4d75cfcb6cb8` (branch `main`,
+  2026-11-30 18:30 UTC; first commit `b1b92f5343fed839b764d1389480af506c56f4fc`, 2026-11-11), files read only, nothing built,
+  run or downloaded; the GitHub API anonymously (1,410 commits in 20 days by one contributor, no release or tag, 114 stars,
+  4 issues, 1 open). **License: none** (no LICENSE file, GitHub `license: null`): all rights reserved, so nothing of the
+  author's own may be vendored or committed. The parts it carries under others' licenses (Go's and x/tools' files, BSD 3-Clause;
+  Charmbracelet's fang and staticcheck's `unused`, MIT; `tests/world`'s vendored modules, their own) each have an upstream to
+  take from instead. Nothing was added to LICENSE.md.
+- What it is: a Go compiler keeping `go/types` and x/tools' SSA, writing MLIR (the `llvm` dialect and a small `go` dialect) from
+  a Go front end (`internal/`, 81k lines), compiled by a C++ back end on LLVM and MLIR 22 (`backend/`, 32k lines, with tier0, a
+  direct emitter of ELF and Mach-O objects), linked by clang with a runtime in C (`runtime/core/`, 20k lines: a non-moving
+  partly conservative collector, an M:N scheduler) and replaced standard packages (`lib/src/`, 32k lines of Go); a go-command
+  replacement around it (check, fix, repl, mcp, ...); 650 test programs with gc goldens in ten tiers, 108 of `$GOROOT/test`, 43
+  pinned real modules, Bend 2 and Lean 4 proofs of optimizer rules and model checks of the runtime pinned by token hashes
+  (`verify/`). Its needs (the host's Go 1.27, LLVM/MLIR 22, CMake, Ninja, clang; modules outside goi's table) and its output (a C
+  runtime under an OS, no `GOOS=tamago`) run against Arbace's rules and direction.
+- One check run: `bin/repr-go syntax-errors --decls` on stage 0 (hard-linked from `../next/target/seed`, `bin/seed --kept`) over
+  four of its Go files: no syntax or declaration error (0.02 s). No native read (it needs marmot's modules).
+- Benefits ranked: B1 `tests/run` as a goi corpus (technically good, blocked by the license); B2 a world corpus of real modules
+  of Arbace's own making (moderate, later); B3 its runtime and model checks as prior art for Arbace's own runtime design
+  (moderate, as reading); B4 a Go-to-LLVM-forms lowering (weak to moderate: gc as forms is the path to the ISA); B5 pins of
+  transcribed functions (weak); B6 the playground's stage view and diagnostics (weak); none for vendoring, running or building
+  it, building Arbace with it, the parked items (box, GUI, macOS UI, iOS) or goi's REPL design (marmot imports standard packages
+  on first use, goi's still-open GS2 (b)).
+- Recommendation: no action now. Open for the user: MAS1 (a) nothing vendored; MAS2 (a) no corpus from `tests/run` (b, asking
+  the author for a license, the user's call); MAS3 (a) now, (b) a world corpus kept as an idea; MAS4 (a) no Go-to-LLVM lowering;
+  MAS5 (a) cite marmot when Arbace's runtime design is surveyed; MAS6 (a) no pins of ported functions; MAS7 (a) nothing for the
+  parked items or the REPL ((b) GS2 (b) only by the user's taste). Light only: no build, no gate.
+
+## 2026-12-01: marmot: the user's decisions on the survey
+
+On doc/go/MARMOT-SURVEY.md (marmot at 2b5f838622d0, no license), the user chose MAS2 (a), not to ask the author for a license
+(the one asset of marmot's own worth having, its `tests/run` programs as a goi corpus, stays blocked; Go's cells are at 100),
+and MAS7 (a), no change to goi's REPL (GS2 (b), standard packages imported by name on first use, stays a deferred option in
+doc/go/GOI-SPEC.md). MAS1 and MAS3-MAS6 recommend no action and were not asked: nothing is done; marmot stays prior art to
+read, cited in doc/mlir/MLIR-SURVEY.md and, by MAS5 (a), in a future survey of Arbace's own runtime.
