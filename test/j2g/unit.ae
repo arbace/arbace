@@ -72,17 +72,82 @@
     (check "unresolved: Holder not analyzed, marked failed with that cause"
            (let [s (st "p/Holder")] (and (:analyzed s) (= (:analysis-failed s) "members: Unknown type: Gadget")))
            (pr-str (select-keys (st "p/Holder") [:analyzed :analysis-failed])))
-    (check "unresolved: User's failure names Holder's cause"
-           (let [[m & more] (of "p/User")]
-             (and (nil? more) (str/starts-with? m "analysis: No accessible constructor of p.Holder")
-                  (str/ends-with? m "(because p/Holder: members: Unknown type: Gadget (the import javax.nonesuch.Gadget))")))
-           (pr-str (of "p/User")))
+    ;; since j2g-method-refuse-1201 User's use, which creates Holder, is refused alone (test-refuse-method)
+    (check "unresolved: User not refused, its use refused alone at Holder"
+           (and (empty? (of "p/User"))
+                (str/starts-with? (str (some (fn [[[mn] why]] (when (= mn "use") why)) (:refused-methods (st "p/User"))))
+                                  "No accessible constructor of p.Holder")
+                (some #(= "twice" (first %)) (keys (:bodies (st "p/User")))))
+           (pr-str (of "p/User") (:refused-methods (st "p/User"))))
     (check "unresolved: Clean analyzed, no failure"
            (and (empty? (of "p/Clean")) (:analyzed (st "p/Clean")) (nil? (:analysis-failed (st "p/Clean"))))
            (pr-str (of "p/Clean")))
     (check "unresolved: no empty conversion message (\"Cannot convert ... to \")"
            (not-any? (fn [[_ msg]] (re-find #"Cannot convert .* to\s*$" (str msg))) failed)
            (pr-str failed))))
+
+;; j2g-method-refuse-1201 (the Ghidra demo's ANTLR job: StringTemplate 4's ST refused whole for its inspect()'s new
+;; STViz, a Swing class): a method whose analysis fails at a class it names whose header or members did not resolve is
+;; refused alone (arbace.j2g.world/method-refusal), its body throwing UnsupportedOperationException with the failure; a
+;; constructor, or a failure naming no such class, fails the class as before. The fixture test/j2g/unit/refusemethod/.
+
+(defn test-refuse-method []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/refusemethod" :tree true}] :variant-files []))
+        of (fn [n] (vec (for [[c msg] (:failed world) :when (= c n)] msg)))
+        st (fn [n] (w/with-world world (some-> (a/decl n) :state deref)))
+        mw (let [mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        go (fn [mn] (w/with-world world
+                      (binding [m/*w* mw env/*declared* (:classes e)
+                                code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                        (try (let [mm (some #(when (= mn (:name %)) %) (:methods (a/decl "p/Tpl")))]
+                               (binding [decls/*reached* #{["p/Tpl" (:name mm) (:desc mm)]}]
+                                 (doall (decls/method-forms (m/pkg "p/Tpl") "p/Tpl" mm))))
+                             (catch Throwable t (str "threw: " t))))))
+        syms (fn [f] (set (for [x (tree-seq coll? seq f) :when (symbol? x)] (name x))))
+        strs (fn [f] (filter string? (tree-seq coll? seq f)))
+        why (get (:refused-methods (st "p/Tpl")) ["inspect" "()Ljava/lang/Object;"])]
+    (check "refuse-method: Viz's failure is its members'"
+           (= (of "p/Viz") ["members: Unknown type: Frame (the import javax.nonesuch.Frame)"]) (pr-str (of "p/Viz")))
+    (check "refuse-method: Tpl is not refused"
+           (and (empty? (of "p/Tpl")) (nil? (:analysis-failed (st "p/Tpl")))) (pr-str (of "p/Tpl") (:analysis-failed (st "p/Tpl"))))
+    (check "refuse-method: inspect refused alone, at Viz's constructor"
+           (str/starts-with? (str why) "No accessible constructor of p.Viz") (pr-str (:refused-methods (st "p/Tpl"))))
+    (check "refuse-method: viewer refused alone, at its anonymous class's field naming Viz"
+           (str/includes? (str (get (:refused-methods (st "p/Tpl")) ["viewer" "()Lp/Task;"])) "p.Viz")
+           (pr-str (:refused-methods (st "p/Tpl"))))
+    (check "refuse-method: viewer's anonymous class, left unfinished, failed with it"
+           (let [s (st "p/Tpl$1")] (and (:analyzed s) (str/includes? (str (:analysis-failed s)) "p.Viz")))
+           (pr-str (select-keys (st "p/Tpl$1") [:analyzed :analysis-failed])))
+    (check "refuse-method: Tpl's other members analyzed"
+           (let [b (:bodies (st "p/Tpl"))]
+             (and (every? #(contains? b %) [["render" "()Ljava/lang/String;"] ["twice" "(J)J"]])
+                  (some #(= "<init>" (first %)) (keys b))
+                  (not (contains? b ["inspect" "()Ljava/lang/Object;"]))))
+           (pr-str (keys (:bodies (st "p/Tpl")))))
+    (check "refuse-method: the world lists the refused methods, sorted"
+           (= (mapv #(subvec % 0 3) (:refused-methods world))
+              [["p/Tpl" "inspect" "()Ljava/lang/Object;"] ["p/Tpl" "viewer" "()Lp/Task;"]])
+           (pr-str (:refused-methods world)))
+    (check "refuse-method: inspect's Go body throws J2g_Missing with the method's refusal"
+           (let [f (go "inspect")]
+             (and ((syms f) "J2g_Missing")
+                  (some #(str/starts-with? % "method p.Tpl.inspect()Ljava/lang/Object; was refused by j2g: No accessible constructor of p.Viz") (strs f))))
+           (pr-str (go "inspect")))
+    (check "refuse-method: twice's Go body is its code (the control)"
+           (let [f (go "twice")] (and (not (string? f)) (not ((syms f) "J2g_Missing"))))
+           (pr-str (go "twice")))
+    (check "refuse-method: control: a constructor creating Viz refuses its class as before"
+           (let [[m & more] (of "p/Holds")]
+             (and (nil? more) (str/starts-with? (str m) "analysis: No accessible constructor of p.Viz")
+                  (nil? (:refused-methods (st "p/Holds")))))
+           (pr-str (of "p/Holds")))
+    (check "refuse-method: control: a method failing at no unresolved class refuses its class as before"
+           (let [[m & more] (of "p/Typo")]
+             (and (nil? more) (str/starts-with? (str m) "analysis: ") (nil? (:refused-methods (st "p/Typo")))))
+           (pr-str (of "p/Typo")))))
 
 (defn test-unresolved-related
   "queue 447: a class built on an unresolved one (extending it, or a member class of it) that fails at
@@ -142,10 +207,12 @@
         failed (into {} (map vec (:analysis-failures r)))]
     (check "analyze-only: report.edn written, marked :analyze-only" (true? (:analyze-only r)) (pr-str (keys r)))
     (check "analyze-only: no :errors (the status is 0)" (empty? (:errors ret)) (pr-str (:errors ret)))
-    (check "analyze-only: Holder's members failure and User's named cause"
+    ;; since j2g-method-refuse-1201 User is not refused: its use, creating Holder, is refused alone (:refused-methods)
+    (check "analyze-only: Holder's members failure, User's use refused alone"
            (and (= (get failed "p/Holder") "members: Unknown type: Gadget (the import javax.nonesuch.Gadget)")
-                (str/ends-with? (str (get failed "p/User")) "(because p/Holder: members: Unknown type: Gadget (the import javax.nonesuch.Gadget))"))
-           (pr-str (:analysis-failures r)))
+                (not (contains? failed "p/User"))
+                (= (mapv #(subvec % 0 2) (:refused-methods r)) [["p/User" "use"]]))
+           (pr-str (:analysis-failures r) (:refused-methods r)))
     (check "analyze-only: nothing translated (no gen/ nor prog/)"
            (not (or (.exists (io/file out "gen")) (.exists (io/file out "prog")))))
     (check "analyze-only: the classes analyzed counted (Clean, Holder, User)" (= 3 (:classes r)) (pr-str (:classes r)))))
@@ -1678,6 +1745,7 @@
   (test-support-tables)
   (test-unresolved-cause)
   (test-unresolved-world)
+  (test-refuse-method)
   (test-unresolved-related)
   (test-analyze-only)
   (test-throws)
