@@ -29554,3 +29554,40 @@ mac, and their SHAs are in the main checkout's `.tmp/keep/deleted-branches-1201.
   swapped at the GIL's hand-off, the same `_pickle` segfault) and `de740ca45` (py-cthreads-1127: a pool, released at the thread's
   outermost entry). The branch's test_datetime limit of 900 s is on next as `1939a8916`. Its merge 4c17d8cc2's three parents
   (120b1b912, py-footprint a84296be9, py-timeouts 63f8cc0fb) are all ancestors of next.
+
+## 2026-12-01 — the Ghidra demo's jobs 3 and 4 on next e5408d79a: j2g passes; the Go object of arbace/lang passes 4 GiB
+
+Job 3 (SleighCompile; the demo's `bin/run-g1 build`, worktree j2g-cut-iface-1201 at e5408d79a, next's gate build e53a84f3 as the
+program base) ran from 18:32 UTC. j2g's whole-program translation passed in 6,784 s: the cut world with j2g-cut-iface-1201's
+fixes translates and type-checks. go build was then killed at its heavy-lock cap (45 GiB, 125% of HEAVY_MEM_GIB=36) while
+compiling `arbace/lang`. That package is 234,824,727 bytes of Go in 5,034 files; the gate build's jrt, at 71 MB, peaks at 8.5 GiB
+(doc/STANDALONE-NOTES.md, "What gc needs"). Job 4 (the JUnit program junitg1, SoftwareModeling's plan plus its tests: a superset
+of job 3's program) was stopped in its read so that it would not reach the same cap three hours later.
+
+The retry compiled `lang` alone from the kept j2g output (bin/build-go with program_build_go's arguments, ARBACE_GO_BIG_C=1,
+ARBACE_GO_BIG_GOGC=25, GOMEMLIMIT=50GiB, HEAVY_MEM_GIB=46): 2,351 s, peak 53,714,112 KiB (51.2 GiB). The link then panicked in
+cmd/internal/goobj's reader: "slice bounds out of range [::2399902520] with capacity 2372366745". The cause is the object's
+size. The package archive in Go's build cache is 6,749,076,256 bytes: `__.PKGDEF` 81,741,892 bytes, then `_go_.o`, whose ar
+header says 2,372,366,940 bytes but whose real size is 6,667,334,236 (the header holds it mod 2^32). Go's object format keeps
+its block offsets as uint32 (`goobj.Header.Offsets`, cmd/internal/obj/objfile.go's `w.Offset()`), so an object of 4 GiB or more
+cannot be linked. No setting of the compile or the lock fixes that; job 4 was not run again (its program is larger).
+
+What fills `lang` (the printed module, `target/arbace-go/programs/sleighcompile/work-amd64/mod/lang` in that worktree):
+`j2g_dyn.go` 115,315,931 bytes (49%), `j2g_classes.go` 40,860,078 (the reflection tables: each class's invoke and get
+switches), then the classes: `J_ghidra*` 41.6 MB in 2,679 files, `J_org*` 10.9 MB, `J_docking*` 7.7 MB, `J_com*` 5.7 MB, and the
+runtime. Of `j2g_dyn.go`, 109.8 MB are declarations: each of the 183 proxy types `DynSub_C` has a slot map `dynSlots_DynSub_C`
+(about 590 KB), and each is the global `dynSlots` (8,981 interface method keys, the same numbering) followed by C's own methods
+from 8,981 on (arbace/j2g/dyn.ae, `sub-forms`). Sharing that prefix (each proxy's map built at init from `dynSlots` and a literal
+of its extras) halves the Go source but changes the object little: a map literal compiles to static arrays, about 66 MB of
+object for all 183. The object's bulk is code. A measurement on `arbace/oi` (456,694 bytes of Go, no imports): its archive is
+7,631,040 bytes, and 5,365,878 with `-gcflags=-dwarf=false`, so the compiler's DWARF is about 30% (the executable is linked
+`-s -w`, so it carries none). For `lang` that alone gives about 4.7 GB, still over the limit.
+
+The two ways on, for the user to decide: (a) shrink the program's `lang` under 4 GiB: no DWARF for the program's packages, the
+proxies' slot maps shared, the reflection tables only for the classes reflection reaches (the demo's metadata roots, A6), and a
+narrower world; fragile as the demo grows. (b) j2g splits a program's classes over several Go packages, so that no object
+nears the limit (and the compile's 51 GiB peak falls, its packages compiled in parallel); robust, but Java's packages are
+cyclic and Go's imports may not be, so it is j2g design work. Runs, logs and scripts: the main checkout's
+`.tmp/goal/ghidra-slots/runs/1201-job3-cutiface`, `1201-job3b-cutiface` (with `gotimes.txt`, each compile's seconds and peak),
+`1201-job4-cutiface`, `1201-job4b-cutiface`, `retry-34-1201.sh`; the slot tables compared in `.tmp/keep/dynslots-1201/`. The essential
+gate on next e89f5c3b5 started at 22:24 UTC, once the jobs were stopped.
