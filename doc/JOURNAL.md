@@ -26555,3 +26555,35 @@ keys CRATE` takes threads.rs' closure too: core 278 keys, alloc 28, byte for byt
 nothing was rerun. Why: the six non-generic items threads.rs needs are called only from std's instances, so no core or alloc item
 reaches them; as defs they are built, and L2 reaches the other eleven. Alternative considered: recording them as export keys alone
 (exported, never items). The main agent agreed (the coordinator, 2026-12-01).
+
+## 2026-12-01 — Rust C6: slice 22c, the NeverShortCircuit family (queue 600c, VM)
+
+What was done: the family's rows in std.rs' closure (core's unicode conversions through array::map's try_map), probed with
+core's lib-unit build of conversions::to_upper, lookup and f64's FromStr at the full targets. from_residual was already equal.
+branch's Break arm is kept at the instance (600e's concrete locals), so its allocas and two traps were ours already, and only the
+discriminant's load was missing. Four commits, named in the survey's "Slice 22c":
+- 8f05c1576 codegen.ae: Discriminant through codegen_consume's operand.
+- d28e3eb95 codegen.ae: MergingSucc's edges as RemoveNoopLandingPads redirects them, a plain target in a nop pad the resume block.
+- cee5c974c build_run.ae (shared): a union's aggregate in eval-promoted, and a MaybeUninit inline constant evaluated to `(undef)`.
+- 73fd68346 codegen.ae: an `(undef)` constant, and Repeat's memset of undef for an all-uninit element.
+array-try_from_fn-{constant#2} was wanted and exported into the cache (not recorded). One measure: core L2 932 -> 935 of 937,
+alloc unchanged, own 6,361 -> 6,364, the 74 cases 234,664 -> 234,652 rustc's defines (four cases -3, none up), no row lost by
+symbol.
+
+Sources: rustc-1.99.1-src's rustc_codegen_ssa/src/mir/{rvalue.rs (Discriminant via codegen_consume, Repeat's all_bytes_uninit),
+operand.rs (OperandRef::codegen_get_discr), analyze.rs (process_place's downcast rule), block.rs (codegen_terminator's
+mergeable_succ)}, rustc_mir_transform/src/remove_noop_landing_pads.rs (the resume block redirect), library/core/src/array/mod.rs
+(try_from_fn, try_from_fn_erased), library/core/src/ops/control_flow.rs; std's IR (std-sgn, core's cgu 14) for try_from_fn's memset.
+
+Why: the brief's item 1. The NeverShortCircuit rows keep core's defines in std.rs' closure.
+
+Alternatives considered:
+- For the discriminant, loading only for Variants::Single. But codegen_consume loads every scalar or pair, and the multiple
+  case already loaded the same way, so the rule is uniform.
+- For the merge, keeping plain targets into nop pads as they are rather than the resume block. rustc redirects them, and the
+  emission already keeps the resume block for such jumps (queue 581's kept-nop?).
+- For try_from_fn_erased's drop flag (rustc's IR has no flag local and no cleanup switch), porting a guess at rustc's
+  elaboration. It stays parked with alloc's assume_init until rustc's MIR is seen.
+- parse_long_mantissa's closure is a different mechanism (a constant array's alloca), so it is left to 600e.
+
+No gate.
