@@ -7362,3 +7362,58 @@ Left: trace_fn's symbol lacks v0's binder. Our instance's `dyn FnMut(&Frame)` ha
 bound (`DG_`, `RL0_`), so the type that reaches mono's mangler has lost the binder. gimli's derived impl#49 clone has an
 extra `br` into its resume block. Core's export predates the DerefMut commits; a core export would add DropGuard::deref_mut
 and update core's own field-place derefs.
+
+### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
+
+The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,
+codegen, passes and mono, so the caches were exported again first: core whole (1,768 bodies, then 2 bodies of the old cache
+appended by key, str::pattern's next_match and into_searcher, which the merged front end no longer exports: 600c's
+regression), alloc (437) and std (742). The merge's control is a std build and compare on 272e28491 (b9, mine11).
+
+The merge's control, by symbol against slice 18e's mine10: **no row was lost**. 29 rows went from differs to equal and 92
+from refused to equal; 326 rows are new (273 equal). L2 went 5,332 -> 5,724 equal of 5,595 -> 5,917 callees (differs 112
+-> 128, refused 151 -> 65); the items 295 -> 297 of 325. The rows the brief names: trace_fn is equal (600g's dyn-binder
+keeps the object's `for<'a>` binder through erase, so the call_mut instance prints `DG_..RL0_`); BTreeMap::into_iter's two
+instances (the DerefMut kept from 600e) are equal; slice::last, getenv's, File::open's and Once's closures and their
+call_once shims, and `[IoSlice; 0]`'s users (600c's kept duplicates) are equal; the 6 quicksort rows are built (the fresh
+core export has the FreezeMarker small_sort's keys, `{impl#3}`, `{impl#4}`, `{impl#6}`'s small_sort and threshold,
+small_sort_general and the networks): 113 of the sort rows equal, 25 differ. Barrier::wait and MutexGuard::deref_mut are
+threads.rs rows, not in std's L2 here. One row went from differs to refused: object's Note::name ("constant index from the
+end of a slice without its length": 600c's kept codegen reads the length of an SSA fat pointer only).
+
+Three commits on top:
+- codegen (c7d42b7bc): MergingSucc. RemoveNoopLandingPads turns only an unwind edge into a nop landing pad into `continue`;
+  any other successor that is one (a kept parameter drop's `-> resume` in a cleanup chain) stays an edge, folded to the one
+  resume block. Our mergeable test had dropped every edge into a nop pad, so the last parameter drop of a cleanup chain had
+  no successor and was emitted as its own block with a `br` into the resume block. The pads now count as one block for the
+  predecessors. gimli's LineProgramHeader clone (impl#49) is equal; Successors::next and extend_desugared (600g's
+  threads.rs rows) have the same shape.
+- build_run (6e2157576): o0-opaque-drops. The export's ElaborateDrops could not reveal another module's opaque type
+  (resume_unwind's rtprintpanic!: `out` is panic_output's `impl Write`, Stderr), so its drops stayed, each with its own
+  cleanup block. In the runtime body the type is revealed: a glue-less drop of a local the generic body has concrete (no
+  parameter's drop) is what rustc's post-analysis ElaborateDrops makes a goto, and o0-instance-normalize makes it one before
+  SimplifyCfg. resume_unwind, panic_with_hook, default_alloc_error_hook and print_to are equal. Revealing in passes'
+  ElaborateDrops instead was tried and dropped: the export's process has no hidden type for an `[:ext-opaque ..]` of another
+  module (the exports' :opaques are read only by the lib-unit run).
+- codegen (f42fe3115): a memory local's slice pointer whose deref takes a constant index from the end loads both
+  halves (its length), and `&(*_l)[from:-to]` consumes the pointer once, project_subslice's gep by `from` left unfolded for
+  a non-constant pointer, the length less from + to. Note::name (`[name @ .., 0]`) is equal.
+
+Numbers (d2, dev2), by symbol against the merge's mine11: 14 rows became equal (13 from differs, 1 from refused), none was
+lost; against mine10 none was lost. L2 **5,735 equal, 118 differ, 64 refused of 5,917**; items 300 equal, 7 differ of 325.
+own 7,742 -> 8,150 (read back equal, both controls differ); own-std 73 of 74 cases down, none up. **abort.rs 1,339 -> 932
+rustc's of 8,935** (std 710 -> 303), eval/std.rs 1,927 -> 1,520, threads.rs 1,773 -> 1,365; most of it the merge (the
+other lines' fixes and the fresh core export), not measured apart.
+
+Left:
+- 600g's alloca count/order class (mpmc Context::new, Parker::new_in_place, Arc::<Inner>::new): rustc's IR has a memcpy
+  chain through allocas of the callees LLVM inlined (`Atomic::new`'s result stored, copied, copied again), where ours stores
+  once; and Arc::new's first allocas are the inlined Box::new's. Not probed here: those defines need 600g's std keys
+  (thread-spawnhook-run_spawn_hooks, sync-mpmc-context-{impl#0}-new, ...), which std's committed keys lack.
+- ptr::copy's precondition at a constant count (21 rows, partition_lomuto_branchless_cyclic's closure and swap_unchecked):
+  rustc's IR stores `i8 0` for `T::IS_ZST || count == 0`, ours `icmp eq i64 1, 0` then zext. Re-folding the clone after the
+  phis (CloneAndPruneIntoFromInst's incremental simplifyInstruction) did not change it, so the comparison is not the
+  inliner's clone; codegen's fold-bin folds a constant pair, so its operand reaches codegen as something else. Next: the
+  closure's built MIR at that comparison.
+- Iterator::position's check closures: 20 equal, 4 differ (600c's upvars fix in the merge built them).
+- the drop-flag family and NeverShortCircuit, parked.

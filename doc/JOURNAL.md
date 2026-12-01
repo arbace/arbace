@@ -26522,3 +26522,25 @@ signature ABI from its callee info, which this path does not carry for constants
 which is after SimplifyCfg and would keep the blocks; for DerefMut, adding a third element to the adjustment pairs, which
 the typeck facts would compare with rustc's lists. The DerefMut rule overlaps 600g's 47f531b2f (the coordinator was told);
 the merge keeps one.
+
+## 2026-12-01 — std's differing L2 callees, slice 19e (queue 600e, VM)
+
+After the slice 18 merge (272e28491) the caches were exported again (core whole, 1,768 bodies, plus 2 of the old cache by key;
+alloc 437; std 742) and the merge's control was built and compared on 272e28491 itself (b9, mine11; a second worktree on the
+dev branch, its `.tmp` the main one's, held the work meanwhile so the control stayed the merge's). By symbol against mine10
+no row was lost; L2 5,332 -> 5,724 equal of 5,917 callees. trace_fn's binder, the DerefMut rows and 600c's kept duplicates
+(slice::last, the closures' call_once shims, `[IoSlice; 0]`) are equal; the quicksort rows are built with the fresh core export.
+Three commits, each after rustc 1.99.1's behaviour:
+- codegen c7d42b7bc: MergingSucc drops only the unwind edge into a nop landing pad (RemoveNoopLandingPads' Continue); another
+  edge into one stays, counted as the one resume block. gimli's LineProgramHeader clone equal.
+- build_run 6e2157576: o0-opaque-drops, a concrete local's glue-less drop in an exported body is a goto (the export could not
+  reveal panic_output's `impl Write`; rustc's post-analysis ElaborateDrops does). resume_unwind, panic_with_hook,
+  default_alloc_error_hook, print_to equal. Alternative tried and dropped: revealing in passes' ElaborateDrops (the export's
+  process has no hidden type for another module's opaque type).
+- codegen f42fe3115: a memory slice pointer's constant index from the end reads its length; `&(*_l)[from:-to]` consumes the
+  pointer once with project_subslice's unfolded gep. object's Note::name equal (refused since the merge kept 600c's SSA-only
+  rule).
+Measure (d2, dev2; once): against mine11 14 rows gained, none lost; L2 5,735 equal, 118 differ, 64 refused of 5,917; items 300 of
+325; own 8,150 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 1,339 -> 932 rustc's of 8,935 (most of
+it the merge). Also tried: re-folding the inliner's clone after its phis for ptr::copy's `count == 0` (21 rows): no effect,
+reverted. Left in the survey's "Slice 19e".
