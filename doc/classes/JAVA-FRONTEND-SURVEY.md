@@ -7588,3 +7588,12 @@ record reports, found and fixed by `edge --jvm`.
 arbace/repr/java`): its questions may exceed the JVM's, in which case the own record holds them too (the edge the tool build
 actually reads) and `edge-verify --jvm`, whose run lacks the reader, would differ until its world is the tool's. The heavy
 proof (the tool built at this branch's key, then `verify`) decides.
+
+## Proposed: `check --suite` without the JVM (2026-11-30; branch `suite-note-1130`)
+
+A design note for the user's decision, in its own file: [REPR-JAVA-SUITE-SURVEY.md](REPR-JAVA-SUITE-SURVEY.md). What
+`bin/repr-java check --suite` checks today (the converted baseline compiled by the frozen v4 jar's Java forms compiler,
+Clojure's suite run on it on the JDK, the full step `repr-java` at 16 GiB), what the JVM contributes, three options (A: the
+run to the oracle tier as `repr-java-suite-jvm`, its verdict a record tied to `baseline.sha256` that the full step checks;
+A+: the round trip's "same code" judged by Arbace each run; B: upstream Clojure run on Arbace's Java forms interpreter and
+bytecode loader) and the recommendation, A now, A+ next, B only after a probe; open questions RJS1-RJS3.
