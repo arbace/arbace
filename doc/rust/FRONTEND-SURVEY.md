@@ -6893,3 +6893,39 @@ The drop flag (Box<[MaybeUninit<T>], A>::assume_init, 10 rows; btree's mem::repl
   SimplifyConstCondition fold the flag). Which of 1.99.1's -O0 passes or codegen steps removes it is still open. A 1.99.1
   binary would settle it, and the VM has none.
 - UnwindTerminate needs no fix: panic_cannot_unwind appears as often in ours as in rustc's.
+
+### Slice 17e (queue 600e): std's differing L2 callees, round 2
+
+One std build (b5) and one compare (mine7) measured eight commits, by symbol against slice 16e's b4 (the same targets).
+The rules, each after rustc 1.99.1's source:
+- bin/rust-front (58f8163d0): `lib-unit build` derives LIB_UNIT_UPSTREAM_DEFS itself from the std IR's core and alloc
+  defines outside internal and private linkage (the coordinator's decision (a) of slice 16e). The env var still overrides it,
+  and `none` turns it off.
+- typeck (4757081f4): the auto trait Freeze holds structurally for a concrete type, so core's sort selects the FreezeMarker
+  specializations. This duplicates the main line's fix, which is the one kept at the merge.
+- build_run (ad8d11d0c): o0-instance-normalize's SimplifyConstCondition no longer folds a switch on a constant marked
+  :mono-const (`T::IS_ZST`). rustc ran that pass on the generic MIR and left the switch to codegen. The runtime body keeps
+  no metadata, so the marked constants are known by their text (*mono-const-texts*). This was the root cause of the
+  ~100-row "rustc has an alloca and an extra br and block" class: slice Iter::new, next and size_hint, ptr::copy's
+  precondition, slice reverse, btree slice_shl and insert, MaybeUninit::zeroed, as_slice.
+- passes (5b63c9ef4): the ClosureOnceShim's cleanup drop is marked :param-drop. make_shim's RemoveNoopLandingPads has no
+  instance, so rustc keeps the pad: the `br`, two unreachable blocks and the personality.
+- codegen (57ac6e54d): an aggregate stored into memory with a variant that its Variants::Single layout lacks gets a trap
+  after its fields (codegen_set_discr's UninhabitedVariantError): `Result<T, !>::branch`.
+- codegen (1d26e6e34): a slice's constant index from the end, through an SSA fat pointer, is `sub len, off` before the
+  gep (slice::last, last_mut).
+- codegen (1a8c25de2): an integer field put into the pointer scalar of an SSA pair gets an inttoptr
+  (`Result<usize, io::Error>::Ok`).
+- codegen (1cc78fa82): a SIMD vector is copied with a vector load and store, not a memcpy (core_simd's masks).
+- std was exported again: the export predated 91cfcec33. trace_fn now calls
+  `<&mut dyn FnMut(&Frame) -> bool as FnMut>::call_mut` as rustc does, but under our symbol without v0's binder: rustc
+  mangles `dyn for<'a> FnMut(&'a Frame)` with `DG_` and `RL0_`. Left.
+
+Numbers: std's L2 went 5,203 -> **5,319** equal of 5,592, and differs 245 -> **123**; refused 144 -> 150. The items went
+293 -> 294 of 325. By symbol, 117 rows became equal, none was lost, and no row is new. Of the 7 rows that went from differs to
+refused, 6 are the quicksort instances that now select the FreezeMarker small_sort: its `#[inline(always)]` callee is not
+built yet. The 7th is one of Components::next's two rows, which swapped with the other (refused -> differs). Both
+ExactSizeIterator::len rows (assert_failed) stay equal. The own tree went 7,611 -> 7,728.
+own-std: 73 of 74 cases went down and none went up. **abort.rs went 1,470 -> 1,353 rustc's of 8,935** (std 841 -> 724), and
+eval/std.rs 2,058 -> 1,941. No case is all own. Checks, once each: the compare's crossed control differs; the own tree reads
+back equal with both controls differing; own-std. No gate.

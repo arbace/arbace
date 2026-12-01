@@ -26187,3 +26187,19 @@ flag at the instance. 1.99.1's codegen skips no-op landing pads per instance (fi
 explains the missing personality and cleanups but not the missing flag stores (survey, "Slice 16e"). Alternatives not
 taken: porting the per-instance no-op landing pads alone (the flag would still differ), or guessing a flag removal without
 1.99.1's binary to check it.
+
+## 2026-12-01 — std's differing L2 callees, slice 17e (queue 600e, VM)
+
+Eight commits on 600e-std-diffs (58f8163d0..1cc78fa82) were measured by one std build (b5) and one compare (mine7, run again
+once after the first compare died with its agent). The measure is by symbol against slice 16e's b4:
+- `lib-unit build` derives LIB_UNIT_UPSTREAM_DEFS itself (the coordinator's decision (a)).
+- Freeze holds structurally (typeck; it duplicates the main line's fix, which is kept at the merge).
+- SimplifyConstCondition spares :mono-const switches (build_run). This is rustc's generic-MIR order and is the ~100-row
+  alloca class.
+- The ClosureOnceShim's pad is kept (passes).
+- Four codegen rules: an uninhabited variant's trap, an index from the end, inttoptr into a pair's pointer, and SIMD copies.
+L2 went 5,203 -> 5,319 equal and 245 -> 123 differ of 5,592; 117 rows became equal and none was lost. The own tree went
+7,611 -> 7,728, read back equal with both controls; own-std 73 down, 0 up; abort.rs 1,470 -> 1,353 rustc's of 8,935.
+trace_fn now calls the right function, but its symbol lacks v0's `for<'a>` binder (`DG_`, `RL0_`). Left. Alternative
+considered for the alloca class: keeping the folded switch and patching codegen's non_ssa_locals. Rejected, because
+rustc's order (SimplifyConstCondition on the generic MIR) is the cause.
