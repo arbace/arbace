@@ -26390,3 +26390,29 @@ traits are added only for headers with a dyn that names them, which the source a
 Global, or matching by subset; both looser than rustc's header. 600e's 8d9659e40 / d964caad5 (upstream-symbol's
 LIB_UNIT_UPSTREAM_DEFS branch, inline(never) only) read the same attrs-of and are untouched by this; at the merge they compose
 (upstream-symbol first, then the suffix decision, now with the attributes known).
+
+## 2026-12-01 — Rust C6: slice 19c, core and alloc: parse_inf_nan's F::INFINITY, MAX_SIG_DIGITS's value, Box<dyn Error>'s drop glue (queue 600c, VM)
+
+What was done: merged the main line at fe7aa5112 into 600c-core-alloc, exported core (1,768 bodies) and alloc (437) afresh
+with the merged front end, then four commits named in the survey's "Slice 19c": c6a9bfe8f (core_check.ae, shared: a constant
+std's interface has without its value takes the native pass's integer value; `flt2dec::MAX_SIG_DIGITS` = 17 in fmt/float.rs'
+array type), 9662e8a7d (lib-unit-iface-extra.txt: num/imp/traits.rs and num/imp/flt2dec/mod.rs), d200c105b
+(lib-unit-core-keys.txt: Float's `{impl#4}::INFINITY` and `NAN`, recorded by `inline-keys core --record` from the probe's
+build log), 50ab65a75 (codegen.ae: a trait object's drop makes its target's block before its unwind's). Effects by probes:
+the four float_to_*_common_shortest, parse_inf_nan::<f64> and Box<dyn Error + Send + Sync>'s drop glue are equal; Box<Custom>'s
+drop glue is equal after the fresh export alone (the old cache's build lacked its `drop_glue::<Custom>` call). Sources:
+rustc-1.99.1's rustc_codegen_ssa/src/mir/block.rs (codegen_drop_terminator), rustc_mir_transform/src/elaborate_drop.rs
+(open_drop_for_box_contents, drop_subpath), elaborate_drops.rs, rustc_mir_build/src/builder/matches/mod.rs
+(expr_into_pattern), builder/expr/as_operand.rs; library/core/src/num/imp/{traits.rs,flt2dec/mod.rs,dec2flt/parse.rs},
+fmt/float.rs, io/error.rs; library/alloc/src/boxed.rs.
+
+Why: the brief's list, ranked by defines blocked: alloc's three rows (assume_init, the two Box drop glues), parse_inf_nan's
+export, MAX_SIG_DIGITS. Alternatives considered: evaluating MAX_SIG_DIGITS at codegen from the whole interface (only the
+build has it; the export's type would stay `[:cexpr ..]`), and a typeck rule for an associated constant through a bound
+trait from another module file (the interface pass over traits.rs gives it as for the other extras' traits).
+
+Not done: Box<[T]>::assume_init (our drop flag for `alloc`, analysed in the survey); the NeverShortCircuit family (codegen of
+an uninhabited variant's downcast, deeper than this slice); str::pattern's {impl#26}::next_match and {impl#29}::into_searcher,
+listed keys that the merged front end no longer builds ("a method call without its callee"). The fresh export lost ten
+constant bodies the old cache had from hand splices; they were exported again by key and appended. No measure was run (the
+main agent's measure takes these); no gate.

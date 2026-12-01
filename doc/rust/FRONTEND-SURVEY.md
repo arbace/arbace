@@ -6905,6 +6905,46 @@ Left:
 - TypeId::of::<Box<dyn Any + Send>>'s inline const (17c); 600e's allocas (bstr's fmt, Result::expect, parse_long_mantissa's
   closure, maybe_dangling::new); the NeverShortCircuit family; Box<Custom>'s and Box<dyn Error>'s drop glue, Box::assume_init.
 
+### Slice 19c: parse_inf_nan's F::INFINITY, MAX_SIG_DIGITS's value, Box<dyn Error>'s drop glue (queue 600c)
+
+Branch 600c-core-alloc merged with the main line at fe7aa5112 (slice 16 with 1efc41630, 600g's f45433e6c and 600r's ba2375355).
+core and alloc were exported afresh (whole, not --add) after the merge, every body built by the merged front end: core 1,768
+bodies, alloc 437. Ten core bodies the old cache had from hand splices or rounds' --add, not in the keys the export reads
+(dec2flt's Lemire::{MAX,MIN}_EXPONENT_FAST_PATH, MAX_EXPONENT_DISGUISED_FAST_PATH, MAX_MANTISSA_FAST_PATH, Float's EXP_MIN,
+INFINITE_POWER, LARGEST_POWER_OF_TEN, {impl#4}'s {MAX,MIN}_EXPONENT_ROUND_TO_EVEN and SMALLEST_POWER_OF_TEN) and two listed ones
+(str::pattern's {impl#26}::next_match, {impl#29}::into_searcher) were not in the fresh export; the ten were exported again by
+their keys and appended (try_fast_path, refused without them, is equal again; a round's `const wanted` asks for them too). The changes, each its own
+commit:
+- c6a9bfe8f core_check (shared): a constant the interface already has without its value takes the native pass's integer value
+  (with-native-iface merges it in; the native pass writes such a constant). `flt2dec::MAX_SIG_DIGITS` in fmt/float.rs'
+  `[MaybeUninit<u8>; flt2dec::MAX_SIG_DIGITS]` is std's interface's constant with no value, so eval-int* left the length
+  `[:cexpr ..]`; now 17, and the four float_to_{decimal,exponential}_common_shortest are equal.
+- 9662e8a7d lib-unit-iface-extra.txt: num/imp/traits.rs (Float, whose INFINITY and NAN typeck needed for parse_inf_nan's
+  `F::INFINITY` under `F: Float`: the path typed `{unknown}` before, the export refused it) and num/imp/flt2dec/mod.rs (the
+  value of MAX_SIG_DIGITS).
+- d200c105b lib-unit-core-keys.txt: Float's `{impl#4}::INFINITY` and `NAN` (f64's), the constants parse_inf_nan's build wanted
+  (`lib-unit const wanted`, recorded by `inline-keys core --record` from the probe's log). parse_inf_nan::<f64> is equal.
+- 50ab65a75 codegen: a trait object's drop makes its target's block before the unwind's, as codegen_drop_terminator's `cond_br(
+  non_null, is_not_null, llbb_with_cleanup(target))` comes before do_call's unwind: Box<dyn Error + Send + Sync>'s drop glue
+  had its two `<Box as Drop>::drop` blocks in the other order. Equal now.
+
+Box<Custom>'s drop glue is equal with no change of ours: its `drop_glue::<Custom>` call was missing in the stale cache's build
+and is there after the merge and the fresh export. Probes (each once): core p19 (t19/c19a, c19b, c19d, c19e): the four
+shortest, parse_inf_nan, the float Display/Debug chain equal; OsFunctions::DEFAULT's three closures and three call_once shims
+still equal after the coordinator's mono.ae resolution (600g's f476510b8). alloc (a19c, the alloc defs, L2 over the old
+compare's 368 callees): 367 equal, 1 differs (assume_init). No measure: the main agent's next measure takes these.
+
+Left:
+- Box<[MaybeUninit<u8>]>::assume_init (and std's four instances, Box::leak alike): our ElaborateDrops gives `alloc` (`let
+  (raw, alloc) = Box::into_raw_with_allocator(self)`) a drop flag, its cleanup drop reached from the scrutinee temporary's
+  drop(_4) unwind (alloc initialized) and from from_raw_in's unwind (alloc moved): conditional. rustc's IR has no flag, so
+  rustc's MIR reaches that drop differently; rustc 1.99.1's builder (expr_into_pattern, as_operand's temporaries) read the same
+  way here, so rustc's MIR for the body is the next thing to see.
+- The NeverShortCircuit family (eval/std.rs' unicode conversions): ControlFlow<NeverShortCircuitResidual, char>::branch keeps
+  rustc's allocas and its Break arm's two `llvm.trap`s where ours is SSA and `unreachable` (an uninhabited variant's downcast in
+  codegen's local analysis); from_residual reads an uninhabited enum's discriminant (`icmp poison`).
+- str::pattern's {impl#26}::next_match and {impl#29}::into_searcher: listed keys the fresh export no longer builds.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
