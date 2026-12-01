@@ -626,6 +626,12 @@
                 {:pair [{:ty "ptr" :v (ag id)} {:ty "i64" :v n}]})
       "indirect" (let [[_ id off] v] (ind id off l))
       "zst" nil
+      ;; queue 600c (slice 22c): a constant whose every byte is uninitialized (`const { MaybeUninit::uninit() }`): undef
+      "undef" (case (:kind l)
+                :scalar {:ty (:imm (:scalar l)) :v 'undef}
+                :pair (let [[sa sb] (:pair l)] {:pair [{:ty (:imm sa) :v 'undef} {:ty (:imm sb) :v 'undef}]})
+                :zst nil
+                (unsupported "const undef of a memory layout"))
       ;; RF13: a type-level constant (a valtree) of &str: its text's bytes in a global of their own (rustc's const_str)
       "tyconst" (let [txt (str (second v))]
                   (if (and (str/starts-with? txt "\"") (= "str" (ty-kind (pointee-type t))))
@@ -1826,7 +1832,10 @@
                                                   (unsupported (str "repeat count " c)))))]
                                       (when-not (or (zst? dly) (zero? n))
                                         (let [pl (place-of! bb p)
-                                              v (operand! bb (second r))
+                                              ;; queue 600c (slice 22c): a constant element whose every byte is uninitialized
+                                              ;; (all_bytes_uninit): one memset of undef over the destination, no operand
+                                              uninit-const? (let [o (second r)] (and (= "const" (name (first o))) (= '(undef) (nth o 3 nil))))
+                                              v (if uninit-const? {:ty "i8" :v 'undef} (operand! bb (second r)))
                                               _ (when-not v (unsupported "repeat of a zero-sized element"))
                                               same-byte (fn [x bits]
                                                           (when (and (integer? x) (pos? bits) (zero? (mod bits 8)))
@@ -1837,6 +1846,7 @@
                                               fill (cond (and (string? (:ty v)) (= 'true (:v v))) 1
                                                          (and (string? (:ty v)) (= 'false (:v v))) 0
                                                          (= "i1" (:ty v)) (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 (:v v) 'i8))) z)
+                                                         uninit-const? 'undef
                                                          (= "i8" (:ty v)) (if (integer? (:v v)) (long (mod (bigint (:v v)) 256)) (:v v))
                                                          (and (string? (:ty v)) (re-matches #"i\d+" (:ty v)))
                                                          (same-byte (:v v) (Long/parseLong (subs (:ty v) 1)))
