@@ -1036,6 +1036,13 @@
       {:size (align-to size align) :align align :abi [:vector (second (:abi el)) n] :fields {:offsets [0] :order [0]}
        :variants [:single 0] :niche (:niche el) :uninhabited false})))
 
+;; queue 600c: a library closure's upvars (core-check's `[:closure PATH SIG ARGS [:upvars ..] KIND]`) at its ARGS: an upvar still in
+;; the typeck root's identity parameters (Iterator::position's check closure revealed from its opaque type, `[:upvars [:param 2 "impl
+;; FnMut(T) -> bool + 'a"] ..]` beside concrete ARGS) instantiated, a substituted one unchanged
+(defn- lib-closure-upvars [t]
+  (let [as (nth t 3 nil)]
+    (mapv #(erase-regions (if (seq as) (c/subst % (vec as)) %)) (rest (nth t 4)))))
+
 (defn- layout-of* [t]
   (let [sc (fn [p] (scalar-l (init p)))]
     (case (first t)
@@ -1064,7 +1071,7 @@
       ;; RF18 (RFP62 (a)): layout_of_uncached's Closure arm, univariant over the upvars' types (StructKind::AlwaysSized); a
       ;; generic function's closure (`[:closure TEXT SIG ARGS]`) with its parent's arguments substituted
       ;; queue 464 (462-3 (a) 3): a library closure (the export's data) over the upvars' types it carries
-      :closure (let [ups (or (when (c/lib-closure? t) (mapv erase-regions (rest (nth t 4))))
+      :closure (let [ups (or (when (c/lib-closure? t) (lib-closure-upvars t))
                              (get *closure-upvars* (second t))
                              (throw (ex-info (str "mono: no layout for " (pr-str t) " (its upvars: the closure's body not built)") {:fact :layout})))
                      ups (if-let [as (and (not (c/lib-closure? t)) (nth t 3 nil))] (mapv #(erase-regions (c/subst % as)) ups) ups)]
@@ -2567,7 +2574,7 @@
         (let [vs (:variants l)
               fts (case (first t)
                     :tuple (second t)
-                    :closure (let [ups (or (when (c/lib-closure? t) (mapv erase-regions (rest (nth t 4)))) (get *closure-upvars* (second t)))]
+                    :closure (let [ups (or (when (c/lib-closure? t) (lib-closure-upvars t)) (get *closure-upvars* (second t)))]
                                (if-let [as (and (not (c/lib-closure? t)) (nth t 3 nil))] (mapv #(erase-regions (c/subst % as)) ups) ups))
                     :adt (when (= :single (first vs)) (nth (variant-fields (second t) (nth t 2)) (second vs) nil))
                     nil)]
@@ -2607,7 +2614,7 @@
                          :else
                          [(:offsets f) (case (first t)
                                          :tuple (second t)
-                                         :closure (let [ups (or (when (c/lib-closure? t) (mapv erase-regions (rest (nth t 4)))) (get *closure-upvars* (second t)))]
+                                         :closure (let [ups (or (when (c/lib-closure? t) (lib-closure-upvars t)) (get *closure-upvars* (second t)))]
                                                     (if-let [as (and (not (c/lib-closure? t)) (nth t 3 nil))] (mapv #(erase-regions (c/subst % as)) ups) ups))
                                          :adt (when (and (= :single (first vs)) (not (union-adt? (second t)))) (nth (variant-fields (second t) (nth t 2)) (second vs) nil))
                                          nil)])
@@ -3343,7 +3350,7 @@
               fields (case (first t)
                        (:fndef :fnptr) nil
                        :tuple (vec (second t))
-                       :closure (or (when (c/lib-closure? t) (mapv erase-regions (rest (nth t 4))))
+                       :closure (or (when (c/lib-closure? t) (lib-closure-upvars t))
                                     (get *closure-upvars* (second t))
                                     (throw (ex-info "mono: a clone shim's upvars" {:what (str "clone shim of " (pr-str t))}))))]
           {:body (passes/clone-shim t fields)})))))
