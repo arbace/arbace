@@ -54,6 +54,14 @@
 ;; is collected (visit_ast_fragment_with_placeholders), its macro calls and derives later, one invocation at a time from the
 ;; stack (fully_expand_fragment); each Item form gets :rf-order, which collection's impl disambiguators follow
 (def ^:dynamic *def-order* nil)
+;; queue 600 (slice 17): the derives rustc's resolution leaves undetermined in the first wave (Determinacy::Undetermined: the
+;; invocation goes to fully_expand_fragment's undetermined_invocations, expanded in the next wave once the stack is empty and
+;; resolve_imports ran, popped last in, first out): when bound, a set of :single (a one-segment `#[derive(..)]`, its `derive`
+;; found only through a glob import of a module a later macro call makes) and :path (`#[::core::prelude::v1::derive(..)]`,
+;; `::core` the extern crate a later macro call declares); core-check binds it for libc as std builds it. The derived impls of
+;; such an attribute take their :rf-order after the file's first wave, the groups in the reverse of their order deferred
+(def ^:dynamic *wave2-derives* nil)
+(def ^:dynamic *wave2* nil)   ; atom: the deferred groups' sizes, in the order deferred (expand-file binds it)
 
 (declare tool-attr-item?)
 
@@ -1215,6 +1223,7 @@
 
 (defn- item-kind-mac? [it] (let [k (fget it :kind)] (and (seq? k) (= 'MacCall (first k)))))
 
+(declare derive-attr-name derive-attr? derive-names)   ; (queue 600, slice 17: expand_derive's, for the second wave)
 (defn- expand-item [it]
   (cond
     (nil? (cfg-item it)) []
@@ -1231,8 +1240,31 @@
                 it (if (and *def-order* (tool-attr-item? it) (not (some #{:rf-order} it)))
                      (apply list (concat it [:rf-order (swap! *def-order* inc)]))
                      it)
-                [it' derived] (expand-derives it)]
-            (into [(expand-form it')] (mapcat expand-item (number-items derived))))))
+                [it' derived] (expand-derives it)
+                ;; (queue 600, slice 17: the traits of the derive attributes resolved only in the second wave, libc's)
+                later-traits (when (and *wave2* *def-order* (seq derived))
+                               (set (mapcat (fn [a] (when (and (derive-attr? (derive-attr-name a))
+                                                               (if (attr-name a) (:single *wave2-derives*) (:path *wave2-derives*)))
+                                                      (derive-names [a])))
+                                            (fget it :attrs))))
+                later (when (seq later-traits) (filterv #(contains? later-traits (:derive-trait (meta %))) derived))
+                derived (if (seq later)
+                          (let [g (count @*wave2*)]
+                            (swap! *wave2* conj (count later))
+                            (concat (number-items (remove #(contains? later-traits (:derive-trait (meta %))) derived))
+                                    (map-indexed (fn [i d] (apply list (concat d [:rf-order [::wave2 g i]]))) later)))
+                          (number-items derived))]
+            (into [(expand-form it')] (mapcat expand-item derived)))))
+
+(defn- fill-wave2
+  "queue 600 (slice 17): X with each second-wave placeholder replaced by its number in M"
+  [x m]
+  (cond (and (vector? x) (= 3 (count x)) (= ::wave2 (first x))) (get m x x)
+        (seq? x) (let [ys (doall (map #(fill-wave2 % m) x))]
+                   (if (every? true? (map identical? x ys)) x (with-meta (apply list ys) (meta x))))
+        (vector? x) (let [ys (mapv #(fill-wave2 % m) x)]
+                      (if (every? true? (map identical? x ys)) x (with-meta ys (meta x))))
+        :else x))
 
 (defn expand-form [x]
   (cond
@@ -1328,7 +1360,13 @@
       (let [items (fget crate :items)
             no-std (some #(= "no_std" (attr-name %)) (fget crate :attrs))
             items (into (prelude-items ed (or *prelude-crate* (if no-std "core" "std"))) items)]
-        (fset crate :items (expand-form items))))))
+        ;; (queue 600, slice 17: the second wave's derives numbered after the first's, the last deferred first)
+        (binding [*wave2* (when (and *wave2-derives* *def-order*) (atom []))]
+          (let [out (expand-form items)
+                m (when (seq (some-> *wave2* deref))
+                    (into {} (for [g (reverse (range (count @*wave2*))) i (range (nth @*wave2* g))]
+                               [[::wave2 g i] (swap! *def-order* inc)])))]
+            (fset crate :items (if m (fill-wave2 out m) out))))))))
 
 (defn- attr-name [a]
   (let [k (fget a :kind)]
