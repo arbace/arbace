@@ -29021,3 +29021,64 @@ not run after them:
 
 The expected list is now `haskell-target-probe scheme-full ocaml-ppx-expect llvm-full asm-amd64-full asm-arm64-full python-read`,
 and the message names the three changes. `test/gate/crops-test.bash` passes on stage 0 (48 checks). No step, key or record moves.
+
+## 2026-12-01 — A class path jar's manifest defines its packages (jar-manifest-1201)
+
+The Ghidra demo's ANTLR 3.5.2 tool (its `plan/antlr-tool.edn`, A12) writes `// $ANTLR 3.x ...` where the JDK writes `3.5.2`:
+`org.antlr.Tool`'s constructor reads `Tool.class.getPackage().getImplementationVersion()`, which on the JVM comes from the
+binary jar's `META-INF/MANIFEST.MF` (`Implementation-Version: 3.5.2`). jrt makes a class's `Package` on demand with its name
+alone (`go/arbace/jrt/classloader.ae`, round 54), the JDK's answer for a class path directory, not for a jar. Built as Arbace's
+own feature, nothing of the demo in it.
+
+The JDK's rule, read at /root/jdk26u (tier-1 pin baf63fbe4): `jdk.internal.loader.BuiltinClassLoader.defineClass` calls
+`defineOrCheckPackage(pn, res.getManifest(), url)`, whose `definePackage(String, Manifest, URL)` takes each of
+Specification-Title/Version/Vendor, Implementation-Title/Version/Vendor and Sealed from the manifest's section of the
+package's path (`p/q/`, `getTrustedAttributes`) when it has it, else from the main attributes; sealed (`"true"`, ignoring case)
+gives the jar's URL as the seal base. `java.util.jar.Manifest.read` and `Attributes.read` give the parse: lines ended by CR LF,
+LF or CR, a line beginning with a space continuing the value (and a `Name:` value), names ignoring ASCII case, a later header
+replacing an earlier, sections of one name merged, a header without `": "` or a section not beginning with `Name: ` an
+`IOException`.
+
+What was done:
+- `arbace.j2g.meta`: `parse-manifest`, `manifest-package` (the rule above), `manifest-packages` (each named package of a jar's
+  classes; a package two jars hold the first jar's in the class path's order, as the first class loaded defines it).
+- j2g `--package-manifest MANIFEST=DIR` (repeated, in order): the jar's manifest and the Java forms tree of its classes; the
+  program's `main` defines the packages, after the properties and before the host and any class, by the application loader's
+  `ClassLoader.definePackage` (jrt's existing method; an absent attribute null; the seal base, which jrt holds as a value and
+  no method returns, the jar's name as a String). `classPackage`, `Package.getPackage` and `getDefinedPackage` already find the
+  loader's own package first, so jrt is unchanged and no runtime key moves.
+- `bin/java-project read` writes each module's artifact binary jar's manifest as `WORK/manifests/NNN-MODULE.MF` (NNN as
+  `resources.jars`'); `bin/arbace-go --build-program` passes `--package-manifest` for each with `WORK/forms/MODULE` and keys the
+  program by the manifests too.
+- Docs: doc/go/J2G-SPEC.md §10.3 "Packages from a jar's manifest", doc/go/BUILD.md "Java sources by module".
+
+Alternatives considered: (1) a table embedded as a resource and read by jrt's `classPackage` on demand (the JDK's lazy
+definition); rejected for now because it changes jrt, so the runtime key and every program's base (a runtime build first),
+while definePackage at the start gives the same answers but one: `getDefinedPackages` of the application loader lists the
+jars' packages from the start, not as their first class loads. (2) Copying the manifest into `resources.jars` so `getResource`
+finds it: left out, the JDK answers each jar's manifest there and this would change what existing programs' class paths hold;
+not needed for the packages. (3) The manifests of `:src` modules' resources and of `resources/` directories: none, a class path
+directory's manifest is not read by the JDK, and `resources/` has no tie to classes.
+
+Tests:
+- `test/j2g/unit.ae`'s `test-package-manifest`, 10 checks (CRLF lines, case, wrapped values and names, merged sections, the
+  section first then the main, absent attributes nil, sealing in any case, a package of two jars the first's, the unnamed
+  package none, the forms in main before the host; controls: no jars no definePackage, a malformed header and a section without
+  `Name:` errors): all pass (`bin/j2g-unit` on next's gate build e53a84f3; its 7 other failures, type annotations and invokers,
+  fail the same on mac/next unchanged with that executable).
+- `bin/java-project test`: 68 of 68 (one check, A15 `:classes`, failed in the first run because the script was edited while it
+  ran, and passed when rerun alone), with the new check that toylib's manifest is `manifests/002-toylib.MF` and the modules of
+  sources have none; `test/java/project/make-jars --check` the same bytes.
+- The fixture `test/programs/java-project`: toylib's binary jar's manifest now carries main attributes and a sealed
+  `org/example/toylib/ext/` section (`make-jars`, javac's tool at 9ca3867c); `Main` prints `org.example.toylib`'s,
+  `org.example.toylib.ext`'s and `demo.app`'s attributes; its `runs/*.out` are the JDK's (jdk26u's image: javac over util and
+  app against the jars, `java -cp` util:app:toylib-1.0.jar:toyapi-1.0.jar). Built by `bin/arbace-go --build-program` (6149 s
+  under the heavy lock, j2g "2 packages defined from 1 jar manifests") on next's gate build e53a84f3 as the base, its compiled
+  namespaces' key rewritten to this checkout's (`ARBACE_PROGRAM_BASE` over a directory linking them): the runtime key is the
+  same and the change is j2g's alone, which the compiled namespaces do not embed (a by-hand shortcut, not a gate's build).
+  Both runs' status and output equal the JDK's.
+
+The Ghidra demo needs no change: its antlr module's `:artifact "org.antlr:antlr:3.5.2"` binary jar (the demo's
+`deps/maven/.../antlr-3.5.2.jar`) has `Implementation-Version: 3.5.2` in its main section (parsed by the new code: ANTLR 3 Tool,
+3.5.2, ANTLR), so `org.antlr.tool`'s package answers 3.5.2; ST4's and antlr-runtime's packages get theirs too. Keys: `gate_key`
+and `arbace_aot_key` move (arbace/j2g), and the program keys of `:java` programs (the manifests); not `arbace_runtime_key`.
