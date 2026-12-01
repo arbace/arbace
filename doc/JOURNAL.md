@@ -29294,3 +29294,23 @@ jar-manifest-1201 merged on top of j2g-method-refuse-1201.
   `work/antlr-g1-1201m`. The demo records the pass in its `plan/G1.md` §13 (`44a01bb`, branch g1i).
 
 Jobs 3 (SleighCompile) and 4 (Ghidra's tests) are queued on next 8ce0c4174, with j2g-cut-world-1201's fix in.
+
+## 2026-12-01 — The proofs owed on next 7ee3e80f4: `bin/diffcheck` passes
+
+The last of the proofs listed in "The consolidation gate of 11-30/12-01" (above) has finished. `bin/diffcheck` (the gate's step that failed when the host ran low on memory on 12-01 at 00:21) ran in next's worktree at 7ee3e80f4, under the main checkout's `bin/heavy-lock` with `HEAVY_MEM_GIB=52`, alone. It was queued at 08:06 UTC, waited for the Ghidra demo's job 3 to release its slot, and finished at 18:20 UTC. Its log is in next's `.tmp/postgate/diffcheck.log`.
+
+- Clojure's pair: 12,047 of 12,052 cases agree and 5 disagree. Java's pair: 750 of 750 agree, 104 of them with their classes compiled by j2g.
+- In all, 12,797 of 12,802 cases agree. The 5 that disagree are the 5 recorded in `test/diffcheck/known.edn`: 0 new, 0 now passing, 0 changed.
+- The runs took 35 s. The whole step took 4,967 s (1 h 22 m 47 s wall), almost all of it compiling: c2j's AOT of 301 sources (51,190 classes, 0 failed, 631 s), then j2g's whole-program run over the Java forms cases. The peak was 40.9 GB (busybox `time -v`), under the step's `:mem-gib` 50 and the 52 GiB the run declared.
+
+The driver's summary (`.tmp/postgate/*.end`): gate-build, j2g-edge, javac-tool, oracle-stage0, oracle-jvm, suite-aot-nojdk and diffcheck exited 0. javac-edge-verify and javac-verify exited 1, the one difference fixed by recording `jdk/javac/edge.edn` afresh, as the earlier entry says. They are proven again by the next gate's `javac-tool` and `javac-edge-verify`.
+
+## 2026-12-01 — The Ghidra demo's job 3 fails at Go compile on next 8ce0c4174: the cut world's interfaces
+
+Job 3 builds SleighCompile (`bin/run-g1 build` from the demo's store at `.tmp/ghidra/repo`, on next's j2g-cut-world-1201 worktree at 8ce0c4174, with `ARBACE_PROGRAM_BASE` the gate build e53a84f3 under that worktree's AOT key; script `.tmp/goal/ghidra-slots/job3-cutworld-1201.sh`, logs `runs/1201-job3-cutworld`). It got past this morning's failure (`lang/j2g_cut.ae`'s undefined class names, which j2g-cut-world-1201 fixed). Java's 1,661 SoftwareModeling files converted with 0 failures, and j2g's whole-program run finished. `go build` then failed after 2 h 16 m 31 s (peak 25.0 GiB). Go stopped at 10 errors, of three kinds:
+
+1. An interface's method set leaves out the methods whose signatures name a type outside the world (Swing and AWT: JButton, JMenuItem, KeyStroke, Component, MouseEvent). The classes still emit those methods, typed `any`, and callers still call them through the interface. For example, `J_docking_action_DockingActionIf_J` lacks `CreateButton__JButton`, `CreateMenuItem_Z__JMenuItem` and `GetKeyBinding__KeyStroke`. HelpAction defines `CreateButton__JButton ^any`, and both DockingActionProxy and the interface's own default method call them. The same holds for DropTargetFactory, DockingUtils.ComponentCallback and ActionContextProvider.
+2. An Object method called on a receiver typed `any` because its Java type is outside the world: `c.GetClass__Class` on a Component in DockingUtils.
+3. Guava's ImmutableSet calls `Impl_Iterator__...UnmodifiableIterator_J` through the embedded parent struct, which does not define it.
+
+The evidence is kept in the j2g-cut-world-1201 worktree's `target/arbace-go/programs/sleighcompile/` (build-amd64.log, j2g's forms, the printed module). Job 4 (Ghidra's tests, `bin/test-g1 build`) was withdrawn from the lock before it ran. Its program's modules include Docking and Guava, so it would have reached the same errors after about three hours at 36 GiB. The fix is j2g's own machinery, not the demo's, and is on branch j2g-cut-iface-1201 (off this next). Jobs 3 and 4 run again once it is merged.
