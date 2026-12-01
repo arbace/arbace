@@ -26138,3 +26138,29 @@ Numbers (s16, one run): core L2 896/925 -> 906/926 equal, items 269/275 -> 270/2
 eval/std.rs 3,379 -> 3,368 rustc's defines (core 49 -> 38), intrinsics.rs 3,222 -> 3,215 (core 31 -> 24), vectors.rs 3,281 ->
 3,277 (core 30 -> 26), abort.rs 3,211 -> 3,209. The 74 cases' sum went from 236,314 to 236,070; the own tree has 6,312 own
 defines. Nothing equal or keyed was lost, and both controls differ. inline-keys --record: core +5. No gate.
+
+## 2026-12-01 — Rust C6: slice 17c, core: DEFAULT's closures, PadAdapter's cast, HEX_DIGITS, primitive clones (queue 600c, VM)
+
+What was done: five changes, each its own commit, named in the survey's "Slice 17c": 3401b947a (mono, build_run: L2 follows
+ClosureFnPointer casts to their ClosureOnceShims and the initializers of the statics and constants the items name:
+OsFunctions::DEFAULT's closures), 435464a8f (build_run: no queued vtable for a cast from a trait-object pointer: PadAdapter::
+wrap's closure), 4566b9cb2 (build_run: CTFE reads back the byte strings it allocated, as_ascii and Option<&T>::unwrap:
+HEX_DIGITS), a58bdeb5c (codegen: a pair return's i1 zero-extended into an i8 element: ControlFlow's from_residual), 6093e90fe
+(build_run: -O0 InstSimplify's simplify_primitive_clone for instances of region arguments alone: Formatted's clone). The
+interface extras dec2flt/fpu.rs and dec2flt/mod.rs were used through CORE_IFACE_EXTRA; the main agent commits them to its list.
+Sources: rustc-1.99.1's rustc_mir_transform/src/instsimplify.rs (simplify_primitive_clone), rustc_codegen_ssa/src/mir/operand.rs
+(from_immediate), rustc_monomorphize's collector (ClosureFnPointer, statics' initializers), library/core/src/io/error.rs,
+fmt/builders.rs, escape.rs, num/imp/fmt.rs, num/imp/dec2flt/fpu.rs.
+
+Alternatives considered:
+- For DEFAULT's closures, evaluating OS_FUNCTIONS' static by CTFE first (its function pointers to the shims). Left: the defines
+  only need the closures reached; the static's own value stays rustc's.
+- For PadAdapter, comparing the trait objects by :tc in codegen. It did not apply: the cast had taken a wrong vtable upstream.
+- For the primitive clones, matching by the callee's :tc. Rejected: the runtime body carries no metadata, so the callee's def is
+  read from its (callee {...}) form; a generic instance is excluded, as the generic MIR rustc instantiates keeps its call.
+- For MAX_SIG_DIGITS, evaluating a module path in lower-const-arg. Tried and reverted: eval-int-expr gives nil for it.
+
+Numbers (s17, one run): core L2 906/926 -> 915/933 equal, items 270/275; alloc unchanged. eval/std.rs 3,368 -> 3,359 rustc's
+defines (core 38 -> 29), intrinsics.rs 3,215 -> 3,208, vectors.rs 3,277 -> 3,270, abort.rs 3,209 -> 3,204; the 74 cases' sum
+236,070 -> 235,641; the own tree has 6,321 own defines. Nothing equal or keyed was lost; both controls differ. inline-keys
+--record: core +5. No gate.
