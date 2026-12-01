@@ -6907,3 +6907,53 @@ Left (std's differing callees):
 - one-offs: assert! message newlines, "ELF" c-string alignment, a dangling inttoptr, share-generics assert_failed, and
   UnwindTerminate's panic_cannot_unwind in callback/thread_start. (libc timespec Default's local instance and
   MAPPINGS_CACHE's mangled name went to the main line's slice 16.)
+
+### Slice 16: std's partition, Freeze, if-let scopes and libc's derives (queue 600)
+
+On the merges of 600e's 105c73097 (bb7f9d881) and 600c's b82709ad3 (c97673797), with 600c's 0be5b7db1 (849f0b39a) and 600g's
+bd25f23cc (fb65a5cf6) cherry-picked. The fixes, one commit each:
+- typeck 185898dde (1800ac765): the auto trait Freeze, structural, so smallsort's FreezeMarker specialization is selected.
+- typeck 68d10cf59: if-let bindings scoped to the condition and the then branch (gimli's Abbreviations::get called
+  BTreeMap::get at usize).
+- lib_unit ec8a82f0b, 7a167fd0b: std's `__rustc::` internal-symbol functions keyed by their definitions (__rdl_*,
+  panic_handler, rust_panic, rt::__rust_abort).
+- build_run fbfbdccc0: a generic inline const of fn-pointer type evaluated at the instance (CTFE with ReifyFnPointer), its
+  function item the call's callee: quicksort's `partition::{constant#0}`, the 12 partition instances and their
+  partition_lomuto_branchless_cyclic now build.
+- build_run 189ad0c81: a fn-local static under a private type's inherent method named by its impl path (MAPPINGS_CACHE).
+- build_run fb7b5e538: CTFE reads `(*p)[i]` from a nested allocation (MAIN_SEPARATOR_STR).
+- expand c255abd03: a derive written as the prelude's path (`#[::core::prelude::v1::derive(..)]`, libc's s!) is a derive:
+  libc has its 303 Clone/Copy/Debug impls; the libc deps interface regenerated.
+
+Rounds (s16/go.sh, the union targets, unlocked, 3 jobs): built 6,067, 6,150, 6,190, 6,203, 6,223, 6,269, 6,320, 6,324,
+6,328, 6,334 (the cap of 10 rounds; 8 wanted in the last, core --add 2 to 7 bodies a round, no new std key after round 1).
+
+| std | slice 15 | slice 16 |
+|---|---|---|
+| L2 equal | 5,497 of 6,028 | 6,051 of 6,347 |
+| L2 differ / refused | 397 / 134 | 232 / 64 |
+| items equal | 341 of 385 | 356 of 385 |
+| items differ / refused / no-symbol | 25 / 18 / 1 | 18 / 10 / 1 |
+| own defines (own tree) | 7,738 | 8,304 |
+| abort.rs rustc's of 8,935 (std's) | 1,784 (962) | 1,245 (423) |
+| eval/std.rs rustc's of 9,651 (std's) | 2,282 (969) | 1,741 (428) |
+| eval/threads.rs rustc's of 9,383 (std's) | 1,883 (1,031) | 1,319 (467) |
+
+The crossed control differs; own reads back equal and both its controls differ; own-std: 74 cases, none all own.
+inline-keys --record: std +1, core +62, alloc +4, object +5.
+
+Prepared for slice 17 (committed after the measure, not in its numbers):
+- 345364beb expand: rustc's second wave. An invocation whose path resolves Undetermined waits for the next wave, popped last
+  in, first out. In libc as std builds it (rustc-dep-of-std: no_core, `extern crate rustc_std_workspace_core as core` after
+  `mod new;`, the prelude made by prelude!() after `mod unix;`), a one-segment `#[derive(..)]` and, under libc::new, the s!
+  macros' `::core::prelude::v1::derive` are such. timespec's Default is rustc's libc::unix::{impl#86}, timeval's {impl#87}.
+  Found by building libc-0.2.189 with rustc 1.100 twice, with and without the feature (a stub rustc_std_workspace_core,
+  -C link-dead-code, v0 symbols).
+- 440e934e3 core_check: a constant's inline consts are bodies in run-module, as a fn's (io::Error's
+  `INVALID_UTF8::{constant#0}`, READ_EXACT_EOF's, WRITE_ALL_EOF's, wanted by core's export; 7 L2 callees are refused on
+  their unevaluated constants).
+
+Left: Metadata's file_type and len, and File's as_raw_fd, are refused "a method call without its callee". FileAttr's perm
+(a unique name) builds; file_type and size also name inherent methods of DirEntry ({impl#17}) and File ({impl#20}) in
+sys::fs::unix, so the inherent probe across another module's interface impls is the suspect. The closure shims reached only
+from a constant's allocation (OUTPUT_CAPTURE, OS_FUNCTIONS) are 600c's 3401b947a, which comes with 600c's line.

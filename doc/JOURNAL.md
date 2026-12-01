@@ -26203,3 +26203,31 @@ eval/std.rs 3,491 -> 3,379 rustc's defines (core 150 -> 49), intrinsics.rs 3,304
 own tree has 6,301 own defines. Nothing equal or keyed was lost, and both controls differ. inline-keys --record: core +19.
 No gate. The run was taken under bin/heavy-lock; from the next run on lib-unit work runs unlocked at 2 jobs (the coordinator's
 rule change).
+
+## 2026-12-01 — Rust C6: slice 16, std's partition, Freeze and libc's derives measured; libc's second wave (queue 600, VM)
+
+What was done: the commits of the survey's "Slice 16" (typeck 185898dde/1800ac765, 68d10cf59; lib_unit ec8a82f0b, 7a167fd0b;
+build_run fbfbdccc0, 189ad0c81, fb7b5e538; expand c255abd03), on the merges of 600e's 105c73097 and 600c's b82709ad3, then
+std's rounds on the union targets (10 rounds, the cap: 6,067 -> 6,334 built, 8 wanted at the end; the run was suspended
+overnight at round 5 and continued). Partition took route (a) of slice 15's decision: CTFE of the generic inline const at the
+instance, because eval-promoted already had branches; the rule-based route (b) would have hard-coded inst_partition's size test.
+
+Numbers, one compare and one check each: std's L2 5,497/6,028 -> 6,051/6,347 equal, items 341 -> 356 of 385; own 7,738 ->
+8,304 own defines; abort.rs 1,784 -> 1,245 rustc's of 8,935 (std 962 -> 423); eval/std.rs 2,282 -> 1,741 of 9,651 (std 969 ->
+428); eval/threads.rs 1,883 -> 1,319 of 9,383 (std 1,031 -> 467). The crossed control differs, own reads back equal with
+both controls differing, own-std has no case all own. inline-keys --record: std +1, core +62, alloc +4, object +5 (cffab0616).
+The keys 600g named (SPAWN_HOOKS', DUMMY's and LOCAL_PANIC_COUNT's `{constant#0}` closures) were not built by these rounds:
+they are reached only from constants' allocations, which 600c's 3401b947a follows; not recorded.
+
+Prepared for slice 17, after the measure:
+- 345364beb (expand.ae, expand_derive.ae, core_check.ae): libc's impl numbering. rustc's fully_expand_fragment defers an
+  invocation whose macro path is Undetermined to the next wave and pops those last in, first out. The cause was found
+  empirically: rustc 1.100 built libc-0.2.189 with and without `--cfg feature="rustc-dep-of-std"` (a stub
+  rustc_std_workspace_core, RUSTC_BOOTSTRAP for no_core, -C link-dead-code, v0 symbols). Only libc::unix (timeval's and
+  timespec's Default moved to {impl#87} and {impl#86}) and libc::new's can and tls modules (their s! derives in reverse)
+  differ. Small crates with a glob-imported derive, a macro-made prelude after the module, or the std prelude present did not
+  reproduce it; no_core plus the late prelude!() and the late `extern crate .. as core` did. Alternatives: a general model of
+  rustc's resolution determinacy (glob imports, macro_rules scopes) in the expander, rejected as far larger than the one
+  crate that needs it; a hard-coded symbol, rejected. core-check binds the rule for libc alone.
+- 440e934e3 (core_check.ae): a constant's inline consts become bodies in run-module, as a fn's are. core's export --add
+  wanted io::Error's `INVALID_UTF8::{constant#0}` (and two more) and found no body of that key.
