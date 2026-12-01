@@ -26522,3 +26522,33 @@ signature ABI from its callee info, which this path does not carry for constants
 which is after SimplifyCfg and would keep the blocks; for DerefMut, adding a third element to the adjustment pairs, which
 the typeck facts would compare with rustc's lists. The DerefMut rule overlaps 600g's 47f531b2f (the coordinator was told);
 the merge keeps one.
+
+## 2026-12-01 — Rust C6: slice 17, std measured after the merge; three lost callees fixed for slice 18 (queue 600, VM)
+
+What was done: on fe7aa5112 (slice 16's line with 600c's 1efc41630, 600g's f45433e6c and 600r's ba2375355 merged), std's
+caches refreshed (std exported whole, alloc --add, core's 45 entries that differed from 600c's and 600g's caches beyond
+positions dropped and re-exported), then std's rounds on the union targets with a cap of 12. They converged at round 7
+(6,369 -> 6,408 built). One compare, one check run (own, own-std, the three closures), unlocked at the cycle's rule.
+
+Numbers: std's L2 6,051/6,347 -> 6,182/6,413 equal (differs 232 -> 189, refused 64 -> 42), items 356 -> 357 of 385; own
+8,304 -> 8,436 own defines; abort.rs 1,245 -> 1,134 rustc's of 8,935 (std 423 -> 312); eval/std.rs 1,741 -> 1,626 of 9,651
+(std 428 -> 313); eval/threads.rs 1,319 -> 1,191 of 9,383 (std 467 -> 339). No equal row of slice 16 was lost, the crossed
+control differs, own reads back equal with both controls differing, own-std has no case all own. inline-keys --record
+(de9c4e396): std +10 (600g's four constant closures among them), core +12, alloc +4.
+
+Three "a method call without its callee" refusals examined during the run, with TYPECK_TRACE probes on a shadow root (the
+worktree's files symlinked, the patched ones copied, so the running rounds read nothing new):
+- Metadata's file_type/len/permissions (5bc4ba507, alloc_check.ae): the field type `fs_imp::FileAttr` was unresolved, not the
+  method probe. The export resolved names with the native ADTs but not the index's re-exports again, as the interface pass's
+  later rounds do (queue 417's fix lived only in the pass). Alternative considered: adding FileAttr to the index by expanding
+  cfg_has_statx!; rejected, the pass already has the general rule.
+- as_raw_fd (13805c2d5, typeck.ae): AsRawFd is the root file's trait, and impls-for looked its interface impls up by the
+  local id, finding none of another file's. Now by its interface path, the root file's own impls left out (no duplicates
+  with local-impls, which would read as ambiguity).
+- core's str::pattern {impl#26}::next_match and {impl#29}::into_searcher (ee2c88449, typeck.ae), reported by 600c after the
+  merge: bisected by probing the two merge parents' front ends (600c's tip builds them, this line's 1602aaddd does not) to
+  ba125a5e9 (slice 15's *strict-params* in the method probe), which proves a parameter's clause by the environment alone. A
+  blanket impl (`impl<F: FnMut(char) -> bool> MultiCharEq for F`) is now tried too, strictly. Not reverted: gimli's
+  `self.find(0)` still needs the strictness, and its body is unchanged up to region numbers.
+Probed after the commits on this worktree: std's three keys and core's two build (core's bodies byte for byte 600c's line's).
+Not remeasured (slice 18). Shared files: typeck.ae (13805c2d5, ee2c88449); alloc_check.ae is not on the shared list.
