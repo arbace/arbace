@@ -586,11 +586,26 @@
             tbase (m/vbase (or (:owner tg) n) (:name tg) (:desc tg))
             call (if (:special mm)
                    (let [sup (:super d)]
-                     (if (and (m/hand-written? (:owner tg)) (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name (:owner tg))) (nm/impl-name tbase))))
+                     (cond
+                       ;; javac's bridge of a class nested in its superclass calls that class's method by invokespecial,
+                       ;; the enclosing class's own bridge not there yet (analyze/add-bridges!), even when it is abstract
+                       ;; (Guava's ImmutableSet.CachingAsList's Iterator iterator() over ImmutableSet's abstract
+                       ;; UnmodifiableIterator iterator(): the Ghidra demo's sleighcompile, 2026-12-01): no Impl_ to call;
+                       ;; HotSpot's AbstractMethodError of an invokespecial selecting an abstract method
+                       ;; (LinkResolver::runtime_resolve_special_method), as the JVM would if it were reached. A class jrt
+                       ;; writes by hand keeps its call below: jrt may give its abstract method a body
+                       (and (m/abstract-m? tg) (not (m/hand-written? (:owner tg))))
+                       (list 'panic (list (m/jrt-sym pkg "AbstractMethodError_New_String")
+                                          (list (m/jrt-sym pkg "Str")
+                                                (let [[ps r] (t/parse-method-desc (:desc tg))]
+                                                  (str "'" (m/java-type-name r) " " (str/replace (:owner tg) "/" ".") "."
+                                                       (:name tg) "(" (str/join ", " (map m/java-type-name ps)) ")'")))))
+                       (and (m/hand-written? (:owner tg)) (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name (:owner tg))) (nm/impl-name tbase))))
                        (apply list (symbol (str "." tbase)) (list (symbol (str ".-" (m/go-name sup))) 't) args)
+                       :else
                        (apply list (symbol (str ".Impl_" tbase)) (list (symbol (str ".-" (m/go-name sup))) 't) this args)))
                    (apply list (symbol (str "." tbase)) this args))]
-        (if (= "V" br)
+        (if (or (= "V" br) (= 'panic (first call)))
           [call]
           [(list 'return
                  (if (and (t/ref? tr) (t/ref? br) (not= tr br) (not (env/assignable? tr br)))
@@ -1058,8 +1073,9 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
               :when (and (m/interface? j) (not (m/hand-written? j)))]
           (list 'go/method (symbol (str "Is_" (m/go-name j))) [recv]))
         (for [mm (:methods (a/decl n))
+              ;; the members n's Go interface declares (class-forms: m/member-in-world?)
               :when (and (m/abstract-m? mm) (not (m/static? mm)) (str/starts-with? (:desc mm) "()")
-                         (m/mdesc-in-world? (:desc mm)))
+                         (m/member-in-world? n mm))
               :let [r (second (t/parse-method-desc (:desc mm)))
                     v (list '.Member base (:name mm))]]
           (list 'go/method (symbol (nm/method-base (:name mm) (:desc mm))) (with-ret [recv] pkg r)
@@ -1092,8 +1108,14 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
                           ;; (a code interface has no marker: its method's name and arity tell
                           ;; its code classes apart, SA159)
                           (when-not (code-iface? n) [(list (symbol (str "Is_" g)) [])])
+                          ;; the methods m/vmethods gives n (m/member-in-world?: also those whose descriptors name
+                          ;; classes declared outside the world, Go's any there, A8), as its implementing classes
+                          ;; (dispatch-forms), its adapters and dynamic classes (out/adapter-forms, dyn) and its
+                          ;; callers (code/missing-reason) have them: mdesc-in-world? here left out Ghidra's
+                          ;; DockingActionIf.createButton() (a javax.swing.JButton), its callers' Go "has no field or
+                          ;; method" (the Ghidra demo's sleighcompile, 2026-12-01)
                           (for [mm (:methods d)
-                                :when (and (not (m/static? mm)) (not (m/private? mm)) (m/mdesc-in-world? (:desc mm)))
+                                :when (and (not (m/static? mm)) (not (m/private? mm)) (m/member-in-world? n mm))
                                 :when (not (m/object-keys [(:name mm) (:desc mm)]))]
                             (iface-method-elem pkg mm)))))]
           (concat
