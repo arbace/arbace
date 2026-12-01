@@ -26203,3 +26203,20 @@ L2 went 5,203 -> 5,319 equal and 245 -> 123 differ of 5,592; 117 rows became equ
 trace_fn now calls the right function, but its symbol lacks v0's `for<'a>` binder (`DG_`, `RL0_`). Left. Alternative
 considered for the alloca class: keeping the folded switch and patching codegen's non_ssa_locals. Rejected, because
 rustc's order (SimplifyConstCondition on the generic MIR) is the cause.
+
+## 2026-12-01 — std's differing L2 callees, slice 18e (queue 600e, VM)
+
+Four commits from slice 17e's Left list, each after rustc 1.99.1's source, measured by three std builds and compares
+(b6/mine8: codegen and InstSimplify; b7/mine9 and b8/mine10: the DerefMut rule, with alloc's and std's exports re-run):
+- codegen b3cf6e16e: the `extern "C"` pair cast checks the callee's own ABI at the head of its type's text, not an
+  `extern "C"` anywhere in it. A generic argument's fn pointer type had matched. 7 rows gained.
+- build_run/passes 312af4d9d: InstSimplify's simplify_primitive_clone before SimplifyCfg. 3 rows gained.
+- typeck/build 42148e663 and b8c786c9d: convert_place_derefs_to_mutable for a field chain's overloaded autoderefs, under a
+  `&mut` autoref, a `&mut` operand or an assignment's left side. The rule is a mark in the builder's table, so the typeck
+  facts compared with rustc's are unchanged. 2 rows gained (BTreeMap::into_iter).
+Totals: L2 5,319 -> 5,332 equal, 123 -> 112 differ of 5,595; none lost; own 7,742, read back equal with both controls; own-std
+73 down, 0 up; abort.rs 1,353 -> 1,339 rustc's of 8,935. Alternatives considered: for the cast, using the callee's
+signature ABI from its callee info, which this path does not carry for constants; for the clone, folding it in codegen,
+which is after SimplifyCfg and would keep the blocks; for DerefMut, adding a third element to the adjustment pairs, which
+the typeck facts would compare with rustc's lists. The DerefMut rule overlaps 600g's 47f531b2f (the coordinator was told);
+the merge keeps one.

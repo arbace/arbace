@@ -6929,3 +6929,40 @@ ExactSizeIterator::len rows (assert_failed) stay equal. The own tree went 7,611 
 own-std: 73 of 74 cases went down and none went up. **abort.rs went 1,470 -> 1,353 rustc's of 8,935** (std 841 -> 724), and
 eval/std.rs 2,058 -> 1,941. No case is all own. Checks, once each: the compare's crossed control differs; the own tree reads
 back equal with both controls differing; own-std. No gate.
+
+### Slice 18e (queue 600e): std's differing L2 callees, round 3
+
+Four commits from the Left list, measured by symbol against slice 17e's mine7:
+- codegen (b3cf6e16e): a call's `extern "C"` pair cast now checks only the callee's own ABI, at the head of its type's
+  text (`^(for<..> )?(unsafe )?extern "C(-unwind)?" fn`). Before, an `extern "C"` fn type among its generic arguments
+  matched too (`from_raw_parts_mut::<[(*mut u8, unsafe extern "C" fn(*mut u8))]>`), and its `(struct ptr i64)` return
+  was cast to `(struct i64 i64)`. rust-call's untupling is anchored the same way. This gained 7 rows: slice_from_raw_parts_mut,
+  cast_slice, and `Vec<(*mut u8, unsafe extern "C" fn(*mut u8))>`'s new_in, pop, try_reserve and drop, plus thread_local's
+  destructors::list::register.
+- build_run and passes (312af4d9d): InstSimplify's simplify_primitive_clone (instsimplify.rs, BeforeInline, before
+  RemoveZsts and SimplifyCfg), as o0-primitive-clone in o0-normalize. A `<T as Clone>::clone(_k)` call with a target,
+  where `_k: &T` is a concrete local of the generic body and T is trivially pure clone copy, becomes `dest = copy (*_k)`
+  and a goto. The locals come from o0-instance-normalize (*prim-clone-locals*: the instance body's :tc and core-instance's
+  :concrete-locals), and passes' trivially-pure-clone-copy? is now public. Before, `[u8; 16]`'s clone stayed a call, and
+  u64's was inlined by our always-inliner, which left its blocks. This gained 3 rows: gimli's derived FileEntry::clone,
+  EndianSlice::clone and Components::clone.
+- typeck and build (42148e663, b8c786c9d): convert_place_derefs_to_mutable for the overloaded autoderefs of a field chain.
+  It applies to a method's `&mut` autoref (place-mutable!), a `&mut` operand, and an assignment's or compound assignment's
+  left side (field-derefs-mutable!, Needs::MutPlace). typeck marks the expression :deref-mut in the builder's table only
+  (the facts keep rustc's adjustment list), and build's apply-adjustment and its use visitor read the mark. Before, the
+  autoderef took Deref even under a mutable use. alloc and std were exported again. BTreeMap::into_iter now calls
+  ManuallyDrop's deref_mut three times and deref once, as rustc does (`me.root.take()`, both `&mut me.alloc`). This
+  gained 2 rows. 600g's 47f531b2f covers the same rule for assignments; the merge keeps one of the two.
+
+Numbers (b8, mine10): std's L2 went 5,319 -> **5,332** equal of 5,595, and differs 123 -> **112**; refused 150 -> 151. The
+items went 294 -> 295 of 325. By symbol against mine7, 12 rows became equal and none was lost. 3 rows are new: 2 are
+MaybeDangling::as_mut instances (equal), and 1 is DropGuard::deref_mut (refused, not exported: std's append_to_string now
+takes DerefMut, and core's export lacks the body). The own tree went 7,728 -> 7,742. own-std: 73 of 74 cases went down and
+none went up. **abort.rs went 1,353 -> 1,339 rustc's of 8,935** (std 724 -> 710), and eval/std.rs 1,941 -> 1,927. No case is
+all own. Checks, once each: the crossed controls of compares mine8, mine9 and mine10 differ; the own tree reads back
+equal with both controls differing; own-std. No gate.
+
+Left: trace_fn's symbol lacks v0's binder. Our instance's `dyn FnMut(&Frame)` has its region erased where rustc's is
+bound (`DG_`, `RL0_`), so the type that reaches mono's mangler has lost the binder. gimli's derived impl#49 clone has an
+extra `br` into its resume block. Core's export predates the DerefMut commits; a core export would add DropGuard::deref_mut
+and update core's own field-place derefs.
