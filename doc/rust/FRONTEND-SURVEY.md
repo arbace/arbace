@@ -6948,7 +6948,9 @@ Prepared for slice 17 (committed after the measure, not in its numbers):
   `mod new;`, the prelude made by prelude!() after `mod unix;`), a one-segment `#[derive(..)]` and, under libc::new, the s!
   macros' `::core::prelude::v1::derive` are such. timespec's Default is rustc's libc::unix::{impl#86}, timeval's {impl#87}.
   Found by building libc-0.2.189 with rustc 1.100 twice, with and without the feature (a stub rustc_std_workspace_core,
-  -C link-dead-code, v0 symbols).
+  -C link-dead-code, v0 symbols). With it (and 2019f68d7, its class name), libc's interface regenerated: of the 550 derived
+  Clone/Debug/Default impls of non-generic types rustc's symbols name, 546 numbered as rustc's (402 before); the 4 left are
+  linux_like's epoll_event and sigevent, ours 8 above rustc's, another cause.
 - 440e934e3 core_check: a constant's inline consts are bodies in run-module, as a fn's (io::Error's
   `INVALID_UTF8::{constant#0}`, READ_EXACT_EOF's, WRITE_ALL_EOF's, wanted by core's export; 7 L2 callees are refused on
   their unevaluated constants).
