@@ -7109,3 +7109,39 @@ Left: Metadata's file_type and len, and File's as_raw_fd, are refused "a method 
 (a unique name) builds; file_type and size also name inherent methods of DirEntry ({impl#17}) and File ({impl#20}) in
 sys::fs::unix, so the inherent probe across another module's interface impls is the suspect. The closure shims reached only
 from a constant's allocation (OUTPUT_CAPTURE, OS_FUNCTIONS) are 600c's 3401b947a, which comes with 600c's line.
+### Slice 15g: threads.rs's rustc's beyond abort.rs, std's side (queue 600g)
+
+The eval case threads.rs's closure holds abort.rs's and 434 rustc defines more (600f's union, slice 15's compare: std 404, alloc
+19, core 11). This slice took std's side, on 600g-threads (43ecb91f5..861404f91), one shared file a commit:
+- **bd25f23cc, typeck.ae, build.ae**: an associated constant through a type-relative path (`RawVec::<T>::MIN_NON_ZERO_CAP`) is
+  THIR's NamedConst at the impl's arguments, resolved at writeback. Alloc's SpecFromIterNested::from_iter was refused "a
+  type-relative path"; it blocked 23 of threads' defines (spawnhook's collect).
+- **7f094b95f, typeck.ae**: a projection on a trait object is normalized by the object's own projection bound (project.rs'
+  assemble_candidates_from_object_ty: `<dyn FnOnce() + Send as FnOnce<()>>::Output`), so Box<dyn FnOnce()>'s call_once has a layout.
+- **2fa2f5b35, core_check.ae**: body-key names an inline const's segment (`{constant#N}`), so thread_local!'s closures
+  (`SPAWN_HOOKS::{constant#0}::{closure#0}`, `DUMMY`'s, `LOCAL_PANIC_COUNT`'s) match their wanted keys and export.
+- **f476510b8, mono.ae, build_run.ae**: L2's refs follow closures reified as function pointers (ClosureFnPointer, the
+  ClosureOnceShim) and the bodies of the non-generic constants a body names (the LocalKey constants).
+- **30083a4f8, build_run.ae**: a drop of a raw pointer's pointee takes its glue (the drop shim's slice loop, Box's interior):
+  drop_glue[Box<ThreadInit>] equal; drop_glue[[Box<dyn FnOnce()+Send>]] differs by block numbering only (600e's class).
+- **987d80876, 44e9b2d79, build.ae**: as_call_operand passes an unsized deref argument (a ?Sized parameter, `*self` of Box<dyn
+  FnOnce()>'s call_once) as `move (*tmp)`, its temporaries in the caller's local scope taken before the argument's own Scope is
+  entered (as_local_call_operand's local_scope). 987d80876 alone took it inside the Scope, so every argument's temporary was
+  dropped before its call; 44e9b2d79 fixes that, and a line that merged 987d80876 needs it.
+- **e68407137, 733704a10, back/codegen.ae**: an UnwindTerminate terminator calls its lang item in its own block (600e's
+  5d78ad51d hunk verbatim; thread_start equal), and a virtual call's by-value unsized receiver reads the fat pointer.
+- **861404f91, typeck.ae**: erase and writeback's erase-all keep a trait object's own binder regions in the interface's form
+  (`'^^#N`), so `Box<dyn for<'a> Fn(&'a Thread)>` prints rustc's `DG_..RL0_` (mem::drop's and drop_glue's symbols in SpawnHooks::drop).
+
+Measure (one run: alloc and std exported again, std's rounds over the union targets converged at round 7, built 6,119; then
+compare, own, own-std): std L2 5,451 -> 5,568 equal (differs 396 -> 394, refused 130 -> 132), items 341 -> 342 equal; nothing
+equal in slice 15's compare was lost; both own controls differ, as they must; the own tree has 7,856 own defines. threads.rs:
+2,257 -> 1,766 rustc defines of 9,383 (std 1,405 -> 914); abort.rs 1,823 -> 1,698 of 8,935 (std 1,001 -> 876). Beyond abort.rs
+68 are left (std 38, alloc 19, core 11). Box<dyn FnOnce()+Send>'s call_once went refused -> equal (the receiver part of
+e68407137 confirmed). SpawnHooks::drop differs by one block alone: ours keeps the empty `br` block between drop_glue's invoke and
+its return target, rustc's codegen jumps straight to it (the goto-chain class of ThreadInit::init, 600e's). The std 38: 19 L2
+differs (the Box<dyn FnOnce> IntoIter and Vec instances, Arc<Inner>::new, mpmc's Context::new, Parker::new_in_place, barrier's
+wait, resume_unwind, sleep, the two thread_local! call_once shims), 7 item differs, 3 refused (TypeId::of::<Box<dyn Any+Send>>'s
+inline const and Zip's ZipImpl: 600c's; spec_from_iter_nested's Box<dyn FnOnce> collect), 9 unbuilt (8 behind
+drop_glue[Box<dyn for<'a> Fn(&'a Thread)>], 1 behind run_spawn_hooks' {closure#2}). The rounds' std keys new against
+test/rust/front/lib-unit-std-keys.txt are 42 (the three thread_local! closures among them), left to the main line to record.

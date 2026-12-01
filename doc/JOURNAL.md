@@ -26311,3 +26311,28 @@ equal: last_mut, from_utf8, compute_product_approx, float_parse's from_str, DEFA
 3,352 rustc's defines (core 29 -> 22), intrinsics.rs 3,208 -> 3,203, vectors.rs 3,270 -> 3,265, abort.rs 3,204 -> 3,200; the 74
 cases' sum 235,641 -> 235,312; the own tree has 6,328 own defines. Nothing equal at s17 was lost; both controls differ.
 inline-keys --record: core +1 (parse_inf_nan, wanted; its export refuses `F::INFINITY`), alloc unchanged. No gate.
+## 2026-12-01 — Rust C6: slice 15g, threads.rs's rustc defines beyond abort.rs, std's side (queue 600g, VM)
+
+The eval case threads.rs reaches 434 rustc defines beyond abort.rs's closure (600f's union targets; slice 15's compare: std 404,
+alloc 19, core 11). 600g took std's side on 600g-threads, 43ecb91f5..861404f91, ten commits, one shared front-end file each
+(typeck.ae, build.ae, core_check.ae, mono.ae, build_run.ae, back/codegen.ae; listed with their reasons in the survey's "Slice
+15g"). The causes: a type-relative associated const (THIR's NamedConst), a projection on a trait object normalized by its own
+bound, body-key's `{constant#N}` segment for thread_local!'s closures, L2 refs through ClosureFnPointer and named constants'
+bodies, the glue of a raw pointer's pointee, an unsized deref argument passed as `move (*tmp)`, the UnwindTerminate block (600e's
+hunk taken verbatim so the merge is clean), and a trait object's own binder kept by erase (`DG_..RL0_`).
+
+One regression of this branch was found and fixed in it: 987d80876 took as_call_operand's local scope after entering the
+argument's Scope, so every call argument's temporary was dropped before its call. 44e9b2d79 takes it before, as rustc's
+as_local_call_operand does. The bug was hidden while the glue lookup gave nil, and showed when alloc was exported again. Any line
+that merged 987d80876 needs 44e9b2d79.
+
+Alternative considered: for the UnwindTerminate block, keeping this branch's equivalent hunk (the same call and unreachable);
+replaced by 600e's verbatim so the coordinator's merge is clean.
+
+Measure (one run, scripts/go.sh in .tmp/q600g: alloc and std exported, std's rounds over the union targets converged at round 7,
+built 6,119; compare, own, own-std): std L2 5,451 -> 5,568 equal, items 341 -> 342; no equal row of slice 15's compare lost; both
+own controls differ, as they must; own tree 7,856 own defines. threads.rs 2,257 -> 1,766 rustc defines of 9,383 (std 1,405 ->
+914), abort.rs 1,823 -> 1,698 of 8,935. Beyond abort.rs 68 left: std 38 (19 L2 differs, 7 item differs, 3 refused, 9 unbuilt),
+alloc 19, core 11. Box<dyn FnOnce()+Send>'s call_once refused -> equal. SpawnHooks::drop now differs by one empty `br` block only
+(600e's goto-chain class). The rounds' std keys new against lib-unit-std-keys.txt (42, the three thread_local! closures among
+them) are left to the main line to record. No gate.

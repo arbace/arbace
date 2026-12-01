@@ -941,7 +941,9 @@
                                        ;; type (gated on the backtrace crates by 572, ungated by queue 581, 572-1 (a))
                                        (and (= 3 (count p)) (= '(deref) lp))
                                        (let [lt (:tc (meta (:ty (nth (:locals ours) (second p) nil))))]
-                                         (case (first lt) :ref (nth lt 3 nil) nil))
+                                         ;; (queue 600g: and a raw pointer's, the drop shim's slice loop's `*_ptr` element, which
+                                         ;; this arm took before the projections' below: [Box<dyn FnOnce()>]'s elements undropped)
+                                         (case (first lt) :ref (nth lt 3 nil) :ptr (nth lt 2 nil) nil))
                                        ;; queue 600 (C6): a drop shim's places, through each projection: a raw pointer's pointee
                                        ;; (Box<[T]>'s interior drop of `*mut [T]`, a slice loop's `*_ptr` element) and an index's
                                        ;; element (drop glue's `(*_1)[i]`)
@@ -3627,9 +3629,26 @@
                                           (recur bs nb (into acc nb))))))
                          ;; (and the instances they take by reference: function pointers and their vtables' methods,
                          ;; mono/unit-refs; LIB_UNIT_L2_REFS=0: calls alone)
+                         ;; (queue 600g: the refs walk also the bodies of the non-generic constants the bodies name, their
+                         ;; constants' in turn: a LocalKey's `|init| ..` reified in thread_local!'s constant, CTFE's function
+                         ;; allocation the unit's codegen writes)
+                         cbodies (fn [bs]
+                                   (loop [todo (vec bs) seen #{} acc []]
+                                     (if-let [b (peek todo)]
+                                       (let [ds (volatile! [])]
+                                         (letfn [(walk [x]
+                                                   (when (and (seq? x) (= 'const (first x)))
+                                                     (let [v (nth x 3 nil) [d as] (:nc (meta v)) d (if (string? d) d (:inline-def (meta v)))]
+                                                       (when (and (string? d) (empty? as)) (vswap! ds conj d))))
+                                                   (cond (seq? x) (doseq [y x] (walk y)) (vector? x) (doseq [y x] (walk y)) (map? x) (doseq [y (vals x)] (walk y))))]
+                                           (walk (:blocks b)) (doseq [pb (vals (:promoted-bodies b))] (walk (:blocks pb))))
+                                         (let [new (remove seen (distinct @ds))
+                                               nb (vec (keep #(try (in-lib (fn [] (const-whole-body %))) (catch Throwable _ nil)) new))]
+                                           (recur (into (pop todo) nb) (into seen new) (into acc nb))))
+                                       acc)))
                          callees (fn [bodies] (let [bs (with-inl bodies)]
                                                 (in-lib #(cond-> (mono/unit-callees n bs)
-                                                           (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n bs))
+                                                           (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n (into bs (cbodies bs))))
                                                            ;; (queue 600: and the drop glue their drops reach; LIB_UNIT_L2_GLUE=0 not)
                                                            (not= "0" (System/getenv "LIB_UNIT_L2_GLUE")) (into (mono/unit-drop-glues n bs))))))]
                    (loop [todo (let [bs (keep (fn [[_ i]] (:body i)) insts)]

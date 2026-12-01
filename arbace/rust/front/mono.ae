@@ -2823,6 +2823,8 @@
                                  (let [i (vtable-instance c tr targs m)]
                                    [:fn (if (= :vtable (:shim i)) (vtable-shim-mangle (:def i) (:args i)) (instance-symbol i))])))))}))
 
+(declare closure-fnptr-casts)
+
 (defn unit-refs
   "queue 600 (C6 L2 over the closure): within build-program's bindings, the instances BODIES take by reference rather than by a
   call: each function constant reified as an operand (a function pointer: `fmt::rt::Argument::new_display`'s formatter), and
@@ -2867,24 +2869,39 @@
                                         (when i (inst i)))]
                               :when x]
                           x)
-                        ;; (queue 600c: a closure reified to a function pointer, the ClosureFnPointer cast's ClosureOnceShim,
-                        ;; `<{closure} as FnOnce<(ARGS,)>>::call_once`: OsFunctions::DEFAULT's closures, built by
-                        ;; closure-shim-instance)
-                        (for [b bodies pb (cons b (vals (:promoted-bodies b))) blk (:blocks pb) s (:stmts blk)
-                              :when (and (seq? s) (= 'assign (first s)))
-                              :let [rv (nth s 2 nil)]
-                              :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ClosureFnPointer"))
-                              :let [op (nth rv 2)
-                                    pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))
-                                    src (when (and (seq? pl) (= 2 (count pl))) (:ty (nth (:locals pb) (second pl) nil)))
-                                    c (some-> (:tc (meta src)) erase-regions)
-                                    sig (when (and (vector? c) (= :closure (first c))) (nth c 2 nil))
-                                    ins (cond (and (vector? sig) (= :fnsig (first sig)) (vector? (second sig))) (second sig)
-                                              (and (map? sig) (vector? (:inputs sig))) (:inputs sig))
-                                    tup (when ins [:tuple (erase-regions ins)])
-                                    sym (when tup (try (v0-mangle "core::ops::function::FnOnce::call_once" [c tup] true) (catch Throwable _ nil)))]
+                        ;; (queue 600g: and each closure a body reifies as a function pointer, ClosureFnPointer: its ClosureOnceShim,
+                        ;; Instance::resolve_closure at FnOnce, as codegen's cast and CTFE's ptr_to_fn take it: thread_local!'s
+                        ;; `|init| ..` in a LocalKey's constant, whose body build-run's lib-unit passes)
+                        (for [b bodies cty (closure-fnptr-casts b)
+                              :let [sig (nth cty 2 nil)
+                                    sig (if (and (vector? sig) (= :fnsig (first sig)) (vector? (second sig))) {:inputs (second sig)} sig)]
+                              :when (and (map? sig) (vector? (:inputs sig)))
+                              :let [r (try (resolve-instance "core::ops::function::FnOnce::call_once" [cty [:tuple (erase-regions (:inputs sig))]])
+                                           (catch Throwable _ nil))]
+                              :when r
+                              :let [[d args shim] r]
+                              :when (or (= shim "closure-once-shim") (nil? shim))
+                              :let [sym (try (instance-symbol {:def d :args (erase-regions args)}) (catch Throwable _ nil))]
                               :when sym]
-                          ["core::ops::function::FnOnce::call_once" [c tup] sym "closure-once-shim"])))))))))
+                          (cond-> [d (erase-regions args) sym] (= shim "closure-once-shim") (conj "closure-once-shim")))))))))))
+
+(defn closure-fnptr-casts
+  "queue 600g: a body's closures reified as function pointers (`PointerCoercion(ClosureFnPointer ..)` casts, their promoteds'
+  too): each closure's type, regions erased"
+  [b]
+  (let [acc (volatile! [])
+        lt (fn [bb i] (:tc (meta (:ty (nth (:locals bb) i nil)))))]
+    (letfn [(walk [bb x]
+              (when (and (seq? x) (= 'cast (first x)) (str/starts-with? (str (second x)) "PointerCoercion(ClosureFnPointer"))
+                (let [op (nth x 2 nil)
+                      t (cond (and (seq? op) (= 'const (first op))) (:tc (meta (nth op 2 nil)))
+                              (and (seq? op) (#{'copy 'move} (first op)) (seq? (second op)) (= 2 (count (second op))))
+                              (lt bb (second (second op))))]
+                  (when (and (vector? t) (= :closure (first t))) (vswap! acc conj (erase-regions t)))))
+              (cond (seq? x) (doseq [y x] (walk bb y)) (vector? x) (doseq [y x] (walk bb y)) (map? x) (doseq [y (vals x)] (walk bb y))))]
+      (walk b (:blocks b))
+      (doseq [pb (vals (:promoted-bodies b))] (walk pb (:blocks pb))))
+    (distinct @acc)))
 
 (defn vtable-alloc-in
   "rust-c6c: within build-program's bindings (program N's crate, a layout cache, the solver), vtable-alloc of C as a TR object at

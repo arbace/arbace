@@ -2657,8 +2657,17 @@
                                        ;; the function its vtable's slot (meth.rs' VirtualIndex::get_fn: a load at slot x 8 bytes)
                                        virt (when (= "virtual" (:kind ci))
                                               (let [slot (or (:slot ci) (unsupported "virtual call without a vtable slot"))
-                                                    rv (operand! bb (first args))
-                                                    [dp vp] (or (:pair rv) (unsupported "virtual call on a receiver that is not a pair"))
+                                                    ;; (queue 600g: a by-value receiver of an unsized type, `move (*p)` of a fat pointer,
+                                                    ;; Box<dyn FnOnce()>'s call_once: rustc's OperandValue::Ref with its metadata, the
+                                                    ;; data pointer passed and the slot read from the pointer's vtable)
+                                                    a0 (first args)
+                                                    dpl (when (and (seq? a0) (#{"move" "copy"} (name (first a0)))) (second a0))
+                                                    fat (when (and (seq? dpl) (seq (place-projs dpl)) (= "deref" (proj-kind (last (place-projs dpl)))))
+                                                          (let [base (apply list (first dpl) (place-local dpl) (butlast (place-projs dpl)))]
+                                                            (when (= "dyn" (ty-kind (place-type body dpl)))
+                                                              (:pair (operand! bb (list 'copy base))))))
+                                                    rv (when-not fat (operand! bb a0))
+                                                    [dp vp] (or fat (:pair rv) (unsupported "virtual call on a receiver that is not a pair"))
                                                     g (fresh!) fp (fresh!)]
                                                 (if (zero? slot)
                                                   (emit! bb (list '= fp (list 'load 'ptr ['ptr (:v vp)] :align 8)))

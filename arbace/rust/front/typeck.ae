@@ -292,6 +292,22 @@
   (vec (for [p (params-of def)]
          (case (:kind p) :lifetime [:re-var (swap! *next-var* inc)] :const (fresh :const) (fresh :ty)))))
 
+(defn- dyn-binder
+  "queue 600g: a trait object T with its free regions erased by F (erase_regions keeps bound regions): the regions its own
+  binder binds kept, Fn sugar's elided `[:re-bound nil N]` and a `for<'a>`'s `[:re-bound \"'a\" :for]` in the object's
+  predicates as the interface writes them, `'^^#N-1` and `'^^'a` ([:re-bound nil :inner N-1], [:re-bound \"'a\" :inner]), so the
+  types of the source and of the interface agree: `Box<dyn Fn(&Thread)>` prints `DG_..RL0_` in mem::drop's symbol
+  (SpawnHooks::drop's)"
+  [f t]
+  (let [b (fn b [x] (cond (and (vector? x) (= :re-bound (first x)) (nil? (second x)) (number? (nth x 2 nil))) [:re-bound nil :inner (dec (long (nth x 2)))]
+                          (and (vector? x) (= :re-bound (first x)) (string? (second x)) (= :for (nth x 2 nil))) [:re-bound (second x) :inner]
+                          (and (vector? x) (= :re-bound (first x)) (= :inner (nth x 2 nil))) x
+                          (and (vector? x) (= :dyn (first x))) (f x)
+                          (c/region? x) (f x)
+                          (vector? x) (into [] (map #(cond (map? %) (into {} (for [[k v] %] [k (b v)])) (coll? %) (b %) :else %)) x)
+                          :else x))]
+    (into [:dyn (into {} (for [[k v] (second t)] [k (b v)]))] (map f (drop 2 t)))))
+
 (defn- erase
   "A type's anonymous regions erased; 'static and the named ones kept (coercion's no-op case compares them)"
   [t]
@@ -301,6 +317,8 @@
         (and (vector? t) (= :re-early (first t)) (not= "'_" (nth t 2))) t
         (and (vector? t) (= :re-bound (first t)) (string? (second t)) (not= "'_" (second t))) [:re-bound (second t)]
         (c/region? t) [:re-erased]
+        ;; (queue 600g: a trait object's binder kept, dyn-binder)
+        (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase t)
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase %) (map? %) (into {} (for [[k v] %] [k (erase v)])) :else %) (rest t)))
         (vector? t) (mapv erase t)
         :else t))
@@ -825,6 +843,15 @@
       (if (and (= :adt (first self)) (enum? (second self))) (discr-ty (second self)) [:uint "u8"])
       (and (= "core::ops::function::FnOnce::Output" ad) (#{:closure :fndef :fnptr} (first self)))
       (or (callable-output self) t)
+      ;; queue 600g: a trait object's own projection bound (project.rs' assemble_candidates_from_object_ty: `<dyn FnOnce() +
+      ;; Send as FnOnce<()>>::Output`, Box<dyn FnOnce()>'s call_once in std's thread spawn)
+      (and (= :dyn (first self)) (string? ad)
+           (some (fn [[pn pas _]] (and (= pn ad) (= (count pas) (count (rest args))))) (:projections (second self))))
+      (or (some (fn [[pn pas pt]]
+                  (when (and (= pn ad) (= (count pas) (count (rest args))))
+                    (let [s (snapshot)] (if (unify-all (vec pas) (vec (rest args))) pt (do (rollback! s) nil)))))
+                (:projections (second self)))
+          t)
       :else
       (let [tr (c/def-parent ad)
             nm (if (number? ad) (second (:data (c/def-of ad))) (c/path-name ad))
@@ -2905,6 +2932,7 @@
 (defn- erase-all [t]
   (cond (and (vector? t) (= :re-bound (first t)) (= :inner (nth t 2 nil))) t   ; bound within the type: kept
         (c/region? t) [:re-erased]
+        (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase-all t)   ; queue 600g: its binder kept
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase-all %) (map? %) (into {} (for [[k v] %] [k (erase-all v)])) :else %) (rest t)))
         (vector? t) (mapv erase-all t)
         :else t))
