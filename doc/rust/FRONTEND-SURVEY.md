@@ -7185,3 +7185,63 @@ wait, resume_unwind, sleep, the two thread_local! call_once shims), 7 item diffe
 inline const and Zip's ZipImpl: 600c's; spec_from_iter_nested's Box<dyn FnOnce> collect), 9 unbuilt (8 behind
 drop_glue[Box<dyn for<'a> Fn(&'a Thread)>], 1 behind run_spawn_hooks' {closure#2}). The rounds' std keys new against
 test/rust/front/lib-unit-std-keys.txt are 42 (the three thread_local! closures among them), left to the main line to record.
+
+### Slice 18g: threads.rs's std rows beyond abort.rs, probed (queue 600g)
+
+Probed, not measured: the fixes are measured on the main line's slice 18 after the merge. The branch first merged the main line
+at fe7aa5112 (clean). The copied rust-front caches were stale against the merged front end, so they were regenerated before
+any probe:
+- core's `index.edn` and `modules.txt` were taken from the main line's cache, with the paths rewritten;
+- alloc's `index.edn`, `modules.txt` and `native-iface-nodebug.edn`, std's `index.edn` and `modules.txt`, and std/deps'
+  `libc-index.edn` were rebuilt by their passes;
+- alloc and std were then exported again (437 and 820 bodies).
+
+Each probe is a std lib-unit build of a few std defines (`scripts/probe-build.sh`), its L2 followed to the std targets.
+Of the 38 std rows beyond abort.rs (slice 15g), the probes (b19-b23) leave 21 equal, 15 differing, 1 refused and 1 absent.
+The three commits:
+
+- 0fb0f87e7 (typeck.ae). rustc's `erase_regions` erases free regions only, but ours also erased a trait object's own binder
+  regions. `concrete-impls` resolves a trait method through its impl, so the methods it resolved named
+  `Box<dyn for<'a> Fn(&'a Thread)>` without `G_`/`L0_`. Those were the drop glue's `<Box<..> as Drop>::drop` and
+  run_spawn_hooks' `{closure#2}` call of `Fn::call`. The eight defines behind drop_glue[Box<dyn Fn(&Thread)>]
+  (size_of_val_raw, align_of_val_raw, Layout::for_value_raw, Alignment::of_val_raw, Unique, NonNull, Box's Drop and Fn
+  impls) were never built. Now they are built and equal, and so are `{closure#2}`, run_spawn_hooks and SpawnHooks::drop.
+- 47f531b2f (typeck.ae, build.ae): `check_expr_with_needs(lhs, Needs::MutPlace)`. In an assignment or a compound assignment,
+  the left side's overloaded derefs (a field's base included, `lock.count += 1` on a MutexGuard) are DerefMut. A Deref
+  adjustment now carries its mutability as a third element, which writeback keeps and the builder and ExprUseVisitor read.
+  Barrier::wait and MutexGuard's `deref_mut` instance are now equal.
+- 648db1573 (build_run.ae). An inherent impl's associated constant at an instance (`RawVec::<T, A>::MIN_NON_ZERO_CAP`) is now
+  evaluated from its own body at the impl's arguments. Before, `eval-assoc-const` resolved only a trait's constants, so
+  spec_from_iter_nested's from_iter was refused at codegen for each of its three std instances (Box<dyn FnOnce>, ParsedSym,
+  Component). The constant's body must be in alloc's export (key `raw_vec-{impl#2}-MIN_NON_ZERO_CAP`; the run now names it
+  wanted). With that body appended to alloc's items, the Box<dyn FnOnce> collect is built and differs only by block numbering.
+
+The rows left, by their first differing line:
+- 600e's classes:
+  - block numbering: drop_glue[Box<dyn Fn(&Thread)>] and [Box<dyn FnOnce()+Send>] (`block %v12` against `%v10`), and
+    spec_from_iter_nested's from_iter;
+  - an extra empty goto or cleanup block: extend_desugared, Successors::next, resume_unwind (an `:unwind` through an
+    extra `br`) and ThreadInit::init;
+  - alloca count and order, where rustc's IR has the allocas of callees LLVM inlined: Context::new, Parker::new_in_place,
+    Arc::<Inner>::new, register and Vec::try_reserve;
+  - the instantiating crate's suffix: ExactSizeIterator::len's `assert_failed::<Option<usize>>`, which rustc takes from
+    core (`EB4_`, the upstream-symbol class).
+- Box::leak and initialize_arcinner: ours keeps a drop flag for the generic allocator `A` (`_11` and a switch in the
+  cleanup). In rustc's IR the drop is gone: it is dead on every unwind edge, since `alloc` is moved before the call that
+  unwinds. This is ElaborateDrops' maybe-init on a call's unwind edge, passes.ae, and is not settled here.
+- `impl FnOnce for &F`'s call_once: rustc spills the "rust-call" spread argument into an alloca. 600c's `:spread-arg` (build.ae)
+  covers it, and the main line's core export of 12-01 has it; this cache's core export predates it.
+- sleep: libc timespec's Default is still `Xs1_` here against rustc's `Xs1m_..CsddYV2PBJW9h_3std`. 345364beb's derive fix is
+  merged, so a libc cache is still stale here (the main agent's).
+- TypeId::of's inline const is 600c's. MaybeUninit<*mut c_void>::zeroed is absent: no probed define reaches it.
+
+threads.rs's alloc 19 and core 11 rows (600c's units). In 600c's compares of 12-01:
+- 13 are equal and become own at the next `own`: RawVec<u8>, RawVecInner and Vec<u8>'s `allocator`, Global's and Vec<u8>'s
+  `clone`, core's Result::and_then of finish_non_exhaustive's closure, `new_display::<BorrowError>`, `new_lower_hex::<usize>`,
+  NonNull<BorrowError>'s `cast` and `from_ref`, `Arguments::new::<83, 2>`, the closure itself, and
+  panic_already_mutably_borrowed's `runtime`.
+- 17 are absent: alloc's and core's defs (25 and 275 items) do not name them, and no item there reaches them. In alloc:
+  arcinner_layout_for_value_layout with its closure and unwrap_or_else; `Layout::new::<ArcInner<()>>`, pad_to_align,
+  size_rounded_up_to_custom_alignment and extend; `new_display::<usize>`; NonNull<usize>'s `cast` and `from_ref`;
+  `Arguments::new::<47, 2>`; String::into_bytes; Vec::remove's assert_failed; and `From<String> for Vec<u8>`. In core:
+  Alignment::max, Formatter::debug_tuple_field2_finish and overflow_panic::pow.

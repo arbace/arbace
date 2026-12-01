@@ -26416,3 +26416,55 @@ an uninhabited variant's downcast, deeper than this slice); str::pattern's {impl
 listed keys that the merged front end no longer builds ("a method call without its callee"). The fresh export lost ten
 constant bodies the old cache had from hand splices; they were exported again by key and appended. No measure was run (the
 main agent's measure takes these); no gate.
+
+## 2026-12-01 — Rust C6: slice 18g, threads.rs's std rows beyond abort.rs, probed (queue 600g, VM)
+
+The branch 600g-threads merged the main line origin/600-rust-l2-whole-closure at fe7aa5112. The merge was clean (a fast-forward).
+The worktree's copied rust-front caches were older than the merged front end. My own 861404f91, for one, was missing from
+core's interface. Before any probe they were regenerated:
+- core's index and module list were copied from the main line's cache, with the paths rewritten. Rebuilding core-check's
+  index would have taken longer for the same content.
+- alloc's index, module list and native interface, std's index and module list, and std/deps' libc index were deleted and
+  rebuilt by their passes.
+- alloc and std were exported again: 437 and 820 bodies, 3 std refusals, the usual fs/os ones.
+
+No measure was run: the main agent's slice-17 measure was running. The fixes were probed with std lib-unit builds of a few std
+defines (scratch scripts/probe-build.sh, the L2 followed to the std targets), and they will be measured on the main line's
+slice 18.
+
+Three commits, one per change:
+- 0fb0f87e7, typeck.ae's erase-regions now keeps a trait object's own binder (dyn-binder), as rustc's erase_regions does.
+  concrete-impls' arguments had lost it, so `<Box<dyn for<'a> Fn(&'a Thread)> as Drop>::drop` and `Fn::call` were mangled
+  without `G_`/`L0_`. The eight defines behind drop_glue[Box<dyn Fn(&Thread)>] were never built, and run_spawn_hooks'
+  {closure#2} differed. Now all of them are equal.
+  - Considered: patching the mangler to re-add the binder. That would hide the lost binder from the types the solver
+    returns, so the fix went into the eraser that loses it.
+- 47f531b2f, typeck.ae and build.ae: convert_place_derefs_to_mutable on an assignment's and a compound assignment's left side,
+  as check_expr_with_needs(MutPlace) does. A field's base's overloaded autoderef becomes DerefMut. The Deref adjustment
+  carries the mutability as a third element, which writeback keeps.
+  - Barrier::wait was calling Deref where rustc calls DerefMut. It is now equal, with MutexGuard's deref_mut instance.
+  - Considered: deciding the mutability in the builder from the enclosing assignment. Typeck owns the adjustment's
+    mutability, as rustc's OverloadedDeref does, and the ExprUseVisitor walk needs it too, so it went into typeck.
+- 648db1573, build_run.ae's eval-assoc-const now evaluates an inherent impl's constant from its own body at the impl's
+  arguments, where *resolve-const* (trait constants) gave nil. It also names the key wanted when alloc's export lacks it.
+  `RawVec::<T, A>::MIN_NON_ZERO_CAP` had kept spec_from_iter_nested's from_iter refused for all three std instances.
+  Probed with the constant's body exported alone and appended to alloc's items: the Box<dyn FnOnce> collect differs only
+  by block numbering.
+
+Of threads.rs's 38 std rows beyond abort.rs, the probes leave 21 equal, 15 differing, 1 refused and 1 absent. The rows left
+are classified in doc/rust/FRONTEND-SURVEY.md, "Slice 18g":
+- 600e's classes:
+  - block numbering;
+  - an extra goto or cleanup block;
+  - the alloca count of LLVM-inlined callees;
+  - the instantiating crate's suffix: assert_failed::<Option<usize>> from core.
+- ElaborateDrops' drop flag for a generic allocator: Box::leak and initialize_arcinner. Open.
+- The spread argument's alloca: 600c's :spread-arg, which needs core's re-export.
+- libc timespec's Default number: the main agent's caches.
+- TypeId::of: 600c's.
+
+The alloc 19 and core 11 rows were listed for 600c. 13 are equal in 600c's compares of 12-01. 17 are absent: neither
+crate's defs names them, and nothing built reaches them.
+
+The cache's native-std-items.edn now holds Barrier::wait's re-export, and native-alloc-items.edn the appended constant body.
+Both are probe splices. The main agent's next exports supersede them.

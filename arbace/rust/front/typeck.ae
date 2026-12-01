@@ -541,7 +541,11 @@
           :else false)))
 
 (defn- erase-regions [t]
-  (cond (c/region? t) [:re-erased]
+  (cond (and (vector? t) (= :re-bound (first t)) (= :inner (nth t 2 nil))) t
+        (c/region? t) [:re-erased]
+        ;; (queue 600g: erase_regions keeps a trait object's own binder, dyn-binder: concrete-impls' arguments, Box<dyn for<'a>
+        ;; Fn(&'a Thread)>'s Drop::drop at `DG_..RL0_` in its drop glue)
+        (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase-regions t)
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase-regions %) (map? %) (into {} (for [[k v] %] [k (erase-regions v)])) :else %) (rest t)))
         (vector? t) (mapv erase-regions t)
         :else t))
@@ -2290,13 +2294,24 @@
                               (update-in fs [i :adj j 1] (fn [t] (assoc t 2 true)))
                               fs)))))
 
+(defn- deref-mut!
+  "queue 600g: E's fact's Deref adjustments marked mutable (`[\"Deref\" T true]`, Adjust::Deref(Some(OverloadedDeref { mutbl:
+  Mut }))), which the builder reads for an overloaded one (DerefMut::deref_mut) and ignores for a builtin one"
+  [e]
+  (let [mark (fn [adj] (mapv (fn [[k t :as a]] (if (= "Deref" k) [k t true] a)) adj))]
+    (when (and *extra* (:hir-id e))
+      (swap! *extra* (fn [m] (if (seq (get-in m [(:hir-id e) :adj])) (update-in m [(:hir-id e) :adj] mark) m))))
+    (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
+                              (if (and i (seq (:adj (nth fs i)))) (update-in fs [i :adj] mark) fs))))))
+
 (defn- place-mutable!
   "convert_place_derefs_to_mutable: a place used mutably (a `&mut` autoref of it): its Index operators IndexMut and
-  its overloaded derefs DerefMut, their bases' autorefs mutable, down the place's projections"
+  its overloaded derefs DerefMut, their bases' autorefs mutable, down the place's projections (queue 600g: a field's base's
+  autoderef steps too, `lock.count += 1` on a MutexGuard: DerefMut)"
   [e]
   (case (:kind e)
     :index (do (mut-borrow! (:expr e)) (place-mutable! (:expr e)))
-    :field (place-mutable! (:expr e))
+    :field (do (deref-mut! (:expr e)) (place-mutable! (:expr e)))
     :unary (when (= "*" (:op e)) (mut-borrow! (:expr e)) (place-mutable! (:expr e)))
     nil))
 
@@ -2585,12 +2600,14 @@
                     (let [t (check-expr (:expr e) elt)] (coerce! (:expr e) t elt))
                     (anon-const! (:count e) true)
                     [:array elt (c/lower-const-arg (:count e))])
-          :assign (let [lt (binding [*mutable-place* true] (check-expr (:lhs e) nil))] (let [rt (check-expr (:rhs e) lt)] (coerce! (:rhs e) rt lt)) unit)
+          ;; (queue 600g: check_expr_with_needs(lhs, Needs::MutPlace): the left side's place made mutable, place-mutable!)
+          :assign (let [lt (binding [*mutable-place* true] (check-expr (:lhs e) nil))] (place-mutable! (:lhs e)) (let [rt (check-expr (:rhs e) lt)] (coerce! (:rhs e) rt lt)) unit)
           ;; check_overloaded_binop with IsAssign: the left side a mutated place (its derefs DerefMut), the right
           ;; operand's expectation the `?R` that `L: OpAssign<?R>`'s selection binds (a scalar's: its own type), the
           ;; right operand coerced to it (`String += &&str`)
           :assign-op (let [op (str/replace (str (:op e)) "=" "")
                            lt (binding [*mutable-place* true] (check-expr (:lhs e) nil))
+                           _ (place-mutable! (:lhs e))
                            tr (c/lang (str (get op-traits op) "_assign"))
                            rv (when (and tr (not (tvar? (shallow lt))) (not (scalar? lt)))
                                 (let [v (fresh :ty) sn (snapshot) r (impls-for (shallow lt) tr [v])]
@@ -2990,7 +3007,8 @@
           (swap! *extra* (fn [m] (into {} (for [[id x] m]
                                             [id (cond-> x
                                                   (:ty x) (update :ty rt)
-                                                  (:adj x) (update :adj (fn [as] (mapv (fn [[k t]] [k (rt t)]) as)))
+                                                  ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept)
+                                                  (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more]] (into [k (rt t)] more)) as)))
                                                   (:pat-adj x) (update :pat-adj (fn [ts] (mapv rt ts)))
                                                   (:callee x) (update :callee (fn [[d as]] [d (mapv rv as)]))
                                                   ;; queue 600g: a NamedConst's arguments (an inherent constant's impl arguments are
