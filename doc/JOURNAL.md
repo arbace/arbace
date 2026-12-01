@@ -28840,3 +28840,11 @@ toolchain, and the parts of Arbace it touches are goi, the Go build, the Go runt
   the author for a license, the user's call); MAS3 (a) now, (b) a world corpus kept as an idea; MAS4 (a) no Go-to-LLVM lowering;
   MAS5 (a) cite marmot when Arbace's runtime design is surveyed; MAS6 (a) no pins of ported functions; MAS7 (a) nothing for the
   parked items or the REPL ((b) GS2 (b) only by the user's taste). Light only: no build, no gate.
+
+## 2026-12-01: marmot: the user's decisions on the survey
+
+On doc/go/MARMOT-SURVEY.md (marmot at 2b5f838622d0, no license), the user chose MAS2 (a), not to ask the author for a license
+(the one asset of marmot's own worth having, its `tests/run` programs as a goi corpus, stays blocked; Go's cells are at 100),
+and MAS7 (a), no change to goi's REPL (GS2 (b), standard packages imported by name on first use, stays a deferred option in
+doc/go/GOI-SPEC.md). MAS1 and MAS3-MAS6 recommend no action and were not asked: nothing is done; marmot stays prior art to
+read, cited in doc/mlir/MLIR-SURVEY.md and, by MAS5 (a), in a future survey of Arbace's own runtime.

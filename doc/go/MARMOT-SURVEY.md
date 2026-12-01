@@ -240,6 +240,11 @@ wants them later (B2, B5). B1 is the one asset of marmot's own worth having, and
 
 ## 6. Open decisions
 
+**The user's decisions (2026-12-01):** MAS2 (a), no request to the author for a license; MAS7 (a), no change to goi's REPL
+(GS2 (b) stays deferred). The other proposals (MAS1, MAS3-MAS6) recommend no action and were not put to the user: nothing
+is done for them; they stay as recorded here, to revisit only if marmot gains a license or Arbace's runtime design is surveyed
+(MAS5 (a): cite marmot there).
+
 - **MAS1, vendoring.** (a) Nothing vendored; marmot is prior art to read, as this survey records. (b) Vendor the
   licensed third-party parts it carries (Go's and `x/tools`' files, fang, staticcheck's `unused`, the world tier's
   modules): pointless, as each comes from its own upstream. (c) Revisit if a license appears.
