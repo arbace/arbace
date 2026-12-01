@@ -29007,3 +29007,17 @@ would rebuild the tool anyway.
 
 The alternative of keeping the record and calling the questions noise was rejected: the seven answers are the platform's (the
 classes exist), and the step's contract is the own record of what the tool asks.
+
+## 2026-12-01 — crops-test's expectation of the night's concurrent chains brought up to the table
+
+`test/gate/crops-test.bash`'s check "steps.edn's chains" failed on next (seen by suite-jvm-1201 on its base): `gate.crops
+concurrent test/gate/steps.edn` printed the chains below, not the ones the test listed. The selection (`test/gate/crops.ae`'s
+`concurrent-chains`) is unchanged; three changes to the table moved its result, and the test, a `gate-tests` (`--full`) check, was
+not run after them:
+- ocaml-full left. pregate-1130's 6b50858cb raised oi-aot from 12 to 20 GiB and oi-suite-aot from 4 to 6 GiB, and c0afca7b7 made
+  oi-aot `:heavy`. Both are past `:max-step-gib` (4).
+- ocaml-ppx-expect, the weekly chain of the ppx programs' record (queue 548, cebc27496, 2 GiB), joined.
+- pyi-aot left. py-core's 9d7d2ee6c (2026-11-24) raised pyi-runtime-textsig from 3 to 6 GiB.
+
+The expected list is now `haskell-target-probe scheme-full ocaml-ppx-expect llvm-full asm-amd64-full asm-arm64-full python-read`,
+and the message names the three changes. `test/gate/crops-test.bash` passes on stage 0 (48 checks). No step, key or record moves.
