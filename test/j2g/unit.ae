@@ -729,6 +729,164 @@
       (check "dyn result: control: a class of the world is its C_Cast (jrt/Number_Cast)"
              (= '(jrt/Number_Cast r) (cr "Ljava/lang/Number;")) (pr-str (cr "Ljava/lang/Number;"))))))
 
+;; j2g-cut-iface-1201 (the Ghidra demo's sleighcompile on next 8ce0c4174, 2026-12-01: Go's "has no field or method"):
+;; (1) a translated interface's Go type left out its methods whose descriptors name classes declared outside the world
+;; (A8: Go's any), while its implementing classes have them and its callers call them (DockingActionIf's createButton,
+;; DockingUtils.ComponentCallback's call(Component)); (2) Object's methods on a value of such a class, Go's any, were a
+;; method call (c.getClass() as (.GetClass__Class c)); (3) javac's bridge of a nested class over its enclosing class's
+;; abstract method (Guava's ImmutableSet.CachingAsList's Iterator iterator(), invokespecial of ImmutableSet's abstract
+;; UnmodifiableIterator iterator()) called the enclosing class's Impl_, which an abstract method has not; (4) an
+;; anonymous class's captured local of such a class was set and read but no field of its struct; (5) an inner class of a
+;; class not in the world (refused) read this$0 and created its sibling inner class, neither of which exists; (6) a
+;; super() of jrt's hand-written ReentrantReadWriteLock called a Ctor its struct has not (Ghidra's ghidra.util.Lock). The
+;; fixture test/j2g/unit/cutiface over the platform's declarations (J2G_UNIT_PLATFORM, as test-outside).
+
+(defn- iface-elems
+  "The element names of the Go interface type named g among forms (embedded types and methods)."
+  [forms g]
+  (some (fn [f] (when (and (seq? f) (= 'go/type (first f)) (= g (str (second f)))
+                           (seq? (nth f 2 nil)) (= 'interface (first (nth f 2))))
+                  (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth f 2))))))
+        forms))
+
+(defn- go-methods
+  "The names of the go/method forms among forms."
+  [forms]
+  (set (for [f forms :when (and (seq? f) (= 'go/method (first f)))] (str (second f)))))
+
+(defn- calls-named
+  "The method names of the calls (.M x ...) in form f."
+  [f]
+  (set (for [x (tree-seq coll? seq f)
+             :when (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".")
+                        (not (str/starts-with? (name (first x)) ".-")))]
+         (subs (name (first x)) 1))))
+
+(declare outside-sources)
+
+(defn test-cut-iface []
+  (let [srcs (outside-sources)]
+    (check "cut iface: the platform and the class directory given (J2G_UNIT_PLATFORM, J2G_UNIT_OUTSIDE_CLASSES)"
+           (some? srcs) "bin/j2g-unit sets them")
+    (when srcs
+      (let [e (edge/read-edge "jdk/edge.edn")
+            d (outside/declared (:classes e) srcs)
+            world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                    (w/load-world [{:root "test/j2g/unit/cutiface" :tree true}] :variant-files []))
+            scan (jrt/scan "go/arbace/jrt")
+            jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+            own (set (keys @(:compile-set world)))
+            mw-of (fn [T] (let [mw {:T T :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+                            (assoc mw :subclass-index (m/make-subclass-index mw))))
+            mw (mw-of own)
+            ;; Panel out of the world, as j2g refuses a JPanel (its inner classes kept)
+            mw-cut (mw-of (disj own "r/Panel"))
+            forms-in (fn [mw n] (w/with-world world
+                            (binding [m/*w* mw env/*declared* d
+                                      code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                                      decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                              (try (doall (decls/class-forms n)) (catch Throwable t [(str "threw: " t)])))))
+            forms (fn [n] (forms-in mw n))
+            action (forms "r/Action")
+            action-i (iface-elems action "J_r_Action_J")
+            basic (forms "r/Basic")
+            callback-i (iface-elems (forms "r/Callback") "J_r_Callback_J")
+            proxy (forms "r/Proxy")]
+        (when (System/getenv "J2G_UNIT_SHOW") (run! prn action) (run! prn (take 12 basic)) (run! prn proxy))
+        (check "cut iface: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+        (check "cut iface: Action's Go interface declares its methods naming outside classes (CreateButton__JButton, CreateMenuItem_Z__JMenuItem)"
+               (and (set? action-i) (contains? action-i "CreateButton__JButton") (contains? action-i "CreateMenuItem_Z__JMenuItem"))
+               (pr-str action-i))
+        (check "cut iface: and its default method's (CreateMenuComponent_Z__Component)"
+               (and (set? action-i) (contains? action-i "CreateMenuComponent_Z__Component")) (pr-str action-i))
+        (check "cut iface: control: its method of the world's classes (Label__String)"
+               (and (set? action-i) (contains? action-i "Label__String")) (pr-str action-i))
+        (check "cut iface: Callback's (T extends Component) call is Call_Component__String"
+               (and (set? callback-i) (contains? callback-i "Call_Component__String")) (pr-str callback-i))
+        (check "cut iface: every method of Action's interface is one of Basic's (its implementing class)"
+               (and (set? action-i) (every? (go-methods basic) (filter #(re-find #"__|^Is_" %) action-i)))
+               (pr-str (remove (go-methods basic) (filter #(re-find #"__|^Is_" %) action-i))))
+        (check "cut iface: every call Proxy makes through Action or Callback names a method of its interface"
+               (let [cs (calls-named (filter #(and (seq? %) (#{"Button__JButton" "Component__Component"} (str (second %)))) proxy))
+                     vs (calls-named (filter #(and (seq? %) (str/includes? (str (second %)) "Visit_")) proxy))]
+                 (and (set? action-i) (set? callback-i)
+                      (contains? cs "CreateButton__JButton") (contains? cs "CreateMenuComponent_Z__Component")
+                      (every? action-i (remove #{"Self_J_r_Proxy_J"} cs))
+                      (contains? vs "Call_Component__String") (every? callback-i vs)))
+               (pr-str proxy))
+        (let [fn-of (fn [base] (some #(when (and (seq? %) (= 'go/func (first %)) (= (str "J_r_Proxy_J_" base) (str (second %)))) %) proxy))
+              heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
+              same (fn-of "Same_Class_Component__Z") hash (fn-of "Hash_Component__I") eq (fn-of "Eq_Component_O__Z")]
+          (check "cut iface: c.getClass() on a java.awt.Component (Go's any) is jrt.GetClass(c), no method call"
+                 (and same (contains? (heads same) "jrt/GetClass") (not (contains? (heads same) ".GetClass__Class")))
+                 (pr-str same))
+          (check "cut iface: and c.hashCode(), c.equals(o) jrt.HashCode, jrt.Equals"
+                 (and hash eq (contains? (heads hash) "jrt/HashCode") (contains? (heads eq) "jrt/Equals")
+                      (not-any? #(str/starts-with? % ".") (concat (heads hash) (heads eq))))
+                 (pr-str [hash eq]))
+          (check "cut iface: control: a method of the world's class on the receiver stays a method call (type.isAssignableFrom)"
+                 (and same (contains? (heads same) ".IsAssignableFrom_Class__Z")) (pr-str same)))
+        ;; javac's bridge Iterator iterator() of the nested class over its enclosing class's iterator()
+        (let [bridge (fn [n] (some #(when (and (seq? %) (= 'go/method (first %)) (str/ends-with? (str (second %)) "Iterator__Iterator")) %)
+                                   (forms n)))
+              heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
+              b (bridge "r/ISet$Caching")
+              cb (bridge "r/CSet$Caching")]
+          (check "cut iface: ISet.Caching's bridge over ISet's abstract iterator() calls no Impl_ (ISet has none): AbstractMethodError"
+                 (and b (not-any? #(str/starts-with? % ".Impl_") (heads b)) (contains? (heads b) "jrt/AbstractMethodError_New_String")
+                      (some #{"'r.UIter r.ISet.iterator()'"} (tree-seq coll? seq b)))
+                 (pr-str b))
+          (check "cut iface: control: CSet.Caching's bridge over CSet's concrete iterator() calls CSet's Impl_Iterator__J_r_UIter_J"
+                 (and cb (contains? (heads cb) ".Impl_Iterator__J_r_UIter_J")) (pr-str cb)))
+        ;; the fields a class's code reads (.-F_x t) against its struct's (the struct's fields and its superclasses' in
+        ;; the fixture: jrt/Object's none)
+        (let [struct-fields (fn [fs] (set (for [f fs :when (and (seq? f) (= 'go/type (first f)) (seq? (nth f 2 nil))
+                                                                 (= 'struct (first (nth f 2))))
+                                                x (rest (nth f 2)) :when (symbol? x)]
+                                            (name x))))
+              reads (fn [fs] (set (for [x (tree-seq coll? seq fs)
+                                        :when (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-F_")
+                                                   (= 't (second x)))]
+                                    (subs (name (first x)) 2))))
+              watch (forms "r/Watch$1")
+              root (forms-in mw-cut "r/Panel$Root")
+              heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
+              missing (fn [f] (set (for [x (tree-seq coll? seq f)
+                                         :when (and (seq? x) (seq? (first x)) (= 'inst (ffirst x))
+                                                    (= "J2g_Missing" (name (second (first x)))))]
+                                     (second x))))]
+          (when (System/getenv "J2G_UNIT_SHOW") (run! prn watch) (run! prn root))
+          (check "cut iface: an anonymous class's captured java.awt.Component is a field of its struct (F_val_component)"
+                 (contains? (struct-fields watch) "F_val_component") (pr-str (struct-fields watch)))
+          (check "cut iface: every field the anonymous class's code reads and sets is one of its struct's"
+                 (and (seq (reads watch)) (every? (struct-fields watch) (reads watch)))
+                 (pr-str [(reads watch) (struct-fields watch)]))
+          (check "cut iface: an inner class of a class not in the world reads no this$0 (Panel.this is J2g_Missing)"
+                 (and (seq root) (not (contains? (reads root) "F_this_0"))
+                      (some #(str/includes? (str %) "class r.Panel is not in the closed world") (missing root)))
+                 (pr-str root))
+          (check "cut iface: and creates no inner class over it (new Leaf() is J2g_Missing: Leaf has no constructor of Panel)"
+                 (and (seq root) (not-any? #(str/includes? % "Leaf_J_New") (heads root))
+                      (not-any? #(str/includes? % "Leaf_J_New") (map str (filter symbol? (tree-seq coll? seq root))))
+                      (empty? (filter #(and (seq? %) (= 'go/func (first %)) (str/includes? (str (second %)) "_New"))
+                                      (forms-in mw-cut "r/Panel$Leaf"))))
+                 (pr-str root))
+          (check "cut iface: control: in the world Panel's inner classes keep this$0 and Root's new Leaf(Panel.this)"
+                 (let [root-in (forms "r/Panel$Root")]
+                   (and (contains? (struct-fields root-in) "F_this_0")
+                        (some #(str/includes? % "Leaf_J_New") (map str (filter symbol? (tree-seq coll? seq root-in))))))
+                 ""))
+        ;; a super() of jrt's hand-written class whose struct has no constructor method
+        (let [rw (forms "r/RwLock") rl (forms "r/RLock")
+              heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
+              strs (fn [f] (set (filter string? (tree-seq coll? seq f))))]
+          (check "cut iface: a subclass of ReentrantReadWriteLock (jrt's struct has no Ctor) calls none: J2g_Missing"
+                 (and (not (contains? (heads rw) ".Ctor"))
+                      (contains? (strs rw) "jrt lacks constructor java.util.concurrent.locks.ReentrantReadWriteLock()V for a subclass"))
+                 (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rw)))
+          (check "cut iface: control: a subclass of ReentrantLock calls its Ctor"
+                 (contains? (heads rl) ".Ctor") (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rl))))))))
+
 ;; 2026-11-30 (the Ghidra demo's antlr tool, job 2: "j2g: root class not found: AntlrGradle"): a file of Java's unnamed
 ;; package, which repr/java writes with no in-ns, was dropped by j2g's world without a word. The fixture
 ;; test/j2g/unit/unnamed: Top and Helper in the unnamed package, Top calling Helper by its simple name; the control u/Named,
@@ -1886,6 +2044,7 @@
   (test-arch-collisions)
   (test-derived-name-collisions)
   (test-cut-world)
+  (test-cut-iface)
   (test-unnamed-package)
   (test-inherited-static-accessor)
   (test-forname)

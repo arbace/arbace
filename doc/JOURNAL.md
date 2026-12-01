@@ -29314,3 +29314,109 @@ Job 3 builds SleighCompile (`bin/run-g1 build` from the demo's store at `.tmp/gh
 3. Guava's ImmutableSet calls `Impl_Iterator__...UnmodifiableIterator_J` through the embedded parent struct, which does not define it.
 
 The evidence is kept in the j2g-cut-world-1201 worktree's `target/arbace-go/programs/sleighcompile/` (build-amd64.log, j2g's forms, the printed module). Job 4 (Ghidra's tests, `bin/test-g1 build`) was withdrawn from the lock before it ran. Its program's modules include Docking and Guava, so it would have reached the same errors after about three hours at 36 GiB. The fix is j2g's own machinery, not the demo's, and is on branch j2g-cut-iface-1201 (off this next). Jobs 3 and 4 run again once it is merged.
+
+## 2026-12-01 — j2g: interfaces keep their methods of outside types; Object's methods on an outside value; a nested class's bridge over an abstract method (j2g-cut-iface-1201)
+
+- The fault: the Ghidra demo's job 3 (SleighCompile) on next 8ce0c4174 (j2g-cut-world-1201 in) ran j2g through, then Go
+  failed in `arbace/lang` (the work kept read-only in `.tmp/worktrees/j2g-cut-world-1201/target/arbace-go/programs/sleighcompile`:
+  `build-amd64.log`, `j2g/gen/go/arbace/lang/*.ae`, `java-project/`, `work-amd64/mod`). Its ten errors are three kinds, all
+  of j2g:
+  1. `t.F_dockingAction.CreateButton__JButton undefined (type J_docking_action_DockingActionIf_J has no field or method
+     ...)`, and `CreateMenuItem_Z__JMenuItem`, `GetKeyBinding__KeyStroke`, `DropTargetFactory`'s
+     `CreateDropTargetHandler_Component__...`, `ActionContextProvider`'s `GetActionContext_MouseEvent__...`,
+     `DockingUtils.ComponentCallback`'s `Call_Component__...` (its `T extends Component` erased): a translated interface's
+     Go type (`decls/class-forms`) listed its methods by `m/mdesc-in-world?`, which leaves out a descriptor naming a class
+     declared outside the world (A8: javax.swing's, java.awt's, Go's `any` there), while everything else that knows the
+     interface's methods takes `m/member-in-world?` (`m/vmethods`: the implementing classes' dispatch methods, the lambda
+     adapters, the dynamic classes' slots) and the callers are no stubs (`code/missing-reason`). The classes had
+     `CreateButton__JButton`; the interface had not. Since A8 (2026-11-16) `decls/class-methods` took `member-mdesc?` and the
+     interface kept the old predicate; the Ghidra demo's first build to reach Go with the docking module found it.
+  2. `c.GetClass__Class undefined (type any has no field or method GetClass__Class)`: `DockingUtils.forAllDescendants`'
+     `c.getClass()` on a `java.awt.Component` (outside the world, Go's `any`), which the analysis resolves to Object's
+     method, so no stub. `code/invoke-val` sent Object's methods to jrt's helpers only on a receiver of static type Object
+     (or an array); J2G-SPEC §5.8 says every value whose Go type is `any`.
+  3. `t.J_com_google_common_collect_ImmutableSet_J.Impl_Iterator__J_com_google_common_collect_UnmodifiableIterator_J
+     undefined`: not of the cut world. Guava's `ImmutableSet.CachingAsList`, nested in and extending `ImmutableSet`, has
+     javac's bridge `Iterator iterator()` calling `ImmutableSet.iterator()` (abstract, `UnmodifiableIterator`) by
+     invokespecial (javap of the jar's class shows it: javac translates the nested class before the enclosing class's own
+     bridge exists; `analyze/add-bridges!` reproduces that, `:special true`). `decls/derived-body` wrote the special bridge
+     as a call of the superclass's `Impl_`, which an abstract method has not. A scan of the printed module's calls through
+     an embedded struct (`t.S.M(`, 4,643, each resolved through the structs' embedding chain and jrt's methods) finds this
+     one alone.
+- The fix (arbace/j2g): (1) `decls/class-forms`' interface elements and the annotation type's `C_ann` members
+  (`annotation-impl-forms`, which must implement that interface) take `m/member-in-world?`, as `m/vmethods`; without
+  outside declarations it is `mdesc-in-world?` for a translated class, so the shipped build's interfaces are unchanged.
+  (2) `code/outside-desc?` (a class descriptor not in the world, Go's `any`): `invoke-val` and a bound method reference
+  send Object's helper methods (`equals`, `hashCode`, `toString`, `getClass`, the monitor's) on such a receiver to jrt's
+  helpers, as on an Object. (3) `derived-body`: a special bridge whose target is abstract in a translated class throws
+  HotSpot's AbstractMethodError of an invokespecial selecting an abstract method (`'R C.m(P, ...)'`,
+  `LinkResolver::runtime_resolve_special_method` in jdk26u), as the JVM would if the bridge were reached (a concrete
+  subclass has its own bridge, so dispatch never selects it); a class jrt writes by hand keeps the call (jrt may give an
+  abstract method a body). J2G-SPEC §4.1 (A8) and §5.4 say so.
+- Alternatives: for (1), dropping such methods from the classes and stubbing the calls instead (`mdesc-in-world?`
+  everywhere) would lose A8's point (a world method taking an outside interface, called with a world object, is no
+  stub) and make the default methods that call them stubs. For (3), calling the method virtually (`this.Iterator__...`)
+  would run the subclass's override where the JVM throws; making the analyzer skip the bridge would differ from javac's
+  class file (reflection lists it).
+- Tests: `bin/j2g-unit` (J2G_UNIT_EXE next's gate executable `.tmp/gate-exe/e53a84f31395854525eb/amd64/arbace`, the
+  platform from the main checkout's `.tmp/repr-java-platform`), new `test-cut-iface` over the fixture
+  `test/j2g/unit/cutiface` with the platform's declarations (as `test-outside`): `r.Action`, an interface with
+  `JButton createButton()`, `JMenuItem createMenuItem(boolean)`, a default `Component createMenuComponent(boolean)` calling
+  it, `String label()`; `r.Callback<T extends Component>`; `r.Basic` implementing Action; `r.Proxy` calling through both
+  and `getClass`, `hashCode`, `equals` on a `Component`; `r.ISet.Caching` and the control `r.CSet.Caching` (Guava's shape
+  over an abstract and a concrete `iterator()`). With the old j2g 308 pass, 14 FAIL: the 7 that fail on next before this
+  change (the type-annotations row and six invokers checks, the executable's analysis older than the checkout's) and 7 of
+  the new; after, 315 pass, the same 7 FAIL. The new checks: Action's interface declares `CreateButton__JButton`,
+  `CreateMenuItem_Z__JMenuItem`, `CreateMenuComponent_Z__Component` (control `Label__String`), Callback's
+  `Call_Component__String`, each of Action's elements is one of Basic's methods and each call Proxy makes through Action
+  or Callback one of their elements; `jrt/GetClass`, `jrt/HashCode`, `jrt/Equals` with no method call on the Component
+  (control: `type.isAssignableFrom` stays a method call); ISet.Caching's bridge calls no `Impl_` and throws
+  `'r.UIter r.ISet.iterator()'`, the control CSet.Caching's calls `Impl_Iterator__J_r_UIter_J`.
+- Not rerun: the Ghidra build (the caller reruns job 3); no gate. gate_key moves (arbace/j2g).
+
+## 2026-12-01 — j2g-cut-iface-1201 (2): every error of the Ghidra module, three more kinds
+
+- The whole error list: a copy of the failed module (`work-amd64/mod`) type-checked with TamaGo's Go, `go build -trimpath
+  -buildvcs=false -overlay .tmp/jrt-go/overlay/overlay.json -gcflags=arbace/lang=-e ./lang` (the build's environment,
+  GOMAXPROCS 16), under `bin/heavy-lock` (HEAVY_MEM_GIB=24; 37 s once admitted): 313 errors (the worktree's
+  `.tmp/fullerr/errs.txt`). 267 are kind (1) of the entry above (63 interface methods, every one naming a class outside
+  the world: java.awt's, javax.swing's, java.beans', jdom2's, jung's, commons-collections4's ...) and the ImmutableSet bridge
+  (3); 16 are kind (2) (15 `GetClass__Class`, one `Equals_O__Z` on `any`). The rest, three more kinds:
+  4. 21 `t.F_val_X undefined`: an anonymous class's captured local of a class declared outside the world
+     (DockingWindowManager's HierarchyListener capturing its `Component`, the constraint editors' `JSpinner` and
+     `JTextField`, commons-collections4's `Predicate`): its constructor (kept by `class-methods`, its real descriptor's
+     classes members by `m/member-mdesc?`) sets the field and its code reads it, but `decls/extra-fields` left it out of
+     the struct by `m/desc-in-world?`.
+  5. 5 `t.F_this_0 undefined` and 3 `undefined: ..._New_...`: inner classes of a class j2g refuses (ThemeColorTree,
+     VersionHistoryPanel, GraphViewer: their JPanel and jung superclasses), translated without `this$0` (its class is not
+     in the world) and without constructors (their real descriptors name it), while their code read `Outer.this`
+     (`:this-path`) and created a sibling inner class (`new ColorValueNode(colorValue)`): `code/missing-reason` checked a
+     `new` by its declared descriptor alone and had no case for the enclosing instance.
+  6. 1 `t.ReentrantReadWriteLock.Ctor undefined`: Ghidra's `ghidra.util.Lock extends ReentrantReadWriteLock`, jrt's
+     hand-written class, whose struct has no constructor method (jrt makes it by `ReentrantReadWriteLock_New` alone;
+     ReentrantLock has `Ctor` since B2, 2026-11-16).
+- The fix (arbace/j2g): (4) `extra-fields` keeps a captured local by `m/member-desc?` (Go's `any` for an outside class), as
+  the constructor; (5) `missing-reason`: a `new` of a translated class also by its real descriptor (`a/ctor-real-desc`,
+  as `class-methods`), and `:this-path`/`:outer-param-path` through a class whose outer class is not in the world are
+  `J2g_Missing` naming that class's refusal (no instance of such an inner class exists: it has no constructor);
+  (6) `ctor-call-translator`: a `super(...)` of jrt's hand-written class whose struct (jrt's scan, promoted methods
+  included) lacks the constructor's method is `J2g_Missing` "jrt lacks constructor C(desc) for a subclass", the test
+  `dyn`'s constructors already make. Without outside declarations none of the six changes what the shipped build writes:
+  every case they change was a Go compile error before. J2G-SPEC §4.1 (A8) says so.
+- Alternatives: for (5), keeping `this$0` as `any` and the constructors would make classes of a refused outer creatable
+  from nowhere (the outer has no instance); for (6), a `Ctor` and `Ctor_Z` for jrt's `ReentrantReadWriteLock` (as
+  ReentrantLock's) is the complete answer, so that `ghidra.util.Lock` works, but it changes the runtime (its key and every
+  build); left open for the user: with this change `new ghidra.util.Lock(...)` throws UnsupportedOperationException when
+  reached.
+- Checked against the module: every concrete type of it (6,746 with `Ref`) that has the marker `Is_I` of an interface of
+  kind (1) already has each of the 63 methods (a text scan of the printed Go, promotion through embedded structs and jrt's
+  included), so the interfaces' new elements make no type stop implementing them; a scan of its 4,643 calls through an
+  embedded struct (`t.S.M(`) finds the ImmutableSet bridge alone.
+- Tests: `test-cut-iface` grows the fixtures `r.Watch` (an anonymous Runnable capturing a `Component`), `r.Panel` (a
+  JPanel, taken out of the world as j2g refuses it, with inner classes `Leaf` and `Root`, Root creating a Leaf and returning
+  `Panel.this`) and `r.RwLock` over ReentrantReadWriteLock with the control `r.RLock` over ReentrantLock: the captured
+  field is in the struct and every field the class reads or sets is; Root reads no `F_this_0`, `Panel.this` is J2g_Missing
+  naming `class r.Panel is not in the closed world`, no `Leaf_J_New` is called and Leaf has none (control: with Panel in
+  the world Root has `F_this_0` and calls Leaf's New); RwLock's constructor calls no `.Ctor` and stubs with the text,
+  RLock's calls `.Ctor`. `bin/j2g-unit` on the same executable: with next's j2g 310 pass, 19 FAIL (the 7 known and 12 of
+  the new); with this branch 322 pass, the same 7 FAIL.

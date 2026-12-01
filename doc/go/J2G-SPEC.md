@@ -770,7 +770,18 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   world: declarations only, from SOURCE` (`java.desktop (the platform)`, `org.example:toyext:1.0`): the program's
   semantics where its code runs, a loud failure where it would need the class. A member of a translated class whose
   descriptor names such a class exists in Go, the type Go's `any` (`m/member-desc?`, `m/member-mdesc?`: a world method
-  taking the outside interface, called with a world object implementing it, is no stub); a value of the class, a cast
+  taking the outside interface, called with a world object implementing it, is no stub); a translated interface's Go
+  type lists such methods too (`m/member-in-world?`, as `m/vmethods` gives them to its implementing classes, adapters
+  and dynamic classes and `code/missing-reason` to its callers; until 2026-12-01 it took `m/mdesc-in-world?` and left
+  them out: the Ghidra demo's sleighcompile, `DockingActionIf.createButton()` and its callers' Go "has no field or
+  method"), and `Object`'s methods on a value of such a class, Go's `any`, are jrt's helpers (§5.8; `c.getClass()` on
+  a `java.awt.Component` was a method call on `any`), and an anonymous or local class's captured local of such a class
+  is a field of its struct, `any` (`decls/extra-fields` by `m/member-desc?`, as its constructor sets it); an inner
+  class of a class not in the world (refused, as a `JPanel`'s) has neither `this$0` nor a constructor (its real
+  descriptor names the outer class), so reading that enclosing instance and creating such a class are `J2g_Missing`
+  (`code/missing-reason`'s `:this-path`, `:outer-param-path` and `:new` by the real descriptor), and a `super(...)` of
+  jrt's hand-written class whose struct has no such `Ctor` method (`ReentrantReadWriteLock`) is one too, as `dyn`'s
+  constructors ask (2026-12-01); a value of the class, a cast
   to it and an array of it stay stubs, and a catch of it catches nothing (no instance of it exists). The reflection
   tables (dyncf's, dyn's) still list only members whose descriptors are in the world. A constant of such a class is folded
   as javac folds it; an annotation of such a type is left out at run time, as AnnotationParser skips a type it cannot
@@ -1358,7 +1369,14 @@ both. So j2g writes, for a non-leaf class `C` and its subclasses:
   nearest declaring ancestor). `Outer/super` calls (§7.12) go through the outer instance the
   same way.
 - **Bridge methods** (derived by the analyzer: covariant returns, generic overrides) are
-  dispatch methods that call the bridged method and convert its result (§5.6).
+  dispatch methods that call the bridged method and convert its result (§5.6). javac's bridge of a
+  class nested in its own superclass calls the superclass's method by `invokespecial` (the enclosing
+  class's bridge is not there yet when the nested class is translated), even when that method is
+  abstract (Guava's `ImmutableSet.CachingAsList`'s `Iterator iterator()` over `ImmutableSet`'s abstract
+  `UnmodifiableIterator iterator()`): a translated class's abstract method has no `Impl_`, so the
+  bridge throws HotSpot's `AbstractMethodError` of such an `invokespecial`
+  (`'R C.m(P, ...)'`, `LinkResolver::runtime_resolve_special_method`), as the JVM would if it were
+  reached (2026-12-01).
 
 Forwarders are the price of keeping Java's dispatch on Go's interfaces; they are small and gc
 inlines most of them. §13.6 measures the code size.
