@@ -348,15 +348,44 @@
                                         lo (* i (long sz)) hi (+ lo (long sz))]
                                     (when (> hi (count (:bytes m))) (no "an index out of the allocation" o))
                                     {:bytes (subvec (vec (:bytes m)) lo hi) :align (:align m)
-                                     :relocs (vec (for [[ro n] (:relocs m) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))})
+                                     :relocs (vec (for [[ro n] (:relocs m) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))
+                                     ;; (queue 600g, slice 21g: with the element's type, a scalar an operator takes:
+                                     ;; run_utf8_validation's `first >= 128` of `v[index]`)
+                                     :ty (build/ty-form et)})
                                   (and (seq? p) (= 3 (count p)) (= '(deref) (nth p 2))
                                        (some-> (get @env (second p)) pointee-bytes))
                                     ;; queue 600c: `*p` of a pointer to an allocation this evaluation knows (HEX_DIGITS' array)
                                     {:bytes (vec (pointee-bytes (get @env (second p)))) :align 1}
+                                  ;; queue 600g (slice 21g): a variant's field of an enum value held as bytes (`(_5 as Ok).0`,
+                                  ;; sys::path's `match str::from_utf8(..) { Ok(s) => s, .. }`): its bytes at the variant's offset
+                                  ;; of the field in the enum's layout, as CTFE reads the place
+                                  (and layout-of (seq? p) (= 4 (count p)) (seq? (nth p 2)) (= 'downcast (first (nth p 2)))
+                                       (seq? (nth p 3)) (= 'field (first (nth p 3))) (:bytes (get @env (second p))) (nil? (:parts (get @env (second p)))))
+                                  (let [v (get @env (second p))
+                                        lf (or (try (layout-of (local-ty (second p))) (catch Throwable _ nil)) (no "a variant's field without its layout" o))
+                                        vidx (long (nth (nth p 2) 2))
+                                        [_ fi fty] (nth p 3)
+                                        vs (:variants lf)
+                                        offs (case (str (first vs))
+                                               "single" (:fields lf)
+                                               "multiple" (:offsets (nth (:variants (second vs)) vidx))
+                                               nil)
+                                        off (or (nth offs fi nil) (no "a variant's field without its offset" o))
+                                        fl (or (try (layout-of fty) (catch Throwable _ nil)) (no "a variant's field without its type's layout" o))
+                                        lo (long off) hi (+ lo (long (:size fl)))]
+                                    (when (> hi (count (:bytes v))) (no "a variant's field out of the value" o))
+                                    {:bytes (subvec (vec (:bytes v)) lo hi) :align (:align fl) :ty fty
+                                     :relocs (vec (for [[ro n] (:relocs v) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))})
                                   (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
                                     ;; RF16: a field of a value whose fields are kept (a checked operator's (T, bool))
                                     (let [v (or (get @env (second p)) (no "a local not assigned" o))]
-                                      (or (nth (:parts v) (second (nth p 2)) nil) (no "a field of a value without its fields" o)))
+                                      (or (nth (:parts v) (second (nth p 2)) nil)
+                                          ;; (queue 600g, slice 21g: the one field of a one-element tuple, which the aggregate keeps
+                                          ;; as its field's value: const_eval_select's `(v,)` in run_utf8_validation)
+                                          (when (and (zero? (long (second (nth p 2)))) (nil? (:parts v))
+                                                     (let [t (:tc (meta (local-ty (second p))))] (and (vector? t) (= :tuple (first t)) (= 1 (count (second t))))))
+                                            v)
+                                          (no "a field of a value without its fields" o)))
                                   :else (or (get @env (loc-of p)) (no "a local not assigned" o))))
                     ;; queue 600c: Operand::RuntimeChecks as the compile-time machine answers it (tcx.sess.ub_checks(),
                     ;; contract_checks()): false, std's units built without debug assertions (check_language_ub in
@@ -557,6 +586,37 @@
                                   (let [v (or (get @env (loc-of tp)) (no "a raw borrow of a local not assigned" rv))]
                                     (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty l)}))
                                   :else (no "a raw borrow" rv)))
+                       ;; queue 600g (slice 21g): an enum value's discriminant as CTFE reads it (read_discriminant): the tag at
+                       ;; its offset, a direct encoding's variant the one whose discriminant it is, a niche encoding's the niche
+                       ;; variant it names, else the untagged one (from_utf8's `match run_utf8_validation(v)` on Result<(), _>)
+                       discriminant (let [tp (second rv)
+                                          _ (when-not (and (seq? tp) (= 2 (count tp))) (no "a discriminant of a projection" rv))
+                                          v (or (get @env (loc-of tp)) (no "a discriminant of a local not assigned" rv))
+                                          lf (or (when layout-of (layout-or-nil (local-ty (loc-of tp)))) (no "a discriminant without its layout" rv))
+                                          vs (:variants lf)
+                                          bs (vec (:bytes v))
+                                          vidx (case (str (first vs))
+                                                 "single" (second vs)
+                                                 "multiple"
+                                                 (let [m (second vs) tg (:tag m)
+                                                       bits (long (if (= "ptr" (str (first tg))) 64 (second tg)))
+                                                       off (long (first (:fields lf)))
+                                                       _ (when (> (+ off (quot bits 8)) (count bs)) (no "a discriminant's tag out of the value" rv))
+                                                       w (reduce * 1N (repeat bits 2N))
+                                                       raw (bytes->int (subvec bs off (+ off (quot bits 8))))
+                                                       e (:encoding m)]
+                                                   (case (str (first e))
+                                                     "direct" (or (first (keep-indexed (fn [i d] (when (= (mod (bigint d) w) raw) i)) (:discrs lf)))
+                                                                  (no "a tag of no variant" rv))
+                                                     "niche" (let [[_ untagged nstart nend niche-start] e
+                                                                   rel (mod (- raw (bigint niche-start)) w)]
+                                                               (if (<= rel (- (long nend) (long nstart))) (+ (long nstart) (long rel)) untagged))
+                                                     (no "a discriminant's encoding" rv)))
+                                                 (no "a discriminant's variants" rv))
+                                          dt (local-ty l)
+                                          n (long (or (:size (when layout-of (layout-or-nil dt))) (no "a discriminant's type without its layout" rv)))
+                                          dv (nth (:discrs lf) vidx vidx)]
+                                      (swap! env assoc l {:bytes (le-bytes (mod (bigint dv) (reduce * 1N (repeat (* 8 n) 2N))) n) :align (scalar-align n) :ty dt}))
                        (no (str "an rvalue " (first rv)) rv)))
             (no "a statement" st)))
         (let [t (:term blk)]
@@ -1330,7 +1390,7 @@
   wanted DEF` (their keys for the next export)"
   nil)
 
-(declare eval-local-const core-instance)
+(declare eval-local-const core-instance ctfe-instance)
 (defn- eval-inline-const-at
   "queue 600c: the value of a generic body's inline const D (`ITEM::{constant#N}`, its export's body) at its parent's instance
   ARGS, as CTFE evaluates it there: the body at ARGS evaluated by eval-promoted, size_of and align_of by mono's layout, the
@@ -1350,7 +1410,7 @@
                      (when (and ce (< @depth 8))
                        (swap! depth inc)
                        (try (binding [*arg-values* vals]
-                              (eval-promoted (:body (core-instance ce (vec targs))) nil nil nil nil nil lay lc true))
+                              (eval-promoted (:body (ctfe-instance ce (vec targs))) nil nil nil nil nil lay lc true))
                             (catch Throwable x
                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-inline-const-at: the call of" cd (.getMessage x))))
                               nil)
@@ -1467,8 +1527,14 @@
     (map? x) (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))]))
     :else x))
 
+(def ^:dynamic *const-eval-select-compile-time*
+  "queue 600g (slice 21g): within a CTFE call's body (ctfe-instance), remap-const-eval-select calls the compile-time function F,
+  as the const evaluator does (run_utf8_validation's `compiletime`, usize::MAX, in str::from_utf8 for MAIN_SEPARATOR_STR)"
+  false)
+
 (defn- remap-const-eval-select
-  "remap_mir_for_const_eval_select (lib.rs), at run time: `const_eval_select(ARGS, F, G)` a call of G with the tuple's fields"
+  "remap_mir_for_const_eval_select (lib.rs), at run time: `const_eval_select(ARGS, F, G)` a call of G with the tuple's fields
+  (F's within *const-eval-select-compile-time*)"
   [body]
   (update body :blocks
           (fn [bs]
@@ -1480,7 +1546,8 @@
                               ft (:tc (meta (nth f 2 nil)))]
                           (if-not (and ft (= :fndef (first ft)) (= "core::intrinsics::const_eval_select" (second ft)))
                             b
-                            (let [[arg-ty _ rt _] (nth ft 2)
+                            (let [[arg-ty ct rt _] (nth ft 2)
+                                  rt (if *const-eval-select-compile-time* ct rt)
                                   g (list 'const (build/fn-const-text rt) (build/ty-form rt) '(zst))
                                   g (with-meta g (meta f))
                                   tupled (first args)
@@ -1516,7 +1583,7 @@
           (swap! const-bodies-cache assoc (System/identityHashCode m) cs)
           cs))))
 
-(declare core-instance eval-assoc-const)
+(declare core-instance ctfe-instance eval-assoc-const)
 (defn- eval-local-const
   "queue 462 (448-4 (a) 5, DECISION 448-3 (a)): the value of a library crate's constant D (its def path, no arguments) as CTFE
   evaluates it: its exported body (const-bodies) reprinted in the program's crate and evaluated by eval-promoted (a constant's
@@ -1547,7 +1614,7 @@
                    (when-let [e (and (< @depth 3) (get (native-core-map) cd))]
                      (swap! depth inc)
                      (try (binding [*arg-values* vals]
-                            (eval-promoted (:body (core-instance e (vec targs))) nil nil nil nil nil lay lc true))
+                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil lay lc true))
                           (catch Throwable x
                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const: the call of" cd (.getMessage x))))
                             nil)
@@ -1659,7 +1726,7 @@
                        (when (and e (< @depth 8))
                          (swap! depth inc)
                          (try (binding [*arg-values* vals]
-                                (eval-promoted (:body (core-instance e (vec targs))) raw-alloc *data-alloc* unit-variant nil nil lay lc true))
+                                (eval-promoted (:body (ctfe-instance e (vec targs))) raw-alloc *data-alloc* unit-variant nil nil lay lc true))
                               (catch Throwable x
                                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-const-whole: the call of" cd (.getMessage x))))
                                 nil)
@@ -1693,7 +1760,7 @@
                        (when (and ce (< @depth 4))
                          (swap! depth inc)
                          (try (binding [*arg-values* vals]
-                                (eval-promoted (:body (core-instance ce (vec targs))) nil nil nil nil nil lay lc true))
+                                (eval-promoted (:body (ctfe-instance ce (vec targs))) nil nil nil nil nil lay lc true))
                               (finally (swap! depth dec))))))
               b (:body (core-instance e (vec args)))
               r (binding [*reify-fn-item* true *const-call* call *arg-values* nil]
@@ -1734,7 +1801,7 @@
                  (when (and e (< @depth 8))
                    (swap! depth inc)
                    (try (binding [*arg-values* vals]
-                          (eval-promoted (:body (core-instance e (vec targs))) nil nil unit-variant nil nil lay lc true))
+                          (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil unit-variant nil nil lay lc true))
                         (catch Throwable x
                           (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-static-body: the call of" cd (.getMessage x))))
                           nil)
@@ -1969,6 +2036,12 @@
                                                   (closure-aggregates (prune-const-arms (update lb :blocks lower-slice-len-calls))))
                                           (seq zst) (assoc :zst-locals zst)
                                           conc (assoc :concrete-locals conc))})))
+
+
+(defn- ctfe-instance
+  "queue 600g (slice 21g): core-instance for a call the const evaluator makes: const_eval_select's compile-time arm"
+  [entry args]
+  (binding [*const-eval-select-compile-time* true] (core-instance entry args)))
 
 (defn- drop-shim-body
   "RF12-P6: drop_glue::<T>'s shim body (shim.rs' build_drop_shim, the drop elaborated: `_2 = copy _1; <T as Drop>::drop(move
@@ -3117,7 +3190,7 @@
                                                    (when-let [e (and (< @depth 4) (get (native-core-map) cd))]
                                                      (swap! depth inc)
                                                      (try (binding [*arg-values* vals]
-                                                            (eval-promoted (:body (core-instance e (vec targs))) nil nil nil nil nil nil local-const true))
+                                                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil nil local-const true))
                                                           (catch Throwable x
                                                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" cd (.getMessage x))))
                                                             nil)
@@ -3388,7 +3461,7 @@
                                                      (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
                                                        (swap! depth inc)
                                                        (try (binding [*arg-values* vals]
-                                                              (eval-promoted (:body (core-instance e (vec targs))) nil nil uv nil nil lay nil true))
+                                                              (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil uv nil nil lay nil true))
                                                             (catch Throwable x
                                                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "tls-init: the call of" cd (.getMessage x))))
                                                               nil)
