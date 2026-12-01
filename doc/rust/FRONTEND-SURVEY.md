@@ -6986,6 +6986,13 @@ compute_product_approx, dec2flt, DEFAULT's closures and shims, last_mut, parse_i
 needed). Core's not-equal rows: the NeverShortCircuit family (four, parked), parse_long_mantissa's closure (rustc's allocas, 600e's
 class), `fmt::builders::{impl#1}::wrap` (generic: not an item). alloc's: Box<[u8]>::assume_init (the drop flag, parked).
 
+### Slice 21c: the census with threads.rs (queue 600c)
+
+bin/rust-front's lib_samples takes threads.rs by default (intrinsics panics std threads unwind vectors), so `lib-unit keys` lists
+threads.rs' non-generic core and alloc items as the units' defs: core 278 keys, alloc 28, the same files as slice 20c's explicit
+census (cmp equal), whose round and compare already judged them (core items 277/278, alloc 28/28, the 17 of 600g's slice 18g
+equal); no rerun.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

@@ -26546,3 +26546,12 @@ back gimli's `<&mut Self as Iterator>::find`); for the absent items, recording t
 but not items: nothing in the units calls them), so the census over threads.rs is the way, left to the main agent (it changes
 every crate's defs). For the TypeId of a dyn with several auto traits, rustc's stable_cmp orders them by DefPathHash; only one
 was checked against rustc. No gate.
+
+## 2026-12-01 — Rust C6: slice 21c, lib-unit's census with threads.rs (queue 600c, VM)
+
+What was done: bin/rust-front's lib_samples default is now intrinsics panics std threads unwind vectors (one commit), so `lib-unit
+keys CRATE` takes threads.rs' closure too: core 278 keys, alloc 28, byte for byte the files slice 20c's explicit census wrote
+(cmp). Their round and compare ran in slice 20c's measure (core items 277/278, alloc 28/28; 600g's 17 absent items equal), so
+nothing was rerun. Why: the six non-generic items threads.rs needs are called only from std's instances, so no core or alloc item
+reaches them; as defs they are built, and L2 reaches the other eleven. Alternative considered: recording them as export keys alone
+(exported, never items). The main agent agreed (the coordinator, 2026-12-01).
