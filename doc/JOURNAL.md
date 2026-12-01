@@ -26164,3 +26164,31 @@ Numbers (s17, one run): core L2 906/926 -> 915/933 equal, items 270/275; alloc u
 defines (core 38 -> 29), intrinsics.rs 3,215 -> 3,208, vectors.rs 3,277 -> 3,270, abort.rs 3,209 -> 3,204; the 74 cases' sum
 236,070 -> 235,641; the own tree has 6,321 own defines. Nothing equal or keyed was lost; both controls differ. inline-keys
 --record: core +5. No gate.
+
+## 2026-12-01 — Rust C6: slice 18c, core: dec2flt's if-let guard and powers of five, last_mut, the ClosureOnceShims' pads (queue 600c, VM)
+
+What was done: six changes, each its own commit, named in the survey's "Slice 18c": 19f4a98e9 (the main agent's da8a87d8f,
+dec2flt's fpu.rs and mod.rs among lib-unit's interface extras), f892434ac (resolve: an if-let guard's bindings visible in its
+arm), 26aa8be73 (collect: eval-int* through a unary minus and a negative difference: N_POWERS_OF_FIVE), 5c251ebb1 (codegen: a
+Repeat's unevaluated count from the destination array), 644783cb0 (codegen: ConstantIndex from the end of a slice, `sub len, off`),
+14e7f7b4f (mono: a library closure's upvars at its arguments), d05eca53b (passes: a ClosureOnceShim's landing pad also when the
+closure needs no drop, its drop marked :param-drop). Sources: rustc-1.99.1's rustc_codegen_ssa/src/mir/place.rs
+(project_constant_index), rustc_mir_transform/src/shim.rs (build_call_shim) and remove_noop_landing_pads.rs,
+library/core/src/num/imp/dec2flt/{mod.rs,parse.rs,lemire.rs,table.rs}, fmt/float.rs, slice/mod.rs.
+
+A correction to slice 17c's entry: run_utf8_validation's `{unknown}` (from_utf8 in all four cases) was not typeck within `next!`'s
+expansion; the body in the export cache, native-core-items.edn, was stale. Exported afresh it has no unknown; its body,
+dec2flt's and compute_product_approx's were replaced by the fresh exports (the old file kept as q600c's
+bak/native-core-items-pre-s18.edn).
+
+Alternatives considered:
+- For the shim's pad, marking its drop :param-drop whether the closure needs drop or not (600e's 5b63c9ef4 on the same code).
+  Equivalent: a drop with glue is never a no-op pad, so the mark only matters when the closure needs no drop.
+- For MAX_SIG_DIGITS, evaluating the module path in collect. Left: the Repeat's destination gives the length; the Unsize cast's
+  array type still carries the path and refuses the four common_shortest functions (Left).
+
+Numbers (s18, one run): core L2 915/933 -> 919/934 equal, items 270/275 -> 273/275; alloc unchanged (365/368, 25/25). Newly
+equal: last_mut, from_utf8, compute_product_approx, float_parse's from_str, DEFAULT's three call_once shims. eval/std.rs 3,359 ->
+3,352 rustc's defines (core 29 -> 22), intrinsics.rs 3,208 -> 3,203, vectors.rs 3,270 -> 3,265, abort.rs 3,204 -> 3,200; the 74
+cases' sum 235,641 -> 235,312; the own tree has 6,328 own defines. Nothing equal at s17 was lost; both controls differ.
+inline-keys --record: core +1 (parse_inf_nan, wanted; its export refuses `F::INFINITY`), alloc unchanged. No gate.

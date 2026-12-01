@@ -6864,6 +6864,47 @@ Left:
 - 600e's allocas (bstr's fmt, Result::expect, parse_long_mantissa's closure); the NeverShortCircuit family (in none of the four
   cases' closures).
 
+### Slice 18c: dec2flt's if-let guard and powers of five, last_mut, the ClosureOnceShims' pads (queue 600c)
+
+Branch 600c-core-alloc on 93118b8a9 (slice 17c's end). A correction to 17c first: run_utf8_validation's `{unknown}` was no
+typeck failure within `next!`'s expansion but a stale body in the export cache (native-core-items.edn); exported afresh it has
+no unknown, and its body, dec2flt's and compute_product_approx's were replaced by fresh exports. The changes, each its own
+commit:
+- 19f4a98e9: the main agent's da8a87d8f, dec2flt's fpu.rs and mod.rs among lib-unit's interface extras (no CORE_IFACE_EXTRA).
+- f892434ac resolve: an if-let guard's bindings are visible in its arm's body (dec2flt's `None if let Some(value) =
+  parse_inf_nan(..) => return Ok(value)`, typed `{unknown}` and `parse_inf_nan::<_>` before).
+- 26aa8be73 collect: eval-int* through a unary minus and a negative difference (eval-int-expr still gives only values >= 0):
+  N_POWERS_OF_FIVE = 651, POWER_OF_FIVE_128's type known: compute_product_approx is equal.
+- 5c251ebb1 codegen: a Repeat whose count MIR prints unevaluated (`flt2dec::MAX_SIG_DIGITS`) takes the destination array's
+  length. Not enough: float_to_{decimal,exponential}_common_shortest are still refused, at the Unsize cast of `&mut
+  [MaybeUninit<u8>; flt2dec::MAX_SIG_DIGITS]`, whose type's length is the same unevaluated path.
+- 644783cb0 codegen: place.rs' ConstantIndex from the end of a slice, `sub len, off` then the gep, the length the SSA fat
+  pointer's metadata (a slice without a known length refused): last_mut is equal.
+- 14e7f7b4f mono: a library closure's upvars instantiated at its arguments (for 600e's Iterator::position rows in std; core's
+  closures unchanged, not probed in std).
+- d05eca53b passes: a ClosureOnceShim's landing pad also when the closure needs no drop, its drop marked `:param-drop` (a shim
+  runs no ElaborateDrops, RemoveNoopLandingPads keeps a pad with a Drop): OsFunctions::DEFAULT's three call_once shims are equal.
+
+Measured once (s18): export core and alloc --add, core rounds 1, alloc rounds 1, own, own-std:
+
+| unit | s17 | s18 |
+|---|---|---|
+| core L2 | 915 of 933 | 919 of 934 |
+| core items | 270 of 275 | 273 of 275 |
+| alloc L2 | 365 of 368 | 365 of 368 |
+| alloc items | 25 of 25 | 25 of 25 |
+
+Newly equal: last_mut, from_utf8, compute_product_approx, float_parse's from_str and DEFAULT's three call_once shims. Per eval
+case, rustc's defines: eval/std.rs 3,359 -> 3,352 (core 29 -> 22), intrinsics.rs 3,208 -> 3,203, vectors.rs 3,270 -> 3,265,
+abort.rs 3,204 -> 3,200. The 74 cases' sum went from 235,641 to 235,312; the own tree has 6,328 own defines. Both controls differ;
+nothing equal at s17 was lost; `inline-keys --record`: core +1 (parse_inf_nan, wanted, not exported), alloc unchanged.
+
+Left:
+- parse_inf_nan::<f64>: its export refuses the path `F::INFINITY` (an associated constant of a type parameter).
+- The four float_to_*_common_shortest: MAX_SIG_DIGITS in the Unsize cast's array type (above).
+- TypeId::of::<Box<dyn Any + Send>>'s inline const (17c); 600e's allocas (bstr's fmt, Result::expect, parse_long_mantissa's
+  closure, maybe_dangling::new); the NeverShortCircuit family; Box<Custom>'s and Box<dyn Error>'s drop glue, Box::assume_init.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
