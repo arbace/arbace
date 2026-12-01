@@ -1165,8 +1165,11 @@
                                              (:v (load-scalar! bb (:scalar (nth lay l)) (get-in @st [:allocas l]) (:align (nth lay l))))
                                              :else (let [v (get-in @st [:vals l])] (if (:pair v) (:v (first (:pair v))) (:v v))))
                                        pt (pointee-type (:ty (nth locs l)))
-                                       pl (layout lt pt)]
-                                   {:ptr ptr :align (:align pl) :ly pl :ty pt :rest (rest projs)})
+                                       pl (layout lt pt)
+                                       ;; (queue 600c: an SSA fat pointer's metadata, a slice's length for a constant index from
+                                       ;; its end: place.rs' ConstantIndex, `len - offset`; last_mut's `[.., last]`)
+                                       len (when-not (contains? mem l) (let [v (get-in @st [:vals l])] (when (:pair v) (:v (second (:pair v))))))]
+                                   (cond-> {:ptr ptr :align (:align pl) :ly pl :ty pt :rest (rest projs)} len (assoc :len len)))
                                  (do (when-not (contains? mem l) (unsupported "place of an SSA local"))
                                      {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l) :ty (:ty (nth locs l)) :rest projs}))]
                       (reduce (fn [pl e]
@@ -1197,11 +1200,15 @@
                                   "cindex" (let [[_ off _ from-end] e
                                                  _ (when-not (:array (:ly pl)) (unsupported "constant index of a slice"))
                                                  el (layout lt (second (ty-struct (:ty pl))))
-                                                 idx (if from-end (- (:count (:array (:ly pl))) off) off)
+                                                 slice? (= "slice" (ty-kind (:ty pl)))
+                                                 _ (when (and from-end slice? (not (:len pl))) (unsupported "constant index from the end of a slice without its length"))
+                                                 idx (cond (and from-end slice?) (let [t (fresh!)] (emit! bb (list '= t (list 'sub 'i64 (:len pl) off))) t)
+                                                           from-end (- (:count (:array (:ly pl))) off)
+                                                           :else off)
                                                  r (fresh!)]
                                              (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
-                                                   r (if (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl))) (if (zero? (long idx)) (:ptr pl) g) (do (emit! bb (list '= r g)) r))]
-                                               {:ptr r :align (restrict-align (:align pl) (* idx (:size el))) :ly el :ty (second (ty-struct (:ty pl)))}))
+                                                   r (if (and (integer? idx) (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl)))) (if (zero? (long idx)) (:ptr pl) g) (do (emit! bb (list '= r g)) r))]
+                                               {:ptr r :align (restrict-align (:align pl) (if (integer? idx) (* idx (:size el)) (:size el))) :ly el :ty (second (ty-struct (:ty pl)))}))
                                   ;; place.rs's project_subslice: project_index by `from` (a constant gep, folded when 0); the
                                   ;; metadata of a slice's subslice is the reference's (rvalue ref below)
                                   "subslice" (let [[_ from to from-end] e
