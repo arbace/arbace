@@ -26522,3 +26522,31 @@ signature ABI from its callee info, which this path does not carry for constants
 which is after SimplifyCfg and would keep the blocks; for DerefMut, adding a third element to the adjustment pairs, which
 the typeck facts would compare with rustc's lists. The DerefMut rule overlaps 600g's 47f531b2f (the coordinator was told);
 the merge keeps one.
+
+## 2026-12-01 — Rust C6: slice 19g, threads.rs after the slice 18 merge, measured (queue 600g, VM)
+
+On the coordinator's slice 18 merge (272e28491). The caches the merge made stale were refreshed first: alloc and std exported
+again (alloc's inline keys gaining `raw_vec-{impl#2}-MIN_NON_ZERO_CAP`), core's export copied from 600c's run on the same
+merge (s20, 1,780 bodies, already carrying `:spread-arg`) plus `export core --add` for this cache's 7 extra keys, and
+std/deps' libc-iface.edn copied from the main line's cache (made after 345364beb). Alternative considered: a fourth core
+export of our own (58 minutes); rejected as redundant with 600c's and 600e's runs of the same front end.
+
+Checked the merge's DerefMut choice: 600e's `:deref-mut` mark (field-derefs-mutable! on an assignment's left side) covers
+Barrier::wait's `lock.count += 1`; a probe (b25) has Barrier::wait and MutexGuard's deref_mut equal, so no fix was needed.
+
+One fix, 8d488d9aa (mono.ae): derive-attrs now also finds a builtin derive on a definition a macro call declares (libc's
+`s! { #[derive(Default)] pub struct timespec }`), so `<timespec as Default>::default` is `#[inline]`, globally shared and
+named with std's instantiating crate as rustc names it; sleep and Timespec::to_timespec equal. Alternative considered:
+recording the derives' attributes in std/deps' interface facts (alloc-check's pass), which would need every dependency's
+interface regenerated; the token scan reads the source the attributes come from, as derive-attrs already does.
+
+The other rows of this line (IntoIter<Box<dyn FnOnce>>, IterMut<i8>, new_cap, the thread_local! shims, `impl FnOnce for &F`,
+run_spawn_hooks' closure, SpawnHooks::drop, assert_failed's upstream symbol) were settled by the merged lines (600c's
+ClosureOnceShim pad and `:spread-arg`, 600e's `:mono-const` and upstream defines), as the probe showed; nothing was changed
+for them.
+
+Measured once: std's rounds (2), compare, own with 600c's alloc and core own files, and the closures. std L2 6,197 equal of
+6,407 (slice 15g 5,568), items 355 of 385, no equal row lost; 9,204 own defines; threads.rs 1,766 -> 899 rustc's of 9,383
+(std 914 -> 332); abort.rs 1,698 -> 887 of 8,935; beyond abort.rs 68 -> 12, all std: 600e's goto, alloca and numbering
+classes (8), the parked drop flag (2), TypeId::of (600c's) and MaybeUninit::zeroed (GVN's fold of `T::IS_ZST || 1 == 0`
+after inlining, unowned). The survey's "Slice 19g" lists the wanted keys (not recorded).
