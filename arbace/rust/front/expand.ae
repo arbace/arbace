@@ -1244,6 +1244,26 @@
 (defn- item-kind-mac? [it] (let [k (fget it :kind)] (and (seq? k) (= 'MacCall (first k)))))
 
 (declare derive-attr-name derive-attr? derive-names)   ; (queue 600, slice 17: expand_derive's, for the second wave)
+
+(defn- alloc-error-handler-items
+  "queue 600g (slice 21g): rustc_builtin_macros/src/alloc_error_handler.rs' expansion of `#[alloc_error_handler] fn NAME`
+  (std's rust_oom): beside the function, `const _: () = { #[rustc_std_internal_symbol] unsafe fn __rust_alloc_error_handler(size:
+  usize, align: usize) -> ! { NAME($crate::alloc::Layout::from_size_align_unchecked(size, align)) } };`, the generated function
+  (global_fn_name(ALLOC_ERROR_HANDLER)) at the item's site; nil for any other item"
+  [it]
+  (let [k (fget it :kind)]
+    (when (and (seq? k) (= 'Fn (first k)) (some #(= "alloc_error_handler" (attr-name %)) (fget it :attrs)))
+      (let [nm (second (fget (second k) :ident))
+            ;; the expansion's call site, its cause, is the attribute's (a #[track_caller] callee's Location: line and column
+            ;; of `#[alloc_error_handler]`)
+            sp (fget (some #(when (= "alloc_error_handler" (attr-name %)) %) (fget it :attrs)) :span)
+            m (binding [*site* (when (and *virtual* (vector? sp)) (vec (take 4 sp)))] (fresh-mark))]
+        (when *mark-crates* (swap! *mark-crates* assoc m "crate"))
+        (parse-fragment (text->items (str "const _: () = { #[rustc_std_internal_symbol] unsafe fn __rust_alloc_error_handler(size: usize, align: usize) -> ! { "
+                                          nm "($crate::alloc::Layout::from_size_align_unchecked(size, align)) } };")
+                                     m {})
+                        :items)))))
+
 (defn- expand-item [it]
   (cond
     (nil? (cfg-item it)) []
@@ -1274,7 +1294,7 @@
                             (concat (number-items (remove #(contains? later-traits (:derive-trait (meta %))) derived))
                                     (map-indexed (fn [i d] (apply list (concat d [:rf-order [::wave2 g i]]))) later)))
                           (number-items derived))]
-            (into [(expand-form it')] (mapcat expand-item derived)))))
+            (into [(expand-form it')] (mapcat expand-item (concat derived (some-> (alloc-error-handler-items it') number-items)))))))
 
 (defn- fill-wave2
   "queue 600 (slice 17): X with each second-wave placeholder replaced by its number in M"
