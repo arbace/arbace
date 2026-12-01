@@ -7597,3 +7597,11 @@ Clojure's suite run on it on the JDK, the full step `repr-java` at 16 GiB), what
 run to the oracle tier as `repr-java-suite-jvm`, its verdict a record tied to `baseline.sha256` that the full step checks;
 A+: the round trip's "same code" judged by Arbace each run; B: upstream Clojure run on Arbace's Java forms interpreter and
 bytecode loader) and the recommendation, A now, A+ next, B only after a probe; open questions RJS1-RJS3.
+
+## As built: `check --suite` in the oracle tier (2026-12-01; branch `suite-jvm-1201`)
+
+The user chose A (RJS1), the full gate failing on forms the JVM has not run (RJS2 (a)), and the interpreter should B ever be
+probed (RJS3). The full step `repr-java` runs `bin/repr-java check` without a JVM (`:hosts [:javac :stage0]`, 3 GiB): the
+forms against their hashes, then the record `test/repr/java/suite-jvm.edn` required to name the current `baseline.sha256`;
+the oracle tier's `repr-java-suite-jvm` runs `check --suite` and writes that record on a pass.
+[REPR-JAVA-SUITE-SURVEY.md](REPR-JAVA-SUITE-SURVEY.md) §5.

@@ -93,7 +93,9 @@ Prior art:
   checkout as `.clj` links before the jar, repr/java's not among them since JN6): the oracle's
   reference (its recording, `bin/oracle record`; its check's runner on stage 0 since 2026-11-30, the frozen JVM's runner,
   `bin/oracle check --jvm`, the oracle tier's `oracle-go-jvm`: doc/go/ORACLE.md, "As built: the runner on stage 0"), the back end of `bin/repr-java check --suite` (the converted baseline compiled by the
-  jar's own compiler, Clojure's suite run on it), the edges' JVM recordings (`bin/j2g-edge --jvm`, the oracle tier's since
+  jar's own compiler, Clojure's suite run on it; the oracle tier's `repr-java-suite-jvm` since 2026-12-01, its pass the record
+  `test/repr/java/suite-jvm.edn` that the full gate's plain `bin/repr-java check` requires to name the current `baseline.sha256`:
+  doc/classes/REPR-JAVA-SUITE-SURVEY.md, "As built: option A"), the edges' JVM recordings (`bin/j2g-edge --jvm`, the oracle tier's since
   2026-11-30: HotSpot's orders of `getDeclaredMethods` and the frozen jar's Arbace classes, which the own recorder keeps;
   `bin/javac-vendor edge --jvm` and `edge-verify --jvm`, the oracle tier's `javac-edge-jvm` since 2026-11-30 likewise) and the data generators (`bin/jrt testdata|manifest|standins`,
   `jrt-coverage`); a JDK is the reference javac `bin/javac-vendor classes` compares javac on Arbace
@@ -689,7 +691,7 @@ Prior art:
   check --from`: the tool build's own j2g run, javac's world translated once; `verify`:
   javac's forms read afresh by javac on Arbace, `classes baseline samples jdk java.base`), then
   repr/java's checks on the tool (JN5, JFS9): `bin/repr-java
-  check --suite`, `bin/repr-java roundtrip --corpus {part} --text` per corpus part (then mode `:full`
+  check` (no JVM since 2026-12-01: the forms against their hashes and the oracle tier's suite record), `bin/repr-java roundtrip --corpus {part} --text` per corpus part (then mode `:full`
   printed back to the original Java, byte for byte; the classes level by javac on Arbace),
   `bin/jrt-convert verify` (`jdk/` converted afresh, byte for byte), `bin/clojure-tests
   --java-fixtures verify` (the verifies compare the provenance but its host, which names the tool
