@@ -283,7 +283,10 @@ answer for each Arbace class asked of `:cut` and `:member-types`) and reports a 
 for byte, then its negative control (jdk/edge.edn with a class's flags and an `:exists` answer changed must differ); `update`
 writes the record. The frozen JVM's record is the oracle tier's (`bin/j2g-edge verify --jvm`, `update --jvm`: the step
 `j2g-edge-jvm`, `:phase :oracle`), which re-records the kept orders. A question no recorded order covers (a new CDS-archived
-class with overloads j2g has not asked before) is found only by it.
+class with overloads j2g has not asked before) is found only by it. Since the same day javac's edge too (`jdk/javac/edge.edn`, doc/classes/JAVA-FRONTEND-SURVEY.md,
+"As built: javac's edge on the own recorder"): javac's tool build's run writes its questions of both edges, which
+`javac-record` answers, the kept answers taken from both, less `jdk/edge.edn` (`subtract-edge`); `bin/javac-vendor edge`,
+`edge-verify`, `convert` and `verify` record it so, `edge --jvm` and the oracle tier's `javac-edge-jvm` on the frozen JVM.
 
 **The run** has four phases, each timed in `report.edn`'s `:times` (with the translation's and
 the writing's steps in `:steps`): the load (reading, entering and analyzing every class: the

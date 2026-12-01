@@ -19,7 +19,11 @@
 
   Usage: -m j2g.edge-own record PLATFORM BASE OUT ASKED... (writes OUT; prints the checks' problems
   and exits 1 on one); asked-of PLATFORM BASE OUT: the questions BASE answers yes to, answered (a
-  quick check of the answers alone, no j2g run); control PLATFORM BASE OUT: BASE with wrong answers."
+  quick check of the answers alone, no j2g run); control PLATFORM BASE OUT: BASE with wrong answers.
+  javac's edge (jdk/javac/edge.edn, bin/javac-vendor edge and verify, since 2026-11-30): javac-record PLATFORM
+  JDK-EDGE JAVAC-EDGE OUT ASKED... (the questions of javac's tool build's j2g run, which asked both edges, answered,
+  the kept answers taken from both, less what JDK-EDGE answers alike: arbace.j2g.edge's subtract-edge, as the frozen
+  JVM's record is made less it), javac-asked-of and javac-control likewise."
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
             [arbace.classes.types :as t]
@@ -249,6 +253,10 @@
 
 (def ^:dynamic *problems* nil)
 
+(def ^:dynamic *rerecord*
+  "What re-records the kept answers (the oracle tier's JVM record), named by a problem."
+  "bin/j2g-edge update --jvm (the oracle tier)")
+
 (def ^:dynamic *newer*
   "An atom: the Arbace classes asked whether they exist that the checkout's sources define and the
   frozen jar lacked (answered as the jar does)."
@@ -271,7 +279,7 @@
         (when (seq unknown)
           (problem! "the JVM's order of " n "'s methods (" (str/join " " (map name path)) ") lacks "
                     (str/join ", " (map #(str (:name %) (:desc %)) unknown))
-                    ": bin/j2g-edge update --jvm (the oracle tier)"))
+                    ": " *rerecord*))
         (vec (sort-by #(get idx [(:name %) (:desc %)] Long/MAX_VALUE) ms))))))
 
 ;; ---------------------------------------------------------------------------------------
@@ -468,10 +476,10 @@
         (cond
           (and ps (not= (set ps) ds))
           (problem! "the recorded :method-order of " n "." nme " " (pr-str ps) " is not the class file's declared methods "
-                    (pr-str (sort ds)) ": bin/j2g-edge update --jvm (the oracle tier)")
+                    (pr-str (sort ds)) ": " *rerecord*)
           (and (nil? ps) (seq ds))
           (problem! "the recorded :method-order of " n " lacks the name " nme " (declared " (pr-str (sort ds))
-                    "), asked with overloads " (pr-str (get overloads nme)) ": bin/j2g-edge update --jvm (the oracle tier)")))
+                    "), asked with overloads " (pr-str (get overloads nme)) ": " *rerecord*)))
       (when (seq v) v))))
 
 (def ^:dynamic *root* "The checkout (Arbace's sources)." ".")
@@ -503,13 +511,14 @@
   pinned: kept recorded), a problem when it has none."
   [section k]
   (or (get-in *base* [section k])
-      (do (problem! "no recorded " (name section) " of Arbace's class " k " (the frozen jar's): bin/j2g-edge update --jvm (the oracle tier)")
+      (do (problem! "no recorded " (name section) " of Arbace's class " k " (the frozen jar's): " *rerecord*)
           nil)))
 
 ;; ---------------------------------------------------------------------------------------
 ;; the record
 
-(defn- read-data [f] (binding [*read-eval* false] (read-string (slurp f))))
+(defn- read-data-text [s] (binding [*read-eval* false] (read-string s)))
+(defn- read-data [f] (read-data-text (slurp f)))
 
 (defn- merge-asked
   "The union of edge-asked.edn's data."
@@ -554,18 +563,89 @@
    :member-types (set (keys (:member-types e)))
    :method-order (into {} (for [n (keys (:method-order e))] [n :all]))})
 
+(def ^:dynamic *edge-file*
+  "{:name what a control's description calls the edge changed}."
+  {:name "jdk/edge.edn"})
+
 (defn control
   "The negative control's edge (GTS81 (a)): edge e with two answers wrong, the first class's :info flags
-  (ACC_FINAL flipped) and its first :exists answer dropped; [edge description]."
+  (ACC_FINAL flipped) and the first answer of its first set section dropped (:exists, else :unexported:
+  javac's edge has no :exists); [edge description]."
   [e]
   (let [n (first (sort (keys (:classes e))))
-        x (first (sort (:exists e)))]
-    [(-> e
-         (update-in [:classes n :info :flags] #(bit-xor (long %) 0x10))
-         (update :exists disj x))
-     (str "jdk/edge.edn with " n "'s flags and the existence of " x " changed")]))
+        k (first (filter #(seq (get e %)) [:exists :unexported]))
+        x (when k (first (sort (get e k))))]
+    [(cond-> (update-in e [:classes n :info :flags] #(bit-xor (long %) 0x10))
+       k (update k disj x))
+     (str (:name *edge-file*) " with " n "'s flags" (when k (str " and the " (name k) " answer " x)) " changed")]))
+
+;; ---------------------------------------------------------------------------------------
+;; javac's edge (bin/javac-vendor edge, verify; doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: javac's edge on the
+;; own recorder"): the edge of javac's world less what jdk/edge.edn answers alike (arbace.j2g.edge's subtract-edge), its
+;; questions those javac's tool build's j2g run asked of both edges (the tool's edge-asked.edn)
+
+(defn- normal
+  "Edge data as its file holds it, read back (the record's numbers and strings as the reader gives them, so
+  that subtract-edge compares like with like)."
+  [e]
+  (read-data-text (edge/edge-text e)))
+
+(defn javac-less
+  "The record e (the whole edge of javac's world) less jdk/edge.edn's data `jdk`: javac's edge."
+  [e jdk]
+  (edge/subtract-edge (normal e) jdk))
+
+(defn- report!
+  "Prints the record's summary and its problems; exits 1 on one."
+  [asked e out]
+  (println (str "j2g-edge: the own record of " (count (:classes asked)) " classes asked ("
+                (str/join ", " (for [k [:exists :unexported :cut :member-types :method-order]]
+                                 (str (count (get asked k)) " " (name k))))
+                "): " (count (:classes e)) " classes in " out))
+  (when (seq @*newer*)
+    (println (str "   " (count @*newer*) " of Arbace's classes asked whether they exist are the checkout's and not the frozen jar's"
+                  " (answered as the jar does, kept recorded): " (str/join " " (take 5 (sort @*newer*)))
+                  (when (> (count @*newer*) 5) " ..."))))
+  (doseq [p (distinct @*problems*)] (println (str "j2g-edge: " p)))
+  (shutdown-agents)
+  (System/exit (if (seq @*problems*) 1 0)))
+
+(defn- javac-main
+  "javac-record PLATFORM JDK-EDGE JAVAC-EDGE OUT ASKED...: the questions ASKED (javac's tool build's j2g run's
+  edge-asked.edn) answered, the kept answers taken from both edges, less JDK-EDGE: javac's edge into OUT (the whole
+  record beside it, OUT's name with -whole). javac-asked-of PLATFORM JDK-EDGE JAVAC-EDGE OUT: JAVAC-EDGE's own
+  questions answered alike (the answers checked alone). javac-control PLATFORM JDK-EDGE JAVAC-EDGE OUT: JAVAC-EDGE
+  with wrong answers."
+  [cmd plat jdk-file javac-file out asked-files]
+  (let [jdk (read-data jdk-file)
+        javac (read-data javac-file)]
+    (binding [*platform* (platform plat)
+              *root* (System/getProperty "user.dir")
+              *newer* (atom #{})
+              *base* (edge/merge-edges [jdk javac])
+              *problems* (atom [])
+              *rerecord* "bin/javac-vendor edge --jvm (the oracle tier)"
+              *edge-file* {:name "jdk/javac/edge.edn"}]
+      (if (= cmd "javac-control")
+        (let [[e what] (control javac)]
+          (edge/write-edge! out e)
+          (println what)
+          (shutdown-agents)
+          (System/exit 0))
+        (let [asked (case cmd
+                      "javac-record" (do (when (empty? asked-files) (throw (ex-info "j2g.edge-own javac-record: no edge-asked.edn" {})))
+                                         (merge-asked (map read-data asked-files)))
+                      "javac-asked-of" (asked-of javac))
+              whole (record asked)
+              e (javac-less whole jdk)]
+          (edge/write-edge! (if (str/ends-with? out ".edn") (str (subs out 0 (- (count out) 4)) "-whole.edn") (str out "-whole")) whole)
+          (edge/write-edge! out e)
+          (report! asked e out))))))
 
 (defn -main [cmd plat base out & asked-files]
+  (if (str/starts-with? cmd "javac-")
+    ;; javac-*: PLATFORM JDK-EDGE JAVAC-EDGE OUT ASKED...
+    (javac-main cmd plat base out (first asked-files) (rest asked-files))
   (binding [*platform* (platform plat)
             *root* (System/getProperty "user.dir")
             *newer* (atom #{})
@@ -583,14 +663,4 @@
                   "asked-of" (asked-of *base*))
           e (record asked)]
       (edge/write-edge! out e)
-      (println (str "j2g-edge: the own record of " (count (:classes asked)) " classes asked ("
-                    (str/join ", " (for [k [:exists :unexported :cut :member-types :method-order]]
-                                     (str (count (get asked k)) " " (name k))))
-                    "): " (count (:classes e)) " classes in " out))
-      (when (seq @*newer*)
-        (println (str "   " (count @*newer*) " of Arbace's classes asked whether they exist are the checkout's and not the frozen jar's"
-                      " (answered as the jar does, kept recorded): " (str/join " " (take 5 (sort @*newer*)))
-                      (when (> (count @*newer*) 5) " ..."))))
-      (doseq [p (distinct @*problems*)] (println (str "j2g-edge: " p)))
-      (shutdown-agents)
-      (System/exit (if (seq @*problems*) 1 0))))))
+      (report! asked e out))))))

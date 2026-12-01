@@ -7534,3 +7534,57 @@ The admission (`plan.ae`'s `admission`: the larger of `:mem-gib` and 1.1 x the l
 peaks until those passes leave the store. Proposed: the layout of a long left-nested chain (IndicConjunctBreak's
 `(or (or ...))`) in linear memory, a change of the reader (its hash, the four provenance files' writers in the same commit);
 then every chunk's process is under 4.5 GiB and three or four at once fit in 16 GiB at the old wall times.
+
+## As built: javac's edge on the own recorder (2026-11-30; branch `javac-edge-own-1130`)
+
+The user's 2026-11-30 "yes, please", item 2 of the JVM-free gate: `jdk/javac/edge.edn`, what javac's world asks of its edge
+beyond `jdk/edge.edn` (JFS14), recorded without the JVM, as `jdk/edge.edn` is since j2g-edge-own-1130 (doc/go/J2G-SPEC.md,
+"As built: the own recorder"). Until now `bin/javac-vendor edge`, `convert` and `verify` recorded it on the frozen JVM (`bin/j2g
+--program --record-edge` over the program and javac's forms, then `arbace.j2g.edge subtract` less `jdk/edge.edn`), so the gate's
+`javac-verify` ran the frozen jar.
+
+**The questions.** Every j2g run with an edge writes what it asked of it, `OUT/edge-asked.edn`. javac's tool build's run
+(`bin/arbace-go --build-java`: the program, javac's forms and the tool's variants, with `--edge jdk/edge.edn --edge
+jdk/javac/edge.edn`) writes `target/arbace-go/j2g-javac/edge-asked.edn`; `bin/javac-vendor tool DIR` keeps it beside the tool
+(`DIR/edge-asked.edn`, a hit requires it), so the gate's `javac-tool` step hands it to `javac-verify` in `$GATE_JAVAC_DIR`.
+`edge_asked` takes `JAVAC_EDGE_ASKED`, else the one beside `REPR_JAVA_EXE`'s tool, else `target/arbace-go/j2g-javac`'s, that
+tool's key the checkout's.
+
+**The record.** `test/j2g/edge_own.ae`'s `javac-record PLATFORM JDK-EDGE JAVAC-EDGE OUT ASKED`: the questions answered from
+the platform's class files as for `jdk/edge.edn` (the same `record`), the kept answers (HotSpot's orders of `getDeclaredMethods`,
+the frozen jar's Arbace classes) taken from the union of both edges (`arbace.j2g.edge/merge-edges`, the union the tool build
+reads), then less `jdk/edge.edn`'s data (`subtract-edge`, on the record read back from its text, so that like is compared with
+like; the JVM path read both through `read-edge-data`, whose `canonical` is the identity on files the JVM wrote and, on stage 0,
+which maps no CDS archive, would sort an archived class's methods). A problem names `bin/javac-vendor edge --jvm` to re-record.
+`javac-asked-of` answers `jdk/javac/edge.edn`'s own questions alone (a check of the answers, no tool); `javac-control` writes
+its negative control (GTS81 (a)): `jdk/javac/edge.edn` with a class's `:info` flags (ACC_FINAL) and its first `:unexported`
+answer changed (javac's edge has no `:exists`; `control` now drops the first answer of the first set section of the two).
+
+**The verbs.** `bin/javac-vendor edge` (the own record into `OUT/edge.edn`, the provenance's `:jdk-edge` rewritten as before),
+`edge --jvm` (the frozen JVM's, the old record), `edge-verify [--jvm]` (the edge alone recorded afresh into WORK/edge-verify
+and compared byte for byte; the own one then its control); `convert` and `verify` record the own edge (the questions found
+before the conversion writes, while the tool is the checkout's; `convert` into `jdk/javac` that changes the forms says the
+tool must be built again and `edge` run, as `bin/j2g-edge update` asks a gate build), and `verify` runs the control after the
+tree's diff. `bin/j2g-edge update [--jvm]` runs `bin/javac-vendor edge` in the same mode. The provenance's `:edge
+:recorded-by` names the own recorder.
+
+**The gate.** `javac-verify`: hosts `:javac :stage0 :jdk` (`:frozen` and its variables gone, `test/j2g/edge_own.ae` an input,
+`JAVAC_EDGE_ASKED` declared); `:jdk` stays, for the generate step's reads of the JDK build tree (support/gensrc's
+jdk.compiler, spec.gmk), no JVM. `javac-edge-jvm` (`:phase :oracle`, chain `java-oracle`, `bin/javac-vendor edge-verify
+--jvm`): the frozen JVM's record, `jdk/javac/edge.edn` byte for byte. `jrt-convert`: `:frozen`, `:jdk` and the frozen
+variables dropped, stale since JN7 (nothing of `bin/jrt-convert` sources `bin/lib/frozen.bash` or `java26.bash` or runs a
+JDK; with the own platform pin it reads nothing of the build tree or the image: the generated sources' reference the own
+pack's, cacerts and CaseFolding.java the recorded copies in `jdk/javac/platform-records/`). `test/gate/frozen-env-test.bash`'s
+classifier knows `bin/javac-vendor edge --jvm` and `edge-verify --jvm` as frozen paths and its verify as none: 4 steps use
+the frozen JVM (j2g-edge-jvm, javac-edge-jvm, oracle-go-jvm, repr-java; were 5 with javac-verify and jrt-convert, without
+javac-edge-jvm). `test/gate/j2g-edge-record-test.bash` (the JVM record's lock and staleness, a fake frozen JVM) calls
+`verify --jvm`: since j2g-edge-own-1130 its plain `verify` was the own path and the test failed 4 of 5.
+
+**What stays on the JVM**: the oracle tier's two records (`j2g-edge-jvm`, `javac-edge-jvm`), the only source of the kept
+answers. A CDS-archived class with overloads no recorded order covers, newly asked by javac's world, is a problem the own
+record reports, found and fixed by `edge --jvm`.
+
+**Open**: the tool build's run holds more than the JVM's record did (the compiled reader, `--input aot-reader --embed
+arbace/repr/java`): its questions may exceed the JVM's, in which case the own record holds them too (the edge the tool build
+actually reads) and `edge-verify --jvm`, whose run lacks the reader, would differ until its world is the tool's. The heavy
+proof (the tool built at this branch's key, then `verify`) decides.
