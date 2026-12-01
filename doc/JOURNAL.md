@@ -26666,3 +26666,27 @@ Measure (d2, dev2; once): against mine11 14 rows gained, none lost; L2 5,735 equ
 325; own 8,150 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 1,339 -> 932 rustc's of 8,935 (most of
 it the merge). Also tried: re-folding the inliner's clone after its phis for ptr::copy's `count == 0` (21 rows): no effect,
 reverted. Left in the survey's "Slice 19e".
+
+## 2026-12-01 — Rust C6: slice 19, std measured after the third merge (queue 600, VM)
+
+What was done: on 1a7cbb2a8 (slice 18's 4cb2a0593 with 600c's 526cc9520, 600g's 06b492a3c and 600e's 93f3e8b34 merged), first
+pack-compare-test's two stale negatives rewritten (86972e36c, the coordinator's decision ANSWERS 600-5, slice 18's bisect to 600e's
+7776b0ba5): their witnesses, the unread `_3 = &mut _1` and the unread `_1 = const true`, were dead stores the new SimplifyLocals
+removes as rustc's does; now the borrow is passed to a second call of f and the arms' bool is returned, and both negatives differ
+for the reason they test (CopyProp refused; the arm's block kept). pack-compare-test passes, run alone once. Then the caches
+checked against the merge: the export path is unchanged (typeck no diff; mono's derive-attrs and type-id-hash are build-time;
+build_run's o0-opaque-drops compare-time; codegen and inline the back end's), so only the census (threads.rs, 600c's 530b89e65)
+and core's interface extras (builders.rs) changed the caches: keys core 275 -> 278 and alloc 25 -> 28, core --add 3 bodies,
+alloc exported whole (446, none refused). std's rounds, cap 12, unlocked, converged at round 1; one compare, one check run (own,
+own-std, the three closures).
+
+Numbers: std's L2 6,239/6,437 -> 6,278/6,438 equal (differs 161 -> 124, refused 37 -> 36), items 362 -> 368 of 385; own 8,498 ->
+8,543 own defines; abort.rs 1,095 -> 1,058 rustc's of 8,935 (std 273 -> 236); eval/std.rs 1,587 -> 1,549 of 9,651 (std 274 ->
+236); eval/threads.rs 1,138 -> 1,094 of 9,383 (std 286 -> 242). No equal row of slice 18 was lost (45 gained, taken from the
+lib-unit compare log), so there is no loss to name by commit. The crossed control differs, own reads back equal with both
+controls differing, own-std has no case all own. inline-keys --record changed no list.
+
+Why: the brief's order: the regression slice 18 found, the caches the merge made stale, the measure. Alternatives considered:
+for the negatives, reverting 7776b0ba5's order (would lose map_result's equal goto collapse); for the caches, exporting every
+crate whole again as slice 18 did (about 50 minutes; redundant where no export-path code changed, so std, gimli, object and
+addr2line were kept and the reasoning recorded instead). Shared front-end files changed in this slice: none (a test file and docs).
