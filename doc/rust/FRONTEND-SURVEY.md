@@ -7296,6 +7296,22 @@ PrivateMethods-FALSE`, `-TRUE`, `core_simd-vector-{impl#0}-LEN`, `iter-traits-it
 `unit-IsUnit-IS_UNIT`; std the ten of std-inline-keys.txt (slice 15g's three, OUTPUT_CAPTURE's closure, is_interrupted, and
 the thread_local destructors' and eager's).
 
+### Slice 20g: a fold to `false` in the always-inliner (queue 600g)
+
+MaybeUninit<*mut c_void>::zeroed (and its four other std instances) kept `icmp eq i64 1, 0` where rustc's IR stores `i8 0`.
+The fold is not in rustc's MIR: `<*mut T>::write_bytes` and `ptr::write_bytes` are `#[inline(always)]`, so LLVM's
+AlwaysInliner inlines them into zeroed, and InlineFunction's CloneAndPrune folds the callee's `count == 0` (`T::IS_ZST ||
+count == 0`, its switch already folded at codegen) once `count` is the caller's 1, then the zext, leaving `store i8 0` to the
+callee's `zero_size` alloca. Our clone-prune (arbace/rust/back/inline.ae) folded it too, but dropped the result: the reader's
+`'false` is the boolean false, so `(and c (res-of i))` kept every instruction that folds to false, and `(#{'true 'false} c)`
+never pruned a `br i1 false`. One commit, bdc86d4cd (inline.ae): `some?` and `contains?`.
+
+Probed: b28 (Thread::new, L2 to the std targets) has the three zeroed instances it reaches equal. Then std's compare over
+slice 19g's unit (the inliner runs in the compare): L2 6,197 -> **6,221 equal** of 6,407, 24 rows differs -> equal (the five
+zeroed instances, six slice::swap_unchecked, swap_if_less and twelve quicksort partition_lomuto_branchless_cyclic closures),
+none lost; items unchanged (355 of 385). simplify-aggregates' icmp range rule (`(when-let [v (simplify o)] ..)`) has the same
+`'false` blind spot and is left as it is (no row of std's compare shows it). Not remeasured: the main line's slice 19 carries it.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

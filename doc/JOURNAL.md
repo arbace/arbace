@@ -26550,3 +26550,16 @@ Measured once: std's rounds (2), compare, own with 600c's alloc and core own fil
 (std 914 -> 332); abort.rs 1,698 -> 887 of 8,935; beyond abort.rs 68 -> 12, all std: 600e's goto, alloca and numbering
 classes (8), the parked drop flag (2), TypeId::of (600c's) and MaybeUninit::zeroed (GVN's fold of `T::IS_ZST || 1 == 0`
 after inlining, unowned). The survey's "Slice 19g" lists the wanted keys (not recorded).
+
+## 2026-12-01 — Rust C6: slice 20g, the always-inliner's fold to `false` (queue 600g, VM)
+
+MaybeUninit::zeroed's five std instances differed at `icmp eq i64 1, 0` against rustc's `store i8 0`. Traced (a temporary
+INL_TRACE print in clone-prune, removed): the compare is `ptr::write_bytes`' `T::IS_ZST || count == 0`, reaching zeroed through
+LLVM's AlwaysInliner (both write_bytes are `#[inline(always)]`), where InlineFunction's CloneAndPrune folds it once `count` is
+the call's constant 1. arbace.rust.back.inline's clone-prune computed the fold but dropped it, because `'false` reads as the
+boolean false: `(and c ..)` kept the instruction and `(#{'true 'false} ..)` never pruned a branch on false. Fixed in
+clone-prune alone (bdc86d4cd, `some?` and `contains?`). Alternatives considered: folding at codegen or in our MIR (rustc's MIR
+keeps the compare in write_bytes' own body; the fold is LLVM's, at the inline), and fixing simplify-aggregates' icmp range rule
+too (same blind spot, but no row of std's compare reaches it; left, noted in the survey). Checked by a probe of Thread::new
+(three zeroed equal) and one std compare over slice 19g's unit: L2 6,197 -> 6,221 equal, 24 rows gained (zeroed,
+swap_unchecked, swap_if_less, quicksort's partition closures), none lost. No remeasure: the main line's slice 19 carries it.
