@@ -807,7 +807,7 @@
 (defn- pointer-cast-kind [k]
   (let [s (str k) i (str/index-of s "(")] (if i (subs s (inc i) (str/last-index-of s ")")) "Unsize")))
 
-(defn- apply-adjustment [e x [k target]]
+(defn- apply-adjustment [e x [k target dmut :as a]]
   (let [base {:ty target :span (:span x) :tsi (:tsi x)}]
     (cond
       (= k "NeverToAny") (if (= [:never] target) x (assoc base :k :never-to-any :source x))
@@ -815,7 +815,8 @@
                       (if (or (#{:ref :ptr} (first st)) (c/box-adt? (adt-def st)))
                         (assoc base :k :deref :arg x)
                         ;; an overloaded deref: `*Deref::deref(&x)` (DerefMut's when a later autoref is mutable)
-                        (let [mutbl (boolean (some (fn [[k2 t2]] (and (= "Borrow" k2) (= :ref (first t2)) (nth t2 2))) (drop-while #(not= % [k target]) (:adj (r-of e)))))
+                        ;; (queue 600g: or the adjustment itself marked mutable, typeck's deref-mut!: a mutated place's base)
+                        (let [mutbl (boolean (or dmut (some (fn [[k2 t2]] (and (= "Borrow" k2) (= :ref (first t2)) (nth t2 2))) (drop-while #(not= % a) (:adj (r-of e))))))
                               bx (assoc base :k :borrow :bk (if mutbl :mut :shared) :arg x :ty [:ref [:re-erased] mutbl st])]
                           (overloaded-place e target bx st (:span x)))))
       (= k "Borrow") (if (= :ptr (first target))
@@ -3014,7 +3015,7 @@
   (loop [pl (cat-unadjusted e) adjs (:adj (r-of e))]
     (when-let [[k target :as a] (first adjs)]
       (cond (or (= k "NeverToAny") (str/starts-with? (str k) "Pointer")) (consume-or-copy! pl)
-            (= k "Deref") (when-not (builtin-deref? (p-ty pl)) (d-borrow! pl :imm))
+            (= k "Deref") (when-not (builtin-deref? (p-ty pl)) (d-borrow! pl (bk-of (nth a 2 nil))))
             (= k "Borrow") (d-borrow! pl (bk-of (case (first target) :ref (nth target 2) :ptr (second target) false)))
             :else nil)
       (recur (cat-adjusted pl a) (rest adjs)))))
