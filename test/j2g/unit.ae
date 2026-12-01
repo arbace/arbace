@@ -15,6 +15,7 @@
             [arbace.j2g.dyn :as dyn]
             [arbace.j2g.dyncf :as dyncf]
             [arbace.j2g.edge :as edge]
+            [arbace.j2g.jrt :as jrt]
             [arbace.j2g.embed :as embed]
             [arbace.j2g.main :as jm]
             [arbace.j2g.meta :as meta]
@@ -661,6 +662,72 @@
            (= "JFrame" (gn "javax/swing/JFrame")))
     (check "cut names: control: without the index (before reachability) the simple name, as before"
            (= "Timer" (binding [m/*w* (dissoc world :taken-go-names)] (m/go-name "javax/swing/Timer"))))))
+
+;; j2g-cut-world-1201 (the Ghidra demo's sleighcompile, job 3, 2026-12-01: go build's "lang/j2g_cut.ae: undefined:
+;; EventListener_class" and "undefined: jrt.ReentrantLock_I"). The fixture test/j2g/unit/cutworld: p.Amount and p.Listener
+;; outside the world (cut classes of arbace/lang) over the world's Number, RandomAccess and InvocationHandler; p.Seg, abstract,
+;; over jrt's hand-written ReentrantLock, extended by p.StrongSeg. jrt's scan is the checkout's go/arbace/jrt.
+
+(defn test-cut-world []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/cutworld" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        mw (let [mw {:T (into (disj own "p/Amount" "p/Listener") ["java/lang/Number" "java/util/RandomAccess" "java/lang/reflect/InvocationHandler"])
+                     :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        in (fn [f] (w/with-world world
+                     (binding [m/*w* mw env/*declared* (:classes e)
+                               code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                       (try (f) (catch Throwable t (str "threw: " t))))))
+        info (fn [form] (when (seq? form) (apply hash-map (drop 2 (second (second (nth form 2)))))))
+        cut (fn [pkg n] (info (first (in #(vec (out/cut-forms pkg [n]))))))
+        amount (cut :lang "p/Amount")
+        listener (cut :lang "p/Listener")
+        seg-i (in #(some (fn [f] (when (and (seq? f) (= 'go/type (first f)) (str/ends-with? (str (second f)) "_I")) f))
+                         (decls/class-forms "p/Seg")))
+        elems (when (seq? seg-i) (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth seg-i 2)))))]
+    (check "cut world: a cut class of arbace/lang names the world's superclass as jrt/Number_class"
+           (= 'jrt/Number_class (:Super amount)) (pr-str amount))
+    (check "cut world: and its interfaces as jrt/RandomAccess_class, jrt/InvocationHandler_class (Go: jrt.X_class)"
+           (and (= '(lit (slice (* jrt/Class)) jrt/RandomAccess_class) (:Interfaces amount))
+                (= '(lit (slice (* jrt/Class)) jrt/RandomAccess_class jrt/InvocationHandler_class) (:Interfaces listener)))
+           (pr-str [(:Interfaces amount) (:Interfaces listener)]))
+    (check "cut world: control: from jrt's package the same classes are bare (RandomAccess_class, InvocationHandler_class)"
+           (= '(lit (slice (* Class)) RandomAccess_class InvocationHandler_class) (:Interfaces (cut :jrt "p/Listener")))
+           (pr-str (cut :jrt "p/Listener")))
+    (check "cut world: a world class with no Class object stands for its supertypes (jrt's hand-written Number without one)"
+           (let [mw2 (update mw :jrt update :vars disj "Number_class")
+                 a2 (in #(binding [m/*w* (assoc mw2 :T (disj (:T mw2) "java/lang/Number")
+                                                :jrt-classes (assoc jc "java/lang/Number" {:go "Number" :var "Number_class"}))]
+                           (info (first (out/cut-forms :lang ["p/Amount"])))))]
+             (= 'jrt/Object_class (:Super a2)))
+           "")
+    (check "hw leaf super: Seg's interface embeds no jrt/ReentrantLock_I (jrt has none)"
+           (and (set? elems) (not (contains? elems "jrt/ReentrantLock_I")) (contains? elems "jrt/Object_I"))
+           (pr-str seg-i))
+    (check "hw leaf super: it declares ReentrantLock's methods jrt's struct has (IsHeldByCurrentThread__Z, GetHoldCount__I, IsLocked__Z)"
+           (and (set? elems) (every? elems ["IsHeldByCurrentThread__Z" "GetHoldCount__I" "IsLocked__Z"])) (pr-str elems))
+    (check "hw leaf super: Lock's methods come from jrt/Lock embedded, not again (Lock__V); Seg's own unlock once"
+           (and (set? elems) (contains? elems "jrt/Lock") (not (contains? elems "Lock__V"))
+                (= 1 (count (filter #(and (seq? %) (= "Unlock__V" (str (first %)))) (rest (nth seg-i 2))))))
+           (pr-str seg-i))
+    (check "hw leaf super: control: a method jrt's struct lacks is not declared (getOwner, protected, no GetOwner__Thread)"
+           (and (set? elems) (not-any? #(str/starts-with? % "GetOwner") elems)) (pr-str elems))
+    ;; a dynamic class's slot result (dyn/convert-result): Ghidra's docking interfaces return java.awt.Component, a cut
+    ;; class of jrt with no jrt.Component_Cast
+    (let [cr (fn [d] (in #(#'dyn/convert-result 'r d)))]
+      (check "dyn result: a class outside the world (java.awt.Component, Go's any) is the result itself, no C_Cast"
+             (= 'r (cr "Ljava/awt/Component;")) (pr-str (cr "Ljava/awt/Component;")))
+      (check "dyn result: an array of one is jrt.As[*jrt.RefArray]"
+             (= '((inst jrt/As (* jrt/RefArray)) r) (cr "[Ljava/awt/Component;")) (pr-str (cr "[Ljava/awt/Component;")))
+      (check "dyn result: jrt's hand-written class without a C_Cast (ReentrantLock) is jrt.As[*jrt.ReentrantLock]"
+             (= '((inst jrt/As (* jrt/ReentrantLock)) r) (cr "Ljava/util/concurrent/locks/ReentrantLock;"))
+             (pr-str (cr "Ljava/util/concurrent/locks/ReentrantLock;")))
+      (check "dyn result: control: a class of the world is its C_Cast (jrt/Number_Cast)"
+             (= '(jrt/Number_Cast r) (cr "Ljava/lang/Number;")) (pr-str (cr "Ljava/lang/Number;"))))))
 
 ;; 2026-11-30 (the Ghidra demo's antlr tool, job 2: "j2g: root class not found: AntlrGradle"): a file of Java's unnamed
 ;; package, which repr/java writes with no in-ns, was dropped by j2g's world without a word. The fixture
@@ -1818,6 +1885,7 @@
   (test-properties)
   (test-arch-collisions)
   (test-derived-name-collisions)
+  (test-cut-world)
   (test-unnamed-package)
   (test-inherited-static-accessor)
   (test-forname)

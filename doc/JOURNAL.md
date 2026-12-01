@@ -29197,3 +29197,82 @@ The Ghidra demo needs no change: its antlr module's `:artifact "org.antlr:antlr:
 `deps/maven/.../antlr-3.5.2.jar`) has `Implementation-Version: 3.5.2` in its main section (parsed by the new code: ANTLR 3 Tool,
 3.5.2, ANTLR), so `org.antlr.tool`'s package answers 3.5.2; ST4's and antlr-runtime's packages get theirs too. Keys: `gate_key`
 and `arbace_aot_key` move (arbace/j2g), and the program keys of `:java` programs (the manifests); not `arbace_runtime_key`.
+
+## 2026-12-01 — j2g: cut classes of a program's package over the world's types; a subclass of jrt's hand-written leaf; dynamic results of cut types (j2g-cut-world-1201)
+
+- The fault: the Ghidra demo's job 3 (`bin/run-g1 build`, SleighCompile; the demo repo `.tmp/ghidra/repo`, its worktree
+  `.tmp/worktrees/ghidra-1130` at 1800a7023, base `.tmp/gate-exe/9229e63f4c3ed2f97fd9`) ran `bin/j2g --program` for 3,833 s,
+  then `bin/build-go amd64` failed in `arbace/lang`: `lang/j2g_cut.ae:36: undefined: EventListener_class` (and `Enum_class`,
+  `Collection_class`, `Serializable_class`, `Number_class`, ... "too many errors") and
+  `lang/J_com_google_common_collect_MapMakerInternalMap.ae:2309:81: undefined: jrt.ReentrantLock_I`. go build stops at ten
+  errors, so the printed module (`target/arbace-go/programs/sleighcompile/work-amd64/mod`, studied in place, not rebuilt) was
+  scanned for every reference to an identifier its package does not declare (`jrt.X` from lang; bare `X_class`, `X_I`, `X_Cast`
+  in lang): three kinds, all of j2g.
+  1. `lang/j2g_cut.go`: thirteen world classes named bare from `arbace/lang` (AbstractMap, Cloneable, Closeable, Collection,
+     Comparable, Enum, EventListener, EventObject, Map, Number, Predicate, Serializable, ZipEntry): the `C_class` of a
+     `--program`'s own cut classes (Ghidra's `docking.DockableComponent`, an EventListener, and the like, outside the world and
+     named by class literals) names its superclass and superinterfaces through `code/class-val`, which qualifies by the package
+     of the function being written (`c/*f*`'s `:pkg`); `out/cut-forms` runs outside any function, so the package is nil and every
+     name bare. Latent since the superclass (6033e0ae6, JC5, 2026-10-25) and the superinterfaces (54d5e076e, queue 575,
+     2026-11-25) were named there: until a program's own cut classes in `arbace/lang` had world supertypes, every cut class with
+     one was jrt's, where bare is right. Not ccb7668b5 ("cut classes colliding with world names -> Cut_<binary>"), which renamed
+     cut classes and left their supertypes alone.
+  2. `jrt.ReentrantLock_I`: Guava's `MapMakerInternalMap.Segment` extends `java.util.concurrent.locks.ReentrantLock`, which jrt
+     writes by hand as a leaf (values `*jrt.ReentrantLock`, no class interface), and is itself abstract and extended, so it gets
+     a class interface `C_I` (§5.3), which embedded the superclass's `S_I` unconditionally (`decls/super-iface-type`). jrt's
+     ConcurrentHashMap$Segment, the one translated subclass before, is a leaf, so it never needed one.
+  3. `lang/j2g_dyn.go`: `jrt.Component_Cast`, `Font_Cast`, `JComponent_Cast` and 17 more: a dynamic class's slot result
+     (`dyn/convert-result`) of a type outside the world (the docking interfaces' `java.awt.Component getDetailComponent()`) was
+     cast by `C_Cast`, which a cut class does not have (its Go type is `any`); likewise a hand-written class without `C_Cast`
+     would have been.
+- The fix (arbace/j2g): (1) `out/cut-forms` names each in-world supertype through `cut-type-expr` with its package (the same
+  rules as the cut classes' member tables: `jrt.X_class` from lang, and nil for a class with no Class object there, jrt's
+  hand-written class without one or a lang class named from jrt), such a supertype standing for its own supertypes as one
+  outside the world already did; it takes the program's cuts (`main` passes them), its two-argument arity kept; its forms
+  realized inside the binding. (2) `decls/super-iface-elems` in place of `super-iface-type`: a hand-written leaf superclass
+  (`hw-leaf?`: no `S_I` in jrt's scan) gives, in place of an embedded `S_I`, its instance methods that its Go struct has (jrt's
+  scan, promoted into the subclass's struct) and that no interface of the class declares (those are embedded already) and the
+  class itself does not declare (an override), from the edge's/env's declarations, then its own superclass's interface; every
+  other class's interface unchanged, element for element. (3) `dyn/convert-result`: a result type outside the world is the
+  slot's value itself, an array of one `jrt.As[*jrt.RefArray]`, and jrt's hand-written class without `C_Cast` `jrt.As[T]`, as
+  `code/cast-val` does. J2G-SPEC §4.4 (after "Cut classes named as the world's") and §5.3 say so.
+- Alternatives: binding `c/*f*` to `{:pkg pkg}` around cut-forms alone (as `class-registration` does) fixes kind 1 but would
+  let `class-val` add a hand-written class without a Class object to the cuts after they were written (an undefined `C_class`
+  again); `cut-type-expr` answers both. For kind 2, a hand-written `ReentrantLock_I` in jrt (ReentrantLock no longer a leaf)
+  is the complete answer, `S` values convertible from the subclass, but it changes the runtime (every `*ReentrantLock` of the
+  translated JDK becomes an interface, the runtime key and every build move) for one Guava class; left open, see below. For
+  kind 3, keeping the component test of an array of a cut class (its `C_class` exists when the class is cut) needs the cuts in
+  dyn; the unchecked conversion is what code's casts of an outside class already amount to.
+- Left open: a value of such a subclass converted to the hand-written leaf itself (`ReentrantLock l = segment`) compiles to
+  `jrt.As[*jrt.ReentrantLock]`, which fails at run time (`*Segment` is not `*ReentrantLock`); a leaf subclass's conversion
+  fails at translation as before. Guava's map does not do it. A dynamic slot's result of an array of a cut class is no longer
+  checked against its component.
+- Tests: `bin/j2g-unit` on next's gate executable (`.tmp/gate-exe/e53a84f31395854525eb/amd64/arbace`): on the parent branch
+  (j2g-method-refuse-1201, 4bd6aaa95) 280 pass, 7 FAIL (the known type-annotations row and six invokers checks); with the new
+  test and the old j2g 284 pass, 15 FAIL (the 7 and 8 of the new); after 292 pass, the same 7 FAIL. New `test-cut-world` over
+  the fixture `test/j2g/unit/cutworld` (`p.Amount` extends Number, implements RandomAccess; `p.Listener` implements
+  RandomAccess and InvocationHandler: the edge's interfaces, as EventListener and Serializable are the JDK forms', which the
+  unit world lacks; `p.Seg`, abstract over ReentrantLock and overriding unlock, extended by `p.StrongSeg`; jrt's scan the
+  checkout's `go/arbace/jrt`): the old j2g names `Number_class` and `RandomAccess_class` bare from lang (the fault), embeds
+  `jrt/ReentrantLock_I` and casts by `jrt/Component_Cast`, `jrt/RefArray_Cast r jrt/Component_class` and
+  `jrt/ReentrantLock_Cast`; the new one `jrt/Number_class`, `jrt/RandomAccess_class`, `jrt/InvocationHandler_class` (bare
+  from jrt, the control), Object_class for a supertype without a Class object, Seg's interface `jrt/Object_I`, `jrt/Lock`,
+  `IsHeldByCurrentThread__Z`, `GetHoldCount__I`, `IsLocked__Z` ... with `Lock__V` only through `jrt/Lock`, Seg's own
+  `Unlock__V` once and no `GetOwner` (the struct has none), and the dyn results `r`, `jrt.As[*jrt.RefArray]`,
+  `jrt.As[*jrt.ReentrantLock]`, the control `jrt/Number_Cast`.
+- The reproducer end to end (the worktree's `.tmp/repro/cutworld`, a `--build-program` layout, kept there; Java forms:
+  `cw.Amount`, abstract, extends Number, implements EventListener, and `cw.Listener`, EventListener and Serializable, both
+  refused by j2g for a field of `java.awt.datatransfer.Clipboard` and named by class literals, so cut classes of lang; `cw.Seg`,
+  abstract over ReentrantLock, extended by `cw.StrongSeg`; `cw.Main` locking twice, calling Seg's methods and ReentrantLock's
+  through it, unlocking through a `Lock`, printing the cut classes' names, `Amount`'s superclass and
+  `EventListener.isAssignableFrom(Listener)`): `bin/arbace-go --build-program` under `bin/heavy-lock` (HEAVY_MEM_GIB=30), on
+  next's gate executable and compiled namespaces (`ARBACE_PROGRAM_BASE`, a directory linking them with the worktree's aot key:
+  the runtime key is next's, only arbace/j2g and arbace/classes differ, which the base loads from the checkout), j2g 4,482 s,
+  build-go 1,270 s: it builds, and runs to the expected output (`held true count 2 locked true kind strong`, `after one unlock
+  1`, `held false true`, `cw.Amount`, `cw.Listener`, `java.lang.Number true`). Its `lang/j2g_cut.go` names
+  `jrt.Number_class`, `jrt.EventListener_class`, `jrt.Serializable_class`; `J_cw_Seg_J_I` embeds `jrt.Object_I`, `jrt.Lock`,
+  `jrt.Serializable` and lists GetHoldCount__I, GetWaitQueueLength_Condition__I, HasWaiters_Condition__Z, IsFair__Z,
+  IsHeldByCurrentThread__Z, IsLocked__Z. The scan of its module finds no `jrt.X` undefined from lang. The dynamic-result
+  kind is covered by the unit test alone (the reproducer has no interpreted class over an interface returning a cut type).
+- Ghidra's other programs: job 4 (Ghidra's tests through `bin/test-g1`) translates the same libraries (Guava, the docking
+  module) and cuts the same classes, so it would have hit all three kinds; with this change both jobs need their rerun.

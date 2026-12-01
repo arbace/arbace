@@ -138,9 +138,20 @@
 (defn- convert-result
   "The Java object r as the Go value of return type d."
   [r d]
+  (let [base (loop [e d] (if (t/array? e) (recur (t/elem-type e)) e))
+        outside (and (t/class-desc? base) (not (m/in-world? (t/desc->internal base))))
+        n (when (t/class-desc? d) (t/desc->internal d))]
   (cond
     (= d "Ljava/lang/Object;") r
     (rt-casts d) (list (m/class-sym :lang "arbace/lang/RT" (str "_" (nm/method-base (rt-casts d) (str "(Ljava/lang/Object;)" d)))) r)
+    ;; a class outside the closed world (a cut class, J2G-SPEC §4.1: java.awt.Component, the return type of the
+    ;; Ghidra demo's docking interfaces' methods, sleighcompile 2026-12-01), whose Go type is any and which has
+    ;; no C_Cast; an array of one, a *jrt.RefArray whose component has no Class object to test against
+    (and outside (not (t/array? d))) r
+    outside (list (list 'inst 'jrt/As '(* jrt/RefArray)) r)
+    ;; a class jrt writes by hand without a C_Cast: Go's assertion (jrt.As), as code/cast-val's
+    (and n (m/hand-written? n) (not (contains? (:funcs (:jrt m/*w*)) (str (m/go-name n) "_Cast"))))
+    (list (list 'inst 'jrt/As (m/go-type :lang d)) r)
     (#{"Z" "C"} d) (list 'assert (m/go-type :lang d)
                          (list 'dynUnbox (if (= d "Z") 'jrt/Prim_boolean 'jrt/Prim_char) r))
     (t/array? d) (m/array-test :lang :cast r d
@@ -151,7 +162,7 @@
                                                                                            (symbol (str "jrt/Prim_" (t/prim-desc->name e)))
                                                                                            (m/class-sym :lang (t/desc->internal e) "_class")))
                                                           n))))))
-    :else (list (m/class-sym :lang (t/desc->internal d) "_Cast") r)))
+    :else (list (m/class-sym :lang (t/desc->internal d) "_Cast") r))))
 
 (defn- call-impl
   "The call of slot fn f with the object this (t, or the object around a dynCore) and the boxed
