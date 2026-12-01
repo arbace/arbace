@@ -949,6 +949,12 @@ model's edges), 251 (pyi on goi's speed), 252 (3.15's P6-P8).
   repr/llvm and llvmi; ML1-ML11 about 62-105 working days. PARKED by the user (2026-12-01): MLS1 (a) its own crop `:mlir`,
   MLS2 (a) entering `cells.edn` and `crops.edn` only at ML11, MLS18 (b) no oracle build now; no start date; MLS3-MLS17 and
   MLS19-MLS22 left open until it is unparked.
+- RISC-V (riscv64) assembly, a new crop surveyed (2026-12-01, [asm/RISCV64-SURVEY.md](asm/RISCV64-SURVEY.md), branch
+  `riscv-survey-1201`; design only, no hardware anywhere): `:asm-riscv64` in repr/asm's family (table from LLVM's RISCV.td by
+  Arbace's TableGen, compression, linker relaxation), rv64i on emu for RV64GC judged by stated verdicts alone (synthetic programs,
+  torture packs, Go's `$GOROOT/test` and tools built by TamaGo's go); RV0-RV9 about 29-52 working days (read and print RV0-RV4
+  11-19). Open: RVS1-RVS21 (recommended: RVS21 (a) parked until the user wants it, RVS2 (a) entering the scores only at RV9);
+  no start date.
 - repr/haskell and repr/rust's round trips stay out of `--full` until their rows fit the budget; Zed parked
   (its survey dropped from the tree on 2026-11-29 by the user: `git show 49d32e4bd:doc/ZED-SURVEY.md`).
 
