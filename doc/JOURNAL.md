@@ -26690,3 +26690,63 @@ Why: the brief's order: the regression slice 18 found, the caches the merge made
 for the negatives, reverting 7776b0ba5's order (would lose map_result's equal goto collapse); for the caches, exporting every
 crate whole again as slice 18 did (about 50 minutes; redundant where no export-path code changed, so std, gimli, object and
 addr2line were kept and the reasoning recorded instead). Shared front-end files changed in this slice: none (a test file and docs).
+
+## 2026-12-01 — Rust C6: slice 22c, the NeverShortCircuit family (queue 600c, VM)
+
+What was done: the family's rows in std.rs' closure (core's unicode conversions through array::map's try_map), probed with
+core's lib-unit build of conversions::to_upper, lookup and f64's FromStr at the full targets. from_residual was already equal.
+branch's Break arm is kept at the instance (600e's concrete locals), so its allocas and two traps were ours already, and only the
+discriminant's load was missing. Four commits, named in the survey's "Slice 22c":
+- 8f05c1576 codegen.ae: Discriminant through codegen_consume's operand.
+- d28e3eb95 codegen.ae: MergingSucc's edges as RemoveNoopLandingPads redirects them, a plain target in a nop pad the resume block.
+- cee5c974c build_run.ae (shared): a union's aggregate in eval-promoted, and a MaybeUninit inline constant evaluated to `(undef)`.
+- 73fd68346 codegen.ae: an `(undef)` constant, and Repeat's memset of undef for an all-uninit element.
+array-try_from_fn-{constant#2} was wanted and exported into the cache (not recorded). One measure: core L2 932 -> 935 of 937,
+alloc unchanged, own 6,361 -> 6,364, the 74 cases 234,664 -> 234,652 rustc's defines (four cases -3, none up), no row lost by
+symbol.
+
+Sources: rustc-1.99.1-src's rustc_codegen_ssa/src/mir/{rvalue.rs (Discriminant via codegen_consume, Repeat's all_bytes_uninit),
+operand.rs (OperandRef::codegen_get_discr), analyze.rs (process_place's downcast rule), block.rs (codegen_terminator's
+mergeable_succ)}, rustc_mir_transform/src/remove_noop_landing_pads.rs (the resume block redirect), library/core/src/array/mod.rs
+(try_from_fn, try_from_fn_erased), library/core/src/ops/control_flow.rs; std's IR (std-sgn, core's cgu 14) for try_from_fn's memset.
+
+Why: the brief's item 1. The NeverShortCircuit rows keep core's defines in std.rs' closure.
+
+Alternatives considered:
+- For the discriminant, loading only for Variants::Single. But codegen_consume loads every scalar or pair, and the multiple
+  case already loaded the same way, so the rule is uniform.
+- For the merge, keeping plain targets into nop pads as they are rather than the resume block. rustc redirects them, and the
+  emission already keeps the resume block for such jumps (queue 581's kept-nop?).
+- For try_from_fn_erased's drop flag (rustc's IR has no flag local and no cleanup switch), porting a guess at rustc's
+  elaboration. It stays parked with alloc's assume_init until rustc's MIR is seen.
+- parse_long_mantissa's closure is a different mechanism (a constant array's alloca), so it is left to 600e.
+
+No gate.
+
+## 2026-12-01 — Rust C6: slice 23c, the main line merged, writeback's builtin index (queue 600c, VM)
+
+What was done:
+- Merged 1a7cbb2a8 (251eba3f9). In the MergingSucc conflict, 600e's c7d42b7bc was kept over 600c's d28e3eb95: same intent,
+  and theirs was verified on std. array::try_map and gimli's line::{impl#49}::clone are both equal with it.
+- Every fix commit of both lines was reverse-applied to the merged tree: present (d28e3eb95 replaced, as intended). Paren
+  balance checked.
+- Core and alloc exported again, whole.
+- 91fba19dd typeck.ae (shared): writeback's fix_index_builtin_expr. An index taken as overloaded while its index was a
+  variable is builtin when, at the body's end, its base is an array or slice, its index usize and its type the element's.
+  Effect: parse_long_mantissa's closure is equal.
+- simplify-aggregates' `'false` icmp: no core or alloc row reaches it (a probe over both units), so it is not changed.
+- One measure: core L2 935 -> 936 of 937, alloc unchanged, own 6,364 -> 6,365, the 74 cases 234,652 -> 234,648 rustc's
+  defines, no row lost by symbol.
+
+Sources: rustc-1.99.1-src's rustc_hir_typeck/src/writeback.rs (fix_index_builtin_expr, is_builtin_index), place_op.rs
+(try_index_step's builtin case for usize or an integer variable), library/core/src/num/imp/dec2flt/slow.rs.
+
+Why: the coordinator's slice 23c: the merge, parse_long_mantissa's closure (now 600c's), the inline simplifier's false.
+
+Alternatives considered:
+- Unifying the closure parameter early at the comparison: rustc's binop check leaves `?T: PartialOrd<usize>` an
+  obligation, so lookup_indexing does see a variable, and writeback is where rustc fixes it.
+- Keeping d28e3eb95 for the merge: it returns the resume block itself as the merged target, theirs the original target.
+  The two agree on both rows.
+
+No gate.

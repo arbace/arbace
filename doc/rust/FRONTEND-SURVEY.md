@@ -6993,6 +6993,74 @@ threads.rs' non-generic core and alloc items as the units' defs: core 278 keys, 
 census (cmp equal), whose round and compare already judged them (core items 277/278, alloc 28/28, the 17 of 600g's slice 18g
 equal); no rerun.
 
+### Slice 22c: the NeverShortCircuit family (queue 600c)
+
+The family's four rows were not one cause. from_residual was already equal (since 600e's Result::branch work). The Break
+arm of ControlFlow<NeverShortCircuitResidual, char>::branch is kept now: UnreachableEnumBranching at the instance takes all
+variants for a local whose generic type has a parameter (600e's :concrete-locals). So the uninhabited arm's downcast already
+makes the locals allocas (analyze.rs' process_place), and codegen's set_discr abort gives the two `llvm.trap`s. What was left
+were three codegen points and an inline constant. Each is its own commit:
+- 8f05c1576 codegen: rvalue.rs' Discriminant takes codegen_consume's operand (get_discr on an OperandRef). A scalar or pair in
+  memory is loaded whole first, and a Variants::Single one's load is unused: branch's `load i32` of self.
+- d28e3eb95 codegen: MergingSucc's edges are now the ones RemoveNoopLandingPads leaves. An unwind into a nop pad is gone. A
+  plain target in one points at the resume block (MirPatch::resume_block), which stays an edge. Before, both kinds were
+  dropped. Effect: array::try_map's cleanup `drop(_2)` of the glue-less closure merges into its resume, as one LLVM block.
+- cee5c974c build_run (shared): eval-promoted takes a union's aggregate (MaybeUninit::uninit's `MaybeUninit { uninit: () }`):
+  the field at 0 in the union's size, the rest uninitialized. inline-const evaluates a MaybeUninit at a concrete instance by its
+  export's body, and a value with every byte uninitialized is `(undef)`. The constant is array::try_from_fn's `[const {
+  MaybeUninit::uninit() }; N]` (`array-try_from_fn-{constant#2}`, wanted then exported into the cache).
+- 73fd68346 codegen: an `(undef)` constant is a scalar's or a pair's undef. A Repeat of a constant with all bytes
+  uninitialized is one memset of undef over the destination (all_bytes_uninit), as rustc's IR has it (`memset(.., i8 undef, i64
+  12, ..)`).
+
+One measure against slice 20c's:
+- core L2 932/937 -> **935/937** (branch, try_map and try_from_fn equal; none lost by symbol); items 277/278.
+- alloc 378/379, 28/28 (unchanged, none lost).
+- own 6,361 -> 6,364.
+- The 74 cases' rustc defines 234,664 -> **234,652**: eval/std.rs 3,337 -> 3,334, and collections, strings and traits by 3
+  each; none went up.
+- Controls: the compares' crossed controls and both own controls differ.
+
+Left:
+- try_from_fn_erased::<NeverShortCircuit<char>, ..> is the drop-flag family. Our generic body (equal at
+  SimplifyCfg-pre-optimizations) has `item`'s flag _33 and the push_unchecked cleanup `switchInt(_33) -> drop(_11)`. rustc's IR
+  has neither: no 1-byte alloca, and push_unchecked unwinds straight to the guard's pad. Either rustc's ElaborateDrops finds _11
+  dead there (it is moved into the call's operand before the call), or a later pass drops it. Only rustc's MIR can tell which, so
+  it stays parked with Box::assume_init.
+- parse_long_mantissa::{closure#0}: rustc's alloca of the indexed constant array POWERS ([19 x i8] at 1). It is not this
+  mechanism, so it is left to 600e's class.
+
+### Slice 23c: the main line merged, writeback's builtin index (queue 600c)
+
+- The merge (251eba3f9) brought in 1a7cbb2a8. In codegen.ae's MergingSucc edges, 600e's c7d42b7bc is kept. It drops only an
+  unwind edge into a no-op pad and counts every other edge into one as an edge into the one resume block. It replaces 600c's
+  d28e3eb95, which made the same rule by rewriting the target to the first statement-less resume block. Checked with it:
+  - array::try_map is equal (core's compare over the 22c unit);
+  - gimli's line::{impl#49}::clone is equal (std's compare of a unit cut down to that body, from the main agent's std unit).
+- Core and alloc were exported again, whole, after the merge, because typeck, mono and build_run had changed: core 1,801 bodies,
+  alloc 446.
+- 91fba19dd typeck (shared): writeback's fix_index_builtin_expr.
+  - lookup_indexing takes `POWERS[n]` as overloaded when the index is still a plain variable: parse_long_mantissa's `|n|`,
+    which `n < NUM_POWERS` binds to usize only later through a PartialOrd obligation.
+  - At the body's end, such an index is builtin when its base ended an array or slice, its index usize and its type the
+    element's. The base's autoref is dropped.
+  - The MIR then copies the constant array into a local and indexes it with a bounds check: rustc's [19 x i8] alloca and
+    panic_bounds_check.
+  - The rule reached that one body in core (the only `<[T; N] as Index<usize>>::index` call the export had) and none in alloc.
+- simplify-aggregates' `'false` blind spot (the reader's 'false is the boolean, so `when-let` drops an icmp folded to false):
+  a probe over core's and alloc's units printed every simplification that returned false, and there were none. Not fixed:
+  no core or alloc row reaches it.
+
+One measure against slice 22c's:
+- core L2 935/937 -> **936/937** (parse_long_mantissa's closure equal; none lost by symbol); items 277/278.
+- alloc 378/379, 28/28 (none lost).
+- own 6,364 -> 6,365.
+- The 74 cases' rustc defines 234,652 -> **234,648**: eval/std.rs 3,334 -> 3,333, and errors, float-f64 and structs by 1 each;
+  none went up.
+- Controls: the compares' crossed controls and both own controls differ.
+
+Core's one row left: try_from_fn_erased's drop flag (parked, slice 22c). alloc's: Box::assume_init (parked).
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
