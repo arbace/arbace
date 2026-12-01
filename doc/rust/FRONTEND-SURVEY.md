@@ -7145,3 +7145,46 @@ wait, resume_unwind, sleep, the two thread_local! call_once shims), 7 item diffe
 inline const and Zip's ZipImpl: 600c's; spec_from_iter_nested's Box<dyn FnOnce> collect), 9 unbuilt (8 behind
 drop_glue[Box<dyn for<'a> Fn(&'a Thread)>], 1 behind run_spawn_hooks' {closure#2}). The rounds' std keys new against
 test/rust/front/lib-unit-std-keys.txt are 42 (the three thread_local! closures among them), left to the main line to record.
+
+### Slice 17: std's rounds after the merge, and three lost callees found (queue 600)
+
+On fe7aa5112, the main line at slice 16 with 600c's 1efc41630, 600g's f45433e6c and 600r's ba2375355 merged, with
+slice 16's prepared fixes (libc's second-wave derives 345364beb/2019f68d7, a constant's inline consts 440e934e3) in. The caches
+first: std exported whole (816 bodies, 3 refused), alloc --add, core's 45 entries that differed from 600c's and 600g's caches
+beyond positions dropped and re-exported (core --add, the three io::Error `{constant#0}` keys among them). No std entry named a
+libc impl whose number changed.
+
+Rounds (s17/go.sh, the union targets, unlocked, cap 12): built 6,369, 6,380, 6,389, 6,396, 6,398, 6,407, 6,408; no new std
+key at round 7 (core --add 4, 4, 1 bodies in rounds 1, 2, 4).
+
+| std | slice 16 | slice 17 |
+|---|---|---|
+| L2 equal | 6,051 of 6,347 | 6,182 of 6,413 |
+| L2 differ / refused | 232 / 64 | 189 / 42 |
+| items equal | 356 of 385 | 357 of 385 |
+| items differ / refused / no-symbol | 18 / 10 / 1 | 17 / 10 / 1 |
+| own defines (own tree) | 8,304 | 8,436 |
+| abort.rs rustc's of 8,935 (std's) | 1,245 (423) | 1,134 (312) |
+| eval/std.rs rustc's of 9,651 (std's) | 1,741 (428) | 1,626 (313) |
+| eval/threads.rs rustc's of 9,383 (std's) | 1,319 (467) | 1,191 (339) |
+
+No equal row of slice 16's compare (L2 or item) was lost. The crossed control differs; own reads back equal and both its
+controls differ; own-std: 74 cases, none all own. inline-keys --record (de9c4e396): std +10, among them 600g's
+SPAWN_HOOKS', DUMMY's, LOCAL_PANIC_COUNT's and OUTPUT_CAPTURE's constant closures, which these rounds now built; core +12,
+alloc +4.
+
+Slice 18's first changes (after the measure, not in its numbers), each probed:
+- alloc_check 5bc4ba507: `--export` resolves a module's names as the pass's later rounds do, the index's re-exports taken
+  again over the native ADTs. fs.rs' `Metadata(fs_imp::FileAttr)` was unresolved: FileAttr is cfg_has_statx!'s macro-made
+  struct, re-exported by sys/fs/mod.rs' `pub use imp::{.., FileAttr, ..}`, which the index (read unexpanded) lacks. So
+  Metadata's file_type, len and permissions were refused "a method call without its callee" (permissions too: slice 16's note
+  that it built was wrong). They now export.
+- typeck 13805c2d5: impls-for takes a root-file trait's impls held by another module file of the crate, by the trait's interface
+  path, the root file's own left to local-impls (as other-file-impls does for a root-file ADT). os/fd/raw.rs'
+  `self.as_inner().as_raw_fd()` needs sys/fs/unix.rs' `impl AsRawFd for File`; as_raw_fd now exports.
+- typeck ee2c88449: under *strict-params* (ba125a5e9, slice 15's method probe) a parameter's clause holds by the parameter
+  environment or by a blanket impl whose own clauses hold, still strictly. str::pattern's CharPredicateSearcher `next_match`
+  (`self.0.next_match()` on MultiCharEqSearcher<'a, F>) needs `F: MultiCharEq` from `impl<F> MultiCharEq for F where F:
+  FnMut(char) -> bool`; with the environment alone core's {impl#26}::next_match and {impl#29}::into_searcher lost their callees
+  at the merge (600c's report). Their bodies are now byte for byte 600c's line's; gimli's read_null_terminated_slice
+  (ba125a5e9's case, `self.find(0)` is Reader::find) is unchanged up to region numbering.
