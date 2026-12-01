@@ -29276,3 +29276,21 @@ and `arbace_aot_key` move (arbace/j2g), and the program keys of `:java` programs
   kind is covered by the unit test alone (the reproducer has no interpreted class over an interface returning a cut type).
 - Ghidra's other programs: job 4 (Ghidra's tests through `bin/test-g1`) translates the same libraries (Guava, the docking
   module) and cuts the same classes, so it would have hit all three kinds; with this change both jobs need their rerun.
+
+## 2026-12-01 — The Ghidra demo's job 2 passes on next (jar-manifest-1201)
+
+The demo's ANTLR job (its `bin/antlr-g1`, demo repo at `b9718ca`) was rebuilt and run on next 894edc481, which has
+jar-manifest-1201 merged on top of j2g-method-refuse-1201.
+- The build took 2,983 s, and every generated file's header now reads `// $ANTLR 3.5.2`: the tool's package answers its jar's
+  manifest.
+- The judge passed: 28 of 30 files are equal to the JDK run's (the date masked). The other 2 (`SleighParser.java`,
+  `SleighParser_SemanticParser.java`) are equal but for the order of ANTLR's two identity-hashed sets, which counts as equal by the
+  user's GJ1 (2026-12-01). There are no extra files, and the negative control finds 9 crossed pairs equal, as the reference's own
+  neighbours are.
+- The base was next's gate build `e53a84f3` (gate-exe), with its compiled-namespaces key rewritten to the worktree's: the runtime
+  key is the same, and the changed `arbace/classes/analyze.ae` and j2g load from the checkout. It is not a gate build. javac's
+  tool was the one at key `3cd222`, as the 05:36 run used.
+- The script is `.tmp/goal/ghidra-slots/job2-manifest-1201.sh`, the logs `runs/1201-job2-manifest`, the work the store's
+  `work/antlr-g1-1201m`. The demo records the pass in its `plan/G1.md` §13 (`44a01bb`, branch g1i).
+
+Jobs 3 (SleighCompile) and 4 (Ghidra's tests) are queued on next 8ce0c4174, with j2g-cut-world-1201's fix in.
