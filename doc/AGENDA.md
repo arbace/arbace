@@ -949,6 +949,14 @@ model's edges), 251 (pyi on goi's speed), 252 (3.15's P6-P8).
   repr/llvm and llvmi; ML1-ML11 about 62-105 working days. PARKED by the user (2026-12-01): MLS1 (a) its own crop `:mlir`,
   MLS2 (a) entering `cells.edn` and `crops.edn` only at ML11, MLS18 (b) no oracle build now; no start date; MLS3-MLS17 and
   MLS19-MLS22 left open until it is unparked.
+- JavaScript and TypeScript, a new crop surveyed (2026-12-01, [js/JS-SURVEY.md](js/JS-SURVEY.md), branch `js-survey-1201`;
+  design only), scoped by the user to single-page HTML+WebGPU apps and Bun applications: one crop `:js` on one engine, jsi
+  (Arbace's own, spec-shaped Go forms grown from wai's JavaScript value model; its parser serving repr/js and run-time `eval`),
+  TypeScript by type stripping as Bun does it, js2g for AOT, the page world and the Bun layer as thin hosts; judged by test262's
+  harness, QuickJS's tests, Bun's `expect` and the demos' stated frames; JS0-JS12 about 96-168 working days (read, print and the
+  first pitch, a TS WebGPU page built by Arbace, JS0-JS3 15-27). Open: JSS1-JSS28 (recommended: JSS28 (a) parked until the
+  user sets a start, then JS0-JS3; JSS2 (a) entering the scores only at JS12); the fetches of JSS24 need the user's OK; no start
+  date.
 - repr/haskell and repr/rust's round trips stay out of `--full` until their rows fit the budget; Zed parked
   (its survey dropped from the tree on 2026-11-29 by the user: `git show 49d32e4bd:doc/ZED-SURVEY.md`).
 

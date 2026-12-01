@@ -29420,3 +29420,57 @@ The evidence is kept in the j2g-cut-world-1201 worktree's `target/arbace-go/prog
   the world Root has `F_this_0` and calls Leaf's New); RwLock's constructor calls no `.Ctor` and stubs with the text,
   RLock's calls `.Ctor`. `bin/j2g-unit` on the same executable: with next's j2g 310 pass, 19 FAIL (the 7 known and 12 of
   the new); with this branch 322 pass, the same 7 FAIL.
+
+## 2026-12-01 — JavaScript and TypeScript as a crop: a survey (js-survey-1201)
+
+The user's request of 2026-12-01 (through the main session): a design document, no implementation, for JavaScript with
+TypeScript as a new crop, scoped by the user: "Javascript is a mixed bag: the browser side is a markup mess imho, while it is a
+thriving ecosystem for visually attractive pitches, supporting as a crop may yield funding. The server side is a dangerous
+scaffolding, while the bun framework made this harness possible and indeed being excellent. So maybe the two areas of js i am
+interested in at first are single page html+webgpu apps and bun applications." Written as doc/js/JS-SURVEY.md on branch
+`js-survey-1201` from `mac/next` e5408d79a, with one AGENDA line under "Open" beside MLIR's. Nothing under `arbace/`, `go/`,
+`bin/`, `tools/`, `wasm/` or `test/` changed; nothing built or run, no lock, nothing installed, cloned or downloaded. The decision
+prefix JSS was free (`git grep -E '\bJSS[0-9]'` on mac/next: nothing).
+
+- Sources, read only on 2026-12-01: ECMA-262's draft (https://tc39.es/ecma262/, "ECMAScript 2027", clauses 6-14); test262's
+  README, INTERPRETING.md and LICENSE (https://github.com/tc39/test262, `main`; BSD-3, "over 50,000 individual test files" as of
+  May 2025; front matter, flags, `$262`, async reporting, strict double runs); goja (https://github.com/dop251/goja and its
+  `tc39_test.go` on `master`: modules, async generators, WeakRef, FinalizationRegistry, SharedArrayBuffer, Atomics, the newer
+  RegExp features skipped; regexp2); Sobek (https://github.com/grafana/sobek: experimental ESM); engine262
+  (https://github.com/engine262/engine262, MIT); Bun's LICENSE.md, `test/` and docs (https://github.com/oven-sh/bun,
+  https://bun.com/docs/runtime/typescript showing v1.4.5, /docs/test, /docs/runtime/bun-apis: MIT, JavaScriptCore LGPL-2, the
+  transpiler a port of esbuild); esbuild's content-types page; the TypeScript 7.0 announcement (2026-07-08, Go) and
+  https://github.com/microsoft/typescript-go (Apache-2.0, to be archived September 2026); W3C's WebGPU CRD of 2026-11-16;
+  https://github.com/gpuweb/cts (BSD-3). Boa's 94.12% (v0.21, 2025-10-22) from a search result; test262.fyi gave no figures
+  without its scripts; Sourcegraph's stream search for test262's per-directory counts returned nothing (backends unavailable),
+  so those counts are marked to verify.
+- On the host: QuickJS 2025-09-13 as the C crop's corpus (`modernc.org/ccorpus2@v1.6.0`, pin `:ccorpus2-v1.6.0`): `quickjs.c`
+  56,029 lines, `libregexp.c` 3,280, `libunicode.c` 2,123, `dtoa.c` 1,620; `test262.conf` (41 features skipped),
+  `test262_errors.txt` (54 known failures, 45 in staging/sm); `tests/` 13 files, six runnable with no `std`/`os`. node v26.13.1
+  (V8 14.6, ICU 78.3, Unicode 17.0, its stripper amaro 1.1.11); no bun anywhere (Alpine has none); in apk, not installed: deno
+  2.7.4, esbuild 0.27.1, typescript 6.0.3, quickjs 2026-06-04, quickjs-ng 0.18.0, chromium 158 with swiftshader and the headless
+  shell, mesa lavapipe. TamaGo go1.27.1's `unicode` is 17.0.0, its vendor tree has x/text's `norm`.
+- In the repo: wai's headless gojs world already holds a JavaScript value model, a realm after ECMA-262's names, a small
+  evaluator and the page's recording fakes (`go/arbace/wai`, 4,585 lines; WA11, WAS43, doc/wasm/WAI.md §10); the shim
+  `wasm/web/arbace.js` runs no JavaScript at check time (WAS17 (a)); pyi's IR and frame machine (PYS7) and `go/arbace/clib`'s
+  SQLite 3.50.4 through cf2g are the models for jsi and `bun:sqlite`.
+- Findings and recommendations: one crop `:js` (TypeScript a dialect); Arbace's own spec-shaped engine jsi in Go forms grown from
+  wai's model (goja lacks the two targets' centre, modules, async and weak references, and its regex has .NET's semantics; QuickJS
+  through the C crop has no AST, keeps objects behind a copying boundary, and would make the semantics C's: kept as an optional
+  second engine; engine262 a reading reference and a later stress test on jsi); the parser in jsi, serving repr/js through `jsi
+  dump` and run-time `eval`; forms after ESTree; TypeScript by type stripping with Bun's (esbuild's) lowering, no checking; js2g,
+  the IR to Go forms; own verdicts only at check time (test262's harness, QuickJS's asserts, Bun's `expect`, the demos' stated
+  frames), node, bun and Chromium with SwiftShader only at the oracle tier; the page world shared with wai (so the shim finally runs
+  at check time, WAS17 (b)); the Bun layer over Go's libraries with a sandbox by default; WGSL read and printed, not executed;
+  Intl parked. Plan JS0-JS12 about 96-168 working days (core 61-105, page 12-22, Bun 21-37, row 2-4); pitches at JS3 (a TS WebGPU
+  scene built into a page by Arbace, run by the browser), JS8 (the same scene on jsi in Wasm, the engine switch) and JS11 (a Bun app
+  as one static executable serving that page); the crop enters the scores only at JS12 (MLS2 (a), RVS2 (a)).
+- Alternatives weighed: goja or Sobek vendored through repr/go; QuickJS as the engine through ci and cf2g; engine262 as the engine;
+  esbuild's or typescript-go's parser vendored as a second reader; two crops (JS and TS) or three; Node's API first with Bun on top;
+  Node's erasable-only stripping; WTF-8 strings; libregexp through clib or regexp2; a tree-walking evaluator; no AOT cell; waiting
+  for WA9 for the in-page pitch; entering the scores at JS1.
+- Open for the user: JSS1-JSS28, first JSS28 (recommended (a): parked until the user sets a start, then JS0-JS3, which need no
+  engine), JSS3 and JSS5 (the engine and the parser's home), JSS1-JSS2, JSS6, JSS18 (the pitch path) and JSS24, the fetches, each
+  needing approval: test262 at one commit, TypeScript's test cases or typescript-go's testdata, `webgpu.idl` and a webgpu-samples
+  subset, the UCD 17.0 files if needed, Bun's repository at a tag; optionally engine262 and gpuweb/cts; for the oracle tier only,
+  Chromium with SwiftShader (apk), a bun release binary, and optionally esbuild, typescript, deno and quickjs-ng (apk).
