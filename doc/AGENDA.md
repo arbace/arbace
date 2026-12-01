@@ -955,6 +955,18 @@ model's edges), 251 (pyi on goi's speed), 252 (3.15's P6-P8).
   torture packs, Go's `$GOROOT/test` and tools built by TamaGo's go); RV0-RV9 about 29-52 working days (read and print RV0-RV4
   11-19). Open: RVS1-RVS21 (recommended: RVS21 (a) parked until the user wants it, RVS2 (a) entering the scores only at RV9);
   no start date.
+- JavaScript and TypeScript, a new crop surveyed (2026-12-01, [js/JS-SURVEY.md](js/JS-SURVEY.md), branch `js-survey-1201`;
+  design only), scoped by the user to single-page HTML+WebGPU apps and Bun applications: one crop `:js` on one engine, jsi
+  (Arbace's own, spec-shaped Go forms grown from wai's JavaScript value model; its parser serving repr/js and run-time `eval`),
+  TypeScript by type stripping as Bun does it, js2g for AOT, the page world and the Bun layer as thin hosts; judged by test262's
+  harness, QuickJS's tests, Bun's `expect` and the demos' stated frames; JS0-JS12 about 96-168 working days (read, print and the
+  first pitch, a TS WebGPU page built by Arbace, JS0-JS3 15-27). Open: JSS1-JSS28 (recommended: JSS28 (a) parked until the
+  user sets a start, then JS0-JS3; JSS2 (a) entering the scores only at JS12); the fetches of JSS24 need the user's OK; no start
+  date.
+- The JVM's `.class` format, a crop in mind (the user, 2026-12-01; no survey): javac on Arbace is the way in (Java to class files,
+  byte for byte the JDK's); `/root/alliin`'s decompiler (a reduced Vineflower derivative, Apache-2.0, at a self-decompilation
+  fixpoint: 9,862 classes of nine JDK modules recompiled to the same code, 9,499 byte-identical) is the way out. The user: the new
+  crops are only MLIR, RISC-V, JavaScript and `.class`, all parked behind the goal and the Ghidra demo.
 - repr/haskell and repr/rust's round trips stay out of `--full` until their rows fit the budget; Zed parked
   (its survey dropped from the tree on 2026-11-29 by the user: `git show 49d32e4bd:doc/ZED-SURVEY.md`).
 
