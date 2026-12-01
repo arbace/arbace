@@ -7030,6 +7030,37 @@ Left:
 - parse_long_mantissa::{closure#0}: rustc's alloca of the indexed constant array POWERS ([19 x i8] at 1). It is not this
   mechanism, so it is left to 600e's class.
 
+### Slice 23c: the main line merged, writeback's builtin index (queue 600c)
+
+- The merge (251eba3f9) brought in 1a7cbb2a8. In codegen.ae's MergingSucc edges, 600e's c7d42b7bc is kept. It drops only an
+  unwind edge into a no-op pad and counts every other edge into one as an edge into the one resume block. It replaces 600c's
+  d28e3eb95, which made the same rule by rewriting the target to the first statement-less resume block. Checked with it:
+  - array::try_map is equal (core's compare over the 22c unit);
+  - gimli's line::{impl#49}::clone is equal (std's compare of a unit cut down to that body, from the main agent's std unit).
+- Core and alloc were exported again, whole, after the merge, because typeck, mono and build_run had changed: core 1,801 bodies,
+  alloc 446.
+- 91fba19dd typeck (shared): writeback's fix_index_builtin_expr.
+  - lookup_indexing takes `POWERS[n]` as overloaded when the index is still a plain variable: parse_long_mantissa's `|n|`,
+    which `n < NUM_POWERS` binds to usize only later through a PartialOrd obligation.
+  - At the body's end, such an index is builtin when its base ended an array or slice, its index usize and its type the
+    element's. The base's autoref is dropped.
+  - The MIR then copies the constant array into a local and indexes it with a bounds check: rustc's [19 x i8] alloca and
+    panic_bounds_check.
+  - The rule reached that one body in core (the only `<[T; N] as Index<usize>>::index` call the export had) and none in alloc.
+- simplify-aggregates' `'false` blind spot (the reader's 'false is the boolean, so `when-let` drops an icmp folded to false):
+  a probe over core's and alloc's units printed every simplification that returned false, and there were none. Not fixed:
+  no core or alloc row reaches it.
+
+One measure against slice 22c's:
+- core L2 935/937 -> **936/937** (parse_long_mantissa's closure equal; none lost by symbol); items 277/278.
+- alloc 378/379, 28/28 (none lost).
+- own 6,364 -> 6,365.
+- The 74 cases' rustc defines 234,652 -> **234,648**: eval/std.rs 3,334 -> 3,333, and errors, float-f64 and structs by 1 each;
+  none went up.
+- Controls: the compares' crossed controls and both own controls differ.
+
+Core's one row left: try_from_fn_erased's drop flag (parked, slice 22c). alloc's: Box::assume_init (parked).
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

@@ -26698,3 +26698,31 @@ Alternatives considered:
 - parse_long_mantissa's closure is a different mechanism (a constant array's alloca), so it is left to 600e.
 
 No gate.
+
+## 2026-12-01 — Rust C6: slice 23c, the main line merged, writeback's builtin index (queue 600c, VM)
+
+What was done:
+- Merged 1a7cbb2a8 (251eba3f9). In the MergingSucc conflict, 600e's c7d42b7bc was kept over 600c's d28e3eb95: same intent,
+  and theirs was verified on std. array::try_map and gimli's line::{impl#49}::clone are both equal with it.
+- Every fix commit of both lines was reverse-applied to the merged tree: present (d28e3eb95 replaced, as intended). Paren
+  balance checked.
+- Core and alloc exported again, whole.
+- 91fba19dd typeck.ae (shared): writeback's fix_index_builtin_expr. An index taken as overloaded while its index was a
+  variable is builtin when, at the body's end, its base is an array or slice, its index usize and its type the element's.
+  Effect: parse_long_mantissa's closure is equal.
+- simplify-aggregates' `'false` icmp: no core or alloc row reaches it (a probe over both units), so it is not changed.
+- One measure: core L2 935 -> 936 of 937, alloc unchanged, own 6,364 -> 6,365, the 74 cases 234,652 -> 234,648 rustc's
+  defines, no row lost by symbol.
+
+Sources: rustc-1.99.1-src's rustc_hir_typeck/src/writeback.rs (fix_index_builtin_expr, is_builtin_index), place_op.rs
+(try_index_step's builtin case for usize or an integer variable), library/core/src/num/imp/dec2flt/slow.rs.
+
+Why: the coordinator's slice 23c: the merge, parse_long_mantissa's closure (now 600c's), the inline simplifier's false.
+
+Alternatives considered:
+- Unifying the closure parameter early at the comparison: rustc's binop check leaves `?T: PartialOrd<usize>` an
+  obligation, so lookup_indexing does see a variable, and writeback is where rustc fixes it.
+- Keeping d28e3eb95 for the merge: it returns the resume block itself as the merged target, theirs the original target.
+  The two agree on both rows.
+
+No gate.
