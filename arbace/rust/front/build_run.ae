@@ -511,6 +511,15 @@
                                      (and (seq? kind) (#{'adt 'tuple} (first kind)) unit-variant (> (count ops) 1)
                                           (or (= 'tuple (first kind)) (contains? #{nil 0} (nth kind 5 nil))))
                                      (swap! env assoc l (unit-variant (local-ty l) 0 (mapv operand ops)))
+                                     ;; queue 600c (slice 22c): a union's aggregate (one operand, its fields' names more: MaybeUninit::uninit's
+                                     ;; `MaybeUninit { uninit: () }`), the field's bytes at 0 in the union's size, the rest uninitialized
+                                     (and (seq? kind) (= 'adt (first kind)) layout-of (= 1 (count ops)) (contains? #{nil 0} (nth kind 5 nil))
+                                          (vector? (nth kind 3 nil)) (> (count (nth kind 3)) 1))
+                                     (let [f (operand (first ops)) fb (:bytes f)
+                                           ly (layout-of (local-ty l)) sz (long (:size ly)) n (- sz (count fb))]
+                                       (when (neg? n) (no "a union's field larger than the union" kind))
+                                       (swap! env assoc l {:bytes (vec (concat fb (repeat n 0))) :align (:align ly) :relocs (vec (:relocs f))
+                                                           :init (vec (concat (or (:init f) (repeat (count fb) 1)) (repeat n 0)))}))
                                      ;; RF13: a struct, tuple or variant-less ADT of no field (a unit struct: `&Dog`) or of one scalar
                                      ;; field (a newtype: `&Bird(1)`), whose layout is its field's
                                      (and (seq? kind) (#{'adt 'tuple} (first kind)) (<= (count ops) 1)
@@ -1337,7 +1346,7 @@
   constants it names (eval-local-const) and the const fns it calls by their exported bodies (eight calls deep at most):
   `(scalar BITS SIZE)`, else nil; the export's missing bodies wanted (*inline-const-wanted*). align_to_offsets' `const {
   gcd(size_of::<T>(), size_of::<U>()) }`"
-  [d args]
+  [d args & [uninit?]]
   (if-let [e (get (native-core-map) d)]
     (try
       (let [b (:body (core-instance e (vec args)))
@@ -1357,8 +1366,13 @@
                             (finally (swap! depth dec))))))
             r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
             bs (:bytes r)]
-        (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
-          (list 'scalar (bytes->int bs) (count bs))))
+        (if uninit?
+          ;; (queue 600c, slice 22c: a value whose every byte is uninitialized, `const { MaybeUninit::uninit() }`: `(undef)`)
+          (when (and (vector? bs) (seq bs) (empty? (:relocs r)) (sequential? (:init r)) (= (count (:init r)) (count bs))
+                     (every? #(zero? (long %)) (:init r)))
+            '(undef))
+          (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
+            (list 'scalar (bytes->int bs) (count bs)))))
       (catch Throwable x
         (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-inline-const-at:" d (.getMessage x))))
         nil))
@@ -1403,7 +1417,12 @@
                       ;; body evaluated there (align_to_offsets' gcd of the two sizes)
                       (and (seq args) (#{:int :uint :bool} (first t))
                            (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
-                      (eval-inline-const-at (str *instance-def* sfx) args))]
+                      (eval-inline-const-at (str *instance-def* sfx) args)
+                      ;; queue 600c (slice 22c): a MaybeUninit's whose every byte is uninitialized (array::try_from_fn's `[const {
+                      ;; MaybeUninit::uninit() }; N]`), `(undef)`: codegen's Repeat of it one memset of undef (all_bytes_uninit)
+                      (and (seq args) (= :adt (first t)) (= "core::mem::maybe_uninit::MaybeUninit" (second t))
+                           (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
+                      (eval-inline-const-at (str *instance-def* sfx) args true))]
         [text val sfx]))))
 
 (defn- promoted-text
