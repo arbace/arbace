@@ -741,6 +741,15 @@ data, `:java`:
   Since A17 (2026-11-17, the Ghidra case study's G2 plan) each module's entry also lists its classes: `--entry-classes
   NNN-MODULE=WORK/forms/MODULE` for each `resources.jars` directory, so that `getResources` of a package and an entry's
   `JarFile` list them names only (J2G-SPEC §10.3, "Package listings"; fixture `test/programs/scan`).
+  Since jar-manifest-1201 (2026-12-01) a module whose artifact's binary jar has a manifest defines the packages of its
+  classes with it, as the JDK's class path loader defines a jar's package: `read` writes the manifest as
+  `WORK/manifests/NNN-MODULE.MF` (NNN as `resources.jars`'; a module of sources, a `:jdk-extra` module or an artifact
+  without a binary jar none), and `--build-program` gives j2g `--package-manifest WORK/manifests/NNN-MODULE.MF=WORK/forms/MODULE`
+  for each, so that `Class.getPackage()`, `Package.getPackage` and the application loader's `getDefinedPackage` answer the
+  manifest's specification and implementation title, version and vendor and its sealing (the package's own section
+  `Name: p/q/` first, then the main section; J2G-SPEC §10.3, "Packages from a jar's manifest"). The ANTLR tool's
+  `Tool.class.getPackage().getImplementationVersion()` is `3.5.2` so (the Ghidra demo's A12: its antlr module's binary jar).
+  Fixture: `test/programs/java-project` (toylib's binary jar's manifest, `test/java/project/make-jars`; its runs the JDK's).
 - **A dependency's variants** (`:patches`, 2026-11-11, ghidra-g1b; GH8 (iii) for third-party sources): an
   artifact module's `:patches`, unified diffs applied in order (`patch -p1`) over its unpacked sources jar
   before the closure, each in the module's sources key and listed with its digest and the files it changes
