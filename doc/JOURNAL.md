@@ -29117,3 +29117,22 @@ branch:
 
 The merge moves `gate_key`: arbace/j2g is in it, as is analyze.ae's hook. Java's compiled level's records (rows with
 `:j2g-unresolved`) may shift at the next full run. j2g-unit passed 280 with the 7 pre-existing failures (the branch's own run).
+
+## 2026-12-01 — The program check's sample name kept: properties' runs ran none (program-props-p-1201)
+
+The Ghidra demo's job 1 (`bin/arbace-go --build-program --check properties junit4 java-project ...` on next's post-gate
+build 1800a7023; the demo's runs/1130) built `properties`, then printed `sed: can't read .../programs-check/.../sample.mode=a=b
+c.build` and went on to junit4 without running properties' run. `build_program_locked`'s loop over program.edn's `:properties`
+(A13, 707bc5be3, 2026-11-11) named its variable `p` without `local`; bash's dynamic scope made it `check_programs`' `p`, the
+sample's name, so after the build `p` was the last property (`sample.mode=a=b c`) and the runs loop found no
+`test/programs/sample.mode=a=b c/runs/*.args`: no run, no failure. The weekly programs-full step has the same hole, since 11-11.
+
+Fixed in `bin/arbace-go`: the loop's variable is `local prop`, and `check_programs` fails a sample whose runs it finds none of
+(every sample of `test/programs/` has one to three). Checked by `check_programs` itself with `build_program` stubbed (no build):
+a stub that leaks `p` as the old loop did prints job 1's three messages and now `FAIL sample.mode=a=b c: no run`, 0 of 1; a stub
+with the local variable reaches properties' `main` run (an executable printing its `main.out`) and passes, 1 of 1. The build
+itself is unchanged (`bash -n`); properties' real run comes with the demo's next job 1.
+
+Job 1's other outcome, for the record: junit4 built (j2g 1991 s, Go 1431 s; 859 MB) and passed its run; java-project's build
+was stopped by the job's 130-minute limit. The samples take about 35 to 58 minutes each on this base, not the 65 minutes for
+all that the driver expected; the demo's job 1 is to be split by sample.
