@@ -891,9 +891,17 @@
         ;; queue 581: but an edge rustc's MIR of a generic body's instance keeps (nop-landing-pads' MIR?: a parameter's drop) is
         ;; one: codegen_terminator's mergeable_succ counts it (Ord::min::<usize>'s, cvt::<i32>'s `br` after the call)
         mir-nops (nop-landing-pads blocks true)
-        real-succs (fn [t] (vec (remove mir-nops (successors t))))
-        preds (reduce (fn [m b] (reduce (fn [m s] (update m s (fnil conj []) b)) m (real-succs (:term (nth blocks b))))) {} (range (count blocks)))
-        mergeable (fn [t] (let [ss (real-succs t)] (when (and (= 1 (count ss)) (= 1 (count (get preds (first ss))))) (first ss))))
+        ;; queue 600e: only the unwind edge into a nop pad is dropped (RemoveNoopLandingPads' `UnwindAction::Continue`); another
+        ;; successor that is one (a cleanup drop's target, a kept parameter drop's `-> resume`) stays an edge, redirected to the one
+        ;; resume block (its successors_mut fold), so the pads count as one block for the predecessors (gimli's LineProgramHeader
+        ;; clone, Successors::next: the last parameter drop and its resume one LLVM block)
+        real-succs (fn [t] (let [ss (successors t) u (unwind-cleanup t)]
+                             (if (and u (mir-nops u))
+                               (let [i (.lastIndexOf ^java.util.List ss u)] (into (subvec ss 0 i) (subvec ss (inc i))))
+                               ss)))
+        canon (fn [s] (if (mir-nops s) ::resume s))
+        preds (reduce (fn [m b] (reduce (fn [m s] (update m (canon s) (fnil conj []) b)) m (real-succs (:term (nth blocks b))))) {} (range (count blocks)))
+        mergeable (fn [t] (let [ss (real-succs t)] (when (and (= 1 (count ss)) (= 1 (count (get preds (canon (first ss)))))) (first ss))))
         allocs (into {} (:alloc-data body))
         alloc-sym! (fn alloc-sym! [id]
                      (if (and (vector? id) (= :str (first id)))
@@ -1170,8 +1178,15 @@
         ;; the place of an in-memory operand: a memory local, or a deref'd pointer, then fields
         place-of! (fn [bb p]
                     (let [l (place-local p) projs (place-projs p)
+                          ;; (queue 600e: a memory local's slice pointer whose deref takes a constant index from the end: the
+                          ;; operand consumed whole, both halves loaded, its metadata the length; object's Note::name)
+                          end-len (when (and (seq projs) (= "deref" (proj-kind (first projs))) (contains? mem l) (= :pair (:kind (nth lay l)))
+                                             (let [e2 (second projs)] (and e2 (= "cindex" (proj-kind e2)) (nth e2 3 nil)))
+                                             (= "slice" (ty-kind (pointee-type (:ty (nth locs l))))))
+                                    (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})))
                           base (if (and (seq projs) (= "deref" (proj-kind (first projs))))
                                  (let [ptr (cond
+                                             end-len (:v (first end-len))
                                              ;; queue 572: a memory local's fat pointer consumed whole (codegen_consume's
                                              ;; load_operand: both halves loaded, the metadata's load unused) for a backtrace crate
                                              (and *consume-fat-pair* (contains? mem l) (= :pair (:kind (nth lay l))))
@@ -1185,7 +1200,7 @@
                                        pl (layout lt pt)
                                        ;; (queue 600c: an SSA fat pointer's metadata, a slice's length for a constant index from
                                        ;; its end: place.rs' ConstantIndex, `len - offset`; last_mut's `[.., last]`)
-                                       len (when-not (contains? mem l) (let [v (get-in @st [:vals l])] (when (:pair v) (:v (second (:pair v))))))]
+                                       len (if end-len (:v (second end-len)) (when-not (contains? mem l) (let [v (get-in @st [:vals l])] (when (:pair v) (:v (second (:pair v)))))))]
                                    (cond-> {:ptr ptr :align (:align pl) :ly pl :ty pt :rest (rest projs)} len (assoc :len len)))
                                  (do (when-not (contains? mem l) (unsupported "place of an SSA local"))
                                      {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l) :ty (:ty (nth locs l)) :rest projs}))]
@@ -1699,6 +1714,23 @@
                                     (or (#{"slice" "str"} (ty-kind pt))
                                         (and (= "adt" (ty-kind pt)) (seq? abi) (= "memory" (name (first abi))) (false? (second abi)))))
                                 ;; a reference to the unsized tail field of a struct behind a fat pointer: the field's address, the same metadata
+                                (if (and (= 2 (count projs)) (= "subslice" (proj-kind (second projs))) (nth (second projs) 3 nil)
+                                         (= "slice" (ty-kind (pointee-type (:ty (nth locs (place-local p)))))))
+                                  ;; queue 600e: `&(*_l)[from:-to]`, a slice's subslice from the end (object's Note::name, `[name @ .., 0]`):
+                                  ;; the pointer consumed once (both halves), project_subslice's gep by `from` (IRBuilder folds it only
+                                  ;; for a constant pointer), the length less from + to
+                                  (let [[_ from to] (second projs)
+                                        v (operand! bb (list 'copy (list 'place (place-local p))))
+                                        [pv meta] (:pair v)
+                                        elt (pointee-type (pointee-type (:ty (nth locs (place-local p)))))
+                                        ptr (:v pv)
+                                        r (if (and (zero? (long from)) (or (and (symbol? ptr) (= "g" (namespace ptr))) (seq? ptr)))
+                                            ptr
+                                            (let [r (fresh!)] (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl elt) ['ptr ptr] ['i64 from]))) r))
+                                        meta (cond (zero? (+ (long from) (long to))) meta
+                                                   (number? (:v meta)) (assoc meta :v (- (:v meta) from to))
+                                                   :else (let [x (fresh!)] (emit! bb (list '= x (list 'sub 'i64 (:v meta) (+ (long from) (long to))))) {:ty "i64" :v x}))]
+                                    {:pair [{:ty "ptr" :v r} meta]})
                                 (let [meta (second (:pair (operand! bb (list 'copy (list 'place (place-local p))))))
                                       pl (place-of! bb p)
                                       ;; a slice's subslice: its length the base's less from + to (bx.sub, folded for constants and 0)
@@ -1708,7 +1740,7 @@
                                                    (number? (:v meta)) (assoc meta :v (- (:v meta) from to))
                                                    :else (let [r (fresh!)] (emit! bb (list '= r (list 'sub 'i64 (:v meta) (+ from to)))) {:ty "i64" :v r}))
                                              meta)]
-                                  {:pair [{:ty "ptr" :v (:ptr pl)} meta]})
+                                  {:pair [{:ty "ptr" :v (:ptr pl)} meta]}))
                                 (let [pl (place-of! bb p)] {:ty "ptr" :v (:ptr pl)}))))
                     ;; RF16: a thread-local static's address (codegen_rvalue_operand's ThreadLocalRef: llvm.threadlocal.address of
                     ;; the static, declared `external thread_local` as rustc's codegen unit declares another crate's), its symbol the

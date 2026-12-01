@@ -2444,6 +2444,25 @@
         _ (when (not= (count (:blocks b5)) (count (:blocks b4))) (swap! kinds conj :call-guards))]
     [b5 @kinds]))
 
+(defn- o0-opaque-drops
+  "queue 600e: ElaborateDrops' post-analysis typing env reveals opaque types; the export's could not reveal another module's
+  (std's rtprintpanic!'s `out`, panic_output's `impl Write`: Stderr), so its drop stayed, each with a cleanup block of its own
+  in resume_unwind. In the runtime body RB the type is revealed: a drop of a local the instance body IB has concrete (no
+  parameter in its type: :concrete-locals, all when none), no parameter's drop, that has no glue is one the export's
+  ElaborateDrops would have made a goto had it seen the type, and is one now (SimplifyCfg then merges it away)"
+  [rb ib]
+  (let [cl (:concrete-locals ib)
+        changed (atom false)
+        blocks (mapv (fn [blk]
+                       (let [t (:term blk)]
+                         (if (and (seq? t) (= "drop" (name (first t))) (nil? (nth t 6 nil)) (not= :param-drop (nth t 7 nil))
+                                  (let [pl (second t)]
+                                    (and (seq? pl) (= 2 (count pl)) (integer? (second pl)) (or (nil? cl) (contains? cl (second pl))))))
+                           (do (reset! changed true) (assoc blk :term (list 'goto (nth t 2))))
+                           blk)))
+                     (:blocks rb))]
+    (if @changed (assoc rb :blocks blocks) rb)))
+
 (defn- o0-instance-normalize
   "C6-4: o0-normalize of the runtime body RB made from the instance's body IB (its locals' types carrying their :tc), with
   pack-compare's facts, which lib-unit's bodies had gone without: the locals' types Freeze or not (CopyProp's SSA), the enums'
@@ -2516,7 +2535,7 @@
       ;; `?`'s `val` (rustc-demangle's print_path, `self.print_sep_list(..)?;`) went with its ControlFlow's downcast read)
       (let [dm (:debug rb)
             dm? (and (seq dm) (every? map? dm))
-            [b] (o0-normalize (cond-> rb dm? (assoc :debug (mapv #(list 'debug (:value %)) dm))) true (:zst-locals ib))]
+            [b] (o0-normalize (cond-> (o0-opaque-drops rb ib) dm? (assoc :debug (mapv #(list 'debug (:value %)) dm))) true (:zst-locals ib))]
         (cond-> b dm? (assoc :debug (mapv (fn [m d] (assoc m :value (second d))) dm (:debug b))))))))
 
 (defn- first-diff
