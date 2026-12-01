@@ -732,6 +732,25 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   method of another class needs it (its operations there throw), `:dropped [[class cause]]`, nothing translated
   needs it (`meta/refusals` over reach's `:unavailable`). Under `--own-roots entry` an unreached refused class is
   dropped; under the REPL's world every class is rooted, and a class only the roots name is dropped too.
+- **A method refused alone** (j2g-method-refuse-1201, 2026-12-01: the Ghidra demo's ANTLR job, StringTemplate 4's
+  `org.stringtemplate.v4.ST` refused whole for its `inspect()`'s `new STViz(...)`, a Swing class whose members did not
+  resolve, so that every use of ST threw). A method (not a constructor, initializer or field initializer) whose body's
+  analysis fails with a message naming a class whose header or members failed to resolve in its round (JCS69 (b)'s
+  causes, by `world/named-cause`, the whole name, internal or binary; not `world/related-classes`' fallback) is refused
+  alone: `arbace.classes.analyze/*method-refusal*`, which j2g binds to `world/method-refusal` (the interpreter leaves it
+  nil: unchanged), records it in its class's state, `:refused-methods {[name desc] why}`, and the rest of the class is
+  analyzed; the local and anonymous classes its body declared and left unfinished fail with it (`:analysis-failed`;
+  only the refused body creates them). Its Go body is `panic(jrt.J2g_Missing[any]("method p.C.m(desc) was refused by
+  j2g: WHY"))`, the same UnsupportedOperationException `j2g: ...` a refused class's uses throw (`decls/refused-method-why`);
+  reach notes it unavailable (`method refused: WHY`); the world, `report.edn` and `--analyze-only`'s report list them,
+  `:refused-methods [[class name desc why] ...]` sorted (printed `j2g: method refused C.m(desc): WHY` by
+  `--analyze-only`). Every other failure (a header, a field, a supertype, a constructor, a message naming no unresolved
+  class, a class absent from the world entirely, `Unable to resolve class`) refuses the class as before. Each round's
+  unresolved classes are taken once its classes resolved, so the outcome does not depend on the first round's analysis
+  running beside the second round's resolution, and J2G_JOBS's byte-identity holds. The runtime's and javac's builds
+  have no header or members failure, so their translations do not change. Unit tests: `bin/j2g-unit`'s
+  `test-refuse-method` (the fixture test/j2g/unit/refusemethod: Tpl's inspect and viewer refused alone, the controls
+  Holds, a constructor, and Typo, a failure naming no class, refused whole).
 - **Declarations outside the world** (A8 and A8b of the G1 plan, the user's decision of round 48, 2026-11-16; built on
   branch `ghidra-a8`: `arbace.j2g.outside`). `--outside-platform DIR` (the platform's exploded modules, `bin/repr-java
   platform-dir`) and `--outside-classes DIR=ORIGIN` (a directory of class files: a binary jar on javac's class path

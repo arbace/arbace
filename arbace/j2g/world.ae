@@ -380,6 +380,33 @@
       msg)
     msg))
 
+(defn named-cause
+  "The first class of causes (class -> its failure) whose whole name, internal or binary, message msg names, in
+  the message's order (the longer name first at one position), as [class why]; else nil."
+  [causes ^String msg]
+  (let [hits (for [[n why] causes
+                   :let [bin (str/replace (str n) "/" ".")
+                         i (max (.indexOf msg (str n)) (.indexOf msg ^String bin))]
+                   :when (and (not (neg? i))
+                              ;; the whole name: not a prefix of a longer one (p.C of p.C$D)
+                              (let [j (+ i (count bin))]
+                                (or (= j (count msg)) (not (re-find #"[\w$]" (subs msg j (inc j)))))))]
+               [i n why])]
+    (when-let [[_ n why] (first (sort-by (juxt first (comp - count str second)) hits))]
+      [n why])))
+
+(defn method-refusal
+  "arbace.classes.analyze/*method-refusal* for a round whose classes' header and member failures are
+  unresolved (class -> failure, the load's): a method whose analysis failed at a class it names that did not
+  resolve (\"No accessible constructor of p.C\", \"No static field f in p/C\"; JCS69 (b)'s causes) is refused
+  alone, why the failure's message; any other failure (a class naming none, a class related to the unresolved
+  one without naming it: unresolved-cause's related) fails the class as before (J2G-SPEC §4.1, \"A method
+  refused alone\")."
+  [unresolved]
+  (fn [_n _m msg]
+    (let [msg (str msg)]
+      (when (named-cause unresolved msg) msg))))
+
 (defn unresolved-cause
   "An analysis failure's message msg with the cause of the class it names, when that class's header
   or members failed to resolve (causes: class -> its failure, the import named): the analysis of
@@ -396,19 +423,11 @@
   ([causes ^String msg related]
    (if (or (empty? causes) (not (str/starts-with? msg "analysis: ")))
      msg
-     (let [hits (for [[n why] causes
-                      :let [bin (str/replace (str n) "/" ".")
-                            i (max (.indexOf msg (str n)) (.indexOf msg ^String bin))]
-                      :when (and (not (neg? i))
-                                 ;; the whole name: not a prefix of a longer one (p.C of p.C$D)
-                                 (let [j (+ i (count bin))]
-                                   (or (= j (count msg)) (not (re-find #"[\w$]" (subs msg j (inc j)))))))]
-                  [i n why])]
-       (if-let [[_ n why] (first (sort-by (juxt first (comp - count str second)) hits))]
+     (if-let [[n why] (named-cause causes msg)]
+       (str msg " (because " n ": " why ")")
+       (if-let [[n why] (first (for [r related :let [why (get causes r)] :when why] [r why]))]
          (str msg " (because " n ": " why ")")
-         (if-let [[n why] (first (for [r related :let [why (get causes r)] :when why] [r why]))]
-           (str msg " (because " n ": " why ")")
-           msg))))))
+         msg)))))
 
 (defn related-classes
   "queue 447: the classes class n is built on, as unresolved-cause tries them: its supertypes in the
@@ -559,10 +578,13 @@
             ;; at a member the failed step left without a type, with an empty message ("Cannot
             ;; convert initializer of field  of type \"J\" to "). Marked analyzed, so that an outer
             ;; class analyzing its member classes in place skips it
-            analyze! (fn [n]
+            ;; snap: the round's unresolved classes once its classes resolved (the first round's analysis runs
+            ;; beside the second round's resolution), so that a method refused alone (method-refusal) does not
+            ;; depend on the timing
+            analyze! (fn [snap n]
                        (if-let [why (get @unresolved n)]
                          (swap! (:state (a/decl n)) assoc :analyzed true :analysis-failed why)
-                         (try (a/analyze-class! n)
+                         (try (binding [a/*method-refusal* (method-refusal snap)] (a/analyze-class! n))
                               (catch Throwable e
                                 (swap! (:state (a/decl n)) assoc :analysis-failed (.getMessage e))
                                 (swap! failed conj [n (str "analysis: " (.getMessage e)
@@ -570,6 +592,7 @@
             _ (enter! @parsed)
             names1 @(:order unit)
             _ (resolve! names1)
+            snap1 @unresolved
             ;; the first round's classes (the runtime's) one after another, as before: javac's
             ;; rules make the analysis of a class depend on others' (a local class's captured
             ;; variables); on a thread of their own, from here, in an id space of their own that
@@ -586,10 +609,10 @@
                            (fn []
                              (.set ^ThreadLocal (id-space) (java.util.concurrent.atomic.AtomicInteger. (int rt-start)))
                              (try (binding [a/*unit* (assoc unit :order rt-order)]
-                                    (run! analyze! names1))
+                                    (run! #(analyze! snap1 %) names1))
                                   (finally (.remove ^ThreadLocal (id-space))))))))
                       ;; (a host without id spaces: first, as before)
-                      (do (binding [a/*unit* (assoc unit :order rt-order)] (run! analyze! names1)) nil))
+                      (do (binding [a/*unit* (assoc unit :order rt-order)] (run! #(analyze! snap1 %) names1)) nil))
             _ (lap :analysis-started)
             _ (when wait (wait))
             _ (lap :wait)
@@ -601,6 +624,7 @@
             _ (enter! parsed2)
             names2 (vec (drop (count names1) @(:order unit)))
             _ (resolve! names2)
+            snap2 @unresolved
             ;; a group's member classes before the class enclosing them (a holder's analysis
             ;; would analyze its members, and one member's failure would fail the holder); a
             ;; top-level class without member classes (most loaders, deftypes) in the first
@@ -654,7 +678,7 @@
                                    (let [s (System/nanoTime)
                                          order (atom [])]
                                      (.set space (java.util.concurrent.atomic.AtomicInteger. (int analysis-id-base)))
-                                     (try (binding [a/*unit* (assoc unit :order order)] (run! analyze! g))
+                                     (try (binding [a/*unit* (assoc unit :order order)] (run! #(analyze! snap2 %) g))
                                           (finally (.remove space)))
                                      [(first g) (/ (- (System/nanoTime) s) 1e9) @order]))
                                  gs)
@@ -666,7 +690,7 @@
                 (doseq [[n d] (take 10 (sort-by (comp - second) rs))]
                   (println (format "j2g: analysis time %.3f s %s" d n))))))
           ;; a host without id spaces (older than SA143): one after another, as before
-          (run! analyze! names2))
+          (run! #(analyze! snap2 %) names2))
         (lap :analysis-compiled)
         (some-> runtime deref)
         ;; the unit's order as one round made it: the first round's classes, the second's, the
@@ -694,6 +718,12 @@
                              (for [[n msg] @failed]
                                [n (unresolved-cause causes (named n msg)
                                                     (when-not (contains? causes n) (related-classes #(get @cs %) n)))]))))
+     ;; the methods refused alone (method-refusal), [class name desc why] sorted
+     :refused-methods (vec (sort (for [[n d] @cs
+                                       :let [rm (some-> (:state d) deref :refused-methods)]
+                                       :when (and rm (not (some-> (:state d) deref :analysis-failed)))
+                                       [[mn md] why] rm]
+                                   [n mn md why])))
      :variants @applied :erased erased}))
 
 (defmacro with-world

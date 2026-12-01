@@ -96,6 +96,14 @@
   fences written as its static calls. j2g binds it false: compiled code keeps J2G-SPEC §8.5's constant handles."
   true)
 
+(def ^:dynamic *method-refusal*
+  "nil (the interpreter: a method whose analysis fails fails its class), or a function of the class, the
+  method and the failure's message that returns why the method alone is refused, or nil when the class is
+  refused as before. j2g binds it (arbace.j2g.world/load-world; J2G-SPEC §4.1, \"A method refused alone\"):
+  a method whose body names a class whose header or members did not resolve becomes a method that throws,
+  recorded in its class's :state as :refused-methods {[name desc] why}, the rest of the class analyzed."
+  nil)
+
 (defn- class-exists? [n]
   (boolean (or (decl n) (env/known? n)
                (and *source-lookup* *unit* (enter-from-source! n)))))
@@ -3646,7 +3654,23 @@
             :clinit (swap! clinit conj (analyze-body sactx (:body mb)))
             :method (let [m (methods-by-member (:mid mb))]
                       (when (:has-body mb)
-                        (swap! bodies assoc [(:name m) (:desc m)] (analyze-method-body n m))))
+                        (if-let [refuse *method-refusal*]
+                          (let [from (count @(:order *unit*))
+                                ab (try (analyze-method-body n m)
+                                        (catch arbace.lang.ExceptionInfo e
+                                          (if-let [why (refuse n m (ex-message e))]
+                                            (do
+                                              ;; the local and anonymous classes its body declared and did not finish
+                                              ;; (only the refused body creates them) failed with it
+                                              (doseq [c (subvec @(:order *unit*) from)
+                                                      :let [cst (some-> (decl c) :state)]
+                                                      :when (and cst (not (contains? @cst :bodies)))]
+                                                (swap! cst assoc :analyzed true :analysis-failed why))
+                                              (swap! st update :refused-methods assoc [(:name m) (:desc m)] why)
+                                              nil)
+                                            (throw e))))]
+                            (when ab (swap! bodies assoc [(:name m) (:desc m)] ab)))
+                          (swap! bodies assoc [(:name m) (:desc m)] (analyze-method-body n m)))))
             :ctor (let [m (methods-by-member (:mid mb))
                         m (or m (some #(when (and (= "<init>" (:name %)) (:compact %)) %) (:methods d)))]
                     (swap! bodies assoc [(:name m) (:desc m)] (analyze-ctor-body n m)))

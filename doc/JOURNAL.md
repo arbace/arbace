@@ -29021,3 +29021,99 @@ not run after them:
 
 The expected list is now `haskell-target-probe scheme-full ocaml-ppx-expect llvm-full asm-amd64-full asm-arm64-full python-read`,
 and the message names the three changes. `test/gate/crops-test.bash` passes on stage 0 (48 checks). No step, key or record moves.
+
+## 2026-12-01 — j2g: a method refused alone (j2g-method-refuse-1201)
+
+- The fault (the Ghidra demo's ANTLR job, demo repo `.tmp/ghidra/repo`, `bin/antlr-g1`): the program built (73 min) but
+  its run failed at once, `java.lang.UnsupportedOperationException: j2g: class org.stringtemplate.v4.ST was refused by
+  j2g: No accessible constructor of org.stringtemplate.v4.gui.STViz (line 303)`, from `org.antlr.tool.Message.setMessageID`.
+  StringTemplate 4's `ST` has one method, `inspect()`, that does `new STViz(...)`; STViz is Swing code whose members
+  name javax.swing, absent from j2g's world, so its members did not resolve (JCS69 (b): `members: Unknown type: ...`,
+  no constructor) and the analysis of `ST` failed at that one method. j2g's analysis is all or nothing per class
+  (`arbace.classes.analyze/analyze-class!` analyzes every member in order; `arbace.j2g.world/load-world`'s `analyze!`
+  marks the class `:analysis-failed` on any throw), so ST was refused whole and every use of it became a
+  `code/class-missing` stub that throws.
+- Prior art looked for in j2g: the per-method fallback that exists is at translation, not analysis (`decls/method-forms`:
+  a method whose Go translation fails with `::fail` gets a `panic(J2g_NotTranslated(...))` body); the cut classes
+  (`out/cut-class-members`, `j2g_cut.go`, ghidra-j2g-1130's ccb7668b5 and c63e5a47a) and A8's declarations outside the
+  world (`arbace.j2g.outside`) are for classes absent from the world, at the operation level. Nothing refused one
+  analyzed method.
+- The rule chosen (J2G-SPEC §4.1, "A method refused alone"): a *method* (not a constructor, an initializer or a field
+  initializer, which run when the class is used at all) whose body's analysis throws an ExceptionInfo whose message
+  names a class whose header or members failed to resolve in its round is refused alone. `arbace.classes.analyze` gets
+  a dynamic `*method-refusal*` (nil: the interpreter unchanged); `analyze-class!`'s method case, when it is bound, catches
+  the failure, asks it, and either rethrows (the class refused as before) or records `:refused-methods {[name desc] why}`
+  in the class's state and goes on; the local and anonymous classes the refused body declared and left unfinished (no
+  `:bodies`) are marked `:analysis-failed` with the same why (only that body creates them). j2g binds it per round to
+  `world/method-refusal` over that round's unresolved classes as they stand once the round resolved (a snapshot: the first
+  round's analysis runs on a thread beside the second round's resolution), so the outcome does not depend on timing;
+  `world/named-cause`, the whole-name match `unresolved-cause` already used (now shared by both), decides. The Go body
+  of a refused method, when reached, is `panic(jrt.J2g_Missing[any]("method p.C.m(desc) was refused by j2g: WHY"))`, the
+  same `UnsupportedOperationException` ("j2g: ...") a refused class's uses throw, with `class-missing`'s whitespace rule
+  (`decls/refused-method-why`); reach notes it unavailable (`method refused: WHY`, so `report.edn`'s `:unavailable` shows
+  it; the wording names no class as `meta/names-class?` matches, so `:refused` is unchanged); the world, `report.edn`
+  and `--analyze-only`'s report carry `:refused-methods [[class name desc why] ...]` sorted, `--analyze-only` prints a
+  line each and the load's summary counts them. The class refusals' messages are unchanged.
+- Alternatives weighed: (1) any compile error in a method body refused alone: too wide, a genuine fault of the
+  translator or the forms (an unknown local, a conversion) would turn into a silent run-time throw instead of a refusal
+  that shows; (2) also a class absent from the world entirely (`Unable to resolve class: X`, `Unknown class`, a class no
+  forms, jrt, edge or A8 declaration has): it would cover a method naming javax.swing directly, but the message carries
+  a simple name that may be a typo or a misresolved symbol, and the committed sample test/programs/refusals (ui.Tool's
+  paint making a java.awt.Robot, its run expecting `class ui.Tool was refused by j2g`) codifies the class refusal for
+  that case: left open, a decision for the user; (3) `world/related-classes`' fallback (a subclass or member class of
+  the unresolved class failing at what it inherits): such a class is built on the unresolved one and stays unusable, so
+  it stays refused; (4) re-analyzing the class with the failed method's body cut, in j2g alone: the analysis has side
+  effects (anonymous classes declared and numbered, lambda counters, accessors), so a second pass would renumber or
+  duplicate them; the hook inside `analyze-class!` keeps javac's numbering of the rest; (5) refusing constructors alone
+  too: an instance's every use needs one, so the class is as good as refused, and a thrown constructor would hide
+  that from the report's `:refused`.
+- Byte-identity (J2G_JOBS): a refusal depends only on the class's own analysis and the round's snapshot; the report's
+  lists are sorted. The runtime's and javac's builds have no header or members failure, so their translations do not
+  change; the embedded sources do (arbace/classes/analyze.ae and arbace/j2g/ are in `gate_key`), so the gate's builds
+  rerun. Java's compiled level (`bin/java-check`, `:j2g-unresolved` among its refusal classes) may move: a test refused
+  before for a method naming an unresolved class now builds, the method throwing when called; its record is the next
+  full run's.
+- Tests: `bin/j2g-unit` on the gate's executable at next's key (`.tmp/gate-exe/e53a84f31395854525eb/amd64/arbace`): before
+  269 pass, 7 FAIL (the known type-annotations row and the six invokers checks); after 280 pass, the same 7 FAIL. New
+  `test-refuse-method` over the fixture test/j2g/unit/refusemethod (`p.Viz`, members naming `javax.nonesuch.Frame`; `p.Tpl`,
+  whose `inspect` creates Viz and whose `viewer` returns an anonymous class whose field initializer creates Viz, both
+  refused alone, the anonymous class failed with viewer, the rest analyzed, inspect's Go body the J2g_Missing panic with
+  the message, the control `twice` translated; the controls `p.Holds`, a constructor creating Viz, and `p.Typo`, a method
+  failing at an unknown local, refused whole as before). `test-unresolved-world` and `test-analyze-only` updated: their
+  fixture's `p.User`, whose `use` creates the unresolved `p.Holder`, is now translated with `use` refused alone (JCS69
+  (b)'s cause stays in the class failures for the classes still refused).
+- A reproducer outside the fixtures (in the worktree's `.tmp/repro/refmeth`, a `--build-program` layout: `rm.Viz` naming
+  `javax.nonesuch.Frame`, `rm.Tpl` with `render()` and `inspect()` doing `new Viz(...)`, `rm.Main` calling render then
+  inspect in a try): `bin/j2g --analyze-only --jdk jdk/forms --input .tmp/repro/refmeth/java` on the gate's executable at
+  next's key, with the checkout's analyzer (RT.toolSource's `arbace/classes/`): 7,789 classes in 622 s (235 CPU minutes, about
+  2.3 GB), `1 failures, 1 methods refused alone`: `rm/Viz` (members) and `rm/Tpl.inspect()Ljava/lang/Object;: No accessible
+  constructor of rm.Viz (line 7)`; Tpl not refused. Before the change the same shape refuses the class (the unit fixture's
+  `p.User`, passing `unresolved: User's failure names Holder's cause` on next). The program was not built and run here (a
+  whole-program j2g and Go build, about 20 GiB, with the heavy lock's slots taken): the Ghidra job's rerun is the end-to-end
+  check.
+
+## 2026-12-01 — j2g-method-refuse-1201 merged into next: its end-to-end proof on the Ghidra demo's ANTLR job
+
+The Ghidra demo's job 2 (`bin/antlr-g1 build run judge`, ANTLR 3.5.2's Tool with StringTemplate 4.0.8 built as a program) was
+rerun on 4bd6aaa95. The worktree was `.tmp/worktrees/ghidra-j2g-1201`, on next's gate build e53a84f3 as `ARBACE_PROGRAM_BASE` and
+main's javac tool 3cd222ed; the script was `.tmp/goal/ghidra-slots/job2-fix-1201.sh` and its logs are in
+`.tmp/goal/ghidra-slots/runs/1201-job2/`.
+- The build passed in 4,664 s, under the lock at 24 GiB.
+- The run passed: 31 files in 6 s. Before the fix the run failed, because j2g refused `org.stringtemplate.v4.ST` whole for one
+  method's `STViz`. Now that method alone throws, and the tool runs through the 10 grammars.
+- The judge found 12 of the 30 files equal to the JDK run's (the date masked).
+
+The 18 that differ, compared with the JDK run's output in the demo's `work/g1/antlr/gen`, differ in two ways, neither from this
+branch:
+- The header's version: `// $ANTLR 3.x` where the JDK writes `3.5.2`. `org.antlr.Tool` takes it from
+  `Tool.class.getPackage().getImplementationVersion()`, which on the JVM is the binary jar's manifest (`Implementation-Version:
+  3.5.2`). jrt makes a class's `Package` with its name alone. The generic machinery (a jar's manifest attributes for the packages
+  it defines, as the JDK's class path loader does) is being built on `jar-manifest-1201`.
+- The order of identity-hashed sets. `// elements: ...` comments list a `HashSet<GrammarAST>` (DefineGrammarItemsWalker's
+  `rewriteRefsDeep`; GrammarAST's `hashCode` is its token's, and antlr-runtime's `CommonToken` does not override `Object.hashCode`).
+  `SleighParser.java`'s and `SleighParser_SemanticParser.java`'s delegated-rule methods come in the order of a set of rules too. The
+  JDK's order is HotSpot's identity hashes (a thread-local xor-shift), which Java leaves unspecified and Arbace does not reproduce.
+  Every such difference is a permutation of the same lines. How the demo judges it is the user's to decide.
+
+The merge moves `gate_key`: arbace/j2g is in it, as is analyze.ae's hook. Java's compiled level's records (rows with
+`:j2g-unresolved`) may shift at the next full run. j2g-unit passed 280 with the 7 pre-existing failures (the branch's own run).
