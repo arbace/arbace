@@ -26241,3 +26241,20 @@ two regressions; both examined at the line's head da8a87d8f in .tmp/worktrees/q6
    (`..4fromCs4mnquxVp34G_6errors`, rustc's); a call-site symbol fact, a separate cause, not fixed here.
 
 No gate; nothing recorded; the VM has no rsi std build (no pinned rustc), so the runs themselves are the host's.
+
+## 2026-12-01 — errors.rs's undefined `<Box<dyn Error + Send + Sync> as From<&str>>::from` (queue 600r, VM)
+
+The synthetic errors.rs faulted (139): main's call named alloc's #[inline] `{impl#19}::from` without the instantiating crate,
+while the module defines rustc's local copy `..4fromCs4mnquxVp34G_6errors` (the record's body). Cause: mono's attrs-of
+answered `:known false` for every method of alloc's `impl .. for Box<dyn Error + Send + Sync + 'a>`: ext-attrs finds an impl
+in the sources by its header's names, and std's interface's header (si-header-names) wrote `Box<.., Global>` (the defaulted
+allocator) and dropped the trait object's auto traits, while the source header names Send and Sync and no Global. So
+cross-crate-inlinable? was false, may-conflict? false, and the call's symbol had no crate suffix. Fix (2891c5fea, mono.ae):
+si-header-names gives two sets, the interface's header with dyn's auto traits and the same with each ADT's trailing arguments
+equal to their declared defaults left out (elide-default-args); an impl fits when its source names equal either. Checked by
+evaluating attrs-of over alloc::boxed::convert's {impl#16..21}::from (before: all unknown; after: known, #17 and #19
+`inline`, as the source). No impl that matched before can stop matching (the full set is still one of the two; the auto
+traits are added only for headers with a dyn that names them, which the source always spells). Considered: special-casing
+Global, or matching by subset; both looser than rustc's header. 600e's 8d9659e40 / d964caad5 (upstream-symbol's
+LIB_UNIT_UPSTREAM_DEFS branch, inline(never) only) read the same attrs-of and are untouched by this; at the merge they compose
+(upstream-symbol first, then the suffix decision, now with the attributes known).
