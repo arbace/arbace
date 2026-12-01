@@ -1444,6 +1444,34 @@
                    (when (= nm "derive") (lasts ts))))
                attrs)))
 
+(defn- macro-body-derives
+  "queue 600g: the traits the `#[derive(..)]` attributes name (each path's last segment) on the struct, enum or union SN that
+  a macro call among ITEMS declares at its body's top level (`s! { .. #[derive(Default)] #[cfg(..)] pub struct timespec {..}
+  .. }`): the attributes and visibility right before `struct SN` in the call's tokens; #{} when none"
+  [items ^String sn]
+  (let [ident (fn [t] (let [k (tok-kind t)] (when (and (seq? k) (= 'Ident (first k))) (second k))))
+        delim? (fn [t d] (and (seq? t) (= 'Delimited (first t)) (= d (nth t 3 nil))))
+        inner (fn [t] (vec (second (nth t 4))))]
+    (set (for [it items
+               :when (= 'MacCall (item-kind it))
+               :let [ts (vec (second (fget (fget (second (fget it :kind)) :args) :tokens)))]
+               i (range 1 (dec (count ts)))
+               :when (and (#{"struct" "enum" "union"} (ident (nth ts i))) (= sn (ident (nth ts (inc i)))))
+               ;; back over `pub`, `pub(..)` and the `#[..]` attributes before the keyword
+               :let [j (let [j (dec i) j (if (and (delim? (nth ts j) 'Parenthesis) (pos? j) (= "pub" (ident (nth ts (dec j))))) (dec j) j)]
+                         (if (= "pub" (ident (nth ts j))) (dec j) j))]
+               a (loop [j j acc []]
+                   (if (and (pos? j) (delim? (nth ts j) 'Bracket) (= 'Pound (tok-kind (nth ts (dec j)))))
+                     (recur (- j 2) (conj acc (inner (nth ts j))))
+                     acc))
+               :when (= "derive" (ident (first a)))
+               :let [args (second a)]
+               :when (delim? args 'Parenthesis)
+               t (inner args)
+               :let [n (ident t)]
+               :when n]
+           n))))
+
 (defn- derive-attrs
   "C6-4 (rust-c6c): the attributes of a builtin derive's method MNAME of the impl IP, which the file's ITEMS do not hold as an
   item: the impl's trait (std's interface) derived on its self type's definition in ITEMS (`#[derive(Clone)] pub struct
@@ -1454,9 +1482,13 @@
     (let [tr (:trait m) tn (when (and (seq? tr) (string? (second tr))) (c/path-name (second tr)))
           self (:self m) sn (when (and (seq? self) (= 'adt (first self)) (string? (second self))) (c/path-name (second self)))]
       (when (and tn sn (contains? (get derive-methods tn) mname)
-                 (some (fn [it] (and (#{'Struct 'Enum 'Union} (item-kind it)) (= sn (item-name it)) (attr-cfg-ok? it)
-                                     (contains? (derives-of (fget it :attrs)) tn)))
-                       items))
+                 (or (some (fn [it] (and (#{'Struct 'Enum 'Union} (item-kind it)) (= sn (item-name it)) (attr-cfg-ok? it)
+                                         (contains? (derives-of (fget it :attrs)) tn)))
+                           items)
+                     ;; (queue 600g: a definition inside a macro call's body, libc's `s! { #[derive(Default)] pub struct timespec
+                     ;; {..} }`: the derives written on it in the call's tokens; `<timespec as Default>::default` an `#[inline]`
+                     ;; copy with std's instantiating crate, as std's IR names it)
+                     (contains? (macro-body-derives items sn) tn)))
         ["inline"]))))
 
 (declare lib-crate-root)
