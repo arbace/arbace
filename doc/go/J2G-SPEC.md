@@ -998,6 +998,14 @@ by its binary name after `Cut_` (`javax.swing.Timer` beside `java.util.Timer` is
 index `model/taken-go-names`): its `C_class` and member table never meet the world class's, and a class literal of it
 never names the other class. A cut class whose name no class of the world has keeps its simple name.
 
+**A cut class's supertypes as its package sees them** (2026-12-01): a cut class's `C_class` names its superclass and
+superinterfaces in the world as code of its Go package does (`jrt.EventListener_class` from `arbace/lang`, where a
+`--program`'s own cut classes are: the Ghidra demo's `docking.DockableComponent`), and one with no Class object there (jrt's
+hand-written class without one, a class of `arbace/lang` named from jrt) stands for its own supertypes, as one outside the
+world does (`arbace.j2g.out/cut-forms`, through `cut-type-expr`). A dynamic class's slot result of a type outside the world
+(`java.awt.Component`, Go's `any`) is the slot's value itself, of an array of one `jrt.As[*jrt.RefArray]`, and of jrt's
+hand-written class without a `C_Cast` `jrt.As[T]` (`arbace.j2g.dyn/convert-result`).
+
 **Package-private methods across packages.** A package-private method is not overridden by a
 method of a subclass in another package (JVMS 5.4.5); with the same Go name it would be. When
 the closed world has such a pair, j2g appends `_pp_` and the Go package's name to the
@@ -1256,7 +1264,12 @@ static type is `C` have that Go type. It lists:
 - every virtual method of `C` (its own and inherited, abstract or not: the instance methods
   that are not private, static or constructors), by their mangled names;
 - the superclass's interface, embedded (`jrt.Object_I` at the root), and the interfaces `C`
-  implements.
+  implements. A superclass of jrt's hand-written with no `S_I` (a leaf of jrt's, its values `*S`:
+  `java.util.concurrent.locks.ReentrantLock`, which Guava's `MapMakerInternalMap.Segment` extends and
+  subclasses, 2026-12-01) gives its virtual methods instead, those its Go struct has (promoted from the
+  embedded `S`) and no interface of `C` declares, then its own superclass's interface
+  (`arbace.j2g.decls/super-iface-elems`). A value of `C` converted to `S` itself is not `*S` (jrt.As
+  fails at run time): such a conversion stays unsupported, as for a leaf subclass of `S`.
 
 A **leaf class** (no subclass in the closed world) needs no such interface: its values are
 `*C`, its virtual methods are Go methods on `*C`, and calls on them are direct and inlinable.

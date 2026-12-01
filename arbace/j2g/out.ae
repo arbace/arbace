@@ -1624,17 +1624,27 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                       (when-not (or iface (nm/compiled-pkg? pkg))
                         [(list (m/jrt-sym pkg "RegisterGoType") cls-sym (list (list 'inst 'reflect/TypeFor (symbol g))))]))))])))))))
 
+(declare cut-type-expr)
+
 (defn cut-forms
   "Class objects of classes outside the closed world that code names (class literals):
   registered by name only, so that Class.forName finds them and nothing is their instance
-  (\"cut\" classes, J2G-SPEC §4.1)."
-  [pkg classes]
+  (\"cut\" classes, J2G-SPEC §4.1). cuts: every cut class of the program (cut-type-expr's)."
+  ([pkg classes] (cut-forms pkg (set classes) classes))
+  ([pkg cuts classes]
+  ;; the world's classes named as package pkg sees them (jrt.EventListener_class from arbace/lang: a
+  ;; --program's cut classes of its own packages over the world's types, the Ghidra demo's sleighcompile,
+  ;; 2026-12-01), which c/class-val gives only inside a function's state (c/*f*'s :pkg); one with no Class
+  ;; object there (jrt's hand-written class without one, a class of arbace/lang named from jrt) stands for
+  ;; its own supertypes, as one outside the world does
+  (let [cls (fn [i] (when (m/in-world? i) (cut-type-expr pkg cuts (str "L" i ";"))))]
+  (doall
   (for [n (sort classes)
         ;; its superinterfaces in the world, one outside standing for its own (as a class's ifaces
         ;; above): an annotation type's java.lang.annotation.Annotation, so that
         ;; Class.forName("java.lang.SuppressWarnings").asSubclass(Annotation.class) holds (JCS51's
         ;; TestElementsAnnotatedWith; queue 575)
-        :let [is (distinct (mapcat (fn up [i] (if (m/in-world? i) [i] (mapcat up (:interfaces (env/info i)))))
+        :let [is (distinct (mapcat (fn up [i] (if (cls i) [i] (mapcat up (:interfaces (env/info i)))))
                                    (:interfaces (env/info n))))
               ;; an annotation type is one (Class.isAnnotation: RoundEnvironment.getElementsAnnotatedWith's check)
               ann (some-> (:flags (env/info n)) (bit-and 0x2000) pos?)]]
@@ -1653,15 +1663,15 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                              (let [sup (loop [s (:super (env/info n))]
                                                          (cond (nil? s) nil
                                                                (= s "java/lang/Object") nil
-                                                               (m/in-world? s) s
+                                                               (cls s) s
                                                                :else (recur (:super (env/info s)))))]
                                                (if sup
-                                                 (c/class-val (str "L" sup ";"))
+                                                 (cls sup)
                                                  (m/jrt-sym pkg "Object_class"))))]
                                    (when (seq is)
                                      [:Interfaces (apply list 'lit (list 'slice (list '* (m/jrt-sym pkg "Class")))
-                                                         (map #(c/class-val (str "L" % ";")) is))])
-                                   [:Go (str (nm/pkg-path pkg) "." (m/go-name n) " (cut)")])))))))
+                                                         (map cls is))])
+                                   [:Go (str (nm/pkg-path pkg) "." (m/go-name n) " (cut)")]))))))))))
 
 (defn support-table-forms
   "The member table entries of jrt's statics and methods that j2g writes (J2G-NOTES.md, phase

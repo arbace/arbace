@@ -189,11 +189,43 @@
       (m/jrt-sym pkg "Object")
       (m/class-sym pkg s))))
 
-(defn super-iface-type [pkg n]
-  (let [s (:super (a/decl n))]
-    (if (or (nil? s) (= s "java/lang/Object"))
-      (m/jrt-sym pkg "Object_I")
-      (m/class-sym pkg s "_I"))))
+(defn hw-leaf?
+  "Is n jrt's hand-written class with no class interface N_I (its values *N: m/leaf?), which a translated
+  class may still extend (java.util.concurrent.locks.ReentrantLock: Guava's MapMakerInternalMap.Segment)?"
+  [n]
+  (and (some? n) (not= n "java/lang/Object") (m/hand-written? n) (not (m/interface? n))
+       (not (contains? (:types (:jrt m/*w*)) (str (m/go-name n) "_I")))))
+
+(declare iface-method-elem interface-closure)
+
+(defn super-iface-elems
+  "The elements of translated non-leaf class n's interface N_I that its superclass gives: the superclass's
+  interface S_I embedded (jrt.Object_I at the root). A superclass of jrt's hand-written with no S_I (hw-leaf?:
+  the Ghidra demo's sleighcompile, 2026-12-01, Guava's MapMakerInternalMap.Segment over ReentrantLock, whose
+  jrt.ReentrantLock_I does not exist) gives its methods instead, those of its instance methods the struct
+  has in Go (a promoted method of the embedded struct), the interfaces n implements not declaring them
+  (they are embedded already), then its own superclass's elements likewise. own: the method names n's
+  interface declares itself (an override), left out here."
+  [pkg n own]
+  (let [ifaces (interface-closure n)
+        in-iface? (fn [mm] (some (fn [j] (some #(and (= (:name mm) (:name %)) (= (:desc mm) (:desc %)))
+                                                (:methods (env/info j))))
+                                 ifaces))]
+    (loop [s (:super (a/decl n)) acc [] seen (set own)]
+      (if (hw-leaf? s)
+        (let [ms (jrt/struct-methods (:jrt m/*w*) (m/go-name s))
+              es (for [mm (:methods (env/info s))
+                       :when (m/virtual-member? mm)
+                       :when (not (m/object-keys [(:name mm) (:desc mm)]))
+                       :when (m/mdesc-in-world? (:desc mm))
+                       :when (not (in-iface? mm))
+                       :let [e (iface-method-elem pkg mm s)]
+                       :when (contains? ms (name (first e)))]
+                   e)
+              es (vals (into (sorted-map) (for [e es :when (not (seen (name (first e))))] [(name (first e)) e])))]
+          (recur (:super (env/info s)) (into acc es) (into seen (map #(name (first %)) es))))
+        (cons (if (or (nil? s) (= s "java/lang/Object")) (m/jrt-sym pkg "Object_I") (m/class-sym pkg s "_I"))
+              acc)))))
 
 (defn field-go-type
   "The Go type of a field, atomic for a volatile one (§8.2)."
@@ -1079,15 +1111,18 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
                               [(tag 'j2g_pad '(array 8 byte))]
                               fs))))]
             (when-not leaf
-              [(list 'go/type (symbol (str g "_I"))
-                     (apply list 'interface (super-iface-type pkg n)
-                            (concat
-                              (for [s (interface-closure n)] (m/class-sym pkg s))
-                              [(list (symbol (str "Self_" g)) (with-meta [] {:tag (list '* (symbol g))}))]
-                              (for [mm methods
-                                    :when (m/virtual-member? mm)
-                                    :when (not (m/object-keys [(:name mm) (:desc mm)]))]
-                                (iface-method-elem pkg mm n)))))
+              [(let [own (for [mm methods
+                               :when (m/virtual-member? mm)
+                               :when (not (m/object-keys [(:name mm) (:desc mm)]))]
+                           (iface-method-elem pkg mm n))
+                     [sup & sup-ms] (super-iface-elems pkg n (map #(name (first %)) own))]
+                 (list 'go/type (symbol (str g "_I"))
+                       (apply list 'interface sup
+                              (concat
+                                (for [s (interface-closure n)] (m/class-sym pkg s))
+                                [(list (symbol (str "Self_" g)) (with-meta [] {:tag (list '* (symbol g))}))]
+                                sup-ms
+                                own))))
                (list 'go/method (symbol (str "Self_" g)) (with-meta [(tag 't (list '* (symbol g)))] {:tag (list '* (symbol g))}) 't)])
             (for [j (markers n)
                   :when (not (code-iface? j))]
