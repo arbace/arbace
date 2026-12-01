@@ -29522,3 +29522,21 @@ prefix JSS was free (`git grep -E '\bJSS[0-9]'` on mac/next: nothing).
   needing approval: test262 at one commit, TypeScript's test cases or typescript-go's testdata, `webgpu.idl` and a webgpu-samples
   subset, the UCD 17.0 files if needed, Bun's repository at a tag; optionally engine262 and gpuweb/cts; for the oracle tier only,
   Chromium with SwiftShader (apk), a bun release binary, and optionally esbuild, typescript, deno and quickjs-ng (apk).
+
+## 2026-12-01 — The user's decisions of the evening: new crops, the Ghidra Lock, a gate after the Ghidra jobs, two old branches
+
+- New crops: "For new crops only MLIR, RISCV, JS and one more are in my mind, all parked now. The one more is JVM .class format.
+  We already have javac, while ../alliin/ has its reverse ... But all these go behind /goal and ghidra for sure." The RISC-V and
+  JavaScript surveys are merged into next (docs only, no key moved; their decisions stay open), and doc/AGENDA.md gains a line for
+  `.class`. `/root/alliin` was read, not changed. It is a reduced Vineflower derivative (Apache-2.0): a decompiler from class files
+  to `.java` (and `.clj` for Clojure's AOT output) at a self-decompilation fixpoint with javac renamed as its recompiler. Over nine
+  JDK modules, 9,862 classes decompile and recompile to the same code, and 9,499 of them are byte-identical. That round trip is
+  the shape a `.class` crop's read and print cells would take.
+- `ghidra.util.Lock` (over jrt's `ReentrantReadWriteLock`, which has no constructor a subclass can call): left until a Ghidra job
+  reaches it. j2g-cut-iface-1201 makes the program compile; a Lock constructed at run time throws. The constructor in jrt would
+  move the runtime key and rebuild everything, so it waits for a run that needs it.
+- An essential gate on next after the Ghidra demo's jobs 3 and 4 have released the lock, then main fast-forwarded and pushed
+  (the gate policy: a consolidation gate never holds main).
+- mac/541-hs-eval (fd0eac0ed, 11-23, one commit: Haskell eval's four deferred rows on the own libraries) and mac/py-load-1127
+  (f64d5bdc9, 11-27, three commits: pyctypes running C on a thread's own stack): checked against next, then merged where next
+  lacks their effect, else deleted (their SHAs in the restore list).
