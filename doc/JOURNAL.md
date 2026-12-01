@@ -28806,3 +28806,51 @@ doc/classes/JAVA-FRONTEND-SURVEY.md's last section), at `mac/post-gate-1130` 947
   stays as the oracle tier's step, as oracle-go-jvm. Open for the user: RJS1 (which option), RJS2 (a forms change without a
   JVM run: fail the full gate or warn), RJS3 (B on the interpreter or on j2g's program). Nothing measured beyond the store, the
   logs and file counts (an essential gate ran on the host).
+
+## 2026-12-01 — MLIR as a crop: a survey (mlir-survey-1201)
+
+The user's request of 2026-12-01 (through the main session): a design document, no implementation, for MLIR (LLVM's
+Multi-Level Intermediate Representation) as a new crop. Written as doc/mlir/MLIR-SURVEY.md on branch `mlir-survey-1201` from
+`mac/next` 7ee3e80f4, with one AGENDA line under "Open". Nothing under `arbace/`, `go/`, `bin/`, `tools/` or `test/` changed;
+no Arbace executable built or run, no lock, nothing installed or downloaded.
+
+- Sources: `llvm-project-23.1.5.src.tar.xz` (test/cpp/corpora.edn's `:llvmorg-23.1.5`, commit 392dfff97d29, SHA-256
+  fb50b1ea...), its `mlir/` extracted into the worktree's `.tmp/mlir/` with `llvm/lib/FileCheck`, `llvm/test/FileCheck`,
+  FileCheck.rst and ProgRef.rst: LangRef.md, BytecodeFormat.md, DefiningDialects/, the ODS `.td` of `mlir/include`,
+  `lib/AsmParser`, `lib/IR/{AsmPrinter,Diagnostics,Verifier,Dominance}.cpp`, `lib/Bytecode`, `lib/ExecutionEngine`,
+  `tools/mlir-tblgen`, `tools/mlir-linalg-ods-gen`, `test/` counted. The host's llvm-tblgen 23.1.6 `--dump-json` over the 336
+  `.td` (308 read alone) for the op counts. Sourcegraph (anonymous, read only): the file lists of openxla/xla's
+  `xla/mlir/tools/mlir_interpreter/dialects/` and xdslproject/xdsl's `xdsl/interpreters/`. marmot
+  (github.com/Gaurav-Gosain/marmot at 2b5f8386, no LICENSE: cited only), read in the main session's clone at the coordinator's
+  pointer.
+- Numbers: mlir/test 2,937 `.mlir` files, 6,430 RUN lines, 167,633 CHECK lines, about 21,100 sections (19,546 split + 1,573
+  unsplit files); kinds (approximate) pass 1,261, pass+diagnostics 367, translation 509, execution 243, parse-and-print 188,
+  diagnostics 176; 8,798 expected-* lines; the core tier 1,136 files, 9,337 sections; 117 portable core CPU programs, 104 sparse,
+  23 mlir-runner; Target/LLVMIR 332 export RUN lines and 67 import `.ll`; 34 `.mlirbc`; ODS 2,607 ops, 2,354 declarative
+  formats, 131 custom C++, 122 generic; the core 599 ops (461, 46, 92), 148 C++ verifiers, 229 folders; 2,042 distinct CPreds;
+  100 `custom<>` directives (22 core); FileCheck 3,689 lines, its tests 90 files and 1,410 RUN lines.
+- Recommended path: repr/mlir (generic IR as forms, `:full` byte for byte) with custom syntax from ODS read by Arbace's
+  TableGen (moved to a shared `arbace.tablegen`) and a declarative-format engine, hand ports for the C++ parsers, verifiers
+  and predicates; a whole port of FileCheck as the shared `arbace.filecheck` and a lit RUN-line interpreter as the judges
+  (own verdicts: CHECK lines, expected-* directives, `.mlirbc` bytes); mliri, a Go-forms light driver interpreting the
+  programs at their own level (XLA's and xDSL's interpreters as references), judged by the integration tests' CHECK lines;
+  the llvm dialect translated to LLVM forms for llvmi; AOT by m2g (generated from mliri's cases, as w2g), MLIR's lowering
+  pipeline an optional ML13. Independence 1 on every stage; an oracle mlir-opt built from the tarball is estimated (4-6 CPU-h,
+  24-30 GiB at -j12, 10-15 GB of disk, cmake and samurai), not built.
+- Alternatives weighed: an ODS-free hand grammar; llvm-tblgen's JSON committed (0.5); the pass tests in eval through a pass
+  port; interpreting after the test's pipeline; MLIR's C++ through Arbace's C++ crop (out of reach).
+- Plan ML1-ML11, about 62-105 working days (read and print ML1-ML7 37-62); ML12 sparse, ML13 lowering, ML14 the oracle build
+  optional. Open for the user: MLS1-MLS22, first MLS1-MLS3 (the row; MLS2 (a): enter cells.edn and crops.edn only at ML11, so
+  the standing goal of 100 on every crop stays met; the tiered scope), MLS4-MLS6 (forms, ODS, the shared TableGen), MLS8 (the
+  shared FileCheck), MLS10, MLS11, MLS13 (eval's scope, mliri's route, AOT), MLS18 (the oracle build: not now).
+
+## 2026-12-01: MLIR parked: the user's decisions on the survey
+
+The user decided on doc/mlir/MLIR-SURVEY.md's first proposals (asked with the survey's recommendations as the defaults):
+MLS1 (a), MLIR its own crop `:mlir` with its own REAP row (not part of LLVM IR's row, not a tool without a row); MLS2 (a), it
+enters `test/reap/cells.edn` and `test/crops/crops.edn` only at ML11, when its four cells are checked with none failing, so the
+standing goal (100 on every listed crop) is not lowered by a building row (the alternatives: a visible 0 from ML1, or a
+`:status :building` outside the goal's mean); MLS18 (b), no mlir-opt/mlir-translate/mlir-runner built from the pinned tarball
+now (not "never"). Asked when ML1 should start (after the goal, now with light agents, or parked), the user chose to park it:
+no start date. The other proposals (MLS3-MLS17, MLS19-MLS22) stay open, recorded as the survey's recommendations, to decide
+when MLIR is unparked. The survey's head and doc/AGENDA.md's line say so.
