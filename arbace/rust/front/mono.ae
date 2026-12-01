@@ -1372,16 +1372,36 @@
           (let [nm (when (seq? id) (second id))] (when (and (string? nm) (not (str/starts-with? nm "'"))) (.add acc nm))))))
     (set acc)))
 
+(defn- elide-default-args
+  "queue 600r: an interface type with each ADT's trailing arguments equal to their declared defaults left out, as a source
+  header writes it (`Box<dyn Error + Send + Sync + 'a>`, whose interface type is `Box<.., Global>`)"
+  [t]
+  (cond
+    (and (seq? t) (= "adt" (str (first t))) (vector? (nth t 2 nil)))
+    (let [gs (vec (:generics (get (:adts c/*si*) (second t))))   ; lifetimes too: an argument list holds them first
+          as (mapv elide-default-args (nth t 2))
+          as (loop [as as]
+               (let [i (dec (count as)) g (get gs i)]
+                 (if (and (>= i 0) (seq? g) (#{"type" "const"} (str (first g))) (> (count g) 2) (= (peek as) (elide-default-args (nth g 2)))) (recur (pop as)) as)))]
+      (apply list (first t) (second t) as (drop 3 t)))
+    (seq? t) (apply list (map elide-default-args t))
+    (vector? t) (mapv elide-default-args t)
+    :else t))
+
 (defn- si-header-names
   "RF14: the same names in std's interface's header of the impl IP (each ADT's and the trait's last segment, the primitives',
-  the parameters')"
+  the parameters'); queue 600r: a trait object's auto traits too (the source's `dyn Error + Send + Sync` names them), and
+  the set again with the ADTs' defaulted trailing arguments left out (elide-default-args), the source's usual spelling: a
+  set of both sets"
   [ip]
   (when-let [m (get (:impls c/*si*) ip)]
+    (set (for [ts [[(:self m) (:trait m)] (elide-default-args [(:self m) (:trait m)])]]
     (let [acc (java.util.HashSet.)]
-      (doseq [x (tree-seq coll? seq [(:self m) (:trait m)])]
+      (doseq [x (tree-seq coll? seq ts)]
         (when (seq? x)
           (case (str (first x))
             ("adt" "trait") (.add acc (c/path-name (second x)))
+            "dyn" (doseq [a (nth x 3 nil) :when (string? a)] (.add acc (c/path-name a)))
             "prim" (.add acc (str (second x)))
             ;; rust-host-1129 (C3): a const parameter too (`impl<T, const N: usize> Mask<T, N>`: the source's `N` is a path,
             ;; which src-header-names counts), else no impl with one fits and its methods' attributes are unknown
@@ -1389,7 +1409,7 @@
             "ref" (.add acc (if (true? (nth x 2)) "&mut" "&"))
             "ptr" (.add acc "*") "slice" (.add acc "[]") "array" (.add acc "[;]") "tuple" (.add acc "()")
             nil)))
-      (set acc))))
+      (set acc))))))
 
 (declare attr-cfg-ok?)
 ;; C6-4 (rust-c6c): rustc_builtin_macros' deriving gives each method it writes `#[inline]` (clone, eq, partial_cmp, cmp, hash,
@@ -1462,7 +1482,7 @@
                               ;; RF14: the impl named by its header (std's interface's) where the file's order is not rustc's
                               ;; disambiguators' (cfg'd or macro-made impls before it)
                               want (si-header-names (str/join "::" (butlast (str/split p #"::"))))
-                              fits? (fn [im] (or (nil? want) (= want (src-header-names im))))
+                              fits? (fn [im] (or (nil? want) (contains? want (src-header-names im))))
                               by-header (when want
                                           (let [hs (for [im (filter #(= 'Impl (item-kind %)) items)
                                                          :when (fits? im)
