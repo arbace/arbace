@@ -29540,3 +29540,17 @@ prefix JSS was free (`git grep -E '\bJSS[0-9]'` on mac/next: nothing).
 - mac/541-hs-eval (fd0eac0ed, 11-23, one commit: Haskell eval's four deferred rows on the own libraries) and mac/py-load-1127
   (f64d5bdc9, 11-27, three commits: pyctypes running C on a thread's own stack): checked against next, then merged where next
   lacks their effect, else deleted (their SHAs in the restore list).
+
+## 2026-12-01 — mac/541-hs-eval and mac/py-load-1127 checked against next: both superseded, deleted
+
+Both branches were checked against next 25d01999c, as the user decided this evening. Neither was merged; both were deleted from
+mac, and their SHAs are in the main checkout's `.tmp/keep/deleted-branches-1201.txt`.
+- 541-hs-eval (fd0eac0ed): its effect is on next in a better form. `c95f0a2c5` ("Haskell at 100: unpack_sums_6 n/a as a fragile
+  timing test, secretary passes at its cap, eval 952/0/0") came in through the merge of smalls2-1123 (`e29d8c162`).
+  `test/haskell/check-hsi-own.edn` holds eff/VS, secretary and T23071 as passes, and `divergences-own.edn` classes unpack_sums_6
+  `:fragile-timing`. The branch's own version would give eval 951/0/0 with a `:fragile-own` class. `git cherry` lists the commit
+  only because it was rewritten.
+- py-load-1127 (f64d5bdc9): each non-main Python thread's own C stack is on next as `678975e2a` (py-regress-1127: the entry state
+  swapped at the GIL's hand-off, the same `_pickle` segfault) and `de740ca45` (py-cthreads-1127: a pool, released at the thread's
+  outermost entry). The branch's test_datetime limit of 900 s is on next as `1939a8916`. Its merge 4c17d8cc2's three parents
+  (120b1b912, py-footprint a84296be9, py-timeouts 63f8cc0fb) are all ancestors of next.
