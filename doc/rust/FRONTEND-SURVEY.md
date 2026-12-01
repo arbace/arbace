@@ -7405,3 +7405,33 @@ Slice 18's first changes (after the measure, not in its numbers), each probed:
   FnMut(char) -> bool`; with the environment alone core's {impl#26}::next_match and {impl#29}::into_searcher lost their callees
   at the merge (600c's report). Their bodies are now byte for byte 600c's line's; gimli's read_null_terminated_slice
   (ba125a5e9's case, `self.find(0)` is Reader::find) is unchanged up to region numbering.
+
+### Slice 18: std measured after the second merge (queue 600)
+
+On 1fe7a9e20, the slice 18 merge line: 600c's 7b253c0de (slices 18c-19c), 600g's 9d8daa282 (18g) and 600e's 922678834
+(17e-18e) merged, then slice 17's 3e68956a3 with its three fixes (5bc4ba507, 13805c2d5, ee2c88449). The caches first: core's
+158 entries that differed beyond numbers from all three side lines' caches dropped and re-exported (core --add), with the
+coordinator's 15 keys of 600c's slices (Lemire's fast paths, Float's and {impl#4}'s constants, bstr's three, Layout's
+extend/pad_to_align) added to core's list first; std, alloc, gimli, object and addr2line exported whole, none refused (alloc
+with raw_vec {impl#2}'s MIN_NON_ZERO_CAP).
+
+Rounds (s18/go.sh, the union targets, unlocked, cap 12): built 6,432, 6,433; no new std key at round 2 (core --add 1 body
+in round 1).
+
+| std | slice 17 | slice 18 |
+|---|---|---|
+| L2 equal | 6,182 of 6,413 | 6,239 of 6,437 |
+| L2 differ / refused | 189 / 42 | 161 / 37 |
+| items equal | 357 of 385 | 362 of 385 |
+| items differ / refused / no-symbol | 17 / 10 / 1 | 14 / 8 / 1 |
+| own defines (own tree) | 8,436 | 8,498 |
+| abort.rs rustc's of 8,935 (std's) | 1,134 (312) | 1,095 (273) |
+| eval/std.rs rustc's of 9,651 (std's) | 1,626 (313) | 1,587 (274) |
+| eval/threads.rs rustc's of 9,383 (std's) | 1,191 (339) | 1,138 (286) |
+
+No equal row of slice 17's compare (L2 or item) was lost, so no loss to classify by merge side. Slice 18's fixes show:
+Metadata's file_type and len are equal items (refused at slice 17), as_raw_fd an equal L2 callee; core's
+str::pattern simd_contains and three alloc spec_from_iter_nested from_iter instances are no longer refused. The crossed
+control differs; own reads back equal and both its controls differ; own-std: 74 cases, none all own. inline-keys --record:
+std +1 (fs {impl#5}'s as_inner), core +16 (the coordinator's 15 and core_simd's vector LEN), alloc +1 (MIN_NON_ZERO_CAP);
+addr2line, gimli and object unchanged. 600g's slice 19g keys were all in the caches' lists already.

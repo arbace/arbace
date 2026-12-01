@@ -26552,3 +26552,21 @@ worktree's files symlinked, the patched ones copied, so the running rounds read 
   `self.find(0)` still needs the strictness, and its body is unchanged up to region numbers.
 Probed after the commits on this worktree: std's three keys and core's two build (core's bodies byte for byte 600c's line's).
 Not remeasured (slice 18). Shared files: typeck.ae (13805c2d5, ee2c88449); alloc_check.ae is not on the shared list.
+
+## 2026-12-01 — Rust C6: slice 18, std measured after the second merge (queue 600, VM)
+
+What was done: on 1fe7a9e20 (600c's 7b253c0de, 600g's 9d8daa282 and 600e's 922678834 merged, then slice 17's 3e68956a3 with
+its three fixes), the caches regenerated for the merged code: core's 158 entries that differed beyond numbers from all three
+side lines' caches dropped and re-exported with the coordinator's 15 keys of 600c's slices; std, alloc, gimli, object and
+addr2line exported whole (none refused). Then std's rounds on the union targets, cap 12, unlocked: they converged at round 2
+(6,432 -> 6,433 built). One compare, one check run (own, own-std, the three closures).
+
+Numbers: std's L2 6,182/6,413 -> 6,239/6,437 equal (differs 189 -> 161, refused 42 -> 37), items 357 -> 362 of 385; own
+8,436 -> 8,498 own defines; abort.rs 1,134 -> 1,095 rustc's of 8,935 (std 312 -> 273); eval/std.rs 1,626 -> 1,587 of 9,651
+(std 313 -> 274); eval/threads.rs 1,191 -> 1,138 of 9,383 (std 339 -> 286). No equal row of slice 17 was lost (the equal rows
+taken from the lib-unit compare log, as slice 17's; the rounds' own copy filters the item-equal lines out, so it cannot be
+used for that). Slice 18's fixes are in: Metadata's file_type and len equal, as_raw_fd an equal L2 callee. The crossed control
+differs, own reads back equal with both controls differing, own-std has no case all own. inline-keys --record: std +1, core
++16 (the coordinator's 15 and core_simd's vector LEN), alloc +1. The coordinator's list of 600g's slice 19g keys was checked
+against the caches' lists: all 22 were in them, 20 already committed, the other two recorded now.
+No shared front-end file changed in this slice's commit (keys and docs only).
