@@ -562,7 +562,11 @@
   (let [cands (if trait
                 (concat (local-impls true trait t)
                         ;; std's: those of the self type's key and the blanket ones (all when the type has no key)
-                        (let [k (self-key t) by (get (:trait-impls-by c/*si*) trait)]
+                        ;; (queue 600, slice 18: the root file's own trait by its interface path, its impls another module file
+                        ;; of the crate holds, the root file's own left to local-impls: std's os/fd/raw.rs `impl AsRawFd for
+                        ;; fs::File`'s `self.as_inner().as_raw_fd()`, sys/fs/unix.rs' `impl AsRawFd for File`)
+                        (let [k (self-key t) xt (when (number? trait) (c/ext-of-local trait))
+                              by (get (:trait-impls-by c/*si*) (or xt trait))]
                           (for [ip (let [st (shallow t)]
                                      (cond (and (= :adt (first st)) (number? (second st)))   ; the crate's own type
                                            ;; (queue 600c: and its trait impls another module file holds, as inherent-paths
@@ -575,7 +579,8 @@
                                                          ip (get by k)] ip)
                                                    (get by :blanket))
                                            k (concat (get by k) (get by :blanket))
-                                           :else (get (:trait-impls c/*si*) trait)))]
+                                           :else (get (:trait-impls c/*si*) (or xt trait))))
+                                :when (not (and xt (c/local-def-of-ext ip)))]
                             (std-impl-instance ip))))
                 (concat (local-impls false nil t)
                         (for [ip (inherent-paths t)] (std-impl-instance ip))))]
@@ -985,13 +990,19 @@
         (when (= 1 (count (distinct hits)))
           (binding [*depth* (inc (long *depth*))] (impls-for self tr (vec (rest args)))))
         true)
-      ;; queue 600 (slice 20c): strict, a parameter's clause holds by the parameter environment, else by a blanket impl whose own
-      ;; clauses hold (the evaluation below, still strict): `impl<F> Pattern for F where F: FnMut(char) -> bool`'s
-      ;; `MultiCharEqPattern(self).into_searcher(..)` needs `F: MultiCharEq` by `impl<F: FnMut(char) -> bool> MultiCharEq for F`
-      (and *strict-params* (= :param (first self))
-           (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))) (= self (shallow (first (second (second cl))))))) (param-env)))
-      true
-      (or (tvar? self) (and (not *strict-params*) (= :param (first self))) (= [:unknown] self)) true
+      (and *strict-params* (= :param (first self)))
+      (or (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))) (= self (shallow (first (second (second cl))))))) (param-env)))
+          ;; queue 600 (slice 18): or a blanket impl whose own clauses hold, still strictly (consider_probe evaluates the
+          ;; nested obligations by impls too: str::pattern's `self.0.next_match()` on MultiCharEqSearcher<'a, F> needs
+          ;; `F: MultiCharEq`, from `impl<F> MultiCharEq for F where F: FnMut(char) -> bool`; ba125a5e9 took the
+          ;; parameter environment alone, and CharPredicateSearcher's next_match and Pattern for F's into_searcher lost
+          ;; their callees)
+          (and (<= (long *depth*) 4)
+               (let [s (snapshot)
+                     r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for self tr (vec (rest args))))]
+                 (rollback! s)
+                 (boolean r))))
+      (or (tvar? self) (= :param (first self)) (= [:unknown] self)) true
       ;; a cycle or a chain too deep: not proven (the old solver's overflow is an error, never a success)
       (> (long *depth*) 4) false
       ;; evaluation (the bindings rolled back): whether some impl may apply, no winnowing needed
