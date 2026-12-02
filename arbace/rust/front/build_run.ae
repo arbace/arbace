@@ -266,6 +266,11 @@
   "queue 542: (fn [CLOSURE-TYPE-FORM] SYMBOL), a closure's ClosureOnceShim's symbol (mono's closure-once-symbol), for CTFE's
   ClosureFnPointer cast"
   nil)
+(def ^:dynamic *fn-ptr-symbol*
+  "queue 600c (slice 26c): (fn [FNDEF-TYPE] SYMBOL), a function item's reified pointer's symbol (mono's fn-ptr-symbol), for CTFE's
+  ReifyFnPointer cast outside inline-fn-item"
+  nil)
+
 (def ^:dynamic *reify-fn-item*
   "queue 600 (slice 16): within inline-fn-item, a function item reified to a function pointer (PointerCoercion(ReifyFnPointer))
   evaluates to a value that names the item ({:fn-item [:fndef PATH ARGS]}, no allocation: the value is read back as the item,
@@ -456,6 +461,15 @@
                  (let [[_ _ a tyf] rv ft (when (and (seq? a) (= 'const (first a))) (:tc (meta (nth a 2 nil))))]
                    (when-not (and (vector? ft) (= :fndef (first ft)) (string? (second ft))) (no "a reified function pointer of no function item" rv))
                    {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :fn-item ft})
+               (if (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer")
+                 ;; queue 600c (slice 26c): a function item reified to a function pointer in a constant's value (io::Error's
+                 ;; from_raw_os_error's FUNCTIONS: `decode_error_kind` as `fn(i32) -> ErrorKind`): the pointer to the function's
+                 ;; allocation, CTFE's ptr_to_fn of Instance::resolve_for_fn_ptr
+                 (let [[_ _ a tyf] rv ft (when (and (seq? a) (= 'const (first a))) (:tc (meta (nth a 2 nil))))
+                       sym (or (when (and (vector? ft) (= :fndef (first ft)) *fn-ptr-symbol*) (*fn-ptr-symbol* ft))
+                               (no "a reified function pointer without its symbol" rv))
+                       fa (or (when *fn-alloc* (*fn-alloc* sym)) (no "a function's allocation outside a promoted" rv))]
+                   {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :relocs [[0 fa]]})
                (if (str/starts-with? (str (second rv)) "PointerCoercion(Unsize")
                  ;; RF16: a thin pointer to a trait object (`&Dog as &dyn Animal`): the pointer, then its vtable's allocation (mono's,
                  ;; as the runtime body's casts take theirs)
@@ -502,7 +516,7 @@
                            "IntToFloat" (val-bytes kd (if (= 32 (second kd)) (float (.doubleValue (biginteger x))) (.doubleValue (biginteger x))))
                            "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
                            "FloatToInt" (val-bytes kd (f->int kd x))
-                           (no (str "a cast " kind) rv))})))))))]
+                           (no (str "a cast " kind) rv))}))))))))]
     ;; (queue 600c: a loop evaluated as CTFE runs it, each block visit counted, 20000 at most: repeat_u16's `while`, the
     ;; visits in order in SEEN)
     (loop [bi 0 seen []]
@@ -851,7 +865,7 @@
                                                       (when-not (some #(= a (first %)) @static-data)
                                                         (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                       a))
-                                 {:keys [bytes align relocs] :as pv} (try (binding [*fn-alloc* fn-alloc *closure-fnptr* (:closure-fnptr facts) *data-alloc* nest-alloc]
+                                 {:keys [bytes align relocs] :as pv} (try (binding [*fn-alloc* fn-alloc *closure-fnptr* (:closure-fnptr facts) *fn-ptr-symbol* (:fn-ptr-symbol facts) *data-alloc* nest-alloc]
                                                                      (eval-promoted pb raw-alloc nest-alloc (:unit-variant facts) (:anon-discr facts)
                                                                                     (fn [tgt src] (@vt-fn tgt src)) (:layout-of facts) (:local-const facts) false))
                                                                    (catch Throwable e (when-let [f (:const! facts)] (f false #(str "promoted " idx " of " (:name ours) ": " (.getMessage e))))
@@ -966,7 +980,7 @@
                                                                  (when-not (some #(= a (first %)) @static-data)
                                                                    (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                                  a))]
-                                              (when-let [r (binding [*data-alloc* da *fn-alloc* fa *closure-fnptr* (:closure-fnptr facts)]
+                                              (when-let [r (binding [*data-alloc* da *fn-alloc* fa *closure-fnptr* (:closure-fnptr facts) *fn-ptr-symbol* (:fn-ptr-symbol facts)]
                                                              (cw (second x) (nth x 2) (nth x 3)))]
                                                 (da r))))]
                                  (do (when-let [f (:const! facts)] (f true)) (apply list (concat (take 3 x) [(list 'indirect (symbol w) 0)] (drop 4 x))))
@@ -3333,6 +3347,7 @@
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
+                        :fn-ptr-symbol (fn [ft] (mono/fn-ptr-symbol n ft))
                         :unit-variant (fn [tyf vidx fields]
                                         (let [l (try (mono/type-layout-form n tyf)
                                                      ;; a layout mono refuses: the record's, as the module's table takes it
@@ -3976,6 +3991,8 @@
                   :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                   :layout-of (fn [tyf] (in-lib #(mono/type-layout-form n tyf)))
                   :closure-fnptr (fn [tyf] (try (in-lib #(mono/closure-once-symbol n tyf)) (catch Throwable _ nil)))
+                  ;; queue 600c (slice 26c): a function item's reified pointer's symbol, for CTFE's ReifyFnPointer
+                  :fn-ptr-symbol (fn [ft] (in-lib #(mono/fn-ptr-symbol n ft)))
                   :unit-variant (fn [tyf vidx fields] (variant-bytes (in-lib #(mono/type-layout-form n tyf)) vidx fields))
                   :drop-glue (fn [t] (in-lib #(mono/drop-glue-symbol n t)))
                   ;; queue 542 (round 10, C6): a library constant the bodies name unevaluated (std's READ_LIMIT, NSEC_PER_SEC, ...)
