@@ -29863,3 +29863,47 @@ RV4's Go side) for the cross-check. doc/asm/RISCV64-SURVEY.md, "As built: RV4", 
   (the same bytes for the files present; the stamp now the current `corpora.edn`'s). Nothing else of that worktree was touched.
 - **Not built**: the llvm-objdump views of MC/RISCV's object runs (RV5), the decoded instructions read back as RV1's forms, rv64i's
   decoder (RV7).
+
+## 2026-12-02 — RISC-V RV5: riscv64's objects and their verdict by MC/RISCV's own CHECK lines (branch asm-rv5-1202)
+
+From `mac/asm-rv-1202` `efdaf0e0e` (RV0-RV4 merged), the user's day plan extended to RV5 and RV6 ("Three more light lines"); RV6
+(the static linker's relaxation, branch `asm-rv6-1202`) built beside it on these objects. Light lane: stage 0 (`ARBACE_HOST_EXE`),
+every process under 2.6 GiB (the verdict 2.1 GiB at `GOMEMLIMIT=1800MiB`), no lock, nothing fetched; llvm-mc and llvm-objdump 23.1.6
+by hand only as the oracle on samples, never in a check. Sources read (no code copied, Apache-2.0 WITH LLVM-exception, extracted from
+the pinned `llvm-project-23.1.5.src.tar.xz` into the worktree's `.tmp/`): `llvm/lib/Target/RISCV/MCTargetDesc/{RISCVMCCodeEmitter,
+RISCVAsmBackend,RISCVELFObjectWriter,RISCVELFStreamer,RISCVTargetStreamer,RISCVMCTargetDesc,RISCVMCObjectFileInfo,RISCVBaseInfo,
+RISCVMCExpr}.cpp`, `RISCVFixupKinds.h`, `llvm/lib/MC/{MCAssembler,MCExpr,MCObjectStreamer,MCELFStreamer,ELFObjectWriter,MCContext}.cpp`,
+`llvm/lib/Support/RISCVISAUtils.cpp`, `llvm/lib/TargetParser/RISCVISAInfo.cpp`, `llvm/lib/Object/{ELF,ELFObjectFile}.cpp`,
+`llvm/tools/llvm-objdump/{llvm-objdump,ELFDump}.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`,
+`llvm/include/llvm/BinaryFormat/ELFRelocs/RISCV{,_nonstandard}.def`.
+
+- **The object assembler** (`arbace/asm/riscv64/obj.ae`, RISC-V's `*arch*` of the shared `arbace.asm.obj`): RV3's instructions with
+  their MCInsts, the fixups by getImmOpValue (RV2's generator gains each instruction's `:format`, TSFlags' InstFormat; the table
+  regenerated, 3,122 instructions, nothing else changed), linker relaxation (R_RISCV_RELAX, the folding rule across
+  linker-relaxable fragments, ADD/SUB and SET/SUB_ULEB128 pairs, R_RISCV_ALIGN), branch relaxation, `%pcrel_lo`, the mapping
+  symbols with the ISA string, `.riscv.attributes`, e_flags, `.reloc`, vendor relocations. The interface was committed first
+  (`2aaaa4988`) and described in the survey for RV6. On RV6's trial (lld's relax-align tests) `-riscv-align-rvc=0` was added
+  (`16602cf0e`).
+- **The verdict** (`arbace/asm/riscv64/objcheck.ae`, `bin/repr-asm --arch riscv64 object-verdict`): 398 MC/RISCV files with an
+  object run, 16,395 CHECK lines, **15,679 met, none failing**, 368 files met whole; the standard files 300 of 307 whole (12,856 of
+  12,939 lines), their 83 unmet lines classed (`--symbolize-operands`, `-debug-only=mc-dump`, relaxDwarfCFA, subsections, big-endian,
+  llvm-dwarfdump, `.prefalign`); vendor lines `:vendor` (RVS4 (a)), Mach-O's `:mach-o`. Five negative controls. RV3's 41 deferred
+  `:object-level` errors met by the object assembler's diagnostics, 41 of 41. Records `test/asm/objverdict-results-riscv64.edn`,
+  classes `divergences-objverdict-riscv64.edn`, controls `controls-objverdict-riscv64.txt`; Makefile `repr-asm-objverdict-riscv64`.
+- **Found on the way** (fixed): RV3 lacked seven mnemonic aliases, expanded `lla rd, imm` into x0, and ordered tied matchables
+  without MatchableInfo's predicate rule (`zext.w` under Zba); its `.Lpcrel_hiN` counter was shared by assemblies run side by side;
+  RV4 printed negative branch targets signed. The plan's "316 object tests" was a grep's; the verdict's set is every file with an
+  object run (398).
+- **Shared files**: `arbace/asm/obj.ae` (inert hooks), `arbace/asm/elf.ae` (e_flags), `arbace/asm/arm64/objcheck.ae` (the views'
+  machine names, ELF32 columns), `arbace/asm/amd64/decode_check.ae` (POSIX bracket classes in FileCheck patterns); amd64's and
+  arm64's object checks and object verdicts, RV3's encode check and RV4's decode and relax checks rerun and pass.
+- **Alternatives considered**: a RISC-V writer of its own over RV3's `assemble-items` and `relax/layout` (rejected: the brief and
+  amd64's and arm64's precedent put objects on the shared assembler, whose sections, symbols, frames and errors RISC-V needs too);
+  the instruction format guessed from the opcode bits (rejected for the table's own field); arm64's objdump view of bytes only
+  (rejected: RV4's decoder prints the text, so the disassembly lines are judged whole).
+- **Keys** (RVS20 (a)): the two namespaces under `arbace_crop_paths`' `arbace/asm/*`, named in `test/gate/gate-key-crops-test.bash`
+  (PASS); `cells.edn` and `crops.edn` untouched (RVS2 (a)); no gate step (RV9; RVS45 proposes the subset).
+- **Not built**: the vendor extensions' objects, Mach-O, big-endian, subsections, relaxDwarfCFA, `.prefalign`, the
+  `--symbolize-operands` and llvm-dwarfdump views.
+- **/dev/null**: the coordinator reported the host's /dev/null replaced by a regular file. Nothing of RV5 wrote, moved or edited it;
+  its commands only redirected stderr to it (`2>/dev/null`) before the warning and read RUN lines that name it as text.
