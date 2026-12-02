@@ -2128,7 +2128,8 @@
   "queue 600e: the symbols the upstream crates' IR defines and exports (core's and alloc's units, LIB_UNIT_UPSTREAM_DEFS, a
   symbol a line): a generic instance whose symbol with an upstream crate as its instantiating crate is among them is that
   crate's (share-generics' upstream_monomorphizations: `assert_failed::<Option<usize>, Option<usize>>`, core's `..EB4_`);
-  nil: none"
+  queue 600 H2: a program's too (build-run's native-run, RF_UPSTREAM_DEFS: every crate's exported defines of the std IR the
+  program links, rsi-build's); nil: none"
   nil)
 
 (def ^:private upstream-defs-memo (atom {}))
@@ -2147,13 +2148,26 @@
         ;; `#[inline(never)]` item reuses the upstream crate's instance; every other one is instantiated locally
         (when (and *upstream-defs* *local* (some #(not (and (vector? %) (#{:re-erased :re-static :re-early :re-bound} (first %)))) args)
                    ((:names (attrs-of d)) "inline(never)"))
-          (let [k [(:name *local*) d (erase-regions (vec args))]]
+          (let [k [(:name *local*) (:id *local*) (boolean *lib-crate*) d (erase-regions (vec args))]]
             (if (contains? @upstream-defs-memo k)
               (get @upstream-defs-memo k)
-              (let [r (some (fn [c] (when (not= c (:name *local*))
-                                      (let [sy (try (binding [*local* (assoc *local* :name c)] (v0-mangle d args true)) (catch Throwable _ nil))]
-                                        (when (and sy (contains? *upstream-defs* sy)) sy))))
-                            (distinct [(first (str/split d #"::")) "core" "alloc"]))]
+              (let [r (if *lib-crate*
+                        (some (fn [c] (when (not= c (:name *local*))
+                                        (let [sy (try (binding [*local* (assoc *local* :name c)] (v0-mangle d args true)) (catch Throwable _ nil))]
+                                          (when (and sy (contains? *upstream-defs* sy)) sy))))
+                              (distinct [(first (str/split d #"::")) "core" "alloc"]))
+                        ;; queue 600 H2: a program (no *lib-crate*): every upstream crate of *crates* that exports the instance
+                        ;; (upstream_monomorphizations_provider: the one of the lowest StableCrateId when several do), its
+                        ;; symbol with that crate as the instantiating crate, written as that crate's own unit writes it
+                        ;; (panic-assert-eq.rs: `assert_failed::<i32, i32>`, `#[inline(never)]`, std's instance `..Cs.._3std`)
+                        (->> (for [c (keys (:crates *crates*))
+                                   :let [id (try (crate-id c) (catch Throwable _ nil))]
+                                   :when (and id (not= id (:id *local*)))
+                                   :let [sy (try (binding [*lib-crate* c *local* {:name c :id id}] (v0-mangle d args true))
+                                                 (catch Throwable _ nil))]
+                                   :when (and sy (contains? *upstream-defs* sy))]
+                               [(u64 id) sy])
+                             (sort-by first) first second))]
                 (swap! upstream-defs-memo assoc k r)
                 r)))))))
 
