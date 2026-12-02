@@ -27236,3 +27236,36 @@ Alternatives considered:
 - Recording the object keys in the committed lib-unit-object-keys.txt: left to the main agent as wanted keys, by the rules.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 29c, smallsort's constant condition and the backtrace crates' rows (queue 600c, VM)
+
+What was done:
+- Merged 04aa75d83 (the main line), 5b54792ab (600e 22e), 08dca8750 (600g 24g) and b287401b6 (600g 25g).
+  - Where typeck overlapped, I took 600g's version: the op-assign autoref, and Unique/NonNull as CoerceUnsized.
+  - My own versions (b5863b0e9, 6af850ae9) are superseded.
+- 515ab4d2e, build_run (shared): an instance-valued inline const keeps `:mono-const`.
+  - small_sort_general_with_scratch's 6 rows are now equal: SimplifyConstCondition runs on the generic MIR, so codegen folds
+    the switch.
+- 1dedc98e8, build_run (shared): simplify_duplicate_switch_targets in o0-inst-simplify (gimli's Attribute::value).
+- 5e96af36f, build_run: dropped a library opaque local's no-glue drops at the instance, for object's SymbolTable::parse.
+  - It did not reach the row, so c1fab45dd reverts it.
+- Re-exported on the merged code:
+  - gimli, in full, with the key read-line-{impl#13}-header;
+  - alloc and core, in full;
+  - then `core --add`: array-iter-{impl#0}-unsize_mut again, plus io-io_slice-repr-{impl#0}-as_slice and -advance.
+- Rounds once for the eight crates: no row lost, all items and L2 callees equal.
+- Probe of the touched rows only (std unit for four backtrace defs, in a copy of q572's cache): 15 of the 16 differing rows
+  are equal now. Object's SymbolTable::parse is left.
+
+Why: the coordinator's slice 29c and its additions (600e's overlap on bidirectional_merge; 600g's 24g and 25g).
+Alternatives: a whole std rebuild and the 74 cases' own. Dropped at the coordinator's word: the main line measures the
+closure for slice 22.
+
+Sources:
+- rustc-1.99.1-src: rustc_mir_transform/src/simplify.rs (simplify_duplicate_switch_targets) and instsimplify.rs (its call);
+  lib.rs (the -O0 pass order); rustc_codegen_ssa/src/mir/block.rs (mergeable_succ);
+- library/core/src/slice/sort/shared/smallsort.rs; library/alloc/src/boxed.rs (Box<[T]>'s Default);
+- vendor/gimli-0.34.0/src/read/unit.rs (skip_attributes, Attribute::value);
+- vendor/object's read/elf/symbol.rs.
+
+No gate.

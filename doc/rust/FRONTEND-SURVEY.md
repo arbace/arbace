@@ -7324,6 +7324,60 @@ Measure (once): the same combined-tree construction, before and after (`lu28b`, 
 - core's export at q572 (swap_nonoverlapping_bytes: this cache has the fix of 27c);
 - std's own rows.
 
+### Slice 29c: smallsort's constant condition, the op-assign autoref, Unique's unsizing, duplicate switch targets (queue 600c)
+
+**Merges.** 04aa75d83 (the main line, slice 21) as 48a50406d; 5b54792ab (600e, slice 22e) as d0bafba64; 08dca8750 (600g,
+slice 24g) as 4d6ea84e6; b287401b6 (600g, slice 25g) as 593dcffce. doc/JOURNAL.md conflicted in each, both sides kept.
+typeck.ae conflicted twice and took 600g's side both times, because it covers 29c's own change:
+- the op-assign autoref: 600g's always-on version replaces b5863b0e9, which only covered parameters and projections;
+- Unique and NonNull as CoerceUnsized: e77a38fe2 replaces 6af850ae9, the same change.
+
+29c's uncommitted mono.ae lookup of a cfg_select! `#[path]` module was dropped. 600g's 89a5dea5f does the same thing.
+
+**1. small_sort_general_with_scratch (6 rows).** 515ab4d2e, build_run (shared):
+- a generic item's inline const valued at the instance keeps the `:mono-const` mark on its value and on its form;
+- SimplifyConstCondition ran on the generic MIR, where `const { size_of::<T>() <= 16 }` is unevaluated, so it leaves that
+  switch to codegen's try_const_mono_switchint;
+- result: rustc's `br` into the condition's block. This is not a MergingSucc case.
+
+All 6 rows are equal on the probe.
+
+**2. The backtrace crates' rows in abort.rs**, from the before tree lu29b (q572's std-own and this cache's eight crates):
+- gimli's `+=` on `R::Offset` (skip_attributes, ArangeHeaderIter::next, DebugInfoUnitHeadersIter::next) passed the left side
+  by value. Fixed by 600g's typeck autoref (merged), and gimli was re-exported on the merged code.
+- Box<[SupUnit]>::default called `Unique::<[T; 0]>::dangling()` straight into a `Unique<[T]>`. 6af850ae9 (replaced by
+  600g's identical e77a38fe2) adds rustc's temporary and Pointer(Unsize). alloc was re-exported.
+- gimli's Attribute::value: `match self.name`'s arms left empty by a macro listed values whose target is the otherwise.
+  1dedc98e8, build_run (shared), ports simplify_duplicate_switch_targets (InstSimplify's last step per block) into
+  o0-inst-simplify.
+- Tried and reverted: object's SymbolTable::parse. Its loop over `sections.enumerate()` (an `impl Iterator`) keeps unwind
+  edges to the iterator's drop, which rustc's ElaborateDrops (revealing the opaque type) never makes, so codegen does not
+  merge the calls' successors. 5e96af36f dropped those drops at the instance, but the row stayed at the same line, so
+  c1fab45dd reverts it. Open.
+
+**Probe of the touched rows.** As the brief asks, std was not rebuilt and the 74 cases were not recomputed. lu29s is a copy of
+q572's cache with this cache's exports. Std's unit was built there for four backtrace defs (elf Object::parse, elf Mapping::new,
+Context::new, Context::find_frames), with the L2 targets narrowed to the backtrace crates' and sort's symbols (3,575).
+- 3,040 L2 callees: 3,027 equal, 12 differ, 1 refused.
+- Of the 16 rows that differed before: 15 are equal (6 small_sort_general_with_scratch, skip_attributes, the two `next`,
+  Attribute::value, Unique::dangling's and Box::default, EndianSlice's Reader::len).
+- Left: object's SymbolTable::parse.
+- Equal before and after: Option<&Attribute>, EntriesRaw, ReaderOffset::from_u8, and an Attribute impl.
+
+**Own crates, rounds once on the merged code.** No row was lost:
+- core: 278/278 items, 937/937 L2;
+- alloc: 28/28 items, 379/379 L2;
+- gimli: 11/11 items, 470/470 L2;
+- object: 2/2 items, 40/40 L2;
+- addr2line: 8/8 items, 233/233 L2;
+- rustc_demangle: 45/45 items, 581/581 L2;
+- miniz_oxide: 8/8 items, 270/270 L2;
+- adler2: 2/2 items, 44/44 L2.
+
+**Left in abort.rs's backtrace rows** (the drop-flag family and the alloca order):
+- the drop-flag family: name_entry, find_frames, function/line parse, Dwarf::new, DwarfPackage::sections;
+- the alloca order: RawRngListIter::next (rustc keeps a second 24-byte local for `Ok(range)`).
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
