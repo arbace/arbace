@@ -499,6 +499,19 @@
     (some (fn [d] (when (and (= tr (:parent d)) (= nm (second (:data d)))) [(:id d) (:kind d)])) (c/defs))
     (some (fn [[n k p]] (when (= n nm) [p k])) (:items (get (:traits c/*si*) tr)))))
 
+(declare sty-param-subst)
+
+(defn- fill-trait-args
+  "queue 600e (slice 22e): an interface clause's trait arguments (sty forms) with its omitted defaulted parameters given the
+  trait's defaults, each substituted with the arguments before it, as rustc's predicates always carry them (`T: BytewiseEq` is
+  `BytewiseEq<T, T>`: core's export wrote SliceContains' specialization's clause without the default `Rhs = Self`)"
+  [tp as]
+  (let [gs (:generics (get (:traits c/*si*) tp))]
+    (reduce (fn [acc g] (if (and (seq? g) (= 'type (first g)) (some? (nth g 2 nil)))
+                          (conj acc (sty-param-subst (nth g 2) acc))
+                          (reduced acc)))
+            (vec as) (drop (count as) gs))))
+
 (defn- impl-clauses
   "An impl's own clauses instantiated: [TRAIT ARGS] for a trait clause, [:proj AD ARGS TERM] for a projection"
   [ip args]
@@ -509,7 +522,7 @@
                          nil))
                (c/explicit-clauses ip)))
     (vec (keep (fn [c] (case (head c)
-                         trait [(nth c 1) (erase (c/subst (mapv c/sty->ty (nth c 2)) args))]
+                         trait [(nth c 1) (erase (c/subst (mapv c/sty->ty (fill-trait-args (nth c 1) (nth c 2))) args))]
                          proj [:proj (nth c 1) (erase (c/subst (mapv c/sty->ty (nth c 2)) args)) (erase (c/subst (c/sty->ty (nth c 3)) args))]
                          nil))
                (:predicates (get (:impls c/*si*) ip))))))
@@ -3347,19 +3360,15 @@
         ;; queue 600e (slice 21e): a clause that omits a defaulted trait parameter (`T: BytewiseEq`, its `Rhs = Self`) given
         ;; the trait's defaults, substituted with the arguments before them, so that its supertraits elaborate fully
         ;; (`PartialEq<T, T>`, the PartialEq impl's own clause: SliceContains' BytewiseEq impl specializes it)
-        fill (fn [tp targs]
-               (let [gs (:generics (get (:traits c/*si*) tp))]
-                 (reduce (fn [as g] (if (and (seq? g) (= 'type (first g)) (some? (nth g 2 nil)))
-                                      (conj as (sty-param-subst (nth g 2) as))
-                                      (reduced as)))
-                         (vec targs) (drop (count targs) gs))))
+        fill fill-trait-args
         elab (fn elab [cl depth]
                (cons cl (when (pos? depth)
                           (let [[_ tp targs] cl targs (fill tp targs)]
                             (mapcat #(elab % (dec depth))
                                     (trait-cl (map #(sty-param-subst % (vec targs)) (:predicates (get (:traits c/*si*) tp)))))))))
-        ea (set (mapcat #(elab % 3) (trait-cl (:predicates (get (:impls c/*si*) a)))))]
-    (every? ea (trait-cl (:predicates (get (:impls c/*si*) b))))))
+        full (fn [cl] (let [[h tp targs] cl] (list h tp (fill tp targs))))
+        ea (set (mapcat #(elab (full %) 3) (trait-cl (:predicates (get (:impls c/*si*) a)))))]
+    (every? ea (map full (trait-cl (:predicates (get (:impls c/*si*) b)))))))
 
 (defn- specializes?
   "Impl A at least as specific as impl B (specialize/mod.rs' specializes): its header at least as specific (header-specializes?);
