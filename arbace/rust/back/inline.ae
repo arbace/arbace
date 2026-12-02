@@ -471,6 +471,12 @@
                      blocks)
         ;; the calls that may unwind: invokes, each block split after its first one (the split block named after the call)
         new-preds (volatile! [])
+        ;; (queue 600e, slice 24e: each split block's name unique, as LLVM's value names are: two result-less calls split in one
+        ;; inlined body were both `%.noexc`, and the return block's removal by its label took the other with it: an inlined
+        ;; mem::zeroed's assume_init call lost at an invoke's site, signal_handler's `sigaction` never initialized)
+        used (volatile! #{})
+        uniq (fn [base] (loop [k 0] (let [nm (if (zero? k) base (symbol (str (name base) k)))]
+                                      (if (@used nm) (recur (inc k)) (do (vswap! used conj nm) nm)))))
         split-block (fn split-block [b]
                       (let [is (insts b)
                             j (first (keep-indexed (fn [j i] (let [o (op-of i)]
@@ -478,7 +484,7 @@
                                                    (pop is)))]
                         (if (nil? j)
                           [b]
-                          (let [i (nth is j) o (op-of i) nl (fresh (symbol (str (if (res-of i) (name (res-of i)) "%") ".noexc")))
+                          (let [i (nth is j) o (op-of i) nl (uniq (fresh (symbol (str (if (res-of i) (name (res-of i)) "%") ".noexc"))))
                                 ;; rust-c6c: the invoke's destinations right after its arguments, its other attributes after them, as
                                 ;; codegen writes an invoke (`:to .. :unwind .. :ret-attrs ..`: std's args' check_language_ub)
                                 inv (with-op i (apply list (concat ['invoke] (take 3 (rest o)) [:to nl :unwind lp] (drop 3 (rest o)))))
