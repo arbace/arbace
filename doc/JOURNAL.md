@@ -27005,3 +27005,30 @@ arm of lib_export is export-only.
 Alternatives considered: for hashbrown, recording its rows as known rustc's (they are std's vendored map, but its unit is built
 like the backtrace crates'); taking 600e's object-iface.edn alone instead of regenerating every deps interface (the others were
 older than the merged front end too).
+
+## 2026-12-02 — Rust C6: slice 27c, std's refused rows behind core and alloc (queue 600c, VM)
+
+What was done:
+- Merged f3435a4ea and 258e082be.
+- Item 1: already covered by the main line's 669af8edb and 3ea9d96ab; verified in the probe.
+- Item 2, Box<dyn Error>::from(String): the supertrait vtable pointer. Commits fd50ee4f4 mono, 2e56147e8 build_run, and
+  35224c93a codegen (the vtable half's align for a reference to a dyn-tailed struct).
+- Item 3, swap_nonoverlapping_bytes: a turbofish const argument written as a path. Commit 330f11642 typeck; the nested
+  chunks fn's key is wanted and exported.
+- Item 4: gimli's rows: 600g's alias class, left. Its gimli key is exported.
+- Probed on a copy of q572's cache (lu27s), as cut-down units.
+- One measure after 258e082be: core 937/937 and 278/278, alloc 379/379 and 28/28, gimli 470/470, rustc_demangle 579/581 and
+  45/45. The combined tree with 25c's std-own.edn went 19,142 -> 18,558 (abort.rs 245). No core or alloc row lost.
+
+Sources: rustc-1.99.1-src's rustc_trait_selection/src/traits/vtable.rs (prepare_vtable_segments, TraitVPtr),
+rustc_middle/src/ty/vtable.rs, rustc_ty_utils/src/abi.rs (pointee_info for wide pointers' metadata),
+rustc_hir_analysis's generic argument lowering (a const argument as a path), library/core/src/ptr/mod.rs,
+library/core/src/error.rs (Request), library/alloc/src/boxed/convert.rs.
+
+Why: the coordinator's slice 27c.
+
+Alternatives considered:
+- A vtable pointer for generic supertraits: no measured row needs it, so it stays refused.
+- Evaluating CHUNK_SIZE in the type itself: the argument's lowering is where rustc decides it is a constant.
+
+No gate.
