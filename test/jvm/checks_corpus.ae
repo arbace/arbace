@@ -1,0 +1,77 @@
+;; repr/jvm's format checks over a list of class files (doc/jvm/SPEC.md §8; bin/repr-jvm checks --corpora): each class file of the
+;; corpora checked at :link (arbace.repr.jvm.checks/check, asked as no name), a row a file. A corpus's class files are well-formed
+;; (javac's, Arbace's frozen compilers'; every one loaded by a JVM): the verdict a check states for each is ok, and for a module
+;; descriptor (module-info.class, ACC_MODULE) NoClassDefFoundError (JVMS 5.3.5). A script, run as
+;;
+;;   EXE test/jvm/checks_corpus.ae LIST OUT    LIST: NAME<tab>SOURCE a line (bin/repr-jvm corpus lists); OUT: the rows
+;;                                             NAME<tab>VERDICT<tab>CHECK<tab>MESSAGE
+;;   EXE test/jvm/checks_corpus.ae judge ROWS RECORDS CLASSES [--record] CORPUS...
+;;                                             the rows judged per corpus against RECORDS (test/jvm/checks-corpora.edn: a
+;;                                             corpus's files, those ok, its module descriptors, the SHA-256 of its rows and
+;;                                             its non-passes), every non-pass in a class of CLASSES
+;;                                             (test/jvm/divergences-checks.edn); --record writes the corpora's entries
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.checks-corpus
+  (:require [arbace.repr.jvm.checks :as c]
+            [arbace.string :as str]
+            [arbace.java.io]))
+
+(def ^:private zips (atom {}))
+
+(defn- source-bytes
+  "The bytes of SOURCE: a file's path, or JAR!ENTRY (test/jvm/roundtrip.ae's)."
+  ^bytes [^String src]
+  (let [i (.indexOf src "!")]
+    (if (neg? i)
+      (java.nio.file.Files/readAllBytes (.toPath (java.io.File. src)))
+      (let [p (subs src 0 i)
+            ^java.util.zip.ZipFile z (or (@zips p) (let [z (java.util.zip.ZipFile. p)] (swap! zips assoc p z) z))]
+        (with-open [in (.getInputStream z (.getEntry z (subs src (inc i))))] (.readAllBytes in))))))
+
+(defn- sha256 ^String [^String x]
+  (.formatHex (java.util.HexFormat/of) (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes x "UTF-8"))))
+
+(defn- module? [[nm v ch]] (and (= v "NoClassDefFoundError") (= ch "module-flag") (str/ends-with? nm "module-info.class")))
+
+(defn- entry [rows]
+  (let [np (vec (sort (for [r rows :when (not (or (= "ok" (second r)) (module? r)))] (vec (take 3 r)))))]
+    {:files (count rows) :ok (count (filter #(= "ok" (second %)) rows)) :modules (count (filter module? rows))
+     :rows (sha256 (apply str (map #(str (str/join "\t" %) "\n") (sort rows))))
+     :non-pass np}))
+
+(defn- judge [rows-file records classes record? ids]
+  (let [rows (for [l (str/split-lines (slurp rows-file)) :when (seq l)] (str/split l #"\t" -1))
+        by (group-by #(subs (first %) 0 (.indexOf ^String (first %) "/")) rows)
+        rec (if (.exists (java.io.File. ^String records)) (read-string (slurp records)) {})
+        cls (read-string (slurp classes))
+        bad (atom 0)
+        fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))
+        es (into {} (for [id ids] [(keyword id) (entry (by id))]))]
+    (doseq [[k e] (sort-by key es)]
+      (println (format "repr-jvm checks: %-22s %6d class files, %6d well-formed, %d module descriptors (NoClassDefFoundError, ACC_MODULE), %d non-pass"
+                       (name k) (:files e) (:ok e) (:modules e) (count (:non-pass e))))
+      (doseq [[nm :as np] (:non-pass e) :when (not (some #(contains? (set (:names %)) nm) cls))]
+        (fail "unclassed non-pass:" (pr-str np)))
+      (when (and (not record?) (not= e (rec k)))
+        (fail (name k) "is not the record's:" (pr-str (dissoc e :non-pass)) "recorded" (pr-str (some-> (rec k) (dissoc :non-pass))))))
+    (when record?
+      (spit records (str ";; repr/jvm's format checks over the corpora (bin/repr-jvm checks --corpora; test/jvm/checks_corpus.ae): per corpus of\n"
+                         ";; test/jvm/corpora.edn, its class files checked at :link, those well-formed, its module descriptors (verdict\n"
+                         ";; NoClassDefFoundError, ACC_MODULE: JVMS 5.3.5), the SHA-256 of its rows (NAME VERDICT CHECK MESSAGE, sorted)\n"
+                         ";; and its non-passes. Written by --record. Read with the Clojure reader.\n{"
+                         (str/join "\n " (for [[k v] (sort-by key (merge rec es))] (str k " " (pr-str v)))) "}\n"))
+      (println "repr-jvm checks: recorded" (str/join " " ids) "into" records))
+    (System/exit (if (zero? @bad) 0 1))))
+
+(let [[a & more] *command-line-args*]
+  (if (= a "judge")
+    (let [[rows records classes & ids] more]
+      (judge rows records classes (some #{"--record"} ids) (remove #{"--record"} ids)))
+    (let [[list-file out-file] *command-line-args*]
+        (with-open [w (arbace.java.io/writer out-file)]
+          (doseq [l (str/split-lines (slurp list-file)) :when (seq l)
+                  :let [[nm src] (str/split l #"\t")
+                        v (try (c/check (source-bytes src) :link) (catch Throwable e {:verdict "error" :message (str e)}))]]
+            (.write w (str nm "\t" (:verdict v) "\t" (or (some-> (:check v) name) "-") "\t"
+                           (str/replace (str (:message v)) #"[\t\n]" " ") "\n")))))))

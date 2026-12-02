@@ -32,6 +32,27 @@
 #                                                   of each corpus: printed against the next file's bytes, and with one operand
 #                                                   changed against their own); the attributes' cover printed (WORK/attributes.tsv).
 #                                                   WORK .tmp/repr-jvm/rt
+#   bin/repr-jvm check FILE.class [--link] [--name NAME]
+#                                                   the class file's format checks (doc/jvm/SPEC.md §8, arbace.repr.jvm.checks):
+#                                                   ok, or the first check that fails, its error and HotSpot's message; --link
+#                                                   also the verifier's checks before its type checking; NAME the class asked for
+#   bin/repr-jvm checks [--record]                  the format checks judged (test/jvm/checks.ae): the table's texts found in the
+#                                                   loader's sources and HotSpot's classFileParser.cpp ($JDK, when there), the
+#                                                   JVMS-stated mutants of bytecode-check's 24 class files (arbace.repr.jvm.mutants)
+#                                                   by the verdicts the JVMS states (own), bytecode-check's 900 mutants by HotSpot's
+#                                                   recorded verdicts (test/bytecode/expected.edn: 0.5 a case), by class, against
+#                                                   test/jvm/checks-results.edn, the non-passes in test/jvm/divergences-checks.edn's
+#                                                   classes, the negative controls failing; about a minute, under 1 GB. Makes
+#                                                   test/bytecode/classes first when absent (corpus make bytecode-check)
+#   bin/repr-jvm checks --corpora [--record] [--jobs N] [CORPUS...]
+#                                                   every class file of the corpora (default: every corpus on this host) checked at
+#                                                   :link (test/jvm/checks_corpus.ae), each well-formed, a module descriptor
+#                                                   NoClassDefFoundError (ACC_MODULE), against test/jvm/checks-corpora.edn. WORK
+#                                                   .tmp/repr-jvm/checks
+#   bin/repr-jvm checks-oracle [--record]           by hand, the oracle tier's (never a check): the own mutants and the bases run
+#                                                   on jdk26u's JDK ($JDK's build image; test/jvm/HotSpotFormat.java, -Xverify:all),
+#                                                   HotSpot's verdicts against the JVMS's and its messages against the checker's
+#                                                   (test/jvm/checks_oracle.ae); --record writes test/jvm/checks-oracle.edn
 #
 # Memory: each process under GOMEMLIMIT (default 1500MiB; peak about 0.85 GB), GOMAXPROCS 2.
 set -euo pipefail
@@ -205,8 +226,59 @@ roundtrip() {
     "$root/test/jvm/divergences-read.edn" "$w/attributes.tsv" $record "${run[@]}"
 }
 
+checks_corpora() {
+  local record= jobs=4 ids=() id kind arg pin n w=$work/checks i st=0
+  while [ $# -gt 0 ]; do
+    case $1 in --record) record=--record; shift ;; --jobs) jobs=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
+  done
+  rm -rf "$w"; mkdir -p "$w"; : > "$w/all.list"
+  local run=()
+  while read -r id kind arg pin n; do
+    [ "$kind" = deferred ] && continue
+    if [ ${#ids[@]} -gt 0 ]; then printf '%s\n' "${ids[@]}" | grep -qx "$id" || continue; fi
+    if ! where "$id" "$kind" "$arg" > "$w/where.out"; then
+      [ ${#ids[@]} -gt 0 ] && fail "$id is not on this host"
+      echo "repr-jvm checks: $id absent, left"; continue
+    fi
+    list "$id" "$kind" "$arg" >> "$w/all.list"
+    run+=("$id")
+  done < <(corpora_tsv)
+  [ ${#run[@]} -gt 0 ] || fail "no corpus to run"
+  split -n "r/$jobs" -d "$w/all.list" "$w/shard."
+  local t0=$SECONDS pids=()
+  for i in "$w"/shard.*; do
+    [ -s "$i" ] || continue
+    arbace_tool test/jvm/checks_corpus.ae "$i" "$i.out" > "$i.log" 2>&1 & pids+=($!)
+  done
+  for i in "${pids[@]}"; do wait "$i" || st=1; done
+  [ $st = 0 ] || { tail -5 "$w"/shard.*.log >&2; fail "a shard failed (logs in ${w#$root/})"; }
+  cat "$w"/shard.*.out | LC_ALL=C sort > "$w/rows.tsv"
+  echo "repr-jvm checks: $(wc -l < "$w/rows.tsv") class files in $((SECONDS - t0)) s, $jobs processes"
+  arbace_tool test/jvm/checks_corpus.ae judge "$w/rows.tsv" "$root/test/jvm/checks-corpora.edn" "$root/test/jvm/divergences-checks.edn" \
+    $record "${run[@]}"
+}
+
+checks_oracle() {
+  local w=$work/checks-oracle j=$jdk/build/linux-x86_64-server-release/images/jdk/bin out=
+  [ "${1:-}" = --record ] && out=$root/test/jvm/checks-oracle.edn
+  [ -x "$j/java" ] || fail "no JDK at $j"
+  [ -d test/bytecode/classes ] || make_bytecode
+  rm -rf "$w"; mkdir -p "$w/cls" "$w/own/_base"
+  arbace_tool test/jvm/checks.ae --write "$w/own" > "$w/write.log" 2>&1 || true
+  [ -f "$w/own/names.tsv" ] || { cat "$w/write.log" >&2; fail "the mutants were not written"; }
+  for i in test/bytecode/classes/*.class; do cp "$i" "$w/own/_base/"; done
+  "$j/javac" -J-Xmx512m -d "$w/cls" test/jvm/HotSpotFormat.java
+  "$j/java" -Xmx512m -Xverify:all -cp "$w/cls" HotSpotFormat "$w/own" test/bytecode/classes "$w/own/names.tsv" > "$w/hotspot.tsv" 2> "$w/hotspot.err"
+  arbace_tool test/jvm/checks_oracle.ae "$w/own" "$w/hotspot.tsv" ${out:+--record "$out"}
+}
+
 case ${1:-} in
   read|print) arbace_tool -m arbace.repr.jvm "$@" ;;
+  check) shift; arbace_tool -m arbace.repr.jvm.checks "$@" ;;
+  checks) shift
+    if [ "${1:-}" = --corpora ]; then shift; checks_corpora "$@"
+    else [ -d test/bytecode/classes ] || make_bytecode; arbace_tool test/jvm/checks.ae "$@"; fi ;;
+  checks-oracle) shift; checks_oracle "$@" ;;
   unit) arbace_tool test/jvm/unit.ae ;;
   corpus)
     case ${2:-} in
