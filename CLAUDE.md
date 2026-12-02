@@ -436,7 +436,8 @@ Prior art:
   program's, `overlay/jdk/javac/closure.txt`, and jrt's zlib ports (`Deflater` since JN7, in the shipped world since JC6b with `Inflater`); since JFS48 (b) the
   langtools tools `make/langtools/tools/{compileproperties,propertiesparser}`, which generate
   jdk.compiler's resource bundles and `CompilerProperties`/`LauncherProperties` on the tool in
-  `convert`'s generate step, compared with the build tree's, and since JFS52 (b) `flagsgenerator`,
+  `convert`'s generate step, compared with the build tree's (since JO3 by its record, `jdk/javac/generated.sha256`, the build
+  tree the oracle tier's: doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"), and since JFS52 (b) `flagsgenerator`,
   `FlagsEnum`, through javax.tools' API: `ToolProvider`'s tool-world variant returns javac on
   Arbace's `JavaCompiler`, `SystemCompiler`, JavacTool's tasks over its file manager as a standard
   one, against the platform), its source list, provenance
