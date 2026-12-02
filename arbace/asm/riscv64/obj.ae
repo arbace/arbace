@@ -174,6 +174,11 @@
   (let [e (strip-spec (:e x))]
     (if-let [t (tls-hi (:spec x))] (list 'at e t) e)))
 
+(defn- diag-of
+  "The operand's expression as written for a diagnostic's place: `%spec(E)` as (at E spec), whose place is after the `%`."
+  [x]
+  (let [e (:e x)] (if (and (= 'pct (head e)) (= 3 (count e))) (list 'at (nth e 2) (str (second e))) e)))
+
 (defn insn-fixups
   "The fixups of an emitted instruction `e` (RV3's {:insn :size :word :mc :st}): [[OFF SIZE EXPR KIND PCREL 0]]."
   [e]
@@ -183,13 +188,13 @@
     (case op
       ("PseudoCALL" "PseudoTAIL" "PseudoCALLReg" "PseudoJump")
       (let [x (some (fn [[_ y]] (:expr y)) v)]
-        [[0 8 (fixup-expr x) [:call-plt (lr true)] true 0]])
-      "PseudoAddTPRel" [[0 4 (fixup-expr (:expr (v "src"))) [[:reloc 32] (lr true)] false 0]]
-      "PseudoTLSDESCCall" [[0 4 (fixup-expr (some (fn [[_ y]] (:expr y)) v)) [[:reloc 65] false] false 0]]
+        [(with-meta [0 8 (fixup-expr x) [:call-plt (lr true)] true 0] {:diag (diag-of x)})])
+      "PseudoAddTPRel" (let [x (:expr (v "src"))] [(with-meta [0 4 (fixup-expr x) [[:reloc 32] (lr true)] false 0] {:diag (diag-of x)})])
+      "PseudoTLSDESCCall" (let [x (some (fn [[_ y]] (:expr y)) v)] [(with-meta [0 4 (fixup-expr x) [[:reloc 65] false] false 0] {:diag (diag-of x)})])
       (vec (for [[_ y] (sort-by key (or v {})) :let [x (:expr y)] :when x
                  :let [[k rc] (or (fixup-kind op (:spec x) s)
                                   (o/unsupported :fixup-kind (str "a fixup of " op " (" (format-of op) ") " (pr-str (:e x)))))]]
-             [0 (:size e) (fixup-expr x) [k (lr rc)] (pcrel-kind? k) 0])))))
+             (with-meta [0 (:size e) (fixup-expr x) [k (lr rc)] (pcrel-kind? k) 0] {:diag (diag-of x)}))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; branch relaxation (RISCVAsmBackend: mayNeedRelaxation, fixupNeedsRelaxationAdvanced, relaxInstruction)
@@ -226,7 +231,7 @@
         {:bytes (word-bytes (:word l) (:size l))
          :fixups [[off 4 (o/resolve-expr ctx (fixup-expr x)) [:jal (enc/has? (:st e) "FeatureRelax")] true 0]]})
       {:bytes (word-bytes (:word e) (:size e))
-       :fixups (mapv (fn [[off size x k p a]] [off size (o/resolve-expr ctx x) k p a]) (insn-fixups e))})))
+       :fixups (mapv (fn [[off size x k p a :as f]] (with-meta [off size (o/resolve-expr ctx x) k p a] (meta f))) (insn-fixups e))})))
 
 (defn- out-of-range? [k ^long v]
   (case k
@@ -298,7 +303,9 @@
             aa (or aa (and (:lr fm) (or (not (identical? f fa)) (= sao size))))]
         (cond (and bb aa) false
               (identical? f fa) true
-              (or (#{:data :relax :align :nops} (:kind fm)) (and (= :fill (:kind fm)) (not (:reported fm)))) (recur (inc i) bb aa)
+              ;; (an LEB fragment is none of the kinds the slow path sizes: no fold across it)
+              (or (#{:data :align :nops} (:kind fm)) (and (= :relax (:kind fm)) (not (:leb fm)))
+                  (and (= :fill (:kind fm)) (not (:reported fm)))) (recur (inc i) bb aa)
               :else false)))))
 
 (def ^:private ^:dynamic *no-fold* false)
@@ -382,12 +389,19 @@
     (if (and v (nil? (:add v)) (nil? (:sub v))) (long (:c v)) 0)))
 
 (defn- eval-fixup [ctx c [_ _ e kind :as fx] _stretch]
+  (when (#{:pcrel-lo12-i :pcrel-lo12-s} (first kind))
+    (let [v (binding [o/*in-set* false] (o/value ctx e 0))]
+      (when (:sub v) (o/fail "expected relocatable expression" e))))
+  (or
   (when (= :leb (first kind))
     (let [v (binding [o/*in-set* false] (o/value ctx e 0))]
       (when-not (or (and (nil? (:add v)) (nil? (:sub v))) (let [k (o/value ctx e 0)] (and (nil? (:add k)) (nil? (:sub k)))))
         (o/fail (str "." (name (nth kind 2)) "128 expression is not absolute") e))
       (when (and (= :sleb (nth kind 2)) (or (:add v) (:sub v)))
-        (o/fail ".sleb128 expression is not absolute" e))))
+        (o/fail ".sleb128 expression is not absolute" e))
+      ;; -riscv-uleb128-reloc=0: no fixup, the bytes the value relaxLEB knew
+      (when (and (or (:add v) (:sub v)) (not (:uleb128-reloc @*rv*)))
+        [0 true {}])))
   (when (#{:pcrel-lo12-i :pcrel-lo12-s} (first kind))
     (let [v (binding [o/*in-set* false] (o/value ctx e 0))
           [hc hfx] (or (when-let [s (:add v)] (hi-fixup ctx s))
@@ -400,7 +414,7 @@
         (or (nil? sa) (nil? oa)) [0 false v]
         (not (and (= (first oa) hsec) (= elf/STB_LOCAL (o/binding-of ctx sa)) (not= 10 (:type @sa)))) [0 false v]
         :else (let [val (- (+ (long (second oa)) (long (:c hv))) (+ (long (:offset @hc)) (long (first hfx))))]
-                [val (and (= :pcrel-hi20 (first (nth hfx 3))) (pcrel-resolved? ctx sa hc)) v])))))
+                [val (and (= :pcrel-hi20 (first (nth hfx 3))) (pcrel-resolved? ctx sa hc)) v]))))))
 
 ;; addReloc's tail: relaxableFixupNeedsRelocation
 (defn- relax-reloc? [k] (not (#{:rvc-jump :branch :rvc-branch :qc-e-branch :rvc-imm} k)))
@@ -552,8 +566,9 @@
                     (if (= -1 (long (:known e))) [] (o/unsupported :insn-fixup (str ".insn with a symbolic operand (" (:insn e) ")"))))
             ch (o/cur-data! ctx) ^java.util.ArrayList b (:bytes @ch) base (.size b)]
         (doseq [x (word-bytes (:word e) (:size e))] (.add b x))
-        (doseq [[off size x k p a] fxs]
-          (.add ^java.util.ArrayList (:fixups @ch) (o/with-pos ctx [(+ base (long off)) size (o/resolve-expr ctx x) k p a])))
+        (doseq [[off size x k p a :as f] fxs]
+          (.add ^java.util.ArrayList (:fixups @ch)
+                (vary-meta (o/with-pos ctx [(+ base (long off)) size (o/resolve-expr ctx x) k p a]) merge (select-keys (meta f) [:diag]))))
         (when (lr? fxs)
           (let [sec (o/cur-sec ctx)]
             (swap! ch assoc :lr true)
@@ -605,6 +620,8 @@
 (defn- attr-value [tag v]
   (if (odd? (long tag)) v (enc/ev v)))
 
+(def ^:private ^:dynamic *in-align* false)
+
 (defn- directive [ctx h args]
   (let [form (cons (symbol "asm" h) args)
         cv (fn [e] (let [e (o/resolve-expr ctx e)] (or (o/const-value e @(:syms ctx)) (o/unsupported :expression (str "." h " " (pr-str e))))))
@@ -627,7 +644,15 @@
       ("half" "short" "2byte" "hword") (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 2))
       ("dword" "quad" "8byte") (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 8))
       "byte" (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 1))
-      "align" (o/directive! ctx (cons 'asm/p2align args))
+      ;; the alignments (`.align` a power of two, RISCVMCAsmInfo's AlignmentIsInBytes false), each tagged with the subtarget's
+      ;; Zca (relaxAlign's MinNopLen under -riscv-align-rvc=0)
+      ("align" "p2align" "balign" "p2alignw" "p2alignl" "balignw" "balignl")
+      (if *in-align*
+        :unhandled
+        (do (binding [*in-align* true] (o/directive! ctx (cons (symbol "asm" (if (= h "align") "p2align" h)) args)))
+            (let [^java.util.ArrayList cs (:chunks @(o/cur-sec ctx)) c (.get cs (dec (.size cs)))]
+              (when (= :align (:kind @c)) (swap! c assoc :zca (enc/has? (st) "FeatureStdExtZca"))))
+            nil))
       ("uleb128" "sleb128")
       (doseq [e args]
         (let [e (o/resolve-expr ctx e) k (if (= h "uleb128") :uleb :sleb)]
@@ -669,13 +694,15 @@
 ;; the file's end: R_RISCV_ALIGN, the attributes, e_flags
 
 (defn- align-relocs!
-  "relaxAlign: a code alignment after its section's first linker-relaxable instruction, wider than 2, padded by its width less
-  2 bytes of NOPs with an R_RISCV_ALIGN whose addend is that width; linker-relaxable itself."
+  "relaxAlign: a code alignment after its section's first linker-relaxable instruction, wider than MinNopLen, padded by its width
+  less MinNopLen bytes of NOPs with an R_RISCV_ALIGN whose addend is that width; linker-relaxable itself. MinNopLen is 2, or
+  under llvm-mc's -riscv-align-rvc=0 2 with Zca at the directive and 4 without."
   [ctx]
   (doseq [sec (:sections ctx) :let [fl (:first-lr @sec)] :when fl
           c (vec (:chunks @sec)) :let [m @c]
-          :when (and (= :align (:kind m)) (:nops m) (> (long (:order m)) (long fl)) (> (long (:align m)) 2))]
-    (let [size (- (long (:align m)) 2)]
+          :let [minnop (if (or (:align-rvc @*rv*) (:zca m)) 2 4)]
+          :when (and (= :align (:kind m)) (:nops m) (> (long (:order m)) (long fl)) (> (long (:align m)) minnop))]
+    (let [size (- (long (:align m)) minnop)]
       (reset! c {:kind :data :offset 0 :order (:order m) :sec (:sec m) :lr true
                  :bytes (java.util.ArrayList. ^java.util.Collection (vec (nops size 0)))
                  :fixups (doto (java.util.ArrayList.) (.add [0 0 size [:align false] false 0]))}))))
@@ -737,9 +764,9 @@
 
 (defn run-state
   "The run's starting state from llvm-mc's options."
-  [{:keys [rv64 mattr cpu abi src build-attributes] :or {rv64 true}}]
+  [{:keys [rv64 mattr cpu abi src build-attributes uleb128-reloc align-rvc] :or {rv64 true uleb128-reloc true align-rvc true}}]
   (let [s (enc/initial-state rv64 cpu (vec mattr))]
-    {:st s :st0 s :arch (isa-string s) :abi abi :src src
+    {:st s :st0 s :arch (isa-string s) :abi abi :src src :uleb128-reloc uleb128-reloc :align-rvc align-rvc
      :attrs (when build-attributes [[5 (isa-string s)]])}))
 
 (defn assemble
@@ -771,7 +798,9 @@
      :cpu (second (re-find #"-?-mcpu[= ]+(\S+)" cmd))
      :abi (second (re-find #"-?-target-abi[= ]+(\S+)" cmd))
      :defsym (o/defsyms (o/defsym-of cmd))
-     :build-attributes (boolean (re-find #"-riscv-add-build-attributes\b" cmd))}))
+     :build-attributes (boolean (re-find #"-riscv-add-build-attributes\b" cmd))
+     :uleb128-reloc (not (re-find #"-riscv-uleb128-reloc=(0|false)\b" cmd))
+     :align-rvc (not (re-find #"-riscv-align-rvc=(0|false)\b" cmd))}))
 
 (defn -main
   "object IN.s OUT.o [LLVM-MC-OPTIONS...]: the object written; dump OBJ: Arbace's reader's view."
