@@ -2052,6 +2052,15 @@ covers what.
   operand types' MCOperandPredicates of `llvm/lib/Target/RISCV/RISCVInstrInfo{,C,Zc}.td`, rule for rule (all extracted into `.tmp/`,
   never committed); works derived from them, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
   written by hand; no code is copied.
+- RV6 (doc/asm/RISCV64-SURVEY.md, "As built: RV6"; RVS10 (a)): `arbace/asm/riscv64/link.ae` (riscv64's relocations, relaxation,
+  -r, the attributes' merge), `linkview.ae` (llvm-objdump's, llvm-readelf's, llvm-readobj's and llvm-nm's views), `lldcheck.ae` and
+  RV6's additions to `arbace/asm/link.ae` follow `llvm-project-23.1.5.src.tar.xz`'s `lld/ELF/Arch/RISCV.cpp`, `lld/ELF/{InputSection,
+  Relocations,Writer,LinkerScript,ScriptParser,OutputSections,Driver,Target}.cpp`, `llvm/lib/TargetParser/RISCVISAInfo.cpp`,
+  `llvm/lib/Support/RISCVISAUtils.cpp`, `llvm/tools/llvm-objdump/llvm-objdump.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`,
+  `llvm/tools/llvm-nm/llvm-nm.cpp`, `llvm/lib/Object/ELFObjectFile.cpp` and `llvm/lib/Target/RISCV/MCTargetDesc/RISCVMCTargetDesc.cpp`,
+  rule for rule (extracted into `.tmp/`, never committed); works derived from them, under the Apache License 2.0 with the LLVM
+  Exceptions (section "LLVM (clang)" below); written by hand; no code is copied. `test/asm/lld-riscv64/p4.s` is Arbace's own;
+  `test/asm/lld_objects.py` runs the host's LLVM tools by hand (the oracle tier).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s

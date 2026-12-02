@@ -334,7 +334,7 @@
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...): {:bytes BYTES} (and :layout with the option :layout), or {:error MESSAGE}, or
   {:unsupported CLASS :what TEXT}."
-  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script emit-relocs wrap] :or {entry "_start"}}]]
+  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script emit-relocs wrap gc-sections] :or {entry "_start"}}]]
   (try
     (let [image-base (:image-base *arch*) max-page (:max-page *arch*) common-page (:common-page *arch*)
           aarch64? (= 183 (:machine *arch*))
@@ -352,9 +352,40 @@
                 (if (.contains seen sig)
                   (doseq [m members] (.add discarded [(:idx f) m]))
                   (.add seen sig))))
-          live? (fn [fi i] (let [i (long i)]
-                             (and (pos? i) (< i 0xff00) (not (.contains discarded [fi i]))
-                                  (not (ignored? (sec-of files fi i))))))
+          live0? (fn [fi i] (let [i (long i)]
+                              (and (pos? i) (< i 0xff00) (not (.contains discarded [fi i]))
+                                   (not (ignored? (sec-of files fi i))))))
+          ;; --gc-sections (MarkLive, RV6): from the entry's section, --undefined's, the sections lld keeps (not allocated, notes,
+          ;; init and fini arrays, .ctors/.dtors, SHF_GNU_RETAIN, a C identifier's when __start_/__stop_ is referenced) through
+          ;; their relocations' targets; the rest is not live
+          live? (if-not gc-sections
+                  live0?
+                  (let [t0 (resolve-symbols! files live0?)
+                        def-of (fn [n] (let [g (.get ^java.util.LinkedHashMap t0 n)]
+                                         (when (and g (= :defined (:state g)) (< 0 (long (:shndx (:sym g))) 0xff00)) [(:file g) (long (:shndx (:sym g)))])))
+                        marked (java.util.HashSet.)
+                        todo (java.util.ArrayDeque.)
+                        mark! (fn [k] (when (and k (live0? (first k) (second k)) (not (.contains marked k))) (.add marked k) (.add todo k)))
+                        start-stop (set (for [[n] t0 :let [[_ x] (re-matches #"__(?:start|stop)_(.*)" n)] :when x] x))]
+                    (mark! (def-of entry))
+                    (doseq [n undefined] (mark! (def-of n)))
+                    (doseq [f files [i s] (map-indexed vector (:sections (:o f)))
+                            :let [fl (long (:flags s)) nm (:name s)]
+                            :when (or (zero? (bit-and fl elf/SHF_ALLOC)) (= SHT_NOTE (long (:type s))) (pos? (bit-and fl 0x200000))
+                                      (#{SHT_INIT_ARRAY SHT_FINI_ARRAY SHT_PREINIT_ARRAY} (long (:type s)))
+                                      (re-matches #"\.(init|fini|ctors|dtors|jcr)(\..*)?" nm) (contains? start-stop nm))]
+                      (mark! [(:idx f) i]))
+                    (loop []
+                      (when-let [[fi i] (.poll todo)]
+                        (doseq [r (get (:relocs (nth files fi)) i)
+                                :let [y (nth (:symbols (:o (nth files fi))) (:sym r))]
+                                :when (pos? (long (:sym r)))]
+                          (if (= elf/STB_LOCAL (long (:bind y)))
+                            (mark! [fi (long (:shndx y))])
+                            (mark! (def-of (wrap-name wrap (:name y))))))
+                        (recur)))
+                    (fn [fi i] (and (live0? fi i)
+                                    (or (zero? (bit-and (long (:flags (sec-of files fi i))) elf/SHF_ALLOC)) (.contains marked [fi (long i)]))))))
           ^java.util.LinkedHashMap table (resolve-symbols! files live?)
           ;; --undefined: a reference; --defsym: a definition by an expression of symbols and numbers (a script assignment)
           _ (doseq [n undefined :when (nil? (.get table n))]
