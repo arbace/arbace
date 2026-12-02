@@ -1286,3 +1286,112 @@ still names the 16.
 
 What is left of C3: nothing for the six. Beyond them, 1,119 methods of const-parameter impls still have no attributes from the
 sources (macro-made impls); a case that calls one would refuse its facts again.
+
+## H1: the host's synthetic own runs (2026-12-02, branch `rust-host-1202`)
+
+Queue 600's part H1 (the Mac's coordinator, 2026-12-02 07:15 UTC): synthetic drops.rs, generics.rs and rc-refcell.rs exited 101
+when built own (the host's regression run at bf9a76302, 63 of 67). Base `600-rust-l2-whole-closure` 258e082be, worktree
+`.tmp/worktrees/rust-600r-1201`; scratch, scripts and logs in its `.tmp/h1/`.
+
+**Bisecting by unit.** `.tmp/h1/splice.py OURS.ll RUSTC.ll NAMES OUT.ll` puts rustc's definitions of the named functions (from
+the synthetic pack's x.ll) into our codegen unit, with the constants, declarations and types they need (rustc's private globals
+renamed), and `probe.sh` runs the result through `bin/rsi check --front own` (RSI_FRONT_DIR, one program); `bisect.sh` probes K
+chunks in parallel, each with every differing function rustc's but the chunk's (`llcmp.py` lists the functions whose normalized
+bodies differ). A full splice passes and the pristine x.ll passes, so the harness judges as the check does.
+
+**generics.rs** (the 600r head's IR, `.tmp/rust-front/rsi-600r-synthetic`): 414 functions differ; two rounds of 8 probes (about 6
+minutes each) leave `<[String]>::last`: its `if let [.., last] = self` is `&(*_1)[-1 of 1]` (ConstantIndex from the end), which
+our codegen wrote `getelementptr String, ptr %self, i64 -1` (the array layout's count, 0, minus 1) where rustc writes `len - 1`,
+so `peek()` read the String before the buffer (`Some("` then `end byte index 0 is out of bounds for string of length
+175921860444163`). Already fixed on the line by 600c's 644783cb0 (codegen.ae: an SSA fat pointer's length for a constant index
+from the end; merged at slice 16, not in the 600r branch that ran it). At 258e082be generics.rs passes own, with or without the
+glue below. No commit.
+
+**drops.rs and rc-refcell.rs**: the 600r analysis's "cause 2". `bin/rsi check --front own` builds by rsi-build's defaults, where
+RF_DROP_GLUE was unset and every drop of the program's own and the native library bodies was a plain branch: a `RefMut` never
+released, `RefCell already borrowed` (drops.rs:34, rc-refcell.rs:18), status 101. With RF_DROP_GLUE=1 both pass (the rsi check's
+own build, and the record's configuration: RF_NATIVE_IFACE, RF_NATIVE_NAMES, RF_EXTRA_IFACE, `--native-core`, all four pass).
+The reason it was off, unwind.rs's native-std run faulting at its second catch_unwind, was drop_glue::<dyn Any + Send> calling
+itself, fixed by rust-c6-1120's virtual drop. **Fix** (bd47a6265, build_run.ae): `drop-glue-on?`, the glue by default,
+RF_DROP_GLUE=0 off; pack-compare's `*drop-glue-at-run?*` follows it. The 600r note that the default alone "turns std.rs's wrong
+output into two undefined functions" holds for the IR: under the helper's interface std.rs's `drop_glue::<SplitWhitespace>`
+stays undecided (a `<IsWhitespace as Pattern>::Searcher` projection; RF_EXTRA_IFACE alone does not decide it, RF_NATIVE_IFACE
+does), rsi's lowering refuses the unknown global, and the check takes the pack's IR for std.rs, which passes.
+
+**errors.rs** passes own at 258e082be (600r's 2891c5fea, merged): status 0, rustc's 738 bytes, with and without the glue.
+
+**essential-known.txt** (ebf2fc423): `bin/rust-front essential` failed at the base on two summary lines alone, the passes 600c's
+6bf21c7c6 added (RemoveUninitDrops and SimplifyCfg-remove-false-edges run only for a body marked :uninit-drops, none of the
+essential programs': 0 of 0); the same with RF_DROP_GLUE=0. Re-recorded with `--record`.
+
+**Measure** (bd47a6265, `bin/rsi check --front own`, rsi-build's defaults, no RSI_FRONT_DIR; run as five checks at once, samples
+and the synthetic corpus in four `--only` parts of 17, 17, 17 and 16, RSI_JOBS=2, about 34 minutes, peak 6.4 GB a check):
+
+| | pass | own (front.tsv) | was (11-30, bf9a76302) |
+|---|---|---|---|
+| synthetic | **67 of 67** | 66 (panic-assert-eq.rs: assert_failed::<i64, i64> not collected, as at 11-30 and with RF_DROP_GLUE=0) | 63 of 67 pass, 66 own |
+| samples | **6 of 6** | 4 (std.rs: the SplitWhitespace glue above; threads.rs: a thread-local static without its symbol, as at 11-30 and with RF_DROP_GLUE=0) | 4 of 6 pass, 5 own |
+
+The four controls differ (std-vs-panics, synthetic-ints, -panic, -status). `bin/rust-front essential` passes (after ebf2fc423),
+`bin/rust-front core-essential` passes. Not run: the record (`--record`), the AOT level, the UI programs, the gate.
+
+Left: std.rs own under the plain configuration needs `needs_drop` of SplitWhitespace decided under the helper's interface (or the
+native interface by default); threads.rs's thread-local static symbol and panic-assert-eq.rs's uncollected `assert_failed` are
+older and untouched.
+
+## H2: the host's own-build gaps (2026-12-02, branch `rust-host-1202b`)
+
+Queue 600's part H2 (the Mac's coordinator, after H1): three cases that `bin/rsi check --front own` builds from the pack under
+rsi-build's defaults (the helper's std-iface.edn, no `--native-core`, the glue on since H1's bd47a6265). Base H1's 1068c4e20;
+worktree `.tmp/worktrees/rust-600r-1201`, scratch and logs in its `.tmp/h2/` (`rb.sh` one rsi-build, `probe.sh`/`probe-sym.ae` a
+mono question inside one program's build-program, `m.sh` the measure).
+
+**panic-assert-eq.rs** ("a local instance not collected", `assert_failed::<i32, i32>`). `core::panicking::assert_failed` is
+`#[inline(never)]`, so rustc takes std's instance even without share-generics (Instance::upstream_monomorphization; std's IR
+defines `_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedllECsddYV2PBJW9h_3std`, the record's callee). Mono named it the
+program's instance and nothing collected it: the program's build bound no `*upstream-defs*` (lib-unit alone did, 600e), and
+upstream-symbol tried only core and alloc with the program's crate identity left in `*local*`. Fix: 6fec04fd1 (mono.ae: for a
+program, every crate of `*crates*`, each written as its own unit writes it, the lowest StableCrateId among the exporters, as
+upstream_monomorphizations_provider; lib-unit's path unchanged) and 0599ddd17 (build_run.ae binds `RF_UPSTREAM_DEFS`; rsi-build
+makes it from the std IR the program links, RSI_STD_DIR's or the pinned build's, every define outside internal and private
+linkage, as LIB_UNIT_UPSTREAM_DEFS; `none`: off). The unit declares std's symbol and passes the check.
+
+**std.rs** (`drop_glue::<SplitWhitespace>`, an unknown global at rsi's lowering). `RF_DROP_GLUE_TRACE=1` named the assumption:
+`<MultiCharEqPattern<IsWhitespace> as Pattern>::Searcher` (CharPredicateSearcher's field) did not normalize, so needs_drop took
+it as needing drop. The helper's interface has IsWhitespace's Fn impls and Pattern's blanket impl but not core's crate-private
+`MultiCharEq` trait, its impls or `MultiCharEqSearcher`; the native interface (`std-iface-native.edn`) has them. Next came
+`drop_glue::<hash_map::Iter<u32, u32>>` (hashbrown's `map::Iter` unknown), which std/deps' hashbrown pass gives.
+
+**threads.rs** (codegen: "a thread-local static without its symbol"). The tlsref without a symbol is in std's body
+`{impl#0}::with::CONTEXT::{constant#0}::{closure#0}` (mpmc's Context::with). Its DefId path is right, but v0 of `{impl#0}` needs
+the inherent impl's self type, and the helper's interface has no `impl Context` (v0: "the type [:err]"). With the native
+interface's impl, std-static-symbol gives rustc's `_RNvNCNKNvNvMNtNtNtCsddYV2PBJW9h_3std4sync4mpmc7contextNtBa_7Context4with7CONTEXT0023___RUST_STD_INTERNAL_VAL`
+(checked against the samples pack's x.ll).
+
+Both have one cause: with-extra-iface already merged RF_EXTRA_IFACE's facts where the interface has none, but native-run called
+it only with native bodies (RF_CORE_NATIVE). That is why H1's RF_EXTRA_IFACE alone decided nothing. **Fix** c2bf65693 (build_run.ae
+and bin/rust-front): native-run merges them whenever RF_EXTRA_IFACE names files. rsi-build's default RF_EXTRA_IFACE, when unset
+and RF_NATIVE_IFACE is not 1, is `$work/std-iface-native.edn` when present, with std/deps' hashbrown, libc and unwind passes (as
+lib-unit's and the 11-29 record's), and inputs.tsv's C4 words say so (still not own). Considered: RF_NATIVE_IFACE=1 by default, a
+wider switch (the crates' identities and names too) than the missing facts; core-whole-iface.edn alone, which has MultiCharEq but
+not std's private impls. In a checkout without std-iface-native.edn nothing changes.
+
+**Not fixed: threads.rs is still the pack's.** It now gets through codegen and the lowering (tlsrefs 4/4, layouts 6,174 of 6,174),
+and stops at three of its own bodies (main, `main::{closure#0}::{closure#0}`, `main::{closure#11}`). Each takes the record's body
+because a promoted `&LOCAL` / `&NOISY` (thread_local!'s `const LOCAL: LocalKey<..>`, `(unevaluated "6" [] nil)`) is not evaluated.
+Beside it, both thread-locals' initializers are refused (tls-inits 0/2: CTFE's call of `LazyStorage::<..>::new`, which needs
+an exported body, none under the plain configuration). These are the program's constants' CTFE, not the static's symbol, so I
+stopped at the diagnosis (`RF_PROMOTED_TRACE=1`, `.tmp/h2/rb-thr3/threads/build-run.log`).
+
+**Measure** (c2bf65693, `bin/rsi check --front own`, rsi-build's defaults, no RSI_FRONT_DIR, no --record; five checks at once as
+H1's: samples, and synthetic in H1's four `--only` parts; RSI_JOBS=2, 28 to 38 minutes, peak 6.4 GB a check):
+
+| | pass | own (front.tsv) | H1 (bd47a6265) |
+|---|---|---|---|
+| synthetic | **67 of 67** | **67** | 67 of 67, own 66 (panic-assert-eq.rs) |
+| samples | **6 of 6** | **5** (threads.rs above) | 6 of 6, own 4 (std.rs, threads.rs) |
+
+The four controls differ (std-vs-panics in samples, synthetic-ints, -panic and -status each in one part).
+`bin/rust-front essential` passes (its summary equals essential-known.txt, 3 min 41 s, 2.1 GB) and `bin/rust-front
+core-essential` passes (566 equal, 1 equal-alloc-ids, its known summary, 4 min 50 s, 2.5 GB).
+Not run: the record, the AOT level, the UI programs, the gate, the record's configuration (600r-1).

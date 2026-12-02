@@ -1179,6 +1179,25 @@
           m))
     {}))
 
+(def ^:private ctfe-core-cache (atom {}))
+
+(defn- ctfe-core-map
+  "queue 600g (slice 25g): the bodies the programs' CTFE calls (std's LocalKey::new, LazyStorage::new) by their exported
+  bodies: native-core-map's, and RF_CTFE_NATIVE's files (rsi-build's native-{alloc,std}-ctfe.edn) beside them, which serve the
+  const evaluation alone (no instance takes them: the plain configuration's bodies stay the record's)"
+  []
+  (let [f (System/getenv "RF_CTFE_NATIVE")]
+    (if (str/blank? f)
+      (native-core-map)
+      (or (get @ctfe-core-cache f)
+          (let [m (merge (into {} (for [^String f1 (str/split f #":") :when (.exists (File. f1))
+                                        x (read-forms (slurp f1)) :when (and (seq? x) (= 'core/body (first x))) :let [e (second x)]
+                                        :when (:body e)]
+                                    [(:def e) e]))
+                         (native-core-map))]
+            (swap! ctfe-core-cache assoc f m)
+            m)))))
+
 (defn- native-sigs
   "queue 474: {def-path {:inputs [T..] :output T}} of the exported native bodies of functions without generic parameters (the
   types their bodies' locals 1..args and 0 have), collect/fndef-sig's last resort"
@@ -2831,11 +2850,20 @@
 
 (def ^:private pack-equal? #{:equal :equal-but-storage :equal-o0})
 
+(defn drop-glue-on?
+  "C6-4 (a): whether a program's build writes its drops with their glue (runtime-body's :drop-glue). On by default since queue
+  600 H1 (2026-12-02, the main host): without it the program's own and the native library bodies' drops are plain branches,
+  nothing dropped, so a program whose output or control flow depends on a drop fails (synthetic drops.rs and rc-refcell.rs: a
+  RefMut never released, `RefCell already borrowed`, status 101; eval std.rs likewise), and every record since 11-29 was made
+  with the glue (RF_DROP_GLUE=1 by hand); RF_DROP_GLUE=0 turns it off"
+  []
+  (not= "0" (System/getenv "RF_DROP_GLUE")))
+
 (def ^:dynamic *drop-glue-at-run?*
   "queue 498 (493-1 (b)): whether the run's runtime-body writes a drop of place P with its glue (drop_glue::<T>), a function of
-  the place form: rust-c6-1120's C6-4 (a) writes it with RF_DROP_GLUE=1, for a plain local's drop alone; without it every drop
-  of a native body is a plain branch, nothing dropped"
-  (fn [p] (and (= "1" (System/getenv "RF_DROP_GLUE")) (seq? p) (= 2 (count p)))))
+  the place form: rust-c6-1120's C6-4 (a) writes it for a plain local's drop alone (by default since queue 600 H1; RF_DROP_GLUE=0:
+  every drop of a native body a plain branch, nothing dropped)"
+  (fn [p] (and (drop-glue-on?) (seq? p) (= 2 (count p)))))
 
 (defn- glue-of [t] (let [g (nth t 6 nil)] (when (and (seq? g) (= 'glue (first g))) g)))
 
@@ -3142,6 +3170,11 @@
         (binding [mono/*crates* (mono/load-crates crates) mono/*lib-dir* (System/getenv "RF_MONO_LIB")
                   ;; RF18 (RFP63 (a)'s reader): std's exported generic instances (the helper's --std-exports, recorded at night)
                   mono/*upstream* (mono/load-upstream (System/getenv "RF_STD_EXPORTS"))
+                  ;; queue 600 H2: the symbols the std IR the program links defines and exports (rsi-build's RF_UPSTREAM_DEFS, made
+                  ;; from that IR as lib-unit's LIB_UNIT_UPSTREAM_DEFS is): an `#[inline(never)]` generic instance an upstream crate
+                  ;; exports is that crate's (Instance::upstream_monomorphization without share-generics), never the program's
+                  ;; (panic-assert-eq.rs's `assert_failed::<i32, i32>`, std's: declared, not collected)
+                  mono/*upstream-defs* (mono/load-upstream-defs (System/getenv "RF_UPSTREAM_DEFS"))
                   ;; RF19: core's macro-made functions' attributes (bin/rust-front core-attrs; rsi-build's RF_CORE_ATTRS)
                   mono/*macro-attrs* (mono/load-macro-attrs (System/getenv "RF_CORE_ATTRS"))
                   ;; queue 524 (C3): with the attributes the exports carry of the functions nested in an entry and of its callees
@@ -3159,7 +3192,12 @@
               (mem-mark (str n " bodies built"))
               ;; queue 443: the exported library bodies' crate-private functions in the run's interface (a path it has kept)
               ;; queue 462: and their crate-private impls and traits, with the traits' kinds in the names
-              (when (seq (native-core-map))
+              ;; queue 600 H2: and RF_EXTRA_IFACE's facts without native bodies too (rsi-build's default: the crates' native
+              ;; interface, std-iface-native.edn), the crate-private items the helper's interface lacks: core::str::pattern's
+              ;; MultiCharEq impls and MultiCharEqSearcher, which normalizing SplitWhitespace's `<MultiCharEqPattern<IsWhitespace> as
+              ;; Pattern>::Searcher` needs (std.rs's drop_glue::<SplitWhitespace>), and mpmc's `impl Context`, whose method's
+              ;; thread-local static rustc's path names (threads.rs's `{impl#0}::with::CONTEXT`)
+              (when (or (seq (native-core-map)) (some seq (vals (extra-iface-files))))
                 (try (let [[si std] (with-extra-iface c/*si* c/*std*)] (set! c/*si* si) (set! c/*std* std))
                      (catch IllegalStateException _ (swap! lines conj "native: the interface is not bound: no crate-private function added"))))
               (let [;; RFP49 (a): the function constants of the record's std instances' bodies, whose local instances mono's
@@ -3310,9 +3348,9 @@
                                             ;; call's arguments, as eval-local-const's
                                             depth (atom 0)
                                             call (fn [cd targs vals]
-                                                   (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                   (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                      (swap! lines conj (str "ctfe wanted " cd)))
-                                                   (when-let [e (and (< @depth 4) (get (native-core-map) cd))]
+                                                   (when-let [e (and (< @depth 4) (get (ctfe-core-map) cd))]
                                                      (swap! depth inc)
                                                      (try (binding [*arg-values* vals]
                                                             (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil nil local-const true))
@@ -3397,14 +3435,15 @@
                                                cl (do (fact! :locs true) (list 'loc (lib-loc-file (first cl)) (second cl) (nth cl 2)))
                                                :else (do (fact! :locs false #(str "assert " (pr-str (take 3 (rest t))))) (list 'loc "?" 0 0)))))
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
-                        ;; C6-4 (a): RF_DROP_GLUE=1, a drop's glue symbol (runtime-body's :drop-glue); off by default: without
-                        ;; it the program's and the native library bodies' drops are plain branches (nothing dropped), and
-                        ;; with it unwind.rs's native-std run (rsi-native) faults at its second catch_unwind: the ci leg judges
+                        ;; C6-4 (a): a drop's glue symbol (runtime-body's :drop-glue), on by default since queue 600 H1
+                        ;; (drop-glue-on?; RF_DROP_GLUE=0: the program's and the native library bodies' drops plain branches,
+                        ;; nothing dropped; the native-std run's fault at unwind.rs's second catch_unwind, the reason it was
+                        ;; off, was drop_glue::<dyn Any + Send> calling itself, fixed by rust-c6-1120's virtual drop)
                         ;; queue 542 (round 10): with the program's closures' upvars bound, as the facts were made: codegen runs
                         ;; outside build-program's bindings, where a local closure's upvars were unknown, so needs_drop of a
                         ;; by-value closure (an FnOnce body's self, `move || { tx.send(..) }`) was false and its drop left out
                         ;; (the Sender never dropped, the channel's receiver parked for ever: threads.rs's livelock)
-                        :drop-glue (when (= "1" (System/getenv "RF_DROP_GLUE"))
+                        :drop-glue (when (drop-glue-on?)
                                      (fn [t] (binding [build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))
                                                        mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))]
                                                (mono/drop-glue-symbol n t))))
@@ -3582,9 +3621,9 @@
                                       (if-let [sb (some (fn [[nm b _]] (when (and b (= nm p)) b)) bodies)]
                                         (let [uv (:unit-variant nf) lay (:layout-of nf) depth (atom 0)
                                               call (fn [cd targs vals]
-                                                     (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                     (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                        (swap! lines conj (str "ctfe wanted " cd)))
-                                                     (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
+                                                     (when-let [e (and (< @depth 8) (get (ctfe-core-map) cd))]
                                                        (swap! depth inc)
                                                        (try (binding [*arg-values* vals]
                                                               (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil uv nil nil lay nil true))
