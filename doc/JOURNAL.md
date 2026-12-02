@@ -27162,3 +27162,22 @@ duplicate unsized-slice drop; ff964e39e's spread-argument part stays.
   next). The five gimli bodies were re-exported into this copy only; gimli's export is 600c's.
 Measured once on the copy: std L2 6,428 -> 6,440 equal of 6,487, items 381; own 10,049; threads.rs 92 -> 80 (std 71),
 abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
+
+## 2026-12-02 — Rust C6: slice 22, the tree after the fifth merge; __rust_try and gimli::mmap own (queue 600, VM)
+
+What was done: merged 600c's c6fcd8b89 (27c, then 28c instead of febdd3f95), the host's 3828c05a4 (rust-host-1202b, containing
+1202), 600g's e236d385a and 08dca8750, and 600e's 5b54792ab, each checked (fix commits reverse-apply, shared files balanced;
+ff964e39e's slice drop not taken, 600e's fdebb7772 kept; b77041f89 earlier). Journals rebuilt by heading. Keys recorded for each
+line's wanted ones. Two fixes: a62a95b92 (lib_unit.ae: the compare judges codegen's own module functions, catch_unwind's
+__rust_try, equal and own) and fdec20ed9 (mono.ae: the instance-def is a value beside a module of its name, gimli::mmap). The
+measure: 600c's core, alloc, object and rustc_demangle exports by copy (ANSWERS 600-6), the rest exported here, rounds and
+compares once, checks.sh once (the three closures after own), the scoped regression once beside the measure's last round.
+
+Numbers: std L2 6,428/6,483 -> 6,456/6,497 (32 differ, 9 refused), items 381 -> 382 of 385; core, alloc and every backtrace crate
+and hashbrown all equal; own 10,037 -> 10,070; abort.rs 91 -> 60, eval/std.rs 91 -> 60, eval/threads.rs 92 -> 61; the 74 cases
+7,185 -> 4,922. No case all own; no equal row lost. Regression: pack-compare-test, inline-test, type-id-check, essential and
+core-essential pass.
+
+Why: the coordinator's slice 22. Alternatives considered: a MIR ForceInline for rust_eh_personality_impl's sign_lpad (one item;
+moved to 600e with std's remaining refused rows and signal_handler); re-exporting gimli, made before the coordinator's note to copy
+600c's; it proved byte for byte 600c's 29c export, so it was kept rather than redone.
