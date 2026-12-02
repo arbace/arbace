@@ -27146,3 +27146,14 @@ enum's type parameters of its name (rustc's DefPathData::TypeNs); gimli's Either
 census of abort.rs's 82 std rows (slice 21's own tree) against this slice's one std compare: 13 equal, 32 differ, 14 refused,
 23 without a row; Timespec and sleep become equal with the deps refresh. No own recompute, as the coordinator asked: the main
 line's next measure gives the closure's numbers.
+
+## 2026-12-02 — Rust C6: slice 26g, a duplicate dropped (queue 600g, VM)
+
+26g's variant-namespace fix (mono.ae, an extern enum variant in the type namespace with disambiguator 1 after a type
+parameter of its name, for gimli's Either::B) was dropped as a duplicate of 600e's 6cc841163 (slice 23e). 600e's rule, which
+counts all the same-name type parameters, is kept: the branch was reset to b287401b6 and 600e's 238742140 merged (7238cd6d6).
+Probe b54, rerun once on the merge (std's elf Mapping::new, L2 to the std targets), has the same four rows equal under 600e's
+rule: elf::{impl#0}::new::{closure#0}, Option::<Context>::map's instance, Either::B's constructor and its FnOnce::call_once
+shim (3,384 of 3,405 callees equal, as with the dropped fix). Left in threads.rs on 24g's data, singletons without a class of
+this line: addr2line's unit::parse (a load's order beside a drop flag's store), core's niche_types I32NotAllOnes::new (a
+pattern type's layout) and rust_eh_personality's `#[rustc_force_inline]` sign_lpad.
