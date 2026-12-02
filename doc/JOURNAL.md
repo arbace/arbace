@@ -27077,3 +27077,28 @@ and rebuilt no crate's unit.
 Measured once: std L2 6,353 -> 6,386 equal of 6,484, items 376 of 385; own 9,962; threads.rs 180 -> 146 rustc's (std 128);
 abort.rs 174 -> 141; beyond abort.rs 6 -> 5. One equal row was lost, append_to_string<&File>: its body comes from the copied
 alloc export, made before 600c's line had my 22g DerefMut fix. Survey: "Slice 23g", with the wanted keys.
+
+## 2026-12-02 — Rust C6: slice 28c, rustc_demangle's last rows and object's ReadError class (queue 600c, VM)
+
+What was done:
+- Base febdd3f95; the main line had not moved.
+- rustc_demangle 579 -> 581 of 581:
+  - 91c916fb9, passes (shared): the FnPtrShim's call span for #[track_caller];
+  - 122e2b871, codegen (shared): a whole-pair field widened to the destination's scalars.
+- abort.rs on a combined tree built from a fresh compare of q572's current std unit, in a copy of q572's cache: the largest class
+  was object's ReadError impls, "not exported", 44 rows with their closures and map_err/ok_or.
+- Exported them with object's two derived eq in this cache. Std's unit rebuilt and compared in the copy: 33 -> 14 refused.
+- One measure on the same combined-tree construction: the 74 cases 10,523 -> 7,019, abort.rs 135 -> 87, eval/std.rs 156 -> 108,
+  threads.rs 136 -> 88. No core or alloc row lost.
+
+Sources: rustc-1.99.1-src's rustc_mir_transform/src/shim.rs (build_call_shim's span), rustc_codegen_ssa/src/mir/operand.rs
+(OperandRefBuilder's field insertion, from_immediate), library/core/src/ops/function.rs, library/core/src/option.rs
+(get_or_insert_with), object 0.37's src/read/mod.rs (ReadError).
+
+Why: the coordinator's slice 28c.
+
+Alternatives considered:
+- Taking core's smallsort instances (12) first: smaller than ReadError's 44, and in std's L2.
+- Recording the object keys in the committed lib-unit-object-keys.txt: left to the main agent as wanted keys, by the rules.
+
+No gate.
