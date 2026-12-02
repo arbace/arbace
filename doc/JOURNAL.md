@@ -29809,3 +29809,46 @@ JV0-JV3 now, JVS1-JVS19 as recommended, JVS20's first step unparked. Full detail
 - Records of one row per file (44,000 rows) were rejected in favour of per-corpus counts, a digest of the passing names and the
   non-passes.
 - Writing the java-check corpus by changing `bin/java-check` now was rejected. It is deferred.
+
+## 2026-12-02 — The .class crop's JV3: JVMS 4.8's format checks with HotSpot's texts, 1,342 JVMS-stated mutants, the 900 by HotSpot's record
+
+Branch `jvm-jv3-1202`, from `jvm-jv01-1202` (`427b6340f`), beside JV2 (`jvm-jv2-1202`, another agent). The user approved JV0-JV3
+today ("Three more light lines"). Full detail is in doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV3", and doc/jvm/SPEC.md §8.
+
+**What was built**
+- `arbace/repr/jvm/checks.ae`: 83 format checks as data, taken from the loader (`arbace/lang/BytecodeFile.ae`'s parse,
+  `Bytecode.ae`'s define, `BytecodeVerifier.ae`'s ClassFormatErrors before type checking), applied over the `:full` forms and the
+  unreadable reasons at `:load` and `:link`. Texts: the loader's where they are HotSpot's (45), else HotSpot's own from jdk26u's
+  `src/hotspot/share/classfile/classFileParser.cpp` at `baf63fbe4`, read in place for its messages only, the loader's kept beside
+  (38). `texts` finds every literal part in its source.
+- `arbace/repr/jvm/mutants.ae`: 82 classes of mutants, each with the JVMS clause stating its verdict; 1,342 mutants of
+  bytecode-check's 24 class files (1,114 refused, 228 well-formed).
+- `bin/repr-jvm check`, `checks`, `checks --corpora`, `checks-oracle` (by hand); `test/jvm/checks.ae`, `checks_corpus.ae`,
+  `checks_oracle.ae`, `HotSpotFormat.java`; records `checks-results.edn`, `checks-corpora.edn`, `checks-oracle.edn`, classes
+  `divergences-checks.edn` (empty); Makefile `repr-jvm-checks`, `repr-jvm-checks-corpora`, `repr-jvm-checks-oracle`.
+
+**Results**
+- Own: 1,342 of 1,342 mutants with the verdict the JVMS states and a check their class names (1 a case).
+- Recorded: bytecode-check's 900 at `:link`, 900 of 900 agreeing with HotSpot's recorded verdicts (0.5 a case), by class of the
+  change (opcode 422, operand 335, max_locals 65, max_stack 54, unchanged 24). Case-weighted judge 0.799.
+- Corpora: 44,143 of 44,143 class files at `:link` (190 s, 4 processes): 44,073 well-formed, 70 module descriptors
+  NoClassDefFoundError as the JVMS states, no non-pass.
+- Negative controls: 2,999, all failing as they must. About 40 s and 0.82 GB for `bin/repr-jvm checks`.
+- The oracle, by hand on jdk26u's JDK (`-Xverify:all`): 1,342 of 1,342 HotSpot verdicts the JVMS's, 1,114 of 1,114 messages
+  HotSpot's character for character.
+
+**Decisions and why**
+- The loader is not changed (embedded; JVS6 (a), JVS15 (a)). Its checks are read as data into a crop path. Where it departs from
+  HotSpot and the JVMS, the checker follows them and records the departure for JVS8's batch: the class's flags before this_class
+  (a module-info.class: NoClassDefFoundError), the name asked for checked after this_class, a non-static field's ConstantValue
+  ignored (4.7.2), a StackMapTable before version 50 not one. The last two were found by the oracle's first run (9 and 1 mutants
+  HotSpot accepted that the loader's data refused).
+- HotSpot's texts where the loader's differ: with the loader's alone, 669 of 1,099 messages were HotSpot's. Alternatives: the
+  loader's texts only (the brief's "HotSpot's message texts" not met), or changing the loader's texts (moves the runtime key).
+- The own mutants judge on the error class the JVMS states and a named check, not the message: the JVMS states no texts. The
+  messages are pinned by the records' digests and compared with HotSpot's by the oracle tier.
+- bytecode-check's 900 are judged at `:link` on a projection (a ClassFormatError where HotSpot's is one, a VerifyError only where
+  it is one), since their verdicts are mostly the type checker's (JV4's). They stay at 0.5; retiring them (JVS13 (a)) is not
+  decided.
+- Not done: no gate step (JV9's fragment); no loader fix; HotSpot's other attribute checks that the loader does not make; the
+  corpora checked but not mutated.
