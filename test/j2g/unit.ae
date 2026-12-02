@@ -14,6 +14,8 @@
             [arbace.j2g.decls :as decls]
             [arbace.j2g.dyn :as dyn]
             [arbace.j2g.dyncf :as dyncf]
+            [arbace.j2g.fromfn :as fromfn]
+            [arbace.repr.go.print :as gp]
             [arbace.j2g.edge :as edge]
             [arbace.j2g.jrt :as jrt]
             [arbace.j2g.embed :as embed]
@@ -2008,7 +2010,107 @@
              (nil? r4) (pr-str r4)))
     nil))
 
+;; the split program (J2G-SPEC §4.2, §5.12, "As built: the program's packages"; the user's decisions of 2026-12-02): the
+;; fixture test/j2g/unit/split's classes in arbace/jp, lang's Dyn without their slots, jpdyn's DynCore and DynP with
+;; every slot, the proxies' DynSub types in its shards (a proxy of java.io.Writer keeps the program interface's
+;; methods), FromFn of a program functional interface in jp, and no import cycle; the control: unsplit, as before.
+
+(defn test-split []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/split" :tree true} {:files ["jdk/forms/java/lang/Runnable.ae"]}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        state (fn [] {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})})
+        run (fn [f] (w/with-world world
+                      (binding [m/*w* mw env/*declared* (:classes e) code/*pkgstate* (state)]
+                        (try (f) (catch Throwable t (.printStackTrace t) [(str "threw: " t)])))))
+        heads (fn [fs] (set (for [x (tree-seq coll? seq fs) :when (symbol? x)] x)))
+        imports (fn [pkg fs] (set (run #(out/file-imports pkg fs))))
+        method? (fn [fs recv nme] (some #(and (seq? %) (= 'go/method (first %)) (= nme (second %))
+                                              (= recv (:tag (meta (first (first (filter vector? %)))))))
+                                        fs))
+        reset (fn [] (reset! nm/program-packages {}) (reset! nm/program-pkgs #{}))
+        greet 'Greet_String__String
+        unsplit (do (reset) (run #(vec (dyn/forms own))))
+        _ (reset! nm/program-packages {"sq/Greeter" "jp" "sq/Maker" "jp" "sq/Use" "jp"})
+        _ (reset! nm/program-pkgs #{:jp :jpdyn})
+        shards (run #(dyn/shards own))
+        _ (swap! nm/program-pkgs into (map first shards))
+        lang (run #(vec (dyn/forms own)))
+        jpdyn (run #(vec (dyn/jpdyn-forms own)))
+        subs (vec (for [[pkg cs] shards] [pkg cs (run #(vec (dyn/shard-forms own pkg cs dyncf/cf-entry)))]))
+        cf (run #(vec (dyncf/forms own)))
+        fromfn (run #(binding [fromfn/*pkg* :jp] (vec (fromfn/forms ["sq/Maker"]))))
+        imps (merge-with merge
+                         {:lang (into {} (for [q (concat (imports :lang lang) (imports :lang cf))] [q ["j2g_dyn.go"]]))}
+                         {:jpdyn (into {} (for [q (imports :jpdyn jpdyn)] [q ["j2g_dyn.go"]]))}
+                         (into {} (for [[pkg _ fs] subs] [pkg (into {} (for [q (imports pkg fs)] [q ["j2g_dynsub.go"]]))]))
+                         {:jp (into {} (for [q (imports :jp fromfn)] [q ["j2g_fromfn.go"]]))})
+        writer (some (fn [[pkg cs fs]] (when (some #{"java/lang/Throwable"} cs) [pkg fs])) subs)
+        names [(nm/pkg-of "sq/Greeter$1") (nm/user-class? "sq/Use") (out/go-file-name :jp "sq/Use")
+               (nm/compiled-pkg? :jp) (nm/program-pkg? :jpdyn) (nm/split?)]
+        frames (jm/split-frames (gp/read-forms "go/arbace/jrt/throwable.ae"))
+        _ (reset)]
+    (check "split: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "split: names: a nested class's package is its top-level class's (jp), named J_..._J in a J_ file; jp is no compiled namespace's"
+           (= [:jp true "J_sq_Use.go" false true true] names) (pr-str names))
+    (check "split: control: unsplit, lang's dynCore has the program interface's method and the proxies' slot maps"
+           (and (method? unsplit '(* dynCore) greet) (contains? (heads unsplit) 'dynSlots_DynSub_Throwable)
+                (not (contains? (heads unsplit) 'DynSubRegister)))
+           (pr-str (take 3 unsplit)))
+    (check "split: lang's dynCore has no method of the program interface, nor lang any DynSub type; dynSlots numbers its method"
+           (and (not (method? lang '(* dynCore) greet)) (not (method? lang '(* dynCore) 'Is_J_sq_Greeter_J))
+                (method? lang '(* dynCore) 'Run__V)
+                (not-any? #(and (seq? %) (= 'go/type (first %)) (str/starts-with? (str (second %)) "DynSub_")) lang)
+                (some #(and (vector? %) (= "greet(Ljava/lang/String;)Ljava/lang/String;" (first %))) (tree-seq coll? seq lang)))
+           (pr-str (filter #(and (seq? %) (= 'go/method (first %)) (str/includes? (str (second %)) "Greet")) lang)))
+    (check "split: lang names no package of the program (its imports jrt alone), and registers proxies and DynP (DynSubRegister, DynPRegister, dynDefine)"
+           (and (= #{:jrt} (set (keys (:lang imps))))
+                (every? (heads lang) '[DynSubRegister DynPRegister dynDefine dynSubSlots DynSuperValue]))
+           (pr-str (:lang imps)))
+    (check "split: jpdyn's DynCore has the program interface's methods, its marker, lang's slots, and Run__V (a program default for lang's key)"
+           (and (method? jpdyn '(* DynCore) greet) (method? jpdyn '(* DynCore) 'Polite_String__String)
+                (method? jpdyn '(* DynCore) 'Is_J_sq_Greeter_J) (method? jpdyn '(* DynCore) 'Run__V)
+                (contains? (heads jpdyn) 'jp/J_sq_Greeter_J_Polite_String__String))
+           (pr-str (take 8 jpdyn)))
+    (check "split: DynP has Dyn's own methods (Ref ... Equals_O__Z), registered with the program's interfaces at init"
+           (and (every? #(method? jpdyn '(* DynP) %) '[Ref GetClass__Class Clone__O ToString__String HashCode__I Equals_O__Z])
+                (contains? (heads jpdyn) 'lang/DynPRegister) (contains? (heads jpdyn) 'jp/J_sq_Greeter_J_class)
+                (contains? (heads jpdyn) 'lang/RT_IntCast_O__I))
+           (pr-str (filter #(and (seq? %) (= 'go/method (first %)) (= '(* DynP) (:tag (meta (first (first (filter vector? %))))))) jpdyn)))
+    (check "split: a shard's DynSub_Throwable (a JDK class's proxies) embeds its struct and jpdyn's DynCore (every slot, the program's too), its extras after dynSlots, registered in lang"
+           (let [[_ fs] writer
+                 ty (some #(when (and (seq? %) (= 'go/type (first %)) (= 'DynSub_Throwable (second %))) %) fs)]
+             (and ty (= '(struct jrt/Throwable jpdyn/DynCore) (last ty))
+                  (contains? (heads fs) 'dynExtras_DynSub_Throwable) (contains? (heads fs) 'lang/DynSubRegister)
+                  (contains? (heads fs) 'dynCfNew_DynSub_Throwable) (not (contains? (heads fs) 'dynSlots_DynSub_Throwable))))
+           (pr-str (take 6 (second writer))))
+    (check "split: lang's j2g_cf.go finds the superclasses through the registry (no dynCfNew_ of its own)"
+           (and (contains? (heads cf) 'dynSubs) (contains? (heads cf) 'dynDefine)
+                (not-any? #(str/starts-with? (str %) "dynCfNew_") (heads cf)))
+           (pr-str (take 3 cf)))
+    (check "split: FromFn of the program's functional interface in jp, lang's IFn and RT qualified"
+           (and (contains? (heads fromfn) 'lang/IFn_Cast) (contains? (heads fromfn) 'J_sq_Maker_J_class))
+           (pr-str fromfn))
+    (check "split: no import cycle: lang <- jp <- jpdyn <- its shards"
+           (and (empty? (chk/import-cycles imps)) (contains? (:jpdyn imps) :jp) (contains? (:jpdyn imps) :lang)
+                (every? (fn [[pkg _]] (contains? (get imps pkg) :jpdyn)) shards))
+           (pr-str imps))
+    (check "split: negative control: lang naming jp is a cycle the check names"
+           (let [c (chk/import-cycles (assoc-in imps [:lang :jp] ["RT.go"]))]
+             (and (seq c) (some (fn [cyc] (some #(= [:lang :jp "RT.go"] %) cyc)) c)))
+           (pr-str (chk/import-cycles (assoc-in imps [:lang :jp] ["RT.go"]))))
+    (check "split: jrt's isEvalInternal also hides arbace/jpdyn's frames; control: without lang's DynSub mark it throws"
+           (and (contains? (set (tree-seq coll? seq frames)) '(strings/HasPrefix fn "arbace/jpdyn"))
+                (try (jm/split-frames ['(go/func f [] (or (strings/HasPrefix fn "x")))]) false (catch Exception _ true)))
+           "")))
+
 (defn -main [& _]
+  (test-split)
   (test-gen-class)
   (test-gen-class-aot-form)
   (test-edge-generics)

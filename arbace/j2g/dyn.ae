@@ -24,6 +24,31 @@
 
 (defn- tag [sym type] (with-meta sym {:tag type}))
 
+(def ^:dynamic *pkg*
+  "The Go package the forms are written for: :lang (j2g_dyn.go), or a split program's generated packages
+  (J2G-SPEC §5.12, \"As built: the split program's Dyn\"): :jpdyn (the program's interfaces' Dyn) and its
+  shards (the proxies' DynSub types). Every class reference is qualified from it."
+  :lang)
+
+(def jpdyn-pkg "The split program's Dyn package (J2G-SPEC §5.12): arbace/jpdyn." :jpdyn)
+
+(defn- lang-sym
+  "Package lang's identifier s as written from *pkg*."
+  [s]
+  (if (= *pkg* :lang) (symbol s) (symbol "lang" s)))
+
+(defn- core-type
+  "The Go type of the dispatch core written from *pkg*: lang's dynCore, else jpdyn's DynCore (every slot)."
+  []
+  (cond (= *pkg* :lang) 'dynCore
+        (= *pkg* jpdyn-pkg) 'DynCore
+        :else 'jpdyn/DynCore))
+
+(defn- core-field
+  "The embedded core's field name (:dynCore in lang, :DynCore beside jpdyn's)."
+  []
+  (if (= *pkg* :lang) :dynCore :DynCore))
+
 (def object-slots
   "The Object methods a run-time class may override, at fixed slots."
   [["toString" "()Ljava/lang/String;"] ["hashCode" "()I"] ["equals" "(Ljava/lang/Object;)Z"]])
@@ -125,7 +150,7 @@
                                ;; a translated interface's default, or a jrt interface's (AnnotatedElement's
                                ;; getDeclaredAnnotationsByType: impl-of finds its Go function, queue 477)
                                (or (m/translated? (:owner impl)) (m/hand-written? (:owner impl))))]
-                [j (m/class-sym :lang (:owner impl) (str "_" (nm/method-base (first k) (second k))))])]
+                [j (m/class-sym *pkg* (:owner impl) (str "_" (nm/method-base (first k) (second k))))])]
     (sort-by (fn [[j]] (- (count (m/all-supertypes j)))) cands)))
 
 (defn- box-arg
@@ -143,7 +168,7 @@
         n (when (t/class-desc? d) (t/desc->internal d))]
   (cond
     (= d "Ljava/lang/Object;") r
-    (rt-casts d) (list (m/class-sym :lang "arbace/lang/RT" (str "_" (nm/method-base (rt-casts d) (str "(Ljava/lang/Object;)" d)))) r)
+    (rt-casts d) (list (m/class-sym *pkg* "arbace/lang/RT" (str "_" (nm/method-base (rt-casts d) (str "(Ljava/lang/Object;)" d)))) r)
     ;; a class outside the closed world (a cut class, J2G-SPEC §4.1: java.awt.Component, the return type of the
     ;; Ghidra demo's docking interfaces' methods, sleighcompile 2026-12-01), whose Go type is any and which has
     ;; no C_Cast; an array of one, a *jrt.RefArray whose component has no Class object to test against
@@ -151,18 +176,18 @@
     outside (list (list 'inst 'jrt/As '(* jrt/RefArray)) r)
     ;; a class jrt writes by hand without a C_Cast: Go's assertion (jrt.As), as code/cast-val's
     (and n (m/hand-written? n) (not (contains? (:funcs (:jrt m/*w*)) (str (m/go-name n) "_Cast"))))
-    (list (list 'inst 'jrt/As (m/go-type :lang d)) r)
-    (#{"Z" "C"} d) (list 'assert (m/go-type :lang d)
+    (list (list 'inst 'jrt/As (m/go-type *pkg* d)) r)
+    (#{"Z" "C"} d) (list 'assert (m/go-type *pkg* d)
                          (list 'dynUnbox (if (= d "Z") 'jrt/Prim_boolean 'jrt/Prim_char) r))
-    (t/array? d) (m/array-test :lang :cast r d
+    (t/array? d) (m/array-test *pkg* :cast r d
                                (let [e (t/elem-type d)]
                                  (when-not (t/prim? e)
                                    (loop [e e n 0] (if (t/array? e) (recur (t/elem-type e) (inc n))
                                                      (nth (iterate #(list '.ArrayClass %) (if (t/prim? e)
                                                                                            (symbol (str "jrt/Prim_" (t/prim-desc->name e)))
-                                                                                           (m/class-sym :lang (t/desc->internal e) "_class")))
+                                                                                           (m/class-sym *pkg* (t/desc->internal e) "_class")))
                                                           n))))))
-    :else (list (m/class-sym :lang (t/desc->internal d) "_Cast") r))))
+    :else (list (m/class-sym *pkg* (t/desc->internal d) "_Cast") r))))
 
 (defn- call-impl
   "The call of slot fn f with the object this (t, or the object around a dynCore) and the boxed
@@ -173,7 +198,7 @@
      (if (<= n 20)
        (apply list (symbol (str "." (nm/method-base "invoke" (t/method-desc (repeat n "Ljava/lang/Object;") "Ljava/lang/Object;"))))
               'f this args)
-       (list '.ApplyTo_ISeq__O 'f (list 'RT_Seq_O__ISeq (apply list 'jrt/RefArrayOf 'jrt/Object_class this args)))))))
+       (list '.ApplyTo_ISeq__O 'f (list (lang-sym "RT_Seq_O__ISeq") (apply list 'jrt/RefArrayOf 'jrt/Object_class this args)))))))
 
 (def ^:private java-type-name m/java-type-name)
 
@@ -188,6 +213,12 @@
     (str "'abstract " (java-type-name r) " " name "(" (str/join ", " (map java-type-name ps)) ")'"
          (when j (str " of interface " (str/replace j "/" "."))) ".")))
 
+(def ^:dynamic *text-ifaces*
+  "The interfaces whose first declaring one names an unimplemented method (abstract-text), when not those
+  whose default methods a fallback tries: a split program's lang Dyn tries lang's interfaces' defaults, but
+  names the method as the whole world's interfaces do (nil: the same interfaces)."
+  nil)
+
 (defn- iface-fallback
   "What a method of the interfaces does when its slot is unset (or its fn answers SUPER): the
   interface's default method, else AbstractMethodError. On a dynCore (core?) the default method
@@ -196,23 +227,23 @@
   ([ifaces [name desc :as k] pn r core?]
    (concat
      (for [[j fsym] (defaults-for ifaces k)
-           :let [this (if core? (list 'assert (m/class-sym :lang j) '(.-Self t)) 't)]]
-       (list 'when (list '.DynImplements 't (m/class-sym :lang j "_class"))
+           :let [this (if core? (list 'assert (m/class-sym *pkg* j) '(.-Self t)) 't)]]
+       (list 'when (list '.DynImplements 't (m/class-sym *pkg* j "_class"))
              (if (= "V" r) (list 'do (apply list fsym this pn) '(return)) (list 'return (apply list fsym this pn)))))
-     [(list 'panic (list 'dynAbstract 't (abstract-text ifaces k)))])))
+     [(list 'panic (list 'dynAbstract 't (abstract-text (or *text-ifaces* ifaces) k)))])))
 
 (defn- method-form
   "The Go method of slot i (method k) on receiver type recv (Dyn or a DynSub_C): the slot's fn
   when it is set and does not answer SUPER (a proxy's method without a mapping), else the
   statements of fallback."
-  ([ifaces i k] (method-form '(* dynCore) i k (fn [pn r] (iface-fallback ifaces k pn r true)) '(.-Self t)))
+  ([ifaces i k] (method-form (list '* (core-type)) i k (fn [pn r] (iface-fallback ifaces k pn r true)) '(.-Self t)))
   ([recv i k fallback] (method-form recv i k fallback 't))
   ([recv i [name desc :as k] fallback this]
    (let [[ps r] (t/parse-method-desc desc)
          pn (vec (for [j (range (count ps))] (symbol (str "p" j))))
          base (nm/method-base name desc)
-         params (vec (cons (tag 't recv) (map #(tag %1 (m/go-type :lang %2)) pn ps)))
-         params (if (= "V" r) params (with-meta params {:tag (m/go-type :lang r)}))
+         params (vec (cons (tag 't recv) (map #(tag %1 (m/go-type *pkg* %2)) pn ps)))
+         params (if (= "V" r) params (with-meta params {:tag (m/go-type *pkg* r)}))
          call (call-impl this (map box-arg pn ps))]
      (apply list 'go/method (symbol base) params
             (list 'let ['f (list 'aget (list '.-Slots (list '.-D 't)) i)]
@@ -292,7 +323,7 @@
         ret (fn [call] (if (= "V" r) [call] [(list 'return call)]))]
     (case (:kind impl)
       (:class :jrt-impl) (ret (apply list (symbol (str ".Impl_" base)) 't 't pn))
-      :default (ret (apply list (m/class-sym :lang (:owner impl) (str "_" base)) 't pn))
+      :default (ret (apply list (m/class-sym *pkg* (:owner impl) (str "_" base)) 't pn))
       :promoted (ret (apply list (symbol (str "." base)) (list (symbol (str ".-" (m/go-name n))) 't) pn))
       (let [[ps rr] (t/parse-method-desc desc)]
         [(list 'panic (list 'dynAbstract 't (str "'abstract " (java-type-name rr) " " name "("
@@ -303,11 +334,11 @@
   "The constructors of DynSub_C (C's non-private ones), as a Go function of the DynClass."
   [n]
   (let [g (sub-name n)
-        arg-conv (fn [d x] (cond (t/prim? d) (list 'assert (m/go-type :lang d) x)
+        arg-conv (fn [d x] (cond (t/prim? d) (list 'assert (m/go-type *pkg* d) x)
                                  (= d "Ljava/lang/Object;") x
-                                 :else (list (list 'inst 'jrt/As (m/go-type :lang d)) x)))]
-    (binding [c/*f* {:pkg :lang}]
-      (list 'go/func (symbol (str "dynCtors_" g)) (with-meta [(tag 'dc '(* DynClass))] {:tag '(slice jrt/CtorInfo)})
+                                 :else (list (list 'inst 'jrt/As (m/go-type *pkg* d)) x)))]
+    (binding [c/*f* {:pkg *pkg*}]
+      (list 'go/func (symbol (str "dynCtors_" g)) (with-meta [(tag 'dc (list '* (lang-sym "DynClass")))] {:tag '(slice jrt/CtorInfo)})
             (list 'return
                   (apply list 'lit '(slice jrt/CtorInfo)
                          (for [mm (if (m/hand-written? n) (m/methods-of n) (:methods (a/decl n)))
@@ -323,8 +354,8 @@
                                  :Modifiers 'jrt/AccPublic
                                  :New (list* 'fn (with-meta [(tag 'args '(slice any))] {:tag 'any})
                                             (concat
-                                              (when-not (or (m/hand-written? n) (m/trivial-init? n)) [(list (m/class-sym :lang n "_Init"))])
-                                              [(list 'let ['t (list 'addr (list 'lit (symbol g) :dynCore '(lit dynCore :D dc :F (make (slice any) 1))))]
+                                              (when-not (or (m/hand-written? n) (m/trivial-init? n)) [(list (m/class-sym *pkg* n "_Init"))])
+                                              [(list 'let ['t (list 'addr (list 'lit (symbol g) (core-field) (list 'lit (core-type) :D 'dc :F '(make (slice any) 1))))]
                                                      '(set! (.-Self t) t)
                                                      '(.MarkDynamic t)
                                                      (apply list (symbol (str "." (nm/ctor-base real)))
@@ -393,9 +424,14 @@
        (list 'go/type (symbol g)
              (str g " is an object of a proxy class extending " (str/replace n "/" ".")
                   ": its struct, and a dynCore (the class's dispatch table D, its fields F, Self this object).\n")
-             (list 'struct (m/class-sym :lang n) 'dynCore))
-       (list 'go/var (tag slots '(map string int32))
-             (apply list 'lit '(map string int32) (map-indexed (fn [i [nme desc]] [(str nme desc) i]) ks)))
+             (list 'struct (m/class-sym *pkg* n) (core-type)))
+       (if (nm/split?)
+         ;; a split program (a5): C's own methods the interfaces lack, numbered after the shared slots (dynSlots, lang's);
+         ;; lang makes the class's slot map of both when a proxy of C is first defined (dynSubSlots)
+         (list 'go/var (tag (symbol (str "dynExtras_" g)) '(slice string))
+               (apply list 'lit '(slice string) (for [[nme desc] (drop (count dyn-keys) ks)] (str nme desc))))
+         (list 'go/var (tag slots '(map string int32))
+               (apply list 'lit '(map string int32) (map-indexed (fn [i [nme desc]] [(str nme desc) i]) ks))))
        (list 'go/var (tag (symbol (str "dynOwn_" g)) '(map string string))
              (apply list 'lit '(map string string) (for [[nme desc] (sort (keys own))] [(str nme desc) nme])))
        (list 'go/method 'Ref (with-meta [(tag 't recv)] {:tag 'any}) '(when (== t nil) (return nil)) 't)
@@ -514,7 +550,7 @@ method: doc/go/EVAL-SPEED.md).\n"
         (apply list 'switch '(.Descriptor c)
                (concat
                  (for [[d nme] (sort rt-casts)]
-                   (list 'case [d] (list 'return (list (m/class-sym :lang "arbace/lang/RT" (str "_" (nm/method-base nme (str "(Ljava/lang/Object;)" d)))) 'r))))
+                   (list 'case [d] (list 'return (list (m/class-sym *pkg* "arbace/lang/RT" (str "_" (nm/method-base nme (str "(Ljava/lang/Object;)" d)))) 'r))))
                  ['(case ["Z" "C"] (return (dynUnbox c r)))
                   '(case ["V"] (return nil))]))
         'r))
@@ -883,7 +919,7 @@ classes) and that have no fn yet: the fn factory makes of their name.\n"
      (list 'go/func 'dynSetProxyHook "dynSetProxyHook gives jrt's Proxy its classes (ProxyClassFor: Compiler$ProxySupport.proxyClass).\n"
            (with-meta [] {:tag 'bool})
            (list 'set! 'jrt/ProxyClassFor
-                 (m/class-sym :lang (first proxy-support)
+                 (m/class-sym *pkg* (first proxy-support)
                               (str "_" (nm/method-base (second proxy-support) (nth proxy-support 2)))))
            true)
      '(go/func dynSetProxyHook "dynSetProxyHook: Proxy has no classes (Compiler$ProxySupport is not in this world).\n" ^bool [] false))
@@ -893,7 +929,7 @@ classes) and that have no fn yet: the fn factory makes of their name.\n"
          [(tag 'c '(* jrt/Class))] :results '[(map string int32) (func [(* DynClass)] [(slice jrt/CtorInfo)]) (map string string)]
          (apply list 'switch 'c
                 (for [p (proxy-classes T)]
-                  (list 'case [(m/class-sym :lang p "_class")]
+                  (list 'case [(m/class-sym *pkg* p "_class")]
                         (list 'return (symbol (str "dynSlots_" (sub-name p))) (symbol (str "dynCtors_" (sub-name p)))
                               (symbol (str "dynOwn_" (sub-name p)))))))
          '(return nil nil nil))
@@ -949,14 +985,351 @@ classes) and that have no fn yet: the fn factory makes of their name.\n"
                   (for [[key j fsym [_ desc]] (sort-by first entries)
                         :let [[ps r] (t/parse-method-desc desc)
                               pn (map-indexed (fn [i p] (convert-result (list 'aget 'args i) p)) ps)
-                              call (apply list fsym (list 'assert (m/class-sym :lang j) 'o) pn)]]
+                              call (apply list fsym (list 'assert (m/class-sym *pkg* j) 'o) pn)]]
                     [key (list 'fn (with-meta [(tag 'o 'any) (tag 'args '(slice any))] {:tag 'any})
                                (if (= "V" r)
                                  (list 'do call '(return nil))
                                  (list 'return (box-arg call r))))])))]))
 
+
+;; ---------------------------------------------------------------------------------------
+;; a split program (J2G-SPEC §5.12, "As built: the split program's Dyn"): the program's classes in packages of their
+;; own (arbace/jp, names/program-packages), which import lang, so lang's Go cannot name their interfaces. lang keeps
+;; Dyn with the slots of lang's and the JDK's interfaces; arbace/jpdyn has DynCore, every slot (lang's and the
+;; program's interfaces'), DynP (an object of a class made at run time implementing a program interface: lang's
+;; newDyn makes one through the hook DynPRegister sets) and the program interfaces' defaults; the shards
+;; arbace/jpdyn_N have the proxies' DynSub_C types, each C's struct and a DynCore (every interface, as before the
+;; split: a proxy of a runtime or JDK class may implement a program interface), registered in lang by class
+;; (DynSubRegister), with the interpreted classes' parts of them (dyncf's). Nothing of it is written when the program
+;; is not split (names/split?): j2g's output is byte for byte the unsplit one.
+
+(defn split-ifaces
+  "[lang's interfaces, the program's] of the interfaces ifaces: those of a split program's packages apart."
+  [ifaces]
+  [(vec (remove #(nm/program-pkg? (m/pkg %)) ifaces)) (vec (filter #(nm/program-pkg? (m/pkg %)) ifaces))])
+
+(defn split-keys
+  "The slots of a split program: lang's interfaces' (slot-keys, Object's first), then the program interfaces'
+  methods lang's lack, sorted; one numbering for lang's Dyn, jpdyn's DynCore and the proxies."
+  [lifaces pifaces]
+  (let [lks (slot-keys lifaces)
+        lset (set lks)]
+    (vec (concat lks (sort (distinct (for [j pifaces [k _] (m/vmethods j)
+                                           :when (and (not (m/object-keys k)) (not (lset k)))]
+                                       k)))))))
+
+(defn- top-form?
+  "Is f the top-level form (head name ...)?"
+  [f head nme]
+  (and (seq? f) (= head (first f)) (= nme (second f))))
+
+(defn- subst
+  "Form f with each subform equal to a key of m replaced by its value (metadata kept)."
+  [f m]
+  (if-let [[_ r] (find m f)]
+    r
+    (cond (seq? f) (with-meta (apply list (map #(subst % m) f)) (meta f))
+          (vector? f) (with-meta (mapv #(subst % m) f) (meta f))
+          :else f)))
+
+(def ^:private split-define-class
+  "defineClass's last statements in a split program: the class marked for DynP (dynDefine), its instances any
+  dynObject of its class (a DynP is not a *Dyn)."
+  {'(let [c (jrt/DefineDynamic info)]
+      (set! (.-Cls dc) c)
+      (set! (.-IsInstance info) (fn ^bool [^any x] (let [(values d ok) (assert (* Dyn) x)] (and ok (== (.-D d) dc)))))
+      (set! (.-Dyn (.Info c)) dc)
+      c)
+   '(let [c (dynDefine dc info)]
+      (set! (.-Cls dc) c)
+      (set! (.-IsInstance info) (fn ^bool [^any x] (let [(values d ok) (assert dynObject x)] (and ok (== (.DynClassOf d) dc)))))
+      (set! (.-Dyn (.Info c)) dc)
+      c)})
+
+(defn- split-lang-replacements
+  "lang's forms of j2g_dyn.go a split program replaces, by name: DynClass (PNew), newDyn (DynP through PNew),
+  newInstance (the fields given to newDyn), methodImpl (any dynObject), dynSubFor (the registry)."
+  []
+  {'DynClass
+   '(go/type DynClass
+      "DynClass is a class made at run time: its Class, the fns of its methods by slot (nil:
+the interface's default, else AbstractMethodError), the interfaces it implements (with their
+superinterfaces), and its methods by name and descriptor (all of them, for reflection and the
+interfaces made at run time); in a split program PNew, its objects' allocation when it implements
+a program interface (arbace/jpdyn's DynP).\n"
+      (struct ^{:tag (* jrt/Class)} Cls ^{:tag (slice IFn)} Slots
+              ^{:tag (map (* jrt/Class) bool)} Ifaces ^{:tag (map string IFn)} ByKey
+              ^{:tag (map string int32)} SlotMap ^bool Proxy ^{:tag (map string string)} Own
+              ^any CF
+              ^{:tag (func [(* DynClass) (slice any)] [any])} CfNew
+              ^{:tag (func [(* DynClass) (slice any)] [any])} PNew))
+   'newDyn
+   '(go/func newDyn
+      "newDyn is a new object of a class made at run time, with the header's dynamic flag: a DynP of
+arbace/jpdyn when the class implements a program interface (PNew).\n"
+      ^any [^{:tag (* DynClass)} dc ^{:tag (slice any)} f]
+      (let [p (.-PNew dc)]
+        (when (!= p nil) (return (p dc f))))
+      (let [d (addr (lit Dyn :dynCore (lit dynCore :D dc :F f)))]
+        (set! (.-Self d) d)
+        (.MarkDynamic d)
+        d))
+   (symbol (native-name "newInstance" "(Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;"))
+   (list 'go/func (symbol (native-name "newInstance" "(Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;"))
+         (with-meta [(tag 'c '(* jrt/Class)) (tag 'fieldValues '(* jrt/RefArray))] {:tag 'any})
+         '(let [^{:tag (slice any)} f nil]
+            (when (!= fieldValues nil)
+              (set! f (append (lit (slice any)) (spread (.-A fieldValues)))))
+            (newDyn (dynClassOf c) f)))
+   (symbol (native-name "methodImpl" "(Ljava/lang/Object;Ljava/lang/String;)Larbace/lang/IFn;"))
+   (list 'go/func (symbol (native-name "methodImpl" "(Ljava/lang/Object;Ljava/lang/String;)Larbace/lang/IFn;"))
+         (with-meta [(tag 'o 'any) (tag 'key '(* jrt/String))] {:tag 'IFn})
+         '(let [(values d ok) (assert dynObject o)]
+            (when (not ok) (return nil))
+            (let [dc (.DynClassOf d)]
+              (when (or (!= (.-CF dc) nil) (.-Proxy dc))
+                (return nil))
+              (aget (.-ByKey dc) (.String (jrt/NN key))))))
+   'dynSubFor
+   (list 'go/func 'dynSubFor
+         "dynSubFor: the slot table and constructors of the proxies of class c (nil: c has no DynSub type), from the
+split program's registry (DynSubRegister: arbace/jpdyn's shards).\n"
+         [(tag 'c '(* jrt/Class))] :results '[(map string int32) (func [(* DynClass)] [(slice jrt/CtorInfo)]) (map string string)]
+         '(let [e (aget dynSubs c)]
+            (when (== e nil) (return nil nil nil))
+            (return (dynSubSlots e) (.-Ctors e) (.-Own e))))})
+
+(defn- split-lang-extra-forms
+  "lang's forms of a split program besides Dyn's: the proxies' registry (DynSubEntry, DynSubRegister, the lazy slot
+  maps), the hook DynP's package sets (DynPRegister, dynMarkP, dynDefine), what that package takes of lang's
+  unexported Dyn (DynSuperValue, DynAddIfaceDefaults)."
+  []
+  ['(go/type DynSubEntry
+      "DynSubEntry is what a split program's shard of arbace/jpdyn registers for the proxies of a class C
+(DynSub_C): C's own methods the interfaces lack (Extras, slots after dynSlots), their names (Own), the
+constructors, and the interpreted classes' allocation, constructors, implementations, protected fields and
+deserialization of C (CfNew ... CfSerial, nil without the Java forms' host).\n"
+      (struct ^{:tag (slice string)} Extras ^{:tag (map string string)} Own
+              ^{:tag (func [(* DynClass)] [(slice jrt/CtorInfo)])} Ctors
+              ^{:tag (func [(* DynClass) (slice any)] [any])} CfNew
+              ^{:tag (map string (func [any (slice any)]))} CfCtors
+              ^{:tag (map string (func [any (slice any)] [any]))} CfSupers
+              ^{:tag (map string (func [any bool any] [any]))} CfFields
+              ^{:tag (func [any])} CfSerial
+              ^{:tag (map string int32)} slots))
+   '(go/var ^{:tag (map (* jrt/Class) (* DynSubEntry))} dynSubs (make (map (* jrt/Class) (* DynSubEntry))))
+   '(go/func DynSubRegister
+      "DynSubRegister registers the proxies of class c (a split program's shards, at their initialization).\n"
+      [^{:tag (* jrt/Class)} c ^{:tag (* DynSubEntry)} e]
+      (aset dynSubs c e))
+   '(go/func dynSubSlots
+      "dynSubSlots: the slot map of the proxies of e's class, made once: dynSlots, then its Extras.\n"
+      ^{:tag (map string int32)} [^{:tag (* DynSubEntry)} e]
+      (.Lock dynMu)
+      (when (== (.-slots e) nil)
+        (let [m (make (map string int32) (+ (len dynSlots) (len (.-Extras e))))]
+          (range [k v dynSlots] (aset m k v))
+          (range [i k (.-Extras e)] (aset m k (conv int32 (+ (len dynSlots) i))))
+          (set! (.-slots e) m)))
+      (let [m (.-slots e)]
+        (.Unlock dynMu)
+        m))
+   '(go/var ^{:tag (map (* jrt/Class) bool)} dynPIfaces)
+   '(go/var ^{:tag (func [(* DynClass) (slice any)] [any])} dynPNew)
+   '(go/func DynPRegister
+      "DynPRegister gives lang a split program's interfaces (ifaces) and the allocation of their run-time classes'
+objects (nw: arbace/jpdyn's DynP), at that package's initialization.\n"
+      [^{:tag (map (* jrt/Class) bool)} ifaces ^{:tag (func [(* DynClass) (slice any)] [any])} nw]
+      (set! dynPIfaces ifaces)
+      (set! dynPNew nw))
+   '(go/func dynMarkP
+      "dynMarkP: a class made at run time that implements a program interface allocates DynP objects.\n"
+      [^{:tag (* DynClass)} dc]
+      (when (== dynPNew nil) (return))
+      (range [c _ (.-Ifaces dc)]
+        (when (aget dynPIfaces c)
+          (set! (.-PNew dc) dynPNew)
+          (return))))
+   '(go/func dynDefine
+      "dynDefine: jrt.DefineDynamic of info, its DynClass dc marked first (dynMarkP).\n"
+      ^{:tag (* jrt/Class)} [^{:tag (* DynClass)} dc ^{:tag (* jrt/ClassInfo)} info]
+      (dynMarkP dc)
+      (jrt/DefineDynamic info))
+   '(go/func DynAddIfaceDefaults
+      "DynAddIfaceDefaults adds a split program's interfaces' default methods to dynIfaceDefaults.\n"
+      [^{:tag (map string (func [any (slice any)] [any]))} m]
+      (range [k f m] (aset dynIfaceDefaults k f)))
+   '(go/var ^{:tag any :doc "DynSuperValue is dynSuper, for a split program's Dyn packages.\n"} DynSuperValue dynSuper)])
+
+(defn- split-lang-forms
+  "j2g_dyn.go's forms in package lang for a split program."
+  [T ifaces]
+  (let [[li _] (split-ifaces ifaces)
+        ks (split-keys li (second (split-ifaces ifaces)))
+        n (count ks)
+        nl (count (slot-keys li))
+        rep (split-lang-replacements)
+        replace-top (fn [fs] (map (fn [f] (if (and (seq? f) (contains? rep (second f)) (#{'go/func 'go/type} (first f)))
+                                            (get rep (second f))
+                                            f))
+                                  fs))]
+    (concat
+      (replace-top (core-forms li ks n))
+      (for [j li] (list 'go/method (symbol (str "Is_" (m/go-name j))) [(tag 't '(* dynCore))]))
+      ;; lang's slots alone: their defaults lang's interfaces', their unimplemented text the world's
+      (binding [*text-ifaces* ifaces]
+        (m/par-mapv (m/jobs) (fn [i] (method-form li i (nth ks i))) (range (count object-slots) nl)))
+      (iface-default-forms li ks)
+      (map #(subst % split-define-class) (replace-top (native-forms n)))
+      (replace-top (proxy-forms T))
+      (split-lang-extra-forms))))
+
+(defn- p-helper-forms
+  "What a split program's Dyn package or shard writes of lang's unexported Dyn helpers (dynObject, dynSuper,
+  dynRef, dynUnbox, dynAbstract), from the package *pkg*."
+  []
+  (let [dc (list '* (lang-sym "DynClass"))]
+    [(list 'go/type 'dynObject "dynObject is an object of a class made at run time (lang's dynObject).\n"
+           (list 'interface (list 'DynClassOf (with-meta [] {:tag dc})) (list 'DynFields (with-meta [] {:tag '(* (slice any))}))
+                 '(DynImplements ^bool [^{:tag (* jrt/Class)} c])))
+     (list 'go/var (with-meta 'dynSuper {:tag 'any}) (lang-sym "DynSuperValue"))
+     '(go/func dynRef :type-params [T] ^any [^{:tag (* T)} p]
+        (when (== p nil) (return nil))
+        p)
+     '(go/func dynUnbox ^any [^{:tag (* jrt/Class)} c ^any x]
+        (let [(values v ok) (jrt/Unbox c x)]
+          (when (not ok)
+            (when (== x nil) (panic (jrt/Thrown (jrt/NPE))))
+            (panic (jrt/ClassCast x c)))
+          v))
+     '(go/func dynAbstract ^any [^dynObject t ^string m]
+        (jrt/Thrown (jrt/AbstractMethodError_New_String
+                      (jrt/Str (+ "Receiver class " (.-Name (.Info (.-Cls (.DynClassOf t))))
+                                  " does not define or inherit an implementation of the resolved method " m)))))]))
+
+(defn jpdyn-forms
+  "The forms of arbace/jpdyn's j2g_dyn.go for a split program: DynCore (every slot of the world's interfaces, lang's
+  and the program's, their defaults tried), DynP (Dyn's methods on it) and its allocation, the program interfaces'
+  defaults for dyncf's super calls, the hook set in lang at initialization."
+  [T]
+  (binding [*pkg* jpdyn-pkg]
+    (let [ifaces (interfaces T)
+          [li pi] (split-ifaces ifaces)
+          ks (split-keys li pi)
+          dc (list '* (lang-sym "DynClass"))
+          dyn-methods (filter #(and (seq? %) (= 'go/method (first %))
+                                    (= '(* Dyn) (:tag (meta (first (some (fn [x] (when (vector? x) x)) %))))))
+                              (core-forms li ks (count ks)))
+          to-p {'Dyn 'DynP 'RT_IntCast_O__I 'lang/RT_IntCast_O__I}
+          retag (fn retag [f]
+                  (let [mt (meta f)
+                        mt (if (contains? mt :tag) (update mt :tag retag) mt)]
+                    (cond (symbol? f) (let [f2 (get to-p f f)] (if mt (with-meta f2 mt) f2))
+                          (seq? f) (with-meta (apply list (map retag f)) mt)
+                          (vector? f) (with-meta (mapv retag f) mt)
+                          :else f)))
+          defaults (iface-default-forms ifaces ks)
+          pset (set pi)]
+      ;; realized here, inside *pkg*'s binding
+      (vec (concat
+        [(list 'j2g/comment (str "---- DynCore and DynP (J2G-SPEC §5.12, a split program): " (count ifaces) " interfaces ("
+                                 (count pi) " the program's), " (count ks) " methods"))
+         (list 'go/type 'DynCore
+               "DynCore is a split program's dispatch core of an object of a class made at run time: lang's dynCore with
+every interface's slots, the program's too (its class's dispatch table D, its fields F, Self the object around it).\n"
+               (list 'struct (tag 'D dc) (tag 'F '(slice any)) (tag 'Self 'any)))
+         '(go/type DynP
+            "DynP is an object of a class made at run time that implements a program interface (lang's Dyn, DynCore's
+slots).\n"
+            (struct jrt/Object DynCore))]
+        (p-helper-forms)
+        [(list 'go/method 'DynImplements (with-meta [(tag 't '(* DynCore)) (tag 'c '(* jrt/Class))] {:tag 'bool})
+               '(aget (.-Ifaces (.-D t)) c))
+         (list 'go/method 'DynClassOf (with-meta [(tag 't '(* DynCore))] {:tag dc}) '(.-D t))
+         '(go/method DynFields ^{:tag (* (slice any))} [^{:tag (* DynCore)} t] (addr (.-F t)))]
+        (for [j ifaces] (list 'go/method (symbol (str "Is_" (m/go-name j))) [(tag 't '(* DynCore))]))
+        (m/par-mapv (m/jobs) (fn [i] (method-form ifaces i (nth ks i))) (range (count object-slots) (count ks)))
+        (map retag dyn-methods)
+        [(list 'go/func 'dynPNew
+               "dynPNew is a new DynP of class dc (lang's newDyn, through DynPRegister).\n"
+               (with-meta [(tag 'dc dc) (tag 'f '(slice any))] {:tag 'any})
+               '(let [d (addr (lit DynP :DynCore (lit DynCore :D dc :F f)))]
+                  (set! (.-Self d) d)
+                  (.MarkDynamic d)
+                  d))]
+        ;; the program interfaces' defaults (dyncf's superCall), lang's own in lang
+        (let [[[_ v lit-form]] defaults
+              entries (filter (fn [[k _]] (pset (str/replace (first (str/split k #" ")) "." "/"))) (drop 2 lit-form))]
+          [(list 'go/var (tag 'dynIfaceDefaultsP (:tag (meta v)))
+                 (apply list (concat (take 2 lit-form) entries)))])
+        [(list 'go/func 'init []
+               (list (lang-sym "DynPRegister")
+                     (apply list 'lit '(map (* jrt/Class) bool) (for [j pi] [(m/class-sym *pkg* j "_class") true]))
+                     'dynPNew)
+               (list (lang-sym "DynAddIfaceDefaults") 'dynIfaceDefaultsP))])))))
+
+(def default-shard-methods
+  "A split program's methods per shard of arbace/jpdyn, about (J2G_SPLIT_SHARD_METHODS): each DynSub_C type has a
+  method for every slot (gc's promoted wrappers of DynCore's), about 1.2 KB of object each without DWARF; 600,000
+  keep a shard's object near 0.7 GB, far from the 4 GiB a Go object may not reach."
+  600000)
+
+(defn shard-methods []
+  (if-let [e (not-empty (System/getenv "J2G_SPLIT_SHARD_METHODS"))] (Long/parseLong e) default-shard-methods))
+
+(defn shards
+  "The shards of a split program's proxies: [[pkg classes] ...], the proxy classes (proxy-classes, in order) cut
+  into as few runs as hold about (shard-methods) methods each (a class's: every slot and every interface's marker,
+  DynCore's promoted), spread evenly, pkg :jpdyn_1, :jpdyn_2 ... (SleighCompile's 183 classes of 11,232: 4 shards)"
+  [T]
+  (let [ifaces (interfaces T)
+        [li pi] (split-ifaces ifaces)
+        ;; a DynSub type's methods: a slot's and an interface's marker each (DynCore's, promoted), about
+        n (+ (count (split-keys li pi)) (count ifaces))
+        cs (vec (proxy-classes T))
+        per (max 1 (quot (shard-methods) (max 1 n)))
+        parts (partition-all per cs)
+        ;; the classes spread evenly over as many shards
+        k (count parts)
+        per (if (pos? k) (long (Math/ceil (/ (count cs) (double k)))) 1)]
+    (vec (map-indexed (fn [i p] [(keyword (str "jpdyn_" (inc i))) (vec p)]) (partition-all per cs)))))
+
+(defn shard-forms
+  "The forms of a split program's shard pkg (its j2g_dynsub.go) for the proxy classes cs: each DynSub_C (sub-forms,
+  every slot through jpdyn's DynCore), with what cf-of gives of n (dyncf/cf-entry: [forms fields], or nil without the
+  Java forms' host), registered in lang at initialization (DynSubRegister)."
+  [T pkg cs cf-of]
+  (binding [*pkg* pkg]
+    (let [ifaces (interfaces T)
+          [li pi] (split-ifaces ifaces)
+          ks (split-keys li pi)
+          cfs (into {} (for [n cs] [n (when cf-of (cf-of n))]))]
+      ;; realized here, inside *pkg*'s binding
+      (vec (concat
+        [(list 'j2g/comment (str "---- DynSub types of a split program (J2G-SPEC §5.12): " (count cs) " classes, "
+                                 (count ks) " slots"))]
+        (p-helper-forms)
+        (mapcat #(sub-forms % ifaces ks) cs)
+        (mapcat #(first (get cfs %)) cs)
+        [(apply list 'go/func 'init []
+                (for [n cs :let [g (sub-name n)]]
+                  (list (lang-sym "DynSubRegister") (m/class-sym *pkg* n "_class")
+                        (list 'addr (apply list 'lit (lang-sym "DynSubEntry")
+                                           :Extras (symbol (str "dynExtras_" g)) :Own (symbol (str "dynOwn_" g))
+                                           :Ctors (symbol (str "dynCtors_" g))
+                                           (second (get cfs n)))))))])))))
+
+(declare forms*)
+
 (defn forms
-  "The forms of j2g_dyn.go (package arbace/lang) for the translated classes T."
+  "The forms of j2g_dyn.go (package arbace/lang) for the translated classes T (a split program's: split-lang-forms,
+  the rest in jpdyn-forms and shard-forms)."
+  [T]
+  (if (nm/split?)
+    (split-lang-forms T (interfaces T))
+    (forms* T)))
+
+(defn- forms*
   [T]
   (let [ifaces (interfaces T)
         ks (slot-keys ifaces)
