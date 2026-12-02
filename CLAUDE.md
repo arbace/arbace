@@ -551,7 +551,10 @@ Prior art:
   printed back byte for byte, its class files against the original's (`test/java/check-print.edn`; since JCV11 (b), 2026-11-08, a sub-level reported beside the pass, not counted: a test whose class files differ only by what the forms do not record passes, the difference its row's note).
 - `doc/ALPINE.md`: the host's Alpine packages as one minimal `apk add` line (`bin/alpine-env
   world`, `check`, `simulate`), the subset Arbace uses, and what apk does not provide (jdk26u,
-  TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). No build
+  TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). jdk26u's sources and tests by its pin
+  (JO1, doc/JDK-OPTIONAL-SURVEY.md): `bin/lib/jdk26u.bash`'s resolver, `$JDK`, else `/root/jdk26u` at the pin, else the tree
+  `bin/jdk26u fetch` fetched shallow into the main checkout's `.tmp/jdk26u/COMMIT` and verified by its commit and tree id
+  (`bin/jdk26u check`); the gate exports it as `JDK`. No build
   uses cgo (`CGO_ENABLED=0` everywhere, 2026-10-16).
 - `Makefile`: a familiar interface for newcomers, nothing more (`make help`): each target runs a
   script of `bin/`, which holds the logic. Keep it in step with `bin/`: when a script's name or
@@ -645,7 +648,7 @@ Prior art:
   `gate_key`: `arbace/` less the namespaces no executable embeds (`bin/lib/version.bash`'s `arbace_embedded_sources`:
   repr/java and `arbace_crop_paths`' namespaces; repr/scheme, repr/cpp, repr/llvm, repr/python and theirs are in it since W2) and `arbace_embedded_resources` (si's `scheme/psyntax/psyntax.pp.ae`), `go/` less the crops' Go forms (`arbace_crop_paths`'; ci's, cinterp's and crt's are in it since C9, and since W2 oi's, si's `scm` and `scminterp`, pyi's `py` and `libm`: j2g copies them into the program), `overlay/` and `jdk/` less
   javac's world, `jdk/platform/`, OCaml's `jdk/ocaml/` and the provenance files, `x509roots/`, the fixtures' forms,
-  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash` and `cover.bash`; queue 111: no build
+  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash`, `cover.bash` and since JO1 `jdk26u.bash`, keyed with the pin `jdk/javac/platform.sha256`; queue 111: no build
   reads them), since GT7 `tamago/goroot` and `tools/godump` (goi's table), the build's scripts, the
   seed's and Go's pins, Go's `VERSION` and `ARBACE_HOST_EXE`'s bytes when set; seconds when unchanged, else two Go-hosted builds, about 8 minutes: the
   test build reuses the executable's compiled namespaces), then

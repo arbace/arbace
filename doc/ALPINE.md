@@ -154,6 +154,11 @@ These are built or fetched once, and pinned where Arbace depends on their bytes:
     (`bin/j2g-edge`), the fixtures' forms and the data generators.
   - Its sources are repr/java's input (`bin/jrt-convert update`). Since S1, the build itself reads
     `jdk/`, not the checkout.
+  - Since JO1 (doc/JDK-OPTIONAL-SURVEY.md, 2026-12-02) the tools need not find its sources and tests here: the resolver
+    `bin/lib/jdk26u.bash` takes `$JDK`, else `/root/jdk26u` when its HEAD is the pinned commit, else the tree `bin/jdk26u fetch`
+    fetched (one shallow `git fetch --depth 1` of the commit from GitHub, about 150 MB down, 714 MB of files) into the main
+    checkout's `.tmp/jdk26u/COMMIT`, checked by its commit and tree id `6620560f9141cd8d5f42152b03fa7232d720fc76`
+    (`bin/jdk26u check`). The build tree, the image and the boot JDK stay the oracle tier's and the recorders'.
 - **TamaGo's Go**, go1.27.1 (https://github.com/usbarmory/tamago-go, VERSION 2026-08-28), in
   `/root/tamago-go` (`ARBACE_GOROOT`).
   - It builds everything Go: the executables, the box (its monitor, its guests and their tests),

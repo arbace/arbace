@@ -29755,3 +29755,42 @@ The user adopted every recommendation:
 
 The build tree, the JDK and the frozen JVM stay in the oracle tier by design. /root/jdk26u stays on this host for that tier and for
 /root/alliin.
+## 2026-12-02 — jdk26u optional, JO1 and JO2 built: the tree by its pin, the essential tier settled
+
+Branch jdk-optional-1202 from c51bf4b40, light day work (JDO9 (b)); doc/JDK-OPTIONAL-SURVEY.md, "As built: JO1, JO2". JO3 and JO4
+are another branch's (jdk-optional-jo34-1202).
+
+The fetch (JDO2 (a), JDO3 (a), the user's approval of the day): `bin/jdk26u fetch`, one `git fetch --depth 1 --no-tags` of
+https://github.com/openjdk/jdk26u's commit baf63fbe42b8758448fee570a9d9bb914272d259 (git's own user agent, nothing else sent), 49 s,
+143.9 MiB of pack, 714 MB of files, into /root/arbace/.tmp/jdk26u/baf63fbe42b8758448fee570a9d9bb914272d259 with its stamp beside it.
+Its tree id is 6620560f9141cd8d5f42152b03fa7232d720fc76, /root/jdk26u's at the same commit; the two hold the same 70,787 tracked files,
+modes and bytes (compared file by file; /root/jdk26u only read, `git --no-optional-locks`).
+
+What was built:
+- JO1: `bin/lib/jdk26u.bash`, the one resolver (`$JDK`, else /root/jdk26u at the pin, else the verified fetch in the main checkout's
+  .tmp/jdk26u), with the pin (the commit and the tree id) beside it; `bin/jdk26u fetch|check|path|test` (`make jdk26u-fetch`,
+  `jdk26u-check`), its fake-tree test in gate-tests; the resolver in the scripts and namespaces of the survey's §1; `gate_env` exports
+  `JDK` as resolved; the `outside` step holds that tree to the commit and tree id; the audit's outside rule takes it and fails a read of
+  the local checkout when another tree was resolved; the caches row. JDO10 (a): the resolver is out of gate_key, gate_rest_key and the
+  javac keys, keyed instead with the pin jdk/javac/platform.sha256 by gate.plan (and covered by that pin in the audit).
+- JO2: ct.sym's cache key on jdk26u's commit and tree id instead of reading CreateSymbols.java and the symbols' data, with the link
+  taking a made ct.sym of the pin's bytes while the key's own is not made yet; a platform-cache miss fails at once where javac's tool or
+  the sources are missing, naming the full tier's javac-tool step. JDO4 (a): the essential tier reads the fetched tree through the
+  resolver; nothing committed beside the forms.
+
+Proofs, with /root/jdk26u hidden (`bwrap --dev-bind / / --tmpfs /root/jdk26u`, `JDK` unset): jrt-derive passes (108 files of the
+fetched tree read, none of /root/jdk26u); `bin/j2g-edge verify` passes (39 s, ct.sym linked, no warning); `bin/java-check --essential`
+passes 428 of 428 (the two Properties tests t05583 and t05592 among them), judged as recorded, its controls as they must; closure-check
+and provenance-check pass; the outside check finds the fetched tree at the pin and refuses a tree at another commit. The same with
+the checkout present. `bin/gate --plan` and `--full --plan` plan the same steps, absent and deferred ones as the base commit; only
+skip-versus-run differs, by the keys that moved.
+
+Alternatives considered: the tree id as a line of jdk/javac/platform.sha256 (it would change the platform's pin, so every provenance
+file's reader hash and 37 steps' keys); the gate exporting `JDK` only to the steps that pin the platform (every step gets it: the same
+path the tools would resolve, and the audit needs it); keeping the old ct.sym key and reading the two files from the resolved tree (the
+key would still need a tree; git's tree id already names their bytes).
+
+Keys: gate_key, gate_rest_key and the javac keys move (bin/arbace-go, bin/jrt, bin/javac-vendor, bin/lib/javac-key.bash), the platform-
+pinning steps' (the resolver's line), the :lib steps', the four :env JDK steps', C++'s crop paths (pp-check, hotspot-flags) and ct.sym's
+cache key once; not arbace_runtime_key, not the epoch. Left for JO5's night: the full tier and the clean run on the fetched tree under
+bwrap (every full reader is converted, none run on it yet).
