@@ -24,6 +24,7 @@
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
             [arbace.j2g.out :as out]
+            [arbace.j2g.split :as split]
             [arbace.j2g.start :as start]
             [arbace.j2g.outside :as outside]
             [arbace.j2g.world :as w]
@@ -2109,7 +2110,129 @@
                 (try (jm/split-frames ['(go/func f [] (or (strings/HasPrefix fn "x")))]) false (catch Exception _ true)))
            "")))
 
+(defn- split-translate
+  "test-split-scc's translation of the classes T of world (in-w binds it) with names' tables set to the split's packages
+  (split/plan's :packages): each class's forms in [package top] (decls/class-forms), the lambdas' adapters in their
+  package's j2g_lambdas.go (names/adapter-pkg), the cut class sc/A$Gone in its package's j2g_cut.go; returns {:files
+  {[pkg file] forms} :imports {pkg {imported [file ...]}}} (out/file-imports, as j2g's run collects them)."
+  [in-w T packages]
+  (reset! nm/program-packages packages)
+  (reset! nm/program-pkgs (set (map keyword (vals packages))))
+  (let [states (atom {})
+        st (fn [p] (or (get @states p)
+                       (get (swap! states assoc p {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}) p)))
+        files (atom {})
+        add! (fn [k fs] (swap! files update k (fnil into []) (if (string? fs) [(list 'threw fs)] fs)))]
+    (doseq [n (sort T) :let [p (nm/pkg-of n) ps (st p)]]
+      (add! [p (split/top-of n)] (in-w #(binding [code/*pkgstate* ps] (doall (decls/class-forms n))))))
+    (doseq [k (sort-by pr-str (distinct (for [[_ ps] @states k @(:lambdas ps)] k)))
+            :let [ap (nm/adapter-pkg (if (vector? k) k [k])) ps (st ap)]]
+      (add! [ap "j2g_lambdas.go"] (in-w #(binding [code/*pkgstate* ps] (doall (out/adapter-forms ap k))))))
+    (let [cp (nm/pkg-of "sc/A$Gone")]
+      (add! [cp "j2g_cut.go"] (in-w #(doall (out/cut-forms cp #{"sc/A$Gone"} ["sc/A$Gone"])))))
+    {:files @files
+     :imports (reduce (fn [acc [[p f] fs]]
+                        (reduce #(update-in %1 [p %2] (fnil conj []) f) acc (in-w #(doall (out/file-imports p fs)))))
+                      {} @files)}))
+
+;; stage (c), the split by the class graph's components (doc/go/J2G-SPLIT-SCC.md §4's plan, J2G-SPEC §4.2, "As built:
+;; stage (c)"): the fixture test/j2g/unit/split-scc's graph (each edge kind's edge), Tarjan's components, the packing at a
+;; budget of 1 byte (a package a component, jp_1 ... jp_N), the lambda adapter in the higher of its interface's and
+;; marker's packages, the classes translated with no import cycle and every import explained by the graph; at a budget
+;; over the fixture one package, jp, stage (b)'s table; the negative control: the graph without the field kind leaves P's
+;; import of Q's package unexplained.
+
+(defn test-split-scc []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        ;; (load-world without load-fixture's advance-ids!, as test-split: the later tests' fixtures advance them)
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/split-scc" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        T (disj own "sc/A$Gone")
+        mw {:T T :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        reached (w/with-world world (set (for [c T mm (:methods (a/decl c))] [c (:name mm) (:desc mm)])))
+        in-w (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* (:classes e) edge/*edge* e decls/*reached* reached]
+                         (try (f) (catch Throwable t (.printStackTrace t) (str "threw: " t))))))
+        tops (sort (distinct (map split/top-of T)))
+        size (fn [f] (.length (io/file f)))
+        graph (fn [ks] (in-w #(split/class-graph {:tops tops :T T :reached reached :file-of (fn [t] (get (:source-of world) t))
+                                                 :size size :kinds ks :jobs 2})))
+        g (graph split/kinds)
+        edge? (fn [g a b] (boolean (some #{(str "sc/" b)} (get (:edges g) (str "sc/" a)))))
+        plan1 (split/plan g 1)
+        big (split/plan g (* 64 1024 1024))
+        pk (fn [plan c] (keyword (get (:packages plan) (str "sc/" c))))
+        rank (fn [plan c] (nm/class-pkg-rank (pk plan c)))
+        reset (fn [] (reset! nm/program-packages {}) (reset! nm/program-pkgs #{}))
+        un (fn [g plan out]
+             (let [rs (fn [nds] (into #{} (mapcat #(get (:reach plan) %)) nds))]
+               (chk/unexplained-imports (:imports out) (set (keys (:pkg-nodes plan)))
+                                        (fn [p f] (if-let [nd (get (:node-of g) f)]
+                                                    (get (:reach plan) nd)
+                                                    (into (rs (get (:pkg-nodes plan) p))
+                                                          ;; the adapter of (& I M), in the higher package of the two
+                                                          (when (= f "j2g_lambdas.go") (rs ["sc/I" "sc/M"]))))))))
+        out1 (split-translate in-w T (:packages plan1))
+        adapter (do (reset! nm/program-packages (:packages plan1)) (nm/adapter-pkg ["sc/I" "sc/M"]))
+        gone-pkg (nm/pkg-of "sc/A$Gone")
+        _ (reset)
+        g-nf (graph (disj split/kinds :fields))
+        plan-nf (split/plan g-nf 1)
+        out-nf (split-translate in-w T (:packages plan-nf))
+        _ (reset)
+        threw (fn [out] (filter #(some (fn [x] (= 'threw x)) (tree-seq coll? seq %)) (vals (:files out))))]
+    (when (System/getenv "J2G_UNIT_SHOW") (prn (:edges g)) (prn (:components plan1)) (prn (:imports out1)))
+    (check "split-scc: the fixture analyzes" (and (empty? (:failed world)) (map? g)) (pr-str (:failed world) g))
+    (check "split-scc: the graph's nodes are the fixture's forms files, each named by its top-level class"
+           (= (:nodes g) (mapv #(str "sc/" %) ["A" "B" "C" "F" "G" "H" "I" "K" "L" "M" "P" "Q" "Tag"])) (pr-str (:nodes g)))
+    (check "split-scc: edges: a field (A to B), a method's descriptor (B to A), code (C to A, B, I, M), a local alone (C to L)"
+           (every? true? [(edge? g "A" "B") (edge? g "B" "A") (edge? g "C" "A") (edge? g "C" "B") (edge? g "C" "I")
+                          (edge? g "C" "M") (edge? g "C" "L")])
+           (pr-str (:edges g)))
+    (check "split-scc: edges: a cut class (K names A$Gone: to A; A to Gone's supertype G), an annotation (F to Tag and H), a field (P to Q)"
+           (every? true? [(edge? g "K" "A") (edge? g "A" "G") (edge? g "F" "Tag") (edge? g "F" "H") (edge? g "P" "Q")])
+           (pr-str (:edges g)))
+    (check "split-scc: control: no edge from a class that names nothing of the program (L, H, Q, M)"
+           (every? empty? (map #(get (:edges g) (str "sc/" %)) ["L" "H" "Q" "M"])) (pr-str (:edges g)))
+    (check "split-scc: Tarjan: A and B one component, every other node its own, each after the components it reaches"
+           (let [cs (:components plan1)
+                 at (into {} (for [[i c] (map-indexed vector cs) nd c] [nd i]))]
+             (and (some #{["sc/A" "sc/B"]} cs) (= 12 (count cs))
+                  (every? (fn [[a bs]] (every? #(<= (at %) (at a)) bs)) (:edges g))))
+           (pr-str (:components plan1)))
+    (check "split-scc: at a budget of 1 byte a package a component, jp_1 ... jp_12; C above A, K above A, A at or above G, F above Tag and H"
+           (and (= (set (vals (:packages plan1))) (set (map #(str "jp_" %) (range 1 13))))
+                (= (pk plan1 "A") (pk plan1 "B")) (> (rank plan1 "C") (rank plan1 "A")) (> (rank plan1 "K") (rank plan1 "A"))
+                (> (rank plan1 "A") (rank plan1 "G")) (> (rank plan1 "F") (max (rank plan1 "Tag") (rank plan1 "H")))
+                (= (pk plan1 "A") gone-pkg))
+           (pr-str (:packages plan1)))
+    (check "split-scc: the adapter of (& I M) in the higher of I's and M's packages, below C's"
+           (and (= adapter (if (> (rank plan1 "I") (rank plan1 "M")) (pk plan1 "I") (pk plan1 "M")))
+                (< (nm/class-pkg-rank adapter) (rank plan1 "C")))
+           (pr-str adapter (:packages plan1)))
+    (check "split-scc: the fixture translates split (no class's forms threw)" (empty? (threw out1)) (pr-str (take 1 (threw out1))))
+    (check "split-scc: C's file imports A's, I's or M's and L's packages; A's cut file imports G's"
+           (let [imp (fn [a b] (set (get-in out1 [:imports (pk plan1 a) (pk plan1 b)])))]
+             (and (every? #(contains? (imp "C" %) "sc/C") ["A" "L" "I" "M"])
+                  (contains? (imp "A" "G") "j2g_cut.go")))
+           (pr-str (:imports out1)))
+    (check "split-scc: no import cycle and no unexplained import among jp_1 ... jp_12"
+           (and (empty? (chk/import-cycles (:imports out1))) (empty? (un g plan1 out1)))
+           (pr-str (chk/import-cycles (:imports out1)) (un g plan1 out1)))
+    (check "split-scc: at a budget over the fixture one package, jp: stage (b)'s table, byte for byte its names"
+           (= (:packages big) (into {} (for [t tops] [t "jp"]))) (pr-str (:packages big)))
+    (check "split-scc: a compiled namespace's package importing the program's is reported with several packages"
+           (= [[:aot_x :jp_2 "X.go"]] (chk/compiled-imports {:aot_x {:jp_2 ["X.go"] :lang ["X.go"]}} #{:aot_x} #{:jp_1 :jp_2})))
+    (check "split-scc: negative control: the graph without the field kind leaves P's import of Q's package unexplained"
+           (some #(= [(pk plan-nf "P") (pk plan-nf "Q") "sc/P"] %) (un g-nf plan-nf out-nf))
+           (pr-str (un g-nf plan-nf out-nf) (:packages plan-nf)))))
+
 (defn -main [& _]
+  (test-split-scc)
   (test-split)
   (test-gen-class)
   (test-gen-class-aot-form)

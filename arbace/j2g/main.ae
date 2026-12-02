@@ -96,6 +96,11 @@
                        program's packages\"): on, off, or auto (the default; J2G_SPLIT the same
                        values): on when their Java forms exceed split-threshold bytes
                        (J2G_SPLIT_BYTES), else off, the output byte for byte the unsplit one
+    --split-pkg-bytes N
+                       a split program's classes over several packages, jp_1 ... jp_N, along the class
+                       graph's strongly connected components, each at most N bytes of Java forms but a
+                       component bigger alone (J2G-SPEC §4.2, \"As built: stage (c)\"; J2G_SPLIT_PKG_BYTES the
+                       same; default 4 MiB); forms within N stay in one package, jp, stage (b)'s output
     --analyze-only     the world loaded and analyzed (w/load-world), nothing reached,
                        translated or written but DIR/report.edn: :analyze-only true, :files,
                        :classes (analyzed), :analysis-failures (as a translation's report has
@@ -123,6 +128,7 @@
             [arbace.j2g.fromfn :as fromfn]
             [arbace.j2g.checks :as chk]
             [arbace.j2g.embed :as embed]
+            [arbace.j2g.split :as split]
             [arbace.j2g.edge :as edge]
             [arbace.j2g.outside :as outside]
             [arbace.j2g.zlib :as zlib]
@@ -212,6 +218,8 @@
                   (when-not (#{"on" "off" "auto"} v)
                     (throw (ex-info (str "j2g: --split on|off|auto, not " (pr-str v)) {})))
                   (recur (rest more) (assoc opts :split (keyword v))))
+      ;; the budget of a package of a split program's classes (stage (c), arbace.j2g.split)
+      "--split-pkg-bytes" (recur (rest more) (assoc opts :split-pkg-bytes (Long/parseLong (first more))))
       "--provides" (recur (rest more) (assoc opts :provides (first more)))
       ;; declarations outside the world (A8, A8b; arbace.j2g.outside): the platform's modules but
       ;; java.base, then class directories (a binary jar unpacked) named by their origin
@@ -707,14 +715,25 @@
       (throw (ex-info (str "j2g: J2G_SPLIT is on, off or auto, not " (name v)) {})))
     v))
 
+(defn- split-pkg-bytes
+  "The budget of a package of a split program's classes (stage (c)): --split-pkg-bytes, else J2G_SPLIT_PKG_BYTES, else
+  split/default-pkg-bytes (4 MiB of Java forms)."
+  [opts]
+  (or (:split-pkg-bytes opts)
+      (some-> (System/getenv "J2G_SPLIT_PKG_BYTES") not-empty Long/parseLong)
+      split/default-pkg-bytes))
+
 (defn split-program!
-  "A --program's own classes (nm/own-class? in package lang) in a Go package of their own, arbace/jp, when the split
-  is on (split-mode: on, or auto and their Java forms over split-threshold bytes, J2G_SPLIT_BYTES): names'
-  program-packages filled (each top-level class's package; the table stage (c)'s components fill too) and
-  program-pkgs with jp, arbace/jpdyn and dyn's shards (arbace/jpdyn_N) when the world has Dyn (J2G-SPEC §4.2,
-  §5.12, \"As built: the program's packages\"); else both left empty and nothing changes. In m/*w* with :T. Returns
-  the decision for report.edn: {:mode :bytes :threshold :split :classes :packages}."
-  [opts world T]
+  "A --program's own classes (nm/own-class? in package lang) in Go packages of their own when the split is on
+  (split-mode: on, or auto and their Java forms over split-threshold bytes, J2G_SPLIT_BYTES): arbace/jp when their
+  forms fit in one package's budget (split-pkg-bytes), else (stage (c), arbace.j2g.split) the class graph's strongly
+  connected components packed into arbace/jp_1 ... jp_N, each package importing only lower ones (one package in all:
+  jp). names' program-packages filled (each top-level class's package) and program-pkgs with them, arbace/jpdyn and
+  dyn's shards (arbace/jpdyn_N) when the world has Dyn (J2G-SPEC §4.2, §5.12, \"As built: the program's packages\",
+  \"As built: stage (c)\"); else both left empty and nothing changes. In m/*w* with :T; reached the reach's methods.
+  Returns the decision for report.edn: {:mode :bytes :threshold :split :classes :packages :pkg-bytes}, with stage (c)'s
+  :graph (split/plan's report) and, for the checks after the translation, ::plan (split/plan's) and ::graph."
+  [opts world T reached]
   (reset! nm/program-packages {})
   (reset! nm/program-pkgs #{})
   (let [own (sort (distinct (for [n T :when (and (nm/own-class? n) (= :lang (nm/pkg-of n)))] (top-of n))))
@@ -722,15 +741,34 @@
         bytes (reduce + 0 (for [f (distinct (keep #(get (:source-of world) %) own))] (size f)))
         mode (split-mode opts)
         thr (if-let [e (not-empty (System/getenv "J2G_SPLIT_BYTES"))] (Long/parseLong e) split-threshold)
+        budget (split-pkg-bytes opts)
         on (boolean (and (:program opts) (seq own)
-                         (case mode :on true :off false :auto (> bytes thr))))]
+                         (case mode :on true :off false :auto (> bytes thr))))
+        ;; stage (c): the graph and its packing only when the forms exceed one package's budget
+        t0 (System/nanoTime)
+        g (when (and on (> bytes budget))
+            (split/class-graph {:tops own :T T :reached reached :file-of #(get (:source-of world) %) :size size
+                                :jobs (m/jobs)}))
+        plan (when g (split/plan g budget))]
     (when on
-      (reset! nm/program-packages (into {} (for [tp own] [tp "jp"])))
-      (reset! nm/program-pkgs #{:jp})
+      (reset! nm/program-packages (if plan (:packages plan) (into {} (for [tp own] [tp "jp"]))))
+      (reset! nm/program-pkgs (into #{} (map keyword (vals @nm/program-packages))))
       (when (dyn/enabled?)
         (swap! nm/program-pkgs into (cons dyn/jpdyn-pkg (map first (dyn/shards T))))))
-    {:mode mode :bytes bytes :threshold thr :split on :classes (count own)
-     :packages (vec (sort (map name @nm/program-pkgs)))}))
+    (when plan
+      (let [r (:report plan)]
+        (println (str "j2g: split: the class graph: " (:nodes r) " nodes, " (:edges r) " edges, " (:components r)
+                      " components, the largest " (:nodes (:largest r)) " nodes (" (:bytes (:largest r)) " bytes, "
+                      (:first (:largest r)) "); " (count (:by-package r)) " packages of at most " budget " bytes ("
+                      (secs t0) " s)"))
+        (doseq [c (:warned r)]
+          (println (str "j2g: warning: split: the component of " (:first c) " (" (:nodes c) " nodes, " (:bytes c)
+                        " bytes of Java forms) would make an object of about " (* split/object-per-forms-byte (:bytes c))
+                        " bytes, near Go's 4 GiB")))))
+    (cond-> {:mode mode :bytes bytes :threshold thr :split on :classes (count own)
+             :packages (vec (sort (map name @nm/program-pkgs)))}
+      on (assoc :pkg-bytes budget)
+      plan (assoc :graph (:report plan) ::plan plan ::graph g))))
 
 (defn- generated-file?
   "Is fname a file j2g's later steps write (the package files: j2g_classes.go, j2g_strings.go
@@ -1461,7 +1499,7 @@
                        :inst (:inst res))
             wst (assoc wst :subclass-index (m/make-subclass-index wst))
             ;; a big program's own classes in packages of their own (J2G-SPEC §4.2): decided before any name by package
-            split (binding [m/*w* wst] (split-program! opts world T))
+            split (binding [m/*w* wst] (split-program! opts world T (:reached res)))
             _ (when (:split split)
                 (println (str "j2g: split: the program's " (:classes split) " classes (" (:bytes split) " bytes of Java forms, "
                               (name (:mode split)) ") in " (str/join ", " (:packages split)))))
@@ -1555,7 +1593,8 @@
             (let [todo (doall (distinct (remove done (for [[pkg ps] pkgstates fi @(:lambdas ps)] fi))))]
               (when (seq todo)
                 (doseq [fi todo]
-                  (let [pkg (m/pkg (if (vector? fi) (first fi) fi))]
+                  ;; with markers, the highest package of the interface and its markers (stage (c), names/adapter-pkg)
+                  (let [pkg (nm/adapter-pkg (if (vector? fi) fi [fi]))]
                     (binding [c/*pkgstate* (get pkgstates pkg)]
                       (swap! files update [pkg "j2g_lambdas.go"] (fnil into []) (out/adapter-forms pkg fi)))))
                 (recur (into done todo)))))
@@ -1646,6 +1685,49 @@
                             :let [text (str/join " -> " (for [[a b f] cyc] (str (name a) " imports " (name b) " (" f ")")))]]
                       (swap! errors conj ["import cycle" text])
                       (println (str "j2g: error: import cycle: " text))))
+                ;; stage (c), several packages of the program's classes: every import between them explained by the
+                ;; class graph (an error with J2G_SPLIT_CHECK=1, else a report line), and none of a compiled namespace's
+                ;; package nor of the graph's to a compiled namespace's class (J2G-SPLIT-SCC §1.3, §4, Q8: errors)
+                unexplained (when-let [plan (let [p (::plan split)] (when (> (count (:pkg-nodes p)) 1) p))]
+                              (let [g (::graph split)
+                                    class-pkgs (set (keys (:pkg-nodes plan)))
+                                    file-node (into {} (for [[nd ts] (:tops g) t ts
+                                                             :let [pkg (nm/pkg-of t)]]
+                                                         [[pkg (out/go-file-name pkg (source-top world pkg t))] nd]))
+                                    reach (:reach plan)
+                                    node-reach (fn [nds] (into #{} (mapcat #(get reach %)) nds))
+                                    ;; a package's generated files: its nodes' reach, and its lambda adapters' classes'
+                                    gen-reach (merge-with into
+                                                          (into {} (for [[p nds] (:pkg-nodes plan)] [p (node-reach nds)]))
+                                                          (apply merge-with into
+                                                                 (for [[_ ps] pkgstates k @(:lambdas ps) :when (vector? k)]
+                                                                   {(nm/adapter-pkg k)
+                                                                    (node-reach (keep #(get (:node-of g) (top-of %)) k))})))
+                                    un (chk/unexplained-imports @imports class-pkgs
+                                                                (fn [p f] (if-let [nd (get file-node [p f])]
+                                                                            (get reach nd)
+                                                                            (get gen-reach p #{}))))
+                                    ;; the first name a file of forms writes of the imported package, when its forms are here
+                                    named (fn [p q f] (some #(when (and (symbol? %) (= (name q) (namespace %))) %)
+                                                            (tree-seq coll? seq (get @files [p f]))))
+                                    strict (= "1" (System/getenv "J2G_SPLIT_CHECK"))]
+                                (doseq [[p q f] un
+                                        :let [x (named p q f)
+                                              text (str (name p) "'s " f " imports " (name q) (when x (str " (" x ")"))
+                                                        ", which the class graph does not explain")]]
+                                  (when strict (swap! errors conj ["unexplained import" text]))
+                                  (println (str "j2g: " (if strict "error" "warning") ": split: " text)))
+                                (doseq [[p q f] (chk/compiled-imports @imports (set (map keyword (vals @nm/compiled-packages))) class-pkgs)
+                                        :let [text (str "the compiled namespace's package " (name p) " imports " (name q) " (" f
+                                                        "): not designed with several packages of the program's classes")]]
+                                  (swap! errors conj ["split" text])
+                                  (println (str "j2g: error: split: " text)))
+                                (doseq [[nd cs] (:compiled g)
+                                        :let [text (str "the program's " nd " names the compiled namespaces' " (str/join ", " (take 5 cs))
+                                                        ": not designed with several packages of the program's classes")]]
+                                  (swap! errors conj ["split" text])
+                                  (println (str "j2g: error: split: " text)))
+                                (vec (for [[p q f] un] [(name p) (name q) f]))))
                 pp-overrides (chk/package-private-overrides T)
                 _ (lap :overrides)
                 _ (doseq [o pp-overrides]
@@ -1678,7 +1760,7 @@
                              :metadata (when mr (meta-report (:program-meta opts) (:sites mr) (:absent mr)))
                              :variants (:variants world)
                              ;; a split program's packages (J2G-SPEC §4.2; none when not split)
-                             :split (when (:split split) split)
+                             :split (when (:split split) (cond-> (dissoc split ::plan ::graph) unexplained (assoc :unexplained unexplained)))
                              :errors @errors
                              ;; §8.3, Q10: non-volatile fields of interface Go type written after
                              ;; construction without a lock

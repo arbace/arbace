@@ -600,13 +600,14 @@ program_edn() {
   exe=$(. "$root/bin/lib/host.bash" && arbace_host_exe) || return 1
   "$exe" -e "(let [f (java.io.File. \"$1/program.edn\")
       m (if (.isFile f) (read-string (slurp f)) {})
-      bad (remove #{:main :main-class :name :module :go :roots :java :properties :split} (keys m))
+      bad (remove #{:main :main-class :name :module :go :roots :java :properties :split :split-pkg-bytes} (keys m))
       props (:properties m)]
   (when-not (map? m) (println \"program.edn: not a map\") (System/exit 1))
   (when (seq bad) (println \"program.edn: unknown keys\" (vec bad)) (System/exit 1))
   (when (and (:main m) (:main-class m)) (println \"program.edn: :main and :main-class\") (System/exit 1))
   (when-not (contains? #{nil :all :entry} (:roots m)) (println \"program.edn: :roots is :all or :entry\") (System/exit 1))
   (when-not (contains? #{nil true false} (:split m)) (println \"program.edn: :split is true or false\") (System/exit 1))
+  (when-not (or (nil? (:split-pkg-bytes m)) (pos-int? (:split-pkg-bytes m))) (println \"program.edn: :split-pkg-bytes is a positive integer\") (System/exit 1))
   (when-not (or (nil? props) (and (map? props) (every? (fn [[k v]] (and (string? k) (string? v) (pos? (count k))
                                                                           (not (re-find #\"[=\\n]\" k)) (not (re-find #\"\\n\" v))))
                                                          props)))
@@ -614,6 +615,7 @@ program_edn() {
   (doseq [k [:main :main-class :name :roots]] (println (str (some-> (get m k) name) \"\")))
   (println (if (:java m) \"java\" \"\"))
   (println (if (:split m) \"on\" \"\"))
+  (println (str (or (:split-pkg-bytes m) \"\")))
   (doseq [[k v] (sort-by key props)] (println (str k \"=\" v))))"
 }
 
@@ -628,7 +630,7 @@ program_key() {
      sha256sum bin/arbace-go bin/lib/program.bash bin/j2g bin/build-go bin/java-project test/java/project.ae)
     cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION"; echo "${ARBACE_GO_SYMBOLS:-}"
     # j2g's split of a big program (J2G-SPEC §4.2): its knobs
-    echo "split ${J2G_SPLIT:-} ${J2G_SPLIT_BYTES:-} ${J2G_SPLIT_SHARD_METHODS:-}"; } | sha256sum | cut -c1-64
+    echo "split ${J2G_SPLIT:-} ${J2G_SPLIT_BYTES:-} ${J2G_SPLIT_SHARD_METHODS:-} ${J2G_SPLIT_PKG_BYTES:-} ${J2G_SPLIT_CHECK:-}"; } | sha256sum | cut -c1-64
 }
 
 # build_program DIR [--arch ARCH[,ARCH]] [-o OUT]
@@ -652,9 +654,9 @@ build_program() {
   if ! program_edn "$src" > "$edn" 2>&1; then
     echo "arbace-go --build-program: $src/$(head -1 "$edn")" >&2; rm -f "$edn"; return 1
   fi
-  local javap splitp
+  local javap splitp splitpb
   local props=()
-  { read -r main; read -r cls; read -r name; read -r roots; read -r javap; read -r splitp; mapfile -t props; } < "$edn"
+  { read -r main; read -r cls; read -r name; read -r roots; read -r javap; read -r splitp; read -r splitpb; mapfile -t props; } < "$edn"
   rm -f "$edn"
   [ -n "$name" ] || name=$(basename "$src")
   w=$programs/$name
@@ -809,6 +811,9 @@ build_program_locked() {
   # the program's own classes in packages of their own (J2G-SPEC §4.2, "As built: the program's packages"): J2G_SPLIT
   # (on, off, auto) when set, else program.edn's :split true, else j2g's default (auto: by their size)
   if [ -n "${J2G_SPLIT:-}" ]; then j2g_in+=(--split "$J2G_SPLIT"); elif [ "$splitp" = on ]; then j2g_in+=(--split on); fi
+  # stage (c): a package's budget of the program's classes, program.edn's :split-pkg-bytes unless J2G_SPLIT_PKG_BYTES is
+  # set (j2g reads it from the environment)
+  if [ -z "${J2G_SPLIT_PKG_BYTES:-}" ] && [ -n "$splitpb" ]; then j2g_in+=(--split-pkg-bytes "$splitpb"); fi
   # program.edn's :properties: system properties set at the start (A13; j2g --property); the loop's name local, as the
   # caller check_programs' p is the sample's (a global p ran none of properties' runs: the Ghidra demo's job 1, 2026-12-01)
   local prop

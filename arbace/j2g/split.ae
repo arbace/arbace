@@ -1,0 +1,251 @@
+(ns arbace.j2g.split
+  "A split program's own classes over several Go packages along the class graph's strongly connected components
+  (stage (c) of the user's decisions of 2026-12-02 on the Ghidra program's arbace/lang object; doc/go/J2G-SPLIT-SCC.md,
+  J2G-SPEC §4.2, \"As built: stage (c)\"). Pure functions over the run's data after the reach: the class graph (its
+  nodes the program's Java forms files, each with its top-level classes and their nested classes; an edge for every
+  class the node's Go may name qualified), Tarjan's components in a deterministic order, their packing into packages
+  of at most a budget of Java forms bytes (first fit with a floor), the packages' names (jp alone, else jp_1 ... jp_N,
+  the lowest first) and the report's map. arbace.j2g.main/split-program! fills names/program-packages from it."
+  (:require [arbace.string :as str]
+            [arbace.classes.env :as env]
+            [arbace.classes.analyze :as a]
+            [arbace.j2g.model :as m]
+            [arbace.j2g.names :as nm]
+            [arbace.j2g.reach :as r]))
+
+(def default-pkg-bytes
+  "The budget of a package of a split program's classes, in bytes of Java forms (J2G_SPLIT_PKG_BYTES,
+  --split-pkg-bytes): 4 MiB, half the split's threshold, about 0.3 GB of object without DWARF (E)."
+  (* 4 1024 1024))
+
+(def object-per-forms-byte
+  "Bytes of Go object without DWARF a byte of Java forms makes (E: stage (b)'s estimated jp of SleighCompile, 1.9 GB
+  over 26.9 MB of forms), for the warning about a component whose object would come near Go's 4 GiB."
+  71)
+
+(def warn-object-bytes "A component whose estimated object is over this is warned about: 2 GiB." (* 2 1024 1024 1024))
+
+(def kinds
+  "The edge kinds of the class graph (J2G-SPLIT-SCC §1.1); class-graph's :kinds selects some (the unit test's
+  negative control leaves one out)."
+  #{:supers :fields :methods :annotations :code :cuts})
+
+(defn top-of [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
+
+(def ^:private desc-re #"L([^;<>()\[\]]+);")
+
+(defn string-classes
+  "The class internal names a string may name: those of a type or method descriptor (or a generic signature's),
+  else the string itself."
+  [^String s]
+  (if (and (pos? (count s))
+           (or (str/starts-with? s "(") (str/starts-with? s "[")
+               (and (str/starts-with? s "L") (str/ends-with? s ";"))))
+    (map second (re-seq desc-re s))
+    [s]))
+
+(def ^:private skip-keys
+  "The keys of analyzed nodes and member maps the code scan does not enter: environments, raw forms and metadata, frames
+  and their holders, generic signatures (no Go name), annotations' delays (scanned with the declarations)."
+  #{:scope :member :meta :frame :restart :boundary :sig :signature :type-annotations})
+
+(defn- walk-strings!
+  "Calls (f s) on every string in x (maps' keys and values, vectors, lists, sets), each collection once (seen, an
+  identity set), the keys skip-keys leave out and a constant node's value (:val of an :op :const) left out."
+  [f x ^java.util.IdentityHashMap seen]
+  (cond
+    (string? x) (f x)
+    (map? x) (when (nil? (.put seen x true))
+               (let [const? (= :const (:op x))]
+                 (doseq [[k v] x
+                         :when (not (contains? skip-keys k))
+                         :when (not (and const? (= k :val)))]
+                   (when (string? k) (f k))
+                   (walk-strings! f v seen))))
+    (or (sequential? x) (set? x)) (when (nil? (.put seen x true))
+                                    (doseq [v x] (walk-strings! f v seen)))
+    :else nil))
+
+(defn- forced [x] (try (force x) (catch Throwable _ nil)))
+
+(defn- decl-strings!
+  "Calls (f s) on the strings of class n's declaration that the edge kinds ks name (J2G-SPLIT-SCC §1.1): supertypes and
+  outer class, fields' and record components' descriptors, methods' descriptors (a constructor's real one too) and
+  throws, the class's, fields', methods' and parameters' annotations."
+  [f ks n seen]
+  (when-let [dd (a/decl n)]
+    (when (ks :supers)
+      (doseq [s (concat [(:super dd) (:outer dd)] (:interfaces dd)) :when (string? s)] (f s)))
+    (when (ks :fields)
+      (doseq [fd (concat (:fields dd) (:components dd)) :when (string? (:desc fd))] (f (:desc fd))))
+    (when (ks :methods)
+      (doseq [mm (:methods dd)]
+        (when (string? (:desc mm)) (f (:desc mm)))
+        (when (= "<init>" (:name mm))
+          (when-let [d (try (a/ctor-real-desc n mm) (catch Throwable _ nil))] (f d)))
+        (doseq [t (:throws mm) :when (string? t)] (f t))))
+    (when (ks :annotations)
+      (walk-strings! f (forced (:annotations dd)) seen)
+      (doseq [fd (:fields dd)] (walk-strings! f (forced (:annotations fd)) seen))
+      (doseq [mm (:methods dd)]
+        (walk-strings! f (forced (:annotations mm)) seen)
+        (doseq [pa (:param-annotations mm)] (walk-strings! f (forced pa) seen))))))
+
+(defn- supertypes
+  "The supertypes of class n (env/info's :super and :interfaces, transitively), n left out."
+  [n]
+  (loop [todo [n] seen #{n}]
+    (if-let [c (peek todo)]
+      (let [i (try (env/info c) (catch Throwable _ nil))
+            ss (remove seen (filter string? (cons (:super i) (:interfaces i))))]
+        (recur (into (pop todo) ss) (into seen ss)))
+      (disj seen n))))
+
+(defn class-graph
+  "The class graph of a split program (J2G-SPLIT-SCC §1): opts
+    :tops     the program's own top-level classes (internal names),
+    :T        the translated classes,
+    :reached  the reached methods ([class name desc]),
+    :file-of  a top-level class's Java forms file (or nil: the class is its own node),
+    :size     a file's bytes (the node's weight),
+    :kinds    the edge kinds (default kinds),
+    :jobs     threads (m/par-mapv).
+  A node is a forms file's classes, named by its least top-level class; an edge goes to every other node a string of
+  its classes' declarations or reached code names (J2G-SPLIT-SCC §1.1), and, for a class named outside T whose
+  top-level class is a node's (a cut class, j2g_cut.go in that node's package), from that node to its supertypes'
+  nodes. Returns {:nodes [node ...] (sorted) :tops {node [top ...]} :node-of {top node} :weight {node bytes}
+  :edges {node (sorted node ...)} :compiled {node [class ...]} (the compiled namespaces' classes a node names)}."
+  [{:keys [tops T reached file-of size jobs] :as opts}]
+  (let [ks (or (:kinds opts) kinds)
+        T (set T)
+        by-file (group-by #(or (file-of %) %) (sort tops))
+        node-tops (into (sorted-map) (for [[_ ts] by-file] [(first (sort ts)) (vec (sort ts))]))
+        node-of (into {} (for [[nd ts] node-tops t ts] [t nd]))
+        weight (into {} (for [[nd ts] node-tops] [nd (if-let [f (file-of (first ts))] (size f) 0)]))
+        classes-of (group-by #(node-of (top-of %)) (filter #(node-of (top-of %)) (sort T)))
+        reached-of (group-by #(node-of (top-of (first %))) (filter #(node-of (top-of (first %))) reached))
+        compiled (set (keys @nm/compiled-packages))
+        scan (fn [nd]
+               (let [names (java.util.HashSet.)
+                     f (fn [s] (doseq [c (string-classes s)] (.add names c)))
+                     seen (java.util.IdentityHashMap.)]
+                 (doseq [n (get classes-of nd)] (decl-strings! f ks n seen))
+                 (when (ks :code)
+                   (doseq [k (sort (get reached-of nd))]
+                     (walk-strings! f (try (r/method-code k) (catch Throwable _ nil)) seen)))
+                 (let [names (vec names)
+                       out (java.util.TreeSet.)
+                       cut (java.util.HashSet.)
+                       aot (java.util.TreeSet.)]
+                   (doseq [^String c names
+                           :let [t (top-of c)
+                                 to (get node-of t)]]
+                     (when (and to (not= to nd)) (.add out to))
+                     (when (contains? compiled t) (.add aot c))
+                     ;; a cut class of a node's top-level class: that node names its supertypes (j2g_cut.go's Define)
+                     (when (and to (ks :cuts) (not (contains? T c)))
+                       (doseq [s (supertypes c)
+                               :let [st (get node-of (top-of s))]
+                               :when (and st (not= st to))]
+                         (.add cut [to st]))))
+                   [(vec out) (vec (sort cut)) (vec aot)])))
+        nodes (vec (keys node-tops))
+        res (m/par-mapv (or jobs 1) scan nodes)
+        edges (reduce (fn [acc [nd [out cut _]]]
+                        (let [acc (update acc nd (fnil into (sorted-set)) out)]
+                          (reduce (fn [acc [from to]] (update acc from (fnil conj (sorted-set)) to)) acc cut)))
+                      (into {} (for [nd nodes] [nd (sorted-set)]))
+                      (map vector nodes res))]
+    {:nodes nodes :tops node-tops :node-of node-of :weight weight
+     :edges (into {} (for [[nd s] edges] [nd (vec s)]))
+     :compiled (into (sorted-map) (for [[nd [_ _ aot]] (map vector nodes res) :when (seq aot)] [nd aot]))}))
+
+(defn components
+  "Tarjan's strongly connected components of the graph of nodes (in their order) and succ (a node's successors, in
+  their order), iteratively: in emission order, every component after the components it reaches (dependencies first),
+  each component's nodes sorted."
+  [nodes succ]
+  (let [index (volatile! {}) low (volatile! {}) on (volatile! #{}) stack (volatile! []) counter (volatile! 0)
+        out (volatile! [])
+        visit! (fn [v]
+                 (vswap! index assoc v @counter) (vswap! low assoc v @counter) (vswap! counter inc)
+                 (vswap! stack conj v) (vswap! on conj v))]
+    (doseq [v0 nodes :when (not (contains? @index v0))]
+      (visit! v0)
+      (loop [cs (list [v0 (seq (succ v0))])]
+        (when-let [[v ws] (first cs)]
+          (if-let [w (first ws)]
+            (let [cs (cons [v (next ws)] (rest cs))]
+              (cond (not (contains? @index w)) (do (visit! w) (recur (cons [w (seq (succ w))] cs)))
+                    (contains? @on w) (do (vswap! low assoc v (min (get @low v) (get @index w))) (recur cs))
+                    :else (recur cs)))
+            (do (when (= (get @low v) (get @index v))
+                  (let [comp (loop [acc []]
+                               (let [w (peek @stack)]
+                                 (vswap! stack pop) (vswap! on disj w)
+                                 (if (= w v) (conj acc w) (recur (conj acc w)))))]
+                    (vswap! out conj (vec (sort comp)))))
+                (let [more (rest cs)]
+                  (when-let [[u _] (first more)]
+                    (vswap! low assoc u (min (get @low u) (get @low v))))
+                  (recur more)))))))
+    @out))
+
+(defn pack
+  "The packing of components comps (in emission order) into packages of at most budget bytes (J2G-SPLIT-SCC §2): each
+  into the lowest package at or above its dependencies' highest (its floor) with room for its weight, else a new one
+  after the last; a component over the budget alone in a new one. Returns {:pkg [index of each component]
+  :weights [bytes of each package]}."
+  [comps weight succ budget]
+  (loop [cs comps i 0 node-pkg {} pkgs [] weights []]
+    (if-let [c (first cs)]
+      (let [w (reduce + 0 (map #(get weight % 0) c))
+            in (set c)
+            floor (reduce max 0 (keep #(get node-pkg %) (for [nd c s (succ nd) :when (not (in s))] s)))
+            p (or (when (<= w budget)
+                    (first (filter #(<= (+ (nth weights %) w) budget) (range floor (count weights)))))
+                  (count weights))
+            weights (if (= p (count weights)) (conj weights w) (update weights p + w))]
+        (recur (rest cs) (inc i) (into node-pkg (for [nd c] [nd p])) (conj pkgs p) weights))
+      {:pkg pkgs :weights weights})))
+
+(defn package-names
+  "The names of n packages of a split program's classes: jp for one (stage (b)'s package, its output byte for byte),
+  else jp_1 ... jp_n, the lowest (importing only lang and jrt) first."
+  [n]
+  (if (= 1 n) ["jp"] (mapv #(str "jp_" (inc %)) (range n))))
+
+(defn plan
+  "The split by components of the graph g (class-graph's) at budget bytes: {:packages {top package-name} (every top-level
+  class's), :reach {node #{package keyword}} (the packages a node's Go may import: its own and its dependencies'),
+  :pkg-nodes {package keyword [node ...]}, :components [[node ...] ...], :report {...} (report.edn's)}."
+  [g budget]
+  (let [succ (fn [nd] (get (:edges g) nd))
+        comps (components (:nodes g) succ)
+        {:keys [pkg weights]} (pack comps (:weight g) succ budget)
+        names (package-names (count weights))
+        node-pkg (into {} (for [[c p] (map vector comps pkg) nd c] [nd (keyword (nth names p))]))
+        ;; the packages each node reaches, in emission order (a component's dependencies first)
+        reach (reduce (fn [acc c]
+                        (let [in (set c)
+                              rs (into #{(node-pkg (first c))} (mapcat #(get acc %) (for [nd c s (succ nd) :when (not (in s))] s)))]
+                          (into acc (for [nd c] [nd rs]))))
+                      {} comps)
+        cw (fn [c] (reduce + 0 (map #(get (:weight g) % 0) c)))
+        largest (when (seq comps) (apply max-key cw (reverse comps)))
+        by-pkg (group-by node-pkg (:nodes g))]
+    {:packages (into {} (for [[nd ts] (:tops g) t ts] [t (name (node-pkg nd))]))
+     :reach reach
+     :pkg-nodes (into {} (for [[p ns] by-pkg] [p (vec (sort ns))]))
+     :components comps
+     :report {:nodes (count (:nodes g))
+              :edges (reduce + 0 (map count (vals (:edges g))))
+              :components (count comps)
+              :largest (when largest {:nodes (count largest) :bytes (cw largest) :first (first largest)})
+              :oversized (vec (for [c comps :when (> (cw c) budget)] {:nodes (count c) :bytes (cw c) :first (first c)}))
+              :warned (vec (for [c comps :when (> (* object-per-forms-byte (cw c)) warn-object-bytes)]
+                             {:nodes (count c) :bytes (cw c) :first (first c)}))
+              :by-package (vec (for [[i nme] (map-indexed vector names)
+                                     :let [ns (get by-pkg (keyword nme))]]
+                                 {:name nme :bytes (nth weights i) :nodes (count ns)
+                                  :classes (reduce + 0 (map #(count (get (:tops g) %)) ns))}))}}))
