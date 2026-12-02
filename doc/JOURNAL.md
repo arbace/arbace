@@ -27050,3 +27050,55 @@ arm of lib_export is export-only.
 Alternatives considered: for hashbrown, recording its rows as known rustc's (they are std's vendored map, but its unit is built
 like the backtrace crates'); taking 600e's object-iface.edn alone instead of regenerating every deps interface (the others were
 older than the merged front end too).
+
+## 2026-12-02 — H1: the synthetic corpus's own runs, drop glue by default (queue 600 H1, main host)
+
+The Mac's coordinator handed the host part H1 of queue 600 (07:15 UTC): synthetic drops.rs, generics.rs and rc-refcell.rs exit
+101 when built own (`bin/rsi check --front own`, the host's regression run at bf9a76302: 63 of 67). Base 600-rust-l2-whole-closure
+258e082be, branch rust-host-1202; doc/rust/RUST-NOTES.md, "H1: the host's synthetic own runs".
+
+- generics.rs: bisected on the 600r head's IR by splicing rustc's function definitions (the synthetic pack's x.ll) into our codegen
+  unit and running each splice through the check (scripts in the worktree's .tmp/h1: splice.py, probe.sh, bisect.sh, llcmp.py);
+  two rounds of eight probes found `<[String]>::last`, whose `[.., last]` (a ConstantIndex from the end) our codegen wrote as
+  `gep -1` instead of `len - 1`. 600c's 644783cb0 had fixed it (merged at slice 16); at 258e082be generics passes own. No commit.
+- drops.rs, rc-refcell.rs: rsi-build's default wrote every drop as a plain branch (RF_DROP_GLUE unset), so a RefMut was never
+  released. bd47a6265 (build_run.ae): the glue by default (`drop-glue-on?`, RF_DROP_GLUE=0 off), pack-compare's run predicate with
+  it. Considered: the record's whole configuration as rsi-build's default (RF_NATIVE_IFACE, RF_NATIVE_NAMES, RF_EXTRA_IFACE,
+  --native-core: their inputs are hand-made files a fresh checkout lacks), and RF_EXTRA_IFACE from the files present, as lib-unit
+  takes it (tried on std.rs and vectors.rs: it does not decide std.rs's SplitWhitespace glue). With the glue default std.rs's
+  lowering refuses that undecided glue and the check takes the pack's IR for it (it passes; own 5 -> 4 in samples).
+- errors.rs passes own at the base (2891c5fea merged).
+- ebf2fc423: test/rust/front/essential-known.txt re-recorded; `bin/rust-front essential` failed at the base on the two pass lines
+  600c's 6bf21c7c6 added (0 of 0), the same with RF_DROP_GLUE=0.
+
+Measure at bd47a6265, `bin/rsi check --front own` with rsi-build's defaults, in five concurrent checks (samples; synthetic in four
+`--only` parts), no --record: synthetic 67 of 67 pass (was 63), 66 own (panic-assert-eq.rs pack, as at 11-30); samples 6 of 6 pass
+(was 4), 4 own (std.rs as above; threads.rs's thread-local static, as at 11-30 and with the glue off); the four controls differ.
+The record's configuration (600r-1) also passes the four synthetic cases. rust-front essential and core-essential pass. No gate.
+
+## 2026-12-02 — H2: the host's own-build gaps (queue 600 H2, main host)
+
+The Mac's coordinator handed the host part H2 of queue 600 after H1: under `bin/rsi check --front own`'s rsi-build defaults,
+panic-assert-eq.rs ("a local instance not collected"), threads.rs ("a thread-local static without its symbol") and std.rs
+(`drop_glue::<SplitWhitespace>` undecided) were built from the pack. Base H1's 1068c4e20, branch rust-host-1202b;
+doc/rust/RUST-NOTES.md, "H2: the host's own-build gaps"; scratch in the worktree's .tmp/h2.
+
+- panic-assert-eq.rs: `assert_failed::<i32, i32>` is `#[inline(never)]`, so rustc links std's instance
+  (Instance::upstream_monomorphization; std's IR defines it). The program's build had no upstream list, and mono tried only core
+  and alloc with the program's crate identity. 6fec04fd1 (mono.ae): for a program, every crate of *crates*, the lowest
+  StableCrateId among the exporters (upstream_monomorphizations_provider). 0599ddd17 (build_run.ae, bin/rust-front):
+  RF_UPSTREAM_DEFS, the exported defines of the std IR the program links, made by rsi-build as lib-unit's LIB_UNIT_UPSTREAM_DEFS.
+  Considered: the helper's --std-exports dump (RFP63 (a)), a record of rustc's that was never made; the link's own input is enough.
+- std.rs and threads.rs, one cause: the helper's interface lacks crate-private items (core's MultiCharEq impls and
+  MultiCharEqSearcher, which normalize SplitWhitespace's searcher; hashbrown's map::Iter; std's `impl Context`, the self type v0
+  needs for mpmc's thread-local CONTEXT), and native-run merged RF_EXTRA_IFACE's facts only with native bodies. c2bf65693
+  (build_run.ae, bin/rust-front): merged whenever RF_EXTRA_IFACE names files; rsi-build's default RF_EXTRA_IFACE is
+  std-iface-native.edn with std/deps' hashbrown, libc and unwind when present (unset, RF_NATIVE_IFACE not 1). Considered:
+  RF_NATIVE_IFACE=1 by default (also swaps the crates' identities and names) and core-whole-iface.edn alone (no std private impls).
+  std.rs builds own and passes. threads.rs gets through codegen and the lowering (the CONTEXT symbol is rustc's) and stops at its
+  own bodies' promoted `&LOCAL`/`&NOISY` (thread_local!'s const LocalKey, unevaluated) and its thread-locals' initializers
+  (LazyStorage::new by CTFE). Not fixed: that is the program's constants' CTFE, not the static's symbol.
+
+Measure at c2bf65693, `bin/rsi check --front own`, five concurrent checks as H1's, no --record: synthetic 67 of 67 pass, 67 own
+(H1 66); samples 6 of 6 pass, 5 own (H1 4; threads.rs the pack's); the four controls differ. rust-front essential and
+core-essential pass. No gate.
