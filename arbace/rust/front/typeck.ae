@@ -178,10 +178,16 @@
   [e k v]
   (when (and *extra* (:hir-id e)) (swap! *extra* assoc-in [(:hir-id e) k] v)))
 
+(declare field-derefs-mutable!)
 (defn- adjust!
   "Adjustments recorded on an expression after the fact (coercions, autoderef of a field's base)"
   [e adj]
   (when (and (seq adj) *extra* (:hir-id e)) (swap! *extra* update-in [(:hir-id e) :adj] (fnil into []) adj))
+  ;; queue 600g (slice 22g): apply_adjustments' mutable autoref (Adjust::Borrow(Ref(Mut))) converts the place's derefs to
+  ;; mutable (convert_place_derefs_to_mutable): an implicit reborrow of `g.1`, a `&mut Vec<u8>` behind the DropGuard `g`, passed
+  ;; as `f(g.1)` (alloc's io::read::append_to_string): DropGuard's DerefMut, not Deref
+  (when (and *extra* (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil)))) adj))
+    (field-derefs-mutable! e))
   (when (seq adj)
     (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
                               (if i (update-in fs [i :adj] into adj) fs))))))
@@ -3357,9 +3363,18 @@
   (let [trait-cl (fn [ps] (for [pr ps :when (and (seq? pr) (= 'trait (first pr))
                                                  (not (#{"core::marker::MetaSized"} (second pr))))]
                             (sty-param-subst pr [])))
+        ;; queue 600e (slice 21e): a clause that omits a defaulted trait parameter (`T: BytewiseEq`, its `Rhs = Self`) given
+        ;; the trait's defaults, substituted with the arguments before them, so that its supertraits elaborate fully
+        ;; (`PartialEq<T, T>`, the PartialEq impl's own clause: SliceContains' BytewiseEq impl specializes it)
+        fill (fn [tp targs]
+               (let [gs (:generics (get (:traits c/*si*) tp))]
+                 (reduce (fn [as g] (if (and (seq? g) (= 'type (first g)) (some? (nth g 2 nil)))
+                                      (conj as (sty-param-subst (nth g 2) as))
+                                      (reduced as)))
+                         (vec targs) (drop (count targs) gs))))
         elab (fn elab [cl depth]
                (cons cl (when (pos? depth)
-                          (let [[_ tp targs] cl]
+                          (let [[_ tp targs] cl targs (fill tp targs)]
                             (mapcat #(elab % (dec depth))
                                     (trait-cl (map #(sty-param-subst % (vec targs)) (:predicates (get (:traits c/*si*) tp)))))))))
         ea (set (mapcat #(elab % 3) (trait-cl (:predicates (get (:impls c/*si*) a)))))]
