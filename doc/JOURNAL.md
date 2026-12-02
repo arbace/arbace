@@ -29731,3 +29731,27 @@ Alternatives considered:
 
 Not verified: a GitHub shallow fetch by commit id (no network allowed today); `java-compiled`'s two failures (from the audit and the
 code, not re-run). The tree stays needed on this host by the oracle tier and by `/root/alliin`.
+## 2026-12-02 — The user's decisions on making jdk26u optional: JDO1-JDO10 as recommended, JO1-JO4 started now
+
+The survey is doc/JDK-OPTIONAL-SURVEY.md on branch jdk-optional-survey-1202 (eef0aa1f3), not yet merged. It found that the
+essential gate still reads the jdk26u checkout:
+- jrt-derive reads 108 source files;
+- java-check reads two data files of test/jdk/java/util/Properties/;
+- four essential steps need the own platform's cache, which only the full tier's javac-tool builds, from jdk26u's sources.
+Beyond the essential gate: 20 full-gate steps, 2 weekly steps and 8 oracle steps.
+
+The user adopted every recommendation:
+- JDO1 (b): "optional" means a host with no /root/jdk26u and no JDK passes the essential, full and weekly gates and the clean run.
+- JDO2 (a): jdk26u's tree at the pinned commit is fetched once per host by a shallow git fetch from github.com/openjdk/jdk26u
+  (about 150 MB downloaded, 712 MB unpacked), checked by its commit and tree ids. The user approved this download.
+- JDO3 (a): the whole tree is fetched.
+- JDO4 (a): the essential tier reads the fetched tree, as Scheme's essential steps read their fetched corpora.
+- JDO5 (a): records replace javac-verify's reads of the build tree.
+- JDO6 (a): no JDK outside the oracle tier.
+- JDO7 (a): a host `:jdk26u` for the oracle steps that read the tree.
+- JDO8 (a): the proof is bubblewrap masking the checkout and the JDKs, over a clean run and a weekly run.
+- JDO9 (b): JO1-JO4 as light day work now, beside the goal; JO5's proof at a night.
+- JDO10 (a): gate_key moves with the next change that moves it anyway.
+
+The build tree, the JDK and the frozen JVM stay in the oracle tier by design. /root/jdk26u stays on this host for that tier and for
+/root/alliin.
