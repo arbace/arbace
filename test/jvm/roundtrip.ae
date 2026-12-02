@@ -1,0 +1,88 @@
+;; repr/jvm's round trip over a list of class files (doc/jvm/SPEC.md §6; bin/repr-jvm roundtrip): each class file read into its
+;; :full forms, printed back byte for byte, its .ae text read back to the same forms (arbace.repr.jvm/roundtrip), a row a file.
+;; A script, run as
+;;
+;;   EXE test/jvm/roundtrip.ae LIST OUT        LIST: NAME<tab>SOURCE a line, SOURCE a file's path or JAR!ENTRY; OUT: the rows
+;;                                             NAME<tab>RESULT<tab>REASON<tab>BYTES<tab>ATTRIBUTES, RESULT pass or a class
+;;                                             (arbace.repr.jvm/roundtrip), ATTRIBUTES the attributes' names the forms hold
+;;                                             (structured ones; attr for one kept as bytes), space-separated
+;;   EXE test/jvm/roundtrip.ae control LIST OUT  the negative controls: each file's forms printed and judged against the next
+;;                                             file's bytes (must differ), and its forms with one number changed (must not
+;;                                             print the original): a row a control, RESULT fail when the judge failed as it must
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.roundtrip
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.string :as str]
+            [arbace.java.io]))
+
+(def ^:private zips (atom {}))
+
+(defn- zip ^java.util.zip.ZipFile [^String path]
+  (or (@zips path) (let [z (java.util.zip.ZipFile. path)] (swap! zips assoc path z) z)))
+
+(defn source-bytes
+  "The bytes of SOURCE: a file's path, or JAR!ENTRY."
+  ^bytes [^String src]
+  (let [i (.indexOf src "!")]
+    (if (neg? i)
+      (jvm/slurp-bytes src)
+      (let [z (zip (subs src 0 i)) e (.getEntry z (subs src (inc i)))]
+        (with-open [in (.getInputStream z e)] (.readAllBytes in))))))
+
+(defn- rows [^String list-file]
+  (for [l (str/split-lines (slurp list-file)) :when (seq l)] (str/split l #"\t")))
+
+(defn- tsv [x] (str/replace (str x) #"[\t\n]" " "))
+
+(defn attribute-heads
+  "The distinct heads of the attributes in :full forms (attr for one kept as bytes)."
+  [form]
+  (let [acc (volatile! (sorted-set))
+        walk (fn walk [x in-attrs?]
+               (when (seq? x)
+                 (when in-attrs? (vswap! acc conj (str (first x))))
+                 (let [h (first x)]
+                   (doseq [y (rest x)]
+                     (when (seq? y)
+                       (walk y (contains? '#{attrs field method component} h)))))))]
+    (doseq [x (drop 3 form)] (walk x false))
+    @acc))
+
+(defn check [list-file out-file]
+  (with-open [w (arbace.java.io/writer out-file)]
+    (doseq [[nm src] (rows list-file)]
+      (let [b (try (source-bytes src) (catch Exception e nil))
+            [r why form] (if b (jvm/roundtrip b) [:unreadable "the source cannot be read" nil])]
+        (.write w (str nm "\t" (name r) "\t" (tsv (or why "")) "\t" (if b (alength ^bytes b) 0) "\t"
+                       (str/join " " (if form (attribute-heads form) [])) "\n"))))))
+
+(defn- mutate
+  "form with its first constant pool index operand of an instruction changed (or, with no code, the minor version)."
+  [form]
+  (let [done (volatile! false)
+        walk (fn walk [x]
+               (cond
+                 @done x
+                 (and (vector? x) (integer? (first x)) (symbol? (second x)) (> (count x) 2) (integer? (nth x 2)))
+                 (do (vreset! done true) (assoc x 2 (bit-xor (long (nth x 2)) 1)))
+                 (seq? x) (apply list (map walk x))
+                 :else x))
+        f (walk form)]
+    (if @done f (apply list (assoc (vec form) 1 (update (second form) :minor #(bit-xor (long %) 1)))))))
+
+(defn control [list-file out-file]
+  (let [rs (vec (rows list-file))]
+    (with-open [w (arbace.java.io/writer out-file)]
+      (doseq [[[nm src] [nm2 src2]] (map vector rs (concat (rest rs) (take 1 rs)))]
+        (let [b (source-bytes src) b2 (source-bytes src2)
+              form (full/decode b)
+              other (java.util.Arrays/equals (full/encode form) b2)
+              mutant (java.util.Arrays/equals (try (full/encode (mutate form)) (catch Exception _ (byte-array 0))) b)]
+          ;; a control fails as it must when the judge says the bytes differ
+          (.write w (str nm " against " nm2 "\t" (if (or other (java.util.Arrays/equals b b2)) "pass" "fail") "\tanother file's bytes\n"))
+          (.write w (str nm " mutated\t" (if mutant "pass" "fail") "\tone operand changed\n")))))))
+
+(let [[a b c] *command-line-args*]
+  (if (= a "control") (control b c) (check a b)))
