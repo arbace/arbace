@@ -55,6 +55,11 @@
   the relocation kept by the format, the field's fixed value returned); :write (fn [ctx]: the object's bytes)."
   nil)
 
+(def ^:dynamic *in-set*
+  "Whether an expression is evaluated as an assignment's or a directive's (MCExpr's InSet: .set, .size, .fill, .org), not a
+  fixup's (RV5: RISC-V's differences across a linker-relaxable instruction fold only in a set)."
+  true)
+
 (def ^:dynamic *keep-var*
   "nil, or (fn [ctx SYM]): a variable `value` keeps as its own symbol rather than its value (MCExpr::evaluateAsRelocatableImpl's
   rule for a relocation's symbol, the Mach-O writer's: x86-objs)."
@@ -74,6 +79,7 @@
    :cur (volatile! nil) :prev (volatile! nil) :stack (volatile! [])
    :locals (java.util.HashMap.)           ; local label N -> instances defined
    :tmp (volatile! 0)
+   :ltmp (volatile! -1)                   ; RV5: MCContext's "tmp" temporary symbols' numbers (:llvm-temp-names)
    :relax-steps (volatile! 0)             ; MCAssembler's RelaxationSteps statistic (llvm-mc --stats; x86-print)
    :syms (volatile! {})                   ; assignments for the matcher (name -> expression)
    :files (java.util.ArrayList.) :sec-names (java.util.HashMap.)
@@ -211,7 +217,17 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; expressions: the item's local labels and `.` made symbols, then MCValue's evaluation
 
-(defn tmp! [ctx] (str ".Ltmp" (vswap! (:tmp ctx) inc) "\u0000"))
+(declare symbol!)
+(defn llvm-temp!
+  "RV5: with the arch's :llvm-temp-names, a temporary symbol `n` named in the object as MCContext and ELFObjectWriter name it: a
+  local label's (`1:`, getDirectionalLocalSymbol's createNamedTempSymbol) `.Ltmp0`, `.Ltmp1`, ... in the order they are made
+  (LOCAL? true); an unnamed one's (`.`, a frame's or a line entry's label, createTempSymbol) `.L0 `."
+  [ctx ^String n local?]
+  (when (:llvm-temp-names *arch*)
+    (let [s (symbol! ctx n)]
+      (when-not (:out-name @s) (swap! s assoc :out-name (if local? (str ".Ltmp" (vswap! (:ltmp ctx) inc)) ".L0 "))))))
+
+(defn tmp! [ctx] (let [n (str ".Ltmp" (vswap! (:tmp ctx) inc) "\u0000")] (llvm-temp! ctx n false) n))
 
 (defn label! [ctx ^String n]
   (let [s (symbol! ctx n)]
@@ -235,7 +251,7 @@
     (list 'sym (sym-name e))
     (and (seq? e) (= 'local (first e)))
     (let [[_ n d] e k (long (or (.get ^java.util.HashMap (:locals ctx) n) 0))]
-      (symbol (local-name ctx n (if (= d :f) (inc k) k))))
+      (let [nm (local-name ctx n (if (= d :f) (inc k) k))] (llvm-temp! ctx nm true) (symbol nm)))
     (seq? e) (apply list (map #(resolve-expr ctx %) e))
     (vector? e) (mapv #(resolve-expr ctx %) e)
     (map? e) (into {} (map (fn [[k v]] [k (resolve-expr ctx v)]) e))
@@ -309,7 +325,10 @@
                       (when (and *fmt* (:add va) (:add vb) (:spec vb)) (unsupported :not-relocatable (pr-str e)))
                       ;; A - B with both in one section: a constant at the layout
                       (let [oa (when (:add r) (sym-offset ctx (:add r) depth)) ob (when (:sub r) (sym-offset ctx (:sub r) depth))]
-                        (cond (and oa ob (= (first oa) (first ob)) (not= :abs (first oa)))
+                        (cond (and oa ob (= (first oa) (first ob)) (not= :abs (first oa))
+                                   ;; RV5: the arch's rule for a difference in one section (RISC-V's: not across a
+                                   ;; linker-relaxable instruction, attemptToFoldSymbolOffsetDifference's slow path)
+                                   (if-let [f (:fold-diff? *arch*)] (f ctx (:add r) (:sub r)) true))
                               {:c (+ (long (:c r)) (- (long (second oa)) (long (second ob))))}
                               ;; (AttemptToFoldSymbolOffsetDifference folds a symbol less itself only when it is defined:
                               ;; the formats' writers see the undefined one, x86-objs; ELF's keeps its fold)
@@ -490,6 +509,9 @@
                                e (cond
                                    ;; the format's personality expression (x86-64 Darwin's sym@GOTPCREL+4; x86-objs)
                                    (and personality? (:personality-expr *fmt*)) ((:personality-expr *fmt*) target)
+                                   ;; (RV5: RISC-V's a PC-relative fixup of the symbol alone, R_RISCV_32_PCREL, not a difference its
+                                   ;; writer would pair as ADD32/SUB32)
+                                   (and pc? (:fde-pcrel *arch*)) (symbol target)
                                    pc? (list '- (symbol target) (symbol (here!)))
                                    :else (symbol target))
                                ;; emitAbsValue (DwarfFDESymbolsUseAbsDiff, Darwin's): the difference a temporary variable's
@@ -498,7 +520,7 @@
                                    (let [n (tmp! ctx)] (swap! (symbol! ctx n) assoc :var e) (symbol n))
                                    e)]
                            (register! ctx target)
-                           (.add ^java.util.ArrayList (:fixups @ch) [(.size b) size e nil false 0])
+                           (.add ^java.util.ArrayList (:fixups @ch) [(.size b) size e nil (boolean (and pc? (:fde-pcrel *arch*))) 0])
                            (out! (repeat size 0))))
             off-of (fn [n] (second (sym-offset ctx (symbol! ctx n) 0)))
             key (fn [fr] (let [m @fr] [(or (:personality m) "") (long (or (:pers-enc m) 0)) (long (or (:lsda-enc m) -1)) (boolean (:signal m))
@@ -935,8 +957,11 @@
 (defn eval-fixup
   "evaluateFixup: [VALUE RESOLVED MCVALUE] of the fixup [OFF SIZE EXPR KIND PCREL ADJ] in chunk c (at fixup offset FOFF in its
   section), with the relaxation's stretch."
-  [ctx c [off size e kind pcrel adj] ^long stretch]
-  (let [v (value ctx (if (zero? (long adj)) e (list '+ e adj)) 0)
+  [ctx c [off size e kind pcrel adj :as fx] ^long stretch]
+  (or
+  ;; RV5: the arch's own evaluation of a fixup (RISCVAsmBackend::evaluateFixup: %pcrel_lo's value is its %pcrel_hi's)
+  (when-let [f (:eval-fixup *arch*)] (f ctx c fx stretch))
+  (let [v (binding [*in-set* false] (value ctx (if (zero? (long adj)) e (list '+ e adj)) 0))
         v (if pcrel (update v :c #(- (long %) (long ((:pcrel-bias *arch*) size)))) v)
         cm @c
         foff (+ (long (:offset cm)) (long off))
@@ -958,7 +983,7 @@
                      (boolean (and (:add v) (nil? (:sub v)) oa (not= :abs (first oa)) (= (first oa) (:sec cm))
                                    (= elf/STB_LOCAL (binding-of ctx (:add v))) (not= 10 (:type @(:add v))))))
                    (and (nil? (:add v)) (nil? (:sub v))))]
-    [val resolved v]))
+    [val resolved v])))
 
 (defn layout-section!
   "MCAssembler::layoutSection: each chunk's offset, the alignments' padding at it."
@@ -1031,6 +1056,9 @@
                 resolved (and resolved
                               (or (nil? (:spec v)) (boolean (when-let [f (:resolve-spec? *arch*)] (f (:spec v)))))
                               (not (when-let [f (:force-reloc? *arch*)] (f kind))))
+                ;; RV5: the arch's last word (RISCVAsmBackend::addReloc: a linker-relaxable fixup relocated, a PC-relative
+                ;; one resolved only when no linker-relaxable instruction lies between it and its target)
+                resolved (if-let [f (:fixup-resolved? *arch*)] (boolean (f ctx c fx v resolved)) resolved)
                 foff (+ (long (:offset m)) (long off))
                 put! (fn [^long x reloc?] (binding [*fixup-pcrel* (boolean pcrel)] ((:put-fixup! *arch*) bs off size kind x reloc? (:spec v))))]
             (when (and (:add v) ((:tls-specs *arch*) (:spec v))) (swap! (:add v) assoc :type elf/STT_TLS))
@@ -1042,6 +1070,16 @@
               (:record-reloc *fmt*)
               (when-let [fixed ((:record-reloc *fmt*) ctx c fx v val)]
                 (put! (long fixed) true))
+              ;; RV5: a difference of two symbols as a pair of relocations (RISCVAsmBackend::addReloc's ADD*/SUB*,
+              ;; SET_ULEB128/SUB_ULEB128): :sub-types (fn [kind size]: [ADD-TYPE SUB-TYPE]), each symbol named
+              (and (:sub v) (:add v) (nil? (:spec v)) (:sub-types *arch*))
+              (let [[ta tb] ((:sub-types *arch*) kind size)
+                    k (fn [s] (let [m @s] (if (:section-sym m) (sec-key ctx (:section-sym m)) (:name m))))]
+                (doseq [s [(:add v) (:sub v)]] (swap! (symbol! ctx (k s)) assoc :used-in-reloc true))
+                (put! 0 true)
+                (.put relocs (:sec m) (conj (vec (.get relocs (:sec m)))
+                                            {:offset foff :sym (k (:add v)) :type ta :addend (long (:c v))}
+                                            {:offset foff :sym (k (:sub v)) :type tb :addend 0})))
               :else
               (let [add (:add v)
                     ;; a specifier over a difference (AArch64's `:lo12:a - b`) is not relocatable (MCSpecifierExpr's evaluation:
@@ -1074,7 +1112,10 @@
                 (when key (swap! (symbol! ctx key) assoc :used-in-reloc true))
                 ;; an arch of REL relocations (i386's, queue 337: :rel?) keeps the addend in the field (the implicit addend)
                 (put! (if (:rel? *arch*) addend 0) true)
-                (.put relocs (:sec m) (conj (vec (.get relocs (:sec m))) {:offset foff :sym key :type type :addend addend})))))
+                ;; RV5: the arch's relocations around this one (RISC-V's R_RISCV_VENDOR before, R_RISCV_RELAX after)
+                (let [{:keys [before after]} (when-let [f (:reloc-extra *arch*)] (f ctx kind foff))]
+                  (.put relocs (:sec m) (-> (vec (.get relocs (:sec m))) (into before)
+                                            (conj {:offset foff :sym key :type type :addend addend}) (into after)))))))
           ;; ARS43 (a): a fixup's error reported at its item, the next fixup evaluated still (MCAssembler's reportError); an
           ;; expression MCValue cannot hold is LLVM's "expected relocatable expression"
           (catch arbace.lang.ExceptionInfo ex
@@ -1082,7 +1123,8 @@
             ;; operands again, and the fragment keeps no MCInst location (queue 372: MC/X86's fixup-overflow-32, `<unknown>:0:`)
             ;; (x86-objs: an AT&T expression keeps its place through the relaxation, MCFixup::getLoc being the expression's;
             ;; the Intel parser's expressions have none, X86AsmParser's IntelExprStateMachine)
-            (let [d (ex-data ex) pos (if (and (:relaxed m) (:intel m true)) [:unknown] (or (:pos (meta fx)) (:pos m))) e (nth fx 2)]
+            ;; (RV5: a fixup's :diag, the operand's expression as written, its specifier's place: MCFixup's location)
+            (let [d (ex-data ex) pos (if (and (:relaxed m) (:intel m true)) [:unknown] (or (:pos (meta fx)) (:pos m))) e (or (:diag (meta fx)) (nth fx 2))]
               (cond (:obj/error d) (report! ctx pos (:obj/error d) e)
                     (#{:expression :not-relocatable} (:obj/unsupported d)) (report! ctx pos "expected relocatable expression" e)
                     :else (throw ex))))))
@@ -1185,6 +1227,7 @@
       (let [l (second f)]
         (if (integer? l)
           (let [k (inc (long (or (.get ^java.util.HashMap (:locals ctx) l) 0)))]
+            (llvm-temp! ctx (local-name ctx l k) true)
             (label! ctx (local-name ctx l k))
             (.put ^java.util.HashMap (:locals ctx) l k))
           (label! ctx (sym-name l))))
@@ -1446,7 +1489,8 @@
           (f ctx)
           (do (section! ctx ".text" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) 0 nil false)
               (vreset! (:prev ctx) nil)
-              (align! ctx 4 0 1 nil true)))
+              ;; (RV5: the arch's text section alignment, MCObjectFileInfo::getTextSectionAlignment: RISC-V's 2 with Zca)
+              (align! ctx (long (if-let [f (:text-align *arch*)] (f ctx) 4)) 0 1 nil true)))
         ;; llvm-mc's --defsym NAME=VALUE: the symbol's value, set before the file (ARS49 (a): the error runs' `.ifdef ERR`)
         (doseq [[n v] defsym]
           (let [sym (symbol! ctx n)] (register! ctx n) (swap! sym assoc :var v) (vswap! (:syms ctx) assoc n v)))
@@ -1519,6 +1563,8 @@
           ;; a group's signature symbol keyed for the group's sh_info
           {:relax-steps @(:relax-steps ctx)
            :bytes (elf/write-object {:machine (:machine *arch*) :osabi 0 :sections sec-out
+                                     ;; RV5: the header's e_flags (RISC-V's RVC, float ABI, RVE, TSO)
+                                     :eflags (if-let [f (:eflags *arch*)] (f ctx) 0)
                                      ;; an arch's ELF32 with REL relocations (i386's; x86-objs, AXS101)
                                      :class (or (:elf-class *arch*) 64) :rel (boolean (:rel? *arch*))
                                      :symbols (mapv #(cond-> % true (assoc :key (:key %))) syms)

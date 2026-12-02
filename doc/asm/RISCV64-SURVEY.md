@@ -1198,6 +1198,105 @@ the Makefile (`repr-asm-decode-riscv64`, `repr-asm-decode-record-riscv64`, `repr
 none: addresses, labels and relocations are RV5's); the decoded instructions as RV1's forms (`(addi (reg x 10) ...)`: the printed
 text read back by RV1's reader is a small step left); rv64i's decoder (RV7) held to this one.
 
+## As built: RV5 (2026-12-02; branch `asm-rv5-1202`, from `mac/asm-rv-1202` `efdaf0e0e`)
+
+RV5 is built: riscv64's objects, written by the shared object assembler with RISC-V's part, and their verdict by MC/RISCV's own
+CHECK lines over Arbace's views of them, no LLVM tool. Light lane: stage 0 (`ARBACE_HOST_EXE`), nothing fetched (RVS13 (b)), the
+check at 2.1 GiB peak (`REPR_ASM_OBJ_MEM`, default 1800MiB), about 7 to 8 minutes with four threads. llvm-mc and llvm-objdump 23.1.6
+ran by hand only, on a few samples, as the oracle (the objects byte for byte llvm-mc's, with and without `+c`, `+relax`,
+`-riscv-align-rvc=0`, LEB fragments); no check runs them.
+
+**The object interface** (`arbace.asm.riscv64.obj`, RISC-V's `*arch*` of `arbace.asm.obj`; first commit `2aaaa4988`, RV6's input):
+
+- `(assemble-file PATH OPTS)` and `(assemble ITEMS OPTS)` give `{:bytes BYTES}`: an ELF32 (riscv32) or ELF64 (riscv64)
+  relocatable object, little-endian, `EM_RISCV`, RELA relocations with zero in-place bits, as `llvm-mc -filetype=obj` writes it,
+  read back by `arbace.asm.elf/read-object`; else `{:error MESSAGE :errors [...]}` (`arbace.asm.obj/diagnostics` prints them as
+  llvm-mc does) or `{:unsupported CLASS :what TEXT}`.
+- OPTS are llvm-mc's options, `(options-of "COMMAND LINE")` reads them: `:rv64` (`-triple`), `:mattr`, `:cpu`, `:abi`
+  (`-target-abi`), `:defsym`, `:build-attributes` (`-riscv-add-build-attributes`), `:align-rvc` (`-riscv-align-rvc=0`),
+  `:uleb128-reloc` (`-riscv-uleb128-reloc=0`), `:relax-all` (`--mc-relax-all`). Linker relaxation is off unless `+relax`.
+- `bin/repr-asm --arch riscv64 object FILE.s OUT.o [LLVM-MC OPTIONS]`, `object-dump OBJ`.
+
+**What an object holds** (each rule after the source named):
+
+- Fixups by getImmOpValue: the specifier's kind, else the instruction's format (RV2's table gains `:format`, TSFlags' InstFormat;
+  `.insn`'s formats from the DirectiveInsn classes), adjustFixupValue's fields with its range and alignment errors, getRelocType's
+  types, every relocation against its symbol (needsRelocateWithSymbol), `.LpcrelN`/`.Lpcrel_hiN` labels at the AUIPC, `%pcrel_lo`
+  resolved from its `%pcrel_hi`'s target when local in the section (evaluateFixup), TLS symbols STT_TLS.
+- Linker relaxation: `R_RISCV_RELAX` after each linker-relaxable fixup's relocation (and a new fragment after the instruction,
+  MCObjectStreamer), a PC-relative fixup resolved only when nothing linker-relaxable lies between it and its target
+  (isPCRelFixupResolved), a difference across a linker-relaxable instruction or an LEB fragment not folded but in a set
+  (attemptToFoldSymbolOffsetDifference's slow path) and written as `R_RISCV_ADD*`/`R_RISCV_SUB*`, LEB fragments with
+  `R_RISCV_SET_ULEB128`/`SUB_ULEB128` (relaxLEB, its padding), `R_RISCV_ALIGN` with `align - MinNopLen` bytes of NOPs after a
+  section's first linker-relaxable instruction (relaxAlign; MinNopLen 2, or 4 without Zca under `-riscv-align-rvc=0`).
+- Branch relaxation as relaxInstruction (C.BEQZ/C.BNEZ/C.J/C.JAL to 32 bits, B* and Zibi's BEQI/BNEI to their long forms), none
+  under `.option exact`, all at once under `--mc-relax-all`.
+- `$d` and `$x<ISA string>` mapping symbols per section (the ISA string RISCVISAInfo::toString's canonical order),
+  `.riscv.attributes`, e_flags (RVC from Zca, the float ABI from `-target-abi` or the ISA, RVE, TSO), `.variant_cc`, `.reloc` (the
+  standard and vendor names, BFD_RELOC_*), `R_RISCV_VENDOR` with its local symbol before a vendor relocation, `.float`/`.double`,
+  the FDE's pc_begin as `R_RISCV_32_PCREL`, `.text`'s alignment 2 with Zca, MCContext's names (`.LtmpN` local labels, `.L0 ` for `.`
+  and the frames' labels).
+
+**The verdict** (`arbace.asm.riscv64.objcheck`, `bin/repr-asm --arch riscv64 object-verdict [--record] [--only LIST]`; Makefile
+`repr-asm-objverdict-riscv64`): every MC/RISCV `.s` with an llvm-mc `-filetype=obj` RUN line (398 files: the plan's "316" counted
+the files that write an object without `not`), each run's object assembled under the run's llvm-mc options (split-file parts on their
+own text), the run's CHECK lines held by FileCheck's subset (amd64's, with its variables) to Arbace's view of the object in the
+viewer's format: llvm-objdump -d with RV4's decoder and printer (RISCVPrettyPrinter's words and tab stop, the labels SymbolInfoTy's
+order picks, `$x<ISA>` regions decoded under that ISA, `$d` regions as `.word`, zero blocks, RISCVMCInstrAnalysis's branch targets
+` <sym+0x..>`, inline relocations, `-M no-aliases`, `--no-print-imm-hex`, `--no-show-raw-insn`, `--mattr`), -r, -s, -t,
+--section-headers; llvm-readobj -h, -S, -r, --symbols, --sd, -x, -A; llvm-readelf -h, -S, -r, -s, -x; an error run's lines held
+to the object assembler's diagnostics (line, column, message).
+
+| group | files | met whole | CHECK lines | met | the rest |
+|---|---:|---:|---:|---:|---|
+| standard extensions | 307 | **300** | 12,939 | **12,856** | `:view-symbolize-operands` 19, `:mc-dump` 15, `:cfi-relax` 14, `:subsection` 11, `:big-endian` 8, `:view-llvm-dwarfdump` 8, `:unsupported-directive` 8 |
+| vendor extensions (RVS4 (a)) | 86 | 68 | 3,362 | 2,823 | `:vendor` 539 |
+| Mach-O (`riscv32-apple-macho`) | 5 | 0 | 94 | 0 | `:mach-o` 94 |
+| **total** | **398** | **368** | **16,395** | **15,679** | none failing |
+
+So the exit criterion holds for the standard files' objects but seven of them: every CHECK line of 300 is met, and the 83 unmet
+lines of the other seven are classed, each a view or a mechanism not built, none a wrong byte: `--symbolize-operands`'s labels;
+llvm-mc's `-debug-only=mc-dump` (by design: a debug build's fragment dump, no object view); relaxDwarfCFA's SET6/SUB6 advances and the
+FDE range's ADD32/SUB32 under `+relax` (cfi-advance); numbered subsections (`.text 1`, align-after-relax); big-endian triples
+(bigendian-data-directives, elf-bigendian); llvm-dwarfdump's frame view; `.prefalign`. The classes are
+`test/asm/divergences-objverdict-riscv64.edn`; the record `test/asm/objverdict-results-riscv64.edn` (each file's stated and met lines
+and unmet classes; a run is held to it: every file recorded, none meeting fewer lines). Five negative controls
+(`test/asm/controls-objverdict-riscv64.txt`: a test's object held to another's CHECK lines: texts, relocations, symbols, alignment,
+e_flags) fail as they must.
+
+**RV3's deferred object-level errors**: the 41 rows of `:object-level` (`test/asm/encode-results-riscv64.edn`) are judged by the
+verb: each file assembled under its error run, an error of the object assembler at the row's line with the row's message: **41 of
+41** met (fixups out of range and misaligned, `expected relocatable expression`, `could not find corresponding %pcrel_hi`, 1- and
+2-byte data relocations, `.uleb128 expression is not absolute`, `%pltpcrel`/`%gotpcrel` outside `.word`, an unknown `.reloc` name,
+and `.option exact`'s unrelaxed long branches). RV3's class keeps its status in its own record and names the verdict.
+
+**Fixes to RV3 and RV4 the objects found**: the mnemonic aliases `move`, `scall`, `sbreak`, `frsr`, `fssr`, `fmv.s.x`, `fmv.x.s`
+(RISCVInstrInfo{,F}.td's MnemonicAlias); `lla rd, imm`'s destination (`dst`); tied matchables ordered by their assembler predicates
+(MatchableInfo::operator<'s last rule: `zext.w` with Zba is ADD_UW's alias); `.Lpcrel_hiN`'s counter per assembly; RV4's negative
+branch targets printed as 64-bit hexadecimal. RV3's encode check, RV4's decode and relax checks pass unchanged.
+
+**Shared files touched** (each change inert for amd64 and arm64; their object checks and object verdicts pass unchanged):
+`arbace/asm/obj.ae` (the `*arch*` hooks `:fold-diff?` with `*in-set*`, `:eval-fixup`, `:fixup-resolved?`, `:sub-types`,
+`:reloc-extra`, `:eflags`, `:text-align`, `:llvm-temp-names`, `:fde-pcrel`; a fixup's `:diag`); `arbace/asm/elf.ae` (`:eflags`);
+`arbace/asm/arm64/objcheck.ae` (its views' st_other name and a relocation's own name from `*target*`, ELF32's addends and
+`readelf -r` columns); `arbace/asm/amd64/decode_check.ae` (FileCheck's POSIX bracket classes); `bin/repr-asm`, the Makefile,
+LICENSE.md, doc/ARBACE.md, `test/gate/gate-key-crops-test.bash` (the two new namespaces under `arbace_crop_paths`' `arbace/asm/*`;
+it passes, no key moves). Not touched: `cells.edn`, `crops.edn` (RVS2 (a)); no gate step (RV9).
+
+**Not built**: the vendor extensions' objects (Xqci's 48-bit instructions, relocations and long branches, CORE-V's, T-Head's,
+SiFive's, SpacemiT's), Mach-O, big-endian objects, subsections, relaxDwarfCFA and the DWARF line table's relaxed advances,
+`.prefalign`, llvm-dwarfdump's and `--symbolize-operands`' views, llvm-nm; the verdict is a `--full`-sized check (7 to 8 minutes), not
+yet a gate step (RV9 will want its essential subset).
+
+### Proposed (RV5)
+
+Taken provisionally as (a):
+
+- **RVS44 The vendor extensions' objects.** (a) deferred with RVS4 (a), their lines classed `:vendor`; (b) Xqci's relocations and long
+  branches now (most of the 539 lines). *Recommended: (a)*.
+- **RVS45 The verdict in the gate (RV9).** (a) an essential subset of the standard files (a list, about a minute) and the whole check in
+  the full tier; (b) the whole check essential. *Recommended: (a)*.
+
 ## As built: RV6 (2026-12-02; branch `asm-rv6-1202`, from `mac/asm-rv-1202` `efdaf0e0e`)
 
 RV6 is built as RVS10 (a) asks: Arbace's static linker relaxes riscv64 code, with lld's semantics read and lld's riscv tests'

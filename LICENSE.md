@@ -2061,6 +2061,16 @@ covers what.
   rule for rule (extracted into `.tmp/`, never committed); works derived from them, under the Apache License 2.0 with the LLVM
   Exceptions (section "LLVM (clang)" below); written by hand; no code is copied. `test/asm/lld-riscv64/p4.s` is Arbace's own;
   `test/asm/lld_objects.py` runs the host's LLVM tools by hand (the oracle tier).
+- RV5 (doc/asm/RISCV64-SURVEY.md, "As built: RV5"): `arbace/asm/riscv64/obj.ae` (the object assembler's RISC-V part: fixup kinds,
+  fixup values, relocation types, linker relaxation's R_RISCV_RELAX, R_RISCV_ALIGN and ADD/SUB pairs, LEB fragments, the mapping
+  symbols, .riscv.attributes, e_flags) and `arbace/asm/riscv64/objcheck.ae` (the llvm-objdump, llvm-readobj and llvm-readelf views)
+  follow `llvm-project-23.1.5.src.tar.xz`'s `llvm/lib/Target/RISCV/MCTargetDesc/{RISCVMCCodeEmitter,RISCVAsmBackend,
+  RISCVELFObjectWriter,RISCVELFStreamer,RISCVTargetStreamer,RISCVMCTargetDesc,RISCVMCObjectFileInfo,RISCVBaseInfo}.cpp`,
+  `llvm/lib/MC/{MCAssembler,MCExpr,MCObjectStreamer,MCELFStreamer,ELFObjectWriter,MCContext}.cpp`,
+  `llvm/lib/Support/RISCVISAUtils.cpp`, `llvm/lib/TargetParser/RISCVISAInfo.cpp`, `llvm/lib/Object/ELFObjectFile.cpp` and
+  `llvm/tools/llvm-objdump/{llvm-objdump,ELFDump}.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`, rule for rule (all extracted
+  into `.tmp/`, never committed); works derived from them, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
+  (clang)" below); written by hand; no code is copied.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s

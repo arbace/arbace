@@ -19,6 +19,7 @@
 # W-D4 (a)), repr/ocaml (W-D5 (a)) and oicapi, hs, expat, pyexpat and pyi's lazy modules (W-P6 (a)) stay out of every key.
 # RV4 (2026-12-02): riscv64's decoder, printer and decode check (arbace/asm/riscv64/{decode,print,decode_check}.ae) out of every key.
 # RV6 (2026-12-02): riscv64's linker, its views and lld's tests' runner (arbace/asm/riscv64/{link,linkview,lldcheck}.ae) likewise.
+# RV5 (2026-12-02): riscv64's object assembler and object verdict (arbace/asm/riscv64/{obj,objcheck}.ae) out of every key.
 # By hand: test/gate/gate-key-crops-test.bash [ARBACE_GO [VERSION_BASH [AUDIT_AE [JAVAC_KEY_BASH]]]]   (older copies to test)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -49,7 +50,8 @@ arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/
 arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae
 asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae
 arbace/asm/riscv64/decode.ae arbace/asm/riscv64/print.ae arbace/asm/riscv64/decode_check.ae
-arbace/asm/riscv64/link.ae arbace/asm/riscv64/linkview.ae arbace/asm/riscv64/lldcheck.ae"
+arbace/asm/riscv64/link.ae arbace/asm/riscv64/linkview.ae arbace/asm/riscv64/lldcheck.ae
+arbace/asm/riscv64/obj.ae arbace/asm/riscv64/objcheck.ae"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae
 arbace/repr/cpp.ae arbace/repr/cpp/convert.ae arbace/repr/llvm.ae arbace/repr/llvm/read.ae arbace/cpp/lower.ae arbace/cpp/rt/eh.c.ae

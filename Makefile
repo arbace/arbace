@@ -714,6 +714,11 @@ repr-asm-table-check-arm64: ## the committed A64 tables equal to a fresh generat
 repr-asm-table-oracle-arm64: ## the oracle tier's, by hand: the LLVM table's instructions, AsmStrings and encodings against the host's llvm-tblgen 23.1.5 (bin/repr-asm --arch arm64 table oracle)
 	bin/repr-asm --arch arm64 table oracle
 .PHONY: repr-asm-table-riscv64 repr-asm-table-check-riscv64 repr-asm-table-oracle-riscv64 repr-asm-encode-riscv64 repr-asm-relax-riscv64
+.PHONY: repr-asm-objverdict-riscv64 repr-asm-objverdict-record-riscv64
+repr-asm-objverdict-riscv64: ## RV5: MC/RISCV's object tests by their own CHECK lines over Arbace's objects and views, and RV3's object-level errors, against test/asm/objverdict-results-riscv64.edn (bin/repr-asm --arch riscv64 object-verdict)
+	bin/repr-asm --arch riscv64 object-verdict
+repr-asm-objverdict-record-riscv64: ## RV5's object verdict recorded into test/asm/objverdict-results-riscv64.edn (bin/repr-asm --arch riscv64 object-verdict --record)
+	bin/repr-asm --arch riscv64 object-verdict --record
 repr-asm-table-riscv64: ## RV2: the riscv64 table regenerated, LLVM's RISCV.td records by Arbace's TableGen (bin/repr-asm --arch riscv64 table gen)
 	bin/repr-asm --arch riscv64 table gen
 repr-asm-table-check-riscv64: ## the committed riscv64 table equal to a fresh generation from llvm-project 23.1.5's RISC-V .td (bin/repr-asm --arch riscv64 table check)
