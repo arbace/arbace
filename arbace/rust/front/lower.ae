@@ -507,7 +507,28 @@
       Tup (ex {:kind :tup :exprs (mapv lower-expr (second k))})
       Array (ex {:kind :array :exprs (mapv lower-expr (second k))})
       Repeat (ex {:kind :repeat :expr (lower-expr (second k)) :count (lower-expr (fv (nth k 2) :value))})
-      Assign (ex {:kind :assign :lhs (lower-expr (second k)) :rhs (lower-expr (nth k 2))})
+      ;; queue 600e (slice 22e): a destructuring assignment of a tuple (lower_expr_assign's destructure_assign): `{ let (lhs, ..)
+      ;; = rhs; place = lhs; .. }`, each place a binding of its own, `_` a wildcard, a nested tuple a nested pattern
+      ;; (bidirectional_merge's `(left, right, dst) = merge_up(..)` assigned a temporary tuple, the places never written)
+      Assign (let [lhs-ast (second k)
+                   tup? (fn [a] (let [ak (fv a :kind)] (= 'Tup (if (seq? ak) (first ak) ak))))]
+               (if (tup? lhs-ast)
+                 (let [asg (atom []) n (atom 0)
+                       pat-of (fn pat-of [a]
+                                (let [ak (fv a :kind) h (if (seq? ak) (first ak) ak) asp (span-of a)]
+                                  (case h
+                                    Tup (node {:node :pat :kind :tuple :pats (mapv pat-of (second ak)) :span asp})
+                                    Underscore (node {:node :pat :kind :wild :span asp})
+                                    Paren (pat-of (second ak))
+                                    (let [nm (str "lhs" (let [i @n] (swap! n inc) (when (pos? i) (str "%" i))))]
+                                      (swap! asg conj (semi (e {:kind :assign :lhs (lower-expr a)
+                                                                :rhs (e {:kind :path :path {:segs [{:ident nm}]} :span asp}) :span asp})))
+                                      (bind-pat nm false asp)))))
+                       pat (pat-of lhs-ast)
+                       rhs (lower-expr (nth k 2))
+                       lt (node {:node :stmt :kind :let :span sp :pat pat :init rhs})]
+                   (ex {:kind :block :block (block-of (into [lt] @asg) nil sp)}))
+                 (ex {:kind :assign :lhs (lower-expr lhs-ast) :rhs (lower-expr (nth k 2))})))
       AssignOp (let [[_ op a b] k] (ex {:kind :assign-op :op (assignops (fv op :node)) :lhs (lower-expr a) :rhs (lower-expr b)}))
       Block (let [[_ b l] k] (ex {:kind :block :block (lower-block b) :label (label-name l)}))
       ;; RF13c: an inline const (`const { intrinsics::type_name::<T>() }`): its value's expression, typed with the

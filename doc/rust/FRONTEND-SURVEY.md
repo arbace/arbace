@@ -8270,3 +8270,43 @@ bytewise.rs among the extra files, alloc and std once, all on this tree):
 
 Left: the specialization selection above. Not mine: OnceCell::try_init and RangeInclusive::next (the drop-flag family, 600c),
 rust_eh_personality_impl's ForceInline (600g), Timespec's libc cache (the main line).
+
+### Slice 22e (queue 600e): specialization, destructuring assignment, and std's abort.rs rows
+
+de0872bca merges the slice 20 line (1273c94cd). The journal's two conflicts kept both sides.
+
+The rules, each after rustc 1.99.1:
+- typeck.ae (3e7c55f78): an interface clause's omitted defaulted trait parameters are filled from the trait's defaults
+  (fill-trait-args), in an impl's own clauses and in clauses-entail?'s sets. SliceContains' `impl<T: BytewiseEq>`, whose clause
+  core's export writes as `BytewiseEq [T]`, now applies at u8 (`u8: BytewiseEq<u8, u8>`) and specializes the PartialEq impl.
+  `<[u8]>::contains` calls impl#18, as rustc does. This also needs BytewiseEq's own facts: cmp/bytewise.rs among the
+  interface's extra files (the main line adds it in slice 21; the cache here used a local copy of the list).
+- typeck.ae (ed2a889e5): a type parameter is Sized when its parameter environment says so (collect's implicit sizedness
+  bound, absent under `?Sized`). OsString's `impl<T: ?Sized + AsRef<OsStr>> From<&T>` probes `s.spec_to_os_string()` past T,
+  whose blanket impl needs Sized, to `&T` by autoref, as rustc's probe does. `<&str as SpecToOsString>` wants a key:
+  `ffi-os_str-{impl#2}-from-{impl#0}-spec_to_os_string`.
+- lower.ae (9fd8c451d): a tuple's destructuring assignment is desugared as lower_expr_assign's destructure_assign:
+  `{ let (lhs, ..) = rhs; place = lhs; .. }`, with a binding per place, `_` as a wildcard and nested tuples as nested
+  patterns. Before this, bidirectional_merge's `(left, right, dst) = merge_up(..)` assigned a temporary tuple and never
+  wrote its places. That was a miscompile: the loop never advanced its pointers.
+- inline.ae (45b33f8ab): simplifyXorInst's associative fold in the clone, `(A ^ C1) ^ C2 -> A` when C1 ^ C2 is zero. An
+  inlined merge_up's `!is_l` of `is_l = !is_less(..)` is the comparison itself.
+
+The measure ran on a copy of the main line's cache (q572's lib-unit, taken at 05:54, before slice 21's refresh). It used
+the main line's targets (6,840) and core, alloc and std exported again on this tree. inline.ae's commit came after it, so
+its rows are in a probe only.
+- **L2 6,338 equal / 79 differ / 24 refused of 6,441**. Items 377 equal of 385.
+- By symbol against the main line's compare in that cache (6,316 / 100 / 22 of 6,438): 21 differs -> equal. 2 rows went
+  equal -> differs: Timespec::to_timespec and sleep, both libc's timespec Default impl number (`Xs1_` against `Xs1m_`).
+  That is the copied libc interface against this older tree (the main line's class), not a rule here.
+- own 9,916, read back equal, both controls differ. own-std: 73 down, 0 up against 21e.
+- **abort.rs 188 rustc's of 8,920** (std 172).
+- The probe with inline.ae (bm, the gimli roots' callees): 6 rows differs -> equal (bidirectional_merge), none lost.
+
+std's abort.rs rows on the main line's tree before this slice: 193 std defines.
+- 100 differ, 21 refused and 72 have no row of their own. The 72 are callees of differing or refused callers, mostly
+  object::read's ReadError/map_err rows and the instances an impl choice decides (slice_contains' Xsg_ rows).
+- The classes left after this slice, with owners: assume_init (10), Box::leak (3) and btree replace (3), the drop-flag
+  family (600c); OnceCell::try_init (6, 600c); object::read (about 16, the main line's stale interface).
+- Mine: small_sort_general_with_scratch (6). It has an extra empty block before `icmp uge len, 8` in rustc's IR, the
+  goto-chain/MergingSucc class that 600c reconciles, so I left it.
