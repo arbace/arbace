@@ -29741,3 +29741,73 @@ negative control, and a programs sample. That is 2-3 agent-days and one heavy ni
 The probe script and its outputs are in `.tmp/worktrees/j2g-scc-design-1202/.tmp/scc/` (`pack.py`, `pack-sleighcompile*.txt`):
 Python, seconds, under 200 MB. Nothing was built or run beyond it. The alternatives the survey weighed (B1's types package,
 Java-package components, of which one holds 68%) were not reopened.
+
+## 2026-12-02 — j2g splits a big program's classes: arbace/jp, arbace/jpdyn and its shards (stages (a) and (b))
+
+The user's decisions of the morning (entry "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"), done
+in the worktree j2g-split-1202 (branch j2g-split-1202 from mac/next 5a3d23a8d, pushed to mac; commits fef1773c9 050c2c7dd
+7fa667895 da4cfcd84 6d346c1ab 93fca1350 b3f618219 39f135de9 and this entry's). Read first: the survey (the main checkout's
+`.tmp/keep/lang-split-1201/NOTE.md`, §3-§5) and the night's printed module (worktree j2g-cut-iface-1201,
+`target/arbace-go/programs/sleighcompile/work-amd64/mod`). doc/go/J2G-SPEC.md, §4.2 "As built: the program's packages" and
+§5.12 "As built: the split program's Dyn", hold the design; in short:
+- **When.** `arbace.j2g.main/split-program!`, after the reach: a `--program`'s own classes (`nm/own-class?` in lang) move
+  to `arbace/jp` when their Java forms exceed 8 MiB (`J2G_SPLIT_BYTES`), or always with `--split on` / `J2G_SPLIT=on`
+  (`off`, `auto` the default); `bin/arbace-go --build-program` passes `J2G_SPLIT` when set, else `--split on` for
+  program.edn's new `:split true`, and keys the knobs. Below the threshold (every sample, the fixtures, Java's compiled
+  shards, diffcheck) and without `--program` (the shipped and gate builds) nothing is written differently. Found on the
+  way: a `:main` program's Java classes its namespaces require are compiled by c2j into a package of their own
+  (`aot_<package>`), not split; the Ghidra demo's are a `:main-class` program's, in lang until now.
+- **The table.** `nm/program-packages` (top-level class → package) and `nm/program-pkgs`; `pkg-of` reads it,
+  `compiled-pkg?` no longer counts them, `user-class?` does (names and files unchanged). Stage (c), the components, fills
+  the same table with several packages.
+- **Decision 2, full proxy behaviour.** lang cannot name the program's interfaces (jp imports lang), and every one of the
+  183 proxyable classes must keep its program slots. Alternatives weighed: the survey's a2 (refused by the user); the
+  user's example, lang's DynSub_C as shipped plus a `DynPSub_C` per class in jpdyn (each Go type needs every slot again:
+  about 1.04M wrappers left in lang and 2.07M more in jpdyn, 3.1M functions where there were 2.07M); chosen: the 183
+  DynSub_C types leave lang altogether, each its class's struct and jpdyn's `DynCore` (every slot of lang's and the
+  program's interfaces, every marker), so their method sets are today's, in shards `arbace/jpdyn_N` of about 600,000
+  promoted methods (`J2G_SPLIT_SHARD_METHODS`), registered in lang by class (`DynSubRegister`). lang keeps `Dyn`/`dynCore`
+  with lang's and the JDK's slots (one numbering: lang's `dynSlots` holds the program's keys too); a class made at run
+  time that implements a program interface allocates jpdyn's `DynP` (lang's `newDyn` through `PNew`, set by `dynMarkP`
+  from the set `DynPRegister` gives); the program interfaces' defaults for dyncf's super calls join `dynIfaceDefaults`
+  at init. a5: each DynSub type writes its extras as a slice, and lang makes the class's slot map when a proxy of it is
+  first defined (no 183 map literals).
+- **The rest.** FromFn of a program's functional interfaces in its package; main.go imports the packages (the entry's by
+  name, lang then blank); `image_types.go` their struct types; jrt's `throwable.ae` written with `isEvalInternal` also
+  hiding `arbace/jpdyn...` frames; `checks/import-cycles` over every emitted file's imports and a check that every package
+  of the split has a file (both j2g errors); report.edn's `:split`; `bin/lib/go-toolexec` admits a shard as big and of
+  24 MiB (`ARBACE_GO_SHARD_MB`: gc makes its 0.9 GB of wrappers from 1.7 MB of Go).
+- **DWARF (a1).** `bin/arbace-go --build-program` alone (bin/lib/program.bash's `program_dwarf_flags`):
+  `-gcflags=arbace/jrt=-dwarf=false`, `arbace/lang=...`, `arbace/jp...=...`. Those packages are compiled for each program
+  whatever the flags; std, goi's, ci's, pyi's and the compiled namespaces' packages are the gate build's and keep hitting
+  Go's cache (gcflags are in the action ID), so `all=` was not taken. Java's compiled level's and the suite's program
+  builds keep theirs; the link drops DWARF anyway (`-s -w`).
+- **Sizes.** Measured on split-proxy's split build, without DWARF (Go's cache, `go list -export`): lang 187 MB (the
+  shipped runtime-only lang with DWARF: 2.37 GB), jp 4 MB, jpdyn 39 MB, jpdyn_1 917 MB and jpdyn_2 915 MB (92 and 91
+  DynSub types of 5,632 methods: about 1.77 KB a promoted method), jrt 1.34 GB. Estimated for SleighCompile: lang about
+  0.2 GB, jp about 1.5 GB, jpdyn about 0.08 GB, four shards of about 0.91 GB (2.06M wrappers), jrt about 1.25 GB: none
+  near 3 GiB. Of the night's lang's 8,978 slots 4,764 are first declared by a program interface (948 of its 2,251
+  interfaces).
+
+Tests:
+- `bin/j2g-unit` on next's gate executable (cf7c3962...): `test-split`'s 13 checks pass (the fixture test/j2g/unit/split:
+  lang's Dyn without the program's methods and naming no program package, jpdyn's DynCore and DynP, a shard's
+  DynSub_Throwable with every slot, FromFn in jp, no import cycle and its negative control, the frame filter and its
+  control; unsplit, the control); 335 pass, and the 7 failures mac/next's own run has (type annotations, invokers).
+- Unsplit, byte for byte: the dyn, cf and fromfn forms of that fixture's world, mac/next's j2g and this one's; j2g's
+  whole `--program` run of test/programs/hello-java on both (23 and 31 min, 22 GiB, under the big lock): every generated
+  file equal, the 8 that differ the program's embedded copies of arbace/j2g's own sources; the same for the test build's j2g run
+  over test/java-fixtures/forms (27 and 28 min, 23 GiB), on this branch's final j2g (the hello-java run predates the two
+  split-only fixes below).
+- Split, end to end: test/programs/split-proxy (a `:main-class` program evaluating Clojure at run time: a reify and a
+  deftype of its interface sp.Greeter, a proxy of java.io.Writer implementing it, a java.lang.reflect.Proxy of it, each
+  called through Java; a proxy of Writer alone the control) built by `bin/arbace-go --build-program --check split-proxy`:
+  j2g 1,702 s, every package compiled, `ok split-proxy main`; the same sample built unsplit (`J2G_SPLIT=off`) prints the
+  same 7 lines. Its first two split builds found two faults, fixed: the shards were never written (dyn/enabled? asked
+  outside the world's binding), and main.go's lang import unused with the entry in jp. A proxy's unmapped default method
+  throws UnsupportedOperationException, split or not (Clojure's proxies; the unsplit build's run), so the sample calls none.
+  The sample is a part of programs-full (`test/gate/steps.edn`).
+- Not verified here: SleighCompile itself and the shipped build's byte identity (tonight's two proofs, the main session:
+  `.tmp/runs/tonight-shipped.sh` and `.tmp/runs/tonight-sleighcompile.sh` in the worktree j2g-split-1202, the night's j2g
+  arguments in `.tmp/runs/sleighcompile-j2g.args`); the executables' bytes with and without DWARF beyond the build ID; the
+  essential gate (nothing of the gate's builds is expected to change but `gate_key`, as any j2g change).
