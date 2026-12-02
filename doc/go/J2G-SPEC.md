@@ -856,6 +856,40 @@ runtime's two functions (§9.3). The module is `arbace` (`program.edn`: `{:modul
 "1.27"}`, BUILD.md); the build is `bin/build-go` over the forms tree. The synthetic check of
 §13.6 shows that gc handles a package of jrt's size.
 
+**As built: the program's packages** (2026-12-02, stages (a) and (b) of the user's decisions of that day on the Ghidra
+program's `arbace/lang` object; doc/JOURNAL.md, "the Ghidra demo's jobs 3 and 4", "what fills arbace/lang's 6.67 GB
+object", "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"). Go's object format keeps its block
+offsets as uint32, so no package's object may reach 4 GiB; SleighCompile's `lang` was 6.67 GB, 54% of it gc's wrappers of
+the 183 proxy types' promoted `dynCore` methods (§5.12). A big `--program`'s own classes therefore get a package of their own:
+
+- **When.** `arbace.j2g.main/split-program!`, after the reach: the classes `nm/own-class?` puts in `lang`, when their
+  Java forms files exceed `split-threshold` (8 MiB; `J2G_SPLIT_BYTES`), or always with `--split on` (`J2G_SPLIT=on`;
+  `off` never; `auto` the default; `bin/arbace-go --build-program` passes `J2G_SPLIT` when set, else `--split on` for
+  `program.edn`'s `:split true`). Below the threshold, which every sample of `test/programs`, the test build's fixtures,
+  Java's compiled level's shards and diffcheck's corpora are, and without `--program` (the shipped and gate builds),
+  nothing is written differently: j2g's output is byte for byte the unsplit one. report.edn's `:split` records a split.
+- **The table.** `nm/program-packages` maps a top-level class to its package (`"jp"`), and `nm/pkg-of` reads it after
+  the compiled namespaces'; `nm/program-pkgs` holds every package of the split (`:jp`, `:jpdyn`, `:jpdyn_1` ...),
+  `nm/program-pkg?` asks it, `nm/compiled-pkg?` no longer counts them, `nm/user-class?` does (the `J_..._J` names and
+  `J_` files stay). A split by the class graph's components (stage (c)) fills the same table with several packages.
+- **The packages.** `arbace/jp` (the program's classes, with their own literal pool, conversions, frames, cut classes and
+  registrations, and the FromFn of its functional interfaces, `arbace.j2g.fromfn/*pkg*`), `arbace/jpdyn` (§5.12's
+  program half) and its shards `arbace/jpdyn_N`. Imports: `lang` ← `jp` ← `jpdyn` ← `jpdyn_N` (and the compiled
+  namespaces' packages may import `jp`); `cmd/arbace/main.go` imports them all, the entry's by name (`jp.J_..._main`),
+  the others blank (registration), and `image_types.go` their struct types. `checks/import-cycles` checks the emitted
+  files' imports (`out/file-imports`, the streamed ones' recorded as they are written): a cycle is an error naming
+  the edge and the file. jrt's `throwable.ae` is written with `isEvalInternal` also hiding `arbace/jpdyn...` frames
+  (`main/split-frames`).
+- **DWARF.** `bin/arbace-go --build-program` builds `arbace/jrt`, `arbace/lang` and `arbace/jp...` with
+  `-gcflags=...=-dwarf=false` (`bin/lib/program.bash`'s `program_dwarf_flags`): the link drops DWARF anyway (`-s -w`);
+  those packages are compiled for the program whatever the flags, while the rest (std, goi's, ci's, pyi's, the
+  compiled namespaces') stay the gate build's in Go's cache (gcflags are in the action ID). Java's compiled level's and
+  the suite's program builds keep their flags.
+- **Sizes** (E, from SleighCompile's measured object, the survey's figures, without DWARF): `lang` about 0.5 GB (the
+  runtime-only `lang` without its 1.75 GB of DynSub wrappers), `jp` about 1.8-1.9 GB, `jpdyn` about 0.04 GB, the four
+  shards about 0.65 GB each (183 DynSub types x about 11,300 methods, 2.07M functions, 2.6 GB in all), the compiled
+  namespaces' packages unchanged (the biggest, `aot_arbace_cpp_sema`, 31 MB of Go). Junitg1 and bigger: stage (c).
+
 ### 4.3 Files and layout
 
 - **One Go file per Java source file** (per Java forms file), holding the Go forms of its
@@ -1876,6 +1910,32 @@ world (`CF$CallV`'s fallback) and reads and writes such a field through `Host.su
 (`CF$SuperField`).
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
+
+**As built: the split program's Dyn** (2026-12-02; §4.2, "As built: the program's packages"). `lang`'s Go cannot name a
+split program's interfaces (`arbace/jp` imports `lang`), yet every one of the 183 proxyable classes must keep its full
+proxy behaviour, a proxy of a runtime or JDK class implementing a program interface included (the user's decision of
+2026-12-02; the survey's "a2", DynSub types without the program's slots, was refused). So, with `arbace.j2g.dyn`'s
+`*pkg*` the package the forms are written for:
+
+- **One numbering.** `split-keys`: lang's interfaces' slots (`slot-keys`, Object's first), then the program interfaces'
+  methods lang's lack, sorted; lang's `dynSlots` holds them all (a string needs no import), so `DynClass.Slots` and the
+  evaluator's `setMethod` are as before. A proxy class's own methods the interfaces lack follow, numbered from
+  `len(dynSlots)`: each DynSub type writes them as a slice (`dynExtras_DynSub_C`) and lang makes its slot map once, when a
+  proxy of C is first defined (`dynSubSlots`), instead of 183 map literals of every slot (the survey's a5).
+- **lang** keeps `Dyn` and `dynCore` with lang's and the JDK's interfaces' slots and markers (their fallbacks lang's
+  interfaces' defaults; their AbstractMethodError text the world's, `*text-ifaces*`), and no DynSub type. `DynClass` gains
+  `PNew`; `newDyn` answers `PNew(dc, f)` when set: `dynDefine` (defineClass's and dyncf's) marks a class implementing a
+  program interface (`dynMarkP`, the set `DynPRegister` gave); instance tests and `methodImpl` take any `dynObject`.
+  `dynSubFor` and dyncf's `cfSubFor`, `cfSerialFor` and `cfFieldsFor` read a registry (`DynSubRegister`, `DynSubEntry`);
+  `DynAddIfaceDefaults` and `DynSuperValue` serve jpdyn.
+- **arbace/jpdyn** (`jpdyn-forms`): `DynCore` (lang's dynCore with every slot and every marker, its fallbacks every
+  interface's defaults), `DynP` (`jrt.Object` and a `DynCore`, Dyn's six methods), `dynPNew`, the program interfaces'
+  defaults for dyncf's super calls, and an `init` registering them in lang; its own copies of dynRef, dynUnbox,
+  dynAbstract, dynObject and dynSuper (lang's are unexported).
+- **arbace/jpdyn_N** (`shards`, `shard-forms`): the DynSub types (`sub-forms` as before, each C's struct and a
+  `jpdyn.DynCore`, so every interface's methods by promotion) with dyncf's parts of them (`cf-entry`), cut into shards of
+  about `J2G_SPLIT_SHARD_METHODS` (600,000) promoted methods, each registered in lang at initialization. gc's wrappers,
+  2.07M functions for SleighCompile, are spread over those packages' objects instead of lang's.
 
 ## 6. Statics and initialization
 
