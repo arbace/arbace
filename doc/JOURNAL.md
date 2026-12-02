@@ -27381,3 +27381,43 @@ Sources:
 - vendor/object's read/elf/symbol.rs.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 30c, the drop-flag family's causes (queue 600c, VM)
+
+What was done:
+- Merged 0d1385561 (600g 27g).
+- The oracle: rustc 1.100 (the host's) with std's build flags (std.edn's profile: no debug assertions, no overflow checks,
+  -Zforce-unstable-if-unmarked, -Zshare-generics=no), on rust-src's vendored gimli and addr2line, `-Zdump-mir`.
+  - With these flags, its instance IR has the 1.99.1 reference's two flag allocas in name_entry.
+  - With the default -O0 it has three: an overflow Assert before name_attr's call.
+- The family was four causes, one commit each, plus the sidecar:
+  - a5cbc3038 build: a `for` loop's lang path `next` resolved to the user's `next` binding (name_entry).
+  - 300578ccc build and 14c5a629a core-build.bash: another module's opaque type, revealed by its hidden type from the
+    crate's earlier export (find_frames, object's SymbolTable::parse).
+  - 8deb0161f codegen: the block order is codegen_mir's traversal_order (RPO over every edge, then the nop pads'-only
+    blocks left out). Fixes Dwarf::new, sections, LineProgramHeader::parse, Function::parse, from_iter and
+    with_current_info.
+  - 940326fe5 build_run: CopyProp's SSA by the generic type's Freeze (ResUnits::parse).
+- Re-exported every crate of this line on the merged code (core 1,815 bodies at 19:17, then --add for the chain below).
+  - The probe of the touched rows is equal for all of them.
+  - Rounds once: no row lost.
+- abort.rs's 4 core rows (assert_failed<Option<usize>>, its Debug fmts) are not done.
+  - rustc's core reaches them through <i128 as LowerExp>::fmt → exp_u128 → StepBy<Rev<Skip<Range<usize>>>>.
+  - I added the chain's keys and targets to this cache. It stops at StepBy's specialized next and checked_*: for 31c.
+
+Why: the coordinator's slice 30c.
+Alternatives:
+- Treating the family as one ElaborateDrops bug. Every row's flags matched rustc's once the causes upstream of it were fixed.
+- Removing the opaque drops at the instance (29c's reverted try). The flags and cleanups would stay.
+
+Sources:
+- rustc-1.99.1-src:
+  - rustc_mir_transform/src/elaborate_drops.rs (collect_drop_flags);
+  - rustc_mir_dataflow/src/drop_flag_effects.rs;
+  - rustc_codegen_ssa/src/mir/mod.rs (codegen_mir's traversal_order);
+  - rustc_middle/src/mir/traversal.rs;
+  - rustc_mir_transform/src/{copy_prop.rs, ssa.rs};
+- vendor/addr2line-0.27.1 src/{function.rs, unit.rs, lib.rs}; vendor/gimli-0.34.0; vendor/object's read/elf;
+- library/core/src/fmt/num.rs.
+
+No gate.

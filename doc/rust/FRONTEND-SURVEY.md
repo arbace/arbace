@@ -7378,6 +7378,68 @@ Context::new, Context::find_frames), with the L2 targets narrowed to the backtra
 - the drop-flag family: name_entry, find_frames, function/line parse, Dwarf::new, DwarfPackage::sections;
 - the alloca order: RawRngListIter::next (rustc keeps a second 24-byte local for `Ok(range)`).
 
+### Slice 30c: the drop-flag family's causes; codegen's block order; generic Freeze in CopyProp (queue 600c)
+
+The oracle for this slice was the host's rustc 1.100 with std's build flags. These flags matter: without them, 1.100 keeps
+a third flag that 1.99.1's reference does not, because the default -O0 adds an overflow Assert before name_attr's call.
+- Built from rust-src's vendored crates: gimli 0.34.0 (edition 2024, features read and read-core) and addr2line 0.27.1.
+- Flags: `-C opt-level=0 -C debug-assertions=off -C overflow-checks=off -Zforce-unstable-if-unmarked -Zshare-generics=no`
+  (test/rust/runtime/std.edn's profile), with `-Zdump-mir` and `--emit=llvm-ir` (`RUSTC_BOOTSTRAP=1`).
+- With those flags, name_entry's instance IR has the reference's two flag allocas.
+- Each row's ElaborateDrops output was compared flag by flag: rustc's dump against a trace of ours.
+- `bin/rust-front lib-export --keys` exports one body in about 11 s, which made a fast loop.
+
+**The drop flags were not one class.** Each row had its own cause, one commit each:
+- **a5cbc3038 build.ae (shared): a desugaring's lang path was shadowed by a binding.** mirror-path looked up a
+  resolution-less single-segment path by name among the body's bindings, lang item paths included. So name_entry's
+  `for spec in ..` called Iterator::next as `move next` (the user's `let mut next = None`). The moved local became maybe
+  uninitialized, which gave two extra flags (for `next` and its downcast). Now the body has rustc's three.
+- **300578ccc build.ae, 14c5a629a core-build.bash (shared): another module's opaque type, revealed.** needs-drop? of
+  `[:ext-opaque ..]` now uses its hidden type from the crate's earlier export: lib_export keeps that export's :opaques lines
+  as `OUT.opaques` and names them in LIB_EXPORT_OPAQUES. rustc's ElaborateDrops reveals these types too.
+  - addr2line's find_frames (`units_iter`, ResUnits::find's Map of slice iterators): no drop and no flag.
+  - object's SymbolTable::parse (`sections.enumerate()`): no drop and no cleanup, so codegen merges the calls' successors.
+  - A crate's first export ever lacks the sidecar; its second export is right.
+- **8deb0161f codegen.ae (shared): the block order.** The order is now codegen_mir's traversal_order:
+  mono_reachable_reverse_postorder over every edge, nop landing pads' included, then filtered to the blocks reachable when
+  those edges are skipped. Before, ours skipped them inside the DFS, which reordered the lazily appended blocks.
+  - Fixed: Dwarf::new (the unreachable otherwise before the resume chain), DwarfPackage::sections,
+    LineProgramHeader::parse, Function::parse, and Vec's from_iter of LibrarySegment.
+  - with_current_info's extra cleanup block is fixed too.
+  - Their flags were already rustc's.
+- **940326fe5 build_run.ae (shared): generic Freeze in CopyProp.** A local whose generic type is not provably Freeze
+  (passes' freeze? on the generic type) is kept out of the SSA locals when it is borrowed. rustc's CopyProp ran on the
+  generic body. Fixes addr2line's ResUnits::parse (`offset: DebugInfoOffset<R::Offset>`).
+
+**Probe of the touched rows.** lu29s with this cache's exports; std's unit for the backtrace defs and signal_handler.
+- Equal now:
+  - addr2line: find_frames, name_entry, ResUnits::parse, Function::parse;
+  - object: SymbolTable::parse;
+  - gimli: Dwarf::new, DwarfPackage::sections, LineProgramHeader::parse;
+  - Vec's LibrarySegment from_iter, and with_current_info.
+- Left, and not mine:
+  - RawRngListIter::next and next_row (600g);
+  - mem::swap of (DebugInfoOffset, DebugArangesOffset);
+  - std's find_frames and signal_handler items (600e).
+
+**abort.rs's 4 core rows** (assert_failed<Option<usize>>, its Debug fmts). Not equal yet.
+- rustc's core makes them for `<i128 as LowerExp>::fmt` → exp_u128 → StepBy<Rev<Skip<Range<usize>>>>::next →
+  Skip::next_back → ExactSizeIterator::len's assert_eq!. std's instances of ExactSizeIterator::len call core's copy.
+- Added to this cache: the chain's keys (fmt-num-{impl#64}-fmt and fmt-num-exp_u128 in core-keys.txt, 15 inline keys) and
+  its 45 symbols to the core targets.
+- The chain stops at StepBy's specialized next (refused: no callee) and checked_* (#[inline(always)] callees not built).
+  So core's round has 280 items (279 equal, exp_u128 refused) and 959 L2 (951 equal, 1 differs, 7 refused). All the
+  non-equal ones are the chain's new rows; no earlier row was lost. This is for 31c.
+
+**Own crates, one round.** No row lost:
+- alloc 28/28 items and 379/379 L2;
+- gimli 11/11 and 470/470;
+- object 2/2 and 40/40;
+- addr2line 8/8 and 233/233;
+- rustc_demangle 45/45 and 581/581;
+- miniz_oxide 8/8 and 270/270;
+- adler2 2/2 and 44/44.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
