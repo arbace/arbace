@@ -248,10 +248,28 @@ RunMain's main and the non-daemon threads have ended.\n"
       (panic (IllegalArgumentException_New_String (Str "Hook already running"))))
     (.Lock hookMu)
     (defer (.Unlock hookMu))
+    (when hooksRun
+      (panic (IllegalStateException_New_String (Str "Shutdown in progress"))))
     (range [_ h hooks]
       (when (== h t)
         (panic (IllegalArgumentException_New_String (Str "Hook previously registered")))))
     (set! hooks (append hooks t))))
+
+(go/method RemoveShutdownHook_Thread__Z
+  "RemoveShutdownHook_Thread__Z is Runtime.removeShutdownHook (jdk26u's ApplicationShutdownHooks.remove): whether
+the hook was registered, now removed; NullPointerException for null, IllegalStateException(\"Shutdown in progress\")
+once the hooks have started.\n"
+  ^bool [^{:tag (* Runtime)} r ^Thread_I hook]
+  (let [t (.Self_Thread (nnIface hook))]
+    (.Lock hookMu)
+    (defer (.Unlock hookMu))
+    (when hooksRun
+      (panic (IllegalStateException_New_String (Str "Shutdown in progress"))))
+    (range [i h hooks]
+      (when (== h t)
+        (set! hooks (append (subslice hooks 0 i) (subslice hooks (+ i 1))))
+        (return true)))
+    false))
 
 (go/method Ref ^any [^{:tag (* Runtime)} t] (when (== t nil) (return nil)) t)
 (go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Runtime)} t] Runtime_class)
@@ -565,11 +583,14 @@ the build and the optional part (an Optional's: its value's hash, 0 when empty).
 
 (go/var ^{:tag sync/Mutex} hookMu)
 (go/var ^{:tag (slice (* Thread))} hooks)
+(go/var ^{:tag bool :doc "hooksRun: the hooks have started (jdk26u's ApplicationShutdownHooks' hooks set to null): adding or
+removing one is IllegalStateException(\"Shutdown in progress\").\n"} hooksRun)
 
 (go/func runShutdownHooks "runShutdownHooks starts every hook and joins them (once).\n" []
   (.Lock hookMu)
   (let [hs hooks]
     (set! hooks nil)
+    (set! hooksRun true)
     (.Unlock hookMu)
     (range [_ h hs]
       (.Start__V (.-self h)))

@@ -124,6 +124,44 @@ tiny objects allocated beside it, 50 times (jdk/java/lang/ref's NullQueue, Refer
     (when (!= out "to stderr")
       (.Errorf t "Stderr: %q" out))))
 
+(go/func TestRemoveShutdownHook
+  "TestRemoveShutdownHook: Runtime.removeShutdownHook as jdk26u's ApplicationShutdownHooks.remove: true for a registered
+hook, which no longer runs, false for one not registered (or removed already), NullPointerException for null, and once
+the hooks have started IllegalStateException(\"Shutdown in progress\") from add and remove alike.\n"
+  [^{:tag (* testing/T)} t]
+  (let [rt (Runtime_GetRuntime__Runtime)
+        rm (fn ^string [^Thread_I x] (res (fn ^string [] (strconv/FormatBool (.RemoveShutdownHook_Thread__Z rt x)))))
+        ^bool ran false
+        ^bool kept false
+        h (Thread_New_Runnable (RunnableOf (fn [] (set! ran true))))
+        k (Thread_New_Runnable (RunnableOf (fn [] (set! kept true))))]
+    ;; an earlier test's System.exit ran the hooks: start over
+    (.Lock hookMu)
+    (set! hooksRun false)
+    (set! hooks nil)
+    (.Unlock hookMu)
+    (.AddShutdownHook_Thread__V rt h)
+    (.AddShutdownHook_Thread__V rt k)
+    (when (!= (rm h) "true")
+      (.Error t "remove of a registered hook"))
+    (when (!= (rm h) "false")
+      (.Error t "remove of a removed hook"))
+    (when (!= (rm (Thread_New_Runnable (RunnableOf (fn [])))) "false")
+      (.Error t "remove of a hook never registered"))
+    (when (!= (rm nil) "!java.lang.NullPointerException")
+      (.Errorf t "remove of null: %s" (rm nil)))
+    (let [(values _ code) (withCapturedHost (fn [] (System_Exit_I__V 0)))]
+      (when (or (!= code 0) ran (not kept))
+        (.Errorf t "exit: code %d, removed hook ran %v, kept hook ran %v" code ran kept)))
+    (when (!= (rm k) "!java.lang.IllegalStateException: Shutdown in progress")
+      (.Errorf t "remove after the hooks started: %s" (rm k)))
+    (when (!= (res (fn ^string [] (.AddShutdownHook_Thread__V rt (Thread_New_Runnable (RunnableOf (fn [])))) "added"))
+              "!java.lang.IllegalStateException: Shutdown in progress")
+      (.Error t "add after the hooks started"))
+    (.Lock hookMu)
+    (set! hooksRun false)
+    (.Unlock hookMu)))
+
 (go/func TestRuntimeVersion "TestRuntimeVersion: Runtime.version() is the JDK build's, as the JDK's (JCS192:
 SerialRecordLocks.java's recorded line: 26.0.2.1-internal-adhoc.root.jdk26u, feature 26, interim 0, update 2,
 patch 1, hash -526613477), and jdk26u's Version rules over versions made without parts.\n"
