@@ -1385,3 +1385,15 @@ looked beyond the instruction's own section.
 **Not done**: dynamic linking (`:ld-shared`); IFUNC; CREL; Zicfilp/Zicfiss properties; `-b binary`; RV32's ELF32
 output (by design); a linker script beyond the subset; the relocations of non-allocated sections (`.debug_*`'s ULEB128 pairs); every
 eval program linked with and without relaxation (RV7's differential, §5.3).
+
+## Decided 2026-12-02: parked at RV6, and what the row's 100% leaves out
+
+The user's decisions after RV6 (doc/JOURNAL.md, "RISC-V parked at RV6"), each as recommended:
+- lld's CHECK lines that need dynamic linking (`-shared`, `-pie`, `.so` inputs; 593 lines) are not applicable (`:na`). The crop's
+  linker is static.
+- Vendor extensions are read and printed only (RVS4 (a)). Their object cases (539 lines) are not recorded.
+- Mach-O (94 lines) and lld's RV32 runs (44 lines) are not applicable (RVS16 (a)).
+- The crop is paused after RV6. RV7, RV8 and RV9, with RVS12 (a)'s torture packs, follow the goal and the Ghidra demo.
+
+When the line resumes, apply the `:na` marks in the records. Estimate to 100/100/100: RV7 (5-9 working days), RV8 (4-7), RV9
+(2-3), RV5's and RV6's remaining gaps (about 1). That is 2-4 calendar days of agents.
