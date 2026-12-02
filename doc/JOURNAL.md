@@ -26645,6 +26645,7 @@ too (same blind spot, but no row of std's compare reaches it; left, noted in the
 (three zeroed equal) and one std compare over slice 19g's unit: L2 6,197 -> 6,221 equal, 24 rows gained (zeroed,
 swap_unchecked, swap_if_less, quicksort's partition closures), none lost. No remeasure: the main line's slice 19 carries it.
 
+
 ## 2026-12-01 — Rust C6: slice 21g, std's items: eight unowned non-equal ones fixed (queue 600g, VM)
 
 threads.rs' own rows being settled, the scope widened to std's 30 non-equal items of slice 20g's compare (355 of 385). Classified
@@ -26784,6 +26785,8 @@ Alternatives considered:
 
 No gate.
 
+## 2026-12-01 — Rust C6: slice 21g, std's items: eight unowned non-equal ones fixed (queue 600g, VM)
+
 ## 2026-12-02 — Rust C6: slice 24c, the three cases' census and the backtrace crates' units (queue 600c, VM)
 
 What was done:
@@ -26805,6 +26808,57 @@ bodies compared in the other crates' units, and no line had rebuilt those units 
 Alternatives considered:
 - The drop-flag family (the brief's second choice): left for later.
 - core's and alloc's items in std's units (115 + 28 in abort.rs): std's L2, the main line's and 600g's; flagged in the report.
+
+Measured once (scripts/go21.sh: std export, one round, compare, own, closures): std items 355 -> 370 of 385, L2 6,221 ->
+6,242 equal of 6,415, no equal row lost; own 9,258; threads.rs 899 -> 842 rustc's of 9,368 (std 332 -> 275); abort.rs 887 ->
+831 of 8,920; beyond abort.rs 12 -> 11. The core and alloc compares were not rerun (600c's units): typeck's and build's
+pattern changes reach them too, for 600c's next run. Survey: "Slice 21g".
+
+## 2026-12-02 — std's differing L2 callees, slice 20e (queue 600e, VM)
+
+Seven commits on the dev branch (fast-forwarded into 600e-std-diffs), each after rustc 1.99.1's source:
+- passes.ae: the Assert message's operands visited by Derefer, ElaborateBoxDerefs and term-places (super_assert_message), so
+  `*acc += 1` under `#[rustc_inherit_overflow_checks]` keeps the message's deref_copy.
+- build_run.ae: UnreachableEnumBranching compares a negative discriminant at its type's width (Ordering's Less = 255 at i8).
+- lib_unit.ae: the inliner takes panic_in_cleanup and panic_cannot_unwind as nounwind calls.
+- codegen.ae: SIMD vectors are always indirect, and reduce_all/any shift before the trunc; PassMode::Cast's store always goes
+  through its scratch and a memcpy (the alloca class: Context::new, Parker::new_in_place, Mutex::new, Tid::new); an unsized
+  place's drop passes its length; a raw pointer to an unsized place keeps its metadata.
+The alloca class was found by a reduction on the host's rustc 1.100 (`-C opt-level=0`): an Atomic::new result stored to a
+scratch and memcpy'd. rustc_codegen_llvm's store_arg in 1.99.1's source does the same. Alternatives: keep the direct store when
+the place is aligned (RF3's rule). That is wrong for 1.99.1: Context::new's reference IR spills. Not done: the SIMD vector as an
+SSA immediate (15 rows; a codegen-wide value kind), ForceInline for sign_lpad (1 row), and cherry-picking 600g's bdc86d4cd (the
+brief: merged at slice 19). The cache took 600g's 42 std inline keys locally (not recorded). Core, alloc and std were exported
+again, because the Derefer rule changes exported bodies. Measure (dev3 against dev2): 30 rows gained, none lost; L2 5,779
+equal, 93 differ, 61 refused of 5,933; items 301 of 325; own 8,195 (read back equal, both controls differ); own-std 73 down,
+0 up; abort.rs 932 -> 887 rustc's of 8,935; eval/std.rs 1,520 -> 1,475; threads.rs 1,365 -> 1,320. Left in the survey's
+"Slice 20e".
+
+## 2026-12-02 — Rust C6: slice 20's preparation, the side lines merged and std's refused L2 rows (queue 600, VM)
+
+What was done: the three side lines merged into the main line, each checked (every fix commit reverse-applies, the shared files
+read back balanced): 600c's 4dcf587bd (39c10a8ed; its own merge had kept 600e's c7d42b7bc over its d28e3eb95, by design),
+600g's 21f7403c5 (636cc0019) and 600e's 4f485efd4 (745611e0d; f42fe3115's first hunk fails the same way on 600e's own tip). Keys
+recorded as the single writer: core +1 array::try_from_fn's {constant#2} (22c; 20c's 15 were in 4cb2a0593), +1
+run_utf8_validation's compiletime (21g), +7 (600c's five of ANSWERS 600-6 and masks' {impl#29} TRUE/FALSE); 21g's other keys
+were committed, libc's two have no list, object's and memchr's were committed; the cache's std census key is now
+alloc-_-__rust_alloc_error_handler (`lib-unit keys std`, 4273d3f5e's mapping; no other std key changed).
+
+std's 36 refused L2 rows of slice 19 classified (s20/refused-classes.txt): const unevaluated 11, indirect constant of this
+layout 5 (600g's 8b5930a78 settles them), simd_shuffle index 4, raw_eq 3, not exported 2, spread memory aggregate 2, no callee 2,
+and one each. The largest class the front end owns, the unevaluated constants, has three causes: a crate-private trait's
+associated constant resolved to the trait's item (PrivateMethods::FALSE x4, IsUnit::IS_UNIT), MAIN_SEPARATOR_STR (600g's
+eb6ecc19d with the run_utf8_validation key) and inline consts of generic parents (Lru's, Components::next's, flush_buf's,
+TypeId::of of a fn-local type, from_raw_os_error's FUNCTIONS; left). Three commits: 669af8edb (build_run.ae: the trait constants'
+kinds from the pass, so resolve-assoc-fn takes the impl's), 3ea9d96ab (build_run.ae: IsUnit::IS_UNIT at a concrete Self, Self
+== ()), da1fdc6db (codegen.ae: non_ssa_locals over the mono-reachable blocks, as rustc 1.99.1's codegen_mir; RF3 had taken every
+block). Probed on std's _print_fmt over the union targets (4,839 callees): refused 29 -> 22, equal 4,699 -> 4,702, no equal row
+lost; <*const c_void as Pointer>::fmt and Component::as_os_str equal; Mask::resize now differs (its SIMD return, 600e's
+e8a1cedb6's class, merged after). rust-front essential and core-essential pass on the codegen change.
+
+Why: the coordinator's slice 20 preparation; the measure (600-6's refreshed tree) follows. Alternatives considered: CTFE of the
+type_id intrinsics for IS_UNIT (no other library constant needs them yet); keeping RF3's all-blocks analysis and dropping the
+ZST alloca at codegen (not rustc's rule). Shared files changed: build_run.ae (two commits), codegen.ae (one).
 
 No gate.
 
