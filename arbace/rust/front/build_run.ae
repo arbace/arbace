@@ -899,16 +899,18 @@
                                            (first (keep-indexed (fn [i [t _]] (when (= t tgt) i)) q)))]
                              (if i (do (reset! vt-queue (vec (concat (subvec q 0 i) (subvec q (inc i))))) (second (nth q i))) ::none)))
         ;; a native vtable's allocations (its entries' function allocations, then the table): its name
-        vt-alloc! (fn [nv]
+        vt-alloc! (fn vt-alloc! [nv]
                     (let [k (swap! vt-count inc) a (str "allocV" k)
                           es (:entries nv)
-                          fns (keep-indexed (fn [i [kind v]] (when (= :fn kind) [i (str "allocV" k "f" i) v])) es)]
+                          fns (keep-indexed (fn [i [kind v]] (when (= :fn kind) [i (str "allocV" k "f" i) v])) es)
+                          ;; (queue 600c, slice 27c: a supertrait's vtable pointer, TraitVPtr: that vtable's own allocation)
+                          vps (doall (keep-indexed (fn [i [kind v]] (when (= :vtable kind) [i (vt-alloc! v)])) es))]
                       (when-let [f (:vtable! facts)] (f true))
                       (doseq [[_ fa sym] fns] (swap! static-data conj [fa {:kind :fn :symbol sym}]))
                       (swap! static-data conj [a {:kind :memory :align 8 :mutable false
                                                   :bytes (apply str (for [[kind v] es b (if (= :usize kind) (le-bytes v 8) (repeat 8 0))] (format "%02x" b)))
                                                   :init (apply str (repeat (* 8 (count es)) "1"))
-                                                  :relocs (vec (for [[i fa _] fns] [(* 8 i) fa]))}])
+                                                  :relocs (vec (sort-by first (concat (for [[i fa _] fns] [(* 8 i) fa]) (for [[i va] vps] [(* 8 i) va]))))}])
                       a))
         ;; RF16: a promoted constant's cast (PromoteTemps moved it out of the body mono saw) takes the body's vtable of its
         ;; target and source types
