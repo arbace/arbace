@@ -5,7 +5,7 @@ the user 2026-12-02; "As built: JV0, JV1" there). A class file is JVMS chapter 4
 65535 minor for preview); its forms name everything as JVMS 4 and 6.5 name it. Read with the Clojure reader. Namespaces
 `arbace.repr.jvm` (the text, the round trip, `bin/repr-jvm read|print`), `arbace.repr.jvm.full` (the `:full` layer's decoder and
 encoder), `arbace.repr.jvm.ops` (the instruction set), `arbace.repr.jvm.symbolic` and `arbace.repr.jvm.assemble` (the symbolic
-layer and its assembler, §7); crop paths (bin/lib/version.bash's `arbace_crop_paths`): no executable
+layer and its assembler, §7), `arbace.repr.jvm.checks` and `arbace.repr.jvm.mutants` (the format checks and the mutants, §8); crop paths (bin/lib/version.bash's `arbace_crop_paths`): no executable
 embeds them, no key moves with them.
 
 ## 1. Two layers
@@ -350,7 +350,36 @@ Annotations' element values, type annotations' targets, Module's and ModuleHashe
 `test/jvm/classfile-results.edn` and the classes `test/jvm/divergences-classfile.edn`. The controls compare a file's view with
 the next file's model, and its view with one instruction changed with its own model.
 
-## 8. The format checks (JV3; reserved)
+## 8. The format checks (JV3)
 
-JVMS 4.8's checks with HotSpot's message texts (arbace/lang/BytecodeFile.ae's, shared as data) over the `:full` forms and the
-`:unreadable` reasons; JVMS-stated mutants of the corpora beside bin/bytecode-check's 900, each with its stated verdict.
+A third reading of the same forms (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV3"): `arbace.repr.jvm.checks`,
+`(check bytes [level [name]])`, is the verdict a loader gives a class file before it runs it.
+
+- **The verdict.** `{:verdict "ok"}`, or `{:verdict ERROR :check ID :message TEXT :level L}` for the first check that fails.
+  ERROR is the Throwable JVMS 5.3.5 names: ClassFormatError (not a ClassFile structure, 4.1-4.8), UnsupportedClassVersionError
+  (4.1's versions), NoClassDefFoundError (ACC_MODULE; a this_class other than the name asked for); VerifyError only at `:link`,
+  for the verifier's instruction scan. `name` is the class asked for, as `defineClass` names it; without one the texts say
+  `<Unknown>` until this_class is read, as HotSpot's do.
+- **The levels.** `:load`: the loader's parse (BytecodeFile.ae) and define (Bytecode.ae's make, an interface's superclass).
+  `:link`: also BytecodeVerifier.ae's checks before its type checking (the instruction scan, the exception table's offsets on
+  instruction starts, the StackMapTable's frames decoded): HotSpot's verifier's ClassFormatErrors. Type checking itself (JVMS
+  4.10) is the loader's, eval's (JV4).
+- **The checks are data.** `table`: 83 checks, each its id, error, level, JVMS clause, text, the text's source and the loader's
+  method; the text HotSpot's (the loader's where it is HotSpot's, else classFileParser.cpp's with the loader's beside it,
+  `:loader-text`). `texts` finds every text's literal parts in its source: the loader's in `arbace/lang/`, HotSpot's in jdk26u's
+  `classFileParser.cpp` read in place (`$JDK`, at the platform's pin) when it is there.
+- **Over the forms.** The constant pool's entries (a Utf8 kept as `(hex ...)` read as the loader reads modified UTF-8), the
+  members, every attribute's payload (encoded from its forms, or its bytes when kept raw) and each Code's code bytes. A file the
+  forms cannot hold (`:unreadable`, §6) is judged by the reason its decoding stopped: its header, then its constant pool read
+  alone (an unknown tag, a bad Utf8, truncated), else truncated.
+- **The order** is the loader's, with three of HotSpot's places (the access flags right after the constant pool; the name asked
+  for right after this_class) and two of the JVMS's rules the loader lacks (a ConstantValue of a field that is not static
+  ignored, 4.7.2; a StackMapTable before version 50 not one, 4.7): each a fix the loader may take in a batch (JVS8).
+
+The mutants (`arbace.repr.jvm.mutants`): a class of mutants is one change made through the `:full` forms (or the bytes where the
+forms cannot say it: a count, a tag, truncation) to each corpus file it applies to, with the verdict the JVMS states and the
+checks that state it: `{:class :jvms :verdict :checks :make}`; `(mutants bases)` is `[[CLASS/BASE bytes CLASS] ...]`. Judged by
+`bin/repr-jvm checks` (test/jvm/checks.ae): a mutant passes when its verdict is the stated one and, for an error, its check one
+the class names; bin/bytecode-check's 900 are judged by HotSpot's recorded verdicts (`test/bytecode/expected.edn`) at `:link`.
+Records: `test/jvm/checks-results.edn` (per class), `test/jvm/checks-corpora.edn` (per corpus), classes
+`test/jvm/divergences-checks.edn`; the oracle tier's `test/jvm/checks-oracle.edn` (`bin/repr-jvm checks-oracle`, by hand).

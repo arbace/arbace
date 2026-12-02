@@ -1,0 +1,210 @@
+;; repr/jvm's format checks judged (doc/jvm/SPEC.md §8; doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV3"; bin/repr-jvm checks):
+;;
+;;   - the table's texts found in their sources (arbace.repr.jvm.checks/texts: the loader's in arbace/lang's, HotSpot's in jdk26u's
+;;     classFileParser.cpp under $JDK, default /root/jdk26u, when it is there: read in place at the platform's pin);
+;;   - the bases, test/bytecode/classes' 24 class files, well-formed at both levels;
+;;   - the JVMS-stated mutants (arbace.repr.jvm.mutants) checked at :load, asked as their base's class, each judged by its own verdict: the error class the
+;;     JVMS states and one of the checks its class names (or no error), scored 1;
+;;   - bin/bytecode-check's 900 mutants (test/bytecode/check.ae's generator, evaluated here without its command) checked at
+;;     :link and judged by HotSpot's recorded verdicts (test/bytecode/expected.edn): a ClassFormatError where HotSpot's is one,
+;;     a VerifyError only where HotSpot's is one, else no error (the type checking beyond is the loader's, eval's); scored 0.5,
+;;     recorded by the class of the change (the byte of an opcode, of an operand, max_stack, max_locals);
+;;   - the negative controls, which must fail: each own mutant against the next class's stated verdict, each base against each
+;;     error class's, and hello's 900-set verdicts against t2's record;
+;; against test/jvm/checks-results.edn (--record rewrites it), every non-pass in a class of test/jvm/divergences-checks.edn.
+;; A script:
+;;
+;;   EXE test/jvm/checks.ae [--record] [--write DIR]     DIR: the own mutants written as DIR/CLASS/BASE.class, with DIR/names.tsv
+;;                                                      (BASE<tab>its class's name), for the oracle tier (bin/repr-jvm checks-oracle)
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.checks
+  (:require [arbace.repr.jvm.checks :as c]
+            [arbace.repr.jvm.mutants :as mu]
+            [arbace.set :as set]
+            [arbace.string :as str]))
+
+(def records "test/jvm/checks-results.edn")
+(def classes-file "test/jvm/divergences-checks.edn")
+(def classes-dir "test/bytecode/classes")
+
+(defn- read-bytes ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+
+(defn- sha256 ^String [^String s]
+  (.formatHex (java.util.HexFormat/of) (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))))
+
+(defn- digest [rows] (sha256 (apply str (map #(str (str/join "\t" (map str %)) "\n") rows))))
+
+(def base-files (vec (for [n (sort (.list (java.io.File. ^String classes-dir))) :when (str/ends-with? n ".class")]
+                  [(subs n 0 (- (count n) 6)) (read-bytes (str classes-dir "/" n))])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the own mutants
+
+(defn- own-pass? [{:keys [verdict checks]} v]
+  (and (= verdict (:verdict v)) (or (= verdict "ok") (contains? checks (:check v)))))
+
+(def base-names
+  "Each base's class name, this_class's in internal form: the name a loader asks for when it loads the base or a mutant of it."
+  (into {} (for [[n b] base-files] [n (mu/this-name b)])))
+
+(defn own-rows []
+  (vec (for [[nm b cls] (mu/mutants base-files)
+             :let [v (c/check b :load (base-names (subs nm (inc (.indexOf ^String nm "/"))))) k (mu/by-class cls)]]
+         {:name nm :class cls :bytes b :v v :pass (own-pass? k v)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; bytecode-check's 900, by HotSpot's record
+
+(defn- load-bytecode-check
+  "test/bytecode/check.ae's definitions, its last form (the command) left out."
+  []
+  (let [rdr (java.io.PushbackReader. (java.io.StringReader. (slurp "test/bytecode/check.ae")))
+        forms (take-while #(not= % ::eof) (repeatedly #(read rdr false ::eof)))]
+    (binding [*ns* *ns*]
+      (doseq [f forms :when (not (and (seq? f) (= 'let (first f))))] (eval f)))))
+
+(defn- change-class
+  "The class of mutant m of base b: the byte that differs, in max_stack, max_locals, an opcode or an operand (or none)."
+  [code-ranges ^bytes b ^bytes m]
+  (let [i (first (filter #(not= (aget b (int %)) (aget m (int %))) (range (alength b))))]
+    (if (nil? i)
+      :unchanged
+      (or (some (fn [[st en hdr]]
+                  (cond
+                    (<= hdr i (+ hdr 1)) :max-stack
+                    (<= (+ hdr 2) i (+ hdr 3)) :max-locals
+                    (and (<= st i) (< i en))
+                    (let [code (java.util.Arrays/copyOfRange b (int st) (int en))
+                          starts (loop [pc 0 s #{}] (if (< pc (alength code)) (recur (+ pc (max 1 (c/insn-length code pc))) (conj s pc)) s))]
+                      (if (starts (- i st)) :opcode :operand))
+                    :else nil))
+                (code-ranges b))
+          :elsewhere))))
+
+(defn- hotspot-agrees? [hs v]
+  (case (:verdict v)
+    "ClassFormatError" (= hs "ClassFormatError")
+    "VerifyError" (= hs "VerifyError")
+    (not= hs "ClassFormatError")))
+
+(defn recorded-rows []
+  (load-bytecode-check)
+  (let [sets @(ns-resolve 'bytecode.check 'mutant-sets)
+        gen @(ns-resolve 'bytecode.check 'mutants)
+        ranges @(ns-resolve 'bytecode.check 'code-ranges)
+        expected (read-string (slurp "test/bytecode/expected.edn"))]
+    (vec (for [{:keys [id base n seed]} sets
+               :let [b (read-bytes (str classes-dir "/" base ".class"))
+                     want (get-in expected [:mutants id])]
+               [i m] (map-indexed vector (gen b n seed))
+               :let [v (c/check m :link) hs (nth want i)]]
+           {:name (format "%s/m%04d" id i) :set id :class (change-class ranges b m) :v v :hotspot hs
+            :pass (hotspot-agrees? hs v)}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the records
+
+(defn- vrow [{nm :name v :v}] [nm (:verdict v) (or (some-> (:check v) name) "-") (or (:message v) "")])
+
+(defn entries [own recorded]
+  {:own (into (sorted-map)
+              (for [[cls rs] (group-by :class own) :let [k (mu/by-class cls)]]
+                [cls {:jvms (:jvms k) :verdict (:verdict k) :cases (count rs) :pass (count (filter :pass rs))
+                      :checks (into (sorted-map) (frequencies (map #(or (:check (:v %)) :none) rs)))
+                      :results (digest (map vrow (sort-by :name rs)))}]))
+   :recorded (into (sorted-map)
+                   (for [[cls rs] (group-by :class recorded)]
+                     [cls {:cases (count rs) :agree (count (filter :pass rs))
+                           :hotspot (into (sorted-map) (frequencies (map :hotspot rs)))
+                           :checks (into (sorted-map) (frequencies (map #(or (:check (:v %)) :none) rs)))
+                           :results (digest (map vrow (sort-by :name rs)))}]))
+   :non-pass (vec (sort (for [r (concat own recorded) :when (not (:pass r))]
+                          [(:name r) (:verdict (:v r)) (or (:check (:v r)) :none) (or (:hotspot r) (:verdict (mu/by-class (:class r))))])))})
+
+(defn- write-records [e]
+  (spit records
+        (str ";; repr/jvm's format checks (bin/repr-jvm checks; doc/jvm/SPEC.md §8, test/jvm/checks.ae): per class of the JVMS-stated\n"
+             ";; mutants (:own, arbace.repr.jvm.mutants, checked at :load, judged by the verdict the JVMS states: 1 a case) its clause, its\n"
+             ";; verdict, its cases, those passing, the checks that fired and the SHA-256 of its rows (NAME VERDICT CHECK MESSAGE, sorted);\n"
+             ";; per class of bin/bytecode-check's 900 mutants (:recorded, checked at :link, judged by HotSpot's recorded verdict,\n"
+             ";; test/bytecode/expected.edn: 0.5 a case) the same with HotSpot's verdicts; every non-pass [NAME VERDICT CHECK STATED].\n"
+             ";; Written by bin/repr-jvm checks --record. Read with the Clojure reader.\n"
+             "{:own\n {" (str/join "\n  " (for [[k v] (:own e)] (str k " " (pr-str v)))) "}\n"
+             " :recorded\n {" (str/join "\n  " (for [[k v] (:recorded e)] (str k " " (pr-str v)))) "}\n"
+             " :non-pass [" (str/join "\n  " (map pr-str (:non-pass e))) "]}\n")))
+
+(defn- classed? [cls [nm verdict check stated]]
+  (some (fn [{:keys [names match]}]
+          (or (contains? (set names) nm) (and match (re-find (re-pattern match) (str nm " " verdict " " check " " stated)))))
+        cls))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(let [args *command-line-args*
+      record? (some #{"--record"} args)
+      write-dir (second (drop-while #(not= % "--write") args))
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))]
+  ;; the table
+  (let [{:keys [missing hotspot]} (c/texts "." (or (System/getenv "JDK") "/root/jdk26u"))]
+    (doseq [m missing] (fail "a check's text is not in its source:" (pr-str m)))
+    (println (str "repr-jvm checks: the table: " (count c/table) " checks, " (count (filter #(= "classFileParser.cpp" (:source %)) c/table))
+                  " of their texts HotSpot's own beside the loader's; the loader's texts found in arbace/lang"
+                  (if (= hotspot :checked) ", HotSpot's in classFileParser.cpp" " (classFileParser.cpp absent: HotSpot's not checked)")
+                  (when (seq missing) (str "; " (count missing) " parts missing")))))
+  ;; the bases
+  (doseq [[n b] base-files lvl [:load :link] :let [v (c/check b lvl (base-names n))]]
+    (when-not (= "ok" (:verdict v)) (fail "base" n "at" lvl "is not well-formed:" (pr-str v))))
+  (println "repr-jvm checks: bases:" (count base-files) "class files of" classes-dir "well-formed at :load and :link")
+  (let [own (own-rows)
+        recorded (recorded-rows)
+        e (entries own recorded)
+        rec (when (.exists (java.io.File. ^String records)) (read-string (slurp records)))
+        cls (read-string (slurp classes-file))
+        n-own (count own) p-own (count (filter :pass own))
+        n-rec (count recorded) p-rec (count (filter :pass recorded))]
+    (when write-dir
+      (doseq [{:keys [name ^bytes bytes]} own]
+        (let [f (java.io.File. (str write-dir "/" name ".class"))] (.mkdirs (.getParentFile f))
+          (java.nio.file.Files/write (.toPath f) bytes (into-array java.nio.file.OpenOption []))))
+      (spit (str write-dir "/names.tsv") (apply str (for [[n nm] (sort base-names)] (str n "\t" nm "\n"))))
+      (println "repr-jvm checks: the own mutants written into" write-dir "(CLASS/BASE.class; names.tsv: each base's class name)"))
+    (println (format "repr-jvm checks: own: %d classes, %d mutants, %d with the verdict the JVMS states (%d errors, %d well-formed)"
+                     (count (:own e)) n-own p-own (count (filter #(not= "ok" (:verdict (mu/by-class (:class %)))) own))
+                     (count (filter #(= "ok" (:verdict (mu/by-class (:class %)))) own))))
+    (doseq [[k v] (:own e)]
+      (println (format "  %-28s %-29s %4d of %4d  %s" (name k) (:verdict v) (:pass v) (:cases v) (pr-str (:checks v)))))
+    (println (format "repr-jvm checks: recorded: bytecode-check's %d mutants at :link, %d agreeing with HotSpot's verdicts" n-rec p-rec))
+    (doseq [[k v] (:recorded e)]
+      (println (format "  %-12s %4d of %4d  HotSpot %s  checks %s" (name k) (:agree v) (:cases v) (pr-str (:hotspot v)) (pr-str (:checks v)))))
+    (println (format "repr-jvm checks: the judge: %d own (1 a case), %d by HotSpot's record (0.5 a case): %.4f"
+                     n-own n-rec (double (/ (+ n-own (* 0.5 n-rec)) (max 1 (+ n-own n-rec))))))
+    (doseq [np (:non-pass e) :when (not (classed? cls np))] (fail "unclassed non-pass:" (pr-str np)))
+    ;; the negative controls
+    (let [ks (mapv :class mu/classes)
+          next-class (fn [k] (let [i (.indexOf ^java.util.List ks k)
+                                   me (mu/by-class k)]
+                               (first (filter #(let [o (mu/by-class %)] (or (not= (:verdict o) (:verdict me)) (and (seq (:checks me)) (empty? (set/intersection (:checks o) (:checks me))))))
+                                              (concat (drop (inc i) ks) (take i ks))))))
+          c1 (for [r own] (own-pass? (mu/by-class (next-class (:class r))) (:v r)))
+          errs (filter #(not= "ok" (:verdict %)) mu/classes)
+          c2 (for [[n b] base-files k errs] (own-pass? k (c/check b :load (base-names n))))
+          hello (filter #(= "hello" (:set %)) recorded)
+          t2 (vec (map :hotspot (filter #(= "t2" (:set %)) recorded)))
+          c3 (every? true? (map (fn [r hs] (hotspot-agrees? hs (:v r))) hello t2))
+          passed (+ (count (filter true? c1)) (count (filter true? c2)) (if c3 1 0))]
+      (when (pos? passed) (fail "negative controls passed (their judge cannot fail):" passed))
+      (println (format "repr-jvm checks: negative controls: %d (own mutants against another class's verdict %d, bases against each error class's %d, hello's 900-set verdicts against t2's record 1), %d failing as they must"
+                       (+ (count c1) (count c2) 1) (count c1) (count c2) (- (+ (count c1) (count c2) 1) passed))))
+    (if record?
+      (do (write-records e) (println "repr-jvm checks: recorded into" records))
+      (cond
+        (nil? rec) (fail "not recorded (bin/repr-jvm checks --record)")
+        (not= rec e)
+        (do (doseq [part [:own :recorded] k (distinct (concat (keys (part rec)) (keys (part e))))
+                    :when (not= (get-in rec [part k]) (get-in e [part k]))]
+              (fail part k "is not the record's:" (pr-str (get-in e [part k])) "recorded" (pr-str (get-in rec [part k]))))
+            (when (not= (:non-pass rec) (:non-pass e)) (fail "the non-passes are not the record's")))))
+    (println (if (zero? @bad) "repr-jvm checks: pass" (str "repr-jvm checks: " @bad " failing")))
+    (System/exit (if (zero? @bad) 0 1))))

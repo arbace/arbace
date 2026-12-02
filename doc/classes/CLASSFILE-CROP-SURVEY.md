@@ -891,3 +891,101 @@ both, and passes with 390 checks. No key moves.
 - The class references of constant expressions cannot be placed from a class file.
 - The java-check corpus is still JV4's.
 - No gate fragment: that is JV9's.
+## As built: JV3 (2026-12-02)
+
+The format checks and the mutants, on branch `jvm-jv3-1202` from `jvm-jv01-1202` (`427b6340f`), beside JV2 (another agent's
+`jvm-jv2-1202`; nothing of it used). All of it ran light: stage 0 (`ARBACE_HOST_EXE`), every process under 1 GB, no lock, no
+key moved, no Go build. The JDK ran by hand, as the oracle, never in a check.
+
+**The checks** (`arbace/repr/jvm/checks.ae`, `arbace.repr.jvm.checks`; doc/jvm/SPEC.md §8).
+
+- 83 checks as data, `table`: each its id, its error (ClassFormatError, UnsupportedClassVersionError, NoClassDefFoundError, or
+  VerifyError for the verifier's scan), its level, the JVMS clause, its text, the text's source and the loader's method that
+  holds it. They are the loader's checks: BytecodeFile.ae's parse (the constant pool, the class, the members, every attribute
+  it reads), Bytecode.ae's define (an interface's superclass) and, at `:link`, BytecodeVerifier.ae's checks before its type
+  checking (the instruction scan, the exception table's offsets, the StackMapTable's frames). The loader stays unchanged
+  (embedded: JVS6 (a), JVS15 (a)).
+- **HotSpot's texts.** 45 texts are the loader's as they are (BytecodeFile.ae's that are HotSpot's, Bytecode.ae's, and
+  BytecodeVerifier.ae's, whose VerifyError texts are the loader's own form). For 38 the loader has its own words
+  (its version message, `<Unknown>` where HotSpot names the class asked for, one text where HotSpot has several: the attribute
+  lengths, the constant pool's references, a method handle's kind and reference, a reference field's ConstantValue): those
+  checks carry HotSpot's text from jdk26u's `classFileParser.cpp`, read for its messages only, with the loader's beside it
+  (`:loader-text`). `texts` proves both: every literal part of the loader's texts found in `arbace/lang/`, of HotSpot's in
+  `classFileParser.cpp` read in place at the platform's pin (when it is there). The class name in a text is HotSpot's: the
+  name asked for (`check`'s third argument, as `defineClass` names it), else `<Unknown>`, until this_class is read, then
+  this_class's in internal form; the hex of flags upper case.
+- **Over the forms.** The checks read the `:full` forms: the pool's entries (a Utf8 kept as bytes read as the loader reads
+  modified UTF-8), the members, each attribute's payload (encoded from its forms, or its kept bytes) and each Code's code. A
+  file the forms cannot hold (`:unreadable`) is judged by the reason its decoding stopped: the header, then the constant pool
+  read alone (an unknown tag, a bad Utf8, truncated), else truncated.
+- **Where it departs from the loader**, it follows HotSpot and the JVMS; each is a fix the loader may take in a batch (JVS8):
+  the access flags (ACC_MODULE, then the modifiers, of the bits HotSpot recognizes) right after the constant pool, before
+  this_class (a module-info.class: NoClassDefFoundError, not the loader's "Invalid superclass index 0"); the name asked for
+  compared with this_class right after it is read; a ConstantValue of a field that is not static ignored (JVMS 4.7.2; the
+  loader checks its length); a StackMapTable in a class file before version 50 not one (the loader refuses two). The last two
+  were found by the oracle (below).
+- `bin/repr-jvm check FILE.class [--link] [--name NAME]` prints one verdict.
+
+**The mutants** (`arbace/repr/jvm/mutants.ae`, `arbace.repr.jvm.mutants`).
+
+- 82 classes, each one change made through the `:full` forms (or the bytes where the forms cannot say it: the pool's count, a
+  tag, truncation, a Long in the last slot), applied to each of bytecode-check's 24 class files it fits: **1,342 mutants**. Each
+  class names the JVMS clause that states its verdict and the checks that may give it. 69 classes are refused (1,114 mutants):
+  the file (magic, truncation, extra bytes, the versions), the constant pool (count, tags, a tag before its version, bad modified
+  UTF-8, a Long in the last slot, references of the wrong kind or out of range, method handles), the class (flags, ACC_MODULE,
+  this_class, the name asked for, super_class, interfaces, an interface's superclass), fields and methods (flags, names,
+  descriptors, duplicates, too many arguments, Code absent, twice, in a native method, empty), exception tables, attributes'
+  lengths and indices and their multiples. 13 classes stay well-formed by the JVMS (228 mutants): unknown attributes on the
+  class, a field, a method and a Code (4.7.1), unused constant pool entries, members reversed, unassigned flag bits, a lower
+  major version, a Deprecated added, a static field's ConstantValue of its type, and a ConstantValue on a field that is not
+  static (4.7.2).
+
+**The judge** (`bin/repr-jvm checks`, `test/jvm/checks.ae`; about 40 s, 0.82 GB).
+
+| part | cases | judged by | score | result |
+|---|---:|---|---|---|
+| the table's texts | 83 checks | their sources | | every literal part found |
+| the bases | 24 | well-formed at both levels | | 24 of 24 |
+| own mutants | 1,342 | the verdict the JVMS states, the check one its class names | 1 a case | **1,342 of 1,342** |
+| bytecode-check's 900 | 900 | HotSpot's recorded verdicts at `:link` (a ClassFormatError where HotSpot's is one, a VerifyError only where it is one) | 0.5 a case | **900 of 900** |
+
+- The 900 by class of the change: an opcode's byte 422, an operand's 335, max_locals 65, max_stack 54, none (the byte drawn
+  equal) 24. HotSpot's 38 ClassFormatErrors are all max_locals' and max_stack's ("Arguments can't fit into locals", the
+  StackMapTable's sizes); of the opcode and operand changes' VerifyErrors the checker's scan and the frames' offsets find 91
+  before the type checking, the rest are the type checking's (no ClassFormatError among them: agreeing).
+- The judge's case-weighted score is (1,342 + 0.5 x 900) / 2,242 = 0.799.
+- Records: `test/jvm/checks-results.edn`, per class: its clause, verdict, cases, passes, the checks that fired, the digest of
+  its rows (name, verdict, check, message). A changed message fails as a changed verdict does (checked by hand with a count
+  changed). The classes, `test/jvm/divergences-checks.edn`: empty.
+- **The negative controls** (2,999, all failing as they must): each own mutant judged against the next class's stated verdict
+  (one that differs), each base against each error class's (1,656), and hello's 900-set verdicts against t2's record.
+
+**The corpora** (`bin/repr-jvm checks --corpora`, `test/jvm/checks_corpus.ae`, against `test/jvm/checks-corpora.edn`).
+
+- **44,143 of 44,143 class files** of the ten corpora on this host checked at `:link` in 190 s (4 processes): 44,073
+  well-formed and 70 module descriptors refused as the JVMS states (NoClassDefFoundError, ACC_MODULE: the platform's 68,
+  java.base's and a sample's), no non-pass: the checks refuse nothing a JVM loads. Per corpus its files, the well-formed, the
+  module descriptors, the digest of its rows and its non-passes.
+
+**The oracle, by hand** (`bin/repr-jvm checks-oracle`; `test/jvm/HotSpotFormat.java` on jdk26u's JDK at `-Xverify:all`, each
+mutant defined as its base's class; `test/jvm/checks_oracle.ae`; recorded in `test/jvm/checks-oracle.edn`).
+
+- **1,342 of 1,342 mutants have HotSpot's verdict the one the JVMS states**, and **1,114 of 1,114 error messages are
+  HotSpot's**, character for character. The bases' own errors in the harness (package access and sealed classes across its two
+  loaders, a missing `A/A`) are the same for every mutant of a base and are set aside.
+- The first run found what the loader's data alone would have got wrong: 9 ConstantValue mutants on fields that are not static,
+  which HotSpot accepts (JVMS 4.7.2: ignored), and two StackMapTables in a version 49 class file, which HotSpot accepts (not an
+  attribute before version 50). Both rules were taken, the first class split in two (`constant-value-length` on static fields,
+  `constant-value-instance` well-formed). With the loader's texts alone, 669 of 1,099 messages were HotSpot's; the 38 texts and
+  the naming above made it all of them.
+
+**Not done.**
+
+- No gate step: the fragment `test/gate/crops/jvm.edn` is JV9's (`bin/repr-jvm checks` is its essential candidate: under a minute).
+- bytecode-check's 900 stay judged by HotSpot's record (0.5); JVS13 (a)'s retiring them as the own cover them is not decided:
+  the own mutants cover the format, the 900 mostly the verifier's type checking (JV4's).
+- The loader's departures above are not fixed in the loader (a runtime-key change, JVS8's batch).
+- Checks the loader does not make are not made: most of HotSpot's other attribute rules (Deprecated's and the class's Synthetic
+  length, the Record, NestMembers, PermittedSubclasses and Module attributes' structure, LocalVariableTable's ranges,
+  annotations' parsing), and the checks that need other classes.
+- The mutants are of bytecode-check's 24 class files only; the corpora are checked (above), not mutated.
