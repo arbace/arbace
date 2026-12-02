@@ -1,0 +1,569 @@
+(ns arbace.asm.riscv64.link
+  "riscv64's static linker (RV6, doc/asm/RISCV64-SURVEY.md §5.3, \"As built: RV6\"; RVS10 (a)): RISC-V's TargetInfo for
+  arbace.asm.link (its *arch* `riscv64`) and the relaxation pass, written again in Arbace from llvm-project 23.1.5's
+  lld/ELF/Arch/RISCV.cpp (relocate, relocateAlloc, the TLSDESC rewrites, calcEFlags, initSymbolAnchors, relaxCall,
+  relaxTlsLe, relaxHi20Lo12, relax, relaxOnce, finalizeRelax), InputSection.cpp (getRelocTargetVA's expressions,
+  getPCRelHi20, getRISCVUndefinedRelativeWeakVA, getTlsTpOffset's RISC-V case, getLocation), Relocations.cpp
+  (reportRangeError) and Writer.cpp (finalizeAddressDependentContent's loop), Apache-2.0 WITH LLVM-exception; no code copied.
+
+  The link is arbace.asm.link's, lld's layout: this namespace gives it RISC-V's relocations (apply!, called for every
+  relocation of an allocated section with a context of closures: the target's address, the GOT's, the thread pointer's
+  offset, the section's relocations for a %pcrel_lo's %pcrel_hi) and e_flags (eflags). `link` drives the relaxation as
+  lld's Writer does: the objects laid out (arbace.asm.link's :probe), each executable section's relocations relaxed against
+  that layout (R_RISCV_ALIGN's padding shrunk to the alignment; with R_RISCV_RELAX, a call's auipc+jalr to jal or c.j, a
+  lui+addi/load/store of a small or gp-relative address to the addi/load/store alone, local exec's lui and add removed;
+  TLSDESC to local exec), every symbol and its size after a removed byte moved (the anchors), the sizes laid out again,
+  until no deletion changes (pass 4 on, a call's removal may only shrink: lld's guard against oscillation); then each
+  section's bytes rewritten (the NOPs, the shortened instructions), its relocations moved and retyped, and the objects
+  linked for good. `--no-relax` (:no-relax) drops R_RISCV_RELAX and R_RISCV_TPREL_ADD as lld's scan does: the alignment's
+  padding is still shrunk.
+
+  Not yet (each its class in the lld check): shared objects and PIE (PLT, dynamic relocations), TLS GD/LD and TLSDESC to
+  initial exec, linker scripts beyond the subset arbace.asm.link reads, --emit-relocs, -r, RV32's ELF32 output."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.asm.link :as link]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def reloc-names
+  "R_RISCV_* by number (llvm/include/llvm/BinaryFormat/ELFRelocs/RISCV.def)."
+  (merge {0 "R_RISCV_NONE" 1 "R_RISCV_32" 2 "R_RISCV_64" 3 "R_RISCV_RELATIVE" 4 "R_RISCV_COPY" 5 "R_RISCV_JUMP_SLOT"
+          6 "R_RISCV_TLS_DTPMOD32" 7 "R_RISCV_TLS_DTPMOD64" 8 "R_RISCV_TLS_DTPREL32" 9 "R_RISCV_TLS_DTPREL64" 10 "R_RISCV_TLS_TPREL32"
+          11 "R_RISCV_TLS_TPREL64" 12 "R_RISCV_TLSDESC" 16 "R_RISCV_BRANCH" 17 "R_RISCV_JAL" 18 "R_RISCV_CALL" 19 "R_RISCV_CALL_PLT"
+          20 "R_RISCV_GOT_HI20" 21 "R_RISCV_TLS_GOT_HI20" 22 "R_RISCV_TLS_GD_HI20" 23 "R_RISCV_PCREL_HI20" 24 "R_RISCV_PCREL_LO12_I"
+          25 "R_RISCV_PCREL_LO12_S" 26 "R_RISCV_HI20" 27 "R_RISCV_LO12_I" 28 "R_RISCV_LO12_S" 29 "R_RISCV_TPREL_HI20"
+          30 "R_RISCV_TPREL_LO12_I" 31 "R_RISCV_TPREL_LO12_S" 32 "R_RISCV_TPREL_ADD" 33 "R_RISCV_ADD8" 34 "R_RISCV_ADD16"
+          35 "R_RISCV_ADD32" 36 "R_RISCV_ADD64" 37 "R_RISCV_SUB8" 38 "R_RISCV_SUB16" 39 "R_RISCV_SUB32" 40 "R_RISCV_SUB64"
+          41 "R_RISCV_GOT32_PCREL" 43 "R_RISCV_ALIGN" 44 "R_RISCV_RVC_BRANCH" 45 "R_RISCV_RVC_JUMP" 51 "R_RISCV_RELAX"
+          52 "R_RISCV_SUB6" 53 "R_RISCV_SET6" 54 "R_RISCV_SET8" 55 "R_RISCV_SET16" 56 "R_RISCV_SET32" 57 "R_RISCV_32_PCREL"
+          58 "R_RISCV_IRELATIVE" 59 "R_RISCV_PLT32" 60 "R_RISCV_SET_ULEB128" 61 "R_RISCV_SUB_ULEB128" 62 "R_RISCV_TLSDESC_HI20"
+          63 "R_RISCV_TLSDESC_LOAD_LO12" 64 "R_RISCV_TLSDESC_ADD_LO12" 65 "R_RISCV_TLSDESC_CALL" 191 "R_RISCV_VENDOR"}
+         (into {} (for [i (range 192 256)] [i (str "R_RISCV_CUSTOM" i)]))))
+
+(defn reloc-name ^String [^long t] (get reloc-names t (str "Unknown (" t ")")))
+
+;; lld's internal numbers for the gp and x0 relaxations
+(def GPREL_I 256) (def GPREL_S 257) (def X0REL_I 258) (def X0REL_S 259)
+(def EF_RISCV_RVC 1) (def EF_RISCV_FLOAT_ABI 6) (def EF_RISCV_RVE 8)
+
+(defn- sext ^long [^long v ^long n] (let [s (- 64 n)] (bit-shift-right (bit-shift-left v s) s)))
+(defn- int-n? [^long v ^long n] (= v (sext v n)))
+(defn- bits ^long [^long v ^long hi ^long lo] (bit-and (unsigned-bit-shift-right v lo) (dec (bit-shift-left 1 (inc (- hi lo))))))
+(defn- r16 ^long [^bytes b ^long at] (bit-or (bit-and (long (aget b at)) 0xff) (bit-shift-left (bit-and (long (aget b (inc at))) 0xff) 8)))
+(defn- r32 ^long [^bytes b ^long at] (bit-or (r16 b at) (bit-shift-left (r16 b (+ at 2)) 16)))
+(defn- r64 ^long [^bytes b ^long at] (bit-or (r32 b at) (bit-shift-left (r32 b (+ at 4)) 32)))
+(defn- w! [^bytes b ^long at ^long v ^long n] (dotimes [i n] (aset-byte b (+ at i) (unchecked-byte (unsigned-bit-shift-right v (* 8 i))))))
+(defn- hi20 ^long [^long v] (bit-and (unsigned-bit-shift-right (bit-and (+ v 0x800) 0xffffffff) 12) 0xfffff))
+(defn- lo12 ^long [^long v] (bit-and v 4095))
+(defn- itype ^long [op rd rs1 imm] (bit-and (bit-or (long op) (bit-shift-left (long rd) 7) (bit-shift-left (long rs1) 15) (bit-shift-left (long imm) 20)) 0xffffffff))
+(defn- utype ^long [op rd imm] (bit-and (bit-or (long op) (bit-shift-left (long rd) 7) (bit-shift-left (long imm) 12)) 0xffffffff))
+(defn- set-lo12-i ^long [^long insn ^long imm] (bit-and (bit-or (bit-and insn 0xfffff) (bit-shift-left imm 20)) 0xffffffff))
+(defn- set-lo12-s ^long [^long insn ^long imm]
+  (bit-or (bit-and insn 0x1fff07f) (bit-shift-left (bits imm 11 5) 25) (bit-shift-left (bits imm 4 0) 7)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the expressions (RISCV::scanSectionImpl's RelExpr by type) and the target's value (getRelocTargetVA)
+
+(defn expr-of
+  "The RelExpr lld's scan gives a relocation type in a static executable."
+  [^long t]
+  (case t
+    (1 2 26 27 28) :abs
+    (16 17 23 44 45 57) :pc
+    (18 19 59) :plt-pc
+    (24 25) :pc-indirect
+    (20 41) :got-pc
+    21 :got-pc
+    (29 30 31) :tprel
+    (62 63 64 65) :tprel
+    (33 34 35 36 52 53 54 55 56 37 38 39 40) :add
+    (60 61) :leb
+    (0 32 43 51) :none
+    :unknown))
+
+(defn- undef-weak? [ctx ref]
+  (let [[k a] ref]
+    (and (= k :global) (let [g ((:gsym ctx) a)] (and (= :undef (:state g)) (:weak g))))))
+
+(defn- defined-in
+  "A symbol reference's place: [FILE SECTION VALUE] for a symbol in a section, else nil."
+  [ctx ref]
+  (let [[k a b] ref]
+    (if (= k :local)
+      (let [s ((:sym ctx) a b) sh (long (:shndx s))] (when (< 0 sh 0xff00) [a sh (long (:value s))]))
+      (let [g ((:gsym ctx) a)]
+        (when (and (= :defined (:state g)) (not (:defsym g)))
+          (let [s (:sym g) sh (long (:shndx s))] (when (< 0 sh 0xff00) [(:file g) sh (long (:value s))])))))))
+
+(declare target-value)
+
+(defn- hi-reloc
+  "getPCRelHi20: the %pcrel_hi relocation a %pcrel_lo's label (its symbol plus addend) points to in the same section, or nil
+  with an error."
+  [ctx r ref fi i err!]
+  (let [[dfi dsh dv] (defined-in ctx ref)]
+    (cond
+      (nil? dfi) (do (err! (str "R_RISCV_PCREL_LO12 relocation points to an absolute symbol: " (second ref))) nil)
+      (not (and (= dfi fi) (= dsh i)))
+      (do (err! (str "R_RISCV_PCREL_LO12 relocation points to a symbol '" (if (= :local (first ref)) (:name ((:sym ctx) (second ref) (nth ref 2))) (second ref))
+                     "' in a different section '" ((:sec-name ctx) dfi dsh) "'")) nil)
+      :else
+      (let [off (+ (long dv) (long (:addend r)))
+            h (first (filter #(and (= off (long (:offset %))) (#{20 21 22 23} (long (or (:orig %) (:type %))))) ((:relocs ctx) fi i)))]
+        (if h
+          [h (+ (long ((:sec-va ctx) fi i)) (long dv))]
+          (do (err! (str "R_RISCV_PCREL_LO12 relocation points to " ((:sec-name ctx) fi i) "+0x" (Long/toHexString (long dv))
+                         " without an associated R_RISCV_PCREL_HI20 relocation")) nil))))))
+
+(defn target-value
+  "getRelocTargetVA: the value the relocation `r` (its original type's expression) puts at P, its reference `ref`."
+  [ctx r ref ^long p fi i err!]
+  (let [t (long (or (:orig r) (:type r))) a (long (:addend r))]
+    (case (expr-of t)
+      :abs (long ((:target-va ctx) ref a))
+      :add (long ((:target-va ctx) ref a))
+      (:pc :plt-pc) (if (undef-weak? ctx ref)
+                      (- (+ (if (#{16 17 18 19 44 45 59} t) p 0) a) p)
+                      (- (long ((:target-va ctx) ref a)) p))
+      :got-pc (- (+ (long ((:got-va ctx) ref)) a) p)
+      :tprel (if (and (= :local (first ref)) (not= elf/STT_TLS (:type ((:sym ctx) (second ref) (nth ref 2)))))
+               (+ 0 a)
+               (if (and (= :global (first ref)) (let [g ((:gsym ctx) (second ref))] (and g (not= elf/STT_TLS (:type (:sym g))))))
+                 (+ 0 a)
+                 (+ (long ((:tp-off ctx) ((:sym-va ctx) ref 0))) a)))
+      :pc-indirect (if-let [[h label-va] (hi-reloc ctx r ref fi i err!)]
+                     (target-value ctx h ((:symref ctx) fi (:sym h)) label-va fi i err!)
+                     0)
+      0)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; relocate (RISCV::relocate, relocateAlloc's TLSDESC and ULEB128 pairs)
+
+(defn- location
+  "InputSectionBase::getLocation: FILE:(SECTION+0xOFF), or FILE:(function F: SECTION+0xOFF) inside a function's symbol."
+  [ctx fi i ^long off]
+  (let [syms (:symbols-of ctx)
+        f (when syms (first (filter #(and (= elf/STT_FUNC (:type %)) (= (long i) (long (:shndx %)))
+                                          (<= (long (:value %)) off) (< off (+ (long (:value %)) (long (:size %)))))
+                                    (syms fi))))
+        so (str ((:sec-name ctx) fi i) "+0x" (Long/toHexString off) ")")]
+    (str ((:path ctx) fi) ":(" (if f (str "function " (:name f) ": " so) so))))
+
+(defn apply!
+  "One relocation applied into the output section's bytes `b` at `at` (P its address), as relocateAlloc and relocate do;
+  errors (lld's words) gathered into the context's :errors."
+  [ctx ^bytes b ^long at ^long p r ref fi i]
+  (let [t (long (:type r))
+        tname (reloc-name (or (:orig r) t))
+        sym-text (fn [] (let [[k x y] ref]
+                          (if (= k :local)
+                            (let [s ((:sym ctx) x y)]
+                              (if (= elf/STT_SECTION (:type s)) (str "; references section '" ((:sec-name ctx) x (:shndx s)) "'")
+                                  (str "; references '" (:name s) "'")))
+                            (str "; references '" x "'"))))
+        here (fn [] (str (location ctx fi i (:offset r)) ": "))
+        err! (fn [^String m] (.add ^java.util.ArrayList (:errors ctx) (str (here) m)))
+        range! (fn [^long v ^long n] (when-not (int-n? v n)
+                                       (err! (str "relocation " tname " out of range: " v " is not in [" (- (bit-shift-left 1 (dec n))) ", "
+                                                  (dec (bit-shift-left 1 (dec n))) "]" (sym-text)))))
+        align! (fn [^long v ^long n] (when-not (zero? (bit-and v (dec n)))
+                                       (err! (str "improper alignment for relocation " tname ": 0x" (str/upper-case (Long/toHexString v))
+                                                  " is not aligned to " n " bytes"))))]
+    (if (#{0 43 51 32} t)
+      nil
+      (let [v (long (target-value ctx r ref p fi i err!))]
+        (case t
+          1 (w! b at v 4)
+          2 (w! b at v 8)
+          44 (do (range! v 9) (align! v 2)
+                 (w! b at (bit-or (bit-and (r16 b at) 0xE383) (bit-shift-left (bits v 8 8) 12) (bit-shift-left (bits v 4 3) 10)
+                                  (bit-shift-left (bits v 7 6) 5) (bit-shift-left (bits v 2 1) 3) (bit-shift-left (bits v 5 5) 2)) 2))
+          45 (do (range! v 12) (align! v 2)
+                 (w! b at (bit-or (bit-and (r16 b at) 0xE003) (bit-shift-left (bits v 11 11) 12) (bit-shift-left (bits v 4 4) 11)
+                                  (bit-shift-left (bits v 9 8) 9) (bit-shift-left (bits v 10 10) 8) (bit-shift-left (bits v 6 6) 7)
+                                  (bit-shift-left (bits v 7 7) 6) (bit-shift-left (bits v 3 1) 3) (bit-shift-left (bits v 5 5) 2)) 2))
+          17 (do (range! v 21) (align! v 2)
+                 (w! b at (bit-or (bit-and (r32 b at) 0xFFF) (bit-shift-left (bits v 20 20) 31) (bit-shift-left (bits v 10 1) 21)
+                                  (bit-shift-left (bits v 11 11) 20) (bit-shift-left (bits v 19 12) 12)) 4))
+          16 (do (range! v 13) (align! v 2)
+                 (w! b at (bit-or (bit-and (r32 b at) 0x1FFF07F) (bit-shift-left (bits v 12 12) 31) (bit-shift-left (bits v 10 5) 25)
+                                  (bit-shift-left (bits v 4 1) 8) (bit-shift-left (bits v 11 11) 7)) 4))
+          (18 19) (let [hi (bit-shift-right (+ v 0x800) 12)]
+                    (if (int-n? hi 20)
+                      (do (w! b at (bit-or (bit-and (r32 b at) 0xFFF) (bit-and (+ v 0x800) 0xFFFFF000)) 4)
+                          (w! b (+ at 4) (set-lo12-i (r32 b (+ at 4)) (bit-and (- v (bit-shift-left (bit-shift-right (+ v 0x800) 12) 12)) 0xfff)) 4))
+                      (range! hi 20)))
+          (20 23 62 22 21 29 26) (let [hi (+ v 0x800)]
+                                   (range! (bit-shift-right hi 12) 20)
+                                   (w! b at (bit-or (bit-and (r32 b at) 0xFFF) (bit-and hi 0xFFFFF000)) 4))
+          (24 63 64 30 27) (w! b at (set-lo12-i (r32 b at) (bit-and (- v (bit-shift-left (bit-shift-right (+ v 0x800) 12) 12)) 0xfff)) 4)
+          (25 31 28) (w! b at (set-lo12-s (r32 b at) (- v (bit-shift-left (bit-shift-right (+ v 0x800) 12) 12))) 4)
+          (258 259) (do (range! v 12)
+                        (let [insn (bit-and (r32 b at) (bit-not (bit-shift-left 31 15)))]
+                          (w! b at (if (= t 258) (set-lo12-i insn (bit-and v 0xfff)) (set-lo12-s insn v)) 4)))
+          (256 257) (let [d (- v (long ((:gp ctx))))]
+                      (range! d 12)
+                      (let [insn (bit-or (bit-and (r32 b at) (bit-not (bit-shift-left 31 15))) (bit-shift-left 3 15))]
+                        (w! b at (if (= t 256) (set-lo12-i insn (bit-and d 0xfff)) (set-lo12-s insn d)) 4)))
+          33 (aset-byte b at (unchecked-byte (+ (aget b at) v)))
+          34 (w! b at (+ (r16 b at) v) 2)
+          35 (w! b at (+ (r32 b at) v) 4)
+          36 (w! b at (+ (r64 b at) v) 8)
+          52 (let [x (bit-and (long (aget b at)) 0xff)] (aset-byte b at (unchecked-byte (bit-or (bit-and x 0xc0) (bit-and (- (bit-and x 0x3f) v) 0x3f)))))
+          37 (aset-byte b at (unchecked-byte (- (aget b at) v)))
+          38 (w! b at (- (r16 b at) v) 2)
+          39 (w! b at (- (r32 b at) v) 4)
+          40 (w! b at (- (r64 b at) v) 8)
+          53 (let [x (bit-and (long (aget b at)) 0xff)] (aset-byte b at (unchecked-byte (bit-or (bit-and x 0xc0) (bit-and v 0x3f)))))
+          54 (aset-byte b at (unchecked-byte v))
+          55 (w! b at v 2)
+          (56 57 59 41) (do (range! v 32) (w! b at v 4))
+          9 (w! b at (- v 0x800) 8)
+          8 (w! b at (- v 0x800) 4)
+          ;; the TLSDESC sequence to local exec (tlsdescToLe; the relaxed forms are written by finalizeRelax's writes)
+          65 (if (int-n? v 12) (w! b at (itype 0x13 10 0 (bit-and v 0xfff)) 4) (w! b at (itype 0x13 10 10 (lo12 v)) 4))
+          ;; a SET_ULEB128 and its SUB_ULEB128 at the same offset: their difference over the ULEB128's bytes (overwriteULEB128)
+          60 (let [nx (first (filter #(and (= (long (:offset %)) (long (:offset r))) (= 61 (long (:type %)))) ((:relocs ctx) fi i)))]
+               (if-not nx
+                 (err! "R_RISCV_SET_ULEB128 not paired with R_RISCV_SUB_ULEB128")
+                 (let [d (- v (long ((:target-va ctx) ((:symref ctx) fi (:sym nx)) (:addend nx))))
+                       n (loop [k 0] (if (bit-test (long (aget b (+ at k))) 7) (recur (inc k)) (inc k)))]
+                   (loop [k 0 x d]
+                     (when (< k n)
+                       (aset-byte b (+ at k) (unchecked-byte (bit-or (bit-and x 0x7f) (if (< k (dec n)) 0x80 0))))
+                       (recur (inc k) (unsigned-bit-shift-right x 7))))
+                   (when-not (zero? (unsigned-bit-shift-right d (* 7 n)))
+                     (err! (str "ULEB128 value " d " exceeds available space" (str/replace (sym-text) "; references" "; references")))))))
+          61 nil
+          (.add ^java.util.ArrayList (:errors ctx) (str (here) "unsupported relocation " tname)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; e_flags (calcEFlags)
+
+(defn eflags
+  "The output's e_flags: the first object's, RVC if any object has it; a float ABI or RVE that differs is an error."
+  [files]
+  (if (empty? files)
+    0
+    (let [[p0 h0] (first files) target (long (:flags h0))]
+      (reduce (fn [^long acc [p h]]
+                (let [f (long (:flags h))]
+                  (when-not (= (bit-and f EF_RISCV_FLOAT_ABI) (bit-and target EF_RISCV_FLOAT_ABI))
+                    (throw (ex-info (str p ": cannot link object files with different floating-point ABI from " p0) {:link/error (str p ": cannot link object files with different floating-point ABI from " p0)})))
+                  (when-not (= (bit-and f EF_RISCV_RVE) (bit-and target EF_RISCV_RVE))
+                    (throw (ex-info (str p ": cannot link object files with different EF_RISCV_RVE") {:link/error (str p ": cannot link object files with different EF_RISCV_RVE")})))
+                  (bit-or acc (bit-and f EF_RISCV_RVC))))
+              target files))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the relaxation (initSymbolAnchors, relaxCall, relaxTlsLe, relaxHi20Lo12, relax, relaxOnce, finalizeRelax)
+
+(defn- prepare
+  "An object as RISCV::scanSection leaves its relocations: sorted by offset (stably) in each section; without relaxation
+  (`no-relax`) R_RISCV_RELAX and R_RISCV_TPREL_ADD dropped."
+  [o no-relax]
+  (let [rs (if no-relax (remove #(#{32 51} (long (:type %))) (:relocs o)) (:relocs o))]
+    (assoc o :relocs (vec (mapcat (fn [[_ v]] (sort-by :offset v)) (group-by :target rs))))))
+
+(defn- exec? [s] (and (pos? (bit-and (long (:flags s)) elf/SHF_EXECINSTR)) (pos? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
+
+(defn- pow2-ceil ^long [^long x] (loop [p 1] (if (>= p x) p (recur (* 2 p)))))
+
+(defn- relaxable? [rs ^long k] (and (< (inc k) (count rs)) (= 51 (long (:type (nth rs (inc k)))))))
+
+(defn- relax-pass
+  "One pass of `relax` over every executable section with relocations: the cumulative deltas, the new types and the writes
+  ({[FILE SECTION] {:deltas long[] :types {K TYPE} :writes {K WORD}}}), the anchored symbols' values and sizes moved in `vals`
+  and `sizes` as lld moves them. True when a delta changed."
+  [st objs L opts ^long pass]
+  (let [changed (volatile! false)
+        rv64? true
+        gp (when (:relax-gp opts) (when-let [g ((:gsym L) "__global_pointer$")] (when g ((:global L) "__global_pointer$"))))
+        {:keys [vals sizes anchors]} st]
+    (doseq [[[fi i :as k] {:keys [^longs deltas] :as ss}] (:secs st)]
+      (let [o (nth objs fi) rs (:rels ss) ^bytes d (:data (nth (:sections o) i))
+            sec-addr (long ((:local L) fi i 0))
+            ^longs vs (get vals fi) ^longs zs (get sizes fi)
+            rvc (pos? (bit-and (long (get-in o [:header :flags])) EF_RISCV_RVC))
+            ;; a symbol's address now: its section's (the layout's) plus its value now, for a symbol in a relaxed section
+            va (fn [rf ^long a]
+                 (let [[kind x y] rf
+                       [sfi ssi] (if (= kind :local) [x y]
+                                     (let [g ((:gsym L) x)]
+                                       (when (and (= :defined (:state g)) (not (:defsym g))) [(:file g) (:index (:sym g))])))
+                       s (when sfi (nth (:symbols (nth objs sfi)) ssi))
+                       sh (when s (long (:shndx s)))]
+                   (if (and s (not= elf/STT_SECTION (:type s)) (contains? (:secs st) [sfi sh]))
+                     (+ (long ((:local L) sfi sh 0)) (aget ^longs (get vals sfi) (long ssi)) a)
+                     (if (and s (= elf/STT_SECTION (:type s)))
+                       (long ((:sym-va L) rf a))
+                       (+ (long ((:sym-va L) rf 0)) a)))))
+            symref (fn [si] (let [s (nth (:symbols o) si)] (if (= elf/STB_LOCAL (:bind s)) [:local fi si] [:global (:name s)])))
+            types (java.util.HashMap.) writes (java.util.HashMap.)
+            sa (volatile! (get anchors k))
+            move! (fn [^long upto ^long delta]
+                    (loop []
+                      (when-let [an (first @sa)]
+                        (when (<= (long (:off an)) upto)
+                          (let [^longs vv (get vals (:fi an)) ^longs zz (get sizes (:fi an))]
+                            (if (:end an)
+                              (aset zz (long (:si an)) (- (long (:off an)) delta (aget vv (long (:si an)))))
+                              (aset vv (long (:si an)) (- (long (:off an)) delta))))
+                          (vswap! sa rest)
+                          (recur)))))
+            tls (volatile! [false false])]
+        (loop [kk 0 delta 0]
+          (if (< kk (count rs))
+            (let [r (nth rs kk) t (long (:type r)) off (long (:offset r)) a (long (:addend r))
+                  loc (- (+ sec-addr off) delta)
+                  cur (aget deltas kk)
+                  remove
+                  (case t
+                    43 (let [next-loc (+ loc a) al (pow2-ceil (+ a 2))
+                             rm (- next-loc (bit-and (+ loc al -1) (- al)))]
+                         (if (neg? rm)
+                           (do (.add ^java.util.ArrayList (:errors st)
+                                     (str "insufficient padding bytes for R_RISCV_ALIGN: " a " bytes available for requested alignment of " al " bytes"))
+                               0)
+                           rm))
+                    (18 19) (if-not (relaxable? rs kk)
+                              0
+                              (let [lim (if (< pass 4) 6 (- cur delta))
+                                    rd (bits (r32 d (+ off 4)) 11 7)
+                                    disp (- (long (va (symref (:sym r)) a)) loc)]
+                                (cond (and (>= lim 6) rvc (int-n? disp 12) (= rd 0)) (do (.put types kk 45) (.put writes kk 0xa001) 6)
+                                      (and (>= lim 4) (int-n? disp 21)) (do (.put types kk 17) (.put writes kk (bit-or 0x6f (bit-shift-left rd 7))) 4)
+                                      :else 0)))
+                    (29 32 30 31) (if-not (relaxable? rs kk)
+                                    0
+                                    (let [v (long (va (symref (:sym r)) a))]
+                                      (if-not (zero? (hi20 v))
+                                        0
+                                        (let [insn (r32 d off)]
+                                          (case t
+                                            (29 32) (do (.put types kk 51) 4)
+                                            30 (do (.put types kk 1)
+                                                   (.put writes kk (set-lo12-i (bit-or (bit-and insn (bit-not (bit-shift-left 31 15))) (bit-shift-left 4 15)) (bit-and v 0xfff))) 0)
+                                            31 (do (.put types kk 1)
+                                                   (.put writes kk (set-lo12-s (bit-or (bit-and insn (bit-not (bit-shift-left 31 15))) (bit-shift-left 4 15)) v)) 0))))))
+                    (26 27 28) (if-not (relaxable? rs kk)
+                                 0
+                                 (let [v (long (va (symref (:sym r)) a))]
+                                   (cond
+                                     (int-n? v 12) (case t 26 (do (.put types kk 51) 4) 27 (do (.put types kk X0REL_I) 0) 28 (do (.put types kk X0REL_S) 0))
+                                     (and gp (int-n? (- v (long gp)) 12)) (case t 26 (do (.put types kk 51) 4) 27 (do (.put types kk GPREL_I) 0) 28 (do (.put types kk GPREL_S) 0))
+                                     :else 0)))
+                    62 (let [rx (relaxable? rs kk)
+                             v (long (va (symref (:sym r)) a))]
+                         (vreset! tls [rx (and rx (zero? (hi20 v)))])
+                         (if rx 4 0))
+                    63 (if (first @tls) 4 0)
+                    64 (if (second @tls) 4 0)
+                    0)]
+              (move! off delta)
+              (let [nd (+ delta (long remove))]
+                (when (not= nd cur) (aset deltas kk nd) (vreset! changed true))
+                (recur (inc kk) nd)))
+            (do (move! Long/MAX_VALUE delta)
+                (vreset! (:dropped ss) delta))))
+        (vreset! (:types ss) (into {} types))
+        (vreset! (:writes ss) (into {} writes))))
+    @changed))
+
+(defn- finalize-section
+  "finalizeRelax for one section: its bytes with the deleted bytes gone, NOPs rewritten where an alignment cuts one, the
+  shortened instructions written; its relocations moved by the deltas before them and retyped (:orig the original type)."
+  [^bytes old rs ^longs deltas types writes]
+  (let [n (count rs)
+        out (java.io.ByteArrayOutputStream.)
+        w (fn [^long v ^long k] (dotimes [j k] (.write out (int (bit-and (unsigned-bit-shift-right v (* 8 j)) 0xff)))))]
+    (loop [kk 0 off 0 delta 0]
+      (if (< kk n)
+        (let [r (nth rs kk) remove (- (aget deltas kk) delta) nt (get types kk)]
+          (if (and (zero? remove) (nil? nt))
+            (recur (inc kk) off (aget deltas kk))
+            (let [ro (long (:offset r))]
+              (.write out old (int off) (int (- ro off)))
+              (let [skip (cond
+                           (= 43 (long (:type r)))
+                           (let [a (long (:addend r))]
+                             (if (or (pos? (rem remove 4)) (pos? (rem a 4)))
+                               (let [sk (- a remove)]
+                                 (loop [j 0] (if (<= (+ j 4) sk) (do (w 0x13 4) (recur (+ j 4))) (when (not= j sk) (w 1 2))))
+                                 sk)
+                               0))
+                           (nil? nt) 0
+                           (#{GPREL_I GPREL_S X0REL_I X0REL_S 51} nt) 0
+                           (= nt 45) (do (w (get writes kk) 2) 2)
+                           (= nt 17) (do (w (get writes kk) 4) 4)
+                           (= nt 1) (do (w (get writes kk) 4) 4)
+                           :else 0)]
+                (recur (inc kk) (+ ro skip remove) (aget deltas kk))))))
+        (.write out old (int off) (int (- (alength old) off)))))
+    (let [rels (loop [kk 0 acc [] delta 0]
+                 (if (>= kk n)
+                   acc
+                   (let [cur (long (:offset (nth rs kk)))
+                         grp (take-while #(= cur (long (:offset (nth rs %)))) (range kk n))
+                         acc (into acc (for [j grp :let [r (nth rs j) nt (get types j)]]
+                                         (cond-> (assoc r :offset (- cur delta))
+                                           nt (assoc :type (if (= nt 1) 0 nt) :orig (:type r)))))
+                         last (long (last grp))]
+                     (recur (inc last) acc (aget deltas last)))))]
+      [(.toByteArray out) rels])))
+
+(defn- objects-now
+  "The objects with the relaxed sections' sizes (and, when `final`, their bytes and relocations) and the symbols' values
+  and sizes as the passes left them."
+  [objs st final]
+  (vec (for [[fi o] (map-indexed vector objs)]
+         (let [^longs vs (get-in st [:vals fi]) ^longs zs (get-in st [:sizes fi])
+               fin (when final (into {} (for [[[f i] ss] (:secs st) :when (= f fi)]
+                                          [i (finalize-section (:data (nth (:sections o) i)) (:rels ss) (:deltas ss) @(:types ss) @(:writes ss))])))
+               secs (vec (for [s (:sections o)]
+                           (if-let [ss (get (:secs st) [fi (:index s)])]
+                             (let [nsz (- (long (:size s)) (long @(:dropped ss)))]
+                               (if-let [[b] (get fin (:index s))]
+                                 (assoc s :data b :size (alength ^bytes b))
+                                 (assoc s :data (java.util.Arrays/copyOf ^bytes (:data s) (int nsz)) :size nsz)))
+                             s)))
+               relocs (if final
+                        (vec (concat (remove #(contains? fin (:target %)) (:relocs o))
+                                     (mapcat (fn [[_ [_ rels]]] rels) fin)))
+                        (:relocs o))]
+           (assoc o :sections secs :relocs relocs
+                  :symbols (vec (map-indexed (fn [si s] (assoc s :value (aget vs (int si)) :size (aget zs (int si)))) (:symbols o))))))))
+
+(declare link*)
+
+(defn link
+  "The static executable of the objects `inputs` ([PATH BYTES]...) for riscv64, relaxed unless :no-relax: arbace.asm.link's
+  result ({:bytes} or {:error} or {:unsupported})."
+  [inputs & [opts]]
+  (try (link* inputs opts)
+       (catch arbace.lang.ExceptionInfo ex
+         (let [d (ex-data ex)]
+           (cond (:link/unsupported d) {:unsupported (:link/unsupported d) :what (.getMessage ex)}
+                 (:link/error d) {:error (:link/error d)}
+                 :else (throw ex))))))
+
+(defn- link*
+  [inputs opts]
+  (binding [link/*arch* link/riscv64]
+    (let [opts (or opts {})
+          read1 (fn [[p b]] (try (prepare (if (map? b) b (elf/read-object b)) (:no-relax opts)) (catch Exception _ nil)))
+          objs (mapv read1 inputs)]
+      (if (some nil? objs)
+        (link/link inputs opts)
+        (let [paths (mapv first inputs)
+              ;; an object compiled for split stacks (a .note.GNU-split-stack section): the target has none (Target.cpp)
+              _ (when (some (fn [o] (some #(= ".note.GNU-split-stack" (:name %)) (:sections o))) objs)
+                  (throw (ex-info "target doesn't support split stacks" {:link/error "target doesn't support split stacks"})))
+              secs (into {} (for [[fi o] (map-indexed vector objs)
+                                  [i rs] (group-by :target (:relocs o))
+                                  :when (exec? (nth (:sections o) i))]
+                              [[fi i] {:rels (vec rs) :deltas (long-array (count rs)) :types (volatile! {}) :writes (volatile! {})
+                                       :dropped (volatile! 0)}]))
+              st {:secs secs :errors (java.util.ArrayList.)
+                  :vals (into {} (for [[fi o] (map-indexed vector objs)] [fi (long-array (map :value (:symbols o)))]))
+                  :sizes (into {} (for [[fi o] (map-indexed vector objs)] [fi (long-array (map :size (:symbols o)))]))}
+              with (fn [os] (mapv vector paths os))]
+          (if (empty? secs)
+            (link/link (with objs) opts)
+            (let [L0 (link/link (with objs) (assoc opts :probe true :layout true))]
+              (if-not (:layout L0)
+                L0
+                (let [;; the anchors: each symbol a file defines in a relaxed section (the prevailing copy of a global), its
+                      ;; start and its end, by offset, a start before an end at the same offset
+                      gs (:gsym (:layout L0))
+                      st (assoc st :anchors
+                                (into {} (for [[k v] (group-by :sec
+                                                               (for [[fi o] (map-indexed vector objs)
+                                                                     [si s] (map-indexed vector (:symbols o))
+                                                                     :when (and (pos? (long si)) (contains? secs [fi (:shndx s)])
+                                                                                (or (= elf/STB_LOCAL (:bind s))
+                                                                                    (let [g (gs (:name s))] (and g (= fi (:file g)) (= si (:index (:sym g)))))))
+                                                                     e [false true]]
+                                                                 {:sec [fi (:shndx s)] :fi fi :si si :end e
+                                                                  :off (+ (long (:value s)) (if e (long (:size s)) 0))}))]
+                                           [k (sort-by (juxt :off #(if (:end %) 1 0)) v)])))]
+                  (loop [pass 0 L (:layout L0)]
+                    (let [changed (relax-pass st objs L opts pass)]
+                      (cond
+                        (pos? (.size ^java.util.ArrayList (:errors st))) {:error (str/join "\n" (:errors st))}
+                        (and changed (>= pass 29)) {:error "address assignment did not converge"}
+                        changed (let [Lk (link/link (with (objects-now objs st false)) (assoc opts :probe true :layout true))]
+                                  (if (:layout Lk) (recur (inc pass) (:layout Lk)) Lk))
+                        :else (link/link (with (objects-now objs st true)) (dissoc opts :probe))))))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; ld.lld's command line (the options lld's riscv tests use)
+
+(defn parse-args
+  "ld.lld's arguments: {:out :inputs [...] :opts {...}} or {:unsupported CLASS :what TEXT} for an option not built."
+  [args]
+  (loop [as (seq args) m {:inputs [] :opts {}}]
+    (if-not as
+      m
+      (let [[a b] as
+            two (fn [m] [(nnext as) m])
+            one (fn [m] [(next as) m])
+            uns (fn [cls] {:unsupported cls :what (str "ld.lld " a)})
+            defsym (fn [m ^String x] (let [[n e] (str/split x #"=" 2)] (update-in m [:opts :defsym] (fnil conj []) [n e])))
+            step
+            (cond
+              (= a "-o") (two (assoc m :out b))
+              (str/starts-with? a "-o") (one (assoc m :out (subs a 2)))
+              (#{"--defsym" "-defsym"} a) (two (defsym m b))
+              (re-matches #"--?defsym=.*" a) (one (defsym m (second (str/split a #"=" 2))))
+              (re-matches #"-T(text|data|bss)=.*" a) (let [[_ x v] (re-matches #"-T(text|data|bss)=(.*)" a)] (one (assoc-in m [:opts :section-start (str "." x)] (Long/decode v))))
+              (#{"-Ttext" "-Tdata" "-Tbss"} a) (two (assoc-in m [:opts :section-start (str "." (subs a 2))] (Long/decode b)))
+              (re-matches #"--section-start=.*" a) (let [[_ x v] (re-matches #"--section-start=([^=]+)=(.*)" a)] (one (assoc-in m [:opts :section-start x] (Long/decode v))))
+              (#{"-e" "--entry"} a) (two (assoc-in m [:opts :entry] b))
+              (re-matches #"--entry=.*" a) (one (assoc-in m [:opts :entry] (subs a 8)))
+              (#{"-u" "--undefined"} a) (two (update-in m [:opts :undefined] (fnil conj []) b))
+              (re-matches #"--undefined=.*" a) (one (update-in m [:opts :undefined] (fnil conj []) (subs a 12)))
+              (= a "--no-relax") (one (assoc-in m [:opts :no-relax] true))
+              (= a "--relax") (one m)
+              (= a "--relax-gp") (one (assoc-in m [:opts :relax-gp] true))
+              (#{"--fatal-warnings" "--no-dynamic-linker" "--noinhibit-exec"} a) (one m)
+              (re-matches #"--threads=.*" a) (one m)
+              (= a "-m") (two m)
+              (#{"-shared" "--shared" "-pie" "--pie"} a) (uns :shared)
+              (= a "-soname") (two m)
+              (re-matches #"-soname=.*" a) (one m)
+              (= a "-r") (uns :relocatable)
+              (= a "-T") (uns :linker-script)
+              (= a "--emit-relocs") (uns :emit-relocs)
+              (= a "--gc-sections") (uns :gc-sections)
+              (str/starts-with? a "--wrap") (uns :wrap)
+              (= a "-z") (uns :z-option)
+              (= a "-b") (uns :binary)
+              (str/starts-with? a "--apply-dynamic-relocs") (uns :shared)
+              (= a "--export-dynamic") (uns :shared)
+              (str/starts-with? a "-") (uns :option)
+              (re-find #"\.so$" a) (uns :shared)
+              :else (one (update m :inputs conj a)))]
+        (if (map? step) step (recur (first step) (second step)))))))
+
+(defn link-command
+  "ld.lld's command line linked: {:bytes} or {:error} or {:unsupported :what}."
+  [args]
+  (let [m (parse-args args)]
+    (if (:unsupported m)
+      m
+      (link (vec (for [p (:inputs m)] [p (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String p)))])) (:opts m)))))
+
+(defn -main
+  "link ARGS...: ld.lld's command line (-o OUT among them); the executable written, else the error (exit 1)."
+  [verb & args]
+  (case verb
+    "link" (let [m (parse-args args) r (link-command args)]
+             (if-let [bs (:bytes r)]
+               (java.nio.file.Files/write (.toPath (java.io.File. ^String (:out m))) ^bytes bs ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))
+               (do (binding [*out* *err*]
+                     (println (if (:error r) (str/join "\n" (map #(str "ld.lld: error: " %) (str/split-lines (:error r))))
+                                  (str "ld.lld: unsupported (" (name (:unsupported r)) "): " (:what r)))))
+                   (System/exit 1)))))
+  (shutdown-agents))
