@@ -29824,3 +29824,42 @@ copied (LICENSE.md, doc/ARBACE.md).
 - **Not done**: the vendor extensions, the object-level errors and fixups (RV5; the table needs the instructions' format for the fixup
   kinds), the RVV overlap constraints, the Y base, spell suggestions, the errors' columns, the cross-check with Go's agreed words (RV4),
   a gate step (RV9). `cells.edn` and `crops.edn` untouched (RVS2 (a)); no key moves (`test/gate/gate-key-crops-test.bash` passes).
+## 2026-12-02 — RISC-V RV4: the decoder from the table, the canonical printer and the cross-check against riscv64asm (branch asm-rv4-1202)
+
+The user's day plan (RVS21 (b)): RV4 on `asm-rv4-1202` from `mac/asm-rv-1202` `153f7cecc` (RV0-RV2), merged with `7641b73b8` (RV3 and
+RV4's Go side) for the cross-check. doc/asm/RISCV64-SURVEY.md, "As built: RV4", holds the whole account.
+
+- **Sources read** (llvm-project 23.1.5, `test/asm/corpora.edn`'s `:llvmorg-23.1.5`, the tarball in the main checkout's `.tmp/llvm/`,
+  parts extracted into the worktree's `.tmp/llvm/` for reading; Apache-2.0 WITH LLVM-exception, already in LICENSE.md):
+  `llvm/lib/Target/RISCV/Disassembler/RISCVDisassembler.cpp`, `MCTargetDesc/RISCVInstPrinter.cpp`, `RISCVBaseInfo.{h,cpp}`,
+  `RISCVMCTargetDesc.cpp` (updateCZceFeatureImplications), `llvm/utils/TableGen/{DecoderEmitter,AsmWriterEmitter,CompressInstEmitter}.cpp`,
+  `Common/InstructionEncoding.cpp`, `llvm/lib/MC/MCInstPrinter.cpp`, `llvm/lib/TargetParser/RISCVTargetParser.cpp`. Written again in
+  Arbace over RV2's table, nothing vendored.
+- **Built**: `arbace.asm.riscv64.decode` (getInstruction's lengths, the decoder tables in RISCVDisassembler.cpp's order under their
+  feature groups, the more specific encoding first, the operand decoders; -triple, -mattr, -mcpu as features),
+  `arbace.asm.riscv64.print` (uncompress, aliases by priority with AsmWriterEmitter's conditions, the print methods; -M no-aliases,
+  numeric, emit-x8-as-fp; hex immediates; --cdis's colours), `arbace.asm.riscv64.decode-check` (`bin/repr-asm --arch riscv64 decode`,
+  `decode-check`, `decode-cross`; three Makefile targets).
+- **Results**: Disassembler/RISCV, 8,216 of 8,258 CHECK lines met over its 4,083 byte strings (all of them; the survey's 1,565 was a
+  heuristic count), the 42 left the four tests that assemble first (`:assembler`, RV3/RV5); MC/RISCV's stated encodings, 10,237 of 10,520
+  met against the texts their runs state (standard files 7,292 of 7,553, vendor files 2,945 of 2,967, RVS4 (a)), the rest classed
+  `:fixup` 111, `:insn` 107, `:same-bits` 24, `:option-state` 21, `:reloc-text` 15, `:no-text` 5; none failing; five negative controls.
+  Records `test/asm/decode-results-riscv64.edn`, classes `divergences-decode-riscv64.edn`, controls `controls-decode-riscv64.txt`.
+- **The cross-check** (RVS8 (a)): the same 11,557 cases decoded by riscv64asm through the rvgo driver (built in the worktree with
+  `GOMAXPROCS=4 REPR_GO_JOBS=2`, 1.2 GiB): dis 2,920 agree, 960 operands spelled otherwise, 160 Arbace only, 34 both undecoded, 5
+  mnemonics, 4 Go only; enc 2,653 agree, 2,192 vendor, 1,221 Arbace only (extensions riscv64asm lacks), 846 operands, 377 RV32-only,
+  151 mnemonics, 19 Go only, 15 both undecoded. Data, not a verdict: `test/asm/decode-cross-riscv64.edn`.
+- **Decisions and alternatives**: the six operand types whose field is a constant are a list in the decoder (the table's runs hold
+  variable bits only), rather than regenerating RV2's table with the constants, which RV3 changes beside; the operands'
+  MCOperandPredicates (C++) read from the operand types' names (`imm-ok?`), needed by `qc.pcoredump` and `sf.vsettnt`, rather than
+  porting each predicate's C++; the encodings' texts taken from the run that states the encoding (the parser's MCInst printed by the same
+  printer), with llvm-objdump's runs only as a fallback, since their addresses and relocations need RV5's objects; the decode check
+  judged in Arbace by amd64's FileCheck subset. The RV32/RV64 and vendor differences with riscv64asm are classed by the instruction's
+  predicates and namespace rather than hidden.
+- **Keys** (RVS20 (a)): the three namespaces are under `arbace_crop_paths`' `arbace/asm/*`, named in
+  `test/gate/gate-key-crops-test.bash` (PASS); `cells.edn` and `crops.edn` untouched (RVS2 (a)); no gate step (RV9).
+- **A slip**: the first `decode-check` ran `bin/repr-asm`'s `ensure` against `REPR_ASM_SRC` (RV1's worktree's extraction, given as
+  read-only), whose stamp predated RV2's `:riscv-td`: it re-extracted the corpora's 26 member patterns from the pinned tarballs there and rewrote its stamp
+  (the same bytes for the files present; the stamp now the current `corpora.edn`'s). Nothing else of that worktree was touched.
+- **Not built**: the llvm-objdump views of MC/RISCV's object runs (RV5), the decoded instructions read back as RV1's forms, rv64i's
+  decoder (RV7).
