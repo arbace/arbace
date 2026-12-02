@@ -29676,3 +29676,41 @@ tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two l
   read-only; design only, like the RISC-V and JS surveys.
 - **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
   before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
+
+## 2026-12-02 — RISC-V's RV2: the instruction table from LLVM's RISCV.td by Arbace's TableGen
+
+Done on branch `asm-rv2-1202` (from `mac/next` `a8b0a0073`), under the user's day plan (RVS21 (b), RVS1-RVS20 as recommended).
+doc/asm/RISCV64-SURVEY.md, "As built: RV2", has the details.
+- **Source.** `llvm-project-23.1.5.src.tar.xz`'s `llvm/lib/Target/RISCV/*.td` (93 files), at the existing pin `:llvmorg-23.1.5`
+  (SHA-256 `fb50b1ea...`). It is a new `:tables` entry, `:riscv-td`, in `test/asm/corpora.edn`. Nothing was fetched.
+- **Arbace's TableGen** (`arbace/asm/tablegen.ae`, `993ed8481`). RISCV.td needed four additions, each after `llvm/lib/TableGen/TGParser.cpp`
+  and `llvm/docs/TableGen/ProgRef.rst`:
+  - `let append` and `let prepend`;
+  - `!range`'s step;
+  - an identifier resolved where it is written: a class's or def's body fields are invisible to its superclasses' arguments,
+    and every field to a template argument's default;
+  - a dropped class's records registered without their fields.
+
+  amd64's two tables and arm64's table still regenerate byte for byte.
+- **The table** (`5058a7526`). `arbace.asm.riscv64.gen` writes `asm/riscv64/table.edn` (1.08 MB). It holds the instructions with
+  their encodings over 16, 32 or 48 bits, the pseudo-instructions, aliases, compress patterns, operands, registers, predicates,
+  extensions, features, profiles, processors and CSRs.
+  - `bin/repr-asm --arch riscv64 table gen|check` takes about 1 minute at 1.9 GiB.
+  - `table oracle` runs by hand: llvm-tblgen 23.1.6 `-print-records` (10 s, 0.7 GiB), read by `test/asm/table_oracle_riscv64.ae`
+    with six negative controls.
+  - The exit criterion holds: 3,122 instructions, 415 aliases, 147 compress patterns and 268 extensions are equal to llvm-tblgen's.
+    So are 72 pseudo-instructions, 100 other features, 11 profiles, 157 predicates, 399 registers and 579 CSR names: 0 differences.
+  - The aliases and patterns are in llvm-tblgen's creation order, which is also its name order wherever order decides a match.
+  - Three Makefile targets were added.
+- **Alternatives.**
+  - Restricting the include set, the survey's fallback in §17: not needed. Laziness and the dropped vector pseudos keep the load
+    under 2 GiB.
+  - llvm-tblgen's JSON as the oracle: §11's 11.7 GB. `-print-records` is light.
+  - Keeping the lazy evaluator's late resolution and special-casing dag operands: rejected for TGParser's parse-time rule.
+  - Reading RISCVAsmParser.cpp's computed messages into the table, as arm64's literal ones were: left to RV3, which ports them.
+- **Keys and scope.**
+  - No key moved: gate_key, gate_rest_key, arbace_runtime_key and arbace_javac_key are `a8b0a0073`'s, and
+    gate-key-crops-test passes.
+  - Not in `cells.edn` or `crops.edn` (RVS2 (a)), and no gate step: those come at RV9.
+- **Not done in RV2.** The operand predicates and the matcher's messages (RV3). The oracle does not compare the operand types,
+  classes, register-class members or processors.
