@@ -7162,6 +7162,56 @@ Probes before the measure:
 **Left.** Box::leak and Arc's initialize_arcinner are std's instances of alloc's bodies. Their bodies now come from the same
 rule through alloc's export; std's L2 (the main line) confirms them.
 
+### Slice 26c: core's last item; std's "const unevaluated" rows (queue 600c)
+
+**core's last item.**
+- `fmt::builders::{impl#1}::wrap<'slot, 'fmt: 'buf + 'slot>` was refused as "generic (2 parameters)". Its two parameters
+  are early-bound lifetimes.
+- rustc codegens it as an item: requires_monomorphization counts only type and const parameters.
+- f0505fba5 build_run (shared): a def whose body names no type or const parameter is built as an item at erased regions.
+- core is now 278/278 items.
+
+**std's const-unevaluated rows.** These were probed on a copy of q572's lib-unit cache (`lu26s`; q572's cache was not written).
+- Std was built over eight std defs that reach the rows, at q572's std targets.
+- Std and alloc were exported in the copy with four keys added.
+- A unit cut down to the rows was then compared.
+
+The rows and their causes:
+- **Lru::default's `[const { MaybeUninit::uninit() }; N]`**: slice 22c's MaybeUninit rule already covers it. Its body was
+  only wanted (`backtrace_rs-symbolize-gimli-lru-{impl#0}-default-{constant#0}`).
+- **Components::next's `const { !HAS_PREFIXES }`** (a lifetime-generic parent): eval-inline-const-at now reads the constants
+  it names as eval-const-whole does: the interface's value, the local body, else a literal in the module source.
+  - The bool is then known at reprint, and codegen folds the guard's switch: rustc's mono-reachable SwitchInt(const), the
+    prefix arm gone, as in rustc's IR.
+  - Commit d0499f0ff. Key: `path-{impl#20}-next-{constant#0}`.
+- **BufWriter::flush_buf's io::const_error!** (a `&SimpleMessage`): an inline const of a generic item whose exported body names
+  none of the parent's type or const parameters now carries its :inline-def as a non-generic item's, and is evaluated whole.
+  If the export lacks the body, it is wanted.
+  - Commit be1aaab58. Key (alloc): `io-buffered-bufwriter-{impl#1}-flush_buf-{constant#0}`.
+- **TypeId::of::<StringError>** (a struct local to From<String> for Box<dyn Error>'s `from`): tid-adt-fp now finds an ADT
+  among the local items of an impl's method, taking the module's impl whose method declares it.
+  - Commit d47251a78 (mono, shared).
+- **from_raw_os_error's FUNCTIONS** (`&OsFunctions { .., decode_error_kind, is_interrupted }`): CTFE had no ReifyFnPointer
+  cast outside inline-fn-item.
+  - It now points at the function's allocation, its symbol mono's new fn-ptr-symbol (Instance::resolve_for_fn_ptr; a shim or
+    a #[track_caller] item refused).
+  - Commits 446189cb8 (mono) and d7826b7bf (build_run). Key: `io-error-{impl#0}-from_raw_os_error-FUNCTIONS`.
+
+Result on the cut-down unit: 14 of 14 L2 callees and 2 of 2 items equal. Equal now:
+- Lru::default, Components::next, from_raw_os_error, flush_buf, TypeId::of::<StringError>;
+- PathBuf::_push and Path::as_os_str (MAIN_SEPARATOR_STR's chain, already fixed);
+- the reified decode_error_kind and is_interrupted.
+
+**Measure (core and alloc, once).**
+- core L2 937/937 and items **278/278**: wrap is the new row, no other row changed.
+- alloc 379/379 and 28/28.
+- own 6,916.
+- Every control differs as it must.
+
+**Left.** The std build's other const wanted rows are not in this class. `core::unit::IsUnit::IS_UNIT` and
+`PrivateMethods::FALSE/TRUE` are trait associated constants whose wanted name is the trait's item, not the blanket impl's
+(`unit::{impl#0}::IS_UNIT` is generic, its value a TypeId comparison), so no key exports them.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

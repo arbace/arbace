@@ -26836,3 +26836,33 @@ Alternatives considered:
   stability inherited from an enclosing impl; none of core's or alloc's measured bodies needs them.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 26c, core's last item and std's const-unevaluated rows (queue 600c, VM)
+
+What was done:
+- core's last refused item, PadAdapter::wrap: its parameters are early-bound lifetimes only, so it is built as an item at erased
+  regions (requires_monomorphization). Commit f0505fba5, build_run.
+- std's "const unevaluated" rows, probed on a copy of q572's cache (`lu26s`, read-only for q572), cut-down unit compare. Each
+  rule is its own commit:
+  - generic-parent inline consts whose body is parameter-free evaluated whole: be1aaab58;
+  - an inline const's named constants read like eval-const-whole's: d0499f0ff;
+  - TypeId of a struct local to an impl method: d47251a78, mono;
+  - CTFE's ReifyFnPointer cast with mono's fn-ptr-symbol: 446189cb8 and d7826b7bf.
+  All the probed rows are equal: 14 of 14 L2, 2 of 2 items.
+- One core and alloc measure: core 937/937 and 278/278, alloc 379/379 and 28/28, no row lost.
+
+Sources: rustc-1.99.1-src's rustc_monomorphize/src/collector.rs (requires_monomorphization via generics' own_requires_monomorphization),
+rustc_const_eval/src/interpret/cast.rs (ReifyFnPointer: Instance::resolve_for_fn_ptr, fn_ptr), rustc_middle/src/mir/mod.rs
+(try_const_mono_switchint), library/std/src/path.rs (Components::next, HAS_PREFIXES), library/std/src/io/error.rs
+(from_raw_os_error's FUNCTIONS), library/alloc/src/io/buffered/bufwriter.rs (flush_buf), library/alloc/src/boxed/convert.rs
+(StringError), library/std/src/backtrace_rs/symbolize/gimli/lru.rs, library/core/src/fmt/builders.rs.
+
+Why: the brief's items 1 and 2.
+
+Alternatives considered:
+- Recording the parameter-free rule only for named std consts: inline consts are keyed by their parent, so the parent's
+  identity body is used.
+- For FUNCTIONS, reading the reified functions from the record: CTFE resolves them itself, and mono already resolves instances.
+- IS_UNIT and PrivateMethods are left: they are trait constants resolved through blanket impls, outside the brief's classes.
+
+No gate.
