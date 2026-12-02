@@ -29718,3 +29718,26 @@ The lines already finished today, on their branches, none merged into next yet:
 - jdk26u-optional JO1-JO4 on jdk-optional-1202 and jdk-optional-jo34-1202. The tree was fetched by pin (baf63fbe42b8, tree
   6620560f9). With /root/jdk26u hidden, java-check's essential level passes 428 of 428 and jrt-derive passes.
 - Rust H1 and H2 on rust-host-1202 and rust-host-1202b. Synthetic: 67 of 67 own. Samples: 6 of 6, 5 own.
+
+## 2026-12-02 — RISC-V parked at RV6; the user's decisions on what the row's 100% excludes
+
+RV0-RV6 are built on the RISC-V line, branch asm-rv-1202 at fc262ad5f (not merged):
+- the spec and corpora;
+- read and `:full`, all 807 cases byte for byte;
+- the table from RISCV.td, equal to llvm-tblgen's records;
+- RV3's encoder, every one of 5,103 stated encodings met;
+- RV4's decoder and printer, all 4,083 disassembly byte strings;
+- the Go side;
+- RV5's objects, 368 of 398 MC/RISCV object tests whole and none failing;
+- RV6's static linker with relaxation, 663 of lld's 1,527 CHECK lines on Arbace's own objects and none failing.
+
+The user's estimate question ("estimate riscv 100%") was answered with about 2-4 calendar days of agents for RV7-RV9 and the gaps.
+The user then decided, each as recommended:
+- lld's 593 CHECK lines that need dynamic linking (-shared, -pie, .so inputs) are not applicable (`:na`): the crop's linker is
+  static, as the other assembly crops' are.
+- Vendor extensions stay read and print only (RVS4 (a)). Their object cases (539 lines) are left unrecorded.
+- Mach-O (94 lines) and lld's RV32 runs (44 lines) are not applicable (RVS16 (a): eval and AOT are RV64 only).
+- The crop is paused after RV6. RV7 (rv64i), RV8 (Go on rv64i) and RV9 (the row) wait until after the goal and the Ghidra demo.
+  RVS12 (a)'s hand-made torture packs wait with them.
+
+The `:na` marks are to be applied in the records at RV9 or when the line resumes.
