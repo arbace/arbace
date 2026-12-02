@@ -29657,3 +29657,22 @@ The decisions were asked this morning, after the night's link failure (entry "th
   choices were now, with the split (one j2g change, one re-seed), and never.
 - The names and the threshold were not asked separately: `arbace/jp`, `arbace/jpdyn`, as the survey proposed. The threshold is
   set so that every program below it, and the shipped and gate builds, have j2g's output unchanged.
+
+## 2026-12-02 — The user's day plan: four light lines beside the goal (RISC-V RV0-RV4, two surveys, Ghidra's stage (c) design)
+
+The user asked to use up this week's allowance today with light, thinking-heavy work: under 3 GiB, no heavy lock, nothing touching
+tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two lines were already running: Ghidra's j2g split, stages
+(a) and (b) (branch j2g-split-1202), and Rust's part H2 of queue 600 (branch rust-host-1202b). The user chose all four lines offered:
+- **RISC-V, RV0-RV4** (doc/asm/RISCV64-SURVEY.md): RVS21 (b), so read, print, the encoder and the decoder only, with no machine of any
+  kind; RVS1-RVS20 as the survey recommends. That means its own crop `:asm-riscv64` (RVS1 (a)), entering `cells.edn` and `crops.edn`
+  only at RV9 and scored apart on its branch line until then, so the goal's scores are untouched (RVS2 (a)). RV64GC first (RVS3 (a));
+  LLVM's RISCV.td through Arbace's TableGen (RVS8 (a)); llvm-mc's choices (RVS9 (a)); RV32 read, printed and encoded (RVS16 (a)); Go's
+  Plan 9 syntax in the row (RVS17 (a)); no fetches before RV7 (RVS13 (b)); every new path in `arbace_crop_paths` (RVS20 (a)). The
+  survey estimates RV0-RV4 at 11-19 working days; arm64's calibration, built by parallel agents, suggests 1-2 calendar days.
+- **A survey of making jdk26u fully optional.** The essential gate starts no JVM since 2026-12-01 (the JVM-free gate's three items).
+  What still needs the system JDK or the jdk26u checkout (about 10 full-gate steps and 1 weekly step, the platform's pin, the jtreg
+  tests read in place, the converters' sources) is to be measured, with a plan and an estimate.
+- **A survey of a JVM .class crop**, from javac on Arbace (Java to class files) and /root/alliin's decompiler (class files to Java),
+  read-only; design only, like the RISC-V and JS surveys.
+- **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
+  before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
