@@ -1177,6 +1177,25 @@
           m))
     {}))
 
+(def ^:private ctfe-core-cache (atom {}))
+
+(defn- ctfe-core-map
+  "queue 600g (slice 25g): the bodies the programs' CTFE calls (std's LocalKey::new, LazyStorage::new) by their exported
+  bodies: native-core-map's, and RF_CTFE_NATIVE's files (rsi-build's native-{alloc,std}-ctfe.edn) beside them, which serve the
+  const evaluation alone (no instance takes them: the plain configuration's bodies stay the record's)"
+  []
+  (let [f (System/getenv "RF_CTFE_NATIVE")]
+    (if (str/blank? f)
+      (native-core-map)
+      (or (get @ctfe-core-cache f)
+          (let [m (merge (into {} (for [^String f1 (str/split f #":") :when (.exists (File. f1))
+                                        x (read-forms (slurp f1)) :when (and (seq? x) (= 'core/body (first x))) :let [e (second x)]
+                                        :when (:body e)]
+                                    [(:def e) e]))
+                         (native-core-map))]
+            (swap! ctfe-core-cache assoc f m)
+            m)))))
+
 (defn- native-sigs
   "queue 474: {def-path {:inputs [T..] :output T}} of the exported native bodies of functions without generic parameters (the
   types their bodies' locals 1..args and 0 have), collect/fndef-sig's last resort"
@@ -3298,9 +3317,9 @@
                                             ;; call's arguments, as eval-local-const's
                                             depth (atom 0)
                                             call (fn [cd targs vals]
-                                                   (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                   (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                      (swap! lines conj (str "ctfe wanted " cd)))
-                                                   (when-let [e (and (< @depth 4) (get (native-core-map) cd))]
+                                                   (when-let [e (and (< @depth 4) (get (ctfe-core-map) cd))]
                                                      (swap! depth inc)
                                                      (try (binding [*arg-values* vals]
                                                             (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil nil local-const true))
@@ -3571,9 +3590,9 @@
                                       (if-let [sb (some (fn [[nm b _]] (when (and b (= nm p)) b)) bodies)]
                                         (let [uv (:unit-variant nf) lay (:layout-of nf) depth (atom 0)
                                               call (fn [cd targs vals]
-                                                     (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                     (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                        (swap! lines conj (str "ctfe wanted " cd)))
-                                                     (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
+                                                     (when-let [e (and (< @depth 8) (get (ctfe-core-map) cd))]
                                                        (swap! depth inc)
                                                        (try (binding [*arg-values* vals]
                                                               (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil uv nil nil lay nil true))
