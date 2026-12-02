@@ -63,6 +63,8 @@
                          {:mc mc :viewer viewer :line r
                           :error? (boolean (re-find #"^not\s" mc))
                           :stdin? (boolean (re-find #"<\s*%s" mc))
+                          ;; a split-file part the run assembles (`%t/NAME.s`): judged on that part's text
+                          :part (second (re-find #"%t/([A-Za-z0-9_.-]+)\.s\b" (str mc)))
                           :split? (boolean (re-find #"split-file|%t/" r))
                           :stderr? (boolean (re-find #"2>\s*&1" mc))}))]
         (cond
@@ -489,7 +491,7 @@
         unsupported (fn [] (keyword (str "unsupported-" (name (or (:unsupported r) :crash)))))]
     (cond
       (empty? cs) []
-      (:split? run) (mapv (fn [[l]] [l :split-file]) cs)
+      (and (:split? run) (not (:part run))) (mapv (fn [[l]] [l :split-file]) cs)
       (and (:error? run) (nil? (:viewer run)))
       (if (:errors r)
         (let [outs (canon-lines (o/diagnostics src r (if (:stdin? run) "<stdin>" (or (:path run) "test.s"))))
@@ -517,6 +519,20 @@
          (if-let [c (:obj/unsupported (ex-data e))] {:unsupported c :what (.getMessage e)} {:unsupported :crash :what (str e)}))
        (catch Throwable e {:unsupported :crash :what (str e)})))
 
+(defn part-of
+  "lit's split-file: the part NAME of the text (the lines after `#--- NAME.s` up to the next `#--- `), or nil."
+  [^String src ^String nm]
+  (let [ls (str/split-lines src)
+        start (first (keep-indexed (fn [i l] (when (= (str/trim l) (str "#--- " nm ".s")) i)) ls))]
+    (when start
+      (str (str/join "\n" (take-while #(not (str/starts-with? % "#--- ")) (drop (inc start) ls))) "\n"))))
+
+(defn- assemble-text [^String text opts]
+  (try (ro/assemble (asm/read-items text {:arch :riscv64 :syntax :gnu}) (assoc opts :src text))
+       (catch arbace.lang.ExceptionInfo e
+         (if-let [c (or (:obj/unsupported (ex-data e)) (:asm/refused (ex-data e)))] {:unsupported c :what (.getMessage e)} {:unsupported :crash :what (str e)}))
+       (catch Throwable e {:unsupported :crash :what (str e)})))
+
 (defn file-row
   "A test's row: {:stated N :met N :by {CLASS N}} over its object runs' CHECK lines (a line several runs state a case each)."
   [^String path]
@@ -526,7 +542,32 @@
                                      (catch arbace.lang.ExceptionInfo e
                                        (if-let [c (:obj/unsupported (ex-data e))] {:unsupported c :what (.getMessage e)} {:unsupported :crash :what (str e)}))
                                      (catch Throwable e {:unsupported :crash :what (str e)}))))
-        res (mapcat #(try (judge-run src % (asm (ro/options-of (:mc %))))
+        ;; a run's unmet lines classed by the run itself: another object format's (Mach-O: RV5 writes ELF), or a vendor
+        ;; extension's (RVS4 (a): -mattr naming an X extension; read, print and encoding recorded, their objects later)
+        ;; and the unmet lines of what RV5 does not build, by the run's or the file's mark: llvm-mc's own debug dump
+        ;; (-debug-only=mc-dump), llvm-objdump --symbolize-operands, a big-endian triple, numbered subsections (`.text 1`), and a
+        ;; frame's advances under linker relaxation (relaxDwarfCFA's SET/SUB pairs)
+        sub? (re-find #"(?m)^\s*\.(text|data|bss)\s+\d" src)
+        cfi? (re-find #"(?m)^\s*\.cfi_" src)
+        cls (fn [run res]
+              (let [t (second (re-find #"-?-m?triple[= ]+([^\s<>|]+)" (:mc run)))
+                    o (ro/options-of (:mc run))
+                    ;; (a vendor's: an X extension on the run's llvm-mc or viewer command, a vendor processor, Xqci's %qc. specifiers)
+                    vendor (or (some #(re-find #"^[+]?x" %) (:mattr o)) (re-find #"[+]x[a-z]|spacemit" (:line run)) (str/includes? src "%qc."))
+                    unmet? (fn [rr] (#{:fail :object-error :message :unsupported-crash :error-accepted} rr))]
+                (mapv (fn [[l rr]] [l (cond (= rr :pass) :pass
+                                            (and t (re-find #"apple|macho|darwin" t)) :mach-o
+                                            (and vendor (unmet? rr)) :vendor
+                                            (and (unmet? rr) (re-find #"-debug-only=mc-dump" (:mc run))) :mc-dump
+                                            (and (unmet? rr) (re-find #"--symbolize-operands" (str (:viewer run)))) :view-symbolize-operands
+                                            (and (unmet? rr) t (re-find #"be$|be-" t)) :big-endian
+                                            (and (unmet? rr) sub?) :subsection
+                                            (and (unmet? rr) cfi? (some #{"+relax"} (:mattr o))) :cfi-relax
+                                            :else rr)])
+                      res)))
+        res (mapcat #(try (if-let [ps (and (:part %) (part-of src (:part %)))]
+                            (cls % (judge-run ps % (assemble-text ps (ro/options-of (:mc %)))))
+                            (cls % (judge-run src % (asm (ro/options-of (:mc %))))))
                           (catch Throwable e (binding [*out* *err*] (println (str "repr-asm object-verdict: " path ": " e)))
                             (mapv (fn [[l]] [l :view-crash]) (a/check-lines src (:prefixes %)))))
                     rs)
@@ -621,6 +662,8 @@
           (every? #(= :pass (second %)) (filter #(#{:pass :fail} (second %)) res)) (if (some #(= :fail (second %)) res) "differs" "same")
           :else "differs")))
 
+(declare rv3-object-check)
+
 (defn -main [verb & args]
   (case verb
     "check" (apply check args)
@@ -628,5 +671,53 @@
     "control" (println (apply control args))
     "row" (prn (file-row (first args)))
     "lines" (lines (first args))
-    "show" (apply show args))
+    "show" (apply show args)
+    "rv3-object" (let [res (rv3-object-check (first args) (second args))
+                       f (frequencies (map second res))]
+                   (doseq [[i v d] res :when (not= v :pass)] (println (str "FAIL: " i " " d)))
+                   (println (str "repr-asm object-verdict: RV3's deferred object-level errors: " (get f :pass 0) " of " (count res)
+                                 " met by the object assembler's diagnostics"))
+                   (when (not= (count res) (get f :pass 0)) (shutdown-agents) (System/exit 1))))
   (shutdown-agents))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; RV3's deferred object-level errors (test/asm/encode-results-riscv64.edn's rows the class :object-level holds: the errors
+;; llvm-mc gives when it writes the object), each judged here: the file assembled into an object under its first error run's
+;; llvm-mc options, an error of the object assembler at the row's line whose message holds the row's
+
+(defn rv3-object-rows
+  "The :object-level rows of RV3's record RESULTS: [[ID LINE MESSAGE]] (ID `mc-riscv/NAME:LINE`)."
+  [^String results]
+  (let [rec (read-string (slurp results))
+        cls (read-string (slurp (str (.getParent (java.io.File. results)) "/divergences-encode-riscv64.edn")))
+        c (first (filter #(= :object-level (:id %)) cls))]
+    (vec (for [[id _ why] (:non-pass rec)
+               :when (or (some #(re-find % (str why)) (:match c)) (some #(re-find % (str id)) (:id-match c)))
+               :let [[_ l] (re-find #":(\d+)$" id) [_ msg] (re-find #"^object: [a-z-]+: (.*?) \| " (str why))]
+               :when l]
+           [id (Long/parseLong l) msg]))))
+
+(defn rv3-object-check
+  "Each of RV3's object-level rows judged by the object assembler (DIR the MC/RISCV directory): [[ID :pass|:fail DETAIL]]."
+  [^String results ^String dir]
+  (let [rows (rv3-object-rows results)
+        by-file (group-by #(second (re-find #"^mc-riscv/(.*):\d+$" (first %))) rows)]
+    (vec (mapcat (fn [[nm rs]]
+                   (let [;; (a split-file part's rows, `NAME.PART`: the part's text under its error run)
+                         [nm part] (let [[_ a b] (re-matches #"(.*)\.([A-Za-z0-9_-]+)" nm)] (if a [a b] [nm nil]))
+                         path (str dir "/" (str/replace nm #"^Relocations-" "Relocations/") ".s")
+                         whole (asm/latin1 path)
+                         run (or (first (filter #(and (:error? %) (or (nil? part) (= part (:part %)))) (runs whole)))
+                                 {:mc (or (first (filter #(re-find #"llvm-mc" %) (a/run-lines whole))) "")})
+                         src (if part (part-of whole part) whole)
+                         r (if part (assemble-text src (ro/options-of (:mc run))) (assemble-run path run))
+                         ls (str/split-lines src)
+                         diags (if (:errors r) (o/diagnostics src r "<stdin>") [])
+                         errs (keep #(when-let [[_ l m] (re-find #"^<stdin>:(\d+):\d+: error: (.*)$" %)] [(Long/parseLong l) m]) diags)]
+                     (for [[id l msg] rs
+                           ;; (a row with no message of its own: its line's stated `error: MESSAGE`)
+                           :let [msg (or msg (second (re-find #"error: (.*)$" (nth ls (dec (long l)) ""))) "")]]
+                       ;; (the row's ID names its statement's line, or the CHECK line written just before or after it)
+                       [id (if (some (fn [[el em]] (and (<= (dec l) el (inc l)) (str/includes? em msg))) errs) :pass :fail)
+                        (if (:errors r) (str (count errs) " errors") (str "no error: " (pr-str (or (:unsupported r) (when (:bytes r) :assembled)))))])))
+                 by-file))))

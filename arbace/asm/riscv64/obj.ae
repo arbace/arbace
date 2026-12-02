@@ -179,6 +179,11 @@
   [x]
   (let [e (:e x)] (if (and (= 'pct (head e)) (= 3 (count e))) (list 'at (nth e 2) (str (second e))) e)))
 
+(defn- fx-meta
+  "A fixup's metadata: :diag, its diagnostics' place."
+  [x]
+  {:diag (diag-of x)})
+
 (defn insn-fixups
   "The fixups of an emitted instruction `e` (RV3's {:insn :size :word :mc :st}): [[OFF SIZE EXPR KIND PCREL 0]]."
   [e]
@@ -188,13 +193,13 @@
     (case op
       ("PseudoCALL" "PseudoTAIL" "PseudoCALLReg" "PseudoJump")
       (let [x (some (fn [[_ y]] (:expr y)) v)]
-        [(with-meta [0 8 (fixup-expr x) [:call-plt (lr true)] true 0] {:diag (diag-of x)})])
-      "PseudoAddTPRel" (let [x (:expr (v "src"))] [(with-meta [0 4 (fixup-expr x) [[:reloc 32] (lr true)] false 0] {:diag (diag-of x)})])
-      "PseudoTLSDESCCall" (let [x (some (fn [[_ y]] (:expr y)) v)] [(with-meta [0 4 (fixup-expr x) [[:reloc 65] false] false 0] {:diag (diag-of x)})])
+        [(with-meta [0 8 (fixup-expr x) [:call-plt (lr true)] true 0] (fx-meta x))])
+      "PseudoAddTPRel" (let [x (:expr (v "src"))] [(with-meta [0 4 (fixup-expr x) [[:reloc 32] (lr true)] false 0] (fx-meta x))])
+      "PseudoTLSDESCCall" (let [x (some (fn [[_ y]] (:expr y)) v)] [(with-meta [0 4 (fixup-expr x) [[:reloc 65] false] false 0] (fx-meta x))])
       (vec (for [[_ y] (sort-by key (or v {})) :let [x (:expr y)] :when x
                  :let [[k rc] (or (fixup-kind op (:spec x) s)
                                   (o/unsupported :fixup-kind (str "a fixup of " op " (" (format-of op) ") " (pr-str (:e x)))))]]
-             (with-meta [0 (:size e) (fixup-expr x) [k (lr rc)] (pcrel-kind? k) 0] {:diag (diag-of x)}))))))
+             (with-meta [0 (:size e) (fixup-expr x) [k (lr rc)] (pcrel-kind? k) 0] (fx-meta x)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; branch relaxation (RISCVAsmBackend: mayNeedRelaxation, fixupNeedsRelaxationAdvanced, relaxInstruction)
@@ -219,6 +224,8 @@
 
 (defn- word-bytes [^long w ^long size] (vec (for [i (range size)] (bit-and (bit-shift-right w (* 8 i)) 0xff))))
 
+(declare local-diag)
+
 (defn- enc-of
   "The relax chunk's encoding of `e`: {:bytes [...] :fixups [...]}; a PseudoLongB*'s the inverted branch over a JAL whose fixup
   is the target's (expandLongCondBr)."
@@ -231,7 +238,9 @@
         {:bytes (word-bytes (:word l) (:size l))
          :fixups [[off 4 (o/resolve-expr ctx (fixup-expr x)) [:jal (enc/has? (:st e) "FeatureRelax")] true 0]]})
       {:bytes (word-bytes (:word e) (:size e))
-       :fixups (mapv (fn [[off size x k p a :as f]] (with-meta [off size (o/resolve-expr ctx x) k p a] (meta f))) (insn-fixups e))})))
+       :fixups (mapv (fn [[off size x k p a :as f]] (with-meta [off size (o/resolve-expr ctx x) k p a]
+                                                         (update (meta f) :diag #(when % (local-diag ctx %)))))
+                     (insn-fixups e))})))
 
 (defn- out-of-range? [k ^long v]
   (case k
@@ -242,7 +251,7 @@
     :rvc-imm true
     false))
 
-(declare leb-bytes leb-value)
+(declare leb-bytes leb-value local-diag)
 
 (defn- needs-relax? [ctx c ^long stretch]
   (let [m @c]
@@ -552,13 +561,29 @@
     (when (and src (= 2 (count p)) (first p))
       (let [[s e] p] (vec (second (enc/operand-texts (subs src (int s) (int e)))))))))
 
+(defn- local-diag
+  "A diagnostic's expression with each local label's symbol (`.LlocN` of `Nf` or `Nb`) as it is written in the item's text."
+  [ctx d]
+  (let [p @(:pos ctx) src (:src @*rv*)
+        t (when (and src (= 2 (count p)) (first p)) (subs src (int (first p)) (int (second p))))
+        walk (fn walk [x]
+               (cond (and (symbol? x) (re-find #"^\.Lloc(\d+)\u0000" (name x)))
+                     (let [n (second (re-find #"^\.Lloc(\d+)" (name x)))]
+                       (symbol (if (and t (str/includes? t (str n "b")) (not (str/includes? t (str n "f")))) (str n "b") (str n "f"))))
+                     (seq? x) (apply list (map walk x))
+                     :else x))]
+    (walk d)))
+
 (defn- emit-one! [ctx e]
   (let [mc (:mc e)
         lr? (fn [fxs] (some #(second (nth % 3)) fxs))]
     (if (and mc (may-relax? e))
       (let [sec (o/cur-sec ctx)
             en (enc-of ctx e)
-            c (o/add-chunk! sec (o/new-chunk :relax {:e e :enc en :pos @(:pos ctx) :ctx ctx}))]
+            c (o/add-chunk! sec (o/new-chunk :relax {:e e :enc en :pos @(:pos ctx) :ctx ctx}))
+            ;; llvm-mc's --mc-relax-all: relaxed in full when emitted (MCObjectStreamer::emitInstruction under RelaxAll)
+            _ (when (:relax-all @*rv*) (while (may-relax? (:e @c)) (relax! c)))
+            en (:enc @c)]
         (when (lr? (:fixups en))
           (swap! c assoc :lr true)
           (when-not (:first-lr @sec) (swap! sec assoc :first-lr (:order @c)))))
@@ -568,7 +593,8 @@
         (doseq [x (word-bytes (:word e) (:size e))] (.add b x))
         (doseq [[off size x k p a :as f] fxs]
           (.add ^java.util.ArrayList (:fixups @ch)
-                (vary-meta (o/with-pos ctx [(+ base (long off)) size (o/resolve-expr ctx x) k p a]) merge (select-keys (meta f) [:diag]))))
+                (vary-meta (o/with-pos ctx [(+ base (long off)) size (o/resolve-expr ctx x) k p a]) merge
+                           (when-let [d (:diag (meta f))] {:diag (local-diag ctx d)}))))
         (when (lr? fxs)
           (let [sec (o/cur-sec ctx)]
             (swap! ch assoc :lr true)
@@ -734,6 +760,7 @@
   "RISC-V's part of arbace.asm.obj (its *arch*); :elf-class is the run's (32 for riscv32)."
   {:machine EM_RISCV
    :llvm-temp-names true
+   :fde-pcrel true
    :emit-insn! emit-insn!
    :needs-relax? needs-relax?
    :relax! relax!
@@ -764,9 +791,9 @@
 
 (defn run-state
   "The run's starting state from llvm-mc's options."
-  [{:keys [rv64 mattr cpu abi src build-attributes uleb128-reloc align-rvc] :or {rv64 true uleb128-reloc true align-rvc true}}]
+  [{:keys [rv64 mattr cpu abi src build-attributes uleb128-reloc align-rvc relax-all] :or {rv64 true uleb128-reloc true align-rvc true}}]
   (let [s (enc/initial-state rv64 cpu (vec mattr))]
-    {:st s :st0 s :arch (isa-string s) :abi abi :src src :uleb128-reloc uleb128-reloc :align-rvc align-rvc
+    {:st s :st0 s :arch (isa-string s) :abi abi :src src :uleb128-reloc uleb128-reloc :align-rvc align-rvc :relax-all relax-all
      :attrs (when build-attributes [[5 (isa-string s)]])}))
 
 (defn assemble
@@ -774,8 +801,10 @@
   `opts` (the namespace's doc): {:bytes BYTES}, or {:unsupported CLASS :what TEXT}, or {:error MESSAGE :errors [...]}."
   ([items] (assemble items {}))
   ([items opts]
-   (reset! @#'enc/pcrel-counter -1)
-   (binding [*rv* (atom (run-state opts))
+   (binding [enc/*pcrel-counter* (atom -1)
+             ;; an alias typed gnu_indirect_function stays its own symbol in a relocation (MCExpr's canExpand)
+             o/*keep-var* (fn [_ctx s] (= 10 (long (:type @s))))
+             *rv* (atom (run-state opts))
              o/*arch* (assoc arch :elf-class (if (false? (:rv64 opts)) 32 64))]
      (o/assemble items {:defsym (:defsym opts)}))))
 
@@ -792,15 +821,16 @@
 (defn options-of
   "llvm-mc's options in a command line: {:rv64 :mattr :cpu :abi :defsym :build-attributes}."
   [^String cmd]
-  (let [t (second (re-find #"-?-m?triple[= ]+(\S+)" cmd))]
+  (let [t (second (re-find #"-?-m?triple[= ]+([^\s<>|]+)" cmd))]
     {:rv64 (not (and t (str/starts-with? t "riscv32")))
-     :mattr (vec (mapcat #(str/split (second %) #",") (re-seq #"-?-mattr[= ]+(\S+)" cmd)))
-     :cpu (second (re-find #"-?-mcpu[= ]+(\S+)" cmd))
-     :abi (second (re-find #"-?-target-abi[= ]+(\S+)" cmd))
+     :mattr (vec (mapcat #(str/split (second %) #",") (re-seq #"-?-mattr[= ]+([^\s<>|]+)" cmd)))
+     :cpu (second (re-find #"-?-mcpu[= ]+([^\s<>|]+)" cmd))
+     :abi (second (re-find #"-?-target-abi[= ]+([^\s<>|]+)" cmd))
      :defsym (o/defsyms (o/defsym-of cmd))
      :build-attributes (boolean (re-find #"-riscv-add-build-attributes\b" cmd))
      :uleb128-reloc (not (re-find #"-riscv-uleb128-reloc=(0|false)\b" cmd))
-     :align-rvc (not (re-find #"-riscv-align-rvc=(0|false)\b" cmd))}))
+     :align-rvc (not (re-find #"-riscv-align-rvc=(0|false)\b" cmd))
+     :relax-all (boolean (re-find #"(^|\s)--?mc-relax-all\b" cmd))}))
 
 (defn -main
   "object IN.s OUT.o [LLVM-MC-OPTIONS...]: the object written; dump OBJ: Arbace's reader's view."

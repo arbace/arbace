@@ -645,11 +645,14 @@
                           types (into {} (keep (fn [[k v an]] (when (and (= k :op) an) [an v])) (:args a)))]]
                 {:mn mn :name (:result a) :alias a :items (tpl-classes items types) :preds (:preds a)})
           key-of (fn [x] (map #(nth % 2) (:items x)))
+          ;; MatchableInfo::operator<'s last rule: of two that tie, the one requiring more assembler predicates first (RV5:
+          ;; `zext.w` with Zba is ADD_UW's alias, not the pseudo)
+          nreq (fn [x] (count (filter #(:asm ((:preds @table) %)) (:preds x))))
           cmp (fn [a b]
                 (let [ia (key-of a) ib (key-of b)]
                   (if (not= (count ia) (count ib))
                     (compare (count ia) (count ib))
-                    (or (first (remove zero? (map class-cmp ia ib))) 0))))]
+                    (or (first (remove zero? (map class-cmp ia ib))) (compare (nreq b) (nreq a))))))]
       (into {} (for [[mn xs] (group-by :mn (concat ins als))]
                  [mn (vec (sort cmp xs))])))))
 
@@ -1267,6 +1270,11 @@
 
 (def ^:private pcrel-counter (atom 0))
 
+(def ^:dynamic *pcrel-counter*
+  "RV5: the run's own `.Lpcrel_hiN` counter (an atom), so that objects assembled side by side number theirs apart; nil: the
+  shared one."
+  nil)
+
 (defn- sym-expr
   "An expression operand of `e` (a form) under the specifier `spec`."
   [e spec]
@@ -1276,7 +1284,7 @@
   "emitAuipcInstPair: AUIPC tmp, %VKHI(sym); OP dest, tmp, %pcrel_lo(label) (OP's MCInst order: a load's rd rs1 imm, a
   store's rs2 rs1 imm, ADDI's rd rs1 imm)."
   [dest tmp sym-op vkhi second-op]
-  (let [label (symbol (str ".Lpcrel_hi" (swap! pcrel-counter inc)))]
+  (let [label (symbol (str ".Lpcrel_hi" (swap! (or *pcrel-counter* pcrel-counter) inc)))]
     [(mc "AUIPC" {:reg tmp} {:expr (assoc sym-op :spec vkhi :c nil :bare? false)})
      (mc second-op {:reg dest} {:reg tmp} (sym-expr label "pcrel_lo"))]))
 
