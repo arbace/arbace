@@ -4,7 +4,8 @@ The forms repr/jvm reads the JVM's class files into and prints them back from (d
 the user 2026-12-02; "As built: JV0, JV1" there). A class file is JVMS chapter 4's structure (Java SE 26: versions 45.0 to 70.x,
 65535 minor for preview); its forms name everything as JVMS 4 and 6.5 name it. Read with the Clojure reader. Namespaces
 `arbace.repr.jvm` (the text, the round trip, `bin/repr-jvm read|print`), `arbace.repr.jvm.full` (the `:full` layer's decoder and
-encoder), `arbace.repr.jvm.ops` (the instruction set); crop paths (bin/lib/version.bash's `arbace_crop_paths`): no executable
+encoder), `arbace.repr.jvm.ops` (the instruction set), `arbace.repr.jvm.symbolic` and `arbace.repr.jvm.assemble` (the symbolic
+layer and its assembler, §7); crop paths (bin/lib/version.bash's `arbace_crop_paths`): no executable
 embeds them, no key moves with them.
 
 ## 1. Two layers
@@ -15,9 +16,9 @@ embeds them, no key moves with them.
   byte by construction**: what the structure cannot say (an unknown attribute, a known one in a non-canonical or malformed
   encoding, a Utf8 entry that is not the canonical modified UTF-8 of its string, bytes after the class file's end) is kept as
   its bytes. The round trip's check is that it does (§6).
-- **symbolic** (§7, JV2): the pool implied (references by their names and descriptors), labels for offsets, frames as types,
-  the debug attributes as data on the instructions they describe. Printing it chooses the pool's order, the branches' widths
-  and the frames' kinds; the producer's choices are optional data. Its judge is the same code (§7).
+- **symbolic** (§7, built at JV2): the pool implied (references by their names and descriptors), labels for offsets, frames as
+  types, the debug tables on labels. Printing it chooses the pool's order, the branches' widths and the frames' kinds as javac
+  does; the producer's choices are optional data. Its judge is the same class (§7.5), byte identity counted beside.
 
 The format checks of JVMS 4.8 (JV3, §8) are a third reading of the same forms, not a layer.
 
@@ -179,22 +180,171 @@ passes, the digest of its passing names and its non-passes, each in a class of t
 controls (each file's forms judged against another file's bytes, and with one operand changed against its own: both must
 fail) are described in doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV0, JV1".
 
-## 7. The symbolic layer (JV2; reserved)
+## 7. The symbolic layer (JV2)
 
-Shaped by `:full`, and to be built at JV2 (doc/classes/CLASSFILE-CROP-SURVEY.md §6.1, §15):
+`arbace.repr.jvm.symbolic` lifts `:full` forms to symbolic forms; `arbace.repr.jvm.assemble` assembles symbolic forms back to
+`:full` forms; `arbace.repr.jvm/symbolic` ties them (the lift, the unreferenced entries, the choices learned from the file).
+`bin/repr-jvm read --symbolic` prints them, `read --bare` prints them without the choices, and `bin/repr-jvm print` assembles a
+`jvm/class` form.
 
-- `(jvm/class {:version [70 0] :access #{:public :super} :name "a/b/C" :super "java/lang/Object" :interfaces [...]} ...)`, the
-  pool implied: a reference is its data, `[:method "java/lang/Object" "<init>" "()V"]`, `[:field OWNER NAME DESC]`,
-  `[:class "a/b/C"]`, `[:string "..."]`, `[:int N]`, ..., `[:indy BSM NAME DESC]`;
-- instructions without PCs, labels `[:label L]` for branch targets, handlers' ranges and the debug tables' offsets;
-  `ldc`/`ldc_w` and the branches' widths chosen by the assembler;
-- frames as types at labels, their kinds chosen by the assembler; `LineNumberTable` and `LocalVariableTable` as data on the
-  instructions;
-- the producer's choices (the pool's order, a frame's kind, a `goto_w`) as optional metadata, `^{:jvm/pool-order [...]}`, so that
-  the symbolic print is the same code always and byte for byte when they are kept.
+```
+(jvm/class {:minor 0 :major 70 :access 0x0021 :this "Hello" :super "java/lang/Object" :interfaces []}
+ (fields (field {:access 0x0002 :name "x" :desc "I"} (ConstantValue [:int 3])) ...)
+ (methods
+  (method {:access 0x0001 :name "<init>" :desc "()V"}
+   (Code {:max-stack 2 :max-locals 1}
+    (insns L0 [aload_0] [invokespecial [:method "java/lang/Object" "<init>" "()V"]] [return] L1)
+    (handlers [START END HANDLER "java/lang/Exception"] ...)          ; nil: any
+    (attrs (LineNumberTable [L0 1]) (StackMapTable [L5 [[:object "Hello"]] [] :same]) ...))))
+ (attrs (SourceFile "Hello.java") (InnerClasses ["a/B$C" "a/B" "C" 9]) (BootstrapMethods [[:mh 6 [:method ...]] [ARG ...]]) ...)
+ (unreferenced ENTRY ...)                     ; entries nothing refers to (javac's class references of constant expressions)
+ (trailing (hex "..."))                       ; bytes after the class file
+ (choices (method-order 3 0 1 2) (pins [K ENTRY] ...)))   ; the producer's choices the assembler would not make
+```
 
-Its judge: the symbolic forms assembled and read again give the same code (the symbolic forms equal, the debug attributes set
-aside); byte identity counted per producer. JV2 adds `arbace.repr.jvm.symbolic` (`:full` ↔ symbolic) and `.assemble`.
+### 7.1 References
+
+The pool is implied. An entry is its data:
+
+| entry | data |
+|---|---|
+| Utf8 | `[:utf8 S]`, S a string or `(hex "...")` (bytes no string encodes canonically) |
+| Integer, Float, Long, Double | `[:int N]`, `[:float "BITS"]`, `[:long N]`, `[:double "BITS"]` |
+| Class, String, MethodType, Module, Package | `[:class NAME]`, `[:string S]`, `[:mtype DESC]`, `[:module NAME]`, `[:package NAME]` |
+| Fieldref, Methodref, InterfaceMethodref | `[:field CLASS NAME DESC]`, `[:method ...]`, `[:imethod ...]` |
+| NameAndType | `[:nat NAME DESC]` |
+| MethodHandle | `[:mh KIND MEMBER]` |
+| Dynamic, InvokeDynamic | `[:dynamic BSM NAME DESC]`, `[:indy BSM NAME DESC]`, BSM the BootstrapMethods attribute's index |
+
+A slot that can hold one kind only holds the plain name or string: a class's name (this, super, `new`, `checkcast`, a catch's
+class, InnerClasses, Exceptions, NestMembers, an `[:object NAME]` verification type), a Utf8's string (member names and
+descriptors, SourceFile, Signature, attribute names, annotation types and element names). An element value holds its constant's
+value, `["I" 3]`, `["s" "x"]`, `["D" "BITS"]`.
+
+javac keys its pool by symbol, not by data, so a class may hold two member references of the same data (two symbols of one
+member: a signature-polymorphic call's, `getClass` through an interface, `toString` of an interface's member). The later
+entry, by index, carries its ordinal: `[:method "java/lang/invoke/VarHandle" "weakCompareAndSet" "(...)Z" 1]`. Two entries of
+the same data of another kind leave the class without symbolic forms (`:no-symbolic`).
+
+### 7.2 Code
+
+Instructions are `[MNEMONIC OPERAND ...]` without offsets. A label `L0`, `L1`, ... stands in the instruction list before the
+instruction at its offset (or at the end). Labels are numbered in the order of their offsets, and only where something refers:
+a branch or switch target, a handler's range, a LineNumberTable, LocalVariableTable or LocalVariableTypeTable entry (its end
+too), a frame, an uninitialized type's `new`, or a type annotation's offset. Operands are those of §3.1 with references as data
+and offsets as labels. CharacterRangeTable keeps its offsets as numbers. An offset inside an instruction, or a code array kept
+as bytes, leaves the class without symbolic forms.
+
+Each StackMapTable frame is `[LABEL [LOCAL ...] [STACK ...] KIND]`: the locals and the stack as the frame states them in full
+(the implicit first frame's locals from the method's descriptor, JVMS 4.10.1.6), each a verification type of §3.2 (`[:object
+NAME]`, `[:uninit LABEL]`). KIND is the producer's choice.
+
+### 7.3 The producer's choices
+
+The symbolic forms keep what the producer chose and the file states only by its layout:
+
+- the width of an instruction: `ldc_w`, `goto_w`, `jsr_w` and `[wide iload 300]` as the file has them;
+- each frame's kind (the fourth item);
+- the pool's order: the `choices` section's `method-order` (the order in which the methods' code was generated, when it is not
+  the assembler's) and `pins` (`[K ENTRY]`: ENTRY takes index K whatever would come next).
+
+`(arbace.repr.jvm.symbolic/bare FORM)` sets them aside: the choices section goes, the widths become `ldc`, `goto`, `jsr` and the
+plain instruction, the frames lose their kinds. What is left is the class's content. `(code-view FORM)` also sets the debug
+attributes aside (LineNumberTable, LocalVariableTable, LocalVariableTypeTable, CharacterRangeTable), with the labels only they
+used dropped and the rest numbered again.
+
+### 7.4 The assembler
+
+What the forms leave open, the assembler chooses as javac does (jdk26u's `com/sun/tools/javac/jvm/{PoolWriter,ClassWriter,
+Gen,Code}.java` at `baf63fbe4`, read, no code copied):
+
+- **The pool's order.** An entry put takes the next index, and the entries it refers to follow it, breadth first (PoolWriter's
+  queue: a Methodref, then its Class and NameAndType, then their Utf8s). The puts come in javac's order:
+  0. the unreferenced entries (javac's class references of constant expressions, `Gen.normalizeDefs` and
+     `generateReferencesToPrunedTree`), unless the forms state choices;
+  1. every method's code, the methods in javac's Gen order (below), each method's references in instruction order, each catch's
+     class just before its handler's first instruction (`Gen.genCatch` registers it then);
+  2. the class file in its byte order: this class, the super class, the interfaces, each field's and method's name and
+     descriptor and attributes, then the class's attributes, each attribute's name before its items. BootstrapMethods puts every
+     bootstrap argument before the handles (`writeBootstrapMethods`);
+  3. with choices stated, the unreferenced entries, then the pins left.
+
+  The Gen order is the file's (the members scope's), except that an enum's `$values()` comes first (Lower prepends it). In a
+  record, the source's methods and the bridges come first, then the members Lower appends: `toString`, `hashCode` and `equals`,
+  each an `invokedynamic` of its own name, and the accessors it generates (`aload_0`, `getfield` of the component, return).
+  `<clinit>` comes last.
+- **Widths.** `ldc` when the index is at most 255, else `ldc_w`. `wide` when a local's index is over 255, or `iinc`'s constant
+  is outside a byte. `goto` and `jsr` are short, unless a jump does not fit in 16 bits: then every `goto` and `jsr` of the
+  method is wide (javac's fatcode). A conditional branch that does not fit is an error.
+- **Frames.** The shortest kind JVMS 4.7.4 allows against the frame before (`StackMapTableFrame.getInstance`): `same` (or
+  `samex` past a delta of 63) when the locals are equal and the stack is empty; `same1` (`same1x`) for one stack item; `append`
+  or `chop` for one to three locals more or fewer with the rest equal; else `full`.
+
+Stated choices are kept: a width as written, a frame's kind, the method order, the pins.
+
+**Learning the choices** (`arbace.repr.jvm/symbolic`). The assembler runs with the file's own pool as an oracle. Whenever the
+next index would go to an entry that is not the file's entry there, the file's entry is pinned there. The methods' order is
+inferred from the pool: at each step, the method whose next new reference is the pool's next entry, ties broken by how many of
+the pool's next entries its code would allocate. The inferred order is kept only when it needs fewer pins than javac's order.
+Kept symbolic forms therefore assemble to the file byte for byte by construction, and the check is that they do.
+
+### 7.5 The judge (`bin/repr-jvm symbolic`)
+
+A class file passes when:
+- its kept symbolic forms assemble to its bytes;
+- their `.ae` text reads back to them;
+- its bare forms, assembled with the assembler's choices and read again, give the same bare forms: the same code and the same
+  debug data.
+
+Byte identity of the bare print is counted beside, per corpus, as a sub-level and not a pass criterion. Where it fails, the
+causes are recorded:
+
+| cause | meaning |
+|---|---|
+| `:class-refs` | the pool's other order is only Class entries (with their names) put elsewhere: javac's class references of constant expressions, whose place in the code no class file states |
+| `:pool` | other entries pinned |
+| `:order` | the methods' code generated in another order than the assembler's |
+| `:frames` | a frame of another kind than the shortest |
+| `:widths` | an `ldc_w`, `goto_w`, `jsr_w` or `wide` that neither the indices nor the offsets need (counted only alone: an `ldc`'s width follows from the pool's order) |
+
+The non-passes:
+
+| class | meaning |
+|---|---|
+| `:unreadable` | no `:full` forms |
+| `:no-symbolic` | the forms cannot be lifted (§7.1, §7.2) |
+| `:kept-differs` | the kept forms assemble to other bytes |
+| `:text-differs` | the text reads back to other forms |
+| `:code-differs` | assembled bare and read again, other code |
+| `:debug-differs` | the same code, other debug data |
+
+The records are `test/jvm/symbolic-results.edn`: per corpus, its files, its passes, `:ident`, `:causes`, the digest of the
+passing names and the non-passes, each in a class of `test/jvm/divergences-symbolic.edn`.
+
+The negative controls (`test/jvm/symbolic.ae control`) must each fail:
+- a file's kept forms against the next file's bytes;
+- its code view against the next file's;
+- its forms with one reference renamed, against its own bytes and against its own code view.
+
+### 7.6 Against java.lang.classfile (`bin/repr-jvm classfile-check`)
+
+An N-version check of the read, both sides Arbace's own. `test/jvm/classfile.ae` reads each class file twice and puts each
+reading into one view:
+- repr/jvm's `:full` forms, their pool resolved, and its symbolic frames;
+- jdk26u's `java.lang.classfile` `ClassModel` as the tools' host holds it (`jdk/forms/java/lang/classfile`).
+
+The two views are compared on:
+- the header;
+- every pool entry by index;
+- every member's flags, name, descriptor and attribute names;
+- each Code attribute's limits, instructions with their operands and targets, exception table, line numbers, local variable
+  tables, and frames (type, offset, locals and stack expanded);
+- SourceFile, Signature, ConstantValue, Exceptions, InnerClasses, EnclosingMethod, NestHost, NestMembers,
+  PermittedSubclasses, BootstrapMethods, MethodParameters, Record and the annotations' types.
+
+Annotations' element values, type annotations' targets, Module's and ModuleHashes' items are not compared. The records are
+`test/jvm/classfile-results.edn` and the classes `test/jvm/divergences-classfile.edn`. The controls compare a file's view with
+the next file's model, and its view with one instruction changed with its own model.
 
 ## 8. The format checks (JV3; reserved)
 

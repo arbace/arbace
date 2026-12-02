@@ -1,0 +1,436 @@
+(ns arbace.repr.jvm.symbolic
+  "repr/jvm's symbolic layer (doc/jvm/SPEC.md §7, JV2): a class file's :full forms (arbace.repr.jvm.full) lifted to forms whose
+  constant pool is implied. Every reference is its data, [:method \"java/lang/Object\" \"<init>\" \"()V\"], a name where the
+  slot can only hold one (a class's, a Utf8's); every offset is a label (L0, L1, ... in the order of the offsets, a label
+  only where something refers); each StackMapTable frame is its types, the locals and the stack, at its label. What the
+  producer chose and the file states only by its layout is kept beside, as data the assembler (arbace.repr.jvm.assemble)
+  may use: the mnemonic's width (ldc_w, goto_w, jsr_w, wide) and the frame's kind; the pool's order is the assembler's
+  (its choices section). (bare form) sets every such choice aside: what is left is the class's content, and two class
+  files with equal bare forms are the same class (the same code, the same debug data); (code-view form) also sets the
+  debug attributes aside (the same code, CLASSFILE-CROP-SURVEY §0's words).
+  Written from the JVMS; no code copied."
+  (:require [arbace.repr.jvm.ops :as ops]))
+
+(set! *warn-on-reflection* true)
+
+(defn- fail [& xs] (throw (ex-info (apply str "repr/jvm symbolic: " xs) {})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the constant pool's entries as data
+
+(defn pool-map
+  "The :full pool's entries by index: {k (Head ...)}."
+  [full-form]
+  (into {} (map (fn [[k e]] [k e])) (rest (nth full-form 2))))
+
+(defn resolver
+  "A function of an index to its entry as data, memoized, over the :full pool's entries pm:
+    [:utf8 S] (S a string, or (hex \"...\") for bytes no string encodes canonically) [:int N] [:float \"bits\"] [:long N]
+    [:double \"bits\"] [:class NAME] [:string S] [:field CLASS NAME DESC] [:method ...] [:imethod ...] [:nat NAME DESC]
+    [:mh KIND MEMBER] [:mtype DESC] [:dynamic BSM NAME DESC] [:indy BSM NAME DESC] [:module NAME] [:package NAME]
+  and with ord ({k n}), the n-th later entry of the same data as an earlier one with n appended, [:method C N D 1] (javac
+  keys its pool by symbol, not by data: two symbols of one member, a signature-polymorphic call's or getClass through an
+  interface, make two entries). Throws on an index that is no entry or an entry of the wrong kind."
+  ([pm] (resolver pm {}))
+  ([pm ord]
+  (let [memo (java.util.HashMap.)]
+    (letfn [(raw [k] (or (pm k) (fail "constant pool index " k " is no entry")))
+            (utf8 [k] (let [[h s] (raw k)] (when-not (= h 'Utf8) (fail "index " k " is a " h ", not a Utf8")) s))
+            (nat [k] (let [[h n d] (raw k)] (when-not (= h 'NameAndType) (fail "index " k " is a " h ", not a NameAndType"))
+                       [(utf8 n) (utf8 d)]))
+            (clazz [k] (let [[h n] (raw k)] (when-not (= h 'Class) (fail "index " k " is a " h ", not a Class")) (utf8 n)))
+            (entry [k]
+              (or (.get memo k)
+                  (let [[h a b] (raw k)
+                        e (case h
+                            Utf8 [:utf8 a]
+                            Integer [:int a]
+                            Float [:float (second a)]
+                            Long [:long a]
+                            Double [:double (second a)]
+                            Class [:class (utf8 a)]
+                            String [:string (utf8 a)]
+                            Fieldref (into [:field (clazz a)] (nat b))
+                            Methodref (into [:method (clazz a)] (nat b))
+                            InterfaceMethodref (into [:imethod (clazz a)] (nat b))
+                            NameAndType (into [:nat] (nat k))
+                            MethodHandle (let [r (entry b)]
+                                           (when-not (#{:field :method :imethod} (first r)) (fail "a MethodHandle's reference " b " is a " (first r)))
+                                           [:mh a r])
+                            MethodType [:mtype (utf8 a)]
+                            Dynamic (into [:dynamic a] (nat b))
+                            InvokeDynamic (into [:indy a] (nat b))
+                            Module [:module (utf8 a)]
+                            Package [:package (utf8 a)])
+                        e (if-let [n (ord k)] (conj e n) e)]
+                    (.put memo k e)
+                    e)))]
+      entry))))
+
+(defn entries
+  "The :full pool's resolver, a later entry of the same data as an earlier member reference (a field's, a method's) with
+  its ordinal; throws on two entries of the same data of another kind."
+  [full-form]
+  (let [pm (pool-map full-form)
+        plain (resolver pm)
+        groups (reduce (fn [m [k]] (update m (plain k) (fnil conj []) k)) {} (rest (nth full-form 2)))
+        ord (into {} (for [[e ks] groups :when (next ks) [i k] (map-indexed vector ks) :when (pos? i)]
+                       (do (when-not (#{:field :method :imethod} (first e))
+                             (fail "entries " (first ks) " and " k " are the same: " (pr-str e)))
+                           [k i])))]
+    (if (empty? ord) plain (resolver pm ord))))
+
+(defn children
+  "The entries an entry refers to, in the order javac's PoolWriter writes them (its writeConstant)."
+  [e]
+  (case (first e)
+    (:class :string :mtype :module :package) [[:utf8 (second e)]]
+    (:field :method :imethod) (let [[_ c n d] e] [[:class c] [:nat n d]])
+    :nat (let [[_ n d] e] [[:utf8 n] [:utf8 d]])
+    :mh [(nth e 2)]
+    (:dynamic :indy) (let [[_ _ n d] e] [[:nat n d]])
+    []))
+
+(defn wide-entry? [e] (contains? #{:long :double} (first e)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; descriptors and the initial frame
+
+(defn- field-type-end
+  "The index after the field type starting at i in descriptor d."
+  ^long [^String d ^long i]
+  (let [c (.charAt d (int i))]
+    (case c
+      (\B \C \D \F \I \J \S \Z) (inc i)
+      \L (let [j (.indexOf d ";" (int i))] (when (neg? j) (fail "descriptor " d)) (inc j))
+      \[ (field-type-end d (inc i))
+      (fail "descriptor " d))))
+
+(defn- vt-of-field-type [^String t]
+  (case (.charAt t 0)
+    (\B \C \I \S \Z) :int
+    \F :float \J :long \D :double
+    \L [:object (subs t 1 (dec (count t)))]
+    \[ [:object t]))
+
+(defn initial-locals
+  "The implicit first frame's locals (JVMS 4.10.1.6) of a method: this (uninitialized in a constructor but Object's) and the
+  parameters, as verification types (a long or a double one item)."
+  [this-name ^long access ^String name ^String desc]
+  (when-not (and (string? desc) (.startsWith desc "(")) (fail "method descriptor " (pr-str desc)))
+  (let [params (loop [i 1 out []]
+                 (if (= \) (.charAt desc (int i)))
+                   out
+                   (let [j (field-type-end desc i)] (recur j (conj out (vt-of-field-type (subs desc i j)))))))]
+    (if (pos? (bit-and access 0x0008))
+      params
+      (into [(if (and (= name "<init>") (not= this-name "java/lang/Object")) :uninit-this [:object this-name])] params))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; code: labels
+
+(def debug-attributes '#{LineNumberTable LocalVariableTable LocalVariableTypeTable CharacterRangeTable})
+
+(def ^:private code-ta-targets #{0x40 0x41 0x43 0x44 0x45 0x46 0x47 0x48 0x49 0x4a 0x4b})
+
+(defn frame-pcs
+  "The offsets of a :full StackMapTable's frames."
+  [frames]
+  (loop [fs frames prev -1 out []]
+    (if-let [[k a b] (first fs)]
+      (let [delta (case k (:same) a (:same1) (- (long a) 64) (:same1x :samex :full) a (:chop :append) b)
+            pc (+ prev (long delta) 1)]
+        (recur (next fs) pc (conj out pc)))
+      out)))
+
+(defn- code-pcs
+  "Every offset a :full Code attribute refers to: branch and switch targets, handlers' ranges, the debug tables', frames',
+  uninitialized types' (new's) and type annotations'."
+  [insns handlers attrs]
+  (let [acc (java.util.TreeSet.)
+        add (fn [x] (.add acc (long x)))]
+    (doseq [[pc nm & xs] insns]
+      (case (second (ops/by-name nm))
+        (:br2 :br4) (add (+ (long pc) (long (first xs))))
+        :tableswitch (do (add (+ (long pc) (long (first xs)))) (doseq [o (nth xs 3)] (add (+ (long pc) (long o)))))
+        :lookupswitch (do (add (+ (long pc) (long (first xs)))) (doseq [[_ o] (second xs)] (add (+ (long pc) (long o)))))
+        nil))
+    (doseq [[s e h] handlers] (add s) (add e) (add h))
+    (doseq [[h _ & items] attrs]
+      (case h
+        LineNumberTable (doseq [[pc] items] (add pc))
+        (LocalVariableTable LocalVariableTypeTable) (doseq [[s l] items] (add s) (add (+ (long s) (long l))))
+        StackMapTable (do (doseq [pc (frame-pcs items)] (add pc))
+                          (doseq [f items x (tree-seq coll? seq f) :when (and (vector? x) (= :uninit (first x)))] (add (second x))))
+        (RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations)
+        (doseq [[tt info] items :when (code-ta-targets tt)]
+          (if (#{0x40 0x41} tt)
+            (doseq [[s l] info] (add s) (add (+ (long s) (long l))))
+            (add (first info))))
+        nil))
+    (vec acc)))
+
+(defn label-symbol [^long i] (symbol (str "L" i)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lifting :full forms
+
+(def ^:private class-ops '#{new anewarray checkcast instanceof multianewarray})
+
+(declare lift-annotation*)
+
+(defn- lift-ev [ent [t & xs]]
+  (case t
+    ("B" "C" "I" "S" "Z") [t (let [[k v] (ent (first xs))] (when-not (= k :int) (fail "element value " t)) v)]
+    "J" [t (let [[k v] (ent (first xs))] (when-not (= k :long) (fail "element value J")) v)]
+    "F" [t (let [[k v] (ent (first xs))] (when-not (= k :float) (fail "element value F")) v)]
+    "D" [t (let [[k v] (ent (first xs))] (when-not (= k :double) (fail "element value D")) v)]
+    ("s" "c") [t (let [[k v] (ent (first xs))] (when-not (= k :utf8) (fail "element value " t)) v)]
+    "e" [t (second (ent (first xs))) (second (ent (second xs)))]
+    "@" [t (lift-annotation* ent (first xs))]
+    "[" (into ["["] (map #(lift-ev ent %)) xs)))
+
+(defn- lift-annotation* [ent [t & pairs]]
+  (into [(second (ent t))] (map (fn [[n v]] [(second (ent n)) (lift-ev ent v)])) pairs))
+
+(defn- lift-annotation [ent a] (lift-annotation* ent a))
+
+(declare lift-attrs)
+
+(defn- utf8-of [ent k] (let [[h v] (ent k)] (when-not (= h :utf8) (fail "index " k " is no Utf8")) v))
+(defn- class-of [ent k] (let [[h v] (ent k)] (when-not (= h :class) (fail "index " k " is no Class")) v))
+(defn- opt [f k] (when-not (zero? (long k)) (f k)))
+(defn- kind-of [ent k kind] (let [e (ent k)] (when-not (= kind (first e)) (fail "index " k " is no " kind)) (second e)))
+
+(defn- lift-vt [ent lab vt]
+  (if (vector? vt)
+    (case (first vt) :object [:object (class-of ent (second vt))] :uninit [:uninit (lab (second vt))])
+    vt))
+
+(defn- lift-frames [ent lab ctx items]
+  (let [pcs (frame-pcs items)
+        lv #(lift-vt ent lab %)]
+    (loop [fs items pcs pcs prev (:locals0 ctx) out []]
+      (if-let [[k a b & more :as f] (first fs)]
+        (let [[locals stack]
+              (case k
+                :same [prev []]
+                :samex [prev []]
+                :same1 [prev [(lv b)]]
+                :same1x [prev [(lv b)]]
+                :chop (let [n (- 251 (long a))]
+                        (when (> n (count prev)) (fail "a chop frame removes " n " of " (count prev) " locals"))
+                        [(subvec prev 0 (- (count prev) n)) []])
+                :append [(into prev (map lv) more) []]
+                :full [(mapv lv b) (mapv lv (first more))])]
+          (recur (next fs) (next pcs) locals (conj out [(lab (first pcs)) locals stack k])))
+        out))))
+
+(defn- lift-type-annotation [ent lab [tt info path ann]]
+  [tt (cond
+        (not lab) info
+        (#{0x40 0x41} tt) (mapv (fn [[s l i]] [(lab s) (lab (+ (long s) (long l))) i]) info)
+        (#{0x43 0x44 0x45 0x46} tt) [(lab (first info))]
+        (#{0x47 0x48 0x49 0x4a 0x4b} tt) [(lab (first info)) (second info)]
+        :else info)
+   path (lift-annotation ent ann)])
+
+(defn- lift-code [ent ctx [{:keys [max-stack max-locals]} code [_ & handlers] [_ & attrs]]]
+  (when-not (= 'insns (first code)) (fail "a code array that is no instruction sequence"))
+  (let [insns (rest code)
+        len (if (seq insns) (let [[pc nm :as i] (last insns)]
+                              ;; the code's length: the last instruction's end, from its encoding's size
+                              (+ (long pc) (ops/insn-length i)))
+                0)
+        starts (into #{len} (map first) insns)
+        pcs (code-pcs insns handlers attrs)
+        _ (doseq [pc pcs] (when-not (starts pc) (fail "offset " pc " is no instruction's start")))
+        labels (into {} (map-indexed (fn [i pc] [pc (label-symbol i)])) pcs)
+        lab (fn [pc] (or (labels pc) (fail "no label at " pc)))
+        cx (assoc ctx :lab lab)
+        body (loop [is insns out (transient ['insns])]
+               (if-let [[pc nm & xs] (first is)]
+                 (let [out (if-let [l (labels pc)] (conj! out l) out)
+                       kind (second (ops/by-name nm))
+                       target #(lab (+ (long pc) (long %)))
+                       insn (case kind
+                              (:cp1 :cp2)
+                              (let [e (ent (first xs))]
+                                [nm (if (and (class-ops nm) (= :class (first e))) (second e) e)])
+                              :multianewarray (let [e (ent (first xs))]
+                                                [nm (if (= :class (first e)) (second e) e) (second xs)])
+                              (:invokeinterface :invokedynamic) (into [nm (ent (first xs))] (rest xs))
+                              (:br2 :br4) [nm (target (first xs))]
+                              :tableswitch (let [[d lo hi offs] xs] [nm (target d) lo hi (mapv target offs)])
+                              :lookupswitch (let [[d pairs] xs] [nm (target d) (mapv (fn [[m o]] [m (target o)]) pairs)])
+                              (into [nm] xs))]
+                   (recur (next is) (conj! out insn)))
+                 (persistent! (if-let [l (labels len)] (conj! out l) out))))]
+    [{:max-stack max-stack :max-locals max-locals}
+     (apply list body)
+     (apply list 'handlers (map (fn [[s e h c]] [(lab s) (lab e) (lab h) (opt #(class-of ent %) c)]) handlers))
+     (apply list 'attrs (lift-attrs ent cx attrs))]))
+
+(defn- lift-items [ent ctx head items]
+  (let [lab (:lab ctx)
+        u8 #(utf8-of ent %)
+        cl #(class-of ent %)]
+    (case head
+      ConstantValue [(ent (first items))]
+      (Signature SourceFile ModuleTarget CompilationID SourceID) [(u8 (first items))]
+      (NestHost ModuleMainClass) [(cl (first items))]
+      (ModuleResolution Synthetic Deprecated SourceDebugExtension) items
+      (Exceptions NestMembers PermittedSubclasses) (mapv cl items)
+      ModulePackages (mapv #(kind-of ent % :package) items)
+      InnerClasses (mapv (fn [[i o n a]] [(cl i) (opt cl o) (opt u8 n) a]) items)
+      EnclosingMethod (let [[c m] items] [(cl c) (opt #(let [e (ent %)] (when-not (= :nat (first e)) (fail "EnclosingMethod")) e) m)])
+      MethodParameters (mapv (fn [[n a]] [(opt u8 n) a]) items)
+      LineNumberTable (if lab (mapv (fn [[pc line]] [(lab pc) line]) items) items)
+      (LocalVariableTable LocalVariableTypeTable)
+      (if lab (mapv (fn [[s l n d i]] [(lab s) (lab (+ (long s) (long l))) (u8 n) (u8 d) i]) items)
+          (mapv (fn [[s l n d i]] [s l (u8 n) (u8 d) i]) items))
+      CharacterRangeTable items
+      (RuntimeVisibleAnnotations RuntimeInvisibleAnnotations) (mapv #(lift-annotation ent %) items)
+      (RuntimeVisibleParameterAnnotations RuntimeInvisibleParameterAnnotations) (mapv (fn [as] (mapv #(lift-annotation ent %) as)) items)
+      (RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations) (mapv #(lift-type-annotation ent lab %) items)
+      AnnotationDefault [(lift-ev ent (first items))]
+      BootstrapMethods (mapv (fn [[m args]]
+                               (let [h (ent m)] (when-not (= :mh (first h)) (fail "a bootstrap method that is no MethodHandle"))
+                                 [h (mapv ent args)]))
+                             items)
+      StackMapTable (do (when-not lab (fail "a StackMapTable outside Code")) (lift-frames ent lab ctx items))
+      ModuleHashes (let [[alg & hs] items] (into [(u8 alg)] (map (fn [[m h]] [(kind-of ent m :module) h])) hs))
+      Module (let [[{:keys [name flags version]} [_ & req] [_ & exps] [_ & opens] [_ & uses] [_ & provides]] items
+                   md #(kind-of ent % :module)
+                   ex (fn [[p f to]] [(kind-of ent p :package) f (mapv md to)])]
+               [{:name (md name) :flags flags :version (opt u8 version)}
+                (apply list 'requires (map (fn [[m f v]] [(md m) f (opt u8 v)]) req))
+                (apply list 'exports (map ex exps))
+                (apply list 'opens (map ex opens))
+                (apply list 'uses (map cl uses))
+                (apply list 'provides (map (fn [[c ws]] [(cl c) (mapv cl ws)]) provides))])
+      Record (mapv (fn [[_ {:keys [name desc]} & as]]
+                     (apply list 'component {:name (u8 name) :desc (u8 desc)} (lift-attrs ent (dissoc ctx :lab) as)))
+                   items)
+      Code (lift-code ent ctx items))))
+
+(defn lift-attrs [ent ctx attrs]
+  (mapv (fn [[head n & items]]
+          (if (= head 'attr)
+            (list 'attr (utf8-of ent n) (first items))
+            (do (when-not (= (name head) (utf8-of ent n)) (fail "attribute " head " named by index " n))
+                (apply list head (lift-items ent ctx head items)))))
+        attrs))
+
+(defn lift
+  "The symbolic forms of :full forms, the producer's choices of widths and frame kinds kept, the pool implied:
+    (jvm/class {:minor m :major M :access a :this NAME :super NAME-or-nil :interfaces [NAME ...]}   ; :magic n when not CAFEBABE
+      (fields (field {:access a :name N :desc D} ATTRIBUTE ...) ...)
+      (methods (method {:access a :name N :desc D} ATTRIBUTE ...) ...)
+      (attrs ATTRIBUTE ...)
+      (trailing (hex \"...\")))                                          ; only when bytes follow the class file
+  An attribute is (Name ITEM ...) with references as data and offsets as labels; Code is
+    (Code {:max-stack s :max-locals l} (insns LABEL [mnemonic operand ...] ...) (handlers [START END HANDLER CLASS-or-nil] ...)
+          (attrs ...)),
+  StackMapTable's frames [LABEL [LOCAL ...] [STACK ...] KIND]. The unreferenced entries and the pool's order are the
+  assembler's to add (arbace.repr.jvm/symbolic). Throws when the forms cannot be lifted (an index of the wrong kind, an
+  offset inside an instruction, a code array kept as bytes, two entries of the same data but member references)."
+  [full-form]
+  (let [[_ {:keys [minor major magic]} [_ & pool] {:keys [access this super interfaces]} [_ & fields] [_ & methods] [_ & attrs]
+         trailing] full-form
+        ent (entries full-form)
+        this-name (class-of ent this)
+        member (fn [kind [_ {:keys [access name desc]} & as]]
+                 (let [n (utf8-of ent name) d (utf8-of ent desc)
+                       ctx (if (= kind 'method)
+                             {:locals0 (when (and (string? n) (string? d) (some #(= 'Code (first %)) as))
+                                         (initial-locals this-name access n d))}
+                             {})]
+                   (apply list kind {:access access :name n :desc d} (lift-attrs ent ctx as))))]
+    (apply list
+           (cond-> ['jvm/class
+                    (cond-> {:minor minor :major major :access access :this this-name :super (opt #(class-of ent %) super)
+                             :interfaces (mapv #(class-of ent %) interfaces)}
+                      magic (assoc :magic magic))
+                    (apply list 'fields (map #(member 'field %) fields))
+                    (apply list 'methods (map #(member 'method %) methods))
+                    (apply list 'attrs (lift-attrs ent {} attrs))]
+             trailing (conj trailing)))))
+
+(defn pool-entries
+  "The :full pool's entries as data, in index order: [[k entry] ...]."
+  [full-form]
+  (let [ent (entries full-form)]
+    (mapv (fn [[k]] [k (ent k)]) (rest (nth full-form 2)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the choices set aside
+
+(def ^:private narrow '{ldc_w ldc goto_w goto jsr_w jsr})
+
+(declare bare-attr)
+
+(defn- bare-items [head items]
+  (case head
+    StackMapTable (mapv #(subvec % 0 3) items)
+    Code (let [[m [_ & body] hs [_ & as]] items]
+           [m (apply list 'insns (map (fn [x] (if (vector? x)
+                                                (let [nm (first x)]
+                                                  (cond (narrow nm) (assoc x 0 (narrow nm))
+                                                        (= nm 'wide) (subvec x 1)
+                                                        :else x))
+                                                x))
+                                      body))
+            hs (apply list 'attrs (map #(bare-attr %) as))])
+    Record (mapv (fn [[c m & as]] (apply list c m (map #(bare-attr %) as))) items)
+    items))
+
+(defn bare-attr [[head & items :as a]]
+  (if (= head 'attr) a (apply list head (bare-items head items))))
+
+(defn bare
+  "The symbolic forms with every producer's choice set aside: the choices section, the widths (ldc_w, goto_w, jsr_w and wide
+  as ldc, goto, jsr and the plain instruction) and the frames' kinds. What is left is the class's content."
+  [form]
+  (apply list
+         (keep (fn [x]
+                 (if (seq? x)
+                   (case (first x)
+                     choices nil
+                     (fields methods) (apply list (first x) (map (fn [[k m & as]] (apply list k m (map bare-attr as))) (rest x)))
+                     attrs (apply list 'attrs (map bare-attr (rest x)))
+                     x)
+                   x))
+               form)))
+
+(defn- relabel-code
+  "A bare Code attribute's items with the debug attributes removed and the labels nothing else refers to dropped, the rest
+  numbered again in their order."
+  [[m [_ & body] hs [_ & as]]]
+  (let [as (remove #(debug-attributes (first %)) as)
+        rest-forms [hs as (remove symbol? body)]
+        used (into #{} (filter symbol?) (tree-seq coll? seq rest-forms))
+        kept (filter used (filter symbol? body))
+        ren (into {} (map-indexed (fn [i l] [l (label-symbol i)])) kept)
+        walk (fn walk [x] (cond (symbol? x) (get ren x x) (vector? x) (mapv walk x) (seq? x) (apply list (map walk x))
+                                (map? x) x :else x))]
+    [m (apply list 'insns (keep (fn [x] (if (symbol? x) (ren x) (walk x))) body)) (walk hs) (apply list 'attrs (map walk as))]))
+
+(defn code-view
+  "The bare forms with the debug attributes (LineNumberTable, LocalVariableTable, LocalVariableTypeTable,
+  CharacterRangeTable) set aside: two class files with equal views have the same code."
+  [form]
+  (let [strip (fn [as] (keep (fn [[h & items :as a]]
+                               (cond (debug-attributes h) nil
+                                     (= h 'Code) (apply list 'Code (relabel-code items))
+                                     :else a))
+                             as))]
+    (apply list
+           (map (fn [x]
+                  (if (seq? x)
+                    (case (first x)
+                      (fields methods) (apply list (first x) (map (fn [[k m & as]] (apply list k m (strip as))) (rest x)))
+                      attrs (apply list 'attrs (strip (rest x)))
+                      x)
+                    x))
+                (bare form)))))

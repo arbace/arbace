@@ -5,14 +5,18 @@
 ;; BootstrapMethods, the six attributes the corpora do not hold (CharacterRangeTable, CompilationID, ModuleHashes,
 ;; RuntimeInvisibleParameterAnnotations, SourceID, Synthetic), an unknown attribute, bytes after the class file, another magic), each encoded and decoded again to the
 ;; same forms and its .ae text read back to them; and the fallbacks: a switch's padding not zero keeps the code as bytes, an
-;; attribute whose length its structure does not fill is kept as bytes, both printed back byte for byte. A script:
+;; attribute whose length its structure does not fill is kept as bytes, both printed back byte for byte. And the symbolic layer (JV2):
+;; a class's symbolic forms by hand, assembled with the assembler's choices and read again to the same forms, the choices checked
+;; (wide, ldc_w past entry 255, javac's fatcode past 32 KB, every frame kind, a duplicate member reference, unreferenced entries),
+;; then the same forms with other choices stated (ldc_w, goto_w, a full frame, a method order) kept. A script:
 ;;
 ;;   EXE test/jvm/unit.ae        prints pass or FAIL a line a test, exit status 1 on a failure
 ;;
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns jvm.unit
   (:require [arbace.repr.jvm :as jvm]
-            [arbace.repr.jvm.full :as full]))
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]))
 
 (def pool
   '(pool
@@ -92,5 +96,118 @@
         bad (full/encode (apply list (assoc f 6 attrs)))
         [r why] (jvm/roundtrip bad)]
     (report "a known attribute that is not its structure: kept as bytes, counted apart" (= r :raw-attribute) (str r " " why))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the symbolic layer (JV2): symbolic forms by hand, assembled bare (the assembler's choices) and read again to the same forms,
+;; the choices it made checked; then forms that state other choices, kept
+
+(def obj [:object "U"])
+
+(defn- nops [n] (repeat n '[nop]))
+
+(def sym-class
+  (list 'jvm/class {:minor 0 :major 70 :access 0x0021 :this "U" :super "java/lang/Object" :interfaces ["java/lang/Runnable"]}
+        '(fields (field {:access 0x0008 :name "f" :desc "I"} (ConstantValue [:int 3])))
+        (list 'methods
+              ;; wide, both switches, the constants, member references, a duplicate one, invokedynamic, frames same, same1, append
+              (list 'method {:access 0x0009 :name "m" :desc "(I)V"}
+                    (list 'Code {:max-stack 4 :max-locals 400}
+                          (apply list 'insns
+                                 (concat
+                                  '[[iload 300] [pop] [iinc 300 -2] [iinc 1 200] [iload_0] [tableswitch L0 1 2 [L0 L1]]
+                                    L0 [iload_0] [lookupswitch L1 [[1 L1] [5 L1]]]
+                                    L1 [ldc [:string "x"]] [pop] [ldc2_w [:long 5]] [pop2] [ldc [:class "U"]] [pop]]
+                                  ;; 300 strings: the pool passes 255, the last ldc takes ldc_w
+                                  (mapcat (fn [i] [['ldc [:string (str "s" i)]] '[pop]]) (range 300))
+                                  '[[ldc [:string "late"]] [pop]
+                                    [aconst_null] [invokeinterface [:imethod "java/lang/Runnable" "run" "()V"] 1]
+                                    [invokevirtual [:method "U" "g" "()V"]] [invokevirtual [:method "U" "g" "()V" 1]]
+                                    [invokedynamic [:indy 0 "run" "()Ljava/lang/Runnable;"]] [pop]
+                                    [getstatic [:field "U" "f" "I"]] [ifeq L2] [iconst_1] [pop]
+                                    L2 [new "java/lang/Object"] [dup] [invokespecial [:method "java/lang/Object" "<init>" "()V"]]
+                                    [astore_1] [goto L3]
+                                    L3 [return] L4]))
+                          '(handlers [L0 L1 L2 "java/lang/Exception"] [L1 L2 L2 nil])
+                          (list 'attrs
+                                '(LineNumberTable [L0 10] [L1 11])
+                                (list 'StackMapTable ['L0 [:int] []] ['L1 [:int] [:int]] ['L2 [:int] []]
+                                      ['L3 [:int obj] []])
+                                '(LocalVariableTable [L0 L4 "a" "I" 0]))))
+              ;; frames samex, same1x, chop, full, uninitialized; a method of 33,000 bytes: javac's fatcode, every goto wide
+              (list 'method {:access 0x0009 :name "big" :desc "()V"}
+                    (list 'Code {:max-stack 2 :max-locals 6}
+                          (apply list 'insns
+                                 (concat
+                                  '[[aconst_null] [astore_0] [goto L0]] '[L0] (nops 70) '[L1] (nops 70) '[[iconst_0] L2 [pop]]
+                                  '[[aconst_null] [pop] [iconst_0] [ifeq L3]] '[L3]
+                                  '[[iconst_0] [istore_0] [iconst_0] [istore_1] [iconst_0] [istore_2] [iconst_0] [istore_3]
+                                    [iconst_0] [istore 4] L4 [goto L6] L5 [new "U"] L6 [nop] [goto L7]]
+                                  (nops 33000)
+                                  '[L7 [return]]))
+                          '(handlers)
+                          (list 'attrs
+                                (list 'StackMapTable ['L0 [obj] []] ['L1 [obj] []] ['L2 [obj] [:int]] ['L3 [] []]
+                                      ['L4 [:int :int :int :int :int] []] ['L6 [:int :int :int :int :int] [[:uninit 'L5]]]
+                                      ['L7 [:int :int :int :int :int] []])))))
+        (list 'attrs
+              '(SourceFile "U.java")
+              '(BootstrapMethods [[:mh 6 [:method "java/lang/invoke/LambdaMetafactory" "metafactory" "()V"]] [[:mtype "()V"] [:int 1]]])
+              '(InnerClasses ["U$I" "U" "I" 8]))
+        '(unreferenced [:class "java/lang/Math"] [:utf8 "java/lang/Math"])))
+
+(defn- code-of [form mname]
+  (some (fn [[_ m & as]] (when (= mname (:name m)) (some #(when (= 'Code (first %)) %) as)))
+        (rest (some #(when (and (seq? %) (= 'methods (first %))) %) form))))
+
+(defn- mnemonics [code] (keep #(when (vector? %) (first %)) (rest (nth code 2))))
+(defn- kinds [code] (map #(nth % 3) (rest (some #(when (= 'StackMapTable (first %)) %) (rest (nth code 4))))))
+
+(let [b (jvm/assemble sym-class)
+      s (jvm/symbolic (full/decode b))
+      m (code-of s "m") big (code-of s "big")]
+  (report "symbolic: assembled bare and read again, the same forms" (= (sym/bare s) sym-class)
+          (str "\n got " (subs (pr-str (sym/bare s)) 0 600)))
+  (report "symbolic: the kept forms assemble byte for byte" (java.util.Arrays/equals b (jvm/assemble s)) "")
+  (report "symbolic: the .ae text read back" (= (jvm/parse (jvm/layout s)) s) "")
+  (report "symbolic: wide chosen for local 300 and iinc's constant 200"
+          (= ['wide 'wide 'wide] (take 3 (filter #{'wide} (mnemonics m)))) (pr-str (take 4 (mnemonics m))))
+  (report "symbolic: ldc_w chosen past entry 255, ldc before" (and (= 'ldc (first (filter #{'ldc 'ldc_w} (mnemonics m))))
+                                                                   (some #{'ldc_w} (mnemonics m))) "")
+  (report "symbolic: a duplicate member reference kept apart" (some #(and (vector? %) (= [:method "U" "g" "()V" 1] (second %))) (rest (nth m 2))) "")
+  (report "symbolic: the frames' kinds chosen (same same1 samex append)" (= [:same :same1 :samex :append] (kinds m)) (pr-str (kinds m)))
+  (report "symbolic: the frames' kinds chosen (append samex same1x chop full same1 samex)"
+          (= [:append :samex :same1x :chop :full :same1 :samex] (kinds big)) (pr-str (kinds big)))
+  (report "symbolic: fatcode, every goto wide, the if short" (and (every? #{'goto_w} (filter #{'goto 'goto_w} (mnemonics big)))
+                                                                  (some #{'ifeq} (mnemonics big))) "")
+  (report "symbolic: the unreferenced entries kept" (some #(and (seq? %) (= 'unreferenced (first %))) s) "")
+  ;; other choices stated: an ldc_w and a goto_w the offsets do not need, a full frame where same would do, the pool reordered
+  (let [k (-> (vec sym-class)
+              (update 3 (fn [ms] (apply list 'methods
+                                        (map (fn [[h mm & as :as meth]]
+                                               (if (= "m" (:name mm))
+                                                 (apply list h mm (map (fn [a] (if (= 'Code (first a))
+                                                                                 (let [[c x [_ & is] hs [_ & atts]] a]
+                                                                                   (list c x (apply list 'insns (map #(case %
+                                                                                                                         [ldc [:string "x"]] '[ldc_w [:string "x"]]
+                                                                                                                         [goto L3] '[goto_w L3]
+                                                                                                                         %) is))
+                                                                                         hs (apply list 'attrs (map #(if (= 'StackMapTable (first %))
+                                                                                                                       (apply list 'StackMapTable (assoc-in (vec (rest %)) [0 3] :full))
+                                                                                                                       %) atts))))
+                                                                                 a))
+                                                                as))
+                                                 meth))
+                                             (rest ms)))))
+              (conj '(choices (method-order 1 0)))
+              (->> (apply list)))
+        kb (jvm/assemble k)
+        ks (jvm/symbolic (full/decode kb))
+        km (code-of ks "m")]
+    (report "symbolic: stated choices kept (ldc_w, goto_w, a full frame)"
+            (and (some #{'ldc_w} (take 12 (mnemonics km))) (some #{'goto_w} (mnemonics km)) (= :full (first (kinds km))))
+            (pr-str (take 12 (mnemonics km)) (kinds km)))
+    (report "symbolic: stated choices, the same class bare" (= (sym/bare ks) sym-class) "")
+    (report "symbolic: stated choices, the method order kept" (= [1 0] (vec (jvm/choice-of ks 'method-order))) (pr-str (jvm/choice-of ks 'method-order)))
+    (report "symbolic: stated choices kept print byte for byte" (java.util.Arrays/equals kb (jvm/assemble ks)) "")))
 
 (System/exit (if (zero? @failures) 0 1))

@@ -1,0 +1,474 @@
+(ns arbace.repr.jvm.assemble
+  "repr/jvm's assembler (doc/jvm/SPEC.md §7, JV2): symbolic forms (arbace.repr.jvm.symbolic) to :full forms
+  (arbace.repr.jvm.full), choosing what the symbolic forms leave open:
+  - the constant pool's order, as javac's PoolWriter makes it (jdk26u's com/sun/tools/javac/jvm/PoolWriter.java,
+    ClassWriter.java, Gen.java and Code.java, read at baf63fbe4, no code copied): first every method's code, the methods
+    in javac's Gen order (javac-order; the choices section's method-order when stated), each instruction's reference and
+    each catch's class before its handler's first instruction; then the class file in its byte order (this class, its
+    super class, its interfaces, the fields, the methods, the attributes, each attribute's name before its items; the
+    bootstrap arguments before the handles), each reference put when first met; an entry put takes the next index and the
+    entries it refers to follow it, breadth first (PoolWriter's todo queue). The entries nothing refers to (javac's class
+    references of constant expressions) are put before the code, or with choices stated after the rest. The producer's
+    other orders are the choices section's pins, (pins [K ENTRY] ...): ENTRY takes index K whatever comes next;
+  - ldc or ldc_w by the index (<= 255), wide by the local's index (> 255) or iinc's constant (outside a byte);
+  - goto and jsr short unless a jump does not fit in 16 bits, then every goto and jsr of the method wide (javac's fatcode);
+  - each StackMapTable frame's kind, the shortest JVMS 4.7.4 allows against the frame before (javac's
+    StackMapTableFrame.getInstance), unless the frame states its kind.
+  ldc_w, goto_w, jsr_w and wide stated in the forms are kept, and so are the frames' kinds. (assemble form) is the :full
+  forms; (learn form pool) the method order and the pins that give a class's own pool back."
+  (:require [arbace.repr.jvm.symbolic :as sym]
+            [arbace.repr.jvm.ops :as ops]))
+
+(set! *warn-on-reflection* true)
+
+(defn- fail [& xs] (throw (ex-info (apply str "repr/jvm assemble: " xs) {})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the constant pool
+
+(defn- pool-state [pins oracle]
+  {:index (java.util.HashMap.) :entries (java.util.ArrayList.) :next (long-array [1]) :queue (java.util.ArrayDeque.)
+   :pins pins :oracle oracle :learned (java.util.ArrayList.)})
+
+(defn- alloc-raw! [st e ^long k]
+  (.put ^java.util.HashMap (:index st) e k)
+  (.add ^java.util.ArrayList (:entries st) [k e])
+  (aset ^longs (:next st) 0 (+ k (if (sym/wide-entry? e) 2 1))))
+
+(defn- alloc!
+  "e's index: the next, after the entries pinned there (or, learning, the oracle's entries there that are not e)."
+  ^long [st e]
+  (let [^java.util.HashMap index (:index st)]
+    (loop []
+      (let [k (aget ^longs (:next st) 0)
+            pinned (if-let [o (:oracle st)]
+                     (let [a (o k)]
+                       (cond (nil? a) (fail "the entry " (pr-str e) " is not in the class's pool (index " k ")")
+                             (= a e) nil
+                             :else (do (.add ^java.util.ArrayList (:learned st) [k a]) a)))
+                     ((:pins st) k))]
+        (if (and pinned (not= pinned e) (not (.containsKey index pinned)))
+          (do (alloc-raw! st pinned k) (recur))
+          (do (alloc-raw! st e k) k))))))
+
+(defn put!
+  "The index of entry e, put into the pool when it is not there (PoolWriter.writeIfNeeded)."
+  ^long [st e]
+  (if-let [k (.get ^java.util.HashMap (:index st) e)]
+    (long k)
+    (let [k (alloc! st e)
+          ^java.util.ArrayDeque q (:queue st)
+          first? (.isEmpty q)]
+      (.addLast q e)
+      (when first?
+        (while (not (.isEmpty q))
+          (doseq [c (sym/children (.peekFirst q))] (put! st c))
+          (.removeFirst q)))
+      k)))
+
+(defn- finish!
+  "The pins (or the oracle's entries) not taken yet, at their indices."
+  [st]
+  (if-let [o (:oracle st)]
+    (loop []
+      (let [k (aget ^longs (:next st) 0)]
+        (when-let [a (o k)]
+          (when (.containsKey ^java.util.HashMap (:index st) a) (fail "the oracle's entry " k " is taken"))
+          (.add ^java.util.ArrayList (:learned st) [k a])
+          (alloc-raw! st a k)
+          (recur))))
+    (doseq [[k e] (sort-by key (:pins st))]
+      (when-not (.containsKey ^java.util.HashMap (:index st) e)
+        (when (not= k (aget ^longs (:next st) 0)) (fail "pin " k " where the pool is at " (aget ^longs (:next st) 0)))
+        (alloc-raw! st e k)))))
+
+(defn- full-entry [^java.util.HashMap index e]
+  (let [ix (fn [x] (or (.get index x) (fail "no index for " (pr-str x))))]
+    (case (first e)
+      :utf8 (list 'Utf8 (second e))
+      :int (list 'Integer (second e))
+      :float (list 'Float (list 'bits (second e)))
+      :long (list 'Long (second e))
+      :double (list 'Double (list 'bits (second e)))
+      :class (list 'Class (ix [:utf8 (second e)]))
+      :string (list 'String (ix [:utf8 (second e)]))
+      :mtype (list 'MethodType (ix [:utf8 (second e)]))
+      :module (list 'Module (ix [:utf8 (second e)]))
+      :package (list 'Package (ix [:utf8 (second e)]))
+      (:field :method :imethod) (let [[h c n d] e]
+                                  (list ({:field 'Fieldref :method 'Methodref :imethod 'InterfaceMethodref} h)
+                                        (ix [:class c]) (ix [:nat n d])))
+      :nat (list 'NameAndType (ix [:utf8 (nth e 1)]) (ix [:utf8 (nth e 2)]))
+      :mh (list 'MethodHandle (nth e 1) (ix (nth e 2)))
+      :dynamic (list 'Dynamic (nth e 1) (ix [:nat (nth e 2) (nth e 3)]))
+      :indy (list 'InvokeDynamic (nth e 1) (ix [:nat (nth e 2) (nth e 3)])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; code
+
+(def ^:private class-ops '#{new anewarray checkcast instanceof multianewarray})
+
+(defn- insn-ref
+  "The entry a symbolic instruction refers to, or nil."
+  [[nm x]]
+  (case (second (ops/by-name nm))
+    (:cp1 :cp2 :multianewarray) (if (string? x) [:class x] x)
+    (:invokeinterface :invokedynamic) x
+    nil))
+
+(defn- find-section [xs h] (some #(when (and (seq? %) (= h (first %))) %) xs))
+
+(defn code-refs
+  "Phase one's references of a symbolic Code attribute's items, in javac's order: each catch's class at its handler's label
+  (Gen.genCatch registers it before the handler's code), each instruction's reference."
+  [[_ [_ & body] [_ & handlers]]]
+  (let [catches (reduce (fn [m [_ _ h c]] (if c (update m h (fnil conj []) c) m)) {} handlers)]
+    (into [] (mapcat (fn [x] (if (symbol? x) (map (fn [c] [:class c]) (catches x)) (when-let [e (insn-ref x)] [e])))) body)))
+
+(defn javac-order
+  "The methods' indices in the order javac's Gen generates their code, as far as the class file shows it: the file's order
+  (the members scope's), but an enum's $values() first (Lower prepends it to the class's definitions), and in a record the
+  methods of the source and the bridges first, then the members Lower appends (toString, hashCode and equals, an invokedynamic
+  of their own name (ObjectMethods), and the components' accessors it makes: those whose code is aload_0, getfield of the
+  component, return), then <clinit> (Gen.normalizeDefs appends it)."
+  [hdr methods attrs]
+  (let [n (count methods)
+        nm #(:name (second (methods %)))
+        enum? (pos? (bit-and (long (:access hdr)) 0x4000))
+        comps (some (fn [[h & items]] (when (= h 'Record) (into #{} (map (fn [[_ m]] [(:name m) (:desc m)])) items))) attrs)
+        code-of (fn [i] (some #(when (= 'Code (first %)) (rest (second (rest %)))) (drop 2 (methods i))))
+        generated? (fn [i]
+                     (let [{mn :name md :desc} (second (methods i))
+                           body (remove symbol? (code-of i))]
+                       (or (and (#{"toString" "hashCode" "equals"} mn)
+                                (some #(and (= 'invokedynamic (first %)) (= mn (nth (second %) 2 nil))) body))
+                           (and (string? md) (.startsWith ^String md "()")
+                                (contains? comps [mn (subs md 2)])
+                                (= 3 (count body)) (= 'aload_0 (ffirst body)) (= 'getfield (first (second body)))
+                                (= [:field (:this hdr) mn (subs md 2)] (second (second body)))))))]
+    (cond
+      enum? (let [v (filter #(= "$values" (nm %)) (range n))] (concat v (remove (set v) (range n))))
+      comps (let [g (filter generated? (range n))
+                  c (filter #(= "<clinit>" (nm %)) (range n))]
+              (concat (remove (set (concat g c)) (range n)) g c))
+      :else (range n))))
+
+(defn- phase-one!
+  "Puts every method's code references, the methods in order; with infer? (learning) the order is javac's as the oracle's
+  pool shows it: at each step the method whose first new reference is the pool's next entry (else the earliest such
+  entry's), a method that puts nothing new where it stands. The order taken."
+  [st methods order infer?]
+  (let [refs (mapv (fn [m] (if-let [code (some #(when (= 'Code (first %)) %) (drop 2 m))] (code-refs (rest code)) [])) methods)
+        ^java.util.HashMap index (:index st)]
+    (if-not infer?
+      (do (doseq [i order e (refs i)] (put! st e)) (vec order))
+      (let [o (:oracle st)
+            where (into {} (map (fn [[k e]] [e k])) o)
+            cursor (long-array (count methods))
+            fresh (fn [i] ;; i's first reference not in the pool yet, its cursor advanced to it
+                    (let [rs (refs i)]
+                      (loop [c (aget cursor i)]
+                        (cond (>= c (count rs)) (do (aset cursor i c) nil)
+                              (.containsKey index (rs c)) (recur (inc c))
+                              :else (do (aset cursor i c) (rs c))))))]
+        (loop [remaining (vec (range (count methods))) out []]
+          (if (empty? remaining)
+            out
+            (let [nxt (aget ^longs (:next st) 0)
+                  want (o nxt)
+                  cands (mapv (fn [i] [i (fresh i)]) remaining)
+                  ;; how many of the pool's next entries method i's code would allocate, in order (at most 256)
+                  score (fn [i]
+                          (let [rs (refs i) seen (java.util.HashSet.) q (java.util.ArrayDeque.) k (long-array [nxt]) n (long-array [0])
+                                alloc (fn [e] ;; false at the first entry that is not the pool's
+                                        (if (or (.containsKey index e) (.contains seen e))
+                                          true
+                                          (when (and (< (aget n 0) 256) (= e (o (aget k 0))))
+                                            (.add seen e) (.addLast q e)
+                                            (aset k 0 (+ (aget k 0) (if (sym/wide-entry? e) 2 1)))
+                                            (aset n 0 (inc (aget n 0)))
+                                            true)))]
+                            (loop [c (aget cursor i)]
+                              (when (and (< c (count rs)) (alloc (rs c))
+                                         (loop [] (if (.isEmpty q) true
+                                                      (let [e (.removeFirst q)] (when (every? alloc (sym/children e)) (recur))))))
+                                (recur (inc c))))
+                            (aget n 0)))
+                  matching (keep (fn [[i x]] (when (and x (= x want)) i)) cands)
+                  pick (or (some (fn [[i x]] (when (nil? x) i)) (take 1 cands))
+                           (when (seq matching)
+                             (if (next matching) (apply max-key score (reverse matching)) (first matching)))
+                           (first (apply min-key (fn [[i x]] (if x (long (where x Long/MAX_VALUE)) Long/MAX_VALUE)) (rseq cands))))]
+              (doseq [e (refs pick)] (put! st e))
+              (recur (filterv #(not= % pick) remaining) (conj out pick)))))))))
+
+(defn- s16? [^long v] (<= -32768 v 32767))
+
+(defn- layout
+  "The code's instructions as [mnemonic-symbolic-insn size-fn] choices made: [insns pcs], insns the :full instructions without
+  pcs and offsets resolved yet."
+  [st body]
+  (let [index ^java.util.HashMap (:index st)
+        ix (fn [e] (long (or (.get index e) (fail "no index for " (pr-str e)))))
+        ;; each item: a label symbol, or [chosen-mnemonic kind sym-insn wide?]
+        prep (mapv (fn [x]
+                     (if (symbol? x)
+                       x
+                       (let [[nm a b :as v] x]
+                         (case nm
+                           ldc (let [i (ix (insn-ref v))] {:nm (if (<= i 255) 'ldc 'ldc_w) :v v :i i})
+                           ldc_w {:nm 'ldc_w :v v :i (ix (insn-ref v))}
+                           (iload lload fload dload aload istore lstore fstore dstore astore ret)
+                           (if (> (long a) 255) {:nm 'wide :v ['wide nm a]} {:nm nm :v v})
+                           iinc (if (or (> (long a) 255) (not (<= -128 (long b) 127))) {:nm 'wide :v ['wide nm a b]} {:nm nm :v v})
+                           {:nm nm :v v :i (when-let [e (insn-ref v)] (ix e))}))))
+                   body)
+        size (fn [pc {:keys [nm v]} fat]
+               (let [nm (if (and fat ('#{goto jsr} nm)) ({'goto 'goto_w 'jsr 'jsr_w} nm) nm)]
+                 (ops/insn-length (into [pc nm] (case nm
+                                                  (tableswitch) (rest v)
+                                                  (lookupswitch) (rest v)
+                                                  wide (rest v)
+                                                  [])))))
+        place (fn [fat]
+                (loop [xs prep pc 0 labels {} out []]
+                  (if-let [x (first xs)]
+                    (if (symbol? x)
+                      (recur (next xs) pc (assoc labels x pc) out)
+                      (recur (next xs) (+ pc (long (size pc x fat))) labels (conj out [pc x])))
+                    [labels out pc])))
+        fits? (fn [[labels out] fat]
+                (every? (fn [[pc {:keys [nm v]}]]
+                          (or (not= :br2 (second (ops/by-name nm)))
+                              (and fat ('#{goto jsr} nm))
+                              (s16? (- (long (or (labels (second v)) (fail "no label " (second v)))) (long pc)))))
+                        out))
+        p0 (place false)
+        fat (not (fits? p0 false))
+        [labels out len :as p] (if fat (place true) p0)]
+    (when (and fat (not (fits? p true))) (fail "a conditional branch does not fit in 16 bits"))
+    (let [lab (fn [l] (long (or (labels l) (fail "no label " l))))
+          insns (mapv (fn [[pc {:keys [nm v i]}]]
+                        (let [nm (if (and fat ('#{goto jsr} nm)) ({'goto 'goto_w 'jsr 'jsr_w} nm) nm)
+                              kind (second (ops/by-name nm))
+                              off #(- (lab %) (long pc))]
+                          (case kind
+                            (:cp1 :cp2) [pc nm i]
+                            :multianewarray [pc nm i (nth v 2)]
+                            :invokeinterface (into [pc nm i] (drop 2 v))
+                            :invokedynamic (into [pc nm i] (drop 2 v))
+                            (:br2 :br4) [pc nm (off (second v))]
+                            :tableswitch (let [[_ d lo hi ts] v] [pc nm (off d) lo hi (mapv off ts)])
+                            :lookupswitch (let [[_ d pairs] v] [pc nm (off d) (mapv (fn [[m t]] [m (off t)]) pairs)])
+                            :wide (into [pc 'wide] (rest v))
+                            (into [pc nm] (rest v)))))
+                      out)]
+      {:insns insns :labels labels :len len})))
+
+(declare lower-attrs)
+
+(defn- lower-vt [st pcf vt]
+  (if (vector? vt)
+    (case (first vt) :object [:object (put! st [:class (second vt)])] :uninit [:uninit (pcf (second vt))])
+    vt))
+
+(defn- canonical-kind [prev locals stack ^long delta]
+  (let [np (count prev) nl (count locals) ns (count stack)]
+    (cond
+      (and (= ns 0) (= locals prev)) (if (< delta 64) :same :samex)
+      (and (= ns 1) (= locals prev)) (if (< delta 64) :same1 :same1x)
+      (and (= ns 0) (< np nl (+ np 4)) (= prev (subvec locals 0 np))) :append
+      (and (= ns 0) (< nl np (+ nl 4)) (= locals (subvec prev 0 nl))) :chop
+      :else :full)))
+
+(defn- lower-frames [st ctx frames]
+  (let [pcf (:pc ctx)
+        lv #(lower-vt st pcf %)]
+    (loop [fs frames prev (:locals0 ctx) prev-pc -1 out []]
+      (if-let [[l locals stack kind] (first fs)]
+        (let [pc (long (pcf l))
+              delta (- pc prev-pc 1)
+              kind (or kind (canonical-kind prev locals stack delta))
+              f (case kind
+                  :same [:same delta]
+                  :samex [:samex delta]
+                  :same1 [:same1 (+ 64 delta) (lv (first stack))]
+                  :same1x [:same1x delta (lv (first stack))]
+                  :chop [:chop (- 251 (- (count prev) (count locals))) delta]
+                  :append (into [:append (+ 251 (- (count locals) (count prev))) delta] (map lv) (subvec locals (count prev)))
+                  :full [:full delta (mapv lv locals) (mapv lv stack)])]
+          (when (neg? delta) (fail "frames out of order"))
+          (recur (next fs) locals pc (conj out f)))
+        out))))
+
+(defn- lower-code [st ctx [m [_ & body] [_ & handlers] [_ & attrs]]]
+  (let [{:keys [insns labels len]} (layout st body)
+        pcf (fn [l] (or (labels l) (fail "no label " l)))
+        cx (assoc ctx :pc pcf)]
+    [m (apply list 'insns insns)
+     (apply list 'handlers (map (fn [[s e h c]] [(pcf s) (pcf e) (pcf h) (if c (put! st [:class c]) 0)]) handlers))
+     (apply list 'attrs (lower-attrs st cx attrs))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes
+
+(declare lower-annotation)
+
+(defn- lower-ev [st [t & xs]]
+  (let [p #(put! st %)]
+    (case t
+      ("B" "C" "I" "S" "Z") [t (p [:int (first xs)])]
+      "J" [t (p [:long (first xs)])]
+      "F" [t (p [:float (first xs)])]
+      "D" [t (p [:double (first xs)])]
+      ("s" "c") [t (p [:utf8 (first xs)])]
+      "e" (let [a (p [:utf8 (first xs)])] [t a (p [:utf8 (second xs)])])
+      "@" [t (lower-annotation st (first xs))]
+      "[" (into ["["] (map #(lower-ev st %)) xs))))
+
+(defn- lower-annotation [st [t & pairs]]
+  (let [ti (put! st [:utf8 t])]
+    (into [ti] (map (fn [[n v]] (let [ni (put! st [:utf8 n])] [ni (lower-ev st v)]))) pairs)))
+
+(def ^:private code-ta-targets #{0x40 0x41 0x43 0x44 0x45 0x46 0x47 0x48 0x49 0x4a 0x4b})
+
+(defn- lower-type-annotation [st ctx [tt info path ann]]
+  (let [pcf (:pc ctx)]
+    [tt (cond
+          (or (not pcf) (not (code-ta-targets tt))) info
+          (#{0x40 0x41} tt) (mapv (fn [[s e i]] [(pcf s) (- (long (pcf e)) (long (pcf s))) i]) info)
+          (#{0x43 0x44 0x45 0x46} tt) [(pcf (first info))]
+          :else [(pcf (first info)) (second info)])
+     path (lower-annotation st ann)]))
+
+(defn- lower-items [st ctx head items]
+  (let [p #(put! st %)
+        u8 #(p [:utf8 %])
+        cl #(p [:class %])
+        opt (fn [f x] (if (nil? x) 0 (f x)))
+        pcf (:pc ctx)]
+    (case head
+      ConstantValue [(p (first items))]
+      (Signature SourceFile ModuleTarget CompilationID SourceID) [(u8 (first items))]
+      (NestHost ModuleMainClass) [(cl (first items))]
+      (ModuleResolution Synthetic Deprecated SourceDebugExtension CharacterRangeTable) items
+      (Exceptions NestMembers PermittedSubclasses) (mapv cl items)
+      ModulePackages (mapv #(p [:package %]) items)
+      InnerClasses (mapv (fn [[i o n a]] (let [i (cl i) o (opt cl o) n (opt u8 n)] [i o n a])) items)
+      EnclosingMethod (let [[c m] items c (cl c)] [c (opt p m)])
+      MethodParameters (mapv (fn [[n a]] [(opt u8 n) a]) items)
+      LineNumberTable (if pcf (mapv (fn [[l line]] [(pcf l) line]) items) items)
+      (LocalVariableTable LocalVariableTypeTable)
+      (mapv (fn [[s e n d i]]
+              (let [[s l] (if pcf [(pcf s) (- (long (pcf e)) (long (pcf s)))] [s e])
+                    n (u8 n)]
+                [s l n (u8 d) i]))
+            items)
+      (RuntimeVisibleAnnotations RuntimeInvisibleAnnotations) (mapv #(lower-annotation st %) items)
+      (RuntimeVisibleParameterAnnotations RuntimeInvisibleParameterAnnotations) (mapv (fn [as] (mapv #(lower-annotation st %) as)) items)
+      (RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations) (mapv #(lower-type-annotation st ctx %) items)
+      AnnotationDefault [(lower-ev st (first items))]
+      ;; javac's writeBootstrapMethods: every static argument first, then each handle and its arguments
+      BootstrapMethods (do (doseq [[_ args] items a args] (p a))
+                           (mapv (fn [[h args]] (let [h (p h)] [h (mapv p args)])) items))
+      StackMapTable (lower-frames st ctx items)
+      ModuleHashes (let [[alg & hs] items a (u8 alg)] (into [a] (map (fn [[m h]] [(p [:module m]) h])) hs))
+      Module (let [[{:keys [name flags version]} [_ & req] [_ & exps] [_ & opens] [_ & uses] [_ & provides]] items
+                   md #(p [:module %])
+                   n (md name) v (opt u8 version)
+                   ex (fn [[pk f to]] (let [pk (p [:package pk])] [pk f (mapv md to)]))]
+               [{:name n :flags flags :version v}
+                (apply list 'requires (mapv (fn [[m f v]] (let [m (md m)] [m f (opt u8 v)])) req))
+                (apply list 'exports (mapv ex exps))
+                (apply list 'opens (mapv ex opens))
+                (apply list 'uses (mapv cl uses))
+                (apply list 'provides (mapv (fn [[c ws]] (let [c (cl c)] [c (mapv cl ws)])) provides))])
+      Record (mapv (fn [[_ {:keys [name desc]} & as]]
+                     (let [n (u8 name) d (u8 desc)]
+                       (apply list 'component {:name n :desc d} (lower-attrs st (dissoc ctx :pc) as))))
+                   items)
+      Code (lower-code st ctx items))))
+
+(defn lower-attrs [st ctx attrs]
+  (mapv (fn [[head & items]]
+          (if (= head 'attr)
+            (let [n (put! st [:utf8 (first items)])] (list 'attr n (second items)))
+            (let [n (put! st [:utf8 (name head)])]
+              (apply list head n (lower-items st ctx head items)))))
+        attrs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the class
+
+(defn assemble*
+  "[full-form learned-pins entries method-order default-order] of symbolic forms; oracle nil or {k entry} (learning the
+  pins; with oracle-order :infer, the methods' order too)."
+  [form oracle oracle-order]
+  (let [[_ hdr & sections] form
+        fields (rest (find-section sections 'fields))
+        methods (vec (rest (find-section sections 'methods)))
+        attrs (rest (find-section sections 'attrs))
+        unref (rest (find-section sections 'unreferenced))
+        trailing (find-section sections 'trailing)
+        choices (into {} (map (fn [[h & xs]] [h xs])) (rest (find-section sections 'choices)))
+        pins (into {} (map vec) (get choices 'pins))
+        order (or (seq (get choices 'method-order)) (javac-order hdr methods attrs))
+        st (pool-state pins oracle)
+        {:keys [minor major magic access this super interfaces]} hdr]
+    ;; phase 0: the entries nothing refers to, before the code (javac's class references of constant expressions:
+    ;; Gen.normalizeDefs, generateReferencesToPrunedTree), unless the forms state their choices (or are learning them):
+    ;; then they are pinned where they stand; phase 1: the code
+    (when-not (or oracle (find-section sections 'choices)) (doseq [e unref] (put! st e)))
+    (let [taken (phase-one! st methods order (= oracle-order :infer))]
+    ;; phase 2: the class file in its byte order
+    (let [ti (put! st [:class this])
+          si (if super (put! st [:class super]) 0)
+          is (mapv #(put! st [:class %]) interfaces)
+          member (fn [kind [_ {mac :access mn :name md :desc} & as]]
+                   (let [n (put! st [:utf8 mn]) d (put! st [:utf8 md])
+                         ctx (if (and (= kind 'method) (some #(= 'Code (first %)) as))
+                               {:locals0 (sym/initial-locals this mac mn md)}
+                               {})]
+                     (apply list kind {:access mac :name n :desc d} (lower-attrs st ctx as))))
+          fs (mapv #(member 'field %) fields)
+          ms (mapv #(member 'method %) methods)
+          as (lower-attrs st {} attrs)]
+      ;; phase 3: with choices stated (or learning them), the entries nothing refers to after the rest, before the pins left
+      (when (or oracle (find-section sections 'choices)) (doseq [e unref] (put! st e)))
+      (finish! st)
+      (let [index (:index st)
+            pool (sort-by first (:entries st))]
+        [(apply list
+                (cond-> ['jvm/class-file
+                         (cond-> {:minor minor :major major} magic (assoc :magic magic))
+                         (apply list 'pool (map (fn [[k e]] [k (full-entry index e)]) pool))
+                         {:access access :this ti :super si :interfaces is}
+                         (apply list 'fields fs)
+                         (apply list 'methods ms)
+                         (apply list 'attrs as)]
+                  trailing (conj trailing)))
+         (vec (:learned st))
+         (set (map second pool))
+         taken
+         (javac-order hdr methods attrs)])))))
+
+(defn assemble
+  "The :full forms of symbolic forms."
+  [form]
+  (first (assemble* form nil nil)))
+
+(defn reached
+  "The entries assembling the forms puts into the pool."
+  [form]
+  (nth (assemble* form nil nil) 2))
+
+(defn learn
+  "The choices that make the forms' pool the oracle's ([[k entry] ...], the pool the forms came from): [method-order pins],
+  the methods' order (nil when javac-order's gives as few pins) and the pins, in index order."
+  [form oracle-entries]
+  (let [o (into {} oracle-entries)
+        [_ pins0 _ _] (assemble* form o nil)
+        [_ pins1 _ order default] (assemble* form o :infer)]
+    (if (or (<= (count pins0) (count pins1)) (= order (vec default)))
+      [nil pins0]
+      [order pins1])))
