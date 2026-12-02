@@ -3750,10 +3750,15 @@
               ;; each item at its identity, printed in the program's crate as a native core instance is (build-run's reprint)
               insts (vec (for [d defs]
                            (if-let [e (get nc d)]
-                             (if (pos? (long (or (:generics e) 0)))
-                               [d nil (str "generic (" (:generics e) " parameters): an instance, not an item")]
-                               (try [d (in-lib #(core-instance e [])) nil]
-                                    (catch Throwable x [d nil (str "the instance: " (.getMessage x))])))
+                             ;; (queue 600c, slice 26c: parameters that are early-bound lifetimes alone make no instance,
+                             ;; requires_monomorphization: no type or const parameter in the body's types, its regions erased
+                             ;; (fmt::builders' PadAdapter::wrap<'slot, 'fmt: 'buf + 'slot>))
+                             (let [g (long (or (:generics e) 0))
+                                   typed? (some #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq (:local-tys (:body e))))]
+                               (if (and (pos? g) typed?)
+                                 [d nil (str "generic (" (:generics e) " parameters): an instance, not an item")]
+                                 (try [d (in-lib #(core-instance e (vec (repeat g [:re-erased])))) nil]
+                                      (catch Throwable x [d nil (str "the instance: " (.getMessage x))]))))
                              [d nil "not exported (no key, or the export refused it)"])))
               ;; C6-4 (the always-inliner): the `#[inline(always)]` callees of the items, and theirs, each at its arguments (an
               ;; instance of a generic one), built beside them for the inliner (std's IR holds none of them: LLVM's -O0 pipeline
