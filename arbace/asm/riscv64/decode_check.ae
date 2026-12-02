@@ -23,6 +23,7 @@
             [arbace.asm.riscv64.print :as p]
             [arbace.asm.amd64.decode-check :as dc]
             [arbace.asm.amd64.check :as c]
+            [arbace.repr.asm.riscv64.goasm :as goasm]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -456,6 +457,116 @@
     (when (seq @problems) (System/exit 1))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; the cross-check against Go's riscv64asm (RVS8 (a): another machine-readable description, riscv-opcodes through Go's
+;; generator, converted to forms on branch asm-rvgo-1202 and run by its light driver rvgo's `decode`)
+
+(defn- byte-strings
+  "A disassembler test's byte strings: [[LINE BYTES]] (goasm's byte-line)."
+  [^String src]
+  (vec (keep-indexed (fn [i l] (when-let [bs (goasm/byte-line l)] [(inc i) bs])) (str/split-lines src))))
+
+(defn- texts-of
+  "The decoded instruction's texts the cross-check compares Go's GNU text with: aliased, -M no-aliases, the uncompressed
+  instruction's both ways, each with -M numeric."
+  [t fs e]
+  (let [u (p/uncompress t fs e)]
+    (vec (distinct (for [mi (if u [e u] [e]) o [{} {:aliases false}]]
+                     (binding [p/*opts* o] (p/print-inst t fs mi)))))))
+
+(defn cross-input
+  "The cases of the cross-check: every byte string of the dis list (under its test's first riscv64 disassembly run, else its
+  first) and every stated
+  encoding without fixups of the enc list (under its file's first run). Writes TSV (ID<tab>HEX, rvgo decode's input) and
+  EDN ({ID [{:off :size :inst :texts} or {:off :fail true} ...]}, Arbace's decodes)."
+  [dis-list enc-list tsv edn]
+  (let [t (d/table)
+        rows (concat
+              (for [[n path] (when (seq dis-list) (list-rows dis-list))
+                    :let [src (asm/latin1 path)
+                          ds (filter #(and (= :dis (:kind %)) (:rv %)) (dis-runs src))
+                          r (or (first (filter #(= 64 (:rv %)) ds)) (first ds))]
+                    :when (and r (:rv r))
+                    :let [fs (d/features t (:rv r) (:mattr r) (:cpu r))]
+                    [l bs] (byte-strings src)]
+                [(str "dis/" n ":" l) fs bs])
+              (for [[n path] (when (seq enc-list) (list-rows enc-list))
+                    :let [src (asm/latin1 path) r (first (enc-runs src))]
+                    :when (and r (:rv r))
+                    :let [fs (d/features t (:rv r) (:mattr r) (:cpu r))]
+                    [l bs fix] (enc-cases src r)
+                    :when (not fix)]
+                [(str "enc/" n ":" l) fs bs]))
+        rows (vec (distinct rows))]
+    (spit tsv (apply str (for [[id _ bs] rows] (str id "\t" (goasm/hex-of bs) "\n"))))
+    (spit edn (pr-str (into {} (for [[id fs bs] rows]
+                                 [id (vec (for [e (d/decode-all t fs bs)]
+                                            (if (:fail e) {:off (:off e) :fail true}
+                                                {:off (:off e) :size (:size e) :inst (:inst e) :texts (texts-of t fs e)})))]))))
+    (println (str "repr-asm decode-cross: " (count rows) " cases"))))
+
+(defn cross-class
+  "One case's agreement: [CLASS WHY], CLASS :agree, :both-undecoded, then for a case that does not agree :vendor (Arbace's
+  instruction is a vendor extension's, which riscv64asm does not describe), :rv32 (an RV32-only instruction: riscv64asm
+  decodes RV64), :go-only (riscv64asm decodes what Arbace's decoder refuses), :arbace-only, :length (other instruction
+  lengths), :operands (the same mnemonic) or :mnemonic."
+  [t ours gos]
+  (let [o (first ours) g (first gos)
+        gfail (= "!ERR" (:gnu g))
+        i (get (:insns t) (:inst o))
+        vendor? (or (some #(re-find #"Vendor|XAIF" %) (:preds i)) (re-find #"^X" (or (:decoder-ns i) "")))
+        rv32? (or (some #{"IsRV32"} (:preds i)) (re-find #"RV32" (or (:decoder-ns i) "")))
+        agree? (and (not (:fail o)) (not gfail) (= (long (:size o)) (long (:len g)))
+                    (some #(= (goasm/canon (:gnu g)) (goasm/canon %)) (:texts o)))]
+    (cond
+      (and (:fail o) gfail) [:both-undecoded ""]
+      agree? [:agree ""]
+      (and (not (:fail o)) vendor?) [:vendor (str (:inst o) " | go: " (if gfail (:plan9 g) (:gnu g)))]
+      (and (not (:fail o)) rv32?) [:rv32 (str (:inst o) " | go: " (if gfail (:plan9 g) (:gnu g)))]
+      gfail [:arbace-only (str (first (:texts o)) " | go: " (:plan9 g))]
+      (:fail o) [:go-only (str "go: " (:gnu g))]
+      (not= (long (:size o)) (long (:len g))) [:length (str (:inst o) " " (:size o) " | go: " (:gnu g) " " (:len g))]
+      (some #(= (goasm/canon (:gnu g)) (goasm/canon %)) (:texts o)) [:agree ""]
+      (some #(= (first (str/split (goasm/canon (:gnu g)) #" ")) (first (str/split (goasm/canon %) #" "))) (:texts o))
+      [:operands (str (str/trim (first (:texts o))) " | go: " (:gnu g))]
+      :else [:mnemonic (str (str/trim (first (:texts o))) " | go: " (:gnu g))])))
+
+(defn cross
+  "The cross-check's judgment: Arbace's decodes (EDN) against rvgo's (DEC), each case's class; the record RESULTS
+  ({:cases {CORPUS {CLASS N}} :rows [[ID CLASS WHY] ...] the cases that do not agree}) equal to the run's, or rewritten
+  with RECORD; and the negative control: an agreeing case's Go text held to another agreeing case's texts must not agree."
+  [edn dec results record]
+  (let [t (d/table)
+        ours (read-string (slurp edn))
+        gos (goasm/decoded dec)
+        rows (vec (for [id (sort (keys ours))] (into [id] (cross-class t (get ours id) (get gos id [{:gnu "!ERR" :plan9 "no output"}])))))
+        cases (into (sorted-map) (for [[k rs] (group-by #(first (str/split (first %) #"/")) rows)]
+                                   [k (into (sorted-map) (frequencies (map second rs)))]))
+        rec {:cases cases :rows (vec (remove #(#{:agree :both-undecoded} (second %)) rows))}
+        agree (filter #(= :agree (second %)) rows)
+        ctl (let [[a b] (first (for [[x] agree [y] agree
+                                     :when (not= (goasm/canon (:gnu (first (get gos x)))) (goasm/canon (:gnu (first (get gos y)))))]
+                                 [x y]))]
+              (if (and a (= :agree (first (cross-class t (get ours b) (get gos a))))) "same" "differs"))]
+    (doseq [[k m] cases] (println (str "repr-asm decode-cross: " k ": " (pr-str m))))
+    (println (str "control _control/cross-swap: " (if (= ctl "differs") "fails as it must" "FAIL: same")))
+    (cond
+      (not= ctl "differs") (System/exit 1)
+      (seq record)
+      (do (spit results (str ";; repr/asm's riscv64 decode cross-check (bin/repr-asm --arch riscv64 decode-cross; doc/asm/RISCV64-SURVEY.md, \"As built:\n"
+                             ";; RV4\"; RVS8 (a)): Arbace's decoder and printer (LLVM's RISCV.td) against Go's riscv64asm (riscv-opcodes, branch\n"
+                             ";; asm-rvgo-1202's forms, the rvgo driver's decode) over decode-check's cases: every byte string of Disassembler/RISCV\n"
+                             ";; (dis) and every stated encoding without fixups of MC/RISCV (enc). Agreement is data, not a verdict: :cases each\n"
+                             ";; corpus's classes, :rows each case that does not agree. Written by `decode-cross --record`. Read with the Clojure reader.\n"
+                             "{:cases\n " (pr-str cases) "\n :rows\n [\n"
+                             (apply str (for [r (:rows rec)] (str "  " (pr-str r) "\n"))) " ]}\n"))
+          (println (str "repr-asm: recorded " (count rows) " cases into " results)))
+      :else
+      (let [old (when (.exists (java.io.File. ^String results)) (read-string (slurp results)))]
+        (if (= old rec)
+          (println "repr-asm decode-cross: as recorded")
+          (do (println (str "FAIL: the cross-check differs from " results)) (System/exit 1)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; the command
 
 (defn- hex-bytes [hs]
@@ -469,6 +580,8 @@
     "check" (apply check args)
     "control" (println (apply control args))
     "judge" (apply judge args)
+    "cross-input" (apply cross-input args)
+    "cross" (apply cross args)
     ;; decode [--rv 32|64] [--mattr +a,+b] [-M no-aliases|numeric|emit-x8-as-fp]... HEX...: the bytes decoded and printed
     "decode" (let [t (d/table)
                    [o hs] (loop [as args o {:rv 64 :mattr [] :opts {}}]
