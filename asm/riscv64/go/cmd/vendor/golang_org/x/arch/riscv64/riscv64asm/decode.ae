@@ -1,0 +1,595 @@
+;; Copyright 2024 The Go Authors. All rights reserved.
+;; Use of this source code is governed by a BSD-style
+;; license that can be found in the LICENSE file.
+
+(in-ns 'go.cmd.vendor.golang_org.x.arch.riscv64.riscv64asm) (go/file "decode.go" :imports [
+
+
+    ^{:line 8} [binary "encoding/binary"]
+    ^{:line 9} [errors "errors"]])
+
+
+(go/type argTypeList (array 6 argType))
+
+
+(go/type instFormat "An instFormat describes the format of an instruction encoding.\n" (struct
+    ^{:line 16 :tag uint32} mask
+    ^{:line 17 :tag uint32} value
+    ^{:line 18 :tag Op} op
+
+
+
+
+    ^{:line 23 :tag argTypeList :doc "args describe how to decode the instruction arguments.\nargs is stored as a fixed-size array.\nif there are fewer than len(args) arguments, args[i] == 0 marks\nthe end of the argument list.\n"} args))
+
+
+(go/var
+  ^{:line 27} [errShort (errors/New "truncated instruction")]
+  ^{:line 28} [errUnknown (errors/New "unknown instruction")])
+
+
+(go/var ^{:tag (slice bool)} decoderCover)
+
+^{:go/end 35} (go/func init []
+  (set! decoderCover (make (slice bool) (len instFormats))))
+
+
+
+^{:go/end 99} (go/func Decode "Decode decodes the 4 bytes in src as a single instruction.\n" [^{:tag (slice byte)} src] :results [Inst error]
+  (let [length (len src)]
+    (when (< length 2)
+      (return (lit Inst) errShort))
+
+
+    (let [^uint32 x (zero uint32)]
+      ;; Non-RVC instructions always starts with 0x11
+      ;; So check whether src[0] & 3 == 3
+      (if (== (bit-and (aget src 0) 3) 3) (do
+          (when (< length 4)
+            (return (lit Inst) errShort))
+
+          (set! length 4)
+          (set! x (.Uint32 binary/LittleEndian src)))
+        (do
+          (set! length 2)
+          (set! x (conv uint32 (.Uint16 binary/LittleEndian src)))))
+
+
+      (label :Search
+        (range [i f instFormats]
+          (when (!= (bit-and x (.-mask f)) (.-value f))
+            (continue))
+
+
+          ;; Decode args.
+          (let [^Args args (zero Args)
+              ^{:line 66} k 0]
+            (range [_ aop (.-args f)]
+              (when (== aop 0)
+                (break))
+
+              (let [arg (decodeArg aop x i)]
+                (when (== arg nil)
+                  (when (== aop arg_vm)
+                    (continue))
+
+                  (when (!= (.-op f) C_NOP)
+                    ;; Cannot decode argument.
+                    (continue :Search)))
+
+
+                (aset args k arg)
+                (inc! k)))
+
+
+            (when (== length 2)
+              (set! args (convertCompressedIns (addr f) args)))
+
+
+            (aset decoderCover i true)
+            (let [inst ^{:go/breaks [2 4 6 8]} (lit Inst
+                  :Op (.-op f)
+                  :Args args
+                  :Enc x
+                  :Len length)]
+
+              (return inst nil)))))
+
+      (return (lit Inst) errUnknown))))
+
+
+
+
+^{:go/end 378} (go/func decodeArg "decodeArg decodes the arg described by aop from the instruction bits x.\nIt returns nil if x cannot be decoded according to aop.\n" ^Arg [^argType aop ^uint32 x ^int index]
+  (switch aop
+    (case [arg_rd]
+      (return (+ X0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1))))))
+
+    (case [arg_rs1]
+      (return (+ X0 (conv Reg (bit-and (>> x 15) (- (<< 1 5) 1))))))
+
+    (case [arg_rs2]
+      (return (+ X0 (conv Reg (bit-and (>> x 20) (- (<< 1 5) 1))))))
+
+    (case [arg_rs3]
+      (return (+ X0 (conv Reg (bit-and (>> x 27) (- (<< 1 5) 1))))))
+
+    (case [arg_fd]
+      (return (+ F0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1))))))
+
+    (case [arg_fs1]
+      (return (+ F0 (conv Reg (bit-and (>> x 15) (- (<< 1 5) 1))))))
+
+    (case [arg_fs2]
+      (return (+ F0 (conv Reg (bit-and (>> x 20) (- (<< 1 5) 1))))))
+
+    (case [arg_fs3]
+      (return (+ F0 (conv Reg (bit-and (>> x 27) (- (<< 1 5) 1))))))
+
+    (case [arg_vd]
+      (return (+ V0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1))))))
+
+    (case [arg_vm]
+      (if (== (bit-and x (<< 1 25)) 0)
+        (return V0)
+
+        (return nil)))
+
+
+    (case [arg_vs1]
+      (return (+ V0 (conv Reg (bit-and (>> x 15) (- (<< 1 5) 1))))))
+
+    (case [arg_vs2]
+      (return (+ V0 (conv Reg (bit-and (>> x 20) (- (<< 1 5) 1))))))
+
+    (case [arg_vs3]
+      (return (+ V0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1))))))
+
+    (case [arg_rs1_ptr]
+      (return (lit RegPtr (+ X0 (conv Reg (bit-and (>> x 15) (- (<< 1 5) 1)))))))
+
+    (case [arg_rs1_mem]
+      (let [imm (>> x 20)]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 12 1))) 1)
+          (set! imm bit-or (<< 0xfffff 12)))
+
+        (return (lit RegOffset (+ X0 (conv Reg (bit-and (>> x 15) (- (<< 1 5) 1)))) (lit Simm (conv int32 imm) true 12)))))
+
+    (case [arg_rs1_store]
+      (let [imm (bit-or (>> (<< x 20) 27) (<< (>> x 25) 5))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 12 1))) 1)
+          (set! imm bit-or (<< 0xfffff 12)))
+
+        (return (lit RegOffset (+ X0 (conv Reg (bit-and (>> x 15) (- (<< 1 5) 1)))) (lit Simm (conv int32 imm) true 12)))))
+
+    (case [arg_pred]
+      (let [imm (>> (<< x 4) 28)]
+        (return (conv MemOrder (conv uint8 imm)))))
+
+    (case [arg_succ]
+      (let [imm (>> (<< x 8) 28)]
+        (return (conv MemOrder (conv uint8 imm)))))
+
+    (case [arg_csr]
+      (let [imm (>> x 20)]
+        (return (conv CSR imm))))
+
+    (case [arg_zimm]
+      (let [imm (>> (<< x 12) 27)]
+        (return (lit Uimm imm true))))
+
+    (case [arg_shamt5]
+      (let [imm (>> (<< x 7) 27)]
+        (return (lit Uimm imm false))))
+
+    (case [arg_shamt6]
+      (let [imm (>> (<< x 6) 26)]
+        (return (lit Uimm imm false))))
+
+    (case [arg_imm12]
+      (let [imm (>> x 20)]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 12 1))) 1)
+          (set! imm bit-or (<< 0xfffff 12)))
+
+        (return (lit Simm (conv int32 imm) true 12))))
+
+    (case [arg_imm20]
+      (let [imm (>> x 12)]
+        (return (lit Uimm imm false))))
+
+    (case [arg_jimm20]
+      (let [imm (bit-or (<< (>> x 31) 20) (<< (>> (<< x 1) 22) 1) (<< (>> (<< x 11) 31) 11) (<< (>> (<< x 12) 24) 12))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 21 1))) 1)
+          (set! imm bit-or (<< 0x7ff 21)))
+
+        (return (lit Simm (conv int32 imm) true 21))))
+
+    (case [arg_simm12]
+      (let [imm (bit-or (>> (<< x 20) 27) (<< (>> x 25) 5))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 12 1))) 1)
+          (set! imm bit-or (<< 0xfffff 12)))
+
+        (return (lit Simm (conv int32 imm) true 12))))
+
+    (case [arg_bimm12]
+      (let [imm (bit-or (<< (>> (<< x 20) 28) 1) (<< (>> (<< x 1) 26) 5) (<< (>> (<< x 24) 31) 11) (<< (>> x 31) 12))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 13 1))) 1)
+          (set! imm bit-or (<< 0x7ffff 13)))
+
+        (return (lit Simm (conv int32 imm) true 13))))
+
+    (case [arg_simm5]
+      (let [imm (>> (<< x 12) 27)]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 5 1))) 1)
+          (set! imm bit-or (<< 0x7ffffff 5)))
+
+        (return (lit Simm (conv int32 imm) true 5))))
+
+    (case [arg_zimm5]
+      (let [imm (>> (<< x 12) 27)]
+        (return (lit Uimm imm true))))
+
+    (case [arg_vtype_zimm10]
+      (let [imm (>> (<< x 2) 22)]
+        (return (conv VType imm))))
+
+    (case [arg_vtype_zimm11]
+      (let [imm (>> (<< x 1) 21)]
+        (return (conv VType imm))))
+
+    (case [arg_rd_p arg_rs2_p]
+      (return (+ X8 (conv Reg (bit-and (>> x 2) (- (<< 1 3) 1))))))
+
+    (case [arg_fd_p arg_fs2_p]
+      (return (+ F8 (conv Reg (bit-and (>> x 2) (- (<< 1 3) 1))))))
+
+    (case [arg_rs1_p arg_rd_rs1_p]
+      (return (+ X8 (conv Reg (bit-and (>> x 7) (- (<< 1 3) 1))))))
+
+    (case [arg_rd_n0 arg_rs1_n0 arg_rd_rs1_n0 arg_c_rs1_n0]
+      (when (== (+ X0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1)))) X0)
+        (return nil))
+
+      (return (+ X0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1))))))
+
+    (case [arg_c_rs2_n0]
+      (when (== (+ X0 (conv Reg (bit-and (>> x 2) (- (<< 1 5) 1)))) X0)
+        (return nil))
+
+      (return (+ X0 (conv Reg (bit-and (>> x 2) (- (<< 1 5) 1))))))
+
+    (case [arg_c_fs2]
+      (return (+ F0 (conv Reg (bit-and (>> x 2) (- (<< 1 5) 1))))))
+
+    (case [arg_c_rs2]
+      (return (+ X0 (conv Reg (bit-and (>> x 2) (- (<< 1 5) 1))))))
+
+    (case [arg_rd_n2]
+      (when (or (== (+ X0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1)))) X0) (== (+ X0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1)))) X2))
+        (return nil))
+
+      (return (+ X0 (conv Reg (bit-and (>> x 7) (- (<< 1 5) 1))))))
+
+    (case [arg_c_imm6]
+      (let [imm (bit-or (>> (<< x 25) 27) (<< (>> (<< x 19) 31) 5))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 6 1))) 1)
+          (set! imm bit-or (<< 0x3ffffff 6)))
+
+        (return (lit Simm (conv int32 imm) true 6))))
+
+    (case [arg_c_nzimm6]
+      (let [imm (bit-or (>> (<< x 25) 27) (<< (>> (<< x 19) 31) 5))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 6 1))) 1)
+          (set! imm bit-or (<< 0x3ffffff 6)))
+
+        (when (== (conv int32 imm) 0)
+          (return nil))
+
+        (return (lit Simm (conv int32 imm) true 6))))
+
+    (case [arg_c_nzuimm6]
+      (let [imm (bit-or (>> (<< x 25) 27) (<< (>> (<< x 19) 31) 5))]
+        (when (== (conv int32 imm) 0)
+          (return nil))
+
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_uimm7]
+      (let [imm (bit-or (<< (>> (<< x 26) 31) 6) (<< (>> (<< x 25) 31) 2) (<< (>> (<< x 19) 29) 3))]
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_uimm8]
+      (let [imm (bit-or (<< (>> (<< x 25) 30) 6) (<< (>> (<< x 19) 29) 3))]
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_uimm8sp_s]
+      (let [imm (bit-or (<< (>> (<< x 23) 30) 6) (<< (>> (<< x 19) 28) 2))]
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_uimm8sp]
+      (let [imm (bit-or (<< (>> (<< x 25) 29) 2) (<< (>> (<< x 19) 31) 5) (<< (>> (<< x 28) 30) 6))]
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_uimm9sp_s]
+      (let [imm (bit-or (<< (>> (<< x 22) 29) 6) (<< (>> (<< x 19) 29) 3))]
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_uimm9sp]
+      (let [imm (bit-or (<< (>> (<< x 25) 30) 3) (<< (>> (<< x 19) 31) 5) (<< (>> (<< x 27) 29) 6))]
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_bimm9]
+      (let [imm (bit-or (<< (>> (<< x 29) 31) 5) (<< (>> (<< x 27) 30) 1) (<< (>> (<< x 25) 30) 6) (<< (>> (<< x 19) 31) 8) (<< (>> (<< x 20) 30) 3))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 9 1))) 1)
+          (set! imm bit-or (<< 0x7fffff 9)))
+
+        (return (lit Simm (conv int32 imm) true 9))))
+
+    (case [arg_c_nzimm10]
+      (let [imm (bit-or (<< (>> (<< x 29) 31) 5) (<< (>> (<< x 27) 30) 7) (<< (>> (<< x 26) 31) 6) (<< (>> (<< x 25) 31) 4) (<< (>> (<< x 19) 31) 9))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 10 1))) 1)
+          (set! imm bit-or (<< 0x3fffff 10)))
+
+        (when (== (conv int32 imm) 0)
+          (return nil))
+
+        (return (lit Simm (conv int32 imm) true 10))))
+
+    (case [arg_c_nzuimm10]
+      (let [imm (bit-or (<< (>> (<< x 26) 31) 3) (<< (>> (<< x 25) 31) 2) (<< (>> (<< x 21) 28) 6) (<< (>> (<< x 19) 30) 4))]
+        (when (== (conv int32 imm) 0)
+          (return nil))
+
+        (return (lit Uimm imm false))))
+
+    (case [arg_c_imm12]
+      (let [imm (bit-or (<< (>> (<< x 29) 31) 5) (<< (>> (<< x 26) 28) 1) (<< (>> (<< x 25) 31) 7) (<< (>> (<< x 24) 31) 6) (<< (>> (<< x 23) 31) 10) (<< (>> (<< x 21) 30) 8) (<< (>> (<< x 20) 31) 4) (<< (>> (<< x 19) 31) 11))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 12 1))) 1)
+          (set! imm bit-or (<< 0xfffff 12)))
+
+        (return (lit Simm (conv int32 imm) true 12))))
+
+    (case [arg_c_nzimm18]
+      (let [imm (bit-or (<< (>> (<< x 25) 27) 12) (<< (>> (<< x 19) 31) 17))]
+        ;; Sign-extend
+        (when (== (>> imm (conv uint32 (- 18 1))) 1)
+          (set! imm bit-or (<< 0x3fff 18)))
+
+        (when (== (conv int32 imm) 0)
+          (return nil))
+
+        (return (lit Simm (conv int32 imm) true 18))))
+
+    (default
+      (return nil))))
+
+
+
+
+^{:go/end 596} (go/func convertCompressedIns "convertCompressedIns rewrites the RVC Instruction to regular Instructions\n" ^Args [^{:tag (* instFormat)} f ^Args args]
+  (let [^Args newargs (zero Args)]
+    (switch (.-op f)
+      (case [C_ADDI4SPN]
+        (set! (.-op f) ADDI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (conv Reg X2))
+        (aset newargs 2 (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 1)))) true 12)))
+
+      (case [C_LW]
+        (set! (.-op f) LW)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 1)) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 2)))) true 12))))
+
+      (case [C_SW]
+        (set! (.-op f) SW)
+        (aset newargs 0 (aget args 1))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 0)) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 2)))) true 12))))
+
+      (case [C_NOP]
+        (set! (.-op f) ADDI)
+        (aset newargs 0 X0)
+        (aset newargs 1 X0)
+        (aset newargs 2 (lit Simm 0 true 12)))
+
+      (case [C_ADDI]
+        (set! (.-op f) ADDI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (lit Simm (.-Imm (assert Simm (aget args 1))) true 12)))
+
+      (case [C_LI]
+        (set! (.-op f) ADDI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (conv Reg X0))
+        (aset newargs 2 (lit Simm (.-Imm (assert Simm (aget args 1))) true 12)))
+
+      (case [C_ADDI16SP]
+        (set! (.-op f) ADDI)
+        (aset newargs 0 (conv Reg X2))
+        (aset newargs 1 (conv Reg X2))
+        (aset newargs 2 (lit Simm (.-Imm (assert Simm (aget args 0))) true 12)))
+
+      (case [C_LUI]
+        (set! (.-op f) LUI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit Uimm (conv uint32 (>> (.-Imm (assert Simm (aget args 1))) 12)) false)))
+
+      (case [C_ANDI]
+        (set! (.-op f) ANDI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (lit Simm (.-Imm (assert Simm (aget args 1))) true 12)))
+
+      (case [C_SUB]
+        (set! (.-op f) SUB)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_XOR]
+        (set! (.-op f) XOR)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_OR]
+        (set! (.-op f) OR)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_AND]
+        (set! (.-op f) AND)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_J]
+        (set! (.-op f) JAL)
+        (aset newargs 0 (conv Reg X0))
+        (aset newargs 1 (lit Simm (.-Imm (assert Simm (aget args 0))) true 21)))
+
+      (case [C_BEQZ]
+        (set! (.-op f) BEQ)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (conv Reg X0))
+        (aset newargs 2 (lit Simm (.-Imm (assert Simm (aget args 1))) true 13)))
+
+      (case [C_BNEZ]
+        (set! (.-op f) BNE)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (conv Reg X0))
+        (aset newargs 2 (lit Simm (.-Imm (assert Simm (aget args 1))) true 13)))
+
+      (case [C_LWSP]
+        (set! (.-op f) LW)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (conv Reg X2) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 1)))) true 12))))
+
+      (case [C_JR]
+        (set! (.-op f) JALR)
+        (aset newargs 0 (conv Reg X0))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 0)) (lit Simm 0 true 12))))
+
+      (case [C_MV]
+        (set! (.-op f) ADD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (conv Reg X0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_EBREAK]
+        (set! (.-op f) EBREAK))
+
+      (case [C_JALR]
+        (set! (.-op f) JALR)
+        (aset newargs 0 (conv Reg X1))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 0)) (lit Simm 0 true 12))))
+
+      (case [C_ADD]
+        (set! (.-op f) ADD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_SWSP]
+        (set! (.-op f) SW)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (conv Reg X2) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 1)))) true 12))))
+
+      ;; riscv64 compressed instructions
+      (case [C_LD]
+        (set! (.-op f) LD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 1)) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 2)))) true 12))))
+
+      (case [C_SD]
+        (set! (.-op f) SD)
+        (aset newargs 0 (aget args 1))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 0)) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 2)))) true 12))))
+
+      (case [C_ADDIW]
+        (set! (.-op f) ADDIW)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (lit Simm (.-Imm (assert Simm (aget args 1))) true 12)))
+
+      (case [C_SRLI]
+        (set! (.-op f) SRLI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_SRAI]
+        (set! (.-op f) SRAI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_SUBW]
+        (set! (.-op f) SUBW)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_ADDW]
+        (set! (.-op f) ADDW)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_SLLI]
+        (set! (.-op f) SLLI)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (aget args 0))
+        (aset newargs 2 (aget args 1)))
+
+      (case [C_LDSP]
+        (set! (.-op f) LD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (conv Reg X2) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 1)))) true 12))))
+
+      (case [C_SDSP]
+        (set! (.-op f) SD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (conv Reg X2) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 1)))) true 12))))
+
+      ;; riscv double precision floating point compressed instructions
+      (case [C_FLD]
+        (set! (.-op f) FLD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 1)) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 2)))) true 12))))
+
+      (case [C_FSD]
+        (set! (.-op f) FSD)
+        (aset newargs 0 (aget args 1))
+        (aset newargs 1 (lit RegOffset (assert Reg (aget args 0)) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 2)))) true 12))))
+
+      (case [C_FLDSP]
+        (set! (.-op f) FLD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (conv Reg X2) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 1)))) true 12))))
+
+      (case [C_FSDSP]
+        (set! (.-op f) FSD)
+        (aset newargs 0 (aget args 0))
+        (aset newargs 1 (lit RegOffset (conv Reg X2) (lit Simm (conv int32 (.-Imm (assert Uimm (aget args 1)))) true 12))))
+
+      (case [C_UNIMP]
+        (set! (.-op f) CSRRW)
+        (aset newargs 0 (conv Reg X0))
+        (aset newargs 1 (conv CSR CYCLE))
+        (aset newargs 2 (conv Reg X0))))
+
+    ^{:line 595} newargs))

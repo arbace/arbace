@@ -172,6 +172,12 @@ covers what.
     `compile/default.pgo`: Copyright The Go Authors, under Go's BSD 3-Clause License (text
     below).
   Each Go file's notice is kept, as `;;` lines of its forms.
+- `asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae` and `riscv64asm/` (doc/asm/RISCV64-SURVEY.md, "As built: RV3
+  and RV4's Go side"; asm/riscv64/go/README.md): Go's riscv64 decoder with its GNU and Plan 9 printers, golang.org/x/arch's
+  `riscv64/riscv64asm` (https://go.googlesource.com/arch) at `v0.27.1-0.20260521044007-9c1a596a2c97`, as the same tree's
+  `src/cmd/vendor/golang.org/x/arch/riscv64/riscv64asm/` vendors it (`src/cmd/vendor/modules.txt`), its eight files converted by
+  repr/go's native reader: Copyright The Go Authors, under Go's BSD 3-Clause License (text below; golang.org/x/arch's `LICENSE` is
+  that text word for word but its first line, `Copyright 2015 The Go Authors.`); each file's notice kept as `;;` lines.
 - `go/arbace/repr/go/internal/syntax.ae` and `syntax/` (doc/go/GO-PARSER-SURVEY.md, "As built:
   GP7"): a renamed copy of `tamago/cmd/`'s forms of `cmd/compile/internal/syntax` (above: the
   same tree's `src/cmd/compile/internal/syntax/`), its namespace and import path renamed

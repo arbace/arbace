@@ -238,6 +238,30 @@
 #   bin/repr-asm --arch riscv64 table oracle         the oracle tier's, by hand: the host's llvm-tblgen 23.1.6 (REPR_ASM_TBLGEN)
 #                                                    -print-records (about 10 s, 0.7 GiB); every kind of the table against its
 #                                                    records (test/asm/table_oracle_riscv64.ae), with its negative controls
+#   bin/repr-asm --arch riscv64 rvgo light|asm [-profile 20|22|23] [-compress] FILE.s...|decode
+#                                                    riscv64's Go side (RV3, RV4; doc/asm/RISCV64-SURVEY.md, "As built: RV3 and RV4's
+#                                                    Go side"): the light driver rvgo, cmd/asm's closure (obj/riscv among it) from
+#                                                    tamago/cmd's forms, riscv64asm from asm/riscv64/go's and test/asm/rvgo-driver's
+#                                                    main, printed by repr/go and built by TamaGo's go into .tmp/rvgo (with cmd/asm's
+#                                                    own command, .tmp/rvgo/asm); asm prints a file's parsed instructions, errors and
+#                                                    each line's machine code, decode each ID<tab>HEX line's instructions in GNU and
+#                                                    Plan 9 syntax
+#   bin/repr-asm --arch riscv64 go-encode-check [--record]
+#                                                    Go's riscv64 testdata assembled by rvgo under rva20u64, rva22u64 and rva23u64,
+#                                                    judged as Go's end-to-end tests judge them (arbace.repr.asm.riscv64.goasm):
+#                                                    riscv64.s's stated encodings and printed forms, riscv64error.s's and
+#                                                    riscv64validation.s's ERROR lines; against test/asm/goasm-results-riscv64.edn,
+#                                                    classes divergences-goasm-riscv64.edn, controls controls-goasm-riscv64.txt
+#   bin/repr-asm --arch riscv64 go-std-check [--record]
+#                                                    rv-go's 47 files assembled in Go's builds of their packages (go build -a
+#                                                    -toolexec) by .tmp/rvgo/asm beside Go's own asm, the objects byte for byte;
+#                                                    against test/asm/goasm-std-results-riscv64.edn
+#   bin/repr-asm --arch riscv64 go-decode-check [--record]
+#                                                    riscv64asm (RV4's second decoder, RVS8 (a)) over mc-riscv-dis's byte strings (its
+#                                                    GNU text against the CHECK texts) and riscv64.s's met encodings, every decoded
+#                                                    word's Plan 9 text assembled again by obj/riscv (a file a function); agreement
+#                                                    is data, held to test/asm/rv64asm-results-riscv64.edn, controls
+#                                                    controls-rv64asm-riscv64.txt
 #   The other verbs from table oracle on (print-oracle, object*, link*, run-check, decode*, x86i*) are amd64's.
 set -euo pipefail
 arch=amd64 args=()
@@ -334,6 +358,64 @@ a64i_light() {
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${A64I_GOCACHE:-$a64i_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
      "$goroot/bin/go" build -p 2 -trimpath -o "$a64i_exe" ./a64idriver/)
+}
+
+# riscv64's Go side (RV3, RV4; RVS17 (a), RVS8 (a); doc/asm/RISCV64-SURVEY.md, "As built: RV3 and RV4's Go side"): the light driver
+# rvgo, Go's own assembler (cmd/asm and its closure, cmd/internal/obj/riscv among it, from tamago/cmd's forms) and Go's riscv64
+# decoder (golang.org/x/arch/riscv64/riscv64asm, from asm/riscv64/go's forms) with test/asm/rvgo-driver's main, printed by repr/go
+# (bin/build-go --print-only --module std, as bin/toolchain-vendor prints tamago/cmd) into a GOROOT of its own whose src/cmd holds
+# them, then built by TamaGo's go into .tmp/rvgo/rvgo (no Arbace build, out of every key), and cmd/asm's own command from the same
+# forms into .tmp/rvgo/asm (go-std-check's assembler)
+rvgo_dir=$root/.tmp/rvgo
+rvgo_exe=$rvgo_dir/rvgo
+# go list -deps cmd/asm's packages under cmd/ (linux/amd64), the driver's own beside them
+rvgo_pkgs="cmd/internal/bio cmd/internal/src cmd/internal/dwarf cmd/internal/goobj cmd/internal/hash cmd/internal/objabi cmd/internal/sys
+  cmd/internal/obj cmd/internal/obj/arm cmd/internal/obj/arm64 cmd/internal/obj/loong64 cmd/internal/obj/mips cmd/internal/obj/ppc64
+  cmd/internal/obj/riscv cmd/internal/obj/s390x cmd/internal/obj/wasm cmd/internal/obj/x86 cmd/asm/internal/arch cmd/asm/internal/flags
+  cmd/asm/internal/lex cmd/asm/internal/asm cmd/vendor/golang.org/x/telemetry/internal/mmap cmd/vendor/golang.org/x/telemetry/internal/telemetry
+  cmd/vendor/golang.org/x/telemetry/internal/counter cmd/vendor/golang.org/x/telemetry/counter cmd/internal/telemetry/counter"
+rvgo_link_pkg() {  # rvgo_link_pkg FORMS-ROOT PKG DEST: the package's file and its files (forms and the others) linked into DEST
+  local fp=${2//./_} x
+  [ -f "$1/$fp.ae" ] || { echo "repr-asm: rvgo: no forms of $2 under $1" >&2; return 1; }
+  mkdir -p "$3/$fp"
+  ln -sf "$1/$fp.ae" "$3/$fp.ae"
+  for x in "$1/$fp"/*; do [ -f "$x" ] && ln -sf "$x" "$3/$fp/"; done
+  return 0
+}
+rvgo_light() {
+  local f=$rvgo_dir/forms g=$rvgo_dir/goroot p e
+  rm -rf "$f" "$rvgo_dir/print" "$g"; mkdir -p "$f/go" "$g/src"
+  for p in $rvgo_pkgs; do rvgo_link_pkg "$root/tamago/cmd/go" "$p" "$f/go" || return 1; done
+  rvgo_link_pkg "$root/asm/riscv64/go" cmd/vendor/golang.org/x/arch/riscv64/riscv64asm "$f/go" || return 1
+  rvgo_link_pkg "$root/tamago/cmd/go" cmd/asm "$f/go" || return 1
+  rvgo_link_pkg "$root/test/asm/rvgo-driver/go" cmd/asm/rvgo "$f/go" || return 1
+  "$root/bin/build-go" --print-only --module std --layout lines --work "$rvgo_dir/print" "$f" >&2 || return 1
+  # the toolchain's tree but src, and src but cmd, linked; src/cmd printed (bin/toolchain-vendor's print_tree)
+  for e in "$goroot"/*; do [ "$(basename "$e")" = src ] || ln -s "$e" "$g/"; done
+  for e in "$goroot"/src/*; do [ "$(basename "$e")" = cmd ] || ln -s "$e" "$g/src/"; done
+  mv "$rvgo_dir/print/mod/cmd" "$g/src/cmd"
+  cp -r "$root/tamago/cmd/src/cmd/." "$g/src/cmd/"
+  rm -rf "$f"  # print/mod stays, empty: light_ensure's mark of a finished print
+  (cd "$g/src/cmd" && unset GOOS GOARCH && export GOROOT="$g" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 \
+     GOCACHE="${RVGO_GOCACHE:-$rvgo_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
+     "$goroot/bin/go" build -p 2 -trimpath -o "$rvgo_exe" ./asm/rvgo && "$goroot/bin/go" build -p 2 -trimpath -o "$rvgo_dir/asm" ./asm)
+}
+rvgo_ensure() {
+  [ -d "$rvgo_dir/goroot/src/cmd" ] && [ -x "$rvgo_dir/asm" ] || rm -f "$rvgo_dir/rvgo.key"
+  light_ensure rvgo "$rvgo_dir" "$rvgo_exe" rvgo_light "$root/tamago/cmd/go/cmd/internal" "$root/tamago/cmd/go/cmd/asm" \
+    "$root/tamago/cmd/go/cmd/vendor" "$root/tamago/cmd/src" "$root/asm/riscv64/go" "$root/test/asm/rvgo-driver"
+}
+# rvgo_facts DIR: Go's riscv64 testdata assembled by rvgo under each profile, in the asm package's directory as Go's tests run
+# (testdata/NAME.s: the names their errors carry), into DIR/facts-NAME-PROFILE.tsv
+rvgo_testdata=$goroot/src/cmd/asm/internal/asm
+rvgo_facts() {
+  local f p
+  for f in riscv64 riscv64error riscv64validation; do
+    for p in 20 22 23; do
+      (cd "$rvgo_testdata" && "$rvgo_exe" asm -profile $p "testdata/$f.s") > "$1/facts-$f-$p.tsv" 2> "$1/facts-$f-$p.err" \
+        || { echo "repr-asm: rvgo asm testdata/$f.s (rva${p}u64) failed: $(tail -3 "$1/facts-$f-$p.err")" >&2; return 1; }
+    done
+  done
 }
 
 # a64i's Go tools (AR21, queue 292; ARS88 (a)): test/asm/a64i-go/NAME/ with a file `tool` (a command of GOROOT, cmd/gofmt or cmd/vet)
@@ -766,9 +848,104 @@ case ${1:-} in
     [ "$arch" = amd64 ] || { echo "repr-asm: $1 is amd64's" >&2; exit 2; } ;;
   a64i|a64i-check|object-roundtrip)
     [ "$arch" = arm64 ] || { echo "repr-asm: $1 is arm64's (--arch arm64)" >&2; exit 2; } ;;
+  rvgo|go-encode-check|go-decode-check|go-std-check)
+    [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is riscv64's (--arch riscv64)" >&2; exit 2; } ;;
 esac
 case ${1:-} in
   read|print) v=$1; shift; arbace_tool -m arbace.repr.asm "$v" --arch "$arch" "$@" ;;
+  rvgo)
+    case ${2:-} in
+      light) rvgo_ensure ;;
+      asm|decode) shift; rvgo_ensure; exec "$rvgo_exe" "$@" ;;
+      *) echo "repr-asm --arch riscv64 rvgo light|asm ...|decode" >&2; exit 2 ;;
+    esac ;;
+  go-encode-check)
+    shift; record=
+    [ "${1:-}" = --record ] && { record=record; shift; }
+    rvgo_ensure
+    work=$root/.tmp/repr-asm/rvgo; rm -rf "$work/enc"; mkdir -p "$work/enc"
+    rvgo_facts "$work/enc"
+    arbace_tool -m arbace.repr.asm.riscv64.goasm encode-check "$work/enc" "$rvgo_testdata" "$root/test/asm/goasm-results-riscv64.edn" \
+      "$root/test/asm/divergences-goasm-riscv64.edn" "$root/test/asm/controls-goasm-riscv64.txt" ${record:+"$record"} ;;
+  go-std-check)
+    # rv-go's files assembled by cmd/asm built from the forms (.tmp/rvgo/asm) beside Go's own asm, in Go's builds of their packages
+    # (go build -a -toolexec: each asm run of a package's .s files run again by the forms' asm with the same arguments, its object
+    # held to Go's byte for byte); linux/riscv64's std (runtime also with the race and asan tags), freebsd/riscv64's and
+    # openbsd/riscv64's runtime and syscall, cmd's x/sys/unix for the three, tamago/riscv64's runtime and os/signal; the two cgo
+    # files (CGO_ENABLED=0 everywhere) are not built
+    shift; record=
+    [ "${1:-}" = --record ] && { record=record; shift; }
+    make_list rv-go
+    rvgo_ensure
+    work=$root/.tmp/repr-asm/rvgo/std; rm -rf "$work"; mkdir -p "$work/keep"
+    cat > "$work/toolexec" <<'WRAP'
+#!/bin/bash
+# go build's -toolexec for go-std-check: asm's runs of .s files repeated by the forms' asm ($RVGO_ASM), the objects compared
+tool=$1; shift
+[ "${tool##*/}" = asm ] || exec "$tool" "$@"
+for a; do case $a in -V=full|-gensymabis) exec "$tool" "$@" ;; esac; done
+"$tool" "$@" || exit $?
+args=() out= prev= files=
+for a; do
+  if [ "$prev" = -o ]; then out=$a; args+=("$a.arbace"); else args+=("$a"); fi
+  case $a in /*.s) files="$files ${a#$RVGO_SRC/}" ;; *.s) files="$files ${PWD#$RVGO_SRC/}/${a#./}" ;; esac
+  prev=$a
+done
+if "$RVGO_ASM" "${args[@]}" 2> "$out.arbace.err"; then
+  if cmp -s "$out" "$out.arbace"; then r=same; else r=differs; fi
+else r="failed $(head -1 "$out.arbace.err")"; fi
+k=$(echo "${PWD#$RVGO_SRC/}-$GOOS" | tr / _)
+cp "$out" "$RVGO_KEEP/$k.go.o"; cp "$out.arbace" "$RVGO_KEEP/$k.arbace.o" 2>/dev/null || true
+for f in $files; do printf '%s\t%s\t%s\n' "$f" "$GOOS" "$r" >> "$RVGO_LOG"; done
+WRAP
+    chmod +x "$work/toolexec"
+    gob() {  # gob GOOS DIR PKG...: go build -a of the packages for GOOS/riscv64 in DIR under the wrapper
+      local os=$1 dir=$2; shift 2
+      (cd "$dir" && env -u GOARCH GOROOT="$goroot" GOOS=$os GOARCH=riscv64 GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOPROXY=off GOEXPERIMENT= \
+         CGO_ENABLED=0 GOCACHE="$work/gocache" GOMAXPROCS=${GOMAXPROCS:-4} RVGO_ASM="$rvgo_dir/asm" RVGO_SRC="$goroot/src" \
+         RVGO_LOG="$work/log.tsv" RVGO_KEEP="$work/keep" "$goroot/bin/go" build -a -p 2 -toolexec "$work/toolexec" "$@") \
+        >> "$work/build.log" 2>&1 || { echo "repr-asm: go build ($os/riscv64) $* failed: $(tail -3 "$work/build.log")" >&2; return 1; }
+    }
+    gob linux "$goroot/src" runtime internal/bytealg internal/chacha8rand internal/runtime/atomic internal/runtime/syscall/linux math \
+      math/big os/signal reflect syscall crypto/md5 crypto/sha1 crypto/internal/fips140/bigmod crypto/internal/fips140/sha256 \
+      crypto/internal/fips140/sha512 crypto/internal/fips140/subtle || exit 1
+    gob linux "$goroot/src" -tags race runtime || exit 1
+    gob linux "$goroot/src" -tags asan runtime || exit 1
+    gob linux "$goroot/src/cmd" golang.org/x/sys/unix || exit 1
+    gob freebsd "$goroot/src" runtime syscall || exit 1
+    gob freebsd "$goroot/src/cmd" golang.org/x/sys/unix || exit 1
+    gob openbsd "$goroot/src" runtime syscall || exit 1
+    gob openbsd "$goroot/src/cmd" golang.org/x/sys/unix || exit 1
+    gob tamago "$goroot/src" runtime os/signal || exit 1
+    # the negative control: the forms' object of one package against Go's of another must differ
+    if cmp -s "$work/keep/runtime-linux.arbace.o" "$work/keep/math-linux.go.o" || [ ! -s "$work/keep/runtime-linux.arbace.o" ]; then
+      ctl=same; else ctl=differs; fi
+    arbace_tool -m arbace.repr.asm.riscv64.goasm std-check "$lists/rv-go.list" "$work/log.tsv" "$ctl" "$root/test/asm/goasm-std-results-riscv64.edn" \
+      ${record:+"$record"} ;;
+  go-decode-check)
+    shift; record=
+    [ "${1:-}" = --record ] && { record=record; shift; }
+    ensure; make_list mc-riscv-dis
+    rvgo_ensure
+    work=$root/.tmp/repr-asm/rvgo/dec; rm -rf "$work"; mkdir -p "$work"
+    rvgo_facts "$work"
+    arbace_tool -m arbace.repr.asm.riscv64.goasm dis-input "$lists/mc-riscv-dis.list" "$work/dis.tsv"
+    arbace_tool -m arbace.repr.asm.riscv64.goasm enc-input "$work" "$rvgo_testdata" "$work/enc.tsv"
+    "$rvgo_exe" decode < "$work/dis.tsv" > "$work/dis.dec"
+    "$rvgo_exe" decode < "$work/enc.tsv" > "$work/enc.dec"
+    cat "$work/dis.dec" "$work/enc.dec" > "$work/all.dec"
+    for n in 2 4; do
+      # each decoded instruction's Plan 9 text a function of its own (reenc-N/rK.s), assembled under rva20u64 and rva23u64; the
+      # compressed words with compression on (the asm command's default), the others as Go's tests assemble
+      arbace_tool -m arbace.repr.asm.riscv64.goasm reenc-src "$work/all.dec" $n "$work/reenc-$n" "$work/reenc-$n.edn"
+      for p in 20 23; do
+        (cd "$work/reenc-$n" && find . -name 'r*.s' | sed 's|^\./||' | LC_ALL=C sort |
+           xargs "$rvgo_exe" asm -profile $p $([ $n = 2 ] && echo -compress)) > "$work/reenc-$n-$p.tsv" 2> "$work/reenc-$n-$p.err" \
+          || { echo "repr-asm: rvgo asm reenc-$n (rva${p}u64) failed: $(tail -3 "$work/reenc-$n-$p.err")" >&2; exit 1; }
+      done
+    done
+    arbace_tool -m arbace.repr.asm.riscv64.goasm decode-check "$lists/mc-riscv-dis.list" "$work" "$root/test/asm/rv64asm-results-riscv64.edn" \
+      "$root/test/asm/controls-rv64asm-riscv64.txt" ${record:+"$record"} ;;
   corpus)
     case ${2:-} in
       extract) extract ;;
