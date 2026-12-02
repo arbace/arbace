@@ -41,6 +41,9 @@
           63 "R_RISCV_TLSDESC_LOAD_LO12" 64 "R_RISCV_TLSDESC_ADD_LO12" 65 "R_RISCV_TLSDESC_CALL" 191 "R_RISCV_VENDOR"}
          (into {} (for [i (range 192 256)] [i (str "R_RISCV_CUSTOM" i)]))))
 
+(def ^:dynamic *warnings* "The link's warnings (lld's words), gathered." nil)
+(defn- warn! [^String m] (when *warnings* (swap! *warnings* conj m)))
+
 (defn reloc-name ^String [^long t] (get reloc-names t (str "Unknown (" t ")")))
 
 ;; lld's internal numbers for the gp and x0 relaxations
@@ -455,7 +458,9 @@
   "The static executable of the objects `inputs` ([PATH BYTES]...) for riscv64, relaxed unless :no-relax: arbace.asm.link's
   result ({:bytes} or {:error} or {:unsupported})."
   [inputs & [opts]]
-  (try (link* inputs opts)
+  (try (let [w (atom [])
+            r (binding [*warnings* w] (link* inputs opts))]
+        (cond-> r (seq @w) (assoc :warnings @w)))
        (catch arbace.lang.ExceptionInfo ex
          (let [d (ex-data ex)]
            (cond (:link/unsupported d) {:unsupported (:link/unsupported d) :what (.getMessage ex)}
@@ -585,3 +590,142 @@
                                   (str "ld.lld: unsupported (" (name (:unsupported r)) "): " (:what r)))))
                    (System/exit 1)))))
   (shutdown-agents))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; .riscv.attributes merged (mergeAttributesSection, mergeArch, mergeAtomic, RISCVAttributesSection::writeTo; RISCVISAInfo's
+;; parseNormalizedArchString, createFromExtMap with its implications and toString, RISCVISAUtils' extension order)
+
+(def ^:private std-exts "mafdqlcbkjtpvnh")
+
+(defn- letter-rank ^long [c]
+  (case c \i 0 \e 1 (let [p (.indexOf ^String std-exts (str c))] (if (neg? p) (+ 2 (count std-exts) (- (int c) (int \a))) (+ p 2)))))
+
+(defn- ext-rank ^long [^String n]
+  (case (first n)
+    \s 128 \x 256
+    \z (bit-or 64 (letter-rank (second n)))
+    (letter-rank (first n))))
+
+(defn ext-compare [^String a ^String b]
+  (let [ra (ext-rank a) rb (ext-rank b)] (if (= ra rb) (compare a b) (compare ra rb))))
+
+(defn parse-arch
+  "parseNormalizedArchString: {:xlen N :exts {NAME [MAJOR MINOR]}}, or {:error TEXT}."
+  [^String s]
+  (let [s (str/lower-case s)]
+    (if-not (re-matches #"rv(32|64).*" s)
+      {:error "arch string must begin with valid base ISA"}
+      (let [xlen (Long/parseLong (subs s 2 4))
+            parts (str/split (subs s 4) #"_")]
+        (loop [ps parts exts {}]
+          (if (empty? ps)
+            {:xlen xlen :exts exts}
+            (let [p (first ps)
+                  [_ n ma mi] (re-matches #"([a-z][a-z0-9]*?)([0-9]+)p([0-9]+)" p)]
+              (cond
+                (nil? n) {:error (str s ": extension lacks version in expected format")}
+                (contains? exts n) {:error (str s ": duplicate extension '" n "'")}
+                :else (recur (rest ps) (assoc exts n [(Long/parseLong ma) (Long/parseLong mi)]))))))))))
+
+(defn- implied-exts
+  "The extensions' implications by name from the table: {NAME [[IMPLIED [MAJOR MINOR]]...]}."
+  []
+  (let [t @(requiring-resolve 'arbace.asm.riscv64.decode/table)
+        t (t)
+        by-rec (into {} (for [[r v] (:extensions t)] [r v]))
+        nm (fn [v] (str/replace (:name v) #"^experimental-" ""))]
+    (into {} (for [[_ v] (:extensions t)]
+               [(nm v) (vec (for [r (:implies v) :let [x (by-rec r)] :when x] [(nm x) (:version x)]))]))))
+
+(def ^:private implied (delay (implied-exts)))
+
+(defn arch-string
+  "createFromExtMap's toString: the extensions with what they imply, in RISC-V's canonical order."
+  [^long xlen exts]
+  (let [exts (loop [todo (keys exts) m exts]
+               (if (empty? todo) m
+                   (let [n (first todo) more (remove #(contains? m (first %)) (get @implied n))]
+                     (recur (concat (rest todo) (map first more)) (into m more)))))]
+    (str "rv" xlen (str/join "_" (for [n (sort ext-compare (keys exts)) :let [[a b] (exts n)]] (str n a "p" b))))))
+
+
+(defn- attr-parse
+  "An input .riscv.attributes' file attributes: [[TAG VALUE]...] (VALUE a number, or a string for arch); a tag RISC-V's
+  parser does not know stops the parse with a warning (RISCVAttributeParser: `invalid tag`), LOC naming the section."
+  [^bytes b & [loc]]
+  (let [n (alength b)
+        uleb (fn [^long i] (loop [i i v 0 sh 0] (let [x (bit-and (long (aget b i)) 0xff) v (bit-or v (bit-shift-left (bit-and x 0x7f) sh))]
+                                                 (if (bit-test x 7) (recur (inc i) v (+ sh 7)) [v (inc i)]))))
+        cstr (fn [^long i] (let [e (loop [j i] (if (or (>= j n) (zero? (aget b j))) j (recur (inc j))))] [(String. b (int i) (int (- e i)) "ISO-8859-1") (inc e)]))]
+    (if (or (< n 1) (not= 0x41 (bit-and (long (aget b 0)) 0xff)))
+      []
+      (loop [i 1 acc []]
+        (if (>= (+ i 4) n)
+          acc
+          (let [len (r32 b i) end (min n (+ i len)) [vendor j] (cstr (+ i 4))]
+            (if (not= vendor "riscv")
+              (recur (long end) acc)
+              (let [j (long j) sub-end (min end (+ j (r32 b (inc j))))]
+                (recur (long end)
+                       (loop [j (+ j 5) acc acc]
+                         (if (>= j sub-end) acc
+                             (let [[tag j2] (uleb j)]
+                               (cond
+                                 (not (#{4 5 6 8 10 12 14 16} tag))
+                                 (do (warn! (str loc ": invalid tag 0x" (Long/toHexString tag) " at offset 0x" (Long/toHexString j))) acc)
+                                 (= tag 5) (let [[v j] (cstr j2)] (recur (long j) (conj acc [tag v])))
+                                 :else (let [[v j] (uleb j2)] (recur (long j) (conj acc [tag v]))))))))))))))))
+
+(defn- bucket-order [ks] (sort-by (fn [k] (bit-and (* 37 (long k)) 63)) ks))
+
+(defn merge-attributes
+  "The merged .riscv.attributes of the inputs' ([LOCATION BYTES]...): its bytes, or an exception with lld's error."
+  [secs]
+  (let [err (fn [m] (throw (ex-info m {:link/error m})))
+        ints (java.util.LinkedHashMap.) strs (java.util.LinkedHashMap.)
+        first-stack (volatile! nil) first-atomic (volatile! nil)
+        exts (volatile! nil) xlen (volatile! 0)]
+    (doseq [[loc b] secs]
+      (let [as (attr-parse b loc) get (fn [t] (some (fn [[k v]] (when (= k t) v)) as))]
+        (doseq [t (distinct (map first as)) :let [v (get t)]]
+          (case (long t)
+            4 (if-not (.containsKey ints 4)
+                (do (.put ints 4 v) (vreset! first-stack [loc v]))
+                (when (not= (.get ints 4) v) (err (str loc " has stack_align=" v " but " (first @first-stack) " has stack_align=" (second @first-stack)))))
+            6 (.put ints 6 (bit-or (long (or (.get ints 6) 0)) (long v)))
+            5 (let [r (parse-arch v)]
+                (when (:error r) (err (str loc ": " (:error r))))
+                (if (nil? @exts)
+                  (do (vreset! exts (:exts r)) (vreset! xlen (:xlen r)))
+                  (vreset! exts (merge-with (fn [a b] (if (neg? (compare a b)) b a)) @exts (:exts r)))))
+            14 (if-not (.containsKey ints 14)
+                 (do (.put ints 14 v) (vreset! first-atomic loc))
+                 (let [old (long (.get ints 14)) nw (long v)
+                       mismatch #(err (str "atomic abi mismatch for .riscv.attributes\n>>> " @first-atomic ": atomic_abi=" old "\n>>> " loc ": atomic_abi=" nw))
+                       unknown (fn [l x] (when-not (#{0 1 2 3} x) (err (str "unknown atomic abi for .riscv.attributes\n>>> " l ": atomic_abi=" x))))]
+                   (cond (or (= old nw) (= nw 0)) nil
+                         (= old 0) (.put ints 14 nw)
+                         (and (= old 1) (= nw 2)) nil
+                         (and (= old 1) (= nw 3)) (mismatch)
+                         (and (= old 2) (= nw 1)) (.put ints 14 1)
+                         (and (= old 2) (= nw 3)) (.put ints 14 3)
+                         (and (= old 3) (= nw 2)) nil
+                         (and (= old 3) (= nw 1)) (mismatch)
+                         :else (do (unknown @first-atomic old) (unknown loc nw)))))
+            (if (string? v)
+              (if-not (.containsKey strs t) (.put strs t v) (when (not= (.get strs t) v) (.put strs t "")))
+              (if-not (.containsKey ints t) (.put ints t v) (when (not= (.get ints t) v) (.put ints t 0))))))))
+    (when (and @exts (pos? (long @xlen))) (.put strs 5 (arch-string @xlen @exts)))
+    (let [o (java.io.ByteArrayOutputStream.)
+          uleb! (fn [^long v] (loop [v v] (let [x (bit-and v 0x7f) v (unsigned-bit-shift-right v 7)]
+                                            (if (zero? v) (.write o (int x)) (do (.write o (int (bit-or x 0x80))) (recur v))))))]
+      (doseq [k (bucket-order (keys ints)) :let [v (long (.get ints k))] :when (not (zero? v))] (uleb! k) (uleb! v))
+      (doseq [k (bucket-order (keys strs)) :let [^String v (.get strs k)] :when (seq v)]
+        (uleb! k) (let [bs (.getBytes v "ISO-8859-1")] (.write o bs 0 (alength bs))) (.write o 0))
+      (let [body (.toByteArray o) size (+ 5 6 5 (alength body))
+            out (byte-array size)]
+        (aset-byte out 0 (unchecked-byte 0x41)) (w! out 1 (dec size) 4)
+        (System/arraycopy (.getBytes "riscv\u0000" "ISO-8859-1") 0 out 5 6)
+        (aset-byte out 11 1) (w! out 12 (- size 11) 4)
+        (System/arraycopy body 0 out 16 (alength body))
+        out))))

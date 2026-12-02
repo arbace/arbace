@@ -284,10 +284,22 @@
                                         (update :align max (long (max 1 (long (:align s)))))
                                         (assoc :entsize (if (or (nil? (:entsize m)) (= (:entsize m) (:entsize s))) (:entsize s) 0)))))))
           eh-inputs (java.util.ArrayList.)
+          ;; RISC-V's .riscv.attributes: one section merged from them all, at the first one's place (mergeRISCVAttributesSections)
+          rv-attrs (when riscv?
+                     (let [ss (for [f files [i s] (map-indexed vector (:sections (:o f))) :when (and (live? (:idx f) i) (= 0x70000003 (long (:type s))))]
+                                [(str (:path f) ":(" (:name s) ")") (:data s)])]
+                       (when (seq ss) ((rv-fn "merge-attributes") ss))))
+          rv-attrs-seen (volatile! false)
           _ (doseq [f files [i s] (map-indexed vector (:sections (:o f))) :when (live? (:idx f) i)]
               (let [n (out-name (:name s))]
-                (if (and (= ".eh_frame" (:name s)) (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
+                (cond
+                  (and rv-attrs (= 0x70000003 (long (:type s))))
+                  (when-not @rv-attrs-seen
+                    (vreset! rv-attrs-seen true)
+                    (add-item! (osec! ".riscv.attributes" 0x70000003 0) {:kind :rvattr} {:type 0x70000003 :flags 0 :align 1 :entsize 0}))
+                  (and (= ".eh_frame" (:name s)) (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
                   (.add eh-inputs [(:idx f) i])
+                  :else
                   (let [o (osec! n (:type s) (:flags s))]
                     (when (and (not (zero? (bit-and (long (:flags s)) SHF_MERGE))) (seq (get (:relocs f) i)))
                       (unsupported :merge-relocs (str (:name s) ": relocations in a mergeable section")))
@@ -462,6 +474,7 @@
                                                 (.add parts [base (.toByteArray o)])
                                                 (+ base (.size o)))
                                        :eh (let [p (align-up at (long (:align eh)))] (vreset! eh-off [n p]) (.add parts [p (:bytes eh)]) (+ p (alength ^bytes (:bytes eh))))
+                                       :rvattr (do (.add parts [at rv-attrs]) (+ at (alength ^bytes rv-attrs)))
                                        :got (let [p (align-up at 8)] (vreset! got-off [n p]) (+ p (* 8 (+ got-header (.size got)))))
                                        :gotplt (let [p (align-up at 8)] (vreset! gotplt-off [n p]) (+ p 24))
                                        :relro-pad at))
@@ -488,7 +501,7 @@
                   (vec acc))
           tls-secs (vec (for [o order :when (and (alloc? o) (not (zero? (bit-and (long (:flags o)) elf/SHF_TLS))))] (:name o)))
           relro-secs (vec (for [o order :when (and (alloc? o) (not (tbss? o)) (relro? o))] (:name o)))
-          nphdr (+ 1 (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1)
+          nphdr (+ 1 (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1 (if rv-attrs 1 0))
           hdr-size (+ 64 (* 56 nphdr))
           first-of (into {} (for [l loads :let [s (first (:secs l))] :when (string? s)] [s l]))
           tls-first (first tls-secs)
@@ -887,7 +900,8 @@
                             (seg PT_LOAD (:flags l) ss max-page))))
                       (when (seq tls-secs) [(seg PT_TLS PF_R tls-secs tls-align)])
                       (when (seq relro-secs) [(seg PT_GNU_RELRO PF_R relro-secs 1)])
-                      [[PT_GNU_STACK (bit-or PF_R PF_W) 0 0 0 0 0]]))
+                      [[PT_GNU_STACK (bit-or PF_R PF_W) 0 0 0 0 0]]
+                      (when rv-attrs [[0x70000003 PF_R (.get offset ".riscv.attributes") 0 (alength ^bytes rv-attrs) (alength ^bytes rv-attrs) 1]])))
           entry-va (if (re-matches #"0[xX][0-9a-fA-F]+|[0-9]+" (str entry)) (Long/decode (str entry))
                      (let [g (gsym entry)]
                      (if (and g (= :defined (:state g))) (sym-va [:global entry] 0)
