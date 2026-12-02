@@ -647,6 +647,12 @@
                 {:pair [{:ty "ptr" :v (ag id)} {:ty "i64" :v n}]})
       "indirect" (let [[_ id off] v] (ind id off l))
       "zst" nil
+      ;; queue 600c (slice 22c): a constant whose every byte is uninitialized (`const { MaybeUninit::uninit() }`): undef
+      "undef" (case (:kind l)
+                :scalar {:ty (:imm (:scalar l)) :v 'undef}
+                :pair (let [[sa sb] (:pair l)] {:pair [{:ty (:imm sa) :v 'undef} {:ty (:imm sb) :v 'undef}]})
+                :zst nil
+                (unsupported "const undef of a memory layout"))
       ;; RF13: a type-level constant (a valtree) of &str: its text's bytes in a global of their own (rustc's const_str)
       "tyconst" (let [txt (str (second v))]
                   (if (and (str/starts-with? txt "\"") (= "str" (ty-kind (pointee-type t))))
@@ -900,12 +906,16 @@
         nops (nop-landing-pads blocks)
         order (rpo blocks nops)
         idom (dominators blocks order)
+        ;; (queue 600, slice 20: the locals' analysis visits the mono-reachable blocks, as codegen_mir's non_ssa_locals over
+        ;; mono_reachable_reverse_postorder; the dominators stay the whole body's, mir.basic_blocks.dominators(): a ZST borrowed
+        ;; only in the arm a constant rules out, <*const c_void as Pointer>::fmt's `&metadata(*self)` after `if IS_UNIT`, needs
+        ;; no alloca, rustc_codegen_ssa/src/mir/mod.rs at 1.99.1)
         order-all (rpo blocks nops false)
         idom-all (dominators blocks order-all)
         locs (:locals body)
         lay (mapv #(layout lt (:ty %)) locs)
         spread (:spread-arg body)
-        mem (cond-> (non-ssa-locals body lt order-all idom-all) spread (conj spread) (indirect? (layout lt (:ty (first (:locals body))))) (conj 0))
+        mem (cond-> (non-ssa-locals body lt order idom-all) spread (conj spread) (indirect? (layout lt (:ty (first (:locals body))))) (conj 0))
         ;; C6-4: an edge into a landing pad that does nothing is no edge (RemoveNoopLandingPads made it `unwind continue` in
         ;; rustc's MIR before codegen): a call whose cleanup is one has its return target alone, which MergingSucc merges
         ;; (CustomOwner::into_raw's `forget` then `return`, one LLVM block)
@@ -1064,8 +1074,11 @@
                                       (cond (:bool sc) {:ty "i1" :v (if (zero? (.signum v)) 'false 'true)}
                                             (= :ptr (:prim sc)) (if (zero? (.signum v)) {:ty "ptr" :v 'null} (unsupported "pointer constant"))
                                             :else {:ty (:imm sc) :v (as-num (sext-const (:bits sc) v))}))))]
-                         (when-not (zero? off) (unsupported "indirect constant at an offset"))
+                         ;; (queue 600g, slice 21g: a zero-sized one is no value, OperandRef::zero_sized as
+                         ;; OperandRef::from_const_alloc gives it for a ZST layout, at any offset: gimli's Context::new)
+                         (when-not (or (zero? off) (= :zst (:kind l))) (unsupported "indirect constant at an offset"))
                          (case (:kind l)
+                           :zst nil
                            (:scalar :pair)
                            (if (or (some #(= \0 %) (:init a))
                                    ;; an enum value (a tag and a payload) is read from the global, a pointer with its metadata is a value
@@ -1076,7 +1089,7 @@
                                (rd 0 (:scalar l))
                                (let [[sa sb boff] (:pair l)] {:pair [(rd 0 sa) (rd boff sb)]})))
                            :memory {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}}
-                           (unsupported "indirect constant of this layout"))))
+                           (unsupported (str "indirect constant of this layout (" (pr-str (:kind l)) ")")))))
         st (volatile! {:n 0 :skip #{} :bbs {} :bb-order [] :vals {} :allocas {} :start []})
         fresh! (fn [] (let [n (:n @st)] (vswap! st assoc :n (inc n)) (symbol (str "%t" n))))
         ;; a MIR block's code continues in the last block a statement made (the repeat loop's repeat_loop_next): :redir
@@ -1609,8 +1622,12 @@
                                        ;; RF13: a field of an SSA local (the analysis lets field projections stay SSA): its operand
                                        (and (not (contains? mem l)) (every? #(= "field" (proj-kind %)) (place-projs p)))
                                        (get-discr! bb (operand! bb (list 'copy p)) ply dsc)
+                                       ;; queue 600c (slice 22c): rvalue.rs' Discriminant takes codegen_consume's operand, so a
+                                       ;; scalar or pair in memory is loaded whole first, a Variants::Single one's load unused
+                                       ;; (ControlFlow<NeverShortCircuitResidual, char>::branch's `load i32` of self)
                                        :else
-                                       (get-discr! bb (place-of! bb p) ply dsc)))
+                                       (let [pl (place-of! bb p)]
+                                         (get-discr! bb (if (#{:scalar :pair} (:kind ply)) (load-place! bb pl) pl) ply dsc))))
                     ("use" "use-noretag") (operand! bb (second r))
                     "binop" (let [[_ op a b] r sc (scalar-of-op a)]
                               (cond
@@ -1728,9 +1745,14 @@
                                ;; rustc_codegen_ssa's codegen_rvalue_operand: PointerExposeProvenance is ptrtoint of the (thin) address,
                                ;; PointerWithExposedProvenance inttoptr (a constant folded as LLVM's builder folds it)
                                (= kind "PointerExposeProvenance")
-                               (let [tl (layout lt t) v (operand! bb o) a (if (:pair v) (first (:pair v)) v) r (fresh!)]
-                                 (emit! bb (list '= r (list 'ptrtoint 'ptr (:v a) (symbol (:imm (:scalar tl))))))
-                                 {:ty (:imm (:scalar tl)) :v r})
+                               ;; (queue 600g, slice 21g: of a constant address, a global or a constant expression, the constant
+                               ;; expression the IRBuilder's ConstantFolder gives, `null` 0: stack_overflow::imp::init's
+                               ;; `signal_handler as .. as sighandler_t` stored as `i64 ptrtoint (ptr @signal_handler to i64)`)
+                               (let [tl (layout lt t) v (operand! bb o) a (if (:pair v) (first (:pair v)) v) it (symbol (:imm (:scalar tl)))]
+                                 (cond (= 'null (:v a)) {:ty (:imm (:scalar tl)) :v 0}
+                                       (and (const-operand? (:v a)) (not (number? (:v a))) (not (contains? #{'true 'false 'poison 'undef 'zeroinitializer} (:v a))))
+                                       {:ty (:imm (:scalar tl)) :v (list 'ptrtoint 'ptr (:v a) it)}
+                                       :else (let [r (fresh!)] (emit! bb (list '= r (list 'ptrtoint 'ptr (:v a) it))) {:ty (:imm (:scalar tl)) :v r})))
                                (= kind "PointerWithExposedProvenance")
                                (let [fl (layout lt (ty-of o)) v (operand! bb o)]
                                  (if (number? (:v v))
@@ -1885,7 +1907,10 @@
                                                   (unsupported (str "repeat count " c)))))]
                                       (when-not (or (zst? dly) (zero? n))
                                         (let [pl (place-of! bb p)
-                                              v (operand! bb (second r))
+                                              ;; queue 600c (slice 22c): a constant element whose every byte is uninitialized
+                                              ;; (all_bytes_uninit): one memset of undef over the destination, no operand
+                                              uninit-const? (let [o (second r)] (and (= "const" (name (first o))) (= '(undef) (nth o 3 nil))))
+                                              v (if uninit-const? {:ty "i8" :v 'undef} (operand! bb (second r)))
                                               _ (when-not v (unsupported "repeat of a zero-sized element"))
                                               same-byte (fn [x bits]
                                                           (when (and (integer? x) (pos? bits) (zero? (mod bits 8)))
@@ -1896,6 +1921,7 @@
                                               fill (cond (and (string? (:ty v)) (= 'true (:v v))) 1
                                                          (and (string? (:ty v)) (= 'false (:v v))) 0
                                                          (= "i1" (:ty v)) (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 (:v v) 'i8))) z)
+                                                         uninit-const? 'undef
                                                          (= "i8" (:ty v)) (if (integer? (:v v)) (long (mod (bigint (:v v)) 256)) (:v v))
                                                          (and (string? (:ty v)) (re-matches #"i\d+" (:ty v)))
                                                          (same-byte (:v v) (Long/parseLong (subs (:ty v) 1)))

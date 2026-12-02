@@ -2562,6 +2562,13 @@
                      [:unknown]))
           :addr-of (let [ex (some-> expected shallow)
                          inner-ex (when (and ex (= :ref (first ex))) (nth ex 3))
+                         ;; queue 600g (slice 21g): check_expr_addr_of's Expectation::rvalue_hint, an unsized pointee under a
+                         ;; non-place operand is ExpectRvalueLikeUnsized, which only_has_type does not give: a `match`'s, an
+                         ;; `if`'s or a block's coercion target is then a fresh variable, not the slice (backtrace's elf.rs,
+                         ;; `OsStr::from_bytes(&load.path.as_ref()?)`: the `?`'s match is &EndianSlice, coerced after the `&`)
+                         inner-ex (if (and (vector? inner-ex) (#{:slice :str :dyn} (first inner-ex)) (#{:match :if :block} (:kind (:expr e))))
+                                    nil
+                                    inner-ex)
                          ;; RF13b: `&mut *x.borrow_mut()`: an overloaded deref under a mutable borrow is DerefMut
                          ;; (convert_place_derefs_to_mutable)
                          t (binding [*mutable-place* (boolean (:mutbl e))] (check-expr (:expr e) inner-ex))
@@ -2618,9 +2625,12 @@
                            tr (c/lang "index")
                            hit (some (fn [[i st]] (when-let [r (impls-for st tr [it])] [i st r])) (map-indexed vector steps))]
                        (if-let [[i st _] hit]
-                         (do (adjust! (:expr e) (vec (concat (for [x (rest (take (inc i) steps))] ["Deref" x])
-                                                             [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) st]]])))
-                             (shallow [:proj (some (fn [[n k p]] (when (= n "Output") p)) (:items (get (:traits c/*si*) tr))) [st it]]))
+                         (let [out (shallow [:proj (some (fn [[n k p]] (when (= n "Output") p)) (:items (get (:traits c/*si*) tr))) [st it]])]
+                           (adjust! (:expr e) (vec (concat (for [x (rest (take (inc i) steps))] ["Deref" x])
+                                                           [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) st]]])))
+                           ;; queue 600c (slice 23c): writeback's fix_index_builtin_expr, at the body's end
+                           (when *scalar-fixes* (swap! *scalar-fixes* conj [:index (:expr e) st it out]))
+                           out)
                          [:unknown])))))
           ;; check_expr_tuple: an element with an expected type is coerced to it (and has its type)
           :tup (let [ex (some-> expected shallow)
@@ -3028,10 +3038,18 @@
   "writeback's fix_scalar_builtin_expr: an operator both of whose operands ended scalar is builtin, its by-reference
   operands' autorefs dropped"
   []
-  (doseq [[l r lt rt] (when *scalar-fixes* @*scalar-fixes*)]
-    (when (and (scalar? (deep-normalize lt)) (scalar? (deep-normalize rt)))
-      (unadjust! l)
-      (when r (unadjust! r)))))
+  (doseq [[l r lt rt :as fx] (when *scalar-fixes* @*scalar-fixes*)]
+    (if (= :index l)
+      ;; queue 600c (slice 23c): writeback's fix_index_builtin_expr: an index lookup_indexing took as overloaded (its index a
+      ;; plain variable then: parse_long_mantissa's `|n| .. POWERS[n]`, n bound to usize by `n < NUM_POWERS` later) whose base
+      ;; ended an array or slice, its index usize and its type the element's, is builtin: the base's autoref dropped
+      (let [[_ base st it out] fx
+            st (deep-normalize st)]
+        (when (and (#{:array :slice} (first st)) (= [:uint "usize"] (deep-normalize it)) (= (deep-normalize (second st)) (deep-normalize out)))
+          (unadjust! base)))
+      (when (and (scalar? (deep-normalize lt)) (scalar? (deep-normalize rt)))
+        (unadjust! l)
+        (when r (unadjust! r))))))
 
 (defn- print-fact-ty
   "writeback: a fact's type resolved, normalized, its regions erased"
