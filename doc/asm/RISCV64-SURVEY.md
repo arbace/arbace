@@ -1016,3 +1016,78 @@ Numbered from RVS41 (RV2's branch may take RVS27-RVS40); taken provisionally as 
 - **RVS43 riscv64asm's disagreements.** (a) recorded as data of RV4's cross-check, Go's code unchanged; (b) the Plan 9 printer's three
   (unsigned U-immediates, `X4`/`X27`, the dropped rounding mode) patched in Arbace's copy so the fixpoint closes. *Recommended: (a)*: the
   copy stays the vendored text, and the differences are what an independent decoder is for.
+
+## As built: RV4 (2026-12-02; branch `asm-rv4-1202`, from `mac/asm-rv-1202` `153f7cecc`, merged with `7641b73b8` for the cross-check)
+
+RV4 is built for LLVM's side: the decoder made from `asm/riscv64/table.edn`, the canonical printer with aliases, `-M no-aliases`,
+`-M numeric` and `-M emit-x8-as-fp`, and the cross-check against Go's riscv64asm. Light lane: stage 0 (`ARBACE_HOST_EXE`), under 1.3
+GiB, no lock, nothing fetched; the corpora read from RV1's extraction (`REPR_ASM_SRC`).
+
+**The decoder** (`arbace.asm.riscv64.decode`, after `RISCVDisassembler.cpp` and TableGen's `DecoderEmitter.cpp` and
+`InstructionEncoding.cpp`): getInstruction's lengths (16 bits when the low two are not `11`, 32, then 48 for `011111`, the longer
+ones refused with their sizes); the `:decoder-ns` tables in `DecoderList16`, `DecoderList32` and `DecoderList48`'s order, a vendor
+table tried only when one feature of its group is on (the groups copied from the C++); within a table the matching encodings tried
+most specific first (DecoderEmitter's tree puts an encoding with a known bit before one with that bit unknown), a failed predicate
+trying the next, a failed operand decoder ending the table (RISC-V has no incomplete decoder). Each operand from its field, else its
+tied operand's field, else its constant: the table's runs hold variable bits only, so the six operand types whose field is a
+constant or empty (`VMaskCarryInOp`, `VScaleOp`, `rtzarg`, `SP`/`SPMem`, `GPRX1`/`GPRX5`, `immthree`/`immfour`) are a list in the
+decoder with their .td values; an operand outside it is the decoder's error. The operand decoders are RISCVDisassembler.cpp's, by
+name (the register classes by their enum families, the immediates' sign-extensions, shifts, non-zero and XLEN checks, decodeFRMArg,
+the Zcmp lists). The features: `-triple`, `-mattr` (implications both ways), `-mcpu` and updateCZceFeatureImplications.
+
+**The printer** (`arbace.asm.riscv64.print`, after `RISCVInstPrinter.cpp`, AsmWriterEmitter's printAliasInstr and the
+CompressPats' uncompressor): with aliases, the compressed instruction uncompressed first (the first pattern in .td order whose
+compressed side matches, the pattern's and the uncompressed instruction's predicates holding), then the aliases of priority 1 or more
+by priority and .td order, their conditions as AsmWriterEmitter writes them (register, immediate, class, tied operand, features; a
+tied operand of the same type skipped; ambiguous aliases dropped), else the instruction's AsmString by its operands' print methods
+(the eighteen of RISCVInstPrinter, printVType from RISCVTargetParser.cpp, fli's table). The operands' MCOperandPredicates are C++
+the table does not hold: `imm-ok?` reads them from the operand type's name (`uimm10`, `simm6nonzero`, `uimm8_lsb000`,
+`XSfmmVTypeOp`, ...), the printer's one assumption (it decides `qc.pcoredump` against `qc.psyscalli 1536`, and `sf.vsettnt` against
+`vsetvli`).
+
+**The decode check** (`bin/repr-asm --arch riscv64 decode-check [--record] [dis|enc]`, `arbace.asm.riscv64.decode-check`, 50 s):
+
+| level | cases | met | the rest |
+|---|---:|---:|---|
+| dis: Disassembler/RISCV's 17 tests, each run's CHECK lines against the decoded and printed output (FileCheck's subset of amd64's check, CHECK-COUNT-N as N CHECKs, --match-full-lines, --cdis's colours, -show-inst's MCInst) | 8,258 (4,083 byte strings) | **8,216** | 42 `:assembler`: the four tests that run `llvm-mc -assemble \| llvm-objdump` (branch-targets*.txt, riscv-mapping-symbols.s), RV3's and RV5's |
+| enc: MC/RISCV's stated encodings, each decoded under its run's features and printed under its options against the text the same run states (or, when it states none, the text an llvm-objdump run states in its block) | 10,520 (606 files) | **10,237** | 111 `:fixup`, 107 `:insn`, 24 `:same-bits`, 21 `:option-state`, 15 `:reloc-text`, 5 `:no-text` |
+
+So the exit criterion holds: **every one of Disassembler/RISCV's 4,083 byte strings decodes and prints to its stated texts** (the
+survey's 1,565 was a heuristic count; the stream holds 4,083, as RV4's Go side counted too), every CHECK line of the 13 tests that
+disassemble met; of MC/RISCV's stated encodings, the standard files' **7,292 of 7,553** and the vendor files' **2,945 of 2,967**
+(RVS4 (a): the table covers them, so they are recorded, read and printed only). None fails: no case is a mismatch, a crash, an
+unpaired line or a wrong size. The classes (`test/asm/divergences-decode-riscv64.edn`): `:fixup` (by design: the bits a relocation
+sets, the object's, RV5), `:insn` (by design: `.insn`'s text is the directive, the bytes decode to the instruction or, for a reserved
+or longer format, to nothing), `:same-bits` (by design: `ori zero, t0, -2048` is also prefetch.i's word, and the decoder takes the
+more specific encoding as LLVM's does; the test's own CHECK-OBJ says prefetch.i), `:reloc-text` (by design: Xqci's
+`%qc.access(...)`), `:no-text` (by design), `:option-state` (deferred: `.option arch`, `rvc`, `exact` change a file's ISA mid-file,
+the reader's state, RV3), `:assembler` (deferred, RV3/RV5). Five negative controls (`test/asm/controls-decode-riscv64.txt`: two
+tests' bytes against each other's CHECK lines, two files' encodings against each other's texts) fail as they must. Records:
+`test/asm/decode-results-riscv64.edn` (623 rows); `bin/repr-asm --arch riscv64 decode` prints any bytes' decoding.
+
+**The cross-check against riscv64asm** (`bin/repr-asm --arch riscv64 decode-cross [--record]`, RVS8 (a)): after merging
+`mac/asm-rv-1202` (the Go side, `7641b73b8`), decode-check's 11,557 cases (every byte string; every stated encoding without fixups,
+under its file's first run) decoded by both, Go's GNU text compared after goasm's `canon` with Arbace's texts aliased, unaliased and
+uncompressed. Agreement is data, recorded in `test/asm/decode-cross-riscv64.edn` with one negative control:
+
+| corpus | agree | both undecoded | vendor | RV32-only | Arbace only | Go only | operands | mnemonic |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| dis (4,083) | 2,920 | 34 | 0 | 0 | 160 | 4 | 960 | 5 |
+| enc (7,474) | 2,653 | 15 | 2,192 | 377 | 1,221 | 19 | 846 | 151 |
+
+The disagreements are descriptions, not errors of either side: riscv64asm decodes RV64 with riscv-opcodes' extensions (no vendor
+ones, no P, Zfa, Zabha, Zcb, Y: the Arbace-only rows), prints `lui`'s immediate as 32 bits sign-extended (most `:operands`), the
+compressed hints and Zcmp/Xqccmp words otherwise (`:mnemonic`), and decodes four `c.*` reserved words LLVM refuses. The cross-check
+built `.tmp/rvgo` with `GOMAXPROCS=4 REPR_GO_JOBS=2` (31 s, 1.2 GiB peak).
+
+**The keys** (RVS20 (a)): `arbace/asm/riscv64/{decode,print,decode_check}.ae` are under `arbace_crop_paths`' `arbace/asm/*`, named
+in `test/gate/gate-key-crops-test.bash`, which passes. `cells.edn` and `crops.edn` untouched (RVS2 (a)); no gate step (RV9).
+
+**Shared files touched**: `bin/repr-asm` (the verbs `decode` and `decode-check` take `--arch riscv64`, `decode-cross` new; the header),
+the Makefile (`repr-asm-decode-riscv64`, `repr-asm-decode-record-riscv64`, `repr-asm-decode-cross-riscv64`),
+`test/gate/gate-key-crops-test.bash`. RV4 reuses `arbace.asm.amd64.decode-check`'s stream reader and FileCheck and
+`arbace.asm.amd64.check`'s RUN-line readers unchanged.
+
+**Not built**: the llvm-objdump views of MC/RISCV's object runs (the CHECK-OBJ texts are read only where the llvm-mc run states
+none: addresses, labels and relocations are RV5's); the decoded instructions as RV1's forms (`(addi (reg x 10) ...)`: the printed
+text read back by RV1's reader is a small step left); rv64i's decoder (RV7) held to this one.

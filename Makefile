@@ -720,7 +720,9 @@ repr-asm-table-check-riscv64: ## the committed riscv64 table equal to a fresh ge
 	bin/repr-asm --arch riscv64 table check
 repr-asm-table-oracle-riscv64: ## the oracle tier's, by hand: the riscv64 table's instructions, pseudo-instructions, aliases, compress patterns, extensions, ... against the host's llvm-tblgen (bin/repr-asm --arch riscv64 table oracle)
 	bin/repr-asm --arch riscv64 table oracle
-.PHONY: repr-asm-decode-riscv64 repr-asm-decode-record-riscv64
+.PHONY: repr-asm-decode-riscv64 repr-asm-decode-record-riscv64 repr-asm-decode-cross-riscv64
+repr-asm-decode-cross-riscv64: ## RV4's cross-check: decode-check's cases decoded by Arbace and by Go's riscv64asm (the rvgo driver), agreement by class against test/asm/decode-cross-riscv64.edn (bin/repr-asm --arch riscv64 decode-cross)
+	bin/repr-asm --arch riscv64 decode-cross
 repr-asm-decode-riscv64: ## RV4: riscv64's decoder and canonical printer, Disassembler/RISCV's CHECK lines and MC/RISCV's stated encodings, against test/asm/decode-results-riscv64.edn (bin/repr-asm --arch riscv64 decode-check [dis|enc]; LEVELS=...)
 	bin/repr-asm --arch riscv64 decode-check $(LEVELS)
 repr-asm-decode-record-riscv64: ## RV4's decode check recorded into test/asm/decode-results-riscv64.edn (bin/repr-asm --arch riscv64 decode-check --record)
