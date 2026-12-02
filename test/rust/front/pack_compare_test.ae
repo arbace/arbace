@@ -142,8 +142,13 @@
              :blocks [{:cleanup false :stmts ['(assign (place 2) (ref :shared (place 1 (deref))))] :term (list 'call f '[(copy (place 1))] '(place 0) 1 '(continue))}
                       {:cleanup false :stmts [] :term '(return)}]}]
       (check "CopyProp: an argument borrowed through a deref" (br/pack-compare o r) [:equal-o0 "copy-prop,locals"])
-      (check "negative: the argument itself borrowed mutably"
-             (br/pack-compare (assoc-in o [:blocks 0 :stmts 0] '(assign (place 3) (ref :mut (place 1)))) (assoc-in r [:blocks 0 :stmts 0] '(assign (place 2) (ref :mut (place 1))))) :differs))
+      ;; the borrow passed to a second call of f, so SimplifyLocals (queue 600e's 7776b0ba5) keeps it: CopyProp alone decides
+      (let [use-borrow (fn [b l] (-> b (assoc-in [:locals l :ty] ms)
+                                     (assoc-in [:blocks 0 :stmts 0] (list 'assign (list 'place l) '(ref :mut (place 1))))
+                                     (assoc-in [:blocks 1] {:cleanup false :stmts [] :term (list 'call f [(list 'move (list 'place l))] '(place 0) 2 '(continue))})
+                                     (update :blocks conj {:cleanup false :stmts [] :term '(return)})))]
+        (check "negative: the argument itself borrowed mutably"
+               (br/pack-compare (use-borrow o 3) (use-borrow r 2)) :differs)))
     ;; queue 493: InstSimplify's simplify_cast (cast_const's `self as _`: a second PtrToPtr cast to the type it has), then
     ;; RenameReturnPlace
     (let [pc '(ty "*const ()" (ptr (ty "()" (tuple)) false)) pm '(ty "*mut ()" (ptr (ty "()" (tuple)) true))
@@ -305,7 +310,12 @@
                       {:cleanup false :stmts [] :term '(return)}]}]
       (check "RemoveZsts before SimplifyCfg: the arms' unit assignments gone, their gotos bypassed" (br/pack-compare o r) [:equal-o0 "cfg,locals,storage,zsts"])
       (check "negative: an arm that assigns a value of a sized type stays a block"
-             (br/pack-compare (-> o (assoc-in [:locals 1 :ty] bool) (assoc-in [:blocks 4 :stmts] ['(assign (place 1) (use (const "const true" (ty "bool" bool) (scalar 1 1))))])) r) :differs)
+             ;; the arms' bool returned, so SimplifyLocals (queue 600e's 7776b0ba5) keeps its assignments
+             (br/pack-compare (-> o (assoc-in [:locals 0 :ty] bool) (assoc-in [:locals 1 :ty] bool)
+                                  (assoc-in [:blocks 3 :stmts] ['(storage-dead 3) '(assign (place 1) (use (const "const false" (ty "bool" bool) (scalar 0 1))))])
+                                  (assoc-in [:blocks 4 :stmts] ['(assign (place 1) (use (const "const true" (ty "bool" bool) (scalar 1 1))))])
+                                  (assoc-in [:blocks 5 :stmts] ['(assign (place 0) (use (move (place 1))))]))
+                              (assoc-in r [:locals 0 :ty] bool)) :differs)
       (check "negative: the unwind action of a nounwind callee" (br/pack-compare (assoc-in o [:blocks 2 :term] (list 'call cp [] '(place 3) 3 '(continue))) r) :differs))
     ;; queue 474: a string constant by its bytes, ours `(raw-str N)` (our allocation's text) against the record's `(slice allocX LEN)`
     (let [rs '(ty "&str" (ref (ty "str" str) false))
