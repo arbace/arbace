@@ -330,12 +330,18 @@
         :else t))
 
 (defn- infer-holes
-  "A type written in a body: `_` and the arguments a value path leaves out are inference variables"
-  [t]
-  (cond (and (vector? t) (= :err (first t)) (or (= "_" (second t)) (str/starts-with? (str (second t)) "missing"))) (fresh :ty)
-        (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (infer-holes %) (map? %) (into {} (for [[k v] %] [k (infer-holes v)])) :else %) (rest t)))
-        (vector? t) (mapv infer-holes t)
-        :else t))
+  "A type written in a body: `_` and the arguments a value path leaves out are inference variables (queue 600g, slice 23g:
+  one variable for each left-out parameter, however often a type alias's expansion repeats it: gimli's
+  `OneShotLineRows::new(self)`, LineRows<R, IncompleteLineProgram<R, Offset>, Offset> with R and Offset left out; each `_`
+  its own)"
+  ([t] (infer-holes t (atom {})))
+  ([t memo]
+   (cond (and (vector? t) (= :err (first t)) (= "_" (second t))) (fresh :ty)
+         (and (vector? t) (= :err (first t)) (str/starts-with? (str (second t)) "missing"))
+         (or (get @memo (second t)) (let [v (fresh :ty)] (swap! memo assoc (second t) v) v))
+         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (infer-holes % memo) (map? %) (into {} (for [[k v] %] [k (infer-holes v memo)])) :else %) (rest t)))
+         (vector? t) (mapv #(infer-holes % memo) t)
+         :else t)))
 
 (defn- body-ty [t] (infer-holes (erase (c/lower-ty t))))
 
