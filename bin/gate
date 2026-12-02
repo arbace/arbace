@@ -134,10 +134,12 @@
 #                                   both ways; every other check skipped on its clean pass, and the run stopped when
 #                                   one of them changed since (its key is not the one it passed clean at): the rule
 #                                   that makes the merged record mean every step passed clean at its key
-#        bin/gate --pins [FILE]     what a clean run takes from outside its clone, by its pins: TamaGo's go
+#        bin/gate [--oracle] --pins [FILE]
+#                                   what a clean run takes from outside its clone, by its pins: TamaGo's go
 #                                   (seed/goroot.sha256), jdk26u's commit and its build tree's platform
-#                                   (jdk/javac/platform.sha256), the system JDK (javac 26), the frozen jar
-#                                   (test/oracle/frozen-jar.sha256, when FROZEN_JAR names it), the frozen
+#                                   (jdk/javac/platform.sha256), with --oracle the system JDK (javac 26) and the frozen jar
+#                                   (test/oracle/frozen-jar.sha256, when FROZEN_JAR names it; JO4, JDO6 (a): the oracle
+#                                   tier's alone, a JDK without --oracle reported, none no failure), the frozen
 #                                   tree's tag; $GOROOT/test's digest recorded; C's: gcc 15.2.0's and musl 1.2.6's
 #                                   tarballs (test/c/corpora.edn), the host's gcc against test/c/host/ (bin/repr-c
 #                                   host check) (FILE: as a map)
@@ -660,21 +662,25 @@ gate_host_expand() {  # gate_host_expand TOKEN: ${NAME:-DEFAULT} as NAME's value
 }
 gate_host_id() {  # gate_host_id RECIPE: a host's identity from its recipe (OP<TAB>ARG... lines, test/gate/steps.edn's :host-ids
   # as test/gate/crops.ae prints them): the SHA-256 of the items' lines; none when a :require command is missing, or when an
-  # :arch item names none of this machine's CPU (uname -m; GATE_HOST_ARCH in its place, the tests'): a CPU's host, B1's :arm64
-  local f=$1 line op x p g m hdir= a=() cpu
+  # :arch item names none of this machine's CPU (uname -m; GATE_HOST_ARCH in its place, the tests'): a CPU's host, B1's :arm64;
+  # or when a :require-dir command (JO4, JDO7 (a): a tree a resolver finds, :jdk26u's bin/jdk26u path) fails or prints no
+  # directory, which is then {dir} (its path in no identity: the items after it name the tree)
+  local f=$1 line op x p g m hdir= a=() cpu rd
   cpu=${GATE_HOST_ARCH:-$(uname -m)}
   while IFS= read -r -u 3 line; do
     IFS=$'\t' read -r -a a <<< "$line"
     case ${a[0]} in
       require) for x in "${a[@]:1}"; do command -v "$(gate_host_expand "$x")" > "$TMPDIR/gate-host.which" || { echo none; return; }; done ;;
       arch) m=; for x in "${a[@]:1}"; do [ "$x" = "$cpu" ] && m=1; done; [ -n "$m" ] || { echo none; return; } ;;
+      require-dir) rd=(); for x in "${a[@]:1}"; do rd+=("$(gate_host_expand "$x")"); done
+                   hdir=$("${rd[@]}" 2>"$TMPDIR/gate-host.err") && [ -n "$hdir" ] && [ -d "$hdir" ] || { echo none; return; } ;;
     esac
   done 3< "$f"
   { while IFS= read -r -u 3 line; do
       IFS=$'\t' read -r -a a <<< "$line"; op=${a[0]}; a=("${a[@]:1}")
       for x in "${!a[@]}"; do a[$x]=$(gate_host_expand "${a[$x]}"); done
       case $op in
-        require) ;;
+        require|require-dir) ;;
         arch) echo "arch $cpu" ;;
         version) "${a[@]}" 2>"$TMPDIR/gate-host.err" | head -1 ;;
         version-any) "${a[@]}" 2>&1 | head -1 ;;
@@ -744,9 +750,9 @@ gate_crop_pins_list() {  # gate_crop_pins_list TABLE
 }
 # clean_pins [FILE]: what the clean run takes from outside its clone, checked by its pins (§7):
 # TamaGo's go (seed/goroot.sha256), jdk26u and the JDK build tree's platform (jdk/javac/platform.sha256),
-# the frozen jar (test/oracle/frozen-jar.sha256, when FROZEN_JAR gives it: else the clone builds it from
-# its tag and frozen_jar checks it), the system JDK (the reference javac, named by its version and its
-# release file), $GOROOT/test (seed/goroot-test.sha256, GTS50 (a)), C's gcc and musl tarballs, test/c/host/, go-whim's commit and ccorpus2's module hash,
+# with --oracle (JO4, JDO6 (a)) the frozen jar (test/oracle/frozen-jar.sha256, when FROZEN_JAR gives it: else the clone builds
+# it from its tag and frozen_jar checks it) and the system JDK (the reference javac, named by its version and its
+# release file; without --oracle reported when it is there, none no failure), $GOROOT/test (seed/goroot-test.sha256, GTS50 (a)), C's gcc and musl tarballs, test/c/host/, go-whim's commit and ccorpus2's module hash,
 # the gated crops' :crop-pins commands (GTS211; C++'s pins and test/cpp/host/ among them, CX10); FILE gets them as a map. Exit 1 on a pin that fails
 clean_pins() {
   local out=${1:-} st=0 g pv ph have gt tp jdk c jv jrel fj want got pd ft pt
@@ -776,16 +782,23 @@ clean_pins() {
     echo "pins: the JDK build tree's platform: its $(ls "$pd" | wc -l) modules jdk/javac/platform.sha256's"
   else echo "pins: FAILED: the JDK build tree's platform ($TMPDIR/pins-platform.log):"; grep -m3 'javac-vendor' "$TMPDIR/pins-platform.log" | sed 's/^/   /'; st=1; fi
   rm -rf "${pd:?}"
+  # JO4 (JDO6 (a), the user 2026-12-02; doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"): the JDK (the reference javac, the
+  # frozen jar's JVM) and the frozen jar are the oracle tier's alone, checked with --oracle (bin/gate --oracle --pins); without
+  # it the JDK is reported when it is there, and none is no failure (no step of the clean run runs a JDK)
   jv=none jrel=none
   . "$root/bin/lib/java26.bash"
-  if arbace_use_java26 && c=$(command -v javac); then
+  if arbace_use_java26 2>"$TMPDIR/pins-jdk.err" && c=$(command -v javac); then
     jv=$(javac -version 2>&1 | head -1); c=$(readlink -f "$c")
     [ -f "${c%/bin/javac}/release" ] && jrel=$(sha256sum < "${c%/bin/javac}/release" | cut -c1-64)
-    echo "pins: the system JDK (the reference javac): $jv, ${c%/bin/javac}, its release file $(echo "$jrel" | cut -c1-16)"
-    case $jv in "javac 26"*) ;; *) echo "pins: FAILED: the reference runs (test/java/ref-jdk26.edn) are JDK 26's, the system JDK is $jv"; st=1 ;; esac
-  else echo "pins: FAILED: no JDK 26 (ARBACE_FROZEN_JAVA_HOME, else jdk26u's own image, ${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk): the reference javac"; st=1; fi
+    echo "pins: the system JDK (the reference javac, the oracle tier's): $jv, ${c%/bin/javac}, its release file $(echo "$jrel" | cut -c1-16)"
+    case $jv in "javac 26"*) ;; *) if [ -n "$oracle" ]; then echo "pins: FAILED: the reference runs (test/java/ref-jdk26.edn) are JDK 26's, the system JDK is $jv"; st=1
+                                   else echo "pins: the system JDK is $jv, not 26: the oracle tier's :jdk steps are absent or fail there, not here"; fi ;; esac
+  elif [ -n "$oracle" ]; then echo "pins: FAILED: no JDK 26 (ARBACE_FROZEN_JAVA_HOME, else jdk26u's own image, ${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk): the reference javac"; st=1
+  else jv=absent; echo "pins: no JDK 26 here: the reference javac and the frozen jar's JVM are the oracle tier's alone (its :jdk steps absent; bin/gate --oracle --pins)"; fi
   fj=none
-  if [ -n "${FROZEN_JAR:-}" ]; then
+  if [ -z "$oracle" ]; then
+    fj=oracle; echo "pins: the frozen jar: the oracle tier's alone (bin/gate --oracle --pins checks FROZEN_JAR against test/oracle/frozen-jar.sha256)"
+  elif [ -n "${FROZEN_JAR:-}" ]; then
     want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $(basename "$FROZEN_JAR")\$/\1/p" "$root/test/oracle/frozen-jar.sha256")
     got=$(sha256sum < "$FROZEN_JAR" 2>"$TMPDIR/pins.err" | cut -c1-64)
     if [ -n "$want" ] && [ "$got" = "$want" ]; then fj=$FROZEN_JAR; echo "pins: the frozen jar $FROZEN_JAR: test/oracle/frozen-jar.sha256's"

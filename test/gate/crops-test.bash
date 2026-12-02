@@ -70,6 +70,17 @@ printf 'require\t${FAKE_CMD:-fakec}\nexe\t${FAKE_CMD:-fakec}\n' > "$w/fake3.tsv"
 cp "$w/bin/fakec" "$w/bin/otherc"; echo '# other' >> "$w/bin/otherc"
 e1=$( PATH=$w/bin:$PATH; unset FAKE_CMD; gate_host_id "$w/fake3.tsv"); e2=$( PATH=$w/bin:$PATH; FAKE_CMD=otherc gate_host_id "$w/fake3.tsv")
 [ "$e1" != "$e2" ] && [ "$e1" != none ] && [ "$e2" != none ] && ok "\${NAME:-DEFAULT}: the environment's command, else the default" || bad "\${NAME:-DEFAULT}: $e1 $e2"
+# JO4 (JDO7 (a)): :require-dir, a tree a resolver finds (:jdk26u's bin/jdk26u path): none when the command fails or prints no
+# directory; else {dir}, its path in no identity (two paths with the same items' lines give one identity)
+mkdir -p "$w/tree1" "$w/tree2"; echo same > "$w/tree1/id"; echo same > "$w/tree2/id"
+printf 'require-dir\techo\t${FAKE_TREE:-%s}\nfile\t{dir}/id\n' "$w/tree1" > "$w/fake4.tsv"
+t1=$(unset FAKE_TREE; gate_host_id "$w/fake4.tsv"); t2=$(FAKE_TREE=$w/tree2 gate_host_id "$w/fake4.tsv")
+t3=$(FAKE_TREE=$w/no-tree gate_host_id "$w/fake4.tsv")
+printf 'require-dir\tfalse\nfile\t%s/tree1/id\n' "$w" > "$w/fake5.tsv"; t4=$(gate_host_id "$w/fake5.tsv")
+echo other > "$w/tree2/id"; t5=$(FAKE_TREE=$w/tree2 gate_host_id "$w/fake4.tsv")
+[ "$t1" != none ] && [ "$t1" = "$t2" ] && [ "$t3" = none ] && [ "$t4" = none ] && [ "$t5" != "$t1" ] && [ "$t5" != none ] \
+  && ok ":require-dir: none for a failing command or no directory; the tree's items, not its path, in the identity" \
+  || bad ":require-dir: $t1 $t2 $t3 $t4 $t5"
 
 # ---- hosts.edn gains the named hosts only
 cat > "$w/t1.edn" <<'F'
