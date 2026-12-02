@@ -8403,3 +8403,23 @@ std's refused L2 rows of slice 21/22 (s22's compare: 9), on this tree:
   export: the trait's own const parameter N, read in the inline const of a trait default method (`while i < N`), is exported
   as `(unevaluated ":const" [] nil)`, an inference variable of typeck, and `Self::INDEX`'s trait arguments likewise carry
   `[:infer :const 15]`. The fix belongs in typeck's generics for an inline const of a trait method, then core's export.
+
+### Slice 25e (queue 600e): concat_swizzle's shuffle index
+
+The four refused `Swizzle::concat_swizzle` rows of std's L2 are equal (probe cs16, on a copy of q572's caches with the bodies
+below exported by `export core --add`).
+- typeck.ae (08a6acbec): a parameter's associated constant under its environment's clause takes that clause's trait
+  arguments. `Self::INDEX` in Swizzle<N>'s provided method is `<Self as Swizzle<N>>::INDEX`. Before, the probe's fresh
+  variables, unbound again by its rollback, left INDEX's `[usize; N]` as `[usize; ?]` in concat_swizzle's inline const. That
+  surfaced as `(unevaluated ":const" [] nil)` (a bounds check's length) and `[:infer :const 15]` (INDEX's trait arguments).
+  600c's b85f53a4b does not touch this: its typeck changes are the Unsize coercions and an OpAssign's autoref.
+- build_run.ae (4b7304baa): the index's CTFE at the instance, as rustc's codegen of simd_shuffle takes its constant:
+  - the `#[repr(simd)]` SimdShuffleIdx, or an array an inline const builds, evaluated to its bytes (an indirect-bytes
+    allocation);
+  - an inline const that a constant's export holds among its :consts (Resize's `INDEX = const { .. }`), by eval-local-const
+    at the arguments;
+  - a trait default method's `Self::ASSOC` at the instance's arguments;
+  - eval-promoted reading and storing array elements, and taking memory values.
+- The bodies these need re-exported (core's cache, 600c): `core_simd-swizzle-Swizzle-concat_swizzle` and
+  `core_simd-swizzle-Swizzle-concat_swizzle-{constant#0}` (the typeck fix changes them), and the new inline key
+  `core_simd-swizzle-{impl#0}-resize-{impl#0}-INDEX-{constant#1}`.

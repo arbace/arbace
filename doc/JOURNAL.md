@@ -27184,3 +27184,14 @@ stdarch body); next_row's gimli inline key (600c); concat_swizzle's index CTFE w
 const parameter N inside a trait default method's inline const exported as an inference variable (`:const`), kept as a patch,
 not committed. Alternatives considered: filling the inference variables from the instance's arguments at codegen (it fixed
 `Self::INDEX`'s arguments but not the bare `N`); left for a typeck fix and core's export.
+
+## 2026-12-02 — concat_swizzle's shuffle index, slice 25e (queue 600e, VM)
+
+typeck.ae: a parameter's associated constant under its environment's clause takes the clause's trait arguments (`Self::INDEX`
+in Swizzle<N>'s provided method), where fresh variables unbound by the probe's rollback had left `[usize; ?]`; build_run.ae: the
+simd_shuffle index's CTFE at the instance (24e's patch, its uninit/bytes branch fixed). The four concat_swizzle rows are equal
+by probe on a copy of q572's caches, with concat_swizzle, its {constant#0} and Resize's INDEX::{constant#1} exported by `export
+core --add` locally. First tried: the trait's identity arguments in typeck's Trait-scope branch, which that path never reaches
+(reverted); filling the inference variables from the instance's arguments at codegen (it covered `Self::INDEX` but not the
+array's length; kept in build_run as the fallback for a body exported before the typeck fix). 600c's core cache needs those
+three bodies.
