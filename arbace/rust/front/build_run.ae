@@ -299,7 +299,18 @@
                                 (when (and (= 8 (count (:bytes v))) (= 1 (count (:relocs v))) (= 0 o))
                                   (or (get @mem a) (when (and (map? a) (vector? (:bytes a)) (empty? (:relocs a))) (:bytes a))))))
         loc-of (fn [p] (if (and (seq? p) (= 'place (first p)) (= 2 (count p))) (second p) (no "a projected place" p)))
-        local-ty (fn [l] (:ty (nth (:locals pb) l nil)))
+        ;; queue 600e (slice 24e): [lo hi elem-type] of array local L's element at the value of index local I
+        array-elem (fn [l i]
+                     (let [iv (or (get @env i) (no "an index not assigned" i))
+                           k (long (bytes->int (:bytes iv)))
+                           lf (or (when layout-of (try (layout-of (:ty (nth (:locals pb) l nil))) (catch Throwable _ nil))) (no "an array without its layout" l))
+                           f (:fields lf)
+                           stride (if (and (seq? f) (= "array" (name (first f)))) (long (second f)) (no "an index into a non-array" l))
+                           tf (:ty (nth (:locals pb) l nil)) st (when (seq? tf) (nth tf 2 nil))
+                           ety (when (and (seq? st) (= "array" (name (first st)))) (second st))]
+                       [(* k stride) (* (inc k) stride) ety]))
+        elem-ty (atom nil)
+        local-ty (fn [l] (if (= l ::elem) @elem-ty (:ty (nth (:locals pb) l nil))))
         operand (fn [o]
                   (case (first o)
                     const (let [[_ text tyf v] o
@@ -324,6 +335,12 @@
                               ;; queue 542: a local constant's whole value (thread_local!'s LocalKey: a function pointer), as
                               ;; local-const evaluated it
                               (map? v) (assoc v :ty tyf)
+                              ;; queue 600e (slice 24e): a memory value's evaluated bytes (an inline const's array, core_simd's
+                              ;; Resize INDEX `const { .. index }`)
+                              (and (seq? v) (= 'indirect-bytes (first v)))
+                              (let [[_ hx al] v]
+                                {:bytes (mapv #(Long/parseLong (subs hx (* 2 %) (+ 2 (* 2 %))) 16) (range (quot (count hx) 2)))
+                                 :align al :relocs [] :ty tyf})
                               ;; queue 542: a zero-sized constant (a function item's, `&stat` promoted as a ZST): no bytes
                               (and (seq? v) (= 'zst (first v)))
                               {:bytes [] :align 1 :ty tyf}
@@ -381,6 +398,13 @@
                                     (when (> hi (count (:bytes v))) (no "a variant's field out of the value" o))
                                     {:bytes (subvec (vec (:bytes v)) lo hi) :align (:align fl) :ty fty
                                      :relocs (vec (for [[ro n] (:relocs v) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))})
+                                  ;; queue 600e (slice 24e): an element of a local array by a local index (`index[i]`, `Self::INDEX[i]`
+                                  ;; in core_simd's consts), its bytes at the index times the array's stride
+                                  (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'index (first (nth p 2))))
+                                  (let [v (or (get @env (second p)) (no "a local not assigned" o))
+                                        [lo hi ety] (array-elem (second p) (second (nth p 2)))]
+                                    (when (> hi (count (:bytes v))) (no "an index out of the array" o))
+                                    {:bytes (subvec (vec (:bytes v)) lo hi) :align (:align v) :ty ety})
                                   (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
                                     ;; RF16: a field of a value whose fields are kept (a checked operator's (T, bool))
                                     (let [v (or (get @env (second p)) (no "a local not assigned" o))]
@@ -527,7 +551,12 @@
             ;; (RF17: a constant's built body keeps its fake reads and user type ascriptions, which CTFE ignores)
             (storage-live storage-dead nop fake-read place-mention) nil
             raw (when-not (str/starts-with? (str (second st)) "AscribeUserType") (no "a statement" st))
-            assign (let [[_ p rv] st l (loc-of p)]
+            assign (let [[_ p rv] st
+                         ;; queue 600e (slice 24e): a store into a local array's element (`index[i] = ..`): the element's bytes
+                         ;; replaced in the array's value, the rest of the statement's evaluation on a scratch local
+                         elem (when (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'index (first (nth p 2)))) p)
+                         l (if elem ::elem (loc-of p))
+                         _ (when elem (reset! elem-ty (nth (array-elem (second elem) (second (nth elem 2))) 2)))]
                      (case (first rv)
                        use (swap! env assoc l (operand (second rv)))
                        binop (swap! env assoc l (if (str/ends-with? (str (second rv)) "WithOverflow") (checked rv (local-ty l)) (binop rv (local-ty l))))
@@ -640,7 +669,15 @@
                                           n (long (or (:size (when layout-of (layout-or-nil dt))) (no "a discriminant's type without its layout" rv)))
                                           dv (nth (:discrs lf) vidx vidx)]
                                       (swap! env assoc l {:bytes (le-bytes (mod (bigint dv) (reduce * 1N (repeat (* 8 n) 2N))) n) :align (scalar-align n) :ty dt}))
-                       (no (str "an rvalue " (first rv)) rv)))
+                       (no (str "an rvalue " (first rv)) rv))
+                     (when elem
+                       (let [x (get @env ::elem) a (second elem)
+                             v (or (get @env a) (no "an array not assigned" elem))
+                             [lo hi] (array-elem a (second (nth elem 2)))
+                             bs (vec (:bytes x))]
+                         (when (or (not= (- hi lo) (count bs)) (seq (:relocs x)) (> hi (count (:bytes v)))) (no "an element store of another size" elem))
+                         (swap! env assoc a (assoc v :bytes (vec (concat (subvec (vec (:bytes v)) 0 lo) bs (subvec (vec (:bytes v)) hi)))))
+                         (swap! env dissoc ::elem))))
             (no "a statement" st)))
         (let [t (:term blk)]
           (case (first t)
@@ -1423,7 +1460,7 @@
   wanted DEF` (their keys for the next export)"
   nil)
 
-(declare eval-local-const core-instance ctfe-instance)
+(declare eval-local-const eval-assoc-const core-instance ctfe-instance)
 (defn- eval-inline-const-at
   "queue 600c: the value of a generic body's inline const D (`ITEM::{constant#N}`, its export's body) at its parent's instance
   ARGS, as CTFE evaluates it there: the body at ARGS evaluated by eval-promoted, size_of and align_of by mono's layout, the
@@ -1436,11 +1473,28 @@
       (let [b (:body (core-instance e (vec args)))
             lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
             lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))]
-                             (when (and (string? d2) (empty? as))
+                             (cond
+                               (and (string? d2) (empty? as))
                                (or (iface-const-value d2) (eval-local-const d2 #{})
                                    ;; (queue 600c, slice 26c: a constant of another module whose value is a literal in its source,
                                    ;; as eval-const-whole takes it: std's HAS_PREFIXES in Components::next's `const { !HAS_PREFIXES }`)
-                                   (mono/src-const-value (str "const " d2))))))
+                                   (mono/src-const-value (str "const " d2)))
+                               ;; (queue 600e, slice 24e: an associated constant at the instance's arguments, a memory value's
+                               ;; bytes among them: concat_swizzle's `Self::INDEX[i]`, Resize<N>'s INDEX array)
+                               (string? d2)
+                               (let [;; (a trait default method's `Self::ASSOC`, whose trait arguments the export left an inference
+                                     ;; variable: the trait's own, the identity arguments at the front of the parent's instance
+                                     ;; ARGS: concat_swizzle's `Self::INDEX` of `<Resize<16> as Swizzle<8>>`)
+                                     as (if (and (some #(and (vector? %) (= :infer (first %))) as) (<= (count as) (count args))
+                                                 (every? (fn [[a x]] (or (and (vector? a) (= :infer (first a))) (= a x))) (map vector as args)))
+                                          (mapv (fn [a x] (if (and (vector? a) (= :infer (first a))) x a)) as args)
+                                          as)
+                                     r (eval-assoc-const d2 as #{} true)]
+                                 (if (and (seq? r) (= 'indirect-bytes (first r)))
+                                   (let [[_ hx al] r]
+                                     {:bytes (mapv #(Long/parseLong (subs hx (* 2 %) (+ 2 (* 2 %))) 16) (range (quot (count hx) 2)))
+                                      :align al :relocs []})
+                                   r)))))
             depth (atom 0)
             call (fn call [cd targs vals]
                    (let [ce (get (native-core-map) cd)]
@@ -1455,13 +1509,19 @@
                             (finally (swap! depth dec))))))
             r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
             bs (:bytes r)]
-        (if uninit?
+        (if (true? uninit?)
           ;; (queue 600c, slice 22c: a value whose every byte is uninitialized, `const { MaybeUninit::uninit() }`: `(undef)`)
           (when (and (vector? bs) (seq bs) (empty? (:relocs r)) (sequential? (:init r)) (= (count (:init r)) (count bs))
                      (every? #(zero? (long %)) (:init r)))
             '(undef))
-          (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
-            (list 'scalar (bytes->int bs) (count bs)))))
+          (if (= uninit? :bytes)
+            ;; (queue 600e, slice 24e: a memory or SIMD value's bytes, an immutable allocation: simd_shuffle's index vector)
+            (when (and (vector? bs) (seq bs) (empty? (:relocs r)))
+              (let [l (try (lay (:ret b)) (catch Throwable _ nil))]
+                (when (and l (= (count bs) (:size l)))
+                  (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l)))))
+            (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
+              (list 'scalar (bytes->int bs) (count bs))))))
       (catch Throwable x
         (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-inline-const-at:" d (.getMessage x))))
         nil))
@@ -1511,7 +1571,16 @@
                       ;; MaybeUninit::uninit() }; N]`), `(undef)`: codegen's Repeat of it one memset of undef (all_bytes_uninit)
                       (and (seq args) (= :adt (first t)) (= "core::mem::maybe_uninit::MaybeUninit" (second t))
                            (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
-                      (eval-inline-const-at (str *instance-def* sfx) args true))]
+                      (eval-inline-const-at (str *instance-def* sfx) args true)
+                      ;; queue 600e (slice 24e): simd_shuffle's index, a `#[repr(simd)]` vector of u32 built by the parent's inline
+                      ;; const at the instance (core_simd's concat_swizzle: `const { .. SimdShuffleIdx(output) }`), its bytes an
+                      ;; allocation the intrinsic reads its lanes from (rustc's codegen of simd_shuffle's constant index)
+                      (and (seq args) (or (= :array (first t)) (and (= :adt (first t)) (str/ends-with? (str (second t)) "SimdShuffleIdx")))
+                           (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
+                      (or (eval-inline-const-at (str *instance-def* sfx) args :bytes)
+                          ;; (an inline const a constant's export holds among its :consts, Resize's `INDEX = const { .. }`:
+                          ;; evaluated as a constant of its own at the arguments)
+                          (eval-local-const (str *instance-def* sfx) #{} true args)))]
         [text val sfx]))))
 
 (defn- promoted-text
