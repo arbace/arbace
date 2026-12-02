@@ -444,6 +444,8 @@ lib_export() {
     hashbrown) m=$work/std/deps/$c-modules.edn ;;
     # queue 600 (slice 23): and libc, likewise (abort.rs' musl siginfo_t::si_addr; the wanted CLOCK_MONOTONIC and {impl#86}::default)
     libc) m=$work/std/deps/$c-modules.edn ;;
+    # (and panic_abort, its pass read only when DEPS_BACKTRACE names it)
+    panic_abort) m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-panic_abort} ;;
     *) echo "lib-export: alloc, std, hashbrown, libc or a backtrace crate, not '$c'" >&2; return 2 ;;
   esac
   fd=$(records_front) || return 1
