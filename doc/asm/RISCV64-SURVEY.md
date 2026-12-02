@@ -730,6 +730,98 @@ Each with options, the recommended one named.
 - Not consulted (unchecked, named for a fetch decision): the RISC-V ISA manuals, the psABI document, riscv-opcodes, Sail RISC-V,
   Spike, riscv-tests, riscv-arch-test, the Linux kernel's riscv64 ABI. Their licences above are **to verify**.
 
+## As built: RV2 (2026-12-02; branch `asm-rv2-1202`, from `mac/next` `a8b0a0073`)
+
+RV2 is built: Arbace's TableGen reads `RISCV.td`, `asm/riscv64/table.edn` is generated from it, `table check` regenerates it byte for
+byte, and `table oracle` compares it with llvm-tblgen by hand. The exit criterion holds: the oracle finds **0 differences** over
+**3,122 encodable instructions, 415 aliases, 147 compress patterns and 268 extensions** (also 72 pseudo-instructions, 100 other
+features, 11 profiles, 157 predicates, 399 registers and 579 CSR names). The commits are `993ed8481` (TableGen) and `5058a7526` (the
+table).
+
+**The source.** `test/asm/corpora.edn`'s `:tables` gains `:riscv-td`: `llvm/lib/Target/RISCV/*.td` (93 files) from the existing
+`:llvmorg-23.1.5` pin. The target-independent `.td` files come from the `:x86-td` and `:aarch64-td` entries, so `corpus extract`
+extracts everything the table needs. Nothing is fetched (RVS13 (b)).
+
+**TableGen's gaps (`arbace/asm/tablegen.ae`).** Four were found, all closed, all after `TGParser.cpp` and `ProgRef.rst`:
+
+1. `let append` and `let prepend`, in bodies and at top level. The current value is concatenated with the new one by the field's
+   type (`!listconcat`, `!strconcat`, `!con`); an unset current value takes the new one alone. `RISCVInstrInfoZb.td`'s
+   `let append Predicates = [IsRV64]` was the first statement Arbace could not parse.
+2. `!range(START, END, STEP)`. The step was ignored, which made 68 vector register groups too many (V1M2, ...).
+3. An identifier is resolved where it is written, as TGParser resolves it at parse time. A class's or def's own body fields are
+   invisible to its superclasses' arguments. In `class RVKUnary_rnum : RVInstIBase<..., (ins GPR:$rs1, rnum:$rnum)> { bits<4>
+   rnum; }`, `rnum` names the operand def, not the field. Every field is invisible to a template argument's default
+   (`DAGOperand immtype = stackadj`). The lazy evaluator had resolved both against the finished record, which left 87 operands
+   with no type (`uimm2`, `simm5`, `rnum`, `stackadj`). The generator itself also had to take complex operands written as dags
+   (XCV's 8 `addr`s).
+4. A dropped class's records are registered with their name and classes alone; their fields are never made. Before, they were
+   made and then discarded. RISCV.td's vector pseudos (`RISCVVPseudo`) are most of its 245,043 records. `SchedMachineModel` stays
+   undropped for RISC-V: `RISCVSchedSiFive7.td` reads `model.Name` in a defm's name.
+
+amd64's `table.edn` and `backend.edn` and arm64's `table.edn` still regenerate byte for byte after these changes.
+
+**Measurements.** The load evaluates 198,466 records (llvm-tblgen makes 245,043; Arbace makes anonymous instantiations only when a
+field is read). `table gen` and `table check` take about 1 minute at 1.9 GiB peak (`REPR_ASM_TABLE_MEM`, default 1800MiB). The
+oracle's llvm-tblgen `-print-records` takes 10 s and 0.7 GiB. §11's 11.7 GB was the JSON dump, not the records. The oracle's reader
+takes about 30 s and 1.6 GiB.
+
+**The table** (`arbace.asm.riscv64.gen`, `asm/riscv64/table.edn`, 1.08 MB, read with the Clojure reader). Its keys:
+
+- `:insns`: `{NAME {:asm :outs :ins :preds :size :enc [MASK VALUE RUNS] ...}}`. Optional keys: `:constraints`, `:decoder-ns`,
+  `:decoder-method`, `:parser-only`, `:match-converter`.
+  - An operand is `[NAME TYPE]`. A complex operand written as a dag has its TYPE as one: `(CVrr $rs1, $rs2):$addr` gives
+    `["addr" ["CVrr" [nil "rs1"] [nil "rs2"]]]`.
+  - `:enc` is arm64's shape over Inst's own width (`:size` × 8: 16, 32 or 48 bits). RUNS are `[FIELD FIELD-LO INST-LO WIDTH]`.
+    FIELD is the record's operand field, named like its operand, or a tied or complex operand's part (`rd` of `rd_wb`'s tie,
+    `rs1`/`rs2` of `addr`).
+- `:pseudos`: the assembler's own pseudo-instructions (`li`, `la`, `call`, `tail`, ...), with no encoding.
+- `:aliases`: `[{:asm :result :args [[KIND VALUE NAME] ...] :preds :priority ...}]`. KIND is one of `:reg :op :imm :dag :unset`.
+- `:compress`: `[{:input [INSN ARGS] :output [INSN ARGS] :preds :compress-only?}]`.
+- `:operands`: each operand type with its parser class, `:encoder`, `:decoder` and print method.
+- `:classes`: the AsmOperandClasses, with `:diag` and `:diag-string`.
+- `:regclasses`: `{NAME {:regs [...] :diag-string :decoder}}`. The members are in allocation order, not encoding order.
+- `:regs`: `{NAME [ASMNAME HWENCODING ALTNAMES]}`. The ABI names are in ALTNAMES.
+- `:preds`: `{NAME {:cond :asm :name}}`. `:name` is the "'Zba' (Address Generation Instructions)" text of the messages.
+- `:extensions`: `{RECORD {:name :version [MAJ MIN] :desc :implies :field :bitmask :experimental?}}`.
+- `:features`, `:profiles`, `:processors`.
+- `:sysregs`: `[[NAME ENCODING FEATURES FLAGS] ...]`, sorted by encoding.
+
+**The order of aliases and patterns.** `:aliases` and `:compress` keep the `.td`'s order, and this order matters for RV3 and RV4: the
+compressor takes the first matching pattern, and the printer the first matching alias among those of equal priority. The oracle
+checks that the table's order is llvm-tblgen's creation order (the anonymous records' numbers). LLVM's emitters take the records by
+name, but within every group that order can decide (one input instruction; one result and one priority) the numbers have the same
+number of digits. Name order is therefore creation order in every such group, and the oracle checks this too.
+
+**For RV3 and RV4.**
+
+- An operand's bits go through its `:encoder` method before they are placed (`getImmOpValue`, `getImmOpValueAsrN`,
+  `getRegReg`, ...). C_ADDI's `imm` field is `bits<10>`, but the encoding uses bits 0-5. RV3 ports `RISCVMCCodeEmitter`'s methods
+  by name.
+- The operands' `MCOperandPredicate`s (C++, which the compressor checks) and the matcher's `Match_*` messages computed in
+  `RISCVAsmParser.cpp` (`generateImmOutOfRangeError`'s ranges) are **not in the table**. They are RV3's to port. arm64's table read
+  its literal `showMatchError` messages, but RISC-V's messages are computed, not literal.
+- For RV4: `:decoder-ns` names the decoder tables (none for the standard one, plus `RV32Only`, `ZcOverlap`, `Xqci`, ...), which
+  `RISCVDisassembler.cpp` tries in its own order under predicates.
+
+**The oracle** (`test/asm/table_oracle_riscv64.ae`, `bin/repr-asm --arch riscv64 table oracle`, by hand, never in a gate step: the
+oracle tier's rule).
+
+- It compares every kind above, field for field. Anonymous records are compared as multisets, then by order. KIND `:reg` must hold
+  exactly where llvm-tblgen's value is a Register.
+- It has six negative controls: an encoding, an operand run, an alias's priority, a pattern's predicates, an extension's version,
+  and the patterns' order. Each control changes the table and must fail.
+- It does not compare the operand types, the AsmOperandClasses, the register classes' members (llvm-tblgen prints the MemberList
+  dag unexpanded) or the processors.
+
+**The keys.** `arbace/asm/riscv64/` is under `arbace_crop_paths`' `arbace/asm/*`. `asm/riscv64/` and `test/asm/` are in no key.
+gate_key, gate_rest_key, arbace_runtime_key and arbace_javac_key equal `a8b0a0073`'s, and `test/gate/gate-key-crops-test.bash`
+passes (RVS20 (a)). The crop is not in `cells.edn` or `crops.edn` (RVS2 (a)), and no gate step was added: §11.4's `asm-riscv64-table`
+comes with RV9's fragment.
+
+**Shared files touched.** `bin/repr-asm`: the `--arch` check takes `riscv64`, plus a riscv64 branch in `table` and its header lines.
+`test/asm/corpora.edn`: `:tables`' `:riscv-td`. `Makefile`: three targets on a `.PHONY` line of their own. `LICENSE.md` and
+`doc/ARBACE.md`: one entry each. `arbace/asm/tablegen.ae`.
+
 ## Appendix A: the scratch
 
 In the worktree's `.tmp/` (gitignored, kept until the branch is removed):

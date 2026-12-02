@@ -229,6 +229,15 @@
 #                                                    of the run's corpora run, the classes test/asm/divergences-encode-arm64.edn and the
 #                                                    negative controls test/asm/controls-encode-arm64.txt (default corpora mc-aarch64,
 #                                                    mc-asmparser-aarch64)
+#   bin/repr-asm --arch riscv64 table gen|check      RV2 (doc/asm/RISCV64-SURVEY.md, "As built: RV2"): asm/riscv64/table.edn,
+#                                                    llvm-project 23.1.5's RISCV.td (test/asm/corpora.edn's :riscv-td) read by
+#                                                    Arbace's TableGen and made into the instructions, pseudo-instructions, aliases,
+#                                                    compress patterns, operands, registers, predicates, extensions, features,
+#                                                    profiles, processors and CSRs by arbace.asm.riscv64.gen (about 1 minute, 2 GiB);
+#                                                    check: equal to a fresh generation, byte for byte
+#   bin/repr-asm --arch riscv64 table oracle         the oracle tier's, by hand: the host's llvm-tblgen 23.1.6 (REPR_ASM_TBLGEN)
+#                                                    -print-records (about 10 s, 0.7 GiB); every kind of the table against its
+#                                                    records (test/asm/table_oracle_riscv64.ae), with its negative controls
 #   The other verbs from table oracle on (print-oracle, object*, link*, run-check, decode*, x86i*) are amd64's.
 set -euo pipefail
 arch=amd64 args=()
@@ -812,6 +821,21 @@ case ${1:-} in
     [ -f "$llvm/lib/Target/X86/X86.td" ] || { echo "repr-asm: $llvm/lib/Target/X86/X86.td missing: bin/repr-asm corpus extract" >&2; exit 1; }
     arbace_tool -m arbace.asm.amd64.mcgen "$2" "$llvm" "$root/asm/amd64/backend.edn" ;;
   table)
+    if [ "$arch" = riscv64 ]; then
+      case ${2:-} in gen) chk= ;; check) chk=--check ;; oracle) chk=oracle ;; *) echo "repr-asm --arch riscv64 table gen|check|oracle" >&2; exit 2 ;; esac
+      llvm=$src/llvm-project-23.1.5.src/llvm
+      [ -f "$llvm/lib/Target/RISCV/RISCV.td" ] || { echo "repr-asm: $llvm/lib/Target/RISCV/RISCV.td missing: bin/repr-asm corpus extract" >&2; exit 1; }
+      if [ "$chk" = oracle ]; then
+        # the oracle tier's, by hand (RV2): the host's llvm-tblgen prints RISCV.td's records (-print-records)
+        tblgen=${REPR_ASM_TBLGEN:-/usr/lib/llvm23/bin/llvm-tblgen}
+        o=$root/.tmp/repr-asm/table-oracle-riscv64; mkdir -p "$o"
+        "$tblgen" -print-records -I "$llvm/lib/Target/RISCV" -I "$llvm/include" "$llvm/lib/Target/RISCV/RISCV.td" -o "$o/records.txt"
+        arbace_tool -e "(do (load-file \"$root/test/asm/table_oracle_riscv64.ae\") nil)" \
+          -e "(asm.table-oracle-riscv64/main \"$root/asm/riscv64/table.edn\" \"$o/records.txt\")"; rc=$?
+        rm -f "$o/records.txt"; exit $rc
+      fi
+      GOMEMLIMIT=${REPR_ASM_TABLE_MEM:-1800MiB} arbace_tool -m arbace.asm.riscv64.gen "$llvm" "$root/asm/riscv64/table.edn" ${chk:+"$chk"}; exit
+    fi
     if [ "$arch" = arm64 ]; then
       case ${2:-} in gen) chk= ;; check) chk=--check ;; oracle) chk=oracle ;; *) echo "repr-asm --arch arm64 table gen|check|oracle" >&2; exit 2 ;; esac
       llvm=$src/llvm-project-23.1.5.src/llvm
