@@ -39,6 +39,9 @@ arbace_crop_paths=(
   arbace/repr/asm.ae 'arbace/repr/asm/*'
   # the assembler of the assembly crops: TableGen, amd64's table generator, matcher, encoder and check (AX2)
   'arbace/asm/*'
+  # riscv64's second decoder, Go's riscv64asm as Go forms (RV4's Go side, RVS8 (a), RVS20 (a)): built only into the light driver
+  # rvgo (bin/repr-asm --arch riscv64 rvgo light); no key hashes asm/, listed as the crop's own Go forms
+  'asm/riscv64/go/*'
   # repr/wasm, WebAssembly's bridge, and the Wasm crop's namespaces (arbace.wasm.*: the validator, w2g, the check; doc/wasm/WASM-SURVEY.md
   # §13.2, WAS24 (a), WA1)
   arbace/repr/wasm.ae 'arbace/repr/wasm/*' 'arbace/wasm/*'

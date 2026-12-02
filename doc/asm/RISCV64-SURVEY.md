@@ -910,3 +910,109 @@ Taken provisionally as (a), each with options:
   the canonical print against them (RV4's), not files to print `:full`; TamaGo's module's 8 riscv64 `.s` have no pin in
   `test/asm/corpora.edn` (the module cache, not `seed/goroot.sha256`'s tree); (b) a corpus of the module's files now, pinned by its
   `go.sum` line. *Recommended: (a)*.
+
+## As built: RV3 and RV4's Go side (2026-12-02; branch `asm-rvgo-1202`, from `mac/asm-rv01-1202` `9bac1a949`)
+
+The part of RV3 and RV4 that needs no LLVM table (RVS17 (a), RVS8 (a)), built beside RV2 (branch `asm-rv2-1202`). Light lane: stage 0
+(the main checkout's, `ARBACE_HOST_EXE`), every process under 2.2 GiB but one conversion (below), no lock, nothing fetched (RVS13 (b));
+TamaGo's go1.27.1 (pinned by `seed/goroot.sha256`) builds the light driver and Go's own builds; no LLVM or GNU tool, no QEMU. Neither
+AX9 (amd64) nor AR8/AR9 (arm64) built a Plan 9 encoding through Go's obj forms (arm64's AR2 read arm64asm's tables as text): this is
+the first, so its shape is new and offered for the other two.
+
+**The light driver `rvgo`** (`test/asm/rvgo-driver/go/cmd/asm/rvgo{.ae,/}`, Arbace's own Go, written as Go and converted by repr/go's
+native reader in a scratch GOROOT holding it under `src/cmd/asm/rvgo`): `rvgo asm [-profile 20|22|23] [-compress] FILE.s...` assembles
+each file alone as Go's `cmd/asm/internal/asm/endtoend_test.go` does (linux/riscv64, `buildcfg.GORISCV64`, the parser's errors
+caught from its `os.Stderr`, obj's through `DiagFunc`) and prints facts: each parsed instruction as the test's printer prints it, each
+error line, the parse's status and each instruction's machine code after `obj.Flushplist`, function by function; `rvgo decode` decodes
+`ID<tab>HEX` lines with riscv64asm and prints each instruction's GNU and Plan 9 text. `bin/repr-asm --arch riscv64 rvgo light` links
+the forms of `go list -deps cmd/asm`'s 26 cmd packages from `tamago/cmd/go` (`cmd/internal/obj/riscv` among them), riscv64asm's and the
+driver's into one tree, prints it with `bin/build-go --print-only --module std` (as `bin/toolchain-vendor print` does) into a GOROOT of
+its own whose `src/cmd` is the printed packages, and builds `.tmp/rvgo/rvgo` and cmd/asm's own command `.tmp/rvgo/asm` with TamaGo's go
+(about 15 s warm, kept by `light_ensure`'s key). The judges are Arbace's: `arbace.repr.asm.riscv64.goasm` (in `arbace/repr/asm/*`,
+already a crop path).
+
+**riscv64asm as forms** (`asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm{.ae,/}`; asm/riscv64/go/README.md,
+LICENSE.md): golang.org/x/arch at `v0.27.1-0.20260521044007-9c1a596a2c97` as TamaGo's tree vendors it in `src/cmd/vendor`, its eight
+files (7,040 lines, BSD-3-Clause) converted unchanged by `bin/repr-go read --goos linux --goarch amd64` in GOROOT/src/cmd: 1 of 1
+dumps, 0 failed, 0 checker errors, 79 s, **3.0 GiB peak** with 32 threads (at the light lane's 3 GiB: a rerun should take
+`GOMAXPROCS=4 REPR_GO_JOBS=2`, as the driver's three conversions did, 2.1 GiB each). Listed in `arbace_crop_paths` (`asm/riscv64/go/*`, RVS20 (a); no key
+hashes `asm/`) and in the audit's `crop-rules`, `test/gate/gate-key-crops-test.bash` passing.
+
+**RV3's Go side: Go's Plan 9 encoded by obj/riscv's forms** (`bin/repr-asm --arch riscv64 go-encode-check`; the testdata read in place,
+run in the asm package's directory so the errors carry `testdata/NAME.s:LINE` as Go's test reads them). The three files under
+rva20u64, rva22u64 and rva23u64, as `testRISCV64AllProfiles` runs them, judged by their own words as `testEndToEnd` and `testErrors`
+read them (their logic restated in Arbace: the comment forms, ` or ` alternatives, `empty`, the spacing canonicalized, `(PC)` made
+absolute, the first instruction of a line, one error a line, an error where none is stated a failure):
+
+| level | cases | pass |
+|---|---:|---:|
+| encode: `riscv64.s`'s stated encodings | 1,853 a profile, 5,559 | **5,559** |
+| print: `riscv64.s`'s instruction lines, the printed forms | 1,855 a profile, 5,565 | **5,565** |
+| error: `riscv64error.s`'s 447 and `riscv64validation.s`'s 583 `ERROR` lines | 1,030 a profile, 3,090 | **3,090** |
+
+None fails, so the classes file `divergences-goasm-riscv64.edn` is empty and any non-pass fails the check. The plan's "1,802" was a
+grep's (§7.1; 1,728 lines end in one 8-digit word): the test's own reading counts 1,853 (multi-instruction expansions, compressed
+words, `or` alternatives and `empty` among them). Five negative controls (`controls-goasm-riscv64.txt`: a line's code against another
+line's stated encoding, across profiles too, a printed form against another's, an error against another line's fragment) fail as they
+must. Go's own tests (`go test -run RISCV64 cmd/asm/internal/asm` on the originals) pass too, and the driver built from the originals
+prints the same facts byte for byte as the one built from the forms. Record `test/asm/goasm-results-riscv64.edn`. About 45 s.
+
+**rv-go through the forms' cmd/asm** (`go-std-check`): the 47 `*_riscv64.s` of RV1's `rv-go` assembled in Go's own builds of their
+packages (`go build -a -toolexec`: each asm run repeated by `.tmp/rvgo/asm` with the same arguments, the objects compared byte for
+byte): linux/riscv64's std (runtime also with the `race` and `asan` tags), freebsd's and openbsd's runtime and syscall, cmd's
+`x/sys/unix` for the three, tamago/riscv64's runtime and os/signal. **45 of 47 identical**; the two cgo files
+(`runtime/cgo/asm_riscv64.s`, `cmd/cgo/internal/test/issue9400`) are not built (`CGO_ENABLED=0` everywhere). A control (the forms'
+runtime object against Go's math object) differs as it must. Record `test/asm/goasm-std-results-riscv64.edn`. About 50 s, 0.5 GiB.
+
+**RV4's Go side: riscv64asm, the second decoder** (`go-decode-check`; agreement is data for RV4's cross-check, not a verdict, RVS8 (a)):
+
+- Disassembler/RISCV's **4,083 byte strings** (the plan's 1,565 was approximate: `c_lui_disasm.txt` and `c_slli.txt` alone hold
+  4,032), each paired with the CHECK texts beside it (before it when the file's first byte string has one before it, else after) and
+  its GNU text compared with blanks, `, `, the ABI register names (`a0` as `x10`) and hexadecimal immediates folded: **119 agree**;
+  3,843 `c-as-base` (a compressed word printed as its base instruction, riscv64asm's `convertCompressedIns`, where the tests' runs ask
+  `-M no-aliases` for `c.NAME`); 99 `undecoded` (riscv64asm refuses the HINT encodings of `c.lui`/`c.slli` with rd x0 or a zero
+  immediate, Zfa's `fli`, vendor and Zclsd words); 21 `mnemonic` (Zcmp's `cm.*` share `c.fsdsp`'s encoding space; `vmask-carry-in`'s
+  texts are `--show-inst` dumps); 1 `decodes-invalid` (`fadd.s` with the reserved rounding mode 5 decoded).
+- `riscv64.s`'s met encodings, 1,886 (line, bytes) pairs (33 lines encode differently by profile): **1,845 decoded**, 41 not (40
+  vector-crypto words of lines 1994-2035, which riscv64asm's riscv-opcodes subset lacks, and a compressed half at line 2049).
+- Every decoded instruction (5,885) printed in Plan 9 syntax by riscv64asm and **assembled again by obj/riscv** (each a file of its own:
+  obj assembles nothing after a function's error; the 4-byte words as Go's tests assemble, the 2-byte ones with compression on; under
+  rva20u64 and rva23u64, `same` when either gives the word back): **4,668 same** (1,936 of riscv64.s's, 2,732 of the byte strings');
+  911 `reasm-imm-range` (riscv64asm prints `LUI`/`AUIPC`'s immediate unsigned, obj wants it signed in [-0x80000, 0x7ffff]); 256
+  `reasm-reg-name` (riscv64asm prints `X4` and `X27`, which Go's assembler names `TP` and `g`); 33 `rm-dropped` (the Plan 9 printer
+  leaves an OP-FP instruction's rounding mode out, `FCVTLS F0, X5`); 9 `reasm-unknown-op` (`UNIMP`, `FNESD`); 4 `reasm-error` (`CALL
+  0(PC)`, `CALL (X5)` and `ADD X6, X0, X5` for `c.jalr`/`c.mv`); 3 `pcrel-compressed` (a compressed branch's `(PC)`, which counts 4
+  bytes an instruction, cannot be written); 1 `length` (`c.jr`'s `JMP (X5)` assembled as a 4-byte `jalr`).
+
+Four controls (`controls-rv64asm-riscv64.txt`: a byte string's text against another's CHECK texts, a word re-assembled against
+another's word) fail as they must. Record `test/asm/rv64asm-results-riscv64.edn` (the counts by case, every row not `agree`/`same`
+with its texts); a run is held to it (a recorded agreement must stay one). About 15 s, 1.2 GiB.
+
+**What the LLVM side of RV3 and RV4 can reuse**: riscv64asm's decodings of every Disassembler/RISCV byte string and of riscv64.s's
+words (`rvgo decode`, the record's rows) as the second decoder RV4 cross-checks LLVM's against; `goasm/dis-cases` (a byte string with
+its CHECK texts) and `goasm/canon` (the folding of ABI names and radixes) for RV4's own judge of the CHECK texts; the 1,845 words Go's
+encoder and riscv64asm agree on (and the 4,668 decode-print-encode fixpoints) as a corpus LLVM's encoder and decoder must also meet;
+the per-file isolation and the facts format of `rvgo asm` if LLVM-side checks want Go's encoder as a third opinion on MC/RISCV's lines
+written in Plan 9.
+
+Not built: the gate steps and the row (RV9, RVS2 (a): `cells.edn`, `crops.edn` untouched); rv-go's objects' words through the decoder
+(the std check compares objects only); Plan 9's own print through obj's printer beyond the testdata's print level; any change to Go's
+code: riscv64asm's divergences above are recorded, not fixed.
+
+Shared files touched: `bin/repr-asm` (the verbs `rvgo`, `go-encode-check`, `go-std-check`, `go-decode-check`, their header lines),
+`bin/lib/version.bash` (`asm/riscv64/go/*`), `test/gate/audit.ae` (its `crop-rules`), `test/gate/gate-key-crops-test.bash` (the new
+paths), `test/gate/caches.edn` (`.tmp/rvgo`), the Makefile (`repr-asm-go-riscv64`), LICENSE.md.
+
+### Proposed (RV3 and RV4's Go side)
+
+Numbered from RVS41 (RV2's branch may take RVS27-RVS40); taken provisionally as (a):
+
+- **RVS41 The Go side in the gate (at RV9).** (a) `go-encode-check` and `go-std-check` in `asm-riscv64-essential` (about 1.5 minutes
+  warm, under 1.3 GiB), `go-decode-check` in the full tier; (b) all three in the full tier; (c) by hand only. *Recommended: (a)*: the
+  encode check is the Plan 9 cell's own verdict.
+- **RVS42 Where riscv64asm lives.** (a) `asm/riscv64/go/`, the crop's data beside its table, built only into the light driver; (b) under
+  `tamago/cmd/` with the toolchain's forms (then `bin/toolchain-vendor verify` must convert it too); (c) renamed under `go/arbace/`.
+  *Recommended: (a)*.
+- **RVS43 riscv64asm's disagreements.** (a) recorded as data of RV4's cross-check, Go's code unchanged; (b) the Plan 9 printer's three
+  (unsigned U-immediates, `X4`/`X27`, the dropped rounding mode) patched in Arbace's copy so the fixpoint closes. *Recommended: (a)*: the
+  copy stays the vendored text, and the differences are what an independent decoder is for.
