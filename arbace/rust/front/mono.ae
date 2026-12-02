@@ -220,8 +220,11 @@
   #{})
 
 (defn- ext-value-ns? [^String p]
+  ;; (queue 600, slice 22: the definition being mangled is a value even where a module of its name exists beside it: gimli's
+  ;; `fn mmap` itself, `..5gimli4mmap` under `Nv`, the item lib-unit's census names std::backtrace_rs::symbolize::gimli::mmap)
+  (or (= p *instance-def*)
   (and (not (contains? *lib-modules* p))
-  (or (= p *instance-def*) (contains? (:fns c/*si*) p) (contains? (:consts c/*si*) p)
+  (or (contains? (:fns c/*si*) p) (contains? (:consts c/*si*) p)
       ;; C6-4: a function the export built, or one nested in an exported body (`panic_already_borrowed::do_panic`, const_panic!'s
       ;; fn-local function, the parent of const_eval_select's `runtime`): rustc's v0 prints it in the value namespace
       (contains? *native-attrs* p)
@@ -229,7 +232,7 @@
       ;; RF16: an item std's names do not list (one nested in a function's body: thread_local!'s `const KEYS` in
       ;; RandomState::new) named in upper case is a const or a static (rustc's non_upper_case_globals): the value namespace
       ;; (queue 600b: not an ADT the interface holds, a unit struct named in upper case: alloc's btree `marker::KV`, a type)
-      (and (nil? (get (:kinds c/*std*) p)) (not (contains? (:adts c/*si*) p)) (some? (re-matches #"_*[A-Z][A-Z0-9_]*" (peek (str/split p #"::"))))))))
+      (and (nil? (get (:kinds c/*std*) p)) (not (contains? (:adts c/*si*) p)) (some? (re-matches #"_*[A-Z][A-Z0-9_]*" (peek (str/split p #"::")))))))))
 
 (declare rustc-def-index)
 (def ^:dynamic *def-order* nil)   ; atom: {id rustc-index}
@@ -256,10 +259,16 @@
               {:data [:crate] :parent nil :dis 0}
               (if-let [[_ k i] (re-matches #"\{(impl|closure|constant|constructor)#(\d+)\}" last-seg)]
                 {:data (case k "impl" [:impl] "closure" [:closure] "constant" [:anon] "constructor" [:ctor]) :parent parent :dis (parse-long i)}
+                ;; queue 600e (slice 23e): an enum's variant is in the type namespace (DefPathData::TypeNs), its disambiguator
+                ;; counting the enum's type parameters of its name before it (the generics' TypeNs defs come first): gimli's
+                ;; `Either<A, B>::B` is `NtB_s_1B`, not a value (its one-letter upper-case name read as a const's)
+                (if-let [adt (let [v (get (:adts c/*si*) parent)] (when (and (string? parent) (some #(= d (:path %)) (:variants v))) v))]
+                  {:data [:type last-seg] :parent parent
+                   :dis (count (filter #(and (seq? %) (= 'type (first %)) (= last-seg (second %))) (:generics adt)))}
                 ;; queue 600c: `do_panic#1`, a second item of its name under one parent (core-check's def-path-string)
                 (if-let [[_ nm i] (re-matches #"(.+)#(\d+)" last-seg)]
                   {:data [(if (ext-value-ns? d) :value :type) nm] :parent parent :dis (parse-long i)}
-                  {:data [(if (ext-value-ns? d) :value :type) last-seg] :parent parent :dis 0}))))))
+                  {:data [(if (ext-value-ns? d) :value :type) last-seg] :parent parent :dis 0})))))))
 
 (defn- def-local? [d] (or (number? d) (and (vector? d) (= :local (nth d 2 nil)))))
 
@@ -1043,6 +1052,36 @@
   (let [as (nth t 3 nil)]
     (mapv #(erase-regions (if (seq as) (c/subst % (vec as)) %)) (rest (nth t 4)))))
 
+(defn- pat-range-of
+  "queue 600g (slice 27g): [:pat BASE TEXT] of an integer BASE with literal ends (`1..`, `0..=N`, `..-1 | 0..`) as
+  [:pat-range BASE LO HI], the valid range rustc's layout gives it (WrappingRange, LO and HI as unsigned values of BASE's
+  width, a union of two ranges the one wrapping range around its gap); `!null` as [:pat-notnull BASE]; else nil"
+  [[_ base text]]
+  (let [txt (str/replace (str text) #"\s+" "")]
+    (if (= "!null" txt)
+      [:pat-notnull base]
+      (when (and (vector? base) (#{:int :uint} (first base)))
+        (let [nm (str (second base))
+              bits (if (str/ends-with? nm "size") 64 (parse-long (subs nm 1)))
+              signed? (= :int (first base))
+              w (reduce * 1N (repeat bits 2N))
+              mn (if signed? (- (quot w 2)) 0N) mx (if signed? (dec (quot w 2)) (dec w))
+              lit (fn [x] (when (re-matches #"-?[0-9][0-9_]*" x) (bigint (str/replace x "_" ""))))
+              rng (fn [a] (when-let [[_ lo op hi] (re-matches #"(-?[0-9_]*)(\.\.=?)(-?[0-9_]*)" a)]
+                            (let [l (if (= "" lo) mn (lit lo)) h (if (= "" hi) mx (some-> (lit hi) (cond-> (= ".." op) dec)))]
+                              (when (and l h (<= l h)) [l h]))))
+              rs (map rng (str/split txt #"\|"))
+              u (fn [v] (mod (bigint v) w))]
+          (when (every? some? rs)
+            (case (count rs)
+              1 (let [[[l h]] rs] [:pat-range base (u l) (u h)])
+              2 (let [[[l1 h1] [l2 h2]] (sort-by first rs)]
+                  ;; one gap between them, the ranges reaching the type's ends: the wrapping range from the second's start
+                  ;; to the first's end
+                  (when (and (= l1 mn) (= h2 mx) (< (inc h1) l2))
+                    [:pat-range base (u l2) (u h1)]))
+              nil)))))))
+
 (defn- layout-of* [t]
   (let [sc (fn [p] (scalar-l (init p)))]
     (case (first t)
@@ -1079,6 +1118,11 @@
       :tuple (let [ts (second t)] (univariant (mapv layout-of ts) {} (if (empty? ts) :always :maybe-unsized)))
       ;; queue 462: an integer's range pattern type (the niche types' `usize is 0..=HALF_USIZE`): the integer's scalar, its
       ;; valid range the pattern's, the niche there
+      ;; queue 600g (slice 27g): a body's pattern type as collect lowers it, [:pat BASE TEXT] (the niche types' `new`:
+      ;; `transmute::<i32, pattern_type!(i32 is ..-1 | 0..)>`), its valid range by pat-range-of; else no layout, as before
+      :pat (if-let [r (pat-range-of t)]
+             (layout-of r)
+             (throw (ex-info (str "mono: no layout for " (pr-str t)) {:fact :layout})))
       :pat-range (let [l (layout-of (second t))
                        s (assoc (second (:abi l)) :range [(nth t 2) (nth t 3)])]
                    (assoc l :abi [:scalar s] :niche {:offset 0 :prim (:prim s) :range (:range s)} :fields {:offsets [0] :order [0]}))
