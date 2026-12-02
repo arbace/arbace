@@ -29676,3 +29676,40 @@ tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two l
   read-only; design only, like the RISC-V and JS surveys.
 - **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
   before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
+
+## 2026-12-02 — The JVM's `.class` format as a crop: the survey (doc/classes/CLASSFILE-CROP-SURVEY.md), design only
+
+The user's day plan (entry above) asked for a survey of a `.class` crop from javac on Arbace and /root/alliin's decompiler ("We
+already have javac, while ../alliin/ has its reverse, just look at it", 2026-12-01). Branch `class-survey-1202` from mac/next
+`a8b0a0073`. Only this entry, the survey and one AGENDA line were written; no key moved.
+- **Read**: doc/classes/BYTECODE-SURVEY.md and `arbace/lang/Bytecode*.ae` (JD3's loader, verifier and interpreter, 4,033 lines),
+  `test/jrt/classfile.ae`, `arbace/repr/java/classfile.ae`, `test/bytecode/`, `bin/javac-vendor`, the crops' scoring and independence
+  data; the frozen branch's `arbace/classes/emit.clj` and `arbace/asm/` (`git show arbace-for-java-26-v4:...`); `/root/alliin` at
+  `6b82f937bb728f197f90b6e16c66774d126f4c80` (github arbace/alliin, Apache-2.0), read only: README.md, CLAUDE.md, LICENSE,
+  doc/CORPUS.md, doc/DIALECT.md, the decompiler's 281 sources (119,477 lines) counted; jdk26u at `baf63fbe4` in place
+  (`java.lang.classfile`, `test/jdk/jdk/classfile`, 204 `.jasm` and 170 `.jcod` files).
+- **Counted**: the own platform's cache holds 27,734 class files in 68 modules (`-g`); the frozen v4 jar 5,781 (Arbace's frozen
+  Clojure compiler and Java forms emitter); `/root/clojure/clojure.jar` 4,169 (a local build, unpinned). `/root/jdk26slim`, where
+  alliin's recompiler came from, descends from jdk26u `baf63fbe4`, the commit of Arbace's own platform: javac on Arbace is the same
+  compiler. No `.class` file is committed in the tree (`.gitignore`), so `bin/bytecode-check`'s inputs are not reproducible from it,
+  and it is no gate step.
+- **Probes** (seconds, under 0.5 GB): alliin's decompiler module copied into the worktree's `.tmp/probe/` and run there on jdk26u's
+  Java 26 image. `java.util.ArrayList`'s 7 classes of the own platform decompiled, recompiled by jdk26u's javac with the JDK build's
+  options: 7 of 7 same code (javap, pool indices removed), 0 of 7 byte-identical (the platform's line numbers). The frozen jar's
+  `arbace.string` (Clojure AOT): the Clojure emitter does not know the `arbace` prefix. Its `Keyword` (the frozen emitter's bytecode):
+  Java with a `while ... break` for the source's `if`. Nothing was written, built or run inside /root/alliin.
+- **Recommended** (JVS1-JVS20, open): one crop `:jvm`, both routes. JVM forms (`:full` byte for byte, a symbolic layer at same code)
+  for read and print, new `.ae` in `arbace_crop_paths`; eval on the existing loader, its fixes batched into runtime-key windows; AOT
+  through alliin's decompiler vendored as Java forms (as javac is in `jdk/javac/`) and built as an Arbace program, its output proved
+  same code by javac on Arbace, then repr/java and j2g; b2j, a bytecode lifter to Java forms, for what the decompiler does not
+  reproduce. Corpora the own platform, javac on Arbace's corpora, java-check's tests' class files with their own verdicts, the frozen
+  jar; no host JDK at check time; alliin on the JDK, HotSpot and javap only at the oracle tier. Plan JV0-JV9 about 35-65 working days
+  (read and print JV0-JV3 11-19, light, no key moved); optional `.jasm`/`.jcod` (JV10), Clojure's AOT to `.clj` (JV11), one reader for
+  the tools (JV12), the oracle records (JV13). Entering the scores only at JV9 (JVS2 (a)); parked behind the goal and the Ghidra demo
+  (JVS20 (a), the user's order), JV0-JV3 the cheap first step.
+- **Alternatives weighed**: the format's level alone (alliin a reference; no idiomatic AOT, javac unused as a judge); decompilation
+  alone (no byte-for-byte print: alliin's best is 96.32% at `-g:vars`, 0% at `-g`; blind to non-javac producers); alliin ported to
+  `.ae` (95,000 lines, the fixpoint to re-earn) or rewritten clean-room; alliin on the host JDK at check time (independence 0);
+  `java.lang.classfile` or `BytecodeFile.ae` as the crop's reader (the first not Arbace's forms, the second embedded: every change
+  moves the keys); a light bytecode interpreter of the crop's own beside the loader; names `:class`/`repr/class` (`class` is a Java
+  keyword, unusable in c2j's package names).
