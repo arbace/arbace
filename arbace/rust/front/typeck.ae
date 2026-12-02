@@ -1435,6 +1435,20 @@
       (let [ok (unify (nth f 3) (nth t 2))]
         (when ok (adjust! e [["Deref" (nth f 3)] ["Borrow" to]]))
         ok)
+      ;; queue 600g (slice 25g): a reference to a struct whose unsized tail's argument goes from an array to a slice (Unsize of
+      ;; a struct: array::IntoIter::unsize_mut's `&mut PolymorphicIter<[MaybeUninit<T>; N]>` as `&mut PolymorphicIter<[MaybeUninit<T>]>`):
+      ;; a reborrow, then Pointer(Unsize), as the array's
+      (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2)))
+           (let [a (shallow (nth f 3)) b (shallow (nth t 3))]
+             (and (= :adt (first a)) (= :adt (first b)) (= (second a) (second b)) (= (count (nth a 2)) (count (nth b 2)))
+                  (some (fn [[x y]] (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y)))))
+                        (map vector (nth a 2) (nth b 2))))))
+      (let [a (shallow (nth f 3)) b (shallow (nth t 3))]
+        (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+        (every? (fn [[x y]] (if (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y))))
+                              (unify (second (shallow x)) (second (shallow y)))
+                              (unify x y)))
+                (map vector (nth a 2) (nth b 2))))
       (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2))))
       ;; coerce_borrowed_pointer's autoderef: the first step of the referent (then its Deref impls) that unifies
       (let [steps (autoderef (nth f 3))
@@ -1444,7 +1458,9 @@
           (unify (nth f 3) (nth t 3))))
       ;; Box<T> (Rc<T>, Arc<T>) to Box<dyn Trait> or Box<[T]> (CoerceUnsized): Pointer(Unsize)
       (and (= :adt (first f)) (= :adt (first t)) (= (second f) (second t))
-           (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc"} (second f))
+           ;; (queue 600g, slice 24g's next: and core's Unique and NonNull, CoerceUnsized too: Box<[T]>'s Default,
+           ;; `let ptr: Unique<[T]> = Unique::<[T; 0]>::dangling();`)
+           (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc" "core::ptr::unique::Unique" "core::ptr::non_null::NonNull"} (second f))
            (let [a (shallow (first (nth f 2))) b (shallow (first (nth t 2)))]
              (or (and (= :dyn (first b)) (not (tvar? a)) (or (not= :dyn (first a)) (dyn-upcast? a b)))
                  (and (= :slice (first b)) (= :array (first a))))))
