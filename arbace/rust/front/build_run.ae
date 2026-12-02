@@ -1514,6 +1514,17 @@
              (not (str/includes? (str *instance-def*) "{closure#")))
     (str "const " (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path *instance-def* args)) "::promoted[" (nth v 3) "]")))
 
+(defn- param-free-inline-const?
+  "queue 600c (slice 26c): whether the export's body of the inline const D (`ITEM::{constant#N}`) names no type or const
+  parameter (its locals' types, its constants' and calls' types): its value does not depend on the parent's instance"
+  [d]
+  (if-let [e (get (native-core-map) d)]
+    (not (some #(and (vector? %) (#{:param :cparam :proj} (first %)))
+               (concat (tree-seq coll? seq (:local-tys (:body e)))
+                       (for [x (tree-seq coll? seq (:blocks (:body e))) :let [t (:tc (meta x))] :when t y (tree-seq coll? seq t)] y))))
+    ;; (the export lacks it: wanted, for the next export)
+    (do (when *inline-const-wanted* (swap! *inline-const-wanted* conj [d []])) false)))
+
 (defn- reprint
   "Native core forms printed in the program's crate at ARGS: each type form from its :tc, a function constant's text from its
   type, a named constant's from its :nc, an aggregate's ADT text and path from its path and arguments (queue 448b), an inline
@@ -1556,7 +1567,13 @@
                                                            ;; rust-l1 (C6): an inline const of a non-generic item, its export's
                                                            ;; key beside it (`ITEM::{constant#N}`, the def path of its body in the
                                                            ;; export), which eval-const-whole evaluates
-                                                           (and isfx (empty? args) (seq? (nth y 3 nil)))
+                                                           (and isfx (seq? (nth y 3 nil))
+                                                                (or (empty? args)
+                                                                    ;; (queue 600c, slice 26c: or of a generic item, when its export's
+                                                                    ;; body names none of the parent's type or const parameters, its
+                                                                    ;; value the same at every instance: Components::next's `const {
+                                                                    ;; !HAS_PREFIXES }`, BufWriter::flush_buf's io::const_error!)
+                                                                    (param-free-inline-const? (str *instance-def* isfx))))
                                                            (cons (vary-meta (nth y 3) assoc :inline-def (str *instance-def* isfx)) (drop 4 y))
                                                            :else (drop 3 y))))
                      m)))
