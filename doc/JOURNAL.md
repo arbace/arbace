@@ -26863,3 +26863,23 @@ Alternatives considered:
   stability inherited from an enclosing impl; none of core's or alloc's measured bodies needs them.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 23g, threads.rs 180 -> 146 rustc's: the unowned rows and std's leftovers (queue 600g, VM)
+
+Merged 600c's RemoveUninitDrops (0a684e599): 6328d3ae4, the journal's conflict kept both lines' entries. Per the
+coordinator's new rule (a crate's cache refreshed by its owner only), I copied 600c's core and alloc exports and own files
+and rebuilt no crate's unit.
+- gimli's OneShotLineRows::new: typeck c633ce2a0. One inference variable per left-out parameter of a value path's type,
+  shared across an alias's expansion (infer-holes had made each occurrence fresh). Checked on gimli's re-exported rows().
+- rustc_demangle's closure-local enum: a stale std/deps interface, not code. I copied 600d's regenerated
+  rustc_demangle-iface.edn; probe b49 has every row equal. Alternative: regenerating the deps interfaces here. That is
+  the owners' (600c's) per the rule.
+- codegen ff964e39e: an unsized slice place dropped with its metadata (Box<[T]>'s drop glue); a spread argument's memory
+  field among several (_print_fmt's closure). Probe b46 recompared: 9 rows to equal, none lost.
+- mono 29c60a3c4: type_id_eq is a call of its fallback body (lib-unit builds the instance; core's key added to this
+  cache's core export).
+- Box::leak and assume_init are equal with 600c's RemoveUninitDrops; initialize_arcinner is left at an alloca count (600e's).
+
+Measured once: std L2 6,353 -> 6,386 equal of 6,484, items 376 of 385; own 9,962; threads.rs 180 -> 146 rustc's (std 128);
+abort.rs 174 -> 141; beyond abort.rs 6 -> 5. One equal row was lost, append_to_string<&File>: its body comes from the copied
+alloc export, made before 600c's line had my 22g DerefMut fix. Survey: "Slice 23g", with the wanted keys.
