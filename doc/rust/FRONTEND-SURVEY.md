@@ -7704,6 +7704,44 @@ to classify by commit. The gained items are the merged lines': resume_unwind, pa
 control differs; own reads back equal and both its controls differ; own-std: 74 cases, none all own. inline-keys --record: no
 crate's list changed (std 325, core 1,530, alloc 396, addr2line 47, gimli 372, object 93).
 
+### Slice 20: the whole tree refreshed after the third merge (queue 600)
+
+On 088521d2a: slice 19's eff72d23f with 600c's 4dcf587bd, 600g's 21f7403c5 and 600e's 4f485efd4 merged, and slice 20's three fixes
+(669af8edb and 3ea9d96ab, build_run.ae: a crate-private trait's associated constants resolved to the impl's, IsUnit::IS_UNIT;
+da1fdc6db, codegen.ae: the locals' analysis over the mono-reachable blocks). By the coordinator's ANSWERS 600-6 the measure
+refreshes the whole tree, not std alone: the main line's own files of core and alloc dated from 11-26/27 and the backtrace crates'
+from 11-28. 600c's caches were copied in one pass (s20/c600c, dates in s20/c600c-dates.txt; its core export was being redone by 25c,
+so its native-core-items.edn was absent); only their key lists were taken, the inline keys unioned with this cache's. Every crate
+was exported afresh by the merged front end (600e's passes.ae 9cbc9bb0c and 600g's typeck and build reach every export: core
+1,809 bodies, alloc 446, std 832, gimli 386, object 105, addr2line 93, rustc_demangle 93, miniz_oxide 65, adler2 8, memchr 6, none
+refused), then core's and alloc's rounds, the backtrace crates' (600c's chains), std's (cap 12, converged at round 2), one compare
+each, own, own-std and the three closures.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 936 of 937 | 277 of 278 |
+| alloc | 378 of 379 | 28 of 28 |
+| rustc_demangle | 575 of 579 | 44 of 45 |
+| gimli | 468 of 470 | 11 of 11 |
+| addr2line, miniz_oxide, object, adler2 | all (233, 270, 40, 44) | all (8, 8, 2, 2) |
+| std | 6,316 of 6,438 (s19 6,278; 100 differ, 22 refused) | 379 of 385 (s19 368; 4 differ, 1 refused, 1 no-symbol) |
+
+| the refreshed tree | slice 19 | slice 20 |
+|---|---|---|
+| own defines | 8,543 | 9,896 |
+| abort.rs rustc's | 1,058 of 8,935 | 209 of 8,920 (std 193) |
+| eval/std.rs rustc's | 1,549 of 9,651 | 231 of 9,638 (std 193, hashbrown 21) |
+| eval/threads.rs rustc's | 1,094 of 9,383 | 211 of 9,368 (std 195) |
+| own-std, the 74 cases' rustc's | 85,209 | 15,930 |
+
+600c's combined-tree estimate (254, 276, 260) was on its older units with this line's slice 19 std; the record is this one. No
+equal row of slice 19's std compare was lost (6,646 -> 6,695 equal rows). No case is all own: each closure keeps std's own
+rustc defines (193-195) and a few of core, alloc, gimli, rustc_demangle, libc and panic_abort. The crossed control differs, own
+reads back equal with both controls differing. 18 of std's differing L2 rows are object::read's instances whose callee names
+an impl one short (`XsG_` against rustc's `XsH_`): the tree's std/deps/object-iface.edn predates 600e's `core_error` cfg
+(11-27; 600e's and 600g's of 11-30 count it); the next measure takes the regenerated interfaces. inline-keys --record: core +2
+(int_log10's u128, NonZero {impl#72}'s ilog10), std +1 (backtrace_rs' Lru default {constant#0}).
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,
