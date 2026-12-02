@@ -26726,3 +26726,27 @@ Alternatives considered:
   The two agree on both rows.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 24c, the three cases' census and the backtrace crates' units (queue 600c, VM)
+
+What was done:
+- A census of the rustc defines left in abort.rs', eval/std.rs' and threads.rs' closures. The tool: a script over lib-unit's
+  closure, `.tmp/q600c/scripts/census24.ae`, with symbols demangled by c++filt. The own tree: q572's own files with 600c's
+  core and alloc.
+- The largest group was core's and alloc's items in the backtrace crates' units, about 375 a case, last built 11-28.
+- So those six crates' units were rebuilt (keys, whole exports, rounds, compares) with today's front end, core and alloc.
+  No source change.
+- One measure:
+  - the crates' L2 are now 575/579, 466/470, 233/233, 270/270, 40/40 and 44/44;
+  - core and alloc are unchanged;
+  - with q572's std-own.edn, abort.rs 1,095 -> 254 rustc's defines, eval/std.rs 1,587 -> 276, threads.rs 1,138 -> 260;
+  - the 74 cases 62,008 -> 19,219.
+
+Why: the coordinator's brief: take the largest class that core's and alloc's side can own. These are core's and alloc's
+bodies compared in the other crates' units, and no line had rebuilt those units since 11-28.
+
+Alternatives considered:
+- The drop-flag family (the brief's second choice): left for later.
+- core's and alloc's items in std's units (115 + 28 in abort.rs): std's L2, the main line's and 600g's; flagged in the report.
+
+No gate.

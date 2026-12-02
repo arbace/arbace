@@ -7061,6 +7061,55 @@ One measure against slice 22c's:
 
 Core's one row left: try_from_fn_erased's drop flag (parked, slice 22c). alloc's: Box::assume_init (parked).
 
+### Slice 24c: the three cases' census, the backtrace crates' units refreshed (queue 600c)
+
+The census was read-only.
+- Each case's closure went through an own tree made of q572's own files (std 19:14, the backtrace crates of 11-28) with
+  600c's core and alloc of slice 23c (`lu24`).
+- That swap alone already brought abort.rs 1,095 -> 840 rustc's defines, eval/std.rs 1,587 -> 863 and threads.rs
+  1,138 -> 853: q572's core-own.edn and alloc-own.edn were of 11-27 and 11-26.
+
+The rustc defines left, by the unit's crate and the item's crate (abort.rs; std.rs and threads.rs alike):
+- The largest group is core and alloc in the backtrace crates' units, about 375 a case: rustc_demangle 96, gimli 75 + 65,
+  addr2line 61 + 38, miniz_oxide 21, object 14, adler2 5. These are copies of core's and alloc's inline and generic items
+  (Layout, RawVecInner, NonNull, Vec<u8>, ...) that each crate's L2 compares. Their units had not been rebuilt since 11-28.
+- Next, core and alloc in std's units (132 + 32): std's L2, the main line's and 600g's.
+- Then the crates' own items.
+
+So the slice took the first group: no code change, the six crates' units rebuilt with today's front end and core and alloc.
+- Keys over the default census (threads.rs included) and whole exports: memchr, adler2, miniz_oxide, rustc_demangle,
+  gimli, object, addr2line.
+- Their rounds (q600d's recipe, OTHERS for the dependencies). Core gained five keys by --add.
+
+| crate | L2 before (11-28) | L2 now | items now |
+|---|---|---|---|
+| rustc_demangle | 407/493 | 575/579 | 44/45 |
+| gimli | 311/355 | 466/470 | 11/11 |
+| addr2line | 113/123 | 233/233 | 8/8 |
+| miniz_oxide | 194/258 | 270/270 | 8/8 |
+| object | 20/22 | 40/40 | 2/2 |
+| adler2 | 38/44 | 44/44 | 2/2 |
+
+Measure (once):
+- core 936/937 and 277/278, alloc 378/379 and 28/28: unchanged.
+- This cache's own tree: 6,365 -> 6,914 own; the 74 cases 234,648 -> 194,571 rustc's defines (73 down, none up).
+- The combined tree (q572's std-own.edn with this cache's eight crates, `lu24b`): 9,848 own. The 74 cases 62,008 -> 19,219 rustc's
+  defines against `lu24`. The three cases:
+
+| case | slice 18 (q572's tree) | lu24 | lu24b |
+|---|---|---|---|
+| abort.rs | 1,095 | 840 | **254** |
+| eval/std.rs | 1,587 | 863 | **276** |
+| threads.rs | 1,138 | 853 | **260** |
+
+- Controls: every compare's and both own controls differ.
+
+What is left in abort.rs (254):
+- std's units: 236. Of them core 115 (and `<.. as core::..>` impls 13), alloc 28, std 29, gimli 18, object 18, addr2line 5.
+  The core and alloc part is std's L2, made with q572's core and alloc exports of 11-27.
+- rustc_demangle 6, gimli 4, core 4, panic_abort 2, alloc 1, libc 1.
+- The drop-flag family was not started: the backtrace class came first, as the brief orders.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
