@@ -301,3 +301,81 @@ and `src.zip`) still read it.
   JO5 at the next clean run** (recommended: no step above needs more than 3 GiB by day); (c) now, before anything else.
 - **JDO10, the key window.** **(a) with the next change that moves `gate_key` anyway** (as JOP11 (a)); `bin/lib/jdk26u.bash` listed
   out of `gate_key` with the libraries no build reads (queue 111), so later edits rebuild nothing (recommended); (b) its own rebuild.
+
+## As built: JO3, JO4
+
+2026-12-02, branch `jdk-optional-jo34-1202` from `c51bf4b40` (the survey and `mac/next`), light day work (JDO9 (b)), beside JO1-JO2
+(branch `jdk-optional-1202`). No step was run by `bin/gate`; the proofs are the targeted runs below, the build tree and the JDKs
+hidden by bubblewrap (`bwrap --dev-bind / / --tmpfs /root/jdk26u/build --tmpfs /usr/lib/jvm`, which also leaves `/usr/bin/java`
+and `javac` dangling links; `--tmpfs /root/jdk26u` for the whole tree).
+
+### JO3: the build tree out of the full tier (F2, JDO5 (a))
+
+- **Two records replace `javac-verify`'s reads of the build tree.**
+  - The version strings of `version.properties` (`spec.gmk`'s `VERSION_NUMBER`, `VERSION_STRING`, `VERSION_SHORT`) come from
+    `jdk/javac/platform-gensrc.edn`'s value records, as `bin/jrt-convert` takes `COPYRIGHT_YEAR` there. That file is already the
+    oracle tier's to check (`platform-gensrc --check`). The provenance's `:gensrc` path takes its `:build`.
+  - The reference of the generate step is **`jdk/javac/generated.sha256`** (new): sha256sum's line of each of the 26 files of the
+    build's `support/gensrc` the step makes (jdk.compiler's 21 `.java` and `version.properties`, jdk.javadoc's 4 doclint bundles).
+    `bin/javac-vendor generated-record` derives it from the build tree; `generated-record --check` derives it afresh and compares.
+  - `generate` compares each output's SHA-256 with the record (`gen_verdict`), so `WORK/generated.edn` keeps its shape and
+    verdicts. `JAVAC_VENDOR_ORACLE=1` (and the bootstrap) compares with the build tree's files and reads `spec.gmk`, as before.
+  - `sources` reads the build tree only for the files copied from it (`gensrc_build`, empty since JFS52 (b)).
+- **Not the pack.** The survey proposed judging against the own pin's `gensrc/jdk.compiler` line and the committed pack. The pack
+  holds `.java` files alone (no `version.properties`), its lines digest whole modules (no verdict a file), and it is the own
+  pipeline's output rather than the build's; a record of the build's own files keeps the step's verdicts file for file and the
+  live comparison's meaning, at 31 lines.
+- **New verbs** of `bin/javac-vendor`: `generate` (convert's generate step alone, the light part of `verify`: about 15 s and
+  0.5 GiB on javac's tool) and `generated-record [--check]`.
+- **Steps** (`test/gate/steps.edn`): `javac-verify` loses `:jdk` (hosts `[:javac :stage0]`; both records are in its `:repr-java`
+  inputs, `jdk/`). `javac-platform-oracle`'s command adds `generated-record --check` (the oracle tier's live comparison).
+- **Exit criterion.**
+  - With `build/` hidden, `bin/javac-vendor generate` on javac's tool of next's key (`.tmp/gate-exe/javac-9ca3867c0195...`,
+    `REPR_JAVA_EXE`) passed: 26 of 26 generated files equal to the record.
+  - With the build tree, `JAVAC_VENDOR_ORACLE=1 bin/javac-vendor generate` found the same 26 equal: `generated.edn`'s verdicts and
+    the generated files identical to the record run's. `generated-record --check` passed (26 files).
+  - Negative control, by hand: one hash of the record changed, `generate` failed on `FlagsEnum.java :different`.
+  - **Not run: the whole `bin/javac-vendor verify`** (a `:heavy` step, 9 GiB, on a javac's tool of the branch's key, which these
+    changes move). For the night, in the namespace that hides the build tree:
+    `bwrap --dev-bind / / --tmpfs /root/jdk26u/build -- env REPR_JAVA_EXE=$GATE_JAVAC bin/heavy-lock bin/javac-vendor verify`,
+    or the gate's `javac-verify` (JO5's clean run). Its other reads (the own platform's cache, the sources) read no build tree.
+
+### JO4: no JDK outside the oracle tier (F8, F9, O4; JDO6 (a), JDO7 (a))
+
+- **F8, `gate-tests`.** `test/gate/frozen-test.bash` runs its `frozen_jar` cases on a fabricated JDK (`ARBACE_FROZEN_JAVA_HOME`:
+  a `java` that prints `openjdk version "26"`, a `javac`), as it fabricates the jars. `bin/lib/frozen.bash` is unchanged, so
+  `gate_key` does not move for JO4 (the survey's other way, the Java check moved into `frozen_java`, would have moved it).
+  `gate-tests` loses `:jdk` (hosts `[:stage0]`).
+- **F9, `bin/gate --pins`.** The system JDK (the reference javac) and the frozen jar are checked only with `--oracle`
+  (`bin/gate --oracle --pins`). Without it a JDK is reported when it is there, none is "no JDK 26 here" and no failure, and the
+  frozen jar is "the oracle tier's alone"; the record's `:system-jdk` version is then `absent`, `:frozen-jar` `oracle` (no reader
+  of the clean records reads either).
+- **O4, the host `:jdk26u`.** `test/gate/steps.edn`'s `:host-ids` gains `:jdk26u [[:require-dir "bin/jdk26u" "path"] [:lines "git"
+  "-C" "{dir}" "rev-parse" "HEAD" "HEAD^{tree}"]]`: the tree JO1's resolver finds, by its commit and tree id; none where no tree
+  resolves. The new item `:require-dir CMD ARG...` (`bin/gate`'s `gate_host_id`, `test/gate/crops.ae`'s `ops`): none when the
+  command fails or prints no directory, else `{dir}`, its path in no identity (the fetched tree and `/root/jdk26u` at the pin are
+  one host). `java-sources-oracle`'s hosts are `[:stage0 :jdk26u]`. `test/gate/crops-test.bash` tests the item (none for a
+  failing command and for no directory, one identity for two paths with the same items, another for a changed item).
+- **doc/ALPINE.md**: `openjdk25-jdk` and the jdk26u build named the oracle tier's and the recorders'; a paragraph under JDK 26.
+- **Exit criteria.**
+  - `test/gate/frozen-test.bash` with `/root/jdk26u` and `/usr/lib/jvm` hidden and `ARBACE_FROZEN_JAVA_HOME` naming nothing:
+    passed (the base commit's copy: "frozen-test: 2 failed").
+  - `bin/gate --pins` with the build tree and `/usr/lib/jvm` hidden: no JDK or jar line fails ("no JDK 26 here", "the frozen jar:
+    the oracle tier's alone"); its output is the one with the JDK present but for the JDK's line. The run's status is 1 in this
+    worktree for reasons of the worktree and the host, alike with the JDK: the crops' pin verbs need a stage 0 of the worktree's
+    own (`arbace_host_exe`), and `bin/repr-cpp pins check` finds the host's clang not 23.1.5. A clean run's clone has its stage 0.
+  - `bin/gate --oracle --plan` (on a stage 0 of the branch's seed copied into the worktree, and a temporary `bin/jdk26u` shim of
+    JO1's interface, not committed): with everything present O1-O4's eight steps run; with `/root/jdk26u` and `/usr/lib/jvm`
+    hidden all eight are `absent` (`j2g-edge-jvm`, `javac-edge-jvm`, `oracle-go-jvm`, `repr-java-suite-jvm`, `javac-classes`,
+    `javac-ctsym-oracle`, `javac-platform-oracle` on `:jdk`; `java-sources-oracle` on `:jdk26u`).
+
+### What moves, what is assumed
+
+- **Keys.** `bin/javac-vendor` and `jdk/javac/generated.sha256` are in `arbace_javac_key`: the `:javac` host moves, so javac's
+  tool is rebuilt once and every step on `:javac` reruns (the full tier's). `gate_key` and `gate_rest_key` do not move (no file
+  of theirs changed). `bin/gate` is in no key; `test/gate/steps.edn`'s changes rekey `javac-verify`, `gate-tests` (its hosts and
+  `test/gate/` inputs: `crops.ae`, `crops-test.bash`, `frozen-test.bash`), `javac-platform-oracle` and `java-sources-oracle`.
+- **JO1's resolver, assumed.** The host `:jdk26u` runs `bin/jdk26u path` (§3.1's interface: prints the resolved root, fails when
+  none resolves). Until JO1 merges, `bin/jdk26u` is missing on this branch, so `:jdk26u` is none everywhere and
+  `java-sources-oracle` absent even where `/root/jdk26u` is. `bin/javac-vendor` still reads `${JDK:-/root/jdk26u}` for the sources
+  (JO1 puts the resolver there).

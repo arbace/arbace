@@ -29755,3 +29755,30 @@ The user adopted every recommendation:
 
 The build tree, the JDK and the frozen JVM stay in the oracle tier by design. /root/jdk26u stays on this host for that tier and for
 /root/alliin.
+## 2026-12-02 — jdk26u optional, JO3 and JO4 built (jdk-optional-jo34-1202): javac-verify on records, no JDK outside the oracle tier
+
+Light day work (JDO9 (b)) on branch jdk-optional-jo34-1202 from c51bf4b40, beside JO1-JO2 (jdk-optional-1202). Details and proofs:
+doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4".
+
+JO3 (F2, JDO5 (a)): `bin/javac-vendor`'s generate step reads no build tree. The version strings come from
+`jdk/javac/platform-gensrc.edn` (as `bin/jrt-convert` takes `COPYRIGHT_YEAR`), and its reference is a new record,
+`jdk/javac/generated.sha256`: the SHA-256 of the 26 files of the build's `support/gensrc` the step makes, derived by the new verb
+`generated-record` from jdk26u's build tree at baf63fbe42b8 (`build/linux-x86_64-server-release`), re-derived and compared by
+`generated-record --check`, now part of the oracle tier's `javac-platform-oracle`. `JAVAC_VENDOR_ORACLE=1` keeps the live comparison.
+`javac-verify` loses `:jdk`. A new verb `generate` runs the step alone (about 15 s). With `build/` hidden by bubblewrap, `generate`
+passed (26 of 26), and the live comparison found the same 26 equal; a record with one hash changed failed. Not run: the whole
+`verify` (heavy, and on a javac tool of the branch's key): for the night.
+
+Alternative considered: the survey's judging against the own pin's gensrc line and the committed pack. Not taken: the pack has no
+`version.properties`, its pin digests whole modules, and it is the own pipeline's output, not the build's.
+
+JO4 (F8, F9, O4; JDO6 (a), JDO7 (a)): `test/gate/frozen-test.bash` runs on a fabricated JDK, so `gate-tests` loses `:jdk` and
+`bin/lib/frozen.bash` is unchanged (`gate_key` does not move; moving the Java check into `frozen_java` was the other way).
+`bin/gate --pins` checks the JDK and the frozen jar only with `--oracle`. A new host, `:jdk26u`, is the tree `bin/jdk26u path` finds (JO1's interface),
+by its commit and tree id, through a new `:host-ids` item, `:require-dir`; `java-sources-oracle` runs on it. With
+`/root/jdk26u` and `/usr/lib/jvm` hidden, frozen-test passed (the base's copy: 2 failed), `--pins` failed no JDK or jar line, and
+`bin/gate --oracle --plan` gave the eight oracle steps O1-O4 `absent` (a temporary shim of `bin/jdk26u`, not committed).
+doc/ALPINE.md and one CLAUDE.md sentence updated.
+
+Keys: `arbace_javac_key` moves (`bin/javac-vendor`, `jdk/javac/generated.sha256`): javac's tool is rebuilt once. `gate_key` does
+not move. Until JO1's `bin/jdk26u` merges, `:jdk26u` is none and `java-sources-oracle` absent on this branch.
