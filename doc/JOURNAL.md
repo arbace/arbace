@@ -27078,3 +27078,34 @@ keeps internal), one `:ci-param-width`, one `:c-variadic`.
 Alternatives considered: running the whole run-pass corpus (3,432; no pack, no recorded runs, no records: oracle-tier work of hours,
 and pins to rewrite); `bin/rsi check --front own --corpus ui` as it is (every program the pack's: says nothing about own); fixing
 mono.ae (the task stops at the diagnosis on shared front-end files: the VM's lines take the classes).
+## 2026-12-02 — H4: the UI programs' blockers and the record-body class (queue 600 H4, main host)
+
+What was done: on `rust-host-1202c` after H3's 3763bc8a9 (doc/rust/RUST-NOTES.md, "H4"). H3's two mono.ae blockers fixed, one
+commit each: e1fb8ceee (`root-source`: program-facts and derive-item? read a UI program's `tests/ui/...rs` under RF_SRC_ROOT, as
+build_check.ae's source-file does; no `tests` link) and c8d7df392 (`program-crate-name`: a UI program's crate the stem after the
+last `%` of its rfr_name, a revision's `.rs%REV` cut; the records hold no crate field, and over the 76 records the rule equals the
+crate of every `DefId(0:..)`), with c1514738a (build_run.ae's crate tokens from it). Then H3's largest not-own class, "a body
+taken from the record" (12), each cause diagnosed by probes (rsi-build of the 12 with BUILD_TRACE=1): 97e8d8b11 (typeck.ae: every
+reference cast tries the coercion as check_cast's try_coercion_cast, Box/Rc/Arc of a struct whose tail unsizes, written type
+arguments on struct expressions and patterns, an array pattern's rest an array), 1980694c8 (build.ae: a subpatterned binding's
+key past `ref`/`mut`, statics read through constants, indices and fields), 168c96909 (collect.ae: `Self` in an ADT's
+definition), f58b17b61 (core-attrs.txt: clone.rs, tuple.rs, result.rs), 7dde438e4 (build_check.ae: *before-bodies*) and
+7fd6c6e11 (build_run.ae: promoted lowercase variants, ctor shims whose crate is a v0 back reference, the incoherent inherent impls
+of RF_EXTRA_IFACE indexed before typeck, `Error::new`). Two stopped at the diagnosis: rfc-1014.rs's `libc::close` (std-names.edn
+holds core, alloc and std only; libc's names are std's dependency's export) and const-typeid-of-rpass.rs's `TypeId::of::<isize>()`
+static (rustc's type hash, the `type_id` intrinsic). H3's private store, pack and pins reused (the rsi records' pin rewritten to
+H3's pack, remade byte for byte by oracle_make; the UI IR pin to the remade pack's), restored after; no --record.
+
+Results: the 76 no-flag run-pass programs: built own 52 (H3's probe) -> 59, pass 65 -> 67; the 87: pass 72 -> 74 (box-fnonce.rs,
+arbitrary_self_types_unsized_struct.rs and task-comm-16.rs, H3's pack failures, now pass own; if-generic.rs, now own, fails at the
+run: `<isize as Clone>::clone`, a core `#[inline(always)]` function neither the unit nor the lowered std defines). Of the 12, 8 build
+own, 2 reach "a local instance not collected" (core's generic `Option::<&u8>::unwrap`, absent from the record; dbg!'s
+`Arguments::new::<163, 1>` against rustc's `<82, 1>`, our `file!()` the absolute path where rustc's is the path as given), 2 stay.
+The crate token also shows match-range-infer.rs, own in H3 and passing on untaken panic paths, declaring `Arguments::from_str`
+undefined: a 2015 program whose `panic!("..")` is std's panic_2015 (`begin_panic`), where expand.ae always takes panic_2021.
+samples and synthetic under --front own, as H1 and H2: synthetic 67 of 67 (own 67), samples 6 of 6 (own 5, threads.rs): H2's.
+
+Alternatives considered: merging all of RF_EXTRA_IFACE before typeck (the hook's first form: it widens every program's selection;
+only the incoherent inherent impls go before); fixing `file!()` and the 2015 `panic!` in expand.ae (front-end work, but expand.ae is
+in core-attrs' key, a third 24-minute rebuild and a second measure after 19:00's memory limit; outside this part's class, left
+diagnosed); `--native-core` for the core instances the record lacks (C6's line, not H4's).
