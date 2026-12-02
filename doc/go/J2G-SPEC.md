@@ -885,10 +885,14 @@ the 183 proxy types' promoted `dynCore` methods (§5.12). A big `--program`'s ow
   those packages are compiled for the program whatever the flags, while the rest (std, goi's, ci's, pyi's, the
   compiled namespaces') stay the gate build's in Go's cache (gcflags are in the action ID). Java's compiled level's and
   the suite's program builds keep their flags.
-- **Sizes** (E, from SleighCompile's measured object, the survey's figures, without DWARF): `lang` about 0.5 GB (the
-  runtime-only `lang` without its 1.75 GB of DynSub wrappers), `jp` about 1.8-1.9 GB, `jpdyn` about 0.04 GB, the four
-  shards about 0.65 GB each (183 DynSub types x about 11,300 methods, 2.07M functions, 2.6 GB in all), the compiled
-  namespaces' packages unchanged (the biggest, `aot_arbace_cpp_sema`, 31 MB of Go). Junitg1 and bigger: stage (c).
+- **Sizes.** Measured (M) on `test/programs/split-proxy` built split, without DWARF (Go's cache, `go list -export`):
+  `lang` 187 MB (the shipped runtime-only `lang`, with DWARF and its 183 DynSub types: 2.37 GB), `jp` 4 MB, `jpdyn`
+  39 MB, `jpdyn_1` 917 MB and `jpdyn_2` 915 MB (92 and 91 DynSub types of 4,329 slots and 1,303 markers: about 1.77 KB
+  of object a promoted method, all in), `jrt` 1.34 GB. Estimated (E) for SleighCompile from those and the survey's
+  measured object: `lang` about 0.2 GB, `jp` about 1.5 GB (its program's functions, 1.03 GB without their DWARF, and
+  their types and tables), `jpdyn` about 0.08 GB, four shards of about 0.91 GB (183 types x 11,232 methods, 2.06M
+  wrappers, 3.6 GB in all), `jrt` about 1.25 GB; the compiled namespaces' packages unchanged (the biggest,
+  `aot_arbace_cpp_sema`, 166 MB). Junitg1 and bigger: stage (c) for `jp`; the shards follow `J2G_SPLIT_SHARD_METHODS`.
 
 ### 4.3 Files and layout
 
@@ -1934,8 +1938,8 @@ proxy behaviour, a proxy of a runtime or JDK class implementing a program interf
   dynAbstract, dynObject and dynSuper (lang's are unexported).
 - **arbace/jpdyn_N** (`shards`, `shard-forms`): the DynSub types (`sub-forms` as before, each C's struct and a
   `jpdyn.DynCore`, so every interface's methods by promotion) with dyncf's parts of them (`cf-entry`), cut into shards of
-  about `J2G_SPLIT_SHARD_METHODS` (600,000) promoted methods, each registered in lang at initialization. gc's wrappers,
-  2.07M functions for SleighCompile, are spread over those packages' objects instead of lang's.
+  about `J2G_SPLIT_SHARD_METHODS` (600,000) promoted methods (about 1.1 GB of object, M), each registered in lang at
+  initialization. gc's wrappers, 2.06M functions for SleighCompile, are spread over those packages' objects instead of lang's.
 
 ## 6. Statics and initialization
 
