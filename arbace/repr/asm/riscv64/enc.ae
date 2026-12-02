@@ -1,0 +1,1580 @@
+(ns arbace.repr.asm.riscv64.enc
+  "RV3's assembler of riscv64 instructions (doc/asm/RISCV64-SURVEY.md §5.1, \"As built: RV3\"; RVS9 (a): llvm-mc's choices):
+  an instruction's form (arbace.repr.asm.riscv64.gnu, RV1) into the instructions llvm-mc emits for it and their bytes, or LLVM's
+  message when llvm-mc refuses it. Table-driven over asm/riscv64/table.edn (RV2, arbace.asm.riscv64.gen), after llvm-project
+  23.1.5's RISC-V MC layer (Apache-2.0 WITH LLVM-exception), read as the reference of its semantics:
+  - lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp: the operands' parse (parseOperand, the custom parsers MatchOperandParserImpl
+    tries for the mnemonic's operand classes: CSRs, rounding modes, fence sets, vtype, register lists, stack adjustments, call
+    and bare symbols, the GPR-as-FPR registers of Zfinx, zero-offset memory operands, fli's constants), the operand classes'
+    predicates (RISCVOperand::is*), validateTargetOperandClass's register coercions, the near-miss report (FilterNearMisses,
+    ReportNearMisses: ReportMultipleNearMisses) with getCustomOperandDiag's messages, validateInstruction and
+    processInstruction (the pseudo-instructions' expansions: li, la, lla, lga, la.tls.*, the load/store-to-symbol pseudos,
+    sext/zext, vmsge{u}, the vmslt/vmsge immediates, c.addi's nop), emitToStreamer (compression unless .option exact),
+    parseDirectiveOption's ISA state (push, pop, arch, rvc, norvc, pic, nopic, relax, norelax, exact, noexact);
+  - the generated AsmMatcher (llvm/utils/TableGen/AsmMatcherEmitter.cpp's semantics: matchables by mnemonic in its order,
+    the class order of ClassInfo::operator<, optional operands, the near misses);
+  - MCTargetDesc/RISCVMCCodeEmitter.cpp: the encoder methods (getImmOpValue, getImmOpValueAsrN, ...Minus1, ...Slist, ...Zibi,
+    getVMaskReg, getRlistOpValue) and the call, tail, jump, tprel_add and tlsdesc_call expansions;
+  - MCTargetDesc/RISCVMatInt.cpp: li's constant materialization (generateInstSeq), ported in arbace.repr.asm.riscv64.matint;
+  - the CompressPats' compressor (CompressInstEmitter's semantics: the first pattern in the .td's order whose predicates and
+    operands hold) with the operand types' MCOperandPredicates (RISCVInstrInfo{,C,Zc}.td), which the table does not hold.
+
+  `assemble` takes one item's form under a state (features, pic, the symbols of .equ/.set) and returns the emitted instructions
+  [{:insn NAME :bytes N :word W :known MASK}] (MASK the bits not left to a fixup) or throws ex-info {:asm/refused CAUSE
+  :asm/message LLVM's text}; `assemble-file` runs a file's items in order (the ISA string's state, .option push/pop)."
+  (:require [arbace.repr.asm.riscv64.matint :as matint]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def table-path (or (System/getenv "REPR_ASM_RISCV64_TABLE") "asm/riscv64/table.edn"))
+
+(def table (delay (read-string (slurp table-path))))
+
+(defn refuse
+  "LLVM's error: `cause` a keyword (:mnemonic, :operand, :feature, :parse, :validate, :directive), `msg` LLVM's text."
+  ([cause ^String msg] (throw (ex-info msg {:asm/refused cause :asm/message msg})))
+  ([cause ^String msg data] (throw (ex-info msg (merge {:asm/refused cause :asm/message msg} data)))))
+
+(defn- head [x] (when (seq? x) (first x)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; 64-bit integers as MC keeps them (int64, two's complement; a literal of 64 bits taken modulo 2^64)
+
+(def ^:private two64 (.shiftLeft (biginteger 1) 64))
+
+(defn s64
+  "An integer as int64 (a literal above 2^63 wrapped, as AsmLexer's getIntVal does), or nil past 64 bits."
+  [x]
+  (cond (instance? Long x) x
+        (integer? x) (let [b (biginteger x)]
+                       (cond (< (.bitLength b) 64) (.longValue b)
+                             (and (pos? (.signum b)) (< (.compareTo b two64) 0)) (.longValue b)
+                             :else nil))
+        :else nil))
+
+(defn int-n? [^long n ^long v] (let [h (bit-shift-left 1 (dec n))] (or (>= n 64) (and (>= v (- h)) (< v h)))))
+(defn uint-n? [^long n ^long v] (and (>= v 0) (or (>= n 63) (< v (bit-shift-left 1 n)))))
+(defn shifted-int? [^long n ^long s ^long v] (and (zero? (bit-and v (dec (bit-shift-left 1 s)))) (int-n? (+ n s) v)))
+(defn shifted-uint? [^long n ^long s ^long v] (and (zero? (bit-and v (dec (bit-shift-left 1 s)))) (uint-n? (+ n s) v)))
+(defn sext [^long bits ^long v] (let [sh (- 64 bits)] (bit-shift-right (bit-shift-left v sh) sh)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; features: the subtarget's feature records (RISCVFeatures.td's), their implications, the assembler predicates
+
+(defn- all-features [] (merge (:features @table) (:extensions @table)))
+
+(def feature-by-name
+  "-mattr name (lower case, `experimental-` taken off) -> feature record."
+  (delay (into {} (for [[r {:keys [name]}] (all-features) :when (seq name)] [(str/lower-case name) r]))))
+
+(defn implied
+  "The features `fs` with every one they imply (SetImpliedBits)."
+  [fs]
+  (let [all (all-features)]
+    (loop [todo (vec fs) seen #{}]
+      (if-let [x (peek todo)]
+        (if (seen x) (recur (pop todo) seen) (recur (into (pop todo) (:implies (all x))) (conj seen x)))
+        seen))))
+
+(defn enable
+  "ToggleFeature on a feature not set: set it and what it implies."
+  [fs f]
+  (if (contains? fs f) fs (into fs (implied [f]))))
+
+(defn disable
+  "ToggleFeature on a set feature: clear it and every feature that implies it (ClearImpliedBits)."
+  [fs f]
+  (if-not (contains? fs f)
+    fs
+    (let [all (all-features)]
+      (set (remove (fn [g] (contains? (implied [g]) f)) fs)))))
+
+(defn cz-update
+  "RISCV::updateCZceFeatureImplications (RISCVMCTargetDesc.cpp): Zcd from C and D, Zcf from F and C or Zce on RV32, C from Zca,
+  Zce from Zca, Zcb, Zcmp and Zcmt, each under its conditions."
+  [fs]
+  (let [h #(contains? %1 %2)
+        fs (if (and (h fs "FeatureStdExtC") (h fs "FeatureStdExtD") (not (h fs "FeatureStdExtZcd"))
+                    (not (and (h fs "Feature64Bit") (h fs "FeatureStdExtY"))))
+             (enable fs "FeatureStdExtZcd") fs)
+        fs (if (and (not (h fs "FeatureStdExtZcf")) (not (h fs "Feature64Bit")) (not (h fs "FeatureStdExtY"))
+                    (h fs "FeatureStdExtF") (or (h fs "FeatureStdExtC") (h fs "FeatureStdExtZce")))
+             (enable fs "FeatureStdExtZcf") fs)
+        fs (if (and (not (h fs "FeatureStdExtC")) (h fs "FeatureStdExtZca")
+                    (if (not (h fs "Feature64Bit"))
+                      (and (or (not (h fs "FeatureStdExtD")) (h fs "FeatureStdExtZcd"))
+                           (or (h fs "FeatureStdExtY") (not (h fs "FeatureStdExtF")) (h fs "FeatureStdExtZcf")))
+                      (or (h fs "FeatureStdExtY") (not (h fs "FeatureStdExtD")) (h fs "FeatureStdExtZcd"))))
+             (enable fs "FeatureStdExtC") fs)
+        fs (if (and (not (h fs "FeatureStdExtZce")) (every? #(h fs %) ["FeatureStdExtZca" "FeatureStdExtZcb" "FeatureStdExtZcmp" "FeatureStdExtZcmt"])
+                    (or (h fs "Feature64Bit") (h fs "FeatureStdExtY") (not (h fs "FeatureStdExtF")) (h fs "FeatureStdExtZcf")))
+             (enable fs "FeatureStdExtZce") fs)]
+    fs))
+
+(defn set-feature
+  "RISCVAsmParser::setFeatureBits: the feature with its implications, then the C and Zce implications."
+  [fs f]
+  (if (contains? fs f) fs (cz-update (enable fs f))))
+
+(defn features-of
+  "The features of llvm-mc's `-triple` (rv32 or rv64), `-mcpu` (nil: generic-rv32/64) and `-mattr` list (`+x`, `-x`, `x`), in
+  the order MCSubtargetInfo applies them."
+  [rv64? cpu mattrs]
+  (let [procs (:processors @table)
+        cpu (if (or (nil? cpu) (= cpu "generic")) (if rv64? "generic-rv64" "generic-rv32") cpu)
+        base (implied (get procs cpu (get procs (if rv64? "generic-rv64" "generic-rv32"))))
+        base (if rv64? (enable base "Feature64Bit") (disable base "Feature64Bit"))]
+    (cz-update
+     (reduce (fn [fs ^String a]
+              (let [a (str/trim a)
+                    [sign nm] (if (#{\+ \-} (first a)) [(first a) (subs a 1)] [\+ a])
+                    nm (str/lower-case nm)
+                    f (or (@feature-by-name nm) (@feature-by-name (str/replace nm #"^experimental-" "")))]
+                (cond (nil? f) fs
+                      (= sign \+) (enable fs f)
+                      :else (disable fs f))))
+            base (remove empty? mattrs)))))
+
+(defn cond-holds? [c fs]
+  (cond (string? c) (contains? fs c)
+        (vector? c) (let [[op & args] c xs (map first args)]
+                      (case op
+                        "all_of" (every? #(cond-holds? % fs) xs)
+                        "any_of" (boolean (some #(cond-holds? % fs) xs))
+                        "not" (not (cond-holds? (first xs) fs))
+                        false))
+        :else false))
+
+(defn pred-holds? [fs p]
+  (let [{c :cond a :asm} ((:preds @table) p)]
+    (or (nil? c) (cond-holds? c fs))))
+
+(defn rv64? [st] (contains? (:features st) "Feature64Bit"))
+(defn has? [st f] (contains? (:features st) f))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; registers: RISCVRegisterInfo.td's records as [KIND N] (KIND :x :xw :xh :f :v :vm2 :vm4 :vm8 :xp, or :r for the others)
+
+(defn reg-key
+  "A register record's [KIND N]."
+  [^String r]
+  (let [[_ hw] ((:regs @table) r)]
+    (condp re-matches r
+      #"X\d+" [:x hw]
+      #"X\d+_W" [:xw hw]
+      #"X\d+_H" [:xh hw]
+      #"X\d+_X\d+|X0_Pair" [:xp hw]
+      #"X\d+_Y" [:x hw]
+      #"F\d+_[HFDQ]|F\d+_Q2" [:f hw]
+      #"V\d+" [:v hw]
+      #"V\d+M2" [:vm2 hw]
+      #"V\d+M4" [:vm4 hw]
+      #"V\d+M8" [:vm8 hw]
+      [:r r])))
+
+(def rc-members
+  "register class -> #{[KIND N]}"
+  (delay (into {} (for [[k {:keys [regs]}] (:regclasses @table)] [k (set (map reg-key regs))]))))
+
+(def special-regs
+  "The registers of RISCVRegisterInfo.td no general grammar of RV1 reads (vl, vtype, fcsr, ssp, ...), by AsmName: [:r RECORD]."
+  (delay (into {} (for [[r [asm]] (:regs @table) :when (not (re-matches #"[XFV]\d.*|X0_Pair|DUMMY.*" r))] [asm [:r r]]))))
+
+(def reg-hw (delay (into {} (for [[r [_ hw]] (:regs @table)] [r hw]))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; expressions (doc/asm/SPEC.md §3) as MCExpr evaluates them at parse time: a constant folds (AsmParser::parseExpression's
+;; evaluateAsAbsolute, .equ/.set symbols with constant values included); a symbol, a label, `.`, a numeric label, or a
+;; specifier (%hi(...)) stays an expression
+
+(def ^:dynamic *symbols*
+  "The assembler's variable symbols: NAME -> expression form (`.equ`, `.set`, `=`)."
+  {})
+
+(defn sym-name
+  "The name of a symbol form, or nil."
+  [e]
+  (cond (symbol? e) (str e)
+        (and (seq? e) (= 'sym (first e))) (second e)
+        :else nil))
+
+(declare ev)
+
+(defn- ev-bin [op a b]
+  (let [a (long a) b (long b)]
+    (case op
+      + (unchecked-add a b) - (unchecked-subtract a b) * (unchecked-multiply a b)
+      / (when-not (zero? b) (quot a b)) % (when-not (zero? b) (rem a b))
+      << (bit-shift-left a (bit-and b 63)) >> (unsigned-bit-shift-right a (bit-and b 63))
+      | (bit-or a b) & (bit-and a b) xor (bit-xor a b) ornot (bit-or a (bit-not b))
+      == (if (= a b) -1 0) != (if (not= a b) -1 0) < (if (< a b) -1 0) <= (if (<= a b) -1 0)
+      > (if (> a b) -1 0) >= (if (>= a b) -1 0)
+      && (if (and (not= a 0) (not= b 0)) 1 0) || (if (or (not= a 0) (not= b 0)) 1 0)
+      nil)))
+
+(defn ev
+  "The constant value of an expression form (int64), or nil when it is not one at parse time."
+  ([e] (ev e #{}))
+  ([e seen]
+   (cond
+     (integer? e) (s64 e)
+     (or (symbol? e) (and (seq? e) (= 'sym (first e))))
+     (let [n (sym-name e)]
+       (when-let [v (and (not (seen n)) (get *symbols* n))] (ev v (conj seen n))))
+     (seq? e)
+     (let [[op a b] e]
+       (case op
+         (local asm/dot pct at float sym) nil
+         bnot (when-let [x (ev a seen)] (bit-not (long x)))
+         lnot (when-let [x (ev a seen)] (if (zero? (long x)) 1 0))
+         (if (= 2 (count e))
+           (case op
+             - (when-let [x (ev a seen)] (unchecked-negate (long x)))
+             + (ev a seen)
+             nil)
+           (let [x (ev a seen) y (ev b seen)]
+             (when (and x y) (ev-bin op x y))))))
+     :else nil)))
+
+(defn reloc
+  "MCExpr::evaluateAsRelocatable without an assembler, of a specifier-free expression form: {:add SYM :sub SYM :k N} (a
+  symbol plus a constant, or the difference of two), or nil."
+  ([e] (reloc e #{}))
+  ([e seen]
+   (if-let [v (ev e seen)]
+     {:k v}
+     (cond
+       (or (symbol? e) (and (seq? e) (= 'sym (first e))))
+       (let [n (sym-name e)]
+         (if-let [v (and (not (seen n)) (get *symbols* n))]
+           (reloc v (conj seen n))
+           {:add n :k 0}))
+       (#{'local 'asm/dot} (head e)) {:add (pr-str e) :k 0}
+       (and (seq? e) (#{'+ '-} (first e)) (= 3 (count e)))
+       (let [[op a b] e ra (reloc a seen) rb (reloc b seen)]
+         (when (and ra rb)
+           (if (= op '+)
+             (when-not (and (:add ra) (:add rb))
+               (when-not (or (:sub ra) (:sub rb))
+                 {:add (or (:add ra) (:add rb)) :k (unchecked-add (long (:k ra)) (long (:k rb)))}))
+             (cond (nil? (:add rb)) (assoc ra :k (unchecked-subtract (long (:k ra)) (long (:k rb))))
+                   (and (:add ra) (nil? (:sub ra)) (nil? (:sub rb)))
+                   {:add (:add ra) :sub (:add rb) :k (unchecked-subtract (long (:k ra)) (long (:k rb)))}))))
+       (and (seq? e) (= '+ (first e)) (= 2 (count e))) (reloc (second e) seen)
+       :else nil))))
+
+(def specifiers
+  "RISCV::parseSpecifierName's names."
+  #{"lo" "hi" "pcrel_lo" "pcrel_hi" "got_pcrel_hi" "tprel_lo" "tprel_hi" "tprel_add" "tls_ie_pcrel_hi" "tls_gd_pcrel_hi"
+    "tlsdesc_hi" "tlsdesc_load_lo" "tlsdesc_add_lo" "tlsdesc_call" "qc.abs20" "qc.access" "pltpcrel" "gotpcrel"})
+
+(defn expr-op
+  "A parsed expression operand: {:k :expr :e FORM :c CONST :spec NAME :rel RELOC :bare? B}. :c the constant value (the parser
+  folds constants); :spec the specifier of `%spec(E)` (`call`'s :call_plt); :rel MCValue of E without its specifier; :bare? a
+  MCSymbolRefExpr alone (MCOperand::isBareSymbolRef)."
+  ([e] (expr-op e nil))
+  ([e spec]
+   (let [[spec inner] (if (and (= 'pct (head e)) (= 3 (count e)))
+                        [(str (second e)) (nth e 2)]
+                        [spec e])
+         c (when-not spec (ev inner))]
+     {:k :expr :e e :spec spec :c c
+      :rel (when-not c (reloc inner))
+      :bare? (and (nil? spec) (nil? c)
+                  (or (symbol? inner) (and (seq? inner) (#{'sym 'local 'asm/dot} (first inner))))
+                  (not (contains? *symbols* (sym-name inner))))})))
+
+(defn const-of [op] (when (= :expr (:k op)) (:c op)))
+
+(defn classify
+  "classifySymbolRef: [true SPEC] when the operand is a relocatable expression (its specifier's name, nil for none)."
+  [op]
+  (and (= :expr (:k op)) (nil? (:c op)) (:rel op) (or (:spec op) :none)))
+
+(defn sym-diff? [op] (and (= :expr (:k op)) (nil? (:spec op)) (:add (:rel op)) (:sub (:rel op))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the parsed operands (RISCVOperand): {:k :token :t \"(\"}, {:k :reg :r [KIND N] :as-fpr? B}, an expression (expr-op),
+;; {:k :sysreg :v ENC}, {:k :frm :v N}, {:k :fence :v N}, {:k :vtype :v N}, {:k :rlist :v ENC}, {:k :stackadj :v N},
+;; {:k :fpimm :bits LONG} (a double's bits), {:k :regreg :base R :off R}
+
+(def frm-names {"rne" 0 "rtz" 1 "rdn" 2 "rup" 3 "rmm" 4 "dyn" 7})
+
+(defn- tok [s] {:k :token :t s})
+(defn- regop [r] {:k :reg :r r})
+
+(defn form-reg
+  "The register [KIND N] of a form `(reg x 10)`, or of a bare symbol naming one of the special registers (vl, ssp, ...)."
+  [x]
+  (cond (= 'reg (head x)) [(keyword (str (second x))) (nth x 2)]
+        (symbol? x) (@special-regs (str x))
+        :else nil))
+
+(def ^:private x-abi ["zero" "ra" "sp" "gp" "tp" "t0" "t1" "t2" "s0" "s1" "a0" "a1" "a2" "a3" "a4" "a5" "a6" "a7"
+                      "s2" "s3" "s4" "s5" "s6" "s7" "s8" "s9" "s10" "s11" "t3" "t4" "t5" "t6"])
+
+(defn reg-text
+  "A register form's name (its ABI name: the forms keep the number, the spelling is the layer's)."
+  [x]
+  (let [[k n] (form-reg x)]
+    (case k :x (nth x-abi n) :f (str "f" n) :v (str "v" n) (str (second x)))))
+
+(defn- ident
+  "The identifier an operand form is (a symbol, a register written as a name), or nil."
+  [x]
+  (cond (symbol? x) (str x)
+        (and (seq? x) (= 'sym (first x))) (second x)
+        (= 'reg (head x)) (reg-text x)
+        :else nil))
+
+(defn sysreg-by-name [^String n] (first (filter #(= n (first %)) (:sysregs @table))))
+
+(defn sysreg-ok?
+  "RISCVSysReg::haveRequiredFeatures."
+  [st [_ _ req flags]]
+  (and (not (and (contains? flags :rv32-only) (rv64? st)))
+       (every? #(has? st %) req)))
+
+(defn- range-msg
+  ([lo hi] (range-msg lo hi "immediate must be an integer in the range"))
+  ([lo hi m] (str m " [" lo ", " hi "]")))
+
+(defn- sysreg-from-int [st ^long v]
+  (when (uint-n? 12 v)
+    {:k :sysreg :v v}))
+
+(defn- parse-csr [st x]
+  (cond
+    (= 'pct (head x)) (refuse :parse (range-msg 0 4095))
+    (or (integer? x) (and (seq? x) (not (#{'reg 'sym 'mem 'rlist 'mask} (first x)))))
+    (let [v (ev x)]
+      (or (and v (sysreg-from-int st v)) (refuse :parse (range-msg 0 4095))))
+    (ident x)
+    (let [n (ident x)]
+      (if-let [r (sysreg-by-name n)]
+        (if (sysreg-ok? st r)
+          {:k :sysreg :v (second r) :name n}
+          (let [[nm enc req flags] r
+                f (first (sort (keep #(:name ((all-features) %)) req)))]
+            (refuse :parse (str "system register '" nm "' "
+                                (when (and (contains? flags :rv32-only) (rv64? st)) (str "is RV32 only" (when f " and ")))
+                                (when f (str "requires '" f "' to be enabled"))))))
+        (or (when-let [v (and (contains? *symbols* n) (ev (get *symbols* n)))] (sysreg-from-int st v))
+            (refuse :parse (range-msg 0 4095 "operand must be a valid system register name or an integer in the range")))))
+    :else nil))
+
+(defn- parse-fence [x]
+  (cond (integer? x) (if (zero? x) {:k :fence :v 0} (refuse :parse "operand must be formed of letters selected in-order from 'iorw' or be 0"))
+        (ident x)
+        (let [s (ident x)
+              bits {\i 8 \o 4 \r 2 \w 1}]
+          (if (and (every? bits s) (apply < (map int s)))
+            {:k :fence :v (reduce + (map bits s))}
+            (refuse :parse "operand must be formed of letters selected in-order from 'iorw' or be 0")))
+        :else (refuse :parse "operand must be formed of letters selected in-order from 'iorw' or be 0")))
+
+(defn- vtype-token
+  "parseVTypeToken: [STATE' UPDATES] for the word `w` in state `st` (0 nothing, 1 sew, 2 lmul, 3 tail, 4 mask), or nil."
+  [features ^String w state]
+  (let [w (str w)]
+    (cond
+      (and (< state 1) (str/starts-with? w "e"))
+      (let [r (subs w 1)
+            [sew alt] (cond (re-matches #"\d+" r) [(Long/parseLong r) false]
+                            (= r "16alt") [16 true] (= r "8alt") [8 true] :else [nil false])]
+        (when (#{8 16 32 64} sew) [1 {:sew sew :alt alt}]))
+      (and (< state 2) (str/starts-with? w "m"))
+      (let [r (subs w 1)]
+        (cond (#{"a" "u"} r) [4 {:ma (= r "a")}]
+              :else (let [frac (str/starts-with? r "f")
+                          r (if frac (subs r 1) r)
+                          l (when (re-matches #"\d+" r) (Long/parseLong r))]
+                      (when (and l (if frac (#{2 4 8} l) (#{1 2 4 8} l))) [2 {:lmul l :frac frac}]))))
+      (and (< state 3) (str/starts-with? w "t"))
+      (case w "ta" [3 {:ta true}] "tu" [3 {:ta false}] nil)
+      (and (< state 4) (str/starts-with? w "m"))
+      (case w "ma" [4 {:ma true}] "mu" [4 {:ma false}] nil)
+      :else nil)))
+
+(defn vtype-value [{:keys [sew lmul frac ta ma alt]}]
+  (let [vlmul (if frac ({2 7 4 6 8 5} lmul) ({1 0 2 1 4 2 8 3} lmul))]
+    (bit-or vlmul (bit-shift-left (Long/numberOfTrailingZeros (quot (long sew) 8)) 3)
+            (if ta 64 0) (if ma 128 0) (if alt 256 0))))
+
+(def vtype-msg "operand must be e[8|8alt|16|16alt|32|64],m[1|2|4|8|f2|f4|f8],[ta|tu],[ma|mu]")
+
+(defn- parse-vtype
+  "parseVTypeI over the operand forms `xs` (vtype's words arrive as operands of their own): [OPERAND REST] or nil (NoMatch)."
+  [st xs]
+  (let [w0 (ident (first xs))]
+    (when (and w0 (not (= 'reg (head (first xs)))) (vtype-token (:features st) w0 0))
+      (loop [xs xs state (long 0) acc {:sew 8 :lmul 1 :frac false :ta false :ma false :alt false}]
+        (let [w (when (and (seq xs) (symbol? (first xs))) (str (first xs)))
+              r (when w (vtype-token (:features st) w state))]
+          (if r
+            (recur (rest xs) (long (first r)) (merge acc (second r)))
+            (if (seq xs)
+              (refuse :parse vtype-msg)
+              [{:k :vtype :v (vtype-value acc)} nil])))))))
+
+(def ^:private rlist-enc {1 4 8 5 9 6 18 7 19 8 20 9 21 10 22 11 23 12 24 13 25 14 27 15})
+
+(defn- parse-rlist
+  "parseRegList on (rlist OP ...): {:k :rlist :v ENC}; `s0?` parseRegListS0's must-include-s0. The forms keep the numbers,
+  so the x-or-ABI spelling rules (`{x1, s0}`) are not judged here."
+  [st x s0?]
+  (let [items (rest x)
+        regs (for [it items] (if (= 'range (head it)) [(second it) (nth it 2)] [it]))
+        flat (map (fn [r] (map #(let [[k n] (form-reg %)] (when (= k :x) n)) r)) regs)
+        bad (fn [m] (refuse :parse m))]
+    (when (empty? items) (bad "invalid register"))
+    (let [end (reduce
+               (fn [end grp]
+                 (let [[a b] grp]
+                   (when (nil? a) (bad "invalid register"))
+                   (cond (nil? end) (when (not= a 1) (bad "register list must start from 'ra' or 'x1'"))
+                         (= end 1) (when (not= a 8) (bad "register must be 's0'"))
+                         (= end 9) (when (not= a 18) (bad "register must be 'x18'"))
+                         :else (bad "too many register ranges"))
+                   (if (= 2 (count grp))
+                     (do (when (nil? b) (bad "invalid register"))
+                         (when (= a 1) (bad "register 'ra' cannot start a multiple register range"))
+                         (cond (= a 8) (when-not (or (= b 9) (<= 18 b 27)) (bad "register must be in the range 's1' to 's11'"))
+                               (= a 18) (when-not (<= 19 b 27) (bad "register must be in the range 'x19' to 'x27'")))
+                         b)
+                     a)))
+               nil flat)]
+      (when (= end 26) (bad "invalid register list, '{ra, s0-s10}' or '{x1, x8-x9, x18-x26}' is not supported"))
+      (let [enc (rlist-enc end)]
+        (when (and s0? (= enc 4)) (bad "register list must include 's0' or 'x8'"))
+        {:k :rlist :v enc}))))
+
+(defn stack-adj-base [^long rlist rv64]
+  (let [n (inc (- rlist 4)) n (if (= rlist 15) (inc n) n) sz (if rv64 8 4)]
+    (* 16 (quot (+ (* n sz) 15) 16))))
+
+(defn- parse-stackadj [st x prev expect-neg]
+  (let [v (when (integer? x) (long x))]
+    (when (and v (= :rlist (:k prev)))
+      (let [base (stack-adj-base (:v prev) (rv64? st))
+            neg (neg? v) a (Math/abs (long v))]
+        (if (or (not= neg expect-neg) (not= 0 (rem a 16)) (< a base) (> (- a base) 48))
+          (let [[lo hi] (if expect-neg [(- (+ base 48)) (- base)] [base (+ base 48)])]
+            (refuse :parse (range-msg lo hi "stack adjustment for register list must be a multiple of 16 bytes in the range")))
+          {:k :stackadj :v (- a base)})))))
+
+(def ^:private fli-table
+  [[0x6f 0] [0x70 0] [0x77 0] [0x78 0] [0x7b 0] [0x7c 0] [0x7d 0] [0x7d 1] [0x7d 2] [0x7d 3] [0x7e 0] [0x7e 1] [0x7e 2]
+   [0x7e 3] [0x7f 0] [0x7f 1] [0x7f 2] [0x7f 3] [0x80 0] [0x80 1] [0x80 2] [0x81 0] [0x82 0] [0x83 0] [0x86 0] [0x87 0]
+   [0x8e 0] [0x8f 0] [0xff 0] [0xff 2]])
+
+(defn load-fp-imm
+  "RISCVLoadFPImm::getLoadFPImm of a double's bits: the fli entry, or -1."
+  [^long bits]
+  (let [d (Double/longBitsToDouble bits)]
+    (if (= bits 0x0010000000000000)
+      1
+      (let [f (float d)]
+        (if (or (and (not (Double/isNaN d)) (not= (double f) d)) (Double/isNaN d))
+          -1
+          (let [i (long (Float/floatToRawIntBits f))]
+            (if (not= 0 (bit-and i 0x1fffff))
+              -1
+              (let [sign (bit-and (unsigned-bit-shift-right i 31) 1)
+                    m (bit-and (unsigned-bit-shift-right i 21) 3)
+                    e (bit-and (unsigned-bit-shift-right i 23) 0xff)
+                    idx (first (keep-indexed (fn [k [ee mm]] (when (and (= ee e) (= mm m)) k)) fli-table))]
+                (cond (nil? idx) -1
+                      (= sign 1) (if (= (+ idx 2) 16) 0 -1)
+                      :else (+ idx 2))))))))))
+
+(defn- parse-fpimm [x]
+  (let [s (ident x)]
+    (cond
+      (and s (symbol? x)) (case (str/lower-case s)
+                            "inf" (expr-op 30) "nan" (expr-op 31) "min" (expr-op 1)
+                            (refuse :parse "invalid floating point literal"))
+      (= 'float (head x)) {:k :fpimm :bits (Double/doubleToRawLongBits (Double/parseDouble (str/replace (second x) #"_" "")))}
+      (and (= '- (head x)) (= 2 (count x)) (= 'float (head (second x))))
+      {:k :fpimm :bits (Double/doubleToRawLongBits (- (Double/parseDouble (second (second x)))))}
+      :else (refuse :parse "invalid floating point immediate"))))
+
+(defn- generic
+  "parseOperand's generic path for one operand form: a register, else an expression with an optional `(BASE)` after it."
+  [x]
+  (cond
+    (form-reg x) [(regop (form-reg x))]
+    (= 'mem (head x)) (let [{:keys [base disp index]} (second x)]
+                        (cond index [(regop (form-reg index)) (tok "(") (regop (form-reg base)) (tok ")")]
+                              (some? disp) [(expr-op disp) (tok "(") (regop (form-reg base)) (tok ")")]
+                              :else [(tok "(") (regop (form-reg base)) (tok ")")]))
+    (= 'mask (head x)) [{:k :expr :e (symbol (str (reg-text (second x)) ".t")) :rel {:add "?" :k 0} :bare? true}]
+    (= 'rlist (head x)) (refuse :parse "unknown operand")
+    :else [(expr-op x)]))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; operand classes (the AsmMatcher's ClassInfo): a token, a register class (MCK_<RC>), or an AsmOperandClass
+
+(defn class-of
+  "The match class of an operand type (an Operand, RegisterOperand or RegisterClass record's name)."
+  [ty]
+  (let [{:keys [operands classes regclasses]} @table
+        o (operands ty)]
+    (cond
+      (and o (#{:op :regop} (:kind o)) (:class o))
+      (let [c (classes (:class o))]
+        (assoc c :kind :user :id (:class o) :pred (or (:pred c) (str "is" (:name c))) :type ty))
+      (and o (:rc o)) {:kind :reg :rc (:rc o) :name (:rc o) :type ty}
+      (regclasses ty) {:kind :reg :rc ty :name ty :type ty}
+      :else {:kind :user :id "Imm" :name "Imm" :pred "isImm" :type ty})))
+
+(defn- class-supers [c] (let [cs (:classes @table)] (map #(assoc (cs %) :id %) (:super c))))
+(defn- tree-depth ^long [c] (if (seq (:super c)) (inc (apply max (map tree-depth (class-supers c)))) 0))
+(defn- tree-root [c] (if (seq (:super c)) (tree-root (first (class-supers c))) c))
+(defn- user-super? [a b] (or (= (:id a) (:id b)) (some #(user-super? % b) (class-supers a))))
+
+(defn subclass?
+  "isSubclass(A, B): A's members are B's (a register set's subset; a user class below B)."
+  [a b]
+  (cond (and (= :reg (:kind a)) (= :reg (:kind b))) (every? (@rc-members (:rc b)) (@rc-members (:rc a)))
+        (and (= :user (:kind a)) (= :user (:kind b))) (boolean (user-super? a b))
+        (and (= :token (:kind a)) (= :token (:kind b))) (= (:t a) (:t b))
+        :else false))
+
+(defn class-cmp
+  "ClassInfo::operator< as a comparator: tokens, then register classes (by size, then name), then user classes (related:
+  the deeper first; unrelated: by their roots' names), then by name."
+  [a b]
+  (let [rank {:token 0 :reg 1 :user 2}
+        ka (rank (:kind a)) kb (rank (:kind b))]
+    (cond
+      (not= ka kb) (compare ka kb)
+      (= :reg (:kind a))
+      (let [na (count (@rc-members (:rc a))) nb (count (@rc-members (:rc b)))]
+        (if (not= na nb) (compare na nb) (compare (:name a) (:name b))))
+      (= :user (:kind a))
+      (cond (= (:id a) (:id b)) 0
+            (or (user-super? a b) (user-super? b a))
+            (let [da (tree-depth a) db (tree-depth b)]
+              (if (not= da db) (compare db da) (compare (:name a) (:name b))))
+            :else (let [c (compare (:name (tree-root a)) (:name (tree-root b)))]
+                    (if (zero? c) (compare (:name a) (:name b)) c)))
+      :else (compare (:t a) (:t b)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the matchables: each instruction's, pseudo-instruction's and InstAlias's AsmString as a template
+
+(defn template
+  "An AsmString as [MNEMONIC [ITEM ...]]: ITEM [:tok \"(\"] or [:op NAME] (AsmMatcherEmitter's tokenizer: ` `, `\\t` and `,`
+  separate; `$` starts an operand; `(` and `)` are tokens)."
+  [^String asm]
+  (let [s (str/trim asm)
+        i (let [m (re-find #"[\t ]" s)] (if m (.indexOf s ^String m) -1))
+        mn (str/lower-case (if (neg? i) s (subs s 0 i)))
+        rest* (if (neg? i) "" (subs s i))]
+    [mn (vec (for [t (re-seq #"\$\{\w+\}|\$\w+|[()]" rest*)]
+               (if (str/starts-with? t "$")
+                 [:op (str/replace t #"[${}]" "")]
+                 [:tok t])))]))
+
+(defn insn-ops
+  "An instruction's (or pseudo's) operands [NAME TYPE] in MCInst order."
+  [m]
+  (vec (concat (:outs m) (:ins m))))
+
+(defn ties
+  "{LATER EARLIER}: the constraints' ties by operand name."
+  [m]
+  (let [order (into {} (map-indexed (fn [i [n]] [n i]) (insn-ops m)))]
+    (into {} (for [[_ a b] (re-seq #"\$(\w+)\s*=\s*\$(\w+)" (or (:constraints m) ""))
+                   :let [[x y] (sort-by #(order % 99) [a b])]]
+               [y x]))))
+
+(defn insn-rec [name] (or ((:insns @table) name) ((:pseudos @table) name)))
+
+(defn dag-ops
+  "The operands an alias's or a pattern's dag lists for instruction `name`: its operands but those tied to an earlier one of
+  the same type (CodeGenInstAlias's and CompressInstEmitter's rule)."
+  [name]
+  (let [m (insn-rec name) t (ties m) types (into {} (insn-ops m))]
+    (vec (remove (fn [[n ty]] (and (t n) (= ty (types (t n))))) (insn-ops m)))))
+
+(defn- tpl-classes
+  "The template's items with their classes: [:tok T {:kind :token}] or [:op NAME CLASS]."
+  [items types]
+  (mapv (fn [[k v]]
+          (if (= k :tok)
+            [:tok v {:kind :token :t v :name v}]
+            [:op v (class-of (types v))]))
+        items))
+
+(def matchables
+  "mnemonic -> the matchables in the matcher table's order: {:mn :items :name (instruction) :alias A :preds}."
+  (delay
+    (let [{:keys [insns pseudos aliases]} @table
+          ins (for [[n m] (concat insns pseudos) :when (:asm m)
+                    :let [[mn items] (template (:asm m))]]
+                {:mn mn :name n :items (tpl-classes items (into {} (insn-ops m))) :preds (:preds m)})
+          als (for [a aliases :when (or (insn-rec (:result a)) (str/starts-with? (:result a) "Insn"))
+                    :let [[mn items] (template (:asm a))
+                          types (into {} (keep (fn [[k v an]] (when (and (= k :op) an) [an v])) (:args a)))]]
+                {:mn mn :name (:result a) :alias a :items (tpl-classes items types) :preds (:preds a)})
+          key-of (fn [x] (map #(nth % 2) (:items x)))
+          cmp (fn [a b]
+                (let [ia (key-of a) ib (key-of b)]
+                  (if (not= (count ia) (count ib))
+                    (compare (count ia) (count ib))
+                    (or (first (remove zero? (map class-cmp ia ib))) 0))))]
+      (into {} (for [[mn xs] (group-by :mn (concat ins als))]
+                 [mn (vec (sort cmp xs))])))))
+
+(def mnemonic-aliases
+  "The MnemonicAlias records (RISCVInstrInfoV.td, ...Y.td, ...XCV.td), which the table does not hold."
+  {"vle1.v" "vlm.v" "vse1.v" "vsm.v" "vfredsum.vs" "vfredusum.vs" "vfwredsum.vs" "vfwredusum.vs" "vmandnot.mm" "vmandn.mm"
+   "vmornot.mm" "vmorn.mm" "vpopc.m" "vcpop.m" "yhiw" "packy" "cv.slet" "cv.sle" "cv.sletu" "cv.sleu"})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the operand classes' predicates (RISCVOperand::is*), by method name
+
+(defn- fix32 [st ^long v] (if (or (rv64? st) (not (uint-n? 32 v))) v (sext 32 v)))
+
+(defn- imm-pred [st op f] (when-let [c (const-of op)] (boolean (f c))))
+(defn- simm-pred [st op f] (when-let [c (const-of op)] (boolean (f (fix32 st c)))))
+
+(defn- spec-pred [op specs] (let [k (classify op)] (boolean (and k (specs k)))))
+
+(defn- bare-or [st op n shift]
+  (if-let [c (const-of op)]
+    (shifted-int? (- n shift) shift (fix32 st c))
+    (= :none (classify op))))
+
+(defn pred?
+  "The predicate method `p` of a class on the parsed operand `op`."
+  [st ^String p op]
+  (let [e? (= :expr (:k op))
+        r (:r op)
+        reg? (= :reg (:k op))
+        in-rc (fn [rc] (and reg? (contains? (@rc-members rc) r)))]
+    (boolean
+     (case p
+       "isImm" e?
+       "isAnyReg" (or (in-rc "GPR") (in-rc "FPR64") (in-rc "VR"))
+       "isAnyRegC" (or (in-rc "GPRC") (in-rc "FPR64C"))
+       "isV0Reg" (and reg? (= r [:v 0]))
+       "isGPR" (in-rc "GPR")
+       "isYGPR" (in-rc "YGPR")
+       "isGPRPair" (in-rc "GPRPair")
+       "isGPRPairC" (in-rc "GPRPairC")
+       "isGPRPairNoX0" (in-rc "GPRPairNoX0")
+       "isGPRAsFPR" (and (in-rc "GPR") (:as-fpr? op))
+       ("isGPRAsFPR16" "isGPRAsFPR32") (and (in-rc "GPR") (:as-fpr? op))
+       "isGPRPairAsFPR64" (and (in-rc "GPRPair") (:as-fpr? op))
+       "isBareSymbol" (and e? (= :none (classify op)))
+       ("isCallSymbol" "isPseudoJumpSymbol") (and e? (= "call_plt" (classify op)))
+       "isTPRelAddSymbol" (and e? (= "tprel_add" (classify op)))
+       "isTLSDESCCallSymbol" (and e? (= "tlsdesc_call" (classify op)))
+       "isQCAccessSymbol" (and e? (= "qc.access" (classify op)))
+       "isCSRSystemRegister" (= :sysreg (:k op))
+       "isVTypeI10" (or (= :vtype (:k op)) (and e? (imm-pred st op #(uint-n? 10 %))))
+       "isVTypeI11" (or (= :vtype (:k op)) (and e? (imm-pred st op #(uint-n? 11 %))))
+       "isFenceArg" (= :fence (:k op))
+       ("isFRMArg" "isFRMArgLegacy") (= :frm (:k op))
+       "isRTZArg" (and (= :frm (:k op)) (= 1 (:v op)))
+       "isLoadFPImm" (cond e? (imm-pred st op #(uint-n? 5 %))
+                           (= :fpimm (:k op)) (let [i (load-fp-imm (:bits op))] (and (>= i 0) (not= i 1)))
+                           :else false)
+       "isImmXLenLI" (and e? (if-let [c (const-of op)] (or (rv64? st) (int-n? 32 c) (uint-n? 32 c)) (sym-diff? op)))
+       "isImmXLenLI_Restricted" (and e? (when-let [c (const-of op)] (or (rv64? st) (int-n? 32 c) (uint-n? 32 c))))
+       "isUImmLog2XLen" (imm-pred st op #(uint-n? (if (rv64? st) 6 5) %))
+       "isUImmLog2XLenNonZero" (imm-pred st op #(and (not= 0 %) (uint-n? (if (rv64? st) 6 5) %)))
+       "isUImmLog2XLenHalf" (imm-pred st op #(uint-n? (if (rv64? st) 5 4) %))
+       "isUImm5NonZero" (imm-pred st op #(and (not= 0 %) (uint-n? 5 %)))
+       "isUImm5GT3" (imm-pred st op #(and (uint-n? 5 %) (> % 3)))
+       "isUImm4Plus1" (imm-pred st op #(and (pos? %) (uint-n? 4 (dec %))))
+       "isUImm5Plus1" (imm-pred st op #(and (pos? %) (uint-n? 5 (dec %))))
+       "isUImm6Plus1" (imm-pred st op #(and (pos? %) (uint-n? 6 (dec %))))
+       "isUImm5GE6Plus1" (imm-pred st op #(and (>= % 6) (uint-n? 5 (dec %))))
+       "isUImm5Slist" (imm-pred st op #{0 1 2 4 8 16 15 31})
+       "isUImm7EqXLen" (imm-pred st op #(= % (if (rv64? st) 64 32)))
+       "isUImm8GE32" (imm-pred st op #(and (uint-n? 8 %) (>= % 32)))
+       "isRnumArg" (imm-pred st op #(<= 0 % 10))
+       "isRnumArg_0_7" (imm-pred st op #(<= 0 % 7))
+       "isRnumArg_1_10" (imm-pred st op #(<= 1 % 10))
+       "isRnumArg_2_14" (imm-pred st op #(<= 2 % 14))
+       "isSImm5NonZero" (simm-pred st op #(and (not= 0 %) (int-n? 5 %)))
+       "isSImm6NonZero" (simm-pred st op #(and (not= 0 %) (int-n? 6 %)))
+       "isCLUIImm" (imm-pred st op #(or (and (uint-n? 5 %) (not= 0 %)) (<= 0xfffe0 % 0xfffff)))
+       "isUImm2Lsb0" (imm-pred st op #(shifted-uint? 1 1 %))
+       "isUImm5Lsb0" (imm-pred st op #(shifted-uint? 4 1 %))
+       "isUImm6Lsb0" (imm-pred st op #(shifted-uint? 5 1 %))
+       "isUImm7Lsb00" (imm-pred st op #(shifted-uint? 5 2 %))
+       "isUImm7Lsb000" (imm-pred st op #(shifted-uint? 4 3 %))
+       "isUImm8Lsb00" (imm-pred st op #(shifted-uint? 6 2 %))
+       "isUImm8Lsb000" (imm-pred st op #(shifted-uint? 5 3 %))
+       "isUImm9Lsb000" (imm-pred st op #(shifted-uint? 6 3 %))
+       "isUImm14Lsb00" (imm-pred st op #(shifted-uint? 12 2 %))
+       "isUImm10Lsb00NonZero" (imm-pred st op #(and (shifted-uint? 8 2 %) (not= 0 %)))
+       "isSImm12LO" (and e? (if-let [c (const-of op)]
+                              (int-n? 12 (fix32 st c))
+                              (spec-pred op #{:none "lo" "pcrel_lo" "tprel_lo" "tlsdesc_load_lo" "tlsdesc_add_lo"})))
+       "isSImm12Lsb00000" (simm-pred st op #(shifted-int? 7 5 %))
+       "isSImm10Lsb0000NonZero" (simm-pred st op #(and (not= 0 %) (shifted-int? 6 4 %)))
+       "isSImm16NonZero" (simm-pred st op #(and (not= 0 %) (int-n? 16 %)))
+       "isUImm16NonZero" (imm-pred st op #(and (uint-n? 16 %) (not= 0 %)))
+       "isSImm20LI" (and e? (if-let [c (const-of op)] (int-n? 20 (fix32 st c)) (spec-pred op #{"qc.abs20"})))
+       "isSImm8PLI_B" (or (simm-pred st op #(int-n? 8 %)) (imm-pred st op #(uint-n? 8 %)))
+       "isSImm10PLUI" (or (simm-pred st op #(int-n? 10 %)) (imm-pred st op #(uint-n? 10 %)))
+       "isSImm10PLI_H" (or (simm-pred st op #(int-n? 10 %)) (imm-pred st op #(and (uint-n? 16 %) (int-n? 10 (sext 16 %)))))
+       "isSImm10PLI_W" (or (simm-pred st op #(int-n? 10 %)) (imm-pred st op #(and (uint-n? 32 %) (int-n? 10 (sext 32 %)))))
+       "isUImm20LUI" (and e? (if-let [c (const-of op)] (uint-n? 20 c) (spec-pred op #{:none "hi" "tprel_hi"})))
+       "isUImm20AUIPC" (and e? (if-let [c (const-of op)] (uint-n? 20 c)
+                                       (spec-pred op #{:none "pcrel_hi" "got_pcrel_hi" "tls_ie_pcrel_hi" "tls_gd_pcrel_hi" "tlsdesc_hi"})))
+       "isImmZero" (imm-pred st op #(= 0 %))
+       "isImmThree" (imm-pred st op #(= 3 %))
+       "isImmFour" (imm-pred st op #(= 4 %))
+       "isImm5Zibi" (imm-pred st op #(or (and (not= 0 %) (uint-n? 5 %)) (= -1 %)))
+       "isSImm5Plus1" (simm-pred st op #(and (not= % Long/MIN_VALUE) (int-n? 5 (dec %))))
+       "isSImm18" (simm-pred st op #(int-n? 18 %))
+       "isSImm18Lsb0" (simm-pred st op #(shifted-int? 17 1 %))
+       "isSImm19Lsb00" (simm-pred st op #(shifted-int? 17 2 %))
+       "isSImm20Lsb000" (simm-pred st op #(shifted-int? 17 3 %))
+       "isSImm32Lsb0" (simm-pred st op #(shifted-int? 31 1 %))
+       "isRegList" (= :rlist (:k op))
+       "isRegListS0" (and (= :rlist (:k op)) (not= 4 (:v op)))
+       "isStackAdj" (= :stackadj (:k op))
+       "isRegReg" (= :regreg (:k op))
+       "isTileLambda" (imm-pred st op #(and (not= 0 %) (uint-n? 3 %)))
+       "isYBNDSWImm" (imm-pred st op #(or (<= 1 % 255) (and (<= 256 % 504) (zero? (rem % 8))) (and (<= 512 % 4096) (zero? (rem % 16)))))
+       (cond
+         (re-matches #"isUImm(\d+)" p) (imm-pred st op #(uint-n? (Long/parseLong (second (re-matches #"isUImm(\d+)" p))) %))
+         (re-matches #"isSImm(\d+)" p) (simm-pred st op #(int-n? (Long/parseLong (second (re-matches #"isSImm(\d+)" p))) %))
+         (re-matches #"isBareSimmNLsb0<(\d+)>" p) (and e? (bare-or st op (Long/parseLong (second (re-matches #"isBareSimmNLsb0<(\d+)>" p))) 1))
+         (re-matches #"isBareSimmN<(\d+)>" p) (and e? (bare-or st op (Long/parseLong (second (re-matches #"isBareSimmN<(\d+)>" p))) 0))
+         :else false)))))
+
+(defn diag-message
+  "getCustomOperandDiag for the match error Match_<diag>, else the class's DiagnosticString, else nil."
+  [st diag diag-string]
+  (let [r range-msg rv (rv64? st)
+        mul (fn [n lo hi] (r lo hi (str "immediate must be a multiple of " n " bytes in the range")))]
+    (or
+     (case diag
+       "InvalidImmXLenLI" (if rv "operand must be a constant 64-bit integer" (r -2147483648 4294967295))
+       "InvalidImmXLenLI_Restricted" (if rv "operand either must be a constant 64-bit integer or a bare symbol name"
+                                         (r -2147483648 4294967295 "operand either must be a bare symbol name or an immediate integer in the range"))
+       "InvalidUImmLog2XLen" (if rv (r 0 63) (r 0 31))
+       "InvalidUImmLog2XLenNonZero" (if rv (r 1 63) (r 1 31))
+       "InvalidUImm1" (r 0 1) "InvalidUImm2" (r 0 3) "InvalidUImm2Lsb0" (r 0 2 "immediate must be one of")
+       "InvalidUImm3" (r 0 7) "InvalidUImm4" (r 0 15) "InvalidUImm4Plus1" (r 1 16) "InvalidUImm5" (r 0 31)
+       "InvalidUImm5NonZero" (r 1 31) "InvalidUImm5GT3" (r 4 31) "InvalidUImm5Plus1" (r 1 32) "InvalidUImm5GE6Plus1" (r 6 32)
+       "InvalidUImm5Slist" "immediate must be one of: 0, 1, 2, 4, 8, 15, 16, 31"
+       "InvalidUImm6" (r 0 63) "InvalidUImm6Plus1" (r 1 64) "InvalidUImm7" (r 0 127) "InvalidUImm8" (r 0 255)
+       "InvalidUImm8GE32" (r 32 255) "InvalidSImm5" (r -16 15)
+       "InvalidSImm5NonZero" (r -16 15 "immediate must be non-zero in the range") "InvalidSImm6" (r -32 31)
+       "InvalidSImm6NonZero" (r -32 31 "immediate must be non-zero in the range")
+       "InvalidCLUIImm" (r 1 31 "immediate must be in [0xfffe0, 0xfffff] or")
+       "InvalidUImm5Lsb0" (mul 2 0 30) "InvalidUImm6Lsb0" (mul 2 0 62) "InvalidUImm7Lsb00" (mul 4 0 124)
+       "InvalidUImm8Lsb00" (mul 4 0 252) "InvalidUImm8Lsb000" (mul 8 0 248)
+       "InvalidUImm9" (r 0 511 "immediate offset must be in the range") "InvalidBareSImm9Lsb0" (mul 2 -256 254)
+       "InvalidUImm9Lsb000" (mul 8 0 504) "InvalidSImm8PLI_B" (r -128 255)
+       ("InvalidSImm10" "InvalidSImm10PLI_H" "InvalidSImm10PLI_W") (r -512 511) "InvalidSImm10PLUI" (r -512 1023)
+       "InvalidUImm10Lsb00NonZero" (mul 4 4 1020)
+       "InvalidSImm10Lsb0000NonZero" (r -512 496 "immediate must be a multiple of 16 bytes and non-zero in the range")
+       "InvalidSImm11" (r -1024 1023) "InvalidBareSImm11Lsb0" (mul 2 -1024 1022) "InvalidUImm10" (r 0 1023)
+       "InvalidUImm11" (r 0 2047) "InvalidUImm14Lsb00" (mul 4 0 16380) "InvalidUImm16NonZero" (r 1 65535)
+       "InvalidSImm12" (r -2048 2047)
+       "InvalidSImm12LO" (r -2048 2047 "operand must be a symbol with %lo/%pcrel_lo/%tprel_lo specifier or an integer in the range")
+       "InvalidBareSImm12Lsb0" (mul 2 -2048 2046) "InvalidSImm12Lsb00000" (mul 32 -2048 2016)
+       "InvalidBareSImm13Lsb0" (mul 2 -4096 4094) "InvalidSImm16" (r -32768 32767)
+       "InvalidSImm16NonZero" (r -32768 32767 "immediate must be non-zero in the range")
+       "InvalidSImm20LI" (r -524288 524287 "operand must be a symbol with a %qc.abs20 specifier or an integer in the range")
+       "InvalidUImm20LUI" (r 0 1048575 "operand must be a symbol with %hi/%tprel_hi specifier or an integer in the range")
+       "InvalidUImm20" (r 0 1048575)
+       "InvalidUImm20AUIPC" (r 0 1048575 "operand must be a symbol with a %pcrel_hi/%got_pcrel_hi/%tls_ie_pcrel_hi/%tls_gd_pcrel_hi specifier or an integer in the range")
+       "InvalidBareSImm21Lsb0" (mul 2 -1048576 1048574)
+       "InvalidCSRSystemRegister" (r 0 4095 "operand must be a valid system register name or an integer in the range")
+       "InvalidImm5Zibi" (r -1 31 "immediate must be non-zero in the range")
+       "InvalidVTypeI" vtype-msg
+       "InvalidSImm5Plus1" (r -15 16 "immediate must be in the range")
+       "InvalidSImm18" (r -131072 131071) "InvalidSImm18Lsb0" (mul 2 -131072 131070) "InvalidSImm19Lsb00" (mul 4 -262144 262140)
+       "InvalidSImm20Lsb000" (mul 8 -524288 524280) "InvalidSImm26" (r -33554432 33554431)
+       ("InvalidBareSymbolQC_E_LI" "InvalidBareSImm32") (r -2147483648 4294967295)
+       "InvalidBareSImm32Lsb0" (r -2147483648 2147483646 "operand must be a multiple of 2 bytes in the range")
+       "InvalidRnumArg" (r 0 10)
+       "InvalidStackAdj" "stack adjustment is invalid for this instruction and register list"
+       "InvalidYBNDSWImm" "immediate must be an integer in the range [1, 255], a multiple of 8 in the range [256, 504], or a multiple of 16 in the range [512, 4096]"
+       "InvalidUImm7EqXLen" (str "immediate must be an integer equal to XLEN (" (if rv "64" "32") ")")
+       nil)
+     diag-string)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; parseInstruction: the operand forms into the parsed operands, each position's custom parsers first (MatchOperandParserImpl
+;; with ParseForAllFeatures: the parsers of the classes the mnemonic's matchables have at that operand index, in their order)
+
+(def insn-opcodes
+  "RISCVInsnOpcode's names (RISCVInstrFormats.td's RISCVOpcode records)."
+  {"LOAD" 3 "LOAD_FP" 7 "CUSTOM_0" 11 "MISC_MEM" 15 "OP_IMM" 19 "AUIPC" 23 "OP_IMM_32" 27 "STORE" 35 "STORE_FP" 39
+   "CUSTOM_1" 43 "AMO" 47 "OP" 51 "LUI" 55 "OP_32" 59 "MADD" 67 "MSUB" 71 "NMSUB" 75 "NMADD" 79 "OP_FP" 83 "OP_V" 87
+   "CUSTOM_2" 91 "BRANCH" 99 "JALR" 103 "JAL" 111 "SYSTEM" 115 "OP_VE" 119 "CUSTOM_3" 123})
+
+(defn- leftmost [x] (if (and (seq? x) (#{'+ '- '* '/ '% '<< '>> '| '& 'xor '== '!= '< '<= '> '>= '&& '|| 'ornot} (first x)) (= 3 (count x)))
+                      (leftmost (second x)) x))
+
+(defn- regform-ok?
+  "A register form names a register under the state (RVE: x16-x31 are not registers, matchRegisterNameHelper)."
+  [st x]
+  (let [[k n] (form-reg x)]
+    (and k (not (and (= k :x) (>= (long n) 16) (has? st "FeatureStdExtE"))))))
+
+(defn- as-sym [x] (if (= 'reg (head x)) (symbol (reg-text x)) x))
+
+(defn- custom
+  "Parser `p` on the operand forms `xs` (`prev` the operands parsed so far): [OPERANDS REST] or nil (NoMatch); throws on
+  ParseStatus::Failure."
+  [st ^String p xs prev]
+  (let [x (first xs) last? (empty? (rest xs)) one (fn [o] (when o [[o] (rest xs)]))
+        reg (fn [x] (when (and (= 'reg (head x)) (regform-ok? st x)) (form-reg x)))]
+    (case p
+      "parseCSRSystemRegister" (one (parse-csr st x))
+      "parseFRMArg" (let [s (ident x)]
+                      (if (and s (symbol? x) (contains? frm-names s))
+                        (one {:k :frm :v (frm-names s)})
+                        (refuse :parse "operand must be a valid floating point rounding mode mnemonic")))
+      "parseFenceArg" (one (parse-fence x))
+      "parseVTypeI" (when-let [[o _] (parse-vtype st xs)] [[o] nil])
+      "parseMaskReg" (cond (and (= 'mask (head x)) (= [:v 0] (form-reg (second x)))) (one (regop [:v 0]))
+                           (reg x) (refuse :parse "expected '.t' suffix")
+                           :else nil)
+      "parseRegList" (when (= 'rlist (head x)) (one (parse-rlist st x false)))
+      "parseRegListS0" (when (= 'rlist (head x)) (one (parse-rlist st x true)))
+      "parseZcmpStackAdj" (one (parse-stackadj st x (peek prev) false))
+      "parseZcmpNegStackAdj" (one (parse-stackadj st x (peek prev) true))
+      "parseCallSymbol" (cond (not last?) nil
+                              (and (= 'at (head x)) (= 3 (count x)))
+                              (if (= "plt" (str (nth x 2))) (one (expr-op (second x) "call_plt"))
+                                  (refuse :parse "@ (except the deprecated/ignored @plt) is disallowed"))
+                              (or (symbol? x) (= 'sym (head x)) (reg x)) (one (expr-op (as-sym x) "call_plt"))
+                              :else nil)
+      "parseBareSymbol" (let [l (leftmost x)]
+                          (when (or (symbol? l) (= 'sym (head l)) (= 'reg (head l)))
+                            (let [n (ident l) v (get *symbols* n)]
+                              (when-not (and (some? v) (not (or (symbol? v) (= 'sym (head v)))))
+                                (one (expr-op (as-sym x)))))))
+      "parsePseudoJumpSymbol" (let [e (as-sym x)]
+                                (if (or (symbol? e) (#{'sym 'local} (head e)))
+                                  (one (expr-op e "call_plt"))
+                                  (refuse :parse "operand must be a valid jump target")))
+      "parseJALOffset" (cond (and (= 'reg (head x)) (not last?)) nil
+                             (= 'mem (head x)) nil
+                             (= 'reg (head x)) (one (expr-op (as-sym x)))
+                             :else (one (expr-op x)))
+      "parseOperandWithSpecifier" (if (= 'pct (head x)) (one (expr-op x)) (refuse :parse "expected '%' relocation specifier"))
+      "parseGPRAsFPR" (when (reg x) (one {:k :reg :r (reg x) :as-fpr? (not (has? st "FeatureStdExtF"))}))
+      "parseGPRAsFPR64" (when (and (rv64? st) (not (has? st "FeatureStdExtF")) (reg x))
+                          (one {:k :reg :r (reg x) :as-fpr? true}))
+      "parseGPRPairAsFPR64" (when (and (not (rv64? st)) (not (has? st "FeatureStdExtF")) (= :x (first (reg x))))
+                              (let [n (second (reg x))]
+                                (if (odd? n)
+                                  (when (has? st "FeatureStdExtZfinx")
+                                    (refuse :parse "double precision floating point operands must use even numbered X register"))
+                                  (one {:k :reg :r [:xp n] :as-fpr? true}))))
+      ("parseGPRPair<false>" "parseGPRPair<true>")
+      (when (and (or (= p "parseGPRPair<true>") (not (rv64? st))) (= :x (first (reg x))))
+        (let [n (second (reg x))]
+          (if (odd? n) (refuse :parse "register must be even") (one (regop [:xp n])))))
+      "parseZeroOffsetMemOp" (cond (and (= 'mem (head x)) (nil? (:index (second x))))
+                                   (let [{:keys [base disp]} (second x)]
+                                     (cond (nil? disp) (one (regop (form-reg base)))
+                                           (not (and (integer? disp) (>= disp 0))) (refuse :parse "expected '(' or optional integer offset")
+                                           (not= 0 disp) (refuse :parse "optional integer offset must be 0")
+                                           :else (one (regop (form-reg base)))))
+                                   :else (refuse :parse "expected '(' or optional integer offset"))
+      "parseFPImm" (one (parse-fpimm x))
+      "parseInsnDirectiveOpcode" (let [n (ident x)]
+                                   (cond (and (symbol? x) (insn-opcodes n)) (one (expr-op (insn-opcodes n)))
+                                         (and (not (symbol? x)) (not= 'pct (head x)) (when-let [v (ev x)] (uint-n? 7 v))) (one (expr-op x))
+                                         (or (symbol? x) (integer? x) (seq? x))
+                                         (refuse :parse (range-msg 0 127 "opcode must be a valid opcode name or an immediate in the range"))
+                                         :else nil))
+      "parseInsnCDirectiveOpcode" (let [n (ident x)]
+                                    (cond (and (symbol? x) (#{"C0" "C1" "C2"} n)) (one (expr-op (Long/parseLong (subs n 1))))
+                                          (and (not (symbol? x)) (not= 'pct (head x)) (when-let [v (ev x)] (<= 0 v 2))) (one (expr-op x))
+                                          :else (refuse :parse (range-msg 0 2 "opcode must be a valid opcode name or an immediate in the range"))))
+      "parseVScaleReg" (let [s (ident x)]
+                         (when (and s (symbol? x))
+                           (if-let [[_ r] (re-matches #"(.*)\.scale" s)]
+                             (when (= r "v0") (one (regop [:v 0])))
+                             (refuse :parse "expected '.scale' suffix"))))
+      "parseTileLambda" (let [s (ident x)]
+                          (when (and s (symbol? x) (re-matches #"[Ll].*" s))
+                            (let [n (subs s 1) l (when (re-matches #"\d+" n) (Long/parseLong n))]
+                              (if (and l (pos? l) (zero? (bit-and l (dec l))) (< l 128))
+                                (one (expr-op (inc (Long/numberOfTrailingZeros l))))
+                                (refuse :parse "operand must be L1, L2, L4, L8, L16, L32, or L64")))))
+      "parseRegReg" (when (and (= 'mem (head x)) (:index (second x)))
+                      (one {:k :regreg :base (form-reg (:base (second x))) :off (form-reg (:index (second x)))}))
+      nil)))
+
+(defn parse-operands
+  "The parsed operand vector of `mn`'s operand forms `xs` (Operands without the mnemonic token)."
+  [st mn xs]
+  (let [ms (get @matchables mn)]
+    (loop [xs (seq xs) out []]
+      (if-not xs
+        out
+        (let [i (count out)
+              ps (distinct (keep (fn [m] (let [[k _ c] (get (:items m) i)] (when (= k :op) (:parser c)))) ms))
+              r (some #(custom st % xs out) ps)]
+          (if r
+            (recur (seq (second r)) (into out (first r)))
+            (let [x (first xs)
+                  x (if (and (= 'reg (head x)) (not (regform-ok? st x))) (as-sym x) x)]
+              (recur (next xs) (into out (generic x))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the match (MatchInstructionImpl with ReportMultipleNearMisses)
+
+(defn- reg-in-class? [r rc]
+  (let [ms (@rc-members rc)
+        [k n] r]
+    (or (contains? ms r)
+        (and (= k :v) (or (contains? ms [:vm2 n]) (contains? ms [:vm4 n]) (contains? ms [:vm8 n]))))))
+
+(defn validate
+  "validateOperandClass (with validateTargetOperandClass): :ok, [:diag NAME STRING] or :invalid."
+  [st op cls]
+  (case (:kind cls)
+    :token (if (and (= :token (:k op)) (= (:t op) (:t cls))) :ok :invalid)
+    :reg (cond (and (= :reg (:k op)) (:r op) (reg-in-class? (:r op) (:rc cls))) :ok
+               (= :reg (:k op)) (let [{:keys [diag diag-string]} ((:regclasses @table) (:rc cls))]
+                                  (if (or diag diag-string) [:diag diag diag-string] :invalid))
+               :else :invalid)
+    :user (cond (pred? st (:pred cls) op) :ok
+                (and (= "GPRF64AsFPR" (:id cls)) (= :reg (:k op)) (= :x (first (:r op)))
+                     (has? st "FeatureStdExtZdinx") (not (rv64? st))) :ok
+                (:diag cls) [:diag (:diag cls) (:diag-string cls)]
+                :else :invalid)))
+
+(defn- optional? [cls] (:optional cls))
+
+(defn match-one
+  "One matchable against the parsed operands: {:ok BINDINGS} (template operand name -> operand, :default for an optional one
+  left out), {:near NEARMISS}, or :multi (more than one thing wrong)."
+  [st m ops]
+  (let [items (:items m) n (count ops)]
+    (loop [fi 0 ai 0 binds {} near nil]
+      (cond
+        (= fi (count items))
+        (let [near (if (< ai n)
+                     (if near :multi {:kind :operand :idx ai :class :extra})
+                     near)]
+          (if (= near :multi)
+            :multi
+            (let [missing (remove #(pred-holds? (:features st) %) (:preds m))
+                  fnear (when (seq missing) {:kind :feature :preds (vec missing)})]
+              (cond (and near fnear) :multi
+                    near {:near near}
+                    fnear {:near fnear}
+                    :else {:ok binds}))))
+
+        (>= ai n)
+        (let [[k nm cls] (items fi)]
+          (if (optional? cls)
+            (recur (inc fi) ai (assoc binds nm :default) near)
+            (if near :multi {:near {:kind :too-few}})))
+
+        :else
+        (let [[k nm cls] (items fi)
+              op (ops ai)
+              d (validate st op cls)]
+          (cond
+            (= d :ok) (recur (inc fi) (inc ai) (if (= k :op) (assoc binds nm op) binds) near)
+            (optional? cls) (recur (inc fi) ai (assoc binds nm :default) near)
+            near :multi
+            :else (recur (inc fi) (inc ai) binds
+                         {:kind :operand :idx ai :class cls :diag (when (vector? d) (second d)) :diag-string (when (vector? d) (nth d 2))})))))))
+
+(defn- pred-order [preds]
+  (concat (remove #{"IsRV64" "IsRV32"} preds) (filter #{"IsRV64" "IsRV32"} preds)))
+
+(defn near-miss-messages
+  "FilterNearMisses: the messages of the near misses, in order."
+  [st nears]
+  (loop [xs nears seen-ops [] seen-feat #{} too-few false extra false out []]
+    (if-let [x (first xs)]
+      (case (:kind x)
+        :operand
+        (if (= :extra (:class x))
+          (if extra (recur (rest xs) seen-ops seen-feat too-few extra out)
+              (recur (rest xs) seen-ops seen-feat too-few true (conj out "unexpected extra operand for instruction")))
+          (let [msg (diag-message st (:diag x) (:diag-string x))
+                cls (when msg (:class x))
+                dup (some (fn [[i c]] (and (= i (:idx x))
+                                           (if (or (nil? cls) (nil? c)) (= c cls) (subclass? cls c))))
+                          seen-ops)]
+            (if dup
+              (recur (rest xs) seen-ops seen-feat too-few extra out)
+              (recur (rest xs) (conj seen-ops [(:idx x) cls]) seen-feat too-few extra
+                     (conj out (or msg "invalid operand for instruction"))))))
+        :feature
+        (let [ps (set (:preds x))]
+          (if (seen-feat ps)
+            (recur (rest xs) seen-ops seen-feat too-few extra out)
+            (recur (rest xs) seen-ops (conj seen-feat ps) too-few extra
+                   (conj out (str "instruction requires the following: "
+                                  (str/join ", " (map #(:name ((:preds @table) %)) (pred-order (:preds x)))))))))
+        :too-few
+        (if too-few (recur (rest xs) seen-ops seen-feat too-few extra out)
+            (recur (rest xs) seen-ops seen-feat true extra (conj out "too few operands for instruction"))))
+      out)))
+
+(defn match
+  "[MATCHABLE BINDINGS] for the first matchable of `mn` the operands match, or throws LLVM's error (the near misses' report)."
+  [st mn ops]
+  (let [ms (get @matchables mn)]
+    (when (empty? ms) (refuse :mnemonic "unrecognized instruction mnemonic"))
+    (loop [ms ms nears []]
+      (if-let [m (first ms)]
+        (let [r (match-one st m ops)]
+          (cond (map? r) (if (:ok r) [m (:ok r)] (recur (rest ms) (conj nears (:near r))))
+                :else (recur (rest ms) nears)))
+        (let [msgs (near-miss-messages st nears)]
+          (case (count msgs)
+            0 (refuse :operand "invalid instruction")
+            1 (refuse (if (str/starts-with? (first msgs) "instruction requires") :feature :operand) (first msgs))
+            (refuse :operand "invalid instruction, any one of the following would fix this:" {:asm/notes msgs})))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the MCInst: {:op NAME :v {OPERAND VALUE}}, VALUE {:reg [KIND N]} ({:reg nil} NoRegister), {:imm N} or {:expr OPERAND}
+
+(defn- render
+  "The class's render method: the MCOperand of a parsed operand (or of an optional one left out, :default)."
+  [st op cls]
+  (if (= :default op)
+    (case (:default cls)
+      "defaultFRMArgOp" {:imm 7}
+      "defaultFRMArgLegacyOp" {:imm 0}
+      "defaultMaskRegOp" {:reg nil}
+      "defaultSMTVType" {:imm 1}
+      {:imm 0})
+    (case (:k op)
+      :reg {:reg (:r op)}
+      :expr (if-let [c (:c op)]
+              (if-let [[_ n] (re-matches #"addSExtImmOperands<(\d+)>" (str (:render cls)))]
+                {:imm (sext (Long/parseLong n) c)}
+                {:imm (fix32 st c)})
+              {:expr op})
+      :fpimm {:imm (load-fp-imm (:bits op))}
+      :regreg {:reg (:base op) :off (:off op)}
+      {:imm (:v op)})))
+
+(defn- fill-ties [name vals]
+  (reduce (fn [vals [later earlier]] (if (contains? vals earlier) (assoc vals later (vals earlier)) vals))
+          vals (ties (insn-rec name))))
+
+(defn arg-value
+  "A dag argument's value: [:reg R] a register, [:imm V] an immediate, [:op TYPE NAME] the binding of NAME."
+  [[k v nm] bound]
+  (case k
+    :reg {:reg (reg-key v)}
+    :imm {:imm v}
+    :op (if (= v "zero_reg") {:reg nil} (bound nm))
+    nil))
+
+(defn build
+  "The MCInst a match makes."
+  [st m binds]
+  (let [classes (into {} (keep (fn [[k nm c]] (when (= k :op) [nm c])) (:items m)))
+        bound (into {} (for [[nm op] binds] [nm (render st op (classes nm))]))
+        name (:name m)
+        vals (if-let [a (:alias m)]
+               (into {} (map (fn [[on] arg] [on (arg-value arg bound)]) (dag-ops name) (:args a)))
+               bound)]
+    {:op name :v (fill-ties name vals) :ops binds}))
+
+(defn mc
+  "An MCInst of `name` from its operands in MCInst order (the instruction's operands less the later tied ones)."
+  [name & vals]
+  {:op name :v (fill-ties name (into {} (map (fn [[on] v] [on v]) (dag-ops name) vals)))})
+
+(defn- reg-of [v] (:reg v))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; validateInstruction and processInstruction
+
+(defn validate-insn [st {:keys [op v] :as inst}]
+  (case op
+    ("PseudoVMSGEU_VX_M_T" "PseudoVMSGE_VX_M_T")
+    (when (= (reg-of (v "vd")) (reg-of (v "scratch")))
+      (refuse :validate "the temporary vector register cannot be the same as the destination register"))
+    ("PseudoVMSGEU_VX_M" "PseudoVMSGE_VX_M")
+    (when (and (= [:v 0] (reg-of (v "vd"))) (= [:v 0] (reg-of (v "vm"))))
+      (refuse :validate "the destination vector register cannot overlap the mask register unless a temporary register is provided"))
+    ("CM_MVSA01" "QC_CM_MVSA01")
+    (when (= (reg-of (v "rs1")) (reg-of (v "rs2"))) (refuse :validate "rs1 and rs2 must be different"))
+    ("TH_LDD" "TH_LWUD" "TH_LWD")
+    (let [a (reg-of (v "rd1")) b (reg-of (v "rd2")) c (reg-of (v "rs1"))]
+      (when (or (= c a) (= c b) (= a b)) (refuse :validate "rs1, rd1, and rd2 cannot overlap")))
+    nil)
+  inst)
+
+(def ^:private pcrel-counter (atom 0))
+
+(defn- sym-expr
+  "An expression operand of `e` (a form) under the specifier `spec`."
+  [e spec]
+  {:expr (assoc (expr-op e) :spec spec :c nil :bare? false)})
+
+(defn- auipc-pair
+  "emitAuipcInstPair: AUIPC tmp, %VKHI(sym); OP dest, tmp, %pcrel_lo(label) (OP's MCInst order: a load's rd rs1 imm, a
+  store's rs2 rs1 imm, ADDI's rd rs1 imm)."
+  [dest tmp sym-op vkhi second-op]
+  (let [label (symbol (str ".Lpcrel_hi" (swap! pcrel-counter inc)))]
+    [(mc "AUIPC" {:reg tmp} {:expr (assoc sym-op :spec vkhi :c nil :bare? false)})
+     (mc second-op {:reg dest} {:reg tmp} (sym-expr label "pcrel_lo"))]))
+
+(defn process
+  "processInstruction: the MCInsts a matched one emits (each then compressed by emitToStreamer)."
+  [st {:keys [op v] :as inst}]
+  (let [has (fn [f] (has? st f))
+        sym (fn [k] (:expr (v k)))
+        ldst (fn [opc tmp?]
+               (let [[dest tmp s] (if tmp?
+                                    (let [[[t] [d] [a]] (map (fn [x] x) (insn-ops (insn-rec op)))]
+                                      [(reg-of (v d)) (reg-of (v t)) (sym a)])
+                                    (let [[[d] [a]] (insn-ops (insn-rec op))] [(reg-of (v d)) (reg-of (v d)) (sym a)]))
+                     tmp (if (= :xp (first tmp)) [:x (second tmp)] tmp)]
+                 (auipc-pair dest tmp s "pcrel_hi" opc)))]
+    (case op
+      "PseudoC_ADDI_NOP" (if (zero? (long (:imm (v "imm")))) [(mc "C_NOP")] [(mc "C_NOP_HINT" (v "imm"))])
+      "PACK" (if (and (= [:x 0] (reg-of (v "rs2"))) (not (rv64? st))) [(mc "ZEXT_H_RV32" (v "rd") (v "rs1"))] [inst])
+      "PACKW" (if (= [:x 0] (reg-of (v "rs2"))) [(mc "ZEXT_H_RV64" (v "rd") (v "rs1"))] [inst])
+      ("PseudoLI" "PseudoLAImm" "PseudoLLAImm")
+      (let [rd (reg-of (v "rd")) x (v "imm")]
+        (if (:expr x)
+          [(mc "ADDI" {:reg rd} {:reg [:x 0]} x)]
+          (let [imm (long (:imm x)) imm (if (rv64? st) imm (sext 32 imm))]
+            (for [[o args] (matint/mc-seq imm has rd)]
+              (apply mc o (map (fn [[k a]] (if (= k :reg) {:reg a} {:imm a})) args))))))
+      "PseudoLLA" (let [d (reg-of (v "dst"))]
+                    (if (and (not (rv64? st)) (has "FeatureVendorXqcili"))
+                      [(mc "QC_E_LI" {:reg d} {:expr (sym "src")})]
+                      (auipc-pair d d (sym "src") "pcrel_hi" "ADDI")))
+      "PseudoLGA" (let [d (reg-of (v "dst"))] (auipc-pair d d (sym "src") "got_pcrel_hi" (if (rv64? st) "LD" "LW")))
+      "PseudoLA" (let [d (reg-of (v "dst"))]
+                   (if (:pic st)
+                     (auipc-pair d d (sym "src") "got_pcrel_hi" (if (rv64? st) "LD" "LW"))
+                     (if (and (not (rv64? st)) (has "FeatureVendorXqcili"))
+                       [(mc "QC_E_LI" {:reg d} {:expr (sym "src")})]
+                       (auipc-pair d d (sym "src") "pcrel_hi" "ADDI"))))
+      "PseudoLA_TLS_IE" (let [d (reg-of (v "dst"))] (auipc-pair d d (sym "src") "tls_ie_pcrel_hi" (if (rv64? st) "LD" "LW")))
+      "PseudoLA_TLS_GD" (let [d (reg-of (v "dst"))] (auipc-pair d d (sym "src") "tls_gd_pcrel_hi" "ADDI"))
+      "PseudoLB" (ldst "LB" false) "PseudoLBU" (ldst "LBU" false) "PseudoLH" (ldst "LH" false) "PseudoLHU" (ldst "LHU" false)
+      "PseudoLW" (ldst "LW" false) "PseudoLWU" (ldst "LWU" false) "PseudoLD" (ldst "LD" false) "PseudoLD_RV32" (ldst "LD_RV32" false)
+      "PseudoFLH" (ldst "FLH" true) "PseudoFLW" (ldst "FLW" true) "PseudoFLD" (ldst "FLD" true) "PseudoFLQ" (ldst "FLQ" true)
+      "PseudoSB" (ldst "SB" true) "PseudoSH" (ldst "SH" true) "PseudoSW" (ldst "SW" true) "PseudoSD" (ldst "SD" true)
+      "PseudoSD_RV32" (ldst "SD_RV32" true)
+      "PseudoFSH" (ldst "FSH" true) "PseudoFSW" (ldst "FSW" true) "PseudoFSD" (ldst "FSD" true) "PseudoFSQ" (ldst "FSQ" true)
+      "PseudoAddTPRel" (if (not= [:x 4] (reg-of (v "rs2")))
+                         (refuse :validate "the second input operand must be tp/x4 when using %tprel_add specifier")
+                         [inst])
+      "PseudoTLSDESCCall" (if (not= [:x 5] (reg-of (v "rd")))
+                            (refuse :validate "the output operand must be t0/x5 when using %tlsdesc_call specifier")
+                            [inst])
+      ("PseudoSEXT_B" "PseudoSEXT_H" "PseudoZEXT_H" "PseudoZEXT_W")
+      (let [w ({"PseudoSEXT_B" 8 "PseudoSEXT_H" 16 "PseudoZEXT_H" 16 "PseudoZEXT_W" 32} op)
+            sh (- (if (rv64? st) 64 32) w)
+            rd (v "rd")]
+        [(mc "SLLI" rd (v "rs") {:imm sh}) (mc (if (str/starts-with? op "PseudoS") "SRAI" "SRLI") rd rd {:imm sh})])
+      ("PseudoVMSGEU_VX_M" "PseudoVMSGEU_VX_M_T" "PseudoVMSGE_VX_M" "PseudoVMSGE_VX_M_T")
+      (let [o (if (str/includes? op "GEU") "VMSLTU_VX" "VMSLT_VX")
+            vd (v "vd") vs2 (v "vs2") rs1 (v "rs1") vm (v "vm") sc (v "scratch") v0 {:reg [:v 0]} none {:reg nil}]
+        (cond
+          (and (nil? sc) (nil? (reg-of vm))) [(mc o vd vs2 rs1 none) (mc "VMNAND_MM" vd vd vd)]
+          (nil? sc) [(mc o vd vs2 rs1 vm) (mc "VMXOR_MM" vd vd v0)]
+          (= [:v 0] (reg-of vd)) [(mc o sc vs2 rs1 none) (mc "VMANDN_MM" vd vd sc)]
+          :else [(mc o sc vs2 rs1 none) (mc "VMANDN_MM" sc v0 sc) (mc "VMANDN_MM" vd vd v0) (mc "VMOR_MM" vd sc vd)]))
+      ("PseudoVMSGE_VI" "PseudoVMSLT_VI")
+      [(mc (if (= op "PseudoVMSGE_VI") "VMSGT_VI" "VMSLE_VI") (v "vd") (v "vs2") {:imm (dec (long (:imm (v "imm"))))} (v "vm"))]
+      ("PseudoVMSGEU_VI" "PseudoVMSLTU_VI")
+      (let [imm (long (:imm (v "imm")))]
+        (if (zero? imm)
+          [(mc (if (= op "PseudoVMSGEU_VI") "VMSEQ_VV" "VMSNE_VV") (v "vd") (v "vs2") (v "vs2") (v "vm"))]
+          [(mc (if (= op "PseudoVMSGEU_VI") "VMSGTU_VI" "VMSLEU_VI") (v "vd") (v "vs2") {:imm (dec imm)} (v "vm"))]))
+      [inst])))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; compression (RISCVRVC::compress, the CompressPats in the .td's order) with the MCOperandPredicates of the operand types
+
+(defn- imm-val [x] (:imm x))
+(defn- bare-sym? [x] (boolean (:bare? (:expr x))))
+
+(defn mc-operand-pred?
+  "The operand type `ty`'s MCOperandPredicate on the MCOperand `x` (RISCVInstrInfo.td, ...C.td, ...Zc.td)."
+  [st ty x]
+  (let [c (imm-val x)
+        k (fn [f] (and (some? c) (boolean (f (long c)))))
+        ks (fn [f] (if (some? c) (boolean (f (long c))) (bare-sym? x)))
+        rv (rv64? st)]
+    (case ty
+      "uimmlog2xlennonzero" (k #(and (not= 0 %) (uint-n? (if rv 6 5) %)))
+      "uimmlog2xlen" (k #(uint-n? (if rv 6 5) %))
+      "simm6" (ks #(int-n? 6 %))
+      "simm6nonzero" (ks #(and (not= 0 %) (int-n? 6 %)))
+      "simm5nonzero" (k #(and (not= 0 %) (int-n? 5 %)))
+      "c_lui_imm" (k #(and (not= 0 %) (or (uint-n? 5 %) (<= 0xfffe0 % 0xfffff))))
+      "bare_simm9_lsb0" (ks #(shifted-int? 8 1 %))
+      "bare_simm12_lsb0" (ks #(shifted-int? 11 1 %))
+      "bare_simm13_lsb0" (ks #(shifted-int? 12 1 %))
+      "simm21_lsb0_jal" (ks #(shifted-int? 20 1 %))
+      "simm12_lo" (ks #(int-n? 12 %))
+      "uimm20_lui" (ks #(uint-n? 20 %))
+      "uimm10_lsb00nonzero" (k #(and (shifted-uint? 8 2 %) (not= 0 %)))
+      "simm10_lsb0000nonzero" (k #(and (shifted-int? 6 4 %) (not= 0 %)))
+      "uimm5nonzero" (k #(and (not= 0 %) (uint-n? 5 %)))
+      "uimm5slist" (k #{0 1 2 4 8 15 16 31})
+      "uimm5ge6_plus1" (k #(and (>= % 6) (uint-n? 5 (dec %))))
+      "simm20_li" (ks #(int-n? 20 %))
+      (cond
+        (re-matches #"uimm(\d+)_lsb(0+)" ty) (let [[_ n z] (re-matches #"uimm(\d+)_lsb(0+)" ty) n (Long/parseLong n) z (count z)]
+                                               (k #(shifted-uint? (- n z) z %)))
+        (re-matches #"uimm(\d+)" ty) (k #(uint-n? (Long/parseLong (second (re-matches #"uimm(\d+)" ty))) %))
+        (re-matches #"simm(\d+)" ty) (k #(int-n? (Long/parseLong (second (re-matches #"simm(\d+)" ty))) %))
+        :else false))))
+
+(def compress-by-input
+  (delay (group-by (comp first :input) (:compress @table))))
+
+(defn- type-rc [ty]
+  (let [o ((:operands @table) ty)]
+    (cond (and o (:rc o)) (:rc o)
+          ((:regclasses @table) ty) ty
+          :else nil)))
+
+(defn compress
+  "The compressed MCInst of `inst` under the features, or nil."
+  [st inst]
+  (some
+   (fn [{[iop iargs] :input [oop oargs] :output preds :preds}]
+     (when (every? #(pred-holds? (:features st) %) preds)
+       (let [vals (map (fn [[on] _] ((:v inst) on)) (dag-ops iop) iargs)
+             bound (reduce
+                    (fn [b [[k a nm] x]]
+                      (if (nil? b)
+                        nil
+                        (case k
+                          :reg (when (= (reg-key a) (reg-of x)) b)
+                          :imm (when (= a (imm-val x)) b)
+                          :op (let [ok (if-let [rc (type-rc a)]
+                                         (and (reg-of x) (reg-in-class? (reg-of x) rc))
+                                         (mc-operand-pred? st a x))]
+                                (when ok
+                                  (if (contains? b nm)
+                                    (when (= (b nm) x) b)
+                                    (assoc b nm x))))
+                          nil)))
+                    {} (map vector iargs vals))]
+         (when bound
+           {:op oop :v (fill-ties oop (into {} (map (fn [[on] arg] [on (arg-value arg bound)]) (dag-ops oop) oargs)))}))))
+   (@compress-by-input (:op inst))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the encoding (RISCVMCCodeEmitter): Inst's fixed bits and each operand field through its EncoderMethod
+
+(defn- hw [r] (when r (let [[k n] r] (if (= k :r) (@reg-hw n) n))))
+
+(defn- field-value
+  "[VALUE KNOWN?] of an operand through the encoder method `em`."
+  [em x]
+  (cond
+    (contains? x :reg) (case em "getVMaskReg" [(if (nil? (:reg x)) 1 0) true] [(or (hw (:reg x)) 0) true])
+    (contains? x :imm) (let [v (long (:imm x))]
+                         [(case em
+                            "getImmOpValueMinus1" (dec v)
+                            "getImmOpValueSlist" ({0 0 1 1 2 2 4 3 8 4 16 5 15 6 31 7} v 0)
+                            "getImmOpValueZibi" (if (= v -1) 0 v)
+                            "getYBNDSWImmOpValue" (cond (= v 4096) 0 (<= 1 v 255) v
+                                                        (<= 256 v 504) (let [m (quot (- v 256) 8)] (bit-or 256 (bit-shift-left (bit-and m 1) 4) (bit-shift-right m 1)))
+                                                        :else (bit-or 256 (bit-shift-right v 4)))
+                            (if-let [[_ n] (re-matches #"getImmOpValueAsrN<(\d+)>" (str em))]
+                              (bit-shift-right v (Long/parseLong n))
+                              v))
+                          true])
+    :else [0 false]))
+
+(defn encode-mc
+  "{:insn NAME :size BYTES :word W :known K} of an MCInst of a real instruction."
+  [{:keys [op v]}]
+  (let [m ((:insns @table) op)
+        _ (when-not (:enc m) (refuse :encode (str "no encoding for " op)))
+        [mask value runs] (:enc m)
+        size (long (:size m))
+        types (into {} (insn-ops m))
+        [w k] (reduce (fn [[w k] [field flo ilo width]]
+                        (let [x (v field)
+                              em (:encoder ((:operands @table) (types field)))
+                              [fv known?] (if x (field-value em x) [0 false])
+                              fm (dec (bit-shift-left 1 width))
+                              bits (bit-shift-left (bit-and (bit-shift-right (long fv) flo) fm) ilo)]
+                          [(bit-or w bits) (if known? (bit-or k (bit-shift-left fm ilo)) k)]))
+                      [(long value) (long mask)] runs)]
+    {:insn op :size size :word w :known k}))
+
+(defn- tail-reg [st] (if (has? st "FeatureStdExtZicfilp") [:x 7] [:x 6]))
+
+(defn encode
+  "The bytes of an emitted MCInst (the encoder's own expansions: call, tail, jump, tprel_add, tlsdesc_call): a vector of
+  {:insn :size :word :known}, one entry an instruction (a call's AUIPC and JALR one 8-byte entry, as -show-encoding prints)."
+  [st {:keys [op v] :as inst}]
+  (case op
+    ("PseudoCALL" "PseudoTAIL" "PseudoCALLReg" "PseudoJump")
+    (let [[func ra] (case op
+                      "PseudoTAIL" [(v "dst") (tail-reg st)]
+                      "PseudoCALLReg" [(v "func") (reg-of (v "rd"))]
+                      "PseudoCALL" [(v "func") [:x 1]]
+                      "PseudoJump" [(v "target") (reg-of (v "rd"))])
+          a (encode-mc (mc "AUIPC" {:reg ra} func))
+          j (encode-mc (if (#{"PseudoTAIL" "PseudoJump"} op)
+                         (mc "JALR" {:reg [:x 0]} {:reg ra} {:imm 0})
+                         (mc "JALR" {:reg ra} {:reg ra} {:imm 0})))]
+      [{:insn op :size 8 :word (bit-or (:word a) (bit-shift-left (:word j) 32))
+        :known (bit-or (:known a) (bit-shift-left (:known j) 32))}])
+    "PseudoAddTPRel" [(assoc (encode-mc (mc "ADD" (v "rd") (v "rs1") (v "rs2"))) :insn op)]
+    "PseudoTLSDESCCall" [(assoc (encode-mc (mc "JALR" (v "rd") (v "rs1") (v "imm12"))) :insn op)]
+    [(encode-mc inst)]))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; one statement
+
+(defn mnemonic-of [form]
+  (let [h (first form)]
+    (when (symbol? h) (let [m (str/lower-case (str h))] (get mnemonic-aliases m m)))))
+
+(defn insn-form
+  "`.insn FORMAT ...` as the instruction `.insn_FORMAT ...` (parseDirectiveInsn)."
+  [form]
+  (let [[_ fmt & ops] form] (apply list (symbol (str ".insn_" (name fmt))) ops)))
+
+(defn- raw-insn
+  "`.insn [LENGTH,] VALUE` (parseDirectiveInsn's second form)."
+  [st [_ & args]]
+  (let [[len val] (if (= 2 (count args)) [(ev (first args)) (ev (second args))] [nil (ev (first args))])
+        val (long (or val 0))
+        derived (if (= 3 (bit-and val 3)) 4 2)]
+    (when (and len (or (zero? len) (odd? len))) (refuse :directive "instruction lengths must be a non-zero multiple of two"))
+    (when (and len (> len 8)) (refuse :directive "instruction lengths over 64 bits are not supported"))
+    (when (and len (<= len 4) (not= len derived)) (refuse :directive "instruction length does not match the encoding"))
+    (when-not (if (= len 8) true (uint-n? (* 8 (or len derived)) val))
+      (refuse :directive "encoding value does not fit into instruction"))
+    (when (and (= 2 derived) (not (has? st "FeatureStdExtZca"))) (refuse :directive "compressed instructions are not allowed"))
+    [{:insn (str "Insn" (* 8 (or len derived))) :size (or len derived) :word val :known -1}]))
+
+(def insn-formats #{"r" "r4" "i" "b" "sb" "u" "j" "uj" "s"})
+(def insn-c-formats #{"cr" "ci" "ciw" "css" "cl" "cs" "ca" "cb" "cj"})
+(def insn-qc-formats #{"qc.eai" "qc.ei" "qc.eb" "qc.ej" "qc.es"})
+
+(declare insn-directive)
+
+(defn assemble
+  "The instructions llvm-mc emits for one instruction form under the state `st` ({:features #{...} :pic B}): a vector of
+  {:insn :size :word :known}; throws LLVM's error."
+  [st form]
+  (if (= 'asm/insn (first form))
+    (if (keyword? (second form))
+      (let [f (name (second form))]
+        (when-not (or (insn-formats f) (and (insn-c-formats f) (has? st "FeatureStdExtZca"))
+                      (and (insn-qc-formats f) (not (rv64? st))))
+          (refuse :directive "invalid instruction format"))
+        (insn-directive st form))
+      (raw-insn st form))
+    (let [mn (mnemonic-of form)
+          _ (when-not mn (refuse :mnemonic "unrecognized instruction mnemonic"))
+          ops (parse-operands st mn (rest form))
+          [m binds] (match st mn ops)
+          inst (validate-insn st (build st m binds))
+          insts (process st inst)
+          exact (has? st "FeatureExactAssembly")]
+      (vec (mapcat (fn [i] (encode st (or (when-not exact (compress st i)) i))) insts)))))
+
+;; .insn FORMAT: the DirectiveInsn* records are codegen-only (the table has their InstAliases, not their encodings); their
+;; Inst layouts (RISCVInstrFormats.td's RVInst* formats over the operands) written here
+;; .insn FORMAT: the DirectiveInsn* records are codegen-only (the table has their InstAliases, not their encodings); their
+;; Inst layouts (RISCVInstrFormats.td's and RISCVInstrFormatsC.td's DirectiveInsn* classes, a field's bits after its operand's
+;; EncoderMethod) written here: [FIELD INST-LO WIDTH FIELD-LO]
+(def ^:private insn-layouts
+  {"InsnR" [32 [["opcode" 0 7] ["rd" 7 5] ["funct3" 12 3] ["rs1" 15 5] ["rs2" 20 5] ["funct7" 25 7]]]
+   "InsnR4" [32 [["opcode" 0 7] ["rd" 7 5] ["funct3" 12 3] ["rs1" 15 5] ["rs2" 20 5] ["funct2" 25 2] ["rs3" 27 5]]]
+   "InsnI" [32 [["opcode" 0 7] ["rd" 7 5] ["funct3" 12 3] ["rs1" 15 5] ["imm12" 20 12]]]
+   "InsnI_Mem" [32 [["opcode" 0 7] ["rd" 7 5] ["funct3" 12 3] ["rs1" 15 5] ["imm12" 20 12]]]
+   "InsnU" [32 [["opcode" 0 7] ["rd" 7 5] ["imm20" 12 20]]]
+   "InsnJ" [32 [["opcode" 0 7] ["rd" 7 5] ["imm20" 12 20]]]
+   "InsnS" [32 [["opcode" 0 7] ["imm12" 7 5 0] ["funct3" 12 3] ["rs1" 15 5] ["rs2" 20 5] ["imm12" 25 7 5]]]
+   "InsnB" [32 [["opcode" 0 7] ["imm12" 7 1 10] ["imm12" 8 4 0] ["funct3" 12 3] ["rs1" 15 5] ["rs2" 20 5] ["imm12" 25 6 4] ["imm12" 31 1 11]]]
+   "InsnCR" [16 [["opcode" 0 2] ["rs2" 2 5] ["rd" 7 5] ["funct4" 12 4]]]
+   "InsnCI" [16 [["opcode" 0 2] ["imm6" 2 5 0] ["rd" 7 5] ["imm6" 12 1 5] ["funct3" 13 3]]]
+   "InsnCIW" [16 [["opcode" 0 2] ["rd" 2 3] ["imm8" 5 8 0] ["funct3" 13 3]]]
+   "InsnCSS" [16 [["opcode" 0 2] ["rs2" 2 5] ["imm6" 7 6 0] ["funct3" 13 3]]]
+   "InsnCL" [16 [["opcode" 0 2] ["rd" 2 3] ["imm5" 5 2 0] ["rs1" 7 3] ["imm5" 10 3 2] ["funct3" 13 3]]]
+   "InsnCS" [16 [["opcode" 0 2] ["rs2" 2 3] ["imm5" 5 2 0] ["rs1" 7 3] ["imm5" 10 3 2] ["funct3" 13 3]]]
+   "InsnCA" [16 [["opcode" 0 2] ["rs2" 2 3] ["funct2" 5 2] ["rd" 7 3] ["funct6" 10 6]]]
+   "InsnCB" [16 [["opcode" 0 2] ["imm8" 2 1 4] ["imm8" 3 2 0] ["imm8" 5 2 5] ["rs1" 7 3] ["imm8" 10 2 2] ["imm8" 12 1 7] ["funct3" 13 3]]]
+   "InsnCJ" [16 [["opcode" 0 2] ["imm11" 2 1 4] ["imm11" 3 3 0] ["imm11" 6 1 6] ["imm11" 7 1 5] ["imm11" 8 1 9] ["imm11" 9 2 7] ["imm11" 11 1 3] ["imm11" 12 1 10] ["funct3" 13 3]]]})
+
+(defn insn-directive [st form]
+  (let [mn (mnemonic-of (insn-form form))
+        ops (parse-operands st mn (rest (insn-form form)))
+        [m binds] (match st mn ops)
+        a (:alias m)
+        classes (into {} (keep (fn [[k nm c]] (when (= k :op) [nm c])) (:items m)))
+        bound (into {} (for [[nm op] binds] [nm (render st op (classes nm))]))
+        names (some (fn [x] (when (and (= (:result x) (:name m)) (every? #(= :op (first %)) (:args x))) (mapv #(nth % 2) (:args x))))
+                    (:aliases @table))
+        vals (into {} (map (fn [on [k v nm]] [on (case k :op (bound nm) :imm {:imm v} nil)]) names (:args a)))
+        types (into {} (map (fn [on [k v]] [on (when (= k :op) v)]) names (:args a)))
+        [bits layout] (insn-layouts (:name m))
+        [w k] (reduce (fn [[w k] [f ilo width flo]]
+                        (let [x (vals f)
+                              em (:encoder ((:operands @table) (types f)))
+                              [fv known?] (if x (field-value em x) [0 false])
+                              fv (if (and (#{"rd" "rs1" "rs2"} f) (= width 3)) (bit-and (long fv) 7) fv)
+                              fm (dec (bit-shift-left 1 width))
+                              bits (bit-shift-left (bit-and (bit-shift-right (long fv) (or flo 0)) fm) ilo)]
+                          [(bit-or w bits) (if known? (bit-or k (bit-shift-left fm ilo)) k)]))
+                      [0 0] layout)]
+    (when-not layout (refuse :encode (str "no layout for " (:name m))))
+    [{:insn (:name m) :size (quot bits 8) :word w :known (bit-or k (if (= bits 32) 0 0))}]))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the ISA string (RISCVISAInfo::parseArchString, in outline) and the file's state
+
+(def ext-by-name
+  "an extension's -march name -> its feature record."
+  (delay (into {} (for [[r {:keys [name]}] (:extensions @table) :when name] [(str/replace name #"^experimental-" "") r]))))
+
+(defn- isa-extensions
+  "The extension features an ISA string names (with what they imply), or throws `invalid arch name ...`."
+  [^String arch]
+  (let [a (str/lower-case arch)
+        bad (fn [m] (refuse :directive (str "invalid arch name '" arch "', " m)))
+        [_ xlen base rest*] (or (re-matches #"rv(32|64)([ieg])(.*)" a)
+                                (bad "string must begin with rv32{i,e,g}, rv64{i,e,g}, or a supported profile name"))
+        strip-ver (fn [^String s] (str/replace s #"\d+(p\d+)?$" ""))
+        [rest* base-ver] [(str/replace rest* #"^\d+(p\d+)?" "") nil]
+        [singles multis] (let [i (.indexOf ^String rest* "_")
+                               s1 (if (neg? i) rest* (subs rest* 0 i))
+                               ms (if (neg? i) [] (remove empty? (str/split (subs rest* (inc i)) #"_")))
+                               ;; a multi-letter extension written right after the single letters (rv32iztso)
+                               [s1 ms] (if-let [[_ a b] (re-matches #"([a-y0-9p]*?)([zsx][a-z].*)" s1)] [a (into [b] ms)] [s1 ms])]
+                           [s1 ms])
+        letters (map first (re-seq #"[a-z](\d+(p\d+)?)?" singles))
+        names (concat (case base "g" ["i" "m" "a" "f" "d" "zicsr" "zifencei"] [base])
+                      (map #(subs % 0 1) letters)
+                      (map strip-ver multis))
+        fs (for [n names]
+             (or (@ext-by-name n)
+                 (bad (if (= 1 (count n))
+                        (str "unsupported standard user-level extension '" n "'")
+                        (str "unsupported " (case (first n) \z "standard user-level" \s "standard supervisor-level" \x "non-standard user-level" "") " extension '" n "'")))))]
+    [(Long/parseLong xlen) (implied fs)]))
+
+(defn reset-to-arch
+  "resetToArch: the ISA extensions replaced by the string's; `option?`: .option arch's XLEN rule."
+  [st ^String arch option?]
+  (let [[xlen exts] (isa-extensions arch)
+        ext? (set (keys (:extensions @table)))
+        kept (set (remove ext? (:features st)))]
+    (when option?
+      (when (and (= xlen 32) (rv64? st)) (refuse :directive "bad arch string switching from rv64 to rv32"))
+      (when (and (= xlen 64) (not (rv64? st))) (refuse :directive "bad arch string switching from rv32 to rv64")))
+    (let [fs (into kept exts)
+          fs (if (= xlen 64) (conj fs "Feature64Bit") (disj fs "Feature64Bit"))]
+      (assoc st :features fs))))
+
+(defn option
+  "parseDirectiveOption on the text after `.option`: the new state."
+  [st ^String text]
+  (let [t (str/trim text)
+        word (first (str/split t #"[\s,]+"))]
+    (case word
+      "push" (update st :stack (fnil conj []) (dissoc st :stack))
+      "pop" (if (seq (:stack st))
+              (assoc (peek (:stack st)) :stack (pop (:stack st)))
+              (refuse :directive ".option pop with no .option push"))
+      "rvc" (update st :features set-feature "FeatureStdExtC")
+      "norvc" (update st :features #(-> % (disable "FeatureStdExtC") (disable "FeatureStdExtZca")))
+      "pic" (assoc st :pic true)
+      "nopic" (assoc st :pic false)
+      "relax" (update st :features set-feature "FeatureRelax")
+      "norelax" (update st :features disable "FeatureRelax")
+      "exact" (update st :features #(-> % (enable "FeatureExactAssembly") (disable "FeatureRelax")))
+      "noexact" (update st :features #(-> % (disable "FeatureExactAssembly") (enable "FeatureRelax")))
+      "arch"
+      (let [args (map str/trim (rest (str/split t #",")))]
+        (when (empty? args) (refuse :directive "expected comma"))
+        (reduce
+         (fn [st ^String a]
+           (cond
+             (str/starts-with? a "+")
+             (let [n (subs a 1)]
+               (when (re-find #"\d$" n) (refuse :directive "extension version number parsing not currently implemented"))
+               (let [f (or (@ext-by-name n) (refuse :directive "unknown extension feature"))]
+                 (update st :features set-feature f)))
+             (str/starts-with? a "-")
+             (let [n (subs a 1)]
+               (when (re-find #"\d$" n) (refuse :directive "extension version number parsing not currently implemented"))
+               (let [f (or (@ext-by-name n) (refuse :directive "unknown extension feature"))
+                     all (all-features)]
+                 (doseq [g (sort (:features st))]
+                   (when (and (not= g f) (some #{f} (:implies (all g))))
+                     (refuse :directive (str "can't disable " (:name (all f)) " extension; " (:name (all g))
+                                             " extension requires " (:name (all f)) " extension"))))
+                 (update st :features disable f)))
+             (= a (first args)) (reset-to-arch st a true)
+             :else (refuse :directive "unexpected token, expected + or -")))
+         st args))
+      st)))
+
+(defn initial-state
+  "The state of an llvm-mc run: `rv64?`, -mcpu, -mattr list."
+  [rv64 cpu mattrs]
+  {:features (features-of rv64 cpu mattrs) :pic false})
+
+(defn directive
+  "A directive item's effect on the state and the symbols: [STATE SYMBOLS]."
+  [st syms form]
+  (case (first form)
+    asm/option [(option st (str (second form))) syms]
+    asm/attribute (if (and (= 'arch (second form)) (string? (nth form 2 nil)))
+                    [(reset-to-arch st (nth form 2) false) syms]
+                    [st syms])
+    (asm/equ asm/set asm/= asm/equiv)
+    (let [[_ n e] form] [st (assoc syms (or (sym-name n) (str n)) e)])
+    [st syms]))
+
+(defn assemble-items
+  "Each item of a file assembled in order from `st0`: [[INDEX {:emitted [...]} | {:error MSG :notes [...]}] ...] for the
+  instruction items (and `.insn`); directives change the state (an error in one recorded at its index too)."
+  ([st0 items] (assemble-items st0 items {}))
+  ([st0 items syms0]
+  (reset! pcrel-counter 0)
+  (loop [xs (map-indexed vector items) st st0 syms (or syms0 {}) out []]
+    (if-let [[i [form]] (first xs)]
+      (let [h (when (seq? form) (first form))]
+        (cond
+          (or (nil? h) (= 'asm/label h) (and (symbol? h) (= "asm" (namespace h)) (not= 'asm/insn h) (not= 'asm/unread h)))
+          (let [[st2 syms2 err] (try (let [[a b] (directive st syms form)] [a b nil])
+                                     (catch arbace.lang.ExceptionInfo e
+                                       (if (:asm/refused (ex-data e)) [st syms (.getMessage e)] (throw e))))]
+            (recur (rest xs) st2 syms2 (if err (conj out [i {:error err :directive true}]) out)))
+          (= 'asm/unread h) (recur (rest xs) st syms (conj out [i {:error (str "syntax: " (nth form 2 nil)) :syntax true}]))
+          :else
+          (let [r (binding [*symbols* syms]
+                    (try {:emitted (assemble st form)}
+                         (catch arbace.lang.ExceptionInfo e
+                           (if (:asm/refused (ex-data e))
+                             {:error (.getMessage e) :notes (:asm/notes (ex-data e)) :cause (:asm/refused (ex-data e))}
+                             {:error (str "crash: " (.getMessage e)) :crash true}))
+                         (catch Exception e {:error (str "crash: " e) :crash true})))]
+            (recur (rest xs) st syms (conj out [i r])))))
+      out))))

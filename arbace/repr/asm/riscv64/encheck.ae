@@ -1,0 +1,399 @@
+(ns arbace.repr.asm.riscv64.encheck
+  "RV3's encode check (doc/asm/RISCV64-SURVEY.md, \"As built: RV3\"; bin/repr-asm --arch riscv64 encode-check): llvm/test's
+  MC/RISCV files judged by their own verdicts, no llvm-mc. Each llvm-mc run of a file's RUN lines (its triple, -mcpu and
+  -mattr) is one assembly of the file by arbace.repr.asm.riscv64.enc, item after item with the ISA string's state; then
+  - every stated encoding (a CHECK line's `[0x..,...]`, a fixup's bits `A` not stated) is held to the instruction it states:
+    the input statement the line belongs to (on its own line, or the statement just after or just before it as the file
+    writes its CHECK lines), the n-th encoding line of that statement under a run the n-th instruction emitted for it (a
+    pseudo-instruction's expansion), the run the first llvm-mc run that checks the line's prefix: level :encode;
+  - every stated error (an `error:` line under a prefix a `not llvm-mc` run checks) is held to the statement its line names
+    (`[[@LINE]]`, `[[@LINE+N]]`, `[[#@LINE-N]]`, else by place): refused with a message the line's text is found in (FileCheck's
+    match, `{{...}}` regular expressions in it), level :reject.
+  The column of an error is not judged. Rows [ID LEVEL RESULT REASON], ID CORPUS/NAME:LINE; the record
+  test/asm/encode-results-riscv64.edn (each file's counts, every non-pass by ID), the classes divergences-encode-riscv64.edn,
+  the negative controls controls-encode-riscv64.txt."
+  (:require [arbace.repr.asm :as asm]
+            [arbace.repr.asm.gnu :as gnu]
+            [arbace.repr.asm.riscv64.enc :as enc]
+            [arbace.string :as str])
+  (:import [java.util.concurrent Executors Callable Future]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; RUN lines
+
+(defn- prefix-base ^String [p] (str/replace (str p) #"-(NEXT|SAME|DAG|NOT|LABEL|EMPTY|COUNT-\d+)$" ""))
+
+(defn run-lines
+  "The llvm-mc runs of a test: [{:not? :obj? :rv64 :mcpu :mattr :prefixes :input?}] in order (continuations joined)."
+  [lines]
+  (let [runs (reduce (fn [acc ^String l]
+                       (if-let [[_ t] (re-find #"RUN:\s?(.*)$" l)]
+                         (if (and (seq acc) (str/ends-with? (str/trim (peek acc)) "\\"))
+                           (conj (pop acc) (str (subs (str/trim (peek acc)) 0 (dec (count (str/trim (peek acc))))) " " t))
+                           (conj acc t))
+                         acc))
+                     [] lines)
+        pfx-of (fn [^String fc] (let [p (mapcat #(str/split % #",") (map second (re-seq #"--?check-prefix(?:es)?[= ]([A-Za-z0-9_,-]+)" fc)))]
+                                  (if (seq p) p ["CHECK"])))
+        readers (for [^String r runs :when (and (not (str/includes? r "llvm-mc")) (str/includes? r "FileCheck"))
+                      :let [[_ f] (re-find #"<\s*(%t[\w.]*)" r)] :when f]
+                  [f (pfx-of r)])]
+    (vec (for [^String r runs :when (re-find #"llvm-mc\b" r)]
+           (let [[mc fc] (let [i (.indexOf r "|")] (if (neg? i) [r ""] [(subs r 0 i) (subs r i)]))
+                 outs (set (map second (re-seq #"\d?>\s*(%t[\w.]*)" mc)))
+                 pfx (concat (when (str/includes? fc "FileCheck") (pfx-of fc))
+                             (mapcat (fn [[f p]] (when (outs f) p)) readers))
+                 triple (second (re-find #"-?-m?triple[= ]+(\S+)" mc))]
+             {:not? (boolean (re-find #"\bnot\s+(--crash\s+)?llvm-mc" mc))
+              :obj? (boolean (re-find #"-filetype[= ]obj" mc))
+              :dis? (boolean (re-find #"-disassemble|-cdis" mc))
+              :input? (boolean (re-find #"%s|%t" mc))
+              :rv64 (boolean (and triple (re-find #"riscv64|rv64" triple)))
+              :triple triple
+              :mcpu (second (re-find #"-mcpu[= ](\S+)" mc))
+              :mattr (vec (mapcat #(str/split % #",") (map second (re-seq #"--?mattr[= ](\S+)" mc))))
+              :defsyms (into {} (for [[_ k v] (re-seq #"--?defsym[= ](\w+)=(-?\w+)" mc)] [k (Long/decode v)]))
+              :prefixes (set (if (seq pfx) pfx ["CHECK"]))})))))
+
+(defn- run-for
+  "The run whose output a line of `prefix` checks: the first llvm-mc run (not disassembling) whose prefixes take it, a
+  `not` run first when `not?`."
+  [runs ^String prefix not?]
+  (let [p (prefix-base prefix)
+        rs (filter #(and (not (:dis? %)) ((:prefixes %) p)) runs)]
+    (or (when not? (first (filter :not? rs))) (first (remove :obj? rs)) (first rs))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; stated bytes
+
+(def enc-re #"(?:#|//|;)\s*([A-Za-z0-9_-]+):.*?\[((?:0x[0-9a-fA-F]{1,2}(?:'A')?|0b[01A]{8}|A)(?:\s*,\s*(?:0x[0-9a-fA-F]{1,2}(?:'A')?|0b[01A]{8}|A))*)\]")
+
+(defn expected
+  "The stated bytes as [N KNOWN-MASK VALUE] over N bytes, little endian."
+  [^String s]
+  (let [bs (map str/trim (str/split s #","))]
+    (when (<= 1 (count bs) 8)
+      (reduce (fn [[n m v] [i ^String t]]
+                (let [sh (* 8 i)]
+                  (cond
+                    (re-matches #"0x[0-9a-fA-F]{1,2}(?:'A')?" t)
+                    [n (bit-or m (bit-shift-left 0xff sh)) (bit-or v (bit-shift-left (Long/parseLong (subs (first (str/split t #"'")) 2) 16) sh))]
+                    (= t "A") [n m v]
+                    :else
+                    (reduce (fn [[n m v] [j c]]
+                              (let [bit (bit-shift-left 1 (+ sh (- 7 j)))]
+                                (case c \A [n m v] \1 [n (bit-or m bit) (bit-or v bit)] \0 [n (bit-or m bit) v])))
+                            [n m v] (map-indexed vector (subs t 2))))))
+              [(count bs) 0 0] (map-indexed vector bs)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; FileCheck's match of an error's text
+
+(defn fc-pattern
+  "A CHECK text as FileCheck finds it: literal parts quoted, `{{...}}` regular expressions, white space collapsed."
+  [^String t]
+  (let [t (str/replace (str/trim t) #"\s+" " ")
+        parts (loop [t t out []]
+                (if-let [m (re-find #"\{\{(.*?)\}\}" t)]
+                  (let [i (.indexOf t ^String (first m))]
+                    (recur (subs t (+ i (count (first m)))) (conj out (java.util.regex.Pattern/quote (subs t 0 i)) (str "(?:" (second m) ")"))))
+                  (conj out (java.util.regex.Pattern/quote t))))]
+    (re-pattern (apply str parts))))
+
+(defn- collapse ^String [^String s] (str/trim (str/replace (str s) #"\s+" " ")))
+
+(defn message-meets? [^String msg ^String fragment]
+  (boolean (try (re-find (fc-pattern fragment) (collapse msg)) (catch Exception _ (str/includes? (collapse msg) (collapse fragment))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a file
+
+(defn vendor?
+  "A vendor extension's test (RVS4 (a): recorded later): CORE-V's directory, a name of a vendor's extension."
+  [^String n]
+  (let [n (str/lower-case n)]
+    (boolean (or (str/starts-with? n "corev")
+                 (re-find #"(^|[-_/]|rv(32|64)?e?-?)x(thead|qc|cv|sf|andes|mips|wch|aifet|smt|ventana|sifive)" n)
+                 (re-find #"(^|/)insn_xqci" n)
+                 (re-find #"vendor" n)))))
+
+(defn- line-starts [^String src]
+  (let [n (count src)]
+    (loop [i 0 out [0]]
+      (if (>= i n) out (recur (inc i) (if (= \newline (.charAt src i)) (conj out (inc i)) out))))))
+
+(defn- line-of ^long [starts ^long off]
+  (let [i (java.util.Collections/binarySearch ^java.util.List starts off)]
+    (if (neg? i) (- (- i) 2) i)))
+
+(defn- comment-or-blank? [^String l] (boolean (re-matches #"\s*(?:(?:#|//).*)?" l)))
+(defn- blank? [^String l] (boolean (re-matches #"\s*" l)))
+
+(defn- item-at-place
+  "The item index a CHECK line at `i` (own line) belongs to: the statement just below or above it (through comment lines
+  only), else by the file's style."
+  [lines by-line ^long i style]
+  (let [lines (vec lines)
+        scan (fn [d] (loop [j (+ i d)]
+                       (when (and (>= j 0) (< j (count lines)))
+                         (cond (blank? (lines j)) nil
+                               (comment-or-blank? (lines j)) (recur (+ j d))
+                               :else (first (by-line j))))))
+        below (scan 1) above (scan -1)]
+    (cond (and below (not above)) below
+          (and above (not below)) above
+          (= style :after) (or above below
+                               (loop [j (dec i)] (when (>= j 0) (or (first (by-line j)) (recur (dec j))))))
+          :else (or below above
+                    (loop [j (inc i)] (when (< j (count lines)) (or (first (by-line j)) (recur (inc j)))))))))
+
+(defn check-file
+  "The rows of one file: [ID LEVEL RESULT REASON]."
+  [n ^String path flags]
+  (let [d {:arch :riscv64 :syntax (if (flags "apple") :apple :gnu)}
+        src (asm/latin1 path)
+        lines (vec (str/split-lines src))
+        runs (run-lines lines)
+        items (try (binding [gnu/*recover* true] (asm/read-items src d)) (catch Exception e e))]
+    (if (instance? Exception items)
+      (vec (for [[i ^String l] (map-indexed vector lines)
+                 :when (and (not (str/includes? l "RUN:")) (or (re-find enc-re l) (re-find #"error:" l)))]
+             [(str n ":" (inc i)) (if (re-find #"error:" l) :reject :encode) :fail (str "read: " (.getMessage ^Exception items))]))
+      (let [starts (line-starts src)
+            item-line (mapv (fn [[_ s]] (line-of starts s)) items)
+            by-line (reduce (fn [m [k l]] (update m l (fnil conj []) k)) {} (map-indexed vector item-line))
+            insn-item? (fn [k] (let [f (first (items k))] (and (seq? f) (symbol? (first f))
+                                                                 (or (nil? (namespace (first f))) (#{'asm/insn 'asm/unread} (first f))))))
+            insn-lines (sort (distinct (keep (fn [[k l]] (when (insn-item? k) l)) (map-indexed vector item-line))))
+            own-enc (keep-indexed (fn [i ^String l] (when (and (comment-or-blank? l) (re-find enc-re l)) i)) lines)
+            stmt? (set insn-lines)
+            adj (fn [i d] (loop [j (+ i d)]
+                            (when (and (>= j 0) (< j (count lines)))
+                              (cond (stmt? j) true
+                                    (blank? (lines j)) false
+                                    (comment-or-blank? (lines j)) (recur (+ j d))
+                                    :else false))))
+            votes (frequencies (for [i own-enc] (cond (and (adj i -1) (not (adj i 1))) :after
+                                                      (and (adj i 1) (not (adj i -1))) :before
+                                                      :else :none)))
+            style (if (> (long (get votes :after 0)) (long (get votes :before 0))) :after :before)
+            cache (atom {})
+            assembled (fn [r]
+                        (let [k [(:rv64 r) (:mcpu r) (:mattr r) (:defsyms r)]]
+                          (or (@cache k)
+                              (let [st (enc/initial-state (:rv64 r) (:mcpu r) (:mattr r))
+                                    res (into {} (enc/assemble-items st items (:defsyms r)))]
+                                (swap! cache assoc k res)
+                                res))))
+            place (fn [i] (if-let [ks (by-line i)]
+                            (first (filter insn-item? ks))
+                            (item-at-place lines by-line i style)))
+            ;; the encoding lines: [LINE PREFIX BYTES ITEM RUN]
+            encs (for [[i ^String l] (map-indexed vector lines)
+                       :let [[_ p bs] (re-find enc-re l)]
+                       :when (and p (not (str/includes? l "RUN:")))]
+                   (let [r (or (run-for runs p false) (first (filter #(and (:input? %) (not (:obj? %)) (not (:dis? %))) runs)))]
+                     [i p bs (place i) r]))
+            groups (group-by (fn [[_ _ _ k r]] [k r]) encs)
+            stmt-lines (set insn-lines)
+            ;; the segment pairing: a run's encoding lines in blocks (no statement between), each block paired with the
+            ;; statements after it (before the next block) or before it (after the previous one), position by position over
+            ;; their emitted instructions, when the counts agree; else the line's own place
+            seg (into {}
+                      (for [[r es] (group-by #(nth % 4) encs) :when r
+                            :let [es (vec (sort-by first es))
+                                  same-line? (fn [[i]] (stmt-lines i))
+                                  own (vec (remove same-line? es))
+                                  blocks (reduce (fn [bs e]
+                                                   (let [prev (peek (peek bs))]
+                                                     (if (and prev (not (some #(< (first prev) % (first e)) insn-lines)))
+                                                       (conj (pop bs) (conj (peek bs) e))
+                                                       (conj bs [e]))))
+                                                 [] own)
+                                  res (assembled r)]
+                            [bi b] (map-indexed vector blocks)
+                            :let [lo (if (= style :before) (first (peek b)) (if (pos? bi) (first (peek (blocks (dec bi)))) -1))
+                                  hi (if (= style :before) (if (< (inc bi) (count blocks)) (first (first (blocks (inc bi)))) (count lines)) (first (first b)))
+                                  ks (for [[k l] (map-indexed vector item-line) :when (and (< lo l hi) (insn-item? k))] k)
+                                  em (vec (mapcat (fn [k] (let [x (get res k)]
+                                                            (if (:emitted x) (map-indexed (fn [j _] [k j]) (:emitted x)) [[k 0]])))
+                                                  ks))]
+                            :when (= (count em) (count b))
+                            [e kj] (map vector b em)]
+                        [(first e) kj]))
+            enc-rows (for [[i p bs k r] encs]
+                       (let [id (str n ":" (inc i))
+                             [k j] (or (seg i) [k (count (take-while #(not= i (first %)) (groups [k r])))])
+                             [nb m v] (expected bs)]
+                         (cond
+                           (nil? r) [id :encode :fail (str "unchecked: " (prefix-base p))]
+                           (nil? k) [id :encode :fail "no-item: no statement for the line"]
+                           :else
+                           (let [res (get (assembled r) k)]
+                             (cond
+                               (nil? res) [id :encode :fail (str "no-insn: " (pr-str (first (items k))))]
+                               (:error res) [id :encode :fail (str "refused: " (:error res) " | " (pr-str (first (items k))))]
+                               (>= j (count (:emitted res))) [id :encode :fail (str "fewer: " (count (:emitted res)) " emitted | " (pr-str (first (items k))))]
+                               :else
+                               (let [{:keys [size word insn]} ((:emitted res) j)
+                                     word (long word)]
+                                 (cond
+                                   (not= (long size) (long nb)) [id :encode :fail (format "size: %s of %d bytes, stated %d | %s" insn size nb (pr-str (first (items k))))]
+                                   (= (bit-and word (long m)) (long v)) [id :encode :pass ""]
+                                   :else [id :encode :fail (format "mismatch: %s %x, stated %x (mask %x) | %s" insn word v m (pr-str (first (items k))))])))))))
+            errs (for [[i ^String l] (map-indexed vector lines)
+                       :let [[_ p rest*] (re-find #"(?:#|//|;)\s*([A-Za-z0-9_-]+):\s*(.*?error:.*)$" l)]
+                       :when (and p (not (str/includes? l "RUN:")) (not (str/starts-with? p "RUN")))]
+                   (let [[_ msg] (re-find #"error:\s*(.*?)\s*$" rest*)
+                         target (cond
+                                  (re-find #"\[\[#?@LINE\]\]" rest*) i
+                                  (re-find #"\[\[#?@LINE\+(\d+)\]\]" rest*) (+ i (Long/parseLong (second (re-find #"\[\[#?@LINE\+(\d+)\]\]" rest*))))
+                                  (re-find #"\[\[#?@LINE-(\d+)\]\]" rest*) (- i (Long/parseLong (second (re-find #"\[\[#?@LINE-(\d+)\]\]" rest*))))
+                                  (re-find #"^(?:<stdin>|\{\{[^}]*\}\}|[^ :]*):(\d+):" rest*) (dec (Long/parseLong (second (re-find #"^(?:<stdin>|\{\{[^}]*\}\}|[^ :]*):(\d+):" rest*))))
+                                  :else nil)]
+                     [i p msg target]))
+            err-rows (for [[i p msg target] errs]
+                       (let [id (str n ":" (inc i))
+                             r (run-for runs p true)
+                             k (if target
+                                 (let [ks (by-line target)] (or (first (filter insn-item? ks)) (first ks)))
+                                 (place i))]
+                         (cond
+                           (nil? r) [id :reject :fail (str "unchecked: " (prefix-base p))]
+                           (nil? k) [id :reject :fail (str "no-item: " msg)]
+                           :else
+                           (let [res (get (assembled r) k)]
+                             (cond
+                               (nil? res) [id :reject :fail (str "no-insn: " msg " | " (pr-str (first (items k))))]
+                               (:error res) (if (or (message-meets? (:error res) msg)
+                                                    (some #(message-meets? % msg) (:notes res)))
+                                              [id :reject :pass ""]
+                                              [id :reject :fail (str "rejected: " (:error res) " | LLVM: " msg)])
+                               :else [id :reject :fail (str "accepted: " msg " | " (pr-str (first (items k))))])))))]
+        (vec (concat enc-rows err-rows))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the record, the classes, the controls
+
+(defn- pool-map [f xs]
+  (let [pool (Executors/newFixedThreadPool (Integer/parseInt (or (System/getenv "REPR_ASM_THREADS") "4")))
+        futs (mapv (fn [x] (.submit pool ^Callable (fn [] (try (f x) (catch Throwable t [[(first x) :encode :fail (str "crash: " t)]]))))) xs)
+        res (mapv #(.get ^Future %) futs)]
+    (.shutdown pool)
+    res))
+
+(defn classify [classes [id lvl res why]]
+  (when-not (= res :pass)
+    (some (fn [c] (when (and (or (nil? (:level c)) (= (:level c) lvl) (and (set? (:level c)) ((:level c) lvl)))
+                             (or (some #(re-find % (str why)) (:match c)) (some #{id} (:ids c))
+                                 (some #(re-find % (str id)) (:id-match c))))
+                    (:id c)))
+          classes)))
+
+(defn- file-of [^String id] (subs id 0 (.lastIndexOf id ":")))
+(defn- corpus-of [^String f] (subs f 0 (max 0 (.indexOf f "/"))))
+
+(defn summary [rows]
+  (into (sorted-map)
+        (for [[f rs] (group-by (comp file-of first) rows)]
+          [f (into (sorted-map) (for [[lvl xs] (group-by second rs)] [lvl [(count xs) (count (filter #(= :pass (nth % 2)) xs))]]))])))
+
+(defn- write-record [^String path files non-pass]
+  (spit path
+        (str ";; repr/asm's riscv64 encode check (bin/repr-asm --arch riscv64 encode-check; doc/asm/RISCV64-SURVEY.md, \"As built: RV3\"):\n"
+             ";; MC/RISCV's standard files, every stated encoding (:encode) and every stated error (:reject) judged by the test's own\n"
+             ";; verdict. :files each file's [LINES PASSES] a level; :non-pass every line that does not pass, [ID LEVEL REASON]. Written\n"
+             ";; by `encode-check --record` (from a run with no problem). Read with the Clojure reader.\n"
+             "{:files\n {\n"
+             (apply str (for [[f s] (sort-by key files)] (str "  " (pr-str f) " " (pr-str s) "\n")))
+             " }\n :non-pass\n [\n"
+             (apply str (for [[id lvl why] (sort-by (juxt first second) non-pass)]
+                          (str "  [" (pr-str id) " " lvl " " (pr-str why) "]\n")))
+             " ]}\n")))
+
+(defn control
+  "A negative control: SUBJECT's rows judged with REFERENCE's stated line put in place of the subject's (an encoding line's
+  bytes, an error line's message): `differs` when the judged row fails, as it must; `same` when it passes."
+  [items ^String subject ^String reference]
+  (let [paths (into {} (map (fn [[n p fl]] [n [p fl]]) items))
+        loc (fn [^String id] (let [k (.lastIndexOf id ":")] [(subs id 0 k) (dec (Long/parseLong (subs id (inc k))))]))
+        [sf si] (loc subject) [rf ri] (loc reference)
+        [sp fl] (paths sf) [rp] (paths rf)]
+    (if-not (and sp rp)
+      "left"
+      (let [slines (vec (str/split-lines (asm/latin1 sp)))
+            rline ((vec (str/split-lines (asm/latin1 rp))) ri)
+            sline (slines si)
+            new (cond
+                  (re-find enc-re rline) (let [[_ _ rb] (re-find enc-re rline) [_ _ sb] (re-find enc-re sline)]
+                                           (when sb (str/replace sline (str "[" sb "]") (str "[" rb "]"))))
+                  (re-find #"error:" rline) (let [[_ rm] (re-find #"error:\s*(.*)$" rline)]
+                                              (str/replace sline #"error:.*$" (str "error: " rm))))]
+        (if-not new
+          "left"
+          (let [tmp (java.io.File/createTempFile "rv-control" ".s")
+                _ (spit tmp (str/join "\n" (assoc slines si new)))
+                rows (check-file sf (.getPath tmp) fl)
+                _ (.delete tmp)
+                row (first (filter #(= (str sf ":" (inc si)) (first %)) rows))]
+            (cond (nil? row) "left" (= :pass (nth row 2)) "same" :else "differs")))))))
+
+(defn -main
+  "encheck RESULTS CLASSES CONTROLS RECORD? CORPUS=LIST..."
+  [results classes-path controls record & lists]
+  (let [items (for [cl lists
+                    :let [[c lst] (str/split cl #"=" 2)]
+                    l (str/split-lines (slurp lst)) :when (seq l)
+                    :let [[n p fl] (str/split l #"\t")
+                          fl (set (str/split (or fl "") #" "))]
+                    :when (and (not (fl "other-arch")) (not (fl "not-input")) (not (fl "dis")) (not (vendor? n))
+                               (str/ends-with? p ".s"))]
+                [(str c "/" n) p fl])
+        rows (vec (apply concat (pool-map (fn [[n p fl]] (check-file n p fl)) items)))
+        classes (read-string (slurp classes-path))
+        problems (atom [])
+        by (fn [lvl] (frequencies (for [r rows :when (= lvl (second r))] (or (classify classes r) (when (= :pass (nth r 2)) :pass) :unclassed))))]
+    (println (str "repr-asm encode-check (riscv64): " (count items) " files"))
+    (doseq [lvl [:encode :reject]]
+      (let [b (by lvl)]
+        (println (str "repr-asm encode-check " (name lvl) ": " (reduce + (vals b)) " lines, " (get b :pass 0) " pass"
+                      (apply str (for [[k n] (sort-by str (dissoc b :pass))] (str ", " n " " (name k))))))))
+    (doseq [l (str/split-lines (slurp controls)) :when (and (seq l) (not (str/starts-with? l "#")))
+            :let [[cid subj ref] (str/split l #"\s+")
+                  v (control items subj ref)]]
+      (if (= v "differs")
+        (println (str "control " cid ": fails as it must"))
+        (swap! problems conj (str "control " cid ": " v))))
+    (doseq [r rows :when (and (not= :pass (nth r 2)) (not (classify classes r)))]
+      (swap! problems conj (str "unclassed: " (first r) " " (name (second r)) " " (nth r 3))))
+    (let [old (if (.exists (java.io.File. ^String results)) (read-string (slurp results)) {:files {} :non-pass []})
+          sm (summary rows)
+          corpora (set (for [cl lists] (first (str/split cl #"=" 2))))
+          in-run? (fn [^String id] (contains? corpora (corpus-of id)))
+          new-np (set (for [[id lvl res] rows :when (not= res :pass)] [id lvl]))]
+      (if (seq record)
+        (if (seq @problems)
+          (swap! problems conj (str "not recorded: the run has " (count @problems) " problems"))
+          (let [files (merge (into {} (remove (fn [[f]] (in-run? f)) (:files old))) sm)
+                np (concat (remove (fn [[id]] (in-run? (file-of id))) (:non-pass old))
+                           (for [[id lvl res why] rows :when (not= res :pass)] [id lvl why]))]
+            (write-record results files np)
+            (println (str "repr-asm: recorded " (count rows) " rows of " (count sm) " files into " results))))
+        (let [old-np (set (for [[id lvl] (:non-pass old) :when (contains? sm (file-of id))] [id lvl]))]
+          (doseq [[f s] sm :when (not= s (get (:files old) f))]
+            (swap! problems conj (str "counts differ: " f " " (pr-str s) ", recorded " (pr-str (get (:files old) f)))))
+          (doseq [f (sort (for [[f] (:files old) :when (and (in-run? f) (not (contains? sm f)))] f))]
+            (swap! problems conj (str "recorded, not run: " f)))
+          (doseq [x (sort (remove old-np new-np))] (swap! problems conj (str "was :pass, now not: " (pr-str x))))
+          (doseq [x (sort (remove new-np old-np))] (swap! problems conj (str "passes, recorded not (record it): " (pr-str x)))))))
+    (when-let [f (System/getenv "REPR_ASM_ROWS")]
+      (spit f (str/join "\n" (for [r rows] (pr-str r)))))
+    (when-let [f (System/getenv "REPR_ASM_PROBLEMS")] (spit f (str/join "\n" @problems)))
+    (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
+    (when (> (count @problems) 40) (println (str "FAIL: ... " (- (count @problems) 40) " more")))
+    (shutdown-agents)
+    (if (empty? @problems)
+      (println "repr-asm encode-check: ok")
+      (do (println (str "repr-asm encode-check: " (count @problems) " problems")) (System/exit 1)))))
