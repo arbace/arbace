@@ -7272,6 +7272,58 @@ Measure (once):
 Left: rustc_demangle's two L2 rows (Option::get_or_insert_with at Peekable's peek, FnMut::call_mut of Result::unwrap). The
 Box/swap rows themselves are std's L2, so the std line confirms them in its unit.
 
+### Slice 28c: rustc_demangle's last rows; object's ReadError class in abort.rs (queue 600c)
+
+The base stays febdd3f95: origin's 600-rust-l2-whole-closure is still 258e082be.
+
+**1. rustc_demangle's two L2 rows**, one commit each:
+- 91c916fb9 passes (shared): a FnPtrShim's call carries build_call_shim's span, tcx.def_span of the trait's method declared in
+  core/src/ops/function.rs (call 79, call_mut 166, call_once 250, column 5). A #[track_caller] item called through the shim
+  gets that caller location: `<Result<char, ()>>::unwrap as FnMut`, unwrap_failed's Location `core/src/ops/function.rs:166:5`.
+- 122e2b871 codegen (shared): an aggregate whose one field is the whole pair now widens the pair's halves to the destination's
+  scalars, as the field-by-field case already did. Option<Option<u8>>'s Some of an Option<u8> with a bool tag passes the tag
+  zext'ed to i8: get_or_insert_with's `mem::replace(self, Some(f()))` at Peekable::peek.
+- rustc_demangle is now 581/581 L2 and 45/45 items.
+
+**2. abort.rs' largest class on the combined tree.**
+- First, q572's current std unit (built 08:43) was compared afresh in a copy of q572's cache (`lu28s`), because its last
+  compare (05:13) was older than the unit. That gives the "before" tree `lu28b`: its std-own plus this cache's eight crates.
+- Before: abort.rs 135 rustc's defines, of which 126 in std's units:
+  - object's ReadError class: 44;
+  - core's smallsort instances: 12;
+  - gimli's line rows (out of scope);
+  - core_simd (out of scope);
+  - the rest small.
+- The ReadError class: `<Result<T, ()> as ReadError<T>>::read_error`, `<Result<T, Error> as ..>` and `<Option<T> as ..>`
+  (object::read::{impl#2,3,4}) were refused as "not exported" (16). Their closures and their map_err and ok_or instances,
+  reached only through them, were never built (28).
+- Fix: export them from object, with object's derived PartialEq of Error and SectionIndex ({impl#22}, {impl#45}, also "not
+  exported"). The keys went into this cache's object inline keys; object was exported again (112 bodies) and its round run
+  (40/40, 2/2).
+- Std's unit was rebuilt and compared in the copy with that object export: std L2 6,384/6,456 -> **6,430/6,483**, refused 33 -> 14.
+
+Measure (once): the same combined-tree construction, before and after (`lu28b`, `lu28c`):
+
+| | before | after |
+|---|---|---|
+| own | 9,972 | 10,020 |
+| rustc's defines, 74 cases | 10,523 | **7,019** |
+| abort.rs | 135 | **87** |
+| eval/std.rs | 156 | **108** |
+| threads.rs | 136 | **88** |
+
+- 73 cases went down, none up.
+- The 48 rows of abort.rs that became own: the ReadError class (44), object's two eq, Box<dyn Error>::from (27c's vtable rule,
+  now built in std's unit), and rustc_demangle's two.
+- core 937/937 and 278/278, alloc 379/379 and 28/28: no row lost by symbol.
+- Controls: every compare's and both own controls differ.
+
+**Left in abort.rs (87).** Of them, 80 are in std's units:
+- core's smallsort instances (12 differ);
+- gimli's line rows and core_simd (out of scope);
+- core's export at q572 (swap_nonoverlapping_bytes: this cache has the fix of 27c);
+- std's own rows.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
