@@ -1,5 +1,10 @@
 # Stage (c): the split by components (design)
 
+**Built** 2026-12-02 (branch `j2g-scc-1202`): doc/go/J2G-SPEC.md §4.2, "As built: stage (c)", records what was built and
+where it departs from this design: a node is a Java forms file rather than a top-level class (j2g writes a file's classes
+into one Go file); a package's generated files are explained by their nodes' reach and their lambda adapters' classes';
+the forced mode is also `program.edn`'s `:split-pkg-bytes`; the new sample is `test/programs/split-scc`.
+
 Design only, 2026-12-02. It is the third stage of the user's decisions of 2026-12-02 on the Ghidra program's `arbace/lang`
 object (doc/JOURNAL.md, "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"): (a) program builds
 without DWARF and one shared DynSub slot map; (b) a program's own classes in `arbace/jp`, with the generated `arbace/jpdyn`

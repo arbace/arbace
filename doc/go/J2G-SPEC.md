@@ -876,7 +876,8 @@ the 183 proxy types' promoted `dynCore` methods (§5.12). A big `--program`'s ow
   registrations, and the FromFn of its functional interfaces, `arbace.j2g.fromfn/*pkg*`), `arbace/jpdyn` (§5.12's
   program half) and its shards `arbace/jpdyn_N`. Imports: `lang` ← `jp` ← `jpdyn` ← `jpdyn_N` (and the compiled
   namespaces' packages may import `jp`); `cmd/arbace/main.go` imports them all, the entry's by name (`jp.J_..._main`),
-  the others blank (registration), and `image_types.go` their struct types. `checks/import-cycles` checks the emitted
+  the others blank (registration), and `image_types.go` their struct types (stage (c): `jp_1` ... `jp_N` in place of
+  `jp`, below). `checks/import-cycles` checks the emitted
   files' imports (`out/file-imports`, the streamed ones' recorded as they are written): a cycle is an error naming
   the edge and the file. jrt's `throwable.ae` is written with `isEvalInternal` also hiding `arbace/jpdyn...` frames
   (`main/split-frames`).
@@ -893,6 +894,65 @@ the 183 proxy types' promoted `dynCore` methods (§5.12). A big `--program`'s ow
   their types and tables), `jpdyn` about 0.08 GB, four shards of about 0.91 GB (183 types x 11,232 methods, 2.06M
   wrappers, 3.6 GB in all), `jrt` about 1.25 GB; the compiled namespaces' packages unchanged (the biggest,
   `aot_arbace_cpp_sema`, 166 MB). Junitg1 and bigger: stage (c) for `jp`; the shards follow `J2G_SPLIT_SHARD_METHODS`.
+
+**As built: stage (c)** (2026-12-02, the third stage of the user's decisions of that day; the design doc/go/J2G-SPLIT-SCC.md
+with its recommended answers to Q1-Q9; doc/JOURNAL.md, "Ghidra's stage (c) built"). A split program's own classes over
+several Go packages along the class graph's strongly connected components, so that no package's object nears Go's 4 GiB:
+
+- **When.** `split-program!` with the split on (stage (b)'s rule) and the program's forms over one package's budget,
+  `split-pkg-bytes`: `--split-pkg-bytes N`, else `J2G_SPLIT_PKG_BYTES`, else 4 MiB of Java forms (`arbace.j2g.split/
+  default-pkg-bytes`); `program.edn`'s `:split-pkg-bytes` passes `--split-pkg-bytes` unless the variable is set. Within the
+  budget the graph is not computed and every class is in `jp`: stage (b)'s output byte for byte. A packing into one
+  package (one component over the budget holding everything) is named `jp` too.
+- **The graph** (`arbace.j2g.split/class-graph`, pure, parallel by node over `m/jobs`). A node is a Java forms file's
+  classes (its top-level classes and their nested ones), named by its least top-level class: j2g writes a file's classes
+  into one Go file (`source-top`), so the file, not the class, is the unit. Its weight is the file's bytes. An edge goes
+  from a node to every other node a string of its classes names, by kind (`split/kinds`): `:supers` (`:super`,
+  `:interfaces`, `:outer`), `:fields` (fields' and record components' descriptors), `:methods` (every declared method's
+  descriptor, a constructor's real one, its throws), `:annotations` (the class's, fields', methods' and parameters', forced
+  and scanned), `:code` (a deep scan of the analyzed nodes of the reached methods, `reach/method-code`, `<clinit>`'s
+  among them: every string of every map, vector, list and set, map keys too, each collection once, but the keys `:scope
+  :member :meta :frame :restart :boundary :sig :signature :type-annotations` and a `:const` node's `:val`; `walk-nodes`'
+  skipped `:b :temp :field :method :ctor :sam :var` are entered, the locals' and members' types), and `:cuts` (a name
+  outside T whose top-level class is a node's: that node to the nodes of its supertypes, `env/info` transitively,
+  `j2g_cut.go`'s `Define`). A string is the classes of a descriptor or signature when it starts with `(` or `[` or is
+  `L...;`, else itself; `top-of` maps a class to its node; other names are dropped, a compiled namespace's class recorded
+  (`:compiled`).
+- **Components and packing.** `split/components`: an iterative Tarjan over the nodes in sorted order, each node's
+  successors sorted; its emission order puts each component after those it reaches. `split/pack`: each component, in
+  that order, into the lowest package at or above its dependencies' highest with room under the budget, else a new one
+  after the last; a component over the budget alone in a new one. `split/package-names`: `jp_1` (the lowest, importing
+  only `lang` and `jrt`) ... `jp_N`. `split/plan` gives `nm/program-packages`, each node's reach (the packages its Go may
+  import: its own and its dependencies'), the packages' nodes and the report.
+- **The rest of the output** was already written over a package list by stage (b) (literal pools, conversions, frames,
+  cut classes, registrations, FromFn by `m/pkg`, `main.go`'s imports, `image_types.go`, jpdyn's imports through
+  `pkg-of`: `jpdyn` and its shards `jpdyn_N` import each `jp_K` they name, every package of a program interface among
+  them, and `main.go` imports every `jp_K`; no `jp_K` names `jpdyn`, so the order is `lang` <- `jp_1` ... `jp_N` <-
+  `jpdyn` <- `jpdyn_N`), so stage (c) changes three places: `names/class-pkg-rank` orders the packages (`jrt` and `lang` 0, `jp` 1,
+  `jp_K` K, a compiled namespace's above them all) and `names/adapter-pkg` puts a lambda adapter of `[fi & markers]` in
+  the highest package of its classes, `fi`'s on a tie (`code/adapter-sym` and the adapters' loop; Q9: below the
+  threshold, and whenever no marker is a program class above `fi`, `fi`'s package as before); `out/cut-type-expr` names a
+  class of a lower program package (a cut class's world supertypes, which the `:cuts` edges put at or below it).
+- **The checks.** `checks/import-cycles` as in stage (b). With several packages, `checks/unexplained-imports`: every
+  import `jp_i -> jp_j` of a file must be in the file's reach, a `J_` file's its node's, a package's generated file's its
+  nodes' and its lambda adapters' classes' nodes'; one that is not names the file, the import and the first name of it the
+  file writes (an edge kind the scan missed) as an error with `J2G_SPLIT_CHECK=1`, else as a warning, and report.edn's
+  `:split :unexplained` lists them. `checks/compiled-imports` (a compiled namespace's package importing a `jp_K`) and a
+  node naming a compiled namespace's class are errors with several packages (Q8: not designed until a program needs it;
+  one package, `jp`, keeps stage (b)'s rule). A component whose forms times `split/object-per-forms-byte` (71, E) exceed
+  2 GiB is warned about (Q4). report.edn's `:split` gains `:pkg-bytes` and, when the graph ran, `:graph` (`:nodes :edges
+  :components :largest :oversized :warned :by-package`, each package's name, bytes, nodes and classes); j2g prints the
+  graph's line. `bin/arbace-go`'s program key holds `J2G_SPLIT_PKG_BYTES` and `J2G_SPLIT_CHECK`.
+- **Tests.** `bin/j2g-unit`'s `test-split-scc` over `test/j2g/unit/split-scc` (each edge kind's edge, Tarjan, a package a
+  component at a budget of 1 byte, the adapter of `(& I M)` in the higher package, the classes translated with no cycle
+  and no unexplained import, one package `jp` above the fixture's size, and the negative control: without the `:fields`
+  kind P's import of Q's package is unexplained); `test/programs/split-scc` (`:split-pkg-bytes 1`, a part of
+  programs-full) and `test/programs/split-proxy` built with `J2G_SPLIT_PKG_BYTES=1`, RESULTS.
+- **SleighCompile (E).** `split/plan` over the design's measured graph (4,878 files, 33,744 edges, the night's printed
+  `lang`, a lower bound of the scan's) gives what `pack.py` gave: 2,871 components; at 4 MiB 6 packages of 4.19, 4.19,
+  4.19, 4.19, 6.96 (the 966-class component, oversized) and 3.18 MB of forms, the largest about 0.49 GB of object without
+  DWARF; at 8 MiB 4 packages. The scan's graph is an over-approximation of it, so its components can only be as large or
+  larger: tonight's run measures them.
 
 ### 4.3 Files and layout
 
