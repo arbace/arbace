@@ -744,3 +744,77 @@ In the worktree's `.tmp/` (gitignored, kept until the branch is removed):
 - `.tmp/scripts/classify.sh` (`classify.sh MCDIR > classes.tsv`): each MC/RISCV file's group by its name (§7.1's groups,
   approximate), lines, stated encodings (`[0x..,` or `[0b........,`), `error:` lines; instruction-bearing and CHECK lines by `grep`.
 - `.tmp/rv/musl/`: musl's riscv64 files; `.tmp/rv/probe/`: P1-P5's sources, objects and the linked P4 executables.
+
+## As built: RV0, RV1 (2026-12-02; branch `asm-rv01-1202`, from `mac/next` `a8b0a0073`)
+
+The user's day plan of 2026-12-02 (RVS21 (b): RV0-RV4, RVS1-RVS20 as recommended). Built on the light lane: stage 0 (the main
+checkout's, `ARBACE_HOST_EXE`), under 1.5 GiB, no lock, nothing fetched (RVS13 (b)), the corpora extracted from the pinned tarballs
+into the worktree's `.tmp/asm/src`; no assembler, disassembler or linker run. RV2 (the table) was built beside it on its own branch
+(`asm-rv2-1202`); nothing here reads the table: the ISA's names RV1 needs (the registers) are taken from `RISCVRegisterInfo.td` by
+hand, the rest stays words (below).
+
+**RV0.** doc/asm/SPEC.md §13 (riscv64's dialects, lexer, instructions, directives, the disassembler input, the judges);
+`test/asm/corpora.edn`'s `:riscv-td` (the `.td` files, RV2's input) and six corpora on the existing pins; `bin/repr-asm --arch
+riscv64`, its lists' flags from each file's RUN lines (`reject`, `other-arch`, `apple` when every triple is Mach-O's, `dis` when an
+llvm-mc run disassembles the file, `not-input`). `corpus lists` lists the plan's 604 + 17 + 53 + 12 + 50 files, as 606 + 17 + 122 + 12
++ 50 cases (split-file tests as their `.s` parts: two of MC/RISCV's, 2 parts each; lld's 53 files make 122); it now prints both counts.
+
+**RV1.** `arbace.repr.asm.riscv64.gnu` (RISCVAsmParser's operand grammar: `parseOperand`'s register, parenthesized too, then an
+expression and an optional `(BASE)`; `%SPEC(E)`; the custom parsers' shapes that are not expressions, `{ra, s0-s11}`, `v0.t`, `a2(a1)`;
+`.insn` by format), `arbace.repr.asm.dis` (llvm-mc's disassembler input), the dispatch in `arbace.repr.asm` on `{:arch :riscv64}`. The
+shell (`arbace.repr.asm.gnu`) gained three small things, each inert for amd64 and arm64: the dialect keys `:pct` and `:dollar` (RISC-V
+shares arm64's `%NAME(E)` and `$x:`), read-items' option `:dirs` with the printer's `*arch-dirs*` (an architecture's directive read
+and printed as its instructions are: `.insn`), and a section's type as a number (`@0x70000003`, lld's attribute tests). amd64's and
+arm64's round trips are unchanged: 810 and 444 rows, every one passing as recorded.
+
+| corpus | files (cases) | lines | items | pass (`:full` byte for byte, `.ae` back equal, canonical re-read equal with no layer) | classed |
+|---|---:|---:|---:|---:|---|
+| `rv-musl`: musl 1.2.6 `src/*/riscv64` (nine `.s`, three `.S`) | 12 | 311 | 271 | **12** | none |
+| `mc-riscv`: `llvm/test/MC/RISCV` (Relocations, corev, rvv, rvy with it; six in Mach-O's spelling) | 604 (606) | 66,815 | 15,639 | **606** | none |
+| `mc-riscv-dis`: `MC/Disassembler/RISCV` (13 of bytes, `:syntax :dis`; four of assembly) | 17 | 13,573 | 4,117 | **17** | none |
+| `lld-riscv`: `lld/test/ELF/riscv*` | 53 (122) | 4,561 | 1,360 | **122** | none |
+| `rv-go`: Go 1.27.1's `*_riscv64.s` (Plan 9) | 47 | 8,902 | 6,174 | **47** | none |
+| `rv-go-testdata`: `cmd/asm` testdata `riscv64{,error,validation}.s` (Plan 9) | 3 | 3,256 | 2,892 | **3** | none |
+
+So the plan's exit holds: every file of §7.1's corpora RV0 lists prints back byte for byte in `:full` and reads again to equal forms,
+807 of 807 cases, none classed. Three of them are not assembly (MC's `large-instructions.test` and `twice.ll`, lld's
+`riscv-vendor-relocations2.test`: no RUN line gives them to llvm-mc) and pass as amd64's not-input files do, their statements kept
+unread. 318 of the cases are error tests (`not llvm-mc`); 17 of them have statements the reader refuses at the syntax level (64
+refusals, `rva-aliases-invalid`'s 33 among them), each at a line the test states an error at (AXS96 (a)'s judge); the rest of their
+errors are operands' classes, ranges and extensions, RV3's. Seven negative controls (`controls-riscv64.txt`) and three error controls
+(`controls-error-riscv64.txt`) fail as they must. The run takes about 45 s (four threads). Records:
+`test/asm/roundtrip-results-riscv64.edn` (807 rows), `divergences-read-riscv64.edn` (one class, `:not-input`, holding nothing at
+RV1); the Makefile's `repr-asm-roundtrip-riscv64`, `repr-asm-record-riscv64`. The new namespaces are under `arbace_crop_paths`'
+existing `arbace/repr/asm.ae` and `arbace/repr/asm/*` (RVS20 (a)): no key moves, as `test/gate/gate-key-crops-test.bash` now checks
+for them by name.
+
+What differs from the plan: §4.1's `(hi sym)` is `(pct hi sym)` (RVS23); `(rm rne)`, `(fence-set rw)` and `(vtype {...})` are not built,
+their words stay symbols (RVS24); gcc's check-function-bodies and TamaGo's module's 8 `.s` (§7.1's last two rows) are not corpora yet
+(RVS26). Not built: the gate step and the row (RV9, RVS2 (a)); the stated encodings, errors, CHECK texts and bytes (RV3, RV4).
+
+What RV3 and RV4 take from here: the forms of §13; vtype's four words as four operands (the matcher groups them, as `parseVTypeI`
+does); `.option`'s text (the ISA-string state is parsed there); `(asm/insn ...)`; the register list's spelling (`parseRegList` refuses
+`{x1, s0}`, mixing `x` names and ABI names, which the forms do not keep: the item's text is in the layer); `(dis/bytes ...)` and
+`(dis/block ...)`, the decoder's input; the 64 syntax-level refusals and the error tests' other lines, whose messages are RV3's.
+
+### Proposed (RV1)
+
+Taken provisionally as (a), each with options:
+
+- **RVS22 Registers in the forms.** (a) by architectural number, `(reg x 10)`, whatever name was written, printed by the ABI name
+  (§4.1's proposal; the spelling in the layer); (b) as written, `(reg a0)`, arm64's ARS17, numbers at RV3. *Recommended: (a)*: the
+  canonical print is then RISCVInstPrinter's, and `fp`, `s0` and `x8` are one register; the one place the spelling matters
+  (`parseRegList`'s mixed lists, an error) RV3 reads from the item's text.
+- **RVS23 Relocation specifiers.** (a) `(pct hi E)`, the shell's form for arm64's `%pltpcrel(f)`, the specifier's name as written; (b)
+  §4.1's `(hi E)`, `(pcrel-hi E)`, one head a specifier. *Recommended: (a)*: one form for instructions and data directives on every
+  architecture, and the names (RISCV::parseSpecifierName's, vendor ones like `%qc.abs20` included) stay data for RV2's table.
+- **RVS24 The custom parsers' words.** (a) bare symbols at RV1 (a CSR, `rne`, `iorw`, `e32, m1, ta, ma`), classed by RV3's matcher
+  as arm64's AR2 classed its words; (b) `(rm ...)`, `(fence-set ...)`, `(vtype {...})` now, which needs each mnemonic's operand
+  classes, RV2's table. *Recommended: (a)*, the machine-level forms at RV3 (AXS17 (a)'s rule: the recorded forms rewritten then).
+- **RVS25 Disassembler/RISCV's byte files.** (a) read as forms of their own dialect, `{:syntax :dis}`, in the read corpus (round trip
+  now, the decoder's input at RV4); (b) a decode corpus only, as amd64's `:decode-corpora` (not round-tripped). *Recommended: (a)*: the
+  RV0 count names them, and the text round trip is cheap and exact.
+- **RVS26 §7.1's other two rows.** (a) later: gcc's check-function-bodies bodies are regular expressions inside C comments, a judge of
+  the canonical print against them (RV4's), not files to print `:full`; TamaGo's module's 8 riscv64 `.s` have no pin in
+  `test/asm/corpora.edn` (the module cache, not `seed/goroot.sha256`'s tree); (b) a corpus of the module's files now, pinned by its
+  `go.sum` line. *Recommended: (a)*.

@@ -29676,3 +29676,37 @@ tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two l
   read-only; design only, like the RISC-V and JS surveys.
 - **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
   before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
+
+## 2026-12-02 — RISC-V RV0 and RV1: the riscv64 spec and corpora, and its text read and printed `:full` (branch asm-rv01-1202)
+
+The first two milestones of the RISC-V crop (doc/asm/RISCV64-SURVEY.md §14; the user's day plan above, RVS21 (b), RVS1-RVS20 as
+recommended), built on the branch `asm-rv01-1202` from `mac/next` `a8b0a0073`, beside RV2 (the table, branch `asm-rv2-1202`). Light
+lane only: stage 0, under 1.5 GiB, no lock, nothing fetched (RVS13 (b)), no assembler run; the corpora extracted from the pinned
+tarballs into the worktree's `.tmp/asm/src`.
+
+- **RV0** (commit `73290e582`): doc/asm/SPEC.md §13, riscv64's part of the forms; `test/asm/corpora.edn`'s table source `:riscv-td`
+  (llvm-project 23.1.5's `lib/Target/RISCV/*.td`) and six corpora on the existing pins: `rv-musl` (musl 1.2.6's 12 riscv64 files),
+  `mc-riscv` (`llvm/test/MC/RISCV`, 604 files), `mc-riscv-dis` (`MC/Disassembler/RISCV`, 17), `lld-riscv` (`lld/test/ELF/riscv*`, 53),
+  `rv-go` and `rv-go-testdata` (TamaGo's go1.27.1, 47 and 3, read in place); `bin/repr-asm --arch riscv64`, its lists' flags from the
+  RUN lines (`apple` for Mach-O triples, `dis` for an llvm-mc run that disassembles the file). `corpus lists` lists 604 + 17 + 53 + 12 +
+  50 files (606 + 17 + 122 + 12 + 50 cases, split-file tests as their parts), the plan's exit.
+- **RV1** (commit `702dcf220`): `arbace.repr.asm.riscv64.gnu`, RISC-V's GNU syntax after `RISCVAsmParser.cpp` (llvm-project 23.1.5,
+  Apache-2.0 WITH LLVM-exception, read for the grammar, not ported line by line): registers by number from `RISCVRegisterInfo.td`'s
+  names, `vN.t`, memory operands, register lists, `%SPEC(E)`, `.option` as text, `.insn` by format; Mach-O's spelling
+  (`RISCVMCAsmInfoDarwin`); `arbace.repr.asm.dis`, llvm-mc's disassembler input (`llvm/tools/llvm-mc/Disassembler.cpp`); Go's riscv64
+  text through the existing lexical Plan 9 reader (RVS17 (a)); RV32's files under the same header (RVS16 (a)). The round trip: **807 of
+  807 cases pass** (`:full` byte for byte, the `.ae` read back equal, the canonical print read again to the same forms with no layer),
+  none classed: musl 12, MC/RISCV 606, Disassembler/RISCV 17, lld 122, Go 47 + 3; 64 syntax-level refusals in 17 error tests, each at
+  a stated error line. Seven negative controls and three error controls fail as they must. Records
+  `test/asm/roundtrip-results-riscv64.edn`, `divergences-read-riscv64.edn`, `controls-riscv64.txt`, `controls-error-riscv64.txt`;
+  the Makefile's `repr-asm-roundtrip-riscv64` and `repr-asm-record-riscv64`.
+- **The shared files**: `arbace/repr/asm.ae` (the dispatch on `{:arch :riscv64}`), `arbace/repr/asm/gnu.ae` (the dialect keys `:pct` and
+  `:dollar`, read-items' `:dirs` with `*arch-dirs*`, a section type `@N`), `bin/repr-asm`, `test/asm/corpora.edn`, doc/asm/SPEC.md,
+  the Makefile, and `test/gate/gate-key-crops-test.bash` (the new namespaces named: no key moves, RVS20 (a); they fall under the
+  existing `arbace/repr/asm/*` entry of `arbace_crop_paths`). amd64's and arm64's round trips were rerun: 810 and 444 rows, all as
+  recorded.
+- **Alternatives**: registers as written (arm64's ARS17) rather than by number (RVS22); §4.1's `(hi sym)` rather than the shell's
+  `(pct hi sym)` (RVS23); machine-level words (`(rm ...)`, `(vtype ...)`) now rather than at RV3 (RVS24); the byte files as a decode
+  corpus only, as amd64's (RVS25); gcc's check-function-bodies and TamaGo's module's `.s` now (RVS26). Each is proposed in the survey's
+  "As built: RV0, RV1", taken provisionally as (a). Not built: the gate step and the REAP row (RV9, RVS2 (a): `cells.edn` and `crops.edn`
+  untouched), and every judge of encodings, errors, CHECK texts and bytes (RV3, RV4).
