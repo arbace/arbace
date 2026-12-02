@@ -1250,7 +1250,8 @@ test `test/asm/lld-riscv64/p4.s` is the probe P4 with its verdicts stated: **26 
 with `--no-relax`**, and the code of both. Four negative controls (`test/asm/controls-lld-riscv64.txt`): two tests' runs judged by
 each other's CHECK lines, two relaxation tests linked with `--no-relax` and judged by their own; each fails as it must.
 
-On llvm-mc's objects (by hand, the development record): **812 of 1,527 CHECK lines met, none failing**, 19 tests met whole
+On llvm-mc's objects (by hand, the development record `test/asm/lld-dev-results-riscv64.edn`, which `lld-check` holds when
+`REPR_ASM_LLD_OBJS` is set): **812 of 1,527 CHECK lines met, none failing**, 19 tests met whole
 (riscv-attributes-place, riscv-attributes (296 lines), riscv-call, riscv-flags, riscv-hi20-lo12, riscv-pcrel-hilo, its two error
 tests, riscv-relax-align, riscv-relax-align-rvc, riscv-relax-call-intra-sec, riscv-relax-call-stress (the oscillation guard),
 riscv-relax-emit-relocs, riscv-relax-hi20-lo12 (gp relaxation), riscv-relax-synthetic-in-text, riscv-relax-wrap, riscv-reloc-plt32,
