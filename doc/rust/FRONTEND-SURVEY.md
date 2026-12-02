@@ -7477,6 +7477,56 @@ zeroed instances, six slice::swap_unchecked, swap_if_less and twelve quicksort p
 none lost; items unchanged (355 of 385). simplify-aggregates' icmp range rule (`(when-let [v (simplify o)] ..)`) has the same
 `'false` blind spot and is left as it is (no row of std's compare shows it). Not remeasured: the main line's slice 19 carries it.
 
+### Slice 21g: std's items, eight of the unowned non-equal ones (queue 600g)
+
+Scope widened from threads.rs' own rows (12 left, all owned elsewhere or parked) to std's items: 355 of 385 equal in slice
+20g's compare. The 30 non-equal, classified (closure rows: each item is one row of threads.rs' closure, most one of abort.rs'):
+- stale cache (7): `__rustc::__rdl_*`, `__rust_abort`, `rust_begin_unwind`, `rust_panic` "not exported": the cache's
+  std-keys.txt predated ec8a82f0b/7a167fd0b (the internal symbols keyed by their definitions); refreshed from q572's.
+- main line's (2): fs::Metadata's file_type and len (FileAttr's re-export, 3e68956a3's line, not merged here).
+- 600e's (10): an extra goto or cleanup block (default_alloc_error_hook, panic_with_hook, resume_unwind, ThreadInit::init),
+  the alloca count or order (find_frames, path's Components::next, mpmc Context::new, Tid::new, signal_handler,
+  Parker::new_in_place); not touched.
+- none (2): sys::backtrace::lock (generic: its instance is L2-equal), gimli::mmap (no symbol in std's IR).
+- unowned (9), fixed but one:
+  - codegen 81f42e9e7: PointerExposeProvenance of a constant address a constant expression (stack_overflow::imp::init);
+  - codegen 8b5930a78: an indirect constant of a ZST layout no value (gimli Context::new);
+  - collect adf81f14d: eval-int* takes `if <bool literal>` (`TMPBUF_SZ = if cfg!(..) {1024} else {128}`: error_string);
+  - build a3257ad99: a byte string pattern on `[u8]`/`[u8; N]` a slice (array) pattern of its bytes, const_to_pat's
+    (Components::parse_single_component);
+  - typeck 9937f1be1: `&` of a match/if/block under an unsized expected pointee takes ExpectRvalueLikeUnsized, no expected
+    type (backtrace elf.rs handle_split_dwarf's `&load.path.as_ref()?`);
+  - expand+lib_unit 4273d3f5e: `#[alloc_error_handler]`'s generated `__rust_alloc_error_handler` in its `const _`, at the
+    attribute's site (the track_caller Location's 433:1), keyed alloc-_-__rust_alloc_error_handler;
+  - build_run eb6ecc19d: CTFE through `str::from_utf8(&[b'/'])` (const_eval_select's compile-time arm, a one-tuple's field,
+    a typed element read, an enum's discriminant and a variant's field from bytes): MAIN_SEPARATOR_STR, so PathBuf::_push and
+    Component::as_os_str;
+  - left: rust_eh_personality_impl, whose `sign_lpad` is `#[rustc_force_inline]` (rustc's ForceInline MIR pass; we have no
+    MIR inliner): noted.
+Probes b30-b44 (q600g/probe/), each fix's item equal.
+
+Measured once (scripts/go21.sh): std's export (828 bodies, 3 refused: the main line's FileAttr and as_raw_fd), one round
+(built 6,406, no new std key), the compare, own and the closures.
+
+| std | slice 20g | slice 21g |
+|---|---|---|
+| items equal | 355 of 385 | **370 of 385** |
+| L2 equal | 6,221 of 6,407 | **6,242 of 6,415** |
+| L2 differs / refused | 134 / 52 | 134 / 39 |
+
+Against 20g's status no equal row was lost (st21-status.tsv): 7 items and 10 L2 rows refused -> equal, 1 item differs -> equal.
+Own: 9,258 own defines (9,204), read back equal, both controls differ. threads.rs: 899 -> **842 rustc's of 9,368** (std 332 ->
+275; the backtrace crates unchanged); abort.rs: 887 -> **831 of 8,920** (std 320 -> 264); beyond abort.rs 12 -> 11 (zeroed, fixed
+in 20g, gone; the rest 600e's, parked or 600c's). Left of std's 15 non-equal items: 600e's 10 (goto/cleanup 4, alloca 6), rust_eh_personality_impl
+(unowned: #[rustc_force_inline]), the main line's 2 (fs::Metadata), lock and mmap (no item).
+
+simplify-aggregates' icmp range rule: no differing row of std's compare reaches it (the smallsort `icmp uge %1, 8` rows are an
+extra block boundary, 600e's class), so left as noted in 20g. Keys the builds wanted, not recorded: core
+str-validations-run_utf8_validation-compiletime (the CTFE's compile-time arm, added to this cache's core export); the std
+cache key alloc-_-__rust_alloc_error_handler (census key, std-keys.txt); the round's L2/const wants as before
+(os-fd-raw-{impl#3}-as_raw_fd, libc's {impl#86}::default, core's _mm_pause, PrivateMethods::FALSE/TRUE, IsUnit::IS_UNIT,
+libc CLOCK_MONOTONIC).
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

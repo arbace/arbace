@@ -51,7 +51,7 @@
   (or (when-let [m (:expn-mark x)] (some-> (get *expn-sites* m) vec)) (:fn-span x) (:span x)))
 (def ^:dynamic *fixed-temps-scope* nil)   ; a guard's scope, whose temporaries the sub-branches of an or-pattern share
 (def ^:dynamic *let-vis* nil)   ; the source scope an `if`'s let bindings are visible in (its variable source info's)
-(declare char-text lit-const int-const finish*)
+(declare char-text lit-const int-const finish* byte-unesc)
 (def ^:dynamic *guard-vars* #{})   ; the bindings of the enclosing guards (guard_context): their places through their references
 
 (declare span-text ctor-info field-span-of-ty)
@@ -948,11 +948,24 @@
           :binding (let [[by-ref m] (or (:mode r) [:no false])]
                      {:k :binding :ty (if (#{:not :mut} by-ref) (nth ty 3) ty) :var-ty ty :name (:name p) :var (binding-key p) :by-ref by-ref :mutbl m :span (:span p)
                       :sub (some-> (:sub p) lower-pattern) :primary true})
-          :lit (let [c (pat-expr-const (:expr p) (if (= :ref (first ty)) (nth ty 3) ty))]
-                 ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
-                 (if (= :ref (first ty))
-                   {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
-                   {:k :constant :ty ty :value c}))
+          :lit (let [x (:expr p) lit (when (= :lit (:kind x)) (:lit x)) pt (if (= :ref (first ty)) (nth ty 3) ty)]
+                 (if (and lit (#{:slice :array} (first pt)) (#{"ByteStr" "ByteStrRaw"} (str (:lit-kind lit))))
+                   ;; queue 600g (slice 21g): const_to_pat's valtree_to_pat of a byte string (`b".." =>` on a `&[u8]` or a
+                   ;; `&[u8; N]`): a dereference of a slice (array) pattern of the bytes' constants, matched by its length
+                   ;; and each byte, not a comparison (std::path's Components::parse_single_component, `b"." | b".." | b""`)
+                   (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))
+                         et (second pt)
+                         elts (mapv (fn [b] {:k :constant :ty et :value (int-const (bit-and (long b) 0xff) et)}) bs)]
+                     ;; (the pattern's type the slice itself when match ergonomics dereferenced the scrutinee, :pat-adj)
+                     (cond->> (if (= :array (first pt))
+                                {:k :array :ty pt :len (count elts) :prefix elts :slice nil :suffix []}
+                                {:k :slice :ty pt :prefix elts :slice nil :suffix []})
+                       (= :ref (first ty)) (hash-map :k :deref :ty ty :sub)))
+                   (let [c (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty))]
+                     ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
+                     (if (= :ref (first ty))
+                       {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
+                       {:k :constant :ty ty :value c}))))
           :range (let [lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
                        hi (if (:hi p) (pat-expr-const (:hi p) ty) :pos-inf)
                        end (if (:incl p) :incl :excl)]

@@ -1049,8 +1049,11 @@
                                       (cond (:bool sc) {:ty "i1" :v (if (zero? (.signum v)) 'false 'true)}
                                             (= :ptr (:prim sc)) (if (zero? (.signum v)) {:ty "ptr" :v 'null} (unsupported "pointer constant"))
                                             :else {:ty (:imm sc) :v (as-num (sext-const (:bits sc) v))}))))]
-                         (when-not (zero? off) (unsupported "indirect constant at an offset"))
+                         ;; (queue 600g, slice 21g: a zero-sized one is no value, OperandRef::zero_sized as
+                         ;; OperandRef::from_const_alloc gives it for a ZST layout, at any offset: gimli's Context::new)
+                         (when-not (or (zero? off) (= :zst (:kind l))) (unsupported "indirect constant at an offset"))
                          (case (:kind l)
+                           :zst nil
                            (:scalar :pair)
                            (if (or (some #(= \0 %) (:init a))
                                    ;; an enum value (a tag and a payload) is read from the global, a pointer with its metadata is a value
@@ -1061,7 +1064,7 @@
                                (rd 0 (:scalar l))
                                (let [[sa sb boff] (:pair l)] {:pair [(rd 0 sa) (rd boff sb)]})))
                            :memory {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}}
-                           (unsupported "indirect constant of this layout"))))
+                           (unsupported (str "indirect constant of this layout (" (pr-str (:kind l)) ")")))))
         st (volatile! {:n 0 :skip #{} :bbs {} :bb-order [] :vals {} :allocas {} :start []})
         fresh! (fn [] (let [n (:n @st)] (vswap! st assoc :n (inc n)) (symbol (str "%t" n))))
         ;; a MIR block's code continues in the last block a statement made (the repeat loop's repeat_loop_next): :redir
@@ -1699,9 +1702,14 @@
                                ;; rustc_codegen_ssa's codegen_rvalue_operand: PointerExposeProvenance is ptrtoint of the (thin) address,
                                ;; PointerWithExposedProvenance inttoptr (a constant folded as LLVM's builder folds it)
                                (= kind "PointerExposeProvenance")
-                               (let [tl (layout lt t) v (operand! bb o) a (if (:pair v) (first (:pair v)) v) r (fresh!)]
-                                 (emit! bb (list '= r (list 'ptrtoint 'ptr (:v a) (symbol (:imm (:scalar tl))))))
-                                 {:ty (:imm (:scalar tl)) :v r})
+                               ;; (queue 600g, slice 21g: of a constant address, a global or a constant expression, the constant
+                               ;; expression the IRBuilder's ConstantFolder gives, `null` 0: stack_overflow::imp::init's
+                               ;; `signal_handler as .. as sighandler_t` stored as `i64 ptrtoint (ptr @signal_handler to i64)`)
+                               (let [tl (layout lt t) v (operand! bb o) a (if (:pair v) (first (:pair v)) v) it (symbol (:imm (:scalar tl)))]
+                                 (cond (= 'null (:v a)) {:ty (:imm (:scalar tl)) :v 0}
+                                       (and (const-operand? (:v a)) (not (number? (:v a))) (not (contains? #{'true 'false 'poison 'undef 'zeroinitializer} (:v a))))
+                                       {:ty (:imm (:scalar tl)) :v (list 'ptrtoint 'ptr (:v a) it)}
+                                       :else (let [r (fresh!)] (emit! bb (list '= r (list 'ptrtoint 'ptr (:v a) it))) {:ty (:imm (:scalar tl)) :v r})))
                                (= kind "PointerWithExposedProvenance")
                                (let [fl (layout lt (ty-of o)) v (operand! bb o)]
                                  (if (number? (:v v))
