@@ -787,3 +787,107 @@ every process under 1 GB but one (below), no lock, no re-seed, no Go build.
   - JVMS-stated mutants beside bytecode-check's 900, now reproducible: the 900 can be regenerated from the rebuilt classes.
   - An executable whose loader runs `t2` within bounds, or bytecode-check's programs left out, before bytecode-check's verdicts can
     be a check.
+
+## As built: JV2 (2026-12-02)
+
+Built on branch `jvm-jv2-1202` from `jvm-jv01-1202` (`427b6340f`), beside JV3's line (`jvm-jv3-1202`), which was left alone. All of
+it ran light: stage 0 (the seed's, `ARBACE_HOST_EXE`), every process under 1 GB, no lock, no Go build, no JVM in any check.
+javap was run once by hand as the oracle, on one enum class.
+
+**The symbolic layer and the assembler** (doc/jvm/SPEC.md §7):
+
+- `arbace/repr/jvm/symbolic.ae`, `arbace.repr.jvm.symbolic`, lifts `:full` forms:
+  - the pool implied, every reference its data, `[:method "java/lang/Object" "<init>" "()V"]`;
+  - labels for every offset something refers to;
+  - each frame its locals and stack in full, expanded from the implicit first frame;
+  - `bare` and `code-view` set the producer's choices aside, and the debug attributes too.
+- `arbace/repr/jvm/assemble.ae`, `arbace.repr.jvm.assemble`, assembles them back. It emulates javac's `PoolWriter`,
+  `ClassWriter` and `Gen` (jdk26u at `baf63fbe4`, read, no code copied):
+  - **The pool's breadth-first order.** An entry, then the entries it refers to.
+  - **Code first, in Gen's order.** The catch classes come before their handlers. Then the class file in byte order, with
+    bootstrap arguments before their handles.
+  - **Widths.** `ldc` up to index 255, `wide` past local 255, and javac's fatcode past 32 KB.
+  - **Frames.** The shortest frame kind.
+- `arbace.repr.jvm/symbolic` learns what the assembler would not choose, from the file itself:
+  - the methods' order;
+  - pins, an entry at its index;
+  - the entries nothing refers to.
+
+  The widths and frame kinds stay in the forms. So the kept forms print the file byte for byte by construction, and the check
+  is that they do.
+- `bin/repr-jvm read --symbolic|--bare`, and `print` of a `jvm/class` form.
+- `bin/repr-jvm unit` has 14 more checks, written by hand, all passing:
+  - wide, ldc_w past entry 255, fatcode, every frame kind;
+  - a duplicate member reference, unreferenced entries;
+  - stated choices kept.
+
+**What emulating javac taught**, each now the assembler's rule:
+
+- javac keys its pool by symbol, not by data, so a class can hold two entries of one member reference or one call site.
+  Examples: VarHandle's signature-polymorphic calls, `getClass` through an interface, two `invokedynamic`s in `Collectors`. The
+  later entry carries an ordinal, `[:method C N D 1]`.
+- Gen's method order is not the file's:
+  - an enum's `$values()` comes first;
+  - the synthetic `access$N` methods come first, the last made first;
+  - in a record, the canonical constructor comes first, and the bridges come before the generated `toString`, `hashCode` and
+    `equals`.
+
+  A wrong guess here costs byte identity, never the same class: the inferred order is kept as a choice when it needs fewer
+  pins.
+- An `ldc`'s width follows its index, and the offsets and frame deltas follow from it. So `:widths` and `:frames` count as causes
+  only where the pool's order explains nothing. In the corpora, none remains.
+
+**The judges, over the nine corpora** (`bin/repr-jvm symbolic`, `test/jvm/symbolic-results.edn`; about 20 minutes at 6 processes):
+
+| corpus | producer | class files | same class | byte-identical bare | identical or only class refs |
+|---|---|---:|---:|---:|---:|
+| `platform` | the platform's javac (on Arbace, `-g`; module-info by the JDK's ModuleInfoWriter) | 27,598 | 27,598 | 22,462 (81.39%) | 27,525 (99.74%) |
+| `javac-java.base` | javac on Arbace, the JDK build's options | 7,434 | 7,434 | 6,272 (84.37%) | 7,434 (100%) |
+| `javac-jdk` | javac on Arbace, `-g:none` | 2,318 | 2,318 | 1,924 (83.00%) | 2,318 (100%) |
+| `javac-baseline` | javac on Arbace, `-g:none` | 812 | 812 | 763 (93.97%) | 812 (100%) |
+| `javac-samples-java`, `-module` | javac on Arbace, `-g:none` | 49 | 49 | 48 | 49 |
+| `java-jls` | javac on Arbace, java-check's options | 127 | 127 | 123 (96.85%) | 127 (100%) |
+| `frozen-jar` | the frozen Clojure compiler and Java forms emitter (ASM) | 5,781 | 5,781 | 0 | 0 |
+| `bytecode-check` | javac (14) and hand-made bytes (8 of jdk26u's verifier tests, J) | 24 | 24 | 14 | 16 |
+
+- **Same class: 44,143 of 44,143.** Every class file's kept symbolic forms assemble to its bytes, their `.ae` text reads back,
+  and its bare forms assemble and read again to the same forms.
+- Byte identity of the bare print is 31,606 of 44,143. For javac on Arbace alone it is 9,130 of 10,740 (85.0%), and 22,462 of
+  27,598 on the platform.
+- **The causes**, per class file not identical:
+  - `:class-refs`, 6,675. These are javac's Class entries for constant expressions (`Opcodes.ACC_PUBLIC`, `Long.MAX_VALUE`), put
+    where the constant is used (Gen's `ClassReferenceVisitor`). No class file states where. Every javac-on-Arbace class that is
+    not identical differs by these alone.
+  - `:pool`, 68 on the platform: its 68 `module-info.class` files, which another producer rewrote (the image's descriptors).
+    Also all 5,781 of the frozen jar, whose ASM orders its pool children first, and the 8 hand-made bytecode-check classes.
+    ASM's order is not emulated.
+  - `:order`, 5 on the platform and 6 in the frozen jar: a Gen order the rules above do not reach.
+- **The negative controls** fail as they must, 176 of 176. Each checks one of:
+  - another file's bytes;
+  - another file's code;
+  - one reference renamed, against its bytes;
+  - one reference renamed, against its code.
+- **No non-pass, so no class.** `test/jvm/divergences-symbolic.edn` is empty.
+
+**Against java.lang.classfile** (`bin/repr-jvm classfile-check`, `test/jvm/classfile.ae`, `test/jvm/classfile-results.edn`; 409 s
+at 4 processes):
+
+- Stage 0 holds jdk26u's `java.lang.classfile` compiled (F26's world), so no tool build was needed.
+- Each class file is read by both. The `ClassModel` and repr/jvm's forms go into one view:
+  - every pool entry by index;
+  - the members;
+  - each Code attribute's instructions, operands, targets, exception table, line and local tables, and frames (type, offset,
+    locals and stack expanded);
+  - a dozen attributes.
+- **44,143 of 44,143 agree**, over every corpus, the platform's 27,598 included. The 88 controls fail as they must (another
+  file's model, an instruction changed).
+- Not compared: annotations' element values, type annotations' targets, Module's and ModuleHashes' items.
+
+**Keys.** `arbace/repr/jvm/symbolic.ae` and `assemble.ae` are under `arbace_crop_paths`' `arbace/repr/jvm/*`. The key test now names
+both, and passes with 390 checks. No key moves.
+
+**Not done:**
+- ASM's pool order (the frozen jar's) is not emulated.
+- The class references of constant expressions cannot be placed from a class file.
+- The java-check corpus is still JV4's.
+- No gate fragment: that is JV9's.

@@ -29809,3 +29809,53 @@ JV0-JV3 now, JVS1-JVS19 as recommended, JVS20's first step unparked. Full detail
 - Records of one row per file (44,000 rows) were rejected in favour of per-corpus counts, a digest of the passing names and the
   non-passes.
 - Writing the java-check corpus by changing `bin/java-check` now was rejected. It is deferred.
+
+## 2026-12-02 — The .class crop's JV2: the symbolic layer and the assembler; 44,143 of 44,143 class files the same class, and all agreeing with java.lang.classfile
+
+Branch `jvm-jv2-1202`, from `jvm-jv01-1202` (`427b6340f`). It follows the day plan's .class line (JV0-JV3), with JV3 on its own line
+beside it. Full detail is in doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV2", and doc/jvm/SPEC.md §7.
+
+**What was built**
+- `arbace.repr.jvm.symbolic` (`arbace/repr/jvm/symbolic.ae`): `:full` forms lifted, with the pool implied, labels for offsets
+  and frames as types. `bare` and `code-view` set the producer's choices aside.
+- `arbace.repr.jvm.assemble` (`arbace/repr/jvm/assemble.ae`): the assembler, emulating javac's pool order, widths and frame
+  kinds, read from jdk26u's `com/sun/tools/javac/jvm/{PoolWriter,ClassWriter,Gen,Code}.java` at `baf63fbe4` (no code copied).
+- `arbace.repr.jvm/symbolic` learns the choices javac's emulation would not make (a method order, pins) from the file itself.
+- `bin/repr-jvm read --symbolic|--bare`, `print` of symbolic forms, `symbolic` and `classfile-check`.
+- `test/jvm/{symbolic,classfile,levels,sources}.ae`, the records `test/jvm/{symbolic,classfile}-results.edn`, the empty classes,
+  14 more unit checks, and the Makefile's `repr-jvm-symbolic` and `repr-jvm-classfile-check`.
+
+**Results**
+- Same class (kept forms byte for byte, the text read back, the bare forms assembled and read again equal): 44,143 of 44,143.
+- Byte identity of the bare print:
+  - the platform's javac: 22,462 of 27,598;
+  - javac on Arbace's other corpora: 9,130 of 10,740;
+  - the frozen jar's ASM: 0 of 5,781;
+  - bytecode-check: 14 of 24.
+- Every javac-on-Arbace class that is not identical differs only by javac's class references of constant expressions.
+- The platform's other 73 are its 68 module-info files (rewritten by the JDK's ModuleInfoWriter) and 5 Gen orders.
+- Against java.lang.classfile's ClassModel on stage 0: 44,143 of 44,143 agree.
+- Negative controls: 176 and 88, all failing as they must.
+
+**Findings, now rules of the assembler**
+- javac keys its pool by symbol, so a class can hold duplicate member and `invokedynamic` entries. A later one carries an
+  ordinal.
+- Gen's method order puts the `access$N` methods first (reversed) and an enum's `$values()` first. In a record, the canonical
+  constructor comes first and the bridges before the generated `toString`, `hashCode` and `equals`.
+- Widths and frame kinds differ only as a consequence of the pool's order.
+
+**Alternatives considered**
+- Keeping the whole pool order as the choice was rejected: it gives no measure of the emulation. Minimal pins over javac's order
+  were chosen instead.
+- An `ldc`-site marker for the constant expressions' class references was rejected: the class file cannot say where they belong.
+- A javac tool build for the java.lang.classfile check was not needed: stage 0 holds the model.
+
+**Not done**
+- ASM's pool order is not emulated.
+- java-check's corpus is still JV4's.
+- No gate fragment yet: that is JV9's.
+
+**Host**
+- `/dev/null` was a regular file during the work (the coordinator's warning). Its birth time was 13:21:57, after this line's
+  only redirections into it, at about 13:16 and 13:18. Nothing here unlinks it.
+- `bin/repr-jvm` no longer writes to `/dev/null`.
