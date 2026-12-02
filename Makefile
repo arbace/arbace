@@ -88,7 +88,7 @@ bytecode-check: ## classes defined from class-file bytes: test/bytecode's progra
 bytecode-record: ## rewrites test/bytecode/expected.edn: the programs on jdk26u's java and HotSpot's verdicts of the mutants (bin/bytecode-check --record-jdk [EXE])
 	bin/bytecode-check --record-jdk $(EXE)
 
-repr-jvm-unit: ## repr/jvm's own tests: JVM forms by hand decoded again, read back, and the fallbacks to bytes (bin/repr-jvm unit; seconds; doc/jvm/SPEC.md)
+repr-jvm-unit: ## repr/jvm's own tests: JVM forms by hand decoded again, read back, and the fallbacks to bytes; symbolic forms by hand assembled with javac's choices and with stated ones (bin/repr-jvm unit; seconds; doc/jvm/SPEC.md)
 	bin/repr-jvm unit
 
 repr-jvm-corpus-list: ## the JVM .class crop's corpora (test/jvm/corpora.edn), each with its count recorded and on this host and its pin's state (bin/repr-jvm corpus list)
@@ -106,6 +106,12 @@ repr-jvm-roundtrip: ## every class file of the JVM .class corpora on this host r
 
 repr-jvm-record: ## the round trip recorded into test/jvm/roundtrip-results.edn (bin/repr-jvm roundtrip --record)
 	bin/repr-jvm roundtrip --record $(if $(JOBS),--jobs $(JOBS),)
+
+repr-jvm-symbolic: ## the symbolic layer (JV2): every class file read into symbolic forms, assembled back byte for byte with its choices and the same class without them (javac's emulated), byte identity counted, against test/jvm/symbolic-results.edn, with the negative controls (bin/repr-jvm symbolic; about 17 minutes at 6 processes)
+	bin/repr-jvm symbolic $(if $(JOBS),--jobs $(JOBS),)
+
+repr-jvm-classfile-check: ## repr/jvm's read against java.lang.classfile's model on the tools' host, an N-version check over every corpus, against test/jvm/classfile-results.edn, with its controls (bin/repr-jvm classfile-check)
+	bin/repr-jvm classfile-check $(if $(JOBS),--jobs $(JOBS),)
 
 jrt-files-check: ## go/arbace/jrt.ae's file lists against go/arbace/jrt's files, with its negative control (bin/jrt files-check --control; seconds)
 	bin/jrt files-check --control
@@ -1163,7 +1169,7 @@ repr-ocaml-check: ## O2's check: the round trip over the default corpora and ove
 
 ## OCaml's row of the REAP matrix and its gate steps (O8, doc/ocaml/OCAML-SURVEY.md, "As built: O8 (write-ahead)")
 .PHONY: j2g-unit
-.PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record
+.PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record repr-jvm-symbolic repr-jvm-classfile-check
 .PHONY: program-mutant build-go-mutant-test
 .PHONY: repr-ocaml-record-results ocaml-read-essential oi-essential oi-divergences-all ocaml-essential ocaml-judges
 repr-ocaml-record-results: ## the round trip over every corpus at every level, recording the read and print levels' test/ocaml/{read,print}-results.edn (bin/repr-ocaml roundtrip --cmi --record-results all)
