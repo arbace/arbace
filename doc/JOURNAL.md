@@ -27449,3 +27449,14 @@ outside abort.rs's closure they are core's 303 and alloc's 83 defines (no rows i
 largest, Hook::into_box (3 cases): build_run.ae's fix-cast let a Box<dyn> to Box<dyn> cast consume mono's queued vtable for the
 body's Box<fn item> to Box<dyn Fn> cast (only `&dyn`/`*dyn` sources were excluded); a Box of a trait object is excluded now,
 as rustc's unsize keeps its metadata. Equal by probe.
+
+## 2026-12-02 — the 74 cases' alloc "no row" rows, slice 28e, WIP (queue 600e, VM)
+
+The rows were "no row" because `lib-unit keys` and `census` read only the six eval samples' IR (600g's 30g found the same and
+added LIB_UNIT_CASES, merged here: 2ada08961). In a cache copy (lu-24), alloc's keys over all 74 cases: 28 -> 36 (+8 items:
+to_lowercase, map_uppercase_sigma, two boxed From impls, is_set_val, rc_inner_layout_for_value_layout, two assert_failed);
+alloc re-exported there, and alloc probed with targets over all cases (a census of the 74 cases: alloc 407 -> 490, core
+1,179 -> 1,482, std 6,840 -> 6,845): of the 83 rows 40 equal, 4 refused (keys the build wanted: alloc's
+`str-map_uppercase_sigma-{constant#0}` and `str-map_uppercase_sigma-case_ignorable_then_cased`, core's
+`num-{impl#6}-to_ascii_lowercase`), the rest behind them. Those keys were added to the copy and exported; the probe after them
+(al3) was running at the VM's suspension. Not committed: the targets lists (the main line's, with LIB_UNIT_CASES).
