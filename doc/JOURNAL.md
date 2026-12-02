@@ -29946,3 +29946,22 @@ RISCVMCExpr}.cpp`, `RISCVFixupKinds.h`, `llvm/lib/MC/{MCAssembler,MCExpr,MCObjec
   `--symbolize-operands` and llvm-dwarfdump views.
 - **/dev/null**: the coordinator reported the host's /dev/null replaced by a regular file. Nothing of RV5 wrote, moved or edited it;
   its commands only redirected stderr to it (`2>/dev/null`) before the warning and read RUN lines that name it as text.
+
+## 2026-12-02 — RISC-V RV6 on RV5's objects: the record on Arbace's own objects (branch asm-rv6-1202)
+
+The coordinator's go-ahead: `mac/asm-rv5-1202` at `0e8956dfd` (RV5's objects, `-riscv-align-rvc=0` honoured, RV3's encoder fixes)
+merged into `asm-rv6-1202`; conflicts only where both lines appended (the survey's As built sections, the journal, LICENSE.md,
+doc/ARBACE.md, the crop paths' test) and print.ae's branch target, which both had fixed alike (RV5's taken).
+
+- **A fault of mine, found and fixed before the merge**: lld-check's ld.lld, on a link that failed, removed its output file, and
+  riscv-flags' RUN line names `-o /dev/null`: run as root, the check removed `/dev/null` (the device was recreated outside this
+  session). lld-check now writes, truncates and removes only files inside the test's own directory (`own?`: an output elsewhere is
+  dropped), commit `c15e6f265`.
+- **Fixes the new inputs showed**: llvm-mc's input word was taken one word off after a valued option (`--defsym PAD=0` read as the
+  input); llvm-objdump's branch target in a relocatable object now looks in the instruction's own section only, as llvm-objdump does;
+  the arch merge adds updateImplication's conditional extensions (Zcd from C and D, Zcf from C and F on RV32), which RV5's arch strings
+  omit. The development record on llvm-mc's objects still holds (812 met).
+- **Result** (`bin/repr-asm --arch riscv64 lld-check --record`, `test/asm/lld-results-riscv64.edn`): 663 of 1,527 CHECK lines met on
+  Arbace's own objects, none failing, 17 tests whole with P4; new classes, all RV5's: `:mc-section-type` 73 (`.section ...,@0x70000003`),
+  `:mc-directive` 82 (`.tbss`), `:mc-la-got` 5 (`la` written as `lla`, five lines of riscv-tls-ld by ID). `:ld-crel` has no lines on
+  RV5's objects (RV5 writes RELA for `--crel`). amd64's and arm64's 36 run programs link byte for byte as before.

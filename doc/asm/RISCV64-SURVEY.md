@@ -1371,7 +1371,17 @@ So RV6's exit criterion holds for what a static linker with relaxation states (e
 object: align, align-rvc, call-intra-sec, call-stress, emit-relocs, hi20-lo12, synthetic-in-text, wrap, the TLSDESC to local exec
 runs of riscv-tlsdesc-relax), and **not for lld's 53 tests whole**: 593 lines wait for dynamic linking, the largest piece left.
 
-**Not done**: the record `test/asm/lld-results-riscv64.edn` on Arbace's own objects (RV5's assembler was not in this tree; see the
-journal for whether it landed); dynamic linking (`:ld-shared`); IFUNC; CREL; Zicfilp/Zicfiss properties; `-b binary`; RV32's ELF32
+**On Arbace's own objects** (RV5 merged at `0e8956dfd`; the record `test/asm/lld-results-riscv64.edn`, `lld-check` without
+`REPR_ASM_LLD_OBJS`): **663 of 1,527 CHECK lines met, none failing**, 17 tests met whole (those of the development record but
+riscv-attributes and riscv-attributes-place, whose sources RV5 refuses, with P4), the four controls failing as they must. Against
+the development record: riscv-attributes 227 of 296 (69 `:mc-section-type`: RV5 refuses `.section NAME,"",@0x70000003`, the
+hand-written attributes; the other 227 met once the arch merge added updateImplication's conditional Zcd, which RV5's arch string
+omits and llvm-mc's carried), the TLSDESC and TLS GD tests' static runs (`:mc-directive` 82: RV5 refuses `.tbss`), riscv-tls-ld's
+five GOT lines (`:mc-la-got`: RV5 writes `la` as `lla`, llvm-mc through the GOT), and riscv-relocatable-align's CREL run met (RV5
+writes RELA for `--crel`, so `:ld-crel` has no lines here). Two faults of the check found on RV5's objects were fixed: llvm-mc's input
+was taken from the wrong word after a valued option (`--defsym PAD=0`), and llvm-objdump's branch target in a relocatable object
+looked beyond the instruction's own section.
+
+**Not done**: dynamic linking (`:ld-shared`); IFUNC; CREL; Zicfilp/Zicfiss properties; `-b binary`; RV32's ELF32
 output (by design); a linker script beyond the subset; the relocations of non-allocated sections (`.debug_*`'s ULEB128 pairs); every
 eval program linked with and without relaxation (RV7's differential, §5.3).
