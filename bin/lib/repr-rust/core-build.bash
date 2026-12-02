@@ -442,7 +442,9 @@ lib_export() {
     # queue 600 (slice 21): hashbrown, std's vendored map, over std's deps' caches as a backtrace crate (its pass is read
     # without DEPS_BACKTRACE): eval/std.rs' HashMap instances' 21 defines of hashbrown's unit
     hashbrown) m=$work/std/deps/$c-modules.edn ;;
-    *) echo "lib-export: alloc, std, hashbrown or a backtrace crate, not '$c'" >&2; return 2 ;;
+    # queue 600 (slice 23): and libc, likewise (abort.rs' musl siginfo_t::si_addr; the wanted CLOCK_MONOTONIC and {impl#86}::default)
+    libc) m=$work/std/deps/$c-modules.edn ;;
+    *) echo "lib-export: alloc, std, hashbrown, libc or a backtrace crate, not '$c'" >&2; return 2 ;;
   esac
   fd=$(records_front) || return 1
   if [ -n "$kf" ]; then keys=$kf
