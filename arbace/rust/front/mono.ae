@@ -220,8 +220,11 @@
   #{})
 
 (defn- ext-value-ns? [^String p]
+  ;; (queue 600, slice 22: the definition being mangled is a value even where a module of its name exists beside it: gimli's
+  ;; `fn mmap` itself, `..5gimli4mmap` under `Nv`, the item lib-unit's census names std::backtrace_rs::symbolize::gimli::mmap)
+  (or (= p *instance-def*)
   (and (not (contains? *lib-modules* p))
-  (or (= p *instance-def*) (contains? (:fns c/*si*) p) (contains? (:consts c/*si*) p)
+  (or (contains? (:fns c/*si*) p) (contains? (:consts c/*si*) p)
       ;; C6-4: a function the export built, or one nested in an exported body (`panic_already_borrowed::do_panic`, const_panic!'s
       ;; fn-local function, the parent of const_eval_select's `runtime`): rustc's v0 prints it in the value namespace
       (contains? *native-attrs* p)
@@ -229,7 +232,7 @@
       ;; RF16: an item std's names do not list (one nested in a function's body: thread_local!'s `const KEYS` in
       ;; RandomState::new) named in upper case is a const or a static (rustc's non_upper_case_globals): the value namespace
       ;; (queue 600b: not an ADT the interface holds, a unit struct named in upper case: alloc's btree `marker::KV`, a type)
-      (and (nil? (get (:kinds c/*std*) p)) (not (contains? (:adts c/*si*) p)) (some? (re-matches #"_*[A-Z][A-Z0-9_]*" (peek (str/split p #"::"))))))))
+      (and (nil? (get (:kinds c/*std*) p)) (not (contains? (:adts c/*si*) p)) (some? (re-matches #"_*[A-Z][A-Z0-9_]*" (peek (str/split p #"::")))))))))
 
 (declare rustc-def-index)
 (def ^:dynamic *def-order* nil)   ; atom: {id rustc-index}
@@ -1498,6 +1501,7 @@
         ["inline"]))))
 
 (declare lib-crate-root)
+(declare lib-module-file)
 (defn ext-attrs
   "core's (or alloc's) item at the def path P: its attribute names, or nil when the sources do not hold it as an item"
   [^String p]
@@ -1511,7 +1515,7 @@
                     lib (lib-crate-root crate)
                     root (when lib (.getParent (File. ^String lib)))]
                 (when lib
-                  (loop [items (parse-rs lib) dir root file lib segs segs]
+                  (loop [items (parse-rs lib) dir root file lib segs segs mp crate]
                     (let [s (first segs)]
                       (cond
                         (nil? (next segs)) (some #(when (= s (fn-item-name %)) (attr-strings (fget % :attrs))) items)
@@ -1550,12 +1554,16 @@
                                              f)]
                                   (when (= 1 (count hits)) (attr-strings (fget (first hits) :attrs))))))))
                         :else (if-let [[its d f _] (child-mod-items items dir file s)]
-                                (recur its d f (rest segs))
+                                (recur its d f (rest segs) (str mp "::" s))
                                 ;; C6-4: a module a macro declares (std's sys/alloc/mod.rs: `cfg_select! { unix => { mod unix; } ..}`),
                                 ;; rustc's default file, as module-items finds one (unix::alloc's #[inline]: an instantiating crate)
                                 (let [own-dir (if (re-find #"/(lib|mod)\.rs$" file) dir (str dir "/" (str/replace (.getName (File. ^String file)) #"\.rs$" "")))
-                                      f (some #(when (.exists (File. ^String %)) %) [(str own-dir "/" s ".rs") (str own-dir "/" s "/mod.rs")])]
-                                  (when f (recur (parse-rs f) (.getParent (File. ^String f)) f (rest segs))))))))))
+                                      f (or (some #(when (.exists (File. ^String %)) %) [(str own-dir "/" s ".rs") (str own-dir "/" s "/mod.rs")])
+                                            ;; (queue 600g, slice 24g: a `#[path = ..]` module a macro declares, core's
+                                            ;; io/io_slice.rs' `cfg_select! { .. => { #[path = "io_slice/repr_iovec.rs"] mod repr; } ..}`:
+                                            ;; the file the crate's module list (RF_LIB_MODULES) names for the module)
+                                            (lib-module-file (str mp "::" s)))]
+                                  (when f (recur (parse-rs f) (.getParent (File. ^String f)) f (rest segs) (str mp "::" s))))))))))
               (catch Throwable e (when (System/getenv "EXT_ATTRS_TRACE") (binding [*out* *err*] (println "ext-attrs" p (.getMessage e) (pr-str (ex-data e))))) nil))]
       (swap! attr-cache assoc ck r)
       r))))
@@ -1568,6 +1576,20 @@
 ;; struct NAME(LEN x ELEM);` expands to `#[repr(simd)] pub struct NAME([ELEM; LEN])`). A field's type: a generic parameter,
 ;; a primitive, an array, or a path through the module's `use` items (their cfg evaluated) resolved by std's names
 ;; (std-names' modules). {:simd BOOL :params [NAME ...] :fields [TY-AST-or-[:types ELEM LEN] ...] :uses {NAME [SEG ...]}}
+
+(def ^:private lib-module-files
+  (delay (into {} (for [^String f (str/split (or (System/getenv "RF_LIB_MODULES") "") #":")
+                        :when (and (seq f) (.exists (File. f)))
+                        l (str/split-lines (slurp f))
+                        :let [[m path] (str/split (str/trim l) #"\s+" 2)]
+                        :when (and m path)]
+                    [m path]))))
+
+(defn- lib-module-file
+  "queue 600g (slice 24g): the file of the library module MP (`core::io::io_slice::repr`) by the crates' module lists, when it
+  exists"
+  [^String mp]
+  (when-let [f (get @lib-module-files mp)] (when (.exists (File. ^String f)) f)))
 
 (defn- lib-crate-root [^String crate]
   (when *lib-dir*
@@ -2134,7 +2156,8 @@
   "queue 600e: the symbols the upstream crates' IR defines and exports (core's and alloc's units, LIB_UNIT_UPSTREAM_DEFS, a
   symbol a line): a generic instance whose symbol with an upstream crate as its instantiating crate is among them is that
   crate's (share-generics' upstream_monomorphizations: `assert_failed::<Option<usize>, Option<usize>>`, core's `..EB4_`);
-  nil: none"
+  queue 600 H2: a program's too (build-run's native-run, RF_UPSTREAM_DEFS: every crate's exported defines of the std IR the
+  program links, rsi-build's); nil: none"
   nil)
 
 (def ^:private upstream-defs-memo (atom {}))
@@ -2153,13 +2176,26 @@
         ;; `#[inline(never)]` item reuses the upstream crate's instance; every other one is instantiated locally
         (when (and *upstream-defs* *local* (some #(not (and (vector? %) (#{:re-erased :re-static :re-early :re-bound} (first %)))) args)
                    ((:names (attrs-of d)) "inline(never)"))
-          (let [k [(:name *local*) d (erase-regions (vec args))]]
+          (let [k [(:name *local*) (:id *local*) (boolean *lib-crate*) d (erase-regions (vec args))]]
             (if (contains? @upstream-defs-memo k)
               (get @upstream-defs-memo k)
-              (let [r (some (fn [c] (when (not= c (:name *local*))
-                                      (let [sy (try (binding [*local* (assoc *local* :name c)] (v0-mangle d args true)) (catch Throwable _ nil))]
-                                        (when (and sy (contains? *upstream-defs* sy)) sy))))
-                            (distinct [(first (str/split d #"::")) "core" "alloc"]))]
+              (let [r (if *lib-crate*
+                        (some (fn [c] (when (not= c (:name *local*))
+                                        (let [sy (try (binding [*local* (assoc *local* :name c)] (v0-mangle d args true)) (catch Throwable _ nil))]
+                                          (when (and sy (contains? *upstream-defs* sy)) sy))))
+                              (distinct [(first (str/split d #"::")) "core" "alloc"]))
+                        ;; queue 600 H2: a program (no *lib-crate*): every upstream crate of *crates* that exports the instance
+                        ;; (upstream_monomorphizations_provider: the one of the lowest StableCrateId when several do), its
+                        ;; symbol with that crate as the instantiating crate, written as that crate's own unit writes it
+                        ;; (panic-assert-eq.rs: `assert_failed::<i32, i32>`, `#[inline(never)]`, std's instance `..Cs.._3std`)
+                        (->> (for [c (keys (:crates *crates*))
+                                   :let [id (try (crate-id c) (catch Throwable _ nil))]
+                                   :when (and id (not= id (:id *local*)))
+                                   :let [sy (try (binding [*lib-crate* c *local* {:name c :id id}] (v0-mangle d args true))
+                                                 (catch Throwable _ nil))]
+                                   :when (and sy (contains? *upstream-defs* sy))]
+                               [(u64 id) sy])
+                             (sort-by first) first second))]
                 (swap! upstream-defs-memo assoc k r)
                 r)))))))
 
@@ -2439,7 +2475,9 @@
     (throw (ex-info (str "mono: " d "'s attributes are not in core's sources (a macro-made item)") {:fact :callee})))
   (let [args (erase-regions args)
         {:keys [names]} (attrs-of d)]
-    (if (intrinsic? d)
+    ;; (queue 600g, slice 23g: type_id_eq, which rustc_codegen_llvm leaves to its fallback body, a call of that function as
+    ;; any other's, so lib-unit's L2 builds its instance: TypeId's PartialEq::eq)
+    (if (and (intrinsic? d) (not= "type_id_eq" (item-name-of d)))
       {:kind "intrinsic" :symbol "" :def (print-path d) :can-unwind false :track-caller false :intrinsic (item-name-of d)}
       (let [abi (fn-abi d)]
         (cond-> {:kind (or shim "item") :symbol (instance-symbol (cond-> {:def d :args args} shim (assoc :shim shim))) :def (print-path d)
@@ -2894,7 +2932,15 @@
                        :drop (if (build/needs-drop? c) [:fn (instance-symbol {:def (c/lang "drop_glue") :args [c] :shim :drop-glue})] [:null])
                        :size [:usize (long (:size l))]
                        :align [:usize (long (:align l))]
-                       :vptr (throw (ex-info "mono: a supertrait's vtable pointer" {:fact :vtable}))
+                       ;; queue 600c (slice 27c): a later supertrait's own vtable (TraitVPtr: vtable_allocation of C as that
+                       ;; supertrait), for one without parameters of its own (`dyn Error`'s Display after Debug); another refused
+                       :vptr (let [g (if (number? m)
+                                       (count (remove #(or (:self %) (= "Self" (str (:name %))) (= :lifetime (:kind %))) (:params (c/generics-of m))))
+                                       ;; (std's trait: its interface's generics, `(type "Self")` and lifetimes not counted)
+                                       (count (filter #(and (seq? %) (#{"type" "const"} (name (first %))) (not= "Self" (str (second %))))
+                                                      (:generics (get (:traits c/*si*) m)))))]
+                               (when (pos? (long (or g 0))) (throw (ex-info "mono: a generic supertrait's vtable pointer" {:fact :vtable})))
+                               [:vtable (vtable-alloc c m nil)])
                        :method (if-let [im (local-impl-method c (method-trait m) (method-name m))]
                                  (let [g (c/generics-of im)]
                                    (when (some #(#{:type :const} (:kind %)) (c/all-params g))

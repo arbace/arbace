@@ -791,6 +791,9 @@
       (cond
         (and (= i 0) (= pk "slice")) (let [el (layout lt (second (ty-struct pt)))] (when (and (not (zst? el)) (> (:align el) 1)) (:align el)))
         (and (= i 1) (= pk "dyn")) 8
+        ;; queue 600c (slice 27c): a struct whose unsized tail is a trait object (core::error::Request<'a>'s `Tagged<dyn
+        ;; Erased<'a>>`, Error::provide's `&mut Request`): the metadata a vtable pointer, `align 8` as a dyn's
+        (and (= i 1) (= pk "adt") (= :ptr (:prim (second (:pair (layout lt t)))))) 8
         ;; a struct with an unsized tail behind a fat pointer: the struct's own alignment, when the table has its layout
         (and (= i 0) (= pk "adt") (get lt (second pt)))
         (let [pl (layout lt pt)] (when (and (not (zst? pl)) (> (:align pl) 1)) (:align pl)))
@@ -1527,8 +1530,13 @@
                                                              :else v))
                                           at (fn [off sc] (if-let [v (some (fn [[o v]] (when (= o off) v)) live)] (widen v sc) {:ty (:imm sc) :v 'undef}))
                                           whole (some (fn [[_ v]] (when (:pair v) v)) live)]
-                                      ;; a field that is itself the whole pair (Option<&str>'s Some)
-                                      (or whole {:pair [(at 0 sa) (at boff sb)]}))
+                                      ;; a field that is itself the whole pair (Option<&str>'s Some); queue 600c (slice 28c): its
+                                      ;; halves widened to the destination's scalars too (Option<Option<u8>>'s Some of an
+                                      ;; Option<u8> whose tag is a bool: the i1 zext to the niche's i8, get_or_insert_with's
+                                      ;; `mem::replace(self, Some(f()))`)
+                                      (if whole
+                                        {:pair [(widen (first (:pair whole)) sa) (widen (second (:pair whole)) sb)]}
+                                        {:pair [(at 0 sa) (at boff sb)]}))
                               (unsupported "aggregate into an SSA local"))))
         set-discr! (fn [bb pl v]
                      (when-let [[tf imm] (tag-value (:ly pl) v)]
@@ -2960,15 +2968,16 @@
                                            ;; RF16: a memory field, when it is the tuple's one field that is not zero-sized (the tuple's
                                            ;; layout is then the field's, and the caller passes the tuple as that memory aggregate): by
                                            ;; pointer, copied into its place, or as the integer of its size
-                                           :memory (if (not= 1 (count (remove #(zst? (layout lt %)) tys)))
-                                                     (unsupported "memory aggregate in a spread argument of several fields")
-                                                     (let [nm (n nil)]
+                                           ;; (queue 600g, slice 23g: and among several fields, each its own argument as
+                                           ;; store_fn_arg takes it into the tuple's field: _print_fmt's closure's
+                                           ;; (&mut Formatter, BytesOrWideString) through FnOnce::call_once)
+                                           :memory (let [nm (n nil)]
                                                        (if (indirect? fl)
                                                          (do (memcpy! "start" fp {:ptr nm :align (:align fl)} (:size fl))
                                                              [['ptr (list :align (:align fl)) nm]])
                                                          (let [ci (cast-int fl)]
                                                            (store-cast! "start" ci nm fp (:size fl))
-                                                           [[ci nm]]))))
+                                                           [[ci nm]])))
                                            (unsupported "memory aggregate in a spread argument"))))
                                      (range) tys)))
                            (case (:kind ly)
