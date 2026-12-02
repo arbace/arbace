@@ -26870,3 +26870,20 @@ local copy of the interface's extra list) `<[u8]>::contains` still selects the P
 open. Measure against 20e: 45 rows gained, none lost; L2 5,832 equal, 58 differ, 51 refused of 5,941; items 303 of 325; own
 8,250 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 887 -> 832 rustc's of 8,935. Left in the
 survey's "Slice 21e".
+
+## 2026-12-02 — specialization, destructuring assignment, slice 22e (queue 600e, VM)
+
+Merged the slice 20 line (1273c94cd).
+- typeck.ae: defaulted trait parameters filled in interface clauses (SliceContains' BytewiseEq specialization applies:
+  `<[u8]>::contains` equal), and a type parameter Sized only by its environment's clause (OsString's From<&T> autorefs to &T:
+  equal).
+- lower.ae: a tuple's destructuring assignment desugared as rustc's destructure_assign. Before this the places were never
+  written, a miscompile in bidirectional_merge.
+- inline.ae: InstSimplify's associative xor fold in the clone.
+Alternatives considered: a hard-coded supertrait table for crate-private traits (rejected: the trait's facts come with the
+interface's extra file), and treating `?Sized` by a parameter list of its own (rejected: collect writes the implicit
+sizedness bounds the environment already holds).
+The measure ran on a copy of the main line's cache taken before slice 21's refresh: L2 6,338 equal, 79 differ, 24 refused of
+6,441; 21 rows gained against the main line's compare in that cache; 2 lost, libc's timespec Default impl number (the copied
+cache against this older tree); own 9,916; abort.rs 188 rustc's of 8,920. A probe with the inline.ae commit turned
+bidirectional_merge's 6 rows equal. Left in the survey's "Slice 22e".
