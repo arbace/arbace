@@ -26645,39 +26645,6 @@ too (same blind spot, but no row of std's compare reaches it; left, noted in the
 (three zeroed equal) and one std compare over slice 19g's unit: L2 6,197 -> 6,221 equal, 24 rows gained (zeroed,
 swap_unchecked, swap_if_less, quicksort's partition closures), none lost. No remeasure: the main line's slice 19 carries it.
 
-## 2026-12-01 — Rust C6: slice 21g, std's items: eight unowned non-equal ones fixed (queue 600g, VM)
-
-threads.rs' own rows being settled, the scope widened to std's 30 non-equal items of slice 20g's compare (355 of 385). Classified
-first: 7 were a stale cache (std-keys.txt from before ec8a82f0b, which keys the `__rustc::` internal symbols by their
-definitions; refreshed from q572's cache, no code), 2 the main line's (fs::Metadata, FileAttr's re-export), 10 600e's (goto or
-cleanup blocks, alloca count/order: left), 2 no items (backtrace::lock's instance, gimli::mmap). Of the 9 unowned, 8 fixed, one
-commit each, each probed alone (q600g/probe b30-b44, a probe export script putting a few keys' fresh bodies over the cache's):
-- codegen 81f42e9e7: `ptrtoint` of a constant address folded to a constant expression, as the IRBuilder folds
-  (stack_overflow::imp::init);
-- codegen 8b5930a78: an indirect constant of a ZST layout is no value (gimli Context::new);
-- collect adf81f14d: eval-int* takes `if` on a boolean literal under DropTemps (error_string's `TMPBUF_SZ`);
-- build a3257ad99: a byte string pattern on a slice or array becomes a slice (array) pattern of its bytes, const_to_pat's
-  valtree_to_pat (Components::parse_single_component); considered: comparing via `<[u8] as PartialEq>`, but rustc's MIR tests
-  the length and the bytes;
-- typeck 9937f1be1: check_expr_addr_of's rvalue hint, ExpectRvalueLikeUnsized for an unsized pointee under a match/if/block
-  operand (handle_split_dwarf's `&load.path.as_ref()?`); considered passing no expectation for every non-place operand, but
-  array literals (`&[a, b]` as &[T]) use the hint's element type;
-- expand, lib_unit 4273d3f5e: `#[alloc_error_handler]` expanded as rustc_builtin_macros does (the `const _` with
-  `__rust_alloc_error_handler`, the attribute's site for the track_caller Location), the internal symbol keyed
-  alloc-_-__rust_alloc_error_handler;
-- build_run eb6ecc19d: the const evaluator through `str::from_utf8(&[b'/'])`: const_eval_select's compile-time arm in a CTFE
-  call (ctfe-instance), a one-tuple's field, a typed element read, an enum's discriminant and a variant's field from bytes
-  (MAIN_SEPARATOR_STR: PathBuf::_push, Component::as_os_str). Considered: special-casing from_utf8's result, rejected (a
-  hand-made Result layout); the general reads serve other constants. Needs core's key
-  str-validations-run_utf8_validation-compiletime (added to this cache's core export, not recorded).
-Left: rust_eh_personality_impl (sign_lpad is `#[rustc_force_inline]`, rustc's ForceInline MIR pass; no MIR inliner here).
-simplify-aggregates' icmp rule: still no row reaches it (the smallsort `icmp uge` rows are 600e's block boundary).
-
-Measured once (scripts/go21.sh: std export, one round, compare, own, closures): std items 355 -> 370 of 385, L2 6,221 ->
-6,242 equal of 6,415, no equal row lost; own 9,258; threads.rs 899 -> 842 rustc's of 9,368 (std 332 -> 275); abort.rs 887 ->
-831 of 8,920; beyond abort.rs 12 -> 11. The core and alloc compares were not rerun (600c's units): typeck's and build's
-pattern changes reach them too, for 600c's next run. Survey: "Slice 21g".
-
 ## 2026-12-01 — std's differing L2 callees, slice 19e (queue 600e, VM)
 
 After the slice 18 merge (272e28491) the caches were exported again (core whole, 1,768 bodies, plus 2 of the old cache by key;
@@ -26751,6 +26718,7 @@ for raw_eq. std items 370 -> 376 of 385, L2 6,242 -> 6,353 equal of 6,483, no eq
 180 rustc's (std 161, non-core 14); abort.rs 831 -> 174; beyond abort.rs 11 -> 6. The core and alloc compares were not rerun
 (600c's units; typeck's and codegen's changes reach them). Survey: "Slice 22g", with the wanted keys (not recorded).
 
+
 ## 2026-12-01 — Rust C6: slice 22c, the NeverShortCircuit family (queue 600c, VM)
 
 What was done: the family's rows in std.rs' closure (core's unicode conversions through array::map's try_map), probed with
@@ -26811,6 +26779,112 @@ Alternatives considered:
 
 No gate.
 
+## 2026-12-01 — Rust C6: slice 21g, std's items: eight unowned non-equal ones fixed (queue 600g, VM)
+
+threads.rs' own rows being settled, the scope widened to std's 30 non-equal items of slice 20g's compare (355 of 385). Classified
+first: 7 were a stale cache (std-keys.txt from before ec8a82f0b, which keys the `__rustc::` internal symbols by their
+definitions; refreshed from q572's cache, no code), 2 the main line's (fs::Metadata, FileAttr's re-export), 10 600e's (goto or
+cleanup blocks, alloca count/order: left), 2 no items (backtrace::lock's instance, gimli::mmap). Of the 9 unowned, 8 fixed, one
+commit each, each probed alone (q600g/probe b30-b44, a probe export script putting a few keys' fresh bodies over the cache's):
+- codegen 81f42e9e7: `ptrtoint` of a constant address folded to a constant expression, as the IRBuilder folds
+  (stack_overflow::imp::init);
+- codegen 8b5930a78: an indirect constant of a ZST layout is no value (gimli Context::new);
+- collect adf81f14d: eval-int* takes `if` on a boolean literal under DropTemps (error_string's `TMPBUF_SZ`);
+- build a3257ad99: a byte string pattern on a slice or array becomes a slice (array) pattern of its bytes, const_to_pat's
+  valtree_to_pat (Components::parse_single_component); considered: comparing via `<[u8] as PartialEq>`, but rustc's MIR tests
+  the length and the bytes;
+- typeck 9937f1be1: check_expr_addr_of's rvalue hint, ExpectRvalueLikeUnsized for an unsized pointee under a match/if/block
+  operand (handle_split_dwarf's `&load.path.as_ref()?`); considered passing no expectation for every non-place operand, but
+  array literals (`&[a, b]` as &[T]) use the hint's element type;
+- expand, lib_unit 4273d3f5e: `#[alloc_error_handler]` expanded as rustc_builtin_macros does (the `const _` with
+  `__rust_alloc_error_handler`, the attribute's site for the track_caller Location), the internal symbol keyed
+  alloc-_-__rust_alloc_error_handler;
+- build_run eb6ecc19d: the const evaluator through `str::from_utf8(&[b'/'])`: const_eval_select's compile-time arm in a CTFE
+  call (ctfe-instance), a one-tuple's field, a typed element read, an enum's discriminant and a variant's field from bytes
+  (MAIN_SEPARATOR_STR: PathBuf::_push, Component::as_os_str). Considered: special-casing from_utf8's result, rejected (a
+  hand-made Result layout); the general reads serve other constants. Needs core's key
+  str-validations-run_utf8_validation-compiletime (added to this cache's core export, not recorded).
+Left: rust_eh_personality_impl (sign_lpad is `#[rustc_force_inline]`, rustc's ForceInline MIR pass; no MIR inliner here).
+simplify-aggregates' icmp rule: still no row reaches it (the smallsort `icmp uge` rows are 600e's block boundary).
+
+Measured once (scripts/go21.sh: std export, one round, compare, own, closures): std items 355 -> 370 of 385, L2 6,221 ->
+6,242 equal of 6,415, no equal row lost; own 9,258; threads.rs 899 -> 842 rustc's of 9,368 (std 332 -> 275); abort.rs 887 ->
+831 of 8,920; beyond abort.rs 12 -> 11. The core and alloc compares were not rerun (600c's units): typeck's and build's
+pattern changes reach them too, for 600c's next run. Survey: "Slice 21g".
+
+## 2026-12-02 — std's differing L2 callees, slice 20e (queue 600e, VM)
+
+Seven commits on the dev branch (fast-forwarded into 600e-std-diffs), each after rustc 1.99.1's source:
+- passes.ae: the Assert message's operands visited by Derefer, ElaborateBoxDerefs and term-places (super_assert_message), so
+  `*acc += 1` under `#[rustc_inherit_overflow_checks]` keeps the message's deref_copy.
+- build_run.ae: UnreachableEnumBranching compares a negative discriminant at its type's width (Ordering's Less = 255 at i8).
+- lib_unit.ae: the inliner takes panic_in_cleanup and panic_cannot_unwind as nounwind calls.
+- codegen.ae: SIMD vectors are always indirect, and reduce_all/any shift before the trunc; PassMode::Cast's store always goes
+  through its scratch and a memcpy (the alloca class: Context::new, Parker::new_in_place, Mutex::new, Tid::new); an unsized
+  place's drop passes its length; a raw pointer to an unsized place keeps its metadata.
+The alloca class was found by a reduction on the host's rustc 1.100 (`-C opt-level=0`): an Atomic::new result stored to a
+scratch and memcpy'd. rustc_codegen_llvm's store_arg in 1.99.1's source does the same. Alternatives: keep the direct store when
+the place is aligned (RF3's rule). That is wrong for 1.99.1: Context::new's reference IR spills. Not done: the SIMD vector as an
+SSA immediate (15 rows; a codegen-wide value kind), ForceInline for sign_lpad (1 row), and cherry-picking 600g's bdc86d4cd (the
+brief: merged at slice 19). The cache took 600g's 42 std inline keys locally (not recorded). Core, alloc and std were exported
+again, because the Derefer rule changes exported bodies. Measure (dev3 against dev2): 30 rows gained, none lost; L2 5,779
+equal, 93 differ, 61 refused of 5,933; items 301 of 325; own 8,195 (read back equal, both controls differ); own-std 73 down,
+0 up; abort.rs 932 -> 887 rustc's of 8,935; eval/std.rs 1,520 -> 1,475; threads.rs 1,365 -> 1,320. Left in the survey's
+"Slice 20e".
+
+## 2026-12-02 — Rust C6: slice 20's preparation, the side lines merged and std's refused L2 rows (queue 600, VM)
+
+What was done: the three side lines merged into the main line, each checked (every fix commit reverse-applies, the shared files
+read back balanced): 600c's 4dcf587bd (39c10a8ed; its own merge had kept 600e's c7d42b7bc over its d28e3eb95, by design),
+600g's 21f7403c5 (636cc0019) and 600e's 4f485efd4 (745611e0d; f42fe3115's first hunk fails the same way on 600e's own tip). Keys
+recorded as the single writer: core +1 array::try_from_fn's {constant#2} (22c; 20c's 15 were in 4cb2a0593), +1
+run_utf8_validation's compiletime (21g), +7 (600c's five of ANSWERS 600-6 and masks' {impl#29} TRUE/FALSE); 21g's other keys
+were committed, libc's two have no list, object's and memchr's were committed; the cache's std census key is now
+alloc-_-__rust_alloc_error_handler (`lib-unit keys std`, 4273d3f5e's mapping; no other std key changed).
+
+std's 36 refused L2 rows of slice 19 classified (s20/refused-classes.txt): const unevaluated 11, indirect constant of this
+layout 5 (600g's 8b5930a78 settles them), simd_shuffle index 4, raw_eq 3, not exported 2, spread memory aggregate 2, no callee 2,
+and one each. The largest class the front end owns, the unevaluated constants, has three causes: a crate-private trait's
+associated constant resolved to the trait's item (PrivateMethods::FALSE x4, IsUnit::IS_UNIT), MAIN_SEPARATOR_STR (600g's
+eb6ecc19d with the run_utf8_validation key) and inline consts of generic parents (Lru's, Components::next's, flush_buf's,
+TypeId::of of a fn-local type, from_raw_os_error's FUNCTIONS; left). Three commits: 669af8edb (build_run.ae: the trait constants'
+kinds from the pass, so resolve-assoc-fn takes the impl's), 3ea9d96ab (build_run.ae: IsUnit::IS_UNIT at a concrete Self, Self
+== ()), da1fdc6db (codegen.ae: non_ssa_locals over the mono-reachable blocks, as rustc 1.99.1's codegen_mir; RF3 had taken every
+block). Probed on std's _print_fmt over the union targets (4,839 callees): refused 29 -> 22, equal 4,699 -> 4,702, no equal row
+lost; <*const c_void as Pointer>::fmt and Component::as_os_str equal; Mask::resize now differs (its SIMD return, 600e's
+e8a1cedb6's class, merged after). rust-front essential and core-essential pass on the codegen change.
+
+Why: the coordinator's slice 20 preparation; the measure (600-6's refreshed tree) follows. Alternatives considered: CTFE of the
+type_id intrinsics for IS_UNIT (no other library constant needs them yet); keeping RF3's all-blocks analysis and dropping the
+ZST alloca at codegen (not rustc's rule). Shared files changed: build_run.ae (two commits), codegen.ae (one).
+
+## 2026-12-02 — Rust C6: slice 20, the whole tree refreshed after the third merge (queue 600, VM)
+
+What was done: by the coordinator's ANSWERS 600-6 the measure refreshed every crate of the own tree on the merged head (slice
+19 with 600c's 4dcf587bd, 600g's 21f7403c5, 600e's 4f485efd4 and slice 20's three fixes), since the main line's core and alloc own
+files dated from 11-26/27 and the backtrace crates' from 11-28. 600c's caches were copied once (s20/c600c with their dates) and
+their key lists unioned with this cache's; every crate was exported afresh (core 1,809 bodies, alloc 446, std 832, the seven
+backtrace crates and memchr, none refused), then core's, alloc's, the backtrace crates' and std's rounds (std capped at 12,
+converged at round 2) and one compare each; own, own-std and the closures once (s20/checks.sh).
+
+Numbers: std's L2 6,278 -> 6,316 equal of 6,438 (differs 124 -> 100, refused 36 -> 22), items 368 -> 379 of 385; core 936/937 and
+277/278, alloc 378/379 and 28/28, rustc_demangle 575/579, gimli 468/470, addr2line, miniz_oxide, object and adler2 all equal; own
+8,543 -> 9,896 defines; abort.rs 1,058 -> 209 rustc's (of 8,920), eval/std.rs 1,549 -> 231 (of 9,638), eval/threads.rs 1,094 -> 211
+(of 9,368); the 74 cases 85,209 -> 15,930. No case all own (std's own 193-195 left in each). No equal row of slice 19's std compare
+lost. 18 of std's differing L2 rows are object::read's impls numbered one short, the tree's std/deps/object-iface.edn predating
+600e's `core_error` cfg (found after std's export by 600g's note; slice 21 takes the regenerated interfaces). inline-keys --record:
+core +2, std +1.
+
+Regression (s20/reg/reg.sh, once, scoped to what the merges reach): pack-compare-test, inline-test (15/15), type-id-check (6/10, as
+before), essential, core-essential pass; std-iface --units (expand.ae's #[alloc_error_handler] items reach std's interface pass):
+every fact equal, the native extras' five counts as at slice 18 (the host's known summary drift). alloc-iface not run: neither
+4273d3f5e's expansion (std's alloc.rs alone) nor 38de4d869 (the compare's inliner) reaches alloc's interface pass.
+
+Why: 600-6's decision (the record is the main line's refreshed tree, not 600c's combined-tree estimate of 254/276/260).
+Alternatives considered: taking 600c's exports and own files as they were (built on code without 600e's passes.ae and 600g's
+typeck/build, and 600c's core export was mid-run); re-running std's rounds on regenerated deps interfaces (two more hours for 18
+rows of one known class; left to slice 21).
+
 ## 2026-12-02 — Rust C6: slice 24c, the three cases' census and the backtrace crates' units (queue 600c, VM)
 
 What was done:
@@ -26864,6 +26938,39 @@ Alternatives considered:
 
 No gate.
 
+
+## 2026-12-02 — Rust C6: slice 26c, core's last item and std's const-unevaluated rows (queue 600c, VM)
+
+What was done:
+- core's last refused item, PadAdapter::wrap: its parameters are early-bound lifetimes only, so it is built as an item at erased
+  regions (requires_monomorphization). Commit f0505fba5, build_run.
+- std's "const unevaluated" rows, probed on a copy of q572's cache (`lu26s`, read-only for q572), cut-down unit compare. Each
+  rule is its own commit:
+  - generic-parent inline consts whose body is parameter-free evaluated whole: be1aaab58;
+  - an inline const's named constants read like eval-const-whole's: d0499f0ff;
+  - TypeId of a struct local to an impl method: d47251a78, mono;
+  - CTFE's ReifyFnPointer cast with mono's fn-ptr-symbol: 446189cb8 and d7826b7bf.
+  All the probed rows are equal: 14 of 14 L2, 2 of 2 items.
+- One core and alloc measure: core 937/937 and 278/278, alloc 379/379 and 28/28, no row lost.
+
+Sources: rustc-1.99.1-src's rustc_monomorphize/src/collector.rs (requires_monomorphization via generics' own_requires_monomorphization),
+rustc_const_eval/src/interpret/cast.rs (ReifyFnPointer: Instance::resolve_for_fn_ptr, fn_ptr), rustc_middle/src/mir/mod.rs
+(try_const_mono_switchint), library/std/src/path.rs (Components::next, HAS_PREFIXES), library/std/src/io/error.rs
+(from_raw_os_error's FUNCTIONS), library/alloc/src/io/buffered/bufwriter.rs (flush_buf), library/alloc/src/boxed/convert.rs
+(StringError), library/std/src/backtrace_rs/symbolize/gimli/lru.rs, library/core/src/fmt/builders.rs.
+
+Why: the brief's items 1 and 2.
+
+Alternatives considered:
+- Recording the parameter-free rule only for named std consts: inline consts are keyed by their parent, so the parent's
+  identity body is used.
+- For FUNCTIONS, reading the reified functions from the record: CTFE resolves them itself, and mono already resolves instances.
+- IS_UNIT and PrivateMethods are left: they are trait constants resolved through blanket impls, outside the brief's classes.
+
+No gate.
+
+## 2026-12-02 — Rust C6: slice 22g, threads.rs 842 -> 180 rustc's: the backtrace crates rebuilt, std's rows (queue 600g, VM)
+
 ## 2026-12-02 — Rust C6: slice 23g, threads.rs 180 -> 146 rustc's: the unowned rows and std's leftovers (queue 600g, VM)
 
 Merged 600c's RemoveUninitDrops (0a684e599): 6328d3ae4, the journal's conflict kept both lines' entries. Per the
@@ -26883,3 +26990,22 @@ and rebuilt no crate's unit.
 Measured once: std L2 6,353 -> 6,386 equal of 6,484, items 376 of 385; own 9,962; threads.rs 180 -> 146 rustc's (std 128);
 abort.rs 174 -> 141; beyond abort.rs 6 -> 5. One equal row was lost, append_to_string<&File>: its body comes from the copied
 alloc export, made before 600c's line had my 22g DerefMut fix. Survey: "Slice 23g", with the wanted keys.
+
+Measured once: std's two rounds and compare, own, closures; then object rebuilt on memchr's export and std's compare rerun
+for raw_eq. std items 370 -> 376 of 385, L2 6,242 -> 6,353 equal of 6,483, no equal row lost; own 9,923; threads.rs 842 ->
+180 rustc's (std 161, non-core 14); abort.rs 831 -> 174; beyond abort.rs 11 -> 6. The core and alloc compares were not rerun
+(600c's units; typeck's and codegen's changes reach them). Survey: "Slice 22g", with the wanted keys (not recorded).
+
+## 2026-12-02 — SIMD vectors as SSA values, slice 21e (queue 600e, VM)
+
+Merged the slice 19 line (eff72d23f; the journal conflict kept both sides). codegen.ae (7c04c5a2f): a SIMD vector is a backend
+immediate, as in rustc_codegen_ssa's analyze.rs. An SSA local unless an argument, an aggregate's destination, borrowed or
+projected past a same-vector newtype field. Its operand is loaded, it is spilled into a scratch for an indirect argument,
+returned through a temporary and loaded, and transmuted by bitcast. One commit, because the operand, assignment and argument
+paths share the value's form. Alternative considered: keeping vectors in memory and re-ordering the allocas. Rejected: the
+reference's loads and stores follow from the immediate operands. typeck.ae (b4f88b310): clauses-entail? fills omitted
+defaulted trait parameters before elaborating supertraits. With BytewiseEq's facts in core's export (cmp/bytewise.rs added to a
+local copy of the interface's extra list) `<[u8]>::contains` still selects the PartialEq impl, so the specialization class is
+open. Measure against 20e: 45 rows gained, none lost; L2 5,832 equal, 58 differ, 51 refused of 5,941; items 303 of 325; own
+8,250 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 887 -> 832 rustc's of 8,935. Left in the
+survey's "Slice 21e".

@@ -7162,6 +7162,56 @@ Probes before the measure:
 **Left.** Box::leak and Arc's initialize_arcinner are std's instances of alloc's bodies. Their bodies now come from the same
 rule through alloc's export; std's L2 (the main line) confirms them.
 
+### Slice 26c: core's last item; std's "const unevaluated" rows (queue 600c)
+
+**core's last item.**
+- `fmt::builders::{impl#1}::wrap<'slot, 'fmt: 'buf + 'slot>` was refused as "generic (2 parameters)". Its two parameters
+  are early-bound lifetimes.
+- rustc codegens it as an item: requires_monomorphization counts only type and const parameters.
+- f0505fba5 build_run (shared): a def whose body names no type or const parameter is built as an item at erased regions.
+- core is now 278/278 items.
+
+**std's const-unevaluated rows.** These were probed on a copy of q572's lib-unit cache (`lu26s`; q572's cache was not written).
+- Std was built over eight std defs that reach the rows, at q572's std targets.
+- Std and alloc were exported in the copy with four keys added.
+- A unit cut down to the rows was then compared.
+
+The rows and their causes:
+- **Lru::default's `[const { MaybeUninit::uninit() }; N]`**: slice 22c's MaybeUninit rule already covers it. Its body was
+  only wanted (`backtrace_rs-symbolize-gimli-lru-{impl#0}-default-{constant#0}`).
+- **Components::next's `const { !HAS_PREFIXES }`** (a lifetime-generic parent): eval-inline-const-at now reads the constants
+  it names as eval-const-whole does: the interface's value, the local body, else a literal in the module source.
+  - The bool is then known at reprint, and codegen folds the guard's switch: rustc's mono-reachable SwitchInt(const), the
+    prefix arm gone, as in rustc's IR.
+  - Commit d0499f0ff. Key: `path-{impl#20}-next-{constant#0}`.
+- **BufWriter::flush_buf's io::const_error!** (a `&SimpleMessage`): an inline const of a generic item whose exported body names
+  none of the parent's type or const parameters now carries its :inline-def as a non-generic item's, and is evaluated whole.
+  If the export lacks the body, it is wanted.
+  - Commit be1aaab58. Key (alloc): `io-buffered-bufwriter-{impl#1}-flush_buf-{constant#0}`.
+- **TypeId::of::<StringError>** (a struct local to From<String> for Box<dyn Error>'s `from`): tid-adt-fp now finds an ADT
+  among the local items of an impl's method, taking the module's impl whose method declares it.
+  - Commit d47251a78 (mono, shared).
+- **from_raw_os_error's FUNCTIONS** (`&OsFunctions { .., decode_error_kind, is_interrupted }`): CTFE had no ReifyFnPointer
+  cast outside inline-fn-item.
+  - It now points at the function's allocation, its symbol mono's new fn-ptr-symbol (Instance::resolve_for_fn_ptr; a shim or
+    a #[track_caller] item refused).
+  - Commits 446189cb8 (mono) and d7826b7bf (build_run). Key: `io-error-{impl#0}-from_raw_os_error-FUNCTIONS`.
+
+Result on the cut-down unit: 14 of 14 L2 callees and 2 of 2 items equal. Equal now:
+- Lru::default, Components::next, from_raw_os_error, flush_buf, TypeId::of::<StringError>;
+- PathBuf::_push and Path::as_os_str (MAIN_SEPARATOR_STR's chain, already fixed);
+- the reified decode_error_kind and is_interrupted.
+
+**Measure (core and alloc, once).**
+- core L2 937/937 and items **278/278**: wrap is the new row, no other row changed.
+- alloc 379/379 and 28/28.
+- own 6,916.
+- Every control differs as it must.
+
+**Left.** The std build's other const wanted rows are not in this class. `core::unit::IsUnit::IS_UNIT` and
+`PrivateMethods::FALSE/TRUE` are trait associated constants whose wanted name is the trait's item, not the blanket impl's
+(`unit::{impl#0}::IS_UNIT` is generic, its value a TypeId comparison), so no key exports them.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
@@ -7894,6 +7944,44 @@ to classify by commit. The gained items are the merged lines': resume_unwind, pa
 control differs; own reads back equal and both its controls differ; own-std: 74 cases, none all own. inline-keys --record: no
 crate's list changed (std 325, core 1,530, alloc 396, addr2line 47, gimli 372, object 93).
 
+### Slice 20: the whole tree refreshed after the third merge (queue 600)
+
+On 088521d2a: slice 19's eff72d23f with 600c's 4dcf587bd, 600g's 21f7403c5 and 600e's 4f485efd4 merged, and slice 20's three fixes
+(669af8edb and 3ea9d96ab, build_run.ae: a crate-private trait's associated constants resolved to the impl's, IsUnit::IS_UNIT;
+da1fdc6db, codegen.ae: the locals' analysis over the mono-reachable blocks). By the coordinator's ANSWERS 600-6 the measure
+refreshes the whole tree, not std alone: the main line's own files of core and alloc dated from 11-26/27 and the backtrace crates'
+from 11-28. 600c's caches were copied in one pass (s20/c600c, dates in s20/c600c-dates.txt; its core export was being redone by 25c,
+so its native-core-items.edn was absent); only their key lists were taken, the inline keys unioned with this cache's. Every crate
+was exported afresh by the merged front end (600e's passes.ae 9cbc9bb0c and 600g's typeck and build reach every export: core
+1,809 bodies, alloc 446, std 832, gimli 386, object 105, addr2line 93, rustc_demangle 93, miniz_oxide 65, adler2 8, memchr 6, none
+refused), then core's and alloc's rounds, the backtrace crates' (600c's chains), std's (cap 12, converged at round 2), one compare
+each, own, own-std and the three closures.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 936 of 937 | 277 of 278 |
+| alloc | 378 of 379 | 28 of 28 |
+| rustc_demangle | 575 of 579 | 44 of 45 |
+| gimli | 468 of 470 | 11 of 11 |
+| addr2line, miniz_oxide, object, adler2 | all (233, 270, 40, 44) | all (8, 8, 2, 2) |
+| std | 6,316 of 6,438 (s19 6,278; 100 differ, 22 refused) | 379 of 385 (s19 368; 4 differ, 1 refused, 1 no-symbol) |
+
+| the refreshed tree | slice 19 | slice 20 |
+|---|---|---|
+| own defines | 8,543 | 9,896 |
+| abort.rs rustc's | 1,058 of 8,935 | 209 of 8,920 (std 193) |
+| eval/std.rs rustc's | 1,549 of 9,651 | 231 of 9,638 (std 193, hashbrown 21) |
+| eval/threads.rs rustc's | 1,094 of 9,383 | 211 of 9,368 (std 195) |
+| own-std, the 74 cases' rustc's | 85,209 | 15,930 |
+
+600c's combined-tree estimate (254, 276, 260) was on its older units with this line's slice 19 std; the record is this one. No
+equal row of slice 19's std compare was lost (6,646 -> 6,695 equal rows). No case is all own: each closure keeps std's own
+rustc defines (193-195) and a few of core, alloc, gimli, rustc_demangle, libc and panic_abort. The crossed control differs, own
+reads back equal with both controls differing. 18 of std's differing L2 rows are object::read's instances whose callee names
+an impl one short (`XsG_` against rustc's `XsH_`): the tree's std/deps/object-iface.edn predates 600e's `core_error` cfg
+(11-27; 600e's and 600g's of 11-30 count it); the next measure takes the regenerated interfaces. inline-keys --record: core +2
+(int_log10's u128, NonZero {impl#72}'s ilog10), std +1 (backtrace_rs' Lru default {constant#0}).
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,
@@ -7948,3 +8036,89 @@ Left:
   closure's built MIR at that comparison.
 - Iterator::position's check closures: 20 equal, 4 differ (600c's upvars fix in the merge built them).
 - the drop-flag family and NeverShortCircuit, parked.
+
+### Slice 20e (queue 600e): std's differing L2 callees, the alloca class and the Assert message
+
+The cache: 600g's 42 std inline keys added to std-inline-keys.txt locally (10 bodies taken from 600g's export first; not recorded),
+then core, alloc and std exported again on this slice's tree (the Derefer rule changes exported bodies), the 2 old core bodies the
+fresh export lacks appended by key as in 19e. One measure (build d3, compare dev3, own, own-std).
+
+The rules, each after rustc 1.99.1's source (`rustc-src`'s compiler):
+- passes.ae (9cbc9bb0c): MutVisitor's super_assert_message, the Assert message's operands (BoundsCheck's len and index, Overflow's
+  two, OverflowNeg's, the zero checks', MisalignedPointerDereference's) visited after the condition, by Derefer and
+  ElaborateBoxDerefs (map-term-places) and by term-places' uses. `*acc += 1` under `#[rustc_inherit_overflow_checks]` keeps the
+  message's `deref_copy` (its load stays, unused, where codegen skips the assert): Iterator::position's check closures (4) and
+  enumerate's try_fold closures (3). Their bodies are core's exports, so the rule shows only after core's export again.
+- build_run.ae (e90717e15): UnreachableEnumBranching compares a negative discriminant as the switch's value (SwitchInt's u128 at
+  the discriminant's width: Ordering's Less, -1, is 255 at i8). btree's find_key_index had its Less arm made unreachable (3).
+- lib_unit.ae (38de4d869): the inliner takes the terminate block's panic_in_cleanup and panic_cannot_unwind (`#[rustc_nounwind]`
+  lang items, no MIR callee) as calls that cannot unwind, so an inlined one stays a call at an invoke's site (Arc::<Inner>::new).
+- codegen.ae (e8a1cedb6): BackendRepr::SimdVector is passed and returned indirectly whatever its size (adjust_for_rust_abi:
+  `Simd<i8, 8>`'s splat returns through its sret), and simd_reduce_all/any shift each lane's most significant bit down before the
+  trunc (bitwise_red!'s vector_mask_to_bitmask).
+- codegen.ae (105ef3482): PassMode::Cast's store_arg always spills through its scratch and memcpys into the place, an aligned place
+  too (the store went straight into an aligned place). This is the alloca class: mpmc's Context::new, Parker::new_in_place,
+  futex Mutex::new, ReentrantLock's Tid::new and new, each Atomic::new result copied through the scratch. Context::new and
+  new_in_place are threads.rs rows (probe a1, on a copy of 600g's cache: both equal, Arc::<mpmc::Inner>::new equal with the
+  lib_unit rule; Box::leak stays, the drop-flag family).
+- codegen.ae (fdebb7772): an unsized place's drop passes its metadata (codegen_drop_terminator's `[llval, llextra]`), a memory fat
+  pointer's deref keeping its length: Box<[T]>'s drop glue (5).
+- codegen.ae (5265fa509): a raw pointer to an unsized place keeps its metadata as a reference does (`&raw const (*_1).0`,
+  len_of_slice_or_array's PtrMetadata of it): try_check_public_boundary's bounds check had a nil length.
+
+The measure (dev3 against dev2, by symbol): 30 rows gained (26 differs -> equal, 4 refused -> equal), **none lost**; 16 new rows
+(the added keys: 15 equal, 1 refused) and 1 no-symbol. **L2 5,779 equal / 93 differ / 61 refused of 5,933** (dev2: 5,735 /
+118 / 64 of 5,917). Items 301 equal, 6 differ of 325. own 8,150 -> **8,195**, read back equal, both controls differ.
+own-std: 73 down, 0 up, 1 same. **abort.rs 932 -> 887 rustc's of 8,935** (std 303 -> 258); eval/std.rs 1,520 -> 1,475;
+threads.rs 1,365 -> 1,320.
+
+Left (std's differing callees, by class):
+- ptr::copy's precondition at count 1 (21 rows of the sort family, and the MaybeUninit::zeroed rows): 600g's bdc86d4cd (inline.ae),
+  merged at slice 19. Not cherry-picked here, so they stay in this measure.
+- core_simd (15: valid, resize, to_bitmask_impl, bitand, simd_contains' closure): rustc keeps a SimdVector local an SSA immediate
+  (non_ssa_locals: is_backend_immediate holds for SimdVector), where ours makes every vector local memory (layout :kind :memory).
+  A call's indirect return into an SSA vector local is IndirectOperand: alloca, call, then load, which is rustc's order in valid.
+  The fix is an immediate vector kind across codegen's operand, assignment and argument paths. It is too wide for one slice.
+- OnceCell::try_init (6) and RangeInclusive::next: a drop flag and the allocas of an inlined get_or_init closure. Box::leak (2),
+  assume_init (10), btree mem::replace (3): the drop-flag family (parked).
+- `<[u8]>::contains` (`Xsf_` against rustc's `Xsg_`) and OsString's `From<&T>` (spec_to_os_string's impl): specialization's choice
+  of impl, mono's.
+- rust_eh_personality_impl: `#[rustc_force_inline]` sign_lpad. The ForceInline MIR pass is not ported, and std has this one use.
+- Timespec::to_timespec: libc's timespec Default impl number (a stale libc cache, the main agent's).
+
+### Slice 21e (queue 600e): SIMD vectors as SSA values; the specialization class
+
+5ac36071d merges the slice 19 line (eff72d23f). The only conflict was the journal; both sides are kept. Its sort rows are 600g's
+bdc86d4cd (ptr::copy's precondition at count 1), which arrive with the merge.
+
+The rules:
+- codegen.ae (7c04c5a2f): a SIMD vector is a backend immediate (analyze.rs' non_ssa_locals: is_backend_immediate holds for
+  BackendRepr::SimdVector). A vector local is SSA unless it is an argument (passed by pointer, the caller's memory), an
+  aggregate's or another rvalue's destination, borrowed, or projected past a newtype field of the same vector (Mask's Simd).
+  - Its operand is the vector loaded (load_operand's Immediate).
+  - As an argument it is stored into a scratch of its layout (codegen_argument: an Immediate under PassMode::Indirect).
+  - As an indirect return into an SSA local it goes into a temporary, loaded after the call (ReturnDest::IndirectOperand).
+  - The SIMD intrinsics take and give the immediate, and a transmute between vectors, or from a vector to a scalar, is a bitcast.
+  The operand, assignment and argument paths share the value's form, so this is one commit, not one per path. It fixes
+  core_simd's valid, resize, to_bitmask_impl and bitand, and simd_contains' closure (probe ps: every core_simd row equal; 35
+  rows differs -> equal against 20e's ps over the same root, with the merge's).
+- typeck.ae (b4f88b310): clauses-entail? fills a clause's omitted defaulted trait parameters (`T: BytewiseEq`'s `Rhs = Self`)
+  before elaborating supertraits. That is specializes' entailment for SliceContains' BytewiseEq impl over its PartialEq impl.
+  BytewiseEq's own facts are missing from core's export: cmp/bytewise.rs is not among the interface's extra files. With it added
+  to a local copy of the list (work/iface-extra-21.txt, not committed) core's export carries the trait and its impls. Even so,
+  `<[u8]>::contains` still calls impl#17 (`Xsf_`, the PartialEq impl) where rustc calls impl#18 (`Xsg_`). The selection's other
+  half is still to find: the impls' rank in resolve-assoc-fn, or BytewiseEq's impl predicates at u8. OsString's `From<&T>` is
+  the same specialization class.
+
+The measure, against 20e by symbol (dev3 -> dev4, the same targets; caches: core exported twice, the second time with
+bytewise.rs among the extra files, alloc and std once, all on this tree):
+- 45 rows gained (37 differs -> equal, 8 refused -> equal), **none lost**.
+- 2 rows refused -> differs: Components::next's and spec_from_iter_nested's rows, now built.
+- 10 new rows, all equal.
+- **L2 5,832 equal / 58 differ / 51 refused of 5,941**. Items 303 equal, 6 differ of 325.
+- own 8,195 -> **8,250**, read back equal, both controls differ. own-std: 73 down, 0 up, 1 same.
+- **abort.rs 887 -> 832 rustc's of 8,935** (std 258 -> 203). eval/std.rs 1,475 -> 1,420; threads.rs 1,320 -> 1,265.
+- Most of the gain is core_simd's rows (this slice) and the sort family (the merge).
+
+Left: the specialization selection above. Not mine: OnceCell::try_init and RangeInclusive::next (the drop-flag family, 600c),
+rust_eh_personality_impl's ForceInline (600g), Timespec's libc cache (the main line).

@@ -439,7 +439,10 @@ lib_export() {
     # queue 561 (C6 L3): a backtrace crate, over std's deps' caches (its module list there; the deps read up to it)
     adler2|memchr|rustc_demangle|miniz_oxide|object|gimli|addr2line)
       m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-$(bt_upto "$c")} ;;
-    *) echo "lib-export: alloc, std or a backtrace crate, not '$c'" >&2; return 2 ;;
+    # queue 600 (slice 21): hashbrown, std's vendored map, over std's deps' caches as a backtrace crate (its pass is read
+    # without DEPS_BACKTRACE): eval/std.rs' HashMap instances' 21 defines of hashbrown's unit
+    hashbrown) m=$work/std/deps/$c-modules.edn ;;
+    *) echo "lib-export: alloc, std, hashbrown or a backtrace crate, not '$c'" >&2; return 2 ;;
   esac
   fd=$(records_front) || return 1
   if [ -n "$kf" ]; then keys=$kf
