@@ -29790,3 +29790,37 @@ Details, counts and proposals RVS41-RVS43 in doc/asm/RISCV64-SURVEY.md, "As buil
   is, instead of Arbace (kept in Arbace, the crop's rule: the tests' words judged by Arbace); riscv64asm under `tamago/cmd/` (its
   `verify` would then convert it too: RVS42). Not built: the gate steps (RV9, RVS41), rv-go's object words through the decoder, LLVM's
   side of RV3 and RV4 (after RV2).
+
+## 2026-12-02 — RISC-V RV3, LLVM's side: the encoder and the assembler's acceptance (branch asm-rv3-1202)
+
+Built on the light lane (stage 0, under 1.1 GiB, no lock, nothing fetched), from `mac/asm-rv-1202` `153f7cecc` with the Go side
+(`7641b73b8`) merged. Sources read, all from `llvm-project-23.1.5.src.tar.xz` (`test/asm/corpora.edn`'s `:llvmorg-23.1.5`, SHA-256
+`fb50b1ea...`), extracted into the worktree's `.tmp/rv3/llvm/` and never committed: `llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp`,
+`MCTargetDesc/{RISCVMCCodeEmitter,RISCVMatInt,RISCVAsmBackend,RISCVMCTargetDesc,RISCVBaseInfo,RISCVMCExpr}.cpp`,
+`llvm/lib/TargetParser/RISCVISAInfo.cpp`, `llvm/utils/TableGen/AsmMatcherEmitter.cpp`, and the MCOperandPredicates and
+DirectiveInsn* classes of `llvm/lib/Target/RISCV/RISCVInstrInfo{,C,Zc}.td` and `RISCVInstrFormats{,C}.td`. Written by hand, no code
+copied (LICENSE.md, doc/ARBACE.md).
+
+- **What**: `arbace.repr.asm.riscv64.enc` (the operands' custom parsers, the matcher with LLVM 23's near-miss report, compression by the
+  CompressPats, the pseudo-instructions, the code emitter's expansions, the ISA string's state: `-mattr`, `.option`, `.attribute`),
+  `matint` (RISCVMatInt for li), `relax` (branch relaxation over a section's layout), `encheck` (the check); `bin/repr-asm --arch
+  riscv64 encode-check` and `relax-check`; the record `test/asm/encode-results-riscv64.edn`, classes and controls.
+- **Result**: MC/RISCV's 450 standard files (153 vendor files left for RVS4 (a)), **5,103 of 5,103 stated encodings equal** and **3,675 of
+  3,735 stated errors matched** (the 1,573 vector `CHECK-ERROR: instruction requires ...` lines counted with the `error:` lines), the
+  60 others classed: 41 object-level (RV5), 6 Y base, 4 unchecked prefix, 3 reader syntax, 3 unanchored fuzz checks, 2 RVV overlap
+  constraints, 1 spell suggestion. Branch relaxation: 82 of 82 stated targets of the four relaxation tests. Five plus one negative
+  controls fail as they must. Per file group in doc/asm/RISCV64-SURVEY.md, "As built: RV3, LLVM's side".
+- **How the work went**: the first run met 4,442 encodings by pairing each encoding line with the statement next to it; pairing a run's
+  blocks of CHECK lines with the statements between them, position by position, made it 4,877; the C and Zce implications
+  (`updateCZceFeatureImplications`: Zcd from C and D) 5,015; `zero_reg` alias operands, `--defsym`, the Y registers, Zvvm's tile
+  lambdas and `v0.scale` the rest. The errors went from 1,839 to 3,675 by reading AsmMatcherEmitter.cpp's own text rather than
+  memory: the formals padded with InvalidMatchClass, MultiMismatchFallback, too-few against an earlier mismatch, the register classes'
+  diagnostics for non-register operands; then `.option`/`.attribute` messages, the predicates' order (record names, sorted), the
+  bare-symbol rule of SImm12LO/UImm20LUI/UImm20AUIPC (a specifier required), and the operands' text where the forms keep no spelling.
+- **Alternatives**: llvm-mc's output as the reference (refused: RVS9 (a)'s own verdicts, no host toolchain at check time); FileCheck's
+  order search for every stated line (more lenient: a wrong instruction could be skipped; kept only as the fallback idea, the check ties
+  each line to its statement); the reader changed to keep parentheses and register spellings (RV1's forms, RVS22-RVS24, left as they are:
+  the text is read again only where a parser's message depends on it).
+- **Not done**: the vendor extensions, the object-level errors and fixups (RV5; the table needs the instructions' format for the fixup
+  kinds), the RVV overlap constraints, the Y base, spell suggestions, the errors' columns, the cross-check with Go's agreed words (RV4),
+  a gate step (RV9). `cells.edn` and `crops.edn` untouched (RVS2 (a)); no key moves (`test/gate/gate-key-crops-test.bash` passes).

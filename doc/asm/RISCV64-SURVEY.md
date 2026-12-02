@@ -1016,3 +1016,110 @@ Numbered from RVS41 (RV2's branch may take RVS27-RVS40); taken provisionally as 
 - **RVS43 riscv64asm's disagreements.** (a) recorded as data of RV4's cross-check, Go's code unchanged; (b) the Plan 9 printer's three
   (unsigned U-immediates, `X4`/`X27`, the dropped rounding mode) patched in Arbace's copy so the fixpoint closes. *Recommended: (a)*: the
   copy stays the vendored text, and the differences are what an independent decoder is for.
+
+## As built: RV3, LLVM's side (2026-12-02; branch `asm-rv3-1202`, from `mac/asm-rv-1202` `153f7cecc`, `7641b73b8` merged)
+
+RV3's LLVM side is built: riscv64's assembler over RV2's table, judged by MC/RISCV's own verdicts with no llvm-mc. Go's side of RV3
+(obj/riscv's forms, `go-encode-check`) is the section above's; the decoder and the canonical printer are RV4's.
+
+**The exit criterion, measured** (`bin/repr-asm --arch riscv64 encode-check`; about 15 s, 1.0 GiB peak, four threads). The standard
+files are MC/RISCV's 450 `.s` files that are not a vendor's (RVS4 (a): 153 vendor files, CORE-V's directory and every `x*` extension,
+recorded later), not another architecture's, not llvm-mc's disassembler input; 305 of them state an encoding or an error.
+
+| file group | files | stated encodings | equal | stated errors | matched |
+|---|---:|---:|---:|---:|---:|
+| I, M, A, E, H, Zi*, Za*, CSRs, privileged | 81 | 1,445 | 1,445 | 865 | 865 |
+| F, D, Q, Zfh, Zfa, Zfinx, Zdinx, Zhinx, Zfbfmin | 45 | 713 | 713 | 593 | 593 |
+| C, Zc* (compression) | 40 | 335 | 335 | 293 | 285 |
+| B, Zk (Zba, Zbb, Zbs, Zbc, Zbk*, Zk*) | 32 | 110 | 110 | 89 | 89 |
+| P (draft) | 4 | 774 | 774 | 150 | 150 |
+| V (`rvv/`) | 73 | 1,586 | 1,586 | 1,564 | 1,562 |
+| Y (`rvy/`, experimental) | 3 | 37 | 37 | 21 | 15 |
+| directives, relocations, attributes, options, data, fixups | 27 | 103 | 103 | 160 | 116 |
+| **total** | **305** | **5,103** | **5,103** | **3,735** | **3,675** |
+
+Every stated encoding is equal. 60 stated errors do not match, all classed (`test/asm/divergences-encode-riscv64.edn`):
+
+| class | status | rows | why |
+|---|---|---:|---|
+| `:object-level` | deferred (RV5) | 41 | the errors llvm-mc gives when it writes the object: fixups out of range or misaligned, `expected relocatable expression`, `%pcrel_lo`'s missing `%pcrel_hi`, data relocations, `.uleb128` differences, `.option exact`'s unrelaxed long branch |
+| `:rvy-base` | deferred | 6 | the experimental Y (CHERI) base in an ISA string (`rv64y0p98_...`) and its incompatibilities |
+| `:unchecked-prefix` | by design | 4 | `rv64dc-valid`'s `CHECK-NO-EXT-DC`: no RUN line checks it, the test states nothing |
+| `:reader-syntax` | deferred | 3 | RV1's reader refuses at the syntax level in its own words where AsmParser says `unknown token in expression` |
+| `:unanchored-fuzz` | by design | 3 | `rv32c-fuzzed-invalid`'s CHECK lines name no line (FileCheck finds them in order anywhere); the check ties each to its line |
+| `:rvv-constraints` | deferred | 2 | validateInstruction's register-group overlap checks need the instructions' RVVConstraint (TSFlags), not in the table |
+| `:spell-suggestion` | deferred | 1 | RISCVMnemonicSpellCheck's `did you mean: ...` |
+
+Five negative controls (`test/asm/controls-encode-riscv64.txt`) fail as they must: an encoding line given another's bytes, a compressed
+encoding given a 32-bit one's, an `.option arch` file's encoding swapped, an error given another range, an error given the vector
+extension's message. The record is `test/asm/encode-results-riscv64.edn` (each file's counts, every non-pass by ID).
+
+**Branch relaxation** (`bin/repr-asm --arch riscv64 relax-check`): `long-conditional-jump.s` (without and with C), `rv32-relaxation.s`
+and `rv64-relaxation.s` lay their sections out to a fixed point; **82 of 82 stated branch and jump targets** of their objdump runs
+(no linker relaxation) are the layout's, and a control (the C run's targets against a layout without C) fails as it must. These are
+object tests: the layout is the part of RV5 that MC does before the object (RVS9 (a)).
+
+**How a stated line is judged** (`arbace.repr.asm.riscv64.encheck`). Each llvm-mc run of the RUN lines (its triple, `-mcpu`, `-mattr`,
+`--defsym`) assembles the whole file once, item after item, with the ISA string's state. A stated encoding is held to the run that
+first checks its prefix (a line no run checks is still judged, under the file's first run). Its statement: the CHECK lines of a run
+form blocks (no statement between); each block is paired with the statements after it up to the next block (or before it, as the
+file writes its checks, by a vote over the blocks), their emitted instructions in order against the block's lines, when the counts
+agree; else the statement next to the line. The bytes are compared on every bit the line states (`A` and `0bAAAA...` are a fixup's).
+A stated error is an `error:` line (with `[[@LINE]]`, `[[@LINE+N]]`, `[[#@LINE-N]]` or `N:M:` its statement's line, else by place)
+or, under a prefix only `not llvm-mc` runs check, a line that is an error's text alone: the vector tests' 1,573 `CHECK-ERROR:
+instruction requires the following: ...` lines, which the survey's count of 4,021 `error:` lines left out. The message must contain the
+line's text as FileCheck matches it (`{{...}}` regular expressions). **Not judged**: an error's column, the `note:` lines, the
+`fixup A - offset ...` lines of `-show-encoding`, the CHECK texts (RV4's printer), the object and objdump lines (RV5).
+
+**What was built** (`arbace/repr/asm/riscv64/`; all under `arbace_crop_paths`' `arbace/repr/asm/*`, RVS20 (a)):
+
+- `enc.ae`, the assembler. The operands are parsed as RISCVAsmParser parses them: the custom parsers that the mnemonic's matchables
+  have at an operand's index first (ParseForAllFeatures), with their messages (CSRs by name, number and `.set` symbol, with their
+  features and RV32-only rule; rounding modes; fence sets; vtype's words grouped; `v0.t`; register lists and stack adjustments; call,
+  bare and jump symbols; GPR-as-FPR for Zfinx; even register pairs; zero-offset memory operands; fli's constants; `.insn`'s opcodes),
+  then a register or an expression with `(BASE)`. The match is the generated MatchInstructionImpl with ReportMultipleNearMisses, read
+  from `llvm/utils/TableGen/AsmMatcherEmitter.cpp`: the matchables (instructions, pseudo-instructions and InstAliases) in ClassInfo's
+  order, the formals padded with InvalidMatchClass, optional operands, validateOperandClass with the register classes' diagnostics
+  (also for a non-register operand), the near misses (one way wrong, else not reported) and LLVM 23's MultiMismatchFallback (the first
+  mismatch of each opcode that missed more than once, when nothing else is near), FilterNearMisses' duplicates and messages, getCustomOperandDiag's ranges.
+  Then validateInstruction (`cm.mvsa01`, `vmsge`'s), processInstruction (li by `matint.ae`; la, lla, lga, `la.tls.ie`, `la.tls.gd`;
+  the load and store to a symbol; sext and zext; vmsge{u} and the vmslt/vmsge immediates; c.addi's nop; pack's zext.h), compression
+  of each emitted instruction by the CompressPats in the `.td`'s order with the operand types' MCOperandPredicates (ported by name),
+  and the encoding: `:enc`'s fixed bits and runs through each operand's EncoderMethod, with the code emitter's own expansions (call,
+  tail, jump, tprel_add, tlsdesc_call; 8-byte calls as `-show-encoding` prints them). The ISA string: the triple, `-mcpu`, `-mattr`
+  with implications, RISCVMCTargetDesc's C and Zce implications (Zcd from C and D, Zcf on RV32, C from Zca, Zce), `.option`
+  (push, pop, arch with `+`, `-` and a full string, rvc, norvc, pic, nopic, relax, norelax, exact, noexact; its messages), `.attribute`
+  (tags, `arch` resetting the extensions), an ISA string's parse in outline (`rv32`/`rv64`, `i`/`e`/`g`, single letters, multi-letter
+  extensions, versions, the experimental versions' rule); `.insn` in both forms (its formats' Inst layouts from the codegen-only
+  `DirectiveInsn*` classes, which the table does not hold); data directives' range errors; `.equ`/`.set` symbols folded as
+  `parseExpression` folds them.
+- `matint.ae`: RISCVMatInt (generateInstSeq with every optimization: the shifted, leading-zeros, inverted, pack, Zbs, Zba and Zbb
+  variants), as li's expansion.
+- `relax.ae`: RISCVAsmBackend's relaxation (C.B*/C.J/C.JAL to their 32-bit forms, conditional branches to PseudoLongB*,
+  expandLongCondBr's inverted branch over JAL, 6 bytes when compressible) over a section's layout to a fixed point.
+- `encheck.ae`: the check above.
+
+**Findings.** LLVM 23's matcher reports a near miss also from opcodes that mismatched twice (MultiMismatchFallback), so `hfence.vvma
+zero, a1, a2` without H says `unexpected extra operand` while `sfence.inval.ir 0x10` says `invalid instruction`. Missing features are
+listed by their predicates' record names in order (`'Zbb' ..., 'Zcb' ...`), not by definition. `.insn j` puts `imm20` (after
+getImmOpValueAsrN<1>) straight into Inst{31-12}, unlike JAL. A register-class formal gives its diagnostic to an operand that is not
+a register (`register must be sp (x2)` for an integer). The forms keep no parentheses and no register spelling, so the operands' text
+is read again where a custom parser's message depends on it (register lists' `x1`/`ra`, `(foo)` against `foo`, an odd register of a
+pair in a statement the reader refuses).
+
+**Shared files touched**: `bin/repr-asm` (the riscv64 branch of `encode-check`, the verb `relax-check`, their header lines), the
+Makefile (`repr-asm-encode-riscv64`, `repr-asm-relax-riscv64`), `test/gate/gate-key-crops-test.bash` (the four new namespaces by name;
+it passes: no key moves), LICENSE.md and doc/ARBACE.md (one entry each). New: `test/asm/encode-results-riscv64.edn`,
+`divergences-encode-riscv64.edn`, `controls-encode-riscv64.txt`. Not touched: `cells.edn`, `crops.edn` (RVS2 (a)), the table, its
+generator, RV1's reader.
+
+**For RV5 (objects).** `enc/assemble-items` gives each item's emitted instructions with their MCInst (`:mc`: the instruction, its
+operands by name, an expression operand with its specifier `:spec` and its value as MCValue `:rel`) and the state they were made under
+(`:st`: features, pic); `:known` marks the bits left to a fixup. `relax/layout` gives each instruction's offset, final size and word
+with resolved in-section targets written. What RV5 still needs: each fixup's kind (getImmOpValue chooses it by the instruction's
+format, TSFlags' InstFormat, which the table does not hold yet: a field RV2's generator can add), R_RISCV_RELAX and R_RISCV_ALIGN,
+the label differences' relocation pairs, `.riscv.attributes`, e_flags and the mapping symbols, and the 41 object-level errors above.
+
+**Not done.** The vendor extensions (RVS4 (a)); the object-level errors (RV5); the RVV overlap constraints; the Y base; spell
+suggestions; the errors' columns and notes; the `-show-encoding` fixup lines; Go's corpus of words both of Go's descriptions agree on
+assembled by LLVM's encoder (RV4's cross-check); a gate step (RV9).
