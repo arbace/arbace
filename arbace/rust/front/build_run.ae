@@ -1581,6 +1581,11 @@
         (= 'const (first y))
         (let [tyf (nth y 2 nil) t (:tc (meta tyf)) v (nth y 3 nil) nc (:nc (meta v))
               [itext ival isfx] (when (and nc (nil? (first nc))) (inline-const tyf v args))
+              ;; queue 600c (slice 29c): a generic item's inline const valued at the instance stays a constant SimplifyConstCondition
+              ;; cannot fold (it ran on the generic MIR, where the constant is unevaluated); codegen's try_const_mono_switchint
+              ;; does (smallsort's `if const { size_of::<T>() <= 16 } && len >= 16`: rustc's `br` into the condition's block)
+              mono-ic? (and ival (seq args) (seq? ival) (= 'scalar (first ival)))
+              ival (if mono-ic? (apply list (concat ival [:mono-const])) ival)
               ptext (promoted-text v args)
               text (cond (and t (= :fndef (first t))) (build/fn-const-text t)
                          itext itext
@@ -1605,7 +1610,7 @@
                                                                     (param-free-inline-const? (str *instance-def* isfx))))
                                                            (cons (vary-meta (nth y 3) assoc :inline-def (str *instance-def* isfx)) (drop 4 y))
                                                            :else (drop 3 y))))
-                     m)))
+                     (cond-> m mono-ic? (assoc :mono-const true)))))
         :else (if m (with-meta y m) y)))
     (vector? x) (let [y (mapv #(reprint % args) x)] (if (meta x) (with-meta y (meta x)) y))
     (map? x) (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))]))
@@ -2355,7 +2360,17 @@
                              (update :stmts #(conj (vec %) (list 'assign dest (list 'use (list 'copy (apply list (concat pl ['(deref)])))))))
                              (assoc :term (list 'goto target))))
                      blk)))
-        b (update b :blocks #(mapv pclone %))]
+        b (update b :blocks #(mapv pclone %))
+        ;; queue 600c (slice 29c): simplify_duplicate_switch_targets (simplify.rs, InstSimplify's last step per block): a
+        ;; switch's targets that are its otherwise dropped (gimli's Attribute::value: `match self.name` arms a macro left
+        ;; empty, their blocks collapsed into the join by SimplifyCfg; rustc's `switch` lists only the other values)
+        dedup (fn [blk]
+                (let [t (:term blk)]
+                  (if (and (seq? t) (= "switch" (name (first t))) (some #(= (nth t 3) (second %)) (nth t 2)))
+                    (do (reset! changed true)
+                        (assoc blk :term (apply list (assoc (vec t) 2 (vec (remove #(= (nth t 3) (second %)) (nth t 2)))))))
+                    blk)))
+        b (update b :blocks #(mapv dedup %))]
     [b @changed @cloned]))
 
 (defn- o0-remove-zsts
