@@ -2556,6 +2556,49 @@
         [(assoc body :blocks (conj bs {:stmts [] :term '(unreachable) :cleanup false})) true]
         [body false]))))
 
+(defn- o0-force-inline
+  "queue 600g (slice 27g): ForceInline (inline.rs, run_optimization_passes' first inliner, at -O0 too) for a callee the
+  exported bodies mark #[rustc_force_inline] whose body is one block returning one of its arguments (std's personality
+  gcc.rs `sign_lpad(context, lpad) -> lpad` off pointer authentication): the call becomes `DEST = ARG` and a goto to its
+  return target, merged by SimplifyCfg as rustc's integrated body is; any other such callee left a call: [body changed?]"
+  [body]
+  (let [m (try (native-core-map) (catch Throwable _ {}))
+        trivial-arg (fn [e]
+                      (let [bs (:blocks (:body e))
+                            [b] bs
+                            st (remove #(and (seq? %) (#{'storage-live 'storage-dead 'place-mention 'nop} (first %))) (:stmts b))]
+                        (when (and (= 1 (count bs)) (= '(return) (seq (:term b))) (= 1 (count st)))
+                          (let [[k pl rv] (first st)]
+                            (when (and (= 'assign k) (= '(place 0) (seq pl)) (seq? rv) (= 'use (first rv))
+                                       (seq? (second rv)) (#{'copy 'move} (first (second rv))))
+                              (let [src (second (second rv))]
+                                (when (and (seq? src) (= 2 (count src)) (pos? (long (second src))))
+                                  (long (second src)))))))))
+        changed (atom false)
+        bs (mapv (fn [b]
+                   (let [t (:term b)]
+                     (if-not (and (seq? t) (= 'call (first t)) (seq? (second t)) (= 'const (first (second t))))
+                       b
+                       (let [[_ f args dest target] t
+                             ft (:tc (meta (nth f 2 nil)))
+                             ;; (the runtime body keeps no metadata: the function type's printed path too, crate-relative
+                             ;; in an export, `sys::personality::gcc::sign_lpad`, and the callee fact's :def)
+                             tyd (let [tyf (nth f 2 nil) st (when (seq? tyf) (nth tyf 2 nil))]
+                                   (when (and (seq? st) (= "fndef" (name (first st)))) (str (second st))))
+                             cf (some #(when (and (seq? %) (= 'callee (first %)) (map? (second %))) (:def (second %))) t)
+                             e (some #(when (string? %) (or (get m %) (get m (str "std::" %)) (get m (str "core::" %)) (get m (str "alloc::" %))))
+                                     [(when (and (vector? ft) (= :fndef (first ft))) (second ft)) cf tyd])
+                             k (when (and e (some #{"rustc_force_inline"} (:attrs e)) (some? target)) (trivial-arg e))]
+                         (if (and k (<= k (count args)))
+                           (let [a (nth args (dec k))
+                                 a (if (and (seq? a) (= 'move (first a))) (apply list 'copy (rest a)) a)]
+                             (reset! changed true)
+                             (-> b (update :stmts #(conj (vec %) (list 'assign dest (list 'use a))))
+                                 (assoc :term (list 'goto target))))
+                           b)))))
+                 (:blocks body))]
+    [(if @changed (assoc body :blocks bs) body) @changed]))
+
 (defn o0-normalize
   "BODY as rustc's -O0 optimizations would leave it for the passes our runtime MIR stops before (RemoveStorageMarkers,
   RemoveZsts' unit assignments, SimplifyCfg-final, InstSimplify's reborrow, SingleUseConsts (OURS? alone: our body, not the
@@ -2565,6 +2608,9 @@
   that changed it: [body #{kind}]; ZST: the locals RemoveZsts takes as zero-sized (queue 479, o0-remove-zsts)"
   [body & [ours? zst]]
   (let [kinds (atom #{})
+        ;; (queue 600g, slice 27g: ForceInline first, before RemoveStorageMarkers, as run_optimization_passes orders them)
+        [body cfi] (o0-force-inline body)
+        _ (when cfi (swap! kinds conj :force-inline))
         b (update body :blocks (fn [bs] (mapv #(update % :stmts strip-storage) bs)))
         _ (when (not= (:blocks b) (:blocks body)) (swap! kinds conj :storage))
         ;; queue 600e (slice 18e): InstSimplify-before-inline's primitive clones, before RemoveZsts and SimplifyCfg (rustc's order)
