@@ -8055,6 +8055,42 @@ an impl one short (`XsG_` against rustc's `XsH_`): the tree's std/deps/object-if
 (11-27; 600e's and 600g's of 11-30 count it); the next measure takes the regenerated interfaces. inline-keys --record: core +2
 (int_log10's u128, NonZero {impl#72}'s ilog10), std +1 (backtrace_rs' Lru default {constant#0}).
 
+### Slice 21: the tree refreshed after the fourth merge, hashbrown's unit, the deps interfaces (queue 600)
+
+On bf9f94713: slice 20 with 600c's b5067ae42 (24c-26c: RemoveUninitDrops for core and alloc, core's last item, std's unevaluated
+constants), 600g's 851a2f8ba (22g: raw_eq, a crate-and-module static, a mutable autoref; b77041f89 not taken, e8a1cedb6's `:simd`
+already covers it) and 600e's 756558116 (21e: SIMD vectors as SSA values, defaulted trait parameters in clauses-entail?). Before the
+measure: std's deps interfaces regenerated on the merged code (`std-iface --deps`, every crate: object-iface.edn now byte for byte
+600e's, with `core_error`), cmp/bytewise.rs added to core's interface extras (600e's SliceContains specialization), and hashbrown
+given the lib-unit pipeline: eval/std.rs' 21 hashbrown defines were one class, hashbrown's unit had none at all (5 items, 12
+copies, 4 instances); lib_export takes hashbrown over std's deps caches (e2688fc75, core-build.bash), its 5 census keys exported and
+built, 5 of 5 items and 16 of 16 L2 equal.
+
+The measure as slice 20's (s21/go.sh): every crate exported afresh (core 1,811 bodies, alloc 447, std 833, object 105 then 112
+after std's round, gimli 386, addr2line 93, rustc_demangle 93, miniz_oxide 65, adler2 8, hashbrown 7, memchr 6; none refused),
+the rounds, the compares, own, own-std, the closures.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 937 of 937 | 278 of 278 |
+| alloc | 379 of 379 | 28 of 28 |
+| rustc_demangle | 579 of 581 | 45 of 45 |
+| gimli, addr2line, miniz_oxide, object, adler2, hashbrown | all (470, 233, 270, 40, 44, 16) | all |
+| std | 6,428 of 6,483 (s20 6,316 of 6,438; 40 differ, 15 refused) | 381 of 385 (s20 379; 3 differ, 1 no-symbol) |
+
+| the refreshed tree | slice 20 | slice 21 |
+|---|---|---|
+| own defines | 9,896 | 10,037 |
+| abort.rs rustc's of 8,920 | 209 (std 193) | 91 (std 82, core 4, rustc_demangle 2, panic_abort 2, libc 1) |
+| eval/std.rs rustc's of 9,638 | 231 (std 193, hashbrown 21) | 91 (std 82, hashbrown 0) |
+| eval/threads.rs rustc's of 9,368 | 211 (std 195) | 92 (std 83) |
+| own-std, the 74 cases' rustc's | 15,930 | 7,185 |
+
+No case is all own. No equal row of slice 20's std compare was lost (6,695 -> 6,809 equal rows). object::read's rows went 18 -> 2
+with the regenerated interface (std's round 1 wanted object's renumbered read_error and eq impls, exported then). std's items left:
+find_frames, signal_handler, rust_eh_personality_impl differ, gimli::mmap no symbol. inline-keys --record: core +1, object +5,
+hashbrown's list new (2).
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,
