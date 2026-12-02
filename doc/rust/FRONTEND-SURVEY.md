@@ -8159,3 +8159,31 @@ std's abort.rs rows on the main line's tree before this slice: 193 std defines.
   family (600c); OnceCell::try_init (6, 600c); object::read (about 16, the main line's stale interface).
 - Mine: small_sort_general_with_scratch (6). It has an extra empty block before `icmp uge len, 8` in rustc's IR, the
   goto-chain/MergingSucc class that 600c reconciles, so I left it.
+
+### Slice 23e (queue 600e): the slice 21 merge, the census, a variant's namespace
+
+bc728b0cd merges the slice 21 line (04aa75d83). Both of the journal's conflicts keep both sides.
+
+Timespec::to_timespec and sleep (item 0): in the compare below they still call libc timespec Default's `Xs1_` where rustc's
+IR has `Xs1m_`. The cause is the build's dependency interfaces (`.tmp/rust-front/std/deps`, libc-iface.edn among them).
+This worktree's copy dated from 11-24, while the main line regenerated its own in slice 21. With the main line's deps copied
+in, a probe (ts) gives both rows equal. The same stale copy explains 22e's two lost rows.
+
+The census of abort.rs's std rows, on the main line's slice 21 own tree: 82 std defines rustc's (41 differ, 14 refused,
+27 have no row). Against this slice's std compare (a copy of the main line's caches, core, alloc and std exported on this tree,
+before the deps refresh):
+- 13 are equal. 15 with Timespec and sleep, which the deps refresh fixes.
+- 32 still differ, 14 are refused, 23 have no row.
+- The whole compare against the main line's slice 21, by symbol: 9 differs -> equal, 4 new rows equal, 2 equal -> differs
+  (the deps above).
+- Owners of what is left: small_sort (600c), the drop-flag and backtrace-crate rows (600c), io_slice and the type-alias rows
+  (600g), std's refused rows and its four differing items (the main line).
+
+The rule:
+- mono.ae (6cc841163): an enum's variant is in the type namespace (DefPathData::TypeNs). Its disambiguator counts the enum's
+  type parameters of its name, the generics' TypeNs definitions coming first. gimli's `Either<A, B>::B` constructor prints
+  `NtB_s_1B`. Before, its one-letter upper-case name read as a const's value namespace. `elf::Mapping::new`'s closure and
+  the Either constructor's two rows are equal.
+
+std's remaining std-diff class in the closure, thread_info::with_current_info, keeps an extra cleanup resume block: the no-op
+landing pad and MergingSucc class (600c). I did not change it.

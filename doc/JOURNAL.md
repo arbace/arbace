@@ -27022,3 +27022,13 @@ The measure ran on a copy of the main line's cache taken before slice 21's refre
 6,441; 21 rows gained against the main line's compare in that cache; 2 lost, libc's timespec Default impl number (the copied
 cache against this older tree); own 9,916; abort.rs 188 rustc's of 8,920. A probe with the inline.ae commit turned
 bidirectional_merge's 6 rows equal. Left in the survey's "Slice 22e".
+
+## 2026-12-02 — the slice 21 merge, abort.rs's census, a variant's namespace, slice 23e (queue 600e, VM)
+
+Merged 04aa75d83. Timespec::to_timespec and sleep differed because this worktree's `.tmp/rust-front/std/deps` interfaces were
+stale (11-24): with the main line's regenerated copy both are equal (probe ts). That also accounts for 22e's two lost rows,
+which I had put down to the libc cache. mono.ae: a variant's def key is in the type namespace with the disambiguator after the
+enum's type parameters of its name (rustc's DefPathData::TypeNs); gimli's Either::B constructor and its users are equal. The
+census of abort.rs's 82 std rows (slice 21's own tree) against this slice's one std compare: 13 equal, 32 differ, 14 refused,
+23 without a row; Timespec and sleep become equal with the deps refresh. No own recompute, as the coordinator asked: the main
+line's next measure gives the closure's numbers.
