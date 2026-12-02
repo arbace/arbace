@@ -3326,9 +3326,18 @@
   (let [trait-cl (fn [ps] (for [pr ps :when (and (seq? pr) (= 'trait (first pr))
                                                  (not (#{"core::marker::MetaSized"} (second pr))))]
                             (sty-param-subst pr [])))
+        ;; queue 600e (slice 21e): a clause that omits a defaulted trait parameter (`T: BytewiseEq`, its `Rhs = Self`) given
+        ;; the trait's defaults, substituted with the arguments before them, so that its supertraits elaborate fully
+        ;; (`PartialEq<T, T>`, the PartialEq impl's own clause: SliceContains' BytewiseEq impl specializes it)
+        fill (fn [tp targs]
+               (let [gs (:generics (get (:traits c/*si*) tp))]
+                 (reduce (fn [as g] (if (and (seq? g) (= 'type (first g)) (some? (nth g 2 nil)))
+                                      (conj as (sty-param-subst (nth g 2) as))
+                                      (reduced as)))
+                         (vec targs) (drop (count targs) gs))))
         elab (fn elab [cl depth]
                (cons cl (when (pos? depth)
-                          (let [[_ tp targs] cl]
+                          (let [[_ tp targs] cl targs (fill tp targs)]
                             (mapcat #(elab % (dec depth))
                                     (trait-cl (map #(sty-param-subst % (vec targs)) (:predicates (get (:traits c/*si*) tp)))))))))
         ea (set (mapcat #(elab % 3) (trait-cl (:predicates (get (:impls c/*si*) a)))))]
