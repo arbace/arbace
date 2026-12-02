@@ -1284,7 +1284,14 @@
          ["java/util/Date" "from" "(Ljava/time/Instant;)Ljava/util/Date;"] ["J2g_DateFrom" "java/time/Instant"]
          ;; System.inheritedChannel (JCS201 (a)): SelectorProvider.provider().inheritedChannel()
          ["java/lang/System" "inheritedChannel" "()Ljava/nio/channels/Channel;"]
-         ["J2g_SystemInheritedChannel" "java/nio/channels/spi/SelectorProvider"]}
+         ["J2g_SystemInheritedChannel" "java/nio/channels/spi/SelectorProvider"]
+         ;; System.getenv() (jrt-gaps-1202, log4j's StatusLogger in the Ghidra demo's sleighcompile): jdk26u's
+         ;; ProcessEnvironment.getenv(), the process's environment as an unmodifiable String map (its natives jrt's)
+         ["java/lang/System" "getenv" "()Ljava/util/Map;"] ["J2g_SystemGetenv" "java/lang/ProcessEnvironment"]
+         ;; ClassLoader.findResource(String) (jrt-gaps-1202, a loader's override calling super.findResource): jdk26u's
+         ;; body, null; a virtual call a loader's own override (support-super-helpers: a super call ClassLoader's body)
+         ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"]
+         ["J2g_ClassLoaderFindResource" "java/net/URL"]}
         ;; ClassLoader's resources (A5 of the Ghidra case study's G1 plan; J2G-SPEC §10.3, "Resources by
         ;; URL"): jdk.internal.jrt.ClassPathResources' (a loader's own override first)
         (concat
@@ -1303,6 +1310,12 @@
           [[["java/lang/reflect/Executable" "accessFlags" "()Ljava/util/Set;"]
             ["J2g_ExecutableAccessFlags" "jdk/internal/jrt/AccessFlagSupport"]]])))
 
+(def support-super-helpers
+  "The support functions of support-call-helpers that dispatch to a subclass's own override, by [owner name desc]: the
+function a super call (:special) of the member takes instead, the owner's body alone, so that an override's
+super.m() does not call itself (jrt-gaps-1202)."
+  {["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceSuper"})
+
 (defn throwable-print-helper
   "The support function of a call of a member of support-call-helpers declared by its owner
   (owner, the method's declaring class), when the class it needs has Java forms (main.ae then
@@ -1310,6 +1323,20 @@
   [owner name desc]
   (when-let [[f c] (get support-call-helpers [owner name desc])]
     (when (and (hand-written? owner) (translatable? c)
-               (or (not= owner "java/lang/ClassLoader") (class-loader-resource-ready? name desc)))
+               (or (not= owner "java/lang/ClassLoader")
+                   (not-any? (fn [[n d]] (and (= n name) (= d desc))) class-loader-resource-helpers)
+                   (class-loader-resource-ready? name desc)))
       f)))
+
+(def support-call-roots
+  "What a support function of support-call-helpers calls, by [owner name desc]: [class name desc] static methods reach
+reaches (and their classes initialized) when the program makes the call, not in every world (jrt-gaps-1202)."
+  {["java/lang/System" "getenv" "()Ljava/util/Map;"] [["java/lang/ProcessEnvironment" "getenv" "()Ljava/util/Map;"]]})
+
+(defn support-call-helper
+  "The support function a call of kind (:static, :virtual, :special ...) of a member of support-call-helpers takes:
+throwable-print-helper's, or for a super call of a dispatching one its support-super-helpers function."
+  [kind owner name desc]
+  (when-let [f (throwable-print-helper owner name desc)]
+    (or (when (= kind :special) (get support-super-helpers [owner name desc])) f)))
 
