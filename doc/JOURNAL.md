@@ -29701,3 +29701,20 @@ The user adopted every recommendation:
 
 The build tree, the JDK and the frozen JVM stay in the oracle tier by design. /root/jdk26u stays on this host for that tier and for
 /root/alliin.
+
+## 2026-12-02 — Three more light lines for the day's allowance: RISC-V RV5 and RV6, the .class crop's JV0-JV3, Ghidra's stage (c) built now
+
+The user asked for more light work to use this week's allowance today, and chose all three lines offered:
+- **RISC-V RV5 (objects) and RV6 (the static linker's relaxation).** This extends RVS21 (b) beyond RV4. It is still light, needs no
+  machine, and is scored apart until RV9.
+- **The .class crop's JV0-JV3** (read and print of class files as JVM forms; doc/classes/CLASSFILE-CROP-SURVEY.md on branch
+  class-survey-1202). The survey's JVS1-JVS19 are taken as it recommends; JVS20's first step is unparked.
+- **Ghidra's stage (c), the split by the class graph's components** (doc/go/J2G-SPLIT-SCC.md on branch j2g-scc-design-1202). It is
+  built now rather than after tonight's proof of stages (a) and (b).
+
+The lines already finished today, on their branches, none merged into next yet:
+- RISC-V RV0-RV4 on asm-rv-1202, with asm-rv3-1202 and asm-rv4-1202. Every stated encoding is met, and every disassembly's text
+  prints. The Go side passes every stated encoding, printed form and error of Go's riscv64 testdata.
+- jdk26u-optional JO1-JO4 on jdk-optional-1202 and jdk-optional-jo34-1202. The tree was fetched by pin (baf63fbe42b8, tree
+  6620560f9). With /root/jdk26u hidden, java-check's essential level passes 428 of 428 and jrt-derive passes.
+- Rust H1 and H2 on rust-host-1202 and rust-host-1202b. Synthetic: 67 of 67 own. Samples: 6 of 6, 5 own.
