@@ -7739,6 +7739,45 @@ str-validations-run_utf8_validation-compiletime; object read-{impl#2,3,4}-read_e
 the round's const and L2 wants as before (PrivateMethods::FALSE/TRUE, IsUnit::IS_UNIT, libc CLOCK_MONOTONIC and
 {impl#86}::default, core's _mm_pause).
 
+### Slice 23g: the unowned rows, std's leftovers in threads.rs (queue 600g)
+
+Merged 600c's RemoveUninitDrops (0a684e599, 6328d3ae4). I copied in 600c's core and alloc exports and own files rather than
+rebuilding them.
+1. The unowned rows:
+   - gimli's `OneShotLineRows::new(self)`: typeck c633ce2a0. The value path leaves the type alias's R and Offset out;
+     lower-generic-args writes each as `[:err "missing R"]`, and the alias's expansion repeats it. infer-holes made every
+     occurrence its own variable, so IncompleteLineProgram<_, <_ as Reader>::Offset> stayed unresolved. A left-out
+     parameter now has one variable per type; each `_` stays its own. The re-exported rows() calls
+     LineRows::<R, IncompleteLineProgram<R, Offset>, Offset>::new. The std rows behind it also need gimli's key
+     read-line-{impl#7}-new (wanted by the build; gimli's export is 600c's).
+   - rustc_demangle's enum inside a closure: no code. std/deps/rustc_demangle-iface.edn dated from Nov 25 (q600c, q572 and
+     q600e have the same). 600d's of Nov 29 has the enum. Copied in, probe b49 has try_parse_str_chars and its 133 callees
+     equal. The crate's unit is 600c's to rebuild on it.
+2. std's rows, others' classes set aside:
+   - Box::leak and assume_init are equal with RemoveUninitDrops. initialize_arcinner is left at an alloca count (600e's).
+   - codegen ff964e39e: an unsized slice place is dropped with its metadata, codegen_drop_terminator's [llval, llextra]
+     (Box<[T]>'s drop glue: drop_glue::<[T]>(ptr, len), 5 rows). A spread "rust-call" argument also takes a memory
+     field among several (_print_fmt's closure through FnOnce::call_once, 2 rows).
+   - mono 29c60a3c4: type_id_eq's call is a call of its fallback body (TypeId's PartialEq::eq and type_id_eq).
+   - Left and unowned: core's io_slice repr (`#[path] mod repr` in cfg_select: its #[inline] attributes not in core's attrs,
+     4 rows, core's attributes); swap_nonoverlapping_bytes' fn-local const generic (3); core_simd (600e).
+
+Measured once (scripts/go23.sh: std export, two rounds, compare, own, closures; all rc 0):
+
+| | 22g | 23g |
+|---|---|---|
+| std items equal | 376 of 385 | 376 of 385 |
+| std L2 equal | 6,353 of 6,483 | **6,386 of 6,484** (differs 104 -> 76, refused 26 -> 22) |
+| own defines | 9,923 | 9,962 (read back equal, both controls differ) |
+| threads.rs rustc's | 180 of 9,368 | **146** (std 161 -> 128) |
+| abort.rs rustc's | 174 of 8,920 | **141** (std 155 -> 123) |
+| beyond abort.rs | 6 | 5 |
+
+One equal row was lost: append_to_string for default_read_to_string<&File>. Its body is in 600c's copied alloc export,
+which predates my DerefMut fix (99a6f155f); it comes back when 600c's line takes 22g. Wanted keys (not recorded): core
+intrinsics-type_id_eq, array-try_from_fn-{constant#2}, num-imp-int_log10-u128, num-nonzero-{impl#72}-ilog10 with 22g's
+six; std backtrace_rs-symbolize-gimli-lru-{impl#0}-default-{constant#0}; gimli read-line-{impl#7}-new.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
