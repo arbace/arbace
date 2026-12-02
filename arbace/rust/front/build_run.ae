@@ -1584,7 +1584,11 @@
               ;; queue 600c (slice 29c): a generic item's inline const valued at the instance stays a constant SimplifyConstCondition
               ;; cannot fold (it ran on the generic MIR, where the constant is unevaluated); codegen's try_const_mono_switchint
               ;; does (smallsort's `if const { size_of::<T>() <= 16 } && len >= 16`: rustc's `br` into the condition's block)
-              mono-ic? (and ival (seq args) (seq? ival) (= 'scalar (first ival)))
+              ;; (queue 600g, slice 28g: and only when its body names the parent's parameters: an item generic in regions alone,
+              ;; Components::next's `_ if const { !HAS_PREFIXES } => unreachable!()`, had its guard folded on the MIR, the
+              ;; unreachable arm's goto merged away)
+              mono-ic? (and ival (seq args) (seq? ival) (= 'scalar (first ival)) isfx
+                            (not (param-free-inline-const? (str *instance-def* isfx))))
               ival (if mono-ic? (apply list (concat ival [:mono-const])) ival)
               ptext (promoted-text v args)
               text (cond (and t (= :fndef (first t))) (build/fn-const-text t)
@@ -2118,15 +2122,15 @@
                (set (for [i (range (count gt)) :let [g (nth gt i)]
                           :when (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq g))]
                       i)))
-        ;; queue 600c (slice 30c): the generic locals whose generic type is not Freeze (a parameter's or a projection's type in a
-        ;; field: is_freeze unproven): rustc's CopyProp ran on the generic body, where a borrowed such local is no SSA local
-        ;; (addr2line's ResUnits::parse: `offset`, DebugInfoOffset<R::Offset>, borrowed by binary_search_by_key and `==`; its
-        ;; `copy offset` into ResUnit's operand stays, a load before LazyFunctions::new)
-        nfz (when conc
-              (set (for [i (range (count gt)) :let [g (nth gt i)]
-                         :when (and (not (contains? conc i)) (vector? g)
-                                    (not (try ((requiring-resolve 'arbace.rust.front.passes/freeze?) g) (catch Throwable _ false))))]
-                     i)))]
+        ;; queue 600g (slice 28g): the locals whose generic type has a parameter and is not known Freeze there (CopyProp ran on
+        ;; the generic body: SsaLocals keeps a shared-borrowed local SSA only when its type is Freeze in that body's typing env,
+        ;; `Option<RawRngListEntry<R::Offset>>` not, though Freeze at every instance)
+        unfz (when conc
+               (let [fz? (requiring-resolve 'arbace.rust.front.passes/freeze?)]
+                 (not-empty (set (for [i (range (count gt)) :let [g (nth gt i)]
+                                       :when (and (vector? g) (not (contains? conc i))
+                                                  (not (try (fz? g) (catch Throwable _ false))))]
+                                   i)))))]
     ;; LowerIntrinsics again at the instance (its own port may have grown since the export); queue 483: then LowerSliceLenCalls,
     ;; rustc's optimized_mir's (the record's: `_n = PtrMetadata(copy _s)` where the built body calls `<[T]>::len`, str::len's and
     ;; every slice method's), as runtime-body lowers the program's own bodies: the instance is our lowering of what codegen
@@ -2140,7 +2144,7 @@
                                                   (closure-aggregates (prune-const-arms (update lb :blocks lower-slice-len-calls))))
                                           (seq zst) (assoc :zst-locals zst)
                                           conc (assoc :concrete-locals conc)
-                                          (seq nfz) (assoc :generic-nonfreeze nfz))})))
+                                          unfz (assoc :unfreeze-locals unfz))})))
 
 
 (defn- ctfe-instance
@@ -2251,7 +2255,7 @@
        :ssa? (fn [l] (and (not (.contains many l))
                           (if (<= 1 (long l) nargs) (nil? (.get defs l)) (= 1 (.get defs l)))
                           (or (not (.contains borrowed l))
-                              (boolean (and *freeze-ty?* (not (:generic-nonfreeze (nth (:locals body) l nil))) (*freeze-ty?* (ty l)))))))})))
+                              (boolean (and *freeze-ty?* (not (:unfreeze (nth (:locals body) l nil))) (*freeze-ty?* (ty l)))))))})))
 
 (defn- o0-copy-prop
   "CopyProp's case at -O0 (copy_prop.rs, ssa.rs' compute_copy_classes): a local defined once by `_t = move|copy _s`, both SSA,
@@ -2776,9 +2780,12 @@
       ;; `?`'s `val` (rustc-demangle's print_path, `self.print_sep_list(..)?;`) went with its ControlFlow's downcast read)
       (let [dm (:debug rb)
             dm? (and (seq dm) (every? map? dm))
-            nfz (:generic-nonfreeze ib)
-            rb (if (seq nfz) (update rb :locals (fn [ls] (vec (map-indexed (fn [i l] (if (and (map? l) (contains? nfz i)) (assoc l :generic-nonfreeze true) l)) ls)))) rb)
-            [b] (o0-normalize (cond-> (o0-opaque-drops rb ib) dm? (assoc :debug (mapv #(list 'debug (:value %)) dm))) true (:zst-locals ib))]
+            ;; (queue 600g, slice 28g: the generic body's non-Freeze locals marked for o0-ssa, through its renumberings)
+            uf (:unfreeze-locals ib)
+            rb (cond-> rb (and uf (= (count (:locals rb)) (count locs)))
+                 (update :locals (fn [ls] (vec (map-indexed (fn [i l] (cond-> l (and (map? l) (contains? uf i)) (assoc :unfreeze true))) ls)))))
+            [b] (o0-normalize (cond-> (o0-opaque-drops rb ib) dm? (assoc :debug (mapv #(list 'debug (:value %)) dm))) true (:zst-locals ib))
+            b (cond-> b uf (update :locals (fn [ls] (mapv #(if (map? %) (dissoc % :unfreeze) %) ls))))]
         (cond-> b dm? (assoc :debug (mapv (fn [m d] (assoc m :value (second d))) dm (:debug b))))))))
 
 (defn- first-diff
