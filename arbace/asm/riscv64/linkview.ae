@@ -196,6 +196,19 @@
                                       (into base (d/features t (if (str/starts-with? (subs nm 2) "rv32") 32 64) (arch-mattr (subs nm 2))))
                                       base)))
             groups (partition-by :addr ss)
+            ;; -r: the section's relocations, printed after the instruction they fall in (printRelocation); an executable's by
+            ;; address, an object's by offset
+            rels (when (:relocs? opts)
+                   (let [rs (first (filter #(and (#{4 9} (long (:type %))) (= (long (:info %)) (long (:index s)))) secs))]
+                     (when rs (vec (sort-by :offset (filter #(= (long (:target %)) (long (:index s))) (:relocs o)))))))
+            rel-adj (if (= 1 (u (:bytes o) 16 2)) 0 sa)
+            rel-lines (fn [^long from ^long to]
+                        (for [r rels :let [ro (- (long (:offset r)) rel-adj)] :when (and (>= ro from) (< ro to))]
+                          (let [y (when (pos? (long (:sym r))) (nth (:symbols o) (:sym r) nil))
+                                nm (cond (nil? y) "*ABS*" (= 3 (long (:type y))) (sec-name o (:shndx y)) :else (:name y))
+                                a (long (:addend r))]
+                            (str "\t\t" (format (if (:c32 o) "%08x" "%016x") (:offset r)) ":  " (rl/reloc-name (:type r)) "\t"
+                                 nm (cond (pos? a) (str "+0x" (hex a)) (neg? a) (str "-0x" (hex (- a))) :else "")))))
             state (atom {})
             printed (volatile! false)]
         (doseq [[gi grp] (map-indexed vector groups)]
@@ -211,7 +224,8 @@
                 (reset! state {})
                 (loop [i (- start sa)]
                   (when (< i (- end sa))
-                    (let [z (loop [k i] (if (and (< k (- end sa)) (zero? (aget b k))) (recur (inc k)) (- k i)))]
+                    (let [z (loop [k i] (if (and (< k (- end sa)) (zero? (aget b k))) (recur (inc k)) (- k i)))
+                          z (if-let [r (first (filter #(>= (- (long (:offset %)) rel-adj) i) rels))] (min z (- (- (long (:offset r)) rel-adj) i)) z)]
                       (if (>= z 8)
                         (do (.add out "\t\t...") (recur (+ i (bit-and z (bit-not 3)))))
                         (let [m (isa-at (+ sa i))
@@ -236,6 +250,7 @@
                               ts (when tg (let [tg (long tg) y (target-sym tg)]
                                             (when y (let [disp (- tg (long (:addr y)))] (str " <" (:name y) (when-not (zero? disp) (str "+0x" (hex disp))) ">")))))]
                           (.add out (str head rawt (apply str (repeat padn \space)) txt ts))
+                          (doseq [l (rel-lines i (+ i size))] (.add out l))
                           (if (:fail e) (reset! state {}) (update-state! e addr state))
                           (recur (+ i size)))))))))))))
     (vec out)))
@@ -250,7 +265,7 @@
         only (let [xs (concat (map second (re-seq #"(?:^|\s)(?:-j|--section)\s+(\S+)" (str/join " " args))) (map second (re-seq #"--section=(\S+)" (str/join " " args))))]
                (when (seq xs) (set xs)))
         o (if only (assoc o :sections (vec (for [s (:sections o)] (assoc s :shown? (contains? only (:name s)))))) o)
-        dopts {:no-raw (has "--no-show-raw-insn") :no-aliases (contains? mopts "no-aliases") :numeric (contains? mopts "numeric")
+        dopts {:no-raw (has "--no-show-raw-insn") :relocs? (has "-r" "--reloc") :no-aliases (contains? mopts "no-aliases") :numeric (contains? mopts "numeric")
                :no-imm-hex (has "--no-print-imm-hex") :only only
                :mattr (vec (mapcat #(str/split % #",") (map second (re-seq #"--?mattr=(\S+)" (str/join " " args)))))}]
     (vec (concat ["" (str nm ":\tfile format " (if (:c32 o) "elf32-littleriscv" "elf64-littleriscv"))]

@@ -78,7 +78,9 @@
     (when-not (= 1 (:type h)) (if (= 3 (:type h)) (unsupported :shared (str path ": a shared object")) (fail (str path ": not a relocatable object"))))
     (when-not (= (:machine *arch*) (:machine h)) (fail (str path ": not an " (:name *arch*) " object")))
     {:idx fi :path path :o o
-     :relocs (group-by :target (:relocs o))}))
+     :relocs (group-by :target (:relocs o))
+     ;; (--emit-relocs: the relocations an output keeps, when they are not the applied ones; RV6)
+     :emit (when (:emit-relocs o) (group-by :target (:emit-relocs o)))}))
 
 (defn- groups
   "The object's groups: [SIGNATURE COMDAT? [MEMBER-INDEX...]]."
@@ -324,7 +326,7 @@
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...): {:bytes BYTES} (and :layout with the option :layout), or {:error MESSAGE}, or
   {:unsupported CLASS :what TEXT}."
-  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script] :or {entry "_start"}}]]
+  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script emit-relocs] :or {entry "_start"}}]]
   (try
     (let [image-base (:image-base *arch*) max-page (:max-page *arch*) common-page (:common-page *arch*)
           aarch64? (= 183 (:machine *arch*))
@@ -405,7 +407,11 @@
                         o (osec! n (:type s) (:flags s))]
                     (when (and (not (zero? (bit-and (long (:flags s)) SHF_MERGE))) (seq (get (:relocs f) i)))
                       (unsupported :merge-relocs (str (:name s) ": relocations in a mergeable section")))
-                    (add-item! o {:kind :isec :key [(:idx f) i] :sname (:name s)} s)))))
+                    (add-item! o {:kind :isec :key [(:idx f) i] :sname (:name s)} s)
+                    ;; --emit-relocs: the output section's relocations, .rela beside it (copyRelocations)
+                    (when (and emit-relocs (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))) (seq (get (or (:emit f) (:relocs f)) i)))
+                      (add-item! (osec! (str ".rela" n) elf/SHT_RELA elf/SHF_INFO_LINK) {:kind :rela :key [(:idx f) i] :target n}
+                                 {:type elf/SHT_RELA :flags elf/SHF_INFO_LINK :align 8 :entsize 24}))))))
           ;; commons: a BSS section of each, in the symbol table's order
           _ (doseq [[n g] table :when (= :common (:state g))]
               (add-item! (osec! ".bss" elf/SHT_NOBITS 0) {:kind :common :name n}
@@ -547,6 +553,7 @@
                                (vreset! seen-relro true))
                              o))))
           ;; each output section's items laid out: the mergeable inputs as one synthetic section at the first one's place
+          rela-place (java.util.HashMap.)
           place (java.util.HashMap.)  ;; [fi i] -> [osec-name offset] or [osec-name {in-off out-off}]
           commons (java.util.HashMap.)
           contents (java.util.HashMap.) ;; osec name -> {:size :parts [[off bytes]]}
@@ -601,6 +608,8 @@
                                        :eh (let [p (align-up at (long (:align eh)))] (vreset! eh-off [n p]) (.add parts [p (:bytes eh)]) (+ p (alength ^bytes (:bytes eh))))
                                        :rvattr (do (.add parts [at rv-attrs]) (+ at (alength ^bytes rv-attrs)))
                                        :assign (do (.put script-vals [:off (:name it)] [n at (:expr it)]) at)
+                                       :rela (let [[fi i] (:key it) f (nth files fi) k (count (get (or (:emit f) (:relocs f)) i))]
+                                               (.put rela-place (:key it) [n at (:target it)]) (+ at (* 24 k)))
                                        :got (let [p (align-up at 8)] (vreset! got-off [n p]) (+ p (* 8 (+ got-header (.size got)))))
                                        :gotplt (let [p (align-up at 8)] (vreset! gotplt-off [n p]) (+ p 24))
                                        :relro-pad at))
@@ -967,7 +976,7 @@
                                                                                  (some? (.get place [fi sh]))))
                                    :when (not (and (.startsWith ^String (:name s) ".L") (< 0 sh 0xff00)
                                                    (not (zero? (bit-and (long (:flags (sec-of files fi sh))) SHF_MERGE)))))]
-                               {:file fi :name (:name s) :bind elf/STB_LOCAL :type (:type s) :other (:other s)
+                               {:file fi :ref [:local fi i] :name (:name s) :bind elf/STB_LOCAL :type (:type s) :other (:other s)
                                 :shndx (cond (= sh elf/SHN_ABS) elf/SHN_ABS (zero? sh) 0 :else (out-shndx fi sh))
                                 :value (cond (= sh elf/SHN_ABS) (:value s) (zero? sh) 0 :else (sym-va [:local fi i] 0)) :size (:size s)}))
           internal (count files)
@@ -995,17 +1004,48 @@
                                                                   [(out-shndx (:file g) sh) (sym-va [:global n] 0) (:file g)]))
                                             (= st :common) [(long (shidx (first (.get commons n)))) (sym-va [:global n] 0) (:file g)]
                                             :else [0 0 (:file g)])]
-                                  {:file file :name n
+                                  {:file file :name n :ref [:global n]
                                    :bind (cond hidden elf/STB_LOCAL (and (= st :undef) (some? madev)) elf/STB_GLOBAL (:weak g) elf/STB_WEAK :else elf/STB_GLOBAL)
                                    :type (if (some? madev) elf/STT_NOTYPE (if (= st :common) elf/STT_OBJECT (:type s)))
                                    :other (if (some? madev) STV_HIDDEN v)
                                    :shndx shndx :value value :size (if (some? madev) 0 (or (:size g) 0))})))
-          all (concat local-entries global-entries)
+          ;; --emit-relocs: a section symbol for each output section an input section fills (addSectionSymbols), with that input's file
+          sec-entries (when emit-relocs
+                        (vec (for [o order
+                                   :let [it (first (filter #(#{:isec :merge :comment} (:kind %)) (:items o)))]
+                                   :when (and it (not= elf/SHT_RELA (:type o)))]
+                               {:file (when (= :isec (:kind it)) (first (:key it))) :ref [:osec (:name o)] :name "" :bind elf/STB_LOCAL
+                                :type elf/STT_SECTION :other 0 :shndx (long (shidx (:name o)))
+                                :value (if (alloc? o) (if (= :isec (:kind it)) (sec-va (first (:key it)) (second (:key it)) 0 false) (long (.get addr (:name o)))) 0)
+                                :size 0})))
+          all (concat local-entries sec-entries global-entries)
           locals (let [ls (filter #(= elf/STB_LOCAL (:bind %)) all) groups (java.util.LinkedHashMap.)]
                    (doseq [s ls] (.put groups (:file s) (conj (vec (.get groups (:file s))) s)))
                    (apply concat (vals groups)))
           globals (remove #(= elf/STB_LOCAL (:bind %)) global-entries)
           symtab (vec (concat locals globals))
+          ;; --emit-relocs: the relocations' bytes, offsets the places' addresses, symbols the output's, a section symbol's addend the
+          ;; input section's offset in its output section
+          bufs (if-not emit-relocs
+                 bufs
+                 (let [sidx (into {} (map-indexed (fn [i e] [(:ref e) (inc (long i))]) symtab))
+                       acc (java.util.HashMap.)]
+                   (doseq [[[fi i] [n at tgt]] rela-place]
+                     (let [f (nth files fi) rs (get (or (:emit f) (:relocs f)) i)
+                           ^bytes b (or (.get acc n) (let [b (byte-array (long (:size (by-name n))))] (.put acc n b) b))
+                           base (long (sec-va fi i 0 false))]
+                       (doseq [[k r] (map-indexed vector rs)]
+                         (let [h (+ (long at) (* 24 (long k)))
+                               ls (when (pos? (long (:sym r))) (nth (:symbols (:o f)) (:sym r)))
+                               ref (when ls (symref fi (:sym r)))
+                               sect? (and ls (= elf/STT_SECTION (:type ls)))
+                               [si add] (cond (nil? ls) [0 (:addend r)]
+                                              sect? (let [[on] (.get place [fi (:shndx ls)])]
+                                                      [(get sidx [:osec on] 0) (+ (long (:addend r)) (- (long (sec-va fi (:shndx ls) 0 false)) (long (.get addr on))))])
+                                              :else [(get sidx ref 0) (:addend r)])
+                               t (long (if (and (zero? (long (:type r))) (:orig r)) (:orig r) (:type r)))]
+                           (put! b h (+ base (long (:offset r))) 8) (put! b (+ h 8) (bit-or (bit-shift-left (long si) 32) t) 8) (put! b (+ h 16) (long add) 8)))))
+                   (merge bufs (into {} acc))))
           ;; the string tables: .strtab in the symbols' order of addition, .shstrtab deduplicated
           strtab-o (java.io.ByteArrayOutputStream.)
           _ (.write strtab-o 0)
@@ -1079,7 +1119,7 @@
             k (count order)]
         (doseq [[i o] (map-indexed vector order)]
           (shdr! (inc (long i)) (.get shstr-off (:name o)) (:type o) (:flags o) (.get addr (:name o)) (.get offset (:name o)) (:size o)
-                 0 0 (:align o) (:entsize o)))
+                 (if (= elf/SHT_RELA (:type o)) (+ k 1) 0) (if (= elf/SHT_RELA (:type o)) (long (shidx (subs (:name o) 5))) 0) (:align o) (:entsize o)))
         (shdr! (+ k 1) (.get shstr-off ".symtab") elf/SHT_SYMTAB 0 0 symtab-off (alength symtab-bytes) (+ k 3) (inc (count locals)) 8 24)
         (shdr! (+ k 2) (.get shstr-off ".shstrtab") elf/SHT_STRTAB 0 0 shstr-off* (alength shstr-bytes) 0 0 1 0)
         (shdr! (+ k 3) (.get shstr-off ".strtab") elf/SHT_STRTAB 0 0 strtab-off (alength strtab-bytes) 0 0 1 0))
