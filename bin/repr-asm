@@ -287,6 +287,14 @@
 #                                                    test/asm/decode-results-riscv64.edn, classes test/asm/divergences-decode-riscv64.edn,
 #                                                    the negative controls test/asm/controls-decode-riscv64.txt (WORK
 #                                                    .tmp/repr-asm/decode-riscv64, its unmet cases in WORK/{dis,enc}-fails.txt)
+#   bin/repr-asm --arch riscv64 lld-check [--record] [--only NAME,...]
+#                                                    RV6 (doc/asm/RISCV64-SURVEY.md, "As built: RV6"): lld's 53 riscv tests (lld-riscv)
+#                                                    and RV6's own (test/asm/lld-riscv64/: P4) by their CHECK lines, their RUN lines run
+#                                                    with Arbace's assembler, linker with relaxation (arbace.asm.riscv64.link) and views
+#                                                    (arbace.asm.riscv64.linkview), no LLVM tool; against test/asm/lld-results-riscv64.edn,
+#                                                    classes divergences-lld-riscv64.edn, controls controls-lld-riscv64.txt;
+#                                                    REPR_ASM_LLD_OBJS=DIR: llvm-mc's objects in place of Arbace's assembler's (by hand)
+#   bin/repr-asm --arch riscv64 lld-objects DIR      the oracle tier's, by hand: the host's llvm-mc and ld.lld run the RUN lines into DIR
 #   bin/repr-asm --arch riscv64 decode-cross [--record]
 #                                                    RV4's cross-check against Go's riscv64asm (the rvgo driver's `decode`, from
 #                                                    branch asm-rvgo-1202): every byte string and stated encoding of decode-check
@@ -882,7 +890,7 @@ case ${1:-} in
     [ "$arch" = amd64 ] || { echo "repr-asm: $1 is amd64's" >&2; exit 2; } ;;
   a64i|a64i-check|object-roundtrip)
     [ "$arch" = arm64 ] || { echo "repr-asm: $1 is arm64's (--arch arm64)" >&2; exit 2; } ;;
-  rvgo|go-encode-check|go-decode-check|go-std-check)
+  rvgo|go-encode-check|go-decode-check|go-std-check|lld-check|lld-objects)
     [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is riscv64's (--arch riscv64)" >&2; exit 2; } ;;
 esac
 # riscv64's decode-check is its own verb below (RV4)
@@ -1578,6 +1586,43 @@ WRAP
     arbace_tool -m arbace.asm.riscv64.decode-check cross-input "$lists/mc-riscv-dis.list" "$lists/mc-riscv.list" "$work/cases.tsv" "$work/ours.edn"
     "$rvgo_exe" decode < "$work/cases.tsv" > "$work/go.dec"
     arbace_tool -m arbace.asm.riscv64.decode-check cross "$work/ours.edn" "$work/go.dec" "$root/test/asm/decode-cross-riscv64.edn" "${record:-}" ;;
+  lld-check)
+    # RV6 (doc/asm/RISCV64-SURVEY.md, "As built: RV6"): lld's riscv tests (lld-riscv) and RV6's own (test/asm/lld-riscv64/) by their
+    # CHECK lines, the RUN lines run with Arbace's assembler, linker (arbace.asm.riscv64.link) and views (linkview), no LLVM tool;
+    # REPR_ASM_LLD_OBJS (by hand only, never in a check): a directory of llvm-mc's objects for the same RUN lines in place of Arbace's
+    # assembler's (bin/repr-asm --arch riscv64 lld-objects DIR makes it with the host's llvm-mc, the oracle tier's)
+    [ "$arch" = riscv64 ] || { echo "repr-asm: lld-check is riscv64's (--arch riscv64)" >&2; exit 2; }
+    shift; record=; only=
+    while [ $# -gt 0 ]; do case $1 in --record) record=--record; shift ;; --only) only=$2; shift 2 ;; *) echo "repr-asm --arch riscv64 lld-check [--record] [--only NAME,...]" >&2; exit 2 ;; esac; done
+    export REPR_ASM_TABLE=$root/asm/riscv64/table.edn
+    lldd=$src/llvm-project-23.1.5.src/lld/test/ELF
+    [ -f "$lldd/riscv-call.s" ] && [ -f "$lldd/Inputs/abs256.s" ] || ensure
+    work=$root/.tmp/repr-asm/lld-riscv64; rm -rf "$work"; mkdir -p "$work" "$lists"
+    lst=$lists/lld-riscv64.list; : > "$lst"
+    for f in "$lldd"/riscv*; do printf '%s\t%s\tlld-riscv\n' "$(basename "$f")" "$f" >> "$lst"; done
+    for f in "$root"/test/asm/lld-riscv64/*.s; do printf '%s\t%s\town\n' "$(basename "$f")" "$f" >> "$lst"; done
+    if [ -n "$only" ]; then awk -F'\t' -v o=",$only," 'index(o, "," $1 ",") || index(o, "," $3 "/" $1 ",")' "$lst" > "$lst.only"; mv "$lst.only" "$lst"; fi
+    dev=${REPR_ASM_LLD_OBJS:-}
+    fails=0
+    arbace_tool -m arbace.asm.riscv64.lldcheck check "$lst" "$work" "$dev" "$root/test/asm/divergences-lld-riscv64.edn" || fails=$((fails + 1))
+    # the negative controls (test/asm/controls-lld-riscv64.txt): a test's runs judged by another's CHECK lines, or linked without
+    # relaxation, each must fail
+    lstall=$lists/lld-riscv64-all.list; : > "$lstall"
+    for f in "$lldd"/riscv*; do printf '%s\t%s\tlld-riscv\n' "$(basename "$f")" "$f" >> "$lstall"; done
+    for f in "$root"/test/asm/lld-riscv64/*.s; do printf '%s\t%s\town\n' "$(basename "$f")" "$f" >> "$lstall"; done
+    [ -n "$only" ] || arbace_tool -m arbace.asm.riscv64.lldcheck controls "$lstall" "$work" "$dev" "$root/test/asm/controls-lld-riscv64.txt" || fails=$((fails + 1))
+    if [ -z "$only" ]; then
+      arbace_tool -m arbace.asm.riscv64.lldcheck judge "$root/test/asm/lld-results-riscv64.edn" "$work" "$root/test/asm/divergences-lld-riscv64.edn" "$record" || fails=$((fails + 1))
+    fi
+    [ "$fails" -eq 0 ] ;;
+  lld-objects)
+    # the oracle tier's, by hand: llvm-mc 23.1.6 (REPR_ASM_LLVM_BIN, default /usr/lib/llvm23/bin) runs every RUN line of lld-riscv and
+    # test/asm/lld-riscv64 in DIR/NAME as lit runs them (ld.lld's outputs beside, to compare by hand): lld-check's development objects
+    [ "$arch" = riscv64 ] || { echo "repr-asm: lld-objects is riscv64's (--arch riscv64)" >&2; exit 2; }
+    [ -n "${2:-}" ] || { echo "repr-asm --arch riscv64 lld-objects DIR" >&2; exit 2; }
+    lldd=$src/llvm-project-23.1.5.src/lld/test/ELF
+    PATH=${REPR_ASM_LLVM_BIN:-/usr/lib/llvm23/bin}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$lldd" "$2"
+    PATH=${REPR_ASM_LLVM_BIN:-/usr/lib/llvm23/bin}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$root/test/asm/lld-riscv64" "$2-own" ;;
   decode-check-riscv64)
     # RV4 (doc/asm/RISCV64-SURVEY.md, "As built: RV4"): dis, MC/Disassembler/RISCV by its CHECK lines; enc, MC/RISCV's stated
     # encodings against the texts their runs state

@@ -722,6 +722,13 @@ repr-asm-encode-riscv64: ## RV3: MC/RISCV's standard files, every stated encodin
 	bin/repr-asm --arch riscv64 encode-check
 repr-asm-relax-riscv64: ## RV3: branch relaxation, the stated targets of MC/RISCV's relaxation tests against the layout's (bin/repr-asm --arch riscv64 relax-check)
 	bin/repr-asm --arch riscv64 relax-check
+.PHONY: repr-asm-lld-riscv64 repr-asm-lld-record-riscv64 repr-asm-lld-objects-riscv64
+repr-asm-lld-riscv64: ## RV6: lld's riscv tests and P4 by their CHECK lines, Arbace's assembler, linker with relaxation and views, against test/asm/lld-results-riscv64.edn, its classes and controls (bin/repr-asm --arch riscv64 lld-check)
+	bin/repr-asm --arch riscv64 lld-check
+repr-asm-lld-record-riscv64: ## RV6's check recorded into test/asm/lld-results-riscv64.edn (bin/repr-asm --arch riscv64 lld-check --record)
+	bin/repr-asm --arch riscv64 lld-check --record
+repr-asm-lld-objects-riscv64: ## the oracle tier's, by hand: llvm-mc's objects and ld.lld's outputs of lld's riscv tests' RUN lines in DIR (bin/repr-asm --arch riscv64 lld-objects DIR; DIR=...)
+	bin/repr-asm --arch riscv64 lld-objects $(DIR)
 repr-asm-table-oracle-riscv64: ## the oracle tier's, by hand: the riscv64 table's instructions, pseudo-instructions, aliases, compress patterns, extensions, ... against the host's llvm-tblgen (bin/repr-asm --arch riscv64 table oracle)
 	bin/repr-asm --arch riscv64 table oracle
 .PHONY: repr-asm-decode-riscv64 repr-asm-decode-record-riscv64 repr-asm-decode-cross-riscv64
