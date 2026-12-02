@@ -994,6 +994,29 @@ case ${1:-} in
       ( . "$root/bin/lib/repr-rust/core-build.bash"; core_attrs ) >> "$rw/core-attrs.log" 2>&1 || { echo "rsi-build: bin/rust-front core-attrs failed ($rw/core-attrs.log)"; exit 1; }
       export RF_CORE_ATTRS=$work/core/core-attrs.edn
     else unset RF_CORE_ATTRS; fi
+    # queue 600 H2: the upstream crates' exported defines, the symbols the std IR the program links (bin/rsi's: RSI_STD_DIR's, else
+    # the pinned build's, test/rust/runtime/ir.sha256) defines outside internal and private linkage, as lib-unit's
+    # LIB_UNIT_UPSTREAM_DEFS is made: an `#[inline(never)]` generic instance an upstream crate exports is that crate's
+    # (Instance::upstream_monomorphization; panic-assert-eq.rs's `assert_failed::<i32, i32>`, std's); RF_UPSTREAM_DEFS an
+    # override, `none`: not (the instance then the program's, declared and not collected)
+    if [ -z "${RF_UPSTREAM_DEFS:-}" ]; then
+      sir=""
+      if [ -n "${RSI_STD_DIR:-}" ] && [ -d "$RSI_STD_DIR/ir" ]; then sir=$RSI_STD_DIR/ir
+      else
+        m=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
+        for d in "$root/.tmp/rsi/std/ir" "$m/.tmp/rsi/std/ir" "$m"/.tmp/rsi/std-*/ir \
+                 $(. "$root/test/oracle-records/oracle.bash" && ls -d "$(oracle_store)"/unpacked/*/rust-std-ir 2>/dev/null); do
+          [ -d "$d" ] && (cd "$d" && sha256sum -c --quiet "$root/test/rust/runtime/ir.sha256" > /dev/null 2>&1) && { sir=$d; break; }
+        done
+      fi
+      if [ -n "$sir" ]; then
+        cat "$sir"/*/*.ll | grep '^define' | grep -v -E '^define (internal|private) ' \
+          | sed -E 's/.* @("?)([^"( ]+)\1\(.*/\2/' | LC_ALL=C sort -u > "$rw/upstream-defs.txt" || exit 1
+        export RF_UPSTREAM_DEFS=$rw/upstream-defs.txt
+        echo "rsi-build: the upstream crates' exported defines from $sir ($(wc -l < "$rw/upstream-defs.txt"))"
+      else echo "rsi-build: no std IR at test/rust/runtime/ir.sha256 (bin/rsi std-build): no upstream instance known" >&2; fi
+    fi
+    [ "${RF_UPSTREAM_DEFS:-}" = none ] && unset RF_UPSTREAM_DEFS
     : > "$rw/batch.log"; : > "$rw/mono-all.log"; bsz=${RF11_BATCH:-6}
     for ((i = 0; i < ${#specs[@]}; i += bsz)); do
       (cd "$root" && PATH=$stubs:$PATH BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=$ed RF_OVERFLOW_CHECKS=1 RF_MONO_LIB=$libsrc RF_SRC_ROOT=$srcdir GOMEMLIMIT=${RF11_GOMEMLIMIT:-1800MiB} GOMAXPROCS=${RF11_PROCS:-4} \
