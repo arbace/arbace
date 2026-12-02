@@ -115,9 +115,13 @@
   (let [;; round 54: an eager concat!/stringify! format (std's rtassert!: `format_args!(concat!("assertion failed: ",
         ;; stringify!($e)))`): its text a literal of no place
         eager (when-not (str-lit-of (first input)) (eager-mac (vec (take 3 input))))
-        [fmt-item rest-items] (if eager
-                                [(titem (ftok :Literal eager :StrRaw nil 0 nil) m) (vec (drop 3 input))]
-                                [(first input) (vec (rest input))])
+        ;; (queue 600g, slice 34g: or an expression fragment holding one, `$msg:expr` passed `concat!(..)`: stdarch's
+        ;; static_assert!'s `assert!($e, $msg)` from static_assert_uimm_bits!'s `concat!(stringify!($imm), " doesn't fit ..")`)
+        frag-eager (when-not (or eager (str-lit-of (first input)))
+                     (let [f (first input)] (when (and (map? f) (:frag f)) (eager-mac (vec (:items f))))))
+        [fmt-item rest-items] (cond eager [(titem (ftok :Literal eager :StrRaw nil 0 nil) m) (vec (drop 3 input))]
+                                    frag-eager [(titem (ftok :Literal frag-eager :StrRaw nil 0 nil) m) (vec (rest input))]
+                                    :else [(first input) (vec (rest input))])
         [cooked raw style ^Tok ftok] (or (str-lit-of fmt-item)
                                          (throw (ex-info "expand: format_args!'s format is not a literal" {:expand true})))
         remarked? (and (< (.-lo ftok) 0) (:orig fmt-item))
