@@ -1,0 +1,637 @@
+(ns arbace.repr.asm.riscv64.goasm
+  "riscv64's Go side (doc/asm/RISCV64-SURVEY.md, \"As built: RV3 and RV4's Go side\"; RVS17 (a), RVS8 (a)): Go's Plan 9 text
+  encoded by Go's own assembler, cmd/asm and cmd/internal/obj/riscv from tamago/cmd's forms, and the words decoded by Go's
+  riscv64 decoder, golang.org/x/arch/riscv64/riscv64asm from asm/riscv64/go's forms: both printed by repr/go and built by
+  TamaGo's go into the light driver rvgo (test/asm/rvgo-driver; bin/repr-asm --arch riscv64 rvgo light), which prints facts.
+  The judges are here, the tests' own words read as Go's own tests read them (Go 1.27.1's
+  src/cmd/asm/internal/asm/endtoend_test.go, BSD-3-Clause; its logic restated, no code copied):
+
+  - the encode level: riscv64.s's stated encodings (`// hex` or `// printed // hex`, alternatives joined by ` or `), each held
+    to the bytes of the first instruction of its line after obj.Flushplist (testEndToEnd's layout);
+  - the print level: each instruction line's printed form, as the test rebuilds it (the comment's form, commas, (PC) made
+    absolute), held to the parser's instructions printed (testEndToEnd's Diff);
+  - the error level: riscv64error.s's and riscv64validation.s's `// ERROR \"fragment\"` lines, each held to the one error
+    at its file:line (testErrors: an error on a line that states none, a stated one missing or another, fail);
+  - the decode level (RV4's second decoder, data for the cross-check): Disassembler/RISCV's byte strings decoded and printed in
+    GNU syntax, held to the CHECK texts beside them (whitespace and `, ` folded; agreement is data, not a verdict), and every
+    word decoded (the byte strings' and riscv64.s's) printed in Plan 9 syntax and assembled again by obj/riscv: the same word
+    (`same`), or a class.
+
+  Each run is held to its record (test/asm/goasm-results-riscv64.edn, rv64asm-results-riscv64.edn): the counts equal, a
+  recorded pass (or agreement) still one; the encode, print and error levels' non-passes in a class of
+  test/asm/divergences-goasm-riscv64.edn; the negative controls (test/asm/controls-goasm-riscv64.txt) must differ."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; --- the driver's facts
+
+(defn unesc ^String [^String s]
+  (-> s (str/replace "\\t" "\t") (str/replace "\\n" "\n")))
+
+(defn facts
+  "rvgo asm's lines: {:P [TEXT ...] :E [TEXT ...] :K ok|failed :C [[FILE:LINE HEX] ...]}"
+  [path]
+  (reduce (fn [m ^String l]
+            (let [[k a b] (str/split l #"\t" 3)]
+              (case k
+                "P" (update m :P conj (unesc a))
+                "E" (update m :E conj (unesc a))
+                "K" (assoc m :K a)
+                "C" (update m :C conj [a b])
+                m)))
+          {:P [] :E [] :C []}
+          (remove empty? (str/split-lines (slurp path)))))
+
+;; --- the stated lines (testEndToEnd)
+
+(defn hexes? [^String s]
+  (and (seq s)
+       (or (= s "empty")
+           (every? (fn [^String f] (and (seq f) (even? (count f)) (re-matches #"[0-9a-f]*" f)))
+                   (vec (.split s " or " -1))))))
+
+(defn- spacing
+  "The printed form's spacing canonicalized: a comma between arguments gets one space, a comma inside [] or {} none."
+  ^String [^String p]
+  (let [sb (StringBuilder.) n (count p)]
+    (loop [i 0 nest 0]
+      (if (>= i n)
+        (str sb)
+        (let [c (.charAt p i)]
+          (case c
+            (\{ \[) (do (.append sb c) (recur (inc i) (inc nest)))
+            (\} \]) (do (.append sb c) (recur (inc i) (dec nest)))
+            \, (do (.append sb \,)
+                   (when (zero? nest) (.append sb \space))
+                   (recur (long (loop [j (inc i)] (if (and (< j n) (#{\space \tab} (.charAt p j))) (recur (inc j)) j))) nest))
+            (do (.append sb c) (recur (inc i) nest))))))))
+
+(defn- pc-absolute
+  "Relative (PC) made absolute: the last field ending in (PC) (or (PC),) holds N, made SEQ+N."
+  [fs ^long sq]
+  (loop [idx (dec (count fs)) suf "(PC)"]
+    (if (< idx 0)
+      fs
+      (let [^String s (nth fs idx)]
+        (if (str/ends-with? s suf)
+          (let [num (subs s 0 (- (count s) (count suf)))]
+            (if-let [n (when (re-matches #"[-+]?\d+" num) (Long/parseLong (str/replace num #"^\+" "")))]
+              (assoc fs idx (str (+ sq (long n)) suf))
+              fs))
+          (recur (dec idx) "(PC),"))))))
+
+(defn stated
+  "testEndToEnd's reading of INPUT's TEXT: [{:line N :seq S :want W :hexes H-or-nil :bad MSG-or-nil}] a counted line each."
+  [^String input ^String text]
+  (loop [ls (str/split text #"\n" -1) lineno 0 sq 0 out []]
+    (if (empty? ls)
+      out
+      (let [^String line (first ls) lineno (inc lineno)]
+        (if (or (str/starts-with? line "#include ") (str/starts-with? line "GLOBL "))
+          (recur (rest ls) lineno sq out)
+          (let [parts (vec (.split line "//" -1))
+                p0 (str/trim (first parts))]
+            (if (or (= p0 "") (str/ends-with? p0 ":"))
+              (recur (rest ls) lineno sq out)
+              (let [sq (inc sq)
+                    [printed hexes bad]
+                    (case (count parts)
+                      1 [p0 nil nil]
+                      2 (let [note (str/trim (nth parts 1))] (if (hexes? note) [p0 note nil] [note nil nil]))
+                      3 (let [h (str/trim (nth parts 2))]
+                          [(str/trim (nth parts 1)) h (when-not (hexes? h) "malformed hex instruction encoding")])
+                      [p0 nil "unable to understand comments"])
+                    fs (vec (re-seq #"\S+" (spacing printed)))
+                    fs (if (and (seq fs) (str/includes? printed "(PC)")) (pc-absolute fs sq) fs)
+                    pr (if (= 1 (count fs)) (first fs) (str (first fs) "\t" (str/join " " (rest fs))))]
+                (recur (rest ls) lineno sq
+                       (conj out {:line lineno :seq sq :hexes hexes :bad bad
+                                  :want (format "%05d (%s:%d)\t%s" sq input lineno pr)}))))))))))
+
+;; --- the encode and print levels
+
+(defn code-by-line
+  "Each line's machine code: the first instruction's of the line, in the program's order (the test reads the first one)."
+  [cs]
+  (reduce (fn [m [fl h]] (if (contains? m fl) m (assoc m fl h))) {} cs))
+
+(defn meets? [^String code ^String hexes]
+  (boolean (some #(= code %) (vec (.split hexes " or " -1)))))
+
+(defn encode-rows
+  "[ID :encode :pass|:fail WHY] for each stated encoding of FILE's lines; ID is CASE:LINE."
+  [case-id input sts fs]
+  (let [code (code-by-line (:C fs))]
+    (for [{:keys [line hexes bad]} sts :when (or hexes bad)
+          :let [id (str case-id ":" line)
+                have (code (str input ":" line))]]
+      (cond
+        bad [id :encode :fail (str "stated: " bad)]
+        (nil? have) [id :encode :fail "missing: did not find instruction encoding"]
+        (meets? have hexes) [id :encode :pass ""]
+        :else [id :encode :fail (str "mismatch: have encoding " have ", want " hexes)]))))
+
+(defn print-rows
+  "[ID :print :pass|:fail WHY] for each counted line (testEndToEnd's Diff of the printed instructions against the wants), and
+  [CASE:unexpected-N :print :fail TEXT] for an instruction printed that no line wants."
+  [case-id sts outs]
+  (loop [sts sts output (vec (remove empty? outs)) rows []]
+    (if (empty? sts)
+      (into rows (map-indexed (fn [i o] [(str case-id ":unexpected-" (inc i)) :print :fail (str "unexpected output: " o)]) output))
+      (let [{:keys [line ^String want]} (first sts)
+            id (str case-id ":" line)
+            p5 (fn [^String o] (and (>= (count o) 5) (= (subs o 0 5) (subs want 0 5))))
+            [output rows mismatched]
+            (loop [output output rows rows]
+              (let [^String o (first output)]
+                (if (and o (or (neg? (compare o want)) (and (not= o want) (p5 o))))
+                  (if (p5 o)
+                    [(subvec output 1) (conj rows [id :print :fail (str "mismatched output: have " o ", want " want)]) true]
+                    (recur (subvec output 1)
+                           (conj rows [(str case-id ":unexpected-" (count rows)) :print :fail (str "unexpected output: " o)])))
+                  [output rows false])))]
+        (cond
+          mismatched (recur (rest sts) output rows)
+          (and (seq output) (= (first output) want)) (recur (rest sts) (subvec output 1) (conj rows [id :print :pass ""]))
+          :else (recur (rest sts) output (conj rows [id :print :fail (str "missing output: " want)])))))))
+
+;; --- the error level (testErrors)
+
+(def file-line-re #"(?:^|\()(testdata[/\\][\da-z]+\.s:\d+)(?:$|\)|:)")
+(def err-re #"// ERROR ?(.*)")
+(def err-quotes-re #"\"([^\"]*)\"")
+
+(defn error-rows
+  "[ID :error :pass|:fail WHY] for each ERROR line of FILE (and an error where none is stated, a failing row of its line)."
+  [case-id ^String input ^String text fs]
+  (let [lines (vec (mapcat #(str/split % #"\n" -1) (:E fs)))
+        [errors early]
+        (reduce (fn [[m rows] ^String l]
+                  (if (or (= l "") (str/starts-with? l "\t"))
+                    [m rows]
+                    (if-let [[_ fl] (re-find file-line-re l)]
+                      (if (and (m fl) (not= (m fl) l))
+                        [m (conj rows [(str case-id ":" (subs fl (inc (.lastIndexOf ^String fl ":")))) :error :fail
+                                       (str "multiple errors: " (m fl) " | " l)])]
+                        [(assoc m fl l) rows])
+                      [m (conj rows [(str case-id ":unattributed") :error :fail (str "unexpected error: " l)])])))
+                [{} []] lines)
+        src (str/split text #"\n" -1)
+        rows (for [[i ^String line] (map-indexed vector src)
+                   :let [lineno (inc i) fl (str input ":" lineno) id (str case-id ":" lineno) e (errors fl)
+                         m (re-find err-re line)]
+                   :when (or m e)]
+               (if m
+                 (let [qs (re-seq err-quotes-re (second m))]
+                   (cond
+                     (not= 1 (count qs)) [id :error :fail (str "invalid errorcheck line: " line)]
+                     (nil? e) [id :error :fail (str "missing error, want " (second m))]
+                     (not (str/includes? e (second (first qs)))) [id :error :fail (str "wrong error for " (second m) ": " e)]
+                     :else [id :error :pass ""]))
+                 [id :error :fail (str "unexpected error: " e)]))
+        seen (set (map #(str input ":" (inc %)) (range (count src))))
+        stray (for [[fl e] errors :when (not (seen fl))] [(str case-id ":" fl) :error :fail (str "unexpected error: " e)])]
+    (concat early rows stray
+            (when (empty? (:E fs)) [[(str case-id ":file") :error :fail "had no errors"]]))))
+
+;; --- the decode level (RV4's second decoder)
+
+(def ^:private check-re #"^\s*#\s*([A-Za-z0-9_-]+?)(?:-NEXT|-SAME|-LABEL|-DAG)?:\s?(.*)$")
+(def ^:private not-checks #{"RUN" "REQUIRES" "UNSUPPORTED" "XFAIL" "NOTE"})
+
+(defn byte-line
+  "The bytes of a line of llvm-mc's disassembler input (its integers, `#`'s comment cut), or nil."
+  [^String l]
+  (let [body (let [k (.indexOf l "#")] (if (neg? k) l (subs l 0 k)))
+        ts (re-seq #"[^\s,\[\]]+" body)]
+    (when (and (seq ts) (every? #(re-matches #"0[xX][0-9a-fA-F]+|\d+" %) ts))
+      (mapv (fn [^String t] (bit-and 0xff (if (re-matches #"0[xX].*" t) (Long/parseLong (subs t 2) 16) (Long/parseLong t)))) ts))))
+
+(defn dis-cases
+  "A disassembler test's cases: [{:line N :bytes [B ...] :texts [TEXT ...]}], each byte string with the CHECK texts beside it:
+  those before it when the file's first byte string has one before it (after the RUN lines), else those after it."
+  [^String text]
+  (let [ls (vec (str/split text #"\n" -1))
+        items (vec (keep-indexed (fn [i ^String l]
+                                   (if-let [bs (byte-line l)]
+                                     [:bytes (inc i) bs]
+                                     (when-let [[_ p t] (re-matches check-re l)]
+                                       ;; colored.txt's escapes dropped: the texts are kept in the records
+                                       (when-not (not-checks p) [:check (inc i) (str/trim (str/replace t #"\x1b\[[0-9;]*m" ""))]))))
+                                 ls))
+        before? (= :check (first (first items)))]
+    (loop [xs items pending [] out []]
+      (if (empty? xs)
+        (if (and (not before?) (seq out) (seq pending)) (update out (dec (count out)) update :texts into pending) out)
+        (let [[k n v] (first xs)]
+          (if (= k :check)
+            (recur (rest xs) (conj pending v) out)
+            (if before?
+              (recur (rest xs) [] (conj out {:line n :bytes v :texts pending}))
+              (recur (rest xs) []
+                     (conj (if (seq out) (update out (dec (count out)) update :texts into pending) out)
+                           {:line n :bytes v :texts []})))))))))
+
+(defn hex-of ^String [bs] (apply str (map #(format "%02x" (long %)) bs)))
+
+(defn norm
+  "A disassembly text folded for comparison: colours, `# encoding: ...` and `<label>` dropped, lower case, blanks collapsed,
+  no blank after a comma."
+  ^String [^String s]
+  (-> s
+      (str/replace #"\x1b\[[0-9;]*m" "")
+      (str/replace #"#\s*encoding:.*$" "")
+      (str/replace #"<[^>]*>" "")
+      (str/lower-case)
+      (str/replace #"\s+" " ")
+      (str/replace #"\s*,\s*" ",")
+      (str/trim)))
+
+(def ^:private abi-regs
+  "RISC-V's ABI register names (RISCVRegisterInfo.td's) by architectural number, x and f."
+  (merge (zipmap ["zero" "ra" "sp" "gp" "tp" "t0" "t1" "t2" "s0" "fp" "s1"] (map #(str "x" %) [0 1 2 3 4 5 6 7 8 8 9]))
+         (into {} (for [i (range 8)] [(str "a" i) (str "x" (+ 10 i))]))
+         (into {} (for [i (range 2 12)] [(str "s" i) (str "x" (+ 16 i))]))
+         (into {} (for [i (range 3 7)] [(str "t" i) (str "x" (+ 25 i))]))
+         (into {} (for [i (range 8)] [(str "ft" i) (str "f" i)]))
+         {"fs0" "f8" "fs1" "f9"}
+         (into {} (for [i (range 8)] [(str "fa" i) (str "f" (+ 10 i))]))
+         (into {} (for [i (range 2 12)] [(str "fs" i) (str "f" (+ 16 i))]))
+         (into {} (for [i (range 8 12)] [(str "ft" i) (str "f" (+ 20 i))]))))
+
+(defn canon
+  "norm, then registers by number (x10 for a0) and hexadecimal integers in decimal: LLVM's ABI names and riscv64asm's numbers,
+  LLVM's decimal and riscv64asm's hexadecimal immediates, one spelling."
+  ^String [^String s]
+  (let [t (norm s)
+        [m & ops] (str/split t #" " 2)]
+    (str m (when (seq ops)
+             (str " " (str/replace (first ops) #"-?0x[0-9a-f]+|[a-z][a-z0-9]*"
+                                   (fn [^String w]
+                                     (cond
+                                       (re-matches #"-?0x[0-9a-f]+" w)
+                                       (str (if (str/starts-with? w "-") (- (Long/parseLong (subs w 3) 16)) (Long/parseLong (subs w 2) 16)))
+                                       :else (get abi-regs w w)))))))))
+
+(defn- invalid-text? [^String t] (str/includes? t "invalid instruction encoding"))
+
+(defn dis-row
+  "[ID :gnu RESULT WHY] of a byte string decoded: RESULT :agree, or a class of the disagreement."
+  [id texts insts]
+  (let [ok (filter #(not= "!ERR" (:gnu %)) insts)
+        err (first (filter #(= "!ERR" (:gnu %)) insts))
+        gnu (str/join " ; " (map :gnu ok))
+        valid (remove invalid-text? texts)
+        mn (fn [^String t] (first (str/split (norm t) #" ")))]
+    (cond
+      (empty? texts) [id :gnu :no-text (if err (str "undecoded: " (:plan9 err)) (str "decoded: " gnu))]
+      err (if (and (some invalid-text? texts) (empty? ok))
+            [id :gnu :agree "both invalid"]
+            [id :gnu :undecoded (str (:plan9 err) " | stated: " (str/join " | " texts))])
+      (some #(= (canon gnu) (canon %)) valid) [id :gnu :agree ""]
+      (empty? valid) [id :gnu :decodes-invalid (str gnu " | stated invalid")]
+      (some #(= (mn gnu) (mn %)) valid) [id :gnu :operands (str gnu " | stated: " (str/join " | " valid))]
+      ;; a compressed instruction printed as its base instruction (riscv64asm's convertCompressedIns), LLVM's -M no-aliases c.NAME
+      (and (= 2 (:len (first ok))) (some #(str/starts-with? (mn %) "c.") valid))
+      [id :gnu :c-as-base (str gnu " | stated: " (str/join " | " valid))]
+      :else [id :gnu :mnemonic (str gnu " | stated: " (str/join " | " valid))])))
+
+(defn decoded
+  "rvgo decode's lines grouped by ID: {ID [{:off O :len L :word W :gnu G :plan9 P} ...]}"
+  [path]
+  (reduce (fn [m ^String l]
+            (let [[id off len word gnu p9] (str/split l #"\t" 6)]
+              (update m id (fnil conj []) {:off (Long/parseLong off) :len (Long/parseLong len) :word word :gnu (unesc gnu)
+                                           :plan9 (unesc (or p9 ""))})))
+          (array-map) (remove empty? (str/split-lines (slurp path)))))
+
+;; --- the re-encoding: riscv64asm's Plan 9 text assembled again by obj/riscv
+
+(defn reenc-plan
+  "The decoded instructions of WORD-LEN SIZE (2 or 4) as Plan 9 text, each a file rN.s of its own (obj assembles nothing after
+  a function's error), a TEXT with the instruction and the 4-byte words a (PC) operand needs (`WORD $19`: cmd/asm's NOP is no
+  instruction); a compressed instruction's (PC) cannot be written (GoSyntax counts 4 bytes an instruction).
+  [{FILE TEXT} {FILE:LINE [ID OFF WORD]} SKIPS], SKIPS [[ID OFF CLASS WHY]]."
+  [dec ^long size]
+  (loop [xs (for [[id is] dec, i is :when (and (not= "!ERR" (:gnu i)) (= size (:len i)))] [id i])
+         files (sorted-map) at {} skips [] n 0]
+    (if (empty? xs)
+      [files at skips]
+      (let [[id {:keys [off word ^String plan9]}] (first xs)
+            pc (re-find #"(-?\d+)\(PC\)" plan9)
+            k (when pc (Long/parseLong (second pc)))]
+        (cond
+          (and k (= size 2)) (recur (rest xs) files at (conj skips [id off :pcrel-compressed plan9]) n)
+          (and k (> (Math/abs (long k)) 64)) (recur (rest xs) files at (conj skips [id off :pcrel-far plan9]) n)
+          :else
+          (let [before (if (and k (neg? (long k))) (- (long k)) 0)
+                after (if (and k (pos? (long k))) k 0)
+                f (str "r" n ".s")
+                lines (concat [(str "TEXT r" n "(SB),4,$0")] (repeat before "\tWORD $19") [(str "\t" plan9)]
+                              (repeat after "\tWORD $19") ["\tRET"])]
+            (recur (rest xs) (assoc files f (str (str/join "\n" lines) "\n"))
+                   (assoc at (str f ":" (+ 2 before)) [id off word]) skips (inc n))))))))
+
+(defn reenc-class
+  "The class of a re-assembly's error message."
+  [^String e]
+  (cond
+    (re-find #"signed immediate .* must be in range" e) :reasm-imm-range
+    (re-find #"illegal or missing addressing mode for symbol X(4|27)\b" e) :reasm-reg-name
+    (re-find #"unrecognized instruction" e) :reasm-unknown-op
+    :else :reasm-error))
+
+(defn- le32 [^String h] (Long/parseLong (apply str (reverse (map #(apply str %) (partition 2 h)))) 16))
+
+(defn differs-class
+  "The class of a re-assembly whose bytes are not the word: :length (another size: a compressed word assembled uncompressed),
+  :rm-dropped (an OP-FP instruction whose rounding mode alone differs: riscv64asm's Plan 9 text leaves the rm field out), else
+  :differs."
+  [^String word haves]
+  (cond
+    (some #(not= (count %) (count word)) haves) :length
+    (and (= 8 (count word)) (= 0x53 (bit-and (le32 word) 0x7f))
+         (every? #(zero? (bit-and (bit-xor (le32 word) (le32 %)) (bit-not 0x7000))) haves)) :rm-dropped
+    :else :differs))
+
+(defn reenc-rows
+  "[ID :reenc RESULT WHY] of the planned lines judged against the assembler's facts FSS (one a profile, PROFILES their names):
+  `same` when a profile's bytes are the word's."
+  [at skips fss profiles]
+  (let [codes (mapv #(code-by-line (:C %)) fss)
+        errs (mapv (fn [fs] (reduce (fn [m ^String l]
+                                      (if-let [[_ fl] (re-find #"(?:^|\()(r\d+\.s:\d+)" l)] (update m fl #(or % l)) m))
+                                    {} (:E fs)))
+                   fss)]
+    (concat
+      (for [[fl [id off word]] (sort-by key at)
+            :let [rid (str id "+" off)
+                  hit (first (keep-indexed (fn [i c] (when (= (c fl) word) (nth profiles i))) codes))
+                  e (some #(% fl) errs)]]
+        (cond
+          hit [rid :reenc :same (str hit)]
+          e [rid :reenc (reenc-class e) e]
+          :else [rid :reenc (differs-class word (keep #(% fl) codes))
+                 (str "have " (str/join " | " (map #(% fl) codes)) ", decoded " word)]))
+      (for [[id off cls why] skips] [(str id "+" off) :reenc cls why]))))
+
+;; --- the records, the classes, the controls
+
+(defn classify [classes [id lvl res why]]
+  (when-not (= res :pass)
+    (some (fn [c] (when (and (or (nil? (:level c)) (= (:level c) lvl) (and (set? (:level c)) ((:level c) lvl)))
+                             (or (some #(re-find % (str why)) (:match c)) (some #{id} (:ids c))))
+                    (:id c)))
+          classes)))
+
+(defn- case-of ^String [^String id] (subs id 0 (.lastIndexOf id ":")))
+
+(defn summary
+  "{CASE {LEVEL {RESULT N}}}"
+  [rows]
+  (into (sorted-map)
+        (for [[c rs] (group-by (comp case-of first) rows)]
+          [c (into (sorted-map) (for [[lvl xs] (group-by second rs)] [lvl (into (sorted-map) (frequencies (map #(nth % 2) xs)))]))])))
+
+(defn- write-record [^String path ^String what cases non-pass]
+  (spit path
+        (str what
+             "{:cases\n {\n"
+             (apply str (for [[c s] (sort-by key cases)] (str "  " (pr-str c) " " (pr-str s) "\n")))
+             " }\n :non-pass\n [\n"
+             (apply str (for [[id lvl res why] (sort-by (juxt first second) non-pass)]
+                          (str "  [" (pr-str id) " " lvl " " res " " (pr-str why) "]\n")))
+             " ]}\n")))
+
+(defn hold
+  "Holds ROWS to the record RESULTS (or, RECORD and no problem so far, writes them): problems added to PROBLEMS (an atom).
+  PASS? the results that must stay what they were recorded."
+  [rows ^String results record ^String header problems pass?]
+  (let [sm (summary rows)
+        old (if (.exists (java.io.File. results)) (read-string (slurp results)) {:cases {} :non-pass []})]
+    (if record
+      (if (seq @problems)
+        (swap! problems conj (str "not recorded: the run has " (count @problems) " problems"))
+        (do (write-record results header sm (remove #(pass? (nth % 2)) rows))
+            (println (str "repr-asm: recorded " (count rows) " rows of " (count sm) " cases into " results))))
+      (let [now (into {} (for [[id lvl res] rows] [[id lvl] res]))
+            was-not (set (for [[id lvl] (:non-pass old)] [id lvl]))]
+        (doseq [[c s] sm :when (not= s (get (:cases old) c))]
+          (swap! problems conj (str "counts differ: " c " " (pr-str s) ", recorded " (pr-str (get (:cases old) c)))))
+        (doseq [c (sort (remove (set (keys sm)) (keys (:cases old))))]
+          (swap! problems conj (str "recorded, not run: " c)))
+        (doseq [[k res] (sort-by key now) :when (and (pass? res) (was-not k))]
+          (swap! problems conj (str "passes, recorded not (record it): " (pr-str k))))
+        (doseq [[id lvl res] (:non-pass old) :when (and (contains? now [id lvl]) (not= res (now [id lvl])))]
+          (swap! problems conj (str "recorded " res ", now " (now [id lvl]) ": " id " " lvl)))))))
+
+(defn- finish [^String what problems]
+  (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
+  (when (> (count @problems) 40) (println (str "FAIL: ... " (- (count @problems) 40) " more")))
+  (if (empty? @problems)
+    (println (str "repr-asm " what ": ok"))
+    (do (println (str "repr-asm " what ": " (count @problems) " problems")) (System/exit 1))))
+
+(defn- report [label rows]
+  (doseq [[lvl rs] (sort-by key (group-by second rows))]
+    (let [b (frequencies (map #(nth % 2) rs))]
+      (println (str label " " (name lvl) ": " (count rs) " "
+                    (str/join ", " (for [[k n] (sort-by (comp - val) b)] (str n " " (name k)))))))))
+
+;; --- the verbs
+
+(def cases
+  "The encode and error cases: [CASE FILE PROFILE KIND]."
+  (vec (for [[f kind] [["riscv64" :encode] ["riscv64error" :error] ["riscv64validation" :error]]
+             p [20 22 23]]
+         [(str "rv-go-testdata/" f "@rva" p "u64") f p kind])))
+
+(defn case-rows
+  "The rows of a case from its facts file: DIR/facts-FILE-PROFILE.tsv, the source in TESTDATA (the asm package's directory)."
+  [dir testdata [cid f p kind] & [override]]
+  (let [input (str "testdata/" f ".s")
+        text (slurp (str testdata "/" input))
+        fs (facts (str dir "/facts-" f "-" p ".tsv"))]
+    (if (= kind :encode)
+      (let [sts (stated input text)]
+        (concat (encode-rows cid input sts fs)
+                (print-rows cid sts (:P fs))
+                (for [e (:E fs)] [(str cid ":diag") :encode :fail (str "error: " e)])))
+      (error-rows cid input text fs))))
+
+(defn control
+  "A negative control, `_control/KIND-N SUBJECT REFERENCE` (CASE:LINE each): enc, the subject's code against the reference's
+  stated encoding; print, the subject's printed instruction against the reference's want; error, the subject's error against
+  the reference's fragment. `differs` (as it must), `same`, or `left` (a line not found)."
+  [dir testdata ^String cid ^String subj ^String ref]
+  (let [split (fn [^String id] (let [k (.lastIndexOf id ":")] [(subs id 0 k) (Long/parseLong (subs id (inc k)))]))
+        [sc sl] (split subj) [rc rl] (split ref)
+        at (fn [c] (first (filter #(= c (first %)) cases)))
+        load (fn [[_ f p]] (let [input (str "testdata/" f ".s")]
+                             [input (slurp (str testdata "/" input)) (facts (str dir "/facts-" f "-" p ".tsv"))]))
+        sx (at sc) rx (at rc)]
+    (if-not (and sx rx)
+      "left"
+      (let [[si stext sfs] (load sx) [ri rtext] (load rx)]
+        (cond
+          (str/starts-with? cid "_control/enc-")
+          (let [have ((code-by-line (:C sfs)) (str si ":" sl))
+                want (:hexes (first (filter #(= rl (:line %)) (stated ri rtext))))]
+            (cond (or (nil? have) (nil? want)) "left" (meets? have want) "same" :else "differs"))
+          (str/starts-with? cid "_control/print-")
+          (let [sw (:want (first (filter #(= sl (:line %)) (stated si stext))))
+                rw (:want (first (filter #(= rl (:line %)) (stated ri rtext))))
+                ;; the subject's own printed instruction (its want met in the output), held to the reference's want
+                have (first (filter #(= % sw) (:P sfs)))]
+            (cond (or (nil? have) (nil? rw)) "left" (= have rw) "same" :else "differs"))
+          (str/starts-with? cid "_control/error-")
+          (let [e (first (filter #(str/includes? % (str si ":" sl)) (:E sfs)))
+                m (re-find err-re (nth (str/split rtext #"\n" -1) (dec rl) ""))
+                frag (when m (second (re-find err-quotes-re (second m))))]
+            (cond (or (nil? e) (nil? frag)) "left" (str/includes? e frag) "same" :else "differs"))
+          :else "left")))))
+
+(def ^:private encode-header
+  (str ";; riscv64's Go side, the encode, print and error levels (bin/repr-asm --arch riscv64 go-encode-check; doc/asm/RISCV64-SURVEY.md,\n"
+       ";; \"As built: RV3 and RV4's Go side\"): Go 1.27.1's cmd/asm testdata riscv64.s, riscv64error.s and riscv64validation.s assembled\n"
+       ";; by cmd/asm and obj/riscv printed from tamago/cmd's forms (the light driver rvgo), under GORISCV64 rva20u64, rva22u64 and\n"
+       ";; rva23u64 as Go's own tests run them, judged by their stated encodings, printed forms and errors. :cases each case's\n"
+       ";; {LEVEL {RESULT N}}; :non-pass every row that does not pass, [ID LEVEL RESULT WHY]. Written by `go-encode-check --record`.\n"
+       ";; Read with the Clojure reader.\n"))
+
+(def ^:private decode-header
+  (str ";; riscv64's Go side, the decode level (bin/repr-asm --arch riscv64 go-decode-check; doc/asm/RISCV64-SURVEY.md, \"As built:\n"
+       ";; RV3 and RV4's Go side\"; RVS8 (a)): riscv64asm (golang.org/x/arch, Go's second decoder, from asm/riscv64/go's forms) over\n"
+       ";; Disassembler/RISCV's byte strings (:gnu, its GNU text against the CHECK texts beside them, whitespace folded) and over\n"
+       ";; every word decoded there and in riscv64.s's encodings (:reenc, its Plan 9 text assembled again by obj/riscv). Agreement\n"
+       ";; is data for RV4's cross-check, not a verdict: :cases each case's {LEVEL {RESULT N}}; :non-pass every row that is not\n"
+       ";; :agree or :same, [ID LEVEL RESULT WHY]. Written by `go-decode-check --record`. Read with the Clojure reader.\n"))
+
+(def ^:private std-header
+  (str ";; riscv64's Go side, Go's own riscv64 assembly (bin/repr-asm --arch riscv64 go-std-check; doc/asm/RISCV64-SURVEY.md, \"As built: RV3\n"
+       ";; and RV4's Go side\"): the 47 *_riscv64.s of rv-go assembled in Go's builds of their packages by cmd/asm built from tamago/cmd's\n"
+       ";; forms beside Go's own, the objects equal byte for byte (:same, the GOOS builds named) or not; :not-built, a file no build\n"
+       ";; assembles (cgo's). :cases each case's {LEVEL {RESULT N}}; :non-pass the rows not :same. Read with the Clojure reader.\n"))
+
+(defn -main [verb & args]
+  (case verb
+    ;; encode-check DIR TESTDATA RESULTS CLASSES CONTROLS RECORD?
+    "encode-check"
+    (let [[dir testdata results classes-path controls record] args
+          rows (vec (mapcat #(case-rows dir testdata %) cases))
+          classes (read-string (slurp classes-path))
+          problems (atom [])]
+      (report "repr-asm go-encode-check" rows)
+      (doseq [l (str/split-lines (slurp controls)) :when (and (seq l) (not (str/starts-with? l "#")))
+              :let [[cid subj ref] (str/split l #"\s+")
+                    v (control dir testdata cid subj ref)]]
+        (if (= v "differs")
+          (println (str "control " cid ": fails as it must"))
+          (swap! problems conj (str "control " cid ": " v))))
+      (doseq [r rows :when (and (not= :pass (nth r 2)) (not (classify classes r)))]
+        (swap! problems conj (str "unclassed: " (first r) " " (name (second r)) " " (nth r 3))))
+      (hold rows results (seq record) encode-header problems #{:pass})
+      (finish "go-encode-check" problems))
+
+    ;; std-check LIST LOG CONTROL RESULTS RECORD?: rv-go's files (LIST: NAME<tab>PATH) by the wrapper's LOG (FILE GOOS RESULT)
+    "std-check"
+    (let [[lst log ctl results record] args
+          runs (group-by first (for [l (str/split-lines (slurp log)) :when (seq l)] (str/split l #"\t" 3)))
+          rows (vec (for [l (str/split-lines (slurp lst)) :when (seq l)
+                          :let [[n p] (str/split l #"\t")
+                                k (let [i (.indexOf ^String p "/src/")] (subs p (+ i 5)))
+                                rs (runs k)]]
+                      (cond
+                        (empty? rs) [(str "rv-go/" n ":file") :asm :not-built
+                                     (if (re-find #"cgo" k) "cgo: CGO_ENABLED=0 everywhere (no Go build of Arbace uses cgo)" "no build assembles it")]
+                        (every? #(= "same" (nth % 2)) rs) [(str "rv-go/" n ":file") :asm :same (str/join " " (map second rs))]
+                        :else [(str "rv-go/" n ":file") :asm :differs (str/join "; " (map #(str (second %) " " (nth % 2)) rs))])))
+          problems (atom [])]
+      (report "repr-asm go-std-check" rows)
+      (if (= ctl "differs")
+        (println "control _control/std-1: fails as it must")
+        (swap! problems conj (str "control _control/std-1: " ctl)))
+      (doseq [r rows :when (= :differs (nth r 2))] (swap! problems conj (str "differs: " (first r) " " (nth r 3))))
+      (hold rows results (seq record) std-header problems #{:same})
+      (finish "go-std-check" problems))
+
+    ;; dis-input LIST OUT: the byte strings of the corpus's disassembler files (flag dis), ID<tab>HEX
+    "dis-input"
+    (let [[lst out] args]
+      (spit out (apply str (for [l (str/split-lines (slurp lst)) :when (seq l)
+                                 :let [[n p fl] (str/split l #"\t")]
+                                 :when (contains? (set (str/split (or fl "") #" ")) "dis")
+                                 c (dis-cases (slurp p))]
+                             (str "mc-riscv-dis/" n ":" (:line c) "\t" (hex-of (:bytes c)) "\n")))))
+
+    ;; enc-input DIR TESTDATA OUT: riscv64.s's met encodings (each profile's distinct ones), ID<tab>HEX
+    "enc-input"
+    (let [[dir testdata out] args
+          rows (distinct
+                 (for [[cid f p kind] cases :when (= kind :encode)
+                       :let [input (str "testdata/" f ".s")
+                             sts (stated input (slurp (str testdata "/" input)))
+                             code (code-by-line (:C (facts (str dir "/facts-" f "-" p ".tsv"))))]
+                       {:keys [line hexes]} sts :when hexes
+                       :let [h (code (str input ":" line))] :when (and h (not= h "empty") (meets? h hexes))]
+                   [(str "rv-go-testdata/" f ":" line) h]))
+          ;; one ID a word set: a line whose words differ by profile keeps each, the profile named
+          ids (frequencies (map first rows))]
+      (spit out (apply str (for [[id h] rows] (str (if (> (long (ids id)) 1) (str id "/" h) id) "\t" h "\n")))))
+
+    ;; reenc-src DECODED SIZE OUTDIR PLAN.edn: OUTDIR/rN.s a function each
+    "reenc-src"
+    (let [[dec-path size outdir plan] args
+          [files at skips] (reenc-plan (decoded dec-path) (Long/parseLong size))]
+      (.mkdirs (java.io.File. ^String outdir))
+      (doseq [[f t] files] (spit (str outdir "/" f) t))
+      (spit plan (pr-str {:at at :skips skips})))
+
+    ;; decode-check LIST DIR RESULTS CONTROLS RECORD?: DIR holds dis.tsv, enc.tsv (the inputs), dis.dec, enc.dec (decoded),
+    ;; reenc-2.s/.edn/.tsv, reenc-4.s/.edn/.tsv
+    "decode-check"
+    (let [[lst dir results controls record] args
+          dis-texts (into {} (for [l (str/split-lines (slurp lst)) :when (seq l)
+                                   :let [[n p fl] (str/split l #"\t")]
+                                   :when (contains? (set (str/split (or fl "") #" ")) "dis")
+                                   c (dis-cases (slurp p))]
+                               [(str "mc-riscv-dis/" n ":" (:line c)) (:texts c)]))
+          ddec (decoded (str dir "/dis.dec"))
+          edec (decoded (str dir "/enc.dec"))
+          gnu-rows (for [[id is] ddec] (dis-row id (dis-texts id) is))
+          ;; riscv64.s's words: decoded at all (the encoder's words in the decoder's tables)
+          enc-rows (for [[id is] edec]
+                     (if-let [e (first (filter #(= "!ERR" (:gnu %)) is))]
+                       [id :decode :undecoded (str (:word e) " " (:plan9 e))]
+                       [id :decode :agree (str/join " ; " (map :plan9 is))]))
+          re-rows (mapcat (fn [size]
+                            (let [{:keys [at skips]} (read-string (slurp (str dir "/reenc-" size ".edn")))]
+                              (reenc-rows at skips (mapv #(facts (str dir "/reenc-" size "-" % ".tsv")) [20 23]) [:rva20u64 :rva23u64])))
+                          [2 4])
+          rows (vec (concat gnu-rows enc-rows re-rows))
+          problems (atom [])]
+      (report "repr-asm go-decode-check" rows)
+      ;; the controls: a byte string's decoded text against another's stated texts, a word re-encoded against another's word
+      (doseq [l (str/split-lines (slurp controls)) :when (and (seq l) (not (str/starts-with? l "#")))
+              :let [[cid subj ref] (str/split l #"\s+")
+                    v (cond
+                        (str/starts-with? cid "_control/gnu-")
+                        (let [is (ddec subj) ts (dis-texts ref)]
+                          (cond (or (nil? is) (empty? ts)) "left" (= :agree (nth (dis-row subj ts is) 2)) "same" :else "differs"))
+                        ;; the subject's word re-assembled (its first instruction, under rva20u64) held to the reference's word
+                        (str/starts-with? cid "_control/reenc-")
+                        (let [w (fn [id] (:word (first (or (ddec id) (edec id)))))
+                              have (first (for [size [4 2]
+                                                :let [{:keys [at]} (read-string (slurp (str dir "/reenc-" size ".edn")))
+                                                      code (code-by-line (:C (facts (str dir "/reenc-" size "-20.tsv"))))]
+                                                [fl [id off]] at :when (and (= id subj) (zero? (long off)))]
+                                            (code fl)))
+                              wr (w ref)]
+                          (cond (or (nil? have) (nil? wr)) "left" (= have wr) "same" :else "differs"))
+                        :else "left")]]
+        (if (= v "differs")
+          (println (str "control " cid ": fails as it must"))
+          (swap! problems conj (str "control " cid ": " v))))
+      (hold rows results (seq record) decode-header problems #{:agree :same})
+      (finish "go-decode-check" problems))))

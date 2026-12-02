@@ -19,7 +19,7 @@ CLOJURE_TESTS_GO ?= target/arbace-go/amd64/arbace-tests
   rsi-samples rsi-lower-check rsi-lower-check-all rsi-lower-check-native-all rsi-std-build rsi-runtime-build rsi-runtime-ci rsi-aot-lib ci-aot-lib rsi-record-ref rsi-check rsi-check-aot rsi-check-all rsi-divergences rsi-synthetic rsi-synthetic-check rsi-judge-test rsi-shim-check rsi-check-essential \
   repr-llvm-record-opt repr-llvm-record-rt llvmi-ir-make llvmi-ir-make-rt repr-llvm-records-verify llvmi-run llvmi-check llvmi-check-aot llvmi-record-ref llvmi-divergences llvmi-derived-check cppi-codegen-check cppi-codegen-gen \
   repr-llvm-check repr-llvm-check-essential repr-llvm-probes-check repr-llvm-probes-oracle repr-llvm-reviewed-check repr-llvm-judge-out-check llvm-controls-test llvmi-check-essential \
-  repr-asm-extract repr-asm-pins repr-asm-ensure asm-essential asm-amd64-essential asm-arm64-essential repr-asm-lists repr-asm-read repr-asm-print repr-asm-roundtrip repr-asm-record repr-asm-roundtrip-arm64 repr-asm-record-arm64 repr-asm-roundtrip-riscv64 repr-asm-record-riscv64 repr-asm-divergences \
+  repr-asm-extract repr-asm-pins repr-asm-ensure asm-essential asm-amd64-essential asm-arm64-essential repr-asm-lists repr-asm-read repr-asm-print repr-asm-roundtrip repr-asm-record repr-asm-roundtrip-arm64 repr-asm-record-arm64 repr-asm-roundtrip-riscv64 repr-asm-record-riscv64 repr-asm-go-riscv64 repr-asm-divergences \
   repr-asm-table repr-asm-table-check repr-asm-encode-check repr-asm-encode-record repr-asm-print-oracle \
   repr-asm-object repr-asm-object-check repr-asm-object-record repr-asm-object-oracle repr-asm-object-verdict repr-asm-object-verdict-record repr-asm-backend-check \
   repr-asm-link repr-asm-link-dump repr-asm-run-check repr-asm-run-record repr-asm-link-oracle \
@@ -616,6 +616,8 @@ repr-asm-roundtrip-riscv64: ## repr/asm's riscv64 round trip (GNU, Mach-O's spel
 	bin/repr-asm --arch riscv64 roundtrip $(CORPORA)
 repr-asm-record-riscv64: ## repr/asm's riscv64 round trip recorded into test/asm/roundtrip-results-riscv64.edn (bin/repr-asm --arch riscv64 roundtrip --record [CORPUS...]; CORPORA=...)
 	bin/repr-asm --arch riscv64 roundtrip --record $(CORPORA)
+repr-asm-go-riscv64: ## riscv64's Go side (RV3, RV4): Go's testdata encoded by obj/riscv's forms, rv-go assembled beside Go's asm, riscv64asm's decoding and re-encoding (bin/repr-asm --arch riscv64 go-encode-check, go-std-check, go-decode-check)
+	bin/repr-asm --arch riscv64 go-encode-check && bin/repr-asm --arch riscv64 go-std-check && bin/repr-asm --arch riscv64 go-decode-check
 repr-asm-table: ## amd64's instruction table asm/amd64/table.edn generated from llvm-project 23.1.5's X86 .td files by Arbace's TableGen (bin/repr-asm table gen)
 	bin/repr-asm table gen
 repr-asm-table-check: ## amd64's instruction table regenerated and compared with asm/amd64/table.edn byte for byte (bin/repr-asm table check)
