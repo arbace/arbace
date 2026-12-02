@@ -7667,6 +7667,42 @@ control differs; own reads back equal and both its controls differ; own-std: 74 
 std +1 (fs {impl#5}'s as_inner), core +16 (the coordinator's 15 and core_simd's vector LEN), alloc +1 (MIN_NON_ZERO_CAP);
 addr2line, gimli and object unchanged. 600g's slice 19g keys were all in the caches' lists already.
 
+### Slice 19: std measured after the third merge (queue 600)
+
+On 1a7cbb2a8, the slice 19 merge line: slice 18's 4cb2a0593 with 600c's 526cc9520 (slices 20c-21c), 600g's 06b492a3c (19g-20g)
+and 600e's 93f3e8b34 (19e), then 86972e36c: pack-compare-test's two negatives (the coordinator's decision, ANSWERS 600-5) made
+live, their witnesses read so that 600e's 7776b0ba5 (SimplifyLocals before SimplifyCfg-final) no longer removes them as dead
+stores: the `&mut _1` passed to a second call of f (both sides; the body differs, "locals 4 against 3", because CopyProp keeps
+`_2 = copy _1`), and the arms' bool assigned in both arms and returned ("blocks 6 against 4"). 7776b0ba5 is kept.
+
+The caches were checked against the merge. Its front-end changes do not reach the export: typeck has no diff (the main line's
+ee2c88449 kept over 600c's f744fcb55), mono's two (8d488d9aa's derive-attrs and b6640aef4's type-id-hash of a trait object) run
+at the build, build_run's o0-opaque-drops at the compare, codegen and inline are the back end's. So std's, gimli's, object's and
+addr2line's exports stand. What changed is the census (threads.rs among its samples, 530b89e65) and core's interface extras
+(fmt/builders.rs, 44175fed9): `lib-unit keys core` 275 -> 278 (debug_tuple_field2_finish, Alignment::max, overflow_panic::pow)
+and `keys alloc` 25 -> 28 (From<String> for Vec<u8>, arcinner_layout_for_value_layout, Vec::remove's assert_failed); core
+--add exported their 3 bodies; alloc exported whole, 446 bodies, none refused (442 before; three bodies differ from the old
+cache only in their allocations' numbers).
+
+Rounds (s19/go.sh, the union targets, unlocked, cap 12): converged at round 1 (built 6,433, no new key of std).
+
+| std | slice 18 | slice 19 |
+|---|---|---|
+| L2 equal | 6,239 of 6,437 | 6,278 of 6,438 |
+| L2 differ / refused | 161 / 37 | 124 / 36 |
+| items equal | 362 of 385 | 368 of 385 |
+| items differ / refused / no-symbol | 14 / 8 / 1 | 8 / 8 / 1 |
+| own defines (own tree) | 8,498 | 8,543 |
+| abort.rs rustc's of 8,935 (std's) | 1,095 (273) | 1,058 (236) |
+| eval/std.rs rustc's of 9,651 (std's) | 1,587 (274) | 1,549 (236) |
+| eval/threads.rs rustc's of 9,383 (std's) | 1,138 (286) | 1,094 (242) |
+
+No equal row of slice 18's compare (L2 or item) was lost (s19/eq: 6,601 -> 6,646 equal rows, 45 gained, 0 lost), so no loss
+to classify by commit. The gained items are the merged lines': resume_unwind, panic_with_hook and default_alloc_error_hook
+(600e's o0-opaque-drops), sys::thread::unix::sleep and Timespec::to_timespec (600g's derive-attrs), ThreadInit::init. The crossed
+control differs; own reads back equal and both its controls differ; own-std: 74 cases, none all own. inline-keys --record: no
+crate's list changed (std 325, core 1,530, alloc 396, addr2line 47, gimli 372, object 93).
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,
