@@ -487,7 +487,8 @@
                   (case t
                     (20 41) (when-not (.containsKey got ref) (.put got ref (.size got)))
                     21 (do (when-not (.containsKey got ref) (.put got ref (.size got))) (.add tls-got ref))
-                    22 (unsupported :tls-gd (str "R_RISCV_TLS_GD_HI20 (TLS GD in a static executable)"))
+                    ;; general dynamic in a static executable: the GOT's pair, module 1 and the offset (handleTlsGd's constants)
+                    22 (when-not (.containsKey got [:gd ref]) (.put got [:gd ref] (.size got)) (.put got [:gd2 ref] (.size got)))
                     nil)
                   aarch64?
                   ;; AArch64 (RelocScan for AArch64::getRelExpr): a GOT entry for the GOT's relocations and initial exec's (kept,
@@ -514,6 +515,17 @@
                   (25 26 29 31) (vswap! flags conj :gotplt)
                   (19 20 34 35 36) (unsupported :tls-gd-ld (str "R_X86_64_" (get elf/reloc-names t t) " (TLS GD/LD/TLSDESC to LE)"))
                   nil))))
+          ;; RISC-V's GOT in postScanRelocations' order: the global symbols' entries in the table's order, then each file's locals,
+          ;; a symbol's GOT entry before its TLS GD pair
+          _ (when riscv?
+              (let [gpos (into {} (map-indexed (fn [i n] [n i]) (keys table)))
+                    base (fn [k] (if (and (vector? k) (#{:gd :gd2} (first k))) (second k) k))
+                    sub (fn [k] (cond (and (vector? k) (= :gd (first k))) 1 (and (vector? k) (= :gd2 (first k))) 2 :else 0))
+                    rank-of (fn [k] (let [[kind a b] (base k)]
+                                      (if (= kind :global) [0 (long (get gpos a 0)) 0 (long (sub k))] [1 (long a) (long b) (long (sub k))])))
+                    ks (sort-by rank-of (keys got))]
+                (.clear got)
+                (doseq [k ks] (.put got k (.size got)))))
           ;; RISC-V's .got starts with its header's entry (gotHeaderEntriesNum 1: _DYNAMIC's address, 0 here)
           got-header (if riscv? 1 0)
           _ (when (or (pos? (.size got)) (contains? @flags :got))
@@ -847,7 +859,10 @@
           _ (when @got-off
               (doseq [[ref i] got]
                 (put! (bufs (first @got-off)) (+ (long (second @got-off)) (* 8 (+ got-header (long i))))
-                      (if (.contains tls-got ref) (tp-off (sym-va ref 0)) (sym-va ref 0)) 8)))
+                      (cond (and (vector? ref) (= :gd (first ref))) 1
+                            (and (vector? ref) (= :gd2 (first ref))) (- (long (sym-va (second ref) 0)) 0x800)
+                            (.contains tls-got ref) (tp-off (sym-va ref 0))
+                            :else (sym-va ref 0)) 8)))
           ;; the relocations applied (X86_64::relocate)
           apply! (fn [^bytes b ^long at ^long p r ref decision]
                    (let [t (long (:type r)) a (long (:addend r)) tname (get elf/reloc-names t t)
