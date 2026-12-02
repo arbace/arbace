@@ -26544,3 +26544,23 @@ Measure (d2, dev2; once): against mine11 14 rows gained, none lost; L2 5,735 equ
 325; own 8,150 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 1,339 -> 932 rustc's of 8,935 (most of
 it the merge). Also tried: re-folding the inliner's clone after its phis for ptr::copy's `count == 0` (21 rows): no effect,
 reverted. Left in the survey's "Slice 19e".
+
+## 2026-12-02 — std's differing L2 callees, slice 20e (queue 600e, VM)
+
+Seven commits on the dev branch (fast-forwarded into 600e-std-diffs), each after rustc 1.99.1's source:
+- passes.ae: the Assert message's operands visited by Derefer, ElaborateBoxDerefs and term-places (super_assert_message), so
+  `*acc += 1` under `#[rustc_inherit_overflow_checks]` keeps the message's deref_copy.
+- build_run.ae: UnreachableEnumBranching compares a negative discriminant at its type's width (Ordering's Less = 255 at i8).
+- lib_unit.ae: the inliner takes panic_in_cleanup and panic_cannot_unwind as nounwind calls.
+- codegen.ae: SIMD vectors are always indirect, and reduce_all/any shift before the trunc; PassMode::Cast's store always goes
+  through its scratch and a memcpy (the alloca class: Context::new, Parker::new_in_place, Mutex::new, Tid::new); an unsized
+  place's drop passes its length; a raw pointer to an unsized place keeps its metadata.
+The alloca class was found by a reduction on the host's rustc 1.100 (`-C opt-level=0`): an Atomic::new result stored to a
+scratch and memcpy'd. rustc_codegen_llvm's store_arg in 1.99.1's source does the same. Alternatives: keep the direct store when
+the place is aligned (RF3's rule). That is wrong for 1.99.1: Context::new's reference IR spills. Not done: the SIMD vector as an
+SSA immediate (15 rows; a codegen-wide value kind), ForceInline for sign_lpad (1 row), and cherry-picking 600g's bdc86d4cd (the
+brief: merged at slice 19). The cache took 600g's 42 std inline keys locally (not recorded). Core, alloc and std were exported
+again, because the Derefer rule changes exported bodies. Measure (dev3 against dev2): 30 rows gained, none lost; L2 5,779
+equal, 93 differ, 61 refused of 5,933; items 301 of 325; own 8,195 (read back equal, both controls differ); own-std 73 down,
+0 up; abort.rs 932 -> 887 rustc's of 8,935; eval/std.rs 1,520 -> 1,475; threads.rs 1,365 -> 1,320. Left in the survey's
+"Slice 20e".

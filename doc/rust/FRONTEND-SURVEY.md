@@ -7417,3 +7417,52 @@ Left:
   closure's built MIR at that comparison.
 - Iterator::position's check closures: 20 equal, 4 differ (600c's upvars fix in the merge built them).
 - the drop-flag family and NeverShortCircuit, parked.
+
+### Slice 20e (queue 600e): std's differing L2 callees, the alloca class and the Assert message
+
+The cache: 600g's 42 std inline keys added to std-inline-keys.txt locally (10 bodies taken from 600g's export first; not recorded),
+then core, alloc and std exported again on this slice's tree (the Derefer rule changes exported bodies), the 2 old core bodies the
+fresh export lacks appended by key as in 19e. One measure (build d3, compare dev3, own, own-std).
+
+The rules, each after rustc 1.99.1's source (`rustc-src`'s compiler):
+- passes.ae (9cbc9bb0c): MutVisitor's super_assert_message, the Assert message's operands (BoundsCheck's len and index, Overflow's
+  two, OverflowNeg's, the zero checks', MisalignedPointerDereference's) visited after the condition, by Derefer and
+  ElaborateBoxDerefs (map-term-places) and by term-places' uses. `*acc += 1` under `#[rustc_inherit_overflow_checks]` keeps the
+  message's `deref_copy` (its load stays, unused, where codegen skips the assert): Iterator::position's check closures (4) and
+  enumerate's try_fold closures (3). Their bodies are core's exports, so the rule shows only after core's export again.
+- build_run.ae (e90717e15): UnreachableEnumBranching compares a negative discriminant as the switch's value (SwitchInt's u128 at
+  the discriminant's width: Ordering's Less, -1, is 255 at i8). btree's find_key_index had its Less arm made unreachable (3).
+- lib_unit.ae (38de4d869): the inliner takes the terminate block's panic_in_cleanup and panic_cannot_unwind (`#[rustc_nounwind]`
+  lang items, no MIR callee) as calls that cannot unwind, so an inlined one stays a call at an invoke's site (Arc::<Inner>::new).
+- codegen.ae (e8a1cedb6): BackendRepr::SimdVector is passed and returned indirectly whatever its size (adjust_for_rust_abi:
+  `Simd<i8, 8>`'s splat returns through its sret), and simd_reduce_all/any shift each lane's most significant bit down before the
+  trunc (bitwise_red!'s vector_mask_to_bitmask).
+- codegen.ae (105ef3482): PassMode::Cast's store_arg always spills through its scratch and memcpys into the place, an aligned place
+  too (the store went straight into an aligned place). This is the alloca class: mpmc's Context::new, Parker::new_in_place,
+  futex Mutex::new, ReentrantLock's Tid::new and new, each Atomic::new result copied through the scratch. Context::new and
+  new_in_place are threads.rs rows (probe a1, on a copy of 600g's cache: both equal, Arc::<mpmc::Inner>::new equal with the
+  lib_unit rule; Box::leak stays, the drop-flag family).
+- codegen.ae (fdebb7772): an unsized place's drop passes its metadata (codegen_drop_terminator's `[llval, llextra]`), a memory fat
+  pointer's deref keeping its length: Box<[T]>'s drop glue (5).
+- codegen.ae (5265fa509): a raw pointer to an unsized place keeps its metadata as a reference does (`&raw const (*_1).0`,
+  len_of_slice_or_array's PtrMetadata of it): try_check_public_boundary's bounds check had a nil length.
+
+The measure (dev3 against dev2, by symbol): 30 rows gained (26 differs -> equal, 4 refused -> equal), **none lost**; 16 new rows
+(the added keys: 15 equal, 1 refused) and 1 no-symbol. **L2 5,779 equal / 93 differ / 61 refused of 5,933** (dev2: 5,735 /
+118 / 64 of 5,917). Items 301 equal, 6 differ of 325. own 8,150 -> **8,195**, read back equal, both controls differ.
+own-std: 73 down, 0 up, 1 same. **abort.rs 932 -> 887 rustc's of 8,935** (std 303 -> 258); eval/std.rs 1,520 -> 1,475;
+threads.rs 1,365 -> 1,320.
+
+Left (std's differing callees, by class):
+- ptr::copy's precondition at count 1 (21 rows of the sort family, and the MaybeUninit::zeroed rows): 600g's bdc86d4cd (inline.ae),
+  merged at slice 19. Not cherry-picked here, so they stay in this measure.
+- core_simd (15: valid, resize, to_bitmask_impl, bitand, simd_contains' closure): rustc keeps a SimdVector local an SSA immediate
+  (non_ssa_locals: is_backend_immediate holds for SimdVector), where ours makes every vector local memory (layout :kind :memory).
+  A call's indirect return into an SSA vector local is IndirectOperand: alloca, call, then load, which is rustc's order in valid.
+  The fix is an immediate vector kind across codegen's operand, assignment and argument paths. It is too wide for one slice.
+- OnceCell::try_init (6) and RangeInclusive::next: a drop flag and the allocas of an inlined get_or_init closure. Box::leak (2),
+  assume_init (10), btree mem::replace (3): the drop-flag family (parked).
+- `<[u8]>::contains` (`Xsf_` against rustc's `Xsg_`) and OsString's `From<&T>` (spec_to_os_string's impl): specialization's choice
+  of impl, mono's.
+- rust_eh_personality_impl: `#[rustc_force_inline]` sign_lpad. The ForceInline MIR pass is not ported, and std has this one use.
+- Timespec::to_timespec: libc's timespec Default impl number (a stale libc cache, the main agent's).
