@@ -1338,3 +1338,60 @@ The four controls differ (std-vs-panics, synthetic-ints, -panic, -status). `bin/
 Left: std.rs own under the plain configuration needs `needs_drop` of SplitWhitespace decided under the helper's interface (or the
 native interface by default); threads.rs's thread-local static symbol and panic-assert-eq.rs's uncollected `assert_failed` are
 older and untouched.
+
+## H2: the host's own-build gaps (2026-12-02, branch `rust-host-1202b`)
+
+Queue 600's part H2 (the Mac's coordinator, after H1): three cases that `bin/rsi check --front own` builds from the pack under
+rsi-build's defaults (the helper's std-iface.edn, no `--native-core`, the glue on since H1's bd47a6265). Base H1's 1068c4e20;
+worktree `.tmp/worktrees/rust-600r-1201`, scratch and logs in its `.tmp/h2/` (`rb.sh` one rsi-build, `probe.sh`/`probe-sym.ae` a
+mono question inside one program's build-program, `m.sh` the measure).
+
+**panic-assert-eq.rs** ("a local instance not collected", `assert_failed::<i32, i32>`). `core::panicking::assert_failed` is
+`#[inline(never)]`, so rustc takes std's instance even without share-generics (Instance::upstream_monomorphization; std's IR
+defines `_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedllECsddYV2PBJW9h_3std`, the record's callee). Mono named it the
+program's instance and nothing collected it: the program's build bound no `*upstream-defs*` (lib-unit alone did, 600e), and
+upstream-symbol tried only core and alloc with the program's crate identity left in `*local*`. Fix: 6fec04fd1 (mono.ae: for a
+program, every crate of `*crates*`, each written as its own unit writes it, the lowest StableCrateId among the exporters, as
+upstream_monomorphizations_provider; lib-unit's path unchanged) and 0599ddd17 (build_run.ae binds `RF_UPSTREAM_DEFS`; rsi-build
+makes it from the std IR the program links, RSI_STD_DIR's or the pinned build's, every define outside internal and private
+linkage, as LIB_UNIT_UPSTREAM_DEFS; `none`: off). The unit declares std's symbol and passes the check.
+
+**std.rs** (`drop_glue::<SplitWhitespace>`, an unknown global at rsi's lowering). `RF_DROP_GLUE_TRACE=1` named the assumption:
+`<MultiCharEqPattern<IsWhitespace> as Pattern>::Searcher` (CharPredicateSearcher's field) did not normalize, so needs_drop took
+it as needing drop. The helper's interface has IsWhitespace's Fn impls and Pattern's blanket impl but not core's crate-private
+`MultiCharEq` trait, its impls or `MultiCharEqSearcher`; the native interface (`std-iface-native.edn`) has them. Next came
+`drop_glue::<hash_map::Iter<u32, u32>>` (hashbrown's `map::Iter` unknown), which std/deps' hashbrown pass gives.
+
+**threads.rs** (codegen: "a thread-local static without its symbol"). The tlsref without a symbol is in std's body
+`{impl#0}::with::CONTEXT::{constant#0}::{closure#0}` (mpmc's Context::with). Its DefId path is right, but v0 of `{impl#0}` needs
+the inherent impl's self type, and the helper's interface has no `impl Context` (v0: "the type [:err]"). With the native
+interface's impl, std-static-symbol gives rustc's `_RNvNCNKNvNvMNtNtNtCsddYV2PBJW9h_3std4sync4mpmc7contextNtBa_7Context4with7CONTEXT0023___RUST_STD_INTERNAL_VAL`
+(checked against the samples pack's x.ll).
+
+Both have one cause: with-extra-iface already merged RF_EXTRA_IFACE's facts where the interface has none, but native-run called
+it only with native bodies (RF_CORE_NATIVE). That is why H1's RF_EXTRA_IFACE alone decided nothing. **Fix** c2bf65693 (build_run.ae
+and bin/rust-front): native-run merges them whenever RF_EXTRA_IFACE names files. rsi-build's default RF_EXTRA_IFACE, when unset
+and RF_NATIVE_IFACE is not 1, is `$work/std-iface-native.edn` when present, with std/deps' hashbrown, libc and unwind passes (as
+lib-unit's and the 11-29 record's), and inputs.tsv's C4 words say so (still not own). Considered: RF_NATIVE_IFACE=1 by default, a
+wider switch (the crates' identities and names too) than the missing facts; core-whole-iface.edn alone, which has MultiCharEq but
+not std's private impls. In a checkout without std-iface-native.edn nothing changes.
+
+**Not fixed: threads.rs is still the pack's.** It now gets through codegen and the lowering (tlsrefs 4/4, layouts 6,174 of 6,174),
+and stops at three of its own bodies (main, `main::{closure#0}::{closure#0}`, `main::{closure#11}`). Each takes the record's body
+because a promoted `&LOCAL` / `&NOISY` (thread_local!'s `const LOCAL: LocalKey<..>`, `(unevaluated "6" [] nil)`) is not evaluated.
+Beside it, both thread-locals' initializers are refused (tls-inits 0/2: CTFE's call of `LazyStorage::<..>::new`, which needs
+an exported body, none under the plain configuration). These are the program's constants' CTFE, not the static's symbol, so I
+stopped at the diagnosis (`RF_PROMOTED_TRACE=1`, `.tmp/h2/rb-thr3/threads/build-run.log`).
+
+**Measure** (c2bf65693, `bin/rsi check --front own`, rsi-build's defaults, no RSI_FRONT_DIR, no --record; five checks at once as
+H1's: samples, and synthetic in H1's four `--only` parts; RSI_JOBS=2, 28 to 38 minutes, peak 6.4 GB a check):
+
+| | pass | own (front.tsv) | H1 (bd47a6265) |
+|---|---|---|---|
+| synthetic | **67 of 67** | **67** | 67 of 67, own 66 (panic-assert-eq.rs) |
+| samples | **6 of 6** | **5** (threads.rs above) | 6 of 6, own 4 (std.rs, threads.rs) |
+
+The four controls differ (std-vs-panics in samples, synthetic-ints, -panic and -status each in one part).
+`bin/rust-front essential` passes (its summary equals essential-known.txt, 3 min 41 s, 2.1 GB) and `bin/rust-front
+core-essential` passes (566 equal, 1 equal-alloc-ids, its known summary, 4 min 50 s, 2.5 GB).
+Not run: the record, the AOT level, the UI programs, the gate, the record's configuration (600r-1).
