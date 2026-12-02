@@ -1197,3 +1197,81 @@ the Makefile (`repr-asm-decode-riscv64`, `repr-asm-decode-record-riscv64`, `repr
 **Not built**: the llvm-objdump views of MC/RISCV's object runs (the CHECK-OBJ texts are read only where the llvm-mc run states
 none: addresses, labels and relocations are RV5's); the decoded instructions as RV1's forms (`(addi (reg x 10) ...)`: the printed
 text read back by RV1's reader is a small step left); rv64i's decoder (RV7) held to this one.
+
+## As built: RV6 (2026-12-02; branch `asm-rv6-1202`, from `mac/asm-rv-1202` `efdaf0e0e`)
+
+RV6 is built as RVS10 (a) asks: Arbace's static linker relaxes riscv64 code, with lld's semantics read and lld's riscv tests'
+CHECK lines as the judge, `--no-relax` beside. Light lane: stage 0 (`ARBACE_HOST_EXE`), under 1.5 GiB, no lock, nothing fetched;
+lld's tests extracted from the pinned tarball into the worktree's `.tmp/asm/src` (`REPR_ASM_SRC`). RV5's objects had not landed
+when this was written: the development inputs were llvm-mc 23.1.6's objects of the same RUN lines, made by hand
+(`bin/repr-asm --arch riscv64 lld-objects DIR`, the oracle tier's), never at check time.
+
+**The linker** (`arbace.asm.riscv64.link` over `arbace.asm.link`, after lld 23.1.5's `Arch/RISCV.cpp`, `InputSection.cpp`,
+`Relocations.cpp`, `Writer.cpp`, `LinkerScript.cpp`, `ScriptParser.cpp`, `OutputSections.cpp`): `arbace.asm.link` gains the riscv64
+target (image base 0x10000, 4 KiB pages, zero fill; RISC-V's `.sdata`/`.sbss` rank, the GOT's header entry and postScanRelocations'
+order, `_GLOBAL_OFFSET_TABLE_` at `.got`, `__global_pointer$` at `.sdata`+0x800, TLS variant I without a gap, e_flags merged with
+calcEFlags' errors) and the options lld's tests use: `--defsym` (symbols and numbers added and subtracted), `-Ttext`/`--section-start`,
+`-e` (a name or an address), `--undefined`, `-z now`, `-z max-page-size=`, `-z separate-code`, `--gc-sections` (MarkLive's roots and
+the relocations' targets), `--wrap`, `--emit-relocs` (each output section's `.rela` with the relaxed relocations at their addresses,
+the output's section symbols, addSectionSymbols' order), a linker script's subset (SECTIONS with output sections, their addresses,
+input section descriptions and assignments, assignments outside; expressions of numbers, symbols, `.`, + - * /; orphans by rank; no
+headers' segment, as lld's allocateHeaders decides), and `-r` (`link-relocatable`: the inputs by name, the relocations renumbered, a
+section symbol's addend moved, RISCV::synthesizeAlign's NOPs and R_RISCV_ALIGN after a section with R_RISCV_RELAX, the NOP filler,
+c.nop with RVC). RISC-V's relocate is `apply!`: every standard relocation of a static link (the branches and jumps with lld's range and
+alignment errors, gathered and all reported as lld does, located `FILE:(SECTION+0xOFF)` or `(function F: ...)`; `%pcrel_lo` through
+its `%pcrel_hi` at the label, getPCRelHi20's errors; the ADD/SUB/SET pairs and SET/SUB_ULEB128; GOT, TLS IE, TLS GD's constant pair, LE;
+TLSDESC to local exec in place), `.riscv.attributes` merged (mergeAttributesSection: stack_align, unaligned_access, arch through
+RISCVISAInfo's parse, implications from the table and canonical order, atomic_abi's rules, the deprecated and unknown tags kept when
+equal, DenseMap's order of the tags, `invalid tag` warnings) with its PT_RISCV_ATTRIBUTES.
+
+**The relaxation** is lld's: the objects laid out by `arbace.asm.link` (`:probe`), each executable section's relocations relaxed against
+that layout (relax: R_RISCV_ALIGN's padding to the real alignment; with R_RISCV_RELAX, call to `jal`/`c.j`, `lui`+`addi`/load/store of a
+12-bit or gp-relative (`--relax-gp`) address to the second instruction alone, local exec's `lui` and `add` removed and its `addi` on
+`tp`, TLSDESC's four instructions to local exec's one or two), the anchored symbols' values and sizes moved as the pass goes, laid out
+again, until no delta changes (a call's removal may only shrink from pass 4, lld's guard against oscillation; 30 passes the limit);
+then finalizeRelax: the bytes deleted, a NOP cut by an alignment rewritten, the short forms written, the relocations moved by the
+deltas before them and retyped. `--no-relax` drops R_RISCV_RELAX and R_RISCV_TPREL_ADD as lld's scan does; the alignment still shrinks.
+
+**The views** (`arbace.asm.riscv64.linkview`, Arbace's readers only: `arbace.asm.elf`'s reader, RV4's decoder and printer):
+llvm-objdump `-d` (the symbols as SymbolInfoTy sorts them, the label shown, the `$x<ISA>` mapping symbols' features over the arch
+attribute and RVC, RISCVPrettyPrinter's columns, skippable zeros, the branch target's symbol with RISCVMCInstrAnalysis' auipc state,
+`-r`'s relocations under the instruction), `-t`, `-h`, `-s`, `--no-show-raw-insn`, `-M no-aliases`, `--section`; llvm-readelf `-h`,
+`-S`, `-l` (with the section to segment mapping), `-s`, `-r`, `-x`, `--arch-specific`; llvm-readobj `-r`, `--arch-specific`;
+llvm-nm. An option a view does not take classes its lines (`:view-readelf-n`, `:view-readobj-option`) rather than printing nothing.
+(The printer's branch target became an unsigned address: `jal 0xfffffffffff11124`, as llvm-objdump prints it.)
+
+**The check** (`bin/repr-asm --arch riscv64 lld-check [--record] [--only NAME,...]`, `arbace.asm.riscv64.lldcheck`, 25 s, under 1.5
+GiB; Makefile `repr-asm-lld-riscv64`): each test's RUN lines run as lit runs them in a directory of its own (rm, mkdir, cd,
+split-file, echo, count, not, pipes, `2>&1`, `>`), llvm-mc by Arbace's assembler (RV5's `arbace.asm.riscv64.obj/assemble-file` with its
+`options-of`; with `REPR_ASM_LLD_OBJS`, by hand only, llvm-mc's objects), ld.lld by Arbace's linker, the views by `linkview`, FileCheck
+by amd64's subset (string and numeric variables, `-D`, `--implicit-check-not`, `-COUNT-N`, `[[#%x,]]`). A command that cannot run
+classes the lines its output reaches (the class of the first: `:rv32` for riscv32's objects, RVS16 (a); `:ld-shared`, ...). RV6's own
+test `test/asm/lld-riscv64/p4.s` is the probe P4 with its verdicts stated: **26 bytes of `.text` relaxed (the call one `jal`), 30
+with `--no-relax`**, and the code of both. Four negative controls (`test/asm/controls-lld-riscv64.txt`): two tests' runs judged by
+each other's CHECK lines, two relaxation tests linked with `--no-relax` and judged by their own; each fails as it must.
+
+On llvm-mc's objects (by hand, the development record): **812 of 1,527 CHECK lines met, none failing**, 19 tests met whole
+(riscv-attributes-place, riscv-attributes (296 lines), riscv-call, riscv-flags, riscv-hi20-lo12, riscv-pcrel-hilo, its two error
+tests, riscv-relax-align, riscv-relax-align-rvc, riscv-relax-call-intra-sec, riscv-relax-call-stress (the oscillation guard),
+riscv-relax-emit-relocs, riscv-relax-hi20-lo12 (gp relaxation), riscv-relax-synthetic-in-text, riscv-relax-wrap, riscv-reloc-plt32,
+riscv-split-stack, and P4) and three more whole on their RV64 runs (riscv-branch, riscv-jal, riscv-reloc-rvc: their other lines are
+RV32's). The rest by class (`test/asm/divergences-lld-riscv64.edn`):
+
+| class | lines | status | what |
+|---|---:|---|---|
+| `:ld-shared` | 593 | deferred | `-shared`, `-pie`, a `.so` input: dynamic linking (PLT, `.dynamic`, `.dynsym`, dynamic relocations, TLS through `__tls_get_addr`, TLSDESC to IE) is not built |
+| `:rv32` | 44 | by design | riscv32's runs (RVS16 (a): AOT is RV64's; lines shared with riscv64 runs count once, met there) |
+| `:view-readobj-option` | 30 | deferred | llvm-readobj's `-x` and `-d` (riscv-reloc-leb128, whose links are `-shared` too) |
+| `:ld-z-zicfi`, `:ld-gnu-property` | 19, 4 | deferred | Zicfilp/Zicfiss's GNU properties not merged (the linker refuses an input with `.note.gnu.property`) |
+| `:ld-crel` | 12 | deferred | `llvm-mc --crel`'s SHT_CREL: the ELF reader does not decode it |
+| `:ld-ifunc` | 11 | deferred | STT_GNU_IFUNC (the IPLT, R_RISCV_IRELATIVE) |
+| `:ld-binary` | 2 | deferred | `-b binary` |
+
+So RV6's exit criterion holds for what a static linker with relaxation states (every relaxation test that does not need a shared
+object: align, align-rvc, call-intra-sec, call-stress, emit-relocs, hi20-lo12, synthetic-in-text, wrap, the TLSDESC to local exec
+runs of riscv-tlsdesc-relax), and **not for lld's 53 tests whole**: 593 lines wait for dynamic linking, the largest piece left.
+
+**Not done**: the record `test/asm/lld-results-riscv64.edn` on Arbace's own objects (RV5's assembler was not in this tree; see the
+journal for whether it landed); dynamic linking (`:ld-shared`); IFUNC; CREL; Zicfilp/Zicfiss properties; `-b binary`; RV32's ELF32
+output (by design); a linker script beyond the subset; the relocations of non-allocated sections (`.debug_*`'s ULEB128 pairs); every
+eval program linked with and without relaxation (RV7's differential, §5.3).

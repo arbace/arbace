@@ -29863,3 +29863,42 @@ RV4's Go side) for the cross-check. doc/asm/RISCV64-SURVEY.md, "As built: RV4", 
   (the same bytes for the files present; the stamp now the current `corpora.edn`'s). Nothing else of that worktree was touched.
 - **Not built**: the llvm-objdump views of MC/RISCV's object runs (RV5), the decoded instructions read back as RV1's forms, rv64i's
   decoder (RV7).
+
+## 2026-12-02 — RISC-V RV6: riscv64's static linker with relaxation, judged by lld's riscv tests (branch asm-rv6-1202)
+
+The user's extension of the day's plan to RV5 and RV6 (RVS10 (a): Arbace's static linker relaxes, lld's semantics read, judged by
+lld's tests' CHECK lines). RV6 on `asm-rv6-1202` from `mac/asm-rv-1202` `efdaf0e0e` (RV0-RV4), beside RV5's objects on
+`asm-rv5-1202`. doc/asm/RISCV64-SURVEY.md, "As built: RV6", holds the whole account.
+
+- **Sources read** (llvm-project 23.1.5, `test/asm/corpora.edn`'s `:llvmorg-23.1.5`, the tarball in the main checkout's `.tmp/llvm/`,
+  parts extracted into the worktree's `.tmp/rv6/ref/` for reading; Apache-2.0 WITH LLVM-exception, LICENSE.md): `lld/ELF/Arch/RISCV.cpp`,
+  `lld/ELF/{InputSection,Relocations,Writer,LinkerScript,ScriptParser,OutputSections,Driver,Symbols,SyntheticSections,InputFiles,
+  Target}.cpp`, `Target.h`, `RelocScan.h`; `llvm/tools/llvm-objdump/llvm-objdump.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`,
+  `llvm/tools/llvm-nm/llvm-nm.cpp`, `llvm/lib/Object/ELFObjectFile.cpp`, `llvm/include/llvm/MC/MCDisassembler/MCDisassembler.h`,
+  `llvm/lib/Target/RISCV/MCTargetDesc/RISCVMCTargetDesc.cpp`, `llvm/include/llvm/BinaryFormat/ELFRelocs/RISCV.def`. Written again in
+  Arbace; nothing vendored, no code copied.
+- **Built**: `arbace.asm.riscv64.link` (relocate, the TLSDESC rewrites, e_flags, the attributes' merge with RISCVISAInfo's order and
+  implications, the relaxation passes to a fixed point and finalizeRelax, `-r` with synthesized R_RISCV_ALIGN, ld.lld's command line),
+  `arbace.asm.riscv64.linkview` (llvm-objdump, llvm-readelf, llvm-readobj and llvm-nm views of a linked file), `arbace.asm.riscv64.lldcheck`
+  (lit's RUN lines, FileCheck, the record, the classes, the controls); in the shared `arbace.asm.link`: the riscv64 target, `--defsym`,
+  `-Ttext`/`--section-start`, numeric `-e`, `--undefined`, `-z separate-code`, `--gc-sections`, `--wrap`, `--emit-relocs`, a linker
+  script's subset, `:probe` (the layout alone, for the passes), objects given as data; amd64's and arm64's links checked byte for byte
+  unchanged on their 36 run programs before each commit. `bin/repr-asm --arch riscv64 lld-check` and `lld-objects`, three Makefile
+  targets, `test/asm/lld-riscv64/p4.s` (the probe P4: 26 bytes relaxed, 30 not), `test/asm/divergences-lld-riscv64.edn`,
+  `test/asm/controls-lld-riscv64.txt`, `test/asm/lld_objects.py`; corpora.edn's lld-riscv extracts `Inputs/abs256.s` too (riscv-reloc-plt32's
+  input).
+- **Results** on llvm-mc's objects (the development inputs, by hand; the oracle tier's tool never at check time): 812 of 1,527 CHECK lines
+  met, none failing, 19 tests met whole with P4 and 3 more on their RV64 runs; the rest classed: `:ld-shared` 593 (dynamic linking not
+  built), `:rv32` 44 (by design, RVS16 (a)), `:view-readobj-option` 30, `:ld-z-zicfi` 19, `:ld-crel` 12, `:ld-ifunc` 11,
+  `:ld-gnu-property` 4, `:ld-binary` 2. Four negative controls fail as they must.
+- **Decisions and alternatives**: the relaxation as an outer loop over `arbace.asm.link`'s layout (the objects' sizes and symbols
+  rewritten each pass, the link run in `:probe` mode) rather than a second linker for RISC-V, so amd64's and arm64's layout stays the one
+  code; the symbols' values moved as lld moves them (in place during a pass) so that the oscillation test's states are lld's; a command
+  that cannot run (an option or input not built) classes the lines its output reaches instead of failing them, and an unknown view option
+  classes rather than printing nothing (`count 0` would otherwise pass vacuously); `-r` written through `arbace.asm.elf/write-object`
+  (MC's layout of sections, which the tests do not state) rather than lld's; the GOT in postScanRelocations' order for RISC-V only.
+- **Keys** (RVS20 (a)): the three namespaces under `arbace_crop_paths`' `arbace/asm/*`, named in `test/gate/gate-key-crops-test.bash`
+  (PASS); `cells.edn` and `crops.edn` untouched (RVS2 (a)); no gate step (RV9).
+- **Not done**: dynamic linking (`-shared`, `-pie`, `.so` inputs: 593 lines, the largest piece of lld's tests left), IFUNC, CREL,
+  Zicfilp/Zicfiss properties, `-b binary`, RV32 output (by design), relocations of non-allocated sections; the record
+  `test/asm/lld-results-riscv64.edn` on Arbace's own objects waits for RV5's assembler in this tree.
