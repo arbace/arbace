@@ -1,0 +1,486 @@
+(ns arbace.asm.riscv64.decode-check
+  "RV4's decode check (doc/asm/RISCV64-SURVEY.md §7.1, §14's RV4, \"As built: RV4\"): the decoder
+  (arbace.asm.riscv64.decode) and the canonical printer (arbace.asm.riscv64.print) judged with no LLVM tool, two ways:
+
+  - dis: llvm/test/MC/Disassembler/RISCV's tests by their own CHECK lines: each RUN line that runs llvm-mc --disassemble
+    (or --cdis) gives a run (its -triple, -mattr, -M no-aliases, -M numeric, -M emit-x8-as-fp, --show-encoding,
+    -show-inst, --cdis's colours, the FileCheck prefixes), the byte stream read as llvm-mc reads it
+    (arbace.asm.amd64.decode-check's read-stream), decoded instruction after instruction (`invalid instruction encoding` for
+    what does not decode), printed, and the run's CHECK lines held to that output as FileCheck holds them (that
+    namespace's FileCheck, CHECK-COUNT-N as N CHECKs). A run that assembles first (llvm-mc -assemble | llvm-objdump) needs
+    the encoder and the object writer (RV3, RV5): its lines are classed :assembler. A case is a run's CHECK line.
+  - enc: llvm/test/MC/RISCV's stated encodings: each llvm-mc run of a file that shows encodings (-show-encoding, not
+    `not llvm-mc`, not -filetype=obj) gives the encodings its CHECK lines state (`encoding: [...]`, or a line that is only
+    `[...]`) and the text the same run states for each (on the encoding's line, else the run's last text line before it);
+    the bytes decoded under the run's features and printed under its options are held to that text as FileCheck holds a
+    line (the pattern found in the printed line). An encoding with fixups (letters for the bits a relocation sets) is
+    :fixup: its text names a symbol the bytes do not hold. A case is a run's stated encoding.
+
+  Each unmet case is classed by its cause (test/asm/divergences-decode-riscv64.edn); rows against
+  test/asm/decode-results-riscv64.edn."
+  (:require [arbace.repr.asm :as asm]
+            [arbace.asm.riscv64.decode :as d]
+            [arbace.asm.riscv64.print :as p]
+            [arbace.asm.amd64.decode-check :as dc]
+            [arbace.asm.amd64.check :as c]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a run's options
+
+(defn- mattr-of
+  "The -mattr flags of an llvm-mc or llvm-objdump command, in order (`-mattr=+a,+b`, `--mattr=+v`, `-mattr +c`)."
+  [^String cmd]
+  (vec (mapcat #(str/split (second %) #",") (re-seq #"-?-mattr[= ]+(\S+)" cmd))))
+
+(defn- m-opts
+  "The -M options (`-M no-aliases`, `--M no-aliases`, `-M numeric`, `-M emit-x8-as-fp`) and -riscv-no-aliases."
+  [^String cmd]
+  (let [ms (set (map second (re-seq #"(?:^|\s)-?-M[= ]+(\S+)" cmd)))
+        numeric (contains? ms "numeric")]
+    {:aliases (not (or (contains? ms "no-aliases") (re-find #"-riscv-no-aliases\b" cmd)))
+     :numeric (boolean (or numeric (re-find #"-riscv-arch-reg-names\b" cmd)))
+     :x8-fp (and (not numeric) (contains? ms "emit-x8-as-fp"))
+     :imm-hex (boolean (re-find #"-?-print-imm-hex\b" cmd))}))
+
+(defn- rv-of
+  "The run's XLEN from its triple (riscv32, riscv64, their big-endian forms), or nil when it names another target."
+  [^String cmd]
+  (let [t (second (re-find #"-?-m?triple[= ]+(\S+)" cmd))]
+    (cond (nil? t) nil
+          (str/starts-with? t "riscv64") 64
+          (str/starts-with? t "riscv32") 32
+          :else nil)))
+
+(defn- cpu-of [^String cmd] (second (re-find #"-?-mcpu[= ]+(\S+)" cmd)))
+
+(defn- fc-opts [^String fc]
+  {:prefixes (#'c/prefixes-of fc)
+   :implicit-not (mapv second (re-seq #"--implicit-check-not[= ](\S+)" fc))
+   :full-lines (boolean (re-find #"--match-full-lines" fc))})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; dis: Disassembler/RISCV
+
+(defn dis-runs
+  "The runs of a disassembler test: [{:kind :dis|:assembler ...}]."
+  [^String src]
+  (vec (for [r (#'c/run-lines src)
+             :let [pieces (str/split r #"\|")
+                   mc (first (filter #(re-find #"llvm-mc\b" %) pieces))
+                   fc (first (filter #(re-find #"FileCheck" %) pieces))]
+             :when (and mc fc)]
+         (merge (fc-opts fc)
+                {:kind (if (re-find #"(?:^|\s)-?-(disassemble|cdis)\b" mc) :dis :assembler)
+                 :rv (rv-of mc) :mattr (mattr-of mc) :cpu (cpu-of mc)
+                 :encoding (boolean (re-find #"-?-show-encoding\b" mc))
+                 :show-inst (boolean (re-find #"-?-show-inst\b" mc))
+                 :markup (boolean (re-find #"-?-cdis\b" mc))
+                 :opts (m-opts mc)}))))
+
+(defn- hex2 ^String [b] (format "0x%02x" (long b)))
+
+(defn run-output
+  "The lines llvm-mc --disassemble writes for the run: [{:text LINE :line SOURCE-LINE :entry ENTRY}]."
+  [t ^String name ^String s r]
+  (let [{:keys [groups errors]} (dc/read-stream s false)
+        fs (d/features t (:rv r) (:mattr r) (:cpu r))
+        starts (let [a (java.util.ArrayList.)]
+                 (.add a (long 0))
+                 (loop [k (.indexOf s "\n")] (when-not (neg? k) (.add a (long (inc k))) (recur (.indexOf s "\n" (int (inc k))))))
+                 (vec a))
+        nstarts (count starts)
+        ;; the number of line starts at or before off
+        line-of (fn [^long off]
+                  (loop [lo 0 hi (dec nstarts)]
+                    (if (< lo hi)
+                      (let [mid (quot (+ lo hi 1) 2)] (if (<= (long (nth starts mid)) off) (recur mid hi) (recur lo (dec mid))))
+                      (inc lo))))
+        diag (fn [^long off ^String kind ^String msg]
+               (let [l (line-of off)
+                     a (inc (.lastIndexOf s "\n" (int (max 0 (dec off)))))
+                     col (inc (- off a))
+                     e (let [k (.indexOf s "\n" (int off))] (if (neg? k) (count s) k))]
+                 [{:text (str name ":" l ":" col ": " kind ": " msg) :line l :diag true}
+                  {:text (subs s a e) :line l :diag true}
+                  {:text (str (apply str (repeat (dec col) " ")) "^") :line l :diag true}]))
+        out (java.util.ArrayList.)]
+    (doseq [[off m] errors] (.addAll out (diag off "error" m)))
+    (binding [p/*opts* (assoc (:opts r) :markup (:markup r))]
+      (doseq [{bs :bytes ps :pos atomic :atomic} groups]
+        (loop [i 0]
+          (when (< i (count bs))
+            (let [e (try (d/decode t fs bs i) (catch Throwable ex {:crash (str ex) :size 1 :fail true}))
+                  l (line-of (nth ps i))]
+              (if (:fail e)
+                (do (.addAll out (map #(assoc % :entry (assoc e :undecoded true)) (diag (nth ps i) "warning" "invalid instruction encoding")))
+                    (when-not atomic (recur (+ i (max 1 (long (:size e)))))))
+                (let [txt (try (p/print-inst t fs e) (catch Throwable ex (str "<crash " ex ">")))
+                      enc (when (:encoding r) (str "\t# encoding: [" (str/join "," (map hex2 (subvec (vec bs) i (+ i (long (:size e)))))) "]"))
+                      lines (if (:show-inst r)
+                              (let [ops (:ops e)
+                                    ol (map-indexed (fn [k o] (str "\t#  <MCOperand " (if (contains? o :reg) (str "Reg:" (hash (:reg o))) (str "Imm:" (:imm o))) ">"
+                                                                   (when (= k (dec (count ops))) ">")))
+                                                    ops)]
+                                (cons (str txt enc "\t# <MCInst #0 " (:inst e)) ol))
+                              [(str txt enc)])]
+                  (doseq [x lines] (.add out {:text x :line l :entry (assoc e :asm txt)}))
+                  (recur (+ i (long (:size e)))))))))))
+    (vec out)))
+
+(defn- expand-counts
+  "CHECK-COUNT-N lines as N CHECK lines of the same line number."
+  [cs]
+  (vec (mapcat (fn [[l k ct :as x]]
+                 (if-let [[_ n] (re-matches #"-COUNT-(\d+)" k)] (repeat (Long/parseLong n) [l "" ct]) [x]))
+               cs)))
+
+(defn- classify [outs ^long l]
+  (let [es (filter :entry outs)
+        e (:entry (or (first (filter #(>= (long (:line %)) l) es)) (last es)))]
+    (cond (nil? e) :unpaired
+          (:crash e) :crash
+          (:undecoded e) :undecoded
+          :else :mismatch)))
+
+(defn dis-file
+  "One test's row: {:stated N :met N :by {CLASS N} :bytes N :fails [[RUN LINE CLASS CONTENT OUTPUT]]}."
+  [t ^String name ^String path]
+  (let [src (asm/latin1 path)
+        rs (dis-runs src)
+        results
+        (vec (for [[ri r] (map-indexed vector rs)
+                   :let [cs (c/checks src (:prefixes r))]
+                   :when (seq cs)]
+               (cond
+                 (= :assembler (:kind r)) (vec (for [[l _ ct] cs] [ri l :assembler ct nil]))
+                 (nil? (:rv r)) (vec (for [[l _ ct] cs] [ri l :other-target ct nil]))
+                 :else
+                 (let [outs (run-output t path src r)
+                       res (binding [dc/*vars* true dc/*full-lines* (:full-lines r)]
+                             (dc/filecheck (expand-counts cs) outs (:implicit-not r)))
+                       content (into {} (map (fn [[l _ ct]] [l ct]) cs))
+                       ;; a line's verdict: all of its results (a CHECK-COUNT's copies) pass
+                       by-line (reduce (fn [m [l v k]] (update m l (fnil conj []) [v k])) {} res)]
+                   (vec (for [[l vs] (sort-by key by-line)
+                              :let [ct (get content l "--implicit-check-not")
+                                    bad (first (remove #(= :pass (first %)) vs))]]
+                          (if (nil? bad) [ri l :pass ct nil]
+                              (let [[v k] bad]
+                                (case v
+                                  :var [ri l :filecheck-var ct nil]
+                                  :not-found [ri l :mismatch ct (when k (:text (nth outs k)))]
+                                  (let [e (:entry (first (filter #(and (:entry %) (>= (long (:line %)) (long l))) outs)))]
+                                    [ri l (classify outs l) ct (or (:asm e) (when (:undecoded e) "<undecoded>"))]))))))))))
+        all (vec (apply concat results))
+        by (frequencies (map #(nth % 2) all))]
+    {:stated (count all) :met (get by :pass 0) :by (dissoc by :pass)
+     :bytes (count (filter (fn [^String l]
+                             (let [b (let [k (.indexOf l "#")] (if (neg? k) l (subs l 0 k)))
+                                   ts (re-seq #"[^\s,\[\]]+" b)]
+                               (and (seq ts) (every? #(re-matches #"0[xX][0-9a-fA-F]+|\d+" %) ts))))
+                           (str/split-lines src)))
+     :fails (vec (for [x all :when (not= (nth x 2) :pass)] x))}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; enc: MC/RISCV's stated encodings
+
+(defn enc-runs
+  "The llvm-mc runs of an MC test that state encodings: [{:rv :mattr :cpu :opts :prefixes}]."
+  [^String src]
+  (vec (for [r (#'c/run-lines src)
+             :let [pieces (str/split r #"\|")
+                   mc (first pieces)
+                   fc (first (filter #(re-find #"FileCheck" %) pieces))]
+             :when (and fc (re-find #"llvm-mc\b" mc) (re-find #"-?-show-encoding\b" mc)
+                        (not (re-find #"(^|\s)not\s+llvm-mc" mc)) (not (re-find #"-filetype[= ]obj" mc))
+                        (not (re-find #"(?:^|\s)-?-(disassemble|cdis)\b" mc)))]
+         (merge (fc-opts fc) {:rv (rv-of mc) :mattr (mattr-of mc) :cpu (cpu-of mc) :opts (m-opts mc) :cmd mc}))))
+
+(defn obj-runs
+  "The llvm-objdump -d runs of an MC test: [{:rv :mattr :cpu :opts :prefixes}] (the object's XLEN from the assembling
+  llvm-mc's triple; llvm-objdump's own --mattr and --mcpu; its immediates in hexadecimal unless --no-print-imm-hex)."
+  [^String src]
+  (vec (for [r (#'c/run-lines src)
+             :let [pieces (str/split r #"\|")
+                   mc (first (filter #(re-find #"llvm-mc\b" %) pieces))
+                   od (first (filter #(re-find #"llvm-objdump\b" %) pieces))
+                   fc (first (filter #(re-find #"FileCheck" %) pieces))]
+             :when (and mc od fc (re-find #"-filetype[= ]obj" mc) (re-find #"(?:^|\s)-d\w*\b|--disassemble\b" od))]
+         (merge (fc-opts fc)
+                {:rv (rv-of mc) :mattr (mattr-of od) :cpu (cpu-of od) :objdump true
+                 :opts (assoc (m-opts od) :imm-hex (not (re-find #"--no-print-imm-hex" od)))}))))
+
+(defn- parse-enc
+  "An encoding's bytes from its text `0x..,0b........,A,...`: [BYTES FIXUP?] (a fixup's bits as 0)."
+  [^String s]
+  (let [ps (map str/trim (str/split s #","))
+        fix (some #(not (re-matches #"0x[0-9a-fA-F]{1,2}|0b[01]{8}" %)) ps)]
+    [(mapv (fn [^String x] (cond (re-matches #"0x[0-9a-fA-F]{1,2}" x) (Long/parseLong (subs x 2) 16)
+                                 (re-find #"^0x[0-9a-fA-F]+" x) (bit-and 0xff (Long/parseLong (subs (re-find #"^0x[0-9a-fA-F]+" x) 2) 16))
+                                 (re-find #"^0b[01A-Z]{8}" x) (Long/parseLong (str/replace (subs (re-find #"^0b[01A-Z]{8}" x) 2) #"[A-Z]" "0") 2)
+                                 :else 0))
+           ps)
+     (boolean fix)]))
+
+(def ^:private enc-rx #"^(.*?)\s*(?:#\s*)?encoding:\s*\[([^\]]*)\]\s*$")
+(def ^:private bare-rx #"^\s*\[((?:0x[0-9a-fA-F]{2}|0b[01A-Z]{8}|[A-Z])(?:\s*,\s*(?:0x[0-9a-fA-F]{2}|0b[01A-Z]{8}|[A-Z]))*)\]\s*$")
+
+(defn enc-cases
+  "The run's stated encodings: [[LINE BYTES FIXUP? TEXTS]], TEXTS the pieces of the text the run states for it (on the
+  encoding's line, else its last text line before it with the -SAME lines after that one), empty when it states none."
+  [^String src r]
+  (loop [cs (c/checks src (:prefixes r)) pending [] out []]
+    (if (empty? cs) out
+        (let [[l k ct] (first cs)
+              ct (str/trim ct)
+              same? (= k "-SAME")]
+          (cond
+            (#{"-NOT" "-EMPTY" "-LABEL" "-DAG"} k) (recur (rest cs) pending out)
+            (re-find enc-rx ct) (let [[_ txt bs] (re-find enc-rx ct)
+                                      [b f] (parse-enc bs)
+                                      txt (str/trim txt)
+                                      texts (cond (and same? (seq txt)) (conj pending txt)
+                                                  (seq txt) [txt]
+                                                  :else pending)]
+                                  (recur (rest cs) [] (conj out [l b f texts])))
+            (re-find bare-rx ct) (let [[_ bs] (re-find bare-rx ct)
+                                       [b f] (parse-enc bs)]
+                                   (recur (rest cs) [] (conj out [l b f pending])))
+            same? (recur (rest cs) (conj pending ct) out)
+            :else (recur (rest cs) [ct] out))))))
+
+(defn- source-blocks
+  "Each line's block: the lines from one statement (a line that is neither blank nor a comment) to the next."
+  [^String src]
+  (loop [ls (str/split-lines src) n 0 out []]
+    (if (empty? ls) out
+        (let [l (str/trim (first ls))
+              stmt (and (seq l) (not (str/starts-with? l "#")) (not (str/starts-with? l "//")) (not (str/starts-with? l ";")))]
+          (recur (rest ls) (if stmt (inc n) n) (conj out n))))))
+
+(defn- obj-texts
+  "The objdump run's text lines in each block: {BLOCK [TEXT ...]} (no encoding, relocation, label or -NOT line)."
+  [^String src blocks r]
+  (reduce (fn [m [l k ct]]
+            (let [ct (str/trim ct)]
+              (if (or (#{"-NOT" "-EMPTY" "-LABEL" "-DAG" "-SAME"} k) (re-find enc-rx ct) (re-find bare-rx ct)
+                      (re-find #"R_RISCV_|^<[^>]*>:|:\s*$" ct) (empty? ct))
+                m
+                (update m (nth blocks (dec (long l))) (fnil conj []) ct))))
+          {} (c/checks src (:prefixes r))))
+
+(defn- same-bits?
+  "Whether the text names another instruction of the table whose encoding the word also is (its mnemonic, its fixed
+  bits, its predicates): the assembler's choice among instructions of one encoding, which the decoder resolves to the
+  more specific (LLVM's decoder table does)."
+  [t fs ^long w ^long size ^String txt inst]
+  (let [mn (first (str/split (str/trim txt) #"\s+"))]
+    (boolean (some (fn [[n i]]
+                     (let [[mask value] (:enc i)]
+                       (and mask (not= n inst) (= (long (:size i)) size)
+                            (= mn (first (str/split (:asm i) #"[\s\t]")))
+                            (= (bit-and w (long mask)) (long value))
+                            (d/preds? t fs (:preds i)))))
+                   (:insns t)))))
+
+(def ^:private option-rx #"(?m)^\s*\.option\s+(arch|rvc|norvc|exact|noexact|push|pop)\b")
+
+(defn enc-one
+  "One stated encoding under the run: [CLASS PRINTED]. `src` the test's text (its .option directives)."
+  [t fs r bs fix texts ^String src]
+  (let [txt (first texts)]
+    (cond
+      fix [:fixup nil]
+      (empty? texts) [:no-text nil]
+      (str/starts-with? txt ".insn") [:insn nil]
+      (some #(re-find #"\[\[" %) texts) [:filecheck-var nil]
+      :else
+      (let [e (try (d/decode t fs bs 0) (catch Throwable ex {:crash (str ex)}))
+            opt? (re-find option-rx src)]
+        (cond
+          (:crash e) [:crash (:crash e)]
+          (:fail e) [(if opt? :option-state :undecoded) nil]
+          (not= (count bs) (:size e)) [(if opt? :option-state :size) (str (:inst e) " " (:size e))]
+          :else
+          (let [s (try (binding [p/*opts* (:opts r)] (p/print-inst t fs e)) (catch Throwable ex (str "<crash " ex ">")))
+                line (str/trim (str/replace s #"[ \t]+" " "))
+                ok (loop [ps texts from 0]
+                     (if (empty? ps) true
+                         (let [m (re-matcher (dc/pattern (first ps)) line)]
+                           (if (.find m (int from)) (recur (rest ps) (.end m)) false))))
+                branch? (some #(= "printBranchOperand" (:print (get (:operands t) (second %))))
+                              (concat (:outs (get (:insns t) (:inst e))) (:ins (get (:insns t) (:inst e)))))]
+            [(cond ok :pass
+                   (some #(re-find #"%[a-z][a-z0-9_.]*\(" %) texts) :reloc-text
+                   (same-bits? t fs (:word e) (:size e) txt (:inst e)) :same-bits
+                   opt? :option-state
+                   (and (:objdump r) branch?) :address
+                   :else :mismatch)
+             (str (:inst e) ": " line)]))))))
+
+(defn enc-file
+  "One MC test's row: {:stated N :met N :by {CLASS N} :fails [[RUN LINE CLASS TEXTS OUTPUT]]}. An encoding its run states
+  no text for takes the text an llvm-objdump run of the file states in its block (the lines from the statement before it
+  to the next), judged under that run's options; a case each run's encoding."
+  [t ^String path]
+  (let [src (asm/latin1 path)
+        blocks (source-blocks src)
+        oruns (vec (for [r (obj-runs src)] (assoc r :texts (obj-texts src blocks r))))
+        feats (memoize (fn [r] (when (:rv r) (d/features t (:rv r) (:mattr r) (:cpu r)))))
+        all (vec (for [[ri r] (map-indexed vector (enc-runs src))
+                       :let [cases (enc-cases src r)
+                             by-block (group-by #(nth blocks (dec (long (first %)))) cases)]
+                       [l bs fix texts] cases
+                       :let [[r2 texts] (if (seq texts) [r texts]
+                                            (or (first (for [o oruns
+                                                             :let [blk (nth blocks (dec (long l)))
+                                                                   ts (get (:texts o) blk)
+                                                                   es (get by-block blk)
+                                                                   k (count (take-while #(not= l (first %)) es))]
+                                                             :when (and (seq ts) (= (count ts) (count es)))]
+                                                         [(assoc o :rv (or (:rv o) (:rv r))) [(nth ts k)]]))
+                                                [r []]))
+                             fs (feats r2)
+                             [cl out] (if fs (enc-one t fs r2 bs fix texts src) [:other-target nil])]]
+                   [ri l cl texts out]))
+        by (frequencies (map #(nth % 2) all))]
+    {:stated (count all) :met (get by :pass 0) :by (dissoc by :pass)
+     :fails (vec (for [x all :when (not= (nth x 2) :pass)] x))}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the runs over the corpora
+
+(defn- list-rows [^String lst]
+  (vec (for [l (str/split-lines (slurp lst)) :when (seq (str/trim l))
+             :let [[n path] (str/split l #"\t")]]
+         [n path])))
+
+(defn- pmap-rows [rows f]
+  (let [ex (java.util.concurrent.Executors/newFixedThreadPool 4)]
+    (try (let [fs (mapv (fn [x] (.submit ex ^java.util.concurrent.Callable (fn [] (f x)))) rows)]
+           (mapv #(.get ^java.util.concurrent.Future %) fs))
+         (finally (.shutdown ex)))))
+
+(defn- write-rows [work kind res]
+  (spit (str work "/" kind ".tsv")
+        (apply str (for [[n row] res] (str n "\t" (pr-str (dissoc row :fails)) "\n"))))
+  (spit (str work "/" kind "-fails.txt")
+        (apply str (for [[n row] res x (:fails row)] (str n "\t" (str/join "\t" (map pr-str x)) "\n")))))
+
+(defn check
+  "The dis and enc levels over the lists (NAME<tab>PATH; \"\" skips a level), rows written into WORK/{dis,enc}.tsv with
+  their unmet cases in WORK/{dis,enc}-fails.txt."
+  [dis-list enc-list work]
+  (let [t (d/table)]
+    (when (seq dis-list)
+      (write-rows work "dis" (pmap-rows (list-rows dis-list) (fn [[n path]] [n (dis-file t n path)]))))
+    (when (seq enc-list)
+      (write-rows work "enc" (pmap-rows (list-rows enc-list) (fn [[n path]] [n (enc-file t path)]))))))
+
+(defn control
+  "A negative control: `dis SUBJECT REFERENCE` (the subject test's bytes read and decoded in the reference's first
+  disassembly run and judged against the reference's CHECK lines: one must go unmet) or `enc SUBJECT REFERENCE` (the
+  subject file's stated encodings decoded and held to the reference file's texts in order: one must differ). Prints
+  `differs` or `same`."
+  [kind a b]
+  (let [t (d/table)]
+    (case kind
+      "dis" (let [sa (asm/latin1 a) sb (asm/latin1 b)
+                  r (first (filter #(= :dis (:kind %)) (dis-runs sb)))
+                  cs (c/checks sb (:prefixes r))
+                  outs (run-output t a sa r)
+                  res (binding [dc/*vars* true dc/*full-lines* (:full-lines r)] (dc/filecheck (expand-counts cs) outs (:implicit-not r)))]
+              (if (every? #(= :pass (second %)) res) "same" "differs"))
+      "enc" (let [sa (asm/latin1 a) sb (asm/latin1 b)
+                  ra (first (enc-runs sa)) rb (first (enc-runs sb))
+                  fs (d/features t (:rv ra) (:mattr ra) (:cpu ra))
+                  ca (remove #(nth % 2) (enc-cases sa ra))
+                  cb (filter #(seq (nth % 3)) (remove #(nth % 2) (enc-cases sb rb)))
+                  vs (map (fn [[_ bs] [_ _ _ texts]] (first (enc-one t fs ra bs false texts sb))) ca cb)]
+              (if (and (seq vs) (every? #(= :pass %) vs)) "same" "differs")))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the judgment
+
+(def header
+  (str ";; repr/asm's riscv64 decode check (bin/repr-asm --arch riscv64 decode-check; doc/asm/RISCV64-SURVEY.md, \"As built: RV4\"):\n"
+       ";; the decoder and the canonical printer judged with no LLVM tool. dis/NAME: MC/Disassembler/RISCV's tests, each run's\n"
+       ";; CHECK lines held to the decoded and printed output as FileCheck holds them (a case a run's CHECK line); enc/NAME:\n"
+       ";; MC/RISCV's stated encodings, each decoded under its run's features and printed under its options against the text\n"
+       ";; the run states for it (a case a run's encoding). :stated, :met, the rest by class (:by,\n"
+       ";; test/asm/divergences-decode-riscv64.edn); dis's :bytes the byte strings (the lines of bytes) the test holds. Written by `decode-check\n"
+       ";; --record`. Read with the Clojure reader.\n"))
+
+(def failing #{:mismatch :crash :unpaired :size})
+
+(defn judge
+  "The run's rows (WORK/{dis,enc}.tsv) against RESULTS: every file recorded and run, none meeting fewer than recorded,
+  every unmet case in a class of CLASSES and none failing; with RECORD the rows rewritten from the run (refused on a
+  failure)."
+  [results work classes-path record]
+  (let [run (vec (for [k ["dis" "enc"]
+                       :let [f (java.io.File. (str work "/" k ".tsv"))]
+                       :when (.exists f)
+                       l (str/split-lines (slurp f)) :when (seq l)
+                       :let [[n r] (str/split l #"\t" 2)]]
+                   [(str k "/" n) (read-string r)]))
+        kinds (set (map #(first (str/split (first %) #"/")) run))
+        old (if (.exists (java.io.File. ^String results)) (read-string (slurp results)) [])
+        oldm (into {} old)
+        classes (set (map :id (read-string (slurp classes-path))))
+        problems (atom [])]
+    (doseq [k (sort kinds)]
+      (let [rs (filter #(.startsWith ^String (first %) (str k "/")) run)]
+        (println (str "repr-asm decode-check riscv64: " k ": " (reduce + (map (comp :met second) rs)) " of "
+                      (reduce + (map (comp :stated second) rs)) " met in " (count rs) " files"
+                      (when (= k "dis") (str " (" (reduce + (map (comp #(or % 0) :bytes second) rs)) " byte strings)"))
+                      "; the rest " (pr-str (into (sorted-map) (apply merge-with + {} (map (comp :by second) rs))))))))
+    (doseq [[i r] run [cl n] (:by r)]
+      (cond (failing cl) (swap! problems conj (str "failing: " i " " n " " (name cl)))
+            (not (classes cl)) (swap! problems conj (str "unclassed: " i " " n " " (name cl)))))
+    (if (and (seq record) (empty? @problems))
+      (let [keep (remove (fn [[i]] (kinds (first (str/split i #"/")))) old)
+            rows (sort-by first (concat keep run))]
+        (spit results (str header "[\n" (apply str (map (fn [[i r]] (str (pr-str [i (into (sorted-map) (update r :by #(into (sorted-map) %)))]) "\n")) rows)) "]\n"))
+        (println (str "repr-asm: recorded " (count run) " rows into " results)))
+      (do (doseq [[i r] run :let [o (oldm i)]]
+            (cond (nil? o) (swap! problems conj (str "not recorded: " i))
+                  (< (long (:met r)) (long (:met o))) (swap! problems conj (str i ": " (:met r) " met, recorded " (:met o)))))
+          (doseq [[i] old :when (and (kinds (first (str/split i #"/"))) (not (some #(= i (first %)) run)))]
+            (swap! problems conj (str "recorded, not run: " i)))))
+    (doseq [x @problems] (println (str "FAIL: " x)))
+    (when (empty? @problems) (println "repr-asm decode-check riscv64: ok"))
+    (when (seq @problems) (System/exit 1))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the command
+
+(defn- hex-bytes [hs]
+  (vec (mapcat (fn [^String h] (let [h (str/replace h #"^0x|[, ]" "")]
+                                 (if (<= (count h) 2) [(Long/parseLong h 16)]
+                                     (map #(Long/parseLong (apply str %) 16) (partition 2 h)))))
+               hs)))
+
+(defn -main [verb & args]
+  (case verb
+    "check" (apply check args)
+    "control" (println (apply control args))
+    "judge" (apply judge args)
+    ;; decode [--rv 32|64] [--mattr +a,+b] [-M no-aliases|numeric|emit-x8-as-fp]... HEX...: the bytes decoded and printed
+    "decode" (let [t (d/table)
+                   [o hs] (loop [as args o {:rv 64 :mattr [] :opts {}}]
+                            (case (first as)
+                              "--rv" (recur (drop 2 as) (assoc o :rv (Long/parseLong (second as))))
+                              "--mattr" (recur (drop 2 as) (update o :mattr into (str/split (second as) #",")))
+                              "-M" (recur (drop 2 as) (update o :opts merge (case (second as) "no-aliases" {:aliases false} "numeric" {:numeric true}
+                                                                                    "emit-x8-as-fp" {:x8-fp true} {})))
+                              [o as]))
+                   fs (d/features t (:rv o) (:mattr o))]
+               (binding [p/*opts* (:opts o)]
+                 (doseq [e (d/decode-all t fs (hex-bytes hs))]
+                   (println (str (format "%4x:" (long (:off e)))
+                                 (if (:fail e) "\t<unknown>"
+                                     (str (p/print-inst t fs e) "\t# " (:inst e) " " (pr-str (:ops e)))))))))))

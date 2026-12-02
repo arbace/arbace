@@ -238,7 +238,24 @@
 #   bin/repr-asm --arch riscv64 table oracle         the oracle tier's, by hand: the host's llvm-tblgen 23.1.6 (REPR_ASM_TBLGEN)
 #                                                    -print-records (about 10 s, 0.7 GiB); every kind of the table against its
 #                                                    records (test/asm/table_oracle_riscv64.ae), with its negative controls
-#   The other verbs from table oracle on (print-oracle, object*, link*, run-check, decode*, x86i*) are amd64's.
+#   bin/repr-asm --arch riscv64 decode [--rv 32|64] [--mattr +a,+b] [-M no-aliases|numeric|emit-x8-as-fp]... HEX...
+#                                                    RV4 (doc/asm/RISCV64-SURVEY.md, "As built: RV4"): the bytes decoded by
+#                                                    arbace.asm.riscv64.decode (LLVM's RISC-V disassembler from asm/riscv64/table.edn)
+#                                                    and printed by arbace.asm.riscv64.print (RISCVInstPrinter: uncompressed and
+#                                                    aliased unless -M no-aliases), an instruction a line with its MCInst
+#   bin/repr-asm --arch riscv64 decode-check [--record] [dis|enc...]
+#                                                    the decoder and printer judged with no LLVM tool: dis, MC/Disassembler/RISCV's
+#                                                    tests by their own CHECK lines; enc, MC/RISCV's stated encodings decoded and
+#                                                    printed against the text the same run states; rows against
+#                                                    test/asm/decode-results-riscv64.edn, classes test/asm/divergences-decode-riscv64.edn,
+#                                                    the negative controls test/asm/controls-decode-riscv64.txt (WORK
+#                                                    .tmp/repr-asm/decode-riscv64, its unmet cases in WORK/{dis,enc}-fails.txt)
+#   bin/repr-asm --arch riscv64 decode-cross [--record]
+#                                                    RV4's cross-check against Go's riscv64asm (the rvgo driver's `decode`, from
+#                                                    branch asm-rvgo-1202): every byte string and stated encoding of decode-check
+#                                                    decoded by both, agreement by class (data, not a verdict) into
+#                                                    test/asm/rv4-cross-riscv64.edn; refuses until the rvgo verb is here
+#   The other verbs from table oracle on (print-oracle, object*, link*, run-check, decode-object, x86i*) are amd64's.
 set -euo pipefail
 arch=amd64 args=()
 while [ $# -gt 0 ]; do case $1 in --arch) arch=$2; shift 2 ;; *) args+=("$1"); shift ;; esac; done
@@ -762,11 +779,17 @@ rows() {
 }
 
 case ${1:-} in
-  print-oracle|link-oracle|decode|decode-object|decode-check|x86i|x86i-check|x86i-decode-check)
+  decode|decode-check)
+    [ "$arch" = amd64 ] || [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is amd64's and riscv64's" >&2; exit 2; } ;;
+  decode-cross)
+    [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is riscv64's (--arch riscv64)" >&2; exit 2; } ;;
+  print-oracle|link-oracle|decode-object|x86i|x86i-check|x86i-decode-check)
     [ "$arch" = amd64 ] || { echo "repr-asm: $1 is amd64's" >&2; exit 2; } ;;
   a64i|a64i-check|object-roundtrip)
     [ "$arch" = arm64 ] || { echo "repr-asm: $1 is arm64's (--arch arm64)" >&2; exit 2; } ;;
 esac
+# riscv64's decode-check is its own verb below (RV4)
+if [ "$arch" = riscv64 ] && [ "${1:-}" = decode-check ]; then shift; set -- decode-check-riscv64 "$@"; fi
 case ${1:-} in
   read|print) v=$1; shift; arbace_tool -m arbace.repr.asm "$v" --arch "$arch" "$@" ;;
   corpus)
@@ -1322,7 +1345,43 @@ case ${1:-} in
       echo "$n: ${ld##*/}'s run exit $st, stdout $(cmp -s "$o/$n.ref.out" "$work/$n.out" && echo same || echo differs) as Arbace's"
       arbace_tool -m arbace.asm.link compare "$work/$n" "$o/$n.ref"
     done < "$o/objects.tsv" ;;
-  decode) shift; export REPR_ASM_TABLE=$root/asm/amd64/table.edn; arbace_tool -m arbace.asm.amd64.decode-check decode "$@" ;;
+  decode) shift
+    if [ "$arch" = riscv64 ]; then
+      export REPR_ASM_TABLE=$root/asm/riscv64/table.edn; arbace_tool -m arbace.asm.riscv64.decode-check decode "$@"; exit
+    fi
+    export REPR_ASM_TABLE=$root/asm/amd64/table.edn; arbace_tool -m arbace.asm.amd64.decode-check decode "$@" ;;
+  decode-check-riscv64)
+    # RV4 (doc/asm/RISCV64-SURVEY.md, "As built: RV4"): dis, MC/Disassembler/RISCV by its CHECK lines; enc, MC/RISCV's stated
+    # encodings against the texts their runs state
+    shift; record=; levels=()
+    for a in "$@"; do case $a in --record) record=1 ;; dis|enc) levels+=("$a") ;; *) echo "repr-asm --arch riscv64 decode-check [--record] [dis|enc...]" >&2; exit 2 ;; esac; done
+    [ ${#levels[@]} -gt 0 ] || levels=(dis enc)
+    export REPR_ASM_TABLE=$root/asm/riscv64/table.edn
+    ensure
+    work=$root/.tmp/repr-asm/decode-riscv64; rm -rf "$work"; mkdir -p "$work" "$lists"
+    dl= el=
+    for l in "${levels[@]}"; do
+      case $l in
+        dis) make_list mc-riscv-dis; dl=$lists/mc-riscv-dis.list ;;
+        enc) make_list mc-riscv; el=$lists/mc-riscv.list ;;
+      esac
+    done
+    arbace_tool -m arbace.asm.riscv64.decode-check check "$dl" "$el" "$work"
+    fails=0
+    # the negative controls: ID KIND SUBJECT REFERENCE (dis: a test's bytes against another test's CHECK lines; enc: a file's stated
+    # encodings against another file's texts)
+    while read -r cid kind subj ref; do
+      case $cid in ''|'#'*) continue ;; esac
+      case $kind in dis) lst=$dl ;; enc) lst=$el ;; *) continue ;; esac
+      [ -n "$lst" ] || continue
+      a=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lst"); b=$(awk -F'\t' -v n="${ref#*/}" '$1 == n { print $2 }' "$lst")
+      if [ -z "$a" ] || [ -z "$b" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      v=$(arbace_tool -m arbace.asm.riscv64.decode-check control "$kind" "$a" "$b" | tail -1)
+      if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
+    done < "$root/test/asm/controls-decode-riscv64.txt"
+    arbace_tool -m arbace.asm.riscv64.decode-check judge "$root/test/asm/decode-results-riscv64.edn" "$work" \
+      "$root/test/asm/divergences-decode-riscv64.edn" "${record:-}" || fails=$((fails + 1))
+    [ $fails = 0 ] ;;
   decode-object) shift; export REPR_ASM_TABLE=$root/asm/amd64/table.edn; arbace_tool -m arbace.asm.amd64.decode-check decode-object "$@" ;;
   decode-check)
     shift; record=; levels=()
