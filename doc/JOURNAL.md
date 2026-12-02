@@ -29676,3 +29676,58 @@ tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two l
   read-only; design only, like the RISC-V and JS surveys.
 - **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
   before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
+
+## 2026-12-02 — jdk26u fully optional: a survey (jdk-optional-survey-1202)
+
+The user's day plan (the entry above, its second line): measure what still needs the jdk26u checkout (`/root/jdk26u` at
+`baf63fbe42b8758448fee570a9d9bb914272d259`, its sources, tests and build tree) or a system JDK, with a plan and an estimate.
+Written as doc/JDK-OPTIONAL-SURVEY.md, design only, at `mac/next` `a8b0a0073`. No code changed.
+
+How it was measured:
+- The scripts and `test/` files that name `/root/jdk26u`, `$JDK`, `JDK_SRC`, `java26.bash` or `frozen.bash`, or run `java`, `javac`
+  or `javap`, read.
+- `test/gate/steps.edn` parsed: 251 steps, with their hosts, pins, parts and phases.
+- The 11-06 clean run's audit read: `.tmp/gate-clean/59f546ada...logs/gate/*.paths`, 64 step logs reading jdk26u. It predates the own
+  platform and the JVM-free gate, so only its `src/`, `make/` and `test/` reads still hold.
+- Six light probes on next's gate executable (`.tmp/gate-exe/cf7c396288186d1a505b`) and main's stage 0, with `JDK` and
+  `ARBACE_FROZEN_JAVA_HOME` naming a missing directory.
+- Sizes taken with tar and `xz -6` on the checkout.
+
+Findings:
+- **The essential gate still reads jdk26u.**
+  - `jrt-derive` reads 108 source files and fails at once without them.
+  - `java-check` (and, from the audit, `java-compiled`) read two data files of `test/jdk/java/util/Properties/`. Without them t05583
+    and t05592 fail. The other essential tests pass, `test.root` falling back to the file's directory.
+  - The four essential steps that pin the platform pass while the own platform's cache is present (`j2g-edge verify` passed in
+    2 m 13 s with no jdk26u). On a miss, only the full tier's `javac-tool` can make that cache, from jdk26u's sources.
+  - The ct.sym cache key hashes `CreateSymbols.java` and the symbols data. Without them the link is skipped with a warning.
+- **The full and weekly tiers read jdk26u in 22 steps.** Of these, 20 are full steps (11 of them parted into 50 parts) and 2 are
+  weekly steps; the count leaves out two weekly parts of full steps.
+  - Most of them read only `src/`, `make/` and `test/`.
+  - `javac-verify` also reads the build tree: `spec.gmk` and `support/gensrc`.
+  - `gate-tests` fails 2 checks without a JDK (`frozen-test.bash` sources `frozen.bash`, which runs `java -version`).
+  - The clean run's `--pins` requires JDK 26.
+- **The oracle tier has 8 steps.** Seven are already absent where `:jdk` is none. `java-sources-oracle` (host `:stage0` alone)
+  would fail instead.
+- **The brief's counts were the table before the JVM-free gate.** Today 2 non-oracle steps declare `:jdk`. 33 steps pin the platform,
+  not 29. The fixpoint reads nothing of jdk26u.
+- **Sizes.** The whole tree is 712 MB, or 78.7 MB as xz. `test/` is 28.1 MB as xz. The sources the gate reads (classes, data and the
+  needed `make/`) are 26.1 MB as xz, about 60 MB with all of `make/` and `test/`. A shallow `.git` of the commit is 154 MB.
+
+Recommended: JDO1 (b). jdk26u's whole tree at the pinned commit would be fetched once per host into the main checkout's `.tmp/`, by
+a shallow git fetch pinned by its commit and tree id. The tools would take it through one resolver, so their existing commit checks
+stay. `javac-verify`'s build-tree reads would become records (the version strings from `platform-gensrc.edn`, the generated files
+against the own pin and pack), with the build comparison moved to the oracle tier. No JDK would be needed outside the oracle tier:
+`gate-tests` would get a fabricated JDK, and the clean run's JDK and jar pins would apply only with `--oracle`. A host `:jdk26u` would
+make `java-sources-oracle` absent rather than failed. The proof would be a clean run and a weekly run in a bubblewrap namespace with
+the checkout and the JDKs masked. Plan JO1-JO5: 5.5-7.5 working days and two nights. `gate_key` moves once, in a key window. Open for
+the user: JDO1-JDO10.
+
+Alternatives considered:
+- (a) moving every reader to the oracle tier. It is cheap, but takes Java's conformance check and repr/java's corpora out of the gate.
+- (c) committing the tree or a slice: 60-79 MB in git, again at each jdk26u sync. The repository is 616 MB, the user's GitHub-size
+  concern.
+- (c') records in place of the sources. It loses the verifies' proof.
+
+Not verified: a GitHub shallow fetch by commit id (no network allowed today); `java-compiled`'s two failures (from the audit and the
+code, not re-run). The tree stays needed on this host by the oracle tier and by `/root/alliin`.
