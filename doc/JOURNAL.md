@@ -26939,3 +26939,30 @@ Alternatives considered:
 - IS_UNIT and PrivateMethods are left: they are trait constants resolved through blanket impls, outside the brief's classes.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 22g, threads.rs 842 -> 180 rustc's: the backtrace crates rebuilt, std's rows (queue 600g, VM)
+
+Merged the main line's slice 19 (eff72d23f) first: 0d7250c96, the journal's conflict kept both lines' entries. Then
+threads.rs' std and non-core rows (842 rustc's at 21g: std 275, the backtrace crates and the rest 562; core's and alloc's
+are 600c's), grouped by cause, the largest first:
+- The caches, not code: the backtrace crates' units, exports and own files dated from Nov 28. They had none of the front
+  end's later fixes, the main line's included, and std's generic instances of their code came from those exports. Rebuilt
+  one crate after another (export, rounds, compare): every L2 callee equal but 15 of 1,640 (gimli 4, rustc_demangle 5,
+  object's memchr call). memchr was exported into the cache from its committed keys, and object was rebuilt on it.
+  std/deps/object-iface.edn predated 600e's core_error cfg (8640ebbfe), so std numbered object::read's impls one short
+  (35 rows); I copied in 600e's regenerated interface. Alternative: regenerating every dependency's interface
+  (std-iface --deps). That was not needed: the other interfaces' facts gave equal rows.
+- typeck 99a6f155f: a mutable autoref converts the place's derefs to mutable (apply_adjustments' convert_place_derefs_to_mutable;
+  append_to_string's DropGuard DerefMut). Alternative: only at coerce!'s reborrow. Rejected: rustc does it for every
+  Borrow(Ref(Mut)), method autorefs included.
+- build_run ddb5533ba: a static path `alloc::HOOK` taken as std's when only std's static is exported.
+- codegen b77041f89: SIMD vectors indirect at any size in the Rust ABI. codegen 463c7f230: the raw_eq intrinsic, in a helper outside
+  codegen's body fn, because inline the fn grew past what the compiler takes.
+Each fix was probed alone (b46: append_to_string's instance and rust_oom's closure; b46 recompared: spec_eq<u8, 2/4>).
+#[rustc_force_inline] (rust_eh_personality_impl's sign_lpad, the library's one use) is written up in the survey, not
+ported: it needs rustc's MIR inliner's integrator for one row.
+
+Measured once: std's two rounds and compare, own, closures; then object rebuilt on memchr's export and std's compare rerun
+for raw_eq. std items 370 -> 376 of 385, L2 6,242 -> 6,353 equal of 6,483, no equal row lost; own 9,923; threads.rs 842 ->
+180 rustc's (std 161, non-core 14); abort.rs 831 -> 174; beyond abort.rs 11 -> 6. The core and alloc compares were not rerun
+(600c's units; typeck's and codegen's changes reach them). Survey: "Slice 22g", with the wanted keys (not recorded).

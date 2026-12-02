@@ -7629,6 +7629,56 @@ cache key alloc-_-__rust_alloc_error_handler (census key, std-keys.txt); the rou
 (os-fd-raw-{impl#3}-as_raw_fd, libc's {impl#86}::default, core's _mm_pause, PrivateMethods::FALSE/TRUE, IsUnit::IS_UNIT,
 libc CLOCK_MONOTONIC).
 
+### Slice 22g: threads.rs' std and non-core rows, the backtrace crates rebuilt (queue 600g)
+
+On the merge of the main line's slice 19 (eff72d23f, 0d7250c96; the FileAttr fix: std's export 832 bodies, none refused).
+threads.rs had 842 rustc's defines at 21g: std 275 and the non-core crates 562 (rustc_demangle 175, gimli 162, addr2line 120,
+miniz_oxide 76, object 20, adler2 6, libc 1, panic_abort 2). Grouped by cause, largest first:
+- **Stale caches (about 600 rows).** The backtrace crates' units, exports and own files were Nov 28's (before most of the
+  front end's fixes, the main line's included), and std's generic instances of their code came from those exports
+  (gimli's Abbreviations::get still calling BTreeMap::get::<usize>, fixed in typeck since). Rebuilt one crate after another
+  (scripts/go22-bt.sh: export, rounds, compare): adler2 44/44 L2 equal (was 38), rustc_demangle 574/579 (407/493),
+  miniz_oxide 270/270 (194/258), object 40/40 (20/22), gimli 466/470 (311/355), addr2line 233/233 (113/123); every item
+  equal but rustc_demangle's generic closure. memchr had no export in this cache (object's memchr callees): exported from the
+  committed keys. std/deps/object-iface.edn predated 600e's `core_error` cfg (8640ebbfe), so std numbered object::read's impls
+  one short (`{impl#2}::read_error` named `Xs1_`, rustc `Xs2_`; 35 rows): 600e's regenerated interface copied in.
+- **typeck 99a6f155f** (shared): a mutable autoref converts the place's derefs to mutable, as apply_adjustments does
+  (alloc's io::read::append_to_string's `f(g.1)` through the DropGuard: DerefMut).
+- **build_run ddb5533ba** (shared): a static named `alloc::HOOK` by the export is std::alloc's when only std's path names an
+  exported static (rust_oom's closure loaded `@HOOK`).
+- **codegen b77041f89**: a SIMD vector is indirect in the Rust ABI at any size (core_simd's 8-byte Simd and Mask).
+- **codegen 463c7f230**: the raw_eq intrinsic, integer compare up to two pointers, else memcmp (SpecArrayEq<u8, N>).
+Left, by owner: 600e's alloca count/order, goto/cleanup, block numbering and Iterator::position's closures (most of std's
+rest); parked Box::assume_init/leak and initialize_arcinner; core's impl numbering of slice::cmp's SliceContains (`Xsf_`, rustc
+`Xsg_`; 600c's core interface); core_simd beyond the ABI (simd_shuffle's index constant, PrivateMethods::FALSE, extra allocas);
+gimli's line program rows (`OneShotLineRows::new(self)` through a type alias with its parameters inferred: an unresolved `_`
+in IncompleteLineProgram<_, Offset>, 7 rows); rustc_demangle's struct declared inside a closure (no layout, 3 rows).
+`#[rustc_force_inline]` (item 2): written up, not ported. rustc runs ForceInline in run_optimization_passes after
+LowerSliceLenCalls and InstSimplify::BeforeInline. It integrates the callee's body: arguments that are moved locals are
+reused and others get temporaries; the callee's blocks are appended and its return becomes a goto; scopes, debuginfo and
+storage markers are remapped. Then SimplifyCfg merges the gotos (rustc_mir_transform/src/inline.rs, about 1,400 lines). Our
+MIR pipeline has no inliner. sign_lpad is the library's only `#[rustc_force_inline]`, so one row does not pay for the port.
+
+Measured once (scripts/go22.sh, then go22b-d for the object and raw_eq follow-ups: object rebuilt on memchr's export,
+std's compare rerun on its round-2 unit; all rc 0). std: two rounds (built 6,433, then 6,478), compare, own, closures:
+
+| | 21g | 22g |
+|---|---|---|
+| std items equal | 370 of 385 | **376 of 385** |
+| std L2 equal | 6,242 of 6,415 | **6,353 of 6,483** (differs 134 -> 104, refused 39 -> 26) |
+| own defines | 9,258 | 9,923 (read back equal, both controls differ) |
+| threads.rs rustc's | 842 of 9,368 | **180 of 9,368** (std 275 -> 161; non-core 562 -> 14) |
+| abort.rs rustc's | 831 of 8,920 | **174 of 8,920** (std 264 -> 155) |
+| beyond abort.rs | 11 | 6 |
+
+No equal row lost against 21g (st22d-status.tsv) and no new rustc row. The non-core rows left: gimli 4 (btree's
+find_key_index and mem::replace, a range next: 600e's block/alloca classes), rustc_demangle 7 (the closure-local struct,
+checked_mul's always-inline body not built, two instances), libc's si_addr, panic_abort's two. Wanted keys (not recorded):
+core num-{impl#8}-checked_mul, -checked_sub, -overflowing_mul, slice-iter-{impl#155}/{impl#157}-MAY_HAVE_SIDE_EFFECT,
+str-validations-run_utf8_validation-compiletime; object read-{impl#2,3,4}-read_error, read-{impl#22}-eq, read-{impl#45}-eq;
+the round's const and L2 wants as before (PrivateMethods::FALSE/TRUE, IsUnit::IS_UNIT, libc CLOCK_MONOTONIC and
+{impl#86}::default, core's _mm_pause).
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
