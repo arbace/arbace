@@ -1197,3 +1197,27 @@ the Makefile (`repr-asm-decode-riscv64`, `repr-asm-decode-record-riscv64`, `repr
 **Not built**: the llvm-objdump views of MC/RISCV's object runs (the CHECK-OBJ texts are read only where the llvm-mc run states
 none: addresses, labels and relocations are RV5's); the decoded instructions as RV1's forms (`(addi (reg x 10) ...)`: the printed
 text read back by RV1's reader is a small step left); rv64i's decoder (RV7) held to this one.
+
+## As built: RV5 (2026-12-02; branch `asm-rv5-1202`, from `mac/asm-rv-1202` `efdaf0e0e`)
+
+*(In progress; the object interface first, for RV6.)*
+
+**The object interface** (`arbace.asm.riscv64.obj`, RISC-V's `*arch*` of the shared `arbace.asm.obj`; commit `2aaaa4988`):
+
+- `(assemble-file PATH OPTS)` and `(assemble ITEMS OPTS)` give `{:bytes BYTES}`: an ELF32 (riscv32) or ELF64 (riscv64)
+  relocatable object, little-endian, `EM_RISCV` (243), RELA relocations with zero in-place bits, as `llvm-mc -filetype=obj`
+  writes it, read back by `arbace.asm.elf/read-object`. Otherwise `{:error MESSAGE :errors [...]}` (LLVM's diagnostics,
+  `arbace.asm.obj/diagnostics` prints them) or `{:unsupported CLASS :what TEXT}`.
+- OPTS are llvm-mc's options: `{:rv64 BOOL (default true) :mattr ["+c" "+relax" ...] :cpu NAME :abi NAME :defsym {NAME VALUE}
+  :build-attributes BOOL}`; `(options-of "LLVM-MC COMMAND LINE")` reads them from a command line (`-triple`, `-mattr`, `-mcpu`,
+  `-target-abi`, `--defsym`, `-riscv-add-build-attributes`). As in llvm-mc, linker relaxation is off unless `+relax`.
+- On the command line: `bin/repr-asm --arch riscv64 object FILE.s OUT.o [-triple riscv32|riscv64] [-mattr=...] ...`, and
+  `object-dump OBJ`.
+- What an object holds, as llvm-mc writes it: the relocations by getRelocType (always against the symbol, never a section
+  symbol: needsRelocateWithSymbol), `R_RISCV_RELAX` after each linker-relaxable fixup's relocation, `R_RISCV_ALIGN` (no symbol,
+  the padding's width as addend; the padding `align - 2` bytes of NOPs) for a code alignment after a section's first
+  linker-relaxable instruction, `R_RISCV_ADD*`/`R_RISCV_SUB*` pairs for a difference that does not fold (another section, or a
+  linker-relaxable instruction between), `%pcrel_lo` against its `.Lpcrel_hiN` label (resolved in the object when its
+  `%pcrel_hi`'s target is local in the section and nothing relaxable lies between), the mapping symbols `$d` and
+  `$x<ISA string>`, `.riscv.attributes`, e_flags (RVC from Zca, the float ABI from `-target-abi` or the ISA, RVE, TSO), local
+  labels named `.LtmpN` and `.`'s labels `.L0 ` (MCContext's and ELFObjectWriter's names).
