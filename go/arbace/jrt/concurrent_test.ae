@@ -796,3 +796,41 @@ cancelled; schedule after shutdown is rejected; a Callable's result.\n"
     (when (!= (.String (assert (* String) (.Get__O c))) "v")
       (.Error t "callable's result"))
     (.Close__V p)))
+
+;; a struct as j2g writes a class of the Java forms extending ReentrantReadWriteLock (jrt-gaps-1202: Ghidra's ghidra.util.Lock)
+(go/type subReadWriteLock (struct ReentrantReadWriteLock ^string name))
+
+(go/func TestSubclassedReadWriteLock
+  "TestSubclassedReadWriteLock: a struct embedding ReentrantReadWriteLock, built by its Ctor (Ctor_Z) as a subclass's
+super() calls it, locks as ReentrantReadWriteLock_New's; getOwner is the write lock's holder, null when it is free or
+only read-locked.\n"
+  [^{:tag (* testing/T)} t]
+  (let [s (addr (lit subReadWriteLock :name "sub"))]
+    (.Ctor (.-ReentrantReadWriteLock s) s)
+    (let [w (.WriteLock__ReentrantReadWriteLock_WriteLock s)
+          r (.ReadLock__ReentrantReadWriteLock_ReadLock s)]
+      (when (!= (.GetOwner__Thread s) nil)
+        (.Error t "the owner of a free lock"))
+      (.Lock__V w)
+      (when (or (!= (.GetOwner__Thread s) (Thread_CurrentThread__Thread)) (not (.IsWriteLockedByCurrentThread__Z s)))
+        (.Error t "the write lock's owner"))
+      (let [^Thread_I seen nil]
+        (.Join__V (Go "o" (fn [] (set! seen (.GetOwner__Thread s)))))
+        (when (!= seen (Thread_CurrentThread__Thread))
+          (.Error t "the owner seen by another thread")))
+      (.Unlock__V w)
+      (.Lock__V r)
+      (when (!= (.GetOwner__Thread s) nil)
+        (.Error t "the owner while read-locked"))
+      (let [^bool got true]
+        (.Join__V (Go "w" (fn [] (set! got (.TryLock__Z (.WriteLock__ReentrantReadWriteLock_WriteLock s))))))
+        (when got
+          (.Error t "the write lock while a read lock is held")))
+      (.Unlock__V r)
+      (when (or (not (.TryLock__Z w)) (!= (.GetWriteHoldCount__I s) 1))
+        (.Error t "tryLock of the free write lock"))
+      (.Unlock__V w)))
+  (let [f (addr (lit subReadWriteLock))]
+    (.Ctor_Z (.-ReentrantReadWriteLock f) f true)
+    (when (or (not (.-fair (.-ReentrantReadWriteLock f))) (== (.ReadLock__ReentrantReadWriteLock_ReadLock f) nil))
+      (.Error t "Ctor_Z"))))

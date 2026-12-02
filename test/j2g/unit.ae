@@ -883,12 +883,69 @@
         (let [rw (forms "r/RwLock") rl (forms "r/RLock")
               heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
               strs (fn [f] (set (filter string? (tree-seq coll? seq f))))]
-          (check "cut iface: a subclass of ReentrantReadWriteLock (jrt's struct has no Ctor) calls none: J2g_Missing"
-                 (and (not (contains? (heads rw) ".Ctor"))
-                      (contains? (strs rw) "jrt lacks constructor java.util.concurrent.locks.ReentrantReadWriteLock()V for a subclass"))
+          ;; jrt-gaps-1202: jrt's struct has Ctor since (until then J2g_Missing, "jrt lacks constructor ... for a subclass")
+          (check "cut iface: a subclass of ReentrantReadWriteLock calls its Ctor (jrt's since jrt-gaps-1202), no J2g_Missing"
+                 (and (contains? (heads rw) ".Ctor")
+                      (not-any? #(str/includes? % "jrt lacks") (strs rw)))
                  (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rw)))
           (check "cut iface: control: a subclass of ReentrantLock calls its Ctor"
                  (contains? (heads rl) ".Ctor") (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rl))))))))
+
+;; jrt-gaps-1202 (the Ghidra demo's sleighcompile, 2026-12-02: its run stopped at "j2g: jrt lacks java.lang.System.getenv()"):
+;; the fixture test/j2g/unit/jrtgaps, the calls of jrt's hand-written classes that program made and jrt lacked, each now
+;; jrt's method or j2g's support function, none J2g_Missing: System.getenv() J2g_SystemGetenv (ProcessEnvironment's,
+;; a fixture's stub here), the static AccessibleObject.setAccessible, Runtime.removeShutdownHook, a loader's
+;; super.findResource J2g_ClassLoaderFindResourceSuper (ClassLoader's body, not the override, which would call itself),
+;; a ReentrantReadWriteLock subclass's super() its Ctor and super.getOwner() GetOwner__Thread on the embedded struct.
+
+(defn test-jrt-gaps []
+  (when-let [srcs (outside-sources)]
+  (let [e (edge/read-edge "jdk/edge.edn")
+        ;; the platform's declarations (as test-cut-iface): java.util.Map, ReadWriteLock ... beside the edge's
+        d (outside/declared (:classes e) srcs)
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/jrtgaps" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        forms (fn [n] (w/with-world world
+                        (binding [m/*w* mw env/*declared* d
+                                  code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                                  decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                          (try (doall (decls/class-forms n)) (catch Throwable t [(str "threw: " t)])))))
+        heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (name (first x)))))
+        strs (fn [f] (set (filter string? (tree-seq coll? seq f))))
+        lacks (fn [f] (filter #(or (str/includes? % "jrt lacks") (str/includes? % "closed world") (str/starts-with? % "threw:"))
+                              (strs f)))
+        env-f (forms "g/Env") loader (forms "g/Loader") rw (forms "g/RwLock")]
+    (when (System/getenv "J2G_UNIT_SHOW") (run! prn env-f) (run! prn loader) (run! prn rw))
+    (check "jrt gaps: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "jrt gaps: no call of the fixture is J2g_Missing (\"jrt lacks ...\", \"... closed world\")"
+           (and (seq env-f) (seq loader) (seq rw) (empty? (mapcat lacks [env-f loader rw])))
+           (pr-str (mapcat lacks [env-f loader rw])))
+    (check "jrt gaps: System.getenv() is j2g's support function J2g_SystemGetenv"
+           (contains? (heads env-f) "J2g_SystemGetenv") (pr-str (heads env-f)))
+    (check "jrt gaps: and reaches ProcessEnvironment.getenv() (m/support-call-roots)"
+           (= [["java/lang/ProcessEnvironment" "getenv" "()Ljava/util/Map;"]]
+              (get m/support-call-roots ["java/lang/System" "getenv" "()Ljava/util/Map;"])))
+    (check "jrt gaps: the static setAccessible(array, flag) and removeShutdownHook are jrt's"
+           (and (contains? (heads env-f) "AccessibleObject_SetAccessible_AccessibleObject1_Z__V")
+                (contains? (heads env-f) ".RemoveShutdownHook_Thread__Z"))
+           (pr-str (heads env-f)))
+    (check "jrt gaps: a loader's super.findResource is ClassLoader's body (J2g_ClassLoaderFindResourceSuper), not the dispatching helper"
+           (and (contains? (heads loader) "J2g_ClassLoaderFindResourceSuper")
+                (not (contains? (heads loader) "J2g_ClassLoaderFindResource")))
+           (pr-str (heads loader)))
+    (check "jrt gaps: control: a virtual call of findResource is the dispatching helper"
+           (= "J2g_ClassLoaderFindResource"
+              (w/with-world world
+                (binding [m/*w* mw env/*declared* d]
+                  (m/support-call-helper :virtual "java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;")))))
+    (check "jrt gaps: a ReentrantReadWriteLock subclass's super() is the lock's Ctor, its super.getOwner() GetOwner__Thread"
+           (and (contains? (heads rw) ".Ctor") (contains? (heads rw) ".GetOwner__Thread"))
+           (pr-str (heads rw))))))
 
 ;; 2026-11-30 (the Ghidra demo's antlr tool, job 2: "j2g: root class not found: AntlrGradle"): a file of Java's unnamed
 ;; package, which repr/java writes with no in-ns, was dropped by j2g's world without a word. The fixture
