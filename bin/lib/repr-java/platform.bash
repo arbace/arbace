@@ -1,5 +1,5 @@
 # The platform's kind and the generated sources' root (doc/classes/JAVA-FRONTEND-SURVEY.md, "Own platform", JOP2 (a),
-# JOP5 (a)): sourced, after setting root (the checkout); jdk (jdk26u, default $JDK or /root/jdk26u) is read when set.
+# JOP5 (a)): sourced, after setting root (the checkout); jdk (jdk26u, default bin/lib/jdk26u.bash's jdk26u_root) is read when set.
 # Out of every key (bin/lib/repr-java/), as the checks that source it.
 #
 #   repr_java_platform_kind      own when jdk/javac/platform.sha256 says "# kind: own" (the own platform, Arbace's: the switch
@@ -15,8 +15,9 @@ repr_java_platform_kind() {
 }
 
 repr_java_gensrc_root() {
-  local j=${jdk:-${JDK:-/root/jdk26u}} x p d h
+  local j=${jdk:-} x p d h
   if [ "$(repr_java_platform_kind)" = build ]; then
+    [ -n "$j" ] || j=$(. "$(dirname "${BASH_SOURCE[0]}")/../jdk26u.bash" && jdk26u_dir)
     for x in "$j"/build/*/support/gensrc; do if [ -e "$x" ]; then echo "$x"; return 0; fi; done
     echo "repr_java_gensrc_root: no JDK build tree's support/gensrc under $j/build" >&2; return 1
   fi
@@ -36,8 +37,9 @@ repr_java_gensrc_root() {
 }
 
 repr_java_platform_record() {
-  local j=${jdk:-${JDK:-/root/jdk26u}} x
+  local j=${jdk:-} x
   if [ "$(repr_java_platform_kind)" = own ]; then echo "$root/jdk/javac/platform-records/$1"; return 0; fi
+  [ -n "$j" ] || j=$(. "$(dirname "${BASH_SOURCE[0]}")/../jdk26u.bash" && jdk26u_dir)
   for x in "$j"/build/*/; do if [ -e "$x/spec.gmk" ]; then echo "${x%/}/$2"; return 0; fi; done
   return 1
 }

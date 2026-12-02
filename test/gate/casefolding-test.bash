@@ -48,7 +48,7 @@ echo "$o" | grep -qx 'cps true' && ok "the [CF] array's layout" || no "cps: $o"
 # 2. the recorded copy from the pinned UCD 16.0.0, and the control (Unicode 17's mappings)
 main=$(git -C "$root" worktree list --porcelain | sed -n '1s/^worktree //p')
 ucd=$main/.tmp/scheme/ucd-16.0.0
-jdk=${JDK:-/root/jdk26u}
+jdk=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_dir)
 if [ -f "$ucd/UnicodeData.txt" ] && [ -f "$jdk/src/java.base/share/data/unicodedata/CaseFolding.txt" ]; then
   if ARBACE_HOST_EXE=$exe "$root/bin/jrt-convert" casefolding --ucd "$ucd" > "$t/cf.log" 2>&1; then ok "UCD 16.0.0: the recorded CaseFolding.java byte for byte"
   else no "UCD 16.0.0: $(tail -1 "$t/cf.log")"; fi
