@@ -127,31 +127,38 @@
 
 (defn javac-order
   "The methods' indices in the order javac's Gen generates their code, as far as the class file shows it: the file's order
-  (the members scope's), but an enum's $values() first (Lower prepends it to the class's definitions), and in a record the
-  methods of the source and the bridges first, then the members Lower appends (toString, hashCode and equals, an invokedynamic
-  of their own name (ObjectMethods), and the components' accessors it makes: those whose code is aload_0, getfield of the
-  component, return), then <clinit> (Gen.normalizeDefs appends it)."
+  (the members scope's), but the synthetic access$N methods first, the last made first (Lower prepends each to the class's
+  definitions), an enum's $values() first (Lower prepends it to the class's definitions), and in a record the
+  canonical constructor first (TypeEnter prepends an implicit one to the definitions) and the bridges (TransTypes appends
+  them to the definitions, the scope has them last) before the members Lower generates (toString, hashCode and equals, an
+  invokedynamic of their own name, ObjectMethods')."
   [hdr methods attrs]
   (let [n (count methods)
         nm #(:name (second (methods %)))
         enum? (pos? (bit-and (long (:access hdr)) 0x4000))
-        comps (some (fn [[h & items]] (when (= h 'Record) (into #{} (map (fn [[_ m]] [(:name m) (:desc m)])) items))) attrs)
+        record? (some (fn [[h]] (= h 'Record)) attrs)
         code-of (fn [i] (some #(when (= 'Code (first %)) (rest (second (rest %)))) (drop 2 (methods i))))
         generated? (fn [i]
-                     (let [{mn :name md :desc} (second (methods i))
-                           body (remove symbol? (code-of i))]
-                       (or (and (#{"toString" "hashCode" "equals"} mn)
-                                (some #(and (= 'invokedynamic (first %)) (= mn (nth (second %) 2 nil))) body))
-                           (and (string? md) (.startsWith ^String md "()")
-                                (contains? comps [mn (subs md 2)])
-                                (= 3 (count body)) (= 'aload_0 (ffirst body)) (= 'getfield (first (second body)))
-                                (= [:field (:this hdr) mn (subs md 2)] (second (second body)))))))]
-    (cond
+                     (let [mn (nm i)]
+                       (and (#{"toString" "hashCode" "equals"} mn)
+                            (some #(and (vector? %) (= 'invokedynamic (first %)) (= mn (nth (second %) 2 nil))) (code-of i)))))
+        bridge? #(pos? (bit-and (long (:access (second (methods %)))) 0x0040))]
+    (let [access (reverse (filter #(and (.startsWith ^String (str (nm %)) "access$")
+                                         (pos? (bit-and (long (:access (second (methods %)))) 0x1000)))
+                                  (range n)))
+          base (cond
       enum? (let [v (filter #(= "$values" (nm %)) (range n))] (concat v (remove (set v) (range n))))
-      comps (let [g (filter generated? (range n))
-                  c (filter #(= "<clinit>" (nm %)) (range n))]
-              (concat (remove (set (concat g c)) (range n)) g c))
-      :else (range n))))
+      record? (let [g0 (first (filter generated? (range n)))
+                    bs (when g0 (filter #(and (bridge? %) (> % g0)) (range n)))
+                    order (if (seq bs)
+                            (let [rest (remove (set bs) (range n))]
+                              (concat (take-while #(< % g0) rest) bs (drop-while #(< % g0) rest)))
+                            (range n))
+                    canonical (str "(" (apply str (keep (fn [[h & items]] (when (= h 'Record) (apply str (map #(:desc (second %)) items)))) attrs)) ")V")
+                    c (filter #(and (= "<init>" (nm %)) (= canonical (:desc (second (methods %))))) order)]
+                (concat c (remove (set c) order)))
+      :else (range n))]
+      (if (seq access) (concat access (remove (set access) base)) base))))
 
 (defn- phase-one!
   "Puts every method's code references, the methods in order; with infer? (learning) the order is javac's as the oracle's

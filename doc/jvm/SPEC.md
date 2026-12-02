@@ -222,9 +222,9 @@ descriptors, SourceFile, Signature, attribute names, annotation types and elemen
 value, `["I" 3]`, `["s" "x"]`, `["D" "BITS"]`.
 
 javac keys its pool by symbol, not by data, so a class may hold two member references of the same data (two symbols of one
-member: a signature-polymorphic call's, `getClass` through an interface, `toString` of an interface's member). The later
-entry, by index, carries its ordinal: `[:method "java/lang/invoke/VarHandle" "weakCompareAndSet" "(...)Z" 1]`. Two entries of
-the same data of another kind leave the class without symbolic forms (`:no-symbolic`).
+member: a signature-polymorphic call's, `getClass` through an interface, `toString` of an interface's member; two call sites'
+symbols of one `invokedynamic`). The later entry, by index, carries its ordinal: `[:method "java/lang/invoke/VarHandle" "weakCompareAndSet" "(...)Z" 1]`. Two entries of
+the same data of another kind than a member reference or a dynamic one (`:indy`, `:dynamic`) leave the class without symbolic forms (`:no-symbolic`).
 
 ### 7.2 Code
 
@@ -269,10 +269,11 @@ Gen,Code}.java` at `baf63fbe4`, read, no code copied):
      bootstrap argument before the handles (`writeBootstrapMethods`);
   3. with choices stated, the unreferenced entries, then the pins left.
 
-  The Gen order is the file's (the members scope's), except that an enum's `$values()` comes first (Lower prepends it). In a
-  record, the source's methods and the bridges come first, then the members Lower appends: `toString`, `hashCode` and `equals`,
-  each an `invokedynamic` of its own name, and the accessors it generates (`aload_0`, `getfield` of the component, return).
-  `<clinit>` comes last.
+  The Gen order is the file's (the members scope's), except that the synthetic `access$N` methods come first, the last made
+  first (Lower prepends each), an enum's `$values()` comes first (Lower prepends it), and in
+  a record the canonical constructor comes first (TypeEnter prepends an implicit one to the class's definitions) and the
+  bridges come before the members Lower generates (`toString`, `hashCode` and `equals`, each an `invokedynamic` of its own
+  name): TransTypes appends the bridges to the class's definitions, while the members scope holds them last.
 - **Widths.** `ldc` when the index is at most 255, else `ldc_w`. `wide` when a local's index is over 255, or `iinc`'s constant
   is outside a byte. `goto` and `jsr` are short, unless a jump does not fit in 16 bits: then every `goto` and `jsr` of the
   method is wide (javac's fatcode). A conditional branch that does not fit is an error.
@@ -305,7 +306,10 @@ causes are recorded:
 | `:pool` | other entries pinned |
 | `:order` | the methods' code generated in another order than the assembler's |
 | `:frames` | a frame of another kind than the shortest |
-| `:widths` | an `ldc_w`, `goto_w`, `jsr_w` or `wide` that neither the indices nor the offsets need (counted only alone: an `ldc`'s width follows from the pool's order) |
+| `:widths` | an `ldc_w`, `goto_w`, `jsr_w` or `wide` that neither the indices nor the offsets need |
+
+`:frames` and `:widths` are counted only where none of the first three applies: an `ldc`'s width follows from the pool's order,
+and with it the offsets and the frames' deltas.
 
 The non-passes:
 
