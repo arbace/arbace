@@ -287,6 +287,7 @@
 
 (defn- exec? [s] (and (pos? (bit-and (long (:flags s)) elf/SHF_EXECINSTR)) (pos? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
 
+(defn- align-up ^long [^long x ^long a] (if (<= a 1) x (* a (quot (+ x (dec a)) a))))
 (defn- pow2-ceil ^long [^long x] (loop [p 1] (if (>= p x) p (recur (* 2 p)))))
 
 (defn- relaxable? [rs ^long k] (and (< (inc k) (count rs)) (= 51 (long (:type (nth rs (inc k)))))))
@@ -318,7 +319,7 @@
                      (if (and s (= elf/STT_SECTION (:type s)))
                        (long ((:sym-va L) rf a))
                        (+ (long ((:sym-va L) rf 0)) a)))))
-            symref (fn [si] (let [s (nth (:symbols o) si)] (if (= elf/STB_LOCAL (:bind s)) [:local fi si] [:global (:name s)])))
+            symref (fn [si] (let [s (nth (:symbols o) si)] (if (= elf/STB_LOCAL (:bind s)) [:local fi si] [:global (link/wrap-name (:wrap opts) (:name s))])))
             types (java.util.HashMap.) writes (java.util.HashMap.)
             sa (volatile! (get anchors k))
             move! (fn [^long upto ^long delta]
@@ -454,14 +455,18 @@
            (assoc o :sections secs :relocs relocs
                   :symbols (vec (map-indexed (fn [si s] (assoc s :value (aget vs (int si)) :size (aget zs (int si)))) (:symbols o))))))))
 
-(declare link*)
+(declare link* link-relocatable merge-attributes)
 
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...) for riscv64, relaxed unless :no-relax: arbace.asm.link's
   result ({:bytes} or {:error} or {:unsupported})."
   [inputs & [opts]]
-  (try (let [w (atom [])
-            r (binding [*warnings* w] (link* inputs opts))]
+  (try (let [_ (when (some (fn [[_ b]] (let [o (if (map? b) b (try (elf/read-object b) (catch Exception _ nil)))]
+                                        (some #(= 0x40000014 (long (:type %))) (:sections o))))
+                         inputs)
+                (throw (ex-info "CREL relocations (SHT_CREL) not read" {:link/unsupported :crel})))
+            w (atom [])
+            r (binding [*warnings* w] (if (:relocatable opts) (link-relocatable inputs opts) (link* inputs opts)))]
         (cond-> r (seq @w) (assoc :warnings @w)))
        (catch arbace.lang.ExceptionInfo ex
          (let [d (ex-data ex)]
@@ -532,6 +537,113 @@
                         :else (link/link (with (objects-now objs st true)) (dissoc opts :probe))))))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; -r: a relocatable output (lld's relocatable link: the input sections by name, their relocations copied with the symbols
+;; renumbered, a section symbol's addend moved by its input's offset; RISCV::synthesizeAlign's NOPs and R_RISCV_ALIGN before an
+;; input section aligned to 4 or more that follows one with R_RISCV_RELAX, so that the final link can align it again; the
+;; filler NOPs, c.nop with RVC; .riscv.attributes merged; written by arbace.asm.elf/write-object)
+
+(defn link-relocatable
+  "The relocatable object of the objects `inputs` ([PATH BYTES]...): {:bytes} or {:error} or {:unsupported :what}."
+  [inputs opts]
+  (let [objs (mapv (fn [[p b]] (if (map? b) b (elf/read-object b))) inputs)
+        skip? (fn [s] (contains? #{elf/SHT_NULL elf/SHT_SYMTAB elf/SHT_STRTAB elf/SHT_RELA elf/SHT_REL elf/SHT_GROUP} (long (:type s))))
+        _ (when (some (fn [o] (some #(= elf/SHT_GROUP (long (:type %))) (:sections o))) objs)
+            (throw (ex-info "-r with COMDAT groups" {:link/unsupported :relocatable-group})))
+        _ (when (some #(= 1 (long (get-in % [:header :class]))) objs) (throw (ex-info "RV32" {:link/unsupported :rv32})))
+        flags (eflags (map (fn [[p] o] [p (:header o)]) inputs objs))
+        rvc (pos? (bit-and (long flags) EF_RISCV_RVC))
+        relax (not (:no-relax opts))
+        attrs (let [ss (for [[[p] o] (map vector inputs objs) s (:sections o) :when (= 0x70000003 (long (:type s)))] [(str p ":(" (:name s) ")") (:data s)])]
+                (when (seq ss) (merge-attributes ss)))
+        ;; the output sections in the order their names come
+        osecs (java.util.LinkedHashMap.)
+        _ (doseq [[fi o] (map-indexed vector objs) s (:sections o) :when (not (skip? s))]
+            (let [n (:name s)
+                  m (or (.get osecs n) {:name n :type (:type s) :flags 0 :align 1 :entsize (:entsize s) :parts []})]
+              (.put osecs n (-> m (update :parts conj [fi (:index s)])
+                                (update :flags bit-or (bit-and (long (:flags s)) (bit-not elf/SHF_GROUP)))
+                                (update :align max (long (max 1 (long (:align s)))))))))
+        rels-of (fn [fi i] (vec (filter #(= (long (:target %)) (long i)) (:relocs (nth objs fi)))))
+        place (java.util.HashMap.)
+        synth (java.util.HashMap.)
+        laid (vec (for [[n m] osecs]
+                    (if (and attrs (= 0x70000003 (long (:type m))))
+                      (assoc m :data attrs :size (alength ^bytes attrs))
+                      (let [exec (pos? (bit-and (long (:flags m)) elf/SHF_EXECINSTR))
+                            base (volatile! nil)
+                            size (reduce (fn [^long dot [fi i]]
+                                           (let [s (nth (:sections (nth objs fi)) i) al (long (max 1 (long (:align s))))
+                                                 rs (rels-of fi i)
+                                                 dot (if (and exec relax)
+                                                       (cond
+                                                         (nil? @base) (do (when (some #(= 51 (long (:type %))) rs) (vreset! base [fi i])) (align-up dot al))
+                                                         (and (>= al 4)
+                                                              (not (some #(and (zero? (long (:offset %))) (= 43 (long (:type %))) (>= (long (:addend %)) (- al 2))) rs)))
+                                                         (do (.put synth @base (conj (vec (.get synth @base)) [dot (- al 2)])) (+ dot (- al 2)))
+                                                         :else (align-up dot al))
+                                                       (align-up dot al))]
+                                             (.put place [fi i] [n dot])
+                                             (+ dot (long (:size s)))))
+                                         0 (:parts m))
+                            ;; the bytes: the filler, then each input's (a synthesized ALIGN's offset is in its base's terms: the base's
+                            ;; offset is taken off, its relocations add it back)
+                            ^bytes b (byte-array size)
+                            _ (when exec (dotimes [k size] (aset-byte b k (unchecked-byte (case (rem k 4) 0 (if rvc 1 0x13) 2 (if rvc 1 0) 0)))))
+                            _ (doseq [[fi i] (:parts m) :let [s (nth (:sections (nth objs fi)) i) [_ at] (.get place [fi i])]
+                                      :when (not= elf/SHT_NOBITS (long (:type s)))]
+                                (System/arraycopy (:data s) 0 b (int at) (alength ^bytes (:data s))))]
+                        (assoc m :data (if (= elf/SHT_NOBITS (long (:type m))) nil b) :size size)))))
+        sec-pos (into {} (map-indexed (fn [k m] [(:name m) k]) laid))
+        ;; the symbols: each file's locals then the section symbols whose first input is the file's, then the globals
+        gtable (java.util.LinkedHashMap.)
+        _ (doseq [[fi o] (map-indexed vector objs) [si y] (map-indexed vector (:symbols o))
+                  :when (and (pos? (long si)) (not= elf/STB_LOCAL (long (:bind y))))]
+            (let [old (.get gtable (:name y)) def? (not= 0 (long (:shndx y)))]
+              (when (or (nil? old) (and def? (not (:def old))) (and def? (= elf/STB_WEAK (long (:bind (:y old)))) (not= elf/STB_WEAK (long (:bind y)))))
+                (.put gtable (:name y) {:fi fi :y y :def def?}))))
+        sym-of (fn [fi y]
+                 (let [sh (long (:shndx y))]
+                   (cond (zero? sh) [:undef 0]
+                         (= sh elf/SHN_ABS) [:abs (:value y)]
+                         (= sh elf/SHN_COMMON) [:common (:value y)]
+                         :else (let [[n at] (.get place [fi sh])] [(sec-pos n) (+ (long at) (long (:value y)))]))))
+        firsts (group-by (fn [m] (first (first (:parts m)))) (remove #(#{elf/SHT_RELA 0x70000003} (long (:type %))) laid))
+        symbols (vec (concat
+                      (mapcat (fn [[fi o]]
+                                (concat
+                                 (for [[si y] (map-indexed vector (:symbols o))
+                                       :when (and (pos? (long si)) (= elf/STB_LOCAL (long (:bind y))) (not (#{elf/STT_SECTION} (long (:type y))))
+                                                  (let [sh (long (:shndx y))] (or (= sh elf/SHN_ABS) (and (< 0 sh 0xff00) (.get place [fi sh])))))]
+                                   (let [[sh v] (sym-of fi y)]
+                                     {:key [:l fi si] :name (:name y) :bind elf/STB_LOCAL :type (:type y) :other (:other y) :shndx sh :value v :size (:size y)}))
+                                 (for [m (get firsts fi)]
+                                   {:key [:sec (:name m)] :name (:name m) :bind elf/STB_LOCAL :type elf/STT_SECTION :other 0 :shndx (sec-pos (:name m))
+                                    :value 0 :size 0 :section-sym true})))
+                              (map-indexed vector objs))
+                      (for [[n g] gtable]
+                        (let [[sh v] (sym-of (:fi g) (:y g))]
+                          {:key [:g n] :name n :bind (:bind (:y g)) :type (:type (:y g)) :other (:other (:y g)) :shndx sh :value v :size (:size (:y g))}))))
+        reloc-key (fn [fi r]
+                    (let [y (when (pos? (long (:sym r))) (nth (:symbols (nth objs fi)) (:sym r)))]
+                      (cond (nil? y) [nil 0]
+                            (= elf/STT_SECTION (long (:type y))) (let [[n at] (.get place [fi (:shndx y)])] [[:sec n] at])
+                            (= elf/STB_LOCAL (long (:bind y))) [[:l fi (:sym r)] 0]
+                            :else [[:g (:name y)] 0])))
+        sections (vec (for [m laid]
+                        (let [relocs (vec (for [[fi i] (:parts m)
+                                                :let [[_ at] (.get place [fi i])]
+                                                r (concat (rels-of fi i)
+                                                          (for [[d a] (.get synth [fi i])] {:offset (- (long d) (long at)) :type 43 :sym 0 :addend a}))]
+                                            (let [[k add] (reloc-key fi r)]
+                                              {:offset (+ (long at) (long (:offset r))) :sym k :type (:type r) :addend (+ (long (:addend r)) (long add))})))]
+                          (cond-> {:name (:name m) :type (:type m) :flags (:flags m) :align (:align m) :entsize (or (:entsize m) 0)
+                                   :data (or (:data m) (byte-array 0)) :size (:size m)}
+                            (seq relocs) (assoc :relocs relocs)))))
+        bs (elf/write-object {:machine 243 :sections sections :symbols symbols})]
+    (w! bs 48 flags 4)
+    {:bytes bs}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; ld.lld's command line (the options lld's riscv tests use)
 
 (defn parse-args
@@ -567,12 +679,13 @@
               (#{"-shared" "--shared" "-pie" "--pie"} a) (uns :shared)
               (= a "-soname") (two m)
               (re-matches #"-soname=.*" a) (one m)
-              (= a "-r") (uns :relocatable)
+              (#{"-r" "--relocatable"} a) (one (assoc-in m [:opts :relocatable] true))
               (#{"-T" "--script"} a) (two (update-in m [:opts :script-files] (fnil conj []) b))
               (re-matches #"--script=.*" a) (one (update-in m [:opts :script-files] (fnil conj []) (subs a 9)))
               (#{"--emit-relocs" "-q"} a) (one (assoc-in m [:opts :emit-relocs] true))
               (= a "--gc-sections") (uns :gc-sections)
-              (str/starts-with? a "--wrap") (uns :wrap)
+              (re-matches #"--?wrap=.*" a) (one (update-in m [:opts :wrap] (fnil conj #{}) (second (str/split a #"=" 2))))
+              (#{"--wrap" "-wrap"} a) (two (update-in m [:opts :wrap] (fnil conj #{}) b))
               ;; -z now (a dynamic tag: none in a static executable), -z max-page-size=N
               (and (= a "-z") (= b "now")) (two m)
               (and (= a "-z") (= b "separate-code")) (two (assoc-in m [:opts :separate-code] true))
