@@ -29619,3 +29619,24 @@ NOTE.md) read the failing object in place (Go's cache, `2f/2f151330...-d`) and t
 - Open for the user: whether program builds need all 183 proxyable classes and proxies of runtime/JDK classes implementing
   program interfaces; DWARF off in program builds only or every build; the threshold and names; whether the DynSub wrappers'
   cost in the shipped build is fixed too (about halving the shipped lang's object; it changes the shipped build: a re-seed).
+
+## 2026-12-02 — The essential gate after the Ghidra jobs: next e89f5c3b5 passed; main fast-forwarded to it
+
+The user decided on 2026-12-01: "Essential gate after Ghidra". After jobs 3 and 4 released the big lock and the old branches'
+hold was removed, `bin/gate` (essential) ran alone on the host in the worktree next. It ran at e89f5c3b5, which was mac/next at
+22:24Z; the driver was the main checkout's `.tmp/goal/gate-after-ghidra-1201.sh`, and its log is `.tmp/goal/gate-1201/gate.log`.
+- Result: `== gate passed (319m47s)`, from 22:24Z to 03:47Z. 32 steps ran and 6 were skipped at their keys (java-check-judge and
+  the five C subsets). 20 crop subsets were deferred to the night's gate because their crops were unchanged. arm64-host was absent.
+  The gate's processes peaked at 40.5 GiB, and MemAvailable never fell below 19.1 GiB.
+- Main went from 1800a7023 to e89f5c3b5 by fast-forward and was pushed to origin. Under the policy, main would have advanced even
+  on a failure. The main checkout's uncommitted `bin/heavy-lock` was byte for byte e89f5c3b5's, so the fast-forward left main clean.
+- Where the 5 h 20 min went, for the next cycle:
+  - The two builds ran one after the other. go-build took 99 min (peak 23.5 GiB), most of it in its two j2g runs (2,871 s and
+    1,784 s on stage 0). cpp-runtime then took 97 min (peak 3.0 GiB); it ran because `arbace/repr/cpp/parse.ae` had changed, and
+    `cpp-essential` needs it.
+  - diffcheck took 44 min at 40.4 GiB (declared 50).
+  - The other big steps waited for room in the memory lane: java-compiled 85 min, programs 57 min, suite-aot-essential 50 min and
+    cpp-check-essential 38 min.
+  - The checks themselves ran in about 2 h after the builds.
+- Nothing failed, so there is nothing to fix next cycle. mac/next's two journal commits after e89f5c3b5 (11b773596 and
+  45a7de477, the Ghidra jobs and the survey) are docs only and reach main at the next gate.
