@@ -27032,3 +27032,28 @@ Alternatives considered:
 - Evaluating CHUNK_SIZE in the type itself: the argument's lowering is where rustc decides it is a constant.
 
 No gate.
+
+## 2026-12-02 — H1: the synthetic corpus's own runs, drop glue by default (queue 600 H1, main host)
+
+The Mac's coordinator handed the host part H1 of queue 600 (07:15 UTC): synthetic drops.rs, generics.rs and rc-refcell.rs exit
+101 when built own (`bin/rsi check --front own`, the host's regression run at bf9a76302: 63 of 67). Base 600-rust-l2-whole-closure
+258e082be, branch rust-host-1202; doc/rust/RUST-NOTES.md, "H1: the host's synthetic own runs".
+
+- generics.rs: bisected on the 600r head's IR by splicing rustc's function definitions (the synthetic pack's x.ll) into our codegen
+  unit and running each splice through the check (scripts in the worktree's .tmp/h1: splice.py, probe.sh, bisect.sh, llcmp.py);
+  two rounds of eight probes found `<[String]>::last`, whose `[.., last]` (a ConstantIndex from the end) our codegen wrote as
+  `gep -1` instead of `len - 1`. 600c's 644783cb0 had fixed it (merged at slice 16); at 258e082be generics passes own. No commit.
+- drops.rs, rc-refcell.rs: rsi-build's default wrote every drop as a plain branch (RF_DROP_GLUE unset), so a RefMut was never
+  released. bd47a6265 (build_run.ae): the glue by default (`drop-glue-on?`, RF_DROP_GLUE=0 off), pack-compare's run predicate with
+  it. Considered: the record's whole configuration as rsi-build's default (RF_NATIVE_IFACE, RF_NATIVE_NAMES, RF_EXTRA_IFACE,
+  --native-core: their inputs are hand-made files a fresh checkout lacks), and RF_EXTRA_IFACE from the files present, as lib-unit
+  takes it (tried on std.rs and vectors.rs: it does not decide std.rs's SplitWhitespace glue). With the glue default std.rs's
+  lowering refuses that undecided glue and the check takes the pack's IR for it (it passes; own 5 -> 4 in samples).
+- errors.rs passes own at the base (2891c5fea merged).
+- ebf2fc423: test/rust/front/essential-known.txt re-recorded; `bin/rust-front essential` failed at the base on the two pass lines
+  600c's 6bf21c7c6 added (0 of 0), the same with RF_DROP_GLUE=0.
+
+Measure at bd47a6265, `bin/rsi check --front own` with rsi-build's defaults, in five concurrent checks (samples; synthetic in four
+`--only` parts), no --record: synthetic 67 of 67 pass (was 63), 66 own (panic-assert-eq.rs pack, as at 11-30); samples 6 of 6 pass
+(was 4), 4 own (std.rs as above; threads.rs's thread-local static, as at 11-30 and with the glue off); the four controls differ.
+The record's configuration (600r-1) also passes the four synthetic cases. rust-front essential and core-essential pass. No gate.

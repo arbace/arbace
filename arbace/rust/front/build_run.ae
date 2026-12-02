@@ -2802,11 +2802,20 @@
 
 (def ^:private pack-equal? #{:equal :equal-but-storage :equal-o0})
 
+(defn drop-glue-on?
+  "C6-4 (a): whether a program's build writes its drops with their glue (runtime-body's :drop-glue). On by default since queue
+  600 H1 (2026-12-02, the main host): without it the program's own and the native library bodies' drops are plain branches,
+  nothing dropped, so a program whose output or control flow depends on a drop fails (synthetic drops.rs and rc-refcell.rs: a
+  RefMut never released, `RefCell already borrowed`, status 101; eval std.rs likewise), and every record since 11-29 was made
+  with the glue (RF_DROP_GLUE=1 by hand); RF_DROP_GLUE=0 turns it off"
+  []
+  (not= "0" (System/getenv "RF_DROP_GLUE")))
+
 (def ^:dynamic *drop-glue-at-run?*
   "queue 498 (493-1 (b)): whether the run's runtime-body writes a drop of place P with its glue (drop_glue::<T>), a function of
-  the place form: rust-c6-1120's C6-4 (a) writes it with RF_DROP_GLUE=1, for a plain local's drop alone; without it every drop
-  of a native body is a plain branch, nothing dropped"
-  (fn [p] (and (= "1" (System/getenv "RF_DROP_GLUE")) (seq? p) (= 2 (count p)))))
+  the place form: rust-c6-1120's C6-4 (a) writes it for a plain local's drop alone (by default since queue 600 H1; RF_DROP_GLUE=0:
+  every drop of a native body a plain branch, nothing dropped)"
+  (fn [p] (and (drop-glue-on?) (seq? p) (= 2 (count p)))))
 
 (defn- glue-of [t] (let [g (nth t 6 nil)] (when (and (seq? g) (= 'glue (first g))) g)))
 
@@ -3368,14 +3377,15 @@
                                                cl (do (fact! :locs true) (list 'loc (lib-loc-file (first cl)) (second cl) (nth cl 2)))
                                                :else (do (fact! :locs false #(str "assert " (pr-str (take 3 (rest t))))) (list 'loc "?" 0 0)))))
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
-                        ;; C6-4 (a): RF_DROP_GLUE=1, a drop's glue symbol (runtime-body's :drop-glue); off by default: without
-                        ;; it the program's and the native library bodies' drops are plain branches (nothing dropped), and
-                        ;; with it unwind.rs's native-std run (rsi-native) faults at its second catch_unwind: the ci leg judges
+                        ;; C6-4 (a): a drop's glue symbol (runtime-body's :drop-glue), on by default since queue 600 H1
+                        ;; (drop-glue-on?; RF_DROP_GLUE=0: the program's and the native library bodies' drops plain branches,
+                        ;; nothing dropped; the native-std run's fault at unwind.rs's second catch_unwind, the reason it was
+                        ;; off, was drop_glue::<dyn Any + Send> calling itself, fixed by rust-c6-1120's virtual drop)
                         ;; queue 542 (round 10): with the program's closures' upvars bound, as the facts were made: codegen runs
                         ;; outside build-program's bindings, where a local closure's upvars were unknown, so needs_drop of a
                         ;; by-value closure (an FnOnce body's self, `move || { tx.send(..) }`) was false and its drop left out
                         ;; (the Sender never dropped, the channel's receiver parked for ever: threads.rs's livelock)
-                        :drop-glue (when (= "1" (System/getenv "RF_DROP_GLUE"))
+                        :drop-glue (when (drop-glue-on?)
                                      (fn [t] (binding [build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))
                                                        mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))]
                                                (mono/drop-glue-symbol n t))))

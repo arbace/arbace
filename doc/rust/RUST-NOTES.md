@@ -1286,3 +1286,55 @@ still names the 16.
 
 What is left of C3: nothing for the six. Beyond them, 1,119 methods of const-parameter impls still have no attributes from the
 sources (macro-made impls); a case that calls one would refuse its facts again.
+
+## H1: the host's synthetic own runs (2026-12-02, branch `rust-host-1202`)
+
+Queue 600's part H1 (the Mac's coordinator, 2026-12-02 07:15 UTC): synthetic drops.rs, generics.rs and rc-refcell.rs exited 101
+when built own (the host's regression run at bf9a76302, 63 of 67). Base `600-rust-l2-whole-closure` 258e082be, worktree
+`.tmp/worktrees/rust-600r-1201`; scratch, scripts and logs in its `.tmp/h1/`.
+
+**Bisecting by unit.** `.tmp/h1/splice.py OURS.ll RUSTC.ll NAMES OUT.ll` puts rustc's definitions of the named functions (from
+the synthetic pack's x.ll) into our codegen unit, with the constants, declarations and types they need (rustc's private globals
+renamed), and `probe.sh` runs the result through `bin/rsi check --front own` (RSI_FRONT_DIR, one program); `bisect.sh` probes K
+chunks in parallel, each with every differing function rustc's but the chunk's (`llcmp.py` lists the functions whose normalized
+bodies differ). A full splice passes and the pristine x.ll passes, so the harness judges as the check does.
+
+**generics.rs** (the 600r head's IR, `.tmp/rust-front/rsi-600r-synthetic`): 414 functions differ; two rounds of 8 probes (about 6
+minutes each) leave `<[String]>::last`: its `if let [.., last] = self` is `&(*_1)[-1 of 1]` (ConstantIndex from the end), which
+our codegen wrote `getelementptr String, ptr %self, i64 -1` (the array layout's count, 0, minus 1) where rustc writes `len - 1`,
+so `peek()` read the String before the buffer (`Some("` then `end byte index 0 is out of bounds for string of length
+175921860444163`). Already fixed on the line by 600c's 644783cb0 (codegen.ae: an SSA fat pointer's length for a constant index
+from the end; merged at slice 16, not in the 600r branch that ran it). At 258e082be generics.rs passes own, with or without the
+glue below. No commit.
+
+**drops.rs and rc-refcell.rs**: the 600r analysis's "cause 2". `bin/rsi check --front own` builds by rsi-build's defaults, where
+RF_DROP_GLUE was unset and every drop of the program's own and the native library bodies was a plain branch: a `RefMut` never
+released, `RefCell already borrowed` (drops.rs:34, rc-refcell.rs:18), status 101. With RF_DROP_GLUE=1 both pass (the rsi check's
+own build, and the record's configuration: RF_NATIVE_IFACE, RF_NATIVE_NAMES, RF_EXTRA_IFACE, `--native-core`, all four pass).
+The reason it was off, unwind.rs's native-std run faulting at its second catch_unwind, was drop_glue::<dyn Any + Send> calling
+itself, fixed by rust-c6-1120's virtual drop. **Fix** (bd47a6265, build_run.ae): `drop-glue-on?`, the glue by default,
+RF_DROP_GLUE=0 off; pack-compare's `*drop-glue-at-run?*` follows it. The 600r note that the default alone "turns std.rs's wrong
+output into two undefined functions" holds for the IR: under the helper's interface std.rs's `drop_glue::<SplitWhitespace>`
+stays undecided (a `<IsWhitespace as Pattern>::Searcher` projection; RF_EXTRA_IFACE alone does not decide it, RF_NATIVE_IFACE
+does), rsi's lowering refuses the unknown global, and the check takes the pack's IR for std.rs, which passes.
+
+**errors.rs** passes own at 258e082be (600r's 2891c5fea, merged): status 0, rustc's 738 bytes, with and without the glue.
+
+**essential-known.txt** (ebf2fc423): `bin/rust-front essential` failed at the base on two summary lines alone, the passes 600c's
+6bf21c7c6 added (RemoveUninitDrops and SimplifyCfg-remove-false-edges run only for a body marked :uninit-drops, none of the
+essential programs': 0 of 0); the same with RF_DROP_GLUE=0. Re-recorded with `--record`.
+
+**Measure** (bd47a6265, `bin/rsi check --front own`, rsi-build's defaults, no RSI_FRONT_DIR; run as five checks at once, samples
+and the synthetic corpus in four `--only` parts of 17, 17, 17 and 16, RSI_JOBS=2, about 34 minutes, peak 6.4 GB a check):
+
+| | pass | own (front.tsv) | was (11-30, bf9a76302) |
+|---|---|---|---|
+| synthetic | **67 of 67** | 66 (panic-assert-eq.rs: assert_failed::<i64, i64> not collected, as at 11-30 and with RF_DROP_GLUE=0) | 63 of 67 pass, 66 own |
+| samples | **6 of 6** | 4 (std.rs: the SplitWhitespace glue above; threads.rs: a thread-local static without its symbol, as at 11-30 and with RF_DROP_GLUE=0) | 4 of 6 pass, 5 own |
+
+The four controls differ (std-vs-panics, synthetic-ints, -panic, -status). `bin/rust-front essential` passes (after ebf2fc423),
+`bin/rust-front core-essential` passes. Not run: the record (`--record`), the AOT level, the UI programs, the gate.
+
+Left: std.rs own under the plain configuration needs `needs_drop` of SplitWhitespace decided under the helper's interface (or the
+native interface by default); threads.rs's thread-local static symbol and panic-assert-eq.rs's uncollected `assert_failed` are
+older and untouched.
