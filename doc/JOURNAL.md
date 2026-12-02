@@ -27324,3 +27324,15 @@ Alternatives considered: merging all of RF_EXTRA_IFACE before typeck (the hook's
 only the incoherent inherent impls go before); fixing `file!()` and the 2015 `panic!` in expand.ae (front-end work, but expand.ae is
 in core-attrs' key, a third 24-minute rebuild and a second measure after 19:00's memory limit; outside this part's class, left
 diagnosed); `--native-core` for the core instances the record lacks (C6's line, not H4's).
+
+## 2026-12-02 — std's refused L2 rows and signal_handler, slice 24e (queue 600e, VM)
+
+Merged the main line's slice 22 head (3334315d3). inline.ae: through-invoke's split blocks named uniquely; two result-less
+unwinding calls of one inlined body shared the name `%.noexc` and the return block's removal by label dropped the other,
+losing an inlined mem::zeroed's assume_init (signal_handler's sigaction never initialized; equal now, probe sh2; found by
+replaying inline-module on the two inline bodies in the REPL). The refused rows: into_box and TypeId::eq equal after the
+merge; libc's timespec Default and `_mm_pause` not exported (libc has no export; core's export cannot find the vendored
+stdarch body); next_row's gimli inline key (600c); concat_swizzle's index CTFE worked out to the export's blocker, the trait's
+const parameter N inside a trait default method's inline const exported as an inference variable (`:const`), kept as a patch,
+not committed. Alternatives considered: filling the inference variables from the instance's arguments at codegen (it fixed
+`Self::INDEX`'s arguments but not the bare `N`); left for a typeck fix and core's export.
