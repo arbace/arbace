@@ -2098,7 +2098,19 @@
         conc (when (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq gt))
                (set (for [i (range (count gt)) :let [g (nth gt i)]
                           :when (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq g))]
-                      i)))]
+                      i)))
+        ;; queue 600c (slice 29c): the locals whose generic type is a library opaque type (`[:ext-opaque PATH ARGS]`) whose
+        ;; hidden type, generic still, needs no drop (a parameter counts as needing one): rustc's ElaborateDrops ran on the
+        ;; generic body in the post-analysis typing env, which reveals it, so it made no drop and no cleanup for them; the
+        ;; export's could not (object's SymbolTable::parse: `for (i, s) in sections.enumerate()`, an `impl Iterator` of
+        ;; slice iterators: its calls' unwinds to the iterator's drop, which kept codegen from merging their successors)
+        odf (when conc
+              (set (for [i (range (count gt)) :let [g (nth gt i)]
+                         :when (and (vector? g) (some #(and (vector? %) (= :ext-opaque (first %))) (tree-seq coll? seq g)))
+                         :let [h (try (reveal-opaques g) (catch Throwable _ nil))]
+                         :when (and h (not-any? #(and (vector? %) (= :ext-opaque (first %))) (tree-seq coll? seq h))
+                                    (false? (try (mono/needs-drop-ty h) (catch Throwable _ nil))))]
+                     i)))]
     ;; LowerIntrinsics again at the instance (its own port may have grown since the export); queue 483: then LowerSliceLenCalls,
     ;; rustc's optimized_mir's (the record's: `_n = PtrMetadata(copy _s)` where the built body calls `<[T]>::len`, str::len's and
     ;; every slice method's), as runtime-body lowers the program's own bodies: the instance is our lowering of what codegen
@@ -2111,7 +2123,8 @@
                                                   ;; queue 503: a library closure's aggregate as the instance writes it
                                                   (closure-aggregates (prune-const-arms (update lb :blocks lower-slice-len-calls))))
                                           (seq zst) (assoc :zst-locals zst)
-                                          conc (assoc :concrete-locals conc))})))
+                                          conc (assoc :concrete-locals conc)
+                                          (seq odf) (assoc :opaque-nodrop-locals odf))})))
 
 
 (defn- ctfe-instance
@@ -2616,13 +2629,14 @@
   parameter in its type: :concrete-locals, all when none), no parameter's drop, that has no glue is one the export's
   ElaborateDrops would have made a goto had it seen the type, and is one now (SimplifyCfg then merges it away)"
   [rb ib]
-  (let [cl (:concrete-locals ib)
+  (let [cl (:concrete-locals ib) od (:opaque-nodrop-locals ib)
         changed (atom false)
         blocks (mapv (fn [blk]
                        (let [t (:term blk)]
                          (if (and (seq? t) (= "drop" (name (first t))) (nil? (nth t 6 nil)) (not= :param-drop (nth t 7 nil))
                                   (let [pl (second t)]
-                                    (and (seq? pl) (= 2 (count pl)) (integer? (second pl)) (or (nil? cl) (contains? cl (second pl))))))
+                                    (and (seq? pl) (= 2 (count pl)) (integer? (second pl))
+                                         (or (nil? cl) (contains? cl (second pl)) (contains? od (second pl))))))
                            (do (reset! changed true) (assoc blk :term (list 'goto (nth t 2))))
                            blk)))
                      (:blocks rb))]
