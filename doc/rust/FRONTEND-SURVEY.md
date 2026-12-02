@@ -7945,6 +7945,34 @@ Checks, per the user's "avoid redundancy and unnecessary tests":
 Wanted keys (not recorded): core array-iter-{impl#0}-unsize_mut and alloc boxed-{impl#12}-default (re-export on this code,
 600c); std thread-local-{impl#4}-new and sys-thread_local-native-lazy-{impl#2}-new for native-std-ctfe.edn.
 
+### Slice 27g: a body's pattern type, and ForceInline of sign_lpad (queue 600g)
+
+Base: the main line's slice 22 head 3334315d3, merged with no fetch. Caches: a fresh copy of q572's (lib-unit, std's deps,
+core's attrs, index and modules). Nothing was re-exported: both fixes act at build time on the exported bodies as they are.
+
+- core's `niche_types::I32NotAllOnes::new`. define_valid_range_type!'s `new`
+  transmutes its integer into `pattern_type!(i32 is ..-1 | 0..)`. Collect lowers a body's pattern type as `[:pat BASE TEXT]`,
+  and mono's layout-of had cases only for the interface's `:pat-range` and `:pat-notnull`: "no layout for (i32) is ..-1 | 0..".
+  mono ec9cb3489 adds `pat-range-of`, which reads an integer pattern's literal ends (`a..`, `..b`, `a..b`, `a..=b`, an
+  or-pattern of two). A union of two ranges that reach the type's ends, with one gap between them, is the one WrappingRange
+  rustc's layout gives: from the second range's start to the first range's end, as unsigned values of the base's width.
+  I32NotAllOnes is 0..=2^32-2, matching what the interface's form already gives. `!null` becomes `:pat-notnull`. Any other
+  pattern still has no layout, as before. Probe b55 (std's FileDesc::from_raw_fd, L2 to the std targets): `{impl#131}::new`
+  and `Option::<I32NotAllOnes>::expect` are equal.
+- std's `rust_eh_personality_impl`. gcc.rs marks `sign_lpad(context, lpad) -> *const u8` `#[rustc_force_inline]`, and off
+  pointer authentication its body is `lpad`. rustc's ForceInline runs at -O0 too (run_optimization_passes, before
+  RemoveStorageMarkers), so rustc's IR has no call: `_Unwind_SetIP(ctx, lpad)`. build_run 25781a116 adds
+  `o0-force-inline` as o0-normalize's first step. It handles a call whose callee's exported body carries the attribute and
+  is one block `_0 = copy|move _k; return`: the call becomes `DEST = copy ARGk` and a goto to the return target, which
+  SimplifyCfg merges. Because the runtime body keeps no metadata, the callee is looked up by its fndef type, the callee
+  fact's :def or the function type's printed path. A body of any other shape stays a call; this is not a general inliner
+  (sign_lpad is the library's only `#[rustc_force_inline]`). Probe b56: `rust_eh_personality_impl` is equal. There is no
+  separate rust_eh_personality item to fix: the item was the one cause.
+- addr2line's `unit::parse` stays 600c's.
+
+For 600c: no core key or body needs re-exporting. Core's row `num-niche_types-{impl#131}-new` (the only niche `new` exported;
+an i64 one would take the same path) becomes equal when they are rebuilt with ec9cb3489, from the exports as they are.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
@@ -8465,3 +8493,31 @@ std's abort.rs rows on the main line's tree before this slice: 193 std defines.
   family (600c); OnceCell::try_init (6, 600c); object::read (about 16, the main line's stale interface).
 - Mine: small_sort_general_with_scratch (6). It has an extra empty block before `icmp uge len, 8` in rustc's IR, the
   goto-chain/MergingSucc class that 600c reconciles, so I left it.
+
+### Slice 23e (queue 600e): the slice 21 merge, the census, a variant's namespace
+
+bc728b0cd merges the slice 21 line (04aa75d83). Both of the journal's conflicts keep both sides.
+
+Timespec::to_timespec and sleep (item 0): in the compare below they still call libc timespec Default's `Xs1_` where rustc's
+IR has `Xs1m_`. The cause is the build's dependency interfaces (`.tmp/rust-front/std/deps`, libc-iface.edn among them).
+This worktree's copy dated from 11-24, while the main line regenerated its own in slice 21. With the main line's deps copied
+in, a probe (ts) gives both rows equal. The same stale copy explains 22e's two lost rows.
+
+The census of abort.rs's std rows, on the main line's slice 21 own tree: 82 std defines rustc's (41 differ, 14 refused,
+27 have no row). Against this slice's std compare (a copy of the main line's caches, core, alloc and std exported on this tree,
+before the deps refresh):
+- 13 are equal. 15 with Timespec and sleep, which the deps refresh fixes.
+- 32 still differ, 14 are refused, 23 have no row.
+- The whole compare against the main line's slice 21, by symbol: 9 differs -> equal, 4 new rows equal, 2 equal -> differs
+  (the deps above).
+- Owners of what is left: small_sort (600c), the drop-flag and backtrace-crate rows (600c), io_slice and the type-alias rows
+  (600g), std's refused rows and its four differing items (the main line).
+
+The rule:
+- mono.ae (6cc841163): an enum's variant is in the type namespace (DefPathData::TypeNs). Its disambiguator counts the enum's
+  type parameters of its name, the generics' TypeNs definitions coming first. gimli's `Either<A, B>::B` constructor prints
+  `NtB_s_1B`. Before, its one-letter upper-case name read as a const's value namespace. `elf::Mapping::new`'s closure and
+  the Either constructor's two rows are equal.
+
+std's remaining std-diff class in the closure, thread_info::with_current_info, keeps an extra cleanup resume block: the no-op
+landing pad and MergingSucc class (600c). I did not change it.
