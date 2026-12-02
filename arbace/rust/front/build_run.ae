@@ -103,7 +103,9 @@
       (when sz (case nm "SIZE" (list 'scalar sz 8) "ALIGN" (list 'scalar al 8) "IS_ZST" (list 'scalar (if (zero? sz) 1 0) 1)))))
   ;; RF15: f32's and f64's associated constants (library/core/src/num/f32.rs and f64.rs: their bits as CTFE evaluates them,
   ;; NAN 0.0 / 0.0 rustc_apfloat's positive quiet NaN)
-  (when-let [[_ t nm] (re-matches #"const core::f(32|64)::<impl f(?:32|64)>::([A-Z_0-9]+)" text)]
+  ;; (queue 600 H5: also the legacy module constants, `std::f32::EPSILON`, f32.rs' `pub const EPSILON: f32 = f32::EPSILON;`)
+  (when-let [[_ t nm] (or (re-matches #"const core::f(32|64)::<impl f(?:32|64)>::([A-Z_0-9]+)" text)
+                          (re-matches #"const (?:core|std)::f(32|64)::([A-Z_0-9]+)" text))]
     (let [f32? (= t "32")
           bits (get (if f32?
                       {"MAX" 0x7f7fffff "MIN" 0xff7fffff "MIN_POSITIVE" 0x00800000 "EPSILON" 0x34000000 "NAN" 0x7fc00000
@@ -117,7 +119,10 @@
                     nm)]
       (cond bits (list 'scalar (bigint bits) (if f32? 4 8))
             ints (list 'scalar (if (neg? ints) (+ ints 4294967296) ints) 4))))
-  (when-let [[_ t nm] (re-matches #"const core::num::<impl ([iu](?:8|16|32|64|128|size))>::(MIN|MAX|BITS)" text)]
+  ;; (queue 600 H5: also core's legacy integer modules' MIN and MAX, `std::u16::MAX`: legacy_int_modules.rs' macro-made
+  ;; `pub const MAX: $T = $T::MAX;`, the type's constant)
+  (when-let [[_ t nm] (or (re-matches #"const core::num::<impl ([iu](?:8|16|32|64|128|size))>::(MIN|MAX|BITS)" text)
+                          (re-matches #"const (?:core|std)::([iu](?:8|16|32|64|128|size))::(MIN|MAX)" text))]
     (let [n (if (str/ends-with? t "size") 64 (parse-long (subs t 1)))
           signed? (str/starts-with? t "i")
           m (fn [k] (reduce * 1N (repeat k 2N)))]
@@ -3665,9 +3670,13 @@
                                                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "tls-init: the call of" cd (.getMessage x))))
                                                               nil)
                                                             (finally (swap! depth dec)))))
-                                              r (binding [*const-call* call *arg-values* nil] (eval-promoted sb nil nil uv nil nil lay nil true))]
-                                          (if (and (vector? (:bytes r)) (empty? (:relocs r)))
-                                            {:bytes (:bytes r) :align (:align r)}
+                                              ;; (queue 600 H5: a borrow's value a nested allocation, kept as the value itself:
+                                              ;; `#[thread_local] static A: &u8 = &42;`, its pointer to a constant 42)
+                                              nest (fn [v] (select-keys v [:bytes :align :relocs :init]))
+                                              r (binding [*const-call* call *arg-values* nil] (eval-promoted sb nil nest uv nil nil lay nil true))
+                                              plain? (fn plain? [v] (and (vector? (:bytes v)) (every? (fn [[_ t]] (and (map? t) (plain? t))) (:relocs v))))]
+                                          (if (plain? r)
+                                            (cond-> {:bytes (:bytes r) :align (:align r)} (seq (:relocs r)) (assoc :relocs (vec (:relocs r))))
                                             {:why (str "a value with pointers " (pr-str (:relocs r)))}))
                                         {:why "no built body"})
                                       (catch Throwable e {:why (str (.getMessage e))}))))
