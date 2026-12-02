@@ -766,7 +766,7 @@ clean_pins() {
   if [ -n "$tp" ] && [ "$gt" = "$tp" ]; then echo "pins: \$GOROOT/test $(echo "$gt" | cut -c1-16) ($(cd "$g" && find test -type f | wc -l) files): seed/goroot-test.sha256's"
   else echo "pins: FAILED: \$GOROOT/test of $g is $gt; seed/goroot-test.sha256 pins ${tp:-nothing}"; st=1; fi
   . "$root/bin/lib/repr-java/judge.bash"
-  jdk=$(judge_jdk_root 2>"$TMPDIR/pins.err") || { echo "pins: FAILED: $(cat "$TMPDIR/pins.err")"; st=1; jdk=${JDK:-/root/jdk26u}; }
+  jdk=$(judge_jdk_root 2>"$TMPDIR/pins.err") || { echo "pins: FAILED: $(cat "$TMPDIR/pins.err")"; st=1; jdk=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_dir); }
   c=$(git -C "$jdk" rev-parse HEAD 2>"$TMPDIR/pins.err") || c=none
   if grep -q "^# .* at $c," "$root/jdk/javac/platform.sha256" 2>"$TMPDIR/pins.err" || grep -q "$c" "$root/jdk/javac/platform.sha256"; then
     echo "pins: jdk26u $jdk at $c: jdk/javac/platform.sha256's"
@@ -864,8 +864,9 @@ clean_pins() {
 # pins alone, checked against them by every ordinary gate before stage 0 (the clean run's pins step does it
 # there): TamaGo's go, its sources' hash and VERSION (seed/goroot.sha256: the :go identity is its VERSION
 # alone, and bin/seed checks the sources only when it builds), $GOROOT/test (seed/goroot-test.sha256: the
-# steps that read it declare the pin, whose tree only --pins hashed), jdk26u's work tree clean of changes to
-# tracked files when it is there (java-check's check_pin compares its commit alone). About 2-5 s. Exit 1 on
+# steps that read it declare the pin, whose tree only --pins hashed), jdk26u's tree as bin/lib/jdk26u.bash resolves it
+# (JO1) at the pin's commit and tree id and clean of changes to tracked files (java-check's check_pin compares its commit
+# alone); no tree is no failure here (the steps that read it fail, naming bin/jdk26u fetch). About 2-5 s. Exit 1 on
 # a mismatch
 outside_pins() {
   local st=0 g ph pv have gt tp jdk dirty
@@ -880,12 +881,21 @@ outside_pins() {
   tp=$(grep -v '^#' "$root/seed/goroot-test.sha256" 2>"$TMPDIR/outside-pins.err" | awk 'NF {print $1; exit}')
   if [ -n "$tp" ] && [ "$gt" = "$tp" ]; then echo "outside: \$GOROOT/test seed/goroot-test.sha256's"
   else echo "outside: FAILED: \$GOROOT/test of $g is $gt; seed/goroot-test.sha256 pins ${tp:-nothing}"; st=1; fi
-  jdk=${JDK:-/root/jdk26u}
-  if [ -e "$jdk/.git" ]; then
-    dirty=$(git -C "$jdk" status --porcelain --untracked-files=no 2>&1 | head -5)
-    if [ -z "$dirty" ]; then echo "outside: jdk26u $jdk, no change to its tracked files"
-    else echo "outside: FAILED: jdk26u $jdk has changes to tracked files (the platform's pin names its commit): $(echo "$dirty" | tr '\n' ' ')"; st=1; fi
-  else echo "outside: jdk26u: no checkout at $jdk (JDK; the steps that read it fail on their own)"; fi
+  # JO1 (doc/JDK-OPTIONAL-SURVEY.md): the tree bin/lib/jdk26u.bash resolves ($JDK, else /root/jdk26u at the pin, else the
+  # fetched tree), held to the pin by its tree id (git status hashes a tracked file whose stat changed; no lock, nothing written)
+  . "$root/bin/lib/jdk26u.bash"
+  if jdk=$(jdk26u_root 2>"$TMPDIR/outside-pins.err"); then
+    if [ -e "$jdk/.git" ]; then
+      local head tree
+      head=$(jdk26u_head "$jdk") || head=none
+      tree=$(git -C "$jdk" rev-parse -q --verify 'HEAD^{tree}' 2>"$TMPDIR/outside-pins.err") || tree=none
+      dirty=$(git --no-optional-locks -C "$jdk" status --porcelain --untracked-files=no 2>&1 | head -5)
+      if [ "$head" != "$JDK26U_COMMIT" ] || [ "$tree" != "$JDK26U_TREE" ]; then
+        echo "outside: FAILED: jdk26u $jdk is at $head (tree $tree), the pin $JDK26U_COMMIT (tree $JDK26U_TREE, bin/lib/jdk26u.bash)"; st=1
+      elif [ -z "$dirty" ]; then echo "outside: jdk26u $jdk at the pin (tree $(echo "$tree" | cut -c1-12)), no change to its tracked files"
+      else echo "outside: FAILED: jdk26u $jdk has changes to tracked files (the platform's pin names its commit): $(echo "$dirty" | tr '\n' ' ')"; st=1; fi
+    else echo "outside: jdk26u $jdk (JDK): no git work tree here; bin/jdk26u check $jdk holds it to the pin by its files' tree id"; fi
+  else echo "outside: jdk26u: no tree at the pin (bin/jdk26u fetch; the steps that read it fail on their own)"; fi
   return $st
 }
 
