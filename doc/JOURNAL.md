@@ -27236,3 +27236,20 @@ duplicate unsized-slice drop; ff964e39e's spread-argument part stays.
   next). The five gimli bodies were re-exported into this copy only; gimli's export is 600c's.
 Measured once on the copy: std L2 6,428 -> 6,440 equal of 6,487, items 381; own 10,049; threads.rs 92 -> 80 (std 71),
 abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
+
+## 2026-12-02 — Slice 27g: a body's pattern type has a layout; ForceInline of sign_lpad (queue 600g, VM)
+
+Merged the main line's slice 22 head, 3334315d3, without a fetch, and took a fresh copy of q572's caches. There were two
+singletons, both now fixed. Both fixes were checked by probes of the touched rows only.
+- mono ec9cb3489: `[:pat BASE TEXT]`, collect's form of a body's pattern type (core's niche types' `new` transmutes into
+  `pattern_type!(i32 is ..-1 | 0..)`), now gets a layout. Its literal ends are read as rustc's WrappingRange; a two-range
+  union around one gap wraps. Before this, mono gave no layout and refused the row. Alternative considered: lowering the
+  pattern in collect to the interface's `:pat-range`. It was not taken because collect's text form is shared with
+  core_check's printing (C4). Probe b55: I32NotAllOnes::new and its Option::expect are equal.
+- build_run 25781a116: rustc's ForceInline, narrowed to a `#[rustc_force_inline]` callee whose body returns one of its
+  arguments (std's sign_lpad off pointer authentication, the library's only such callee). It runs first in o0-normalize, as
+  run_optimization_passes runs it before RemoveStorageMarkers. Alternative considered: a general MIR inliner (argument temps,
+  appended blocks, return to goto). It was not built because no other callee needs it. Probe b56: rust_eh_personality_impl is
+  equal.
+No re-export is needed: core's niche rows become equal when rebuilt from the current exports. addr2line's unit::parse stays
+600c's. Survey "Slice 27g".
