@@ -8060,6 +8060,30 @@ main line; boxed default, Box<[T]>, wants alloc's re-export), next_row refused (
 For 600c: core's slice-sort-shared-smallsort-bidirectional_merge needs re-exporting (600e's 9fd8c451d); the main line's
 copy of 600c's export covers it.
 
+### Slice 30g: the case-specific core rows were never keys (queue 600g)
+
+The 74 cases' core rows that appear in only a few cases (panic_const_shl_overflow in 14; i8 and i128 Upper/LowerHex,
+panic_const_neg_overflow and int_sqrt's panic in 5-6; debug_struct_field2_finish in 4; u16 Display, u128 and u8 Binary in
+2-3) had "no row": the crate's compare never built them. All of them have one cause. `lib-unit keys` and `census` take the
+six eval samples' IR alone (bin/rust-front's lib_samples), so an item that only another case calls is never a key. It is
+never exported, built or compared.
+
+- bin/rust-front 0a0fc8246: LIB_UNIT_CASES (an own-std list, CASE TAB DIR) adds every listed case's IR. Over q596's
+  list, core's keys go 278 -> 342 (+64: the rows above, panic_const_shr_overflow, panic_null_reference_constructed, the
+  other fmt::num and float fmt impls, debug_set, debug_struct_field3_finish, debug_tuple_field3_finish, str's escape_debug
+  and escape_unicode, Duration's fmt, dec2flt's pow10_fast_path, the unicode tables' lookups).
+- In this copy only, the 64 bodies were exported (`export core --add`), then one inline-keys round of 4: num's
+  cast_unsigned for i8, i128 and isize ({impl#0}, {impl#4}, {impl#5}) and unicode_data::bitset_search.
+- inline.ae dc6caf172: simplify-aggregates' icmp range test threw on a BigInt (`dec` of a BigInteger). It was first reached
+  through those inlined cast_unsigned calls.
+
+Probe b69 (the 64 items, core): 61 equal, every row of this slice among them. Not mine: unicode_data lowercase and
+uppercase lookup differ (600e's 28e, the unicode tables), and fmt::num::imp::exp_u64 is refused on StepBy<Rev<Skip<Range>>>'s
+into_iter (600c's 31c).
+
+For 600c and the main line: run the keys with LIB_UNIT_CASES=<the own-std list> (core 342 keys), then export core and do
+the inline-keys round. Alloc's and std's keys likely grow the same way (600e's 28e alloc "no row" rows).
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

@@ -27431,6 +27431,17 @@ Merged 600c's b85f53a4b without a fetch. Two fixes, both in build_run.ae, both c
 Probe b65: 3,513 of 3,522 L2 callees equal (b60 before: 3,502); the rest are claimed by others. small_sort_general_with_scratch
 was 600c's (29c) already; my own draft of it was dropped. Survey "Slice 28g".
 
+## 2026-12-02 — Slice 30g: lib-unit's keys from every rsi case (queue 600g, VM)
+
+The case-specific core rows of the 74 cases (panic_const_shl_overflow, the i8/i128 hex and binary impls, int_sqrt's panic,
+debug_struct_field2_finish, ...) were never keys: bin/rust-front's lib_samples gave census and keys the six eval samples
+alone. 0a0fc8246 adds LIB_UNIT_CASES, an own-std list whose cases' IR is added (core 278 -> 342 keys). It is an
+environment variable, so the default measure is unchanged until the main line sets it. Alternatives considered: putting
+the synthetic cases into test/rust/ir/samples.tar.xz. That was not taken because it would grow the pack, and rsi check
+already holds the cases' IR. Another was a fixed key list; it would go stale. dc6caf172 fixes a BigInt crash in inline.ae's icmp
+range test that the new inlined callees reached. Probe b69: 61 of the 64 new core items equal, every row of the slice
+among them. The rest are unicode lookups (600e) and exp_u64 (600c). Survey "Slice 30g".
+
 ## 2026-12-02 — Rust C6: slice 30c, the drop-flag family's causes (queue 600c, VM)
 
 What was done:
