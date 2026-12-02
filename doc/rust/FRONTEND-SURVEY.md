@@ -7718,6 +7718,41 @@ which predates my DerefMut fix (99a6f155f); it comes back when 600c's line takes
 intrinsics-type_id_eq, array-try_from_fn-{constant#2}, num-imp-int_log10-u128, num-nonzero-{impl#72}-ilog10 with 22g's
 six; std backtrace_rs-symbolize-gimli-lru-{impl#0}-default-{constant#0}; gimli read-line-{impl#7}-new.
 
+### Slice 24g: io_slice's attributes, op-assign's autoref, on the main line's slice 21 caches (queue 600g)
+
+Merged 258e082be (the main line's slice 21 prep): e29a315a4. ff964e39e's unsized-slice drop gave way to 600e's fdebb7772
+(the same fix, earlier); its spread-argument part stays.
+1. core's io_slice: mono 89a5dea5f. `cfg_select! { .. => { #[path = "io_slice/repr_iovec.rs"] mod repr; } .. }` declares the
+   module in a macro with a `#[path]`, and ext-attrs' fallback looked only for io_slice/repr.rs, so repr's #[inline] was
+   lost and IoSlice's deref and advance called core's upstream instances. A macro-declared module's file is now the one
+   the crates' module lists (RF_LIB_MODULES) give. Probe b46 rebuilt: deref and advance equal. Their callees want core's
+   keys io-io_slice-repr-{impl#0}-as_slice and -advance.
+2. initialize_arcinner: equal on the merged code (600e's alloca work); dump d50 had no difference.
+3. On q572's slice 21 caches, copied at 09:59 (own and closures recomputed here: threads.rs 92 rustc's, std 83, as the main
+   line's), std's rows were classified with others' classes set aside: 600e's goto/alloca/block and specialization (most);
+   600c's swap_nonoverlapping_bytes and Box<dyn Error>; rows this line had already fixed and the main line did not yet
+   carry (23g's type_id_eq, spread argument, gimli's line rows, io_slice). The largest unowned class left was an overloaded
+   compound assignment on an associated type, passed by value: typeck 8496a5c8a. The left side of a non-builtin
+   op-assign is always autoref'd mutably, as check_overloaded_binop does, not only when impls-for found the impl. Rows:
+   gimli's skip_attributes, ArangeEntryIter::next and EntriesRaw::next (`skip_bytes += R::Offset::from_u8(len)`:
+   add_assign(&mut skip_bytes, ..)). Their bodies are gimli's; five re-exported into this copy (b52); 600c re-exports them.
+
+Measured once on that copy (scripts/go24.sh: std's export, two rounds, compare, own, closures; all rc 0), against the
+copy's own baseline (the main line's slice 21: own and closures recomputed here):
+
+| | slice 21 (main) | 24g |
+|---|---|---|
+| std items equal | 381 of 385 | 381 of 385 |
+| std L2 equal | 6,428 of 6,483 | **6,440 of 6,487** (differs 35, refused 12) |
+| own defines | 10,037 | 10,049 (read back equal, both controls differ) |
+| threads.rs rustc's | 92 of 9,368 | **80** (std 83 -> 71) |
+| abort.rs rustc's | 91 of 8,920 | **79** |
+| beyond abort.rs | 1 | 1 |
+
+No equal row lost; no new rustc row. Wanted keys (not recorded): core io-io_slice-repr-{impl#0}-as_slice and -advance,
+core_simd-swizzle-Swizzle-concat_swizzle-{constant#0}; gimli read-line-{impl#7}-new and read-line-{impl#13}-header (with
+the five gimli bodies b52 re-exported, for 600c); as before libc CLOCK_MONOTONIC and {impl#86}::default, core _mm_pause.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
