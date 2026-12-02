@@ -455,6 +455,10 @@ lib_export() {
   lib_rsi_keys "$c" "$@" > "$keys.tmp" || { rm -f "$keys.tmp"; return 1; }
   mv "$keys.tmp" "$keys"
   fi
+  # queue 600c (slice 30c): the earlier export's opaque types' hidden types (its bodies' :opaques), kept beside it, for build's
+  # needs-drop? of another module's opaque type (LIB_EXPORT_OPAQUES): ElaborateDrops reveals them, as rustc's post-analysis env
+  if [ -s "$out" ]; then grep ':opaques ' "$out" > "$out.opaques" || true; fi
+  [ -s "$out.opaques" ] && export LIB_EXPORT_OPAQUES=${LIB_EXPORT_OPAQUES:+$LIB_EXPORT_OPAQUES:}$out.opaques
   rm -f "$out"
   # queue 443: core's traits' associated constants the bodies name, from core's own sources (std's interface writes none)
   LIB_CORE_DIR=$(core_lib) || return 1; core_modules > /dev/null || return 1

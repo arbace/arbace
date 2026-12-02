@@ -159,11 +159,33 @@
   the interface lacks, a projection left unnormalized, a cycle)"
   nil)
 
+(def ^:private export-opaques-cache (atom nil))
+
+(defn- export-opaque-hidden
+  "queue 600c (slice 30c): the hidden type of a library opaque type of another module (`[:ext-opaque PATH ARGS]`), from the
+  :opaques of a crate's earlier export (LIB_EXPORT_OPAQUES, `:`-separated files of `(core/body {..})` forms, only those
+  carrying :opaques read), instantiated with ARGS; nil when none names it"
+  [t]
+  (when-let [fs (System/getenv "LIB_EXPORT_OPAQUES")]
+    (let [m (or @export-opaques-cache
+                (reset! export-opaques-cache
+                        (into {} (for [^String f (str/split fs #":") :when (.exists (java.io.File. f))
+                                       ^String l (with-open [r (java.io.BufferedReader. (java.io.FileReader. f))] (doall (filter #(.contains ^String % ":opaques ") (line-seq r))))
+                                       :let [x (try (binding [*read-eval* false] (read-string l)) (catch Throwable _ nil))]
+                                       :when (and (seq? x) (map? (second x)))
+                                       [p h] (:opaques (second x))]
+                                   [p h]))))]
+      (when-let [h (get m (second t))] (c/subst h (vec (nth t 2 [])))))))
+
 (defn needs-drop?
   "Ty::needs_drop, for the slice: Copy types never; a local ADT by its fields unless it implements Drop; std's ADTs
   that are not Copy: yes"
   [t]
   (cond (copy? t) false
+        ;; queue 600c (slice 30c): another module's opaque type by its hidden type, as ElaborateDrops' post-analysis typing env
+        ;; reveals it (addr2line's find_frames: `units_iter`, ResUnits::find's `impl Iterator`, a Map of slice iterators: no
+        ;; drop, no flag; object's SymbolTable::parse: SectionTable::enumerate's)
+        (and (= :ext-opaque (first t)) (export-opaque-hidden t)) (needs-drop? (export-opaque-hidden t))
         :else (case (first t)
                 (:bool :char :int :uint :float :ptr :fndef :fnptr :never :str) false
                 :closure (boolean (some needs-drop? (closure-upvar-tys t)))
@@ -497,7 +519,10 @@
         nm (when (= 1 (count (:segs path))) (:ident (first (:segs path))))
         sp (or (local-res path)
                (when (and *self-var* (= "self" nm) (or (nil? (:res path)) (= [:unresolved "self"] (c/res-def path)))) *self-var*)
-               (when (and nm (or (empty? (:res path)) (= :unresolved (first (c/res-def path))))) (get *names* nm)))]
+               ;; (queue 600c, slice 30c: not a desugaring's lang item path, whose name a user's binding may share:
+               ;; addr2line's name_entry, `let mut next = None;` and its `for` loop's `next(&mut iter)`, Iterator::next,
+               ;; was built as `move next`: the moved local maybe uninitialized, two more drop flags)
+               (when (and nm (not (:lang path)) (or (empty? (:res path)) (= :unresolved (first (c/res-def path))))) (get *names* nm)))]
     (if sp
       (mk e (if (contains? *upvars* sp) :upvar-ref :var-ref) ty :id sp)
       (let [rd (c/res-def path)]
