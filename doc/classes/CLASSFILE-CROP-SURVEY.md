@@ -666,3 +666,124 @@ $JP -p -c -constants F | sed 's/#[0-9]*//g'                                     
 (cd in2 && unzip $FROZEN_JAR 'arbace/string*' arbace/lang/Keyword.class arbace/lang/Symbol.class)                # 30 classes
 $J -Xmx1g -p alliin.decompiler -m .../ConsoleDecompiler -g in2 out2                                              # P3, P4, 7.8 s, 476 MB
 ```
+
+## As built: JV0, JV1 (2026-12-02)
+
+The user started the crop on 2026-12-02: JV0-JV3 now, with JVS1-JVS19 as recommended and JVS20's first step unparked (doc/JOURNAL.md,
+"Three more light lines"). Built on branch `jvm-jv01-1202` from `778bf316a`. All of it ran light: stage 0 (the seed's, `ARBACE_HOST_EXE`),
+every process under 1 GB but one (below), no lock, no re-seed, no Go build.
+
+**JV0, the spec and the corpora.**
+
+- `doc/jvm/SPEC.md`: the two layers (JVS5 (a)). `:full` is specified whole (§2-§6): the class file, the constant pool's 17 tags, the 36
+  attributes `java.lang.classfile.Attributes` names, Code with JVMS 6.5's 202 mnemonics, the StackMapTable frames, annotations and
+  type annotations, Module, Record, the `.ae` text and the round trip's classes. The symbolic layer (§7) and the format checks (§8) are
+  reserved and shaped for JV2 and JV3.
+- `test/jvm/corpora.edn`: nine corpora by pin or key, and one deferred. `bin/repr-jvm corpus list` prints each with its kind, its count
+  recorded and on this host, its pin's state and where it is. `corpus check` checks each against its pin: the own platform's 68
+  module hashes against `jdk/javac/platform.sha256`, the javac corpora's listing digests, the jar's SHA-256 and the made corpora's
+  files. Both run in about 5 s.
+
+  | corpus | kind | class files | bytes | producer |
+  |---|---|---:|---:|---|
+  | `platform` | the own pin (`ARBACE_GATE_EXES/platform-PIN20/modules`) | 27,598 | 136,325,976 | javac on Arbace, `-g`, jdk26u's 68 modules |
+  | `javac-baseline` | `bin/javac-vendor classes`' output, by digest | 812 | 1,409,046 | javac on Arbace, `-g:none` |
+  | `javac-samples-java` | likewise | 45 | 44,203 | likewise |
+  | `javac-samples-module` | likewise | 4 | 882 | likewise |
+  | `javac-jdk` | likewise | 2,318 | 6,856,292 | likewise, `--enable-preview` |
+  | `javac-java.base` | likewise | 7,434 | 29,290,236 | javac on Arbace, the JDK build's options |
+  | `frozen-jar` | `test/oracle/frozen-jar.sha256`, read in place (ZIP!ENTRY) | 5,781 | 11,897,263 | Arbace's frozen Clojure compiler and Java forms emitter |
+  | `bytecode-check` | made, `test/jvm/bytecode-classes.sha256` | 24 | 24,221 | see JVS12 below |
+  | `java-jls` | made by key (`bin/repr-jvm corpus make java-jls`) | 127 | 133,646 | javac on Arbace, `bin/java-check`'s classes options, test/java/jls's 15 programs |
+  | `java-check` | deferred | (3,325 tests) | | `bin/java-check`'s classes level |
+
+  §9.1's platform count is corrected: the pin holds 27,598 class files (its `listing.tsv` too), not 27,734. The 136 MB are the
+  class files' own bytes (`du` counts 146 MB). The `java-check` corpus is declared, not made. `bin/java-check`'s classes level
+  removes each test's class files once it has their digest, and keeping them would change `bin/java-check`, an input of its steps.
+  That is left to JV4, whose eval needs them. The JLS programs stand in until then.
+- **JVS12: bytecode-check's inputs made reproducible.** `bin/repr-jvm corpus make bytecode-check` (`test/jvm/bytecode.ae`) writes
+  `test/bytecode/classes` and checks it against `test/jvm/bytecode-classes.sha256`. `bin/bytecode-check` calls it when the directory is
+  absent. The 24 class files come from four sources:
+  - **Hello and T2's 14 classes:** javac on Arbace with javac's default options. They are byte for byte the JDK javac's, compared by
+    hand.
+  - **Plain49:** javac on Arbace's `Plain.class` with its version set to 49.0 in its JVM forms. This is the first edit made through
+    the forms.
+  - **The verifier rows' A, B, AA, B49, C50, I and C:** the bytes jdk26u's three tests spell out, read in place under `$JDK` at the
+    platform's pin. Each is built as its test builds it: the long arrays less EXTRA, B.B's version byte, C.C's renaming bytes.
+  - **J:** its JVM forms are committed in `test/jvm/fixtures/J.ae`. They were recorded by hand from GenJsr's output on the JDK, the
+    oracle, because GenJsr itself runs on the JDK's `java.lang.classfile`.
+
+  **The proof, by hand on jdk26u's JDK (the oracle tier's, never a check):**
+  - HotSpot's `-Xverify:all` verdicts of the 900 mutants `test/bytecode/check.ae mutants` writes from the rebuilt classes equal
+    `test/bytecode/expected.edn`'s 900: hello 300 of 300, t2 300 of 300, plain49 300 of 300.
+  - The four programs' outputs equal its record.
+  - The verifier classes' verdicts are check.ae's for 6 of 7. For C, the hand harness's two loaders made an IllegalAccessError;
+    its bytes are the test's array.
+
+  The original files were never committed and are on no disk, so these equalities are the evidence of reproduction.
+- **Not run: `bin/bytecode-check` on an Arbace executable.** On the gate store's `cf7c396288186d1a505b/amd64/arbace`, its `hello`
+  program passed. Its `t2` program then grew to 38 GB RSS and the host's memory guard stopped it. That is the loader's behaviour on
+  that build, not repr/jvm's, and a finding for JV4. The rebuilt classes are byte for byte the JDK javac's, so the inputs are not the
+  cause.
+
+**JV1, the `:full` read and print.**
+
+- **The code:**
+  - `arbace/repr/jvm/full.ae` (551 lines): the decoder and encoder.
+  - `arbace/repr/jvm/ops.ae` (67): the 202 instructions.
+  - `arbace/repr/jvm.ae` (147): the `.ae` text, its reading back, the one-file judge `roundtrip` and `-main`.
+  - `bin/repr-jvm`: read, print, unit, corpus list|check|make|lists, roundtrip.
+  - `test/jvm/{roundtrip,judge,unit,bytecode}.ae`.
+
+  The reader follows `jrt.classfile`'s byte and modified UTF-8 readers but is new code: JVS6 (a). The two existing readers and
+  `BytecodeFile.ae` are embedded, and any change to them would move keys; JV12 may rebase them on this one. `BytecodeFile.ae`'s checks
+  are JV3's.
+- **How the decoder stays exact:** each attribute is decoded into its structure and encoded again on the spot. One whose structure
+  does not give its bytes back is kept as `(attr N (hex ...))` and counted apart as `:raw-attribute`. The same holds for a Utf8 entry
+  that is not canonical modified UTF-8, a code array that is no instruction sequence, and trailing bytes. So the print is byte for
+  byte by construction, and the round trip checks that it is.
+- **The round trip** (`bin/repr-jvm roundtrip`, 6 processes):
+  - **44,143 of 44,143 class files** printed back byte for byte, with their `.ae` text read back to the same forms.
+  - Every corpus at 100%: the own platform 27,598, the javac corpora 10,613, the frozen jar 5,781, bytecode-check 24, java-jls 127.
+  - It took 255 s. Each process peaked at about 0.85 GB.
+  - No non-pass, so `test/jvm/divergences-read.edn` is empty. No known attribute was kept as bytes.
+  - The records are `test/jvm/roundtrip-results.edn`: per corpus, its files, passes and bytes, the digest of the passing names, and
+    its non-passes.
+  - The judge fails on any difference from the record, checked by hand with a count changed. It also fails on an unclassed non-pass
+    or a negative control that passes.
+- **The attributes:** 30 of the 36 occur in the corpora. The other six (CharacterRangeTable, CompilationID, ModuleHashes,
+  RuntimeInvisibleParameterAnnotations, SourceID, Synthetic) are exercised by `bin/repr-jvm unit` (`test/jvm/unit.ae`, 10 checks, all
+  passing). Its forms, written by hand, hold:
+  - `wide`, both switches at every padding, `goto_w` and `jsr_w`;
+  - every constant pool tag, a NUL, a supplementary character and a lone surrogate in a Utf8, a non-canonical Utf8, a NaN payload;
+  - every frame kind and verification type, type annotation targets and paths, every element value tag;
+  - another magic, and trailing bytes.
+
+  It also covers the two fallbacks: a switch's padding not zero, and a known attribute that is not its structure.
+- **The negative controls** (88 at the full run, the first 5 files of each corpus) all fail as they must. Each file's forms are
+  judged against the next file's bytes, and with one operand changed against their own bytes.
+- **The keys:** the crop's paths are in `arbace_crop_paths` (`arbace/repr/jvm.ae`, `arbace/repr/jvm/*`, `arbace/jvm/*`), mirrored in
+  `arbace/j2g/embed.ae`'s excluded list and the audit's `crop-rules`. `test/gate/gate-key-crops-test.bash` passes (388 checks), so no
+  file under these paths moves a key. The lists' own bytes move `gate_key` and the javac key once, as WA1's and AX1's did. With the
+  lists, `bin/arbace-go --gate-key` is `2b11bb26...`. The branch merges in a key window or with the next change that moves them.
+- **The Makefile:** `repr-jvm-unit`, `repr-jvm-corpus-list`, `repr-jvm-corpus-check`, `repr-jvm-corpus-make`, `repr-jvm-roundtrip` and
+  `repr-jvm-record`. There is no gate step yet: the fragment `test/gate/crops/jvm.edn` is JV9's.
+
+**What JV2 and JV3 need.**
+
+- **JV2, the symbolic layer:**
+  - `arbace.repr.jvm.symbolic`, `:full` to symbolic: references resolved through the pool, labels from branch targets, handlers
+    and the debug tables' offsets, frames as types at labels.
+  - `arbace.repr.jvm.assemble`, back again: the pool's order, `ldc`/`ldc_w` and the branch widths, frame kinds, emulating javac's
+    pool order.
+  - The `:full` forms already give every datum. The PCs are explicit, and frames keep their kinds, so "the producer's choices" are
+    the `:full` forms' redundancies.
+  - Its judge is same code over the same nine corpora; byte identity is counted per producer (javac's 38,353, the frozen jar's
+    two producers).
+  - The N-version check against `java.lang.classfile`'s model on Arbace needs an executable that runs it: javac's tool holds the
+    model.
+- **JV3, the format checks:**
+  - `BytecodeFile.ae`'s JVMS 4.8 checks with HotSpot's texts, as data over the `:full` forms and the `:unreadable` reasons.
+  - JVMS-stated mutants beside bytecode-check's 900, now reproducible: the 900 can be regenerated from the rebuilt classes.
+  - An executable whose loader runs `t2` within bounds, or bytecode-check's programs left out, before bytecode-check's verdicts can
+    be a check.

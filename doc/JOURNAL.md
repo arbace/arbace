@@ -29754,3 +29754,58 @@ The lines already finished today, on their branches, none merged into next yet:
 - jdk26u-optional JO1-JO4 on jdk-optional-1202 and jdk-optional-jo34-1202. The tree was fetched by pin (baf63fbe42b8, tree
   6620560f9). With /root/jdk26u hidden, java-check's essential level passes 428 of 428 and jrt-derive passes.
 - Rust H1 and H2 on rust-host-1202 and rust-host-1202b. Synthetic: 67 of 67 own. Samples: 6 of 6, 5 own.
+
+## 2026-12-02 — The .class crop's JV0 and JV1: the spec, the corpora, and the `:full` read and print of 44,143 class files byte for byte
+
+Branch `jvm-jv01-1202`, from `778bf316a` (the survey's line, with mac/next merged in). This is the user's day plan's .class line:
+JV0-JV3 now, JVS1-JVS19 as recommended, JVS20's first step unparked. Full detail is in doc/classes/CLASSFILE-CROP-SURVEY.md,
+"As built: JV0, JV1".
+
+**What was built**
+- doc/jvm/SPEC.md: the two layers. `:full` is specified whole. The symbolic layer (JV2) and the format checks (JV3) are reserved.
+- repr/jvm: `arbace/repr/jvm.ae`, `arbace/repr/jvm/full.ae` and `arbace/repr/jvm/ops.ae`, with `bin/repr-jvm` (read, print, unit,
+  corpus list|check|make|lists, roundtrip).
+- `test/jvm/`: `corpora.edn`, `roundtrip-results.edn`, `divergences-read.edn`, `bytecode-classes.sha256`, `fixtures/J.ae`, and the
+  scripts `roundtrip.ae`, `judge.ae`, `unit.ae` and `bytecode.ae`.
+
+**How the reader was built**
+- It is new code, written from JVMS 4 and 6.5. Its byte and modified UTF-8 readers follow jrt.classfile's.
+- jrt.classfile, arbace.repr.java.classfile and BytecodeFile.ae stay as they are: they are embedded, so a change would move keys
+  (JVS6 (a)).
+- Each attribute is decoded and encoded again on the spot. Anything whose structure does not give its bytes back is kept as bytes and
+  counted apart.
+
+**Results**
+- Corpora on this host: the own platform's 27,598 class files (§9.1's 27,734 corrected), `bin/javac-vendor classes`' five corpora
+  (10,613), the frozen v4 jar's 5,781, bytecode-check's 24 and test/java/jls's 127. java-check's jtreg class files are declared but
+  deferred to JV4: keeping them is a change to `bin/java-check`.
+- Round trip: 44,143 of 44,143 class files print back byte for byte and read again to equal forms. No non-pass occurred. It ran in
+  255 s at 6 processes, each under 0.9 GB.
+- Attributes: 30 of the 36 occur in the corpora. `bin/repr-jvm unit` exercises the other six.
+- Negative controls: 88, all failing as they must.
+
+**JVS12: bytecode-check's class files**
+- None were ever committed, and none are left on any disk. They are now made from committed sources:
+  - javac on Arbace for Hello and T2;
+  - Plain at version 49.0, set in its JVM forms;
+  - jdk26u's verifier tests' arrays, read in place;
+  - J's committed JVM forms, recorded from GenJsr's output on the JDK.
+- Proof, by hand on jdk26u's JDK (the oracle): HotSpot's verdicts of the 900 mutants made from the rebuilt classes equal
+  `test/bytecode/expected.edn`'s 900, and the four programs' outputs equal it.
+- `bin/bytecode-check` makes the classes when they are absent.
+
+**A finding for JV4**
+- Run by hand on the gate store's `cf7c396288186d1a505b` executable, bytecode-check's `t2` program grew to 38 GB RSS. The host's
+  memory guard stopped it. The rest was not run on an executable.
+
+**Keys**
+- The crop's paths are in `arbace_crop_paths`, `embed.ae`'s excluded list and the audit's `crop-rules`. gate-key-crops-test passes
+  (388 checks).
+- The lists' own bytes move `gate_key` and the javac key once, as WA1's and AX1's did. The merge rides a key window.
+
+**Alternatives considered**
+- Reusing BytecodeFile.ae or `java.lang.classfile` as the reader was rejected: the first is embedded, and the second does not give
+  Arbace's forms (§16, JVS6).
+- Records of one row per file (44,000 rows) were rejected in favour of per-corpus counts, a digest of the passing names and the
+  non-passes.
+- Writing the java-check corpus by changing `bin/java-check` now was rejected. It is deferred.
