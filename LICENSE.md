@@ -2043,6 +2043,15 @@ covers what.
   the additions to `arbace/asm/tablegen.ae` (`let append` and `let prepend`, `!range`'s step, an identifier resolved where it is
   written) follow `llvm/lib/TableGen/TGParser.cpp` and `llvm/docs/TableGen/ProgRef.rst` of the same tarball; no code is copied.
   `test/asm/table_oracle_riscv64.ae` reads llvm-tblgen's own output by hand (the oracle tier), never committed.
+- RV3 (doc/asm/RISCV64-SURVEY.md, "As built: RV3"; RVS9 (a)): `arbace/repr/asm/riscv64/enc.ae` (the matcher, the near-miss report,
+  the custom operand parsers, compression, the pseudo-instructions' expansions, the encoder methods, the ISA string's state),
+  `matint.ae` (li's constant materialization) and `relax.ae` (branch relaxation) follow `llvm-project-23.1.5.src.tar.xz`'s
+  `llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp`, `MCTargetDesc/RISCVMCCodeEmitter.cpp`, `MCTargetDesc/RISCVMatInt.cpp`,
+  `MCTargetDesc/RISCVAsmBackend.cpp`, `MCTargetDesc/RISCVMCTargetDesc.cpp`, `MCTargetDesc/RISCVBaseInfo.cpp` and
+  `llvm/utils/TableGen/AsmMatcherEmitter.cpp` (MatchInstructionImpl with ReportMultipleNearMisses, ClassInfo's order), and the
+  operand types' MCOperandPredicates of `llvm/lib/Target/RISCV/RISCVInstrInfo{,C,Zc}.td`, rule for rule (all extracted into `.tmp/`,
+  never committed); works derived from them, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
+  written by hand; no code is copied.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
