@@ -7110,6 +7110,58 @@ What is left in abort.rs (254):
 - rustc_demangle 6, gimli 4, core 4, panic_abort 2, alloc 1, libc 1.
 - The drop-flag family was not started: the backtrace class came first, as the brief orders.
 
+### Slice 25c: the merges, RemoveUninitDrops for core and alloc (queue 600c)
+
+**The merges.** eff72d23f (the main line, slice 19) and 21f7403c5 (600g-threads) were merged as a237b2625 and 7ea1e4188.
+- doc/JOURNAL.md conflicted in both; both sides' entries are kept.
+- Every fix commit of both reverse-applies to the merged tree, and the shared files' parens balance.
+- 600g's typeck 9937f1be1 and build a3257ad99 reach core and alloc, so both were exported again, whole (core 1,806 bodies,
+  alloc 446). The only text change in the bodies is the builder's source-line metadata. No row was lost by symbol.
+
+**The drop-flag family.** The cause was not ElaborateDrops' flags but a pass before it: RemoveUninitDrops.
+- In rustc-1.99.1-src, rustc_mir_transform/src/lib.rs' run_analysis_to_runtime_passes runs [RemoveUninitDrops,
+  SimplifyCfg-remove-false-edges, CheckLiveDrops] between the analysis cleanup (after Derefer) and AddCallGuards.
+- It runs when post_drop_elaboration::checking_enabled holds: the crate has `#![feature(const_precise_live_drops)]` (core and
+  alloc), and the body is not a const fn whose recursive const stability is enforced. Enforced means const-stable,
+  rustc_const_stable_indirect, or unmarked in the staged_api crate; such a fn still gets the pass if it has
+  `#[rustc_allow_const_fn_unstable(const_precise_live_drops)]`.
+- The pass turns into a goto every drop whose place has nothing that needs drop and may be initialized (is_needs_drop_and_init).
+  In particular it removes the drop of a `let`'s scrutinee temporary whose fields were moved out:
+  - `let (raw, alloc) = Box::into_raw_with_allocator(self)` in Box<[MaybeUninit<T>]>::assume_init;
+  - the `?` on `item` in array::try_from_fn_erased.
+- Once that drop is gone, its unwind edge no longer reaches the cleanup that drops the binding, so ElaborateDrops finds that
+  drop dead and makes no flag. rustc's IR for the instances has no flag alloca and no cleanup switch.
+
+The port, one commit per shared file:
+- 6bf21c7c6 passes.ae (shared): remove-uninit-drops (gather-moves, MaybeInitializedPlaces without skipping_unreachable_unwind
+  through a new *skip-unreachable-unwind*, is_needs_drop_and_init over ADTs, enums' downcasts and tuples), then
+  SimplifyCfg-remove-false-edges, both for a body marked :uninit-drops.
+- 20a40e286 build.ae (shared): *uninit-drops?*, the builder's mark.
+- f4875da73 core_check.ae (shared): the checking_enabled rule for core's and alloc's bodies.
+
+Probes before the measure:
+- alloc's export in a copy of the cache: alloc 379/379 L2, 28/28 items;
+- try_from_fn_erased exported by key: equal to rustc's MIR (`total {:equal 1}`), and its L2 row equal over the conversions defs.
+
+**Measure (once).**
+
+| | 24c | 25c |
+|---|---|---|
+| core L2 | 936/937 | **937/937** (try_from_fn_erased; no row lost) |
+| core items | 277/278 | 277/278 |
+| alloc L2 | 378/379 | **379/379** (assume_init; no row lost) |
+| alloc items | 28/28 | 28/28 |
+| own, this cache's tree | 6,914 | 6,916 |
+| rustc's defines, 74 cases (this cache's tree) | 194,571 | 194,494 |
+| own, combined tree (q572's std-own.edn, the same file as 24c's) | 9,848 | 9,850 |
+| rustc's defines, 74 cases (combined tree) | 19,219 | **19,142** |
+
+- abort.rs 254 -> 253, eval/std.rs 276 -> 274, threads.rs 260 -> 259. 73 of the 74 cases went down, none up.
+- Controls: all compares' and both own controls differ.
+
+**Left.** Box::leak and Arc's initialize_arcinner are std's instances of alloc's bodies. Their bodies now come from the same
+rule through alloc's export; std's L2 (the main line) confirms them.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

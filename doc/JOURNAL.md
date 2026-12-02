@@ -26807,3 +26807,32 @@ Alternatives considered:
 - core's and alloc's items in std's units (115 + 28 in abort.rs): std's L2, the main line's and 600g's; flagged in the report.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 25c, the merges and RemoveUninitDrops for core and alloc (queue 600c, VM)
+
+What was done:
+- Merged eff72d23f and 21f7403c5. Every fix commit reverse-applies, and the parens balance.
+- Exported core and alloc again, whole, for 600g's typeck and build rules. No row lost.
+- The drop-flag family's cause: rustc runs RemoveUninitDrops (with SimplifyCfg-remove-false-edges) before ElaborateDrops for
+  core's and alloc's bodies, because those crates enable const_precise_live_drops. It removes the drop of a let's scrutinee
+  temporary that was moved out of, and with it the unwind edge that made ElaborateDrops flag the binding's drop.
+- Ported it: passes.ae 6bf21c7c6, build.ae 20a40e286, core_check.ae f4875da73 (all shared).
+- One measure: core L2 936 -> 937 of 937, alloc 378 -> 379 of 379, the 74 cases 19,219 -> 19,142 rustc's defines on the combined
+  tree (this cache's 194,571 -> 194,494), none up, no row lost.
+
+Sources: rustc-1.99.1-src's rustc_mir_transform/src/{lib.rs (mir_drops_elaborated_and_const_checked,
+run_analysis_to_runtime_passes), remove_uninit_drops.rs, elaborate_drops.rs}, rustc_const_eval/src/check_consts/{mod.rs
+(enforce_recursive_const_stability, is_fn_or_trait_safe_to_expose_on_stable, rustc_allow_const_fn_unstable),
+post_drop_elaboration.rs (checking_enabled)}, library/core/src/lib.rs and library/alloc/src/lib.rs (the feature),
+library/alloc/src/boxed.rs, library/core/src/array/mod.rs.
+
+Why: the brief's item 2. Both rows' rustc IR had no flag local, and the instance's drop being glue-less could not explain why
+the flag's stores were gone. A drop removed before elaboration does: rustc never made the flag.
+
+Alternatives considered:
+- Porting more of ElaborateDrops' flags: not needed. Ours already matches rustc's elaboration on the same input.
+- Removing glue-less drops at the instance: wrong for the generic MIR rustc keeps.
+- Skipped: the trait-default-body case of is_fn_or_trait_safe_to_expose_on_stable (a const trait's default body) and const
+  stability inherited from an enclosing impl; none of core's or alloc's measured bodies needs them.
+
+No gate.
