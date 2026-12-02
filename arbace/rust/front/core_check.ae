@@ -973,6 +973,25 @@
 (defn- own-attr? [node nm]
   (boolean (some #(when-let [u (:unparsed %)] (= nm (first (str/split u #"[ (=]")))) (:attrs node))))
 
+(defn- uninit-drops-body?
+  "queue 600c (slice 25c): post_drop_elaboration::checking_enabled for D's body in *crate*: the crate has
+  const_precise_live_drops (core and alloc), and D is no const fn whose recursive const stability is enforced (const-stable,
+  rustc_const_stable_indirect, or unmarked in the staged_api crate) unless it allows const_precise_live_drops
+  (rustc_allow_const_fn_unstable)"
+  [d]
+  (and (#{"core" "alloc"} *crate*)
+       (let [n (:node d)
+             cfn? (and (#{"Fn" "AssocFn"} (str (:kind d))) (map? n) (= :const (get-in n [:header :constness])))]
+         (or (not cfn?)
+             (let [stable (own-attr? n "rustc_const_stable") indirect (own-attr? n "rustc_const_stable_indirect")
+                   unstable (own-attr? n "rustc_const_unstable")
+                   enforce (or stable indirect (not unstable))]
+               (or (not enforce)
+                   (boolean (some #(when-let [u (:unparsed %)]
+                                     (and (= "rustc_allow_const_fn_unstable" (first (str/split u #"[ (=]")))
+                                          (str/includes? u "const_precise_live_drops")))
+                                  (:attrs n)))))))))
+
 (defn- own-attr-value
   "queue 542: an attribute's string value (`#[link_name = \"realname\"]`), else nil"
   [node nm]
@@ -1384,6 +1403,7 @@
                               (try (swap! *attrs-out* assoc (def-path-string (:id d)) (la (:id d)))
                                    (catch Throwable _ nil)))))
                         (binding [build/*allocs* (atom {:next 1 :ids {}}) passes/*opaque-cache* (atom {}) passes/*panic-abort* false
+                                  build/*uninit-drops?* uninit-drops-body?
                                   ;; RF12-P6: the exported bodies through the 21 passes to runtime MIR
                                   build/*after-finish* (if-let [re (some-> (System/getenv "CORE_EXPORT_NAMES") re-pattern)]
                                                          (fn [b] (if (re-find re (str (:name b)))
