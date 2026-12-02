@@ -73,6 +73,9 @@
         (= ak "scalar") (assoc :scalar (scalar-of (second abi)))
         (= ak "pair") (assoc :pair [(scalar-of (second abi)) (scalar-of (nth abi 2)) (nth abi 3)])
         (= ak "vector") (assoc :vector {:elem (scalar-of (second abi)) :n (nth abi 2)})
+        ;; queue 600e: BackendRepr::SimdVector whatever its size (adjust_for_rust_abi makes it indirect before the
+        ;; aggregates' cast to an integer: Simd<i8, 8>'s splat returns through its sret)
+        (#{"vector" "other"} ak) (assoc :simd true)
         true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))
         ;; queue 600e: LayoutData's uninhabited (codegen_return_terminator's and codegen_tag_value's abort)
         (:uninhabited e) (assoc :uninhabited true)))))
@@ -785,9 +788,9 @@
     nil))
 
 (defn indirect?
-  "A memory aggregate the Rust ABI passes and returns by pointer (larger than a pointer)."
+  "A memory aggregate the Rust ABI passes and returns by pointer (larger than a pointer, or a SIMD vector)."
   [l]
-  (or (and (= :memory (:kind l)) (> (:size l) 8))
+  (or (and (= :memory (:kind l)) (or (> (:size l) 8) (:simd l)))
       ;; a scalar pair larger than two registers (an i128 and a bool) is returned through a pointer
       (and (= :pair (:kind l)) (> (:size l) 16))))
 
@@ -1100,17 +1103,17 @@
                      (vswap! st assoc :n (inc (:n @st)))
                      (vswap! st update :start #(into [(list '= nm (list 'alloca (list 'array size 'i8) :align align))] %))
                      nm))
-        ;; a value of the cast integer type stored into a place: directly when the place is aligned enough, else through a
-        ;; scratch alloca and a memcpy (PassMode::Cast's store)
+        ;; a value of the cast integer type stored into a place: through a scratch alloca and a memcpy (PassMode::Cast's
+        ;; store_arg: "Spill and reload it from the stack", the scratch of the cast's size and alignment, whatever the place's
+        ;; alignment; queue 600e: an aligned place took the store directly, where rustc copies an Atomic::new's result, a call's
+        ;; or an argument's, through its scratch: mpmc's Context::new, Parker::new_in_place)
         store-cast! (fn [bb ci val pl size]
-                      (let [calign (cond (<= size 1) 1 (<= size 2) 2 (<= size 4) 4 :else 8)]
-                        (if (>= (:align pl) calign)
-                          (emit! bb (list 'store [ci val] ['ptr (:ptr pl)] :align (:align pl)))
-                          (let [sc (scratch! calign calign)]
-                            (emit! bb (list 'store [ci val] ['ptr sc] :align calign))
-                            (declare! gl (symbol "g" "llvm.memcpy.p0.p0.i64") 'void [['ptr] ['ptr] ['i64] ['i1]])
-                            (emit! bb (list 'call 'void (symbol "g" "llvm.memcpy.p0.p0.i64")
-                                            [['ptr (list :align (:align pl)) (:ptr pl)] ['ptr (list :align calign) sc] ['i64 size] ['i1 'false]]))))))
+                      (let [calign (cond (<= size 1) 1 (<= size 2) 2 (<= size 4) 4 :else 8)
+                            sc (scratch! calign calign)]
+                        (emit! bb (list 'store [ci val] ['ptr sc] :align calign))
+                        (declare! gl (symbol "g" "llvm.memcpy.p0.p0.i64") 'void [['ptr] ['ptr] ['i64] ['i1]])
+                        (emit! bb (list 'call 'void (symbol "g" "llvm.memcpy.p0.p0.i64")
+                                        [['ptr (list :align (:align pl)) (:ptr pl)] ['ptr (list :align calign) sc] ['i64 size] ['i1 'false]]))))
         ;; a place in memory: {:ptr :align :ly}
         gep! (fn [bb ptr off]
                (cond
@@ -1197,13 +1200,15 @@
                                              (let [e2 (second projs)] (and e2 (= "cindex" (proj-kind e2)) (nth e2 3 nil)))
                                              (= "slice" (ty-kind (pointee-type (:ty (nth locs l))))))
                                     (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})))
+                          ;; queue 572: a memory local's fat pointer consumed whole (codegen_consume's load_operand: both
+                          ;; halves loaded, the metadata's load unused but for an unsized place's drop, queue 600e)
+                          whole (when (and (not end-len) (seq projs) (= "deref" (proj-kind (first projs)))
+                                           *consume-fat-pair* (contains? mem l) (= :pair (:kind (nth lay l))))
+                                  (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})))
+                          end-len (or end-len whole)
                           base (if (and (seq projs) (= "deref" (proj-kind (first projs))))
                                  (let [ptr (cond
                                              end-len (:v (first end-len))
-                                             ;; queue 572: a memory local's fat pointer consumed whole (codegen_consume's
-                                             ;; load_operand: both halves loaded, the metadata's load unused) for a backtrace crate
-                                             (and *consume-fat-pair* (contains? mem l) (= :pair (:kind (nth lay l))))
-                                             (:v (first (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)}))))
                                              (and (contains? mem l) (= :pair (:kind (nth lay l))))
                                              (:v (load-scalar! bb (first (:pair (nth lay l))) (get-in @st [:allocas l]) (:align (nth lay l))))
                                              (contains? mem l)
@@ -1720,12 +1725,10 @@
                                    {:ty "ptr" :v (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr)}
                                    (let [r (fresh!)] (emit! bb (list '= r (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr))) {:ty "ptr" :v r})))
                                :else (unsupported (str "cast " kind))))
-                    "rawptr" (let [p (nth r 2) projs (place-projs p)]
-                               (if (and (= 1 (count projs)) (= "deref" (proj-kind (first projs))))
-                                 ;; the address of `*p` is p (a fat pointer stays a pair)
-                                 (operand! bb (list 'copy (list 'place (place-local p))))
-                                 (let [pl (place-of! bb p)] {:ty "ptr" :v (:ptr pl)})))
-                    "ref" (let [p (nth r 2) projs (place-projs p)]
+                    ;; (the address of `*p` is p, a fat pointer staying a pair; queue 600e: a raw pointer to an unsized place keeps
+                    ;; its metadata as a reference does: `&raw const (*_1).0` of a Slice, the len_of_slice_or_array of
+                    ;; try_check_public_boundary's `self.inner[index]`, PtrMetadata of it)
+                    ("ref" "rawptr") (let [p (nth r 2) projs (place-projs p)]
                             (if (and (= 1 (count projs)) (= "deref" (proj-kind (first projs))))
                               (operand! bb (list 'copy (list 'place (place-local p))))
                               (if (let [pt (place-type body p) e (get lt (second pt)) abi (:abi e)]
@@ -2169,6 +2172,11 @@
                                    (let [pl (place-of! bb p)
                                          callee (symbol "g" (:symbol (second glue)))
                                          argv [(vec (concat ['ptr] (when (> (:align (:ly pl)) 1) [(list :align (:align (:ly pl)))]) [(:ptr pl)]))]
+                                         ;; queue 600e: an unsized place's drop passes its metadata too (codegen_drop_terminator's
+                                         ;; `[llval, llextra]`): Box<[T]>'s drop glue calls drop_glue::<[T]> with the slice's length
+                                         argv (if (and (= 1 (count projs)) (:len pl) (#{"slice" "str"} (ty-kind (:ty pl))))
+                                                (conj argv ['i64 (:len pl)])
+                                                argv)
                                          unw (unwind-block! b unwind)]
                                      (if unw
                                        (let [ret-bb (llbb-wc! b target)]
@@ -2358,12 +2366,15 @@
                                                      (store-vec! r))))
                                          ;; RIND5: the reductions (rustc_codegen_llvm's generic_simd_intrinsic, bitwise_red!, minmax_red!,
                                          ;; arith_red!): llvm.vector.reduce.OP over the vector; all and any over the lanes made <N x i1>
+                                         ;; (bitwise_red!'s boolean input: vector_mask_to_bitmask, each lane's most significant bit
+                                         ;; shifted down, lshr by its width less one, then the trunc)
                                          ("simd_reduce_all" "simd_reduce_any")
-                                         (let [[l a] (load-vec (first args)) n (:n (:vector l)) tr (fresh!) r (fresh!)
+                                         (let [[l a] (load-vec (first args)) el (:elem (:vector l)) n (:n (:vector l)) s (fresh!) tr (fresh!) r (fresh!)
                                                op (if (= intrinsic "simd_reduce_all") "and" "or")
                                                iname (symbol "g" (str "llvm.vector.reduce." op ".v" n "i1"))]
                                            (declare! gl iname 'i1 [[(list 'vector n 'i1)]])
-                                           (emit! bb (list '= tr (list 'trunc (vty l) a (list 'vector n 'i1))))
+                                           (emit! bb (list '= s (list 'lshr (vty l) a (list 'splat [(symbol (:imm el)) (dec (:bits el))]))))
+                                           (emit! bb (list '= tr (list 'trunc (vty l) s (list 'vector n 'i1))))
                                            (emit! bb (list '= r (list 'call 'i1 iname [[(list 'vector n 'i1) tr]])))
                                            (assign! bb dest {:ty "i1" :v r}))
                                          ("simd_reduce_and" "simd_reduce_or" "simd_reduce_xor" "simd_reduce_max" "simd_reduce_min" "simd_reduce_add_ordered")
