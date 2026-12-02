@@ -1,0 +1,174 @@
+(ns arbace.repr.asm.riscv64.gnu
+  "repr/asm's GNU syntax for riscv64 (doc/asm/SPEC.md §13; doc/asm/RISCV64-SURVEY.md §4.1, RV1): an instruction's text into its
+  form and back, after LLVM's RISCVAsmParser (llvm-project 23.1.5, llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp,
+  Apache-2.0 WITH LLVM-exception) for the operands' grammar: parseOperand's register (parenthesized too), else an expression
+  with an optional `(BASE)` after it (parseMemOpBaseReg), `%SPEC(E)` (parseOperandWithSpecifier), and the custom parsers'
+  shapes that are not expressions: a register list `{ra, s0-s11}` (parseRegList), `v0.t` (parseMaskReg), `a2(a1)`
+  (parseRegReg). RV1 reads the syntax, as arm64's AR1 does (ARS17): the mnemonic as written (lower case), the operands in the
+  text's order (the ISA's, destination first); the words the custom parsers read as names (a CSR, a rounding mode, a fence
+  set, vtype's `e32, m1, ta, ma`, an extension) stay bare symbols until RV2's table and RV3's matcher class them.
+
+  (MNEMONIC OPERAND ...). An operand: (reg x N), (reg f N), (reg v N) a register by its architectural number, whatever
+  name it was written with (`a0`, `x10`; `s0`, `fp`, `x8`: RISCVRegisterInfo.td's AsmName and AltNames), printed by its ABI name
+  as RISCVInstPrinter prints it (the spelling is the layer's); (mask (reg v N)) `vN.t`; (mem {:base R :disp E}) `E(R)`, (mem
+  {:base R}) `(R)`, (mem {:base R :index R2}) `R2(R)` (XCVmem's register offset); (rlist OP ...) `{OP, ...}` with (range A B)
+  `A-B` inside; an expression (doc/asm/SPEC.md §3: an integer, a symbol, `(pct hi E)` for `%hi(E)`, `(at f plt)` for
+  `f@plt`, `(float \"1.0\")`, ...). `.insn` is RISC-V's own directive item, (asm/insn :FORMAT OPERAND ...) or (asm/insn
+  [LENGTH] VALUE) (parseDirectiveInsn: an identifier first is the format)."
+  (:require [arbace.repr.asm.lex :as lex]
+            [arbace.repr.asm.gnu :as gnu]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- tok [ts ^long i] (when (< i (count ts)) (nth ts i)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; registers (RISCVRegisterInfo.td, llvm-project 23.1.5: X0-X31's AsmName "xN" and AltNames, F0-F31's "fN" and AltNames,
+;; V0-V31's "vN"); MatchRegisterName and MatchRegisterAltName compare case-sensitively, so `A0` is no register
+
+(def ^:private x-abi ["zero" "ra" "sp" "gp" "tp" "t0" "t1" "t2" "s0" "s1" "a0" "a1" "a2" "a3" "a4" "a5" "a6" "a7"
+                      "s2" "s3" "s4" "s5" "s6" "s7" "s8" "s9" "s10" "s11" "t3" "t4" "t5" "t6"])
+(def ^:private f-abi ["ft0" "ft1" "ft2" "ft3" "ft4" "ft5" "ft6" "ft7" "fs0" "fs1" "fa0" "fa1" "fa2" "fa3" "fa4" "fa5" "fa6" "fa7"
+                      "fs2" "fs3" "fs4" "fs5" "fs6" "fs7" "fs8" "fs9" "fs10" "fs11" "ft8" "ft9" "ft10" "ft11"])
+
+(def registers
+  "Every register name: NAME -> [CLASS N]."
+  (merge (into {} (for [n (range 32)] [(str "x" n) ['x n]]))
+         (into {} (map-indexed (fn [n s] [s ['x n]]) x-abi))
+         {"fp" ['x 8]}
+         (into {} (for [n (range 32)] [(str "f" n) ['f n]]))
+         (into {} (map-indexed (fn [n s] [s ['f n]]) f-abi))
+         (into {} (for [n (range 32)] [(str "v" n) ['v n]]))))
+
+(defn register
+  "(reg CLASS N) when `s` names a register, else nil."
+  [^String s]
+  (when-let [[c n] (get registers s)] (list 'reg c n)))
+
+(defn reg-name
+  "The name RISCVInstPrinter prints (its default, the ABI names: printRegName with ABIRegAltName; `-M numeric` not taken)."
+  ^String [[_ c n]]
+  (case c x (nth x-abi n) f (nth f-abi n) v (str "v" n)))
+
+(defn- mask-reg
+  "(mask (reg v N)) when `s` is `vN.t`."
+  [^String s]
+  (when-let [[_ n] (re-matches #"v([0-9]|[12][0-9]|3[01])\.t" s)]
+    (list 'mask (list 'reg 'v (Long/parseLong n)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; operands
+
+(declare parse-operand)
+
+(defn- reg-at
+  "The register form of the token at `i` (an identifier naming one), else nil."
+  [ts ^long i]
+  (let [t (tok ts i)] (when (and t (= :ident (lex/kind t))) (register (lex/value t)))))
+
+(defn- paren-reg
+  "[REG I] when `(REG)` is at `i` (I after the `)`), else nil."
+  [ts ^long i]
+  (when (lex/punct? (tok ts i) "(")
+    (when-let [r (reg-at ts (inc i))]
+      (when (lex/punct? (tok ts (+ i 2)) ")") [r (+ i 3)]))))
+
+(def ^:private reg-follow #{"," ")" "}" "-" "("})
+
+(defn- parse-list
+  "[(rlist OP ...) I] the register list whose `{` is at `i`: operands separated by `,`, `A-B` a range."
+  [ts ^long i]
+  (if (lex/punct? (tok ts (inc i)) "}")
+    [(list 'rlist) (+ i 2)]
+    (loop [i (inc i) out []]
+      (let [[x j] (parse-operand ts i)
+            [x j] (if (lex/punct? (tok ts j) "-")
+                    (let [[y k] (parse-operand ts (inc (long j)))] [(list 'range x y) k])
+                    [x j])
+            n (tok ts j)]
+        (cond
+          (lex/punct? n ",") (recur (inc (long j)) (conj out x))
+          (lex/punct? n "}") [(apply list 'rlist (conj out x)) (inc (long j))]
+          :else (gnu/fail "expected ',' or '}'" {:at j}))))))
+
+(defn parse-operand
+  "[FORM I] the operand at `i`."
+  [ts ^long i]
+  (let [t (tok ts i)
+        n (tok ts (inc i))]
+    (when-not t (gnu/fail "unknown operand" {:at i}))
+    (cond
+      (lex/punct? t "{") (parse-list ts i)
+
+      ;; `(REG)`: a register in parentheses (parseRegister's AllowParens), the memory operand with no offset
+      (paren-reg ts i) (let [[r j] (paren-reg ts i)] [(list 'mem {:base r}) j])
+
+      ;; `vN.t`: the mask operand (parseMaskReg)
+      (and (= :ident (lex/kind t)) (mask-reg (lex/value t))) [(mask-reg (lex/value t)) (inc i)]
+
+      ;; a register, alone or `R2(R)`
+      (and (reg-at ts i) (or (nil? n) (and (= :punct (lex/kind n)) (reg-follow (lex/value n)))))
+      (if-let [[b j] (paren-reg ts (inc i))]
+        [(list 'mem {:base b :index (reg-at ts i)}) j]
+        [(reg-at ts i) (inc i)])
+
+      :else
+      (let [[e j] (gnu/parse-expr ts i false)]
+        (if (lex/punct? (tok ts j) "(")
+          (if-let [[b k] (paren-reg ts j)]
+            [(list 'mem {:base b :disp e}) k]
+            (gnu/fail "expected register" {:at (inc (long j))}))
+          [e j])))))
+
+(defn- parse-operands
+  "The operands from `i` to the statement's end, separated by `,`."
+  [ts ^long i]
+  (loop [i i ops []]
+    (if (>= i (count ts))
+      ops
+      (let [[x j] (parse-operand ts i)
+            n (tok ts j)]
+        (cond
+          (nil? n) (conj ops x)
+          (lex/punct? n ",") (if (>= (inc (long j)) (count ts)) (gnu/fail "unknown operand" {:at j}) (recur (inc (long j)) (conj ops x)))
+          :else (gnu/fail "unexpected token" {:at j}))))))
+
+(defn read-insn
+  "An instruction's form from the statement's tokens `ts` at `i`; the directive `.insn` too (gnu's :dirs)."
+  [ts ^long i]
+  (let [t (tok ts i)
+        _ (when-not (and t (#{:ident :string} (lex/kind t))) (gnu/fail "unexpected token at start of statement" {:at i}))
+        v (lex/value t)]
+    (cond
+      ;; a string at a statement's start is a name (AsmParser::parseStatement's parseIdentifier): `\"\"` an empty mnemonic,
+      ;; (sym \"TEXT\") as the head (MC/RISCV's empty-string.s, which llvm-mc refuses as an unrecognized mnemonic)
+      (= :string (lex/kind t)) (apply list (list 'sym v) (parse-operands ts (inc i)))
+      (= ".insn" (str/lower-case v))
+      (let [f (tok ts (inc i))]
+        (if (and f (= :ident (lex/kind f)))
+          (apply list 'asm/insn (keyword (lex/value f)) (parse-operands ts (+ i 2)))
+          (apply list 'asm/insn (parse-operands ts (inc i)))))
+      :else (apply list (symbol (str/lower-case v)) (parse-operands ts (inc i))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; canonical text: RISCVInstPrinter's layout (a tab after the mnemonic, `, ` between operands, `0(a0)`, `{ra, s0-s11}`)
+
+(defn operand-text ^String [x]
+  (if-not (and (seq? x) (#{'reg 'mask 'mem 'rlist 'range} (first x)))
+    (gnu/expr-text x)
+    (case (first x)
+      reg (reg-name x)
+      mask (str (reg-name (second x)) ".t")
+      mem (let [{:keys [base disp index]} (second x)]
+            (str (cond index (reg-name index) (some? disp) (gnu/expr-text disp)) "(" (reg-name base) ")"))
+      rlist (str "{" (str/join ", " (map operand-text (rest x))) "}")
+      range (str (operand-text (second x)) "-" (operand-text (nth x 2))))))
+
+(defn insn-text ^String [f]
+  (let [[mn & ops] f]
+    (if (= mn 'asm/insn)
+      (let [[fmt & ops] (if (keyword? (first ops)) ops (cons nil ops))]
+        (str ".insn" (when (or fmt (seq ops)) "\t") (when fmt (name fmt)) (when (and fmt (seq ops)) " ")
+             (str/join ", " (map operand-text ops))))
+      (str (if (symbol? mn) (name mn) (gnu/str-text (second mn))) (when (seq ops) (str "\t" (str/join ", " (map operand-text ops))))))))

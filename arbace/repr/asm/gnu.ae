@@ -53,6 +53,10 @@
 (defn- p9? [] (:p9 lex/*dialect*))
 ;; AArch64's dialects (GNU and Apple): `%NAME(E)` a data directive's specifier, `X@AUTH(KEY,DISC,addr)` a signed pointer, `$d:`
 (defn- a64? [] (and (= :start (:hash lex/*dialect*)) (not (:p9 lex/*dialect*))))
+;; RISC-V's GNU dialect (RV1) shares two of them: `%NAME(E)` (RISCVAsmParser::parseOperandWithSpecifier, parseDataExpr) and `$x:`
+;; (its mapping symbols), the dialect's keys :pct and :dollar
+(defn- pct-call? [] (or (a64?) (:pct lex/*dialect*)))
+(defn- dollar-label? [] (or (a64?) (:dollar lex/*dialect*)))
 
 (declare parse-expr parse-primary)
 
@@ -97,9 +101,12 @@
         "~" (let [[e j] (parse-primary ts (inc i) dir?)] [(list 'bnot e) j])
         "!" (let [[e j] (parse-primary ts (inc i) dir?)] [(list 'lnot e) j])
         "@" (let [n (tok ts (inc i))]
-              (if (and n (= :ident (lex/kind n)) (not (lex/ws? n)))
-                [(list 'at (sym-form (lex/value n))) (+ i 2)]
-                (fail "expected a name after @" {:at i})))
+              (cond
+                (and n (= :ident (lex/kind n)) (not (lex/ws? n))) [(list 'at (sym-form (lex/value n))) (+ i 2)]
+                ;; `.section .riscv.attributes,"",@0x70000003`: a section's type as a number (ELFAsmParser's parseSectionArguments; lld's
+                ;; riscv-attributes tests, RV1)
+                (and dir? n (= :int (lex/kind n)) (not (lex/ws? n))) [(list 'at (lex/value n)) (+ i 2)]
+                :else (fail "expected a name after @" {:at i})))
         "$" (let [n (tok ts (inc i))]
               (cond
                 (and n (= :ident (lex/kind n)) (not (lex/ws? n))) [(sym-form (str "$" (lex/value n))) (+ i 2)]
@@ -112,7 +119,7 @@
               (cond
                 ;; AArch64's `%NAME(E)` (parseExprWithSpecifier); in an instruction's operand too, where LLVM refuses it (the
                 ;; object assembler's error, data-directive-specifier's ERR0 lines; ARS49 (a))
-                (and n (= :ident (lex/kind n)) (not (lex/ws? n)) (a64?) (lex/punct? o "(") (not (lex/ws? o)))
+                (and n (= :ident (lex/kind n)) (not (lex/ws? n)) (pct-call?) (lex/punct? o "(") (not (lex/ws? o)))
                 (let [[e j] (parse-expr ts (+ i 3) dir?)]
                   (if (lex/punct? (tok ts j) ")") [(list 'pct (sym-form (lex/value n)) e) (inc (long j))] (fail "expected )" {:at j})))
                 (and dir? n (= :ident (lex/kind n)) (not (lex/ws? n)))
@@ -202,7 +209,7 @@
                 (= h 'at) (if (>= (count e) 3)
                             (str (expr-text* a 8) "@" (if (integer? b) (str b) (name-text b))
                                  (when (= 4 (count e)) (str "(" (str/join "," (map expr-text (nth e 3))) ")")))
-                            (str "@" (name-text a)))
+                            (str "@" (if (integer? a) (str a) (name-text a))))
                 (= h 'pct) (str "%" (name-text a) (when (= 3 (count e)) (str "(" (expr-text b) ")")))
                 (= 2 (count e))
                 (let [o (case h - "-" + "+" bnot "~" lnot "!")
@@ -227,6 +234,9 @@
 (def raw-text-directives #{"arch" "arch_extension" "cpu" "fpu"})
 ;; the directives printed as text: raw-directives, and an architecture's own (bound by arbace.repr.asm for arm64)
 (def ^:dynamic *raw* raw-directives)
+;; the directives an architecture reads and prints as its instructions are (RISC-V's `.insn`, RV1): its reader and printer take
+;; the item, (asm/NAME ...), bound by arbace.repr.asm (read-items' option :dirs)
+(def ^:dynamic *arch-dirs* #{})
 ;; the blocks whose body is text, their nesting and end
 (def blocks {"macro" [#{"macro"} #{"endm" "endmacro"}]
              "rept" [#{"rept" "rep" "irp" "irpc" "irpw"} #{"endr"}]
@@ -401,7 +411,7 @@
                             (recur (conj! out [(list 'asm/label (list 'sym (subs src (int (lex/start t)) (int (lex/end (tok ts (+ i 2)))))))
                                                (lex/start t) (lex/end (tok ts (+ i 3)))])
                                    (+ i 4))
-                            (and (a64?) (lex/punct? t "$") c (= :ident (lex/kind c)) (not (lex/ws? c))
+                            (and (dollar-label?) (lex/punct? t "$") c (= :ident (lex/kind c)) (not (lex/ws? c))
                                  (lex/punct? (tok ts (+ i 2)) ":"))
                             (recur (conj! out [(list 'asm/label (sym-form (str "$" (lex/value c)))) (lex/start t) (lex/end (tok ts (+ i 2)))])
                                    (+ i 3))
@@ -457,13 +467,18 @@
             (and (= :ident (lex/kind t)) (.startsWith ^String (lex/value t) "."))
             (let [d (dir-name t)
                   head (str/trim (raw-of src ts (inc i)))]
-              (if-let [[nest ends] (blocks d)]
-                (let [body-start (lex/end (peek ts))
+              (cond
+                ((or (:dirs opts) #{}) d)
+                (vector (long next) (conj! out [(insn ts i) (lex/start t) (lex/end (peek ts))]))
+                (blocks d)
+                (let [[nest ends] (blocks d)
+                      body-start (lex/end (peek ts))
                       [et] (block-end src (long next) nest ends)
                       body (subs src (int body-start) (int (lex/start et)))]
                   (when (= d "macro")
                     (let [m (first (str/split head #"[\s,]+"))] (swap! state update :macros conj m)))
                   (vector (long (lex/end et)) (conj! out [(list (symbol "asm" d) head body (dir-name et)) (lex/start t) (lex/end et)])))
+                :else
                 (let [form (if (raw d)
                              (if (= "" head) (list (symbol "asm" d)) (list (symbol "asm" d) head))
                              (if (re-matches #"[A-Za-z_][A-Za-z0-9_.$]*" d)
@@ -519,7 +534,7 @@
                               (str (name-text (second f)) (when a (if (.startsWith ^String a "(") a (str " " a)))))
       (= h 'asm/unread) (second f)
       (= h 'asm/reg-alias) (str (name-text (second f)) " .req " (subs (args-text (nnext f)) (min 1 (count (args-text (nnext f))))))
-      (and (symbol? h) (= "asm" (namespace h)))
+      (and (symbol? h) (= "asm" (namespace h)) (not (*arch-dirs* (name h))))
       (let [d (name h)]
         (cond
           (blocks d) (let [[_ head body end] f] (str "." d (when (seq head) (str " " head)) body "." end))
