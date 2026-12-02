@@ -308,7 +308,7 @@
                  (let [[kind x y] rf
                        [sfi ssi] (if (= kind :local) [x y]
                                      (let [g ((:gsym L) x)]
-                                       (when (and (= :defined (:state g)) (not (:defsym g))) [(:file g) (:index (:sym g))])))
+                                       (when (and (= :defined (:state g)) (not (:defsym g)) (not (:script g))) [(:file g) (:index (:sym g))])))
                        s (when sfi (nth (:symbols (nth objs sfi)) ssi))
                        sh (when s (long (:shndx s)))]
                    (if (and s (not= elf/STT_SECTION (:type s)) (contains? (:secs st) [sfi sh]))
@@ -471,6 +471,13 @@
   [inputs opts]
   (binding [link/*arch* (cond-> link/riscv64 (:max-page opts) (assoc :max-page (:max-page opts)))]
     (let [opts (or opts {})
+          ;; a script: -T's files (their texts in :script-texts) and an input that is not ELF (lld reads it as a script)
+          elf? (fn [b] (or (map? b) (and (>= (alength ^bytes b) 4) (= 0x7f (aget ^bytes b 0)) (= (int \E) (aget ^bytes b 1)))))
+          texts (concat (:script-texts opts) (for [[_ b] inputs :when (not (elf? b))] (String. ^bytes b "ISO-8859-1")))
+          inputs (vec (filter (fn [[_ b]] (elf? b)) inputs))
+          opts (if (seq texts)
+                 (assoc opts :script (reduce (fn [a b] (merge-with into a b)) {:sections [] :assigns []} (map link/parse-script texts)))
+                 opts)
           read1 (fn [[p b]] (try (prepare (if (map? b) b (elf/read-object b)) (:no-relax opts)) (catch Exception _ nil)))
           objs (mapv read1 inputs)]
       (if (some nil? objs)
@@ -480,6 +487,9 @@
               ;; GNU properties (.note.gnu.property: Zicfilp, Zicfiss) are not merged yet
               _ (when (some (fn [o] (some #(= ".note.gnu.property" (:name %)) (:sections o))) objs)
                   (throw (ex-info ".note.gnu.property (Zicfilp/Zicfiss) not merged" {:link/unsupported :gnu-property})))
+              ;; an IFUNC (STT_GNU_IFUNC: the IPLT and IRELATIVE) is not built
+              _ (when (some (fn [o] (some #(= 10 (long (:type %))) (:symbols o))) objs)
+                  (throw (ex-info "STT_GNU_IFUNC (the IPLT) not built" {:link/unsupported :ifunc})))
               _ (when (some (fn [o] (some #(= ".note.GNU-split-stack" (:name %)) (:sections o))) objs)
                   (throw (ex-info "target doesn't support split stacks" {:link/error "target doesn't support split stacks"})))
               secs (into {} (for [[fi o] (map-indexed vector objs)
@@ -556,7 +566,8 @@
               (= a "-soname") (two m)
               (re-matches #"-soname=.*" a) (one m)
               (= a "-r") (uns :relocatable)
-              (= a "-T") (uns :linker-script)
+              (#{"-T" "--script"} a) (two (update-in m [:opts :script-files] (fnil conj []) b))
+              (re-matches #"--script=.*" a) (one (update-in m [:opts :script-files] (fnil conj []) (subs a 9)))
               (= a "--emit-relocs") (uns :emit-relocs)
               (= a "--gc-sections") (uns :gc-sections)
               (str/starts-with? a "--wrap") (uns :wrap)
@@ -579,7 +590,8 @@
   (let [m (parse-args args)]
     (if (:unsupported m)
       m
-      (link (vec (for [p (:inputs m)] [p (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String p)))])) (:opts m)))))
+      (link (vec (for [p (:inputs m)] [p (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String p)))]))
+            (cond-> (:opts m) (:script-files (:opts m)) (assoc :script-texts (mapv slurp (:script-files (:opts m)))))))))
 
 (defn -main
   "link ARGS...: ld.lld's command line (-o OUT among them); the executable written, else the error (exit 1)."

@@ -229,6 +229,94 @@
                 :else t)])))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; a linker script's subset (ScriptParser: SECTIONS with output sections, their addresses, input section descriptions and
+;; symbol assignments; assignments outside SECTIONS; expressions of numbers, symbols, `.`, + - * / and parentheses; RV6)
+
+(defn- script-tokens [^String text]
+  (let [t (-> text (str/replace #"(?s)/\*.*?\*/" " ") (str/replace #"(?m)#.*$" " "))]
+    (vec (re-seq #"0[xX][0-9a-fA-F]+|[0-9]+[KM]?|[A-Za-z_.$*][A-Za-z0-9_.$*]*|[{}();:=+\-*/,]" t))))
+
+(defn- parse-expr
+  "An expression from the tokens at `i`: [AST NEXT]; AST a number, :dot, [:sym NAME] or [OP A B]."
+  [ts i]
+  (letfn [(prim [i]
+            (let [x (nth ts i)]
+              (cond (= x "(") (let [[e j] (sum (inc i))] [e (inc j)])
+                    (= x "-") (let [[e j] (prim (inc i))] [[:- 0 e] j])
+                    (= x ".") [:dot (inc i)]
+                    (re-matches #"0[xX][0-9a-fA-F]+" x) [(Long/parseUnsignedLong (subs x 2) 16) (inc i)]
+                    (re-matches #"[0-9]+[KM]?" x) [(* (Long/parseLong (str/replace x #"[KM]$" "")) (cond (str/ends-with? x "K") 1024 (str/ends-with? x "M") 1048576 :else 1)) (inc i)]
+                    :else [[:sym x] (inc i)])))
+          (prod [i] (loop [[a j] (prim i)]
+                      (if (#{"*" "/"} (nth ts j nil)) (let [[b k] (prim (inc j))] (recur [[(keyword (nth ts j)) a b] k])) [a j])))
+          (sum [i] (loop [[a j] (prod i)]
+                     (if (#{"+" "-"} (nth ts j nil)) (let [[b k] (prod (inc j))] (recur [[(keyword (nth ts j)) a b] k])) [a j])))]
+    (sum i)))
+
+(defn eval-expr
+  "An expression's value, `dot` the location counter, `sym` a symbol's value by name."
+  [e ^long dot sym]
+  (cond (number? e) (long e)
+        (= :dot e) dot
+        (= :sym (first e)) (long (sym (second e)))
+        :else (let [[op a b] e a (long (eval-expr a dot sym)) b (long (eval-expr b dot sym))]
+                (case op :+ (+ a b) :- (- a b) :* (* a b) :/ (quot a b)))))
+
+(defn parse-script
+  "The script's text: {:sections [{:name :addr AST :cmds [[:in [PATTERN...]] [:assign NAME AST]...]}] :assigns [[NAME AST]...]},
+  or throws :link/unsupported :linker-script for what the subset does not take."
+  [^String text]
+  (let [ts (script-tokens text)
+        n (count ts)
+        uns (fn [what] (throw (ex-info (str "linker script: " what) {:link/unsupported :linker-script})))]
+    (loop [i 0 m {:sections [] :assigns []}]
+      (if (>= i n)
+        m
+        (let [x (nth ts i)]
+          (cond
+            (= x ";") (recur (inc i) m)
+            (= x "SECTIONS")
+            (do (when-not (= "{" (nth ts (inc i) nil)) (uns "SECTIONS without {"))
+                (let [[secs j] (loop [j (+ i 2) secs []]
+                                 (let [y (nth ts j nil)]
+                                   (cond
+                                     (nil? y) (uns "unterminated SECTIONS")
+                                     (= y "}") [secs (inc j)]
+                                     (= y ";") (recur (inc j) secs)
+                                     (= "=" (nth ts (inc j) nil))
+                                     (let [[e k] (parse-expr ts (+ j 2))] (recur k (conj secs {:assign [y e]})))
+                                     :else
+                                     (let [[addr k] (if (= ":" (nth ts (inc j) nil)) [nil (inc j)] (let [[e k] (parse-expr ts (inc j))] [e k]))
+                                           _ (when-not (and (= ":" (nth ts k nil)) (= "{" (nth ts (inc k) nil))) (uns (str "output section " y)))
+                                           [cmds k] (loop [k (+ k 2) cmds []]
+                                                      (let [z (nth ts k nil)]
+                                                        (cond
+                                                          (nil? z) (uns "unterminated output section")
+                                                          (= z "}") [cmds (inc k)]
+                                                          (= z ";") (recur (inc k) cmds)
+                                                          (and (= "(" (nth ts (inc k) nil)) (#{"*" "KEEP"} z))
+                                                          (let [[pats k2] (loop [k2 (+ k 2) ps []]
+                                                                            (let [q (nth ts k2 nil)]
+                                                                              (cond (nil? q) (uns "unterminated pattern")
+                                                                                    (= q ")") [ps (inc k2)]
+                                                                                    (= q "*") (if (= "(" (nth ts (inc k2) nil))
+                                                                                                (let [[p2 k3] (loop [k3 (+ k2 2) p2 []] (if (= ")" (nth ts k3)) [p2 (inc k3)] (recur (inc k3) (conj p2 (nth ts k3)))))] [(into ps p2) (inc k3)])
+                                                                                                (recur (inc k2) (conj ps q)))
+                                                                                    :else (recur (inc k2) (conj ps q)))))]
+                                                            (recur k2 (conj cmds [:in pats])))
+                                                          (= "=" (nth ts (inc k) nil))
+                                                          (let [[e k2] (parse-expr ts (+ k 2))] (recur k2 (conj cmds [:assign z e])))
+                                                          :else (uns (str "command " z)))))]
+                                       (recur k (conj secs {:name y :addr addr :cmds cmds}))))))]
+                  (recur j (-> m (update :sections into (remove :assign secs))
+                               (update :assigns into (keep :assign secs))))))
+            (= "=" (nth ts (inc i) nil)) (let [[e j] (parse-expr ts (+ i 2))] (recur j (update m :assigns conj [x e])))
+            :else (uns (str "command " x))))))))
+
+(defn- glob? [^String p ^String s]
+  (boolean (re-matches (re-pattern (str/join ".*" (map #(java.util.regex.Pattern/quote %) (str/split p #"\*" -1)))) s)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; the link
 
 (defn- sec-of [files ^long fi ^long i] (nth (:sections (:o (nth files fi))) i))
@@ -236,7 +324,7 @@
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...): {:bytes BYTES} (and :layout with the option :layout), or {:error MESSAGE}, or
   {:unsupported CLASS :what TEXT}."
-  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code] :or {entry "_start"}}]]
+  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script] :or {entry "_start"}}]]
   (try
     (let [image-base (:image-base *arch*) max-page (:max-page *arch*) common-page (:common-page *arch*)
           aarch64? (= 183 (:machine *arch*))
@@ -268,6 +356,17 @@
                                :sym {:name n :bind elf/STB_GLOBAL :type (if (and old (= :defined (:state old))) (:type (:sym old)) elf/STT_NOTYPE)
                                      :other 0 :shndx elf/SHN_ABS :value 0 :size 0}
                                :size 0 :align 0 :vis (if old (:vis old) 0) :name n})))
+          ;; a script's assignments: defined symbols, their values the layout's (script-vals)
+          script-assigns (when script (concat (for [sec (:sections script) [k nm e] (:cmds sec) :when (= k :assign)] [nm e (:name sec)])
+                                              (for [[nm e] (:assigns script)] [nm e nil])))
+          _ (doseq [[n _ osn] script-assigns]
+              (let [old (.get table n)]
+                (.put table n {:state :defined :script (or osn :abs) :weak false :file (if old (:file old) 0)
+                               :sym {:name n :bind elf/STB_GLOBAL :type elf/STT_NOTYPE :other 0 :shndx elf/SHN_ABS :value 0 :size 0}
+                               :size 0 :align 0 :vis (if old (:vis old) 0) :name n})))
+          script-vals (java.util.HashMap.)
+          script-target (fn [^String nm] (when script (some (fn [sec] (when (some (fn [[k pats]] (and (= k :in) (some #(glob? % nm) pats))) (:cmds sec)) (:name sec)))
+                                                         (:sections script))))
           gsym (fn [n] (.get ^java.util.LinkedHashMap table n))
           ;; the input sections into output sections, in creation order
           osecs (java.util.LinkedHashMap.)
@@ -284,6 +383,8 @@
                                         (update :align max (long (max 1 (long (:align s)))))
                                         (assoc :entsize (if (or (nil? (:entsize m)) (= (:entsize m) (:entsize s))) (:entsize s) 0)))))))
           eh-inputs (java.util.ArrayList.)
+          ;; a script's output sections first, in its order (NOBITS until an input says otherwise)
+          _ (doseq [sec (:sections script)] (osec! (:name sec) elf/SHT_NOBITS 0))
           ;; RISC-V's .riscv.attributes: one section merged from them all, at the first one's place (mergeRISCVAttributesSections)
           rv-attrs (when riscv?
                      (let [ss (for [f files [i s] (map-indexed vector (:sections (:o f))) :when (and (live? (:idx f) i) (= 0x70000003 (long (:type s))))]
@@ -300,10 +401,11 @@
                   (and (= ".eh_frame" (:name s)) (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
                   (.add eh-inputs [(:idx f) i])
                   :else
-                  (let [o (osec! n (:type s) (:flags s))]
+                  (let [n (or (script-target (:name s)) n)
+                        o (osec! n (:type s) (:flags s))]
                     (when (and (not (zero? (bit-and (long (:flags s)) SHF_MERGE))) (seq (get (:relocs f) i)))
                       (unsupported :merge-relocs (str (:name s) ": relocations in a mergeable section")))
-                    (add-item! o {:kind :isec :key [(:idx f) i]} s)))))
+                    (add-item! o {:kind :isec :key [(:idx f) i] :sname (:name s)} s)))))
           ;; commons: a BSS section of each, in the symbol table's order
           _ (doseq [[n g] table :when (= :common (:state g))]
               (add-item! (osec! ".bss" elf/SHT_NOBITS 0) {:kind :common :name n}
@@ -370,7 +472,7 @@
           ;; RISC-V's .got starts with its header's entry (gotHeaderEntriesNum 1: _DYNAMIC's address, 0 here)
           got-header (if riscv? 1 0)
           _ (when (or (pos? (.size got)) (contains? @flags :got))
-              (add-item! (osec! ".got" elf/SHT_PROGBITS 0) {:kind :got} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
+              (add-item! (osec! (or (script-target ".got") ".got") elf/SHT_PROGBITS 0) {:kind :got :sname ".got"} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
           _ (when (contains? @flags :gotplt)
               (add-item! (osec! ".got.plt" elf/SHT_PROGBITS 0) {:kind :gotplt} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
           ;; .eh_frame: CIEs deduplicated by contents and personality, the FDEs of dead functions dropped
@@ -411,8 +513,31 @@
           _ (when eh (add-item! (osec! ".eh_frame" elf/SHT_PROGBITS 0) {:kind :eh}
                                 {:type elf/SHT_PROGBITS :flags elf/SHF_ALLOC :align (:align eh) :entsize 0}))
           _ (add-item! (osec! ".relro_padding" elf/SHT_NOBITS 0) {:kind :relro-pad} {:type elf/SHT_NOBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 1 :entsize 0})
-          ;; the order: lld's rank, stably
-          order0 (vec (sort-by #(rank % starts) (map deref (vals osecs))))
+          ;; a script's output sections: their items in the order of their commands (the inputs a description selects, then the
+          ;; assignments where they stand), an orphan of the same name after them; an output section left empty removed
+          _ (doseq [sec (:sections script) :let [o (.get osecs (:name sec))]]
+              (let [its (:items @o)
+                    used (java.util.HashSet.)
+                    out (vec (concat (mapcat (fn [[k a b]]
+                                               (if (= k :assign)
+                                                 [{:kind :assign :name a :expr b}]
+                                                 (doall (for [it its :when (and (not (.contains used it)) (:sname it) (some #(glob? % (:sname it)) a))]
+                                                          (do (.add used it) it)))))
+                                             (:cmds sec))
+                                     (remove #(.contains used %) its)))]
+                (if (empty? out) (.remove osecs (:name sec)) (vswap! o assoc :items out))))
+          ;; the order: lld's rank, stably (with a script, its sections in its order, each orphan after the last of them whose rank
+          ;; is not greater, else first; findOrphanPos's proximity, simply)
+          order0 (let [all (vec (sort-by #(rank % starts) (map deref (vals osecs))))]
+                   (if-not script
+                     all
+                     (let [snames (set (map :name (:sections script)))]
+                       (reduce (fn [acc o]
+                                 (let [r (rank o starts)
+                                       k (last (keep-indexed (fn [i x] (when (<= (long (rank x starts)) (long r)) i)) acc))]
+                                   (if k (vec (concat (subvec acc 0 (inc (long k))) [o] (subvec acc (inc (long k))))) (vec (cons o acc)))))
+                               (vec (for [sec (:sections script) :let [o (.get osecs (:name sec))] :when o] @o))
+                               (remove #(snames (:name %)) all)))))
           ;; .relro_padding only after a RELRO section that has a PT_LOAD
           order (let [seen-relro (volatile! false)]
                   (vec (for [o order0
@@ -475,6 +600,7 @@
                                                 (+ base (.size o)))
                                        :eh (let [p (align-up at (long (:align eh)))] (vreset! eh-off [n p]) (.add parts [p (:bytes eh)]) (+ p (alength ^bytes (:bytes eh))))
                                        :rvattr (do (.add parts [at rv-attrs]) (+ at (alength ^bytes rv-attrs)))
+                                       :assign (do (.put script-vals [:off (:name it)] [n at (:expr it)]) at)
                                        :got (let [p (align-up at 8)] (vreset! got-off [n p]) (+ p (* 8 (+ got-header (.size got)))))
                                        :gotplt (let [p (align-up at 8)] (vreset! gotplt-off [n p]) (+ p 24))
                                        :relro-pad at))
@@ -486,7 +612,7 @@
           tbss? (fn [o] (and (= (:type o) elf/SHT_NOBITS) (not (zero? (bit-and (long (:flags o)) elf/SHF_TLS)))))
           pflags (fn [o] (bit-or PF_R (if (zero? (bit-and (long (:flags o)) elf/SHF_WRITE)) 0 PF_W)
                                  (if (zero? (bit-and (long (:flags o)) elf/SHF_EXECINSTR)) 0 PF_X)))
-          loads (let [acc (java.util.ArrayList.) cur (volatile! {:flags PF_R :secs [:headers] :last-nobits false})
+          loads (let [acc (java.util.ArrayList.) cur (volatile! {:flags PF_R :secs (if script [] [:headers]) :last-nobits false})
                       relro-end (let [v (volatile! nil) active (volatile! false)]
                                   (doseq [o order :when (and (alloc? o) (not (tbss? o)))]
                                     (if (relro? o) (vreset! active true) (when (and @active (nil? @v)) (vreset! v (:name o)) (vreset! active false))))
@@ -501,18 +627,33 @@
                   (vec acc))
           tls-secs (vec (for [o order :when (and (alloc? o) (not (zero? (bit-and (long (:flags o)) elf/SHF_TLS))))] (:name o)))
           relro-secs (vec (for [o order :when (and (alloc? o) (not (tbss? o)) (relro? o))] (:name o)))
-          nphdr (+ 1 (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1 (if rv-attrs 1 0))
+          nphdr (+ (if script 0 1) (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1 (if rv-attrs 1 0))
           hdr-size (+ 64 (* 56 nphdr))
           first-of (into {} (for [l loads :let [s (first (:secs l))] :when (string? s)] [s l]))
           tls-first (first tls-secs)
           tls-align (reduce max 1 (for [o order :when (some #{(:name o)} tls-secs)] (long (:align o))))
           ;; the addresses (assignAddresses, fixSectionAlignments)
           addr (java.util.HashMap.)
-          _ (loop [os order dot (+ image-base hdr-size)]
+          ;; (a script's expressions: a symbol's value from the sections placed so far)
+          early-va (fn [nm]
+                     (if (.containsKey script-vals nm)
+                       (.get script-vals nm)
+                       (let [g (gsym nm) s (:sym g) sh (when s (long (:shndx s)))]
+                         (cond (nil? g) (fail (str "symbol not found: " nm))
+                               (and (= :defined (:state g)) (= sh elf/SHN_ABS) (not (:script g)) (not (:defsym g))) (long (:value s))
+                               (and (= :defined (:state g)) (not (:script g)) (not (:defsym g)) (< 0 (long sh) 0xff00))
+                               (let [[on p] (.get place [(:file g) sh])]
+                                 (if (and on (.containsKey addr on) (not (instance? java.util.TreeMap p)))
+                                   (+ (long (.get addr on)) (long p) (long (:value s)))
+                                   (unsupported :linker-script (str "symbol not yet placed in a script's expression: " nm))))
+                               :else (unsupported :linker-script (str "symbol in a script's expression not taken: " nm))))))
+          _ (loop [os order dot (if script 0 (+ image-base hdr-size))]
               (when-let [o (first os)]
                 (if (not (alloc? o))
                   (do (.put addr (:name o) 0) (recur (rest os) dot))
-                  (let [dot (cond (contains? starts (:name o)) (long (starts (:name o)))
+                  (let [saddr (when script (:addr (first (filter #(= (:name o) (:name %)) (:sections script)))))
+                        dot (cond saddr (long (eval-expr saddr dot early-va))
+                                  (contains? starts (:name o)) (long (starts (:name o)))
                                   (and (first-of (:name o)) (= (:name o) tls-first))
                                   (+ (align-up dot max-page) (align-up (rem dot max-page) tls-align))
                                   ;; -z separate-code: a transition between executable and other segments on a page of its own
@@ -520,12 +661,19 @@
                                        (let [l (first-of (:name o)) k (.indexOf ^java.util.List loads l)]
                                          (and (pos? k) (not= (bit-and (long (:flags (nth loads (dec k)))) PF_X) (bit-and (long (:flags l)) PF_X)))))
                                   (align-up dot max-page)
-                                  (first-of (:name o)) (+ (align-up dot max-page) (rem dot max-page))
+                                  ;; (fixSectionAlignments: not with a script's SECTIONS)
+                                  (and (first-of (:name o)) (not script)) (+ (align-up dot max-page) (rem dot max-page))
                                   :else dot)
-                        a (align-up dot (long (:align o)))
+                        a (if saddr dot (align-up dot (long (:align o))))
                         size (if (= ".relro_padding" (:name o)) (- (align-up a common-page) a) (long (:size o)))]
                     (.put addr (:name o) a)
+                    ;; the assignments of this output section, at their places
+                    (doseq [it (:items o) :when (= :assign (:kind it))]
+                      (let [[_ at e] (.get script-vals [:off (:name it)])]
+                        (.put script-vals (:name it) (eval-expr e (+ a (long at)) early-va))))
                     (recur (rest os) (if (tbss? o) dot (+ a size)))))))
+          ;; a script's assignments outside SECTIONS
+          _ (doseq [[nm e osn] script-assigns :when (nil? osn)] (.put script-vals nm (eval-expr e 0 early-va)))
           order (vec (for [o order] (if (= ".relro_padding" (:name o)) (assoc o :size (- (align-up (long (.get addr ".relro_padding")) common-page) (long (.get addr ".relro_padding")))) o)))
           by-name (into {} (map (juxt :name identity) order))
           ;; the empty PT_LOADs removed (removeEmptyPTLoad)
@@ -606,11 +754,13 @@
                                :else (sec-va a shndx (:value s) false)))
                        (let [g (gsym a)]
                          (case (:state g)
-                           :defined (if-let [e (:defsym g)]
+                           :defined (if-let [e (or (:defsym g) (when (:script g) :script))]
+                                      (if (= e :script)
+                                        (long (.get script-vals a))
                                       (reduce + 0 (for [[sg t] (defsym-terms e)]
                                                     (* (long sg) (long (if (string? t)
                                                                          (if (gsym t) (sym-va [:global t] 0) (fail (str "--defsym:1: symbol not found: " t)))
-                                                                         t)))))
+                                                                         t))))))
                                     (let [s (:sym g) shndx (long (:shndx s))]
                                       (cond (= shndx elf/SHN_ABS) (long (:value s))
                                             ;; a TLS symbol's address is its offset in the TLS segment (getSymVA)
@@ -833,6 +983,8 @@
                                                                   (reverse order))
                                                             elf/SHN_ABS)
                                                         madev internal]
+                                            (:script g)
+                                            [(if (and (string? (:script g)) (shidx (:script g))) (long (shidx (:script g))) elf/SHN_ABS) (sym-va [:global n] 0) (:file g)]
                                             (:defsym g)
                                             (let [base (first (filter string? (map second (defsym-terms (:defsym g)))))
                                                   bg (when base (gsym base))
@@ -889,7 +1041,7 @@
                   [type flags off a (- (+ (long (.get offset (:name z))) (if (= elf/SHT_NOBITS (:type z)) 0 (long (:size z)))) off)
                    (- (+ (long (.get addr (:name z))) (long (:size z))) a) align]))
           phdrs (vec (concat
-                      [[PT_PHDR PF_R 64 (+ image-base 64) (* 56 nphdr) (* 56 nphdr) 8]]
+                      (when-not script [[PT_PHDR PF_R 64 (+ image-base 64) (* 56 nphdr) (* 56 nphdr) 8]])
                       (for [l loads]
                         (let [ss (filter string? (:secs l))]
                           (if (keyword? (first (:secs l)))
