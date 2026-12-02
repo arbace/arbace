@@ -707,6 +707,13 @@ repr-asm-table-check-arm64: ## the committed A64 tables equal to a fresh generat
 	bin/repr-asm --arch arm64 table check
 repr-asm-table-oracle-arm64: ## the oracle tier's, by hand: the LLVM table's instructions, AsmStrings and encodings against the host's llvm-tblgen 23.1.5 (bin/repr-asm --arch arm64 table oracle)
 	bin/repr-asm --arch arm64 table oracle
+.PHONY: repr-asm-table-riscv64 repr-asm-table-check-riscv64 repr-asm-table-oracle-riscv64
+repr-asm-table-riscv64: ## RV2: the riscv64 table regenerated, LLVM's RISCV.td records by Arbace's TableGen (bin/repr-asm --arch riscv64 table gen)
+	bin/repr-asm --arch riscv64 table gen
+repr-asm-table-check-riscv64: ## the committed riscv64 table equal to a fresh generation from llvm-project 23.1.5's RISC-V .td (bin/repr-asm --arch riscv64 table check)
+	bin/repr-asm --arch riscv64 table check
+repr-asm-table-oracle-riscv64: ## the oracle tier's, by hand: the riscv64 table's instructions, pseudo-instructions, aliases, compress patterns, extensions, ... against the host's llvm-tblgen (bin/repr-asm --arch riscv64 table oracle)
+	bin/repr-asm --arch riscv64 table oracle
 repr-asm-encode-check-arm64: ## AR2's encode check: MC/AArch64's stated encodings, CHECK texts and error lines against test/asm/encode-results-arm64.edn, its classes and controls (bin/repr-asm --arch arm64 encode-check [CORPUS...]; CORPORA=...)
 	bin/repr-asm --arch arm64 encode-check $(CORPORA)
 repr-asm-encode-record-arm64: ## AR2's encode check recorded into test/asm/encode-results-arm64.edn (bin/repr-asm --arch arm64 encode-check --record)

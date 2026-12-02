@@ -1,0 +1,262 @@
+(ns asm.table-oracle-riscv64
+  "The oracle tier's check of riscv64's LLVM table (bin/repr-asm --arch riscv64 table oracle; RV2, by hand; doc/asm/RISCV64-SURVEY.md,
+  \"As built: RV2\"): the host's llvm-tblgen 23.1.6 prints RISCV.td's records (-print-records, about 10 s and 0.7 GiB); this reads
+  that text line by line and compares asm/riscv64/table.edn with it, kind by kind:
+  - :insns: every instruction the assembler can match and encode there (an Instruction, Namespace RISCV, isPseudo and isCodeGenOnly
+    0, an AsmString) is in the table and no other, each with the same AsmString, operands, predicates, constraints, size, decoder
+    namespace and method, flags, and encoding (Inst's fixed bits and each bit an operand field's, by field and bit);
+  - :pseudos: the assembler's pseudo-instructions (isPseudo 1, isCodeGenOnly 0, an AsmString), the same way without an encoding;
+  - :aliases and :compress: every InstAlias and CompressPat (anonymous records, so compared as multisets of their content: the
+    AsmString, the result dag, predicates and priority; the input and output dags, predicates and isCompressOnly), each operand's
+    kind :reg exactly when llvm-tblgen's value is a Register;
+  - :extensions, :features and :profiles by record name (every field the table keeps); :preds (AssemblerCondDag, PredicateName);
+    :regs (AsmName, HWEncoding, AltNames); :sysregs (as a multiset).
+  Any difference fails; the first 40 are printed."
+  (:require [arbace.string :as str]))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; llvm-tblgen's printed values
+
+(defn- parse-value
+  "A value of -print-records' text from position `i`: [VALUE NEXT]. VALUE: a string (string, code, and a record's or other
+  identifier's name), a long (int, and bits without an unset bit), nil (`?`, bits with one), a vector (a list; a dag, [OP [VALUE
+  NAME] ...], as arbace.asm.riscv64.gen's `show` gives it: the caller knows which), {:bits [ENTRY ...]} (bits with an operand
+  field's bit, bit 0 first: 0, 1, nil, [FIELD BIT])."
+  [^String s i]
+  (let [n (count s)
+        ws (fn [i] (loop [i i] (if (and (< i n) (= \space (.charAt s (int i)))) (recur (inc i)) i)))
+        idch? (fn [c] (or (Character/isLetterOrDigit (char c)) (#{\_ \. \:} c)))
+        i (ws i)
+        c (.charAt s (int i))]
+    (cond
+      (= c \") (let [j (.indexOf s "\"" (int (inc i)))] [(subs s (inc i) j) (inc j)])
+      (and (= c \[) (< (inc i) n) (= \{ (.charAt s (int (inc i))))) (let [j (.indexOf s "}]" (int (+ i 2)))] [(subs s (+ i 2) j) (+ j 2)])
+      (= c \?) [nil (inc i)]
+      (= c \[) (loop [i (ws (inc i)) out []]
+                 (if (= \] (.charAt s (int i)))
+                   [out (inc i)]
+                   (let [[v j] (parse-value s i) j (ws j)]
+                     (if (= \, (.charAt s (int j))) (recur (ws (inc j)) (conj out v)) (recur j (conj out v))))))
+      (= c \{) (loop [i (ws (inc i)) out []]
+                 (if (= \} (.charAt s (int i)))
+                   (let [bs (vec (reverse out))]
+                     [(cond (every? #{0 1} bs) (reduce (fn [a [k b]] (if (= b 1) (bit-or a (bit-shift-left 1 k)) a)) 0 (map-indexed vector bs))
+                            (every? #(or (#{0 1} %) (nil? %)) bs) nil
+                            :else {:bits bs})
+                      (inc i)])
+                   (let [j (loop [j i] (if (#{\, \}} (.charAt s (int j))) j (recur (inc j))))
+                         t (str/trim (subs s i j))
+                         b (cond (= t "0") 0 (= t "1") 1 (= t "?") nil
+                                 :else (if-let [[_ fl k] (re-matches #"(\w+)\{(\d+)\}" t)] [fl (Long/parseLong k)] [t 0]))
+                         j (if (= \, (.charAt s (int j))) (ws (inc j)) j)]
+                     (recur j (conj out b)))))
+      (= c \() (let [[op j] (parse-value s (inc i))]
+                 (loop [i (ws j) out [op]]
+                   (if (= \) (.charAt s (int i)))
+                     [out (inc i)]
+                     (let [[v j] (if (= \$ (.charAt s (int i))) [nil i] (parse-value s i))
+                           [nm j] (cond (and (< j n) (= \: (.charAt s (int j))) (= \$ (.charAt s (int (inc j)))))
+                                        (let [k (loop [k (+ j 2)] (if (and (< k n) (idch? (.charAt s (int k))) (not= \: (.charAt s (int k)))) (recur (inc k)) k))]
+                                          [(subs s (+ j 2) k) k])
+                                        (= \$ (.charAt s (int j)))
+                                        (let [k (loop [k (inc j)] (if (and (< k n) (idch? (.charAt s (int k))) (not= \: (.charAt s (int k)))) (recur (inc k)) k))]
+                                          [(subs s (inc j) k) k])
+                                        :else [nil j])
+                           j (ws j)
+                           j (if (= \, (.charAt s (int j))) (ws (inc j)) j)]
+                       (recur j (conj out [v nm]))))))
+      (or (Character/isDigit c) (= c \-)) (let [j (loop [j (inc i)] (if (and (< j n) (Character/isDigit (.charAt s (int j)))) (recur (inc j)) j))]
+                                            [(Long/parseLong (subs s i j)) j])
+      :else (let [j (loop [j i] (if (and (< j n) (idch? (.charAt s (int j))) (not (and (= \: (.charAt s (int j))) (< (inc j) n) (= \$ (.charAt s (int (inc j)))))))
+                                  (recur (inc j)) j))]
+              [(subs s i j) j]))))
+
+(defn- value [s] (first (parse-value s 0)))
+
+(def wanted
+  #{"Inst" "AsmString" "isPseudo" "isCodeGenOnly" "Namespace" "OutOperandList" "InOperandList" "Predicates" "Constraints"
+    "DecoderNamespace" "DecoderMethod" "Size" "isAsmParserOnly" "AsmMatchConverter" "ResultInst" "EmitPriority" "AsmVariantName"
+    "UseInstAsmMatchConverter" "Input" "Output" "isCompressOnly" "Name" "Desc" "MajorVersion" "MinorVersion" "Implies"
+    "Experimental" "FieldName" "Value" "GroupID" "BitPos" "Encoding" "FeaturesRequired" "isRV32Only" "isAltName"
+    "isDeprecatedName" "AssemblerCondDag" "PredicateName" "AssemblerMatcherPredicate" "AsmName" "HWEncoding" "AltNames"})
+
+(defn records
+  "[[NAME SUPERS {FIELD TEXT}] ...] of records.txt's defs (after its Defs line), the fields of `wanted` as their text."
+  [^String path]
+  (with-open [r (java.io.BufferedReader. (java.io.FileReader. path))]
+    (loop [defs? false cur nil out (transient [])]
+      (let [l (.readLine r)]
+        (cond
+          (nil? l) (persistent! (if cur (conj! out cur) out))
+          (not defs?) (recur (str/starts-with? l "------------- Defs") nil out)
+          :else
+          (if-let [[_ n sup] (re-matches #"def (\S+) \{(?:\t// (.*))?" l)]
+            (recur true [n (set (when sup (str/split (str/trim sup) #" "))) {}] (if cur (conj! out cur) out))
+            (if-let [[_ f v] (and cur (re-matches #"  (?:field )?\S+ (\w+) = (.*);" l))]
+              (recur true (if (wanted f) (update cur 2 assoc f v) cur) out)
+              (recur true cur out))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the comparison
+
+(defn- encoding [bits]
+  (let [n (count bits)
+        mask (reduce (fn [m i] (if (integer? (nth bits i)) (bit-or m (bit-shift-left 1 i)) m)) 0 (range n))
+        value (reduce (fn [m i] (if (= 1 (nth bits i)) (bit-or m (bit-shift-left 1 i)) m)) 0 (range n))
+        runs (reduce (fn [acc i]
+                       (let [b (nth bits i)]
+                         (if (vector? b)
+                           (let [[fl fb] b [pf plo pilo pw :as prev] (peek acc)]
+                             (if (and prev (= pf fl) (= (+ plo pw) fb) (= (+ pilo pw) i))
+                               (conj (pop acc) [pf plo pilo (inc pw)])
+                               (conj acc [fl fb i 1])))
+                           acc)))
+                     [] (range n))]
+    [mask value runs]))
+
+(defn- inst-bits
+  "The Inst text's entries, bit 0 first."
+  [^String t]
+  (let [xs (map str/trim (str/split (subs t (inc (.indexOf t "{")) (.lastIndexOf t "}")) #","))]
+    (vec (reverse (for [x xs]
+                    (cond (= x "0") 0 (= x "1") 1 (= x "?") nil
+                          :else (if-let [[_ fl b] (re-matches #"(\w+)\{(\d+)\}" x)] [fl (Long/parseLong b)] [x 0])))))))
+
+(defn- flag [fs k] (= "1" (get fs k)))
+(defn- sv [fs k] (let [v (get fs k)] (when v (value v))))
+(defn- strv [fs k] (let [v (sv fs k)] (when (and (string? v) (seq v)) v)))
+
+(defn- operands
+  "A dag's operands as the table's [NAME TYPE]."
+  [d]
+  (vec (for [[v nm] (rest d)] [nm v])))
+
+(defn- dag-args
+  "A dag's operands as the table's [KIND VALUE NAME], KIND :reg for a Register."
+  [d regs]
+  (vec (for [[v nm] (rest d)]
+         (cond (vector? v) [:dag v nm]
+               (string? v) [(if (regs v) :reg :op) v nm]
+               (integer? v) [:imm v nm]
+               (nil? v) [:unset nil nm]
+               :else [:other v nm]))))
+
+(defn main [table-path records-path]
+  (let [t (read-string (slurp table-path))
+        rs (records records-path)
+        by-name (into {} (map (fn [[n s fs]] [n [s fs]]) rs))
+        regs (set (for [[n s] rs :when (s "Register")] n))
+        fails (atom [])
+        fail! (fn [& xs] (swap! fails conj (apply str xs)))
+        riscv-insn? (fn [[_ s fs]] (and (s "Instruction") (= "RISCV" (sv fs "Namespace")) (not (flag fs "isCodeGenOnly"))
+                                        (strv fs "AsmString")))
+        insn-of (fn [fs] (cond-> {:asm (strv fs "AsmString")
+                                  :outs (operands (sv fs "OutOperandList"))
+                                  :ins (operands (sv fs "InOperandList"))
+                                  :preds (vec (sv fs "Predicates"))}
+                           (strv fs "Constraints") (assoc :constraints (strv fs "Constraints"))
+                           (flag fs "isAsmParserOnly") (assoc :parser-only true)
+                           (strv fs "AsmMatchConverter") (assoc :match-converter (strv fs "AsmMatchConverter"))))
+        want-insns (into {} (for [[n s fs :as r] rs :when (and (riscv-insn? r) (not (flag fs "isPseudo")))]
+                              [n (cond-> (assoc (insn-of fs) :size (sv fs "Size"))
+                                   (strv fs "DecoderNamespace") (assoc :decoder-ns (strv fs "DecoderNamespace"))
+                                   (strv fs "DecoderMethod") (assoc :decoder-method (strv fs "DecoderMethod"))
+                                   true (assoc :enc (encoding (inst-bits (get fs "Inst")))))]))
+        want-pseudos (into {} (for [[n s fs :as r] rs :when (and (riscv-insn? r) (flag fs "isPseudo"))] [n (insn-of fs)]))
+        cmp-map (fn [what mine theirs]
+                  (doseq [n (sort (remove (set (keys mine)) (keys theirs)))] (fail! what ": llvm-tblgen's " n " not in the table"))
+                  (doseq [n (sort (remove (set (keys theirs)) (keys mine)))] (fail! what ": the table's " n " not llvm-tblgen's"))
+                  (doseq [[n m] (sort-by key mine) :let [r (theirs n)] :when (and r (not= m r))]
+                    (fail! what " " n ": the table's " (pr-str m) ", llvm-tblgen's " (pr-str r))))
+        cmp-bag (fn [what mine theirs]
+                  (let [fm (frequencies mine) ft (frequencies theirs)]
+                    (doseq [[x k] fm :when (not= k (get ft x 0))] (fail! what ": the table's " (pr-str x) " " k " times, llvm-tblgen's " (get ft x 0)))
+                    (doseq [[x k] ft :when (not (contains? fm x))] (fail! what ": llvm-tblgen's " (pr-str x) " not in the table"))))
+        ;; the anonymous records in the order llvm-tblgen made them (anonymous_N, N its counter), not by name
+        anon-order (fn [xs] (sort-by (fn [[n]] (if-let [[_ k] (re-matches #"anonymous_(\d+)" n)] (Long/parseLong k) Long/MAX_VALUE)) xs))
+        want-aliases (for [[n s fs] (anon-order rs) :when (and (s "InstAlias") (strv fs "AsmString"))]
+                       (let [d (sv fs "ResultInst")]
+                         (cond-> {:asm (strv fs "AsmString") :result (first d) :args (dag-args d regs)
+                                  :preds (vec (sv fs "Predicates")) :priority (sv fs "EmitPriority")}
+                           (strv fs "AsmVariantName") (assoc :variant (strv fs "AsmVariantName"))
+                           (not (flag fs "UseInstAsmMatchConverter")) (assoc :own-converter true))))
+        want-compress (for [[n s fs] (anon-order rs) :when (s "CompressPat")]
+                        (let [i (sv fs "Input") o (sv fs "Output")]
+                          (cond-> {:input [(first i) (dag-args i regs)] :output [(first o) (dag-args o regs)]
+                                   :preds (vec (sv fs "Predicates"))}
+                            (flag fs "isCompressOnly") (assoc :compress-only true))))
+        ext? (fn [s] (s "RISCVExtension"))
+        prof? (fn [s] (s "RISCVProfile"))
+        want-exts (into {} (for [[n s fs] rs :when (ext? s)]
+                             [n (cond-> {:name (sv fs "Name") :version [(sv fs "MajorVersion") (sv fs "MinorVersion")]
+                                         :desc (sv fs "Desc") :implies (vec (sv fs "Implies")) :field (sv fs "FieldName")}
+                                  (not= "true" (sv fs "Value")) (assoc :value (sv fs "Value"))
+                                  (flag fs "Experimental") (assoc :experimental true)
+                                  (s "RISCVExtensionBitmask") (assoc :bitmask [(sv fs "GroupID") (sv fs "BitPos")]))]))
+        want-features (into {} (for [[n s fs] rs :when (and (s "SubtargetFeature") (not (ext? s)) (not (prof? s)))]
+                                 [n {:name (sv fs "Name") :desc (sv fs "Desc") :implies (vec (sv fs "Implies"))
+                                     :field (sv fs "FieldName") :value (sv fs "Value")}]))
+        want-profiles (into {} (for [[n s fs] rs :when (prof? s)]
+                                 [n (cond-> {:name (sv fs "Name") :implies (vec (sv fs "Implies"))}
+                                      (flag fs "Experimental") (assoc :experimental true))]))
+        want-preds (into {} (for [n (keys (:preds t)) :let [[s fs] (by-name n)] :when fs]
+                              [n (cond-> {}
+                                   (get fs "AssemblerCondDag") (assoc :cond (sv fs "AssemblerCondDag"))
+                                   (flag fs "AssemblerMatcherPredicate") (assoc :asm true)
+                                   (strv fs "PredicateName") (assoc :name (strv fs "PredicateName")))]))
+        want-regs (into {} (for [[n s fs] rs :when (and (s "Register") (= "RISCV" (sv fs "Namespace")))]
+                             [n [(sv fs "AsmName") (sv fs "HWEncoding") (vec (remove empty? (sv fs "AltNames")))]]))
+        want-sysregs (for [[n s fs] rs :when (s "SysReg")]
+                       [(sv fs "Name") (sv fs "Encoding")
+                        (vec (distinct (map second (re-seq #"RISCV::(\w+)" (or (sv fs "FeaturesRequired") "")))))
+                        (cond-> #{} (flag fs "isRV32Only") (conj :rv32-only) (flag fs "isAltName") (conj :alt-name)
+                                (flag fs "isDeprecatedName") (conj :deprecated))])]
+    (doseq [[what cls k] [["aliases" "InstAlias" (fn [fs] [(first (sv fs "ResultInst")) (sv fs "EmitPriority")])]
+                          ["compress" "CompressPat" (fn [fs] (first (sv fs "Input")))]]
+            [g ns] (group-by first (for [[n s fs] rs :when (s cls)] [(k fs) n]))
+            :let [ns (map second ns)]
+            :when (not= (sort ns) (sort-by #(Long/parseLong (subs % 10)) ns))]
+      (fail! what ": llvm-tblgen's name order differs from its creation order in " (pr-str g) ": " (pr-str ns)))
+    (let [check (fn [t]
+                  (cmp-map "insns" (into {} (for [[n m] (:insns t)] [n (dissoc m :enc-error)])) want-insns)
+                  (doseq [[n m] (:insns t) :when (:enc-error m)] (fail! "insns " n ": the generator's encoding failed: " (:enc-error m)))
+                  (cmp-map "pseudos" (:pseudos t) want-pseudos)
+                  (cmp-bag "aliases" (:aliases t) want-aliases)
+                  (cmp-bag "compress" (:compress t) want-compress)
+                  ;; the order the printer's and the compressor's first match depends on: the table's is the .td's, which is
+                  ;; llvm-tblgen's creation order (its emitters take the records by name: ties of one result and priority, or
+                  ;; one input instruction, are in creation order too, their numbers of one length; checked below)
+                  (when (and (= (frequencies (:aliases t)) (frequencies want-aliases)) (not= (vec (:aliases t)) (vec want-aliases)))
+                    (fail! "aliases: the table's order is not llvm-tblgen's creation order"))
+                  (when (and (= (frequencies (:compress t)) (frequencies want-compress)) (not= (vec (:compress t)) (vec want-compress)))
+                    (fail! "compress: the table's order is not llvm-tblgen's creation order"))
+                  (cmp-map "extensions" (:extensions t) want-exts)
+                  (cmp-map "features" (:features t) want-features)
+                  (cmp-map "profiles" (:profiles t) want-profiles)
+                  (cmp-map "preds" (:preds t) want-preds)
+                  (cmp-map "regs" (:regs t) want-regs)
+                  (cmp-bag "sysregs" (:sysregs t) want-sysregs))
+          ;; the negative controls: the table with one entry of a kind changed must fail against the same records
+          controls [["an instruction's encoding" (update-in t [:insns "ADDI" :enc 1] bit-xor 1)]
+                    ["an operand field's run" (update-in t [:insns "C_ADDI" :enc 2] (fn [rs] (vec (reverse rs))))]
+                    ["an alias's priority" (update t :aliases (fn [as] (update (vec as) 0 assoc :priority 99)))]
+                    ["a compress pattern's predicates" (update t :compress (fn [cs] (update (vec cs) 0 assoc :preds [])))]
+                    ["an extension's version" (assoc-in t [:extensions "FeatureStdExtZba" :version] [9 9])]
+                    ["the compress patterns' order" (update t :compress (comp vec reverse))]]
+          ctl (vec (for [[what t'] controls]
+                     (do (reset! fails []) (check t') [what (count @fails)])))]
+      (reset! fails [])
+      (doseq [[what k] ctl]
+        (if (pos? k)
+          (println (str "control: " what " changed: " k " difference" (when (> k 1) "s") ", fails as it must"))
+          (fail! "control: " what " changed, and no difference found")))
+      (check t))
+    (doseq [x (take 40 @fails)] (println (str "FAIL: " (subs x 0 (min 600 (count x))))))
+    (println (str "repr-asm table oracle (riscv64): against llvm-tblgen's records, " (count (:insns t)) " instructions (llvm-tblgen's "
+                  (count want-insns) "), " (count (:pseudos t)) " pseudo-instructions (" (count want-pseudos) "), "
+                  (count (:aliases t)) " aliases (" (count want-aliases) "), " (count (:compress t)) " compress patterns ("
+                  (count want-compress) "), " (count (:extensions t)) " extensions (" (count want-exts) "), "
+                  (count (:features t)) " other features (" (count want-features) "), " (count (:profiles t)) " profiles ("
+                  (count want-profiles) "), " (count (:preds t)) " predicates, " (count (:regs t)) " registers (" (count want-regs)
+                  "), " (count (:sysregs t)) " CSR names (" (count want-sysregs) "): " (count @fails) " differences"))
+    (when (seq @fails) (System/exit 1))))
