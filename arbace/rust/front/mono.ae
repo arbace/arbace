@@ -1492,6 +1492,7 @@
         ["inline"]))))
 
 (declare lib-crate-root)
+(declare lib-module-file)
 (defn ext-attrs
   "core's (or alloc's) item at the def path P: its attribute names, or nil when the sources do not hold it as an item"
   [^String p]
@@ -1505,7 +1506,7 @@
                     lib (lib-crate-root crate)
                     root (when lib (.getParent (File. ^String lib)))]
                 (when lib
-                  (loop [items (parse-rs lib) dir root file lib segs segs]
+                  (loop [items (parse-rs lib) dir root file lib segs segs mp crate]
                     (let [s (first segs)]
                       (cond
                         (nil? (next segs)) (some #(when (= s (fn-item-name %)) (attr-strings (fget % :attrs))) items)
@@ -1544,12 +1545,16 @@
                                              f)]
                                   (when (= 1 (count hits)) (attr-strings (fget (first hits) :attrs))))))))
                         :else (if-let [[its d f _] (child-mod-items items dir file s)]
-                                (recur its d f (rest segs))
+                                (recur its d f (rest segs) (str mp "::" s))
                                 ;; C6-4: a module a macro declares (std's sys/alloc/mod.rs: `cfg_select! { unix => { mod unix; } ..}`),
                                 ;; rustc's default file, as module-items finds one (unix::alloc's #[inline]: an instantiating crate)
                                 (let [own-dir (if (re-find #"/(lib|mod)\.rs$" file) dir (str dir "/" (str/replace (.getName (File. ^String file)) #"\.rs$" "")))
-                                      f (some #(when (.exists (File. ^String %)) %) [(str own-dir "/" s ".rs") (str own-dir "/" s "/mod.rs")])]
-                                  (when f (recur (parse-rs f) (.getParent (File. ^String f)) f (rest segs))))))))))
+                                      f (or (some #(when (.exists (File. ^String %)) %) [(str own-dir "/" s ".rs") (str own-dir "/" s "/mod.rs")])
+                                            ;; (queue 600g, slice 24g: a `#[path = ..]` module a macro declares, core's
+                                            ;; io/io_slice.rs' `cfg_select! { .. => { #[path = "io_slice/repr_iovec.rs"] mod repr; } ..}`:
+                                            ;; the file the crate's module list (RF_LIB_MODULES) names for the module)
+                                            (lib-module-file (str mp "::" s)))]
+                                  (when f (recur (parse-rs f) (.getParent (File. ^String f)) f (rest segs) (str mp "::" s))))))))))
               (catch Throwable e (when (System/getenv "EXT_ATTRS_TRACE") (binding [*out* *err*] (println "ext-attrs" p (.getMessage e) (pr-str (ex-data e))))) nil))]
       (swap! attr-cache assoc ck r)
       r))))
@@ -1562,6 +1567,20 @@
 ;; struct NAME(LEN x ELEM);` expands to `#[repr(simd)] pub struct NAME([ELEM; LEN])`). A field's type: a generic parameter,
 ;; a primitive, an array, or a path through the module's `use` items (their cfg evaluated) resolved by std's names
 ;; (std-names' modules). {:simd BOOL :params [NAME ...] :fields [TY-AST-or-[:types ELEM LEN] ...] :uses {NAME [SEG ...]}}
+
+(def ^:private lib-module-files
+  (delay (into {} (for [^String f (str/split (or (System/getenv "RF_LIB_MODULES") "") #":")
+                        :when (and (seq f) (.exists (File. f)))
+                        l (str/split-lines (slurp f))
+                        :let [[m path] (str/split (str/trim l) #"\s+" 2)]
+                        :when (and m path)]
+                    [m path]))))
+
+(defn- lib-module-file
+  "queue 600g (slice 24g): the file of the library module MP (`core::io::io_slice::repr`) by the crates' module lists, when it
+  exists"
+  [^String mp]
+  (when-let [f (get @lib-module-files mp)] (when (.exists (File. ^String f)) f)))
 
 (defn- lib-crate-root [^String crate]
   (when *lib-dir*
@@ -2433,7 +2452,9 @@
     (throw (ex-info (str "mono: " d "'s attributes are not in core's sources (a macro-made item)") {:fact :callee})))
   (let [args (erase-regions args)
         {:keys [names]} (attrs-of d)]
-    (if (intrinsic? d)
+    ;; (queue 600g, slice 23g: type_id_eq, which rustc_codegen_llvm leaves to its fallback body, a call of that function as
+    ;; any other's, so lib-unit's L2 builds its instance: TypeId's PartialEq::eq)
+    (if (and (intrinsic? d) (not= "type_id_eq" (item-name-of d)))
       {:kind "intrinsic" :symbol "" :def (print-path d) :can-unwind false :track-caller false :intrinsic (item-name-of d)}
       (let [abi (fn-abi d)]
         (cond-> {:kind (or shim "item") :symbol (instance-symbol (cond-> {:def d :args args} shim (assoc :shim shim))) :def (print-path d)

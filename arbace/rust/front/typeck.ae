@@ -330,12 +330,18 @@
         :else t))
 
 (defn- infer-holes
-  "A type written in a body: `_` and the arguments a value path leaves out are inference variables"
-  [t]
-  (cond (and (vector? t) (= :err (first t)) (or (= "_" (second t)) (str/starts-with? (str (second t)) "missing"))) (fresh :ty)
-        (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (infer-holes %) (map? %) (into {} (for [[k v] %] [k (infer-holes v)])) :else %) (rest t)))
-        (vector? t) (mapv infer-holes t)
-        :else t))
+  "A type written in a body: `_` and the arguments a value path leaves out are inference variables (queue 600g, slice 23g:
+  one variable for each left-out parameter, however often a type alias's expansion repeats it: gimli's
+  `OneShotLineRows::new(self)`, LineRows<R, IncompleteLineProgram<R, Offset>, Offset> with R and Offset left out; each `_`
+  its own)"
+  ([t] (infer-holes t (atom {})))
+  ([t memo]
+   (cond (and (vector? t) (= :err (first t)) (= "_" (second t))) (fresh :ty)
+         (and (vector? t) (= :err (first t)) (str/starts-with? (str (second t)) "missing"))
+         (or (get @memo (second t)) (let [v (fresh :ty)] (swap! memo assoc (second t) v) v))
+         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (infer-holes % memo) (map? %) (into {} (for [[k v] %] [k (infer-holes v memo)])) :else %) (rest t)))
+         (vector? t) (mapv #(infer-holes % memo) t)
+         :else t)))
 
 (defn- body-ty [t] (infer-holes (erase (c/lower-ty t))))
 
@@ -2712,12 +2718,10 @@
                          (when tr
                            (if rv
                              (do (coerce! (:rhs e) rt rv) (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]]))
-                             ;; (queue 600c, slice 29c: or a parameter's or a projection's type, whose OpAssign the where
-                             ;; clauses give through a supertrait impls-for does not follow: gimli's `skip_bytes +=
-                             ;; R::Offset::from_u8(len)`, ReaderOffset: AddAssign; the operator compiles, so rustc's lookup found
-                             ;; it and autoref'd the left side)
-                             (when (or (impls-for (shallow lt) tr [rt]) (#{:param :proj} (first (shallow lt))))
-                               (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]])))))
+                             ;; (queue 600g, slice 24g: whether or not the impl is found here, as lookup_op_method's
+                             ;; autoref of an overloaded op-assign's left side: gimli's `skip_bytes += R::Offset::from_u8(len)`,
+                             ;; AddAssign by ReaderOffset's supertrait on an associated type, add_assign(&mut skip_bytes, ..))
+                             (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]]))))
                        unit)
           :block (if (:label e)
                    ;; a labeled block: its tail and its breaks' values coerced to one type
