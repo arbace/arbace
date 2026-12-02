@@ -266,6 +266,11 @@
   "queue 542: (fn [CLOSURE-TYPE-FORM] SYMBOL), a closure's ClosureOnceShim's symbol (mono's closure-once-symbol), for CTFE's
   ClosureFnPointer cast"
   nil)
+(def ^:dynamic *fn-ptr-symbol*
+  "queue 600c (slice 26c): (fn [FNDEF-TYPE] SYMBOL), a function item's reified pointer's symbol (mono's fn-ptr-symbol), for CTFE's
+  ReifyFnPointer cast outside inline-fn-item"
+  nil)
+
 (def ^:dynamic *reify-fn-item*
   "queue 600 (slice 16): within inline-fn-item, a function item reified to a function pointer (PointerCoercion(ReifyFnPointer))
   evaluates to a value that names the item ({:fn-item [:fndef PATH ARGS]}, no allocation: the value is read back as the item,
@@ -456,6 +461,15 @@
                  (let [[_ _ a tyf] rv ft (when (and (seq? a) (= 'const (first a))) (:tc (meta (nth a 2 nil))))]
                    (when-not (and (vector? ft) (= :fndef (first ft)) (string? (second ft))) (no "a reified function pointer of no function item" rv))
                    {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :fn-item ft})
+               (if (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer")
+                 ;; queue 600c (slice 26c): a function item reified to a function pointer in a constant's value (io::Error's
+                 ;; from_raw_os_error's FUNCTIONS: `decode_error_kind` as `fn(i32) -> ErrorKind`): the pointer to the function's
+                 ;; allocation, CTFE's ptr_to_fn of Instance::resolve_for_fn_ptr
+                 (let [[_ _ a tyf] rv ft (when (and (seq? a) (= 'const (first a))) (:tc (meta (nth a 2 nil))))
+                       sym (or (when (and (vector? ft) (= :fndef (first ft)) *fn-ptr-symbol*) (*fn-ptr-symbol* ft))
+                               (no "a reified function pointer without its symbol" rv))
+                       fa (or (when *fn-alloc* (*fn-alloc* sym)) (no "a function's allocation outside a promoted" rv))]
+                   {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :relocs [[0 fa]]})
                (if (str/starts-with? (str (second rv)) "PointerCoercion(Unsize")
                  ;; RF16: a thin pointer to a trait object (`&Dog as &dyn Animal`): the pointer, then its vtable's allocation (mono's,
                  ;; as the runtime body's casts take theirs)
@@ -502,7 +516,7 @@
                            "IntToFloat" (val-bytes kd (if (= 32 (second kd)) (float (.doubleValue (biginteger x))) (.doubleValue (biginteger x))))
                            "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
                            "FloatToInt" (val-bytes kd (f->int kd x))
-                           (no (str "a cast " kind) rv))})))))))]
+                           (no (str "a cast " kind) rv))}))))))))]
     ;; (queue 600c: a loop evaluated as CTFE runs it, each block visit counted, 20000 at most: repeat_u16's `while`, the
     ;; visits in order in SEEN)
     (loop [bi 0 seen []]
@@ -851,7 +865,7 @@
                                                       (when-not (some #(= a (first %)) @static-data)
                                                         (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                       a))
-                                 {:keys [bytes align relocs] :as pv} (try (binding [*fn-alloc* fn-alloc *closure-fnptr* (:closure-fnptr facts) *data-alloc* nest-alloc]
+                                 {:keys [bytes align relocs] :as pv} (try (binding [*fn-alloc* fn-alloc *closure-fnptr* (:closure-fnptr facts) *fn-ptr-symbol* (:fn-ptr-symbol facts) *data-alloc* nest-alloc]
                                                                      (eval-promoted pb raw-alloc nest-alloc (:unit-variant facts) (:anon-discr facts)
                                                                                     (fn [tgt src] (@vt-fn tgt src)) (:layout-of facts) (:local-const facts) false))
                                                                    (catch Throwable e (when-let [f (:const! facts)] (f false #(str "promoted " idx " of " (:name ours) ": " (.getMessage e))))
@@ -966,7 +980,7 @@
                                                                  (when-not (some #(= a (first %)) @static-data)
                                                                    (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                                  a))]
-                                              (when-let [r (binding [*data-alloc* da *fn-alloc* fa *closure-fnptr* (:closure-fnptr facts)]
+                                              (when-let [r (binding [*data-alloc* da *fn-alloc* fa *closure-fnptr* (:closure-fnptr facts) *fn-ptr-symbol* (:fn-ptr-symbol facts)]
                                                              (cw (second x) (nth x 2) (nth x 3)))]
                                                 (da r))))]
                                  (do (when-let [f (:const! facts)] (f true)) (apply list (concat (take 3 x) [(list 'indirect (symbol w) 0)] (drop 4 x))))
@@ -1419,7 +1433,12 @@
     (try
       (let [b (:body (core-instance e (vec args)))
             lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
-            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (and (string? d2) (empty? as)) (eval-local-const d2 #{}))))
+            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))]
+                             (when (and (string? d2) (empty? as))
+                               (or (iface-const-value d2) (eval-local-const d2 #{})
+                                   ;; (queue 600c, slice 26c: a constant of another module whose value is a literal in its source,
+                                   ;; as eval-const-whole takes it: std's HAS_PREFIXES in Components::next's `const { !HAS_PREFIXES }`)
+                                   (mono/src-const-value (str "const " d2))))))
             depth (atom 0)
             call (fn call [cd targs vals]
                    (let [ce (get (native-core-map) cd)]
@@ -1503,6 +1522,17 @@
              (not (str/includes? (str *instance-def*) "{closure#")))
     (str "const " (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path *instance-def* args)) "::promoted[" (nth v 3) "]")))
 
+(defn- param-free-inline-const?
+  "queue 600c (slice 26c): whether the export's body of the inline const D (`ITEM::{constant#N}`) names no type or const
+  parameter (its locals' types, its constants' and calls' types): its value does not depend on the parent's instance"
+  [d]
+  (if-let [e (get (native-core-map) d)]
+    (not (some #(and (vector? %) (#{:param :cparam :proj} (first %)))
+               (concat (tree-seq coll? seq (:local-tys (:body e)))
+                       (for [x (tree-seq coll? seq (:blocks (:body e))) :let [t (:tc (meta x))] :when t y (tree-seq coll? seq t)] y))))
+    ;; (the export lacks it: wanted, for the next export)
+    (do (when *inline-const-wanted* (swap! *inline-const-wanted* conj [d []])) false)))
+
 (defn- reprint
   "Native core forms printed in the program's crate at ARGS: each type form from its :tc, a function constant's text from its
   type, a named constant's from its :nc, an aggregate's ADT text and path from its path and arguments (queue 448b), an inline
@@ -1545,7 +1575,13 @@
                                                            ;; rust-l1 (C6): an inline const of a non-generic item, its export's
                                                            ;; key beside it (`ITEM::{constant#N}`, the def path of its body in the
                                                            ;; export), which eval-const-whole evaluates
-                                                           (and isfx (empty? args) (seq? (nth y 3 nil)))
+                                                           (and isfx (seq? (nth y 3 nil))
+                                                                (or (empty? args)
+                                                                    ;; (queue 600c, slice 26c: or of a generic item, when its export's
+                                                                    ;; body names none of the parent's type or const parameters, its
+                                                                    ;; value the same at every instance: Components::next's `const {
+                                                                    ;; !HAS_PREFIXES }`, BufWriter::flush_buf's io::const_error!)
+                                                                    (param-free-inline-const? (str *instance-def* isfx))))
                                                            (cons (vary-meta (nth y 3) assoc :inline-def (str *instance-def* isfx)) (drop 4 y))
                                                            :else (drop 3 y))))
                      m)))
@@ -3353,6 +3389,7 @@
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
+                        :fn-ptr-symbol (fn [ft] (mono/fn-ptr-symbol n ft))
                         :unit-variant (fn [tyf vidx fields]
                                         (let [l (try (mono/type-layout-form n tyf)
                                                      ;; a layout mono refuses: the record's, as the module's table takes it
@@ -3770,10 +3807,15 @@
               ;; each item at its identity, printed in the program's crate as a native core instance is (build-run's reprint)
               insts (vec (for [d defs]
                            (if-let [e (get nc d)]
-                             (if (pos? (long (or (:generics e) 0)))
-                               [d nil (str "generic (" (:generics e) " parameters): an instance, not an item")]
-                               (try [d (in-lib #(core-instance e [])) nil]
-                                    (catch Throwable x [d nil (str "the instance: " (.getMessage x))])))
+                             ;; (queue 600c, slice 26c: parameters that are early-bound lifetimes alone make no instance,
+                             ;; requires_monomorphization: no type or const parameter in the body's types, its regions erased
+                             ;; (fmt::builders' PadAdapter::wrap<'slot, 'fmt: 'buf + 'slot>))
+                             (let [g (long (or (:generics e) 0))
+                                   typed? (some #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq (:local-tys (:body e))))]
+                               (if (and (pos? g) typed?)
+                                 [d nil (str "generic (" (:generics e) " parameters): an instance, not an item")]
+                                 (try [d (in-lib #(core-instance e (vec (repeat g [:re-erased])))) nil]
+                                      (catch Throwable x [d nil (str "the instance: " (.getMessage x))]))))
                              [d nil "not exported (no key, or the export refused it)"])))
               ;; C6-4 (the always-inliner): the `#[inline(always)]` callees of the items, and theirs, each at its arguments (an
               ;; instance of a generic one), built beside them for the inliner (std's IR holds none of them: LLVM's -O0 pipeline
@@ -3944,9 +3986,12 @@
                                           ;; (queue 600: a first segment that is both a crate and CRATE's module, `alloc::default_alloc_error_hook::
                                           ;; PREV_ALLOC_FAILURE` std's std::alloc's: CRATE's when the static's parent is CRATE's function and
                                           ;; not the other crate's)
+                                          ;; (queue 600g, slice 22g: and CRATE's when only CRATE's path names an exported static:
+                                          ;; `alloc::HOOK`, std::alloc's, in rust_oom's closure; the crate alloc has none)
                                           :let [lp (str crate "::" p)
                                                 fp (if (and (contains? (:crates mono/*crates*) (first (str/split p #"::")))
-                                                            (not (and (contains? (:fns c/*si*) (c/path-parent lp)) (not (contains? (:fns c/*si*) (c/path-parent p))))))
+                                                            (not (and (contains? (:fns c/*si*) (c/path-parent lp)) (not (contains? (:fns c/*si*) (c/path-parent p)))))
+                                                            (not (and (get (const-bodies) lp) (nil? (get (const-bodies) p)))))
                                                      p lp)]]
                                       [p (if-let [fs (:foreign-static (get (const-bodies) fp))]
                                            ;; queue 566 (C6 L1): a foreign static with a linkage (weak!'s extern_weak `getrandom`): the
@@ -3962,7 +4007,10 @@
                                   (fn [p]
                                     (if (contains? @memo p)
                                       (get @memo p)
-                                      (let [fp (if (contains? (:crates mono/*crates*) (first (str/split p #"::"))) p (str crate "::" p))
+                                      (let [lp (str crate "::" p)
+                                            fp (if (and (contains? (:crates mono/*crates*) (first (str/split p #"::")))
+                                                        (not (and (get (const-bodies) lp) (nil? (get (const-bodies) p)))))
+                                                 p lp)
                                             cb (or (get (const-bodies) fp) (get (const-bodies) p))
                                             v (when (and cb (not (:foreign-static cb)))
                                                 (try (binding [*ctfe-wanted* ctfe-wanted]
@@ -3991,6 +4039,8 @@
                   :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                   :layout-of (fn [tyf] (in-lib #(mono/type-layout-form n tyf)))
                   :closure-fnptr (fn [tyf] (try (in-lib #(mono/closure-once-symbol n tyf)) (catch Throwable _ nil)))
+                  ;; queue 600c (slice 26c): a function item's reified pointer's symbol, for CTFE's ReifyFnPointer
+                  :fn-ptr-symbol (fn [ft] (in-lib #(mono/fn-ptr-symbol n ft)))
                   :unit-variant (fn [tyf vidx fields] (variant-bytes (in-lib #(mono/type-layout-form n tyf)) vidx fields))
                   :drop-glue (fn [t] (in-lib #(mono/drop-glue-symbol n t)))
                   ;; queue 542 (round 10, C6): a library constant the bodies name unevaluated (std's READ_LIMIT, NSEC_PER_SEC, ...)
