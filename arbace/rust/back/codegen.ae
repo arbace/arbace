@@ -82,6 +82,11 @@
 
 (defn zst? [l] (= :zst (:kind l)))
 
+(defn vec-ty
+  "queue 600e (slice 21e): a SIMD vector layout's LLVM immediate type `<N x T>` (BackendRepr::SimdVector with its element known), else nil"
+  [l]
+  (when-let [v (:vector l)] (list 'vector (:n v) (symbol (:imm (:elem v))))))
+
 (defn- ty-struct [t] (nth t 2))
 (defn- ty-kind [t] (let [s (ty-struct t)] (if (seq? s) (name (first s)) (name s))))
 (defn ref-type? [t] (= "ref" (ty-kind t)))
@@ -362,9 +367,12 @@
                   (let [k (nth @kinds l)]
                     (case k
                       (:zst :mem) nil
-                      :unused (if (= :memory (:kind (layout lt (:ty (nth locs l)))))
-                                (vswap! kinds assoc l :mem)
-                                (vswap! kinds assoc l [:ssa def]))
+                      ;; (queue 600e, slice 21e: a SIMD vector is a backend immediate, an SSA candidate (is_backend_immediate),
+                      ;; but an argument, passed by pointer, lives in its caller's memory)
+                      :unused (let [ly (layout lt (:ty (nth locs l)))]
+                                (if (and (= :memory (:kind ly)) (not (and (vec-ty ly) (not= :arg (first def)))))
+                                  (vswap! kinds assoc l :mem)
+                                  (vswap! kinds assoc l [:ssa def])))
                       (vswap! kinds assoc l :mem))))
         dom-loc? (fn [def [ub ui]]
                    (case (first def)
@@ -386,6 +394,11 @@
                           (= :mem (nth @kinds l)) nil
                           (= "deref" (proj-kind (first projs))) (use! l :copy loc)
                           (#{:store :call :borrow :rawborrow} ctx) (vswap! kinds assoc l :mem)
+                          ;; (queue 600e, slice 21e: a vector local's field read directly only when it is the same vector, Mask's
+                          ;; Simd; its array field makes it memory)
+                          (and (vec-ty (layout lt (:ty (nth locs l))))
+                               (not (every? #(and (= "field" (proj-kind %)) (= (vec-ty (layout lt (nth % 2))) (vec-ty (layout lt (:ty (nth locs l)))))) projs)))
+                          (vswap! kinds assoc l :mem)
                           ;; queue 600 (analyze.rs's process_place): the projections maybe_codegen_consume_direct takes, each
                           ;; step's layout: a field's, or a downcast to the variant of a Variants::Single layout (its index; a
                           ;; zero-sized Result<Infallible, E>'s Err): any other makes the local, a zero-sized one too, memory
@@ -424,6 +437,11 @@
             (case (name (first s))
               "assign" (let [[_ p r] s]
                          (if (empty? (place-projs p)) (define! (place-local p) [:assign loc]) (visit-place p :store loc))
+                         ;; (queue 600e, slice 21e: a vector local takes an operand or a transmute directly, an aggregate or another
+                         ;; rvalue in memory)
+                         (when (and (empty? (place-projs p)) (vec-ty (layout lt (:ty (nth locs (place-local p)))))
+                                    (not (#{"use" "use-noretag" "cast"} (name (first r)))))
+                           (vswap! kinds assoc (place-local p) :mem))
                          (visit-rvalue r loc))
               ("storage-live" "storage-dead" "nop" "fake-read" "place-mention" "const-eval-counter" "bidh") nil
               "assume" (visit-operand (second s) loc)
@@ -1130,7 +1148,10 @@
                           :else (emit! bb (list 'store [(symbol ty) v] ['ptr ptr] :align align))))
         load-place! (fn [bb {:keys [ptr align ly] :as pl}]
                       (case (:kind ly)
-                        :memory {:ref pl}
+                        ;; queue 600e (slice 21e): a SIMD vector's load_operand is an immediate, the vector loaded
+                        :memory (if-let [vt (vec-ty ly)]
+                                  (let [r (fresh!)] (emit! bb (list '= r (list 'load vt ['ptr ptr] :align align))) {:vec vt :v r})
+                                  {:ref pl})
                         :zst nil
                         :scalar (load-scalar! bb (:scalar ly) ptr align)
                         :pair (let [[sa sb off] (:pair ly)
@@ -1165,9 +1186,10 @@
                                    _ (store-scalar! bb sa a ptr align)
                                    p2 (gep! bb ptr off)]
                                (store-scalar! bb sb b p2 (restrict-align align off)))
-                       :memory (if (:ref val)
-                                 (memcpy! bb dstpl (:ref val) (:size ly))
-                                 (unsupported "store of a memory aggregate from a value"))
+                       :memory (cond
+                                 (:vec val) (emit! bb (list 'store [(:vec val) (:v val)] ['ptr ptr] :align align))
+                                 (:ref val) (memcpy! bb dstpl (:ref val) (:size ly))
+                                 :else (unsupported "store of a memory aggregate from a value"))
                        (unsupported "store of an aggregate")))
         ;; the pair component a field of a pair/scalar layout lives in
         comp-index (fn [ly fi]
@@ -1262,6 +1284,8 @@
                          (let [offs (:offsets ly)]
                            (case (:kind ly)
                              :scalar val
+                             ;; queue 600e (slice 21e): a SIMD vector's newtype field (Mask's Simd) is the same immediate
+                             :memory (if (vec-ty ly) val (unsupported "field of an SSA value"))
                              :pair (let [fo (nth offs fi) other (first (remove #(= % fi) (range (count offs))))]
                                      ;; the component a field is: the lower offset is a
                                      (if (every? #(<= fo (nth offs %)) (filter #(not= % fi) (range (count offs)))) (first (:pair val)) (second (:pair val))))
@@ -1291,7 +1315,10 @@
                            (first ty))
                          :else (load-place! bb (place-of! bb p))))
                      "const" (let [v (const-val lt o alloc-sym! alloc-const!)]
-                               (if (and (map? v) (:load-from v)) (load-place! bb (:load-from v)) v))
+                               (cond (and (map? v) (:load-from v)) (load-place! bb (:load-from v))
+                                     ;; (queue 600e, slice 21e: a vector constant in memory read as its immediate)
+                                     (and (map? v) (:ref v) (vec-ty (:ly (:ref v)))) (load-place! bb (:ref v))
+                                     :else v))
                      ;; the session's checks, decided at codegen: ub checks follow debug assertions (on at -O0), overflow
                      ;; checks the flag of the run, contract checks are off
                      "runtime-checks" {:ty "i1" :v (case (second o)
@@ -1673,6 +1700,13 @@
                                        ;; RF13: a memory value read as a scalar or a pair of the target type (OperandValue::Ref loaded)
                                        (and (= :memory (:kind fl)) (#{:scalar :pair} (:kind tl)) (= (:size fl) (:size tl)) (:ref v))
                                        (load-place! bb (assoc (:ref v) :ly tl))
+                                       ;; queue 600e (slice 21e): a vector immediate as a scalar of its size (codegen_transmute's bitcast)
+                                       (and (:vec v) (= :scalar (:kind tl)) (= (:size fl) (:size tl)))
+                                       (let [r (fresh!)] (emit! bb (list '= r (list 'bitcast (:vec v) (:v v) (symbol (:imm (:scalar tl)))))) {:ty (:imm (:scalar tl)) :v r})
+                                       (and (:vec v) (vec-ty tl) (= (:size fl) (:size tl)))
+                                       (let [tt (vec-ty tl)]
+                                         (if (= tt (:vec v)) {:vec tt :v (:v v)}
+                                             (let [r (fresh!)] (emit! bb (list '= r (list 'bitcast (:vec v) (:v v) tt))) {:vec tt :v r})))
                                        ;; RFP58 (a): between two memory layouts of one size (a SIMD vector's types, `__m128i` and
                                        ;; `Simd<i8, 16>`): the same bytes, copied where the value is stored
                                        (and (= :memory (:kind fl)) (= :memory (:kind tl)) (= (:size fl) (:size tl)) (:ref v))
@@ -1832,7 +1866,9 @@
                                          (= :memory (:kind (layout lt (ty-of (nth r 2))))) (= (:size dly) (:size (layout lt (ty-of (nth r 2))))))
                                     (let [pl (place-of! bb p)
                                           v (operand! bb (nth r 2))]
-                                      (memcpy! bb pl (or (:ref v) (unsupported "transmute of a memory value not in a place")) (:size dly)))
+                                      (if (:vec v)
+                                        (emit! bb (list 'store [(:vec v) (:v v)] ['ptr (:ptr pl)] :align (:align pl)))
+                                        (memcpy! bb pl (or (:ref v) (unsupported "transmute of a memory value not in a place")) (:size dly))))
                                     ;; [x; N] (rvalue.rs' Rvalue::Repeat): a memset when the element is an integer constant whose bytes are
                                     ;; all one byte, or a byte (i8, a bool) value; else builder.rs' write_operand_repeatedly, the loop
                                     ;; repeat_loop_header / repeat_loop_body / repeat_loop_next storing the element at each index, the MIR
@@ -1964,12 +2000,19 @@
                                                 (map vector (:pair v) (take 2 (:pair l)))))
                         :memory (if (indirect? l)
                                   ;; passed by pointer: a move hands the place over, a copy goes through a temporary of its own
+                                  ;; (queue 600e, slice 21e: an immediate, a SIMD vector, stored into a scratch of its layout:
+                                  ;; codegen_argument's Immediate under PassMode::Indirect)
                                   (let [pl (:ref v)]
-                                    (if (= "copy" (name (first o)))
+                                    (cond
+                                      (:vec v)
+                                      (let [tmp (scratch! (:size l) (:align l))]
+                                        (emit! bb (list 'store [(:vec v) (:v v)] ['ptr tmp] :align (:align l)))
+                                        [['ptr (list :align (:align l)) tmp]])
+                                      (= "copy" (name (first o)))
                                       (let [tmp (scratch! (:size l) (:align l))]
                                         (memcpy! bb {:ptr tmp :align (:align l)} pl (:size l))
                                         [['ptr (list :align (:align l)) tmp]])
-                                      [['ptr (list :align (:align l)) (:ptr pl)]]))
+                                      :else [['ptr (list :align (:align l)) (:ptr pl)]]))
                                   ;; queue 600c: PassMode::Cast's spill and reload (codegen_argument): a scratch of the cast
                                   ;; integer's size and alignment, the value copied into it, loaded from it as the integer
                                   ;; (from_le_bytes' and repeat_u8's `[u8; N]`)
@@ -2237,14 +2280,16 @@
                                       "simd_shuffle")
                                      (let [vty (fn [l] (let [v (or (:vector l) (unsupported (str intrinsic " of a non-vector")))]
                                                          (list 'vector (:n v) (symbol (:imm (:elem v))))))
-                                           load-vec (fn [o] (let [l (layout lt (ty-of o)) v (operand! bb o)
-                                                                  pl (or (:ref v) (unsupported (str intrinsic ": a vector not in memory")))
-                                                                  r (fresh!)]
-                                                              (emit! bb (list '= r (list 'load (vty l) ['ptr (:ptr pl)] :align (:align pl))))
-                                                              [l r]))
+                                           load-vec (fn [o] (let [l (layout lt (ty-of o)) v (operand! bb o)]
+                                                              (if (:vec v)
+                                                                [l (:v v)]
+                                                                (let [pl (or (:ref v) (unsupported (str intrinsic ": a vector not in memory")))
+                                                                      r (fresh!)]
+                                                                  (emit! bb (list '= r (list 'load (vty l) ['ptr (:ptr pl)] :align (:align pl))))
+                                                                  [l r]))))
                                            dl (layout lt (place-type body dest))
-                                           store-vec! (fn [r] (let [pl (place-of! bb dest)]
-                                                                (emit! bb (list 'store [(vty dl) r] ['ptr (:ptr pl)] :align (:align pl)))))]
+                                           ;; (queue 600e, slice 21e: into an SSA vector local its value, else stored)
+                                           store-vec! (fn [r] (assign! bb dest {:vec (vty dl) :v r}))]
                                        (case intrinsic
                                          ;; insertelement into poison at 0, then a shufflevector by a zero mask
                                          "simd_splat"
@@ -2753,7 +2798,7 @@
                                                   :else (call-symbol f callee-info))
                                      can-unwind (if (and (seq? callee-info) (map? (second callee-info))) (:can-unwind (second callee-info)) true)
                                      dl0 (let [d (nth lay (place-local dest))] (if (seq (place-projs dest)) (layout lt (place-type body dest)) d))
-                                     sret-tmp (when (and (indirect? dl0) (= :pair (:kind dl0)) (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
+                                     sret-tmp (when (and (indirect? dl0) (or (= :pair (:kind dl0)) (vec-ty dl0)) (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
                                                 (let [tmp (scratch! (:size dl0) (:align dl0))] {:ptr tmp :align (:align dl0) :ly dl0}))
                                      sret-pl (when (indirect? dl0) (or sret-tmp (place-of! bb dest)))
                                      argfs (if virt
@@ -2811,7 +2856,10 @@
                                                         (emit! rbb (list '= c (list 'extractvalue [ret r] 1)))
                                                         (assign-in! rbb dest {:pair [{:ty (:imm sa) :v a} {:ty (:imm sb) :v c}]}))))
                                                 :memory (if (indirect? dl)
-                                                          (emit! bb instr-form)
+                                                          ;; (queue 600e, slice 21e: into an SSA vector local through a temporary,
+                                                          ;; ReturnDest::IndirectOperand, loaded after the call)
+                                                          (do (emit! bb instr-form)
+                                                              (when sret-tmp (assign-in! rbb dest (load-place! rbb sret-tmp))))
                                                           (let [r (fresh!) ci (cast-int dl) pl (place-of! bb dest)]
                                                             (emit! bb (list '= r instr-form))
                                                             (store-cast! rbb ci r pl (:size dl))))
