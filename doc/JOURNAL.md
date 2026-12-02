@@ -27146,3 +27146,19 @@ doc/rust/RUST-NOTES.md, "H2: the host's own-build gaps"; scratch in the worktree
 Measure at c2bf65693, `bin/rsi check --front own`, five concurrent checks as H1's, no --record: synthetic 67 of 67 pass, 67 own
 (H1 66); samples 6 of 6 pass, 5 own (H1 4; threads.rs the pack's); the four controls differ. rust-front essential and
 core-essential pass. No gate.
+
+## 2026-12-02 — Rust C6: slice 24g, io_slice's attributes and op-assign's autoref, on the slice 21 caches (queue 600g, VM)
+
+Merged the main line's 258e082be (e29a315a4). In the drop terminator I kept 600e's fdebb7772 and dropped ff964e39e's
+duplicate unsized-slice drop; ff964e39e's spread-argument part stays.
+- mono 89a5dea5f: ext-attrs resolves a macro-declared `#[path]` module (core's io_slice `cfg_select! { .. #[path =
+  "io_slice/repr_iovec.rs"] mod repr; }`) by the crates' module lists. repr's #[inline] is back, and IoSlice's deref and
+  advance are equal (probe b46 rebuilt). Alternative: evaluating the cfg_select arms in mono. Rejected: the module lists
+  already hold expand's answer.
+- initialize_arcinner: equal on the merged code (dump d50), no change.
+- On q572's slice 21 caches (copied whole, own and closures recomputed: threads.rs 92 rustc's, std 83), with others'
+  classes set aside, the largest unowned class was an overloaded op-assign on an associated type passed by value: typeck
+  8496a5c8a always autorefs a non-builtin op-assign's left side mutably (gimli's skip_attributes, aranges' and unit's
+  next). The five gimli bodies were re-exported into this copy only; gimli's export is 600c's.
+Measured once on the copy: std L2 6,428 -> 6,440 equal of 6,487, items 381; own 10,049; threads.rs 92 -> 80 (std 71),
+abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
