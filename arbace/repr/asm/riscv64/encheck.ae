@@ -164,8 +164,8 @@
       (let [starts (line-starts src)
             item-line (mapv (fn [[_ s]] (line-of starts s)) items)
             by-line (reduce (fn [m [k l]] (update m l (fnil conj []) k)) {} (map-indexed vector item-line))
-            insn-item? (fn [k] (let [f (first (items k))] (and (seq? f) (symbol? (first f))
-                                                                 (or (nil? (namespace (first f))) (#{'asm/insn 'asm/unread} (first f))))))
+            insn-item? (fn [k] (let [f (first (items k))] (and (seq? f) (or (symbol? (first f)) (= 'sym (first (first f))))
+                                                                 (or (seq? (first f)) (nil? (namespace (first f))) (#{'asm/insn 'asm/unread} (first f))))))
             insn-lines (sort (distinct (keep (fn [[k l]] (when (insn-item? k) l)) (map-indexed vector item-line))))
             own-enc (keep-indexed (fn [i ^String l] (when (and (comment-or-blank? l) (re-find enc-re l)) i)) lines)
             stmt? (set insn-lines)
@@ -184,7 +184,7 @@
                         (let [k [(:rv64 r) (:mcpu r) (:mattr r) (:defsyms r)]]
                           (or (@cache k)
                               (let [st (enc/initial-state (:rv64 r) (:mcpu r) (:mattr r))
-                                    res (into {} (enc/assemble-items st items (:defsyms r)))]
+                                    res (into {} (enc/assemble-items st items (:defsyms r) src))]
                                 (swap! cache assoc k res)
                                 res))))
             place (fn [i] (if-let [ks (by-line i)]
@@ -243,20 +243,27 @@
                                    (not= (long size) (long nb)) [id :encode :fail (format "size: %s of %d bytes, stated %d | %s" insn size nb (pr-str (first (items k))))]
                                    (= (bit-and word (long m)) (long v)) [id :encode :pass ""]
                                    :else [id :encode :fail (format "mismatch: %s %x, stated %x (mask %x) | %s" insn word v m (pr-str (first (items k))))])))))))
+            ;; an error line: `error: TEXT`; or, under a prefix only `not llvm-mc` runs check, a line that is an error's text
+            ;; alone (the vector tests' `CHECK-ERROR: instruction requires the following: ...`)
+            not-only? (fn [p] (let [rs (filter #((:prefixes %) (prefix-base p)) runs)] (and (seq rs) (every? :not? rs))))
             errs (for [[i ^String l] (map-indexed vector lines)
-                       :let [[_ p rest*] (re-find #"(?:#|//|;)\s*([A-Za-z0-9_-]+):\s*(.*?error:.*)$" l)]
+                       :let [[_ p rest*] (or (re-find #"(?:#|//|;)\s*([A-Za-z0-9_-]+):\s*(.*?error:.*)$" l)
+                                             (let [[_ p t :as m] (re-find #"(?:#|//|;)\s*([A-Za-z0-9_-]+):\s*(instruction requires the following:.*)$" l)]
+                                               (when (and m (not-only? p)) [nil p (str "error: " t)])))]
                        :when (and p (not (str/includes? l "RUN:")) (not (str/starts-with? p "RUN")))]
                    (let [[_ msg] (re-find #"error:\s*(.*?)\s*$" rest*)
                          target (cond
                                   (re-find #"\[\[#?@LINE\]\]" rest*) i
                                   (re-find #"\[\[#?@LINE\+(\d+)\]\]" rest*) (+ i (Long/parseLong (second (re-find #"\[\[#?@LINE\+(\d+)\]\]" rest*))))
                                   (re-find #"\[\[#?@LINE-(\d+)\]\]" rest*) (- i (Long/parseLong (second (re-find #"\[\[#?@LINE-(\d+)\]\]" rest*))))
+                                  (re-find #"^(\d+):\d+: (?:error|warning|note)" rest*) (dec (Long/parseLong (second (re-find #"^(\d+):\d+:" rest*))))
                                   (re-find #"^(?:<stdin>|\{\{[^}]*\}\}|[^ :]*):(\d+):" rest*) (dec (Long/parseLong (second (re-find #"^(?:<stdin>|\{\{[^}]*\}\}|[^ :]*):(\d+):" rest*))))
                                   :else nil)]
                      [i p msg target]))
             err-rows (for [[i p msg target] errs]
                        (let [id (str n ":" (inc i))
                              r (run-for runs p true)
+                             obj (if (:obj? r) "object: " "")
                              k (if target
                                  (let [ks (by-line target)] (or (first (filter insn-item? ks)) (first ks)))
                                  (place i))]
@@ -266,12 +273,12 @@
                            :else
                            (let [res (get (assembled r) k)]
                              (cond
-                               (nil? res) [id :reject :fail (str "no-insn: " msg " | " (pr-str (first (items k))))]
+                               (nil? res) [id :reject :fail (str obj "no-insn: " msg " | " (pr-str (first (items k))))]
                                (:error res) (if (or (message-meets? (:error res) msg)
                                                     (some #(message-meets? % msg) (:notes res)))
                                               [id :reject :pass ""]
-                                              [id :reject :fail (str "rejected: " (:error res) " | LLVM: " msg)])
-                               :else [id :reject :fail (str "accepted: " msg " | " (pr-str (first (items k))))])))))]
+                                              [id :reject :fail (str obj "rejected: " (:error res) " | LLVM: " msg)])
+                               :else [id :reject :fail (str obj "accepted: " msg " | " (pr-str (first (items k))))])))))]
         (vec (concat enc-rows err-rows))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -329,8 +336,11 @@
             new (cond
                   (re-find enc-re rline) (let [[_ _ rb] (re-find enc-re rline) [_ _ sb] (re-find enc-re sline)]
                                            (when sb (str/replace sline (str "[" sb "]") (str "[" rb "]"))))
-                  (re-find #"error:" rline) (let [[_ rm] (re-find #"error:\s*(.*)$" rline)]
-                                              (str/replace sline #"error:.*$" (str "error: " rm))))]
+                  (re-find #"error:|requires the following" rline)
+                  (let [rm (or (second (re-find #"error:\s*(.*)$" rline)) (second (re-find #":\s*(instruction requires.*)$" rline)))]
+                    (if (re-find #"error:" sline)
+                      (str/replace sline #"error:.*$" (java.util.regex.Matcher/quoteReplacement (str "error: " rm)))
+                      (str/replace sline #"(instruction requires.*)$" (java.util.regex.Matcher/quoteReplacement rm)))))]
         (if-not new
           "left"
           (let [tmp (java.io.File/createTempFile "rv-control" ".s")
