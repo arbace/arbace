@@ -27195,3 +27195,11 @@ core --add` locally. First tried: the trait's identity arguments in typeck's Tra
 (reverted); filling the inference variables from the instance's arguments at codegen (it covered `Self::INDEX` but not the
 array's length; kept in build_run as the fallback for a body exported before the typeck fix). 600c's core cache needs those
 three bodies.
+
+## 2026-12-02 — the 71 other cases' rows; Hook::into_box, slice 27e (queue 600e, VM)
+
+Ranked the rustc rows of all 74 cases from slice 22's own tree (closure per case, 4,922 case-rows; 600g's s29/rows.tsv agrees):
+outside abort.rs's closure they are core's 303 and alloc's 83 defines (no rows in those crates' compares) and std's 7. Took std's
+largest, Hook::into_box (3 cases): build_run.ae's fix-cast let a Box<dyn> to Box<dyn> cast consume mono's queued vtable for the
+body's Box<fn item> to Box<dyn Fn> cast (only `&dyn`/`*dyn` sources were excluded); a Box of a trait object is excluded now,
+as rustc's unsize keeps its metadata. Equal by probe.
