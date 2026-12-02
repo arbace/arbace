@@ -2187,9 +2187,18 @@
                                    (nil? glue)
                                    (br-or-merge bb t target)
                                    :else
-                                   (let [pl (place-of! bb p)
+                                   (let [;; queue 600g (slice 23g): an unsized place (`*_1` of a slice pointer, Box<[T]>'s drop glue)
+                                         ;; dropped with its metadata, codegen_drop_terminator's [llval, llextra]: the pointer's both
+                                         ;; halves, as drop_glue::<[T]> takes them (ptr, len)
+                                         meta-v (when (and (= 1 (count projs)) (= "deref" (proj-kind (first projs)))
+                                                           (#{"slice" "str"} (ty-kind (place-type body p))))
+                                                  (let [v (operand! bb (list 'copy (list 'place l)))] (when (:pair v) v)))
+                                         pl (if meta-v
+                                              {:ptr (:v (first (:pair meta-v))) :ly (layout lt (place-type body p))}
+                                              (place-of! bb p))
                                          callee (symbol "g" (:symbol (second glue)))
-                                         argv [(vec (concat ['ptr] (when (> (:align (:ly pl)) 1) [(list :align (:align (:ly pl)))]) [(:ptr pl)]))]
+                                         argv (cond-> [(vec (concat ['ptr] (when (> (:align (:ly pl)) 1) [(list :align (:align (:ly pl)))]) [(:ptr pl)]))]
+                                                meta-v (conj ['i64 (:v (second (:pair meta-v)))]))
                                          unw (unwind-block! b unwind)]
                                      (if unw
                                        (let [ret-bb (llbb-wc! b target)]
@@ -2900,15 +2909,16 @@
                                            ;; RF16: a memory field, when it is the tuple's one field that is not zero-sized (the tuple's
                                            ;; layout is then the field's, and the caller passes the tuple as that memory aggregate): by
                                            ;; pointer, copied into its place, or as the integer of its size
-                                           :memory (if (not= 1 (count (remove #(zst? (layout lt %)) tys)))
-                                                     (unsupported "memory aggregate in a spread argument of several fields")
-                                                     (let [nm (n nil)]
+                                           ;; (queue 600g, slice 23g: and among several fields, each its own argument as
+                                           ;; store_fn_arg takes it into the tuple's field: _print_fmt's closure's
+                                           ;; (&mut Formatter, BytesOrWideString) through FnOnce::call_once)
+                                           :memory (let [nm (n nil)]
                                                        (if (indirect? fl)
                                                          (do (memcpy! "start" fp {:ptr nm :align (:align fl)} (:size fl))
                                                              [['ptr (list :align (:align fl)) nm]])
                                                          (let [ci (cast-int fl)]
                                                            (store-cast! "start" ci nm fp (:size fl))
-                                                           [[ci nm]]))))
+                                                           [[ci nm]])))
                                            (unsupported "memory aggregate in a spread argument"))))
                                      (range) tys)))
                            (case (:kind ly)
