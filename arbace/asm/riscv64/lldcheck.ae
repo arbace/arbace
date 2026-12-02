@@ -68,12 +68,23 @@
 
 (defn- file ^java.io.File [cwd ^String p] (let [f (java.io.File. ^String p)] (if (.isAbsolute f) f (java.io.File. ^String cwd p))))
 (defn- slurp-bytes ^bytes [^java.io.File f] (java.nio.file.Files/readAllBytes (.toPath f)))
+(declare ^:dynamic *ctx*)
+
+(defn- own?
+  "Whether the file is the run's own, inside the test's directory: no other path (/dev/null, a path a RUN line names outside
+  %t) is ever written, truncated or removed; such an output is dropped."
+  [^java.io.File f]
+  (let [w (:work *ctx*)]
+    (boolean (and w (.startsWith (.toPath (.getCanonicalFile f)) (.toPath (.getCanonicalFile (java.io.File. ^String w))))))))
+
 (defn- spit-bytes [^java.io.File f ^bytes b]
-  (.mkdirs (.getParentFile f))
-  (java.nio.file.Files/write (.toPath f) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
-(defn- rm-rf [^java.io.File f]
-  (when (.isDirectory f) (doseq [c (.listFiles f)] (rm-rf c)))
+  (when (own? f)
+    (.mkdirs (.getParentFile f))
+    (java.nio.file.Files/write (.toPath f) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+(defn- rm-rf* [^java.io.File f]
+  (when (and (.isDirectory f) (not (java.nio.file.Files/isSymbolicLink (.toPath f)))) (doseq [c (.listFiles f)] (rm-rf* c)))
   (.delete f))
+(defn- rm-rf [^java.io.File f] (when (own? f) (rm-rf* f)))
 
 ;; (the RUN lines and CHECK lines as arbace.asm.arm64.objcheck reads them; split-file's parts as arbace.asm.amd64.objcheck
 ;; splits them)
@@ -110,7 +121,7 @@
 (defn- split-file!
   "split-file's parts written into DIR (each `#--- NAME` part, preceded by blank lines so its line numbers are the test's)."
   [^String src ^java.io.File dir]
-  (.mkdirs dir)
+  (when (own? dir) (.mkdirs dir))
   (doseq [[n t] (split-parts src)]
     (spit-bytes (java.io.File. dir ^String n) (.getBytes ^String t "ISO-8859-1"))))
 
@@ -182,7 +193,7 @@
                        (catch Throwable e {:unsupported :crash :what (str e)}))]
             (cond
               (:bytes r) (do (spit-bytes outf (:bytes r)) (untaint! outf) {:status 0 :err (vec (map #(str "ld.lld: warning: " %) (:warnings r)))})
-              (:error r) (do (when outf (.delete ^java.io.File outf)) {:status 1 :err (vec (map #(str "ld.lld: error: " %) (str/split-lines (:error r))))})
+              (:error r) (do (when (and outf (own? outf)) (.delete ^java.io.File outf)) {:status 1 :err (vec (map #(str "ld.lld: error: " %) (str/split-lines (:error r))))})
               :else (let [c (keyword (str "ld-" (name (:unsupported r))))] (when outf (taint! outf c)) {:class c :status 1 :what (:what r)}))))))))
 
 (defn- viewer
@@ -256,7 +267,7 @@
   (let [src (slurp path :encoding "ISO-8859-1")
         tname (.getName (java.io.File. path))
         w (java.io.File. ^String work tname)
-        _ (rm-rf w) _ (.mkdirs w)
+        _ (binding [*ctx* {:work (.getPath w)}] (rm-rf w)) _ (.mkdirs w)
         t (str (.getPath w) "/t")
         cwd (volatile! (.getPath w))
         results (java.util.ArrayList.)]
@@ -271,7 +282,7 @@
                              in-lines (if (:in st) (str/split-lines (slurp (file @cwd (:in st)))) out)
                              res (case tool
                                    "rm" (do (doseq [x (remove #(str/starts-with? % "-") (rest ws))] (rm-rf (file @cwd x))) {:status 0})
-                                   "mkdir" (do (doseq [x (remove #(str/starts-with? % "-") (rest ws))] (.mkdirs (file @cwd x))) {:status 0})
+                                   "mkdir" (do (doseq [x (remove #(str/starts-with? % "-") (rest ws)) :let [d (file @cwd x)] :when (own? d)] (.mkdirs d)) {:status 0})
                                    "cd" (do (vreset! cwd (.getPath (file @cwd (second ws)))) {:status 0})
                                    "split-file" (do (split-file! (slurp (file @cwd (nth ws 1)) :encoding "ISO-8859-1") (file @cwd (nth ws 2))) {:status 0})
                                    "echo" (let [n? (= "-n" (second ws)) txt (str/join " " (if n? (nnext ws) (next ws)))] {:status 0 :out [txt] :raw (if n? txt (str txt "\n"))})
