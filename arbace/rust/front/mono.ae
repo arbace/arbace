@@ -2921,7 +2921,15 @@
                        :drop (if (build/needs-drop? c) [:fn (instance-symbol {:def (c/lang "drop_glue") :args [c] :shim :drop-glue})] [:null])
                        :size [:usize (long (:size l))]
                        :align [:usize (long (:align l))]
-                       :vptr (throw (ex-info "mono: a supertrait's vtable pointer" {:fact :vtable}))
+                       ;; queue 600c (slice 27c): a later supertrait's own vtable (TraitVPtr: vtable_allocation of C as that
+                       ;; supertrait), for one without parameters of its own (`dyn Error`'s Display after Debug); another refused
+                       :vptr (let [g (if (number? m)
+                                       (count (remove #(or (:self %) (= "Self" (str (:name %))) (= :lifetime (:kind %))) (:params (c/generics-of m))))
+                                       ;; (std's trait: its interface's generics, `(type "Self")` and lifetimes not counted)
+                                       (count (filter #(and (seq? %) (#{"type" "const"} (name (first %))) (not= "Self" (str (second %))))
+                                                      (:generics (get (:traits c/*si*) m)))))]
+                               (when (pos? (long (or g 0))) (throw (ex-info "mono: a generic supertrait's vtable pointer" {:fact :vtable})))
+                               [:vtable (vtable-alloc c m nil)])
                        :method (if-let [im (local-impl-method c (method-trait m) (method-name m))]
                                  (let [g (c/generics-of im)]
                                    (when (some #(#{:type :const} (:kind %)) (c/all-params g))
