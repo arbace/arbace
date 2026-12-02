@@ -26856,3 +26856,86 @@ Why: 600-6's decision (the record is the main line's refreshed tree, not 600c's 
 Alternatives considered: taking 600c's exports and own files as they were (built on code without 600e's passes.ae and 600g's
 typeck/build, and 600c's core export was mid-run); re-running std's rounds on regenerated deps interfaces (two more hours for 18
 rows of one known class; left to slice 21).
+
+## 2026-12-02 — Rust C6: slice 24c, the three cases' census and the backtrace crates' units (queue 600c, VM)
+
+What was done:
+- A census of the rustc defines left in abort.rs', eval/std.rs' and threads.rs' closures. The tool: a script over lib-unit's
+  closure, `.tmp/q600c/scripts/census24.ae`, with symbols demangled by c++filt. The own tree: q572's own files with 600c's
+  core and alloc.
+- The largest group was core's and alloc's items in the backtrace crates' units, about 375 a case, last built 11-28.
+- So those six crates' units were rebuilt (keys, whole exports, rounds, compares) with today's front end, core and alloc.
+  No source change.
+- One measure:
+  - the crates' L2 are now 575/579, 466/470, 233/233, 270/270, 40/40 and 44/44;
+  - core and alloc are unchanged;
+  - with q572's std-own.edn, abort.rs 1,095 -> 254 rustc's defines, eval/std.rs 1,587 -> 276, threads.rs 1,138 -> 260;
+  - the 74 cases 62,008 -> 19,219.
+
+Why: the coordinator's brief: take the largest class that core's and alloc's side can own. These are core's and alloc's
+bodies compared in the other crates' units, and no line had rebuilt those units since 11-28.
+
+Alternatives considered:
+- The drop-flag family (the brief's second choice): left for later.
+- core's and alloc's items in std's units (115 + 28 in abort.rs): std's L2, the main line's and 600g's; flagged in the report.
+
+No gate.
+
+## 2026-12-02 — Rust C6: slice 25c, the merges and RemoveUninitDrops for core and alloc (queue 600c, VM)
+
+What was done:
+- Merged eff72d23f and 21f7403c5. Every fix commit reverse-applies, and the parens balance.
+- Exported core and alloc again, whole, for 600g's typeck and build rules. No row lost.
+- The drop-flag family's cause: rustc runs RemoveUninitDrops (with SimplifyCfg-remove-false-edges) before ElaborateDrops for
+  core's and alloc's bodies, because those crates enable const_precise_live_drops. It removes the drop of a let's scrutinee
+  temporary that was moved out of, and with it the unwind edge that made ElaborateDrops flag the binding's drop.
+- Ported it: passes.ae 6bf21c7c6, build.ae 20a40e286, core_check.ae f4875da73 (all shared).
+- One measure: core L2 936 -> 937 of 937, alloc 378 -> 379 of 379, the 74 cases 19,219 -> 19,142 rustc's defines on the combined
+  tree (this cache's 194,571 -> 194,494), none up, no row lost.
+
+Sources: rustc-1.99.1-src's rustc_mir_transform/src/{lib.rs (mir_drops_elaborated_and_const_checked,
+run_analysis_to_runtime_passes), remove_uninit_drops.rs, elaborate_drops.rs}, rustc_const_eval/src/check_consts/{mod.rs
+(enforce_recursive_const_stability, is_fn_or_trait_safe_to_expose_on_stable, rustc_allow_const_fn_unstable),
+post_drop_elaboration.rs (checking_enabled)}, library/core/src/lib.rs and library/alloc/src/lib.rs (the feature),
+library/alloc/src/boxed.rs, library/core/src/array/mod.rs.
+
+Why: the brief's item 2. Both rows' rustc IR had no flag local, and the instance's drop being glue-less could not explain why
+the flag's stores were gone. A drop removed before elaboration does: rustc never made the flag.
+
+Alternatives considered:
+- Porting more of ElaborateDrops' flags: not needed. Ours already matches rustc's elaboration on the same input.
+- Removing glue-less drops at the instance: wrong for the generic MIR rustc keeps.
+- Skipped: the trait-default-body case of is_fn_or_trait_safe_to_expose_on_stable (a const trait's default body) and const
+  stability inherited from an enclosing impl; none of core's or alloc's measured bodies needs them.
+
+No gate.
+
+## 2026-12-02 — Rust C6: slice 26c, core's last item and std's const-unevaluated rows (queue 600c, VM)
+
+What was done:
+- core's last refused item, PadAdapter::wrap: its parameters are early-bound lifetimes only, so it is built as an item at erased
+  regions (requires_monomorphization). Commit f0505fba5, build_run.
+- std's "const unevaluated" rows, probed on a copy of q572's cache (`lu26s`, read-only for q572), cut-down unit compare. Each
+  rule is its own commit:
+  - generic-parent inline consts whose body is parameter-free evaluated whole: be1aaab58;
+  - an inline const's named constants read like eval-const-whole's: d0499f0ff;
+  - TypeId of a struct local to an impl method: d47251a78, mono;
+  - CTFE's ReifyFnPointer cast with mono's fn-ptr-symbol: 446189cb8 and d7826b7bf.
+  All the probed rows are equal: 14 of 14 L2, 2 of 2 items.
+- One core and alloc measure: core 937/937 and 278/278, alloc 379/379 and 28/28, no row lost.
+
+Sources: rustc-1.99.1-src's rustc_monomorphize/src/collector.rs (requires_monomorphization via generics' own_requires_monomorphization),
+rustc_const_eval/src/interpret/cast.rs (ReifyFnPointer: Instance::resolve_for_fn_ptr, fn_ptr), rustc_middle/src/mir/mod.rs
+(try_const_mono_switchint), library/std/src/path.rs (Components::next, HAS_PREFIXES), library/std/src/io/error.rs
+(from_raw_os_error's FUNCTIONS), library/alloc/src/io/buffered/bufwriter.rs (flush_buf), library/alloc/src/boxed/convert.rs
+(StringError), library/std/src/backtrace_rs/symbolize/gimli/lru.rs, library/core/src/fmt/builders.rs.
+
+Why: the brief's items 1 and 2.
+
+Alternatives considered:
+- Recording the parameter-free rule only for named std consts: inline consts are keyed by their parent, so the parent's
+  identity body is used.
+- For FUNCTIONS, reading the reified functions from the record: CTFE resolves them itself, and mono already resolves instances.
+- IS_UNIT and PrivateMethods are left: they are trait constants resolved through blanket impls, outside the brief's classes.
+
+No gate.
