@@ -29640,3 +29640,20 @@ hold was removed, `bin/gate` (essential) ran alone on the host in the worktree n
   - The checks themselves ran in about 2 h after the builds.
 - Nothing failed, so there is nothing to fix next cycle. mac/next's two journal commits after e89f5c3b5 (11b773596 and
   45a7de477, the Ghidra jobs and the survey) are docs only and reach main at the next gate.
+
+## 2026-12-02 — The user's decisions on the Ghidra program's 6.7 GB arbace/lang object
+
+The decisions were asked this morning, after the night's link failure (entry "the Ghidra demo's jobs 3 and 4") and the survey
+(entry "what fills arbace/lang's 6.67 GB object"; the main checkout's `.tmp/keep/lang-split-1201/NOTE.md`).
+- The fix: the staged split. (a) Now: program builds without DWARF, and one shared DynSub slot map. (b) Then: a program's classes in
+  a package of their own, `arbace/jp`, with a generated `arbace/jpdyn` for the program interfaces' Dyn and a hook in lang; j2g's
+  output stays byte for byte today's below a size threshold. (c) Before junitg1: a split along the class graph's strongly connected
+  components. The alternatives were shrinking alone (about 3.5 GB, too close to 4 GiB with junitg1 bigger) and splitting without
+  the shrink.
+- The proxy set: program builds keep all 183 proxyable classes, including runtime and JDK classes implementing program interfaces.
+  Narrowing it would cut up to 3.4 GB, but the REPL could no longer proxy the classes left out.
+- DWARF: off in program builds only (`--build-program`). The shipped executable, the seed and the gate's builds stay byte for byte.
+- The DynSub wrapper cost in the shipped build (74% of its lang object): later, after Ghidra, at a re-seed window. The other
+  choices were now, with the split (one j2g change, one re-seed), and never.
+- The names and the threshold were not asked separately: `arbace/jp`, `arbace/jpdyn`, as the survey proposed. The threshold is
+  set so that every program below it, and the shipped and gate builds, have j2g's output unchanged.
