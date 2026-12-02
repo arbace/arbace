@@ -1475,6 +1475,39 @@ WRAP
     done < "$work/controls/wanted.tsv"
     arbace_tool -m arbace.asm.arm64.objrt judge "$work" "${strict:-lenient}" "${corps[@]}" ;;
   object-verdict)
+    if [ "$arch" = riscv64 ]; then
+      # RV5: MC/RISCV's object tests (every file with an llvm-mc -filetype=obj RUN line) by their own CHECK lines
+      # (arbace.asm.riscv64.objcheck; no LLVM tool): each run's object assembled by Arbace under the run's llvm-mc options, its
+      # viewer's text Arbace's; rows test/asm/objverdict-results-riscv64.edn, classes divergences-objverdict-riscv64.edn,
+      # controls controls-objverdict-riscv64.txt (a test's object held to another's lines); --only FILE: the listed names alone
+      shift; record= only=
+      while [ $# -gt 0 ]; do case $1 in --record) record=1; shift ;; --only) only=$2; shift 2 ;; *) shift ;; esac; done
+      ensure
+      d=$src/llvm-project-23.1.5.src/llvm/test/MC/RISCV vl=$lists/mc-riscv-obj.list
+      mkdir -p "$lists"
+      grep -rl -e 'filetype[= ]obj' -e 'filetype obj' --include='*.s' "$d" | LC_ALL=C sort \
+        | awk -v d="$d/" '{ n = substr($0, length(d) + 1); sub(/\.s$/, "", n); gsub(/\//, "__", n); print n "\t" $0 }' > "$vl"
+      echo "repr-asm: mc-riscv-obj: $(wc -l < "$vl") files"
+      if [ -n "$only" ]; then awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' "$only" "$vl" > "$asm_tmp/only.list"; vl=$asm_tmp/only.list; fi
+      work=$root/.tmp/repr-asm/objverdict-riscv64; rm -rf "$work"; mkdir -p "$work"
+      GOMEMLIMIT=${REPR_ASM_OBJ_MEM:-1800MiB} arbace_tool -m arbace.asm.riscv64.objcheck check "$vl" mc-riscv-obj "$work"
+      fails=0
+      while read -r cid subj ref; do
+        case $cid in ''|'#'*) continue ;; esac
+        sp=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lists/mc-riscv-obj.list")
+        rp=$(awk -F'\t' -v n="${ref#*/}" '$1 == n { print $2 }' "$lists/mc-riscv-obj.list")
+        if [ -z "$sp" ] || [ -z "$rp" ]; then echo "FAIL: control $cid: left (not in the corpus)"; fails=$((fails + 1)); continue; fi
+        v=$(arbace_tool -m arbace.asm.riscv64.objcheck control "$sp" "$rp" | tail -1)
+        if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
+      done < "$root/test/asm/controls-objverdict-riscv64.txt"
+      if [ -n "$record" ] && [ $fails != 0 ]; then echo "repr-asm object-verdict: not recorded: $fails controls did not fail"; record=; fi
+      [ -n "$only" ] && [ -n "$record" ] && { echo "repr-asm object-verdict: --only does not record"; record=; }
+      if [ -z "$only" ]; then
+        arbace_tool -m arbace.asm.riscv64.objcheck judge "$root/test/asm/objverdict-results-riscv64.edn" "$work" \
+          "$root/test/asm/divergences-objverdict-riscv64.edn" "${record:-}" || fails=$((fails + 1))
+      fi
+      [ $fails = 0 ]; exit
+    fi
     if [ "$arch" = amd64 ]; then
       # queue 337: MC/X86's object tests mc-x86-obj leaves out by their own CHECK lines (arbace.asm.amd64.objcheck; no LLVM tool):
       # each object run's CHECK lines held to Arbace's view of Arbace's object (llvm-objdump -d decoded and printed by Arbace);

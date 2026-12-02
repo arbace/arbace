@@ -121,7 +121,12 @@
   "The specifiers whose relocation makes its symbol STT_TLS (RISCVELFObjectWriter::getRelocType)."
   {"tprel_hi" "TPREL_HI" "tls_ie_pcrel_hi" "TLS_IE_PCREL_HI" "tls_gd_pcrel_hi" "TLS_GD_PCREL_HI" "tlsdesc_hi" "TLSDESC_HI"})
 
-(defn- format-of [op] (or (:format ((:insns @enc/table) op)) "Other"))
+(def ^:private insn-formats
+  "The DirectiveInsn* records' formats (RISCVInstrFormats.td's, RISCVInstrFormatsC.td's: codegen-only, not in the table)."
+  {"InsnR" "R" "InsnR4" "R4" "InsnI" "I" "InsnI_Mem" "I" "InsnS" "S" "InsnB" "B" "InsnU" "U" "InsnJ" "J" "InsnCR" "CR"
+   "InsnCI" "CI" "InsnCIW" "CIW" "InsnCSS" "CSS" "InsnCL" "CL" "InsnCS" "CS" "InsnCA" "CA" "InsnCB" "CB" "InsnCJ" "CJ"})
+
+(defn- format-of [op] (or (insn-formats op) (:format ((:insns @enc/table) op)) "Other"))
 
 (defn fixup-kind
   "getImmOpValue: [KIND RELAX-CANDIDATE] of the instruction `op`'s expression operand with specifier `spec` (nil: a symbol or
@@ -192,7 +197,18 @@
 (def ^:private relaxed-op
   {"C_BEQZ" "BEQ" "C_BNEZ" "BNE" "C_J" "JAL" "C_JAL" "JAL"
    "BEQ" "PseudoLongBEQ" "BNE" "PseudoLongBNE" "BLT" "PseudoLongBLT" "BGE" "PseudoLongBGE" "BLTU" "PseudoLongBLTU"
-   "BGEU" "PseudoLongBGEU"})
+   "BGEU" "PseudoLongBGEU" "BEQI" "PseudoLongBEQI" "BNEI" "PseudoLongBNEI"})
+
+(def ^:private inverted-imm {"PseudoLongBEQI" "BNEI" "PseudoLongBNEI" "BEQI"})
+
+(defn- encode-long
+  "expandLongCondBr: {:size :word :parts}, the inverted branch over a JAL (Zibi's BEQI/BNEI too)."
+  [st mc]
+  (if-let [inv (inverted-imm (:op mc))]
+    (let [b (enc/encode-mc (-> mc (assoc :op inv) (update :v (fn [v] (into {} (for [[k x] v] [k (if (:expr x) {:imm 8} x)]))))))
+          j (enc/encode-mc (enc/mc "JAL" {:reg [:x 0]} {:imm 0}))]
+      {:size 8 :word (bit-or (long (:word b)) (bit-shift-left (long (:word j)) 32)) :parts [[inv 0 4] ["JAL" 4 4]]})
+    (#'rlx/encode-long st mc nil)))
 
 (defn- may-relax? [e] (and (relaxed-op (:op (:mc e))) (not (enc/has? (:st e) "FeatureExactAssembly"))))
 
@@ -204,7 +220,7 @@
   [ctx e]
   (let [mc (:mc e)]
     (if (str/starts-with? (:op mc) "PseudoLong")
-      (let [l (#'rlx/encode-long (:st e) mc nil)
+      (let [l (encode-long (:st e) mc)
             x (some (fn [[_ y]] (:expr y)) (:v mc))
             off (long (second (second (:parts l))))]
         {:bytes (word-bytes (:word l) (:size l))
@@ -221,12 +237,20 @@
     :rvc-imm true
     false))
 
+(declare leb-bytes leb-value)
+
 (defn- needs-relax? [ctx c ^long stretch]
   (let [m @c]
+    (if (:leb m)
+      ;; relaxLEB: the LEB's size by its value at this layout, never smaller than before
+      (let [v (leb-value ctx c)
+            bs (leb-bytes (:leb m) v (count (:bytes (:enc m))))]
+        (when-not (= bs (:bytes (:enc m))) (swap! c assoc-in [:enc :bytes] bs))
+        false)
     (and (may-relax? (:e m))
          (some (fn [fx] (let [[val resolved] (o/eval-fixup ctx c fx stretch)]
                           (or (not resolved) (out-of-range? (first (nth fx 3)) (long val)))))
-               (:fixups (:enc m))))))
+               (:fixups (:enc m)))))))
 
 (defn- uncompress [mc]
   (let [v (:v mc) t {:expr (some (fn [[_ y]] (:expr y)) v)}]
@@ -277,12 +301,42 @@
               (or (#{:data :relax :align :nops} (:kind fm)) (and (= :fill (:kind fm)) (not (:reported fm)))) (recur (inc i) bb aa)
               :else false)))))
 
+(def ^:private ^:dynamic *no-fold* false)
+
+(defn- emit-fold
+  "MCExpr::evaluateAsAbsolute before the layout (attemptToFoldSymbolOffsetDifference's slow path): the value of E when it is a
+  constant or a difference of two labels of one section with only data between them and no linker-relaxable instruction
+  across, else nil."
+  [ctx e]
+  (let [v (try (binding [*no-fold* true] (o/value ctx e 0)) (catch arbace.lang.ExceptionInfo _ nil))]
+    (cond
+      (nil? v) nil
+      (and (nil? (:add v)) (nil? (:sub v))) (:c v)
+      (and (:add v) (:sub v))
+      (let [pa (place ctx (:add v)) pb (place ctx (:sub v))]
+        (when (and pa pb (= (:sec @(first pa)) (:sec @(first pb))))
+          (let [[ca ^long oa] pa [cb ^long ob] pb
+                ia (long (:order @ca)) ib (long (:order @cb))
+                rev (if (= ia ib) (< oa ob) (< ia ib))
+                [fb sbo fa sao sign] (if rev [ca oa cb ob -1] [cb ob ca oa 1])
+                cs (chunks-of ctx fb)]
+            (loop [i (long (:order @fb)) disp 0 bb false aa false]
+              (let [f (.get cs (int i)) fm @f size (o/chunk-size f)
+                    bb (or bb (and (:lr fm) (or (not (identical? f fb)) (not= (long sbo) size))))
+                    aa (or aa (and (:lr fm) (or (not (identical? f fa)) (= (long sao) size))))]
+                (cond (and bb aa) nil
+                      (identical? f fa) (+ (long (:c v)) (* (long sign) (+ disp (- (long sao) (long sbo)))))
+                      (= :data (:kind fm)) (recur (inc i) (+ disp size) bb aa)
+                      :else nil))))))
+      :else nil)))
+
 (defn- fold-diff? [ctx a b]
-  (or o/*in-set*
-      (let [pa (place ctx a) pb (place ctx b)]
-        (cond (and pa pb (not (lr-section? ctx (:sec @(first pa))))) true
-              (and pa pb) (foldable? ctx pa pb)
-              :else (not (some #(when-let [[sc] (o/sym-offset ctx % 0)] (and (not= :abs sc) (lr-section? ctx sc))) [a b]))))))
+  (and (not *no-fold*)
+       (or o/*in-set*
+           (let [pa (place ctx a) pb (place ctx b)]
+             (cond (and pa pb (not (lr-section? ctx (:sec @(first pa))))) true
+                   (and pa pb) (foldable? ctx pa pb)
+                   :else (not (some #(when-let [[sc] (o/sym-offset ctx % 0)] (and (not= :abs sc) (lr-section? ctx sc))) [a b])))))))
 
 (defn- pcrel-resolved?
   "isPCRelFixupResolved: the target less the fixup's chunk's start folds."
@@ -309,7 +363,31 @@
               fx (first (filter #(= (long (first %)) (long off)) fxs))]
           (when (and fx (hi-kinds (first (nth fx 3)))) [c fx]))))))
 
+(defn leb-bytes
+  "encodeULEB128/encodeSLEB128 of V (KIND :uleb or :sleb) padded to PAD bytes at least."
+  [kind ^long v ^long pad]
+  (loop [v v n 1 out []]
+    (let [b (bit-and v 0x7f)
+          v2 (if (= kind :uleb) (unsigned-bit-shift-right v 7) (bit-shift-right v 7))
+          more (if (= kind :uleb) (not (zero? v2)) (not (or (and (zero? v2) (zero? (bit-and b 0x40))) (and (= v2 -1) (pos? (bit-and b 0x40))))))]
+      (if (or more (< n pad))
+        (recur v2 (inc n) (conj out (bit-or b 0x80)))
+        ;; (past the value's own bytes the padding: 0x80, or 0xff for a negative signed one, the last 0x00 or 0x7f)
+        (conj out b)))))
+
+(defn leb-value
+  "The LEB chunk's value at this layout (evaluateKnownAbsolute: a difference folded across linker relaxation), or 0."
+  ^long [ctx c]
+  (let [v (try (o/value ctx (nth (first (:fixups (:enc @c))) 2) 0) (catch arbace.lang.ExceptionInfo _ nil))]
+    (if (and v (nil? (:add v)) (nil? (:sub v))) (long (:c v)) 0)))
+
 (defn- eval-fixup [ctx c [_ _ e kind :as fx] _stretch]
+  (when (= :leb (first kind))
+    (let [v (binding [o/*in-set* false] (o/value ctx e 0))]
+      (when-not (or (and (nil? (:add v)) (nil? (:sub v))) (let [k (o/value ctx e 0)] (and (nil? (:add k)) (nil? (:sub k)))))
+        (o/fail (str "." (name (nth kind 2)) "128 expression is not absolute") e))
+      (when (and (= :sleb (nth kind 2)) (or (:add v) (:sub v)))
+        (o/fail ".sleb128 expression is not absolute" e))))
   (when (#{:pcrel-lo12-i :pcrel-lo12-s} (first kind))
     (let [v (binding [o/*in-set* false] (o/value ctx e 0))
           [hc hfx] (or (when-let [s (:add v)] (hi-fixup ctx s))
@@ -335,12 +413,16 @@
           (and resolved pcrel) (pcrel-resolved? ctx (:add v) c)
           :else resolved)))
 
-(defn- reloc-extra [_ctx kind foff]
+(defn- reloc-extra [ctx kind foff]
   (let [[k lr] kind]
     (when (and kind (not= k :align))
       {:before (when-let [vendor (case k (:qc-e-branch :qc-abs20-u :qc-e-32 :qc-e-call-plt) "QUALCOMM" :nds-branch-10 "ANDES" nil)]
-                 (let [n (str vendor "\u0000vendor")]
-                   (swap! *rv* update :vendors (fnil conj #{}) n)
+                 ;; maybeAddVendorReloc: a local symbol of the vendor's name, valued 0, registered when first used
+                 (let [n (str vendor "\u0000vendor") s (o/symbol! ctx n)]
+                   (when-not (:var @s)
+                     (o/register! ctx n)
+                     (swap! s assoc :var 0 :out-name vendor :bind elf/STB_LOCAL))
+                   (swap! s assoc :used-in-reloc true)
                    [{:offset foff :sym n :type 191 :addend 0}]))
        :after (when (and lr (relax-reloc? k)) [{:offset foff :sym nil :type 51 :addend 0}])})))
 
@@ -386,6 +468,8 @@
   (let [off (long off)]
     (cond
       reloc? nil
+      ;; a LEB whose difference folds: its value, padded to the fragment's size (relaxLEB's evaluateAsAbsolute)
+      (= :leb (first kind)) (let [n (.size bs) b (leb-bytes (nth kind 2) x n)] (.clear bs) (.addAll bs ^java.util.Collection b))
       (zero? x) nil
       (nil? kind) (do (when (and (< (long size) 8)
                                  (not (<= (- (bit-shift-left 1 (dec (* 8 (long size))))) x (dec (bit-shift-left 1 (* 8 (long size)))))))
@@ -425,8 +509,10 @@
                   (o/fail "unsupported relocation type")))))
 
 (defn- sub-types [kind ^long size]
-  (when kind (o/fail "expected relocatable expression"))
-  (case size 1 [33 37] 2 [34 38] 4 [35 39] 8 [36 40] (o/fail "unsupported fixup size")))
+  ;; a LEB's pair (RISCVAsmBackend::relaxLEB128's FK_Data_leb128; a signed one is not absolute)
+  (when (and (= :leb (first kind)) (not= :uleb (nth kind 2))) (o/fail ".sleb128 expression is not absolute"))
+  (when (and kind (not= :leb (first kind))) (o/fail "expected relocatable expression"))
+  (if (= :leb (first kind)) [60 61] (case size 1 [33 37] 2 [34 38] 4 [35 39] 8 [36 40] (o/fail "unsupported fixup size"))))
 
 ;; writeNopData: an odd byte zero, a c.nop for 2 bytes (with or without C), then `addi x0, x0, 0`
 (defn- nops ^java.util.List [^long n _mode]
@@ -542,8 +628,41 @@
       ("dword" "quad" "8byte") (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 8))
       "byte" (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 1))
       "align" (o/directive! ctx (cons 'asm/p2align args))
-      ("uleb128" "sleb128") (doseq [e args] (o/data! ctx) (o/bytes! ctx ((if (= h "uleb128") uleb-bytes sleb-bytes) (long (cv e)))))
+      ("uleb128" "sleb128")
+      (doseq [e args]
+        (let [e (o/resolve-expr ctx e) k (if (= h "uleb128") :uleb :sleb)]
+          (if-let [c (or (o/const-value e @(:syms ctx)) (emit-fold ctx e))]
+            (do (o/data! ctx) (o/bytes! ctx ((if (= k :uleb) uleb-bytes sleb-bytes) (long c))))
+            ;; an LEB fragment (MCObjectStreamer::emitULEB128Value): its size the value's at the layout, its pair of
+            ;; relocations when the difference does not fold
+            (do (o/visit-syms! ctx e)
+                (o/add-chunk! (o/cur-sec ctx)
+                              (o/new-chunk :relax {:leb k :pos @(:pos ctx)
+                                                   :enc {:bytes [0] :fixups [(o/with-pos ctx [0 0 e [:leb false k] false 0])]}}))))))
       "variant_cc" (let [n (o/sym-name (first args))] (o/register! ctx n) (swap! (o/symbol! ctx n) assoc :st-other 0x80) nil)
+      ;; .reloc OFFSET, TYPE, EXPR (RISCVAsmBackend::getFixupKind: R_RISCV_* and the vendors' names, BFD_RELOC_NONE/32/64)
+      "reloc" (let [[off t e] args
+                    tn (if (integer? t) (long t) (str t))
+                    type (cond (integer? tn) tn
+                               (str/starts-with? tn "R_RISCV_") (let [k (subs tn 8)] (or (get reloc-numbers k) (second (get vendor-relocs k))
+                                                                                          (when-let [[_ n] (re-matches #"CUSTOM(\d+)" k)] (Long/parseLong n))))
+                               :else ({"BFD_RELOC_NONE" 0 "BFD_RELOC_32" 1 "BFD_RELOC_64" 2} tn))
+                    _ (when-not type (o/fail "unknown relocation name" t))
+                    off (o/resolve-expr ctx off) e (o/resolve-expr ctx (or e 0))]
+                (o/visit-syms! ctx e)
+                (.add ^java.util.ArrayList (:reloc-directives ctx) [off type e @(:pos ctx) (:index @(o/cur-sec ctx))])
+                nil)
+      ;; .float/.single and .double: IEEE binary32 and binary64, little-endian (emitValue of the constant's bits)
+      ("single" "float" "double")
+      (let [n (if (= h "double") 8 4)]
+        (o/data! ctx)
+        (doseq [x args]
+          (let [dv (cond (number? x) (double x)
+                         (= 'float (head x)) (Double/parseDouble (str (second x)))
+                         (and (= '- (head x)) (= 2 (count x)) (= 'float (head (second x)))) (- (Double/parseDouble (str (second (second x)))))
+                         :else (o/unsupported :expression (str "." h " " (pr-str x))))
+                bits (if (= n 8) (Double/doubleToRawLongBits dv) (bit-and (long (Float/floatToRawIntBits (float dv))) 0xffffffff))]
+            (o/bytes! ctx (for [i (range n)] (bit-shift-right bits (* 8 i)))))))
       :unhandled)))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -571,12 +690,6 @@
           le4 (fn [^long n] (for [i (range 4)] (bit-and (bit-shift-right n (* 8 i)) 0xff)))]
       (o/data! ctx)
       (o/bytes! ctx (concat [0x41] (le4 total) vendor [1] (le4 tagged) body)))))
-
-(defn- vendor-symbols! [ctx]
-  (doseq [n (sort (:vendors @*rv*))]
-    (let [s (o/symbol! ctx n)]
-      (o/register! ctx n)
-      (swap! s assoc :var 0 :out-name (first (str/split n #"\u0000")) :bind elf/STB_LOCAL :used-in-reloc true))))
 
 (defn- eflags [_ctx]
   (let [s0 (:st0 @*rv*) abi (:abi @*rv*) fs (:features s0)
@@ -612,7 +725,7 @@
    :reloc-extra reloc-extra
    :sub-types sub-types
    :eflags eflags
-   :finish (fn [ctx] (align-relocs! ctx) (attributes! ctx) (vendor-symbols! ctx))
+   :finish (fn [ctx] (align-relocs! ctx) (attributes! ctx))
    :read-text (fn [_ctx src] (asm/read-items src {:arch :riscv64 :syntax :gnu}))
    :insn-text (fn [_ctx f] (asm/print-text [f] {:arch :riscv64 :syntax :gnu}))
    :on-data (fn [ctx] (mapping! ctx :data))
