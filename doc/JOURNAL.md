@@ -27102,3 +27102,20 @@ doc/rust/RUST-NOTES.md, "H2: the host's own-build gaps"; scratch in the worktree
 Measure at c2bf65693, `bin/rsi check --front own`, five concurrent checks as H1's, no --record: synthetic 67 of 67 pass, 67 own
 (H1 66); samples 6 of 6 pass, 5 own (H1 4; threads.rs the pack's); the four controls differ. rust-front essential and
 core-essential pass. No gate.
+
+## 2026-12-02 — Rust C6: slice 25g, threads.rs own under rsi, and Unsize of struct tails and Unique (queue 600g, VM)
+
+Merged the main line's slice 21 (04aa75d83) and the host's rust-host-1202b (3828c05a4); in both, the journal's conflicts
+kept both lines' entries.
+- H2's threads.rs. This cache lacked std-iface-native.edn, so I assembled one with core's whole pass (core-whole-iface.edn,
+  CORE_NATIVE_IFACE). rsi-build threads then reproduced the host's stop. RF_PROMOTED_TRACE named the CTFE's wanted const
+  fns: LocalKey::new, LazyStorage::new, RefCell::new, UnsafeCell::new and MaybeUninit::uninit. Fix d0a7c5ca9: ctfe-core-map
+  serves the CTFE call sites alone from RF_CTFE_NATIVE, and rsi-build's plain configuration defaults it to
+  native-{core,alloc,std}-ctfe.edn and lib-unit's core and alloc exports. Alternatives considered: setting RF_CORE_NATIVE
+  (it would make every core body native, the --native-core configuration's change, not this fix's), and per-key extracts
+  of core's bodies (each run found another wanted fn). rsi-build threads: consts 4/4, tls-inits 2/2, own.
+- typeck e77a38fe2: Unsize of a struct's tail behind a reference (array::IntoIter::unsize_mut) and of Unique and NonNull
+  (Box<[T]>'s Default). The re-exported bodies hold PointerCoercion(Unsize).
+On the user's repeated "avoid redundancy and unnecessary tests", the coordinator cut my whole std compare. I stopped it by
+its process group; the main line's slice 22 measure gives the numbers. The samples check already running finished once:
+6 of 6 pass, own 6 of 6, the control differs.

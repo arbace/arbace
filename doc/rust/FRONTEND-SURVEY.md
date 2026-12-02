@@ -7753,6 +7753,32 @@ No equal row lost; no new rustc row. Wanted keys (not recorded): core io-io_slic
 core_simd-swizzle-Swizzle-concat_swizzle-{constant#0}; gimli read-line-{impl#7}-new and read-line-{impl#13}-header (with
 the five gimli bodies b52 re-exported, for 600c); as before libc CLOCK_MONOTONIC and {impl#86}::default, core _mm_pause.
 
+### Slice 25g: threads.rs own under rsi (H2's constants), Unsize of struct tails and Unique (queue 600g)
+
+Merged the main line's slice 21 (04aa75d83, 0a939bb19) and the host's rust-host-1202b (3828c05a4, d86da6cd4).
+1. The host's H2 threads.rs. This cache had no std-iface-native.edn, so H2's RF_EXTRA_IFACE default was off. I assembled one:
+   `CORE_NATIVE_IFACE=.tmp/rust-front/core/core-whole-iface.edn bin/rust-front std-iface-native`, since core/native-iface.edn
+   here is core-check's supplement. Then rsi-build threads reproduced the diagnosis (consts 0/3 then 0/4, tls-inits 0/2).
+   With RF_PROMOTED_TRACE=1, "ctfe wanted" named std's LocalKey::new and LazyStorage::new, and under them core's
+   RefCell::new, UnsafeCell::new and MaybeUninit::uninit. Their exported bodies were read from RF_CORE_NATIVE only, which
+   only --native-core sets. Fix d0a7c5ca9 (build_run.ae, rust-front): ctfe-core-map serves the two CTFE call sites
+   (promoted constants, thread-locals' initializers) from RF_CTFE_NATIVE beside native-core-map. No instance takes these
+   bodies, so the plain configuration's instances stay the record's. rsi-build's plain default is
+   $work/{core,alloc,std}/native-*-ctfe.edn and lib-unit's core and alloc exports; `none` turns it off. std's file is
+   `bin/rust-front lib-export --keys KEYS std .tmp/rust-front/std/native-std-ctfe.edn` (thread-local-{impl#4}-new,
+   sys-thread_local-native-lazy-{impl#2}-new). rsi-build threads: consts 4/4, tls-inits 2/2, front.tsv `own`.
+2. The next unowned class in threads.rs (classified on 24g's measure; the main line's cache was mid-run for slice 22):
+   coercions rustc makes as Unsize that ours left out, so the result kept the unsized type and the thin pointer was read as
+   a pair. typeck e77a38fe2: a reference to an ADT whose argument goes array -> slice (array::IntoIter::unsize_mut) is
+   reborrowed and Pointer(Unsize)'d; Unique and NonNull are CoerceUnsized like Box, Rc and Arc (Box<[T]>'s Default). The
+   bodies are core's and alloc's: re-exported into this copy only, for 600c.
+Checks, per the user's "avoid redundancy and unnecessary tests":
+- The fixes were probed on the rows they touch: rsi-build threads (H2), and the re-exported bodies' MIR (Unsize).
+- The whole std compare I had started was stopped. The main line's slice 22 measure is the record and gives the numbers.
+- `bin/rsi check --front own --corpus samples` was already running and was let finish, once: 6 of 6 pass, **own 6 of 6** (the host's H2: 5, threads.rs the pack's); the control std-vs-panics differs.
+Wanted keys (not recorded): core array-iter-{impl#0}-unsize_mut and alloc boxed-{impl#12}-default (re-export on this code,
+600c); std thread-local-{impl#4}-new and sys-thread_local-native-lazy-{impl#2}-new for native-std-ctfe.edn.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
