@@ -1793,6 +1793,13 @@
             (or (probe-assoc-fn [:adt p (fresh-args p)] (second names)) [:unknown]))
           :else [:unknown])))
 
+(defn- const-path-ty?
+  "A generic argument written as a one-segment type path that resolves to a constant (collect's const-path-arg?)"
+  [t]
+  (and (map? t) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
+       (let [r (try (c/res-def (:path t)) (catch Throwable _ nil))]
+         (and (#{:local :ext} (first r)) (str/starts-with? (str (nth r 2 nil)) "Const")))))
+
 (defn- apply-turbofish
   "A value path's explicit generic arguments (`size_of::<T>`): its own parameters' variables unified with them"
   [e t]
@@ -1809,7 +1816,13 @@
                    (nth t 2))
             own (vec (take-last (count tys) (remove c/region? args)))]
         (doseq [[v a] (map vector own tys)]
-          (if (:ty a) (unify v (body-ty (:ty a))) (unify v (c/lower-const-arg (:const a)))))))
+          (cond
+            ;; queue 600c (slice 27c): a type path that names a constant is a const argument (the parser's ambiguity:
+            ;; swap_nonoverlapping_bytes' `swap_nonoverlapping_chunks::<CHUNK_SIZE>`, a local `const CHUNK_SIZE`), its value as a
+            ;; const argument's
+            (const-path-ty? (:ty a)) (unify v (c/lower-const-arg {:kind :path :path (:path (:ty a))}))
+            (:ty a) (unify v (body-ty (:ty a)))
+            :else (unify v (c/lower-const-arg (:const a)))))))
     ;; RF15: a unit variant's or unit struct's path with arguments on its last segment (`None::<u8>`: instantiate_value_path
     ;; gives a variant's segment's arguments to its enum): the ADT's arguments
     (when (and tys (= :adt (first t)))

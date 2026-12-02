@@ -681,6 +681,14 @@
                     our-gm (chk/global-map (filter anon-constant? (cg/module-extras gl)))
                     l2-rows (judge (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs)
                     rows (judge ours our-gm theirs)
+                    ;; queue 600 (slice 22): the functions codegen itself defines in the module (catch_unwind's internal
+                    ;; __rust_try, codegen_gnu_try's), no item's or callee's: judged against the unit's define of the same name, an
+                    ;; equal one the own tree's too (`lib-unit extra`)
+                    row-syms (set (keep second (concat ours l2-ours)))
+                    extra (vec (for [x (cg/module-extras gl) :when (and (seq? x) (= 'llvm/define (first x)))
+                                     :let [nm (name (second x))] :when (not (contains? row-syms nm))]
+                                 [nm nm x nil]))
+                    extra-rows (when (seq extra) (judge extra our-gm (ir-forms std crate (map second extra))))
                     ctl (control ours our-gm theirs)]
                 ;; queue 566: LIB_UNIT_DUMP=REGEX writes each matching item's two sides, normalized as judge compares them, one
                 ;; form a line, into LIB_UNIT_DUMP_DIR (default .tmp/lib-unit-dump): DEF.ours and DEF.rustc
@@ -695,8 +703,8 @@
                 ;; queue 586 (C6 L4.1): LIB_UNIT_OWN=FILE writes the equal defines' forms (the items' and L2's, after the inliner)
                 ;; with the module's globals, which `own` splices into the own copy of std's IR
                 (when-let [of (System/getenv "LIB_UNIT_OWN")]
-                  (let [fs (into {} (for [[_ sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours)) :when f] [sym f]))
-                        eq (distinct (for [[_ sym k] (concat rows l2-rows) :when (= k :equal)] sym))]
+                  (let [fs (into {} (for [[_ sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours) extra) :when f] [sym f]))
+                        eq (distinct (for [[_ sym k] (concat rows l2-rows extra-rows) :when (= k :equal)] sym))]
                     (spit of (binding [*print-meta* false]
                                (pr-str {:crate crate :globals (vec (filter #(= 'llvm/global (first %)) (cg/module-extras gl)))
                                         :defines (vec (for [sy eq :when (get fs sy)] [sy (get fs sy)]))})))
@@ -711,6 +719,8 @@
                                   (when why (str " (" (str/replace (subs (str why) 0 (min 300 (count (str why)))) #"[\x00-\x08\x0b-\x1f\x7f]" "?") ")")))))
                   (println (str "lib-unit l2 compare: " crate ": " (count l2-rows) " callees: "
                                 (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) l2-rows)) " " (name k)))))))
+                (doseq [[d _ k why] extra-rows]
+                  (println (str "lib-unit extra " (name k) " " d (when why (str " (" (subs (str why) 0 (min 300 (count (str why)))) ")")))))
                 (println (str "lib-unit compare: " crate ": " (count rows) " items: "
                               (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) rows)) " " (name k))))))
                 (if ctl
