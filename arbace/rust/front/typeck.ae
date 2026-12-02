@@ -2849,7 +2849,7 @@
   [p expected env dbm]
   (let [ex (shallow expected)
         ;; peel references for non-reference patterns (match ergonomics)
-        [ex dbm] (if (and (#{:tuple :struct :tuple-struct :lit :path :range :slice} (:kind p)) (= :ref (first ex)))
+        [ex dbm] (if (and (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
                    (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
                    [ex dbm])]
     (when (and *extra* (:hir-id p))
@@ -2951,6 +2951,12 @@
               :struct (let [m (into {} fs)] (doseq [f (:fields p)] (check-pat (:pat f) (get m (:ident f) [:unknown]) env dbm)))
               nil))))
       :or (doseq [sp (:pats p)] (check-pat sp ex env dbm))
+      ;; queue 600 H5: check_pat_box: `box P` of a Box<T, A>, P against T (`let box ref _x = Box::new(..)`, lifetimes/
+      ;; rvalue-lifetime-drop-timing.rs: _x was left `{?}`); of another type a fresh variable, as before
+      :box (let [inner (if (and (= :adt (first ex)) (= "alloc::boxed::Box" (second ex)) (seq (nth ex 2 nil)))
+                         (first (nth ex 2))
+                         (fresh :ty))]
+             (check-pat (:pat p) inner env dbm))
       ;; a slice pattern: each element the array's or slice's element type, a rest binding (`r @ ..`) the subslice
       :slice (let [[ex dbm] (if (= :ref (first ex))
                                (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
