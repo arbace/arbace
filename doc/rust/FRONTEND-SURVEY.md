@@ -8046,3 +8046,40 @@ Left (std's differing callees, by class):
   of impl, mono's.
 - rust_eh_personality_impl: `#[rustc_force_inline]` sign_lpad. The ForceInline MIR pass is not ported, and std has this one use.
 - Timespec::to_timespec: libc's timespec Default impl number (a stale libc cache, the main agent's).
+
+### Slice 21e (queue 600e): SIMD vectors as SSA values; the specialization class
+
+5ac36071d merges the slice 19 line (eff72d23f). The only conflict was the journal; both sides are kept. Its sort rows are 600g's
+bdc86d4cd (ptr::copy's precondition at count 1), which arrive with the merge.
+
+The rules:
+- codegen.ae (7c04c5a2f): a SIMD vector is a backend immediate (analyze.rs' non_ssa_locals: is_backend_immediate holds for
+  BackendRepr::SimdVector). A vector local is SSA unless it is an argument (passed by pointer, the caller's memory), an
+  aggregate's or another rvalue's destination, borrowed, or projected past a newtype field of the same vector (Mask's Simd).
+  - Its operand is the vector loaded (load_operand's Immediate).
+  - As an argument it is stored into a scratch of its layout (codegen_argument: an Immediate under PassMode::Indirect).
+  - As an indirect return into an SSA local it goes into a temporary, loaded after the call (ReturnDest::IndirectOperand).
+  - The SIMD intrinsics take and give the immediate, and a transmute between vectors, or from a vector to a scalar, is a bitcast.
+  The operand, assignment and argument paths share the value's form, so this is one commit, not one per path. It fixes
+  core_simd's valid, resize, to_bitmask_impl and bitand, and simd_contains' closure (probe ps: every core_simd row equal; 35
+  rows differs -> equal against 20e's ps over the same root, with the merge's).
+- typeck.ae (b4f88b310): clauses-entail? fills a clause's omitted defaulted trait parameters (`T: BytewiseEq`'s `Rhs = Self`)
+  before elaborating supertraits. That is specializes' entailment for SliceContains' BytewiseEq impl over its PartialEq impl.
+  BytewiseEq's own facts are missing from core's export: cmp/bytewise.rs is not among the interface's extra files. With it added
+  to a local copy of the list (work/iface-extra-21.txt, not committed) core's export carries the trait and its impls. Even so,
+  `<[u8]>::contains` still calls impl#17 (`Xsf_`, the PartialEq impl) where rustc calls impl#18 (`Xsg_`). The selection's other
+  half is still to find: the impls' rank in resolve-assoc-fn, or BytewiseEq's impl predicates at u8. OsString's `From<&T>` is
+  the same specialization class.
+
+The measure, against 20e by symbol (dev3 -> dev4, the same targets; caches: core exported twice, the second time with
+bytewise.rs among the extra files, alloc and std once, all on this tree):
+- 45 rows gained (37 differs -> equal, 8 refused -> equal), **none lost**.
+- 2 rows refused -> differs: Components::next's and spec_from_iter_nested's rows, now built.
+- 10 new rows, all equal.
+- **L2 5,832 equal / 58 differ / 51 refused of 5,941**. Items 303 equal, 6 differ of 325.
+- own 8,195 -> **8,250**, read back equal, both controls differ. own-std: 73 down, 0 up, 1 same.
+- **abort.rs 887 -> 832 rustc's of 8,935** (std 258 -> 203). eval/std.rs 1,475 -> 1,420; threads.rs 1,320 -> 1,265.
+- Most of the gain is core_simd's rows (this slice) and the sort family (the merge).
+
+Left: the specialization selection above. Not mine: OnceCell::try_init and RangeInclusive::next (the drop-flag family, 600c),
+rust_eh_personality_impl's ForceInline (600g), Timespec's libc cache (the main line).

@@ -26966,3 +26966,17 @@ Measured once: std's two rounds and compare, own, closures; then object rebuilt 
 for raw_eq. std items 370 -> 376 of 385, L2 6,242 -> 6,353 equal of 6,483, no equal row lost; own 9,923; threads.rs 842 ->
 180 rustc's (std 161, non-core 14); abort.rs 831 -> 174; beyond abort.rs 11 -> 6. The core and alloc compares were not rerun
 (600c's units; typeck's and codegen's changes reach them). Survey: "Slice 22g", with the wanted keys (not recorded).
+
+## 2026-12-02 — SIMD vectors as SSA values, slice 21e (queue 600e, VM)
+
+Merged the slice 19 line (eff72d23f; the journal conflict kept both sides). codegen.ae (7c04c5a2f): a SIMD vector is a backend
+immediate, as in rustc_codegen_ssa's analyze.rs. An SSA local unless an argument, an aggregate's destination, borrowed or
+projected past a same-vector newtype field. Its operand is loaded, it is spilled into a scratch for an indirect argument,
+returned through a temporary and loaded, and transmuted by bitcast. One commit, because the operand, assignment and argument
+paths share the value's form. Alternative considered: keeping vectors in memory and re-ordering the allocas. Rejected: the
+reference's loads and stores follow from the immediate operands. typeck.ae (b4f88b310): clauses-entail? fills omitted
+defaulted trait parameters before elaborating supertraits. With BytewiseEq's facts in core's export (cmp/bytewise.rs added to a
+local copy of the interface's extra list) `<[u8]>::contains` still selects the PartialEq impl, so the specialization class is
+open. Measure against 20e: 45 rows gained, none lost; L2 5,832 equal, 58 differ, 51 refused of 5,941; items 303 of 325; own
+8,250 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 887 -> 832 rustc's of 8,935. Left in the
+survey's "Slice 21e".
