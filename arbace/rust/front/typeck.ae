@@ -960,7 +960,17 @@
   [[tr args]]
   (let [self (shallow (first args))]
     (cond
-      (= (or (c/ext-of-local tr) tr) (c/lang "sized")) (not (unsized? self))
+      ;; (queue 600e, slice 22e: a type parameter is Sized by its parameter environment's clause, the implicit sizedness
+      ;; bound collect writes unless `?Sized`: OsString's `impl<T: ?Sized + AsRef<OsStr>> From<&T>` probes
+      ;; `s.spec_to_os_string()` past `T` (the blanket `impl<T: AsRef<OsStr>> SpecToOsString for T` needs T: Sized) to `&T`
+      ;; by autoref, as rustc's probe does; a parameter with no clause of the environment's at all is assumed, as before)
+      (= (or (c/ext-of-local tr) tr) (c/lang "sized"))
+      (if (= :param (first self))
+        (let [env (param-env)
+              of-self (filter (fn [cl] (and (= :trait (first cl)) (= self (shallow (first (second (second cl))))))) env)
+              sized? (fn [cl] (= (c/lang "sized") (let [d (first (second cl))] (or (c/ext-of-local d) d))))]
+          (or (empty? of-self) (boolean (some sized? of-self))))
+        (not (unsized? self)))
       ;; (RF13c: in marker.rs these are the root file's own traits)
       (#{(c/lang "meta_sized") (c/lang "pointee_sized")} (or (c/ext-of-local tr) tr)) true
       ;; RF13e: Destruct holds for every type (its builtin candidate; the `[const]` bounds' constness is not checked here)
