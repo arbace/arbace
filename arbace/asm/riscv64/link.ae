@@ -101,7 +101,7 @@
 (defn- hi-reloc
   "getPCRelHi20: the %pcrel_hi relocation a %pcrel_lo's label (its symbol plus addend) points to in the same section, or nil
   with an error."
-  [ctx r ref fi i err!]
+  [ctx r ref fi i err! & [types]]
   (let [[dfi dsh dv] (defined-in ctx ref)]
     (cond
       (nil? dfi) (do (err! (str "R_RISCV_PCREL_LO12 relocation points to an absolute symbol: " (second ref))) nil)
@@ -110,7 +110,7 @@
                      "' in a different section '" ((:sec-name ctx) dfi dsh) "'")) nil)
       :else
       (let [off (+ (long dv) (long (:addend r)))
-            h (first (filter #(and (= off (long (:offset %))) (#{20 21 22 23} (long (or (:orig %) (:type %))))) ((:relocs ctx) fi i)))]
+            h (first (filter #(and (= off (long (:offset %))) ((or types #{20 21 22 23}) (long (or (:orig %) (:type %))))) ((:relocs ctx) fi i)))]
         (if h
           [h (+ (long ((:sec-va ctx) fi i)) (long dv))]
           (do (err! (str "R_RISCV_PCREL_LO12 relocation points to " ((:sec-name ctx) fi i) "+0x" (Long/toHexString (long dv))
@@ -170,8 +170,23 @@
         align! (fn [^long v ^long n] (when-not (zero? (bit-and v (dec n)))
                                        (err! (str "improper alignment for relocation " tname ": 0x" (str/upper-case (Long/toHexString v))
                                                   " is not aligned to " n " bytes"))))]
-    (if (#{0 43 51 32} t)
-      nil
+    (cond
+      (#{0 43 51 32} t) nil
+      ;; the TLSDESC sequence in an executable, to local exec (relocateAlloc, tlsdescToLe): the auipc and the load become NOPs
+      ;; (or go, relaxed), the addi a lui when the offset needs one, the call the addi of the offset; the labels' relocations take
+      ;; the offset of the R_RISCV_TLSDESC_HI20 their label marks
+      (#{62 63 64 65} t)
+      (let [relaxed? (fn [h] (some #(and (= 51 (long (:type %))) (= (long (:offset %)) (long (:offset h)))) ((:relocs ctx) fi i)))
+            [h] (if (= t 62) [r] (hi-reloc ctx r ref fi i err! #{62}))]
+        (when h
+          (let [v (+ (long ((:tp-off ctx) ((:sym-va ctx) ((:symref ctx) fi (:sym h)) 0))) (long (:addend h)))
+                rx (relaxed? h)]
+            (case t
+              62 (when-not rx (w! b at 0x13 4))
+              63 (when-not rx (w! b at 0x13 4))
+              64 (when-not (and rx (zero? (hi20 v))) (w! b at (if (int-n? v 12) 0x13 (utype 0x37 10 (hi20 v))) 4))
+              65 (w! b at (if (int-n? v 12) (itype 0x13 10 0 (bit-and v 0xfff)) (itype 0x13 10 10 (lo12 v))) 4)))))
+      :else
       (let [v (long (target-value ctx r ref p fi i err!))]
         (case t
           1 (w! b at v 4)
@@ -221,8 +236,7 @@
           (56 57 59 41) (do (range! v 32) (w! b at v 4))
           9 (w! b at (- v 0x800) 8)
           8 (w! b at (- v 0x800) 4)
-          ;; the TLSDESC sequence to local exec (tlsdescToLe; the relaxed forms are written by finalizeRelax's writes)
-          65 (if (int-n? v 12) (w! b at (itype 0x13 10 0 (bit-and v 0xfff)) 4) (w! b at (itype 0x13 10 10 (lo12 v)) 4))
+
           ;; a SET_ULEB128 and its SUB_ULEB128 at the same offset: their difference over the ULEB128's bytes (overwriteULEB128)
           60 (let [nx (first (filter #(and (= (long (:offset %)) (long (:offset r))) (= 61 (long (:type %)))) ((:relocs ctx) fi i)))]
                (if-not nx
@@ -450,7 +464,7 @@
 
 (defn- link*
   [inputs opts]
-  (binding [link/*arch* link/riscv64]
+  (binding [link/*arch* (cond-> link/riscv64 (:max-page opts) (assoc :max-page (:max-page opts)))]
     (let [opts (or opts {})
           read1 (fn [[p b]] (try (prepare (if (map? b) b (elf/read-object b)) (:no-relax opts)) (catch Exception _ nil)))
           objs (mapv read1 inputs)]
@@ -538,7 +552,11 @@
               (= a "--emit-relocs") (uns :emit-relocs)
               (= a "--gc-sections") (uns :gc-sections)
               (str/starts-with? a "--wrap") (uns :wrap)
-              (= a "-z") (uns :z-option)
+              ;; -z now (a dynamic tag: none in a static executable), -z max-page-size=N
+              (and (= a "-z") (= b "now")) (two m)
+              (and (= a "-z") (= b "separate-code")) (two (assoc-in m [:opts :separate-code] true))
+              (and (= a "-z") (re-matches #"max-page-size=.*" (str b))) (two (assoc-in m [:opts :max-page] (Long/decode (subs b 14))))
+              (= a "-z") (uns (if (re-matches #"zicf.*" (str b)) :z-zicfi (keyword (str "z-" (first (str/split (str b) #"=")))))) 
               (= a "-b") (uns :binary)
               (str/starts-with? a "--apply-dynamic-relocs") (uns :shared)
               (= a "--export-dynamic") (uns :shared)

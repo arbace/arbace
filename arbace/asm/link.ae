@@ -236,7 +236,7 @@
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...): {:bytes BYTES} (and :layout with the option :layout), or {:error MESSAGE}, or
   {:unsupported CLASS :what TEXT}."
-  [inputs & [{:keys [entry layout defsym section-start undefined probe] :or {entry "_start"}}]]
+  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code] :or {entry "_start"}}]]
   (try
     (let [image-base (:image-base *arch*) max-page (:max-page *arch*) common-page (:common-page *arch*)
           aarch64? (= 183 (:machine *arch*))
@@ -502,6 +502,11 @@
                   (let [dot (cond (contains? starts (:name o)) (long (starts (:name o)))
                                   (and (first-of (:name o)) (= (:name o) tls-first))
                                   (+ (align-up dot max-page) (align-up (rem dot max-page) tls-align))
+                                  ;; -z separate-code: a transition between executable and other segments on a page of its own
+                                  (and separate-code (first-of (:name o))
+                                       (let [l (first-of (:name o)) k (.indexOf ^java.util.List loads l)]
+                                         (and (pos? k) (not= (bit-and (long (:flags (nth loads (dec k)))) PF_X) (bit-and (long (:flags l)) PF_X)))))
+                                  (align-up dot max-page)
                                   (first-of (:name o)) (+ (align-up dot max-page) (rem dot max-page))
                                   :else dot)
                         a (align-up dot (long (:align o)))
@@ -529,7 +534,10 @@
                                                                            (+ (long (.get offset f)) (- a (long (.get addr f)))))))
                             fo (if (and l (keyword? (first (:secs l))) (not= n (first (:secs l)))) (- a image-base) fo)]
                         (.put offset n fo)
-                        (recur (rest os) (long (if (= (:type o) elf/SHT_NOBITS) fo (+ (long fo) (long (:size o)))))))
+                        (let [nx (long (if (= (:type o) elf/SHT_NOBITS) fo (+ (long fo) (long (:size o)))))
+                              ;; -z separate-code: the file offset after the last executable segment's last section on a page
+                              last-rx (when separate-code (last (filter #(pos? (bit-and (long (:flags %)) PF_X)) loads)))]
+                          (recur (rest os) (if (and last-rx (= n (last (filter string? (:secs last-rx))))) (align-up nx max-page) nx))))
                       off))
           ;; the symbols' addresses
           tls-start (when tls-first (long (.get addr tls-first)))
@@ -627,7 +635,7 @@
           ;; the GOT's entries: S (no dynamic relocation in a static executable)
           _ (when @got-off
               (doseq [[ref i] got]
-                (put! (bufs (first @got-off)) (+ (long (second @got-off)) (* 8 (long i)))
+                (put! (bufs (first @got-off)) (+ (long (second @got-off)) (* 8 (+ got-header (long i))))
                       (if (.contains tls-got ref) (tp-off (sym-va ref 0)) (sym-va ref 0)) 8)))
           ;; the relocations applied (X86_64::relocate)
           apply! (fn [^bytes b ^long at ^long p r ref decision]
@@ -880,9 +888,10 @@
                       (when (seq tls-secs) [(seg PT_TLS PF_R tls-secs tls-align)])
                       (when (seq relro-secs) [(seg PT_GNU_RELRO PF_R relro-secs 1)])
                       [[PT_GNU_STACK (bit-or PF_R PF_W) 0 0 0 0 0]]))
-          entry-va (let [g (gsym entry)]
+          entry-va (if (re-matches #"0[xX][0-9a-fA-F]+|[0-9]+" (str entry)) (Long/decode (str entry))
+                     (let [g (gsym entry)]
                      (if (and g (= :defined (:state g))) (sym-va [:global entry] 0)
-                         (do (binding [*out* *err*] (println (str "repr-asm link: warning: cannot find entry symbol " entry "; not setting start address"))) 0)))]
+                         (do (binding [*out* *err*] (println (str "repr-asm link: warning: cannot find entry symbol " entry "; not setting start address"))) 0))))]
       ;; the ELF header (writeEhdr, writeHeader)
       (System/arraycopy (byte-array [0x7f 0x45 0x4c 0x46 2 1 1 0]) 0 out 0 8)
       (put! out 16 2 2) (put! out 18 (:machine *arch*) 2) (put! out 20 1 4) (put! out 24 entry-va 8) (put! out 32 64 8) (put! out 40 shoff 8)
