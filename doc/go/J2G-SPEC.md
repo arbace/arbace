@@ -947,7 +947,11 @@ several Go packages along the class graph's strongly connected components, so th
   component at a budget of 1 byte, the adapter of `(& I M)` in the higher package, the classes translated with no cycle
   and no unexplained import, one package `jp` above the fixture's size, and the negative control: without the `:fields`
   kind P's import of Q's package is unexplained); `test/programs/split-scc` (`:split-pkg-bytes 1`, a part of
-  programs-full) and `test/programs/split-proxy` built with `J2G_SPLIT_PKG_BYTES=1`, RESULTS.
+  programs-full: 9 classes in 9 packages, `jp_1` ... `jp_9`, the marker adapter in `jp_4`, Marker's, `jpdyn` importing
+  `jp_2` and `jp_4`, the program interfaces' packages; its run against `main.out`) and `test/programs/split-proxy` built
+  with `J2G_SPLIT_PKG_BYTES=1` (4 packages), each built and run by `bin/arbace-go --build-program --check` with `J2G_SPLIT_CHECK=1` (no
+  unexplained import, no cycle); split-proxy at the default budget, one package `jp`: j2g's output byte for byte stage
+  (b)'s (its kept build's `prog`), but the program's embedded copy of `arbace/j2g`'s sources.
 - **SleighCompile (E).** `split/plan` over the design's measured graph (4,878 files, 33,744 edges, the night's printed
   `lang`, a lower bound of the scan's) gives what `pack.py` gave: 2,871 components; at 4 MiB 6 packages of 4.19, 4.19,
   4.19, 4.19, 6.96 (the 966-class component, oversized) and 3.18 MB of forms, the largest about 0.49 GB of object without
