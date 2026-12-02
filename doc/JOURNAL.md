@@ -27481,3 +27481,31 @@ Sources:
 - library/core/src/fmt/num.rs.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 31c, WIP at the VM's suspension (queue 600c, VM)
+
+What was done:
+- Merged:
+  - 575d6691a (600g 28g). CopyProp's generic Freeze resolved to 600g's a32160ee1, in place of 30c's 940326fe5.
+  - c268a8b4d (600e 25e).
+  - 2ada08961 (600g 30g).
+- Reviewed c11343b65 (600g: an inline const's :mono-const only when its body names the parent's parameters). It is right: a
+  parameter-free inline const is evaluated on rustc's generic MIR. Kept.
+- 8d6fb94d2 typeck (shared): holds? proves through impls up to 8 levels, not 4. exp_u128's `for` over
+  StepBy<Rev<Skip<Range<usize>>>> needs five; mono's into_iter was refused as a builtin candidate. Probe: the into_iter
+  callee resolves now.
+- The next blocker of the exp_u128 chain: `[MaybeUninit<u8>; MAX_TEXT_LEN]`, a const item in the function's body
+  (`MAX_DEC_N + ".".len()`, `$T::MAX.ilog10()`). The export leaves it `[:cexpr "MAX_TEXT_LEN"]` (collect's lower-const-arg
+  evaluates a path only for the backtrace crates, *int-bitops*), so mono's Index callee fails.
+- Core's keys over the 74 cases (LIB_UNIT_CASES): 342 keys, equal to 600g's 30g list, 64 new. Added to them:
+  - the chain's two item keys;
+  - the inline keys num-{impl#0,4,5}-cast_unsigned, unicode-unicode_data-bitset_search and
+    core_simd-swizzle-{impl#0}-resize-{impl#0}-INDEX-{constant#1}.
+  A single core re-export was running at the suspension.
+
+Not done: the core round, the concat_swizzle check, the ResUnits::parse probe on 600g's CopyProp (probe p32 was running),
+and the exp_u128/exp_u64 chain past MAX_TEXT_LEN.
+
+Why: the coordinator's slice 31c; the VM suspends.
+
+No gate.
