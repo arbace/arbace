@@ -29657,3 +29657,87 @@ The decisions were asked this morning, after the night's link failure (entry "th
   choices were now, with the split (one j2g change, one re-seed), and never.
 - The names and the threshold were not asked separately: `arbace/jp`, `arbace/jpdyn`, as the survey proposed. The threshold is
   set so that every program below it, and the shipped and gate builds, have j2g's output unchanged.
+
+## 2026-12-02 — The user's day plan: four light lines beside the goal (RISC-V RV0-RV4, two surveys, Ghidra's stage (c) design)
+
+The user asked to use up this week's allowance today with light, thinking-heavy work: under 3 GiB, no heavy lock, nothing touching
+tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two lines were already running: Ghidra's j2g split, stages
+(a) and (b) (branch j2g-split-1202), and Rust's part H2 of queue 600 (branch rust-host-1202b). The user chose all four lines offered:
+- **RISC-V, RV0-RV4** (doc/asm/RISCV64-SURVEY.md): RVS21 (b), so read, print, the encoder and the decoder only, with no machine of any
+  kind; RVS1-RVS20 as the survey recommends. That means its own crop `:asm-riscv64` (RVS1 (a)), entering `cells.edn` and `crops.edn`
+  only at RV9 and scored apart on its branch line until then, so the goal's scores are untouched (RVS2 (a)). RV64GC first (RVS3 (a));
+  LLVM's RISCV.td through Arbace's TableGen (RVS8 (a)); llvm-mc's choices (RVS9 (a)); RV32 read, printed and encoded (RVS16 (a)); Go's
+  Plan 9 syntax in the row (RVS17 (a)); no fetches before RV7 (RVS13 (b)); every new path in `arbace_crop_paths` (RVS20 (a)). The
+  survey estimates RV0-RV4 at 11-19 working days; arm64's calibration, built by parallel agents, suggests 1-2 calendar days.
+- **A survey of making jdk26u fully optional.** The essential gate starts no JVM since 2026-12-01 (the JVM-free gate's three items).
+  What still needs the system JDK or the jdk26u checkout (about 10 full-gate steps and 1 weekly step, the platform's pin, the jtreg
+  tests read in place, the converters' sources) is to be measured, with a plan and an estimate.
+- **A survey of a JVM .class crop**, from javac on Arbace (Java to class files) and /root/alliin's decompiler (class files to Java),
+  read-only; design only, like the RISC-V and JS surveys.
+- **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
+  before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
+
+## 2026-12-02 — Ghidra's stage (c) designed: a program's classes split by the class graph's components (doc/go/J2G-SPLIT-SCC.md)
+
+The user's day plan asked for stage (c) of the staged split to be designed now, so that it can be built after tonight's
+SleighCompile proof of stages (a) and (b) and before junitg1. The design is a note of its own, doc/go/J2G-SPLIT-SCC.md. It builds
+on stage (b) as committed on branch j2g-split-1202 (fef1773c9, 050c2c7dd, 7fa667895, da4cfcd84; read from git only, not merged):
+`nm/program-packages`, `split-program!` and `checks/import-cycles`. Its outline is the survey's §4, in the main checkout's
+`.tmp/keep/lang-split-1201/NOTE.md`.
+
+**The design.**
+- **The graph.** The nodes are the program's top-level classes. An edge is any class whose Go name a node may write:
+  - supertypes, field descriptors, every method descriptor and annotations;
+  - every class and descriptor in the analyzed nodes of its reached methods, `<clinit>` included. This is a generic scan,
+    the bindings and temporaries included. Reach's `use-st` edges miss locals' types and the fast path.
+  - the world supertypes of its nested cut classes.
+
+  Two edges are implied, so left out: inherited descriptors, and FromFn's inherited SAM. Lambda adapters with program
+  markers go in the highest package of their key's classes.
+- **The packing.** Tarjan runs in sorted order; its emission order is dependencies first. Then first fit with a floor
+  packs the components under a budget of 4 MiB of Java forms per package (`J2G_SPLIT_PKG_BYTES`); a component over the
+  budget gets a package of its own. The packages are `jp_1..jp_N`, lowest first, or `jp` when one suffices, which is
+  stage (b)'s output byte for byte.
+- **Per package.** The per-package files are stage (b)'s: pools, conversions, adapters, FromFn, frames, cut classes and
+  registrations. jpdyn and its shards import every `jp_k` through `pkg-of`.
+- **A new check.** `unexplained-imports` sits beside the cycle check.
+- **The forced mode.** `J2G_SPLIT_PKG_BYTES=1` forces several packages for the unit fixture and a programs sample.
+
+**Measured** on the night's SleighCompile output, read in place: worktree j2g-cut-iface-1201's
+`target/arbace-go/programs/sleighcompile`, its printed `lang`, `j2g/report.edn` and `java-project/forms`.
+- The graph has 4,878 top-level classes, 33,744 edges and 2,871 components. The largest is 966 `ghidra.*` classes: 25.8% of
+  the forms, 24.7% of the Go with its registrations.
+- At 4 MiB the rule gives 6 packages (4.19 x 4, 6.96, 3.18 MB of forms). The largest is that component, about 0.49 GB of
+  object without DWARF (E, at 60-71 object bytes per forms byte from stage (b)'s estimated `jp`). The 8 MiB budget gives
+  4 packages and the largest is 0.60 GB.
+- Splitting duplicates 10% of the literals (82 KB of Go).
+- The packages form a chain, so they compile serially. 23.7% of the forms is apart from the big component and could
+  compile beside it; that refinement is left open.
+- No program class imports an `aot_*` package, and no `aot_*` file names a program class.
+
+**junitg1 (E).** Its classes were counted from the Ghidra demo repo's `plan/tests-g1.edn`, `ref/classes-jdk26.edn` and the
+store's `work/read-g2-all/forms`.
+- SleighCompile's reach already holds 5,263 of the ten modules' 6,009 class files (88%).
+- junitg1 adds about 1.9 MB of forms (the two test sets about 1.35, JUnit 0.47, hamcrest-core and the listener 0.07), plus
+  at most 1.86 MB of the modules' unreached forms. That is 28.8-30.7 MB in all, +7% to +14%.
+- The result is 7 or 8 packages, the largest at most about 0.53 GB, and the whole program about 2.0-2.2 GB without DWARF.
+  So junitg1 would also fit stage (b)'s single `jp`.
+
+**Estimate.** About 650 lines: `arbace/j2g/split.ae` new, plus `main.ae`, `checks.ae`, the knobs, a unit fixture with a
+negative control, and a programs sample. That is 2-3 agent-days and one heavy night on SleighCompile.
+
+**Open, with recommendations.**
+- Q1: let tonight's measured `jp` object decide whether junitg1 waits for (c). If it is at most 2.5 GB, run junitg1 on (b)
+  while (c) is built.
+- Q2: the budget, 4 MiB rather than 8.
+- Q3: first fit rather than next fit.
+- Q4: a component over the object limit: warn above 2 GiB; breaking one is not designed.
+- Q5: packing for width in a later step.
+- Q6: a dedicated scan rather than reach's edges.
+- Q7: the names `jp` and `jp_N`.
+- Q8: compiled namespaces naming program classes are an error until needed.
+- Q9: adapters in their highest class's package.
+
+The probe script and its outputs are in `.tmp/worktrees/j2g-scc-design-1202/.tmp/scc/` (`pack.py`, `pack-sleighcompile*.txt`):
+Python, seconds, under 200 MB. Nothing was built or run beyond it. The alternatives the survey weighed (B1's types package,
+Java-package components, of which one holds 68%) were not reopened.
