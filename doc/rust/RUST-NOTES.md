@@ -1395,3 +1395,73 @@ The four controls differ (std-vs-panics in samples, synthetic-ints, -panic and -
 `bin/rust-front essential` passes (its summary equals essential-known.txt, 3 min 41 s, 2.1 GB) and `bin/rust-front
 core-essential` passes (566 equal, 1 equal-alloc-ids, its known summary, 4 min 50 s, 2.5 GB).
 Not run: the record, the AOT level, the UI programs, the gate, the record's configuration (600r-1).
+
+## H3: the UI suite's run-pass programs, own (2026-12-02, branch `rust-host-1202c`)
+
+Queue 600's part H3 (the Mac's coordinator, after H2): `bin/rsi check --front own` over the UI suite's run-pass programs
+(RR5's corpus), no `--record`, the failures by class. Base da3d73f32 (H2's 3828c05a4 merged with slice 21's 04aa75d83);
+worktree `.tmp/worktrees/rust-600r-1201`, scripts, lists and logs in its `.tmp/h3/` (`rb.sh` one rsi-build part, `c.sh` one
+check part, `front-base.tsv`, `front-probe.tsv`, `joined.tsv` each program's IR source and result).
+
+**What the corpus is here.** The UI corpus's IR pin, `test/rust/ir/ui.sha256`, holds the every-40th sample of `bin/rsi list
+--set all` (93 programs, made by `bin/rsi ir-pack --corpus ui --sample 40`): 87 run-pass, 3 run-fail, 3 run-crash. The whole
+corpus's 3,432 run-pass programs have no IR pack, no recorded run in ref-rustc-1.99.1.edn (345 UI programs) and no front
+record, so H3 is the pinned sample's 87 run-pass programs; 76 of them have no compile flags (rsi's front kind takes none).
+
+**What the run needed first** (none of it on the host before; nothing committed):
+- the UI sources (`bin/repr-rust corpus fetch rustc-1.99.1-ui`, 28 s);
+- the UI pack, made again by `bin/rsi ir-pack --corpus ui --sample 40` (RSI_STD_DIR the main checkout's std build, 22 s):
+  92 of 93 programs byte for byte the pin; `issue-64655-extern-rust-must-allow-unwind.rs#thin0`'s x.ll differs (a `-C lto=thin`
+  revision with compile flags, so never own); the pin was left rewritten in the worktree during the run and restored after;
+- the front records of the 76 (`bin/rust-front records make rsi` with `RF_RSI_UI=h3`, the plan file
+  `.tmp/rust-front/records/rsi-plan.uih3.tsv` written by hand with the 76 lines, since `RF_RSI_UI=N` samples `--set run`, not
+  the pin's `--set all`; `LIBRARY_PATH` naming the check's `librust_test_helpers.a`, without which the helper's link of
+  `abi-sysv64-arg-passing.rs` fails; the store `ARBACE_ORACLE_PACKS=.tmp/h3/oracle-packs` with the main store's other packs
+  linked in; 5 min): 149 members, the 73 old ones byte for byte the committed manifest's, pin and manifest restored after;
+- `bin/rsi check --front own` builds only the samples and the synthetic corpus own (`ui`: "from the packs"), but its `ir1`
+  reads `WORK/front/ui/front.tsv` when present: each check part got `front/ui` linked to the merged rsi-build output.
+
+**Two blockers at the base, in shared front-end files (stopped at the diagnosis):**
+1. `arbace/rust/front/mono.ae` `program-facts` slurps `build/*root-file*`, the program's path relative to the checkout
+   (`tests/ui/...rs`), not resolved through `RF_SRC_ROOT` as build_check.ae's `source-file` is: every UI program fails
+   "the pipeline failed (java.io.FileNotFoundException: tests/ui/layout/aggregate-lang/struct-align.rs)". Measured around it by a
+   link `tests` -> the UI sources at the worktree's root during the run (removed after).
+2. `mono.ae`'s `local-crate` names the crate by the record's name, which for a UI program is `ui-tests%ui%...` (rfr_name): the
+   program's symbols carry `ui_tests%ui%layout%aggregate_lang%struct_align` where rustc's crate is `struct_align`, and rsi's
+   lowering refuses them ("unknown global _RINv...lang_start...46ui_tests%ui%layout%aggregate_lang%struct_align"). At the base,
+   with the link: **0 of 76 own**; 64 refused at the lowering by this, 7 by codegen, 5 failed in the pipeline (one of them
+   a race of mine on `.tmp/rust-front/records/front`, which every rsi-build rebuilds: parallel parts must start apart).
+
+**The probe**: `local-crate` taking the stem after the last `%` for a `ui-` name (`.tmp/h3/probe-crate-name.diff`, one line, not
+committed, reverted after), rsi-build again over the 76, then the check with its codegen units.
+
+| | programs | own | pass | fail |
+|---|---:|---:|---:|---:|
+| run-pass, no flags | 76 | **52** | 65 (52 own, 13 pack) | 11 (all pack) |
+| run-pass, compile flags (pack by plan) | 11 | 0 | 7 | 4 |
+| **total** | **87** | **52** | **72** | **15** |
+
+Every own program passes. The 24 of the 76 not own (rsi-build's front.tsv), with one example each:
+
+| class (stage) | n | example: first error | input |
+|---|---:|---|---|
+| a body of the program's taken from the record (mono/codegen facts) | 12 | `unsized-locals/box-fnonce.rs`: main, "a cast [&String -> &str]"; also static values (`:index`, `:call`), "no callee for" (`<isize as Clone>::clone`, `<Foo<_> as Default>::default`), a path (`libc::close`, `Error::new`), "a variable", a promoted aggregate | C1, C3 |
+| codegen refused | 7 | `coroutine/resume-live-across-yield.rs`: "Zero length BigInteger" at a coroutine aggregate (2); `traits/trait-upcasting/correct-supertrait-substitution.rs`: PointerCoercion(Unsize, AsCast); va_arg; "no layout for {?}"; "store of a memory aggregate from a value"; unevaluated `std::u16::MAX` | C1 |
+| the pipeline failed | 5 | `macros/cfg-expr.rs`: "expand: no macro BAR"; `supertrait-shadowing/assoc-const.rs`: promoted unevaluated `<u32 as A>::CONST`; `async-drop-box.rs`: "no body for block_on::<()>"; `abi-sysv64-arg-passing.rs`: "no body for {}"; `cfg/true-false.rs`: "Don't know how to create ISeq from: Symbol" | C1 |
+
+The check's 15 failures are all programs that ran on the pack's IR:
+
+| class (stage: the run on ci) | n | example | input |
+|---|---:|---|---|
+| unclassed: the pack's x.ll calls a std/alloc/core instance that std's lowered library keeps `internal` | 13 (9 no flags, 4 flags) | `unsized-locals/box-fnonce.rs`: status 139, `cirun: fault: undefined function _RINvMNtCsl10jNU3mE6R_4core6optionINtB3_6OptionINtNtNtB5_3ptr8non_null7NonNullhEE5ok_or...5alloc` (alloc's cgu.2 defines it `internal`) | pack leg (C1 not own; C6) |
+| known `:ci-param-width` | 1 | `abi/abi-sysv64-arg-passing.rs`: rust_int8_to_int32(-1) gives 255 | — (ci) |
+| known `:c-variadic` | 1 | `c-variadic/valid.rs`: lowering refused | — |
+
+C5: 84 of the 87 allocator shims Arbace's own (shims.tsv). C2, C4, C6 as rsi-build's defaults (the helper's std-iface with the
+native interface's extra facts, the pinned std's lowered library). The 13 undefined functions are the pack path's, rustc's IR of
+the program meeting the lowered std; no own program meets them.
+
+**Measure**: rsi-build at the base 15 min, the probe 10 min (eight parts, `RF11_BATCH` 6, peak 2.8 GB a part), each after
+`bin/rust-front core-attrs` rebuilt alone (about 30 min, 2.2 GB: its key holds mono.ae and the records' front dir, so the base and the
+probe each rebuilt it; its content equal to H2's); the check four `--only` parts at once, `RSI_JOBS=2`, 2 to 6 minutes, peak
+5.1 GB. Not run: the whole corpus (no pack, no ref, no records), run-fail and run-crash, `--record`, the AOT level, the gate.

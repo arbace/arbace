@@ -27056,3 +27056,25 @@ arm of lib_export is export-only.
 Alternatives considered: for hashbrown, recording its rows as known rustc's (they are std's vendored map, but its unit is built
 like the backtrace crates'); taking 600e's object-iface.edn alone instead of regenerating every deps interface (the others were
 older than the merged front end too).
+## 2026-12-02 — H3: the UI suite's run-pass programs, own (queue 600 H3, main host)
+
+What was done: `bin/rsi check --front own` over the UI suite's run-pass programs at da3d73f32 (3828c05a4 merged with 04aa75d83),
+no --record (doc/rust/RUST-NOTES.md, "H3"). The corpus with an IR pin is the every-40th sample (test/rust/ir/ui.sha256, 93
+programs): its 87 run-pass programs, 76 without compile flags. The host had none of the inputs: the UI sources were fetched
+(`bin/repr-rust corpus fetch rustc-1.99.1-ui`), the UI pack made again by `bin/rsi ir-pack --corpus ui --sample 40` (92 of 93
+programs byte for byte the pin; thin0's x.ll differs), and the 76's front records made by `bin/rust-front records make rsi` over a
+hand-written plan file (RF_RSI_UI's sampling is `--set run`'s, not the pin's), into a private store; the 73 old members byte for
+byte the committed manifest's. The pins were restored; nothing of it is committed. `bin/rsi check --front own` builds only the
+samples and the synthetic corpus own, so each check part read a by-hand rsi-build through `WORK/front/ui` (ir1 reads it).
+
+Findings: at the base no UI program builds own, for two causes in mono.ae, both stopped at the diagnosis: `program-facts` slurps
+the program's path relative to the checkout (FileNotFound for every UI program; measured around by a `tests` link at the worktree's
+root, removed), and `local-crate` names the crate by the record's name (`ui_tests%ui%...`), so rsi's lowering refuses the program's
+symbols (64 of 76). A one-line probe (the stem after the last `%`, not committed) gives 52 of 76 own, and all 52 pass; 24 stay the
+pack's: 12 a body from the record, 7 codegen refusals, 5 pipeline failures. The check: 72 of 87 pass; the 15 failures all ran on the
+pack's IR: 13 unclassed undefined functions at the run (a std/alloc/core instance the pack's x.ll calls and std's lowered library
+keeps internal), one `:ci-param-width`, one `:c-variadic`.
+
+Alternatives considered: running the whole run-pass corpus (3,432; no pack, no recorded runs, no records: oracle-tier work of hours,
+and pins to rewrite); `bin/rsi check --front own --corpus ui` as it is (every program the pack's: says nothing about own); fixing
+mono.ae (the task stops at the diagnosis on shared front-end files: the VM's lines take the classes).
