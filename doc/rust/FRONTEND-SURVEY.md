@@ -7973,6 +7973,31 @@ core's attrs, index and modules). Nothing was re-exported: both fixes act at bui
 For 600c: no core key or body needs re-exporting. Core's row `num-niche_types-{impl#131}-new` (the only niche `new` exported;
 an i64 one would take the same path) becomes equal when they are rebuilt with ec9cb3489, from the exports as they are.
 
+### Slice 28g: CopyProp's Freeze judged on the generic body, and an inline const's mark (queue 600g)
+
+Base: 0d1385561, then 600c's b85f53a4b merged with no fetch. Caches: slice 27g's copy of q572's. In that copy only, core's
+smallsort bidirectional_merge, small_sort_general_with_scratch and its {constant#0} were re-exported (600e's 9fd8c451d
+destructuring assignment). Checks were probes only: b63 and b65 (elf Mapping::new, L2 to the std targets, 3,522 callees).
+
+- gimli's `RawRngListIter::next`. rustc keeps `_19 = move _13; _0 = Ok(move _19)` and its 24-byte alloca: `_13`
+  (`range`) is shared-borrowed by `range.is_none()`. CopyProp runs on the generic MIR, where SsaLocals keeps a borrowed
+  local SSA only if its type is Freeze. `Option<RawRngListEntry<R::Offset>>` is not known Freeze there, although it is
+  Freeze at every instance. Ours judged Freeze on the instance's types, so it unified the two. build_run a32160ee1:
+  core-instance records `:unfreeze-locals` (the locals whose generic type has a parameter and is not `freeze?`), and
+  o0-instance-normalize marks those locals for o0-ssa through the renumberings. With it, the row is equal.
+- A regression in the merge: 600c's 515ab4d2e marks every inline const valued at an instance with arguments as
+  `:mono-const`. That includes a regions-only instance, `Components::next<'_>`, whose `_ if const { !HAS_PREFIXES }`
+  guard rustc folds on the MIR, so it turned that row from equal to differing. build_run c11343b65 limits the mark to an
+  inline const whose exported body names a parameter. Components::next is equal again, and small_sort_general_with_scratch's
+  four instances stay equal.
+
+Probe b65: 3,513 of 3,522 callees equal, up from b60's 3,502 (before the merge and these two fixes). The rows left are
+claimed elsewhere: object SymbolTable::parse, Dwarf::new and line parse (600c), spec_from_iter_nested, swap, unsize_mut (the
+main line; boxed default, Box<[T]>, wants alloc's re-export), next_row refused (600e).
+
+For 600c: core's slice-sort-shared-smallsort-bidirectional_merge needs re-exporting (600e's 9fd8c451d); the main line's
+copy of 600c's export covers it.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

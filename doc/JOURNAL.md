@@ -27336,3 +27336,17 @@ stdarch body); next_row's gimli inline key (600c); concat_swizzle's index CTFE w
 const parameter N inside a trait default method's inline const exported as an inference variable (`:const`), kept as a patch,
 not committed. Alternatives considered: filling the inference variables from the instance's arguments at codegen (it fixed
 `Self::INDEX`'s arguments but not the bare `N`); left for a typeck fix and core's export.
+
+## 2026-12-02 — Slice 28g: CopyProp's Freeze on the generic body; an inline const's mark only when it names parameters (queue 600g, VM)
+
+Merged 600c's b85f53a4b without a fetch. Two fixes, both in build_run.ae, both checked by probes b63 and b65.
+- a32160ee1: SsaLocals' Freeze test for a shared-borrowed local is judged on the generic body's type, as rustc's CopyProp
+  runs on the generic MIR (gimli's RawRngListIter::next keeps rustc's extra 24-byte local). Alternative considered: running
+  freeze? with every parameter unknown on the instance's types. It was not taken because the instance's types no longer
+  show where a parameter was. The generic local types are already at hand where core-instance computes :concrete-locals.
+- c11343b65: 515ab4d2e's :mono-const mark of an inline const now also needs the inline const's body to name a parameter.
+  Components::next<'_> (regions only) had gone from equal to differing in the merge. Alternative considered: requiring a
+  non-region argument. It was not taken because the body's own parameters are what decides whether rustc's generic MIR
+  can evaluate the constant.
+Probe b65: 3,513 of 3,522 L2 callees equal (b60 before: 3,502); the rest are claimed by others. small_sort_general_with_scratch
+was 600c's (29c) already; my own draft of it was dropped. Survey "Slice 28g".
