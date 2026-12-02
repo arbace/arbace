@@ -209,12 +209,15 @@
 (defn- var-parent-here! [] (swap! *rt* assoc-in [:cx :var-parent] (get-in @*rt* [:cx :parent])))
 
 (defn binding-key
-  "A binding's identity: its pattern's span (a local path's resolution names it), else its HIR id"
+  "A binding's identity: its identifier's span (a local path's resolution names it: resolve's binding-span), else its HIR id;
+  with a subpattern the identifier after the binding mode's keywords (queue 600 H4: `ref tail @ ..`, `ref mut x @ P`,
+  `mut x @ P`, written with one space as rustfmt writes them; vec-tail-matching.rs's `tail`)"
   [p]
   (let [sp (:span p) n (count (str (:name p)))
-        [l1 c1 l2 c2] (when (sequential? sp) sp)]
+        [l1 c1 l2 c2] (when (sequential? sp) sp)
+        kw (+ (case (:by-ref p) :not 4 :mut 8 0) (if (and (:mutbl p) (not (:by-ref p))) 4 0))]
     (cond (not (sequential? sp)) (:hir-id p)
-          (:sub p) [l1 c1 l1 (+ c1 n)]
+          (:sub p) [l1 (+ c1 kw) l1 (+ c1 kw n)]
           :else [l2 (- c2 n) l2 c2])))
 
 (declare resolve-expr resolve-block)
@@ -3516,11 +3519,38 @@
     (:int :uint) (quot (int-bits (second t)) 8) :bool 1 :char 4 :float (case (second t) "f16" 2 "f32" 4 "f128" 16 8)
     nil))
 
+(defn- const-reduce
+  "queue 600 H4: a static's initializer read as CTFE reads it, down to the shapes const-eval-bytes lays out: a path to the
+  crate's constant its expression, an index by a constant integer of an array expression (or of a borrowed one, `&[1, 2,
+  3, 4]` behind a `&'static [isize]` constant) its element, a field of a struct (tuple) expression its field's expression,
+  through parentheses (const-fields-and-indexing.rs's `static p: isize = x[2]`, `y[2]`, `s.b`, `k.c.e`); X itself otherwise"
+  ([x] (const-reduce x 0))
+  ([x depth]
+   (let [x (loop [x x] (if (and (map? x) (#{:paren :drop-temps} (:kind x))) (recur (:expr x)) x))
+         r #(const-reduce % (inc depth))]
+     (if (or (> depth 32) (not (map? x)))
+       x
+       (case (:kind x)
+         :path (let [rd (try (c/res-def (:path x)) (catch Throwable _ nil))
+                     e (when (and (= :local (first rd)) (str/starts-with? (str (nth rd 2)) "Const")) (:expr (:node (c/def-of (second rd)))))]
+                 (if (map? e) (r e) x))
+         :index (let [b (r (:expr x))
+                      b (if (and (map? b) (= :addr-of (:kind b)) (not (:raw b))) (r (:expr b)) b)
+                      i (c/const-int-value (r (:index x)))]
+                  (if (and (map? b) (= :array (:kind b)) (:exprs b) i (< i (count (:exprs b)))) (r (nth (:exprs b) i)) x))
+         :field (let [b (r (:expr x)) f (str (:ident x))]
+                  (cond (and (map? b) (= :struct (:kind b)) (nil? (:base b)))
+                        (if-let [fe (some #(when (= f (str (:ident %))) (:expr %)) (:fields b))] (r fe) x)
+                        (and (map? b) (= :tup (:kind b)) (re-matches #"\d+" f))
+                        (let [i (parse-long f)] (if (< i (count (:exprs b))) (r (nth (:exprs b) i)) x))
+                        :else x))
+         x)))))
+
 (defn- const-eval-bytes
   "A static's value as bytes (little endian) for the initializers the slice evaluates: scalar literals (negated) and
   arrays of them (CTFE's share, §3.8); [bytes align]"
   [x t]
-  (let [x (loop [x x] (if (#{:paren :drop-temps} (:kind x)) (recur (:expr x)) x))]
+  (let [x (const-reduce x)]
     (cond
       (and (scalar-size t) (or (= :lit (:kind x)) (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x))))))
       (let [[lit neg] (if (= :lit (:kind x)) [(:lit x) false] [(:lit (:expr x)) true])

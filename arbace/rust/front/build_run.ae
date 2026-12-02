@@ -277,6 +277,29 @@
   never written into memory); elsewhere such a cast is refused, as before"
   false)
 
+(defn- strip-generic-args
+  "A def path's text without its generic arguments (`std::option::Option::<Vec<u8>>::Some` -> `std::option::Option::Some`)"
+  [^String s]
+  (loop [i 0 depth 0 out (StringBuilder.)]
+    (if (>= i (count s))
+      (str out)
+      (let [c (.charAt s i)]
+        (cond (and (zero? depth) (.startsWith s "::<" i)) (recur (+ i 3) 1 out)
+              (and (pos? depth) (= c \<)) (recur (inc i) (inc depth) out)
+              (and (pos? depth) (= c \>)) (recur (inc i) (dec depth) out)
+              (pos? depth) (recur (inc i) depth out)
+              :else (recur (inc i) depth (.append out c)))))))
+
+(defn- variant-agg?
+  "An aggregate's ADT KIND (build's adt-agg: (adt NAME CTOR FIELDS ADT VARIANT ARGS)) is an enum's variant: its name the enum's
+  path and one more segment, arguments apart; or, as before, a capitalized `Type::Variant` (queue 600 H4: the lowercase
+  `t::tag2(10)` of task-comm-16.rs, `#[allow(non_camel_case_types)]`)"
+  [kind]
+  (let [nm (str (second kind)) adt (str (nth kind 4 nil))]
+    (boolean (or (re-find #"(^|::)[A-Z][A-Za-z0-9_]*(::<[^>]*>)?::[A-Z][A-Za-z0-9_]*$" nm)
+                 (and (seq adt) (let [n (strip-generic-args nm) a (strip-generic-args adt)]
+                                  (and (str/starts-with? n (str a "::")) (not (str/includes? (subs n (+ 2 (count a))) "::")))))))))
+
 (defn eval-promoted
   "RF11 (RF10's slice 5's first part): a promoted constant's body evaluated as rustc's CTFE evaluates it into its allocation, for
   the promoted bodies of straight-line assignments of scalar constants (std's integer constants by std-const-value), copies of
@@ -548,7 +571,7 @@
                                      ;; RF15: an enum's variant (`Enum::Variant`'s path), fieldless (`&Color::Blue`) or with fields
                                      ;; (`&Some(1.5)`): its layout's bytes, the tag as mono lays it out
                                      (and (seq? kind) (= 'adt (first kind)) unit-variant (integer? (nth kind 5 nil))
-                                          (re-find #"(^|::)[A-Z][A-Za-z0-9_]*(::<[^>]*>)?::[A-Z][A-Za-z0-9_]*$" (str (second kind))))
+                                          (variant-agg? kind))
                                      (swap! env assoc l (unit-variant (local-ty l) (nth kind 5) (mapv operand ops)))
                                      ;; RF15: a tuple or struct of several fields (`&(-3, true)`): each at its offset in the layout
                                      (and (seq? kind) (#{'adt 'tuple} (first kind)) unit-variant (> (count ops) 1)
@@ -1261,6 +1284,32 @@
       (when-let [b (get prim-bits (second ty))]
         (list 'scalar (mod (bigint value) (reduce * 1N (repeat b 2N))) (quot b 8))))))
 
+(defn- incoherent-inherent?
+  "queue 600 H4: an inherent impl P (facts M) of another crate's ADT (alloc's `alloc::io::error::{impl#0}` of
+  `core::io::error::Error`: rustc_allow_incoherent_impl)"
+  [p m]
+  (let [self (:self m)]
+    (boolean (and (nil? (:trait m)) (not (:negative m)) (seq? self) (= 'adt (first self)) (string? (second self))
+                  (not= (first (str/split (str p) #"::")) (first (str/split (second self) #"::")))))))
+
+(defn- with-incoherent-impls
+  "queue 600 H4: SI with the incoherent inherent impls (incoherent-inherent?) of RF_EXTRA_IFACE's files and the exported bodies'
+  facts it lacks, indexed under their self types, and their functions' facts where SI has none: bound before the program's bodies
+  are built and typed (build-check's *before-bodies*), so that a type-relative path finds them (`Error::new`, alloc's `impl
+  io::Error` of core's Error, which the helper's interface lacks); the rest of with-extra-iface after the bodies, as before (all of
+  it before typeck would widen every program's selection)"
+  [si]
+  (let [xf (extra-iface-files)
+        imps (vec (for [[p m] (merge (:impls xf) (:impls (native-extra-iface)))
+                        :when (and (incoherent-inherent? p m) (not (contains? (:impls si) p)))]
+                    [p (dissoc m :native)]))
+        fnp (set (for [[_ m] imps it (:items m) :when (= "AssocFn" (second it))] (nth it 2)))]
+    (if (empty? imps)
+      si
+      (as-> si si
+        (update si :fns #(merge (into {} (for [[p f] (merge (:fns xf) (native-extra-fns)) :when (fnp p)] [p (dissoc f :native)])) %))
+        (reduce (fn [si [p m]] (c/add-iface-impl si p m)) si imps)))))
+
 (defn with-extra-iface
   "SI (the run's interface) and STD (its names) with the exported bodies' crate-private facts: functions (443), impls and
   traits (462), the traits' kinds and their functions' (`Trait`, `AssocFn`: print-def-path's qualified path of a trait's
@@ -1290,7 +1339,11 @@
     [(as-> si si (update si :fns #(merge fs %)) (update si :traits #(merge traits %)) (update si :adts #(merge adts %))
        ;; queue 503: a crate-private trait impl (to_vec_in's ConvertVec impls) indexed under its trait too, so that selection
        ;; (resolve-call) finds it; the other impls for their printing alone, as before
-       (reduce (fn [si [p m]] (if (sequential? (:trait m)) (c/add-iface-impl si p m) (assoc-in si [:impls p] m)))
+       ;; queue 600 H4: and an incoherent inherent impl (`#[rustc_allow_incoherent_impl]`: alloc's `impl io::Error` of core's
+       ;; Error, whose `Error::new` the helper's interface lacks, as it lists a type's own crate's inherent impls) indexed under its
+       ;; self type, so that a type-relative path finds it (var-defined-after-early-return.rs's `Error::new`); an inherent impl of
+       ;; the type's own crate is not, as before
+       (reduce (fn [si [p m]] (if (or (sequential? (:trait m)) (incoherent-inherent? p m)) (c/add-iface-impl si p m) (assoc-in si [:impls p] m)))
                si (remove (fn [[p _]] (contains? (:impls si) p)) impls)))
      ;; queue 503: and the traits' generics, which a trait's own path prints its arguments by (ext-generics: `<u8 as
      ;; core::slice::cmp::SlicePartialEq<u8>>::equal_same_length`, the crate-private trait's B)
@@ -3198,6 +3251,13 @@
                    (swap! lines conj (str "fact-refused " (name k) " " (let [t (str/replace (str (detail)) #"\s+" " ")] (subs t 0 (min 400 (count t))))
                                           (when *trace-body* (str " [in " *trace-body* "]")))))))
         judged (atom [])
+        ;; the run's interface merged once (with-extra-iface), after the bodies are built
+        merged (atom false)
+        merge-iface! (fn []
+                       (when (and (not @merged) (or (seq (native-core-map)) (some seq (vals (extra-iface-files)))))
+                         (reset! merged true)
+                         (try (let [[si std] (with-extra-iface c/*si* c/*std*)] (set! c/*si* si) (set! c/*std* std))
+                              (catch IllegalStateException _ (swap! lines conj "native: the interface is not bound: no crate-private function added")))))
         result
         (binding [mono/*crates* (mono/load-crates crates) mono/*lib-dir* (System/getenv "RF_MONO_LIB")
                   ;; RF18 (RFP63 (a)'s reader): std's exported generic instances (the helper's --std-exports, recorded at night)
@@ -3219,6 +3279,7 @@
                   ;; queue 474: a non-generic function's signature from its exported body, for one no interface lists (a macro-made
                   ;; nested precondition_check): its arguments' and return place's types
                   c/*native-sigs* (if (System/getenv "RF_CORE_PACK") {} (native-sigs))]
+          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))]
           (bc/build-program front-dir n
             (fn [bodies]
               (mem-mark (str n " bodies built"))
@@ -3229,9 +3290,8 @@
               ;; MultiCharEq impls and MultiCharEqSearcher, which normalizing SplitWhitespace's `<MultiCharEqPattern<IsWhitespace> as
               ;; Pattern>::Searcher` needs (std.rs's drop_glue::<SplitWhitespace>), and mpmc's `impl Context`, whose method's
               ;; thread-local static rustc's path names (threads.rs's `{impl#0}::with::CONTEXT`)
-              (when (or (seq (native-core-map)) (some seq (vals (extra-iface-files))))
-                (try (let [[si std] (with-extra-iface c/*si* c/*std*)] (set! c/*si* si) (set! c/*std* std))
-                     (catch IllegalStateException _ (swap! lines conj "native: the interface is not bound: no crate-private function added"))))
+              ;; (queue 600 H4: its incoherent inherent impls already before the bodies are built: bc/*before-bodies*)
+              (merge-iface!)
               (let [;; RFP49 (a): the function constants of the record's std instances' bodies, whose local instances mono's
                     ;; collector adds (rustc's std bodies are the pack's, RF12's part; what they reach of ours is mono's)
                     std-calls (let [acc (java.util.LinkedHashSet.)]
@@ -3441,7 +3501,7 @@
                                                         (when (System/getenv "RF_CALLEE_TRACE") (swap! lines conj (str "debug no-callee " txt " " (pr-str c))))
                                                         ;; RF14: the refusals by their reason (mono's message, a run's `callee refusals` line)
                                                         (swap! refusals update (if (mono/error? c) (str/replace (str (second c)) #"\s+" " ") "no fact") (fnil inc 0))
-                                                        (or (ffirst recs) (throw (ex-info (str "no callee for " txt) {})))))
+                                                        (or (ffirst recs) (throw (ex-info (str "no callee for " txt (when (System/getenv "RF_CALLEE_TRACE") (str " " (pr-str c) " in " *trace-body*))) {})))))
                                         cl (:call-loc (meta f))
                                         l (cond (vector? sp) (do (fact! :locs true) (list 'loc root-file (first sp) (second sp)))
                                                 ;; RF12-P6: a native core body's call: its place in core's sources
@@ -3552,7 +3612,7 @@
                     ;; record's `mir/external`: rustc's build_ctor shim, whose MIR the helper does not dump), built natively
                     ;; (mono/ctor-shim-body) from the function constant naming it in the record's bodies
                     ;; RIND5: the local crate's own root (a program named after a library crate: std.rs, crate `std`)
-                    crate-tok (let [cn (str/replace (str n) "-" "_")]
+                    crate-tok (let [cn (mono/program-crate-name n)]
                                 (or (try (let [{:keys [id]} (mono/local-crate n) t (str "C" (mono/disambiguator (mono/u64 id)) (mono/ident cn))]
                                               (when (some #(and (local? %) (str/includes? (str (:symbol %)) t)) rec-bodies) t))
                                          (catch Throwable _ nil))
@@ -3568,7 +3628,11 @@
                     ctor-forms (doall
                                 (for [f forms :when (= 'mir/external (first f))
                                       :let [{:keys [symbol def]} (second f)]
-                                      :when (and crate-tok (str/ends-with? (str symbol) crate-tok) (get fndef-of symbol))
+                                      ;; (queue 600 H4: the crate's token anywhere in the symbol: v0 writes the instantiating crate as a
+                                      ;; back reference when a local type argument named it first, `..NtNvCs2WYNgvkwTpT_12task_comm_16
+                                      ;; 8test_rec1RE12Disconnected0B16_`, task-comm-16.rs's SendTimeoutError::<R>::Disconnected; an
+                                      ;; instance holding a local type is the program's)
+                                      :when (and crate-tok (str/includes? (str symbol) crate-tok) (get fndef-of symbol))
                                       :let [[fp afs] (get fndef-of symbol)
                                             ;; the constructor's path from the item's def_path_str less its generic arguments
                                             ;; (`std::result::Result::<(), ..>::Err`), the constant's own a re-export's
@@ -3695,7 +3759,7 @@
                                                 bs)))))]
                     (doall (for [f new-forms] (cond (= 'mir/layouts (first f)) (list 'mir/layouts (vec table))
                                                     (= 'mir/body (first f)) (list 'mir/body (tls (fix (second f))))
-                                                    :else f)))))))))]
+                                                    :else f))))))))))]
     {:forms result :lines @lines :tally @tally :judged @judged :refusals @refusals}))
 
 (defn- run-lines
@@ -3744,7 +3808,7 @@
   (let [;; queue 448: the program's crate's token for emit-mono's check of the native bodies' calls (an instance of the
         ;; program's crate they call that no body defines: those bodies the record's, codegen-fallback)
         tok0 (try (let [{:keys [id]} (binding [mono/*crates* (or mono/*crates* (mono/load-crates crates))] (mono/local-crate n))]
-                    (str "C" (mono/disambiguator (mono/u64 id)) (mono/ident (str/replace n "-" "_"))))
+                    (str "C" (mono/disambiguator (mono/u64 id)) (mono/ident (mono/program-crate-name n))))
                   (catch Throwable _ nil))
         [st what] (try ((requiring-resolve 'arbace.rust.back.check/emit-mono) dir n *std-linked* tok0)
                        (catch Throwable e [:unsupported (str "the module's printing: " (.getMessage e))]))
@@ -3756,7 +3820,7 @@
           ;; closure or a derived method reached only through std's bodies, which the collector does not walk): the link
           ;; would fail, so the module is not the program's
           (let [ll (slurp (str dir "/" n ".ours.ll"))
-                cn (str/replace n "-" "_")
+                cn (mono/program-crate-name n)
                 ;; RIND5: the local crate's own root (its StableCrateId's disambiguator), not the first crate root of its
                 ;; name: a program named after a library crate (rsi's sample std.rs, crate `std`) declares the real std's items
                 tok (or (try (let [{:keys [id]} (binding [mono/*crates* (or mono/*crates* (mono/load-crates crates))] (mono/local-crate n))
