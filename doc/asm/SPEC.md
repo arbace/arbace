@@ -4,7 +4,8 @@ Status: draft of AX1 (doc/asm/AMD64-SURVEY.md §4.2, §12), 2026-11-09/10. It se
 (`:asm-amd64` and `:asm-arm64`, the user's decision of 2026-11-09: AXS1, ARS1/SH1) and the amd64 part AX1 reads: GNU as's
 directive language and AT&T syntax. What AX1 leaves to later milestones is marked (AX2: the instruction table and the machine level;
 AX3: Intel syntax; AX9: Plan 9). AR1 (doc/asm/ARM64-SURVEY.md §12, 2026-11-10) adds arm64's part: GNU syntax in ELF's and Apple's
-spellings (§10) and Plan 9's text lexically (§11), on the same shell. The namespaces are `arbace.repr.asm.*` (`arbace/repr/asm{.ae,/}`),
+spellings (§10) and Plan 9's text lexically (§11), on the same shell. RV1 (doc/asm/RISCV64-SURVEY.md §14, 2026-12-02) adds riscv64's
+(§13): RISC-V's GNU syntax, its Mach-O spelling, llvm-mc's disassembler input and Go's riscv64 text lexically. The namespaces are `arbace.repr.asm.*` (`arbace/repr/asm{.ae,/}`),
 the command `bin/repr-asm`.
 
 ## 1. A file
@@ -280,4 +281,69 @@ immediate and MOVI's 64-bit pattern in hexadecimal as LLVM's InstPrinter spells 
 the form `(hex N WIDTH)` prints `0x` and at least WIDTH digits. The judges add the input level (each input instruction paired in order
 with the encoding lines of the first prefix that has as many) and judge the reject level by LLVM's fragment, under the features of
 the run that checks the line.
+
+## 13. riscv64 (`arbace.repr.asm.riscv64.gnu`, `arbace.repr.asm.dis`, RV0, RV1)
+
+The crop `:asm-riscv64` (doc/asm/RISCV64-SURVEY.md, RVS1 (a)) reads on the same shell. Its dialects: `{:arch :riscv64 :syntax :gnu}`
+(ELF), `{:arch :riscv64 :syntax :apple}` (Mach-O, chosen when every triple of the file's RUN lines is Darwin's), `{:arch :riscv64
+:syntax :dis}` (llvm-mc's disassembler input, §13.4) and `{:arch :riscv64 :syntax :plan9}` (Go's text, §11, lexically: RVS17 (a)),
+`:cpp true` for a `.S`. RV32's files are read under the same header (RVS16 (a)): at the syntax level nothing differs; RV3's matcher
+takes the XLEN from the file's triple and `.option arch`.
+
+### 13.1 The lexer
+
+`RISCVMCAsmInfo` (llvm-project 23.1.5, `lib/Target/RISCV/MCTargetDesc/RISCVMCAsmInfo.cpp`): ELF's comment string is `#`, so the
+lexer's rules are x86 ELF's (§2: `#` a comment anywhere, `//` and `/* */` too, `;` the separator), with two keys of the dialect's map
+the shell reads (`:pct`, `:dollar`): `%NAME(E)` is an expression, `(pct NAME E)`, in an instruction's operand and in a directive's
+argument (`parseOperandWithSpecifier`, `parseDataExpr`), and `$x:` is a label (the mapping symbols). `RISCVMCAsmInfoDarwin`'s are
+arm64's Darwin ones (`;` a comment, `%%` the separator).
+
+### 13.2 Instructions
+
+`(MNEMONIC OPERAND ...)`: the mnemonic as written, lower case (`addi`, `c.addi16sp`, `amoadd.w.aqrl`, `vadd.vv`, `qc.e.li`), the
+operands **in the text's order** (the ISA's: destination first). RV1 is the syntax level, as arm64's AR1 (ARS17): pseudo-instructions
+stay as written (`(li (reg x 10) 16657)`, `(call f)`); what `RISCVAsmParser`'s custom operand parsers read as words stays a bare
+symbol until RV2's table and RV3's matcher class it: a CSR's name (`mstatus`, `fflags`), a rounding mode (`rne`, `dyn`), a fence set
+(`rw`, `iorw`), vtype's four words (`e32, m1, ta, ma`: four operands), an XSfmm tile (`mt0`), `vl` and `ssp` (registers of the
+`.td`, not of the operands' general grammar).
+
+| text | operand |
+|---|---|
+| `a0`, `x10`; `s0`, `fp`, `x8`; `fa0`, `f10`; `v8` | `(reg x 10)`; `(reg x 8)`; `(reg f 10)`; `(reg v 8)`: by number, whatever name was written (RISCVRegisterInfo.td's AsmName and AltNames, case-sensitive as `MatchRegisterName` is), printed by its ABI name as RISCVInstPrinter prints it; the spelling is the layer's |
+| `v0.t` | `(mask (reg v 0))` (parseMaskReg) |
+| `-8(sp)`, `%lo(f)(a0)`, `(a1)`, `0(a1)` | `(mem {:base (reg x 2) :disp -8})`, `(mem {:base (reg x 10) :disp (pct lo f)})`, `(mem {:base (reg x 11)})`, `(mem {:base (reg x 11) :disp 0})` |
+| `t2(t1)` (XCVmem, parseRegReg) | `(mem {:base (reg x 6) :index (reg x 7)})` |
+| `{ra, s0-s11}`, `{x1, x8-x9, x18-x27}` | `(rlist (reg x 1) (range (reg x 8) (reg x 27)))`, `(rlist (reg x 1) (range (reg x 8) (reg x 9)) (range (reg x 18) (reg x 27)))` (parseRegList) |
+| `%hi(f)`, `%pcrel_lo(1b)`, `%tprel_add(x)`, `%qc.abs20(f)` | `(pct hi f)`, `(pct pcrel_lo (local 1 :b))`, ...: the specifier's name as written, an expression of §3 |
+| `f@plt`, `1.0`, `-1.0`, `inf` | `(at f plt)`, `(float "1.0")`, `(- (float "1.0"))`, `inf` |
+| `""` at a statement's start | the mnemonic `(sym "")` (AsmParser reads a string there as a name; llvm-mc refuses it as an unrecognized mnemonic) |
+
+A register is read where `parseOperand` reads one: an identifier naming one, alone in its operand (followed by `,`, the end, `)`, `}`,
+`-` in a list, or `(` of `R2(R)`); else the identifier is an expression's symbol. The canonical text is RISCVInstPrinter's layout: a tab
+after the mnemonic, `, ` between operands, `0(a0)`, `(a0)`, `{ra, s0-s11}`, `v0.t`, integers in decimal.
+
+### 13.3 Directives
+
+`.option` keeps its arguments as text, `(asm/option "arch, +zba, -c")`, `(asm/option "push")` (an ISA string's `+` and `-` are not
+expressions). `.attribute` (`(asm/attribute arch "rv64i2p1_m2p0")`, `(asm/attribute Tag_RISCV_stack_align 16)`), `.variant_cc` and
+`.reloc` are the shell's. `.insn` is read and printed as an instruction is (the shell's option `:dirs`, its printer's `*arch-dirs*`):
+`(asm/insn :r 51 0 0 (reg x 10) (reg x 11) (reg x 12))` for `.insn r 0x33, 0, 0, a0, a1, a2` (an identifier first is the format,
+parseDirectiveInsn), `(asm/insn 4 19)` for `.insn 0x4, 0x13`; printed `.insn\tr 51, 0, 0, a0, a1, a2`. A section's type may be a
+number, `@0x70000003` `(at 1879048195)` (ELFAsmParser's parseSectionArguments; the shell's, every architecture).
+
+### 13.4 llvm-mc's disassembler input (`arbace.repr.asm.dis`)
+
+The text `llvm-mc --disassemble` (and `--cdis`) reads (llvm/tools/llvm-mc/Disassembler.cpp): bytes as integers, white space and commas
+between them, `#` a comment, `[` ... `]` an atomic block. A file is read so when an llvm-mc run of its RUN lines disassembles it. A
+line of bytes is `(dis/bytes 19 5 69 6)`, a block on one line `(dis/block 19 5 69 6)`; the canonical text writes each byte `0x13`
+(`0x` and two hexadecimal digits, Disassembler/RISCV's spelling), a block `[0x13,0x05,0x45,0x06]`. A token that is not an integer is
+refused (`invalid input token`); a block not closed on its line is refused too (llvm-mc's blocks may span lines; none of the corpus's
+does). The forms are the decoder's input at RV4; the instructions' texts are the tests' CHECK lines.
+
+### 13.5 The judges (RV1)
+
+§8's, over `test/asm/corpora.edn`'s six riscv64 corpora: `rv-musl`, `mc-riscv`, `mc-riscv-dis`, `lld-riscv` (split-file tests as their
+`.s` parts), `rv-go`, `rv-go-testdata`; records `test/asm/roundtrip-results-riscv64.edn`, classes `divergences-read-riscv64.edn`, the
+negative controls `controls-riscv64.txt` and AXS96 (a)'s `controls-error-riscv64.txt`; the flags from each file's RUN lines (`reject`,
+`other-arch`, `apple`, `dis`, `not-input`). The stated encodings and errors, the CHECK texts and the bytes are RV3's and RV4's.
 

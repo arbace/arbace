@@ -5,12 +5,15 @@
 # bin/lib/version.bash's arbace_crop_paths). No assembler runs: every judge is the text's own (the forms read again equal,
 # mode :full printed back byte for byte); gas and llvm-mc are the oracle tier's (AX2 on).
 #
-#   --arch amd64|arm64 (anywhere; default amd64)    the architecture: its corpora, record, classes and controls (amd64's
+#   --arch amd64|arm64|riscv64 (anywhere; default amd64)
+#                                                    the architecture: its corpora, record, classes and controls (amd64's
 #                                                    test/asm/{roundtrip-results-amd64,divergences-read,controls}, arm64's
-#                                                    test/asm/{roundtrip-results-arm64,divergences-read-arm64,controls-arm64})
+#                                                    test/asm/{roundtrip-results-arm64,divergences-read-arm64,controls-arm64},
+#                                                    riscv64's -riscv64 likewise: RV1, read, :full and the canonical re-read only)
 #   bin/repr-asm read [--syntax S] [--full] FILE.s [-o OUT.ae]  FILE's assembly forms as .ae text (a header, an item a line);
 #                                                    --full: mode :full, the text's layer kept in the .ae's last line; S att
-#                                                    (amd64), gnu, apple or plan9 (arm64); a .S is read as the C preprocessor's
+#                                                    (amd64), gnu, apple or plan9 (arm64, riscv64), dis (riscv64: llvm-mc
+#                                                    --disassemble's input); a .S is read as the C preprocessor's
 #   bin/repr-asm print [--full] FILE.ae [-o OUT.s]   the forms printed canonically; --full: with the layer, the original text
 #                                                    byte for byte
 #   bin/repr-asm corpus extract                      the corpora of test/asm/corpora.edn out of their pinned tarballs (musl
@@ -231,7 +234,7 @@ set -euo pipefail
 arch=amd64 args=()
 while [ $# -gt 0 ]; do case $1 in --arch) arch=$2; shift 2 ;; *) args+=("$1"); shift ;; esac; done
 set -- "${args[@]+"${args[@]}"}"
-case $arch in amd64|arm64) ;; *) echo "repr-asm: --arch amd64|arm64" >&2; exit 2 ;; esac
+case $arch in amd64|arm64|riscv64) ;; *) echo "repr-asm: --arch amd64|arm64|riscv64" >&2; exit 2 ;; esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
@@ -604,6 +607,18 @@ make_list() {
                  if (first ~ /-masm-integers/ && first !~ /-masm-integers=(0|false)/) f = f " masm-integers"
                  if (first ~ /-motorola-integers/) f = f " motorola-integers"
                  if (r != "" && r !~ /llvm-mc[^|]*%s/ && r !~ /split-file/) f = f " not-input"; print f }' "$p")
+    elif [ "$arch" = riscv64 ]; then
+    # riscv64 (RV1): other-arch when no triple the RUN lines name is RISC-V's (riscv32 and riscv64, big-endian too), apple when
+    # every one is Mach-O's (RISCVMCAsmInfoDarwin: `;` comments), dis when an llvm-mc run disassembles the file (--disassemble,
+    # --cdis: its byte strings, the header's :syntax :dis)
+    flags=$(awk '/RUN:/ { r = r " " $0 } END { f = ""; if (r ~ /not llvm-mc/) f = f " reject"
+                 n = 0; a = 0; d = 0; s = r
+                 while (match(s, /-?-m?triple[= ]+[^ ]+/)) { t = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+                   sub(/^-?-m?triple[= ]+/, "", t); n++; if (t ~ /^riscv/) a++; if (t ~ /(apple|darwin|macho)/) d++ }
+                 if (n > 0 && a == 0) f = f " other-arch"
+                 if (n > 0 && d == n) f = f " apple"
+                 if (r ~ /llvm-mc[^|]*(-disassemble|-cdis)/) f = f " dis"
+                 if (r != "" && r !~ /llvm-mc[^|]*%s/ && r !~ /split-file/) f = f " not-input"; print f }' "$p")
     else
     # arm64: apple when every triple the RUN lines name is Darwin's (`;` comments), other-arch when none is AArch64's
     flags=$(awk '/RUN:/ { r = r " " $0 } END { f = ""; if (r ~ /not llvm-mc/) f = f " reject"
@@ -643,7 +658,9 @@ make_list() {
   ln -sfn "$(basename "$sn")" "$sd.link.$$" && mv -Tf "$sd.link.$$" "$sd"
   find "$root/.tmp/repr-asm/split" -maxdepth 1 -name "$id.d.*" -mmin +1440 ! -name "$(basename "$sn")" -exec rm -rf {} + 2>"$asm_tmp/asm-split-prune.err" || true
   mv "$asm_tmp/$id.list" "$lists/$id.list"  # whole, at once: a reader beside never sees it half written
-  echo "repr-asm: $id: $(wc -l < "$lists/$id.list") files"
+  # (RV0: the corpus's own files beside, when split-file tests make it more rows)
+  local nl nf; nl=$(wc -l < "$lists/$id.list"); nf=$(wc -l < "$asm_tmp/asm-files.txt")
+  if [ "$nl" = "$nf" ]; then echo "repr-asm: $id: $nl files"; else echo "repr-asm: $id: $nl files ($nf in the corpus, split-file tests as their parts)"; fi
 }
 
 # obj_list ID: the object check's list: a corpus of test/asm/corpora.edn, or `synthetic`, Arbace's own object tests test/asm/obj/*.s
@@ -775,7 +792,7 @@ case ${1:-} in
     done < "$controls"
     # AXS96 (a)'s: an error test's refusals held to another error test's error lines must not all be at them (arm64's since
     # small-tails, 2026-11-22: test/asm/controls-error-arm64.txt)
-    ectl=$root/test/asm/controls-error.txt; [ "$arch" = arm64 ] && ectl=$root/test/asm/controls-error-arm64.txt
+    ectl=$root/test/asm/controls-error.txt; [ "$arch" = amd64 ] || ectl=$root/test/asm/controls-error-$arch.txt
     while read -r cid subj ref; do
       case $cid in ''|'#'*) continue ;; esac
       sc=${subj%%/*} sn=${subj#*/} rc=${ref%%/*} rn=${ref#*/}
