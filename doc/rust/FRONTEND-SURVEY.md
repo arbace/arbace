@@ -7378,6 +7378,68 @@ Context::new, Context::find_frames), with the L2 targets narrowed to the backtra
 - the drop-flag family: name_entry, find_frames, function/line parse, Dwarf::new, DwarfPackage::sections;
 - the alloca order: RawRngListIter::next (rustc keeps a second 24-byte local for `Ok(range)`).
 
+### Slice 30c: the drop-flag family's causes; codegen's block order; generic Freeze in CopyProp (queue 600c)
+
+The oracle for this slice was the host's rustc 1.100 with std's build flags. These flags matter: without them, 1.100 keeps
+a third flag that 1.99.1's reference does not, because the default -O0 adds an overflow Assert before name_attr's call.
+- Built from rust-src's vendored crates: gimli 0.34.0 (edition 2024, features read and read-core) and addr2line 0.27.1.
+- Flags: `-C opt-level=0 -C debug-assertions=off -C overflow-checks=off -Zforce-unstable-if-unmarked -Zshare-generics=no`
+  (test/rust/runtime/std.edn's profile), with `-Zdump-mir` and `--emit=llvm-ir` (`RUSTC_BOOTSTRAP=1`).
+- With those flags, name_entry's instance IR has the reference's two flag allocas.
+- Each row's ElaborateDrops output was compared flag by flag: rustc's dump against a trace of ours.
+- `bin/rust-front lib-export --keys` exports one body in about 11 s, which made a fast loop.
+
+**The drop flags were not one class.** Each row had its own cause, one commit each:
+- **a5cbc3038 build.ae (shared): a desugaring's lang path was shadowed by a binding.** mirror-path looked up a
+  resolution-less single-segment path by name among the body's bindings, lang item paths included. So name_entry's
+  `for spec in ..` called Iterator::next as `move next` (the user's `let mut next = None`). The moved local became maybe
+  uninitialized, which gave two extra flags (for `next` and its downcast). Now the body has rustc's three.
+- **300578ccc build.ae, 14c5a629a core-build.bash (shared): another module's opaque type, revealed.** needs-drop? of
+  `[:ext-opaque ..]` now uses its hidden type from the crate's earlier export: lib_export keeps that export's :opaques lines
+  as `OUT.opaques` and names them in LIB_EXPORT_OPAQUES. rustc's ElaborateDrops reveals these types too.
+  - addr2line's find_frames (`units_iter`, ResUnits::find's Map of slice iterators): no drop and no flag.
+  - object's SymbolTable::parse (`sections.enumerate()`): no drop and no cleanup, so codegen merges the calls' successors.
+  - A crate's first export ever lacks the sidecar; its second export is right.
+- **8deb0161f codegen.ae (shared): the block order.** The order is now codegen_mir's traversal_order:
+  mono_reachable_reverse_postorder over every edge, nop landing pads' included, then filtered to the blocks reachable when
+  those edges are skipped. Before, ours skipped them inside the DFS, which reordered the lazily appended blocks.
+  - Fixed: Dwarf::new (the unreachable otherwise before the resume chain), DwarfPackage::sections,
+    LineProgramHeader::parse, Function::parse, and Vec's from_iter of LibrarySegment.
+  - with_current_info's extra cleanup block is fixed too.
+  - Their flags were already rustc's.
+- **940326fe5 build_run.ae (shared): generic Freeze in CopyProp.** A local whose generic type is not provably Freeze
+  (passes' freeze? on the generic type) is kept out of the SSA locals when it is borrowed. rustc's CopyProp ran on the
+  generic body. Fixes addr2line's ResUnits::parse (`offset: DebugInfoOffset<R::Offset>`).
+
+**Probe of the touched rows.** lu29s with this cache's exports; std's unit for the backtrace defs and signal_handler.
+- Equal now:
+  - addr2line: find_frames, name_entry, ResUnits::parse, Function::parse;
+  - object: SymbolTable::parse;
+  - gimli: Dwarf::new, DwarfPackage::sections, LineProgramHeader::parse;
+  - Vec's LibrarySegment from_iter, and with_current_info.
+- Left, and not mine:
+  - RawRngListIter::next and next_row (600g);
+  - mem::swap of (DebugInfoOffset, DebugArangesOffset);
+  - std's find_frames and signal_handler items (600e).
+
+**abort.rs's 4 core rows** (assert_failed<Option<usize>>, its Debug fmts). Not equal yet.
+- rustc's core makes them for `<i128 as LowerExp>::fmt` → exp_u128 → StepBy<Rev<Skip<Range<usize>>>>::next →
+  Skip::next_back → ExactSizeIterator::len's assert_eq!. std's instances of ExactSizeIterator::len call core's copy.
+- Added to this cache: the chain's keys (fmt-num-{impl#64}-fmt and fmt-num-exp_u128 in core-keys.txt, 15 inline keys) and
+  its 45 symbols to the core targets.
+- The chain stops at StepBy's specialized next (refused: no callee) and checked_* (#[inline(always)] callees not built).
+  So core's round has 280 items (279 equal, exp_u128 refused) and 959 L2 (951 equal, 1 differs, 7 refused). All the
+  non-equal ones are the chain's new rows; no earlier row was lost. This is for 31c.
+
+**Own crates, one round.** No row lost:
+- alloc 28/28 items and 379/379 L2;
+- gimli 11/11 and 470/470;
+- object 2/2 and 40/40;
+- addr2line 8/8 and 233/233;
+- rustc_demangle 45/45 and 581/581;
+- miniz_oxide 8/8 and 270/270;
+- adler2 2/2 and 44/44.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
@@ -7998,6 +8060,93 @@ main line; boxed default, Box<[T]>, wants alloc's re-export), next_row refused (
 For 600c: core's slice-sort-shared-smallsort-bidirectional_merge needs re-exporting (600e's 9fd8c451d); the main line's
 copy of 600c's export covers it.
 
+### Slice 30g: the case-specific core rows were never keys (queue 600g)
+
+The 74 cases' core rows that appear in only a few cases (panic_const_shl_overflow in 14; i8 and i128 Upper/LowerHex,
+panic_const_neg_overflow and int_sqrt's panic in 5-6; debug_struct_field2_finish in 4; u16 Display, u128 and u8 Binary in
+2-3) had "no row": the crate's compare never built them. All of them have one cause. `lib-unit keys` and `census` take the
+six eval samples' IR alone (bin/rust-front's lib_samples), so an item that only another case calls is never a key. It is
+never exported, built or compared.
+
+- bin/rust-front 0a0fc8246: LIB_UNIT_CASES (an own-std list, CASE TAB DIR) adds every listed case's IR. Over q596's
+  list, core's keys go 278 -> 342 (+64: the rows above, panic_const_shr_overflow, panic_null_reference_constructed, the
+  other fmt::num and float fmt impls, debug_set, debug_struct_field3_finish, debug_tuple_field3_finish, str's escape_debug
+  and escape_unicode, Duration's fmt, dec2flt's pow10_fast_path, the unicode tables' lookups).
+- In this copy only, the 64 bodies were exported (`export core --add`), then one inline-keys round of 4: num's
+  cast_unsigned for i8, i128 and isize ({impl#0}, {impl#4}, {impl#5}) and unicode_data::bitset_search.
+- inline.ae dc6caf172: simplify-aggregates' icmp range test threw on a BigInt (`dec` of a BigInteger). It was first reached
+  through those inlined cast_unsigned calls.
+
+Probe b69 (the 64 items, core): 61 equal, every row of this slice among them. Not mine: unicode_data lowercase and
+uppercase lookup differ (600e's 28e, the unicode tables), and fmt::num::imp::exp_u64 is refused on StepBy<Rev<Skip<Range>>>'s
+into_iter (600c's 31c).
+
+For 600c and the main line: run the keys with LIB_UNIT_CASES=<the own-std list> (core 342 keys), then export core and do
+the inline-keys round. Alloc's and std's keys likely grow the same way (600e's 28e alloc "no row" rows).
+
+### Slice 34g: stdarch's _mm_pause exported (queue 600g)
+
+core's `core_arch::x86::sse2::_mm_pause` (spin_loop's, in std's L2) was refused as "not exported". `export core --add`
+found no body because stdarch's x86/sse2.rs failed to expand as a whole, and core-check then reported "no body of that
+key". The export stopped at three constructs in turn:
+
+- "no macro static_assert_uimm_bits": core's macro index (crate-index) leaves out the vendored stdarch and portable-simd
+  files. core_check dc987c61d gives a vendored module a table that adds the vendored files' macros, computed once and only
+  when such a module runs. Every other module keeps core's table.
+- "format_args!'s format is not a literal": `static_assert!`'s `assert!($e, $msg)` passes `concat!(..)` inside an
+  expression fragment. expand_format (f83292701) expands it eagerly, as a written concat! already was.
+- "no macro asm": expand (f83292701) makes `asm!` an InlineAsm expression, which the lowering takes as an error. Only a function
+  that uses it is refused, and the rest of the module expands. asm! is a builtin for every crate, so std's and alloc's
+  modules that stopped there before may now export more bodies.
+
+sse2.rs then expands, resolves, lowers and collects, and the body is exported (into this copy only). Probe b75 (std's
+attempt_print_to_stderr and PanicHookInfo's fmt, L2 to the std targets): _mm_pause is equal, and 545 of 546 callees are
+equal. The one left is libc's timespec default, not exported.
+
+For 600c: re-export core_arch-x86-sse2-_mm_pause on these commits.
+
+### Slice 36g: TypeId of a program's own types (queue 600g)
+
+type-id-check was 7 of 10 equal, with 3 refused: the eval programs' own ADTs Noisy (drops.rs), AppError (errors.rs) and
+Failure (main-err.rs). mono's type_id_hash (rustc's TyCtxt::type_id_hash, 524-1 (a)) refused a program-local ADT
+outright. rustc hashes a local ADT exactly as a library one: TyKind::Adt's AdtDef fingerprint (its DefPathHash, from the
+crate's StableCrateId and the def path, then AdtDefData's variants, fields, visibilities, flags and repr) and its
+arguments.
+
+- mono 15eca7313: the tid functions take the program's crate as one more crate. `*tid-local*` is {:name :id :root}; by
+  default it is `*local*` with build's `*root-file*`. tid-crate-id answers the local crate's StableCrateId, and tid-root
+  its root file, which module-items reads as a library crate's lib.rs. A numeric ADT id is named by its crate-relative
+  def path under the crate's name, so tid-adt-fp builds its AdtDefData from the program's source.
+- type-id-check 16dfd30e6: a record's local ADT form, `(adt NAME "DefId(0:N ~ CRATE[..]::PATH)" [])`, is hashed under
+  the record's program (test/rust/{synthetic,eval}/NAME.rs, its StableCrateId as local-crate computes it).
+
+type-id-check: 10 of 10 equal, control 10 of 10 differ. rsi-build of drops, errors and main-err: all three own, and
+drops' `TypeId::of::<Noisy>` constant is byte for byte rustc's. Not covered: a local ADT whose arguments are themselves
+local (none in the records); H5's const-typeid-of-rpass.rs has not been run here.
+
+### Slice 37g: core's unicode lookups, a dominated bounds check (queue 600g)
+
+core's unicode_data lowercase::lookup and uppercase::lookup differed in the inlined bitset_search. We kept the bounds check on
+`chunk_idx_map[chunk_map_idx]`, which sits under the dominating `if chunk_map_idx < chunk_idx_map.len()`, and a
+`br i1 true` for `chunk_piece < 16` (`x % 16`, already folded to true). std's IR has neither. No MIR pass removes them. It
+is LLVM's inliner at the IR level our inline.ae ports (CloneAndPruneFunctionInto's simplification of the clone):
+
+- simplifyICmpInst's isImpliedByDomCondition: a comparison in a block whose single predecessor branches on the same
+  comparison (identical predicate and operands) is that edge's constant. inline 3e7f7226a.
+- ConstantFoldTerminator: `br i1 true|false` becomes a branch to its one target, and the other target's phis lose this
+  block's incoming value. Dead blocks go and single-predecessor blocks merge, as before.
+
+The diff then moved to the inlined u64::rotate_left. rustc_codegen_llvm leaves `intrinsics::rotate_left` to its fallback
+body, a call of the instance `core::intrinsics::rotate_left::<u64>`, whose symbol codegen finds only among the dump's
+bodies. mono bcbd2d810 carries it in the intrinsic's callee fact. codegen 6b0e2abfe takes it in lib-unit's compare
+(`*fallback-fact-symbol*`); program builds are unchanged. The unicode bodies were already exported in this copy (30g), plus
+num-{impl#9}-rotate_left.
+
+Probe b78 (L2 to the core targets): both lookups equal. b69's 64 core items and b75's 546 std L2 callees, recompared:
+no change.
+
+For 600c: re-export num-{impl#9}-rotate_left (an inline-round key) with the unicode keys of 30g.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
@@ -8611,3 +8760,36 @@ std's refused L2 rows of slice 21/22 (s22's compare: 9), on this tree:
   export: the trait's own const parameter N, read in the inline const of a trait default method (`while i < N`), is exported
   as `(unevaluated ":const" [] nil)`, an inference variable of typeck, and `Self::INDEX`'s trait arguments likewise carry
   `[:infer :const 15]`. The fix belongs in typeck's generics for an inline const of a trait method, then core's export.
+
+### Slice 25e (queue 600e): concat_swizzle's shuffle index
+
+The four refused `Swizzle::concat_swizzle` rows of std's L2 are equal (probe cs16, on a copy of q572's caches with the bodies
+below exported by `export core --add`).
+- typeck.ae (08a6acbec): a parameter's associated constant under its environment's clause takes that clause's trait
+  arguments. `Self::INDEX` in Swizzle<N>'s provided method is `<Self as Swizzle<N>>::INDEX`. Before, the probe's fresh
+  variables, unbound again by its rollback, left INDEX's `[usize; N]` as `[usize; ?]` in concat_swizzle's inline const. That
+  surfaced as `(unevaluated ":const" [] nil)` (a bounds check's length) and `[:infer :const 15]` (INDEX's trait arguments).
+  600c's b85f53a4b does not touch this: its typeck changes are the Unsize coercions and an OpAssign's autoref.
+- build_run.ae (4b7304baa): the index's CTFE at the instance, as rustc's codegen of simd_shuffle takes its constant:
+  - the `#[repr(simd)]` SimdShuffleIdx, or an array an inline const builds, evaluated to its bytes (an indirect-bytes
+    allocation);
+  - an inline const that a constant's export holds among its :consts (Resize's `INDEX = const { .. }`), by eval-local-const
+    at the arguments;
+  - a trait default method's `Self::ASSOC` at the instance's arguments;
+  - eval-promoted reading and storing array elements, and taking memory values.
+- The bodies these need re-exported (core's cache, 600c): `core_simd-swizzle-Swizzle-concat_swizzle` and
+  `core_simd-swizzle-Swizzle-concat_swizzle-{constant#0}` (the typeck fix changes them), and the new inline key
+  `core_simd-swizzle-{impl#0}-resize-{impl#0}-INDEX-{constant#1}`.
+
+### Slice 27e (queue 600e): the other 71 cases' rows, Hook::into_box
+
+The rustc rows of all 74 cases (slice 22's own tree, its closure per case): 4,922 case-rows, 453 distinct defines. 393 of
+those defines are outside abort.rs's closure: core 303 (387 case-rows), alloc 83 (146), std 7 (9). Every core and alloc row has
+no row of its own in their crates' compares (instances the targets never built: core's fmt::num radix impls, panic_const_*,
+int_sqrt's panic, unicode tables; alloc's str and char helpers). In std, the share that is not 600g's is panicking's
+Hook::into_box (refused, 3 cases) and five rows behind it, plus the main line's spec_from_iter_nested.
+
+- build_run.ae (bf02fe506): a cast from a Box of a trait object keeps its metadata and takes no vtable from mono's queue, as a
+  reference's or a raw pointer's cast already did. Hook::into_box's `Hook::Custom(hook) => hook` (Box<dyn Fn> to
+  Box<dyn Fn + ..>) had taken the vtable meant for its other arm's Box<fn item> to Box<dyn Fn> cast, which codegen then refused.
+  into_box is equal by probe (ib4).

@@ -27369,3 +27369,182 @@ essential, core-essential pass.
 
 Alternatives considered: panic_abort's rows recorded as known rustc's (abort-strategy runtime glue) rather than built; reading
 panic_abort in every deps pass (no other crate needs its names).
+
+## 2026-12-03 — H5: if-generic's run, expand.ae's two classes and the codegen class (queue 600 H5, main host)
+
+What was done: on `rust-host-1202c` after H4's 6b1c36984 (doc/rust/RUST-NOTES.md, "H5"), the night of 2026-12-02. Task 1, H4's
+regression: 5de8b4552 (build_run.ae: rustc's InstSimplify simplify_primitive_clone over a non-generic program item's body, so
+the derived `Pair::clone` copies `isize` where it called `<isize as Clone>::clone`, which neither the unit nor the lowered std
+defines; expr/if-generic.rs passes own). Task 2, expand.ae's two classes, before one core-attrs rebuild: 68452f863 (`file!()` the
+path as given, source_util's expand_file; `panic!`/`unreachable!` by the call's edition as rustc_builtin_macros' edition_panic.rs,
+std's `panic_2015` before 2021, `assert!`'s unqualified `panic!` as assert.rs' panic_path) with b1bc3a290 (build_check.ae binds
+`*file-name*`); thread-local-static-reference-70673.rs and match-range-infer.rs build own and pass, the first after 63d9bd196
+(build_run.ae's tls-init: a thread-local's initializer with pointers to nested values; with it the legacy module constants
+`std::u16::MAX`, `std::f32::EPSILON`) and de0ce8ddc (codegen.ae: such a thread-local as const_alloc_to_llvm's packed struct).
+Found on the way: 5a84ab18f (expand_derive.ae: the cfg a cfg_attr expands to configures the item; cfg/true-false.rs) and
+4e1413478 (resolve.ae: a 2015 crate's prelude import `{{root}}::std::prelude::rust_2015` was looked up with `{{root}}`, so 2015
+crates had no std prelude and a pattern `None` was a binding; const-generics/type-dependent/issue-61936.rs). Task 3, "codegen
+refused" (7): three fixed (primitive-type-module-deprecated-paths.rs by 63d9bd196, issue-61936.rs by 4e1413478,
+rvalue-lifetime-drop-timing.rs by 93c2f5d8c, typeck.ae's check_pat_box), the two coroutines (no StateTransform) and the trait
+upcast (TraitVPtr slots) diagnosed, va_arg the known class. The rsi records' header naming rustc 1.100.0 is the header's
+`rustc --version` probe alone: the helper links the pinned 1.99.1 driver and the records' core hash is 1.99.1's.
+
+Results (H3's pack and pins as H4, restored after; no --record): core-attrs 31 min 10 s, 10,399 functions; the 76: built own
+59 -> 65, pass 67 -> 70 (every own program passes); the 87: pass 74 -> 77; not own 11 (codegen refused 4, pipeline failed 4,
+record body 2, local instance not collected 1). synthetic 67 of 67 own 67, samples 6 of 6 own 5: H4's. `bin/rust-front
+essential` passed (340 s), `core-essential` passed (270 s).
+
+Alternatives considered: building StateTransform for the coroutines and the upcast's vtable slots (each a pass of its own, beyond
+the part); taking the "pipeline failed" class (5, the smaller; cfg-expr.rs's fragment-aware cfg left); making the probe's
+RF_CORE_ATTRS=none results the measure (they differ from the real build's, var-defined-after-early-return.rs's reason among them).
+
+## 2026-12-02 — Slice 30g: lib-unit's keys from every rsi case (queue 600g, VM)
+
+The case-specific core rows of the 74 cases (panic_const_shl_overflow, the i8/i128 hex and binary impls, int_sqrt's panic,
+debug_struct_field2_finish, ...) were never keys: bin/rust-front's lib_samples gave census and keys the six eval samples
+alone. 0a0fc8246 adds LIB_UNIT_CASES, an own-std list whose cases' IR is added (core 278 -> 342 keys). It is an
+environment variable, so the default measure is unchanged until the main line sets it. Alternatives considered: putting
+the synthetic cases into test/rust/ir/samples.tar.xz. That was not taken because it would grow the pack, and rsi check
+already holds the cases' IR. Another was a fixed key list; it would go stale. dc6caf172 fixes a BigInt crash in inline.ae's icmp
+range test that the new inlined callees reached. Probe b69: 61 of the 64 new core items equal, every row of the slice
+among them. The rest are unicode lookups (600e) and exp_u64 (600c). Survey "Slice 30g".
+
+## 2026-12-03 — Slice 34g: stdarch's _mm_pause exported (queue 600g, VM)
+
+core's _mm_pause was "not exported" because stdarch's x86/sse2.rs failed to expand. dc987c61d (core_check.ae) gives a
+vendored module the vendored files' macros. f83292701 (expand) expands a concat! inside format_args!'s fragment eagerly, and
+makes asm! an error expression so that only the functions using it are refused. Alternatives considered: adding the
+vendored macros to core's index for every module. It was not taken because it risks name clashes with core's own macros
+and would change every module's expansion. Another was porting inline assembly through MIR and codegen, which is a far
+larger port that no wanted row needs. Probe b75: _mm_pause equal, 545 of 546 std L2 callees equal. Survey "Slice 34g".
+
+## 2026-12-03 — Slice 36g: TypeId of a program's own types (queue 600g, VM)
+
+mono's type_id_hash refused every program-local ADT. 15eca7313 hashes such an ADT as rustc does, by the local crate's
+StableCrateId and the ADT's AdtDefData read from the program's source: the same code as a library ADT's, with the
+program's crate as one more crate (`*tid-local*`, defaulting to `*local*` and build's `*root-file*`). type-id-check
+16dfd30e6 binds it per record. Alternative considered: building AdtDefData from collect's definition table (the lowered
+items). It was not taken because the lowered fields lose their visibility, which the hash includes. Result: type-id-check
+10 of 10 (7 before); rsi-build of drops, errors and main-err all own, and the TypeId constant of Noisy is byte for byte
+rustc's. Survey "Slice 36g".
+
+## 2026-12-03 — Slice 37g: core's unicode lookups (queue 600g, VM)
+
+The dominated bounds check and a constant branch in core's inlined bitset_search are removed by LLVM's inliner, not by a
+MIR pass: isImpliedByDomCondition on the clone, then ConstantFoldTerminator. inline.ae 3e7f7226a ports both into
+clone-prune. Alternative considered: GVN or a range analysis at the MIR level. It was not taken because rustc's MIR for the
+generic bitset_search keeps the check, and the comparison only becomes identical after inlining. A
+rotate_left fallback call then needed its instance's symbol: mono bcbd2d810 and codegen 6b0e2abfe, gated to lib-unit's
+compare so that program builds keep the inline fshl. Probes: the two lookups equal; the 64 core items and 546 std L2
+callees unchanged. Survey "Slice 37g".
+
+## 2026-12-02 — concat_swizzle's shuffle index, slice 25e (queue 600e, VM)
+
+typeck.ae: a parameter's associated constant under its environment's clause takes the clause's trait arguments (`Self::INDEX`
+in Swizzle<N>'s provided method), where fresh variables unbound by the probe's rollback had left `[usize; ?]`; build_run.ae: the
+simd_shuffle index's CTFE at the instance (24e's patch, its uninit/bytes branch fixed). The four concat_swizzle rows are equal
+by probe on a copy of q572's caches, with concat_swizzle, its {constant#0} and Resize's INDEX::{constant#1} exported by `export
+core --add` locally. First tried: the trait's identity arguments in typeck's Trait-scope branch, which that path never reaches
+(reverted); filling the inference variables from the instance's arguments at codegen (it covered `Self::INDEX` but not the
+array's length; kept in build_run as the fallback for a body exported before the typeck fix). 600c's core cache needs those
+three bodies.
+
+## 2026-12-02 — the 71 other cases' rows; Hook::into_box, slice 27e (queue 600e, VM)
+
+Ranked the rustc rows of all 74 cases from slice 22's own tree (closure per case, 4,922 case-rows; 600g's s29/rows.tsv agrees):
+outside abort.rs's closure they are core's 303 and alloc's 83 defines (no rows in those crates' compares) and std's 7. Took std's
+largest, Hook::into_box (3 cases): build_run.ae's fix-cast let a Box<dyn> to Box<dyn> cast consume mono's queued vtable for the
+body's Box<fn item> to Box<dyn Fn> cast (only `&dyn`/`*dyn` sources were excluded); a Box of a trait object is excluded now,
+as rustc's unsize keeps its metadata. Equal by probe.
+
+## 2026-12-02 — the 74 cases' alloc "no row" rows, slice 28e, WIP (queue 600e, VM)
+
+The rows were "no row" because `lib-unit keys` and `census` read only the six eval samples' IR (600g's 30g found the same and
+added LIB_UNIT_CASES, merged here: 2ada08961). In a cache copy (lu-24), alloc's keys over all 74 cases: 28 -> 36 (+8 items:
+to_lowercase, map_uppercase_sigma, two boxed From impls, is_set_val, rc_inner_layout_for_value_layout, two assert_failed);
+alloc re-exported there, and alloc probed with targets over all cases (a census of the 74 cases: alloc 407 -> 490, core
+1,179 -> 1,482, std 6,840 -> 6,845): of the 83 rows 40 equal, 4 refused (keys the build wanted: alloc's
+`str-map_uppercase_sigma-{constant#0}` and `str-map_uppercase_sigma-case_ignorable_then_cased`, core's
+`num-{impl#6}-to_ascii_lowercase`), the rest behind them. Those keys were added to the copy and exported; the probe after them
+(al3) was running at the VM's suspension. Not committed: the targets lists (the main line's, with LIB_UNIT_CASES).
+
+## 2026-12-03 — slice 28e continued: the build's wanted keys, the unicode lookups (queue 600e, VM)
+
+In the cache copy, the alloc probe's wanted core keys (`char-methods-{impl#0}-is_cased`, `num-{impl#6}-is_ascii_uppercase`,
+`iter-traits-iterator-Iterator-skip_while`, `iter-adapters-skip_while-{impl#2}-next`) and the unicode lookups'
+(`unicode-unicode_data-{lowercase,uppercase,lt,case_ignorable}-lookup`, `unicode-unicode_data-bitset_search`) were exported with
+`export core --add`. The alloc probe (al4): of the 83 rows 49 equal, 2 differ, 2 refused. Left: `iter-adapters-skip_while-{impl#0}-new`
+(a key), and SkipWhile::next's call of its fn-local generic `check` mangled without its generic arguments (rustc `INvNv..check`
+at `<char, closure>`). The unicode probe (uc1): lowercase and uppercase `lookup` differ by a bounds check of
+`chunk_idx_map[chunk_map_idx]` that rustc's IR lacks after the dominating `chunk_map_idx < chunk_idx_map.len()`; lt and
+case_ignorable want `lookup_slow` keys. Not fixed in this slice.
+
+## 2026-12-03 — slice 29e: SkipWhile::next's call of its fn-local generic `check` (queue 600e, VM)
+
+Two causes, one commit each. (1) `arbace/rust/front/mono.ae`, `default-print-def-path!`: core's export holds the call
+constant at the right arguments (`[:fndef "..::skip_while::{impl#2}::next::check" [Item P]]`), but it writes no `:fns` facts
+for `next::check` (its output `impl FnMut(&T) -> bool + 'a` fails the export's signature check), so mono knew no generics and
+printed the bare path `_RNvNv..check`. A nested function without facts now prints the instance's arguments as its own (a
+nested item inherits no parent generics, as rustc's v0 prints `check::<char, {closure}>`), and its closures take them as their
+parent's. (2) `arbace/rust/front/build_run.ae`, the lib unit: core-facts keys the calls' callees and symbols by the constant's
+text, and a closure prints `{closure@FILE:L:C}` at every parent argument, so `check::<char, {closure@..}>` was one text at
+`Chars` and at `Rev<Chars>`, and Rev's `next` called Chars' `check`. `disambiguate-fn-texts` appends the instance to a text that
+names several instances across the unit's bodies, before the facts are made; a text naming one stays rustc's. Alternatives:
+keying the facts by body (the runtime body's lookups take the text alone, a wider change to a shared interface), or printing
+every closure's parent arguments in the text (would change programs' texts the record compares). Probe al8 (alloc, the 74
+cases' targets, cache copy lu-24): 430 of 436 callees equal, 0 differ (both SkipWhile::next rows now equal; 8 new rows equal,
+none lost against al4); 6 refused, all "not exported": `skip_while::{impl#0}::new` (2), `next::check` (2) and
+`next::check::{closure#0}` (the export's opaque-output case), `rev::{impl#1}::find` at Chars.
+
+## 2026-12-03 — slice 30e: core's export of SkipWhile::next's `check` (queue 600e, VM)
+
+Merged 600g's fd4235634 (37g) first. `arbace/rust/front/core_check.ae`, ty->sty's `:opaque` arm, refused an opaque type in any
+signature with late-bound lifetimes (`(zero? late)`), so `fn check<'a, T>(flag: &'a mut bool, pred: &'a mut impl FnMut(&T) ->
+bool) -> impl FnMut(&T) -> bool + 'a` inside SkipWhile::next had no `:fns` fact and no export. Core's and alloc's now write it
+as std's form already allows: the opaque's arguments the generics at their identity, the captured early lifetimes, then the
+signature's late ones (`'^#N`). Alternative considered: keeping the refusal and relying on 29e's mono fallback for the symbol
+alone; that leaves the body unexported. In the copy lu-24 the core inline keys `iter-adapters-skip_while-{impl#2}-next-check`,
+`..-next-check-{closure#0}`, `iter-adapters-skip_while-{impl#0}-new` and `iter-adapters-rev-{impl#1}-find` were added and
+exported (`export core --add`: 5 bodies, with the pending `_mm_pause`). Probe al9 (alloc, the 74 cases' targets): 443 of 445
+callees equal, 0 differ; al8's 6 refused rows all equal, 7 new rows equal; 2 new refused, "not exported":
+`str::iter::{impl#2}::next_back` (Chars) and `char::methods::{impl#0}::is_case_ignorable`. Of the 83 alloc rows of 28e, 72 equal.
+
+## 2026-12-02 — Rust C6: slice 30c, the drop-flag family's causes (queue 600c, VM)
+
+What was done:
+- Merged 0d1385561 (600g 27g).
+- The oracle: rustc 1.100 (the host's) with std's build flags (std.edn's profile: no debug assertions, no overflow checks,
+  -Zforce-unstable-if-unmarked, -Zshare-generics=no), on rust-src's vendored gimli and addr2line, `-Zdump-mir`.
+  - With these flags, its instance IR has the 1.99.1 reference's two flag allocas in name_entry.
+  - With the default -O0 it has three: an overflow Assert before name_attr's call.
+- The family was four causes, one commit each, plus the sidecar:
+  - a5cbc3038 build: a `for` loop's lang path `next` resolved to the user's `next` binding (name_entry).
+  - 300578ccc build and 14c5a629a core-build.bash: another module's opaque type, revealed by its hidden type from the
+    crate's earlier export (find_frames, object's SymbolTable::parse).
+  - 8deb0161f codegen: the block order is codegen_mir's traversal_order (RPO over every edge, then the nop pads'-only
+    blocks left out). Fixes Dwarf::new, sections, LineProgramHeader::parse, Function::parse, from_iter and
+    with_current_info.
+  - 940326fe5 build_run: CopyProp's SSA by the generic type's Freeze (ResUnits::parse).
+- Re-exported every crate of this line on the merged code (core 1,815 bodies at 19:17, then --add for the chain below).
+  - The probe of the touched rows is equal for all of them.
+  - Rounds once: no row lost.
+- abort.rs's 4 core rows (assert_failed<Option<usize>>, its Debug fmts) are not done.
+  - rustc's core reaches them through <i128 as LowerExp>::fmt → exp_u128 → StepBy<Rev<Skip<Range<usize>>>>.
+  - I added the chain's keys and targets to this cache. It stops at StepBy's specialized next and checked_*: for 31c.
+
+Why: the coordinator's slice 30c.
+Alternatives:
+- Treating the family as one ElaborateDrops bug. Every row's flags matched rustc's once the causes upstream of it were fixed.
+- Removing the opaque drops at the instance (29c's reverted try). The flags and cleanups would stay.
+
+Sources:
+- rustc-1.99.1-src:
+  - rustc_mir_transform/src/elaborate_drops.rs (collect_drop_flags);
+  - rustc_mir_dataflow/src/drop_flag_effects.rs;
+  - rustc_codegen_ssa/src/mir/mod.rs (codegen_mir's traversal_order);
+  - rustc_middle/src/mir/traversal.rs;
+  - rustc_mir_transform/src/{copy_prop.rs, ssa.rs};
+- vendor/addr2line-0.27.1 src/{function.rs, unit.rs, lib.rs}; vendor/gimli-0.34.0; vendor/object's read/elf;
+- library/core/src/fmt/num.rs.
+
+No gate.

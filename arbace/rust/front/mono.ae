@@ -437,8 +437,22 @@
       :impl (print-impl-path! m d args)
       (let [g (when (seq args) (generics d))
             pc (long (:parent-count g 0))
-            parent-args (if (seq args) (vec (take (min pc (count args)) args)) [])]
-        (if (and (seq args) (seq (:params g)) (>= (count args) (+ pc (count (:params g)))) (not= :closure (first data)) (not= :anon (first data)))
+            parent-args (if (seq args) (vec (take (min pc (count args)) args)) [])
+            ;; (queue 600e, slice 29e: a closure of such a nested function, whose generics are unknown too: its arguments its
+            ;; parent's, `next::check::<char, {closure}>::{closure#0}`)
+            parent-args (if (and (seq args) (empty? parent-args) (= :closure (first data)) (empty? (:params g))
+                                 (string? parent) (nil? (get (:fns c/*si*) parent)))
+                          (vec args)
+                          parent-args)]
+        (cond
+          ;; queue 600e (slice 29e): a function nested in another's body whose facts the export could not write (its signature's
+          ;; opaque output: SkipWhile::next's `fn check<'a, T>(..) -> impl FnMut(&T) -> bool + 'a`), its generics unknown: the
+          ;; instance's arguments its own (a nested item inherits no parent generics), as rustc's v0 prints
+          ;; `next::check::<char, {closure}>`, not the bare path
+          (and (seq args) (empty? (:params g)) (string? d) (= :value (first data)) (nil? (get (:fns c/*si*) d))
+               (some #(not (and (vector? %) (#{:re-erased :re-static} (first %)))) args))
+          (print-generic-args! m #(print-def-path! m d []) (vec args))
+          (and (seq args) (seq (:params g)) (>= (count args) (+ pc (count (:params g)))) (not= :closure (first data)) (not= :anon (first data)))
           ;; own_args_no_defaults: a trait's own arguments without its Self, and (RF11) without the trailing arguments equal to
           ;; their parameters' defaults (Generics::own_args_no_defaults: `Box<T, Global>` printed `Box<T>`), std's defaults its
           ;; interface's substituted by the arguments before them
@@ -455,6 +469,7 @@
             (if (seq own)
               (print-generic-args! m #(print-def-path! m d parent-args) own)
               (print-def-path! m d parent-args)))
+          :else
           (let [ns (case (first data) :type "t" :value "v" :closure "C" :ctor "c" :anon "K" :opaque "i")
                 ;; RF14: a trait's item at its arguments under `<Self as Trait>::` (trait_qualify_parent: the item has Self, its
                 ;; parent is the trait, every parent argument given)
@@ -2532,7 +2547,13 @@
     ;; (queue 600g, slice 23g: type_id_eq, which rustc_codegen_llvm leaves to its fallback body, a call of that function as
     ;; any other's, so lib-unit's L2 builds its instance: TypeId's PartialEq::eq)
     (if (and (intrinsic? d) (not= "type_id_eq" (item-name-of d)))
-      {:kind "intrinsic" :symbol "" :def (print-path d) :can-unwind false :track-caller false :intrinsic (item-name-of d)}
+      ;; (queue 600g, slice 37g: rotate_left and rotate_right, which rustc_codegen_llvm leaves to their fallback bodies, carry
+      ;; the instance's symbol, which codegen's fallback-symbol takes where the dump's bodies have no instance of it: lib-unit's
+      ;; inlined u64::rotate_left in core's unicode bitset_search, `call @core::intrinsics::rotate_left::<u64>`)
+      {:kind "intrinsic" :def (print-path d) :can-unwind false :track-caller false :intrinsic (item-name-of d)
+       :symbol (or (when (#{"rotate_left" "rotate_right"} (item-name-of d))
+                     (try (instance-symbol {:def d :args args}) (catch Throwable _ nil)))
+                   "")}
       (let [abi (fn-abi d)]
         (cond-> {:kind (or shim "item") :symbol (instance-symbol (cond-> {:def d :args args} shim (assoc :shim shim))) :def (print-path d)
                  :can-unwind (and (not (names "rustc_nounwind")) (boolean (or (#{"Rust" "rust-call" "rust-cold" ""} abi) (re-find #"unwind" abi))))
@@ -3833,8 +3854,27 @@
 (defn- tid-fp "A Fingerprint's 16 bytes" [[a b]] (concat (tid-le a 8) (tid-le b 8)))
 (defn- tid-opt [f x] (if (nil? x) [0] (cons 1 (f x))))
 
+(def ^:dynamic *tid-local*
+  "queue 600g (slice 36g): the program's crate for type_id_hash, {:name CRATE :id STABLE-CRATE-ID :root FILE}: its ADTs'
+  DefPathHashes from its StableCrateId and their AdtDefData from its root source file as a library ADT's from its crate's;
+  nil: *local* and build's *root-file* when bound"
+  nil)
+
+(defn- tid-local []
+  (or *tid-local*
+      (when-let [l *local*]
+        (let [f (some-> build/*root-file* str)]
+          (when (and f (.exists (File. ^String f))) {:name (:name l) :id (:id l) :root f})))))
+
 (defn- tid-crate-id [crate]
-  (when-let [h (get-in *crates* [:crates crate :stable-crate-id])] (.longValue (BigInteger. ^String h 16))))
+  (if-let [h (get-in *crates* [:crates crate :stable-crate-id])]
+    (.longValue (BigInteger. ^String h 16))
+    (when-let [l (tid-local)] (when (= crate (:name l)) (long (:id l))))))
+
+(defn- tid-root
+  "The root source file of CRATE for type_id_hash: a library crate's, or the program's (tid-local)"
+  [crate]
+  (or (when-let [l (tid-local)] (when (= crate (:name l)) (:root l))) (lib-crate-root crate)))
 
 (defn- tid-child
   "DefPathHash of a child of PARENT ([crate-id local-hash]): DefPathData's discriminant KIND (CrateRoot 0, Impl 1, TypeNs 5,
@@ -3847,7 +3887,7 @@
   function (a definition local to it) a ValueNs, `{impl#N}` an Impl and `{closure#N}` a Closure of disambiguator N; the last
   segment of kind LAST-KIND. nil when the crate's id or root is unknown"
   [^String p last-kind]
-  (let [[crate & segs] (str/split p #"::") cid (tid-crate-id crate) root (lib-crate-root crate)]
+  (let [[crate & segs] (str/split p #"::") cid (tid-crate-id crate) root (tid-root crate)]
     (when (and cid root)
       (loop [h [cid cid] done [] segs segs]
         (if-let [s (first segs)]
@@ -3928,7 +3968,7 @@
   (if (contains? @tid-adt-cache p)
     (get @tid-adt-cache p)
     (let [r (try
-              (let [[crate & segs] (str/split p #"::") root (lib-crate-root crate)
+              (let [[crate & segs] (str/split p #"::") root (tid-root crate)
                     nm (last segs)
                     ;; the module of the definition: the longest prefix that is a module (a definition local to a function)
                     msegs (loop [n (dec (count segs))] (cond (zero? n) [] (module-items root (vec (take n segs))) (vec (take n segs)) :else (recur (dec n))))
@@ -4034,8 +4074,13 @@
     :int [2 ({"isize" 0 "i8" 1 "i16" 2 "i32" 3 "i64" 4 "i128" 5} (second t))]
     :uint [3 ({"usize" 0 "u8" 1 "u16" 2 "u32" 3 "u64" 4 "u128" 5} (second t))]
     :float [4 ({"f16" 0 "f32" 1 "f64" 2 "f128" 3} (second t))]
-    :adt (let [p (second t)]
-           (when-not (string? p) (throw (ex-info "type-id: a program-local ADT" {})))
+    :adt (let [p (second t)
+               ;; (queue 600g, slice 36g: a program-local ADT by its crate-relative def path under the program's crate)
+               p (if (string? p)
+                   p
+                   (let [l (tid-local)]
+                     (when-not (and l (number? p)) (throw (ex-info "type-id: a program-local ADT" {})))
+                     (str (:name l) "::" (binding [c/*in-value* false] (c/print-def-path p [])))))]
            (concat [5] (tid-fp (or (tid-adt-fp p) (throw (ex-info (str "type-id: the ADT " p) {})))) (tid-list tid-arg (nth t 2))))
     :str [7]
     :slice (cons 10 (tid-ty (second t)))
