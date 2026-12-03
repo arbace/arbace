@@ -3316,6 +3316,24 @@
     (when-not m (throw (ex-info (str "mono: no trait method " path) {:fact :callee})))
     [m (erase-regions (mapv (fn [f] (if (and (seq? f) (= 'lt (first f))) [:re-erased] (form->ty f))) forms))]))
 
+(defn- mono-reachable
+  "queue 600 (rust-host-1203b): rustc's collector walks a body's mono-reachable blocks alone (MirUsedCollector over
+  Body::reachable_blocks_in_mono: a switchInt try_const_mono_switchint decides keeps only the edge its value takes), as
+  codegen emits them (arbace.rust.back.codegen/rpo): a block no such walk reaches made an empty `unreachable` one, its calls
+  no uses (var-defined-after-early-return.rs: bar's `if true { return .. }` leaves `foo(&mut it)` dead, so the private `foo`
+  and the `Option::<&u8>::unwrap` it calls are no mono items, as in the record); B as it was when every block is reached or
+  the walk fails"
+  [b]
+  (if-not (and b (seq (:blocks b)))
+    b
+    (try (let [blocks (vec (:blocks b))
+               live (set ((requiring-resolve 'arbace.rust.back.codegen/rpo) blocks #{} true))]
+           (if (= (count live) (count blocks))
+             b
+             (assoc b :blocks (vec (map-indexed (fn [i blk] (if (contains? live i) blk {:stmts [] :term '(unreachable) :cleanup (:cleanup blk)}))
+                                                blocks)))))
+         (catch Throwable _ b))))
+
 (defn program-facts
   "Within build-program's bindings: the program's native facts over its built BODIES ([[name body err] ...]); STD-CALLS (RFP49
   (a)): the record's std bodies' function constants [PATH ARG-FORMS], whose local instances the collector adds"
@@ -3346,7 +3364,10 @@
           src (root-source)
           no-std? (boolean (re-find #"(?m)^#!\[no_std\]" src))
           fn-defs (filter #(and (#{"Fn" "AssocFn"} (:kind %)) (:body (:node %))) (c/defs))
-          name-of (fn [d] (try (build/mir-name d) (catch Throwable _ nil)))
+          name-of (fn [d] (try (build/mir-name d)
+                               (catch Throwable e
+                                 (when (System/getenv "BUILD_TRACE") (binding [*out* *err*] (println "mono: no MIR name for" (:id d) (pr-str (:data d)) (.getMessage e))))
+                                 nil)))
           roots (for [d fn-defs :let [nm (:names (attrs-of (:id d)))]
                       :when (and (not (generic-def? (:id d))) (or (extern-indicator? nm) (and (not (re-find #"(?m)^#!\[no_main\]" src))
                                                                                                (= "main" (str (second (:data d)))) (= 0 (:parent d)))))]
@@ -3417,7 +3438,7 @@
                   (if-let [d (first todo)]
                     (if (contains? seen d)
                       (recur (subvec todo 1) seen acc)
-                      (let [b (item-body d)
+                      (let [b (mono-reachable (item-body d))
                             calls (when b (keep #(call-fndef (:term %)) (:blocks b)))
                             next-local (concat (for [[_ cd args] calls :when (and (number? cd) (empty? (filter type-arg? args)))] cd)
                                                ;; RF15: a local generic function's call at concrete arguments, its instance
@@ -3451,7 +3472,12 @@
                                                      :let [i (try (vtable-instance c tr targs m sa) (catch Throwable _ nil))]
                                                      :when i :let [k (local-key (:def i) (:args i))] :when k]
                                                  k))]
-                        (recur (into (subvec todo 1) next-local) (conj seen d) (conj acc d))))
+                        ;; queue 600 (rust-host-1203b): a foreign function the body calls or reifies (an `extern "sysv64" { .. }`
+                        ;; block's, abi-sysv64-arg-passing.rs) is linked, no mono item of the crate (it has no body)
+                        (recur (into (subvec todo 1) (remove #(let [x (if (vector? %) (first %) %)]
+                                                                (and (number? x) (:foreign (:node (c/def-of x)))))
+                                                             next-local))
+                               (conj seen d) (conj acc d))))
                     acc))
           ext-items (distinct (for [d items :let [b (item-body d)] :when b t (map :term (:blocks b)) :let [ft (call-fndef t)] :when ft
                                     :let [[cd args] (let [[_ cd args] ft]
@@ -3529,7 +3555,10 @@
                   (try-fact #(let [st (or (c/lang "start") (throw (ex-info "no start lang item" {})))]
                                {:main (instance-symbol {:def main-def :args []})
                                 :lang-start (instance-symbol {:def st :args [(erase-regions (:output (c/fn-sig main-def)))]})
-                                :sigpipe 0})))]
+                                :sigpipe 0})))
+          _ (when (System/getenv "BUILD_TRACE")
+              (doseq [d items :when (nil? (by-def d))]
+                (binding [*out* *err*] (println "mono: an item without a body's name" (pr-str d) (pr-str (some-> (c/def-of (if (vector? d) (first d) d)) (select-keys [:kind :data])))))))]
       {:crate *local* :items (into {} (for [d items] [(by-def d) (item-fact d)])) :order (mapv by-def items)
        ;; RF15: the generic instances' bodies to instantiate: {name [base-name args]}
        :instances (into {} (for [k items :when (and (vector? k) (item-body k))] [(by-def k) [(get by-def* (first k)) (second k)]]))

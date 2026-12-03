@@ -1320,6 +1320,23 @@
                                             ["Pointer" [:ref [:re-erased] (= ar :mut) unsized]]]))]))
             [:not :mut]))))))
 
+;; queue 600 (rust-host-1203b): supertrait_item_shadowing (probe.rs's collapse_candidates_to_subtrait_pick): of the traits
+;; in scope that name the item, one whose (elaborated) supertraits hold another candidate shadows it, so the subtraits are
+;; tried first (supertrait-shadowing/assoc-const.rs: `i32::CONST` and `T::CONST` with `T: C`, C: B: A, are B's); without the
+;; feature such a pair is ambiguous and the program rejected, so the order of the others stays
+(defn- subtraits-first [trs]
+  (let [trs (vec trs)]
+    (if (< (count trs) 2)
+      trs
+      (let [sup* (fn [d] (loop [q (vec (try (supertraits-of d) (catch Throwable _ nil))) seen #{}]
+                           (if-let [x (first q)]
+                             (if (seen x) (recur (subvec q 1) seen)
+                                 (recur (into (subvec q 1) (try (supertraits-of x) (catch Throwable _ nil))) (conj seen x)))
+                             seen)))
+            sups (into {} (for [t trs] [t (sup* t)]))
+            shadowed? (fn [t] (some #(and (not= % t) (contains? (get sups %) t)) trs))]
+        (into (vec (remove shadowed? trs)) (filter shadowed? trs))))))
+
 (defn probe-assoc-fn
   "A type-relative value path's definition (`Vec::new`, `String::from`, `i32::MAX`): an inherent impl's function or
   constant (its type), else a trait's for the type"
@@ -1370,7 +1387,7 @@
                     (when ok
                       (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
                       [:fndef def (into targs (drop (count targs) (fresh-args def)))]))))))
-            (traits-in-scope nm))))
+            (subtraits-first (traits-in-scope nm)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Coercion (coercion.rs: identity, never to any, reborrows, unsizing behind references)

@@ -1722,3 +1722,61 @@ async-drop-box.rs, as H5), a body taken from the record 3 (rfc-1014.rs, const-ty
 (equal 566, 217 s, 2.2 GB).
 
 Not run: the record, the AOT level, the gate. Not done: the coroutines' front end and StateTransform (above).
+
+## Beside H6: the other not-own cases of the 76 (2026-12-03, branch `rust-host-1203b`)
+
+A host part beside queue 600's H6 (the main session's, not the Mac's queue): of H5's 11 programs of the 76 not built own, those
+outside H6's topics (trait upcasting's vtable slots, coroutines' StateTransform), each diagnosed and fixed in the front end, one
+commit per shared file, stopping at std's or core's export; measured once as H5, no `--record`. Base H5's 609f983e9; worktree
+`.tmp/worktrees/rust-host-1203b`, scripts, lists and logs in its `.tmp/h/` (`pr.sh` a probe, `BUILD_TRACE=1` with the current
+core-attrs; `attrs-key.sh` core-attrs' key, written over the old key for the probes alone; `cp.sh` a probe's check; `launch.sh` the
+measure's order, H5's). H3's private store and pack reused as H5 did (rust-front-rsi's records and the UI IR pin rewritten during
+the runs, restored after, never committed); the scratch `.tmp/rust-front`, `.tmp/rsi` and `.tmp/repr-rust` copied from H5's
+worktree, their absolute paths rewritten (core-attrs reads `core/modules.txt` by path: with the old worktree's paths it wrote 0
+functions, the first launch's, stopped).
+
+| program | H5's class | cause | fix |
+|---|---|---|---|
+| macros/cfg-expr.rs | the pipeline failed (expand: no macro BAR) | `#[cfg($e)]` of an expr fragment: the predicate sits in the fragment's invisible group, which rustc_attr_parsing's MetaItemParser unwraps; cfg-pred read the group as an unknown name, false | expand_derive.ae (e52177ac2): cfg-pred reads an expr, meta, path or literal fragment through its group |
+| liveness/var-defined-after-early-return.rs | a local instance not collected (`Option::<&u8>::unwrap`) | rustc's MirUsedCollector walks Body::reachable_blocks_in_mono: bar's `if true { return Err(..) }` leaves `foo(&mut it)` dead, so the private foo and the unwrap it calls are no mono items (the record has neither); ours walked every block | mono.ae (926180887): the collector walks the mono-reachable blocks, as codegen.ae's rpo emits them |
+| abi/abi-sysv64-arg-passing.rs | the pipeline failed (no body for  {}) | two: resolve walked a fn pointer type's parameter patterns (`fn(s: S)` in indirect_call's parameter type bound `s`, "unsupported a variable"); the collector took the `extern "sysv64" { .. }` block's functions the bodies call as items, without a body or a name | resolve.ae (d6b5c68c9): TyKind::FnPtr resolves its types alone (resolve_fn_signature); mono.ae (926180887): a foreign function is no mono item. Own; its run is the known `:ci-param-width`, as the pack's |
+| supertrait-shadowing/assoc-const.rs | the pipeline failed (promoted: an unevaluated `<u32 as A>::CONST`) | two: `i32::CONST` and `T::CONST` (T: C, C: B: A, A and B declaring CONST) resolved to A's, where supertrait_item_shadowing picks B's (probe.rs' collapse_candidates_to_subtrait_pick); then `impl<T> B for T`'s constant was taken only for an impl without type arguments | typeck.ae (413288d24): the subtraits first among the traits in scope naming the item; build_run.ae (09bbaf750): a generic impl's constant instantiated at the impl's arguments and evaluated |
+
+`no body for NAME` now names the body's error (build_run.ae), and `BUILD_TRACE` prints a definition whose MIR name fails and an
+item without a body's name (mono.ae). A probe of build_run.ae's fix alone left assoc-const.rs at the unevaluated `<u32 as B>::CONST`:
+both commits are needed.
+
+Not taken: valid.rs (`:c-variadic`: typeck lacks VaList's `next_arg`, codegen va_arg, and the lowering refuses `va_start` without
+a named parameter, a deferred class of arbace/cpp/lower.ae and ci); async-drop-box.rs ("no body for block_on::<()>": async drop's
+glue over coroutines, H6's StateTransform first); rfc-1014.rs (`extern crate libc;` in a body: std-names has no libc names) and
+const-typeid-of-rpass.rs (a static's `TypeId::of::<isize>()`, rustc's type hash): std's and core's export, as H4 and H5 found.
+
+**Measure** (09bbaf750 with the pins rewritten as H5; core-attrs rebuilt alone first, 24 min 29 s, 2.3 GB, 10,399 functions;
+rsi-build in H3's eight parts, four at a time 30 s apart, 2 to 10 minutes each, peak 2.8 GB; the check in H3's four `--only` parts,
+two at a time, `RSI_JOBS=2`, 1.8 to 6.5 minutes, peak 5.1 GB; no `--record`):
+
+| | H5 | here |
+|---|---:|---:|
+| the 76: built own | 65 | **69** |
+| the 76: pass | 70 (65 own, 5 pack) | 70 (**68 own**, 2 pack) |
+| the 11 with compile flags: pass | 7 | 7 |
+| the 87: pass | 77 | 77 |
+
+The three that now build own (cfg-expr.rs, var-defined-after-early-return.rs, assoc-const.rs) passed on the pack's IR before, so
+the pass count stays; they pass own. abi-sysv64-arg-passing.rs builds own and keeps its `:ci-param-width` class. The 7 of the 76
+not own: codegen refused 4 (addassign-yield.rs, resume-live-across-yield.rs, correct-supertrait-substitution.rs: H6's; valid.rs:
+`:c-variadic`), a body from the record 2 (rfc-1014.rs, const-typeid-of-rpass.rs), the pipeline failed 1 (async-drop-box.rs). The
+failures of the 76 are H5's: 4 unclassed on the pack's IR (const-typeid-of-rpass, resume-live-across-yield, async-drop-box,
+correct-supertrait-substitution) and the two known classes.
+
+**samples and synthetic** (`bin/rsi check --front own`, samples and synthetic's four `--only` parts two at a time, `RSI_JOBS=2`,
+19 to 27 minutes, peak 6.4 GB): synthetic **67 of 67, own 67**, samples **6 of 6, own 5** (threads.rs as H5): H5's numbers.
+
+**The front end's own judges** on 09bbaf750: `env GOMEMLIMIT=2000MiB GOMAXPROCS=4 bin/rust-front core-essential` passed (equal
+566, the control differs; 217 s, 2.2 GB) and `env GOMEMLIMIT=1500MiB bin/rust-front essential` passed (the summary equals
+`essential-known.txt`, the controls differ, stub calls 0; 280 s, 1.8 GB). Its first run failed (built 51 of 62, locs 0 of 34) on
+the copied `.tmp/rust-front/records/stage/`: `rfr_stage` puts the checkout's root for `@ROOT@` once per pin (`.done`), so a stage
+copied from another worktree names that worktree's sources; the stages removed, it passed. A scratch copied between worktrees
+needs its stages removed.
+
+Not run: the record, the AOT level, the gate.
