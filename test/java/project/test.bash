@@ -95,6 +95,13 @@ expect "META-INF in two modules, differing: the first module's in resources.all,
     && [ "$(cat "$3/md/resources.jars/002-b/META-INF/NOTICE")" = "module b'"'"'s notice" ]' \
   _ "$jp" "$ctl/meta-dup.edn" "$w" "$fx" "$ctl"
 
+expect "a resource outside META-INF in two modules, differing, named by :resource-shadow: the first module's, the later listed" \
+  bash -c '"$1" read "$2" "$3/rs" --base "$4" --root "controls=$5" --no-classes > "$3/res-shadow.log" 2>&1 \
+    && [ "$(cat "$3/rs/resources.all/shared.txt")" = "a" ] \
+    && [ "$(cat "$3/rs/resources.shadowed")" = "shared.txt b" ] \
+    && [ "$(cat "$3/rs/resources.jars/002-b/shared.txt")" = "b" ]' \
+  _ "$jp" "$ctl/res-shadow.edn" "$w" "$fx" "$ctl"
+
 expect "A16: a class in two modules the first module's in forms.all (the plan's order), the later listed, an equal one silent" \
   bash -c '"$1" read "$2" "$3/sh" --base "$4" --root "controls=$5" --no-classes > "$3/shadow.log" 2>&1 \
     && grep -q "\"new\"" "$3/sh/forms.all/shadow/dup/Version.ae" \
@@ -213,6 +220,9 @@ must_fail "a :roots-by rule with a key of none of the three" "$w/c-rb2.log" "$jp
 must_fail "a resource outside META-INF in two modules, differing" "$w/c9.log" \
   "$jp" read "$ctl/res-dup.edn" "$w/c9" --base "$fx" --root "controls=$ctl" --no-classes
 expect "  (its message names the resource)" has "$w/c9.log" "the resource shared.txt in two modules (b's differs)"
+sed 's/:resource-shadow \["shared.txt"\]/:resource-shadow "shared.txt"/' "$ctl/res-shadow.edn" > "$w/rs-bad.edn"
+must_fail ":resource-shadow not a vector of paths" "$w/c22.log" "$jp" plan "$w/rs-bad.edn" --base "$fx" --root "controls=$ctl"
+expect "  (its message names :resource-shadow)" has "$w/c22.log" ":resource-shadow is a vector of resource paths"
 must_fail "A16: the second module's copy of a shadowed class in forms.all" "$w/c12.log" \
   grep -q '"old"' "$w/sh/forms.all/shadow/dup/Version.ae"
 must_fail "A16: :shadow false, a class in two modules" "$w/c13.log" \

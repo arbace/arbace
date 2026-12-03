@@ -40,6 +40,10 @@
 # shipped one), its :variants copied into WORK/variants/DIGEST and named by --variants in outside.args
 # (bin/arbace-go --build-program appends that file to j2g's arguments: the shipped runtime, gate_key and
 # bin/arbace-go unchanged). JAVA_PROJECT_JDK_THREADS: read-jdk's threads (default 1: memory).
+# :resource-shadow [PATH ...]: resources outside META-INF the program accepts in two modules that differ (libraries' build
+# metadata, as msv's xsdlib and isorelax each have version.properties): resources.all keeps the first module's, as a class
+# path's getResource answers, the later listed in WORK/resources.shadowed (each module's own in resources.jars); any
+# other file outside META-INF in two modules that differ is an error.
 # MODEL: a directory holding program.edn, or a plan file. OPTIONS:
 #   --base DIR            the directory the model's relative paths are under (default MODEL's)
 #   --root NAME=DIR       the model's $NAME/... paths (repeatable; $arbace, this checkout, and $jdk26u,
@@ -576,7 +580,10 @@ if [ $status = 0 ] && [ "$verb" = read ]; then
     # the resources: the modules' directories and the artifacts' build outputs; a services file in two
     # modules concatenated; another META-INF file in two modules that differ (an artifact's LICENSE, NOTICE,
     # DEPENDENCIES) the first module's, as a class path's getResource answers, each module keeping its own in
-    # resources.jars, the paths listed in WORK/resources.shadowed; any other file in two modules that differ an error
+    # resources.jars, the paths listed in WORK/resources.shadowed; a file outside META-INF the model's :resource-shadow names
+    # likewise (libraries' build metadata, msv's xsdlib and isorelax's version.properties); any other file in two modules
+    # that differ an error
+    rshadow=$(vals "" resource-shadow)
     rm -rf "$work/resources.all"; mkdir -p "$work/resources.all"; : > "$work/resources.shadowed"
     for m in "${want[@]}"; do
       for r in $(vals "$m" resources) $( [ ! -d "$work/resources/$m" ] || echo "$work/resources/$m"); do
@@ -585,7 +592,11 @@ if [ $status = 0 ] && [ "$verb" = read ]; then
           if [ -e "$o" ]; then
             case $f in META-INF/services/*) cat "$r/$f" >> "$o" ;;
                        META-INF/*) cmp -s "$r/$f" "$o" || echo "$f $m" >> "$work/resources.shadowed" ;;
-                       *) cmp -s "$r/$f" "$o" || { echo "java-project: the resource $f in two modules ($m's differs)" >&2; exit 1; } ;; esac
+                       *) if [ -n "$rshadow" ] && grep -qxF -- "$f" <<< "$rshadow"; then
+                            cmp -s "$r/$f" "$o" || echo "$f $m" >> "$work/resources.shadowed"
+                          else
+                            cmp -s "$r/$f" "$o" || { echo "java-project: the resource $f in two modules ($m's differs)" >&2; exit 1; }
+                          fi ;; esac
           else mkdir -p "$(dirname "$o")"; cp "$r/$f" "$o"; fi
         done || status=1
       done

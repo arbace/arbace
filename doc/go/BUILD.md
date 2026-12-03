@@ -630,7 +630,9 @@ data, `:java`:
   `META-INF/services` file in two modules concatenated; another `META-INF` file in two modules that
   differ, as artifacts' `LICENSE`, `NOTICE` and `DEPENDENCIES` do, the first module's, as a class path's
   `getResource` answers, the later ones listed in `WORK/resources.shadowed` and kept in their modules'
-  `resources.jars`; any other file in two modules an error unless equal). A class in two modules (A16,
+  `resources.jars`; a file outside `META-INF` the `:java` map's `:resource-shadow` names likewise, the program's choice
+  for libraries' build metadata, as msv's xsdlib and isorelax each carry a `version.properties`; any other file in two
+  modules an error unless equal). A class in two modules (A16,
   the Ghidra case study's GH14 (a): a library's old and new releases on one class path, hamcrest 2.2
   before hamcrest-core 1.3) is the first module's in the plan's order, as a class path loads it: the
   later modules' differing copies are listed in `WORK/classes.shadowed` (`REL MODULE` a line), an equal
