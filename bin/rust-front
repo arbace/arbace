@@ -610,6 +610,19 @@ case ${1:-} in
       census)
         std=$(lib_std_ir) || exit 1; mapfile -t specs < <(lib_samples "$@") || exit 1
         cd "$root" && LIB_UNIT_TSV=$lu/census.tsv GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.rust.front.lib-unit census "$std" "${specs[@]}" 2>&1 | grep -v -E "$filt" | tee "$lu/census.txt" ;;
+      # queue 600e (slice 33e, decision 600-9): each unit crate's L2 targets from the census's TSV (`census` above, with
+      # LIB_UNIT_CASES the 74 cases' closures beside the six samples, as 0a0fc8246 gave the keys): the TSV's symbols by the crate
+      # of the unit that defines them, with the committed list's lines kept (600f's union of the seven closures), `LC_ALL=C sort
+      # -u`, into $lu/CRATE-targets.txt; `--record` writes test/rust/front/lib-unit-CRATE-targets.txt (the main line's, at a slice)
+      targets)
+        [ -s "$lu/census.tsv" ] || { echo "lib-unit targets: no $lu/census.tsv (LIB_UNIT_CASES=LIST bin/rust-front lib-unit census)" >&2; exit 1; }
+        for c in $(cut -f1 "$lu/census.tsv" | LC_ALL=C sort -u); do
+          t=$root/test/rust/front/lib-unit-$c-targets.txt
+          { awk -F'\t' -v c="$c" '$1 == c { print $6 }' "$lu/census.tsv"; [ -s "$t" ] && cat "$t"; } | LC_ALL=C sort -u > "$lu/$c-targets.txt"
+          old=$( [ -s "$t" ] && grep -c . "$t" || echo 0 )
+          echo "lib-unit targets: $c $old -> $(grep -c . "$lu/$c-targets.txt")"
+          if [ "${1:-}" = --record ]; then cp "$lu/$c-targets.txt" "$t"; fi
+        done ;;
       keys)
         c=${1:?lib-unit keys CRATE}; shift; std=$(lib_std_ir) || exit 1; mapfile -t specs < <(lib_samples "$@") || exit 1
         cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.rust.front.lib-unit keys "$std" "$c" "$lu/$c-keys.txt" "${specs[@]}" 2>&1 | grep -v -E "$filt" | tail -1 ;;
@@ -779,7 +792,7 @@ case ${1:-} in
         (cd "$o/ir" && find . -name '*.ll' | LC_ALL=C sort | sed 's|^\./||' | while read -r f; do printf '%s  %s\n' "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"; done) > "$o/ir.sha256"
         cp "$root/test/rust/runtime/ir.sha256" "$o/base.sha256"
         exit "$st" ;;
-      *) echo "usage: bin/rust-front lib-unit census|keys CRATE|inline-keys CRATE|export CRATE|build CRATE|compare CRATE [NAME...]|own [CRATE...]" >&2; exit 2 ;;
+      *) echo "usage: bin/rust-front lib-unit census|targets [--record]|keys CRATE|inline-keys CRATE|export CRATE|build CRATE|compare CRATE [NAME...]|own [CRATE...]" >&2; exit 2 ;;
     esac ;;
   pack-compare-test)
     # queue 443: build-run's pack-compare (the instance judge of alloc's and std's bodies), pure cases, light (no pack, no library)
