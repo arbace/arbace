@@ -4262,3 +4262,22 @@ serialization accessors are j2g's, and an interpreted class's allocation is the 
 (`Compiler$CF$Rt.serialPlan`) with j2g's `cfSerialFor` for the world's part. The design, its table of the JVM's
 services and jrt's answers, the checks and the night's commands: doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built:
 JCS167 (write-ahead)". (4), Clojure's types, is its slice 8.
+
+## The Ghidra demo's G3 items A23-A25 (g3-jrt-1203, 2026-12-03)
+
+Three pieces of generic runtime support the Ghidra demo's G3 plan (A23-A25) asks of jrt, checked in the code first, then
+built where missing. None is Ghidra's.
+
+**A23, a library's own service files (a pre-Java 6 SPI): present, a fixture added.** A program's resources reach
+`ClassLoader.getResources`/`getResourceAsStream`/`getSystemResourceAsStream` as one entry a `--resources` directory (A5,
+`test/programs/resources`), in the class path's order. The same directories' `META-INF/services/S` files are what j2g's
+registry (`arbace.j2g.meta/services`, J2G-SPEC §4.1) roots the providers from: once the service interface S is reached
+(any use of the class, not a `ServiceLoader` site), each named provider's constructors and static `provider()` are
+roots, so a library that reads the file itself and calls `Class.forName(NAME).newInstance()` (relaxngDatatype's
+`DatatypeLibraryLoader`, isorelax's `VerifierFactoryLoader`) finds the translated class by name, as a `ServiceLoader` does.
+A name no file lists is not translated (`Class.forName` of a constant-less name: `ClassNotFoundException`), and a listed
+name no class has is a `ClassNotFoundException` at the loader's call, as the JDK. Nothing needed building.
+`test/programs/spi-legacy` is the fixture: two jars with `META-INF/services/legacy.Greeter` (both found by
+`getResources`, in order, a comment, a blank line, a duplicate and a missing class in the second), each line instantiated
+by `Class.forName(NAME).newInstance()`, an entry no jar has (`legacy.Nothing`: no URL, the negative control) and a
+provider no file names (`legacy.Unlisted`: absent). Its Java is in `source/`, converted by `bin/repr-java read`.

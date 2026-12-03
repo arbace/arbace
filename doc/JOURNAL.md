@@ -30331,3 +30331,17 @@ The user's three decisions, each as recommended:
 A correction to the handoff of 12-03 02:58 (not to this journal): "run-g1 exits 0 though modules fail" was wrong. My own one-off
 wrapper wrote `echo "$(date -u +%FT%TZ) run exit $?"`, and there `$?` is read after the `$(date)` substitution has reset it.
 `bin/run-g1` returns 1 when a module fails, and so does its judge.
+
+## 2026-12-03 — g3-jrt-1203, A23: a library's own service files at run time (checked by reading, a fixture added)
+
+Branch g3-jrt-1203 off next (9d7615fea), for the Ghidra demo's G3 (plan/G3.md §7, A23-A25; generic machinery, nothing Ghidra's).
+Checked by reading: j2g's registry (`arbace/j2g/meta.ae` `services`, `service-roots`; J2G-SPEC §4.1) reads every
+`META-INF/services/S` of the program's `--resources` directories in class path order and roots each provider's constructors
+and `provider()` once S is reached (the class, not a `ServiceLoader` site); `ClassLoader.getResources` returns every
+directory's entry in order (A5's `test/programs/resources`). So a library that reads the file itself and calls
+`Class.forName(NAME).newInstance()` reaches the translated provider: nothing to build. Added the fixture
+`test/programs/spi-legacy` (two jars' services files, a comment, a blank line, a duplicate, a listed class no program has,
+an entry no jar has as the negative control, a provider no file names; Java in `source/`, read by `bin/repr-java read` on
+the gate's javac tool, 5 files converted; `runs/main.out` written by hand from the JDK's semantics). Not yet run: it needs
+a build of this checkout (the runtime key changes with A24) and the disk, at 15 GiB while Ghidra's job 4 builds, forbids
+one (the lead's rule: none under 35 GiB, stop under 20); to run with `bin/arbace-go --build-program --check spi-legacy`.
