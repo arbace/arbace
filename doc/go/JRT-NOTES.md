@@ -4386,10 +4386,10 @@ calls it). `AtomicInteger` and `AtomicLong` had the family since n-java-net (the
 and its three kin), the arrays (`AtomicIntegerArray`, `AtomicLongArray`, `AtomicReferenceArray`) and the field updaters are jdk26u's own
 Java over `VarHandle`, translated; `AtomicReference`, hand-written, had not. `getAndUpdate`, `updateAndGet`, `getAndAccumulate` and
 `accumulateAndGet` (atomic.ae) are jdk26u's loops over compareAndSet (the function called again only when the value changed
-meanwhile). `UnaryOperator` and `BinaryOperator` are translated interfaces jrt's forms cannot name, so the function parameter is `any`
-and the call goes through the method every translation of `Function.apply` and `BiFunction.apply` has (`Apply_O__O`, `Apply_O_O__O`), by an
-anonymous Go interface assertion (as files.ae does for the host's optional methods); null is a NullPointerException before anything is
-called. The four are in `AtomicReference_I` (a subclass's struct promotes them); the manifest, its test and the reflect tables regenerated.
+meanwhile). `UnaryOperator` and `BinaryOperator` are translated interfaces jrt's forms cannot name, so they are stand-ins (test/jrt/standins.ae,
+standin_lang.ae: `Apply_O__O`, `Apply_O_O__O`, as `Supplier` and `IntUnaryOperator` are; j2g replaces them by the translated interfaces; the reflect
+tables name a parameter's class, which a bare `any` parameter did not satisfy: the first Go test run failed on it); null is a NullPointerException
+before anything is called. The four are in `AtomicReference_I` (a subclass's struct promotes them); the manifest, its test and the reflect tables regenerated.
 `TestAtomicUpdates` (concurrent_test.ae) holds them, under contention too; `test/jrt/g4/Atomics.java` checks the whole family, the arrays and
 the updaters, the adders and accumulators and the marked and stamped references, on the JDK (passes) and on an executable built with the
 change (stage 0 predates it: it stops at "No accessible method getAndUpdate").
