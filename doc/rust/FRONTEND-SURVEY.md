@@ -7474,6 +7474,34 @@ a third flag that 1.99.1's reference does not, because the default -O0 adds an o
 - concat_swizzle, its {constant#0} and the INDEX-{constant#1} key are in core's export. Their rows are std's units' (std's
   targets), so the check is std's measure, not core's round.
 
+### Slice 32c: the exp_u128 chain closed; Assume in CTFE; a large scalar pair argument's alloca (queue 600c)
+
+**Merge.** bc044c6eb (the main line's slice 24 prep). doc/JOURNAL.md kept both sides.
+
+**cbc1b9a35 build_run (shared): NonDivergingIntrinsic::Assume in eval-promoted.**
+- hint::assert_unchecked's `assume(cond)` is, in CTFE, a check of the condition; false is UB (refused).
+- fmt::num's `const MAX_DEC_N = u128::MAX.ilog10() as usize + 1` now evaluates. Its call chain is ilog10 → checked_ilog10 →
+  NonZero::ilog10 → int_log10::u128 → assert_unchecked, using 31c's eight-deep calls and the {constant#0} key.
+- MAX_COEF_LEN and MAX_TEXT_LEN follow from it, and exp_u64 builds equal.
+- exp_u128 builds, and its chain's instances are equal. These include abort.rs's 4 core rows: assert_failed<Option<usize>,
+  Option<usize>>, `<Option<usize> as Debug>::fmt`, `<&usize as Debug>::fmt` and `<&Option<usize> as Debug>::fmt`.
+
+**94ae3a808 codegen (shared): a scalar pair argument larger than two registers.**
+- Such a pair is indirect only as a return. As an argument it arrives as its two halves, and a memory local stores them into
+  its alloca.
+- Ours left that local without an alloca and stored through a nil pointer: Option<u128>::unwrap_unchecked.
+
+**Core's round:**
+- items: 344, 343 equal; 1 differs, exp_u128 itself;
+- L2: 984/984 equal, which includes Range's spec_nth_back and size_hint, built after the inline round's `--add`.
+- No re-export was needed: both fixes act at build time.
+
+**Left:** exp_u128's own body.
+- rustc reads `DECIMAL_PAIRS[..]`, a `static &[u8; 200]`, as the static's pointee constant (`getelementptr` into the
+  anonymous byte string). Ours loads the pointer from the static.
+- Its siblings (exp_u64, the _fmt_inner bodies) load in both, with the same MIR form (`const {alloc: &&[u8; 200]}`).
+- What makes rustc's exp_u128 differ is still to be found.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

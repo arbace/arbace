@@ -27652,3 +27652,21 @@ What was done:
 Why: the coordinator's slice 31c and its later additions.
 
 No gate.
+
+## 2026-12-03 — Rust C6: slice 32c, abort.rs's 4 core rows (queue 600c, VM)
+
+What was done:
+- Merged bc044c6eb.
+- cbc1b9a35 build_run: eval-promoted takes the Assume statement as CTFE does, a check of its condition.
+  - fmt::num's MAX_DEC_N, MAX_COEF_LEN and MAX_TEXT_LEN evaluate.
+  - exp_u64 builds equal, and exp_u128 builds.
+  - abort.rs's 4 core rows (assert_failed<Option<usize>> and its Debug fmts) are equal in core's round.
+- 94ae3a808 codegen: a scalar pair argument larger than two registers stored into its alloca (Option<u128>::unwrap_unchecked).
+- Core's round: 343/344 items and 984/984 L2. No export changed, because both fixes are build-time.
+- Left: exp_u128's DECIMAL_PAIRS read. rustc gives the static's pointee constant; ours loads the static.
+
+Why: the coordinator's slice 32c.
+Sources: rustc-1.99.1-src's rustc_const_eval/src/interpret/step.rs (NonDivergingIntrinsic::Assume), library/core/src/hint.rs,
+library/core/src/fmt/num.rs, rustc_target's x86_64 Rust ABI (scalar pair arguments).
+
+No gate.
