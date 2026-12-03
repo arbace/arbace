@@ -27761,3 +27761,17 @@ the 75 equal, 3 refused "not exported" (core's next_code_point_reverse, Chars::n
 behind them (next_back_unchecked, utf8_is_cont_byte, overflowing_neg and its precondition_check, Iter::next_back); with those three
 core inline keys exported in the copy (`str-validations-next_code_point_reverse`, `str-iter-{impl#2}-next_back-{closure#0}`,
 `char-methods-{impl#0}-is_ascii`): 455 of 455 callees equal, all 75 rows equal.
+
+## 2026-12-03 — slice 34e: the synthetic cases' core rows beyond the common four (queue 600e, VM)
+
+Census (q572's lib-unit/own, 600g's closures.ae over the 71 cases but strings, fmt and collections, 600c's): the core rows beyond
+abort.rs's common four are 20 symbols, float-f32's 18 (dec2flt's parse of an f32 and its fast path, lemire, slow path, inf/nan;
+f32's mul, div, neg; fmt's float_to_exponential_common(_exact) and flt2dec's to_exact_exp_str) and int-ops-isize's and casts.rs' isize
+unsigned_abs and wrapping_abs; errors.rs, rc-refcell.rs and the other int-ops cases have the common four alone. One class, core keys not
+exported, the rows all L2 targets over the 74 cases (33e's `lib-unit targets`). A whole-core probe was stopped (600c's round is the
+one); single-unit probes on a copy of 600c's cache (`.tmp/q600e/lu-34`) rooted at core::num::float_parse::{impl#3}::from_str,
+core::fmt::float::{impl#6,7}::fmt and core::fmt::num::imp::{impl#21}::fmt, with 14 core inline keys exported in the copy
+(num-{impl#5}-{unsigned_abs,wrapping_abs,is_negative}, num-imp-traits-{impl#3}-from_u64_bits, f32-{impl#0}-from_bits,
+ops-arith-{impl#141}-mul, {impl#241}-div, {impl#327}-neg, num-imp-dec2flt-{impl#1}-from_u64, num-imp-traits-{impl#2}-{INFINITY,
+NAN,SMALLEST_POWER_OF_TEN,MAX_EXPONENT_ROUND_TO_EVEN,MIN_EXPONENT_ROUND_TO_EVEN}): 755 of 755 callees equal, the 20 rows equal. No
+code change; the keys are 600c's to export.
