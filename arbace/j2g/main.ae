@@ -64,6 +64,11 @@
                        forms) rooted every member (all, the default: the REPL's world) or only
                        from the entry, the services, the metadata and the constant reflective
                        sites (entry; J2G-SPEC §4.1, Roots from a program's metadata)
+    --roots-by RULE    reflective roots by rule (G4's A28; program.edn :java :roots-by, repeatable; RULE an EDN map {:subtype-of
+                       CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...] :concrete BOOL}): every concrete class of the
+                       program's own a subtype of one of the classes whose simple name ends with a line of a resource a glob
+                       matches (a file of one suffix a line, # comments: Ghidra's data/ExtensionPoint.manifest) is rooted with
+                       its no-argument constructor and initializer; the report's :roots-by lists each rule's classes
     --provides FILE    the world's module provides (default jdk/provides.txt beside --jdk's
                        forms: bin/jrt provides), the service registry's first providers
     --edge FILE        the classes outside the forms, as data (default jdk/edge.edn:
@@ -221,6 +226,8 @@
       ;; the budget of a package of a split program's classes (stage (c), arbace.j2g.split)
       "--split-pkg-bytes" (recur (rest more) (assoc opts :split-pkg-bytes (Long/parseLong (first more))))
       "--provides" (recur (rest more) (assoc opts :provides (first more)))
+      ;; reflective roots by rule (G4's A28; meta/rule-roots): one rule as EDN, {:subtype-of C :name-suffixes GLOBS :concrete true}
+      "--roots-by" (recur (rest more) (update opts :roots-by (fnil conj []) (read-string (first more))))
       ;; declarations outside the world (A8, A8b; arbace.j2g.outside): the platform's modules but
       ;; java.base, then class directories (a binary jar unpacked) named by their origin
       "--outside-platform" (recur (rest more) (update opts :outside (fnil conj []) (outside/platform-source (first more))))
@@ -308,7 +315,7 @@
     (when-not dd (throw (ex-info (str "j2g: root class not found: " cls) {})))
     (concat
       (for [mm (:methods dd)
-            :when (if mname (= mname (:name mm))
+            :when (if mname (or (= mname (:name mm)) (= mname (str (:name mm) (:desc mm))))
                       ;; public, or protected and static (their member tables' entries, JCS112 (a));
                       ;; every member of a user's class, which its member table lists (JCS117 (a))
                       (or (m/has? (:flags mm) 1) (and (m/has? (:flags mm) 4) (m/has? (:flags mm) 8))
@@ -1002,8 +1009,13 @@
   (let [pm (:program-meta opts)
         own (filter nm/own-class? (sort @(:order a/*unit*)))
         sites (meta/reflective-sites own)
+        ;; --roots-by (A28): the own classes the rules select, their constructors and initializers
+        by-rule (when (seq (:roots-by opts))
+                  (meta/rule-roots (:roots-by opts) (:rule-suffixes pm) own env/all-supertypes
+                                   #(not (or (env/interface? %) (m/abstract? %)))))
         uncond (concat (mapcat second (filter (comp nil? first) (:metadata pm)))
-                       (map second (:rooted sites)))
+                       (map second (:rooted sites))
+                       (:roots by-rule))
         [present absent] (meta/present-specs uncond)
         conds (concat (meta/service-roots (:services pm))
                       (for [[c specs] (:metadata pm) :when c] [(meta/internal c) specs]))
@@ -1011,6 +1023,7 @@
     {:roots present
      :conditional (vec (for [[c [p _]] cond-split :when (seq p)] [c p]))
      :sites sites
+     :rules (:rules by-rule)
      ;; a service's provider whose class is absent is reported, not an error: the registry
      ;; lists it, and ServiceLoader throws ServiceConfigurationError there, as the JDK does
      :absent (vec (concat absent (mapcat (fn [[_ [_ a]]] a) cond-split)))}))
@@ -1028,7 +1041,7 @@
         report (if (:program-meta opts)
                  (w/with-world world
                    (let [mr (meta-roots opts)]
-                     (assoc (meta-report (:program-meta opts) (:sites mr) (:absent mr))
+                     (assoc (meta-report (:program-meta opts) (:sites mr) (:absent mr) (:rules mr))
                             :analyze-only true
                             :meta-roots {:roots (:roots mr) :conditional (:conditional mr)
                                          :root-keys (vec (sort (distinct (mapcat root-keys (:roots mr)))))})))
@@ -1091,9 +1104,12 @@
                             [p #(slurp (io/file f))]))
         provides (meta/read-provides (or (:provides opts) (str (.getParent (io/file jdk)) "/provides.txt")))
         svcs (meta/services provides text-fns)
-        md (meta/data-metadata-roots text-fns)]
+        md (meta/data-metadata-roots text-fns)
+        ;; --roots-by (A28): each rule's name suffixes, read from the program's resources
+        rule-text (into {} (for [[p f] data :when (not (meta/services-path? p))] [p #(slurp (io/file f))]))]
     {:services svcs :bad-services (:bad (meta svcs))
-     :metadata md :metadata-errors (:errors (meta md))}))
+     :metadata md :metadata-errors (:errors (meta md))
+     :rule-suffixes (vec (for [r (:roots-by opts)] (meta/rule-suffixes r rule-text)))}))
 
 (defn- entry-classes
   "--entry-classes' classes by entry: {k [internal-name ...]}, k the index of the --resources directory NAME
@@ -1141,14 +1157,15 @@
 
 (defn- meta-report
   "report.edn's part of a program's metadata: the registry, the metadata's roots, the reflective
-  sites, the specs whose class is not in the world."
-  [pm sites absent]
-  {:services (into (sorted-map) (for [[svc ps] (:services pm)] [svc (vec (for [[p k] ps] (str (name k) " " p)))]))
+  sites, the specs whose class is not in the world, the classes each --roots-by rule selected (G4's A28)."
+  [pm sites absent rules]
+  (cond-> {:services (into (sorted-map) (for [[svc ps] (:services pm)] [svc (vec (for [[p k] ps] (str (name k) " " p)))]))
    :services-bad-lines (:bad-services pm)
    :metadata-roots (vec (:metadata pm))
    :metadata-errors (:metadata-errors pm)
    :reflective-sites sites
-   :roots-absent (vec (sort (distinct absent)))})
+   :roots-absent (vec (sort (distinct absent)))}
+    (seq rules) (assoc :roots-by rules)))
 
 (defn run*
   "j2g's run, in the class environment run binds."
@@ -1496,7 +1513,9 @@
             wst (assoc wst :T T :vmethods-cache (atom {}) :trivial-cache (atom {})
                        ;; the instantiated classes (JCS167: m/serial-super writes the allocation
                        ;; for deserialization of these alone, whose constructors RTA reached)
-                       :inst (:inst res))
+                       :inst (:inst res)
+                       ;; G4's A35: C_Alloc is written (m/alloc-new?) when the program reaches Unsafe.allocateInstance
+                       :alloc? (contains? (:reached res) ["sun/misc/Unsafe" "allocateInstance" "(Ljava/lang/Class;)Ljava/lang/Object;"]))
             wst (assoc wst :subclass-index (m/make-subclass-index wst))
             ;; a big program's own classes in packages of their own (J2G-SPEC §4.2): decided before any name by package
             split (binding [m/*w* wst] (split-program! opts world T (:reached res)))
@@ -1757,7 +1776,7 @@
                                                             (:failed-classes res))
                                                      (:unavailable res))
                              ;; the program's metadata, its roots (J2G-SPEC §4.1)
-                             :metadata (when mr (meta-report (:program-meta opts) (:sites mr) (:absent mr)))
+                             :metadata (when mr (meta-report (:program-meta opts) (:sites mr) (:absent mr) (:rules mr)))
                              :variants (:variants world)
                              ;; a split program's packages (J2G-SPEC §4.2; none when not split)
                              :split (when (:split split) (cond-> (dissoc split ::plan ::graph) unexplained (assoc :unexplained unexplained)))

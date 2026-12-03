@@ -30352,3 +30352,238 @@ The 15 left, from the same stacks on round 2's executable:
 Proposed, not built: the symbolizer as Arbace's tool (`tools/gosym`, Go, built by TamaGo's go like `tools/gateaudit`, with a
 `bin/throw-trace EXE ARGS...` driver doing the gdb part and printing each exception's stack in Java's names); it needs only an
 executable's `.gopclntab`, so it serves every program build, stripped or not.
+
+## 2026-12-03 — The user's decisions of the morning: Math.log a recorded divergence (GJ2), the key-window batch merged, job 4 tonight
+
+The user's three decisions, each as recommended:
+
+1. **The Ghidra demo's two `.sla` files that depend on `Math.log`'s last bit are a recorded divergence, GJ2.** jrt keeps `Math` as
+   `StrictMath` (doc/go/JRT-NOTES.md, the bullet "Decided"). The alternative was to port HotSpot's amd64 log stub,
+   jdk26u's `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` (Intel and Tencent, 710 lines). That file is GPLv2 only, without the
+   Classpath Exception that covers every JDK file in LICENSE.md. Java SE allows `Math.log` to be one ulp off, and HotSpot on arm64
+   computes other bits again.
+   - In the demo repo (g1i 0fa796a), `bin/ref-g1 sleigh-nolibm` runs the reference again with
+     `-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic -XX:-UsePerfData`. Its output, `ref/sla-jdk26-nolibm.edn`, has 150
+     `.sla`, of which exactly ARM8_le and ARM8m_le differ from `ref/sla-jdk26.edn`.
+   - `bin/run-g1 judge` passes a differing spec as GJ2 when it equals that reference's. Over the clean run of 1199b28bb it finds
+     148 equal and 2 GJ2, and exits 0. Its negative control, ARM8_le's digest altered, fails.
+   - The demo's G1 §13 records job 3: stages (b) and (c), the six jrt gaps, and the clean proof. `results/sla-go.edn` is the
+     clean run's.
+2. **The key-window batch is merged into next now. The essential gate stays after the demo's job 4**, as decided on 2026-12-01. The
+   other choices were a gate now, or holding the branches. The merges, all `--no-ff`:
+   - `mac/jdk-optional-1202` 476358f28 as c3b8a83fc;
+   - `jvm-1202` 41c3e26db as 1c6b97c02;
+   - `jrt-gaps-1202` 1199b28bb as ee7322519, which brings `j2g-split-1202` abd6a6090 and `j2g-scc-1202` 0b44aed35.
+
+   The journal and the agenda conflicted. Both sides were kept, and every line the branches added is present. Light checks on
+   ee7322519 pass: `make check-makefile`, `bin/markers-check`, `test/docs/claude-md-test.bash`, `test/gate/caches-test.bash
+   --coverage`, `bin/crops-score --judge --strict` (0 problems) and `bin/reap`.
+   - The worktrees of j2g-split and j2g-scc are removed, after their night records were copied to the main checkout's
+     `.tmp/goal/night-1202/results/`.
+   - So are the superseded sleighcompile executables and j2g outputs: 45 GB free.
+3. **The demo's job 4 (junitg1) is prepared by day, and its heavy runs start at 19:00 UTC**, the night-shift rule. The other choice was
+   heavy runs today. An agent prepares it on `ghidra-job4-1203`, off ee7322519. It fills, with tests, the ten jrt members that
+   job 3's j2g report listed as unreached; job 4's tests reach more of SoftwareModeling. It also writes the night's script.
+
+A correction to the handoff of 12-03 02:58 (not to this journal): "run-g1 exits 0 though modules fail" was wrong. My own one-off
+wrapper wrote `echo "$(date -u +%FT%TZ) run exit $?"`, and there `$?` is read after the `$(date)` substitution has reset it.
+`bin/run-g1` returns 1 when a module fails, and so does its judge.
+
+## 2026-12-03 — The user's goal narrowed (Rust independence, Ghidra completeness); the Ghidra demo's G3 and G4 prepared, GX1 and GY1 decided
+
+The user set the session's goal at 10:25 UTC: "100% for rust independence and ghidra completeness".
+- Rust's independence is 80 (`bin/crops-score`): eval and AOT are at 0.5, because each of the 6 samples still takes C2 (std's
+  instance bodies from the pack) and C6 (std's IR, built by Cargo, rustc and clang) from rustc.
+- Ghidra's completeness is read as every milestone of the demo (G1-G5) passing its judge, every non-pass in a recorded class.
+
+Rust: the Mac's answer 600-7 (queue 600, c50e04890) divides the work.
+- C2's rows are the VM's four lines.
+- The host takes three parts:
+  - C6, on branch rust-host-c6 off 600-rust-l2-whole-closure bc044c6eb: the runtime IR assembled from lib-unit's own outputs,
+    rustc's IR kept row by row only where a row is not equal, checked by behaviour against `test/rust/runtime/ir.sha256`'s build;
+  - coroutines, on rust-host-coro off rust-host-1202c fa287e7aa: H6's six layers;
+  - the switch from the pack, after 1203b's follow-ups: C2's input takes each body from own output where its row is equal, so C2
+    falls row by row.
+
+Ghidra (the demo repository /root/arbace-ghidra.git; Ghidra 12.2 pinned, never edited):
+- G3 prepared, on g3a 12082ea.
+  - The census: no Java program of Ghidra disassembles without the Application. `SolverTest`'s minimum is the route, and the
+    launcher's static closure is SleighCompile's exactly (2,809 files).
+  - A launcher of the demo's own, `ArbaceSleighExport`, writes one EDN line per instruction with its p-code.
+  - The corpus is 88 objects and executables of Arbace's own AX4, made by stage 0 at e89f5c3b5.
+  - The JDK reference: 4,913 instructions and 33,887 p-code ops. Determinism, crossed pairs, 51 mutants and release mode all hold
+    as they must.
+  - The three-way x86-64 check against AX4c agrees at 3,947 of 3,984 positions. The 37 others are classed: APX encodings Ghidra
+    lacks, FWAIT merged into FSTCW, and one resync.
+  - Arbace work items A23-A27: pre-Java-6 service lookup, `FileChannel` locks, `ProcessHandle.pid`, the bytecode route (not
+    taken), and triage. A23-A25 are being checked on g3-jrt-1203.
+- G4 prepared, on g4a d976248.
+  - `analyzeHeadless` always starts OSGi, so the demo has its own launcher, `G4Headless`, which follows processLocal without the
+    bundle host.
+  - Arbace will run Ghidra in release mode: a class resource is a `jar:` URL.
+  - The census: 13 modules, a type closure of 13,949 classes, 7,200 loaded at run time, and 18 analyzers.
+  - The JDK reference over six of Arbace's static ELFs (`bin/elf-g4`): 6 of 6 exports equal under every control (reopened,
+    determinism, another path, release layout, a narrower JDK). Mutants, crossed pairs and a tampered export fail.
+  - Arbace work items A28-A37, j2g estimated at 35-60 GiB without A30's pruning; 15-25 agent days and 3-5 nights.
+  - G5's section: `decompile`'s 79 C++ files, built first by the host's g++ in the oracle tier, later by the C++ crop.
+- The user's decisions:
+  - GX1 (a): msv's three companions (xsdlib, isorelax and relaxngDatatype 20050913) have no sources jar on Maven Central. Their
+    exact sources are fetched from their original origins, pinned by SHA-256, and proved against the binary jars' classes. The
+    other options were alliin's decompilation, the bytecode route A26, and stubs.
+  - GY1 (a): G4's program is the thirteen modules, not a release's full set.
+
+## 2026-12-03 — G4's jrt verifications (branch g4-jrt-1203): the harness and A29, the class-path scanner over real jars, present
+
+The Ghidra demo's G4 (`plan/G4.md` §6, §7 step 3) lists five light verifications of generic Java runtime support. Branch g4-jrt-1203,
+off next f8b8d8569, one commit an item; the other agent's g3-jrt-1203 has A23-A25.
+
+How they are tested, the lightest way that proves the code: a Java fixture in `test/jrt/g4/` (package jrtg4, printing "ok"), read by
+`bin/repr-java read --no-javac` (no javac, 2-5 s) and run on stage 0 by `test/java/run.ae` (the interpreter over the runtime's classes:
+jrt's Go forms and the JDK's translated Java, so jrt's natives and the translated library are the ones that run), by
+`test/jrt/g4/check [--jdk] [FIXTURE...]`. With `--jdk` the same sources run on jdk26u's JDK, the reference; every fixture passes there
+first, so a fixture's expectations are the JDK's (two were mine and wrong: the JDK says "Invalid argument" for `setLength` on a
+read-only file and "Prefix string "ab" too short: length must be at least 3"). What stage 0 cannot show (a jrt change not yet in an
+executable; classes the interpreter makes, which have no j2g tables) is checked by jrt's Go tests (`bin/jrt test --package jrt`, under
+the heavy lock) and j2g's unit tests, and said so.
+
+A29: `ScanJars.java` passes on stage 0 unchanged: `JarFile` over a jar the program writes (entries in order, deflated, stored and
+70,000-byte entries, the manifest, directory entries, an absent jar's `NoSuchFileException`, a non-zip's `ZipException`), the `jar:`
+URL's `JarURLConnection`, a directory walk, and junit 4.13.2's real jar (389 entries, every CRC-32 checked). Present; nothing built.
+
+A33 and A36 (g4-jrt-1203): both present.
+- A33 `Daemons.java`: pools and timers of daemon threads never shut down, a blocked daemon, the common pool, shut-down pools not awaited,
+  and a non-daemon thread sleeping when main returns, with a shutdown hook. Run as a program's main (`arbace -e`, `RunMain` ending it:
+  the interpreter's script runner exits at once and would hide the wait), stage 0 prints the JDK's ten lines in the JDK's order, status 0,
+  1.7 s. The mechanism was already there (`RunMain`'s `WaitNonDaemon` and hooks, JC9; `TestRunMain`; the smoke test).
+- A36 `Charsets.java`: the standard set and the loop of `CharsetInfoManager` over `Charset.availableCharsets()` (68 names here, 60 on the
+  JDK limited to java.se, 173 on the full one; the eight extra are jdk.charsets' share files compiled into java.base), all working.
+  jdk.charsets is not needed.
+
+A34 (g4-jrt-1203), a program's own database files: present but for one text; built. `FileStore.java` (Ghidra's LocalBufferFile and
+index files: `RandomAccessFile` and its `FileChannel`, positional I/O, `setLength`, `truncate`, `force`, `size`, renames over an existing
+name, temp files, `deleteOnExit`, a truncated header) matches the JDK on stage 0 in everything but the message of a write to a file opened
+read-only: Go's "write PATH: bad file descriptor" in place of the JVM's "Bad file descriptor". `ioError` (go/arbace/jrt/files.ae) takes
+`lastErrorText`'s, as the open natives did; `TestHostFilesErrorText` holds it. Alternatives: leave it (a Ghidra test compares
+the text, a user reads it); rewrite each caller (one function serves them all).
+
+A35 (g4-jrt-1203), generic signatures and final-field writes as gson uses them: present but for one native; built. `Binder.java`
+(generic field, method and class types with type variables, wildcards, generic arrays and a type token; `toGenericString`; a runtime
+annotation; writes to a final instance field after `setAccessible(true)`, refused for a static final and a record's field) passes on stage 0
+as on the JDK. Missing: `sun.misc.Unsafe.allocateInstance`, gson's last resort for a class with no no-argument constructor. Built as a
+table entry of the class, not a reflection of the struct: `ClassInfo.Alloc` made by j2g's `C_Alloc` (one line a concrete instantiated
+class) only in a program whose reached set holds the method, so no other program or the shipped build grows; `Unsafe.AllocateInstance`
+initializes the class and calls it, with HotSpot's refusals. Alternatives: reflect a zero struct from `ClassInfo.Go` (jrt has no
+type-to-value registry, and the struct's type is not reachable from the table without a func anyway); always write `C_Alloc` (about one
+line a class in the shipped build for a rarely used method). Limits: interpreted classes (the REPL's Java forms) have none, so it is an
+InstantiationException there; proved at the unit level (jrt's `TestAllocateInstance`, j2g's `bin/j2g-unit` case `alloc`), not in a
+whole-program build.
+
+A28 (g4-jrt-1203), reflective roots by rule, built after the five verifications: `program.edn :java :roots-by` (a subtype of a class, the
+suffixes listed in resource files by glob, concrete) to j2g's `--roots-by` through the plan and outside.args, selecting the program's own classes
+and rooting each with its no-argument constructor and initializer (`root-keys` takes `#<init>()V` since). A plain suffix, not Ghidra's regex (a
+manifest line's `Pattern.compile`); recorded, and to be checked on Ghidra's 213 lines. Light tests only (j2g-unit `roots-by` and
+`roots-by-world`, `test/java/project/test.bash`); the program `test/programs/plugins` of the G4 plan is not built (a whole-program build). A
+plan line `roots-by` appears only with rules, because `test.bash` reads `outside` and the first module by line number.
+
+A37 (g4-jrt-1203), from G2's analyze (plan/G2.md section 11.7, the coordinator's list): `AtomicReference.getAndUpdate` and its three kin, built
+in atomic.ae (the function as `any`, its `apply` through an anonymous interface; `AtomicInteger`, `AtomicLong`, the arrays and the updaters
+already had the family: the arrays and updaters are translated Java). Fixture `test/jrt/g4/Atomics.java`, `TestAtomicUpdates`.
+
+## 2026-12-03 — g3-jrt-1203, A23: a library's own service files at run time (checked by reading, a fixture added)
+
+Branch g3-jrt-1203 off next (9d7615fea), for the Ghidra demo's G3 (plan/G3.md §7, A23-A25; generic machinery, nothing Ghidra's).
+Checked by reading: j2g's registry (`arbace/j2g/meta.ae` `services`, `service-roots`; J2G-SPEC §4.1) reads every
+`META-INF/services/S` of the program's `--resources` directories in class path order and roots each provider's constructors
+and `provider()` once S is reached (the class, not a `ServiceLoader` site); `ClassLoader.getResources` returns every
+directory's entry in order (A5's `test/programs/resources`). So a library that reads the file itself and calls
+`Class.forName(NAME).newInstance()` reaches the translated provider: nothing to build. Added the fixture
+`test/programs/spi-legacy` (two jars' services files, a comment, a blank line, a duplicate, a listed class no program has,
+an entry no jar has as the negative control, a provider no file names; Java in `source/`, read by `bin/repr-java read` on
+the gate's javac tool, 5 files converted; `runs/main.out` written by hand from the JDK's semantics). Not yet run: it needs
+a build of this checkout (the runtime key changes with A24) and the disk, at 15 GiB while Ghidra's job 4 builds, forbids
+one (the lead's rule: none under 35 GiB, stop under 20); to run with `bin/arbace-go --build-program --check spi-legacy`.
+
+## 2026-12-03 — g3-jrt-1203, A24: FileChannel.tryLock and lock between processes (built; the proofs not run yet)
+
+Checked by reading: jrt's `FileChannelImpl` (overlay/jdk/java.base/sun/nio/ch) locked only against the process's own other
+locks (`HostFileChannels`' table, `OverlappingFileLockException`); its header said "not against other processes'", and no
+native took a host lock (no flock or fcntl lock in go/arbace/jrt but the store's `refs/.lock`). Built (commit of this
+entry): `HostFiles.tryLock` and `unlock` over natives `HostFiles_Lock0_I_J_J_Z__Z_native` and
+`HostFiles_Unlock0_I_J_J__V_native` (`go/arbace/jrt/filelock_linux.ae`: fcntl, F_RDLCK or F_WRLCK, l_len 0 for the range to
+Long.MAX_VALUE, open file description locks with the process's as the fallback on EINVAL; `filelock_other.ae` for TamaGo:
+always free), `FileChannelImpl.tryLock` null when another process holds the range, `lock` waiting in 1 to 50 ms polls so
+that an interrupt or a close ends it, `release` and `implCloseChannel` unlocking; registered in `go/arbace/jrt.ae` (:files,
+:test-files, loads; `bin/jrt files-check` passes). Forms: `bin/jrt-convert predict` of the two overlay files
+(`sun/nio/ch/FileChannelImpl.java`, `jdk/internal/jrt/HostFiles.java`, on the gate's javac tool 9ca3867c with
+REPR_JAVA_STALE_OK=1, 1480 s, the heavy lock at 8 GiB): the two files converted (16 and 39 lines differ from jdk/forms), the
+j2g analysis of the world 0 failures and 0 stubs in the changed classes; the status was 1 for context files alone (24
+of 283 failed to read with the stale tool, SHA3 refused by vet: nothing of this change). Not `bin/jrt-convert update`
+(25 minutes): the gate's `jrt-derive`/verify night is the byte-for-byte proof. Proofs written, not run: `TestHostFileLock`
+(`go/arbace/jrt/filelock_test.ae`: a second process, this test binary run again, refused an exclusive and a shared lock,
+a lock kept across a second descriptor's close, ranges, free after unlock and close) and `test/programs/file-lock` (the
+Java level: tryLock, the table, another process, waiting in lock(), release and close; the pid line is A25's). The first
+`bin/jrt test` ticket waited 1 h 40 m behind other jobs and stopped at `files-check` (the new files not in jrt.ae, fixed);
+the second was withdrawn at the lead's request (Ghidra's job 4 build first), and the disk then fell from 35 GiB to 14 GiB
+under that build, so no test ran. To run: `HEAVY_MEM_GIB=8 GOMEMLIMIT=8GiB bin/heavy-lock bin/jrt test --package jrt -run TestHostFileLock -v`
+(ARBACE_HOST_EXE=main's stage 0), then `bin/arbace-go --build-program --check file-lock spi-legacy`.
+
+## 2026-12-03 — g3-jrt-1203, A25: ProcessHandle.current().pid() (present)
+
+Checked by reading: `overlay/jdk/variants/ProcessHandleImpl.ae` builds the current handle from
+`ProcessHandleImpl.getCurrentPid0` (go/arbace/jrt/hostproc_linux.ae, `os.Getpid`) and `isAlive0`; jrt's own
+`TestProcessHandles` (process_test.ae) holds the native to `os.Getpid()`, `parent0` to `os.Getppid()`, and `info()`'s
+command is `/proc/PID/exe`'s link. Nothing to build. The Java level is a line of `test/programs/file-lock` (A24's fixture):
+`pid()` positive and equal to the number `/proc/self` names, `isAlive()`, and the same handle's `info().command()` is the
+executable the program runs itself by (the child process of that fixture). Not run yet (see A24's entry: no build was
+possible within the disk rule).
+
+## 2026-12-03 — g3-jrt-1203: A24's natives tested (a correction to the entry above: "no test ran")
+
+After Ghidra's job 4 build the disk was back at 36 GiB and a jrt test ticket ran (8 GiB declared):
+`bin/jrt test --package jrt -run TestHostFileLock -v`. linux/amd64: `TestHostFileLock` PASS (0.28 s): the second process
+(this test binary run again) refused an exclusive and a shared request under an exclusive whole-file lock, still refused
+after a second descriptor of the file closed (the open file description lock), got the lock after the unlock, shared a
+shared range and was refused an exclusive request over it, took ranges apart, and got the lock after the close.
+linux/arm64 under qemu-user: the child cannot start (`exec format error`: the test binary cannot be run by the kernel without
+binfmt), so the test now skips there (66be1d683, three lines, not run again: the lock was held by the hold on new tickets,
+`.tmp/hold-small-heavy`, for Ghidra's round 2). Still unrun: the Java level, `test/programs/spi-legacy` and
+`test/programs/file-lock`, which need a build of this checkout (a first `bin/arbace-go --build`, the gate build's size,
+33 GiB declared) before `bin/arbace-go --build-program --check spi-legacy file-lock`; their expected outputs are written
+from the JDK's semantics, and a first run may need the outputs or the code corrected.
+
+## 2026-12-03 — jrt-1203: g4-jrt-1203 (A28-A37, the G4 verifications) and mac/g3-jrt-1203 (A23-A25) merged
+
+Branch jrt-1203, from g4-jrt-1203's head 69401aace, merged with mac/g3-jrt-1203 (cad2ce637). The conflicts were the two append-only files (doc/JOURNAL.md,
+doc/go/JRT-NOTES.md: both sides kept); no generated table conflicted (g3 changed none: the manifest, reflect tables and stand-ins are g4's). The code
+sides touch different files (g3: filelock_*.ae, jrt.ae's registration, the overlay FileChannelImpl and HostFiles and their forms; g4: atomic.ae,
+class.ae, files.ae, unsafe.ae, j2g, the stand-ins).
+
+## 2026-12-03 — jrt-1203: java.io.Console built (jdk/ update and the Go test still owed)
+
+G2's analyze (140 Ghidra test runs call `System.console()`) asked for jdk26u's behaviour: null unless standard input and output are both
+terminals, else the built-in console. Built on jrt-1203 (f99d95b03): jrt's natives `HostFiles.ttyStatus0` and `echo0` (go/arbace/jrt/console_linux.ae:
+isatty by `ioctl TCGETS` on descriptors 0-2, ECHO by `TCGETS`/`TCSETS`; console_other.ae for TamaGo), derived overlays of `java/io/Console.java` and
+`jdk/internal/io/JdkConsoleImpl.java` (test/jrt/derive.ae: no `ServiceLoader` provider search, since `jdk.internal.le` is absent; the `SharedSecrets`
+JavaIOAccess block replaced by `Console.arbaceConsole()`; the echo-restoring hook through `Runtime.addShutdownHook`), `ProxyingConsole`, `JdkConsole`,
+`JdkConsoleProvider` added to `added-sources`, and j2g's support function `J2g_SystemConsole` for `System.console()` (m/support-call-helpers and
+support-call-roots, out.ae), which avoids a stand-in: jrt's hand-written `System` cannot name the translated `Console`, and no jrt Go names it.
+Alternatives: a `Console` stand-in with SharedSecrets get/setJavaIOAccess (more surface in the hand-written Go, every Console change a regeneration);
+rejected for the support-function route `getenv` and `inheritedChannel` already take. Fixture `test/jrt/g4/Consoles.java`, run by test/jrt/g4/check as
+console-null and console-tty (under `script -qefc`), both pass on jdk26u's JDK (`--jdk`). Not yet run: the Go test (`TestIsTerminal` and the six
+owed), `bin/jrt-convert update` (jdk/ forms of the five classes), the build and the fixtures on the new executable: the heavy lock was held
+("hold-small-heavy", job 4 round 2) and the disk at 26 GiB free. `bin/jrt-convert predict` timed out at 600 s here (not needed).
+
+## 2026-12-03 — jrt-1203: jdk/ updated for java.io.Console (read by the 12-01 tool javac-9ca3867c)
+
+`bin/jrt-convert update` (1585 s, heavy lock 12 GiB): 4020 Java files read, 4020 converted, 0 failed, 0 javac errors, 7887 javac classes; 4272 of 4280 forms files equal to
+the committed ones, 2 different (jdk/forms/java/io.ae, whose package namespace loads the two new classes, and jdk/forms/jdk/internal/jrt/HostFiles.ae: the two
+natives), 6 added (java/io/Console.ae, ProxyingConsole.ae, jdk/internal/io.ae, jdk/internal/io/{JdkConsole,JdkConsoleImpl,JdkConsoleProvider}.ae), 0 removed; with
+jdk/sources.txt (+5) and jdk/provenance.edn (:sources 4020, :forms 4280, :host). The first run failed at the generate step (the worktree has no javac tool,
+exit 1, nothing written); the second used the gate's kept tool `javac-9ca3867c019561db2d88`, built 2026-12-01 from next 7ee3e80f4 (journal above, 12-01), with
+REPR_JAVA_STALE_OK=1: the checkout's javac key has moved since.
+
+Why the stale tool's forms are a current tool's: `git diff --stat 7ee3e80f4..HEAD -- arbace/repr/java arbace/classes jdk/javac overlay/jdk/javac` names three
+files: arbace/classes/analyze.ae (4bd6aaa95: the dynamic var `*method-refusal*`, nil by default, bound only by j2g's load-world, so the reader's path is the
+old one), jdk/javac/edge.edn (4ec65baca) and jdk/javac/generated.sha256 (46c900f6a): data, not the reader. arbace/repr/java is unchanged, its hash in
+every provenance file is the same (6d6481637c06, `bin/provenance-check` passes), and the proof by output: all 4272 other forms files came out byte for byte the
+committed ones. The coordinator accepted it on those conditions. `jdk/provenance.edn`'s `:host` is the stale tool's key (`verify` does not compare it, JFS32).

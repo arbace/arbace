@@ -554,6 +554,58 @@
      :dynamic (vec (distinct (for [[n [k what]] hits :when (= k :dynamic)] [n what])))}))
 
 ;; ---------------------------------------------------------------------------------------
+;; reflective roots by rule (G4's A28)
+
+(defn glob-regex
+  "The regex of a glob over resource paths: * any run but a slash, ** any run, ? one character but a slash."
+  [^String g]
+  (re-pattern
+    (apply str
+      (loop [cs (seq g) out []]
+        (if-let [c (first cs)]
+          (cond
+            (and (= c \*) (= \* (second cs))) (recur (drop 2 cs) (conj out ".*"))
+            (= c \*) (recur (rest cs) (conj out "[^/]*"))
+            (= c \?) (recur (rest cs) (conj out "[^/]"))
+            :else (recur (rest cs) (conj out (java.util.regex.Pattern/quote (str c)))))
+          out)))))
+
+(defn rule-suffixes
+  "A rule's name suffixes (G4's A28): the lines (trimmed, no blank line, no # comment) of every resource of text-fns
+  ({path (fn [] text)}) whose path a glob of the rule's :name-suffixes (a glob or a vector of them) matches, in path
+  order, distinct."
+  [rule text-fns]
+  (let [globs (let [g (:name-suffixes rule)] (if (string? g) [g] (vec g)))
+        res (map glob-regex globs)]
+    (vec (distinct
+           (for [[p f] (sort-by key text-fns)
+                 :when (some #(re-matches % p) res)
+                 l (str/split-lines (f))
+                 :let [l (str/trim l)]
+                 :when (and (seq l) (not (str/starts-with? l "#")))]
+             l)))))
+
+(defn rule-roots
+  "The roots of the rules (program.edn :java :roots-by, G4's A28): [{:subtype-of C-or-[C ...] :name-suffixes GLOBS
+  :concrete true}], rules-suffixes the rules' suffix lists in the same order (rule-suffixes). Every class of
+  `classes` (the program's own) that is a subtype of one of the :subtype-of classes (binary names; supers n: n and its
+  supertypes, internal names), that is concrete unless the rule says :concrete false (concrete? n), and whose
+  simple name (after the last / ) ends with one of the suffixes, gives the spec CLASS#<init>()V (its
+  no-argument constructor) and its initializer. {:roots [spec ...] :rules [{:rule r :suffixes [...] :classes [...]}
+  ...]}, the classes sorted, the second for j2g's report."
+  [rules rules-suffixes classes supers concrete?]
+  (let [rows (vec (for [[r sfx] (map vector rules rules-suffixes)
+                        :let [types (let [t (:subtype-of r)] (map internal (if (string? t) [t] t)))
+                              ok? (fn [n]
+                                    (let [simple (subs n (inc (.lastIndexOf ^String n "/")))]
+                                      (and (some #(str/ends-with? simple %) sfx)
+                                           (or (false? (:concrete r)) (concrete? n))
+                                           (let [ss (set (supers n))] (some ss types)))))]]
+                    {:rule r :suffixes sfx :classes (vec (sort (filter ok? classes)))}))]
+    {:roots (vec (distinct (for [{cs :classes} rows c cs s [(str (str/replace c "/" ".") "#<init>()V")]] s)))
+     :rules rows}))
+
+;; ---------------------------------------------------------------------------------------
 ;; root specs over the world
 
 (defn spec-class

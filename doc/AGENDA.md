@@ -13,6 +13,32 @@ The current state of the work (as of 2026-11-19 morning, the State's consolidati
 [`arbace-inside-itself-v1`](https://github.com/arbace/arbace/blob/arbace-inside-itself-v1/doc/JOURNAL.md)
 (2026-10-11 to 2026-10-15), and the frozen branches' (before).
 
+## State at 2026-12-03, morning
+
+- **Branches:**
+  - main is `e89f5c3b5`.
+  - next is ee7322519, 57 commits ahead of main. It holds the key-window batch, merged this morning by the user's decision:
+    - `jdk-optional-1202`: jdk26u fully optional, JO1-JO4. JO5's proof waits for a night.
+    - `jvm-1202`: the `.class` crop, JV0-JV3, parked after JV3.
+    - `jrt-gaps-1202`, which brings `j2g-split-1202` and `j2g-scc-1202`: j2g splits a big program over Go packages, and jrt has the Ghidra demo's gaps filled.
+  - The essential gate on next runs after the Ghidra demo's job 4 (the user, 2026-12-01). On a pass, main is fast-forwarded and pushed.
+- **The goal** ("100% for the completeness and independence of the crops"): every crop is at 100 except Rust's independence, at 80.
+  - Rust's eval and AOT stages are at 0.5, and its inputs C2 and C6 are short.
+  - This is the Mac's queue 600, which is suspended mid-slice 23. The host takes the parts the Mac offers.
+  - H5 (`rust-host-1202c` 609f983e9, not merged): of the 76 cases, 65 are built own and 70 pass.
+- **The Ghidra demo** (`/root/arbace-ghidra.git`, plan/G1.md §13):
+  - Job 3, SleighCompile, passes on `jrt-gaps-1202`: 148 of 150 `.sla` files are byte-equal to the JDK's. A clean proof at
+    1199b28bb took 76 minutes for j2g and 25 for the build.
+  - The other two, ARM8_le and ARM8m_le, depend on `Math.log`'s last bit. They are equal to the JDK run with HotSpot's libm
+    intrinsics off. The user decided to record them as a divergence, GJ2, and keep jrt's `Math` as `StrictMath`
+    (doc/go/JRT-NOTES.md).
+  - Job 4, junitg1 (SoftwareModeling's 377 JUnit methods): prepared by day on `ghidra-job4-1203`. Its heavy runs start at
+    19:00 UTC.
+- **New crops**, parked behind the goal and the Ghidra demo (the user, 2026-12-01):
+  - RISC-V was built to RV6 on `mac/asm-rv-1202`, not merged.
+  - The `.class` crop has JV0-JV3, merged.
+  - JavaScript and MLIR are surveyed only.
+
 ## State at 2026-11-22, 19:30 UTC (the burst's consolidation)
 
 The user's burst (2026-11-21 evening to 11-22: "100% for the completeness and independence of the crops"; max pace until 90% of the

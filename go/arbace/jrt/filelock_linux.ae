@@ -1,0 +1,78 @@
+;; jrt: the host's locks of a file's byte ranges under java.nio.channels.FileChannel's lock and tryLock (g3-jrt-1203;
+;; doc/go/JRT-NOTES.md, "Files"): the natives of jdk.internal.jrt.HostFiles' tryLock and unlock
+;; (overlay/jdk/java.base/jdk/internal/jrt/HostFiles.java), as jdk26u's FileDispatcherImpl.c lock0 and release0 make
+;; them (src/java.base/unix/native/libnio/ch/FileDispatcherImpl.c, baf63fb): fcntl's record locks, F_RDLCK for a shared
+;; lock and F_WRLCK for an exclusive one, F_UNLCK to release, l_len 0 (to the end of the file) for the range that
+;; reaches Long.MAX_VALUE, never waiting here (FileChannelImpl waits itself, so that an interrupt reaches it).
+;; One departure, below the interface: the locks are open file description locks (F_OFD_SETLK, Linux 3.15) where the
+;; JDK's are the process's (F_SETLK), so that closing another descriptor of the file, which the program never locked
+;; through, does not drop them; a kernel without them (EINVAL) is asked for the process's, as the JDK does. Either
+;; conflicts with the other's locks of another process. The locks of one process are HostFileChannels' (the
+;; OverlappingFileLockException of FileLockTable). Linux's: filelock_other.ae answers on other systems (TamaGo's, the
+;; box: no other process).
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(in-ns 'go.arbace.jrt)
+
+(go/file "filelock_linux.go"
+  :build ["//go:build linux"]
+  :imports [[syscall "syscall"]])
+
+(go/const
+  [^{:tag int :val 37} fOfdSetlk 37])
+
+(go/func lockFd
+  "lockFd is handle h's kernel descriptor: 0, 1 and 2 themselves, a file's by the os.File that holds it.\n"
+  ^int [^int32 h]
+  (when (<= h 2)
+    (return (conv int h)))
+  (let [f (hostFile h)
+        (values fd ok) (assert (interface (Fd ^uintptr [])) f)]
+    (when (not ok)
+      (panic (IOException_New_String (Str "Invalid argument"))))
+    (conv int (.Fd fd))))
+
+(go/func flockOf
+  "flockOf is the record lock of type typ over [pos, pos + size): size Long.MAX_VALUE less pos or more is to the end\n(l_len 0), as FileDispatcherImpl.c's lock0.\n"
+  ^syscall/Flock_t [^int16 typ ^int64 pos ^int64 size]
+  (let [lk (lit syscall/Flock_t :Type typ :Whence 0 :Start pos)]
+    (when (< size (- 9223372036854775807 pos))
+      (set! (.-Len lk) size))
+    lk))
+
+(go/func fcntlLock
+  "fcntlLock is fcntl(fd, F_OFD_SETLK, lk), F_SETLK where the kernel has no open file description locks, retried on EINTR:\nnil, or the error.\n"
+  ^error [^int fd ^{:tag (* syscall/Flock_t)} lk]
+  (while true
+    (let [err (syscall/FcntlFlock (conv uintptr fd) fOfdSetlk lk)]
+      (when (== err syscall/EINTR)
+        (continue))
+      (when (== err syscall/EINVAL)
+        (set! (.-Pid lk) 0)
+        (set! err (syscall/FcntlFlock (conv uintptr fd) syscall/F_SETLK lk))
+        (when (== err syscall/EINTR)
+          (continue)))
+      (return err))))
+
+(go/func HostFiles_Lock0_I_J_J_Z__Z_native
+  "HostFiles_Lock0_I_J_J_Z__Z_native takes the lock of handle h's range without waiting: true, or false when another\nprocess holds a conflicting lock (EAGAIN and EACCES, jdk26u's NO_LOCK); any other error an IOException.\n"
+  ^bool [^int32 h ^int64 pos ^int64 size ^bool shared]
+  (let [fd (lockFd h)
+        typ (conv int16 syscall/F_WRLCK)]
+    (when shared
+      (set! typ (conv int16 syscall/F_RDLCK)))
+    (let [lk (flockOf typ pos size)
+          err (fcntlLock fd (addr lk))]
+      (when (== err nil)
+        (return true))
+      (when (or (== err syscall/EAGAIN) (== err syscall/EACCES))
+        (return false))
+      (panic (IOException_New_String (Str (lastErrorText err)))))))
+
+(go/func HostFiles_Unlock0_I_J_J__V_native
+  "HostFiles_Unlock0_I_J_J__V_native releases the lock of handle h's range (F_UNLCK).\n"
+  [^int32 h ^int64 pos ^int64 size]
+  (let [fd (lockFd h)
+        lk (flockOf (conv int16 syscall/F_UNLCK) pos size)
+        err (fcntlLock fd (addr lk))]
+    (when (!= err nil)
+      (panic (IOException_New_String (Str (lastErrorText err)))))))

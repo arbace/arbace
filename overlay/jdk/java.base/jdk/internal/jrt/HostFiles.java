@@ -93,6 +93,21 @@ public final class HostFiles {
         return h;
     }
 
+    /**
+     * Takes the host's lock of the byte range [pos, pos + size) of handle h's file without waiting
+     * (jdk26u's FileDispatcherImpl.lock0 with blocking false): true when taken, false when another
+     * process holds a conflicting lock. size Long.MAX_VALUE - pos or more is the range to the end of
+     * any size (l_len 0). Locks between processes only: the process's own are HostFileChannels'.
+     */
+    public static boolean tryLock(int h, long pos, long size, boolean shared) throws IOException {
+        return lock0(checked(h), pos, size, shared);
+    }
+
+    /** Releases the host's lock of the byte range [pos, pos + size) of handle h's file (FileDispatcherImpl.release0). */
+    public static void unlock(int h, long pos, long size) throws IOException {
+        unlock0(checked(h), pos, size);
+    }
+
     /** Closes handle h. */
     public static void close(int h) throws IOException {
         close0(checked(h));
@@ -149,6 +164,18 @@ public final class HostFiles {
         return adopt0(fd, path);
     }
 
+    /**
+     * java.io.Console's ttyStatus (G4, console_linux.ae): the bits 1, 2 and 4 for standard input, output and error
+     * that are terminals (Console_md.c's isatty).
+     */
+    public static native int ttyStatus0();
+
+    /**
+     * JdkConsoleImpl's echo (G4): ECHO of standard input's terminal set or cleared; whether it was on. IOException when
+     * the terminal's attributes cannot be read or set.
+     */
+    public static native boolean echo0(boolean on) throws IOException;
+
     private static native int adopt0(int fd, String path);
     private static native int open0(String path, int mode, String[] error);
     private static native long position0(int h) throws IOException;
@@ -156,6 +183,8 @@ public final class HostFiles {
     private static native long length0(int h) throws IOException;
     private static native void setLength0(int h, long len) throws IOException;
     private static native void close0(int h) throws IOException;
+    private static native boolean lock0(int h, long pos, long size, boolean shared) throws IOException;
+    private static native void unlock0(int h, long pos, long size) throws IOException;
     private static native void write0(int h, byte[] b, int off, int len) throws IOException;
     private static native int read0(int h, byte[] b, int off, int len) throws IOException;
     private static native int available0(int h) throws IOException;

@@ -582,6 +582,81 @@
     (check "sites: control: a name not constant is listed, not rooted"
            (= :dynamic (first (meta/site-roots (inv "java/lang/Class" "forName" nil {:op :local :name 'x})))))))
 
+(defn test-roots-by
+  "G4's A28: the reflective roots by rule (arbace.j2g.meta/glob-regex, rule-suffixes, rule-roots; --roots-by): a rule's suffixes
+  read from the resources its globs match, the classes it selects (a subtype of its class, concrete, a simple name ending with a
+  suffix) rooted with their no-argument constructors, and the controls."
+  []
+  (let [text {"data/ExtensionPoint.manifest" (constantly "Plugin\n# a comment\n  Analyzer  \n\nPlugin\n")
+              "ext/a/suffixes.txt" (constantly "Loader")
+              "other/ExtensionPoint.manifest" (constantly "Hidden")}
+        rule {:subtype-of "p.Base" :name-suffixes ["data/ExtensionPoint.manifest" "ext/*/suffixes.txt"]}
+        sfx (meta/rule-suffixes rule text)
+        classes ["p/FooPlugin" "p/BarAnalyzer" "p/AbstractPlugin" "p/OtherPlugin" "p/Plain" "q/BazLoader" "p/Sub$InnerPlugin"]
+        supers {"p/FooPlugin" ["p/FooPlugin" "p/Base"] "p/BarAnalyzer" ["p/BarAnalyzer" "p/Mid" "p/Base"]
+                "p/AbstractPlugin" ["p/AbstractPlugin" "p/Base"] "p/OtherPlugin" ["p/OtherPlugin" "java/lang/Object"]
+                "p/Plain" ["p/Plain" "p/Base"] "q/BazLoader" ["q/BazLoader" "p/Base"] "p/Sub$InnerPlugin" ["p/Sub$InnerPlugin" "p/Base"]}
+        run (fn [r sf] (meta/rule-roots [r] [sf] classes #(get supers % [%]) #(not= % "p/AbstractPlugin")))
+        res (run rule sfx)]
+    (check "roots-by: the globs' files' lines, trimmed, no blank line nor comment, distinct, a file of no glob left out"
+           (= sfx ["Plugin" "Analyzer" "Loader"]) (pr-str sfx))
+    (check "roots-by: * does not cross a slash, ** does"
+           (and (re-matches (meta/glob-regex "ext/*/s.txt") "ext/a/s.txt") (not (re-matches (meta/glob-regex "ext/*/s.txt") "ext/a/b/s.txt"))
+                (re-matches (meta/glob-regex "ext/**/s.txt") "ext/a/b/s.txt") (re-matches (meta/glob-regex "a?c") "abc")
+                (not (re-matches (meta/glob-regex "a.c") "abc"))))
+    (check "roots-by: the concrete subtypes whose names end with a suffix, their no-argument constructors (nested classes by their binary name)"
+           (= (:roots res) ["p.BarAnalyzer#<init>()V" "p.FooPlugin#<init>()V" "p.Sub$InnerPlugin#<init>()V" "q.BazLoader#<init>()V"])
+           (pr-str (:roots res)))
+    (check "roots-by: control: an abstract class, a class of no suffix and a class that is no subtype are not rooted"
+           (not-any? #{"p.AbstractPlugin#<init>()V" "p.Plain#<init>()V" "p.OtherPlugin#<init>()V"} (:roots res)))
+    (check "roots-by: :concrete false roots the abstract class too"
+           (some #{"p.AbstractPlugin#<init>()V"} (:roots (run (assoc rule :concrete false) sfx))))
+    (check "roots-by: a vector of classes, any of them"
+           (= ["p.OtherPlugin#<init>()V"]
+              (:roots (run {:subtype-of ["p.Nope" "java.lang.Object"] :name-suffixes "x"} ["OtherPlugin"]))))
+    (check "roots-by: control: no suffix, no root"
+           (empty? (:roots (run rule []))))
+    (check "roots-by: the report's rows name each rule's suffixes and classes"
+           (= [["BarAnalyzer" "FooPlugin" "Sub$InnerPlugin" "BazLoader"]]
+              [(map #(subs % (inc (.lastIndexOf ^String % "/"))) (:classes (first (:rules res))))])
+           (pr-str (:rules res)))
+    (check "roots-by: --roots-by parsed as EDN, rules in order; a spec with a descriptor roots that constructor alone"
+           (= [rule] (:roots-by (jm/parse-args ["--roots-by" (pr-str rule)]))))
+    (check "roots-by: control: no --roots-by, no key"
+           (not (contains? (jm/parse-args []) :roots-by)))))
+
+(defn test-roots-by-world
+  "G4's A28 over a loaded world (test/j2g/unit/rootsby): program-meta reads the rule's suffixes from the program's resources
+  (res/data/ExtensionPoint.manifest) and meta-roots selects the own classes by subtype (env/all-supertypes), concrete and name:
+  FooPlugin and BarAnalyzer, their no-argument constructors, in the roots and the report's rows."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/rootsby" :tree true}] :variant-files []))
+        [_ udata _] (embed/user-resources ["test/j2g/unit/rootsby/res"] #{})
+        rule {:subtype-of "rb.Base" :name-suffixes "data/ExtensionPoint.manifest"}
+        opts {:roots-by [rule]}
+        mr (w/with-world world
+             (binding [m/*run* true env/*declared* (:classes e)]
+               (let [pm (jm/program-meta opts "jdk/forms" udata)]
+                 (assoc (#'jm/meta-roots (assoc opts :program-meta pm)) :suffixes (:rule-suffixes pm)))))
+        none (w/with-world world
+               (binding [m/*run* true env/*declared* (:classes e)]
+                 (#'jm/meta-roots {:program-meta (jm/program-meta {} "jdk/forms" udata)})))]
+    (check "roots-by world: the fixture analyzes" (and (seq @(:compile-set world)) (empty? (:failed world))) (pr-str (:failed world)))
+    (check "roots-by world: the suffixes read from the program's resources" (= [["Plugin" "Analyzer"]] (:suffixes mr)) (pr-str (:suffixes mr)))
+    (check "roots-by world: the concrete subtypes of Base with a listed suffix are rooted with their no-argument constructors"
+           (= (set (:roots mr)) #{"rb.FooPlugin#<init>()V" "rb.BarAnalyzer#<init>()V"}) (pr-str (:roots mr)))
+    (check "roots-by world: control: AbstractPlugin (abstract), OtherPlugin (not a Base), Plain and Base (no suffix) are not"
+           (not-any? #(re-find #"AbstractPlugin|OtherPlugin|Plain|Base#" %) (:roots mr)))
+    (check "roots-by world: the report's row lists the classes" (= [["rb/BarAnalyzer" "rb/FooPlugin"]] (map :classes (:rules mr))) (pr-str (:rules mr)))
+    (check "roots-by world: the roots name classes in the world, and root-keys takes the descriptor spec: the no-argument constructor and the initializer alone (the name alone: both constructors)"
+           (w/with-world world
+             (let [ks (#'jm/root-keys "rb.FooPlugin#<init>()V")]
+               (and (= (sort (map second ks)) ["<clinit>" "<init>"])
+                    (= 2 (count (filter #(= "<init>" (second %)) (#'jm/root-keys "rb.FooPlugin#<init>"))))))))
+    (check "roots-by world: control: without rules nothing is rooted by rule" (and (empty? (:rules none)) (empty? (:roots none))) (pr-str none))))
+
 (defn test-properties
   "A13: j2g --property K=V (program.edn :properties): the pairs parsed in order, a value keeping its =, set in
   the main package's main after arbace.version and before the host and the image; none, main unchanged."
@@ -955,6 +1030,60 @@
     (check "jrt gaps: a ReentrantReadWriteLock subclass's super() is the lock's Ctor, its super.getOwner() GetOwner__Thread"
            (and (contains? (heads rw) ".Ctor") (contains? (heads rw) ".GetOwner__Thread"))
            (pr-str (heads rw))))))
+
+;; G4's A35 (the Ghidra demo's gson binding of CharsetInfo, which has final fields and no no-argument constructor: gson's UnsafeAllocator
+;; calls sun.misc.Unsafe.allocateInstance): j2g writes C_Alloc, the class's zero struct, and registers it as ClassInfo.Alloc, for each
+;; instantiated concrete class when the program reaches that method (:alloc?, main/run), for no abstract class or interface, and for no
+;; class when it does not. The fixture test/j2g/unit/alloc: Bean (final fields, one constructor with arguments), Shape (abstract),
+;; Face (an interface); the controls: the switch off, the class not instantiated.
+
+(defn test-alloc []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/alloc" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        mw (fn [extra] (let [mw (merge {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})} extra)]
+                         (assoc mw :subclass-index (m/make-subclass-index mw))))
+        forms (fn [extra n]
+                (w/with-world world
+                  (binding [m/*w* (mw extra) env/*declared* (:classes e)
+                            code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                            decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                    (try (doall (decls/class-forms n)) (catch Throwable t [(str "threw: " t)])))))
+        gn (fn [n] (w/with-world world (binding [m/*w* (mw {})] (m/go-name n))))
+        funcs (fn [f] (set (for [x f :when (and (seq? x) (= 'go/func (first x)))] (str (second x)))))
+        alloc-fn? (fn [s] (boolean (re-find #"_Alloc$" s)))
+        registered (fn [extra n]
+                     (w/with-world world
+                       (binding [m/*w* (mw extra) env/*declared* (:classes e)]
+                         (m/alloc-new? n))))]
+    (check "alloc: the fixture analyzes" (and (seq own) (empty? (:failed world))) (pr-str (:failed world)))
+    (check "alloc: with :alloc?, Bean has its C_Alloc beside its constructor"
+           (and (contains? (funcs (forms {:alloc? true} "al/Bean")) (str (gn "al/Bean") "_Alloc"))
+                (contains? (funcs (forms {:alloc? true} "al/Bean")) (str (gn "al/Bean") "_New_String_I")))
+           (pr-str (funcs (forms {:alloc? true} "al/Bean"))))
+    (check "alloc: C_Alloc is the zero struct (addr (lit Bean)), no constructor run"
+           (some #(and (seq? %) (= 'go/func (first %)) (= (str (gn "al/Bean") "_Alloc") (str (second %)))
+                       (= (list 'addr (list 'lit (symbol (gn "al/Bean")))) (last %)))
+                 (forms {:alloc? true} "al/Bean"))
+           (pr-str (filter #(and (seq? %) (alloc-fn? (str (second %)))) (forms {:alloc? true} "al/Bean"))))
+    (check "alloc: control: without :alloc? (the program never reaches Unsafe.allocateInstance) no class has one"
+           (and (seq (forms {} "al/Bean")) (not-any? alloc-fn? (funcs (forms {} "al/Bean"))))
+           (pr-str (funcs (forms {} "al/Bean"))))
+    (check "alloc: an abstract class and an interface have none"
+           (and (seq (forms {:alloc? true} "al/Shape")) (seq (forms {:alloc? true} "al/Face"))
+                (not (registered {:alloc? true} "al/Shape")) (not (registered {:alloc? true} "al/Face"))
+                (not-any? alloc-fn? (funcs (forms {:alloc? true} "al/Shape")))
+                (not-any? alloc-fn? (funcs (forms {:alloc? true} "al/Face"))))
+           (pr-str [(funcs (forms {:alloc? true} "al/Shape")) (funcs (forms {:alloc? true} "al/Face"))]))
+    (check "alloc: registered (ClassInfo.Alloc) for Bean when instantiated, not when the world's instantiated set lacks it"
+           (and (registered {:alloc? true} "al/Bean") (registered {:alloc? true :inst #{"al/Bean"}} "al/Bean")
+                (not (registered {:alloc? true :inst #{"al/Shape"}} "al/Bean"))
+                (not (registered {:alloc? false} "al/Bean"))))
+    (check "alloc: Alloc is a derived name (ClassInfo.Alloc's C_Alloc): a static field named Alloc is C_Alloc_f"
+           (= "C_Alloc_f" (nm/static-field-name "C" "Alloc")) (nm/static-field-name "C" "Alloc"))))
 
 ;; 2026-11-30 (the Ghidra demo's antlr tool, job 2: "j2g: root class not found: AntlrGradle"): a file of Java's unnamed
 ;; package, which repr/java writes with no in-ns, was dropped by j2g's world without a word. The fixture
@@ -2336,12 +2465,15 @@
   (test-inner-ctor-annotations)
   (test-program-meta)
   (test-reflective-sites)
+  (test-roots-by)
+  (test-roots-by-world)
   (test-properties)
   (test-arch-collisions)
   (test-derived-name-collisions)
   (test-cut-world)
   (test-cut-iface)
   (test-jrt-gaps)
+  (test-alloc)
   (test-unnamed-package)
   (test-inherited-static-accessor)
   (test-forname)
