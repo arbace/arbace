@@ -407,6 +407,48 @@
           ;; the caller's pair: `extractvalue %4, 0` again where ours rebuilt it with insertvalue)
           [blocks agg-sub] (simplify-aggregates blocks outer)
           _ (vswap! vm (fn [m] (into {} (for [[k v] m] [k (get agg-sub v v)]))))
+          ;; queue 600g (slice 37g): simplifyICmpInst's isImpliedByDomCondition: a comparison in a block whose single
+          ;; predecessor branches on the same comparison (the same predicate and operands) is that edge's constant, `true` on
+          ;; the true edge, `false` on the false one: core's inlined bitset_search, `chunk_idx_map[chunk_map_idx]`'s bounds
+          ;; check under its `if chunk_map_idx < chunk_idx_map.len()` (std's IR's unicode lowercase/uppercase::lookup)
+          [blocks dom-sub] (let [defs (into {} (for [b blocks i (insts b) :let [r (res-of i)] :when r] [r (op-of i)]))
+                                 pred-of (into {} (for [b blocks :let [t (op-of (peek (insts b)))]
+                                                        :when (and (= 'br (first t)) (= 5 (count t)) (not= (nth t 3) (nth t 4)))
+                                                        [l v] [[(nth t 3) true] [(nth t 4) false]]]
+                                                    [l [(label b) (nth t 2) v]]))
+                                 pc (preds-of blocks)
+                                 sub (into {} (for [b blocks :let [l (label b) [_ c v] (get pred-of l)]
+                                                    :when (and c (= 1 (get pc l)) (seq? (get defs c)) (= 'icmp (first (get defs c))))
+                                                    i (insts b) :let [r (res-of i)]
+                                                    :when (and r (not= r c) (= 'icmp (opname i)) (= (op-of i) (get defs c)))]
+                                                [r (if v 'true 'false)]))]
+                             [(if (seq sub)
+                                (mapv (fn [b] (subst (block (label b) (remove #(contains? sub (res-of %)) (insts b))) sub)) blocks)
+                                blocks)
+                              sub])
+          _ (when (seq dom-sub) (vswap! vm (fn [m] (into {} (for [[k v] m] [k (get dom-sub v v)])))))
+          ;; ConstantFoldTerminator's constant condition: `br i1 true|false` a branch to its one target, the other target's
+          ;; phis losing this block's incoming value (removePredecessor)
+          blocks (let [dropped (volatile! [])
+                       bs (mapv (fn [b] (let [t (peek (insts b)) o (op-of t)]
+                                          (if (and (= 'br (first o)) (= 5 (count o)) (#{'true 'false} (nth o 2)) (not= (nth o 3) (nth o 4)))
+                                            (let [[keep-l drop-l] (if (= 'true (nth o 2)) [(nth o 3) (nth o 4)] [(nth o 4) (nth o 3)])]
+                                              (vswap! dropped conj [(label b) drop-l])
+                                              (block (label b) (conj (pop (insts b)) (list 'br keep-l))))
+                                            b)))
+                                blocks)]
+                   (reduce (fn [bs [from to]]
+                             (mapv (fn [b] (if (= to (label b))
+                                             (block (label b)
+                                                    (map (fn [i] (if (= 'phi (opname i))
+                                                                   (let [o (op-of i) ins (drop 2 o)
+                                                                         [pre post] (split-with #(not= from (second %)) ins)]
+                                                                     (with-op i (apply list 'phi (second o) (concat pre (rest post)))))
+                                                                   i))
+                                                         (insts b)))
+                                             b))
+                                   bs))
+                           bs @dropped))
           ;; ConstantFoldTerminator: a conditional branch of one target unconditional
           blocks (mapv (fn [b] (let [t (peek (insts b)) o (op-of t)]
                                  (if (and (= 'br (first o)) (= 5 (count o)) (= (nth o 3) (nth o 4)))

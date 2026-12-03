@@ -34,13 +34,37 @@
                :when (and ty a)]
            [ty (:bytes a)]))))
 
+(defn- program-source
+  "queue 600g (slice 36g): the program a record directory NAME holds, test/rust/{synthetic,eval}/NAME.rs, or nil"
+  [nm]
+  (some #(when (.exists (File. ^String %)) %) [(str "test/rust/synthetic/" nm ".rs") (str "test/rust/eval/" nm ".rs")]))
+
+(defn- local-adt
+  "queue 600g (slice 36g): a program-local ADT's type form `(ty TEXT (adt NAME \"DefId(0:N ~ CRATE[..]::PATH)\" []))` as
+  [:adt \"CRATE::PATH\" []] and its crate's name; nil for another form"
+  [tyf]
+  (let [st (when (seq? tyf) (nth tyf 2 nil))]
+    (when (and (seq? st) (= 'adt (first st)) (empty? (nth st 3 nil)))
+      (when-let [[_ krate path] (re-find #"^DefId\(0:\d+ ~ ([^\[]+)\[[0-9a-f]+\]::(.*)\)$" (str (nth st 2)))]
+        [[:adt (str krate "::" path) []] krate]))))
+
 (defn -main [rsi lib crates]
   (binding [mono/*lib-dir* lib mono/*crates* (mono/load-crates crates)]
-    (let [all (distinct (mapcat (fn [^File d] (let [f (File. d (str (.getName d) ".record.edn"))] (when (.exists f) (cases (.getPath f)))))
+    (let [all (distinct (mapcat (fn [^File d] (let [f (File. d (str (.getName d) ".record.edn"))]
+                                                (when (.exists f) (for [[tyf want] (cases (.getPath f))] [tyf want (.getName d)]))))
                                 (sort-by #(.getName ^File %) (filter #(.isDirectory ^File %) (.listFiles (File. ^String rsi))))))
-          res (for [[tyf want] all
-                    :let [t (try (mono/form->ty tyf) (catch Throwable _ nil))
-                          got (when t (mono/type-id-hash t))]]
+          ;; (the first record of each [form bytes], in the records' order, as `distinct` kept them)
+          all (second (reduce (fn [[seen acc] [tyf want nm :as x]] (let [k [tyf want]] (if (seen k) [seen acc] [(conj seen k) (conj acc x)])))
+                              [#{} []] all))
+          res (for [[tyf want nm] all
+                    :let [[lt krate] (local-adt tyf)
+                          src (when lt (program-source nm))
+                          t (or lt (try (mono/form->ty tyf) (catch Throwable _ nil)))
+                          got (when t
+                                (binding [mono/*tid-local* (when (and lt src)
+                                                             {:name krate :root src
+                                                              :id (mono/stable-crate-id krate true [] (:cfg-version mono/*crates*))})]
+                                  (mono/type-id-hash t)))]]
                 [(second tyf) want got])
           eq (filter (fn [[_ w g]] (= w g)) res)
           bad (filter (fn [[_ w g]] (and g (not= w g))) res)
