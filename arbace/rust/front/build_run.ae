@@ -2165,6 +2165,33 @@
                           blk)))
                     bs)))))
 
+(defn- disambiguate-fn-texts
+  "queue 600e (slice 29e): BODIES' function constants whose text names different instances in different bodies, each such text
+  with its instance after it, so the unit's facts by text (core-facts' :callees and :fsyms) keep both: a closure prints
+  `{closure@FILE:L:C}` at every parent argument, so SkipWhile::next's `check::<char, {closure@..}>` is one text at Chars and at
+  Rev<Chars>, and Rev's body called Chars' instance. A text naming one instance is left as rustc's MIR prints it"
+  [bodies]
+  (let [er (fn er [x] (cond (c/region? x) [:re-erased] (vector? x) (mapv er x) :else x))
+        fts (fn fts [x acc]
+              (cond (seq? x) (let [acc (if (and (= 'const (first x)) (string? (second x)))
+                                         (let [t (:tc (meta (nth x 2 nil)))]
+                                           (if (and (vector? t) (= :fndef (first t))) (update acc (second x) (fnil conj #{}) (er t)) acc))
+                                         acc)]
+                               (reduce #(fts %2 %1) acc x))
+                    (or (vector? x) (set? x)) (reduce #(fts %2 %1) acc x)
+                    (map? x) (reduce #(fts %2 %1) acc (vals x))
+                    :else acc))
+        multi (into #{} (for [[txt ts] (reduce #(fts %2 %1) {} bodies) :when (> (count ts) 1)] txt))
+        fix (fn fix [x]
+              (cond (seq? x) (let [y (apply list (map fix x))
+                                   t (when (and (= 'const (first y)) (contains? multi (second y))) (:tc (meta (nth y 2 nil))))
+                                   y (if (and (vector? t) (= :fndef (first t))) (apply list 'const (str (second y) " @" (pr-str (er t))) (drop 2 y)) y)]
+                               (if (meta x) (with-meta y (meta x)) y))
+                    (vector? x) (let [y (mapv fix x)] (if (meta x) (with-meta y (meta x)) y))
+                    (map? x) (let [y (into {} (for [[k v] x] [k (fix v)]))] (if (meta x) (with-meta y (meta x)) y))
+                    :else x))]
+    (if (empty? multi) bodies (mapv #(when % (fix %)) bodies))))
+
 (defn- core-instance
   "A native core body at the instance's ARGS, printed in the program's crate: {:def :args :body :promoted} or nil"
   [entry args]
@@ -4128,6 +4155,14 @@
               ;; rust-l1 (C6): a constant's aggregates laid out by mono, its types' layouts (eval-const-whole)
               unit-variant* (fn [tyf vidx fields] (variant-bytes (in-lib #(mono/type-layout-form n tyf)) vidx fields))
               lay* (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
+              ;; (queue 600e, slice 29e: one text for each instance, disambiguate-fn-texts)
+              [insts inl l2] (let [k1 (count insts) k2 (count inl)
+                                   bs (disambiguate-fn-texts (concat (map #(:body (second %)) insts) (map #(:body (nth % 3)) inl)
+                                                                     (map #(:body (nth % 3)) l2)))
+                                   put (fn [x k b] (if (and (vector? x) (get x k)) (assoc-in x [k :body] b) x))]
+                               [(mapv put insts (repeat 1) (take k1 bs))
+                                (mapv put inl (repeat 3) (take k2 (drop k1 bs)))
+                                (mapv put l2 (repeat 3) (drop (+ k1 k2) bs))])
               cf (in-lib #(mono/core-facts n (concat (for [[d i] insts :when i] {:def d :args [] :name (str "lib " d) :body (:body i)})
                                                      (for [[d args _ i] inl :when i] {:def d :args args :name (inl-name d args) :body (:body i)})
                                                      (for [[d args _ i] l2 :when i] {:def d :args args :name (l2-name d args) :body (:body i)}))))
