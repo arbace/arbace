@@ -3,7 +3,8 @@
 (in-ns 'go.arbace.jrt)
 
 (go/file "system_test.go"
-  :imports [[fmt "fmt"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [testing "testing"] [time "time"]])
+  :imports [[fmt "fmt"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [testing "testing"]
+            [time "time"]])
 
 (go/func gcUntil "gcUntil collects until ok or 50 tries; whether ok.\n" ^bool [^{:tag (func [] [bool])} ok]
   (for [i 0] (< i 50) (inc! i)
@@ -378,3 +379,59 @@ with a /, NullPointerException for null.\n"
     (if (== old nil)
       (System_ClearProperty_String__String (Str "java.library.path"))
       (System_SetProperty_String_String__String (Str "java.library.path") old))))
+
+(go/type finBlock
+  "finBlock is a finalizable Java object whose finalize() says it started, then waits until its release channel is
+closed (the thread \"Finalizer\" held up, so that the objects found unreachable after it stay queued).\n"
+  (struct objectInstance ^{:tag (chan (struct))} release ^{:tag (chan (struct))} started))
+
+(go/method Finalize__V [^{:tag (* finBlock)} f]
+  (select
+    (case (>! (.-started f) (lit (struct))))
+    (default))
+  (<! (.-release f)))
+
+(go/func finBlockDrop "finBlockDrop makes a finalizable finBlock and drops it.\n"
+  [^{:tag (chan (struct))} release ^{:tag (chan (struct))} started]
+  (RegisterFinalizer (addr (lit finBlock :release release :started started))))
+
+(go/func TestVMFinalRefCount
+  "TestVMFinalRefCount: VM.getFinalRefCount counts the objects queued for finalization and not yet taken by the
+thread \"Finalizer\": with that thread held in one finalize(), two more unreachable finalizable objects are counted,
+and none once it is released and they ran.\n"
+  [^{:tag (* testing/T)} t]
+  (let [release (make (chan (struct)))
+        started (make (chan (struct)) 3)]
+    (finBlockDrop release started)
+    (when (not (gcUntil (fn ^bool [] (select (case (<! started) (return true)) (default (return false))))))
+      (.Fatal t "the first finalize() did not start"))
+    (finBlockDrop release started)
+    (finBlockDrop release started)
+    (when (not (gcUntil (fn ^bool [] (>= (VM_GetFinalRefCount__I) 2))))
+      (.Errorf t "pending with the Finalizer held: %d, want at least 2" (VM_GetFinalRefCount__I)))
+    (close release)
+    (let [ok false]
+      (for [i 0] (and (< i 100) (not ok)) (inc! i)
+        (set! ok (== (VM_GetFinalRefCount__I) 0))
+        (when (not ok) (time/Sleep (* 10 time/Millisecond))))
+      (when (not ok)
+        (.Errorf t "pending after the release: %d, want 0" (VM_GetFinalRefCount__I))))))
+
+(go/func TestVMGeteuidAndCDS
+  "TestVMGeteuidAndCDS: VM.geteuid is the process's effective user ID; CDS.isSingleThreadVM is false (no archive is
+dumped) and CDS.keepAlive keeps its object.\n"
+  [^{:tag (* testing/T)} t]
+  (when (!= (VM_Geteuid__J) (conv int64 (syscall/Geteuid)))
+    (.Errorf t "geteuid: %d, want %d" (VM_Geteuid__J) (syscall/Geteuid)))
+  (when (CDS_IsSingleThreadVM__Z)
+    (.Error t "isSingleThreadVM"))
+  (let [x (Str "kept")]
+    (CDS_KeepAlive_O__V x)
+    (.Lock cdsKeepMu)
+    (let [n (len cdsKeepAlive)
+          ^any last nil]
+      (when (> n 0)
+        (set! last (aget cdsKeepAlive (- n 1))))
+      (.Unlock cdsKeepMu)
+      (when (!= last (conv any x))
+        (.Error t "keepAlive: the object is not kept")))))
