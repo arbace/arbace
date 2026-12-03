@@ -27855,3 +27855,12 @@ copy) and core's `<dyn Any + Send>::downcast_ref` at String and &str, are keys a
 key `panic-{impl#0}-payload_as_str` exported in the copy (s36b) and core's `any-{impl#5}-downcast_ref` (s36c): 54 of 54 callees
 equal, all three rows equal. No code change. Merged the main line's ee7276a22 first (3c74fbf86, the fix of 31e's 8f815d11a
 regression: LoopingLookup's T bound to `<?L as FnOnce>::Output` while the closure's signature was deduced from that obligation).
+
+## 2026-12-03 — Slices 41g-42g: std's find_frames drop flag (queue 600g, VM)
+
+The last known std row of abort.rs, std's Context::find_frames, had a fourth drop flag. It was for addr2line's
+find_frames::{opaque#0}, which needs no drop once revealed. Two causes: the nested opaques' definers were not exported, and
+their export overflowed (8f815d11a's binding, fixed by the main line's 3c74fbf86, merged); and lib_export read only the
+crate's own earlier :opaques. core-build.bash 80f64be74 passes every other crate's exported :opaques too. Alternative
+considered: a seen-set in passes' reveal (rustc's OpaqueTypeExpander). It was tried and dropped, because the overflow was
+in typeck's binding, not in reveal. Probe: find_frames equal.

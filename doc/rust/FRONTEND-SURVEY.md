@@ -8268,6 +8268,23 @@ new_lookup and new_complete equal. std's Context::find_frames (re-exported) now 
 merged (b88), its one difference left is an extra 1-byte drop-flag alloca (the drop-flag class), and object's
 SymbolTable::parse is equal.
 
+### Slices 41g-42g: std's Context::find_frames, a drop flag for another crate's opaque type (queue 600g)
+
+Ours had 4 drop flags, rustc 3. rustc's ElaborateDrops builds its move data with a needs_drop filter in the post-analysis
+env. `LookupResult::Load { continuation, .. }`'s continuation is addr2line's find_frames::{opaque#0}, whose hidden type is
+a LoopingLookup over find_function_or_location's and dwarf_and_unit's SimpleLookup of closures. It needs no drop, so rustc
+has no move path for it and no flag. Ours could not reveal it, for two reasons:
+
+- addr2line's find_function_or_location and dwarf_and_unit were not exported (not keys). When exported, they overflowed
+  the stack: 600e's 8f815d11a bound LoopingLookup's T to the closure's own FnOnce::Output. The main line's 3c74fbf86
+  (merged, ee7276a22) skips that binding; with it both export, 14 bodies, none refused.
+- lib_export passed build's needs-drop? only the crate's own earlier export's :opaques (LIB_EXPORT_OPAQUES).
+  core-build 80f64be74 adds every other native-CRATE-items.edn's :opaques beside the output.
+
+Probe b95: std's Context::find_frames equal; 3,344 of 3,348 L2 callees equal (4 refused gimli keys not exported in this
+copy). 40g's three addr2line bodies (map, resume, new_lookup) re-exported on 3c74fbf86 are byte for byte 40g's. Keys: addr2line
+unit-{impl#0}-find_function_or_location and unit-{impl#0}-dwarf_and_unit (600c); std's find_frames (the main line, slice 26).
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

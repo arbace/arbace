@@ -459,6 +459,17 @@ lib_export() {
   # needs-drop? of another module's opaque type (LIB_EXPORT_OPAQUES): ElaborateDrops reveals them, as rustc's post-analysis env
   if [ -s "$out" ]; then grep ':opaques ' "$out" > "$out.opaques" || true; fi
   [ -s "$out.opaques" ] && export LIB_EXPORT_OPAQUES=${LIB_EXPORT_OPAQUES:+$LIB_EXPORT_OPAQUES:}$out.opaques
+  # queue 600g (slice 42g): and the other crates' exports beside it (native-CRATE-items.edn), their opaque types an
+  # [:ext-opaque] of this crate's bodies may name: std's Context::find_frames moves out of addr2line's
+  # find_frames::{opaque#0}, whose hidden type (LoopingLookup over find_function_or_location's and dwarf_and_unit's) needs no
+  # drop, so rustc's move data has no path for it and ElaborateDrops no flag; unrevealed, ours made one
+  local od of; od=$(dirname "$out")
+  for of in "$od"/native-*-items.edn; do
+    [ -s "$of" ] && [ "$of" != "$out" ] || continue
+    grep -a ':opaques ' "$of" > "$out.opaques-$(basename "$of" .edn)" 2>/dev/null || true
+    if [ -s "$out.opaques-$(basename "$of" .edn)" ]; then export LIB_EXPORT_OPAQUES=${LIB_EXPORT_OPAQUES:+$LIB_EXPORT_OPAQUES:}$out.opaques-$(basename "$of" .edn)
+    else rm -f "$out.opaques-$(basename "$of" .edn)"; fi
+  done
   rm -f "$out"
   # queue 443: core's traits' associated constants the bodies name, from core's own sources (std's interface writes none)
   LIB_CORE_DIR=$(core_lib) || return 1; core_modules > /dev/null || return 1
