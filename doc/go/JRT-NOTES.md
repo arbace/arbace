@@ -360,6 +360,13 @@ How they are computed:
 - **Results.** jrt equals `StrictMath` bit for bit. HotSpot's `Math.log`, `pow` and `cbrt`
   intrinsics differ from `StrictMath` by one ulp in 34, 92 and 226 of the tested cases; the
   tests accept that and fail on a larger difference.
+- **Decided (the user, 2026-12-03):** jrt keeps `StrictMath` for `Math`. HotSpot's amd64 stubs
+  (Intel LIBM's, `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` and the rest) are GPLv2
+  only, without the Classpath Exception, and arm64's HotSpot computes other bits again. A
+  program whose output depends on the last bit is a recorded divergence. It is judged against
+  the JDK run with `-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic`, which computes as
+  `StrictMath` does. The first such program is the Ghidra demo's SleighCompile, whose
+  ARM8_le and ARM8m_le `.sla` files are its GJ2.
 - **NaN** results are canonical.
 - **`Math.random`** draws from Go's `math/rand/v2`, not `java.util.Random`'s sequence.
 - **Float `fma`** rounds once, as Java's does.

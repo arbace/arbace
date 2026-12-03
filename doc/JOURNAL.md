@@ -30295,3 +30295,39 @@ JDK's 13 and 3). DecisionNode.getScore's entropy uses `Math.log`, which jrt give
 arguments, enough to break a tie. Shown on the JDK itself: the ARM module's three specs compiled by jdk26u's java with
 `-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic` give byte for byte Arbace's ARM8_le and ARM8m_le (and its default
 the reference's). Matching would mean porting HotSpot's x86 log stub; not a small gap, left to the main session.
+
+## 2026-12-03 — The user's decisions of the morning: Math.log a recorded divergence (GJ2), the key-window batch merged, job 4 tonight
+
+The user's three decisions, each as recommended:
+
+1. **The Ghidra demo's two `.sla` files that depend on `Math.log`'s last bit are a recorded divergence, GJ2.** jrt keeps `Math` as
+   `StrictMath` (doc/go/JRT-NOTES.md, the bullet "Decided"). The alternative was to port HotSpot's amd64 log stub,
+   jdk26u's `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` (Intel and Tencent, 710 lines). That file is GPLv2 only, without the
+   Classpath Exception that covers every JDK file in LICENSE.md. Java SE allows `Math.log` to be one ulp off, and HotSpot on arm64
+   computes other bits again.
+   - In the demo repo (g1i 0fa796a), `bin/ref-g1 sleigh-nolibm` runs the reference again with
+     `-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic -XX:-UsePerfData`. Its output, `ref/sla-jdk26-nolibm.edn`, has 150
+     `.sla`, of which exactly ARM8_le and ARM8m_le differ from `ref/sla-jdk26.edn`.
+   - `bin/run-g1 judge` passes a differing spec as GJ2 when it equals that reference's. Over the clean run of 1199b28bb it finds
+     148 equal and 2 GJ2, and exits 0. Its negative control, ARM8_le's digest altered, fails.
+   - The demo's G1 §13 records job 3: stages (b) and (c), the six jrt gaps, and the clean proof. `results/sla-go.edn` is the
+     clean run's.
+2. **The key-window batch is merged into next now. The essential gate stays after the demo's job 4**, as decided on 2026-12-01. The
+   other choices were a gate now, or holding the branches. The merges, all `--no-ff`:
+   - `mac/jdk-optional-1202` 476358f28 as c3b8a83fc;
+   - `jvm-1202` 41c3e26db as 1c6b97c02;
+   - `jrt-gaps-1202` 1199b28bb as ee7322519, which brings `j2g-split-1202` abd6a6090 and `j2g-scc-1202` 0b44aed35.
+
+   The journal and the agenda conflicted. Both sides were kept, and every line the branches added is present. Light checks on
+   ee7322519 pass: `make check-makefile`, `bin/markers-check`, `test/docs/claude-md-test.bash`, `test/gate/caches-test.bash
+   --coverage`, `bin/crops-score --judge --strict` (0 problems) and `bin/reap`.
+   - The worktrees of j2g-split and j2g-scc are removed, after their night records were copied to the main checkout's
+     `.tmp/goal/night-1202/results/`.
+   - So are the superseded sleighcompile executables and j2g outputs: 45 GB free.
+3. **The demo's job 4 (junitg1) is prepared by day, and its heavy runs start at 19:00 UTC**, the night-shift rule. The other choice was
+   heavy runs today. An agent prepares it on `ghidra-job4-1203`, off ee7322519. It fills, with tests, the ten jrt members that
+   job 3's j2g report listed as unreached; job 4's tests reach more of SoftwareModeling. It also writes the night's script.
+
+A correction to the handoff of 12-03 02:58 (not to this journal): "run-g1 exits 0 though modules fail" was wrong. My own one-off
+wrapper wrote `echo "$(date -u +%FT%TZ) run exit $?"`, and there `$?` is read after the `$(date)` substitution has reset it.
+`bin/run-g1` returns 1 when a module fails, and so does its judge.
