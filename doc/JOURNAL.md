@@ -27750,3 +27750,27 @@ interface holds as `:ctor-value [3]` only, used as a value), find_frames (a 48-b
 lookup bodies keep `MappedLookup<_, L, F>` unresolved, its T bound by `F: FnOnce(L::Output) -> T` alone), object's
 SymbolTable::parse (a block split rustc's CFG merges), drop_glue of DebuggingInformationEntry, mem::swap (the main line's
 bc044c6eb), concat_swizzle x4 and _mm_pause (others').
+
+## 2026-12-03 — Rust C6: slice 25, the eighth merge, find_frames lost to a where clause's binding (queue 600, VM)
+
+What was done: merged the host's H6 fa287e7aa and rust-host-1203b 107a69444, 600c's b3086b031 (32c-34c) and 600e's 9559eaf7b
+(31e); lib-unit keys (4b149fc27). The measure once (600c's exports copied, then `export core --add`), checks.sh once, the
+scoped regression once (type-id-check, inline-test, pack-compare-test, core-essential, essential pass), inline-keys --record
+(0aef527ff, gimli +1).
+
+Numbers: core 937/937 and 344 of 344 (equal by fold 1, exp_u128); alloc 379/379 and 36/36; the other crates all equal; std L2
+6,000/6,003, items 386 of 387; own 10,183 -> 9,695; abort.rs, eval/std.rs, eval/threads.rs 23 -> 513 each (std 509, core 4), the
+other four samples 513 each; the 74 cases 2,075 -> 37,844. 506 equal rows lost, one class: std's find_frames refused (no callee
+for LoopingLookup<.., [:ext-opaque find_function_or_location::{opaque#0} ..]>), 504 of them its subtree's.
+
+The cause, bisected by probes in detached worktrees (8caf95a93, c343e45a1, 57e7a3aeb, HEAD less 8f815d11a, 600g's 296f6e55c):
+addr2line's export of find_function_or_location overflows the stack in PostAnalysisNormalize since 8f815d11a (600e, typeck: an
+impl parameter bound by its where clause's projection), which bound LoopingLookup's T to `<?L as FnOnce>::Output` while the
+closure's signature is deduced from that obligation. 3c74fbf86 (typeck.ae) skips that binding for a callable's FnOnce::Output
+while the callable is unknown: the body's export equals 8caf95a93's byte for byte, gimli's next_row and next_instruction equal
+8f815d11a's. The own read-back's "1 defines differ" is exp_u128, spliced as equal by fold and read back plainly.
+
+Why: the coordinator's slice 25. Alternatives considered: reverting 8f815d11a (loses gimli's LineInstruction::parse, 600e's
+31e); an occurs check on the binding (does not catch it, the cycle is through the closure's deduction); skipping every
+projection whose self type is unknown (loses gimli's case, whose R is a variable at the path too); rerunning the measure with
+the fix (two hours; slice 26's exports carry it).
