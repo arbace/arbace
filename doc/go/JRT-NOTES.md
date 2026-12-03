@@ -4485,3 +4485,13 @@ JDK run without JLine: **null unless standard input and standard output are both
   run by `test/jrt/g4/check` as `console-null` (stdin and stdout redirected: `System.console() == null`, the same answer twice) and
   `console-tty` (under `script(1)`, both a pseudo-terminal: a console with a writer, a reader, a charset, `printf`, `format` and `flush`
   working), both passing on jdk26u's JDK (`--jdk`) as the reference. `bin/jrt-convert update` wrote jdk/ with the new classes (6 forms files added, java/io.ae and HostFiles.ae changed, 4272 of 4280 equal to the committed forms), read by the 12-01 javac tool javac-9ca3867c (next 7ee3e80f4: see the journal, 2026-12-03).
+
+## As built: IBM-Thai in the extended charsets (jrt-1203, 2026-12-03)
+
+The rule for jrt's extended charsets (jdk.charsets' charsets the Go build holds: `sun.nio.cs.ext.ExtendedCharsets` in overlay/jdk/java.base, 86e39a3fd) widened
+by the user on 2026-12-03 from "the charsets jdk26u's tests name" (2026-11-24) to **"those plus the charsets a demo program's own tests name"**. Today that adds
+exactly one: **IBM838**, canonical name `IBM-Thai` (aliases `cp838`, `ibm838`, `ibm-838`, `838`; single-byte; `make/data/charsetmapping/charsets` and `IBM838.map` of
+jdk26u), which Ghidra's `CharDataTypesRenderTest` asks by `Charset.forName("IBM-Thai")`. Generated as the others are: `ext-charset-gensrc` (test/jrt/jrt_sources.ae)
+gains `IBM838`, the extcs step of `bin/jrt-convert`'s generate step makes `sun/nio/cs/ext/IBM838.java` (KIND `gensrc:jdk.charsets`), and `ExtendedCharsets`'
+`NAMES` and `newCharset` name it. Fixture: test/jrt/g4/Charsets.java's IBM-Thai block (name, aliases, Thai text's bytes, the 256 bytes decoded: hash and Thai count),
+equal to jdk26u's JDK's (`test/jrt/g4/check --jdk charsets`).

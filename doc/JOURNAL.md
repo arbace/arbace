@@ -30530,3 +30530,13 @@ files: arbace/classes/analyze.ae (4bd6aaa95: the dynamic var `*method-refusal*`,
 old one), jdk/javac/edge.edn (4ec65baca) and jdk/javac/generated.sha256 (46c900f6a): data, not the reader. arbace/repr/java is unchanged, its hash in
 every provenance file is the same (6d6481637c06, `bin/provenance-check` passes), and the proof by output: all 4272 other forms files came out byte for byte the
 committed ones. The coordinator accepted it on those conditions. `jdk/provenance.edn`'s `:host` is the stale tool's key (`verify` does not compare it, JFS32).
+
+## 2026-12-03 — jrt-1203: the extended charsets' rule widened, IBM-Thai added (the user's decision of 19:35Z)
+
+The user widened jrt's extended-charsets rule (2026-11-24, 86e39a3fd: "the charsets jdk26u's tests name") to "those plus the charsets a demo program's own tests name". Today
+it adds exactly one: IBM838 (canonical name IBM-Thai; aliases cp838, ibm838, ibm-838, 838; sbcs; jdk26u make/data/charsetmapping/charsets and IBM838.map), which
+Ghidra's CharDataTypesRenderTest asks by `Charset.forName("IBM-Thai")` (12 of job 4's 15 remaining failures). Built as the other extended sbcs charsets are (the
+extcs step's generated `IBM838.java`, KIND gensrc:jdk.charsets, `ext-charset-gensrc`; `ExtendedCharsets`' NAMES and newCharset); the alternative of the whole
+jdk.charsets module (every charset of it in the closure) stays rejected, as on 11-24. Fixture test/jrt/g4/Charsets.java (IBM-Thai block:
+name, aliases, Thai text's bytes, 256 bytes decoded) passes on jdk26u's JDK. Step 3's waiting build ticket (heavy-lock 24121) was withdrawn and step 3 re-armed behind the
+update, so that its build holds IBM-Thai.
