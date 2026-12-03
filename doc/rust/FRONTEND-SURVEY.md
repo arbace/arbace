@@ -8731,6 +8731,47 @@ targets). The own tree's read-back "1 defines differ" is exp_u128: spliced as eq
 Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass. inline-keys --record: gimli +1
 (constants-DW_LNE_define_file).
 
+### Slice 26: the ninth merge, the 74 cases' targets, std all equal (queue 600)
+
+On ee7276a22: slice 25 with 600c's 0506c31c0 (35c, 03436351f) and f68455a52 (36c, Decision 600-10: the read-back applies the
+fold, 464f90ac3), 600e's 43add95c0 (32e-35e, 47c2e47b5) and d577db4f2 (36e's journal, 091584c0f), 600g's 296f6e55c (40g,
+48e14c143) and 75aba75a5 (41g-42g: an export reads the other crates' exported opaque types, a58c9d88d); `lib-unit targets
+--record` over the 74 cases (decision 600-9, e8ea8f1e9: core 1,179 -> 1,482, alloc 407 -> 490, std 6,840 -> 6,845, libc 0 -> 1,
+panic_abort 0 -> 2). The measure (s26/go.sh, then go4.sh after 75aba75a5): core's export 600c's by copy (2,026 bodies, with 33e-36e's
+21 keys) and `export core --add`; alloc's 600c's; the backtrace crates', hashbrown's, libc's, panic_abort's and std's exported here
+at the merged head (std again after 75aba75a5, with 36e's payload_as_str).
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 1,137 of 1,140 (3 refused: FlattenCompat::iter_try_fold's nested `flatten`, 600c's e0c76f12e, slice 27) | 344 of 344, 343 equal and equal by fold 1 |
+| alloc | 455 of 455 | 36 of 36 |
+| rustc_demangle, gimli, addr2line, miniz_oxide, object, adler2, hashbrown, libc, panic_abort | all | all |
+| std | 6,511 of 6,511 | 387 of 387 (find_frames equal) |
+
+| the refreshed tree | slice 24 | slice 25 | slice 26 |
+|---|---|---|---|
+| own defines | 10,183 | 9,695 | 10,481 (read back equal, equal by fold 1) |
+| abort.rs rustc's of 8,935 | 23 | 513 | 1 (std's rust_eh_personality) |
+| eval/std.rs, eval/threads.rs | 23, 23 | 513, 513 | 1, 1 |
+| eval/intrinsics.rs, panics.rs, unwind.rs, vectors.rs | 23 each | 513 each | 1 each |
+| own-std, the 74 cases' rustc's | 2,075 | 37,844 | 116 (73 cases 1 each; strings.rs 44: core 43, std 1) |
+
+No equal row of slice 24 was lost (std 6,876 -> 6,898, core 1,279 and alloc 415 all kept). The last std row,
+`rust_eh_personality` (#[no_mangle]), is not built: `lib-unit keys std` (the build's definitions) names
+rust_eh_personality_impl alone, the wrapper's key sys-personality-gcc-rust_eh_personality only in the committed list the export
+reads; built alone (probe ehp) it is equal. strings.rs' 43 core rows are the FlattenCompat class.
+
+The exports' byte-for-byte check against slice 24's (s25/bak, by body key; s26/cmp-s24.txt): memchr and adler2 the same; core 1,942
+the same and 84 new (the new keys); addr2line 3 changed, lookup's map, MappedLookup::resume and LoopingLookup::new_lookup (600g's
+fd9f6c420, as its message says); object 103 and rustc_demangle 84 changed by `:line` alone, gimli 320 changed, 319 by `:line` and
+`:anon` region numbers alone and next_instruction (600e's 8f815d11a: LineInstruction::<R, <R as Reader>::Offset>::parse), 6 new (the
+keys of 4b149fc27 and 0aef527ff). By the keys' exports at 8caf95a93, c343e45a1, 2811a24c3 and the head (s26/bis), the `:line`
+differences are already in 8caf95a93's (slice 24's copies were exported by older code) and the `:anon` numbers depend on the
+export's key set (a key subset's export and the whole crate's differ by them alone); between 8caf95a93 and the head only
+next_instruction changes. Nothing unexplained. find_function_or_location, dwarf_and_unit and gimli's five keys export without
+overflow. Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass. inline-keys --record: core
++21, std +1 (9e00fdba7).
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,

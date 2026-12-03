@@ -27864,3 +27864,23 @@ their export overflowed (8f815d11a's binding, fixed by the main line's 3c74fbf86
 crate's own earlier :opaques. core-build.bash 80f64be74 passes every other crate's exported :opaques too. Alternative
 considered: a seen-set in passes' reveal (rustc's OpaqueTypeExpander). It was tried and dropped, because the overflow was
 in typeck's binding, not in reveal. Probe: find_frames equal.
+
+## 2026-12-03 — Rust C6: slice 26, the ninth merge, the 74 cases' targets, std all equal (queue 600, VM)
+
+What was done: merged 600c's 0506c31c0 and f68455a52, 600e's 43add95c0 and d577db4f2, 600g's 296f6e55c and 75aba75a5; `lib-unit
+targets --record` (e8ea8f1e9); the backtrace crates exported at the merged head and compared with slice 24's body by body, the
+changes bisected by key exports at 8caf95a93, c343e45a1 and 2811a24c3; core's export 600c's by copy, then `export core --add`; the
+measure once (std's export and rounds again after 75aba75a5, whose export reads the other crates' opaques), checks.sh once, the
+scoped regression once (all pass), inline-keys --record (9e00fdba7: core +21, std +1).
+
+Numbers: std L2 6,511/6,511, items 387/387; core 1,137/1,140 (3 refused, FlattenCompat's nested flatten) and 344/344 (equal by fold 1);
+alloc 455/455, 36/36; the rest all equal. Own 9,695 -> 10,481, read back equal (equal by fold 1). abort.rs, eval/std.rs,
+eval/threads.rs 513 -> 1 each (slice 24: 23), the other four samples 1 each; the 74 cases 37,844 -> 116 (slice 24: 2,075). No row of
+slice 24 lost. The one std row left, rust_eh_personality, is not among the build's definitions (`lib-unit keys std` names its _impl
+alone) and is equal when built alone (probe ehp).
+
+Exports against slice 24's: addr2line's 3 changed bodies are fd9f6c420's, gimli's next_instruction 8f815d11a's; the rest differ by
+`:line` (already at 8caf95a93) or by `:anon` region numbers, which depend on the export's key set. Nothing unexplained.
+
+Why: the coordinator's slice 26. Alternatives considered: my own whole core export at the merged head (stopped for 600c's, made at
+nearly the same code); measuring again with 600c's e0c76f12e (the FlattenCompat class; slice 27, the measure had started).
