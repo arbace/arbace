@@ -27136,3 +27136,28 @@ essential` passed (340 s), `core-essential` passed (270 s).
 Alternatives considered: building StateTransform for the coroutines and the upcast's vtable slots (each a pass of its own, beyond
 the part); taking the "pipeline failed" class (5, the smaller; cfg-expr.rs's fragment-aware cfg left); making the probe's
 RF_CORE_ATTRS=none results the measure (they differ from the real build's, var-defined-after-early-return.rs's reason among them).
+## 2026-12-03 — Beside H6: the other not-own cases of the 76 (queue 600, main host)
+
+What was done: on `rust-host-1203b` after H5's 609f983e9 (doc/rust/RUST-NOTES.md, "Beside H6"), H5's 11 programs of the 76 not
+built own, less H6's topics (trait upcasting, coroutines' StateTransform), each diagnosed and fixed in the front end, one commit a
+shared file. d6b5c68c9 (resolve.ae: a fn pointer type's parameters resolve their types alone, late.rs' resolve_fn_signature;
+`fn(s: S)` bound `s`), 926180887 (mono.ae: the collector walks the mono-reachable blocks as rustc's MirUsedCollector over
+Body::reachable_blocks_in_mono, so `if true { return }`'s dead tail collects nothing; a foreign function is no mono item;
+BUILD_TRACE names the unnamed), e52177ac2 (expand_derive.ae: cfg-pred reads an expr/meta/path/literal fragment through its
+invisible group, as rustc_attr_parsing), 413288d24 (typeck.ae: an associated item's traits in scope subtraits first,
+supertrait_item_shadowing's collapse_candidates_to_subtrait_pick), 09bbaf750 (build_run.ae: a generic impl's associated constant
+instantiated at the impl's arguments and evaluated; "no body for" names the cause). macros/cfg-expr.rs,
+liveness/var-defined-after-early-return.rs, abi/abi-sysv64-arg-passing.rs and supertrait-shadowing/assoc-const.rs build own; the
+first three and assoc-const pass own, abi-sysv64 keeps its `:ci-param-width` class.
+
+Results (H3's pack and pins as H5, restored after; no --record): core-attrs 24 min 29 s, 10,399 functions; the 76: built own
+65 -> 69, pass 70 (68 own, 2 pack; the four passed on the pack before); the 87: pass 77; not own 7 (codegen refused 4: two
+coroutines and the upcast, H6's, and va_arg; record body 2: libc's names, TypeId's hash; pipeline failed 1: async drop).
+synthetic 67 of 67 own 67, samples 6 of 6 own 5: H5's. `bin/rust-front essential` and `core-essential` passed; essential's first
+run failed on a `records/stage/` copied from H5's worktree (its `@ROOT@` put back as that worktree's root), passed once removed.
+
+Alternatives considered: valid.rs's va_arg (typeck's VaList::next_arg, codegen's va_arg and the C lowering's `va_start` without a
+named parameter, arbace/cpp/lower.ae and ci: another crop's files); async-drop-box.rs (async drop's glue over coroutines, after
+H6's StateTransform); rfc-1014.rs and const-typeid-of-rpass.rs (std's and core's export, left as the brief says); taking the
+collector's reachability from codegen's own walk at codegen time instead of the collector (rustc decides it in the collector, and
+the dead callee must not become an item at all).
