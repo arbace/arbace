@@ -1338,10 +1338,21 @@
   definition's literal expression as collect evaluates it) as CTFE's scalar `(scalar BITS SIZE)`, the value wrapped to its type;
   nil for another constant"
   [d]
-  (when-let [{:keys [ty value]} (get (:consts (extra-iface-files)) d)]
-    (when (and (integer? value) (seq? ty) (= 'prim (first ty)))
+  (when-let [{:keys [ty value ctor-value]} (get (:consts (extra-iface-files)) d)]
+    (cond
+      (and (integer? value) (seq? ty) (= 'prim (first ty)))
       (when-let [b (get prim-bits (second ty))]
-        (list 'scalar (mod (bigint value) (reduce * 1N (repeat b 2N))) (quot b 8))))))
+        (list 'scalar (mod (bigint value) (reduce * 1N (repeat b 2N))) (quot b 8)))
+      ;; queue 600c (slice 35c): a newtype's constant used as a value (gimli's `constants::DW_LNE_define_file`, `DwLne(3)`: the
+      ;; interface's :ctor-value [3]): its one integer field's value, a scalar of the type's layout
+      (and (= 1 (count ctor-value)) (integer? (first ctor-value)) *type-layout*)
+      (let [t (try (c/sty->ty ty) (catch Throwable _ nil))
+            l (when (vector? t) (try (*type-layout* t) (catch Throwable _ nil)))
+            n (:size l)]
+        ;; (the newtype's layout its field's: a scalar of 1, 2, 4, 8 or 16 bytes, whatever form its abi takes here)
+        (when (and (integer? n) (#{1 2 4 8 16} (long n))
+                   (not (and (sequential? (:abi l)) (#{'memory :memory 'pair :pair} (first (:abi l))))))
+          (list 'scalar (mod (bigint (first ctor-value)) (reduce * 1N (repeat (* 8 n) 2N))) n))))))
 
 (defn- incoherent-inherent?
   "queue 600 H4: an inherent impl P (facts M) of another crate's ADT (alloc's `alloc::io::error::{impl#0}` of
