@@ -1508,7 +1508,9 @@
                         (let [tag (:tag vr) tf (:tag-field vr)]
                           (when (:uninhabited (nth (:vs vr) v)) (unsupported "uninhabited variant"))
                           (case (:kind (:enc vr))
-                            :direct [tf {:ty (:imm tag) :v (let [d (nth (:discrs dly) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
+                            ;; (queue 600 H6: a coroutine's layout lists no discriminants: its variant's index is its discriminant,
+                            ;; CoroutineArgs::discriminant_for_variant: UNRESUMED 0, RETURNED 1, POISONED 2, Suspend<i> 3 + i)
+                            :direct [tf {:ty (:imm tag) :v (let [d (if-let [ds (:discrs dly)] (nth ds v) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
                             :niche (let [{:keys [untagged start niche-start]} (:enc vr)]
                                      (when-not (= v untagged)
                                        (let [mask (.subtract (.pow (java.math.BigInteger/valueOf 2) (:bits tag)) java.math.BigInteger/ONE)
@@ -1559,10 +1561,11 @@
                              off (nth (:offsets (:ly pl)) tf)
                              tl {:kind :scalar :scalar tag :size (:size tag) :align (:size tag)}]
                          (store-val! bb {:ptr (gep! bb (:ptr pl) off) :align (restrict-align (:align pl) off) :ly tl} imm))))
-        aggregate-into! (fn [bb pl ops variant]
+        aggregate-into! (fn [bb pl ops variant & [prefix?]]
                           (let [ly (:ly pl)
                                 vr (:variants ly)
-                                offs (if (= :multiple (:kind vr)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
+                                ;; (queue 600 H6: a coroutine's upvars are its layout's prefix fields, not its variant's)
+                                offs (if (and (= :multiple (:kind vr)) (not prefix?)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
                             (if (:array ly)
                               (let [el (layout lt (second (ty-struct (:ty ly))))]
                                 (doseq [[i o] (map-indexed vector ops)]
@@ -1725,6 +1728,21 @@
                                    (when-not (get-in @gl [:decls sy]) (declare! gl sy 'void []))
                                    {:ty "ptr" :v sy})
                                  (unsupported "reified function without a symbol"))
+                               ;; queue 600 H6: trait upcasting (unsized_info between trait objects of different principals): the
+                               ;; front's supertrait_vtable_slot, :same the old metadata, else the target's vtable loaded from that
+                               ;; slot of the source's (VirtualIndex::get_usize's load at slot x 8)
+                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (some #{:upcast} r))
+                               (let [v (operand! bb o)
+                                     slot (second (drop-while #(not= :upcast %) r))
+                                     [dp vp] (or (:pair v) (unsupported "an upcast of an operand that is not a pair"))]
+                                 (if (= :same slot)
+                                   v
+                                   (let [g (fresh!) nv (fresh!)]
+                                     (if (zero? (long slot))
+                                       (emit! bb (list '= nv (list 'load 'ptr ['ptr (:v vp)] :align 8)))
+                                       (do (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v vp)] ['i64 (* 8 (long slot))])))
+                                           (emit! bb (list '= nv (list 'load 'ptr ['ptr g] :align 8)))))
+                                     {:pair [dp {:ty "ptr" :v nv}]})))
                                ;; RF13: a trait object to the same trait object (a coercion of its lifetime: rustc's unsize_ptr
                                ;; keeps the old metadata when the principal is the same); RIND5: also when only auto traits are
                                ;; dropped (`&dyn Any + Send` to `&dyn Any`: the principal's vtable serves both)
@@ -1929,7 +1947,7 @@
                                         (when-not (zst? dly)
                                           (let [pl (place-of! bb p)]
                                             (when-not (const-aggregate! bb pl kind ops variant)
-                                              (aggregate-into! bb pl ops variant))
+                                              (aggregate-into! bb pl ops variant (= "coroutine" (name (first kind)))))
                                             ;; queue 600e (slice 17e): in memory, a variant a Variants::Single layout lacks (its
                                             ;; fields uninhabited: ControlFlow::Break of Result<Infallible, !>, Result<T, !>::branch's
                                             ;; Err arm into its sret): codegen_set_discr's UninhabitedVariantError after the fields,

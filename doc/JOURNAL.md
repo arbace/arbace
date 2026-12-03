@@ -27165,43 +27165,6 @@ abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
 
 ## 2026-12-02 — Rust C6: slice 22, the tree after the fifth merge; __rust_try and gimli::mmap own (queue 600, VM)
 
-
-## 2026-12-02 — the slice 21 merge, abort.rs's census, a variant's namespace, slice 23e (queue 600e, VM)
-
-Merged 04aa75d83. Timespec::to_timespec and sleep differed because this worktree's `.tmp/rust-front/std/deps` interfaces were
-stale (11-24): with the main line's regenerated copy both are equal (probe ts). That also accounts for 22e's two lost rows,
-which I had put down to the libc cache. mono.ae: a variant's def key is in the type namespace with the disambiguator after the
-enum's type parameters of its name (rustc's DefPathData::TypeNs); gimli's Either::B constructor and its users are equal. The
-census of abort.rs's 82 std rows (slice 21's own tree) against this slice's one std compare: 13 equal, 32 differ, 14 refused,
-23 without a row; Timespec and sleep become equal with the deps refresh. No own recompute, as the coordinator asked: the main
-line's next measure gives the closure's numbers.
-
-## 2026-12-02 — std's refused L2 rows and signal_handler, slice 24e (queue 600e, VM)
-
-Merged the main line's slice 22 head (3334315d3). inline.ae: through-invoke's split blocks named uniquely; two result-less
-unwinding calls of one inlined body shared the name `%.noexc` and the return block's removal by label dropped the other,
-losing an inlined mem::zeroed's assume_init (signal_handler's sigaction never initialized; equal now, probe sh2; found by
-replaying inline-module on the two inline bodies in the REPL). The refused rows: into_box and TypeId::eq equal after the
-merge; libc's timespec Default and `_mm_pause` not exported (libc has no export; core's export cannot find the vendored
-stdarch body); next_row's gimli inline key (600c); concat_swizzle's index CTFE worked out to the export's blocker, the trait's
-const parameter N inside a trait default method's inline const exported as an inference variable (`:const`), kept as a patch,
-not committed. Alternatives considered: filling the inference variables from the instance's arguments at codegen (it fixed
-`Self::INDEX`'s arguments but not the bare `N`); left for a typeck fix and core's export.
-
-## 2026-12-02 — concat_swizzle's shuffle index, slice 25e (queue 600e, VM)
-
-typeck.ae: a parameter's associated constant under its environment's clause takes the clause's trait arguments (`Self::INDEX`
-in Swizzle<N>'s provided method), where fresh variables unbound by the probe's rollback had left `[usize; ?]`; build_run.ae: the
-simd_shuffle index's CTFE at the instance (24e's patch, its uninit/bytes branch fixed). The four concat_swizzle rows are equal
-by probe on a copy of q572's caches, with concat_swizzle, its {constant#0} and Resize's INDEX::{constant#1} exported by `export
-core --add` locally. First tried: the trait's identity arguments in typeck's Trait-scope branch, which that path never reaches
-(reverted); filling the inference variables from the instance's arguments at codegen (it covered `Self::INDEX` but not the
-array's length; kept in build_run as the fallback for a body exported before the typeck fix). 600c's core cache needs those
-three bodies.
-
-
-## 2026-12-02 — Slice 27g: a body's pattern type has a layout; ForceInline of sign_lpad (queue 600g, VM)
-
 What was done: merged 600c's c6fcd8b89 (27c, then 28c instead of febdd3f95), the host's 3828c05a4 (rust-host-1202b, containing
 1202), 600g's e236d385a and 08dca8750, and 600e's 5b54792ab, each checked (fix commits reverse-apply, shared files balanced;
 ff964e39e's slice drop not taken, 600e's fdebb7772 kept; b77041f89 earlier). Journals rebuilt by heading. Keys recorded for each
@@ -27467,19 +27430,6 @@ rustc's. Survey "Slice 36g".
 
 ## 2026-12-03 — Slice 37g: core's unicode lookups (queue 600g, VM)
 
-
-## 2026-12-02 — the slice 21 merge, abort.rs's census, a variant's namespace, slice 23e (queue 600e, VM)
-
-Merged 04aa75d83. Timespec::to_timespec and sleep differed because this worktree's `.tmp/rust-front/std/deps` interfaces were
-stale (11-24): with the main line's regenerated copy both are equal (probe ts). That also accounts for 22e's two lost rows,
-which I had put down to the libc cache. mono.ae: a variant's def key is in the type namespace with the disambiguator after the
-enum's type parameters of its name (rustc's DefPathData::TypeNs); gimli's Either::B constructor and its users are equal. The
-census of abort.rs's 82 std rows (slice 21's own tree) against this slice's one std compare: 13 equal, 32 differ, 14 refused,
-23 without a row; Timespec and sleep become equal with the deps refresh. No own recompute, as the coordinator asked: the main
-line's next measure gives the closure's numbers.
-
-## 2026-12-02 — std's refused L2 rows and signal_handler, slice 24e (queue 600e, VM)
-
 The dominated bounds check and a constant branch in core's inlined bitset_search are removed by LLVM's inliner, not by a
 MIR pass: isImpliedByDomCondition on the clone, then ConstantFoldTerminator. inline.ae 3e7f7226a ports both into
 clone-prune. Alternative considered: GVN or a range analysis at the MIR level. It was not taken because rustc's MIR for the
@@ -27599,6 +27549,7 @@ Sources:
 
 No gate.
 
+
 ## 2026-12-03 — slice 31e: abort.rs's slice-23 std rows on 600g's aad833483 (queue 600e, VM)
 
 Base: aad833483 merged onto fe01a76dd; caches a copy of q572's s23 lib-unit cache (`.tmp/q600e/lu-31`), core's and alloc's
@@ -27682,6 +27633,78 @@ Why: the coordinator's slice 31c and its later additions.
 
 No gate.
 
+## 2026-12-03 — Rust C6: slice 24, the keys over the 74 cases, the seventh merge (queue 600, VM)
+
+What was done: merged aad833483 (600g's prepared merge of the host's H5, 600g's, 600e's and 600c's slices; its four reverse-apply
+exceptions explained in 600g's report) and 600c's 35cfef6b5 (31c); census keys over the 74 cases (LIB_UNIT_CASES); bc044c6eb
+(codegen.ae): typed_swap_nonoverlapping of a scalar pair as rustc's typed_place_swap (probe u5: 4,917 callees, all 7 swap instances
+equal, none lost). The measure once on 600c's core, alloc, gimli, object and rustc_demangle exports by copy, checks.sh once,
+inline-keys --record, the scoped regression once beside phase 3.
+
+Numbers: std L2 6,490/6,494, items 386 of 387; core 937/937 and 342/344; alloc, the backtrace crates, hashbrown, libc and
+panic_abort all equal; own 10,108 -> 10,183; abort.rs 23 -> 23, eval/std.rs 23, eval/threads.rs 23, the other four samples 23 each;
+the 74 cases 2,220 -> 2,075. Seven equal rows lost, one class: SliceContains' {impl#18}::slice_contains not exported by the copied
+core export, whose key the committed list holds, and the rounds' --add runs only on a new key; seven others gained. Regression:
+pack-compare-test, inline-test, type-id-check, essential, core-essential pass.
+
+Why: the coordinator's slice 24. Alternatives considered: rebuilding std after an `export core --add` to recover the seven rows
+(another hour and a half of rounds and compare; left to slice 25, which re-copies the exports anyway).
+
+## 2026-12-03 — H6: trait upcasting's vtable slots, coroutines diagnosed (queue 600 H6, main host)
+
+What was done: on `rust-host-1202c` after H5's 609f983e9 (doc/rust/RUST-NOTES.md, "H6"). 600c's slice 27c nested supertrait
+vtable cherry-picked first (36f0ad4f2 mono.ae from fd50ee4f4, aa74d2f97 build_run.ae from 2e56147e8). Trait upcasting, one commit
+per file: c1951e2c2 (typeck.ae: the TraitUpcasting candidate, the target principal a supertrait of the source's at its arguments),
+2ff23b316 (mono.ae: vtable-entries walked by trait ref at the principal's arguments, as rustc_trait_selection's
+prepare_vtable_segments, so `dyn Foo<bool>` with `Foo<T>: Bar<i32> + Bar<T>` has both Bar segments; a generic supertrait's
+TraitVPtr and methods at its own arguments; supertrait_vtable_slot; dyn-upcasts in program-facts' `:vtables`), 5cbfccec1
+(build_run.ae: an upcast carries `[:upcast SLOT]`), 7b3e7d79a (codegen.ae: unsized_info's load of the target's vtable from the
+source's slot). correct-supertrait-substitution.rs builds own and passes. Coroutines: 9f7ffc064 (codegen.ae: a coroutine's
+aggregate, discriminant = variant index, upvars in the prefix; the "Zero length BigInteger" refusal gone), then the diagnosis of
+what own builds need, layer by layer (lower, typeck, build, StateTransform with its dataflows and drop shim, mono's coroutine
+layout and resolution, rsdump's printing of coroutine types), written in RUST-NOTES.md.
+
+Results (9f7ffc064, H3's pack and pins as H5, restored after; no --record): core-attrs 23 min 47 s; the 76: built own 65 -> 66,
+pass 70 -> 71 (every own program passes); the 87: pass 77 -> 78; not own 10 (pipeline failed 4, record body 3, local instance
+not collected 2, codegen refused 1). synthetic 67 of 67 own 67, samples 6 of 6 own 5: H5's. `bin/rust-front essential` and
+`core-essential` passed.
+
+Alternatives considered: computing the upcast's slot in codegen from the printed types (codegen knows no traits; the front's
+facts carry it, as the vtables do); replacing the walk by def with the walk by trait ref everywhere (kept by def where no
+arguments are known, as a virtual call's slot by method, so nothing else moves); porting StateTransform within the part (the
+front has no coroutines before it: lower, typeck and build come first, a line of its own).
+
+## 2026-12-03 — Beside H6: the other not-own cases of the 76 (queue 600, main host)
+
+What was done: on `rust-host-1203b` after H5's 609f983e9 (doc/rust/RUST-NOTES.md, "Beside H6"), H5's 11 programs of the 76 not
+built own, less H6's topics (trait upcasting, coroutines' StateTransform), each diagnosed and fixed in the front end, one commit a
+shared file. d6b5c68c9 (resolve.ae: a fn pointer type's parameters resolve their types alone, late.rs' resolve_fn_signature;
+`fn(s: S)` bound `s`), 926180887 (mono.ae: the collector walks the mono-reachable blocks as rustc's MirUsedCollector over
+Body::reachable_blocks_in_mono, so `if true { return }`'s dead tail collects nothing; a foreign function is no mono item;
+BUILD_TRACE names the unnamed), e52177ac2 (expand_derive.ae: cfg-pred reads an expr/meta/path/literal fragment through its
+invisible group, as rustc_attr_parsing), 413288d24 (typeck.ae: an associated item's traits in scope subtraits first,
+supertrait_item_shadowing's collapse_candidates_to_subtrait_pick), 09bbaf750 (build_run.ae: a generic impl's associated constant
+instantiated at the impl's arguments and evaluated; "no body for" names the cause). macros/cfg-expr.rs,
+liveness/var-defined-after-early-return.rs, abi/abi-sysv64-arg-passing.rs and supertrait-shadowing/assoc-const.rs build own; the
+first three and assoc-const pass own, abi-sysv64 keeps its `:ci-param-width` class.
+
+Results (H3's pack and pins as H5, restored after; no --record): core-attrs 24 min 29 s, 10,399 functions; the 76: built own
+65 -> 69, pass 70 (68 own, 2 pack; the four passed on the pack before); the 87: pass 77; not own 7 (codegen refused 4: two
+coroutines and the upcast, H6's, and va_arg; record body 2: libc's names, TypeId's hash; pipeline failed 1: async drop).
+synthetic 67 of 67 own 67, samples 6 of 6 own 5: H5's. `bin/rust-front essential` and `core-essential` passed; essential's first
+run failed on a `records/stage/` copied from H5's worktree (its `@ROOT@` put back as that worktree's root), passed once removed.
+
+Alternatives considered: valid.rs's va_arg (typeck's VaList::next_arg, codegen's va_arg and the C lowering's `va_start` without a
+named parameter, arbace/cpp/lower.ae and ci: another crop's files); async-drop-box.rs (async drop's glue over coroutines, after
+H6's StateTransform); rfc-1014.rs and const-typeid-of-rpass.rs (std's and core's export, left as the brief says); taking the
+collector's reachability from codegen's own walk at codegen time instead of the collector (rustc decides it in the collector, and
+the dead callee must not become an item at all).
+
+## 2026-12-03 — Correction to "Beside H6"
+
+The entry's "the first three and assoc-const pass own" means cfg-expr.rs, var-defined-after-early-return.rs and assoc-const.rs:
+those three pass own; abi-sysv64-arg-passing.rs builds own and keeps its `:ci-param-width` class, as the same sentence says.
+
 ## 2026-12-03 — Rust C6: slice 32c, abort.rs's 4 core rows (queue 600c, VM)
 
 What was done:
@@ -27729,6 +27752,36 @@ Why: the coordinator's slice 34c (Decision 600-8 in tasks/ANSWERS.md).
 Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval).
 
 No gate.
+
+## 2026-12-03 — slice 31e: abort.rs's slice-23 std rows on 600g's aad833483 (queue 600e, VM)
+
+Base: aad833483 merged onto fe01a76dd; caches a copy of q572's s23 lib-unit cache (`.tmp/q600e/lu-31`), core's and alloc's
+exports then 600c's 31c ones by copy. Probes of std (defs payload_as_str, elf Object::parse, sys::thread::unix::sleep,
+symbolize::gimli Context::find_frames, the personality pair; L2 targets q572's s23 `lib-unit-std-targets.txt`).
+s31a (the base): of the 19 std rustc rows none of the six named equal; the largest class was gimli's LineRows::next_row
+refused ("an #[inline(always)] callee not built": LineInstructions::next_instruction), whose callees were five more rows
+(LineInstruction::parse, LineProgramHeader::version and standard_opcode_lengths, EndianSlice's two offset_from, and
+Result's from_residual at LineInstruction).
+- `arbace/rust/front/typeck.ae` (probe-assoc-fn): `impl<R, Offset> LineInstruction<R, Offset> where R: Reader<Offset =
+  Offset>` whose `parse` names R alone: the value path `LineInstruction::parse` left Offset an inference variable (the
+  call's text `LineInstruction::<R, _>::parse`, no symbol). An impl parameter only the where clause's projection determines
+  is now unified with that projection, as rustc's obligation does. Then next_row equal (s31b) and parse wanted at
+  `[EndianSlice<LE>, usize]`; gimli's five keys exported in the copy (`read-line-{impl#8}-parse`, `{impl#12}-version`,
+  `{impl#12}-standard_opcode_lengths`, `read-endian_slice-{impl#0}-offset_from`, `{impl#7}-offset_from`).
+- `arbace/rust/front/mono.ae` (unit-callees): type_id_eq, the intrinsic codegen leaves to its fallback body, is an L2 callee
+  (600g's 23g made its callee fact only); core key `intrinsics-type_id_eq` exported in the copy.
+- `arbace/rust/front/lib_unit.ae`: the census maps the weak lang item's `rust_eh_personality` to
+  `std::sys::personality::gcc::rust_eh_personality` and keeps that no-mangle row (key `sys-personality-gcc-rust_eh_personality`).
+- `bin/rust-front`: std's build reads libc's export too (libc's `{impl#86}::default`, timespec's Default, is an #[inline] copy in
+  std's unit); libc's key exported in the copy; it then wanted core's `<i64 as Default>::default` (`default-{impl#14}-default`,
+exported in the copy), then equal (s31e, sleep alone).
+s31c and s31e: equal now offset_from x2, next_row, version, standard_opcode_lengths, from_residual, type_id_eq, rust_eh_personality
+and libc's default (9 of the 19); left: gimli's parse (codegen: `const gimli::constants::DW_LNE_define_file` unevaluated, a newtype constant the gimli
+interface holds as `:ctor-value [3]` only, used as a value), find_frames (a 48-byte local laid out as 1 byte; addr2line's
+lookup bodies keep `MappedLookup<_, L, F>` unresolved, its T bound by `F: FnOnce(L::Output) -> T` alone), object's
+SymbolTable::parse (a block split rustc's CFG merges), drop_glue of DebuggingInformationEntry, mem::swap (the main line's
+bc044c6eb), concat_swizzle x4 and _mm_pause (others').
+
 
 ## 2026-12-03 — slice 32e: object's SymbolTable::parse and DebuggingInformationEntry's drop glue (queue 600e, VM)
 
