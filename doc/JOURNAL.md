@@ -27747,3 +27747,17 @@ split stayed and the glue had no row. Copy lu-31 as in 31e.
 Slice 33e's census (s24's own tree, q572's lib-unit/own, 600g's closures.ae over the four synthetic cases): strings 61, collections 63,
 errors 9, rc-refcell 3 alloc rows, 75 distinct symbols, none in `test/rust/front/lib-unit-alloc-targets.txt` (600f's: abort.rs and the
 six eval cases' closures), all in the targets over the 74 cases (28e's census74); 30e's probe al9 with those had 63 of them equal.
+
+## 2026-12-03 — slice 33e: the L2 targets over the 74 cases (queue 600e, VM; decision 600-9)
+
+The synthetic cases' alloc rows (strings 61, collections 63, errors 9, rc-refcell 3; 75 symbols) were rustc's because no L2 target
+named them: test/rust/front/lib-unit-CRATE-targets.txt is 600f's union of abort.rs's and the six eval cases' closures, written by hand
+from a census TSV. The census already runs over LIB_UNIT_CASES (600g's 0a0fc8246), so `bin/rust-front lib-unit targets [--record]`
+(0fdea435b) writes each unit crate's symbols from the cache's census.tsv, the committed lines kept, `LC_ALL=C sort -u`, into
+$lu/CRATE-targets.txt (`--record`: test/rust/front, the main line's at slice 26; not recorded here). Over 600c's census of the 74
+cases: core 1,179 -> 1,482, alloc 407 -> 490, std 6,840 -> 6,845, libc 0 -> 1, panic_abort 0 -> 2, the backtrace crates and
+hashbrown unchanged. Check, on a copy of 600c's lib-unit cache (`.tmp/q600e/lu-33`), alloc's 36 defs with the 490 targets: 67 of
+the 75 equal, 3 refused "not exported" (core's next_code_point_reverse, Chars::next_back's closure, char::is_ascii) and 5 unreached
+behind them (next_back_unchecked, utf8_is_cont_byte, overflowing_neg and its precondition_check, Iter::next_back); with those three
+core inline keys exported in the copy (`str-validations-next_code_point_reverse`, `str-iter-{impl#2}-next_back-{closure#0}`,
+`char-methods-{impl#0}-is_ascii`): 455 of 455 callees equal, all 75 rows equal.
