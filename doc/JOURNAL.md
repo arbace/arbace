@@ -27553,6 +27553,19 @@ rotate_left fallback call then needed its instance's symbol: mono bcbd2d810 and 
 compare so that program builds keep the inline fshl. Probes: the two lookups equal; the 64 core items and 546 std L2
 callees unchanged. Survey "Slice 37g".
 
+## 2026-12-03 — slice 30e: core's export of SkipWhile::next's `check` (queue 600e, VM)
+
+Merged 600g's fd4235634 (37g) first. `arbace/rust/front/core_check.ae`, ty->sty's `:opaque` arm, refused an opaque type in any
+signature with late-bound lifetimes (`(zero? late)`), so `fn check<'a, T>(flag: &'a mut bool, pred: &'a mut impl FnMut(&T) ->
+bool) -> impl FnMut(&T) -> bool + 'a` inside SkipWhile::next had no `:fns` fact and no export. Core's and alloc's now write it
+as std's form already allows: the opaque's arguments the generics at their identity, the captured early lifetimes, then the
+signature's late ones (`'^#N`). Alternative considered: keeping the refusal and relying on 29e's mono fallback for the symbol
+alone; that leaves the body unexported. In the copy lu-24 the core inline keys `iter-adapters-skip_while-{impl#2}-next-check`,
+`..-next-check-{closure#0}`, `iter-adapters-skip_while-{impl#0}-new` and `iter-adapters-rev-{impl#1}-find` were added and
+exported (`export core --add`: 5 bodies, with the pending `_mm_pause`). Probe al9 (alloc, the 74 cases' targets): 443 of 445
+callees equal, 0 differ; al8's 6 refused rows all equal, 7 new rows equal; 2 new refused, "not exported":
+`str::iter::{impl#2}::next_back` (Chars) and `char::methods::{impl#0}::is_case_ignorable`. Of the 83 alloc rows of 28e, 72 equal.
+
 ## 2026-12-02 — Rust C6: slice 30c, the drop-flag family's causes (queue 600c, VM)
 
 What was done:
