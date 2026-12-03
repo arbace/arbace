@@ -1702,6 +1702,21 @@
                                    (when-not (get-in @gl [:decls sy]) (declare! gl sy 'void []))
                                    {:ty "ptr" :v sy})
                                  (unsupported "reified function without a symbol"))
+                               ;; queue 600 H6: trait upcasting (unsized_info between trait objects of different principals): the
+                               ;; front's supertrait_vtable_slot, :same the old metadata, else the target's vtable loaded from that
+                               ;; slot of the source's (VirtualIndex::get_usize's load at slot x 8)
+                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (some #{:upcast} r))
+                               (let [v (operand! bb o)
+                                     slot (second (drop-while #(not= :upcast %) r))
+                                     [dp vp] (or (:pair v) (unsupported "an upcast of an operand that is not a pair"))]
+                                 (if (= :same slot)
+                                   v
+                                   (let [g (fresh!) nv (fresh!)]
+                                     (if (zero? (long slot))
+                                       (emit! bb (list '= nv (list 'load 'ptr ['ptr (:v vp)] :align 8)))
+                                       (do (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v vp)] ['i64 (* 8 (long slot))])))
+                                           (emit! bb (list '= nv (list 'load 'ptr ['ptr g] :align 8)))))
+                                     {:pair [dp {:ty "ptr" :v nv}]})))
                                ;; RF13: a trait object to the same trait object (a coercion of its lifetime: rustc's unsize_ptr
                                ;; keeps the old metadata when the principal is the same); RIND5: also when only auto traits are
                                ;; dropped (`&dyn Any + Send` to `&dyn Any`: the principal's vtable serves both)
