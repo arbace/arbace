@@ -27161,3 +27161,7 @@ named parameter, arbace/cpp/lower.ae and ci: another crop's files); async-drop-b
 H6's StateTransform); rfc-1014.rs and const-typeid-of-rpass.rs (std's and core's export, left as the brief says); taking the
 collector's reachability from codegen's own walk at codegen time instead of the collector (rustc decides it in the collector, and
 the dead callee must not become an item at all).
+## 2026-12-03 — Correction to "Beside H6"
+
+The entry's "the first three and assoc-const pass own" means cfg-expr.rs, var-defined-after-early-return.rs and assoc-const.rs:
+those three pass own; abi-sysv64-arg-passing.rs builds own and keeps its `:ci-param-width` class, as the same sentence says.
