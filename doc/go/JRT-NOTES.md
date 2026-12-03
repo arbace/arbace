@@ -4262,3 +4262,28 @@ serialization accessors are j2g's, and an interpreted class's allocation is the 
 (`Compiler$CF$Rt.serialPlan`) with j2g's `cfSerialFor` for the world's part. The design, its table of the JVM's
 services and jrt's answers, the checks and the night's commands: doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built:
 JCS167 (write-ahead)". (4), Clojure's types, is its slice 8.
+
+
+# The Ghidra demo's G4: the jrt verifications (branch `g4-jrt-1203`, 2026-12-03)
+
+G4 (`analyzeHeadless`'s work on Arbace's Go build; the demo's `plan/G4.md`, §6 and §7 step 3) lists five light verifications of
+generic runtime support, A29, A33, A34, A35 and A36. Each is a Java fixture of this repository's own, `test/jrt/g4/`, run by
+`test/jrt/g4/check`: repr/java reads it without javac (`bin/repr-java read --no-javac`) and the Arbace executable (stage 0, the
+interpreter over the runtime's classes, which are jrt's Go and the JDK's Java translated) runs it; `check --jdk` compiles and runs the
+same fixtures on jdk26u's JDK, the reference (each passes there). Seconds each, light. The fixtures judge themselves ("ok" and status
+0), as the jtreg tests of `bin/java-check` do.
+
+## As built: G4's A29, a class-path scanner over real jars
+
+**Present.** `test/jrt/g4/ScanJars.java` does what Ghidra's `ClassJar.scanJar` and log4j's and Reflections' scanners do, over jars on
+disk, and passes on stage 0 unchanged: a jar the program writes (`JarOutputStream` with a manifest, a directory entry, deflated
+classes, a 70,000-byte entry, a stored resource) read back by `new JarFile(File)` (`getName`, `size`, `entries()` in the order written,
+`stream()`, `getEntry` with and without the directory's slash, `getJarEntry`, method and sizes, the inflated and the stored bytes, the
+manifest's main attributes); `java.class.path`'s split into a jar, an absent jar and a directory, and the control that an absent jar
+is the JDK's `NoSuchFileException` and a file that is no zip `ZipException: zip END header not found`; the `jar:` URL over a file URL
+(`JarURLConnection`: entry name, jar file URL, content length, the bytes, `getJarEntry`, `getMainAttributes`, the whole jar's URL with no
+entry, an absent entry `FileNotFoundException`, and a package's entries listed through the connection's `JarFile`); a directory walk
+(`Files.walk`, `File.listFiles`); and a real jar made by the JDK's tools, junit 4.13.2's (389 entries, 730,261 bytes): every entry's
+name equal to `unzip -Z1`'s in order, every entry read through `getInputStream` and its CRC-32 and size checked against the central
+directory. jdk26u restricts the names in a `JarURLConnection`'s "JAR entry not found" message by default
+(`jdk.internal.util.Exceptions`), so the fixture checks its start only. Nothing built.

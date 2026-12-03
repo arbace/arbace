@@ -30374,3 +30374,21 @@ Ghidra (the demo repository /root/arbace-ghidra.git; Ghidra 12.2 pinned, never e
     exact sources are fetched from their original origins, pinned by SHA-256, and proved against the binary jars' classes. The
     other options were alliin's decompilation, the bytecode route A26, and stubs.
   - GY1 (a): G4's program is the thirteen modules, not a release's full set.
+
+## 2026-12-03 — G4's jrt verifications (branch g4-jrt-1203): the harness and A29, the class-path scanner over real jars, present
+
+The Ghidra demo's G4 (`plan/G4.md` §6, §7 step 3) lists five light verifications of generic Java runtime support. Branch g4-jrt-1203,
+off next f8b8d8569, one commit an item; the other agent's g3-jrt-1203 has A23-A25.
+
+How they are tested, the lightest way that proves the code: a Java fixture in `test/jrt/g4/` (package jrtg4, printing "ok"), read by
+`bin/repr-java read --no-javac` (no javac, 2-5 s) and run on stage 0 by `test/java/run.ae` (the interpreter over the runtime's classes:
+jrt's Go forms and the JDK's translated Java, so jrt's natives and the translated library are the ones that run), by
+`test/jrt/g4/check [--jdk] [FIXTURE...]`. With `--jdk` the same sources run on jdk26u's JDK, the reference; every fixture passes there
+first, so a fixture's expectations are the JDK's (two were mine and wrong: the JDK says "Invalid argument" for `setLength` on a
+read-only file and "Prefix string "ab" too short: length must be at least 3"). What stage 0 cannot show (a jrt change not yet in an
+executable; classes the interpreter makes, which have no j2g tables) is checked by jrt's Go tests (`bin/jrt test --package jrt`, under
+the heavy lock) and j2g's unit tests, and said so.
+
+A29: `ScanJars.java` passes on stage 0 unchanged: `JarFile` over a jar the program writes (entries in order, deflated, stored and
+70,000-byte entries, the manifest, directory entries, an absent jar's `NoSuchFileException`, a non-zip's `ZipException`), the `jar:`
+URL's `JarURLConnection`, a directory walk, and junit 4.13.2's real jar (389 entries, every CRC-32 checked). Present; nothing built.
