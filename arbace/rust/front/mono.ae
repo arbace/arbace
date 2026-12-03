@@ -2312,25 +2312,30 @@
     (vec (distinct (map first (#'c/supertraits [tr (c/identity-args (c/generics-of tr))]))))
     (vec (distinct (for [sp (:supertraits (get (:traits c/*std*) tr))] (nth sp 1))))))
 
-(defn vtable-entries
-  "vtable_entries' shape for the trait TR (prepare_vtable_segments: the metadata, then a depth-first walk of the supertraits,
-  each trait's own methods after its supertraits', a vptr where a later supertrait needs its own vtable): [[:drop] [:size]
-  [:align] [:method DEF]... [:vptr DEF]...]"
-  [tr]
+(defn- super-refs
+  "queue 600 H6: a trait ref's [DEF ARGS] (ARGS after Self) direct supertraits as trait refs, explicit_super_predicates_of
+  instantiated at the ref (`Foo<bool>: Bar<i32> + Bar<bool>`), their arguments' regions erased, in order, each once"
+  [[tr targs]]
+  (vec (distinct (for [[d a] (#'c/supertraits [tr (into [[:param 0 "Self"]] targs)])] [d (erase-regions (vec (rest a)))]))))
+
+(defn- vtable-walk
+  "prepare_vtable_segments over nodes (a trait's def, or since queue 600 H6 a trait ref), SUPERS a node's direct supertraits,
+  DEF-OF its trait's def: [[:drop] [:size] [:align] [:method DEF NODE]... [:vptr NODE]...]"
+  [root supers def-of]
   (let [entries (atom [[:drop] [:size] [:align]])
-        visited (atom #{tr})
+        visited (atom #{root})
         own (memoize own-vtable-methods)
         take-unvisited (fn [xs] (loop [xs (seq xs)]
                                   (when xs (if (contains? @visited (first xs)) (recur (next xs)) (do (swap! visited conj (first xs)) [(first xs) (next xs)])))))]
-    (loop [stack [[tr false nil]] emit? false]
+    (loop [stack [[root false nil]] emit? false]
       (let [stack (loop [stack stack]
-                    (if-let [[found more] (take-unvisited (super-defs (first (peek stack))))]
+                    (if-let [[found more] (take-unvisited (supers (first (peek stack))))]
                       (recur (conj stack [found emit? more]))
                       stack))
             r (loop [stack stack emit? emit?]
                 (if-let [[d ev sibs] (peek stack)]
-                  (let [stack (pop stack) ms (own d) has (boolean (seq ms))]
-                    (swap! entries into (map (fn [m] [:method m]) ms))
+                  (let [stack (pop stack) ms (own (def-of d)) has (boolean (seq ms))]
+                    (swap! entries into (map (fn [m] [:method m d]) ms))
                     (when (and ev has) (swap! entries conj [:vptr d]))
                     (let [emit? (or emit? has)]
                       (if-let [[nx more] (take-unvisited sibs)]
@@ -2339,6 +2344,40 @@
                   [:done]))]
         (when (= :continue (first r)) (recur (second r) (nth r 2)))))
     @entries))
+
+(defn vtable-entries
+  "vtable_entries' shape for the trait TR (prepare_vtable_segments: the metadata, then a depth-first walk of the supertraits,
+  each trait's own methods after its supertraits', a vptr where a later supertrait needs its own vtable): [[:drop] [:size]
+  [:align] [:method DEF]... [:vptr DEF]...]; queue 600 H6: at the principal's arguments TARGS (after Self), walked by trait
+  ref, as rustc walks it (`Foo<bool>: Bar<i32> + Bar<bool>` two segments of Bar): [:method DEF SARGS] and [:vptr DEF SARGS],
+  SARGS that trait's arguments after Self"
+  ([tr]
+   (mapv (fn [e] (case (first e) :method [:method (second e)] e)) (vtable-walk tr super-defs identity)))
+  ([tr targs]
+   (mapv (fn [e] (case (first e)
+                   :method (let [[_ m [_ a]] e] [:method m a])
+                   :vptr (let [[_ [d a]] e] [:vptr d a])
+                   e))
+         (vtable-walk [tr (vec targs)] super-refs first))))
+
+(defn supertrait-vtable-slot
+  "queue 600 H6: supertrait_vtable_slot of an upcast from a trait object of principal TR<TARGS> to one of TGT<TGT-ARGS>
+  (codegen's unsized_info between trait objects): the index of the source vtable's TraitVPtr of the target, :same when the
+  target's segment is in the source's walk without one (its prefix, or a trait without methods: the old vtable serves), else
+  refused"
+  [tr targs tgt tgt-args]
+  (let [es (vtable-entries tr targs)
+        t [tgt (erase-regions (vec tgt-args))]
+        i (.indexOf ^java.util.List es [:vptr (first t) (second t)])]
+    (if-not (neg? i)
+      i
+      (if (loop [queue [[tr (erase-regions (vec targs))]] seen #{}]
+            (when-let [r (first queue)]
+              (cond (= r t) true
+                    (contains? seen r) (recur (subvec queue 1) seen)
+                    :else (recur (into (subvec queue 1) (super-refs r)) (conj seen r)))))
+        :same
+        (throw (ex-info "mono: an upcast to a trait that is not a supertrait" {:fact :vtable}))))))
 
 (defn vtable-slot
   "A trait method M's slot in the vtable of a trait object whose principal trait is PRINCIPAL, or nil"
@@ -2860,27 +2899,56 @@
          :when (and c d (= :dyn (first d)) (not= :dyn (first c)) (first (:principal (second d))))]
      [(second src) (second tgt) c (first (:principal (second d))) (vec (second (:principal (second d))))])))
 
+(defn dyn-upcasts
+  "queue 600 H6: a body's unsizing casts between trait objects of different principals (trait upcasting), in the body's
+  order: [[SOURCE-TEXT TARGET-TEXT TRAIT TARGS TARGET-TRAIT TARGET-ARGS] ...], the source a plain local's type"
+  [b]
+  (vec
+   (for [blk (:blocks b) s (:stmts blk)
+         :when (and (seq? s) (= 'assign (first s)))
+         :let [rv (nth s 2 nil)]
+         :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(Unsize"))
+         :let [op (nth rv 2) tgt (nth rv 3)
+               pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))
+               src (when (and (seq? pl) (= 2 (count pl))) (:ty (nth (:locals b) (second pl))))
+               st (:tc (meta src)) tt (:tc (meta tgt))
+               c (when st (pointee (erase-regions st))) d (when tt (pointee (erase-regions tt)))]
+         :when (and c d (= :dyn (first c)) (= :dyn (first d)))
+         :let [ps (:principal (second c)) pt (:principal (second d))]
+         :when (and ps pt (not= [(first ps) (vec (second ps))] [(first pt) (vec (second pt))]))]
+     [(second src) (second tgt) (first ps) (vec (second ps)) (first pt) (vec (second pt))])))
+
 (defn- local-impl-method
-  "The local impl of trait TR for the type C: its associated function named NM, or nil"
-  [c tr nm]
+  "The local impl of trait TR for the type C: its associated function named NM, or nil; queue 600 H6: with SARGS (the trait's
+  arguments after Self), an impl of the trait at those arguments (`impl Bar<i32> for S2`, not `impl Bar<bool> for S2`)"
+  [c tr nm & [sargs]]
   (some (fn [d] (when (str/starts-with? (str (:kind d)) "Impl")
                   (let [[self t] (try (c/impl-header (:id d)) (catch Throwable _ nil))]
-                    (when (and t (= (first t) tr) (= (erase-regions self) c))
+                    (when (and t (= (first t) tr) (= (erase-regions self) c)
+                               (or (empty? sargs) (not= (count sargs) (dec (count (second t))))
+                                   (= sargs (erase-regions (vec (rest (second t)))))))
                       (some #(when (and (= (:id d) (:parent %)) (= "AssocFn" (:kind %)) (= nm (str (second (:data %))))) (:id %)) (c/defs))))))
         (c/defs)))
 
 (defn- method-name [m] (if (number? m) (str (second (:data (c/def-of m)))) (c/path-name m)))
 
+(defn- entries-at
+  "queue 600 H6: vtable-entries at the principal's arguments TARGS when given (by trait ref), else (or when that walk fails)
+  by def"
+  [tr targs]
+  (or (when (some? targs) (try (vtable-entries tr targs) (catch Throwable _ nil))) (vtable-entries tr)))
+
 (defn vtable-methods
-  "RFP44 (a): the local functions C's vtable for TR calls (its local impls' methods; the collector's roots)"
-  [c tr]
-  (keep (fn [[k m]] (when (= :method k) (local-impl-method c (method-trait m) (method-name m)))) (vtable-entries tr)))
+  "RFP44 (a): the local functions C's vtable for TR calls (its local impls' methods; the collector's roots); queue 600 H6: at
+  the principal's arguments TARGS when given"
+  [c tr & [targs]]
+  (keep (fn [[k m sa]] (when (= :method k) (local-impl-method c (method-trait m) (method-name m) sa))) (entries-at tr targs)))
 
 (defn- vtable-instance
   "RF14: a vtable entry's instance, {:def :args}: the method M of the object's principal TR (at TARGS, its arguments after Self)
   for C, resolved (resolve-instance); RF18: a closure's call_once {:def :args :shim :vtable} (its VTableShim), another
   by-value receiver and a supertrait with parameters (but the Fn traits') refused"
-  [c tr targs m]
+  [c tr targs m & [sargs]]
   (let [mt (method-trait m)
         ntr (count (filter #(not= :lifetime (:kind %)) (c/all-params (c/generics-any mt))))
         args (cond (= mt tr) (into [c] targs)
@@ -2888,6 +2956,9 @@
                    ;; RF18 (RFP62 (a)): the Fn traits' supertraits take the object's arguments (`Fn<Args>: FnMut<Args>`,
                    ;; `FnMut<Args>: FnOnce<Args>`)
                    (and (get fn-trait-kind mt) (get fn-trait-kind tr)) (into [c] targs)
+                   ;; queue 600 H6: a supertrait's own arguments (the entry's trait ref, vtable-entries at the principal's
+                   ;; arguments: `Bar<bool>::bar` in `dyn Foo<bool>`'s vtable)
+                   (some? sargs) (into [c] sargs)
                    :else (throw (ex-info "mono: a supertrait's method with arguments in a vtable" {:fact :vtable})))
         [d a shim] (resolve-instance m args)]
     ;; RF18: a closure's FnOnce::call_once (its ClosureOnceShim, by value) is the vtable's VTableShim of call_once at the
@@ -2914,23 +2985,30 @@
   a method that is not a local impl's own function (a default body, std's impls: trait resolution, which mono does not port,
   or a by-value self's vtable shim) refuses it"
   [c tr & [targs]]
-  (let [l (layout-of c)]
+  (let [l (layout-of c)
+        ;; queue 600 H6: the entries by trait ref at the principal's arguments (each supertrait's own arguments: a generic
+        ;; supertrait's vtable pointer and methods), by def when that walk fails
+        ref-es (when (some? targs) (try (vtable-entries tr targs) (catch Throwable _ nil)))]
     {:glue (when (build/needs-drop? c) c)
-     :entries (vec (for [[k m] (vtable-entries tr)]
+     :entries (vec (for [[k m sa] (or ref-es (vtable-entries tr))]
                      (case k
                        :drop (if (build/needs-drop? c) [:fn (instance-symbol {:def (c/lang "drop_glue") :args [c] :shim :drop-glue})] [:null])
                        :size [:usize (long (:size l))]
                        :align [:usize (long (:align l))]
                        ;; queue 600c (slice 27c): a later supertrait's own vtable (TraitVPtr: vtable_allocation of C as that
                        ;; supertrait), for one without parameters of its own (`dyn Error`'s Display after Debug); another refused
-                       :vptr (let [g (if (number? m)
+                       ;; (queue 600 H6: by trait ref, the supertrait's vtable at its own arguments, a generic one's too:
+                       ;; correct-supertrait-substitution.rs's `dyn Foo<bool>`'s Bar<bool>)
+                       :vptr (if ref-es
+                               [:vtable (vtable-alloc c m (vec sa))]
+                             (let [g (if (number? m)
                                        (count (remove #(or (:self %) (= "Self" (str (:name %))) (= :lifetime (:kind %))) (:params (c/generics-of m))))
                                        ;; (std's trait: its interface's generics, `(type "Self")` and lifetimes not counted)
                                        (count (filter #(and (seq? %) (#{"type" "const"} (name (first %))) (not= "Self" (str (second %))))
                                                       (:generics (get (:traits c/*si*) m)))))]
                                (when (pos? (long (or g 0))) (throw (ex-info "mono: a generic supertrait's vtable pointer" {:fact :vtable})))
-                               [:vtable (vtable-alloc c m nil)])
-                       :method (if-let [im (local-impl-method c (method-trait m) (method-name m))]
+                               [:vtable (vtable-alloc c m nil)]))
+                       :method (if-let [im (local-impl-method c (method-trait m) (method-name m) sa)]
                                  (let [g (c/generics-of im)]
                                    (when (some #(#{:type :const} (:kind %)) (c/all-params g))
                                      (throw (ex-info "mono: a generic impl's method in a vtable" {:fact :vtable})))
@@ -2941,7 +3019,7 @@
                                  ;; RF14: the entry's instance by trait resolution (an impl's method, std's or a generic one, or the
                                  ;; trait's default body), the method's trait the object's principal or one without parameters of
                                  ;; its own (its arguments C alone)
-                                 (let [i (vtable-instance c tr targs m)]
+                                 (let [i (vtable-instance c tr targs m sa)]
                                    [:fn (if (= :vtable (:shim i)) (vtable-shim-mangle (:def i) (:args i)) (instance-symbol i))])))))}))
 
 (declare closure-fnptr-casts)
@@ -2981,8 +3059,8 @@
                               :when x]
                           x)
                         (for [b bodies [_ _ c tr targs] (try (dyn-casts b) (catch Throwable _ nil))
-                              [k m] (try (vtable-entries tr) (catch Throwable _ nil)) :when (= :method k)
-                              :let [i (try (vtable-instance c tr targs m) (catch Throwable _ nil))
+                              [k m sa] (try (entries-at tr targs) (catch Throwable _ nil)) :when (= :method k)
+                              :let [i (try (vtable-instance c tr targs m sa) (catch Throwable _ nil))
                                     ;; (queue 600: a closure's call_once VTableShim, built by closure-shim-instance)
                                     x (if (and i (= :vtable (:shim i)) (= "core::ops::function::FnOnce::call_once" (:def i)))
                                         (when-let [sym (try (vtable-shim-mangle (:def i) (:args i)) (catch Throwable _ nil))]
@@ -3023,6 +3101,13 @@
       (walk b (:blocks b))
       (doseq [pb (vals (:promoted-bodies b))] (walk pb (:blocks pb))))
     (distinct @acc)))
+
+(defn upcast-slot-in
+  "queue 600 H6: within build-program's bindings, {:upcast (supertrait-vtable-slot TR TARGS TGT TGT-ARGS)}"
+  [n tr targs tgt tgt-args]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def) (fn [] (try {:upcast (supertrait-vtable-slot tr targs tgt tgt-args)}
+                                             (catch Throwable e {:upcast :error :why (or (.getMessage e) (str e))}))))))
 
 (defn vtable-alloc-in
   "rust-c6c: within build-program's bindings (program N's crate, a layout cache, the solver), vtable-alloc of C as a TR object at
@@ -3270,14 +3355,14 @@
                                                      :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))]
                                                  (second ft))
                                                ;; RFP44 (a): the methods of the vtables its unsizing casts make
-                                               (for [[_ _ c tr] (when b (dyn-casts b))
-                                                     m (try (vtable-methods c tr) (catch Throwable _ nil))
+                                               (for [[_ _ c tr targs] (when b (dyn-casts b))
+                                                     m (try (vtable-methods c tr targs) (catch Throwable _ nil))
                                                      :when (empty? (filter #(#{:type :const} (:kind %)) (c/all-params (c/generics-of m))))]
                                                  m)
                                                ;; RF14: a vtable's entries resolved to a local function at no type argument
                                                (for [[_ _ c tr targs] (when b (dyn-casts b))
-                                                     [k m] (try (vtable-entries tr) (catch Throwable _ nil)) :when (= :method k)
-                                                     :let [i (try (vtable-instance c tr targs m) (catch Throwable _ nil))]
+                                                     [k m sa] (try (entries-at tr targs) (catch Throwable _ nil)) :when (= :method k)
+                                                     :let [i (try (vtable-instance c tr targs m sa) (catch Throwable _ nil))]
                                                      :when i :let [k (local-key (:def i) (:args i))] :when k]
                                                  k))]
                         (recur (into (subvec todo 1) next-local) (conj seen d) (conj acc d))))
@@ -3314,8 +3399,11 @@
           ;; {body-name [[TARGET-TEXT vtable-or-error] ...]} in the body's order (the runtime body's casts take them in turn)
           ;; (RF16: each with its source's text, so a promoted constant's cast, which PromoteTemps moved out of the body, takes
           ;; its own: `&[&Dog, &Bird(1)]` as `&[&dyn Animal]`)
-          vtables (into {} (for [d items :let [b (item-body d)] :when b :let [cs (dyn-casts b)] :when (seq cs)]
-                             [(by-def d) (vec (for [[st tt c tr targs] cs] [tt (try-fact #(vtable-alloc c tr targs)) st]))]))
+          ;; (queue 600 H6: and its upcasts between trait objects, [TARGET-TEXT {:upcast SLOT-or-:same} SOURCE-TEXT]: the
+          ;; source vtable's TraitVPtr slot, supertrait_vtable_slot's)
+          vtables (into {} (for [d items :let [b (item-body d)] :when b :let [cs (dyn-casts b) us (try (dyn-upcasts b) (catch Throwable _ nil))] :when (or (seq cs) (seq us))]
+                             [(by-def d) (vec (concat (for [[st tt c tr targs] cs] [tt (try-fact #(vtable-alloc c tr targs)) st])
+                                                      (for [[st tt tr targs gt gargs] us] [tt (try {:upcast (supertrait-vtable-slot tr targs gt gargs)} (catch Throwable e {:upcast :error :why (or (.getMessage e) (str e))})) st])))]))
           glue (distinct (concat (for [d items :let [b (item-body d)] :when b t (drop-tys b) g (drop-glues t)] g)
                                  (for [[_ vs] vtables [_ v] vs :when (and (map? v) (not (error? v)) (:glue v)) g (drop-glues (:glue v))] g)))
           ext-items (concat ext-items (for [t glue] {:def (c/lang "drop_glue") :args [t] :shim :drop-glue}))
