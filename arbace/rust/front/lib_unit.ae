@@ -568,8 +568,19 @@
                                   :else (recur (inc i) sp (conj! acc (nth lines i)))))
                 _ (llvm/spit-latin1 dst (str (str/join "\n" out-lines) "\n"))
                 orig (norm-defines forms)
-                back (norm-defines (llvm/read-ll dst))
-                bad (sort (for [[nm o] orig :when (not= o (get back nm))] nm))
+                back-forms (llvm/read-ll dst)
+                back (norm-defines back-forms)
+                ;; Decision 600-10 (queue 600c): a define compare judged equal by fold (34c) read back by the same rule: its loads
+                ;; of the unit's constant globals folded into their initializers, then equal to rustc's (exp_u128's DECIMAL_PAIRS,
+                ;; defined in its unit); counted apart
+                cgs (inl/const-globals (filter #(= 'llvm/global (first %)) back-forms))
+                bgm (chk/global-map (filter anon-constant? back-forms))
+                folded? (fn [nm] (when-let [d (first (filter #(and (= 'llvm/define (first %)) (= nm (name (second %)))) back-forms))]
+                                   (let [[fd gs] (fold-const-loads d cgs)]
+                                     (and gs (= (canon-fp (chk/normalize (entry-unlabeled fd) bgm)) (get orig nm))))))
+                diff (for [[nm o] orig :when (not= o (get back nm))] nm)
+                fold-n (count (filter folded? diff))
+                bad (sort (remove folded? diff))
                 own-n (count (filter #(= :own (first %)) (vals repl)))]
             ;; the crossed control (once, the first unit with two own defines of one arity whose rustc forms differ): one's own body
             ;; under the other's header must not be rustc's up to names
@@ -599,6 +610,7 @@
             (swap! stats update :own + own-n)
             (swap! stats update :fallback + (- (count repl) own-n))
             (swap! stats update :check-bad + (count bad))
+            (swap! stats update :check-fold (fnil + 0) fold-n)
             (.append chk (str crate "\t" unit "\t" (count spans) "\t" own-n "\t" (if (empty? bad) "equal" (str "differs " (str/join "," (take 5 bad)))) "\n"))
             (doseq [[nm] spans]
               (let [[k why] (get repl nm)]
@@ -608,7 +620,8 @@
     (let [s @stats]
       (println (format "lib-unit own: %d units (%d with own defines), %d defines, %d own, %d left rustc's by the splice; check: %s"
                        (:units s) (:spliced-units s) (:defines s) (:own s) (:fallback s)
-                       (if (zero? (:check-bad s)) "every define of the copy equal to rustc's up to names" (str (:check-bad s) " defines differ"))))
+                       (str (if (zero? (:check-bad s)) "every define of the copy equal to rustc's up to names" (str (:check-bad s) " defines differ"))
+                            (when (pos? (long (or (:check-fold s) 0))) (str " (equal by fold " (:check-fold s) ")")))))
       (if-let [[x y k] (:control s)]
         (println (str "lib-unit own control (" y "'s own body under " x "'s header): " (if (= k :differs) "differs, as it must" "PASSED (a bug)")))
         (println "lib-unit own control: no two own defines to cross"))
