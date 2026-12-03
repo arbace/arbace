@@ -27833,3 +27833,14 @@ Why: the coordinator's slice 25. Alternatives considered: reverting 8f815d11a (l
 31e); an occurs check on the binding (does not catch it, the cycle is through the closure's deduction); skipping every
 projection whose self type is unknown (loses gimli's case, whose R is a variable at the path too); rerunning the measure with
 the fix (two hours; slice 26's exports carry it).
+
+## 2026-12-03 — slice 36e: the new non-core L2 targets over the 74 cases (queue 600e, VM)
+
+`lib-unit targets` over 600c's census against the committed lists: std +5, libc +1, panic_abort +2. On a copy of the main line's
+caches (q572's lib-unit, `.tmp/q600e/lu-36`; its census.tsv absent, the 74-case std targets from 600c's census): five were already
+equal in the main line's compare logs (std::io::stdio::attempt_print_to_stderr, std::panic::{impl#1}::fmt, libc's musl
+siginfo_t::si_addr, panic_abort's __rust_start_panic and __rust_panic_cleanup). The three left, PanicHookInfo::payload_as_str (std's
+copy) and core's `<dyn Any + Send>::downcast_ref` at String and &str, are keys alone: rooted at std::panic::{impl#1}::fmt, with std's
+key `panic-{impl#0}-payload_as_str` exported in the copy (s36b) and core's `any-{impl#5}-downcast_ref` (s36c): 54 of 54 callees
+equal, all three rows equal. No code change. Merged the main line's ee7276a22 first (3c74fbf86, the fix of 31e's 8f815d11a
+regression: LoopingLookup's T bound to `<?L as FnOnce>::Output` while the closure's signature was deduced from that obligation).
