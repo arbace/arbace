@@ -229,8 +229,11 @@
   #{})
 
 (defn- ext-value-ns? [^String p]
+  ;; (queue 600, slice 22: the definition being mangled is a value even where a module of its name exists beside it: gimli's
+  ;; `fn mmap` itself, `..5gimli4mmap` under `Nv`, the item lib-unit's census names std::backtrace_rs::symbolize::gimli::mmap)
+  (or (= p *instance-def*)
   (and (not (contains? *lib-modules* p))
-  (or (= p *instance-def*) (contains? (:fns c/*si*) p) (contains? (:consts c/*si*) p)
+  (or (contains? (:fns c/*si*) p) (contains? (:consts c/*si*) p)
       ;; C6-4: a function the export built, or one nested in an exported body (`panic_already_borrowed::do_panic`, const_panic!'s
       ;; fn-local function, the parent of const_eval_select's `runtime`): rustc's v0 prints it in the value namespace
       (contains? *native-attrs* p)
@@ -238,7 +241,7 @@
       ;; RF16: an item std's names do not list (one nested in a function's body: thread_local!'s `const KEYS` in
       ;; RandomState::new) named in upper case is a const or a static (rustc's non_upper_case_globals): the value namespace
       ;; (queue 600b: not an ADT the interface holds, a unit struct named in upper case: alloc's btree `marker::KV`, a type)
-      (and (nil? (get (:kinds c/*std*) p)) (not (contains? (:adts c/*si*) p)) (some? (re-matches #"_*[A-Z][A-Z0-9_]*" (peek (str/split p #"::"))))))))
+      (and (nil? (get (:kinds c/*std*) p)) (not (contains? (:adts c/*si*) p)) (some? (re-matches #"_*[A-Z][A-Z0-9_]*" (peek (str/split p #"::")))))))))
 
 (declare rustc-def-index)
 (def ^:dynamic *def-order* nil)   ; atom: {id rustc-index}
@@ -265,10 +268,16 @@
               {:data [:crate] :parent nil :dis 0}
               (if-let [[_ k i] (re-matches #"\{(impl|closure|constant|constructor)#(\d+)\}" last-seg)]
                 {:data (case k "impl" [:impl] "closure" [:closure] "constant" [:anon] "constructor" [:ctor]) :parent parent :dis (parse-long i)}
+                ;; queue 600e (slice 23e): an enum's variant is in the type namespace (DefPathData::TypeNs), its disambiguator
+                ;; counting the enum's type parameters of its name before it (the generics' TypeNs defs come first): gimli's
+                ;; `Either<A, B>::B` is `NtB_s_1B`, not a value (its one-letter upper-case name read as a const's)
+                (if-let [adt (let [v (get (:adts c/*si*) parent)] (when (and (string? parent) (some #(= d (:path %)) (:variants v))) v))]
+                  {:data [:type last-seg] :parent parent
+                   :dis (count (filter #(and (seq? %) (= 'type (first %)) (= last-seg (second %))) (:generics adt)))}
                 ;; queue 600c: `do_panic#1`, a second item of its name under one parent (core-check's def-path-string)
                 (if-let [[_ nm i] (re-matches #"(.+)#(\d+)" last-seg)]
                   {:data [(if (ext-value-ns? d) :value :type) nm] :parent parent :dis (parse-long i)}
-                  {:data [(if (ext-value-ns? d) :value :type) last-seg] :parent parent :dis 0}))))))
+                  {:data [(if (ext-value-ns? d) :value :type) last-seg] :parent parent :dis 0})))))))
 
 (defn- def-local? [d] (or (number? d) (and (vector? d) (= :local (nth d 2 nil)))))
 
@@ -1052,6 +1061,36 @@
   (let [as (nth t 3 nil)]
     (mapv #(erase-regions (if (seq as) (c/subst % (vec as)) %)) (rest (nth t 4)))))
 
+(defn- pat-range-of
+  "queue 600g (slice 27g): [:pat BASE TEXT] of an integer BASE with literal ends (`1..`, `0..=N`, `..-1 | 0..`) as
+  [:pat-range BASE LO HI], the valid range rustc's layout gives it (WrappingRange, LO and HI as unsigned values of BASE's
+  width, a union of two ranges the one wrapping range around its gap); `!null` as [:pat-notnull BASE]; else nil"
+  [[_ base text]]
+  (let [txt (str/replace (str text) #"\s+" "")]
+    (if (= "!null" txt)
+      [:pat-notnull base]
+      (when (and (vector? base) (#{:int :uint} (first base)))
+        (let [nm (str (second base))
+              bits (if (str/ends-with? nm "size") 64 (parse-long (subs nm 1)))
+              signed? (= :int (first base))
+              w (reduce * 1N (repeat bits 2N))
+              mn (if signed? (- (quot w 2)) 0N) mx (if signed? (dec (quot w 2)) (dec w))
+              lit (fn [x] (when (re-matches #"-?[0-9][0-9_]*" x) (bigint (str/replace x "_" ""))))
+              rng (fn [a] (when-let [[_ lo op hi] (re-matches #"(-?[0-9_]*)(\.\.=?)(-?[0-9_]*)" a)]
+                            (let [l (if (= "" lo) mn (lit lo)) h (if (= "" hi) mx (some-> (lit hi) (cond-> (= ".." op) dec)))]
+                              (when (and l h (<= l h)) [l h]))))
+              rs (map rng (str/split txt #"\|"))
+              u (fn [v] (mod (bigint v) w))]
+          (when (every? some? rs)
+            (case (count rs)
+              1 (let [[[l h]] rs] [:pat-range base (u l) (u h)])
+              2 (let [[[l1 h1] [l2 h2]] (sort-by first rs)]
+                  ;; one gap between them, the ranges reaching the type's ends: the wrapping range from the second's start
+                  ;; to the first's end
+                  (when (and (= l1 mn) (= h2 mx) (< (inc h1) l2))
+                    [:pat-range base (u l2) (u h1)]))
+              nil)))))))
+
 (defn- layout-of* [t]
   (let [sc (fn [p] (scalar-l (init p)))]
     (case (first t)
@@ -1088,6 +1127,11 @@
       :tuple (let [ts (second t)] (univariant (mapv layout-of ts) {} (if (empty? ts) :always :maybe-unsized)))
       ;; queue 462: an integer's range pattern type (the niche types' `usize is 0..=HALF_USIZE`): the integer's scalar, its
       ;; valid range the pattern's, the niche there
+      ;; queue 600g (slice 27g): a body's pattern type as collect lowers it, [:pat BASE TEXT] (the niche types' `new`:
+      ;; `transmute::<i32, pattern_type!(i32 is ..-1 | 0..)>`), its valid range by pat-range-of; else no layout, as before
+      :pat (if-let [r (pat-range-of t)]
+             (layout-of r)
+             (throw (ex-info (str "mono: no layout for " (pr-str t)) {:fact :layout})))
       :pat-range (let [l (layout-of (second t))
                        s (assoc (second (:abi l)) :range [(nth t 2) (nth t 3)])]
                    (assoc l :abi [:scalar s] :niche {:offset 0 :prim (:prim s) :range (:range s)} :fields {:offsets [0] :order [0]}))
@@ -1501,6 +1545,7 @@
         ["inline"]))))
 
 (declare lib-crate-root)
+(declare lib-module-file)
 (defn ext-attrs
   "core's (or alloc's) item at the def path P: its attribute names, or nil when the sources do not hold it as an item"
   [^String p]
@@ -1514,7 +1559,7 @@
                     lib (lib-crate-root crate)
                     root (when lib (.getParent (File. ^String lib)))]
                 (when lib
-                  (loop [items (parse-rs lib) dir root file lib segs segs]
+                  (loop [items (parse-rs lib) dir root file lib segs segs mp crate]
                     (let [s (first segs)]
                       (cond
                         (nil? (next segs)) (some #(when (= s (fn-item-name %)) (attr-strings (fget % :attrs))) items)
@@ -1553,12 +1598,16 @@
                                              f)]
                                   (when (= 1 (count hits)) (attr-strings (fget (first hits) :attrs))))))))
                         :else (if-let [[its d f _] (child-mod-items items dir file s)]
-                                (recur its d f (rest segs))
+                                (recur its d f (rest segs) (str mp "::" s))
                                 ;; C6-4: a module a macro declares (std's sys/alloc/mod.rs: `cfg_select! { unix => { mod unix; } ..}`),
                                 ;; rustc's default file, as module-items finds one (unix::alloc's #[inline]: an instantiating crate)
                                 (let [own-dir (if (re-find #"/(lib|mod)\.rs$" file) dir (str dir "/" (str/replace (.getName (File. ^String file)) #"\.rs$" "")))
-                                      f (some #(when (.exists (File. ^String %)) %) [(str own-dir "/" s ".rs") (str own-dir "/" s "/mod.rs")])]
-                                  (when f (recur (parse-rs f) (.getParent (File. ^String f)) f (rest segs))))))))))
+                                      f (or (some #(when (.exists (File. ^String %)) %) [(str own-dir "/" s ".rs") (str own-dir "/" s "/mod.rs")])
+                                            ;; (queue 600g, slice 24g: a `#[path = ..]` module a macro declares, core's
+                                            ;; io/io_slice.rs' `cfg_select! { .. => { #[path = "io_slice/repr_iovec.rs"] mod repr; } ..}`:
+                                            ;; the file the crate's module list (RF_LIB_MODULES) names for the module)
+                                            (lib-module-file (str mp "::" s)))]
+                                  (when f (recur (parse-rs f) (.getParent (File. ^String f)) f (rest segs) (str mp "::" s))))))))))
               (catch Throwable e (when (System/getenv "EXT_ATTRS_TRACE") (binding [*out* *err*] (println "ext-attrs" p (.getMessage e) (pr-str (ex-data e))))) nil))]
       (swap! attr-cache assoc ck r)
       r))))
@@ -1571,6 +1620,20 @@
 ;; struct NAME(LEN x ELEM);` expands to `#[repr(simd)] pub struct NAME([ELEM; LEN])`). A field's type: a generic parameter,
 ;; a primitive, an array, or a path through the module's `use` items (their cfg evaluated) resolved by std's names
 ;; (std-names' modules). {:simd BOOL :params [NAME ...] :fields [TY-AST-or-[:types ELEM LEN] ...] :uses {NAME [SEG ...]}}
+
+(def ^:private lib-module-files
+  (delay (into {} (for [^String f (str/split (or (System/getenv "RF_LIB_MODULES") "") #":")
+                        :when (and (seq f) (.exists (File. f)))
+                        l (str/split-lines (slurp f))
+                        :let [[m path] (str/split (str/trim l) #"\s+" 2)]
+                        :when (and m path)]
+                    [m path]))))
+
+(defn- lib-module-file
+  "queue 600g (slice 24g): the file of the library module MP (`core::io::io_slice::repr`) by the crates' module lists, when it
+  exists"
+  [^String mp]
+  (when-let [f (get @lib-module-files mp)] (when (.exists (File. ^String f)) f)))
 
 (defn- lib-crate-root [^String crate]
   (when *lib-dir*
@@ -2466,7 +2529,9 @@
     (throw (ex-info (str "mono: " d "'s attributes are not in core's sources (a macro-made item)") {:fact :callee})))
   (let [args (erase-regions args)
         {:keys [names]} (attrs-of d)]
-    (if (intrinsic? d)
+    ;; (queue 600g, slice 23g: type_id_eq, which rustc_codegen_llvm leaves to its fallback body, a call of that function as
+    ;; any other's, so lib-unit's L2 builds its instance: TypeId's PartialEq::eq)
+    (if (and (intrinsic? d) (not= "type_id_eq" (item-name-of d)))
       {:kind "intrinsic" :symbol "" :def (print-path d) :can-unwind false :track-caller false :intrinsic (item-name-of d)}
       (let [abi (fn-abi d)]
         (cond-> {:kind (or shim "item") :symbol (instance-symbol (cond-> {:def d :args args} shim (assoc :shim shim))) :def (print-path d)
@@ -2921,7 +2986,15 @@
                        :drop (if (build/needs-drop? c) [:fn (instance-symbol {:def (c/lang "drop_glue") :args [c] :shim :drop-glue})] [:null])
                        :size [:usize (long (:size l))]
                        :align [:usize (long (:align l))]
-                       :vptr (throw (ex-info "mono: a supertrait's vtable pointer" {:fact :vtable}))
+                       ;; queue 600c (slice 27c): a later supertrait's own vtable (TraitVPtr: vtable_allocation of C as that
+                       ;; supertrait), for one without parameters of its own (`dyn Error`'s Display after Debug); another refused
+                       :vptr (let [g (if (number? m)
+                                       (count (remove #(or (:self %) (= "Self" (str (:name %))) (= :lifetime (:kind %))) (:params (c/generics-of m))))
+                                       ;; (std's trait: its interface's generics, `(type "Self")` and lifetimes not counted)
+                                       (count (filter #(and (seq? %) (#{"type" "const"} (name (first %))) (not= "Self" (str (second %))))
+                                                      (:generics (get (:traits c/*si*) m)))))]
+                               (when (pos? (long (or g 0))) (throw (ex-info "mono: a generic supertrait's vtable pointer" {:fact :vtable})))
+                               [:vtable (vtable-alloc c m nil)])
                        :method (if-let [im (local-impl-method c (method-trait m) (method-name m))]
                                  (let [g (c/generics-of im)]
                                    (when (some #(#{:type :const} (:kind %)) (c/all-params g))
@@ -3789,8 +3862,27 @@
 (defn- tid-fp "A Fingerprint's 16 bytes" [[a b]] (concat (tid-le a 8) (tid-le b 8)))
 (defn- tid-opt [f x] (if (nil? x) [0] (cons 1 (f x))))
 
+(def ^:dynamic *tid-local*
+  "queue 600g (slice 36g): the program's crate for type_id_hash, {:name CRATE :id STABLE-CRATE-ID :root FILE}: its ADTs'
+  DefPathHashes from its StableCrateId and their AdtDefData from its root source file as a library ADT's from its crate's;
+  nil: *local* and build's *root-file* when bound"
+  nil)
+
+(defn- tid-local []
+  (or *tid-local*
+      (when-let [l *local*]
+        (let [f (some-> build/*root-file* str)]
+          (when (and f (.exists (File. ^String f))) {:name (:name l) :id (:id l) :root f})))))
+
 (defn- tid-crate-id [crate]
-  (when-let [h (get-in *crates* [:crates crate :stable-crate-id])] (.longValue (BigInteger. ^String h 16))))
+  (if-let [h (get-in *crates* [:crates crate :stable-crate-id])]
+    (.longValue (BigInteger. ^String h 16))
+    (when-let [l (tid-local)] (when (= crate (:name l)) (long (:id l))))))
+
+(defn- tid-root
+  "The root source file of CRATE for type_id_hash: a library crate's, or the program's (tid-local)"
+  [crate]
+  (or (when-let [l (tid-local)] (when (= crate (:name l)) (:root l))) (lib-crate-root crate)))
 
 (defn- tid-child
   "DefPathHash of a child of PARENT ([crate-id local-hash]): DefPathData's discriminant KIND (CrateRoot 0, Impl 1, TypeNs 5,
@@ -3803,7 +3895,7 @@
   function (a definition local to it) a ValueNs, `{impl#N}` an Impl and `{closure#N}` a Closure of disambiguator N; the last
   segment of kind LAST-KIND. nil when the crate's id or root is unknown"
   [^String p last-kind]
-  (let [[crate & segs] (str/split p #"::") cid (tid-crate-id crate) root (lib-crate-root crate)]
+  (let [[crate & segs] (str/split p #"::") cid (tid-crate-id crate) root (tid-root crate)]
     (when (and cid root)
       (loop [h [cid cid] done [] segs segs]
         (if-let [s (first segs)]
@@ -3884,7 +3976,7 @@
   (if (contains? @tid-adt-cache p)
     (get @tid-adt-cache p)
     (let [r (try
-              (let [[crate & segs] (str/split p #"::") root (lib-crate-root crate)
+              (let [[crate & segs] (str/split p #"::") root (tid-root crate)
                     nm (last segs)
                     ;; the module of the definition: the longest prefix that is a module (a definition local to a function)
                     msegs (loop [n (dec (count segs))] (cond (zero? n) [] (module-items root (vec (take n segs))) (vec (take n segs)) :else (recur (dec n))))
@@ -3990,8 +4082,13 @@
     :int [2 ({"isize" 0 "i8" 1 "i16" 2 "i32" 3 "i64" 4 "i128" 5} (second t))]
     :uint [3 ({"usize" 0 "u8" 1 "u16" 2 "u32" 3 "u64" 4 "u128" 5} (second t))]
     :float [4 ({"f16" 0 "f32" 1 "f64" 2 "f128" 3} (second t))]
-    :adt (let [p (second t)]
-           (when-not (string? p) (throw (ex-info "type-id: a program-local ADT" {})))
+    :adt (let [p (second t)
+               ;; (queue 600g, slice 36g: a program-local ADT by its crate-relative def path under the program's crate)
+               p (if (string? p)
+                   p
+                   (let [l (tid-local)]
+                     (when-not (and l (number? p)) (throw (ex-info "type-id: a program-local ADT" {})))
+                     (str (:name l) "::" (binding [c/*in-value* false] (c/print-def-path p [])))))]
            (concat [5] (tid-fp (or (tid-adt-fp p) (throw (ex-info (str "type-id: the ADT " p) {})))) (tid-list tid-arg (nth t 2))))
     :str [7]
     :slice (cons 10 (tid-ty (second t)))

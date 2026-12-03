@@ -26857,6 +26857,8 @@ Alternatives considered: taking 600c's exports and own files as they were (built
 typeck/build, and 600c's core export was mid-run); re-running std's rounds on regenerated deps interfaces (two more hours for 18
 rows of one known class; left to slice 21).
 
+
+
 ## 2026-12-02 — Rust C6: slice 24c, the three cases' census and the backtrace crates' units (queue 600c, VM)
 
 What was done:
@@ -26981,6 +26983,117 @@ open. Measure against 20e: 45 rows gained, none lost; L2 5,832 equal, 58 differ,
 8,250 (read back equal, both controls differ); own-std 73 down, 0 up; abort.rs 887 -> 832 rustc's of 8,935. Left in the
 survey's "Slice 21e".
 
+## 2026-12-02 — Rust C6: slice 24g, io_slice's attributes and op-assign's autoref, on the slice 21 caches (queue 600g, VM)
+
+Merged the main line's 258e082be (e29a315a4). In the drop terminator I kept 600e's fdebb7772 and dropped ff964e39e's
+duplicate unsized-slice drop; ff964e39e's spread-argument part stays.
+- mono 89a5dea5f: ext-attrs resolves a macro-declared `#[path]` module (core's io_slice `cfg_select! { .. #[path =
+  "io_slice/repr_iovec.rs"] mod repr; }`) by the crates' module lists. repr's #[inline] is back, and IoSlice's deref and
+  advance are equal (probe b46 rebuilt). Alternative: evaluating the cfg_select arms in mono. Rejected: the module lists
+  already hold expand's answer.
+- initialize_arcinner: equal on the merged code (dump d50), no change.
+- On q572's slice 21 caches (copied whole, own and closures recomputed: threads.rs 92 rustc's, std 83), with others'
+  classes set aside, the largest unowned class was an overloaded op-assign on an associated type passed by value: typeck
+  8496a5c8a always autorefs a non-builtin op-assign's left side mutably (gimli's skip_attributes, aranges' and unit's
+  next). The five gimli bodies were re-exported into this copy only; gimli's export is 600c's.
+Measured once on the copy: std L2 6,428 -> 6,440 equal of 6,487, items 381; own 10,049; threads.rs 92 -> 80 (std 71),
+abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
+
+
+## 2026-12-02 — Rust C6: slice 21, the tree refreshed after the fourth merge; hashbrown's unit (queue 600, VM)
+
+What was done: merged 600c's b5067ae42 (0fd8ff6f1), 600g's 851a2f8ba (22434c681: codegen's indirect? kept as e8a1cedb6 has it,
+b77041f89 adding nothing) and 600e's 756558116; each checked (fix commits reverse-apply, shared files read back balanced). The
+journal of the 600c merge was rebuilt from both sides' entries: git's automatic hunk had dropped lines of 600g's slice 21g entry;
+every entry of each merged side is now present verbatim. std's deps interfaces regenerated on the merged code (`std-iface --deps`;
+object-iface.edn now 600e's, with core_error). Keys: 600c's 26c std keys were recorded already; flush_buf's {constant#0} is alloc's
+(alloc::io), recorded there; cmp/bytewise.rs added to core's interface extras (600e). std.rs' 21 hashbrown defines were one class:
+hashbrown's unit had no lib-unit pipeline at all. lib_export now takes hashbrown over std's deps caches (e2688fc75); its 5 census
+keys exported, built and compared all equal (5 items, 16 L2). Then the measure as slice 20's, every crate exported afresh.
+
+Numbers: core 937/937 L2 and 278/278 items, alloc 379/379 and 28/28 (600c's RemoveUninitDrops); std L2 6,316/6,438 -> 6,428/6,483
+equal (40 differ, 15 refused), items 379 -> 381 of 385; own 9,896 -> 10,037; abort.rs 209 -> 91 rustc's (of 8,920), eval/std.rs
+231 -> 91 (of 9,638; hashbrown 21 -> 0), eval/threads.rs 211 -> 92 (of 9,368); the 74 cases 15,930 -> 7,185. No case all own;
+no equal row of slice 20 lost; object::read's rows 18 -> 2. inline-keys --record: core +1, object +5, hashbrown's list new (2).
+
+Regression (scoped, once): pack-compare-test, inline-test 15/15, type-id-check 7/10 (was 6/10: 600c's d47251a78), core-essential
+pass; essential's summary gained build-check's two lines for 600c's new passes (0 of 0 bodies), re-recorded with --record in a
+commit of its own. alloc-iface and std-iface --units not run: expand and collect are unchanged since slice 20, and the hashbrown
+arm of lib_export is export-only.
+
+Alternatives considered: for hashbrown, recording its rows as known rustc's (they are std's vendored map, but its unit is built
+like the backtrace crates'); taking 600e's object-iface.edn alone instead of regenerating every deps interface (the others were
+older than the merged front end too).
+
+
+## 2026-12-02 — Rust C6: slice 27c, std's refused rows behind core and alloc (queue 600c, VM)
+
+
+Merged the main line's 258e082be (e29a315a4). In the drop terminator I kept 600e's fdebb7772 and dropped ff964e39e's
+duplicate unsized-slice drop; ff964e39e's spread-argument part stays.
+- mono 89a5dea5f: ext-attrs resolves a macro-declared `#[path]` module (core's io_slice `cfg_select! { .. #[path =
+  "io_slice/repr_iovec.rs"] mod repr; }`) by the crates' module lists. repr's #[inline] is back, and IoSlice's deref and
+  advance are equal (probe b46 rebuilt). Alternative: evaluating the cfg_select arms in mono. Rejected: the module lists
+  already hold expand's answer.
+- initialize_arcinner: equal on the merged code (dump d50), no change.
+- On q572's slice 21 caches (copied whole, own and closures recomputed: threads.rs 92 rustc's, std 83), with others'
+  classes set aside, the largest unowned class was an overloaded op-assign on an associated type passed by value: typeck
+  8496a5c8a always autorefs a non-builtin op-assign's left side mutably (gimli's skip_attributes, aranges' and unit's
+  next). The five gimli bodies were re-exported into this copy only; gimli's export is 600c's.
+Measured once on the copy: std L2 6,428 -> 6,440 equal of 6,487, items 381; own 10,049; threads.rs 92 -> 80 (std 71),
+abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
+
+
+Why: the coordinator's slice 27c.
+
+Alternatives considered:
+- A vtable pointer for generic supertraits: no measured row needs it, so it stays refused.
+- Evaluating CHUNK_SIZE in the type itself: the argument's lowering is where rustc decides it is a constant.
+
+No gate.
+
+## 2026-12-02 — specialization, destructuring assignment, slice 22e (queue 600e, VM)
+
+Merged the slice 20 line (1273c94cd).
+- typeck.ae: defaulted trait parameters filled in interface clauses (SliceContains' BytewiseEq specialization applies:
+  `<[u8]>::contains` equal), and a type parameter Sized only by its environment's clause (OsString's From<&T> autorefs to &T:
+  equal).
+- lower.ae: a tuple's destructuring assignment desugared as rustc's destructure_assign. Before this the places were never
+  written, a miscompile in bidirectional_merge.
+- inline.ae: InstSimplify's associative xor fold in the clone.
+Alternatives considered: a hard-coded supertrait table for crate-private traits (rejected: the trait's facts come with the
+interface's extra file), and treating `?Sized` by a parameter list of its own (rejected: collect writes the implicit
+sizedness bounds the environment already holds).
+The measure ran on a copy of the main line's cache taken before slice 21's refresh: L2 6,338 equal, 79 differ, 24 refused of
+6,441; 21 rows gained against the main line's compare in that cache; 2 lost, libc's timespec Default impl number (the copied
+cache against this older tree); own 9,916; abort.rs 188 rustc's of 8,920. A probe with the inline.ae commit turned
+bidirectional_merge's 6 rows equal. Left in the survey's "Slice 22e".
+
+## 2026-12-02 — Rust C6: slice 21, the tree refreshed after the fourth merge; hashbrown's unit (queue 600, VM)
+
+What was done: merged 600c's b5067ae42 (0fd8ff6f1), 600g's 851a2f8ba (22434c681: codegen's indirect? kept as e8a1cedb6 has it,
+b77041f89 adding nothing) and 600e's 756558116; each checked (fix commits reverse-apply, shared files read back balanced). The
+journal of the 600c merge was rebuilt from both sides' entries: git's automatic hunk had dropped lines of 600g's slice 21g entry;
+every entry of each merged side is now present verbatim. std's deps interfaces regenerated on the merged code (`std-iface --deps`;
+object-iface.edn now 600e's, with core_error). Keys: 600c's 26c std keys were recorded already; flush_buf's {constant#0} is alloc's
+(alloc::io), recorded there; cmp/bytewise.rs added to core's interface extras (600e). std.rs' 21 hashbrown defines were one class:
+hashbrown's unit had no lib-unit pipeline at all. lib_export now takes hashbrown over std's deps caches (e2688fc75); its 5 census
+keys exported, built and compared all equal (5 items, 16 L2). Then the measure as slice 20's, every crate exported afresh.
+
+Numbers: core 937/937 L2 and 278/278 items, alloc 379/379 and 28/28 (600c's RemoveUninitDrops); std L2 6,316/6,438 -> 6,428/6,483
+equal (40 differ, 15 refused), items 379 -> 381 of 385; own 9,896 -> 10,037; abort.rs 209 -> 91 rustc's (of 8,920), eval/std.rs
+231 -> 91 (of 9,638; hashbrown 21 -> 0), eval/threads.rs 211 -> 92 (of 9,368); the 74 cases 15,930 -> 7,185. No case all own;
+no equal row of slice 20 lost; object::read's rows 18 -> 2. inline-keys --record: core +1, object +5, hashbrown's list new (2).
+
+Regression (scoped, once): pack-compare-test, inline-test 15/15, type-id-check 7/10 (was 6/10: 600c's d47251a78), core-essential
+pass; essential's summary gained build-check's two lines for 600c's new passes (0 of 0 bodies), re-recorded with --record in a
+commit of its own. alloc-iface and std-iface --units not run: expand and collect are unchanged since slice 20, and the hashbrown
+arm of lib_export is export-only.
+
+Alternatives considered: for hashbrown, recording its rows as known rustc's (they are std's vendored map, but its unit is built
+like the backtrace crates'); taking 600e's object-iface.edn alone instead of regenerating every deps interface (the others were
+older than the merged front end too).
+
 ## 2026-12-02 — H1: the synthetic corpus's own runs, drop glue by default (queue 600 H1, main host)
 
 The Mac's coordinator handed the host part H1 of queue 600 (07:15 UTC): synthetic drops.rs, generics.rs and rc-refcell.rs exit
@@ -27005,6 +27118,68 @@ Measure at bd47a6265, `bin/rsi check --front own` with rsi-build's defaults, in 
 `--only` parts), no --record: synthetic 67 of 67 pass (was 63), 66 own (panic-assert-eq.rs pack, as at 11-30); samples 6 of 6 pass
 (was 4), 4 own (std.rs as above; threads.rs's thread-local static, as at 11-30 and with the glue off); the four controls differ.
 The record's configuration (600r-1) also passes the four synthetic cases. rust-front essential and core-essential pass. No gate.
+
+## 2026-12-02 — Rust C6: slice 23g, threads.rs 180 -> 146 rustc's: the unowned rows and std's leftovers (queue 600g, VM)
+
+Merged 600c's RemoveUninitDrops (0a684e599): 6328d3ae4, the journal's conflict kept both lines' entries. Per the
+coordinator's new rule (a crate's cache refreshed by its owner only), I copied 600c's core and alloc exports and own files
+and rebuilt no crate's unit.
+- gimli's OneShotLineRows::new: typeck c633ce2a0. One inference variable per left-out parameter of a value path's type,
+  shared across an alias's expansion (infer-holes had made each occurrence fresh). Checked on gimli's re-exported rows().
+- rustc_demangle's closure-local enum: a stale std/deps interface, not code. I copied 600d's regenerated
+  rustc_demangle-iface.edn; probe b49 has every row equal. Alternative: regenerating the deps interfaces here. That is
+  the owners' (600c's) per the rule.
+- codegen ff964e39e: an unsized slice place dropped with its metadata (Box<[T]>'s drop glue); a spread argument's memory
+  field among several (_print_fmt's closure). Probe b46 recompared: 9 rows to equal, none lost.
+- mono 29c60a3c4: type_id_eq is a call of its fallback body (lib-unit builds the instance; core's key added to this
+  cache's core export).
+- Box::leak and assume_init are equal with 600c's RemoveUninitDrops; initialize_arcinner is left at an alloca count (600e's).
+
+Measured once: std L2 6,353 -> 6,386 equal of 6,484, items 376 of 385; own 9,962; threads.rs 180 -> 146 rustc's (std 128);
+abort.rs 174 -> 141; beyond abort.rs 6 -> 5. One equal row was lost, append_to_string<&File>: its body comes from the copied
+alloc export, made before 600c's line had my 22g DerefMut fix. Survey: "Slice 23g", with the wanted keys.
+
+## 2026-12-02 — Rust C6: slice 28c, rustc_demangle's last rows and object's ReadError class (queue 600c, VM)
+
+What was done:
+- Base febdd3f95; the main line had not moved.
+- rustc_demangle 579 -> 581 of 581:
+  - 91c916fb9, passes (shared): the FnPtrShim's call span for #[track_caller];
+  - 122e2b871, codegen (shared): a whole-pair field widened to the destination's scalars.
+- abort.rs on a combined tree built from a fresh compare of q572's current std unit, in a copy of q572's cache: the largest class
+  was object's ReadError impls, "not exported", 44 rows with their closures and map_err/ok_or.
+- Exported them with object's two derived eq in this cache. Std's unit rebuilt and compared in the copy: 33 -> 14 refused.
+- One measure on the same combined-tree construction: the 74 cases 10,523 -> 7,019, abort.rs 135 -> 87, eval/std.rs 156 -> 108,
+  threads.rs 136 -> 88. No core or alloc row lost.
+
+Sources: rustc-1.99.1-src's rustc_mir_transform/src/shim.rs (build_call_shim's span), rustc_codegen_ssa/src/mir/operand.rs
+(OperandRefBuilder's field insertion, from_immediate), library/core/src/ops/function.rs, library/core/src/option.rs
+(get_or_insert_with), object 0.37's src/read/mod.rs (ReadError).
+
+Why: the coordinator's slice 28c.
+
+Alternatives considered:
+- Taking core's smallsort instances (12) first: smaller than ReadError's 44, and in std's L2.
+- Recording the object keys in the committed lib-unit-object-keys.txt: left to the main agent as wanted keys, by the rules.
+
+No gate.
+
+## 2026-12-02 — specialization, destructuring assignment, slice 22e (queue 600e, VM)
+
+Merged the slice 20 line (1273c94cd).
+- typeck.ae: defaulted trait parameters filled in interface clauses (SliceContains' BytewiseEq specialization applies:
+  `<[u8]>::contains` equal), and a type parameter Sized only by its environment's clause (OsString's From<&T> autorefs to &T:
+  equal).
+- lower.ae: a tuple's destructuring assignment desugared as rustc's destructure_assign. Before this the places were never
+  written, a miscompile in bidirectional_merge.
+- inline.ae: InstSimplify's associative xor fold in the clone.
+Alternatives considered: a hard-coded supertrait table for crate-private traits (rejected: the trait's facts come with the
+interface's extra file), and treating `?Sized` by a parameter list of its own (rejected: collect writes the implicit
+sizedness bounds the environment already holds).
+The measure ran on a copy of the main line's cache taken before slice 21's refresh: L2 6,338 equal, 79 differ, 24 refused of
+6,441; 21 rows gained against the main line's compare in that cache; 2 lost, libc's timespec Default impl number (the copied
+cache against this older tree); own 9,916; abort.rs 188 rustc's of 8,920. A probe with the inline.ae commit turned
+bidirectional_merge's 6 rows equal. Left in the survey's "Slice 22e".
 
 ## 2026-12-02 — H2: the host's own-build gaps (queue 600 H2, main host)
 
@@ -27165,3 +27340,221 @@ the dead callee must not become an item at all).
 
 The entry's "the first three and assoc-const pass own" means cfg-expr.rs, var-defined-after-early-return.rs and assoc-const.rs:
 those three pass own; abi-sysv64-arg-passing.rs builds own and keeps its `:ci-param-width` class, as the same sentence says.
+
+## 2026-12-02 — Rust C6: slice 25g, threads.rs own under rsi, and Unsize of struct tails and Unique (queue 600g, VM)
+
+Merged the main line's slice 21 (04aa75d83) and the host's rust-host-1202b (3828c05a4); in both, the journal's conflicts
+kept both lines' entries.
+- H2's threads.rs. This cache lacked std-iface-native.edn, so I assembled one with core's whole pass (core-whole-iface.edn,
+  CORE_NATIVE_IFACE). rsi-build threads then reproduced the host's stop. RF_PROMOTED_TRACE named the CTFE's wanted const
+  fns: LocalKey::new, LazyStorage::new, RefCell::new, UnsafeCell::new and MaybeUninit::uninit. Fix d0a7c5ca9: ctfe-core-map
+  serves the CTFE call sites alone from RF_CTFE_NATIVE, and rsi-build's plain configuration defaults it to
+  native-{core,alloc,std}-ctfe.edn and lib-unit's core and alloc exports. Alternatives considered: setting RF_CORE_NATIVE
+  (it would make every core body native, the --native-core configuration's change, not this fix's), and per-key extracts
+  of core's bodies (each run found another wanted fn). rsi-build threads: consts 4/4, tls-inits 2/2, own.
+- typeck e77a38fe2: Unsize of a struct's tail behind a reference (array::IntoIter::unsize_mut) and of Unique and NonNull
+  (Box<[T]>'s Default). The re-exported bodies hold PointerCoercion(Unsize).
+On the user's repeated "avoid redundancy and unnecessary tests", the coordinator cut my whole std compare. I stopped it by
+its process group; the main line's slice 22 measure gives the numbers. The samples check already running finished once:
+6 of 6 pass, own 6 of 6, the control differs.
+
+## 2026-12-02 — specialization, destructuring assignment, slice 22e (queue 600e, VM)
+
+Merged the slice 20 line (1273c94cd).
+- typeck.ae: defaulted trait parameters filled in interface clauses (SliceContains' BytewiseEq specialization applies:
+  `<[u8]>::contains` equal), and a type parameter Sized only by its environment's clause (OsString's From<&T> autorefs to &T:
+  equal).
+- lower.ae: a tuple's destructuring assignment desugared as rustc's destructure_assign. Before this the places were never
+  written, a miscompile in bidirectional_merge.
+- inline.ae: InstSimplify's associative xor fold in the clone.
+Alternatives considered: a hard-coded supertrait table for crate-private traits (rejected: the trait's facts come with the
+interface's extra file), and treating `?Sized` by a parameter list of its own (rejected: collect writes the implicit
+sizedness bounds the environment already holds).
+The measure ran on a copy of the main line's cache taken before slice 21's refresh: L2 6,338 equal, 79 differ, 24 refused of
+6,441; 21 rows gained against the main line's compare in that cache; 2 lost, libc's timespec Default impl number (the copied
+cache against this older tree); own 9,916; abort.rs 188 rustc's of 8,920. A probe with the inline.ae commit turned
+bidirectional_merge's 6 rows equal. Left in the survey's "Slice 22e".
+
+## 2026-12-02 — the slice 21 merge, abort.rs's census, a variant's namespace, slice 23e (queue 600e, VM)
+
+Merged 04aa75d83. Timespec::to_timespec and sleep differed because this worktree's `.tmp/rust-front/std/deps` interfaces were
+stale (11-24): with the main line's regenerated copy both are equal (probe ts). That also accounts for 22e's two lost rows,
+which I had put down to the libc cache. mono.ae: a variant's def key is in the type namespace with the disambiguator after the
+enum's type parameters of its name (rustc's DefPathData::TypeNs); gimli's Either::B constructor and its users are equal. The
+census of abort.rs's 82 std rows (slice 21's own tree) against this slice's one std compare: 13 equal, 32 differ, 14 refused,
+23 without a row; Timespec and sleep become equal with the deps refresh. No own recompute, as the coordinator asked: the main
+line's next measure gives the closure's numbers.
+
+## 2026-12-02 — Rust C6: slice 26g, a duplicate dropped (queue 600g, VM)
+
+26g's variant-namespace fix (mono.ae, an extern enum variant in the type namespace with disambiguator 1 after a type
+parameter of its name, for gimli's Either::B) was dropped as a duplicate of 600e's 6cc841163 (slice 23e). 600e's rule, which
+counts all the same-name type parameters, is kept: the branch was reset to b287401b6 and 600e's 238742140 merged (7238cd6d6).
+Probe b54, rerun once on the merge (std's elf Mapping::new, L2 to the std targets), has the same four rows equal under 600e's
+rule: elf::{impl#0}::new::{closure#0}, Option::<Context>::map's instance, Either::B's constructor and its FnOnce::call_once
+shim (3,384 of 3,405 callees equal, as with the dropped fix). Left in threads.rs on 24g's data, singletons without a class of
+this line: addr2line's unit::parse (a load's order beside a drop flag's store), core's niche_types I32NotAllOnes::new (a
+pattern type's layout) and rust_eh_personality's `#[rustc_force_inline]` sign_lpad.
+
+
+## 2026-12-02 — Rust C6: slice 24g, io_slice's attributes and op-assign's autoref, on the slice 21 caches (queue 600g, VM)
+
+Merged the main line's 258e082be (e29a315a4). In the drop terminator I kept 600e's fdebb7772 and dropped ff964e39e's
+duplicate unsized-slice drop; ff964e39e's spread-argument part stays.
+- mono 89a5dea5f: ext-attrs resolves a macro-declared `#[path]` module (core's io_slice `cfg_select! { .. #[path =
+  "io_slice/repr_iovec.rs"] mod repr; }`) by the crates' module lists. repr's #[inline] is back, and IoSlice's deref and
+  advance are equal (probe b46 rebuilt). Alternative: evaluating the cfg_select arms in mono. Rejected: the module lists
+  already hold expand's answer.
+- initialize_arcinner: equal on the merged code (dump d50), no change.
+- On q572's slice 21 caches (copied whole, own and closures recomputed: threads.rs 92 rustc's, std 83), with others'
+  classes set aside, the largest unowned class was an overloaded op-assign on an associated type passed by value: typeck
+  8496a5c8a always autorefs a non-builtin op-assign's left side mutably (gimli's skip_attributes, aranges' and unit's
+  next). The five gimli bodies were re-exported into this copy only; gimli's export is 600c's.
+Measured once on the copy: std L2 6,428 -> 6,440 equal of 6,487, items 381; own 10,049; threads.rs 92 -> 80 (std 71),
+abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
+
+## 2026-12-02 — Slice 27g: a body's pattern type has a layout; ForceInline of sign_lpad (queue 600g, VM)
+
+Merged the main line's slice 22 head, 3334315d3, without a fetch, and took a fresh copy of q572's caches. There were two
+singletons, both now fixed. Both fixes were checked by probes of the touched rows only.
+- mono ec9cb3489: `[:pat BASE TEXT]`, collect's form of a body's pattern type (core's niche types' `new` transmutes into
+  `pattern_type!(i32 is ..-1 | 0..)`), now gets a layout. Its literal ends are read as rustc's WrappingRange; a two-range
+  union around one gap wraps. Before this, mono gave no layout and refused the row. Alternative considered: lowering the
+  pattern in collect to the interface's `:pat-range`. It was not taken because collect's text form is shared with
+  core_check's printing (C4). Probe b55: I32NotAllOnes::new and its Option::expect are equal.
+- build_run 25781a116: rustc's ForceInline, narrowed to a `#[rustc_force_inline]` callee whose body returns one of its
+  arguments (std's sign_lpad off pointer authentication, the library's only such callee). It runs first in o0-normalize, as
+  run_optimization_passes runs it before RemoveStorageMarkers. Alternative considered: a general MIR inliner (argument temps,
+  appended blocks, return to goto). It was not built because no other callee needs it. Probe b56: rust_eh_personality_impl is
+  equal.
+No re-export is needed: core's niche rows become equal when rebuilt from the current exports. addr2line's unit::parse stays
+600c's. Survey "Slice 27g".
+
+## 2026-12-02 — Rust C6: slice 27c, std's refused rows behind core and alloc (queue 600c, VM)
+
+What was done:
+- Merged f3435a4ea and 258e082be.
+- Item 1: already covered by the main line's 669af8edb and 3ea9d96ab; verified in the probe.
+- Item 2, Box<dyn Error>::from(String): the supertrait vtable pointer. Commits fd50ee4f4 mono, 2e56147e8 build_run, and
+  35224c93a codegen (the vtable half's align for a reference to a dyn-tailed struct).
+- Item 3, swap_nonoverlapping_bytes: a turbofish const argument written as a path. Commit 330f11642 typeck; the nested
+  chunks fn's key is wanted and exported.
+- Item 4: gimli's rows: 600g's alias class, left. Its gimli key is exported.
+- Probed on a copy of q572's cache (lu27s), as cut-down units.
+- One measure after 258e082be: core 937/937 and 278/278, alloc 379/379 and 28/28, gimli 470/470, rustc_demangle 579/581 and
+  45/45. The combined tree with 25c's std-own.edn went 19,142 -> 18,558 (abort.rs 245). No core or alloc row lost.
+
+Sources: rustc-1.99.1-src's rustc_trait_selection/src/traits/vtable.rs (prepare_vtable_segments, TraitVPtr),
+rustc_middle/src/ty/vtable.rs, rustc_ty_utils/src/abi.rs (pointee_info for wide pointers' metadata),
+rustc_hir_analysis's generic argument lowering (a const argument as a path), library/core/src/ptr/mod.rs,
+library/core/src/error.rs (Request), library/alloc/src/boxed/convert.rs.
+
+Why: the coordinator's slice 27c.
+
+Alternatives considered:
+- A vtable pointer for generic supertraits: no measured row needs it, so it stays refused.
+- Evaluating CHUNK_SIZE in the type itself: the argument's lowering is where rustc decides it is a constant.
+
+No gate.
+
+## 2026-12-02 — Rust C6: slice 28c, rustc_demangle's last rows and object's ReadError class (queue 600c, VM)
+
+What was done:
+- Base febdd3f95; the main line had not moved.
+- rustc_demangle 579 -> 581 of 581:
+  - 91c916fb9, passes (shared): the FnPtrShim's call span for #[track_caller];
+  - 122e2b871, codegen (shared): a whole-pair field widened to the destination's scalars.
+- abort.rs on a combined tree built from a fresh compare of q572's current std unit, in a copy of q572's cache: the largest class
+  was object's ReadError impls, "not exported", 44 rows with their closures and map_err/ok_or.
+- Exported them with object's two derived eq in this cache. Std's unit rebuilt and compared in the copy: 33 -> 14 refused.
+- One measure on the same combined-tree construction: the 74 cases 10,523 -> 7,019, abort.rs 135 -> 87, eval/std.rs 156 -> 108,
+  threads.rs 136 -> 88. No core or alloc row lost.
+
+Sources: rustc-1.99.1-src's rustc_mir_transform/src/shim.rs (build_call_shim's span), rustc_codegen_ssa/src/mir/operand.rs
+(OperandRefBuilder's field insertion, from_immediate), library/core/src/ops/function.rs, library/core/src/option.rs
+(get_or_insert_with), object 0.37's src/read/mod.rs (ReadError).
+
+Why: the coordinator's slice 28c.
+
+Alternatives considered:
+- Taking core's smallsort instances (12) first: smaller than ReadError's 44, and in std's L2.
+- Recording the object keys in the committed lib-unit-object-keys.txt: left to the main agent as wanted keys, by the rules.
+
+No gate.
+
+## 2026-12-02 — Rust C6: slice 29c, smallsort's constant condition and the backtrace crates' rows (queue 600c, VM)
+
+What was done:
+- Merged 04aa75d83 (the main line), 5b54792ab (600e 22e), 08dca8750 (600g 24g) and b287401b6 (600g 25g).
+  - Where typeck overlapped, I took 600g's version: the op-assign autoref, and Unique/NonNull as CoerceUnsized.
+  - My own versions (b5863b0e9, 6af850ae9) are superseded.
+- 515ab4d2e, build_run (shared): an instance-valued inline const keeps `:mono-const`.
+  - small_sort_general_with_scratch's 6 rows are now equal: SimplifyConstCondition runs on the generic MIR, so codegen folds
+    the switch.
+- 1dedc98e8, build_run (shared): simplify_duplicate_switch_targets in o0-inst-simplify (gimli's Attribute::value).
+- 5e96af36f, build_run: dropped a library opaque local's no-glue drops at the instance, for object's SymbolTable::parse.
+  - It did not reach the row, so c1fab45dd reverts it.
+- Re-exported on the merged code:
+  - gimli, in full, with the key read-line-{impl#13}-header;
+  - alloc and core, in full;
+  - then `core --add`: array-iter-{impl#0}-unsize_mut again, plus io-io_slice-repr-{impl#0}-as_slice and -advance.
+- Rounds once for the eight crates: no row lost, all items and L2 callees equal.
+- Probe of the touched rows only (std unit for four backtrace defs, in a copy of q572's cache): 15 of the 16 differing rows
+  are equal now. Object's SymbolTable::parse is left.
+
+Why: the coordinator's slice 29c and its additions (600e's overlap on bidirectional_merge; 600g's 24g and 25g).
+Alternatives: a whole std rebuild and the 74 cases' own. Dropped at the coordinator's word: the main line measures the
+closure for slice 22.
+
+Sources:
+- rustc-1.99.1-src: rustc_mir_transform/src/simplify.rs (simplify_duplicate_switch_targets) and instsimplify.rs (its call);
+  lib.rs (the -O0 pass order); rustc_codegen_ssa/src/mir/block.rs (mergeable_succ);
+- library/core/src/slice/sort/shared/smallsort.rs; library/alloc/src/boxed.rs (Box<[T]>'s Default);
+- vendor/gimli-0.34.0/src/read/unit.rs (skip_attributes, Attribute::value);
+- vendor/object's read/elf/symbol.rs.
+
+No gate.
+
+## 2026-12-02 — Slice 28g: CopyProp's Freeze on the generic body; an inline const's mark only when it names parameters (queue 600g, VM)
+
+Merged 600c's b85f53a4b without a fetch. Two fixes, both in build_run.ae, both checked by probes b63 and b65.
+- a32160ee1: SsaLocals' Freeze test for a shared-borrowed local is judged on the generic body's type, as rustc's CopyProp
+  runs on the generic MIR (gimli's RawRngListIter::next keeps rustc's extra 24-byte local). Alternative considered: running
+  freeze? with every parameter unknown on the instance's types. It was not taken because the instance's types no longer
+  show where a parameter was. The generic local types are already at hand where core-instance computes :concrete-locals.
+- c11343b65: 515ab4d2e's :mono-const mark of an inline const now also needs the inline const's body to name a parameter.
+  Components::next<'_> (regions only) had gone from equal to differing in the merge. Alternative considered: requiring a
+  non-region argument. It was not taken because the body's own parameters are what decides whether rustc's generic MIR
+  can evaluate the constant.
+Probe b65: 3,513 of 3,522 L2 callees equal (b60 before: 3,502); the rest are claimed by others. small_sort_general_with_scratch
+was 600c's (29c) already; my own draft of it was dropped. Survey "Slice 28g".
+
+## 2026-12-02 — Slice 30g: lib-unit's keys from every rsi case (queue 600g, VM)
+
+The case-specific core rows of the 74 cases (panic_const_shl_overflow, the i8/i128 hex and binary impls, int_sqrt's panic,
+debug_struct_field2_finish, ...) were never keys: bin/rust-front's lib_samples gave census and keys the six eval samples
+alone. 0a0fc8246 adds LIB_UNIT_CASES, an own-std list whose cases' IR is added (core 278 -> 342 keys). It is an
+environment variable, so the default measure is unchanged until the main line sets it. Alternatives considered: putting
+the synthetic cases into test/rust/ir/samples.tar.xz. That was not taken because it would grow the pack, and rsi check
+already holds the cases' IR. Another was a fixed key list; it would go stale. dc6caf172 fixes a BigInt crash in inline.ae's icmp
+range test that the new inlined callees reached. Probe b69: 61 of the 64 new core items equal, every row of the slice
+among them. The rest are unicode lookups (600e) and exp_u64 (600c). Survey "Slice 30g".
+
+## 2026-12-03 — Slice 34g: stdarch's _mm_pause exported (queue 600g, VM)
+
+core's _mm_pause was "not exported" because stdarch's x86/sse2.rs failed to expand. dc987c61d (core_check.ae) gives a
+vendored module the vendored files' macros. f83292701 (expand) expands a concat! inside format_args!'s fragment eagerly, and
+makes asm! an error expression so that only the functions using it are refused. Alternatives considered: adding the
+vendored macros to core's index for every module. It was not taken because it risks name clashes with core's own macros
+and would change every module's expansion. Another was porting inline assembly through MIR and codegen, which is a far
+larger port that no wanted row needs. Probe b75: _mm_pause equal, 545 of 546 std L2 callees equal. Survey "Slice 34g".
+
+## 2026-12-03 — Slice 36g: TypeId of a program's own types (queue 600g, VM)
+
+mono's type_id_hash refused every program-local ADT. 15eca7313 hashes such an ADT as rustc does, by the local crate's
+StableCrateId and the ADT's AdtDefData read from the program's source: the same code as a library ADT's, with the
+program's crate as one more crate (`*tid-local*`, defaulting to `*local*` and build's `*root-file*`). type-id-check
+16dfd30e6 binds it per record. Alternative considered: building AdtDefData from collect's definition table (the lowered
+items). It was not taken because the lowered fields lose their visibility, which the hash includes. Result: type-id-check
+10 of 10 (7 before); rsi-build of drops, errors and main-err all own, and the TypeId constant of Noisy is byte for byte
+rustc's. Survey "Slice 36g".

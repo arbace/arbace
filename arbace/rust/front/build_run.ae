@@ -927,16 +927,18 @@
                                            (first (keep-indexed (fn [i [t _]] (when (= t tgt) i)) q)))]
                              (if i (do (reset! vt-queue (vec (concat (subvec q 0 i) (subvec q (inc i))))) (second (nth q i))) ::none)))
         ;; a native vtable's allocations (its entries' function allocations, then the table): its name
-        vt-alloc! (fn [nv]
+        vt-alloc! (fn vt-alloc! [nv]
                     (let [k (swap! vt-count inc) a (str "allocV" k)
                           es (:entries nv)
-                          fns (keep-indexed (fn [i [kind v]] (when (= :fn kind) [i (str "allocV" k "f" i) v])) es)]
+                          fns (keep-indexed (fn [i [kind v]] (when (= :fn kind) [i (str "allocV" k "f" i) v])) es)
+                          ;; (queue 600c, slice 27c: a supertrait's vtable pointer, TraitVPtr: that vtable's own allocation)
+                          vps (doall (keep-indexed (fn [i [kind v]] (when (= :vtable kind) [i (vt-alloc! v)])) es))]
                       (when-let [f (:vtable! facts)] (f true))
                       (doseq [[_ fa sym] fns] (swap! static-data conj [fa {:kind :fn :symbol sym}]))
                       (swap! static-data conj [a {:kind :memory :align 8 :mutable false
                                                   :bytes (apply str (for [[kind v] es b (if (= :usize kind) (le-bytes v 8) (repeat 8 0))] (format "%02x" b)))
                                                   :init (apply str (repeat (* 8 (count es)) "1"))
-                                                  :relocs (vec (for [[i fa _] fns] [(* 8 i) fa]))}])
+                                                  :relocs (vec (sort-by first (concat (for [[i fa _] fns] [(* 8 i) fa]) (for [[i va] vps] [(* 8 i) va]))))}])
                       a))
         ;; RF16: a promoted constant's cast (PromoteTemps moved it out of the body mono saw) takes the body's vtable of its
         ;; target and source types
@@ -1204,6 +1206,25 @@
           (swap! native-core-cache assoc f m)
           m))
     {}))
+
+(def ^:private ctfe-core-cache (atom {}))
+
+(defn- ctfe-core-map
+  "queue 600g (slice 25g): the bodies the programs' CTFE calls (std's LocalKey::new, LazyStorage::new) by their exported
+  bodies: native-core-map's, and RF_CTFE_NATIVE's files (rsi-build's native-{alloc,std}-ctfe.edn) beside them, which serve the
+  const evaluation alone (no instance takes them: the plain configuration's bodies stay the record's)"
+  []
+  (let [f (System/getenv "RF_CTFE_NATIVE")]
+    (if (str/blank? f)
+      (native-core-map)
+      (or (get @ctfe-core-cache f)
+          (let [m (merge (into {} (for [^String f1 (str/split f #":") :when (.exists (File. f1))
+                                        x (read-forms (slurp f1)) :when (and (seq? x) (= 'core/body (first x))) :let [e (second x)]
+                                        :when (:body e)]
+                                    [(:def e) e]))
+                         (native-core-map))]
+            (swap! ctfe-core-cache assoc f m)
+            m)))))
 
 (defn- native-sigs
   "queue 474: {def-path {:inputs [T..] :output T}} of the exported native bodies of functions without generic parameters (the
@@ -1618,6 +1639,15 @@
         (= 'const (first y))
         (let [tyf (nth y 2 nil) t (:tc (meta tyf)) v (nth y 3 nil) nc (:nc (meta v))
               [itext ival isfx] (when (and nc (nil? (first nc))) (inline-const tyf v args))
+              ;; queue 600c (slice 29c): a generic item's inline const valued at the instance stays a constant SimplifyConstCondition
+              ;; cannot fold (it ran on the generic MIR, where the constant is unevaluated); codegen's try_const_mono_switchint
+              ;; does (smallsort's `if const { size_of::<T>() <= 16 } && len >= 16`: rustc's `br` into the condition's block)
+              ;; (queue 600g, slice 28g: and only when its body names the parent's parameters: an item generic in regions alone,
+              ;; Components::next's `_ if const { !HAS_PREFIXES } => unreachable!()`, had its guard folded on the MIR, the
+              ;; unreachable arm's goto merged away)
+              mono-ic? (and ival (seq args) (seq? ival) (= 'scalar (first ival)) isfx
+                            (not (param-free-inline-const? (str *instance-def* isfx))))
+              ival (if mono-ic? (apply list (concat ival [:mono-const])) ival)
               ptext (promoted-text v args)
               text (cond (and t (= :fndef (first t))) (build/fn-const-text t)
                          itext itext
@@ -1642,7 +1672,7 @@
                                                                     (param-free-inline-const? (str *instance-def* isfx))))
                                                            (cons (vary-meta (nth y 3) assoc :inline-def (str *instance-def* isfx)) (drop 4 y))
                                                            :else (drop 3 y))))
-                     m)))
+                     (cond-> m mono-ic? (assoc :mono-const true)))))
         :else (if m (with-meta y m) y)))
     (vector? x) (let [y (mapv #(reprint % args) x)] (if (meta x) (with-meta y (meta x)) y))
     (map? x) (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))]))
@@ -2149,7 +2179,16 @@
         conc (when (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq gt))
                (set (for [i (range (count gt)) :let [g (nth gt i)]
                           :when (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq g))]
-                      i)))]
+                      i)))
+        ;; queue 600g (slice 28g): the locals whose generic type has a parameter and is not known Freeze there (CopyProp ran on
+        ;; the generic body: SsaLocals keeps a shared-borrowed local SSA only when its type is Freeze in that body's typing env,
+        ;; `Option<RawRngListEntry<R::Offset>>` not, though Freeze at every instance)
+        unfz (when conc
+               (let [fz? (requiring-resolve 'arbace.rust.front.passes/freeze?)]
+                 (not-empty (set (for [i (range (count gt)) :let [g (nth gt i)]
+                                       :when (and (vector? g) (not (contains? conc i))
+                                                  (not (try (fz? g) (catch Throwable _ false))))]
+                                   i)))))]
     ;; LowerIntrinsics again at the instance (its own port may have grown since the export); queue 483: then LowerSliceLenCalls,
     ;; rustc's optimized_mir's (the record's: `_n = PtrMetadata(copy _s)` where the built body calls `<[T]>::len`, str::len's and
     ;; every slice method's), as runtime-body lowers the program's own bodies: the instance is our lowering of what codegen
@@ -2162,7 +2201,8 @@
                                                   ;; queue 503: a library closure's aggregate as the instance writes it
                                                   (closure-aggregates (prune-const-arms (update lb :blocks lower-slice-len-calls))))
                                           (seq zst) (assoc :zst-locals zst)
-                                          conc (assoc :concrete-locals conc))})))
+                                          conc (assoc :concrete-locals conc)
+                                          unfz (assoc :unfreeze-locals unfz))})))
 
 
 (defn- ctfe-instance
@@ -2272,7 +2312,8 @@
       {:borrowed (set borrowed)
        :ssa? (fn [l] (and (not (.contains many l))
                           (if (<= 1 (long l) nargs) (nil? (.get defs l)) (= 1 (.get defs l)))
-                          (or (not (.contains borrowed l)) (boolean (and *freeze-ty?* (*freeze-ty?* (ty l)))))))})))
+                          (or (not (.contains borrowed l))
+                              (boolean (and *freeze-ty?* (not (:unfreeze (nth (:locals body) l nil))) (*freeze-ty?* (ty l)))))))})))
 
 (defn- o0-copy-prop
   "CopyProp's case at -O0 (copy_prop.rs, ssa.rs' compute_copy_classes): a local defined once by `_t = move|copy _s`, both SSA,
@@ -2397,7 +2438,17 @@
                  (if-let [x (when *primitive-clone* (primitive-clone-block blk))]
                    (do (reset! changed true) (reset! cloned true) x)
                    blk))
-        b (update b :blocks #(mapv pclone %))]
+        b (update b :blocks #(mapv pclone %))
+        ;; queue 600c (slice 29c): simplify_duplicate_switch_targets (simplify.rs, InstSimplify's last step per block): a
+        ;; switch's targets that are its otherwise dropped (gimli's Attribute::value: `match self.name` arms a macro left
+        ;; empty, their blocks collapsed into the join by SimplifyCfg; rustc's `switch` lists only the other values)
+        dedup (fn [blk]
+                (let [t (:term blk)]
+                  (if (and (seq? t) (= "switch" (name (first t))) (some #(= (nth t 3) (second %)) (nth t 2)))
+                    (do (reset! changed true)
+                        (assoc blk :term (apply list (assoc (vec t) 2 (vec (remove #(= (nth t 3) (second %)) (nth t 2)))))))
+                    blk)))
+        b (update b :blocks #(mapv dedup %))]
     [b @changed @cloned]))
 
 (defn- o0-remove-zsts
@@ -2609,6 +2660,49 @@
         [(assoc body :blocks (conj bs {:stmts [] :term '(unreachable) :cleanup false})) true]
         [body false]))))
 
+(defn- o0-force-inline
+  "queue 600g (slice 27g): ForceInline (inline.rs, run_optimization_passes' first inliner, at -O0 too) for a callee the
+  exported bodies mark #[rustc_force_inline] whose body is one block returning one of its arguments (std's personality
+  gcc.rs `sign_lpad(context, lpad) -> lpad` off pointer authentication): the call becomes `DEST = ARG` and a goto to its
+  return target, merged by SimplifyCfg as rustc's integrated body is; any other such callee left a call: [body changed?]"
+  [body]
+  (let [m (try (native-core-map) (catch Throwable _ {}))
+        trivial-arg (fn [e]
+                      (let [bs (:blocks (:body e))
+                            [b] bs
+                            st (remove #(and (seq? %) (#{'storage-live 'storage-dead 'place-mention 'nop} (first %))) (:stmts b))]
+                        (when (and (= 1 (count bs)) (= '(return) (seq (:term b))) (= 1 (count st)))
+                          (let [[k pl rv] (first st)]
+                            (when (and (= 'assign k) (= '(place 0) (seq pl)) (seq? rv) (= 'use (first rv))
+                                       (seq? (second rv)) (#{'copy 'move} (first (second rv))))
+                              (let [src (second (second rv))]
+                                (when (and (seq? src) (= 2 (count src)) (pos? (long (second src))))
+                                  (long (second src)))))))))
+        changed (atom false)
+        bs (mapv (fn [b]
+                   (let [t (:term b)]
+                     (if-not (and (seq? t) (= 'call (first t)) (seq? (second t)) (= 'const (first (second t))))
+                       b
+                       (let [[_ f args dest target] t
+                             ft (:tc (meta (nth f 2 nil)))
+                             ;; (the runtime body keeps no metadata: the function type's printed path too, crate-relative
+                             ;; in an export, `sys::personality::gcc::sign_lpad`, and the callee fact's :def)
+                             tyd (let [tyf (nth f 2 nil) st (when (seq? tyf) (nth tyf 2 nil))]
+                                   (when (and (seq? st) (= "fndef" (name (first st)))) (str (second st))))
+                             cf (some #(when (and (seq? %) (= 'callee (first %)) (map? (second %))) (:def (second %))) t)
+                             e (some #(when (string? %) (or (get m %) (get m (str "std::" %)) (get m (str "core::" %)) (get m (str "alloc::" %))))
+                                     [(when (and (vector? ft) (= :fndef (first ft))) (second ft)) cf tyd])
+                             k (when (and e (some #{"rustc_force_inline"} (:attrs e)) (some? target)) (trivial-arg e))]
+                         (if (and k (<= k (count args)))
+                           (let [a (nth args (dec k))
+                                 a (if (and (seq? a) (= 'move (first a))) (apply list 'copy (rest a)) a)]
+                             (reset! changed true)
+                             (-> b (update :stmts #(conj (vec %) (list 'assign dest (list 'use a))))
+                                 (assoc :term (list 'goto target))))
+                           b)))))
+                 (:blocks body))]
+    [(if @changed (assoc body :blocks bs) body) @changed]))
+
 (defn o0-normalize
   "BODY as rustc's -O0 optimizations would leave it for the passes our runtime MIR stops before (RemoveStorageMarkers,
   RemoveZsts' unit assignments, SimplifyCfg-final, InstSimplify's reborrow, SingleUseConsts (OURS? alone: our body, not the
@@ -2618,6 +2712,9 @@
   that changed it: [body #{kind}]; ZST: the locals RemoveZsts takes as zero-sized (queue 479, o0-remove-zsts)"
   [body & [ours? zst]]
   (let [kinds (atom #{})
+        ;; (queue 600g, slice 27g: ForceInline first, before RemoveStorageMarkers, as run_optimization_passes orders them)
+        [body cfi] (o0-force-inline body)
+        _ (when cfi (swap! kinds conj :force-inline))
         b (update body :blocks (fn [bs] (mapv #(update % :stmts strip-storage) bs)))
         _ (when (not= (:blocks b) (:blocks body)) (swap! kinds conj :storage))
         ;; queue 600e (slice 18e): InstSimplify-before-inline's primitive clones, before RemoveZsts and SimplifyCfg (rustc's order)
@@ -2757,7 +2854,12 @@
       ;; `?`'s `val` (rustc-demangle's print_path, `self.print_sep_list(..)?;`) went with its ControlFlow's downcast read)
       (let [dm (:debug rb)
             dm? (and (seq dm) (every? map? dm))
-            [b] (o0-normalize (cond-> (o0-opaque-drops rb ib) dm? (assoc :debug (mapv #(list 'debug (:value %)) dm))) true (:zst-locals ib))]
+            ;; (queue 600g, slice 28g: the generic body's non-Freeze locals marked for o0-ssa, through its renumberings)
+            uf (:unfreeze-locals ib)
+            rb (cond-> rb (and uf (= (count (:locals rb)) (count locs)))
+                 (update :locals (fn [ls] (vec (map-indexed (fn [i l] (cond-> l (and (map? l) (contains? uf i)) (assoc :unfreeze true))) ls)))))
+            [b] (o0-normalize (cond-> (o0-opaque-drops rb ib) dm? (assoc :debug (mapv #(list 'debug (:value %)) dm))) true (:zst-locals ib))
+            b (cond-> b uf (update :locals (fn [ls] (mapv #(if (map? %) (dissoc % :unfreeze) %) ls))))]
         (cond-> b dm? (assoc :debug (mapv (fn [m d] (assoc m :value (second d))) dm (:debug b))))))))
 
 (defn- first-diff
@@ -3386,9 +3488,9 @@
                                             ;; call's arguments, as eval-local-const's
                                             depth (atom 0)
                                             call (fn [cd targs vals]
-                                                   (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                   (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                      (swap! lines conj (str "ctfe wanted " cd)))
-                                                   (when-let [e (and (< @depth 4) (get (native-core-map) cd))]
+                                                   (when-let [e (and (< @depth 4) (get (ctfe-core-map) cd))]
                                                      (swap! depth inc)
                                                      (try (binding [*arg-values* vals]
                                                             (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil nil local-const true))
@@ -3667,9 +3769,9 @@
                                       (if-let [sb (some (fn [[nm b _]] (when (and b (= nm p)) b)) bodies)]
                                         (let [uv (:unit-variant nf) lay (:layout-of nf) depth (atom 0)
                                               call (fn [cd targs vals]
-                                                     (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                     (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                        (swap! lines conj (str "ctfe wanted " cd)))
-                                                     (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
+                                                     (when-let [e (and (< @depth 8) (get (ctfe-core-map) cd))]
                                                        (swap! depth inc)
                                                        (try (binding [*arg-values* vals]
                                                               (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil uv nil nil lay nil true))
