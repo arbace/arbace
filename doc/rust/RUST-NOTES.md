@@ -1554,3 +1554,92 @@ The 17 of the 76 not own, by class (rsi-build's front.tsv), one example each:
 Not run: `bin/rust-front essential` and `core-essential` (the front end's own judges), the record, the AOT level, the gate.
 Not done: the two record-body causes that reach std's and core's export; the two front-end causes found on the way (`file!()`'s
 path, the 2015 `panic!`, both expand.ae); the codegen and pipeline classes.
+
+## H5: if-generic's run, expand.ae's two classes and the codegen class (2026-12-02, branch `rust-host-1202c`)
+
+Queue 600's part H5 (the Mac's coordinator, after H4): H4's regression first (if-generic.rs own but failing at the run), then
+the two expand.ae classes H4 found (`file!()`'s path, the 2015 `panic!`), both before one core-attrs rebuild, then the larger of
+H4's two remaining classes, "codegen refused" (7); measured once over the 76 as H4, no `--record`. Base H4's 6b1c36984; worktree
+`.tmp/worktrees/rust-600r-1201`, scripts, lists and logs in its `.tmp/h5/` (`prn.sh` the probe, `RF_CORE_ATTRS=none
+BUILD_TRACE=1`; `cp.sh` a probe's check; `cgprobe.ae` each body of a kept `*.mono.edn` through codegen alone; `res.ae` a file
+expanded and resolved, a line's resolutions; `launch.sh` the measure's order). H3's private store and pack reused as H4 did,
+pins rewritten during the runs and restored after.
+
+**The rsi records' header.** The working tree's `test/rust/records/rust-front-rsi.tsv` (H3's pack, never committed) names
+rustc 1.100.0 in its header: `oracle_record_header` asks `rustc --version` of the PATH, where the system's 1.100.0 stood. The
+contents are 1.99.1's: the helper `.tmp/repr-rust/rsdump` links the pinned tree's `librustc_driver-61690d3e4c729118.so`
+(`tools/rsdump/RUSTC_VERSION`), and the records' core crate hash `Csl10jNU3mE6R` (StableCrateId hashes the compiler's version) is
+the 11-23 1.99.1 records'. Only the header's probe saw 1.100.0.
+
+**Task 1, if-generic.rs** (5de8b4552, build_run.ae): rustc's InstSimplify runs at -O0 on a non-generic item's MIR and turns
+`<isize as Clone>::clone(&self.a)` into `copy (*_)` (simplify_primitive_clone); ours kept the call in the derived `Pair::clone`,
+and since H4's core-attrs made core's macro-made clone impls `#[inline(always)]` neither the unit nor the lowered std defines it.
+`primitive-clone-block` factored out of `o0-inst-simplify`, applied to a program body no generic instance names. Passes own.
+
+**Task 2, expand.ae** (68452f863, with b1bc3a290 binding `*file-name*` in build_check.ae's with-program): `file!()` the path as
+rustc was given it (source_util's expand_file), not the canonical one (thread-local-static-reference-70673.rs: dbg!'s
+`Arguments::new::<163, 1>` against the record's `<82, 1>`); `panic!` and `unreachable!` by the call's edition as edition_panic.rs'
+use_panic_2021 (before 2021 std's `panic_2015`, `rt::begin_panic`, core's for `core::panic!` and a no_std crate; a std macro other
+than `debug_assert!` that transcribed the call keeps 2021), `assert!` with a message an unqualified `panic!` before 2021 (assert.rs'
+panic_path) (match-range-infer.rs). Both build own and pass. The `file!()` fix made thread-local-static-reference own but faulting
+at the run: its `#[thread_local] static A: &u8 = &42` initializer was refused ("a borrow but _0's") and declared external; fixed in
+63d9bd196 (build_run.ae's tls-init: a nested value with relocations) and de0ce8ddc (codegen.ae: the thread-local a packed struct of
+bytes and pointers to internal constants, as const_alloc_to_llvm).
+
+**Found on the way** (one commit each): 5a84ab18f (expand_derive.ae: `#[cfg_attr(true, cfg(false))]`, the cfg a cfg_attr expands
+to configures the item; cfg/true-false.rs, H4's "pipeline failed", passes own) and 4e1413478 (resolve.ae: a 2015 crate's prelude
+import is `use {{root}}::std::prelude::rust_2015::*`, looked up with `{{root}}` in the path, so a 2015 crate had no std prelude:
+`Option`, `Some`, `None`, `Vec` resolved to `(err)` and a pattern `None` became a fresh binding).
+
+**Task 3, codegen refused** (H4: 7):
+
+| program | refusal | cause | done |
+|---|---|---|---|
+| modules/primitive-type-module-deprecated-paths.rs | an unevaluated `std::u16::MAX` | std-const-value knew `<impl u16>::MAX`, not core's legacy module constants (`core::u16::MAX`, `core::f32::EPSILON`) | fixed, build_run.ae (63d9bd196) |
+| lifetimes/rvalue-lifetime-drop-timing.rs | "no layout for {?}" | check-pat had no `:box` case: `box ref _x` left `_x` an inference variable | fixed, typeck.ae (93c2f5d8c): check_pat_box, P against the Box's T, references peeled |
+| const-generics/type-dependent/issue-61936.rs | "store of a memory aggregate from a value" | `None => return None` in a 2015 crate: `None` a fresh binding (no prelude), `Option<&usize>` returned as `Option<[usize; 4]>` | fixed, resolve.ae (4e1413478) |
+| coroutine/addassign-yield.rs, resume-live-across-yield.rs | "Zero length BigInteger" at a coroutine aggregate | no StateTransform: the coroutine's layout and resume body are not built | diagnosis only (a pass of its own) |
+| traits/trait-upcasting/correct-supertrait-substitution.rs | PointerCoercion(Unsize, AsCast) | trait upcasting needs the vtable's TraitVPtr slots and codegen's upcast | diagnosis only |
+| c-variadic/valid.rs | intrinsic va_arg | the known `:c-variadic` class | not taken |
+
+The "pipeline failed" class (H4: 5): true-false.rs fixed above; cfg-expr.rs (`#[cfg($e)]` of an expr fragment: cfg-pred does not
+see through the fragment), assoc-const.rs (a promoted `<u32 as A>::CONST`, `type const` of min_generic_const_args),
+async-drop-box.rs and abi-sysv64-arg-passing.rs as H4.
+
+**Measure** (de0ce8ddc with the pins rewritten as H4; core-attrs rebuilt alone first, 31 min 10 s, 2.3 GB, 10,399 functions;
+rsi-build in H3's eight parts, four at a time 30 s apart, 1.5 to 13.5 minutes each, peak 2.8 GB; the check in H3's four `--only`
+parts, two at a time, `RSI_JOBS=2`, 1.8 to 6.6 minutes, peak 5.2 GB; no `--record`):
+
+| | H4 | H5 |
+|---|---:|---:|
+| the 76: built own | 59 | **65** |
+| the 76: pass | 67 (58 own, 9 pack) | **70** (65 own, 5 pack) |
+| the 11 with compile flags: pass | 7 | 7 |
+| the 87: pass | 74 | **77** |
+
+Every own program passes. The 10 failures (H4's 13 less if-generic.rs, rvalue-lifetime-drop-timing.rs and issue-61936.rs): 8
+unclassed, H3's class, an undefined std/core instance at the run on ci with the pack's IR (const-typeid-of-rpass.rs,
+resume-live-across-yield.rs, async-drop-box.rs, correct-supertrait-substitution.rs of the 76; segfault-no-out-of-stack.rs,
+never-type-fallback.rs#e2021, issue-64655-extern-rust-must-allow-unwind.rs#thin0, static-align.rs with flags), 2 known
+(`:ci-param-width` abi-sysv64-arg-passing.rs, `:c-variadic` valid.rs).
+
+The 11 of the 76 not own, by class (rsi-build's front.tsv):
+
+| class | n | programs |
+|---|---:|---|
+| codegen refused | 4 | addassign-yield.rs, resume-live-across-yield.rs (coroutines), correct-supertrait-substitution.rs (upcast), valid.rs (va_arg) |
+| the pipeline failed | 4 | cfg-expr.rs, assoc-const.rs, async-drop-box.rs ("no body for block_on::<()>"), abi-sysv64-arg-passing.rs ("no body for {}") |
+| a body taken from the record | 2 | rfc-1014.rs (libc's names), const-typeid-of-rpass.rs (TypeId's hash): H4's, std's and core's export |
+| a local instance not collected | 1 | var-defined-after-early-return.rs (core's `Option::<&u8>::unwrap`, absent from the record: H4's) |
+
+**samples and synthetic** (`bin/rsi check --front own`, samples and synthetic's four `--only` parts two at a time, `RSI_JOBS=2`,
+25 to 36 minutes, peak 6.4 GB): synthetic **67 of 67, own 67**, samples **6 of 6, own 5** (threads.rs, "promoted: an unevaluated
+constant"): H4's numbers.
+
+**The front end's own judges** on de0ce8ddc: `env GOMEMLIMIT=1500MiB bin/rust-front essential` passed (the summary equals
+`test/rust/front/essential-known.txt`, both controls differ, stub calls 0; 340 s, 1.8 GB) and `env GOMEMLIMIT=2000MiB
+GOMAXPROCS=4 bin/rust-front core-essential` passed (the summary is `core-essential-known.txt`'s, equal 566, the control differs;
+270 s, 2.3 GB).
+
+Not run: the record, the AOT level, the gate. Not done: the coroutine and upcast refusals, the remaining pipeline failures, the
+two record-body causes and the uncollected core instance (std's and core's export, C6's line).
