@@ -27415,3 +27415,13 @@ makes asm! an error expression so that only the functions using it are refused. 
 vendored macros to core's index for every module. It was not taken because it risks name clashes with core's own macros
 and would change every module's expansion. Another was porting inline assembly through MIR and codegen, which is a far
 larger port that no wanted row needs. Probe b75: _mm_pause equal, 545 of 546 std L2 callees equal. Survey "Slice 34g".
+
+## 2026-12-03 — Slice 36g: TypeId of a program's own types (queue 600g, VM)
+
+mono's type_id_hash refused every program-local ADT. 15eca7313 hashes such an ADT as rustc does, by the local crate's
+StableCrateId and the ADT's AdtDefData read from the program's source: the same code as a library ADT's, with the
+program's crate as one more crate (`*tid-local*`, defaulting to `*local*` and build's `*root-file*`). type-id-check
+16dfd30e6 binds it per record. Alternative considered: building AdtDefData from collect's definition table (the lowered
+items). It was not taken because the lowered fields lose their visibility, which the hash includes. Result: type-id-check
+10 of 10 (7 before); rsi-build of drops, errors and main-err all own, and the TypeId constant of Noisy is byte for byte
+rustc's. Survey "Slice 36g".

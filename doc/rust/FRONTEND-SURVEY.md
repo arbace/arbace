@@ -8043,6 +8043,25 @@ equal. The one left is libc's timespec default, not exported.
 
 For 600c: re-export core_arch-x86-sse2-_mm_pause on these commits.
 
+### Slice 36g: TypeId of a program's own types (queue 600g)
+
+type-id-check was 7 of 10 equal, with 3 refused: the eval programs' own ADTs Noisy (drops.rs), AppError (errors.rs) and
+Failure (main-err.rs). mono's type_id_hash (rustc's TyCtxt::type_id_hash, 524-1 (a)) refused a program-local ADT
+outright. rustc hashes a local ADT exactly as a library one: TyKind::Adt's AdtDef fingerprint (its DefPathHash, from the
+crate's StableCrateId and the def path, then AdtDefData's variants, fields, visibilities, flags and repr) and its
+arguments.
+
+- mono 15eca7313: the tid functions take the program's crate as one more crate. `*tid-local*` is {:name :id :root}; by
+  default it is `*local*` with build's `*root-file*`. tid-crate-id answers the local crate's StableCrateId, and tid-root
+  its root file, which module-items reads as a library crate's lib.rs. A numeric ADT id is named by its crate-relative
+  def path under the crate's name, so tid-adt-fp builds its AdtDefData from the program's source.
+- type-id-check 16dfd30e6: a record's local ADT form, `(adt NAME "DefId(0:N ~ CRATE[..]::PATH)" [])`, is hashed under
+  the record's program (test/rust/{synthetic,eval}/NAME.rs, its StableCrateId as local-crate computes it).
+
+type-id-check: 10 of 10 equal, control 10 of 10 differ. rsi-build of drops, errors and main-err: all three own, and
+drops' `TypeId::of::<Noisy>` constant is byte for byte rustc's. Not covered: a local ADT whose arguments are themselves
+local (none in the records); H5's const-typeid-of-rpass.rs has not been run here.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
