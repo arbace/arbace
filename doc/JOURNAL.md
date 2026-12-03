@@ -27471,3 +27471,20 @@ In the cache copy, the alloc probe's wanted core keys (`char-methods-{impl#0}-is
 at `<char, closure>`). The unicode probe (uc1): lowercase and uppercase `lookup` differ by a bounds check of
 `chunk_idx_map[chunk_map_idx]` that rustc's IR lacks after the dominating `chunk_map_idx < chunk_idx_map.len()`; lt and
 case_ignorable want `lookup_slow` keys. Not fixed in this slice.
+
+## 2026-12-03 — slice 29e: SkipWhile::next's call of its fn-local generic `check` (queue 600e, VM)
+
+Two causes, one commit each. (1) `arbace/rust/front/mono.ae`, `default-print-def-path!`: core's export holds the call
+constant at the right arguments (`[:fndef "..::skip_while::{impl#2}::next::check" [Item P]]`), but it writes no `:fns` facts
+for `next::check` (its output `impl FnMut(&T) -> bool + 'a` fails the export's signature check), so mono knew no generics and
+printed the bare path `_RNvNv..check`. A nested function without facts now prints the instance's arguments as its own (a
+nested item inherits no parent generics, as rustc's v0 prints `check::<char, {closure}>`), and its closures take them as their
+parent's. (2) `arbace/rust/front/build_run.ae`, the lib unit: core-facts keys the calls' callees and symbols by the constant's
+text, and a closure prints `{closure@FILE:L:C}` at every parent argument, so `check::<char, {closure@..}>` was one text at
+`Chars` and at `Rev<Chars>`, and Rev's `next` called Chars' `check`. `disambiguate-fn-texts` appends the instance to a text that
+names several instances across the unit's bodies, before the facts are made; a text naming one stays rustc's. Alternatives:
+keying the facts by body (the runtime body's lookups take the text alone, a wider change to a shared interface), or printing
+every closure's parent arguments in the text (would change programs' texts the record compares). Probe al8 (alloc, the 74
+cases' targets, cache copy lu-24): 430 of 436 callees equal, 0 differ (both SkipWhile::next rows now equal; 8 new rows equal,
+none lost against al4); 6 refused, all "not exported": `skip_while::{impl#0}::new` (2), `next::check` (2) and
+`next::check::{closure#0}` (the export's opaque-output case), `rev::{impl#1}::find` at Chars.
