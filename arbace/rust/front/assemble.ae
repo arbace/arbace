@@ -33,9 +33,42 @@
 (def ^:private glb-re (re-pattern (str "^@(" name-re ")\\s*=\\s*(.*)$")))
 (def ^:private decl-re (re-pattern (str "^declare\\s+.*?@(" name-re ")\\(")))
 (def ^:private comdat-re (re-pattern (str "^\\$(" name-re ")\\s*=\\s*comdat\\b")))
+(def ^:private ext-re
+  "A global's declaration (external or extern_weak linkage: `@G = external thread_local global T`), which lib-unit's scan-unit
+  takes for a definition"
+  (re-pattern (str "^@(" name-re ")\\s*=\\s*(?:external|extern_weak)\\s")))
+
+(defn- external-globals
+  "The globals FILE declares (external or extern_weak), not defines"
+  [^String file]
+  (with-open [r (java.io.BufferedReader. (java.io.FileReader. file))]
+    (into #{} (keep #(second (re-find ext-re %))) (line-seq r))))
+
+(defn- scan-defined
+  "lib-unit's scan of FILE, its defines and globals less the globals it only declares: [defs decls], those globals among decls"
+  [^String file]
+  (let [[defs decls] (lu/scan-unit file) ext (external-globals file)]
+    [(apply dissoc defs ext) (into decls ext)]))
+
+(defn std-units
+  "lib-unit's std-units, each unit's defines and globals less the globals it only declares (an external global left in would
+  stand for a definition: lib-unit's global index could resolve a global to a unit that declares it)"
+  [^String dir]
+  (into (sorted-map)
+        (for [^File cd (sort-by #(.getName ^File %) (.listFiles (File. dir))) :when (.isDirectory cd)
+              ^File f (sort-by #(.getName ^File %) (.listFiles cd)) :when (str/ends-with? (.getName f) ".ll")]
+          [[(.getName cd) (.getName f)] (first (scan-defined (.getPath f)))])))
+
+(defn program-roots
+  "The symbols the program's IR FILES name but do not define: lib-unit's program-roots, the globals the program declares
+  (std's thread-locals an instance in the program names: `@KEYS = external thread_local global`) among them"
+  [files]
+  (let [parsed (map scan-defined files)
+        defined (set (mapcat (comp keys first) parsed))]
+    (set (remove defined (concat (mapcat second parsed) (mapcat #(mapcat :refs (vals (first %))) parsed))))))
 
 (defn- blocks
-  "A unit's text as top-level blocks [kind name lines]: :define (to its closing `}`), :global, :declare, :comdat, :other (a line)"
+  "A unit's text as top-level blocks [kind name lines]: :define (to its closing `}`), :global, :declare (a function's or a global's), :comdat, :other (a line)"
   [lines]
   (let [n (count lines)]
     (loop [i 0 acc (transient [])]
@@ -46,10 +79,11 @@
             (let [j (if (str/ends-with? (str/trimr l) "}") i
                         (loop [j (inc i)] (if (or (>= j n) (str/starts-with? (nth lines j) "}")) j (recur (inc j)))))]
               (recur (inc j) (conj! acc [:define nm (subvec lines i (min n (inc j)))])))
-            (if-let [[_ nm] (re-find glb-re l)]
-              (recur (inc i) (conj! acc [:global nm [l]]))
-              (if-let [[_ nm] (re-find decl-re l)]
-                (recur (inc i) (conj! acc [:declare nm [l]]))
+            ;; a global's declaration (external, extern_weak) is a declare: kept when a kept block names it
+            (if-let [[_ nm] (or (re-find ext-re l) (re-find decl-re l))]
+              (recur (inc i) (conj! acc [:declare nm [l]]))
+              (if-let [[_ nm] (re-find glb-re l)]
+                (recur (inc i) (conj! acc [:global nm [l]]))
                 (if-let [[_ nm] (re-find comdat-re l)]
                   (recur (inc i) (conj! acc [:comdat nm [l]]))
                   (recur (inc i) (conj! acc [:other nil [l]])))))))))))
@@ -139,7 +173,7 @@
 
 (defn assemble [own out lu-dir builtins? specs]
   (let [t0 (System/nanoTime)
-        units (lu/std-units (str own "/ir"))
+        units (std-units (str own "/ir"))
         gidx (global-index units)
         own-rows (read-own-tsv (str own "/own.tsv"))
         verdicts (compare-verdicts lu-dir)
@@ -147,7 +181,7 @@
                         :when (str/ends-with? (.getName f) "-own.edn")] (.getPath f))
         ours (our-globals own-files)
         cases (for [s specs :let [[nm fs] (str/split s #"=" 2)]] [nm (str/split fs #",")])
-        closures (for [[nm fs] cases] [nm (:reached (lu/closure units gidx (lu/program-roots fs)))])
+        closures (for [[nm fs] cases] [nm (:reached (lu/closure units gidx (program-roots fs)))])
         reached (reduce into #{} (map second closures))
         rows (StringBuilder.) claims (StringBuilder.) otsv (StringBuilder.)
         stats (atom {})
@@ -231,7 +265,7 @@
           (doseq [[nm f] nb :when (not= f (get na nm))] (swap! bad conj (str crate "/" unit " " nm)))
           (doseq [nm kn :when (and (:fn? (get-in units [u nm])) (not (contains? nb nm)))] (swap! bad conj (str crate "/" unit " " nm " missing")))))
       (let [whole-undef (undefined units)
-            asm (lu/std-units (str out "/ir"))
+            asm (std-units (str out "/ir"))
             asm-undef (undefined asm)
             new-undef (sort (remove whole-undef asm-undef))
             ;; the control: the first non-local define of a written unit that another written unit names, dropped
@@ -239,15 +273,26 @@
                                 :when (some (fn [[u2 ds2]] (and (not= u u2) (some #(contains? (:refs %) nm) (vals ds2)))) asm)]
                             [u nm]))
             ctl (when victim (contains? (undefined (update asm (first victim) dissoc (second victim))) (second victim)))
+            ;; each case's roots (what its IR names and does not define): one the whole tree defines, the assembled tree too
+            asm-glob (set (for [[_ ds] asm [nm d] ds :when (not (:local? d))] nm))
+            roots (set (for [[_ fs] cases r (program-roots fs) :when (contains? gidx r)] r))
+            lost-of (fn [glob] (sort (remove glob roots)))
+            lost (lost-of asm-glob)
+            ;; its control: a root the assembled tree defines, taken out, must be found missing
+            rvictim (first (sort (filter asm-glob roots)))
+            rctl (when rvictim (= [rvictim] (lost-of (disj asm-glob rvictim))))
             lines [(str "read back: " @n-read " units, " (if (empty? @bad) "every define's normal form own's tree's" (str (count @bad) " differ: " (str/join ", " (take 5 @bad)))))
                    (str "undefined symbols: " (count asm-undef) " (the whole tree's " (count whole-undef) "), "
                         (if (empty? new-undef) "none the whole tree defines" (str (count new-undef) " the whole tree defines: " (str/join ", " (take 5 new-undef)))))
                    (str "control (" (second victim) " dropped from " (str/join "/" (first victim)) "): "
-                        (cond (nil? victim) "no define to drop" ctl "found undefined, as it must" :else "NOT FOUND (a bug)"))]]
+                        (cond (nil? victim) "no define to drop" ctl "found undefined, as it must" :else "NOT FOUND (a bug)"))
+                   (str "the cases' roots: " (if (empty? lost) "every one the whole tree defines defined"
+                                                 (str (count lost) " the whole tree defines missing: " (str/join ", " (take 5 lost))))
+                        "; control (" rvictim " taken out): " (cond (nil? rvictim) "no root to take" rctl "found missing, as it must" :else "NOT FOUND (a bug)"))]]
         (spit (str out "/check.txt") (str (str/join "\n" lines) "\n"))
         (doseq [l lines] (println (str "std-assemble check: " l)))
         (println (format "std-assemble: %d s" (quot (- (System/nanoTime) t0) 1000000000)))
-        (System/exit (if (and (empty? @bad) (empty? new-undef) ctl) 0 1))))))
+        (System/exit (if (and (empty? @bad) (empty? new-undef) ctl (empty? lost) rctl) 0 1))))))
 
 (defn -main [cmd & args]
   (case cmd
