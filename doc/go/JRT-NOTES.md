@@ -4393,3 +4393,28 @@ called. The four are in `AtomicReference_I` (a subclass's struct promotes them);
 `TestAtomicUpdates` (concurrent_test.ae) holds them, under contention too; `test/jrt/g4/Atomics.java` checks the whole family, the arrays and
 the updaters, the adders and accumulators and the marked and stamped references, on the JDK (passes) and on an executable built with the
 change (stage 0 predates it: it stops at "No accessible method getAndUpdate").
+
+## Left, designed: java.io.Console and the headless java.desktop subset (G4's coordinator list, 2026-12-03)
+
+Not built on this branch; the reasons are the cost of the step they need, not their difficulty.
+
+**java.io.Console / System.console().** In jdk26u `System.console()` asks `SharedSecrets.getJavaIOAccess().console()`, which `java.io.Console`'s
+static initializer sets up: `instantiateConsole` looks for a `JdkConsoleProvider` of the module `jdk.console` names (default `java.base`:
+`JdkConsoleProvider.DEFAULT_PROVIDER_MODULE_NAME`, so JLine's `jdk.internal.le` is the provider only when `-Djdk.console=jdk.internal.le`), and else
+builds `ProxyingConsole(new JdkConsoleImpl(...))` only when both standard input and output are terminals (`ttyStatus`, a native over
+`isatty`); otherwise `System.console()` is null, which is what a headless run, a pipe or a test sees. Arbace has no `jdk.internal.le`, so the
+default is `JdkConsoleImpl` on a terminal and null elsewhere, as the JDK is run without JLine. The plan: add `java/io/Console.java`,
+`jdk/internal/io/{JdkConsole,JdkConsoleImpl,JdkConsoleProvider}.java` to `added-sources` (test/jrt/jrt_sources.ae), a variant (or overlay) of
+`Console.instantiateConsole` that skips the `ServiceLoader.load(ModuleLayer.boot(), ...)` loop (nothing can provide), jrt's two natives
+(`Console.ttyStatus`: `ioctl TCGETS` on fds 0 to 2, bit 1 stdin, 2 stdout, 4 stderr; `JdkConsoleImpl.echo(boolean)`: `TCGETS`/`TCSETS` clearing and
+restoring `ECHO` on fd 0; the `Console_md.c` pair), the manifest, and a fixture that checks `System.console() == null` with piped streams and, under a
+pseudo-terminal (`script`), a working `readLine`, `readPassword` and `printf`. It needs `bin/jrt-convert update` (30 minutes, 12 GB, the heavy lock,
+25 GiB free: jdk/ is committed with it) and a gate build to prove, which this branch did not have (the disk was at 15 GiB free for most of the session).
+
+**A32, the headless java.desktop subset.** As G4.md designs it (`:jdk-extra [{:module "java.desktop" :closure {:roots [...]}}]`, A15's mechanism as
+java.xml took it), with G2's classes added to G4's 51 initialized: `java.awt.Graphics`, `BufferedImage`, `Desktop`, `javax.swing.Timer`, `SwingUtilities`,
+`javax.swing.event.ChangeListener`, `FileNameExtensionFilter` (reached from AbstractGenericTest, SystemUtilities, ClassSearcher, PKIUtils, FileUtilities:
+declarations only on 124 of G2's 140 runs). Its cost is the closure (the roots' cut over java.desktop's `src/java.desktop/{share,unix,linux}/classes`, read by
+read-jdk with both fronts and nread equal), the variants for the natives (`Toolkit.loadLibraries`, `Color`'s and `Font`'s static initializers, `GraphicsEnvironment`
+headless by `java.awt.headless=true`), and a program that exercises it (`test/programs/beans`), each a build of several minutes; the first step is the closure's
+report (`bin/java-project read` over a plan of `:jdk-extra` alone, light) to see how much of `BufferedImage`'s and `javax.swing.Timer`'s reach the cut keeps.
