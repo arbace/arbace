@@ -4378,3 +4378,18 @@ functions and the controls: a class that is abstract, of no listed suffix, not a
 rest not, no rule no root), and `test/java/project/test.bash` (the plan's line, outside.args' pairs, the two controls). Not built: the plan's whole program
 `test/programs/plugins` (a scanner loading two plugins by name from its jar, with its unlisted-suffix control): a build of several minutes, left to the
 program tier; the reach itself (a rooted class's methods kept) is j2g's existing `root-keys` path, the same as the A6 metadata roots'.
+
+## As built: G4's A37, AtomicReference's updates and accumulations
+
+**Built.** G2's analysis found `AtomicReference.getAndUpdate(UnaryOperator)` missing ("No accessible method": commons-lang3's `ClassUtils$1`
+calls it). `AtomicInteger` and `AtomicLong` had the family since n-java-net (their functions are jrt's stand-ins of `IntUnaryOperator`
+and its three kin), the arrays (`AtomicIntegerArray`, `AtomicLongArray`, `AtomicReferenceArray`) and the field updaters are jdk26u's own
+Java over `VarHandle`, translated; `AtomicReference`, hand-written, had not. `getAndUpdate`, `updateAndGet`, `getAndAccumulate` and
+`accumulateAndGet` (atomic.ae) are jdk26u's loops over compareAndSet (the function called again only when the value changed
+meanwhile). `UnaryOperator` and `BinaryOperator` are translated interfaces jrt's forms cannot name, so the function parameter is `any`
+and the call goes through the method every translation of `Function.apply` and `BiFunction.apply` has (`Apply_O__O`, `Apply_O_O__O`), by an
+anonymous Go interface assertion (as files.ae does for the host's optional methods); null is a NullPointerException before anything is
+called. The four are in `AtomicReference_I` (a subclass's struct promotes them); the manifest, its test and the reflect tables regenerated.
+`TestAtomicUpdates` (concurrent_test.ae) holds them, under contention too; `test/jrt/g4/Atomics.java` checks the whole family, the arrays and
+the updaters, the adders and accumulators and the marked and stamped references, on the JDK (passes) and on an executable built with the
+change (stage 0 predates it: it stops at "No accessible method getAndUpdate").

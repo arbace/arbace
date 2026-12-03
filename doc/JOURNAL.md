@@ -30427,3 +30427,7 @@ and rooting each with its no-argument constructor and initializer (`root-keys` t
 manifest line's `Pattern.compile`); recorded, and to be checked on Ghidra's 213 lines. Light tests only (j2g-unit `roots-by` and
 `roots-by-world`, `test/java/project/test.bash`); the program `test/programs/plugins` of the G4 plan is not built (a whole-program build). A
 plan line `roots-by` appears only with rules, because `test.bash` reads `outside` and the first module by line number.
+
+A37 (g4-jrt-1203), from G2's analyze (plan/G2.md section 11.7, the coordinator's list): `AtomicReference.getAndUpdate` and its three kin, built
+in atomic.ae (the function as `any`, its `apply` through an anonymous interface; `AtomicInteger`, `AtomicLong`, the arrays and the updaters
+already had the family: the arrays and updaters are translated Java). Fixture `test/jrt/g4/Atomics.java`, `TestAtomicUpdates`.
