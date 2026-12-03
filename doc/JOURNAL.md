@@ -27461,6 +27461,16 @@ items). It was not taken because the lowered fields lose their visibility, which
 10 of 10 (7 before); rsi-build of drops, errors and main-err all own, and the TypeId constant of Noisy is byte for byte
 rustc's. Survey "Slice 36g".
 
+## 2026-12-03 — Slice 37g: core's unicode lookups (queue 600g, VM)
+
+The dominated bounds check and a constant branch in core's inlined bitset_search are removed by LLVM's inliner, not by a
+MIR pass: isImpliedByDomCondition on the clone, then ConstantFoldTerminator. inline.ae 3e7f7226a ports both into
+clone-prune. Alternative considered: GVN or a range analysis at the MIR level. It was not taken because rustc's MIR for the
+generic bitset_search keeps the check, and the comparison only becomes identical after inlining. A
+rotate_left fallback call then needed its instance's symbol: mono bcbd2d810 and codegen 6b0e2abfe, gated to lib-unit's
+compare so that program builds keep the inline fshl. Probes: the two lookups equal; the 64 core items and 546 std L2
+callees unchanged. Survey "Slice 37g".
+
 ## 2026-12-02 — Rust C6: slice 30c, the drop-flag family's causes (queue 600c, VM)
 
 What was done:

@@ -8124,6 +8124,29 @@ type-id-check: 10 of 10 equal, control 10 of 10 differ. rsi-build of drops, erro
 drops' `TypeId::of::<Noisy>` constant is byte for byte rustc's. Not covered: a local ADT whose arguments are themselves
 local (none in the records); H5's const-typeid-of-rpass.rs has not been run here.
 
+### Slice 37g: core's unicode lookups, a dominated bounds check (queue 600g)
+
+core's unicode_data lowercase::lookup and uppercase::lookup differed in the inlined bitset_search. We kept the bounds check on
+`chunk_idx_map[chunk_map_idx]`, which sits under the dominating `if chunk_map_idx < chunk_idx_map.len()`, and a
+`br i1 true` for `chunk_piece < 16` (`x % 16`, already folded to true). std's IR has neither. No MIR pass removes them. It
+is LLVM's inliner at the IR level our inline.ae ports (CloneAndPruneFunctionInto's simplification of the clone):
+
+- simplifyICmpInst's isImpliedByDomCondition: a comparison in a block whose single predecessor branches on the same
+  comparison (identical predicate and operands) is that edge's constant. inline 3e7f7226a.
+- ConstantFoldTerminator: `br i1 true|false` becomes a branch to its one target, and the other target's phis lose this
+  block's incoming value. Dead blocks go and single-predecessor blocks merge, as before.
+
+The diff then moved to the inlined u64::rotate_left. rustc_codegen_llvm leaves `intrinsics::rotate_left` to its fallback
+body, a call of the instance `core::intrinsics::rotate_left::<u64>`, whose symbol codegen finds only among the dump's
+bodies. mono bcbd2d810 carries it in the intrinsic's callee fact. codegen 6b0e2abfe takes it in lib-unit's compare
+(`*fallback-fact-symbol*`); program builds are unchanged. The unicode bodies were already exported in this copy (30g), plus
+num-{impl#9}-rotate_left.
+
+Probe b78 (L2 to the core targets): both lookups equal. b69's 64 core items and b75's 546 std L2 callees, recompared:
+no change.
+
+For 600c: re-export num-{impl#9}-rotate_left (an inline-round key) with the unicode keys of 30g.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
