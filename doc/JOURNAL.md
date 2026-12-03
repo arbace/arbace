@@ -30401,3 +30401,10 @@ A33 and A36 (g4-jrt-1203): both present.
 - A36 `Charsets.java`: the standard set and the loop of `CharsetInfoManager` over `Charset.availableCharsets()` (68 names here, 60 on the
   JDK limited to java.se, 173 on the full one; the eight extra are jdk.charsets' share files compiled into java.base), all working.
   jdk.charsets is not needed.
+
+A34 (g4-jrt-1203), a program's own database files: present but for one text; built. `FileStore.java` (Ghidra's LocalBufferFile and
+index files: `RandomAccessFile` and its `FileChannel`, positional I/O, `setLength`, `truncate`, `force`, `size`, renames over an existing
+name, temp files, `deleteOnExit`, a truncated header) matches the JDK on stage 0 in everything but the message of a write to a file opened
+read-only: Go's "write PATH: bad file descriptor" in place of the JVM's "Bad file descriptor". `ioError` (go/arbace/jrt/files.ae) takes
+`lastErrorText`'s, as the open natives did; `TestHostFilesErrorText` holds it. Alternatives: leave it (a Ghidra test compares
+the text, a user reads it); rewrite each caller (one function serves them all).

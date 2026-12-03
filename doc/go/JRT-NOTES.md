@@ -4316,3 +4316,18 @@ encode with an encoder and a round trip of "A", the single-byte ones decoding al
 limited to `java.se` 60 and the full JDK 173; the eight extra are the ones jdk.charsets' share files compile into java.base here
 (ISO-2022-JP, ISO-2022-JP-2, x-PCK, x-eucJP-Open, x-windows-50220, x-windows-50221, x-windows-950, x-windows-iso2022jp), a superset of
 the narrow JDK's, on which G4's export is equal (§4's narrow-JDK control). jdk.charsets is not needed. Nothing built.
+
+## As built: G4's A34, a program's own database files
+
+**Present but for one message; built.** `test/jrt/g4/FileStore.java` keeps a store as Ghidra's db package keeps its buffer files
+(LocalBufferFile: `RandomAccessFile` "rw" and "r", a header, fixed-size blocks, `setLength` growing and shrinking, `seek`, `readFully`,
+the file pointer after a truncation) and LocalFileSystem's index files: the file's `FileChannel` (`getChannel`: positional `read` and
+`write` that leave the position alone, `size`, `truncate`, `force`, gather `write`, closing the file closes the channel),
+`FileChannel.open` with `Channels.newOutputStream`, `FileOutputStream` appending, `File.renameTo` and `Files.move` over an existing name,
+`createTempFile`'s names, `deleteOnExit` (the file is gone when the program ends), a truncated header refused with
+`EOFException`. On stage 0 all of it matched the JDK but one text: a write to a file opened read-only said Go's "write PATH: bad file
+descriptor" where the JVM's native says "Bad file descriptor" (`java.io.IOException`, the message Ghidra shows a user and a test may
+compare). `ioError` (files.ae) now gives `lastErrorText`'s, as `fileErrorText` and the open natives already did (the system's reason,
+operation and path dropped, first letter upper case). `TestHostFilesErrorText` (filesystem_test.ae) holds it: a write to a read-only
+handle, a read from a write-only one, an absent path, a directory. The fixture passes on the JDK; on stage 0 it passes once an executable
+is built with the change (the seed's stage 0 predates it and still prints Go's text).

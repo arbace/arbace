@@ -91,3 +91,36 @@ listing, renaming, times, permissions, canonical paths, space.\n"
         (.Error t "delete of a directory that is not empty"))
       (when (not (and (UnixFileSystem_HostDelete_String__Z_native b) (UnixFileSystem_HostDelete_String__Z_native sub)))
         (.Error t "delete")))))
+
+(go/func TestHostFilesErrorText
+  "HostFiles' natives give the JVM's text for a host error (G4's A34, JNU_ThrowIOExceptionWithLastError): the system's reason,
+\"Bad file descriptor\" for a write to a file opened for reading and a read from one opened for writing, not Go's \"write PATH: bad
+file descriptor\"; an absent file's FileNotFoundException reason and a directory's.\n"
+  [^{:tag (* testing/T)} t]
+  (let [p (+ (.TempDir t) "/ro")
+        e (NewRefArray String_class 1)]
+    (os/WriteFile p (conv (slice byte) "x") 0644)
+    (let [r (HostFiles_Open0_String_I_String1__I_native (Str p) 0 e)
+          w (HostFiles_Open0_String_I_String1__I_native (Str p) 1 e)]
+      (when (or (<= r 2) (<= w 2))
+        (.Fatalf t "open: %d %d" r w))
+      (let [got (res (fn ^string []
+                       (HostFiles_Write0_I_B1_I_I__V_native r (javaBytes "y") 0 1)
+                       "ok"))]
+        (when (!= got "!java.io.IOException: Bad file descriptor")
+          (.Errorf t "write to a read-only file: %s" got)))
+      (let [got (res (fn ^string []
+                       (HostFiles_Read0_I_B1_I_I__I_native w (javaBytes "y") 0 1)
+                       "ok"))]
+        (when (!= got "!java.io.IOException: Bad file descriptor")
+          (.Errorf t "read from a write-only file: %s" got)))
+      (HostFiles_Close0_I__V_native r)
+      (HostFiles_Close0_I__V_native w))
+    (when (!= (HostFiles_Open0_String_I_String1__I_native (Str (+ p "-absent")) 0 e) -1)
+      (.Error t "open of an absent file"))
+    (when (!= (.String (assert (* String) (aget (.-A e) 0))) "No such file or directory")
+      (.Errorf t "absent: %s" (.String (assert (* String) (aget (.-A e) 0)))))
+    (when (!= (HostFiles_Open0_String_I_String1__I_native (Str (.TempDir t)) 3 e) -1)
+      (.Error t "open of a directory"))
+    (when (!= (.String (assert (* String) (aget (.-A e) 0))) "Is a directory")
+      (.Errorf t "directory: %s" (.String (assert (* String) (aget (.-A e) 0)))))))
