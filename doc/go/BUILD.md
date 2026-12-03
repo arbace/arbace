@@ -724,6 +724,12 @@ data, `:java`:
   classes naming, JCS69 (b)), and `--aot` compiles the suite on the extended test executable when one of those namespaces is
   compiled (reflect's `javax.xml.stream` does not resolve on the test build); `bin/clojure-tests --jdk-extra-plan [--essential |
   --list FILE]` prints that selection without reading or building.
+- **Reflective roots by rule** (`:roots-by`, 2026-12-03, A28 of the Ghidra demo's G4 plan; doc/go/JRT-NOTES.md, "As built: G4's A28"): `:java`'s
+  `:roots-by`, a vector of rules `{:subtype-of CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...] :concrete BOOL}`: every concrete class of
+  the program's own that is a subtype of one of the classes and whose simple name ends with a line (`#` comments, blank lines dropped) of a
+  resource a glob matches is rooted with its no-argument constructor and initializer (a plugin framework's classes named by a manifest and loaded
+  by `Class.forName`: Ghidra's `data/ExtensionPoint.manifest`). The read writes `--roots-by RULE` pairs into `WORK/outside.args`; j2g's report
+  lists each rule's classes (`:roots-by`). Without it nothing changes.
 - **The commands.** `bin/java-project plan|sources|classes|read MODEL WORK` (MODEL a program's
   directory or a plan file holding the same map; `--root`, `--repository`, `--only M,...`, `--check
   front|nread`: each module also read from the native trees, the forms equal to javac's trees' as

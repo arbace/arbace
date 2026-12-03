@@ -4354,3 +4354,27 @@ constructor, an abstract class and an interface; seven checks: C_Alloc written f
 only when the world reaches the method). Not covered: a class the interpreter defines (the REPL's Java forms) has no C_Alloc, so
 allocateInstance of it is an InstantiationException there; and no whole-program run of a gson-like program (a build of several
 minutes; test/programs/databind's data binder is the natural host, for the translation tier).
+
+## As built: G4's A28, reflective roots by rule
+
+**Built.** Ghidra's `ClassSearcher` finds its 213 extension points by their names (the suffixes of each module's
+`data/ExtensionPoint.manifest`: Plugin, Analyzer, ...) and `Class.forName`s them; nothing in the code names the classes, so j2g's reach prunes
+them. `program.edn :java :roots-by [RULE ...]`, RULE `{:subtype-of CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...] :concrete BOOL}`
+(`test/java/project.ae` checks it: a missing or empty `:subtype-of` or `:name-suffixes`, a fourth key, a non-boolean `:concrete` are errors, with controls
+in `test/java/project/controls/roots-by-{bad,key}.edn`), travels as one `roots-by` line of `bin/java-project plan` (only when there are rules, so no
+other plan changes) and as `--roots-by RULE` pairs in the read's `WORK/outside.args` (which `bin/arbace-go --build-program` appends to j2g's
+arguments and keys the program by). In j2g (`arbace.j2g.meta`: `glob-regex`, `rule-suffixes`, `rule-roots`; main.ae: `--roots-by`, `program-meta`'s
+`:rule-suffixes`, `meta-roots`): a rule's suffixes are the lines (trimmed, blank lines and `#` comments dropped) of every resource of the
+program (the modules' resources, the JDK's data too) whose path a glob matches (`*` not across a slash, `**` across, `?`); every class of the
+program's own (`nm/own-class?`) that is a subtype of one of the `:subtype-of` classes (`env/all-supertypes`), concrete unless `:concrete false`, and whose
+simple name (the binary name after the last slash, `Outer$InnerPlugin` whole) ends with a suffix, is rooted with its no-argument constructor and
+its initializer: the spec `CLASS#<init>()V`, which `root-keys` takes since A28 (a method named with its descriptor, besides the name alone), the plan's
+"no-argument constructor" where the metadata's `CLASS#<init>` roots all of them. The rooted classes are unconditional roots, as the reflective sites' are, and
+`report.edn`'s `:roots-by` lists each rule with its suffixes and classes (`--analyze-only`'s `:meta-roots` too). A suffix is a plain suffix, not the
+regular expression `ClassSearcher` makes of a manifest line (`Pattern.compile`): a line with a regex metacharacter would not select as there; the manifests in
+Ghidra's tree are plain names (a check at the G4 input when the modules' manifests are listed). Tested light: `bin/j2g-unit`'s `roots-by` (the pure
+functions and the controls: a class that is abstract, of no listed suffix, not a subtype, no suffix at all) and `roots-by-world` (a world loaded from
+`test/j2g/unit/rootsby`, the suffixes read from its `res/data/ExtensionPoint.manifest`, FooPlugin and BarAnalyzer rooted with their no-argument constructors, the
+rest not, no rule no root), and `test/java/project/test.bash` (the plan's line, outside.args' pairs, the two controls). Not built: the plan's whole program
+`test/programs/plugins` (a scanner loading two plugins by name from its jar, with its unlisted-suffix control): a build of several minutes, left to the
+program tier; the reach itself (a rooted class's methods kept) is j2g's existing `root-keys` path, the same as the A6 metadata roots'.

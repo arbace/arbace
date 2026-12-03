@@ -30420,3 +30420,10 @@ type-to-value registry, and the struct's type is not reachable from the table wi
 line a class in the shipped build for a rarely used method). Limits: interpreted classes (the REPL's Java forms) have none, so it is an
 InstantiationException there; proved at the unit level (jrt's `TestAllocateInstance`, j2g's `bin/j2g-unit` case `alloc`), not in a
 whole-program build.
+
+A28 (g4-jrt-1203), reflective roots by rule, built after the five verifications: `program.edn :java :roots-by` (a subtype of a class, the
+suffixes listed in resource files by glob, concrete) to j2g's `--roots-by` through the plan and outside.args, selecting the program's own classes
+and rooting each with its no-argument constructor and initializer (`root-keys` takes `#<init>()V` since). A plain suffix, not Ghidra's regex (a
+manifest line's `Pattern.compile`); recorded, and to be checked on Ghidra's 213 lines. Light tests only (j2g-unit `roots-by` and
+`roots-by-world`, `test/java/project/test.bash`); the program `test/programs/plugins` of the G4 plan is not built (a whole-program build). A
+plan line `roots-by` appears only with rules, because `test.bash` reads `outside` and the first module by line number.

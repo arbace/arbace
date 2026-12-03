@@ -25,6 +25,8 @@
 #     (controls/shadow-off.edn) the read itself;
 #   - :outside (A8, A8b; test/programs/outside): the read's WORK/outside.args, j2g's --outside-platform (the platform's
 #     directory) and --outside-classes (the binary-only jar unpacked, named by its coordinate);
+#   - :roots-by (G4's A28; controls/roots-by.edn): the rules as the plan's `roots-by` line and as `--roots-by RULE` pairs in
+#     the read's WORK/outside.args; controls: a rule without :name-suffixes, a rule with another key;
 #   - :jdk-extra (A15, GH13 (a); controls/jdk-extra.edn): java.xml as the program's world extension, the plan's module
 #     of kind jdk first (jdk26u's share, unix and linux layers), its cut from org.xml.sax.SAXParseException three files
 #     (--patch-module, -Xprefer:source), read by read-jdk with both fronts and nread equal, its forms in forms.all byte for
@@ -195,6 +197,19 @@ printf '{:java {:outside [:platform]}}\n' > "$w/cx-none.edn"
 must_fail "round 53: a plan with neither :modules nor :jdk-extra" "$w/c21.log" "$jp" plan "$w/cx-none.edn"
 expect "  (its message names :jdk-extra)" has "$w/c21.log" "absent only beside :jdk-extra"
 must_fail ":outside with a value neither :platform nor :class-path" "$w/c10.log" "$jp" plan "$ctl/outside-bad.edn" --base "$fx"
+# :roots-by (G4's A28): the rules on a plan line and in outside.args for j2g, their controls
+expect "A28 :roots-by: the plan's roots-by line holds each rule as EDN, a value each" \
+  bash -c '"$1" plan "$2" --base "$3" > "$4/rb.plan" 2>&1 && [ "$(grep -c "^roots-by" "$4/rb.plan")" = 1 ] \
+    && [ "$(grep "^roots-by" "$4/rb.plan" | awk -F"\t" "{print NF}")" = 3 ] \
+    && grep "^roots-by" "$4/rb.plan" | grep -qF "{:subtype-of [\"p.A\" \"p.B\"], :name-suffixes \"data/Other.manifest\", :concrete false}"' \
+  _ "$jp" "$ctl/roots-by.edn" "$fx" "$w"
+expect "A28: read writes --roots-by RULE into outside.args, one pair a rule, the first rule's text exact" \
+  bash -c '"$1" read "$2" "$4/rb" --base "$3" --no-classes > "$4/rb.log" 2>&1 \
+    && [ "$(grep -cx -- --roots-by "$4/rb/outside.args")" = 2 ] && [ "$(wc -l < "$4/rb/outside.args")" = 4 ] \
+    && [ "$(sed -n 2p "$4/rb/outside.args")" = "{:subtype-of \"ghidra.framework.plugintool.Plugin\", :name-suffixes [\"data/ExtensionPoint.manifest\" \"ext/*/suffixes.txt\"]}" ]' \
+  _ "$jp" "$ctl/roots-by.edn" "$fx" "$w"
+must_fail "a :roots-by rule without :name-suffixes" "$w/c-rb1.log" "$jp" plan "$ctl/roots-by-bad.edn" --base "$fx"
+must_fail "a :roots-by rule with a key of none of the three" "$w/c-rb2.log" "$jp" plan "$ctl/roots-by-key.edn" --base "$fx"
 must_fail "a resource outside META-INF in two modules, differing" "$w/c9.log" \
   "$jp" read "$ctl/res-dup.edn" "$w/c9" --base "$fx" --root "controls=$ctl" --no-classes
 expect "  (its message names the resource)" has "$w/c9.log" "the resource shared.txt in two modules (b's differs)"
