@@ -29877,3 +29877,50 @@ and peak in `gotimes.txt`, the objects over 200 MB listed.
 **Not verified.** The scan's completeness on a big program (a missed edge kind shows as an unexplained import, or a
 cycle, in tonight's j2g run); the graph's time and memory on SleighCompile (the samples' graphs took 15 s each in their 21 GB j2g, with 207,000 reached methods to sort through for a few program classes; E for SleighCompile: minutes); the compile of the
 packages as a chain; junitg1.
+
+## 2026-12-03 — the jrt gaps that stopped the Ghidra demo's sleighcompile filled: 148 of 150 .sla equal to the JDK's
+
+Branch jrt-gaps-1202 (off j2g-scc-1202 at 0b44aed35). The night of 12-02's run of the Ghidra demo's SleighCompile, built
+by Arbace (stage (c), the split by the class graph's components), stopped at calls of jrt's hand-written classes jrt
+lacked. Each filled generically, with JDK semantics (jdk26u), nothing Ghidra's:
+
+- `326a30909`, then `6de52524b` (the slice's tail spread: `append`'s variadic argument, which the first `bin/jrt test`
+  caught in Go's compile): `Runtime.removeShutdownHook(Thread)` as jdk26u's `ApplicationShutdownHooks.remove`: true for a
+  registered hook (it no longer runs), false otherwise, NullPointerException for null; once the hooks started, add and
+  remove throw IllegalStateException("Shutdown in progress"). Log4j's `DefaultShutdownCallbackRegistry`.
+- `3a9532cc2`: the static `AccessibleObject.setAccessible(AccessibleObject[], boolean)`: each element's flag, NPE for a
+  null array or element, with true checked before any is set. Log4j's `PluginBuilder`.
+- `164bc2777`: `ReentrantReadWriteLock`'s `Ctor`/`Ctor_Z` for a translated subclass's `super()` (j2g's decls wrote "jrt
+  lacks constructor ... for a subclass") and the protected `getOwner()`, the write lock's holder or null. Ghidra's
+  `ghidra.util.Lock`.
+- `e9d095c82`, then `b78a39ba4`: `System.getenv()` and `ClassLoader.findResource(String)` as j2g support functions (jrt
+  cannot name the translated `Map` or `URL`): `J2g_ClassLoaderFindResource` (a loader's own override, else null) and for a
+  super call `J2g_ClassLoaderFindResourceSuper` (ClassLoader's body, so an override's `super.findResource` does not call
+  itself; `m/support-super-helpers`); getenv first as a new `J2g_SystemGetenv` over `ProcessEnvironment.getenv()`, which
+  the night's j2g refused ("Go name J2g_SystemGetenv declared more than once in package jrt": out.ae already had the
+  REPL's reflective one over HashMap and Collections); `b78a39ba4` maps the direct call to that one (a
+  `support-call-helpers` entry's class may be a vector, every class it needs; `m/support-call-roots` reaches
+  `Collections.unmodifiableMap`). Log4j's `StatusLogger`, Ghidra's `GHelpClassLoader`.
+
+Tests: `bin/jrt test --package jrt` (go test over the printed module): TestRemoveShutdownHook, TestSetAccessibleArray,
+TestSubclassedReadWriteLock, TestReadWriteLock, TestSystem, TestManifest pass (the printer needs `GOMEMLIMIT=8GiB`:
+under the tool's 1500 MiB default the module's print thrashed for 30 minutes). TestThreadGroups fails when run without the
+rest of the suite (the system group's count under 3), not touched here. `bin/j2g-unit`: 358 pass, 7 fail, the same 7 as
+at 0b44aed35 (type annotations 1, invokers 6); its new `jrt-gaps` (`J2G_UNIT_ONLY=jrt-gaps`, fixture
+`test/j2g/unit/jrtgaps`) 9 of 9, among them J2g_SystemGetenv declared once, whose control (e9d095c82's out.ae) fails it.
+
+Proof (`.tmp/runs/proof-sleighcompile.sh` in the worktree, tonight's script with this worktree): j2g at e9d095c82 under
+the heavy lock at 36 GiB, 1 h 25 m 39 s, peak 26.2 GB, 55,301 classes analyzed, 4,903 program classes in jp_1 ... jp_6
+and jpdyn's shards, exit 1 for the duplicate name alone; its prog then patched as b78a39ba4 writes it (the second
+J2g_SystemGetenv line removed from `jrt/j2g_support.ae`) rather than a second 85-minute j2g; `bin/build-go` at 40 GiB,
+26 m 40 s, peak 12.8 GB (arbace/jrt's compile 352 s), a 1.29 GB executable. No "jrt lacks" of the six remains in j2g's
+report (14 other sites, none reached by the run). `bin/run-g1 run` over the 150 specs: every module exits 0, about
+4 minutes; `bin/run-g1 judge`: 148 of 150 .sla equal to the JDK's byte for byte; 0 differ only compressed, 2 differ, 0
+missing, 0 extra (the control: 3 crossed pairs equal, the reference's own equal neighbours). The night before: 0 of 150.
+
+The two that differ, ARM8_le and ARM8m_le (their _be twins equal): a decision node's field (startbit 12 size 4 against the
+JDK's 13 and 3). DecisionNode.getScore's entropy uses `Math.log`, which jrt gives as StrictMath (FdLibm; JRT-NOTES.md,
+"Decision: jrt's Math is StrictMath") while HotSpot on amd64 uses Intel libm's intrinsic, one ulp away for some
+arguments, enough to break a tie. Shown on the JDK itself: the ARM module's three specs compiled by jdk26u's java with
+`-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic` give byte for byte Arbace's ARM8_le and ARM8m_le (and its default
+the reference's). Matching would mean porting HotSpot's x86 log stub; not a small gap, left to the main session.
