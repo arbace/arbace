@@ -27670,3 +27670,20 @@ Sources: rustc-1.99.1-src's rustc_const_eval/src/interpret/step.rs (NonDiverging
 library/core/src/fmt/num.rs, rustc_target's x86_64 Rust ABI (scalar pair arguments).
 
 No gate.
+
+## 2026-12-03 — Rust C6: slice 33c, exp_u128's DECIMAL_PAIRS (queue 600c, VM)
+
+What was done:
+- Found the mechanism; no code change. rustc_codegen_llvm's load_operand (builder.rs) uses a constant global's initializer
+  in place of its load when the global is defined in the same LLVM module.
+  - DECIMAL_PAIRS is defined in core's cgu.07, exp_u128's unit, so exp_u128's reads fold to its byte string.
+  - exp_u64 (cgu.04) loads, as ours does everywhere.
+- Porting it needs rustc's CGU partitioning and the static's initializer in our codegen. The row is left with the finding.
+- vectors.rs's C3 row in the AOT inputs is likely stale: RUST-NOTES' six run records C3 own on all six and says the AOT
+  inputs were not re-recorded. Not claimed.
+
+Why: the coordinator's slice 33c.
+Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval); std's IR at the pin (core's cgu.04
+and cgu.07).
+
+No gate.

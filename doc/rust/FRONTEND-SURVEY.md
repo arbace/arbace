@@ -7502,6 +7502,28 @@ a third flag that 1.99.1's reference does not, because the default -O0 adds an o
 - Its siblings (exp_u64, the _fmt_inner bodies) load in both, with the same MIR form (`const {alloc: &&[u8; 200]}`).
 - What makes rustc's exp_u128 differ is still to be found.
 
+### Slice 33c: exp_u128's DECIMAL_PAIRS, the mechanism (queue 600c)
+
+The cause is in rustc_codegen_llvm, not in the MIR. rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs, `load_operand`
+(about line 777): before it emits a scalar's load, it checks whether the place is a global variable that is a constant with
+an initializer in this module and of the load's type. If so, it uses the initializer and emits no load.
+- In the std build's core units, `DECIMAL_PAIRS` (`static &[u8; 200]`) is defined in cgu.07, the unit of exp_u128 and of
+  u128's _fmt_inner and enc_16lsd: `hidden constant ptr @anon..32`.
+- exp_u128 is in that unit, so its `*DECIMAL_PAIRS` reads fold to `getelementptr @anon..32`.
+- exp_u64 and the other _fmt_inner bodies are in cgu.04, where the static is an `external hidden global` declaration with no
+  initializer, so they load. Ours loads everywhere, so they are equal.
+
+Porting it needs two facts our codegen does not have:
+- whether the static is defined in the function's own codegen unit (rustc's partitioning);
+- the static's initializer, here a pointer to its byte string's allocation.
+Taking both from rustc's IR at compare time would make the row depend on the record, so it is not done. No code change in
+this slice; the row stays differing (1 of core's 344 items).
+
+On vectors.rs's C3 in test/rust/aot-inputs-linux-amd64.edn ("callees 1592/1600, fn-symbols 884/892"): doc/rust/RUST-NOTES.md
+(the six run) records C3 own on all six eval cases, and says the AOT inputs were not re-recorded since. That row may be stale
+rather than refused facts. Re-recording it (`bin/rsi check --aot --record`, the host's) would show what is left; no class
+was claimed for it.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
