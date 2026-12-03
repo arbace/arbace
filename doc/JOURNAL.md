@@ -30331,3 +30331,46 @@ The user's three decisions, each as recommended:
 A correction to the handoff of 12-03 02:58 (not to this journal): "run-g1 exits 0 though modules fail" was wrong. My own one-off
 wrapper wrote `echo "$(date -u +%FT%TZ) run exit $?"`, and there `$?` is read after the `$(date)` substitution has reset it.
 `bin/run-g1` returns 1 when a module fails, and so does its judge.
+
+## 2026-12-03 — The user's goal narrowed (Rust independence, Ghidra completeness); the Ghidra demo's G3 and G4 prepared, GX1 and GY1 decided
+
+The user set the session's goal at 10:25 UTC: "100% for rust independence and ghidra completeness".
+- Rust's independence is 80 (`bin/crops-score`): eval and AOT are at 0.5, because each of the 6 samples still takes C2 (std's
+  instance bodies from the pack) and C6 (std's IR, built by Cargo, rustc and clang) from rustc.
+- Ghidra's completeness is read as every milestone of the demo (G1-G5) passing its judge, every non-pass in a recorded class.
+
+Rust: the Mac's answer 600-7 (queue 600, c50e04890) divides the work.
+- C2's rows are the VM's four lines.
+- The host takes three parts:
+  - C6, on branch rust-host-c6 off 600-rust-l2-whole-closure bc044c6eb: the runtime IR assembled from lib-unit's own outputs,
+    rustc's IR kept row by row only where a row is not equal, checked by behaviour against `test/rust/runtime/ir.sha256`'s build;
+  - coroutines, on rust-host-coro off rust-host-1202c fa287e7aa: H6's six layers;
+  - the switch from the pack, after 1203b's follow-ups: C2's input takes each body from own output where its row is equal, so C2
+    falls row by row.
+
+Ghidra (the demo repository /root/arbace-ghidra.git; Ghidra 12.2 pinned, never edited):
+- G3 prepared, on g3a 12082ea.
+  - The census: no Java program of Ghidra disassembles without the Application. `SolverTest`'s minimum is the route, and the
+    launcher's static closure is SleighCompile's exactly (2,809 files).
+  - A launcher of the demo's own, `ArbaceSleighExport`, writes one EDN line per instruction with its p-code.
+  - The corpus is 88 objects and executables of Arbace's own AX4, made by stage 0 at e89f5c3b5.
+  - The JDK reference: 4,913 instructions and 33,887 p-code ops. Determinism, crossed pairs, 51 mutants and release mode all hold
+    as they must.
+  - The three-way x86-64 check against AX4c agrees at 3,947 of 3,984 positions. The 37 others are classed: APX encodings Ghidra
+    lacks, FWAIT merged into FSTCW, and one resync.
+  - Arbace work items A23-A27: pre-Java-6 service lookup, `FileChannel` locks, `ProcessHandle.pid`, the bytecode route (not
+    taken), and triage. A23-A25 are being checked on g3-jrt-1203.
+- G4 prepared, on g4a d976248.
+  - `analyzeHeadless` always starts OSGi, so the demo has its own launcher, `G4Headless`, which follows processLocal without the
+    bundle host.
+  - Arbace will run Ghidra in release mode: a class resource is a `jar:` URL.
+  - The census: 13 modules, a type closure of 13,949 classes, 7,200 loaded at run time, and 18 analyzers.
+  - The JDK reference over six of Arbace's static ELFs (`bin/elf-g4`): 6 of 6 exports equal under every control (reopened,
+    determinism, another path, release layout, a narrower JDK). Mutants, crossed pairs and a tampered export fail.
+  - Arbace work items A28-A37, j2g estimated at 35-60 GiB without A30's pruning; 15-25 agent days and 3-5 nights.
+  - G5's section: `decompile`'s 79 C++ files, built first by the host's g++ in the oracle tier, later by the C++ crop.
+- The user's decisions:
+  - GX1 (a): msv's three companions (xsdlib, isorelax and relaxngDatatype 20050913) have no sources jar on Maven Central. Their
+    exact sources are fetched from their original origins, pinned by SHA-256, and proved against the binary jars' classes. The
+    other options were alliin's decompilation, the bytecode route A26, and stubs.
+  - GY1 (a): G4's program is the thirteen modules, not a release's full set.
