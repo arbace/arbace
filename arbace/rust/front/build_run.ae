@@ -579,6 +579,10 @@
             ;; (RF17: a constant's built body keeps its fake reads and user type ascriptions, which CTFE ignores)
             (storage-live storage-dead nop fake-read place-mention) nil
             raw (when-not (str/starts-with? (str (second st)) "AscribeUserType") (no "a statement" st))
+            ;; queue 600c (slice 32c): NonDivergingIntrinsic::Assume (hint::assert_unchecked's `assume(cond)`): CTFE checks the
+            ;; condition, false being UB (fmt::num's `const MAX_DEC_N = u128::MAX.ilog10() ..` through NonZero::ilog10)
+            assume (let [va (operand (second st))]
+                     (when (every? zero? (:bytes va)) (no "an assume of false (UB)" st)))
             assign (let [[_ p rv] st
                          ;; queue 600e (slice 24e): a store into a local array's element (`index[i] = ..`): the element's bytes
                          ;; replaced in the array's value, the rest of the statement's evaluation on a scratch local
@@ -1833,7 +1837,10 @@
                    ;; (queue 600c: a const fn the export lacks wanted, `Float::LARGEST_POWER_OF_TEN`'s pow2_to_pow10)
                    (when (and *inline-const-wanted* (string? cd) (nil? (get (native-core-map) cd)))
                      (swap! *inline-const-wanted* conj [cd []]))
-                   (when-let [e (and (< @depth 3) (get (native-core-map) cd))]
+                   ;; (queue 600c, slice 31c: eight calls deep, as eval-const-whole's: fmt::num's
+                   ;; `const MAX_DEC_N: usize = u128::MAX.ilog10() as usize + 1` calls ilog10, checked_ilog10, NonZero's ilog10 and
+                   ;; int_log10::u128, four deep)
+                   (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
                      (swap! depth inc)
                      (try (binding [*arg-values* vals]
                             (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil lay lc true))
