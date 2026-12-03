@@ -30408,3 +30408,15 @@ name, temp files, `deleteOnExit`, a truncated header) matches the JDK on stage 0
 read-only: Go's "write PATH: bad file descriptor" in place of the JVM's "Bad file descriptor". `ioError` (go/arbace/jrt/files.ae) takes
 `lastErrorText`'s, as the open natives did; `TestHostFilesErrorText` holds it. Alternatives: leave it (a Ghidra test compares
 the text, a user reads it); rewrite each caller (one function serves them all).
+
+A35 (g4-jrt-1203), generic signatures and final-field writes as gson uses them: present but for one native; built. `Binder.java`
+(generic field, method and class types with type variables, wildcards, generic arrays and a type token; `toGenericString`; a runtime
+annotation; writes to a final instance field after `setAccessible(true)`, refused for a static final and a record's field) passes on stage 0
+as on the JDK. Missing: `sun.misc.Unsafe.allocateInstance`, gson's last resort for a class with no no-argument constructor. Built as a
+table entry of the class, not a reflection of the struct: `ClassInfo.Alloc` made by j2g's `C_Alloc` (one line a concrete instantiated
+class) only in a program whose reached set holds the method, so no other program or the shipped build grows; `Unsafe.AllocateInstance`
+initializes the class and calls it, with HotSpot's refusals. Alternatives: reflect a zero struct from `ClassInfo.Go` (jrt has no
+type-to-value registry, and the struct's type is not reachable from the table without a func anyway); always write `C_Alloc` (about one
+line a class in the shipped build for a rarely used method). Limits: interpreted classes (the REPL's Java forms) have none, so it is an
+InstantiationException there; proved at the unit level (jrt's `TestAllocateInstance`, j2g's `bin/j2g-unit` case `alloc`), not in a
+whole-program build.

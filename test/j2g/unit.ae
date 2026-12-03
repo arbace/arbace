@@ -956,6 +956,60 @@
            (and (contains? (heads rw) ".Ctor") (contains? (heads rw) ".GetOwner__Thread"))
            (pr-str (heads rw))))))
 
+;; G4's A35 (the Ghidra demo's gson binding of CharsetInfo, which has final fields and no no-argument constructor: gson's UnsafeAllocator
+;; calls sun.misc.Unsafe.allocateInstance): j2g writes C_Alloc, the class's zero struct, and registers it as ClassInfo.Alloc, for each
+;; instantiated concrete class when the program reaches that method (:alloc?, main/run), for no abstract class or interface, and for no
+;; class when it does not. The fixture test/j2g/unit/alloc: Bean (final fields, one constructor with arguments), Shape (abstract),
+;; Face (an interface); the controls: the switch off, the class not instantiated.
+
+(defn test-alloc []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/alloc" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        mw (fn [extra] (let [mw (merge {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})} extra)]
+                         (assoc mw :subclass-index (m/make-subclass-index mw))))
+        forms (fn [extra n]
+                (w/with-world world
+                  (binding [m/*w* (mw extra) env/*declared* (:classes e)
+                            code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                            decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                    (try (doall (decls/class-forms n)) (catch Throwable t [(str "threw: " t)])))))
+        gn (fn [n] (w/with-world world (binding [m/*w* (mw {})] (m/go-name n))))
+        funcs (fn [f] (set (for [x f :when (and (seq? x) (= 'go/func (first x)))] (str (second x)))))
+        alloc-fn? (fn [s] (boolean (re-find #"_Alloc$" s)))
+        registered (fn [extra n]
+                     (w/with-world world
+                       (binding [m/*w* (mw extra) env/*declared* (:classes e)]
+                         (m/alloc-new? n))))]
+    (check "alloc: the fixture analyzes" (and (seq own) (empty? (:failed world))) (pr-str (:failed world)))
+    (check "alloc: with :alloc?, Bean has its C_Alloc beside its constructor"
+           (and (contains? (funcs (forms {:alloc? true} "al/Bean")) (str (gn "al/Bean") "_Alloc"))
+                (contains? (funcs (forms {:alloc? true} "al/Bean")) (str (gn "al/Bean") "_New_String_I")))
+           (pr-str (funcs (forms {:alloc? true} "al/Bean"))))
+    (check "alloc: C_Alloc is the zero struct (addr (lit Bean)), no constructor run"
+           (some #(and (seq? %) (= 'go/func (first %)) (= (str (gn "al/Bean") "_Alloc") (str (second %)))
+                       (= (list 'addr (list 'lit (symbol (gn "al/Bean")))) (last %)))
+                 (forms {:alloc? true} "al/Bean"))
+           (pr-str (filter #(and (seq? %) (alloc-fn? (str (second %)))) (forms {:alloc? true} "al/Bean"))))
+    (check "alloc: control: without :alloc? (the program never reaches Unsafe.allocateInstance) no class has one"
+           (and (seq (forms {} "al/Bean")) (not-any? alloc-fn? (funcs (forms {} "al/Bean"))))
+           (pr-str (funcs (forms {} "al/Bean"))))
+    (check "alloc: an abstract class and an interface have none"
+           (and (seq (forms {:alloc? true} "al/Shape")) (seq (forms {:alloc? true} "al/Face"))
+                (not (registered {:alloc? true} "al/Shape")) (not (registered {:alloc? true} "al/Face"))
+                (not-any? alloc-fn? (funcs (forms {:alloc? true} "al/Shape")))
+                (not-any? alloc-fn? (funcs (forms {:alloc? true} "al/Face"))))
+           (pr-str [(funcs (forms {:alloc? true} "al/Shape")) (funcs (forms {:alloc? true} "al/Face"))]))
+    (check "alloc: registered (ClassInfo.Alloc) for Bean when instantiated, not when the world's instantiated set lacks it"
+           (and (registered {:alloc? true} "al/Bean") (registered {:alloc? true :inst #{"al/Bean"}} "al/Bean")
+                (not (registered {:alloc? true :inst #{"al/Shape"}} "al/Bean"))
+                (not (registered {:alloc? false} "al/Bean"))))
+    (check "alloc: Alloc is a derived name (ClassInfo.Alloc's C_Alloc): a static field named Alloc is C_Alloc_f"
+           (= "C_Alloc_f" (nm/static-field-name "C" "Alloc")) (nm/static-field-name "C" "Alloc"))))
+
 ;; 2026-11-30 (the Ghidra demo's antlr tool, job 2: "j2g: root class not found: AntlrGradle"): a file of Java's unnamed
 ;; package, which repr/java writes with no in-ns, was dropped by j2g's world without a word. The fixture
 ;; test/j2g/unit/unnamed: Top and Helper in the unnamed package, Top calling Helper by its simple name; the control u/Named,
@@ -2342,6 +2396,7 @@
   (test-cut-world)
   (test-cut-iface)
   (test-jrt-gaps)
+  (test-alloc)
   (test-unnamed-package)
   (test-inherited-static-accessor)
   (test-forname)

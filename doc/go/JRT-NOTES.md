@@ -4331,3 +4331,26 @@ compare). `ioError` (files.ae) now gives `lastErrorText`'s, as `fileErrorText` a
 operation and path dropped, first letter upper case). `TestHostFilesErrorText` (filesystem_test.ae) holds it: a write to a read-only
 handle, a read from a write-only one, an absent path, a directory. The fixture passes on the JDK; on stage 0 it passes once an executable
 is built with the change (the seed's stage 0 predates it and still prints Go's text).
+
+## As built: G4's A35, generic signatures and final-field writes as gson uses them; Unsafe.allocateInstance built
+
+**Present but for one native; built.** `test/jrt/g4/Binder.java` binds data to classes as gson's reflection does: the generic types of
+fields and methods (`getGenericType`, `getGenericReturnType`, `getGenericParameterTypes`: `ParameterizedType` with owner and raw type,
+`TypeVariable` with its bounds, `WildcardType` upper and lower bounds, `GenericArrayType`), a type token (an anonymous subclass's
+`getGenericSuperclass`, as `TypeToken` captures `List<Map<String,int[]>>`), `getGenericInterfaces`, `toGenericString`, a runtime
+annotation read (`@Named`), writes to fields through `Field.set` (a private final instance field after `setAccessible(true)`: written, as
+JDK 26 does, with its warning on stderr; a static final and a record's field refused with `IllegalAccessException` and the JDK's text).
+All of it passed on stage 0 unchanged. What was missing is the last step of gson's `UnsafeAllocator`, a class without a no-argument
+constructor: `sun.misc.Unsafe.allocateInstance` ("jrt lacks jdk.internal.misc.Unsafe.allocateInstance", the jrt manifest had no entry).
+Built: `ClassInfo.Alloc` (class.ae), a `func() any` making the class's zero struct, which j2g writes as `C_Alloc` for each instantiated
+concrete class (`m/alloc-new?`: not an interface, abstract class, enum or annotation; arbace.j2g.model, decls, out, names) only when the
+program reaches `sun.misc.Unsafe.allocateInstance` (RTA's reached set, `:alloc?` in main.ae), so no other program grows;
+`Unsafe.AllocateInstance_Class__O` (unsafe.ae) runs the class's initializer, then Alloc, with HotSpot's refusals (null: NullPointerException;
+`Class`: IllegalAccessException; a primitive, an array, an interface, an abstract class or a class without Alloc:
+InstantiationException of its name); the manifest, its test and the reflect tables regenerated (`bin/jrt manifest`). Tested at the unit
+level: `TestAllocateInstance` (reflect_test.ae: a struct made with no constructor, its fields at their defaults, the initializer run
+once, each refusal) and j2g's `bin/j2g-unit` case `alloc` (test/j2g/unit/alloc: a class with final fields and a two-argument
+constructor, an abstract class and an interface; seven checks: C_Alloc written for the first and not for the others, written
+only when the world reaches the method). Not covered: a class the interpreter defines (the REPL's Java forms) has no C_Alloc, so
+allocateInstance of it is an InstantiationException there; and no whole-program run of a gson-like program (a build of several
+minutes; test/programs/databind's data binder is the natural host, for the translation tier).
