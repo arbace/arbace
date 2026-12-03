@@ -27136,3 +27136,26 @@ essential` passed (340 s), `core-essential` passed (270 s).
 Alternatives considered: building StateTransform for the coroutines and the upcast's vtable slots (each a pass of its own, beyond
 the part); taking the "pipeline failed" class (5, the smaller; cfg-expr.rs's fragment-aware cfg left); making the probe's
 RF_CORE_ATTRS=none results the measure (they differ from the real build's, var-defined-after-early-return.rs's reason among them).
+## 2026-12-03 — H6: trait upcasting's vtable slots, coroutines diagnosed (queue 600 H6, main host)
+
+What was done: on `rust-host-1202c` after H5's 609f983e9 (doc/rust/RUST-NOTES.md, "H6"). 600c's slice 27c nested supertrait
+vtable cherry-picked first (36f0ad4f2 mono.ae from fd50ee4f4, aa74d2f97 build_run.ae from 2e56147e8). Trait upcasting, one commit
+per file: c1951e2c2 (typeck.ae: the TraitUpcasting candidate, the target principal a supertrait of the source's at its arguments),
+2ff23b316 (mono.ae: vtable-entries walked by trait ref at the principal's arguments, as rustc_trait_selection's
+prepare_vtable_segments, so `dyn Foo<bool>` with `Foo<T>: Bar<i32> + Bar<T>` has both Bar segments; a generic supertrait's
+TraitVPtr and methods at its own arguments; supertrait_vtable_slot; dyn-upcasts in program-facts' `:vtables`), 5cbfccec1
+(build_run.ae: an upcast carries `[:upcast SLOT]`), 7b3e7d79a (codegen.ae: unsized_info's load of the target's vtable from the
+source's slot). correct-supertrait-substitution.rs builds own and passes. Coroutines: 9f7ffc064 (codegen.ae: a coroutine's
+aggregate, discriminant = variant index, upvars in the prefix; the "Zero length BigInteger" refusal gone), then the diagnosis of
+what own builds need, layer by layer (lower, typeck, build, StateTransform with its dataflows and drop shim, mono's coroutine
+layout and resolution, rsdump's printing of coroutine types), written in RUST-NOTES.md.
+
+Results (9f7ffc064, H3's pack and pins as H5, restored after; no --record): core-attrs 23 min 47 s; the 76: built own 65 -> 66,
+pass 70 -> 71 (every own program passes); the 87: pass 77 -> 78; not own 10 (pipeline failed 4, record body 3, local instance
+not collected 2, codegen refused 1). synthetic 67 of 67 own 67, samples 6 of 6 own 5: H5's. `bin/rust-front essential` and
+`core-essential` passed.
+
+Alternatives considered: computing the upcast's slot in codegen from the printed types (codegen knows no traits; the front's
+facts carry it, as the vtables do); replacing the walk by def with the walk by trait ref everywhere (kept by def where no
+arguments are known, as a virtual call's slot by method, so nothing else moves); porting StateTransform within the part (the
+front has no coroutines before it: lower, typeck and build come first, a line of its own).

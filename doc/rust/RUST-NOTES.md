@@ -1643,3 +1643,82 @@ GOMAXPROCS=4 bin/rust-front core-essential` passed (the summary is `core-essenti
 
 Not run: the record, the AOT level, the gate. Not done: the coroutine and upcast refusals, the remaining pipeline failures, the
 two record-body causes and the uncollected core instance (std's and core's export, C6's line).
+
+## H6: trait upcasting's vtable slots, and coroutines diagnosed (2026-12-03, branch `rust-host-1202c`)
+
+Queue 600's part H6 (the Mac's coordinator, after H5): trait upcasting's vtable slots (correct-supertrait-substitution.rs, from
+600c's 27c nested supertrait vtable), then coroutines' StateTransform (addassign-yield.rs, resume-live-across-yield.rs) at least to
+its diagnosis; measured once over the 76 and samples,synthetic as H5, no `--record`. Base H5's 609f983e9; scripts, lists and logs
+in the worktree's `.tmp/h6/` (H5's scripts, `launch.sh` the measure's order, the essentials after it).
+
+**27c taken first** (cherry-picked, one file each): 36f0ad4f2 (mono.ae, 27c's fd50ee4f4: vtable-alloc's `:vptr` a nested
+vtable of a supertrait without parameters) and aa74d2f97 (build_run.ae, 27c's 2e56147e8: a `[:vtable NV]` entry its own
+allocation, relocated).
+
+**Trait upcasting** (correct-supertrait-substitution.rs: `trait Foo<T>: Bar<i32> + Bar<T>`, `x as &dyn Bar<bool>` of a
+`&dyn Foo<bool>`):
+- c1951e2c2 typeck.ae: dyn-upcast? took only the same principal; `upcast-principal!` takes the target principal when it is a
+  supertrait of the source's, elaborated at its arguments (the TraitUpcasting candidate), its arguments unified. The cast then
+  builds as H4's coercion cast, `PointerCoercion(Unsize, AsCast)`.
+- 2ff23b316 mono.ae: vtable-entries at the principal's arguments walks prepare_vtable_segments by trait ref (`dyn Foo<bool>`:
+  `[drop size align Bar<i32>::bar Bar<bool>::bar TraitVPtr(Bar<bool>)]`, two Bar segments where the walk by def saw one), each
+  entry with its trait's arguments; vtable-alloc's `:vptr` is the supertrait's vtable at those arguments (27c's refusal of a
+  generic supertrait kept for the walk by def, the fallback); vtable-instance and local-impl-method take the entry's arguments,
+  the collector's vtable roots and unit-refs follow; supertrait-vtable-slot (the TraitVPtr's index, `:same` when the target's
+  segment needs none: a prefix, or a trait without methods) and dyn-upcasts (a body's casts between trait objects of different
+  principals) give program-facts' `:vtables` an `{:upcast SLOT}` entry per upcast (upcast-slot-in for lib units).
+- 5cbfccec1 build_run.ae: fix-cast's cast from a trait object takes its body's upcast entry (no other cast takes one) and
+  appends `[:upcast SLOT]`.
+- 7b3e7d79a codegen.ae: unsized_info between trait objects: `[:upcast N]` loads the new metadata at N x 8 of the old vtable,
+  `:same` keeps it. correct-supertrait-substitution.rs builds own and passes.
+
+**Coroutines** (diagnosis, one piece done): 9f7ffc064 codegen.ae: the record's `Aggregate(Coroutine)`
+was refused with "Zero length BigInteger": a coroutine's layout lists no discriminants (CoroutineArgs::discriminant_for_variant:
+the variant's index, UNRESUMED 0) and its upvars are the prefix's fields, not the Unresumed variant's. With it addassign-yield.rs
+builds with the record's `foo` ("a body taken from the record": `yield` is `:err`), and resume-live-across-yield.rs reaches "a
+local instance not collected" (the coroutine's resume body `main::{closure#0}`, which the record holds but mono neither collects
+nor builds). What own builds need, by layer (the front has none of it; passes.ae's StateTransform slot is the identity):
+1. lower.ae: `Yield` (now `{:kind :err :ast Yield}`) and a `#[coroutine]` closure as a coroutine (movable or `static`).
+2. typeck.ae and capture_check.ae: the coroutine type (ClosureArgs' coroutine parts: resume, yield, return, witness), the
+   closure's parameter its resume type (`|mut _d|`), check_expr_yield (the value coerced to the yield type, the expression's
+   type the resume type), the builtin `Coroutine<R>` impl (the coroutine candidate: `g.as_mut().resume(x)`), captures.
+3. build.ae: the coroutine's body (`_1` the coroutine, `_2` the resume argument, `Yield` terminators with their resume and drop
+   targets) and the parent's `Aggregate(Coroutine)`; also resume-live-across-yield.rs's `static DROP: AtomicUsize =
+   AtomicUsize::new(0)` ("a static's value :call").
+4. passes.ae, StateTransform (rustc_mir_transform's coroutine pass): the dataflows not yet ported (MaybeStorageLive,
+   MaybeRequiresStorage, MaybeLiveLocals, MaybeBorrowedLocals) for the locals live across a suspension and their storage
+   conflicts; the CoroutineLayout (saved locals, each Suspend<i> variant's fields); the transform as the record shows it:
+   `_1: Pin<&mut G>`, a copy of `_1.0`, saved locals as `(*_6).downcast(3+i).field(j)`, the entry switch on the discriminant (0
+   the start, 1 and 2 the "coroutine resumed after completion"/"after panicking" asserts, 3+i a resume point storing `_2`),
+   `Yield` as `_0 = CoroutineState::Yielded(v); discriminant(*_6) = 3+i; return`, `Return` as `Complete` with discriminant 1,
+   cleanup blocks setting POISONED (2); and the coroutine drop shim (the record's `DropGlue(Coroutine(..))` body: a switch on the
+   discriminant, the current Suspend<i>'s saved locals dropped).
+5. mono.ae: the coroutine's layout (rustc's coroutine layout: a prefix of upvars, the tag and the saved locals more than one
+   variant holds; the variants overlapping by the storage conflicts; addassign-yield.rs's first: size 40, a u8 tag at 32 valid
+   0..=3, Suspend0's fields at 0 and 24), `<G as Coroutine<R>>::resume` resolved to the closure's Item, G's drop glue the drop
+   shim, v0 symbols and `{coroutine@..}`/`{static coroutine@..}` names.
+6. The records: rsdump prints a coroutine type as `(other "Coroutine(DefId(0:4 ~ ad")`, truncated; an equality by probe of
+   the coroutine bodies needs it printed as data.
+
+**Measure** (9f7ffc064, pins rewritten as H5 and restored; core-attrs rebuilt alone first, 23 min 47 s, 2.3 GB,
+10,399 functions; rsi-build in H3's eight parts, 1.6 to 11 minutes each; the check in four parts two at a time, 10 minutes):
+
+| | H5 | H6 |
+|---|---:|---:|
+| the 76: built own | 65 | **66** |
+| the 76: pass | 70 (65 own, 5 pack) | **71** (66 own, 5 pack) |
+| the 11 with compile flags: pass | 7 | 7 |
+| the 87: pass | 77 | **78** |
+
+Every own program passes. The 76's five failures: abi-sysv64-arg-passing.rs (`:ci-param-width`), valid.rs (`:c-variadic`), and
+three unclassed, an undefined std/core instance at the run on the pack's IR (const-typeid-of-rpass.rs, resume-live-across-yield.rs,
+async-drop-box.rs). The 10 of the 76 not own: the pipeline failed 4 (abi-sysv64-arg-passing.rs, cfg-expr.rs, assoc-const.rs,
+async-drop-box.rs, as H5), a body taken from the record 3 (rfc-1014.rs, const-typeid-of-rpass.rs, and addassign-yield.rs, from
+"codegen refused"), a local instance not collected 2 (var-defined-after-early-return.rs, and resume-live-across-yield.rs, from
+"codegen refused"), codegen refused 1 (valid.rs, va_arg).
+
+**samples and synthetic** (H5's parts, 20 to 29 minutes, peak 6.4 GB): synthetic **67 of 67, own 67**, samples **6 of 6, own 5**
+(threads.rs): H5's numbers; the four controls differ. `bin/rust-front essential` passed (278 s, 1.8 GB), `core-essential` passed
+(equal 566, 217 s, 2.2 GB).
+
+Not run: the record, the AOT level, the gate. Not done: the coroutines' front end and StateTransform (above).
