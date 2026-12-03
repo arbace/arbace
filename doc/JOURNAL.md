@@ -30392,3 +30392,12 @@ the heavy lock) and j2g's unit tests, and said so.
 A29: `ScanJars.java` passes on stage 0 unchanged: `JarFile` over a jar the program writes (entries in order, deflated, stored and
 70,000-byte entries, the manifest, directory entries, an absent jar's `NoSuchFileException`, a non-zip's `ZipException`), the `jar:`
 URL's `JarURLConnection`, a directory walk, and junit 4.13.2's real jar (389 entries, every CRC-32 checked). Present; nothing built.
+
+A33 and A36 (g4-jrt-1203): both present.
+- A33 `Daemons.java`: pools and timers of daemon threads never shut down, a blocked daemon, the common pool, shut-down pools not awaited,
+  and a non-daemon thread sleeping when main returns, with a shutdown hook. Run as a program's main (`arbace -e`, `RunMain` ending it:
+  the interpreter's script runner exits at once and would hide the wait), stage 0 prints the JDK's ten lines in the JDK's order, status 0,
+  1.7 s. The mechanism was already there (`RunMain`'s `WaitNonDaemon` and hooks, JC9; `TestRunMain`; the smoke test).
+- A36 `Charsets.java`: the standard set and the loop of `CharsetInfoManager` over `Charset.availableCharsets()` (68 names here, 60 on the
+  JDK limited to java.se, 173 on the full one; the eight extra are jdk.charsets' share files compiled into java.base), all working.
+  jdk.charsets is not needed.

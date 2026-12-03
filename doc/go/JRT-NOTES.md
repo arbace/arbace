@@ -4287,3 +4287,32 @@ entry, an absent entry `FileNotFoundException`, and a package's entries listed t
 name equal to `unzip -Z1`'s in order, every entry read through `getInputStream` and its CRC-32 and size checked against the central
 directory. jdk26u restricts the names in a `JarURLConnection`'s "JAR entry not found" message by default
 (`jdk.internal.util.Exceptions`), so the fixture checks its start only. Nothing built.
+
+## As built: G4's A33, thread pools and daemon threads at the end of a program
+
+**Present.** `test/jrt/g4/Daemons.java` leaves what Ghidra leaves at the end of an analysis: a `ThreadPoolExecutor` of named daemon
+threads never shut down (eight tasks, a task's uncaught exception ending its worker, the next task served), a
+`ScheduledThreadPoolExecutor` of daemon threads running a periodic task and a one-shot, a `java.util.Timer("daemon-timer", true)`, a daemon
+thread blocked forever on a queue, a `CompletableFuture`'s common pool (daemon threads), a fixed and a cached pool of non-daemon threads shut
+down by their owner and not awaited, and a non-daemon thread still sleeping when `main` returns, with a shutdown hook. It runs as a
+program's main does (`arbace -e` calling `Daemons/main`, so `RunMain` is what ends it, not the interpreter's script runner, whose
+`System.exit(0)` would hide it) and prints, on stage 0 as on the JDK, the same ten lines in the same order, "main returns", then "non-daemon
+done", then "hook ran", status 0, in 1.7 s: the process waits for the non-daemon thread, runs the hook and does not wait for any
+daemon (`RunMain`: `WaitNonDaemon`, `runShutdownHooks`; `TestRunMain`'s unit test and `bin/arbace-go --smoke`'s "non-daemon threads at
+main's end" are the same mechanism). jdk26u's `ThreadPoolExecutor`, `ScheduledThreadPoolExecutor`, `Executors` and `FutureTask` are
+translated (JC5), so their behaviour is the JDK's. Nothing built. What the fixture does not show: the same program with its main
+translated by j2g (the executors and `RunMain` are the shipped ones either way).
+
+## As built: G4's A36, the charsets a program meets without jdk.charsets
+
+**Present.** `test/jrt/g4/Charsets.java` does what `CharsetInfoManager` does and more, and passes on stage 0 unchanged: the standard set (US-ASCII,
+ISO-8859-1, UTF-8, UTF-16, UTF-16BE, UTF-16LE, UTF-32, UTF-32BE, UTF-32LE) by `forName` (case-insensitive and cached, the aliases `latin1`,
+`utf8`, `ascii`), the bytes of a text with a surrogate pair and a euro sign in each (UTF-16's big-endian BOM, a little-endian BOM read),
+`getBytes`, `new String`, `encode`, `decode`, `OutputStreamWriter` and `InputStreamReader` with a charset and by name, malformed and
+unmappable input replaced and reported (`MalformedInputException`, `UnmappableCharacterException` with their lengths),
+`UnsupportedCharsetException`, `IllegalCharsetNameException`, `UnsupportedEncodingException`, and the loop over
+`Charset.availableCharsets()`: 68 names, sorted ignoring case, each found by `forName` and its aliases, each with a decoder, each that can
+encode with an encoder and a round trip of "A", the single-byte ones decoding all 256 byte values. The world lists 68 charsets, the JDK
+limited to `java.se` 60 and the full JDK 173; the eight extra are the ones jdk.charsets' share files compile into java.base here
+(ISO-2022-JP, ISO-2022-JP-2, x-PCK, x-eucJP-Open, x-windows-50220, x-windows-50221, x-windows-950, x-windows-iso2022jp), a superset of
+the narrow JDK's, on which G4's export is equal (§4's narrow-JDK control). jdk.charsets is not needed. Nothing built.
