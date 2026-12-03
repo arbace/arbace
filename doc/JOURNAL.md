@@ -30515,3 +30515,18 @@ rejected for the support-function route `getenv` and `inheritedChannel` already 
 console-null and console-tty (under `script -qefc`), both pass on jdk26u's JDK (`--jdk`). Not yet run: the Go test (`TestIsTerminal` and the six
 owed), `bin/jrt-convert update` (jdk/ forms of the five classes), the build and the fixtures on the new executable: the heavy lock was held
 ("hold-small-heavy", job 4 round 2) and the disk at 26 GiB free. `bin/jrt-convert predict` timed out at 600 s here (not needed).
+
+## 2026-12-03 — jrt-1203: jdk/ updated for java.io.Console (read by the 12-01 tool javac-9ca3867c)
+
+`bin/jrt-convert update` (1585 s, heavy lock 12 GiB): 4020 Java files read, 4020 converted, 0 failed, 0 javac errors, 7887 javac classes; 4272 of 4280 forms files equal to
+the committed ones, 2 different (jdk/forms/java/io.ae, whose package namespace loads the two new classes, and jdk/forms/jdk/internal/jrt/HostFiles.ae: the two
+natives), 6 added (java/io/Console.ae, ProxyingConsole.ae, jdk/internal/io.ae, jdk/internal/io/{JdkConsole,JdkConsoleImpl,JdkConsoleProvider}.ae), 0 removed; with
+jdk/sources.txt (+5) and jdk/provenance.edn (:sources 4020, :forms 4280, :host). The first run failed at the generate step (the worktree has no javac tool,
+exit 1, nothing written); the second used the gate's kept tool `javac-9ca3867c019561db2d88`, built 2026-12-01 from next 7ee3e80f4 (journal above, 12-01), with
+REPR_JAVA_STALE_OK=1: the checkout's javac key has moved since.
+
+Why the stale tool's forms are a current tool's: `git diff --stat 7ee3e80f4..HEAD -- arbace/repr/java arbace/classes jdk/javac overlay/jdk/javac` names three
+files: arbace/classes/analyze.ae (4bd6aaa95: the dynamic var `*method-refusal*`, nil by default, bound only by j2g's load-world, so the reader's path is the
+old one), jdk/javac/edge.edn (4ec65baca) and jdk/javac/generated.sha256 (46c900f6a): data, not the reader. arbace/repr/java is unchanged, its hash in
+every provenance file is the same (6d6481637c06, `bin/provenance-check` passes), and the proof by output: all 4272 other forms files came out byte for byte the
+committed ones. The coordinator accepted it on those conditions. `jdk/provenance.edn`'s `:host` is the stale tool's key (`verify` does not compare it, JFS32).

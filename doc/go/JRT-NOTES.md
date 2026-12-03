@@ -4484,4 +4484,4 @@ JDK run without JLine: **null unless standard input and standard output are both
 - **Tests.** `TestIsTerminal` (filelock_test.ae: `/dev/null` is not a terminal, `/dev/ptmx`'s master is); the fixture `test/jrt/g4/Consoles.java`,
   run by `test/jrt/g4/check` as `console-null` (stdin and stdout redirected: `System.console() == null`, the same answer twice) and
   `console-tty` (under `script(1)`, both a pseudo-terminal: a console with a writer, a reader, a charset, `printf`, `format` and `flush`
-  working), both passing on jdk26u's JDK (`--jdk`) as the reference. `bin/jrt-convert update` committed jdk/ with the new classes.
+  working), both passing on jdk26u's JDK (`--jdk`) as the reference. `bin/jrt-convert update` wrote jdk/ with the new classes (6 forms files added, java/io.ae and HostFiles.ae changed, 4272 of 4280 equal to the committed forms), read by the 12-01 javac tool javac-9ca3867c (next 7ee3e80f4: see the journal, 2026-12-03).
