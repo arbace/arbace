@@ -27633,3 +27633,28 @@ and the exp_u128/exp_u64 chain past MAX_TEXT_LEN.
 Why: the coordinator's slice 31c; the VM suspends.
 
 No gate.
+
+## 2026-12-03 — Rust C6: slice 31c, the single core and alloc export and the exp_u128 chain (queue 600c, VM)
+
+What was done:
+- After the suspension, merged:
+  - e655c0b6e (600g 34g, the amended head; 954348136 was merged first);
+  - 2c221cc38 (600g 36g), fd4235634 (600g 37g), 0cf248f1d (600e 29e) and fe01a76dd (600e 30e).
+- Keys over the 74 cases: core 342 keys (600g's list) plus exp_u128's two; alloc 36 (600e's list).
+- The inline keys of 600g's and 600e's lists and the exp chain's were folded in. One whole core export (1,920 bodies) and
+  one whole alloc export (459 bodies) on fe01a76dd's merge.
+- Rounds:
+  - core: 342 of 344 items, 977 of 980 L2. The non-equal ones: exp_u128 and exp_u64 refused, Option<u128>::unwrap_unchecked
+    differs, Range's spec_nth_back and size_hint not exported.
+  - alloc: 36/36 items, 379/379 L2.
+  - The backtrace crates: unchanged and all equal.
+- Probe p32 (600g's CopyProp): ResUnits::parse equal.
+- The exp_u128 chain:
+  - b5c888f36 collect (shared): `.len()` of a string literal is its UTF-8 bytes; MAX_TEXT_LEN's array is 43.
+  - A WIP commit in build_run: eval-local-const's const-fn calls eight deep.
+  - Keys for the function's own constants.
+  - It stops at hint::assert_unchecked in MAX_DEC_N's CTFE (a statement eval-promoted does not take).
+
+Why: the coordinator's slice 31c and its later additions.
+
+No gate.
