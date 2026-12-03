@@ -30431,3 +30431,72 @@ plan line `roots-by` appears only with rules, because `test.bash` reads `outside
 A37 (g4-jrt-1203), from G2's analyze (plan/G2.md section 11.7, the coordinator's list): `AtomicReference.getAndUpdate` and its three kin, built
 in atomic.ae (the function as `any`, its `apply` through an anonymous interface; `AtomicInteger`, `AtomicLong`, the arrays and the updaters
 already had the family: the arrays and updaters are translated Java). Fixture `test/jrt/g4/Atomics.java`, `TestAtomicUpdates`.
+
+## 2026-12-03 — g3-jrt-1203, A23: a library's own service files at run time (checked by reading, a fixture added)
+
+Branch g3-jrt-1203 off next (9d7615fea), for the Ghidra demo's G3 (plan/G3.md §7, A23-A25; generic machinery, nothing Ghidra's).
+Checked by reading: j2g's registry (`arbace/j2g/meta.ae` `services`, `service-roots`; J2G-SPEC §4.1) reads every
+`META-INF/services/S` of the program's `--resources` directories in class path order and roots each provider's constructors
+and `provider()` once S is reached (the class, not a `ServiceLoader` site); `ClassLoader.getResources` returns every
+directory's entry in order (A5's `test/programs/resources`). So a library that reads the file itself and calls
+`Class.forName(NAME).newInstance()` reaches the translated provider: nothing to build. Added the fixture
+`test/programs/spi-legacy` (two jars' services files, a comment, a blank line, a duplicate, a listed class no program has,
+an entry no jar has as the negative control, a provider no file names; Java in `source/`, read by `bin/repr-java read` on
+the gate's javac tool, 5 files converted; `runs/main.out` written by hand from the JDK's semantics). Not yet run: it needs
+a build of this checkout (the runtime key changes with A24) and the disk, at 15 GiB while Ghidra's job 4 builds, forbids
+one (the lead's rule: none under 35 GiB, stop under 20); to run with `bin/arbace-go --build-program --check spi-legacy`.
+
+## 2026-12-03 — g3-jrt-1203, A24: FileChannel.tryLock and lock between processes (built; the proofs not run yet)
+
+Checked by reading: jrt's `FileChannelImpl` (overlay/jdk/java.base/sun/nio/ch) locked only against the process's own other
+locks (`HostFileChannels`' table, `OverlappingFileLockException`); its header said "not against other processes'", and no
+native took a host lock (no flock or fcntl lock in go/arbace/jrt but the store's `refs/.lock`). Built (commit of this
+entry): `HostFiles.tryLock` and `unlock` over natives `HostFiles_Lock0_I_J_J_Z__Z_native` and
+`HostFiles_Unlock0_I_J_J__V_native` (`go/arbace/jrt/filelock_linux.ae`: fcntl, F_RDLCK or F_WRLCK, l_len 0 for the range to
+Long.MAX_VALUE, open file description locks with the process's as the fallback on EINVAL; `filelock_other.ae` for TamaGo:
+always free), `FileChannelImpl.tryLock` null when another process holds the range, `lock` waiting in 1 to 50 ms polls so
+that an interrupt or a close ends it, `release` and `implCloseChannel` unlocking; registered in `go/arbace/jrt.ae` (:files,
+:test-files, loads; `bin/jrt files-check` passes). Forms: `bin/jrt-convert predict` of the two overlay files
+(`sun/nio/ch/FileChannelImpl.java`, `jdk/internal/jrt/HostFiles.java`, on the gate's javac tool 9ca3867c with
+REPR_JAVA_STALE_OK=1, 1480 s, the heavy lock at 8 GiB): the two files converted (16 and 39 lines differ from jdk/forms), the
+j2g analysis of the world 0 failures and 0 stubs in the changed classes; the status was 1 for context files alone (24
+of 283 failed to read with the stale tool, SHA3 refused by vet: nothing of this change). Not `bin/jrt-convert update`
+(25 minutes): the gate's `jrt-derive`/verify night is the byte-for-byte proof. Proofs written, not run: `TestHostFileLock`
+(`go/arbace/jrt/filelock_test.ae`: a second process, this test binary run again, refused an exclusive and a shared lock,
+a lock kept across a second descriptor's close, ranges, free after unlock and close) and `test/programs/file-lock` (the
+Java level: tryLock, the table, another process, waiting in lock(), release and close; the pid line is A25's). The first
+`bin/jrt test` ticket waited 1 h 40 m behind other jobs and stopped at `files-check` (the new files not in jrt.ae, fixed);
+the second was withdrawn at the lead's request (Ghidra's job 4 build first), and the disk then fell from 35 GiB to 14 GiB
+under that build, so no test ran. To run: `HEAVY_MEM_GIB=8 GOMEMLIMIT=8GiB bin/heavy-lock bin/jrt test --package jrt -run TestHostFileLock -v`
+(ARBACE_HOST_EXE=main's stage 0), then `bin/arbace-go --build-program --check file-lock spi-legacy`.
+
+## 2026-12-03 — g3-jrt-1203, A25: ProcessHandle.current().pid() (present)
+
+Checked by reading: `overlay/jdk/variants/ProcessHandleImpl.ae` builds the current handle from
+`ProcessHandleImpl.getCurrentPid0` (go/arbace/jrt/hostproc_linux.ae, `os.Getpid`) and `isAlive0`; jrt's own
+`TestProcessHandles` (process_test.ae) holds the native to `os.Getpid()`, `parent0` to `os.Getppid()`, and `info()`'s
+command is `/proc/PID/exe`'s link. Nothing to build. The Java level is a line of `test/programs/file-lock` (A24's fixture):
+`pid()` positive and equal to the number `/proc/self` names, `isAlive()`, and the same handle's `info().command()` is the
+executable the program runs itself by (the child process of that fixture). Not run yet (see A24's entry: no build was
+possible within the disk rule).
+
+## 2026-12-03 — g3-jrt-1203: A24's natives tested (a correction to the entry above: "no test ran")
+
+After Ghidra's job 4 build the disk was back at 36 GiB and a jrt test ticket ran (8 GiB declared):
+`bin/jrt test --package jrt -run TestHostFileLock -v`. linux/amd64: `TestHostFileLock` PASS (0.28 s): the second process
+(this test binary run again) refused an exclusive and a shared request under an exclusive whole-file lock, still refused
+after a second descriptor of the file closed (the open file description lock), got the lock after the unlock, shared a
+shared range and was refused an exclusive request over it, took ranges apart, and got the lock after the close.
+linux/arm64 under qemu-user: the child cannot start (`exec format error`: the test binary cannot be run by the kernel without
+binfmt), so the test now skips there (66be1d683, three lines, not run again: the lock was held by the hold on new tickets,
+`.tmp/hold-small-heavy`, for Ghidra's round 2). Still unrun: the Java level, `test/programs/spi-legacy` and
+`test/programs/file-lock`, which need a build of this checkout (a first `bin/arbace-go --build`, the gate build's size,
+33 GiB declared) before `bin/arbace-go --build-program --check spi-legacy file-lock`; their expected outputs are written
+from the JDK's semantics, and a first run may need the outputs or the code corrected.
+
+## 2026-12-03 — jrt-1203: g4-jrt-1203 (A28-A37, the G4 verifications) and mac/g3-jrt-1203 (A23-A25) merged
+
+Branch jrt-1203, from g4-jrt-1203's head 69401aace, merged with mac/g3-jrt-1203 (cad2ce637). The conflicts were the two append-only files (doc/JOURNAL.md,
+doc/go/JRT-NOTES.md: both sides kept); no generated table conflicted (g3 changed none: the manifest, reflect tables and stand-ins are g4's). The code
+sides touch different files (g3: filelock_*.ae, jrt.ae's registration, the overlay FileChannelImpl and HostFiles and their forms; g4: atomic.ae,
+class.ae, files.ae, unsafe.ae, j2g, the stand-ins).

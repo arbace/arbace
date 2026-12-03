@@ -4418,3 +4418,57 @@ declarations only on 124 of G2's 140 runs). Its cost is the closure (the roots' 
 read-jdk with both fronts and nread equal), the variants for the natives (`Toolkit.loadLibraries`, `Color`'s and `Font`'s static initializers, `GraphicsEnvironment`
 headless by `java.awt.headless=true`), and a program that exercises it (`test/programs/beans`), each a build of several minutes; the first step is the closure's
 report (`bin/java-project read` over a plan of `:jdk-extra` alone, light) to see how much of `BufferedImage`'s and `javax.swing.Timer`'s reach the cut keeps.
+
+## The Ghidra demo's G3 items A23-A25 (g3-jrt-1203, 2026-12-03)
+
+Three pieces of generic runtime support the Ghidra demo's G3 plan (A23-A25) asks of jrt, checked in the code first, then
+built where missing. None is Ghidra's.
+
+**A23, a library's own service files (a pre-Java 6 SPI): present, a fixture added.** A program's resources reach
+`ClassLoader.getResources`/`getResourceAsStream`/`getSystemResourceAsStream` as one entry a `--resources` directory (A5,
+`test/programs/resources`), in the class path's order. The same directories' `META-INF/services/S` files are what j2g's
+registry (`arbace.j2g.meta/services`, J2G-SPEC §4.1) roots the providers from: once the service interface S is reached
+(any use of the class, not a `ServiceLoader` site), each named provider's constructors and static `provider()` are
+roots, so a library that reads the file itself and calls `Class.forName(NAME).newInstance()` (relaxngDatatype's
+`DatatypeLibraryLoader`, isorelax's `VerifierFactoryLoader`) finds the translated class by name, as a `ServiceLoader` does.
+A name no file lists is not translated (`Class.forName` of a constant-less name: `ClassNotFoundException`), and a listed
+name no class has is a `ClassNotFoundException` at the loader's call, as the JDK. Nothing needed building.
+`test/programs/spi-legacy` is the fixture: two jars with `META-INF/services/legacy.Greeter` (both found by
+`getResources`, in order, a comment, a blank line, a duplicate and a missing class in the second), each line instantiated
+by `Class.forName(NAME).newInstance()`, an entry no jar has (`legacy.Nothing`: no URL, the negative control) and a
+provider no file names (`legacy.Unlisted`: absent). Its Java is in `source/`, converted by `bin/repr-java read`.
+
+**A24, `FileChannel.tryLock` and `lock`: the process's own table only, now the host's lock too.** jrt's
+`FileChannelImpl` (overlay/jdk/java.base/sun/nio/ch) kept a table of the process's locks of a file
+(`HostFileChannels`, `OverlappingFileLockException` as jdk26u's `FileLockTable`) and no lock of the host: another process
+was never refused (its header said so). Built: `HostFiles.tryLock(h, pos, size, shared)` and `unlock(h, pos, size)`,
+natives `HostFiles_Lock0_I_J_J_Z__Z_native` and `HostFiles_Unlock0_I_J_J__V_native` (`go/arbace/jrt/filelock_linux.ae`),
+the system calls of jdk26u's `FileDispatcherImpl.c` `lock0`/`release0`: `fcntl` with `F_RDLCK` (shared) or `F_WRLCK`, the
+range `[pos, pos + size)`, `l_len` 0 for the range to Long.MAX_VALUE, `EAGAIN` and `EACCES` the answer "held by another
+process" (`tryLock` gives null, jdk26u's `NO_LOCK`), any other error an `IOException`. `tryLock` takes the table's entry,
+then the host's lock, and removes the entry when the host refuses; `release` and a channel's close (`implCloseChannel`,
+before the descriptor closes) unlock; `lock` asks the host's lock without waiting and waits itself in 1 to 50 ms
+sleeps while the channel is open, so that an interrupt (which closes the channel, `AbstractInterruptibleChannel`) or a
+close from another thread ends it as `FileLockInterruptionException` or `AsynchronousCloseException`, where the JDK's
+blocking `F_SETLKW` is woken by a signal. One departure under the interface: the locks are open file description locks
+(`F_OFD_SETLK`, Linux 3.15), not the process's (`F_SETLK`), so that closing another descriptor of the file (a stream
+opened for a read) does not drop the lock, which the JDK's own caveat says it does; a kernel without them (`EINVAL`) is
+asked for the process's, as the JDK. Both kinds conflict with the other's locks in another process, so a real JVM and an
+Arbace program exclude each other. On TamaGo (the box, `filelock_other.ae`) the host's lock is always free: the guest is
+the only process of its files. `AsynchronousFileChannel` (`SimpleAsynchronousFileChannelImpl`) keeps the table alone,
+unchanged. The overlay's forms, `jdk/forms/sun/nio/ch/FileChannelImpl.ae` and `jdk/forms/jdk/internal/jrt/HostFiles.ae`,
+are `bin/jrt-convert predict`'s read of the two files (16 and 39 lines differ from the committed ones).
+Tests: `TestHostFileLock` (`go/arbace/jrt/filelock_test.ae`, `bin/jrt test --package jrt -run TestHostFileLock`): this
+process's locks asked by a second process (the test binary run again as the child): an exclusive whole-file lock refused to
+exclusive and shared requests, kept when a second descriptor of the file closes, free after the unlock; a shared
+range shared by the child and refused to an exclusive request over it, an exclusive range beside it, ranges apart free;
+free after the close. `test/programs/file-lock` is the Java level on the shipped build: `tryLock`, the table's
+`OverlappingFileLockException`, another process (the executable run again through `ProcessHandle.current().info()`)
+getting null, sharing a shared range, waiting in `lock()` until the release, and finding the file free after a release or
+a close.
+
+**A25, `ProcessHandle.current().pid()`: present.** `overlay/jdk/variants/ProcessHandleImpl.ae` makes the current handle of
+`ProcessHandleImpl.getCurrentPid0` (`os.Getpid`, `go/arbace/jrt/hostproc_linux.ae`) and `isAlive0`; `TestProcessHandles`
+(process_test.ae) holds the native to `os.Getpid()` and its parent to `os.Getppid()`, and `info()` (command from
+`/proc/PID/exe`, arguments, start time) is the same file's. `test/programs/file-lock` holds the Java level: `pid()`
+equal to the kernel's name of the process (`/proc/self`), positive, `isAlive()`.

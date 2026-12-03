@@ -11,8 +11,9 @@
  * descriptor's (shared with the stream), a stream opened for appending writes at the end and
  * reports the size as its position, a positional read or write leaves the position alone, truncate
  * moves a position beyond the new size, transfers move bytes through a buffer, a lock is checked
- * against the process's other locks of the file (OverlappingFileLockException) but not against
- * other processes', and map copies the region into a heap buffer (jrt's MappedByteBuffer), written
+ * against the process's other locks of the file (OverlappingFileLockException) and, through the host's
+ * lock (HostFiles.tryLock: fcntl's open file description locks on Linux, g3-jrt-1203), against
+ * other processes' (tryLock gives null, lock waits), and map copies the region into a heap buffer (jrt's MappedByteBuffer), written
  * back by force and when this channel closes (since java-world-1129 the copy is a native block, the buffer direct, and
  * the mapped pools of the management beans are jdk26u's getMappedBufferPool and getSyncMappedBufferPool). Interruption is AbstractInterruptibleChannel's (its
  * variant: a thread interrupted before or during an operation closes the channel and gets
@@ -218,6 +219,11 @@ public class FileChannelImpl
         for (FileLock fl : HostFileChannels.removeLocks(lockKey, this)) {
             synchronized (fl) {
                 if (fl.isValid()) {
+                    try {
+                        HostFiles.unlock(handle(), fl.position(), fl.size());
+                    } catch (IOException x) {
+                        // the descriptor's close below releases the host's lock too
+                    }
                     ((FileLockImpl) fl).invalidate();
                 }
             }
@@ -716,12 +722,31 @@ public class FileChannelImpl
         FileLockImpl fli = new FileLockImpl(this, position, size, shared);
         HostFileChannels.addLock(lockKey, fli);
         boolean completed = false;
+        boolean interrupted = false;
         try {
             beginBlocking();
-            completed = isOpen();
+            // Arbace: jdk26u's lock0 blocks in fcntl (F_SETLKW) and a signal wakes it; jrt asks the host's
+            // lock without waiting and waits itself, so that an interrupt (which closes the channel) or a
+            // close from another thread ends the wait
+            long wait = 1;
+            while (isOpen()) {
+                if (HostFiles.tryLock(handle(), position, size, shared)) {
+                    completed = isOpen();
+                    break;
+                }
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+                if (wait < 50)
+                    wait <<= 1;
+            }
         } finally {
             if (!completed)
                 HostFileChannels.removeLock(lockKey, fli);
+            if (interrupted)
+                Thread.currentThread().interrupt();
             try {
                 endBlocking(completed);
             } catch (ClosedByInterruptException e) {
@@ -744,11 +769,22 @@ public class FileChannelImpl
             size = Long.MAX_VALUE - Math.max(0, position);
         FileLockImpl fli = new FileLockImpl(this, position, size, shared);
         HostFileChannels.addLock(lockKey, fli);
-        return fli;
+        boolean completed = false;
+        try {
+            // null when another process holds a conflicting lock, as jdk26u's NO_LOCK
+            if (!HostFiles.tryLock(handle(), position, size, shared))
+                return null;
+            completed = true;
+            return fli;
+        } finally {
+            if (!completed)
+                HostFileChannels.removeLock(lockKey, fli);
+        }
     }
 
     void release(FileLockImpl fli) throws IOException {
         ensureOpen();
+        HostFiles.unlock(handle(), fli.position(), fli.size());
         HostFileChannels.removeLock(lockKey, fli);
     }
 
