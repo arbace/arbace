@@ -27558,3 +27558,141 @@ interface holds as `:ctor-value [3]` only, used as a value), find_frames (a 48-b
 lookup bodies keep `MappedLookup<_, L, F>` unresolved, its T bound by `F: FnOnce(L::Output) -> T` alone), object's
 SymbolTable::parse (a block split rustc's CFG merges), drop_glue of DebuggingInformationEntry, mem::swap (the main line's
 bc044c6eb), concat_swizzle x4 and _mm_pause (others').
+
+## 2026-12-03 — Rust C6: slice 23, libc's and panic_abort's units, the sixth merge (queue 600, VM)
+
+What was done: merged 600c's b85f53a4b and 8a29ba9c4, 600g's 0d1385561 and 575d6691a, the host's 6b1c36984 and 600e's 5143a01d9, each
+checked (fix commits reverse-apply but those another line's commit rewrote, as the merge messages say; shared files balanced;
+journals by heading). da66fe5a1 (codegen.ae, the traversal order) is superseded by 600c's 8deb0161f, the same rule: 600c's text
+kept; da66fe5a1's probes stand as evidence. abort.rs' three unowned rows given units: libc and panic_abort as export crates
+(core_check, alloc_check, resolve, lib_unit, scripts; panic_abort under -C panic=abort), codegen's extern "C" pair return with
+build_run's :c-abi mark, libc's key list; own's splice keeps `__rustc::` symbols to their own crate's units (the first own run had
+put panic_abort's __rust_start_panic into panic_unwind's unit: the read-back check caught it). The measure once (core, alloc, gimli
+600c's by copy), checks.sh once (own rerun after the splice fix), inline-keys --record, the scoped regression once beside phase 3.
+
+Numbers: std L2 6,456/6,497 -> 6,489/6,500 (3 differ, 8 refused), items 382 -> 384 of 385; core, alloc, the backtrace crates,
+hashbrown, libc and panic_abort all equal; own 10,070 -> 10,108; abort.rs 60 -> 23, eval/std.rs 60 -> 23, eval/threads.rs 61 -> 23;
+the 74 cases 4,922 -> 2,220. No case all own; no equal row lost. Regression: pack-compare-test, inline-test, type-id-check,
+essential, core-essential pass.
+
+Alternatives considered: panic_abort's rows recorded as known rustc's (abort-strategy runtime glue) rather than built; reading
+panic_abort in every deps pass (no other crate needs its names).
+
+## 2026-12-02 — Rust C6: slice 31c, WIP at the VM's suspension (queue 600c, VM)
+
+What was done:
+- Merged:
+  - 575d6691a (600g 28g). CopyProp's generic Freeze resolved to 600g's a32160ee1, in place of 30c's 940326fe5.
+  - c268a8b4d (600e 25e).
+  - 2ada08961 (600g 30g).
+- Reviewed c11343b65 (600g: an inline const's :mono-const only when its body names the parent's parameters). It is right: a
+  parameter-free inline const is evaluated on rustc's generic MIR. Kept.
+- 8d6fb94d2 typeck (shared): holds? proves through impls up to 8 levels, not 4. exp_u128's `for` over
+  StepBy<Rev<Skip<Range<usize>>>> needs five; mono's into_iter was refused as a builtin candidate. Probe: the into_iter
+  callee resolves now.
+- The next blocker of the exp_u128 chain: `[MaybeUninit<u8>; MAX_TEXT_LEN]`, a const item in the function's body
+  (`MAX_DEC_N + ".".len()`, `$T::MAX.ilog10()`). The export leaves it `[:cexpr "MAX_TEXT_LEN"]` (collect's lower-const-arg
+  evaluates a path only for the backtrace crates, *int-bitops*), so mono's Index callee fails.
+- Core's keys over the 74 cases (LIB_UNIT_CASES): 342 keys, equal to 600g's 30g list, 64 new. Added to them:
+  - the chain's two item keys;
+  - the inline keys num-{impl#0,4,5}-cast_unsigned, unicode-unicode_data-bitset_search and
+    core_simd-swizzle-{impl#0}-resize-{impl#0}-INDEX-{constant#1}.
+  A single core re-export was running at the suspension.
+
+Not done: the core round, the concat_swizzle check, the ResUnits::parse probe on 600g's CopyProp (probe p32 was running),
+and the exp_u128/exp_u64 chain past MAX_TEXT_LEN.
+
+Why: the coordinator's slice 31c; the VM suspends.
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 31c, the single core and alloc export and the exp_u128 chain (queue 600c, VM)
+
+What was done:
+- After the suspension, merged:
+  - e655c0b6e (600g 34g, the amended head; 954348136 was merged first);
+  - 2c221cc38 (600g 36g), fd4235634 (600g 37g), 0cf248f1d (600e 29e) and fe01a76dd (600e 30e).
+- Keys over the 74 cases: core 342 keys (600g's list) plus exp_u128's two; alloc 36 (600e's list).
+- The inline keys of 600g's and 600e's lists and the exp chain's were folded in. One whole core export (1,920 bodies) and
+  one whole alloc export (459 bodies) on fe01a76dd's merge.
+- Rounds:
+  - core: 342 of 344 items, 977 of 980 L2. The non-equal ones: exp_u128 and exp_u64 refused, Option<u128>::unwrap_unchecked
+    differs, Range's spec_nth_back and size_hint not exported.
+  - alloc: 36/36 items, 379/379 L2.
+  - The backtrace crates: unchanged and all equal.
+- Probe p32 (600g's CopyProp): ResUnits::parse equal.
+- The exp_u128 chain:
+  - b5c888f36 collect (shared): `.len()` of a string literal is its UTF-8 bytes; MAX_TEXT_LEN's array is 43.
+  - A WIP commit in build_run: eval-local-const's const-fn calls eight deep.
+  - Keys for the function's own constants.
+  - It stops at hint::assert_unchecked in MAX_DEC_N's CTFE (a statement eval-promoted does not take).
+
+Why: the coordinator's slice 31c and its later additions.
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 32c, abort.rs's 4 core rows (queue 600c, VM)
+
+What was done:
+- Merged bc044c6eb.
+- cbc1b9a35 build_run: eval-promoted takes the Assume statement as CTFE does, a check of its condition.
+  - fmt::num's MAX_DEC_N, MAX_COEF_LEN and MAX_TEXT_LEN evaluate.
+  - exp_u64 builds equal, and exp_u128 builds.
+  - abort.rs's 4 core rows (assert_failed<Option<usize>> and its Debug fmts) are equal in core's round.
+- 94ae3a808 codegen: a scalar pair argument larger than two registers stored into its alloca (Option<u128>::unwrap_unchecked).
+- Core's round: 343/344 items and 984/984 L2. No export changed, because both fixes are build-time.
+- Left: exp_u128's DECIMAL_PAIRS read. rustc gives the static's pointee constant; ours loads the static.
+
+Why: the coordinator's slice 32c.
+Sources: rustc-1.99.1-src's rustc_const_eval/src/interpret/step.rs (NonDivergingIntrinsic::Assume), library/core/src/hint.rs,
+library/core/src/fmt/num.rs, rustc_target's x86_64 Rust ABI (scalar pair arguments).
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 33c, exp_u128's DECIMAL_PAIRS (queue 600c, VM)
+
+What was done:
+- Found the mechanism; no code change. rustc_codegen_llvm's load_operand (builder.rs) uses a constant global's initializer
+  in place of its load when the global is defined in the same LLVM module.
+  - DECIMAL_PAIRS is defined in core's cgu.07, exp_u128's unit, so exp_u128's reads fold to its byte string.
+  - exp_u64 (cgu.04) loads, as ours does everywhere.
+- Porting it needs rustc's CGU partitioning and the static's initializer in our codegen. The row is left with the finding.
+- vectors.rs's C3 row in the AOT inputs is likely stale: RUST-NOTES' six run records C3 own on all six and says the AOT
+  inputs were not re-recorded. Not claimed.
+
+Why: the coordinator's slice 33c.
+Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval); std's IR at the pin (core's cgu.04
+and cgu.07).
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 34c, load_operand's fold judged equal (queue 600c, VM)
+
+What was done:
+- Following Decision 600-8, b28880344 lib_unit.ae: compare folds our loads of a constant global into its initializer and
+  judges again. Equal that way is `equal by fold`, counted apart, with a negative control that refolds with another
+  initializer and must differ.
+- Core's round: 343 equal plus 1 equal by fold (exp_u128); 984/984 L2. The fold control differs. pack-compare-test passes.
+
+Why: the coordinator's slice 34c (Decision 600-8 in tasks/ANSWERS.md).
+Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval).
+
+No gate.
+
+## 2026-12-03 — slice 32e: object's SymbolTable::parse and DebuggingInformationEntry's drop glue (queue 600e, VM)
+
+Base 9559eaf7b with 600c's b3086b031 merged (34c's compare fold, 32c's codegen and build_run fixes); probe s32a on it: the block
+split stayed and the glue had no row. Copy lu-31 as in 31e.
+- `arbace/rust/front/mono.ae` (unit-drop-glues): a drop shim's field type kept its defaulted projection (EntriesCursor's
+  `DebuggingInformationEntry<R, <R as Reader>::Offset>` at EndianSlice), so the glue's symbol was not the L2 target's (codegen names
+  `drop_glue::<DebuggingInformationEntry<EndianSlice<..>, usize>>`) and it was never wanted. Normalized first; equal by probe s32b.
+- `arbace/rust/front/build_run.ae` (core-instance's mark-param-drops): every drop whose generic type names a parameter was marked
+  `:param-drop`, keeping its landing pad an edge for codegen's MergingSucc. object's SymbolTable::parse drops SectionTable::enumerate's
+  `impl Iterator` (a Map of a slice iterator over `Elf::SectionHeader`), which needs no drop in the generic body (rustc's ElaborateDrops
+  removed it, RemoveNoopLandingPads its pad), so rustc merges Map::next's return block into the call's. A drop is now marked only when
+  the generic type, its library opaque revealed, may need drop (mono's needs-drop-ty: Ty::needs_drop, a parameter unknown; build's
+  needs-drop? alone threw outside mono's solver, traced with a temporary RF_PARAM_DROP_TRACE). Probe s32d (defs elf Object::parse):
+  553 of 553 callees equal, SymbolTable::parse among them.
+Slice 33e's census (s24's own tree, q572's lib-unit/own, 600g's closures.ae over the four synthetic cases): strings 61, collections 63,
+errors 9, rc-refcell 3 alloc rows, 75 distinct symbols, none in `test/rust/front/lib-unit-alloc-targets.txt` (600f's: abort.rs and the
+six eval cases' closures), all in the targets over the 74 cases (28e's census74); 30e's probe al9 with those had 63 of them equal.

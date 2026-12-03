@@ -371,10 +371,35 @@
         (vector? x) (mapv canon-fp x)
         :else x))
 
+(defn fold-const-loads
+  "Decision 600-8 (queue 600c, slice 34c): the define form F with each load of a constant global of CG ({SYMBOL [TYPE VALUE]},
+  inline's const-globals of our module) of the global's own type replaced by its initializer, as rustc_codegen_llvm's
+  load_operand does when the global is defined, with its initializer, in the function's own codegen unit (builder.rs'
+  const_llval: exp_u128's `DECIMAL_PAIRS[..]` in core's cgu.07); [form folded-symbols], the load instructions dropped"
+  [f cg]
+  (let [m (volatile! {})]
+    (letfn [(scan [x] (cond (and (seq? x) (= '= (first x)) (symbol? (second x)) (seq? (nth x 2 nil)) (= 'load (first (nth x 2))))
+                            (let [o (nth x 2) [_ ty [pty p]] (remove keyword? o)]
+                              (when (and (= 'ptr pty) (symbol? p) (not (some #{:volatile} o)))
+                                (when-let [[gty v] (get cg p)] (when (= gty ty) (vswap! m assoc (second x) [v p])))))
+                            (or (seq? x) (vector? x)) (doseq [y x] (scan y))))
+            (rw [x] (cond (and (seq? x) (= '= (first x)) (contains? @m (second x))) ::drop
+                          (and (symbol? x) (contains? @m x)) (first (get @m x))
+                          (seq? x) (apply list (remove #(= ::drop %) (map rw x)))
+                          (vector? x) (vec (remove #(= ::drop %) (map rw x)))
+                          :else x))]
+      (scan f)
+      (if (empty? @m) [f nil] [(rw f) (set (map second (vals @m)))]))))
+
+(def ^:dynamic *fold-globals*
+  "Decision 600-8: our module's constant globals ({SYMBOL [TYPE VALUE]}) judge may fold loads of (fold-const-loads), nil: none"
+  nil)
+
 (defn judge
   "Each of OURS ([[def symbol define-form-or-nil why]]) against THEIRS ({symbol [form gm]}) with OUR-GM (our module's
   global-map): [[def symbol kind why]], kind :equal, :differs, :refused (no form of ours), :no-symbol (std's IR defines no
-  function of our symbol)"
+  function of our symbol); Decision 600-8: :equal-fold, equal once our loads of a constant global of *fold-globals* are its
+  initializer (rustc's load_operand in the global's own unit), the initializer's bytes compared as the rest by normalize"
   [ours our-gm theirs]
   (vec (for [[d sym f why] ours]
          (cond
@@ -382,7 +407,25 @@
            (nil? (get theirs sym)) [d sym :no-symbol "std's IR defines no function of this symbol"]
            :else (let [[tf tgm] (get theirs sym)
                        o (canon-fp (chk/normalize (entry-unlabeled f) our-gm)) t (canon-fp (chk/normalize tf tgm))]
-                   (if (= o t) [d sym :equal nil] [d sym :differs (chk/diff-text o t)]))))))
+                   (cond (= o t) [d sym :equal nil]
+                         (and *fold-globals* (let [[ff gs] (fold-const-loads f *fold-globals*)]
+                                               (and gs (= (canon-fp (chk/normalize (entry-unlabeled ff) our-gm)) t))))
+                         [d sym :equal-fold (str "equal by fold of " (str/join ", " (map name (second (fold-const-loads f *fold-globals*)))))]
+                         :else [d sym :differs (chk/diff-text o t)]))))))
+
+(defn fold-control
+  "Decision 600-8's negative control: the first :equal-fold row's define folded with its globals' initializers replaced by
+  another constant global's (of the same type) or by `null`: must differ; [symbol :differs|:passed] or nil without such a row"
+  [rows ours our-gm theirs]
+  (when-let [[_ sym] (first (filter #(= :equal-fold (nth % 2)) rows))]
+    (let [f (some (fn [[_ s f]] (when (= s sym) f)) ours)
+          [_ gs] (fold-const-loads f *fold-globals*)
+          other (fn [g] (let [[ty v] (get *fold-globals* g)]
+                          (or (some (fn [[g2 [ty2 v2]]] (when (and (not= g2 g) (= ty2 ty) (not= v2 v)) v2)) *fold-globals*) 'null)))
+          cg (reduce (fn [m g] (update m g (fn [[ty _]] [ty (other g)]))) *fold-globals* gs)
+          [ff] (fold-const-loads f cg)
+          [tf tgm] (get theirs sym)]
+      [sym (if (= (canon-fp (chk/normalize (entry-unlabeled ff) our-gm)) (canon-fp (chk/normalize tf tgm))) :passed :differs)])))
 
 (defn control
   "The crossed control: the first two items ours has forms of whose IR differs from each other, the first's forms against the
@@ -493,7 +536,11 @@
                             (let [j (loop [j i] (if (or (>= j n) (str/starts-with? (nth lines j) "}")) j (recur (inc j))))]
                               (recur (inc j) (conj! acc [nm i j])))
                             (recur (inc i) acc)))))
-            hits (filter (fn [[nm]] (contains? by-sym nm)) spans)]
+            ;; (queue 600, slice 23: a `__rustc::` internal symbol names one definition per crate, not per program: panic_abort's and
+            ;; panic_unwind's __rust_start_panic share it, so an own define of one goes into its own crate's units alone)
+            hits (filter (fn [[nm]] (when-let [o (get by-sym nm)]
+                                      (or (not (re-find #"^_RNvCs[0-9A-Za-z_]+_7___rustc" nm)) (= crate (:crate o)))))
+                         spans)]
         (swap! stats update :units inc)
         (swap! stats update :defines + (count spans))
         (if (empty? hits)
@@ -687,8 +734,14 @@
                              (with-meta (through ours) {:l2-inlined (through l2-ours)})))
                     ;; queue 591 (590-1 (a)): the statics by name, the anonymous constants by content (anon-constant?)
                     our-gm (chk/global-map (filter anon-constant? (cg/module-extras gl)))
-                    l2-rows (judge (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs)
-                    rows (judge ours our-gm theirs)
+                    ;; Decision 600-8 (queue 600c, slice 34c): load_operand's fold of a constant global defined in the function's own
+                    ;; unit judged equal by fold (LIB_UNIT_FOLD=0: not), counted apart, with its negative control
+                    fold-gs (when (not= "0" (System/getenv "LIB_UNIT_FOLD")) (inl/const-globals (cg/module-extras gl)))
+                    l2-rows (binding [*fold-globals* fold-gs] (judge (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs))
+                    rows (binding [*fold-globals* fold-gs] (judge ours our-gm theirs))
+                    fctl (binding [*fold-globals* fold-gs]
+                           (or (fold-control rows ours our-gm theirs)
+                               (fold-control l2-rows (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs)))
                     ;; queue 600 (slice 22): the functions codegen itself defines in the module (catch_unwind's internal
                     ;; __rust_try, codegen_gnu_try's), no item's or callee's: judged against the unit's define of the same name, an
                     ;; equal one the own tree's too (`lib-unit extra`)
@@ -712,7 +765,7 @@
                 ;; with the module's globals, which `own` splices into the own copy of std's IR
                 (when-let [of (System/getenv "LIB_UNIT_OWN")]
                   (let [fs (into {} (for [[_ sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours) extra) :when f] [sym f]))
-                        eq (distinct (for [[_ sym k] (concat rows l2-rows extra-rows) :when (= k :equal)] sym))]
+                        eq (distinct (for [[_ sym k] (concat rows l2-rows extra-rows) :when (#{:equal :equal-fold} k)] sym))]
                     (spit of (binding [*print-meta* false]
                                (pr-str {:crate crate :globals (vec (filter #(= 'llvm/global (first %)) (cg/module-extras gl)))
                                         :defines (vec (for [sy eq :when (get fs sy)] [sy (get fs sy)]))})))
@@ -726,14 +779,19 @@
                     (println (str "lib-unit l2 " (name k) " " d (when sym (str " " sym))
                                   (when why (str " (" (str/replace (subs (str why) 0 (min 300 (count (str why)))) #"[\x00-\x08\x0b-\x1f\x7f]" "?") ")")))))
                   (println (str "lib-unit l2 compare: " crate ": " (count l2-rows) " callees: "
-                                (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) l2-rows)) " " (name k)))))))
+                                (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) l2-rows)) " " (name k))))
+                                (let [n (count (filter #(= :equal-fold (nth % 2)) l2-rows))] (when (pos? n) (str " (equal by fold " n ")"))))))
                 (doseq [[d _ k why] extra-rows]
                   (println (str "lib-unit extra " (name k) " " d (when why (str " (" (subs (str why) 0 (min 300 (count (str why)))) ")")))))
                 (println (str "lib-unit compare: " crate ": " (count rows) " items: "
-                              (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) rows)) " " (name k))))))
+                              (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) rows)) " " (name k))))
+                              (let [n (count (filter #(= :equal-fold (nth % 2)) rows))] (when (pos? n) (str " (equal by fold " n ")")))))
+                (when fctl
+                  (println (str "lib-unit fold control (" (first fctl) " folded with another initializer): "
+                                (if (= :differs (second fctl)) "differs, as it must" "PASSED (a bug)"))))
                 (if ctl
                   (println (str "lib-unit control (" (first ctl) "'s forms against " (second ctl) "'s IR): "
                                 (if (= :differs (nth ctl 2)) "differs, as it must" "PASSED (a bug)")))
                   (println "lib-unit control: fewer than two items to cross"))
-                (System/exit (if (and ctl (= :passed (nth ctl 2))) 1 0)))))
+                (System/exit (if (or (and ctl (= :passed (nth ctl 2))) (and fctl (= :passed (second fctl)))) 1 0)))))
   (System/exit 0))
