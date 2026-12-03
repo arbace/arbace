@@ -163,6 +163,26 @@ public class Charsets {
             }
         }
         check(workable >= 8, "charsets that encode A: " + workable);
+        // IBM-Thai (IBM838), the one extended charset a demo program's own tests name (the user's decision of 2026-12-03: Ghidra's
+        // CharDataTypesRenderTest asks Charset.forName("IBM-Thai")): its name, aliases, Thai text, every byte decoded
+        Charset thai = Charset.forName("IBM-Thai");
+        check(thai.name().equals("IBM-Thai") && Charset.isSupported("IBM-Thai") && all.get("IBM-Thai") == thai, "IBM-Thai by name: " + thai.name());
+        check(thai.aliases().equals(new HashSet<>(List.of("cp838", "ibm838", "ibm-838", "838"))), "IBM-Thai aliases: " + thai.aliases());
+        for (String a : new String[] {"cp838", "ibm838", "IBM-838", "838", "ibm-thai"}) check(Charset.forName(a) == thai, "IBM-Thai alias " + a);
+        check(thai.canEncode() && thai.isRegistered() && thai.newEncoder().maxBytesPerChar() == 1f, "IBM-Thai is a registered single-byte charset");
+        String thaiText = "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35 ABC 123";
+        byte[] thaiBytes = thaiText.getBytes(thai);
+        check(hex(thaiBytes).equals("ab9ebcab67cb40c1c2c340f1f2f3"), "IBM-Thai bytes of Thai text: " + hex(thaiBytes));
+        check(new String(thaiBytes, thai).equals(thaiText) && new String(thaiBytes, "IBM-Thai").equals(thaiText), "IBM-Thai round trip");
+        check(thai.newEncoder().canEncode('\u0e01') && !thai.newEncoder().canEncode('\u00e9'), "IBM-Thai maps the Thai block, not e-acute");
+        byte[] every = new byte[256];
+        for (int i = 0; i < 256; i++) every[i] = (byte) i;
+        String decoded = thai.newDecoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
+                .decode(ByteBuffer.wrap(every)).toString();
+        int thaiChars = 0;
+        for (char ch : decoded.toCharArray()) if (ch >= 0x0e00 && ch <= 0x0e7f) thaiChars++;
+        check(decoded.length() == 256 && decoded.hashCode() == -1203208225 && thaiChars == 92,
+                "IBM-Thai's 256 bytes decode as the JDK's: " + decoded.length() + " " + decoded.hashCode() + " thai " + thaiChars);
         System.out.println("charsets: " + all.size());
         System.out.println(fails == 0 ? "ok" : "FAILED " + fails);
         System.exit(fails == 0 ? 0 : 1);
