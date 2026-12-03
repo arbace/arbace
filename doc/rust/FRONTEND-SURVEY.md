@@ -8705,3 +8705,16 @@ below exported by `export core --add`).
 - The bodies these need re-exported (core's cache, 600c): `core_simd-swizzle-Swizzle-concat_swizzle` and
   `core_simd-swizzle-Swizzle-concat_swizzle-{constant#0}` (the typeck fix changes them), and the new inline key
   `core_simd-swizzle-{impl#0}-resize-{impl#0}-INDEX-{constant#1}`.
+
+### Slice 27e (queue 600e): the other 71 cases' rows, Hook::into_box
+
+The rustc rows of all 74 cases (slice 22's own tree, its closure per case): 4,922 case-rows, 453 distinct defines. 393 of
+those defines are outside abort.rs's closure: core 303 (387 case-rows), alloc 83 (146), std 7 (9). Every core and alloc row has
+no row of its own in their crates' compares (instances the targets never built: core's fmt::num radix impls, panic_const_*,
+int_sqrt's panic, unicode tables; alloc's str and char helpers). In std, the share that is not 600g's is panicking's
+Hook::into_box (refused, 3 cases) and five rows behind it, plus the main line's spec_from_iter_nested.
+
+- build_run.ae (bf02fe506): a cast from a Box of a trait object keeps its metadata and takes no vtable from mono's queue, as a
+  reference's or a raw pointer's cast already did. Hook::into_box's `Hook::Custom(hook) => hook` (Box<dyn Fn> to
+  Box<dyn Fn + ..>) had taken the vtable meant for its other arm's Box<fn item> to Box<dyn Fn> cast, which codegen then refused.
+  into_box is equal by probe (ib4).

@@ -27281,6 +27281,7 @@ duplicate unsized-slice drop; ff964e39e's spread-argument part stays.
 Measured once on the copy: std L2 6,428 -> 6,440 equal of 6,487, items 381; own 10,049; threads.rs 92 -> 80 (std 71),
 abort.rs 91 -> 79; no equal row lost. Survey "Slice 24g", with the wanted keys.
 
+
 ## 2026-12-02 — the slice 21 merge, abort.rs's census, a variant's namespace, slice 23e (queue 600e, VM)
 
 Merged 04aa75d83. Timespec::to_timespec and sleep differed because this worktree's `.tmp/rust-front/std/deps` interfaces were
@@ -27441,6 +27442,87 @@ the synthetic cases into test/rust/ir/samples.tar.xz. That was not taken because
 already holds the cases' IR. Another was a fixed key list; it would go stale. dc6caf172 fixes a BigInt crash in inline.ae's icmp
 range test that the new inlined callees reached. Probe b69: 61 of the 64 new core items equal, every row of the slice
 among them. The rest are unicode lookups (600e) and exp_u64 (600c). Survey "Slice 30g".
+
+
+## 2026-12-02 — the slice 21 merge, abort.rs's census, a variant's namespace, slice 23e (queue 600e, VM)
+
+Merged 04aa75d83. Timespec::to_timespec and sleep differed because this worktree's `.tmp/rust-front/std/deps` interfaces were
+stale (11-24): with the main line's regenerated copy both are equal (probe ts). That also accounts for 22e's two lost rows,
+which I had put down to the libc cache. mono.ae: a variant's def key is in the type namespace with the disambiguator after the
+enum's type parameters of its name (rustc's DefPathData::TypeNs); gimli's Either::B constructor and its users are equal. The
+census of abort.rs's 82 std rows (slice 21's own tree) against this slice's one std compare: 13 equal, 32 differ, 14 refused,
+23 without a row; Timespec and sleep become equal with the deps refresh. No own recompute, as the coordinator asked: the main
+line's next measure gives the closure's numbers.
+
+## 2026-12-02 — std's refused L2 rows and signal_handler, slice 24e (queue 600e, VM)
+
+Merged the main line's slice 22 head (3334315d3). inline.ae: through-invoke's split blocks named uniquely; two result-less
+unwinding calls of one inlined body shared the name `%.noexc` and the return block's removal by label dropped the other,
+losing an inlined mem::zeroed's assume_init (signal_handler's sigaction never initialized; equal now, probe sh2; found by
+replaying inline-module on the two inline bodies in the REPL). The refused rows: into_box and TypeId::eq equal after the
+merge; libc's timespec Default and `_mm_pause` not exported (libc has no export; core's export cannot find the vendored
+stdarch body); next_row's gimli inline key (600c); concat_swizzle's index CTFE worked out to the export's blocker, the trait's
+const parameter N inside a trait default method's inline const exported as an inference variable (`:const`), kept as a patch,
+not committed. Alternatives considered: filling the inference variables from the instance's arguments at codegen (it fixed
+`Self::INDEX`'s arguments but not the bare `N`); left for a typeck fix and core's export.
+
+## 2026-12-02 — concat_swizzle's shuffle index, slice 25e (queue 600e, VM)
+
+typeck.ae: a parameter's associated constant under its environment's clause takes the clause's trait arguments (`Self::INDEX`
+in Swizzle<N>'s provided method), where fresh variables unbound by the probe's rollback had left `[usize; ?]`; build_run.ae: the
+simd_shuffle index's CTFE at the instance (24e's patch, its uninit/bytes branch fixed). The four concat_swizzle rows are equal
+by probe on a copy of q572's caches, with concat_swizzle, its {constant#0} and Resize's INDEX::{constant#1} exported by `export
+core --add` locally. First tried: the trait's identity arguments in typeck's Trait-scope branch, which that path never reaches
+(reverted); filling the inference variables from the instance's arguments at codegen (it covered `Self::INDEX` but not the
+array's length; kept in build_run as the fallback for a body exported before the typeck fix). 600c's core cache needs those
+three bodies.
+
+## 2026-12-02 — the 71 other cases' rows; Hook::into_box, slice 27e (queue 600e, VM)
+
+Ranked the rustc rows of all 74 cases from slice 22's own tree (closure per case, 4,922 case-rows; 600g's s29/rows.tsv agrees):
+outside abort.rs's closure they are core's 303 and alloc's 83 defines (no rows in those crates' compares) and std's 7. Took std's
+largest, Hook::into_box (3 cases): build_run.ae's fix-cast let a Box<dyn> to Box<dyn> cast consume mono's queued vtable for the
+body's Box<fn item> to Box<dyn Fn> cast (only `&dyn`/`*dyn` sources were excluded); a Box of a trait object is excluded now,
+as rustc's unsize keeps its metadata. Equal by probe.
+
+## 2026-12-02 — the 74 cases' alloc "no row" rows, slice 28e, WIP (queue 600e, VM)
+
+The rows were "no row" because `lib-unit keys` and `census` read only the six eval samples' IR (600g's 30g found the same and
+added LIB_UNIT_CASES, merged here: 2ada08961). In a cache copy (lu-24), alloc's keys over all 74 cases: 28 -> 36 (+8 items:
+to_lowercase, map_uppercase_sigma, two boxed From impls, is_set_val, rc_inner_layout_for_value_layout, two assert_failed);
+alloc re-exported there, and alloc probed with targets over all cases (a census of the 74 cases: alloc 407 -> 490, core
+1,179 -> 1,482, std 6,840 -> 6,845): of the 83 rows 40 equal, 4 refused (keys the build wanted: alloc's
+`str-map_uppercase_sigma-{constant#0}` and `str-map_uppercase_sigma-case_ignorable_then_cased`, core's
+`num-{impl#6}-to_ascii_lowercase`), the rest behind them. Those keys were added to the copy and exported; the probe after them
+(al3) was running at the VM's suspension. Not committed: the targets lists (the main line's, with LIB_UNIT_CASES).
+
+## 2026-12-03 — slice 28e continued: the build's wanted keys, the unicode lookups (queue 600e, VM)
+
+In the cache copy, the alloc probe's wanted core keys (`char-methods-{impl#0}-is_cased`, `num-{impl#6}-is_ascii_uppercase`,
+`iter-traits-iterator-Iterator-skip_while`, `iter-adapters-skip_while-{impl#2}-next`) and the unicode lookups'
+(`unicode-unicode_data-{lowercase,uppercase,lt,case_ignorable}-lookup`, `unicode-unicode_data-bitset_search`) were exported with
+`export core --add`. The alloc probe (al4): of the 83 rows 49 equal, 2 differ, 2 refused. Left: `iter-adapters-skip_while-{impl#0}-new`
+(a key), and SkipWhile::next's call of its fn-local generic `check` mangled without its generic arguments (rustc `INvNv..check`
+at `<char, closure>`). The unicode probe (uc1): lowercase and uppercase `lookup` differ by a bounds check of
+`chunk_idx_map[chunk_map_idx]` that rustc's IR lacks after the dominating `chunk_map_idx < chunk_idx_map.len()`; lt and
+case_ignorable want `lookup_slow` keys. Not fixed in this slice.
+
+## 2026-12-03 — slice 29e: SkipWhile::next's call of its fn-local generic `check` (queue 600e, VM)
+
+Two causes, one commit each. (1) `arbace/rust/front/mono.ae`, `default-print-def-path!`: core's export holds the call
+constant at the right arguments (`[:fndef "..::skip_while::{impl#2}::next::check" [Item P]]`), but it writes no `:fns` facts
+for `next::check` (its output `impl FnMut(&T) -> bool + 'a` fails the export's signature check), so mono knew no generics and
+printed the bare path `_RNvNv..check`. A nested function without facts now prints the instance's arguments as its own (a
+nested item inherits no parent generics, as rustc's v0 prints `check::<char, {closure}>`), and its closures take them as their
+parent's. (2) `arbace/rust/front/build_run.ae`, the lib unit: core-facts keys the calls' callees and symbols by the constant's
+text, and a closure prints `{closure@FILE:L:C}` at every parent argument, so `check::<char, {closure@..}>` was one text at
+`Chars` and at `Rev<Chars>`, and Rev's `next` called Chars' `check`. `disambiguate-fn-texts` appends the instance to a text that
+names several instances across the unit's bodies, before the facts are made; a text naming one stays rustc's. Alternatives:
+keying the facts by body (the runtime body's lookups take the text alone, a wider change to a shared interface), or printing
+every closure's parent arguments in the text (would change programs' texts the record compares). Probe al8 (alloc, the 74
+cases' targets, cache copy lu-24): 430 of 436 callees equal, 0 differ (both SkipWhile::next rows now equal; 8 new rows equal,
+none lost against al4); 6 refused, all "not exported": `skip_while::{impl#0}::new` (2), `next::check` (2) and
+`next::check::{closure#0}` (the export's opaque-output case), `rev::{impl#1}::find` at Chars.
 
 ## 2026-12-03 — Slice 34g: stdarch's _mm_pause exported (queue 600g, VM)
 
