@@ -27729,3 +27729,21 @@ Why: the coordinator's slice 34c (Decision 600-8 in tasks/ANSWERS.md).
 Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval).
 
 No gate.
+
+## 2026-12-03 — slice 32e: object's SymbolTable::parse and DebuggingInformationEntry's drop glue (queue 600e, VM)
+
+Base 9559eaf7b with 600c's b3086b031 merged (34c's compare fold, 32c's codegen and build_run fixes); probe s32a on it: the block
+split stayed and the glue had no row. Copy lu-31 as in 31e.
+- `arbace/rust/front/mono.ae` (unit-drop-glues): a drop shim's field type kept its defaulted projection (EntriesCursor's
+  `DebuggingInformationEntry<R, <R as Reader>::Offset>` at EndianSlice), so the glue's symbol was not the L2 target's (codegen names
+  `drop_glue::<DebuggingInformationEntry<EndianSlice<..>, usize>>`) and it was never wanted. Normalized first; equal by probe s32b.
+- `arbace/rust/front/build_run.ae` (core-instance's mark-param-drops): every drop whose generic type names a parameter was marked
+  `:param-drop`, keeping its landing pad an edge for codegen's MergingSucc. object's SymbolTable::parse drops SectionTable::enumerate's
+  `impl Iterator` (a Map of a slice iterator over `Elf::SectionHeader`), which needs no drop in the generic body (rustc's ElaborateDrops
+  removed it, RemoveNoopLandingPads its pad), so rustc merges Map::next's return block into the call's. A drop is now marked only when
+  the generic type, its library opaque revealed, may need drop (mono's needs-drop-ty: Ty::needs_drop, a parameter unknown; build's
+  needs-drop? alone threw outside mono's solver, traced with a temporary RF_PARAM_DROP_TRACE). Probe s32d (defs elf Object::parse):
+  553 of 553 callees equal, SymbolTable::parse among them.
+Slice 33e's census (s24's own tree, q572's lib-unit/own, 600g's closures.ae over the four synthetic cases): strings 61, collections 63,
+errors 9, rc-refcell 3 alloc rows, 75 distinct symbols, none in `test/rust/front/lib-unit-alloc-targets.txt` (600f's: abort.rs and the
+six eval cases' closures), all in the targets over the 74 cases (28e's census74); 30e's probe al9 with those had 63 of them equal.
