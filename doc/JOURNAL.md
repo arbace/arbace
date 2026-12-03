@@ -27406,3 +27406,12 @@ the synthetic cases into test/rust/ir/samples.tar.xz. That was not taken because
 already holds the cases' IR. Another was a fixed key list; it would go stale. dc6caf172 fixes a BigInt crash in inline.ae's icmp
 range test that the new inlined callees reached. Probe b69: 61 of the 64 new core items equal, every row of the slice
 among them. The rest are unicode lookups (600e) and exp_u64 (600c). Survey "Slice 30g".
+
+## 2026-12-03 — Slice 34g: stdarch's _mm_pause exported (queue 600g, VM)
+
+core's _mm_pause was "not exported" because stdarch's x86/sse2.rs failed to expand. dc987c61d (core_check.ae) gives a
+vendored module the vendored files' macros. f83292701 (expand) expands a concat! inside format_args!'s fragment eagerly, and
+makes asm! an error expression so that only the functions using it are refused. Alternatives considered: adding the
+vendored macros to core's index for every module. It was not taken because it risks name clashes with core's own macros
+and would change every module's expansion. Another was porting inline assembly through MIR and codegen, which is a far
+larger port that no wanted row needs. Probe b75: _mm_pause equal, 545 of 546 std L2 callees equal. Survey "Slice 34g".

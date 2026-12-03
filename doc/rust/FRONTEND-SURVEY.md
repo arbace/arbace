@@ -8022,6 +8022,27 @@ into_iter (600c's 31c).
 For 600c and the main line: run the keys with LIB_UNIT_CASES=<the own-std list> (core 342 keys), then export core and do
 the inline-keys round. Alloc's and std's keys likely grow the same way (600e's 28e alloc "no row" rows).
 
+### Slice 34g: stdarch's _mm_pause exported (queue 600g)
+
+core's `core_arch::x86::sse2::_mm_pause` (spin_loop's, in std's L2) was refused as "not exported". `export core --add`
+found no body because stdarch's x86/sse2.rs failed to expand as a whole, and core-check then reported "no body of that
+key". The export stopped at three constructs in turn:
+
+- "no macro static_assert_uimm_bits": core's macro index (crate-index) leaves out the vendored stdarch and portable-simd
+  files. core_check dc987c61d gives a vendored module a table that adds the vendored files' macros, computed once and only
+  when such a module runs. Every other module keeps core's table.
+- "format_args!'s format is not a literal": `static_assert!`'s `assert!($e, $msg)` passes `concat!(..)` inside an
+  expression fragment. expand_format (f83292701) expands it eagerly, as a written concat! already was.
+- "no macro asm": expand (f83292701) makes `asm!` an InlineAsm expression, which the lowering takes as an error. Only a function
+  that uses it is refused, and the rest of the module expands. asm! is a builtin for every crate, so std's and alloc's
+  modules that stopped there before may now export more bodies.
+
+sse2.rs then expands, resolves, lowers and collects, and the body is exported (into this copy only). Probe b75 (std's
+attempt_print_to_stderr and PanicHookInfo's fmt, L2 to the std targets): _mm_pause is equal, and 545 of 546 callees are
+equal. The one left is libc's timespec default, not exported.
+
+For 600c: re-export core_arch-x86-sse2-_mm_pause on these commits.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
