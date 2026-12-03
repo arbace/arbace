@@ -31,6 +31,16 @@
 #                               its own RSI_STD_DIR, until std.edn takes it (its IR then pinned again: the runtime's key moves);
 #                               --units (C6-2 (b)): also Cargo's unit graph (unit-graph.json) and each unit's -C metadata
 #                               (metadata.txt, from the build's -v), the oracle of bin/rust-front std-crates --native
+#   bin/rsi std-assemble [OUT] [--own DIR] [--cases samples[,synthetic]] [--no-builtins]
+#                               queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.md, "C6's assembly on the main host"):
+#                               std's runtime IR from lib-unit's own tree (DIR, default LIB_UNIT_DIR's or .tmp/rust-front/lib-unit's
+#                               own/): only what the cases' closure reaches (the packs test/rust/ir/CORPUS.tar.xz, their undefined
+#                               symbols the roots), lib-unit's defines where equal, rustc's where not; OUT (default .tmp/rsi/std-own)
+#                               a tree bin/rsi check --std own takes (RSI_STD_OWN_DIR=OUT): ir/, own.tsv, base.sha256, ir.sha256, and
+#                               rows.tsv, summary.tsv (by crate: own, rustc's by the compare's verdict, dropped), claims.tsv (the
+#                               rustc rows), cases.tsv, check.txt (the units read back, the undefined symbols, the control);
+#                               compiler_builtins (no closure reaches it) copied whole, --no-builtins: left out (runtime-ci then
+#                               links no cb library); no rustc, Cargo or clang
 #   bin/rsi aot-lib [OUT]       RES34 (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): every unit of runtime-ci's
 #                               libraries (ci's ports, std, musl, compiler_builtins) translated once by cf2g into its Go package in
 #                               the main checkout's .tmp/ci-aot-lib/, shared by its worktrees (RES40 (a); CI_AOT_LIB; RSI_JOBS
@@ -214,6 +224,35 @@ std_build() {
     echo "rsi std-build: the IR differs from test/rust/runtime/ir.sha256 (--update after a look):" >&2; head -20 "$sb/ir.diff" >&2; exit 1
   fi
   sha256sum < "$sb/ir.sha256" | cut -d' ' -f1 > "$sb/key"
+}
+
+std_assemble() { # queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.md, "C6's assembly on the main host"): std's runtime IR
+  # from lib-unit's own tree, only what the cases' closure reaches (arbace.rust.front.assemble)
+  local out=$root/.tmp/rsi/std-own lu=${LIB_UNIT_DIR:-$root/.tmp/rust-front/lib-unit} own="" cases=samples nb="" c d n specs=()
+  while [ $# -gt 0 ]; do case $1 in --own) own=$2; shift 2 ;; --cases) cases=$2; shift 2 ;; --no-builtins) nb=--no-builtins; shift ;;
+    -*) echo "std-assemble: unknown option $1" >&2; exit 2 ;; *) out=$1; shift ;; esac; done
+  own=${own:-$lu/own}
+  std_ir_current "$own" || { echo "rsi std-assemble: $own is not an own tree at test/rust/runtime/ir.sha256 (bin/rust-front lib-unit own)" >&2; exit 1; }
+  [ -f "$own/own.tsv" ] || { echo "rsi std-assemble: no $own/own.tsv" >&2; exit 1; }
+  disk_ok
+  mkdir -p "$out"; out=$(cd "$out" && pwd); own=$(cd "$own" && pwd)
+  rm -rf "$out/ir" "$out/cases"; mkdir -p "$out/cases"
+  # the cases' IR (rustc's, the packs test/rust/ir/CORPUS.tar.xz checked at their pins): their undefined symbols the closure's roots
+  for c in ${cases//,/ }; do
+    [ -f "$root/test/rust/ir/$c.tar.xz" ] || { echo "rsi std-assemble: no pack test/rust/ir/$c.tar.xz" >&2; exit 2; }
+    mkdir -p "$out/cases/$c"; tar -xJf "$root/test/rust/ir/$c.tar.xz" -C "$out/cases/$c"
+    (cd "$out/cases/$c" && sha256sum --quiet -c "$root/test/rust/ir/$c.sha256") || { echo "rsi std-assemble: the pack $c is not its pin" >&2; exit 1; }
+    for d in "$out/cases/$c"/*/; do d=${d%/}; [ -s "$d/x.ll" ] || continue
+      n=$(basename "$d"); n=${n//%//}; specs+=("$n=$d/x.ll$([ -s "$d/shim.ll" ] && echo ",$d/shim.ll")"); done
+  done
+  (cd "$root" && GOMEMLIMIT=${RSI_ASSEMBLE_MEMLIMIT:-4GiB} arbace_tool -m arbace.rust.front.assemble assemble "$own" "$out" "$lu" $nb "${specs[@]}") 2>&1 \
+    | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' | tee "$out/assemble.log"
+  local st=${PIPESTATUS[0]}
+  rm -rf "$out/cases"
+  # bin/rsi check --std own's tree (std_ir_current): the pin it stands for and its own units' digests
+  (cd "$out/ir" && find . -name '*.ll' | LC_ALL=C sort | sed 's|^\./||' | while read -r f; do printf '%s  %s\n' "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"; done) > "$out/ir.sha256"
+  cp "$root/test/rust/runtime/ir.sha256" "$out/base.sha256"
+  return "$st"
 }
 
 std_ir_current() { # std's IR at the checkout's pin (the ci leg's input; no sysroot): its ir.sha256 the committed one; or (queue 586,
@@ -402,13 +441,14 @@ runtime_ci() { # runtime_ci [OUT]: OUT/ci (RE4, EVAL.md §9): std's lowered unit
     # assembly stubbed) and lowered into OUT/ci/cb-src, read as a library linked after musl (musl's mem* and the rest first);
     # a unit repr/llvm does not read (global_asm!'s module asm: probestack) left out, listed in OUT/ci/cb/left.tsv
     mkdir -p "$out/ci/cb-src" "$out/ci/cb"
-    (cd "$sb/ir" && find compiler_builtins -name '*.ll' | LC_ALL=C sort) | while read -r f; do
+    # (queue 600-7: an assembled tree without compiler_builtins, bin/rsi std-assemble --no-builtins: no cb library)
+    { [ ! -d "$sb/ir/compiler_builtins" ] || (cd "$sb/ir" && find compiler_builtins -name '*.ll' | LC_ALL=C sort); } | while read -r f; do
       u=$(basename "$f" .ll); mkdir -p "$out/ci/cb-src/$u"; printf '%s\t%s\t%s\n' "$u" "$sb/ir/$f" "$out/ci/cb-src/$u"; done > "$out/ci/cb-src/lower.tsv"
     (cd "$root" && GOMAXPROCS=${RSI_JOBS:-4} RSI_THREADS=${RSI_JOBS:-4} GOMEMLIMIT=${RSI_RT_GOMEMLIMIT:-$("$root/bin/gate-policy" mem 4GiB)} arbace_tool -m arbace.rust.lower lower-list "$out/ci/cb-src/lower.tsv" --runtime) > "$out/ci/cb-src/lower.log" 2>&1 || true
     while IFS=$'\t' read -r u _ d; do
       if [ -f "$d/lowered.c" ]; then printf '%s\t%s\n' "$u" "$d/lowered.c" >> "$out/ci/cb/list.tsv"; else printf '%s\t%s\n' "$u" "$(cut -c1-200 "$d/lower.refused" 2>"$TMPDIR/rsi-cb.err")" >> "$out/ci/cb/left.tsv"; fi
     done < "$out/ci/cb-src/lower.tsv"
-    (cd "$root" && GOMEMLIMIT=${RSI_CI_MEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)} arbace_tool -m arbace.rust.run read-lib "$out/ci/cb" "$out/ci/cb/list.tsv" "${RSI_JOBS:-4}") > "$out/ci/cb/read.log" 2>&1 \
+    [ ! -s "$out/ci/cb-src/lower.tsv" ] || (cd "$root" && GOMEMLIMIT=${RSI_CI_MEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)} arbace_tool -m arbace.rust.run read-lib "$out/ci/cb" "$out/ci/cb/list.tsv" "${RSI_JOBS:-4}") > "$out/ci/cb/read.log" 2>&1 \
       || { grep -v -E 'Reflection|recur arg|Auto-boxing' "$out/ci/cb/read.log" | tail -5 >&2; exit 1; }
     echo "$k" > "$out/ci/key"; rm -f "$out/ci/pending"
   fi
@@ -487,6 +527,7 @@ case ${1:-} in
   list) shift; list "$@" ;;
   sets) sets ;;
   std-build) shift; std_build "$@" ;;
+  std-assemble) shift; std_assemble "$@" ;;
   runtime-build) shift; runtime_build "$@" ;;
   runtime-keys) # the ci leg's keys of the checkout: lowered_key's digest, runtime-ci's library's and its ports' (a runtime made
     # elsewhere at the same sources is current here when its lowered.key, ci/key and ci/ports/key are these)
