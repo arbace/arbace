@@ -145,7 +145,8 @@
 
 (defn- copy? [t]
   (case (first t)
-    :closure (every? copy? (closure-upvar-tys t))
+    ;; (queue 600 coroutines: a coroutine is no Copy without the coroutine_clone feature)
+    :closure (and (nil? (tc/coroutine-sig t)) (every? copy? (closure-upvar-tys t)))
     (:tuple) (every? copy? (second t))
     :array (copy? (second t))
     (tc/copy-type? t)))
@@ -181,14 +182,16 @@
   "Ty::needs_drop, for the slice: Copy types never; a local ADT by its fields unless it implements Drop; std's ADTs
   that are not Copy: yes"
   [t]
-  (cond (copy? t) false
+  (cond (some? (tc/coroutine-sig t)) true
+        (copy? t) false
         ;; queue 600c (slice 30c): another module's opaque type by its hidden type, as ElaborateDrops' post-analysis typing env
         ;; reveals it (addr2line's find_frames: `units_iter`, ResUnits::find's `impl Iterator`, a Map of slice iterators: no
         ;; drop, no flag; object's SymbolTable::parse: SectionTable::enumerate's)
         (and (= :ext-opaque (first t)) (export-opaque-hidden t)) (needs-drop? (export-opaque-hidden t))
         :else (case (first t)
                 (:bool :char :int :uint :float :ptr :fndef :fnptr :never :str) false
-                :closure (boolean (some needs-drop? (closure-upvar-tys t)))
+                ;; (queue 600 coroutines: a coroutine always needs drop, needs_drop_components' always_drop_component)
+                :closure (or (some? (tc/coroutine-sig t)) (boolean (some needs-drop? (closure-upvar-tys t))))
                 :ref false
                 ;; a projection (a std field's `<I::Item as IntoIterator>::IntoIter`): its normal form's
                 :proj (let [n (try (tc/normalize-deep t) (catch Throwable _ t))]
@@ -815,6 +818,8 @@
       :break (mk e :break ty :label (loop-target e) :value (some-> (:expr e) mirror-expr))
       :continue (mk e :continue ty :label (loop-target e))
       :ret (mk e :return ty :value (some-> (:expr e) mirror-expr))
+      ;; queue 600 coroutines: ExprKind::Yield
+      :yield (mk e :yield ty :value (mirror-expr (:expr e)))
       :let (let [x (mirror-expr (:init e)) pat (lower-pattern (:pat e))] (bind-names! pat) (mk e :let ty :expr x :pat pat))
       :match (mk e :match ty :scrutinee (mirror-expr (:expr e))
                  :arms (mapv (fn [a] (binding [*names* *names*]
@@ -1502,9 +1507,17 @@
         entries (atom (vec (sort (:entries tree))))
         make (fn [] (if (= builder :unwind) (start-new-block! true) (start-new-block!)))
         link (fn [from to]
-               (if (= builder :exit)
+               (cond
+                 ;; queue 600 coroutines: CoroutineDrop's link_entry_point, the Yield's drop target
+                 (= builder :coroutine-drop)
+                 (let [t (term-of from)]
+                   (if (= 'yield (first t))
+                     (terminate! from (with-meta (apply list (assoc (vec t) 4 to)) (meta t)))
+                     (unsupported "a coroutine drop entry" t)))
+                 (= builder :exit)
                  (let [t (term-of from)]
                    (if (= 'resume (first t)) (goto! from to) (unsupported "an exit entry" t)))
+                 :else
                  (let [t (term-of from)]
                    (case (first t)
                      (call assert false-unwind)
@@ -1562,7 +1575,7 @@
       (loop [i uncached cd cached]
         (if (> i target)
           cd
-          (let [cd (reduce (fn [cd d] (if (= :value (:kind d))
+          (let [cd (reduce (fn [cd d] (if (or (:coroutine (st)) (= :value (:kind d)))
                                         (let [[t j] (add-drop (:unwind (st)) d cd)] (upd! assoc :unwind t) j)
                                         cd))
                            cd (:drops (nth (:scopes (st)) i)))]
@@ -1573,7 +1586,29 @@
 
 (defn- diverge-from! [bb] (let [d (diverge-cleanup!)] (upd! update :unwind add-entry bb d)))
 
-(defn- build-scope-drops! [s bb unwind-to]
+(defn- diverge-dropline!
+  "queue 600 coroutines: diverge_dropline_target at the topmost scope, the coroutine drop tree (every drop of the scopes, cached
+  per scope as the unwind tree's)"
+  []
+  (let [ss (:scopes (st))
+        target (dec (count ss))
+        [uncached cached] (or (some (fn [i] (when-let [c (:co-cached (nth ss i))] [(inc i) c])) (range target -1 -1)) [0 0])]
+    (if (> uncached target)
+      cached
+      (loop [i uncached cd cached]
+        (if (> i target)
+          cd
+          (let [cd (reduce (fn [cd d] (let [[t j] (add-drop (:co-drops (st)) d cd)] (upd! assoc :co-drops t) j))
+                           cd (:drops (nth (:scopes (st)) i)))]
+            (upd! assoc-in [:scopes i :co-cached] cd)
+            (recur (inc i) cd)))))))
+
+(defn- coroutine-drop-cleanup!
+  "coroutine_drop_cleanup: the yield block BB an entry of the coroutine drop tree (its Yield's drop target)"
+  [bb]
+  (let [d (diverge-dropline!)] (upd! update :co-drops add-entry bb d)))
+
+(defn- build-scope-drops! [s bb unwind-to & [storage-dead-on-unwind]]
   (loop [ds (rseq (:drops s)) bb bb unwind-to unwind-to]
     (if-let [d (first ds)]
       (case (:kind d)
@@ -1584,13 +1619,15 @@
                        (let [next (start-new-block!)]
                          (terminate! bb (list 'drop (place-form (place (:local d))) next '(continue) false nil))
                          (recur (rest ds) next unwind-to)))))
-        :storage (do (push! bb (list 'storage-dead (:local d))) (recur (rest ds) bb unwind-to)))
+        ;; (queue 600 coroutines: storage_dead_on_unwind, a coroutine's unwind path has its StorageDeads too)
+        :storage (do (push! bb (list 'storage-dead (:local d)))
+                     (recur (rest ds) bb (if storage-dead-on-unwind (:next (nth (:nodes (:unwind (st))) unwind-to)) unwind-to))))
       bb)))
 
 (defn- leave-top-scope! [bb]
   (let [s (peek (:scopes (st)))
         unwind-to (if (needs-cleanup? s) (diverge-cleanup!) max-local)]
-    (build-scope-drops! (peek (:scopes (st))) bb unwind-to)))
+    (build-scope-drops! (peek (:scopes (st))) bb unwind-to (and (:coroutine (st)) (needs-cleanup? s)))))
 
 (defn- pop-scope! [region bb]
   (let [bb (leave-top-scope! bb)]
@@ -1646,6 +1683,8 @@
       (when-let [[_ _ l2 c2] (get (:region-spans (st)) region)]
         (when-not (get (:drop-spans (st)) local) (upd! assoc-in [:drop-spans local] [l2 (max 1 (dec c2))])))
       (doseq [j (range i (count ss))] (upd! assoc-in [:scopes j :cached] nil)))
+    (when (:coroutine (st))
+      (doseq [j (range i (count ss))] (upd! update-in [:scopes j] assoc :cached nil :co-cached nil)))
     (upd! update-in [:scopes i :drops] conj {:local local :kind kind})))
 
 (defn- schedule-drop-storage! [region local] (schedule-drop! region local :storage))
@@ -1674,7 +1713,9 @@
                 (upd! assoc :unwind t)
                 (upd! update :unwind add-entry (nth blocks i) (nth @idx (:next node)))
                 (swap! idx conj j))
-              (swap! idx conj (nth @idx (:next node))))))))
+              (if (:coroutine (st))
+                (let [[t j] (add-drop (:unwind (st)) node (nth @idx (:next node)))] (upd! assoc :unwind t) (swap! idx conj j))
+                (swap! idx conj (nth @idx (:next node)))))))))
     (nth blocks 0)))
 
 (defn- in-breakable-scope [loop-block dest f]
@@ -1755,7 +1796,7 @@
   (case (:k x)
     :scope nil
     (:field :deref :index :var-ref :upvar-ref :value-type-ascription) :place
-    (:logical :match :if :let :never-to-any :use :adt :borrow :raw-borrow :call :loop :block :break :continue :return) :into
+    (:logical :match :if :let :never-to-any :use :adt :borrow :raw-borrow :call :loop :block :break :continue :return :yield) :into
     (:array :tuple :closure :unary :binary :cast :pointer-coercion :repeat :assign :assign-op :thread-local-ref) :rvalue
     (:literal :zst-literal :named-const :static-ref :const-op :const-param) :constant))
 
@@ -1987,9 +2028,11 @@
                                            :else (let [[bb o] (as-operand bb scope u :maybe)] [bb (conj os o)])))
                                    [bb []] (:upvars x))
                    text (second (:ty x))
-                   span (subs text (count "{closure@") (dec (count text)))
+                   co (tc/coroutine-sig (:ty x))
+                   span (subs text (inc (str/index-of text "@")) (dec (count text)))
                    names (if (seq (:upvar-names info)) (mapv str (:upvar-names info)) (mapv str (range (count os))))]
-               [bb (list 'aggregate (list 'closure text [] (vec (take (count os) names)) span) (mapv op-form os))])
+               ;; (queue 600 coroutines: AggregateKind::Coroutine, its variant the unresumed state's)
+               [bb (list 'aggregate (list (if co 'coroutine 'closure) text [] (vec (take (count os) names)) span) (mapv op-form os))])
     (:assign :assign-op) (let [bb (blk (stmt-expr bb x nil))] [bb (use-rv unit-const)])
     ;; queue 542: Rvalue::ThreadLocalRef, the static by its def path (build-run gives it its symbol)
     :thread-local-ref [bb (list 'tlsref (if (:mut x) "mut " "") (binding [c/*in-value* true] (c/print-def-path (:def x) [])))]
@@ -2039,6 +2082,13 @@
                          (in-breakable-scope nil dest (fn [] (blk (ast-block-stmts dest bb b))))
                          (blk (ast-block-stmts dest bb b)))))
             :match (match-expr dest bb x)
+            ;; queue 600 coroutines (into.rs' ExprKind::Yield): the value an operand at the local scope's lifetime, a Yield
+            ;; terminator whose resume argument is the destination, then coroutine_drop_cleanup
+            :yield (let [[bb v] (as-operand bb (local-scope) (:value x) :no)
+                         resume (start-new-block!)]
+                     (terminate! bb (list 'yield (op-form v) resume (place-form dest) nil))
+                     (coroutine-drop-cleanup! bb)
+                     resume)
             :if (let [then-x (:then x)
                       cond-scope (local-scope)
                       [[then-b else-b] _]
@@ -3138,6 +3188,8 @@
       :assign-op (do (if (:callee (r-of e)) (euv-consume (:lhs e)) (euv-mutate (:lhs e))) (euv-consume (:rhs e)))
       :repeat (euv-consume (:expr e))
       :closure (euv-walk-captures e)
+      ;; queue 600 coroutines: ExprKind::Yield, its value consumed
+      :yield (euv-consume (:expr e))
       (unsupported "an expression in a closure" (:kind e)))))
 
 (defn- multivariant? [t]
@@ -3438,7 +3490,9 @@
         b (if (and (map? (:node d)) (not= "Closure" (str (:kind d))) (= "rust-call" (get-in (:node d) [:header :abi]))) (assoc b :spread-arg n-args) b)
         ;; queue 565: the values' drop spans by local (schedule-drop!'s), for ElaborateDrops' Drop::drop calls
         b (if-let [ds (not-empty (:drop-spans (st)))] (assoc b :drop-spans ds) b)
-        b (if (and *uninit-drops?* (*uninit-drops?* d)) (assoc b :uninit-drops true) b)]
+        b (if (and *uninit-drops?* (*uninit-drops?* d)) (assoc b :uninit-drops true) b)
+        ;; queue 600 coroutines: its yield and resume types, movability and kind (StateTransform's)
+        b (if-let [co (:co-sig (st))] (assoc b :coroutine co :yields (ty-form (:yield co))) b)]
     (if *after-finish* (*after-finish* b) b)))
 
 (defn- finish*
@@ -3592,6 +3646,18 @@
       (and (= :array (first t)) (= :array (:kind x)))
       (let [parts (mapv #(const-eval-bytes % (second t)) (:exprs x))]
         [(vec (mapcat first parts)) (or (second (first parts)) 1)])
+      ;; queue 600 coroutines (resume-live-across-yield.rs' `static DROP: AtomicUsize = AtomicUsize::new(0)`): an atomic integer's
+      ;; `new(LIT)`, the const fn's value its integer's bytes (Atomic<T>'s one field), its alignment its size
+      (and (= :adt (first t)) (string? (second t)) (str/starts-with? (second t) "core::sync::atomic::Atomic")
+           (= :call (:kind x)) (= 1 (count (:args x)))
+           (let [f (loop [f (:func x)] (if (and (map? f) (= :paren (:kind f))) (recur (:expr f)) f))]
+             (and (map? f) (= :path (:kind f)) (= "new" (str (:ident (peek (vec (:segs (:path f))))))))))
+      (let [it (or (first (filter #(and (vector? %) (#{:int :uint :bool} (first %))) (nth t 2 nil)))
+                   (let [sfx (second (re-find #"atomic::Atomic([A-Z][a-z]*\d*)$" (second t)))]
+                     (case sfx "Bool" [:bool] "Usize" [:uint "usize"] "Isize" [:int "isize"]
+                           (when sfx [(if (str/starts-with? sfx "U") :uint :int) (str/lower-case sfx)]))))
+            [bs n] (if it (const-eval-bytes (first (:args x)) it) (unsupported "a static's value" [:atomic t]))]
+        [bs (max 1 (long n))])
       :else (unsupported "a static's value" (:kind x)))))
 
 (defn static-bytes [def]
@@ -3728,7 +3794,9 @@
         sig (if closure?
               (let [{:keys [inputs output]} (nth cty 2)] {:inputs (vec inputs) :output output})
               (tc/erased-sig (:id d)))
-        env-ty (when closure? (case (:kind info) :fn [:ref [:re-erased] false cty] :fn-mut [:ref [:re-erased] true cty] cty))
+        ;; queue 600 coroutines: a coroutine's body takes the coroutine by value (its upvars `_1.i`) and its resume argument
+        co (when closure? (tc/coroutine-sig cty))
+        env-ty (when closure? (if co cty (case (:kind info) :fn [:ref [:re-erased] false cty] :fn-mut [:ref [:re-erased] true cty] cty)))
         ret (:output sig)
         name (mir-name d)
         body-expr (if closure?
@@ -3736,7 +3804,7 @@
                     {:node :expr :kind :block :block (:body n) :span (:span (:body n)) :hir-id [(first (:hir-id n)) :body]})
         res (if (or closure? (get res (:hir-id body-expr))) res (assoc res (:hir-id body-expr) {:ty ret}))
         pats (map :pat (:params n))
-        env-proj (if (and closure? (not= :fn-once (:kind info))) [[:deref]] [])
+        env-proj (if (and closure? (not co) (not= :fn-once (:kind info))) [[:deref]] [])
         captures (when closure?
                    (vec (map-indexed (fn [i c] {:var (:var c) :hproj (mapv first (:proj c)) :mut (:mut c) :base-ty (:base-ty c) :name (:name c)
                                                 :use-place {:local 1 :proj (cond-> (conj env-proj [:field i (:ty c)]) (not= :by-value (:cap c)) (conj [:deref]))}
@@ -3769,11 +3837,14 @@
                   *tree* (binding [*edition* ed] (scope-tree pats body-expr))
                   *b* (atom {:blocks [] :locals [{:ty ret :mut true :scope 0}] :source-scopes [] :source-scope 0 :debug []
                              :scopes [] :breakables [] :if-then nil :unwind (drop-tree) :var-indices {} :unit-temp nil
+                             :coroutine (boolean co) :co-sig (when co (select-keys co [:kind :movability :yield :resume])) :co-drops (drop-tree)
                              :block-context [] :check-overflow (boolean (or (:overflow-checks opts)
                                                                                ;; Builder::new: `#[rustc_inherit_overflow_checks]` checks too
                                                                                (some #(= "rustc_inherit_overflow_checks" (:unparsed %)) (:attrs (:node d)))))})]
           (let [params (mapv (fn [p t] {:pat (lower-pattern (:pat p)) :ty t}) (:params n) (:inputs sig))
                 params (if closure? (into [{:pat nil :ty env-ty}] params) params)
+                ;; (thir/cx's coroutine without parameters: a `()` resume argument)
+                params (if (and co (= 1 (count params))) (conj params {:pat nil :ty unit-ty}) params)
                 _ (when-let [sp (first (filter #(= "self" (:name (:pat %))) params))] (set! *self-var* (:var (:pat sp))))
                 _ (doseq [p params :when (:pat p)] (bind-names! (:pat p)))
                 thir-body (if closure? (mirror-expr body-expr) (mirror-expr (assoc-in body-expr [:block :hir-id] (:hir-id (:body n)))))]
@@ -3810,8 +3881,21 @@
                                    (blk (expr-into-dest (place 0) @bb thir-body)))))))]
                   (terminate! ret-block '(return))
                   ;; build_drop_trees: the unwind tree, its root a resume block
-                  (let [blocks (build-drop-tree-mir! (:unwind (st)) :unwind nil)]
-                    (when-let [r (nth blocks 0)] (terminate! r '(resume))))
+                  (if co
+                    ;; queue 600 coroutines: build_coroutine_drop_trees, the coroutine drop tree (its root CoroutineDrop), the
+                    ;; unwind tree, then the drop tree's own unwind paths from its value drops into the same resume block
+                    (let [cblocks (build-drop-tree-mir! (:co-drops (st)) :coroutine-drop nil)
+                          _ (when-let [r (nth cblocks 0)] (terminate! r '(coroutine-drop)))
+                          ublocks (build-drop-tree-mir! (:unwind (st)) :unwind nil)
+                          resume (nth ublocks 0)
+                          _ (when resume (terminate! resume '(resume)))
+                          ct (:co-drops (st))
+                          entries (vec (for [[i node] (map-indexed vector (:nodes ct)) :when (and (= :value (:kind node)) (nth cblocks i))]
+                                         [(:next node) (nth cblocks i)]))
+                          dblocks (build-drop-tree-mir! (assoc ct :entries entries) :unwind resume)]
+                      (when (and (nil? resume) (nth dblocks 0)) (terminate! (nth dblocks 0) '(resume))))
+                    (let [blocks (build-drop-tree-mir! (:unwind (st)) :unwind nil)]
+                      (when-let [r (nth blocks 0)] (terminate! r '(resume)))))
                   ret-block)))
             ;; RF18 (RFP62 (a)): a closure's body carries its upvars' types (closure_analyze's captures, the closure type's
             ;; fields: rustc's upvar_tys), which mono's layout of the closure type and its drop glue read
