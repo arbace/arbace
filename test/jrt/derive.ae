@@ -2635,6 +2635,44 @@ import java.lang.module.ModuleDescriptor;
    :ops [["        return MethodHandles.collectCoordinates(varHandle(elements), 1, scaleHandle());"
           "        throw new UnsupportedOperationException(\"a var handle combinator (java.lang.invoke's are not in the Go build)\");" 1]]})
 
+;; ---------------------------------------------------------------------------------------
+;; G4's coordinator list (2026-12-03): java.io.Console. jdk26u's Console, JdkConsoleImpl over jrt's two natives
+;; (jdk.internal.jrt.HostFiles' ttyStatus0 and echo0, console_linux.ae), no ServiceLoader provider search (there is no
+;; jdk.internal.le), no SharedSecrets accessor (jrt's has none for JavaIOAccess: System.console() is j2g's, over
+;; Console.arbaceConsole()), the shutdown hook registered through Runtime.
+
+(defn- console-header [rel src what]
+  (header [(str "Arbace (overlay/jdk, doc/go/JRT-NOTES.md, \"As built: java.io.Console\"): jdk26u's " rel)
+           (str "(" src " at https://github.com/openjdk/jdk26u baf63fb), derived by test/jrt/derive.ae")
+           (str "(bin/jrt-convert derive): " what)
+           "jdk26u's text Copyright (c) Oracle and/or its affiliates, under the GNU General Public License version 2 with the"
+           "Classpath Exception (LICENSE.md); the derivation Copyright (c) the Arbace authors; Eclipse Public License 1.0."]))
+
+(def ^:private console-derivations
+  [(let [rel "java/io/Console.java" src (str "src/java.base/share/classes/" rel)]
+     {:path rel :from src
+      :header (console-header rel src
+                              "ttyStatus is jrt's (HostFiles.ttyStatus0); the JdkConsoleProvider search (ServiceLoader over the boot layer) is dropped, no provider but the built-in one exists; the SharedSecrets JavaIOAccess is replaced by arbaceConsole(), which j2g's System.console() calls.")
+      :ops [["import jdk.internal.access.JavaIOAccess;\nimport jdk.internal.access.SharedSecrets;\n" "" 1]
+            ["            for (var jcp : ServiceLoader.load(ModuleLayer.boot(), JdkConsoleProvider.class)) {\n"
+             "            for (var jcp : List.<JdkConsoleProvider>of()) {\n" 1]
+            ["    static {\n        // Set up JavaIOAccess in SharedSecrets\n        SharedSecrets.setJavaIOAccess(new JavaIOAccess() {\n            public Console console() {\n                return cons;\n            }\n            public boolean isStdinTty() {\n                return Console.isStdinTty();\n            }\n        });\n    }\n"
+             "\n    // Arbace: System.console() (j2g's, over jrt's hand-written System) asks this, as SharedSecrets' JavaIOAccess.console() does in the JDK\n    public static Console arbaceConsole() {\n        return cons;\n    }\n" 1]
+            ["    private static native int ttyStatus();\n"
+             "    private static int ttyStatus() {\n        return jdk.internal.jrt.HostFiles.ttyStatus0();\n    }\n" 1]]})
+   (let [rel "jdk/internal/io/JdkConsoleImpl.java" src (str "src/java.base/share/classes/" rel)]
+     {:path rel :from src
+      :header (console-header rel src
+                              "echo is jrt's (HostFiles.echo0); isStdinTty is ttyStatus0's bit; the shutdown hook that restores the echo is registered through Runtime.addShutdownHook (jrt's JavaLangAccess has no registerShutdownHook).")
+      :ops [["import jdk.internal.access.SharedSecrets;\n" "" 1]
+            ["SharedSecrets.getJavaIOAccess().isStdinTty()" "((jdk.internal.jrt.HostFiles.ttyStatus0() & 1) != 0)" 1]
+            ["    private static native boolean echo(boolean on) throws IOException;\n"
+             "    private static boolean echo(boolean on) throws IOException {\n        return jdk.internal.jrt.HostFiles.echo0(on);\n    }\n" 1]
+            ["            SharedSecrets.getJavaLangAccess()\n                    .registerShutdownHook(0 /* shutdown hook invocation order */,\n                            false /* only register if shutdown is not in progress */,\n                            new Runnable() {\n"
+             "            Runtime.getRuntime().addShutdownHook(new Thread(\n                            new Runnable() {\n" 1]
+            ["                                }\n                            });\n        } catch (IllegalStateException _) {"
+             "                                }\n                            }));\n        } catch (IllegalStateException _) {" 1]]})])
+
 (def derivations
   "Each derived overlay: :path below overlay/jdk/java.base, :from (jdk26u's file, relative to the checkout),
   :ops [[OLD NEW COUNT] or a function ...] (OLD a string or a regex, found exactly COUNT times, every one
@@ -2700,7 +2738,8 @@ import java.lang.module.ModuleDescriptor;
   [ffm-utils-derivation ffm-amsi-derivation ffm-layoutpath-derivation ffm-abstractlayout-derivation
    ffm-nio-access-derivation nio-buffer-derivation direct-bits-derivation]
   jd1123-derivations
-  jk1126-derivations))
+  jk1126-derivations
+  console-derivations))
 
 ;; ---------------------------------------------------------------------------------------
 

@@ -4394,22 +4394,10 @@ before anything is called. The four are in `AtomicReference_I` (a subclass's str
 the updaters, the adders and accumulators and the marked and stamped references, on the JDK (passes) and on an executable built with the
 change (stage 0 predates it: it stops at "No accessible method getAndUpdate").
 
-## Left, designed: java.io.Console and the headless java.desktop subset (G4's coordinator list, 2026-12-03)
+## Left, designed: the headless java.desktop subset (G4's coordinator list, 2026-12-03)
 
-Not built on this branch; the reasons are the cost of the step they need, not their difficulty.
-
-**java.io.Console / System.console().** In jdk26u `System.console()` asks `SharedSecrets.getJavaIOAccess().console()`, which `java.io.Console`'s
-static initializer sets up: `instantiateConsole` looks for a `JdkConsoleProvider` of the module `jdk.console` names (default `java.base`:
-`JdkConsoleProvider.DEFAULT_PROVIDER_MODULE_NAME`, so JLine's `jdk.internal.le` is the provider only when `-Djdk.console=jdk.internal.le`), and else
-builds `ProxyingConsole(new JdkConsoleImpl(...))` only when both standard input and output are terminals (`ttyStatus`, a native over
-`isatty`); otherwise `System.console()` is null, which is what a headless run, a pipe or a test sees. Arbace has no `jdk.internal.le`, so the
-default is `JdkConsoleImpl` on a terminal and null elsewhere, as the JDK is run without JLine. The plan: add `java/io/Console.java`,
-`jdk/internal/io/{JdkConsole,JdkConsoleImpl,JdkConsoleProvider}.java` to `added-sources` (test/jrt/jrt_sources.ae), a variant (or overlay) of
-`Console.instantiateConsole` that skips the `ServiceLoader.load(ModuleLayer.boot(), ...)` loop (nothing can provide), jrt's two natives
-(`Console.ttyStatus`: `ioctl TCGETS` on fds 0 to 2, bit 1 stdin, 2 stdout, 4 stderr; `JdkConsoleImpl.echo(boolean)`: `TCGETS`/`TCSETS` clearing and
-restoring `ECHO` on fd 0; the `Console_md.c` pair), the manifest, and a fixture that checks `System.console() == null` with piped streams and, under a
-pseudo-terminal (`script`), a working `readLine`, `readPassword` and `printf`. It needs `bin/jrt-convert update` (30 minutes, 12 GB, the heavy lock,
-25 GiB free: jdk/ is committed with it) and a gate build to prove, which this branch did not have (the disk was at 15 GiB free for most of the session).
+Not built on this branch; the reason is the cost of the step it needs, not its difficulty. (java.io.Console, designed here first, is built: "As built:
+java.io.Console" below.)
 
 **A32, the headless java.desktop subset.** As G4.md designs it (`:jdk-extra [{:module "java.desktop" :closure {:roots [...]}}]`, A15's mechanism as
 java.xml took it), with G2's classes added to G4's 51 initialized: `java.awt.Graphics`, `BufferedImage`, `Desktop`, `javax.swing.Timer`, `SwingUtilities`,
@@ -4472,3 +4460,28 @@ a close.
 (process_test.ae) holds the native to `os.Getpid()` and its parent to `os.Getppid()`, and `info()` (command from
 `/proc/PID/exe`, arguments, start time) is the same file's. `test/programs/file-lock` holds the Java level: `pid()`
 equal to the kernel's name of the process (`/proc/self`), positive, `isAlive()`.
+
+## As built: java.io.Console (jrt-1203, 2026-12-03)
+
+`System.console()` was `Method not found` for a program (G2's analyze: 140 Ghidra test runs call it). Built as designed in jdk26u's terms, the
+JDK run without JLine: **null unless standard input and standard output are both terminals, and then jdk26u's own `JdkConsoleImpl` behind
+`ProxyingConsole`**.
+
+- **Natives** (`go/arbace/jrt/console_linux.ae`, `console_other.ae` for the TamaGo and box builds: no terminal): `HostFiles.ttyStatus0()` is the bits of
+  `isatty(0)`, `isatty(1)`, `isatty(2)` (1, 2, 4; isatty is `ioctl TCGETS` succeeding), `HostFiles.echo0(on)` sets or clears `ECHO` of descriptor 0's
+  termios (`TCGETS`, `TCSETS`) and returns whether it was on, an `IOException` when the attributes cannot be read or set: `Console_md.c`'s
+  `ttyStatus` and `echo`. jdk26u's `Console.ttyStatus()` and `JdkConsoleImpl.echo(boolean)` are Java methods over them in the overlays.
+- **Overlays** (derived by test/jrt/derive.ae, `bin/jrt-convert derive`; added with `JdkConsole` and `JdkConsoleProvider` to `added-sources`):
+  `java/io/Console.java` without the `ServiceLoader.load(ModuleLayer.boot(), JdkConsoleProvider.class)` loop (nothing can provide: the
+  `jdk.internal.le` module is not there) and without the `SharedSecrets.setJavaIOAccess` block, replaced by `Console.arbaceConsole()`;
+  `JdkConsoleImpl.java` with `isStdinTty` read from `ttyStatus0`, `echo` over `echo0`, and the echo-restoring shutdown hook through
+  `Runtime.addShutdownHook` (jrt's `JavaLangAccess` has no `registerShutdownHook`).
+- **`System.console()`** is j2g's support function `J2g_SystemConsole` (out.ae; `m/support-call-helpers`, with `m/support-call-roots` for
+  `Console.arbaceConsole()`), as `System.getenv()` and `inheritedChannel()` are: jrt's hand-written `System` cannot name the translated `Console`,
+  so the call is translated to `Console.arbaceConsole()`, and the REPL's reflection reaches it through an init entry of `System_class`'s
+  methods. No stand-in was needed (nothing of jrt's Go names `Console`), and `SharedSecrets` has no `JavaIOAccess` accessor: only the
+  Console's own overlay, and `JdkConsoleImpl.passwordConsole()` (sun.security.util.Password), which reads `ttyStatus0` and `System.console()`.
+- **Tests.** `TestIsTerminal` (filelock_test.ae: `/dev/null` is not a terminal, `/dev/ptmx`'s master is); the fixture `test/jrt/g4/Consoles.java`,
+  run by `test/jrt/g4/check` as `console-null` (stdin and stdout redirected: `System.console() == null`, the same answer twice) and
+  `console-tty` (under `script(1)`, both a pseudo-terminal: a console with a writer, a reader, a charset, `printf`, `format` and `flush`
+  working), both passing on jdk26u's JDK (`--jdk`) as the reference. `bin/jrt-convert update` committed jdk/ with the new classes.

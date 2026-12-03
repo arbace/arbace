@@ -164,6 +164,18 @@ public final class HostFiles {
         return adopt0(fd, path);
     }
 
+    /**
+     * java.io.Console's ttyStatus (G4, console_linux.ae): the bits 1, 2 and 4 for standard input, output and error
+     * that are terminals (Console_md.c's isatty).
+     */
+    public static native int ttyStatus0();
+
+    /**
+     * JdkConsoleImpl's echo (G4): ECHO of standard input's terminal set or cleared; whether it was on. IOException when
+     * the terminal's attributes cannot be read or set.
+     */
+    public static native boolean echo0(boolean on) throws IOException;
+
     private static native int adopt0(int fd, String path);
     private static native int open0(String path, int mode, String[] error);
     private static native long position0(int h) throws IOException;
