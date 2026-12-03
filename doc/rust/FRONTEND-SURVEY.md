@@ -7440,6 +7440,40 @@ a third flag that 1.99.1's reference does not, because the default -O0 adds an o
 - miniz_oxide 8/8 and 270/270;
 - adler2 2/2 and 44/44.
 
+### Slice 31c: the merges, core's and alloc's keys over the 74 cases, the exp_u128 chain (queue 600c)
+
+**Merges**, each with doc/JOURNAL.md's both sides kept:
+- 575d6691a (600g 28g): CopyProp's generic Freeze resolved to 600g's a32160ee1, the same rule as 30c's 940326fe5.
+  - Probe p32 confirms addr2line's ResUnits::parse stays equal: std's backtrace unit has 3,045 of 3,047 L2 equal.
+- c268a8b4d (600e 25e), 2ada08961 (600g 30g), e655c0b6e (600g 34g: _mm_pause; it supersedes 954348136, merged first),
+  2c221cc38 (600g 36g), fd4235634 (600g 37g), 0cf248f1d (600e 29e) and fe01a76dd (600e 30e).
+- Reviewed c11343b65 (600g) and kept it: rustc folds a parameter-free inline const on the generic MIR.
+
+**Core's and alloc's keys over the 74 cases (LIB_UNIT_CASES):**
+- core: 342 keys, equal to 600g's list, plus exp_u128's two;
+- alloc: 36 keys, equal to 600e's list.
+- The inline keys from 600g's and 600e's lists and the chain's were folded in. One whole export each, on fe01a76dd's merge:
+  core 1,920 bodies (1,942 after the round's `--add`), alloc 459.
+
+**Own crates' round:**
+- core: 344 items, 342 equal and 2 refused (exp_u128 and exp_u64); 980 L2, 977 equal, 1 differs (Option<u128>::unwrap_unchecked) and 2
+  refused (Range's spec_nth_back and size_hint, not exported).
+- alloc: 36/36 items, 379/379 L2.
+- The backtrace crates: unchanged and all equal.
+
+**The exp_u128 chain** (abort.rs's 4 core rows), one fix at a time:
+- 8d6fb94d2 typeck (shared): holds? proves through impls up to 8 levels, not 4. The `for` over StepBy<Rev<Skip<Range<usize>>>>
+  needs five; mono had refused into_iter as a builtin candidate.
+- b5c888f36 collect (shared, WIP): `.len()` of a string literal counts its UTF-8 bytes. `[MaybeUninit<u8>; MAX_TEXT_LEN]`
+  now exports with its length, 43.
+- WIP build_run (shared): eval-local-const's const-fn calls go eight deep, not three. MAX_DEC_N's `u128::MAX.ilog10()`
+  calls four deep.
+- Keys for the function's own consts (`fmt-num-exp_u128-MAX_*`, exp_u64's) and int_log10::u128's {constant#0}.
+- Left: CTFE of MAX_DEC_N stops at core::hint::assert_unchecked's statement ("promoted: a statement"), so MAX_COEF_LEN
+  stays unevaluated at codegen and exp_u128 and exp_u64 are refused.
+- concat_swizzle, its {constant#0} and the INDEX-{constant#1} key are in core's export. Their rows are std's units' (std's
+  targets), so the check is std's measure, not core's round.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

@@ -27548,3 +27548,56 @@ Sources:
 - library/core/src/fmt/num.rs.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 31c, WIP at the VM's suspension (queue 600c, VM)
+
+What was done:
+- Merged:
+  - 575d6691a (600g 28g). CopyProp's generic Freeze resolved to 600g's a32160ee1, in place of 30c's 940326fe5.
+  - c268a8b4d (600e 25e).
+  - 2ada08961 (600g 30g).
+- Reviewed c11343b65 (600g: an inline const's :mono-const only when its body names the parent's parameters). It is right: a
+  parameter-free inline const is evaluated on rustc's generic MIR. Kept.
+- 8d6fb94d2 typeck (shared): holds? proves through impls up to 8 levels, not 4. exp_u128's `for` over
+  StepBy<Rev<Skip<Range<usize>>>> needs five; mono's into_iter was refused as a builtin candidate. Probe: the into_iter
+  callee resolves now.
+- The next blocker of the exp_u128 chain: `[MaybeUninit<u8>; MAX_TEXT_LEN]`, a const item in the function's body
+  (`MAX_DEC_N + ".".len()`, `$T::MAX.ilog10()`). The export leaves it `[:cexpr "MAX_TEXT_LEN"]` (collect's lower-const-arg
+  evaluates a path only for the backtrace crates, *int-bitops*), so mono's Index callee fails.
+- Core's keys over the 74 cases (LIB_UNIT_CASES): 342 keys, equal to 600g's 30g list, 64 new. Added to them:
+  - the chain's two item keys;
+  - the inline keys num-{impl#0,4,5}-cast_unsigned, unicode-unicode_data-bitset_search and
+    core_simd-swizzle-{impl#0}-resize-{impl#0}-INDEX-{constant#1}.
+  A single core re-export was running at the suspension.
+
+Not done: the core round, the concat_swizzle check, the ResUnits::parse probe on 600g's CopyProp (probe p32 was running),
+and the exp_u128/exp_u64 chain past MAX_TEXT_LEN.
+
+Why: the coordinator's slice 31c; the VM suspends.
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 31c, the single core and alloc export and the exp_u128 chain (queue 600c, VM)
+
+What was done:
+- After the suspension, merged:
+  - e655c0b6e (600g 34g, the amended head; 954348136 was merged first);
+  - 2c221cc38 (600g 36g), fd4235634 (600g 37g), 0cf248f1d (600e 29e) and fe01a76dd (600e 30e).
+- Keys over the 74 cases: core 342 keys (600g's list) plus exp_u128's two; alloc 36 (600e's list).
+- The inline keys of 600g's and 600e's lists and the exp chain's were folded in. One whole core export (1,920 bodies) and
+  one whole alloc export (459 bodies) on fe01a76dd's merge.
+- Rounds:
+  - core: 342 of 344 items, 977 of 980 L2. The non-equal ones: exp_u128 and exp_u64 refused, Option<u128>::unwrap_unchecked
+    differs, Range's spec_nth_back and size_hint not exported.
+  - alloc: 36/36 items, 379/379 L2.
+  - The backtrace crates: unchanged and all equal.
+- Probe p32 (600g's CopyProp): ResUnits::parse equal.
+- The exp_u128 chain:
+  - b5c888f36 collect (shared): `.len()` of a string literal is its UTF-8 bytes; MAX_TEXT_LEN's array is 43.
+  - A WIP commit in build_run: eval-local-const's const-fn calls eight deep.
+  - Keys for the function's own constants.
+  - It stops at hint::assert_unchecked in MAX_DEC_N's CTFE (a statement eval-promoted does not take).
+
+Why: the coordinator's slice 31c and its later additions.
+
+No gate.
