@@ -437,8 +437,22 @@
       :impl (print-impl-path! m d args)
       (let [g (when (seq args) (generics d))
             pc (long (:parent-count g 0))
-            parent-args (if (seq args) (vec (take (min pc (count args)) args)) [])]
-        (if (and (seq args) (seq (:params g)) (>= (count args) (+ pc (count (:params g)))) (not= :closure (first data)) (not= :anon (first data)))
+            parent-args (if (seq args) (vec (take (min pc (count args)) args)) [])
+            ;; (queue 600e, slice 29e: a closure of such a nested function, whose generics are unknown too: its arguments its
+            ;; parent's, `next::check::<char, {closure}>::{closure#0}`)
+            parent-args (if (and (seq args) (empty? parent-args) (= :closure (first data)) (empty? (:params g))
+                                 (string? parent) (nil? (get (:fns c/*si*) parent)))
+                          (vec args)
+                          parent-args)]
+        (cond
+          ;; queue 600e (slice 29e): a function nested in another's body whose facts the export could not write (its signature's
+          ;; opaque output: SkipWhile::next's `fn check<'a, T>(..) -> impl FnMut(&T) -> bool + 'a`), its generics unknown: the
+          ;; instance's arguments its own (a nested item inherits no parent generics), as rustc's v0 prints
+          ;; `next::check::<char, {closure}>`, not the bare path
+          (and (seq args) (empty? (:params g)) (string? d) (= :value (first data)) (nil? (get (:fns c/*si*) d))
+               (some #(not (and (vector? %) (#{:re-erased :re-static} (first %)))) args))
+          (print-generic-args! m #(print-def-path! m d []) (vec args))
+          (and (seq args) (seq (:params g)) (>= (count args) (+ pc (count (:params g)))) (not= :closure (first data)) (not= :anon (first data)))
           ;; own_args_no_defaults: a trait's own arguments without its Self, and (RF11) without the trailing arguments equal to
           ;; their parameters' defaults (Generics::own_args_no_defaults: `Box<T, Global>` printed `Box<T>`), std's defaults its
           ;; interface's substituted by the arguments before them
@@ -455,6 +469,7 @@
             (if (seq own)
               (print-generic-args! m #(print-def-path! m d parent-args) own)
               (print-def-path! m d parent-args)))
+          :else
           (let [ns (case (first data) :type "t" :value "v" :closure "C" :ctor "c" :anon "K" :opaque "i")
                 ;; RF14: a trait's item at its arguments under `<Self as Trait>::` (trait_qualify_parent: the item has Self, its
                 ;; parent is the trait, every parent argument given)
