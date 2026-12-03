@@ -27775,3 +27775,15 @@ core::fmt::float::{impl#6,7}::fmt and core::fmt::num::imp::{impl#21}::fmt, with 
 ops-arith-{impl#141}-mul, {impl#241}-div, {impl#327}-neg, num-imp-dec2flt-{impl#1}-from_u64, num-imp-traits-{impl#2}-{INFINITY,
 NAN,SMALLEST_POWER_OF_TEN,MAX_EXPONENT_ROUND_TO_EVEN,MIN_EXPONENT_ROUND_TO_EVEN}): 755 of 755 callees equal, the 20 rows equal. No
 code change; the keys are 600c's to export.
+
+## 2026-12-03 — slice 35e: collections.rs' core rows (queue 600e, VM)
+
+Census from the s24 own tree: 17 core rows beyond the common four (the unicode tables' lookup_slow and skip_search closures,
+binary_search_by(_key) at ShortOffsetRunHeader, DebugSet::finish's closure, char's to_ascii_lowercase and is_ascii_uppercase,
+rotate_left::<u64>). Single-root probe c35 on lu-34 (roots case_ignorable/lt lookup_slow, DebugSet::finish, lowercase/uppercase
+lookup, conversions::to_lower): 15 equal, is_ascii_uppercase "not exported" (a core key, 600c's), rotate_left::<u64> unreached.
+600c's round over the 74-case targets (q600c logs s36-core-compare.log) has 20 of 21 equal, rotate_left the one without a row.
+Mechanism: mono's unit-callees skipped every #[rustc_intrinsic]; rustc_codegen_llvm leaves rotate_left and rotate_right to their
+fallback bodies (600g's 37g symbol), so core's unit holds the instance. `arbace/rust/front/mono.ae` (fbd167c03): they are L2 callees as
+type_id_eq is (31e); with core keys `intrinsics-rotate_left` and `intrinsics-rotate_right` exported in the copy, probe c35b (root
+lowercase::lookup): rotate_left::<u64> equal.
