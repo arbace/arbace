@@ -93,6 +93,21 @@ public final class HostFiles {
         return h;
     }
 
+    /**
+     * Takes the host's lock of the byte range [pos, pos + size) of handle h's file without waiting
+     * (jdk26u's FileDispatcherImpl.lock0 with blocking false): true when taken, false when another
+     * process holds a conflicting lock. size Long.MAX_VALUE - pos or more is the range to the end of
+     * any size (l_len 0). Locks between processes only: the process's own are HostFileChannels'.
+     */
+    public static boolean tryLock(int h, long pos, long size, boolean shared) throws IOException {
+        return lock0(checked(h), pos, size, shared);
+    }
+
+    /** Releases the host's lock of the byte range [pos, pos + size) of handle h's file (FileDispatcherImpl.release0). */
+    public static void unlock(int h, long pos, long size) throws IOException {
+        unlock0(checked(h), pos, size);
+    }
+
     /** Closes handle h. */
     public static void close(int h) throws IOException {
         close0(checked(h));
@@ -156,6 +171,8 @@ public final class HostFiles {
     private static native long length0(int h) throws IOException;
     private static native void setLength0(int h, long len) throws IOException;
     private static native void close0(int h) throws IOException;
+    private static native boolean lock0(int h, long pos, long size, boolean shared) throws IOException;
+    private static native void unlock0(int h, long pos, long size) throws IOException;
     private static native void write0(int h, byte[] b, int off, int len) throws IOException;
     private static native int read0(int h, byte[] b, int off, int len) throws IOException;
     private static native int available0(int h) throws IOException;

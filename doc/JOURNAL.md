@@ -30345,3 +30345,27 @@ an entry no jar has as the negative control, a provider no file names; Java in `
 the gate's javac tool, 5 files converted; `runs/main.out` written by hand from the JDK's semantics). Not yet run: it needs
 a build of this checkout (the runtime key changes with A24) and the disk, at 15 GiB while Ghidra's job 4 builds, forbids
 one (the lead's rule: none under 35 GiB, stop under 20); to run with `bin/arbace-go --build-program --check spi-legacy`.
+
+## 2026-12-03 — g3-jrt-1203, A24: FileChannel.tryLock and lock between processes (built; the proofs not run yet)
+
+Checked by reading: jrt's `FileChannelImpl` (overlay/jdk/java.base/sun/nio/ch) locked only against the process's own other
+locks (`HostFileChannels`' table, `OverlappingFileLockException`); its header said "not against other processes'", and no
+native took a host lock (no flock or fcntl lock in go/arbace/jrt but the store's `refs/.lock`). Built (commit of this
+entry): `HostFiles.tryLock` and `unlock` over natives `HostFiles_Lock0_I_J_J_Z__Z_native` and
+`HostFiles_Unlock0_I_J_J__V_native` (`go/arbace/jrt/filelock_linux.ae`: fcntl, F_RDLCK or F_WRLCK, l_len 0 for the range to
+Long.MAX_VALUE, open file description locks with the process's as the fallback on EINVAL; `filelock_other.ae` for TamaGo:
+always free), `FileChannelImpl.tryLock` null when another process holds the range, `lock` waiting in 1 to 50 ms polls so
+that an interrupt or a close ends it, `release` and `implCloseChannel` unlocking; registered in `go/arbace/jrt.ae` (:files,
+:test-files, loads; `bin/jrt files-check` passes). Forms: `bin/jrt-convert predict` of the two overlay files
+(`sun/nio/ch/FileChannelImpl.java`, `jdk/internal/jrt/HostFiles.java`, on the gate's javac tool 9ca3867c with
+REPR_JAVA_STALE_OK=1, 1480 s, the heavy lock at 8 GiB): the two files converted (16 and 39 lines differ from jdk/forms), the
+j2g analysis of the world 0 failures and 0 stubs in the changed classes; the status was 1 for context files alone (24
+of 283 failed to read with the stale tool, SHA3 refused by vet: nothing of this change). Not `bin/jrt-convert update`
+(25 minutes): the gate's `jrt-derive`/verify night is the byte-for-byte proof. Proofs written, not run: `TestHostFileLock`
+(`go/arbace/jrt/filelock_test.ae`: a second process, this test binary run again, refused an exclusive and a shared lock,
+a lock kept across a second descriptor's close, ranges, free after unlock and close) and `test/programs/file-lock` (the
+Java level: tryLock, the table, another process, waiting in lock(), release and close; the pid line is A25's). The first
+`bin/jrt test` ticket waited 1 h 40 m behind other jobs and stopped at `files-check` (the new files not in jrt.ae, fixed);
+the second was withdrawn at the lead's request (Ghidra's job 4 build first), and the disk then fell from 35 GiB to 14 GiB
+under that build, so no test ran. To run: `HEAVY_MEM_GIB=8 GOMEMLIMIT=8GiB bin/heavy-lock bin/jrt test --package jrt -run TestHostFileLock -v`
+(ARBACE_HOST_EXE=main's stage 0), then `bin/arbace-go --build-program --check file-lock spi-legacy`.
