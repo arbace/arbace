@@ -30295,3 +30295,60 @@ JDK's 13 and 3). DecisionNode.getScore's entropy uses `Math.log`, which jrt give
 arguments, enough to break a tie. Shown on the JDK itself: the ARM module's three specs compiled by jdk26u's java with
 `-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic` give byte for byte Arbace's ARM8_le and ARM8m_le (and its default
 the reference's). Matching would mean porting HotSpot's x86 log stub; not a small gap, left to the main session.
+
+## 2026-12-03 — the Ghidra demo's job 4 (junitg1) on `ghidra-job4-1203`: rounds 1 and 2, 362 of 377 methods as on the JDK
+
+The branch, off next ee7322519: four jrt members of job 3's unreached sites (8866b5242 `System.loadLibrary` and
+`Runtime.loadLibrary`, fe6170560 `ForkJoinPool.helpAsyncBlocker`, 6836e80aa `VM.getFinalRefCount`, `VM.geteuid`,
+`CDS.isSingleThreadVM`, `CDS.keepAlive`, each with its test; 34e2d24d9 doc/go/JRT-NOTES.md's section on the four sites left:
+`System.console()`, `ForkJoinPool.commonQueue()`, `getJavaLangInvokeAccess`, `setJavaUtilConcurrentTLRAccess`). Job 4 is the
+demo's G1 test program (arbace-ghidra's `plan/softwaremodeling.edn` with `plan/tests-g1.edn`: SoftwareModeling's 34 test
+classes with JUnit 4.13.2 from its sources, RefJUnit the reference's listener), built at 34e2d24d9 on the program base of
+`j2g-cut-iface-1201` (main e89f5c3b5's gate build) by `.tmp/runs/proof-junitg1.sh`, judged by the demo's `bin/test-g1 judge`
+against `ref/junit-softwaremodeling-jdk26.edn`. By day under the heavy lock (the main session's leave of 2026-12-03).
+
+Round 1 (the demo's plan as it was): j2g 1 h 56 min at 26.5 GB, build-go 37 min at 13.0 GB, the run 12 s; 106 of 377 as on
+the JDK, 271 differ (159 UnsupportedOperationException, 90 NoClassDefFoundError, 18 ExceptionInInitializerError, 3
+FileNotFoundException, 1 Exception), the control failing as it must. j2g's report named only the four known jrt gaps.
+
+The causes without a rebuild. RefJUnit records only an exception's class and has no stack-trace switch; the executable is
+stripped (`-ldflags=-s -w`) but keeps Go's `.gopclntab`. A 70-line Go program over `debug/elf` and `debug/gosym` (TamaGo's
+go, the worktree's `.tmp/r2/sym/`) finds a function's entry by name and names return addresses; gdb (`.tmp/r2/bt.gdb`, the
+signals Go uses passed silently) breaks at `arbace/jrt.(*Throwable).Impl_FillInStackTrace__Throwable`, which every Java
+exception's construction calls, and prints the return address at the stack pointer and those of the frame-pointer chain
+(`$rbp`, `[$rbp+8]`; Go keeps frame pointers on amd64). Named, they are each exception's Go stack, whose function names are
+j2g's (`arbace/jp_5.J_ghidra_program_model_data_DataUtilities_J_IsValidDataTypeName_String__Z`), and `J2g_Missing`'s caller
+is the method j2g stubbed, whose reasons j2g's `report.edn` `:unavailable` lists. The 34 classes took two minutes. Considered
+first: a jrt switch printing each Throwable's stack (a rebuild, 40 minutes, and j2g rewrites `throwable.ae` in a split
+program), the JUnit runner's own text listener (the entry is fixed at j2g time).
+
+Both causes were the demo plan's, none Arbace's machinery: commons-lang3 and commons-collections4 were Generic's binary
+jars, so declared outside the world (A8b) and each method calling one a stub (`DataUtilities.isValidDataTypeName`'s
+StringUtils in every built-in DataType's `<clinit>`: the 18 ExceptionInInitializerError and the 90 NoClassDefFoundError
+after them; IteratorUtils, ListOrderedSet, MultiValuedMap, CollectionUtils, ArrayUtils, Pair the rest), and the path
+properties were relative (`java.io.tmpdir "."`), which Ghidra's `ApplicationUtilities.getSystemPropertyFile` refuses (the
+reference passes absolute paths). None of the NoClassDefFoundError was an msv, xsdlib or isorelax class.
+
+Round 2, the plan fixed privately (`.tmp/r2/patch-plan.ae` over round 1's program.edn: the two libraries modules of sources,
+`:closure {:optional ["**"]}`, Generic's `:deps`; the properties absolute under the test work): read 259 and 364 files, 0
+javac errors; j2g 1 h 38 min at 26.9 GB, build-go 27 min at 13.8 GB (a 1.34 GB executable), the run 21 s; **362 of 377 as
+on the JDK, 15 differ, 0 extra**, the control failing as it must. The main session adopted the fix in the demo (arbace-ghidra
+g1i dde4467: `plan/softwaremodeling.edn`'s two modules, `plan/tests-g1.edn`'s `$work`, `$tmp` and `$tree`, which `bin/test-g1
+plan` makes absolute under WORK; the program.edn it makes equals round 2's as data but for Generic's `:deps` order).
+
+The 15 left, from the same stacks on round 2's executable:
+- CharDataTypesRenderTest's 12: its field `Charset.forName("IBM-Thai")` throws UnsupportedCharsetException in each test's
+  constructor. IBM-Thai (jdk26u's `make/data/charsetmapping/charsets`: IBM838, package sun.nio.cs.ext, type sbcs, aliases
+  cp838, ibm838, ibm-838, 838) is not among the Go build's eight extended charsets (`overlay/jdk/java.base/sun/nio/cs/ext/
+  ExtendedCharsets.java`, 86e39a3fd, the user's decision of 2026-11-24: those jdk26u's tests name). Not environmental (the
+  reference JDK has jdk.charsets): the fix is Arbace's, IBM838 generated as the standard SBCS charsets are and named by
+  ExtendedCharsets, then `bin/jrt-convert update`; it widens that decision, so it waits for the main session.
+- SolverTest's 3: `Application.initializeLogging` reaches log4j-core's `XmlConfiguration`, a stub (java.xml is outside G1's
+  world), whose UnsupportedOperationException escapes `Msg.info` into testGetOperandExportSize16; the next two find the
+  Application half made (NullPointerException in `SleighConstructorTraversal.traverse`). Past it, `SleighLanguageProvider`
+  calls `SleighLanguageValidator.validateLdefsFile` (msv and isorelax, stubs too). The fix is the plan's: G3's two
+  additions, java.xml as `:jdk-extra` and GX1's msv modules of sources.
+
+Proposed, not built: the symbolizer as Arbace's tool (`tools/gosym`, Go, built by TamaGo's go like `tools/gateaudit`, with a
+`bin/throw-trace EXE ARGS...` driver doing the gdb part and printing each exception's stack in Java's names); it needs only an
+executable's `.gopclntab`, so it serves every program build, stripped or not.
