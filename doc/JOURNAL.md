@@ -27460,3 +27460,14 @@ alloc re-exported there, and alloc probed with targets over all cases (a census 
 `str-map_uppercase_sigma-{constant#0}` and `str-map_uppercase_sigma-case_ignorable_then_cased`, core's
 `num-{impl#6}-to_ascii_lowercase`), the rest behind them. Those keys were added to the copy and exported; the probe after them
 (al3) was running at the VM's suspension. Not committed: the targets lists (the main line's, with LIB_UNIT_CASES).
+
+## 2026-12-03 — slice 28e continued: the build's wanted keys, the unicode lookups (queue 600e, VM)
+
+In the cache copy, the alloc probe's wanted core keys (`char-methods-{impl#0}-is_cased`, `num-{impl#6}-is_ascii_uppercase`,
+`iter-traits-iterator-Iterator-skip_while`, `iter-adapters-skip_while-{impl#2}-next`) and the unicode lookups'
+(`unicode-unicode_data-{lowercase,uppercase,lt,case_ignorable}-lookup`, `unicode-unicode_data-bitset_search`) were exported with
+`export core --add`. The alloc probe (al4): of the 83 rows 49 equal, 2 differ, 2 refused. Left: `iter-adapters-skip_while-{impl#0}-new`
+(a key), and SkipWhile::next's call of its fn-local generic `check` mangled without its generic arguments (rustc `INvNv..check`
+at `<char, closure>`). The unicode probe (uc1): lowercase and uppercase `lookup` differ by a bounds check of
+`chunk_idx_map[chunk_map_idx]` that rustc's IR lacks after the dominating `chunk_map_idx < chunk_idx_map.len()`; lt and
+case_ignorable want `lookup_slow` keys. Not fixed in this slice.
