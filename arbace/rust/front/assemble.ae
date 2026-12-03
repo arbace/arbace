@@ -117,18 +117,19 @@
 
 (defn compare-verdicts
   "Each symbol's verdict in LU-DIR's compares (CRATE-compare.log: `lib-unit [l2 |extra ]KIND DEF [SYMBOL] [(WHY)]`): {symbol
-  [kind why]}, an equal one over a refused or differing one of the same symbol"
+  [kind why]}, an equal one over a refused or differing one of the same symbol; Decision 600-8's `equal-fold` (rustc's
+  load_operand fold of a constant global, its initializer our own bytes: lib_unit.ae's judge since b28880344) an equal one"
   [^String lu-dir]
-  (let [rank {"equal" 0 "differs" 1 "refused" 2 "no-symbol" 3}]
+  (let [rank {"equal" 0 "equal-fold" 1 "differs" 2 "refused" 3 "no-symbol" 4}]
     (reduce (fn [m [sym k why]] (let [o (get m sym)] (if (and o (<= (long (rank (first o) 9)) (long (rank k 9)))) m (assoc m sym [k why]))))
             {}
             (for [^File f (sort-by #(.getName ^File %) (or (seq (.listFiles (File. lu-dir))) []))
                   :when (str/ends-with? (.getName f) "-compare.log")
                   ^String l (str/split-lines (llvm/latin1 (.getPath f)))
-                  :let [[_ k rest] (re-find #"^lib-unit (?:l2 |extra )?(equal|differs|refused|no-symbol) (.*)$" l)]
+                  :let [[_ k rest] (re-find #"^lib-unit (?:l2 |extra )?(equal-fold|equal|differs|refused|no-symbol) (.*)$" l)]
                   :when k
                   :let [sym (second (re-find #"(?:^| )(_R[0-9A-Za-z_$.]+|__rust_[0-9A-Za-z_]+)(?: |$)" rest))
-                        why (second (re-find #" \((.*)\)?$" rest))]
+                        why (second (re-find #" \((.*?)\)?$" rest))]
                   :when sym]
               [sym k (when why (subs why 0 (min 160 (count why))))]))))
 
@@ -213,13 +214,17 @@
                   (if (:fn? d)
                     (let [own? (= "own" k)
                           [vk vwhy] (get verdicts nm)
-                          status (cond own? "equal"
-                                       (= "equal" vk) "splice-fallback"
+                          ;; Decision 600-8: a row lib-unit judged equal by fold is own (own splices it), its status
+                          ;; equal-fold; never a claim
+                          status (cond (and own? (= "equal-fold" vk)) "equal-fold"
+                                       own? "equal"
+                                       (#{"equal" "equal-fold"} vk) "splice-fallback"
                                        vk vk
                                        :else "not-built")
                           why (cond (and (not own?) (seq why)) why vwhy vwhy :else "")
                           path (or (:path (lu/decode nm)) "")]
                       (bump crate (if own? :own-defines :rustc-defines))
+                      (when (= status "equal-fold") (bump crate :own-by-fold))
                       (when-not own? (bump crate (keyword (str "rustc-" status))))
                       (.append otsv (str crate "\t" unit "\t" nm "\t" (if own? "own" "rustc") "\t" (if own? "" why) "\n"))
                       (.append rows (str crate "\t" unit "\t" nm "\tdefine\t" (if own? "own" "rustc") "\t" status "\t" why "\t" path "\n"))
@@ -241,7 +246,7 @@
                             (str/join ", " (for [[c n] by] (str c " " n))) "\n"))]
       (spit (str out "/cases.tsv") (apply str case-lines)))
     ;; the summary by crate
-    (let [s @stats ks [:own-defines :rustc-defines :rustc-differs :rustc-refused :rustc-no-symbol :rustc-splice-fallback :rustc-not-built
+    (let [s @stats ks [:own-defines :own-by-fold :rustc-defines :rustc-differs :rustc-refused :rustc-no-symbol :rustc-splice-fallback :rustc-not-built
                        :own-globals :rustc-globals :dropped-defines :dropped-globals :builtin-defines :builtin-globals]
           tot (apply merge-with + (vals s))]
       (spit (str out "/summary.tsv")
