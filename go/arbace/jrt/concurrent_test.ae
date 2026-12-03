@@ -834,3 +834,36 @@ only read-locked.\n"
     (.Ctor_Z (.-ReentrantReadWriteLock f) f true)
     (when (or (not (.-fair (.-ReentrantReadWriteLock f))) (== (.ReadLock__ReentrantReadWriteLock_ReadLock f) nil))
       (.Error t "Ctor_Z"))))
+
+(go/type countBlocker "countBlocker is a ManagedBlocker never releasable that counts the calls of its methods.\n"
+  (struct Object ^{:tag atomic/Int32} calls))
+(go/method Block__Z ^bool [^{:tag (* countBlocker)} b] (.Add (.-calls b) 1) false)
+(go/method IsReleasable__Z ^bool [^{:tag (* countBlocker)} b] (.Add (.-calls b) 1) false)
+(go/method Is_ForkJoinPool_ManagedBlocker [^{:tag (* countBlocker)} b])
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* countBlocker)} b] Object_class)
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* countBlocker)} b] (Object_toString b))
+(go/method Clone__O ^any [^{:tag (* countBlocker)} b] nil)
+
+(go/func TestHelpAsyncBlocker
+  "TestHelpAsyncBlocker: ForkJoinPool.helpAsyncBlocker (CompletableFuture's waitingGet and timedGet) returns at once
+without asking the blocker anything, from a thread outside the pool and from a worker of it, for a pool, the common
+pool, an executor that is no ForkJoinPool and none: jrt's pools keep no queue of tasks to help with, as the JDK's
+caller that has no queue.\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (addr (lit countBlocker))
+        p (ForkJoinPool_New_I 2)
+        done (CountDownLatch_New_I 1)]
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V p b)
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V (ForkJoinPool_CommonPool__ForkJoinPool) b)
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V nil b)
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V p nil)
+    (.Execute_Runnable__V p (RunnableOf (fn []
+                                          (when (not (ForkJoinTask_InForkJoinPool__Z))
+                                            (.Error t "the task runs outside the pool"))
+                                          (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V p b)
+                                          (.CountDown__V done))))
+    (when (not (.Await_J_TimeUnit__Z done 5 TimeUnit_SECONDS))
+      (.Error t "helpAsyncBlocker in a worker did not return"))
+    (when (!= (.Load (.-calls b)) 0)
+      (.Errorf t "the blocker was asked %d times" (.Load (.-calls b))))
+    (.Close__V p)))
