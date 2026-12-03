@@ -1,0 +1,242 @@
+;; queue 600-7 (the VM's answer of 2026-12-03: C6 is the host's), C6's assembly: std's runtime IR (what rsi's ci leg lowers and links,
+;; test/rust/runtime/ir.sha256's units) made from lib-unit's own outputs, rustc's IR kept only for the rows not yet equal
+;; (doc/rust/RUST-NOTES.md, "C6's assembly on the main host").
+
+(ns arbace.rust.front.assemble
+  "C6's assembly. Its input is `bin/rust-front lib-unit own`'s tree (OWN/ir: std's pinned IR with every define lib-unit's compares
+  judged equal spliced in, OWN/own.tsv: crate, unit, symbol, own|rustc, why) and the cases' IR (their undefined symbols the roots,
+  as lib-unit's census takes them). The assembled tree keeps, unit by unit, only what the cases' closure reaches (lib-unit's closure:
+  calls, vtables and constants alike, a private or internal symbol its unit's own): the reached defines (lib-unit's where it is
+  equal, rustc's where it is not), the reached globals, the declares and comdats those name, and the unit's header, types,
+  attribute groups and metadata as they are. Every row of the closure is counted by crate: an own define, a rustc define with the
+  compare's verdict (differs, refused, no-symbol, the splice's fallback, or not built: no compare row), a global whose content
+  our modules made too (own) or not (rustc's); the rows outside the closure are dropped and counted. The rustc rows are the claims:
+  OUT/claims.tsv, the rows that go back to the VM's lines. Read with the Clojure reader.
+
+    assemble OWN OUT LU-DIR [--no-builtins] NAME=X.ll[,SHIM.ll] ...
+        OUT/ir/CRATE/UNIT.ll (the assembled units), OUT/own.tsv (own's rows of the closure, own-std's input), OUT/rows.tsv (every
+        row of the closure: crate, unit, symbol, define|global, own|rustc, status, why, def path), OUT/summary.tsv (by crate),
+        OUT/claims.tsv (the rustc rows), OUT/cases.tsv (each case's closure, own or rustc's), OUT/check.txt: each assembled unit
+        read back by repr/llvm, its defines' normal forms own's tree's, the tree's undefined symbols the whole tree's (no row the
+        closure needs dropped), with its control (one needed define dropped must be found); LU-DIR: lib-unit's cache (the
+        compares' logs CRATE-compare.log, the own files CRATE-own.edn); compiler_builtins (outside every closure: ci links it as
+        the lowered C's libgcc) copied whole unless --no-builtins"
+  (:require [arbace.rust.front.lib-unit :as lu]
+            [arbace.repr.llvm :as llvm]
+            [arbace.rust.back.check :as chk]
+            [arbace.string :as str])
+  (:import [java.io File BufferedReader FileReader]))
+
+(def ^:private name-re "(?:\"(?:[^\"\\\\]|\\\\.)*\"|[-a-zA-Z$._][-a-zA-Z$._0-9]*|[0-9]+)")
+(def ^:private ref-re (re-pattern (str "@(" name-re ")")))
+(def ^:private def-re (re-pattern (str "^define\\s+(.*?)@(" name-re ")\\(")))
+(def ^:private glb-re (re-pattern (str "^@(" name-re ")\\s*=\\s*(.*)$")))
+(def ^:private decl-re (re-pattern (str "^declare\\s+.*?@(" name-re ")\\(")))
+(def ^:private comdat-re (re-pattern (str "^\\$(" name-re ")\\s*=\\s*comdat\\b")))
+
+(defn- blocks
+  "A unit's text as top-level blocks [kind name lines]: :define (to its closing `}`), :global, :declare, :comdat, :other (a line)"
+  [lines]
+  (let [n (count lines)]
+    (loop [i 0 acc (transient [])]
+      (if (>= i n)
+        (persistent! acc)
+        (let [^String l (nth lines i)]
+          (if-let [[_ _ nm] (re-find def-re l)]
+            (let [j (if (str/ends-with? (str/trimr l) "}") i
+                        (loop [j (inc i)] (if (or (>= j n) (str/starts-with? (nth lines j) "}")) j (recur (inc j)))))]
+              (recur (inc j) (conj! acc [:define nm (subvec lines i (min n (inc j)))])))
+            (if-let [[_ nm] (re-find glb-re l)]
+              (recur (inc i) (conj! acc [:global nm [l]]))
+              (if-let [[_ nm] (re-find decl-re l)]
+                (recur (inc i) (conj! acc [:declare nm [l]]))
+                (if-let [[_ nm] (re-find comdat-re l)]
+                  (recur (inc i) (conj! acc [:comdat nm [l]]))
+                  (recur (inc i) (conj! acc [:other nil [l]])))))))))))
+
+(defn- refs-of [lines] (into #{} (mapcat #(map second (re-seq ref-re %)) lines)))
+
+(defn trim-unit
+  "The unit's LINES less what KEEP? (a name -> boolean, the closure's) does not hold: the kept defines and globals, the declares and
+  comdats they name, every other line as it is. [text kept-names dropped-names]"
+  [lines keep?]
+  (let [bs (blocks lines)
+        kept (filter (fn [[k nm]] (and (#{:define :global} k) (keep? nm))) bs)
+        knames (set (map second kept))
+        rs (refs-of (mapcat #(nth % 2) kept))
+        ktext (str/join "\n" (mapcat #(nth % 2) kept))
+        out (for [[k nm ls :as b] bs
+                  :when (case k
+                          (:define :global) (contains? knames nm)
+                          :declare (contains? rs nm)
+                          :comdat (or (contains? knames nm) (str/includes? ktext (str "comdat($" nm ")")))
+                          true)]
+              ls)]
+    [(str (str/join "\n" (apply concat out)) "\n")
+     knames
+     (set (for [[k nm] bs :when (and (#{:define :global} k) (not (contains? knames nm)))] nm))]))
+
+(defn- read-own-tsv [^String f]
+  (with-open [r (BufferedReader. (FileReader. f))]
+    (persistent! (reduce (fn [m ^String l] (let [[c u nm k why] (str/split l #"\t" -1)] (assoc! m [[c u] nm] [k why])))
+                         (transient {}) (line-seq r)))))
+
+(defn compare-verdicts
+  "Each symbol's verdict in LU-DIR's compares (CRATE-compare.log: `lib-unit [l2 |extra ]KIND DEF [SYMBOL] [(WHY)]`): {symbol
+  [kind why]}, an equal one over a refused or differing one of the same symbol"
+  [^String lu-dir]
+  (let [rank {"equal" 0 "differs" 1 "refused" 2 "no-symbol" 3}]
+    (reduce (fn [m [sym k why]] (let [o (get m sym)] (if (and o (<= (long (rank (first o) 9)) (long (rank k 9)))) m (assoc m sym [k why]))))
+            {}
+            (for [^File f (sort-by #(.getName ^File %) (or (seq (.listFiles (File. lu-dir))) []))
+                  :when (str/ends-with? (.getName f) "-compare.log")
+                  ^String l (str/split-lines (llvm/latin1 (.getPath f)))
+                  :let [[_ k rest] (re-find #"^lib-unit (?:l2 |extra )?(equal|differs|refused|no-symbol) (.*)$" l)]
+                  :when k
+                  :let [sym (second (re-find #"(?:^| )(_R[0-9A-Za-z_$.]+|__rust_[0-9A-Za-z_]+)(?: |$)" rest))
+                        why (second (re-find #" \((.*)\)?$" rest))]
+                  :when sym]
+              [sym k (when why (subs why 0 (min 160 (count why))))]))))
+
+(defn- our-globals
+  "The own files' globals (CRATE-own.edn's :globals, codegen's module globals): {:anon #{content} :named {name content}}"
+  [own-files]
+  (reduce (fn [acc f]
+            (let [o (read-string (slurp f)) gs (:globals o) gm (chk/global-map gs)
+                  anon (set (for [g gs :when (#'lu/anon-constant? g)] (get gm (second g))))]
+              (-> acc
+                  (update :anon into anon)
+                  (update :named merge (into {} (for [g gs :when (not (#'lu/anon-constant? g)) :let [c (get gm (second g))] :when c] [(name (second g)) c]))))))
+          {:anon #{} :named {}} own-files))
+
+(defn- unit-globals-class
+  "The unit's FORMS' globals classed: {name own?} (an anonymous constant own when our modules made one of its content, a named
+  global when ours of its name has its content)"
+  [forms ours]
+  (let [gm (chk/global-map forms)]
+    (into {} (for [g forms :when (= 'llvm/global (first g)) :let [nm (name (second g)) c (get gm (second g))]]
+               [nm (boolean (and c (if (#'lu/anon-constant? g) (contains? (:anon ours) c) (= c (get (:named ours) nm)))))]))))
+
+(defn- undefined
+  "The symbols the scanned UNITS ({[crate unit] defs}) name and do not define (a local one resolved in its own unit alone)"
+  [units]
+  (let [glob (set (for [[_ ds] units [nm d] ds :when (not (:local? d))] nm))]
+    (set (for [[_ ds] units [_ d] ds r (:refs d) :when (and (not (contains? ds r)) (not (contains? glob r)))] r))))
+
+(defn assemble [own out lu-dir builtins? specs]
+  (let [t0 (System/nanoTime)
+        units (lu/std-units (str own "/ir"))
+        gidx (#'lu/global-index units)
+        own-rows (read-own-tsv (str own "/own.tsv"))
+        verdicts (compare-verdicts lu-dir)
+        own-files (for [^File f (sort-by #(.getName ^File %) (or (seq (.listFiles (File. ^String lu-dir))) []))
+                        :when (str/ends-with? (.getName f) "-own.edn")] (.getPath f))
+        ours (our-globals own-files)
+        cases (for [s specs :let [[nm fs] (str/split s #"=" 2)]] [nm (str/split fs #",")])
+        closures (for [[nm fs] cases] [nm (:reached (lu/closure units gidx (lu/program-roots fs)))])
+        reached (reduce into #{} (map second closures))
+        rows (StringBuilder.) claims (StringBuilder.) otsv (StringBuilder.)
+        stats (atom {})
+        bump (fn [c k] (swap! stats update-in [c k] (fnil inc 0)))
+        written (atom {})]
+    (.mkdirs (File. (str out "/ir")))
+    (doseq [[[crate unit :as u] defs] units]
+      (let [src (str own "/ir/" crate "/" unit)
+            dst-dir (File. (str out "/ir/" crate))
+            builtin? (= crate "compiler_builtins")]
+        (cond
+          builtin?
+          (when builtins?
+            (.mkdirs dst-dir)
+            (llvm/spit-latin1 (str dst-dir "/" unit) (llvm/latin1 src))
+            (doseq [[nm d] defs] (bump crate (if (:fn? d) :builtin-defines :builtin-globals)))
+            (swap! written assoc u :whole))
+          :else
+          (let [keep? (fn [nm] (contains? reached [u nm]))
+                [text knames dropped] (trim-unit (vec (str/split-lines (llvm/latin1 src))) keep?)]
+            (doseq [nm dropped] (bump crate (if (:fn? (get defs nm)) :dropped-defines :dropped-globals)))
+            (when (seq knames)
+              (.mkdirs dst-dir)
+              (llvm/spit-latin1 (str dst-dir "/" unit) text)
+              (swap! written assoc u knames)
+              (let [forms (when (some #(not (:fn? (get defs %))) knames) (llvm/read-ll (str dst-dir "/" unit)))
+                    gclass (if forms (unit-globals-class forms ours) {})]
+                (doseq [nm (sort knames) :let [d (get defs nm) [k why] (get own-rows [u nm])]]
+                  (if (:fn? d)
+                    (let [own? (= "own" k)
+                          [vk vwhy] (get verdicts nm)
+                          status (cond own? "equal"
+                                       (= "equal" vk) "splice-fallback"
+                                       vk vk
+                                       :else "not-built")
+                          why (cond (and (not own?) (seq why)) why vwhy vwhy :else "")
+                          path (or (:path (lu/decode nm)) "")]
+                      (bump crate (if own? :own-defines :rustc-defines))
+                      (when-not own? (bump crate (keyword (str "rustc-" status))))
+                      (.append otsv (str crate "\t" unit "\t" nm "\t" (if own? "own" "rustc") "\t" (if own? "" why) "\n"))
+                      (.append rows (str crate "\t" unit "\t" nm "\tdefine\t" (if own? "own" "rustc") "\t" status "\t" why "\t" path "\n"))
+                      (when-not own?
+                        (.append claims (str crate "\t" path "\t" nm "\t" status "\t" why "\n"))))
+                    (let [g-own? (get gclass nm false)]
+                      (bump crate (if g-own? :own-globals :rustc-globals))
+                      (.append rows (str crate "\t" unit "\t" nm "\tglobal\t" (if g-own? "own" "rustc") "\t" (if g-own? "content" "no-content") "\t\t\n")))))))))))
+    (spit (str out "/rows.tsv") (str rows))
+    (spit (str out "/claims.tsv") (str claims))
+    (spit (str out "/own.tsv") (str otsv))
+    ;; the cases: each closure's defines own or rustc's (lib-unit own-std's rule, here on the assembled rows)
+    (let [owned (set (for [[[c u] ds] units nm (keys ds) :when (= "own" (first (get own-rows [[c u] nm])))] [[c u] nm]))
+          case-lines (for [[nm r] closures
+                           :let [fns (filter (fn [[u n]] (:fn? (get-in units [u n]))) r)
+                                 rust (remove owned fns)
+                                 by (sort-by (comp - val) (frequencies (map ffirst rust)))]]
+                       (str nm "\t" (if (empty? rust) "own" "rustc") "\t" (count fns) "\t" (count rust) "\t"
+                            (str/join ", " (for [[c n] by] (str c " " n))) "\n"))]
+      (spit (str out "/cases.tsv") (apply str case-lines)))
+    ;; the summary by crate
+    (let [s @stats ks [:own-defines :rustc-defines :rustc-differs :rustc-refused :rustc-no-symbol :rustc-splice-fallback :rustc-not-built
+                       :own-globals :rustc-globals :dropped-defines :dropped-globals :builtin-defines :builtin-globals]
+          tot (apply merge-with + (vals s))]
+      (spit (str out "/summary.tsv")
+            (str (str/join "\t" (cons "crate" (map name ks))) "\n"
+                 (apply str (for [[c m] (sort-by key s)] (str (str/join "\t" (cons c (map #(get m % 0) ks))) "\n")))
+                 (str/join "\t" (cons "total" (map #(get tot % 0) ks))) "\n"))
+      (println (format "std-assemble: %d units read, %d written; the closure of %d cases: %d defines own, %d rustc's (%d differ, %d refused, %d no-symbol, %d the splice's fallback, %d not built), %d globals own, %d rustc's; dropped %d defines, %d globals; compiler_builtins %s (%d defines)"
+                       (count units) (count @written) (count cases) (get tot :own-defines 0) (get tot :rustc-defines 0)
+                       (get tot :rustc-differs 0) (get tot :rustc-refused 0) (get tot :rustc-no-symbol 0) (get tot :rustc-splice-fallback 0)
+                       (get tot :rustc-not-built 0) (get tot :own-globals 0) (get tot :rustc-globals 0)
+                       (get tot :dropped-defines 0) (get tot :dropped-globals 0) (if builtins? "copied whole" "left out")
+                       (get tot :builtin-defines 0))))
+    ;; the check: each assembled unit read back, its defines' normal forms the own tree's; the tree's undefined symbols the whole
+    ;; tree's; the control: one define another unit needs dropped, which the link check must find
+    (let [bad (atom []) n-read (atom 0)]
+      (doseq [[[crate unit :as u] kn] (sort-by key @written) :when (not= kn :whole)]
+        (let [a (llvm/read-ll (str own "/ir/" crate "/" unit))
+              b (llvm/read-ll (str out "/ir/" crate "/" unit))
+              na (#'lu/norm-defines a) nb (#'lu/norm-defines b)]
+          (swap! n-read inc)
+          (doseq [[nm f] nb :when (not= f (get na nm))] (swap! bad conj (str crate "/" unit " " nm)))
+          (doseq [nm kn :when (and (:fn? (get-in units [u nm])) (not (contains? nb nm)))] (swap! bad conj (str crate "/" unit " " nm " missing")))))
+      (let [whole-undef (undefined units)
+            asm (lu/std-units (str out "/ir"))
+            asm-undef (undefined asm)
+            new-undef (sort (remove whole-undef asm-undef))
+            ;; the control: the first non-local define of a written unit that another written unit names, dropped
+            victim (first (for [[u ds] asm [nm d] (sort-by key ds) :when (and (:fn? d) (not (:local? d)))
+                                :when (some (fn [[u2 ds2]] (and (not= u u2) (some #(contains? (:refs %) nm) (vals ds2)))) asm)]
+                            [u nm]))
+            ctl (when victim (contains? (undefined (update asm (first victim) dissoc (second victim))) (second victim)))
+            lines [(str "read back: " @n-read " units, " (if (empty? @bad) "every define's normal form own's tree's" (str (count @bad) " differ: " (str/join ", " (take 5 @bad)))))
+                   (str "undefined symbols: " (count asm-undef) " (the whole tree's " (count whole-undef) "), "
+                        (if (empty? new-undef) "none the whole tree defines" (str (count new-undef) " the whole tree defines: " (str/join ", " (take 5 new-undef)))))
+                   (str "control (" (second victim) " dropped from " (str/join "/" (first victim)) "): "
+                        (cond (nil? victim) "no define to drop" ctl "found undefined, as it must" :else "NOT FOUND (a bug)"))]]
+        (spit (str out "/check.txt") (str (str/join "\n" lines) "\n"))
+        (doseq [l lines] (println (str "std-assemble check: " l)))
+        (println (format "std-assemble: %d s" (quot (- (System/nanoTime) t0) 1000000000)))
+        (System/exit (if (and (empty? @bad) (empty? new-undef) ctl) 0 1))))))
+
+(defn -main [cmd & args]
+  (case cmd
+    "assemble" (let [[own out lu-dir & more] args
+                     nb? (some #{"--no-builtins"} more)]
+                 (assemble own out lu-dir (not nb?) (remove #{"--no-builtins"} more)))))
