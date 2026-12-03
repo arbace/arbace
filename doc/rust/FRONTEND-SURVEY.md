@@ -8643,6 +8643,77 @@ No case is all own. No equal row of slice 22's std compare was lost (6,838 -> 6,
 (concat_swizzle x4, gimli's line and endian_slice rows, core::mem::swap, find_frames, rust_eh_personality, core's fmt and
 assert_failed instances, type_id_eq, _mm_pause, libc's default). inline-keys --record: core +14.
 
+### Slice 24: the keys over the 74 cases, the seventh merge (queue 600)
+
+On 033422b64: slice 23 with aad833483 (600-s24-merge, 600g's prepared merge of the host's H5 609f983e9, 600g's fd4235634, 600e's
+fe01a76dd and 600c's 6e4bc3bed) and 600c's 35cfef6b5 (31c); lib-unit's census keys over the 74 cases (LIB_UNIT_CASES: core 278 ->
+342, alloc 28 -> 36, std 385 -> 387); bc044c6eb (codegen.ae): typed_swap_nonoverlapping of a scalar pair as rustc's
+typed_place_swap at -O0 (the left's pair loaded, the right memcpy'd into it, the pair stored into the right), core::mem::swap's row.
+The measure (s24/go.sh): core's and alloc's exports (600c's 31c, 1,942 and 459 bodies), gimli's, object's and rustc_demangle's 600c's
+by copy (s24/c600c-dates.txt); the rest here.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 937 of 937 | 342 of 344 (exp_u128, exp_u64: 600c's 32c) |
+| alloc | 379 of 379 | 36 of 36 |
+| rustc_demangle, gimli, addr2line, miniz_oxide, object, adler2, hashbrown, libc, panic_abort | all | all |
+| std | 6,490 of 6,494 (1 differs, 3 refused) | 386 of 387 (find_frames differs) |
+
+| the refreshed tree | slice 23 | slice 24 |
+|---|---|---|
+| own defines | 10,108 | 10,183 |
+| abort.rs rustc's of 8,935 | 23 | 23 (std 19, core 4) |
+| eval/std.rs of 9,651 | 23 | 23 |
+| eval/threads.rs of 9,383 | 23 | 23 |
+| eval/intrinsics.rs, panics.rs, unwind.rs, vectors.rs | | 23 each (of 9,234, 8,985, 8,991, 9,280) |
+| own-std, the 74 cases' rustc's | 2,220 | 2,075 |
+
+Seven equal rows of slice 23 were lost, one class: SliceContains' u8 specialization, {impl#18}::slice_contains, `not exported`, and
+its six callees (its closure, size_of_val, align_of_val, transmute_copy and its precondition_check, Iter::any) unbuilt. Its key is in
+the committed list since 90009ee7d, but 600c's 31c core export, copied, lacks the body, and the rounds' `export core --add` runs only
+when the key list grows (slice 23's did, slice 24's did not). Seven rows came in their place (_mm_pause, concat_swizzle x4, mem::swap,
+object's Symbol::parse), so abort.rs stays at 23. The next slice runs `export core --add` after copying. No case is all own.
+inline-keys --record: core +53, alloc +2.
+
+### Slice 25: the eighth merge, std's find_frames lost to a where clause's binding (queue 600)
+
+On 4b149fc27: slice 24 with the host's H6 fa287e7aa (6988732bf) and rust-host-1203b 107a69444 (c343e45a1), 600c's b3086b031 (32c-34c,
+57e7a3aeb: Decision 600-8's equal by fold) and 600e's 9559eaf7b (31e, 2811a24c3); lib-unit's keys (std +1 rust_eh_personality,
+gimli +5, core +2; libc's {impl#86}::default in the list since 248b1574f). The measure (s25/go.sh): 600c's exports by copy, then
+`export core --add` (slice 24's seven lost rows), memchr's and addr2line's exports, the other crates here.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 937 of 937 | 344 of 344, 343 equal and equal by fold 1 (exp_u128, DECIMAL_PAIRS) |
+| alloc | 379 of 379 | 36 of 36 |
+| the backtrace crates, hashbrown, libc, panic_abort | all | all |
+| std | 6,000 of 6,003 (3 refused) | 386 of 387 (find_frames refused) |
+
+| the refreshed tree | slice 24 | slice 25 |
+|---|---|---|
+| own defines | 10,183 | 9,695 |
+| abort.rs rustc's of 8,935 | 23 | 513 (std 509, core 4) |
+| eval/std.rs, eval/threads.rs | 23, 23 | 513, 513 |
+| eval/intrinsics.rs, panics.rs, unwind.rs, vectors.rs | 23 each | 513 each |
+| own-std, the 74 cases' rustc's | 2,075 | 37,844 |
+
+506 equal rows of slice 24 were lost, one class: std's find_frames refused ("no callee for <addr2line::lookup::LoopingLookup<..,
+[:ext-opaque ..find_function_or_location::{opaque#0} ..]>"), 504 rows of its subtree not built and the two refused; 16 rows
+gained. The bisection: the find_frames probe on the slice's exports refuses at 8caf95a93 (slice 24's head) too, so the cause is
+an export; addr2line's export of find_function_or_location lacks its opaque type's hidden type, the export at HEAD refusing the
+body ("PostAnalysisNormalize: java.lang.StackOverflowError") where 8caf95a93, c343e45a1 and 57e7a3aeb export it, and HEAD less
+8f815d11a (600e's 31e typeck: an impl parameter bound by its where clause's projection) exports it byte for byte as 8caf95a93.
+addr2line's `impl<T, R, L> LoopingLookup<T, R, L> where L: FnOnce(Option<Arc<Dwarf<R>>>) -> T` bound T to `<?L as
+FnOnce>::Output` in new_complete and new_needs_load, while the closure's signature is deduced from that pending obligation: its
+return type became itself. 3c74fbf86 (typeck.ae) leaves a callable's FnOnce::Output to the obligation while the callable is
+unknown: find_function_or_location's export is 8caf95a93's byte for byte, and gimli's next_row and next_instruction export as with
+8f815d11a (LineInstruction::<R, <R as Reader>::Offset>::parse kept). 600g's 296f6e55c still refuses it (fd9f6c420 does not touch
+it). The measure is not rerun here: slice 26's exports carry the fix. abort.rs's 4 core rows (exp_u128's assert_failed<Option<usize>>
+chain, equal in 32c's round) stay rustc's: exp_u128 is equal by fold, and its callees are not in core's L2 at slice 25 (slice 26's
+targets). The own tree's read-back "1 defines differ" is exp_u128: spliced as equal by fold, read back against rustc's plainly.
+Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass. inline-keys --record: gimli +1
+(constants-DW_LNE_define_file).
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,

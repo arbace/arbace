@@ -1320,6 +1320,23 @@
                                             ["Pointer" [:ref [:re-erased] (= ar :mut) unsized]]]))]))
             [:not :mut]))))))
 
+;; queue 600 (rust-host-1203b): supertrait_item_shadowing (probe.rs's collapse_candidates_to_subtrait_pick): of the traits
+;; in scope that name the item, one whose (elaborated) supertraits hold another candidate shadows it, so the subtraits are
+;; tried first (supertrait-shadowing/assoc-const.rs: `i32::CONST` and `T::CONST` with `T: C`, C: B: A, are B's); without the
+;; feature such a pair is ambiguous and the program rejected, so the order of the others stays
+(defn- subtraits-first [trs]
+  (let [trs (vec trs)]
+    (if (< (count trs) 2)
+      trs
+      (let [sup* (fn [d] (loop [q (vec (try (supertraits-of d) (catch Throwable _ nil))) seen #{}]
+                           (if-let [x (first q)]
+                             (if (seen x) (recur (subvec q 1) seen)
+                                 (recur (into (subvec q 1) (try (supertraits-of x) (catch Throwable _ nil))) (conj seen x)))
+                             seen)))
+            sups (into {} (for [t trs] [t (sup* t)]))
+            shadowed? (fn [t] (some #(and (not= % t) (contains? (get sups %) t)) trs))]
+        (into (vec (remove shadowed? trs)) (filter shadowed? trs))))))
+
 (defn probe-assoc-fn
   "A type-relative value path's definition (`Vec::new`, `String::from`, `i32::MAX`): an inherent impl's function or
   constant (its type), else a trait's for the type"
@@ -1337,7 +1354,14 @@
                                             (doseq [c (try (impl-clauses ip args) (catch Throwable _ nil))
                                                     :when (= :proj (first c))
                                                     :let [[_ ad as term] c]
-                                                    :when (and (tvar? (shallow term)) (= :ty (second (shallow term))))]
+                                                    :when (and (tvar? (shallow term)) (= :ty (second (shallow term))))
+                                                    ;; queue 600 (slice 25): not a callable's FnOnce::Output while the callable is
+                                                    ;; unknown: the closure's signature is deduced from that pending obligation
+                                                    ;; (deduce_closure_signature), and the variable bound to the projection made
+                                                    ;; it its own return type (addr2line's `LoopingLookup::new_complete` under
+                                                    ;; `L: FnOnce(Option<Arc<Dwarf<R>>>) -> T`: find_function_or_location's
+                                                    ;; export overflowed the stack, std's find_frames refused)
+                                                    :when (not (and (= "core::ops::function::FnOnce::Output" ad) (tvar? (shallow (first as)))))]
                                               (unify term (normalize [:proj ad as])))
                                             [:fndef def (into (vec args) own)])
                           (str/starts-with? (str k) "AssocConst")
@@ -1381,7 +1405,7 @@
                     (when ok
                       (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
                       [:fndef def (into targs (drop (count targs) (fresh-args def)))]))))))
-            (traits-in-scope nm))))
+            (subtraits-first (traits-in-scope nm)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Coercion (coercion.rs: identity, never to any, reborrows, unsizing behind references)
@@ -1390,13 +1414,33 @@
 
 (def ^:dynamic *use-lub* false)   ; coercing within CoerceMany's LUB (a later arm to the previous arms' type)
 
+(defn- upcast-principal!
+  "queue 600 H6: trait upcasting (assemble_candidates_for_unsizing's TraitUpcasting, the builtin upcast's supertrait): the
+  target principal PB a supertrait of the source principal PA, elaborated through the supertraits at their arguments
+  (`Foo<bool>: Bar<i32> + Bar<bool>`); the first supertrait of PB's trait whose arguments unify with PB's (kept), else false"
+  [pa pb]
+  (let [self [:param 0 "Self"]
+        refs (loop [queue [[(first pa) (vec (second pa))]] seen #{} acc []]
+               (if-let [[d args :as r] (first queue)]
+                 (if (contains? seen r)
+                   (recur (subvec queue 1) seen acc)
+                   (let [sups (try (vec (for [[sd sa] (#'c/supertraits [d (into [self] args)])] [sd (vec (rest sa))])) (catch Throwable _ []))]
+                     (recur (into (subvec queue 1) sups) (conj seen r) (if (= r [(first pa) (vec (second pa))]) acc (conj acc r)))))
+                 acc))]
+    (boolean (some (fn [[d args]]
+                     (when (= d (first pb))
+                       (let [sn (snapshot)]
+                         (if (unify-all args (vec (second pb))) true (do (rollback! sn) false)))))
+                   refs))))
+
 (defn- dyn-upcast?
   "Unsize between trait objects (the builtin upcast candidate): the same principal (or none in the target), the target's
-  auto traits among the source's"
+  auto traits among the source's; queue 600 H6: or the target's principal a supertrait of the source's (trait upcasting)"
   [a b]
   (let [pa (first (:principal (second a))) pb (first (:principal (second b)))]
-    (and (or (nil? pb) (= pa pb))
-         (every? (set (:autos (second a))) (:autos (second b))))))
+    (and (every? (set (:autos (second a))) (:autos (second b)))
+         (or (nil? pb) (= pa pb)
+             (and pa (upcast-principal! (:principal (second a)) (:principal (second b))))))))
 
 ;; queue 600 H4: a struct's Unsize (the builtin impl for structs, simplified): Foo<.., [T; N], ..> to Foo<.., [T], ..>, the same
 ;; struct whose type arguments are equal but one, an array that becomes a slice of its element (the struct's last field's

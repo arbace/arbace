@@ -27708,3 +27708,99 @@ where clause `F: FnOnce(..) -> T` through the closure's obligation. It was not t
 expectation first. Checks: addr2line 3 bodies changed (the fixed ones), gimli none; addr2line's find_frames chain equal.
 std's Context::find_frames is left with a drop-flag alloca (600c's family). Merged ec64f5f4c (600e 32e). Survey "Slices
 39g-40g".
+
+## 2026-12-03 — Rust C6: slice 24, the keys over the 74 cases, the seventh merge (queue 600, VM)
+
+What was done: merged aad833483 (600g's prepared merge of the host's H5, 600g's, 600e's and 600c's slices; its four reverse-apply
+exceptions explained in 600g's report) and 600c's 35cfef6b5 (31c); census keys over the 74 cases (LIB_UNIT_CASES); bc044c6eb
+(codegen.ae): typed_swap_nonoverlapping of a scalar pair as rustc's typed_place_swap (probe u5: 4,917 callees, all 7 swap instances
+equal, none lost). The measure once on 600c's core, alloc, gimli, object and rustc_demangle exports by copy, checks.sh once,
+inline-keys --record, the scoped regression once beside phase 3.
+
+Numbers: std L2 6,490/6,494, items 386 of 387; core 937/937 and 342/344; alloc, the backtrace crates, hashbrown, libc and
+panic_abort all equal; own 10,108 -> 10,183; abort.rs 23 -> 23, eval/std.rs 23, eval/threads.rs 23, the other four samples 23 each;
+the 74 cases 2,220 -> 2,075. Seven equal rows lost, one class: SliceContains' {impl#18}::slice_contains not exported by the copied
+core export, whose key the committed list holds, and the rounds' --add runs only on a new key; seven others gained. Regression:
+pack-compare-test, inline-test, type-id-check, essential, core-essential pass.
+
+Why: the coordinator's slice 24. Alternatives considered: rebuilding std after an `export core --add` to recover the seven rows
+(another hour and a half of rounds and compare; left to slice 25, which re-copies the exports anyway).
+
+## 2026-12-03 — H6: trait upcasting's vtable slots, coroutines diagnosed (queue 600 H6, main host)
+
+What was done: on `rust-host-1202c` after H5's 609f983e9 (doc/rust/RUST-NOTES.md, "H6"). 600c's slice 27c nested supertrait
+vtable cherry-picked first (36f0ad4f2 mono.ae from fd50ee4f4, aa74d2f97 build_run.ae from 2e56147e8). Trait upcasting, one commit
+per file: c1951e2c2 (typeck.ae: the TraitUpcasting candidate, the target principal a supertrait of the source's at its arguments),
+2ff23b316 (mono.ae: vtable-entries walked by trait ref at the principal's arguments, as rustc_trait_selection's
+prepare_vtable_segments, so `dyn Foo<bool>` with `Foo<T>: Bar<i32> + Bar<T>` has both Bar segments; a generic supertrait's
+TraitVPtr and methods at its own arguments; supertrait_vtable_slot; dyn-upcasts in program-facts' `:vtables`), 5cbfccec1
+(build_run.ae: an upcast carries `[:upcast SLOT]`), 7b3e7d79a (codegen.ae: unsized_info's load of the target's vtable from the
+source's slot). correct-supertrait-substitution.rs builds own and passes. Coroutines: 9f7ffc064 (codegen.ae: a coroutine's
+aggregate, discriminant = variant index, upvars in the prefix; the "Zero length BigInteger" refusal gone), then the diagnosis of
+what own builds need, layer by layer (lower, typeck, build, StateTransform with its dataflows and drop shim, mono's coroutine
+layout and resolution, rsdump's printing of coroutine types), written in RUST-NOTES.md.
+
+Results (9f7ffc064, H3's pack and pins as H5, restored after; no --record): core-attrs 23 min 47 s; the 76: built own 65 -> 66,
+pass 70 -> 71 (every own program passes); the 87: pass 77 -> 78; not own 10 (pipeline failed 4, record body 3, local instance
+not collected 2, codegen refused 1). synthetic 67 of 67 own 67, samples 6 of 6 own 5: H5's. `bin/rust-front essential` and
+`core-essential` passed.
+
+Alternatives considered: computing the upcast's slot in codegen from the printed types (codegen knows no traits; the front's
+facts carry it, as the vtables do); replacing the walk by def with the walk by trait ref everywhere (kept by def where no
+arguments are known, as a virtual call's slot by method, so nothing else moves); porting StateTransform within the part (the
+front has no coroutines before it: lower, typeck and build come first, a line of its own).
+
+## 2026-12-03 — Beside H6: the other not-own cases of the 76 (queue 600, main host)
+
+What was done: on `rust-host-1203b` after H5's 609f983e9 (doc/rust/RUST-NOTES.md, "Beside H6"), H5's 11 programs of the 76 not
+built own, less H6's topics (trait upcasting, coroutines' StateTransform), each diagnosed and fixed in the front end, one commit a
+shared file. d6b5c68c9 (resolve.ae: a fn pointer type's parameters resolve their types alone, late.rs' resolve_fn_signature;
+`fn(s: S)` bound `s`), 926180887 (mono.ae: the collector walks the mono-reachable blocks as rustc's MirUsedCollector over
+Body::reachable_blocks_in_mono, so `if true { return }`'s dead tail collects nothing; a foreign function is no mono item;
+BUILD_TRACE names the unnamed), e52177ac2 (expand_derive.ae: cfg-pred reads an expr/meta/path/literal fragment through its
+invisible group, as rustc_attr_parsing), 413288d24 (typeck.ae: an associated item's traits in scope subtraits first,
+supertrait_item_shadowing's collapse_candidates_to_subtrait_pick), 09bbaf750 (build_run.ae: a generic impl's associated constant
+instantiated at the impl's arguments and evaluated; "no body for" names the cause). macros/cfg-expr.rs,
+liveness/var-defined-after-early-return.rs, abi/abi-sysv64-arg-passing.rs and supertrait-shadowing/assoc-const.rs build own; the
+first three and assoc-const pass own, abi-sysv64 keeps its `:ci-param-width` class.
+
+Results (H3's pack and pins as H5, restored after; no --record): core-attrs 24 min 29 s, 10,399 functions; the 76: built own
+65 -> 69, pass 70 (68 own, 2 pack; the four passed on the pack before); the 87: pass 77; not own 7 (codegen refused 4: two
+coroutines and the upcast, H6's, and va_arg; record body 2: libc's names, TypeId's hash; pipeline failed 1: async drop).
+synthetic 67 of 67 own 67, samples 6 of 6 own 5: H5's. `bin/rust-front essential` and `core-essential` passed; essential's first
+run failed on a `records/stage/` copied from H5's worktree (its `@ROOT@` put back as that worktree's root), passed once removed.
+
+Alternatives considered: valid.rs's va_arg (typeck's VaList::next_arg, codegen's va_arg and the C lowering's `va_start` without a
+named parameter, arbace/cpp/lower.ae and ci: another crop's files); async-drop-box.rs (async drop's glue over coroutines, after
+H6's StateTransform); rfc-1014.rs and const-typeid-of-rpass.rs (std's and core's export, left as the brief says); taking the
+collector's reachability from codegen's own walk at codegen time instead of the collector (rustc decides it in the collector, and
+the dead callee must not become an item at all).
+
+## 2026-12-03 — Correction to "Beside H6"
+
+The entry's "the first three and assoc-const pass own" means cfg-expr.rs, var-defined-after-early-return.rs and assoc-const.rs:
+those three pass own; abi-sysv64-arg-passing.rs builds own and keeps its `:ci-param-width` class, as the same sentence says.
+
+## 2026-12-03 — Rust C6: slice 25, the eighth merge, find_frames lost to a where clause's binding (queue 600, VM)
+
+What was done: merged the host's H6 fa287e7aa and rust-host-1203b 107a69444, 600c's b3086b031 (32c-34c) and 600e's 9559eaf7b
+(31e); lib-unit keys (4b149fc27). The measure once (600c's exports copied, then `export core --add`), checks.sh once, the
+scoped regression once (type-id-check, inline-test, pack-compare-test, core-essential, essential pass), inline-keys --record
+(0aef527ff, gimli +1).
+
+Numbers: core 937/937 and 344 of 344 (equal by fold 1, exp_u128); alloc 379/379 and 36/36; the other crates all equal; std L2
+6,000/6,003, items 386 of 387; own 10,183 -> 9,695; abort.rs, eval/std.rs, eval/threads.rs 23 -> 513 each (std 509, core 4), the
+other four samples 513 each; the 74 cases 2,075 -> 37,844. 506 equal rows lost, one class: std's find_frames refused (no callee
+for LoopingLookup<.., [:ext-opaque find_function_or_location::{opaque#0} ..]>), 504 of them its subtree's.
+
+The cause, bisected by probes in detached worktrees (8caf95a93, c343e45a1, 57e7a3aeb, HEAD less 8f815d11a, 600g's 296f6e55c):
+addr2line's export of find_function_or_location overflows the stack in PostAnalysisNormalize since 8f815d11a (600e, typeck: an
+impl parameter bound by its where clause's projection), which bound LoopingLookup's T to `<?L as FnOnce>::Output` while the
+closure's signature is deduced from that obligation. 3c74fbf86 (typeck.ae) skips that binding for a callable's FnOnce::Output
+while the callable is unknown: the body's export equals 8caf95a93's byte for byte, gimli's next_row and next_instruction equal
+8f815d11a's. The own read-back's "1 defines differ" is exp_u128, spliced as equal by fold and read back plainly.
+
+Why: the coordinator's slice 25. Alternatives considered: reverting 8f815d11a (loses gimli's LineInstruction::parse, 600e's
+31e); an occurs check on the binding (does not catch it, the cycle is through the closure's deduction); skipping every
+projection whose self type is unknown (loses gimli's case, whose R is a variable at the path too); rerunning the measure with
+the fix (two hours; slice 26's exports carry it).
