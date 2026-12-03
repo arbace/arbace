@@ -7524,6 +7524,22 @@ On vectors.rs's C3 in test/rust/aot-inputs-linux-amd64.edn ("callees 1592/1600, 
 rather than refused facts. Re-recording it (`bin/rsi check --aot --record`, the host's) would show what is left; no class
 was claimed for it.
 
+### Slice 34c: load_operand's fold as an equivalence in lib-unit's compare (queue 600c, Decision 600-8)
+
+Decision 600-8 is not to port rustc's partitioning. b28880344 lib_unit.ae makes the compare accept the fold.
+- judge folds a define before comparing it again (fold-const-loads): each load of a constant global of our module
+  (inline's const-globals) of the global's own type becomes the global's initializer, and the load is dropped.
+- If that equals rustc's, the row is `:equal-fold`. It is printed as `lib-unit equal-fold .. (equal by fold of SYMBOLS)` and
+  counted apart in the summary (`(equal by fold N)`). The own tree takes it as an equal define.
+- The initializer is our own evaluated static. normalize compares its bytes against the anonymous constant rustc folded, as
+  it compares every other constant.
+- LIB_UNIT_FOLD=0 turns it off.
+- Negative control, beside the crossed control: the first equal-by-fold row folded with another constant global's initializer
+  of the same type (or `null`) must differ; if it does not, compare exits 1.
+
+Core's round: 344 items, 343 equal plus 1 equal by fold (exp_u128, DECIMAL_PAIRS), 0 differs. 984/984 L2. The fold control
+differs, as it must. `bin/rust-front pack-compare-test` passes.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

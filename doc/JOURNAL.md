@@ -27687,3 +27687,16 @@ Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's co
 and cgu.07).
 
 No gate.
+
+## 2026-12-03 — Rust C6: slice 34c, load_operand's fold judged equal (queue 600c, VM)
+
+What was done:
+- Following Decision 600-8, b28880344 lib_unit.ae: compare folds our loads of a constant global into its initializer and
+  judges again. Equal that way is `equal by fold`, counted apart, with a negative control that refolds with another
+  initializer and must differ.
+- Core's round: 343 equal plus 1 equal by fold (exp_u128); 984/984 L2. The fold control differs. pack-compare-test passes.
+
+Why: the coordinator's slice 34c (Decision 600-8 in tasks/ANSWERS.md).
+Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval).
+
+No gate.
