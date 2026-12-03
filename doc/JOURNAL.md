@@ -27599,6 +27599,35 @@ Sources:
 
 No gate.
 
+## 2026-12-03 — slice 31e: abort.rs's slice-23 std rows on 600g's aad833483 (queue 600e, VM)
+
+Base: aad833483 merged onto fe01a76dd; caches a copy of q572's s23 lib-unit cache (`.tmp/q600e/lu-31`), core's and alloc's
+exports then 600c's 31c ones by copy. Probes of std (defs payload_as_str, elf Object::parse, sys::thread::unix::sleep,
+symbolize::gimli Context::find_frames, the personality pair; L2 targets q572's s23 `lib-unit-std-targets.txt`).
+s31a (the base): of the 19 std rustc rows none of the six named equal; the largest class was gimli's LineRows::next_row
+refused ("an #[inline(always)] callee not built": LineInstructions::next_instruction), whose callees were five more rows
+(LineInstruction::parse, LineProgramHeader::version and standard_opcode_lengths, EndianSlice's two offset_from, and
+Result's from_residual at LineInstruction).
+- `arbace/rust/front/typeck.ae` (probe-assoc-fn): `impl<R, Offset> LineInstruction<R, Offset> where R: Reader<Offset =
+  Offset>` whose `parse` names R alone: the value path `LineInstruction::parse` left Offset an inference variable (the
+  call's text `LineInstruction::<R, _>::parse`, no symbol). An impl parameter only the where clause's projection determines
+  is now unified with that projection, as rustc's obligation does. Then next_row equal (s31b) and parse wanted at
+  `[EndianSlice<LE>, usize]`; gimli's five keys exported in the copy (`read-line-{impl#8}-parse`, `{impl#12}-version`,
+  `{impl#12}-standard_opcode_lengths`, `read-endian_slice-{impl#0}-offset_from`, `{impl#7}-offset_from`).
+- `arbace/rust/front/mono.ae` (unit-callees): type_id_eq, the intrinsic codegen leaves to its fallback body, is an L2 callee
+  (600g's 23g made its callee fact only); core key `intrinsics-type_id_eq` exported in the copy.
+- `arbace/rust/front/lib_unit.ae`: the census maps the weak lang item's `rust_eh_personality` to
+  `std::sys::personality::gcc::rust_eh_personality` and keeps that no-mangle row (key `sys-personality-gcc-rust_eh_personality`).
+- `bin/rust-front`: std's build reads libc's export too (libc's `{impl#86}::default`, timespec's Default, is an #[inline] copy in
+  std's unit); libc's key exported in the copy; it then wanted core's `<i64 as Default>::default` (`default-{impl#14}-default`,
+exported in the copy), then equal (s31e, sleep alone).
+s31c and s31e: equal now offset_from x2, next_row, version, standard_opcode_lengths, from_residual, type_id_eq, rust_eh_personality
+and libc's default (9 of the 19); left: gimli's parse (codegen: `const gimli::constants::DW_LNE_define_file` unevaluated, a newtype constant the gimli
+interface holds as `:ctor-value [3]` only, used as a value), find_frames (a 48-byte local laid out as 1 byte; addr2line's
+lookup bodies keep `MappedLookup<_, L, F>` unresolved, its T bound by `F: FnOnce(L::Output) -> T` alone), object's
+SymbolTable::parse (a block split rustc's CFG merges), drop_glue of DebuggingInformationEntry, mem::swap (the main line's
+bc044c6eb), concat_swizzle x4 and _mm_pause (others').
+
 
 ## 2026-12-02 — Rust C6: slice 31c, WIP at the VM's suspension (queue 600c, VM)
 
