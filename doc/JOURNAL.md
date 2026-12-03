@@ -29731,6 +29731,44 @@ Alternatives considered:
 
 Not verified: a GitHub shallow fetch by commit id (no network allowed today); `java-compiled`'s two failures (from the audit and the
 code, not re-run). The tree stays needed on this host by the oracle tier and by `/root/alliin`.
+
+## 2026-12-02 — The JVM's `.class` format as a crop: the survey (doc/classes/CLASSFILE-CROP-SURVEY.md), design only
+
+The user's day plan (entry above) asked for a survey of a `.class` crop from javac on Arbace and /root/alliin's decompiler ("We
+already have javac, while ../alliin/ has its reverse, just look at it", 2026-12-01). Branch `class-survey-1202` from mac/next
+`a8b0a0073`. Only this entry, the survey and one AGENDA line were written; no key moved.
+- **Read**: doc/classes/BYTECODE-SURVEY.md and `arbace/lang/Bytecode*.ae` (JD3's loader, verifier and interpreter, 4,033 lines),
+  `test/jrt/classfile.ae`, `arbace/repr/java/classfile.ae`, `test/bytecode/`, `bin/javac-vendor`, the crops' scoring and independence
+  data; the frozen branch's `arbace/classes/emit.clj` and `arbace/asm/` (`git show arbace-for-java-26-v4:...`); `/root/alliin` at
+  `6b82f937bb728f197f90b6e16c66774d126f4c80` (github arbace/alliin, Apache-2.0), read only: README.md, CLAUDE.md, LICENSE,
+  doc/CORPUS.md, doc/DIALECT.md, the decompiler's 281 sources (119,477 lines) counted; jdk26u at `baf63fbe4` in place
+  (`java.lang.classfile`, `test/jdk/jdk/classfile`, 204 `.jasm` and 170 `.jcod` files).
+- **Counted**: the own platform's cache holds 27,734 class files in 68 modules (`-g`); the frozen v4 jar 5,781 (Arbace's frozen
+  Clojure compiler and Java forms emitter); `/root/clojure/clojure.jar` 4,169 (a local build, unpinned). `/root/jdk26slim`, where
+  alliin's recompiler came from, descends from jdk26u `baf63fbe4`, the commit of Arbace's own platform: javac on Arbace is the same
+  compiler. No `.class` file is committed in the tree (`.gitignore`), so `bin/bytecode-check`'s inputs are not reproducible from it,
+  and it is no gate step.
+- **Probes** (seconds, under 0.5 GB): alliin's decompiler module copied into the worktree's `.tmp/probe/` and run there on jdk26u's
+  Java 26 image. `java.util.ArrayList`'s 7 classes of the own platform decompiled, recompiled by jdk26u's javac with the JDK build's
+  options: 7 of 7 same code (javap, pool indices removed), 0 of 7 byte-identical (the platform's line numbers). The frozen jar's
+  `arbace.string` (Clojure AOT): the Clojure emitter does not know the `arbace` prefix. Its `Keyword` (the frozen emitter's bytecode):
+  Java with a `while ... break` for the source's `if`. Nothing was written, built or run inside /root/alliin.
+- **Recommended** (JVS1-JVS20, open): one crop `:jvm`, both routes. JVM forms (`:full` byte for byte, a symbolic layer at same code)
+  for read and print, new `.ae` in `arbace_crop_paths`; eval on the existing loader, its fixes batched into runtime-key windows; AOT
+  through alliin's decompiler vendored as Java forms (as javac is in `jdk/javac/`) and built as an Arbace program, its output proved
+  same code by javac on Arbace, then repr/java and j2g; b2j, a bytecode lifter to Java forms, for what the decompiler does not
+  reproduce. Corpora the own platform, javac on Arbace's corpora, java-check's tests' class files with their own verdicts, the frozen
+  jar; no host JDK at check time; alliin on the JDK, HotSpot and javap only at the oracle tier. Plan JV0-JV9 about 35-65 working days
+  (read and print JV0-JV3 11-19, light, no key moved); optional `.jasm`/`.jcod` (JV10), Clojure's AOT to `.clj` (JV11), one reader for
+  the tools (JV12), the oracle records (JV13). Entering the scores only at JV9 (JVS2 (a)); parked behind the goal and the Ghidra demo
+  (JVS20 (a), the user's order), JV0-JV3 the cheap first step.
+- **Alternatives weighed**: the format's level alone (alliin a reference; no idiomatic AOT, javac unused as a judge); decompilation
+  alone (no byte-for-byte print: alliin's best is 96.32% at `-g:vars`, 0% at `-g`; blind to non-javac producers); alliin ported to
+  `.ae` (95,000 lines, the fixpoint to re-earn) or rewritten clean-room; alliin on the host JDK at check time (independence 0);
+  `java.lang.classfile` or `BytecodeFile.ae` as the crop's reader (the first not Arbace's forms, the second embedded: every change
+  moves the keys); a light bytecode interpreter of the crop's own beside the loader; names `:class`/`repr/class` (`class` is a Java
+  keyword, unusable in c2j's package names).
+
 ## 2026-12-02 — The user's decisions on making jdk26u optional: JDO1-JDO10 as recommended, JO1-JO4 started now
 
 The survey is doc/JDK-OPTIONAL-SURVEY.md on branch jdk-optional-survey-1202 (eef0aa1f3), not yet merged. It found that the
@@ -29862,3 +29900,150 @@ doc/ALPINE.md and one CLAUDE.md sentence updated.
 
 Keys: `arbace_javac_key` moves (`bin/javac-vendor`, `jdk/javac/generated.sha256`): javac's tool is rebuilt once. `gate_key` does
 not move. Until JO1's `bin/jdk26u` merges, `:jdk26u` is none and `java-sources-oracle` absent on this branch.
+
+## 2026-12-02 — The .class crop's JV0 and JV1: the spec, the corpora, and the `:full` read and print of 44,143 class files byte for byte
+
+Branch `jvm-jv01-1202`, from `778bf316a` (the survey's line, with mac/next merged in). This is the user's day plan's .class line:
+JV0-JV3 now, JVS1-JVS19 as recommended, JVS20's first step unparked. Full detail is in doc/classes/CLASSFILE-CROP-SURVEY.md,
+"As built: JV0, JV1".
+
+**What was built**
+- doc/jvm/SPEC.md: the two layers. `:full` is specified whole. The symbolic layer (JV2) and the format checks (JV3) are reserved.
+- repr/jvm: `arbace/repr/jvm.ae`, `arbace/repr/jvm/full.ae` and `arbace/repr/jvm/ops.ae`, with `bin/repr-jvm` (read, print, unit,
+  corpus list|check|make|lists, roundtrip).
+- `test/jvm/`: `corpora.edn`, `roundtrip-results.edn`, `divergences-read.edn`, `bytecode-classes.sha256`, `fixtures/J.ae`, and the
+  scripts `roundtrip.ae`, `judge.ae`, `unit.ae` and `bytecode.ae`.
+
+**How the reader was built**
+- It is new code, written from JVMS 4 and 6.5. Its byte and modified UTF-8 readers follow jrt.classfile's.
+- jrt.classfile, arbace.repr.java.classfile and BytecodeFile.ae stay as they are: they are embedded, so a change would move keys
+  (JVS6 (a)).
+- Each attribute is decoded and encoded again on the spot. Anything whose structure does not give its bytes back is kept as bytes and
+  counted apart.
+
+**Results**
+- Corpora on this host: the own platform's 27,598 class files (§9.1's 27,734 corrected), `bin/javac-vendor classes`' five corpora
+  (10,613), the frozen v4 jar's 5,781, bytecode-check's 24 and test/java/jls's 127. java-check's jtreg class files are declared but
+  deferred to JV4: keeping them is a change to `bin/java-check`.
+- Round trip: 44,143 of 44,143 class files print back byte for byte and read again to equal forms. No non-pass occurred. It ran in
+  255 s at 6 processes, each under 0.9 GB.
+- Attributes: 30 of the 36 occur in the corpora. `bin/repr-jvm unit` exercises the other six.
+- Negative controls: 88, all failing as they must.
+
+**JVS12: bytecode-check's class files**
+- None were ever committed, and none are left on any disk. They are now made from committed sources:
+  - javac on Arbace for Hello and T2;
+  - Plain at version 49.0, set in its JVM forms;
+  - jdk26u's verifier tests' arrays, read in place;
+  - J's committed JVM forms, recorded from GenJsr's output on the JDK.
+- Proof, by hand on jdk26u's JDK (the oracle): HotSpot's verdicts of the 900 mutants made from the rebuilt classes equal
+  `test/bytecode/expected.edn`'s 900, and the four programs' outputs equal it.
+- `bin/bytecode-check` makes the classes when they are absent.
+
+**A finding for JV4**
+- Run by hand on the gate store's `cf7c396288186d1a505b` executable, bytecode-check's `t2` program grew to 38 GB RSS. The host's
+  memory guard stopped it. The rest was not run on an executable.
+
+**Keys**
+- The crop's paths are in `arbace_crop_paths`, `embed.ae`'s excluded list and the audit's `crop-rules`. gate-key-crops-test passes
+  (388 checks).
+- The lists' own bytes move `gate_key` and the javac key once, as WA1's and AX1's did. The merge rides a key window.
+
+**Alternatives considered**
+- Reusing BytecodeFile.ae or `java.lang.classfile` as the reader was rejected: the first is embedded, and the second does not give
+  Arbace's forms (§16, JVS6).
+- Records of one row per file (44,000 rows) were rejected in favour of per-corpus counts, a digest of the passing names and the
+  non-passes.
+- Writing the java-check corpus by changing `bin/java-check` now was rejected. It is deferred.
+
+## 2026-12-02 — The .class crop's JV2: the symbolic layer and the assembler; 44,143 of 44,143 class files the same class, and all agreeing with java.lang.classfile
+
+Branch `jvm-jv2-1202`, from `jvm-jv01-1202` (`427b6340f`). It follows the day plan's .class line (JV0-JV3), with JV3 on its own line
+beside it. Full detail is in doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV2", and doc/jvm/SPEC.md §7.
+
+**What was built**
+- `arbace.repr.jvm.symbolic` (`arbace/repr/jvm/symbolic.ae`): `:full` forms lifted, with the pool implied, labels for offsets
+  and frames as types. `bare` and `code-view` set the producer's choices aside.
+- `arbace.repr.jvm.assemble` (`arbace/repr/jvm/assemble.ae`): the assembler, emulating javac's pool order, widths and frame
+  kinds, read from jdk26u's `com/sun/tools/javac/jvm/{PoolWriter,ClassWriter,Gen,Code}.java` at `baf63fbe4` (no code copied).
+- `arbace.repr.jvm/symbolic` learns the choices javac's emulation would not make (a method order, pins) from the file itself.
+- `bin/repr-jvm read --symbolic|--bare`, `print` of symbolic forms, `symbolic` and `classfile-check`.
+- `test/jvm/{symbolic,classfile,levels,sources}.ae`, the records `test/jvm/{symbolic,classfile}-results.edn`, the empty classes,
+  14 more unit checks, and the Makefile's `repr-jvm-symbolic` and `repr-jvm-classfile-check`.
+
+**Results**
+- Same class (kept forms byte for byte, the text read back, the bare forms assembled and read again equal): 44,143 of 44,143.
+- Byte identity of the bare print:
+  - the platform's javac: 22,462 of 27,598;
+  - javac on Arbace's other corpora: 9,130 of 10,740;
+  - the frozen jar's ASM: 0 of 5,781;
+  - bytecode-check: 14 of 24.
+- Every javac-on-Arbace class that is not identical differs only by javac's class references of constant expressions.
+- The platform's other 73 are its 68 module-info files (rewritten by the JDK's ModuleInfoWriter) and 5 Gen orders.
+- Against java.lang.classfile's ClassModel on stage 0: 44,143 of 44,143 agree.
+- Negative controls: 176 and 88, all failing as they must.
+
+**Findings, now rules of the assembler**
+- javac keys its pool by symbol, so a class can hold duplicate member and `invokedynamic` entries. A later one carries an
+  ordinal.
+- Gen's method order puts the `access$N` methods first (reversed) and an enum's `$values()` first. In a record, the canonical
+  constructor comes first and the bridges before the generated `toString`, `hashCode` and `equals`.
+- Widths and frame kinds differ only as a consequence of the pool's order.
+
+**Alternatives considered**
+- Keeping the whole pool order as the choice was rejected: it gives no measure of the emulation. Minimal pins over javac's order
+  were chosen instead.
+- An `ldc`-site marker for the constant expressions' class references was rejected: the class file cannot say where they belong.
+- A javac tool build for the java.lang.classfile check was not needed: stage 0 holds the model.
+
+**Not done**
+- ASM's pool order is not emulated.
+- java-check's corpus is still JV4's.
+- No gate fragment yet: that is JV9's.
+
+**Host**
+- `/dev/null` was a regular file during the work (the coordinator's warning). Its birth time was 13:21:57, after this line's
+  only redirections into it, at about 13:16 and 13:18. Nothing here unlinks it.
+- `bin/repr-jvm` no longer writes to `/dev/null`.
+## 2026-12-02 — The .class crop's JV3: JVMS 4.8's format checks with HotSpot's texts, 1,342 JVMS-stated mutants, the 900 by HotSpot's record
+
+Branch `jvm-jv3-1202`, from `jvm-jv01-1202` (`427b6340f`), beside JV2 (`jvm-jv2-1202`, another agent). The user approved JV0-JV3
+today ("Three more light lines"). Full detail is in doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV3", and doc/jvm/SPEC.md §8.
+
+**What was built**
+- `arbace/repr/jvm/checks.ae`: 83 format checks as data, taken from the loader (`arbace/lang/BytecodeFile.ae`'s parse,
+  `Bytecode.ae`'s define, `BytecodeVerifier.ae`'s ClassFormatErrors before type checking), applied over the `:full` forms and the
+  unreadable reasons at `:load` and `:link`. Texts: the loader's where they are HotSpot's (45), else HotSpot's own from jdk26u's
+  `src/hotspot/share/classfile/classFileParser.cpp` at `baf63fbe4`, read in place for its messages only, the loader's kept beside
+  (38). `texts` finds every literal part in its source.
+- `arbace/repr/jvm/mutants.ae`: 82 classes of mutants, each with the JVMS clause stating its verdict; 1,342 mutants of
+  bytecode-check's 24 class files (1,114 refused, 228 well-formed).
+- `bin/repr-jvm check`, `checks`, `checks --corpora`, `checks-oracle` (by hand); `test/jvm/checks.ae`, `checks_corpus.ae`,
+  `checks_oracle.ae`, `HotSpotFormat.java`; records `checks-results.edn`, `checks-corpora.edn`, `checks-oracle.edn`, classes
+  `divergences-checks.edn` (empty); Makefile `repr-jvm-checks`, `repr-jvm-checks-corpora`, `repr-jvm-checks-oracle`.
+
+**Results**
+- Own: 1,342 of 1,342 mutants with the verdict the JVMS states and a check their class names (1 a case).
+- Recorded: bytecode-check's 900 at `:link`, 900 of 900 agreeing with HotSpot's recorded verdicts (0.5 a case), by class of the
+  change (opcode 422, operand 335, max_locals 65, max_stack 54, unchanged 24). Case-weighted judge 0.799.
+- Corpora: 44,143 of 44,143 class files at `:link` (190 s, 4 processes): 44,073 well-formed, 70 module descriptors
+  NoClassDefFoundError as the JVMS states, no non-pass.
+- Negative controls: 2,999, all failing as they must. About 40 s and 0.82 GB for `bin/repr-jvm checks`.
+- The oracle, by hand on jdk26u's JDK (`-Xverify:all`): 1,342 of 1,342 HotSpot verdicts the JVMS's, 1,114 of 1,114 messages
+  HotSpot's character for character.
+
+**Decisions and why**
+- The loader is not changed (embedded; JVS6 (a), JVS15 (a)). Its checks are read as data into a crop path. Where it departs from
+  HotSpot and the JVMS, the checker follows them and records the departure for JVS8's batch: the class's flags before this_class
+  (a module-info.class: NoClassDefFoundError), the name asked for checked after this_class, a non-static field's ConstantValue
+  ignored (4.7.2), a StackMapTable before version 50 not one. The last two were found by the oracle's first run (9 and 1 mutants
+  HotSpot accepted that the loader's data refused).
+- HotSpot's texts where the loader's differ: with the loader's alone, 669 of 1,099 messages were HotSpot's. Alternatives: the
+  loader's texts only (the brief's "HotSpot's message texts" not met), or changing the loader's texts (moves the runtime key).
+- The own mutants judge on the error class the JVMS states and a named check, not the message: the JVMS states no texts. The
+  messages are pinned by the records' digests and compared with HotSpot's by the oracle tier.
+- bytecode-check's 900 are judged at `:link` on a projection (a ClassFormatError where HotSpot's is one, a VerifyError only where
+  it is one), since their verdicts are mostly the type checker's (JV4's). They stay at 0.5; retiring them (JVS13 (a)) is not
+  decided.
+- Not done: no gate step (JV9's fragment); no loader fix; HotSpot's other attribute checks that the loader does not make; the
+  corpora checked but not mutated.

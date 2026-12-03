@@ -967,10 +967,13 @@ model's edges), 251 (pyi on goi's speed), 252 (3.15's P6-P8).
   design only): the essential gate still reads jdk26u (jrt-derive's 108 files, two jtreg data files), 22 full and weekly steps read it,
   javac-verify its build tree, gate-tests and the clean run's pins a JDK; recommended JDO1 (b), the pinned tree fetched once per host,
   the build tree and the JVMs only in the oracle tier; JO1-JO5 about 5.5-7.5 working days and two nights. Open: JDO1-JDO10.
-- The JVM's `.class` format, a crop in mind (the user, 2026-12-01; no survey): javac on Arbace is the way in (Java to class files,
-  byte for byte the JDK's); `/root/alliin`'s decompiler (a reduced Vineflower derivative, Apache-2.0, at a self-decompilation
-  fixpoint: 9,862 classes of nine JDK modules recompiled to the same code, 9,499 byte-identical) is the way out. The user: the new
-  crops are only MLIR, RISC-V, JavaScript and `.class`, all parked behind the goal and the Ghidra demo.
+- The JVM's `.class` format, a new crop surveyed (2026-12-02, [classes/CLASSFILE-CROP-SURVEY.md](classes/CLASSFILE-CROP-SURVEY.md),
+  branch `class-survey-1202`; design only): one crop `:jvm`, both routes: JVM forms (`:full` byte for byte, a symbolic layer) for
+  read and print, eval on the existing class-file loader (`arbace.lang.Bytecode`, JD3), AOT through `/root/alliin`'s decompiler
+  vendored as Java forms (its Java proved same code by javac on Arbace, then repr/java and j2g), b2j (a bytecode lifter) for the
+  rest; corpora the own platform's 27,734 class files, java-check's tests, the frozen v4 jar; no host JDK at check time; JV0-JV9
+  about 35-65 working days (read and print JV0-JV3 11-19). Open: JVS1-JVS20 (recommended: JVS20 (a) parked behind the goal and the
+  Ghidra demo, JV0-JV3 the cheap first step; JVS2 (a) entering the scores only at JV9); no start date.
 - repr/haskell and repr/rust's round trips stay out of `--full` until their rows fit the budget; Zed parked
   (its survey dropped from the tree on 2026-11-29 by the user: `git show 49d32e4bd:doc/ZED-SURVEY.md`).
 

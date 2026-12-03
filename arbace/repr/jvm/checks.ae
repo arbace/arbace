@@ -1,0 +1,888 @@
+(ns arbace.repr.jvm.checks
+  "repr/jvm's format checks (doc/jvm/SPEC.md §8; doc/classes/CLASSFILE-CROP-SURVEY.md §6.3, JV3): JVMS 4.8's checks, and the
+  rest of chapter 4's structural rules a loader applies (JVMS 5.3.5: a purported representation that is not a ClassFile
+  structure, 4.1 and 4.8, throws ClassFormatError; an unsupported version UnsupportedClassVersionError; ACC_MODULE or another
+  name than the one asked for NoClassDefFoundError), with HotSpot's message texts. The checks are data, `table`, taken from
+  the loader (arbace/lang/BytecodeFile.ae's parse, Bytecode.ae's define, BytecodeVerifier.ae's ClassFormatErrors before its
+  type checking), each with its text: the loader's where it is HotSpot's, else HotSpot's own from classFileParser.cpp (the
+  loader's kept beside it); `texts` proves both are found in their sources. The loader is embedded in every executable and
+  stays unchanged (JVS6 (a), JVS15 (a)): this namespace is a crop path, its checks applied over the :full forms
+  (arbace.repr.jvm.full) and, for a file the forms cannot hold, over the reason its decoding stopped (the constant pool read
+  alone, else the file truncated).
+
+  (check bytes), (check bytes level) or (check bytes level name) is a verdict:
+    {:verdict \"ok\"}                                   no check fails
+    {:verdict ERROR :check ID :message TEXT :level L}   the first check that fails, in the loader's order
+  ERROR ClassFormatError, UnsupportedClassVersionError, NoClassDefFoundError, or (at :link) VerifyError for the verifier's
+  scan, which precedes HotSpot's verifier's ClassFormatErrors in a method; L :load (JVMS 4.8, the loader's parse), :define
+  (Bytecode.ae's make) or :link (BytecodeVerifier.ae's, before its type checking: the instruction scan, the exception
+  table's offsets, the StackMapTable's format). The level :load runs the :load and :define checks; :link all three. name:
+  the class asked for, as a loader's defineClass names it; nil, <Unknown> in the texts until this_class is read.
+
+  Where the checker departs from the loader, it follows HotSpot and the JVMS, each departure a fix the loader may take in
+  a batch (JVS8): the class's access flags (ACC_MODULE, then the modifiers, the bits HotSpot recognizes) are checked right
+  after the constant pool, before this_class (classFileParser.cpp's order; JVMS 5.3.5: a module-info.class is a ClassFile
+  structure whose super_class is zero, its verdict NoClassDefFoundError); a ConstantValue of a field that is not static is
+  ignored (JVMS 4.7.2: the loader checks its length); a StackMapTable in a class file of a version before 50 is not one
+  (JVMS 4.7, table 4.7-B; the loader refuses two); the name asked for is compared with this_class's right after it is read.
+  Not checked: what needs other classes (a catch type's or a superclass's resolution), and the verifier's type checking
+  (JVMS 4.10, eval's: the loader's). Written from the JVMS and the loader; HotSpot's sources read for their texts and order
+  only, no code copied."
+  (:require [arbace.repr.jvm.full :as full]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks as data
+
+(def table
+  "Each check: :id; :error, the Throwable's class; :level (:load :define :link); :jvms, the clause stating the rule; :text, the
+  message, {NAME} its arguments ({} none: a seam between two literal parts of the source); :source, the file the text is
+  read from: the loader's (arbace/lang/) when its text is HotSpot's, else HotSpot's own classFileParser.cpp (jdk26u's
+  src/hotspot/share/classfile, read for its messages only, as the loader's header says it was); :loader, the loader's file
+  and method holding the check; :loader-text, the loader's text when :text is not it. {where} is the class's name as
+  HotSpot's %s gives it: the name asked for (bin/repr-jvm check --name), else <Unknown>, until this_class is read, then
+  this_class's, in internal form. The order is the loader's, but :module-flag and :class-modifiers, HotSpot's place (after
+  the constant pool, before this_class), and :wrong-name, HotSpot's (after this_class)."
+  (let [L "BytecodeFile.ae" H "classFileParser.cpp" V "BytecodeVerifier.ae" B "Bytecode.ae"
+        len-text "Invalid {attribute} attribute length {length} in class file {where}"
+        ref-text "Invalid constant pool index {index} in class file {where}"]
+    [{:id :truncated :error "ClassFormatError" :level :load :jvms "4.8 (3)" :text "Truncated class file" :source L
+      :loader "BytecodeFile.ae need, bytes"}
+     {:id :magic :error "ClassFormatError" :level :load :jvms "4.1, 4.8 (1)"
+      :text "Incompatible magic value {magic} in class file {where}" :source H :loader "BytecodeFile.ae read"
+      :loader-text "Incompatible magic value {magic} in class file <Unknown>"}
+     {:id :version-old :error "UnsupportedClassVersionError" :level :load :jvms "4.1, 5.3.5"
+      :text "{where} (class file version {major}.{minor}) was compiled with an invalid major version" :source H
+      :loader "BytecodeFile.ae read"
+      :loader-text "Unsupported class file version {major}.{minor} (the platform's class file versions are up to {max}.0)"}
+     {:id :version-new :error "UnsupportedClassVersionError" :level :load :jvms "4.1, 5.3.5"
+      :text "{where} has been compiled by a more recent version of the Java Runtime (class file version {major}.{minor}), this version of the Java Runtime only recognizes class file versions up to {max}.0"
+      :source H :loader "BytecodeFile.ae read"
+      :loader-text "Unsupported class file version {major}.{minor} (the platform's class file versions are up to {max}.0)"}
+     {:id :version-minor :error "UnsupportedClassVersionError" :level :load :jvms "4.1, 5.3.5"
+      :text "{where} (class file version {major}.{minor}) was compiled with an invalid non-zero minor version" :source H
+      :loader "BytecodeFile.ae read"
+      :loader-text "Unsupported class file version {major}.{minor} (the platform's class file versions are up to {max}.0)"}
+     {:id :version-preview :error "UnsupportedClassVersionError" :level :load :jvms "4.1, 5.3.5"
+      :text "Preview features are not enabled for {where} (class file version {major}.{minor}). Try running with '--enable-preview'"
+      :source H :loader "BytecodeFile.ae read"
+      :loader-text "Unsupported class file version {major}.{minor} (the platform's class file versions are up to {max}.0)"}
+     {:id :version-preview-old :error "UnsupportedClassVersionError" :level :load :jvms "4.1, 5.3.5"
+      :text "{where} (class file version {major}.{minor}) was compiled with preview features that are unsupported. This version of the Java Runtime only recognizes preview features for class file version {max}.65535"
+      :source H :loader "BytecodeFile.ae read"
+      :loader-text "Unsupported class file version {major}.{minor} (the platform's class file versions are up to {max}.0)"}
+     {:id :pool-size :error "ClassFormatError" :level :load :jvms "4.1"
+      :text "Illegal constant pool size {size} in class file {where}" :source H :loader "BytecodeFile.ae readPool"
+      :loader-text "Illegal constant pool size 0 in class file <Unknown>"}
+     {:id :bad-utf8 :error "ClassFormatError" :level :load :jvms "4.4.7, 4.8 (4)"
+      :text "Illegal UTF8 string in constant pool in class file {where}" :source L :loader "BytecodeFile.ae utf8At, badUtf8"}
+     {:id :pool-entry :error "ClassFormatError" :level :load :jvms "4.4.5, 4.8 (4)"
+      :text "Invalid constant pool entry {index} in class file {where}" :source H :loader "BytecodeFile.ae readPool"
+      :loader-text "Invalid constant pool entry {index} in class file <Unknown>"}
+     {:id :bad-tag :error "ClassFormatError" :level :load :jvms "4.4, 4.8 (4)"
+      :text "Unknown constant tag {tag} in class file {where}" :source H :loader "BytecodeFile.ae readPool, badTag"
+      :loader-text "Unknown constant tag {tag} in class file <Unknown>"}
+     {:id :tag-version :error "ClassFormatError" :level :load :jvms "4.4 (a tag first defined after the class file's version)"
+      :text "Class file version does not support constant tag {tag} in class file {where}" :source H
+      :loader "BytecodeFile.ae readPool, badTag" :loader-text "Unknown constant tag {tag} in class file <Unknown>"}
+     {:id :pool-ref :error "ClassFormatError" :level :load :jvms "4.4, 4.8 (4)"
+      :text ref-text :source H :loader "BytecodeFile.ae badRef, utf8, className" :loader-text ref-text}
+     {:id :method-handle-kind :error "ClassFormatError" :level :load :jvms "4.4.8"
+      :text "Bad method handle kind at constant pool index {index} in class file {where}" :source H
+      :loader "BytecodeFile.ae readPool, badRef" :loader-text ref-text}
+     {:id :method-handle-ref :error "ClassFormatError" :level :load :jvms "4.4.8"
+      :text "Invalid constant pool index {index} in class file {where} ({what})" :source H
+      :loader "BytecodeFile.ae readPool, badRef" :loader-text ref-text}
+     {:id :module-flag :error "NoClassDefFoundError" :level :load :jvms "4.1, 5.3.5"
+      :text "{where} is not a class because access_flag ACC_MODULE is set" :source L :loader "BytecodeFile.ae checkClassFlags"}
+     {:id :class-modifiers :error "ClassFormatError" :level :load :jvms "4.1"
+      :text "Illegal class modifiers in class {where}: 0x{flags}" :source L :loader "BytecodeFile.ae checkClassFlags"}
+     {:id :this-class :error "ClassFormatError" :level :load :jvms "4.1"
+      :text "Invalid this class index {index} in constant pool in class file {where}" :source H :loader "BytecodeFile.ae read"
+      :loader-text "Invalid this class index {index} in constant pool in class file <Unknown>"}
+     {:id :class-name :error "ClassFormatError" :level :load :jvms "4.2.1, 4.4.1"
+      :text "Illegal class name \"{name}\" in class file {where}" :source L :loader "BytecodeFile.ae read"}
+     {:id :wrong-name :error "NoClassDefFoundError" :level :load :jvms "5.3.5 (this_class not the name asked for)"
+      :text "{where} (wrong name: {this})" :source H :loader "Bytecode.ae define" :loader-text "{this} (wrong name: {where})"}
+     {:id :super-zero :error "ClassFormatError" :level :load :jvms "4.1"
+      :text "Invalid superclass index 0 in class file {where}" :source L :loader "BytecodeFile.ae read"}
+     {:id :super-class :error "ClassFormatError" :level :load :jvms "4.1"
+      :text "Invalid superclass index {index} in class file {where}" :source L :loader "BytecodeFile.ae read"}
+     {:id :super-array :error "ClassFormatError" :level :load :jvms "4.1 (HotSpot's reading)"
+      :text "Bad superclass name in class file {where}" :source L :loader "BytecodeFile.ae read"}
+     {:id :interface-index :error "ClassFormatError" :level :load :jvms "4.1"
+      :text "Interface name has bad constant pool index {index} in class file {where}" :source L :loader "BytecodeFile.ae read"}
+     {:id :interface-dup :error "ClassFormatError" :level :load :jvms "none (HotSpot's)"
+      :text "Duplicate interface name \"{name}\" in class file {where}" :source L :loader "BytecodeFile.ae read"}
+     {:id :field-name-index :error "ClassFormatError" :level :load :jvms "4.5 name_index"
+      :text "Invalid constant pool index {index} for field name in class file {where}" :source H
+      :loader "BytecodeFile.ae readMembers, utf8" :loader-text ref-text}
+     {:id :field-desc-index :error "ClassFormatError" :level :load :jvms "4.5 descriptor_index"
+      :text "Invalid constant pool index {index} for field signature in class file {where}" :source H
+      :loader "BytecodeFile.ae readMembers, utf8" :loader-text ref-text}
+     {:id :field-name :error "ClassFormatError" :level :load :jvms "4.2.2, 4.5, 4.8 (5)"
+      :text "Illegal field name \"{name}\" in class {where}" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :field-desc :error "ClassFormatError" :level :load :jvms "4.3.2, 4.5, 4.8 (5)"
+      :text "Field \"{name}\" in class {where} has illegal signature \"{desc}\"" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :field-modifiers :error "ClassFormatError" :level :load :jvms "4.5"
+      :text "Illegal field modifiers in class {where}: 0x{flags}" :source L :loader "BytecodeFile.ae checkFieldFlags"}
+     {:id :method-name-index :error "ClassFormatError" :level :load :jvms "4.6 name_index"
+      :text "Illegal constant pool index {index} for method name in class file {where}" :source H
+      :loader "BytecodeFile.ae readMembers, utf8" :loader-text ref-text}
+     {:id :method-desc-index :error "ClassFormatError" :level :load :jvms "4.6 descriptor_index"
+      :text "Illegal constant pool index {index} for method signature in class file {where}" :source H
+      :loader "BytecodeFile.ae readMembers, utf8" :loader-text ref-text}
+     {:id :method-name :error "ClassFormatError" :level :load :jvms "4.2.2, 4.6, 4.8 (5)"
+      :text "Illegal method name \"{name}\" in class {where}" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :method-desc :error "ClassFormatError" :level :load :jvms "4.3.3, 2.9, 4.6, 4.8 (5)"
+      :text "Method \"{name}\" in class {where} has illegal signature \"{desc}\"" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :method-args :error "ClassFormatError" :level :load :jvms "4.3.3"
+      :text "Too many arguments in method signature in class file {where}" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :method-modifiers :error "ClassFormatError" :level :load :jvms "4.6"
+      :text "Method {name} in class {where} has illegal modifiers: 0x{flags}" :source L :loader "BytecodeFile.ae checkMethodFlags"}
+     {:id :field-dup :error "ClassFormatError" :level :load :jvms "4.5"
+      :text "Duplicate field name \"{name}\" with signature \"{desc}\" in class file {where}" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :method-dup :error "ClassFormatError" :level :load :jvms "4.6"
+      :text "Duplicate method name \"{name}\" with signature \"{desc}\" in class file {where}" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :code-multiple :error "ClassFormatError" :level :load :jvms "4.7.3"
+      :text "Multiple Code attributes in class file {where}" :source L :loader "BytecodeFile.ae readMemberAttributes"}
+     {:id :code-length :error "ClassFormatError" :level :load :jvms "4.7.3"
+      :text "Invalid method Code length {length} in class file {where}" :source L :loader "BytecodeFile.ae readCode"}
+     {:id :exception-range :error "ClassFormatError" :level :load :jvms "4.7.3"
+      :text "Illegal exception table range in class file {where}" :source L :loader "BytecodeFile.ae readCode"}
+     {:id :exception-catch-type :error "ClassFormatError" :level :load :jvms "4.7.3 catch_type"
+      :text "Catch type in exception table has bad constant type in class file {where}" :source H :loader "BytecodeFile.ae readCode"
+      :loader-text "Illegal exception table range in class file {where}"}
+     {:id :stackmap-multiple :error "ClassFormatError" :level :load :jvms "4.7.4 (version 50 and later)"
+      :text "Multiple StackMapTable attributes in class file {where}" :source H :loader "BytecodeFile.ae readCode"
+      :loader-text "Multiple StackMapTable attributes in method in class file {where}"}
+     {:id :code-segment :error "ClassFormatError" :level :load :jvms "4.7.3, 4.8 (2)"
+      :text "Code segment has wrong length in class file {where}" :source L :loader "BytecodeFile.ae readCode"}
+     {:id :code-locals :error "ClassFormatError" :level :load :jvms "4.7.3, 4.10.1.6 (HotSpot's reading: a VerifyError by the JVMS)"
+      :text "Arguments can't fit into locals in class file {where}" :source L :loader "BytecodeFile.ae readMemberAttributes"}
+     {:id :constant-value-length :error "ClassFormatError" :level :load :jvms "4.7.2 (a static field's), 4.8 (2)"
+      :text "Invalid ConstantValue field attribute length {length} in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :synthetic-field-length :error "ClassFormatError" :level :load :jvms "4.7.8, 4.8 (2)"
+      :text "Invalid Synthetic field attribute length {length} in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :synthetic-method-length :error "ClassFormatError" :level :load :jvms "4.7.8, 4.8 (2)"
+      :text "Invalid Synthetic method attribute length {length} in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :signature-length :error "ClassFormatError" :level :load :jvms "4.7.9, 4.8 (2)"
+      :text "Invalid Signature attribute length {length} in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :exceptions-length :error "ClassFormatError" :level :load :jvms "4.7.5, 4.8 (2)"
+      :text "Exceptions attribute has wrong length in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :method-parameters-length :error "ClassFormatError" :level :load :jvms "4.7.24, 4.8 (2)"
+      :text "Invalid MethodParameters method attribute length {length} in class file" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :source-file-length :error "ClassFormatError" :level :load :jvms "4.7.10, 4.8 (2)"
+      :text "Wrong SourceFile attribute length in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :inner-classes-length :error "ClassFormatError" :level :load :jvms "4.7.6, 4.8 (2)"
+      :text "Wrong InnerClasses attribute length in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :enclosing-method-length :error "ClassFormatError" :level :load :jvms "4.7.7, 4.8 (2)"
+      :text "Wrong EnclosingMethod attribute length {length} in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :nest-host-length :error "ClassFormatError" :level :load :jvms "4.7.28, 4.8 (2)"
+      :text "Wrong NestHost attribute length in class file {where}" :source H
+      :loader "BytecodeFile.ae attrLength" :loader-text len-text}
+     {:id :attr-overrun :error "ClassFormatError" :level :load :jvms "4.8 (2), 4.7"
+      :text "Invalid {attribute} attribute length in class file {where}" :source L
+      :loader "BytecodeFile.ae readMemberAttributes, readClassAttributes"}
+     {:id :method-parameters-multiple :error "ClassFormatError" :level :load :jvms "4.7.24"
+      :text "Multiple MethodParameters attributes in class file {where}" :source L :loader "BytecodeFile.ae readMemberAttributes"}
+     {:id :constant-value-type :error "ClassFormatError" :level :load :jvms "4.7.2"
+      :text "Inconsistent constant value type in class file {where}" :source L :loader "BytecodeFile.ae readMemberAttributes"}
+     {:id :constant-value-string :error "ClassFormatError" :level :load :jvms "4.7.2 (a reference field's: a String, of a String entry)"
+      :text "Bad string initial value in class file {where}" :source H :loader "BytecodeFile.ae readMemberAttributes"
+      :loader-text "Inconsistent constant value type in class file {where}"}
+     {:id :exception-index :error "ClassFormatError" :level :load :jvms "4.7.5 exception_index_table"
+      :text "Exception name has bad type at constant pool {index} in class file {where}" :source H
+      :loader "BytecodeFile.ae readMemberAttributes, className" :loader-text ref-text}
+     {:id :signature-index :error "ClassFormatError" :level :load :jvms "4.7.9 signature_index"
+      :text "Invalid Signature attribute at constant pool index {index} in class file {where}" :source H
+      :loader "BytecodeFile.ae readMemberAttributes, readClassAttributes, utf8" :loader-text ref-text}
+     {:id :source-file-index :error "ClassFormatError" :level :load :jvms "4.7.10 sourcefile_index"
+      :text "Invalid SourceFile attribute at constant pool index {index} in class file {where}" :source H
+      :loader "BytecodeFile.ae readClassAttributes, utf8" :loader-text ref-text}
+     {:id :code-absent :error "ClassFormatError" :level :load :jvms "4.7.3"
+      :text "Absent Code attribute in method that is not native or abstract in class file {where}" :source L
+      :loader "BytecodeFile.ae readMembers"}
+     {:id :code-present :error "ClassFormatError" :level :load :jvms "4.7.3"
+      :text "Code attribute in native or abstract methods in class file {where}" :source L :loader "BytecodeFile.ae readMembers"}
+     {:id :inner-classes-multiple :error "ClassFormatError" :level :load :jvms "4.7.6"
+      :text "Multiple InnerClasses attributes in class file {where}" :source L :loader "BytecodeFile.ae readClassAttributes"}
+     {:id :inner-class-index :error "ClassFormatError" :level :load :jvms "4.7.6"
+      :text "inner_class_info_index {index} has bad constant type in class file {where}" :source L :loader "BytecodeFile.ae readClassAttributes"}
+     {:id :enclosing-method :error "ClassFormatError" :level :load :jvms "4.7.7"
+      :text "Invalid or out-of-bounds method index in EnclosingMethod attribute in class file {where}" :source L
+      :loader "BytecodeFile.ae readClassAttributes"}
+     {:id :bootstrap-method :error "ClassFormatError" :level :load :jvms "4.7.23"
+      :text "bootstrap_method_index {index} has bad constant type in class file {where}" :source L :loader "BytecodeFile.ae readClassAttributes"}
+     {:id :nest-host-index :error "ClassFormatError" :level :load :jvms "4.7.28 host_class_index"
+      :text "Nest-host class_info_index {index} has bad constant type in class file {where}" :source H
+      :loader "BytecodeFile.ae readClassAttributes, className" :loader-text ref-text}
+     {:id :nest-member-index :error "ClassFormatError" :level :load :jvms "4.7.29 classes"
+      :text "Nest member class_info_index {index} has bad constant type in class file {where}" :source H
+      :loader "BytecodeFile.ae classList, className" :loader-text ref-text}
+     {:id :permitted-index :error "ClassFormatError" :level :load :jvms "4.7.31 classes"
+      :text "Permitted subclass class_info_index {index} has bad constant type in class file {where}" :source H
+      :loader "BytecodeFile.ae classList, className" :loader-text ref-text}
+     {:id :extra-bytes :error "ClassFormatError" :level :load :jvms "4.8 (3)"
+      :text "Extra bytes at the end of class file {where}" :source L :loader "BytecodeFile.ae read"}
+     {:id :interface-super :error "ClassFormatError" :level :define :jvms "4.1"
+      :text "Interfaces must have java.lang.Object as superclass in class file {where}" :source B :loader "Bytecode.ae make"}
+     {:id :bad-instruction :error "VerifyError" :level :link :jvms "4.9.1, 4.10"
+      :text "Bad verification at bci {pc} in method '{method}': {}Bad instruction: {opcode}" :source V :loader "BytecodeVerifier.ae scan, fail"}
+     {:id :handler-start :error "ClassFormatError" :level :link :jvms "4.7.3 (HotSpot's verifier)"
+      :text "Illegal exception table start_pc {pc} in method '{method}'" :source V :loader "BytecodeVerifier.ae scan"}
+     {:id :handler-end :error "ClassFormatError" :level :link :jvms "4.7.3 (HotSpot's verifier)"
+      :text "Illegal exception table end_pc {pc} in method '{method}'" :source V :loader "BytecodeVerifier.ae scan"}
+     {:id :handler-pc :error "ClassFormatError" :level :link :jvms "4.7.3 (HotSpot's verifier)"
+      :text "Illegal exception table handler_pc {pc} in method '{method}'" :source V :loader "BytecodeVerifier.ae scan"}
+     {:id :stackmap-tag :error "ClassFormatError" :level :link :jvms "4.7.4 (HotSpot's verifier)"
+      :text "StackMapTable format error: bad verification type tag {tag} in method '{method}'" :source V :loader "BytecodeVerifier.ae vtype"}
+     {:id :stackmap-frame :error "ClassFormatError" :level :link :jvms "4.7.4 (HotSpot's verifier)"
+      :text "StackMapTable format error: reserved frame type {type} in method '{method}'" :source V :loader "BytecodeVerifier.ae decodeMap"}
+     {:id :stackmap-size :error "ClassFormatError" :level :link :jvms "4.7.4 (HotSpot's verifier)"
+      :text "StackMapTable format error: bad type array size in method '{method}'" :source V :loader "BytecodeVerifier.ae setLocals, decodeMap"}
+     {:id :stackmap-chop :error "VerifyError" :level :link :jvms "4.10.1.4"
+      :text "Bad verification at bci {pc} in method '{method}': {}StackMapTable error: bad chop frame" :source V :loader "BytecodeVerifier.ae decodeMap"}
+     {:id :stackmap-offset :error "VerifyError" :level :link :jvms "4.10.1.4"
+      :text "Bad verification at bci {pc} in method '{method}': {}StackMapTable error: bad offset" :source V :loader "BytecodeVerifier.ae decodeMap"}
+     {:id :stackmap-extra :error "VerifyError" :level :link :jvms "4.7.4"
+      :text "Bad verification at bci {pc} in method '{method}': {}StackMapTable error: extra bytes" :source V :loader "BytecodeVerifier.ae decodeMap"}]))
+
+(def by-id (into {} (map (juxt :id identity) table)))
+
+(defn message
+  "The text of check id with its arguments (a map of keywords)."
+  ^String [id args]
+  (str/replace (:text (by-id id)) #"\{([a-z]*)\}" (fn [[_ k]] (if (= k "") "" (str (get args (keyword k) (str "{" k "}")))))))
+
+(defn- parts [^String text] (remove str/blank? (str/split text #"\{[a-z]*\}")))
+
+(defn texts
+  "Each check's texts proved: the loader's text (:loader-text, else :text when :source is the loader's) in the loader's source
+  file (under root, arbace/lang/), and HotSpot's (:text when :source is classFileParser.cpp) in jdk26u's
+  src/hotspot/share/classfile/classFileParser.cpp under jdk, when it is there: each literal part, between the arguments, found,
+  \\\" read as \" and a C string's continuation (\"\\n   \") joined. {:missing [[id file part] ...] :hotspot :checked|:absent}."
+  [^String root ^String jdk]
+  (let [hs (java.io.File. (str jdk "/src/hotspot/share/classfile/classFileParser.cpp"))
+        read-src (memoize (fn [f] (if (= f "classFileParser.cpp")
+                                    (when (.exists hs) (-> (slurp hs) (str/replace #"\"\s*\n\s*\"" "") (str/replace "\\\"" "\"")))
+                                    (str/replace (slurp (str root "/arbace/lang/" f)) "\\\"" "\""))))
+        lfile (fn [c] (first (str/split (:loader c) #" ")))]
+    {:missing (vec (for [c table
+                         [f text] [[(lfile c) (or (:loader-text c) (:text c))]
+                                   (when (= (:source c) "classFileParser.cpp") ["classFileParser.cpp" (:text c)])]
+                         :when (and f (read-src f))
+                         p (parts text)
+                         :when (not (str/includes? (read-src f) p))]
+                     [(:id c) f p]))
+     :hotspot (if (.exists hs) :checked :absent)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the loader's rules on names and descriptors (JVMS 4.2, 4.3), as BytecodeFile.ae has them
+
+(defn legal-unqualified? [^String s method?]
+  (cond
+    (zero? (.length s)) false
+    (and method? (or (= s "<init>") (= s "<clinit>"))) true
+    :else (not-any? (fn [c] (or (#{\. \; \[ \/} c) (and method? (#{\< \>} c)))) s)))
+
+(declare field-desc-end)
+
+(defn legal-class-name? [^String s]
+  (cond
+    (zero? (.length s)) false
+    (= (.charAt s 0) \[) (= (field-desc-end s 0) (.length s))
+    :else (loop [i 0 start 0]
+            (if (< i (.length s))
+              (let [c (.charAt s i)]
+                (cond
+                  (= c \/) (if (= i start) false (recur (inc i) (inc i)))
+                  (#{\. \; \[} c) false
+                  :else (recur (inc i) start)))
+              (> i start)))))
+
+(defn field-desc-end
+  "The end of the field descriptor at i in s, -1 when there is none."
+  ^long [^String s ^long i]
+  (let [n (.length s)]
+    (loop [j i dims 0]
+      (if (>= j n)
+        -1
+        (let [c (.charAt s j)]
+          (case c
+            \[ (if (>= dims 255) -1 (recur (inc j) (inc dims)))
+            (\B \C \D \F \I \J \S \Z) (inc j)
+            \L (let [k (.indexOf s ";" (int j))]
+                 (if (or (neg? k) (= k (inc j)))
+                   -1
+                   (if (legal-class-name? (subs s (inc j) k)) (inc k) -1)))
+            -1))))))
+
+(defn method-desc-slots
+  "A method descriptor's parameter slots (a long or a double two), -1 when it is not legal."
+  ^long [^String s]
+  (if (or (< (.length s) 3) (not= (.charAt s 0) \())
+    -1
+    (loop [i 1 slots 0]
+      (cond
+        (>= i (.length s)) -1
+        (= (.charAt s i) \))
+        (let [r (inc i)]
+          (if (and (< r (.length s))
+                   (or (and (= (.charAt s r) \V) (= (inc r) (.length s)))
+                       (= (field-desc-end s r) (.length s))))
+            slots
+            -1))
+        :else (let [e (field-desc-end s i)]
+                (if (neg? e) -1 (recur e (+ slots (if (#{\J \D} (.charAt s i)) 2 1)))))))))
+
+(defn- params
+  "A legal method descriptor's parameters' field descriptors."
+  [^String d]
+  (loop [i 1 out []]
+    (if (= (.charAt d i) \)) out (let [e (field-desc-end d i)] (recur e (conj out (subs d i e)))))))
+
+(defn- java-type ^String [^String d]
+  (case (.charAt d 0)
+    \I "int" \J "long" \F "float" \D "double" \Z "boolean" \B "byte" \C "char" \S "short" \V "void"
+    \[ (str (java-type (subs d 1)) "[]")
+    (.replace (subs d 1 (dec (.length d))) \/ \.)))
+
+(defn method-text
+  "A method as the loader's messages name it (Bytecode.ae's bin2): \"int a.B.m(int, java.lang.String)\"."
+  ^String [^String desc ^String n ^String c]
+  (str (java-type (subs desc (inc (.indexOf desc ")")))) " " c "." n "(" (str/join ", " (map java-type (params desc))) ")"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; modified UTF-8 as the loader reads it (BytecodeFile.ae's utf8At): nil when it refuses the bytes
+
+(defn loader-utf8 [^bytes b]
+  (let [n (alength b) sb (StringBuilder.) u (fn ^long [^long j] (bit-and (long (aget b (int j))) 0xff))]
+    (loop [j 0]
+      (if (>= j n)
+        (str sb)
+        (let [x (u j)]
+          (cond
+            (and (pos? x) (< x 0x80)) (do (.append sb (char x)) (recur (inc j)))
+            (= (bit-and x 0xe0) 0xc0)
+            (when (and (< (inc j) n) (= 0x80 (bit-and (u (inc j)) 0xc0)))
+              (.append sb (char (bit-or (bit-shift-left (bit-and x 0x1f) 6) (bit-and (u (inc j)) 0x3f))))
+              (recur (+ j 2)))
+            (= (bit-and x 0xf0) 0xe0)
+            (when (and (< (+ j 2) n) (= 0x80 (bit-and (u (inc j)) 0xc0)) (= 0x80 (bit-and (u (+ j 2)) 0xc0)))
+              (.append sb (char (bit-or (bit-shift-left (bit-and x 0x0f) 12) (bit-shift-left (bit-and (u (inc j)) 0x3f) 6)
+                                        (bit-and (u (+ j 2)) 0x3f))))
+              (recur (+ j 3)))
+            :else nil))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the run: a check that fails throws
+
+(def ^:dynamic *where* "The class's name in the messages, a volatile (check binds it)." nil)
+
+(defn- fail! [id args] (throw (ex-info "jvm-check" {::id id ::args (merge {:where (some-> *where* deref)} args)})))
+
+(defn- hex "A number as HotSpot's 0x%X." ^String [^long v] (.toUpperCase (Long/toHexString v)))
+
+(defn- u2 ^long [^bytes b ^long i] (bit-or (bit-shift-left (bit-and (long (aget b (int i))) 0xff) 8) (bit-and (long (aget b (int (inc i)))) 0xff)))
+(defn- u4 ^long [^bytes b ^long i] (bit-or (bit-shift-left (u2 b i) 16) (u2 b (+ i 2))))
+
+;; a reader over a byte array of an attribute's payload: [bytes pos]; running past its end is :past
+(defn- rd [^bytes b] {:b b :p (long-array [0])})
+(defn- r-at ^long [r] (aget ^longs (:p r) 0))
+(defn- r-need [r ^long n] (when (> (+ (r-at r) n) (alength ^bytes (:b r))) (throw (ex-info "past" {::past true}))))
+(defn- r1 ^long [r] (r-need r 1) (let [^longs p (:p r) i (aget p 0)] (aset p 0 (inc i)) (bit-and (long (aget ^bytes (:b r) (int i))) 0xff)))
+(defn- r2 ^long [r] (let [h (r1 r)] (bit-or (bit-shift-left h 8) (r1 r))))
+(defn- r4 ^long [r] (let [h (r2 r)] (bit-or (bit-shift-left h 16) (r2 r))))
+(defn- rbytes ^bytes [r ^long n]
+  (r-need r n)
+  (let [^longs p (:p r) i (aget p 0)] (aset p 0 (+ i n)) (java.util.Arrays/copyOfRange ^bytes (:b r) (int i) (int (+ i n)))))
+
+(def ^:private write-attr @#'full/write-attr)
+
+(defn- payload
+  "An attribute form's [name-index payload-bytes]."
+  [form]
+  (let [o (java.io.ByteArrayOutputStream.)]
+    (write-attr o form)
+    (let [bs (.toByteArray o)]
+      [(second form) (java.util.Arrays/copyOfRange bs 6 (alength bs))])))
+
+(defn- pool-view
+  "The constant pool's view: :tags (an index's tag, 0 where none), :entry (index -> form), :n the count."
+  [entries ^long n]
+  (let [tags (long-array (max n 1))
+        heads (into {} (map (fn [[h [t _]]] [h t]) full/pool-heads))]
+    (doseq [[k e] entries :when (< k n)] (aset tags (int k) (long (heads (first e)))))
+    {:tags tags :entry (into {} entries) :n n}))
+
+(defn- tag-of ^long [pv ^long i]
+  (let [^longs t (:tags pv)] (if (and (pos? i) (< i (alength t))) (aget t (int i)) 0)))
+
+(defn- utf8-of
+  "The string of Utf8 entry i (the loader's reading of a (hex) one)."
+  ^String [pv ^long i]
+  (let [[_ x] ((:entry pv) i)]
+    (if (string? x) x (loader-utf8 (full/unhex x)))))
+
+(defn- check-pool
+  "The constant pool's checks in the loader's order (readPool): each entry, then each entry's references; the texts and
+  the indices they name HotSpot's (the referenced index, a method handle's kind and reference apart)."
+  [pv ^long major]
+  (doseq [[k [head x]] (sort-by key (:entry pv))]
+    (case head
+      Utf8 (when-not (string? x) (when-not (loader-utf8 (full/unhex x)) (fail! :bad-utf8 {})))
+      (Module Package) (when (< major 53) (fail! :bad-tag {:tag (tag-of pv k)}))
+      MethodType (when (< major 51) (fail! :tag-version {:tag 16}))
+      MethodHandle (when (< major 51) (fail! :tag-version {:tag 15}))
+      InvokeDynamic (when (< major 51) (fail! :tag-version {:tag 18}))
+      Dynamic (when (< major 55) (fail! :tag-version {:tag 17}))
+      (Long Double) (when (>= (inc k) (:n pv)) (fail! :pool-entry {:index k}))
+      nil))
+  (doseq [[k [head a b]] (sort-by key (:entry pv))]
+    (let [bad #(fail! :pool-ref {:index %})]
+      (case head
+        (Class String MethodType Module Package) (when-not (= 1 (tag-of pv a)) (bad a))
+        (Fieldref Methodref InterfaceMethodref) (do (when-not (= 7 (tag-of pv a)) (bad a)) (when-not (= 12 (tag-of pv b)) (bad b)))
+        NameAndType (do (when-not (= 1 (tag-of pv a)) (bad a)) (when-not (= 1 (tag-of pv b)) (bad b)))
+        MethodHandle (let [rt (tag-of pv b)
+                           not-a #(fail! :method-handle-ref {:index b :what %})]
+                       (when (zero? rt) (bad b))
+                       (cond
+                         (<= 1 a 4) (when-not (= rt 9) (not-a "not a field"))
+                         (#{5 8} a) (when-not (= rt 10) (not-a "not a method"))
+                         (#{6 7} a) (when-not (or (= rt 10) (and (>= major 52) (= rt 11))) (not-a "not a method"))
+                         (= a 9) (when-not (= rt 11) (not-a "not an interface method"))
+                         :else (fail! :method-handle-kind {:index k})))
+        (Dynamic InvokeDynamic) (when-not (= 12 (tag-of pv b)) (bad b))
+        nil))))
+
+(defn- class-flags [^long f ^long major]
+  (let [f (bit-and f (if (>= major 53) 0xF631 0x7631))
+        bit #(not (zero? (bit-and f (long %))))
+        iface (bit 0x0200) abst (bit 0x0400) fin (bit 0x0010) ann (bit 0x2000) enm (bit 0x4000)]
+    (when (bit 0x8000) (fail! :module-flag {}))
+    (when (or (and iface (or (not abst) fin enm)) (and (not iface) (or ann (and fin abst))))
+      (fail! :class-modifiers {:flags (hex f)}))))
+
+(defn- bits3 ^long [^long f] (+ (if (zero? (bit-and f 1)) 0 1) (if (zero? (bit-and f 2)) 0 1) (if (zero? (bit-and f 4)) 0 1)))
+
+(defn- method-flags [^long f ^String nm iface? ^long major]
+  (when-not (= nm "<clinit>")
+    (let [bit #(not (zero? (bit-and f (long %))))
+          init (= nm "<init>")
+          bad (or (> (bits3 f) 1)
+                  (and (bit 0x0400) (or (bit (bit-or 0x0010 0x0100 0x0008 0x0020)) (and (bit 0x0002) (not iface?))))
+                  (and iface? (if (< major 52)
+                                (or (not= (bit-and f 0x0401) 0x0401) (bit 0x001E))
+                                (or (bit 0x0004) (and (not (bit 0x0001)) (not (bit 0x0002))) (bit (bit-or 0x0010 0x0020)))))
+                  (and iface? init)
+                  (and init (bit (bit-or 0x0008 0x0010 0x0020 0x0100 0x0400))))]
+      (when bad (fail! :method-modifiers {:name nm :flags (hex f)})))))
+
+(defn- field-flags [^long f iface?]
+  (let [bit #(not (zero? (bit-and f (long %))))]
+    (when (or (> (bits3 f) 1) (and (bit 0x0010) (bit 0x0040))
+              (and iface? (or (not= (bit-and f 0x0019) 0x0019) (bit 0x00C6))))
+      (fail! :field-modifiers {:flags (hex f)}))))
+
+(defn- attr-length [id ^long expected ^long got what]
+  (when (not= expected got) (fail! id {:attribute what :length got})))
+
+(defn- utf8!
+  "Utf8 entry i's string, else check id fails (the loader's utf8: :pool-ref)."
+  (^String [pv ^long i] (utf8! pv i :pool-ref))
+  (^String [pv ^long i id]
+   (when-not (= 1 (tag-of pv i)) (fail! id {:index i}))
+   (utf8-of pv i)))
+
+(defn- class-name!
+  "Class entry i's name, else check id fails (the loader's className: :pool-ref)."
+  (^String [pv ^long i] (class-name! pv i :pool-ref))
+  (^String [pv ^long i id]
+   (when-not (= 7 (tag-of pv i)) (fail! id {:index i}))
+   (utf8! pv (second ((:entry pv) i)))))
+
+(declare read-code*)
+
+(defn- read-code
+  "BytecodeFile.ae's readCode over a Code attribute's payload: the method's code, handlers, StackMapTable."
+  [pv ^bytes pl ^long major]
+  (try (read-code* pv pl major)
+       (catch arbace.lang.ExceptionInfo e (if (::past (ex-data e)) (fail! :code-segment {}) (throw e)))))
+
+(defn- read-code*
+  [pv ^bytes pl ^long major]
+  (let [r (rd pl)
+        ms (r2 r) ml (r2 r)
+        cl (r4 r)]
+    (when (or (<= cl 0) (>= cl 65536)) (fail! :code-length {:length (long (unchecked-int cl))}))
+    (let [code (rbytes r cl)
+          k (r2 r)
+          hs (vec (for [_ (range k)]
+                    (let [s (r2 r) e (r2 r) h (r2 r) ct (r2 r)]
+                      (when (or (>= s cl) (> e cl) (>= s e) (>= h cl)) (fail! :exception-range {}))
+                      (when (and (not= ct 0) (not= 7 (tag-of pv ct))) (fail! :exception-catch-type {}))
+                      [s e h ct])))
+          na (r2 r)
+          sm (loop [i 0 sm nil]
+               (if (>= i na)
+                 sm
+                 (let [an (utf8! pv (r2 r)) al (r4 r) bs (rbytes r al)]
+                   (if (and (= an "StackMapTable") (>= major 50))
+                     (do (when sm (fail! :stackmap-multiple {})) (recur (inc i) bs))
+                     (recur (inc i) sm)))))]
+      (when (not= (r-at r) (alength pl)) (fail! :code-segment {}))
+      {:max-stack ms :max-locals ml :code code :handlers hs :stack-map sm})))
+
+(defn- member-attributes
+  "BytecodeFile.ae's readMemberAttributes: the member's attributes in order; the method's Code (read-code's) or nil. A
+  ConstantValue of a field that is not static is ignored (JVMS 4.7.2, HotSpot; the loader checks its length)."
+  [pv m method? static? attrs ^long major]
+  (let [cur (volatile! nil)]
+    (try
+      (loop [as attrs code nil params? false]
+        (if-let [a (first as)]
+          (let [[ni ^bytes pl] (payload a)
+                an (utf8! pv ni)
+                _ (vreset! cur an)
+                len (alength pl)
+                r (rd pl)]
+            (cond
+              (and method? (= an "Code"))
+              (do (when code (fail! :code-multiple {}))
+                  (let [c (read-code pv pl major)]
+                    (when (> (+ (method-desc-slots (:desc m)) (if static? 0 1)) (:max-locals c))
+                      (fail! :code-locals {}))
+                    (recur (rest as) c params?)))
+              (and method? (= an "Exceptions"))
+              (let [k (r2 r)]
+                (attr-length :exceptions-length (+ 2 (* 2 k)) len "Exceptions")
+                (dotimes [_ k] (class-name! pv (r2 r) :exception-index))
+                (recur (rest as) code params?))
+              (and method? (= an "MethodParameters"))
+              (let [k (r1 r)]
+                (when params? (fail! :method-parameters-multiple {}))
+                (attr-length :method-parameters-length (+ 1 (* 4 k)) len "MethodParameters")
+                (recur (rest as) code true))
+              (and (not method?) static? (= an "ConstantValue"))
+              (do (attr-length :constant-value-length 2 len "ConstantValue")
+                  (let [ci (r2 r) t (tag-of pv ci) d ^String (:desc m)]
+                    (case (.charAt d 0)
+                      (\I \S \C \B \Z) (when-not (= t 3) (fail! :constant-value-type {}))
+                      \F (when-not (= t 4) (fail! :constant-value-type {}))
+                      \J (when-not (= t 5) (fail! :constant-value-type {}))
+                      \D (when-not (= t 6) (fail! :constant-value-type {}))
+                      (when-not (and (= d "Ljava/lang/String;") (= t 8)) (fail! :constant-value-string {}))))
+                  (recur (rest as) code params?))
+              (= an "Signature")
+              (do (attr-length :signature-length 2 len "Signature") (utf8! pv (r2 r) :signature-index) (recur (rest as) code params?))
+              (= an "Synthetic")
+              (do (attr-length (if method? :synthetic-method-length :synthetic-field-length) 0 len "Synthetic") (recur (rest as) code params?))
+              :else (recur (rest as) code params?)))
+          code))
+      (catch arbace.lang.ExceptionInfo e
+        (if (::past (ex-data e)) (fail! :attr-overrun {:attribute @cur}) (throw e))))))
+
+(defn- class-attributes
+  "BytecodeFile.ae's readClassAttributes."
+  [pv attrs]
+  (let [cur (volatile! nil)]
+    (try
+      (loop [as attrs inner? false]
+        (when-let [a (first as)]
+          (let [[ni ^bytes pl] (payload a)
+                an (utf8! pv ni)
+                _ (vreset! cur an)
+                len (alength pl)
+                r (rd pl)]
+            (case an
+              "SourceFile" (do (attr-length :source-file-length 2 len an) (utf8! pv (r2 r) :source-file-index) (recur (rest as) inner?))
+              "Signature" (do (attr-length :signature-length 2 len an) (utf8! pv (r2 r) :signature-index) (recur (rest as) inner?))
+              "InnerClasses"
+              (let [k (r2 r)]
+                (when inner? (fail! :inner-classes-multiple {}))
+                (attr-length :inner-classes-length (+ 2 (* 8 k)) len "InnerClasses")
+                (dotimes [_ k]
+                  (let [ii (r2 r) oi (r2 r) ni (r2 r) _fl (r2 r)]
+                    (when (or (not= 7 (tag-of pv ii)) (and (not= oi 0) (not= 7 (tag-of pv oi))) (and (not= ni 0) (not= 1 (tag-of pv ni))))
+                      (fail! :inner-class-index {:index ii}))))
+                (recur (rest as) true))
+              "EnclosingMethod"
+              (do (attr-length :enclosing-method-length 4 len "EnclosingMethod")
+                  (let [c (r2 r) m (r2 r)]
+                    (when (or (not= 7 (tag-of pv c)) (and (not= m 0) (not= 12 (tag-of pv m))))
+                      (fail! :enclosing-method {})))
+                  (recur (rest as) inner?))
+              "BootstrapMethods"
+              (let [k (r2 r)]
+                (dotimes [_ k]
+                  (let [mh (r2 r) na (r2 r)]
+                    (when-not (= 15 (tag-of pv mh)) (fail! :bootstrap-method {:index mh}))
+                    (dotimes [_ na] (r2 r))))
+                (recur (rest as) inner?))
+              "Record"
+              (let [k (r2 r)]
+                (dotimes [_ k]
+                  (utf8! pv (r2 r)) (utf8! pv (r2 r))
+                  (dotimes [_ (r2 r)]
+                    (let [can (utf8! pv (r2 r)) cl (r4 r) bs (rbytes r cl)]
+                      (when (= can "Signature") (utf8! pv (u2 bs 0))))))
+                (recur (rest as) inner?))
+              "NestHost" (do (attr-length :nest-host-length 2 len "NestHost") (class-name! pv (r2 r) :nest-host-index) (recur (rest as) inner?))
+              "NestMembers" (do (dotimes [_ (r2 r)] (class-name! pv (r2 r) :nest-member-index)) (recur (rest as) inner?))
+              "PermittedSubclasses" (do (dotimes [_ (r2 r)] (class-name! pv (r2 r) :permitted-index)) (recur (rest as) inner?))
+              (recur (rest as) inner?)))))
+      (catch arbace.lang.ExceptionInfo e
+        (if (::past (ex-data e)) (fail! :attr-overrun {:attribute @cur}) (throw e))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the link level: BytecodeVerifier.ae's checks before its type checking
+
+(defn- s4 ^long [^bytes c ^long i] (long (unchecked-int (u4 c i))))
+
+(defn insn-length
+  "The length of the instruction at pc of code c, -1 when it is not one (BytecodeVerifier.ae's length, its int arithmetic)."
+  ^long [^bytes c ^long pc]
+  (let [n (alength c)
+        op (bit-and (long (aget c (int pc))) 0xff)]
+    (cond
+      (or (= op 16) (= op 18) (<= 21 op 25) (<= 54 op 58) (= op 169) (= op 188)) 2
+      (or (= op 17) (= op 19) (= op 20) (= op 132) (<= 153 op 168) (<= 178 op 184) (= op 187) (= op 189) (= op 192)
+          (= op 193) (= op 198) (= op 199)) 3
+      (= op 197) 4
+      (or (= op 185) (= op 186) (= op 200) (= op 201)) 5
+      (= op 196) (if (>= (inc pc) n) -1 (if (= 132 (bit-and (long (aget c (int (inc pc)))) 0xff)) 6 4))
+      (= op 170) (let [b (bit-and (+ pc 4) (bit-not 3))]
+                   (if (> (+ b 12) n)
+                     -1
+                     (let [lo (s4 c (+ b 4)) hi (s4 c (+ b 8))]
+                       (if (< hi lo)
+                         -1
+                         (long (unchecked-subtract-int
+                                (unchecked-add-int (unchecked-add-int (int b) 12)
+                                                   (unchecked-multiply-int 4 (unchecked-inc-int (unchecked-subtract-int (int hi) (int lo)))))
+                                (int pc)))))))
+      (= op 171) (let [b (bit-and (+ pc 4) (bit-not 3))]
+                   (if (> (+ b 8) n)
+                     -1
+                     (let [k (s4 c (+ b 4))]
+                       (if (neg? k)
+                         -1
+                         (long (unchecked-subtract-int (unchecked-add-int (unchecked-add-int (int b) 8) (unchecked-multiply-int 8 (int k)))
+                                                       (int pc)))))))
+      (<= op 201) 1
+      :else -1)))
+
+(defn- vsize ^long [^String t] (if (or (= t "J") (= t "D")) 2 1))
+
+(defn- vtype-of-desc [^String d]
+  (case (.charAt d 0) (\Z \B \C \S \I) "I" \F "F" \J "J" \D "D" d))
+
+(defn- link-method
+  "A method's checks at :link: the scan (instruction starts), the exception table's offsets, then (version 50 and later)
+  the StackMapTable's frames decoded as the loader's decodeMap decodes them."
+  [pv {:keys [name desc access]} {:keys [^bytes code handlers max-stack max-locals ^bytes stack-map]} this-name ^long major]
+  (let [n (alength code)
+        mname (method-text desc name (.replace ^String this-name \/ \.))
+        starts (boolean-array n)
+        vfail (fn [id pc & {:as more}] (fail! id (merge {:pc pc :method mname} more)))]
+    (loop [pc 0]
+      (when (< pc n)
+        (let [l (insn-length code pc)]
+          (when (or (neg? l) (> (+ pc l) n))
+            (vfail :bad-instruction pc :opcode (Long/toHexString (bit-and (long (aget code (int pc))) 0xff))))
+          (aset starts (int pc) true)
+          (recur (+ pc l)))))
+    (doseq [[s e h _ct] handlers]
+      (when-not (aget starts (int s)) (fail! :handler-start {:pc s :method mname}))
+      (when (and (< e n) (not (aget starts (int e)))) (fail! :handler-end {:pc e :method mname}))
+      (when-not (aget starts (int h)) (fail! :handler-pc {:pc h :method mname})))
+    (when (and (>= major 50) stack-map)
+      (let [static? (not (zero? (bit-and (long access) 0x0008)))
+            init? (= name "<init>")
+            locals0 (let [ls (object-array (repeat max-locals "T"))]
+                      (loop [i (if static? 0 1) ps (params desc)]
+                        (when-not static?
+                          (aset ls 0 (if (and init? (not= this-name "java/lang/Object")) "U" (str "L" this-name ";"))))
+                        (when-let [p (first ps)]
+                          (let [t (vtype-of-desc p)]
+                            (aset ls (int i) t)
+                            (recur (+ i (vsize t)) (rest ps)))))
+                      (vec ls))
+            r (rd stack-map)
+            smt-size #(fail! :stackmap-size {:method mname})
+            vtype (fn []
+                    (let [tag (r1 r)]
+                      (case (int tag)
+                        0 "T" 1 "I" 2 "F" 3 "D" 4 "J" 5 "N" 6 "U"
+                        7 (let [nm (class-name! pv (r2 r))]
+                            (if (= (.charAt nm 0) \[) nm (str "L" nm ";")))
+                        8 (str "u" (r2 r))
+                        (fail! :stackmap-tag {:tag tag :method mname}))))
+            set-locals (fn [ts]
+                         (let [ls (object-array (repeat max-locals "T"))]
+                           (loop [i 0 ts ts]
+                             (when-let [t (first ts)]
+                               (when (> (+ i (vsize t)) max-locals) (smt-size))
+                               (aset ls (int i) t)
+                               (recur (+ i (vsize t)) (rest ts))))
+                           (vec ls)))
+            list-locals (fn [ls]
+                          (let [l (loop [i 0 out []]
+                                    (if (< i (count ls)) (let [t (nth ls i)] (recur (+ i (vsize t)) (conj out t))) out))]
+                            (loop [l l] (if (and (seq l) (= "T" (peek l))) (recur (pop l)) l))))]
+        (try
+          (let [k (r2 r)]
+            (loop [j 0 prev locals0 off -1]
+              (when (< j k)
+                (let [ft (r1 r)
+                      delta (cond (< ft 64) ft
+                                  (< ft 128) (- ft 64)
+                                  (< ft 247) (fail! :stackmap-frame {:type ft :method mname})
+                                  :else (r2 r))
+                      pc (+ off (inc (long delta)))
+                      [ls stack] (cond
+                                   (< ft 64) [prev []]
+                                   (< ft 128) [prev [(vtype)]]
+                                   (= ft 247) [prev [(vtype)]]
+                                   (<= ft 250) (let [l (list-locals prev) c (- 251 ft)]
+                                                 (when (> c (count l)) (vfail :stackmap-chop pc))
+                                                 [(set-locals (subvec l 0 (- (count l) c))) []])
+                                   (= ft 251) [prev []]
+                                   (<= ft 254) (let [l (list-locals prev)
+                                                     add (vec (for [_ (range (- ft 251))] (vtype)))]
+                                                 [(set-locals (into l add)) []])
+                                   :else (let [nl (r2 r) l (vec (for [_ (range nl)] (vtype)))
+                                               ls (set-locals l)
+                                               ns (r2 r)]
+                                           [ls (vec (for [_ (range ns)] (vtype)))]))]
+                  (when (or (>= pc n) (not (aget starts (int pc)))) (vfail :stackmap-offset pc))
+                  (when (> (reduce + 0 (map vsize stack)) max-stack) (smt-size))
+                  (recur (inc j) ls pc)))))
+          (when (< (r-at r) (alength stack-map)) (vfail :stackmap-extra 0))
+          (catch arbace.lang.ExceptionInfo e
+            ;; the frames running past the attribute's bytes: java.nio's BufferUnderflowException in the loader, not
+            ;; a ClassFormatError
+            (if (::past (ex-data e)) (fail! :stackmap-extra {:pc 0 :method mname :past true}) (throw e))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the class file
+
+(defn- check-forms
+  "The checks after the constant pool, over the :full forms; asked the class named asked (internal form) or nil."
+  [form pv ^long major level asked]
+  (let [[_ _ _ {:keys [access this super interfaces]} [_ & fields] [_ & methods] [_ & attrs] trailing] form
+        _ (class-flags access major)
+        _ (when-not (= 7 (tag-of pv this)) (fail! :this-class {:index this}))
+        this-name (class-name! pv this)
+        _ (when-not (legal-class-name? this-name) (fail! :class-name {:name this-name}))
+        _ (when (and asked (not= asked this-name)) (fail! :wrong-name {:this this-name}))
+        _ (vreset! *where* this-name)
+        super-name (if (zero? super)
+                     (do (when-not (= this-name "java/lang/Object") (fail! :super-zero {})) nil)
+                     (do (when-not (= 7 (tag-of pv super)) (fail! :super-class {:index super}))
+                         (let [s (class-name! pv super)]
+                           (when (= (.charAt s 0) \[) (fail! :super-array {}))
+                           s)))
+        iface? (not (zero? (bit-and (long access) 0x0200)))]
+    (reduce (fn [seen ii]
+              (when-not (= 7 (tag-of pv ii)) (fail! :interface-index {:index ii}))
+              (let [nm (class-name! pv ii)]
+                (when (seen nm) (fail! :interface-dup {:name nm}))
+                (conj seen nm)))
+            #{} interfaces)
+    (let [members (fn [ms method?]
+                    (loop [ms ms seen #{} out []]
+                      (if-let [[_ {acc :access ni :name di :desc} & as] (first ms)]
+                        (let [nm (utf8! pv ni (if method? :method-name-index :field-name-index))
+                              d (utf8! pv di (if method? :method-desc-index :field-desc-index))
+                              m {:name nm :desc d :access acc}
+                              static? (not (zero? (bit-and (long acc) 0x0008)))]
+                          (if method?
+                            (do (when-not (legal-unqualified? nm true) (fail! :method-name {:name nm}))
+                                (let [slots (method-desc-slots d)]
+                                  (when (or (neg? slots)
+                                            (and (#{"<init>" "<clinit>"} nm) (not (str/ends-with? d ")V"))))
+                                    (fail! :method-desc {:name nm :desc d}))
+                                  (when (> (+ slots (if static? 0 1)) 255) (fail! :method-args {})))
+                                (method-flags acc nm iface? major))
+                            (do (when-not (legal-unqualified? nm false) (fail! :field-name {:name nm}))
+                                (when-not (= (field-desc-end d 0) (count d)) (fail! :field-desc {:name nm :desc d}))
+                                (field-flags acc iface?)))
+                          (when (seen [nm d]) (fail! (if method? :method-dup :field-dup) {:name nm :desc (.replace ^String d \/ \.)}))
+                          (let [code (member-attributes pv m method? static? as major)]
+                            (when method?
+                              (let [needs (zero? (bit-and (long acc) 0x0500))]
+                                (when (and needs (not code)) (fail! :code-absent {}))
+                                (when (and (not needs) code) (fail! :code-present {}))))
+                            (recur (rest ms) (conj seen [nm d]) (conj out [m code]))))
+                        out)))
+          _ (members fields false)
+          ms (members methods true)]
+      (class-attributes pv attrs)
+      (when trailing (fail! :extra-bytes {}))
+      (when (and iface? super-name (not= super-name "java/lang/Object")) (fail! :interface-super {}))
+      (when (= level :link)
+        (doseq [[m code] ms :when code] (link-method pv m code this-name major))))))
+
+(defn check
+  "The verdict of class file b at level :load (default) or :link (see the namespace), asked as the class named asked (a
+  binary name, dotted or in internal form; nil: <Unknown>, as defineClass with no name)."
+  ([b] (check b :load nil))
+  ([b level] (check b level nil))
+  ([^bytes b level asked]
+   (let [asked (some-> ^String asked (.replace \. \/))]
+     (binding [*where* (volatile! (or asked "<Unknown>"))]
+       (try
+         (let [n (alength b)]
+           (when (< n 4) (fail! :truncated {}))
+           (let [magic (u4 b 0)]
+             (when (not= magic 0xCAFEBABE) (fail! :magic {:magic magic})))
+           (when (< n 10) (fail! :truncated {}))
+           (let [minor (u2 b 4) major (u2 b 6) v {:major major :minor minor :max 70}]
+             (cond
+               (< major 45) (fail! :version-old v)
+               (> major 70) (fail! :version-new v)
+               (or (< major 56) (zero? minor)) nil
+               (= minor 65535) (fail! (if (= major 70) :version-preview :version-preview-old) v)
+               :else (fail! :version-minor v))
+             (let [n-pool (u2 b 8)
+                   _ (when (zero? n-pool) (fail! :pool-size {:size 0}))
+                   form (try (full/decode b) (catch Exception _ nil))
+                   entries (if form
+                             (rest (nth form 2))
+                             (try (first (@#'full/read-pool b (long-array [8])))
+                                  (catch arbace.lang.ExceptionInfo e
+                                    (if-let [t (:tag (ex-data e))] (fail! :bad-tag {:tag t}) (fail! :truncated {})))
+                                  (catch Exception _ (fail! :truncated {}))))
+                   pv (pool-view entries n-pool)]
+               (check-pool pv major)
+               (when-not form (fail! :truncated {}))
+               (check-forms form pv major level asked)
+               {:verdict "ok"})))
+         (catch arbace.lang.ExceptionInfo e
+           (let [{id ::id args ::args} (ex-data e)]
+             (if id
+               (let [c (by-id id)] {:verdict (:error c) :check id :message (message id args) :level (:level c)})
+               (throw e)))))))))
+
+(defn -main
+  "bin/repr-jvm check FILE.class [--link] [--name NAME]: ok, or ERROR: MESSAGE (CHECK, LEVEL); status 1 on an error."
+  [& args]
+  (let [[f & more] args
+        nm (second (drop-while #(not= % "--name") more))
+        v (check (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String f))) (if (some #{"--link"} more) :link :load) nm)]
+    (println (if (= "ok" (:verdict v)) "ok" (str (:verdict v) ": " (:message v) " (" (name (:check v)) ", " (name (:level v)) ")")))
+    (System/exit (if (= "ok" (:verdict v)) 0 1))))

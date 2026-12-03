@@ -1,0 +1,76 @@
+;; repr/jvm's symbolic layer over a list of class files (doc/jvm/SPEC.md §7; bin/repr-jvm symbolic): each class file read into
+;; its symbolic forms with the producer's choices kept, assembled back byte for byte, its .ae text read back to the same forms,
+;; and assembled again with every choice set aside (the assembler's javac emulation), read again to the same forms (the same
+;; class: the same code and debug data); byte identity of that bare print counted beside (arbace.repr.jvm/symbolic-roundtrip).
+;; A script, run as
+;;
+;;   EXE test/jvm/symbolic.ae LIST OUT          LIST: NAME<tab>SOURCE a line (bin/repr-jvm corpus lists); OUT: the rows
+;;                                              NAME<tab>RESULT<tab>REASON<tab>BYTES<tab>IDENT<tab>CAUSES<tab>PINS, RESULT pass or a
+;;                                              class, IDENT 1 when the bare forms print the file byte for byte, CAUSES the
+;;                                              producer's choices the assembler did not make (space-separated), PINS the pins kept
+;;   EXE test/jvm/symbolic.ae control LIST OUT  the negative controls, a row each, RESULT fail when the judge failed as it must:
+;;                                              each file's symbolic forms assembled against the next file's bytes; its code view
+;;                                              against the next file's; its forms with one reference changed (a name), assembled
+;;                                              against its own bytes and its code view against its own
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.symbolic
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.string :as str]
+            [arbace.java.io]))
+
+(load-file (str (System/getProperty "user.dir") "/test/jvm/sources.ae"))
+
+(defn- rows [^String list-file]
+  (for [l (str/split-lines (slurp list-file)) :when (seq l)] (str/split l #"\t")))
+
+(defn- tsv [x] (str/replace (str x) #"[\t\n]" " "))
+
+(defn check [list-file out-file]
+  (with-open [w (arbace.java.io/writer out-file)]
+    (doseq [[nm src] (rows list-file)]
+      (let [b (try (jvm.sources/source-bytes src) (catch Exception _ nil))
+            r (if b
+                (try (jvm/symbolic-roundtrip b) (catch Throwable e {:result :crash :why (str (.getName (class e)) ": " (.getMessage e))}))
+                {:result :unreadable :why "the source cannot be read"})]
+        (.write w (str nm "\t" (name (:result r)) "\t" (tsv (or (:why r) "")) "\t" (if b (alength ^bytes b) 0) "\t"
+                       (if (:ident r) 1 0) "\t" (str/join " " (map name (sort (:causes r)))) "\t" (or (:pins r) 0) "\n"))))))
+
+(defn- mutate
+  "The symbolic forms with their first reference's name changed: an instruction's entry's or class name's."
+  [form]
+  (let [done (volatile! false)
+        change (fn [x] (cond (string? x) (str x "$Mutant")
+                             (and (vector? x) (keyword? (first x)) (string? (second x))) (assoc x 1 (str (second x) "$Mutant"))
+                             :else nil))
+        walk (fn walk [x]
+               (cond
+                 @done x
+                 (and (seq? x) (= 'insns (first x)))
+                 (apply list 'insns (map (fn [i] (if (and (not @done) (vector? i) (> (count i) 1))
+                                                   (if-let [c (change (second i))] (do (vreset! done true) (assoc i 1 c)) i)
+                                                   i))
+                                         (rest x)))
+                 (seq? x) (apply list (map walk x))
+                 :else x))
+        f (walk form)]
+    (if @done f (apply list (assoc (vec form) 1 (update (second form) :this str "$Mutant"))))))
+
+(defn control [list-file out-file]
+  (let [rs (vec (rows list-file))]
+    (with-open [w (arbace.java.io/writer out-file)]
+      (doseq [[[nm src] [nm2 src2]] (map vector rs (concat (rest rs) (take 1 rs)))]
+        (let [b (jvm.sources/source-bytes src) b2 (jvm.sources/source-bytes src2)
+              s (jvm/symbolic (full/decode b)) s2 (jvm/symbolic (full/decode b2))
+              same? (fn [^bytes x ^bytes y] (java.util.Arrays/equals x y))
+              m (mutate s)
+              mb (try (jvm/assemble m) (catch Exception _ (byte-array 0)))]
+          (.write w (str nm " against " nm2 "\t" (if (same? (jvm/assemble s) b2) "pass" "fail") "\tanother file's bytes\n"))
+          (.write w (str nm " code against " nm2 "\t" (if (= (sym/code-view s) (sym/code-view s2)) "pass" "fail") "\tanother file's code\n"))
+          (.write w (str nm " mutated\t" (if (same? mb b) "pass" "fail") "\tone reference changed, its bytes\n"))
+          (.write w (str nm " mutated code\t" (if (= (sym/code-view m) (sym/code-view s)) "pass" "fail") "\tone reference changed, its code\n")))))))
+
+(let [[a b c] *command-line-args*]
+  (if (= a "control") (control b c) (check a b)))

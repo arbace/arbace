@@ -1,0 +1,352 @@
+(ns arbace.repr.jvm.mutants
+  "repr/jvm's JVMS-stated mutants (doc/jvm/SPEC.md §8; doc/classes/CLASSFILE-CROP-SURVEY.md §6.3, JVS13 (a), JV3): class files
+  made from a corpus's by one change through their :full forms (or, where the forms cannot say it, their bytes), each class
+  of mutant with the verdict the JVMS states for it: a ClassFormatError (a purported representation that is not a ClassFile
+  structure, JVMS 4.1 to 4.8, by 5.3.5), an UnsupportedClassVersionError (4.1, 5.3.5), a NoClassDefFoundError (ACC_MODULE,
+  5.3.5), or none (a change the JVMS says a class file may hold: an unknown attribute, 4.7.1, unused constant pool entries,
+  another order of members, an unassigned flag bit, 4.1). Each class names the clause and the checks of
+  arbace.repr.jvm.checks whose verdict it expects: its verdict is its own, no toolchain made it.
+
+  (mutants bases) is [[NAME bytes CLASS] ...], NAME CLASS/BASE, for each class and each base it applies to (a base is
+  [BASE bytes]); `classes` is the list. Deterministic: no randomness, the bases in their order. Written from the JVMS."
+  (:require [arbace.repr.jvm.full :as full]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the :full forms, edited
+
+(defn- pool [form] (vec (rest (nth form 2))))
+(defn- set-nth [form i x] (apply list (assoc (vec form) i x)))
+(defn- header [form] (second form))
+(defn- class-map [form] (nth form 3))
+(defn- fields-of [form] (vec (rest (nth form 4))))
+(defn- methods-of [form] (vec (rest (nth form 5))))
+(defn- class-attrs [form] (vec (rest (nth form 6))))
+(defn- with-fields [form fs] (set-nth form 4 (apply list 'fields fs)))
+(defn- with-methods [form ms] (set-nth form 5 (apply list 'methods ms)))
+(defn- with-class-attrs [form as] (set-nth form 6 (apply list 'attrs as)))
+(defn- with-pool [form es] (set-nth form 2 (apply list 'pool es)))
+
+(defn- next-index [form]
+  (let [[k e] (peek (pool form))] (if k (+ k (if ('#{Long Double} (first e)) 2 1)) 1)))
+
+(defn- add-entry
+  "[form index]: form with entry appended to its constant pool."
+  [form entry]
+  (let [k (next-index form)] [(with-pool form (conj (pool form) [k entry])) k]))
+
+(defn- utf8-index
+  "[form index] of a Utf8 entry s, appended when the pool has none."
+  [form s]
+  (if-let [[k] (first (filter (fn [[_ e]] (= e (list 'Utf8 s))) (pool form)))]
+    [form k]
+    (add-entry form (list 'Utf8 s))))
+
+(defn- entry [form k] (some (fn [[i e]] (when (= i k) e)) (pool form)))
+(defn- first-entry
+  "The first [index entry] of the pool whose head is in heads."
+  [form heads]
+  (first (filter (fn [[_ e]] (heads (first e))) (pool form))))
+(defn- set-entry [form k e] (with-pool form (mapv (fn [[i x]] (if (= i k) [i e] [i x])) (pool form))))
+(defn- utf8-at [form k] (let [e (entry form k)] (when (and e (= 'Utf8 (first e))) (second e))))
+(defn- attr-name [form a] (utf8-at form (second a)))
+
+(defn- some-utf8 "The index of the pool's first Utf8 entry." [form] (first (first-entry form #{'Utf8})))
+(defn- some-class "The index of the pool's first Class entry." [form] (first (first-entry form #{'Class})))
+
+(defn- update-member [m f] (let [[h mp & as] m] (apply list h (f mp) as)))
+(defn- member-attrs [m] (vec (drop 2 m)))
+(defn- with-member-attrs [m as] (apply list (first m) (second m) as))
+(defn- member-name [form m] (utf8-at form (:name (second m))))
+(defn- static? [m] (not (zero? (bit-and (long (:access (second m))) 0x0008))))
+
+(defn- code-of [form m] (first (filter #(= "Code" (attr-name form %)) (member-attrs m))))
+
+(defn- first-method
+  "The index of the first method that satisfies pred (form, method), or nil."
+  [form pred]
+  (first (keep-indexed (fn [i m] (when (pred form m) i)) (methods-of form))))
+
+(defn- plain-method?
+  "A method with Code, not <init> or <clinit>."
+  [form m]
+  (and (code-of form m) (not (#{"<init>" "<clinit>"} (member-name form m)))))
+
+(defn- update-method [form i f] (with-methods form (update (methods-of form) i f)))
+(defn- update-field [form i f] (with-fields form (update (fields-of form) i f)))
+
+(defn- update-code
+  "Method i's Code attribute through f."
+  [form i f]
+  (update-method form i (fn [m] (with-member-attrs m (mapv #(if (= "Code" (attr-name form %)) (f %) %) (member-attrs m))))))
+
+(defn- code-attrs [code] (vec (rest (nth code 5))))
+(defn- with-code-attrs [code as] (set-nth code 5 (apply list 'attrs as)))
+(defn- code-handlers [code] (vec (rest (nth code 4))))
+(defn- with-code-handlers [code hs] (set-nth code 4 (apply list 'handlers hs)))
+(defn- code-length [code] (if (= 'insns (first (nth code 3))) (alength ^bytes (#'full/encode-code (rest (nth code 3)))) (alength (full/unhex (nth code 3)))))
+
+(defn- interface? [form] (not (zero? (bit-and (long (:access (class-map form))) 0x0200))))
+(defn- set-access [form f] (set-nth form 3 (update (class-map form) :access f)))
+
+(defn- raw-attr
+  "[form attr]: an attribute named nm kept as bytes h."
+  [form nm h]
+  (let [[form k] (utf8-index form nm)] [form (list 'attr k (list 'hex h))]))
+
+(defn- bytes-of ^bytes [form] (full/encode form))
+
+(defn- patch ^bytes [^bytes b i v] (let [c (aclone b)] (aset c (int i) (unchecked-byte v)) c))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the classes: :class, :jvms (the clause stating the verdict), :verdict (\"ok\" or the error's class), :checks (the
+;; checks that may state it, arbace.repr.jvm.checks' ids), :make (fn [form bytes] -> the mutant's bytes, or nil when the
+;; base has nothing to change)
+
+(defn- f-> "A :make of a form edit." [edit] (fn [form _] (when-let [f (edit form)] (bytes-of f))))
+
+(def ^:private cfe "ClassFormatError")
+
+(def classes
+  [;; the file (JVMS 4.1, 4.8)
+   {:class :magic :jvms "4.1 magic; 4.8 (1)" :verdict cfe :checks #{:magic}
+    :make (f-> #(set-nth % 1 (assoc (header %) :magic 0xCAFEBABF)))}
+   {:class :truncated-end :jvms "4.8 (3): not truncated" :verdict cfe :checks #{:truncated}
+    :make (fn [_ ^bytes b] (java.util.Arrays/copyOf b (dec (alength b))))}
+   {:class :truncated-half :jvms "4.8 (3): not truncated" :verdict cfe :checks #{:truncated}
+    :make (fn [_ ^bytes b] (java.util.Arrays/copyOf b (quot (alength b) 2)))}
+   {:class :extra-bytes :jvms "4.8 (3): no extra bytes at the end" :verdict cfe :checks #{:extra-bytes}
+    :make (fn [_ ^bytes b] (java.util.Arrays/copyOf b (inc (alength b))))}
+   {:class :major-71 :jvms "4.1 major_version (Java SE 26: 45 to 70); 5.3.5" :verdict "UnsupportedClassVersionError" :checks #{:version-new}
+    :make (f-> #(set-nth % 1 (assoc (header %) :major 71)))}
+   {:class :major-44 :jvms "4.1 major_version (Java SE 26: 45 to 70); 5.3.5" :verdict "UnsupportedClassVersionError" :checks #{:version-old}
+    :make (f-> #(set-nth % 1 (assoc (header %) :major 44)))}
+   {:class :minor-1 :jvms "4.1 minor_version: 0 or 65535 when major_version is 56 or more; 5.3.5" :verdict "UnsupportedClassVersionError"
+    :checks #{:version-minor}
+    :make (f-> #(when (>= (:major (header %)) 56) (set-nth % 1 (assoc (header %) :minor 1))))}
+   {:class :minor-preview :jvms "4.1 (a class file of preview features is not loaded unless they are enabled); 5.3.5"
+    :verdict "UnsupportedClassVersionError" :checks #{:version-preview}
+    :make (f-> #(when (= (:major (header %)) 70) (set-nth % 1 (assoc (header %) :minor 65535))))}
+   {:class :major-69 :jvms "4.1 (a Java SE 26 implementation supports 45 to 70)" :verdict "ok" :checks #{}
+    :make (f-> #(when (= (:major (header %)) 70) (set-nth % 1 (assoc (header %) :major 69))))}
+   ;; the constant pool (4.1, 4.4, 4.8 (4))
+   {:class :pool-count-zero :jvms "4.1 constant_pool_count (the entries plus one)" :verdict cfe :checks #{:pool-size}
+    :make (fn [_ ^bytes b] (-> b (patch 8 0) (patch 9 0)))}
+   {:class :unknown-tag :jvms "4.4 (the tags of table 4.4-A); 4.8 (4)" :verdict cfe :checks #{:bad-tag}
+    :make (fn [_ ^bytes b] (patch b 10 2))}
+   {:class :tag-after-version :jvms "4.4 (an entry's tag first defined in the class file's version or earlier: InvokeDynamic, MethodHandle, MethodType 51)"
+    :verdict cfe :checks #{:tag-version}
+    :make (f-> #(when (and (first-entry % '#{InvokeDynamic MethodHandle MethodType}) (not (first-entry % '#{Dynamic Module Package})))
+                  (set-nth % 1 (assoc (header %) :major 50))))}
+   {:class :utf8-nul :jvms "4.4.7 (no byte may be 0)" :verdict cfe :checks #{:bad-utf8}
+    :make (f-> #(first (add-entry % '(Utf8 (hex "410042")))))}
+   {:class :utf8-f0 :jvms "4.4.7 (no byte in 0xf0 to 0xff)" :verdict cfe :checks #{:bad-utf8}
+    :make (f-> #(first (add-entry % '(Utf8 (hex "41f09f9880")))))}
+   {:class :utf8-cut :jvms "4.4.7 (a two-byte character's second byte)" :verdict cfe :checks #{:bad-utf8}
+    :make (f-> #(first (add-entry % '(Utf8 (hex "41c3")))))}
+   {:class :long-last :jvms "4.4.5 (an 8-byte constant takes two entries: the next index is valid)" :verdict cfe :checks #{:pool-entry}
+    :make (fn [form _]
+            (let [^bytes b (bytes-of (first (add-entry form '(Long 7))))
+                  n (dec (bit-or (bit-shift-left (bit-and (aget b 8) 0xff) 8) (bit-and (aget b 9) 0xff)))]
+              (-> b (patch 8 (bit-shift-right n 8)) (patch 9 n))))}
+   {:class :ref-class-utf8 :jvms "4.4.2 (class_index: a CONSTANT_Class_info)" :verdict cfe :checks #{:pool-ref}
+    :make (f-> #(when-let [[k [h _ nat]] (first-entry % '#{Methodref})] (set-entry % k (list h (some-utf8 %) nat))))}
+   {:class :ref-nat-class :jvms "4.4.2 (name_and_type_index: a CONSTANT_NameAndType_info)" :verdict cfe :checks #{:pool-ref}
+    :make (f-> #(when-let [[k [h c _]] (first-entry % '#{Fieldref Methodref})] (set-entry % k (list h c c))))}
+   {:class :class-name-class :jvms "4.4.1 (name_index: a CONSTANT_Utf8_info)" :verdict cfe :checks #{:pool-ref}
+    :make (f-> #(when-let [[k _] (first-entry % '#{Class})] (set-entry % k (list 'Class k))))}
+   {:class :string-out-of-range :jvms "4.4.3 (string_index: a valid index)" :verdict cfe :checks #{:pool-ref}
+    :make (f-> #(first (add-entry % (list 'String (+ 5 (next-index %))))))}
+   {:class :nat-desc-class :jvms "4.4.6 (descriptor_index: a CONSTANT_Utf8_info)" :verdict cfe :checks #{:pool-ref}
+    :make (f-> #(when-let [[k [_ n _]] (first-entry % '#{NameAndType})] (set-entry % k (list 'NameAndType n (some-class %)))))}
+   {:class :method-handle-kind-0 :jvms "4.4.8 (reference_kind 1 to 9)" :verdict cfe :checks #{:method-handle-kind}
+    :make (f-> #(when-let [[k [_ _ r]] (first-entry % '#{MethodHandle})] (set-entry % k (list 'MethodHandle 0 r))))}
+   {:class :method-handle-kind-field :jvms "4.4.8 (reference_kind 1 to 4: a CONSTANT_Fieldref_info)" :verdict cfe :checks #{:method-handle-ref}
+    :make (f-> #(when-let [[k [_ _ r]] (first-entry % '#{MethodHandle})]
+                  (when-not (= 'Fieldref (first (entry % r))) (set-entry % k (list 'MethodHandle 1 r)))))}
+   {:class :indy-nat-utf8 :jvms "4.4.10 (name_and_type_index: a CONSTANT_NameAndType_info)" :verdict cfe :checks #{:pool-ref}
+    :make (f-> #(when-let [[k [h bsm _]] (first-entry % '#{InvokeDynamic})] (set-entry % k (list h bsm (some-utf8 %)))))}
+   {:class :pool-unused-entries :jvms "4.4 (no rule that an entry be used)" :verdict "ok" :checks #{}
+    :make (f-> #(-> % (add-entry '(Utf8 "unused")) first (add-entry '(Integer -1)) first (add-entry '(Long 1)) first
+                    (add-entry '(Double (bits "7ff8000000000000"))) first))}
+   ;; the class (4.1)
+   {:class :module-flag :jvms "4.1 ACC_MODULE; 5.3.5 (a class file with ACC_MODULE: NoClassDefFoundError)" :verdict "NoClassDefFoundError"
+    :checks #{:module-flag}
+    :make (f-> #(when (>= (:major (header %)) 53) (set-access % (fn [a] (bit-or a 0x8000)))))}
+   {:class :interface-not-abstract :jvms "4.1 (ACC_INTERFACE: ACC_ABSTRACT set)" :verdict cfe :checks #{:class-modifiers}
+    :make (f-> #(when (and (interface? %) (>= (:major (header %)) 50)) (set-access % (fn [a] (bit-and a (bit-not 0x0400))))))}
+   {:class :interface-final :jvms "4.1 (ACC_INTERFACE: ACC_FINAL not set)" :verdict cfe :checks #{:class-modifiers}
+    :make (f-> #(when (interface? %) (set-access % (fn [a] (bit-or a 0x0010)))))}
+   {:class :final-abstract :jvms "4.1 (not both ACC_FINAL and ACC_ABSTRACT)" :verdict cfe :checks #{:class-modifiers}
+    :make (f-> #(when-not (interface? %) (set-access % (fn [a] (bit-or a 0x0410)))))}
+   {:class :annotation-class :jvms "4.1 (ACC_ANNOTATION: ACC_INTERFACE set)" :verdict cfe :checks #{:class-modifiers}
+    :make (f-> #(when-not (interface? %) (set-access % (fn [a] (bit-or a 0x2000)))))}
+   {:class :class-flag-unassigned :jvms "4.1 (bits not in table 4.1-B ignored)" :verdict "ok" :checks #{}
+    :make (f-> #(set-access % (fn [a] (bit-or a 0x0800))))}
+   {:class :this-utf8 :jvms "4.1 this_class (a CONSTANT_Class_info)" :verdict cfe :checks #{:this-class}
+    :make (f-> #(set-nth % 3 (assoc (class-map %) :this (second (entry % (:this (class-map %)))))))}
+   {:class :this-name-illegal :jvms "4.2.1 (a binary name holds no ; in internal form); 4.1 this_class" :verdict cfe :checks #{:class-name}
+    :make (f-> #(let [[f u] (add-entry % '(Utf8 "a;b")) [f c] (add-entry f (list 'Class u))] (set-nth f 3 (assoc (class-map f) :this c))))}
+   {:class :wrong-name :jvms "5.3.5 (this_class not the class asked for: NoClassDefFoundError)" :verdict "NoClassDefFoundError"
+    :checks #{:wrong-name}
+    :make (f-> #(let [[f u] (add-entry % '(Utf8 "ArbaceOther")) [f c] (add-entry f (list 'Class u))] (set-nth f 3 (assoc (class-map f) :this c))))}
+   {:class :super-zero :jvms "4.1 super_class (zero only for Object)" :verdict cfe :checks #{:super-zero}
+    :make (f-> #(set-nth % 3 (assoc (class-map %) :super 0)))}
+   {:class :super-utf8 :jvms "4.1 super_class (a CONSTANT_Class_info)" :verdict cfe :checks #{:super-class}
+    :make (f-> #(set-nth % 3 (assoc (class-map %) :super (some-utf8 %))))}
+   {:class :interface-utf8 :jvms "4.1 interfaces (each a CONSTANT_Class_info)" :verdict cfe :checks #{:interface-index}
+    :make (f-> #(when (seq (:interfaces (class-map %))) (set-nth % 3 (update-in (class-map %) [:interfaces 0] (fn [_] (some-utf8 %))))))}
+   {:class :interface-super :jvms "4.1 super_class (an interface's: Object)" :verdict cfe :checks #{:interface-super}
+    :make (f-> #(when (interface? %)
+                  (let [[f u] (utf8-index % "java/lang/Number") [f c] (add-entry f (list 'Class u))]
+                    (set-nth f 3 (assoc (class-map f) :super c)))))}
+   ;; fields (4.5)
+   {:class :field-public-private :jvms "4.5 (at most one of ACC_PUBLIC, ACC_PRIVATE, ACC_PROTECTED)" :verdict cfe :checks #{:field-modifiers}
+    :make (f-> #(when (seq (fields-of %)) (update-field % 0 (fn [m] (update-member m (fn [mp] (update mp :access bit-or 0x0003)))))))}
+   {:class :field-final-volatile :jvms "4.5 (not both ACC_FINAL and ACC_VOLATILE)" :verdict cfe :checks #{:field-modifiers}
+    :make (f-> #(when (and (seq (fields-of %)) (not (interface? %)))
+                  (update-field % 0 (fn [m] (update-member m (fn [mp] (update mp :access bit-or 0x0050)))))))}
+   {:class :field-name-dot :jvms "4.2.2 (an unqualified name holds no .); 4.5; 4.8 (5)" :verdict cfe :checks #{:field-name}
+    :make (f-> #(when (seq (fields-of %)) (let [[f u] (add-entry % '(Utf8 "a.b"))] (update-field f 0 (fn [m] (update-member m (fn [mp] (assoc mp :name u))))))))}
+   {:class :field-desc-bad :jvms "4.3.2 (FieldType); 4.5; 4.8 (5)" :verdict cfe :checks #{:field-desc}
+    :make (f-> #(when (seq (fields-of %)) (let [[f u] (utf8-index % "Q")] (update-field f 0 (fn [m] (update-member m (fn [mp] (assoc mp :desc u))))))))}
+   {:class :field-desc-void :jvms "4.3.2 (V is no FieldType)" :verdict cfe :checks #{:field-desc}
+    :make (f-> #(when (seq (fields-of %)) (let [[f u] (utf8-index % "V")] (update-field f 0 (fn [m] (update-member m (fn [mp] (assoc mp :desc u))))))))}
+   {:class :field-name-class :jvms "4.5 name_index (a CONSTANT_Utf8_info)" :verdict cfe :checks #{:field-name-index}
+    :make (f-> #(when (seq (fields-of %)) (update-field % 0 (fn [m] (update-member m (fn [mp] (assoc mp :name (some-class %))))))))}
+   {:class :field-dup :jvms "4.5 (no two fields of one name and descriptor)" :verdict cfe :checks #{:field-dup}
+    :make (f-> #(when (seq (fields-of %)) (with-fields % (conj (fields-of %) (first (fields-of %))))))}
+   {:class :constant-value-type :jvms "4.7.2 (constantvalue_index: the field's type's entry)" :verdict cfe :checks #{:constant-value-type :constant-value-string}
+    :make (f-> #(when-let [i (first (keep-indexed (fn [i m] (when (static? m) i)) (fields-of %)))]
+                  (let [[f u] (utf8-index % "ConstantValue") [f s] (add-entry f '(Utf8 "s")) [f st] (add-entry f (list 'String s))
+                        d (utf8-at f (:desc (second ((fields-of f) i))))
+                        k (if (= d "Ljava/lang/String;") (some-class f) st)]
+                    (update-field f i (fn [m] (with-member-attrs m (conj (member-attrs m) (list 'ConstantValue u k))))))))}
+   {:class :constant-value-length :jvms "4.7.2 (attribute_length 2: a static field's); 4.8 (2)" :verdict cfe :checks #{:constant-value-length}
+    :make (f-> #(when-let [i (first (keep-indexed (fn [i m] (when (static? m) i)) (fields-of %)))]
+                  (let [[f a] (raw-attr % "ConstantValue" "000100")]
+                    (update-field f i (fn [m] (with-member-attrs m (conj (member-attrs m) a)))))))}
+   {:class :constant-value-instance :jvms "4.7.2 (a field not static: its ConstantValue silently ignored)" :verdict "ok" :checks #{}
+    :make (f-> #(when-let [i (first (keep-indexed (fn [i m] (when-not (static? m) i)) (fields-of %)))]
+                  (let [[f a] (raw-attr % "ConstantValue" "000100")]
+                    (update-field f i (fn [m] (with-member-attrs m (conj (member-attrs m) a)))))))}
+   {:class :constant-value-ok :jvms "4.7.2 (a static field's ConstantValue of its type)" :verdict "ok" :checks #{}
+    :make (f-> #(when-let [[i d] (first (keep-indexed (fn [i m] (when (static? m) [i (utf8-at % (:desc (second m)))])) (fields-of %)))]
+                  (when-let [e (case (first d) (\I \S \C \B \Z) '(Integer 1) \J '(Long 1) \F '(Float (bits "3f800000"))
+                                   \D '(Double (bits "3ff0000000000000")) nil)]
+                    (let [[f u] (utf8-index % "ConstantValue") [f k] (add-entry f e)]
+                      (update-field f i (fn [m] (with-member-attrs m (conj (member-attrs m) (list 'ConstantValue u k)))))))))}
+   ;; methods (4.6, 4.7.3)
+   {:class :method-public-private :jvms "4.6 (at most one of ACC_PUBLIC, ACC_PRIVATE, ACC_PROTECTED)" :verdict cfe :checks #{:method-modifiers}
+    :make (f-> #(when-let [i (first-method % plain-method?)] (update-method % i (fn [m] (update-member m (fn [mp] (update mp :access bit-or 0x0003)))))))}
+   {:class :method-abstract-final :jvms "4.6 (ACC_ABSTRACT: none of ACC_FINAL ...); 4.7.3" :verdict cfe :checks #{:method-modifiers :code-present}
+    :make (f-> #(when-let [i (first-method % plain-method?)] (update-method % i (fn [m] (update-member m (fn [mp] (update mp :access bit-or 0x0410)))))))}
+   {:class :init-static :jvms "4.6 (an <init>: none of the other flags of table 4.6-A, ACC_STATIC among them)" :verdict cfe :checks #{:method-modifiers}
+    :make (f-> #(when-let [i (first-method % (fn [f m] (= "<init>" (member-name f m))))]
+                  (update-method % i (fn [m] (update-member m (fn [mp] (update mp :access bit-or 0x0008)))))))}
+   {:class :method-name-lt :jvms "4.2.2 (a method name holds no < but <init> and <clinit>); 4.6; 4.8 (5)" :verdict cfe :checks #{:method-name}
+    :make (f-> #(when-let [i (first-method % plain-method?)]
+                  (let [[f u] (add-entry % '(Utf8 "a<b"))] (update-method f i (fn [m] (update-member m (fn [mp] (assoc mp :name u))))))))}
+   {:class :method-desc-bad :jvms "4.3.3 (MethodDescriptor); 4.6; 4.8 (5)" :verdict cfe :checks #{:method-desc}
+    :make (f-> #(when-let [i (first-method % plain-method?)]
+                  (let [[f u] (add-entry % '(Utf8 "(I"))] (update-method f i (fn [m] (update-member m (fn [mp] (assoc mp :desc u))))))))}
+   {:class :init-returns-int :jvms "2.9.1 (an instance initialization method returns void); 4.3.3" :verdict cfe :checks #{:method-desc}
+    :make (f-> #(when-let [i (first-method % (fn [f m] (= "<init>" (member-name f m))))]
+                  (let [[f u] (utf8-index % "()I")] (update-method f i (fn [m] (update-member m (fn [mp] (assoc mp :desc u))))))))}
+   {:class :method-too-many-args :jvms "4.3.3 (parameters of 255 slots or less, this counted)" :verdict cfe :checks #{:method-args}
+    :make (f-> #(when-let [i (first-method % plain-method?)]
+                  (let [[f u] (add-entry % (list 'Utf8 (str "(" (apply str (repeat 256 "I")) ")V")))]
+                    (update-method f i (fn [m] (update-member m (fn [mp] (assoc mp :desc u))))))))}
+   {:class :method-dup :jvms "4.6 (no two methods of one name and descriptor)" :verdict cfe :checks #{:method-dup}
+    :make (f-> #(when (seq (methods-of %)) (with-methods % (conj (methods-of %) (first (methods-of %))))))}
+   {:class :method-flag-unassigned :jvms "4.6 (bits not in table 4.6-A ignored)" :verdict "ok" :checks #{}
+    :make (f-> #(when-let [i (first-method % plain-method?)] (update-method % i (fn [m] (update-member m (fn [mp] (update mp :access bit-or 0x8000)))))))}
+   {:class :code-absent :jvms "4.7.3 (a method neither native nor abstract: exactly one Code)" :verdict cfe :checks #{:code-absent}
+    :make (f-> #(when-let [i (first-method % plain-method?)]
+                  (update-method % i (fn [m] (with-member-attrs m (vec (remove (fn [a] (= "Code" (attr-name % a))) (member-attrs m))))))))}
+   {:class :code-twice :jvms "4.7.3 (exactly one Code)" :verdict cfe :checks #{:code-multiple}
+    :make (f-> #(when-let [i (first-method % plain-method?)]
+                  (update-method % i (fn [m] (with-member-attrs m (conj (member-attrs m) (code-of % m)))))))}
+   {:class :code-native :jvms "4.7.3 (a native method: no Code)" :verdict cfe :checks #{:code-present}
+    :make (f-> #(when-not (interface? %)
+                  (when-let [i (first-method % plain-method?)] (update-method % i (fn [m] (update-member m (fn [mp] (update mp :access bit-or 0x0100))))))))}
+   {:class :code-length-zero :jvms "4.7.3 (code_length greater than zero)" :verdict cfe :checks #{:code-length}
+    :make (f-> #(when-let [i (first-method % plain-method?)] (update-code % i (fn [c] (set-nth c 3 '(insns))))))}
+   {:class :handler-empty :jvms "4.7.3 (start_pc less than end_pc)" :verdict cfe :checks #{:exception-range}
+    :make (f-> #(when-let [i (first-method % (fn [f m] (some-> (code-of f m) code-handlers seq)))]
+                  (update-code % i (fn [c] (with-code-handlers c (update (code-handlers c) 0 (fn [[s _ h t]] [s s h t])))))))}
+   {:class :handler-past-end :jvms "4.7.3 (end_pc at most code_length)" :verdict cfe :checks #{:exception-range}
+    :make (f-> #(when-let [i (first-method % (fn [f m] (some-> (code-of f m) code-handlers seq)))]
+                  (update-code % i (fn [c] (with-code-handlers c (update (code-handlers c) 0 (fn [[s _ h t]] [s (inc (code-length c)) h t])))))))}
+   {:class :handler-catch-utf8 :jvms "4.7.3 (catch_type zero or a CONSTANT_Class_info)" :verdict cfe :checks #{:exception-catch-type}
+    :make (f-> #(when-let [i (first-method % (fn [f m] (some-> (code-of f m) code-handlers seq)))]
+                  (update-code % i (fn [c] (with-code-handlers c (update (code-handlers c) 0 (fn [[s e h _]] [s e h (some-utf8 %)])))))))}
+   {:class :stackmap-twice :jvms "4.7.4 (at most one StackMapTable in a Code; version 50 and later)" :verdict cfe :checks #{:stackmap-multiple}
+    :make (f-> #(when-let [i (and (>= (:major (header %)) 50)
+                                 (first-method % (fn [f m] (some (fn [a] (= "StackMapTable" (attr-name f a))) (some-> (code-of f m) code-attrs)))))]
+                  (update-code % i (fn [c] (let [as (code-attrs c)] (with-code-attrs c (conj as (first (filter (fn [a] (= "StackMapTable" (attr-name % a))) as)))))))))}
+   {:class :method-parameters-twice :jvms "4.7.24 (at most one MethodParameters)" :verdict cfe :checks #{:method-parameters-multiple}
+    :make (f-> #(when-let [i (first-method % (fn [f m] (some (fn [a] (= "MethodParameters" (attr-name f a))) (member-attrs m))))]
+                  (update-method % i (fn [m] (with-member-attrs m (conj (member-attrs m) (first (filter (fn [a] (= "MethodParameters" (attr-name % a))) (member-attrs m)))))))))}
+   {:class :synthetic-length :jvms "4.7.8 (attribute_length 0); 4.8 (2)" :verdict cfe :checks #{:synthetic-method-length}
+    :make (f-> #(when-let [i (first-method % plain-method?)]
+                  (let [[f a] (raw-attr % "Synthetic" "00")] (update-method f i (fn [m] (with-member-attrs m (conj (member-attrs m) a)))))))}
+   ;; the class's attributes (4.7)
+   {:class :source-file-length :jvms "4.7.10 (attribute_length 2); 4.8 (2)" :verdict cfe :checks #{:source-file-length}
+    :make (f-> #(when-let [a (first (filter (fn [a] (= "SourceFile" (attr-name % a))) (class-attrs %)))]
+                  (let [[f r] (raw-attr % "SourceFile" (format "%04x00" (nth a 2)))]
+                    (with-class-attrs f (mapv (fn [x] (if (= x a) r x)) (class-attrs f))))))}
+   {:class :source-file-class :jvms "4.7.10 (sourcefile_index: a CONSTANT_Utf8_info)" :verdict cfe :checks #{:source-file-index}
+    :make (f-> #(when-let [a (first (filter (fn [a] (= "SourceFile" (attr-name % a))) (class-attrs %)))]
+                  (with-class-attrs % (mapv (fn [x] (if (= x a) (list 'SourceFile (second a) (some-class %)) x)) (class-attrs %)))))}
+   {:class :inner-classes-twice :jvms "4.7.6 (at most one InnerClasses)" :verdict cfe :checks #{:inner-classes-multiple}
+    :make (f-> #(when-let [a (first (filter (fn [a] (= "InnerClasses" (attr-name % a))) (class-attrs %)))]
+                  (with-class-attrs % (conj (class-attrs %) a))))}
+   {:class :inner-class-utf8 :jvms "4.7.6 (inner_class_info_index: a CONSTANT_Class_info)" :verdict cfe :checks #{:inner-class-index}
+    :make (f-> #(when-let [a (first (filter (fn [a] (and (= "InnerClasses" (attr-name % a)) (= 'InnerClasses (first a)))) (class-attrs %)))]
+                  (let [[h n [_ o nm fl] & rows] a
+                        a2 (apply list h n [(some-utf8 %) o nm fl] rows)]
+                    (with-class-attrs % (mapv (fn [x] (if (= x a) a2 x)) (class-attrs %))))))}
+   {:class :enclosing-method-utf8 :jvms "4.7.7 (method_index zero or a CONSTANT_NameAndType_info)" :verdict cfe :checks #{:enclosing-method}
+    :make (f-> #(when-let [a (first (filter (fn [a] (= 'EnclosingMethod (first a))) (class-attrs %)))]
+                  (with-class-attrs % (mapv (fn [x] (if (= x a) (list 'EnclosingMethod (second a) (nth a 2) (some-utf8 %)) x)) (class-attrs %)))))}
+   {:class :bootstrap-utf8 :jvms "4.7.23 (bootstrap_method_ref: a CONSTANT_MethodHandle_info)" :verdict cfe :checks #{:bootstrap-method}
+    :make (f-> #(when-let [a (first (filter (fn [a] (= 'BootstrapMethods (first a))) (class-attrs %)))]
+                  (let [[h n [_ args] & more] a a2 (apply list h n [(some-utf8 %) args] more)]
+                    (with-class-attrs % (mapv (fn [x] (if (= x a) a2 x)) (class-attrs %))))))}
+   {:class :nest-host-length :jvms "4.7.28 (attribute_length 2); 4.8 (2)" :verdict cfe :checks #{:nest-host-length}
+    :make (f-> #(when-let [a (first (filter (fn [a] (= 'NestHost (first a))) (class-attrs %)))]
+                  (with-class-attrs % (mapv (fn [x] (if (= x a) (list 'attr (second a) (list 'hex (format "%04x0000" (nth a 2)))) x)) (class-attrs %)))))}
+   {:class :unknown-attribute-class :jvms "4.7.1 (an attribute not recognized: ignored)" :verdict "ok" :checks #{}
+    :make (f-> #(let [[f a] (raw-attr % "ArbaceUnknown" "cafe00ff")] (with-class-attrs f (conj (class-attrs f) a))))}
+   {:class :unknown-attribute-field :jvms "4.7.1" :verdict "ok" :checks #{}
+    :make (f-> #(when (seq (fields-of %)) (let [[f a] (raw-attr % "ArbaceUnknown" "")] (update-field f 0 (fn [m] (with-member-attrs m (conj (member-attrs m) a)))))))}
+   {:class :unknown-attribute-method :jvms "4.7.1" :verdict "ok" :checks #{}
+    :make (f-> #(when (seq (methods-of %)) (let [[f a] (raw-attr % "ArbaceUnknown" "01")] (update-method f 0 (fn [m] (with-member-attrs m (conj (member-attrs m) a)))))))}
+   {:class :unknown-attribute-code :jvms "4.7.1 (also in a Code's attributes)" :verdict "ok" :checks #{}
+    :make (f-> #(when-let [i (first-method % plain-method?)]
+                  (let [[f a] (raw-attr % "ArbaceUnknown" "0102")] (update-code f i (fn [c] (with-code-attrs c (conj (code-attrs c) a)))))))}
+   {:class :deprecated-added :jvms "4.7.15 (Deprecated, optional)" :verdict "ok" :checks #{}
+    :make (f-> #(let [[f u] (utf8-index % "Deprecated")] (with-class-attrs f (conj (class-attrs f) (list 'Deprecated u)))))}
+   {:class :methods-reversed :jvms "4.1 methods (no order)" :verdict "ok" :checks #{}
+    :make (f-> #(when (> (count (methods-of %)) 1) (with-methods % (vec (reverse (methods-of %))))))}
+   {:class :fields-reversed :jvms "4.1 fields (no order)" :verdict "ok" :checks #{}
+    :make (f-> #(when (> (count (fields-of %)) 1) (with-fields % (vec (reverse (fields-of %))))))}])
+
+(def by-class (into {} (map (juxt :class identity) classes)))
+
+(defn this-name
+  "Class file b's name, this_class's, in internal form."
+  ^String [^bytes b]
+  (let [form (full/decode b)] (utf8-at form (second (entry form (:this (class-map form)))))))
+
+(defn mutants
+  "[[NAME bytes CLASS] ...] for each class (in order) and each base [BASE bytes] it applies to; NAME CLASS/BASE."
+  [bases]
+  (vec (for [{:keys [class make]} classes
+             [base ^bytes b] bases
+             :let [m (make (full/decode b) b)]
+             :when m]
+         [(str (name class) "/" base) m class])))
