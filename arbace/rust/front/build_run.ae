@@ -959,10 +959,13 @@
         ;; this body's dyn casts' vtables from mono, in the body's order (program-facts' :vtables): taken in turn by target type
         vt-queue (atom (get (:vtables facts) (:name ours)))
         ;; (RF16: by its source's type too when the cast's operand is a plain local, else the first of its target's)
-        take-vt! (fn [tgt src] (let [q @vt-queue
-                                     i (or (when src (first (keep-indexed (fn [i [t _ s]] (when (and (= t tgt) (= s src)) i)) q)))
-                                           (first (keep-indexed (fn [i [t _]] (when (= t tgt) i)) q)))]
-                             (if i (do (reset! vt-queue (vec (concat (subvec q 0 i) (subvec q (inc i))))) (second (nth q i))) ::none)))
+        ;; (queue 600 H6: an upcast's entry, {:upcast ..}, taken only by a cast from a trait object, UP?, the others never by one)
+        take-vt! (fn [tgt src & [up?]]
+                   (let [q @vt-queue
+                         ok? (fn [v] (= (boolean up?) (and (map? v) (contains? v :upcast))))
+                         i (or (when src (first (keep-indexed (fn [i [t v s]] (when (and (= t tgt) (= s src) (ok? v)) i)) q)))
+                               (first (keep-indexed (fn [i [t v]] (when (and (= t tgt) (ok? v)) i)) q)))]
+                     (if i (do (reset! vt-queue (vec (concat (subvec q 0 i) (subvec q (inc i))))) (second (nth q i))) ::none)))
         ;; a native vtable's allocations (its entries' function allocations, then the table): its name
         vt-alloc! (fn vt-alloc! [nv]
                     (let [k (swap! vt-count inc) a (str "allocV" k)
@@ -998,10 +1001,18 @@
                            ;; holds none for it: PadAdapter::wrap's closure's `&mut (dyn Write + 'b)` to the field's `+ 'buf`
                            ;; took the closure's later `&mut PadAdapter` cast's; codegen keeps the metadata)
                            ;; (queue 600e, slice 27e: a Box of a trait object too: Hook::into_box's `Hook::Custom(hook) => hook`,
-                           ;; Box<dyn Fn> to Box<dyn Fn + ..>, had taken the vtable of its other arm's Box<fn item> cast)
+                           ;; Box<dyn Fn> to Box<dyn Fn + ..>, had taken the vtable of its other arm's Box<fn item> cast; queue 600 H6: from a trait
+                           ;; object only an upcast's slot, else the metadata kept)
                            src-dyn? (boolean (re-find #"^((&(mut )?|\*(const|mut) )dyn |((std|alloc)::boxed::)?Box<dyn )" (str src)))
-                           nv (if src-dyn? ::none (take-vt! tgt src))]
+                           nv (if src-dyn? (take-vt! tgt src true) (take-vt! tgt src))]
                        (cond
+                         ;; queue 600 H6: an upcast between trait objects (mono's supertrait-vtable-slot): the source vtable's
+                         ;; TraitVPtr slot codegen loads the target's vtable from, or :same (the old vtable serves); refused, left
+                         ;; (codegen refuses it)
+                         (and (map? nv) (contains? nv :upcast))
+                         (if (= :error (:upcast nv))
+                           (do (when-let [f (:vtable! facts)] (f false)) x)
+                           (do (when-let [f (:vtable! facts)] (f true)) (concat x [:upcast (:upcast nv)])))
                          ;; queue n-rust-dyn: a cast mono's facts do not name (a native library body's: mono collects none of
                          ;; their casts) takes the record's cast of the same target type in the record's body of its symbol
                          ;; (the instance the native body was judged equal to), its vtable's allocations copied; not from a trait object
@@ -4277,12 +4288,17 @@
               vts (into {} (for [[nm b] (concat (for [[d i] insts :when i] [(str "lib " d) (:body i)])
                                                 (for [[d args _ i] inl :when i] [(inl-name d args) (:body i)])
                                                 (for [[d args _ i] l2 :when i] [(l2-name d args) (:body i)]))
-                                 :let [cs (try (mono/dyn-casts b) (catch Throwable _ nil))] :when (seq cs)]
-                             [nm (vec (for [[st tt c tr targs] cs]
+                                 :let [cs (try (mono/dyn-casts b) (catch Throwable _ nil))
+                                       us (try (mono/dyn-upcasts b) (catch Throwable _ nil))] :when (or (seq cs) (seq us))]
+                             [nm (vec (concat (for [[st tt c tr targs] cs]
                                         [tt (try (in-lib #(mono/vtable-alloc-in n c tr targs))
                                                  (catch Throwable x
                                                    (when (System/getenv "RF_VTABLE_TRACE") (binding [*out* *err*] (println "vtable" (pr-str c) (pr-str tr)) (.printStackTrace x)))
-                                                   [:error (or (.getMessage x) (str x))])) st]))]))
+                                                   [:error (or (.getMessage x) (str x))])) st])
+                                        ;; (queue 600 H6: and its upcasts between trait objects, as program-facts gives a program's)
+                                        (for [[st tt tr targs gt gargs] us]
+                                          [tt (try (in-lib #(mono/upcast-slot-in n tr targs gt gargs))
+                                                   (catch Throwable x {:upcast :error :why (or (.getMessage x) (str x))})) st])))]))
               nf {:vtables vts
                   :native-call (fn [f]
                                  (let [c (get (:callees cf) (second f)) cl (:call-loc (meta f))]
