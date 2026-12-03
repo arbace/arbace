@@ -27350,3 +27350,22 @@ Merged 600c's b85f53a4b without a fetch. Two fixes, both in build_run.ae, both c
   can evaluate the constant.
 Probe b65: 3,513 of 3,522 L2 callees equal (b60 before: 3,502); the rest are claimed by others. small_sort_general_with_scratch
 was 600c's (29c) already; my own draft of it was dropped. Survey "Slice 28g".
+
+## 2026-12-03 — Rust C6: slice 23, libc's and panic_abort's units, the sixth merge (queue 600, VM)
+
+What was done: merged 600c's b85f53a4b and 8a29ba9c4, 600g's 0d1385561 and 575d6691a, the host's 6b1c36984 and 600e's 5143a01d9, each
+checked (fix commits reverse-apply but those another line's commit rewrote, as the merge messages say; shared files balanced;
+journals by heading). da66fe5a1 (codegen.ae, the traversal order) is superseded by 600c's 8deb0161f, the same rule: 600c's text
+kept; da66fe5a1's probes stand as evidence. abort.rs' three unowned rows given units: libc and panic_abort as export crates
+(core_check, alloc_check, resolve, lib_unit, scripts; panic_abort under -C panic=abort), codegen's extern "C" pair return with
+build_run's :c-abi mark, libc's key list; own's splice keeps `__rustc::` symbols to their own crate's units (the first own run had
+put panic_abort's __rust_start_panic into panic_unwind's unit: the read-back check caught it). The measure once (core, alloc, gimli
+600c's by copy), checks.sh once (own rerun after the splice fix), inline-keys --record, the scoped regression once beside phase 3.
+
+Numbers: std L2 6,456/6,497 -> 6,489/6,500 (3 differ, 8 refused), items 382 -> 384 of 385; core, alloc, the backtrace crates,
+hashbrown, libc and panic_abort all equal; own 10,070 -> 10,108; abort.rs 60 -> 23, eval/std.rs 60 -> 23, eval/threads.rs 61 -> 23;
+the 74 cases 4,922 -> 2,220. No case all own; no equal row lost. Regression: pack-compare-test, inline-test, type-id-check,
+essential, core-essential pass.
+
+Alternatives considered: panic_abort's rows recorded as known rustc's (abort-strategy runtime glue) rather than built; reading
+panic_abort in every deps pass (no other crate needs its names).
