@@ -8481,6 +8481,81 @@ with the regenerated interface (std's round 1 wanted object's renumbered read_er
 find_frames, signal_handler, rust_eh_personality_impl differ, gimli::mmap no symbol. inline-keys --record: core +1, object +5,
 hashbrown's list new (2).
 
+### Slice 22: the tree after the fifth merge; __rust_try and gimli::mmap own (queue 600)
+
+On 90009ee7d: slice 21 with 600c's c6fcd8b89 (27c-28c), the host's 3828c05a4 (rust-host-1202b: H1 and H2, drop glue on by
+default in a program's build, upstream instances), 600g's e236d385a (23g; its ff964e39e's slice drop not taken, 600e's fdebb7772
+kept) and 08dca8750 (24g), and 600e's 5b54792ab (22e). Each merge checked (fix commits reverse-apply, shared files read back
+balanced); the journals rebuilt as the main line's text with each side's new entries appended by heading (600c's branch carries
+an older copy of 600g's 21g entry, which the main line keeps as 600g wrote it).
+
+Two classes of std's own rows fixed:
+- a62a95b92 (lib_unit.ae): the compare also judges the functions codegen itself defines in the module (catch_unwind's internal
+  `__rust_try`, codegen_gnu_try's), against the unit's define of that name; an equal one goes into the own tree
+  (`lib-unit extra equal __rust_try`). It was a rustc's define in every case's closure.
+- fdec20ed9 (mono.ae): the definition being mangled is a value even where a module of its name exists beside it (gimli's `fn
+  mmap` beside `mod mmap`): std's item gimli::mmap was `no-symbol` (`Nt`), now equal (`Nv`).
+Also a census of std's non-equal rows (s21/std-l2-nonequal.txt, s22/abort-std-rustc.tsv): the refused rows after the merges are
+concat_swizzle's SIMD index (4), slice_contains (a key), gimli's line rows (2) and a pattern type's layout; the items find_frames
+and signal_handler (the alloca class) and rust_eh_personality_impl (ForceInline of #[rustc_force_inline] sign_lpad) differ. These
+moved to 600e's 24e by the coordinator.
+
+The measure (s22/go.sh): core's, alloc's, object's and rustc_demangle's exports 600c's by copy (s22/c600c-dates.txt; core with
+--add bodies), gimli, addr2line, miniz_oxide, adler2, memchr, hashbrown and std exported here (gimli's 388 bodies byte for byte
+600c's 29c export of 13:55; 29c's four gimli bodies on 25g's typeck are slice 23's).
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core, alloc | 937 of 937, 379 of 379 | 278 of 278, 28 of 28 |
+| rustc_demangle, gimli, addr2line, miniz_oxide, object, adler2, hashbrown | all | all |
+| std | 6,456 of 6,497 (s21 6,428 of 6,483; 32 differ, 9 refused) | 382 of 385 (3 differ) |
+
+| the refreshed tree | slice 21 | slice 22 |
+|---|---|---|
+| own defines | 10,037 | 10,070 |
+| abort.rs rustc's | 91 of 8,920 | 60 of 8,935 (std 53, core 4, panic_abort 2, libc 1) |
+| eval/std.rs rustc's | 91 of 9,638 | 60 of 9,651 (std 53) |
+| eval/threads.rs rustc's | 92 of 9,368 | 61 of 9,383 (std 54) |
+| own-std, the 74 cases' rustc's | 7,185 | 4,922 |
+
+No case is all own. No equal row of slice 21's std compare was lost (6,809 -> 6,838). The closures' rows by crate and status:
+s22/census.txt; the files s22/{abort,stdrs,threadsrs}-s22.tsv. inline-keys --record: core +4.
+
+### Slice 23: libc's and panic_abort's units, the sixth merge (queue 600)
+
+On fdba9eb2d: slice 22 with 600c's b85f53a4b (29c) and 8a29ba9c4 (30c's committed part), 600g's 0d1385561 (27g with 600e's 23e) and
+575d6691a (28g), the host's 6b1c36984 (rust-host-1202c, H3-H4) and 600e's 5143a01d9 (24e); the journals by heading. 600c's
+8deb0161f and the main line's da66fe5a1 are one rule (codegen_mir's traversal order over every edge, then the blocks reached only
+through an unwind into a no-op pad left out); 600c's text is kept, da66fe5a1 superseded, its probes evidence (u2: 452 of 452; u3,
+_print_fmt's 4,917 callees: 4,897 equal, none of slice 22's equal rows lost).
+
+abort.rs' libc and panic_abort rows given units: libc and panic_abort export crates (lib_export over std's deps caches; panic_abort
+read only when DEPS_BACKTRACE names it, its bodies under -C panic=abort; its two `__rustc::` items mapped to their definitions),
+an extern "C" body's 16-byte pair return as `{ i64, i64 }` (codegen, the body marked :c-abi by build_run), libc's key list
+(CLOCK_MONOTONIC, {impl#86}::default). own's splice keeps a `__rustc::` symbol's define to its own crate's units (panic_abort's and
+panic_unwind's __rust_start_panic share the symbol).
+
+The measure (s23/go.sh): core (19:17), alloc and gimli 600c's by copy; object and rustc_demangle slice 22's copy; the rest here.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core, alloc | 937 of 937, 379 of 379 | 278 of 278, 28 of 28 |
+| rustc_demangle, gimli, addr2line, miniz_oxide, object, adler2, hashbrown | all | all |
+| libc, panic_abort | | 1 of 1, 2 of 2 |
+| std | 6,489 of 6,500 (s22 6,456 of 6,497; 3 differ, 8 refused) | 384 of 385 (find_frames differs) |
+
+| the refreshed tree | slice 22 | slice 23 |
+|---|---|---|
+| own defines | 10,070 | 10,108 |
+| abort.rs rustc's of 8,935 | 60 | 23 (std 19, core 4) |
+| eval/std.rs rustc's of 9,651 | 60 | 23 |
+| eval/threads.rs rustc's of 9,383 | 61 | 23 |
+| own-std, the 74 cases' rustc's | 4,922 | 2,220 |
+
+No case is all own. No equal row of slice 22's std compare was lost (6,838 -> 6,873). abort.rs' 23 rows: s23/abort-rustc-rows.tsv
+(concat_swizzle x4, gimli's line and endian_slice rows, core::mem::swap, find_frames, rust_eh_personality, core's fmt and
+assert_failed instances, type_id_eq, _mm_pause, libc's default). inline-keys --record: core +14.
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,

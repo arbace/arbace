@@ -1387,6 +1387,22 @@
     (and (or (nil? pb) (= pa pb))
          (every? (set (:autos (second a))) (:autos (second b))))))
 
+;; queue 600 H4: a struct's Unsize (the builtin impl for structs, simplified): Foo<.., [T; N], ..> to Foo<.., [T], ..>, the same
+;; struct whose type arguments are equal but one, an array that becomes a slice of its element (the struct's last field's
+;; type the only one to mention that parameter is not checked: the program would not have compiled otherwise)
+(defn- struct-tail-pos [a b]
+  (when (and (= :adt (first a)) (= :adt (first b)) (= (second a) (second b)) (= (count (nth a 2)) (count (nth b 2))))
+    (let [ps (map (fn [x y] [(shallow x) (shallow y)]) (nth a 2) (nth b 2))
+          ds (keep-indexed (fn [i [x y]] (when (not= x y) i)) ps)]
+      (when (= 1 (count ds))
+        (let [i (first ds) [x y] (nth ps i)]
+          (when (and (vector? x) (vector? y) (= :array (first x)) (= :slice (first y))) i))))))
+
+(defn- struct-tail-unsize? [a b] (boolean (struct-tail-pos a b)))
+
+(defn- struct-tail-unsize! [a b]
+  (let [i (struct-tail-pos a b)] (unify (second (shallow (nth (nth a 2) i))) (second (shallow (nth (nth b 2) i))))))
+
 (defn- coerce!
   "coerce: E (of type FROM) to TO, the adjustments recorded on E; false when neither coerces nor unifies. Never to any
   (NeverToAny, even to `!`), a reference from &mut reborrowed (Deref, Borrow: coerce_borrowed_pointer; & to & is the
@@ -1466,9 +1482,11 @@
            (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc" "core::ptr::unique::Unique" "core::ptr::non_null::NonNull"} (second f))
            (let [a (shallow (first (nth f 2))) b (shallow (first (nth t 2)))]
              (or (and (= :dyn (first b)) (not (tvar? a)) (or (not= :dyn (first a)) (dyn-upcast? a b)))
-                 (and (= :slice (first b)) (= :array (first a))))))
+                 (and (= :slice (first b)) (= :array (first a)))
+                 (struct-tail-unsize? a b))))
       (let [a (shallow (first (nth f 2))) b (shallow (first (nth t 2)))]
-        (when (= :slice (first b)) (unify (second a) (second b)))
+        (cond (= :slice (first b)) (unify (second a) (second b))
+              (= :adt (first b)) (struct-tail-unsize! a b))
         (adjust! e [["Pointer" to]]) true)
       ;; coercing into a type variable: sup(?T, FROM), the value generalized (its free regions fresh variables)
       (and (tvar? t) (= :ty (second t)) (not (tvar? f))) (bind! t (generalize f))
@@ -2369,6 +2387,18 @@
         :fn-once (unadjust! f)
         nil))))
 
+(defn- unify-written-args!
+  "queue 600 H4: a struct's or variant's path's written type arguments (`St4::<()> { .. }`, `Foo::<i32>(a, b)`; a variant's on
+  its own segment or on its enum's): instantiate_value_path's, the ADT's type parameters ARGS (regions apart) unified with them;
+  a written argument this typeck cannot lower, or that does not unify, left out"
+  [path args]
+  (when-let [ga (some (fn [seg] (seq (filter :ty (:args (:args seg))))) (reverse (take-last 2 (:segs path))))]
+    (let [vs (remove c/region? args)]
+      (when (= (count vs) (count ga))
+        (doseq [[v a] (map vector vs ga)]
+          (let [sn (snapshot)]
+            (when-not (try (unify v (body-ty (:ty a))) (catch Throwable _ false)) (rollback! sn))))))))
+
 (defn- struct-ty [e]
   (let [rd (if (:lang (:path e)) (when-let [p (c/lang (:ident (first (:segs (:path e)))))] [:ext p "Struct"]) (c/res-def (:path e)))
         ;; `Self { .. }` in an impl: the impl's self type's struct, at its arguments
@@ -2380,8 +2410,8 @@
       :self-adt (let [[_ [_ id args]] rd] [[:adt id args] id args])
       :ext (std-struct-ty (let [p (second rd)] (if (re-find #"\{constructor#\d+\}$" p) (c/path-parent p) p)))
       :local (let [[_ id k] rd d (c/def-of id)]
-               (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] [[:adt id args] id args])
-                     (= "Variant" k) (let [args (fresh-args (:parent d))] [[:adt (:parent d) args] id args])
+               (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] (unify-written-args! (:path e) args) [[:adt id args] id args])
+                     (= "Variant" k) (let [args (fresh-args (:parent d))] (unify-written-args! (:path e) args) [[:adt (:parent d) args] id args])
                      :else nil))
       nil)))
 
@@ -2892,7 +2922,7 @@
   [p expected env dbm]
   (let [ex (shallow expected)
         ;; peel references for non-reference patterns (match ergonomics)
-        [ex dbm] (if (and (#{:tuple :struct :tuple-struct :lit :path :range :slice} (:kind p)) (= :ref (first ex)))
+        [ex dbm] (if (and (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
                    (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
                    [ex dbm])]
     (when (and *extra* (:hir-id p))
@@ -2986,12 +3016,20 @@
                           :else id)
                 adt (or (:adt (c/def-of vid)) vid)
                 args (if (and (= :adt (first ex)) (= adt (second ex))) (nth ex 2) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
+                ;; queue 600 H4: the path's written type arguments (`let Foo::<i32>(a, b) = Default::default()`, issue-22546.rs)
+                _ (unify-written-args! (:path p) args)
                 fs (adt-fields vid args)]
             (case (:kind p)
               :tuple-struct (doseq [[sp [_ t]] (map vector (:pats p) fs)] (check-pat sp t env dbm))
               :struct (let [m (into {} fs)] (doseq [f (:fields p)] (check-pat (:pat f) (get m (:ident f) [:unknown]) env dbm)))
               nil))))
       :or (doseq [sp (:pats p)] (check-pat sp ex env dbm))
+      ;; queue 600 H5: check_pat_box: `box P` of a Box<T, A>, P against T (`let box ref _x = Box::new(..)`, lifetimes/
+      ;; rvalue-lifetime-drop-timing.rs: _x was left `{?}`); of another type a fresh variable, as before
+      :box (let [inner (if (and (= :adt (first ex)) (= "alloc::boxed::Box" (second ex)) (seq (nth ex 2 nil)))
+                         (first (nth ex 2))
+                         (fresh :ty))]
+             (check-pat (:pat p) inner env dbm))
       ;; a slice pattern: each element the array's or slice's element type, a rest binding (`r @ ..`) the subslice
       :slice (let [[ex dbm] (if (= :ref (first ex))
                                (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
@@ -3000,7 +3038,15 @@
                (doseq [sp (:pats p)]
                  (cond (= :rest (:kind sp)) nil
                        (and (= :binding (:kind sp)) (= :rest (:kind (:sub sp))))
-                       (check-pat (dissoc sp :sub) (if (= :slice (first ex)) ex [:slice elt]) env dbm)
+                       ;; queue 600 H4: of an array, the rest an array of the elements left (check_pat_slice's `[T; len -
+                       ;; min_len]`: vec-tail-matching.rs's `[ref first, ref tail @ ..]` of a [Foo; 3], tail a &[Foo; 2])
+                       (check-pat (dissoc sp :sub)
+                                  (cond (= :slice (first ex)) ex
+                                        (and (= :array (first ex)) (vector? (nth ex 2 nil)) (= :cval (first (nth ex 2))))
+                                        (let [n (parse-long (str (second (nth ex 2)))) k (count (remove #(or (= :rest (:kind %)) (= :rest (:kind (:sub %)))) (:pats p)))]
+                                          (if (and n (>= n k)) [:array elt [:cval (str (- n k))]] [:slice elt]))
+                                        :else [:slice elt])
+                                  env dbm)
                        :else (check-pat sp elt env dbm))))
       nil)))
 
@@ -3110,7 +3156,15 @@
                 (and (= :ptr (first f)) (= :ptr (first t)) (second f) (not (second t)))
                 (and (= :ref (first f)) (= :ref (first t)) (nth f 2) (not (nth t 2)))
                 ;; RF13d: &[T; N] to &[T] (an unsizing coercion: `self as &[T]` in the array's Index impl)
-                (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3))))))
+                (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))))
+                ;; queue 600 H4: every reference to a reference of the same mutability or less (check_cast tries the coercion
+                ;; first for every cast, try_coercion_cast): a deref coercion (`&call_it(..) as &str` of a `&String`,
+                ;; box-fnonce.rs), an unsizing one (`&tmp as &dyn Debug`, thread-local-static-reference-70673.rs), a reborrow
+                (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2))))
+                ;; queue 600 H4: Box (Rc, Arc) of a struct whose unsized tail goes from [T; N] to [T] (CoerceUnsized through
+                ;; the struct's Unsize: `Rc::new(Foo([1u8, 2, 3])) as Rc<Foo<[u8]>>`, arbitrary_self_types_unsized_struct.rs)
+                (and (= :adt (first f)) (= :adt (first t)) (= (second f) (second t)) (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc"} (second f))
+                     (struct-tail-unsize? (shallow (first (nth f 2))) (shallow (first (nth t 2))))))
         (let [sn (snapshot)] (when-not (coerce! x from to) (rollback! sn)))))))
 
 (defn- fix-scalar-builtins!
