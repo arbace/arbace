@@ -45,22 +45,24 @@
 (defn- from-object
   "The Java object x (an interpreter's argument) as the Go value of descriptor d."
   [d x]
-  (cond (t/prim? d) (list 'assert (m/go-type :lang d)
+  (cond (t/prim? d) (list 'assert (m/go-type dyn/*pkg* d)
                           (list 'dynUnbox (symbol (str "jrt/Prim_" (t/prim-desc->name d))) x))
         (= d "Ljava/lang/Object;") x
-        :else (list (list 'inst 'jrt/As (m/go-type :lang d)) x)))
+        :else (list (list 'inst 'jrt/As (m/go-type dyn/*pkg* d)) x)))
 
 (defn- sub-forms
   "dynCfNew_G, dynCfCtors_G, dynCfSupers_G of class n."
   [n]
   (let [g (sub-name n)
         recv (list '* (symbol g))]
-    (binding [c/*f* {:pkg :lang}]
-      [(list 'go/func (symbol (str "dynCfNew_" g)) (with-meta [(tag 'dc '(* DynClass)) (tag 'f '(slice any))] {:tag 'any})
+    (binding [c/*f* {:pkg dyn/*pkg*}]
+      [(list 'go/func (symbol (str "dynCfNew_" g)) (with-meta [(tag 'dc (list '* (if (= dyn/*pkg* :lang) 'DynClass 'lang/DynClass))) (tag 'f '(slice any))] {:tag 'any})
              (if (or (m/hand-written? n) (m/trivial-init? n))
                '(do)
-               (list (m/class-sym :lang n "_Init")))
-             (list 'let ['t (list 'addr (list 'lit (symbol g) :dynCore '(lit dynCore :D dc :F f)))]
+               (list (m/class-sym dyn/*pkg* n "_Init")))
+             (list 'let ['t (list 'addr (if (= dyn/*pkg* :lang)
+                                          (list 'lit (symbol g) :dynCore '(lit dynCore :D dc :F f))
+                                          (list 'lit (symbol g) :DynCore '(lit jpdyn/DynCore :D dc :F f))))]
                    '(set! (.-Self t) t)
                    ;; the header's dynamic flag (jrt.MarkDynamic: the nominal checks)
                    '(.MarkDynamic t)
@@ -92,7 +94,7 @@
                                 pn (map-indexed (fn [i p] (from-object p (list 'aget 'args i))) ps)
                                 call (case (:kind impl)
                                        (:class :jrt-impl) (apply list (symbol (str ".Impl_" base)) 't 't pn)
-                                       :default (apply list (m/class-sym :lang (:owner impl) (str "_" base)) 't pn)
+                                       :default (apply list (m/class-sym dyn/*pkg* (:owner impl) (str "_" base)) 't pn)
                                        :promoted (apply list (symbol (str "." base)) (list (symbol (str ".-" (m/go-name n))) 't) pn)
                                        nil)]
                           :when call]
@@ -174,7 +176,7 @@
                         (map string (func [any (slice any)] [any]))]
              (apply list 'switch 'c
                     (for [p cs :let [g (sub-name p)]]
-                      (list 'case [(m/class-sym :lang p "_class")]
+                      (list 'case [(m/class-sym dyn/*pkg* p "_class")]
                             (list 'return (symbol (str "dynCfNew_" g)) (symbol (str "dynCfCtors_" g))
                                   (symbol (str "dynCfSupers_" g))))))
              '(return nil nil nil))
@@ -192,7 +194,7 @@ or protected constructor; the no-argument constructor public or protected) or c 
                           :let [g (sub-name p)
                                 body (serial-init-body p)]
                           :when body]
-                      (list 'case [(m/class-sym :lang p "_class")]
+                      (list 'case [(m/class-sym dyn/*pkg* p "_class")]
                             (list 'return (list* 'fn [(tag 'o 'any)] body)))))
              '(return nil))
        (list 'go/func 'cfFieldsFor
@@ -201,15 +203,86 @@ superclasses, by name (nil: c has no DynSub type).\n"
              (with-meta [(tag 'c '(* jrt/Class))] {:tag '(map string (func [any bool any] [any]))})
              (apply list 'switch 'c
                     (for [p cs :let [g (sub-name p)]]
-                      (list 'case [(m/class-sym :lang p "_class")]
+                      (list 'case [(m/class-sym dyn/*pkg* p "_class")]
                             (list 'return (symbol (str "dynCfFields_" g))))))
              '(return nil))])))
 
+(defn cf-entry
+  "A split program's shard (arbace.j2g.dyn/shard-forms) of superclass n of the world: [the forms of sub-forms and
+  of n's deserialization, the DynSubEntry fields naming them], in package dyn/*pkg*."
+  [n]
+  (let [g (sub-name n)
+        body (serial-init-body n)]
+    [(vec (sub-forms n))
+     (concat [:CfNew (symbol (str "dynCfNew_" g)) :CfCtors (symbol (str "dynCfCtors_" g))
+              :CfSupers (symbol (str "dynCfSupers_" g)) :CfFields (symbol (str "dynCfFields_" g))]
+             (when body [:CfSerial (list* 'fn [(tag 'o 'any)] body)]))]))
+
+(defn- split-subs-forms
+  "cfSubFor, cfSerialFor and cfFieldsFor of a split program: the registry's (DynSubRegister: the shards')."
+  []
+  ['(go/func cfSubFor
+      "cfSubFor: the allocation, constructors and implementations of superclass c of the world
+(nil: c has no DynSub type), from the split program's registry.\n"
+      [^{:tag (* jrt/Class)} c]
+      :results [(func [(* DynClass) (slice any)] [any]) (map string (func [any (slice any)]))
+                (map string (func [any (slice any)] [any]))]
+      (let [e (aget dynSubs c)]
+        (when (or (== e nil) (== (.-CfNew e) nil)) (return nil nil nil))
+        (return (.-CfNew e) (.-CfCtors e) (.-CfSupers e))))
+   '(go/func cfSerialFor
+      "cfSerialFor: what the constructor for deserialization runs on a DynSub object of superclass c of the
+world (JCS167), from the split program's registry (nil: none, or c has no DynSub type).\n"
+      ^{:tag (func [any])} [^{:tag (* jrt/Class)} c]
+      (let [e (aget dynSubs c)]
+        (when (== e nil) (return nil))
+        (.-CfSerial e)))
+   '(go/func cfFieldsFor
+      "cfFieldsFor: the protected instance fields of superclass c of the world and its superclasses, by name,
+from the split program's registry (nil: c has no DynSub type).\n"
+      ^{:tag (map string (func [any bool any] [any]))} [^{:tag (* jrt/Class)} c]
+      (let [e (aget dynSubs c)]
+        (when (== e nil) (return nil))
+        (.-CfFields e)))])
+
+(def ^:private split-define-class
+  "defineClass's last statements in a split program: the class marked for DynP first (dyn's dynDefine)."
+  {'(let [c (jrt/DefineDynamic info)]
+      (set! (.-Cls dc) c)
+      (set! (.-IsInstance info) (fn ^bool [^any x] (cfIsInstance c x)))
+      (set! (.-CfNew dc) nw)
+      (set! (.-Dyn (.Info c)) dc)
+      c)
+   '(let [c (dynDefine dc info)]
+      (set! (.-Cls dc) c)
+      (set! (.-IsInstance info) (fn ^bool [^any x] (cfIsInstance c x)))
+      (set! (.-CfNew dc) nw)
+      (set! (.-Dyn (.Info c)) dc)
+      c)})
+
+(defn- subst
+  "Form f with each subform equal to a key of m replaced by its value (metadata kept)."
+  [f m]
+  (if-let [[_ r] (find m f)]
+    r
+    (cond (seq? f) (with-meta (apply list (map #(subst % m) f)) (meta f))
+          (vector? f) (with-meta (mapv #(subst % m) f) (meta f))
+          :else f)))
+
+(declare forms*)
+
 (defn forms
-  "The forms of j2g_cf.go (package arbace/lang)."
+  "The forms of j2g_cf.go (package arbace/lang); a split program's (names/split?) with the superclasses' parts in
+  the shards of arbace/jpdyn (cf-entry), found through the registry."
+  [T]
+  (if (nm/split?)
+    (concat (split-subs-forms) (map #(subst % split-define-class) (forms* T)))
+    (concat (subs-forms T) (forms* T))))
+
+(defn- forms*
+  "j2g_cf.go's forms after the superclasses' (subs-forms)."
   [T]
   (concat
-  (subs-forms T)
   [(list 'j2g/comment "---- the Java forms at the REPL: Compiler$CFGo's natives (doc/go/CLASSFORMS-REPL.md)")
    '(go/func cfIsInstance
       "cfIsInstance: whether x's class is c or a subclass of c (an interpreted class's objects: Dyn,

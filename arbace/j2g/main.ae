@@ -89,6 +89,18 @@
                        the same (A8b) for a directory of class files, a binary jar on javac's
                        class path alone (bin/java-project's outside.args), after the platform
                        and earlier ones (repeatable); report.edn's :outside lists the classes
+    --split on|off|auto
+                       with --program, the program's own classes (nm/own-class?) in a Go package of
+                       their own, arbace/jp, with the generated arbace/jpdyn and its shards for the
+                       objects of classes made at run time (J2G-SPEC §4.2, §5.12, \"As built: the
+                       program's packages\"): on, off, or auto (the default; J2G_SPLIT the same
+                       values): on when their Java forms exceed split-threshold bytes
+                       (J2G_SPLIT_BYTES), else off, the output byte for byte the unsplit one
+    --split-pkg-bytes N
+                       a split program's classes over several packages, jp_1 ... jp_N, along the class
+                       graph's strongly connected components, each at most N bytes of Java forms but a
+                       component bigger alone (J2G-SPEC §4.2, \"As built: stage (c)\"; J2G_SPLIT_PKG_BYTES the
+                       same; default 4 MiB); forms within N stay in one package, jp, stage (b)'s output
     --analyze-only     the world loaded and analyzed (w/load-world), nothing reached,
                        translated or written but DIR/report.edn: :analyze-only true, :files,
                        :classes (analyzed), :analysis-failures (as a translation's report has
@@ -116,6 +128,7 @@
             [arbace.j2g.fromfn :as fromfn]
             [arbace.j2g.checks :as chk]
             [arbace.j2g.embed :as embed]
+            [arbace.j2g.split :as split]
             [arbace.j2g.edge :as edge]
             [arbace.j2g.outside :as outside]
             [arbace.j2g.zlib :as zlib]
@@ -200,6 +213,13 @@
       "--jvm-reflection" (recur more (assoc opts :jvm-reflection true))
       "--analyze-only" (recur more (assoc opts :analyze-only true))
       "--own-roots" (recur (rest more) (assoc opts :own-roots (keyword (first more))))
+      ;; a program's own classes in packages of their own (split-program): on, off, or auto (by size)
+      "--split" (let [v (first more)]
+                  (when-not (#{"on" "off" "auto"} v)
+                    (throw (ex-info (str "j2g: --split on|off|auto, not " (pr-str v)) {})))
+                  (recur (rest more) (assoc opts :split (keyword v))))
+      ;; the budget of a package of a split program's classes (stage (c), arbace.j2g.split)
+      "--split-pkg-bytes" (recur (rest more) (assoc opts :split-pkg-bytes (Long/parseLong (first more))))
       "--provides" (recur (rest more) (assoc opts :provides (first more)))
       ;; declarations outside the world (A8, A8b; arbace.j2g.outside): the platform's modules but
       ;; java.base, then class directories (a binary jar unpacked) named by their origin
@@ -361,6 +381,27 @@
   (let [[h nm params & body] f]
     (apply list h nm params (remove #(mentions? % own-re) body))))
 
+(def split-frames-file "jrt's file of isEvalInternal, the frames stack traces leave out." "throwable.ae")
+
+(defn split-frames
+  "jrt's forms of split-frames-file with isEvalInternal's frames of lang's Dyn (arbace/lang.(*DynSub_...) joined by a
+  split program's, arbace/jpdyn's and its shards' (J2G-SPEC §5.12): the frames of the dispatch of objects of
+  classes made at run time stay out of stack traces. Throws when the form is not found (jrt changed)."
+  [forms]
+  (let [mark '(strings/HasPrefix fn "arbace/lang.(*DynSub_")
+        found (atom false)
+        w (fn w [f]
+            (cond (and (seq? f) (= 'or (first f)) (some #(= mark %) f))
+                  (do (reset! found true)
+                      (with-meta (apply list (concat f ['(strings/HasPrefix fn "arbace/jpdyn")])) (meta f)))
+                  (seq? f) (with-meta (apply list (map w f)) (meta f))
+                  (vector? f) (with-meta (mapv w f) (meta f))
+                  :else f))
+        out (doall (map w forms))]
+    (when-not @found
+      (throw (ex-info (str "j2g: a split program: no " (pr-str mark) " in jrt's " split-frames-file) {})))
+    out))
+
 (defn filter-standins* [forms gs]
   (if (empty? gs)
     forms
@@ -484,9 +525,10 @@
   [entry entry-args properties & [packages]]
   (let [internal (str/replace (or entry "arbace.lang.Main") "." "/")
         pkg (nm/pkg-of internal)
-        _ (when-not (= :lang pkg)
+        _ (when-not (or (= :lang pkg) (nm/program-pkg? pkg))
             (throw (ex-info (str "j2g: --entry " entry ": not a class of the program's Java forms") {})))
-        call (symbol "lang" (nm/static-method-name (nm/go-class-name internal) "main" "([Ljava/lang/String;)V"))
+        ;; in lang, or a split program's package (arbace/jp)
+        call (symbol (nm/pkg-name pkg) (nm/static-method-name (nm/go-class-name internal) "main" "([Ljava/lang/String;)V"))
         n (count entry-args)]
     (apply list
      (concat
@@ -524,11 +566,20 @@
   ([K V] pairs, j2g --property) are set after arbace.version, then the packages the jars define
   (package-forms of packages, j2g --package-manifest)."
   [gotable? & [entry entry-args properties packages]]
-  [(list 'go/file "main.go" :imports (vec (concat '[[embed "embed"] [fs "io/fs"] [os "os"] [jrt "arbace/jrt"] [lang "arbace/lang"]]
+  [(list 'go/file "main.go" :imports (vec (concat '[[embed "embed"] [fs "io/fs"] [os "os"] [jrt "arbace/jrt"]]
+                                                 ;; lang by name, but blank when the entry is a split program's (its
+                                                 ;; package's main is called, lang's is not)
+                                                 [[(if (and entry (nm/program-pkg? (nm/pkg-of (str/replace entry "." "/")))) '_ 'lang)
+                                                   "arbace/lang"]]
                                                  (when gotable? '[[_ "arbace/gotable"]])
                                                  ;; the compiled namespaces' packages, for their classes' registration (S6)
                                                  (for [p (sort (distinct (vals @nm/compiled-packages)))]
-                                                   ['_ (nm/pkg-path (keyword p))]))))
+                                                   ['_ (nm/pkg-path (keyword p))])
+                                                 ;; a split program's packages (J2G-SPEC §4.2): the entry's by name, the
+                                                 ;; others for their registration
+                                                 (let [ep (when entry (nm/pkg-of (str/replace entry "." "/")))]
+                                                   (for [p (sort-by name @nm/program-pkgs)]
+                                                     [(if (= p ep) (symbol (nm/pkg-name p)) '_) (nm/pkg-path p)])))))
    '(go/var ^{:go/embed ["res"] :tag embed/FS
               :doc "resources are the namespaces' sources RT.load reads (EVAL-NOTES.md, \"Loading\").\n"}
       resources)
@@ -649,6 +700,76 @@
             (and (:program opts) (>= n-classes stream-min-classes)))
       (if (seq w) (Long/parseLong w) default-window))))
 
+(def split-threshold
+  "The Java forms bytes of a program's own classes over which j2g splits it by default (split-program!): 8 MiB.
+  Every sample of test/programs, the test build's fixtures, Java's compiled level's shards and diffcheck's corpora
+  are far below it (and the shipped and gate builds have no own classes), so their output is the unsplit one; the
+  Ghidra demo's SleighCompile, 28.7 MB of forms, is above it."
+  (* 8 1024 1024))
+
+(defn- split-mode
+  "The run's split mode: --split, else J2G_SPLIT (on, off or auto), else auto."
+  [opts]
+  (let [v (or (:split opts) (some-> (System/getenv "J2G_SPLIT") not-empty keyword) :auto)]
+    (when-not (#{:on :off :auto} v)
+      (throw (ex-info (str "j2g: J2G_SPLIT is on, off or auto, not " (name v)) {})))
+    v))
+
+(defn- split-pkg-bytes
+  "The budget of a package of a split program's classes (stage (c)): --split-pkg-bytes, else J2G_SPLIT_PKG_BYTES, else
+  split/default-pkg-bytes (4 MiB of Java forms)."
+  [opts]
+  (or (:split-pkg-bytes opts)
+      (some-> (System/getenv "J2G_SPLIT_PKG_BYTES") not-empty Long/parseLong)
+      split/default-pkg-bytes))
+
+(defn split-program!
+  "A --program's own classes (nm/own-class? in package lang) in Go packages of their own when the split is on
+  (split-mode: on, or auto and their Java forms over split-threshold bytes, J2G_SPLIT_BYTES): arbace/jp when their
+  forms fit in one package's budget (split-pkg-bytes), else (stage (c), arbace.j2g.split) the class graph's strongly
+  connected components packed into arbace/jp_1 ... jp_N, each package importing only lower ones (one package in all:
+  jp). names' program-packages filled (each top-level class's package) and program-pkgs with them, arbace/jpdyn and
+  dyn's shards (arbace/jpdyn_N) when the world has Dyn (J2G-SPEC §4.2, §5.12, \"As built: the program's packages\",
+  \"As built: stage (c)\"); else both left empty and nothing changes. In m/*w* with :T; reached the reach's methods.
+  Returns the decision for report.edn: {:mode :bytes :threshold :split :classes :packages :pkg-bytes}, with stage (c)'s
+  :graph (split/plan's report) and, for the checks after the translation, ::plan (split/plan's) and ::graph."
+  [opts world T reached]
+  (reset! nm/program-packages {})
+  (reset! nm/program-pkgs #{})
+  (let [own (sort (distinct (for [n T :when (and (nm/own-class? n) (= :lang (nm/pkg-of n)))] (top-of n))))
+        size (memoize (fn [f] (.length (io/file f))))
+        bytes (reduce + 0 (for [f (distinct (keep #(get (:source-of world) %) own))] (size f)))
+        mode (split-mode opts)
+        thr (if-let [e (not-empty (System/getenv "J2G_SPLIT_BYTES"))] (Long/parseLong e) split-threshold)
+        budget (split-pkg-bytes opts)
+        on (boolean (and (:program opts) (seq own)
+                         (case mode :on true :off false :auto (> bytes thr))))
+        ;; stage (c): the graph and its packing only when the forms exceed one package's budget
+        t0 (System/nanoTime)
+        g (when (and on (> bytes budget))
+            (split/class-graph {:tops own :T T :reached reached :file-of #(get (:source-of world) %) :size size
+                                :jobs (m/jobs)}))
+        plan (when g (split/plan g budget))]
+    (when on
+      (reset! nm/program-packages (if plan (:packages plan) (into {} (for [tp own] [tp "jp"]))))
+      (reset! nm/program-pkgs (into #{} (map keyword (vals @nm/program-packages))))
+      (when (dyn/enabled?)
+        (swap! nm/program-pkgs into (cons dyn/jpdyn-pkg (map first (dyn/shards T))))))
+    (when plan
+      (let [r (:report plan)]
+        (println (str "j2g: split: the class graph: " (:nodes r) " nodes, " (:edges r) " edges, " (:components r)
+                      " components, the largest " (:nodes (:largest r)) " nodes (" (:bytes (:largest r)) " bytes, "
+                      (:first (:largest r)) "); " (count (:by-package r)) " packages of at most " budget " bytes ("
+                      (secs t0) " s)"))
+        (doseq [c (:warned r)]
+          (println (str "j2g: warning: split: the component of " (:first c) " (" (:nodes c) " nodes, " (:bytes c)
+                        " bytes of Java forms) would make an object of about " (* split/object-per-forms-byte (:bytes c))
+                        " bytes, near Go's 4 GiB")))))
+    (cond-> {:mode mode :bytes bytes :threshold thr :split on :classes (count own)
+             :packages (vec (sort (map name @nm/program-pkgs)))}
+      on (assoc :pkg-bytes budget)
+      plan (assoc :graph (:report plan) ::plan plan ::graph g))))
+
 (defn- generated-file?
   "Is fname a file j2g's later steps write (the package files: j2g_classes.go, j2g_strings.go
   ...), which the streamed run never writes early?"
@@ -662,7 +783,7 @@
   (out/file-text, the renames so far: a class's literals are named once it is merged), the texts
   in parallel, and drops its forms from files. done holds [pkg fname stem] of each file
   written, names the Go names each declares ([[pkg kind] fname], checks/collisions')."
-  [ns file-of files gen-dir done names]
+  [ns file-of files gen-dir done names & [imports]]
   (let [last-of (reduce (fn [acc [i n]] (assoc acc (file-of n) i)) {} (map-indexed vector ns))
         ;; the files in the order of their last class
         pending (atom (vec (sort-by #(get last-of %) (remove (fn [[_ fname]] (generated-file? fname)) (keys last-of)))))]
@@ -677,11 +798,13 @@
           (let [out (binding [out/*renames* renames]
                       (m/par-mapv (m/jobs)
                                   (fn [[[pkg fname] forms]]
-                                    [(out/file-text pkg fname forms) (mapv (fn [x] [[pkg x] fname]) (chk/declared-names forms))])
+                                    [(out/file-text pkg fname forms) (mapv (fn [x] [[pkg x] fname]) (chk/declared-names forms))
+                                     (when imports (out/file-imports pkg forms))])
                                   to-write
                                   ;; the files of most declarations first
                                   (sort-by #(- (count (second (nth to-write %)))) (range (count to-write)))))]
-            (doseq [[[[pkg fname]] [text nms]] (map vector to-write out)]
+            (doseq [[[[pkg fname]] [text nms imps]] (map vector to-write out)]
+              (when imports (swap! imports (fn [m] (reduce #(update-in %1 [pkg %2] (fnil conj []) fname) m imps))))
               (let [stem (subs fname 0 (- (count fname) 3))]
                 (write! (str gen-dir "/go/arbace/" (nm/pkg-name pkg) "/" stem ".ae") text)
                 (swap! done conj [pkg fname stem])
@@ -781,7 +904,8 @@
                     :else (pr-str v)))]
     (str "{" (str/join ",\n " (for [[k v] report
                                      ;; :outside only with declarations outside the world (A8)
-                                     :when (not (and (= k :outside) (nil? v)))]
+                                     ;; :split only for a split program
+                                     :when (not (and (#{:outside :split} k) (nil? v)))]
                                  (str (pr-str k) " " (val-str v)))) "}\n")))
 
 (defn- world-scan
@@ -1374,6 +1498,11 @@
                        ;; for deserialization of these alone, whose constructors RTA reached)
                        :inst (:inst res))
             wst (assoc wst :subclass-index (m/make-subclass-index wst))
+            ;; a big program's own classes in packages of their own (J2G-SPEC §4.2): decided before any name by package
+            split (binding [m/*w* wst] (split-program! opts world T (:reached res)))
+            _ (when (:split split)
+                (println (str "j2g: split: the program's " (:classes split) " classes (" (:bytes split) " bytes of Java forms, "
+                              (name (:mode split)) ") in " (str/join ", " (:packages split)))))
             ;; the world's Go names by package: a cut class whose name one of them has is named Cut_... (m/go-name)
             wst (assoc wst :taken-go-names (m/taken-go-names wst))
             ;; built once here rather than by the first threads of the translation to ask
@@ -1388,7 +1517,12 @@
             cuts (atom #{})
             ;; the Go packages: jrt, lang, and the compiled namespaces' (S6, SA142)
             T-by-pkg (group-by m/pkg T)
-            pkgs (vec (concat [:jrt :lang] (sort (filter nm/compiled-pkg? (keys T-by-pkg)))))
+            pkgs (vec (concat [:jrt :lang] (sort (filter nm/compiled-pkg? (keys T-by-pkg)))
+                              ;; a split program's (J2G-SPEC §4.2): arbace/jp, arbace/jpdyn and its shards
+                              (sort-by name @nm/program-pkgs)))
+            shards (binding [m/*w* wst] (when (and (nm/split?) (dyn/enabled?)) (dyn/shards T)))
+            ;; a split program: each generated file's imports, for the import cycle check
+            imports (when (nm/split?) (atom {}))
             pkgstates (into {} (for [p pkgs] [p {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts cuts
                                                  :frames (atom [])}]))
             files (atom {})   ; [pkg go-file] -> forms
@@ -1426,30 +1560,41 @@
                                        pkgstates files errors
                                        (when window
                                          {:window window
-                                          :on-merged (streamer ns file-of files gen-dir streamed streamed-names)}))))
+                                          :on-merged (streamer ns file-of files gen-dir streamed streamed-names imports)}))))
           (lap :classes)
           (mem! "classes")
           ;; the type of the objects of classes made at run time (J2G-SPEC §5.12)
           (when (dyn/enabled?)
             (binding [c/*pkgstate* (get pkgstates :lang)]
-              (swap! files assoc [:lang "j2g_dyn.go"] (vec (dyn/forms T)))))
+              (swap! files assoc [:lang "j2g_dyn.go"] (vec (dyn/forms T))))
+            ;; a split program: the program interfaces' Dyn (arbace/jpdyn) and the proxies' shards (J2G-SPEC §5.12)
+            (when (nm/split?)
+              (binding [c/*pkgstate* (get pkgstates dyn/jpdyn-pkg)]
+                (swap! files assoc [dyn/jpdyn-pkg "j2g_dyn.go"] (vec (dyn/jpdyn-forms T))))
+              (doseq [[pkg cs] shards]
+                (binding [c/*pkgstate* (get pkgstates pkg)]
+                  (swap! files assoc [pkg "j2g_dynsub.go"]
+                         (vec (dyn/shard-forms T pkg cs (when (dyncf/enabled?) dyncf/cf-entry))))))))
           ;; the Java forms' host at the REPL (doc/go/CLASSFORMS-REPL.md)
           (when (and (dyn/enabled?) (dyncf/enabled?))
             (binding [c/*pkgstate* (get pkgstates :lang)]
               (swap! files assoc [:lang "j2g_cf.go"] (vec (dyncf/forms T)))))
           (lap :dyn)
           ;; FromFn of the functional interfaces (J2G-SPEC §7.11), their adapters with the lambdas'
+          ;; (a split program's own functional interfaces in their package: lang's Go cannot name them)
           (let [fis (filter #(contains? T %) (fromfn/fis T))]
-            (when (seq fis)
-              (swap! (:lambdas (get pkgstates :lang)) into fis)
-              (swap! files assoc [:lang "j2g_fromfn.go"] (vec (fromfn/forms fis)))))
+            (doseq [[pkg pfis] (sort-by #(name (key %)) (group-by #(if (nm/program-pkg? (m/pkg %)) (m/pkg %) :lang) fis))]
+              (swap! (:lambdas (get pkgstates pkg)) into pfis)
+              (binding [fromfn/*pkg* pkg]
+                (swap! files assoc [pkg "j2g_fromfn.go"] (vec (fromfn/forms pfis))))))
           (lap :fromfn)
           ;; adapters of the functional interfaces lambdas target (in the interface's package)
           (loop [done #{}]
             (let [todo (doall (distinct (remove done (for [[pkg ps] pkgstates fi @(:lambdas ps)] fi))))]
               (when (seq todo)
                 (doseq [fi todo]
-                  (let [pkg (m/pkg (if (vector? fi) (first fi) fi))]
+                  ;; with markers, the highest package of the interface and its markers (stage (c), names/adapter-pkg)
+                  (let [pkg (nm/adapter-pkg (if (vector? fi) fi [fi]))]
                     (binding [c/*pkgstate* (get pkgstates pkg)]
                       (swap! files update [pkg "j2g_lambdas.go"] (fnil into []) (out/adapter-forms pkg fi)))))
                 (recur (into done todo)))))
@@ -1526,6 +1671,63 @@
                 _ (doseq [c collisions]
                     (swap! errors conj [(str "Go name " (:name c)) (str "declared more than once in " (name (:pkg c)) ": " (str/join ", " (:sources c)))])
                     (println (str "j2g: error: Go name " (:name c) " declared more than once in package " (name (:pkg c)) ": " (str/join ", " (:sources c)))))
+                ;; a split program: every package of it written (main.go imports them all), and no import cycle among the
+                ;; packages (J2G-SPEC §4.2)
+                _ (when imports
+                    (let [have (into (set (map first (keys @files))) (map first @streamed))]
+                      (doseq [p (sort-by name @nm/program-pkgs) :when (not (contains? have p))]
+                        (swap! errors conj [(str "package " (name p)) "a split program's package with no file"])
+                        (println (str "j2g: error: the split program's package " (nm/pkg-path p) " has no file")))))
+                _ (when imports
+                    (doseq [[[pkg fname] forms] @files]
+                      (swap! imports (fn [m] (reduce #(update-in %1 [pkg %2] (fnil conj []) fname) m (out/file-imports pkg forms)))))
+                    (doseq [cyc (chk/import-cycles @imports)
+                            :let [text (str/join " -> " (for [[a b f] cyc] (str (name a) " imports " (name b) " (" f ")")))]]
+                      (swap! errors conj ["import cycle" text])
+                      (println (str "j2g: error: import cycle: " text))))
+                ;; stage (c), several packages of the program's classes: every import between them explained by the
+                ;; class graph (an error with J2G_SPLIT_CHECK=1, else a report line), and none of a compiled namespace's
+                ;; package nor of the graph's to a compiled namespace's class (J2G-SPLIT-SCC §1.3, §4, Q8: errors)
+                unexplained (when-let [plan (let [p (::plan split)] (when (> (count (:pkg-nodes p)) 1) p))]
+                              (let [g (::graph split)
+                                    class-pkgs (set (keys (:pkg-nodes plan)))
+                                    file-node (into {} (for [[nd ts] (:tops g) t ts
+                                                             :let [pkg (nm/pkg-of t)]]
+                                                         [[pkg (out/go-file-name pkg (source-top world pkg t))] nd]))
+                                    reach (:reach plan)
+                                    node-reach (fn [nds] (into #{} (mapcat #(get reach %)) nds))
+                                    ;; a package's generated files: its nodes' reach, and its lambda adapters' classes'
+                                    gen-reach (merge-with into
+                                                          (into {} (for [[p nds] (:pkg-nodes plan)] [p (node-reach nds)]))
+                                                          (apply merge-with into
+                                                                 (for [[_ ps] pkgstates k @(:lambdas ps) :when (vector? k)]
+                                                                   {(nm/adapter-pkg k)
+                                                                    (node-reach (keep #(get (:node-of g) (top-of %)) k))})))
+                                    un (chk/unexplained-imports @imports class-pkgs
+                                                                (fn [p f] (if-let [nd (get file-node [p f])]
+                                                                            (get reach nd)
+                                                                            (get gen-reach p #{}))))
+                                    ;; the first name a file of forms writes of the imported package, when its forms are here
+                                    named (fn [p q f] (some #(when (and (symbol? %) (= (name q) (namespace %))) %)
+                                                            (tree-seq coll? seq (get @files [p f]))))
+                                    strict (= "1" (System/getenv "J2G_SPLIT_CHECK"))]
+                                (doseq [[p q f] un
+                                        :let [x (named p q f)
+                                              text (str (name p) "'s " f " imports " (name q) (when x (str " (" x ")"))
+                                                        ", which the class graph does not explain")]]
+                                  (when strict (swap! errors conj ["unexplained import" text]))
+                                  (println (str "j2g: " (if strict "error" "warning") ": split: " text)))
+                                (doseq [[p q f] (chk/compiled-imports @imports (set (map keyword (vals @nm/compiled-packages))) class-pkgs)
+                                        :let [text (str "the compiled namespace's package " (name p) " imports " (name q) " (" f
+                                                        "): not designed with several packages of the program's classes")]]
+                                  (swap! errors conj ["split" text])
+                                  (println (str "j2g: error: split: " text)))
+                                (doseq [[nd cs] (:compiled g)
+                                        :let [text (str "the program's " nd " names the compiled namespaces' " (str/join ", " (take 5 cs))
+                                                        ": not designed with several packages of the program's classes")]]
+                                  (swap! errors conj ["split" text])
+                                  (println (str "j2g: error: split: " text)))
+                                (vec (for [[p q f] un] [(name p) (name q) f]))))
                 pp-overrides (chk/package-private-overrides T)
                 _ (lap :overrides)
                 _ (doseq [o pp-overrides]
@@ -1557,6 +1759,8 @@
                              ;; the program's metadata, its roots (J2G-SPEC §4.1)
                              :metadata (when mr (meta-report (:program-meta opts) (:sites mr) (:absent mr)))
                              :variants (:variants world)
+                             ;; a split program's packages (J2G-SPEC §4.2; none when not split)
+                             :split (when (:split split) (cond-> (dissoc split ::plan ::graph) unexplained (assoc :unexplained unexplained)))
                              :errors @errors
                              ;; §8.3, Q10: non-volatile fields of interface Go type written after
                              ;; construction without a lock
@@ -1609,12 +1813,21 @@
                     (let [src (str jrt-dir "/" fname)
                           dst (str prog-dir "/go/arbace/jrt/" fname)
                           gs (map m/go-name (get replaced-by-file fname))]
-                      (if (seq gs)
+                      (cond
+                        ;; a split program: the proxies' and DynP's dispatch frames (arbace/jpdyn...) hidden from stack
+                        ;; traces as lang's Dyn's are (J2G-SPEC §5.12)
+                        (and (nm/split?) (= fname split-frames-file))
+                        (let [forms (split-frames (filter-standins* (gp/read-forms src) gs))
+                              text (str ";; j2g: " fname " with a split program's Dyn frames (arbace/jpdyn) hidden"
+                                        (when (seq gs) (str ", without the classes j2g translates: " (str/join ", " (sort gs)))) "\n"
+                                        (str/join "\n\n" (map out/form-text forms)) "\n")]
+                          (write! dst text))
+                        (seq gs)
                         (let [forms (filter-standins* (gp/read-forms src) gs)
                               text (str ";; j2g: " fname " without the classes j2g translates: " (str/join ", " (sort gs)) "\n"
                                         (str/join "\n\n" (map out/form-text forms)) "\n")]
                           (write! dst text))
-                        (copy-file! src dst))))
+                        :else (copy-file! src dst))))
                 ;; goi's back end, hand-written Go forms as jrt's (doc/go/GOI-SPEC.md §1.3): the
                 ;; package arbace/goi, whose natives arbace.lang.GoInterp's are (S32)
                 _ (when (.isFile (io/file "go/arbace/goi.ae"))
@@ -1742,7 +1955,7 @@
               (write! (str prog-dir "/go/arbace/cmd/arbace/image_types.ae")
                       (str ";; Generated by j2g --program: the program's struct types, by name (EXEC-NOTES.md).\n"
                            "(in-ns 'go.arbace.cmd.arbace)\n\n"
-                           (str/join "\n\n" (map out/form-text (embed/image-type-forms prog-dir))) "\n"))
+                           (str/join "\n\n" (map out/form-text (embed/image-type-forms prog-dir (sort (map name @nm/program-pkgs))))) "\n"))
               (write! (str prog-dir "/go/arbace/cmd/arbace/image.bin") "")
               (lap :image-types))
             (doseq [mdir (:mains opts)]

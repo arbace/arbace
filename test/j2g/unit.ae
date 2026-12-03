@@ -14,6 +14,8 @@
             [arbace.j2g.decls :as decls]
             [arbace.j2g.dyn :as dyn]
             [arbace.j2g.dyncf :as dyncf]
+            [arbace.j2g.fromfn :as fromfn]
+            [arbace.repr.go.print :as gp]
             [arbace.j2g.edge :as edge]
             [arbace.j2g.jrt :as jrt]
             [arbace.j2g.embed :as embed]
@@ -22,6 +24,7 @@
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
             [arbace.j2g.out :as out]
+            [arbace.j2g.split :as split]
             [arbace.j2g.start :as start]
             [arbace.j2g.outside :as outside]
             [arbace.j2g.world :as w]
@@ -880,12 +883,78 @@
         (let [rw (forms "r/RwLock") rl (forms "r/RLock")
               heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
               strs (fn [f] (set (filter string? (tree-seq coll? seq f))))]
-          (check "cut iface: a subclass of ReentrantReadWriteLock (jrt's struct has no Ctor) calls none: J2g_Missing"
-                 (and (not (contains? (heads rw) ".Ctor"))
-                      (contains? (strs rw) "jrt lacks constructor java.util.concurrent.locks.ReentrantReadWriteLock()V for a subclass"))
+          ;; jrt-gaps-1202: jrt's struct has Ctor since (until then J2g_Missing, "jrt lacks constructor ... for a subclass")
+          (check "cut iface: a subclass of ReentrantReadWriteLock calls its Ctor (jrt's since jrt-gaps-1202), no J2g_Missing"
+                 (and (contains? (heads rw) ".Ctor")
+                      (not-any? #(str/includes? % "jrt lacks") (strs rw)))
                  (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rw)))
           (check "cut iface: control: a subclass of ReentrantLock calls its Ctor"
                  (contains? (heads rl) ".Ctor") (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rl))))))))
+
+;; jrt-gaps-1202 (the Ghidra demo's sleighcompile, 2026-12-02: its run stopped at "j2g: jrt lacks java.lang.System.getenv()"):
+;; the fixture test/j2g/unit/jrtgaps, the calls of jrt's hand-written classes that program made and jrt lacked, each now
+;; jrt's method or j2g's support function, none J2g_Missing: System.getenv() J2g_SystemGetenv (out.ae's, over HashMap and Collections,
+;; a fixture's stub here), the static AccessibleObject.setAccessible, Runtime.removeShutdownHook, a loader's
+;; super.findResource J2g_ClassLoaderFindResourceSuper (ClassLoader's body, not the override, which would call itself),
+;; a ReentrantReadWriteLock subclass's super() its Ctor and super.getOwner() GetOwner__Thread on the embedded struct.
+
+(defn test-jrt-gaps []
+  (when-let [srcs (outside-sources)]
+  (let [e (edge/read-edge "jdk/edge.edn")
+        ;; the platform's declarations (as test-cut-iface): java.util.Map, ReadWriteLock ... beside the edge's
+        d (outside/declared (:classes e) srcs)
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/jrtgaps" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        forms (fn [n] (w/with-world world
+                        (binding [m/*w* mw env/*declared* d
+                                  code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                                  decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                          (try (doall (decls/class-forms n)) (catch Throwable t [(str "threw: " t)])))))
+        heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (name (first x)))))
+        strs (fn [f] (set (filter string? (tree-seq coll? seq f))))
+        lacks (fn [f] (filter #(or (str/includes? % "jrt lacks") (str/includes? % "closed world") (str/starts-with? % "threw:"))
+                              (strs f)))
+        env-f (forms "g/Env") loader (forms "g/Loader") rw (forms "g/RwLock")
+        ;; the names of package jrt's j2g_support functions in this world (the fixture's HashMap, Collections and URL)
+        support (w/with-world world
+                  (binding [m/*w* mw env/*declared* d]
+                    (try (doall (for [f (tree-seq coll? seq (vec (out/support-forms)))
+                                     :when (and (seq? f) (= 'go/func (first f)))]
+                                 (str (second f))))
+                         (catch Throwable t [(str "threw: " t)]))))]
+    (when (System/getenv "J2G_UNIT_SHOW") (run! prn env-f) (run! prn loader) (run! prn rw))
+    (check "jrt gaps: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "jrt gaps: no call of the fixture is J2g_Missing (\"jrt lacks ...\", \"... closed world\")"
+           (and (seq env-f) (seq loader) (seq rw) (empty? (mapcat lacks [env-f loader rw])))
+           (pr-str (mapcat lacks [env-f loader rw])))
+    (check "jrt gaps: System.getenv() is j2g's support function J2g_SystemGetenv"
+           (contains? (heads env-f) "J2g_SystemGetenv") (pr-str (heads env-f)))
+    (check "jrt gaps: package jrt declares J2g_SystemGetenv once (the night of 12-02's j2g: \"declared more than once\")"
+           (= 1 (count (filter #{"J2g_SystemGetenv"} support))) (pr-str support))
+    (check "jrt gaps: and reaches Collections.unmodifiableMap(Map) (m/support-call-roots)"
+           (= [["java/util/Collections" "unmodifiableMap" "(Ljava/util/Map;)Ljava/util/Map;"]]
+              (get m/support-call-roots ["java/lang/System" "getenv" "()Ljava/util/Map;"])))
+    (check "jrt gaps: the static setAccessible(array, flag) and removeShutdownHook are jrt's"
+           (and (contains? (heads env-f) "AccessibleObject_SetAccessible_AccessibleObject1_Z__V")
+                (contains? (heads env-f) ".RemoveShutdownHook_Thread__Z"))
+           (pr-str (heads env-f)))
+    (check "jrt gaps: a loader's super.findResource is ClassLoader's body (J2g_ClassLoaderFindResourceSuper), not the dispatching helper"
+           (and (contains? (heads loader) "J2g_ClassLoaderFindResourceSuper")
+                (not (contains? (heads loader) "J2g_ClassLoaderFindResource")))
+           (pr-str (heads loader)))
+    (check "jrt gaps: control: a virtual call of findResource is the dispatching helper"
+           (= "J2g_ClassLoaderFindResource"
+              (w/with-world world
+                (binding [m/*w* mw env/*declared* d]
+                  (m/support-call-helper :virtual "java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;")))))
+    (check "jrt gaps: a ReentrantReadWriteLock subclass's super() is the lock's Ctor, its super.getOwner() GetOwner__Thread"
+           (and (contains? (heads rw) ".Ctor") (contains? (heads rw) ".GetOwner__Thread"))
+           (pr-str (heads rw))))))
 
 ;; 2026-11-30 (the Ghidra demo's antlr tool, job 2: "j2g: root class not found: AntlrGradle"): a file of Java's unnamed
 ;; package, which repr/java writes with no in-ns, was dropped by j2g's world without a word. The fixture
@@ -2008,7 +2077,234 @@
              (nil? r4) (pr-str r4)))
     nil))
 
-(defn -main [& _]
+;; the split program (J2G-SPEC §4.2, §5.12, "As built: the program's packages"; the user's decisions of 2026-12-02): the
+;; fixture test/j2g/unit/split's classes in arbace/jp, lang's Dyn without their slots, jpdyn's DynCore and DynP with
+;; every slot, the proxies' DynSub types in its shards (a proxy of java.io.Writer keeps the program interface's
+;; methods), FromFn of a program functional interface in jp, and no import cycle; the control: unsplit, as before.
+
+(defn test-split []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/split" :tree true} {:files ["jdk/forms/java/lang/Runnable.ae"]}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        state (fn [] {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})})
+        run (fn [f] (w/with-world world
+                      (binding [m/*w* mw env/*declared* (:classes e) code/*pkgstate* (state)]
+                        (try (f) (catch Throwable t (.printStackTrace t) [(str "threw: " t)])))))
+        heads (fn [fs] (set (for [x (tree-seq coll? seq fs) :when (symbol? x)] x)))
+        imports (fn [pkg fs] (set (run #(out/file-imports pkg fs))))
+        method? (fn [fs recv nme] (some #(and (seq? %) (= 'go/method (first %)) (= nme (second %))
+                                              (= recv (:tag (meta (first (first (filter vector? %)))))))
+                                        fs))
+        reset (fn [] (reset! nm/program-packages {}) (reset! nm/program-pkgs #{}))
+        greet 'Greet_String__String
+        unsplit (do (reset) (run #(vec (dyn/forms own))))
+        _ (reset! nm/program-packages {"sq/Greeter" "jp" "sq/Maker" "jp" "sq/Use" "jp"})
+        _ (reset! nm/program-pkgs #{:jp :jpdyn})
+        shards (run #(dyn/shards own))
+        _ (swap! nm/program-pkgs into (map first shards))
+        lang (run #(vec (dyn/forms own)))
+        jpdyn (run #(vec (dyn/jpdyn-forms own)))
+        subs (vec (for [[pkg cs] shards] [pkg cs (run #(vec (dyn/shard-forms own pkg cs dyncf/cf-entry)))]))
+        cf (run #(vec (dyncf/forms own)))
+        fromfn (run #(binding [fromfn/*pkg* :jp] (vec (fromfn/forms ["sq/Maker"]))))
+        imps (merge-with merge
+                         {:lang (into {} (for [q (concat (imports :lang lang) (imports :lang cf))] [q ["j2g_dyn.go"]]))}
+                         {:jpdyn (into {} (for [q (imports :jpdyn jpdyn)] [q ["j2g_dyn.go"]]))}
+                         (into {} (for [[pkg _ fs] subs] [pkg (into {} (for [q (imports pkg fs)] [q ["j2g_dynsub.go"]]))]))
+                         {:jp (into {} (for [q (imports :jp fromfn)] [q ["j2g_fromfn.go"]]))})
+        writer (some (fn [[pkg cs fs]] (when (some #{"java/lang/Throwable"} cs) [pkg fs])) subs)
+        names [(nm/pkg-of "sq/Greeter$1") (nm/user-class? "sq/Use") (out/go-file-name :jp "sq/Use")
+               (nm/compiled-pkg? :jp) (nm/program-pkg? :jpdyn) (nm/split?)]
+        frames (jm/split-frames (gp/read-forms "go/arbace/jrt/throwable.ae"))
+        _ (reset)]
+    (check "split: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "split: names: a nested class's package is its top-level class's (jp), named J_..._J in a J_ file; jp is no compiled namespace's"
+           (= [:jp true "J_sq_Use.go" false true true] names) (pr-str names))
+    (check "split: control: unsplit, lang's dynCore has the program interface's method and the proxies' slot maps"
+           (and (method? unsplit '(* dynCore) greet) (contains? (heads unsplit) 'dynSlots_DynSub_Throwable)
+                (not (contains? (heads unsplit) 'DynSubRegister)))
+           (pr-str (take 3 unsplit)))
+    (check "split: lang's dynCore has no method of the program interface, nor lang any DynSub type; dynSlots numbers its method"
+           (and (not (method? lang '(* dynCore) greet)) (not (method? lang '(* dynCore) 'Is_J_sq_Greeter_J))
+                (method? lang '(* dynCore) 'Run__V)
+                (not-any? #(and (seq? %) (= 'go/type (first %)) (str/starts-with? (str (second %)) "DynSub_")) lang)
+                (some #(and (vector? %) (= "greet(Ljava/lang/String;)Ljava/lang/String;" (first %))) (tree-seq coll? seq lang)))
+           (pr-str (filter #(and (seq? %) (= 'go/method (first %)) (str/includes? (str (second %)) "Greet")) lang)))
+    (check "split: lang names no package of the program (its imports jrt alone), and registers proxies and DynP (DynSubRegister, DynPRegister, dynDefine)"
+           (and (= #{:jrt} (set (keys (:lang imps))))
+                (every? (heads lang) '[DynSubRegister DynPRegister dynDefine dynSubSlots DynSuperValue]))
+           (pr-str (:lang imps)))
+    (check "split: jpdyn's DynCore has the program interface's methods, its marker, lang's slots, and Run__V (a program default for lang's key)"
+           (and (method? jpdyn '(* DynCore) greet) (method? jpdyn '(* DynCore) 'Polite_String__String)
+                (method? jpdyn '(* DynCore) 'Is_J_sq_Greeter_J) (method? jpdyn '(* DynCore) 'Run__V)
+                (contains? (heads jpdyn) 'jp/J_sq_Greeter_J_Polite_String__String))
+           (pr-str (take 8 jpdyn)))
+    (check "split: DynP has Dyn's own methods (Ref ... Equals_O__Z), registered with the program's interfaces at init"
+           (and (every? #(method? jpdyn '(* DynP) %) '[Ref GetClass__Class Clone__O ToString__String HashCode__I Equals_O__Z])
+                (contains? (heads jpdyn) 'lang/DynPRegister) (contains? (heads jpdyn) 'jp/J_sq_Greeter_J_class)
+                (contains? (heads jpdyn) 'lang/RT_IntCast_O__I))
+           (pr-str (filter #(and (seq? %) (= 'go/method (first %)) (= '(* DynP) (:tag (meta (first (first (filter vector? %))))))) jpdyn)))
+    (check "split: a shard's DynSub_Throwable (a JDK class's proxies) embeds its struct and jpdyn's DynCore (every slot, the program's too), its extras after dynSlots, registered in lang"
+           (let [[_ fs] writer
+                 ty (some #(when (and (seq? %) (= 'go/type (first %)) (= 'DynSub_Throwable (second %))) %) fs)]
+             (and ty (= '(struct jrt/Throwable jpdyn/DynCore) (last ty))
+                  (contains? (heads fs) 'dynExtras_DynSub_Throwable) (contains? (heads fs) 'lang/DynSubRegister)
+                  (contains? (heads fs) 'dynCfNew_DynSub_Throwable) (not (contains? (heads fs) 'dynSlots_DynSub_Throwable))))
+           (pr-str (take 6 (second writer))))
+    (check "split: lang's j2g_cf.go finds the superclasses through the registry (no dynCfNew_ of its own)"
+           (and (contains? (heads cf) 'dynSubs) (contains? (heads cf) 'dynDefine)
+                (not-any? #(str/starts-with? (str %) "dynCfNew_") (heads cf)))
+           (pr-str (take 3 cf)))
+    (check "split: FromFn of the program's functional interface in jp, lang's IFn and RT qualified"
+           (and (contains? (heads fromfn) 'lang/IFn_Cast) (contains? (heads fromfn) 'J_sq_Maker_J_class))
+           (pr-str fromfn))
+    (check "split: no import cycle: lang <- jp <- jpdyn <- its shards"
+           (and (empty? (chk/import-cycles imps)) (contains? (:jpdyn imps) :jp) (contains? (:jpdyn imps) :lang)
+                (every? (fn [[pkg _]] (contains? (get imps pkg) :jpdyn)) shards))
+           (pr-str imps))
+    (check "split: negative control: lang naming jp is a cycle the check names"
+           (let [c (chk/import-cycles (assoc-in imps [:lang :jp] ["RT.go"]))]
+             (and (seq c) (some (fn [cyc] (some #(= [:lang :jp "RT.go"] %) cyc)) c)))
+           (pr-str (chk/import-cycles (assoc-in imps [:lang :jp] ["RT.go"]))))
+    (check "split: jrt's isEvalInternal also hides arbace/jpdyn's frames; control: without lang's DynSub mark it throws"
+           (and (contains? (set (tree-seq coll? seq frames)) '(strings/HasPrefix fn "arbace/jpdyn"))
+                (try (jm/split-frames ['(go/func f [] (or (strings/HasPrefix fn "x")))]) false (catch Exception _ true)))
+           "")))
+
+(defn- split-translate
+  "test-split-scc's translation of the classes T of world (in-w binds it) with names' tables set to the split's packages
+  (split/plan's :packages): each class's forms in [package top] (decls/class-forms), the lambdas' adapters in their
+  package's j2g_lambdas.go (names/adapter-pkg), the cut class sc/A$Gone in its package's j2g_cut.go; returns {:files
+  {[pkg file] forms} :imports {pkg {imported [file ...]}}} (out/file-imports, as j2g's run collects them)."
+  [in-w T packages]
+  (reset! nm/program-packages packages)
+  (reset! nm/program-pkgs (set (map keyword (vals packages))))
+  (let [states (atom {})
+        st (fn [p] (or (get @states p)
+                       (get (swap! states assoc p {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}) p)))
+        files (atom {})
+        add! (fn [k fs] (swap! files update k (fnil into []) (if (string? fs) [(list 'threw fs)] fs)))]
+    (doseq [n (sort T) :let [p (nm/pkg-of n) ps (st p)]]
+      (add! [p (split/top-of n)] (in-w #(binding [code/*pkgstate* ps] (doall (decls/class-forms n))))))
+    (doseq [k (sort-by pr-str (distinct (for [[_ ps] @states k @(:lambdas ps)] k)))
+            :let [ap (nm/adapter-pkg (if (vector? k) k [k])) ps (st ap)]]
+      (add! [ap "j2g_lambdas.go"] (in-w #(binding [code/*pkgstate* ps] (doall (out/adapter-forms ap k))))))
+    (let [cp (nm/pkg-of "sc/A$Gone")]
+      (add! [cp "j2g_cut.go"] (in-w #(doall (out/cut-forms cp #{"sc/A$Gone"} ["sc/A$Gone"])))))
+    {:files @files
+     :imports (reduce (fn [acc [[p f] fs]]
+                        (reduce #(update-in %1 [p %2] (fnil conj []) f) acc (in-w #(doall (out/file-imports p fs)))))
+                      {} @files)}))
+
+;; stage (c), the split by the class graph's components (doc/go/J2G-SPLIT-SCC.md §4's plan, J2G-SPEC §4.2, "As built:
+;; stage (c)"): the fixture test/j2g/unit/split-scc's graph (each edge kind's edge), Tarjan's components, the packing at a
+;; budget of 1 byte (a package a component, jp_1 ... jp_N), the lambda adapter in the higher of its interface's and
+;; marker's packages, the classes translated with no import cycle and every import explained by the graph; at a budget
+;; over the fixture one package, jp, stage (b)'s table; the negative control: the graph without the field kind leaves P's
+;; import of Q's package unexplained.
+
+(defn test-split-scc []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        ;; (load-world without load-fixture's advance-ids!, as test-split: the later tests' fixtures advance them)
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/split-scc" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (keys @(:compile-set world)))
+        T (disj own "sc/A$Gone")
+        mw {:T T :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        reached (w/with-world world (set (for [c T mm (:methods (a/decl c))] [c (:name mm) (:desc mm)])))
+        in-w (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* (:classes e) edge/*edge* e decls/*reached* reached]
+                         (try (f) (catch Throwable t (.printStackTrace t) (str "threw: " t))))))
+        tops (sort (distinct (map split/top-of T)))
+        size (fn [f] (.length (io/file f)))
+        graph (fn [ks] (in-w #(split/class-graph {:tops tops :T T :reached reached :file-of (fn [t] (get (:source-of world) t))
+                                                 :size size :kinds ks :jobs 2})))
+        g (graph split/kinds)
+        edge? (fn [g a b] (boolean (some #{(str "sc/" b)} (get (:edges g) (str "sc/" a)))))
+        plan1 (split/plan g 1)
+        big (split/plan g (* 64 1024 1024))
+        pk (fn [plan c] (keyword (get (:packages plan) (str "sc/" c))))
+        rank (fn [plan c] (nm/class-pkg-rank (pk plan c)))
+        reset (fn [] (reset! nm/program-packages {}) (reset! nm/program-pkgs #{}))
+        un (fn [g plan out]
+             (let [rs (fn [nds] (into #{} (mapcat #(get (:reach plan) %)) nds))]
+               (chk/unexplained-imports (:imports out) (set (keys (:pkg-nodes plan)))
+                                        (fn [p f] (if-let [nd (get (:node-of g) f)]
+                                                    (get (:reach plan) nd)
+                                                    (into (rs (get (:pkg-nodes plan) p))
+                                                          ;; the adapter of (& I M), in the higher package of the two
+                                                          (when (= f "j2g_lambdas.go") (rs ["sc/I" "sc/M"]))))))))
+        out1 (split-translate in-w T (:packages plan1))
+        adapter (do (reset! nm/program-packages (:packages plan1)) (nm/adapter-pkg ["sc/I" "sc/M"]))
+        gone-pkg (nm/pkg-of "sc/A$Gone")
+        _ (reset)
+        g-nf (graph (disj split/kinds :fields))
+        plan-nf (split/plan g-nf 1)
+        out-nf (split-translate in-w T (:packages plan-nf))
+        _ (reset)
+        threw (fn [out] (filter #(some (fn [x] (= 'threw x)) (tree-seq coll? seq %)) (vals (:files out))))]
+    (when (System/getenv "J2G_UNIT_SHOW") (prn (:edges g)) (prn (:components plan1)) (prn (:imports out1)))
+    (check "split-scc: the fixture analyzes" (and (empty? (:failed world)) (map? g)) (pr-str (:failed world) g))
+    (check "split-scc: the graph's nodes are the fixture's forms files, each named by its top-level class"
+           (= (:nodes g) (mapv #(str "sc/" %) ["A" "B" "C" "F" "G" "H" "I" "K" "L" "M" "P" "Q" "Tag"])) (pr-str (:nodes g)))
+    (check "split-scc: edges: a field (A to B), a method's descriptor (B to A), code (C to A, B, I, M), a local alone (C to L)"
+           (every? true? [(edge? g "A" "B") (edge? g "B" "A") (edge? g "C" "A") (edge? g "C" "B") (edge? g "C" "I")
+                          (edge? g "C" "M") (edge? g "C" "L")])
+           (pr-str (:edges g)))
+    (check "split-scc: edges: a cut class (K names A$Gone: to A; A to Gone's supertype G), an annotation (F to Tag and H), a field (P to Q)"
+           (every? true? [(edge? g "K" "A") (edge? g "A" "G") (edge? g "F" "Tag") (edge? g "F" "H") (edge? g "P" "Q")])
+           (pr-str (:edges g)))
+    (check "split-scc: control: no edge from a class that names nothing of the program (L, H, Q, M)"
+           (every? empty? (map #(get (:edges g) (str "sc/" %)) ["L" "H" "Q" "M"])) (pr-str (:edges g)))
+    (check "split-scc: Tarjan: A and B one component, every other node its own, each after the components it reaches"
+           (let [cs (:components plan1)
+                 at (into {} (for [[i c] (map-indexed vector cs) nd c] [nd i]))]
+             (and (some #{["sc/A" "sc/B"]} cs) (= 12 (count cs))
+                  (every? (fn [[a bs]] (every? #(<= (at %) (at a)) bs)) (:edges g))))
+           (pr-str (:components plan1)))
+    (check "split-scc: at a budget of 1 byte a package a component, jp_1 ... jp_12; C above A, K above A, A at or above G, F above Tag and H"
+           (and (= (set (vals (:packages plan1))) (set (map #(str "jp_" %) (range 1 13))))
+                (= (pk plan1 "A") (pk plan1 "B")) (> (rank plan1 "C") (rank plan1 "A")) (> (rank plan1 "K") (rank plan1 "A"))
+                (> (rank plan1 "A") (rank plan1 "G")) (> (rank plan1 "F") (max (rank plan1 "Tag") (rank plan1 "H")))
+                (= (pk plan1 "A") gone-pkg))
+           (pr-str (:packages plan1)))
+    (check "split-scc: the adapter of (& I M) in the higher of I's and M's packages, below C's"
+           (and (= adapter (if (> (rank plan1 "I") (rank plan1 "M")) (pk plan1 "I") (pk plan1 "M")))
+                (< (nm/class-pkg-rank adapter) (rank plan1 "C")))
+           (pr-str adapter (:packages plan1)))
+    (check "split-scc: the fixture translates split (no class's forms threw)" (empty? (threw out1)) (pr-str (take 1 (threw out1))))
+    (check "split-scc: C's file imports A's, I's or M's and L's packages; A's cut file imports G's"
+           (let [imp (fn [a b] (set (get-in out1 [:imports (pk plan1 a) (pk plan1 b)])))]
+             (and (every? #(contains? (imp "C" %) "sc/C") ["A" "L" "I" "M"])
+                  (contains? (imp "A" "G") "j2g_cut.go")))
+           (pr-str (:imports out1)))
+    (check "split-scc: no import cycle and no unexplained import among jp_1 ... jp_12"
+           (and (empty? (chk/import-cycles (:imports out1))) (empty? (un g plan1 out1)))
+           (pr-str (chk/import-cycles (:imports out1)) (un g plan1 out1)))
+    (check "split-scc: at a budget over the fixture one package, jp: stage (b)'s table, byte for byte its names"
+           (= (:packages big) (into {} (for [t tops] [t "jp"]))) (pr-str (:packages big)))
+    (check "split-scc: a compiled namespace's package importing the program's is reported with several packages"
+           (= [[:aot_x :jp_2 "X.go"]] (chk/compiled-imports {:aot_x {:jp_2 ["X.go"] :lang ["X.go"]}} #{:aot_x} #{:jp_1 :jp_2})))
+    (check "split-scc: negative control: the graph without the field kind leaves P's import of Q's package unexplained"
+           (some #(= [(pk plan-nf "P") (pk plan-nf "Q") "sc/P"] %) (un g-nf plan-nf out-nf))
+           (pr-str (un g-nf plan-nf out-nf) (:packages plan-nf)))))
+
+(defn -main [& args]
+  ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
+  (when-let [only (System/getenv "J2G_UNIT_ONLY")]
+    ((resolve (symbol "j2g.unit" (str "test-" only))))
+    (println (str "j2g.unit: " @failures " failed"))
+    (System/exit (if (zero? @failures) 0 1)))
+  (test-split-scc)
+  (test-split)
   (test-gen-class)
   (test-gen-class-aot-form)
   (test-edge-generics)
@@ -2045,6 +2341,7 @@
   (test-derived-name-collisions)
   (test-cut-world)
   (test-cut-iface)
+  (test-jrt-gaps)
   (test-unnamed-package)
   (test-inherited-static-accessor)
   (test-forname)

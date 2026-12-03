@@ -14,6 +14,18 @@
   set once by j2g's run, before any translation."
   (atom {}))
 
+(def program-packages
+  "The Go packages of a split program's own classes (J2G-SPEC §4.2, \"As built: the program's packages\"):
+  top-level class (internal name) → package name (\"jp\", or with stage (c)'s split by the class graph's components
+  \"jp_1\" ... \"jp_N\", arbace.j2g.split), set once by j2g's run after the reach when the program is split
+  (arbace.j2g.main/split-program), else empty: every class in jrt, lang or a compiled namespace's package as before."
+  (atom {}))
+
+(def program-pkgs
+  "The packages of a split program (keywords): its classes' (program-packages' values) and the generated
+  ones (arbace/jpdyn and its shards, arbace.j2g.dyn); empty when the program is not split."
+  (atom #{}))
+
 (defn- top-of [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
 
 (defn pkg-of
@@ -35,9 +47,46 @@
         (str/starts-with? internal "build/tools/")
         (str/starts-with? internal "compileproperties/") (str/starts-with? internal "propertiesparser/")
         (str/starts-with? internal "flagsgenerator/")) :jrt
-    :else (if-let [p (get @compiled-packages (top-of internal))] (keyword p) :lang)))
+    :else (if-let [p (or (get @compiled-packages (top-of internal)) (get @program-packages (top-of internal)))]
+            (keyword p)
+            :lang)))
 
-(defn compiled-pkg? [pkg] (not (#{:jrt :lang} pkg)))
+(defn program-pkg?
+  "Is pkg one of a split program's packages (program-pkgs: arbace/jp, the generated arbace/jpdyn and its
+  shards)?"
+  [pkg]
+  (contains? @program-pkgs pkg))
+
+(defn split?
+  "Is this run's program split over packages of its own (program-pkgs not empty)?"
+  []
+  (boolean (seq @program-pkgs)))
+
+(defn compiled-pkg?
+  "Is pkg a compiled namespace's package (aot_..., compiled-packages): neither jrt, lang nor a split program's
+  package (program-pkg?)?"
+  [pkg]
+  (not (or (#{:jrt :lang} pkg) (program-pkg? pkg))))
+
+(defn class-pkg-rank
+  "The order of a package among those a split program's classes import (J2G-SPEC §4.2, \"As built: stage (c)\"): jrt and
+  lang 0, the program's jp 1 and jp_K K (jp_K imports only lower ones), a compiled namespace's above them all (it may
+  import the program's), the generated jpdyn and its shards 0 (they hold no class)."
+  [pkg]
+  (let [s (name pkg)]
+    (cond (= s "jp") 1
+          (str/starts-with? s "jp_") (Long/parseLong (subs s 3))
+          (#{:jrt :lang} pkg) 0
+          (program-pkg? pkg) 0
+          :else Long/MAX_VALUE)))
+
+(defn adapter-pkg
+  "The package of a lambda adapter (out/adapter-forms) of functional interface fi with marker interfaces (classes: [fi &
+  markers]): the highest of their packages by class-pkg-rank, fi's on a tie (J2G-SPLIT-SCC §1.1, Q9). It is fi's
+  whenever no marker is a split program's class in a package above fi's."
+  [classes]
+  (let [ps (map pkg-of classes)]
+    (reduce (fn [a b] (if (> (class-pkg-rank b) (class-pkg-rank a)) b a)) ps)))
 
 (defn pkg-name [pkg] (name pkg))
 (defn pkg-path [pkg] (str "arbace/" (name pkg)))
@@ -411,7 +460,7 @@
   (out/go-file-name): two packages' Basics, or SuperClass and Superclass, never meet in lang, in
   type names, descriptor codes or (case-insensitively) file names."
   [^String internal]
-  (and (= :lang (pkg-of internal)) (not (str/starts-with? internal "arbace/"))))
+  (and (let [p (pkg-of internal)] (or (= :lang p) (program-pkg? p))) (not (str/starts-with? internal "arbace/"))))
 
 (defn own-class?
   "Is class `internal` a program's own Java forms (doc/classes/JAVA-CONFORMANCE-SURVEY.md, JCS117

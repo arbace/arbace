@@ -30047,3 +30047,251 @@ today ("Three more light lines"). Full detail is in doc/classes/CLASSFILE-CROP-S
   decided.
 - Not done: no gate step (JV9's fragment); no loader fix; HotSpot's other attribute checks that the loader does not make; the
   corpora checked but not mutated.
+
+## 2026-12-02 — Ghidra's stage (c) designed: a program's classes split by the class graph's components (doc/go/J2G-SPLIT-SCC.md)
+
+The user's day plan asked for stage (c) of the staged split to be designed now, so that it can be built after tonight's
+SleighCompile proof of stages (a) and (b) and before junitg1. The design is a note of its own, doc/go/J2G-SPLIT-SCC.md. It builds
+on stage (b) as committed on branch j2g-split-1202 (fef1773c9, 050c2c7dd, 7fa667895, da4cfcd84; read from git only, not merged):
+`nm/program-packages`, `split-program!` and `checks/import-cycles`. Its outline is the survey's §4, in the main checkout's
+`.tmp/keep/lang-split-1201/NOTE.md`.
+
+**The design.**
+- **The graph.** The nodes are the program's top-level classes. An edge is any class whose Go name a node may write:
+  - supertypes, field descriptors, every method descriptor and annotations;
+  - every class and descriptor in the analyzed nodes of its reached methods, `<clinit>` included. This is a generic scan,
+    the bindings and temporaries included. Reach's `use-st` edges miss locals' types and the fast path.
+  - the world supertypes of its nested cut classes.
+
+  Two edges are implied, so left out: inherited descriptors, and FromFn's inherited SAM. Lambda adapters with program
+  markers go in the highest package of their key's classes.
+- **The packing.** Tarjan runs in sorted order; its emission order is dependencies first. Then first fit with a floor
+  packs the components under a budget of 4 MiB of Java forms per package (`J2G_SPLIT_PKG_BYTES`); a component over the
+  budget gets a package of its own. The packages are `jp_1..jp_N`, lowest first, or `jp` when one suffices, which is
+  stage (b)'s output byte for byte.
+- **Per package.** The per-package files are stage (b)'s: pools, conversions, adapters, FromFn, frames, cut classes and
+  registrations. jpdyn and its shards import every `jp_k` through `pkg-of`.
+- **A new check.** `unexplained-imports` sits beside the cycle check.
+- **The forced mode.** `J2G_SPLIT_PKG_BYTES=1` forces several packages for the unit fixture and a programs sample.
+
+**Measured** on the night's SleighCompile output, read in place: worktree j2g-cut-iface-1201's
+`target/arbace-go/programs/sleighcompile`, its printed `lang`, `j2g/report.edn` and `java-project/forms`.
+- The graph has 4,878 top-level classes, 33,744 edges and 2,871 components. The largest is 966 `ghidra.*` classes: 25.8% of
+  the forms, 24.7% of the Go with its registrations.
+- At 4 MiB the rule gives 6 packages (4.19 x 4, 6.96, 3.18 MB of forms). The largest is that component, about 0.49 GB of
+  object without DWARF (E, at 60-71 object bytes per forms byte from stage (b)'s estimated `jp`). The 8 MiB budget gives
+  4 packages and the largest is 0.60 GB.
+- Splitting duplicates 10% of the literals (82 KB of Go).
+- The packages form a chain, so they compile serially. 23.7% of the forms is apart from the big component and could
+  compile beside it; that refinement is left open.
+- No program class imports an `aot_*` package, and no `aot_*` file names a program class.
+
+**junitg1 (E).** Its classes were counted from the Ghidra demo repo's `plan/tests-g1.edn`, `ref/classes-jdk26.edn` and the
+store's `work/read-g2-all/forms`.
+- SleighCompile's reach already holds 5,263 of the ten modules' 6,009 class files (88%).
+- junitg1 adds about 1.9 MB of forms (the two test sets about 1.35, JUnit 0.47, hamcrest-core and the listener 0.07), plus
+  at most 1.86 MB of the modules' unreached forms. That is 28.8-30.7 MB in all, +7% to +14%.
+- The result is 7 or 8 packages, the largest at most about 0.53 GB, and the whole program about 2.0-2.2 GB without DWARF.
+  So junitg1 would also fit stage (b)'s single `jp`.
+
+**Estimate.** About 650 lines: `arbace/j2g/split.ae` new, plus `main.ae`, `checks.ae`, the knobs, a unit fixture with a
+negative control, and a programs sample. That is 2-3 agent-days and one heavy night on SleighCompile.
+
+**Open, with recommendations.**
+- Q1: let tonight's measured `jp` object decide whether junitg1 waits for (c). If it is at most 2.5 GB, run junitg1 on (b)
+  while (c) is built.
+- Q2: the budget, 4 MiB rather than 8.
+- Q3: first fit rather than next fit.
+- Q4: a component over the object limit: warn above 2 GiB; breaking one is not designed.
+- Q5: packing for width in a later step.
+- Q6: a dedicated scan rather than reach's edges.
+- Q7: the names `jp` and `jp_N`.
+- Q8: compiled namespaces naming program classes are an error until needed.
+- Q9: adapters in their highest class's package.
+
+The probe script and its outputs are in `.tmp/worktrees/j2g-scc-design-1202/.tmp/scc/` (`pack.py`, `pack-sleighcompile*.txt`):
+Python, seconds, under 200 MB. Nothing was built or run beyond it. The alternatives the survey weighed (B1's types package,
+Java-package components, of which one holds 68%) were not reopened.
+
+## 2026-12-02 — j2g splits a big program's classes: arbace/jp, arbace/jpdyn and its shards (stages (a) and (b))
+
+The user's decisions of the morning (entry "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"), done
+in the worktree j2g-split-1202 (branch j2g-split-1202 from mac/next 5a3d23a8d, pushed to mac; commits fef1773c9 050c2c7dd
+7fa667895 da4cfcd84 6d346c1ab 93fca1350 b3f618219 39f135de9 and this entry's). Read first: the survey (the main checkout's
+`.tmp/keep/lang-split-1201/NOTE.md`, §3-§5) and the night's printed module (worktree j2g-cut-iface-1201,
+`target/arbace-go/programs/sleighcompile/work-amd64/mod`). doc/go/J2G-SPEC.md, §4.2 "As built: the program's packages" and
+§5.12 "As built: the split program's Dyn", hold the design; in short:
+- **When.** `arbace.j2g.main/split-program!`, after the reach: a `--program`'s own classes (`nm/own-class?` in lang) move
+  to `arbace/jp` when their Java forms exceed 8 MiB (`J2G_SPLIT_BYTES`), or always with `--split on` / `J2G_SPLIT=on`
+  (`off`, `auto` the default); `bin/arbace-go --build-program` passes `J2G_SPLIT` when set, else `--split on` for
+  program.edn's new `:split true`, and keys the knobs. Below the threshold (every sample, the fixtures, Java's compiled
+  shards, diffcheck) and without `--program` (the shipped and gate builds) nothing is written differently. Found on the
+  way: a `:main` program's Java classes its namespaces require are compiled by c2j into a package of their own
+  (`aot_<package>`), not split; the Ghidra demo's are a `:main-class` program's, in lang until now.
+- **The table.** `nm/program-packages` (top-level class → package) and `nm/program-pkgs`; `pkg-of` reads it,
+  `compiled-pkg?` no longer counts them, `user-class?` does (names and files unchanged). Stage (c), the components, fills
+  the same table with several packages.
+- **Decision 2, full proxy behaviour.** lang cannot name the program's interfaces (jp imports lang), and every one of the
+  183 proxyable classes must keep its program slots. Alternatives weighed: the survey's a2 (refused by the user); the
+  user's example, lang's DynSub_C as shipped plus a `DynPSub_C` per class in jpdyn (each Go type needs every slot again:
+  about 1.04M wrappers left in lang and 2.07M more in jpdyn, 3.1M functions where there were 2.07M); chosen: the 183
+  DynSub_C types leave lang altogether, each its class's struct and jpdyn's `DynCore` (every slot of lang's and the
+  program's interfaces, every marker), so their method sets are today's, in shards `arbace/jpdyn_N` of about 600,000
+  promoted methods (`J2G_SPLIT_SHARD_METHODS`), registered in lang by class (`DynSubRegister`). lang keeps `Dyn`/`dynCore`
+  with lang's and the JDK's slots (one numbering: lang's `dynSlots` holds the program's keys too); a class made at run
+  time that implements a program interface allocates jpdyn's `DynP` (lang's `newDyn` through `PNew`, set by `dynMarkP`
+  from the set `DynPRegister` gives); the program interfaces' defaults for dyncf's super calls join `dynIfaceDefaults`
+  at init. a5: each DynSub type writes its extras as a slice, and lang makes the class's slot map when a proxy of it is
+  first defined (no 183 map literals).
+- **The rest.** FromFn of a program's functional interfaces in its package; main.go imports the packages (the entry's by
+  name, lang then blank); `image_types.go` their struct types; jrt's `throwable.ae` written with `isEvalInternal` also
+  hiding `arbace/jpdyn...` frames; `checks/import-cycles` over every emitted file's imports and a check that every package
+  of the split has a file (both j2g errors); report.edn's `:split`; `bin/lib/go-toolexec` admits a shard as big and of
+  24 MiB (`ARBACE_GO_SHARD_MB`: gc makes its 0.9 GB of wrappers from 1.7 MB of Go).
+- **DWARF (a1).** `bin/arbace-go --build-program` alone (bin/lib/program.bash's `program_dwarf_flags`):
+  `-gcflags=arbace/jrt=-dwarf=false`, `arbace/lang=...`, `arbace/jp...=...`. Those packages are compiled for each program
+  whatever the flags; std, goi's, ci's, pyi's and the compiled namespaces' packages are the gate build's and keep hitting
+  Go's cache (gcflags are in the action ID), so `all=` was not taken. Java's compiled level's and the suite's program
+  builds keep theirs; the link drops DWARF anyway (`-s -w`).
+- **Sizes.** Measured on split-proxy's split build, without DWARF (Go's cache, `go list -export`): lang 187 MB (the
+  shipped runtime-only lang with DWARF: 2.37 GB), jp 4 MB, jpdyn 39 MB, jpdyn_1 917 MB and jpdyn_2 915 MB (92 and 91
+  DynSub types of 5,632 methods: about 1.77 KB a promoted method), jrt 1.34 GB. Estimated for SleighCompile: lang about
+  0.2 GB, jp about 1.5 GB, jpdyn about 0.08 GB, four shards of about 0.91 GB (2.06M wrappers), jrt about 1.25 GB: none
+  near 3 GiB. Of the night's lang's 8,978 slots 4,764 are first declared by a program interface (948 of its 2,251
+  interfaces).
+
+Tests:
+- `bin/j2g-unit` on next's gate executable (cf7c3962...): `test-split`'s 13 checks pass (the fixture test/j2g/unit/split:
+  lang's Dyn without the program's methods and naming no program package, jpdyn's DynCore and DynP, a shard's
+  DynSub_Throwable with every slot, FromFn in jp, no import cycle and its negative control, the frame filter and its
+  control; unsplit, the control); 335 pass, and the 7 failures mac/next's own run has (type annotations, invokers).
+- Unsplit, byte for byte: the dyn, cf and fromfn forms of that fixture's world, mac/next's j2g and this one's; j2g's
+  whole `--program` run of test/programs/hello-java on both (23 and 31 min, 22 GiB, under the big lock): every generated
+  file equal, the 8 that differ the program's embedded copies of arbace/j2g's own sources; the same for the test build's j2g run
+  over test/java-fixtures/forms (27 and 28 min, 23 GiB), on this branch's final j2g (the hello-java run predates the two
+  split-only fixes below).
+- Split, end to end: test/programs/split-proxy (a `:main-class` program evaluating Clojure at run time: a reify and a
+  deftype of its interface sp.Greeter, a proxy of java.io.Writer implementing it, a java.lang.reflect.Proxy of it, each
+  called through Java; a proxy of Writer alone the control) built by `bin/arbace-go --build-program --check split-proxy`:
+  j2g 1,702 s, every package compiled, `ok split-proxy main`; the same sample built unsplit (`J2G_SPLIT=off`) prints the
+  same 7 lines. Its first two split builds found two faults, fixed: the shards were never written (dyn/enabled? asked
+  outside the world's binding), and main.go's lang import unused with the entry in jp. A proxy's unmapped default method
+  throws UnsupportedOperationException, split or not (Clojure's proxies; the unsplit build's run), so the sample calls none.
+  The sample is a part of programs-full (`test/gate/steps.edn`).
+- Not verified here: SleighCompile itself and the shipped build's byte identity (tonight's two proofs, the main session:
+  `.tmp/runs/tonight-shipped.sh` and `.tmp/runs/tonight-sleighcompile.sh` in the worktree j2g-split-1202, the night's j2g
+  arguments in `.tmp/runs/sleighcompile-j2g.args`); the executables' bytes with and without DWARF beyond the build ID; the
+  essential gate (nothing of the gate's builds is expected to change but `gate_key`, as any j2g change).
+
+## 2026-12-02 — Ghidra's stage (c) built: a split program's classes over jp_1 ... jp_N by the class graph's components
+
+The user asked today for stage (c) of the staged fix for big programs to be built now, beside stage (b)'s finishing and
+before tonight's proof ("Three more light lines"). It is built on branch j2g-scc-1202, from stage (b)'s branch
+mac/j2g-split-1202 (39f135de9) with the design branch j2g-scc-design-1202 merged (d75dbdc7a) and stage (b)'s final head
+(abd6a6090, its journal entry) merged after, as doc/go/J2G-SPLIT-SCC.md
+designs it with its recommended answers to Q1-Q9 (4 MiB first fit, Tarjan in sorted order, `jp`/`jp_N`, a dedicated scan,
+a compiled namespace naming a program class an error, a component over 2 GiB warned about, packing for width later, a
+marker adapter in its highest package). doc/go/J2G-SPEC.md §4.2, "As built: stage (c)", records it.
+
+**What was built.**
+- `arbace/j2g/split.ae` (new): `class-graph` (a node a Java forms file, its weight the file's bytes; edges by kind:
+  supertypes, fields, method descriptors and throws, annotations, a deep scan of the reached methods' analyzed nodes,
+  and a cut class's supertypes from its top-level class's node), `components` (iterative Tarjan), `pack` (first fit with
+  a floor, a component over the budget alone), `package-names` and `plan` (the table, each node's reach, the report).
+- `main.ae`: `split-program!` takes the reach's methods and runs the graph only when the forms exceed one package's
+  budget (`--split-pkg-bytes`, `J2G_SPLIT_PKG_BYTES`, program.edn's `:split-pkg-bytes`; default 4 MiB), so within it
+  nothing differs from stage (b); the adapters' loop by `names/adapter-pkg`; after the cycle check, `unexplained-imports`
+  (an error with `J2G_SPLIT_CHECK=1`, else a warning and report.edn's `:split :unexplained`), `compiled-imports` and the
+  graph's compiled-namespace names as errors with several packages; report.edn's `:split` gains `:pkg-bytes` and `:graph`.
+- `names.ae`: `class-pkg-rank`, `adapter-pkg`; `code.ae`'s `adapter-sym`; `out.ae`'s `cut-type-expr` names a lower program
+  package's class; `checks.ae`: `unexplained-imports`, `compiled-imports`.
+- Knobs: `bin/j2g`'s header, `bin/arbace-go`'s program key (`J2G_SPLIT_PKG_BYTES`, `J2G_SPLIT_CHECK`) and program.edn's
+  `:split-pkg-bytes`. The gate's never-loads lists and `test/gate/loads.edn` name `arbace.j2g.split`; programs-full gets
+  the part `split-scc`.
+- Where it departs from the design: a node is a forms file, not a top-level class (j2g writes a file's classes into one
+  Go file, `source-top`); a package's generated files are explained by its nodes' reach and its lambda adapters' classes'
+  (the unit test found the adapter of `(& I M)` in M's package importing I's, which no edge of M explains); with one
+  package `compiled-imports` stays off (stage (b) lets compiled namespaces import `jp`).
+
+**Tests.**
+- `bin/j2g-unit`'s new `test-split-scc` over `test/j2g/unit/split-scc` (13 forms files): 14 of 14 checks pass; every edge
+  kind's edge, Tarjan (A and B one component), a package a component at a budget of 1 byte (`jp_1` ... `jp_12`), the
+  adapter of `(& I M)` in the higher package, the classes translated with no cycle and no unexplained import, `jp` alone
+  over the fixture's size, and the negative control (the graph without the field kind leaves P's import of Q's package
+  unexplained). The whole of `bin/j2g-unit` on the gate executable cf7c396288186d1a505b: the same 7 failures as stage (b)'s
+  run on it (type annotations' known rows, the invokers fixture), none of the split's.
+- `test/programs/split-scc` (new, `:split true :split-pkg-bytes 1`): its 9 classes in `jp_1` ... `jp_9`, `jpdyn` importing
+  the program interfaces' `jp_2` and `jp_4`, the adapter of `(& Fn Serializable Marker)` in Marker's `jp_4`; built by
+  `bin/arbace-go --build-program --check split-scc` with `J2G_SPLIT_CHECK=1` and run: 1 of 1 passed (the static
+  initializers' chain over three packages, Class.forName of `ss.Late` above Main's package, a stack trace through three
+  packages' frames, the serializable lambda with its marker). Its output was first checked on the interpreter. 70 minutes
+  with the goi table's first build, peak 26.2 GB.
+- `test/programs/split-proxy` with `J2G_SPLIT_PKG_BYTES=1`: its 4 classes (4 forms files, 4 edges) in `jp_1` ... `jp_4`, `jpdyn` and two shards; built and run with `J2G_SPLIT_CHECK=1`: 1 of 1 passed (the reify, the deftype, the proxy of `java.io.Writer` and the `java.lang.reflect.Proxy` implementing `sp.Greeter` from the packages above it). 40 minutes, peak 22.9 GB.
+- Stage (b)'s output: `bin/j2g --program` on split-proxy at the default budget (one package, `jp`) with the inputs of stage
+  (b)'s kept build: its `prog` tree equal to that build's but for the program's embedded copy of `arbace/j2g`'s sources
+  (`res/arbace/j2g/*.ae.z`, `namespaces.txt`'s `arbace.j2g.split`): every translated package byte for byte. 40 minutes,
+  peak 23.1 GB.
+
+**SleighCompile (E).** The design's measured graph (its `pack.py` over the night's printed `lang`, re-read from
+worktree j2g-cut-iface-1201's `target/arbace-go/programs/sleighcompile`, dumped as EDN into this worktree's
+`.tmp/sleigh/graph.edn`) run through `split/plan`: 4,878 nodes, 33,744 edges, 2,871 components, the largest 966 nodes of
+6.96 MB of forms; at 4 MiB 6 packages (4.19, 4.19, 4.19, 4.19, 6.96 oversized, 3.18 MB), the largest about 0.49 GB of
+object without DWARF; at 8 MiB 4 packages, at 12 MiB 3: what `pack.py` gave, so the implementation's packing is the
+design's. The scan's own graph over-approximates that one (names the Go never writes, unreached methods' descriptors), so
+its components can only merge: tonight's j2g run measures them.
+
+**Tonight.** `.tmp/runs/tonight-sleighcompile-scc.sh` in this worktree (stage (b)'s `tonight-sleighcompile.sh` with W
+this worktree, O `.tmp/night/sleighcompile-scc`, the split's lines printed): j2g under the heavy lock at 36 GiB, then
+`bin/build-go` at 40 GiB with `-gcflags=arbace/jp...=-dwarf=false` (which matches `jp_K`), each package's compile seconds
+and peak in `gotimes.txt`, the objects over 200 MB listed.
+
+**Not verified.** The scan's completeness on a big program (a missed edge kind shows as an unexplained import, or a
+cycle, in tonight's j2g run); the graph's time and memory on SleighCompile (the samples' graphs took 15 s each in their 21 GB j2g, with 207,000 reached methods to sort through for a few program classes; E for SleighCompile: minutes); the compile of the
+packages as a chain; junitg1.
+
+## 2026-12-03 — the jrt gaps that stopped the Ghidra demo's sleighcompile filled: 148 of 150 .sla equal to the JDK's
+
+Branch jrt-gaps-1202 (off j2g-scc-1202 at 0b44aed35). The night of 12-02's run of the Ghidra demo's SleighCompile, built
+by Arbace (stage (c), the split by the class graph's components), stopped at calls of jrt's hand-written classes jrt
+lacked. Each filled generically, with JDK semantics (jdk26u), nothing Ghidra's:
+
+- `326a30909`, then `6de52524b` (the slice's tail spread: `append`'s variadic argument, which the first `bin/jrt test`
+  caught in Go's compile): `Runtime.removeShutdownHook(Thread)` as jdk26u's `ApplicationShutdownHooks.remove`: true for a
+  registered hook (it no longer runs), false otherwise, NullPointerException for null; once the hooks started, add and
+  remove throw IllegalStateException("Shutdown in progress"). Log4j's `DefaultShutdownCallbackRegistry`.
+- `3a9532cc2`: the static `AccessibleObject.setAccessible(AccessibleObject[], boolean)`: each element's flag, NPE for a
+  null array or element, with true checked before any is set. Log4j's `PluginBuilder`.
+- `164bc2777`: `ReentrantReadWriteLock`'s `Ctor`/`Ctor_Z` for a translated subclass's `super()` (j2g's decls wrote "jrt
+  lacks constructor ... for a subclass") and the protected `getOwner()`, the write lock's holder or null. Ghidra's
+  `ghidra.util.Lock`.
+- `e9d095c82`, then `b78a39ba4`: `System.getenv()` and `ClassLoader.findResource(String)` as j2g support functions (jrt
+  cannot name the translated `Map` or `URL`): `J2g_ClassLoaderFindResource` (a loader's own override, else null) and for a
+  super call `J2g_ClassLoaderFindResourceSuper` (ClassLoader's body, so an override's `super.findResource` does not call
+  itself; `m/support-super-helpers`); getenv first as a new `J2g_SystemGetenv` over `ProcessEnvironment.getenv()`, which
+  the night's j2g refused ("Go name J2g_SystemGetenv declared more than once in package jrt": out.ae already had the
+  REPL's reflective one over HashMap and Collections); `b78a39ba4` maps the direct call to that one (a
+  `support-call-helpers` entry's class may be a vector, every class it needs; `m/support-call-roots` reaches
+  `Collections.unmodifiableMap`). Log4j's `StatusLogger`, Ghidra's `GHelpClassLoader`.
+
+Tests: `bin/jrt test --package jrt` (go test over the printed module): TestRemoveShutdownHook, TestSetAccessibleArray,
+TestSubclassedReadWriteLock, TestReadWriteLock, TestSystem, TestManifest pass (the printer needs `GOMEMLIMIT=8GiB`:
+under the tool's 1500 MiB default the module's print thrashed for 30 minutes). TestThreadGroups fails when run without the
+rest of the suite (the system group's count under 3), not touched here. `bin/j2g-unit`: 358 pass, 7 fail, the same 7 as
+at 0b44aed35 (type annotations 1, invokers 6); its new `jrt-gaps` (`J2G_UNIT_ONLY=jrt-gaps`, fixture
+`test/j2g/unit/jrtgaps`) 9 of 9, among them J2g_SystemGetenv declared once, whose control (e9d095c82's out.ae) fails it.
+
+Proof (`.tmp/runs/proof-sleighcompile.sh` in the worktree, tonight's script with this worktree): j2g at e9d095c82 under
+the heavy lock at 36 GiB, 1 h 25 m 39 s, peak 26.2 GB, 55,301 classes analyzed, 4,903 program classes in jp_1 ... jp_6
+and jpdyn's shards, exit 1 for the duplicate name alone; its prog then patched as b78a39ba4 writes it (the second
+J2g_SystemGetenv line removed from `jrt/j2g_support.ae`) rather than a second 85-minute j2g; `bin/build-go` at 40 GiB,
+26 m 40 s, peak 12.8 GB (arbace/jrt's compile 352 s), a 1.29 GB executable. No "jrt lacks" of the six remains in j2g's
+report (14 other sites, none reached by the run). `bin/run-g1 run` over the 150 specs: every module exits 0, about
+4 minutes; `bin/run-g1 judge`: 148 of 150 .sla equal to the JDK's byte for byte; 0 differ only compressed, 2 differ, 0
+missing, 0 extra (the control: 3 crossed pairs equal, the reference's own equal neighbours). The night before: 0 of 150.
+
+The two that differ, ARM8_le and ARM8m_le (their _be twins equal): a decision node's field (startbit 12 size 4 against the
+JDK's 13 and 3). DecisionNode.getScore's entropy uses `Math.log`, which jrt gives as StrictMath (FdLibm; JRT-NOTES.md,
+"Decision: jrt's Math is StrictMath") while HotSpot on amd64 uses Intel libm's intrinsic, one ulp away for some
+arguments, enough to break a tie. Shown on the JDK itself: the ARM module's three specs compiled by jdk26u's java with
+`-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic` give byte for byte Arbace's ARM8_le and ARM8m_le (and its default
+the reference's). Matching would mean porting HotSpot's x86 log stub; not a small gap, left to the main session.
