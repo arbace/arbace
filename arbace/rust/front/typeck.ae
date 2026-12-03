@@ -1337,13 +1337,33 @@
 
 (def ^:dynamic *use-lub* false)   ; coercing within CoerceMany's LUB (a later arm to the previous arms' type)
 
+(defn- upcast-principal!
+  "queue 600 H6: trait upcasting (assemble_candidates_for_unsizing's TraitUpcasting, the builtin upcast's supertrait): the
+  target principal PB a supertrait of the source principal PA, elaborated through the supertraits at their arguments
+  (`Foo<bool>: Bar<i32> + Bar<bool>`); the first supertrait of PB's trait whose arguments unify with PB's (kept), else false"
+  [pa pb]
+  (let [self [:param 0 "Self"]
+        refs (loop [queue [[(first pa) (vec (second pa))]] seen #{} acc []]
+               (if-let [[d args :as r] (first queue)]
+                 (if (contains? seen r)
+                   (recur (subvec queue 1) seen acc)
+                   (let [sups (try (vec (for [[sd sa] (#'c/supertraits [d (into [self] args)])] [sd (vec (rest sa))])) (catch Throwable _ []))]
+                     (recur (into (subvec queue 1) sups) (conj seen r) (if (= r [(first pa) (vec (second pa))]) acc (conj acc r)))))
+                 acc))]
+    (boolean (some (fn [[d args]]
+                     (when (= d (first pb))
+                       (let [sn (snapshot)]
+                         (if (unify-all args (vec (second pb))) true (do (rollback! sn) false)))))
+                   refs))))
+
 (defn- dyn-upcast?
   "Unsize between trait objects (the builtin upcast candidate): the same principal (or none in the target), the target's
-  auto traits among the source's"
+  auto traits among the source's; queue 600 H6: or the target's principal a supertrait of the source's (trait upcasting)"
   [a b]
   (let [pa (first (:principal (second a))) pb (first (:principal (second b)))]
-    (and (or (nil? pb) (= pa pb))
-         (every? (set (:autos (second a))) (:autos (second b))))))
+    (and (every? (set (:autos (second a))) (:autos (second b)))
+         (or (nil? pb) (= pa pb)
+             (and pa (upcast-principal! (:principal (second a)) (:principal (second b))))))))
 
 ;; queue 600 H4: a struct's Unsize (the builtin impl for structs, simplified): Foo<.., [T; N], ..> to Foo<.., [T], ..>, the same
 ;; struct whose type arguments are equal but one, an array that becomes a slice of its element (the struct's last field's
