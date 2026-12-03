@@ -7474,6 +7474,72 @@ a third flag that 1.99.1's reference does not, because the default -O0 adds an o
 - concat_swizzle, its {constant#0} and the INDEX-{constant#1} key are in core's export. Their rows are std's units' (std's
   targets), so the check is std's measure, not core's round.
 
+### Slice 32c: the exp_u128 chain closed; Assume in CTFE; a large scalar pair argument's alloca (queue 600c)
+
+**Merge.** bc044c6eb (the main line's slice 24 prep). doc/JOURNAL.md kept both sides.
+
+**cbc1b9a35 build_run (shared): NonDivergingIntrinsic::Assume in eval-promoted.**
+- hint::assert_unchecked's `assume(cond)` is, in CTFE, a check of the condition; false is UB (refused).
+- fmt::num's `const MAX_DEC_N = u128::MAX.ilog10() as usize + 1` now evaluates. Its call chain is ilog10 → checked_ilog10 →
+  NonZero::ilog10 → int_log10::u128 → assert_unchecked, using 31c's eight-deep calls and the {constant#0} key.
+- MAX_COEF_LEN and MAX_TEXT_LEN follow from it, and exp_u64 builds equal.
+- exp_u128 builds, and its chain's instances are equal. These include abort.rs's 4 core rows: assert_failed<Option<usize>,
+  Option<usize>>, `<Option<usize> as Debug>::fmt`, `<&usize as Debug>::fmt` and `<&Option<usize> as Debug>::fmt`.
+
+**94ae3a808 codegen (shared): a scalar pair argument larger than two registers.**
+- Such a pair is indirect only as a return. As an argument it arrives as its two halves, and a memory local stores them into
+  its alloca.
+- Ours left that local without an alloca and stored through a nil pointer: Option<u128>::unwrap_unchecked.
+
+**Core's round:**
+- items: 344, 343 equal; 1 differs, exp_u128 itself;
+- L2: 984/984 equal, which includes Range's spec_nth_back and size_hint, built after the inline round's `--add`.
+- No re-export was needed: both fixes act at build time.
+
+**Left:** exp_u128's own body.
+- rustc reads `DECIMAL_PAIRS[..]`, a `static &[u8; 200]`, as the static's pointee constant (`getelementptr` into the
+  anonymous byte string). Ours loads the pointer from the static.
+- Its siblings (exp_u64, the _fmt_inner bodies) load in both, with the same MIR form (`const {alloc: &&[u8; 200]}`).
+- What makes rustc's exp_u128 differ is still to be found.
+
+### Slice 33c: exp_u128's DECIMAL_PAIRS, the mechanism (queue 600c)
+
+The cause is in rustc_codegen_llvm, not in the MIR. rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs, `load_operand`
+(about line 777): before it emits a scalar's load, it checks whether the place is a global variable that is a constant with
+an initializer in this module and of the load's type. If so, it uses the initializer and emits no load.
+- In the std build's core units, `DECIMAL_PAIRS` (`static &[u8; 200]`) is defined in cgu.07, the unit of exp_u128 and of
+  u128's _fmt_inner and enc_16lsd: `hidden constant ptr @anon..32`.
+- exp_u128 is in that unit, so its `*DECIMAL_PAIRS` reads fold to `getelementptr @anon..32`.
+- exp_u64 and the other _fmt_inner bodies are in cgu.04, where the static is an `external hidden global` declaration with no
+  initializer, so they load. Ours loads everywhere, so they are equal.
+
+Porting it needs two facts our codegen does not have:
+- whether the static is defined in the function's own codegen unit (rustc's partitioning);
+- the static's initializer, here a pointer to its byte string's allocation.
+Taking both from rustc's IR at compare time would make the row depend on the record, so it is not done. No code change in
+this slice; the row stays differing (1 of core's 344 items).
+
+On vectors.rs's C3 in test/rust/aot-inputs-linux-amd64.edn ("callees 1592/1600, fn-symbols 884/892"): doc/rust/RUST-NOTES.md
+(the six run) records C3 own on all six eval cases, and says the AOT inputs were not re-recorded since. That row may be stale
+rather than refused facts. Re-recording it (`bin/rsi check --aot --record`, the host's) would show what is left; no class
+was claimed for it.
+
+### Slice 34c: load_operand's fold as an equivalence in lib-unit's compare (queue 600c, Decision 600-8)
+
+Decision 600-8 is not to port rustc's partitioning. b28880344 lib_unit.ae makes the compare accept the fold.
+- judge folds a define before comparing it again (fold-const-loads): each load of a constant global of our module
+  (inline's const-globals) of the global's own type becomes the global's initializer, and the load is dropped.
+- If that equals rustc's, the row is `:equal-fold`. It is printed as `lib-unit equal-fold .. (equal by fold of SYMBOLS)` and
+  counted apart in the summary (`(equal by fold N)`). The own tree takes it as an equal define.
+- The initializer is our own evaluated static. normalize compares its bytes against the anonymous constant rustc folded, as
+  it compares every other constant.
+- LIB_UNIT_FOLD=0 turns it off.
+- Negative control, beside the crossed control: the first equal-by-fold row folded with another constant global's initializer
+  of the same type (or `null`) must differ; if it does not, compare exits 1.
+
+Core's round: 344 items, 343 equal plus 1 equal by fold (exp_u128, DECIMAL_PAIRS), 0 differs. 984/984 L2. The fold control
+differs, as it must. `bin/rust-front pack-compare-test` passes.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,

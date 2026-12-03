@@ -27673,3 +27673,51 @@ the dead callee must not become an item at all).
 
 The entry's "the first three and assoc-const pass own" means cfg-expr.rs, var-defined-after-early-return.rs and assoc-const.rs:
 those three pass own; abi-sysv64-arg-passing.rs builds own and keeps its `:ci-param-width` class, as the same sentence says.
+
+## 2026-12-03 — Rust C6: slice 32c, abort.rs's 4 core rows (queue 600c, VM)
+
+What was done:
+- Merged bc044c6eb.
+- cbc1b9a35 build_run: eval-promoted takes the Assume statement as CTFE does, a check of its condition.
+  - fmt::num's MAX_DEC_N, MAX_COEF_LEN and MAX_TEXT_LEN evaluate.
+  - exp_u64 builds equal, and exp_u128 builds.
+  - abort.rs's 4 core rows (assert_failed<Option<usize>> and its Debug fmts) are equal in core's round.
+- 94ae3a808 codegen: a scalar pair argument larger than two registers stored into its alloca (Option<u128>::unwrap_unchecked).
+- Core's round: 343/344 items and 984/984 L2. No export changed, because both fixes are build-time.
+- Left: exp_u128's DECIMAL_PAIRS read. rustc gives the static's pointee constant; ours loads the static.
+
+Why: the coordinator's slice 32c.
+Sources: rustc-1.99.1-src's rustc_const_eval/src/interpret/step.rs (NonDivergingIntrinsic::Assume), library/core/src/hint.rs,
+library/core/src/fmt/num.rs, rustc_target's x86_64 Rust ABI (scalar pair arguments).
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 33c, exp_u128's DECIMAL_PAIRS (queue 600c, VM)
+
+What was done:
+- Found the mechanism; no code change. rustc_codegen_llvm's load_operand (builder.rs) uses a constant global's initializer
+  in place of its load when the global is defined in the same LLVM module.
+  - DECIMAL_PAIRS is defined in core's cgu.07, exp_u128's unit, so exp_u128's reads fold to its byte string.
+  - exp_u64 (cgu.04) loads, as ours does everywhere.
+- Porting it needs rustc's CGU partitioning and the static's initializer in our codegen. The row is left with the finding.
+- vectors.rs's C3 row in the AOT inputs is likely stale: RUST-NOTES' six run records C3 own on all six and says the AOT
+  inputs were not re-recorded. Not claimed.
+
+Why: the coordinator's slice 33c.
+Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval); std's IR at the pin (core's cgu.04
+and cgu.07).
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 34c, load_operand's fold judged equal (queue 600c, VM)
+
+What was done:
+- Following Decision 600-8, b28880344 lib_unit.ae: compare folds our loads of a constant global into its initializer and
+  judges again. Equal that way is `equal by fold`, counted apart, with a negative control that refolds with another
+  initializer and must differ.
+- Core's round: 343 equal plus 1 equal by fold (exp_u128); 984/984 L2. The fold control differs. pack-compare-test passes.
+
+Why: the coordinator's slice 34c (Decision 600-8 in tasks/ANSWERS.md).
+Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval).
+
+No gate.
