@@ -8247,6 +8247,27 @@ no change.
 
 For 600c: re-export num-{impl#9}-rotate_left (an inline-round key) with the unicode keys of 30g.
 
+### Slices 39g-40g: gimli's next_row chain (600e's), addr2line's MappedLookup (queue 600g)
+
+On 600-s24-merge with a copy of q572's slice 23 caches. 39g: gimli's next_row was refused on its #[inline(always)] callee
+next_instruction. That callee was refused on `LineInstruction::<R, _>::parse`: Offset was left unresolved, being bound
+only by the impl's `where R: Reader<Offset = Offset>`. 600e's 8f815d11a (merged, 9559eaf7b) already fixes it. My own
+route was the impl's clauses as the function's, plus a rigid projection equate. It changed the same one gimli body and
+nothing more, so it was discarded. LineInstruction::parse, version, standard_opcode_lengths and offset_from are gimli
+keys, which 600e exported in its cache and 600c records.
+
+40g: addr2line's lookup.rs constructs `MappedLookup { original, mutator }` inside `LookupResult::Load { .. }`. Its T is
+named only by `F: FnOnce(L::Output) -> T`. rustc's check_expr_struct equates the expectation (adt_ty_hint) with the
+literal's type before its fields, so T is the return type's. Ours left `_`, and find_frames laid MappedLookup's 48-byte
+local out as 1 byte. typeck fd9f6c420 unifies a struct literal's type with an expected type of the same ADT before its
+fields are checked.
+
+Checks: addr2line re-exported, 3 bodies changed (map, MappedLookup::resume, LoopingLookup::new_lookup), with no inference
+variable left. gimli: 0 of 388 changed. Probe b86 (L2 to the std targets): addr2line::{impl#1}::find_frames, resume,
+new_lookup and new_complete equal. std's Context::find_frames (re-exported) now has the 48-byte local. With ec64f5f4c
+merged (b88), its one difference left is an extra 1-byte drop-flag alloca (the drop-flag class), and object's
+SymbolTable::parse is equal.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

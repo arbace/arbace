@@ -27832,3 +27832,15 @@ Mechanism: mono's unit-callees skipped every #[rustc_intrinsic]; rustc_codegen_l
 fallback bodies (600g's 37g symbol), so core's unit holds the instance. `arbace/rust/front/mono.ae` (fbd167c03): they are L2 callees as
 type_id_eq is (31e); with core keys `intrinsics-rotate_left` and `intrinsics-rotate_right` exported in the copy, probe c35b (root
 lowercase::lookup): rotate_left::<u64> equal.
+
+## 2026-12-03 — Slices 39g-40g: gimli's next_row chain, addr2line's MappedLookup (queue 600g, VM)
+
+On 600-s24-merge. 39g: gimli's next_row chain came down to LineInstruction::parse's Offset, bound only by the impl's
+where-clause projection. 600e's 8f815d11a fixed it first. My different route (the impl's clauses as the function's, plus
+a rigid projection equate) fixed the same body and nothing more, so I discarded it and merged 9559eaf7b. 40g: typeck
+fd9f6c420 equates a struct literal with an expected type of the same ADT before its fields, as rustc's
+check_expr_struct's adt_ty_hint does (addr2line's MappedLookup T). Alternative considered: inferring T from the struct's
+where clause `F: FnOnce(..) -> T` through the closure's obligation. It was not taken because rustc gets it from the
+expectation first. Checks: addr2line 3 bodies changed (the fixed ones), gimli none; addr2line's find_frames chain equal.
+std's Context::find_frames is left with a drop-flag alloca (600c's family). Merged ec64f5f4c (600e 32e). Survey "Slices
+39g-40g".
