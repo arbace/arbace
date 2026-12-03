@@ -4310,3 +4310,9 @@ free after the close. `test/programs/file-lock` is the Java level on the shipped
 `OverlappingFileLockException`, another process (the executable run again through `ProcessHandle.current().info()`)
 getting null, sharing a shared range, waiting in `lock()` until the release, and finding the file free after a release or
 a close.
+
+**A25, `ProcessHandle.current().pid()`: present.** `overlay/jdk/variants/ProcessHandleImpl.ae` makes the current handle of
+`ProcessHandleImpl.getCurrentPid0` (`os.Getpid`, `go/arbace/jrt/hostproc_linux.ae`) and `isAlive0`; `TestProcessHandles`
+(process_test.ae) holds the native to `os.Getpid()` and its parent to `os.Getppid()`, and `info()` (command from
+`/proc/PID/exe`, arguments, start time) is the same file's. `test/programs/file-lock` holds the Java level: `pid()`
+equal to the kernel's name of the process (`/proc/self`), positive, `isAlive()`.

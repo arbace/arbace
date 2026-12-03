@@ -30369,3 +30369,13 @@ Java level: tryLock, the table, another process, waiting in lock(), release and 
 the second was withdrawn at the lead's request (Ghidra's job 4 build first), and the disk then fell from 35 GiB to 14 GiB
 under that build, so no test ran. To run: `HEAVY_MEM_GIB=8 GOMEMLIMIT=8GiB bin/heavy-lock bin/jrt test --package jrt -run TestHostFileLock -v`
 (ARBACE_HOST_EXE=main's stage 0), then `bin/arbace-go --build-program --check file-lock spi-legacy`.
+
+## 2026-12-03 — g3-jrt-1203, A25: ProcessHandle.current().pid() (present)
+
+Checked by reading: `overlay/jdk/variants/ProcessHandleImpl.ae` builds the current handle from
+`ProcessHandleImpl.getCurrentPid0` (go/arbace/jrt/hostproc_linux.ae, `os.Getpid`) and `isAlive0`; jrt's own
+`TestProcessHandles` (process_test.ae) holds the native to `os.Getpid()`, `parent0` to `os.Getppid()`, and `info()`'s
+command is `/proc/PID/exe`'s link. Nothing to build. The Java level is a line of `test/programs/file-lock` (A24's fixture):
+`pid()` positive and equal to the number `/proc/self` names, `isAlive()`, and the same handle's `info().command()` is the
+executable the program runs itself by (the child process of that fixture). Not run yet (see A24's entry: no build was
+possible within the disk rule).
