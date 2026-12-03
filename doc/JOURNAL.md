@@ -27350,3 +27350,31 @@ Merged 600c's b85f53a4b without a fetch. Two fixes, both in build_run.ae, both c
   can evaluate the constant.
 Probe b65: 3,513 of 3,522 L2 callees equal (b60 before: 3,502); the rest are claimed by others. small_sort_general_with_scratch
 was 600c's (29c) already; my own draft of it was dropped. Survey "Slice 28g".
+
+## 2026-12-03 — H5: if-generic's run, expand.ae's two classes and the codegen class (queue 600 H5, main host)
+
+What was done: on `rust-host-1202c` after H4's 6b1c36984 (doc/rust/RUST-NOTES.md, "H5"), the night of 2026-12-02. Task 1, H4's
+regression: 5de8b4552 (build_run.ae: rustc's InstSimplify simplify_primitive_clone over a non-generic program item's body, so
+the derived `Pair::clone` copies `isize` where it called `<isize as Clone>::clone`, which neither the unit nor the lowered std
+defines; expr/if-generic.rs passes own). Task 2, expand.ae's two classes, before one core-attrs rebuild: 68452f863 (`file!()` the
+path as given, source_util's expand_file; `panic!`/`unreachable!` by the call's edition as rustc_builtin_macros' edition_panic.rs,
+std's `panic_2015` before 2021, `assert!`'s unqualified `panic!` as assert.rs' panic_path) with b1bc3a290 (build_check.ae binds
+`*file-name*`); thread-local-static-reference-70673.rs and match-range-infer.rs build own and pass, the first after 63d9bd196
+(build_run.ae's tls-init: a thread-local's initializer with pointers to nested values; with it the legacy module constants
+`std::u16::MAX`, `std::f32::EPSILON`) and de0ce8ddc (codegen.ae: such a thread-local as const_alloc_to_llvm's packed struct).
+Found on the way: 5a84ab18f (expand_derive.ae: the cfg a cfg_attr expands to configures the item; cfg/true-false.rs) and
+4e1413478 (resolve.ae: a 2015 crate's prelude import `{{root}}::std::prelude::rust_2015` was looked up with `{{root}}`, so 2015
+crates had no std prelude and a pattern `None` was a binding; const-generics/type-dependent/issue-61936.rs). Task 3, "codegen
+refused" (7): three fixed (primitive-type-module-deprecated-paths.rs by 63d9bd196, issue-61936.rs by 4e1413478,
+rvalue-lifetime-drop-timing.rs by 93c2f5d8c, typeck.ae's check_pat_box), the two coroutines (no StateTransform) and the trait
+upcast (TraitVPtr slots) diagnosed, va_arg the known class. The rsi records' header naming rustc 1.100.0 is the header's
+`rustc --version` probe alone: the helper links the pinned 1.99.1 driver and the records' core hash is 1.99.1's.
+
+Results (H3's pack and pins as H4, restored after; no --record): core-attrs 31 min 10 s, 10,399 functions; the 76: built own
+59 -> 65, pass 67 -> 70 (every own program passes); the 87: pass 74 -> 77; not own 11 (codegen refused 4, pipeline failed 4,
+record body 2, local instance not collected 1). synthetic 67 of 67 own 67, samples 6 of 6 own 5: H4's. `bin/rust-front
+essential` passed (340 s), `core-essential` passed (270 s).
+
+Alternatives considered: building StateTransform for the coroutines and the upcast's vtable slots (each a pass of its own, beyond
+the part); taking the "pipeline failed" class (5, the smaller; cfg-expr.rs's fragment-aware cfg left); making the probe's
+RF_CORE_ATTRS=none results the measure (they differ from the real build's, var-defined-after-early-return.rs's reason among them).

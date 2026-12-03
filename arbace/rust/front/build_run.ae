@@ -103,7 +103,9 @@
       (when sz (case nm "SIZE" (list 'scalar sz 8) "ALIGN" (list 'scalar al 8) "IS_ZST" (list 'scalar (if (zero? sz) 1 0) 1)))))
   ;; RF15: f32's and f64's associated constants (library/core/src/num/f32.rs and f64.rs: their bits as CTFE evaluates them,
   ;; NAN 0.0 / 0.0 rustc_apfloat's positive quiet NaN)
-  (when-let [[_ t nm] (re-matches #"const core::f(32|64)::<impl f(?:32|64)>::([A-Z_0-9]+)" text)]
+  ;; (queue 600 H5: also the legacy module constants, `std::f32::EPSILON`, f32.rs' `pub const EPSILON: f32 = f32::EPSILON;`)
+  (when-let [[_ t nm] (or (re-matches #"const core::f(32|64)::<impl f(?:32|64)>::([A-Z_0-9]+)" text)
+                          (re-matches #"const (?:core|std)::f(32|64)::([A-Z_0-9]+)" text))]
     (let [f32? (= t "32")
           bits (get (if f32?
                       {"MAX" 0x7f7fffff "MIN" 0xff7fffff "MIN_POSITIVE" 0x00800000 "EPSILON" 0x34000000 "NAN" 0x7fc00000
@@ -117,7 +119,10 @@
                     nm)]
       (cond bits (list 'scalar (bigint bits) (if f32? 4 8))
             ints (list 'scalar (if (neg? ints) (+ ints 4294967296) ints) 4))))
-  (when-let [[_ t nm] (re-matches #"const core::num::<impl ([iu](?:8|16|32|64|128|size))>::(MIN|MAX|BITS)" text)]
+  ;; (queue 600 H5: also core's legacy integer modules' MIN and MAX, `std::u16::MAX`: legacy_int_modules.rs' macro-made
+  ;; `pub const MAX: $T = $T::MAX;`, the type's constant)
+  (when-let [[_ t nm] (or (re-matches #"const core::num::<impl ([iu](?:8|16|32|64|128|size))>::(MIN|MAX|BITS)" text)
+                          (re-matches #"const (?:core|std)::([iu](?:8|16|32|64|128|size))::(MIN|MAX)" text))]
     (let [n (if (str/ends-with? t "size") 64 (parse-long (subs t 1)))
           signed? (str/starts-with? t "i")
           m (fn [k] (reduce * 1N (repeat k 2N)))]
@@ -2374,6 +2379,37 @@
 (defn- region-args? [args]
   (every? #(and (vector? %) (#{:re-erased :re-static :re-early :re-bound} (first %))) args))
 
+(defn- primitive-clone-block
+  "queue 600c: simplify_primitive_clone: a block whose call is Clone::clone of a trivially pure clone copy Self
+  (Ty::is_trivially_pure_clone_copy: `<&T as Clone>::clone`, `<&str as Clone>::clone` in Formatted's derived clone; the
+  runtime body's callee by its definition, core's impls of `&T`, the raw pointers and the primitives), its argument a place,
+  made `dest = copy (*arg)` and a goto to its target; nil when the block's terminator is no such call"
+  [blk]
+  (let [t (:term blk)]
+    (when-let [[dest pl target] (when (and (seq? t) (= 'call (first t)))
+                                  (let [[_ _ cargs dest target] t
+                                        cl (some #(when (and (seq? %) (= 'callee (first %))) (second %)) t)
+                                        a (first cargs)]
+                                    (when (and (integer? target) (map? cl)
+                                               (re-matches #"(std|core)::clone::impls::<impl (std|core)::clone::Clone for (&T|\*const T|\*mut T|[iu](8|16|32|64|128|size)|f(16|32|64|128)|bool|char|!)>::clone" (str (:def cl)))
+                                               (= 1 (count cargs)) (seq? a) (#{'move 'copy} (first a)) (seq? (second a))
+                                               (= 'place (first (second a))))
+                                      [dest (second a) target])))]
+      (-> blk
+          (update :stmts #(conj (vec %) (list 'assign dest (list 'use (list 'copy (apply list (concat pl ['(deref)])))))))
+          (assoc :term (list 'goto target))))))
+
+(defn- program-primitive-clones
+  "queue 600 H5: simplify_primitive_clone (InstSimplify-before-inline, -O0's too) over a program's runtime body BODY of a
+  non-generic item: rustc's optimized MIR of `#[derive(Clone)] struct Pair { a: isize, .. }`'s clone copies the fields, where
+  ours called `<isize as Clone>::clone`, core's `#[inline(always)]` function (core-attrs' clone.rs) that neither the unit nor
+  the lowered std defines (if-generic.rs, undefined at the run since H4). Rustc's -O0 passes run before codegen, ours stop
+  before them: this one alone removes a call, so it alone is made here. A generic item's instance keeps its call (rustc
+  simplifies the generic MIR: test_generic::<bool>'s `<bool as Clone>::clone`, the record's body)"
+  [body]
+  (let [bs (mapv #(or (primitive-clone-block %) %) (:blocks body))]
+    (if (= bs (:blocks body)) body (assoc body :blocks bs))))
+
 (defn- o0-inst-simplify
   "InstSimplify's simplify_ref_deref (instsimplify.rs, -O0's BeforeInline): `_d = &(*_b)` (or &mut, or a raw pointer of it)
   whose type is _b's is `_d = copy _b`; [body changed?]"
@@ -2397,26 +2433,11 @@
                   :else st))
               st))
         b (update body :blocks (fn [bs] (mapv (fn [x] (update x :stmts #(mapv f %))) bs)))
-        ;; queue 600c: simplify_primitive_clone: a call of Clone::clone whose Self is trivially pure clone copy
-        ;; (Ty::is_trivially_pure_clone_copy: `<&T as Clone>::clone`, `<&str as Clone>::clone` in Formatted's derived clone; the
-        ;; runtime body's callee by its definition, core's impls of `&T`, the raw pointers and the primitives), its argument a
-        ;; place, made `dest = copy (*arg)` and a goto to its target
+        ;; queue 600c: simplify_primitive_clone (primitive-clone-block)
         pclone (fn [blk]
-                 (let [t (:term blk)]
-                   (if-let [[dest pl target] (when (and *primitive-clone* (seq? t) (= 'call (first t)))
-                                               (let [[_ _ cargs dest target] t
-                                                     cl (some #(when (and (seq? %) (= 'callee (first %))) (second %)) t)
-                                                     a (first cargs)]
-                                                 (when (and (integer? target) (map? cl)
-                                                            (re-matches #"(std|core)::clone::impls::<impl (std|core)::clone::Clone for (&T|\*const T|\*mut T|[iu](8|16|32|64|128|size)|f(16|32|64|128)|bool|char|!)>::clone" (str (:def cl)))
-                                                            (= 1 (count cargs)) (seq? a) (#{'move 'copy} (first a)) (seq? (second a))
-                                                            (= 'place (first (second a))))
-                                                   [dest (second a) target])))]
-                     (do (reset! changed true) (reset! cloned true)
-                         (-> blk
-                             (update :stmts #(conj (vec %) (list 'assign dest (list 'use (list 'copy (apply list (concat pl ['(deref)])))))))
-                             (assoc :term (list 'goto target))))
-                     blk)))
+                 (if-let [x (when *primitive-clone* (primitive-clone-block blk))]
+                   (do (reset! changed true) (reset! cloned true) x)
+                   blk))
         b (update b :blocks #(mapv pclone %))
         ;; queue 600c (slice 29c): simplify_duplicate_switch_targets (simplify.rs, InstSimplify's last step per block): a
         ;; switch's targets that are its otherwise dropped (gimli's Attribute::value: `match self.name` arms a macro left
@@ -3579,12 +3600,16 @@
                                                                             (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
                                           (variant-bytes l vidx fields)))}
                     local? (fn [b] (str/starts-with? (str (:def-id b)) "DefId(0:"))
+                    ;; queue 600 H5: the collector's instances with a type or const argument (program-primitive-clones)
+                    generic-insts (set (for [[nm [_ args]] (:instances facts) :when (not (region-args? args))] nm))
                     ext-syms (set (map :symbol (:ext-items facts)))
                     rec-by-name (into {} (for [r rec-bodies] [(:name r) r]))
                     body-form (fn [nm]
                                 (let [[b err] (get ours nm) rec (or (get rec-by-name nm) {:name nm})]
                                   (if b
                                     (try (let [r (runtime-body b rec nf abort?)
+                                               ;; queue 600 H5: a non-generic item's primitive clones copies, as rustc's MIR
+                                               r (if (contains? generic-insts nm) r (program-primitive-clones r))
                                                r (if (control?) (walk #(if (= "Add" %) "Sub" (if (= "AddWithOverflow" %) "SubWithOverflow" %)) r) r)
                                                r (assoc r :phase "arbace-built+cleanup")]
                                            (swap! lines conj (str "ours   " nm))
@@ -3747,9 +3772,13 @@
                                                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "tls-init: the call of" cd (.getMessage x))))
                                                               nil)
                                                             (finally (swap! depth dec)))))
-                                              r (binding [*const-call* call *arg-values* nil] (eval-promoted sb nil nil uv nil nil lay nil true))]
-                                          (if (and (vector? (:bytes r)) (empty? (:relocs r)))
-                                            {:bytes (:bytes r) :align (:align r)}
+                                              ;; (queue 600 H5: a borrow's value a nested allocation, kept as the value itself:
+                                              ;; `#[thread_local] static A: &u8 = &42;`, its pointer to a constant 42)
+                                              nest (fn [v] (select-keys v [:bytes :align :relocs :init]))
+                                              r (binding [*const-call* call *arg-values* nil] (eval-promoted sb nil nest uv nil nil lay nil true))
+                                              plain? (fn plain? [v] (and (vector? (:bytes v)) (every? (fn [[_ t]] (and (map? t) (plain? t))) (:relocs v))))]
+                                          (if (plain? r)
+                                            (cond-> {:bytes (:bytes r) :align (:align r)} (seq (:relocs r)) (assoc :relocs (vec (:relocs r))))
                                             {:why (str "a value with pointers " (pr-str (:relocs r)))}))
                                         {:why "no built body"})
                                       (catch Throwable e {:why (str (.getMessage e))}))))

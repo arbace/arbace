@@ -45,6 +45,13 @@
 ;; the same definition's tokens many times: the resolution and the definitions, keyed by span, need them distinct)
 (def ^:dynamic *virtual* nil)
 (def ^:dynamic *prelude-crate* nil)
+;; queue 600 H5: the root file's name as rustc was given it (rsi's plan's path relative to the checkout or the UI corpus's
+;; root), which file!() expands to (source_util.rs' expand_file: the path as given, a relative one not remapped); nil: the
+;; root file's canonical path (the oracles' runs, given the absolute path). build_check's with-program binds it
+(def ^:dynamic *file-name* nil)
+;; queue 600 H5: an atom (expand-file binds it): the marks of expansions a std macro without
+;; #[allow_internal_unstable(edition_panic)] transcribed, whose edition (std's, 2024) decides a panic! they write
+(def ^:dynamic *std-marks* nil)
 ;; queue 400: when true, a `$x:block` fragment goes into the output as its own tokens, not as a placeholder: libc's f! and
 ;; safe_f! put `$body:block` where a function's body stands (`fn $i(..) -> $ret $body`), which rustc's parser takes as the
 ;; NtBlock's block (parse_block_common: an interpolated block) and the placeholder ident is no block to the native parser;
@@ -893,6 +900,10 @@
   [mac input]
   (let [mark (fresh-mark)
         input (if (some #(or (= :DocComment (tkind %)) (:g %)) input) (desugar-doc-comments input) input)]
+    ;; queue 600 H5: edition_panic's use_panic_2021 goes up past a macro with allow_internal_unstable(edition_panic)
+    ;; (debug_assert!; assert!, panic! and unreachable! are builtins) and stops at any other: std's macros are 2024's
+    (when (and *std-marks* (str/includes? (str (:name mac)) "::") (not= "core::macros::debug_assert" (str (:name mac))))
+      (swap! *std-marks* conj mark))
     (when *mark-crates*
       (swap! *mark-crates* assoc mark (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
       ;; RF12: a macro 2.0's tokens resolve at its definition (def-site hygiene)
@@ -941,6 +952,15 @@
 (defn- path-form [segs m]
   (list 'Path :span (foreign-span m) :segments (mapv (fn [s] (list 'PathSegment :ident (id-form s m) :args 'None)) segs)))
 
+(defn- panic-2015-mac
+  "queue 600 H5: the panic_2015 (or unreachable_2015) macro a pre-2021 call expands to: std's panic_2015 (std::rt::begin_panic)
+  for a std crate's `panic!`, core's for `core::panic!`, a no_std crate's and unreachable!"
+  [nm call]
+  (if (= nm "unreachable")
+    (get *std* "unreachable_2015")
+    (or (when-not (or (= "core" (:crate call)) (= "core" (:prelude *root*))) (get *std* "std::panic::panic_2015"))
+        (get *std* "panic_2015"))))
+
 (defn- builtin
   "A builtin macro's expansion: items (to parse in the call's position) or a form {:ast X}"
   [nm input call]
@@ -948,19 +968,25 @@
     (case nm
       ("format_args" "const_format_args") {:ast (cond-> (format-args input false m) (:fspan call) (fset :span (apply list (concat (:fspan call) [m]))))}
       "format_args_nl" {:ast (cond-> (format-args input true m) (:fspan call) (fset :span (apply list (concat (:fspan call) [m]))))}
+      ;; queue 600 H5: edition_panic.rs' expand_panic: before 2021 (use_panic_2021 false: the call's edition, the crate's or a
+      ;; std macro's, :ed2021 below) panic_2015 / unreachable_2015 (`panic!("..")` is std::rt::begin_panic::<&str>, no format)
       ("panic" "unreachable")
+      (if-let [mac (when-not (:ed2021 call) (panic-2015-mac nm call))]
+        (expand-rules mac input)
       {:ast (list 'Expr :kind (list 'MacCall (list 'MacCall :path (path-form ["$crate" "panic" (str nm "_2021")] m)
                                                    :args (list 'DelimArgs :dspan (list 'DelimSpan :open (foreign-span m) :close (foreign-span m))
                                                                :delim 'Parenthesis :tokens (items->stream input))))
-                  :span (foreign-span m) :attrs [])}
+                  :span (foreign-span m) :attrs [])})
       "assert"
       (let [parts (split-commas input)
             cond-items (first parts)
             msg (when (next parts) (vec (apply concat (interpose [(titem (ftok :Comma nil nil nil 0 :Alone) m)] (rest parts)))))
             c (parse-fragment cond-items :expr)]
+        ;; queue 600 H5: assert.rs' panic_path: `$crate::panic::panic_2021!` from 2021 on, before it an unqualified `panic!`
+        ;; (std's or core's as the crate's prelude names it, then panic_2015 by the same call's edition)
         {:ast (if msg
                 (list 'Expr :kind (list 'If (list 'Expr :kind (list 'Unary 'Not c) :span (foreign-span m) :attrs [])
-                                        (list 'Block :stmts [(list 'Stmt :kind (list 'Expr (list 'Expr :kind (list 'MacCall (list 'MacCall :path (path-form ["$crate" "panic" "panic_2021"] m)
+                                        (list 'Block :stmts [(list 'Stmt :kind (list 'Expr (list 'Expr :kind (list 'MacCall (list 'MacCall :path (path-form (if (:ed2021 call) ["$crate" "panic" "panic_2021"] ["panic"]) m)
                                                                                                                             :args (list 'DelimArgs :dspan (list 'DelimSpan :open (foreign-span m) :close (foreign-span m))
                                                                                                                                         :delim 'Parenthesis :tokens (items->stream msg))))
                                                                                                 :span (foreign-span m) :attrs []))
@@ -979,7 +1005,8 @@
       "stringify" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (items-text input)) :suffix 'None)) :span (foreign-span m) :attrs [])}
       "line" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (first (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
       "column" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (second (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
-      "file" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (.getCanonicalPath (File. ^String (:file *root*))) :suffix 'None)) :span (foreign-span m) :attrs [])}
+      ;; queue 600 H5: the root file's path as rustc was given it (*file-name*), else its canonical path
+      "file" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (or (:given *root*) (.getCanonicalPath (File. ^String (:file *root*))))) :suffix 'None)) :span (foreign-span m) :attrs [])}
       ;; round 54 (std's lib.rs: `include!("../../core/src/primitive_docs.rs");`): in an item's place the file's items
       "include" {:ast (if (= :items (:kind call)) (include-items input) (include-expr input))}
       ;; round 54: env! of the variables std's build script sets (library/std/build.rs: STD_ENV_ARCH, the target's arch)
@@ -1182,6 +1209,12 @@
             (cond user (expand-rules user input)
                   (contains? std-builtins nm)
                   (builtin nm input {:span (or site [0 0 0 0]) :kind kind
+                                     ;; queue 600 H5: use_panic_2021: the call's edition, the crate's unless a std macro
+                                     ;; (not debug_assert!) wrote it; the path's first segment (`core::panic!`)
+                                     :ed2021 (or (>= (long (:ed *root*)) 2021)
+                                                 (boolean (and *std-marks* (contains? @*std-marks* (span-mark sp)))))
+                                     :crate (let [segs (:segments (apply hash-map (rest (fget mac :path))))]
+                                              (when (next segs) (second (fget (first segs) :ident))))
                                      ;; RF10: a call written in a std macro's definition: its place there (`$crate::format_args_nl!(..)`)
                                      :fspan (let [cl (some-> (fget mac :args) (fget :dspan) (fget :close))]
                                               (cond
@@ -1344,9 +1377,12 @@
                    (let [[_ path info body] f
                          nm (last (str/split path #"::"))
                          toks (second (fget (fget body :body) :tokens))]
-                     (if (or (:builtin info) (contains? m nm))
-                       m
-                       (assoc m nm {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
+                     (cond (:builtin info) m
+                           ;; queue 600 H5: std's own panic_2015 (rt::begin_panic) beside core's, by its path
+                           (= path "std::panic::panic_2015")
+                           (assoc m path {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})
+                           (contains? m nm) m
+                           :else (assoc m nm {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
                    m)))))))
 
 (defn- collect-user-macros [crate]
@@ -1387,7 +1423,9 @@
         ^objects toks toks
         by-span (into {} (for [i (range (dec (alength toks))) :let [^Tok t (aget toks i)]] [(lx/span-vec src (.-lo t) (.-hi t)) i]))
         crate (nat/out tree src toks mt ed)]
-    (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file}
+    (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*
+                      :prelude (or *prelude-crate* (if (some #(= "no_std" (attr-name %)) (fget crate :attrs)) "core" "std"))}
+              *std-marks* (atom #{})
               *std* std-macros
               *macros* (atom {})
               *frags* (atom {})
