@@ -29677,6 +29677,60 @@ tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two l
 - **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
   before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
 
+## 2026-12-02 — jdk26u fully optional: a survey (jdk-optional-survey-1202)
+
+The user's day plan (the entry above, its second line): measure what still needs the jdk26u checkout (`/root/jdk26u` at
+`baf63fbe42b8758448fee570a9d9bb914272d259`, its sources, tests and build tree) or a system JDK, with a plan and an estimate.
+Written as doc/JDK-OPTIONAL-SURVEY.md, design only, at `mac/next` `a8b0a0073`. No code changed.
+
+How it was measured:
+- The scripts and `test/` files that name `/root/jdk26u`, `$JDK`, `JDK_SRC`, `java26.bash` or `frozen.bash`, or run `java`, `javac`
+  or `javap`, read.
+- `test/gate/steps.edn` parsed: 251 steps, with their hosts, pins, parts and phases.
+- The 11-06 clean run's audit read: `.tmp/gate-clean/59f546ada...logs/gate/*.paths`, 64 step logs reading jdk26u. It predates the own
+  platform and the JVM-free gate, so only its `src/`, `make/` and `test/` reads still hold.
+- Six light probes on next's gate executable (`.tmp/gate-exe/cf7c396288186d1a505b`) and main's stage 0, with `JDK` and
+  `ARBACE_FROZEN_JAVA_HOME` naming a missing directory.
+- Sizes taken with tar and `xz -6` on the checkout.
+
+Findings:
+- **The essential gate still reads jdk26u.**
+  - `jrt-derive` reads 108 source files and fails at once without them.
+  - `java-check` (and, from the audit, `java-compiled`) read two data files of `test/jdk/java/util/Properties/`. Without them t05583
+    and t05592 fail. The other essential tests pass, `test.root` falling back to the file's directory.
+  - The four essential steps that pin the platform pass while the own platform's cache is present (`j2g-edge verify` passed in
+    2 m 13 s with no jdk26u). On a miss, only the full tier's `javac-tool` can make that cache, from jdk26u's sources.
+  - The ct.sym cache key hashes `CreateSymbols.java` and the symbols data. Without them the link is skipped with a warning.
+- **The full and weekly tiers read jdk26u in 22 steps.** Of these, 20 are full steps (11 of them parted into 50 parts) and 2 are
+  weekly steps; the count leaves out two weekly parts of full steps.
+  - Most of them read only `src/`, `make/` and `test/`.
+  - `javac-verify` also reads the build tree: `spec.gmk` and `support/gensrc`.
+  - `gate-tests` fails 2 checks without a JDK (`frozen-test.bash` sources `frozen.bash`, which runs `java -version`).
+  - The clean run's `--pins` requires JDK 26.
+- **The oracle tier has 8 steps.** Seven are already absent where `:jdk` is none. `java-sources-oracle` (host `:stage0` alone)
+  would fail instead.
+- **The brief's counts were the table before the JVM-free gate.** Today 2 non-oracle steps declare `:jdk`. 33 steps pin the platform,
+  not 29. The fixpoint reads nothing of jdk26u.
+- **Sizes.** The whole tree is 712 MB, or 78.7 MB as xz. `test/` is 28.1 MB as xz. The sources the gate reads (classes, data and the
+  needed `make/`) are 26.1 MB as xz, about 60 MB with all of `make/` and `test/`. A shallow `.git` of the commit is 154 MB.
+
+Recommended: JDO1 (b). jdk26u's whole tree at the pinned commit would be fetched once per host into the main checkout's `.tmp/`, by
+a shallow git fetch pinned by its commit and tree id. The tools would take it through one resolver, so their existing commit checks
+stay. `javac-verify`'s build-tree reads would become records (the version strings from `platform-gensrc.edn`, the generated files
+against the own pin and pack), with the build comparison moved to the oracle tier. No JDK would be needed outside the oracle tier:
+`gate-tests` would get a fabricated JDK, and the clean run's JDK and jar pins would apply only with `--oracle`. A host `:jdk26u` would
+make `java-sources-oracle` absent rather than failed. The proof would be a clean run and a weekly run in a bubblewrap namespace with
+the checkout and the JDKs masked. Plan JO1-JO5: 5.5-7.5 working days and two nights. `gate_key` moves once, in a key window. Open for
+the user: JDO1-JDO10.
+
+Alternatives considered:
+- (a) moving every reader to the oracle tier. It is cheap, but takes Java's conformance check and repr/java's corpora out of the gate.
+- (c) committing the tree or a slice: 60-79 MB in git, again at each jdk26u sync. The repository is 616 MB, the user's GitHub-size
+  concern.
+- (c') records in place of the sources. It loses the verifies' proof.
+
+Not verified: a GitHub shallow fetch by commit id (no network allowed today); `java-compiled`'s two failures (from the audit and the
+code, not re-run). The tree stays needed on this host by the oracle tier and by `/root/alliin`.
 ## 2026-12-02 — The user's decisions on making jdk26u optional: JDO1-JDO10 as recommended, JO1-JO4 started now
 
 The survey is doc/JDK-OPTIONAL-SURVEY.md on branch jdk-optional-survey-1202 (eef0aa1f3), not yet merged. It found that the
@@ -29741,3 +29795,70 @@ The user then decided, each as recommended:
   RVS12 (a)'s hand-made torture packs wait with them.
 
 The `:na` marks are to be applied in the records at RV9 or when the line resumes.
+
+## 2026-12-02 — jdk26u optional, JO1 and JO2 built: the tree by its pin, the essential tier settled
+
+Branch jdk-optional-1202 from c51bf4b40, light day work (JDO9 (b)); doc/JDK-OPTIONAL-SURVEY.md, "As built: JO1, JO2". JO3 and JO4
+are another branch's (jdk-optional-jo34-1202).
+
+The fetch (JDO2 (a), JDO3 (a), the user's approval of the day): `bin/jdk26u fetch`, one `git fetch --depth 1 --no-tags` of
+https://github.com/openjdk/jdk26u's commit baf63fbe42b8758448fee570a9d9bb914272d259 (git's own user agent, nothing else sent), 49 s,
+143.9 MiB of pack, 714 MB of files, into /root/arbace/.tmp/jdk26u/baf63fbe42b8758448fee570a9d9bb914272d259 with its stamp beside it.
+Its tree id is 6620560f9141cd8d5f42152b03fa7232d720fc76, /root/jdk26u's at the same commit; the two hold the same 70,787 tracked files,
+modes and bytes (compared file by file; /root/jdk26u only read, `git --no-optional-locks`).
+
+What was built:
+- JO1: `bin/lib/jdk26u.bash`, the one resolver (`$JDK`, else /root/jdk26u at the pin, else the verified fetch in the main checkout's
+  .tmp/jdk26u), with the pin (the commit and the tree id) beside it; `bin/jdk26u fetch|check|path|test` (`make jdk26u-fetch`,
+  `jdk26u-check`), its fake-tree test in gate-tests; the resolver in the scripts and namespaces of the survey's §1; `gate_env` exports
+  `JDK` as resolved; the `outside` step holds that tree to the commit and tree id; the audit's outside rule takes it and fails a read of
+  the local checkout when another tree was resolved; the caches row. JDO10 (a): the resolver is out of gate_key, gate_rest_key and the
+  javac keys, keyed instead with the pin jdk/javac/platform.sha256 by gate.plan (and covered by that pin in the audit).
+- JO2: ct.sym's cache key on jdk26u's commit and tree id instead of reading CreateSymbols.java and the symbols' data, with the link
+  taking a made ct.sym of the pin's bytes while the key's own is not made yet; a platform-cache miss fails at once where javac's tool or
+  the sources are missing, naming the full tier's javac-tool step. JDO4 (a): the essential tier reads the fetched tree through the
+  resolver; nothing committed beside the forms.
+
+Proofs, with /root/jdk26u hidden (`bwrap --dev-bind / / --tmpfs /root/jdk26u`, `JDK` unset): jrt-derive passes (108 files of the
+fetched tree read, none of /root/jdk26u); `bin/j2g-edge verify` passes (39 s, ct.sym linked, no warning); `bin/java-check --essential`
+passes 428 of 428 (the two Properties tests t05583 and t05592 among them), judged as recorded, its controls as they must; closure-check
+and provenance-check pass; the outside check finds the fetched tree at the pin and refuses a tree at another commit. The same with
+the checkout present. `bin/gate --plan` and `--full --plan` plan the same steps, absent and deferred ones as the base commit; only
+skip-versus-run differs, by the keys that moved.
+
+Alternatives considered: the tree id as a line of jdk/javac/platform.sha256 (it would change the platform's pin, so every provenance
+file's reader hash and 37 steps' keys); the gate exporting `JDK` only to the steps that pin the platform (every step gets it: the same
+path the tools would resolve, and the audit needs it); keeping the old ct.sym key and reading the two files from the resolved tree (the
+key would still need a tree; git's tree id already names their bytes).
+
+Keys: gate_key, gate_rest_key and the javac keys move (bin/arbace-go, bin/jrt, bin/javac-vendor, bin/lib/javac-key.bash), the platform-
+pinning steps' (the resolver's line), the :lib steps', the four :env JDK steps', C++'s crop paths (pp-check, hotspot-flags) and ct.sym's
+cache key once; not arbace_runtime_key, not the epoch. Left for JO5's night: the full tier and the clean run on the fetched tree under
+bwrap (every full reader is converted, none run on it yet).
+## 2026-12-02 — jdk26u optional, JO3 and JO4 built (jdk-optional-jo34-1202): javac-verify on records, no JDK outside the oracle tier
+
+Light day work (JDO9 (b)) on branch jdk-optional-jo34-1202 from c51bf4b40, beside JO1-JO2 (jdk-optional-1202). Details and proofs:
+doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4".
+
+JO3 (F2, JDO5 (a)): `bin/javac-vendor`'s generate step reads no build tree. The version strings come from
+`jdk/javac/platform-gensrc.edn` (as `bin/jrt-convert` takes `COPYRIGHT_YEAR`), and its reference is a new record,
+`jdk/javac/generated.sha256`: the SHA-256 of the 26 files of the build's `support/gensrc` the step makes, derived by the new verb
+`generated-record` from jdk26u's build tree at baf63fbe42b8 (`build/linux-x86_64-server-release`), re-derived and compared by
+`generated-record --check`, now part of the oracle tier's `javac-platform-oracle`. `JAVAC_VENDOR_ORACLE=1` keeps the live comparison.
+`javac-verify` loses `:jdk`. A new verb `generate` runs the step alone (about 15 s). With `build/` hidden by bubblewrap, `generate`
+passed (26 of 26), and the live comparison found the same 26 equal; a record with one hash changed failed. Not run: the whole
+`verify` (heavy, and on a javac tool of the branch's key): for the night.
+
+Alternative considered: the survey's judging against the own pin's gensrc line and the committed pack. Not taken: the pack has no
+`version.properties`, its pin digests whole modules, and it is the own pipeline's output, not the build's.
+
+JO4 (F8, F9, O4; JDO6 (a), JDO7 (a)): `test/gate/frozen-test.bash` runs on a fabricated JDK, so `gate-tests` loses `:jdk` and
+`bin/lib/frozen.bash` is unchanged (`gate_key` does not move; moving the Java check into `frozen_java` was the other way).
+`bin/gate --pins` checks the JDK and the frozen jar only with `--oracle`. A new host, `:jdk26u`, is the tree `bin/jdk26u path` finds (JO1's interface),
+by its commit and tree id, through a new `:host-ids` item, `:require-dir`; `java-sources-oracle` runs on it. With
+`/root/jdk26u` and `/usr/lib/jvm` hidden, frozen-test passed (the base's copy: 2 failed), `--pins` failed no JDK or jar line, and
+`bin/gate --oracle --plan` gave the eight oracle steps O1-O4 `absent` (a temporary shim of `bin/jdk26u`, not committed).
+doc/ALPINE.md and one CLAUDE.md sentence updated.
+
+Keys: `arbace_javac_key` moves (`bin/javac-vendor`, `jdk/javac/generated.sha256`): javac's tool is rebuilt once. `gate_key` does
+not move. Until JO1's `bin/jdk26u` merges, `:jdk26u` is none and `java-sources-oracle` absent on this branch.

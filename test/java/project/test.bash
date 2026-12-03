@@ -185,7 +185,7 @@ must_fail "A15: :jdk-extra without :closure" "$w/c15.log" "$jp" plan "$w/jx-nocl
 sed 's/:module "java.xml"/:module "java.xml" :patches []/' "$jx" > "$w/jx-key.edn"
 must_fail "A15: :jdk-extra with an unknown key" "$w/c16.log" "$jp" plan "$w/jx-key.edn" "${jxo[@]}"
 mkdir -p "$w/fakejdk/src/java.xml/share/classes/org/xml"
-cp -r "${JDK:-/root/jdk26u}/src/java.xml/share/classes/org/xml/sax" "$w/fakejdk/src/java.xml/share/classes/org/xml/"
+cp -r "$(. "$root/bin/lib/jdk26u.bash" && jdk26u_dir)/src/java.xml/share/classes/org/xml/sax" "$w/fakejdk/src/java.xml/share/classes/org/xml/"
 must_fail "A15: a jdk26u tree not at the platform's pin" "$w/c17.log" "$jp" sources "$jx" "$w/c17" "${jxo[@]}" --root "jdk26u=$w/fakejdk"
 expect "  (its message names the pin)" has "$w/c17.log" "is not jdk26u at the platform's pin"
 sed 's/org.xml.sax.SAXParseException/org.xml.sax.NoSuchType/' "$jx" > "$w/jx-absent.edn"

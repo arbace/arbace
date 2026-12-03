@@ -18,11 +18,19 @@ echo "$pin  good.jar" > "$root/test/oracle/frozen-jar.sha256"
 echo "other jar" > "$scratch/bogus.jar"
 cp "$scratch/good.jar" "$root/.tmp/oracle-frozen/my-tag.jar"   # a built jar of a tag with no pin line
 
+# JO4 (JDO6 (a), doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"): no JDK either. frozen.bash checks Java 26 when sourced
+# (bin/lib/java26.bash: java and javac there, java -version 26), so the cases run on a fabricated JDK, as on fabricated jars;
+# gate-tests needs no host :jdk
+fjdk=$scratch/jdk; mkdir -p "$fjdk/bin"
+printf '#!/bin/sh\necho %s >&2\n' "'openjdk version \"26\" 2026-03-17'" > "$fjdk/bin/java"
+printf '#!/bin/sh\necho "javac 26"\n' > "$fjdk/bin/javac"
+chmod +x "$fjdk/bin/java" "$fjdk/bin/javac"
+
 run() { # run NAME WANT_STATUS VAR=VALUE...: frozen_jar with the variables, its status
   local name=$1 want=$2; shift 2
   local out st
   # the gate exports GATE_EXE to every step: a case sets it only as its variables say
-  out=$(root=$root env -u GATE_EXE "$@" bash -c '. "$0/bin/lib/frozen.bash"; frozen_jar' "$src" 2>&1); st=$?
+  out=$(root=$root env -u GATE_EXE ARBACE_FROZEN_JAVA_HOME="$fjdk" "$@" bash -c '. "$0/bin/lib/frozen.bash"; frozen_jar' "$src" 2>&1); st=$?
   if [ "$st" = "$want" ]; then ok "$name (status $st)"; else bad "$name: status $st, wanted $want: $out"; fi
 }
 

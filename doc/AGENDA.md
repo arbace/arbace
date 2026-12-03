@@ -963,6 +963,10 @@ model's edges), 251 (pyi on goi's speed), 252 (3.15's P6-P8).
   first pitch, a TS WebGPU page built by Arbace, JS0-JS3 15-27). Open: JSS1-JSS28 (recommended: JSS28 (a) parked until the
   user sets a start, then JS0-JS3; JSS2 (a) entering the scores only at JS12); the fetches of JSS24 need the user's OK; no start
   date.
+- jdk26u fully optional, surveyed (2026-12-02, [JDK-OPTIONAL-SURVEY.md](JDK-OPTIONAL-SURVEY.md), branch `jdk-optional-survey-1202`;
+  design only): the essential gate still reads jdk26u (jrt-derive's 108 files, two jtreg data files), 22 full and weekly steps read it,
+  javac-verify its build tree, gate-tests and the clean run's pins a JDK; recommended JDO1 (b), the pinned tree fetched once per host,
+  the build tree and the JVMs only in the oracle tier; JO1-JO5 about 5.5-7.5 working days and two nights. Open: JDO1-JDO10.
 - The JVM's `.class` format, a crop in mind (the user, 2026-12-01; no survey): javac on Arbace is the way in (Java to class files,
   byte for byte the JDK's); `/root/alliin`'s decompiler (a reduced Vineflower derivative, Apache-2.0, at a self-decompilation
   fixpoint: 9,862 classes of nine JDK modules recompiled to the same code, 9,499 byte-identical) is the way out. The user: the new

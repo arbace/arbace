@@ -46,11 +46,12 @@ judge_tree_digest() {
 
 # judge_jdk_paths: jdk26u's checkout as the judges and the originals see it, one tree (GT7's audit 061 #5).
 # JDK_SRC (the src directory) and JDK (the checkout: the originals, the build tree) are each defaulted from the
-# other (JDK_SRC = JDK/src, JDK = dirname JDK_SRC; else /root/jdk26u), and refused when both are set and not one
+# other (JDK_SRC = JDK/src, JDK = dirname JDK_SRC; else bin/lib/jdk26u.bash's jdk26u_dir: /root/jdk26u at the pin, else
+# the tree bin/jdk26u fetch verified, JO1), and refused when both are set and not one
 # tree. Sets and exports jdk_src, jdk, JDK_SRC and JDK (the originals' functions read JDK); status 1 on a split.
 judge_jdk_paths() {
   local s=${JDK_SRC:-} j=${JDK:-} cs cj c0
-  [ -n "$s" ] || { if [ -n "$j" ]; then s=$j/src; else s=/root/jdk26u/src; fi; }
+  [ -n "$s" ] || { if [ -n "$j" ]; then s=$j/src; else s=$(. "$(dirname "${BASH_SOURCE[0]}")/../jdk26u.bash" && jdk26u_dir)/src; fi; }
   c0=$(cd "$s" 2>&1 && pwd -P) || c0=$s
   [ -n "$j" ] || j=$(dirname "$c0")
   cs=$(dirname "$c0")

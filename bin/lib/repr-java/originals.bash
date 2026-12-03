@@ -7,8 +7,8 @@
 #
 #   arbace_jdk_originals_key   prints the SHA-256 of what the two steps read: bin/jrt-convert, the
 #                              closure (test/jrt, doc/go/java-surface.edn), jrt's own Java
-#                              (overlay/jdk/java.base), jdk26u's checkout ($JDK: its commit and
-#                              status) and JRT_LOCALES
+#                              (overlay/jdk/java.base), jdk26u's tree ($JDK, else bin/lib/jdk26u.bash's
+#                              jdk26u_root: its path, commit and status) and JRT_LOCALES
 #   arbace_jdk_originals_check ORIG
 #                              each file jdk/sources.txt lists as copied (share, share:MODULE, unix,
 #                              linux, overlay; not the generated ones) the same in ORIG/src/java.base as its
@@ -20,8 +20,11 @@
 #                              non-empty: ORIG is the caller's (JRT_WORK_RT), made when missing,
 #                              never removed nor keyed, but checked
 
+. "$(dirname "${BASH_SOURCE[0]}")/../jdk26u.bash"
+
 arbace_jdk_originals_key() {
-  local jdk=${JDK:-/root/jdk26u}
+  local jdk
+  jdk=$(jdk26u_dir)
   (cd "$root" && {
     find bin/jrt-convert test/jrt doc/go/java-surface.edn overlay/jdk/java.base -type f | LC_ALL=C sort \
       | xargs -d '\n' sha256sum
@@ -30,7 +33,8 @@ arbace_jdk_originals_key() {
 }
 
 arbace_jdk_originals_check() {
-  local o=$1 jdk=${JDK:-/root/jdk26u} m kind rel s n=0
+  local o=$1 jdk m kind rel s n=0
+  jdk=$(jdk26u_dir)
   while read -r m kind rel; do
     case $kind in
       share) s=$jdk/src/java.base/share/classes/$rel ;;

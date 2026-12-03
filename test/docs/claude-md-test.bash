@@ -89,7 +89,7 @@ lacks CLAUDE.md "Chez 10.3.0 run live"
 lacks CLAUDE.md "\`--full\` all of \`test/programs/\`"
 lacks CLAUDE.md "the live parts wait in"
 lacks CLAUDE.md "The fragments of later batches (haskell,"
-has CLAUDE.md "\`gate-run.bash\` and \`cover.bash\`"
+has CLAUDE.md "\`gate-run.bash\`, \`cover.bash\` and since JO1 \`jdk26u.bash\`"
 has CLAUDE.md "\`arbace_embedded_resources\` (si's \`scheme/psyntax/psyntax.pp.ae\`)"
 
 # the negative control (queue 421): each wrong claim below, put into a copy of CLAUDE.md, must fail this test
