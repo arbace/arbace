@@ -1490,7 +1490,9 @@
                         (let [tag (:tag vr) tf (:tag-field vr)]
                           (when (:uninhabited (nth (:vs vr) v)) (unsupported "uninhabited variant"))
                           (case (:kind (:enc vr))
-                            :direct [tf {:ty (:imm tag) :v (let [d (nth (:discrs dly) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
+                            ;; (queue 600 H6: a coroutine's layout lists no discriminants: its variant's index is its discriminant,
+                            ;; CoroutineArgs::discriminant_for_variant: UNRESUMED 0, RETURNED 1, POISONED 2, Suspend<i> 3 + i)
+                            :direct [tf {:ty (:imm tag) :v (let [d (if-let [ds (:discrs dly)] (nth ds v) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
                             :niche (let [{:keys [untagged start niche-start]} (:enc vr)]
                                      (when-not (= v untagged)
                                        (let [mask (.subtract (.pow (java.math.BigInteger/valueOf 2) (:bits tag)) java.math.BigInteger/ONE)
@@ -1536,10 +1538,11 @@
                              off (nth (:offsets (:ly pl)) tf)
                              tl {:kind :scalar :scalar tag :size (:size tag) :align (:size tag)}]
                          (store-val! bb {:ptr (gep! bb (:ptr pl) off) :align (restrict-align (:align pl) off) :ly tl} imm))))
-        aggregate-into! (fn [bb pl ops variant]
+        aggregate-into! (fn [bb pl ops variant & [prefix?]]
                           (let [ly (:ly pl)
                                 vr (:variants ly)
-                                offs (if (= :multiple (:kind vr)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
+                                ;; (queue 600 H6: a coroutine's upvars are its layout's prefix fields, not its variant's)
+                                offs (if (and (= :multiple (:kind vr)) (not prefix?)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
                             (if (:array ly)
                               (let [el (layout lt (second (ty-struct (:ty ly))))]
                                 (doseq [[i o] (map-indexed vector ops)]
@@ -1921,7 +1924,7 @@
                                         (when-not (zst? dly)
                                           (let [pl (place-of! bb p)]
                                             (when-not (const-aggregate! bb pl kind ops variant)
-                                              (aggregate-into! bb pl ops variant))
+                                              (aggregate-into! bb pl ops variant (= "coroutine" (name (first kind)))))
                                             ;; queue 600e (slice 17e): in memory, a variant a Variants::Single layout lacks (its
                                             ;; fields uninhabited: ControlFlow::Break of Result<Infallible, !>, Result<T, !>::branch's
                                             ;; Err arm into its sret): codegen_set_discr's UninhabitedVariantError after the fields,
