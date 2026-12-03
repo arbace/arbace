@@ -30500,3 +30500,18 @@ Branch jrt-1203, from g4-jrt-1203's head 69401aace, merged with mac/g3-jrt-1203 
 doc/go/JRT-NOTES.md: both sides kept); no generated table conflicted (g3 changed none: the manifest, reflect tables and stand-ins are g4's). The code
 sides touch different files (g3: filelock_*.ae, jrt.ae's registration, the overlay FileChannelImpl and HostFiles and their forms; g4: atomic.ae,
 class.ae, files.ae, unsafe.ae, j2g, the stand-ins).
+
+## 2026-12-03 — jrt-1203: java.io.Console built (jdk/ update and the Go test still owed)
+
+G2's analyze (140 Ghidra test runs call `System.console()`) asked for jdk26u's behaviour: null unless standard input and output are both
+terminals, else the built-in console. Built on jrt-1203 (f99d95b03): jrt's natives `HostFiles.ttyStatus0` and `echo0` (go/arbace/jrt/console_linux.ae:
+isatty by `ioctl TCGETS` on descriptors 0-2, ECHO by `TCGETS`/`TCSETS`; console_other.ae for TamaGo), derived overlays of `java/io/Console.java` and
+`jdk/internal/io/JdkConsoleImpl.java` (test/jrt/derive.ae: no `ServiceLoader` provider search, since `jdk.internal.le` is absent; the `SharedSecrets`
+JavaIOAccess block replaced by `Console.arbaceConsole()`; the echo-restoring hook through `Runtime.addShutdownHook`), `ProxyingConsole`, `JdkConsole`,
+`JdkConsoleProvider` added to `added-sources`, and j2g's support function `J2g_SystemConsole` for `System.console()` (m/support-call-helpers and
+support-call-roots, out.ae), which avoids a stand-in: jrt's hand-written `System` cannot name the translated `Console`, and no jrt Go names it.
+Alternatives: a `Console` stand-in with SharedSecrets get/setJavaIOAccess (more surface in the hand-written Go, every Console change a regeneration);
+rejected for the support-function route `getenv` and `inheritedChannel` already take. Fixture `test/jrt/g4/Consoles.java`, run by test/jrt/g4/check as
+console-null and console-tty (under `script -qefc`), both pass on jdk26u's JDK (`--jdk`). Not yet run: the Go test (`TestIsTerminal` and the six
+owed), `bin/jrt-convert update` (jdk/ forms of the five classes), the build and the fixtures on the new executable: the heavy lock was held
+("hold-small-heavy", job 4 round 2) and the disk at 26 GiB free. `bin/jrt-convert predict` timed out at 600 s here (not needed).
