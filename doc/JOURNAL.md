@@ -27729,3 +27729,62 @@ Why: the coordinator's slice 34c (Decision 600-8 in tasks/ANSWERS.md).
 Sources: rustc-1.99.1-src's rustc_codegen_llvm/src/builder.rs (load_operand's const_llval).
 
 No gate.
+
+## 2026-12-03 — slice 32e: object's SymbolTable::parse and DebuggingInformationEntry's drop glue (queue 600e, VM)
+
+Base 9559eaf7b with 600c's b3086b031 merged (34c's compare fold, 32c's codegen and build_run fixes); probe s32a on it: the block
+split stayed and the glue had no row. Copy lu-31 as in 31e.
+- `arbace/rust/front/mono.ae` (unit-drop-glues): a drop shim's field type kept its defaulted projection (EntriesCursor's
+  `DebuggingInformationEntry<R, <R as Reader>::Offset>` at EndianSlice), so the glue's symbol was not the L2 target's (codegen names
+  `drop_glue::<DebuggingInformationEntry<EndianSlice<..>, usize>>`) and it was never wanted. Normalized first; equal by probe s32b.
+- `arbace/rust/front/build_run.ae` (core-instance's mark-param-drops): every drop whose generic type names a parameter was marked
+  `:param-drop`, keeping its landing pad an edge for codegen's MergingSucc. object's SymbolTable::parse drops SectionTable::enumerate's
+  `impl Iterator` (a Map of a slice iterator over `Elf::SectionHeader`), which needs no drop in the generic body (rustc's ElaborateDrops
+  removed it, RemoveNoopLandingPads its pad), so rustc merges Map::next's return block into the call's. A drop is now marked only when
+  the generic type, its library opaque revealed, may need drop (mono's needs-drop-ty: Ty::needs_drop, a parameter unknown; build's
+  needs-drop? alone threw outside mono's solver, traced with a temporary RF_PARAM_DROP_TRACE). Probe s32d (defs elf Object::parse):
+  553 of 553 callees equal, SymbolTable::parse among them.
+Slice 33e's census (s24's own tree, q572's lib-unit/own, 600g's closures.ae over the four synthetic cases): strings 61, collections 63,
+errors 9, rc-refcell 3 alloc rows, 75 distinct symbols, none in `test/rust/front/lib-unit-alloc-targets.txt` (600f's: abort.rs and the
+six eval cases' closures), all in the targets over the 74 cases (28e's census74); 30e's probe al9 with those had 63 of them equal.
+
+## 2026-12-03 — slice 33e: the L2 targets over the 74 cases (queue 600e, VM; decision 600-9)
+
+The synthetic cases' alloc rows (strings 61, collections 63, errors 9, rc-refcell 3; 75 symbols) were rustc's because no L2 target
+named them: test/rust/front/lib-unit-CRATE-targets.txt is 600f's union of abort.rs's and the six eval cases' closures, written by hand
+from a census TSV. The census already runs over LIB_UNIT_CASES (600g's 0a0fc8246), so `bin/rust-front lib-unit targets [--record]`
+(0fdea435b) writes each unit crate's symbols from the cache's census.tsv, the committed lines kept, `LC_ALL=C sort -u`, into
+$lu/CRATE-targets.txt (`--record`: test/rust/front, the main line's at slice 26; not recorded here). Over 600c's census of the 74
+cases: core 1,179 -> 1,482, alloc 407 -> 490, std 6,840 -> 6,845, libc 0 -> 1, panic_abort 0 -> 2, the backtrace crates and
+hashbrown unchanged. Check, on a copy of 600c's lib-unit cache (`.tmp/q600e/lu-33`), alloc's 36 defs with the 490 targets: 67 of
+the 75 equal, 3 refused "not exported" (core's next_code_point_reverse, Chars::next_back's closure, char::is_ascii) and 5 unreached
+behind them (next_back_unchecked, utf8_is_cont_byte, overflowing_neg and its precondition_check, Iter::next_back); with those three
+core inline keys exported in the copy (`str-validations-next_code_point_reverse`, `str-iter-{impl#2}-next_back-{closure#0}`,
+`char-methods-{impl#0}-is_ascii`): 455 of 455 callees equal, all 75 rows equal.
+
+## 2026-12-03 — slice 34e: the synthetic cases' core rows beyond the common four (queue 600e, VM)
+
+Census (q572's lib-unit/own, 600g's closures.ae over the 71 cases but strings, fmt and collections, 600c's): the core rows beyond
+abort.rs's common four are 20 symbols, float-f32's 18 (dec2flt's parse of an f32 and its fast path, lemire, slow path, inf/nan;
+f32's mul, div, neg; fmt's float_to_exponential_common(_exact) and flt2dec's to_exact_exp_str) and int-ops-isize's and casts.rs' isize
+unsigned_abs and wrapping_abs; errors.rs, rc-refcell.rs and the other int-ops cases have the common four alone. One class, core keys not
+exported, the rows all L2 targets over the 74 cases (33e's `lib-unit targets`). A whole-core probe was stopped (600c's round is the
+one); single-unit probes on a copy of 600c's cache (`.tmp/q600e/lu-34`) rooted at core::num::float_parse::{impl#3}::from_str,
+core::fmt::float::{impl#6,7}::fmt and core::fmt::num::imp::{impl#21}::fmt, with 14 core inline keys exported in the copy
+(num-{impl#5}-{unsigned_abs,wrapping_abs,is_negative}, num-imp-traits-{impl#3}-from_u64_bits, f32-{impl#0}-from_bits,
+ops-arith-{impl#141}-mul, {impl#241}-div, {impl#327}-neg, num-imp-dec2flt-{impl#1}-from_u64, num-imp-traits-{impl#2}-{INFINITY,
+NAN,SMALLEST_POWER_OF_TEN,MAX_EXPONENT_ROUND_TO_EVEN,MIN_EXPONENT_ROUND_TO_EVEN}): 755 of 755 callees equal, the 20 rows equal. No
+code change; the keys are 600c's to export.
+
+## 2026-12-03 — slice 35e: collections.rs' core rows (queue 600e, VM)
+
+Census from the s24 own tree: 17 core rows beyond the common four (the unicode tables' lookup_slow and skip_search closures,
+binary_search_by(_key) at ShortOffsetRunHeader, DebugSet::finish's closure, char's to_ascii_lowercase and is_ascii_uppercase,
+rotate_left::<u64>). Single-root probe c35 on lu-34 (roots case_ignorable/lt lookup_slow, DebugSet::finish, lowercase/uppercase
+lookup, conversions::to_lower): 15 equal, is_ascii_uppercase "not exported" (a core key, 600c's), rotate_left::<u64> unreached.
+600c's round over the 74-case targets (q600c logs s36-core-compare.log) has 20 of 21 equal, rotate_left the one without a row.
+Mechanism: mono's unit-callees skipped every #[rustc_intrinsic]; rustc_codegen_llvm leaves rotate_left and rotate_right to their
+fallback bodies (600g's 37g symbol), so core's unit holds the instance. `arbace/rust/front/mono.ae` (fbd167c03): they are L2 callees as
+type_id_eq is (31e); with core keys `intrinsics-rotate_left` and `intrinsics-rotate_right` exported in the copy, probe c35b (root
+lowercase::lookup): rotate_left::<u64> equal.
+
