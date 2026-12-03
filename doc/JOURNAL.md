@@ -30379,3 +30379,17 @@ command is `/proc/PID/exe`'s link. Nothing to build. The Java level is a line of
 `pid()` positive and equal to the number `/proc/self` names, `isAlive()`, and the same handle's `info().command()` is the
 executable the program runs itself by (the child process of that fixture). Not run yet (see A24's entry: no build was
 possible within the disk rule).
+
+## 2026-12-03 — g3-jrt-1203: A24's natives tested (a correction to the entry above: "no test ran")
+
+After Ghidra's job 4 build the disk was back at 36 GiB and a jrt test ticket ran (8 GiB declared):
+`bin/jrt test --package jrt -run TestHostFileLock -v`. linux/amd64: `TestHostFileLock` PASS (0.28 s): the second process
+(this test binary run again) refused an exclusive and a shared request under an exclusive whole-file lock, still refused
+after a second descriptor of the file closed (the open file description lock), got the lock after the unlock, shared a
+shared range and was refused an exclusive request over it, took ranges apart, and got the lock after the close.
+linux/arm64 under qemu-user: the child cannot start (`exec format error`: the test binary cannot be run by the kernel without
+binfmt), so the test now skips there (66be1d683, three lines, not run again: the lock was held by the hold on new tickets,
+`.tmp/hold-small-heavy`, for Ghidra's round 2). Still unrun: the Java level, `test/programs/spi-legacy` and
+`test/programs/file-lock`, which need a build of this checkout (a first `bin/arbace-go --build`, the gate build's size,
+33 GiB declared) before `bin/arbace-go --build-program --check spi-legacy file-lock`; their expected outputs are written
+from the JDK's semantics, and a first run may need the outputs or the code corrected.
