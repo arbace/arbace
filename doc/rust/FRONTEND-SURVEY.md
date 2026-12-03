@@ -8556,6 +8556,38 @@ No case is all own. No equal row of slice 22's std compare was lost (6,838 -> 6,
 (concat_swizzle x4, gimli's line and endian_slice rows, core::mem::swap, find_frames, rust_eh_personality, core's fmt and
 assert_failed instances, type_id_eq, _mm_pause, libc's default). inline-keys --record: core +14.
 
+### Slice 24: the keys over the 74 cases, the seventh merge (queue 600)
+
+On 033422b64: slice 23 with aad833483 (600-s24-merge, 600g's prepared merge of the host's H5 609f983e9, 600g's fd4235634, 600e's
+fe01a76dd and 600c's 6e4bc3bed) and 600c's 35cfef6b5 (31c); lib-unit's census keys over the 74 cases (LIB_UNIT_CASES: core 278 ->
+342, alloc 28 -> 36, std 385 -> 387); bc044c6eb (codegen.ae): typed_swap_nonoverlapping of a scalar pair as rustc's
+typed_place_swap at -O0 (the left's pair loaded, the right memcpy'd into it, the pair stored into the right), core::mem::swap's row.
+The measure (s24/go.sh): core's and alloc's exports (600c's 31c, 1,942 and 459 bodies), gimli's, object's and rustc_demangle's 600c's
+by copy (s24/c600c-dates.txt); the rest here.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 937 of 937 | 342 of 344 (exp_u128, exp_u64: 600c's 32c) |
+| alloc | 379 of 379 | 36 of 36 |
+| rustc_demangle, gimli, addr2line, miniz_oxide, object, adler2, hashbrown, libc, panic_abort | all | all |
+| std | 6,490 of 6,494 (1 differs, 3 refused) | 386 of 387 (find_frames differs) |
+
+| the refreshed tree | slice 23 | slice 24 |
+|---|---|---|
+| own defines | 10,108 | 10,183 |
+| abort.rs rustc's of 8,935 | 23 | 23 (std 19, core 4) |
+| eval/std.rs of 9,651 | 23 | 23 |
+| eval/threads.rs of 9,383 | 23 | 23 |
+| eval/intrinsics.rs, panics.rs, unwind.rs, vectors.rs | | 23 each (of 9,234, 8,985, 8,991, 9,280) |
+| own-std, the 74 cases' rustc's | 2,220 | 2,075 |
+
+Seven equal rows of slice 23 were lost, one class: SliceContains' u8 specialization, {impl#18}::slice_contains, `not exported`, and
+its six callees (its closure, size_of_val, align_of_val, transmute_copy and its precondition_check, Iter::any) unbuilt. Its key is in
+the committed list since 90009ee7d, but 600c's 31c core export, copied, lacks the body, and the rounds' `export core --add` runs only
+when the key list grows (slice 23's did, slice 24's did not). Seven rows came in their place (_mm_pause, concat_swizzle x4, mem::swap,
+object's Symbol::parse), so abort.rs stays at 23. The next slice runs `export core --add` after copying. No case is all own.
+inline-keys --record: core +53, alloc +2.
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,

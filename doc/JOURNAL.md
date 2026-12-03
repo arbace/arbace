@@ -27601,3 +27601,20 @@ What was done:
 Why: the coordinator's slice 31c and its later additions.
 
 No gate.
+
+## 2026-12-03 — Rust C6: slice 24, the keys over the 74 cases, the seventh merge (queue 600, VM)
+
+What was done: merged aad833483 (600g's prepared merge of the host's H5, 600g's, 600e's and 600c's slices; its four reverse-apply
+exceptions explained in 600g's report) and 600c's 35cfef6b5 (31c); census keys over the 74 cases (LIB_UNIT_CASES); bc044c6eb
+(codegen.ae): typed_swap_nonoverlapping of a scalar pair as rustc's typed_place_swap (probe u5: 4,917 callees, all 7 swap instances
+equal, none lost). The measure once on 600c's core, alloc, gimli, object and rustc_demangle exports by copy, checks.sh once,
+inline-keys --record, the scoped regression once beside phase 3.
+
+Numbers: std L2 6,490/6,494, items 386 of 387; core 937/937 and 342/344; alloc, the backtrace crates, hashbrown, libc and
+panic_abort all equal; own 10,108 -> 10,183; abort.rs 23 -> 23, eval/std.rs 23, eval/threads.rs 23, the other four samples 23 each;
+the 74 cases 2,220 -> 2,075. Seven equal rows lost, one class: SliceContains' {impl#18}::slice_contains not exported by the copied
+core export, whose key the committed list holds, and the rounds' --add runs only on a new key; seven others gained. Regression:
+pack-compare-test, inline-test, type-id-check, essential, core-essential pass.
+
+Why: the coordinator's slice 24. Alternatives considered: rebuilding std after an `export core --add` to recover the seven rows
+(another hour and a half of rounds and compare; left to slice 25, which re-copies the exports anyway).
