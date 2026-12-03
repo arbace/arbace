@@ -1998,6 +1998,9 @@
                       (read-string (slurp cache))
                       (let [t (crate-index (remove :vendored (vals mods)))] (spit cache (pr-str t)) t)))
             table (:macros index)
+            ;; queue 600g (slice 34g): a vendored module (stdarch's core_arch) expanded with the vendored files' macros too (the
+            ;; index leaves them out: x86/sse2.rs' static_assert_uimm_bits!, core_arch's macros.rs), only for such a module
+            vtable (delay (merge-with into (:macros index) (:macros (crate-index (filter :vendored (vals mods))))))
             names (with-core-names (resolve/load-std-names std-file) (:names index))
             native-file (File. (str cache-dir "/native-iface.edn"))
             si (if (.exists native-file) (with-native-iface si (read-string (slurp native-file))) si)
@@ -2005,7 +2008,7 @@
         (doseq [f files]
           (if-let [m (get mods (.getCanonicalPath (File. ^String f)))]
             (let [t0 (System/nanoTime) n0 (count @acc)
-                  {:keys [stages]} (binding [*collect-only* true *attrs-out* acc] (run-module m table names std-file std si lib-dir identity))]
+                  {:keys [stages]} (binding [*collect-only* true *attrs-out* acc] (run-module m (if (:vendored m) @vtable table) names std-file std si lib-dir identity))]
               (println (format "core-attrs: %s stages %s: %d functions (%d s)" (:path m) (pr-str stages) (- (count @acc) n0)
                                (quot (- (System/nanoTime) t0) 1000000000))))
             (println "core-attrs: not a module file:" f)))
@@ -2029,6 +2032,9 @@
                         (println "core-check: core's index over" (count (remove :vendored (vals mods))) "files:" (count (:macros t)) "macros," (count (:names t)) "modules")
                         (spit cache (pr-str t)) t)))
             table (:macros index)
+            ;; queue 600g (slice 34g): a vendored module (stdarch's core_arch) expanded with the vendored files' macros too (the
+            ;; index leaves them out: x86/sse2.rs' static_assert_uimm_bits!, core_arch's macros.rs), only for such a module
+            vtable (delay (merge-with into (:macros index) (:macros (crate-index (filter :vendored (vals mods))))))
             names (with-core-names (resolve/load-std-names std-file) (:names index))
             ;; RF20: collect's names too: core's own modules and re-exports where std's lack them (`ascii::Char`, a re-export of
             ;; `ascii_char::AsciiChar`, as the resolver's names have them)
@@ -2060,7 +2066,7 @@
             _ (when-not (= "cache" (System/getenv "CORE_IFACE"))
                 (let [t0 (System/nanoTime)]
                   (doseq [f iface-files :let [m (get mods (.getCanonicalPath (File. ^String f)))] :when m]
-                    (let [{:keys [native]} (binding [*collect-only* true] (run-module m table (with-native-names names @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
+                    (let [{:keys [native]} (binding [*collect-only* true] (run-module m (if (:vendored m) @vtable table) (with-native-names names @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
                       (when native (swap! native-all #(merge-with merge % native)))))
                   (println (format "core-check: the interface pass over %d files: %d functions, %d ADTs, %d traits (%d s)" (count iface-files)
                                    (count (:fns @native-all)) (count (:adts @native-all)) (count (:traits @native-all)) (quot (- (System/nanoTime) t0) 1000000000)))))
@@ -2074,7 +2080,7 @@
                            (str lib-dir "/core/src/" x))]
                   (doseq [f fs :let [m (get mods (.getCanonicalPath (File. ^String f)))]]
                     (if m
-                      (let [{:keys [native]} (binding [*collect-only* true] (run-module m table (with-native-names names @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
+                      (let [{:keys [native]} (binding [*collect-only* true] (run-module m (if (:vendored m) @vtable table) (with-native-names names @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
                         (when native (swap! native-all #(merge-with merge % native))))
                       (println "core-check: core-iface-extra: not a module file:" f)))
                   (println (format "core-check: the extra interface files (%d): %d functions, %d ADTs, %d traits, %d impls (%d s)" (count fs)
@@ -2111,7 +2117,7 @@
                 ;; tables, the unicode tables, grisu's CACHED_POW10)
                 {:keys [stages bodies native]} (binding [*only-key?* (or *only-key?* export-keys)
                                                          build/*static-bytes-deferred* (boolean export-keys)]
-                                                 (run-module m table (with-native-names names @native-all) std-file (with-native-std std @native-all) si lib-dir on-body))
+                                                 (run-module m (if (:vendored m) @vtable table) (with-native-names names @native-all) std-file (with-native-std std @native-all) si lib-dir on-body))
                 _ (when native (swap! native-all #(merge-with merge % native)))
                 rows bodies
                 fr (frequencies (map first rows))]

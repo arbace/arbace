@@ -7998,6 +7998,93 @@ main line; boxed default, Box<[T]>, wants alloc's re-export), next_row refused (
 For 600c: core's slice-sort-shared-smallsort-bidirectional_merge needs re-exporting (600e's 9fd8c451d); the main line's
 copy of 600c's export covers it.
 
+### Slice 30g: the case-specific core rows were never keys (queue 600g)
+
+The 74 cases' core rows that appear in only a few cases (panic_const_shl_overflow in 14; i8 and i128 Upper/LowerHex,
+panic_const_neg_overflow and int_sqrt's panic in 5-6; debug_struct_field2_finish in 4; u16 Display, u128 and u8 Binary in
+2-3) had "no row": the crate's compare never built them. All of them have one cause. `lib-unit keys` and `census` take the
+six eval samples' IR alone (bin/rust-front's lib_samples), so an item that only another case calls is never a key. It is
+never exported, built or compared.
+
+- bin/rust-front 0a0fc8246: LIB_UNIT_CASES (an own-std list, CASE TAB DIR) adds every listed case's IR. Over q596's
+  list, core's keys go 278 -> 342 (+64: the rows above, panic_const_shr_overflow, panic_null_reference_constructed, the
+  other fmt::num and float fmt impls, debug_set, debug_struct_field3_finish, debug_tuple_field3_finish, str's escape_debug
+  and escape_unicode, Duration's fmt, dec2flt's pow10_fast_path, the unicode tables' lookups).
+- In this copy only, the 64 bodies were exported (`export core --add`), then one inline-keys round of 4: num's
+  cast_unsigned for i8, i128 and isize ({impl#0}, {impl#4}, {impl#5}) and unicode_data::bitset_search.
+- inline.ae dc6caf172: simplify-aggregates' icmp range test threw on a BigInt (`dec` of a BigInteger). It was first reached
+  through those inlined cast_unsigned calls.
+
+Probe b69 (the 64 items, core): 61 equal, every row of this slice among them. Not mine: unicode_data lowercase and
+uppercase lookup differ (600e's 28e, the unicode tables), and fmt::num::imp::exp_u64 is refused on StepBy<Rev<Skip<Range>>>'s
+into_iter (600c's 31c).
+
+For 600c and the main line: run the keys with LIB_UNIT_CASES=<the own-std list> (core 342 keys), then export core and do
+the inline-keys round. Alloc's and std's keys likely grow the same way (600e's 28e alloc "no row" rows).
+
+### Slice 34g: stdarch's _mm_pause exported (queue 600g)
+
+core's `core_arch::x86::sse2::_mm_pause` (spin_loop's, in std's L2) was refused as "not exported". `export core --add`
+found no body because stdarch's x86/sse2.rs failed to expand as a whole, and core-check then reported "no body of that
+key". The export stopped at three constructs in turn:
+
+- "no macro static_assert_uimm_bits": core's macro index (crate-index) leaves out the vendored stdarch and portable-simd
+  files. core_check dc987c61d gives a vendored module a table that adds the vendored files' macros, computed once and only
+  when such a module runs. Every other module keeps core's table.
+- "format_args!'s format is not a literal": `static_assert!`'s `assert!($e, $msg)` passes `concat!(..)` inside an
+  expression fragment. expand_format (f83292701) expands it eagerly, as a written concat! already was.
+- "no macro asm": expand (f83292701) makes `asm!` an InlineAsm expression, which the lowering takes as an error. Only a function
+  that uses it is refused, and the rest of the module expands. asm! is a builtin for every crate, so std's and alloc's
+  modules that stopped there before may now export more bodies.
+
+sse2.rs then expands, resolves, lowers and collects, and the body is exported (into this copy only). Probe b75 (std's
+attempt_print_to_stderr and PanicHookInfo's fmt, L2 to the std targets): _mm_pause is equal, and 545 of 546 callees are
+equal. The one left is libc's timespec default, not exported.
+
+For 600c: re-export core_arch-x86-sse2-_mm_pause on these commits.
+
+### Slice 36g: TypeId of a program's own types (queue 600g)
+
+type-id-check was 7 of 10 equal, with 3 refused: the eval programs' own ADTs Noisy (drops.rs), AppError (errors.rs) and
+Failure (main-err.rs). mono's type_id_hash (rustc's TyCtxt::type_id_hash, 524-1 (a)) refused a program-local ADT
+outright. rustc hashes a local ADT exactly as a library one: TyKind::Adt's AdtDef fingerprint (its DefPathHash, from the
+crate's StableCrateId and the def path, then AdtDefData's variants, fields, visibilities, flags and repr) and its
+arguments.
+
+- mono 15eca7313: the tid functions take the program's crate as one more crate. `*tid-local*` is {:name :id :root}; by
+  default it is `*local*` with build's `*root-file*`. tid-crate-id answers the local crate's StableCrateId, and tid-root
+  its root file, which module-items reads as a library crate's lib.rs. A numeric ADT id is named by its crate-relative
+  def path under the crate's name, so tid-adt-fp builds its AdtDefData from the program's source.
+- type-id-check 16dfd30e6: a record's local ADT form, `(adt NAME "DefId(0:N ~ CRATE[..]::PATH)" [])`, is hashed under
+  the record's program (test/rust/{synthetic,eval}/NAME.rs, its StableCrateId as local-crate computes it).
+
+type-id-check: 10 of 10 equal, control 10 of 10 differ. rsi-build of drops, errors and main-err: all three own, and
+drops' `TypeId::of::<Noisy>` constant is byte for byte rustc's. Not covered: a local ADT whose arguments are themselves
+local (none in the records); H5's const-typeid-of-rpass.rs has not been run here.
+
+### Slice 37g: core's unicode lookups, a dominated bounds check (queue 600g)
+
+core's unicode_data lowercase::lookup and uppercase::lookup differed in the inlined bitset_search. We kept the bounds check on
+`chunk_idx_map[chunk_map_idx]`, which sits under the dominating `if chunk_map_idx < chunk_idx_map.len()`, and a
+`br i1 true` for `chunk_piece < 16` (`x % 16`, already folded to true). std's IR has neither. No MIR pass removes them. It
+is LLVM's inliner at the IR level our inline.ae ports (CloneAndPruneFunctionInto's simplification of the clone):
+
+- simplifyICmpInst's isImpliedByDomCondition: a comparison in a block whose single predecessor branches on the same
+  comparison (identical predicate and operands) is that edge's constant. inline 3e7f7226a.
+- ConstantFoldTerminator: `br i1 true|false` becomes a branch to its one target, and the other target's phis lose this
+  block's incoming value. Dead blocks go and single-predecessor blocks merge, as before.
+
+The diff then moved to the inlined u64::rotate_left. rustc_codegen_llvm leaves `intrinsics::rotate_left` to its fallback
+body, a call of the instance `core::intrinsics::rotate_left::<u64>`, whose symbol codegen finds only among the dump's
+bodies. mono bcbd2d810 carries it in the intrinsic's callee fact. codegen 6b0e2abfe takes it in lib-unit's compare
+(`*fallback-fact-symbol*`); program builds are unchanged. The unicode bodies were already exported in this copy (30g), plus
+num-{impl#9}-rotate_left.
+
+Probe b78 (L2 to the core targets): both lookups equal. b69's 64 core items and b75's 546 std L2 callees, recompared:
+no change.
+
+For 600c: re-export num-{impl#9}-rotate_left (an inline-round key) with the unicode keys of 30g.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
