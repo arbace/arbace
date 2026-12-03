@@ -232,6 +232,10 @@
           (cond (re-matches #"[0-9a-f]{2}" b) (recur (rest ts) (conj bytes (Integer/parseInt b 16)) relocs)
                 (re-matches #"╾─*alloc(\d+)<imm>─*╼" b)
                 (recur (rest ts) (into bytes (repeat 8 0)) (conj relocs [(count bytes) (parse-long (second (re-matches #"╾─*alloc(\d+)<imm>─*╼" b)))]))
+                ;; queue 600 (rust-host-1203b): a pointer at an offset (a TypeId's half, `╾a6+0x..╼`): the offset its bytes
+                (re-matches #"╾─*(?:alloc|a)(\d+)(?:<imm>)?\+0x([0-9a-f]+)─*╼" b)
+                (let [[_ i o] (re-matches #"╾─*(?:alloc|a)(\d+)(?:<imm>)?\+0x([0-9a-f]+)─*╼" b)]
+                  (recur (rest ts) (into bytes (le-bytes (BigInteger. ^String o 16) 8)) (conj relocs [(count bytes) (parse-long i)])))
                 :else (throw (ex-info (str "allocation " id ": " b) {})))
           {:bytes bytes :relocs relocs})))))
 
@@ -895,11 +899,17 @@
                                                                                                                                     :relocs (vec (for [[o t] (:relocs v)] [o (lay! t)]))}])
                                                                                                         a))]
                                                                                      (lay! tid))]
+                                                                             (if (re-find #"^\s*alloc\d+ \(typeid for " (str (get (:alloc-texts ours) tid)))
+                                                                               ;; queue 600 (rust-host-1203b): a TypeId's half, its target the
+                                                                               ;; type's GlobalAlloc::TypeId (:other), as indirect-type-id's
+                                                                               (let [ta (str "allocT" tid)]
+                                                                                 (swap! static-data conj [ta {:kind :other}])
+                                                                                 [off ta])
                                                                              (let [tb (or (alloc-bytes ours tid) (throw (ex-info (str "no bytes for allocation " tid) {})))
                                                                                    ta (str "allocB" tid)]
                                                                                (swap! static-data conj [ta {:kind :memory :align 1 :mutable false :bytes (apply str (map #(format "%02x" %) tb))
                                                                                                             :init (apply str (repeat (count tb) "1")) :relocs []}])
-                                                                               [off ta]))))
+                                                                               [off ta])))))
                                                               ;; the record does not say `mut`; writable either way at -O0 (queue 600c: but
                                                               ;; a CTFE value static-value marks :constant, whose loads the inliner folds)
                                                               :mutable (not (and (nil? (alloc-bytes+relocs ours id)) (:static-value facts)
