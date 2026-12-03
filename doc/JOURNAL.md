@@ -27804,3 +27804,12 @@ Why: the coordinator's slice 25. Alternatives considered: reverting 8f815d11a (l
 31e); an occurs check on the binding (does not catch it, the cycle is through the closure's deduction); skipping every
 projection whose self type is unknown (loses gimli's case, whose R is a variable at the path too); rerunning the measure with
 the fix (two hours; slice 26's exports carry it).
+
+## 2026-12-03 — Slices 41g-42g: std's find_frames drop flag (queue 600g, VM)
+
+The last known std row of abort.rs, std's Context::find_frames, had a fourth drop flag. It was for addr2line's
+find_frames::{opaque#0}, which needs no drop once revealed. Two causes: the nested opaques' definers were not exported, and
+their export overflowed (8f815d11a's binding, fixed by the main line's 3c74fbf86, merged); and lib_export read only the
+crate's own earlier :opaques. core-build.bash 80f64be74 passes every other crate's exported :opaques too. Alternative
+considered: a seen-set in passes' reveal (rustc's OpaqueTypeExpander). It was tried and dropped, because the overflow was
+in typeck's binding, not in reveal. Probe: find_frames equal.
