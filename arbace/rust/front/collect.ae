@@ -218,7 +218,9 @@
                (= n "'^") [:re-bound nil :late (swap! anon-ids inc)]
                (str/starts-with? n "'^") [:re-bound (subs n 2) :late]
                :else [:re-bound n]))
-    fnptr [:fnptr {:inputs (mapv sty->ty (nth s 1)) :output (sty->ty (nth s 2))}]
+    ;; (queue 600e, slice 42e: an unsafe or non-Rust-ABI fn pointer's `{:safety :unsafe :abi "C"}` after its signature, core_check's)
+    fnptr [:fnptr (cond-> {:inputs (mapv sty->ty (nth s 1)) :output (sty->ty (nth s 2))}
+                    (map? (nth s 3 nil)) (merge (select-keys (nth s 3) [:safety :abi])))]
     dyn (let [[_ pr projs autos r] s]
           [:dyn {:principal (when (seq? pr) [(nth pr 1) (mapv sty->ty (nth pr 2))])
                  :projections (vec (for [p projs] [(nth p 1) (mapv sty->ty (nth p 2)) (sty->ty (nth p 3))]))
@@ -603,6 +605,11 @@
        :params (vec (map-indexed (fn [i a] {:name (if (= 'lt (first a)) (second a) (nth a 2))
                                              :kind (case (first a) lt :lifetime cparam :const :type) :index (+ pc i)})
                                  own))})
+  ;; queue 600c (board 600c-2): an inherent impl's associated constant (stdarch's `Simd<T, N>`'s `ZERO`, named through the
+  ;; alias `i8x16::ZERO`): its parent the impl, whose generics are its parent arguments (generics_of), so that the constant
+  ;; prints at its arguments (`Simd::<i8, 16>::ZERO`), not at the impl's identity (`Simd::<T, N>::ZERO`)
+  (if-let [im (let [pp (path-parent p)] (when (re-find #"\{impl#\d+\}$" (str pp)) (get (:impls *si*) pp)))]
+    {:parent-count (count (:generics im)) :params [] :has-parent true}
   (let [;; (queue 600g: a private trait std's names lack, by the interface's :traits)
         si-trait (when-not (get (:generics *std*) p) (get (:traits *si*) p))
         trait? (or (= "Trait" (ext-kind p)) (some? si-trait))
@@ -613,7 +620,7 @@
     {:parent-count 0 :has-self trait?
      :params (vec (map-indexed (fn [i [k nm dflt]] (cond-> {:name nm :kind (keyword (name k)) :index i :ext-default dflt}
                                                        (and (zero? i) (= "Self" nm) trait?) (assoc :self true)))
-                               ps))})))))
+                               ps))}))))))
 
 (defn generics-any [def] (if (number? def) (generics-of def) (ext-generics def)))
 
@@ -1084,6 +1091,21 @@
       (:paren :group) (array-literal-len (:expr x))
       nil)))
 
+(declare res-def)
+
+(defn- unit-variant-const-arg
+  "queue 600e (slice 46e): a const argument that names an enum's unit variant (core::sync::atomic's wrappers'
+  `intrinsics::atomic_load::<T, { AO::SeqCst }>`, the const AtomicOrdering argument) as `[:cpath VARIANT]`, the variant's def (a
+  local id, made a path by the export, or another crate's path), as rustc's MIR writes the valtree: its path,
+  `std::intrinsics::AtomicOrdering::SeqCst`; nil for anything else (left the `:cexpr` text)"
+  [path]
+  (when (> (count (:segs path)) 1)
+    (let [r (try (res-def path) (catch Throwable _ nil))]
+      (when (and (vector? r) (#{:local :ext} (first r)) (= "Ctor(Variant, Const)" (str (nth r 2 nil))))
+        (if (= :local (first r))
+          (when-let [v (:parent (def-of (second r)))] [:cpath v])
+          [:cpath (str/replace (str (second r)) #"::\{constructor#\d+\}$" "")])))))
+
 (defn lower-const-arg [x]
   ;; a const argument: a literal's value, a const parameter, else an unevaluated anonymous constant, printed by its
   ;; expression's source text (pretty_print_const's span_to_snippet)
@@ -1109,7 +1131,8 @@
     (and (map? x) (= :path (:kind x))) (let [nm (:ident (peek (:segs (:path x))))]
                                          (if-let [p (and (= 1 (count (:segs (:path x)))) (scope-param nm))]
                                            [:cparam (:index p) nm]
-                                           [:cexpr (or (snippet (:span x)) (str/join "::" (map :ident (:segs (:path x)))))]))
+                                           (or (unit-variant-const-arg (:path x))
+                                               [:cexpr (or (snippet (:span x)) (str/join "::" (map :ident (:segs (:path x)))))])))
     (and (map? x) (= :block (:kind x)) (nil? (seq (:stmts (:block x))))) (lower-const-arg (:expr (:block x)))
     :else [:cexpr (or (snippet (:span x)) (str "{const " (:kind x) "}"))]))
 
@@ -1779,12 +1802,24 @@
         parts (if (and has-sized (empty? parts)) ["Sized"] parts)]
     (str "impl " (str/join " + " parts) (apply str (for [r lts] (str " + " (print-region r)))))))
 
+(def ^:dynamic *fn-attrs*
+  "queue 600c (board 600c-5): within a run, a function's attribute names by its def path (the exports' :callee-attrs, mono's
+  *native-attrs*), else nil"
+  nil)
+
 (defn print-ty [t]
   (case (first t)
     :bool "bool" :char "char" :str "str" :never "!"
     (:int :uint :float) (second t)
     :param (nth t 2)
-    :adt (print-def-path (second t) (nth t 2))
+    :adt (let [[_ d args] t]
+           (if (and (string? d) (seq args) (not (re-find #"\{(impl|constructor)#\d+\}$" d))
+                    (empty? (:params (try (generics-any d) (catch Throwable _ nil)))))
+             ;; queue 600g (board item 10): an ADT std's interface lacks, a struct a library body declares
+             ;; (`Swizzle::concat_swizzle::{constant#0}::SimdShuffleIdx<const LEN: usize>`, the shuffle's index vector): an ADT
+             ;; has no parent generics, so every argument the instance gives it is its own, printed as rustc's path does
+             (str (print-def-path d []) (when *in-value* "::") (generic-delimiters (fn [] (str/join ", " (map print-arg args)))))
+             (print-def-path d args)))
     :ref (let [[_ r m e] t] (str "&" (when (print-optional-region? r) (str (print-region r) " ")) (when m "mut ") (print-ty e)))
     :ptr (str "*" (if (second t) "mut" "const") " " (print-ty (nth t 2)))
     :pat (str "(" (print-ty (second t)) ") is " (nth t 2))
@@ -1820,7 +1855,10 @@
                  [pre sig] (name-binder (late (subst* sig (vec args))))]
              ;; queue 474: the signature's own 'static kept (rustc's fn_sig instantiated at erased arguments:
              ;; `for<'a> fn(&'a (dyn Any + 'static)) -> bool {<(dyn Any + 'static)>::is::<u32>}`)
-             (str pre (binding [*sig-static* true] (print-sig sig)) " {" (binding [*in-value* true *sig-static* false] (print-def-path d args)) "}"))
+             ;; (queue 600c, board 600c-5: a safe function with #[target_feature] (codegen_fn_attrs' safe_target_features)
+             ;; printed `#[target_feature(..)] ` first, as pretty_print_type's FnDef: stdarch's `_mm_undefined_si128`)
+             (str (when (and *fn-attrs* (not= :unsafe (:safety sig)) (some #{"target_feature"} (*fn-attrs* d))) "#[target_feature(..)] ")
+                  pre (binding [*sig-static* true] (print-sig sig)) " {" (binding [*in-value* true *sig-static* false] (print-def-path d args)) "}"))
     :infer (case (second t) :int "{integer}" :float "{float}" "_")
     :closure (if-let [[tp _ seg] (lib-closure-print t)]
                ;; queue 464: a library closure (the export's data) as rustc prints another crate's closure: its path at its

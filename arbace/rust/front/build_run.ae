@@ -766,6 +766,24 @@
                              iv (when fd
                                   (case fd
                                     "core::ub_checks::check_language_ub" (when (empty? cargs) {:bytes [0] :align 1})
+                                    ;; queue 600c (board 600c-5): a SIMD vector of one value in every lane (stdarch's `Simd::splat`,
+                                    ;; `Simd::<i8, 16>::ZERO = Self::splat(T::ZERO)`): the value's bytes repeated over the vector's
+                                    ;; size, its layout's alignment
+                                    ;; queue 600c (board 600c-5): `mem::zeroed::<T>()` as CTFE gives it, T's size of zero bytes at
+                                    ;; its alignment (assert_zero_valid holds where the program compiled; the MaybeUninit::zeroed
+                                    ;; and write_bytes it is made of not evaluated one by one): stdarch's `const { mem::zeroed() }`,
+                                    ;; SimdElement's `ZERO`
+                                    "core::mem::zeroed"
+                                    (when (and layout-of (empty? cargs))
+                                      (let [l (layout-or-nil (local-ty (loc-of dest)))]
+                                        (when (and l (integer? (:size l)))
+                                          {:bytes (vec (repeat (:size l) 0)) :align (:align l)})))
+                                    "core::intrinsics::simd::simd_splat"
+                                    (when (and layout-of (= 1 (count cargs)))
+                                      (let [v (operand (first cargs)) l (layout-or-nil (local-ty (loc-of dest)))
+                                            n (count (:bytes v))]
+                                        (when (and l (pos? n) (empty? (:relocs v)) (integer? (:size l)) (zero? (mod (long (:size l)) n)))
+                                          {:bytes (vec (take (:size l) (cycle (:bytes v)))) :align (:align l)})))
                                     "core::intrinsics::ctpop"
                                     (when (= 1 (count cargs))
                                       (let [v (operand (first cargs))]
@@ -1310,8 +1328,10 @@
   `alloc::raw_vec::{impl#2}`, the trait `alloc::string::SpecToString`), {:impls {path m} :traits {path m}}, for the run's
   interface, so that the constants print as rustc's MIR of the instance does"
   []
-  (reduce (fn [acc e] (-> acc (update :impls #(merge (:impls e) %)) (update :traits #(merge (:traits e) %)) (update :adts #(merge (:adts e) %))))
-          {:impls {} :traits {} :adts {}} (vals (native-core-map))))
+  (reduce (fn [acc e] (-> acc (update :impls #(merge (:impls e) %)) (update :traits #(merge (:traits e) %)) (update :adts #(merge (:adts e) %))
+                          ;; queue 600c (board 600c-5): the opaque types' item bounds (core-check's with-private-facts)
+                          (update :opaques #(merge (:opaque-bounds e) %))))
+          {:impls {} :traits {} :adts {} :opaques {}} (vals (native-core-map))))
 
 (def ^:private extra-iface-cache (atom {}))
 
@@ -1400,7 +1420,7 @@
         ;; C1: and their impls and traits (a private type's trait impls: core::str's IsWhitespace's FnMut, which normalizing
         ;; `<IsWhitespace as Pattern>::Searcher` needs, so that needs_drop knows SplitWhitespace's fields)
         undress (fn [m] (into {} (for [[p x] m] [p (dissoc x :native)])))
-        {:keys [impls traits adts]} (-> (native-extra-iface)
+        {:keys [impls traits adts opaques]} (-> (native-extra-iface)
                                         (update :adts #(merge (undress (:adts xf)) %))
                                         (update :impls #(merge (undress (:impls xf)) %))
                                         (update :traits #(merge (undress (:traits xf)) %)))
@@ -1417,6 +1437,8 @@
                                     :when (and (string? k) (str/starts-with? k "AssocConst") (trait? pp))]
                                 [p k])))]
     [(as-> si si (update si :fns #(merge fs %)) (update si :traits #(merge traits %)) (update si :adts #(merge adts %))
+       ;; queue 600c (board 600c-5): the exports' opaque types' item bounds where the interface has none
+       (update si :opaques #(merge opaques %))
        ;; queue 503: a crate-private trait impl (to_vec_in's ConvertVec impls) indexed under its trait too, so that selection
        ;; (resolve-call) finds it; the other impls for their printing alone, as before
        ;; queue 600 H4: and an incoherent inherent impl (`#[rustc_allow_incoherent_impl]`: alloc's `impl io::Error` of core's
@@ -1504,6 +1526,27 @@
               pp (binding [c/*in-value* false] (c/print-def-path adt []))]
           (with-meta (list 'adt t kind fields pp variant targs) (meta y)))
         (catch Throwable _ y)))))
+
+(def ^:dynamic *upstream-of*
+  "queue 600-14 (C), extended: within a run, the upstream crate's symbol of the instance [DEF ARGS] when an upstream crate
+  exports it (mono/upstream-symbol: rustc's Instance::upstream_monomorphization, an `#[inline(never)]` generic instance std's
+  IR exports, core::panicking::assert_failed::<Option<usize>, Option<usize>>), else nil; nil outside a run"
+  nil)
+
+(defn- upstream-of-fn
+  "*upstream-of* for the run of N (mono/upstream-symbol within mono's bindings of the program's crate, as resolve-call's)"
+  [n]
+  (let [with-solver (requiring-resolve 'arbace.rust.front.typeck/with-solver) memo (java.util.HashMap.)]
+    (fn [d args]
+      (let [k [d args]]
+        (if (.containsKey memo k)
+          (.get memo k)
+          (let [r (when (and (string? d) (seq args))
+                    (try (binding [mono/*local* (mono/local-crate n) mono/*layouts* (atom {}) mono/*def-order* (atom nil)]
+                           (with-solver (#'mono/solver-def) (fn [] (mono/upstream-symbol d args))))
+                         (catch Throwable _ nil)))]
+            (.put memo k r)
+            r))))))
 
 (def ^:dynamic *resolve-call*
   "queue n-rust-dyn: within a run, a native body's trait-method call [DEF ARGS] resolved to the impl's method by mono
@@ -1723,6 +1766,20 @@
   "queue 600c (slice 38c): within reprint of a body's blocks, the generic body's :local-tys (an aggregate's ADT by its local's type)"
   nil)
 
+(defn- strip-generic-args
+  "queue 600c (board 600c-5): a path's text without its generic arguments' groups (balanced `<..>`, a `::` before one too)"
+  [^String s]
+  (let [sb (StringBuilder.)]
+    (loop [i 0 depth 0]
+      (if (>= i (count s))
+        (str/replace (str sb) #"::$" "")
+        (let [ch (.charAt s i)]
+          (cond (= ch \<) (do (when (and (zero? depth) (str/ends-with? (str sb) "::")) (.setLength sb (- (.length sb) 2)))
+                              (recur (inc i) (inc depth)))
+                (and (= ch \>) (pos? depth) (not= \- (.charAt s (dec i)))) (recur (inc i) (dec depth))
+                (pos? depth) (recur (inc i) depth)
+                :else (do (.append sb ch) (recur (inc i) depth))))))))
+
 (defn- reprint-agg-by-local
   "queue 600c (slice 38c): `(assign (place N) (aggregate (adt ..) OPS))` whose ADT reprint-agg-adt left in the export's crate-relative
   text (a fn-local struct: `<collections::btree::map::IntoIter<K, V, A> as core::ops::Drop>::drop::DropGuard::<'_, K, V, A>`,
@@ -1735,7 +1792,10 @@
     (if-let [[d targs] (when (and (seq? pl) (= 'place (first pl)) (= 2 (count pl)) (number? (second pl))
                                   (seq? a) (= 'adt (first a)) (= 7 (count a)) (string? (second a)) (string? (nth a 4))
                                   (not (re-find #"^<?(core|alloc|std)::" (second a)))
-                                  (str/starts-with? (second a) (nth a 4)) (= "" (skip-generics (subs (second a) (count (nth a 4))))))
+                                  ;; (board 600c-5: the value path's text and the type path's alike once their generic
+                                  ;; arguments are set aside, `Handle::<..>::drop_key_val::Dropper::<'_, V>` and
+                                  ;; `Handle<..>::drop_key_val::Dropper`: a struct's, no variant segment)
+                                  (= (strip-generic-args (second a)) (strip-generic-args (nth a 4))))
                          (let [g (nth *reprint-local-tys* (second pl) nil)]
                            (when (and (vector? g) (= :adt (first g)) (string? (second g))) [(second g) (nth g 2)])))]
       (try
@@ -1744,8 +1804,9 @@
               iargs (mapv #(if (c/region? %) [:re-erased] %) iargs)
               t (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d iargs))
               pp (binding [c/*in-value* false] (c/print-def-path d []))]
-          (with-meta (list 'assign pl (with-meta (apply list 'aggregate (with-meta (list 'adt t (nth a 2) (nth a 3) pp (nth a 5) (nth a 6)) (meta a)) (drop 2 rv)) (meta rv))
-                           (drop 3 y))
+          ;; (board 600c-5: the statement's other parts after it as they are; it was `(drop 3 y)` as one more element, a `()`)
+          (with-meta (apply list 'assign pl (with-meta (apply list 'aggregate (with-meta (list 'adt t (nth a 2) (nth a 3) pp (nth a 5) (nth a 6)) (meta a)) (drop 2 rv)) (meta rv))
+                            (drop 3 y))
             (meta y)))
         (catch Throwable _ y))
       y)))
@@ -1869,7 +1930,9 @@
         ;; (queue 566 (C6 L1): and the export's own entries of constants, keyed like a body (another module's constant a body
         ;; names by its path: FULL_BACKTRACE_DEFAULT, READ_LIMIT), under the bodies' :consts)
         (let [cs (reduce (fn [acc e] (merge acc (:consts e)))
-                         (into {} (for [[d e] m :when (and (string? d) (#{:const :static :static-mut} (:kind (:body e))))] [d (:body e)]))
+                         ;; (queue 600c, board 600c-5: and an inline const's, `ITEM::{constant#N}`, :anon-const, by native-core-map's
+                         ;; own def path for it: stdarch's `_mm_setzero_si128`'s `const { unsafe { mem::zeroed() } }`)
+                         (into {} (for [[d e] m :when (and (string? d) (#{:const :static :static-mut :anon-const} (:kind (:body e))))] [d (:body e)]))
                          (vals m))]
           (swap! const-bodies-cache assoc (System/identityHashCode m) cs)
           cs))))
@@ -1919,7 +1982,8 @@
             ;; immutable allocation, `(indirect-bytes HEX ALIGN)` as sized-const-eval's LAYOUT, not a scalar)
             l (when (and indirect? (vector? bs) (seq bs)) (try (lay (:ret b)) (catch Throwable _ nil)))]
         (cond
-          (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory)} (first (:abi l))) (= (count bs) (:size l)))
+          ;; (queue 600c, board 600c-5: a SIMD vector's too, its bytes not a scalar's: `__m128i`'s zeroed, rustc's Indirect value)
+          (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory) :vector (quote vector)} (first (:abi l))) (= (count bs) (:size l)))
           (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l))
           (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
           (list 'scalar (bytes->int bs) (count bs))
@@ -2188,6 +2252,10 @@
                                                       d)))
                  ;; queue 462: another constant of the library's own, by its exported body
                  val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{} true)))
+                 ;; queue 600c (board 600c-5): an inline const of a non-generic item (:nc [nil []], reprint's :inline-def its
+                 ;; `ITEM::{constant#N}`), by its exported body: stdarch's `_mm_setzero_si128`'s and `_mm_undefined_si128`'s
+                 ;; `const { unsafe { mem::zeroed() } }`, rustc's `(indirect-bytes 00.. 16)`
+                 val (or val (when-let [idf (and (nil? d) (empty? args) (:inline-def (meta v)))] (eval-local-const idf #{} true)))
                  ;; queue 600c: an associated constant of a generic impl whose body names none of its parameters (escape's
                  ;; `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START: u8 = 128`): its value whatever the arguments
                  val (or val (when (and (nil? nm) (seq args) (string? d)
@@ -2231,7 +2299,7 @@
     :array (let [n (nth g 2 nil)] (and (vector? n) (= :cval (first n)) (= "0" (str (second n)))))
     false))
 
-(declare o0-single-use-consts o0-simplify-const-condition strip-storage)
+(declare o0-single-use-consts o0-simplify-const-condition strip-storage plain-place)
 
 (defn prune-const-arms
   "queue 498: BODY with SimplifyConstCondition's folds (simplify_branches.rs, -O0): a switch whose operand is a constant scalar,
@@ -2256,10 +2324,27 @@
                        (recur (pop stack) seen)
                        (recur (into (pop stack) (succ (term i))) (conj seen i)))
                      seen))]
-        (assoc body :blocks (vec (map-indexed (fn [i b] (cond (not (live i)) (assoc b :stmts [] :term '(unreachable))
-                                                              (folded i) (assoc b :term (term i))
-                                                              :else b))
-                                              blocks)))))))
+        ;; queue 600g (board item 3, wrap_copy): a fold through SingleUseConsts' one-use local drops that local's `_t = const C`
+        ;; too (a local with debug info is no candidate), as rustc's SingleUseConsts does before SimplifyConstCondition folds: the folded
+        ;; block is then an empty goto, which SimplifyCfg collapses into its predecessor's edge (the arm's body keeps its own
+        ;; place) instead of merging the arm's body into it (wrap_copy's two debug_assert! arms, blocks 16 and 17 against the
+        ;; record's 40 and 33)
+        (let [op-local (fn [t] (let [op (second t)] (when (and (seq? op) (#{'copy 'move} (first op)) (= 2 (count op))) (plain-place (second op)))))
+              inits (fn [b] (set (keep (fn [s] (when (and (seq? s) (= 'assign (first s)) (plain-place (second s))
+                                                         (let [rv (nth s 2 nil)] (and (seq? rv) (= 'use (first rv)) (seq? (second rv)) (= 'const (first (second rv))))))
+                                                (plain-place (second s))))
+                                       (:stmts b))))
+              sb-inits (into #{} (mapcat inits (:blocks sb)))
+              dropped (into {} (for [i folded :let [l (op-local (:term (nth blocks i)))]
+                                     :when (and l (not (sb-inits l)))
+                                     b blocks s (:stmts b)
+                                     :when (and (seq? s) (= 'assign (first s)) (= l (plain-place (second s))))]
+                                 [l true]))
+              drop-init (fn [ss] (if (empty? dropped) ss (filterv #(not (and (seq? %) (= 'assign (first %)) (contains? dropped (plain-place (second %))))) ss)))]
+          (assoc body :blocks (vec (map-indexed (fn [i b] (cond (not (live i)) (assoc b :stmts [] :term '(unreachable))
+                                                                (folded i) (-> b (assoc :term (term i)) (update :stmts drop-init))
+                                                                :else (update b :stmts drop-init)))
+                                                blocks))))))))
 
 (defn closure-aggregates
   "queue 503: a library closure's aggregate as rustc's MIR of the instance writes it: the built body's `(closure TEXT []
@@ -3083,9 +3168,14 @@
                                 ;; core[f4c9]::unicode::unicode_data::white_space::WHITESPACE_MAP))>`) by its crate and path: the
                                 ;; crate's number, the index and the crate's hash unknown to ours (`DefId(0:? ~ core[????]::..)`,
                                 ;; RFP29 (b), build_check's crate-hash-normal)
+                                ;; (board 600c-5: a static's constant `const <static(..)>` by its text alone, its value the static's
+                                ;; pointer, ours `(static-ptr N)` (the run's static), the record's `(ptr allocN 0 8)`: the
+                                ;; allocation of the static the text names)
                                 (and (seq? x) (= 'const (first x)) (string? (second x)) (str/includes? (second x) "DefId("))
-                                (apply list 'const (str/replace (second x) #"DefId\([0-9?]+:[0-9?]+ ~ ([A-Za-z0-9_]+)\[[0-9a-f?]{4}\]" (fn [[_ c]] (str "DefId(_ ~ " c "[_]")))
-                                       (map norm (drop 2 x)))
+                                (let [t (str/replace (second x) #"DefId\([0-9?]+:[0-9?]+ ~ ([A-Za-z0-9_]+)\[[0-9a-f?]{4}\]" (fn [[_ c]] (str "DefId(_ ~ " c "[_]")))]
+                                  (if (str/starts-with? t "const <static(")
+                                    (list 'const t (norm (nth x 2 nil)) '(static))
+                                    (apply list 'const t (map norm (drop 2 x)))))
                                 (seq? x) (apply list (map norm x))
                                 (vector? x) (mapv norm x)
                                 (map? x) (into {} (for [[k v] x] [k (norm v)]))
@@ -3098,9 +3188,16 @@
         rallocs (into {} (:alloc-data rec))
         by-bytes (fn by-bytes [x] (cond (and (seq? x) (= 'indirect (first x)) (= 0 (nth x 2 nil)))
                                         (let [a (get rallocs (str (second x)))]
-                                          (if (and (= :memory (:kind a)) (empty? (:relocs a)) (string? (:bytes a)))
+                                          (cond
+                                            ;; queue 600c (board 600c-4): an allocation no byte of which is initialized (its
+                                            ;; :init mask all 0: `const { MaybeUninit::<u8>::uninit() }`, AlignedStorage::new's
+                                            ;; repeat, whose bytes the pack writes 00) is ours `(undef)`
+                                            (and (= :memory (:kind a)) (empty? (:relocs a)) (or (string? (:init a)) (sequential? (:init a))) (seq (:init a))
+                                                 (every? #(or (= \0 %) (= 0 %)) (seq (:init a))))
+                                            '(undef)
+                                            (and (= :memory (:kind a)) (empty? (:relocs a)) (string? (:bytes a)))
                                             (list 'indirect-bytes (:bytes a) (:align a))
-                                            x))
+                                            :else x))
                                         (seq? x) (apply list (map by-bytes x))
                                         (vector? x) (mapv by-bytes x)
                                         (map? x) (into {} (for [[k v] x] [k (by-bytes v)]))
@@ -3239,7 +3336,10 @@
             no (fin no) nr (fin nr)
             _ (when-let [d (System/getenv "RF_PACK_DUMP")]
                 (.mkdirs (File. ^String d))
-                (spit (str d "/" (Math/abs (hash [no nr])) ".edn") (with-out-str (prn :ours) (prn no) (prn :record) (prn nr))))]
+                (spit (str d "/" (Math/abs (hash [no nr])) ".edn") (with-out-str (prn :ours) (prn no) (prn :record) (prn nr)))
+                ;; queue 600g (board item 3): RF_PACK_DUMP_PRE=1, both sides before o0-normalize too (HASH.pre.edn)
+                (when (System/getenv "RF_PACK_DUMP_PRE")
+                  (spit (str d "/" (Math/abs (hash [no nr])) ".pre.edn") (with-out-str (prn :ours) (prn po) (prn :record) (prn pr)))))]
         (cond
           (and (= (:blocks no) (:blocks nr)) (= (lt no) (lt nr))) [:equal-o0 (str/join "," (map name (sort ko)))]
           (not= (count (:blocks no)) (count (:blocks nr))) [:differs (str "blocks " (count (:blocks no)) " against " (count (:blocks nr)))]
@@ -3249,8 +3349,13 @@
           :else (let [[a b] (first (remove (fn [[a b]] (= a b)) (map vector (:blocks no) (:blocks nr))))
                       sa (:stmts a) sb (:stmts b)
                       i (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector (concat sa [(:term a)]) (concat sb [(:term b)]))))]
-                  [:differs (cond i (let [[x y] (first-diff (nth (vec (concat sa [(:term a)])) i) (nth (vec (concat sb [(:term b)])) i))]
-                                      (str "statement " i ": " (cut x) " against " (cut y)))
+                  [:differs (cond i (let [sx (nth (vec (concat sa [(:term a)])) i)
+                                          [x y] (first-diff sx (nth (vec (concat sb [(:term b)])) i))
+                                          ;; (queue 600e, board 600e-2: the statement's own head and the differing part's, `statement 3
+                                          ;; (assign/scalar)`, so a census groups its differs by kind: c2-census.tsv's class column)
+                                          hd (fn [f] (cond (seq? f) (str (first f)) (string? f) "text" (number? f) "number" (keyword? f) (name f)
+                                                           (vector? f) "vector" (nil? f) "nil" :else "other"))]
+                                      (str "statement " i " (" (hd sx) "/" (hd x) "): " (cut x) " against " (cut y)))
                                   (not= (:cleanup a) (:cleanup b)) "a block's cleanup flag"
                                   :else (str "statements " (count sa) " against " (count sb)))]))))))
 
@@ -3369,6 +3474,34 @@
                                      (into dropped (map (comp :symbol first) more)))))))))]
     {:kept (vec (remove #(dropped (:symbol %)) ok)) :lines @lines}))
 
+(defn- inline-always?
+  "queue 600c (board item 6): whether D carries `#[inline(always)]` (mono's attributes: core's sources, the exports' own)"
+  [d]
+  (boolean (try ((:names (mono/attrs-of d)) "inline(always)") (catch Throwable _ nil))))
+
+(defn closure-callee?
+  "queue 600-14 (C; the host's decision of 2026-12-04, (A) dropped): whether native-core-plan's closure enters callee CD (its
+  native body built and judged with the root) or leaves the call external. rustc's partitioning: a program's crate codegens an
+  upstream function only when its MIR is available there (mono/mir-available?: generic, or cross-crate-inlinable); any other is
+  called as the upstream crate's symbol (std's IR defines it), and no sample's record holds an instance of it. A native body
+  of such a callee (lib-unit's exports, rsi-build --native-lib: core::panicking::panic_fmt, alloc::raw_vec::handle_error) serves
+  lib-unit's own units (C6), not the program: not entered. NATIVE? whether the native map has CD's body; REC-HAS? the record's
+  bodies by def. Entered as before: a MIR-available callee; a native one the record has an instance of (rustc codegened it in
+  the program: mir-available?'s attributes rule misses core's MIR cost rule); a native one whose kind mono does not know.
+  Extended (the coordinator's, 2026-12-04): UPSTREAM, the upstream crate's symbol of the callee's instance when an upstream
+  crate exports it (*upstream-of*: rustc's upstream_monomorphization of an `#[inline(never)]` generic instance), makes it an
+  external call to that symbol, native body or not, unless the record has an instance of CD (then rustc codegened it here)"
+  [cd native? rec-has? & [upstream]]
+  (cond
+    (and upstream (not (rec-has? cd))) false
+    (not native?)
+    (boolean (mono/mir-available? cd))
+    :else
+    (let [avail (try (boolean (mono/mir-available? cd)) (catch Throwable _ nil))]
+      (cond (not (false? avail)) true
+            (rec-has? cd) true
+            :else (not (#{"Fn" "AssocFn"} (try (#'mono/def-kind cd) (catch Throwable _ nil))))))))
+
 (defn native-core-plan
   "Within the run's bindings: for the record's core bodies ROOTS ([[record-body def args]]), each taken natively with the
   closure of the functions it reaches that the record has no body of: {:taken {record-symbol instance} :extra [instance]
@@ -3377,6 +3510,7 @@
   [roots rec-defs & [rec-by-path]]
   (let [nc (native-core-map) lines (atom []) pairs (atom [])
         rec-by-path (or rec-by-path {})
+        upstream-calls (java.util.TreeMap.)
         close (fn close [def args seen]
                 ;; [instances] of DEF at ARGS and what it reaches natively, or throws why it cannot be taken
                 (let [e (get nc def)]
@@ -3385,7 +3519,12 @@
                     ;; queue 443: alloc's and std's bodies (:judge :instance, no built-MIR oracle) are judged against the record's
                     ;; instance (a root against its own; a callee below against the record's bodies of its def, the one whose
                     ;; locals agree); one the record has no body of has nothing to be judged by
-                    (and (= :instance (:judge e)) (seq seen) (empty? (get rec-by-path def)))
+                    ;; (queue 600c, board item 6: but an `#[inline(always)]` callee (usize's unchecked_sub under
+                    ;; slice::Iter::next) is entered unjudged: rustc's local copy of it (InstantiationMode::LocalCopy) is
+                    ;; inlined into its callers by LLVM's -O0 AlwaysInliner and dropped, so no program's record has an
+                    ;; instance of it, and its callers are judged with it; an `inline-always` line names it)
+                    (and (= :instance (:judge e)) (seq seen) (empty? (get rec-by-path def))
+                         (not (inline-always? def)))
                     (throw (ex-info (str def ": no record's instance to judge its body by") {}))
                     (and (not (:equal e)) (not= :instance (:judge e))) (throw (ex-info (str def "'s built MIR differs from rustc's") {}))
                     (contains? seen [def args]) []
@@ -3407,8 +3546,14 @@
                           ;; queue 443, 443-4 (b): a constant left unevaluated by a local definition's id (`(unevaluated "85" ..)`:
                           ;; core::cell::is_reading's BorrowFlag constant, which the export did not name by its path) is no
                           ;; constant codegen can write: the body is refused at plan time, the record's kept
-                          _ (when-let [u (first (filter #(and (seq? %) (= 'unevaluated (first %)) (string? (second %)) (re-matches #"\d+" (second %)))
-                                                        (tree-seq coll? seq (concat [(:body inst)] (vals (:promoted-bodies (:body inst)))))))]
+                          ;; (queue 600e, board 600e-6: in a promoted body, one whose :nc names a library constant the export has a
+                          ;; body of is left to the program run's promoted evaluation, whose :local-const evaluates it by that path as
+                          ;; lib-unit's build does: thread_local!'s LocalKey behind `&KEYS`, RandomState::new's and mpmc::waker::
+                          ;; current_thread_id's `&DUMMY`, l2-equal in lib-unit's std build; a failure there keeps the record's body)
+                          local-id? #(and (seq? %) (= 'unevaluated (first %)) (string? (second %)) (re-matches #"\d+" (second %)))
+                          lib-body? #(let [[d as] (:nc (meta %))] (and (string? d) (empty? as) (some? (get (const-bodies) d))))
+                          _ (when-let [u (or (first (filter local-id? (tree-seq coll? seq (dissoc (:body inst) :promoted-bodies))))
+                                             (first (filter #(and (local-id? %) (not (lib-body? %))) (tree-seq coll? seq (vals (:promoted-bodies (:body inst)))))))]
                               (throw (ex-info (str "an unevaluated constant of a local def id " (pr-str (take 2 u))) {})))
                           ;; queue 448: a body calling drop glue (core::ptr::drop_in_place's `drop_glue::<T>()`, a shim rustc
                           ;; builds per type and leaves out when the type needs none) stays the record's: its callee is no item
@@ -3438,7 +3583,12 @@
                                                          (if (nil? nd) ", its need of drop not known" ", which needs drop")
                                                          ": ours runs no drop glue (waiting on rust-c6-1120's)") {}))))))
                           ;; queue 443: an instance-judged callee taken only when equal to one of the record's bodies of its def
-                          _ (when (and (= :instance (:judge e)) (seq seen))
+                          ;; (queue 600c, board item 6: an `#[inline(always)]` one without a record's instance entered unjudged,
+                          ;; its line `inline-always`)
+                          _ (when (and (= :instance (:judge e)) (seq seen) (empty? (get rec-by-path def)) (inline-always? def))
+                              (swap! lines conj (str "inline-always " def " (no record's instance: rustc's local copy inlined by LLVM's"
+                                                     " -O0 AlwaysInliner; entered unjudged, its callers judged with it)")))
+                          _ (when (and (= :instance (:judge e)) (seq seen) (seq (get rec-by-path def)))
                               (let [rs (get rec-by-path def)
                                     ks (for [r rs] (try (pack-compare (:body inst) r) (catch Throwable x [:differs (str "the compare: " (.getMessage x))])))
                                     hit (first (filter (comp pack-equal? first) ks))
@@ -3470,9 +3620,16 @@
                                      ;; without a native body stops the root; any other is an external symbol (core's own object)
                                      ;; (queue 483: drop glue is a shim, no body of its def's: *drop-glue-ok?*'s above)
                                      ;; queue 558 (C3): a virtual call (a trait method on a trait object) reaches no body
+                                     ;; queue 600-14 (C): a native body of a callee rustc calls as the upstream crate's symbol
+                                     ;; (closure-callee?) is not entered: the call stays external, std's symbol (upstream-call lines)
                                      :when (and (string? cd) (not (mono/intrinsic? cd)) (not= cd "core::ptr::drop_glue")
                                                 (not (and (= cd cd0) (mono/virtual-call? cd cargs)))
-                                                (or (get nc cd) (mono/mir-available? cd)))]
+                                                (let [native? (some? (get nc cd))
+                                                      up (when *upstream-of* (*upstream-of* cd (vec cargs)))
+                                                      enter? (closure-callee? cd native? rec-has? up)]
+                                                  (when (and (not enter?) (or native? up))
+                                                    (.put upstream-calls (if up (str cd " " (pr-str (vec cargs))) cd) up))
+                                                  enter?))]
                                  [cd (vec cargs)])]
                       ;; a callee without an equal native body that the record has a body of: the record's (the pack's fallback)
                       (into [inst] (mapcat (fn [[cd cargs]]
@@ -3482,6 +3639,13 @@
                                                                                                              (do (swap! lines conj (str "record-kept " cd " (" (why e) ")")) [])
                                                                                                              (throw e))))))
                                            (distinct more)))))))]
+    ;; queue 600-14 (C), extended: the self-check of the upstream rule over the record's own instances: none of them may be one an
+    ;; upstream crate exports (rustc codegened it in the program; the rule would be wrong there, and rec-has? keeps such a def entered)
+    (when *upstream-of*
+      (let [gen (filter (fn [[_ d a]] (and (string? d) (seq a))) roots)
+            bad (keep (fn [[r d a]] (when-let [u (*upstream-of* d (vec a))] (str d " " (pr-str (vec a)) " (" (:symbol r) " against " u ")"))) gen)]
+        (swap! lines conj (str "upstream-check: " (count bad) " of the record's " (count gen) " instances with generic arguments an upstream crate"
+                               " exports (must be 0)" (when (seq bad) (str ": " (str/join "; " (take 5 bad))))))))
     (assoc
     (reduce (fn [acc [rec def args]]
               (let [crate (first (str/split (str def) #"::"))
@@ -3517,7 +3681,13 @@
                  ;; queue 443: the instance-judged roots' own control (alloc's and std's), the first of them against another def's record
                  c-all (control "control" @pairs)
                  c-inst (control "control-instance" (filter #(nth % 2) @pairs))]
-             (cond-> @lines c-all (conj c-all) c-inst (conj c-inst))))))
+             (cond-> (into @lines (for [[d up] upstream-calls]
+                                    (if up
+                                      (str "upstream-call " d " (rustc's upstream_monomorphization: an upstream crate's instance, " up
+                                           ", absent from the record: called as that symbol)")
+                                      (str "upstream-call " d " (rustc's partitioning: neither generic nor cross-crate-inlinable, absent from the"
+                                           " record: called as std's symbol, its native body lib-unit's, not the program's)"))))
+               c-all (conj c-all) c-inst (conj c-inst))))))
 
 ;; RFP23 (c): the run's facts from arbace.rust.front.mono (no record but core's bodies and, per fact, what mono refuses)
 
@@ -3547,6 +3717,67 @@
                         (when (vector? want)
                           (first (filter (fn [st] (= want (nth (try (mono/form->ty (list 'ty (second t) st)) (catch Throwable _ nil)) 3 nil))) s))))
               :else nil)))))
+
+(defn- probe-roots
+  "queue 600g (55g, rsi-probe): with RF_PROBE (a regex), the native plan's roots whose def or record name it finds, then, for
+  the plan's crossed control, the first root of another def whose record body differs; all ROOTS without it"
+  [roots]
+  (if-let [re (some-> (System/getenv "RF_PROBE") re-pattern)]
+    (let [hit? (fn [[rec def args]] (boolean (or (re-find re (str def)) (re-find re (str (:name rec))) (re-find re (str def (pr-str args))))))
+          hits (filterv hit? roots)
+          ctl (first (filter (fn [[rec def]] (and (not (hit? [rec def nil])) (not-any? #(= def (second %)) hits)
+                                                  (not-any? #(= (:blocks rec) (:blocks (first %))) hits)))
+                             roots))]
+      (binding [*out* *err*] (println (str "rsi-probe: " (count hits) " root(s) of " (count roots) " match " (pr-str (str re))
+                                            (when ctl (str "; control root " (:name (first ctl)))))))
+      (cond-> hits ctl (conj ctl)))
+    roots))
+
+(defn- probe-exit!
+  "queue 600g (55g): rsi-probe's end: the plan's pack-compare, native, record and control lines printed (the probed roots' and
+  the control's; since (C) of queue 600-14 also its upstream-call and upstream-check lines), then the process ends (no judge, codegen or lowering); queue 600g (board item 8): with RF_PROBE_CODEGEN=1 the
+  run goes on to codegen and rsi's lowering, the probed roots native, every other library body the record's"
+  [n core-plan]
+  (doseq [l (:lines core-plan)
+          :when (re-find #"^(pack-compare|native |record |record-kept|native-control|upstream-call |upstream-check)" (str l))]
+    (println (str "rsi-probe: " n ": " l)))
+  (flush)
+  (when-not (System/getenv "RF_PROBE_CODEGEN") (System/exit 0)))
+
+(defn- probe-state
+  "queue 600g (board item 5): program N's kept probe state, the facts of the program's collection the plan needs (its roots,
+  the closures' upvars and kinds), in RF_PROBE_STATE_DIR as N.KEY.edn, KEY the run's (DIR/N.want, rsi-build's key over the
+  code and the inputs): {:file F :key KEY :warm STATE}, STATE when rsi-probe runs (RF_PROBE) and F holds KEY's; nil without a key"
+  [n]
+  (when-let [d (System/getenv "RF_PROBE_STATE_DIR")]
+    (let [wf (File. ^String d (str n ".want"))]
+      (when (.exists wf)
+        (let [k (str/trim (slurp wf)) f (File. ^String d (str n "." k ".edn"))]
+          {:file f :key k
+           :warm (when (and (System/getenv "RF_PROBE") (not (System/getenv "RF_PROBE_CODEGEN")) (.exists f))
+                   (try (let [st (read-string (slurp f))]
+                          (when (= k (:key st))
+                            (binding [*out* *err*] (println (str "rsi-probe: " n ": the kept state " k " (no body built, no collection)")))
+                            st))
+                        (catch Throwable e
+                          (binding [*out* *err*] (println (str "rsi-probe: the state " f " does not read (" (.getMessage e) "): the collection made again")))
+                          nil)))})))))
+
+(defn- probe-state-write!
+  "queue 600g (board item 5): the part of FACTS the probe's plan reads written to PSTATE's file when it has none, through a
+  temporary name, if it reads back equal (else not kept); FACTS"
+  [pstate facts]
+  (when-let [^File f (:file pstate)]
+    (when-not (.exists f)
+      (try (let [st {:key (:key pstate) :facts (select-keys facts [:ext-items :rec-items :closure-upvars :closure-kinds])}
+                 txt (binding [*print-length* nil *print-level* nil *print-meta* false] (pr-str st))
+                 tmp (File. (str f ".tmp"))]
+             (if (= st (read-string txt))
+               (do (spit tmp txt) (.renameTo tmp f)
+                   (binding [*out* *err*] (println (str "rsi-probe: state kept, " (.getName f) " (" (count txt) " characters)"))))
+               (binding [*out* *err*] (println "rsi-probe: the state does not read back equal: not kept"))))
+           (catch Throwable e (binding [*out* *err*] (println (str "rsi-probe: the state not kept (" (.getMessage e) ")")))))))
+  facts)
 
 (defn native-run
   "The run's module from Arbace's own facts: the mono items, symbols, callees and caller locations, the function constants',
@@ -3581,6 +3812,9 @@
                    (swap! lines conj (str "fact-refused " (name k) " " (let [t (str/replace (str (detail)) #"\s+" " ")] (subs t 0 (min 400 (count t))))
                                           (when *trace-body* (str " [in " *trace-body* "]")))))))
         judged (atom [])
+        ;; queue 600g (board item 5): rsi-probe's kept state of the collection (warm: no body built, no collection)
+        pstate (probe-state n)
+        warm (:warm pstate)
         ;; the run's interface merged once (with-extra-iface), after the bodies are built
         merged (atom false)
         merge-iface! (fn []
@@ -3608,11 +3842,14 @@
                                                 (for [[d e] (native-core-map) :when (:attrs e)] [d (:attrs e)])))
                   ;; queue 474: a non-generic function's signature from its exported body, for one no interface lists (a macro-made
                   ;; nested precondition_check): its arguments' and return place's types
-                  c/*native-sigs* (if (System/getenv "RF_CORE_PACK") {} (native-sigs))]
-          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))]
+                  c/*native-sigs* (if (System/getenv "RF_CORE_PACK") {} (native-sigs))
+                  ;; queue 600c (board 600c-5): the attributes a function item's type text reads (#[target_feature])
+                  c/*fn-attrs* (fn [d] (when (string? d) (get mono/*native-attrs* d)))]
+          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
+                    bc/*no-bodies* (boolean warm)]
           (bc/build-program front-dir n
             (fn [bodies]
-              (mem-mark (str n " bodies built"))
+              (mem-mark (str n (if warm " front (probe state: no body built)" " bodies built")))
               ;; queue 443: the exported library bodies' crate-private functions in the run's interface (a path it has kept)
               ;; queue 462: and their crate-private impls and traits, with the traits' kinds in the names
               ;; queue 600 H2: and RF_EXTRA_IFACE's facts without native bodies too (rsi-build's default: the crates' native
@@ -3624,15 +3861,15 @@
               (merge-iface!)
               (let [;; RFP49 (a): the function constants of the record's std instances' bodies, whose local instances mono's
                     ;; collector adds (rustc's std bodies are the pack's, RF12's part; what they reach of ours is mono's)
-                    std-calls (let [acc (java.util.LinkedHashSet.)]
+                    std-calls (when-not warm (let [acc (java.util.LinkedHashSet.)]
                                 (doseq [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))]
                                   (walk (fn [x] (when (and (seq? x) (= 'fndef (first x)) (string? (second x)) (vector? (nth x 2 nil)))
                                                   (.add acc [(second x) (nth x 2)]))
                                           x)
                                         (dissoc b :alloc-data)))
-                                (vec acc))
+                                (vec acc)))
                     ;; RF15: the function allocations of those bodies (their vtables' entries), by symbol
-                    std-fn-syms (into (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))
+                    std-fn-syms (when-not warm (into (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))
                                                  [_ a] (:alloc-data b) :when (= :fn (:kind a))]
                                              (:symbol a)))
                                       ;; queue 542: and the functions those bodies call or name by symbol (a thread_local!'s
@@ -3645,12 +3882,12 @@
                                           (let [f (second t) ci (nth t 6 nil)]
                                             (when (seq? f) (doseq [[k v] (partition 2 1 f)] (when (and (= :fn-symbol k) (string? v)) (.add acc v))))
                                             (when (and (seq? ci) (map? (second ci)) (string? (:symbol (second ci)))) (.add acc (:symbol (second ci))))))
-                                        (set acc)))
+                                        (set acc))))
                     ;; queue 448, 433-1 (a): each call of the record's library bodies whose callee is a library body of the
                     ;; record's (an Item instance): its function constant's [PATH ARG-FORMS], that body's def (its DefId's path
                     ;; less the crate's hash: `core::fmt::{impl#4}::new`) and symbol, for mono to collect (RFP49's roots through
                     ;; the record's bodies)
-                    rec-targets (when (and (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
+                    rec-targets (when (and (not warm) (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
                                   (let [lib? (fn [b] (not (str/starts-with? (str (:def-id b)) "DefId(0:")))
                                       by-sym (into {} (for [b rec-bodies :when (and (lib? b) (str/starts-with? (str (:instance b)) "Item("))
                                                             :let [[_ c p] (re-find #"~ ([a-z_]+)\[[0-9a-f]+\]::(.*)\)$" (str (:def-id b)))] :when c]
@@ -3664,7 +3901,8 @@
                                       (when (and d (seq? st) (= 'fndef (first st)) (string? (second st)) (vector? (nth st 2 nil)))
                                         (.add acc [(second st) (nth st 2) d sym]))))
                                   (vec acc)))
-                    facts (mono/program-facts n bodies std-calls std-fn-syms rec-targets)
+                    ;; queue 600g (board item 5): a warm probe's facts its kept state's, else the collection's (kept for later probes)
+                    facts (or (:facts warm) (probe-state-write! pstate (mono/program-facts n bodies std-calls std-fn-syms rec-targets)))
                     closure-form (closure-form-fn rec-bodies)
                     _ (mem-mark (str n " facts"))
                     _ (when (seq rec-targets)
@@ -3677,6 +3915,8 @@
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))
                                          *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                         ;; queue 600-14 (C), extended: an instance an upstream crate exports stays its symbol
+                                         *upstream-of* (when-not (= "0" (System/getenv "RF_UPSTREAM_CALLS")) (upstream-of-fn n))
                                          *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
                                          ;; queue 464: the program's closures as the instances' arguments, written and laid out
                                          build/*closure-form* closure-form
@@ -3685,12 +3925,14 @@
                                          build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
                                 ;; queue 448, 433-1 (a): the collector's items, then the instances mono collected through the record's
                                 ;; library bodies (:rec-items), each record body a root once
-                                (native-core-plan (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)]
+                                (native-core-plan (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
+                                                        ;; queue 600g (55g): rsi-probe's roots alone (RF_PROBE)
+                                                        roots (vec (for [x (concat (:ext-items facts) (:rec-items facts)) :let [rec (get rec-by-sym (:symbol x))]
+                                                                         :when (and rec (not (glue-item? x)) (.add seen (:symbol x)))]
+                                                                     [rec (:def x) (:args x)]))]
                                                     ;; queue 448b: drop glue (the collector's shims and those reached through the record's
                                                     ;; bodies) is no root: its shims are glue-shims' (below), none has a native body
-                                                    (vec (for [x (concat (:ext-items facts) (:rec-items facts)) :let [rec (get rec-by-sym (:symbol x))]
-                                                               :when (and rec (not (glue-item? x)) (.add seen (:symbol x)))]
-                                                           [rec (:def x) (:args x)])))
+                                                    (probe-roots roots))
                                                   ;; a function the record has a body of stays the record's when no native one is equal
                                                   (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))] (:def b)))
                                                   ;; queue 443: the record's library bodies by their def's path (`alloc::raw_vec::{impl#0}::new`)
@@ -3702,6 +3944,8 @@
                                                                         :when c]
                                                                     {:path (str c "::" p) :body b}))
                                                                #(mapv :body %)))))
+                    ;; queue 600g (55g): rsi-probe stops after the plan, its pack-compare lines (and the control's) printed
+                    _ (when (and (System/getenv "RF_PROBE") core-plan) (probe-exit! n core-plan))
                     core-insts (when core-plan
                                  (vals (into {} (for [i (concat (vals (:taken core-plan)) (:extra core-plan))] [[(:def i) (:args i)] i]))))
                     ;; RF12-P6: drop glue's shims the program's types need, built natively when the glue is the type's Drop::drop alone
@@ -3866,6 +4110,28 @@
                                                ;; (the export's :call-loc, C6-4's aspans), as its calls'
                                                cl (do (fact! :locs true) (list 'loc (lib-loc-file (first cl)) (second cl) (nth cl 2)))
                                                :else (do (fact! :locs false #(str "assert " (pr-str (take 3 (rest t))))) (list 'loc "?" 0 0)))))
+                    ;; RF11: a variant's bytes by mono's layout (nf's :unit-variant)
+                    unit-variant (fn [tyf vidx fields]
+                                   (let [l (try (mono/type-layout-form n tyf)
+                                                ;; a layout mono refuses: the record's, as the module's table takes it
+                                                (catch Throwable e (or (get rec-layouts (second tyf))
+                                                                       (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
+                                     (variant-bytes l vidx fields)))
+                    ;; (queue 600e, board 600e-6: and a library constant a native instance names, by its :nc path, as lib-unit's build's
+                    ;; codegen facts evaluate it (the plan's bindings again: codegen runs outside them): an interface fact's integer,
+                    ;; its exported body's scalar (eval-local-const), within a promoted's evaluation its whole value (eval-const-whole:
+                    ;; thread_local!'s LocalKey behind `&KEYS` with its function pointer); else nil as before)
+                    lib-const (fn [text tyf v]
+                                (or (local-const text tyf v)
+                                    (let [[d as] (:nc (meta v))]
+                                      (when (and (string? d) (empty? as))
+                                        (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
+                                                  *normalize-ty* (fn [t] (mono/normalize-ty n t))
+                                                  *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                                  *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
+                                          (or (iface-const-value d) (eval-local-const d #{})
+                                              (when *data-alloc*
+                                                (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))))))))
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
                         ;; C6-4 (a): a drop's glue symbol (runtime-body's :drop-glue), on by default since queue 600 H1
                         ;; (drop-glue-on?; RF_DROP_GLUE=0: the program's and the native library bodies' drops plain branches,
@@ -3887,17 +4153,13 @@
                         :layout-of (fn [tyf] (mono/type-layout-form n tyf))
                         ;; RF17: a local constant (`const LIMIT: usize = 4`) evaluated as codegen's eval_mir_constant evaluates it:
                         ;; its built body (construct_const's) interpreted by eval-promoted, a scalar's bytes its (scalar BITS SIZE)
-                        :local-const local-const
+                        ;; (queue 600e, board 600e-6: lib-const, local-const and then a library constant by its :nc path)
+                        :local-const lib-const
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
                         :fn-ptr-symbol (fn [ft] (mono/fn-ptr-symbol n ft))
-                        :unit-variant (fn [tyf vidx fields]
-                                        (let [l (try (mono/type-layout-form n tyf)
-                                                     ;; a layout mono refuses: the record's, as the module's table takes it
-                                                     (catch Throwable e (or (get rec-layouts (second tyf))
-                                                                            (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
-                                          (variant-bytes l vidx fields)))}
+                        :unit-variant unit-variant}
                     local? (fn [b] (str/starts-with? (str (:def-id b)) "DefId(0:"))
                     ;; queue 600 H5: the collector's instances with a type or const argument (program-primitive-clones)
                     generic-insts (set (for [[nm [_ args]] (:instances facts) :when (not (region-args? args))] nm))

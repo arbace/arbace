@@ -80,7 +80,9 @@
   (cond (c/region? a) '(lt)
         ;; queue 472: a const parameter too (`Mask<T, N>`'s N in an exported generic body), its :tc the argument, so that a
         ;; native body printed at an instance writes the value (build-run's reprint)
-        (and (vector? a) (#{:cval :cparam} (first a))) (with-meta (list 'cst (c/print-const a)) {:tc a})
+        ;; (queue 600e, slice 46e: and a unit variant's path, `[:cpath ..]`: `(cst "std::intrinsics::AtomicOrdering::SeqCst")`, as the
+        ;; records write an AtomicOrdering const argument)
+        (and (vector? a) (#{:cval :cparam :cpath} (first a))) (with-meta (list 'cst (c/print-const a)) {:tc a})
         :else (ty-form a)))
 
 (defn- lib-closure-form
@@ -877,7 +879,10 @@
              :from-cast (and (some? (:hir-id e)) (= (:hir-id e) (first *as-cast-src*)))
              :cast (cond (and (= :closure (first (:ty x))) (= :fnptr (first target))) "ClosureFnPointer(Safe)"
                          (and (= :fndef (first (:ty x))) (= :fnptr (first target))) "ReifyFnPointer(Safe)"
-                         (and (#{:ref :ptr} (first (:ty x))) (= :ptr (first target)) (= (last (:ty x)) (last target))) "MutToConstPointer"
+                         ;; (queue 600c, board 600c-3: a mutable one made const; a const raw pointer to a trait object
+                         ;; unsized to one, `*const dyn Any` to `*const dyn Any`, is Unsize)
+                         (and (#{:ref :ptr} (first (:ty x))) (= :ptr (first target)) (= (last (:ty x)) (last target))
+                              (if (= :ptr (first (:ty x))) (second (:ty x)) (nth (:ty x) 2)) (not (second target))) "MutToConstPointer"
                          :else (pointer-cast-kind k)))
       :else (unsupported "an adjustment" k))))
 
@@ -1050,7 +1055,7 @@
                    (if (= :array (first ty))
                      {:k :array :ty ty :len (parse-long (c/print-const (nth ty 2))) :prefix prefix :slice slice :suffix suffix}
                      {:k :slice :ty ty :prefix prefix :slice slice :suffix suffix}))
-          (unsupported "a pattern" (:kind p)))]
+          (unsupported "a pattern" (if (:ast p) [(:kind p) (:ast p)] (:kind p))))]
     ;; the implicit dereferences of match ergonomics, outermost first
     (reduce (fn [x rt] {:k :deref :ty rt :sub x}) inner (reverse (:pat-adj r)))))
 

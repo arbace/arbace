@@ -881,7 +881,13 @@
               ;; C4: a pattern type, its text (pat-text)
               :pat (list 'text (pat-text (nth t 1) (nth t 2)))
               :proj (list 'projection (d (nth t 1)) (mapv s (nth t 2)))
-              :fnptr (binding [*inner-depth* (inc (long (or *inner-depth* 1)))] (list 'fnptr (mapv s (:inputs (second t))) (s (:output (second t)))))
+              ;; (queue 600e, slice 42e: an unsafe or non-Rust-ABI fn pointer's safety and ABI after its signature, `(fnptr INS OUT
+              ;; {:safety :unsafe})`: core::intrinsics::catch_unwind's `try_fn: unsafe fn(*mut Data)` read back as a safe fn pointer
+              ;; typed std's reified do_call `fn(..)` where rustc's MIR has `unsafe fn(..)`)
+              :fnptr (binding [*inner-depth* (inc (long (or *inner-depth* 1)))]
+                       (let [{:keys [safety abi]} (second t)]
+                         (apply list 'fnptr (mapv s (:inputs (second t))) (s (:output (second t)))
+                                (when (or (= :unsafe safety) abi) [(cond-> {} (= :unsafe safety) (assoc :safety :unsafe) abi (assoc :abi abi))]))))
               ;; RIND9 (a): a trait object as the helper writes it: (dyn (trait P ARGS) [(proj ITEM ARGS TERM)] [AUTOS] REGION),
               ;; Self out of the arguments, the auto traits in rustc's order (Sync before Send), an anonymous region `'_`
               :dyn (let [{:keys [principal projections autos]} (nth t 1) r (nth t 2)
@@ -1636,6 +1642,9 @@
         (throw (ex-info "a closure or opaque type" {:carry false})))
     (and (keyword? (first t)) (#{:adt :fndef :proj} (first t)) (number? (second t)))
     (into [(first t) (def-path-string (second t))] (map ext-ty (drop 2 t)))
+    ;; (queue 600e, slice 46e: a const argument naming a unit variant, collect's `[:cpath VARIANT]`, by its path too)
+    (and (= :cpath (first t)) (number? (second t)))
+    [:cpath (def-path-string (second t))]
     (= :dyn (first t))
     (let [[_ m r] t]
       [:dyn (cond-> m
@@ -1876,8 +1885,17 @@
         parents (set (keep #(let [i (.lastIndexOf ^String % "::")] (when (pos? i) (subs % 0 i))) (conj fps (str (:def e)))))
         is (pick :impls parents)
         ts (pick :traits parents)
-        as (pick :adts adt-ps)]
-    (cond-> e (seq fs) (assoc :fns fs) (seq is) (assoc :impls is) (seq ts) (assoc :traits ts) (seq as) (assoc :adts as))))
+        as (pick :adts adt-ps)
+        ;; queue 600c (board 600c-5): and the item bounds of the opaque types its types and those functions' signatures name
+        ;; (Iterator::find's nested `check`, its `impl FnMut((), T) -> ControlFlow<T>`), which the run's interface lacks, so that
+        ;; the run prints a function item's type with the opaque output as rustc does, by its bounds (collect's print-ty)
+        ops (set (for [x (tree-seq coll? seq [ts0 (vals fs)])
+                       :when (or (and (seq? x) (= 'opaque (first x)) (string? (second x)))
+                                 (and (vector? x) (= :ext-opaque (first x)) (string? (second x))))]
+                   (second x)))
+        obs (into {} (for [p ops :let [b (get-in native [:opaques p])] :when (and b (not (get-in si-full [:opaques p])))] [p b]))]
+    (cond-> e (seq fs) (assoc :fns fs) (seq is) (assoc :impls is) (seq ts) (assoc :traits ts) (seq as) (assoc :adts as)
+            (seq obs) (assoc :opaque-bounds obs))))
 
 (defn export-entry
   "The exported body of a built body B (its last stage after the passes, its promoted bodies); queue 462: with K, the bodies

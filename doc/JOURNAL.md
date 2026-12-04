@@ -28083,3 +28083,193 @@ memchr's rounds were stopped at the coordinator's word: its sse2 rows wait for 6
 
 Why: the coordinator's 27b and slice 27. Alternatives considered: revealing ext-opaques only after the build (rustc's order, taken);
 re-exporting core and alloc here (600c's re-export covers its commits; a second one is the redundancy the user asked to avoid).
+
+## 2026-12-04 — Slices 54g-55g, board items 3 and 5: rsi-probe, wrap_copy, the probe state (queue 600g, VM)
+
+54g: the intrinsics and unwind rsi-builds on a root-rewritten snapshot of 600c's lib-unit (one process per sample, from a
+frozen copy of bin/rust-front). Census totals: intrinsics 37 rows (no record's instance 33, no export 2, differs 1,
+unevaluated constant 1); unwind 29 rows (no record 17, differs 8, no export 3, unevaluated constant 1). The differs are
+core's AlignedStorage::new (locals 3 against 2), core's downcast_unchecked_ref x3 (move against copy), and std's catch_unwind
+x5 (the fn pointer's safety, the host's (d)). Wasted: collect.ae's commit changed core-attrs' key, and the two runs and a
+probe each recomputed core-attrs at once (17 minutes each, one file). The board now says to run `bin/rust-front
+core-attrs` once first.
+
+55g (74c3d6f2b): `bin/rust-front rsi-probe SAMPLE REGEX`, one instance's pack-compare without a whole run. rsi-build
+--native-lib with RF_PROBE: the plan's roots the regex finds, plus one root of another def as the crossed control, judged
+against the record; the run ends after the plan, its lines printed. Its work dir is RF_PROBE_WORK, so a finished rsi-build's
+is never written. Checked on s46's known verdicts (init_front and RawVecInner::deallocate equal-o0, wrap_copy differs, the
+control differs). Alternatives: reusing a finished rsi-build's work dir, as the board first asked. Its plan state is not on
+disk, and an rsi-build in that dir would overwrite the run's logs.
+
+Board item 3, wrap_copy (beee17b25; tooling 9a80cb1b9, RF_PACK_DUMP_PRE=1). The pre-normalize dump showed the cause:
+prune-const-arms folds `if false` (debug_assert!) at the instance but kept `_t = const false` in the arm block. o0's
+SimplifyCfg then merged the arm's body into that block (early index) where rustc, whose SingleUseConsts drops the assignment
+first, collapses the empty goto (the body keeps its place). The coordinator's suspect, 47g's IS_ZST fold, was ruled out
+by replaying the dump through o0's steps with the :mono-const fold in either order (the same block map). 600e's 45e had
+ruled out match lowering and SimplifyCfg's port on replicas. Probe: wrap_copy equal-o0; 59 other verdict lines unchanged.
+
+Board item 5, the probe state (d9f2c3f39): rsi-probe took 8 minutes of which the program's bodies and collection are most
+(std: bodies built 100 s, program-facts 319 s of 470 s). The collection's part the plan reads is kept by key and a warm
+probe builds no body and collects nothing. The key is strict (the code, every input by contents, the settings) as the
+coordinator asked; RF_PROBE_STATE=reuse takes the newest state of the same program and record for fixes that leave the
+collection (the instances, the compare, the exports), naming what changed. Alternatives: keeping the whole program's front
+in memory (a resident process; not a disk state, and its lifetime unmanaged); keying by the inputs alone (a front fix
+could leave stale roots unnoticed). Check: cold 508 s (writes the state), warm 186 s from another work dir, the 142
+rsi-probe lines equal (5 roots with a program closure's sort_by, the control, 117 callees). A first key held the work
+dir's upstream-defs.txt path and missed across work dirs; the key now takes every file by its contents (s60, stopped).
+
+## 2026-12-04 — Board items 7 and 8: std's whole run on slice 28's premerge, the repr(simd) of stdarch's public types (queue 600g, VM)
+
+Item 7 (an early warning, not a record): std's whole `rsi-build --native-lib` on a local merge of e83004ea4 (600-s28-all) and
+d7d3cd796 (e23dc428c, local branch 600g-item7-local, not pushed), LIB_UNIT_DIR the s54 snapshot alone, 94 minutes. No
+regression: the census's 167 rows are all among s46/w6's 190. By class (c2-classes): differs 31 -> 16, unwritten :err 6 -> 0,
+the rest equal; core's differing roots 43 -> 1, alloc's 19 -> 4. sort_by still differs by its own {closure#0}'s signature
+binder: the s54 alloc export (13:15) predates 51g (14:07), so slice 28's re-export should carry it. The program was still
+refused by codegen ("unsupported simd_or of a non-vector").
+
+Item 8 (0c5c80f22, aa3938182): that refusal was the layout of core::core_arch::x86::__m128i. It is stdarch's `types!`
+struct, `#[repr(simd)]` and public, so the helper's interface knows it but writes no repr(simd). mono read repr(simd) from
+the sources only for an ADT the interface lacks or whose path holds "simd", so it laid __m128i out as `[i64; 2]` in memory.
+Codegen's vty then refused simd_or in the native body and in the record's alike, and the Rust ABI passed the value directly
+where rustc passes a SIMD vector indirectly. mono now reads a known std struct's repr(simd) from its sources, as it already
+read repr(C), align and packed. Checked with rsi-probe's new RF_PROBE_CODEGEN=1, which goes on past the plan to codegen and
+rsi's lowering with every unprobed library body the record's (17 minutes, against a whole run's 94): std is `own`, layouts
+4679/4679, no fallback, `_mm_or_si128` takes and returns through pointers as rustc's. Not run: this VM has no rsi std build's
+sysroot for rsi-native. Alternatives: the path test widened to `core_arch` (narrower, but every known repr(simd) struct is
+the same case); a codegen-only entry point reading a kept module (not kept by rsi-build; the probe's route needs none).
+
+## 2026-12-04 — Rust C2: a sample's closure leaves rustc's upstream-only callees external (Decision 600-14 (C), the main host)
+
+The question (queue 600, the VM's of 2026-12-04, tasks/600-rust-l2-whole-closure.md): about 150 of the library bodies the
+samples' `rsi-build --native-lib` left the pack's were refused "DEF: no record's instance to judge its body by"
+(`native-core-plan`, arbace/rust/front/build_run.ae), DEF mostly `core::panicking::panic_fmt`, `panic_nounwind_fmt`, `panic`, the
+`unchecked_sub` impl and `Formatter::debug_list`. The host first took (A), judging such a monomorphic def against the record's
+def-level body. There is no def-level body to judge against:
+
+- the pack rust-front-rsi (test/rust/records/rust-front-rsi.tsv, 73 records, 33,634 `mir/body` forms) holds only the instances
+  each sample codegens, all `:phase "optimized"` (32,194 `Item(..)`, 1,440 shims); 42 of the 43 refused defs have no instance in
+  any of the 73 records (`unchecked_sub` has two, `<impl usize>`'s, in other samples);
+- rust-core-built is core's MIR as built (`-Zdump-mir=built`, before the passes) of core-modules.txt's 37 modules alone, none of
+  them panicking, fmt, num or alloc/layout; rust-front-std holds facts, no bodies; std's IR (test/rust/runtime/ir.sha256) is
+  LLVM IR, C6's input.
+
+The cause: the closure followed a callee when `(or (get nc cd) (mono/mir-available? cd))`. `mir-available?` is rustc's rule
+(generic, or cross-crate-inlinable); the native map's body overrode it. Since rsi-build --native-lib (e8858c428) merged
+lib-unit's exports, built for std's own units (C6), the map holds the non-generic, non-inline std functions too, so a sample's
+closure entered callees rustc never codegens in the sample: it calls them as the upstream crate's symbol, which is why no record
+holds them. The same six samples without lib-unit's exports (`--native-core`, .tmp/h/rb-core, 12-03) had none of these refusals;
+with them (.tmp/h/rb-lib) 3,023 refusal lines, and some roots went back to the pack (panics' core roots native 260 to 243).
+
+What changed (Decision 600-14 (C), the coordinator's, (A) dropped): `closure-callee?` decides whether the closure enters a callee.
+A callee with a native body that is not `mono/mir-available?` is not entered: the call stays external, std's symbol, as rustc's
+partitioning has it, and the plan writes one `upstream-call DEF (..)` line per such def. Entered as before: a MIR-available
+callee; a native one the record has an instance of (rustc codegened it in the sample; mir-available? reads the attributes and
+misses core's MIR cost rule); a native one whose kind mono does not know. A callee without a native body is decided as before.
+pack-compare is unchanged.
+
+Checked: `bin/rust-front pack-compare-test` passes (187 cases), with nine new ones: panic_fmt, Formatter::debug_list and
+handle_error with native bodies not entered; the controls entered (a generic callee, an `#[inline(always)]` one, a non-inline one
+the record has an instance of, a closure, a native callee of an unknown kind); without a native body as before. The cases run
+mono's own mir-available? and cross-crate-inlinable? over the attributes, kinds and generics given by with-redefs.
+
+Measured: `rsi-build --native-lib panics threads vectors` (.tmp/h/rb-c, 2 h 26 min, 5.4 GB peak) against rb-lib (12-03, at
+b216ebaad, before 57233c668's pack-compare fix, so the "differs" class moved for that reason too), the same lib-unit exports:
+
+- refusal lines "no record's instance to judge": panics 155 to 0, threads 807 to 19, vectors 709 to 8 (1,671 to 27);
+- census rows of that reason: 22 to 0, 110 to 7, 91 to 8 (223 to 15); all census rows of the three: 678 to 472;
+- refused (sample, def) pairs: 58 to 3;
+- core roots native: panics 243 to 260 (rb-core's 260), threads 1,270 to 1,345, vectors 944 to 1,018; from the pack 150 to 109,
+  1,658 to 1,481, 768 to 612; alloc roots native 63 to 67, 405 to 418, 123 to 131; std's 10 to 11, 59 to 73, 27 to 27;
+- upstream-call defs: panics 23, threads 40, vectors 39;
+- the run: `bin/rsi check --front own --corpus samples` over the three on rb-c's units (RSI_FRONT_DIR), pass 3 of 3, as rb-lib's
+  run passed 6 of 6.
+
+Left (the three pairs): `core::num::{impl#11}::unchecked_sub` in threads and vectors (monomorphic, `#[inline(always)]`,
+MIR-available, so entered; the samples' records have no instance because rustc inlines it in the MIR of `slice::Iter::next`; that
+is C6-4's AlwaysInliner, not C2's judge), and the one generic one, threads' `core::panicking::assert_failed` at
+[Option<usize>, Option<usize>] (ExactSizeIterator::len's assert_eq!, 4 census rows). It is `#[inline(never)]`, and std's IR
+exports core's instance (`_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_` in rb-c's
+upstream-defs.txt), so rustc calls core's (upstream_monomorphization, which mono/upstream-symbol computes). It needs no
+re-record if the closure applies the same rule to a callee whose instance an upstream crate exports; that is for the host to
+decide. `panic_display::<&str>` (the VM's no-record-instances.tsv at 600e-47) is no longer reached: its caller
+core::option::expect_failed is now an upstream call.
+
+Alternatives considered: (A) judging per def against a def-level body: no such body exists in any pack. (B) recording with
+rsdump the instances the samples' builds reach: not needed for the upstream-only callees, which rustc never instantiates in the
+sample; it stays open only for a generic callee that neither the record nor an upstream crate has. Recording def-level
+optimized MIR of std's crates: a new pack for bodies that rustc's partitioning keeps out of the sample anyway. Per instance
+only, as before: these bodies would stay the pack's whatever the VM fixes.
+
+## 2026-12-04 — Rust C2: an upstream crate's exported generic instance stays its symbol (600-14 (C) extended, the main host)
+
+The one generic refusal (C) left in threads.rs was `core::panicking::assert_failed` at [Option<usize>, Option<usize>]
+(ExactSizeIterator::len's assert_eq!, 4 census rows). It is `#[inline(never)]`, and std's IR exports core's instance
+(`_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_`), so rustc calls that symbol
+(Instance::upstream_monomorphization, which mono/upstream-symbol already computes for the program's facts) and the record holds no
+instance of it. The coordinator's decision: the same principle as (C), rustc's partitioning, extended.
+
+What changed (arbace/rust/front/build_run.ae): `*upstream-of*`, bound in native-run (`upstream-of-fn`: mono/upstream-symbol within
+mono's bindings of the program's crate, memoized; `RF_UPSTREAM_CALLS=0` unbinds it), gives the upstream symbol of a callee's
+instance. `closure-callee?` takes it: a callee whose instance an upstream crate exports is not entered, native body or not, unless
+the record has an instance of the def (rustc codegened it in the program). Its `upstream-call DEF ARGS (rustc's
+upstream_monomorphization: SYMBOL ...)` line names the symbol. The plan's self-check, `upstream-check: N of the record's M instances
+with generic arguments an upstream crate exports (must be 0)`, runs mono's rule over the program's own record instances.
+
+Self-checks: (1) in the run, threads: 0 of the record's 1,938 instances with generic arguments resolve upstream. (2) Over the 73
+records of rust-front-rsi, data only (.tmp/h/upcheck/upcheck.py in the worktree, scratch: each record Item instance of a generic
+library def with its symbol's instantiating crate replaced by core's, alloc's or std's root, as v0 writes it, a backref when the root
+occurs in the symbol, held to the std IR's exported defines): 1,387 of 9,095 such instances have an exported twin, all of
+`#[inline]` or plain generics (NonNull::cast, Arguments::new_display, ...), which upstream_monomorphization does not share without
+share-generics; none is `#[inline(never)]`, the rule's condition (a name check against rust-src's `#[inline(never)]` functions,
+whose two hits by name, Layout::new and Arguments::new, are `#[inline]`). With every std IR crate as upstream the same check finds
+driftsort_main and quicksort at String, `#[inline(never)]`, exported by the `test` crate, which is no upstream crate of a sample
+(std-crates-rsi.edn: core, alloc, std), and mono/upstream-symbol looks only at those. So no def needs leaving entered.
+
+Checked: pack-compare-test passes (191 cases), four new: assert_failed at those arguments exported by core, with and without a
+native body, not entered; the controls entered: a generic `#[inline(never)]` callee without an upstream export, and an exported
+instance whose def the record has an instance of.
+
+Measured: `rsi-build --native-lib threads` (.tmp/h/rb-c2) against rb-c (C alone, same exports): assert_failed's census rows 4 to 0;
+"no record's instance to judge" refusals 19 to 3 (only core::num::{impl#11}::unchecked_sub's, rustc's MIR inliner's: the Mac's
+line, an inliner gap); census rows 363 to 359; core roots native 1,345 to 1,349, from the pack 1,481 to 1,473; the one upstream
+instance call in threads is assert_failed's. The run: `bin/rsi check --front own` over threads on rb-c2's units, pass 1 of 1.
+
+Alternatives considered: (B) re-recording rsdump's instance_mir at those arguments: rustc never instantiates them in the sample, so
+a recorded instance would be a body the program does not have. Leaving the def entered and refused: the pack's body for an instance
+rustc links from core.
+
+## 2026-12-04 — Rust (d): a fn pointer's safety and ABI in the structural types, the Rust packs re-recorded (queue 600-14 (d), the main host)
+
+The VM's finding 42e (d): std::panicking::catch_unwind's fn-pointer local is `fn(*mut Data<..>)` in our export where rustc's MIR
+has `unsafe fn(..)`. std's export reads core::intrinsics::catch_unwind's signature from the pack rust-front-std's std-iface.edn, and
+tools/rsdump's structural type `(fnptr [INS] OUT)` carried neither safety nor ABI (core_check.ae's ty->sty the same shape).
+
+What changed:
+- tools/rsdump/front.rs: `sty` writes an unsafe or non-Rust-ABI fn pointer as `(fnptr [INS] OUT {:safety :unsafe :abi "C"})`
+  (the keys present only when they apply; a safe Rust-ABI pointer as before).
+- arbace/rust/front/collect.ae's sty->ty and core_check.ae's ty->sty: the VM's draft, doc/rust/fnptr-safety-draft.patch on the mac
+  branch 600e-47 (1edbfcb77), applied as it is: the reader takes the map into `[:fnptr {..}]`, the writer writes it back.
+- The helper rebuilt (`bin/repr-rust helper`, rustc 1.99.1's pin). Its hash is in every Rust pack's key, so all six were re-recorded
+  by hand on the pinned rustc (`bin/rust-front records make std built captures mono rsi`, `core-oracle`, `core-records make`;
+  .tmp/h/rerecord.sh in the worktree, with a 28 GB disk floor before each, which held core-oracle once at 23 GB until the
+  coordinator freed room).
+- test/rust/front/std-iface.sha256 moved to b68cd9d2.. (RFP26 (a)): std-iface.edn differs from the old in 6 lines, 15 fn pointers
+  gaining `{:safety :unsafe}`, catch_unwind's two `try_fn` and `catch_fn` among them; no non-Rust ABI pointer in std's interface.
+  std-names.edn is unchanged.
+
+The packs: rust-front-std fe98fc34.. (was 5116eb09..), the only one whose bytes changed. rust-front-built ab3d8d34..,
+rust-front-captures 19e9947c.., rust-front-mono b44d85ab.., rust-front-rsi 4159566a.. and rust-core-built b2ac8230.. are byte for
+byte the old packs; their manifests' keys moved with the helper. Since the rsi records are the same bytes, the upstream self-check
+over the 73 records (the entry above) holds as it was.
+
+Checked: `bin/rust-front pack-compare-test` passes (195 cases), four new: an unsafe fn pointer's sty, and an unsafe extern "C" one,
+read by sty->ty and written back by ty->sty unchanged; the control, a safe Rust-ABI pointer, without the map; the unsafe one printed
+`unsafe fn(*mut u8)`. `rind-test` passes on the new std pack; `core-essential` passes on the new rust-core-built pin (566 equal,
+the known summary, its control differs); `type-id-check` 10 of 10 on the new rsi pin.
+
+Not yet measured: the 42e row itself. It needs std's export and the native interfaces made again from the new std-iface.edn (the
+VM's lines). Effect on the Rust independence score's inputs: none until then. C2 is still counted from the rsi pack, unchanged,
+and C6 (std's IR) is untouched.
+
+Alternatives considered: recording the safety in mirdata.rs's MIR types too (the records' `(fnptr)` there): the records already
+print the pointer's type text, and nothing read from them needs the structural form.
