@@ -52,6 +52,7 @@
 (def ^:dynamic *owners* nil)
 (def ^:dynamic *res* {})
 (def ^:dynamic *sig* false)         ; lowering a function signature: elided lifetimes are fresh ('_)
+(def ^:dynamic *coroutine-kind* nil)   ; queue 600 coroutines: the enclosing body's coroutine kind (LoweringContext::coroutine_kind)
 (def ^:dynamic *lt-types* #{})      ; the crate's own types with lifetime parameters (by name)
 (def ^:dynamic *seg-res* nil)       ; the resolution of the path's last segment (its type), while its arguments are lowered
 (def ^:dynamic *std-lts* {})        ; std's types: def path -> number of lifetime parameters (RFP10: the helper's --std-names data)
@@ -177,6 +178,8 @@
           "lang" {:parsed (str "Lang(" (apply str (map str/capitalize (str/split (or (attr-eq-str a) "") #"_"))) ")")}
           "macro_export" {:parsed "MacroExport {local_inner_macros: false}"}
           "must_use" {:parsed "MustUse"}
+          ;; queue 600 coroutines: `#[coroutine]` (rustc_attr_parsing's Coroutine) makes a closure a coroutine
+          "coroutine" {:parsed "Coroutine"}
           ("derive" "derive_const" "rustc_builtin_macro") nil
           (let [args (attr-args a)]
             (cond-> {:unparsed (str p (when (= 'Delimited (head args)) (str "(" (tokens-text (fv (second args) :tokens)) ")")))
@@ -587,11 +590,21 @@
                                               :guard (some-> (some-val (fv a :guard)) (#(if (= 'Guard (head %)) (fv % :cond) %)) lower-expr)
                                               :body (lower-expr (some-val (fv a :body))) :attrs (lower-attrs (fv a :attrs)) :span (span-of a)}))
                                arms)}))
-      Closure (let [c (second k) d (fv c :fn_decl)]
-                (ex {:kind :closure :capture (if (= 'Ref (fv c :capture_clause)) nil :move)
-                     :params (binding [*sig* true] (lower-fn-decl-params d))
-                     :output (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o)))))
-                     :body (lower-expr (fv c :body))}))
+      ;; queue 600 coroutines (closure.rs's lower_expr_closure, closure_movability_for_fn): a closure with `#[coroutine]` is a
+      ;; coroutine (hir::ClosureKind::Coroutine(Coroutine(movability))), `static ||` its movability; its body lowered with the
+      ;; coroutine kind, which `yield` needs
+      Closure (let [c (second k) d (fv c :fn_decl)
+                    co (when (some #(= "Coroutine" (:parsed %)) attrs)
+                         {:kind :coroutine :movability (if (= 'Static (let [m (fv c :movability)] (if (seq? m) (first m) m))) :static :movable)})]
+                (ex (cond-> {:kind :closure :capture (if (= 'Ref (fv c :capture_clause)) nil :move)
+                             :params (binding [*sig* true] (lower-fn-decl-params d))
+                             :output (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o)))))
+                             :body (binding [*coroutine-kind* co] (lower-expr (fv c :body)))}
+                      co (assoc :coroutine co))))
+      ;; queue 600 coroutines: lower_expr_yield, `yield` without a value yields `()` (expr_unit at the yield's span)
+      Yield (let [y (second k)
+                  v (if (= 'Prefix (head y)) (some-val (second y)) (second y))]
+              (ex {:kind :yield :expr (if v (lower-expr v) (e {:kind :tup :exprs [] :span sp}))}))
       Try (let [inner (lower-expr (second k))
                 isp (:span inner)
                 unreach [{:unparsed "allow(unreachable_code)"}]
