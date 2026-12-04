@@ -978,10 +978,20 @@
                                                                :delim 'Parenthesis :tokens (items->stream input))))
                   :span (foreign-span m) :attrs [])})
       "assert"
+      ;; queue 600c (slice 38c): the condition is the parser's expression up to its comma (assert.rs' parse_assert: parse_expr,
+      ;; then a comma), not the tokens before the first comma: stdarch's simd.rs `assert!(size_of::<Self>() ==
+      ;; size_of::<Simd<u16, N>>())` has one inside a turbofish; the shortest run of comma-separated parts that parses
       (let [parts (split-commas input)
-            cond-items (first parts)
-            msg (when (next parts) (vec (apply concat (interpose [(titem (ftok :Comma nil nil nil 0 :Alone) m)] (rest parts)))))
-            c (parse-fragment cond-items :expr)]
+            item-vec (vec input)
+            commas (vec (keep-indexed (fn [i x] (when (punct-item? x :Comma) i)) item-vec))
+            try-parse (fn [items] (try (parse-fragment items :expr)
+                                       (catch arbace.lang.ExceptionInfo e (if (:expand (ex-data e)) nil (throw e)))))
+            [k c] (or (some (fn [k] (when-let [c (try-parse (if (< k (count commas)) (subvec item-vec 0 (commas k)) item-vec))] [k c]))
+                            (range (inc (count commas))))
+                      [0 (parse-fragment (first parts) :expr)])
+            cond-items (if (< k (count commas)) (subvec item-vec 0 (commas k)) item-vec)
+            rest-parts (drop (inc k) parts)
+            msg (when (seq rest-parts) (vec (apply concat (interpose [(titem (ftok :Comma nil nil nil 0 :Alone) m)] rest-parts))))]
         ;; queue 600 H5: assert.rs' panic_path: `$crate::panic::panic_2021!` from 2021 on, before it an unqualified `panic!`
         ;; (std's or core's as the crate's prelude names it, then panic_2015 by the same call's edition)
         {:ast (if msg

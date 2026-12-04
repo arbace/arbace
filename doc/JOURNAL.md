@@ -27899,3 +27899,145 @@ Targets recorded (c9eb32c3a: panic_unwind 84, std 6,847, memchr 76).
 Why: the coordinator's 27a and Decision 600-11. Alternatives considered: excluding panic_abort's units from the IR (it stays an
 export crate, for -C panic=abort programs); naming panic_unwind's rows known rustc's (the host's C6 counts them); a fourth
 mapping table for the linked runtime (std.edn's features already say it).
+
+## 2026-12-03 — Rust C6: the runtime's IR assembled from lib-unit's own outputs (queue 600-7, the host)
+
+What was done (branch `rust-host-c6` off 600-rust-l2-whole-closure bc044c6eb, pushed to mac; doc/rust/RUST-NOTES.md, "C6: the
+runtime's IR assembled from lib-unit"):
+- `bin/rsi std-assemble OUT [--own DIR] [--cases samples[,synthetic]] [--no-builtins]`, `arbace.rust.front.assemble` (91060fb35).
+  - Input: `bin/rust-front lib-unit own`'s tree and std's pinned IR.
+  - It keeps only what the cases' closure reaches, unit by unit: lib-unit's defines where they are equal, rustc's where not.
+    compiler_builtins is copied whole.
+  - The rows, the summary, the cases and the claims (the rustc rows) are written beside the tree, which `bin/rsi check --std own`
+    takes.
+  - Checks, each with a control: read back by repr/llvm, no dropped row, no dangling name, every case root defined.
+- Three closure bugs, found by behaviour on the way:
+  - 2075f7ac5: the `__rustc` panic items resolve to panic_unwind (std's panic runtime), not panic_abort, which is first in the
+    tree's order.
+  - 228cf6b05: an `external` global is a declare, not a definition. lib-unit's scan-unit takes it for one.
+  - 82da0fa0b: an own row whose spliced body names a static its unit lacks takes rustc's define, status `dangling`. Our codegen
+    mangles an instance's static under the instantiating crate: object's memchr_raw FN, rustc_demangle's white_space map.
+- e067c4ed7: Decision 600-8's `equal-fold` read as equal.
+- fdd15fdbe: panic_abort's verdicts kept off panic_unwind's rows, and the not-built rows' reasons.
+- 963f2db9f: bin/rsi passes the pinned IR.
+- Claims: `test/rust/runtime/own-claims.tsv` (e189d6f38, then 8e4aabfdc), the format `crate unit symbol status why path`.
+  - Notes to the VM in queue 600 (54c80ce56, 943bf88f6): counts by crate and reason.
+  - Findings for the VM's files, not touched here: (a) scan-unit's external globals, (b) ci's Handler passes no siginfo (every
+    fault shows as std's stack_overflow handler at 0x10), (c) the static's mangling.
+- lib-unit's own tree on the host at bc044c6eb (`.tmp/c6/pipe.sh` keys, deps, export, build, compare, own; 11:10 to 01:49 UTC,
+  the longest core's export at 3 h 40 min, the peak std's build at 7.7 GB). It has 10,000 own defines of 31,684.
+- Measured:
+  - The trimmed pinned tree (every row rustc's, the samples' closure: 10,290 defines) passes 6 of 6 samples in eval and 6 of 6
+    in `--aot`.
+  - The real own tree (the 6 samples and 67 synthetic cases): the closure's 10,681 defines are 9,994 own and 687 rustc's.
+    - The rustc rows: core 362, alloc 89, panic_unwind 84 (lib-unit builds none), memchr 76, std 74, object 1, rustc_demangle 1.
+    - By status: not-built 654, refused 26, differs 5, dangling 2.
+    - Every case still has rustc rows: 294 to 534 a case.
+    - Eval: 6 of 6 samples, 67 of 67 synthetic. AOT: 6 of 6 samples; synthetic queued (its result in a later entry).
+- The score is unchanged: `test/crops/independence.edn` and the aot-inputs records are untouched, since rows of the closure are
+  not own.
+
+Why: the VM's answer to 600-7 (C6 is the host's). Rows not equal go back to the VM's lines, and the host fixes nothing in their
+files (lib_unit.ae, lib-unit's compare and own).
+
+Alternatives:
+- Fixing scan-unit in lib_unit.ae: the VM's file. The assembly scans with its own rule and reports the bug.
+- Adding the dangling rows' statics from the own files' globals: it would keep them own, but under the wrong symbol (the
+  mangling bug). rustc's define is the honest row until codegen's mangling is fixed.
+- Merging b28880344 (600-8's fold judge) to rerun the compare: it needs 600c's inline const-globals and would have changed
+  lib_unit.ae under the running chain. None of the 5 differing rows is a fold.
+
+How to redo it:
+- At 963f2db9f, run `.tmp/c6/pipe.sh keys deps export build compare own` (each heavy phase under `bin/heavy-lock`; LIB_UNIT_DIR
+  the worktree's `.tmp/rust-front/lib-unit`).
+- Then `bin/rsi std-assemble .tmp/c6/own-out --own .tmp/rust-front/lib-unit/own --cases samples,synthetic`.
+- Then `RSI_STD_OWN_DIR=.tmp/c6/own-out RSI_RUNTIME_DIR=.tmp/c6/rt-own bin/rsi check --std own --corpus samples,synthetic`, and
+  `--aot` with the gate's rsi-aot settings.
+
+No gate.
+
+## 2026-12-04 — slice 40e: the slice 27 premerge (queue 600e, VM)
+
+600-s27-premerge off the main line's d4038a3a5 (slice 27a): 600-s27-host ecb797d7b (d8ad2d7a4: doc/JOURNAL.md rebuilt by
+heading, no code conflict), 600-s27-coro 7c062d4bc (fefaf3380: no conflict; the host's and the coroutines' hunks meet in
+build.ae, where const-eval-bytes' atomic `new(LIT)` arm and the host's type-id-of-call, type-id-bytes and static-bytes' TypeId
+branch sit adjacent, and in build_run.ae and mono.ae; git merged them, no hand resolution, both sides read back in place) and
+600-45g-siginfo a54fd2446 (6ddb1d714, go/arbace/ci/prog.ae only). Each side's whole diff reverse-applies but in build.ae's
+adjacent hunks; the namespaces load. The byte-for-byte check at d4038a3a5 (`.tmp/worktrees/q600e-base`, its caches' root
+rewritten) against the premerge, copies of q572's caches: core's 74-case keys (1,966 bodies), alloc 459, the seven backtrace
+crates (rustc_demangle 93, adler2 8, memchr 6, miniz_oxide 65, object 112, gimli 394, addr2line 93) and std's 85 backtrace_rs keys
+(129 bodies): every body equal once the reader's `^{:line :column}` metadata is stripped, but one, backtrace_rs' elf
+debug_path_exists, whose static DEBUG_PATH_EXISTS (an AtomicU8's `new(0)`) is now its byte `00` where it was deferred: the
+coroutines' de5937d74 (an atomic integer's new(LIT) as a static's value), explained. No other change.
+
+## 2026-12-03 — Rust C6: slices 35c and 36c (queue 600c, VM)
+
+What was done:
+- 35c, 0506c31c0 build_run: a dependency's newtype constant evaluated from its interface's :ctor-value (gimli's
+  DW_LNE_define_file). LineInstruction::parse is equal by probe.
+- 36c:
+  - Core's targets regenerated over the 74 cases, not committed.
+  - e0c76f12e typeck: an opaque's item bound unified in solve-obligations!, so FlattenCompat's nested `flatten` gets its T.
+  - f68455a52 lib_unit: own's read-back folds as compare does (Decision 600-10).
+  - Core's export takes the 74-case keys and the 21 inline keys of 33e to 36e.
+  - The 74-case table's core rows: strings 166 of 169, fmt 57/57, collections 21/21, float-f32 22/22.
+  - e0c76f12e's reach, checked byte for byte against the previous export: one core body and no alloc body.
+- Left: EscapeUnicode::new's key exports no body.
+
+Why: the coordinator's slices 35c and 36c (Decisions 600-8 to 600-10).
+
+No gate.
+
+## 2026-12-04 — slice 42e: the three std differs and threads.rs' refusal (queue 600e, VM)
+
+Branch 600e-42: the main line's 170fbfbd9 with 600-s27-premerge 111cd4cde merged (dc5975fbc; the one conflict doc/JOURNAL.md,
+rebuilt by heading). One rsi-build --native-lib of threads and vectors (lib-unit's exports the main line's, lu-40b), RF_PACK_DUMP
+for the two MIR texts side by side.
+- catch_unwind's `fn(*mut Data)` local where rustc has `unsafe fn(..)`: std's export reads core::intrinsics::catch_unwind's
+  signature from the oracle pack rust-front-std's std-iface.edn, whose structural type `(fnptr [INS] OUT)` (tools/rsdump
+  front.rs, and core_check.ae's ty->sty for the native interfaces) carries no safety or ABI, so collect.ae's sty->ty reads a safe
+  Rust fn pointer and the reified do_call is coerced to it. Not fixed here: the helper's sty and the record must carry the
+  safety (a native-only draft, `.tmp/q600e/patches/42e-fnptr-safety.patch`, cannot reach this row). lib-unit's IR judge cannot
+  see fn-pointer safety (the IR has none).
+- Mutex::<T>::new, 9 blocks against 7: ours kept unwind drops of the futex Mutex and the poison Flag, Atomic<u32> and
+  Atomic<bool>, whose field `UnsafeCell<<T as AtomicPrimitive>::Storage>` never normalized (std's interface holds no
+  AtomicPrimitive impl: core's impl_atomic_primitive!), so needs-drop? took it as needing drop. `arbace/rust/front/build.ae`
+  (448c50831): core's Atomic<T> never needs drop; re-exported, the body drops only `t`.
+- hash_map Keys::next, 5 locals against 4: the capture-less closure of `map(|(k, _)| k)` kept as a local where rustc's RemoveZsts
+  makes it the call's constant. `arbace/rust/front/build_run.ae` (d08c291c0): generic-zst? takes a library closure whose upvars
+  are all generic ZSTs.
+- threads.rs: own on this base (tlsrefs 4/4); the refusal "a thread-local static without its symbol" was the host's census on
+  an older tree. vectors.rs went to the pack: rsi's lowering refused an unknown global, drop_glue::<Cloned<Keys<..>>>.
+
+## 2026-12-04 — Rust C2: pack-compare leaves out a closure's span file and a scalar's :mono-const mark (the census's 11 `host-compare` rows, the main host)
+
+The host's pack census of 2026-12-03 (queue 600, the Mac's tasks/600-host-pack-census-1203/differs.tsv at 44f3b4c6d; the VM's
+Decision 600-11 of 2026-12-04 left these rows to the host) marked 11 of its 55 differing defs `host-compare`: pack-compare
+(`arbace.rust.front.build-run/pack-compare*`, the judge of a library body against the record's -O0 instance) reported a
+difference no run can show. Each row's first difference, looked up in the census run's mono files
+(`.tmp/h/rb-lib/{std,threads,panics}/*.mono.edn`):
+
+- 8 rows (alloc's btree navigate/ascend/push_internal_level/insert_entry, core's Filter::count's to_usize and Iterator::find's
+  check, std's begin_panic and MutexGuard::new): a closure aggregate's span, `(closure DEF ... nil "library/alloc/src/...:599:35:
+  599:46")` against the record's `"alloc/src/...:599:35: 599:46"`. The own tree's paths are relative to rust-src's root; the
+  record's are Cargo's trimmed paths (std.edn's TRIM_PATHS). A closure's span names its type in MIR's dumps and rustc's
+  diagnostics; nothing at the run reads it (type_name prints `{{closure}}`; caller locations come from :call-loc, already
+  trimmed by lib-loc-file).
+- 3 rows (Vec::len, SlicePartialEq::equal_same_length, Mask::resize): a scalar's `:mono-const` mark, `(scalar BITS SIZE
+  :mono-const)` against `(scalar BITS SIZE)` (600c's mark, ours alone; 384307168202282325N against 384307168202282325 is the
+  same value to Clojure's `=`).
+
+What changed: pack-compare* compares both sides through `fin`, which drops a scalar's trailing :mono-const and maps a closure's
+or coroutine's span file through lib-loc-file and a leading `library/`. It is applied to the prepared bodies for :equal and
+:equal-but-storage, and to the o0-normalized bodies after o0-normalize, never before it: o0-simplify-const-condition reads the
+mark to leave a mono constant's switch alone, as rustc's SimplifyConstCondition did on the generic MIR.
+
+Checked: `bin/rust-front pack-compare-test` passes, with five new cases: the span under `library/` and the marked scalar together
+:equal; a span under `/rustc/COMMIT/library/` :equal; and three controls that must differ (the span at another column, in
+another crate's tree `core/src/` against `alloc/src/`, a marked scalar of another value). Not yet measured: whether the 11
+bodies are now equal. Only their first difference is known, so a later difference may remain. The next census run of the samples
+will tell. Tonight's synthetic parts 1-3 (night-1204.sh) load this judge.
+
+Alternatives considered: (1) Writing the own tree's spans trimmed at lib-unit's export. That changes the exports' bytes and
+their keys, and the export files are the VM's slices' to change. (2) Dropping every string in a statement from the comparison.
+That would also hide a real difference, such as a string constant's text compared by its bytes.

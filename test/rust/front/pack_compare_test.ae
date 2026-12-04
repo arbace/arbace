@@ -67,6 +67,22 @@
            (br/pack-compare (update rec :blocks (fn [bs] (assoc-in bs [0 :term] (list 'call callee '[(copy (place 1))] '(place 0) 1 '(unreachable))))) rec) [:equal])
     (check "storage markers alone" (br/pack-compare (update-in rec [:blocks 1 :stmts] conj '(storage-dead 1)) rec) [:equal-but-storage])
     (check "our built instance: CopyProp's copy, SimplifyLocals, storage" (br/pack-compare ours rec) [:equal-o0 "copy-prop,locals,storage"])
+    ;; (the host's pack census of 2026-12-03, its `host-compare` rows) left out of the comparisons: a closure aggregate's span file
+    ;; under the library tree's root (the own tree's) against the record's Cargo-trimmed one, and a scalar's :mono-const mark
+    ;; (600c's, ours alone)
+    (let [st (fn [span v] (update-in rec [:blocks 1 :stmts] conj
+                                     (list 'assign '(place 0) (list 'aggregate (list 'closure "f::{closure#0}" [] nil span) []))
+                                     (list 'assign '(place 0) (list 'use (list 'const "K" i8 v)))))]
+      (check "a closure's span under library/ against the record's trimmed one, a scalar's :mono-const mark"
+             (br/pack-compare (st "library/alloc/src/x.rs:1:2: 1:5" '(scalar 1 1 :mono-const)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) [:equal])
+      (check "the same under a remap's /rustc/COMMIT/library/"
+             (br/pack-compare (st "/rustc/0123abcd/library/alloc/src/x.rs:1:2: 1:5" '(scalar 1 1)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) [:equal])
+      (check "negative: the closure's span at another column"
+             (br/pack-compare (st "library/alloc/src/x.rs:1:2: 1:6" '(scalar 1 1)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) :differs)
+      (check "negative: the closure's span in another crate's tree"
+             (br/pack-compare (st "library/core/src/x.rs:1:2: 1:5" '(scalar 1 1)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) :differs)
+      (check "negative: the marked scalar of another value"
+             (br/pack-compare (st "alloc/src/x.rs:1:2: 1:5" '(scalar 2 1 :mono-const)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) :differs))
     (check "a goto chain and a dead local too"
            (br/pack-compare {:args 1 :locals [{:ty i8} {:ty i8} {:ty i8} {:ty i8}] :debug [{:name "dummy" :value '(place 1)}]
                              :blocks [{:cleanup false :stmts ['(storage-live 2) '(assign (place 2) (use (move (place 1))))] :term '(goto 1)}

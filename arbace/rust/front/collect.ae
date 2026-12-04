@@ -561,6 +561,13 @@
 
 (defn all-params [g] (concat (when-let [p (:parent g)] (all-params (generics-of p))) (:params g)))
 
+(defn- si-trait-item-kind
+  "queue 600g: the kind (\"AssocTy\", \"AssocFn\", ..) of P, an item of a trait std's interface carries in :traits (a
+  private trait's, which std's names lack: core's StepByImpl::Item), else nil"
+  [p]
+  (when-let [t (get (:traits *si*) (path-parent p))]
+    (some (fn [it] (when (and (vector? it) (= p (nth it 2 nil))) (second it))) (:items t))))
+
 (defn- ext-generics
   "Another crate's definition's generics (std's data): {:parent-count 0 :params [{:name :kind :index :default}]}; a
   trait's associated item's parent generics are the trait's"
@@ -580,11 +587,13 @@
      :params (vec (map-indexed (fn [i [k nm dflt]] (cond-> {:name nm :kind (keyword (name k)) :index (+ (long (or (:parent-count m) 0)) i) :ext-default dflt}
                                                      (and (zero? i) (:has-self m) (= "Self" nm)) (assoc :self true)))
                                (:generics m)))}
-  (if (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind p)) (= "Trait" (ext-kind (path-parent p))))
-    (let [pc (count (get (:generics *std*) (path-parent p)))
+  (if (or (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind p)) (= "Trait" (ext-kind (path-parent p))))
+          ;; (queue 600g: a private trait's item, its trait's generics from the interface's :traits)
+          (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (si-trait-item-kind p)))
+    (let [pc (count (or (get (:generics *std*) (path-parent p)) (:generics (get (:traits *si*) (path-parent p)))))
           ;; round 52: a generic associated type's own parameters (`Pattern::Searcher<'a>`), read off its bounds in std's
           ;; interface: the item's projection over the trait's identity arguments, then its own
-          own (when (= "AssocTy" (ext-kind p))
+          own (when (= "AssocTy" (or (ext-kind p) (si-trait-item-kind p)))
                 (let [bs (some (fn [it] (when (and (vector? it) (= p (nth it 2 nil))) (nth it 3 nil))) (:items (get (:traits *si*) (path-parent p))))
                       pr (when (sequential? bs)
                            (first (filter (fn [x] (and (seq? x) (= 'projection (first x)) (= p (second x))))
@@ -594,12 +603,16 @@
        :params (vec (map-indexed (fn [i a] {:name (if (= 'lt (first a)) (second a) (nth a 2))
                                              :kind (case (first a) lt :lifetime cparam :const :type) :index (+ pc i)})
                                  own))})
-  (let [ps (or (get (:generics *std*) p)
+  (let [;; (queue 600g: a private trait std's names lack, by the interface's :traits)
+        si-trait (when-not (get (:generics *std*) p) (get (:traits *si*) p))
+        trait? (or (= "Trait" (ext-kind p)) (some? si-trait))
+        ps (or (get (:generics *std*) p)
                ;; RF10: a lang item ADT no public module reaches (std's names lack it): its interface's generics
-               (:generics (get (:adts *si*) p)))]
-    {:parent-count 0 :has-self (= "Trait" (ext-kind p))
+               (:generics (get (:adts *si*) p))
+               (:generics si-trait))]
+    {:parent-count 0 :has-self trait?
      :params (vec (map-indexed (fn [i [k nm dflt]] (cond-> {:name nm :kind (keyword (name k)) :index i :ext-default dflt}
-                                                       (and (zero? i) (= "Self" nm) (= "Trait" (ext-kind p))) (assoc :self true)))
+                                                       (and (zero? i) (= "Self" nm) trait?) (assoc :self true)))
                                ps))})))))
 
 (defn generics-any [def] (if (number? def) (generics-of def) (ext-generics def)))
@@ -1626,7 +1639,9 @@
 (defn- assoc-of-trait? [def]
   (if (number? def)
     (let [d (def-of def)] (and (:parent d) (= "Trait" (:kind (def-of (:parent d)))) (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (:kind d))))
-    (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind def)) (= "Trait" (ext-kind (path-parent def))))))
+    (or (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind def)) (= "Trait" (ext-kind (path-parent def))))
+        ;; (queue 600g: a private trait's item, which std's names lack and its interface's :traits carries)
+        (boolean (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (si-trait-item-kind def))))))
 
 (defn lib-closure?
   "queue 464: T a library closure type's data (core-check's export: `[:closure DEF-PATH [:fnsig ..] ARGS [:upvars ..] KIND]`)"
@@ -1780,6 +1795,18 @@
     :fnptr (let [[pre sig] (name-binder (second t))] (str pre (print-sig sig)))
     :dyn (print-dyn (second t) (nth t 2))
     :opaque (print-opaque (second t))
+    ;; queue 600c (slice 38c): another module's or crate's opaque type (`[:ext-opaque PATH ARGS]`) by its item bounds, the
+    ;; interface's :opaques at PATH instantiated with ARGS, as rustc prints it unrevealed (Iterator::find::check's `impl
+    ;; FnMut((), &str) -> ControlFlow<&str>` in its fn type's output)
+    :ext-opaque (if-let [ss (get (:opaques *si*) (second t))]
+                  (print-opaque (vec (for [b ss
+                                           :let [cl (case (head b)
+                                                      trait [:trait [(nth b 1) (mapv sty->ty (nth b 2))]]
+                                                      proj [:proj (nth b 1) (mapv sty->ty (nth b 2)) (sty->ty (nth b 3))]
+                                                      nil)]
+                                           :when cl]
+                                       (subst cl (vec (nth t 2))))))
+                  (str "{?" t "}"))
     ;; RF9's: a function item's type (its signature, then its value path), an inference variable
     :fndef (let [[_ d args] t
                  sig (fndef-sig d)
