@@ -8323,6 +8323,19 @@ closure in its arguments, the control, 117 callees). A state made in a third wor
 Warm, the time is the program's front with the interfaces' and the 14 exports' reading (87 s), then the plan; the exports'
 122 MB read as forms are the next lever.
 
+### Board items 7 and 8: std's whole run on slice 28's premerge, stdarch's public repr(simd) types (queue 600g)
+
+Item 7, std's whole rsi-build on e83004ea4 plus d7d3cd796 (s54's exports): no regression; differs 31 -> 16, unwritten :err
+6 -> 0; core's differing roots 43 -> 1. sort_by's remaining difference is its own closure's signature binder, from an alloc
+export older than 51g.
+
+Item 8 (0c5c80f22): `std::arch::x86_64::__m128i` is a `types!` struct, `#[repr(simd)]`, and public, so std's interface knows
+it but writes no repr(simd). mono's adt-repr read repr(simd) from the sources only for an ADT the interface lacks or whose
+path holds "simd", so __m128i was a `[i64; 2]` struct in memory, codegen refused `_mm_or_si128`'s simd_or ("of a
+non-vector"), and the Rust ABI passed the value directly. Now a known std struct's repr(simd) comes from src-adt as its
+repr(C), align and packed do: the layout is BackendRepr::SimdVector, `<2 x i64>`, passed indirectly. rsi-probe's
+RF_PROBE_CODEGEN=1 (aa3938182) goes on past the plan to codegen and rsi's lowering: std is own, layouts 4679/4679.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

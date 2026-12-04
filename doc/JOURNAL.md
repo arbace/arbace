@@ -27918,3 +27918,23 @@ in memory (a resident process; not a disk state, and its lifetime unmanaged); ke
 could leave stale roots unnoticed). Check: cold 508 s (writes the state), warm 186 s from another work dir, the 142
 rsi-probe lines equal (5 roots with a program closure's sort_by, the control, 117 callees). A first key held the work
 dir's upstream-defs.txt path and missed across work dirs; the key now takes every file by its contents (s60, stopped).
+
+## 2026-12-04 — Board items 7 and 8: std's whole run on slice 28's premerge, the repr(simd) of stdarch's public types (queue 600g, VM)
+
+Item 7 (an early warning, not a record): std's whole `rsi-build --native-lib` on a local merge of e83004ea4 (600-s28-all) and
+d7d3cd796 (e23dc428c, local branch 600g-item7-local, not pushed), LIB_UNIT_DIR the s54 snapshot alone, 94 minutes. No
+regression: the census's 167 rows are all among s46/w6's 190. By class (c2-classes): differs 31 -> 16, unwritten :err 6 -> 0,
+the rest equal; core's differing roots 43 -> 1, alloc's 19 -> 4. sort_by still differs by its own {closure#0}'s signature
+binder: the s54 alloc export (13:15) predates 51g (14:07), so slice 28's re-export should carry it. The program was still
+refused by codegen ("unsupported simd_or of a non-vector").
+
+Item 8 (0c5c80f22, aa3938182): that refusal was the layout of core::core_arch::x86::__m128i. It is stdarch's `types!`
+struct, `#[repr(simd)]` and public, so the helper's interface knows it but writes no repr(simd). mono read repr(simd) from
+the sources only for an ADT the interface lacks or whose path holds "simd", so it laid __m128i out as `[i64; 2]` in memory.
+Codegen's vty then refused simd_or in the native body and in the record's alike, and the Rust ABI passed the value directly
+where rustc passes a SIMD vector indirectly. mono now reads a known std struct's repr(simd) from its sources, as it already
+read repr(C), align and packed. Checked with rsi-probe's new RF_PROBE_CODEGEN=1, which goes on past the plan to codegen and
+rsi's lowering with every unprobed library body the record's (17 minutes, against a whole run's 94): std is `own`, layouts
+4679/4679, no fallback, `_mm_or_si128` takes and returns through pointers as rustc's. Not run: this VM has no rsi std build's
+sysroot for rsi-native. Alternatives: the path test widened to `core_arch` (narrower, but every known repr(simd) struct is
+the same case); a codegen-only entry point reading a kept module (not kept by rsi-build; the probe's route needs none).
