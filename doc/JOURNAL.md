@@ -27969,3 +27969,21 @@ crates (rustc_demangle 93, adler2 8, memchr 6, miniz_oxide 65, object 112, gimli
 (129 bodies): every body equal once the reader's `^{:line :column}` metadata is stripped, but one, backtrace_rs' elf
 debug_path_exists, whose static DEBUG_PATH_EXISTS (an AtomicU8's `new(0)`) is now its byte `00` where it was deferred: the
 coroutines' de5937d74 (an atomic integer's new(LIT) as a static's value), explained. No other change.
+
+## 2026-12-03 — Rust C6: slices 35c and 36c (queue 600c, VM)
+
+What was done:
+- 35c, 0506c31c0 build_run: a dependency's newtype constant evaluated from its interface's :ctor-value (gimli's
+  DW_LNE_define_file). LineInstruction::parse is equal by probe.
+- 36c:
+  - Core's targets regenerated over the 74 cases, not committed.
+  - e0c76f12e typeck: an opaque's item bound unified in solve-obligations!, so FlattenCompat's nested `flatten` gets its T.
+  - f68455a52 lib_unit: own's read-back folds as compare does (Decision 600-10).
+  - Core's export takes the 74-case keys and the 21 inline keys of 33e to 36e.
+  - The 74-case table's core rows: strings 166 of 169, fmt 57/57, collections 21/21, float-f32 22/22.
+  - e0c76f12e's reach, checked byte for byte against the previous export: one core body and no alloc body.
+- Left: EscapeUnicode::new's key exports no body.
+
+Why: the coordinator's slices 35c and 36c (Decisions 600-8 to 600-10).
+
+No gate.

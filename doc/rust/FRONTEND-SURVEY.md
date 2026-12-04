@@ -7540,6 +7540,35 @@ Decision 600-8 is not to port rustc's partitioning. b28880344 lib_unit.ae makes 
 Core's round: 344 items, 343 equal plus 1 equal by fold (exp_u128, DECIMAL_PAIRS), 0 differs. 984/984 L2. The fold control
 differs, as it must. `bin/rust-front pack-compare-test` passes.
 
+### Slices 35c and 36c: gimli's newtype constant; the 74 cases' core targets; FlattenCompat's nested fn (queue 600c)
+
+**35c.** 0506c31c0 build_run (shared): iface-const-value gives a dependency's newtype constant used as a value, whose interface
+holds only `:ctor-value [v]`, the value of its one integer field, as a scalar of the type's size.
+- The case is gimli's `constants::DW_LNE_define_file`, `DwLne(3)`. LineInstruction::parse had been refused at codegen as an
+  unevaluated constant.
+- Probe: std's backtrace unit with 600e's gimli export, 3,053 of 3,053 L2 callees equal.
+
+**36c.**
+- Census: the 74-case table's core rows in strings.rs, fmt.rs, collections.rs and float-f32.rs (242 symbols). 238 were absent
+  from test/rust/front/lib-unit-core-targets.txt, which was the 7 closures' union.
+- Core's targets over the 74 cases come from `lib-unit census` with LIB_UNIT_CASES: 1,482 symbols, union 1,501. They are not
+  committed; the main line records them.
+- Core's rounds on them, with the 74-case keys and 21 inline keys from 600e's lines:
+  - strings 113 → 166 of 169; fmt 57/57; collections 21/21; float-f32 22/22.
+  - core: 343 items plus 1 equal by fold; 1,194 of 1,195 L2.
+- **e0c76f12e typeck (shared).** solve-obligations! unifies an obligation's trait arguments with an opaque type's item bound of
+  the trait, as rustc's candidate from the opaque's item bounds does.
+  - FlattenCompat::iter_try_fold's nested `fn flatten<T: IntoIterator, ..>(..) -> impl FnMut(Acc, T) -> R` is passed as
+    try_fold's `Fold: FnMut(B, Self::Item) -> R`.
+  - T was left `_`, and mono refused `flatten::<_, ..>`: 3 rows refused and 40 not built under them (str's escape_debug and
+    escape_unicode Display).
+  - Its reach, checked byte for byte: one core body (iter_try_fold) and no alloc body, once source-position metadata,
+    anonymous region numbers and allocation numbering are set aside. Two io::Error bodies changed through code merged before.
+- **f68455a52 lib_unit (Decision 600-10).** own's read-back folds a copied define's loads of the unit's constant globals as
+  compare does, counted apart ("equal by fold N").
+- **Left:** strings.rs' EscapeUnicode::new (`char-{impl#0}-new`) and its two callees. The key's `--add` runs core-check over
+  its module but exports no body; the cause is still open.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
