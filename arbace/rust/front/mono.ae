@@ -316,10 +316,22 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; the v0 mangler (V0SymbolMangler): out, the start offset, the backrefs of paths, types and constants
 
+(declare erase-regions)
+
+(defn- erase-sig-regions
+  "queue 600g (51g): a closure type's signature with its free regions erased and its late-bound ones (`[:re-bound .. :inner
+  ..]`) kept, as rustc's erase_regions keeps ReBound"
+  [x]
+  (cond (and (vector? x) (= :re-bound (first x)) (= :inner (nth x 2 nil))) x
+        (c/region? x) [:re-erased]
+        (vector? x) (mapv erase-sig-regions x)
+        (map? x) (into {} (for [[k v] x] [k (erase-sig-regions v)]))
+        :else x))
+
 (defn- erase-regions [x]
-  (cond ;; (queue 600g, 51g: a region bound inside the type, a closure signature's or a fn pointer's late-bound one, kept as
-        ;; rustc's erase_regions keeps ReBound)
-        (and (vector? x) (= :re-bound (first x)) (= :inner (nth x 2 nil))) x
+  (cond ;; (queue 600g, 51g: a closure type's signature keeps its late-bound regions, the rest of the type as before)
+        (and (vector? x) (= :closure (first x)) (>= (count x) 3) (or (map? (nth x 2)) (and (vector? (nth x 2)) (= :fnsig (first (nth x 2))))))
+        (into [(first x) (second x) (erase-sig-regions (nth x 2))] (map erase-regions (drop 3 x)))
         (c/region? x) [:re-erased]
         (vector? x) (mapv erase-regions x)
         :else x))
