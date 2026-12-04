@@ -1,0 +1,147 @@
+;; queue 600e (board 600e-5): `bin/rust-front lib-unit keys --from-census CENSUS [OUT]`, the export keys a census's "no export
+;; holds the def" rows ask for, by crate, as 600e's 43e mapped the host's 115 std proposals by hand.
+
+(ns arbace.rust.front.census-keys
+  "A census's rows (rsi-build's c2-census.tsv: PROGRAM, CRATE, NAME, WHY[, CLASS]; or a proposals file: COUNT, CRATE, NAME) mapped
+  to lib-unit's export keys (lib-unit's body-key: the def path less its crate, `-` for `::`), crate by crate.
+
+  A census row of the class \"no export holds the def\" (WHY `no native body of DEF`) names its def: its key is DEF's. A row that
+  names only its display name (a proposals file's) is matched through the interface (IFACE: std-iface's `si/fn` and `si/impl`
+  forms) as 43e did by hand: `<SELF as TRAIT>::METHOD` and `PATH::TYPE::METHOD` by the impl's self type, trait and method, a free
+  function by its module and name, several candidates narrowed by the display's modules; a row left with several candidates is
+  listed with them (ambiguous), one with none listed (unmapped): none is guessed.
+
+  Each key is then new (in none of the crate's lists: the committed test/rust/front/lib-unit-CRATE-keys.txt, the cache's
+  CRATE-keys.txt and CRATE-inline-keys.txt), keyed (in one: the export lacks its body for another reason) or without a list (no
+  list names the crate). Writes OUT/CRATE-keys-add.txt (the new keys, sorted, for the owner's `lib-unit export CRATE --add` once
+  merged into the committed list), OUT/rows.tsv (each mapped row: CRATE, KEY, STATUS, NAME, DEF) and OUT/unresolved.tsv (the
+  ambiguous and unmapped rows: STATUS, CRATE, NAME, CANDIDATES); runs no export.
+
+    -main CENSUS OUT LISTS-DIR LIB-UNIT-DIR [IFACE...]"
+  (:require [arbace.string :as str]))
+
+(defn body-key "lib-unit's key of a def path (its crate's segment dropped, `-` for `::`)" [^String path]
+  (str/join "-" (rest (str/split path #"::"))))
+
+(defn- crate-of [^String path] (first (str/split path #"::")))
+
+(defn- last-seg [p] (when p (last (str/split p #"::"))))
+
+(defn strip-generics
+  "S without its `<...>` parts (at any depth)"
+  [^String s]
+  (loop [cs (seq s) d 0 out (StringBuilder.)]
+    (if-let [c (first cs)]
+      (cond (= c \<) (recur (rest cs) (inc d) out)
+            (= c \>) (recur (rest cs) (dec d) out)
+            (zero? d) (recur (rest cs) d (.append out c))
+            :else (recur (rest cs) d out))
+      (str out))))
+
+(defn- trim-colons [^String s] (str/replace (str/replace s "::::" "::") #":+$" ""))
+
+(defn name-key
+  "A display name's lookup key: [:impl SELF TRAIT METHOD] (TRAIT nil: an inherent impl) or [:fn MODULE NAME]"
+  [^String disp]
+  (if-let [[_ self tr m] (re-matches #"<(.+) as (.+)>::([^:]+)" disp)]
+    [:impl (last-seg (trim-colons (strip-generics self))) (last-seg (trim-colons (strip-generics tr))) m]
+    (let [segs (vec (remove empty? (str/split (str/replace (strip-generics disp) "::::" "::") #"::")))
+          n (count segs)]
+      (cond
+        (and (>= n 3) (re-find #"^[A-Z]" (nth segs (- n 2)))) [:impl (nth segs (- n 2)) nil (peek segs)]
+        :else (if-let [[_ _ self m] (re-matches #"(.*)::<impl (.+)>::([^:]+)" disp)]
+                [:impl (last-seg (strip-generics self)) nil m]
+                [:fn (when (>= n 2) (nth segs (- n 2))) (peek segs)])))))
+
+(defn read-iface
+  "IFACES' functions and impls, read from their `si/fn` and `si/impl` lines: {:fns [PATH ...] :idx {LOOKUP-KEY #{PATH ...}}}"
+  [ifaces]
+  (let [lines (mapcat #(str/split-lines (slurp %)) ifaces)
+        fns (vec (keep #(second (re-find #"^\(si/fn \"([^\"]+)\"" %)) lines))
+        impls (into {} (keep (fn [l]
+                               (when-let [[_ p] (re-find #"^\(si/impl \"([^\"]+)\"" l)]
+                                 (let [tr (second (re-find #":trait \(trait \"([^\"]+)\"" l))
+                                       self (second (re-find #":self \((?:adt|alias|dyn)? ?\"?([^\" )]+)" l))]
+                                   [p [tr self]])))
+                             lines))
+        idx (reduce (fn [m f]
+                      (if-let [[_ ip meth] (re-matches #"(.*\{impl#\d+\})::([^:]+)" f)]
+                        (if-let [[tr self] (get impls ip)]
+                          (update m [:impl (last-seg self) (last-seg tr) meth] (fnil conj #{}) f)
+                          m)
+                        (if (str/includes? f "{")
+                          m
+                          (let [segs (str/split f #"::")]
+                            (update m [:fn (when (> (count segs) 1) (nth segs (- (count segs) 2))) (peek segs)] (fnil conj #{}) f)))))
+                    {} fns)]
+    {:fns fns :idx idx}))
+
+(defn candidates
+  "The defs of CRATE a display name can name, through the interface (43e's mapping)"
+  [{:keys [fns idx]} crate ^String disp]
+  (let [k (name-key disp)
+        in-crate #(str/starts-with? % (str crate "::"))
+        cs (set (filter in-crate (get idx k #{})))
+        mods (filter #(and (seq %) (re-find #"^[a-z]" %) (not= % "std"))
+                     (str/split (str/replace (strip-generics disp) "<" "") #"::"))
+        cs (if (> (count cs) 1)
+             (let [f (set (filter (fn [c] (every? #(str/includes? (str "::" c "::") (str "::" % "::")) (butlast mods))) cs))]
+               (if (seq f) f cs))
+             cs)]
+    (if (and (empty? cs) (= :fn (first k)))
+      (set (filter #(and (str/starts-with? % (str crate "::" (second k) "::")) (str/ends-with? % (str "::" (nth k 2))) (not (str/includes? % "{")))
+                   fns))
+      cs)))
+
+(defn- read-keys [f] (if (.exists (java.io.File. ^String f)) (set (remove empty? (map str/trim (str/split-lines (slurp f))))) #{}))
+
+(defn -main [census out lists-dir lu & ifaces]
+  (let [rows (for [l (str/split-lines (slurp census)) :when (seq (str/trim l))] (str/split l #"\t"))
+        no-export (keep (fn [r]
+                          (cond
+                            (>= (count r) 4) (when-let [[_ d] (re-matches #"no native body of (.+)" (nth r 3))]
+                                               {:crate (crate-of d) :name (nth r 2) :def d})
+                            (= (count r) 3) {:crate (nth r 1) :name (nth r 2)}))
+                        rows)
+        no-export (distinct no-export)
+        iface (when (some #(nil? (:def %)) no-export)
+                (if (seq ifaces)
+                  (read-iface ifaces)
+                  (throw (ex-info "census-keys: rows without a def path need an interface (IFACE)" {}))))
+        resolved (for [r no-export]
+                   (if (:def r)
+                     (assoc r :status :mapped)
+                     (let [cs (candidates iface (:crate r) (:name r))]
+                       (case (count cs)
+                         0 (assoc r :status :unmapped)
+                         1 (assoc r :status :mapped :def (first cs))
+                         (assoc r :status :ambiguous :candidates (sort cs))))))
+        lists (memoize (fn [c]
+                         (let [fs [(str lists-dir "/lib-unit-" c "-keys.txt") (str lu "/" c "-keys.txt") (str lu "/" c "-inline-keys.txt")]]
+                           (when (some #(.exists (java.io.File. ^String %)) fs)
+                             (reduce into #{} (map read-keys fs))))))
+        mapped (for [r resolved :when (= :mapped (:status r))
+                     :let [k (body-key (:def r)) l (lists (:crate r))]]
+                 (assoc r :key k :status (cond (nil? l) :no-list (contains? l k) :keyed :else :new)))
+        unresolved (remove #(= :mapped (:status %)) resolved)
+        by-crate (group-by :crate mapped)]
+    (.mkdirs (java.io.File. ^String out))
+    (doseq [f (.listFiles (java.io.File. ^String out)) :when (str/ends-with? (.getName ^java.io.File f) "-keys-add.txt")] (.delete ^java.io.File f))
+    (doseq [[c rs] (sort-by key by-crate)
+            :let [ks (sort (distinct (map :key (filter #(= :new (:status %)) rs))))]
+            :when (seq ks)]
+      (spit (str out "/" c "-keys-add.txt") (str (str/join "\n" ks) "\n")))
+    (spit (str out "/rows.tsv")
+          (str/join "" (for [r (sort-by (juxt :crate :key :name) mapped)] (str (:crate r) "\t" (:key r) "\t" (name (:status r)) "\t" (:name r) "\t" (:def r) "\n"))))
+    (spit (str out "/unresolved.tsv")
+          (str/join "" (for [r (sort-by (juxt :status :crate :name) unresolved)]
+                         (str (name (:status r)) "\t" (:crate r) "\t" (:name r) "\t" (str/join " " (map body-key (:candidates r))) "\n"))))
+    (println (format "lib-unit keys --from-census: %d rows, %d of the class \"no export holds the def\" (%d by their def, %d by their name)"
+                     (count rows) (count no-export) (count (filter :def no-export)) (count (remove :def no-export))))
+    (doseq [[c rs] (sort-by key by-crate)
+            :let [st (frequencies (map :status rs)) nk (count (distinct (map :key (filter #(= :new (:status %)) rs))))]]
+      (println (format "lib-unit keys --from-census: %s: %d new keys%s, %d already keyed (the export lacks their bodies), %d without a key list"
+                       c nk (if (pos? nk) (str " (" out "/" c "-keys-add.txt)") "") (get st :keyed 0) (get st :no-list 0))))
+    (let [st (frequencies (map :status unresolved))]
+      (println (format "lib-unit keys --from-census: unresolved: %d ambiguous, %d unmapped (%s/unresolved.tsv)"
+                       (get st :ambiguous 0) (get st :unmapped 0) out)))))
