@@ -30540,3 +30540,12 @@ extcs step's generated `IBM838.java`, KIND gensrc:jdk.charsets, `ext-charset-gen
 jdk.charsets module (every charset of it in the closure) stays rejected, as on 11-24. Fixture test/jrt/g4/Charsets.java (IBM-Thai block:
 name, aliases, Thai text's bytes, 256 bytes decoded) passes on jdk26u's JDK. Step 3's waiting build ticket (heavy-lock 24121) was withdrawn and step 3 re-armed behind the
 update, so that its build holds IBM-Thai.
+
+## 2026-12-04 — jrt-1203: the first build's check on the new executable: 7 of 8, java.io.IOError missing
+
+`bin/arbace-go --build` of jrt-1203 at 94af4306a passed (04:09Z to 06:22Z in the heavy lock; target/arbace-go/amd64/arbace, 854 MB). `test/jrt/g4/check` on it (the first run in
+step3.sh used stage 0 by my script's mistake: `ARBACE_HOST_EXE` is what the fixtures run on): scan-jars, daemons, file-store, binder, charsets (with the IBM-Thai block),
+atomics and console-null pass; console-tty fails: `JdkConsoleImpl was refused by j2g: Unable to resolve class: IOError` (a method j2g cannot translate is refused alone, since
+4bd6aaa95, and throws when called, so the javac-clean read of `jdk/` did not show it): `java.io.IOError` was not among the added sources. Added to `added-sources` (ac...: the commit
+"jrt: java.io.IOError in the world") and `bin/jrt-convert update` run again (1733 s; 1 forms file changed, java/io.ae, 1 added, java/io/IOError.ae; provenance-check passes). The
+`--build-program --check` of the same run was killed by the lock for passing its cap (15 GiB, 125% of 12): declared 24 GiB now. A rebuild and the checks follow.
