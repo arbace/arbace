@@ -8772,6 +8772,30 @@ next_instruction changes. Nothing unexplained. find_function_or_location, dwarf_
 overflow. Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass. inline-keys --record: core
 +21, std +1 (9e00fdba7).
 
+### Slice 27a and Decision 600-11 (a), (b): rust_eh_personality's key, declared globals, panic_unwind (queue 600)
+
+27a (d4038a3a5): `lib-unit keys` kept the closure's :item rows alone, so std's keys named rust_eh_personality_impl and not the
+#[no_mangle] wrapper rustc-internal-defs maps (600e's a485329d6); now such a row is an item of its crate's keys (std 387 -> 388).
+std's round alone on slice 26's caches: L2 6,511/6,511, items 388/388; own 10,482; abort.rs, eval/std.rs, eval/threads.rs 0 rustc
+rows each, the six samples 0; 72 of the 74 cases none rustc's (strings.rs 43 core rows, FlattenCompat; the list's `missing` entry
+no IR).
+
+(a) (0a19e416d): scan-unit took `@G = external [thread_local] global T` (18 in std's IR) for a definition. On the own tree the three
+closures and own-std are byte for byte unchanged; on rsi's std IR the census reaches 72 more memchr defines per program (object's
+unit declares memchr_raw's FN; the closure resolved it to that declaration). The own tree does not reach them: object's own body
+names FN under object's own root (the host's finding (c), 600c's 89e0fb3e2, slice 27). memchr's targets 0 -> 76 (c9eb32c3a).
+
+(b): global-index took the first unit in order for a symbol both panic runtimes define, panic_abort's, where std links
+panic_unwind (std.edn's panic-unwind): the closures counted panic_abort's 2 rows and none of panic_unwind's. 689d0c7ca (lib_unit.ae)
+puts the unlinked runtime's units last and maps __rust_start_panic and __rust_panic_cleanup to the linked one, with std's
+__rust_drop_panic and __rust_foreign_exception (panic_unwind's callees) as std items: abort.rs' closure 8,935 -> 9,018 (panic_unwind
+84 in; panic_abort 2 and std's __rust_abort out; std 2 in). panic_unwind as an export crate: core_check (120471d7f), alloc_check
+(e97926697: its names read with the dependencies' before it, `use unwind as uw`), resolve (4f319c9b9), typeck (571775bd0: `[x; _]`'s
+count the expected array's length; no such repeat in the other crates' sources), scripts (0d309f87d); its deps pass made with
+DEPS_BACKTRACE=panic_unwind. panic_unwind's round: L2 79/79, items 5/5. std's round: L2 6,511/6,511, items 387/389: the two new
+handlers differ (rtabort!'s call to Arguments::from_str_nonconst unwinds to rustc's cleanup block, ours to the terminate block). Own
+10,563; abort.rs, eval/std.rs, eval/threads.rs 2 rustc rows each (those two), every case 2 (strings.rs 2 + its 43 core).
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,

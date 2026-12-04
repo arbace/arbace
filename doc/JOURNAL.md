@@ -27884,3 +27884,18 @@ Exports against slice 24's: addr2line's 3 changed bodies are fd9f6c420's, gimli'
 
 Why: the coordinator's slice 26. Alternatives considered: my own whole core export at the merged head (stopped for 600c's, made at
 nearly the same code); measuring again with 600c's e0c76f12e (the FlattenCompat class; slice 27, the measure had started).
+
+## 2026-12-04 — Rust C6: slice 27a and Decision 600-11 (a), (b): rust_eh_personality's key, declared globals, panic_unwind (queue 600, VM)
+
+What was done: 27a, d4038a3a5 (lib_unit.ae): `lib-unit keys` takes a #[no_mangle] row rustc-internal-defs maps; std's round alone,
+own, own-std: abort.rs, eval/std.rs and eval/threads.rs 0 rustc rows, 72 of the 74 cases all own. (a), 0a19e416d (lib_unit.ae):
+an external or extern_weak global is a declaration (the host's finding (a)); the own tree's closures unchanged, rsi's census +72
+memchr defines per program through object's declaration of memchr_raw's FN (the own tree's object body names it under object's
+root: the host's finding (c), slice 27). (b): the closure's resolution follows the panic runtime std links (689d0c7ca) and
+panic_unwind is an export crate (120471d7f, e97926697, 4f319c9b9, 571775bd0, 0d309f87d): its round all equal (79 L2, 5 items);
+std's two handlers it calls, __rust_drop_panic and __rust_foreign_exception, differ (rtabort!'s unwind edge), 2 rustc rows a case.
+Targets recorded (c9eb32c3a: panic_unwind 84, std 6,847, memchr 76).
+
+Why: the coordinator's 27a and Decision 600-11. Alternatives considered: excluding panic_abort's units from the IR (it stays an
+export crate, for -C panic=abort programs); naming panic_unwind's rows known rustc's (the host's C6 counts them); a fourth
+mapping table for the linked runtime (std.edn's features already say it).
