@@ -2715,6 +2715,13 @@
   o0-simplify-const-condition knows them by their text; nil: none"
   nil)
 
+(def ^:dynamic *fold-mono-const*
+  "queue 600g (47g): within pack-compare, SimplifyConstCondition folds a :mono-const constant's switch too: the record's
+  instance MIR (rsdump's instance_mir instantiated by instantiate_mir_and_normalize_erasing_regions) carries the constant
+  evaluated, `switchInt(const <OsString as SizedTypeProperties>::IS_ZST = false)`, which this pass folds on the record's side;
+  lib-unit's LLVM compare keeps the exemption (codegen's try_const_mono_switchint keeps the block)"
+  false)
+
 (defn- o0-simplify-const-condition
   "SimplifyConstCondition (simplify_branches.rs, -O0's AfterConstProp after SingleUseConsts, and Final): a switch whose
   operand is a constant scalar made a goto to the target its value selects (queue 479: assert_unsafe_precondition!'s
@@ -2723,11 +2730,15 @@
   [body changed?]"
   [body]
   (let [fold (fn [t] (if-let [[_ op targets otherwise] (when (and (seq? t) (= 'switch (first t))) t)]
-                       (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))
-                                         ;; (queue 600e's twin of 600c's mark: the constant's text in *mono-const-texts*)
-                                         (not (and *mono-const-texts* (contains? *mono-const-texts* (second op)))))
+                       (let [v (when (and (seq? op) (= 'const (first op))
+                                          (or *fold-mono-const*
+                                              (and (not (:mono-const (meta op)))
+                                                   ;; (queue 600e's twin of 600c's mark: the constant's text in *mono-const-texts*)
+                                                   (not (and *mono-const-texts* (contains? *mono-const-texts* (second op)))))))
                                  (nth op 3 nil))
-                             v (when-not (and (seq? v) (some #{:mono-const} v)) v)
+                             v (if (and (seq? v) (some #{:mono-const} v))
+                                 (when *fold-mono-const* (apply list (remove #{:mono-const} v)))
+                                 v)
                              bits (when (and (seq? v) (= 'scalar (first v)) (integer? (second v))) (second v))]
                          (if (and bits (vector? targets) (integer? otherwise))
                            (list 'goto (or (some (fn [[k b]] (when (= (bigint k) (bigint bits)) b)) targets) otherwise))
@@ -3090,8 +3101,8 @@
             ;; (queue 600g, 46g: o0-unreachable-enum-branching asks with [TY DEREF? LOCAL] (6a637bed6), this map is keyed [TY
             ;; DEREF?]: its first two elements looked up, the whole key passed on)
             sv? (when (or (seq sv) outer-sv) (fn [k] (or (get sv (vec (take 2 k))) (when outer-sv (outer-sv k)))))
-            [no ko] (binding [*freeze-ty?* fz? *switch-variants* sv?] (o0-normalize po true (:zst-locals ours)))
-            [nr _] (binding [*freeze-ty?* fz? *switch-variants* sv?] (o0-normalize pr))
+            [no ko] (binding [*freeze-ty?* fz? *switch-variants* sv? *fold-mono-const* true] (o0-normalize po true (:zst-locals ours)))
+            [nr _] (binding [*freeze-ty?* fz? *switch-variants* sv? *fold-mono-const* true] (o0-normalize pr))
             _ (when-let [d (System/getenv "RF_PACK_DUMP")]
                 (.mkdirs (File. ^String d))
                 (spit (str d "/" (Math/abs (hash [no nr])) ".edn") (with-out-str (prn :ours) (prn no) (prn :record) (prn nr))))]
