@@ -3088,9 +3088,16 @@
         rallocs (into {} (:alloc-data rec))
         by-bytes (fn by-bytes [x] (cond (and (seq? x) (= 'indirect (first x)) (= 0 (nth x 2 nil)))
                                         (let [a (get rallocs (str (second x)))]
-                                          (if (and (= :memory (:kind a)) (empty? (:relocs a)) (string? (:bytes a)))
+                                          (cond
+                                            ;; queue 600c (board 600c-4): an allocation no byte of which is initialized (its
+                                            ;; :init mask all 0: `const { MaybeUninit::<u8>::uninit() }`, AlignedStorage::new's
+                                            ;; repeat, whose bytes the pack writes 00) is ours `(undef)`
+                                            (and (= :memory (:kind a)) (empty? (:relocs a)) (or (string? (:init a)) (sequential? (:init a))) (seq (:init a))
+                                                 (every? #(or (= \0 %) (= 0 %)) (seq (:init a))))
+                                            '(undef)
+                                            (and (= :memory (:kind a)) (empty? (:relocs a)) (string? (:bytes a)))
                                             (list 'indirect-bytes (:bytes a) (:align a))
-                                            x))
+                                            :else x))
                                         (seq? x) (apply list (map by-bytes x))
                                         (vector? x) (mapv by-bytes x)
                                         (map? x) (into {} (for [[k v] x] [k (by-bytes v)]))
