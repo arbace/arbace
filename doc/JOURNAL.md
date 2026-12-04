@@ -28070,3 +28070,16 @@ Alternatives considered:
 - for `[T; 0]`, keeping the test's negative case (rustc's trivially_zst decides before layout_of).
 
 No gate.
+
+## 2026-12-04 — Rust C6: slice 27b and slice 27, the tenth merge (queue 600, VM)
+
+What was done: 27b, 29140a5ca (build.ae): drops scheduled by needs_drop in the analysis typing env, another module's opaque type
+needing drop there (std's __rust_drop_panic and __rust_foreign_exception equal; the closures 0 rustc rows). Slice 27: merged
+600-s27-all 69c3ace80 and 600c's c1640291e and 868d0cee0; core and alloc 600c's exports by copy, the rest exported at the merged head
+and checked body by body against 27b's (every change explained by the lines' lists; io::Error's Custom drop the old copy's, by a
+probe at 170fbfbd9); the measure once (core 1,180/1,180, std 6,511/6,511 and 389/389, all crates equal but memchr, unbuilt),
+checks.sh once (closures 76 rustc rows each, memchr's), the regression once (all pass), inline-keys --record (memchr +38, core +6).
+memchr's rounds were stopped at the coordinator's word: its sse2 rows wait for 600g's slice 28 commits.
+
+Why: the coordinator's 27b and slice 27. Alternatives considered: revealing ext-opaques only after the build (rustc's order, taken);
+re-exporting core and alloc here (600c's re-export covers its commits; a second one is the redundancy the user asked to avoid).

@@ -8888,6 +8888,47 @@ DEPS_BACKTRACE=panic_unwind. panic_unwind's round: L2 79/79, items 5/5. std's ro
 handlers differ (rtabort!'s call to Arguments::from_str_nonconst unwinds to rustc's cleanup block, ours to the terminate block). Own
 10,563; abort.rs, eval/std.rs, eval/threads.rs 2 rustc rows each (those two), every case 2 (strings.rs 2 + its 43 core).
 
+### Slice 27b and slice 27: std's handlers' unwind edge, the tenth merge, memchr reached (queue 600)
+
+27b (29140a5ca, build.ae): MIR building asks needs_drop in the analysis typing env (`*analysis-env*`), where another module's
+opaque type is not revealed and needs drop; ElaborateDrops reveals it as before. rtprintpanic!'s `out` (panic_output's `impl
+Write`) had no drop scheduled since 300578ccc, so std's extern "C" __rust_drop_panic and __rust_foreign_exception unwound to the
+terminate block where rustc's cleanup (its resume made UnwindTerminate) stands. std's round: 389 of 389; the three closures 0
+rustc rows; 72 of 73 cases all own (strings.rs' 43 core rows).
+
+Slice 27 on 4c2af8f77: 600-s27-all 69c3ace80 (600-s27-premerge, 600c dbc920be4, 600-46g 0b349884d, 600e-42 266455568,
+rust-host-pack 57233c668; the merged tree its tree plus 29140a5ca), 600c's c1640291e and 868d0cee0. Exports: core and alloc
+600c's by copy (core --add 1 body), every other crate at the merged head (std 839 -> 985 bodies: 600e's 115 keys). Targets
+unchanged. The measure (18:13), a regression guard from now on:
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 1,180 of 1,180 | 344 of 344, equal by fold 1 |
+| alloc | 455 of 455 | 36 of 36 |
+| std | 6,511 of 6,511 | 389 of 389 |
+| rustc_demangle, gimli, addr2line, miniz_oxide, object, adler2, hashbrown, libc, panic_abort, panic_unwind | all | all |
+| memchr | none built | its keys empty |
+
+| the refreshed tree | 27a | (b) | 27 |
+|---|---|---|---|
+| own defines | 10,482 | 10,563 | 10,608 |
+| abort.rs rustc's | 0 of 8,935 | 2 of 9,018 | 76 of 9,094 (memchr) |
+| eval/std.rs, eval/threads.rs | 0, 0 | 2, 2 | 76 of 9,810, 76 of 9,542 |
+| the 73 cases all own | 72 | 0 | 0 (each memchr's 76; strings.rs' 43 core rows gone, e0c76f12e) |
+
+The control row (`missing`, Decision 600-13): no IR, as it must. memchr's 76 defines enter the own tree's closures through
+object's FN, now named under memchr's root (89e0fb3e2; 0a19e416d made the census reach them): rustc's, memchr's census keys
+empty at the measure. Its rounds afterwards (keys 4, rounds 1-4: 18 -> 31 L2 built) were stopped: its sse2 `_mm_*` rows need
+600g's 0c5c80f22 and 06ab12d2b (slice 28), and each round paid a 65-minute core --add. inline-keys --record: memchr +38, core +6.
+
+The exports against slice 27b's (s27/bcheck.txt, `:line` and `:anon` stripped; `:line` is build.ae's own source line, moved by
+every edit of it): core 25 changed (11 unicode_data statics 1948c926f, array map df8842d68, FlattenCompat's iter_try_fold e0c76f12e,
+11 by allocation numbering alone, io::Error's Custom drop: the copied slice 26 core export's unresolved `Self`, already resolved at
+170fbfbd9 by probe), alloc 0, std 63 (51g's closure signatures, df8842d68's opaque texts, 448c50831's pads gone with the coroutine
+line's evaluated atomic statics, Mutex/RwLock/OnceLock news' pads, coro's debug_path_exists), addr2line 3, object 1, miniz_oxide 17,
+rustc_demangle 16 (51g), gimli, memchr, adler2, hashbrown, libc, panic_abort, panic_unwind 0. Nothing unexplained. Regression:
+type-id-check, inline-test, pack-compare-test, core-essential, essential pass.
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,
