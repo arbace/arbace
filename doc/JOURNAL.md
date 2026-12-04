@@ -27940,3 +27940,17 @@ How to redo it:
   `--aot` with the gate's rsi-aot settings.
 
 No gate.
+
+## 2026-12-04 — slice 40e: the slice 27 premerge (queue 600e, VM)
+
+600-s27-premerge off the main line's d4038a3a5 (slice 27a): 600-s27-host ecb797d7b (d8ad2d7a4: doc/JOURNAL.md rebuilt by
+heading, no code conflict), 600-s27-coro 7c062d4bc (fefaf3380: no conflict; the host's and the coroutines' hunks meet in
+build.ae, where const-eval-bytes' atomic `new(LIT)` arm and the host's type-id-of-call, type-id-bytes and static-bytes' TypeId
+branch sit adjacent, and in build_run.ae and mono.ae; git merged them, no hand resolution, both sides read back in place) and
+600-45g-siginfo a54fd2446 (6ddb1d714, go/arbace/ci/prog.ae only). Each side's whole diff reverse-applies but in build.ae's
+adjacent hunks; the namespaces load. The byte-for-byte check at d4038a3a5 (`.tmp/worktrees/q600e-base`, its caches' root
+rewritten) against the premerge, copies of q572's caches: core's 74-case keys (1,966 bodies), alloc 459, the seven backtrace
+crates (rustc_demangle 93, adler2 8, memchr 6, miniz_oxide 65, object 112, gimli 394, addr2line 93) and std's 85 backtrace_rs keys
+(129 bodies): every body equal once the reader's `^{:line :column}` metadata is stripped, but one, backtrace_rs' elf
+debug_path_exists, whose static DEBUG_PATH_EXISTS (an AtomicU8's `new(0)`) is now its byte `00` where it was deferred: the
+coroutines' de5937d74 (an atomic integer's new(LIT) as a static's value), explained. No other change.
