@@ -50,6 +50,8 @@
 (defn- deep [t]
   (let [t (shallow t)]
     (cond (tvar? t) t
+          ;; (queue 600 coroutines: a coroutine's signature map holds its yield and resume types, `{:coroutine {:yield Y ..}}`)
+          (map? t) (into {} (for [[k v] t] [k (deep v)]))
           (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (deep %) (map? %) (into {} (for [[k v] %] [k (deep v)])) :else %) (rest t)))
           (vector? t) (mapv deep t)
           :else t)))
@@ -156,6 +158,7 @@
 (def ^:dynamic *ret* nil)    ; the body's return type
 (def ^:dynamic *ret-pushed* nil)   ; RF13e: atom, the expressions the body's return coercion (a CoerceMany) has taken
 (def ^:dynamic *loops* nil)
+(def ^:dynamic *coroutine* nil)   ; queue 600 coroutines: the enclosing coroutine's {:yield Y :resume R} (check_expr_yield's)
 (def ^:dynamic *mutable-place* false)   ; checking an assignment's left side (IndexMut, &mut autoref)  ; atom: the enclosing loops' break types, innermost first
 
 (def ^:private kind-names
@@ -579,11 +582,19 @@
 (def ^:dynamic *profile* nil)   ; TYPECK_PROFILE: atom, the impl candidates tried per [trait self-kind vars? evaluating]
 (def ^:dynamic *evaluating* false)   ; within holds?'s evaluation, whose bindings are rolled back: the first impl suffices
 
+(defn coroutine-sig
+  "queue 600 coroutines: a closure type's coroutine data ({:kind :movability :yield :resume}), nil for a closure"
+  [t]
+  (when (and (vector? t) (= :closure (first t)) (map? (nth t 2 nil))) (:coroutine (nth t 2))))
+
 (defn- impls-for
   "The impls (inherent, or of TRAIT) whose self type unifies with T (and the trait's other arguments with TARGS when
   given) and whose clauses hold: [impl args trait-ref], the first kept bound (an accepted program's impl is the one rustc
   selected)"
   [t trait & [targs]]
+  (if (and trait (coroutine-sig (shallow t)) (= trait (c/lang "coroutine")))
+    ;; queue 600 coroutines: the builtin Coroutine<R> impl, R the resume type
+    (if (unify (:resume (coroutine-sig (shallow t))) (first targs)) [:builtin [] [trait (into [t] targs)]] nil)
   (let [cands (if trait
                 (concat (local-impls true trait t)
                         ;; std's: those of the self type's key and the blanket ones (all when the type has no key)
@@ -701,7 +712,7 @@
                     (when (and (has-var? (if (= :proj (first c)) (nth c 2) (second c)))
                                (not (#{(c/lang "sized") (c/lang "meta_sized")} (first (second o)))))
                       (swap! *obligations* conj o)))))))
-          r)))))))
+          r))))))))
 
 (defn- closure-sig
   "A closure type's signature {:inputs :output}: a local closure's (typeck's `[:closure TEXT SIG]`), or queue 472 a library
@@ -875,6 +886,9 @@
       ;; the builtin DiscriminantKind (discriminant_ty): an enum's repr type, any other type's u8
       (and (= "core::marker::DiscriminantKind::Discriminant" ad) (not (#{:param :proj :opaque :ext-opaque} (first self))))
       (if (and (= :adt (first self)) (enum? (second self))) (discr-ty (second self)) [:uint "u8"])
+      ;; queue 600 coroutines: the builtin Coroutine impl's Yield and Return
+      (and (coroutine-sig self) (#{(c/lang "coroutine_yield") (c/lang "coroutine_return")} ad))
+      (let [co (coroutine-sig self)] (unify (:resume co) (second args)) (if (= ad (c/lang "coroutine_yield")) (:yield co) (:output (nth self 2))))
       (and (= "core::ops::function::FnOnce::Output" ad) (#{:closure :fndef :fnptr} (first self)))
       (or (callable-output self) t)
       ;; queue 600g: a trait object's own projection bound (project.rs' assemble_candidates_from_object_ty: `<dyn FnOnce() +
@@ -904,7 +918,8 @@
 
 (defn- deep-normalize [t]
   (let [t (if (vector? t) (deep t) t)]
-    (cond (not (vector? t)) t
+    (cond (map? t) (into {} (for [[k v] t] [k (deep-normalize v)]))
+          (not (vector? t)) t
           (= :proj (first t)) (let [n (normalize t)] (if (= n t) t (deep-normalize n)))
           (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (deep-normalize %) (map? %) (into {} (for [[k v] %] [k (deep-normalize v)])) :else %) (rest t)))
           (vector? t) (mapv deep-normalize t)
@@ -1000,13 +1015,17 @@
       (alias-implements? self tr) true
       ;; the builtin impls: closures, function items and pointers implement the Fn traits (their signature's inputs the
       ;; arguments' tuple, unified: a closure's parameters from an impl's `F: FnMut(char) -> bool`); closures Clone and Copy
+      ;; queue 600 coroutines: the builtin Coroutine<R> impl (assemble_coroutine_candidates): R the resume type
+      (and (coroutine-sig self) (= tr (c/lang "coroutine")))
+      (let [sn (snapshot)] (or (unify (:resume (coroutine-sig self)) (second args)) (do (rollback! sn) false)))
+      (and (coroutine-sig self) (fn-traits tr)) false
       (and (#{:closure :fndef :fnptr} (first self)) (fn-traits tr))
       (let [sig (case (first self) :closure (closure-sig self) :fndef (sig-of self) :fnptr (erase (second self)))
             tup (some-> (second args) shallow)]
         (if (and (= :tuple (first tup)) (= (count (second tup)) (count (:inputs sig))))
           (unify-all (vec (:inputs sig)) (vec (second tup)))
           true))
-      (and (#{:closure :fndef :fnptr} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} tr)) true
+      (and (#{:closure :fndef :fnptr} (first self)) (nil? (coroutine-sig self)) (#{"core::clone::Clone" "core::marker::Copy"} tr)) true
       ;; RF13e: the builtin Copy and Clone of tuples and arrays (builtin_copy_clone_conditions: their elements'), `()`
       ;; among them (`Result<(), fmt::Error>: Copy`)
       (and (#{:tuple :array} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} (or (c/ext-of-local tr) tr)))
@@ -2218,6 +2237,9 @@
                                                             (= ch \]) (if (= 1 depth) (inc j) (recur (inc j) (dec depth)))
                                                             :else (recur (inc j) depth))))))
                                   (= "async" (String. cps (int i) (int (min 5 (- n i))))) (recur (skip-ws (+ i 5)))
+                                  ;; queue 600 coroutines: a static coroutine's `static` (its movability) is the declaration's
+                                  (and (= "static" (String. cps (int i) (int (min 6 (- n i))))) (some-> (at (+ i 6)) Character/isWhitespace))
+                                  (recur (skip-ws (+ i 6)))
                                   ;; RF13d: a const closure (`const move |a| ..`): its constness is part of the declaration
                                   (and (= "const" (String. cps (int i) (int (min 5 (- n i))))) (some-> (at (+ i 5)) Character/isWhitespace))
                                   (recur (skip-ws (+ i 5)))
@@ -2290,7 +2312,9 @@
                   (when j
                     (str "{closure@" rel ":" l1 ":" c1 ": " l1 ":" (+ (long c1) (long pre) (long j) 1) "}")))))))))))
 
+(declare check-coroutine)
 (defn- check-closure [e expected]
+  (if (:coroutine e) (check-coroutine e expected)
   (let [[ins out] (or (deduce-closure-sig expected) [nil nil])
         ;; (queue 600, C6: an input a projection of the obligation's, normalized now that the other arguments decided its self
         ;; type: addr2line's find_frames' `|r| match r { Ok((Some(function), ..)) .. }` for LoopingLookup::new_lookup's
@@ -2309,7 +2333,30 @@
       (when *closures* (swap! *closures* conj {:text text :node e :env *env* :kind (deduced-kind expected)}))
       ;; RF10: the kind the expectation gives it (else closure_analyze's, arbace.rust.front.build/closure-analyze)
       (note! e :closure-kind (deduced-kind expected))
-      [:closure text {:inputs ptys :output ret}])))
+      [:closure text {:inputs ptys :output ret}]))))
+
+(defn- check-coroutine
+  "queue 600 coroutines (closure.rs' check_closure for hir::ClosureKind::Coroutine): a `#[coroutine]` closure's type, the
+  closure's tag with its signature's :coroutine {:kind :movability :yield Y :resume R}: its one parameter's type the resume
+  type (`()` without one), its yield type a fresh variable `yield` coerces to, its return type the body's; printed
+  `{coroutine@FILE:l1:c1: l2:c2}` (`{static coroutine@..}` for a static one)"
+  [e expected]
+  (let [co (:coroutine e)
+        ptys (vec (for [p (:params e)] (if (and (:ty p) (not= :infer (:kind (:ty p)))) (body-ty (:ty p)) (fresh :ty))))
+        resume (or (first ptys) unit)
+        yld (fresh :ty)
+        ret (if (:output e) (body-ty (:output e)) (fresh :ty))
+        env (atom {})]
+    (doseq [[p t] (map vector (:params e) ptys)] (check-pat (:pat p) t env :none))
+    (binding [*env* (conj *env* @env) *ret* ret *ret-pushed* (atom 0) *loops* nil *coroutine* {:yield yld :resume resume}
+              c/*closure-hirs* (cons (:hir-id e) c/*closure-hirs*)]
+      (let [bt (check-expr (:body e) ret)] (ret-coerce! (:body e) bt)))
+    (let [sp (closure-decl-span e)
+          text (if (and sp *root-file*)
+                 (str "{" (when (= :static (:movability co)) "static ") "coroutine@" *root-file* ":" (sp 0) ":" (sp 1) ": " (sp 2) ":" (sp 3) "}")
+                 "{coroutine}")]
+      (when *closures* (swap! *closures* conj {:text text :node e :env *env* :kind :fn-once :coroutine true}))
+      [:closure text {:inputs [resume] :output ret :coroutine (assoc co :yield yld :resume resume)}])))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Closure kinds (upvar.rs's closure_analyze over expr_use_visitor.rs's uses): a closure whose expectation names a Fn
@@ -2914,6 +2961,10 @@
                     (do (doseq [f (:fields e)] (check-expr (:expr f) nil)) [:unknown]))
           :drop-temps (check-expr (:expr e) expected)
           :closure (check-closure e expected)
+          ;; queue 600 coroutines: check_expr_yield, the value coerced to the coroutine's yield type, the expression the resume type
+          :yield (if-let [{:keys [yield resume]} *coroutine*]
+                   (let [t (check-expr (:expr e) yield)] (coerce! (:expr e) t yield) resume)
+                   (throw (ex-info "a yield outside a coroutine" {})))
           (do (doseq [x (vals (select-keys e [:receiver :args :expr :body :exprs]))]
                 (cond (map? x) (when (:node x) (try (check-expr x nil) (catch Throwable _ nil)))
                       (vector? x) (doseq [y x] (when (map? y) (try (check-expr y nil) (catch Throwable _ nil))))))

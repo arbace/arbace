@@ -157,11 +157,38 @@
 ^{:go/end 152} (go/func NewProg "NewProg is an empty program over a fresh address space and system call layer.\n" ^{:tag (* Prog)} [^{:tag (* crt/Sys)} sys]
   (let [p (addr (lit Prog :M (.-M sys) :Sys sys :ByName (lit (map string (* Func))) :MaxDepth (<< 1 20) :jmps (lit (map uint64 (* jmpTarget)))))]
     (set! (.-Main p) (addr (lit Thread :P p :M (.-M p) :SP crt/StackTop :Lo (- crt/StackTop crt/StackSize))))
-    (set! (.-Handler sys) ^{:go/breaks [3] :go/end 150} (fn ^bool [^int sig ^uint64 h]
-        (.CallAddr p (.-Main p) h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig))))
-        true))
-    ;; a synchronous fault delivered to the program's handler where it is raised (review 006's signals)
-    (set! crt/SyncHook (fn [^{:tag (* crt/Fault)} f] (.SyncSignal sys (.-Sig f))))
+    ;; queue 600g (45g, decision 600-11): the handler gets the signal's siginfo_t as an SA_SIGINFO handler takes it (its
+    ;; second argument; the third, the ucontext, null): si_signo, si_code (a fault's SEGV_MAPERR or FPE_INTDIV, 1; a kill's
+    ;; SI_USER, 0) and a fault's si_addr at offset 16, 128 bytes below the main thread's stack pointer. A handler of one
+    ;; parameter ignores the rest. Before, it got no siginfo, and std's stack_overflow handler read si_addr through a null
+    ;; pointer (a fault at 0x10) whatever the program's real fault was.
+    (let [^{:tag uint64} faultAddr (zero uint64)
+          ^{:tag bool} faulting false]
+      (set! (.-Handler sys) ^{:go/breaks [3] :go/end 150} (fn ^bool [^int sig ^uint64 h]
+          (let [t (.-Main p)
+                m (.-M p)
+                sp (.-SP t)
+                info (bit-and-not (- sp 128) 15)
+                ^{:tag uint32} code (zero uint32)]
+            (for [i 0] (< i 16) (inc! i)
+              (.Store64 m (+ info (conv uint64 (* 8 i))) 0))
+            (.Store32 m info (conv uint32 sig))
+            (when faulting
+              (set! code 1)
+              (.Store64 m (+ info 16) faultAddr))
+            (.Store32 m (+ info 8) code)
+            (set! faulting false)
+            (set! (.-SP t) info)
+            (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I 0)))
+            (set! (.-SP t) sp))
+          true))
+      ;; a synchronous fault delivered to the program's handler where it is raised (review 006's signals), its address kept
+      ;; for the handler's siginfo
+      (set! crt/SyncHook (fn [^{:tag (* crt/Fault)} f]
+          (set! faultAddr (.-Addr f))
+          (set! faulting true)
+          (.SyncSignal sys (.-Sig f))
+          (set! faulting false))))
 
     ^{:line 151} p))
 
