@@ -3249,8 +3249,13 @@
           :else (let [[a b] (first (remove (fn [[a b]] (= a b)) (map vector (:blocks no) (:blocks nr))))
                       sa (:stmts a) sb (:stmts b)
                       i (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector (concat sa [(:term a)]) (concat sb [(:term b)]))))]
-                  [:differs (cond i (let [[x y] (first-diff (nth (vec (concat sa [(:term a)])) i) (nth (vec (concat sb [(:term b)])) i))]
-                                      (str "statement " i ": " (cut x) " against " (cut y)))
+                  [:differs (cond i (let [sx (nth (vec (concat sa [(:term a)])) i)
+                                          [x y] (first-diff sx (nth (vec (concat sb [(:term b)])) i))
+                                          ;; (queue 600e, board 600e-2: the statement's own head and the differing part's, `statement 3
+                                          ;; (assign/scalar)`, so a census groups its differs by kind: c2-census.tsv's class column)
+                                          hd (fn [f] (cond (seq? f) (str (first f)) (string? f) "text" (number? f) "number" (keyword? f) (name f)
+                                                           (vector? f) "vector" (nil? f) "nil" :else "other"))]
+                                      (str "statement " i " (" (hd sx) "/" (hd x) "): " (cut x) " against " (cut y)))
                                   (not= (:cleanup a) (:cleanup b)) "a block's cleanup flag"
                                   :else (str "statements " (count sa) " against " (count sb)))]))))))
 
@@ -3407,8 +3412,14 @@
                           ;; queue 443, 443-4 (b): a constant left unevaluated by a local definition's id (`(unevaluated "85" ..)`:
                           ;; core::cell::is_reading's BorrowFlag constant, which the export did not name by its path) is no
                           ;; constant codegen can write: the body is refused at plan time, the record's kept
-                          _ (when-let [u (first (filter #(and (seq? %) (= 'unevaluated (first %)) (string? (second %)) (re-matches #"\d+" (second %)))
-                                                        (tree-seq coll? seq (concat [(:body inst)] (vals (:promoted-bodies (:body inst)))))))]
+                          ;; (queue 600e, board 600e-6: in a promoted body, one whose :nc names a library constant the export has a
+                          ;; body of is left to the program run's promoted evaluation, whose :local-const evaluates it by that path as
+                          ;; lib-unit's build does: thread_local!'s LocalKey behind `&KEYS`, RandomState::new's and mpmc::waker::
+                          ;; current_thread_id's `&DUMMY`, l2-equal in lib-unit's std build; a failure there keeps the record's body)
+                          local-id? #(and (seq? %) (= 'unevaluated (first %)) (string? (second %)) (re-matches #"\d+" (second %)))
+                          lib-body? #(let [[d as] (:nc (meta %))] (and (string? d) (empty? as) (some? (get (const-bodies) d))))
+                          _ (when-let [u (or (first (filter local-id? (tree-seq coll? seq (dissoc (:body inst) :promoted-bodies))))
+                                             (first (filter #(and (local-id? %) (not (lib-body? %))) (tree-seq coll? seq (vals (:promoted-bodies (:body inst)))))))]
                               (throw (ex-info (str "an unevaluated constant of a local def id " (pr-str (take 2 u))) {})))
                           ;; queue 448: a body calling drop glue (core::ptr::drop_in_place's `drop_glue::<T>()`, a shim rustc
                           ;; builds per type and leaves out when the type needs none) stays the record's: its callee is no item
@@ -3895,6 +3906,28 @@
                                                ;; (the export's :call-loc, C6-4's aspans), as its calls'
                                                cl (do (fact! :locs true) (list 'loc (lib-loc-file (first cl)) (second cl) (nth cl 2)))
                                                :else (do (fact! :locs false #(str "assert " (pr-str (take 3 (rest t))))) (list 'loc "?" 0 0)))))
+                    ;; RF11: a variant's bytes by mono's layout (nf's :unit-variant)
+                    unit-variant (fn [tyf vidx fields]
+                                   (let [l (try (mono/type-layout-form n tyf)
+                                                ;; a layout mono refuses: the record's, as the module's table takes it
+                                                (catch Throwable e (or (get rec-layouts (second tyf))
+                                                                       (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
+                                     (variant-bytes l vidx fields)))
+                    ;; (queue 600e, board 600e-6: and a library constant a native instance names, by its :nc path, as lib-unit's build's
+                    ;; codegen facts evaluate it (the plan's bindings again: codegen runs outside them): an interface fact's integer,
+                    ;; its exported body's scalar (eval-local-const), within a promoted's evaluation its whole value (eval-const-whole:
+                    ;; thread_local!'s LocalKey behind `&KEYS` with its function pointer); else nil as before)
+                    lib-const (fn [text tyf v]
+                                (or (local-const text tyf v)
+                                    (let [[d as] (:nc (meta v))]
+                                      (when (and (string? d) (empty? as))
+                                        (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
+                                                  *normalize-ty* (fn [t] (mono/normalize-ty n t))
+                                                  *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                                  *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
+                                          (or (iface-const-value d) (eval-local-const d #{})
+                                              (when *data-alloc*
+                                                (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))))))))
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
                         ;; C6-4 (a): a drop's glue symbol (runtime-body's :drop-glue), on by default since queue 600 H1
                         ;; (drop-glue-on?; RF_DROP_GLUE=0: the program's and the native library bodies' drops plain branches,
@@ -3916,17 +3949,13 @@
                         :layout-of (fn [tyf] (mono/type-layout-form n tyf))
                         ;; RF17: a local constant (`const LIMIT: usize = 4`) evaluated as codegen's eval_mir_constant evaluates it:
                         ;; its built body (construct_const's) interpreted by eval-promoted, a scalar's bytes its (scalar BITS SIZE)
-                        :local-const local-const
+                        ;; (queue 600e, board 600e-6: lib-const, local-const and then a library constant by its :nc path)
+                        :local-const lib-const
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
                         :fn-ptr-symbol (fn [ft] (mono/fn-ptr-symbol n ft))
-                        :unit-variant (fn [tyf vidx fields]
-                                        (let [l (try (mono/type-layout-form n tyf)
-                                                     ;; a layout mono refuses: the record's, as the module's table takes it
-                                                     (catch Throwable e (or (get rec-layouts (second tyf))
-                                                                            (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
-                                          (variant-bytes l vidx fields)))}
+                        :unit-variant unit-variant}
                     local? (fn [b] (str/starts-with? (str (:def-id b)) "DefId(0:"))
                     ;; queue 600 H5: the collector's instances with a type or const argument (program-primitive-clones)
                     generic-insts (set (for [[nm [_ args]] (:instances facts) :when (not (region-args? args))] nm))

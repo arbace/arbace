@@ -1089,6 +1089,21 @@
       (:paren :group) (array-literal-len (:expr x))
       nil)))
 
+(declare res-def)
+
+(defn- unit-variant-const-arg
+  "queue 600e (slice 46e): a const argument that names an enum's unit variant (core::sync::atomic's wrappers'
+  `intrinsics::atomic_load::<T, { AO::SeqCst }>`, the const AtomicOrdering argument) as `[:cpath VARIANT]`, the variant's def (a
+  local id, made a path by the export, or another crate's path), as rustc's MIR writes the valtree: its path,
+  `std::intrinsics::AtomicOrdering::SeqCst`; nil for anything else (left the `:cexpr` text)"
+  [path]
+  (when (> (count (:segs path)) 1)
+    (let [r (try (res-def path) (catch Throwable _ nil))]
+      (when (and (vector? r) (#{:local :ext} (first r)) (= "Ctor(Variant, Const)" (str (nth r 2 nil))))
+        (if (= :local (first r))
+          (when-let [v (:parent (def-of (second r)))] [:cpath v])
+          [:cpath (str/replace (str (second r)) #"::\{constructor#\d+\}$" "")])))))
+
 (defn lower-const-arg [x]
   ;; a const argument: a literal's value, a const parameter, else an unevaluated anonymous constant, printed by its
   ;; expression's source text (pretty_print_const's span_to_snippet)
@@ -1114,7 +1129,8 @@
     (and (map? x) (= :path (:kind x))) (let [nm (:ident (peek (:segs (:path x))))]
                                          (if-let [p (and (= 1 (count (:segs (:path x)))) (scope-param nm))]
                                            [:cparam (:index p) nm]
-                                           [:cexpr (or (snippet (:span x)) (str/join "::" (map :ident (:segs (:path x)))))]))
+                                           (or (unit-variant-const-arg (:path x))
+                                               [:cexpr (or (snippet (:span x)) (str/join "::" (map :ident (:segs (:path x)))))])))
     (and (map? x) (= :block (:kind x)) (nil? (seq (:stmts (:block x))))) (lower-const-arg (:expr (:block x)))
     :else [:cexpr (or (snippet (:span x)) (str "{const " (:kind x) "}"))]))
 
