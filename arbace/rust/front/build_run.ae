@@ -3101,7 +3101,18 @@
             ;; (queue 600g, 46g: o0-unreachable-enum-branching asks with [TY DEREF? LOCAL] (6a637bed6), this map is keyed [TY
             ;; DEREF?]: its first two elements looked up, the whole key passed on)
             sv? (when (or (seq sv) outer-sv) (fn [k] (or (get sv (vec (take 2 k))) (when outer-sv (outer-sv k)))))
-            [no ko] (binding [*freeze-ty?* fz? *switch-variants* sv? *fold-mono-const* true] (o0-normalize po true (:zst-locals ours)))
+            ;; (queue 600g, 47g: InstSimplify's simplify_primitive_clone over our side too, as o0-instance-normalize binds it: the
+            ;; generic body's concrete `&T` locals, T trivially pure clone copy; IndexRange::clone's `<usize as Clone>::clone`
+            ;; calls, the record's copies)
+            pcl (let [cl (:concrete-locals ours) pure? (requiring-resolve 'arbace.rust.front.passes/trivially-pure-clone-copy?)
+                      locs (:locals ours)]
+                  (not-empty (set (for [i (range (count locs)) :let [t (:tc (meta (:ty (nth locs i))))]
+                                        :when (and (vector? t) (= :ref (first t)) (not (nth t 2)) (or (nil? cl) (contains? cl i))
+                                                   (try (pure? (nth t 3)) (catch Throwable _ false)))]
+                                    i))))
+            [no ko] (binding [*freeze-ty?* fz? *switch-variants* sv? *fold-mono-const* true
+                              *prim-clone-locals* (or pcl *prim-clone-locals*)]
+                      (o0-normalize po true (:zst-locals ours)))
             [nr _] (binding [*freeze-ty?* fz? *switch-variants* sv? *fold-mono-const* true] (o0-normalize pr))
             _ (when-let [d (System/getenv "RF_PACK_DUMP")]
                 (.mkdirs (File. ^String d))
