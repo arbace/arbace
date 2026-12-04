@@ -3116,9 +3116,40 @@
             ;; (queue 600g, 47g: UnreachableEnumBranching on a field place's discriminant too, as o0-instance-normalize binds
             ;; it: the field's type by our instance's field projections' :tc, its inhabited variants by the run's layout;
             ;; SpecFromIterNested's `size_hint().1`, `switchInt(discriminant((_3.1: Option<usize>)))`)
-            ftcs (into {} (for [x (tree-seq coll? seq (:blocks ours))
-                                :when (and (seq? x) (= 'field (first x)) (:tc (meta (nth x 2 nil))))]
-                            [(norm (nth x 2)) (:tc (meta (nth x 2)))]))
+            ;; (queue 600g, 49g: the instance's field forms carry no :tc (0 of the std sample's 581 bodies with a downcast), so
+            ;; each place's field types are walked from its local's :tc: a deref its pointee, a downcast its variant, a field
+            ;; the variant's field type at the ADT's arguments, as passes' adt-variants gives them)
+            adt-variants @(requiring-resolve 'arbace.rust.front.passes/adt-variants)
+            walk-place (fn [p]
+                         (let [l (second p) t0 (when (number? l) (:tc (meta (:ty (nth (:locals ours) l nil)))))]
+                           (loop [t t0 vi 0 es (drop 2 p) acc []]
+                             (if-let [e (first es)]
+                               (if-not (and (seq? e) (vector? t))
+                                 acc
+                                 (case (name (first e))
+                                   "deref" (recur (case (first t)
+                                                    :ref (nth t 3) :ptr (nth t 2)
+                                                    :adt (when (= "alloc::boxed::Box" (second t)) (first (nth t 2)))
+                                                    nil)
+                                                  0 (rest es) acc)
+                                   "downcast" (recur t (nth e 2) (rest es) acc)
+                                   "field" (let [ft (when (= :adt (first t))
+                                                      (try (let [vs (adt-variants t) [_ _ fs] (or (some #(when (= vi (first %)) %) vs) (first vs))]
+                                                             (second (nth fs (second e) nil)))
+                                                           (catch Throwable _ nil)))
+                                                 ft (or ft (when (= :tuple (first t)) (nth (second t) (second e) nil)))]
+                                             (recur ft 0 (rest es) (if (vector? ft) (conj acc [(norm (nth e 2)) ft]) acc)))
+                                   (recur nil 0 (rest es) acc)))
+                               acc))))
+            ftcs (into {} (concat
+                           (for [x (tree-seq coll? seq (:blocks ours))
+                                 :when (and (seq? x) (= 'field (first x)) (:tc (meta (nth x 2 nil))))]
+                             [(norm (nth x 2)) (:tc (meta (nth x 2)))])
+                           (for [x (tree-seq coll? seq (:blocks ours))
+                                 :when (and (seq? x) (= 'place (first x)) (number? (second x))
+                                            (some #(and (seq? %) (= 'field (first %))) (drop 2 x)))
+                                 kv (try (walk-place x) (catch Throwable _ nil))]
+                             kv)))
             spv (when (and *type-layout* (seq ftcs))
                   (fn [tyf]
                     (let [t (get ftcs tyf)
