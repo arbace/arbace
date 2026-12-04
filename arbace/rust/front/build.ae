@@ -177,6 +177,14 @@
                                    [p h]))))]
       (when-let [h (get m (second t))] (c/subst h (vec (nth t 2 [])))))))
 
+(def ^:dynamic *analysis-env*
+  "queue 600 (slice 27b): needs-drop? as MIR building asks it, in the analysis typing env, where an opaque type is not revealed
+  and so needs drop (needs_drop_components keeps the alias): its drop scheduled, its cleanup built; ElaborateDrops, in the
+  post-analysis env, reveals it and removes the drop, the cleanup left (to a resume RemoveNoopLandingPads removes, to the
+  terminate of a body that cannot unwind it keeps: std's extern \"C\" __rust_drop_panic, rtprintpanic!'s `out` of
+  panic_output's `impl Write`)"
+  false)
+
 (defn needs-drop?
   "Ty::needs_drop, for the slice: Copy types never; a local ADT by its fields unless it implements Drop; std's ADTs
   that are not Copy: yes"
@@ -185,6 +193,7 @@
         ;; queue 600c (slice 30c): another module's opaque type by its hidden type, as ElaborateDrops' post-analysis typing env
         ;; reveals it (addr2line's find_frames: `units_iter`, ResUnits::find's `impl Iterator`, a Map of slice iterators: no
         ;; drop, no flag; object's SymbolTable::parse: SectionTable::enumerate's)
+        (and (= :ext-opaque (first t)) *analysis-env*) true
         (and (= :ext-opaque (first t)) (export-opaque-hidden t)) (needs-drop? (export-opaque-hidden t))
         :else (case (first t)
                 (:bool :char :int :uint :float :ptr :fndef :fnptr :never :str) false
@@ -1649,7 +1658,10 @@
     (upd! update-in [:scopes i :drops] conj {:local local :kind kind})))
 
 (defn- schedule-drop-storage! [region local] (schedule-drop! region local :storage))
-(defn- schedule-drop-value! [region local] (when (needs-drop? (local-ty local)) (schedule-drop! region local :value)))
+(defn- analysis-needs-drop? "needs-drop? in MIR building's analysis typing env (*analysis-env*)" [t]
+  (binding [*analysis-env* true] (needs-drop? t)))
+
+(defn- schedule-drop-value! [region local] (when (analysis-needs-drop? (local-ty local)) (schedule-drop! region local :value)))
 
 (defn- record-operands-moved! [ops]
   (let [i (dec (count (:scopes (st)))) s (nth (:scopes (st)) i)]
@@ -1855,7 +1867,7 @@
   (if (= :scope (:k x))
     (in-scope-x x (as-operand bb scope (:value x) needs-temp))
     (case (category x)
-      :constant (if (or (= needs-temp :no) (not (needs-drop? (:ty x))))
+      :constant (if (or (= needs-temp :no) (not (analysis-needs-drop? (:ty x))))
                   [bb (as-constant x)]
                   (let [[bb t] (as-temp bb scope x :mut)] [bb [:move (place t)]]))
       (let [[bb t] (as-temp bb scope x :mut)] [bb [:move (place t)]]))))
@@ -2141,7 +2153,7 @@
     :assign (do (upd! update :block-context conj :sub-expr)
                 (let [[bb rv] (as-local-rvalue bb (:rhs x))
                       [bb p] (as-place bb (:lhs x))
-                      bb (if (needs-drop? (:ty (:lhs x)))
+                      bb (if (analysis-needs-drop? (:ty (:lhs x)))
                            ;; build_drop_and_replace: the old value dropped (a replace), the assignment on both edges
                            (let [assign (start-new-block!) assign-unwind (start-new-block! true)]
                              (assign! assign p rv)
