@@ -200,7 +200,16 @@ fn sty<'tcx>(tcx: TyCtxt<'tcx>, t: rustc_middle::ty::Ty<'tcx>) -> String {
         ty::FnPtr(sig_tys, hdr) => {
             let s = sig_tys.with(hdr).skip_binder();
             BINDERS.with(|b| b.set(b.get() + 1));
-            let r = format!("(fnptr [{}] {})", s.inputs().iter().map(|x| sty(tcx, *x)).collect::<Vec<_>>().join(" "), sty(tcx, s.output()));
+            // queue 600-14 (d): an unsafe or non-Rust-ABI fn pointer's safety and ABI after its signature, `{:safety :unsafe :abi "C"}`
+            // (collect.ae's sty->ty and core_check.ae's ty->sty read and write the same map; a safe Rust-ABI pointer as before)
+            let abi = format!("{}", s.abi());
+            let abi = abi.trim_matches('"');
+            let unsafe_ = format!("{:?}", s.safety()) == "Unsafe";
+            let mut extra = Vec::new();
+            if unsafe_ { extra.push(":safety :unsafe".to_string()); }
+            if abi != "Rust" { extra.push(format!(":abi {}", q(abi))); }
+            let tail = if extra.is_empty() { String::new() } else { format!(" {{{}}}", extra.join(" ")) };
+            let r = format!("(fnptr [{}] {}{})", s.inputs().iter().map(|x| sty(tcx, *x)).collect::<Vec<_>>().join(" "), sty(tcx, s.output()), tail);
             BINDERS.with(|b| b.set(b.get() - 1));
             r
         }

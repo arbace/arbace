@@ -27751,3 +27751,39 @@ instance call in threads is assert_failed's. The run: `bin/rsi check --front own
 Alternatives considered: (B) re-recording rsdump's instance_mir at those arguments: rustc never instantiates them in the sample, so
 a recorded instance would be a body the program does not have. Leaving the def entered and refused: the pack's body for an instance
 rustc links from core.
+
+## 2026-12-04 — Rust (d): a fn pointer's safety and ABI in the structural types, the Rust packs re-recorded (queue 600-14 (d), the main host)
+
+The VM's finding 42e (d): std::panicking::catch_unwind's fn-pointer local is `fn(*mut Data<..>)` in our export where rustc's MIR
+has `unsafe fn(..)`. std's export reads core::intrinsics::catch_unwind's signature from the pack rust-front-std's std-iface.edn, and
+tools/rsdump's structural type `(fnptr [INS] OUT)` carried neither safety nor ABI (core_check.ae's ty->sty the same shape).
+
+What changed:
+- tools/rsdump/front.rs: `sty` writes an unsafe or non-Rust-ABI fn pointer as `(fnptr [INS] OUT {:safety :unsafe :abi "C"})`
+  (the keys present only when they apply; a safe Rust-ABI pointer as before).
+- arbace/rust/front/collect.ae's sty->ty and core_check.ae's ty->sty: the VM's draft, doc/rust/fnptr-safety-draft.patch on the mac
+  branch 600e-47 (1edbfcb77), applied as it is: the reader takes the map into `[:fnptr {..}]`, the writer writes it back.
+- The helper rebuilt (`bin/repr-rust helper`, rustc 1.99.1's pin). Its hash is in every Rust pack's key, so all six were re-recorded
+  by hand on the pinned rustc (`bin/rust-front records make std built captures mono rsi`, `core-oracle`, `core-records make`;
+  .tmp/h/rerecord.sh in the worktree, with a 28 GB disk floor before each, which held core-oracle once at 23 GB until the
+  coordinator freed room).
+- test/rust/front/std-iface.sha256 moved to b68cd9d2.. (RFP26 (a)): std-iface.edn differs from the old in 6 lines, 15 fn pointers
+  gaining `{:safety :unsafe}`, catch_unwind's two `try_fn` and `catch_fn` among them; no non-Rust ABI pointer in std's interface.
+  std-names.edn is unchanged.
+
+The packs: rust-front-std fe98fc34.. (was 5116eb09..), the only one whose bytes changed. rust-front-built ab3d8d34..,
+rust-front-captures 19e9947c.., rust-front-mono b44d85ab.., rust-front-rsi 4159566a.. and rust-core-built b2ac8230.. are byte for
+byte the old packs; their manifests' keys moved with the helper. Since the rsi records are the same bytes, the upstream self-check
+over the 73 records (the entry above) holds as it was.
+
+Checked: `bin/rust-front pack-compare-test` passes (195 cases), four new: an unsafe fn pointer's sty, and an unsafe extern "C" one,
+read by sty->ty and written back by ty->sty unchanged; the control, a safe Rust-ABI pointer, without the map; the unsafe one printed
+`unsafe fn(*mut u8)`. `rind-test` passes on the new std pack; `core-essential` passes on the new rust-core-built pin (566 equal,
+the known summary, its control differs); `type-id-check` 10 of 10 on the new rsi pin.
+
+Not yet measured: the 42e row itself. It needs std's export and the native interfaces made again from the new std-iface.edn (the
+VM's lines). Effect on the Rust independence score's inputs: none until then. C2 is still counted from the rsi pack, unchanged,
+and C6 (std's IR) is untouched.
+
+Alternatives considered: recording the safety in mirdata.rs's MIR types too (the records' `(fnptr)` there): the records already
+print the pointer's type text, and nothing read from them needs the structural form.
