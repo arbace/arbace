@@ -1713,6 +1713,20 @@
   "queue 600c (slice 38c): within reprint of a body's blocks, the generic body's :local-tys (an aggregate's ADT by its local's type)"
   nil)
 
+(defn- strip-generic-args
+  "queue 600c (board 600c-5): a path's text without its generic arguments' groups (balanced `<..>`, a `::` before one too)"
+  [^String s]
+  (let [sb (StringBuilder.)]
+    (loop [i 0 depth 0]
+      (if (>= i (count s))
+        (str/replace (str sb) #"::$" "")
+        (let [ch (.charAt s i)]
+          (cond (= ch \<) (do (when (and (zero? depth) (str/ends-with? (str sb) "::")) (.setLength sb (- (.length sb) 2)))
+                              (recur (inc i) (inc depth)))
+                (and (= ch \>) (pos? depth) (not= \- (.charAt s (dec i)))) (recur (inc i) (dec depth))
+                (pos? depth) (recur (inc i) depth)
+                :else (do (.append sb ch) (recur (inc i) depth))))))))
+
 (defn- reprint-agg-by-local
   "queue 600c (slice 38c): `(assign (place N) (aggregate (adt ..) OPS))` whose ADT reprint-agg-adt left in the export's crate-relative
   text (a fn-local struct: `<collections::btree::map::IntoIter<K, V, A> as core::ops::Drop>::drop::DropGuard::<'_, K, V, A>`,
@@ -1725,7 +1739,10 @@
     (if-let [[d targs] (when (and (seq? pl) (= 'place (first pl)) (= 2 (count pl)) (number? (second pl))
                                   (seq? a) (= 'adt (first a)) (= 7 (count a)) (string? (second a)) (string? (nth a 4))
                                   (not (re-find #"^<?(core|alloc|std)::" (second a)))
-                                  (str/starts-with? (second a) (nth a 4)) (= "" (skip-generics (subs (second a) (count (nth a 4))))))
+                                  ;; (board 600c-5: the value path's text and the type path's alike once their generic
+                                  ;; arguments are set aside, `Handle::<..>::drop_key_val::Dropper::<'_, V>` and
+                                  ;; `Handle<..>::drop_key_val::Dropper`: a struct's, no variant segment)
+                                  (= (strip-generic-args (second a)) (strip-generic-args (nth a 4))))
                          (let [g (nth *reprint-local-tys* (second pl) nil)]
                            (when (and (vector? g) (= :adt (first g)) (string? (second g))) [(second g) (nth g 2)])))]
       (try
@@ -1734,8 +1751,9 @@
               iargs (mapv #(if (c/region? %) [:re-erased] %) iargs)
               t (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d iargs))
               pp (binding [c/*in-value* false] (c/print-def-path d []))]
-          (with-meta (list 'assign pl (with-meta (apply list 'aggregate (with-meta (list 'adt t (nth a 2) (nth a 3) pp (nth a 5) (nth a 6)) (meta a)) (drop 2 rv)) (meta rv))
-                           (drop 3 y))
+          ;; (board 600c-5: the statement's other parts after it as they are; it was `(drop 3 y)` as one more element, a `()`)
+          (with-meta (apply list 'assign pl (with-meta (apply list 'aggregate (with-meta (list 'adt t (nth a 2) (nth a 3) pp (nth a 5) (nth a 6)) (meta a)) (drop 2 rv)) (meta rv))
+                            (drop 3 y))
             (meta y)))
         (catch Throwable _ y))
       y)))
