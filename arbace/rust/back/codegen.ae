@@ -1128,7 +1128,25 @@
                              (if (= :scalar (:kind l))
                                (rd 0 (:scalar l))
                                (let [[sa sb boff] (:pair l)] {:pair [(rd 0 sa) (rd boff sb)]})))
-                           :memory {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}}
+                           ;; queue 600g (board item 8's class): a SIMD vector's constant (BackendRepr::SimdVector, its element a
+                           ;; number) whose bytes are all initialized and hold no pointer is an immediate, as rustc's IR writes it:
+                           ;; zeroinitializer when every element is zero, `splat (T V)` when all are one value, else `<T a, T b, ..>`
+                           ;; (memchr's `_mm_movemask_epi8` compares with `zeroinitializer` where ours loaded i8x16::ZERO's global)
+                           :memory (or (when-let [vt (vec-ty l)]
+                                         (let [el (:elem (:vector l)) n (long (:n (:vector l))) w (quot (long (:bits el)) 8)]
+                                           (when (and (empty? relocs) (string? bs) (not (some #(= \0 %) (:init a))) (not (:bool el))
+                                                      (#{:int :float} (:prim el)) (pos? w) (>= (count bs) (* 2 n w)))
+                                             (let [t (symbol (:imm el))
+                                                   raw (fn [i] (reduce (fn [acc j] (let [p (* 2 (+ (* i w) (- w 1 j)))]
+                                                                                     (.add (.shiftLeft acc 8) (java.math.BigInteger/valueOf (Integer/parseInt (subs bs p (+ p 2)) 16)))))
+                                                                       java.math.BigInteger/ZERO (range w)))
+                                                   es (mapv (fn [i] (let [v (raw i)] (if (= :float (:prim el)) (fp-form (:bits el) v) (as-num (sext-const (:bits el) v)))))
+                                                            (range n))]
+                                               {:vec vt
+                                                :v (cond (every? #(zero? (.signum ^java.math.BigInteger (raw %))) (range n)) 'zeroinitializer
+                                                         (apply = es) (list 'splat [t (first es)])
+                                                         :else (apply list 'vector (map (fn [e] [t e]) es)))}))))
+                                       {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}})
                            (unsupported (str "indirect constant of this layout (" (pr-str (:kind l)) ")")))))
         st (volatile! {:n 0 :skip #{} :bbs {} :bb-order [] :vals {} :allocas {} :start []})
         fresh! (fn [] (let [n (:n @st)] (vswap! st assoc :n (inc n)) (symbol (str "%t" n))))
