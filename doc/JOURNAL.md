@@ -30691,3 +30691,44 @@ Round 4 (`.tmp/night/junitg1-4/`, `.tmp/runs/proof-junitg1-r4.sh`, at e3cbb6270 
 (read, classpath, args: 198 lines, entry RefJUnit, 17 properties) and was started by day at 08:21Z under the user's day leave for
 2026-12-04; its j2g was admitted at about 09:15Z (reachability 58,469 classes, 323,232 methods). Its judge goes into the demo's
 plan/G1.md §13 and its results, with a journal entry here.
+
+## 2026-12-04 — j2g: a captured local whose field a class does not have is a missing part, not a read of that field (the Ghidra demo's job 4, round 4)
+
+What failed. Round 4's j2g passed (1 h 59 min 41 s, 27.9 GB), and its build stopped in package jrt after 4 min 39 s:
+`jrt/com_sun_org_apache_xalan_internal_xsltc_trax_TemplatesImpl.ae:190:79: t.F_val_mref undefined (type
+*Jv_com_sun_org_apache_xalan_internal_xsltc_trax_TemplatesImpl_2 has no field or method F_val_mref)`, and the same at 193.
+java.xml's TemplatesImpl.createModule (jdk26u, src/java.xml/share/classes/com/sun/org/apache/xalan/internal/xsltc/trax/
+TemplatesImpl.java, lines 399-430) makes an anonymous ModuleFinder ($2) whose find and findAll capture two locals: `String mn`
+and `ModuleReference mref` (itself the anonymous ModuleReference $1). java.lang.module is not in the converted JDK, so
+ModuleReference is a java.base class declared outside the world. Under A8c (`arbace.j2g.model/member-class?`) such a class is
+a member's type only in a program's own class, and java.xml is the JDK's. So decls/extra-fields gave $2 no `val$mref` field
+(m/member-desc?), and decls/class-methods dropped $2's constructor, whose real descriptor names the class: no instance of $2
+exists. But decls/captured-fields mapped every capture to its field's read, and code/missing-reason had no case for a local,
+so find and findAll read a field the struct does not have. ($1 itself was dropped: "superclass java/lang/module/ModuleReference
+unavailable".) Round 4's java.xml is a `:jdk-extra` module read from jdk26u, new in round 3. The own-class case, an anonymous
+class capturing a java.awt.Component, was fixed on 2026-12-01 (j2g-cut-iface-1201, extra-fields' member-desc?), and its
+readers then had their fields.
+
+The rule as built. decls/captured-fields maps only the captures whose field extra-fields gives the class (the same predicate,
+for a local or anonymous class's own captures and for those read through enclosing instances, javac's this$0.val$x). It keeps
+the others in the map's metadata, `:missing {id [class type]}`. code/missing-reason's new `:local` case makes a read of such a
+capture a missing part, named by fdesc-missing ("class java.lang.module.ModuleReference is outside the closed world:
+declarations only, from java.base (the platform)"), so the method's body is J2g_Missing at that point, as for any member it
+cannot have. A constructor's own map (its captured locals from its parameters) is unchanged: a kept constructor's real
+descriptor passes the same predicate.
+
+Checked. `test/j2g/unit.ae`'s test-cut-iface has a new fixture, `test/j2g/unit/cutiface/javax/xml/r/Finder.ae`: a JDK class's
+anonymous Runnable capturing a ModuleReference and a String. Two new checks: the struct has F_val_mn and no F_val_mref; and its
+code reads no field its struct lacks, mref's read J2g_Missing naming ModuleReference. The control: with HEAD's decls.ae and
+code.ae the second fails (1 failed). The whole `bin/j2g-unit` (J2G_UNIT_EXE the j2g-cut-iface-1201 base, as for e3cbb6270):
+392 pass, 7 fail, the same 7 (invokers 6, type annotations 1).
+
+Scanned. Over round 4's j2g output (`.tmp/night/junitg1-4/j2g/prog`), every go/method's reads of `(.-F_val_x t)` were held
+against its receiver's struct, by a scan in the worktree's `.tmp/tmp/capscan.py`. Over 55,922 structs and the 584 receiver
+types that read captured fields, this one read is the only one of a field its struct lacks. Go stopped at jrt, so other kinds
+of error in later packages are not known yet. Round 4's j2g runs again with the fix.
+
+Alternatives considered. (1) Giving such a capture a field anyway (Go's any). A8c keeps java.base's outside classes out of
+the JDK's members on purpose: the world's classes keep the members they have without the declarations, and jrt's
+hand-written code is written against them. (2) Refusing the whole class $2. Its other methods and its use as a ModuleFinder
+type are fine; only the reads of mref cannot be.
