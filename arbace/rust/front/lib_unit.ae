@@ -187,9 +187,23 @@
               ^File f (sort-by #(.getName ^File %) (.listFiles cd)) :when (str/ends-with? (.getName f) ".ll")]
           [[(.getName cd) (.getName f)] (first (scan-unit (.getPath f)))])))
 
-(defn- global-index [units]
-  (persistent! (reduce (fn [m [u defs]] (reduce (fn [m [nm d]] (if (or (:local? d) (contains? m nm)) m (assoc! m nm u))) m defs))
-                       (transient {}) units)))
+(def linked-panic-runtime
+  "queue 600 (Decision 600-11 (b)): the panic runtime std's build links, by test/rust/runtime/std.edn's features (bootstrap's
+  default `panic-unwind`: panic_unwind; else panic_abort). Both define `__rustc::__rust_start_panic` and
+  `__rust_panic_cleanup`; the IR holds both crates' units"
+  (delay (let [f (File. "test/rust/runtime/std.edn")
+               fs (when (.exists f) (str (:features (read-string (slurp f)))))]
+           (if (or (nil? fs) (str/includes? fs "panic-unwind")) "panic_unwind" "panic_abort"))))
+
+(defn- global-index
+  "Each non-local symbol's defining unit, the first in order; a symbol the other panic runtime also defines is the linked
+  runtime's (queue 600, Decision 600-11 (b): panic_abort sorted first, and the closures took its __rust_start_panic where std
+  links panic_unwind's)"
+  [units]
+  (let [other (if (= "panic_unwind" @linked-panic-runtime) "panic_abort" "panic_unwind")
+        units (sort-by (fn [[[c _] _]] (if (= c other) 1 0)) units)]
+    (persistent! (reduce (fn [m [u defs]] (reduce (fn [m [nm d]] (if (or (:local? d) (contains? m nm)) m (assoc! m nm u))) m defs))
+                         (transient {}) units))))
 
 (defn program-roots
   "The symbols the program's IR FILES name but do not define (their declares and the globals they name)"
@@ -235,9 +249,13 @@
    "__rustc::rust_begin_unwind" "std::panicking::panic_handler"
    "__rustc::rust_panic" "std::panicking::rust_panic"
    "__rustc::__rust_abort" "std::rt::__rust_abort"
-   ;; (queue 600, slice 23: panic_abort's two, its crate's own items)
-   "__rustc::__rust_start_panic" "panic_abort::__rust_start_panic"
-   "__rustc::__rust_panic_cleanup" "panic_abort::__rust_panic_cleanup"
+   ;; (Decision 600-11 (b): std's two handlers panic_unwind calls, panicking.rs')
+   "__rustc::__rust_drop_panic" "std::panicking::__rust_drop_panic"
+   "__rustc::__rust_foreign_exception" "std::panicking::__rust_foreign_exception"
+   ;; (queue 600, slice 23: panic_abort's two, its crate's own items; Decision 600-11 (b): the linked runtime's, panic_unwind's
+   ;; under std's panic-unwind, as global-index resolves them)
+   "__rustc::__rust_start_panic" (str @linked-panic-runtime "::__rust_start_panic")
+   "__rustc::__rust_panic_cleanup" (str @linked-panic-runtime "::__rust_panic_cleanup")
    ;; (queue 600g, slice 21g: #[alloc_error_handler]'s generated function, in its `const _`, expand's alloc-error-handler-items)
    "__rustc::__rust_alloc_error_handler" "std::alloc::_::__rust_alloc_error_handler"
    ;; (queue 600e, slice 31e: a weak lang item's function, its symbol the lang item's link name, not v0 (mono's weak-lang): std's
