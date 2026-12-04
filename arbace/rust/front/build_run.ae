@@ -3476,6 +3476,31 @@
                           (first (filter (fn [st] (= want (nth (try (mono/form->ty (list 'ty (second t) st)) (catch Throwable _ nil)) 3 nil))) s))))
               :else nil)))))
 
+(defn- probe-roots
+  "queue 600g (55g, rsi-probe): with RF_PROBE (a regex), the native plan's roots whose def or record name it finds, then, for
+  the plan's crossed control, the first root of another def whose record body differs; all ROOTS without it"
+  [roots]
+  (if-let [re (some-> (System/getenv "RF_PROBE") re-pattern)]
+    (let [hit? (fn [[rec def args]] (boolean (or (re-find re (str def)) (re-find re (str (:name rec))) (re-find re (str def (pr-str args))))))
+          hits (filterv hit? roots)
+          ctl (first (filter (fn [[rec def]] (and (not (hit? [rec def nil])) (not-any? #(= def (second %)) hits)
+                                                  (not-any? #(= (:blocks rec) (:blocks (first %))) hits)))
+                             roots))]
+      (binding [*out* *err*] (println (str "rsi-probe: " (count hits) " root(s) of " (count roots) " match " (pr-str (str re))
+                                            (when ctl (str "; control root " (:name (first ctl)))))))
+      (cond-> hits ctl (conj ctl)))
+    roots))
+
+(defn- probe-exit!
+  "queue 600g (55g): rsi-probe's end: the plan's pack-compare, native, record and control lines printed (the probed roots' and
+  the control's), then the process ends (no judge, codegen or lowering)"
+  [n core-plan]
+  (doseq [l (:lines core-plan)
+          :when (re-find #"^(pack-compare|native |record |record-kept|native-control)" (str l))]
+    (println (str "rsi-probe: " n ": " l)))
+  (flush)
+  (System/exit 0))
+
 (defn native-run
   "The run's module from Arbace's own facts: the mono items, symbols, callees and caller locations, the function constants',
   statics' and lang items' symbols, the layouts; a fact mono refuses taken from the record (counted); core's bodies the
@@ -3613,12 +3638,14 @@
                                          build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
                                 ;; queue 448, 433-1 (a): the collector's items, then the instances mono collected through the record's
                                 ;; library bodies (:rec-items), each record body a root once
-                                (native-core-plan (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)]
+                                (native-core-plan (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
+                                                        ;; queue 600g (55g): rsi-probe's roots alone (RF_PROBE)
+                                                        roots (vec (for [x (concat (:ext-items facts) (:rec-items facts)) :let [rec (get rec-by-sym (:symbol x))]
+                                                                         :when (and rec (not (glue-item? x)) (.add seen (:symbol x)))]
+                                                                     [rec (:def x) (:args x)]))]
                                                     ;; queue 448b: drop glue (the collector's shims and those reached through the record's
                                                     ;; bodies) is no root: its shims are glue-shims' (below), none has a native body
-                                                    (vec (for [x (concat (:ext-items facts) (:rec-items facts)) :let [rec (get rec-by-sym (:symbol x))]
-                                                               :when (and rec (not (glue-item? x)) (.add seen (:symbol x)))]
-                                                           [rec (:def x) (:args x)])))
+                                                    (probe-roots roots))
                                                   ;; a function the record has a body of stays the record's when no native one is equal
                                                   (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))] (:def b)))
                                                   ;; queue 443: the record's library bodies by their def's path (`alloc::raw_vec::{impl#0}::new`)
@@ -3630,6 +3657,8 @@
                                                                         :when c]
                                                                     {:path (str c "::" p) :body b}))
                                                                #(mapv :body %)))))
+                    ;; queue 600g (55g): rsi-probe stops after the plan, its pack-compare lines (and the control's) printed
+                    _ (when (and (System/getenv "RF_PROBE") core-plan) (probe-exit! n core-plan))
                     core-insts (when core-plan
                                  (vals (into {} (for [i (concat (vals (:taken core-plan)) (:extra core-plan))] [[(:def i) (:args i)] i]))))
                     ;; RF12-P6: drop glue's shims the program's types need, built natively when the glue is the type's Drop::drop alone
