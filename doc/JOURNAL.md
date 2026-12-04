@@ -27903,3 +27903,32 @@ What was done:
 Why: the coordinator's slices 35c and 36c (Decisions 600-8 to 600-10).
 
 No gate.
+
+## 2026-12-04 — Rust C6: slices 37c and 38c (queue 600c, VM)
+
+What was done:
+- 37c:
+  - dd9a2914b merges the main line's slice 26 (65e37ef1d).
+  - Statics are named by their defining crate: 89e0fb3e2 build_run (lib-unit's statics by the crate of the body naming
+    them), and 2f0ab033f check.ae with e8ca705c8 lib_unit (demangle keeps the crate under `*crate-in-names*`).
+- 38c:
+  - ed78bda17 (Decision 600-12): `export --add` reads every module file owning one of the export's keys.
+  - Core's four stdarch `_mm_*` keys:
+    - 4cf353ce4 expand.ae: assert!'s condition is the shortest comma-separated prefix that parses. simd.rs' turbofish
+      comma had kept the file from expanding.
+    - 29f63e027 core_check: a vendored module has the vendored files' names, and its interface pass covers its
+      `use`-named sibling modules, then its ancestors.
+  - Four classes of 600g's 48g table: zst-locals (71ee75ee0; c1640291e corrects 493's test by remove_zsts.rs'
+    trivially_zst), static-path (1948c926f), ext-opaque-text (df8842d68) and crate-relative-path (062795dfb).
+  - dbc920be4 merges 600g's 28d94c5bd.
+  - Core, alloc and the backtrace crates were re-exported once at the head. Every changed body is listed by its commit in
+    the survey section "Slices 37c and 38c".
+- Left: const-len-text (the helper's interface evaluates the length; the host's). The std sample's run was stopped for want
+  of std-iface-native.edn. The combined six-sample run after slice 27 checks these fixes.
+
+Why: the coordinator's slices 37c and 38c (the host's finding (c), Decision 600-12, 600g's 48g classes table).
+Alternatives considered:
+- for the vendored names, giving the index the vendored modules (it leaves them out on purpose, as for the macros);
+- for `[T; 0]`, keeping the test's negative case (rustc's trivially_zst decides before layout_of).
+
+No gate.

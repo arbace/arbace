@@ -7569,6 +7569,69 @@ holds only `:ctor-value [v]`, the value of its one integer field, as a scalar of
 - **Left:** strings.rs' EscapeUnicode::new (`char-{impl#0}-new`) and its two callees. The key's `--add` runs core-check over
   its module but exports no body; the cause is still open.
 
+### Slices 37c and 38c: statics by their crate; `--add`'s module files; stdarch's `_mm_*`; four std-sample classes (queue 600c)
+
+**37c.** The merge of 65e37ef1d (the main line's slice 26) is dd9a2914b. The host's finding (c) was that statics were
+normalized without their crate.
+- **89e0fb3e2 build_run (shared).** lib-unit's `:statics` are named by the crate of the body that names them, not the unit's.
+  Object's copy of memchr's memchr_raw names memchr's `memchr_raw::FN`. rustc_demangle's copy of core's white_space::lookup names
+  core's WHITESPACE_MAP.
+- **2f0ab033f check.ae, e8ca705c8 lib_unit.** demangle keeps a symbol's namespaces and crate under `*crate-in-names*`. compare and
+  own bind it (`LIB_UNIT_CRATE_NAMES=0` turns it off), so a static is judged by its defining crate.
+
+**38c.**
+- **ed78bda17 bin/rust-front (Decision 600-12).** `export --add` reads the module files a whole export reads (those owning any
+  of the export's keys) and exports only the new keys. A new key's body can name another module's items: char's
+  EscapeUnicode::new names escape's EscapeIterInner. The existing 2,062 bodies stay identical. Core's round: 1,197 of 1,197 L2.
+- **The four `_mm_*` keys** (stdarch's x86/sse2.rs: `_mm_cmpeq_epi8`, `_mm_cmpgt_epi8`, `_mm_set1_epi8`,
+  `_mm_movemask_epi8`):
+  - 4cf353ce4 expand.ae (shared): the builtin `assert!` took the tokens before its first comma as the condition. stdarch's
+    simd.rs has `assert!(size_of::<Self>() == size_of::<Simd<u16, N>>())`, with a comma inside a turbofish, so simd.rs did not
+    expand: its 64 aliases (i8x16 ..) and Simd's ZERO were missing. The condition is now the shortest comma-separated prefix
+    that parses, as rustc's parse_assert takes parse_expr, then a comma.
+  - 29f63e027 core_check: a vendored module is resolved with the vendored files' names too (x86/mod.rs' private `use
+    crate::mem::transmute`, which sse2.rs' glob of x86 takes). Its interface pass covers the child modules of its ancestors
+    that its `use crate::..` names (simd.rs), then its ancestors (x86/mod.rs: as_transmute!'s as_i8x16 and as_m128i). The
+    siblings come first because x86/mod.rs' `impl crate::core_arch::simd::i8x16` needs simd's aliases.
+  - `export core --add`: 2,063 bodies, then 2,067, with no existing body changed. Core's round: 343 of 344 items (1 by fold),
+    1,197 of 1,197 L2.
+- **Four classes of 600g's 48g table** (the std sample's 32 differing rows after 47g), each its own commit:
+  - 71ee75ee0 build_run, zst-locals (our instance facts): generic-zst? takes a library closure whose upvars are all
+    zero-sized (none: the capture-less closures of `<f64 as Sum>::sum`, str::find and next_unchecked) and an array of length
+    0. remove_zsts.rs' trivially_zst answers Some(true) for `[T; 0]` before layout_of, so the generic body's
+    AlignedStorage::new local is removed. c1640291e inverts 493's pack-compare-test case accordingly.
+  - 1948c926f build.ae, build_run, static-path (our MIR and pack-compare's text): a static's DefId text named the module
+    file (`unicode_data[????]`) and now names its library crate (resolve/crate-root). pack-compare compares a constant's
+    DefId by crate and path (`DefId(_ ~ core[_]::..)`, RFP29 (b)).
+  - df8842d68 collect, ext-opaque-text (our MIR): print-ty prints `[:ext-opaque PATH ARGS]` by the interface's item bounds
+    (Iterator::find::check's `impl FnMut((), &str) -> ControlFlow<&str>`), not `{?[:ext-opaque ..]}`.
+  - 062795dfb build_run, crate-relative-path (our MIR): reprint prints an aggregate struct that the export left
+    crate-relative from its local's generic type at the instance's arguments: btree's and vec's IntoIter::drop DropGuard,
+    and drop_key_val's Dropper.
+  - Left to the host: const-len-text. write_u32's `[u8; 4]` is evaluated in the helper's interface, while rustc's text keeps
+    `{constant#0}`. AlignedStorage::new's repeat `{constant#0}` (MaybeUninit::uninit) may remain.
+- **The exports at the head (dbc920be4 merges 600g's 28d94c5bd)** against the previous ones, source positions set aside.
+  These are slice 27's expected changes:
+  - core, 21 bodies:
+    - the 11 unicode_data lookups' static DefIds (1948c926f);
+    - array's map, its wrap_mut_1 opaque now printed and the body now equal (df8842d68);
+    - six `_mm_*` bodies with `__m128i` resolved (29f63e027);
+    - result's unwrap_failed and unwrap_err, by anonymous region and allocation numbering alone;
+    - num's strict_pow, a `!` local more, from the merged main line (dd9a2914b), not narrowed.
+  - alloc: none.
+  - gimli: read::line's next_instruction, an inference variable now a projection (fd9f6c420's struct literal, merged with
+    dd9a2914b), and 6 bodies of keys the copied export lacked.
+  - addr2line: find_frames, its closure and unit's parse (df8842d68), and lookup's map, resume and new_lookup (fd9f6c420).
+  - object: elf symbol's parse (df8842d68).
+  - rustc_demangle, miniz_oxide, adler2, memchr: none.
+  - std's export (the main line's) has 18 bodies with `{?[:ext-opaque` texts that df8842d68 changes: alloc's
+    default_alloc_error_hook, backtrace_rs' find_frames and mapping_for_lib, panicking's default_hook, panic_with_hook,
+    resume_unwind and rust_panic, rt's handle_rt_panic and lang_start_internal's closure, and nine of sys (fs'
+    debug_assert_fd_is_open, pal's reset_sigpipe, signal_handler's closure, with_current_info, the thread-local destructors'
+    register and its closure, racy lazy_init, unix's create and fail).
+- The std sample's check is the combined six-sample run after slice 27. 38c's own rsi-build was stopped: it lacked
+  std-iface-native.edn (RF_EXTRA_IFACE), so it was not comparable with 600g's 190/31.
+
 ### Slice 13d: the backtrace crates after the merge of 013260606, the CloneShim, a projection's supertraits, debug info (queue 600d)
 
 The merge of 013260606 brought in std's slice 13 and 600c's slice 12c. Core was re-exported with --add (7 bodies) and alloc whole,
