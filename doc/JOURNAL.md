@@ -30732,3 +30732,76 @@ Alternatives considered. (1) Giving such a capture a field anyway (Go's any). A8
 the JDK's members on purpose: the world's classes keep the members they have without the declarations, and jrt's
 hand-written code is written against them. (2) Refusing the whole class $2. Its other methods and its use as a ModuleFinder
 type are fine; only the reads of mref cannot be.
+
+## 2026-12-04 — Class files by entry location: a translated class's class file answers under its entry's jar or directory (the Ghidra demo's job 4, round 5)
+
+Why. Round 4 of junitg1 (SoftwareModeling's 34 JUnit classes, 377 methods) gave 374 of 377 equal to the JDK; SolverTest's
+testGetOperandExportSize16/32/64 failed with a NullPointerException. The main session found two causes. The first, the demo's
+(g1i 9d90c19): `java.class.path` named a flat copy with its own application.properties, so Ghidra's layout found no modules.
+The second, Arbace's: rerun alone with the symlink in place (`.tmp/ghidra/work/test-g1-job4-1203-4/rerun-solver/`), the layout
+finds the tree, but `Application.getModuleForClass` (Ghidra 12.2's Ghidra/Framework/Generic/src/main/java/ghidra/framework/
+Application.java, lines 276-306) logs "Expected jar file but got: .../junitg1" and SleighLanguageValidator then reports "Could
+not find language_definitions.rxg ... module not found: work". `SystemUtilities.getSourceLocationForClass` (Ghidra/Framework/
+Utility/src/main/java/ghidra/util/SystemUtilities.java, lines 360-395) takes `getResource("p/C.class")`'s URL: for `file:` it
+walks up the package's levels to the class directory; for `jar:` it takes the file before `!`. A5's URL of a translated class's
+class file names the executable, `jar:file:EXE!/p/C.class`, so Ghidra takes EXE for a jar, asserts its name ends in `.jar`, and
+uses its grandparent (`work`) as the module. On the JDK the reference's class path entries are class directories (bin/ref-g1's
+cp_runtime, `$W/classes/MODULE`): the class's URL is `file:DIR/p/C.class`, DIR `isDirectory()`, and the module is the one whose
+source tree holds `p/C.java` (`findModuleForJavaSource`). G4, in release mode, meets the same assertion: its jars' entries need
+their own paths (`MODULE/lib/MODULE.jar`).
+
+What was built (opt-in: no program without a location changes).
+- j2g `--entry-location NAME=PATH` (repeated; NAME a `--resources` directory's name, an error otherwise or when named twice):
+  embedded as `META-INF/arbace/locations`, `K PATH` a line (`arbace.j2g.meta/locations-resource`, `locations-text`;
+  `arbace.j2g.main/entry-locations`, written by write-meta-resources! beside the classpath, owners and entries indexes).
+- jrt's own Java `jdk.internal.jrt.ClassPathResources` (overlay/jdk/java.base): `find` and `findAll` answer a translated class's
+  class file through `classFileURL`: under the location of the first entry whose A17 listing names `p/C.class`,
+  `jar:file:/PATH!/p/C.class` when PATH ends with `.jar`, else `file:/PATH/p/C.class`, PATH canonical (absolute when it cannot
+  be), as jdk26u's class path (`jdk.internal.loader.ClassLoaders`' `toFileURL`, `URLClassPath`) makes its entries' URLs; without
+  a location (or an entry) A5's URL. The URL is made with a handler of its own (`LocatedFileHandler`, `LocatedJarHandler`, a
+  subclass of the JDK's jar handler for its parsing) whose `NoClassFileConnection` throws FileNotFoundException at connect: A5's
+  "no class bytes" is kept, `getResourceAsStream` null. Only the URL's text read back into a new URL opens the host's file at
+  PATH, as on the JDK. `bin/jrt-convert update` converted it into jdk/forms.
+- A `:java` module's `:location PATH` (test/java/project.ae's module keys, resolved as `:src`, its plan line `location`):
+  `bin/java-project` makes the module's entry `resources.jars/NNN-MODULE` even without resources (A17's "Not done": a module
+  without resources was no entry, so its classes were listed nowhere: Utility, DB, FileSystem in G1) and lists it in
+  `WORK/locations`; `bin/arbace-go --build-program` passes `--entry-location NNN-MODULE=PATH` after the module's
+  `--entry-classes`, and keys the program by that file too.
+- Not done: `Class.getProtectionDomain().getCodeSource()` stays null for every class (java-tail-1125's support form, jdk26u's
+  allPermDomain): following the location needs jrt's Class to hold its entry, not trivial, and in Ghidra only
+  CertificateManagerLauncher (Ghidra/Framework/Project) asks it, outside G1. A17's package URLs (`getResources("p")`) still name
+  the executable.
+- Docs: ClassPathResources' header, J2G-SPEC §10.3 "Class files by entry location", JRT-NOTES "Resources by URL", BUILD.md
+  "A module's location", bin/java-project's and bin/arbace-go's headers, j2g's usage.
+- Fixtures: `test/programs/locations` (three modules: lib located at a jar, app at a class directory, plain at none; its run
+  prints each URL and the jar or directory Ghidra's getSourceLocationForClass finds; the controls: plain keeps A5's jar: URL
+  naming no .jar, a located class file's bytes are refused, an absent class has no URL, a resource keeps its embedded URL), and
+  `test/programs-fail/bad-location` (a `:location` that is no path must fail the build at java-project's plan). Checked now:
+  java-project's plan of both (the locations' lines; the refusal's message), j2g's option and index text on the tools' host, the
+  sample's Java by the JDK's javac. Its run waits for the next base build (`bin/arbace-go --build-program --check locations`).
+
+Alternatives considered. (1) Changing A5 for every program, e.g. a jar: URL of a made-up `MODULE.jar` beside the executable:
+it changes every program's URLs and would still not give Ghidra a module directory in development mode. (2) A program.edn
+key `:entry-locations {MODULE PATH}` outside `:java`: the location is a property of a class path entry, which `:java`'s
+modules are, and java-project already numbers and makes the entries; a key beside `:resources` there keeps it in one place.
+(3) Giving the location's real class bytes (opening the jar): A5's stance is that the Go build has no class files.
+
+The demo. g1i de87b88: plan/tests-g1.edn's `:locations`, the Ghidra modules (Utility, Generic, DB, Gui, Help, Docking,
+FileSystem, Project, Graph, SoftwareModeling, and the test sets SoftwareModeling.test and .test-slow) at
+`$tree/Ghidra/Framework/MODULE` (the run's private tree), which bin/test-g1 plan puts as each module's `:location`; third-party
+modules none. The G4 plan's note: g4a bcc7c92 (plan/G4.md §1 item 2).
+
+Round 5's base. The program base and javac's tool of rounds 2-4 (gate-exe/cf7c3962..., javac-3cd222...) were pruned from the
+main checkout's `.tmp/gate-exe` at about 17:30Z, outside this branch's runs. Round 5 takes gate-exe/62e3c725778fb6781a2d
+(f8b8d856, an ancestor of this branch; arbace/lang unchanged since) and javac-9ca3867c..., hard-linked into the worktree's
+`.tmp/base5` and `.tmp/javac5`, so no prune takes them mid-run; `.tmp/runs/proof-junitg1-r5.sh` is round 4's script with them,
+the `--entry-location` arguments, a guard that jdk/forms holds the change, and the heavy declarations from round 4's peaks (j2g
+30 GiB, build-go 18 GiB with GOMEMLIMIT 16GiB).
+
+Round 5's run so far: the light steps at 18:15-18:46Z (26 modules read afresh with javac-9ca386, 238 j2g arguments, 12
+`--entry-location`s); `bin/jrt-convert update` 34 min 30 s at 11.9 GB (1 form changed: ClassPathResources; the provenance's host
+line, which came out empty, kept as committed: the same tool, 9ca386); goi's table regenerated into `.tmp/gotable5` (j2g-cut-iface-
+1201's target/ was removed at 18:45Z for disk; 17 min, 26.9 GB, from this checkout's go/, which differs from f8b8d856 in jrt's Go
+forms alone). The j2g ticket waited 19:09-20:43Z at 30 GiB as the head of the queue (the Rust night launch's 18 GiB declaration
+and job1's checks held the slots), was re-ticketed at 27 GiB (round 4's peak 26.6 GiB) on the coordinator's word, and j2g started
+at 21:59Z. Its build, run and judge are recorded in a later entry.
