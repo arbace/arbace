@@ -636,6 +636,25 @@ case ${1:-} in
           # core's items through core-check's module run at their keys (CORE_EXPORT_KEYS: no oracle, without debug assertions as rsi's
           # std build; the module files owning the keys, each key's longest module path), its interface over those files and the extras
           m=$(core_modules) || exit 1; lib=$(core_lib) || exit 1
+          # queue 600g (board item 13): core-check's pass cache, CORE_PASS_CACHE (core_check.ae): the interface passes' facts and
+          # each module file's body-pass facts, which no key changes, kept in CORE_CACHE_DIR as pass-KEY.edn, KEY over the code
+          # (arbace/rust, repr/rust), core's module files' contents and list, the helper's interface and names, the index, the
+          # extras' lists, the run's module files and settings. A whole export or an `--add` at a kept key skips the interface
+          # passes and runs only the module files owning a key it exports, the others' facts the cache's in their order: the
+          # bodies byte for byte the whole run's, an `--add` in minutes where it read all of them (Decision 600-12's 162 files,
+          # an hour); the newest 3 kept; CORE_PASS_CACHE=none: not kept
+          core_pass_cache() {
+            local fd cd=${CORE_CACHE_DIR:-$work/core} k
+            fd=$(records_front) || return 1
+            k=$( { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -name '*.ae' | LC_ALL=C sort | xargs sha256sum)
+                   cut -d' ' -f2 "$m" | xargs cat | sha256sum; sha256sum < "$m"
+                   for f in "$fd/std-iface.edn" "$fd/std-names.edn" "$cd/index.edn" "$root/${CORE_IFACE_EXTRA:-}" "$root/test/rust/front/core-iface-extra.txt"; do
+                     [ -f "$f" ] && sha256sum < "$f"; done
+                   printf '%s\n' "$1"
+                   env | grep -E '^CORE_(IFACE|IFACE_FILES|IFACE_EXTRA|DEBUG_ASSERTIONS)=' | LC_ALL=C sort; } | sha256sum | cut -c1-24)
+            echo "$cd/pass-$k.edn"
+          }
+          pass_prune() { ls -t "${CORE_CACHE_DIR:-$work/core}"/pass-*.edn 2>/dev/null | tail -n +4 | while read -r o; do rm -f "$o"; done; }
           # C6-4: `export core --add`: only the keys the export lacks (the callees a later build wanted), over their own module
           # files, their bodies appended to the export (a module run over fewer files: the interface pass of those files and the
           # extras; the export's other bodies kept as they were)
@@ -653,11 +672,15 @@ case ${1:-} in
             [ -n "$files" ] || { echo "lib-unit export core --add: no module file owns the keys" >&2; exit 1; }
             echo "lib-unit export core --add: $(wc -l < "$lu/core-export-add.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
             rm -f "$lu/native-core-items-add.edn"
+            if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache "$files") || exit 1; export CORE_PASS_CACHE
+              echo "lib-unit export core --add: the pass cache $( [ -s "$CORE_PASS_CACHE" ] && echo kept || echo "made by this run"), $CORE_PASS_CACHE"
+            else unset CORE_PASS_CACHE; fi
             # shellcheck disable=SC2086
             CORE_EXPORT_KEYS=$lu/core-export-add.txt CORE_EXPORT=$lu/native-core-items-add.edn core_check --records $files | tee "$lu/core-export-add.log" | grep -E '^core-check: (the |export|total)|refused' | tail -20
             [ -s "$lu/native-core-items-add.edn" ] || { echo "lib-unit export core --add: no body exported"; exit 0; }
             echo "lib-unit export core --add: $(grep -c '^(core/body' "$lu/native-core-items-add.edn") bodies added"
             cat "$lu/native-core-items-add.edn" >> "$lu/native-core-items.edn"
+            pass_prune
             exit 0
           fi
           files=$(cd "$root" && arbace_tool -e "(require '[arbace.rust.front.alloc-check :as a] '[arbace.string :as str])
@@ -667,9 +690,12 @@ case ${1:-} in
           [ -n "$files" ] || { echo "lib-unit export core: no module file owns the keys" >&2; exit 1; }
           echo "lib-unit export core: $(wc -l < "$lu/core-export-keys.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
           rm -f "$lu/native-core-items.edn"
+          if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache "$files") || exit 1; export CORE_PASS_CACHE
+          else unset CORE_PASS_CACHE; fi
           # shellcheck disable=SC2086
           CORE_EXPORT_KEYS=$lu/core-export-keys.txt CORE_EXPORT=$lu/native-core-items.edn core_check --records $files | grep -E '^core-check: (the |export|total)|refused' | tail -20
           [ -s "$lu/native-core-items.edn" ] && echo "lib-unit export core: $(grep -c '^(core/body' "$lu/native-core-items.edn") bodies"
+          pass_prune
           exit 0
         fi
         # queue 600: std's export reads the backtrace crates' facts (DEPS_BACKTRACE=1: backtrace_rs' symbolizer names addr2line's,

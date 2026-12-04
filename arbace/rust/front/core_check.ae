@@ -2068,6 +2068,26 @@
             exported (atom [])
             ;; queue 600 (for 600c): the export keys some module file's run reached (built or not), for the list of those none reached
             reached (atom #{})
+            ;; queue 600g (board item 13): CORE_PASS_CACHE, a file keyed (bin/rust-front's lib-unit export core) over the code, core's
+            ;; module files, the extras, the helper's interface and the index: the interface passes' facts (:iface) and each module
+            ;; file's body-pass facts (:deltas, by file), which no export key changes (native-iface runs after collect, before any
+            ;; body). At a kept key the interface passes are skipped and only the files owning an export key run; the others' facts
+            ;; are merged from the cache in their order, so every body is built over the facts the whole run would give it
+            pass-cache-file (System/getenv "CORE_PASS_CACHE")
+            pass-cache (when (and pass-cache-file export-keys (not= "cache" (System/getenv "CORE_IFACE")) (.exists (File. ^String pass-cache-file)))
+                         (try (let [c (read-string (slurp pass-cache-file))] (when (and (map? (:iface c)) (integer? (:iface-anon c)) (map? (:deltas c))) c))
+                              (catch Throwable e (println "core-check: the pass cache" pass-cache-file "does not read:" (.getMessage e)) nil)))
+            deltas (atom {})
+            iface-snap (atom nil)
+            ;; (collect's counter of anonymous regions, never reset in a process: its value before each file part of the state the
+            ;; cache replays, so that a body built after skipped files numbers its regions as the whole run does)
+            anon-ids (var-get (resolve 'arbace.rust.front.collect/anon-ids))
+            mod-paths (map :path (vals mods))
+            ;; (alloc-check's owner, as bin/rust-front's file selection reads it: the longest module path prefixing the key's path)
+            owner-of (fn [^String p] (or (reduce (fn [best ^String mp] (if (and (str/starts-with? p (str mp "::")) (> (count mp) (count (or best "")))) mp best))
+                                                 nil mod-paths)
+                                         (some #{p} mod-paths)))
+            key-owners (when export-keys (set (keep #(owner-of (str "core::" (str/replace % "-" "::"))) export-keys)))
             ;; core's native interface so far (this run's modules, and the last run's: native-iface.edn)
             native-file (File. (str cache-dir (if *debug-assertions* "/native-iface.edn" "/native-iface-nodebug.edn")))
             ;; RF12-P2 (b): core's interface in one collection pass over the files (CORE_IFACE_FILES: a file listing others,
@@ -2098,7 +2118,7 @@
                                             :let [x (get by-path q)] :when x]
                                         (:file x))]
                             (distinct (concat extra files))))
-            _ (when-not (= "cache" (System/getenv "CORE_IFACE"))
+            _ (when-not (or (= "cache" (System/getenv "CORE_IFACE")) pass-cache)
                 (let [t0 (System/nanoTime)]
                   (doseq [f iface-files :let [m (get mods (.getCanonicalPath (File. ^String f)))] :when m]
                     (let [{:keys [native]} (binding [*collect-only* true] (run-module m (if (:vendored m) @vtable table) (with-native-names (if (:vendored m) @vnames names) @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
@@ -2109,7 +2129,7 @@
             ;; collected in every run, before any body: the crate-private items the 37 modules name (IndexRange's methods,
             ;; try_process, NeverShortCircuit, the unicode tables, ...)
             extra-list (or (System/getenv "CORE_IFACE_EXTRA") "test/rust/front/core-iface-extra.txt")
-            _ (when (and (seq extra-list) (.exists (File. ^String extra-list)))
+            _ (when (and (seq extra-list) (.exists (File. ^String extra-list)) (not pass-cache))
                 (let [t0 (System/nanoTime)
                       fs (for [x (str/split-lines (slurp extra-list)) :let [x (str/trim x)] :when (and (seq x) (not (str/starts-with? x "#")))]
                            (str lib-dir "/core/src/" x))]
@@ -2121,9 +2141,23 @@
                   (println (format "core-check: the extra interface files (%d): %d functions, %d ADTs, %d traits, %d impls (%d s)" (count fs)
                                    (count (:fns @native-all)) (count (:adts @native-all)) (count (:traits @native-all)) (count (:impls @native-all))
                                    (quot (- (System/nanoTime) t0) 1000000000)))))]
+        (when pass-cache
+          (reset! native-all (:iface pass-cache))
+          (reset! anon-ids (:iface-anon pass-cache))
+          (println (format "core-check: the interface passes from the pass cache %s: %d functions, %d ADTs, %d traits, %d impls"
+                           pass-cache-file (count (:fns @native-all)) (count (:adts @native-all)) (count (:traits @native-all)) (count (:impls @native-all)))))
+        ;; (the interface passes' facts, for the pass cache this run writes)
+        (reset! iface-snap [@native-all @anon-ids])
         ;; CORE_IFACE_ONLY=1: the interface pass alone (its native-iface.edn for a later CORE_IFACE=cache run)
         (doseq [f (if (System/getenv "CORE_IFACE_ONLY") [] files) :let [m (get mods (.getCanonicalPath (File. ^String f)))
-                              si (with-native-iface si @native-all)]]
+                              ;; (a delay: a file the pass cache answers merges no interface)
+                              si (delay (with-native-iface si @native-all))]]
+          (if (and pass-cache m (not (contains? key-owners (:path m))) (contains? (:deltas pass-cache) (:file m)))
+            ;; queue 600g (board item 13): a file owning no export key builds no body: its facts the cache's
+            (let [{:keys [native anon]} (get (:deltas pass-cache) (:file m))]
+              (when native (swap! native-all #(merge-with merge % native)))
+              (reset! anon-ids anon)
+              (swap! deltas assoc (:file m) {:native native :anon anon}))
           (let [dump (System/getenv "CORE_DUMP")
                 on-body (fn [[[nm k] b err detail]]
                           (let [w (get oracle k) t (when b (print-text b))
@@ -2152,15 +2186,27 @@
                 ;; tables, the unicode tables, grisu's CACHED_POW10)
                 {:keys [stages bodies native]} (binding [*only-key?* (or *only-key?* export-keys)
                                                          build/*static-bytes-deferred* (boolean export-keys)]
-                                                 (run-module m (if (:vendored m) @vtable table) (with-native-names (if (:vendored m) @vnames names) @native-all) std-file (with-native-std std @native-all) si lib-dir on-body))
+                                                 (run-module m (if (:vendored m) @vtable table) (with-native-names (if (:vendored m) @vnames names) @native-all) std-file (with-native-std std @native-all) @si lib-dir on-body))
                 _ (when native (swap! native-all #(merge-with merge % native)))
+                _ (when m (swap! deltas assoc (:file m) {:native native :anon @anon-ids}))
                 rows bodies
                 fr (frequencies (map first rows))]
             (swap! totals #(merge-with + % fr))
             (println (format "core-check: %s stages %s bodies %d %s" (:path m) (pr-str stages) (count bodies) (pr-str fr)))
             (flush)
             (when verbose (doseq [r rows :when (not= :equal (first r))] (println "  " (pr-str r))))
-            (println "  refusals:" (pr-str (frequencies (for [r rows :when (= :refused (first r))] (nth r 2)))))))
+            (println "  refusals:" (pr-str (frequencies (for [r rows :when (= :refused (first r))] (nth r 2))))))))
+        ;; queue 600g (board item 13): the pass cache written by a run that made it (every file's body-pass facts), through a
+        ;; temporary name, if it reads back equal
+        (when (and pass-cache-file (not pass-cache) (not (System/getenv "CORE_IFACE_ONLY")) (not= "cache" (System/getenv "CORE_IFACE")))
+          (try (let [c {:iface (first @iface-snap) :iface-anon (second @iface-snap) :deltas @deltas}
+                     txt (binding [*print-length* nil *print-level* nil *print-meta* false] (pr-str c))
+                     tmp (File. (str pass-cache-file ".tmp"))]
+                 (if (= c (read-string txt))
+                   (do (spit tmp txt) (.renameTo tmp (File. ^String pass-cache-file))
+                       (println "core-check: the pass cache kept," pass-cache-file (count txt) "characters," (count @deltas) "files"))
+                   (println "core-check: the pass cache does not read back equal: not kept")))
+               (catch Throwable e (println "core-check: the pass cache not kept:" (.getMessage e)))))
         ;; queue 600 (for 600c): the export keys no module file's run reached at all (no body of that key in the module files)
         (when export-keys
           (doseq [k (sort (remove @reached export-keys))]
