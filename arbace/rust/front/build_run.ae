@@ -2138,6 +2138,29 @@
 (defn- concrete-args? [as]
   (not-any? #(and (vector? %) (#{:param :infer :proj :ext-opaque} (first %))) (tree-seq coll? seq as)))
 
+(def ^:dynamic *program-consts*
+  "queue 600c (board item 7): within a run's native plan, the program's own `const` items' built bodies by their local def id
+  (an impl of a library trait in the program: concat_swizzle's `Self::INDEX` of `<main::Impl as Swizzle<4>>`), else nil"
+  nil)
+
+(defn- eval-program-const
+  "queue 600c (board item 7): the value of the program's own constant D' (*program-consts*, a non-generic one) as CTFE evaluates
+  it: its built body evaluated by eval-promoted, size_of and align_of by mono's layout: `(scalar BITS SIZE)` for a scalar, with
+  INDIRECT? `(indirect-bytes HEX ALIGN)` for a memory value (an array: Swizzle's INDEX), else nil"
+  [d' as' indirect?]
+  (when-let [b (and *program-consts* (empty? as') (get *program-consts* d'))]
+    (try
+      (let [lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
+            r (binding [*arg-values* nil *const-call* nil] (eval-promoted b nil nil nil nil nil lay (fn [_ _ _] nil) true))
+            bs (:bytes r)
+            l (try (lay (:ret b)) (catch Throwable _ nil))]
+        (cond (and (vector? bs) (seq bs) (empty? (:relocs r)) (scalar-kind (:ret b))) (list 'scalar (bytes->int bs) (count bs))
+              (and indirect? (vector? bs) (empty? (:relocs r)) l (= (count bs) (:size l)))
+              (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l))))
+      (catch Throwable e
+        (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-program-const:" d' (.getMessage e))))
+        nil))))
+
 (defn- eval-assoc-const
   "queue 600c: a library trait's associated constant D at ARGS (`<f64 as core::num::imp::traits::Float>::BITS`, integer_decode's
   and dec2flt's at an instance) as CTFE evaluates it: resolved by *resolve-const* (resolve_associated_item) to the impl's
@@ -2162,9 +2185,11 @@
             (do
               (when (and *inline-const-wanted* (not (get (const-bodies) d')))
                 (swap! *inline-const-wanted* conj [d' []]))
-              (if (= d' d)
-                (eval-local-const d seen indirect? as)
-                (eval-local-const d' seen indirect? as')))))
+              (cond
+                (= d' d) (eval-local-const d seen indirect? as)
+                ;; (queue 600c, board item 7: the program's own impl's constant, a local def id: its built body)
+                (number? d') (eval-program-const d' as' indirect?)
+                :else (eval-local-const d' seen indirect? as')))))
         ;; queue 600g: an inherent impl's constant (`RawVec::<T, A>::MIN_NON_ZERO_CAP`, THIR's NamedConst at the impl's
         ;; arguments, its :nc), which no trait resolves: its own body evaluated at those arguments (spec_from_iter_nested's
         ;; `cmp::max(RawVec::<T>::MIN_NON_ZERO_CAP, ..)` at Box<dyn FnOnce()>, ParsedSym, Component)
@@ -3696,6 +3721,9 @@
                                          *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
                                          *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
+                                         ;; queue 600c (board item 7): the program's own constants a library constant resolves to
+                                         *program-consts* (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))]
+                                                                     [(:id (:def b)) b]))
                                          ;; queue 464: the program's closures as the instances' arguments, written and laid out
                                          build/*closure-form* closure-form
                                          mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
