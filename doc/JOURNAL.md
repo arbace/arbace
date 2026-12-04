@@ -30549,3 +30549,18 @@ atomics and console-null pass; console-tty fails: `JdkConsoleImpl was refused by
 4bd6aaa95, and throws when called, so the javac-clean read of `jdk/` did not show it): `java.io.IOError` was not among the added sources. Added to `added-sources` (60cd100a8, the commit
 "jrt: java.io.IOError in the world") and `bin/jrt-convert update` run again (1733 s; 1 forms file changed, java/io.ae, 1 added, java/io/IOError.ae; provenance-check passes). The
 `--build-program --check` of the same run was killed by the lock for passing its cap (15 GiB, 125% of 12): declared 24 GiB now. A rebuild and the checks follow.
+
+## 2026-12-04 — jrt-1203: the build and the checks on it (A29, A33-A36, Console, IBM-Thai, IOError)
+
+`.tmp/run/step4b.sh` finished at 18:10:13Z, exit 0, on jrt-1203 at 304bb1a66 (jdk/ with java.io.IOError; the journal commits after it change no code). Started 12:21:49Z
+when round 4's j2g line appeared in junitg1-4/steps.txt (the 33 GiB ticket waited its turn in the heavy lock).
+- `bin/arbace-go --build`: exit 0. Stage times: j2g 247 s and build-go 1565 s (the first build of the namespaces), then the program's j2g 1962 s and build-go 601 s; target/arbace-go
+  5.8 GB in the worktree.
+- `bin/arbace-go --build-program --check spi-legacy file-lock` (24 GiB declared; the first attempt at 12 GiB was killed by the lock at its 15 GiB cap): 2 of 2 pass,
+  main output as the committed expected outputs. spi-legacy: j2g 1952 s, build-go 883 s, built in 2845 s; file-lock: j2g 1679 s, build-go 571 s, built in 2259 s (A23-A25's fixtures, no change to
+  their expected outputs needed).
+- `test/jrt/g4/check` on the new executable: 8 of 8 pass: scan-jars (A29, the jar-scanning of a real jar and a generated one), daemons (A33), file-store (A34), binder (A35: generic
+  signatures, final-field writes, Unsafe.allocateInstance by the translated classes), charsets (A36, with the IBM-Thai block), atomics (the AtomicReference update family, A28's neighbour),
+  console-null and console-tty (java.io.Console; the first run of the check had console-tty failing on the missing IOError, fixed by 60cd100a8 and 304bb1a66). Each 5 to 6 s.
+  The Go test (jrt package, amd64 and arm64 under qemu-user) passed on 12-03, with the arm64 TestHostFileLock skip as designed; `bin/jrt-convert verify` was not run (the coordinator's
+  decision: the update compared all forms with the committed ones, the night gate's --full verifies with a current tool).
