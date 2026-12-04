@@ -762,6 +762,24 @@
                              iv (when fd
                                   (case fd
                                     "core::ub_checks::check_language_ub" (when (empty? cargs) {:bytes [0] :align 1})
+                                    ;; queue 600c (board 600c-5): a SIMD vector of one value in every lane (stdarch's `Simd::splat`,
+                                    ;; `Simd::<i8, 16>::ZERO = Self::splat(T::ZERO)`): the value's bytes repeated over the vector's
+                                    ;; size, its layout's alignment
+                                    ;; queue 600c (board 600c-5): `mem::zeroed::<T>()` as CTFE gives it, T's size of zero bytes at
+                                    ;; its alignment (assert_zero_valid holds where the program compiled; the MaybeUninit::zeroed
+                                    ;; and write_bytes it is made of not evaluated one by one): stdarch's `const { mem::zeroed() }`,
+                                    ;; SimdElement's `ZERO`
+                                    "core::mem::zeroed"
+                                    (when (and layout-of (empty? cargs))
+                                      (let [l (layout-or-nil (local-ty (loc-of dest)))]
+                                        (when (and l (integer? (:size l)))
+                                          {:bytes (vec (repeat (:size l) 0)) :align (:align l)})))
+                                    "core::intrinsics::simd::simd_splat"
+                                    (when (and layout-of (= 1 (count cargs)))
+                                      (let [v (operand (first cargs)) l (layout-or-nil (local-ty (loc-of dest)))
+                                            n (count (:bytes v))]
+                                        (when (and l (pos? n) (empty? (:relocs v)) (integer? (:size l)) (zero? (mod (long (:size l)) n)))
+                                          {:bytes (vec (take (:size l) (cycle (:bytes v)))) :align (:align l)})))
                                     "core::intrinsics::ctpop"
                                     (when (= 1 (count cargs))
                                       (let [v (operand (first cargs))]
@@ -1881,7 +1899,9 @@
         ;; (queue 566 (C6 L1): and the export's own entries of constants, keyed like a body (another module's constant a body
         ;; names by its path: FULL_BACKTRACE_DEFAULT, READ_LIMIT), under the bodies' :consts)
         (let [cs (reduce (fn [acc e] (merge acc (:consts e)))
-                         (into {} (for [[d e] m :when (and (string? d) (#{:const :static :static-mut} (:kind (:body e))))] [d (:body e)]))
+                         ;; (queue 600c, board 600c-5: and an inline const's, `ITEM::{constant#N}`, :anon-const, by native-core-map's
+                         ;; own def path for it: stdarch's `_mm_setzero_si128`'s `const { unsafe { mem::zeroed() } }`)
+                         (into {} (for [[d e] m :when (and (string? d) (#{:const :static :static-mut :anon-const} (:kind (:body e))))] [d (:body e)]))
                          (vals m))]
           (swap! const-bodies-cache assoc (System/identityHashCode m) cs)
           cs))))
@@ -1931,7 +1951,8 @@
             ;; immutable allocation, `(indirect-bytes HEX ALIGN)` as sized-const-eval's LAYOUT, not a scalar)
             l (when (and indirect? (vector? bs) (seq bs)) (try (lay (:ret b)) (catch Throwable _ nil)))]
         (cond
-          (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory)} (first (:abi l))) (= (count bs) (:size l)))
+          ;; (queue 600c, board 600c-5: a SIMD vector's too, its bytes not a scalar's: `__m128i`'s zeroed, rustc's Indirect value)
+          (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory) :vector (quote vector)} (first (:abi l))) (= (count bs) (:size l)))
           (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l))
           (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
           (list 'scalar (bytes->int bs) (count bs))
@@ -2200,6 +2221,10 @@
                                                       d)))
                  ;; queue 462: another constant of the library's own, by its exported body
                  val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{} true)))
+                 ;; queue 600c (board 600c-5): an inline const of a non-generic item (:nc [nil []], reprint's :inline-def its
+                 ;; `ITEM::{constant#N}`), by its exported body: stdarch's `_mm_setzero_si128`'s and `_mm_undefined_si128`'s
+                 ;; `const { unsafe { mem::zeroed() } }`, rustc's `(indirect-bytes 00.. 16)`
+                 val (or val (when-let [idf (and (nil? d) (empty? args) (:inline-def (meta v)))] (eval-local-const idf #{} true)))
                  ;; queue 600c: an associated constant of a generic impl whose body names none of its parameters (escape's
                  ;; `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START: u8 = 128`): its value whatever the arguments
                  val (or val (when (and (nil? nm) (seq args) (string? d)
