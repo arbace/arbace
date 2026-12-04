@@ -446,6 +446,8 @@ lib_export() {
     libc) m=$work/std/deps/$c-modules.edn ;;
     # (and panic_abort, its pass read only when DEPS_BACKTRACE names it)
     panic_abort) m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-panic_abort} ;;
+    # (queue 600, Decision 600-11 (b): panic_unwind likewise, the panic runtime std links)
+    panic_unwind) m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-panic_unwind} ;;
     *) echo "lib-export: alloc, std, hashbrown, libc or a backtrace crate, not '$c'" >&2; return 2 ;;
   esac
   fd=$(records_front) || return 1
