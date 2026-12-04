@@ -27969,3 +27969,24 @@ crates (rustc_demangle 93, adler2 8, memchr 6, miniz_oxide 65, object 112, gimli
 (129 bodies): every body equal once the reader's `^{:line :column}` metadata is stripped, but one, backtrace_rs' elf
 debug_path_exists, whose static DEBUG_PATH_EXISTS (an AtomicU8's `new(0)`) is now its byte `00` where it was deferred: the
 coroutines' de5937d74 (an atomic integer's new(LIT) as a static's value), explained. No other change.
+
+## 2026-12-04 — slice 42e: the three std differs and threads.rs' refusal (queue 600e, VM)
+
+Branch 600e-42: the main line's 170fbfbd9 with 600-s27-premerge 111cd4cde merged (dc5975fbc; the one conflict doc/JOURNAL.md,
+rebuilt by heading). One rsi-build --native-lib of threads and vectors (lib-unit's exports the main line's, lu-40b), RF_PACK_DUMP
+for the two MIR texts side by side.
+- catch_unwind's `fn(*mut Data)` local where rustc has `unsafe fn(..)`: std's export reads core::intrinsics::catch_unwind's
+  signature from the oracle pack rust-front-std's std-iface.edn, whose structural type `(fnptr [INS] OUT)` (tools/rsdump
+  front.rs, and core_check.ae's ty->sty for the native interfaces) carries no safety or ABI, so collect.ae's sty->ty reads a safe
+  Rust fn pointer and the reified do_call is coerced to it. Not fixed here: the helper's sty and the record must carry the
+  safety (a native-only draft, `.tmp/q600e/patches/42e-fnptr-safety.patch`, cannot reach this row). lib-unit's IR judge cannot
+  see fn-pointer safety (the IR has none).
+- Mutex::<T>::new, 9 blocks against 7: ours kept unwind drops of the futex Mutex and the poison Flag, Atomic<u32> and
+  Atomic<bool>, whose field `UnsafeCell<<T as AtomicPrimitive>::Storage>` never normalized (std's interface holds no
+  AtomicPrimitive impl: core's impl_atomic_primitive!), so needs-drop? took it as needing drop. `arbace/rust/front/build.ae`
+  (448c50831): core's Atomic<T> never needs drop; re-exported, the body drops only `t`.
+- hash_map Keys::next, 5 locals against 4: the capture-less closure of `map(|(k, _)| k)` kept as a local where rustc's RemoveZsts
+  makes it the call's constant. `arbace/rust/front/build_run.ae` (d08c291c0): generic-zst? takes a library closure whose upvars
+  are all generic ZSTs.
+- threads.rs: own on this base (tlsrefs 4/4); the refusal "a thread-local static without its symbol" was the host's census on
+  an older tree. vectors.rs went to the pack: rsi's lowering refused an unknown global, drop_glue::<Cloned<Keys<..>>>.
