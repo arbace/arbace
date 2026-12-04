@@ -3110,8 +3110,25 @@
                                         :when (and (vector? t) (= :ref (first t)) (not (nth t 2)) (or (nil? cl) (contains? cl i))
                                                    (try (pure? (nth t 3)) (catch Throwable _ false)))]
                                     i))))
+            ;; (queue 600g, 47g: UnreachableEnumBranching on a field place's discriminant too, as o0-instance-normalize binds
+            ;; it: the field's type by our instance's field projections' :tc, its inhabited variants by the run's layout;
+            ;; SpecFromIterNested's `size_hint().1`, `switchInt(discriminant((_3.1: Option<usize>)))`)
+            ftcs (into {} (for [x (tree-seq coll? seq (:blocks ours))
+                                :when (and (seq? x) (= 'field (first x)) (:tc (meta (nth x 2 nil))))]
+                            [(norm (nth x 2)) (:tc (meta (nth x 2)))]))
+            spv (when (and *type-layout* (seq ftcs))
+                  (fn [tyf]
+                    (let [t (get ftcs tyf)
+                          lf (when (vector? t) (try (*type-layout* t) (catch Throwable _ nil))) ds (:discrs lf) vs (:variants lf)]
+                      (when (and (seq ds) (seq? vs))
+                        (case (first vs)
+                          single (let [i (second vs)] #{(nth ds i i)})
+                          empty #{}
+                          multiple (set (keep-indexed (fn [i v] (when-not (:uninhabited v) (nth ds i))) (:variants (second vs))))
+                          nil)))))
             [no ko] (binding [*freeze-ty?* fz? *switch-variants* sv? *fold-mono-const* true
-                              *prim-clone-locals* (or pcl *prim-clone-locals*)]
+                              *prim-clone-locals* (or pcl *prim-clone-locals*)
+                              *switch-place-variants* (or spv *switch-place-variants*)]
                       (o0-normalize po true (:zst-locals ours)))
             [nr _] (binding [*freeze-ty?* fz? *switch-variants* sv? *fold-mono-const* true] (o0-normalize pr))
             _ (when-let [d (System/getenv "RF_PACK_DUMP")]
