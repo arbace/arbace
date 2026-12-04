@@ -862,5 +862,62 @@
                '[(scalar 128 1) (scalar 4294967291 4)])
         (check "524 control: a constant that is not an integer literal stays unevaluated"
                (binding [mono/*lib-dir* dir] (if-let [v (mono/src-const-value "const core::S")] [:equal v] [:differs])) :differs)))
+    ;; queue 600-14 (C): native-core-plan's closure enters a callee by rustc's partitioning (closure-callee?), mono's own
+    ;; mir-available? and cross-crate-inlinable? over attributes, kinds and generics given here: a function neither generic nor
+    ;; cross-crate-inlinable whose body the native map has (lib-unit's export of panic_fmt) is not entered, its call external
+    ;; (std's symbol); the controls, a generic callee and an #[inline] one, are still entered
+    (let [attrs {"core::panicking::panic_fmt" #{"inline(never)" "cold" "track_caller"}
+                 "alloc::raw_vec::handle_error" #{"inline(never)" "cold"}
+                 "alloc::vec::{impl#1}::push" #{}
+                 "core::num::{impl#11}::unchecked_sub" #{"inline(always)" "track_caller"}
+                 "core::fmt::{impl#12}::debug_list" #{}
+                 "core::str::pattern::{impl#0}::utf8_size" #{}
+                 "core::panicking::assert_failed" #{"inline(never)" "cold" "track_caller"}
+                 "core::slice::sort::stable::driftsort_main" #{"inline(never)"}}
+          generic #{"alloc::vec::{impl#1}::push" "core::panicking::assert_failed" "core::slice::sort::stable::driftsort_main"}
+          kinds (fn [d] (cond (= d "std::thread::{closure#0}") "Closure" (contains? attrs d) (if (re-find #"\{impl#" d) "AssocFn" "Fn") :else ""))
+          enter (fn [d native? recorded & [up]]
+                  (with-redefs [mono/attrs-of (fn [d] {:names (get attrs d #{}) :known (contains? attrs d)})
+                                mono/def-kind kinds
+                                mono/generic-def? (fn [d] (contains? generic d))
+                                mono/foreign-link-name (fn [_] nil)]
+                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)) up)))
+          ;; core's instance of assert_failed::<Option<usize>, Option<usize>>, as std's IR exports it (threads' ExactSizeIterator::len)
+          af-sym "_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_"]
+      (check "600-14 (C): panic_fmt (non-generic, inline(never)) with a native body: not entered, an external call"
+             (enter "core::panicking::panic_fmt" true #{}) false)
+      (check "600-14 (C): an inherent method without #[inline] (Formatter::debug_list) with a native body: not entered"
+             (enter "core::fmt::{impl#12}::debug_list" true #{}) false)
+      (check "600-14 (C): alloc's handle_error with a native body: not entered" (enter "alloc::raw_vec::handle_error" true #{}) false)
+      (check "600-14 (C) control: a generic callee (Vec::push) with a native body: entered" (enter "alloc::vec::{impl#1}::push" true #{}) true)
+      (check "600-14 (C) control: an #[inline(always)] non-generic callee (unchecked_sub) with a native body: entered"
+             (enter "core::num::{impl#11}::unchecked_sub" true #{}) true)
+      (check "600-14 (C) control: a non-inline callee the record has an instance of (rustc codegened it in the program): entered"
+             (enter "core::str::pattern::{impl#0}::utf8_size" true #{"core::str::pattern::{impl#0}::utf8_size"}) true)
+      (check "600-14 (C) control: a closure with a native body: entered" (enter "std::thread::{closure#0}" true #{}) true)
+      (check "600-14 (C) control: a native callee of a kind mono does not know: entered, as before" (enter "std::x::private_fn" true #{}) true)
+      (check "600-14 (C): without a native body, as before: panic_fmt external, Vec::push entered (then refused: no native body)"
+             [(enter "core::panicking::panic_fmt" false #{}) (enter "alloc::vec::{impl#1}::push" false #{})] [false true])
+      ;; extended (the coordinator's, 2026-12-04): a generic instance an upstream crate exports (*upstream-of*'s symbol) is that
+      ;; crate's, an external call, as rustc's upstream_monomorphization has it
+      (check "600-14 (C'): assert_failed::<Option<usize>, Option<usize>> exported by core, with a native body: not entered"
+             (enter "core::panicking::assert_failed" true #{} af-sym) false)
+      (check "600-14 (C'): the same without a native body: external (before: entered, then refused for want of a native body)"
+             (enter "core::panicking::assert_failed" false #{} af-sym) false)
+      (check "600-14 (C') control: a generic inline(never) callee no upstream crate exports at its arguments: entered"
+             [(enter "core::panicking::assert_failed" true #{} nil) (enter "core::slice::sort::stable::driftsort_main" true #{} nil)] [true true])
+      (check "600-14 (C') control: an exported instance whose def the record has an instance of (codegened in the program): entered"
+             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4test") true))
+    ;; queue 600-14 (d), the VM's 42e draft: a fn pointer's safety and ABI in the structural type, as tools/rsdump's sty writes it
+    ;; (`(fnptr INS OUT {:safety :unsafe :abi "C"})`), read by collect's sty->ty and written back by core-check's ty->sty; a safe
+    ;; Rust-ABI pointer without the map, as before
+    (let [u '(fnptr [(ptr true (prim "u8"))] (tuple []) {:safety :unsafe})
+          x '(fnptr [(ptr true (prim "u8"))] (tuple []) {:safety :unsafe :abi "C"})
+          p '(fnptr [(ptr true (prim "u8"))] (tuple []))
+          rt (fn [s] (try (cc/ty->sty (c/sty->ty s) identity) (catch Throwable e [:threw (.getMessage e)])))]
+      (check "600-14 (d): an unsafe fn pointer's sty read and written back" (rt u) u)
+      (check "600-14 (d): an unsafe extern \"C\" fn pointer's sty read and written back" (rt x) x)
+      (check "600-14 (d) control: a safe Rust-ABI fn pointer, no map" (rt p) p)
+      (check "600-14 (d): the unsafe pointer's type printed as rustc's MIR does" (try (c/print-ty (c/sty->ty u)) (catch Throwable e (.getMessage e))) "unsafe fn(*mut u8)"))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))
