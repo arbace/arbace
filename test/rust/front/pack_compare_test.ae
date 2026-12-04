@@ -850,15 +850,19 @@
                  "alloc::vec::{impl#1}::push" #{}
                  "core::num::{impl#11}::unchecked_sub" #{"inline(always)" "track_caller"}
                  "core::fmt::{impl#12}::debug_list" #{}
-                 "core::str::pattern::{impl#0}::utf8_size" #{}}
-          generic #{"alloc::vec::{impl#1}::push"}
+                 "core::str::pattern::{impl#0}::utf8_size" #{}
+                 "core::panicking::assert_failed" #{"inline(never)" "cold" "track_caller"}
+                 "core::slice::sort::stable::driftsort_main" #{"inline(never)"}}
+          generic #{"alloc::vec::{impl#1}::push" "core::panicking::assert_failed" "core::slice::sort::stable::driftsort_main"}
           kinds (fn [d] (cond (= d "std::thread::{closure#0}") "Closure" (contains? attrs d) (if (re-find #"\{impl#" d) "AssocFn" "Fn") :else ""))
-          enter (fn [d native? recorded]
+          enter (fn [d native? recorded & [up]]
                   (with-redefs [mono/attrs-of (fn [d] {:names (get attrs d #{}) :known (contains? attrs d)})
                                 mono/def-kind kinds
                                 mono/generic-def? (fn [d] (contains? generic d))
                                 mono/foreign-link-name (fn [_] nil)]
-                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)))))]
+                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)) up)))
+          ;; core's instance of assert_failed::<Option<usize>, Option<usize>>, as std's IR exports it (threads' ExactSizeIterator::len)
+          af-sym "_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_"]
       (check "600-14 (C): panic_fmt (non-generic, inline(never)) with a native body: not entered, an external call"
              (enter "core::panicking::panic_fmt" true #{}) false)
       (check "600-14 (C): an inherent method without #[inline] (Formatter::debug_list) with a native body: not entered"
@@ -872,6 +876,16 @@
       (check "600-14 (C) control: a closure with a native body: entered" (enter "std::thread::{closure#0}" true #{}) true)
       (check "600-14 (C) control: a native callee of a kind mono does not know: entered, as before" (enter "std::x::private_fn" true #{}) true)
       (check "600-14 (C): without a native body, as before: panic_fmt external, Vec::push entered (then refused: no native body)"
-             [(enter "core::panicking::panic_fmt" false #{}) (enter "alloc::vec::{impl#1}::push" false #{})] [false true]))
+             [(enter "core::panicking::panic_fmt" false #{}) (enter "alloc::vec::{impl#1}::push" false #{})] [false true])
+      ;; extended (the coordinator's, 2026-12-04): a generic instance an upstream crate exports (*upstream-of*'s symbol) is that
+      ;; crate's, an external call, as rustc's upstream_monomorphization has it
+      (check "600-14 (C'): assert_failed::<Option<usize>, Option<usize>> exported by core, with a native body: not entered"
+             (enter "core::panicking::assert_failed" true #{} af-sym) false)
+      (check "600-14 (C'): the same without a native body: external (before: entered, then refused for want of a native body)"
+             (enter "core::panicking::assert_failed" false #{} af-sym) false)
+      (check "600-14 (C') control: a generic inline(never) callee no upstream crate exports at its arguments: entered"
+             [(enter "core::panicking::assert_failed" true #{} nil) (enter "core::slice::sort::stable::driftsort_main" true #{} nil)] [true true])
+      (check "600-14 (C') control: an exported instance whose def the record has an instance of (codegened in the program): entered"
+             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4test") true))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

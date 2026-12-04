@@ -27713,3 +27713,41 @@ rsdump the instances the samples' builds reach: not needed for the upstream-only
 sample; it stays open only for a generic callee that neither the record nor an upstream crate has. Recording def-level
 optimized MIR of std's crates: a new pack for bodies that rustc's partitioning keeps out of the sample anyway. Per instance
 only, as before: these bodies would stay the pack's whatever the VM fixes.
+
+## 2026-12-04 — Rust C2: an upstream crate's exported generic instance stays its symbol (600-14 (C) extended, the main host)
+
+The one generic refusal (C) left in threads.rs was `core::panicking::assert_failed` at [Option<usize>, Option<usize>]
+(ExactSizeIterator::len's assert_eq!, 4 census rows). It is `#[inline(never)]`, and std's IR exports core's instance
+(`_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_`), so rustc calls that symbol
+(Instance::upstream_monomorphization, which mono/upstream-symbol already computes for the program's facts) and the record holds no
+instance of it. The coordinator's decision: the same principle as (C), rustc's partitioning, extended.
+
+What changed (arbace/rust/front/build_run.ae): `*upstream-of*`, bound in native-run (`upstream-of-fn`: mono/upstream-symbol within
+mono's bindings of the program's crate, memoized; `RF_UPSTREAM_CALLS=0` unbinds it), gives the upstream symbol of a callee's
+instance. `closure-callee?` takes it: a callee whose instance an upstream crate exports is not entered, native body or not, unless
+the record has an instance of the def (rustc codegened it in the program). Its `upstream-call DEF ARGS (rustc's
+upstream_monomorphization: SYMBOL ...)` line names the symbol. The plan's self-check, `upstream-check: N of the record's M instances
+with generic arguments an upstream crate exports (must be 0)`, runs mono's rule over the program's own record instances.
+
+Self-checks: (1) in the run, threads: 0 of the record's 1,938 instances with generic arguments resolve upstream. (2) Over the 73
+records of rust-front-rsi, data only (.tmp/h/upcheck/upcheck.py in the worktree, scratch: each record Item instance of a generic
+library def with its symbol's instantiating crate replaced by core's, alloc's or std's root, as v0 writes it, a backref when the root
+occurs in the symbol, held to the std IR's exported defines): 1,387 of 9,095 such instances have an exported twin, all of
+`#[inline]` or plain generics (NonNull::cast, Arguments::new_display, ...), which upstream_monomorphization does not share without
+share-generics; none is `#[inline(never)]`, the rule's condition (a name check against rust-src's `#[inline(never)]` functions,
+whose two hits by name, Layout::new and Arguments::new, are `#[inline]`). With every std IR crate as upstream the same check finds
+driftsort_main and quicksort at String, `#[inline(never)]`, exported by the `test` crate, which is no upstream crate of a sample
+(std-crates-rsi.edn: core, alloc, std), and mono/upstream-symbol looks only at those. So no def needs leaving entered.
+
+Checked: pack-compare-test passes (191 cases), four new: assert_failed at those arguments exported by core, with and without a
+native body, not entered; the controls entered: a generic `#[inline(never)]` callee without an upstream export, and an exported
+instance whose def the record has an instance of.
+
+Measured: `rsi-build --native-lib threads` (.tmp/h/rb-c2) against rb-c (C alone, same exports): assert_failed's census rows 4 to 0;
+"no record's instance to judge" refusals 19 to 3 (only core::num::{impl#11}::unchecked_sub's, rustc's MIR inliner's: the Mac's
+line, an inliner gap); census rows 363 to 359; core roots native 1,345 to 1,349, from the pack 1,481 to 1,473; the one upstream
+instance call in threads is assert_failed's. The run: `bin/rsi check --front own` over threads on rb-c2's units, pass 1 of 1.
+
+Alternatives considered: (B) re-recording rsdump's instance_mir at those arguments: rustc never instantiates them in the sample, so
+a recorded instance would be a body the program does not have. Leaving the def entered and refused: the pack's body for an instance
+rustc links from core.
