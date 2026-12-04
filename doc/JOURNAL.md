@@ -28008,3 +28008,36 @@ for the two MIR texts side by side.
   are all generic ZSTs.
 - threads.rs: own on this base (tlsrefs 4/4); the refusal "a thread-local static without its symbol" was the host's census on
   an older tree. vectors.rs went to the pack: rsi's lowering refused an unknown global, drop_glue::<Cloned<Keys<..>>>.
+
+## 2026-12-04 — Rust C2: pack-compare leaves out a closure's span file and a scalar's :mono-const mark (the census's 11 `host-compare` rows, the main host)
+
+The host's pack census of 2026-12-03 (queue 600, the Mac's tasks/600-host-pack-census-1203/differs.tsv at 44f3b4c6d; the VM's
+Decision 600-11 of 2026-12-04 left these rows to the host) marked 11 of its 55 differing defs `host-compare`: pack-compare
+(`arbace.rust.front.build-run/pack-compare*`, the judge of a library body against the record's -O0 instance) reported a
+difference no run can show. Each row's first difference, looked up in the census run's mono files
+(`.tmp/h/rb-lib/{std,threads,panics}/*.mono.edn`):
+
+- 8 rows (alloc's btree navigate/ascend/push_internal_level/insert_entry, core's Filter::count's to_usize and Iterator::find's
+  check, std's begin_panic and MutexGuard::new): a closure aggregate's span, `(closure DEF ... nil "library/alloc/src/...:599:35:
+  599:46")` against the record's `"alloc/src/...:599:35: 599:46"`. The own tree's paths are relative to rust-src's root; the
+  record's are Cargo's trimmed paths (std.edn's TRIM_PATHS). A closure's span names its type in MIR's dumps and rustc's
+  diagnostics; nothing at the run reads it (type_name prints `{{closure}}`; caller locations come from :call-loc, already
+  trimmed by lib-loc-file).
+- 3 rows (Vec::len, SlicePartialEq::equal_same_length, Mask::resize): a scalar's `:mono-const` mark, `(scalar BITS SIZE
+  :mono-const)` against `(scalar BITS SIZE)` (600c's mark, ours alone; 384307168202282325N against 384307168202282325 is the
+  same value to Clojure's `=`).
+
+What changed: pack-compare* compares both sides through `fin`, which drops a scalar's trailing :mono-const and maps a closure's
+or coroutine's span file through lib-loc-file and a leading `library/`. It is applied to the prepared bodies for :equal and
+:equal-but-storage, and to the o0-normalized bodies after o0-normalize, never before it: o0-simplify-const-condition reads the
+mark to leave a mono constant's switch alone, as rustc's SimplifyConstCondition did on the generic MIR.
+
+Checked: `bin/rust-front pack-compare-test` passes, with five new cases: the span under `library/` and the marked scalar together
+:equal; a span under `/rustc/COMMIT/library/` :equal; and three controls that must differ (the span at another column, in
+another crate's tree `core/src/` against `alloc/src/`, a marked scalar of another value). Not yet measured: whether the 11
+bodies are now equal. Only their first difference is known, so a later difference may remain. The next census run of the samples
+will tell. Tonight's synthetic parts 1-3 (night-1204.sh) load this judge.
+
+Alternatives considered: (1) Writing the own tree's spans trimmed at lib-unit's export. That changes the exports' bytes and
+their keys, and the export files are the VM's slices' to change. (2) Dropping every string in a statement from the comparison.
+That would also hide a real difference, such as a string constant's text compared by its bytes.
