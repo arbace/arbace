@@ -3244,6 +3244,13 @@
                     (contains? seen [def args]) []
                     :else
                     (let [inst (core-instance e args)
+                          ;; queue 600 (rust-host-pack, the switch's negative control): RF_NATIVE_CONTROL=1 perturbs each native
+                          ;; instance's arithmetic (Add <-> Sub, as the run control does a program's), so that a perturbed root
+                          ;; the judge finds equal to the record's is a bug (`native-control` lines)
+                          inst (if (System/getenv "RF_NATIVE_CONTROL")
+                                 (let [b2 (walk #(case % "Add" "Sub" "Sub" "Add" "AddWithOverflow" "SubWithOverflow" "SubWithOverflow" "AddWithOverflow" %) (:body inst))]
+                                   (cond-> (assoc inst :body b2) (not= b2 (:body inst)) (assoc :perturbed true)))
+                                 inst)
                           ;; S4: a type the instance's forms cannot write (ty-form's `(other ..)`: a closure type; a trait object
                           ;; is `(dyn)` since queue n-rust-dyn, its casts' vtables the record's, and a projection is normalized at
                           ;; the instance by the run's solver, one left unnormalized `(other ":proj")`) stops it, the record's body
@@ -3335,6 +3342,8 @@
               (try (let [[root & extra] (close def (vec args) #{})
                          [k w drop?] (try (pack-compare (:body root) rec) (catch Throwable e [:differs (str "the compare: " (.getMessage e))]))]
                      (swap! lines conj (str (if inst? (str "pack-compare-" crate) "pack-compare") " " (name k) " " (:name rec) (when w (str " (" w ")"))))
+                     (when (:perturbed root)
+                       (swap! lines conj (str "native-control " (if (pack-equal? k) "PASSED (a bug)" "differs, as it must") " " (:name rec))))
                      (swap! pairs conj [root rec inst?])
                      ;; queue 443: an instance-judged body is taken only when it equals the record's instance (up to -O0's passes)
                      (when (and inst? (not (pack-equal? k)))
@@ -3539,8 +3548,11 @@
                                                   (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))] (:def b)))
                                                   ;; queue 443: the record's library bodies by their def's path (`alloc::raw_vec::{impl#0}::new`)
                                                   (update-vals (group-by :path (for [b rec-bodies :when (and (str/starts-with? (str (:instance b)) "Item(") (not (str/starts-with? (str (:def-id b)) "DefId(0:")))
-                                                                        :let [[_ c p] (re-find #"~ ([a-z_]+)\[[0-9a-f]+\]::(.*)\)$" (str (:def-id b)))]
-                                                                        :when (#{"core" "alloc" "std" "hashbrown"} c)]
+                                                                        :let [[_ c p] (re-find #"~ ([a-z0-9_]+)\[[0-9a-f]+\]::(.*)\)$" (str (:def-id b)))]
+                                                                        ;; (queue 600, rust-host-pack: every library crate's, so that
+                                                                        ;; lib-unit's exports of std's closure, gimli, object, libc and the
+                                                                        ;; rest, are judged at the instance as alloc's and std's are)
+                                                                        :when c]
                                                                     {:path (str c "::" p) :body b}))
                                                                #(mapv :body %)))))
                     core-insts (when core-plan
