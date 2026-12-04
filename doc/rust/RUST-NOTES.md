@@ -1780,3 +1780,131 @@ copied from another worktree names that worktree's sources; the stages removed, 
 needs its stages removed.
 
 Not run: the record, the AOT level, the gate.
+
+## C6: the runtime's IR assembled from lib-unit (2026-12-03/04, branch `rust-host-c6`)
+
+Queue 600-7 (the VM's answer of 2026-12-03: C6's assembly is the host's): std's runtime IR, what rsi's ci leg lowers and links in
+place of `test/rust/runtime/ir.sha256`'s build, made from lib-unit's own outputs, with rustc's IR kept only for the rows not yet
+equal. Base 600-rust-l2-whole-closure bc044c6eb; worktree `.tmp/worktrees/rust-host-c6`, its scripts and logs in `.tmp/c6/`
+(`pipe.sh` lib-unit's phases, `chain4.sh` build, compare and own under the lock, `check-fake*.sh` and `own-chain2.sh` the checks).
+
+**The verb.** `bin/rsi std-assemble OUT [--own DIR] [--cases samples[,synthetic]] [--no-builtins]` (`arbace.rust.front.assemble`).
+Its inputs are `bin/rust-front lib-unit own`'s tree (std's pinned IR with every define lib-unit's compares judged equal spliced
+in, and `own.tsv`), the compares' logs (`CRATE-compare.log`), the own files (`CRATE-own.edn`), std's pinned IR (`std_ir_dir`), and
+the cases' IR from the packs `test/rust/ir/CORPUS.tar.xz`, checked at their pins. The cases' undefined symbols are the roots.
+- It keeps, unit by unit, only what the cases' closure reaches. That is lib-unit's closure (calls, vtables and constants alike;
+  a private or internal symbol is its unit's own): the reached defines and globals, the declares and comdats they name, and the
+  unit's header, types, attribute groups and metadata as they are.
+- A define is own where lib-unit spliced it and rustc's otherwise. Its status is the compare's verdict: differs, refused,
+  no-symbol, splice-fallback (judged equal, not spliced), or not-built (no compare row; why: lib-unit builds no CRATE, keyed
+  with no compare row, no key, or a generic instance no L2 row reached). Decision 600-8's `equal-fold` counts as equal: own,
+  never a claim.
+- A global is own when our modules made its content (named globals by name, anonymous constants by content).
+- compiler_builtins is copied whole (no closure reaches it; ci links it as the lowered C's libgcc).
+- It writes `ir/`, `own.tsv`, `base.sha256` and `ir.sha256` (so `bin/rsi check --std own` takes the tree, `RSI_STD_OWN_DIR`),
+  plus `rows.tsv` (every row of the closure), `summary.tsv` (by crate), `cases.tsv` (each case's closure and its rustc rows by
+  crate) and `claims.tsv`. The claims are the rustc rows, one a line under the header `crate unit symbol status why path`. The
+  committed copy is `test/rust/runtime/own-claims.tsv`, and the rows go to the VM through queue 600's notes (the VM files them).
+- No rustc, Cargo or clang runs.
+
+**The checks** (`check.txt`; the verb fails on any):
+- Each assembled unit is read back by repr/llvm, and its defines' normal forms are the own tree's (a dangling row's: the
+  pinned IR's).
+- The tree's undefined symbols are among the whole own tree's (no row the closure needs was dropped). Control: a define another
+  unit names is dropped and must be found.
+- No unit names a symbol it neither defines nor declares. Control: a name added to one define must be found.
+- Every root of the cases that the whole tree defines is defined. Control: one root is taken out and must be found missing.
+
+**Three closure bugs, found by behaviour** (each a commit with its control):
+1. **The panic runtime** (2075f7ac5). panic_abort and panic_unwind both define the `__rustc` items `__rust_start_panic` and
+   `__rust_panic_cleanup` under one symbol. lib-unit's global index takes the first unit in the tree's order, panic_abort's. std
+   links panic_unwind (std.edn's panic-unwind feature, rustc's `-C panic=unwind`), so the closure now resolves those symbols to
+   panic_unwind's define. Run 1 of the trimmed pinned tree passed 1 of 6 samples; after the fix, 3 of 6 (intrinsics, panics,
+   unwind).
+2. **External globals** (228cf6b05). lib-unit's `scan-unit` takes `@G = external thread_local global T` (any external or
+   extern_weak global declaration) for a definition, so the global index could resolve a thread-local to a unit that only
+   declares it, and `program-roots` dropped a declared global from a case's roots. The assembly scans with `scan-defined`: such
+   a line is a declare, and a root when a case names it. std.rs, threads.rs and vectors.rs faulted before the fix.
+3. **Dangling own rows** (82da0fa0b). In two own rows, lib-unit's splice of an inlined body names a static the unit neither
+   defines nor declares. runtime-build refused both units ("lower: unknown global"). Our codegen named the static from the
+   instantiating crate's root:
+   - object's `memchr::memchr::memchr_raw` instance names `..Cs..6object4arch6x86_646memchr10memchr_raw2FN`, where rustc's
+     symbol is memchr's, `_RNvNvNtNtNtCsa0i9X4ULBdE_6memchr..memchr_raw2FN`, with FN under the fn's value (Nv) parent;
+   - rustc_demangle's `core::unicode::unicode_data::white_space::lookup` names WHITESPACE_MAP under rustc_demangle's root, not
+     core's.
+
+   lib-unit own's check (equal up to names) and the assembly's undefined-symbol check (the whole own tree has the same name)
+   did not see it. Such a row now takes rustc's define from the pinned IR (status `dangling`, a claim). Its body's callees join
+   the closure: 76 of memchr's rows.
+
+ci's signal handler (`go/arbace/ci/prog.ae`'s Handler) passes no siginfo. Any fault in a run shows as std's stack_overflow
+handler faulting at 0x10 (libc's `siginfo_t::si_addr` read through a null pointer), whatever the real fault was. Findings for the
+VM, not fixed here: (a) scan-unit's external globals in lib_unit.ae (own-std's closure counts move with it), (b) the Handler,
+(c) the instance's static mangled under the instantiating crate.
+
+**The trimmed pinned tree** (`--own` a copy of the pinned IR with every row rustc's, the samples' closure). It has 10,290
+defines, 3,490 globals and 57 units written, plus compiler_builtins' 2,145 defines; 19,249 defines were dropped. After the three
+fixes it passes **6 of 6 samples in eval** (`bin/rsi check --std own --corpus samples`, `RSI_JOBS=4`, 31 min, 6.4 GB) and **6 of 6
+in `--aot`** (the gate's rsi-aot settings, 1 h 56 min, 3.0 GB), as the pinned records do.
+
+**lib-unit's own tree on the host** (chain of 2026-12-03 11:10 to 2026-12-04 01:49 UTC, at bc044c6eb):
+
+| phase | wall | peak |
+|---|---|---|
+| keys (13 crates, 3 at a time) | 11 min | 1.4 GB |
+| deps (`std-iface --deps`) | 1 h 31 min | 2.7 GB |
+| export (core alone, alloc then std then the rest beside it) | core 3 h 40 min, std 52 min | 2.8 GB |
+| build (4 at a time) | std 1 h 31 min, core 13 min | 7.7 GB (std) |
+| compare (6 at a time) | std 1 h 7 min, core 5 min | 2.0 GB |
+| own | 5 min | 2.4 GB |
+
+The compares: items 776 (766 equal, 3 differ, 7 refused), L2 callees 9,387 (9,358 equal, 3 differ, 26 refused). memchr's one item
+was refused, "not exported". own: 120 units (55 with own defines), 31,684 defines, 10,000 own, none left rustc's by the splice;
+both of own's controls differ.
+
+**The real own tree, assembled** (`--cases samples,synthetic`: the 6 samples and 67 synthetic cases; 6 min, 2.4 GB). The closure
+is 10,681 defines: **9,994 own and 687 rustc's**. Globals: 3,441 own and 187 rustc's. 73 units were written; 18,858 defines and
+8,319 globals were dropped.
+
+| crate | own | rustc's | of which |
+|---|---:|---:|---|
+| std | 6,772 | 74 | 31 no key, 13 a generic instance, 25 refused, 5 differ |
+| core | 1,120 | 362 | 260 no key, 96 a generic instance, 6 keyed with no compare row |
+| rustc_demangle | 592 | 1 | dangling |
+| gimli | 481 | 0 | |
+| alloc | 401 | 89 | 67 no key, 21 a generic instance, 1 refused |
+| miniz_oxide | 278 | 0 | |
+| addr2line | 241 | 0 | |
+| adler2 | 46 | 0 | |
+| object | 41 | 1 | dangling |
+| hashbrown | 21 | 0 | |
+| libc | 1 | 0 | |
+| panic_unwind | 0 | 84 | lib-unit builds no panic_unwind |
+| memchr | 0 | 76 | 73 no key, 3 a generic instance (reached through the dangling rows' rustc bodies) |
+
+std's 25 refused rows:
+- 14 "codegen: const unevaluated const": WRITE_ALL_EOF 5, small_c_string's NUL_ERR 8, READ_EXACT_EOF 1, INVALID_UTF8 1;
+- 9 "not exported": core::io::error's `{impl#3}` methods, repr's drop, io_slice's advance and deref;
+- 1 "an #[inline(always)] callee not built" (gimli line's next_row).
+
+std's 5 differing rows:
+- `sys::thread::unix::sleep` and `sys::pal::unix::time::to_timespec`: ours calls libc timespec's Default::default;
+- addr2line's and backtrace_rs gimli's `find_frames`: allocas of [1 x i8] where rustc's are [88 x i8] and [48 x i8];
+- object's elf symbol `parse`: a `br` where rustc loads.
+
+None of the five is a load_operand fold.
+
+Each case's closure is 9,094 to 9,810 defines, of which 294 to 534 are rustc's. A sample's 294 or 295 are panic_unwind 84,
+memchr 76, std 67-68, core 59, alloc 6, object 1, rustc_demangle 1. So **no case is own yet**. `bin/rsi check`'s std.tsv
+(lib-unit own-std's closure rule) counts 218 or 219 rustc defines for a sample.
+
+**Behaviour of the real own tree** (`bin/rsi check --std own`, `RSI_STD_OWN_DIR=.tmp/c6/own-out`, `RSI_RUNTIME_DIR=.tmp/c6/rt-own`):
+runtime-build lowered 57 of 57 units. Eval: **samples 6 of 6, synthetic 67 of 67** (the four controls differ; `RSI_JOBS=4`,
+1 h 5 min, 6.5 GB). AOT (the gate's rsi-aot settings): **samples 6 of 6** (2 h 0 min, 3.0 GB); synthetic queued at this writing (`.tmp/c6/own-chain2.sh`, behind the hold file and the disk floor; `RSI_JOBS=2`), its result to follow.
+
+**Score.** C6 stays rustc's: 687 rows of the closure are not own, and no case's closure is all own. `test/crops/independence.edn`
+and the aot-inputs records are unchanged. What is left, by owner: lib-unit's keys and L2 targets (the 600-9 lists: core 362,
+alloc 88, std 44, memchr 76), a panic_unwind lib-unit crate (84), std's refused and differing rows (30, plus alloc's 1), and the
+mangling of (c) (2). The VM's slices 25 and 26, past this tree's base, already report 1 rustc row per closure and sample.
+
+Not run: `--record`, the UI corpus, the gate.

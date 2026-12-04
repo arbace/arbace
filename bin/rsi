@@ -32,13 +32,18 @@
 #                               --units (C6-2 (b)): also Cargo's unit graph (unit-graph.json) and each unit's -C metadata
 #                               (metadata.txt, from the build's -v), the oracle of bin/rust-front std-crates --native
 #   bin/rsi std-assemble [OUT] [--own DIR] [--cases samples[,synthetic]] [--no-builtins]
-#                               queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.md, "C6's assembly on the main host"):
+#                               queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.md, "C6: the runtime's IR assembled from lib-unit"):
 #                               std's runtime IR from lib-unit's own tree (DIR, default LIB_UNIT_DIR's or .tmp/rust-front/lib-unit's
 #                               own/): only what the cases' closure reaches (the packs test/rust/ir/CORPUS.tar.xz, their undefined
 #                               symbols the roots), lib-unit's defines where equal, rustc's where not; OUT (default .tmp/rsi/std-own)
 #                               a tree bin/rsi check --std own takes (RSI_STD_OWN_DIR=OUT): ir/, own.tsv, base.sha256, ir.sha256, and
 #                               rows.tsv, summary.tsv (by crate: own, rustc's by the compare's verdict, dropped), claims.tsv (the
-#                               rustc rows), cases.tsv, check.txt (the units read back, the undefined symbols, the control);
+#                               rustc rows: crate, unit, symbol, status, why, def path, under a header; the committed copy
+#                               test/rust/runtime/own-claims.tsv), cases.tsv, check.txt (the units read back, the undefined
+#                               symbols, the control);
+#                               an own row whose body names what its unit neither defines nor declares (lib-unit own's splice of
+#                               an inlined body naming a static rustc's unit lacks) takes rustc's define from std's pinned IR
+#                               (std_ir_dir), status dangling, a claim; check.txt's dangling line (none, with its control);
 #                               compiler_builtins (no closure reaches it) copied whole, --no-builtins: left out (runtime-ci then
 #                               links no cb library); no rustc, Cargo or clang
 #   bin/rsi aot-lib [OUT]       RES34 (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): every unit of runtime-ci's
@@ -226,7 +231,7 @@ std_build() {
   sha256sum < "$sb/ir.sha256" | cut -d' ' -f1 > "$sb/key"
 }
 
-std_assemble() { # queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.md, "C6's assembly on the main host"): std's runtime IR
+std_assemble() { # queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.md, "C6: the runtime's IR assembled from lib-unit"): std's runtime IR
   # from lib-unit's own tree, only what the cases' closure reaches (arbace.rust.front.assemble)
   local out=$root/.tmp/rsi/std-own lu=${LIB_UNIT_DIR:-$root/.tmp/rust-front/lib-unit} own="" cases=samples nb="" c d n specs=()
   while [ $# -gt 0 ]; do case $1 in --own) own=$2; shift 2 ;; --cases) cases=$2; shift 2 ;; --no-builtins) nb=--no-builtins; shift ;;
@@ -234,6 +239,10 @@ std_assemble() { # queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.m
   own=${own:-$lu/own}
   std_ir_current "$own" || { echo "rsi std-assemble: $own is not an own tree at test/rust/runtime/ir.sha256 (bin/rust-front lib-unit own)" >&2; exit 1; }
   [ -f "$own/own.tsv" ] || { echo "rsi std-assemble: no $own/own.tsv" >&2; exit 1; }
+  # std's pinned IR (rustc's), whose define replaces an own row that names what its unit lacks
+  local base; base=$(std_ir_dir)
+  { cmp -s "$base/ir.sha256" "$root/test/rust/runtime/ir.sha256" && [ ! -f "$base/base.sha256" ]; } ||
+    { echo "rsi std-assemble: no std IR at test/rust/runtime/ir.sha256 ($base; bin/rsi std-build)" >&2; exit 1; }
   disk_ok
   mkdir -p "$out"; out=$(cd "$out" && pwd); own=$(cd "$own" && pwd)
   rm -rf "$out/ir" "$out/cases"; mkdir -p "$out/cases"
@@ -245,7 +254,7 @@ std_assemble() { # queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.m
     for d in "$out/cases/$c"/*/; do d=${d%/}; [ -s "$d/x.ll" ] || continue
       n=$(basename "$d"); n=${n//%//}; specs+=("$n=$d/x.ll$([ -s "$d/shim.ll" ] && echo ",$d/shim.ll")"); done
   done
-  (cd "$root" && GOMEMLIMIT=${RSI_ASSEMBLE_MEMLIMIT:-4GiB} arbace_tool -m arbace.rust.front.assemble assemble "$own" "$out" "$lu" $nb "${specs[@]}") 2>&1 \
+  (cd "$root" && GOMEMLIMIT=${RSI_ASSEMBLE_MEMLIMIT:-4GiB} arbace_tool -m arbace.rust.front.assemble assemble "$own" "$out" "$lu" "$base/ir" $nb "${specs[@]}") 2>&1 \
     | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' | tee "$out/assemble.log"
   local st=${PIPESTATUS[0]}
   rm -rf "$out/cases"
