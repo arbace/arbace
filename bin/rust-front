@@ -153,6 +153,33 @@ records_front() {
   for f in "$cap"/*.cap.edn; do ln -s "$f" "$d/"; done
   echo "$d"
 }
+# queue 600e (board 600e-2): c2-census.tsv's fifth column, the row's class: its why (the fourth) normalized to the kind of
+# its first difference (the pack-compare's: block or local count, a local's type, a statement by its head and the differing
+# part's, `statement (assign/scalar)`), or the plan's refusal (no export holds the def, no record's instance, an unwritten type)
+c2_class() {
+  awk -F'\t' 'BEGIN { OFS = "\t" }
+    { w = $4; c = w
+      if (!sub(/^differs from the record.s instance: /, "differs: ", c)) sub(/^.* differs from the record.s instance: /, "differs: ", c)
+      if (w ~ /^no native body of /) c = "no export holds the def"
+      else if (w ~ /: no record.s instance to judge/) c = "no record'"'"'s instance to judge"
+      else if (w ~ /.s built MIR differs from rustc.s/) c = "built MIR differs from rustc'"'"'s"
+      else if (w ~ /^a type its forms do not write/) { c = w; sub(/^a type its forms do not write \(other "?/, "unwritten type ", c); sub(/"?\)$/, "", c) }
+      else if (w ~ /^an unevaluated constant of a local def id/) c = "an unevaluated constant of a local def id"
+      else if (c ~ /^differs: /) {
+        if (c ~ /^differs: blocks [0-9]+ against [0-9]+/) c = "differs: block count"
+        else if (c ~ /^differs: locals [0-9]+ against [0-9]+/) c = "differs: local count"
+        else if (c ~ /^differs: local [0-9]+: /) c = "differs: a local'"'"'s type"
+        else if (c ~ /^differs: statement [0-9]+ \([^)]*\): /) { k = c; sub(/^differs: statement [0-9]+ \(/, "", k); sub(/\): .*/, "", k); c = "differs: statement " k }
+        else if (c ~ /^differs: statement [0-9]+: /) c = "differs: statement"
+        else if (c ~ /^differs: statements [0-9]+ against /) c = "differs: statement count"
+        else if (c ~ /^differs: a block.s cleanup flag/) c = "differs: a block'"'"'s cleanup flag"
+        else if (c ~ /^differs: the compare: /) c = "differs: the compare failed"
+        else if (c ~ /^differs: the record.s drop of /) c = "differs: the record'"'"'s drop runs glue, ours none"
+        else { c = substr(c, 1, 50) }
+      } else { c = substr(w, 1, 50) }
+      gsub(/[0-9]+/, "N", c)
+      print $1, $2, $3, $4, c }'
+}
 oracles() {
   local out=$work/oracles solver="" f n
   while [ $# -gt 0 ]; do
@@ -796,6 +823,12 @@ case ${1:-} in
         exit "$st" ;;
       *) echo "usage: bin/rust-front lib-unit census|targets [--record]|keys CRATE|inline-keys CRATE|export CRATE|build CRATE|compare CRATE [NAME...]|own [CRATE...]" >&2; exit 2 ;;
     esac ;;
+  c2-classes)
+    # queue 600e (board 600e-2): an existing c2-census.tsv (four columns, or five) classed again by c2_class: its class table
+    # (count, class) on stdout; a census of an older run classes its pack-compare statements without their heads
+    # (`differs: statement`)
+    shift; f=${1:?c2-classes CENSUS.tsv}
+    cut -f1-4 "$f" | c2_class | cut -f5 | LC_ALL=C sort | uniq -c | sort -rn | awk '{c=$1; $1=""; print c "\t" substr($0, 2)}' ;;
   pack-compare-test)
     # queue 443: build-run's pack-compare (the instance judge of alloc's and std's bodies), pure cases, light (no pack, no library)
     cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-500MiB} arbace_tool -p "$root/test" -m rust.front.pack-compare-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
@@ -1150,10 +1183,11 @@ case ${1:-} in
     if [ -n "${RF_CORE_NATIVE:-}" ]; then
       for id in "${ids[@]}"; do n=$(rfr_name "$id"); l=$rw/$n/build-run.log; [ -f "$l" ] || continue
         grep -E "^record .* \(([a-z0-9_]+)'s body: " "$l" | sed -E "s/^record (.*) \(([a-z0-9_]+)'s body: (.*)\)$/$n\t\2\t\1\t\3/"
-      done > "$rw/c2-census.tsv"
-      echo "rsi-build: c2 census: $(wc -l < "$rw/c2-census.tsv") library bodies from the pack ($rw/c2-census.tsv): $(cut -f4 "$rw/c2-census.tsv" |
-        sed -E 's/^no native body of .*/no export holds the def/; s/^(.*) differs from the record.s instance.*/differs from the record'"'"'s instance/; s/^differs from the record.s instance.*/differs from the record'"'"'s instance/' |
-        cut -c1-60 | LC_ALL=C sort | uniq -c | sort -rn | head -8 | awk '{c=$1; $1=""; printf "%s%s %d", (n++ ? "; " : ""), substr($0, 2), c}')"
+      done | c2_class > "$rw/c2-census.tsv"
+      # queue 600e (board 600e-2): the class table, the census's rows by their class (the fifth column), most first
+      cut -f5 "$rw/c2-census.tsv" | LC_ALL=C sort | uniq -c | sort -rn | awk '{c=$1; $1=""; print c "\t" substr($0, 2)}' > "$rw/c2-classes.tsv"
+      echo "rsi-build: c2 census: $(wc -l < "$rw/c2-census.tsv") library bodies from the pack ($rw/c2-census.tsv, by class $rw/c2-classes.tsv): $(head -8 "$rw/c2-classes.tsv" |
+        awk -F'\t' '{printf "%s%s %d", (n++ ? "; " : ""), $2, $1}')"
     fi
     echo "rsi-build: $own of ${#ids[@]} programs from Arbace's MIR (the rest from rustc's IR packs); stub calls: $(wc -l < "$stubs/stubs.log"); $skipped skipped (no record in the pack)" ;;
   rsi-native)
