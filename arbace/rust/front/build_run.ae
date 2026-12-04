@@ -1709,6 +1709,37 @@
     ;; (the export lacks it: wanted, for the next export)
     (do (when *inline-const-wanted* (swap! *inline-const-wanted* conj [d []])) false)))
 
+(def ^:dynamic *reprint-local-tys*
+  "queue 600c (slice 38c): within reprint of a body's blocks, the generic body's :local-tys (an aggregate's ADT by its local's type)"
+  nil)
+
+(defn- reprint-agg-by-local
+  "queue 600c (slice 38c): `(assign (place N) (aggregate (adt ..) OPS))` whose ADT reprint-agg-adt left in the export's crate-relative
+  text (a fn-local struct: `<collections::btree::map::IntoIter<K, V, A> as core::ops::Drop>::drop::DropGuard::<'_, K, V, A>`,
+  drop_key_val's `Dropper`) printed from local N's type, its def path and arguments at the instance, as rustc's MIR of the
+  instance prints it (`<std::collections::btree_map::IntoIter<K, V, A> as std::ops::Drop>::drop::DropGuard::<'_, &str, i32,
+  std::alloc::Global>`); a struct's alone (variant 0, no variant segment)"
+  [y args]
+  (let [[_ pl rv] y
+        a (when (and (seq? rv) (= 'aggregate (first rv))) (second rv))]
+    (if-let [[d targs] (when (and (seq? pl) (= 'place (first pl)) (= 2 (count pl)) (number? (second pl))
+                                  (seq? a) (= 'adt (first a)) (= 7 (count a)) (string? (second a)) (string? (nth a 4))
+                                  (not (re-find #"^<?(core|alloc|std)::" (second a)))
+                                  (str/starts-with? (second a) (nth a 4)) (= "" (skip-generics (subs (second a) (count (nth a 4))))))
+                         (let [g (nth *reprint-local-tys* (second pl) nil)]
+                           (when (and (vector? g) (= :adt (first g)) (string? (second g))) [(second g) (nth g 2)])))]
+      (try
+        (let [iargs (mapv #(instance-normalize (c/subst % args)) targs)
+              ;; regions erased, as reprint-agg-adt's
+              iargs (mapv #(if (c/region? %) [:re-erased] %) iargs)
+              t (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d iargs))
+              pp (binding [c/*in-value* false] (c/print-def-path d []))]
+          (with-meta (list 'assign pl (with-meta (apply list 'aggregate (with-meta (list 'adt t (nth a 2) (nth a 3) pp (nth a 5) (nth a 6)) (meta a)) (drop 2 rv)) (meta rv))
+                           (drop 3 y))
+            (meta y)))
+        (catch Throwable _ y))
+      y)))
+
 (defn- reprint
   "Native core forms printed in the program's crate at ARGS: each type form from its :tc, a function constant's text from its
   type, a named constant's from its :nc, an aggregate's ADT text and path from its path and arguments (queue 448b), an inline
@@ -1723,6 +1754,7 @@
         ;; queue 472: a const generic argument (build/arg-form's `(cst N)` with its :tc) at the instance's value
         (and (= 'cst (first y)) (:tc m)) (build/arg-form (c/subst (:tc m) args))
         (and (= 'adt (first y)) (= 7 (count y)) (string? (nth y 2)) (vector? (nth y 3))) (reprint-agg-adt (if m (with-meta y m) y))
+        (and (= 'assign (first y)) *reprint-local-tys*) (reprint-agg-by-local (if m (with-meta y m) y) args)
         ;; (queue 600: :nc-generic, the generic body's constant named its parameters: rustc's optimized MIR keeps it unevaluated)
         (and (= 'unevaluated (first y)) (:nc m)) (with-meta y (cond-> (update m :nc (fn [[d as]] [d (mapv #(c/subst % args) as)]))
                                                                 (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq (second (:nc m))))
@@ -1772,7 +1804,8 @@
                      (cond-> m mono-ic? (assoc :mono-const true)))))
         :else (if m (with-meta y m) y)))
     (vector? x) (let [y (mapv #(reprint % args) x)] (if (meta x) (with-meta y (meta x)) y))
-    (map? x) (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))]))
+    (map? x) (binding [*reprint-local-tys* (if (vector? (:local-tys x)) (:local-tys x) *reprint-local-tys*)]
+               (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))])))
     :else x))
 
 (def ^:dynamic *const-eval-select-compile-time*
