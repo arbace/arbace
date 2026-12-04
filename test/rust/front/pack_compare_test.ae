@@ -841,5 +841,37 @@
                '[(scalar 128 1) (scalar 4294967291 4)])
         (check "524 control: a constant that is not an integer literal stays unevaluated"
                (binding [mono/*lib-dir* dir] (if-let [v (mono/src-const-value "const core::S")] [:equal v] [:differs])) :differs)))
+    ;; queue 600-14 (C): native-core-plan's closure enters a callee by rustc's partitioning (closure-callee?), mono's own
+    ;; mir-available? and cross-crate-inlinable? over attributes, kinds and generics given here: a function neither generic nor
+    ;; cross-crate-inlinable whose body the native map has (lib-unit's export of panic_fmt) is not entered, its call external
+    ;; (std's symbol); the controls, a generic callee and an #[inline] one, are still entered
+    (let [attrs {"core::panicking::panic_fmt" #{"inline(never)" "cold" "track_caller"}
+                 "alloc::raw_vec::handle_error" #{"inline(never)" "cold"}
+                 "alloc::vec::{impl#1}::push" #{}
+                 "core::num::{impl#11}::unchecked_sub" #{"inline(always)" "track_caller"}
+                 "core::fmt::{impl#12}::debug_list" #{}
+                 "core::str::pattern::{impl#0}::utf8_size" #{}}
+          generic #{"alloc::vec::{impl#1}::push"}
+          kinds (fn [d] (cond (= d "std::thread::{closure#0}") "Closure" (contains? attrs d) (if (re-find #"\{impl#" d) "AssocFn" "Fn") :else ""))
+          enter (fn [d native? recorded]
+                  (with-redefs [mono/attrs-of (fn [d] {:names (get attrs d #{}) :known (contains? attrs d)})
+                                mono/def-kind kinds
+                                mono/generic-def? (fn [d] (contains? generic d))
+                                mono/foreign-link-name (fn [_] nil)]
+                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)))))]
+      (check "600-14 (C): panic_fmt (non-generic, inline(never)) with a native body: not entered, an external call"
+             (enter "core::panicking::panic_fmt" true #{}) false)
+      (check "600-14 (C): an inherent method without #[inline] (Formatter::debug_list) with a native body: not entered"
+             (enter "core::fmt::{impl#12}::debug_list" true #{}) false)
+      (check "600-14 (C): alloc's handle_error with a native body: not entered" (enter "alloc::raw_vec::handle_error" true #{}) false)
+      (check "600-14 (C) control: a generic callee (Vec::push) with a native body: entered" (enter "alloc::vec::{impl#1}::push" true #{}) true)
+      (check "600-14 (C) control: an #[inline(always)] non-generic callee (unchecked_sub) with a native body: entered"
+             (enter "core::num::{impl#11}::unchecked_sub" true #{}) true)
+      (check "600-14 (C) control: a non-inline callee the record has an instance of (rustc codegened it in the program): entered"
+             (enter "core::str::pattern::{impl#0}::utf8_size" true #{"core::str::pattern::{impl#0}::utf8_size"}) true)
+      (check "600-14 (C) control: a closure with a native body: entered" (enter "std::thread::{closure#0}" true #{}) true)
+      (check "600-14 (C) control: a native callee of a kind mono does not know: entered, as before" (enter "std::x::private_fn" true #{}) true)
+      (check "600-14 (C): without a native body, as before: panic_fmt external, Vec::push entered (then refused: no native body)"
+             [(enter "core::panicking::panic_fmt" false #{}) (enter "alloc::vec::{impl#1}::push" false #{})] [false true]))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

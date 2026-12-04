@@ -3205,6 +3205,23 @@
                                      (into dropped (map (comp :symbol first) more)))))))))]
     {:kept (vec (remove #(dropped (:symbol %)) ok)) :lines @lines}))
 
+(defn closure-callee?
+  "queue 600-14 (C; the host's decision of 2026-12-04, (A) dropped): whether native-core-plan's closure enters callee CD (its
+  native body built and judged with the root) or leaves the call external. rustc's partitioning: a program's crate codegens an
+  upstream function only when its MIR is available there (mono/mir-available?: generic, or cross-crate-inlinable); any other is
+  called as the upstream crate's symbol (std's IR defines it), and no sample's record holds an instance of it. A native body
+  of such a callee (lib-unit's exports, rsi-build --native-lib: core::panicking::panic_fmt, alloc::raw_vec::handle_error) serves
+  lib-unit's own units (C6), not the program: not entered. NATIVE? whether the native map has CD's body; REC-HAS? the record's
+  bodies by def. Entered as before: a MIR-available callee; a native one the record has an instance of (rustc codegened it in
+  the program: mir-available?'s attributes rule misses core's MIR cost rule); a native one whose kind mono does not know"
+  [cd native? rec-has?]
+  (if-not native?
+    (boolean (mono/mir-available? cd))
+    (let [avail (try (boolean (mono/mir-available? cd)) (catch Throwable _ nil))]
+      (cond (not (false? avail)) true
+            (rec-has? cd) true
+            :else (not (#{"Fn" "AssocFn"} (try (#'mono/def-kind cd) (catch Throwable _ nil))))))))
+
 (defn native-core-plan
   "Within the run's bindings: for the record's core bodies ROOTS ([[record-body def args]]), each taken natively with the
   closure of the functions it reaches that the record has no body of: {:taken {record-symbol instance} :extra [instance]
@@ -3213,6 +3230,7 @@
   [roots rec-defs & [rec-by-path]]
   (let [nc (native-core-map) lines (atom []) pairs (atom [])
         rec-by-path (or rec-by-path {})
+        upstream-calls (java.util.TreeSet.)
         close (fn close [def args seen]
                 ;; [instances] of DEF at ARGS and what it reaches natively, or throws why it cannot be taken
                 (let [e (get nc def)]
@@ -3306,9 +3324,14 @@
                                      ;; without a native body stops the root; any other is an external symbol (core's own object)
                                      ;; (queue 483: drop glue is a shim, no body of its def's: *drop-glue-ok?*'s above)
                                      ;; queue 558 (C3): a virtual call (a trait method on a trait object) reaches no body
+                                     ;; queue 600-14 (C): a native body of a callee rustc calls as the upstream crate's symbol
+                                     ;; (closure-callee?) is not entered: the call stays external, std's symbol (upstream-call lines)
                                      :when (and (string? cd) (not (mono/intrinsic? cd)) (not= cd "core::ptr::drop_glue")
                                                 (not (and (= cd cd0) (mono/virtual-call? cd cargs)))
-                                                (or (get nc cd) (mono/mir-available? cd)))]
+                                                (let [native? (some? (get nc cd))
+                                                      enter? (closure-callee? cd native? rec-has?)]
+                                                  (when (and native? (not enter?)) (.add upstream-calls cd))
+                                                  enter?))]
                                  [cd (vec cargs)])]
                       ;; a callee without an equal native body that the record has a body of: the record's (the pack's fallback)
                       (into [inst] (mapcat (fn [[cd cargs]]
@@ -3353,7 +3376,10 @@
                  ;; queue 443: the instance-judged roots' own control (alloc's and std's), the first of them against another def's record
                  c-all (control "control" @pairs)
                  c-inst (control "control-instance" (filter #(nth % 2) @pairs))]
-             (cond-> @lines c-all (conj c-all) c-inst (conj c-inst))))))
+             (cond-> (into @lines (for [d upstream-calls]
+                                    (str "upstream-call " d " (rustc's partitioning: neither generic nor cross-crate-inlinable, absent from the"
+                                         " record: called as std's symbol, its native body lib-unit's, not the program's)")))
+               c-all (conj c-all) c-inst (conj c-inst))))))
 
 ;; RFP23 (c): the run's facts from arbace.rust.front.mono (no record but core's bodies and, per fact, what mono refuses)
 
