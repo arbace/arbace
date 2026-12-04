@@ -1552,6 +1552,12 @@
       (let [ok (unify (nth f 2) (nth t 2))]
         (when ok (adjust! e [["Pointer" to]]))
         ok)
+      ;; queue 600c (board 600c-3): &dyn A to *const dyn B (coerce_unsized before coerce_unsafe_ptr: `&'a T: CoerceUnsized<*const
+      ;; U>` with dyn A: Unsize<dyn B>, the same principal included): Deref, Borrow(RawPtr), Pointer(Unsize) (downcast_unchecked_ref's
+      ;; `self as *const dyn Any`, rustc's `move _6 as *const dyn Any (PointerCoercion(Unsize, AsCast))`)
+      (and (= :ref (first f)) (= :ptr (first t)) (or (nth f 2) (not (second t)))
+           (let [a (shallow (nth f 3)) b (shallow (nth t 2))] (and (= :dyn (first a)) (= :dyn (first b)) (dyn-upcast? a b))))
+      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ptr (boolean (second t)) (nth f 3)]] ["Pointer" to]]) true)
       ;; &T (&mut T) to *const T (*mut T): Deref, Borrow(RawPtr)
       (and (= :ref (first f)) (= :ptr (first t)) (or (nth f 2) (not (second t))))
       (let [ok (unify (nth f 3) (nth t 2))]
@@ -2820,7 +2826,10 @@
                       ;; RF12: lower_ty_saving_user_provided_ty: a cast's type that can contain user lifetime bounds (free
                       ;; regions, aliases, inference variables, parameters) is a user type annotation (THIR's ValueTypeAscription)
                       _ (when (and *extra* (letfn [(free? [x] (cond (tvar? x) true
-                                                                    (and (vector? x) (#{:param :proj :re-early :re-bound :re-var :re-erased} (first x))) true
+                                                                    ;; (queue 600c, board 600c-3: 'static too, has_free_regions'
+                                                                    ;; every region but a bound or erased one: `s as *const dyn Any`,
+                                                                    ;; its object lifetime 'static by Any's bound, is ascribed)
+                                                                    (and (vector? x) (#{:param :proj :re-early :re-bound :re-var :re-erased :re-static} (first x))) true
                                                                     (vector? x) (boolean (some #(cond (vector? %) (free? %) (map? %) (some free? (vals %)) :else false) x))
                                                                     :else false))]
                                              (free? t)))
