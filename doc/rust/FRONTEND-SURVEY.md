@@ -8377,6 +8377,57 @@ Probe b95: std's Context::find_frames equal; 3,344 of 3,348 L2 callees equal (4 
 copy). 40g's three addr2line bodies (map, resume, new_lookup) re-exported on 3c74fbf86 are byte for byte 40g's. Keys: addr2line
 unit-{impl#0}-find_function_or_location and unit-{impl#0}-dwarf_and_unit (600c); std's find_frames (the main line, slice 26).
 
+### Slices 54g-55g, board items 3 and 5: rsi-probe, wrap_copy's arm order, the probe state (queue 600g)
+
+54g: the intrinsics and unwind rsi-builds on 600c's lib-unit snapshot (one process each). Census: intrinsics 37 rows (33 no
+record's instance, 2 no export, 1 differs: core's AlignedStorage::<T, N>::new, 1 unevaluated constant), unwind 29 rows (17 no
+record, 8 differs: core's `<dyn Any>::downcast_unchecked_ref` x3 and std's `panicking::catch_unwind` x5, the fn pointer's
+safety, the host's (d); 3 no export, 1 unevaluated constant).
+
+55g: `bin/rust-front rsi-probe SAMPLE REGEX` (74c3d6f2b). It runs rsi-build --native-lib on the sample with RF_PROBE=REGEX.
+The native plan keeps only the roots whose def, record name or def plus arguments the regex finds. One root of another def
+is added, so the plan's crossed control still runs. The run ends after the plan and prints the roots' and the control's
+lines. Check: std's init_front and RawVecInner::deallocate equal-o0, wrap_copy differs with "statement 0: 22 against 20",
+as in s46's census, and the control differs.
+
+Item 3, wrap_copy (beee17b25, with 9a80cb1b9's RF_PACK_DUMP_PRE=1, which dumps both sides before o0-normalize too). Ours
+put the bodies of the two arms that start with debug_assert! at blocks 16 and 17; the record has them at 40 and 33. The
+pre-normalize dump shows the arm block as `_t = const false; goto` (prune-const-arms had folded `if false` at the instance
+and kept the assignment). o0-normalize's SimplifyCfg merged the arm's body into that non-empty block, at the decision
+tree's early index. In rustc, SingleUseConsts drops the assignment before SimplifyConstCondition folds the switch. The
+block is then an empty goto, SimplifyCfg-final collapses it into its predecessor's edge, and the body keeps its own place.
+prune-const-arms now drops such a local's init too. A replay of the dump through o0's steps in both orders of the
+:mono-const fold gives the same block map, which rules out 47g's IS_ZST fold. Probe: wrap_copy equal-o0, native with 39
+callees; the other 59 verdict lines are unchanged.
+
+Item 5, the probe state (d9f2c3f39). A cold std probe spends its time on the collection (program-facts: 319 of 470 s) and on
+building the program's bodies. rsi-build now keeps each program's collection as the plan reads it (the roots, the closures'
+upvars and kinds; std's is 557 KB) in RF_PROBE_STATE_DIR (default .tmp/rust-front/rsi-probe-state) as N.KEY.edn. It is
+written by any --native-lib run that finds none, and kept only if it reads back equal. KEY covers arbace/rust and
+repr/rust, the program, its record, the interfaces, crates, exports, upstream defines, core attributes and the settings,
+each file by its contents. N.KEY.inputs lists what the key covers. rsi-probe at a kept key builds no body (build-check's
+*no-bodies*) and collects nothing. RF_PROBE_STATE=reuse takes the newest state of the same program and record whatever
+else changed, and names what changed: for a fix of the instances, the compare or the exports, which leaves the
+collection as it was.
+Check (std, `init_front|wrap_copy|RawVecInner::<A>::deallocate|sort_by`, a loaded host): cold 508 s, which writes the state;
+warm 186 s at that key from another work dir, its 142 rsi-probe lines the cold's (the 5 roots, sort_by's with a program
+closure in its arguments, the control, 117 callees). A state made in a third work dir has the same text but for its key.
+Warm, the time is the program's front with the interfaces' and the 14 exports' reading (87 s), then the plan; the exports'
+122 MB read as forms are the next lever.
+
+### Board items 7 and 8: std's whole run on slice 28's premerge, stdarch's public repr(simd) types (queue 600g)
+
+Item 7, std's whole rsi-build on e83004ea4 plus d7d3cd796 (s54's exports): no regression; differs 31 -> 16, unwritten :err
+6 -> 0; core's differing roots 43 -> 1. sort_by's remaining difference is its own closure's signature binder, from an alloc
+export older than 51g.
+
+Item 8 (0c5c80f22): `std::arch::x86_64::__m128i` is a `types!` struct, `#[repr(simd)]`, and public, so std's interface knows
+it but writes no repr(simd). mono's adt-repr read repr(simd) from the sources only for an ADT the interface lacks or whose
+path holds "simd", so __m128i was a `[i64; 2]` struct in memory, codegen refused `_mm_or_si128`'s simd_or ("of a
+non-vector"), and the Rust ABI passed the value directly. Now a known std struct's repr(simd) comes from src-adt as its
+repr(C), align and packed do: the layout is BackendRepr::SimdVector, `<2 x i64>`, passed indirectly. rsi-probe's
+RF_PROBE_CODEGEN=1 (aa3938182) goes on past the plan to codegen and rsi's lowering: std is own, layouts 4679/4679.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal

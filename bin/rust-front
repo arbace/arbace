@@ -82,7 +82,11 @@
 #                          queue 600g (55g): rsi-build --native-lib SAMPLE's native plan for the roots REGEX finds (def, record
 #                          name or def+args) and a crossed control, each pack-compared against the record's instance; ends after
 #                          the plan; prints the roots' and the control's lines (RF_PROBE_WORK: default $work/rsi-probe; RF_PACK_DUMP:
-#                          both sides). About the program's front and collection: std's 11 minutes, a sample's less
+#                          both sides; RF_PACK_DUMP_PRE=1: before o0-normalize too). The program's collection kept by key
+#                          (RF_PROBE_STATE_DIR, default $work/rsi-probe-state, written by --native-lib runs): a later probe at
+#                          that key builds no body (std: 8.5 minutes cold, 3 warm); RF_PROBE_STATE=reuse: the newest
+#                          state of the same program and record, whatever else changed (named); RF_PROBE_CODEGEN=1: on to
+#                          codegen and rsi's lowering (cold), every other library body the record's: front.tsv's line
 #   bin/rust-front lib-unit census|keys CRATE|keys --from-census CENSUS [OUT]|inline-keys CRATE [--record]|export CRATE [--add]|build CRATE|compare CRATE [NAME...]|own [CRATE...]
 #                          C6, RUST-90 S5 (doc/rust/FRONTEND-SURVEY.md, "C6: the library lowered by Arbace, the plan (write-ahead)",
 #                          "As built: C6's first slice"; arbace.rust.front.lib-unit): census: the closure of std's IR (rsi's std build
@@ -1001,13 +1005,23 @@ case ${1:-} in
     # each pack-compared against the record's instance (RF_PACK_DUMP: both sides, post-o0-normalize); the run ends after the
     # plan (no judge, no codegen, no census). Its own work dir, RF_PROBE_WORK (default $work/rsi-probe: a finished rsi-build's
     # is never written), rsi-build's output in RF_PROBE_WORK.log; LIB_UNIT_DIR as rsi-build's. Prints the lines `rsi-probe:
-    # SAMPLE: pack-compare[-CRATE] equal|differs NAME (WHY)`, the plan's for each root and the control's; the callees' in batch.log
+    # SAMPLE: pack-compare[-CRATE] equal|differs NAME (WHY)`, the plan's for each root and the control's; the callees' in batch.log.
+    # Board item 5: a kept state of SAMPLE's collection at the run's key (RF_PROBE_STATE_DIR, rsi-build's) skips the bodies and
+    # the collection, about 5 of std's 8 minutes; RF_PROBE_STATE=reuse takes the newest of the same program and record.
+    # Board item 8: RF_PROBE_CODEGEN=1, a codegen check without the whole run (the plan's other roots the record's)
     shift; sample=${1:?usage: bin/rust-front rsi-probe SAMPLE REGEX}; re=${2:?usage: bin/rust-front rsi-probe SAMPLE REGEX}
     pw=${RF_PROBE_WORK:-$work/rsi-probe}; mkdir -p "$pw"
     RF_PROBE=$re RF11_WORK=$pw bash "$0" rsi-build --native-lib "$sample" > "$pw.log" 2>&1
     grep -a -q '^rsi-probe: [0-9]* root' "$pw/batch.log" 2>/dev/null || { tail -20 "$pw.log"; echo "rsi-probe: the run did not reach the plan ($pw.log, $pw/batch.log)"; exit 1; }
     grep -a '^rsi-probe: ' "$pw/batch.log" | grep -a -v -E '^rsi-probe: [^ ]*: pack-compare-[a-z0-9_]+-callee '
-    echo "rsi-probe: $(grep -a -c -E '^rsi-probe: [^ ]*: pack-compare-[a-z0-9_]+-callee ' "$pw/batch.log") callees' lines in $pw/batch.log" ;;
+    echo "rsi-probe: $(grep -a -c -E '^rsi-probe: [^ ]*: pack-compare-[a-z0-9_]+-callee ' "$pw/batch.log") callees' lines in $pw/batch.log"
+    # queue 600g (board item 8): RF_PROBE_CODEGEN=1 goes on past the plan (no kept state: the program's bodies are built) to codegen
+    # and rsi's lowering, the probed roots native, every other library body the record's: the program's front.tsv line and
+    # codegen's fallbacks to the record's bodies
+    if [ -n "${RF_PROBE_CODEGEN:-}" ]; then
+      sed "s/^/rsi-probe: $sample: codegen: /" "$pw/front.tsv"
+      if [ -s "$pw/$sample/$sample.codegen-fallback.txt" ]; then sed "s/^/rsi-probe: $sample: codegen's fallback: /" "$pw/$sample/$sample.codegen-fallback.txt"; fi
+    fi ;;
   rsi-build)
     # RF11 (doc/rust/FRONTEND-SURVEY.md, "As built: RF11 (first slice)"): rsi's cases (bin/rsi list's samples and synthetic corpus,
     # default all; NAME... their stems) from the front end's own MIR, for bin/rsi check --front own: each program through the
@@ -1180,6 +1194,43 @@ case ${1:-} in
       else echo "rsi-build: no std IR at test/rust/runtime/ir.sha256 (bin/rsi std-build): no upstream instance known" >&2; fi
     fi
     [ "${RF_UPSTREAM_DEFS:-}" = none ] && unset RF_UPSTREAM_DEFS
+    # queue 600g (board item 5): rsi-probe's kept state, each program's collection as the plan reads it (its roots, the closures'
+    # upvars and kinds), by a key over the code (arbace/rust, repr/rust), the program's source and record, the interfaces,
+    # crates, exports, upstream defines and core attributes the run reads and its settings: RF_PROBE_STATE_DIR (default
+    # $work/rsi-probe-state; `none`: not kept) holds N.KEY.edn, written by a --native-lib run (rsi-build's or rsi-probe's) that
+    # finds none, with N.KEY.inputs, what the key covers; rsi-probe at a kept key builds no body and collects nothing (the
+    # front, the interface and the plan alone). RF_PROBE_STATE=reuse: rsi-probe takes the newest state of the same program
+    # and record whatever else changed (named on the standard error), for a change that leaves the collection as it was (a
+    # fix of the instances, the compare or the exports); the newest 4 states of a program kept
+    psd=${RF_PROBE_STATE_DIR:-$work/rsi-probe-state}
+    if [ -n "$native_lib" ] && [ "$psd" != none ]; then
+      mkdir -p "$psd"; export RF_PROBE_STATE_DIR=$psd
+      pin=$( { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -name '*.ae' | LC_ALL=C sort | xargs sha256sum)
+               for f in "$crates" "$fd"/* $(tr ':' '\n' <<< "${RF_CORE_NATIVE:-}") $(tr ':' '\n' <<< "${RF_EXTRA_IFACE:-}") \
+                        ${RF_UPSTREAM_DEFS:-} ${RF_CORE_ATTRS:-} ${RF_STD_EXPORTS:-} $(tr ':' '\n' <<< "${RF_CTFE_NATIVE:-}"); do
+                 [ -f "$f" ] && printf '%s  %s\n' "$(sha256sum < "$f" | cut -c1-64)" "${f##*/}"
+               done
+               printf 'setting %s\n' "edition $ed" "root $srcdir" "library $libsrc"
+               # (the variables naming the files above by path are left out: a file is in the key by its contents, so a
+               # probe in another work dir, whose upstream-defs.txt is its own copy, finds the state)
+               env | grep -E '^RF_[A-Z_]*=' | grep -v -E '^RF_(PROBE|PROBE_WORK|PROBE_STATE|PROBE_STATE_DIR|PACK_DUMP|PACK_DUMP_PRE|MEM_TRACE|FACT_TRACE|CORE_NATIVE|EXTRA_IFACE|UPSTREAM_DEFS|CORE_ATTRS|STD_EXPORTS|CTFE_NATIVE)=' | LC_ALL=C sort | sed 's/^/setting /'; } )
+      for sp in "${specs[@]}"; do
+        n=${sp%%=*} pf=$srcdir/${sp#*=} rec=$rw/${sp%%=*}/${sp%%=*}.record.edn
+        lines=$(printf '%s\n%s  program %s\n%s  record %s\n' "$pin" "$(sha256sum < "$pf" | cut -c1-64)" "${pf#"$root"/}" "$(sha256sum < "$rec" | cut -c1-64)" "$n.record.edn")
+        key=$(printf '%s\n' "$lines" | sha256sum | cut -c1-24) want=$key
+        printf '%s\n' "$lines" > "$psd/$n.$key.inputs"
+        if [ "${RF_PROBE_STATE:-}" = reuse ] && [ -n "${RF_PROBE:-}" ] && [ ! -f "$psd/$n.$key.edn" ]; then
+          pl=$(grep '  program ' <<< "$lines") rl=$(grep '  record ' <<< "$lines")
+          for o in $(ls -t "$psd/$n".*.edn 2>/dev/null); do ok=${o%.edn}; ok=${ok##*.}
+            if grep -qxF "$pl" "$psd/$n.$ok.inputs" 2>/dev/null && grep -qxF "$rl" "$psd/$n.$ok.inputs"; then
+              echo "rsi-probe: $n: RF_PROBE_STATE=reuse: the state $ok, made with other inputs: $(diff "$psd/$n.$ok.inputs" "$psd/$n.$key.inputs" | sed -n 's/^> //p' | sed -E 's/^[0-9a-f]{64}  //; s|.*/||' | paste -sd' ' - | cut -c1-600)" >&2
+              want=$ok; break
+            fi
+          done
+        fi
+        echo "$want" > "$psd/$n.want"
+      done
+    else unset RF_PROBE_STATE_DIR; fi
     : > "$rw/batch.log"; : > "$rw/mono-all.log"; bsz=${RF11_BATCH:-6}
     for ((i = 0; i < ${#specs[@]}; i += bsz)); do
       (cd "$root" && PATH=$stubs:$PATH BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=$ed RF_OVERFLOW_CHECKS=1 RF_MONO_LIB=$libsrc RF_SRC_ROOT=$srcdir GOMEMLIMIT=${RF11_GOMEMLIMIT:-1800MiB} GOMAXPROCS=${RF11_PROCS:-4} \
@@ -1204,6 +1255,14 @@ case ${1:-} in
     # C4: the inputs the run read (the case inputs' writer, arbace.rust.check/write-case-inputs, reads WORK/front/CORPUS/inputs.tsv)
     for id in "${ids[@]}"; do printf '%s\tc4\t%s\n' "$id" "${c4:-the helper's std-iface.edn and std-crates-rsi.edn (the rlibs')}"; done > "$rw/inputs.tsv"
     cut -f2,3 "$rw/front.tsv" | sed -E 's/ \(.*//; s/^own\t.*/own/' | sort | uniq -c | sort -rn
+    # (board item 5: the newest 4 probe states of each program kept, and the inputs of a key whose state is kept or wanted)
+    if [ -n "${RF_PROBE_STATE_DIR:-}" ]; then
+      for sp in "${specs[@]}"; do n=${sp%%=*}
+        ls -t "$psd/$n".*.edn 2>/dev/null | tail -n +5 | while read -r o; do rm -f "$o" "${o%.edn}.inputs"; done
+        for i in "$psd/$n".*.inputs; do [ -f "$i" ] || continue; k=${i%.inputs}; k=${k##*.}
+          [ -f "${i%.inputs}.edn" ] || [ "$k" = "$(cat "$psd/$n.want" 2>/dev/null)" ] || rm -f "$i"; done
+      done
+    fi
     # S4: with --native-core, each program's core roots taken natively and judged against the record's instance (pack-compare)
     if [ -n "${RF_CORE_NATIVE:-}" ]; then
       for id in "${ids[@]}"; do n=$(rfr_name "$id"); l=$rw/$n/build-run.log; [ -f "$l" ] || continue
