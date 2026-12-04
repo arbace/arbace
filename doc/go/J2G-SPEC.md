@@ -856,6 +856,29 @@ runtime's two functions (§9.3). The module is `arbace` (`program.edn`: `{:modul
 "1.27"}`, BUILD.md); the build is `bin/build-go` over the forms tree. The synthetic check of
 §13.6 shows that gc handles a package of jrt's size.
 
+**As built: a program's own classes under the JDK's prefixes** (2026-12-04, the Ghidra demo's job 4, round 3; doc/JOURNAL.md,
+"A program's own class under the JDK's prefixes stays the program's"). The table's rows are prefixes (`names/jdk-prefix?`:
+`java`, `javax`, `jdk`, `sun`, `com.sun`, `org.xml`, `org.w3c`, `org.ietf`, `org.jcp` and the JDK build's tools), and a
+program's library may use one: msv's `com.sun.msv.*` and xsdlib's `com.sun.xml.util`, read as sources, went into `jrt` named by
+their simple names (two `XmlChars`, four `AttributeState`, `com.sun.msv.datatype.xsd.Comparator` beside `java.util.Comparator`:
+686 Go names declared twice) and made `jrt` import the program's `jp_4` (an import cycle). The rule as built: a class under a
+JDK prefix is the JDK's (`:jrt`, named as before) unless it is one of the program's own (`names/program-classes`): a top-level
+class of j2g's `--entry-classes` trees (the program's class path entries, which `bin/arbace-go --build-program` passes for a
+program with `:java` modules) whose package the JDK does not hold, neither the converted JDK (`--jdk`'s forms, a package file
+`p.ae`) nor the platform (`--outside-platform`'s exploded modules, a class file in directory `p`). Those classes, with their
+nested ones, are placed and named as any program class (`lang`, or `jp_K` when split; `J_..._J`), and are not `qualified?`
+under a tool-module prefix (a program's `javax.xml.bind`, gone from the JDK since 11, is `J_javax_xml_bind_..._J`, not
+`Jv_`). A class of a JDK package stays the JDK's, as a class path's class in a named module's package is the module's on the
+JVM: a `:jdk-extra` module's forms, an `--entry-classes` tree of their own (`bin/java-project`'s `NNN-java.xml`), stay in
+`jrt`, which for java.xml's packages outside `jdk/forms` (Xerces', `com.sun.org.apache.*`) needs the platform (`:outside
+[:platform]`, which a `:jdk-extra` program has for the rest of the module). The set is read once at the run's start
+(`main/program-classes!`, before any name is asked) and is empty without `--entry-classes`: the shipped and gate builds,
+javac's tool world, Java's compiled level, the Clojure suite's `:jdk-extra` program and every `test/programs` sample (none
+holds a class under a JDK prefix) are named and placed as before, by construction. The light proof: `bin/j2g-unit`'s
+`test-program-classes` (fixtures `test/j2g/unit/jdklike` and `jdklike-jdk`, the old rule's collision as the control) and
+`test/j2g/gonames.ae --program ARGS` over a program's j2g arguments, round 3's: the old rule 30 Go class names declared twice
+and 521 of the program's classes in `jrt`, the rule as built 0 and 0 (434 classes of msv and xsdlib the program's).
+
 **As built: the program's packages** (2026-12-02, stages (a) and (b) of the user's decisions of that day on the Ghidra
 program's `arbace/lang` object; doc/JOURNAL.md, "the Ghidra demo's jobs 3 and 4", "what fills arbace/lang's 6.67 GB
 object", "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"). Go's object format keeps its block

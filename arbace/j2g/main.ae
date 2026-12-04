@@ -48,7 +48,9 @@
                        with --resources, the class-path entry NAME (a --resources directory's
                        name) holds the classes of the Java forms tree DIR: its listing
                        (META-INF/arbace/entries) names their class files, p/C.class (A17 of
-                       the Ghidra case study's G2 plan; repeated)
+                       the Ghidra case study's G2 plan; repeated); its classes under a JDK
+                       prefix in a package neither --jdk's forms nor --outside-platform holds
+                       are the program's own (names/program-classes, J2G-SPEC §4.2)
     --package-manifest MANIFEST=DIR
                        with --program, a class path jar's manifest (its META-INF/MANIFEST.MF)
                        and the Java forms tree DIR of the classes it holds: each named package
@@ -1113,8 +1115,10 @@
 
 (defn- entry-classes
   "--entry-classes' classes by entry: {k [internal-name ...]}, k the index of the --resources directory NAME
-  names (an error when none does)."
+  names (an error when none does); read once (run*'s :entry-class-names)."
   [opts]
+  (if (contains? opts :entry-class-names)
+    (:entry-class-names opts)
   (let [names (embed/resource-dir-names (:resources opts))]
     (apply merge-with (comp vec distinct concat) {}
            (for [spec (:entry-classes opts)
@@ -1124,7 +1128,24 @@
                        k (.indexOf ^java.util.List names nm)]]
              (if (neg? k)
                (throw (ex-info (str "j2g: --entry-classes " spec ": no --resources directory " nm) {}))
-               {k (meta/tree-class-names (subs spec (inc i)))})))))
+               {k (meta/tree-class-names (subs spec (inc i)))}))))))
+
+(defn- program-classes!
+  "names' program-classes set for this run (J2G-SPEC §4.2, \"As built: a program's own classes under the JDK's
+  prefixes\"): of the --entry-classes trees' classes (a program's class path entries), those under a JDK prefix in a
+  package neither the platform (--outside-platform) nor the converted JDK (jdk) holds; empty without --entry-classes.
+  Returns opts with :entry-class-names, the trees' classes read once."
+  [opts jdk]
+  (if (and (:program opts) (seq (:entry-classes opts)))
+    (let [ec (entry-classes opts)
+          pc (nm/program-jdk-like-classes (for [[_ ns] ec n ns] n) jdk
+                                          (for [o (:outside opts) :when (= :platform (:kind o))] (:dir o)))]
+      (reset! nm/program-classes pc)
+      (when (seq pc)
+        (println (str "j2g: " (count pc) " classes of the program's own under the JDK's prefixes, named and placed as the program's ("
+                      (str/join ", " (take 3 (map #(str/replace % "/" ".") (sort pc)))) (when (> (count pc) 3) ", ...") ")")))
+      (assoc opts :entry-class-names ec))
+    (do (reset! nm/program-classes #{}) opts)))
 
 (defn- write-meta-resources!
   "The generated resources of a program's metadata, written under OUT/meta and returned as
@@ -1172,6 +1193,8 @@
   [opts]
   (reset! nm/qualified-prefixes (vec (:qualify opts)))
   (let [t0 (now)
+        ;; a program's own classes under the JDK's prefixes (names/program-classes), set before any name is asked
+        opts (program-classes! opts (or (:jdk opts) (System/getenv "JRT_CONV") "jdk/forms"))
         ;; GH4 (iii): java.class.path lists the --resources directories' names in order (names only), unless
         ;; --property sets it
         opts (let [names (embed/resource-dir-names (:resources opts))]

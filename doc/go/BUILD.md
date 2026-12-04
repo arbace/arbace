@@ -703,7 +703,9 @@ data, `:java`:
   read-jdk` (`--patch-module` against the platform, as `bin/jrt-convert` and `bin/javac-vendor` read the JDK; the
   headers name `jdk26u src/MODULE/LAYER/classes/PATH`; `JAVA_PROJECT_JDK_THREADS`, default 1), both fronts and nread
   as a module's; no `classes` step (the platform has them). Its forms join `WORK/forms.all` (j2g's `pkg-of` puts the
-  JDK's packages into jrt, `tool-module-prefixes` names java.xml's classes by their binary names; a class with forms
+  JDK's packages into jrt, a package the platform or `jdk/forms` holds, while a class path module's class under a JDK
+  prefix in a package the JDK does not hold stays the program's: J2G-SPEC §4.2, "As built: a program's own classes under
+  the JDK's prefixes", 2026-12-04; `tool-module-prefixes` names java.xml's classes by their binary names; a class with forms
   wins over the edge's declaration, `env/known?`), its resources (the module's other files but HTML: Xerces'
   messages, the JDK catalog) are `WORK/resources.jars/001-MODULE`, but a resource the program's JDK data already holds
   (`jdk/data`, or `$JRT_CONV`'s): that is the module's own as the JDK image serves it (the build strips the properties'

@@ -30597,3 +30597,54 @@ extcs step's generated `IBM838.java`, KIND gensrc:jdk.charsets, `ext-charset-gen
 jdk.charsets module (every charset of it in the closure) stays rejected, as on 11-24. Fixture test/jrt/g4/Charsets.java (IBM-Thai block:
 name, aliases, Thai text's bytes, 256 bytes decoded) passes on jdk26u's JDK. Step 3's waiting build ticket (heavy-lock 24121) was withdrawn and step 3 re-armed behind the
 update, so that its build holds IBM-Thai.
+
+## 2026-12-04 — A program's own class under the JDK's prefixes stays the program's (j2g; the Ghidra demo's job 4, round 3)
+
+What failed. Round 3 of job 4 (SoftwareModeling's JUnit tests with java.xml as `:jdk-extra` and msv, xsdlib, isorelax and relaxngDatatype
+as modules of sources; `.tmp/night/junitg1-3/`, args `junitg1-j2g.args`) ran j2g 1 h 54 min (27.9 GB peak) and failed its checks: 686
+"Go name X declared more than once in package jrt" (e.g. `XmlChars_New` in `com_sun_msv_scanner_dtd_XmlChars.go` and
+`com_sun_xml_util_XmlChars.go`; `(dynCore).Is_Comparator` in lang and jpdyn, from `com.sun.msv.datatype.xsd.Comparator` beside
+`java.util.Comparator`) and nine import cycles (jrt imports jp_4 for `com_sun_msv_reader_relax_core_RELAXCoreReader.go`, jp_4
+imports jp_1, jp_1 imports jrt). The cause: `arbace.j2g.names/pkg-of` puts every class under a JDK prefix (`java/`, `javax/`, `jdk/`,
+`sun/`, `com/sun/`, `org/xml/`, `org/w3c/`, ...) into jrt, named by its simple name; msv's `com.sun.msv.*` and xsdlib's
+`com.sun.xml.util`, read as the program's sources, were taken for the JDK's.
+
+The rule as built (doc/go/J2G-SPEC.md §4.2, "As built: a program's own classes under the JDK's prefixes"): a class under a JDK prefix
+stays the JDK's unless it is the program's own, `names/program-classes`: a top-level class of j2g's `--entry-classes` trees (the program's
+class path entries, which `bin/arbace-go --build-program` and the proof scripts pass for each `:java` module) whose package the JDK does
+not hold, neither the converted JDK (`--jdk`'s forms tree has `p.ae`) nor the platform (`--outside-platform`'s exploded modules have a
+class file in `p`). Those classes and their nested ones are placed and named as any program class (lang or jp_K, `J_..._J`) and are not
+`qualified?` under a tool-module prefix. `arbace.j2g.main/program-classes!` sets the set at the run's start, before any name is asked,
+and keeps the trees' class names for the entries' listing (read once, as before). A class of a JDK package stays the JDK's, the JVM's
+own rule (a class path class in a named module's package is the module's), so java.xml's `:jdk-extra` tree (`NNN-java.xml`, also an
+`--entry-classes` tree) stays in jrt, named as before; its packages outside `jdk/forms` (Xerces') are known from the platform, which a
+`:jdk-extra` program declares anyway (`:outside [:platform]`; doc/go/BUILD.md's paragraph says so now).
+
+Alternatives considered. (1) `--entry-classes` alone as the program's classes: java.xml's tree is one of them, so java.xml would have
+moved into the program's packages. (2) `--java-namespaces` trees: `WORK/forms.all` holds java.xml's forms too, and the Clojure suite's
+`:jdk-extra` program passes its java.xml forms that way without a platform. (3) The reverse, the JDK's class set alone (everything
+under a prefix the JDK does not hold is the program's): it would also judge the shipped world's and javac's tool world's classes (jrt's own
+`jdk.internal.jrt.*`, the JDK build's tools), which no platform holds, so the shipped names could move. (4) A list of Ghidra's packages
+(`com/sun/msv/`, ...) beside the prefixes, as tool-module-prefixes is: not generic. (5) A whole tree is the JDK's when one of its packages
+is: a jar bundling `javax.xml.*` beside its own packages would put its own classes in jrt. Chosen: (1) narrowed by the JDK's packages,
+which acts only on classes j2g is told are the program's, so every run without `--entry-classes` is unchanged by construction.
+
+Nothing else changes. `program-classes` is empty without `--program` and `--entry-classes`; then `pkg-of` and `qualified?` take the
+old branches, and every Go name and package of the shipped and gate builds, javac's tool world (`--build-java`), Java's compiled level
+and the Clojure suite's programs are as before (only `bin/arbace-go`'s build_program passes `--entry-classes`: grep of bin/ and test/).
+With it, the set holds only classes under a JDK prefix: the samples of `test/programs` with `:java` modules (classpath, junit4, outside,
+java-project, scan) hold none (their sources' packages and the fixture jars' entries searched), so their names are unchanged too.
+
+Measured (light; no j2g run of the program). `test/j2g/gonames.ae --program ARGS` (new: a program's world from a j2g argument file, the
+converted JDK and jrt's manifest beside every class of the inputs, named under the old rule and under the rule as built) over round 3's
+`junitg1-j2g.args`, 60 s, 0.8 GB: 7,386 JDK classes, 11,035 classes of the inputs, 8,746 in the 15 `--entry-classes` trees; 434 top-level
+classes the program's own under the JDK's prefixes (msv's 331 and xsdlib's 103, none of java.xml's), 521 with their nested ones. Old rule:
+30 Go class names declared twice in jrt (the 63 Go files round 3's 686 member collisions name are all among their classes; e.g.
+AttributeState x4, XmlChars x2, Comparator, Field, Proxy, TimeZone, Util x3 beside the JDK's) and 521 program classes in jrt (round 3's
+import cycles: jrt importing the program's package). Rule as built: 0 and 0. `bin/j2g-unit`'s new `test-program-classes` (fixtures
+`test/j2g/unit/jdklike`: `com.sun.demo.XmlChars` and `com.sun.xml.util.XmlChars`, `javax.xml.bind.Probe`; `jdklike-jdk`, a `:jdk-extra`
+tree: `javax.xml.Probe` (a package jdk/forms holds) and `com.sun.org.apache.xerces.internal.jaxp.Probe` (only the platform's java.xml));
+its control, the old rule, gives both XmlChars the Go name XmlChars in jrt: 8 of 8 pass. The whole `bin/j2g-unit`: 390 pass, 7 fail
+(invokers 6, type annotations 1), the same 7 failing with HEAD's j2g sources on this host executable (j2g-cut-iface-1201's base).
+`bin/java-project test` (REPR_JAVA_EXE javac-3cd222edc473b33e161d, the same host): 75 passed, 0 failed. `bin/javac-vendor names` (gonames'
+worlds): the shipped world's 7,386 and javac's tool world's 11,036 classes, 0 Go names declared twice, as before. No heavy run.
