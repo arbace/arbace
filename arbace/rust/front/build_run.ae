@@ -3029,6 +3029,20 @@
                                                      :else x)))
                ours)
         po (prep ours) pr (prep rec)
+        ;; (the host's pack census of 2026-12-03, its 11 `host-compare` rows) what the judgment's comparisons leave out, applied to
+        ;; both sides as compared, so after o0-normalize, whose SimplifyConstCondition reads the mark: a scalar's :mono-const mark
+        ;; (600c's, `(scalar BITS SIZE :mono-const)`, ours alone: 3 rows), and the span file of a closure's or coroutine's aggregate
+        ;; under the library tree's root (the own tree's `library/alloc/src/...`, the record's Cargo's trimmed `alloc/src/...`:
+        ;; 8 rows), a span that names the closure's type in MIR's dumps and rustc's diagnostics, never read at the run
+        span-file (fn [^String s] (let [s (lib-loc-file s)] (if (str/starts-with? s "library/") (subs s 8) s)))
+        fin (fn fin [x] (cond (and (seq? x) (= 'scalar (first x)) (= :mono-const (last x))) (apply list (butlast x))
+                              (and (seq? x) (#{'closure 'coroutine} (first x)) (string? (last x)))
+                              (apply list (concat (map fin (butlast x)) [(span-file (last x))]))
+                              (seq? x) (apply list (map fin x))
+                              (vector? x) (mapv fin x)
+                              (map? x) (into {} (for [[k v] x] [k (fin v)]))
+                              :else x))
+        fo (fin po) fr (fin pr)
         ;; queue 493: the instance's local types Freeze or not (CopyProp's SSA of a shared-borrowed local), by their :tc
         fz (into {} (for [l (:locals ours) :let [t (:tc (meta (:ty l)))] :when t]
                       [(norm (:ty l)) (try (boolean ((requiring-resolve 'arbace.rust.front.passes/freeze?) t)) (catch Throwable _ false))]))
@@ -3049,8 +3063,8 @@
         lt (fn [b] (mapv :ty (:locals b)))
         cut (fn [x] (let [t (pr-str x)] (subs t 0 (min 160 (count t)))))]
     (cond
-      (and (= (bl po identity) (bl pr identity)) (= (lt po) (lt pr))) [:equal]
-      (and (= (bl po strip-storage) (bl pr strip-storage)) (= (lt po) (lt pr))) [:equal-but-storage]
+      (and (= (bl fo identity) (bl fr identity)) (= (lt fo) (lt fr))) [:equal]
+      (and (= (bl fo strip-storage) (bl fr strip-storage)) (= (lt fo) (lt fr))) [:equal-but-storage]
       :else
       (let [outer *freeze-ty?*
             fz? (fn [t] (if (contains? fz t) (fz t) (boolean (and outer (outer t)))))
@@ -3058,6 +3072,7 @@
             sv? (when (or (seq sv) outer-sv) (fn [k] (or (get sv k) (when outer-sv (outer-sv k)))))
             [no ko] (binding [*freeze-ty?* fz? *switch-variants* sv?] (o0-normalize po true (:zst-locals ours)))
             [nr _] (binding [*freeze-ty?* fz? *switch-variants* sv?] (o0-normalize pr))
+            no (fin no) nr (fin nr)
             _ (when-let [d (System/getenv "RF_PACK_DUMP")]
                 (.mkdirs (File. ^String d))
                 (spit (str d "/" (Math/abs (hash [no nr])) ".edn") (with-out-str (prn :ours) (prn no) (prn :record) (prn nr))))]
