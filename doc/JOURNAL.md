@@ -27884,3 +27884,37 @@ Exports against slice 24's: addr2line's 3 changed bodies are fd9f6c420's, gimli'
 
 Why: the coordinator's slice 26. Alternatives considered: my own whole core export at the merged head (stopped for 600c's, made at
 nearly the same code); measuring again with 600c's e0c76f12e (the FlattenCompat class; slice 27, the measure had started).
+
+## 2026-12-04 — Slices 54g-55g, board items 3 and 5: rsi-probe, wrap_copy, the probe state (queue 600g, VM)
+
+54g: the intrinsics and unwind rsi-builds on a root-rewritten snapshot of 600c's lib-unit (one process per sample, from a
+frozen copy of bin/rust-front). Census totals: intrinsics 37 rows (no record's instance 33, no export 2, differs 1,
+unevaluated constant 1); unwind 29 rows (no record 17, differs 8, no export 3, unevaluated constant 1). The differs are
+core's AlignedStorage::new (locals 3 against 2), core's downcast_unchecked_ref x3 (move against copy), and std's catch_unwind
+x5 (the fn pointer's safety, the host's (d)). Wasted: collect.ae's commit changed core-attrs' key, and the two runs and a
+probe each recomputed core-attrs at once (17 minutes each, one file). The board now says to run `bin/rust-front
+core-attrs` once first.
+
+55g (74c3d6f2b): `bin/rust-front rsi-probe SAMPLE REGEX`, one instance's pack-compare without a whole run. rsi-build
+--native-lib with RF_PROBE: the plan's roots the regex finds, plus one root of another def as the crossed control, judged
+against the record; the run ends after the plan, its lines printed. Its work dir is RF_PROBE_WORK, so a finished rsi-build's
+is never written. Checked on s46's known verdicts (init_front and RawVecInner::deallocate equal-o0, wrap_copy differs, the
+control differs). Alternatives: reusing a finished rsi-build's work dir, as the board first asked. Its plan state is not on
+disk, and an rsi-build in that dir would overwrite the run's logs.
+
+Board item 3, wrap_copy (beee17b25; tooling 9a80cb1b9, RF_PACK_DUMP_PRE=1). The pre-normalize dump showed the cause:
+prune-const-arms folds `if false` (debug_assert!) at the instance but kept `_t = const false` in the arm block. o0's
+SimplifyCfg then merged the arm's body into that block (early index) where rustc, whose SingleUseConsts drops the assignment
+first, collapses the empty goto (the body keeps its place). The coordinator's suspect, 47g's IS_ZST fold, was ruled out
+by replaying the dump through o0's steps with the :mono-const fold in either order (the same block map). 600e's 45e had
+ruled out match lowering and SimplifyCfg's port on replicas. Probe: wrap_copy equal-o0; 59 other verdict lines unchanged.
+
+Board item 5, the probe state (d9f2c3f39): rsi-probe took 8 minutes of which the program's bodies and collection are most
+(std: bodies built 100 s, program-facts 319 s of 470 s). The collection's part the plan reads is kept by key and a warm
+probe builds no body and collects nothing. The key is strict (the code, every input by contents, the settings) as the
+coordinator asked; RF_PROBE_STATE=reuse takes the newest state of the same program and record for fixes that leave the
+collection (the instances, the compare, the exports), naming what changed. Alternatives: keeping the whole program's front
+in memory (a resident process; not a disk state, and its lifetime unmanaged); keying by the inputs alone (a front fix
+could leave stale roots unnoticed). Check: cold 508 s (writes the state), warm 186 s from another work dir, the 142
+rsi-probe lines equal (5 roots with a program closure's sort_by, the control, 117 callees). A first key held the work
+dir's upstream-defs.txt path and missed across work dirs; the key now takes every file by its contents (s60, stopped).
