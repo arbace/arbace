@@ -136,9 +136,14 @@ expect "A15: the forms in forms.all, byte for byte bin/javac-vendor's read of th
     [ "$(find "$1/org/xml" -name "*.ae" | wc -l)" = 4 ] && [ -f "$1/demo/xmlerr/Where.ae" ]' _ "$w/jx/forms.all" "$root/jdk/javac/forms"
 expect "A15: the forms' headers name jdk26u's paths" \
   has "$w/jx/forms.all/org/xml/sax/Locator.ae" ";; Converted from jdk26u src/java.xml/share/classes/org/xml/sax/Locator.java by arbace.repr.java"
-expect "A15: java.xml's resources the first directory of resources.jars (the catalog, Xerces' messages; no HTML)" \
-  bash -c 'cd "$1" && [ "$(ls | tr "\n" " ")" = "001-java.xml " ] && [ -f 001-java.xml/jdk/xml/internal/jdkcatalog/JDKCatalog.xml ] \
-    && [ -f 001-java.xml/com/sun/org/apache/xerces/internal/impl/msg/XMLMessages.properties ] && [ -z "$(find . -name "*.html")" ]' _ "$w/jx/resources.jars"
+expect "A15: java.xml's resources the first directory of resources.jars (no HTML), but those the JDK's data holds (the catalog, Xerces' messages), left to the JDK's copy and listed in resources.jdk-data" \
+  bash -c 'cd "$1" && [ "$(ls | tr "\n" " ")" = "001-java.xml " ] && [ -z "$(find . -name "*.html")" ] \
+    && [ -n "$(find 001-java.xml -type f | head -1)" ] \
+    && for f in jdk/xml/internal/jdkcatalog/JDKCatalog.xml com/sun/org/apache/xerces/internal/impl/msg/XMLMessages.properties; do
+         [ ! -e "001-java.xml/$f" ] && [ -f "$3/$f" ] && grep -qxF "java.xml $f" "$2" || exit 1; done \
+    && while read -r m f; do [ "$m" = java.xml ] && [ -f "$3/$f" ] && [ ! -e "001-java.xml/$f" ] || exit 1; done < "$2" \
+    && ! (cd 001-java.xml && find . -type f | sed "s|^\./||" | while read -r f; do [ -f "$3/$f" ] && echo "$f"; done | grep -q .)' \
+  _ "$w/jx/resources.jars" "$w/jx/resources.jdk-data" "$root/jdk/data"
 expect "A15: outside.args names the variants' directory, by digest, holding SecuritySupport.ae" \
   bash -c '[ "$(sed -n 1p "$1/outside.args")" = --variants ] && d=$(sed -n 2p "$1/outside.args") && [ "$(wc -l < "$1/outside.args")" = 2 ] \
     && [[ $d == "$1"/variants/????????????????????  ]] && cmp -s "$d/SecuritySupport.ae" "$2/overlay/jdk/javac/variants/SecuritySupport.ae"' _ "$w/jx" "$root"

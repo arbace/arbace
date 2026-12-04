@@ -705,7 +705,10 @@ data, `:java`:
   as a module's; no `classes` step (the platform has them). Its forms join `WORK/forms.all` (j2g's `pkg-of` puts the
   JDK's packages into jrt, `tool-module-prefixes` names java.xml's classes by their binary names; a class with forms
   wins over the edge's declaration, `env/known?`), its resources (the module's other files but HTML: Xerces'
-  messages, the JDK catalog) are `WORK/resources.jars/001-MODULE`, and its `:variants` (files, or directories of
+  messages, the JDK catalog) are `WORK/resources.jars/001-MODULE`, but a resource the program's JDK data already holds
+  (`jdk/data`, or `$JRT_CONV`'s): that is the module's own as the JDK image serves it (the build strips the properties'
+  comments), left to the JDK's copy and listed in `WORK/resources.jdk-data`, since j2g refuses a resource embedded twice
+  (2026-12-04, job 4's round 3: java.xml's 108 such files, 93 equal and 15 differing only by the comments), and its `:variants` (files, or directories of
   `.ae` files) are copied into `WORK/variants/DIGEST` and named by `--variants` in `outside.args`, which
   `--build-program` appends to j2g's arguments and keys: `bin/arbace-go`, j2g, the shipped runtime and `gate_key`
   are unchanged. The rest of the module stays declared outside with `:outside [:platform]` (A8). The fixture of the
