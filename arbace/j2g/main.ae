@@ -51,6 +51,14 @@
                        the Ghidra case study's G2 plan; repeated); its classes under a JDK
                        prefix in a package neither --jdk's forms nor --outside-platform holds
                        are the program's own (names/program-classes, J2G-SPEC §4.2)
+    --entry-location NAME=PATH
+                       with --resources, the class-path entry NAME (a --resources directory's
+                       name, with --entry-classes) is at PATH as the JDK's class path would
+                       name it: its translated classes' class files answer getResource under
+                       PATH, jar:file:PATH!/p/C.class for a PATH ending with .jar, else
+                       file:PATH/p/C.class (META-INF/arbace/locations; J2G-SPEC §10.3, \"Class
+                       files by entry location\"; repeated); an entry without one keeps A5's
+                       jar: URL naming the executable
     --package-manifest MANIFEST=DIR
                        with --program, a class path jar's manifest (its META-INF/MANIFEST.MF)
                        and the Java forms tree DIR of the classes it holds: each named package
@@ -212,6 +220,8 @@
       "--resources" (recur (rest more) (update opts :resources (fnil conj []) (first more)))
       ;; A17: a class-path entry's classes, NAME=DIR
       "--entry-classes" (recur (rest more) (update opts :entry-classes (fnil conj []) (first more)))
+      ;; the Ghidra demo's job 4, round 5: a class-path entry's location, NAME=PATH
+      "--entry-location" (recur (rest more) (update opts :entry-locations (fnil conj []) (first more)))
       ;; a class path jar's manifest and its classes' forms, MANIFEST=DIR (jar-manifest-1201)
       "--package-manifest" (recur (rest more) (update opts :package-manifests (fnil conj []) (first more)))
       ;; --program: a Java forms tree's package namespaces embedded as no-op loaders (REAP7b, RPS93)
@@ -1130,6 +1140,24 @@
                (throw (ex-info (str "j2g: --entry-classes " spec ": no --resources directory " nm) {}))
                {k (meta/tree-class-names (subs spec (inc i)))}))))))
 
+(defn- entry-locations
+  "--entry-location's locations by entry: {k path}, k the index of the --resources directory NAME names (an error
+  when none does, or when one is named twice); PATH as given (the JDK's class path names an entry by the path given)."
+  [opts]
+  (let [names (embed/resource-dir-names (:resources opts))]
+    (reduce (fn [m spec]
+              (let [i (.indexOf ^String spec "=")
+                    _ (when-not (pos? i) (throw (ex-info (str "j2g: --entry-location " spec ": not NAME=PATH") {})))
+                    nm (subs spec 0 i)
+                    p (subs spec (inc i))
+                    k (.indexOf ^java.util.List names nm)]
+                (cond
+                  (neg? k) (throw (ex-info (str "j2g: --entry-location " spec ": no --resources directory " nm) {}))
+                  (str/blank? p) (throw (ex-info (str "j2g: --entry-location " spec ": no path") {}))
+                  (contains? m k) (throw (ex-info (str "j2g: --entry-location " spec ": " nm " has a location already") {}))
+                  :else (assoc m k p))))
+            {} (:entry-locations opts))))
+
 (defn- program-classes!
   "names' program-classes set for this run (J2G-SPEC §4.2, \"As built: a program's own classes under the JDK's
   prefixes\"): of the --entry-classes trees' classes (a program's class path entries), those under a JDK prefix in a
@@ -1174,7 +1202,12 @@
         (let [f (io/file dir "entries")]
           (write! (str f) (meta/entries-text (meta/entries-listing (:user-owners opts) (keys data)
                                                                    (entry-classes opts))))
-          {meta/entries-resource f})))))
+          {meta/entries-resource f}))
+      ;; the entries' locations (--entry-location): where their class files' URLs point
+      (when (seq (:entry-locations opts))
+        (let [f (io/file dir "locations")]
+          (write! (str f) (meta/locations-text (entry-locations opts)))
+          {meta/locations-resource f})))))
 
 (defn- meta-report
   "report.edn's part of a program's metadata: the registry, the metadata's roots, the reflective

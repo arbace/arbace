@@ -3459,6 +3459,11 @@ errors), as on the JVM. `test-resource` and `test-resources-with-spaces` pass: a
 through a `URLClassLoader` of a temporary directory equals the file's URL (`as-url`), and
 `spit` and `slurp` through it work.
 
+Since the Ghidra demo's job 4, round 5 (2026-12-04; J2G-SPEC.md §10.3, "Class files by entry location"): a translated
+class's class file answers under its entry's location when j2g's `--entry-location` gives one (`META-INF/arbace/locations`),
+`jar:file:/PATH!/p/C.class` for a jar's, `file:/PATH/p/C.class` for a class directory's, its connection refusing the bytes
+as A5's does; without a location A5's URL naming the executable stays.
+
 ## Amendments
 
 FX6 (resources by URL: `ClassPathResources`, the class loaders' `getResource` and

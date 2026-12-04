@@ -125,6 +125,75 @@
           (set! listings ls))))
     listings)
 
+  (field ^:private ^:static ^{:tag (Map Integer String)} locations)
+
+  (method ^:private ^:static ^:synchronized locations ^{:tag (Map Integer String)} []
+    (when (nil? locations)
+      (let [^{:tag (Map Integer String)} m (^:diamond HashMap.)
+            b (ClassPathResources/bytes0 "META-INF/arbace/locations")]
+        (when (some? b)
+          (for-each [^String line (.split (String. b StandardCharsets/UTF_8) "\n")]
+            (let [i (.indexOf line \space)]
+              (when (> i 0)
+                (.put m
+                      (Integer/parseInt (.substring line 0 i))
+                      (.substring line (unchecked-add-int i 1)))))))
+        (set! locations m)))
+    locations)
+
+  (field ^:private ^:static ^:final ^URLStreamHandler locatedFileHandler (LocatedFileHandler.))
+
+  (field ^:private ^:static ^:final ^URLStreamHandler locatedJarHandler (LocatedJarHandler.))
+
+  (defclass ^:static ^:final LocatedFileHandler
+    :extends URLStreamHandler
+
+    (method ^:protected openConnection ^URLConnection [this ^URL u]
+      (NoClassFileConnection. u)))
+
+  (defclass ^:static ^:final LocatedJarHandler
+    :extends Handler
+
+    (method ^:protected openConnection ^URLConnection [this ^URL u]
+      (NoClassFileConnection. u)))
+
+  (defclass ^:static ^:final NoClassFileConnection
+    :extends URLConnection
+
+    (constructor [this ^URL u] (super. u))
+
+    (method ^:public connect :throws [IOException] ^void [this]
+      (throw (FileNotFoundException.
+               (java-str (.-url this) " (a translated class has no class file)"))))
+
+    (method ^:public getInputStream :throws [IOException] ^InputStream [this]
+      (.connect this)
+      nil))
+
+  (method ^:private ^:static locatedClassFile ^URL [^String name]
+    (let [^{:tag (Map Integer String)} ls (ClassPathResources/locations)]
+      (when-not (.isEmpty ls)
+        (let [^{:tag (List Integer)} hs (ClassPathResources/holders name)
+              ^String loc (when-not (.isEmpty hs) (cast String (.get ls (.get hs 0))))]
+          (when (some? loc)
+            (try
+              (let [^:mutable f (File. loc)]
+                (try
+                  (set! f (.getCanonicalFile f))
+                  (catch IOException e (set! f (.getAbsoluteFile f))))
+                (let [base (.toString (ParseUtil/fileToEncodedURL f))
+                      enc (ParseUtil/encodePath name false)]
+                  (if (.endsWith loc ".jar")
+                      (URL. nil (java-str "jar:" base "!/" enc) locatedJarHandler)
+                      (URL. nil
+                            (java-str (if (.endsWith base "/") base (java-str base "/")) enc)
+                            locatedFileHandler))))
+              (catch MalformedURLException e nil)))))))
+
+  (method ^:private ^:static classFileURL ^URL [^String name]
+    (let [u (ClassPathResources/locatedClassFile name)]
+      (if (some? u) u (ClassPathResources/embeddedURL name))))
+
   (method ^:private ^:static lists ^boolean [^int k ^String name]
     (let [^{:tag (List (List String))} ls (ClassPathResources/listings)]
       (and (and (>= k 0) (< k (.size ls)))
@@ -252,7 +321,7 @@
                   ^URL u (when (some? b) (ClassPathResources/inDirectory b name))]
               (when (some? u) (return u))))
           (if (ClassPathResources/classFile name)
-              (ClassPathResources/embeddedURL name)
+              (ClassPathResources/classFileURL name)
               (let [^{:tag (List URL)} ds (ClassPathResources/directoryURLs name)]
                 (when-not (.isEmpty ds) (cast URL (.get ds 0))))))))
 
@@ -265,7 +334,7 @@
           (when (ClassPathResources/embedded0 copy)
             (.add urls (ClassPathResources/embeddedURL copy)))))
       (when (and (.isEmpty urls) (ClassPathResources/classFile name))
-        (.add urls (ClassPathResources/embeddedURL name)))
+        (.add urls (ClassPathResources/classFileURL name)))
       (when (.isEmpty urls) (.addAll urls (ClassPathResources/directoryURLs name)))
       (for-each [^String d (ClassPathResources/path)]
         (let [b (ClassPathResources/directoryURL d)

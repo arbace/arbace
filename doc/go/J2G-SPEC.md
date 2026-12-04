@@ -3389,6 +3389,30 @@ directory for it), so its classes are listed nowhere; a scanner that opens the j
 `ResolverUtil`'s `JarInputStream` over `extractPath(url)`) finds the executable, no jar. Fixtures: `test/programs/scan`,
 `test/j2g/unit/scan` (`bin/j2g-unit`'s `entries:`).
 
+**Class files by entry location** (the Ghidra demo's job 4, round 5; branch `ghidra-job4-1203`, 2026-12-04). A5's URL of a
+translated class's class file names the executable, `jar:file:EXE!/p/C.class`, so code that finds a class's jar or class
+directory from that URL finds the executable: Ghidra's `SystemUtilities.getSourceLocationForClass` takes EXE for a jar, and
+`Application.getModuleForClass` asserts that its name ends in `.jar` and takes its grandparent for the module ("Expected jar
+file but got: .../junitg1", then "module not found: work" for SleighLanguageValidator's `language_definitions.rxg`: G1's
+SolverTest, job 4's round 4). `--entry-location NAME=PATH` (with `--resources` NAME and `--entry-classes` for it; repeated)
+gives an entry the path the JDK's class path would name for it, embedded as `META-INF/arbace/locations` (`K PATH` a line,
+`arbace.j2g.meta/locations-text`); `ClassPathResources.find` and `findAll` answer a translated class's class file under the
+location of the first entry whose listing names it (A17's): `jar:file:/PATH!/p/C.class` when PATH ends with `.jar` (the
+module's jar, as an installation's `lib/`), else `file:/PATH/p/C.class` (a class directory), PATH made absolute and canonical
+as the JDK's class path makes its entries. Ghidra then finds a jar's module as its `lib/` parent's parent, or, for a
+directory, the module whose source tree holds the class's `.java` (`findModuleForJavaSource`), as from the reference's
+class directories. Still no class bytes: such a URL's connection (`NoClassFileConnection`, behind the handlers
+`LocatedFileHandler` and `LocatedJarHandler`) throws `FileNotFoundException` at `connect`, so `getResourceAsStream` answers
+null as for A5's URL; only the URL's text read back into a new `URL` (the default handlers) opens what the host's file at
+PATH holds, as the JDK would. An entry without a location, a class of no entry, and every resource keep their URLs (A5,
+A17). The program's side: a `:java` module's `:location` (`bin/java-project`: resolved as `:src`, its entry
+`resources.jars/NNN-MODULE` made even when it has no resource, listed in `WORK/locations`), which `bin/arbace-go
+--build-program` passes as `--entry-location`. Not done: `Class.getProtectionDomain().getCodeSource()` stays null for every
+class (jdk26u's `allPermDomain`, j2g's support form of java-tail-1125: a code source a class would need jrt's `Class` to hold
+its entry; no Ghidra code of G1's path asks it, only `CertificateManagerLauncher`); A17's package URLs (`getResources("p")`)
+still name the executable. Fixtures: `test/programs/locations` (a jar's and a directory's locations, the controls: an entry
+without one, the refused bytes, an absent class, a resource) and `test/programs-fail/bad-location`.
+
 **Packages from a jar's manifest** (jar-manifest-1201, 2026-12-01). jrt makes a class's `java.lang.Package` on demand
 with its name alone (`go/arbace/jrt/classloader.ae`'s `classPackage`), the JDK's answer for a class path directory; a
 class path jar's packages the JDK defines from the jar's manifest (jdk26u's `BuiltinClassLoader.defineOrCheckPackage` and

@@ -763,6 +763,14 @@ data, `:java`:
   `Name: p/q/` first, then the main section; J2G-SPEC §10.3, "Packages from a jar's manifest"). The ANTLR tool's
   `Tool.class.getPackage().getImplementationVersion()` is `3.5.2` so (the Ghidra demo's A12: its antlr module's binary jar).
   Fixture: `test/programs/java-project` (toylib's binary jar's manifest, `test/java/project/make-jars`; its runs the JDK's).
+- **A module's location** (`:location PATH`, 2026-12-04, ghidra-job4-1203; the Ghidra demo's job 4, round 5): the path the
+  JDK's class path would name for the module's entry, a jar (PATH ending with `.jar`) or a class directory, resolved as
+  `:src` is; `bin/java-project` makes the entry `resources.jars/NNN-MODULE` even when the module has no resource and lists
+  it in `WORK/locations` (`NNN-MODULE`, a tab, PATH a line), and `--build-program` gives j2g `--entry-location
+  NNN-MODULE=PATH`: the module's classes' `getResource("p/C.class")` answers `jar:file:/PATH!/p/C.class` or
+  `file:/PATH/p/C.class` (no bytes behind it), as code that finds a class's jar or directory by that URL expects (Ghidra's
+  `Application.getModuleForClass`; J2G-SPEC §10.3, "Class files by entry location"). Fixtures: `test/programs/locations`,
+  `test/programs-fail/bad-location`.
 - **A dependency's variants** (`:patches`, 2026-11-11, ghidra-g1b; GH8 (iii) for third-party sources): an
   artifact module's `:patches`, unified diffs applied in order (`patch -p1`) over its unpacked sources jar
   before the closure, each in the module's sources key and listed with its digest and the files it changes
