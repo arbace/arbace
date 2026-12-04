@@ -2183,7 +2183,7 @@
     :tuple (every? generic-zst? (second g))
     false))
 
-(declare o0-single-use-consts o0-simplify-const-condition strip-storage)
+(declare o0-single-use-consts o0-simplify-const-condition strip-storage plain-place)
 
 (defn prune-const-arms
   "queue 498: BODY with SimplifyConstCondition's folds (simplify_branches.rs, -O0): a switch whose operand is a constant scalar,
@@ -2208,10 +2208,27 @@
                        (recur (pop stack) seen)
                        (recur (into (pop stack) (succ (term i))) (conj seen i)))
                      seen))]
-        (assoc body :blocks (vec (map-indexed (fn [i b] (cond (not (live i)) (assoc b :stmts [] :term '(unreachable))
-                                                              (folded i) (assoc b :term (term i))
-                                                              :else b))
-                                              blocks)))))))
+        ;; queue 600g (board item 3, wrap_copy): a fold through SingleUseConsts' one-use local drops that local's `_t = const C`
+        ;; too (a local with debug info is no candidate), as rustc's SingleUseConsts does before SimplifyConstCondition folds: the folded
+        ;; block is then an empty goto, which SimplifyCfg collapses into its predecessor's edge (the arm's body keeps its own
+        ;; place) instead of merging the arm's body into it (wrap_copy's two debug_assert! arms, blocks 16 and 17 against the
+        ;; record's 40 and 33)
+        (let [op-local (fn [t] (let [op (second t)] (when (and (seq? op) (#{'copy 'move} (first op)) (= 2 (count op))) (plain-place (second op)))))
+              inits (fn [b] (set (keep (fn [s] (when (and (seq? s) (= 'assign (first s)) (plain-place (second s))
+                                                         (let [rv (nth s 2 nil)] (and (seq? rv) (= 'use (first rv)) (seq? (second rv)) (= 'const (first (second rv))))))
+                                                (plain-place (second s))))
+                                       (:stmts b))))
+              sb-inits (into #{} (mapcat inits (:blocks sb)))
+              dropped (into {} (for [i folded :let [l (op-local (:term (nth blocks i)))]
+                                     :when (and l (not (sb-inits l)))
+                                     b blocks s (:stmts b)
+                                     :when (and (seq? s) (= 'assign (first s)) (= l (plain-place (second s))))]
+                                 [l true]))
+              drop-init (fn [ss] (if (empty? dropped) ss (filterv #(not (and (seq? %) (= 'assign (first %)) (contains? dropped (plain-place (second %))))) ss)))]
+          (assoc body :blocks (vec (map-indexed (fn [i b] (cond (not (live i)) (assoc b :stmts [] :term '(unreachable))
+                                                                (folded i) (-> b (assoc :term (term i)) (update :stmts drop-init))
+                                                                :else (update b :stmts drop-init)))
+                                                blocks))))))))
 
 (defn closure-aggregates
   "queue 503: a library closure's aggregate as rustc's MIR of the instance writes it: the built body's `(closure TEXT []
