@@ -367,6 +367,26 @@
                  (concat (when (and im (nil? (:trait im))) (:predicates im))
                          (:predicates (get (:fns c/*si*) d))))))))
 
+(declare fn-traits)
+
+(defn- fn-sugar-binder
+  "queue 600g (51g): a local Fn-trait clause's Fn-sugar binder regions (collect's elided `[:re-bound nil N]`, 1-based) as the
+  interface writes a library clause's (`'^^#N-1`, `[:re-bound nil :inner N-1]`), so erase keeps them: a closure whose
+  signature is deduced from `F: FnMut(&T, &T) -> bool` gets rustc's late-bound `for<'a, 'b>` in its type (deduce_closure_signature
+  keeps the bound's binder), as a library clause's closure already did; other clauses unchanged"
+  [cl]
+  (let [fnish? (case (first cl)
+                 :trait (contains? fn-traits (first (second cl)))
+                 :proj (= "core::ops::function::FnOnce::Output" (second cl))
+                 false)
+        inner (fn inner [x] (cond (and (vector? x) (= :re-bound (first x)) (nil? (second x)) (= 3 (count x)) (number? (nth x 2)))
+                                  [:re-bound nil :inner (dec (long (nth x 2)))]
+                                  (and (vector? x) (#{:dyn :fnptr} (first x))) x
+                                  (vector? x) (mapv inner x)
+                                  (map? x) (into {} (for [[k v] x] [k (inner v)]))
+                                  :else x))]
+    (if fnish? (inner cl) cl)))
+
 (defn- register-obligations! [d args]
   (when *obligations*
     ;; a trait's method: its trait's `Self: Trait<..>` predicate first (predicates_of a trait item)
@@ -377,7 +397,7 @@
       (when (and n (>= (count args) n))
         (swap! *obligations* conj [:trait [tr (vec (take n args))]])))
     (doseq [cl (fn-clauses d)]
-      (swap! *obligations* conj (erase (c/subst cl (vec args)))))))
+      (swap! *obligations* conj (erase (c/subst (fn-sugar-binder cl) (vec args)))))))
 
 (defn- instantiate-late
   "instantiate_binder_with_fresh_vars: a signature's late-bound regions (anonymous or named, not those a trait object's
