@@ -1361,14 +1361,25 @@
 (defn- alloc-text
   "write_allocation: an allocation's bytes, sixteen a line (an offset column past sixteen bytes), as ASCII beside"
   [id bytes & [static]]
-  (if (:deferred static)
+  (cond
+    ;; queue 600 (rust-host-1203b): a TypeId's allocation (GlobalAlloc::TypeId), `(typeid for T)`, no bytes
+    (and (vector? bytes) (= :type-id (first bytes)))
+    (str "\nalloc" id " (typeid for " (nth bytes 2) ")\n")
+    (:deferred static)
     ;; queue 542: a static whose value is deferred: its path, no bytes (build_run's alloc-bytes reads none: the static declared)
     (str "\nalloc" id " (static: " (:name static) ", deferred)\n")
+  :else
   (let [n (count bytes)
         w (max 1 (count (Long/toHexString (long n))))
         center (fn [^String t width] (let [pad (max 0 (- width (count t))) l (quot pad 2)]
                                        (str (apply str (repeat l "─")) t (apply str (repeat (- pad l) "─")))))
-        hexs (fn [x] (cond (map? x) (str "╾" (center (str "alloc" (:ptr x) "<imm>") 21) "╼ ")
+        hexs (fn [x] (cond (and (map? x) (:off x))
+                           ;; queue 600 (rust-host-1203b): a pointer at an offset (a TypeId's half: GlobalAlloc::TypeId's
+                           ;; provenance, not immutable), `{ptr:?}`, else `{ptr:#?}` (`a6+0x..`) when longer than 21
+                           (let [o (str "+0x" (Long/toHexString (long (:off x))))
+                                 tg (str "alloc" (:ptr x) o)]
+                             (str "╾" (center (if (> (count tg) 21) (str "a" (:ptr x) o) tg) 21) "╼ "))
+                           (map? x) (str "╾" (center (str "alloc" (:ptr x) "<imm>") 21) "╼ ")
                            (= :ptr-rest x) ""
                            :else (format "%02x " (bit-and (long x) 0xff))))
         ascii (fn [x] (cond (map? x) "╾──────╼" (= :ptr-rest x) ""
@@ -3594,12 +3605,37 @@
         [(vec (mapcat first parts)) (or (second (first parts)) 1)])
       :else (unsupported "a static's value" (:kind x)))))
 
+(defn- type-id-of-call
+  "queue 600 (rust-host-1203b): the type T when the static D's initializer X is `TypeId::of::<T>()` (core::any's
+  `{impl#N}::of`, its callee's type by the static's own typeck results), else nil"
+  [d x]
+  (let [x (loop [x x] (if (and (map? x) (#{:paren :drop-temps} (:kind x))) (recur (:expr x)) x))]
+    (when (and (map? x) (= :call (:kind x)) (empty? (:args x)) (map? (:func x)))
+      (let [ft (binding [*res* (tc/body-results d)] (:ty (r-of (:func x))))]
+        (when (and (vector? ft) (= :fndef (first ft)) (re-matches #"core::any::\{impl#\d+\}::of" (str (second ft)))
+                   (= 1 (count (nth ft 2))))
+          (first (nth ft 2)))))))
+
+(defn- type-id-bytes
+  "queue 600 (rust-host-1203b): `TypeId::of::<T>()`'s value as CTFE's write_type_id writes it (mono/type-id-hash, 36g's port
+  of TyCtxt::type_id_hash): the u128's 16 bytes, each 8-byte half a pointer into T's GlobalAlloc::TypeId at the half as its
+  offset (build_run's indirect-type-id for an inline const, here a static's); [bytes align], or refused"
+  [tt]
+  (let [hx (or ((requiring-resolve 'arbace.rust.front.mono/type-id-hash) tt) (unsupported "a static's value" "TypeId::of of a type type_id_hash refuses"))
+        k [:type-id hx (binding [c/*in-value* false] (c/print-ty tt))]
+        id (or (get-in @*allocs* [:ids k])
+               (let [i (:next @*allocs*)] (swap! *allocs* #(-> % (assoc-in [:ids k] i) (update :next inc))) i))
+        half (fn [i] (.longValue (BigInteger. ^String (apply str (reverse (map #(apply str %) (partition 2 (subs hx (* 16 i) (* 16 (inc i))))))) 16)))]
+    [(vec (concat [{:ptr id :off (half 0)}] (repeat 7 :ptr-rest) [{:ptr id :off (half 1)}] (repeat 7 :ptr-rest))) 8]))
+
 (defn static-bytes [def]
   (when (string? def) (unsupported "a static's value" [:ext def]))
   (let [d (c/def-of def) x (:expr (:node d)) t (tc/erase-ty (c/type-of def))]
     ;; a string's allocation interned before the static's (the static's body built first)
     (when (and (= :lit (:kind x)) (#{"Str" "StrRaw"} (str (:lit-kind (:lit x))))) (lit-const (:lit x) false t))
-    (const-eval-bytes x t)))
+    (if-let [tt (when *allocs* (type-id-of-call d x))]
+      (type-id-bytes tt)
+      (const-eval-bytes x t))))
 
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a

@@ -3973,7 +3973,8 @@
 ;; ReprOptions (int, align, pack, flags, scalable, field_shuffle_seed: the DefPathHash's to_smaller_hash). A library ADT's
 ;; facts come from its sources (module-items): its attributes, variants, fields and their visibility (rustc_resolve's
 ;; try_resolve_visibility: inherited is the nearest module, a variant's field its enum's). Refused (nil): a program-local
-;; ADT, a constant generic argument, an array, a trait object, a function or closure type.
+;; ADT, a constant generic argument, an array, a trait object, a function or closure type (since rust-host-1203b a function
+;; pointer type is hashed).
 
 (defn- tid-le [x n] (let [x (long x)] (for [i (range n)] (bit-and (unsigned-bit-shift-right x (* 8 i)) 0xff))))
 (defn- tid-isz [x] (if (< (long x) 0xff) [x] (cons 0xff (tid-le x 8))))
@@ -4193,6 +4194,15 @@
                          (and (vector? a) (= :cval (first a))) (throw (ex-info "type-id: a constant argument" {}))
                          :else (cons 1 (tid-ty a))))
 
+(def ^:private tid-abis
+  "rustc_abi's ExternAbi::ALL_VARIANTS by their strings (extern_abi.rs' abi_impls!, rustc 1.99.1): a variant's packed index
+  its position"
+  ["C" "C-unwind" "Rust" "Swift" "aapcs" "aapcs-unwind" "avr-interrupt" "avr-non-blocking-interrupt" "cdecl" "cdecl-unwind"
+   "cmse-nonsecure-call" "cmse-nonsecure-entry" "custom" "efiapi" "fastcall" "fastcall-unwind" "gpu-kernel" "msp430-interrupt"
+   "ptx-kernel" "riscv-interrupt-m" "riscv-interrupt-s" "rust-call" "rust-cold" "rust-invalid" "rust-preserve-none" "stdcall"
+   "stdcall-unwind" "system" "system-unwind" "sysv64" "sysv64-unwind" "tail" "thiscall" "thiscall-unwind" "unadjusted"
+   "vectorcall" "vectorcall-unwind" "win64" "win64-unwind" "x86-interrupt"])
+
 (defn- tid-ty
   "TyKind's StableHash bytes of the type T (regions erased)"
   [t]
@@ -4224,6 +4234,15 @@
                preds (concat (when principal [(concat [0] (tid-fp (did (first principal))) (tid-list tid-arg (vec (second principal))))])
                              (for [h (sort ucmp (map did autos))] (concat [2] (tid-fp h))))]
            (concat [16] (tid-list (fn [p] (concat p (tid-list identity []))) preds) (tid-region (nth t 2))))
+    ;; queue 600 (rust-host-1203b): TyKind::FnPtr(Binder<FnSigTys>, FnHeader) (rustc 1.99.1's rustc_type_ir ty_kind.rs): the
+    ;; binder's value, FnSigTys' inputs_and_output (a &List of the inputs then the output), then its bound vars' list (empty: a
+    ;; late-bound region is refused by tid-region); FnHeader's FnSigKind, its flags u8 (the ExternAbi's packed index, the
+    ;; abi_impls! list's position, | 64 when safe | 128 when C-variadic) and its splatted u8 (255: none)
+    :fnptr (let [{:keys [inputs output safety abi c-variadic]} (second t)
+                 i (.indexOf ^java.util.List tid-abis (or abi "Rust"))]
+             (when (neg? i) (throw (ex-info (str "type-id: the ABI " abi) {})))
+             (concat [14] (tid-list tid-ty (conj (vec inputs) output)) (tid-list identity [])
+                     [(bit-or i (if (= :unsafe safety) 0 64) (if c-variadic 128 0)) 255]))
     :never [21]
     :tuple (cons 22 (tid-list tid-ty (second t)))
     (throw (ex-info (str "type-id: the type " (pr-str t)) {}))))

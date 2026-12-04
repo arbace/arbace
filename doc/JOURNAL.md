@@ -27884,3 +27884,59 @@ Exports against slice 24's: addr2line's 3 changed bodies are fd9f6c420's, gimli'
 
 Why: the coordinator's slice 26. Alternatives considered: my own whole core export at the merged head (stopped for 600c's, made at
 nearly the same code); measuring again with 600c's e0c76f12e (the FlattenCompat class; slice 27, the measure had started).
+
+## 2026-12-03 — Rust C6: the runtime's IR assembled from lib-unit's own outputs (queue 600-7, the host)
+
+What was done (branch `rust-host-c6` off 600-rust-l2-whole-closure bc044c6eb, pushed to mac; doc/rust/RUST-NOTES.md, "C6: the
+runtime's IR assembled from lib-unit"):
+- `bin/rsi std-assemble OUT [--own DIR] [--cases samples[,synthetic]] [--no-builtins]`, `arbace.rust.front.assemble` (91060fb35).
+  - Input: `bin/rust-front lib-unit own`'s tree and std's pinned IR.
+  - It keeps only what the cases' closure reaches, unit by unit: lib-unit's defines where they are equal, rustc's where not.
+    compiler_builtins is copied whole.
+  - The rows, the summary, the cases and the claims (the rustc rows) are written beside the tree, which `bin/rsi check --std own`
+    takes.
+  - Checks, each with a control: read back by repr/llvm, no dropped row, no dangling name, every case root defined.
+- Three closure bugs, found by behaviour on the way:
+  - 2075f7ac5: the `__rustc` panic items resolve to panic_unwind (std's panic runtime), not panic_abort, which is first in the
+    tree's order.
+  - 228cf6b05: an `external` global is a declare, not a definition. lib-unit's scan-unit takes it for one.
+  - 82da0fa0b: an own row whose spliced body names a static its unit lacks takes rustc's define, status `dangling`. Our codegen
+    mangles an instance's static under the instantiating crate: object's memchr_raw FN, rustc_demangle's white_space map.
+- e067c4ed7: Decision 600-8's `equal-fold` read as equal.
+- fdd15fdbe: panic_abort's verdicts kept off panic_unwind's rows, and the not-built rows' reasons.
+- 963f2db9f: bin/rsi passes the pinned IR.
+- Claims: `test/rust/runtime/own-claims.tsv` (e189d6f38, then 8e4aabfdc), the format `crate unit symbol status why path`.
+  - Notes to the VM in queue 600 (54c80ce56, 943bf88f6): counts by crate and reason.
+  - Findings for the VM's files, not touched here: (a) scan-unit's external globals, (b) ci's Handler passes no siginfo (every
+    fault shows as std's stack_overflow handler at 0x10), (c) the static's mangling.
+- lib-unit's own tree on the host at bc044c6eb (`.tmp/c6/pipe.sh` keys, deps, export, build, compare, own; 11:10 to 01:49 UTC,
+  the longest core's export at 3 h 40 min, the peak std's build at 7.7 GB). It has 10,000 own defines of 31,684.
+- Measured:
+  - The trimmed pinned tree (every row rustc's, the samples' closure: 10,290 defines) passes 6 of 6 samples in eval and 6 of 6
+    in `--aot`.
+  - The real own tree (the 6 samples and 67 synthetic cases): the closure's 10,681 defines are 9,994 own and 687 rustc's.
+    - The rustc rows: core 362, alloc 89, panic_unwind 84 (lib-unit builds none), memchr 76, std 74, object 1, rustc_demangle 1.
+    - By status: not-built 654, refused 26, differs 5, dangling 2.
+    - Every case still has rustc rows: 294 to 534 a case.
+    - Eval: 6 of 6 samples, 67 of 67 synthetic. AOT: 6 of 6 samples; synthetic queued (its result in a later entry).
+- The score is unchanged: `test/crops/independence.edn` and the aot-inputs records are untouched, since rows of the closure are
+  not own.
+
+Why: the VM's answer to 600-7 (C6 is the host's). Rows not equal go back to the VM's lines, and the host fixes nothing in their
+files (lib_unit.ae, lib-unit's compare and own).
+
+Alternatives:
+- Fixing scan-unit in lib_unit.ae: the VM's file. The assembly scans with its own rule and reports the bug.
+- Adding the dangling rows' statics from the own files' globals: it would keep them own, but under the wrong symbol (the
+  mangling bug). rustc's define is the honest row until codegen's mangling is fixed.
+- Merging b28880344 (600-8's fold judge) to rerun the compare: it needs 600c's inline const-globals and would have changed
+  lib_unit.ae under the running chain. None of the 5 differing rows is a fold.
+
+How to redo it:
+- At 963f2db9f, run `.tmp/c6/pipe.sh keys deps export build compare own` (each heavy phase under `bin/heavy-lock`; LIB_UNIT_DIR
+  the worktree's `.tmp/rust-front/lib-unit`).
+- Then `bin/rsi std-assemble .tmp/c6/own-out --own .tmp/rust-front/lib-unit/own --cases samples,synthetic`.
+- Then `RSI_STD_OWN_DIR=.tmp/c6/own-out RSI_RUNTIME_DIR=.tmp/c6/rt-own bin/rsi check --std own --corpus samples,synthetic`, and
+  `--aot` with the gate's rsi-aot settings.
+
+No gate.
