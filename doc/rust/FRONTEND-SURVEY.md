@@ -8276,6 +8276,44 @@ no change.
 
 For 600c: re-export num-{impl#9}-rotate_left (an inline-round key) with the unicode keys of 30g.
 
+### Slices 39g-40g: gimli's next_row chain (600e's), addr2line's MappedLookup (queue 600g)
+
+On 600-s24-merge with a copy of q572's slice 23 caches. 39g: gimli's next_row was refused on its #[inline(always)] callee
+next_instruction. That callee was refused on `LineInstruction::<R, _>::parse`: Offset was left unresolved, being bound
+only by the impl's `where R: Reader<Offset = Offset>`. 600e's 8f815d11a (merged, 9559eaf7b) already fixes it. My own
+route was the impl's clauses as the function's, plus a rigid projection equate. It changed the same one gimli body and
+nothing more, so it was discarded. LineInstruction::parse, version, standard_opcode_lengths and offset_from are gimli
+keys, which 600e exported in its cache and 600c records.
+
+40g: addr2line's lookup.rs constructs `MappedLookup { original, mutator }` inside `LookupResult::Load { .. }`. Its T is
+named only by `F: FnOnce(L::Output) -> T`. rustc's check_expr_struct equates the expectation (adt_ty_hint) with the
+literal's type before its fields, so T is the return type's. Ours left `_`, and find_frames laid MappedLookup's 48-byte
+local out as 1 byte. typeck fd9f6c420 unifies a struct literal's type with an expected type of the same ADT before its
+fields are checked.
+
+Checks: addr2line re-exported, 3 bodies changed (map, MappedLookup::resume, LoopingLookup::new_lookup), with no inference
+variable left. gimli: 0 of 388 changed. Probe b86 (L2 to the std targets): addr2line::{impl#1}::find_frames, resume,
+new_lookup and new_complete equal. std's Context::find_frames (re-exported) now has the 48-byte local. With ec64f5f4c
+merged (b88), its one difference left is an extra 1-byte drop-flag alloca (the drop-flag class), and object's
+SymbolTable::parse is equal.
+
+### Slices 41g-42g: std's Context::find_frames, a drop flag for another crate's opaque type (queue 600g)
+
+Ours had 4 drop flags, rustc 3. rustc's ElaborateDrops builds its move data with a needs_drop filter in the post-analysis
+env. `LookupResult::Load { continuation, .. }`'s continuation is addr2line's find_frames::{opaque#0}, whose hidden type is
+a LoopingLookup over find_function_or_location's and dwarf_and_unit's SimpleLookup of closures. It needs no drop, so rustc
+has no move path for it and no flag. Ours could not reveal it, for two reasons:
+
+- addr2line's find_function_or_location and dwarf_and_unit were not exported (not keys). When exported, they overflowed
+  the stack: 600e's 8f815d11a bound LoopingLookup's T to the closure's own FnOnce::Output. The main line's 3c74fbf86
+  (merged, ee7276a22) skips that binding; with it both export, 14 bodies, none refused.
+- lib_export passed build's needs-drop? only the crate's own earlier export's :opaques (LIB_EXPORT_OPAQUES).
+  core-build 80f64be74 adds every other native-CRATE-items.edn's :opaques beside the output.
+
+Probe b95: std's Context::find_frames equal; 3,344 of 3,348 L2 callees equal (4 refused gimli keys not exported in this
+copy). 40g's three addr2line bodies (map, resume, new_lookup) re-exported on 3c74fbf86 are byte for byte 40g's. Keys: addr2line
+unit-{impl#0}-find_function_or_location and unit-{impl#0}-dwarf_and_unit (600c); std's find_frames (the main line, slice 26).
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
@@ -8682,6 +8720,86 @@ the committed list since 90009ee7d, but 600c's 31c core export, copied, lacks th
 when the key list grows (slice 23's did, slice 24's did not). Seven rows came in their place (_mm_pause, concat_swizzle x4, mem::swap,
 object's Symbol::parse), so abort.rs stays at 23. The next slice runs `export core --add` after copying. No case is all own.
 inline-keys --record: core +53, alloc +2.
+
+### Slice 25: the eighth merge, std's find_frames lost to a where clause's binding (queue 600)
+
+On 4b149fc27: slice 24 with the host's H6 fa287e7aa (6988732bf) and rust-host-1203b 107a69444 (c343e45a1), 600c's b3086b031 (32c-34c,
+57e7a3aeb: Decision 600-8's equal by fold) and 600e's 9559eaf7b (31e, 2811a24c3); lib-unit's keys (std +1 rust_eh_personality,
+gimli +5, core +2; libc's {impl#86}::default in the list since 248b1574f). The measure (s25/go.sh): 600c's exports by copy, then
+`export core --add` (slice 24's seven lost rows), memchr's and addr2line's exports, the other crates here.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 937 of 937 | 344 of 344, 343 equal and equal by fold 1 (exp_u128, DECIMAL_PAIRS) |
+| alloc | 379 of 379 | 36 of 36 |
+| the backtrace crates, hashbrown, libc, panic_abort | all | all |
+| std | 6,000 of 6,003 (3 refused) | 386 of 387 (find_frames refused) |
+
+| the refreshed tree | slice 24 | slice 25 |
+|---|---|---|
+| own defines | 10,183 | 9,695 |
+| abort.rs rustc's of 8,935 | 23 | 513 (std 509, core 4) |
+| eval/std.rs, eval/threads.rs | 23, 23 | 513, 513 |
+| eval/intrinsics.rs, panics.rs, unwind.rs, vectors.rs | 23 each | 513 each |
+| own-std, the 74 cases' rustc's | 2,075 | 37,844 |
+
+506 equal rows of slice 24 were lost, one class: std's find_frames refused ("no callee for <addr2line::lookup::LoopingLookup<..,
+[:ext-opaque ..find_function_or_location::{opaque#0} ..]>"), 504 rows of its subtree not built and the two refused; 16 rows
+gained. The bisection: the find_frames probe on the slice's exports refuses at 8caf95a93 (slice 24's head) too, so the cause is
+an export; addr2line's export of find_function_or_location lacks its opaque type's hidden type, the export at HEAD refusing the
+body ("PostAnalysisNormalize: java.lang.StackOverflowError") where 8caf95a93, c343e45a1 and 57e7a3aeb export it, and HEAD less
+8f815d11a (600e's 31e typeck: an impl parameter bound by its where clause's projection) exports it byte for byte as 8caf95a93.
+addr2line's `impl<T, R, L> LoopingLookup<T, R, L> where L: FnOnce(Option<Arc<Dwarf<R>>>) -> T` bound T to `<?L as
+FnOnce>::Output` in new_complete and new_needs_load, while the closure's signature is deduced from that pending obligation: its
+return type became itself. 3c74fbf86 (typeck.ae) leaves a callable's FnOnce::Output to the obligation while the callable is
+unknown: find_function_or_location's export is 8caf95a93's byte for byte, and gimli's next_row and next_instruction export as with
+8f815d11a (LineInstruction::<R, <R as Reader>::Offset>::parse kept). 600g's 296f6e55c still refuses it (fd9f6c420 does not touch
+it). The measure is not rerun here: slice 26's exports carry the fix. abort.rs's 4 core rows (exp_u128's assert_failed<Option<usize>>
+chain, equal in 32c's round) stay rustc's: exp_u128 is equal by fold, and its callees are not in core's L2 at slice 25 (slice 26's
+targets). The own tree's read-back "1 defines differ" is exp_u128: spliced as equal by fold, read back against rustc's plainly.
+Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass. inline-keys --record: gimli +1
+(constants-DW_LNE_define_file).
+
+### Slice 26: the ninth merge, the 74 cases' targets, std all equal (queue 600)
+
+On ee7276a22: slice 25 with 600c's 0506c31c0 (35c, 03436351f) and f68455a52 (36c, Decision 600-10: the read-back applies the
+fold, 464f90ac3), 600e's 43add95c0 (32e-35e, 47c2e47b5) and d577db4f2 (36e's journal, 091584c0f), 600g's 296f6e55c (40g,
+48e14c143) and 75aba75a5 (41g-42g: an export reads the other crates' exported opaque types, a58c9d88d); `lib-unit targets
+--record` over the 74 cases (decision 600-9, e8ea8f1e9: core 1,179 -> 1,482, alloc 407 -> 490, std 6,840 -> 6,845, libc 0 -> 1,
+panic_abort 0 -> 2). The measure (s26/go.sh, then go4.sh after 75aba75a5): core's export 600c's by copy (2,026 bodies, with 33e-36e's
+21 keys) and `export core --add`; alloc's 600c's; the backtrace crates', hashbrown's, libc's, panic_abort's and std's exported here
+at the merged head (std again after 75aba75a5, with 36e's payload_as_str).
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 1,137 of 1,140 (3 refused: FlattenCompat::iter_try_fold's nested `flatten`, 600c's e0c76f12e, slice 27) | 344 of 344, 343 equal and equal by fold 1 |
+| alloc | 455 of 455 | 36 of 36 |
+| rustc_demangle, gimli, addr2line, miniz_oxide, object, adler2, hashbrown, libc, panic_abort | all | all |
+| std | 6,511 of 6,511 | 387 of 387 (find_frames equal) |
+
+| the refreshed tree | slice 24 | slice 25 | slice 26 |
+|---|---|---|---|
+| own defines | 10,183 | 9,695 | 10,481 (read back equal, equal by fold 1) |
+| abort.rs rustc's of 8,935 | 23 | 513 | 1 (std's rust_eh_personality) |
+| eval/std.rs, eval/threads.rs | 23, 23 | 513, 513 | 1, 1 |
+| eval/intrinsics.rs, panics.rs, unwind.rs, vectors.rs | 23 each | 513 each | 1 each |
+| own-std, the 74 cases' rustc's | 2,075 | 37,844 | 116 (73 cases 1 each; strings.rs 44: core 43, std 1) |
+
+No equal row of slice 24 was lost (std 6,876 -> 6,898, core 1,279 and alloc 415 all kept). The last std row,
+`rust_eh_personality` (#[no_mangle]), is not built: `lib-unit keys std` (the build's definitions) names
+rust_eh_personality_impl alone, the wrapper's key sys-personality-gcc-rust_eh_personality only in the committed list the export
+reads; built alone (probe ehp) it is equal. strings.rs' 43 core rows are the FlattenCompat class.
+
+The exports' byte-for-byte check against slice 24's (s25/bak, by body key; s26/cmp-s24.txt): memchr and adler2 the same; core 1,942
+the same and 84 new (the new keys); addr2line 3 changed, lookup's map, MappedLookup::resume and LoopingLookup::new_lookup (600g's
+fd9f6c420, as its message says); object 103 and rustc_demangle 84 changed by `:line` alone, gimli 320 changed, 319 by `:line` and
+`:anon` region numbers alone and next_instruction (600e's 8f815d11a: LineInstruction::<R, <R as Reader>::Offset>::parse), 6 new (the
+keys of 4b149fc27 and 0aef527ff). By the keys' exports at 8caf95a93, c343e45a1, 2811a24c3 and the head (s26/bis), the `:line`
+differences are already in 8caf95a93's (slice 24's copies were exported by older code) and the `:anon` numbers depend on the
+export's key set (a key subset's export and the whole crate's differ by them alone); between 8caf95a93 and the head only
+next_instruction changes. Nothing unexplained. find_function_or_location, dwarf_and_unit and gimli's five keys export without
+overflow. Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass. inline-keys --record: core
++21, std +1 (9e00fdba7).
 
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 

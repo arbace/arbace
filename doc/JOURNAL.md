@@ -27549,37 +27549,6 @@ Sources:
 
 No gate.
 
-
-## 2026-12-03 — slice 31e: abort.rs's slice-23 std rows on 600g's aad833483 (queue 600e, VM)
-
-Base: aad833483 merged onto fe01a76dd; caches a copy of q572's s23 lib-unit cache (`.tmp/q600e/lu-31`), core's and alloc's
-exports then 600c's 31c ones by copy. Probes of std (defs payload_as_str, elf Object::parse, sys::thread::unix::sleep,
-symbolize::gimli Context::find_frames, the personality pair; L2 targets q572's s23 `lib-unit-std-targets.txt`).
-s31a (the base): of the 19 std rustc rows none of the six named equal; the largest class was gimli's LineRows::next_row
-refused ("an #[inline(always)] callee not built": LineInstructions::next_instruction), whose callees were five more rows
-(LineInstruction::parse, LineProgramHeader::version and standard_opcode_lengths, EndianSlice's two offset_from, and
-Result's from_residual at LineInstruction).
-- `arbace/rust/front/typeck.ae` (probe-assoc-fn): `impl<R, Offset> LineInstruction<R, Offset> where R: Reader<Offset =
-  Offset>` whose `parse` names R alone: the value path `LineInstruction::parse` left Offset an inference variable (the
-  call's text `LineInstruction::<R, _>::parse`, no symbol). An impl parameter only the where clause's projection determines
-  is now unified with that projection, as rustc's obligation does. Then next_row equal (s31b) and parse wanted at
-  `[EndianSlice<LE>, usize]`; gimli's five keys exported in the copy (`read-line-{impl#8}-parse`, `{impl#12}-version`,
-  `{impl#12}-standard_opcode_lengths`, `read-endian_slice-{impl#0}-offset_from`, `{impl#7}-offset_from`).
-- `arbace/rust/front/mono.ae` (unit-callees): type_id_eq, the intrinsic codegen leaves to its fallback body, is an L2 callee
-  (600g's 23g made its callee fact only); core key `intrinsics-type_id_eq` exported in the copy.
-- `arbace/rust/front/lib_unit.ae`: the census maps the weak lang item's `rust_eh_personality` to
-  `std::sys::personality::gcc::rust_eh_personality` and keeps that no-mangle row (key `sys-personality-gcc-rust_eh_personality`).
-- `bin/rust-front`: std's build reads libc's export too (libc's `{impl#86}::default`, timespec's Default, is an #[inline] copy in
-  std's unit); libc's key exported in the copy; it then wanted core's `<i64 as Default>::default` (`default-{impl#14}-default`,
-exported in the copy), then equal (s31e, sleep alone).
-s31c and s31e: equal now offset_from x2, next_row, version, standard_opcode_lengths, from_residual, type_id_eq, rust_eh_personality
-and libc's default (9 of the 19); left: gimli's parse (codegen: `const gimli::constants::DW_LNE_define_file` unevaluated, a newtype constant the gimli
-interface holds as `:ctor-value [3]` only, used as a value), find_frames (a 48-byte local laid out as 1 byte; addr2line's
-lookup bodies keep `MappedLookup<_, L, F>` unresolved, its T bound by `F: FnOnce(L::Output) -> T` alone), object's
-SymbolTable::parse (a block split rustc's CFG merges), drop_glue of DebuggingInformationEntry, mem::swap (the main line's
-bc044c6eb), concat_swizzle x4 and _mm_pause (others').
-
-
 ## 2026-12-02 — Rust C6: slice 31c, WIP at the VM's suspension (queue 600c, VM)
 
 What was done:
@@ -27782,6 +27751,29 @@ lookup bodies keep `MappedLookup<_, L, F>` unresolved, its T bound by `F: FnOnce
 SymbolTable::parse (a block split rustc's CFG merges), drop_glue of DebuggingInformationEntry, mem::swap (the main line's
 bc044c6eb), concat_swizzle x4 and _mm_pause (others').
 
+## 2026-12-03 — Rust C6: slice 25, the eighth merge, find_frames lost to a where clause's binding (queue 600, VM)
+
+What was done: merged the host's H6 fa287e7aa and rust-host-1203b 107a69444, 600c's b3086b031 (32c-34c) and 600e's 9559eaf7b
+(31e); lib-unit keys (4b149fc27). The measure once (600c's exports copied, then `export core --add`), checks.sh once, the
+scoped regression once (type-id-check, inline-test, pack-compare-test, core-essential, essential pass), inline-keys --record
+(0aef527ff, gimli +1).
+
+Numbers: core 937/937 and 344 of 344 (equal by fold 1, exp_u128); alloc 379/379 and 36/36; the other crates all equal; std L2
+6,000/6,003, items 386 of 387; own 10,183 -> 9,695; abort.rs, eval/std.rs, eval/threads.rs 23 -> 513 each (std 509, core 4), the
+other four samples 513 each; the 74 cases 2,075 -> 37,844. 506 equal rows lost, one class: std's find_frames refused (no callee
+for LoopingLookup<.., [:ext-opaque find_function_or_location::{opaque#0} ..]>), 504 of them its subtree's.
+
+The cause, bisected by probes in detached worktrees (8caf95a93, c343e45a1, 57e7a3aeb, HEAD less 8f815d11a, 600g's 296f6e55c):
+addr2line's export of find_function_or_location overflows the stack in PostAnalysisNormalize since 8f815d11a (600e, typeck: an
+impl parameter bound by its where clause's projection), which bound LoopingLookup's T to `<?L as FnOnce>::Output` while the
+closure's signature is deduced from that obligation. 3c74fbf86 (typeck.ae) skips that binding for a callable's FnOnce::Output
+while the callable is unknown: the body's export equals 8caf95a93's byte for byte, gimli's next_row and next_instruction equal
+8f815d11a's. The own read-back's "1 defines differ" is exp_u128, spliced as equal by fold and read back plainly.
+
+Why: the coordinator's slice 25. Alternatives considered: reverting 8f815d11a (loses gimli's LineInstruction::parse, 600e's
+31e); an occurs check on the binding (does not catch it, the cycle is through the closure's deduction); skipping every
+projection whose self type is unknown (loses gimli's case, whose R is a variable at the path too); rerunning the measure with
+the fix (two hours; slice 26's exports carry it).
 
 ## 2026-12-03 — slice 32e: object's SymbolTable::parse and DebuggingInformationEntry's drop glue (queue 600e, VM)
 
@@ -27840,6 +27832,58 @@ Mechanism: mono's unit-callees skipped every #[rustc_intrinsic]; rustc_codegen_l
 fallback bodies (600g's 37g symbol), so core's unit holds the instance. `arbace/rust/front/mono.ae` (fbd167c03): they are L2 callees as
 type_id_eq is (31e); with core keys `intrinsics-rotate_left` and `intrinsics-rotate_right` exported in the copy, probe c35b (root
 lowercase::lookup): rotate_left::<u64> equal.
+
+## 2026-12-03 — Slices 39g-40g: gimli's next_row chain, addr2line's MappedLookup (queue 600g, VM)
+
+On 600-s24-merge. 39g: gimli's next_row chain came down to LineInstruction::parse's Offset, bound only by the impl's
+where-clause projection. 600e's 8f815d11a fixed it first. My different route (the impl's clauses as the function's, plus
+a rigid projection equate) fixed the same body and nothing more, so I discarded it and merged 9559eaf7b. 40g: typeck
+fd9f6c420 equates a struct literal with an expected type of the same ADT before its fields, as rustc's
+check_expr_struct's adt_ty_hint does (addr2line's MappedLookup T). Alternative considered: inferring T from the struct's
+where clause `F: FnOnce(..) -> T` through the closure's obligation. It was not taken because rustc gets it from the
+expectation first. Checks: addr2line 3 bodies changed (the fixed ones), gimli none; addr2line's find_frames chain equal.
+std's Context::find_frames is left with a drop-flag alloca (600c's family). Merged ec64f5f4c (600e 32e). Survey "Slices
+39g-40g".
+
+## 2026-12-03 — slice 36e: the new non-core L2 targets over the 74 cases (queue 600e, VM)
+
+`lib-unit targets` over 600c's census against the committed lists: std +5, libc +1, panic_abort +2. On a copy of the main line's
+caches (q572's lib-unit, `.tmp/q600e/lu-36`; its census.tsv absent, the 74-case std targets from 600c's census): five were already
+equal in the main line's compare logs (std::io::stdio::attempt_print_to_stderr, std::panic::{impl#1}::fmt, libc's musl
+siginfo_t::si_addr, panic_abort's __rust_start_panic and __rust_panic_cleanup). The three left, PanicHookInfo::payload_as_str (std's
+copy) and core's `<dyn Any + Send>::downcast_ref` at String and &str, are keys alone: rooted at std::panic::{impl#1}::fmt, with std's
+key `panic-{impl#0}-payload_as_str` exported in the copy (s36b) and core's `any-{impl#5}-downcast_ref` (s36c): 54 of 54 callees
+equal, all three rows equal. No code change. Merged the main line's ee7276a22 first (3c74fbf86, the fix of 31e's 8f815d11a
+regression: LoopingLookup's T bound to `<?L as FnOnce>::Output` while the closure's signature was deduced from that obligation).
+
+## 2026-12-03 — Slices 41g-42g: std's find_frames drop flag (queue 600g, VM)
+
+The last known std row of abort.rs, std's Context::find_frames, had a fourth drop flag. It was for addr2line's
+find_frames::{opaque#0}, which needs no drop once revealed. Two causes: the nested opaques' definers were not exported, and
+their export overflowed (8f815d11a's binding, fixed by the main line's 3c74fbf86, merged); and lib_export read only the
+crate's own earlier :opaques. core-build.bash 80f64be74 passes every other crate's exported :opaques too. Alternative
+considered: a seen-set in passes' reveal (rustc's OpaqueTypeExpander). It was tried and dropped, because the overflow was
+in typeck's binding, not in reveal. Probe: find_frames equal.
+
+## 2026-12-03 — Rust C6: slice 26, the ninth merge, the 74 cases' targets, std all equal (queue 600, VM)
+
+What was done: merged 600c's 0506c31c0 and f68455a52, 600e's 43add95c0 and d577db4f2, 600g's 296f6e55c and 75aba75a5; `lib-unit
+targets --record` (e8ea8f1e9); the backtrace crates exported at the merged head and compared with slice 24's body by body, the
+changes bisected by key exports at 8caf95a93, c343e45a1 and 2811a24c3; core's export 600c's by copy, then `export core --add`; the
+measure once (std's export and rounds again after 75aba75a5, whose export reads the other crates' opaques), checks.sh once, the
+scoped regression once (all pass), inline-keys --record (9e00fdba7: core +21, std +1).
+
+Numbers: std L2 6,511/6,511, items 387/387; core 1,137/1,140 (3 refused, FlattenCompat's nested flatten) and 344/344 (equal by fold 1);
+alloc 455/455, 36/36; the rest all equal. Own 9,695 -> 10,481, read back equal (equal by fold 1). abort.rs, eval/std.rs,
+eval/threads.rs 513 -> 1 each (slice 24: 23), the other four samples 1 each; the 74 cases 37,844 -> 116 (slice 24: 2,075). No row of
+slice 24 lost. The one std row left, rust_eh_personality, is not among the build's definitions (`lib-unit keys std` names its _impl
+alone) and is equal when built alone (probe ehp).
+
+Exports against slice 24's: addr2line's 3 changed bodies are fd9f6c420's, gimli's next_instruction 8f815d11a's; the rest differ by
+`:line` (already at 8caf95a93) or by `:anon` region numbers, which depend on the export's key set. Nothing unexplained.
+
+Why: the coordinator's slice 26. Alternatives considered: my own whole core export at the merged head (stopped for 600c's, made at
+nearly the same code); measuring again with 600c's e0c76f12e (the FlattenCompat class; slice 27, the measure had started).
 
 
 ## 2026-12-03 — Rust C6: slices 35c and 36c (queue 600c, VM)
