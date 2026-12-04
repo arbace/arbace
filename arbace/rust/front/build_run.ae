@@ -3521,6 +3521,41 @@
   (flush)
   (System/exit 0))
 
+(defn- probe-state
+  "queue 600g (board item 5): program N's kept probe state, the facts of the program's collection the plan needs (its roots,
+  the closures' upvars and kinds), in RF_PROBE_STATE_DIR as N.KEY.edn, KEY the run's (DIR/N.want, rsi-build's key over the
+  code and the inputs): {:file F :key KEY :warm STATE}, STATE when rsi-probe runs (RF_PROBE) and F holds KEY's; nil without a key"
+  [n]
+  (when-let [d (System/getenv "RF_PROBE_STATE_DIR")]
+    (let [wf (File. ^String d (str n ".want"))]
+      (when (.exists wf)
+        (let [k (str/trim (slurp wf)) f (File. ^String d (str n "." k ".edn"))]
+          {:file f :key k
+           :warm (when (and (System/getenv "RF_PROBE") (.exists f))
+                   (try (let [st (read-string (slurp f))]
+                          (when (= k (:key st))
+                            (binding [*out* *err*] (println (str "rsi-probe: " n ": the kept state " k " (no body built, no collection)")))
+                            st))
+                        (catch Throwable e
+                          (binding [*out* *err*] (println (str "rsi-probe: the state " f " does not read (" (.getMessage e) "): the collection made again")))
+                          nil)))})))))
+
+(defn- probe-state-write!
+  "queue 600g (board item 5): the part of FACTS the probe's plan reads written to PSTATE's file when it has none, through a
+  temporary name, if it reads back equal (else not kept); FACTS"
+  [pstate facts]
+  (when-let [^File f (:file pstate)]
+    (when-not (.exists f)
+      (try (let [st {:key (:key pstate) :facts (select-keys facts [:ext-items :rec-items :closure-upvars :closure-kinds])}
+                 txt (binding [*print-length* nil *print-level* nil *print-meta* false] (pr-str st))
+                 tmp (File. (str f ".tmp"))]
+             (if (= st (read-string txt))
+               (do (spit tmp txt) (.renameTo tmp f)
+                   (binding [*out* *err*] (println (str "rsi-probe: state kept, " (.getName f) " (" (count txt) " characters)"))))
+               (binding [*out* *err*] (println "rsi-probe: the state does not read back equal: not kept"))))
+           (catch Throwable e (binding [*out* *err*] (println (str "rsi-probe: the state not kept (" (.getMessage e) ")")))))))
+  facts)
+
 (defn native-run
   "The run's module from Arbace's own facts: the mono items, symbols, callees and caller locations, the function constants',
   statics' and lang items' symbols, the layouts; a fact mono refuses taken from the record (counted); core's bodies the
@@ -3554,6 +3589,9 @@
                    (swap! lines conj (str "fact-refused " (name k) " " (let [t (str/replace (str (detail)) #"\s+" " ")] (subs t 0 (min 400 (count t))))
                                           (when *trace-body* (str " [in " *trace-body* "]")))))))
         judged (atom [])
+        ;; queue 600g (board item 5): rsi-probe's kept state of the collection (warm: no body built, no collection)
+        pstate (probe-state n)
+        warm (:warm pstate)
         ;; the run's interface merged once (with-extra-iface), after the bodies are built
         merged (atom false)
         merge-iface! (fn []
@@ -3582,10 +3620,11 @@
                   ;; queue 474: a non-generic function's signature from its exported body, for one no interface lists (a macro-made
                   ;; nested precondition_check): its arguments' and return place's types
                   c/*native-sigs* (if (System/getenv "RF_CORE_PACK") {} (native-sigs))]
-          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))]
+          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
+                    bc/*no-bodies* (boolean warm)]
           (bc/build-program front-dir n
             (fn [bodies]
-              (mem-mark (str n " bodies built"))
+              (mem-mark (str n (if warm " front (probe state: no body built)" " bodies built")))
               ;; queue 443: the exported library bodies' crate-private functions in the run's interface (a path it has kept)
               ;; queue 462: and their crate-private impls and traits, with the traits' kinds in the names
               ;; queue 600 H2: and RF_EXTRA_IFACE's facts without native bodies too (rsi-build's default: the crates' native
@@ -3597,15 +3636,15 @@
               (merge-iface!)
               (let [;; RFP49 (a): the function constants of the record's std instances' bodies, whose local instances mono's
                     ;; collector adds (rustc's std bodies are the pack's, RF12's part; what they reach of ours is mono's)
-                    std-calls (let [acc (java.util.LinkedHashSet.)]
+                    std-calls (when-not warm (let [acc (java.util.LinkedHashSet.)]
                                 (doseq [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))]
                                   (walk (fn [x] (when (and (seq? x) (= 'fndef (first x)) (string? (second x)) (vector? (nth x 2 nil)))
                                                   (.add acc [(second x) (nth x 2)]))
                                           x)
                                         (dissoc b :alloc-data)))
-                                (vec acc))
+                                (vec acc)))
                     ;; RF15: the function allocations of those bodies (their vtables' entries), by symbol
-                    std-fn-syms (into (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))
+                    std-fn-syms (when-not warm (into (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))
                                                  [_ a] (:alloc-data b) :when (= :fn (:kind a))]
                                              (:symbol a)))
                                       ;; queue 542: and the functions those bodies call or name by symbol (a thread_local!'s
@@ -3618,12 +3657,12 @@
                                           (let [f (second t) ci (nth t 6 nil)]
                                             (when (seq? f) (doseq [[k v] (partition 2 1 f)] (when (and (= :fn-symbol k) (string? v)) (.add acc v))))
                                             (when (and (seq? ci) (map? (second ci)) (string? (:symbol (second ci)))) (.add acc (:symbol (second ci))))))
-                                        (set acc)))
+                                        (set acc))))
                     ;; queue 448, 433-1 (a): each call of the record's library bodies whose callee is a library body of the
                     ;; record's (an Item instance): its function constant's [PATH ARG-FORMS], that body's def (its DefId's path
                     ;; less the crate's hash: `core::fmt::{impl#4}::new`) and symbol, for mono to collect (RFP49's roots through
                     ;; the record's bodies)
-                    rec-targets (when (and (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
+                    rec-targets (when (and (not warm) (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
                                   (let [lib? (fn [b] (not (str/starts-with? (str (:def-id b)) "DefId(0:")))
                                       by-sym (into {} (for [b rec-bodies :when (and (lib? b) (str/starts-with? (str (:instance b)) "Item("))
                                                             :let [[_ c p] (re-find #"~ ([a-z_]+)\[[0-9a-f]+\]::(.*)\)$" (str (:def-id b)))] :when c]
@@ -3637,7 +3676,8 @@
                                       (when (and d (seq? st) (= 'fndef (first st)) (string? (second st)) (vector? (nth st 2 nil)))
                                         (.add acc [(second st) (nth st 2) d sym]))))
                                   (vec acc)))
-                    facts (mono/program-facts n bodies std-calls std-fn-syms rec-targets)
+                    ;; queue 600g (board item 5): a warm probe's facts its kept state's, else the collection's (kept for later probes)
+                    facts (or (:facts warm) (probe-state-write! pstate (mono/program-facts n bodies std-calls std-fn-syms rec-targets)))
                     closure-form (closure-form-fn rec-bodies)
                     _ (mem-mark (str n " facts"))
                     _ (when (seq rec-targets)
