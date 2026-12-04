@@ -469,11 +469,20 @@
                         (if (and (:index setup) (cc/std-like? crate)) (cc/with-native-names (cc/with-core-names n (:index setup)) native) n))
             want (set (for [l (str/split-lines (slurp keys-file)) :let [l (str/trim l)] :when (seq l)] l))
             key-path (fn [k] (str crate "::" (str/replace k "-" "::")))
-            ;; each wanted key's module: the longest module path owning its def path (a module's own key is its path less the crate)
-            by-mod (group-by #(owner mod-paths (key-path %)) want)
-            pred (fn [k] (or (contains? want k) (boolean (some #(str/starts-with? k (str % "-{closure#")) want))))
             entries (atom [])]
-        (println (format (str *tag* ": export: %d keys in %d modules (%d without a module)") (count want) (count (dissoc by-mod nil)) (count (get by-mod nil))))
+        ;; queue 600e (board 600e-8): the modules run for WANT, and then for the crate's own constants the exported bodies name by
+        ;; their path (another module's, which a module's run takes from the native interface: <() as Termination>::report's
+        ;; ExitCode::SUCCESS names sys::process::unix::common's ExitCode::SUCCESS), each keyed as the lists key one by hand
+        ;; (sys-fd-unix-READ_LIMIT) and exported as an entry, whose body the run evaluates (const-bodies), three rounds at most; one whose
+        ;; value the native facts hold is left to them
+        (loop [want want have #{} round 0]
+        (let [;; each wanted key's module: the longest module path owning its def path (a module's own key is its path less the crate)
+              by-mod (group-by #(owner mod-paths (key-path %)) want)
+              pred (fn [k] (or (contains? want k) (boolean (some #(str/starts-with? k (str % "-{closure#")) want))))]
+        (if (zero? round)
+          (println (format (str *tag* ": export: %d keys in %d modules (%d without a module)") (count want) (count (dissoc by-mod nil)) (count (get by-mod nil))))
+          (println (format (str *tag* ": export: round %d: %d of the crate's own constants named by path, in %d modules: %s") round (count want)
+                           (count (dissoc by-mod nil)) (str/join " " (sort want)))))
         (doseq [[mp ks] (sort-by key (dissoc by-mod nil)) :let [m (get by-path mp)]]
           (let [t0 (System/nanoTime)
                 {:keys [stages bodies]}
@@ -510,6 +519,23 @@
                              (let [miss (remove got ks)] (if (seq miss) (str "; not built: " (str/join " " (take 8 (sort miss)))) ""))))
             (doseq [e bodies :when (:refused e)] (println "  refused" (:key e) (subs (str (:refused e)) 0 (min 240 (count (str (:refused e)))))))
             (flush)))
+        (let [have (into have want)
+              ;; (the defs exported as entries and the constants exported under an entry's :consts, by path)
+              done (into #{} (concat (keep :def @entries) (mapcat #(keys (:consts %)) @entries)))
+              more (set (for [e @entries :when (:body e)
+                              x (tree-seq coll? seq (select-keys e [:body :consts]))
+                              :when (and (seq? x) (= 'unevaluated (first x)))
+                              :let [[d as] (:nc (meta x))]
+                              :when (and (string? d) (empty? as) (str/starts-with? d (str crate "::")) (not (str/includes? d "{constant#"))
+                                         (not (contains? done d))
+                                         ;; (one whose value the native facts hold, an integer's :value or a newtype's :ctor-value,
+                                         ;; the run reads from the interface: gimli's DW_*, object's elf constants)
+                                         (let [f (get-in native [:consts d])] (not (or (contains? f :value) (contains? f :ctor-value)))))
+                              :let [k (str/join "-" (rest (str/split d #"::")))]
+                              :when (not (contains? have k))]
+                          k))]
+          (when (and (seq more) (< round 3))
+            (recur more have (inc round))))))
         (spit out (binding [*print-meta* true] (with-out-str (doseq [e @entries :when (:body e)] (prn (list 'core/body (dissoc e :module)))))))
         (spit (str out ".tsv") (str/join "" (for [e @entries] (str (:module e) "\t" (:key e) "\t" (if (:body e) "built" (str "refused\t" (:refused e))) "\n"))))
         (println (str *tag* ": exported") (count (filter :body @entries)) "bodies," (count (remove :body @entries)) "refused, to" out))
