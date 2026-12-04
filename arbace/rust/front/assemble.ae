@@ -117,11 +117,11 @@
 
 (defn compare-verdicts
   "Each symbol's verdict in LU-DIR's compares (CRATE-compare.log: `lib-unit [l2 |extra ]KIND DEF [SYMBOL] [(WHY)]`): {symbol
-  [kind why]}, an equal one over a refused or differing one of the same symbol; Decision 600-8's `equal-fold` (rustc's
+  [kind why log-crate]}, an equal one over a refused or differing one of the same symbol; Decision 600-8's `equal-fold` (rustc's
   load_operand fold of a constant global, its initializer our own bytes: lib_unit.ae's judge since b28880344) an equal one"
   [^String lu-dir]
   (let [rank {"equal" 0 "equal-fold" 1 "differs" 2 "refused" 3 "no-symbol" 4}]
-    (reduce (fn [m [sym k why]] (let [o (get m sym)] (if (and o (<= (long (rank (first o) 9)) (long (rank k 9)))) m (assoc m sym [k why]))))
+    (reduce (fn [m [sym k why c]] (let [o (get m sym)] (if (and o (<= (long (rank (first o) 9)) (long (rank k 9)))) m (assoc m sym [k why c]))))
             {}
             (for [^File f (sort-by #(.getName ^File %) (or (seq (.listFiles (File. lu-dir))) []))
                   :when (str/ends-with? (.getName f) "-compare.log")
@@ -131,7 +131,7 @@
                   :let [sym (second (re-find #"(?:^| )(_R[0-9A-Za-z_$.]+|__rust_[0-9A-Za-z_]+)(?: |$)" rest))
                         why (second (re-find #" \((.*?)\)?$" rest))]
                   :when sym]
-              [sym k (when why (subs why 0 (min 160 (count why))))]))))
+              [sym k (when why (subs why 0 (min 160 (count why)))) (subs (.getName f) 0 (- (count (.getName f)) (count "-compare.log")))]))))
 
 (defn- our-globals
   "The own files' globals (CRATE-own.edn's :globals, codegen's module globals): {:anon #{content} :named {name content}}"
@@ -178,6 +178,16 @@
         gidx (global-index units)
         own-rows (read-own-tsv (str own "/own.tsv"))
         verdicts (compare-verdicts lu-dir)
+        ;; a not-built row's why: lib-unit's crates (a compare log each) and keys (CRATE-keys.txt.syms' symbols)
+        lu-files (or (seq (.listFiles (File. ^String lu-dir))) [])
+        lu-crates (set (for [^File f lu-files :let [n (.getName f)] :when (str/ends-with? n "-compare.log")] (subs n 0 (- (count n) 12))))
+        lu-keyed (set (for [^File f lu-files :when (str/ends-with? (.getName f) "-keys.txt.syms")
+                            ^String l (str/split-lines (slurp f)) :let [c (nth (str/split l #"\t" -1) 2 nil)] :when (seq c)] c))
+        not-built-why (fn [crate nm]
+                        (cond (not (contains? lu-crates crate)) (str "lib-unit builds no " crate)
+                              (contains? lu-keyed nm) "keyed, no compare row"
+                              (str/starts-with? nm "_RI") "no key: a generic instance no L2 row reached"
+                              :else "no key"))
         own-files (for [^File f (sort-by #(.getName ^File %) (or (seq (.listFiles (File. ^String lu-dir))) []))
                         :when (str/ends-with? (.getName f) "-own.edn")] (.getPath f))
         ours (our-globals own-files)
@@ -213,7 +223,11 @@
                 (doseq [nm (sort knames) :let [d (get defs nm) [k why] (get own-rows [u nm])]]
                   (if (:fn? d)
                     (let [own? (= "own" k)
-                          [vk vwhy] (get verdicts nm)
+                          ;; panic_abort's compare judges its own `__rustc` items, whose symbols panic_unwind's define too: not
+                          ;; panic_unwind's verdict (lib-unit builds no panic_unwind)
+                          [vk vwhy vc] (get verdicts nm)
+                          [vk vwhy] (if (and vc (not= vc crate) (#{"panic_abort" "panic_unwind"} vc) (#{"panic_abort" "panic_unwind"} crate))
+                                      nil [vk vwhy])
                           ;; Decision 600-8: a row lib-unit judged equal by fold is own (own splices it), its status
                           ;; equal-fold; never a claim
                           status (cond (and own? (= "equal-fold" vk)) "equal-fold"
@@ -221,7 +235,7 @@
                                        (#{"equal" "equal-fold"} vk) "splice-fallback"
                                        vk vk
                                        :else "not-built")
-                          why (cond (and (not own?) (seq why)) why vwhy vwhy :else "")
+                          why (cond (and (not own?) (seq why)) why vwhy vwhy (= status "not-built") (not-built-why crate nm) :else "")
                           path (or (:path (lu/decode nm)) "")]
                       (bump crate (if own? :own-defines :rustc-defines))
                       (when (= status "equal-fold") (bump crate :own-by-fold))
