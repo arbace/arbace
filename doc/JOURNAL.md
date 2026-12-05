@@ -33635,3 +33635,20 @@ job 7's next round proves it on the program. J2G-SPEC's "Which members" names it
 
 Also seen (not Arbace's): the goi table's generator peaked at 26.9 GB, over a 20 GiB heavy-lock declaration (killed by its cgroup
 cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a goi table by hand at 30 GiB.
+
+## 2026-12-05: gonames over G4's world: javahelp's three namesakes of the JDK's renamed
+
+- Ran `test/j2g/gonames.ae --program` over G4's world, read by `bin/java-project read` (light, javac on Arbace, one process at
+  a time, 26 min, peak 5.6 GiB) from the Ghidra demo's committed plan (repo-g4 `g4a` 497dce1: 34 modules, 18,134 files of
+  forms; java.xml and A32's java.desktop subset as `:jdk-extra`; the arguments `bin/arbace-go --build-program` gives j2g:
+  forms.all, each resources.jars entry's `--entry-classes`, outside.args). Result: 24,093 classes of the inputs, 465 top-level
+  classes of the program's own under the JDK's prefixes. Under the rule as built: 3 Go class names declared twice, all in
+  package jrt, from javahelp 2.0.05 (its `javax.help` classes go into jrt by simple name):
+  `javax.help.UnsupportedOperationException` with `java.lang.UnsupportedOperationException`,
+  `javax.help.event.EventListenerList` with `javax.swing.event.EventListenerList` (A32's subset), and
+  `javax.help.search.ConfigFile` with `sun.security.provider.ConfigFile`. jrt's hand-written names: 0. Cut classes: 1,312
+  named, 0 declared twice, 0 possible. Under the old rule (every class under the JDK's prefixes in jrt) it would have been 33.
+- `arbace/j2g/names.ae`: the javahelp side renamed (`Help_UnsupportedOperationException`, `Help_EventListenerList`,
+  `Help_ConfigFile`). None of the three has a member or anonymous class. The same choice as A32's: the program's library side
+  is renamed, and the JDK's API keeps its names.
+- Rerun: 0 declared twice, 0 hand-written, 0 cut, the controls ok.
