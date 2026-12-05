@@ -51,7 +51,7 @@
   (or (when-let [m (:expn-mark x)] (some-> (get *expn-sites* m) vec)) (:fn-span x) (:span x)))
 (def ^:dynamic *fixed-temps-scope* nil)   ; a guard's scope, whose temporaries the sub-branches of an or-pattern share
 (def ^:dynamic *let-vis* nil)   ; the source scope an `if`'s let bindings are visible in (its variable source info's)
-(declare char-text lit-const int-const finish*)
+(declare char-text lit-const int-const finish* byte-unesc)
 (def ^:dynamic *guard-vars* #{})   ; the bindings of the enclosing guards (guard_context): their places through their references
 
 (declare span-text ctor-info field-span-of-ty)
@@ -182,13 +182,14 @@
                                  (boolean (some (fn [[_ ft]] (needs-drop? ft)) (tc/all-fields d (nth t 2)))))
                              ;; std's ADTs by their interface: a Drop impl, else a field that needs drop (ManuallyDrop never)
                              (= "core::mem::manually_drop::ManuallyDrop" d) false
-                             (and (tc/std-adt-known? d) (not (contains? *needs-drop-stack* d)))
-                             (binding [*needs-drop-stack* (conj *needs-drop-stack* d)]
+                             ;; queue 600d: the stack holds the types, not their ADTs (`Map<Map<I, F>, G>` is no cycle)
+                             (and (tc/std-adt-known? d) (not (contains? *needs-drop-stack* t)))
+                             (binding [*needs-drop-stack* (conj *needs-drop-stack* t)]
                                (or (tc/std-drop-adt? d) (tc/implements-drop? t)
                                    (boolean (some (fn [[_ ft]] (needs-drop? ft)) (tc/std-all-fields d (nth t 2))))))
                              ;; a private std ADT the interface lacks (FlattenCompat, FloatErrorKind, JoinInner): assumed to
                              ;; need drop until the interface carries their fields (RFP28)
-                             :else (do (some-> *needs-drop-unknown* (swap! conj [(if (contains? *needs-drop-stack* d) :cycle :adt) d])) true)))
+                             :else (do (some-> *needs-drop-unknown* (swap! conj [(if (contains? *needs-drop-stack* t) :cycle :adt) d])) true)))
                 (do (some-> *needs-drop-unknown* (swap! conj [:other (first t)])) true))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -208,12 +209,15 @@
 (defn- var-parent-here! [] (swap! *rt* assoc-in [:cx :var-parent] (get-in @*rt* [:cx :parent])))
 
 (defn binding-key
-  "A binding's identity: its pattern's span (a local path's resolution names it), else its HIR id"
+  "A binding's identity: its identifier's span (a local path's resolution names it: resolve's binding-span), else its HIR id;
+  with a subpattern the identifier after the binding mode's keywords (queue 600 H4: `ref tail @ ..`, `ref mut x @ P`,
+  `mut x @ P`, written with one space as rustfmt writes them; vec-tail-matching.rs's `tail`)"
   [p]
   (let [sp (:span p) n (count (str (:name p)))
-        [l1 c1 l2 c2] (when (sequential? sp) sp)]
+        [l1 c1 l2 c2] (when (sequential? sp) sp)
+        kw (+ (case (:by-ref p) :not 4 :mut 8 0) (if (and (:mutbl p) (not (:by-ref p))) 4 0))]
     (cond (not (sequential? sp)) (:hir-id p)
-          (:sub p) [l1 c1 l1 (+ c1 n)]
+          (:sub p) [l1 (+ c1 kw) l1 (+ c1 kw n)]
           :else [l2 (- c2 n) l2 c2])))
 
 (declare resolve-expr resolve-block)
@@ -503,12 +507,14 @@
           (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
           (and (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2)) "Const")) (mk e :named-const ty :def (second rd) :args [])
           ;; a static: the deref of its allocation's pointer (StaticRef: `&T`, `*mut T` for a mutable one)
-          (and (= :local (first rd)) (str/starts-with? (str (nth rd 2)) "Static"))
+          ;; (queue 600c: another module's static in a library's export, [:ext PATH KIND]: core's lemire.rs' POWER_OF_FIVE_128
+          ;; of dec2flt::table; its value deferred, the allocation named by its def path)
+          (and (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2)) "Static"))
           (let [mut? (str/includes? (str (nth rd 2)) "mutability: Mut")
                 pt (if mut? [:ptr true ty] [:ref [:re-erased] false ty])
                 ;; queue 542: a `#[thread_local]` static (thread_local!'s `__RUST_STD_INTERNAL_VAL`): ThreadLocalRef, an rvalue
                 ;; (`&/*tls*/ VAL`), not an allocation's pointer
-                tls? (some #(= "thread_local" (:unparsed %)) (:attrs (:node (c/def-of (second rd)))))]
+                tls? (and (= :local (first rd)) (some #(= "thread_local" (:unparsed %)) (:attrs (:node (c/def-of (second rd))))))]
             (mk e :deref ty :arg (mk e (if tls? :thread-local-ref :static-ref) pt :def (second rd) :mut mut?)))
           ;; RF13d: `Self` as a unit struct's value (Res::SelfCtor): a ZstLiteral with its user type (`const ZeroSized: T`)
           (and (= :self-alias (first rd)) (= :adt (first ty)))
@@ -636,7 +642,10 @@
                    (if (empty? idx)
                      (mk e :literal usize-ty :lit {:lit-kind "Integer" :symbol "0"} :neg false)
                      (reduce (fn [l x] (mk e :binary usize-ty :op (get bin-ops "+") :lhs l :rhs (call x))) (call (first idx)) (rest idx))))
-      :type-relative (if (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e)) (unsupported "a type-relative path" (first ty)))
+      :type-relative (cond (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
+                           ;; queue 600g: an associated constant (`RawVec::<T>::MIN_NON_ZERO_CAP`): NamedConst, as :qpath's
+                           (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
+                           :else (unsupported "a type-relative path" (first ty)))
       ;; RF12: a qualified path to a trait's function (`<T as Clone>::clone`): its function item, as a type-relative one's
       :qpath (cond (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
                    ;; RF12: a trait's associated constant (`<T as SizedTypeProperties>::ALIGN`): NamedConst
@@ -801,7 +810,7 @@
 (defn- pointer-cast-kind [k]
   (let [s (str k) i (str/index-of s "(")] (if i (subs s (inc i) (str/last-index-of s ")")) "Unsize")))
 
-(defn- apply-adjustment [e x [k target]]
+(defn- apply-adjustment [e x [k target dmut :as a]]
   (let [base {:ty target :span (:span x) :tsi (:tsi x)}]
     (cond
       (= k "NeverToAny") (if (= [:never] target) x (assoc base :k :never-to-any :source x))
@@ -809,7 +818,9 @@
                       (if (or (#{:ref :ptr} (first st)) (c/box-adt? (adt-def st)))
                         (assoc base :k :deref :arg x)
                         ;; an overloaded deref: `*Deref::deref(&x)` (DerefMut's when a later autoref is mutable)
-                        (let [mutbl (boolean (some (fn [[k2 t2]] (and (= "Borrow" k2) (= :ref (first t2)) (nth t2 2))) (drop-while #(not= % [k target]) (:adj (r-of e)))))
+                        ;; (queue 600e, slice 18e: or typeck's :deref-mut mark, a place used mutably through it: place-mutable!)
+                        (let [mutbl (boolean (or (:deref-mut (r-of e))
+                                                 (some (fn [[k2 t2]] (and (= "Borrow" k2) (= :ref (first t2)) (nth t2 2))) (drop-while #(not= % [k target]) (:adj (r-of e))))))
                               bx (assoc base :k :borrow :bk (if mutbl :mut :shared) :arg x :ty [:ref [:re-erased] mutbl st])]
                           (overloaded-place e target bx st (:span x)))))
       (= k "Borrow") (if (= :ptr (first target))
@@ -940,11 +951,24 @@
           :binding (let [[by-ref m] (or (:mode r) [:no false])]
                      {:k :binding :ty (if (#{:not :mut} by-ref) (nth ty 3) ty) :var-ty ty :name (:name p) :var (binding-key p) :by-ref by-ref :mutbl m :span (:span p)
                       :sub (some-> (:sub p) lower-pattern) :primary true})
-          :lit (let [c (pat-expr-const (:expr p) (if (= :ref (first ty)) (nth ty 3) ty))]
-                 ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
-                 (if (= :ref (first ty))
-                   {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
-                   {:k :constant :ty ty :value c}))
+          :lit (let [x (:expr p) lit (when (= :lit (:kind x)) (:lit x)) pt (if (= :ref (first ty)) (nth ty 3) ty)]
+                 (if (and lit (#{:slice :array} (first pt)) (#{"ByteStr" "ByteStrRaw"} (str (:lit-kind lit))))
+                   ;; queue 600g (slice 21g): const_to_pat's valtree_to_pat of a byte string (`b".." =>` on a `&[u8]` or a
+                   ;; `&[u8; N]`): a dereference of a slice (array) pattern of the bytes' constants, matched by its length
+                   ;; and each byte, not a comparison (std::path's Components::parse_single_component, `b"." | b".." | b""`)
+                   (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))
+                         et (second pt)
+                         elts (mapv (fn [b] {:k :constant :ty et :value (int-const (bit-and (long b) 0xff) et)}) bs)]
+                     ;; (the pattern's type the slice itself when match ergonomics dereferenced the scrutinee, :pat-adj)
+                     (cond->> (if (= :array (first pt))
+                                {:k :array :ty pt :len (count elts) :prefix elts :slice nil :suffix []}
+                                {:k :slice :ty pt :prefix elts :slice nil :suffix []})
+                       (= :ref (first ty)) (hash-map :k :deref :ty ty :sub)))
+                   (let [c (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty))]
+                     ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
+                     (if (= :ref (first ty))
+                       {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
+                       {:k :constant :ty ty :value c}))))
           :range (let [lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
                        hi (if (:hi p) (pat-expr-const (:hi p) ty) :pos-inf)
                        end (if (:incl p) :incl :excl)]
@@ -958,6 +982,9 @@
             ;; RF13e: a path to the crate's integer constant (`UNUSED =>`): const_to_pat's constant, its value as const
             ;; evaluation gives its expression of literals
             {:k :constant :ty ty :value (int-const v ty)}
+          (if-let [cf (:const-fields r)]
+            ;; queue 600b: a newtype struct's constant (`constants::DW_UT_compile =>`): const_to_pat's leaf of its field's constant
+            {:k :leaf :ty ty :subpatterns (mapv (fn [[i v fty]] [i {:k :constant :ty fty :value (int-const v fty)}]) cf)}
           (let [[adt vi vid] (or (ctor-info (:path p)) (unsupported "a pattern path" (:path p)))
                 subs (case (:kind p)
                        :tuple-struct (tuple-subpats (:pats p) (count (tc/all-fields-of-variant vid)))
@@ -965,7 +992,7 @@
                        [])]
             (if (tc/enum? adt)
               {:k :variant :ty ty :adt adt :variant vi :vid vid :subpatterns subs}
-              {:k :leaf :ty ty :subpatterns subs})))
+              {:k :leaf :ty ty :subpatterns subs}))))
           (:ref :box) {:k :deref :ty ty :sub (lower-pattern (:pat p))}
           :or {:k :or :ty ty :pats (or-canonical (mapv lower-pattern (:pats p)))}
           :slice (let [ps (:pats p)
@@ -1294,7 +1321,9 @@
                                              (throw e))))
                                     (static-bytes def))
                        i (:next @*allocs*)
-                       nm (if (= :deferred bs)
+                       ;; (queue 600c: within a library's export every static by its def path, the evaluated ones too:
+                       ;; build-run's unit names it by its symbol, `OFFSETS` alone being any of unicode_data's)
+                       nm (if (or (= :deferred bs) *static-bytes-deferred*)
                             (binding [c/*in-value* true] (c/print-def-path def []))
                             (second (:data (c/def-of def))))]
                    (swap! *allocs* #(-> % (assoc-in [:ids k] i) (assoc-in [:static i] {:name nm :align align :deferred (= :deferred bs)}) (update :next inc)))
@@ -1307,14 +1336,25 @@
 (defn- alloc-text
   "write_allocation: an allocation's bytes, sixteen a line (an offset column past sixteen bytes), as ASCII beside"
   [id bytes & [static]]
-  (if (:deferred static)
+  (cond
+    ;; queue 600 (rust-host-1203b): a TypeId's allocation (GlobalAlloc::TypeId), `(typeid for T)`, no bytes
+    (and (vector? bytes) (= :type-id (first bytes)))
+    (str "\nalloc" id " (typeid for " (nth bytes 2) ")\n")
+    (:deferred static)
     ;; queue 542: a static whose value is deferred: its path, no bytes (build_run's alloc-bytes reads none: the static declared)
     (str "\nalloc" id " (static: " (:name static) ", deferred)\n")
+  :else
   (let [n (count bytes)
         w (max 1 (count (Long/toHexString (long n))))
         center (fn [^String t width] (let [pad (max 0 (- width (count t))) l (quot pad 2)]
                                        (str (apply str (repeat l "─")) t (apply str (repeat (- pad l) "─")))))
-        hexs (fn [x] (cond (map? x) (str "╾" (center (str "alloc" (:ptr x) "<imm>") 21) "╼ ")
+        hexs (fn [x] (cond (and (map? x) (:off x))
+                           ;; queue 600 (rust-host-1203b): a pointer at an offset (a TypeId's half: GlobalAlloc::TypeId's
+                           ;; provenance, not immutable), `{ptr:?}`, else `{ptr:#?}` (`a6+0x..`) when longer than 21
+                           (let [o (str "+0x" (Long/toHexString (long (:off x))))
+                                 tg (str "alloc" (:ptr x) o)]
+                             (str "╾" (center (if (> (count tg) 21) (str "a" (:ptr x) o) tg) 21) "╼ "))
+                           (map? x) (str "╾" (center (str "alloc" (:ptr x) "<imm>") 21) "╼ ")
                            (= :ptr-rest x) ""
                            :else (format "%02x " (bit-and (long x) 0xff))))
         ascii (fn [x] (cond (map? x) "╾──────╼" (= :ptr-rest x) ""
@@ -1807,7 +1847,32 @@
       (let [[bb t] (as-temp bb scope x :mut)] [bb [:move (place t)]]))))
 
 (defn- as-local-operand [bb x] (as-operand bb (local-scope) x :maybe))
-(defn- as-local-call-operand [bb x] (as-operand bb (local-scope) x :maybe))
+(defn- unsized-ty?
+  "!is_sized for an argument's type: a slice, str or trait object, or a parameter of the body's generics bounded `?Sized` (its
+  clauses MetaSized, not Sized: Box's `F: FnOnce<Args> + ?Sized`)"
+  [t]
+  (or (boolean (#{:dyn :slice :str} (first t)))
+      (and (= :param (first t)) (number? *body-def*)
+           (let [ds (loop [d *body-def* acc []] (if (number? d) (recur (:parent (c/def-of d)) (conj acc d)) acc))
+                 cls (mapcat #(try (c/explicit-clauses %) (catch Throwable _ [])) ds)
+                 on (fn [lg] (some #(and (= :trait (first %)) (= (c/lang lg) (first (second %)))
+                                         (let [s (first (second (second %)))] (and (vector? s) (= (take 2 s) (take 2 t)))))
+                                   cls))]
+             (boolean (and (on "meta_sized") (not (on "sized"))))))))
+
+(defn- as-call-operand
+  "as_call_operand: an argument of an unsized type that is a deref (unsized_fn_params, Box<dyn FnOnce()>'s call_once's
+  `*self`): its pointer in a temporary, the argument `move (*tmp)` (queue 600g); else as_operand. SCOPE, the temporaries'
+  scope, is the caller's local scope, taken before an argument's own Scope is entered (as_local_call_operand's local_scope):
+  inside it, a temporary would be dropped at that scope's exit, before the call"
+  [bb scope x]
+  (if (= :scope (:k x))
+    (in-scope-x x (as-call-operand bb scope (:value x)))
+    (if (and (= :deref (:k x)) (unsized-ty? (:ty x)))
+      (let [[bb t] (as-temp bb scope (:arg x) :mut)] [bb [:move (place t [:deref])]])
+      (as-operand bb scope x :maybe))))
+
+(defn- as-local-call-operand [bb x] (as-call-operand bb (local-scope) x))
 
 (defn- min-const [t] (int-const (- (pow2 (dec (int-bits (second t))))) t))
 
@@ -2816,6 +2881,23 @@
 
 (def ^:dynamic *upvars-mentioned* nil)   ; atom: closure hir-id -> [key ...] (in first-use order)
 
+(def ^:dynamic *name-local* nil)   ; queue 600: closure-analyze's fn of a path without its resolution: the binding its name names
+
+(defn- span-pos
+  "A span's start [line col]: a root span's, an expansion's (`(span \"<expansion>\" l c l c ..)`)"
+  [sp]
+  (cond (vector? sp) (vec (take 2 sp))
+        (and (seq? sp) (= 'span (first sp)) (number? (nth sp 2 nil))) [(nth sp 2) (nth sp 3)]
+        :else nil))
+
+(defn- local-res*
+  "local-res, else (queue 600, C6) a single name without its resolution (a format macro's implicit capture in a closure: std's
+  _print_fmt's `{idx:4}`, default_hook's `{name}`) by *name-local*"
+  [path]
+  (or (local-res path)
+      (when (and *name-local* (empty? (:res path)) (not (:lang path)) (= 1 (count (:segs path))))
+        (*name-local* path))))
+
 (defn upvars-mentioned
   "upvars_mentioned: the variables a closure's body (with its nested closures') uses that are not its own, in order"
   [cl]
@@ -2828,7 +2910,7 @@
                     (cond
                       (and (= :expr (:node y)) (= :closure (:kind y))) (doseq [k (upvars-mentioned y)] (use! k))
                       :else (do (when (and (= :expr (:node y)) (= :path (:kind y)))
-                                  (when-let [k (local-res (:path y))] (use! k)))
+                                  (when-let [k (local-res* (:path y))] (use! k)))
                                 (doseq [c (hir-children y)] (w c))))))]
           (doseq [p (:params cl)] (w (:pat p)))
           (w (:body cl)))
@@ -2854,7 +2936,7 @@
 (defn- deref-tys [pl] (for [[i [k _]] (map-indexed vector (:proj pl)) :when (= [:deref] k)] (ty-before pl i)))
 
 (defn- cat-res [e t]
-  (let [k (local-res (:path e))]
+  (let [k (local-res* (:path e))]
     (cond
       (nil? k) (if (= "Static" (str (nth (c/res-def (:path e)) 2 nil))) {:base [:static] :base-ty t :proj []} (rvalue-place t))
       (contains? (:upvars *cx*) k) {:base [:upvar k] :base-ty (get (:var-tys *cx*) k) :proj []}
@@ -2961,7 +3043,7 @@
   (loop [pl (cat-unadjusted e) adjs (:adj (r-of e))]
     (when-let [[k target :as a] (first adjs)]
       (cond (or (= k "NeverToAny") (str/starts-with? (str k) "Pointer")) (consume-or-copy! pl)
-            (= k "Deref") (when-not (builtin-deref? (p-ty pl)) (d-borrow! pl :imm))
+            (= k "Deref") (when-not (builtin-deref? (p-ty pl)) (d-borrow! pl (if (:deref-mut (r-of e)) :mut :imm)))
             (= k "Borrow") (d-borrow! pl (bk-of (case (first target) :ref (nth target 2) :ptr (second target) false)))
             :else nil)
       (recur (cat-adjusted pl a) (rest adjs)))))
@@ -3245,7 +3327,16 @@
                       (let [r (r-of y)] (.put var-tys (binding-key y) (:ty r)) (.put modes (binding-key y) [(first (:mode r)) (second (:mode r)) (str (:name y)) (:span y)]))))]
       (doseq [p params] (walk-hir p f false))
       (walk-hir body f false)
-      (let [var-tys (into {} var-tys) modes (into {} modes)]
+      (let [var-tys (into {} var-tys) modes (into {} modes)
+            ;; (queue 600: the binding of that name written last before the path, as the scopes of such code shadow)
+            by-name (group-by #(nth (val %) 2) modes)
+            name-local (fn [path]
+                         (let [nm (str (:ident (first (:segs path)))) pos (span-pos (:span path))]
+                           (when pos
+                             (some->> (get by-name nm)
+                                      (keep (fn [[k v]] (when-let [bp (span-pos (nth v 3))] (when (neg? (compare bp pos)) [bp k]))))
+                                      seq (apply max-key (fn [[[l c] _]] (+ (* 100000 (long l)) (long c)))) second))))]
+       (binding [*name-local* name-local]
         (letfn [(visit [x]
                   ;; (queue 542: not into a nested item, `fn sanitize_standard_fds` in std's sys::pal::unix::init: its closures
                   ;; are its own body's, typed by its own typeck results)
@@ -3254,7 +3345,7 @@
                     (when (and (= :expr (:node x)) (= :closure (:kind x)))
                       (analyze-closure! x var-tys modes))))]
           (doseq [p params] (visit p))
-          (visit body)))
+          (visit body))))
       @*closure-info*)))
 
 (defn place-capture-string
@@ -3309,6 +3400,11 @@
   (upd! update :user-types (fnil conj [])
         {:text (str "user_ty: " u ", span: " (span-text sp) ", inferred_ty: " (binding [c/*in-value* false] (c/print-ty ty)))}))
 
+(def ^:dynamic *uninit-drops?*
+  "queue 600c (slice 25c): a fn of a def, true when rustc runs RemoveUninitDrops on its body (the crate's
+  const_precise_live_drops, post_drop_elaboration::checking_enabled): the body marked :uninit-drops for the passes; nil none"
+  nil)
+
 (def ^:dynamic *after-finish*
   "Applied to each body finish makes, within the builder's bindings (the solver's state, the closures' types): the
   judge's passes (arbace.rust.front.passes)"
@@ -3323,8 +3419,12 @@
   "Builder::finish: the body map in MIR forms"
   [d name kind n-args ret]
   (let [b (finish* d name kind n-args ret)
+        ;; queue 600c: construct_fn's spread_arg, an `extern "rust-call"` function's last argument (not a closure's: the HACK that
+        ;; makes a closure's ABI Rust), untupled by codegen (core's `impl FnOnce<A> for &mut F`'s call_once in a dependency's unit)
+        b (if (and (map? (:node d)) (not= "Closure" (str (:kind d))) (= "rust-call" (get-in (:node d) [:header :abi]))) (assoc b :spread-arg n-args) b)
         ;; queue 565: the values' drop spans by local (schedule-drop!'s), for ElaborateDrops' Drop::drop calls
-        b (if-let [ds (not-empty (:drop-spans (st)))] (assoc b :drop-spans ds) b)]
+        b (if-let [ds (not-empty (:drop-spans (st)))] (assoc b :drop-spans ds) b)
+        b (if (and *uninit-drops?* (*uninit-drops?* d)) (assoc b :uninit-drops true) b)]
     (if *after-finish* (*after-finish* b) b)))
 
 (defn- finish*
@@ -3430,11 +3530,38 @@
     (:int :uint) (quot (int-bits (second t)) 8) :bool 1 :char 4 :float (case (second t) "f16" 2 "f32" 4 "f128" 16 8)
     nil))
 
+(defn- const-reduce
+  "queue 600 H4: a static's initializer read as CTFE reads it, down to the shapes const-eval-bytes lays out: a path to the
+  crate's constant its expression, an index by a constant integer of an array expression (or of a borrowed one, `&[1, 2,
+  3, 4]` behind a `&'static [isize]` constant) its element, a field of a struct (tuple) expression its field's expression,
+  through parentheses (const-fields-and-indexing.rs's `static p: isize = x[2]`, `y[2]`, `s.b`, `k.c.e`); X itself otherwise"
+  ([x] (const-reduce x 0))
+  ([x depth]
+   (let [x (loop [x x] (if (and (map? x) (#{:paren :drop-temps} (:kind x))) (recur (:expr x)) x))
+         r #(const-reduce % (inc depth))]
+     (if (or (> depth 32) (not (map? x)))
+       x
+       (case (:kind x)
+         :path (let [rd (try (c/res-def (:path x)) (catch Throwable _ nil))
+                     e (when (and (= :local (first rd)) (str/starts-with? (str (nth rd 2)) "Const")) (:expr (:node (c/def-of (second rd)))))]
+                 (if (map? e) (r e) x))
+         :index (let [b (r (:expr x))
+                      b (if (and (map? b) (= :addr-of (:kind b)) (not (:raw b))) (r (:expr b)) b)
+                      i (c/const-int-value (r (:index x)))]
+                  (if (and (map? b) (= :array (:kind b)) (:exprs b) i (< i (count (:exprs b)))) (r (nth (:exprs b) i)) x))
+         :field (let [b (r (:expr x)) f (str (:ident x))]
+                  (cond (and (map? b) (= :struct (:kind b)) (nil? (:base b)))
+                        (if-let [fe (some #(when (= f (str (:ident %))) (:expr %)) (:fields b))] (r fe) x)
+                        (and (map? b) (= :tup (:kind b)) (re-matches #"\d+" f))
+                        (let [i (parse-long f)] (if (< i (count (:exprs b))) (r (nth (:exprs b) i)) x))
+                        :else x))
+         x)))))
+
 (defn- const-eval-bytes
   "A static's value as bytes (little endian) for the initializers the slice evaluates: scalar literals (negated) and
   arrays of them (CTFE's share, §3.8); [bytes align]"
   [x t]
-  (let [x (loop [x x] (if (#{:paren :drop-temps} (:kind x)) (recur (:expr x)) x))]
+  (let [x (const-reduce x)]
     (cond
       (and (scalar-size t) (or (= :lit (:kind x)) (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x))))))
       (let [[lit neg] (if (= :lit (:kind x)) [(:lit x) false] [(:lit (:expr x)) true])
@@ -3453,11 +3580,37 @@
         [(vec (mapcat first parts)) (or (second (first parts)) 1)])
       :else (unsupported "a static's value" (:kind x)))))
 
+(defn- type-id-of-call
+  "queue 600 (rust-host-1203b): the type T when the static D's initializer X is `TypeId::of::<T>()` (core::any's
+  `{impl#N}::of`, its callee's type by the static's own typeck results), else nil"
+  [d x]
+  (let [x (loop [x x] (if (and (map? x) (#{:paren :drop-temps} (:kind x))) (recur (:expr x)) x))]
+    (when (and (map? x) (= :call (:kind x)) (empty? (:args x)) (map? (:func x)))
+      (let [ft (binding [*res* (tc/body-results d)] (:ty (r-of (:func x))))]
+        (when (and (vector? ft) (= :fndef (first ft)) (re-matches #"core::any::\{impl#\d+\}::of" (str (second ft)))
+                   (= 1 (count (nth ft 2))))
+          (first (nth ft 2)))))))
+
+(defn- type-id-bytes
+  "queue 600 (rust-host-1203b): `TypeId::of::<T>()`'s value as CTFE's write_type_id writes it (mono/type-id-hash, 36g's port
+  of TyCtxt::type_id_hash): the u128's 16 bytes, each 8-byte half a pointer into T's GlobalAlloc::TypeId at the half as its
+  offset (build_run's indirect-type-id for an inline const, here a static's); [bytes align], or refused"
+  [tt]
+  (let [hx (or ((requiring-resolve 'arbace.rust.front.mono/type-id-hash) tt) (unsupported "a static's value" "TypeId::of of a type type_id_hash refuses"))
+        k [:type-id hx (binding [c/*in-value* false] (c/print-ty tt))]
+        id (or (get-in @*allocs* [:ids k])
+               (let [i (:next @*allocs*)] (swap! *allocs* #(-> % (assoc-in [:ids k] i) (update :next inc))) i))
+        half (fn [i] (.longValue (BigInteger. ^String (apply str (reverse (map #(apply str %) (partition 2 (subs hx (* 16 i) (* 16 (inc i))))))) 16)))]
+    [(vec (concat [{:ptr id :off (half 0)}] (repeat 7 :ptr-rest) [{:ptr id :off (half 1)}] (repeat 7 :ptr-rest))) 8]))
+
 (defn static-bytes [def]
+  (when (string? def) (unsupported "a static's value" [:ext def]))
   (let [d (c/def-of def) x (:expr (:node d)) t (tc/erase-ty (c/type-of def))]
     ;; a string's allocation interned before the static's (the static's body built first)
     (when (and (= :lit (:kind x)) (#{"Str" "StrRaw"} (str (:lit-kind (:lit x))))) (lit-const (:lit x) false t))
-    (const-eval-bytes x t)))
+    (if-let [tt (when *allocs* (type-id-of-call d x))]
+      (type-id-bytes tt)
+      (const-eval-bytes x t))))
 
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
@@ -3468,11 +3621,19 @@
         t (tc/erase-ty (c/type-of (:id d)))
         k (str (:kind d))
         kind (cond (str/starts-with? k "Static") (if (str/includes? k "mutability: Mut") :static-mut :static) :else :const)
-        x (:expr n)]
+        x (:expr n)
+        cclosures (if (some #(and (map? %) (= :closure (:kind %)) (= :expr (:node %))) (tree-seq coll? seq x))
+                    (:closures (root-analysis d (or (:edition opts) 2024) (:root-cache opts)))
+                    {})]
     (tc/with-solver d
       (fn []
         (binding [*edition* (or (:edition opts) 2024) *res* res *self-var* nil *names* {} *body-def* (:id d)   ; queue 542: its inline consts named under it
-                  *closure-info* {} *upvars* #{} *captures* []
+                  ;; queue 600 (C6): the initializer's closures, analyzed (std's io::Error::from_raw_os_error's `const FUNCTIONS:
+                  ;; &OsFunctions = &OsFunctions { format_os_error: |code, fmt| .. }`)
+                  *closure-info* cclosures
+                  *closure-tys* (if (seq cclosures) (into {} (for [[_ ci] cclosures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (mapv :ty (:captures ci))])) *closure-tys*)
+                  *closure-kinds* (if (seq cclosures) (into {} (for [[_ ci] cclosures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (:kind ci)])) *closure-kinds*)
+                  *upvars* #{} *captures* []
                   *tree* (binding [*rt* (atom {:parent {} :var {} :cx {:parent nil :var-parent nil}})]
                            (enter-scope! [(:hir-id x) :call-site])
                            (enter-scope! [(:hir-id x) :arguments])
@@ -3493,7 +3654,10 @@
               (terminate! bb '(return))
               (let [blocks (build-drop-tree-mir! (:unwind (st)) :unwind nil)]
                 (when-let [r (nth blocks 0)] (terminate! r '(resume))))
-              (finish d (mir-name d) kind 0 t))))))))
+              (cond-> (finish d (mir-name d) kind 0 t)
+                ;; (queue 600: its closures, as build-body's, for the export's closure types)
+                (seq cclosures) (assoc :root-closures (into {} (for [[hid ci] cclosures :when (= :closure (first (:ty ci)))]
+                                                                 [(second (:ty ci)) {:hir-id hid :kind (:kind ci) :upvars (mapv :ty (:captures ci))}])))))))))))
 
 (defn inline-const-suffix
   "RF13e: an inline const's disambiguators after its fn's path (`::{constant#0}`, `::{constant#0}::{constant#0}` for one
@@ -3599,7 +3763,10 @@
               sig (if closure? sig (-> sig (update :inputs #(mapv norm %)) (update :output norm)))
               ret (:output sig)]
         (binding [*edition* ed
-                  *self-var* nil *names* {}
+                  ;; queue 600 (C6): a closure's captured variables by name, for a path without its resolution (a format
+                  ;; macro's argument in a closure: std's _print_fmt's `writeln!(.., "{idx:4}: ..")`, `omitted_count`)
+                  *self-var* nil *names* (do (when (and closure? (System/getenv "BUILD_CAPTURES")) (binding [*out* *err*] (println "captures" name (pr-str (map (juxt :name :var) captures)) (pr-str (:upvars info)))))
+                                             (into {} (for [c captures :when (and (:name c) (:var c))] [(:name c) (:var c)])))
                   *body-def* (when-not closure? (:id d))
                   ;; queue 542: a closure's own and its enclosing closures' block items in scope for res-def (typeck's
                   ;; *closure-hirs*: thread_local!'s `__RUST_STD_INTERNAL_VAL` in its closure)

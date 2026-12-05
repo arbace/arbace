@@ -45,6 +45,13 @@
 ;; the same definition's tokens many times: the resolution and the definitions, keyed by span, need them distinct)
 (def ^:dynamic *virtual* nil)
 (def ^:dynamic *prelude-crate* nil)
+;; queue 600 H5: the root file's name as rustc was given it (rsi's plan's path relative to the checkout or the UI corpus's
+;; root), which file!() expands to (source_util.rs' expand_file: the path as given, a relative one not remapped); nil: the
+;; root file's canonical path (the oracles' runs, given the absolute path). build_check's with-program binds it
+(def ^:dynamic *file-name* nil)
+;; queue 600 H5: an atom (expand-file binds it): the marks of expansions a std macro without
+;; #[allow_internal_unstable(edition_panic)] transcribed, whose edition (std's, 2024) decides a panic! they write
+(def ^:dynamic *std-marks* nil)
 ;; queue 400: when true, a `$x:block` fragment goes into the output as its own tokens, not as a placeholder: libc's f! and
 ;; safe_f! put `$body:block` where a function's body stands (`fn $i(..) -> $ret $body`), which rustc's parser takes as the
 ;; NtBlock's block (parse_block_common: an interpolated block) and the placeholder ident is no block to the native parser;
@@ -54,6 +61,14 @@
 ;; is collected (visit_ast_fragment_with_placeholders), its macro calls and derives later, one invocation at a time from the
 ;; stack (fully_expand_fragment); each Item form gets :rf-order, which collection's impl disambiguators follow
 (def ^:dynamic *def-order* nil)
+;; queue 600 (slice 17): the derives rustc's resolution leaves undetermined in the first wave (Determinacy::Undetermined: the
+;; invocation goes to fully_expand_fragment's undetermined_invocations, expanded in the next wave once the stack is empty and
+;; resolve_imports ran, popped last in, first out): when bound, a set of :single (a one-segment `#[derive(..)]`, its `derive`
+;; found only through a glob import of a module a later macro call makes) and :path (`#[::core::prelude::v1::derive(..)]`,
+;; `::core` the extern crate a later macro call declares); core-check binds it for libc as std builds it. The derived impls of
+;; such an attribute take their :rf-order after the file's first wave, the groups in the reverse of their order deferred
+(def ^:dynamic *wave2-derives* nil)
+(def ^:dynamic *wave2* nil)   ; atom: the deferred groups' sizes, in the order deferred (expand-file binds it)
 
 (declare tool-attr-item?)
 
@@ -78,7 +93,7 @@
 (defn- root-src ^Src [] (:src *root*))
 
 (declare split-commas fget)
-(declare eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text concat-text attr-name)
+(declare eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text pp-match-text concat-text attr-name)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Tokens
@@ -369,6 +384,9 @@
                   (when-let [st (:sites @*virtual*)] (get @st m)))
                 :else nil))))))
 
+(def ^:private ^:dynamic *cause-depth* 0)
+(declare root-span?)
+
 (defn virtual-cause
   "C6-4 (a): span_as_caller_location's topmost for a span of the virtual file: the root call site [l1 c1 l2 c2] of the
   expansion its first token came from (ExpnId::expansion_cause, its mark's recorded site), or nil (a span of the root file's
@@ -383,7 +401,18 @@
               ^longs ms (:marks seg)
               m (when (and a ms (< -1 (long a) (alength ms))) (aget ms (int a)))]
           (when (and m (pos? (long m)))
-            (when-let [st (:sites @*virtual*)] (some-> (get @st m) vec))))))))
+            (when-let [st (:sites @*virtual*)]
+              (when-let [site (some-> (get @st m) vec)]
+                ;; queue 600c: a site itself in the virtual file (a macro call another macro's expansion made: fmt::num's
+                ;; radix_integer! within radix_integers!'s) walked on to its own expansion's site, the outermost call
+                (or (when (and (= 4 (count site)) (not (root-span? site)) (< (long *cause-depth*) 16))
+                      (binding [*cause-depth* (inc (long *cause-depth*))]
+                        (or (virtual-cause site)
+                            ;; (a call whose tokens a macro was given from the root file, its context the root's: the place
+                            ;; they came from, as rustc's call site keeps the root context: const_eval_select!'s body's
+                            ;; assert! in CStr::from_bytes_with_nul_unchecked)
+                            (let [o (virtual-origin site)] (when (and (= 4 (count o)) (every? number? o)) (vec o))))))
+                    site)))))))))
 
 (defn root-span?
   "C6-4 (a): a span [l1 c1 l2 c2] of the virtual file's root text (the module file's own lines, before the expansions laid
@@ -871,10 +900,16 @@
   [mac input]
   (let [mark (fresh-mark)
         input (if (some #(or (= :DocComment (tkind %)) (:g %)) input) (desugar-doc-comments input) input)]
+    ;; queue 600 H5: edition_panic's use_panic_2021 goes up past a macro with allow_internal_unstable(edition_panic)
+    ;; (debug_assert!; assert!, panic! and unreachable! are builtins) and stops at any other: std's macros are 2024's
+    (when (and *std-marks* (str/includes? (str (:name mac)) "::") (not= "core::macros::debug_assert" (str (:name mac))))
+      (swap! *std-marks* conj mark))
     (when *mark-crates*
       (swap! *mark-crates* assoc mark (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
       ;; RF12: a macro 2.0's tokens resolve at its definition (def-site hygiene)
-      (when-let [m (:def-site mac)] (swap! *mark-crates* assoc [:def-site mark] m)))
+      (when-let [m (:def-site mac)] (swap! *mark-crates* assoc [:def-site mark] m))
+      ;; queue 600c: a macro a statement defines: its expansion's mark -> the definition's context (resolve's lexical)
+      (when (contains? mac :def-ctxt) (swap! *mark-crates* assoc [:local-def mark] (:def-ctxt mac))))
     (or (some (fn [[m t]]
                 (when-let [[_ env] (first (filter #(= (count input) (first %)) (m-seq m 0 input 0 {})))]
                   (transcribe t env mark)))
@@ -917,6 +952,15 @@
 (defn- path-form [segs m]
   (list 'Path :span (foreign-span m) :segments (mapv (fn [s] (list 'PathSegment :ident (id-form s m) :args 'None)) segs)))
 
+(defn- panic-2015-mac
+  "queue 600 H5: the panic_2015 (or unreachable_2015) macro a pre-2021 call expands to: std's panic_2015 (std::rt::begin_panic)
+  for a std crate's `panic!`, core's for `core::panic!`, a no_std crate's and unreachable!"
+  [nm call]
+  (if (= nm "unreachable")
+    (get *std* "unreachable_2015")
+    (or (when-not (or (= "core" (:crate call)) (= "core" (:prelude *root*))) (get *std* "std::panic::panic_2015"))
+        (get *std* "panic_2015"))))
+
 (defn- builtin
   "A builtin macro's expansion: items (to parse in the call's position) or a form {:ast X}"
   [nm input call]
@@ -924,19 +968,25 @@
     (case nm
       ("format_args" "const_format_args") {:ast (cond-> (format-args input false m) (:fspan call) (fset :span (apply list (concat (:fspan call) [m]))))}
       "format_args_nl" {:ast (cond-> (format-args input true m) (:fspan call) (fset :span (apply list (concat (:fspan call) [m]))))}
+      ;; queue 600 H5: edition_panic.rs' expand_panic: before 2021 (use_panic_2021 false: the call's edition, the crate's or a
+      ;; std macro's, :ed2021 below) panic_2015 / unreachable_2015 (`panic!("..")` is std::rt::begin_panic::<&str>, no format)
       ("panic" "unreachable")
+      (if-let [mac (when-not (:ed2021 call) (panic-2015-mac nm call))]
+        (expand-rules mac input)
       {:ast (list 'Expr :kind (list 'MacCall (list 'MacCall :path (path-form ["$crate" "panic" (str nm "_2021")] m)
                                                    :args (list 'DelimArgs :dspan (list 'DelimSpan :open (foreign-span m) :close (foreign-span m))
                                                                :delim 'Parenthesis :tokens (items->stream input))))
-                  :span (foreign-span m) :attrs [])}
+                  :span (foreign-span m) :attrs [])})
       "assert"
       (let [parts (split-commas input)
             cond-items (first parts)
             msg (when (next parts) (vec (apply concat (interpose [(titem (ftok :Comma nil nil nil 0 :Alone) m)] (rest parts)))))
             c (parse-fragment cond-items :expr)]
+        ;; queue 600 H5: assert.rs' panic_path: `$crate::panic::panic_2021!` from 2021 on, before it an unqualified `panic!`
+        ;; (std's or core's as the crate's prelude names it, then panic_2015 by the same call's edition)
         {:ast (if msg
                 (list 'Expr :kind (list 'If (list 'Expr :kind (list 'Unary 'Not c) :span (foreign-span m) :attrs [])
-                                        (list 'Block :stmts [(list 'Stmt :kind (list 'Expr (list 'Expr :kind (list 'MacCall (list 'MacCall :path (path-form ["$crate" "panic" "panic_2021"] m)
+                                        (list 'Block :stmts [(list 'Stmt :kind (list 'Expr (list 'Expr :kind (list 'MacCall (list 'MacCall :path (path-form (if (:ed2021 call) ["$crate" "panic" "panic_2021"] ["panic"]) m)
                                                                                                                             :args (list 'DelimArgs :dspan (list 'DelimSpan :open (foreign-span m) :close (foreign-span m))
                                                                                                                                         :delim 'Parenthesis :tokens (items->stream msg))))
                                                                                                 :span (foreign-span m) :attrs []))
@@ -946,16 +996,20 @@
                       :span (foreign-span m) :attrs [])
                 (list 'Expr :kind (list 'If (list 'Expr :kind (list 'Unary 'Not c) :span (foreign-span m) :attrs [])
                                         (list 'Block :stmts [(list 'Stmt :kind (list 'Expr (list 'Expr :kind (list 'Call (list 'Expr :kind (list 'Path 'None (path-form ["$crate" "panicking" "panic"] m)) :span (foreign-span m) :attrs [])
-                                                                                                                  [(list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (str "assertion failed: " (items-text cond-items))) :suffix 'None)) :span nil :attrs [])])
+                                                                                                                  [(list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (str "assertion failed: " (pp-match-text (items-text cond-items)))) :suffix 'None)) :span nil :attrs [])])
                                                                                                 :span (foreign-span m) :attrs []))
                                                                     :span (foreign-span m))]
                                               :rules 'Default :span (foreign-span m))
                                         'None)
                       :span (foreign-span m) :attrs []))})
       "stringify" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (items-text input)) :suffix 'None)) :span (foreign-span m) :attrs [])}
+      ;; queue 600g (slice 34g): inline assembly (`asm!`, stdarch's sse2.rs) is not lowered: an expression the lowering takes
+      ;; as an error (its function refused), so the rest of the module expands (core_arch::x86::sse2's _mm_pause beside it)
+      "asm" {:ast (list 'Expr :kind (list 'InlineAsm) :span (foreign-span m) :attrs [])}
       "line" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (first (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
       "column" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (second (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
-      "file" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (.getCanonicalPath (File. ^String (:file *root*))) :suffix 'None)) :span (foreign-span m) :attrs [])}
+      ;; queue 600 H5: the root file's path as rustc was given it (*file-name*), else its canonical path
+      "file" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (or (:given *root*) (.getCanonicalPath (File. ^String (:file *root*))))) :suffix 'None)) :span (foreign-span m) :attrs [])}
       ;; round 54 (std's lib.rs: `include!("../../core/src/primitive_docs.rs");`): in an item's place the file's items
       "include" {:ast (if (= :items (:kind call)) (include-items input) (include-expr input))}
       ;; round 54: env! of the variables std's build script sets (library/std/build.rs: STD_ENV_ARCH, the target's arch)
@@ -1050,6 +1104,26 @@
 (defn items->stream [items]
   (let [ctx (assemble items)] (cstream ctx 0 (:eof ctx))))
 
+(defn pp-match-text
+  "queue 600e: a `match` expression's text as rustc's pretty printer writes it (pprust's print_expr_match: the arms each on a line
+  of their own, indented 4, the block closed on its own line; std's btree `assert!(match track_edge_idx { .. })`), for arms
+  without braces; any other text as it is"
+  [^String s]
+  (if-let [[_ scrut body] (re-matches #"match (.+?) \{ (.*?),? \}" s)]
+    (let [arms (loop [i 0 depth 0 start 0 out []]
+                 (if (>= i (count body))
+                   (conj out (str/trim (subs body start)))
+                   (let [c (.charAt body i)]
+                     (cond (#{\( \[} c) (recur (inc i) (inc depth) start out)
+                           (#{\) \]} c) (recur (inc i) (dec depth) start out)
+                           (and (= c \,) (zero? depth)) (recur (inc i) depth (inc i) (conj out (str/trim (subs body start i))))
+                           :else (recur (inc i) depth start out)))))
+          arms (remove str/blank? arms)]
+      (if (or (some #(re-find #"[{}]" %) arms) (re-find #"[{}]" scrut))
+        s
+        (str "match " scrut " {\n" (apply str (map #(str "    " % ",\n") arms)) "}")))
+    s))
+
 (defn items-text
   "The items' text as rustc's pretty printer joins tokens (an approximation: the root's text where the items are
   root tokens in one run)"
@@ -1063,7 +1137,10 @@
                                         fl))]
                 (vec (rts fl)))
         root-run? (and (seq roots) (every? some? roots)
-                       (every? (fn [[^Tok a ^Tok b]] (<= (.-hi a) (.-lo b))) (partition 2 1 roots)))]
+                       (every? (fn [[^Tok a ^Tok b]] (<= (.-hi a) (.-lo b))) (partition 2 1 roots))
+                       ;; (queue 600c: and adjacent, only blanks between them: a metavariable's tokens from the call site,
+                       ;; elsewhere in the file, are no run with the macro body's: bignum's `digits < $n`, $n = 40)
+                       (every? (fn [[^Tok a ^Tok b]] (re-matches #"\s*" (lx/text-of (root-src) (.-hi a) (.-lo b)))) (partition 2 1 roots)))]
     (cond
       (and (= 1 (count fl)) (:frag (first fl))) (or (:text (first fl)) "")
       ;; a run of the root's tokens passed on by a macro (`debug_assert!(is_reading(borrow))`): their text
@@ -1116,7 +1193,7 @@
     (dump-tts->items (second (fget args :tokens)) nil)))
 
 (def ^:private std-builtins #{"cfg_select" "pattern_type" "include_str" "format_args" "format_args_nl" "const_format_args" "panic" "unreachable" "assert" "stringify"
-                              "line" "column" "file" "concat" "include" "cfg" "env" "cfg_if"})
+                              "line" "column" "file" "concat" "include" "cfg" "env" "cfg_if" "asm"})
 
 (declare expand-form)
 
@@ -1135,6 +1212,12 @@
             (cond user (expand-rules user input)
                   (contains? std-builtins nm)
                   (builtin nm input {:span (or site [0 0 0 0]) :kind kind
+                                     ;; queue 600 H5: use_panic_2021: the call's edition, the crate's unless a std macro
+                                     ;; (not debug_assert!) wrote it; the path's first segment (`core::panic!`)
+                                     :ed2021 (or (>= (long (:ed *root*)) 2021)
+                                                 (boolean (and *std-marks* (contains? @*std-marks* (span-mark sp)))))
+                                     :crate (let [segs (:segments (apply hash-map (rest (fget mac :path))))]
+                                              (when (next segs) (second (fget (first segs) :ident))))
                                      ;; RF10: a call written in a std macro's definition: its place there (`$crate::format_args_nl!(..)`)
                                      :fspan (let [cl (some-> (fget mac :args) (fget :dspan) (fget :close))]
                                               (cond
@@ -1185,12 +1268,37 @@
           (let [ik (fget (second k) :kind)]
             (when (and (seq? ik) (= 'MacroDef (first ik)))
               (let [[_ idf md] ik]
-                (swap! *macros* assoc (second idf) {:name (second idf) :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})))))
+                ;; (queue 600c: with the definition's syntax context, :def-ctxt, so that its expansions' identifiers resolve
+                ;; to the locals in scope where it is defined: late.rs' MacroDefinition rib, which removes the expansion's mark;
+                ;; from_ascii_bytes_radix_impl's `digits` and `result` in run_unchecked_loop!)
+                (swap! *macros* assoc (second idf) {:name (second idf) :def-ctxt (if (and (seq? idf) (= 'id (first idf))) (nth idf 2 0) 0)
+                                                    :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})))))
         [(apply list (map expand-form st))]))))
 
 (declare attr-name)
 
 (defn- item-kind-mac? [it] (let [k (fget it :kind)] (and (seq? k) (= 'MacCall (first k)))))
+
+(declare derive-attr-name derive-attr? derive-names)   ; (queue 600, slice 17: expand_derive's, for the second wave)
+
+(defn- alloc-error-handler-items
+  "queue 600g (slice 21g): rustc_builtin_macros/src/alloc_error_handler.rs' expansion of `#[alloc_error_handler] fn NAME`
+  (std's rust_oom): beside the function, `const _: () = { #[rustc_std_internal_symbol] unsafe fn __rust_alloc_error_handler(size:
+  usize, align: usize) -> ! { NAME($crate::alloc::Layout::from_size_align_unchecked(size, align)) } };`, the generated function
+  (global_fn_name(ALLOC_ERROR_HANDLER)) at the item's site; nil for any other item"
+  [it]
+  (let [k (fget it :kind)]
+    (when (and (seq? k) (= 'Fn (first k)) (some #(= "alloc_error_handler" (attr-name %)) (fget it :attrs)))
+      (let [nm (second (fget (second k) :ident))
+            ;; the expansion's call site, its cause, is the attribute's (a #[track_caller] callee's Location: line and column
+            ;; of `#[alloc_error_handler]`)
+            sp (fget (some #(when (= "alloc_error_handler" (attr-name %)) %) (fget it :attrs)) :span)
+            m (binding [*site* (when (and *virtual* (vector? sp)) (vec (take 4 sp)))] (fresh-mark))]
+        (when *mark-crates* (swap! *mark-crates* assoc m "crate"))
+        (parse-fragment (text->items (str "const _: () = { #[rustc_std_internal_symbol] unsafe fn __rust_alloc_error_handler(size: usize, align: usize) -> ! { "
+                                          nm "($crate::alloc::Layout::from_size_align_unchecked(size, align)) } };")
+                                     m {})
+                        :items)))))
 
 (defn- expand-item [it]
   (cond
@@ -1208,8 +1316,31 @@
                 it (if (and *def-order* (tool-attr-item? it) (not (some #{:rf-order} it)))
                      (apply list (concat it [:rf-order (swap! *def-order* inc)]))
                      it)
-                [it' derived] (expand-derives it)]
-            (into [(expand-form it')] (mapcat expand-item (number-items derived))))))
+                [it' derived] (expand-derives it)
+                ;; (queue 600, slice 17: the traits of the derive attributes resolved only in the second wave, libc's)
+                later-traits (when (and *wave2* *def-order* (seq derived))
+                               (set (mapcat (fn [a] (when (and (derive-attr? (derive-attr-name a))
+                                                               (if (attr-name a) (:single *wave2-derives*) (:path *wave2-derives*)))
+                                                      (derive-names [a])))
+                                            (fget it :attrs))))
+                later (when (seq later-traits) (filterv #(contains? later-traits (:derive-trait (meta %))) derived))
+                derived (if (seq later)
+                          (let [g (count @*wave2*)]
+                            (swap! *wave2* conj (count later))
+                            (concat (number-items (remove #(contains? later-traits (:derive-trait (meta %))) derived))
+                                    (map-indexed (fn [i d] (apply list (concat d [:rf-order [::wave2 g i]]))) later)))
+                          (number-items derived))]
+            (into [(expand-form it')] (mapcat expand-item (concat derived (some-> (alloc-error-handler-items it') number-items)))))))
+
+(defn- fill-wave2
+  "queue 600 (slice 17): X with each second-wave placeholder replaced by its number in M"
+  [x m]
+  (cond (and (vector? x) (= 3 (count x)) (= ::wave2 (first x))) (get m x x)
+        (seq? x) (let [ys (doall (map #(fill-wave2 % m) x))]
+                   (if (every? true? (map identical? x ys)) x (with-meta (apply list ys) (meta x))))
+        (vector? x) (let [ys (mapv #(fill-wave2 % m) x)]
+                      (if (every? true? (map identical? x ys)) x (with-meta ys (meta x))))
+        :else x))
 
 (defn expand-form [x]
   (cond
@@ -1249,9 +1380,12 @@
                    (let [[_ path info body] f
                          nm (last (str/split path #"::"))
                          toks (second (fget (fget body :body) :tokens))]
-                     (if (or (:builtin info) (contains? m nm))
-                       m
-                       (assoc m nm {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
+                     (cond (:builtin info) m
+                           ;; queue 600 H5: std's own panic_2015 (rt::begin_panic) beside core's, by its path
+                           (= path "std::panic::panic_2015")
+                           (assoc m path {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})
+                           (contains? m nm) m
+                           :else (assoc m nm {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
                    m)))))))
 
 (defn- collect-user-macros [crate]
@@ -1292,7 +1426,9 @@
         ^objects toks toks
         by-span (into {} (for [i (range (dec (alength toks))) :let [^Tok t (aget toks i)]] [(lx/span-vec src (.-lo t) (.-hi t)) i]))
         crate (nat/out tree src toks mt ed)]
-    (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file}
+    (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*
+                      :prelude (or *prelude-crate* (if (some #(= "no_std" (attr-name %)) (fget crate :attrs)) "core" "std"))}
+              *std-marks* (atom #{})
               *std* std-macros
               *macros* (atom {})
               *frags* (atom {})
@@ -1305,7 +1441,13 @@
       (let [items (fget crate :items)
             no-std (some #(= "no_std" (attr-name %)) (fget crate :attrs))
             items (into (prelude-items ed (or *prelude-crate* (if no-std "core" "std"))) items)]
-        (fset crate :items (expand-form items))))))
+        ;; (queue 600, slice 17: the second wave's derives numbered after the first's, the last deferred first)
+        (binding [*wave2* (when (and *wave2-derives* *def-order*) (atom []))]
+          (let [out (expand-form items)
+                m (when (seq (some-> *wave2* deref))
+                    (into {} (for [g (reverse (range (count @*wave2*))) i (range (nth @*wave2* g))]
+                               [[::wave2 g i] (swap! *def-order* inc)])))]
+            (fset crate :items (if m (fill-wave2 out m) out))))))))
 
 (defn- attr-name [a]
   (let [k (fget a :kind)]
@@ -1313,13 +1455,14 @@
       (let [item (fget (second k) :item) segs (:segments (apply hash-map (rest (fget item :path))))]
         (when (= 1 (count segs)) (second (fget (first segs) :ident)))))))
 
+(declare derive-attr-name)
 (defn- tool-attr-item?
   "round 52: an item carrying a tool attribute (a path of two segments or more: `#[rustfmt::skip]`, `#[diagnostic::..]`), which
   rustc's InvocationCollector takes as an attribute invocation (not a builtin attribute), so the item's definitions come
   after its fragment's: option.rs' `FromResidual<Yeet<()>>` impl `{impl#66}`, vec/mod.rs' `const impl` of Vec"
   [it]
   (boolean (some (fn [a] (let [k (fget a :kind)]
-                           (when (and (seq? k) (= 'Normal (first k)))
+                           (when (and (seq? k) (= 'Normal (first k)) (not (derive-attr-name a)))   ; (queue 600: a path to the prelude's derive is a derive)
                              (let [item (fget (second k) :item)]
                                (> (count (:segments (apply hash-map (rest (fget item :path))))) 1)))))
                  (let [as (fget it :attrs)] (when (sequential? as) as)))))

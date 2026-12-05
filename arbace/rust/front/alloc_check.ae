@@ -53,12 +53,15 @@
         (update :trait-impls-by #(into {} (for [[t by] %] [t (into {} (for [[x ps] by] [x (drop-ps ps)]))]))))))
 
 (defn owner
-  "The module file a path belongs to: the longest of MOD-PATHS that is the path or prefixes it at a `::`"
+  "The module file a path belongs to: the longest of MOD-PATHS that prefixes it at a `::`, else the path itself when a module's
+  (queue 600, C6: a definition that shares its path with a module, std's gimli `fn mmap` beside `mod mmap`, is its parent
+  module's: a later round's pass of gimli kept it out of its own facts, mmap's never wrote it, and the function had no fact)"
   [mod-paths ^String p]
-  (reduce (fn [best ^String m]
-            (if (and (or (= p m) (str/starts-with? p (str m "::"))) (> (count m) (count (or best ""))))
-              m best))
-          nil mod-paths))
+  (or (reduce (fn [best ^String m]
+                (if (and (str/starts-with? p (str m "::")) (> (count m) (count (or best ""))))
+                  m best))
+              nil mod-paths)
+      (some #{p} mod-paths)))
 
 (defn facts-of-modules
   "FACTS (crate-facts' shape) restricted to the paths whose owner (among MOD-PATHS) is in MODS"
@@ -217,7 +220,10 @@
                             dep (count mods) (count (:fns native)) (count (:adts native)) (count (:aliases native))
                             (count (:traits native)) (count (:impls native))))
            (-> acc
-               (update :names merge (cc/with-adt-names (:names index) (:adts native)))
+               ;; (queue 600: a backtrace crate's macro-made constants and functions too, with-value-names: gimli's `dw!`-made
+               ;; `DW_AT_low_pc` in constants.rs, which addr2line names as `gimli::DW_AT_low_pc` through gimli's `pub use
+               ;; crate::constants::*`; its ResUnits::parse and Function::parse were refused on the unresolved path)
+               (update :names merge (cond-> (cc/with-adt-names (:names index) (:adts native)) bt (cc/with-value-names native)))
                (update :native #(merge-with merge % native))))))
      {:names {} :native {}}
      ;; queue 561: the backtrace crates only with DEPS_BACKTRACE (1: all seven; else a comma list of them, each with the ones
@@ -225,6 +231,29 @@
      (let [b (System/getenv "DEPS_BACKTRACE")
            want (cond (= "1" b) (set cc/backtrace-crates) (seq b) (set (str/split b #",")) :else #{})]
        (remove #(and (some #{%} cc/backtrace-crates) (not (want %))) cc/dep-crates)))))
+
+(defn- incoherent-impls
+  "queue 600 (slice 15): alloc's inherent impls of another crate's type (#[rustc_allow_incoherent_impl]: core's io::Error's
+  new, other, downcast, into_inner; CStr's, ByteStr's, Wtf8's, dyn Error's) with their functions, from alloc's native pass in
+  CACHE-DIR's sibling alloc/ (native-iface-nodebug.edn, else native-iface.edn): the helper's std-iface writes a type's inherent
+  impls of its own crate alone (rustc's inherent_impls; the incoherent ones are incoherent_impls'), so std's
+  `io::Error::new(..)` (sys/fs/unix.rs' get_access_mode) had no candidate and its type was unknown; {:impls :fns} for
+  with-native-iface, nil without the file"
+  [^String cache-dir]
+  (let [d (File. (.getParentFile (.getAbsoluteFile (File. cache-dir))) "alloc")
+        f (first (filter #(.exists ^File %) [(File. d "native-iface-nodebug.edn") (File. d "native-iface.edn")]))]
+    (when f
+      (let [nat (read-string (slurp f))
+            imps (into {} (for [[p m] (:impls nat)
+                                :when (and (nil? (:trait m)) (not (:negative m))
+                                           (let [s (:self m)]
+                                             (case (first s)
+                                               adt (not (str/starts-with? (str (second s)) "alloc::"))
+                                               dyn true
+                                               false)))]
+                            [p m]))]
+        {:impls imps
+         :fns (into {} (for [[_ m] imps [_ _ fp] (:items m) :let [fm (get (:fns nat) fp)] :when fm] [fp fm]))}))))
 
 (defn crate-setup
   "The pass's inputs over front-dir's std-names and std-iface, the crate's index (cached in CACHE-DIR/index.edn): {:std-file
@@ -246,7 +275,8 @@
         names (cc/with-core-names base (:names index))
         std (assoc (cc/with-core-kinds (cond-> (collect/load-std std-file) deps (cc/with-core-kinds (:names deps))) (:names index)) :mods names)
         std (cond-> std deps (cc/with-native-std (:native deps)))
-        si (cond-> (without-crate si-full crate) deps (cc/with-native-iface (:native deps)))]
+        si (cond-> (without-crate si-full crate) deps (cc/with-native-iface (:native deps)))
+        si (if-let [inc (when (= "std" crate) (incoherent-impls cache-dir))] (cc/with-native-iface si inc) si)]
     {:std-file std-file :std std :si si :helper (crate-facts si-full crate)
      ;; C4 (2026-11-22): core's vendored portable-simd modules' own macro_rules! beside the index's (non-vendored) ones, nearest
      ;; first as macros-for picks them (vendor.rs' from_transmute! for vendor/x86.rs: core_simd::vendor::x86 unexpanded before,
@@ -404,6 +434,36 @@
                              (core-consts (System/getenv "LIB_CORE_DIR") (System/getenv "LIB_CORE_CACHE") (:std-file setup)
                                           si-full (str/split cf #" ")))
                      native)
+            ;; queue 600 (C6): the opaque types' item bounds (:opaques), which a cached pass made before them lacks: the modules
+            ;; that define the opaque types the facts name passed again over the cached facts (the pass's later round), their
+            ;; :opaques kept in CACHE/native-opaques.edn (removed with the native interface's cache)
+            native (if (or dep? (contains? native :opaques))
+                     native
+                     (let [of (File. (str cache "/native-opaques.edn"))]
+                       (assoc native :opaques
+                              (if (.exists of)
+                                (read-string (slurp of))
+                                (let [ps (into #{} (for [fs [(:fns native) (:fns si-full)] [_ f] fs
+                                                         x (tree-seq coll? seq [(:inputs f) (:output f)])
+                                                         :when (and (seq? x) (= 'opaque (first x)) (string? (second x)))]
+                                                     (second x)))
+                                      ms (keep by-path (distinct (keep #(owner mod-paths %) ps)))
+                                      os (atom {})]
+                                  (doseq [m ms]
+                                    (let [{nat :native} (binding [cc/*collect-only* true]
+                                                          (cc/run-module m (:table setup) (cc/with-native-names (:names setup) native) (:std-file setup)
+                                                                         (cc/with-native-std (:std setup) native) (cc/with-native-iface (:si setup) native) lib identity))]
+                                      (swap! os merge (:opaques nat))))
+                                  (println (format (str *tag* ": opaques: %d named, %d modules, %d bounds written") (count ps) (count ms) (count @os)))
+                                  (spit of (pr-str @os))
+                                  @os)))))
+            ;; queue 600 (slice 18): the modules' names as the pass's later rounds take them, the native facts' ADTs and then
+            ;; the index's re-exports and globs again: a macro-made struct through its re-export (sys/fs/unix.rs'
+            ;; `cfg_has_statx! { .. pub struct FileAttr .. }` through sys/fs/mod.rs' `pub use imp::{.., FileAttr, ..}`; fs.rs'
+            ;; `Metadata(fs_imp::FileAttr)` was unresolved, and Metadata's file_type, len and permissions refused "a method
+            ;; call without its callee")
+            run-names (let [n (cc/with-native-names (:names setup) native)]
+                        (if (and (:index setup) (cc/std-like? crate)) (cc/with-native-names (cc/with-core-names n (:index setup)) native) n))
             want (set (for [l (str/split-lines (slurp keys-file)) :let [l (str/trim l)] :when (seq l)] l))
             key-path (fn [k] (str crate "::" (str/replace k "-" "::")))
             ;; each wanted key's module: the longest module path owning its def path (a module's own key is its path less the crate)
@@ -415,7 +475,7 @@
           (let [t0 (System/nanoTime)
                 {:keys [stages bodies]}
                 (binding [cc/*only-key?* pred]
-                  (cc/run-module m (:table setup) (cc/with-native-names (:names setup) native) (:std-file setup)
+                  (cc/run-module m (:table setup) run-names (:std-file setup)
                                  (cc/with-native-std (:std setup) native) (cc/with-native-iface (:si setup) native) lib
                                  (fn [[[nm k] b err detail]]
                                    (let [e (if b

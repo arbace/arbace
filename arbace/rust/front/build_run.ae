@@ -41,11 +41,16 @@
 (defn- control? [] (or *control* (System/getenv "RF10_CONTROL")))
 
 (defn- walk [f x]
-  (let [x (f x)]
-    (cond (seq? x) (apply list (map #(walk f %) x))
-          (vector? x) (mapv #(walk f %) x)
-          (map? x) (into {} (for [[k v] x] [k (walk f v)]))
-          :else x)))
+  (let [x0 x
+        x (f x)
+        r (cond (seq? x) (apply list (map #(walk f %) x))
+                (vector? x) (mapv #(walk f %) x)
+                (map? x) (into {} (for [[k v] x] [k (walk f v)]))
+                :else x)]
+    ;; (queue 600c: a constant's :mono-const mark kept (sized-const-eval's, a generic body's `T::IS_ZST`): runtime-body's walk
+    ;; made it a plain constant, which o0-instance-normalize's SimplifyConstCondition then folded, slice::Iter's switch gone
+    ;; where rustc's codegen keeps it, try_const_mono_switchint's `br`)
+    (if (and (seq? r) (:mono-const (meta x0))) (with-meta r {:mono-const true}) r)))
 
 (defn- record-facts
   "From the record's bodies: each function constant's text -> its symbol; each callee's const text -> [callee loc]; each
@@ -98,7 +103,9 @@
       (when sz (case nm "SIZE" (list 'scalar sz 8) "ALIGN" (list 'scalar al 8) "IS_ZST" (list 'scalar (if (zero? sz) 1 0) 1)))))
   ;; RF15: f32's and f64's associated constants (library/core/src/num/f32.rs and f64.rs: their bits as CTFE evaluates them,
   ;; NAN 0.0 / 0.0 rustc_apfloat's positive quiet NaN)
-  (when-let [[_ t nm] (re-matches #"const core::f(32|64)::<impl f(?:32|64)>::([A-Z_0-9]+)" text)]
+  ;; (queue 600 H5: also the legacy module constants, `std::f32::EPSILON`, f32.rs' `pub const EPSILON: f32 = f32::EPSILON;`)
+  (when-let [[_ t nm] (or (re-matches #"const core::f(32|64)::<impl f(?:32|64)>::([A-Z_0-9]+)" text)
+                          (re-matches #"const (?:core|std)::f(32|64)::([A-Z_0-9]+)" text))]
     (let [f32? (= t "32")
           bits (get (if f32?
                       {"MAX" 0x7f7fffff "MIN" 0xff7fffff "MIN_POSITIVE" 0x00800000 "EPSILON" 0x34000000 "NAN" 0x7fc00000
@@ -112,7 +119,10 @@
                     nm)]
       (cond bits (list 'scalar (bigint bits) (if f32? 4 8))
             ints (list 'scalar (if (neg? ints) (+ ints 4294967296) ints) 4))))
-  (when-let [[_ t nm] (re-matches #"const core::num::<impl ([iu](?:8|16|32|64|128|size))>::(MIN|MAX|BITS)" text)]
+  ;; (queue 600 H5: also core's legacy integer modules' MIN and MAX, `std::u16::MAX`: legacy_int_modules.rs' macro-made
+  ;; `pub const MAX: $T = $T::MAX;`, the type's constant)
+  (when-let [[_ t nm] (or (re-matches #"const core::num::<impl ([iu](?:8|16|32|64|128|size))>::(MIN|MAX|BITS)" text)
+                          (re-matches #"const (?:core|std)::([iu](?:8|16|32|64|128|size))::(MIN|MAX)" text))]
     (let [n (if (str/ends-with? t "size") 64 (parse-long (subs t 1)))
           signed? (str/starts-with? t "i")
           m (fn [k] (reduce * 1N (repeat k 2N)))]
@@ -222,6 +232,10 @@
           (cond (re-matches #"[0-9a-f]{2}" b) (recur (rest ts) (conj bytes (Integer/parseInt b 16)) relocs)
                 (re-matches #"╾─*alloc(\d+)<imm>─*╼" b)
                 (recur (rest ts) (into bytes (repeat 8 0)) (conj relocs [(count bytes) (parse-long (second (re-matches #"╾─*alloc(\d+)<imm>─*╼" b)))]))
+                ;; queue 600 (rust-host-1203b): a pointer at an offset (a TypeId's half, `╾a6+0x..╼`): the offset its bytes
+                (re-matches #"╾─*(?:alloc|a)(\d+)(?:<imm>)?\+0x([0-9a-f]+)─*╼" b)
+                (let [[_ i o] (re-matches #"╾─*(?:alloc|a)(\d+)(?:<imm>)?\+0x([0-9a-f]+)─*╼" b)]
+                  (recur (rest ts) (into bytes (le-bytes (BigInteger. ^String o 16) 8)) (conj relocs [(count bytes) (parse-long i)])))
                 :else (throw (ex-info (str "allocation " id ": " b) {})))
           {:bytes bytes :relocs relocs})))))
 
@@ -233,7 +247,8 @@
     (apply str (map #(if (zero? (long %)) "0" "1") init))
     (apply str (repeat (count bytes) "1"))))
 
-(declare iface-const-value eval-local-const)
+(declare iface-const-value eval-local-const slice-len-fn?)
+(declare ^:dynamic *type-layout*)
 (def ^:dynamic *const-call*
   "queue 464 (462-4 (a)): within eval-local-const, a call of a const fn evaluated as CTFE does: (fn [DEF TYPE-ARGS ARG-VALUES])
   its value ({:bytes ..}), else nil (the call refused, as before)"
@@ -252,10 +267,47 @@
   library constant whose value holds pointers (a &str, a &[&str], LocalKey's function pointer, io::const_error!'s
   &SimpleMessage)"
   nil)
+(def ^:dynamic *alloc-store*
+  "queue 600 (slice 16): within eval-const-whole, an atom {ALLOC VALUE} of the nested allocations *data-alloc* made, so that a
+  constant's body reads through a pointer into one (MAIN_SEPARATOR_STR's `(*SEPARATORS_STR)[0]`)"
+  nil)
 (def ^:dynamic *closure-fnptr*
   "queue 542: (fn [CLOSURE-TYPE-FORM] SYMBOL), a closure's ClosureOnceShim's symbol (mono's closure-once-symbol), for CTFE's
   ClosureFnPointer cast"
   nil)
+(def ^:dynamic *fn-ptr-symbol*
+  "queue 600c (slice 26c): (fn [FNDEF-TYPE] SYMBOL), a function item's reified pointer's symbol (mono's fn-ptr-symbol), for CTFE's
+  ReifyFnPointer cast outside inline-fn-item"
+  nil)
+
+(def ^:dynamic *reify-fn-item*
+  "queue 600 (slice 16): within inline-fn-item, a function item reified to a function pointer (PointerCoercion(ReifyFnPointer))
+  evaluates to a value that names the item ({:fn-item [:fndef PATH ARGS]}, no allocation: the value is read back as the item,
+  never written into memory); elsewhere such a cast is refused, as before"
+  false)
+
+(defn- strip-generic-args
+  "A def path's text without its generic arguments (`std::option::Option::<Vec<u8>>::Some` -> `std::option::Option::Some`)"
+  [^String s]
+  (loop [i 0 depth 0 out (StringBuilder.)]
+    (if (>= i (count s))
+      (str out)
+      (let [c (.charAt s i)]
+        (cond (and (zero? depth) (.startsWith s "::<" i)) (recur (+ i 3) 1 out)
+              (and (pos? depth) (= c \<)) (recur (inc i) (inc depth) out)
+              (and (pos? depth) (= c \>)) (recur (inc i) (dec depth) out)
+              (pos? depth) (recur (inc i) depth out)
+              :else (recur (inc i) depth (.append out c)))))))
+
+(defn- variant-agg?
+  "An aggregate's ADT KIND (build's adt-agg: (adt NAME CTOR FIELDS ADT VARIANT ARGS)) is an enum's variant: its name the enum's
+  path and one more segment, arguments apart; or, as before, a capitalized `Type::Variant` (queue 600 H4: the lowercase
+  `t::tag2(10)` of task-comm-16.rs, `#[allow(non_camel_case_types)]`)"
+  [kind]
+  (let [nm (str (second kind)) adt (str (nth kind 4 nil))]
+    (boolean (or (re-find #"(^|::)[A-Z][A-Za-z0-9_]*(::<[^>]*>)?::[A-Z][A-Za-z0-9_]*$" nm)
+                 (and (seq adt) (let [n (strip-generic-args nm) a (strip-generic-args adt)]
+                                  (and (str/starts-with? n (str a "::")) (not (str/includes? (subs n (+ 2 (count a))) "::")))))))))
 
 (defn eval-promoted
   "RF11 (RF10's slice 5's first part): a promoted constant's body evaluated as rustc's CTFE evaluates it into its allocation, for
@@ -272,6 +324,12 @@
   ([pb raw-alloc nest-alloc unit-variant anon-discr vt-alloc layout-of local-const value?]
   (let [env (atom (into {} (map-indexed (fn [i v] [(inc i) v]) *arg-values*))) result (atom nil)
         no (fn [what x] (throw (ex-info (str "promoted: " what (when (System/getenv "RF_PROMOTED_TRACE") (str " " (pr-str x)))) {:x x})))
+        ;; queue 600c: the bytes of the allocations this evaluation made (a byte string's, a borrowed local's), by the
+        ;; relocation's target, so a pointer to one reads back (as_ascii's check, `*p` of an array: HEX_DIGITS)
+        mem (atom {})
+        pointee-bytes (fn [v] (let [[[o a]] (:relocs v)]
+                                (when (and (= 8 (count (:bytes v))) (= 1 (count (:relocs v))) (= 0 o))
+                                  (or (get @mem a) (when (and (map? a) (vector? (:bytes a)) (empty? (:relocs a))) (:bytes a))))))
         loc-of (fn [p] (if (and (seq? p) (= 'place (first p)) (= 2 (count p))) (second p) (no "a projected place" p)))
         local-ty (fn [l] (:ty (nth (:locals pb) l nil)))
         operand (fn [o]
@@ -290,7 +348,11 @@
                                     v)]
                             (cond
                               (and (seq? v) (= 'scalar (first v)))
-                              (let [[_ bits size] v] {:bytes (le-bytes bits size) :align (scalar-align size) :ty tyf})
+                              ;; (queue 600e: an array's or an aggregate's scalar value aligned as its type, `&ELFMAG`'s [u8; 4] at 1)
+                              (let [[_ bits size] v
+                                    tl (when (and layout-of (seq? tyf) (seq? (nth tyf 2 nil)) (#{"array" "adt" "tuple"} (name (first (nth tyf 2)))))
+                                         (try (layout-of tyf) (catch Throwable _ nil)))]
+                                {:bytes (le-bytes bits size) :align (or (:align tl) (scalar-align size)) :ty tyf})
                               ;; queue 542: a local constant's whole value (thread_local!'s LocalKey: a function pointer), as
                               ;; local-const evaluated it
                               (map? v) (assoc v :ty tyf)
@@ -299,17 +361,75 @@
                               {:bytes [] :align 1 :ty tyf}
                               ;; RF15: `&"two"` (a &str: its bytes' allocation and length) and `&b"ab"` (a pointer)
                               (and (seq? v) (#{'raw-str 'raw-bytes} (first v)) raw-alloc)
-                              (let [[a n] (raw-alloc (first v) (second v))]
+                              (let [[a n] (raw-alloc (first v) (second v))
+                                    _ (when-let [bs (try (alloc-bytes pb (second v)) (catch Throwable _ nil))] (swap! mem assoc a bs))]
                                 (if (= 'raw-str (first v))
                                   {:bytes (vec (concat (repeat 8 0) (le-bytes n 8))) :align 8 :relocs [[0 a]] :ty tyf}
                                   {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 a]] :ty tyf}))
                               :else (no "a constant's value" o)))
                     (copy move) (let [p (second o)]
-                                  (if (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
+                                  (cond
+                                  ;; queue 600 (slice 16): an element of a slice or array behind a pointer into a nested
+                                  ;; allocation (`copy (*_1)[_2]`, MAIN_SEPARATOR_STR = SEPARATORS_STR[0]): the element's bytes at
+                                  ;; the index times its size (*type-layout*), its relocations with them, as CTFE reads memory
+                                  (and *alloc-store* (seq? p) (= 4 (count p)) (= '(deref) (nth p 2)) (seq? (nth p 3)) (= 'index (first (nth p 3))))
+                                  (let [v (or (get @env (second p)) (no "a local not assigned" o))
+                                        a (some (fn [[off n]] (when (zero? (long off)) n)) (:relocs v))
+                                        m (or (when a (get @*alloc-store* a)) (no "a pointer into no known allocation" o))
+                                        lt (:tc (meta (local-ty (second p))))
+                                        pt (when (and (vector? lt) (#{:ref :ptr} (first lt))) (last lt))
+                                        et (when (and (vector? pt) (#{:slice :array} (first pt))) (second pt))
+                                        sz (or (when (and et *type-layout*) (:size (*type-layout* et))) (no "an element without its layout" o))
+                                        iv (or (get @env (second (nth p 3))) (no "an index not assigned" o))
+                                        i (long (bytes->int (:bytes iv)))
+                                        lo (* i (long sz)) hi (+ lo (long sz))]
+                                    (when (> hi (count (:bytes m))) (no "an index out of the allocation" o))
+                                    {:bytes (subvec (vec (:bytes m)) lo hi) :align (:align m)
+                                     :relocs (vec (for [[ro n] (:relocs m) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))
+                                     ;; (queue 600g, slice 21g: with the element's type, a scalar an operator takes:
+                                     ;; run_utf8_validation's `first >= 128` of `v[index]`)
+                                     :ty (build/ty-form et)})
+                                  (and (seq? p) (= 3 (count p)) (= '(deref) (nth p 2))
+                                       (some-> (get @env (second p)) pointee-bytes))
+                                    ;; queue 600c: `*p` of a pointer to an allocation this evaluation knows (HEX_DIGITS' array)
+                                    {:bytes (vec (pointee-bytes (get @env (second p)))) :align 1}
+                                  ;; queue 600g (slice 21g): a variant's field of an enum value held as bytes (`(_5 as Ok).0`,
+                                  ;; sys::path's `match str::from_utf8(..) { Ok(s) => s, .. }`): its bytes at the variant's offset
+                                  ;; of the field in the enum's layout, as CTFE reads the place
+                                  (and layout-of (seq? p) (= 4 (count p)) (seq? (nth p 2)) (= 'downcast (first (nth p 2)))
+                                       (seq? (nth p 3)) (= 'field (first (nth p 3))) (:bytes (get @env (second p))) (nil? (:parts (get @env (second p)))))
+                                  (let [v (get @env (second p))
+                                        lf (or (try (layout-of (local-ty (second p))) (catch Throwable _ nil)) (no "a variant's field without its layout" o))
+                                        vidx (long (nth (nth p 2) 2))
+                                        [_ fi fty] (nth p 3)
+                                        vs (:variants lf)
+                                        offs (case (str (first vs))
+                                               "single" (:fields lf)
+                                               "multiple" (:offsets (nth (:variants (second vs)) vidx))
+                                               nil)
+                                        off (or (nth offs fi nil) (no "a variant's field without its offset" o))
+                                        fl (or (try (layout-of fty) (catch Throwable _ nil)) (no "a variant's field without its type's layout" o))
+                                        lo (long off) hi (+ lo (long (:size fl)))]
+                                    (when (> hi (count (:bytes v))) (no "a variant's field out of the value" o))
+                                    {:bytes (subvec (vec (:bytes v)) lo hi) :align (:align fl) :ty fty
+                                     :relocs (vec (for [[ro n] (:relocs v) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))})
+                                  (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
                                     ;; RF16: a field of a value whose fields are kept (a checked operator's (T, bool))
                                     (let [v (or (get @env (second p)) (no "a local not assigned" o))]
-                                      (or (nth (:parts v) (second (nth p 2)) nil) (no "a field of a value without its fields" o)))
-                                    (or (get @env (loc-of p)) (no "a local not assigned" o))))
+                                      (or (nth (:parts v) (second (nth p 2)) nil)
+                                          ;; (queue 600g, slice 21g: the one field of a one-element tuple, which the aggregate keeps
+                                          ;; as its field's value: const_eval_select's `(v,)` in run_utf8_validation)
+                                          (when (and (zero? (long (second (nth p 2)))) (nil? (:parts v))
+                                                     (let [t (:tc (meta (local-ty (second p))))] (and (vector? t) (= :tuple (first t)) (= 1 (count (second t))))))
+                                            v)
+                                          (no "a field of a value without its fields" o)))
+                                  :else (or (get @env (loc-of p)) (no "a local not assigned" o))))
+                    ;; queue 600c: Operand::RuntimeChecks as the compile-time machine answers it (tcx.sess.ub_checks(),
+                    ;; contract_checks()): false, std's units built without debug assertions (check_language_ub in
+                    ;; repeat_u16's wrapping_shl, str::count's SKIP_BYTES); overflow checks left to the CTFE
+                    runtime-checks (if (#{"UbChecks" "ContractChecks"} (second o))
+                                     {:bytes [0] :align 1 :ty '(ty "bool" bool)}
+                                     (no "an operand" o))
                     (no "an operand" o)))
         sk (fn [x tyf] (or (scalar-kind tyf) (no "a non-scalar operand" x)))
         binop (fn [rv dst-ty]
@@ -330,6 +450,12 @@
                             "BitXor" (val-bytes kd (.xor (biginteger x) (biginteger y)))
                             "Shl" (val-bytes kd (.shiftLeft (biginteger x) (int (mod y (second ka)))))
                             "Shr" (val-bytes kd (.shiftRight (biginteger x) (int (mod y (second ka)))))
+                            ;; queue 600c: the unchecked shifts (intrinsics::unchecked_shl and unchecked_shr lowered: wrapping_shl's
+                            ;; in repeat_u16), CTFE's error when the amount is the operand's width or more
+                            ("ShlUnchecked" "ShrUnchecked")
+                            (if (and (not fl?) (<= 0 y) (< y (second ka)))
+                              (val-bytes kd ((if (= "ShlUnchecked" op) #(.shiftLeft ^java.math.BigInteger %1 (int %2)) #(.shiftRight ^java.math.BigInteger %1 (int %2))) (biginteger x) y))
+                              (no "an unchecked shift out of range" rv))
                             "Eq" (cmp #(== x y)) "Ne" (cmp #(not (== x y))) "Lt" (cmp #(< x y)) "Le" (cmp #(<= x y))
                             "Gt" (cmp #(> x y)) "Ge" (cmp #(>= x y))
                             (no (str "a binop " op) rv))}))
@@ -349,13 +475,33 @@
                      :bytes (vec (concat vb* [ovf] (repeat (- size (count vb*) 1) 0)))
                      :parts [{:bytes vb* :align al :ty (:ty va)} {:bytes [ovf] :align 1 :ty '(ty "bool" bool)}]}))
         unop (fn [rv dst-ty]
-               (let [[_ op a] rv va (operand a) k (sk rv (:ty va)) x (scalar-val k (:bytes va))]
-                 {:ty dst-ty :align (:align va)
-                  :bytes (case op
-                           "Neg" (val-bytes k (if (= :float (first k)) (if (= 32 (second k)) (float (- (float x))) (- (double x))) (- x)))
-                           "Not" (if (= :bool (first k)) (val-bytes k (if (zero? x) 1 0)) (val-bytes k (.not (biginteger x))))
-                           (no (str "a unop " op) rv))}))
+               (let [[_ op a] rv va (operand a)]
+                 (if (and (= "PtrMetadata" op) (= 16 (count (:bytes va))))
+                   ;; queue 600c: a slice's or str's fat pointer's metadata (PtrMetadata), its length: its second word
+                   {:ty dst-ty :align 8 :bytes (subvec (vec (:bytes va)) 8 16)}
+                   (let [k (sk rv (:ty va)) x (scalar-val k (:bytes va))]
+                     {:ty dst-ty :align (:align va)
+                      :bytes (case op
+                               "Neg" (val-bytes k (if (= :float (first k)) (if (= 32 (second k)) (float (- (float x))) (- (double x))) (- x)))
+                               "Not" (if (= :bool (first k)) (val-bytes k (if (zero? x) 1 0)) (val-bytes k (.not (biginteger x))))
+                               (no (str "a unop " op) rv))}))))
         cast (fn [rv]
+               (if (and *reify-fn-item* (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                 ;; queue 600 (slice 16): a function item reified to a function pointer (inst_partition's
+                 ;; `partition_lomuto_branchless_cyclic::<T, F>` as `fn(..)`), CTFE's ptr_to_fn of Instance::resolve_for_fn_ptr:
+                 ;; the item itself, which inline-fn-item reads back (an ordinary function: its instance is the item at its arguments)
+                 (let [[_ _ a tyf] rv ft (when (and (seq? a) (= 'const (first a))) (:tc (meta (nth a 2 nil))))]
+                   (when-not (and (vector? ft) (= :fndef (first ft)) (string? (second ft))) (no "a reified function pointer of no function item" rv))
+                   {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :fn-item ft})
+               (if (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer")
+                 ;; queue 600c (slice 26c): a function item reified to a function pointer in a constant's value (io::Error's
+                 ;; from_raw_os_error's FUNCTIONS: `decode_error_kind` as `fn(i32) -> ErrorKind`): the pointer to the function's
+                 ;; allocation, CTFE's ptr_to_fn of Instance::resolve_for_fn_ptr
+                 (let [[_ _ a tyf] rv ft (when (and (seq? a) (= 'const (first a))) (:tc (meta (nth a 2 nil))))
+                       sym (or (when (and (vector? ft) (= :fndef (first ft)) *fn-ptr-symbol*) (*fn-ptr-symbol* ft))
+                               (no "a reified function pointer without its symbol" rv))
+                       fa (or (when *fn-alloc* (*fn-alloc* sym)) (no "a function's allocation outside a promoted" rv))]
+                   {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :relocs [[0 fa]]})
                (if (str/starts-with? (str (second rv)) "PointerCoercion(Unsize")
                  ;; RF16: a thin pointer to a trait object (`&Dog as &dyn Animal`): the pointer, then its vtable's allocation (mono's,
                  ;; as the runtime body's casts take theirs)
@@ -380,6 +526,15 @@
                        sym (or (when (and src *closure-fnptr*) (*closure-fnptr* src)) (no "a closure's reified pointer without its shim" rv))
                        fa (or (when *fn-alloc* (*fn-alloc* sym)) (no "a function's allocation outside a promoted" rv))]
                    {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :relocs [[0 fa]]})
+               (if (= "PtrToPtr" (str (second rv)))
+                 ;; queue 600: a pointer to a pointer of another pointee (`m as *const _ as *mut ()`, repr_bitpacked's
+                 ;; new_simple_message under io::const_error!): the same address, its provenance kept; a fat pointer to a thin
+                 ;; one keeps its first word
+                 (let [[_ _ a tyf] rv va (operand a)
+                       l (when layout-of (layout-or-nil tyf))
+                       n (or (:size l) (count (:bytes va)))]
+                   (when-not (and (#{8 16} n) (<= n (count (:bytes va)))) (no "a pointer cast between sizes" rv))
+                   {:ty tyf :align 8 :bytes (subvec (vec (:bytes va)) 0 n) :relocs (vec (filter #(< (first %) n) (:relocs va)))})
                (if (= "Transmute" (str (second rv)))
                  ;; queue 464: a transmute (the niche types' new_unchecked): the same bytes at the target type, sizes equal
                  (let [[_ _ a tyf] rv va (operand a)
@@ -393,9 +548,11 @@
                            "IntToFloat" (val-bytes kd (if (= 32 (second kd)) (float (.doubleValue (biginteger x))) (.doubleValue (biginteger x))))
                            "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
                            "FloatToInt" (val-bytes kd (f->int kd x))
-                           (no (str "a cast " kind) rv))})))))]
-    (loop [bi 0 seen #{}]
-      (when (seen bi) (no "a loop" bi))
+                           (no (str "a cast " kind) rv))}))))))))]
+    ;; (queue 600c: a loop evaluated as CTFE runs it, each block visit counted, 20000 at most: repeat_u16's `while`, the
+    ;; visits in order in SEEN)
+    (loop [bi 0 seen []]
+      (when (> (count seen) 20000) (no "a loop" bi))
       (let [blk (nth (:blocks pb) bi)]
         (doseq [st (:stmts blk)]
           (case (first st)
@@ -413,17 +570,31 @@
                                      (and (seq? kind) (= 'array (first kind)))
                                      (let [vs (map operand ops)
                                            offs (reductions + 0 (map (comp count :bytes) vs))]
-                                       (swap! env assoc l {:bytes (vec (mapcat :bytes vs)) :align (if (seq vs) (apply max (map :align vs)) 1)
+                                       ;; (queue 600c: an empty array's alignment its type's, `&[]` of [usize; 0] a dangling pointer
+                                       ;; at 8, as CTFE's allocation of the layout: align_to's `(self, &[], &[])`)
+                                       (swap! env assoc l {:bytes (vec (mapcat :bytes vs))
+                                                           :align (if (seq vs)
+                                                                    (apply max (map :align vs))
+                                                                    (or (when layout-of (try (:align (layout-of (local-ty l))) (catch Throwable _ nil))) 1))
                                                            :relocs (vec (for [[v o] (map vector vs offs) [ro a] (:relocs v)] [(+ o ro) a]))}))
                                      ;; RF15: an enum's variant (`Enum::Variant`'s path), fieldless (`&Color::Blue`) or with fields
                                      ;; (`&Some(1.5)`): its layout's bytes, the tag as mono lays it out
                                      (and (seq? kind) (= 'adt (first kind)) unit-variant (integer? (nth kind 5 nil))
-                                          (re-find #"(^|::)[A-Z][A-Za-z0-9_]*(::<[^>]*>)?::[A-Z][A-Za-z0-9_]*$" (str (second kind))))
+                                          (variant-agg? kind))
                                      (swap! env assoc l (unit-variant (local-ty l) (nth kind 5) (mapv operand ops)))
                                      ;; RF15: a tuple or struct of several fields (`&(-3, true)`): each at its offset in the layout
                                      (and (seq? kind) (#{'adt 'tuple} (first kind)) unit-variant (> (count ops) 1)
                                           (or (= 'tuple (first kind)) (contains? #{nil 0} (nth kind 5 nil))))
                                      (swap! env assoc l (unit-variant (local-ty l) 0 (mapv operand ops)))
+                                     ;; queue 600c (slice 22c): a union's aggregate (one operand, its fields' names more: MaybeUninit::uninit's
+                                     ;; `MaybeUninit { uninit: () }`), the field's bytes at 0 in the union's size, the rest uninitialized
+                                     (and (seq? kind) (= 'adt (first kind)) layout-of (= 1 (count ops)) (contains? #{nil 0} (nth kind 5 nil))
+                                          (vector? (nth kind 3 nil)) (> (count (nth kind 3)) 1))
+                                     (let [f (operand (first ops)) fb (:bytes f)
+                                           ly (layout-of (local-ty l)) sz (long (:size ly)) n (- sz (count fb))]
+                                       (when (neg? n) (no "a union's field larger than the union" kind))
+                                       (swap! env assoc l {:bytes (vec (concat fb (repeat n 0))) :align (:align ly) :relocs (vec (:relocs f))
+                                                           :init (vec (concat (or (:init f) (repeat (count fb) 1)) (repeat n 0)))}))
                                      ;; RF13: a struct, tuple or variant-less ADT of no field (a unit struct: `&Dog`) or of one scalar
                                      ;; field (a newtype: `&Bird(1)`), whose layout is its field's
                                      (and (seq? kind) (#{'adt 'tuple} (first kind)) (<= (count ops) 1)
@@ -460,6 +631,47 @@
                                nest-alloc (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))]
                                             (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty l)}))
                                :else (no "a borrow but _0's" rv)))
+                       ;; queue 600: a raw borrow (`&raw const *p`, `m as *const _`): of a pointer's pointee the same
+                       ;; pointer, as a reborrow; of another local its value a nested allocation, as a borrow's
+                       rawptr (let [tp (nth rv 2)
+                                    deref? (and (seq? tp) (= 3 (count tp)) (= '(deref) (nth tp 2)))]
+                                (cond
+                                  deref? (swap! env assoc l (assoc (or (get @env (second tp)) (no "a raw reborrow of a local not assigned" rv)) :ty (local-ty l)))
+                                  (and nest-alloc (seq? tp) (= 2 (count tp)))
+                                  (let [v (or (get @env (loc-of tp)) (no "a raw borrow of a local not assigned" rv))]
+                                    (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty l)}))
+                                  :else (no "a raw borrow" rv)))
+                       ;; queue 600g (slice 21g): an enum value's discriminant as CTFE reads it (read_discriminant): the tag at
+                       ;; its offset, a direct encoding's variant the one whose discriminant it is, a niche encoding's the niche
+                       ;; variant it names, else the untagged one (from_utf8's `match run_utf8_validation(v)` on Result<(), _>)
+                       discriminant (let [tp (second rv)
+                                          _ (when-not (and (seq? tp) (= 2 (count tp))) (no "a discriminant of a projection" rv))
+                                          v (or (get @env (loc-of tp)) (no "a discriminant of a local not assigned" rv))
+                                          lf (or (when layout-of (layout-or-nil (local-ty (loc-of tp)))) (no "a discriminant without its layout" rv))
+                                          vs (:variants lf)
+                                          bs (vec (:bytes v))
+                                          vidx (case (str (first vs))
+                                                 "single" (second vs)
+                                                 "multiple"
+                                                 (let [m (second vs) tg (:tag m)
+                                                       bits (long (if (= "ptr" (str (first tg))) 64 (second tg)))
+                                                       off (long (first (:fields lf)))
+                                                       _ (when (> (+ off (quot bits 8)) (count bs)) (no "a discriminant's tag out of the value" rv))
+                                                       w (reduce * 1N (repeat bits 2N))
+                                                       raw (bytes->int (subvec bs off (+ off (quot bits 8))))
+                                                       e (:encoding m)]
+                                                   (case (str (first e))
+                                                     "direct" (or (first (keep-indexed (fn [i d] (when (= (mod (bigint d) w) raw) i)) (:discrs lf)))
+                                                                  (no "a tag of no variant" rv))
+                                                     "niche" (let [[_ untagged nstart nend niche-start] e
+                                                                   rel (mod (- raw (bigint niche-start)) w)]
+                                                               (if (<= rel (- (long nend) (long nstart))) (+ (long nstart) (long rel)) untagged))
+                                                     (no "a discriminant's encoding" rv)))
+                                                 (no "a discriminant's variants" rv))
+                                          dt (local-ty l)
+                                          n (long (or (:size (when layout-of (layout-or-nil dt))) (no "a discriminant's type without its layout" rv)))
+                                          dv (nth (:discrs lf) vidx vidx)]
+                                      (swap! env assoc l {:bytes (le-bytes (mod (bigint dv) (reduce * 1N (repeat (* 8 n) 2N))) n) :align (scalar-align n) :ty dt}))
                        (no (str "an rvalue " (first rv)) rv)))
             (no "a statement" st)))
         (let [t (:term blk)]
@@ -485,6 +697,13 @@
                      (do (swap! env assoc (loc-of dest) {:bytes (vec (repeat 8 0)) :align 8 :ty (local-ty (loc-of dest))})
                          (recur target (conj seen bi)))
                      ;; queue 542: `mem::needs_drop::<T>()` (the intrinsic's CTFE: Ty::needs_drop), a bool
+                     ;; queue 600c: `<[T]>::len` (slice_len_fn, LowerSliceLenCalls' in a constant's body too: fmt::num's
+                     ;; `DIG_TAB.len() as $Unsigned`), the slice's metadata
+                     (if-let [lv (let [ft (when (seq? f) (:tc (meta (nth f 2 nil))))]
+                                   (when (and target (vector? ft) (= :fndef (first ft)) (string? (second ft)) (slice-len-fn? (second ft)) (= 1 (count cargs)))
+                                     (let [va (operand (first cargs))] (when (= 16 (count (:bytes va))) va))))]
+                       (do (swap! env assoc (loc-of dest) {:bytes (subvec (vec (:bytes lv)) 8 16) :align 8 :ty (local-ty (loc-of dest))})
+                           (recur target (conj seen bi)))
                      (if-let [nd (when (and target (re-matches #"(std|core)::mem::needs_drop::<.+>" txt))
                                    (let [ft (when (seq? f) (:tc (meta (nth f 2 nil)))) ta (when (and (vector? ft) (= :fndef (first ft))) (first (nth ft 2 nil)))]
                                      (when (vector? ta) (try [(mono/needs-drop-ty ta)] (catch Throwable _ nil)))))]
@@ -498,13 +717,48 @@
                          (swap! env assoc (loc-of dest) {:bytes (le-bytes (if (str/includes? txt "size_of") (:size l) (:align l)) 8) :align 8 :ty (local-ty (loc-of dest))})
                          (recur target (conj seen bi)))
                        ;; queue 464 (462-4 (a)): a const fn whose exported body evaluates straight through (*const-call*)
+                       ;; (queue 600c: and as CTFE evaluates them, check_language_ub false (its `if const` arm), the intrinsics
+                       ;; ctpop, unchecked_shl and unchecked_shr: str::count's `SKIP_BYTES = usize::repeat_u16(0x00ff)`, through
+                       ;; wrapping_shl, count_ones and unchecked_shl)
                        (let [ft (when (seq? f) (:tc (meta (nth f 2 nil))))
-                             cv (when (and target *const-call* (vector? ft) (= :fndef (first ft)) (string? (second ft)))
-                                  (*const-call* (second ft) (nth ft 2) (mapv operand cargs)))]
+                             fd (when (and target (vector? ft) (= :fndef (first ft)) (string? (second ft))) (second ft))
+                             iv (when fd
+                                  (case fd
+                                    "core::ub_checks::check_language_ub" (when (empty? cargs) {:bytes [0] :align 1})
+                                    "core::intrinsics::ctpop"
+                                    (when (= 1 (count cargs))
+                                      (let [v (operand (first cargs))]
+                                        {:bytes (le-bytes (.bitCount (biginteger (bytes->int (:bytes v)))) 4) :align 4}))
+                                    ("core::intrinsics::unchecked_shl" "core::intrinsics::unchecked_shr")
+                                    (when (= 2 (count cargs))
+                                      (let [v (operand (first cargs)) r (operand (second cargs)) n (count (:bytes v))
+                                            sh (long (bytes->int (:bytes r)))
+                                            k (or (scalar-kind (:ty v)) (let [ta (first (nth ft 2 nil))] (when (vector? ta) [(first ta) (* 8 n)])))]
+                                        (when (and (#{:int :uint} (first k)) (< -1 sh (* 8 n)))
+                                          (let [x (if (= fd "core::intrinsics::unchecked_shl")
+                                                    (.shiftLeft (biginteger (bytes->int (:bytes v))) (int sh))
+                                                    (.shiftRight (biginteger (scalar-val [(first k) (* 8 n)] (:bytes v))) (int sh)))]
+                                            {:bytes (le-bytes (.and (biginteger x) (.subtract (.shiftLeft (biginteger 1) (int (* 8 n))) (biginteger 1))) n)
+                                             :align (scalar-align n)}))))
+                                    ;; queue 600c: escape's `HEX_DIGITS = *b"0123456789abcdef".as_ascii().unwrap()`, as CTFE runs
+                                    ;; them: `<[u8; N]>::as_ascii` of a pointer to known bytes the same pointer when every byte is
+                                    ;; ASCII (Option<&T>'s niche), else None; `Option::<&T>::unwrap` of a non-null pointer the pointer
+                                    (cond
+                                      (and (re-find #"^core::array::ascii::\{impl#\d+\}::as_ascii$" fd) (= 1 (count cargs)))
+                                      (let [v (operand (first cargs)) bs (pointee-bytes v)]
+                                        (when bs (if (every? #(< (long %) 128) bs) (select-keys v [:bytes :align :relocs]) {:bytes (vec (repeat 8 0)) :align 8})))
+                                      (and (= fd "core::option::{impl#0}::unwrap") (= 1 (count cargs))
+                                           (let [ta (first (nth ft 2 nil))] (and (vector? ta) (#{:ref :fnptr} (first ta)))))
+                                      (let [v (operand (first cargs))]
+                                        (when (and (= 8 (count (:bytes v))) (seq (:relocs v))) (select-keys v [:bytes :align :relocs])))
+                                      :else nil)))
+                             cv (or iv
+                                    (when (and fd *const-call*)
+                                      (*const-call* fd (nth ft 2) (mapv operand cargs))))]
                          (if cv
                            (do (swap! env assoc (loc-of dest) (assoc cv :ty (local-ty (loc-of dest))))
                                (recur target (conj seen bi)))
-                           (no "a call" t)))))))
+                           (no "a call" t))))))))
             (no "a terminator" t))))))))
 
 (defn- slice-len-fn? [d]
@@ -595,12 +849,30 @@
                                                               :align (or (when-let [sv (:static-value facts)] (when-not (alloc-bytes+relocs ours id) (:align (sv nm))))
                                                                          (parse-long (or (second (re-find #"align: (\d+)\)" (get (:alloc-texts ours) id))) "1")))
                                                               :relocs (vec (for [[off tid] rs]
+                                                                             (if (map? tid)
+                                                                               ;; queue 600c: a CTFE value's nested allocation (static-value's)
+                                                                               [off (letfn [(lay! [v] (let [a (str "allocV" (Math/abs (long (hash v))))]
+                                                                                                        (swap! static-data conj [a {:kind :memory :align (or (:align v) 1) :mutable false
+                                                                                                                                    :bytes (apply str (map #(format "%02x" %) (:bytes v)))
+                                                                                                                                    :init (init-text v)
+                                                                                                                                    :relocs (vec (for [[o t] (:relocs v)] [o (lay! t)]))}])
+                                                                                                        a))]
+                                                                                     (lay! tid))]
+                                                                             (if (re-find #"^\s*alloc\d+ \(typeid for " (str (get (:alloc-texts ours) tid)))
+                                                                               ;; queue 600 (rust-host-1203b): a TypeId's half, its target the
+                                                                               ;; type's GlobalAlloc::TypeId (:other), as indirect-type-id's
+                                                                               (let [ta (str "allocT" tid)]
+                                                                                 (swap! static-data conj [ta {:kind :other}])
+                                                                                 [off ta])
                                                                              (let [tb (or (alloc-bytes ours tid) (throw (ex-info (str "no bytes for allocation " tid) {})))
                                                                                    ta (str "allocB" tid)]
                                                                                (swap! static-data conj [ta {:kind :memory :align 1 :mutable false :bytes (apply str (map #(format "%02x" %) tb))
                                                                                                             :init (apply str (repeat (count tb) "1")) :relocs []}])
-                                                                               [off ta])))
-                                                              :mutable true}))]))   ; the record does not say `mut`; writable either way at -O0
+                                                                               [off ta])))))
+                                                              ;; the record does not say `mut`; writable either way at -O0 (queue 600c: but
+                                                              ;; a CTFE value static-value marks :constant, whose loads the inliner folds)
+                                                              :mutable (not (and (nil? (alloc-bytes+relocs ours id)) (:static-value facts)
+                                                                                 (:constant ((:static-value facts) nm))))}))]))
                          (list 'ptr (symbol a) 0 8))
                        (if (and (seq? x) (#{'raw-str 'raw-bytes} (first x)))
                          ;; a string's or byte string's bytes (allocate_bytes_dedup): rustc's (slice allocN LEN) for &str, a
@@ -631,7 +903,7 @@
                                                       (when-not (some #(= a (first %)) @static-data)
                                                         (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                       a))
-                                 {:keys [bytes align relocs] :as pv} (try (binding [*fn-alloc* fn-alloc *closure-fnptr* (:closure-fnptr facts) *data-alloc* nest-alloc]
+                                 {:keys [bytes align relocs] :as pv} (try (binding [*fn-alloc* fn-alloc *closure-fnptr* (:closure-fnptr facts) *fn-ptr-symbol* (:fn-ptr-symbol facts) *data-alloc* nest-alloc]
                                                                      (eval-promoted pb raw-alloc nest-alloc (:unit-variant facts) (:anon-discr facts)
                                                                                     (fn [tgt src] (@vt-fn tgt src)) (:layout-of facts) (:local-const facts) false))
                                                                    (catch Throwable e (when-let [f (:const! facts)] (f false #(str "promoted " idx " of " (:name ours) ": " (.getMessage e))))
@@ -665,16 +937,18 @@
                                            (first (keep-indexed (fn [i [t _]] (when (= t tgt) i)) q)))]
                              (if i (do (reset! vt-queue (vec (concat (subvec q 0 i) (subvec q (inc i))))) (second (nth q i))) ::none)))
         ;; a native vtable's allocations (its entries' function allocations, then the table): its name
-        vt-alloc! (fn [nv]
+        vt-alloc! (fn vt-alloc! [nv]
                     (let [k (swap! vt-count inc) a (str "allocV" k)
                           es (:entries nv)
-                          fns (keep-indexed (fn [i [kind v]] (when (= :fn kind) [i (str "allocV" k "f" i) v])) es)]
+                          fns (keep-indexed (fn [i [kind v]] (when (= :fn kind) [i (str "allocV" k "f" i) v])) es)
+                          ;; (queue 600c, slice 27c: a supertrait's vtable pointer, TraitVPtr: that vtable's own allocation)
+                          vps (doall (keep-indexed (fn [i [kind v]] (when (= :vtable kind) [i (vt-alloc! v)])) es))]
                       (when-let [f (:vtable! facts)] (f true))
                       (doseq [[_ fa sym] fns] (swap! static-data conj [fa {:kind :fn :symbol sym}]))
                       (swap! static-data conj [a {:kind :memory :align 8 :mutable false
                                                   :bytes (apply str (for [[kind v] es b (if (= :usize kind) (le-bytes v 8) (repeat 8 0))] (format "%02x" b)))
                                                   :init (apply str (repeat (* 8 (count es)) "1"))
-                                                  :relocs (vec (for [[i fa _] fns] [(* 8 i) fa]))}])
+                                                  :relocs (vec (sort-by first (concat (for [[i fa _] fns] [(* 8 i) fa]) (for [[i va] vps] [(* 8 i) va]))))}])
                       a))
         ;; RF16: a promoted constant's cast (PromoteTemps moved it out of the body mono saw) takes the body's vtable of its
         ;; target and source types
@@ -693,7 +967,11 @@
                      (let [tgt (second (nth x 3))
                            op (nth x 2) pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))
                            src (when (and (seq? pl) (= 2 (count pl))) (second (:ty (nth (:locals ours) (second pl) nil))))
-                           nv (take-vt! tgt src)]
+                           ;; (queue 600c: a cast from a pointer to a trait object takes no vtable of mono's queue, which
+                           ;; holds none for it: PadAdapter::wrap's closure's `&mut (dyn Write + 'b)` to the field's `+ 'buf`
+                           ;; took the closure's later `&mut PadAdapter` cast's; codegen keeps the metadata)
+                           src-dyn? (boolean (re-find #"^(&(mut )?|\*(const|mut) )dyn " (str src)))
+                           nv (if src-dyn? ::none (take-vt! tgt src))]
                        (cond
                          ;; queue n-rust-dyn: a cast mono's facts do not name (a native library body's: mono collects none of
                          ;; their casts) takes the record's cast of the same target type in the record's body of its symbol
@@ -742,7 +1020,7 @@
                                                                  (when-not (some #(= a (first %)) @static-data)
                                                                    (swap! static-data conj [a {:kind :fn :symbol sym}]))
                                                                  a))]
-                                              (when-let [r (binding [*data-alloc* da *fn-alloc* fa *closure-fnptr* (:closure-fnptr facts)]
+                                              (when-let [r (binding [*data-alloc* da *fn-alloc* fa *closure-fnptr* (:closure-fnptr facts) *fn-ptr-symbol* (:fn-ptr-symbol facts)]
                                                              (cw (second x) (nth x 2) (nth x 3)))]
                                                 (da r))))]
                                  (do (when-let [f (:const! facts)] (f true)) (apply list (concat (take 3 x) [(list 'indirect (symbol w) 0)] (drop 4 x))))
@@ -790,7 +1068,23 @@
                                        ;; type (gated on the backtrace crates by 572, ungated by queue 581, 572-1 (a))
                                        (and (= 3 (count p)) (= '(deref) lp))
                                        (let [lt (:tc (meta (:ty (nth (:locals ours) (second p) nil))))]
-                                         (case (first lt) :ref (nth lt 3 nil) nil))))
+                                         ;; (queue 600g: and a raw pointer's, the drop shim's slice loop's `*_ptr` element, which
+                                         ;; this arm took before the projections' below: [Box<dyn FnOnce()>]'s elements undropped)
+                                         (case (first lt) :ref (nth lt 3 nil) :ptr (nth lt 2 nil) nil))
+                                       ;; queue 600 (C6): a drop shim's places, through each projection: a raw pointer's pointee
+                                       ;; (Box<[T]>'s interior drop of `*mut [T]`, a slice loop's `*_ptr` element) and an index's
+                                       ;; element (drop glue's `(*_1)[i]`)
+                                       :else
+                                       (reduce (fn [t e]
+                                                 (when t
+                                                   (case (when (seq? e) (name (first e)))
+                                                     "deref" (case (first t) :ref (nth t 3 nil) :ptr (nth t 2 nil) nil)
+                                                     "field" (:tc (meta (nth e 2 nil)))
+                                                     "downcast" t
+                                                     ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
+                                                     nil)))
+                                               (:tc (meta (:ty (nth (:locals ours) (second p) nil))))
+                                               (drop 2 p))))
                             g (when ty (try (if (= "1" (System/getenv "RF_DROP_GLUE_TRACE"))
                                               ;; C1: what the glue's needs_drop assumed without knowing, printed
                                               (binding [build/*needs-drop-unknown* (atom [])]
@@ -923,6 +1217,25 @@
           m))
     {}))
 
+(def ^:private ctfe-core-cache (atom {}))
+
+(defn- ctfe-core-map
+  "queue 600g (slice 25g): the bodies the programs' CTFE calls (std's LocalKey::new, LazyStorage::new) by their exported
+  bodies: native-core-map's, and RF_CTFE_NATIVE's files (rsi-build's native-{alloc,std}-ctfe.edn) beside them, which serve the
+  const evaluation alone (no instance takes them: the plain configuration's bodies stay the record's)"
+  []
+  (let [f (System/getenv "RF_CTFE_NATIVE")]
+    (if (str/blank? f)
+      (native-core-map)
+      (or (get @ctfe-core-cache f)
+          (let [m (merge (into {} (for [^String f1 (str/split f #":") :when (.exists (File. f1))
+                                        x (read-forms (slurp f1)) :when (and (seq? x) (= 'core/body (first x))) :let [e (second x)]
+                                        :when (:body e)]
+                                    [(:def e) e]))
+                         (native-core-map))]
+            (swap! ctfe-core-cache assoc f m)
+            m)))))
+
 (defn- native-sigs
   "queue 474: {def-path {:inputs [T..] :output T}} of the exported native bodies of functions without generic parameters (the
   types their bodies' locals 1..args and 0 have), collect/fndef-sig's last resort"
@@ -986,6 +1299,32 @@
       (when-let [b (get prim-bits (second ty))]
         (list 'scalar (mod (bigint value) (reduce * 1N (repeat b 2N))) (quot b 8))))))
 
+(defn- incoherent-inherent?
+  "queue 600 H4: an inherent impl P (facts M) of another crate's ADT (alloc's `alloc::io::error::{impl#0}` of
+  `core::io::error::Error`: rustc_allow_incoherent_impl)"
+  [p m]
+  (let [self (:self m)]
+    (boolean (and (nil? (:trait m)) (not (:negative m)) (seq? self) (= 'adt (first self)) (string? (second self))
+                  (not= (first (str/split (str p) #"::")) (first (str/split (second self) #"::")))))))
+
+(defn- with-incoherent-impls
+  "queue 600 H4: SI with the incoherent inherent impls (incoherent-inherent?) of RF_EXTRA_IFACE's files and the exported bodies'
+  facts it lacks, indexed under their self types, and their functions' facts where SI has none: bound before the program's bodies
+  are built and typed (build-check's *before-bodies*), so that a type-relative path finds them (`Error::new`, alloc's `impl
+  io::Error` of core's Error, which the helper's interface lacks); the rest of with-extra-iface after the bodies, as before (all of
+  it before typeck would widen every program's selection)"
+  [si]
+  (let [xf (extra-iface-files)
+        imps (vec (for [[p m] (merge (:impls xf) (:impls (native-extra-iface)))
+                        :when (and (incoherent-inherent? p m) (not (contains? (:impls si) p)))]
+                    [p (dissoc m :native)]))
+        fnp (set (for [[_ m] imps it (:items m) :when (= "AssocFn" (second it))] (nth it 2)))]
+    (if (empty? imps)
+      si
+      (as-> si si
+        (update si :fns #(merge (into {} (for [[p f] (merge (:fns xf) (native-extra-fns)) :when (fnp p)] [p (dissoc f :native)])) %))
+        (reduce (fn [si [p m]] (c/add-iface-impl si p m)) si imps)))))
+
 (defn with-extra-iface
   "SI (the run's interface) and STD (its names) with the exported bodies' crate-private facts: functions (443), impls and
   traits (462), the traits' kinds and their functions' (`Trait`, `AssocFn`: print-def-path's qualified path of a trait's
@@ -1000,14 +1339,26 @@
                                         (update :adts #(merge (undress (:adts xf)) %))
                                         (update :impls #(merge (undress (:impls xf)) %))
                                         (update :traits #(merge (undress (:traits xf)) %)))
+        trait? (fn [pp] (and pp (or (contains? traits pp) (= "Trait" (get (:kinds std) pp)))))
         kinds (merge (into {} (for [p (keys traits)] [p "Trait"]))
                      (into {} (for [p (keys fs) :let [pp (c/path-parent p)]
-                                    :when (and pp (or (contains? traits pp) (= "Trait" (get (:kinds std) pp))))]
-                                [p "AssocFn"])))]
+                                    :when (trait? pp)]
+                                [p "AssocFn"]))
+                     ;; queue 600 (slice 20): a crate-private trait's associated constants (core's sealed PrivateMethods'
+                     ;; TRUE/FALSE, IsUnit's IS_UNIT), their kind the pass's, so that resolve-assoc-fn takes the impl's
+                     ;; constant (`<i8 as PrivateMethods>::FALSE` is masks' {impl#29}::FALSE) and not the trait's, which has no
+                     ;; value (Mask::resize's `T::FALSE`, <*const T as Debug>::fmt's IS_UNIT left unevaluated)
+                     (into {} (for [[p x] (:consts xf) :let [k (:kind x) pp (c/path-parent p)]
+                                    :when (and (string? k) (str/starts-with? k "AssocConst") (trait? pp))]
+                                [p k])))]
     [(as-> si si (update si :fns #(merge fs %)) (update si :traits #(merge traits %)) (update si :adts #(merge adts %))
        ;; queue 503: a crate-private trait impl (to_vec_in's ConvertVec impls) indexed under its trait too, so that selection
        ;; (resolve-call) finds it; the other impls for their printing alone, as before
-       (reduce (fn [si [p m]] (if (sequential? (:trait m)) (c/add-iface-impl si p m) (assoc-in si [:impls p] m)))
+       ;; queue 600 H4: and an incoherent inherent impl (`#[rustc_allow_incoherent_impl]`: alloc's `impl io::Error` of core's
+       ;; Error, whose `Error::new` the helper's interface lacks, as it lists a type's own crate's inherent impls) indexed under its
+       ;; self type, so that a type-relative path finds it (var-defined-after-early-return.rs's `Error::new`); an inherent impl of
+       ;; the type's own crate is not, as before
+       (reduce (fn [si [p m]] (if (or (sequential? (:trait m)) (incoherent-inherent? p m)) (c/add-iface-impl si p m) (assoc-in si [:impls p] m)))
                si (remove (fn [[p _]] (contains? (:impls si) p)) impls)))
      ;; queue 503: and the traits' generics, which a trait's own path prints its arguments by (ext-generics: `<u8 as
      ;; core::slice::cmp::SlicePartialEq<u8>>::equal_same_length`, the crate-private trait's B)
@@ -1094,6 +1445,11 @@
   (mono/resolve-call), else nil; nil outside a run"
   nil)
 
+(def ^:dynamic *resolve-const*
+  "queue 600c: within a run, a library trait's associated constant [DEF ARGS] at concrete arguments resolved by mono
+  (mono/resolve-assoc-const: the impl's constant, or DEF itself for the trait's default); nil outside a run"
+  nil)
+
 (def ^:dynamic *normalize-ty*
   "queue n-rust-dyn (448-4 (a) 4): within a run, a type's projections normalized by mono (mono/normalize-ty: the solver over
   std's interface and the program); nil outside a run"
@@ -1112,13 +1468,15 @@
           os))))
 
 (defn- reveal-opaques
-  "rust-l1 (C6): T with each library opaque type of a non-generic definer (`[:ext-opaque PATH []]`) its hidden type, as
+  "rust-l1 (C6): T with each library opaque type (`[:ext-opaque PATH ARGS]`) its hidden type (queue 600: instantiated with ARGS), as
   Reveal::All's normalization gives a mono item's types (std's panic_output's `impl io::Write`: Stderr)"
   [t]
   (if (and (coll? t) (some #(and (vector? %) (= :ext-opaque (first %))) (tree-seq coll? seq t)))
     (let [os (export-opaques)]
-      (letfn [(w [x] (cond (and (vector? x) (= :ext-opaque (first x)) (every? #(and (vector? %) (#{:re-erased :re-static} (first %))) (nth x 2 [])))
-                           (if-let [h (get os (second x))] (w h) x)
+      ;; (queue 600: a generic definer's hidden type instantiated with the opaque type's arguments, `Lru<T, N>::iter`'s at
+      ;; `[(usize, Mapping), 4, '_]`)
+      (letfn [(w [x] (cond (and (vector? x) (= :ext-opaque (first x)))
+                           (if-let [h (get os (second x))] (w (c/subst h (vec (nth x 2 [])))) x)
                            (vector? x) (mapv w x)
                            (map? x) (into {} (for [[a b] x] [a (w b)]))
                            (seq? x) (apply list (map w x))
@@ -1144,6 +1502,57 @@
 (def ^:dynamic *instance-def*
   "queue 479: the def path of the exported body core-instance reprints (an inline const's parent: build's *body-def*)"
   nil)
+
+(declare inline-fn-item)
+(def ^:dynamic *inline-const-wanted*
+  "queue 600c: within lib-unit's run, an atom of what a generic inline const's evaluation at an instance wanted that no export
+  holds: [DEF []] of the inline const's body (`ITEM::{constant#N}`) and of the const fns it called, logged as `lib-unit const
+  wanted DEF` (their keys for the next export)"
+  nil)
+
+(declare eval-local-const core-instance ctfe-instance)
+(defn- eval-inline-const-at
+  "queue 600c: the value of a generic body's inline const D (`ITEM::{constant#N}`, its export's body) at its parent's instance
+  ARGS, as CTFE evaluates it there: the body at ARGS evaluated by eval-promoted, size_of and align_of by mono's layout, the
+  constants it names (eval-local-const) and the const fns it calls by their exported bodies (eight calls deep at most):
+  `(scalar BITS SIZE)`, else nil; the export's missing bodies wanted (*inline-const-wanted*). align_to_offsets' `const {
+  gcd(size_of::<T>(), size_of::<U>()) }`"
+  [d args & [uninit?]]
+  (if-let [e (get (native-core-map) d)]
+    (try
+      (let [b (:body (core-instance e (vec args)))
+            lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
+            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))]
+                             (when (and (string? d2) (empty? as))
+                               (or (iface-const-value d2) (eval-local-const d2 #{})
+                                   ;; (queue 600c, slice 26c: a constant of another module whose value is a literal in its source,
+                                   ;; as eval-const-whole takes it: std's HAS_PREFIXES in Components::next's `const { !HAS_PREFIXES }`)
+                                   (mono/src-const-value (str "const " d2))))))
+            depth (atom 0)
+            call (fn call [cd targs vals]
+                   (let [ce (get (native-core-map) cd)]
+                     (when (and (nil? ce) *inline-const-wanted*) (swap! *inline-const-wanted* conj [cd []]))
+                     (when (and ce (< @depth 8))
+                       (swap! depth inc)
+                       (try (binding [*arg-values* vals]
+                              (eval-promoted (:body (ctfe-instance ce (vec targs))) nil nil nil nil nil lay lc true))
+                            (catch Throwable x
+                              (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-inline-const-at: the call of" cd (.getMessage x))))
+                              nil)
+                            (finally (swap! depth dec))))))
+            r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
+            bs (:bytes r)]
+        (if uninit?
+          ;; (queue 600c, slice 22c: a value whose every byte is uninitialized, `const { MaybeUninit::uninit() }`: `(undef)`)
+          (when (and (vector? bs) (seq bs) (empty? (:relocs r)) (sequential? (:init r)) (= (count (:init r)) (count bs))
+                     (every? #(zero? (long %)) (:init r)))
+            '(undef))
+          (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
+            (list 'scalar (bytes->int bs) (count bs)))))
+      (catch Throwable x
+        (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-inline-const-at:" d (.getMessage x))))
+        nil))
+    (do (when *inline-const-wanted* (swap! *inline-const-wanted* conj [d []])) nil)))
 
 (defn- inline-const
   "queue 479: an exported body's inline const (build's `:const-block`: `(unevaluated \"mem::needs_drop::<T>::{constant#0}\" [] nil)`,
@@ -1172,7 +1581,24 @@
                       ;; allocation (runtime-body's fix-static); nil for a type it refuses
                       (and (re-matches #"core::any::\{impl#\d+\}::of" (str *instance-def*)) (= "::{constant#0}" sfx)
                            (= 1 (count args)) (vector? (first args)) (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq (first args)))))
-                      (when-let [hx (mono/type-id-hash (first args))] (list 'indirect-type-id hx)))]
+                      (when-let [hx (mono/type-id-hash (first args))] (list 'indirect-type-id hx))
+                      ;; queue 600 (slice 16): a generic inline const of function pointer type (quicksort's partition:
+                      ;; `(const { inst_partition::<T, F>() })(v, is_less)`) evaluated at the instance as CTFE evaluates it (its
+                      ;; exported body and the const fns it calls, inline-fn-item): the function item it reifies, which reprint makes
+                      ;; the call's callee, as codegen calls a constant function pointer (rustc's IR: a direct call of the instance)
+                      (and (vector? t) (= :fnptr (first t)) (seq args)
+                           (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
+                      (when-let [ft (inline-fn-item (str *instance-def* sfx) args)] (list 'fn-item ft))
+                      ;; queue 600c: another of a generic parent's at a concrete instance, an integer or a bool, by its export's
+                      ;; body evaluated there (align_to_offsets' gcd of the two sizes)
+                      (and (seq args) (#{:int :uint :bool} (first t))
+                           (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
+                      (eval-inline-const-at (str *instance-def* sfx) args)
+                      ;; queue 600c (slice 22c): a MaybeUninit's whose every byte is uninitialized (array::try_from_fn's `[const {
+                      ;; MaybeUninit::uninit() }; N]`), `(undef)`: codegen's Repeat of it one memset of undef (all_bytes_uninit)
+                      (and (seq args) (= :adt (first t)) (= "core::mem::maybe_uninit::MaybeUninit" (second t))
+                           (not (some #(and (vector? %) (#{:param :proj :infer} (first %))) (tree-seq coll? seq args))))
+                      (eval-inline-const-at (str *instance-def* sfx) args true))]
         [text val sfx]))))
 
 (defn- promoted-text
@@ -1184,6 +1610,17 @@
   (when (and *instance-def* (seq? v) (= 'unevaluated (first v)) (string? (second v)) (integer? (nth v 3 nil))
              (not (str/includes? (str *instance-def*) "{closure#")))
     (str "const " (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path *instance-def* args)) "::promoted[" (nth v 3) "]")))
+
+(defn- param-free-inline-const?
+  "queue 600c (slice 26c): whether the export's body of the inline const D (`ITEM::{constant#N}`) names no type or const
+  parameter (its locals' types, its constants' and calls' types): its value does not depend on the parent's instance"
+  [d]
+  (if-let [e (get (native-core-map) d)]
+    (not (some #(and (vector? %) (#{:param :cparam :proj} (first %)))
+               (concat (tree-seq coll? seq (:local-tys (:body e)))
+                       (for [x (tree-seq coll? seq (:blocks (:body e))) :let [t (:tc (meta x))] :when t y (tree-seq coll? seq t)] y))))
+    ;; (the export lacks it: wanted, for the next export)
+    (do (when *inline-const-wanted* (swap! *inline-const-wanted* conj [d []])) false)))
 
 (defn- reprint
   "Native core forms printed in the program's crate at ARGS: each type form from its :tc, a function constant's text from its
@@ -1199,10 +1636,28 @@
         ;; queue 472: a const generic argument (build/arg-form's `(cst N)` with its :tc) at the instance's value
         (and (= 'cst (first y)) (:tc m)) (build/arg-form (c/subst (:tc m) args))
         (and (= 'adt (first y)) (= 7 (count y)) (string? (nth y 2)) (vector? (nth y 3))) (reprint-agg-adt (if m (with-meta y m) y))
-        (and (= 'unevaluated (first y)) (:nc m)) (with-meta y (update m :nc (fn [[d as]] [d (mapv #(c/subst % args) as)])))
+        ;; (queue 600: :nc-generic, the generic body's constant named its parameters: rustc's optimized MIR keeps it unevaluated)
+        (and (= 'unevaluated (first y)) (:nc m)) (with-meta y (cond-> (update m :nc (fn [[d as]] [d (mapv #(c/subst % args) as)]))
+                                                                (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq (second (:nc m))))
+                                                                (assoc :nc-generic true)))
+        ;; queue 600c: a repeat's count of a const parameter (escape's `[x; N]`) and a const parameter's value (as_chunks'
+        ;; `N`, skip_search's) at the instance's arguments, as mono's instantiate* takes them for a local instance
+        (and (= 'repeat (first y)) (vector? (:count m)) (seq args))
+        (let [k (c/subst (:count m) args)] (with-meta (list 'repeat (second y) (str (c/print-const k))) (assoc m :count k)))
+        (and (= 'const (first y)) (seq? (nth y 3 nil)) (= 'const-param (first (nth y 3))) (seq args))
+        (mono/const-param-at y m args)
         (= 'const (first y))
         (let [tyf (nth y 2 nil) t (:tc (meta tyf)) v (nth y 3 nil) nc (:nc (meta v))
               [itext ival isfx] (when (and nc (nil? (first nc))) (inline-const tyf v args))
+              ;; queue 600c (slice 29c): a generic item's inline const valued at the instance stays a constant SimplifyConstCondition
+              ;; cannot fold (it ran on the generic MIR, where the constant is unevaluated); codegen's try_const_mono_switchint
+              ;; does (smallsort's `if const { size_of::<T>() <= 16 } && len >= 16`: rustc's `br` into the condition's block)
+              ;; (queue 600g, slice 28g: and only when its body names the parent's parameters: an item generic in regions alone,
+              ;; Components::next's `_ if const { !HAS_PREFIXES } => unreachable!()`, had its guard folded on the MIR, the
+              ;; unreachable arm's goto merged away)
+              mono-ic? (and ival (seq args) (seq? ival) (= 'scalar (first ival)) isfx
+                            (not (param-free-inline-const? (str *instance-def* isfx))))
+              ival (if mono-ic? (apply list (concat ival [:mono-const])) ival)
               ptext (promoted-text v args)
               text (cond (and t (= :fndef (first t))) (build/fn-const-text t)
                          itext itext
@@ -1210,22 +1665,37 @@
                          (and nc (nil? (first nc))) (throw (ex-info (str "an inline const outside the reprinted body (" (pr-str (second v)) ")") {}))
                          nc (str "const " (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path (first nc) (second nc))))
                          :else (second y))]
+          (if (and (seq? ival) (= 'fn-item (first ival)))
+            ;; queue 600 (slice 16): the function item the inline const evaluated to, a function constant of its own
+            (let [ft (second ival)] (with-meta (list 'const (build/fn-const-text ft) (build/ty-form ft) '(zst)) m))
           (with-meta (apply list 'const text (concat (take 1 (drop 2 y))
                                                      (cond ival [ival]
                                                            ;; rust-l1 (C6): an inline const of a non-generic item, its export's
                                                            ;; key beside it (`ITEM::{constant#N}`, the def path of its body in the
                                                            ;; export), which eval-const-whole evaluates
-                                                           (and isfx (empty? args) (seq? (nth y 3 nil)))
+                                                           (and isfx (seq? (nth y 3 nil))
+                                                                (or (empty? args)
+                                                                    ;; (queue 600c, slice 26c: or of a generic item, when its export's
+                                                                    ;; body names none of the parent's type or const parameters, its
+                                                                    ;; value the same at every instance: Components::next's `const {
+                                                                    ;; !HAS_PREFIXES }`, BufWriter::flush_buf's io::const_error!)
+                                                                    (param-free-inline-const? (str *instance-def* isfx))))
                                                            (cons (vary-meta (nth y 3) assoc :inline-def (str *instance-def* isfx)) (drop 4 y))
                                                            :else (drop 3 y))))
-                     m))
+                     (cond-> m mono-ic? (assoc :mono-const true)))))
         :else (if m (with-meta y m) y)))
     (vector? x) (let [y (mapv #(reprint % args) x)] (if (meta x) (with-meta y (meta x)) y))
     (map? x) (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))]))
     :else x))
 
+(def ^:dynamic *const-eval-select-compile-time*
+  "queue 600g (slice 21g): within a CTFE call's body (ctfe-instance), remap-const-eval-select calls the compile-time function F,
+  as the const evaluator does (run_utf8_validation's `compiletime`, usize::MAX, in str::from_utf8 for MAIN_SEPARATOR_STR)"
+  false)
+
 (defn- remap-const-eval-select
-  "remap_mir_for_const_eval_select (lib.rs), at run time: `const_eval_select(ARGS, F, G)` a call of G with the tuple's fields"
+  "remap_mir_for_const_eval_select (lib.rs), at run time: `const_eval_select(ARGS, F, G)` a call of G with the tuple's fields
+  (F's within *const-eval-select-compile-time*)"
   [body]
   (update body :blocks
           (fn [bs]
@@ -1237,7 +1707,8 @@
                               ft (:tc (meta (nth f 2 nil)))]
                           (if-not (and ft (= :fndef (first ft)) (= "core::intrinsics::const_eval_select" (second ft)))
                             b
-                            (let [[arg-ty _ rt _] (nth ft 2)
+                            (let [[arg-ty ct rt _] (nth ft 2)
+                                  rt (if *const-eval-select-compile-time* ct rt)
                                   g (list 'const (build/fn-const-text rt) (build/ty-form rt) '(zst))
                                   g (with-meta g (meta f))
                                   tupled (first args)
@@ -1273,37 +1744,75 @@
           (swap! const-bodies-cache assoc (System/identityHashCode m) cs)
           cs))))
 
-(declare core-instance)
+(declare core-instance ctfe-instance eval-assoc-const)
 (defn- eval-local-const
   "queue 462 (448-4 (a) 5, DECISION 448-3 (a)): the value of a library crate's constant D (its def path, no arguments) as CTFE
   evaluates it: its exported body (const-bodies) reprinted in the program's crate and evaluated by eval-promoted (a constant's
   own body: _0's value), the constants it names in turn, size_of and align_of by mono's layout: `(scalar BITS SIZE)` for a
   scalar's bytes, else nil (the constant stays unevaluated and the body refused, as before)"
-  [d seen]
+  [d seen & [indirect? args]]
+  (when (and (System/getenv "RF_CONST_TRACE") (string? d) (not (get (const-bodies) d)))
+    (binding [*out* *err*] (println "eval-local-const: no body" d)))
   (when-let [cb (and (string? d) (not (seen d)) (get (const-bodies) d))]
     (try
-      (let [b (binding [*instance-def* d] (reprint cb []))   ; rust-l1: its inline consts named under it (thread_local!'s closure)
-            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (empty? as) (eval-local-const d2 (conj seen d)))))
+      (let [b (binding [*instance-def* d] (reprint cb (vec args)))   ; rust-l1: its inline consts named under it (thread_local!'s closure)
+            ;; (queue 600c: a trait's associated constant at concrete arguments, `<Self as Float>::SIG_TOTAL_BITS` in a default
+            ;; value evaluated at f64: eval-assoc-const)
+            lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))]
+                             ;; (and another module's constant it names that the export lacks, `f64::MANTISSA_DIGITS` in
+                             ;; `impl Float for f64`'s SIG_TOTAL_BITS: wanted, its key for the next export)
+                             (when (and (string? d2) (empty? as) *inline-const-wanted* (not (get (const-bodies) d2)))
+                               (swap! *inline-const-wanted* conj [d2 []]))
+                             (if (empty? as) (eval-local-const d2 (conj seen d)) (eval-assoc-const d2 as (conj seen d) false))))
             lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
             ;; queue 464 (462-4 (a)): a call of a const fn (alloc's ZERO_CAP = Cap::new_unchecked(0)): its exported body at
             ;; the call's arguments, evaluated with the arguments' values (three calls deep at most)
             depth (atom 0)
             call (fn call [cd targs vals]
+                   ;; (queue 600c: a const fn the export lacks wanted, `Float::LARGEST_POWER_OF_TEN`'s pow2_to_pow10)
+                   (when (and *inline-const-wanted* (string? cd) (nil? (get (native-core-map) cd)))
+                     (swap! *inline-const-wanted* conj [cd []]))
                    (when-let [e (and (< @depth 3) (get (native-core-map) cd))]
                      (swap! depth inc)
                      (try (binding [*arg-values* vals]
-                            (eval-promoted (:body (core-instance e (vec targs))) nil nil nil nil nil lay lc true))
+                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil lay lc true))
                           (catch Throwable x
                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const: the call of" cd (.getMessage x))))
                             nil)
                           (finally (swap! depth dec)))))
             r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
-            bs (:bytes r)]
-        (when (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
-          (list 'scalar (bytes->int bs) (count bs))))
+            bs (:bytes r)
+            ;; (queue 600c: a constant of a memory layout, align_offset's mod_inv's `INV_TABLE_MOD_16: [u8; 8]`: its bytes an
+            ;; immutable allocation, `(indirect-bytes HEX ALIGN)` as sized-const-eval's LAYOUT, not a scalar)
+            l (when (and indirect? (vector? bs) (seq bs)) (try (lay (:ret b)) (catch Throwable _ nil)))]
+        (cond
+          (and indirect? (vector? bs) (empty? (:relocs r)) l (contains? #{:memory (quote memory)} (first (:abi l))) (= (count bs) (:size l)))
+          (list 'indirect-bytes (apply str (map #(format "%02x" (long %)) bs)) (:align l))
+          (and (vector? bs) (empty? (:relocs r)) (#{1 2 4 8 16} (count bs)))
+          (list 'scalar (bytes->int bs) (count bs))
+          (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const: no scalar" d (pr-str (select-keys r [:bytes :relocs]))))))
       (catch Throwable e
         (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const:" d (.getMessage e))))
         nil))))
+
+(defn- native-inherent-path
+  "queue 600 (slice 16): a static's def path printed under an inherent method's self type (`std::..::gimli::Cache::with_global::
+  MAPPINGS_CACHE`, a private type std's interface has no :inherent entry of, so mono's inherent-def-path keeps it) with that method's
+  impl path from the export's entries (`std::..::gimli::{impl#1}::with_global::MAPPINGS_CACHE`): the one exported function
+  `MODULE::{impl#N}::METHOD` for the first upper-case segment followed by a function; else P"
+  [^String p]
+  (let [segs (str/split p #"::") m (native-core-map)]
+    (or (first (for [i (range 1 (dec (count segs)))
+                     :let [adt (nth segs i) meth (nth segs (inc i))]
+                     :when (re-matches #"[A-Z][A-Za-z0-9_]*" adt)
+                     :let [pre (str (str/join "::" (take i segs)) "::{impl#")
+                           hits (distinct (for [k (keys m) :when (and (string? k) (str/starts-with? k pre))
+                                                :let [[_ n mm] (re-matches #"\{impl#(\d+)\}::([^:]+)" (subs k (- (count pre) 6)))]
+                                                :when (= mm meth)]
+                                            n))]
+                     :when (= 1 (count hits))]
+                 (str/join "::" (concat (take i segs) [(str "{impl#" (first hits) "}")] (drop (inc i) segs)))))
+        p)))
 
 (def ^:dynamic *ctfe-wanted*
   "queue 542 (C6): an atom of the const fns a static's evaluation called that no export holds (their keys for the next export,
@@ -1341,6 +1850,11 @@
   nested allocation of the body's data (*data-alloc*), the constants it names in turn and the const fns it calls by their
   exported bodies (eight calls deep at most): {:bytes :align :relocs}, else nil. Only within *data-alloc*"
   [d unit-variant lay]
+  (if (and *data-alloc* (nil? *alloc-store*))
+    ;; (queue 600 (slice 16): the nested allocations recorded, for a body reading through a pointer into one)
+    (let [store (atom {}) da *data-alloc*]
+      (binding [*alloc-store* store *data-alloc* (fn [v] (let [n (da v)] (swap! store assoc n v) n))]
+        (eval-const-whole d unit-variant lay)))
   (when (and *data-alloc* (string? d) (< @const-whole-depth 6))
     (when-let [b (or (const-whole-body d)
                      ;; queue 566 (566-1 (a)): a constant the export lacks, wanted
@@ -1373,7 +1887,7 @@
                        (when (and e (< @depth 8))
                          (swap! depth inc)
                          (try (binding [*arg-values* vals]
-                                (eval-promoted (:body (core-instance e (vec targs))) raw-alloc *data-alloc* unit-variant nil nil lay lc true))
+                                (eval-promoted (:body (ctfe-instance e (vec targs))) raw-alloc *data-alloc* unit-variant nil nil lay lc true))
                               (catch Throwable x
                                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-const-whole: the call of" cd (.getMessage x))))
                                 nil)
@@ -1384,7 +1898,49 @@
         (catch Throwable e
           (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-const-whole:" d (.getMessage e))))
           nil)
-        (finally (swap! const-whole-depth dec))))))
+        (finally (swap! const-whole-depth dec)))))))
+
+;; queue 600 (slice 16): the bodies of the inline consts inline-fn-item evaluates (their exported body at the instance)
+(defn- inline-fn-item
+  "queue 600 (slice 16): a generic inline const of function pointer type IP (`ITEM::{constant#N}`, its export's entry: an inline
+  const's arguments are its parent's) at the instance's ARGS evaluated as CTFE evaluates it: its body at ARGS by eval-promoted,
+  the const fns it calls by their exported bodies at the call's arguments (four calls deep at most), size_of by mono's layout,
+  switches on the values, and the function item it reifies (*reify-fn-item*): [:fndef PATH ARGS], else nil (the call stays
+  through the unevaluated constant, refused at codegen as before); a body the export lacks is wanted (*const-wanted*)"
+  [ip args]
+  (let [e (get (native-core-map) ip)]
+    (if-not e
+      (do (when *const-wanted* (swap! *const-wanted* conj [ip []])) nil)
+      (try
+        (let [lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
+              lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (and (string? d2) (empty? as)) (or (iface-const-value d2) (eval-local-const d2 #{})))))
+              depth (atom 0)
+              call (fn [cd targs vals]
+                     (let [ce (get (native-core-map) cd)]
+                       (when (and (nil? ce) *const-wanted*) (swap! *const-wanted* conj [cd (vec targs)]))
+                       (when (and ce (< @depth 4))
+                         (swap! depth inc)
+                         (try (binding [*arg-values* vals]
+                                (eval-promoted (:body (ctfe-instance ce (vec targs))) nil nil nil nil nil lay lc true))
+                              (finally (swap! depth dec))))))
+              b (:body (core-instance e (vec args)))
+              r (binding [*reify-fn-item* true *const-call* call *arg-values* nil]
+                  (eval-promoted b nil nil nil nil nil lay lc true))]
+          (:fn-item r))
+        (catch Throwable x
+          (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "inline-fn-item:" ip (.getMessage x))))
+          nil)))))
+
+(defn- freeze-ty?
+  "queue 600c: a type Freeze by its form alone (no UnsafeCell possible): a reference or raw pointer, a scalar, an array or tuple of
+  such; false for another (an ADT: conservatively not)"
+  [t]
+  (and (vector? t)
+       (case (first t)
+         (:ref :ptr :int :uint :float :bool :char) true
+         :array (freeze-ty? (second t))
+         :tuple (every? freeze-ty? (second t))
+         false)))
 
 (defn- eval-static-body
   "queue 542 (C6): a static's initializer body CB (the export's, construct_const's) evaluated as CTFE evaluates it into the
@@ -1394,6 +1950,11 @@
   [cb unit-variant lay]
   (let [b (reprint cb [])
         lc (fn [_ _ v] (let [[d2 as] (:nc (meta v))] (when (and (string? d2) (empty? as)) (or (iface-const-value d2) (eval-local-const d2 #{})))))
+        ;; queue 600c: a byte string's or a borrowed temporary's allocation (`static DECIMAL_PAIRS: &[u8; 200] = b"..."`) the
+        ;; value of a relocation itself, {:bytes :align :relocs :init}, which the run's static-ptr lays out as a nested allocation
+        raw-alloc (fn [_ id] (let [bs (or (alloc-bytes b id) (throw (ex-info (str "no bytes for allocation " id) {})))]
+                               [{:bytes bs :align 1 :relocs []} (count bs)]))
+        nest-alloc (fn [v] (select-keys v [:bytes :align :relocs :init]))
         depth (atom 0)
         call (fn call [cd targs vals]
                (let [e (get (native-core-map) cd)]
@@ -1401,12 +1962,51 @@
                  (when (and e (< @depth 8))
                    (swap! depth inc)
                    (try (binding [*arg-values* vals]
-                          (eval-promoted (:body (core-instance e (vec targs))) nil nil unit-variant nil nil lay lc true))
+                          (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil unit-variant nil nil lay lc true))
                         (catch Throwable x
                           (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-static-body: the call of" cd (.getMessage x))))
                           nil)
                         (finally (swap! depth dec))))))]
-    (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil unit-variant nil nil lay lc true))))
+    (binding [*const-call* call *arg-values* nil] (eval-promoted b raw-alloc nest-alloc unit-variant nil nil lay lc true))))
+
+(defn- concrete-args? [as]
+  (not-any? #(and (vector? %) (#{:param :infer :proj :ext-opaque} (first %))) (tree-seq coll? seq as)))
+
+(defn- eval-assoc-const
+  "queue 600c: a library trait's associated constant D at ARGS (`<f64 as core::num::imp::traits::Float>::BITS`, integer_decode's
+  and dec2flt's at an instance) as CTFE evaluates it: resolved by *resolve-const* (resolve_associated_item) to the impl's
+  constant, evaluated at the impl's arguments (eval-local-const), or to the trait's default value, its exported body evaluated at
+  ARGS (Self the instance's type: `SIG_BITS = Self::SIG_TOTAL_BITS - 1`); nil when the arguments are not concrete or nothing
+  resolves (the constant stays unevaluated and the body refused, as before)"
+  [d as seen indirect?]
+  (let [as (mapv instance-normalize as)]
+    (when (and (System/getenv "RF_CONST_TRACE") (not (and *resolve-const* (string? d) (seq as) (concrete-args? as))))
+      (binding [*out* *err*] (println "eval-assoc-const: not resolved" (pr-str d) (pr-str as) (some? *resolve-const*))))
+    (when (and *resolve-const* (string? d) (seq as) (concrete-args? as))
+      (if-let [[d' as'] (*resolve-const* d as)]
+        (let [as' (vec (remove c/region? as'))]
+          (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-assoc-const:" d (pr-str as) "->" d' (pr-str as'))))
+          ;; (a constant of another module the export lacks, `Lemire::MAX_EXPONENT_FAST_PATH` named from decimal.rs: wanted,
+          ;; its key for the next export, as an inline const's)
+          ;; queue 600 (slice 20): core::unit's blanket `impl<T: ?Sized> IsUnit for T { const IS_UNIT: bool = type_id::<Self>()
+          ;; == type_id::<()>(); }` (library/core/src/unit.rs) at a concrete T: CTFE's type_id_eq of two types' ids, true exactly
+          ;; when T is () (regions erased; <*const T as Pointer>::fmt's `<T::Metadata as IsUnit>::IS_UNIT`)
+          (if (and (re-matches #"core::unit::\{impl#\d+\}::IS_UNIT" (str d')) (= 1 (count as')) (vector? (first as')))
+            (list 'scalar (if (= [:tuple []] (first as')) 1 0) 1)
+            (do
+              (when (and *inline-const-wanted* (not (get (const-bodies) d')))
+                (swap! *inline-const-wanted* conj [d' []]))
+              (if (= d' d)
+                (eval-local-const d seen indirect? as)
+                (eval-local-const d' seen indirect? as')))))
+        ;; queue 600g: an inherent impl's constant (`RawVec::<T, A>::MIN_NON_ZERO_CAP`, THIR's NamedConst at the impl's
+        ;; arguments, its :nc), which no trait resolves: its own body evaluated at those arguments (spec_from_iter_nested's
+        ;; `cmp::max(RawVec::<T>::MIN_NON_ZERO_CAP, ..)` at Box<dyn FnOnce()>, ParsedSym, Component)
+        (when (re-find #"::\{impl#\d+\}::[^:]+$" d)
+          (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-assoc-const: an inherent impl's" d (pr-str as))))
+          (when (and *inline-const-wanted* (not (get (const-bodies) d)))
+            (swap! *inline-const-wanted* conj [d []]))
+          (eval-local-const d seen indirect? as))))))
 
 (defn- sized-const-eval
   "queue 448: core::mem::SizedTypeProperties' constants at a native instance (`<String as SizedTypeProperties>::MAX_SLICE_LEN`,
@@ -1454,10 +2054,34 @@
                                                        "core::ptr::swap_nonoverlapping_bytes::CHUNK_SIZE" '(scalar 8 8)}
                                                       d)))
                  ;; queue 462: another constant of the library's own, by its exported body
-                 val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{})))
+                 val (or val (when (and (nil? nm) (empty? args)) (eval-local-const d #{} true)))
+                 ;; queue 600c: an associated constant of a generic impl whose body names none of its parameters (escape's
+                 ;; `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START: u8 = 128`): its value whatever the arguments
+                 val (or val (when (and (nil? nm) (seq args) (string? d)
+                                        (when-let [cb (get (const-bodies) d)]
+                                          ;; (queue 600c: a parameter a named constant's arguments hold too, in its :nc,
+                                          ;; `<Self as Float>::SIG_TOTAL_BITS` in a trait's default value)
+                                          (not (some #(or (and (seq? %) (#{'const-param 'param} (first %)))
+                                                          (and (vector? %) (= :param (first %)))
+                                                          (and (seq? %) (some (fn [y] (and (vector? y) (= :param (first y))))
+                                                                              (tree-seq coll? seq (second (:nc (meta %)))))))
+                                                     (tree-seq coll? seq cb)))))
+                               (eval-local-const d #{})))
+                 ;; queue 600c: a library trait's associated constant at concrete arguments (`<f64 as Float>::BITS`): the impl's
+                 ;; constant or the trait's default value (eval-assoc-const)
+                 val (or val (when (and (nil? nm) (seq args)) (eval-assoc-const d args #{} true)))
                  ;; queue 542: a dependency's integer constant by its interface fact's value
                  val (or val (when (and (nil? nm) (empty? args) (string? d)) (iface-const-value d)))]
-             (if val (with-meta (apply list (concat (take 3 x) [val])) (meta x)) x)))))
+             ;; (queue 600: a constant of the generic body's parameters marked :mono-const: SimplifyConstCondition, which runs on
+             ;; rustc's generic MIR, cannot fold its switch (`if T::IS_ZST` in slice::Iter::new); codegen's
+             ;; try_const_mono_switchint does)
+             ;; (queue 600c: the mark in the value too, `(scalar BITS SIZE :mono-const)`, which the passes' rebuilt forms keep: the
+             ;; runtime body's walks and o0-normalize's passes drop the metadata, so lib-unit's instances still folded the switch)
+             (if val
+               (let [mc? (:nc-generic (meta v))
+                     val (if (and mc? (seq? val) (= 'scalar (first val))) (apply list (concat val [:mono-const])) val)]
+                 (with-meta (apply list (concat (take 3 x) [val])) (cond-> (meta x) mc? (assoc :mono-const true))))
+               x)))))
      body)))
 
 (defn- generic-zst?
@@ -1558,7 +2182,23 @@
                                     (or (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq g))
                                         (generic-zst? g)))
                          :when (= 0 (:size (try (*type-layout* t) (catch Throwable _ nil))))]
-                     i)))]
+                     i)))
+        ;; queue 600e: the locals whose type is concrete in the generic body (no parameter): rustc's -O0 passes ran on that body,
+        ;; so UnreachableEnumBranching knew only these enums' variants (Result<T, E>::branch's switch keeps its Err arm at
+        ;; E = !, codegen_set_discr's abort there); nil for a body without parameters
+        conc (when (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq gt))
+               (set (for [i (range (count gt)) :let [g (nth gt i)]
+                          :when (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq g))]
+                      i)))
+        ;; queue 600g (slice 28g): the locals whose generic type has a parameter and is not known Freeze there (CopyProp ran on
+        ;; the generic body: SsaLocals keeps a shared-borrowed local SSA only when its type is Freeze in that body's typing env,
+        ;; `Option<RawRngListEntry<R::Offset>>` not, though Freeze at every instance)
+        unfz (when conc
+               (let [fz? (requiring-resolve 'arbace.rust.front.passes/freeze?)]
+                 (not-empty (set (for [i (range (count gt)) :let [g (nth gt i)]
+                                       :when (and (vector? g) (not (contains? conc i))
+                                                  (not (try (fz? g) (catch Throwable _ false))))]
+                                   i)))))]
     ;; LowerIntrinsics again at the instance (its own port may have grown since the export); queue 483: then LowerSliceLenCalls,
     ;; rustc's optimized_mir's (the record's: `_n = PtrMetadata(copy _s)` where the built body calls `<[T]>::len`, str::len's and
     ;; every slice method's), as runtime-body lowers the program's own bodies: the instance is our lowering of what codegen
@@ -1570,7 +2210,15 @@
                                                           (remap-const-eval-select (assoc b :promoted-bodies (into {} (for [[i pb] (:promoted entry)] [i (reprint pb args)])))))]
                                                   ;; queue 503: a library closure's aggregate as the instance writes it
                                                   (closure-aggregates (prune-const-arms (update lb :blocks lower-slice-len-calls))))
-                                          (seq zst) (assoc :zst-locals zst))})))
+                                          (seq zst) (assoc :zst-locals zst)
+                                          conc (assoc :concrete-locals conc)
+                                          unfz (assoc :unfreeze-locals unfz))})))
+
+
+(defn- ctfe-instance
+  "queue 600g (slice 21g): core-instance for a call the const evaluator makes: const_eval_select's compile-time arm"
+  [entry args]
+  (binding [*const-eval-select-compile-time* true] (core-instance entry args)))
 
 (defn- drop-shim-body
   "RF12-P6: drop_glue::<T>'s shim body (shim.rs' build_drop_shim, the drop elaborated: `_2 = copy _1; <T as Drop>::drop(move
@@ -1674,7 +2322,8 @@
       {:borrowed (set borrowed)
        :ssa? (fn [l] (and (not (.contains many l))
                           (if (<= 1 (long l) nargs) (nil? (.get defs l)) (= 1 (.get defs l)))
-                          (or (not (.contains borrowed l)) (boolean (and *freeze-ty?* (*freeze-ty?* (ty l)))))))})))
+                          (or (not (.contains borrowed l))
+                              (boolean (and *freeze-ty?* (not (:unfreeze (nth (:locals body) l nil))) (*freeze-ty?* (ty l)))))))})))
 
 (defn- o0-copy-prop
   "CopyProp's case at -O0 (copy_prop.rs, ssa.rs' compute_copy_classes): a local defined once by `_t = move|copy _s`, both SSA,
@@ -1733,11 +2382,49 @@
                              blocks)]
             (recur (assoc b :blocks blocks :locals (mapv #(nth (:locals b) %) keep) :debug (map-locals (:debug b) remap)) true)))))))
 
+;; queue 600c: simplify_primitive_clone runs on the generic MIR rustc instantiates: only an instance with no type or const
+;; argument (a non-generic item, or regions alone: Formatted<'_>'s clone) has a concrete Self there (Range<usize>'s clone keeps
+;; its `<Idx as Clone>::clone` call)
+(def ^:dynamic *primitive-clone* false)
+(defn- region-args? [args]
+  (every? #(and (vector? %) (#{:re-erased :re-static :re-early :re-bound} (first %))) args))
+
+(defn- primitive-clone-block
+  "queue 600c: simplify_primitive_clone: a block whose call is Clone::clone of a trivially pure clone copy Self
+  (Ty::is_trivially_pure_clone_copy: `<&T as Clone>::clone`, `<&str as Clone>::clone` in Formatted's derived clone; the
+  runtime body's callee by its definition, core's impls of `&T`, the raw pointers and the primitives), its argument a place,
+  made `dest = copy (*arg)` and a goto to its target; nil when the block's terminator is no such call"
+  [blk]
+  (let [t (:term blk)]
+    (when-let [[dest pl target] (when (and (seq? t) (= 'call (first t)))
+                                  (let [[_ _ cargs dest target] t
+                                        cl (some #(when (and (seq? %) (= 'callee (first %))) (second %)) t)
+                                        a (first cargs)]
+                                    (when (and (integer? target) (map? cl)
+                                               (re-matches #"(std|core)::clone::impls::<impl (std|core)::clone::Clone for (&T|\*const T|\*mut T|[iu](8|16|32|64|128|size)|f(16|32|64|128)|bool|char|!)>::clone" (str (:def cl)))
+                                               (= 1 (count cargs)) (seq? a) (#{'move 'copy} (first a)) (seq? (second a))
+                                               (= 'place (first (second a))))
+                                      [dest (second a) target])))]
+      (-> blk
+          (update :stmts #(conj (vec %) (list 'assign dest (list 'use (list 'copy (apply list (concat pl ['(deref)])))))))
+          (assoc :term (list 'goto target))))))
+
+(defn- program-primitive-clones
+  "queue 600 H5: simplify_primitive_clone (InstSimplify-before-inline, -O0's too) over a program's runtime body BODY of a
+  non-generic item: rustc's optimized MIR of `#[derive(Clone)] struct Pair { a: isize, .. }`'s clone copies the fields, where
+  ours called `<isize as Clone>::clone`, core's `#[inline(always)]` function (core-attrs' clone.rs) that neither the unit nor
+  the lowered std defines (if-generic.rs, undefined at the run since H4). Rustc's -O0 passes run before codegen, ours stop
+  before them: this one alone removes a call, so it alone is made here. A generic item's instance keeps its call (rustc
+  simplifies the generic MIR: test_generic::<bool>'s `<bool as Clone>::clone`, the record's body)"
+  [body]
+  (let [bs (mapv #(or (primitive-clone-block %) %) (:blocks body))]
+    (if (= bs (:blocks body)) body (assoc body :blocks bs))))
+
 (defn- o0-inst-simplify
   "InstSimplify's simplify_ref_deref (instsimplify.rs, -O0's BeforeInline): `_d = &(*_b)` (or &mut, or a raw pointer of it)
   whose type is _b's is `_d = copy _b`; [body changed?]"
   [body]
-  (let [lt (mapv :ty (:locals body)) changed (atom false)
+  (let [lt (mapv :ty (:locals body)) changed (atom false) cloned (atom false)
         ;; queue 493: simplify_cast: a cast to its operand's own type a use of the operand (cast_const's `self as _`:
         ;; `_2 = copy _1 as *const () (PtrToPtr); _0 = move _2 as *const () (PtrToPtr)`, the record's one cast)
         op-ty (fn [o] (when (seq? o)
@@ -1755,8 +2442,24 @@
                   (do (reset! changed true) (list 'assign (second st) (list 'use (nth rv 2))))
                   :else st))
               st))
-        b (update body :blocks (fn [bs] (mapv (fn [x] (update x :stmts #(mapv f %))) bs)))]
-    [b @changed]))
+        b (update body :blocks (fn [bs] (mapv (fn [x] (update x :stmts #(mapv f %))) bs)))
+        ;; queue 600c: simplify_primitive_clone (primitive-clone-block)
+        pclone (fn [blk]
+                 (if-let [x (when *primitive-clone* (primitive-clone-block blk))]
+                   (do (reset! changed true) (reset! cloned true) x)
+                   blk))
+        b (update b :blocks #(mapv pclone %))
+        ;; queue 600c (slice 29c): simplify_duplicate_switch_targets (simplify.rs, InstSimplify's last step per block): a
+        ;; switch's targets that are its otherwise dropped (gimli's Attribute::value: `match self.name` arms a macro left
+        ;; empty, their blocks collapsed into the join by SimplifyCfg; rustc's `switch` lists only the other values)
+        dedup (fn [blk]
+                (let [t (:term blk)]
+                  (if (and (seq? t) (= "switch" (name (first t))) (some #(= (nth t 3) (second %)) (nth t 2)))
+                    (do (reset! changed true)
+                        (assoc blk :term (apply list (assoc (vec t) 2 (vec (remove #(= (nth t 3) (second %)) (nth t 2)))))))
+                    blk)))
+        b (update b :blocks #(mapv dedup %))]
+    [b @changed @cloned]))
 
 (defn- o0-remove-zsts
   "RemoveZsts (remove_zsts.rs, -O0): an assignment of a zero-sized constant (`_0 = const ()`) dropped; queue 479: and, for the
@@ -1851,6 +2554,44 @@
        true]
       [body false])))
 
+;; queue 600e (slice 18e): InstSimplify's simplify_primitive_clone
+(def ^:dynamic *prim-clone-locals*
+  "queue 600e (slice 18e): within o0-instance-normalize, the locals whose type is `&T` with T trivially pure clone copy in the
+  generic body (concrete there: rustc's InstSimplify ran on that body); nil: none"
+  nil)
+
+(defn- o0-primitive-clone
+  "InstSimplify's simplify_primitive_clone (instsimplify.rs, 1.99.1, BeforeInline, before SimplifyCfg): a call of
+  `<T as Clone>::clone(_k)` with a target, _k one of *prim-clone-locals*, is `dest = copy (*_k)` and a goto (`[u8; 16]`'s
+  clone in gimli's derived FileEntry::clone a memcpy, usize's no call: our always-inliner left its blocks); [body changed?]"
+  [body]
+  (if-not (seq *prim-clone-locals*)
+    [body false]
+    (let [changed (atom false)
+          f (fn [b]
+              (let [t (:term b)]
+                (if-let [[dest target l] (when (and (seq? t) (= 'call (first t)))
+                                           (let [[_ fc args dest target] t
+                                                 st (when (and (seq? fc) (= 'const (first fc))) (let [ft (nth fc 2 nil)] (when (seq? ft) (nth ft 2 nil))))
+                                                 a (when (and (sequential? args) (= 1 (count args))) (first args))
+                                                 l (when (and (seq? a) (#{'copy 'move} (first a))) (plain-place (second a)))]
+                                             (when (and target l (contains? *prim-clone-locals* l)
+                                                        (seq? st) (= 'fndef (first st)) (string? (second st))
+                                                        (re-matches #"<.+ as (std|core)::clone::Clone>::clone" (second st)))
+                                               [dest target l])))]
+                  (do (reset! changed true)
+                      (-> b (update :stmts (fnil conj []) (list 'assign dest (list 'use (list 'copy (list 'place l '(deref))))))
+                          (assoc :term (list 'goto target))))
+                  b)))
+          b (update body :blocks #(mapv f %))]
+      [b @changed])))
+
+(def ^:dynamic *mono-const-texts*
+  "queue 600e (slice 17e): within o0-instance-normalize, the texts of the instance body's constants sized-const-eval marked
+  :mono-const (`const <usize as SizedTypeProperties>::IS_ZST`): the runtime body runtime-body makes keeps no metadata, so
+  o0-simplify-const-condition knows them by their text; nil: none"
+  nil)
+
 (defn- o0-simplify-const-condition
   "SimplifyConstCondition (simplify_branches.rs, -O0's AfterConstProp after SingleUseConsts, and Final): a switch whose
   operand is a constant scalar made a goto to the target its value selects (queue 479: assert_unsafe_precondition!'s
@@ -1859,7 +2600,11 @@
   [body changed?]"
   [body]
   (let [fold (fn [t] (if-let [[_ op targets otherwise] (when (and (seq? t) (= 'switch (first t))) t)]
-                       (let [v (when (and (seq? op) (= 'const (first op))) (nth op 3 nil))
+                       (let [v (when (and (seq? op) (= 'const (first op)) (not (:mono-const (meta op)))
+                                         ;; (queue 600e's twin of 600c's mark: the constant's text in *mono-const-texts*)
+                                         (not (and *mono-const-texts* (contains? *mono-const-texts* (second op)))))
+                                 (nth op 3 nil))
+                             v (when-not (and (seq? v) (some #{:mono-const} v)) v)
                              bits (when (and (seq? v) (= 'scalar (first v)) (integer? (second v))) (second v))]
                          (if (and bits (vector? targets) (integer? otherwise))
                            (list 'goto (or (some (fn [[k b]] (when (= (bigint k) (bigint bits)) b)) targets) otherwise))
@@ -1899,14 +2644,20 @@
                                 l (when (and (seq? pl) (= 'place (first pl)) (number? (second pl))) (second pl))
                                 proj (when l (drop 2 pl))
                                 allowed (cond (and l *switch-variants* (or (empty? proj) (= ['(deref)] (vec proj))))
-                                              (try (*switch-variants* [(lt l) (boolean (seq proj))]) (catch Throwable _ nil))
+                                              (try (*switch-variants* [(lt l) (boolean (seq proj)) l]) (catch Throwable _ nil))
                                               (and l *switch-place-variants* (seq proj)
                                                    (let [e (last proj)] (and (seq? e) (= 'field (first e)))))
                                               (try (*switch-place-variants* (nth (last proj) 2 nil)) (catch Throwable _ nil)))]
                             (when (set? allowed)
                               (let [[_ op targets otherwise] t
-                                    left (reduce (fn [a [v _]] (disj a (bigint v))) (set (map bigint allowed)) targets)
-                                    dead (vec (keep-indexed (fn [i [v _]] (when-not (contains? (set (map bigint allowed)) (bigint v)) i)) targets))
+                                    ;; queue 600e: a negative discriminant as the switch's value, its bits in the discriminant's
+                                    ;; type (SwitchInt's u128: Ordering's Less, -1, is 255 at i8; find_key_index's Less arm)
+                                    dl (let [d (second st)] (when (and (seq? d) (= 'place (first d)) (number? (second d))) (second d)))
+                                    bits (when dl (let [ty (lt dl)] (when (seq? ty) (get prim-bits (str (second ty))))))
+                                    enc (fn [d] (let [d (bigint d)] (if (and bits (neg? d)) (+ d (reduce * 1N (repeat bits 2N))) d)))
+                                    allowed (set (map enc allowed))
+                                    left (reduce (fn [a [v _]] (disj a (bigint v))) allowed targets)
+                                    dead (vec (keep-indexed (fn [i [v _]] (when-not (contains? allowed (bigint v)) i)) targets))
                                     repl (and (<= (count left) 1) (not (empty-unreachable? otherwise)))]
                                 (when (or (seq dead) repl)
                                   (reset! used true)
@@ -1919,6 +2670,49 @@
         [(assoc body :blocks (conj bs {:stmts [] :term '(unreachable) :cleanup false})) true]
         [body false]))))
 
+(defn- o0-force-inline
+  "queue 600g (slice 27g): ForceInline (inline.rs, run_optimization_passes' first inliner, at -O0 too) for a callee the
+  exported bodies mark #[rustc_force_inline] whose body is one block returning one of its arguments (std's personality
+  gcc.rs `sign_lpad(context, lpad) -> lpad` off pointer authentication): the call becomes `DEST = ARG` and a goto to its
+  return target, merged by SimplifyCfg as rustc's integrated body is; any other such callee left a call: [body changed?]"
+  [body]
+  (let [m (try (native-core-map) (catch Throwable _ {}))
+        trivial-arg (fn [e]
+                      (let [bs (:blocks (:body e))
+                            [b] bs
+                            st (remove #(and (seq? %) (#{'storage-live 'storage-dead 'place-mention 'nop} (first %))) (:stmts b))]
+                        (when (and (= 1 (count bs)) (= '(return) (seq (:term b))) (= 1 (count st)))
+                          (let [[k pl rv] (first st)]
+                            (when (and (= 'assign k) (= '(place 0) (seq pl)) (seq? rv) (= 'use (first rv))
+                                       (seq? (second rv)) (#{'copy 'move} (first (second rv))))
+                              (let [src (second (second rv))]
+                                (when (and (seq? src) (= 2 (count src)) (pos? (long (second src))))
+                                  (long (second src)))))))))
+        changed (atom false)
+        bs (mapv (fn [b]
+                   (let [t (:term b)]
+                     (if-not (and (seq? t) (= 'call (first t)) (seq? (second t)) (= 'const (first (second t))))
+                       b
+                       (let [[_ f args dest target] t
+                             ft (:tc (meta (nth f 2 nil)))
+                             ;; (the runtime body keeps no metadata: the function type's printed path too, crate-relative
+                             ;; in an export, `sys::personality::gcc::sign_lpad`, and the callee fact's :def)
+                             tyd (let [tyf (nth f 2 nil) st (when (seq? tyf) (nth tyf 2 nil))]
+                                   (when (and (seq? st) (= "fndef" (name (first st)))) (str (second st))))
+                             cf (some #(when (and (seq? %) (= 'callee (first %)) (map? (second %))) (:def (second %))) t)
+                             e (some #(when (string? %) (or (get m %) (get m (str "std::" %)) (get m (str "core::" %)) (get m (str "alloc::" %))))
+                                     [(when (and (vector? ft) (= :fndef (first ft))) (second ft)) cf tyd])
+                             k (when (and e (some #{"rustc_force_inline"} (:attrs e)) (some? target)) (trivial-arg e))]
+                         (if (and k (<= k (count args)))
+                           (let [a (nth args (dec k))
+                                 a (if (and (seq? a) (= 'move (first a))) (apply list 'copy (rest a)) a)]
+                             (reset! changed true)
+                             (-> b (update :stmts #(conj (vec %) (list 'assign dest (list 'use a))))
+                                 (assoc :term (list 'goto target))))
+                           b)))))
+                 (:blocks body))]
+    [(if @changed (assoc body :blocks bs) body) @changed]))
+
 (defn o0-normalize
   "BODY as rustc's -O0 optimizations would leave it for the passes our runtime MIR stops before (RemoveStorageMarkers,
   RemoveZsts' unit assignments, SimplifyCfg-final, InstSimplify's reborrow, SingleUseConsts (OURS? alone: our body, not the
@@ -1928,8 +2722,14 @@
   that changed it: [body #{kind}]; ZST: the locals RemoveZsts takes as zero-sized (queue 479, o0-remove-zsts)"
   [body & [ours? zst]]
   (let [kinds (atom #{})
+        ;; (queue 600g, slice 27g: ForceInline first, before RemoveStorageMarkers, as run_optimization_passes orders them)
+        [body cfi] (o0-force-inline body)
+        _ (when cfi (swap! kinds conj :force-inline))
         b (update body :blocks (fn [bs] (mapv #(update % :stmts strip-storage) bs)))
         _ (when (not= (:blocks b) (:blocks body)) (swap! kinds conj :storage))
+        ;; queue 600e (slice 18e): InstSimplify-before-inline's primitive clones, before RemoveZsts and SimplifyCfg (rustc's order)
+        [b cp] (o0-primitive-clone b)
+        _ (when cp (swap! kinds conj :primitive-clone))
         [b cz] (o0-remove-zsts b zst)
         _ (when cz (swap! kinds conj :zsts))
         ;; queue 493: UnreachableEnumBranching, after RemoveZsts and before SimplifyCfg (rustc's order)
@@ -1937,8 +2737,15 @@
         _ (when cu (swap! kinds conj :enum-branching))
         b2 ((requiring-resolve 'arbace.rust.front.passes/simplify-cfg) b {:preserve-switch-reads false})
         _ (when (not= (count (:blocks b2)) (count (:blocks b))) (swap! kinds conj :cfg))
-        [b2 c2] (o0-inst-simplify b2)
+        [b2 c2 ccl] (o0-inst-simplify b2)
+        ;; (queue 600c: a call simplify_primitive_clone made a goto merged, as SimplifyCfg-final does)
+        b2 (if ccl ((requiring-resolve 'arbace.rust.front.passes/simplify-cfg) b2 {:preserve-switch-reads false}) b2)
         _ (when c2 (swap! kinds conj :inst-simplify))
+        ;; queue 600e: SimplifyLocals::BeforeConstProp (and AfterGVN), after InstSimplify: a dead drop flag's store gone before
+        ;; SimplifyCfg-final, which then collapses its emptied goto block (map_result's `_17 = const false; goto` after the
+        ;; enum's drop switch: rustc's two targets one)
+        [b2 cl] (o0-simplify-locals b2)
+        _ (when cl (swap! kinds conj :locals))
         [b2 cs] (if ours? (o0-single-use-consts b2) [b2 false])
         _ (when cs (swap! kinds conj :single-use-consts))
         ;; queue 479: SimplifyConstCondition, then SimplifyCfg-final over what it left dead or merged (idempotent: the record's
@@ -1953,13 +2760,37 @@
                 ((requiring-resolve 'arbace.rust.front.passes/remove-noop-landing-pads) b2))
         cn (not= (:blocks b2r) (:blocks b2))
         _ (when cn (swap! kinds conj :noop-landing-pads))
-        b2 (if (or cc cn) ((requiring-resolve 'arbace.rust.front.passes/simplify-cfg) b2r {:preserve-switch-reads false}) b2)
+        b2 (if (or cc cn cl) ((requiring-resolve 'arbace.rust.front.passes/simplify-cfg) b2r {:preserve-switch-reads false}) b2r)
         b3 (loop [x b2] (let [[y c] (o0-copy-prop x)] (if c (do (swap! kinds conj :copy-prop) (recur y)) x)))
         [b3 cr] (o0-rename-return b3)
         _ (when cr (swap! kinds conj :nrvo))
         [b4 c4] (o0-simplify-locals b3)
-        _ (when c4 (swap! kinds conj :locals))]
-    [b4 @kinds]))
+        _ (when c4 (swap! kinds conj :locals))
+        ;; queue 600: AddCallGuards (CriticalCallEdges) last, after SimplifyCfg-final as run_optimization_passes runs it: a call
+        ;; that may unwind into a cleanup and returns to a block of several predecessors returns through a goto block of its
+        ;; own, which the SimplifyCfg above had merged away (Vec::push_mut's grow_one, `br` to that block then to the join)
+        b5 ((requiring-resolve 'arbace.rust.front.passes/add-call-guards) b4)
+        _ (when (not= (count (:blocks b5)) (count (:blocks b4))) (swap! kinds conj :call-guards))]
+    [b5 @kinds]))
+
+(defn- o0-opaque-drops
+  "queue 600e: ElaborateDrops' post-analysis typing env reveals opaque types; the export's could not reveal another module's
+  (std's rtprintpanic!'s `out`, panic_output's `impl Write`: Stderr), so its drop stayed, each with a cleanup block of its own
+  in resume_unwind. In the runtime body RB the type is revealed: a drop of a local the instance body IB has concrete (no
+  parameter in its type: :concrete-locals, all when none), no parameter's drop, that has no glue is one the export's
+  ElaborateDrops would have made a goto had it seen the type, and is one now (SimplifyCfg then merges it away)"
+  [rb ib]
+  (let [cl (:concrete-locals ib)
+        changed (atom false)
+        blocks (mapv (fn [blk]
+                       (let [t (:term blk)]
+                         (if (and (seq? t) (= "drop" (name (first t))) (nil? (nth t 6 nil)) (not= :param-drop (nth t 7 nil))
+                                  (let [pl (second t)]
+                                    (and (seq? pl) (= 2 (count pl)) (integer? (second pl)) (or (nil? cl) (contains? cl (second pl))))))
+                           (do (reset! changed true) (assoc blk :term (list 'goto (nth t 2))))
+                           blk)))
+                     (:blocks rb))]
+    (if @changed (assoc rb :blocks blocks) rb)))
 
 (defn- o0-instance-normalize
   "C6-4: o0-normalize of the runtime body RB made from the instance's body IB (its locals' types carrying their :tc), with
@@ -1985,11 +2816,34 @@
                            empty #{}
                            multiple (set (keep-indexed (fn [i v] (when-not (:uninhabited v) (nth ds i))) (:variants (second vs))))
                            nil)])))
+        ;; (queue 600e: every variant's discriminant, the pass's variant_range where the generic body's layout_of fails)
+        sv-all (when *type-layout*
+                 (into {} (for [l locs :let [t (:tc (meta (:ty l)))] :when (vector? t)
+                                [deref? et] [[false t] [true (when (#{:ref :ptr} (first t)) (last t))]] :when (vector? et)
+                                :let [lf (try (*type-layout* et) (catch Throwable _ nil)) ds (:discrs lf)]
+                                :when (and (seq ds) (seq? (:variants lf)))]
+                            [[(knorm (:ty l)) deref?] (set ds)])))
         field-tcs (delay (into {} (for [x (tree-seq coll? seq (:blocks ib))
                                         :when (and (seq? x) (= 'field (first x)) (:tc (meta (nth x 2 nil))))]
                                     [(knorm (nth x 2)) (:tc (meta (nth x 2)))])))]
     (binding [*freeze-ty?* (fn [t] (boolean (get fz (knorm t))))
-              *switch-variants* (when (seq sv) (fn [[t d]] (get sv [(knorm t) d])))
+              ;; (queue 600e, slice 17e: the constants of the generic body's parameters, by their text: rustc's SimplifyConstCondition
+              ;; ran on the generic MIR and left their switch to codegen (`T::IS_ZST || count == 0` in ptr::copy's precondition,
+              ;; ptr::sub's `if T::IS_ZST`): the join's local stays two assignments, an alloca by non_ssa_locals' dominators)
+              ;; (queue 600e, slice 18e: the generic body's concrete `&T` locals, T trivially pure clone copy: o0-primitive-clone)
+              *prim-clone-locals* (let [cl (:concrete-locals ib) pure? (requiring-resolve 'arbace.rust.front.passes/trivially-pure-clone-copy?)]
+                                    (not-empty (set (for [i (range (count locs)) :let [t (:tc (meta (:ty (nth locs i))))]
+                                                          :when (and (vector? t) (= :ref (first t)) (not (nth t 2)) (or (nil? cl) (contains? cl i))
+                                                                     (pure? (nth t 3)))]
+                                                      i))))
+              *mono-const-texts* (not-empty (set (for [x (tree-seq coll? seq (:blocks ib))
+                                                       :when (and (seq? x) (= 'const (first x)) (:mono-const (meta x)))]
+                                                   (second x))))
+              ;; (queue 600e: a local of the generic body whose type has a parameter none: core-instance's :concrete-locals)
+              *switch-variants* (when (seq sv) (let [cl (:concrete-locals ib) n (count locs)]
+                                                 (fn [[t d l]] (if (and cl l (< l n) (not (contains? cl l)))
+                                                                 (get sv-all [(knorm t) d])
+                                                                 (get sv [(knorm t) d])))))
               ;; queue 561: switches on a field place's discriminant too (gated on the backtrace crates by 561, ungated by queue 586,
               ;; 581-3 (a))
               *switch-place-variants* (when *type-layout*
@@ -2004,7 +2858,19 @@
                                                 empty #{}
                                                 multiple (set (keep-indexed (fn [i v] (when-not (:uninhabited v) (nth ds i))) (:variants (second vs))))
                                                 nil)))))]
-      (first (o0-normalize rb true (:zst-locals ib))))))
+      ;; (queue 600d: the runtime body's debug info, {:name :scope :value} maps, as o0-normalize's passes take it, `(debug VALUE)`
+      ;; forms, and back: SimplifyLocals keeps a local the debug info names, CopyProp, RenameReturnPlace and SimplifyLocals' renumbering
+      ;; rename its places; as maps no pass renamed them, so after the first renumbering the debug info named other locals and a
+      ;; `?`'s `val` (rustc-demangle's print_path, `self.print_sep_list(..)?;`) went with its ControlFlow's downcast read)
+      (let [dm (:debug rb)
+            dm? (and (seq dm) (every? map? dm))
+            ;; (queue 600g, slice 28g: the generic body's non-Freeze locals marked for o0-ssa, through its renumberings)
+            uf (:unfreeze-locals ib)
+            rb (cond-> rb (and uf (= (count (:locals rb)) (count locs)))
+                 (update :locals (fn [ls] (vec (map-indexed (fn [i l] (cond-> l (and (map? l) (contains? uf i)) (assoc :unfreeze true))) ls)))))
+            [b] (o0-normalize (cond-> (o0-opaque-drops rb ib) dm? (assoc :debug (mapv #(list 'debug (:value %)) dm))) true (:zst-locals ib))
+            b (cond-> b uf (update :locals (fn [ls] (mapv #(if (map? %) (dissoc % :unfreeze) %) ls))))]
+        (cond-> b dm? (assoc :debug (mapv (fn [m d] (assoc m :value (second d))) dm (:debug b))))))))
 
 (defn- first-diff
   "The first differing subforms of A and B (descending while both are lists or vectors of one length)"
@@ -2120,11 +2986,20 @@
 
 (def ^:private pack-equal? #{:equal :equal-but-storage :equal-o0})
 
+(defn drop-glue-on?
+  "C6-4 (a): whether a program's build writes its drops with their glue (runtime-body's :drop-glue). On by default since queue
+  600 H1 (2026-12-02, the main host): without it the program's own and the native library bodies' drops are plain branches,
+  nothing dropped, so a program whose output or control flow depends on a drop fails (synthetic drops.rs and rc-refcell.rs: a
+  RefMut never released, `RefCell already borrowed`, status 101; eval std.rs likewise), and every record since 11-29 was made
+  with the glue (RF_DROP_GLUE=1 by hand); RF_DROP_GLUE=0 turns it off"
+  []
+  (not= "0" (System/getenv "RF_DROP_GLUE")))
+
 (def ^:dynamic *drop-glue-at-run?*
   "queue 498 (493-1 (b)): whether the run's runtime-body writes a drop of place P with its glue (drop_glue::<T>), a function of
-  the place form: rust-c6-1120's C6-4 (a) writes it with RF_DROP_GLUE=1, for a plain local's drop alone; without it every drop
-  of a native body is a plain branch, nothing dropped"
-  (fn [p] (and (= "1" (System/getenv "RF_DROP_GLUE")) (seq? p) (= 2 (count p)))))
+  the place form: rust-c6-1120's C6-4 (a) writes it for a plain local's drop alone (by default since queue 600 H1; RF_DROP_GLUE=0:
+  every drop of a native body a plain branch, nothing dropped)"
+  (fn [p] (and (drop-glue-on?) (seq? p) (= 2 (count p)))))
 
 (defn- glue-of [t] (let [g (nth t 6 nil)] (when (and (seq? g) (= 'glue (first g))) g)))
 
@@ -2427,10 +3302,22 @@
                    (swap! lines conj (str "fact-refused " (name k) " " (let [t (str/replace (str (detail)) #"\s+" " ")] (subs t 0 (min 400 (count t))))
                                           (when *trace-body* (str " [in " *trace-body* "]")))))))
         judged (atom [])
+        ;; the run's interface merged once (with-extra-iface), after the bodies are built
+        merged (atom false)
+        merge-iface! (fn []
+                       (when (and (not @merged) (or (seq (native-core-map)) (some seq (vals (extra-iface-files)))))
+                         (reset! merged true)
+                         (try (let [[si std] (with-extra-iface c/*si* c/*std*)] (set! c/*si* si) (set! c/*std* std))
+                              (catch IllegalStateException _ (swap! lines conj "native: the interface is not bound: no crate-private function added")))))
         result
         (binding [mono/*crates* (mono/load-crates crates) mono/*lib-dir* (System/getenv "RF_MONO_LIB")
                   ;; RF18 (RFP63 (a)'s reader): std's exported generic instances (the helper's --std-exports, recorded at night)
                   mono/*upstream* (mono/load-upstream (System/getenv "RF_STD_EXPORTS"))
+                  ;; queue 600 H2: the symbols the std IR the program links defines and exports (rsi-build's RF_UPSTREAM_DEFS, made
+                  ;; from that IR as lib-unit's LIB_UNIT_UPSTREAM_DEFS is): an `#[inline(never)]` generic instance an upstream crate
+                  ;; exports is that crate's (Instance::upstream_monomorphization without share-generics), never the program's
+                  ;; (panic-assert-eq.rs's `assert_failed::<i32, i32>`, std's: declared, not collected)
+                  mono/*upstream-defs* (mono/load-upstream-defs (System/getenv "RF_UPSTREAM_DEFS"))
                   ;; RF19: core's macro-made functions' attributes (bin/rust-front core-attrs; rsi-build's RF_CORE_ATTRS)
                   mono/*macro-attrs* (mono/load-macro-attrs (System/getenv "RF_CORE_ATTRS"))
                   ;; queue 524 (C3): with the attributes the exports carry of the functions nested in an entry and of its callees
@@ -2443,14 +3330,19 @@
                   ;; queue 474: a non-generic function's signature from its exported body, for one no interface lists (a macro-made
                   ;; nested precondition_check): its arguments' and return place's types
                   c/*native-sigs* (if (System/getenv "RF_CORE_PACK") {} (native-sigs))]
+          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))]
           (bc/build-program front-dir n
             (fn [bodies]
               (mem-mark (str n " bodies built"))
               ;; queue 443: the exported library bodies' crate-private functions in the run's interface (a path it has kept)
               ;; queue 462: and their crate-private impls and traits, with the traits' kinds in the names
-              (when (seq (native-core-map))
-                (try (let [[si std] (with-extra-iface c/*si* c/*std*)] (set! c/*si* si) (set! c/*std* std))
-                     (catch IllegalStateException _ (swap! lines conj "native: the interface is not bound: no crate-private function added"))))
+              ;; queue 600 H2: and RF_EXTRA_IFACE's facts without native bodies too (rsi-build's default: the crates' native
+              ;; interface, std-iface-native.edn), the crate-private items the helper's interface lacks: core::str::pattern's
+              ;; MultiCharEq impls and MultiCharEqSearcher, which normalizing SplitWhitespace's `<MultiCharEqPattern<IsWhitespace> as
+              ;; Pattern>::Searcher` needs (std.rs's drop_glue::<SplitWhitespace>), and mpmc's `impl Context`, whose method's
+              ;; thread-local static rustc's path names (threads.rs's `{impl#0}::with::CONTEXT`)
+              ;; (queue 600 H4: its incoherent inherent impls already before the bodies are built: bc/*before-bodies*)
+              (merge-iface!)
               (let [;; RFP49 (a): the function constants of the record's std instances' bodies, whose local instances mono's
                     ;; collector adds (rustc's std bodies are the pack's, RF12's part; what they reach of ours is mono's)
                     std-calls (let [acc (java.util.LinkedHashSet.)]
@@ -2506,6 +3398,7 @@
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))
                                          *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                         *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
                                          ;; queue 464: the program's closures as the instances' arguments, written and laid out
                                          build/*closure-form* closure-form
                                          mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
@@ -2591,19 +3484,26 @@
                                                    (when-let [[d args] (:nc (meta v))]
                                                      (when (number? d)
                                                        (when-let [[d' args'] (mono/resolve-const n d args)]
-                                                         (when (empty? (remove c/region? args')) (get const-by-def d'))))))]
+                                                         (let [args' (vec (remove c/region? args'))]
+                                                           (if (empty? args')
+                                                             (get const-by-def d')
+                                                             ;; queue 600 (rust-host-1203b): a generic impl's constant (`impl<T> B
+                                                             ;; for T { const CONST: i32 = 2; }`, supertrait-shadowing/assoc-const.rs)
+                                                             ;; its body at the impl's arguments, as CTFE's instance
+                                                             (when-let [cb (get const-by-def d')]
+                                                               (try (mono/instantiate-runtime n cb args') (catch Throwable _ nil)))))))))]
                                     (if (contains? @const-vals text)
                                       (get @const-vals text)
                                       (let [;; queue 542: a const fn it calls (std's LocalKey::new) by its exported body at the
                                             ;; call's arguments, as eval-local-const's
                                             depth (atom 0)
                                             call (fn [cd targs vals]
-                                                   (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                   (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                      (swap! lines conj (str "ctfe wanted " cd)))
-                                                   (when-let [e (and (< @depth 4) (get (native-core-map) cd))]
+                                                   (when-let [e (and (< @depth 4) (get (ctfe-core-map) cd))]
                                                      (swap! depth inc)
                                                      (try (binding [*arg-values* vals]
-                                                            (eval-promoted (:body (core-instance e (vec targs))) nil nil nil nil nil nil local-const true))
+                                                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil nil local-const true))
                                                           (catch Throwable x
                                                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" cd (.getMessage x))))
                                                             nil)
@@ -2659,7 +3559,7 @@
                                                         (when (System/getenv "RF_CALLEE_TRACE") (swap! lines conj (str "debug no-callee " txt " " (pr-str c))))
                                                         ;; RF14: the refusals by their reason (mono's message, a run's `callee refusals` line)
                                                         (swap! refusals update (if (mono/error? c) (str/replace (str (second c)) #"\s+" " ") "no fact") (fnil inc 0))
-                                                        (or (ffirst recs) (throw (ex-info (str "no callee for " txt) {})))))
+                                                        (or (ffirst recs) (throw (ex-info (str "no callee for " txt (when (System/getenv "RF_CALLEE_TRACE") (str " " (pr-str c) " in " *trace-body*))) {})))))
                                         cl (:call-loc (meta f))
                                         l (cond (vector? sp) (do (fact! :locs true) (list 'loc root-file (first sp) (second sp)))
                                                 ;; RF12-P6: a native core body's call: its place in core's sources
@@ -2685,14 +3585,15 @@
                                                cl (do (fact! :locs true) (list 'loc (lib-loc-file (first cl)) (second cl) (nth cl 2)))
                                                :else (do (fact! :locs false #(str "assert " (pr-str (take 3 (rest t))))) (list 'loc "?" 0 0)))))
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
-                        ;; C6-4 (a): RF_DROP_GLUE=1, a drop's glue symbol (runtime-body's :drop-glue); off by default: without
-                        ;; it the program's and the native library bodies' drops are plain branches (nothing dropped), and
-                        ;; with it unwind.rs's native-std run (rsi-native) faults at its second catch_unwind: the ci leg judges
+                        ;; C6-4 (a): a drop's glue symbol (runtime-body's :drop-glue), on by default since queue 600 H1
+                        ;; (drop-glue-on?; RF_DROP_GLUE=0: the program's and the native library bodies' drops plain branches,
+                        ;; nothing dropped; the native-std run's fault at unwind.rs's second catch_unwind, the reason it was
+                        ;; off, was drop_glue::<dyn Any + Send> calling itself, fixed by rust-c6-1120's virtual drop)
                         ;; queue 542 (round 10): with the program's closures' upvars bound, as the facts were made: codegen runs
                         ;; outside build-program's bindings, where a local closure's upvars were unknown, so needs_drop of a
                         ;; by-value closure (an FnOnce body's self, `move || { tx.send(..) }`) was false and its drop left out
                         ;; (the Sender never dropped, the channel's receiver parked for ever: threads.rs's livelock)
-                        :drop-glue (when (= "1" (System/getenv "RF_DROP_GLUE"))
+                        :drop-glue (when (drop-glue-on?)
                                      (fn [t] (binding [build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))
                                                        mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))]
                                                (mono/drop-glue-symbol n t))))
@@ -2708,6 +3609,7 @@
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
+                        :fn-ptr-symbol (fn [ft] (mono/fn-ptr-symbol n ft))
                         :unit-variant (fn [tyf vidx fields]
                                         (let [l (try (mono/type-layout-form n tyf)
                                                      ;; a layout mono refuses: the record's, as the module's table takes it
@@ -2715,12 +3617,16 @@
                                                                             (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
                                           (variant-bytes l vidx fields)))}
                     local? (fn [b] (str/starts-with? (str (:def-id b)) "DefId(0:"))
+                    ;; queue 600 H5: the collector's instances with a type or const argument (program-primitive-clones)
+                    generic-insts (set (for [[nm [_ args]] (:instances facts) :when (not (region-args? args))] nm))
                     ext-syms (set (map :symbol (:ext-items facts)))
                     rec-by-name (into {} (for [r rec-bodies] [(:name r) r]))
                     body-form (fn [nm]
                                 (let [[b err] (get ours nm) rec (or (get rec-by-name nm) {:name nm})]
                                   (if b
                                     (try (let [r (runtime-body b rec nf abort?)
+                                               ;; queue 600 H5: a non-generic item's primitive clones copies, as rustc's MIR
+                                               r (if (contains? generic-insts nm) r (program-primitive-clones r))
                                                r (if (control?) (walk #(if (= "Add" %) "Sub" (if (= "AddWithOverflow" %) "SubWithOverflow" %)) r) r)
                                                r (assoc r :phase "arbace-built+cleanup")]
                                            (swap! lines conj (str "ours   " nm))
@@ -2730,7 +3636,7 @@
                                            (fact! :bodies false)
                                            (if-let [r (get rec-by-name nm)] (list 'mir/body r) (throw e))))
                                     (do (swap! lines conj (str "record " nm " (" err ")")) (fact! :bodies false)
-                                        (list 'mir/body (or (get rec-by-name nm) (throw (ex-info (str "no body for " nm) {}))))))))
+                                        (list 'mir/body (or (get rec-by-name nm) (throw (ex-info (str "no body for " nm (when err (str " (" err ")"))) {}))))))))
                     ;; RF12-P6: the native core bodies made runtime bodies; S4: one by one, a body that fails at run time keeps the
                     ;; record's body of its symbol (`record-kept`); queue 503 (498-2 (a)): one the record has no body of is left
                     ;; out with the native bodies naming it, the rest native (native-fallback), no longer all or none
@@ -2768,7 +3674,7 @@
                     ;; record's `mir/external`: rustc's build_ctor shim, whose MIR the helper does not dump), built natively
                     ;; (mono/ctor-shim-body) from the function constant naming it in the record's bodies
                     ;; RIND5: the local crate's own root (a program named after a library crate: std.rs, crate `std`)
-                    crate-tok (let [cn (str/replace (str n) "-" "_")]
+                    crate-tok (let [cn (mono/program-crate-name n)]
                                 (or (try (let [{:keys [id]} (mono/local-crate n) t (str "C" (mono/disambiguator (mono/u64 id)) (mono/ident cn))]
                                               (when (some #(and (local? %) (str/includes? (str (:symbol %)) t)) rec-bodies) t))
                                          (catch Throwable _ nil))
@@ -2784,7 +3690,11 @@
                     ctor-forms (doall
                                 (for [f forms :when (= 'mir/external (first f))
                                       :let [{:keys [symbol def]} (second f)]
-                                      :when (and crate-tok (str/ends-with? (str symbol) crate-tok) (get fndef-of symbol))
+                                      ;; (queue 600 H4: the crate's token anywhere in the symbol: v0 writes the instantiating crate as a
+                                      ;; back reference when a local type argument named it first, `..NtNvCs2WYNgvkwTpT_12task_comm_16
+                                      ;; 8test_rec1RE12Disconnected0B16_`, task-comm-16.rs's SendTimeoutError::<R>::Disconnected; an
+                                      ;; instance holding a local type is the program's)
+                                      :when (and crate-tok (str/includes? (str symbol) crate-tok) (get fndef-of symbol))
                                       :let [[fp afs] (get fndef-of symbol)
                                             ;; the constructor's path from the item's def_path_str less its generic arguments
                                             ;; (`std::result::Result::<(), ..>::Err`), the constant's own a re-export's
@@ -2869,19 +3779,23 @@
                                       (if-let [sb (some (fn [[nm b _]] (when (and b (= nm p)) b)) bodies)]
                                         (let [uv (:unit-variant nf) lay (:layout-of nf) depth (atom 0)
                                               call (fn [cd targs vals]
-                                                     (when (and (string? cd) (nil? (get (native-core-map) cd)))
+                                                     (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                        (swap! lines conj (str "ctfe wanted " cd)))
-                                                     (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
+                                                     (when-let [e (and (< @depth 8) (get (ctfe-core-map) cd))]
                                                        (swap! depth inc)
                                                        (try (binding [*arg-values* vals]
-                                                              (eval-promoted (:body (core-instance e (vec targs))) nil nil uv nil nil lay nil true))
+                                                              (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil uv nil nil lay nil true))
                                                             (catch Throwable x
                                                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "tls-init: the call of" cd (.getMessage x))))
                                                               nil)
                                                             (finally (swap! depth dec)))))
-                                              r (binding [*const-call* call *arg-values* nil] (eval-promoted sb nil nil uv nil nil lay nil true))]
-                                          (if (and (vector? (:bytes r)) (empty? (:relocs r)))
-                                            {:bytes (:bytes r) :align (:align r)}
+                                              ;; (queue 600 H5: a borrow's value a nested allocation, kept as the value itself:
+                                              ;; `#[thread_local] static A: &u8 = &42;`, its pointer to a constant 42)
+                                              nest (fn [v] (select-keys v [:bytes :align :relocs :init]))
+                                              r (binding [*const-call* call *arg-values* nil] (eval-promoted sb nil nest uv nil nil lay nil true))
+                                              plain? (fn plain? [v] (and (vector? (:bytes v)) (every? (fn [[_ t]] (and (map? t) (plain? t))) (:relocs v))))]
+                                          (if (plain? r)
+                                            (cond-> {:bytes (:bytes r) :align (:align r)} (seq (:relocs r)) (assoc :relocs (vec (:relocs r))))
                                             {:why (str "a value with pointers " (pr-str (:relocs r)))}))
                                         {:why "no built body"})
                                       (catch Throwable e {:why (str (.getMessage e))}))))
@@ -2911,7 +3825,7 @@
                                                 bs)))))]
                     (doall (for [f new-forms] (cond (= 'mir/layouts (first f)) (list 'mir/layouts (vec table))
                                                     (= 'mir/body (first f)) (list 'mir/body (tls (fix (second f))))
-                                                    :else f)))))))))]
+                                                    :else f))))))))))]
     {:forms result :lines @lines :tally @tally :judged @judged :refusals @refusals}))
 
 (defn- run-lines
@@ -2960,7 +3874,7 @@
   (let [;; queue 448: the program's crate's token for emit-mono's check of the native bodies' calls (an instance of the
         ;; program's crate they call that no body defines: those bodies the record's, codegen-fallback)
         tok0 (try (let [{:keys [id]} (binding [mono/*crates* (or mono/*crates* (mono/load-crates crates))] (mono/local-crate n))]
-                    (str "C" (mono/disambiguator (mono/u64 id)) (mono/ident (str/replace n "-" "_"))))
+                    (str "C" (mono/disambiguator (mono/u64 id)) (mono/ident (mono/program-crate-name n))))
                   (catch Throwable _ nil))
         [st what] (try ((requiring-resolve 'arbace.rust.back.check/emit-mono) dir n *std-linked* tok0)
                        (catch Throwable e [:unsupported (str "the module's printing: " (.getMessage e))]))
@@ -2972,7 +3886,7 @@
           ;; closure or a derived method reached only through std's bodies, which the collector does not walk): the link
           ;; would fail, so the module is not the program's
           (let [ll (slurp (str dir "/" n ".ours.ll"))
-                cn (str/replace n "-" "_")
+                cn (mono/program-crate-name n)
                 ;; RIND5: the local crate's own root (its StableCrateId's disambiguator), not the first crate root of its
                 ;; name: a program named after a library crate (rsi's sample std.rs, crate `std`) declares the real std's items
                 tok (or (try (let [{:keys [id]} (binding [mono/*crates* (or mono/*crates* (mono/load-crates crates))] (mono/local-crate n))
@@ -3053,6 +3967,40 @@
 ;; first slice"): a library crate's non-generic items, built from source and lowered by Arbace as that crate's own unit compiles
 ;; them, for arbace.rust.front.lib-unit's compare with std's IR item by item
 
+(defn- named-const-bodies
+  "queue 600c (C6 L2): the exported initializer bodies of the statics (their allocations' `static: PATH`) and the non-generic
+  constants (an unevaluated constant's :nc) BODIES name, and of those theirs in turn, each reprinted in the program's crate
+  as eval-static-body and const-whole-body reprint them; a body the export lacks or that does not reprint left out"
+  [crate bodies]
+  (loop [todo (vec bodies) seen #{} acc []]
+    (if-let [b (peek todo)]
+      (let [named (distinct
+                   (concat
+                    (for [[_ t] (:alloc-texts b)
+                          :let [p (second (re-find #"^\s*alloc\d+ \(static: ([^,]+), (?:deferred\)|size: )" (str t)))]
+                          :when p
+                          fp [(str crate "::" p) p]
+                          :when (get (const-bodies) fp)]
+                      [:static fp])
+                    (let [acc (volatile! [])]
+                      (letfn [(walk [x]
+                                (when (and (seq? x) (= 'unevaluated (first x)))
+                                  (let [[d as] (:nc (meta x))]
+                                    (when (and (string? d) (empty? as)) (vswap! acc conj [:const d]))))
+                                (cond (seq? x) (doseq [y x] (walk y)) (vector? x) (doseq [y x] (walk y))
+                                      (map? x) (doseq [y (vals x)] (walk y))))]
+                        (walk (:blocks b))
+                        (doseq [pb (vals (:promoted-bodies b))] (walk (:blocks pb))))
+                      @acc)))
+            new (remove #(contains? seen (second %)) named)
+            nb (vec (keep (fn [[k d]] (try (if (= k :static)
+                                              (let [cb (get (const-bodies) d)] (when-not (:foreign-static cb) (reprint cb [])))
+                                              (const-whole-body d))
+                                            (catch Throwable _ nil)))
+                          new))]
+        (recur (into (pop todo) nb) (into seen (map second new)) (into acc nb)))
+      acc)))
+
 (defn lib-unit-run
   "The exported bodies of RF_CORE_NATIVE whose definitions DEFS names, each at its identity (a non-generic item: no arguments),
   made the runtime bodies codegen takes as CRATE's own unit makes them: mono's facts with CRATE the local crate
@@ -3062,6 +4010,8 @@
   [crates front-dir n crate defs]
   (binding [mono/*crates* (mono/load-crates crates) mono/*lib-dir* (System/getenv "RF_MONO_LIB")
             mono/*macro-attrs* (mono/load-macro-attrs (System/getenv "RF_CORE_ATTRS"))
+            ;; queue 600e: the upstream crates' exported symbols (share-generics' upstream instances)
+            mono/*upstream-defs* (mono/load-upstream-defs (System/getenv "LIB_UNIT_UPSTREAM_DEFS"))
             ;; rust-c6c: the crates' module paths (their module lists' first column), each in the type namespace
             mono/*lib-modules* (set (for [^String f (str/split (or (System/getenv "RF_LIB_MODULES") "") #":") :when (and (seq f) (.exists (File. f)))
                                           l (str/split-lines (slurp f)) :let [p (first (str/split (str/trim l) #"\s+"))] :when (seq p)]
@@ -3076,18 +4026,28 @@
           (let [[si std] (with-extra-iface c/*si* c/*std*)] (set! c/*si* si) (set! c/*std* std)))
         (let [facts (mono/program-facts n bodies)
               nc (native-core-map)
-              in-lib (fn [f] (binding [mono/*lib-crate* crate
+              const-wanted (atom #{})  ; queue 566 (566-1 (a)): what a constant's whole evaluation wanted (eval-const-whole)
+              inline-const-wanted (atom #{})   ; queue 600c: what a generic inline const's evaluation wanted
+              ;; (queue 600, slice 16: and an inline const's, inline-fn-item, within any instance's reprint)
+              in-lib (fn [f] (binding [mono/*lib-crate* crate *const-wanted* const-wanted
+                                       *inline-const-wanted* inline-const-wanted
                                        *type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                        *normalize-ty* (fn [t] (mono/normalize-ty n t))
-                                       *resolve-call* (fn [d args] (mono/resolve-call n d args))]
+                                       *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                       *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
                                (f)))
               ;; each item at its identity, printed in the program's crate as a native core instance is (build-run's reprint)
               insts (vec (for [d defs]
                            (if-let [e (get nc d)]
-                             (if (pos? (long (or (:generics e) 0)))
-                               [d nil (str "generic (" (:generics e) " parameters): an instance, not an item")]
-                               (try [d (in-lib #(core-instance e [])) nil]
-                                    (catch Throwable x [d nil (str "the instance: " (.getMessage x))])))
+                             ;; (queue 600c, slice 26c: parameters that are early-bound lifetimes alone make no instance,
+                             ;; requires_monomorphization: no type or const parameter in the body's types, its regions erased
+                             ;; (fmt::builders' PadAdapter::wrap<'slot, 'fmt: 'buf + 'slot>))
+                             (let [g (long (or (:generics e) 0))
+                                   typed? (some #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq (:local-tys (:body e))))]
+                               (if (and (pos? g) typed?)
+                                 [d nil (str "generic (" (:generics e) " parameters): an instance, not an item")]
+                                 (try [d (in-lib #(core-instance e (vec (repeat g [:re-erased])))) nil]
+                                      (catch Throwable x [d nil (str "the instance: " (.getMessage x))]))))
                              [d nil "not exported (no key, or the export refused it)"])))
               ;; C6-4 (the always-inliner): the `#[inline(always)]` callees of the items, and theirs, each at its arguments (an
               ;; instance of a generic one), built beside them for the inliner (std's IR holds none of them: LLVM's -O0 pipeline
@@ -3095,10 +4055,32 @@
               ;; queue 566 (C6 L2's first slice): with LIB_UNIT_L2, the items' other callees (unit-callees: one level, the instances
               ;; the items call), each the export's body instantiated (core-instance) where the export has its definition
               l2-name (fn [d args] (str "lib-l2 " d (when (seq args) (pr-str args))))
-              l2-one (fn [[d args sym]]
-                       (let [e (when (string? d) (get nc d))
-                             i (when e (try (in-lib #(core-instance e args)) (catch Throwable _ nil)))]
-                         [d args sym i (cond i nil e "the instance refused" :else "not exported")]))
+              l2-one (fn [[d args sym shim]]
+                       (cond
+                         (= "core::ptr::drop_glue" d)
+                         ;; queue 600 (C6): drop glue's shim, elaborated as build_drop_shim does (passes/drop-shim)
+                         (try [d args sym (in-lib #(mono/drop-shim-instance n (first args))) nil]
+                              (catch Throwable x [d args sym nil (str "the drop shim: " (or (:what (ex-data x)) (.getMessage x)))]))
+                         ;; queue 600 (C6 L2): a closure's VTableShim or ClosureOnceShim (passes/closure-call-shim)
+                         (#{"vtable-shim" "closure-once-shim"} shim)
+                         (try [d args sym (in-lib #(mono/closure-shim-instance n shim args)) nil]
+                              (catch Throwable x [d args sym nil (str "the closure shim: " (or (:what (ex-data x)) (.getMessage x)))]))
+                         ;; queue 600d (C6 L2): Clone::clone's CloneShim (passes/clone-shim)
+                         (= "clone-shim" shim)
+                         (try [d args sym (in-lib #(mono/clone-shim-instance n args)) nil]
+                              (catch Throwable x [d args sym nil (str "the clone shim: " (or (:what (ex-data x)) (.getMessage x)))]))
+                         ;; queue 600 (C6 L2): a tuple constructor used as a function value, its shim (build_ctor)
+                         (re-find #"::\{constructor#0\}$" (str d))
+                         (try [d args sym (in-lib #(mono/ctor-shim-instance n d args)) nil]
+                              (catch Throwable x [d args sym nil (str "the constructor's shim: " (or (:what (ex-data x)) (.getMessage x)))]))
+                         ;; queue 600 (C6): a function item's FnPtrShim (passes/fnptr-shim)
+                         (= "fnptr-shim" shim)
+                         (try [d args sym (in-lib #(mono/fnptr-shim-instance n d args)) nil]
+                              (catch Throwable x [d args sym nil (str "the fnptr shim: " (or (:what (ex-data x)) (.getMessage x)))]))
+                         :else
+                         (let [e (when (string? d) (get nc d))
+                               i (when e (try (in-lib #(core-instance e args)) (catch Throwable _ nil)))]
+                           [d args sym i (cond i nil e "the instance refused" :else "not exported")])))
               ;; queue 600 (C6 L2 grown to the whole closure): LIB_UNIT_L2_TARGETS=FILE, the symbols of the closure's defines in
               ;; CRATE's units (a symbol a line): the callees followed transitively from the items, through each built instance's
               ;; own callees, every one whose symbol FILE names built (the one-level filter below not applied)
@@ -3122,10 +4104,33 @@
                                           (recur bs nb (into acc nb))))))
                          ;; (and the instances they take by reference: function pointers and their vtables' methods,
                          ;; mono/unit-refs; LIB_UNIT_L2_REFS=0: calls alone)
+                         ;; (queue 600g: the refs walk also the bodies of the non-generic constants the bodies name, their
+                         ;; constants' in turn: a LocalKey's `|init| ..` reified in thread_local!'s constant, CTFE's function
+                         ;; allocation the unit's codegen writes)
+                         cbodies (fn [bs]
+                                   (loop [todo (vec bs) seen #{} acc []]
+                                     (if-let [b (peek todo)]
+                                       (let [ds (volatile! [])]
+                                         (letfn [(walk [x]
+                                                   (when (and (seq? x) (= 'const (first x)))
+                                                     (let [v (nth x 3 nil) [d as] (:nc (meta v)) d (if (string? d) d (:inline-def (meta v)))]
+                                                       (when (and (string? d) (empty? as)) (vswap! ds conj d))))
+                                                   (cond (seq? x) (doseq [y x] (walk y)) (vector? x) (doseq [y x] (walk y)) (map? x) (doseq [y (vals x)] (walk y))))]
+                                           (walk (:blocks b)) (doseq [pb (vals (:promoted-bodies b))] (walk (:blocks pb))))
+                                         (let [new (remove seen (distinct @ds))
+                                               nb (vec (keep #(try (in-lib (fn [] (const-whole-body %))) (catch Throwable _ nil)) new))]
+                                           (recur (into (pop todo) nb) (into seen new) (into acc nb))))
+                                       acc)))
                          callees (fn [bodies] (let [bs (with-inl bodies)]
                                                 (in-lib #(cond-> (mono/unit-callees n bs)
-                                                           (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n bs))))))]
-                   (loop [todo (callees (keep (fn [[_ i]] (:body i)) insts)) seen #{} acc []]
+                                                           (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n (into bs (cbodies bs))))
+                                                           ;; (queue 600: and the drop glue their drops reach; LIB_UNIT_L2_GLUE=0 not)
+                                                           (not= "0" (System/getenv "LIB_UNIT_L2_GLUE")) (into (mono/unit-drop-glues n bs))))))]
+                   (loop [todo (let [bs (keep (fn [[_ i]] (:body i)) insts)]
+                                 ;; (queue 600c: and the instances the initializers of the statics and constants they name take
+                                 ;; by reference, transitively: OS_FUNCTIONS' OsFunctions::DEFAULT, its closures' ClosureOnceShims)
+                                 (into (callees bs) (let [cbs (in-lib #(named-const-bodies crate bs))] (when (seq cbs) (callees cbs)))))
+                          seen #{} acc []]
                      (let [new (vec (distinct (remove (fn [[d args sym]] (or (contains? seen sym) (not (contains? l2-targets sym))
                                                                              (and (empty? args) (some #{d} defs))))
                                                       todo)))]
@@ -3159,7 +4164,6 @@
                       acc))
               inl-name (fn [d args] (str "lib-inline " d (when (seq args) (pr-str args))))
               ctfe-wanted (atom #{})   ; queue 542: the const fns a static's evaluation wanted
-              const-wanted (atom #{})  ; queue 566 (566-1 (a)): what a constant's whole evaluation wanted (eval-const-whole)
               ;; rust-l1 (C6): a constant's aggregates laid out by mono, its types' layouts (eval-const-whole)
               unit-variant* (fn [tyf vidx fields] (variant-bytes (in-lib #(mono/type-layout-form n tyf)) vidx fields))
               lay* (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
@@ -3206,17 +4210,28 @@
                   :statics (into {} (for [b (concat (for [[_ i] insts :when i] (:body i)) (for [[_ _ _ i] inl :when i] (:body i))
                                                     (for [[_ _ _ i] l2 :when i] (:body i)))
                                           [_ t] (:alloc-texts b)
-                                          :let [p (second (re-find #"^\s*alloc\d+ \(static: ([^,]+), deferred\)" (str t)))]
+                                          ;; (queue 600c: and an evaluated one, its bytes the body's allocation: build's export
+                                          ;; names every static by its path)
+                                          :let [p (second (re-find #"^\s*alloc\d+ \(static: ([^,]+), (?:deferred\)|size: )" (str t)))]
                                           :when p
                                           ;; the export prints the local crate's paths without it (`panicking::HOOK`): CRATE's own
-                                          :let [fp (if (contains? (:crates mono/*crates*) (first (str/split p #"::"))) p (str crate "::" p))]]
+                                          ;; (queue 600: a first segment that is both a crate and CRATE's module, `alloc::default_alloc_error_hook::
+                                          ;; PREV_ALLOC_FAILURE` std's std::alloc's: CRATE's when the static's parent is CRATE's function and
+                                          ;; not the other crate's)
+                                          ;; (queue 600g, slice 22g: and CRATE's when only CRATE's path names an exported static:
+                                          ;; `alloc::HOOK`, std::alloc's, in rust_oom's closure; the crate alloc has none)
+                                          :let [lp (str crate "::" p)
+                                                fp (if (and (contains? (:crates mono/*crates*) (first (str/split p #"::")))
+                                                            (not (and (contains? (:fns c/*si*) (c/path-parent lp)) (not (contains? (:fns c/*si*) (c/path-parent p)))))
+                                                            (not (and (get (const-bodies) lp) (nil? (get (const-bodies) p)))))
+                                                     p lp)]]
                                       [p (if-let [fs (:foreign-static (get (const-bodies) fp))]
                                            ;; queue 566 (C6 L1): a foreign static with a linkage (weak!'s extern_weak `getrandom`): the
                                            ;; symbol its link name, read through `_rust_extern_with_linkage_NAME`, an internal global
                                            ;; holding its address (check_and_apply_linkage)
                                            {:symbol (:name fs) :def (str "DefId(?:? ~ " fp ")") :extern-linkage (:linkage fs)
                                             :extern-crate-id (get-in mono/*crates* [:crates crate :stable-crate-id])}
-                                           (try {:symbol (in-lib #(mono/std-static-symbol n fp)) :def (str "DefId(?:? ~ " fp ")")}
+                                           (try {:symbol (in-lib #(mono/std-static-symbol n (native-inherent-path fp))) :def (str "DefId(?:? ~ " fp ")")}
                                                 (catch Throwable x [:error (.getMessage x)])))]))
                   ;; queue 542 (C6): a deferred static's value, its exported initializer evaluated (eval-static-body); nil when the
                   ;; export has no body for it or the evaluation refuses (the static then declared, as before)
@@ -3224,7 +4239,10 @@
                                   (fn [p]
                                     (if (contains? @memo p)
                                       (get @memo p)
-                                      (let [fp (if (contains? (:crates mono/*crates*) (first (str/split p #"::"))) p (str crate "::" p))
+                                      (let [lp (str crate "::" p)
+                                            fp (if (and (contains? (:crates mono/*crates*) (first (str/split p #"::")))
+                                                        (not (and (get (const-bodies) lp) (nil? (get (const-bodies) p)))))
+                                                 p lp)
                                             cb (or (get (const-bodies) fp) (get (const-bodies) p))
                                             v (when (and cb (not (:foreign-static cb)))
                                                 (try (binding [*ctfe-wanted* ctfe-wanted]
@@ -3234,19 +4252,27 @@
                                                        (println (str "lib-unit static refused " fp ": " (.getMessage x)))
                                                        (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (.printStackTrace x)))
                                                        nil)))
-                                            v (when (and v (vector? (:bytes v)) (empty? (:relocs v))) v)]
+                                            ;; (queue 600c: relocations to the value's own nested allocations kept, and a
+                                            ;; static that is not mut of a Freeze type marked :constant, as codegen_static
+                                            ;; defines it: `internal constant ptr @alloc_..` for DECIMAL_PAIRS)
+                                            nested? (fn nested? [v] (every? (fn [[_ a]] (and (map? a) (vector? (:bytes a)) (nested? a))) (:relocs v)))
+                                            v (when (and v (vector? (:bytes v)) (nested? v))
+                                                (cond-> v (and (= :static (:kind cb)) (freeze-ty? (:tc (meta (:ret cb))))) (assoc :constant true)))]
                                         (when-not cb (println (str "lib-unit static without its initializer's body " fp)))
                                         (swap! memo assoc p v)
                                         v))))
                   :header (fn [rec] (let [o (get (:items cf) (:name rec))]
                                       (if (and (map? o) (not (mono/error? o)))
-                                        (assoc (dissoc o :name) :phase "arbace-lib-unit" :name (:name rec))
+                                        (cond-> (assoc (dissoc o :name) :phase "arbace-lib-unit" :name (:name rec))
+                                          (:spread-arg rec) (assoc :spread-arg (:spread-arg rec)))   ; (queue 600: a FnPtrShim's)
                                         (throw (ex-info (str "no symbol: " (if (mono/error? o) (second o) "no fact")) {})))))
                   ;; C6-4: an Assert's panic location, the export's (its span made a caller location, :call-loc), as a call's
                   :assert-loc (fn [t] (if-let [cl (:call-loc (meta t))] (list 'loc (loc-file (first cl)) (second cl) (nth cl 2)) (list 'loc "?" 0 0)))
                   :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                   :layout-of (fn [tyf] (in-lib #(mono/type-layout-form n tyf)))
                   :closure-fnptr (fn [tyf] (try (in-lib #(mono/closure-once-symbol n tyf)) (catch Throwable _ nil)))
+                  ;; queue 600c (slice 26c): a function item's reified pointer's symbol, for CTFE's ReifyFnPointer
+                  :fn-ptr-symbol (fn [ft] (in-lib #(mono/fn-ptr-symbol n ft)))
                   :unit-variant (fn [tyf vidx fields] (variant-bytes (in-lib #(mono/type-layout-form n tyf)) vidx fields))
                   :drop-glue (fn [t] (in-lib #(mono/drop-glue-symbol n t)))
                   ;; queue 542 (round 10, C6): a library constant the bodies name unevaluated (std's READ_LIMIT, NSEC_PER_SEC, ...)
@@ -3280,23 +4306,29 @@
                            ;; rustc's codegen takes the item's MIR after -O0's passes, which our runtime MIR stops before
                            ;; (SimplifyCfg-final, CopyProp, RemoveZsts, ...): o0-normalize, pack-compare's port of them, over the
                            ;; runtime body (its calls' callees and locations already written: it keeps no metadata); LIB_UNIT_O0=0: not
-                           (try [d (in-lib #(let [rb (runtime-body (assoc (:body i) :name (str "lib " d)) {:name (str "lib " d)} nf false)]
-                                              (tls-sym (if (= "0" (System/getenv "LIB_UNIT_O0")) rb (o0-instance-normalize rb (:body i)))))) nil]
+                           (try [d (in-lib #(let [rb (runtime-body (assoc (:body i) :name (str "lib " d)) (cond-> {:name (str "lib " d)} (:spread-arg (:body i)) (assoc :spread-arg (:spread-arg (:body i)))) nf false)]
+                                              (tls-sym (if (= "0" (System/getenv "LIB_UNIT_O0")) rb (binding [*primitive-clone* true] (o0-instance-normalize rb (:body i))))))) nil]
                                 (catch Throwable x [d nil (str "the runtime body: " (.getMessage x))])))))
               inl-out (vec (for [[d args sym i why] inl]
                              (if-not i
                                [d args sym nil why]
                                (try [d args sym (in-lib #(let [nm (inl-name d args)
-                                                               rb (runtime-body (assoc (:body i) :name nm) {:name nm} nf false)]
-                                                           (if (= "0" (System/getenv "LIB_UNIT_O0")) rb (o0-instance-normalize rb (:body i))))) nil]
+                                                               rb (runtime-body (assoc (:body i) :name nm) (cond-> {:name nm} (:spread-arg (:body i)) (assoc :spread-arg (:spread-arg (:body i)))) nf false)]
+                                                           (if (= "0" (System/getenv "LIB_UNIT_O0")) rb (binding [*primitive-clone* (region-args? args)] (o0-instance-normalize rb (:body i)))))) nil]
                                     (catch Throwable x [d args sym nil (str "the runtime body: " (.getMessage x))])))))
               l2-out (vec (for [[d args sym i why] l2]
                             (if-not i
                               [d args sym nil why]
+                              (if (:ctor i)
+                                ;; (queue 600: a constructor's shim is a runtime body already, build_ctor's MIR as codegen takes it)
+                                [d args sym (assoc (:body i) :name (l2-name d args)) nil]
                               (try [d args sym (in-lib #(let [nm (l2-name d args)
-                                                              rb (runtime-body (assoc (:body i) :name nm) {:name nm} nf false)]
-                                                          (tls-sym (if (= "0" (System/getenv "LIB_UNIT_O0")) rb (o0-instance-normalize rb (:body i)))))) nil]
-                                   (catch Throwable x [d args sym nil (str "the runtime body: " (.getMessage x))])))))
+                                                              ;; (queue 600: a FnPtrShim's spread argument kept)
+                                                              rb (runtime-body (assoc (:body i) :name nm) (cond-> {:name nm} (:spread-arg (:body i)) (assoc :spread-arg (:spread-arg (:body i)))) nf false)]
+                                                          ;; (queue 600: a drop shim's passes are make_shim's alone, not the optimizations')
+                                                          (tls-sym (if (or (= "0" (System/getenv "LIB_UNIT_O0")) (= "core::ptr::drop_glue" d)
+                                                                            (re-find #"^(fnptr_shim|closure_shim) " (str (:name (:body i))))) rb (binding [*primitive-clone* (region-args? args)] (o0-instance-normalize rb (:body i))))))) nil]
+                                   (catch Throwable x [d args sym nil (str "the runtime body: " (.getMessage x))]))))))
               ;; the layouts from the instances' forms, which carry their types (:tc; runtime-body's walk drops it, and form->ty
               ;; reads a type from the record's DefId texts alone), then from the runtime bodies' for what they add
               ;; C6-4: each layout with its LLVM type without names (std's IR's -Z fewer-names: mono/*llty*)
@@ -3311,7 +4343,7 @@
            :layout-refusals (vec (for [[t l] lt :when (mono/error? l)] [t (second l)]))
            :langsyms (into {} (for [[k v] (:langsyms facts) :when (not (mono/error? v))] [k v]))
            :ctfe-wanted (vec (sort-by str @ctfe-wanted))
-           :const-wanted (vec (sort-by str @const-wanted))})))))
+           :const-wanted (vec (sort-by str (into @const-wanted @inline-const-wanted)))})))))
 
 (defn lib-unit-main
   "lib-unit CRATES FRONT-DIR N CRATE DEFS-FILE OUT: lib-unit-run over DEFS-FILE's definitions (a def path a line) into OUT"

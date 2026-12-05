@@ -11,23 +11,42 @@
   "RIND9 (a): #[derive(...)] and #[derive_const(...)] (rustc_builtin_macros' derive::Expander, is_const), in their order"
   #{"derive" "derive_const"})
 
+(defn- derive-attr-name
+  "queue 600 (slice 16): an attribute's name as a derive: attr-name, or a path to the prelude's derive macro
+  (`#[::core::prelude::v1::derive(..)]`, libc's s! macro: the same builtin macro, rustc's resolution of the attribute's path)"
+  [a]
+  (or (attr-name a)
+      (let [k (fget a :kind)]
+        (when (and (seq? k) (= 'Normal (first k)))
+          (let [item (fget (second k) :item)
+                segs (mapv #(str (second (fget % :ident))) (:segments (apply hash-map (rest (fget item :path)))))
+                segs (if (= "{{root}}" (first segs)) (subvec segs 1) segs)]
+            (when (and (= 4 (count segs)) (#{"core" "std"} (segs 0)) (= "prelude" (segs 1))
+                       (re-matches #"v1|rust_20\d\d" (segs 2)) (derive-attr? (segs 3)))
+              (segs 3)))))))
+
 (defn- derive-names
   "The traits of an item's #[derive(...)] and #[derive_const(...)] attributes, in order (with derive-spans: [name span]
-  pairs)"
+  pairs); a trait written as a path (`::core::clone::Clone`, libc's s!) its path's last segment (queue 600, slice 16)"
   ([attrs] (mapv first (derive-names attrs true)))
   ([attrs _]
    (vec (mapcat (fn [a]
-                  (when (derive-attr? (attr-name a))
+                  (when (derive-attr? (derive-attr-name a))
                     (let [item (fget (second (fget a :kind)) :item)
-                          toks (second (fget (second (fget item :args)) :tokens))]
-                      (for [t toks :let [k (fget (second t) :kind)] :when (and (seq? k) (= 'Ident (first k)))]
-                        [(second k) (fget (second t) :span)]))))
+                          toks (second (fget (second (fget item :args)) :tokens))
+                          ;; the last identifier of each comma-separated path
+                          groups (reduce (fn [acc t] (let [k (fget (second t) :kind)]
+                                                       (cond (= 'Comma k) (conj acc nil)
+                                                             (and (seq? k) (= 'Ident (first k))) (conj (pop acc) [(second k) (fget (second t) :span)])
+                                                             :else acc)))
+                                         [nil] toks)]
+                      (filter some? groups))))
                 attrs))))
 
 (defn- const-derive-names
   "RIND9 (a): the traits of an item's #[derive_const(...)] attributes: their impls are `const impl` (TraitDef's is_const)"
   [attrs]
-  (set (derive-names (filter #(= "derive_const" (attr-name %)) attrs))))
+  (set (derive-names (filter #(= "derive_const" (derive-attr-name %)) attrs))))
 
 (defn- variant-shape
   "VariantData as [:named [[name ty]...]] [:tuple [ty...]] [:unit]"
@@ -453,7 +472,7 @@
                   :field-spans (if (= 'Struct kw) (field-spans-of data) (vec (mapcat #(field-spans-of (fget % :data)) (fget data :variants))))
                   :copy? (some #{"Copy"} names) :ord? (some #{"Ord"} names) :const-traits (const-derive-names attrs)
                   :union? (= 'Union (first k))}
-            it' (fset it :attrs (vec (remove #(derive-attr? (attr-name %)) attrs)))
+            it' (fset it :attrs (vec (remove #(derive-attr? (derive-attr-name %)) attrs)))
             spans (into {} (derive-names attrs true))
             derived (vec (mapcat (fn [trait]
                                    (let [tsp (get spans trait)
@@ -463,7 +482,9 @@
                                              (when (vector? tsp) (swap! *mark-crates* assoc [:dspan m] (vec (take 4 tsp)))))
                                          aspans (atom [])
                                          text (binding [*assert-spans* aspans] (derive-text trait info frags))]
-                                     (map (comp (fn [d] (impl-bounds d gens))
+                                     ;; (queue 600, slice 17: each derived item knows its trait, for expand-item's second wave)
+                                     (map (comp (fn [d] (if (instance? arbace.lang.IObj d) (vary-meta d assoc :derive-trait trait) d))
+                                                (fn [d] (impl-bounds d gens))
                                                 (fn [d] (let [cs (set (map :name (filter #(= :const (:k %)) gparams)))] (if (seq cs) (const-args cs d) d)))
                                                 ;; the impl's span is the derive's path's, at the expansion's context
                                                 (fn [d] (if (vector? tsp) (fset d :span (conj (vec (take 4 tsp)) m)) d))
@@ -499,7 +520,14 @@
 (defn- cfg-pred
   "A cfg predicate from items: [CfgEntry-form value rest-items]"
   [items]
-  (let [[a b c & r] items
+  (let [;; queue 600 (rust-host-1203b): a predicate substituted through a fragment (`#[cfg($e)]`, `$e:expr` or `$m:meta`, in
+        ;; its invisible group) is read through the group, as rustc_attr_parsing's MetaItemParser unwraps an invisible
+        ;; delimiter of a metavariable (macros/cfg-expr.rs: `foo!(any(true, unix, target_pointer_width = "64"), baz)`)
+        items (let [f (first items)]
+                (if (and (map? f) (#{:expr :expr_2021 :meta :path :literal} (:frag f)) (seq (:items f)))
+                  (into (vec (:items f)) (rest items))
+                  items))
+        [a b c & r] items
         nm (tsym a)
         ;; a list's span is its parenthesized group's; a name's or name = value's its tokens'
         foreign-span (fn [_] (if (:g b) (items-span [b]) (items-span (take (if (punct-item? b :Eq) 3 1) items))))]
@@ -557,9 +585,17 @@
                     (if v (recur (rest as) (conj out (trace-attr 'CfgTrace e a))) nil))
             "cfg_attr" (let [items (attr-items a)
                              [e v r] (cfg-pred items)
-                             r (if (punct-item? (first r) :Comma) (rest r) r)]
-                         (recur (rest as) (cond-> (conj out (trace-attr 'CfgAttrTrace e a))
-                                            v (into (map #(attr-from-items % a) (split-commas (vec r)))))))
+                             r (if (punct-item? (first r) :Comma) (rest r) r)
+                             parts (when v (split-commas (vec r)))
+                             ;; queue 600 H5: an expanded `cfg(PRED)` (`#[cfg_attr(true, cfg(false))]`, cfg/true-false.rs)
+                             ;; configures the item as a written one does (process_cfg_attr, then the cfg in its place)
+                             cfgs (for [p parts :when (and (= "cfg" (tsym (first p))) (:g (second p)))] [p (cfg-pred (:kids (second p)))])]
+                         (if (some #(not (second (second %))) cfgs)
+                           nil
+                           (recur (rest as) (cond-> (conj out (trace-attr 'CfgAttrTrace e a))
+                                              v (into (for [p parts] (if-let [[_ [ce]] (some #(when (identical? p (first %)) %) cfgs)]
+                                                                       (trace-attr 'CfgTrace ce a)
+                                                                       (attr-from-items p a))))))))
             (recur (rest as) (conj out a)))
           (fset it :attrs out))))))
 

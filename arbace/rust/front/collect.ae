@@ -703,7 +703,11 @@
       "self" (walk-written [:local module] more)
       "super" (walk-written [:local (or (module-parent module) 0)] more)
       ("std" "core" "alloc") (when-let [p (std-path-def names)] [:ext p])
-      (walk-written (lookup-name f module true) more)))))
+      ;; queue 600 (C6): a dependency crate of the extern prelude (std's gimli's fn-local `use addr2line::{LookupContinuation,
+      ;; LookupResult};`, the trait in scope for `continuation.resume(..)`), its names among std's when the module has none
+      (or (walk-written (lookup-name f module true) more)
+          (when (and (seq more) (contains? (get resolve/crate-deps (resolve/crate-root)) f))
+            (when-let [p (std-path-def names)] [:ext p])))))))
 
 (defn lookup-name
   "An unresolved name in a module (an expansion's path, whose resolution the oracle's data omits): the module's items,
@@ -834,7 +838,10 @@
                 names (if (= "$crate" (first names)) (assoc names 0 (or (:krate path) file-crate "core")) names)]
             (cond
               (and (> (count names) 1) (#{"std" "core" "alloc"} (first names)) (std-path-def names))
-              (let [p (std-path-def names)] [:ext p (ext-kind p)])
+              (let [p (std-path-def names)]
+                ;; queue 600c: core's own definition written through a macro's `$crate` (const_error!'s
+                ;; `$crate::io::Error`, a derive's `$crate::fmt::Formatter` in core): the local definition, as the def branch's
+                (if-let [[lid lk] (local-of-ext p)] [:local lid lk] [:ext p (ext-kind p)]))
               ;; the crate's own macro's $crate
               (and (= "$crate" (:ident (first segs))) (nil? (:krate path)) (nil? file-crate) (resolve-written (assoc names 0 "crate") *module*))
               (let [r (resolve-written (assoc names 0 "crate") *module*)]
@@ -865,7 +872,11 @@
                           (when-not (or (:lang path) (scope-param (first names))) (lookup-name (first names) (or *body* *module*) true))
                           (resolve-written names *module*))
                         (catch Throwable _ nil))]
-            (cond (= :local (first r2)) [:local (second r2) (:kind (def-of (second r2)))]
+            (cond ;; queue 600 H4: `Self` in an ADT's definition, which the resolver leaves an error (struct-bounds.rs's
+                  ;; `struct StSelf<T> where Self: Tr1<..> { f2: <<Self as Tr1>::As1 as Tr2>::As2 }`): Res::SelfTyAlias, the ADT
+                  ;; at its own parameters (self-of)
+                  (and (= ["Self"] names) (vector? *self-ty*) (= :adt (first *self-ty*))) [:self-alias]
+                  (= :local (first r2)) [:local (second r2) (:kind (def-of (second r2)))]
                   (and (= :ext (first r2)) (string? (second r2))) [:ext (second r2) (ext-kind (second r2))]
                   :else [:unresolved (str r)]))
       [:unresolved (str r)])))
@@ -898,7 +909,21 @@
 ;; (572-1 (a))
 (def ^:dynamic *int-bitops* true)
 
-(defn- eval-int-expr
+;; queue 600c (C6, core): a byte string literal's length, through a path to the crate's constant (fmt::num's DIG_TAB), or nil
+(defn- byte-str-len [x]
+  (case (:kind x)
+    :lit (let [l (:lit x) sym (str (:symbol l))]
+           (when (and (= "ByteStr" (str (:lit-kind l))) (not (str/includes? sym "\\")))
+             (if (:bytes l) (count (:bytes l)) (count (.getBytes sym "UTF-8")))))
+    (:paren :group) (some-> (:expr x) byte-str-len)
+    :path (when (< (long *const-depth*) 16)
+            (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
+              (when (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
+                (binding [*const-depth* (inc (long *const-depth*))]
+                  (some-> (:expr (:node (def-of (second r)))) byte-str-len)))))
+    nil))
+
+(defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
   [x]
@@ -911,7 +936,7 @@
                  (re-matches #"0o[0-7]+" t) (bigint (java.math.BigInteger. (subs t 2) 8))
                  (re-matches #"0b[01]+" t) (bigint (java.math.BigInteger. (subs t 2) 2))
                  :else nil))
-    :block (when (empty? (:stmts (:block x))) (some-> (:expr (:block x)) eval-int-expr))
+    :block (when (empty? (:stmts (:block x))) (some-> (:expr (:block x)) eval-int*))
     ;; RF13c: `size_of::<T>()` of a thin pointer, a unit or a primitive (TypeId's `16 / size_of::<*const ()>()`): its
     ;; layout's size on the target (x86_64: 8-byte pointers)
     :call (when (empty? (:args x))
@@ -934,9 +959,10 @@
                                 (and (#{:ptr :ref} (:kind t)) (thin? (:ty (:mt t)))) 8
                                 :else nil)
                           bigint)))))
-    :binary (let [a (eval-int-expr (:lhs x)) b (eval-int-expr (:rhs x))]
+    :binary (let [a (eval-int* (:lhs x)) b (eval-int* (:rhs x))]
               (when (and a b)
-                (case (:op x) "+" (+ a b) "-" (when (>= a b) (- a b)) "*" (* a b)
+                ;; (queue 600c: a difference may be negative inside the expression, eval-int-expr refusing a negative value)
+                (case (:op x) "+" (+ a b) "-" (- a b) "*" (* a b)
                       "/" (when (pos? b) (quot a b)) "%" (when (pos? b) (rem a b))
                       "<<" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftLeft (biginteger a) (int b))))
                       ">>" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftRight (biginteger a) (int b))))
@@ -944,16 +970,39 @@
                       "|" (when *int-bitops* (bigint (.or (biginteger a) (biginteger b))))
                       "^" (when *int-bitops* (bigint (.xor (biginteger a) (biginteger b))))
                       nil)))
-    (:paren :group) (some-> (:expr x) eval-int-expr)
+    (:paren :group) (some-> (:expr x) eval-int*)
+    ;; queue 600g (slice 21g): an `if` on a boolean literal, a `cfg!(..)` expanded (sys/io/error/unix.rs' error_string,
+    ;; `const TMPBUF_SZ: usize = if cfg!(target_os = "wasi") { 1024 } else { 128 }` in `[0 as c_char; TMPBUF_SZ]`): the branch
+    ;; it takes
+    :if (let [c (loop [c (:cond x)] (if (#{:paren :group :drop-temps} (:kind c)) (recur (:expr c)) c))
+              b (when (= :lit (:kind c)) (get {"true" true "false" false} (str (or (:symbol (:lit c)) (:text (:lit c)) (:lit c)))))]
+          (cond (true? b) (some-> (:then x) eval-int*)
+                (false? b) (some-> (:else x) eval-int*)
+                :else nil))
+    ;; queue 600c (C6, core): a negation (dec2flt::table's `SMALLEST_POWER_OF_FIVE: i32 = -342` in
+    ;; `N_POWERS_OF_FIVE: usize = (LARGEST_POWER_OF_FIVE - SMALLEST_POWER_OF_FIVE + 1) as usize`, POWER_OF_FIVE_128's length)
+    :unary (when (= "-" (:op x)) (some-> (eval-int* (:expr x)) -))
     ;; C4 (2026-11-22): num_buffer's `$signed::MAX.ilog10() as usize + 2` (the helper's Buf `[MaybeUninit<u8>; 20]` for isize):
     ;; a cast to an integer type of a non-negative value, `.ilog10()` of a positive one, and an integer type's MAX and MIN
-    :cast (let [v (eval-int-expr (:expr x)) t (:ty x)]
+    :cast (let [v (eval-int* (:expr x)) t (:ty x)]
             (when (and v (not (neg? v)) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
                        (re-matches #"[iu](8|16|32|64|128|size)" (str (:ident (first (:segs (:path t)))))))
               v))
-    :method (when (and (= "ilog10" (str (:ident (:seg x)))) (empty? (:args x)))
-              (when-let [v (eval-int-expr (:receiver x))]
-                (when (pos? v) (bigint (dec (count (str (biginteger v))))))))
+    :method (let [m (str (:ident (:seg x)))]
+              (cond
+                (and (= "ilog10" m) (empty? (:args x)))
+                (when-let [v (eval-int* (:receiver x))]
+                  (when (pos? v) (bigint (dec (count (str (biginteger v)))))))
+                ;; queue 600c (C6, core): fmt::num's `const MAX_DIG_N: usize = $Unsigned::MAX.ilog(BASE) as usize + 1` with
+                ;; `const BASE: $Unsigned = DIG_TAB.len() as $Unsigned` and `const DIG_TAB: &[u8] = b"0123456789abcdef"`: ilog
+                ;; and ilog2 of a positive value, the length of a byte string constant
+                (and (#{"ilog" "ilog2"} m) (= (if (= "ilog" m) 1 0) (count (:args x))))
+                (let [v (eval-int* (:receiver x)) b (if (= "ilog" m) (eval-int* (first (:args x))) 2N)]
+                  (when (and v b (pos? v) (>= b 2))
+                    (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
+                (and (= "len" m) (empty? (:args x)))
+                (some-> (byte-str-len (:receiver x)) bigint)
+                :else nil))
     ;; round 52: a path to a constant of the crate, its own expression's value (btree's `[MaybeUninit<K>; CAPACITY]`,
     ;; `CAPACITY = 2 * B - 1`, `B = 6`: rustc's type_of writes the length evaluated, 11)
     :path (or
@@ -964,17 +1013,45 @@
                (let [t (str (:ident (first segs))) n (if (str/ends-with? t "size") 64 (parse-long (subs t 1)))
                      signed? (str/starts-with? t "i") m (reduce * 1N (repeat (if signed? (dec n) n) 2N))]
                  (if (= "MAX" (str (:ident (second segs)))) (dec m) (if signed? (- m) 0N)))))
+          ;; queue 600c (C6, core): `Self::MAX_DIGITS` (decimal_seq's `[u8; Self::MAX_DIGITS]`), `char::MAX_LEN_UTF8`: an inherent
+          ;; impl's constant of the crate, when one inherent impl of the run defines a constant of that name (or all agree)
+          (let [segs (:segs (:path x))]
+            (when (and (= 2 (count segs)) (< (long *const-depth*) 16) (nil? (:args (first segs)))
+                       (re-matches #"Self|char|bool|[iuf](8|16|32|64|128|size)" (str (:ident (first segs)))))
+              (let [nm (str (:ident (second segs)))
+                    cands (for [d (filter #(= [:value nm] (:data %)) @*defs*)
+                                :when (str/starts-with? (str (:kind d)) "AssocConst")
+                                :let [pd (some-> (:parent d) def-of)]
+                                :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd))))]
+                            (binding [*const-depth* (inc (long *const-depth*))] (some-> (:expr (:node d)) eval-int*)))]
+                (or (when (and (seq cands) (every? some? cands) (apply = cands)) (first cands))
+                    ;; queue 600c: another module file's (the interface's native constant at `{impl#N}::NAME`, core_check's
+                    ;; native-iface: char/methods.rs' MAX_LEN_UTF8 in str/pattern.rs' `[0; char::MAX_LEN_UTF8]`)
+                    (when (and (empty? cands) (not= "Self" (str (:ident (first segs)))))
+                      (let [pn (str (:ident (first segs)))
+                            prim? (fn [st] (and (seq? st) (= 'prim (first st)) (= pn (str (second st)))))
+                            vs (for [[k c] (:consts *si*)
+                                     :when (and (integer? (:value c)) (str/ends-with? k (str "}::" nm)))
+                                     :let [im (get (:impls *si*) (path-parent k))]
+                                     :when (and im (nil? (:trait im)) (prim? (:self im)))]
+                                 (bigint (:value c)))]
+                        (when (and (seq vs) (apply = vs)) (first vs))))))))
           (when (< (long *const-depth*) 16)
             (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
               (cond (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
                     (binding [*const-depth* (inc (long *const-depth*))]
-                      (some-> (:expr (:node (def-of (second r)))) eval-int-expr))
+                      (some-> (:expr (:node (def-of (second r)))) eval-int*))
                     ;; queue 542 (round 10): a constant of another module file of a dependency's pass (libc's
                     ;; `crate::__SIZEOF_PTHREAD_MUTEX_T`, b64/mod.rs's `40`, in linux/mod.rs's `pthread_mutex_t`): the integer
                     ;; value the pass's earlier round wrote in the interface's facts
                     (and (= :ext (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
                     (let [v (:value (get (:consts *si*) (second r)))] (when (integer? v) (bigint v)))))))
     nil))
+
+(defn- eval-int-expr
+  "eval-int*'s value when it is not negative (a length, a count, an unsigned constant), else nil"
+  [x]
+  (let [v (eval-int* x)] (when (and v (not (neg? v))) v)))
 
 (defn const-int-value
   "RF13e: a constant's integer value from its expression of literals (eval-int-expr), or nil"
@@ -1009,6 +1086,10 @@
          (not (and (= :path (:kind x)) (= 1 (count (:segs (:path x)))) (scope-param (:ident (first (:segs (:path x)))))))
          (eval-int-expr x))
     [:cval (str (eval-int-expr x))]
+    ;; queue 600c (C6, core): a hexadecimal, octal or binary literal its value (decimal_seq's `[u8; 0x051C]`: rustc's evaluated
+    ;; length; mono's v0 and layouts read the digits)
+    (and (map? x) (= :lit (:kind x)) (re-find #"^0[xob]" (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x)))) (eval-int-expr x))
+    [:cval (str (eval-int-expr x))]
     (and (map? x) (= :lit (:kind x))) (let [l (:lit x)] [:cval (str (or (:symbol l) (:text l) l))])
     (and (map? x) (= :path (:kind x))) (let [nm (:ident (peek (:segs (:path x))))]
                                          (if-let [p (and (= 1 (count (:segs (:path x)))) (scope-param nm))]
@@ -1016,6 +1097,16 @@
                                            [:cexpr (or (snippet (:span x)) (str/join "::" (map :ident (:segs (:path x)))))]))
     (and (map? x) (= :block (:kind x)) (nil? (seq (:stmts (:block x))))) (lower-const-arg (:expr (:block x)))
     :else [:cexpr (or (snippet (:span x)) (str "{const " (:kind x) "}"))]))
+
+(declare res-def)
+
+(defn- const-path-arg?
+  "queue 600 (C6): a generic argument written as a type path that names a constant (`Lru<(usize, Mapping), MAPPINGS_CACHE_SIZE>`
+  in std's gimli Cache, Lru's generics not known yet in an interface pass's first round): a const argument"
+  [t]
+  (and (map? t) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
+       (let [r (try (res-def (:path t)) (catch Throwable _ nil))]
+         (and (#{:local :ext} (first r)) (str/starts-with? (str (nth r 2 nil)) "Const")))))
 
 (defn- lower-generic-args
   "lower_generic_args_of_path: the arguments of DEF's own parameters (with SELF-TY for a trait's Self), elided
@@ -1039,7 +1130,8 @@
       ;; (queue 512: a trait ref's self type first, its Self parameter's argument)
       (into (cond-> (vec (or parent-args [])) self-ty (conj self-ty))
             (concat (map #(lower-region (:lifetime %)) lts)
-                    (map #(cond (:ty %) (lower-ty (:ty %)) (:const %) (lower-const-arg (:const %)) :else [:err "arg"]) others)))
+                    (map #(cond (const-path-arg? (:ty %)) (lower-const-arg {:kind :path :path (:path (:ty %))})
+                                (:ty %) (lower-ty (:ty %)) (:const %) (lower-const-arg (:const %)) :else [:err "arg"]) others)))
     (loop [ps params lts lts others others args (vec (or parent-args []))]
       (if-let [p (first ps)]
         (cond
@@ -1792,6 +1884,9 @@
       (let [d (def-of id)]
         (cond (str/starts-with? (str (:kind d)) "Impl") (first (impl-header id))
               (= "Trait" (:kind d)) [:param 0 "Self"]
+              ;; queue 600 H4: in a struct's, enum's or union's definition, the ADT at its own parameters (Res::SelfTyAlias:
+              ;; struct-bounds.rs's `struct StSelf<T> where Self: Tr1<..> { f2: <<Self as Tr1>::As1 as Tr2>::As2 }`)
+              (#{"Struct" "Enum" "Union"} (:kind d)) [:adt id (identity-args (generics-of id))]
               (or (:module d) (= :crate (first (:data d)))) nil
               :else (recur (:parent d)))))))
 
@@ -2102,10 +2197,19 @@
 
 (defn- assoc-item-ty [id] [:proj id (identity-args (generics-of id))])
 
+(declare item-bounds)
+
+(defn opaque-bounds-raw
+  "queue 600 (C6): an opaque type's item bounds (opaque_type_bounds) with its self type the placeholder `[:param -2 \"impl\"]`,
+  as the interface writes them (:opaques): another module's or crate's `[:ext-opaque PATH ARGS]` takes them back"
+  [id]
+  (item-bounds id true))
+
 (defn item-bounds
   "explicit_item_bounds: an associated type's bounds (associated_type_bounds: the written ones, the implicit Sized, then
-  the trait's where clauses on it) or an opaque type's (opaque_type_bounds), with the item itself as the self type"
-  [id]
+  the trait's where clauses on it) or an opaque type's (opaque_type_bounds), with the item itself as the self type (RAW: an
+  opaque type's with the placeholder self, opaque-bounds-raw)"
+  [id & [raw]]
   (let [d (def-of id) n (:node d)]
     (in-def id
       (binding [*elided* :erased]
@@ -2113,7 +2217,7 @@
           (let [self [:param -2 "impl"]
                 cs (into (implicit-sizedness self (:bounds n) false) (lower-bounds self (:bounds n)))
                 opaque [:opaque cs id (identity-args (generics-of (:parent d)))]]
-            (mapv #(subst-param % self opaque) cs))
+            (if raw cs (mapv #(subst-param % self opaque) cs)))
           (let [item-ty (assoc-item-ty id)
                 own (into (implicit-sizedness item-ty (:bounds n) false) (lower-bounds item-ty (:bounds n)))
                 trait-cs (raw-explicit-clauses (:parent d))]

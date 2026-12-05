@@ -1235,3 +1235,469 @@ The user chose RIND11 (a): the pinned toolchain held outside apk.
   `ARBACE_RUSTC_HOME` elsewhere (exit 0); `bin/repr-rust helper` built against the pinned rustc-dev (18 s, 0.7 GB; `RUNPATH` the
   tree's `usr/lib`, the driver and libLLVM 23.1.3 from it); `bin/repr-rust test --samples` passed (1 min 14 s, 0.6 GB); `bin/gate
   --pins`: rust's pin held (the haskell and oracle-packs pins fail as before, unrelated).
+
+## C3 on the main host: no mono fact from the record for the six (2026-11-30, branch `rust-host-1129`)
+
+The Mac's coordinator offered the host part 1 of queue 600's answer (2026-11-29 20:10 UTC): C3 of 542/558, no mono fact from the
+record, measured by rsi-build's batch.log. Base `mac/600-rust-l2-whole-closure` f74bd303c, worktree `.tmp/worktrees/rust-host-1129`.
+
+**Where C3 stood.** The task's list (core's macro-made atomic and accumulate methods, locs, hashbrown's identity before round 2,
+RFP48/RFP49's rest, try_process's bounds, opaque returns) is 542's of 2026-11-23: 558 (462 -> 9) and 565 (9 -> 0, the Mac's rsi20)
+made them native. The host's last measure (rust-l1-1124, 2026-11-24; `test/rust/eval-inputs-linux-amd64.edn`) had C3 own on five,
+vectors taking 16 facts from the record: 8 callees and 8 fn-symbols, all `core::core_simd::swizzle::{impl#1}::resize::<N>` (for
+`Mask<i8, 16>` and `Mask<i32, 4>`, called by `Mask::to_bitmask`, core_simd/masks.rs:314), "attributes are not in core's sources
+(a macro-made item)".
+
+**Cause.** `Mask::resize` is hand-written (core_simd/swizzle.rs:642), not macro-made. mono's `ext-attrs` finds an impl's method in
+the sources by its index among the file's impls when the impl's header names (`src-header-names`: each path's last segment, so
+`Mask<T, N>` gives Mask, T, N) equal the interface's (`si-header-names`); the latter counted a type parameter `(param I "T")` but
+not a const parameter `(cparam I "N")` (#{"Mask" "T"}), so no impl with a const parameter in its header ever fit, and its method
+fell to RF13's once-named fallback, which fails for a name two impls of the file share (Simd's and Mask's `resize`). The Mac's
+rsi20 had 0 because its core-attrs cache (`*macro-attrs*`) happened to hold the path.
+
+**Fix** (5c3269c07, mono.ae `si-header-names`): a const parameter's name counts as a type parameter's. Over std-iface-native's
+1,515 methods of `core`/`alloc`/`std` impls with a const parameter in their header, ext-attrs knows 228 before and 396 after; the
+168 that changed were all unknown before (no known answer moved; the most in core_simd's swizzle, masks and cmp, core::array, slice
+iterators). 1,119 stay unknown (macro-made impls and the like); none is called by the six.
+
+**Measure** (rsi-build at this head, `RF_FACT_TRACE=1 RF_NATIVE_IFACE=1 RF_NATIVE_NAMES=np5 RF_EXTRA_IFACE=core whole pass:core
+native-iface:hashbrown:libc:unwind RF_DROP_GLUE=1 RF11_BATCH=1 rsi-build --native-core`, under the big lock; vectors 41 min, the
+five 68 min, peak 3.6 GB): `fact-refused` lines **16 -> 0** (vectors 0, intrinsics 0, panics 0, std 0, threads 0, unwind 0); every
+`build-run: NAME: facts native` count full (vectors callees 1611/1611, fn-symbols 902/902; std callees 1975/1975, layouts
+4691/4691, locs 2002/2002; threads callees 1451/1451, layouts 6189/6189); 6 of 6 own in front.tsv, 0 stub calls. The case-inputs
+writer's C3 rule (`arbace.rust.check`: own when every `a/b` of the why is full) gives C3 own on all six.
+
+Inputs, made at this head on the host: the 542 caches (queue assets `542-c6-caches.tar.xz`, `542-rust-inputs.tar.xz`, paths
+rewritten) for core's whole pass, alloc's and std's passes, std's deps and np5's names; `std-iface-native` assembled from them
+(core 27,199 equal / 164 differ / 135 missing, rust-l1's figures; alloc and std all equal); the exports re-made: `core-export --rsi`
+(511 bodies, 16 min), `--rsi-outside` with 565's regex (404, 39 min), `lib-export --rsi std` (64), the two CTFE keys (2); core-attrs
+rebuilt by rsi-build (its key holds mono.ae).
+
+**The six run** (the C1-C7 table's cases): std's IR at the pin from the queue asset `542-std-sgn-ir.tar.xz` (all 120 units equal
+to test/rust/runtime/ir.sha256; the main checkout's `.tmp/rsi/std` holds the pre-re-pin 110), `bin/rsi runtime-ci` (104 units
+lowered, 0 refused; 65 min at 4 jobs), then `RSI_FRONT_DIR=<the build's six> bin/rsi check --record --front own --corpus samples`
+under the big lock (14 min): **6 of 6 pass**, the std-vs-panics control differs; test/rust/check-linux-amd64.edn unchanged. The
+case inputs (test/rust/eval-inputs-linux-amd64.edn, rewritten by the run): C3 own on all six (vectors' row was "the record
+rust-front-rsi's facts where mono's are refused (callees 1592/1600, fn-symbols 884/892)"); C1, C4, C5, C7 own as before; C2 still
+the pack's (133 to 1,940 of std's instances' bodies rustc's) and C6 std's IR, so 0 of 6 cases own in all seven and Rust's
+independence stays 80. `bin/crops-score --judge --strict` 0 problems, `bin/records-check` 9 pairs 0 problems. The AOT inputs
+(test/rust/aot-inputs-linux-amd64.edn) were not re-recorded (`check --aot --record` not run: targeted runs only); its vectors row
+still names the 16.
+
+What is left of C3: nothing for the six. Beyond them, 1,119 methods of const-parameter impls still have no attributes from the
+sources (macro-made impls); a case that calls one would refuse its facts again.
+
+## H1: the host's synthetic own runs (2026-12-02, branch `rust-host-1202`)
+
+Queue 600's part H1 (the Mac's coordinator, 2026-12-02 07:15 UTC): synthetic drops.rs, generics.rs and rc-refcell.rs exited 101
+when built own (the host's regression run at bf9a76302, 63 of 67). Base `600-rust-l2-whole-closure` 258e082be, worktree
+`.tmp/worktrees/rust-600r-1201`; scratch, scripts and logs in its `.tmp/h1/`.
+
+**Bisecting by unit.** `.tmp/h1/splice.py OURS.ll RUSTC.ll NAMES OUT.ll` puts rustc's definitions of the named functions (from
+the synthetic pack's x.ll) into our codegen unit, with the constants, declarations and types they need (rustc's private globals
+renamed), and `probe.sh` runs the result through `bin/rsi check --front own` (RSI_FRONT_DIR, one program); `bisect.sh` probes K
+chunks in parallel, each with every differing function rustc's but the chunk's (`llcmp.py` lists the functions whose normalized
+bodies differ). A full splice passes and the pristine x.ll passes, so the harness judges as the check does.
+
+**generics.rs** (the 600r head's IR, `.tmp/rust-front/rsi-600r-synthetic`): 414 functions differ; two rounds of 8 probes (about 6
+minutes each) leave `<[String]>::last`: its `if let [.., last] = self` is `&(*_1)[-1 of 1]` (ConstantIndex from the end), which
+our codegen wrote `getelementptr String, ptr %self, i64 -1` (the array layout's count, 0, minus 1) where rustc writes `len - 1`,
+so `peek()` read the String before the buffer (`Some("` then `end byte index 0 is out of bounds for string of length
+175921860444163`). Already fixed on the line by 600c's 644783cb0 (codegen.ae: an SSA fat pointer's length for a constant index
+from the end; merged at slice 16, not in the 600r branch that ran it). At 258e082be generics.rs passes own, with or without the
+glue below. No commit.
+
+**drops.rs and rc-refcell.rs**: the 600r analysis's "cause 2". `bin/rsi check --front own` builds by rsi-build's defaults, where
+RF_DROP_GLUE was unset and every drop of the program's own and the native library bodies was a plain branch: a `RefMut` never
+released, `RefCell already borrowed` (drops.rs:34, rc-refcell.rs:18), status 101. With RF_DROP_GLUE=1 both pass (the rsi check's
+own build, and the record's configuration: RF_NATIVE_IFACE, RF_NATIVE_NAMES, RF_EXTRA_IFACE, `--native-core`, all four pass).
+The reason it was off, unwind.rs's native-std run faulting at its second catch_unwind, was drop_glue::<dyn Any + Send> calling
+itself, fixed by rust-c6-1120's virtual drop. **Fix** (bd47a6265, build_run.ae): `drop-glue-on?`, the glue by default,
+RF_DROP_GLUE=0 off; pack-compare's `*drop-glue-at-run?*` follows it. The 600r note that the default alone "turns std.rs's wrong
+output into two undefined functions" holds for the IR: under the helper's interface std.rs's `drop_glue::<SplitWhitespace>`
+stays undecided (a `<IsWhitespace as Pattern>::Searcher` projection; RF_EXTRA_IFACE alone does not decide it, RF_NATIVE_IFACE
+does), rsi's lowering refuses the unknown global, and the check takes the pack's IR for std.rs, which passes.
+
+**errors.rs** passes own at 258e082be (600r's 2891c5fea, merged): status 0, rustc's 738 bytes, with and without the glue.
+
+**essential-known.txt** (ebf2fc423): `bin/rust-front essential` failed at the base on two summary lines alone, the passes 600c's
+6bf21c7c6 added (RemoveUninitDrops and SimplifyCfg-remove-false-edges run only for a body marked :uninit-drops, none of the
+essential programs': 0 of 0); the same with RF_DROP_GLUE=0. Re-recorded with `--record`.
+
+**Measure** (bd47a6265, `bin/rsi check --front own`, rsi-build's defaults, no RSI_FRONT_DIR; run as five checks at once, samples
+and the synthetic corpus in four `--only` parts of 17, 17, 17 and 16, RSI_JOBS=2, about 34 minutes, peak 6.4 GB a check):
+
+| | pass | own (front.tsv) | was (11-30, bf9a76302) |
+|---|---|---|---|
+| synthetic | **67 of 67** | 66 (panic-assert-eq.rs: assert_failed::<i64, i64> not collected, as at 11-30 and with RF_DROP_GLUE=0) | 63 of 67 pass, 66 own |
+| samples | **6 of 6** | 4 (std.rs: the SplitWhitespace glue above; threads.rs: a thread-local static without its symbol, as at 11-30 and with RF_DROP_GLUE=0) | 4 of 6 pass, 5 own |
+
+The four controls differ (std-vs-panics, synthetic-ints, -panic, -status). `bin/rust-front essential` passes (after ebf2fc423),
+`bin/rust-front core-essential` passes. Not run: the record (`--record`), the AOT level, the UI programs, the gate.
+
+Left: std.rs own under the plain configuration needs `needs_drop` of SplitWhitespace decided under the helper's interface (or the
+native interface by default); threads.rs's thread-local static symbol and panic-assert-eq.rs's uncollected `assert_failed` are
+older and untouched.
+
+## H2: the host's own-build gaps (2026-12-02, branch `rust-host-1202b`)
+
+Queue 600's part H2 (the Mac's coordinator, after H1): three cases that `bin/rsi check --front own` builds from the pack under
+rsi-build's defaults (the helper's std-iface.edn, no `--native-core`, the glue on since H1's bd47a6265). Base H1's 1068c4e20;
+worktree `.tmp/worktrees/rust-600r-1201`, scratch and logs in its `.tmp/h2/` (`rb.sh` one rsi-build, `probe.sh`/`probe-sym.ae` a
+mono question inside one program's build-program, `m.sh` the measure).
+
+**panic-assert-eq.rs** ("a local instance not collected", `assert_failed::<i32, i32>`). `core::panicking::assert_failed` is
+`#[inline(never)]`, so rustc takes std's instance even without share-generics (Instance::upstream_monomorphization; std's IR
+defines `_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedllECsddYV2PBJW9h_3std`, the record's callee). Mono named it the
+program's instance and nothing collected it: the program's build bound no `*upstream-defs*` (lib-unit alone did, 600e), and
+upstream-symbol tried only core and alloc with the program's crate identity left in `*local*`. Fix: 6fec04fd1 (mono.ae: for a
+program, every crate of `*crates*`, each written as its own unit writes it, the lowest StableCrateId among the exporters, as
+upstream_monomorphizations_provider; lib-unit's path unchanged) and 0599ddd17 (build_run.ae binds `RF_UPSTREAM_DEFS`; rsi-build
+makes it from the std IR the program links, RSI_STD_DIR's or the pinned build's, every define outside internal and private
+linkage, as LIB_UNIT_UPSTREAM_DEFS; `none`: off). The unit declares std's symbol and passes the check.
+
+**std.rs** (`drop_glue::<SplitWhitespace>`, an unknown global at rsi's lowering). `RF_DROP_GLUE_TRACE=1` named the assumption:
+`<MultiCharEqPattern<IsWhitespace> as Pattern>::Searcher` (CharPredicateSearcher's field) did not normalize, so needs_drop took
+it as needing drop. The helper's interface has IsWhitespace's Fn impls and Pattern's blanket impl but not core's crate-private
+`MultiCharEq` trait, its impls or `MultiCharEqSearcher`; the native interface (`std-iface-native.edn`) has them. Next came
+`drop_glue::<hash_map::Iter<u32, u32>>` (hashbrown's `map::Iter` unknown), which std/deps' hashbrown pass gives.
+
+**threads.rs** (codegen: "a thread-local static without its symbol"). The tlsref without a symbol is in std's body
+`{impl#0}::with::CONTEXT::{constant#0}::{closure#0}` (mpmc's Context::with). Its DefId path is right, but v0 of `{impl#0}` needs
+the inherent impl's self type, and the helper's interface has no `impl Context` (v0: "the type [:err]"). With the native
+interface's impl, std-static-symbol gives rustc's `_RNvNCNKNvNvMNtNtNtCsddYV2PBJW9h_3std4sync4mpmc7contextNtBa_7Context4with7CONTEXT0023___RUST_STD_INTERNAL_VAL`
+(checked against the samples pack's x.ll).
+
+Both have one cause: with-extra-iface already merged RF_EXTRA_IFACE's facts where the interface has none, but native-run called
+it only with native bodies (RF_CORE_NATIVE). That is why H1's RF_EXTRA_IFACE alone decided nothing. **Fix** c2bf65693 (build_run.ae
+and bin/rust-front): native-run merges them whenever RF_EXTRA_IFACE names files. rsi-build's default RF_EXTRA_IFACE, when unset
+and RF_NATIVE_IFACE is not 1, is `$work/std-iface-native.edn` when present, with std/deps' hashbrown, libc and unwind passes (as
+lib-unit's and the 11-29 record's), and inputs.tsv's C4 words say so (still not own). Considered: RF_NATIVE_IFACE=1 by default, a
+wider switch (the crates' identities and names too) than the missing facts; core-whole-iface.edn alone, which has MultiCharEq but
+not std's private impls. In a checkout without std-iface-native.edn nothing changes.
+
+**Not fixed: threads.rs is still the pack's.** It now gets through codegen and the lowering (tlsrefs 4/4, layouts 6,174 of 6,174),
+and stops at three of its own bodies (main, `main::{closure#0}::{closure#0}`, `main::{closure#11}`). Each takes the record's body
+because a promoted `&LOCAL` / `&NOISY` (thread_local!'s `const LOCAL: LocalKey<..>`, `(unevaluated "6" [] nil)`) is not evaluated.
+Beside it, both thread-locals' initializers are refused (tls-inits 0/2: CTFE's call of `LazyStorage::<..>::new`, which needs
+an exported body, none under the plain configuration). These are the program's constants' CTFE, not the static's symbol, so I
+stopped at the diagnosis (`RF_PROMOTED_TRACE=1`, `.tmp/h2/rb-thr3/threads/build-run.log`).
+
+**Measure** (c2bf65693, `bin/rsi check --front own`, rsi-build's defaults, no RSI_FRONT_DIR, no --record; five checks at once as
+H1's: samples, and synthetic in H1's four `--only` parts; RSI_JOBS=2, 28 to 38 minutes, peak 6.4 GB a check):
+
+| | pass | own (front.tsv) | H1 (bd47a6265) |
+|---|---|---|---|
+| synthetic | **67 of 67** | **67** | 67 of 67, own 66 (panic-assert-eq.rs) |
+| samples | **6 of 6** | **5** (threads.rs above) | 6 of 6, own 4 (std.rs, threads.rs) |
+
+The four controls differ (std-vs-panics in samples, synthetic-ints, -panic and -status each in one part).
+`bin/rust-front essential` passes (its summary equals essential-known.txt, 3 min 41 s, 2.1 GB) and `bin/rust-front
+core-essential` passes (566 equal, 1 equal-alloc-ids, its known summary, 4 min 50 s, 2.5 GB).
+Not run: the record, the AOT level, the UI programs, the gate, the record's configuration (600r-1).
+
+## H3: the UI suite's run-pass programs, own (2026-12-02, branch `rust-host-1202c`)
+
+Queue 600's part H3 (the Mac's coordinator, after H2): `bin/rsi check --front own` over the UI suite's run-pass programs
+(RR5's corpus), no `--record`, the failures by class. Base da3d73f32 (H2's 3828c05a4 merged with slice 21's 04aa75d83);
+worktree `.tmp/worktrees/rust-600r-1201`, scripts, lists and logs in its `.tmp/h3/` (`rb.sh` one rsi-build part, `c.sh` one
+check part, `front-base.tsv`, `front-probe.tsv`, `joined.tsv` each program's IR source and result).
+
+**What the corpus is here.** The UI corpus's IR pin, `test/rust/ir/ui.sha256`, holds the every-40th sample of `bin/rsi list
+--set all` (93 programs, made by `bin/rsi ir-pack --corpus ui --sample 40`): 87 run-pass, 3 run-fail, 3 run-crash. The whole
+corpus's 3,432 run-pass programs have no IR pack, no recorded run in ref-rustc-1.99.1.edn (345 UI programs) and no front
+record, so H3 is the pinned sample's 87 run-pass programs; 76 of them have no compile flags (rsi's front kind takes none).
+
+**What the run needed first** (none of it on the host before; nothing committed):
+- the UI sources (`bin/repr-rust corpus fetch rustc-1.99.1-ui`, 28 s);
+- the UI pack, made again by `bin/rsi ir-pack --corpus ui --sample 40` (RSI_STD_DIR the main checkout's std build, 22 s):
+  92 of 93 programs byte for byte the pin; `issue-64655-extern-rust-must-allow-unwind.rs#thin0`'s x.ll differs (a `-C lto=thin`
+  revision with compile flags, so never own); the pin was left rewritten in the worktree during the run and restored after;
+- the front records of the 76 (`bin/rust-front records make rsi` with `RF_RSI_UI=h3`, the plan file
+  `.tmp/rust-front/records/rsi-plan.uih3.tsv` written by hand with the 76 lines, since `RF_RSI_UI=N` samples `--set run`, not
+  the pin's `--set all`; `LIBRARY_PATH` naming the check's `librust_test_helpers.a`, without which the helper's link of
+  `abi-sysv64-arg-passing.rs` fails; the store `ARBACE_ORACLE_PACKS=.tmp/h3/oracle-packs` with the main store's other packs
+  linked in; 5 min): 149 members, the 73 old ones byte for byte the committed manifest's, pin and manifest restored after;
+- `bin/rsi check --front own` builds only the samples and the synthetic corpus own (`ui`: "from the packs"), but its `ir1`
+  reads `WORK/front/ui/front.tsv` when present: each check part got `front/ui` linked to the merged rsi-build output.
+
+**Two blockers at the base, in shared front-end files (stopped at the diagnosis):**
+1. `arbace/rust/front/mono.ae` `program-facts` slurps `build/*root-file*`, the program's path relative to the checkout
+   (`tests/ui/...rs`), not resolved through `RF_SRC_ROOT` as build_check.ae's `source-file` is: every UI program fails
+   "the pipeline failed (java.io.FileNotFoundException: tests/ui/layout/aggregate-lang/struct-align.rs)". Measured around it by a
+   link `tests` -> the UI sources at the worktree's root during the run (removed after).
+2. `mono.ae`'s `local-crate` names the crate by the record's name, which for a UI program is `ui-tests%ui%...` (rfr_name): the
+   program's symbols carry `ui_tests%ui%layout%aggregate_lang%struct_align` where rustc's crate is `struct_align`, and rsi's
+   lowering refuses them ("unknown global _RINv...lang_start...46ui_tests%ui%layout%aggregate_lang%struct_align"). At the base,
+   with the link: **0 of 76 own**; 64 refused at the lowering by this, 7 by codegen, 5 failed in the pipeline (one of them
+   a race of mine on `.tmp/rust-front/records/front`, which every rsi-build rebuilds: parallel parts must start apart).
+
+**The probe**: `local-crate` taking the stem after the last `%` for a `ui-` name (`.tmp/h3/probe-crate-name.diff`, one line, not
+committed, reverted after), rsi-build again over the 76, then the check with its codegen units.
+
+| | programs | own | pass | fail |
+|---|---:|---:|---:|---:|
+| run-pass, no flags | 76 | **52** | 65 (52 own, 13 pack) | 11 (all pack) |
+| run-pass, compile flags (pack by plan) | 11 | 0 | 7 | 4 |
+| **total** | **87** | **52** | **72** | **15** |
+
+Every own program passes. The 24 of the 76 not own (rsi-build's front.tsv), with one example each:
+
+| class (stage) | n | example: first error | input |
+|---|---:|---|---|
+| a body of the program's taken from the record (mono/codegen facts) | 12 | `unsized-locals/box-fnonce.rs`: main, "a cast [&String -> &str]"; also static values (`:index`, `:call`), "no callee for" (`<isize as Clone>::clone`, `<Foo<_> as Default>::default`), a path (`libc::close`, `Error::new`), "a variable", a promoted aggregate | C1, C3 |
+| codegen refused | 7 | `coroutine/resume-live-across-yield.rs`: "Zero length BigInteger" at a coroutine aggregate (2); `traits/trait-upcasting/correct-supertrait-substitution.rs`: PointerCoercion(Unsize, AsCast); va_arg; "no layout for {?}"; "store of a memory aggregate from a value"; unevaluated `std::u16::MAX` | C1 |
+| the pipeline failed | 5 | `macros/cfg-expr.rs`: "expand: no macro BAR"; `supertrait-shadowing/assoc-const.rs`: promoted unevaluated `<u32 as A>::CONST`; `async-drop-box.rs`: "no body for block_on::<()>"; `abi-sysv64-arg-passing.rs`: "no body for {}"; `cfg/true-false.rs`: "Don't know how to create ISeq from: Symbol" | C1 |
+
+The check's 15 failures are all programs that ran on the pack's IR:
+
+| class (stage: the run on ci) | n | example | input |
+|---|---:|---|---|
+| unclassed: the pack's x.ll calls a std/alloc/core instance that std's lowered library keeps `internal` | 13 (9 no flags, 4 flags) | `unsized-locals/box-fnonce.rs`: status 139, `cirun: fault: undefined function _RINvMNtCsl10jNU3mE6R_4core6optionINtB3_6OptionINtNtNtB5_3ptr8non_null7NonNullhEE5ok_or...5alloc` (alloc's cgu.2 defines it `internal`) | pack leg (C1 not own; C6) |
+| known `:ci-param-width` | 1 | `abi/abi-sysv64-arg-passing.rs`: rust_int8_to_int32(-1) gives 255 | — (ci) |
+| known `:c-variadic` | 1 | `c-variadic/valid.rs`: lowering refused | — |
+
+C5: 84 of the 87 allocator shims Arbace's own (shims.tsv). C2, C4, C6 as rsi-build's defaults (the helper's std-iface with the
+native interface's extra facts, the pinned std's lowered library). The 13 undefined functions are the pack path's, rustc's IR of
+the program meeting the lowered std; no own program meets them.
+
+**Measure**: rsi-build at the base 15 min, the probe 10 min (eight parts, `RF11_BATCH` 6, peak 2.8 GB a part), each after
+`bin/rust-front core-attrs` rebuilt alone (about 30 min, 2.2 GB: its key holds mono.ae and the records' front dir, so the base and the
+probe each rebuilt it; its content equal to H2's); the check four `--only` parts at once, `RSI_JOBS=2`, 2 to 6 minutes, peak
+5.1 GB. Not run: the whole corpus (no pack, no ref, no records), run-fail and run-crash, `--record`, the AOT level, the gate.
+
+## H4: the UI programs' two mono.ae blockers and the record-body class (2026-12-02, branch `rust-host-1202c`)
+
+Queue 600's part H4 (the Mac's coordinator, after H3): H3's two blockers fixed, then the largest of the 24 not-own classes, "a
+body taken from the record" (12), each cause diagnosed and fixed where it is the front end's own, stopped at the diagnosis where it
+reaches std's or core's export; measured once over the 76 as H3, no `--record`. Base H3's 3763bc8a9; worktree
+`.tmp/worktrees/rust-600r-1201`, scripts, lists and logs in its `.tmp/h4/` (`pr.sh` a diagnosis probe, rsi-build of named UI
+programs with `BUILD_TRACE=1` and `RF_CORE_ATTRS=none`; `ca.sh` core-attrs alone; `rb.sh`, `c.sh` H3's; `m.sh` H2's measure;
+`launch-*.sh` the run's order). H3's private store and pack reused: the rsi records' pin and manifest rewritten to H3's pack
+(`463e7734...`, remade byte for byte from `.tmp/rust-front/records/make` by `oracle_make`) and the UI IR pin to the remade
+pack's during the runs, both restored after.
+
+**The blockers** (mono.ae, one commit each):
+1. e1fb8ceee: `root-source`, the root file's text through RF_SRC_ROOT when `build/*root-file*` (a UI program's
+   `tests/ui/...rs`) does not exist from the checkout, as build_check.ae's `source-file` resolves it; program-facts and
+   derive-item? read it. No `tests` link.
+2. c8d7df392: `program-crate-name`, a UI program's crate the stem after the last `%` of its rfr_name (a revision's `.rs%REV`
+   cut), `-` made `_`; the records hold no crate field, and over the 76 records the rule equals the crate every `DefId(0:..)`
+   prints. c1514738a (build_run.ae) takes it for the crate tokens of the ctor shims and of emit-and-lower's checks, which wrote
+   `ui_tests%ui%...` and so found no token: "a local instance not collected" passed silently for UI programs (H3's probe).
+
+**The record-body class** (H3: 12 programs, one body each taken from the record; probes `.tmp/h4/pr-a` to `pr-g`):
+
+| program | the record's body, why | cause | done |
+|---|---|---|---|
+| unsized-locals/box-fnonce.rs | main, "a cast [&String -> &str]" | typeck's check-casts! tried the coercion only for a list of shapes; rustc's check_cast tries it for every cast (try_coercion_cast): `&call_it(..) as &str` is a deref coercion | fixed, typeck.ae (97e8d8b11): every `&`/`&mut` to `&` cast coerced |
+| thread-local/thread-local-static-reference-70673.rs | main, "a cast [&&u8 -> &dyn Debug]" (dbg!'s `&&tmp as &dyn Debug`) | the same | fixed (97e8d8b11): main is ours; the program stays the pack's for another cause, below |
+| self/arbitrary_self_types_unsized_struct.rs | main, "a cast [Rc<Foo<[u8; 3]>> -> Rc<Foo<[u8]>>]" | coerce!'s CoerceUnsized knew Box/Rc/Arc of `[T; N]` and of a trait object, not of a struct whose tail unsizes | fixed (97e8d8b11): struct-tail-unsize; codegen's unsize-array-len already reads the tail |
+| array-slice-vec/vec-tail-matching.rs | main, "a variable [14 25 14 29]" | build's binding-key put a subpatterned binding's identifier at the pattern's start, `ref tail @ ..`'s `ref`; then typeck gave the rest of an array pattern a slice type (codegen: "no layout for [Foo; 2]") | fixed, build.ae (1980694c8) and typeck.ae (97e8d8b11): the keywords skipped; the rest `[T; N - k]` |
+| consts/const-fields-and-indexing.rs | main, "a static's value :index" | static-bytes laid out literals and arrays of them only | fixed, build.ae (1980694c8): const-reduce through the crate's constants, constant indices, struct and tuple fields |
+| pattern/issue-22546.rs | main, "no callee for <Foo<_> as Default>::default" | a pattern path's written type arguments (`let Foo::<i32>(a, b) = ..`) were dropped | fixed, typeck.ae (97e8d8b11): unify-written-args! |
+| associated-type-bounds/struct-bounds.rs | main, "no callee for <(&i32, &i32) as PartialEq<(&<<_ as Tr1>::As1 ..)>>::eq" | three: a struct expression's written arguments dropped (`St4::<()> {..}`); `Self` in a struct's definition unresolved (`struct StSelf<T> where Self: ..`); the tuples' PartialEq macro-made, their attributes not in core-attrs | fixed: typeck.ae (97e8d8b11), collect.ae (168c96909), core-attrs.txt (f58b17b61: tuple.rs) |
+| expr/if-generic.rs | derived `Pair::clone`, "no callee for <isize as Clone>::clone" | core::clone::impls' impl_clone! functions macro-made, their attributes not in core-attrs | fixed, core-attrs.txt (f58b17b61: clone.rs; result.rs beside it for the same refusal elsewhere) |
+| threads-sendsync/task-comm-16.rs | test_tag, "promoted: an aggregate adt" | eval-promoted took a variant aggregate for one only when `Type::Variant` is capitalized (`t::tag3(10, 11, 'A')`); then its ctor shims (`SendTimeoutError::<R>::Disconnected`) were declared, not built, the instantiating crate a v0 back reference | fixed, build_run.ae (7fd6c6e11): variant-agg?, the crate token anywhere in the symbol |
+| liveness/var-defined-after-early-return.rs | bar, "a path [nil [Error new]]" | `Error::new` is alloc's incoherent `impl io::Error` (rustc_allow_incoherent_impl) of core's Error; the helper's std-iface.edn lacks it, std-iface-native.edn has it, but RF_EXTRA_IFACE's impls were merged after typeck and only trait impls were indexed | fixed, build_run.ae (7fd6c6e11) with build_check.ae's *before-bodies* (7dde438e4): the incoherent inherent impls indexed before the bodies are typed |
+| rfcs/rfc-1014-stdout-existential-crisis/rfc-1014.rs | close_stdout, "a path [[:unresolved (err)] [libc close]]" | `extern crate libc;` in a body (rustc_private): std-names.edn holds the names of core, alloc and std alone (no `names/mod "libc"`), libc's facts are in std/deps' libc-iface.edn (`libc::unix::close`) but not its module tree and `pub use unix::*` | diagnosis only: std's dependency's export (names) |
+| consts/const-typeid-of-rpass.rs | main, "a static's value :call" (`static ID_ISIZE: TypeId = TypeId::of::<isize>()`) | the value is rustc's type hash: the record's allocation holds two pointers into a `typeid for isize` allocation at offsets `0x6e75a319e21f158f`, `0x9b3381b6c5de68eb` (CTFE's `type_id` intrinsic, tcx.type_id_hash's StableHasher) | diagnosis only: core's intrinsic, rustc's hashing |
+
+So 10 of the 12 leave the class; 8 build own (box-fnonce, arbitrary_self_types_unsized_struct, vec-tail-matching,
+const-fields-and-indexing, issue-22546, struct-bounds, if-generic, task-comm-16); two reach the next class, "a local instance not
+collected": var-defined-after-early-return.rs's `Option::<&u8>::unwrap` (foo's `it.next().unwrap()`: core's generic instance, the
+record holds none since rustc's foo is never reached through bar's early return; core's body would have to be native, the C3/C6
+line's `--native-core`) and thread-local-static-reference-70673.rs's `Arguments::new::<163, 1>` where rustc's is `<82, 1>`: our
+`file!()` expands to the canonical absolute path (expand.ae's builtin), rustc's to the path as given (`tests/ui/...rs`, as every
+record's `loc` too), so dbg!'s inlined template is longer and its instance is not the record's (the front end's own, expand.ae;
+not fixed here: expand.ae is in core-attrs' key, and the class is not this part's).
+
+**Visible since the crate token** (c1514738a): emit-and-lower's "a local instance not collected" now runs for UI programs.
+match-range-infer.rs, own in H3, declares `Arguments::from_str` (a crate-local instance) and does not define it: the program is
+2015's, where std's `panic!("..")` is `panic_2015!`, `$crate::rt::begin_panic(msg)` (the record calls `begin_panic::<&str>`), but
+expand.ae's panic builtin always takes `panic_2021` (format_args, `Arguments::from_str`). H3's run passed it because the calls are
+on panic paths never taken. Diagnosed, not fixed (expand.ae, the edition's panic; it concerns every 2015 UI program that panics with
+a literal).
+
+**Measure** (7fd6c6e11 with the pins rewritten as above; core-attrs rebuilt alone first, 23 min 37 s, 2.3 GB, 10,399 functions;
+rsi-build in H3's eight parts, four at a time 30 s apart, 1.5 to 11 minutes each, peak 2.8 GB; the check in H3's four `--only` parts,
+two at a time, `RSI_JOBS=2`, 1.8 to 6.5 minutes, peak 5.1 GB; no `--record`):
+
+| | H3 (probe, not committed) | H4 |
+|---|---:|---:|
+| the 76: built own | 52 | **59** |
+| the 76: pass | 65 (52 own, 13 pack) | **67** (58 own, 9 pack) |
+| the 11 with compile flags: pass | 7 | 7 |
+| the 87: pass | 72 | **74** |
+
+Of the check's 13 failures (H3's 13 less box-fnonce.rs, arbitrary_self_types_unsized_struct.rs and task-comm-16.rs, which now pass
+own, plus if-generic.rs): 11 unclassed, 2 known (`:ci-param-width` abi-sysv64-arg-passing.rs, `:c-variadic` valid.rs). The 11 are
+H3's class, an undefined function at the run on ci, a std/alloc/core instance that neither the unit nor std's lowered library
+defines: 10 run the pack's IR (6 without flags, 4 with), and if-generic.rs is own: `<isize as Clone>::clone`
+(`core::clone::impls::{impl#22}`, `#[inline(always)]` by the new core-attrs) is called by our derived clone, declared without the
+crate's token (a non-generic core function), not in the record (no body or symbol of it there: H3's record had the derived clone
+itself) and not exported by the lowered std: the C6 line's native core bodies.
+
+The 17 of the 76 not own, by class (rsi-build's front.tsv), one example each:
+
+| class | n | example |
+|---|---:|---|
+| codegen refused | 7 | `coroutine/addassign-yield.rs`: "Zero length BigInteger" at a coroutine aggregate (2); `correct-supertrait-substitution.rs`: PointerCoercion(Unsize, AsCast) of a trait upcast; va_arg; "no layout for {?}"; a memory aggregate's store; unevaluated `std::u16::MAX` (H3's seven) |
+| the pipeline failed | 5 | H3's five: `macros/cfg-expr.rs` "expand: no macro BAR", `supertrait-shadowing/assoc-const.rs` a promoted `<u32 as A>::CONST`, `async-drop-box.rs` "no body for block_on::<()>", `abi-sysv64-arg-passing.rs` "no body for {}", `cfg/true-false.rs` "ISeq from: Symbol" |
+| a local instance not collected | 3 | var-defined-after-early-return.rs, thread-local-static-reference-70673.rs, match-range-infer.rs (above) |
+| a body taken from the record | 2 | rfc-1014.rs (libc's names), const-typeid-of-rpass.rs (TypeId's hash) |
+
+**samples and synthetic** (`bin/rsi check --front own --corpus samples,synthetic` as H1 and H2: samples and synthetic's four
+`--only` parts at once, `RSI_JOBS=2`, 21 to 30 minutes, peak 6.4 GB): synthetic **67 of 67, own 67**, samples **6 of 6, own 5**
+(threads.rs, as H2): H2's numbers. The controls differ (std-vs-panics, synthetic-ints, -panic, -status).
+
+Not run: `bin/rust-front essential` and `core-essential` (the front end's own judges), the record, the AOT level, the gate.
+Not done: the two record-body causes that reach std's and core's export; the two front-end causes found on the way (`file!()`'s
+path, the 2015 `panic!`, both expand.ae); the codegen and pipeline classes.
+
+## H5: if-generic's run, expand.ae's two classes and the codegen class (2026-12-02, branch `rust-host-1202c`)
+
+Queue 600's part H5 (the Mac's coordinator, after H4): H4's regression first (if-generic.rs own but failing at the run), then
+the two expand.ae classes H4 found (`file!()`'s path, the 2015 `panic!`), both before one core-attrs rebuild, then the larger of
+H4's two remaining classes, "codegen refused" (7); measured once over the 76 as H4, no `--record`. Base H4's 6b1c36984; worktree
+`.tmp/worktrees/rust-600r-1201`, scripts, lists and logs in its `.tmp/h5/` (`prn.sh` the probe, `RF_CORE_ATTRS=none
+BUILD_TRACE=1`; `cp.sh` a probe's check; `cgprobe.ae` each body of a kept `*.mono.edn` through codegen alone; `res.ae` a file
+expanded and resolved, a line's resolutions; `launch.sh` the measure's order). H3's private store and pack reused as H4 did,
+pins rewritten during the runs and restored after.
+
+**The rsi records' header.** The working tree's `test/rust/records/rust-front-rsi.tsv` (H3's pack, never committed) names
+rustc 1.100.0 in its header: `oracle_record_header` asks `rustc --version` of the PATH, where the system's 1.100.0 stood. The
+contents are 1.99.1's: the helper `.tmp/repr-rust/rsdump` links the pinned tree's `librustc_driver-61690d3e4c729118.so`
+(`tools/rsdump/RUSTC_VERSION`), and the records' core crate hash `Csl10jNU3mE6R` (StableCrateId hashes the compiler's version) is
+the 11-23 1.99.1 records'. Only the header's probe saw 1.100.0.
+
+**Task 1, if-generic.rs** (5de8b4552, build_run.ae): rustc's InstSimplify runs at -O0 on a non-generic item's MIR and turns
+`<isize as Clone>::clone(&self.a)` into `copy (*_)` (simplify_primitive_clone); ours kept the call in the derived `Pair::clone`,
+and since H4's core-attrs made core's macro-made clone impls `#[inline(always)]` neither the unit nor the lowered std defines it.
+`primitive-clone-block` factored out of `o0-inst-simplify`, applied to a program body no generic instance names. Passes own.
+
+**Task 2, expand.ae** (68452f863, with b1bc3a290 binding `*file-name*` in build_check.ae's with-program): `file!()` the path as
+rustc was given it (source_util's expand_file), not the canonical one (thread-local-static-reference-70673.rs: dbg!'s
+`Arguments::new::<163, 1>` against the record's `<82, 1>`); `panic!` and `unreachable!` by the call's edition as edition_panic.rs'
+use_panic_2021 (before 2021 std's `panic_2015`, `rt::begin_panic`, core's for `core::panic!` and a no_std crate; a std macro other
+than `debug_assert!` that transcribed the call keeps 2021), `assert!` with a message an unqualified `panic!` before 2021 (assert.rs'
+panic_path) (match-range-infer.rs). Both build own and pass. The `file!()` fix made thread-local-static-reference own but faulting
+at the run: its `#[thread_local] static A: &u8 = &42` initializer was refused ("a borrow but _0's") and declared external; fixed in
+63d9bd196 (build_run.ae's tls-init: a nested value with relocations) and de0ce8ddc (codegen.ae: the thread-local a packed struct of
+bytes and pointers to internal constants, as const_alloc_to_llvm).
+
+**Found on the way** (one commit each): 5a84ab18f (expand_derive.ae: `#[cfg_attr(true, cfg(false))]`, the cfg a cfg_attr expands
+to configures the item; cfg/true-false.rs, H4's "pipeline failed", passes own) and 4e1413478 (resolve.ae: a 2015 crate's prelude
+import is `use {{root}}::std::prelude::rust_2015::*`, looked up with `{{root}}` in the path, so a 2015 crate had no std prelude:
+`Option`, `Some`, `None`, `Vec` resolved to `(err)` and a pattern `None` became a fresh binding).
+
+**Task 3, codegen refused** (H4: 7):
+
+| program | refusal | cause | done |
+|---|---|---|---|
+| modules/primitive-type-module-deprecated-paths.rs | an unevaluated `std::u16::MAX` | std-const-value knew `<impl u16>::MAX`, not core's legacy module constants (`core::u16::MAX`, `core::f32::EPSILON`) | fixed, build_run.ae (63d9bd196) |
+| lifetimes/rvalue-lifetime-drop-timing.rs | "no layout for {?}" | check-pat had no `:box` case: `box ref _x` left `_x` an inference variable | fixed, typeck.ae (93c2f5d8c): check_pat_box, P against the Box's T, references peeled |
+| const-generics/type-dependent/issue-61936.rs | "store of a memory aggregate from a value" | `None => return None` in a 2015 crate: `None` a fresh binding (no prelude), `Option<&usize>` returned as `Option<[usize; 4]>` | fixed, resolve.ae (4e1413478) |
+| coroutine/addassign-yield.rs, resume-live-across-yield.rs | "Zero length BigInteger" at a coroutine aggregate | no StateTransform: the coroutine's layout and resume body are not built | diagnosis only (a pass of its own) |
+| traits/trait-upcasting/correct-supertrait-substitution.rs | PointerCoercion(Unsize, AsCast) | trait upcasting needs the vtable's TraitVPtr slots and codegen's upcast | diagnosis only |
+| c-variadic/valid.rs | intrinsic va_arg | the known `:c-variadic` class | not taken |
+
+The "pipeline failed" class (H4: 5): true-false.rs fixed above; cfg-expr.rs (`#[cfg($e)]` of an expr fragment: cfg-pred does not
+see through the fragment), assoc-const.rs (a promoted `<u32 as A>::CONST`, `type const` of min_generic_const_args),
+async-drop-box.rs and abi-sysv64-arg-passing.rs as H4.
+
+**Measure** (de0ce8ddc with the pins rewritten as H4; core-attrs rebuilt alone first, 31 min 10 s, 2.3 GB, 10,399 functions;
+rsi-build in H3's eight parts, four at a time 30 s apart, 1.5 to 13.5 minutes each, peak 2.8 GB; the check in H3's four `--only`
+parts, two at a time, `RSI_JOBS=2`, 1.8 to 6.6 minutes, peak 5.2 GB; no `--record`):
+
+| | H4 | H5 |
+|---|---:|---:|
+| the 76: built own | 59 | **65** |
+| the 76: pass | 67 (58 own, 9 pack) | **70** (65 own, 5 pack) |
+| the 11 with compile flags: pass | 7 | 7 |
+| the 87: pass | 74 | **77** |
+
+Every own program passes. The 10 failures (H4's 13 less if-generic.rs, rvalue-lifetime-drop-timing.rs and issue-61936.rs): 8
+unclassed, H3's class, an undefined std/core instance at the run on ci with the pack's IR (const-typeid-of-rpass.rs,
+resume-live-across-yield.rs, async-drop-box.rs, correct-supertrait-substitution.rs of the 76; segfault-no-out-of-stack.rs,
+never-type-fallback.rs#e2021, issue-64655-extern-rust-must-allow-unwind.rs#thin0, static-align.rs with flags), 2 known
+(`:ci-param-width` abi-sysv64-arg-passing.rs, `:c-variadic` valid.rs).
+
+The 11 of the 76 not own, by class (rsi-build's front.tsv):
+
+| class | n | programs |
+|---|---:|---|
+| codegen refused | 4 | addassign-yield.rs, resume-live-across-yield.rs (coroutines), correct-supertrait-substitution.rs (upcast), valid.rs (va_arg) |
+| the pipeline failed | 4 | cfg-expr.rs, assoc-const.rs, async-drop-box.rs ("no body for block_on::<()>"), abi-sysv64-arg-passing.rs ("no body for {}") |
+| a body taken from the record | 2 | rfc-1014.rs (libc's names), const-typeid-of-rpass.rs (TypeId's hash): H4's, std's and core's export |
+| a local instance not collected | 1 | var-defined-after-early-return.rs (core's `Option::<&u8>::unwrap`, absent from the record: H4's) |
+
+**samples and synthetic** (`bin/rsi check --front own`, samples and synthetic's four `--only` parts two at a time, `RSI_JOBS=2`,
+25 to 36 minutes, peak 6.4 GB): synthetic **67 of 67, own 67**, samples **6 of 6, own 5** (threads.rs, "promoted: an unevaluated
+constant"): H4's numbers.
+
+**The front end's own judges** on de0ce8ddc: `env GOMEMLIMIT=1500MiB bin/rust-front essential` passed (the summary equals
+`test/rust/front/essential-known.txt`, both controls differ, stub calls 0; 340 s, 1.8 GB) and `env GOMEMLIMIT=2000MiB
+GOMAXPROCS=4 bin/rust-front core-essential` passed (the summary is `core-essential-known.txt`'s, equal 566, the control differs;
+270 s, 2.3 GB).
+
+Not run: the record, the AOT level, the gate. Not done: the coroutine and upcast refusals, the remaining pipeline failures, the
+two record-body causes and the uncollected core instance (std's and core's export, C6's line).
+
+## Beside H6: the other not-own cases of the 76 (2026-12-03, branch `rust-host-1203b`)
+
+A host part beside queue 600's H6 (the main session's, not the Mac's queue): of H5's 11 programs of the 76 not built own, those
+outside H6's topics (trait upcasting's vtable slots, coroutines' StateTransform), each diagnosed and fixed in the front end, one
+commit per shared file, stopping at std's or core's export; measured once as H5, no `--record`. Base H5's 609f983e9; worktree
+`.tmp/worktrees/rust-host-1203b`, scripts, lists and logs in its `.tmp/h/` (`pr.sh` a probe, `BUILD_TRACE=1` with the current
+core-attrs; `attrs-key.sh` core-attrs' key, written over the old key for the probes alone; `cp.sh` a probe's check; `launch.sh` the
+measure's order, H5's). H3's private store and pack reused as H5 did (rust-front-rsi's records and the UI IR pin rewritten during
+the runs, restored after, never committed); the scratch `.tmp/rust-front`, `.tmp/rsi` and `.tmp/repr-rust` copied from H5's
+worktree, their absolute paths rewritten (core-attrs reads `core/modules.txt` by path: with the old worktree's paths it wrote 0
+functions, the first launch's, stopped).
+
+| program | H5's class | cause | fix |
+|---|---|---|---|
+| macros/cfg-expr.rs | the pipeline failed (expand: no macro BAR) | `#[cfg($e)]` of an expr fragment: the predicate sits in the fragment's invisible group, which rustc_attr_parsing's MetaItemParser unwraps; cfg-pred read the group as an unknown name, false | expand_derive.ae (e52177ac2): cfg-pred reads an expr, meta, path or literal fragment through its group |
+| liveness/var-defined-after-early-return.rs | a local instance not collected (`Option::<&u8>::unwrap`) | rustc's MirUsedCollector walks Body::reachable_blocks_in_mono: bar's `if true { return Err(..) }` leaves `foo(&mut it)` dead, so the private foo and the unwrap it calls are no mono items (the record has neither); ours walked every block | mono.ae (926180887): the collector walks the mono-reachable blocks, as codegen.ae's rpo emits them |
+| abi/abi-sysv64-arg-passing.rs | the pipeline failed (no body for  {}) | two: resolve walked a fn pointer type's parameter patterns (`fn(s: S)` in indirect_call's parameter type bound `s`, "unsupported a variable"); the collector took the `extern "sysv64" { .. }` block's functions the bodies call as items, without a body or a name | resolve.ae (d6b5c68c9): TyKind::FnPtr resolves its types alone (resolve_fn_signature); mono.ae (926180887): a foreign function is no mono item. Own; its run is the known `:ci-param-width`, as the pack's |
+| supertrait-shadowing/assoc-const.rs | the pipeline failed (promoted: an unevaluated `<u32 as A>::CONST`) | two: `i32::CONST` and `T::CONST` (T: C, C: B: A, A and B declaring CONST) resolved to A's, where supertrait_item_shadowing picks B's (probe.rs' collapse_candidates_to_subtrait_pick); then `impl<T> B for T`'s constant was taken only for an impl without type arguments | typeck.ae (413288d24): the subtraits first among the traits in scope naming the item; build_run.ae (09bbaf750): a generic impl's constant instantiated at the impl's arguments and evaluated |
+
+`no body for NAME` now names the body's error (build_run.ae), and `BUILD_TRACE` prints a definition whose MIR name fails and an
+item without a body's name (mono.ae). A probe of build_run.ae's fix alone left assoc-const.rs at the unevaluated `<u32 as B>::CONST`:
+both commits are needed.
+
+Not taken: valid.rs (`:c-variadic`: typeck lacks VaList's `next_arg`, codegen va_arg, and the lowering refuses `va_start` without
+a named parameter, a deferred class of arbace/cpp/lower.ae and ci); async-drop-box.rs ("no body for block_on::<()>": async drop's
+glue over coroutines, H6's StateTransform first); rfc-1014.rs (`extern crate libc;` in a body: std-names has no libc names) and
+const-typeid-of-rpass.rs (a static's `TypeId::of::<isize>()`, rustc's type hash): std's and core's export, as H4 and H5 found.
+
+**Measure** (09bbaf750 with the pins rewritten as H5; core-attrs rebuilt alone first, 24 min 29 s, 2.3 GB, 10,399 functions;
+rsi-build in H3's eight parts, four at a time 30 s apart, 2 to 10 minutes each, peak 2.8 GB; the check in H3's four `--only` parts,
+two at a time, `RSI_JOBS=2`, 1.8 to 6.5 minutes, peak 5.1 GB; no `--record`):
+
+| | H5 | here |
+|---|---:|---:|
+| the 76: built own | 65 | **69** |
+| the 76: pass | 70 (65 own, 5 pack) | 70 (**68 own**, 2 pack) |
+| the 11 with compile flags: pass | 7 | 7 |
+| the 87: pass | 77 | 77 |
+
+The three that now build own (cfg-expr.rs, var-defined-after-early-return.rs, assoc-const.rs) passed on the pack's IR before, so
+the pass count stays; they pass own. abi-sysv64-arg-passing.rs builds own and keeps its `:ci-param-width` class. The 7 of the 76
+not own: codegen refused 4 (addassign-yield.rs, resume-live-across-yield.rs, correct-supertrait-substitution.rs: H6's; valid.rs:
+`:c-variadic`), a body from the record 2 (rfc-1014.rs, const-typeid-of-rpass.rs), the pipeline failed 1 (async-drop-box.rs). The
+failures of the 76 are H5's: 4 unclassed on the pack's IR (const-typeid-of-rpass, resume-live-across-yield, async-drop-box,
+correct-supertrait-substitution) and the two known classes.
+
+**samples and synthetic** (`bin/rsi check --front own`, samples and synthetic's four `--only` parts two at a time, `RSI_JOBS=2`,
+19 to 27 minutes, peak 6.4 GB): synthetic **67 of 67, own 67**, samples **6 of 6, own 5** (threads.rs as H5): H5's numbers.
+
+**The front end's own judges** on 09bbaf750: `env GOMEMLIMIT=2000MiB GOMAXPROCS=4 bin/rust-front core-essential` passed (equal
+566, the control differs; 217 s, 2.2 GB) and `env GOMEMLIMIT=1500MiB bin/rust-front essential` passed (the summary equals
+`essential-known.txt`, the controls differ, stub calls 0; 280 s, 1.8 GB). Its first run failed (built 51 of 62, locs 0 of 34) on
+the copied `.tmp/rust-front/records/stage/`: `rfr_stage` puts the checkout's root for `@ROOT@` once per pin (`.done`), so a stage
+copied from another worktree names that worktree's sources; the stages removed, it passed. A scratch copied between worktrees
+needs its stages removed.
+
+Not run: the record, the AOT level, the gate.
