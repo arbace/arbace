@@ -28340,3 +28340,83 @@ declares neither `without_provenance` nor `addr`. Nothing else was run.
 
 Alternative considered: one fold shared by the plan and codegen. They already share one, `cg/rpo`, and the plan reaches it through
 `mono-reachable-blocks`. The check was the only reader of the body that walked every block.
+
+## 2026-12-05 — Rust C6: memchr's rows, four mechanisms (queue 600g, VM)
+
+The coordinator's item: memchr's 23 rustc rows, which are in every sample's C6 (std-assemble on slice 28), from the main line's
+slice 28 measure (memchr L2 50 of 60 equal, items 3 of 4; /root/arbace-mac/.tmp/q600/logs/s28-memchr-compare.log). Base:
+600-s29-all2 75b184eb6. Checked by scoped lib-unit exports, builds and compares of memchr on the VM's root-rewritten copy of
+.tmp/shared/s28-lib-unit-exports (the main line's exports before its rounds, so its L2 reached only 44 callees at the start), not
+on q572's cache. Four mechanisms, five commits:
+
+- `detect` not exported (cab4665d7, build.ae and back/codegen.ae). memchr's unsafe_ifunc! stores `fun as FnRaw` (an
+  `unsafe fn(..)` cast to `*mut ()`). build.ae's cast-kind had no case for CastTy::FnPtr to Ptr, so the export refused it with
+  "a cast [[:fnptr ..] [:ptr true [:tuple []]]]". The fix adds CastKind FnPtrToPtr, which codegen lowers like PtrToPtr (the
+  scalar `ptr` kept).
+- The two avx2 core keys not exported under `--add`, `_mm256_cmpeq_epi8` and `_mm256_or_si256` (91efef473, expand_format.ae).
+  core::core_arch::x86::avx2 failed to expand: "format_args!'s format is not a literal". The cause is stdarch's x86/macros.rs
+  `static_assert_imm8_scale!`, which passes "Invalid SCALE value" as static_assert!'s `$msg:expr`. That reaches format_args!
+  as an expression fragment holding a string literal; slice 34g had accepted a fragment holding concat! only. The fix takes the
+  fragment's literal as the format.
+- `_mm_set1_epi8`, `_mm256_set1_epi8` and `_mm_cmpeq_epi8` differ (f6bb27b39, test/rust/front/core-attrs.txt). The cause was a
+  callee symbol, not the SIMD ABI that the log's truncated line suggested. rustc names the callee `..E8as_m128iCsa0i9X4ULBdE_6memchr`,
+  ours `..E8as_m128i`. stdarch's as_transmute! (x86/mod.rs) makes as_m128i, as_m256i, as_i8x16 and kin `#[inline] pub(crate)`,
+  so a local copy's symbol carries the instantiating crate. core-attrs did not cover that module, so mono's attrs-of did not
+  know the #[inline] and may-conflict? left the crate out. core-attrs.txt now lists the module through core's vendored link
+  (199 functions).
+- The two `#[inline(always)]` movemask callees not built, and the three rows with 8-byte allocas (find_raw_sse2, find_raw_avx2,
+  find_raw_impl) (6440094c9, alloc_check.ae and core-build.bash; 5b1bb0d42, the core key). The export refused memchr's
+  movemask: "a cast [[:err \"no sig core::core_arch::x86::sse2::_mm_movemask_epi8\"] [:uint \"u32\"]]". The export's interface
+  is the helper's std-iface, which leaves core::arch out, and unlike build-run's runs the export bound no native signatures.
+  The 8-byte allocas were a consequence: the un-inlined `call ..Vector8movemask` is the first non-alloca difference, and its
+  missing inlined allocas shifted the rest. The fix: lib_export passes the exports beside the one it makes as LIB_EXPORT_SIGS,
+  and --export binds collect/*native-sigs* to their non-generic functions' signatures (core's export, 1937 of them in about
+  1 s). It also adds the core key core_arch-x86-avx2-_mm256_movemask_epi8; sse2's was already committed.
+
+Checked, on the copy (q600g/s75):
+- Baseline: the main line's rows reproduced. Items 3 of 4; L2 44 callees, 29 equal, 5 differs, 10 refused.
+- core-attrs recomputed (741 s).
+- A scoped `export core --add`: 21 keys, the cold pass cache, 3074 s; avx2's stages all :ok and its three bodies built.
+- Round 1 (memchr export, build, compare): items 4 of 4 equal (detect); `_mm256_set1_epi8`'s difference gone, L2 now reaching
+  `{impl#124}::as_m256i`.
+- Round 2: the keys the build wanted, the core keys for the as_* conversions and memchr's is_available and get_for_offset, then
+  a second --add (10 keys, 2723 s: the pass cache's key covers the module-file list, which the new keys changed).
+- After round 2, memchr's export has 54 bodies and 0 refused. L2: 72 callees, 67 equal, 3 differs, 2 refused (keys for the next
+  round: `{impl#119}::as_i32x8`, `_mm256_undefined_si256`); items 4 of 4; the control differs.
+- The 8-byte allocas are gone. The three find_raw rows now differ later: an inlined `trailing_zeros` calls `cttz` as
+  `(call i64 nil ..)` where rustc calls `llvm.cttz.i32`. That is the next class.
+
+Expected export changes:
+- core: + _mm256_cmpeq_epi8, _mm256_or_si256, _mm256_movemask_epi8 (and whatever else of avx2.rs is keyed).
+- memchr: + detect and both movemask bodies. The intrinsic calls' callee types are now the signatures ("no sig" before).
+- Any export whose bodies call a function no interface lists gets that callee's signature from the exports beside it.
+  Likely hashbrown's SSE2 group; not measured.
+- core-attrs recomputes once (its list and expand_format.ae are in its key). The as_* copies' symbols gain the instantiating
+  crate wherever stdarch's conversions are copied (memchr; possibly the vectors sample).
+
+Alternatives considered for the signatures:
+- A source reader for a function's signature (as mono's src-adt reads an ADT): it needs no key, but it is more code in collect.
+- core's native interface for the export: the helper-shaped interface leaves core::arch out by design.
+The exports' signatures are what build-run's runs already use.
+
+## 2026-12-05 — Rust C6: a call through a local of a function item's type (memchr's find_raw, queue 600g, VM)
+
+After 52013be92, memchr's three remaining L2 differences, find_raw_sse2, find_raw_avx2 and find_raw_impl, called
+`(call i64 nil [[i32 ..]])` where rustc inlines `llvm.cttz.i32`. That was not cttz's lowering: trailing_zeros', get_for_offset's
+and first_offset's own bodies codegen as rustc's. The cause is a call with no callee. memchr's generic One::<V>::find_raw writes
+`let topos = V::Mask::first_offset;` and then `topos(mask)`, so the call's function operand is a local of a function item's
+type (a ZST), not a constant. runtime-body's native-call took every non-constant operand for a call through a function pointer
+and gave it no callee. The o0 passes then made the operand the constant (RemoveZsts, SingleUseConsts), but the call kept no
+callee: codegen called nil, and the always-inliner never inlined first_offset. rustc's codegen resolves the FnDef from the
+operand's type.
+
+The fix is in build_run.ae. runtime-body gives native-call a constant of the local's FnDef type for such a call (the term keeps
+its operand). The lib path's native-call resolves a constant the collector's walk did not see by mono/call-callee, as the
+programs' native-call already does. Only these synthesized constants take that path; any other unseen constant is still refused.
+
+Checked: memchr's lib-unit build and compare on the VM's copy (q600g/s75, after the two key rounds of the entry above). L2: 72
+callees, 70 equal, 0 differs, 2 refused (keys for the next round: core `{impl#119}::as_i32x8`, `_mm256_undefined_si256`); items
+4 of 4 equal; the control differs.
+
+Expected changes: a program's run (rsi-build) resolves such calls too. They counted as calls through a pointer before (no callee
+fact); now they carry the FnDef's callee, as the records do.

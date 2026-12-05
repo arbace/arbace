@@ -465,9 +465,12 @@ lib_export() {
   # [:ext-opaque] of this crate's bodies may name: std's Context::find_frames moves out of addr2line's
   # find_frames::{opaque#0}, whose hidden type (LoopingLookup over find_function_or_location's and dwarf_and_unit's) needs no
   # drop, so rustc's move data has no path for it and ElaborateDrops no flag; unrevealed, ours made one
-  local od of; od=$(dirname "$out")
+  # queue 600g: and their non-generic functions' signatures (LIB_EXPORT_SIGS), for a callee no interface lists: core's x86
+  # intrinsics, which the helper's std-iface leaves out with core::arch (memchr's movemask: `_mm_movemask_epi8(self) as u32`)
+  local od of; od=$(dirname "$out"); unset LIB_EXPORT_SIGS
   for of in "$od"/native-*-items.edn; do
     [ -s "$of" ] && [ "$of" != "$out" ] || continue
+    export LIB_EXPORT_SIGS=${LIB_EXPORT_SIGS:+$LIB_EXPORT_SIGS:}$of
     grep -a ':opaques ' "$of" > "$out.opaques-$(basename "$of" .edn)" 2>/dev/null || true
     if [ -s "$out.opaques-$(basename "$of" .edn)" ]; then export LIB_EXPORT_OPAQUES=${LIB_EXPORT_OPAQUES:+$LIB_EXPORT_OPAQUES:}$out.opaques-$(basename "$of" .edn)
     else rm -f "$out.opaques-$(basename "$of" .edn)"; fi
