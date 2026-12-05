@@ -1037,6 +1037,9 @@
 
 (def ^:dynamic *layouts* nil)   ; atom: type -> layout
 (def ^:dynamic *closure-upvars* {})   ; RF18: a local closure type's text -> its upvars' types (its built body's :upvar-tys)
+;; queue 600e (std census): a local closure type's text -> the type its built body writes its self at (typeck's `[:closure TEXT
+;; SIG]`), program-facts' while it collects, for form->ty's record closures
+(def ^:dynamic *closure-sigs* {})
 (def ^:dynamic *coroutine-layouts* {})   ; queue 600 coroutines: a coroutine type's text -> its StateTransform's :coroutine-layout
 
 (declare layout-of)
@@ -2781,7 +2784,11 @@
                       (and (nil? d) *dyn-placeholder* (string? (second st)) (>= (count cargs) 3) ups)
                       [:closure (second st) [:fnsig {:placeholder (second f)}] (mapv arg (drop-last 3 cargs)) (into [:upvars] (map form->ty ups))
                        (case (second (nth (nth cargs (- (count cargs) 3)) 2 nil)) "i8" :fn "i16" :fn-mut :fn-once)]
-                      :else [:closure (second f) {}]))
+                      ;; queue 600e (std census): a record's local closure at the signature its body writes (*closure-sigs*), as
+                      ;; the program's own bodies key it, so that a record's instance at it normalizes `<F as FnOnce<A>>::Output`
+                      ;; by it (callable-output): `<&mut {closure} as FnOnce<(&str,)>>::call_once`'s return type, the record's
+                      ;; closure form carrying its signature only as the text of its `(fnptr)`
+                      :else (or (get *closure-sigs* (second f)) [:closure (second f) {}])))
       ;; RF15: a record's trait object (`(dyn)`: its text alone) whose principal is a local trait without parameters and no
       ;; auto trait (`dyn Animal`), as a std call's argument
       dyn (let [[_ p] (re-matches #"dyn ([A-Za-z_][A-Za-z0-9_:]*)" (str (second f)))
@@ -3434,6 +3441,17 @@
                                                                (and (= :ref (first t)) (vector? (nth t 3)) (= :closure (first (nth t 3)))) (nth t 3)))]
                               :when cl]
                           [(second cl) (:upvar-tys b)]))
+        ;; queue 600e (std census): each local closure's type by its text as its built body writes its self, typeck's signature
+        ;; with it (*closure-sigs*); a text two closures share and a generic function's closure (its signature names its
+        ;; parameters: form->ty writes it at the record's arguments) left out
+        sigs (let [cls (for [[_ b] bodies :when (and b (:upvar-tys b))
+                             :let [t (some-> (nth (:locals b) 1 nil) :ty meta :tc erase-regions)
+                                   cl (when (vector? t) (cond (= :closure (first t)) t
+                                                              (and (= :ref (first t)) (vector? (nth t 3)) (= :closure (first (nth t 3)))) (nth t 3)))]
+                             :when (and cl (= 3 (count cl)) (string? (second cl)) (map? (nth cl 2)) (contains? (nth cl 2) :output)
+                                        (not-any? #(and (vector? %) (= :param (first %))) (tree-seq coll? seq cl)))]
+                         cl)]
+               (into {} (for [[k vs] (group-by second cls) :when (= 1 (count (distinct vs)))] [k (first vs)])))
         ;; queue 600 coroutines: each coroutine's layout by its type's text (its StateTransform stage's :coroutine-layout)
         colayouts (into {} (for [[_ b] bodies :when b
                                  :let [cl (some-> (get-in (:stages b) ["StateTransform" (passes/body-key b)]) :coroutine-layout)
@@ -3441,7 +3459,8 @@
                                  :when (and cl (vector? t) (= :closure (first t)))]
                              [(second t) cl]))]
   (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil) *closure-kinds* (atom {})
-            *closure-upvars* upvars build/*closure-tys* (merge build/*closure-tys* upvars) *coroutine-layouts* colayouts]
+            *closure-upvars* upvars build/*closure-tys* (merge build/*closure-tys* upvars) *coroutine-layouts* colayouts
+            *closure-sigs* sigs]
    (tc/with-solver (solver-def) (fn []
     (let [ours (into {} (for [[nm b] bodies :when b] [nm b]))
           ;; RF14: each closure's kind by its built body's self (`&C` Fn, `&mut C` FnMut, `C` FnOnce)

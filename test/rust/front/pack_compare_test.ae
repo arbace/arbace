@@ -487,7 +487,33 @@
                     (br/pack-compare (dropb '(place 1 (deref)) nil) (dropb '(place 1 (deref)) glue))) 2 nil)
              :drop)
       (check "negative: a body that differs otherwise keeps its own reason"
-             (binding [br/*drop-glue-at-run?* no-run] (br/pack-compare (assoc-in o [:locals 1 :ty] unit) r)) :differs))
+             (binding [br/*drop-glue-at-run?* no-run] (br/pack-compare (assoc-in o [:locals 1 :ty] unit) r)) :differs)
+      ;; queue 600e (board 600e-17): the default *drop-glue-at-run?* asks runtime-body's place type (drop-place-ty) of our drop of
+      ;; the same place: Adapter::write_str's `self.error = Err(e)`, the drop of `(*_1).1` (a field whose projection carries its
+      ;; type), equal; the record's place form its ADT by DefId, ours by path, matched by their shape
+      (let [rt '(ty "&mut S" (ref (ty "S" (adt "S" "S" [])) true))
+            ;; (queue 600e: an unknown type form for the control: form->ty now reads a field's type form without :tc)
+            ours (fn [tc?] (-> (dropb (list 'place 1 '(deref) (list 'field 1 (if tc? (with-meta st {:tc [:adt "alloc::string::String" []]}) '(ty "?" (other ":err"))))) nil)
+                               (assoc-in [:locals 1 :ty] (with-meta rt {:tc [:ref [:re-erased] true [:adt "S" []]]}))))
+            rec (fn [tc?] (-> (dropb (list 'place 1 '(deref) (list 'field 1 (if tc? st '(ty "?" (other ":err"))))) glue) (assoc-in [:locals 1 :ty] rt)))]
+        (check "600e-17: a projected field place's drop whose type runtime-body derives: its glue at the run, equal"
+               (first (br/pack-compare (ours true) (rec true))) :equal)
+        (check "600e-17 control: the field's type not known: refused, waiting on the glue"
+               (nth (br/pack-compare (ours false) (rec false)) 2 nil) :drop)))
+    ;; queue 600e (census vectors): a named library constant whose whole value has a pointer (io::Error::WRITE_ALL_EOF in
+    ;; io::Write::write_all), ours left unevaluated and marked :whole by the plan, the record's its pointer: equal by its text
+    (let [et '(ty "std::io::Error" (adt "std::io::Error" "core::io::error::Error" []))
+          body (fn [v] {:args 1 :locals [{:ty et} {:ty et}] :debug []
+                        :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const "const std::io::Error::WRITE_ALL_EOF" et v)))]
+                                  :term '(return)}]})
+          uv (fn [whole?] (cond-> (with-meta '(unevaluated "core::io::error::{impl#1}::WRITE_ALL_EOF" [] nil)
+                                    {:nc ["core::io::error::{impl#1}::WRITE_ALL_EOF" []]})
+                            whole? (vary-meta assoc :whole true)))
+          rec (body '(ptr alloc101 0 8))]
+      (check "600e (vectors): a constant the run evaluates whole (:whole) against the record's pointer: equal"
+             (first (br/pack-compare (body (uv true)) rec)) :equal)
+      (check "600e (vectors) control: the same constant not marked (the plan could not evaluate it): differs"
+             (br/pack-compare (body (uv false)) rec) :differs))
     ;; queue 498: SimplifyConstCondition's arms at the instance (prune-const-arms): slice::iter's `if T::IS_ZST` takes one arm, the
     ;; dead arm's call (zst_shrink!'s unchecked_sub) neither closed nor emitted
     (let [bt '(ty "bool" (bool))
@@ -908,6 +934,21 @@
              [(enter "core::panicking::assert_failed" true #{} nil) (enter "core::slice::sort::stable::driftsort_main" true #{} nil)] [true true])
       (check "600-14 (C') control: an exported instance whose def the record has an instance of (codegened in the program): entered"
              (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4test") true))
+    ;; queue 600-14 (C''): native-core-plan's closure follows the blocks rustc's collector reaches at the instance
+    ;; (traversal::mono_reachable): slice::Iter::next's `if T::IS_ZST` for a sized T, its ZST arm's usize::unchecked_sub (and
+    ;; that one's precondition_check) never collected, rustc's IR of the arm `unreachable` with no predecessors
+    (let [is-zst (fn [bits] (list 'const 'bool "const <Entry as std::mem::SizedTypeProperties>::IS_ZST" (list 'scalar bits 1)))
+          call (fn [f tgt] (list 'call (list 'const 'fn f) [] (list 'place 0 []) tgt '(unreachable)))
+          body (fn [d] {:blocks [{:id 0 :stmts [] :term (list 'switch d [[0 1]] 2)}
+                                 {:id 1 :stmts [] :term (call "core::ptr::non_null::NonNull::add" 3)}
+                                 {:id 2 :stmts [] :term (call "core::num::{impl#11}::unchecked_sub" 3)}
+                                 {:id 3 :stmts [] :term '(return)}]})
+          ids (fn [b] (mapv :id (br/mono-reachable-blocks b)))]
+      (check "600-14 (C''): IS_ZST false at the instance: the ZST arm (unchecked_sub's call) not reached"
+             (ids (body (is-zst 0))) [0 1 3])
+      (check "600-14 (C''): IS_ZST true: the other arm alone" (ids (body (is-zst 1))) [0 2 3])
+      (check "600-14 (C'') control: a switch on a local no constant assigns: every arm reached"
+             (ids (body '(copy (place 1 [])))) [0 1 2 3]))
     ;; queue 600-14 (d), the VM's 42e draft: a fn pointer's safety and ABI in the structural type, as tools/rsdump's sty writes it
     ;; (`(fnptr INS OUT {:safety :unsafe :abi "C"})`), read by collect's sty->ty and written back by core-check's ty->sty; a safe
     ;; Rust-ABI pointer without the map, as before
