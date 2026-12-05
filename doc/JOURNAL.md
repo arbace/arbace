@@ -30805,3 +30805,32 @@ line, which came out empty, kept as committed: the same tool, 9ca386); goi's tab
 forms alone). The j2g ticket waited 19:09-20:43Z at 30 GiB as the head of the queue (the Rust night launch's 18 GiB declaration
 and job1's checks held the slots), was re-ticketed at 27 GiB (round 4's peak 26.6 GiB) on the coordinator's word, and j2g started
 at 21:59Z. Its build, run and judge are recorded in a later entry.
+
+## 2026-12-05 — The Ghidra demo's G1 tests: 377 of 377 on the Go build (job 4's round 6); job 1's samples 10 of 10
+
+- **Result.** Job 4's round 6 has SoftwareModeling's 34 JUnit classes (JUnit 4.13.2) translated by j2g and built for Go.
+  Arbace is this branch at 098627886; the demo repo arbace-ghidra is g1i at 5a70ab1. **377 of 377 methods are as on the
+  JDK** (result and stdout), with 0 extra. The negative control (SolverTest.testAnd made `:fail` in the reference) fails, as
+  it must. j2g took 1 h 30 min (27.0 GiB peak) and build-go 38 min (15.5 GiB). The record is the demo's
+  `results/junit-softwaremodeling-go.edn` and plan/G1.md §13 (d563f33).
+- **The three methods rounds 4 and 5 lost.** SolverTest's `testGetOperandExportSize16/32/64` load a Sleigh language through
+  Ghidra's Application. Three causes, each found from the previous fix's run:
+  1. The run's `java.class.path` was a flat copy outside Ghidra's tree, so the layout had no modules. Fixed in the demo
+     (9d90c19): a symlink into the run's private tree, the reference's entry.
+  2. A translated class's class-file URL named the executable (A5), so `Application.getModuleForClass` took it for a jar and
+     assigned the wrong module. Fixed in Arbace by class files by entry location (8825e3731; its entry above).
+  3. commons-io's `FilenameUtils`, which SleighLanguageFile calls, was a declarations-only stub of the binary jar. Fixed in
+     the demo plan (5a70ab1): commons-io 2.19.0 from its sources, as commons-lang3 in round 2.
+  Each cause was confirmed before its fix: the first by a single-class rerun on round 4's binary, the others by the logs of
+  rounds 5 and 6.
+- **Job 1** (next 9d7615fea, on the essential gate's go-build at key 62e3c725): all ten samples of `test/programs` that G1
+  touches pass their own runs:
+  - properties, junit4, java-project, services, resources, reflect-meta, refusals, hello-java, mixed and outside.
+  - outside's two controls fail with "outside the closed world" as required.
+  - `bin/java-project fetch --check` ok, `test` 68 of 68, `bin/jrt deflate` 171 of 171 with its control.
+  - No Arbace change was needed.
+- **The night's disk.** Two concurrent Go builds (round 6's and job 1's outside) took free space from 34 GB to 3 GB. I freed
+  space only from superseded or rebuildable outputs: round 5's executables and j2g output, the jrt worktree's build
+  intermediates, and next's and two idle Rust worktrees' caches. Earlier, removing j2g-cut-iface-1201's `target/` broke round
+  5's script, which read that worktree's goi table; it was regenerated into `.tmp/gotable5`. The lesson is kept: before
+  freeing a worktree's outputs, grep every worktree's run scripts for its path.
