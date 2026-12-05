@@ -8428,6 +8428,21 @@ non-vector"), and the Rust ABI passed the value directly. Now a known std struct
 repr(C), align and packed do: the layout is BackendRepr::SimdVector, `<2 x i64>`, passed indirectly. rsi-probe's
 RF_PROBE_CODEGEN=1 (aa3938182) goes on past the plan to codegen and rsi's lowering: std is own, layouts 4679/4679.
 
+### Decision 600-15: `rsi-build --native-lib` without the 11-24 rsi exports (queue 600g)
+
+`--native-lib`'s inputs are now lib-unit's exports (`LIB_UNIT_DIR`'s `native-CRATE-items.edn`) and the ctfe files
+(`alloc/`, `std/native-CRATE-ctfe.edn`) alone. It no longer takes `--native-core`'s exports of 11-24 code:
+`core/native-core-rsi.edn` (core-export --rsi), `core/native-core-rsi-outside.edn` (--rsi-outside) and `std/native-std-rsi.edn`
+(lib-export --rsi). Their bodies were judged at the instance wherever lib-unit had no key for the def, and some carried older
+forms: intrinsics' merge_tree_scale_factor names u64::BITS as `(unevaluated "2")` without its `:consts`, so the constant stayed
+unevaluated. Their 374 defs that lib-unit lacked become lib-unit keys (core 323, std 51; 600c). `--native-core` alone keeps the
+rsi files.
+
+Measure (600c's six-sample run on slice 28's exports, 767ebdec9): bodies from the rsi files, judged per sample, intrinsics 47
+(46 equal), panics 10 (equal), unwind 5 (equal). A cold run of intrinsics without them (.tmp/q600g/s73/run.log) gave 57
+census rows against 15, all "no export holds the def": 43 new (core 39, std 4, all among the 374), merge_tree_scale_factor's
+BITS row among them. The program stays own, and codegen's 3 fallbacks are unchanged.
+
 ### Slice 16e (queue 600e): std's differing L2 callees after the merge of slice 15
 
 The branch took the main line at bf9a76302 (slice 15 and 600c's c01d9a967; the keys files their sorted union, the journal
