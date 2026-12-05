@@ -360,7 +360,10 @@
           Pat {:kind :pat :ty (lower-ty (second k)) :pat (str/trim (str (nth k 2)))}
           Slice {:kind :slice :ty (lower-ty (second k))}
           ;; :len-span: the length's own span, of any file (RF7 prints an unevaluated length by its source text)
-          Array {:kind :array :ty (lower-ty (second k)) :len (lower-expr (fv (nth k 2) :value)) :len-span (fv (fv (nth k 2) :value) :span)}
+          ;; queue 600c (const-len-text): :anon, the length's `{constant#N}` path under its parent definition (*anon-index*'s), which
+          ;; collect keeps for the native interface's `(array T "VALUE" "TEXT")`
+          Array (cond-> {:kind :array :ty (lower-ty (second k)) :len (lower-expr (fv (nth k 2) :value)) :len-span (fv (fv (nth k 2) :value) :span)}
+                  *anon-index* (assoc :anon (.get ^java.util.IdentityHashMap *anon-index* (nth k 2))))
           Tup {:kind :tup :elts (mapv lower-ty (second k))}
           Paren (dissoc (lower-ty (second k)) :hir-id)
           TraitObject {:kind :dyn :bounds (mapv lower-bound (second k)) :syntax (nth k 2 nil)}
@@ -971,9 +974,13 @@
 
 (defn- lower-variant-data [d]
   (case (head d)
-    Struct {:kind :struct :fields (mapv (fn [f] {:ident (id-name (some-val (fv f :ident))) :ty (lower-ty (fv f :ty)) :span (span-of f)
+    ;; queue 600c (const-len-text): a field the parent of its type's anonymous constants (DefCollector's visit_field_def:
+    ;; `alloc::::collections::btree::node::LeafNode::keys::{constant#0}`)
+    Struct {:kind :struct :fields (mapv (fn [f] {:ident (id-name (some-val (fv f :ident)))
+                                                  :ty (binding [*anon-index* (anon-consts-index-of [(fv f :ty)])] (lower-ty (fv f :ty))) :span (span-of f)
                                                   :attrs (lower-attrs (fv f :attrs))}) (fv d :fields))}
-    Tuple {:kind :tuple :fields (mapv (fn [f] {:ty (lower-ty (fv f :ty)) :span (span-of f) :attrs (lower-attrs (fv f :attrs))}) (second d))}
+    Tuple {:kind :tuple :fields (mapv (fn [f] {:ty (binding [*anon-index* (anon-consts-index-of [(fv f :ty)])] (lower-ty (fv f :ty))) :span (span-of f)
+                                               :attrs (lower-attrs (fv f :attrs))}) (second d))}
     {:kind :unit}))
 
 (defn- lower-assoc-item [it]
@@ -991,8 +998,12 @@
         ;; queue 542: a macro's associated type (`pattern_methods!`'s `type Searcher<$a> = $t;` in core's
         ;; `impl<F: FnMut(char) -> bool> Pattern for F`), which the expansion parses as an item (ItemKind::TyAlias), as the Type
         ;; it is in the impl
-        (Type TyAlias) (let [t (second k)] (merge base {:kind :type :ident (id-name (fv t :ident)) :generics (lower-generics (fv t :generics))
-                                                       :bounds (mapv lower-bound (fv t :bounds)) :ty (some-> (some-val (fv t :ty)) lower-ty)}))
+        ;; (queue 600c, const-len-text: the item the parent of its anonymous constants: core's fmt::num_buffer
+        ;; `{impl#10}::Buf::{constant#0}`)
+        (Type TyAlias) (let [t (second k)]
+                         (binding [*anon-index* (anon-consts-index-of [(fv t :generics) (fv t :bounds) (fv t :ty)])]
+                           (merge base {:kind :type :ident (id-name (fv t :ident)) :generics (lower-generics (fv t :generics))
+                                        :bounds (mapv lower-bound (fv t :bounds)) :ty (some-> (some-val (fv t :ty)) lower-ty)})))
         (merge base {:kind :err})))))
 
 (defn- lower-item-1 [it]
@@ -1013,7 +1024,11 @@
                                                           :attrs (lower-attrs (fv v :attrs))
                                                           :disr (some-> (some-val (fv v :disr_expr)) (fv :value) lower-expr)})
                                              (fv d :variants))}))
+             ;; (queue 600c, const-len-text: the impl the parent of its header's anonymous constants, DefCollector's order generics,
+             ;; trait reference, self type: core's array Default impls' `[T; $n]`, `core::::array::{impl#38}::{constant#0}`; each
+             ;; item indexes its own)
              Impl (let [i (second k) ot (some-val (fv i :of_trait))]
+                   (binding [*anon-index* (anon-consts-index-of [(fv i :generics) ot (fv i :self_ty)])]
                     (merge base {:kind :impl :generics (lower-generics (fv i :generics))
                                  ;; RIND9 (a): `const unsafe impl Allocator for Global`: its functions const (fn_sig's constness)
                                  :constness (let [c (fv i :constness)] (when (and c (not= 'No c) (not= 'No (head c))) :const))
@@ -1021,7 +1036,7 @@
                                                      :safety (let [s (fv ot :safety)] (when (and (seq? s) (= 'Unsafe (first s))) :unsafe))
                                                      :negative (not= "positive" (fv ot :polarity))})
                                  :self-ty (lower-ty (fv i :self_ty))
-                                 :items (mapv lower-assoc-item (fv i :items))}))
+                                 :items (mapv lower-assoc-item (fv i :items))})))
              Trait (let [t (second k)]
                      (merge base {:kind :trait :ident (id-name (fv t :ident)) :generics (lower-generics (fv t :generics))
                                   ;; C4 (2026-11-22): `pub const unsafe trait Allocator`: its methods const (rustc's constness of a
@@ -1038,8 +1053,9 @@
              Static (let [s (second k)] (binding [*anon-index* (anon-consts-index-of [(fv s :ty) (fv s :expr)])]
                                           (merge base {:kind :static :ident (id-name (fv s :ident)) :ty (binding [*sig* true] (lower-ty (fv s :ty)))
                                                        :mutbl (= 'Mut (fv s :mutability)) :expr (some-> (some-val (fv s :expr)) lower-expr)})))
-             TyAlias (let [t (second k)] (merge base {:kind :ty-alias :ident (id-name (fv t :ident)) :generics (lower-generics (fv t :generics))
-                                                      :ty (some-> (some-val (fv t :ty)) lower-ty)}))
+             TyAlias (let [t (second k)] (binding [*anon-index* (anon-consts-index-of [(fv t :generics) (fv t :ty)])]
+                                           (merge base {:kind :ty-alias :ident (id-name (fv t :ident)) :generics (lower-generics (fv t :generics))
+                                                        :ty (some-> (some-val (fv t :ty)) lower-ty)})))
              Mod (let [[_ _ id mk] k]
                    (merge base {:kind :mod :ident (id-name id)
                                 :items (when (= 'Loaded (head mk)) (vec (mapcat lower-item (second mk))))}))
