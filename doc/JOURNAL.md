@@ -33520,3 +33520,13 @@ elsewhere is the VM's to judge.
 - For G4: plan/g4.edn's `:jdk-extra` gains the java.desktop entry (`:classes` and `:variants` by `$arbace/test/java/project/
   jdk-extra/...`), its `:properties` already set `java.awt.headless`; its `:outside [:platform :class-path]` declares the
   rest.
+
+## 2026-12-05: A30's sample `prune` built and run (branch `g4-a30-1205`)
+
+- `bin/arbace-go --build-program --check prune` (under the big lock, `HEAVY_MEM_GIB=28`, peak 27.4 GiB, 2 h 31 min: the
+  checkout's shipped build first, its compiled namespaces' key moved by arbace/j2g, then the program): 2 of 2 passed. j2g
+  `--prune` pruned 4 of the 11 own classes (Farewell, French, Square, Unreached); the run `main` prints the kept classes'
+  lines and the three pruned ones absent; the control `needed` stops with `ClassNotFoundException: pr.Square`, exit 1.
+  The sample moves from test/programs-pending/ to test/programs/ (`programs-full`, weekly, builds it). The A32 sample `beans`
+  was not built: the lock slot was given up after prune's build at the coordinator's request (the essential gate's
+  suite-aot-essential, 49 GiB, waited behind it); it stays pending.

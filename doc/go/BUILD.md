@@ -520,7 +520,7 @@ DIR/
   name no constant holds `ClassNotFoundException`. It cuts j2g's memory and time on a big program (its classes are analyzed one
   after another in the load's first round); what is translated is the same, but the temporaries' numbers of the classes after a
   pruned one differ (so it is a plan key, not the default). j2g's `report.edn`'s `:prune` counts and lists the pruned classes.
-  The sample `test/programs-pending/prune` shows it (pending until its build).
+  The sample `prune` of `test/programs/` shows it.
 
 - **The entry.** `:main NS` runs `NS/-main` with the command line (the program's main package puts
   `-m NS` before it: j2g's `--entry-arg`); `:main-class CLASS` calls `CLASS.main(String[])` directly,

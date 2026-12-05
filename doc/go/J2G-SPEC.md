@@ -865,7 +865,7 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     an unreached class, a rule's class of no listed suffix, a service nothing names with its provider, a class of
     another package; the reach over the pruned and the whole worlds equal; the controls: a needed class forced pruned
     is a stub naming the pruning, the resources' class pruned without them, `--own-roots all` refused) and `test-rank`'s
-    pruned cause; the program `test/programs-pending/prune` (pending until its build; its run `needed` the negative control: a pruned class asked by a
+    pruned cause; the program `test/programs/prune` (its run `needed` the negative control: a pruned class asked by a
     name no constant holds fails loudly).
 - **The run-path ranking** (A14, 2026-11-17, branch `h-g2-arbace`: the Ghidra case study's G2 plan, GH1 (b) made a
   tool; it replaces the demo's `bin/analyze-g1-reach.py`): `bin/j2g-rank OUT REPORT RUNS...` (`test/j2g/rank.ae`, on
