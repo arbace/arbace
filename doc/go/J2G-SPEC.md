@@ -856,6 +856,29 @@ runtime's two functions (§9.3). The module is `arbace` (`program.edn`: `{:modul
 "1.27"}`, BUILD.md); the build is `bin/build-go` over the forms tree. The synthetic check of
 §13.6 shows that gc handles a package of jrt's size.
 
+**As built: a program's own classes under the JDK's prefixes** (2026-12-04, the Ghidra demo's job 4, round 3; doc/JOURNAL.md,
+"A program's own class under the JDK's prefixes stays the program's"). The table's rows are prefixes (`names/jdk-prefix?`:
+`java`, `javax`, `jdk`, `sun`, `com.sun`, `org.xml`, `org.w3c`, `org.ietf`, `org.jcp` and the JDK build's tools), and a
+program's library may use one: msv's `com.sun.msv.*` and xsdlib's `com.sun.xml.util`, read as sources, went into `jrt` named by
+their simple names (two `XmlChars`, four `AttributeState`, `com.sun.msv.datatype.xsd.Comparator` beside `java.util.Comparator`:
+686 Go names declared twice) and made `jrt` import the program's `jp_4` (an import cycle). The rule as built: a class under a
+JDK prefix is the JDK's (`:jrt`, named as before) unless it is one of the program's own (`names/program-classes`): a top-level
+class of j2g's `--entry-classes` trees (the program's class path entries, which `bin/arbace-go --build-program` passes for a
+program with `:java` modules) whose package the JDK does not hold, neither the converted JDK (`--jdk`'s forms, a package file
+`p.ae`) nor the platform (`--outside-platform`'s exploded modules, a class file in directory `p`). Those classes, with their
+nested ones, are placed and named as any program class (`lang`, or `jp_K` when split; `J_..._J`), and are not `qualified?`
+under a tool-module prefix (a program's `javax.xml.bind`, gone from the JDK since 11, is `J_javax_xml_bind_..._J`, not
+`Jv_`). A class of a JDK package stays the JDK's, as a class path's class in a named module's package is the module's on the
+JVM: a `:jdk-extra` module's forms, an `--entry-classes` tree of their own (`bin/java-project`'s `NNN-java.xml`), stay in
+`jrt`, which for java.xml's packages outside `jdk/forms` (Xerces', `com.sun.org.apache.*`) needs the platform (`:outside
+[:platform]`, which a `:jdk-extra` program has for the rest of the module). The set is read once at the run's start
+(`main/program-classes!`, before any name is asked) and is empty without `--entry-classes`: the shipped and gate builds,
+javac's tool world, Java's compiled level, the Clojure suite's `:jdk-extra` program and every `test/programs` sample (none
+holds a class under a JDK prefix) are named and placed as before, by construction. The light proof: `bin/j2g-unit`'s
+`test-program-classes` (fixtures `test/j2g/unit/jdklike` and `jdklike-jdk`, the old rule's collision as the control) and
+`test/j2g/gonames.ae --program ARGS` over a program's j2g arguments, round 3's: the old rule 30 Go class names declared twice
+and 521 of the program's classes in `jrt`, the rule as built 0 and 0 (434 classes of msv and xsdlib the program's).
+
 **As built: the program's packages** (2026-12-02, stages (a) and (b) of the user's decisions of that day on the Ghidra
 program's `arbace/lang` object; doc/JOURNAL.md, "the Ghidra demo's jobs 3 and 4", "what fills arbace/lang's 6.67 GB
 object", "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"). Go's object format keeps its block
@@ -3365,6 +3388,30 @@ resource. Not done: a `:java` module without resources is no entry (`bin/java-pr
 directory for it), so its classes are listed nowhere; a scanner that opens the jar's file by its path (log4j's
 `ResolverUtil`'s `JarInputStream` over `extractPath(url)`) finds the executable, no jar. Fixtures: `test/programs/scan`,
 `test/j2g/unit/scan` (`bin/j2g-unit`'s `entries:`).
+
+**Class files by entry location** (the Ghidra demo's job 4, round 5; branch `ghidra-job4-1203`, 2026-12-04). A5's URL of a
+translated class's class file names the executable, `jar:file:EXE!/p/C.class`, so code that finds a class's jar or class
+directory from that URL finds the executable: Ghidra's `SystemUtilities.getSourceLocationForClass` takes EXE for a jar, and
+`Application.getModuleForClass` asserts that its name ends in `.jar` and takes its grandparent for the module ("Expected jar
+file but got: .../junitg1", then "module not found: work" for SleighLanguageValidator's `language_definitions.rxg`: G1's
+SolverTest, job 4's round 4). `--entry-location NAME=PATH` (with `--resources` NAME and `--entry-classes` for it; repeated)
+gives an entry the path the JDK's class path would name for it, embedded as `META-INF/arbace/locations` (`K PATH` a line,
+`arbace.j2g.meta/locations-text`); `ClassPathResources.find` and `findAll` answer a translated class's class file under the
+location of the first entry whose listing names it (A17's): `jar:file:/PATH!/p/C.class` when PATH ends with `.jar` (the
+module's jar, as an installation's `lib/`), else `file:/PATH/p/C.class` (a class directory), PATH made absolute and canonical
+as the JDK's class path makes its entries. Ghidra then finds a jar's module as its `lib/` parent's parent, or, for a
+directory, the module whose source tree holds the class's `.java` (`findModuleForJavaSource`), as from the reference's
+class directories. Still no class bytes: such a URL's connection (`NoClassFileConnection`, behind the handlers
+`LocatedFileHandler` and `LocatedJarHandler`) throws `FileNotFoundException` at `connect`, so `getResourceAsStream` answers
+null as for A5's URL; only the URL's text read back into a new `URL` (the default handlers) opens what the host's file at
+PATH holds, as the JDK would. An entry without a location, a class of no entry, and every resource keep their URLs (A5,
+A17). The program's side: a `:java` module's `:location` (`bin/java-project`: resolved as `:src`, its entry
+`resources.jars/NNN-MODULE` made even when it has no resource, listed in `WORK/locations`), which `bin/arbace-go
+--build-program` passes as `--entry-location`. Not done: `Class.getProtectionDomain().getCodeSource()` stays null for every
+class (jdk26u's `allPermDomain`, j2g's support form of java-tail-1125: a code source a class would need jrt's `Class` to hold
+its entry; no Ghidra code of G1's path asks it, only `CertificateManagerLauncher`); A17's package URLs (`getResources("p")`)
+still name the executable. Fixtures: `test/programs/locations` (a jar's and a directory's locations, the controls: an entry
+without one, the refused bytes, an absent class, a resource) and `test/programs-fail/bad-location`.
 
 **Packages from a jar's manifest** (jar-manifest-1201, 2026-12-01). jrt makes a class's `java.lang.Package` on demand
 with its name alone (`go/arbace/jrt/classloader.ae`'s `classPackage`), the JDK's answer for a class path directory; a

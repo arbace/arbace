@@ -927,6 +927,7 @@
                                                    (= 't (second x)))]
                                     (subs (name (first x)) 2))))
               watch (forms "r/Watch$1")
+              finder (forms "javax/xml/r/Finder$1")
               root (forms-in mw-cut "r/Panel$Root")
               heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
               missing (fn [f] (set (for [x (tree-seq coll? seq f)
@@ -939,6 +940,16 @@
           (check "cut iface: every field the anonymous class's code reads and sets is one of its struct's"
                  (and (seq (reads watch)) (every? (struct-fields watch) (reads watch)))
                  (pr-str [(reads watch) (struct-fields watch)]))
+          ;; ghidra-job4-1203 (2026-12-04): a JDK class's anonymous class (java.xml's TemplatesImpl$2) capturing a java.base class
+          ;; outside the world, a member's type in a program's own class alone (A8c): no field, and its reads J2g_Missing
+          (when (System/getenv "J2G_UNIT_SHOW") (run! prn finder))
+          (check "cut iface: a JDK class's anonymous class capturing a java.base class outside the world has no field of it (A8c), its String's kept"
+                 (let [sf (struct-fields finder)] (and (contains? sf "F_val_mn") (not (contains? sf "F_val_mref"))))
+                 (pr-str (struct-fields finder)))
+          (check "cut iface: and its code reads no field its struct lacks: mref's read J2g_Missing naming ModuleReference (TemplatesImpl$2's F_val_mref)"
+                 (and (contains? (reads finder) "F_val_mn") (every? (struct-fields finder) (reads finder))
+                      (some #(str/includes? (str %) "java.lang.module.ModuleReference") (missing finder)))
+                 (pr-str [(reads finder) (struct-fields finder) (missing finder)]))
           (check "cut iface: an inner class of a class not in the world reads no this$0 (Panel.this is J2g_Missing)"
                  (and (seq root) (not (contains? (reads root) "F_this_0"))
                       (some #(str/includes? (str %) "class r.Panel is not in the closed world") (missing root)))
@@ -2025,6 +2036,56 @@
                (and (str/includes? f "META-INF/arbace/entries") (str/includes? f "JarURLConnection")))
         (println "skip  entries: jdk/forms' ClassPathResources predates A17 (bin/jrt-convert predict, then the night's update)")))))
 
+;; The Ghidra demo's job 4, round 3 (2026-12-04): a program's own class under the JDK's prefixes stays the program's (J2G-SPEC
+;; §4.2, "As built: a program's own classes under the JDK's prefixes"). Fixture test/j2g/unit/jdklike, a class path entry's
+;; forms: com.sun.demo.XmlChars and com.sun.xml.util.XmlChars (msv's), one simple name in two com.sun packages, and
+;; javax.xml.bind.Probe (a tool-module prefix, javax/xml/, in a package no JDK module holds); test/j2g/unit/jdklike-jdk, a
+;; :jdk-extra module's entry (bin/java-project's NNN-java.xml): javax.xml.Probe (a package jdk/forms holds) and, with the
+;; platform (J2G_UNIT_PLATFORM), com.sun.org.apache.xerces.internal.jaxp.Probe (one only java.xml's module holds). The
+;; control: the old rule (program-classes empty) puts both XmlChars in jrt as XmlChars, round 3's collision.
+(defn test-program-classes []
+  (let [platform (System/getenv "J2G_UNIT_PLATFORM")
+        platform (when (and (seq platform) (.isDirectory (io/file platform))) platform)
+        opts {:program true
+              :resources ["test/programs/resources/resources/a" "test/programs/resources/resources/b"]
+              :entry-classes ["a=test/j2g/unit/jdklike" "b=test/j2g/unit/jdklike-jdk"]
+              :outside (when platform [(outside/platform-source platform)])}
+        named (fn [ns] (vec (for [n ns] [(nm/pkg-of n) (#'nm/go-class-name** n)])))
+        demo "com/sun/demo/XmlChars" util "com/sun/xml/util/XmlChars" bind "javax/xml/bind/Probe"
+        jx "javax/xml/Probe" xerces "com/sun/org/apache/xerces/internal/jaxp/Probe"
+        ;; the control first: no program classes, the old rule
+        _ (reset! nm/program-classes #{})
+        old (named [demo util (str demo "$Inner")])
+        none (#'jm/program-classes! (dissoc opts :entry-classes) "jdk/forms")
+        none-set @nm/program-classes
+        o2 (#'jm/program-classes! opts "jdk/forms")
+        pc @nm/program-classes
+        new (named [demo util (str demo "$Inner") util bind])
+        jdk (named [jx xerces])
+        own [(nm/own-class? demo) (nm/user-class? util) (nm/qualified? bind) (nm/own-class? bind)]
+        _ (reset! nm/program-classes #{})]
+    (check "program classes: control: the old rule puts both XmlChars in jrt, one Go name (round 3's collision)"
+           (= [[:jrt "XmlChars"] [:jrt "XmlChars"] [:jrt "XmlChars_Inner"]] old) (pr-str old))
+    (check "program classes: without --entry-classes none (the shipped, gate, javac and samples' runs: the old rule)"
+           (and (= #{} none-set) (not (contains? none :entry-class-names))) (pr-str none-set))
+    (check "program classes: the entry trees' classes under the JDK's prefixes in no JDK package, top-level"
+           (= (cond-> #{demo util bind} (not platform) (conj xerces)) pc) (pr-str (sort pc)))
+    (check "program classes: the trees' classes read once (:entry-class-names, the entries' listing's)"
+           (= 2 (count (:entry-class-names o2))) (pr-str (:entry-class-names o2)))
+    (check "program classes: each named and placed as the program's (lang, J_..._J), their nested classes too: two names"
+           (= [[:lang "J_com_sun_demo_XmlChars_J"] [:lang "J_com_sun_xml_util_XmlChars_J"]
+               [:lang "J_com_sun_demo_XmlChars_Inner_J"] [:lang "J_com_sun_xml_util_XmlChars_J"]
+               [:lang "J_javax_xml_bind_Probe_J"]] new)
+           (pr-str new))
+    (check "program classes: own-class? and user-class?; under a tool-module prefix not qualified (no Jv_), the program's own"
+           (= [true true false true] own) (pr-str own))
+    (check "program classes: a :jdk-extra tree's class of a package jdk/forms holds stays the JDK's (jrt, named as before: Jv_, javax/xml/ a tool-module prefix)"
+           (= [:jrt "Jv_javax_xml_Probe"] (first jdk)) (pr-str jdk))
+    (if platform
+      (check "program classes: a :jdk-extra tree's class of a package only the platform holds (java.xml's) stays the JDK's, Jv_"
+             (= [:jrt "Jv_com_sun_org_apache_xerces_internal_jaxp_Probe"] (second jdk)) (pr-str jdk))
+      (println "skip  program classes: no platform (J2G_UNIT_PLATFORM): java.xml's own packages unchecked"))))
+
 ;; jar-manifest-1201: a class path jar's manifest gives the packages of its classes their attributes, as jdk26u's
 ;; BuiltinClassLoader.definePackage(String, Manifest, URL) does (the package's section first, then the main section)
 (defn test-package-manifest []
@@ -2478,6 +2539,7 @@
   (test-inherited-static-accessor)
   (test-forname)
   (test-entries)
+  (test-program-classes)
   (test-package-manifest)
   (test-rank)
   (test-outside)

@@ -30296,6 +30296,63 @@ arguments, enough to break a tie. Shown on the JDK itself: the ARM module's thre
 `-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic` give byte for byte Arbace's ARM8_le and ARM8m_le (and its default
 the reference's). Matching would mean porting HotSpot's x86 log stub; not a small gap, left to the main session.
 
+## 2026-12-03 — the Ghidra demo's job 4 (junitg1) on `ghidra-job4-1203`: rounds 1 and 2, 362 of 377 methods as on the JDK
+
+The branch, off next ee7322519: four jrt members of job 3's unreached sites (8866b5242 `System.loadLibrary` and
+`Runtime.loadLibrary`, fe6170560 `ForkJoinPool.helpAsyncBlocker`, 6836e80aa `VM.getFinalRefCount`, `VM.geteuid`,
+`CDS.isSingleThreadVM`, `CDS.keepAlive`, each with its test; 34e2d24d9 doc/go/JRT-NOTES.md's section on the four sites left:
+`System.console()`, `ForkJoinPool.commonQueue()`, `getJavaLangInvokeAccess`, `setJavaUtilConcurrentTLRAccess`). Job 4 is the
+demo's G1 test program (arbace-ghidra's `plan/softwaremodeling.edn` with `plan/tests-g1.edn`: SoftwareModeling's 34 test
+classes with JUnit 4.13.2 from its sources, RefJUnit the reference's listener), built at 34e2d24d9 on the program base of
+`j2g-cut-iface-1201` (main e89f5c3b5's gate build) by `.tmp/runs/proof-junitg1.sh`, judged by the demo's `bin/test-g1 judge`
+against `ref/junit-softwaremodeling-jdk26.edn`. By day under the heavy lock (the main session's leave of 2026-12-03).
+
+Round 1 (the demo's plan as it was): j2g 1 h 56 min at 26.5 GB, build-go 37 min at 13.0 GB, the run 12 s; 106 of 377 as on
+the JDK, 271 differ (159 UnsupportedOperationException, 90 NoClassDefFoundError, 18 ExceptionInInitializerError, 3
+FileNotFoundException, 1 Exception), the control failing as it must. j2g's report named only the four known jrt gaps.
+
+The causes without a rebuild. RefJUnit records only an exception's class and has no stack-trace switch; the executable is
+stripped (`-ldflags=-s -w`) but keeps Go's `.gopclntab`. A 70-line Go program over `debug/elf` and `debug/gosym` (TamaGo's
+go, the worktree's `.tmp/r2/sym/`) finds a function's entry by name and names return addresses; gdb (`.tmp/r2/bt.gdb`, the
+signals Go uses passed silently) breaks at `arbace/jrt.(*Throwable).Impl_FillInStackTrace__Throwable`, which every Java
+exception's construction calls, and prints the return address at the stack pointer and those of the frame-pointer chain
+(`$rbp`, `[$rbp+8]`; Go keeps frame pointers on amd64). Named, they are each exception's Go stack, whose function names are
+j2g's (`arbace/jp_5.J_ghidra_program_model_data_DataUtilities_J_IsValidDataTypeName_String__Z`), and `J2g_Missing`'s caller
+is the method j2g stubbed, whose reasons j2g's `report.edn` `:unavailable` lists. The 34 classes took two minutes. Considered
+first: a jrt switch printing each Throwable's stack (a rebuild, 40 minutes, and j2g rewrites `throwable.ae` in a split
+program), the JUnit runner's own text listener (the entry is fixed at j2g time).
+
+Both causes were the demo plan's, none Arbace's machinery: commons-lang3 and commons-collections4 were Generic's binary
+jars, so declared outside the world (A8b) and each method calling one a stub (`DataUtilities.isValidDataTypeName`'s
+StringUtils in every built-in DataType's `<clinit>`: the 18 ExceptionInInitializerError and the 90 NoClassDefFoundError
+after them; IteratorUtils, ListOrderedSet, MultiValuedMap, CollectionUtils, ArrayUtils, Pair the rest), and the path
+properties were relative (`java.io.tmpdir "."`), which Ghidra's `ApplicationUtilities.getSystemPropertyFile` refuses (the
+reference passes absolute paths). None of the NoClassDefFoundError was an msv, xsdlib or isorelax class.
+
+Round 2, the plan fixed privately (`.tmp/r2/patch-plan.ae` over round 1's program.edn: the two libraries modules of sources,
+`:closure {:optional ["**"]}`, Generic's `:deps`; the properties absolute under the test work): read 259 and 364 files, 0
+javac errors; j2g 1 h 38 min at 26.9 GB, build-go 27 min at 13.8 GB (a 1.34 GB executable), the run 21 s; **362 of 377 as
+on the JDK, 15 differ, 0 extra**, the control failing as it must. The main session adopted the fix in the demo (arbace-ghidra
+g1i dde4467: `plan/softwaremodeling.edn`'s two modules, `plan/tests-g1.edn`'s `$work`, `$tmp` and `$tree`, which `bin/test-g1
+plan` makes absolute under WORK; the program.edn it makes equals round 2's as data but for Generic's `:deps` order).
+
+The 15 left, from the same stacks on round 2's executable:
+- CharDataTypesRenderTest's 12: its field `Charset.forName("IBM-Thai")` throws UnsupportedCharsetException in each test's
+  constructor. IBM-Thai (jdk26u's `make/data/charsetmapping/charsets`: IBM838, package sun.nio.cs.ext, type sbcs, aliases
+  cp838, ibm838, ibm-838, 838) is not among the Go build's eight extended charsets (`overlay/jdk/java.base/sun/nio/cs/ext/
+  ExtendedCharsets.java`, 86e39a3fd, the user's decision of 2026-11-24: those jdk26u's tests name). Not environmental (the
+  reference JDK has jdk.charsets): the fix is Arbace's, IBM838 generated as the standard SBCS charsets are and named by
+  ExtendedCharsets, then `bin/jrt-convert update`; it widens that decision, so it waits for the main session.
+- SolverTest's 3: `Application.initializeLogging` reaches log4j-core's `XmlConfiguration`, a stub (java.xml is outside G1's
+  world), whose UnsupportedOperationException escapes `Msg.info` into testGetOperandExportSize16; the next two find the
+  Application half made (NullPointerException in `SleighConstructorTraversal.traverse`). Past it, `SleighLanguageProvider`
+  calls `SleighLanguageValidator.validateLdefsFile` (msv and isorelax, stubs too). The fix is the plan's: G3's two
+  additions, java.xml as `:jdk-extra` and GX1's msv modules of sources.
+
+Proposed, not built: the symbolizer as Arbace's tool (`tools/gosym`, Go, built by TamaGo's go like `tools/gateaudit`, with a
+`bin/throw-trace EXE ARGS...` driver doing the gdb part and printing each exception's stack in Java's names); it needs only an
+executable's `.gopclntab`, so it serves every program build, stripped or not.
+
 ## 2026-12-03 — The user's decisions of the morning: Math.log a recorded divergence (GJ2), the key-window batch merged, job 4 tonight
 
 The user's three decisions, each as recommended:
@@ -30564,3 +30621,240 @@ when round 4's j2g line appeared in junitg1-4/steps.txt (the 33 GiB ticket waite
   console-null and console-tty (java.io.Console; the first run of the check had console-tty failing on the missing IOError, fixed by 60cd100a8 and 304bb1a66). Each 5 to 6 s.
   The Go test (jrt package, amd64 and arm64 under qemu-user) passed on 12-03, with the arm64 TestHostFileLock skip as designed; `bin/jrt-convert verify` was not run (the coordinator's
   decision: the update compared all forms with the committed ones, the night gate's --full verifies with a current tool).
+
+## 2026-12-04 — A program's own class under the JDK's prefixes stays the program's (j2g; the Ghidra demo's job 4, round 3)
+
+What failed. Round 3 of job 4 (SoftwareModeling's JUnit tests with java.xml as `:jdk-extra` and msv, xsdlib, isorelax and relaxngDatatype
+as modules of sources; `.tmp/night/junitg1-3/`, args `junitg1-j2g.args`) ran j2g 1 h 54 min (27.9 GB peak) and failed its checks: 686
+"Go name X declared more than once in package jrt" (e.g. `XmlChars_New` in `com_sun_msv_scanner_dtd_XmlChars.go` and
+`com_sun_xml_util_XmlChars.go`; `(dynCore).Is_Comparator` in lang and jpdyn, from `com.sun.msv.datatype.xsd.Comparator` beside
+`java.util.Comparator`) and nine import cycles (jrt imports jp_4 for `com_sun_msv_reader_relax_core_RELAXCoreReader.go`, jp_4
+imports jp_1, jp_1 imports jrt). The cause: `arbace.j2g.names/pkg-of` puts every class under a JDK prefix (`java/`, `javax/`, `jdk/`,
+`sun/`, `com/sun/`, `org/xml/`, `org/w3c/`, ...) into jrt, named by its simple name; msv's `com.sun.msv.*` and xsdlib's
+`com.sun.xml.util`, read as the program's sources, were taken for the JDK's.
+
+The rule as built (doc/go/J2G-SPEC.md §4.2, "As built: a program's own classes under the JDK's prefixes"): a class under a JDK prefix
+stays the JDK's unless it is the program's own, `names/program-classes`: a top-level class of j2g's `--entry-classes` trees (the program's
+class path entries, which `bin/arbace-go --build-program` and the proof scripts pass for each `:java` module) whose package the JDK does
+not hold, neither the converted JDK (`--jdk`'s forms tree has `p.ae`) nor the platform (`--outside-platform`'s exploded modules have a
+class file in `p`). Those classes and their nested ones are placed and named as any program class (lang or jp_K, `J_..._J`) and are not
+`qualified?` under a tool-module prefix. `arbace.j2g.main/program-classes!` sets the set at the run's start, before any name is asked,
+and keeps the trees' class names for the entries' listing (read once, as before). A class of a JDK package stays the JDK's, the JVM's
+own rule (a class path class in a named module's package is the module's), so java.xml's `:jdk-extra` tree (`NNN-java.xml`, also an
+`--entry-classes` tree) stays in jrt, named as before; its packages outside `jdk/forms` (Xerces') are known from the platform, which a
+`:jdk-extra` program declares anyway (`:outside [:platform]`; doc/go/BUILD.md's paragraph says so now).
+
+Alternatives considered. (1) `--entry-classes` alone as the program's classes: java.xml's tree is one of them, so java.xml would have
+moved into the program's packages. (2) `--java-namespaces` trees: `WORK/forms.all` holds java.xml's forms too, and the Clojure suite's
+`:jdk-extra` program passes its java.xml forms that way without a platform. (3) The reverse, the JDK's class set alone (everything
+under a prefix the JDK does not hold is the program's): it would also judge the shipped world's and javac's tool world's classes (jrt's own
+`jdk.internal.jrt.*`, the JDK build's tools), which no platform holds, so the shipped names could move. (4) A list of Ghidra's packages
+(`com/sun/msv/`, ...) beside the prefixes, as tool-module-prefixes is: not generic. (5) A whole tree is the JDK's when one of its packages
+is: a jar bundling `javax.xml.*` beside its own packages would put its own classes in jrt. Chosen: (1) narrowed by the JDK's packages,
+which acts only on classes j2g is told are the program's, so every run without `--entry-classes` is unchanged by construction.
+
+Nothing else changes. `program-classes` is empty without `--program` and `--entry-classes`; then `pkg-of` and `qualified?` take the
+old branches, and every Go name and package of the shipped and gate builds, javac's tool world (`--build-java`), Java's compiled level
+and the Clojure suite's programs are as before (only `bin/arbace-go`'s build_program passes `--entry-classes`: grep of bin/ and test/).
+With it, the set holds only classes under a JDK prefix: the samples of `test/programs` with `:java` modules (classpath, junit4, outside,
+java-project, scan) hold none (their sources' packages and the fixture jars' entries searched), so their names are unchanged too.
+
+Measured (light; no j2g run of the program). `test/j2g/gonames.ae --program ARGS` (new: a program's world from a j2g argument file, the
+converted JDK and jrt's manifest beside every class of the inputs, named under the old rule and under the rule as built) over round 3's
+`junitg1-j2g.args`, 60 s, 0.8 GB: 7,386 JDK classes, 11,035 classes of the inputs, 8,746 in the 15 `--entry-classes` trees; 434 top-level
+classes the program's own under the JDK's prefixes (msv's 331 and xsdlib's 103, none of java.xml's), 521 with their nested ones. Old rule:
+30 Go class names declared twice in jrt (the 63 Go files round 3's 686 member collisions name are all among their classes; e.g.
+AttributeState x4, XmlChars x2, Comparator, Field, Proxy, TimeZone, Util x3 beside the JDK's) and 521 program classes in jrt (round 3's
+import cycles: jrt importing the program's package). Rule as built: 0 and 0. `bin/j2g-unit`'s new `test-program-classes` (fixtures
+`test/j2g/unit/jdklike`: `com.sun.demo.XmlChars` and `com.sun.xml.util.XmlChars`, `javax.xml.bind.Probe`; `jdklike-jdk`, a `:jdk-extra`
+tree: `javax.xml.Probe` (a package jdk/forms holds) and `com.sun.org.apache.xerces.internal.jaxp.Probe` (only the platform's java.xml));
+its control, the old rule, gives both XmlChars the Go name XmlChars in jrt: 8 of 8 pass. The whole `bin/j2g-unit`: 390 pass, 7 fail
+(invokers 6, type annotations 1), the same 7 failing with HEAD's j2g sources on this host executable (j2g-cut-iface-1201's base).
+`bin/java-project test` (REPR_JAVA_EXE javac-3cd222edc473b33e161d, the same host): 75 passed, 0 failed. `bin/javac-vendor names` (gonames'
+worlds): the shipped world's 7,386 and javac's tool world's 11,036 classes, 0 Go names declared twice, as before. No heavy run.
+
+## 2026-12-04 — The Ghidra demo's job 4, round 3 on ghidra-job4-1203: two merges of jrt-1203, :resource-shadow, java.xml's resources left to the JDK's data; round 4 started
+
+Round 3 (`.tmp/night/junitg1-3/steps.txt`, the proof script `.tmp/runs/proof-junitg1-r3.sh`; demo repo /root/arbace-ghidra.git,
+branch g1i) was round 2's program with its two classes of failures addressed: java.xml as a `:jdk-extra` module (msv's RELAX NG
+validation, plan/tests-g1.edn) and msv, xsdlib, isorelax and relaxngDatatype from sources at msv trunk r1680 (GX1 (a), GX2), and
+IBM-Thai in the extended charsets (the user's widened rule of 2026-12-03, CharDataTypesRenderTest's 12 methods). What it took,
+in order:
+
+- 83b03e1a8 merged mac/jrt-1203 at e82c5f1d1 (java.io.Console, A23-A25 from g3-jrt-1203, A28-A37 from g4-jrt-1203): the journal and
+  doc/go/JRT-NOTES.md keep both sides; go/arbace/jrt's generated `standin_lang.ae`, `manifest.edn`, `manifest_test.ae` and
+  `reflect_tables.ae` were regenerated by `bin/jrt standins` and `bin/jrt manifest` and found equal to the textual merge.
+- The first read stopped on xsdlib's, isorelax's and msv's root `version.properties` (20050913, 20030108, 20050913: their build's
+  metadata, read only by msv's command-line Driver, outside msv's cut): a resource outside META-INF in two modules that differ is an
+  error in `bin/java-project`. ffa48c9e8 added `:resource-shadow` (a program's vector of such paths): as on a class path, the first
+  module's copy answers getResource (`WORK/resources.all`), the later ones are listed in `WORK/resources.shadowed` and stay in their
+  own module's `resources.jars` directory; any other duplicate is still an error (res-dup.edn's control unchanged); fixture
+  `res-shadow.edn` with a control for a bad value; doc/go/BUILD.md. The demo's g1i 5c47155 lists `version.properties` (plan/tests-g1.edn).
+  Alternatives considered: dropping the three files (the Driver could no longer answer its version: a silent change of behaviour);
+  accepting every duplicate (would hide the conflicts the error exists for).
+- beb3ed854 merged mac/jrt-1203 at 94af4306a (IBM838 in ExtendedCharsets with its jdk/ forms); no conflict.
+- j2g refused java.xml's `resources.jars` directory after 12 s ("XSLTInfo.properties is embedded already"): 108 of java.xml's 218
+  resources are in `jdk/data`, the JDK's resource data every program embeds (93 byte-equal; 15 the build's copies with the properties'
+  comments stripped, as the JDK image serves them). caffe39a7: `bin/java-project` leaves a `:jdk-extra` module's resource that the
+  program's JDK data holds (`jdk/data`, or `$JRT_CONV`'s beside a converted JDK) to the JDK's copy, listed in
+  `WORK/resources.jdk-data`; the other 110 stay the module's. A15's check in `test/java/project/test.bash` holds the rule (no file in
+  both, every listed one in `jdk/data`, JDKCatalog.xml and XMLMessages.properties among them); `bin/java-project test` 75 of 75 (with
+  `REPR_JAVA_EXE` javac-3cd222edc473b33e161d and the j2g-cut-iface-1201 base as `ARBACE_HOST_EXE`; without them 38 of 75, the tools
+  missing). 7e847762f names the rule in the script's header (applied after round 3's read had finished: the first edit, made while
+  the read executed the script, was reverted to the exact bytes at once). Alternative considered: java.xml's copy over the JDK's (the
+  15 with comments would differ from what the JDK image serves).
+- j2g then ran 1 h 53 min 49 s (27.9 GB peak, under the heavy lock at 36 GiB) and failed on the program's own `com.sun.*` classes
+  taken for the JDK's: fixed by e3cbb6270 (the entry above). `jrt-lacks.txt` named 3 sites, none fatal.
+
+Disk: the proof script stops under 30 GiB free before each heavy step. It stopped three times (01:43Z, 02:08Z, 08:19Z); each time the
+main session freed space (rounds 1 and 2's executables and copies; the worktrees rust-s23-1203, rust-host-1203b and rust-600r-1201,
+their `.tmp` scratch kept in the main checkout's `.tmp/keep/`; Go's build cache trimmed by `gocache_trim`, never while a Go build
+ran) and restarted the script, which resumes at the step.
+
+Round 4 (`.tmp/night/junitg1-4/`, `.tmp/runs/proof-junitg1-r4.sh`, at e3cbb6270 with g1i 5c47155) ran its light steps at 04:30-04:54Z
+(read, classpath, args: 198 lines, entry RefJUnit, 17 properties) and was started by day at 08:21Z under the user's day leave for
+2026-12-04; its j2g was admitted at about 09:15Z (reachability 58,469 classes, 323,232 methods). Its judge goes into the demo's
+plan/G1.md §13 and its results, with a journal entry here.
+
+## 2026-12-04 — j2g: a captured local whose field a class does not have is a missing part, not a read of that field (the Ghidra demo's job 4, round 4)
+
+What failed. Round 4's j2g passed (1 h 59 min 41 s, 27.9 GB), and its build stopped in package jrt after 4 min 39 s:
+`jrt/com_sun_org_apache_xalan_internal_xsltc_trax_TemplatesImpl.ae:190:79: t.F_val_mref undefined (type
+*Jv_com_sun_org_apache_xalan_internal_xsltc_trax_TemplatesImpl_2 has no field or method F_val_mref)`, and the same at 193.
+java.xml's TemplatesImpl.createModule (jdk26u, src/java.xml/share/classes/com/sun/org/apache/xalan/internal/xsltc/trax/
+TemplatesImpl.java, lines 399-430) makes an anonymous ModuleFinder ($2) whose find and findAll capture two locals: `String mn`
+and `ModuleReference mref` (itself the anonymous ModuleReference $1). java.lang.module is not in the converted JDK, so
+ModuleReference is a java.base class declared outside the world. Under A8c (`arbace.j2g.model/member-class?`) such a class is
+a member's type only in a program's own class, and java.xml is the JDK's. So decls/extra-fields gave $2 no `val$mref` field
+(m/member-desc?), and decls/class-methods dropped $2's constructor, whose real descriptor names the class: no instance of $2
+exists. But decls/captured-fields mapped every capture to its field's read, and code/missing-reason had no case for a local,
+so find and findAll read a field the struct does not have. ($1 itself was dropped: "superclass java/lang/module/ModuleReference
+unavailable".) Round 4's java.xml is a `:jdk-extra` module read from jdk26u, new in round 3. The own-class case, an anonymous
+class capturing a java.awt.Component, was fixed on 2026-12-01 (j2g-cut-iface-1201, extra-fields' member-desc?), and its
+readers then had their fields.
+
+The rule as built. decls/captured-fields maps only the captures whose field extra-fields gives the class (the same predicate,
+for a local or anonymous class's own captures and for those read through enclosing instances, javac's this$0.val$x). It keeps
+the others in the map's metadata, `:missing {id [class type]}`. code/missing-reason's new `:local` case makes a read of such a
+capture a missing part, named by fdesc-missing ("class java.lang.module.ModuleReference is outside the closed world:
+declarations only, from java.base (the platform)"), so the method's body is J2g_Missing at that point, as for any member it
+cannot have. A constructor's own map (its captured locals from its parameters) is unchanged: a kept constructor's real
+descriptor passes the same predicate.
+
+Checked. `test/j2g/unit.ae`'s test-cut-iface has a new fixture, `test/j2g/unit/cutiface/javax/xml/r/Finder.ae`: a JDK class's
+anonymous Runnable capturing a ModuleReference and a String. Two new checks: the struct has F_val_mn and no F_val_mref; and its
+code reads no field its struct lacks, mref's read J2g_Missing naming ModuleReference. The control: with HEAD's decls.ae and
+code.ae the second fails (1 failed). The whole `bin/j2g-unit` (J2G_UNIT_EXE the j2g-cut-iface-1201 base, as for e3cbb6270):
+392 pass, 7 fail, the same 7 (invokers 6, type annotations 1).
+
+Scanned. Over round 4's j2g output (`.tmp/night/junitg1-4/j2g/prog`), every go/method's reads of `(.-F_val_x t)` were held
+against its receiver's struct, by a scan in the worktree's `.tmp/tmp/capscan.py`. Over 55,922 structs and the 584 receiver
+types that read captured fields, this one read is the only one of a field its struct lacks. Go stopped at jrt, so other kinds
+of error in later packages are not known yet. Round 4's j2g runs again with the fix.
+
+Alternatives considered. (1) Giving such a capture a field anyway (Go's any). A8c keeps java.base's outside classes out of
+the JDK's members on purpose: the world's classes keep the members they have without the declarations, and jrt's
+hand-written code is written against them. (2) Refusing the whole class $2. Its other methods and its use as a ModuleFinder
+type are fine; only the reads of mref cannot be.
+
+## 2026-12-04 — Class files by entry location: a translated class's class file answers under its entry's jar or directory (the Ghidra demo's job 4, round 5)
+
+Why. Round 4 of junitg1 (SoftwareModeling's 34 JUnit classes, 377 methods) gave 374 of 377 equal to the JDK; SolverTest's
+testGetOperandExportSize16/32/64 failed with a NullPointerException. The main session found two causes. The first, the demo's
+(g1i 9d90c19): `java.class.path` named a flat copy with its own application.properties, so Ghidra's layout found no modules.
+The second, Arbace's: rerun alone with the symlink in place (`.tmp/ghidra/work/test-g1-job4-1203-4/rerun-solver/`), the layout
+finds the tree, but `Application.getModuleForClass` (Ghidra 12.2's Ghidra/Framework/Generic/src/main/java/ghidra/framework/
+Application.java, lines 276-306) logs "Expected jar file but got: .../junitg1" and SleighLanguageValidator then reports "Could
+not find language_definitions.rxg ... module not found: work". `SystemUtilities.getSourceLocationForClass` (Ghidra/Framework/
+Utility/src/main/java/ghidra/util/SystemUtilities.java, lines 360-395) takes `getResource("p/C.class")`'s URL: for `file:` it
+walks up the package's levels to the class directory; for `jar:` it takes the file before `!`. A5's URL of a translated class's
+class file names the executable, `jar:file:EXE!/p/C.class`, so Ghidra takes EXE for a jar, asserts its name ends in `.jar`, and
+uses its grandparent (`work`) as the module. On the JDK the reference's class path entries are class directories (bin/ref-g1's
+cp_runtime, `$W/classes/MODULE`): the class's URL is `file:DIR/p/C.class`, DIR `isDirectory()`, and the module is the one whose
+source tree holds `p/C.java` (`findModuleForJavaSource`). G4, in release mode, meets the same assertion: its jars' entries need
+their own paths (`MODULE/lib/MODULE.jar`).
+
+What was built (opt-in: no program without a location changes).
+- j2g `--entry-location NAME=PATH` (repeated; NAME a `--resources` directory's name, an error otherwise or when named twice):
+  embedded as `META-INF/arbace/locations`, `K PATH` a line (`arbace.j2g.meta/locations-resource`, `locations-text`;
+  `arbace.j2g.main/entry-locations`, written by write-meta-resources! beside the classpath, owners and entries indexes).
+- jrt's own Java `jdk.internal.jrt.ClassPathResources` (overlay/jdk/java.base): `find` and `findAll` answer a translated class's
+  class file through `classFileURL`: under the location of the first entry whose A17 listing names `p/C.class`,
+  `jar:file:/PATH!/p/C.class` when PATH ends with `.jar`, else `file:/PATH/p/C.class`, PATH canonical (absolute when it cannot
+  be), as jdk26u's class path (`jdk.internal.loader.ClassLoaders`' `toFileURL`, `URLClassPath`) makes its entries' URLs; without
+  a location (or an entry) A5's URL. The URL is made with a handler of its own (`LocatedFileHandler`, `LocatedJarHandler`, a
+  subclass of the JDK's jar handler for its parsing) whose `NoClassFileConnection` throws FileNotFoundException at connect: A5's
+  "no class bytes" is kept, `getResourceAsStream` null. Only the URL's text read back into a new URL opens the host's file at
+  PATH, as on the JDK. `bin/jrt-convert update` converted it into jdk/forms.
+- A `:java` module's `:location PATH` (test/java/project.ae's module keys, resolved as `:src`, its plan line `location`):
+  `bin/java-project` makes the module's entry `resources.jars/NNN-MODULE` even without resources (A17's "Not done": a module
+  without resources was no entry, so its classes were listed nowhere: Utility, DB, FileSystem in G1) and lists it in
+  `WORK/locations`; `bin/arbace-go --build-program` passes `--entry-location NNN-MODULE=PATH` after the module's
+  `--entry-classes`, and keys the program by that file too.
+- Not done: `Class.getProtectionDomain().getCodeSource()` stays null for every class (java-tail-1125's support form, jdk26u's
+  allPermDomain): following the location needs jrt's Class to hold its entry, not trivial, and in Ghidra only
+  CertificateManagerLauncher (Ghidra/Framework/Project) asks it, outside G1. A17's package URLs (`getResources("p")`) still name
+  the executable.
+- Docs: ClassPathResources' header, J2G-SPEC §10.3 "Class files by entry location", JRT-NOTES "Resources by URL", BUILD.md
+  "A module's location", bin/java-project's and bin/arbace-go's headers, j2g's usage.
+- Fixtures: `test/programs/locations` (three modules: lib located at a jar, app at a class directory, plain at none; its run
+  prints each URL and the jar or directory Ghidra's getSourceLocationForClass finds; the controls: plain keeps A5's jar: URL
+  naming no .jar, a located class file's bytes are refused, an absent class has no URL, a resource keeps its embedded URL), and
+  `test/programs-fail/bad-location` (a `:location` that is no path must fail the build at java-project's plan). Checked now:
+  java-project's plan of both (the locations' lines; the refusal's message), j2g's option and index text on the tools' host, the
+  sample's Java by the JDK's javac. Its run waits for the next base build (`bin/arbace-go --build-program --check locations`).
+
+Alternatives considered. (1) Changing A5 for every program, e.g. a jar: URL of a made-up `MODULE.jar` beside the executable:
+it changes every program's URLs and would still not give Ghidra a module directory in development mode. (2) A program.edn
+key `:entry-locations {MODULE PATH}` outside `:java`: the location is a property of a class path entry, which `:java`'s
+modules are, and java-project already numbers and makes the entries; a key beside `:resources` there keeps it in one place.
+(3) Giving the location's real class bytes (opening the jar): A5's stance is that the Go build has no class files.
+
+The demo. g1i de87b88: plan/tests-g1.edn's `:locations`, the Ghidra modules (Utility, Generic, DB, Gui, Help, Docking,
+FileSystem, Project, Graph, SoftwareModeling, and the test sets SoftwareModeling.test and .test-slow) at
+`$tree/Ghidra/Framework/MODULE` (the run's private tree), which bin/test-g1 plan puts as each module's `:location`; third-party
+modules none. The G4 plan's note: g4a bcc7c92 (plan/G4.md §1 item 2).
+
+Round 5's base. The program base and javac's tool of rounds 2-4 (gate-exe/cf7c3962..., javac-3cd222...) were pruned from the
+main checkout's `.tmp/gate-exe` at about 17:30Z, outside this branch's runs. Round 5 takes gate-exe/62e3c725778fb6781a2d
+(f8b8d856, an ancestor of this branch; arbace/lang unchanged since) and javac-9ca3867c..., hard-linked into the worktree's
+`.tmp/base5` and `.tmp/javac5`, so no prune takes them mid-run; `.tmp/runs/proof-junitg1-r5.sh` is round 4's script with them,
+the `--entry-location` arguments, a guard that jdk/forms holds the change, and the heavy declarations from round 4's peaks (j2g
+30 GiB, build-go 18 GiB with GOMEMLIMIT 16GiB).
+
+Round 5's run so far: the light steps at 18:15-18:46Z (26 modules read afresh with javac-9ca386, 238 j2g arguments, 12
+`--entry-location`s); `bin/jrt-convert update` 34 min 30 s at 11.9 GB (1 form changed: ClassPathResources; the provenance's host
+line, which came out empty, kept as committed: the same tool, 9ca386); goi's table regenerated into `.tmp/gotable5` (j2g-cut-iface-
+1201's target/ was removed at 18:45Z for disk; 17 min, 26.9 GB, from this checkout's go/, which differs from f8b8d856 in jrt's Go
+forms alone). The j2g ticket waited 19:09-20:43Z at 30 GiB as the head of the queue (the Rust night launch's 18 GiB declaration
+and job1's checks held the slots), was re-ticketed at 27 GiB (round 4's peak 26.6 GiB) on the coordinator's word, and j2g started
+at 21:59Z. Its build, run and judge are recorded in a later entry.
+
+## 2026-12-05 — The Ghidra demo's G1 tests: 377 of 377 on the Go build (job 4's round 6); job 1's samples 10 of 10
+
+- **Result.** Job 4's round 6 has SoftwareModeling's 34 JUnit classes (JUnit 4.13.2) translated by j2g and built for Go.
+  Arbace is this branch at 098627886; the demo repo arbace-ghidra is g1i at 5a70ab1. **377 of 377 methods are as on the
+  JDK** (result and stdout), with 0 extra. The negative control (SolverTest.testAnd made `:fail` in the reference) fails, as
+  it must. j2g took 1 h 30 min (27.0 GiB peak) and build-go 38 min (15.5 GiB). The record is the demo's
+  `results/junit-softwaremodeling-go.edn` and plan/G1.md §13 (d563f33).
+- **The three methods rounds 4 and 5 lost.** SolverTest's `testGetOperandExportSize16/32/64` load a Sleigh language through
+  Ghidra's Application. Three causes, each found from the previous fix's run:
+  1. The run's `java.class.path` was a flat copy outside Ghidra's tree, so the layout had no modules. Fixed in the demo
+     (9d90c19): a symlink into the run's private tree, the reference's entry.
+  2. A translated class's class-file URL named the executable (A5), so `Application.getModuleForClass` took it for a jar and
+     assigned the wrong module. Fixed in Arbace by class files by entry location (8825e3731; its entry above).
+  3. commons-io's `FilenameUtils`, which SleighLanguageFile calls, was a declarations-only stub of the binary jar. Fixed in
+     the demo plan (5a70ab1): commons-io 2.19.0 from its sources, as commons-lang3 in round 2.
+  Each cause was confirmed before its fix: the first by a single-class rerun on round 4's binary, the others by the logs of
+  rounds 5 and 6.
+- **Job 1** (next 9d7615fea, on the essential gate's go-build at key 62e3c725): all ten samples of `test/programs` that G1
+  touches pass their own runs:
+  - properties, junit4, java-project, services, resources, reflect-meta, refusals, hello-java, mixed and outside.
+  - outside's two controls fail with "outside the closed world" as required.
+  - `bin/java-project fetch --check` ok, `test` 68 of 68, `bin/jrt deflate` 171 of 171 with its control.
+  - No Arbace change was needed.
+- **The night's disk.** Two concurrent Go builds (round 6's and job 1's outside) took free space from 34 GB to 3 GB. I freed
+  space only from superseded or rebuildable outputs: round 5's executables and j2g output, the jrt worktree's build
+  intermediates, and next's and two idle Rust worktrees' caches. Earlier, removing j2g-cut-iface-1201's `target/` broke round
+  5's script, which read that worktree's goi table; it was regenerated into `.tmp/gotable5`. The lesson is kept: before
+  freeing a worktree's outputs, grep every worktree's run scripts for its path.

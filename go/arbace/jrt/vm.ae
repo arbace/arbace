@@ -4,7 +4,8 @@
 ;; and the other caches' static initializers call them.
 (in-ns 'go.arbace.jrt)
 
-(go/file "vm.go")
+(go/file "vm.go"
+  :imports [[sync "sync"]])
 
 (go/type VM "VM is jdk.internal.misc.VM: the VM's state, as the translated classes ask for it.\n"
   (struct Object))
@@ -58,3 +59,41 @@ class initializes its statics itself, as on a JVM without an archive.\n"
 (go/func CDS_GetRandomSeedForDumping__J "CDS_GetRandomSeedForDumping__J is CDS.getRandomSeedForDumping: 0, not dumping.\n"
   ^int64 []
   0)
+
+;; ghidra-job4-1203: the members the Ghidra demo's programs reach beyond these (job 3's j2g report: sun.management's
+;; MemoryImpl, the Kerberos replay cache's DflCache, jdk.internal.util.ReferencedKeyMap)
+
+(go/func VM_GetFinalRefCount__I
+  "VM_GetFinalRefCount__I is VM.getFinalRefCount (MemoryMXBean.getObjectPendingFinalizationCount): the objects pending
+for finalization. jdk26u counts the FinalReferences enqueued and not yet taken by the thread \"Finalizer\"
+(ReferenceQueue's enqueue and poll0, VM.addFinalRefCount); jrt's are the objects queued for it (finalize.ae's
+finalQueue: Go found them unreachable, their finalize() not yet started).\n"
+  ^int32 []
+  (.Lock finalMu)
+  (defer (.Unlock finalMu))
+  (conv int32 (len finalQueue)))
+
+(go/func VM_Geteuid__J
+  "VM_Geteuid__J is VM.geteuid: the process's effective user ID, -1 when it is not available (the box: no operating
+system; management_linux.ae's and management_tamago.ae's hostEuid).\n"
+  ^int64 []
+  (hostEuid))
+
+(go/func CDS_IsSingleThreadVM__Z
+  "CDS_IsSingleThreadVM__Z is CDS.isSingleThreadVM: whether the VM dumps a static archive (in one thread); never,
+as CDS_GetRandomSeedForDumping__J says.\n"
+  ^bool []
+  false)
+
+(go/var ^{:tag sync/Mutex} cdsKeepMu)
+(go/var ^{:doc "cdsKeepAlive: CDS.keepAlive's objects, kept reachable for the program's life (cdsKeepMu)\n"
+          :tag (slice any)} cdsKeepAlive)
+
+(go/func CDS_KeepAlive_O__V
+  "CDS_KeepAlive_O__V is CDS.keepAlive (ReferencedKeyMap.prepareForAOTCache, which the JVM calls only while it dumps
+an archive, never here): the object kept reachable for the program's life, as jdk26u adds it to its keepAliveList
+(its assertions that the VM is dumping are off, as the JDK's system assertions by default).\n"
+  [^any s]
+  (.Lock cdsKeepMu)
+  (set! cdsKeepAlive (append cdsKeepAlive s))
+  (.Unlock cdsKeepMu))

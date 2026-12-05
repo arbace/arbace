@@ -8,7 +8,17 @@
   and name as j2g gives them (arbace.j2g.names/pkg-of, go-class-name); two classes of one world with the same package
   and name fail the check (status 1), with a negative control (a pair made to collide must be reported).
 
-  Usage: arbace -m j2g.gonames ROOT"
+  With --program ARGS (the Ghidra demo's job 4, round 3, 2026-12-04): a program's world instead, from a j2g argument file
+  (one argument a line, as bin/arbace-go --build-program passes them: --input forms trees but compiled namespaces' (a
+  packages.edn), --entry-classes NAME=DIR, --outside-platform DIR, --jdk DIR): the converted JDK's classes and jrt's
+  hand-written ones beside every class of the inputs, each named under the old rule (names/program-classes empty: every
+  class under the JDK's prefixes the JDK's) and under the rule as built (j2g's program-jdk-like-classes over the
+  --entry-classes trees), the Go names declared twice in a package and the program's classes put in jrt (each makes jrt
+  import the program's package: round 3's import cycles) counted under each; the status 1 when the rule as built leaves
+  either. No reach: the whole world, a superset of what a run translates.
+
+  Usage: arbace -m j2g.gonames ROOT
+         arbace -m j2g.gonames ROOT --program ARGS"
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
             [arbace.j2g.names :as nm])
@@ -66,7 +76,49 @@
                             (update m [(name p) (nm/go-class-name n)] (fnil conj (sorted-set)) n)))
                         {} (distinct ns)))))
 
-(defn -main [root]
+(defn- name-all
+  "{[pkg go-name] #{internal ...}} of the classes ns whose Go names meet, the names made afresh (go-class-name's
+  memo aside: the rule changes within the run)."
+  [ns]
+  (into (sorted-map)
+        (filter #(> (count (val %)) 1)
+                (reduce (fn [m n] (update m [(name (nm/pkg-of n)) (#'nm/go-class-name** n)] (fnil conj (sorted-set)) n))
+                        {} (distinct ns)))))
+
+(defn- program-main [root args-file]
+  (let [args (vec (remove empty? (str/split-lines (slurp args-file))))
+        opt (fn [k] (for [[a v] (partition 2 1 args) :when (= a k)] v))
+        inputs (for [d (opt "--input") :when (not (.isFile (io/file d "packages.edn")))] d)
+        trees (for [spec (opt "--entry-classes")] (subs spec (inc (.indexOf ^String spec "="))))
+        jdk (or (first (opt "--jdk")) (str root "/jdk/forms"))
+        platform (opt "--outside-platform")
+        world (concat (forms-classes jdk) (manifest-classes root))
+        prog (vec (distinct (mapcat forms-classes inputs)))
+        entry (vec (distinct (mapcat forms-classes trees)))
+        pc (nm/program-jdk-like-classes entry jdk platform)
+        ;; the classes of the program's trees the JDK does not hold (pc's packages): each in jrt makes jrt import the program
+        theirs (set (filter #(contains? pc (#'nm/top-of %)) prog))
+        measure (fn [label set]
+                  (reset! nm/program-classes set)
+                  (let [cs (name-all (concat world prog))
+                        in-jrt (filter #(= :jrt (nm/pkg-of %)) theirs)]
+                    (println (str "gonames: " label ": " (count cs) " Go class names declared twice, "
+                                  (count in-jrt) " of the program's classes in jrt"))
+                    (doseq [[[p g] xs] cs]
+                      (println (str "   package " p ": " g ": " (str/join ", " (map #(str/replace % "/" ".") xs)))))
+                    (+ (count cs) (count in-jrt))))]
+    (println (str "gonames: --program " args-file ": " (count world) " JDK classes (" jdk ", jrt's manifest), "
+                  (count prog) " classes of the inputs, " (count entry) " of the " (count trees) " --entry-classes trees; "
+                  (count pc) " top-level classes of the program's own under the JDK's prefixes, " (count theirs) " with their nested ones"
+                  (when (empty? platform) "; no --outside-platform")))
+    (measure "the old rule (every class under the JDK's prefixes in jrt)" #{})
+    (let [bad (measure "the rule as built (a program's own class stays the program's)" pc)]
+      (reset! nm/program-classes #{})
+      (shutdown-agents)
+      (System/exit (if (pos? bad) 1 0)))))
+
+(defn -main [root & [flag args-file]]
+  (when (= "--program" flag) (program-main root args-file))
   (let [shipped (concat (forms-classes (str root "/jdk/forms")) (manifest-classes root))
         tool (concat shipped (forms-classes (str root "/jdk/javac/forms"))
                      (path-classes (str root "/overlay/jdk/javac/closure.txt"))

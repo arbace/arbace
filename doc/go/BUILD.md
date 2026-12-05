@@ -630,7 +630,9 @@ data, `:java`:
   `META-INF/services` file in two modules concatenated; another `META-INF` file in two modules that
   differ, as artifacts' `LICENSE`, `NOTICE` and `DEPENDENCIES` do, the first module's, as a class path's
   `getResource` answers, the later ones listed in `WORK/resources.shadowed` and kept in their modules'
-  `resources.jars`; any other file in two modules an error unless equal). A class in two modules (A16,
+  `resources.jars`; a file outside `META-INF` the `:java` map's `:resource-shadow` names likewise, the program's choice
+  for libraries' build metadata, as msv's xsdlib and isorelax each carry a `version.properties`; any other file in two
+  modules an error unless equal). A class in two modules (A16,
   the Ghidra case study's GH14 (a): a library's old and new releases on one class path, hamcrest 2.2
   before hamcrest-core 1.3) is the first module's in the plan's order, as a class path loads it: the
   later modules' differing copies are listed in `WORK/classes.shadowed` (`REL MODULE` a line), an equal
@@ -701,9 +703,14 @@ data, `:java`:
   read-jdk` (`--patch-module` against the platform, as `bin/jrt-convert` and `bin/javac-vendor` read the JDK; the
   headers name `jdk26u src/MODULE/LAYER/classes/PATH`; `JAVA_PROJECT_JDK_THREADS`, default 1), both fronts and nread
   as a module's; no `classes` step (the platform has them). Its forms join `WORK/forms.all` (j2g's `pkg-of` puts the
-  JDK's packages into jrt, `tool-module-prefixes` names java.xml's classes by their binary names; a class with forms
+  JDK's packages into jrt, a package the platform or `jdk/forms` holds, while a class path module's class under a JDK
+  prefix in a package the JDK does not hold stays the program's: J2G-SPEC §4.2, "As built: a program's own classes under
+  the JDK's prefixes", 2026-12-04; `tool-module-prefixes` names java.xml's classes by their binary names; a class with forms
   wins over the edge's declaration, `env/known?`), its resources (the module's other files but HTML: Xerces'
-  messages, the JDK catalog) are `WORK/resources.jars/001-MODULE`, and its `:variants` (files, or directories of
+  messages, the JDK catalog) are `WORK/resources.jars/001-MODULE`, but a resource the program's JDK data already holds
+  (`jdk/data`, or `$JRT_CONV`'s): that is the module's own as the JDK image serves it (the build strips the properties'
+  comments), left to the JDK's copy and listed in `WORK/resources.jdk-data`, since j2g refuses a resource embedded twice
+  (2026-12-04, job 4's round 3: java.xml's 108 such files, 93 equal and 15 differing only by the comments), and its `:variants` (files, or directories of
   `.ae` files) are copied into `WORK/variants/DIGEST` and named by `--variants` in `outside.args`, which
   `--build-program` appends to j2g's arguments and keys: `bin/arbace-go`, j2g, the shipped runtime and `gate_key`
   are unchanged. The rest of the module stays declared outside with `:outside [:platform]` (A8). The fixture of the
@@ -756,6 +763,14 @@ data, `:java`:
   `Name: p/q/` first, then the main section; J2G-SPEC §10.3, "Packages from a jar's manifest"). The ANTLR tool's
   `Tool.class.getPackage().getImplementationVersion()` is `3.5.2` so (the Ghidra demo's A12: its antlr module's binary jar).
   Fixture: `test/programs/java-project` (toylib's binary jar's manifest, `test/java/project/make-jars`; its runs the JDK's).
+- **A module's location** (`:location PATH`, 2026-12-04, ghidra-job4-1203; the Ghidra demo's job 4, round 5): the path the
+  JDK's class path would name for the module's entry, a jar (PATH ending with `.jar`) or a class directory, resolved as
+  `:src` is; `bin/java-project` makes the entry `resources.jars/NNN-MODULE` even when the module has no resource and lists
+  it in `WORK/locations` (`NNN-MODULE`, a tab, PATH a line), and `--build-program` gives j2g `--entry-location
+  NNN-MODULE=PATH`: the module's classes' `getResource("p/C.class")` answers `jar:file:/PATH!/p/C.class` or
+  `file:/PATH/p/C.class` (no bytes behind it), as code that finds a class's jar or directory by that URL expects (Ghidra's
+  `Application.getModuleForClass`; J2G-SPEC §10.3, "Class files by entry location"). Fixtures: `test/programs/locations`,
+  `test/programs-fail/bad-location`.
 - **A dependency's variants** (`:patches`, 2026-11-11, ghidra-g1b; GH8 (iii) for third-party sources): an
   artifact module's `:patches`, unified diffs applied in order (`patch -p1`) over its unpacked sources jar
   before the closure, each in the module's sources key and listed with its digest and the files it changes

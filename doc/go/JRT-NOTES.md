@@ -3459,6 +3459,11 @@ errors), as on the JVM. `test-resource` and `test-resources-with-spaces` pass: a
 through a `URLClassLoader` of a temporary directory equals the file's URL (`as-url`), and
 `spit` and `slurp` through it work.
 
+Since the Ghidra demo's job 4, round 5 (2026-12-04; J2G-SPEC.md §10.3, "Class files by entry location"): a translated
+class's class file answers under its entry's location when j2g's `--entry-location` gives one (`META-INF/arbace/locations`),
+`jar:file:/PATH!/p/C.class` for a jar's, `file:/PATH/p/C.class` for a class directory's, its connection refusing the bytes
+as A5's does; without a location A5's URL naming the executable stays.
+
 ## Amendments
 
 FX6 (resources by URL: `ClassPathResources`, the class loaders' `getResource` and
@@ -4263,6 +4268,49 @@ serialization accessors are j2g's, and an interpreted class's allocation is the 
 services and jrt's answers, the checks and the night's commands: doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built:
 JCS167 (write-ahead)". (4), Clojure's types, is its slice 8.
 
+# The Ghidra demo's unreached sites (branch `ghidra-job4-1203`, 2026-12-03)
+
+Job 3's j2g report (SleighCompile, jrt-gaps-1202's night of 2026-12-02) listed ten members jrt lacked at sites the
+program does not run; job 4 (SoftwareModeling's tests) exercises more of the same modules, so they were looked at
+before its night. jdk26u (baf63fbe4) is the reference for each.
+
+Filled, each with its test:
+- `System.loadLibrary(String)` and `Runtime.loadLibrary(String)` (Arbace's `RT.loadLibrary`): jrt loads no native
+  library, so every call fails as jdk26u's `Runtime.loadLibrary0` and `ClassLoader.loadLibrary` fail for a library
+  found nowhere: `UnsatisfiedLinkError` "Directory separator should not appear in library name: NAME" for a name
+  with a `/`, else "no NAME in java.library.path: PATH" (an application class loader's caller), the property as the
+  program set it; `NullPointerException` for null. `UnsatisfiedLinkError` is a stand-in (`test/jrt/standins.ae`).
+  The JDK's first restricted call from a module also prints a native access warning naming the caller's class and
+  code source (`Module.ensureNativeAccess`); jrt has no caller class there and prints none. `TestLoadLibrary`.
+- `ForkJoinPool.helpAsyncBlocker(Executor, ManagedBlocker)` (`CompletableFuture`'s `waitingGet` and `timedGet`, so
+  `get` and `join`; `SubmissionPublisher`'s `awaitSpace`): nothing. The JDK's runs the asynchronous tasks queued in
+  the caller's work queue before the caller blocks, and does nothing when there is no queue; jrt's pools keep no
+  queue (J2G-SPEC §8.4), so there is never a task to help with. `TestHelpAsyncBlocker`.
+- `VM.getFinalRefCount()` (`MemoryMXBean.getObjectPendingFinalizationCount`): the objects queued for the thread
+  "Finalizer" and not yet taken (`finalize.ae`'s queue), as jdk26u counts the `FinalReference`s enqueued and not yet
+  polled. `TestVMFinalRefCount`.
+- `VM.geteuid()` (the Kerberos replay cache's `DflCache`): geteuid(2) on Linux, -1 in the box. `CDS.isSingleThreadVM()`:
+  false (no archive is dumped). `CDS.keepAlive(Object)` (`ReferencedKeyMap.prepareForAOTCache`, which only an archive
+  dump calls): the object kept for the program's life, as jdk26u's list keeps it. `TestVMGeteuidAndCDS`.
+
+Left, and why:
+- `System.console()` (log4j's `%highlight` and `%style` converters, Ghidra's `CertTool` and `HeadlessClientAuthenticator`):
+  the sites also need `java.io.Console`, which is outside the world. jdk26u returns null unless both standard input and
+  output are terminals (the default provider module `java.base` has no `JdkConsoleProvider`, so the built-in
+  `JdkConsoleImpl`), and that one needs the console's class with `ProxyingConsole`, `JdkConsoleImpl` and its echo
+  native: `java.io.Console` into the world (`jdk/sources.txt`, `bin/jrt-convert update`) is the work, not jrt's
+  `System`. Ghidra's test configuration (`generic.log4jtest.xml`) uses neither converter.
+- `ForkJoinPool.commonQueue()` (the public hint `CountedCompleter.helpComplete(int)`): its result type
+  `ForkJoinPool$WorkQueue` is outside the world as well. jrt's answer would be null (no queues, as the JDK's answer for
+  a caller with no external queue), but declaring a `WorkQueue` changes how j2g translates `ForkJoinWorkerThread`
+  (its `workQueue` field and constructor), which only a whole-program run checks; the hint does nothing in jrt anyway.
+- `SharedSecrets.getJavaLangInvokeAccess()` (the foreign memory API's `Utils.makeRawSegmentViewVarHandleInternal`):
+  moot; the same site needs `java.lang.invoke.VarHandle`, which is outside the world, so nothing could use the access.
+- `SharedSecrets.setJavaUtilConcurrentTLRAccess(..)` (`ThreadLocalRandom$Access`'s static initializer): moot.
+  jdk26u runs that initializer only from `SharedSecrets.getJavaUtilConcurrentTLRAccess`, which loads the class by
+  `Class.forName`; its callers are `Striped64`, whose variant calls `ThreadLocalRandomProbes` instead
+  (`overlay/jdk/java.base/java/util/concurrent/ThreadLocalRandomProbes.java`), and `ScopedValue`, outside the world.
+  So nothing in jrt's world runs it, and its interface `JavaUtilConcurrentTLRAccess` is outside the world too.
 
 # The Ghidra demo's G4: the jrt verifications (branch `g4-jrt-1203`, 2026-12-03)
 
