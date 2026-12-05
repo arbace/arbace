@@ -33488,3 +33488,35 @@ elsewhere is the VM's to judge.
 - For G4's analyze run (plan/G4.md §7 step 4): plan/g4.edn gains `:roots :entry :prune true`, and bin/run-g4's merge of
   program.edn (which copies fixed keys) and its analyze step (`--own-roots entry --prune`) pass them; under
   `:roots :entry`, A28's rule decides which of ClassSearcher's suffix-matched names are translated.
+
+## 2026-12-05: A32, the headless java.desktop subset as a program's world extension (branch `g4-a30-1205`)
+
+- What: the Ghidra demo's G4 item A32 (doc/go/JRT-NOTES.md, "Left, designed: the headless java.desktop subset", and the
+  as-built paragraph below it), the first steps the design named. The closure's report first: A3's cut over jdk26u's
+  java.desktop (share, unix, linux; `bin/java-project sources` on a plan of `:jdk-extra` alone, javac on Arbace, 99 s,
+  2.6 GiB) keeps 1,910 of the module's 2,496 files from the 55 roots of G4's census and G2's list, and 1,908 or 1,909 from
+  `java.awt.Color`, `java.awt.Insets` or `java.beans.PropertyEditorManager` alone: the type closure of any AWT class is the
+  module. So the subset is a measured set (A15's `:classes`, as java.xml's for Clojure's suite):
+  `test/java/project/jdk-extra/java-desktop-classes.txt`, 91 files (G4's run's 110 java.desktop classes from the demo's
+  repo-g4 `census/g4.edn`, G2's seven, two the sample's JDK run loads beyond them; less the shipped world's five and the
+  generated `sun.awt.resources.awt`), the plan `java-desktop.edn` with `:outside [:platform]`, and five variants in
+  `java-desktop/` (Toolkit's `loadLibraries` and `initIDs`, Font's `initIDs`, BufferedImage's static initializer: jrt loads
+  no native library; Window's `applyResourceBundle(String)` and TransferHandler's two property accessors: what jrt's world
+  lacks). Per program, as A15's decision (1): the shipped world, `gate_key` and the runtime key unchanged. The sample
+  `test/programs-pending/beans` (property editors by type, `Dimension`, `Insets`, `AffineTransform`, `KeyStroke`,
+  `FileNameExtensionFilter`, headless; `runs/main.out` from the JDK 26 build's java with `-Djava.awt.headless=true`).
+- Alternatives considered: the cut with fewer roots (no gain: one root keeps the module); the whole module in the shipped
+  world (A21: a JDK module whole is the shipped world's, and java.desktop's 2,496 files and natives are far beyond what
+  G4 runs); variants under `overlay/jdk/` (they would move `gate_key`); `Window` and `TransferHandler` left refused (A7:
+  their subclasses' and users' code stubs; the variants are three small methods).
+- Checks (light): the read of the 91 by read-jdk, 0 failed (52 s, 1.66 GiB; javac's tool of 12-01 with
+  `REPR_JAVA_STALE_OK=1`: the experiments' option, the checkout's key not built by day); `bin/j2g --analyze-only` of the
+  sample with the extension: 9,103 classes, five variants applied, 0 analysis failures (3 before the last two variants),
+  `Main` no stub, 575 stubs into the rest of java.desktop in the set's classes; A14's ranking over the sample's JDK class
+  list: those stubs only in classes loaded, not on what the output reads; the control without the extension: every
+  java.desktop use of `Main` a stub naming java.desktop (8). The build (`bin/arbace-go --build-program
+  test/programs-pending/beans`, heavy) is queued under the big lock with A30's sample; the samples stay pending until it
+  passes.
+- For G4: plan/g4.edn's `:jdk-extra` gains the java.desktop entry (`:classes` and `:variants` by `$arbace/test/java/project/
+  jdk-extra/...`), its `:properties` already set `java.awt.headless`; its `:outside [:platform :class-path]` declares the
+  rest.

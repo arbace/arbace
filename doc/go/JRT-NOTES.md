@@ -4442,7 +4442,7 @@ before anything is called. The four are in `AtomicReference_I` (a subclass's str
 the updaters, the adders and accumulators and the marked and stamped references, on the JDK (passes) and on an executable built with the
 change (stage 0 predates it: it stops at "No accessible method getAndUpdate").
 
-## Left, designed: the headless java.desktop subset (G4's coordinator list, 2026-12-03)
+## Left, designed: the headless java.desktop subset (G4's coordinator list, 2026-12-03; built in part 2026-12-05, below)
 
 Not built on this branch; the reason is the cost of the step it needs, not its difficulty. (java.io.Console, designed here first, is built: "As built:
 java.io.Console" below.)
@@ -4454,6 +4454,37 @@ declarations only on 124 of G2's 140 runs). Its cost is the closure (the roots' 
 read-jdk with both fronts and nread equal), the variants for the natives (`Toolkit.loadLibraries`, `Color`'s and `Font`'s static initializers, `GraphicsEnvironment`
 headless by `java.awt.headless=true`), and a program that exercises it (`test/programs/beans`), each a build of several minutes; the first step is the closure's
 report (`bin/java-project read` over a plan of `:jdk-extra` alone, light) to see how much of `BufferedImage`'s and `javax.swing.Timer`'s reach the cut keeps.
+
+**A32, as built in part (branch `g4-a30-1205`, 2026-12-05).** The closure's report answered the question: A3's cut is no
+subset of java.desktop. From the 55 roots (G4's 51 initialized as their top-level classes, the value classes, beans editors
+and listeners its run loads, G2's seven) javac's type closure over jdk26u's share, unix and linux layers keeps 1,910 of the
+module's 2,496 files in one round (X11's peers, Swing's synth and basic look and feels, imageio's TIFF and JPEG plugins,
+print, sound), and so does any one root alone: `java.awt.Color` 1,908, `java.awt.Insets` 1,908,
+`java.beans.PropertyEditorManager` 1,909 (`bin/java-project sources`, 99 s, 2.6 GiB). So the subset is a measured set, as
+java.xml's for Clojure's suite (A15's `:classes`): `test/java/project/jdk-extra/java-desktop-classes.txt`, the 110
+java.desktop classes G4's JDK run loaded (census/g4.edn) and G2's seven as their top-level files, less the shipped world's
+(`Color`, jrt's variant, `Transparency`, `PropertyChangeEvent`, javax.swing.table's two: CDR4 (b)) and the generated
+`sun.awt.resources.awt` (its `awt.properties` a resource), plus the two the sample's JDK run loads beyond them
+(`com.sun.beans.finder.ClassFinder`, `sun.swing.SwingAccessor`): 91 files, read by read-jdk with 0 failures (52 s, 1.66
+GiB). The rest of java.desktop is declared outside (`:outside [:platform]`, A8): a call into it a stub naming java.desktop.
+The plan `test/java/project/jdk-extra/java-desktop.edn` and its variants `java-desktop/` (read by j2g alone, per program:
+the shipped world and `gate_key` unchanged): `Toolkit` (`loadLibraries` loads nothing, `initIDs` sets nothing: jrt's
+`System.loadLibrary` throws, and every java.desktop static initializer calls `Toolkit.loadLibraries` first), `Font`'s
+`initIDs`, `BufferedImage`'s static initializer cut (`ColorModel.loadLibraries`, `initIDs`), `Window.applyResourceBundle(String)`
+(jrt's `ResourceBundle` has no `getBundle(String, Module)`) and `TransferHandler`'s two property accessors
+(`sun.reflect.misc.MethodUtil` is not in jrt's world: `Method.invoke`, which it is without a security manager). The program
+sets `java.awt.headless=true` (`:properties`), so `GraphicsEnvironment.isHeadless` reads the property and the natives the
+others guard (`Component`, `Container`, `Window`, `Frame`, `AWTEvent`, `Dimension`, `Insets`: `if (!isHeadless()) initIDs()`)
+are never called. The sample `test/programs-pending/beans` (property editors by type, `Dimension`, `Insets`,
+`AffineTransform`, a `KeyStroke`, a `FileNameExtensionFilter`; `runs/main.out` the JDK 26 run with
+`-Djava.awt.headless=true`) waits for its build. Checked light (`bin/j2g --analyze-only`, the gate's executable of next,
+3.1 GiB): with the extension 9,103 classes analyzed, the five variants applied, 0 analysis failures (3 before Window's and
+TransferHandler's: `getBundle(String, Module)`, `MethodUtil`), the sample's own code no stub; 575 operations in the set's
+classes are stubs into the rest of java.desktop (accessibility, `Rectangle`, `UIManager`, the AWT events, ...), and A14's
+ranking over the sample's JDK class list (948 classes, `-Xlog:class+load`) finds stubs only in classes it loads (the
+over-approximation: `GraphicsEnvironment`'s font manager, `Toolkit`'s default toolkit, `AWTKeyStroke`'s `KeyEvent` texts),
+none on a path the sample's output depends on as read. The control, the sample's forms with java.desktop outside: 0 failures and
+every java.desktop use of `Main` a stub naming java.desktop (8: `PropertyEditorManager`, `Dimension`, `KeyStroke`, ...).
 
 ## The Ghidra demo's G3 items A23-A25 (g3-jrt-1203, 2026-12-03)
 
