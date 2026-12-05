@@ -4069,7 +4069,9 @@
                         (swap! lines conj (str "rec-items: " (count (:rec-items facts)) " instances collected through the record's library bodies, of "
                                                (count (distinct (map #(take 2 %) rec-targets))) " calls' constants")))
                     ;; RF12-P6: the record's core bodies the program reaches, built natively where they and their closure can be
-                    core-plan (when (and (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
+                    ;; (queue 600e (C2's drop glue): the plan's run under its bindings, a function of its roots: the record's bodies'
+                    ;; items' (core-plan) and the native drop shims' callees (glue-plan, below))
+                    plan-run (fn [plan-roots]
                                (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                          *drop-glue-ok?* (drop-glue-ok-fn n rec-bodies)
                                          ;; (queue 600e: a library constant's whole value, tried as the run's codegen evaluates it)
@@ -4099,14 +4101,7 @@
                                          build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
                                 ;; queue 448, 433-1 (a): the collector's items, then the instances mono collected through the record's
                                 ;; library bodies (:rec-items), each record body a root once
-                                (native-core-plan (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
-                                                        ;; queue 600g (55g): rsi-probe's roots alone (RF_PROBE)
-                                                        roots (vec (for [x (concat (:ext-items facts) (:rec-items facts)) :let [rec (get rec-by-sym (:symbol x))]
-                                                                         :when (and rec (not (glue-item? x)) (.add seen (:symbol x)))]
-                                                                     [rec (:def x) (:args x)]))]
-                                                    ;; queue 448b: drop glue (the collector's shims and those reached through the record's
-                                                    ;; bodies) is no root: its shims are glue-shims' (below), none has a native body
-                                                    (probe-roots roots))
+                                (native-core-plan plan-roots
                                                   ;; a function the record has a body of stays the record's when no native one is equal
                                                   (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))] (:def b)))
                                                   ;; queue 443: the record's library bodies by their def's path (`alloc::raw_vec::{impl#0}::new`)
@@ -4118,6 +4113,15 @@
                                                                         :when c]
                                                                     {:path (str c "::" p) :body b}))
                                                                #(mapv :body %)))))
+                    core-plan (when (and (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
+                                (plan-run (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
+                                                        ;; queue 600g (55g): rsi-probe's roots alone (RF_PROBE)
+                                                        roots (vec (for [x (concat (:ext-items facts) (:rec-items facts)) :let [rec (get rec-by-sym (:symbol x))]
+                                                                         :when (and rec (not (glue-item? x)) (.add seen (:symbol x)))]
+                                                                     [rec (:def x) (:args x)]))]
+                                                    ;; queue 448b: drop glue (the collector's shims and those reached through the record's
+                                                    ;; bodies) is no root: its shims are glue-shims' (below), none has a native body
+                                                    (probe-roots roots))))
                     ;; queue 600g (55g): rsi-probe stops after the plan, its pack-compare lines (and the control's) printed
                     _ (when (and (System/getenv "RF_PROBE") core-plan) (probe-exit! n core-plan))
                     core-insts (when core-plan
@@ -4198,6 +4202,21 @@
                                                (doseq [t2 (drop-tys (:body g))] (.add queue {:args [t2]}))))))
                                        (recur)))
                                    (vec out)))
+                    ;; queue 600e (C2's drop glue, its cascade): the functions the native drop shims call (each type's Drop impl:
+                    ;; Box<dyn Any + Send>'s, whose instance at a trait object no record's call form names, and below it Layout::
+                    ;; for_value_raw, Unique::as_ptr..), closed natively as the plan closes a root's: the roots of a second plan
+                    ;; run, each by the record's body of its symbol (mono/fn-ptr-symbol), the first plan's taken left out
+                    glue-plan (when (seq glue-shims)
+                                (let [by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
+                                      roots (vec (for [g glue-shims blk (:blocks (:body g)) :let [ft (call-of (:term blk))] :when ft
+                                                       :let [sym (try (mono/fn-ptr-symbol n ft) (catch Throwable _ nil))
+                                                             rec (get by-sym sym)
+                                                             [cd cargs] (or (try (mono/resolve-call n (second ft) (vec (nth ft 2))) (catch Throwable _ nil))
+                                                                            [(second ft) (vec (nth ft 2))])]
+                                                       :when (and rec (string? cd) (not (contains? (:taken core-plan) sym)) (.add seen sym))]
+                                                   [rec cd (vec cargs)]))]
+                                  (when (seq roots) (plan-run roots))))
+                    core-insts (vals (into {} (for [i (concat core-insts (vals (:taken glue-plan)) (:extra glue-plan))] [[(:def i) (:args i)] i])))
                     core-f (when (or (seq core-insts) (seq glue-shims))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                        mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
@@ -4210,7 +4229,7 @@
                         (doseq [[h i] core-items] (swap! lines conj (str "debug native " (:def i) " " (:symbol h))))
                         (doseq [x (:ext-items facts)] (swap! lines conj (str "debug ext " (pr-str (dissoc x :args)) " " (pr-str (:args x)))))
                         (doseq [r rec-bodies] (swap! lines conj (str "debug record " (:name r) " " (:symbol r)))))
-                    _ (doseq [l (:lines core-plan)] (swap! lines conj l))
+                    _ (doseq [l (concat (:lines core-plan) (:lines glue-plan))] (swap! lines conj l))
                     facts (cond-> facts core-f (-> (update :callees merge (:callees core-f)) (update :fsyms merge (:fsyms core-f))
                                                    (assoc :native-core-syms native-syms)))
                     _ (reset! judged (vec (for [[rn rforms] judge] [rn (mc/judge n bodies facts (mc/record-entries rforms) rforms)])))
