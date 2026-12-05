@@ -1158,8 +1158,17 @@
                  false-edge (list 'goto (second t))
                  false-unwind (list 'goto (second t))
                  call (let [[_ f args dest target u] t
+                            ;; (queue 600g: a call whose function operand is a local of a function item's type, a ZST: memchr's
+                            ;; `let topos = V::Mask::first_offset; .. topos(mask)`: its callee resolved from the local's FnDef type, as
+                            ;; rustc's codegen does (RemoveZsts makes the operand that constant); taken for a call through a
+                            ;; function pointer, it kept no callee, and codegen called nil once the o0 passes made it the constant)
+                            fc (or (when (and (seq? f) (#{'copy 'move} (first f)) (seq? (second f)) (= 2 (count (second f))))
+                                     (let [tyf (:ty (nth (:locals ours) (second (second f)) nil)) tc (:tc (meta tyf))]
+                                       (when (and (vector? tc) (= :fndef (first tc)))
+                                         (with-meta (list 'const (str "<fn item _" (second (second f)) ">") tyf '(zst)) (meta f)))))
+                                   f)
                             [cal l] (if-let [nat (:native-call facts)]
-                                      (nat f)
+                                      (nat fc)
                                       (or (get (:callee facts) (second f))
                                           (throw (ex-info (str "no callee in the record for " (second f)) {}))))]
                         (list 'call f args dest target (unwind u) cal l 0))
@@ -4922,7 +4931,12 @@
                                                    (catch Throwable x {:upcast :error :why (or (.getMessage x) (str x))})) st])))]))
               nf {:vtables vts
                   :native-call (fn [f]
-                                 (let [c (get (:callees cf) (second f)) cl (:call-loc (meta f))]
+                                 (let [c (or (get (:callees cf) (second f))
+                                             ;; (queue 600g: a constant the collector's walk did not see, the callee of a call through
+                                             ;; a local of a function item's type: resolved now, as the programs' native-call does)
+                                             (when (and (= 'const (first f)) (str/starts-with? (str (second f)) "<fn item _"))
+                                               (mono/call-callee n f)))
+                                       cl (:call-loc (meta f))]
                                    ;; C6-4: a call through a function pointer (the operand a local): no instance, codegen calls the
                                    ;; operand's value (as the programs' native-call)
                                    (if (not= 'const (first f))

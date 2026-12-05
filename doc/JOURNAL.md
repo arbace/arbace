@@ -28412,3 +28412,25 @@ Alternatives considered for the signatures:
 - A source reader for a function's signature (as mono's src-adt reads an ADT): it needs no key, but it is more code in collect.
 - core's native interface for the export: the helper-shaped interface leaves core::arch out by design.
 The exports' signatures are what build-run's runs already use.
+
+## 2026-12-05 — Rust C6: a call through a local of a function item's type (memchr's find_raw, queue 600g, VM)
+
+After 52013be92, memchr's three remaining L2 differences, find_raw_sse2, find_raw_avx2 and find_raw_impl, called
+`(call i64 nil [[i32 ..]])` where rustc inlines `llvm.cttz.i32`. That was not cttz's lowering: trailing_zeros', get_for_offset's
+and first_offset's own bodies codegen as rustc's. The cause is a call with no callee. memchr's generic One::<V>::find_raw writes
+`let topos = V::Mask::first_offset;` and then `topos(mask)`, so the call's function operand is a local of a function item's
+type (a ZST), not a constant. runtime-body's native-call took every non-constant operand for a call through a function pointer
+and gave it no callee. The o0 passes then made the operand the constant (RemoveZsts, SingleUseConsts), but the call kept no
+callee: codegen called nil, and the always-inliner never inlined first_offset. rustc's codegen resolves the FnDef from the
+operand's type.
+
+The fix is in build_run.ae. runtime-body gives native-call a constant of the local's FnDef type for such a call (the term keeps
+its operand). The lib path's native-call resolves a constant the collector's walk did not see by mono/call-callee, as the
+programs' native-call already does. Only these synthesized constants take that path; any other unseen constant is still refused.
+
+Checked: memchr's lib-unit build and compare on the VM's copy (q600g/s75, after the two key rounds of the entry above). L2: 72
+callees, 70 equal, 0 differs, 2 refused (keys for the next round: core `{impl#119}::as_i32x8`, `_mm256_undefined_si256`); items
+4 of 4 equal; the control differs.
+
+Expected changes: a program's run (rsi-build) resolves such calls too. They counted as calls through a pointer before (no callee
+fact); now they carry the FnDef's callee, as the records do.
