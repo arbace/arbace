@@ -33441,3 +33441,24 @@ The threads run passes (`bin/rsi check --front own` on rb-c5, 1 of 1).
 
 So 600c's b2903adc7 (inline-always entered unjudged) is not needed for threads: the callee is not reached. Whether it is needed
 elsewhere is the VM's to judge.
+
+## 2026-12-05 — The consolidation gate on next: one step failed (j2g-edge), main fast-forwarded to a3fa118ab; jdk/edge.edn re-recorded
+
+The essential gate (the user, 2026-12-05: "go for the gate") ran on next at a3fa118ab (the merges of 2026-12-03 to 12-05: jrt-1203,
+ghidra-job4-1203, rust-host-1203b, rust-host-c6, rust-host-pack) at the gate key 606ff286, its build cached. 29 steps ran, 8 were skipped
+at their keys, and 19 crop subsets were deferred to the night (their crops unchanged). It took 308 minutes, about two of them hours of waiting:
+suite-aot-essential (49 GiB) queued behind a day job's heavy-lock slot (the Ghidra demo's G4 sample builds, 28 GiB, released
+at 11:30Z). One step failed: j2g-edge. jdk/edge.edn still held java/io/Console's and jdk/internal/io/JdkConsoleImpl's answers
+(and jdk.internal.io in the package set), from the frozen JVM's record (e6ee822a0). jrt-1203's java.io.Console (f99d95b03) put
+both classes into the world, so j2g no longer asks the edge about them, and the platform's own answer leaves them out.
+
+By the consolidation rule (the user, 2026-11-25: pass or fail, main advances and the faults are fixed in the next cycle), main
+fast-forwarded to a3fa118ab and was pushed.
+
+The fix: `bin/j2g-edge update` on the gate's build (KEY20 606ff286's two j2g runs' questions) rewrote jdk/edge.edn: the two
+classes and the package left it, 83 lines out, 1 in. Its second half, `bin/javac-vendor edge` (javac's edge, less what jdk/edge.edn
+answers alike), needs javac's tool at the checkout's javac key, 25eb74b0, which is not built: the gate's store holds 9ca3867c,
+older. Javac's world asks about JdkConsoleImpl (its tool's edge-asked.edn), so jdk/javac/edge.edn may need that answer now that
+jdk/edge.edn no longer has it. That is left to javac's tool build at 25eb74b0 (heavy, by night), then `bin/javac-vendor edge`.
+jdk/edge.edn is out of arbace_runtime_key and javac's key, but in gate_key: the new key is 49fc7f0f. j2g's translations do not
+change (the two classes are in the world either way), so the program hosts' checks should be skipped at their units.
