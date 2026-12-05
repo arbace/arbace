@@ -2032,8 +2032,10 @@
   (if-let [cb (get (const-bodies) d)]
     ;; (queue 566 (C6 L1): a constant the export has an entry of, the entry's instance, its promoteds with it: sys::path's
     ;; SEPARATORS_STR's `&[b'/']`)
-    (if-let [e (let [e (get (native-core-map) d)] (when (and e (= :const (:kind (:body e))) (not (pos? (long (or (:generics e) 0))))) e))]
-      (binding [*instance-def* d] (:body (core-instance e [])))
+    ;; (queue 600e (census vectors): and an inline const's entry, `ITEM::{constant#N}` under another entry's :consts without its
+    ;; promoteds, its parent's identity: io::Error::WRITE_ALL_EOF's const_error! `const { &SimpleMessage::new(..) }`)
+    (if-let [e (let [e (get (native-core-map) d)] (when (and e (#{:const :anon-const} (:kind (:body e))) (not (pos? (long (or (:generics e) 0))))) e))]
+      (binding [*instance-def* (if (= :anon-const (:kind (:body e))) (str/replace (str d) #"(::\{constant#\d+\})+$" "") d)] (:body (core-instance e [])))
       (binding [*instance-def* d] (reprint cb [])))
     (when-let [e (when (re-find #"::\{constant#\d+\}$" (str d)) (get (native-core-map) d))]
       (when-not (pos? (long (or (:generics e) 0)))
@@ -3155,7 +3157,16 @@
   through o0-normalize: the -O0 passes our runtime MIR stops before, named), else [:differs WHERE] (after the normalization).
   The record's facts beside the forms (symbols, callees, locations) are not compared (rec-extras)"
   [ours rec]
-  (let [;; an ADT's id is the record's DefId, ours its path in core: the text and the arguments compared
+  (let [;; (queue 600e (census vectors): ours' :whole-marked constants made `whole` first, the walks below rebuilding forms without
+        ;; their metadata)
+        ours (update ours :blocks (fn wh [x] (cond (and (seq? x) (= 'const (first x))
+                                                        (let [v (nth x 3 nil)] (and (seq? v) (= 'unevaluated (first v)) (:whole (meta v)))))
+                                                   (with-meta (apply list (concat (take 3 x) ['whole] (drop 4 x))) (meta x))
+                                                   (seq? x) (with-meta (apply list (map wh x)) (meta x))
+                                                   (vector? x) (with-meta (mapv wh x) (meta x))
+                                                   (map? x) (with-meta (into {} (for [[k v] x] [k (wh v)])) (meta x))
+                                                   :else x)))
+        ;; an ADT's id is the record's DefId, ours its path in core: the text and the arguments compared
         norm (fn norm [x] (cond (and (seq? x) (= 'adt (first x))) (apply list 'adt (second x) (map norm (drop 3 x)))
                                 ;; a function item's def text: ours instantiated (`black_box::<u8>`), the record's the def path
                                 ;; (`black_box`); the function constant's text and the arguments are compared
@@ -3180,7 +3191,7 @@
                                 ;; unevaluated and marked :whole by the plan (the run's codegen evaluates it, :const-whole), the
                                 ;; record's its pointer `(ptr allocN 0 8)`: compared by the constant's text and type)
                                 (and (seq? x) (= 'const (first x)) (string? (second x))
-                                     (let [v (nth x 3 nil)] (and (seq? v) (or (and (= 'unevaluated (first v)) (:whole (meta v))) (= 'ptr (first v))))))
+                                     (let [v (nth x 3 nil)] (or (= 'whole v) (and (seq? v) (= 'ptr (first v))))))
                                 (list 'const (second x) (norm (nth x 2 nil)) 'whole)
                                 (seq? x) (apply list (map norm x))
                                 (vector? x) (mapv norm x)
