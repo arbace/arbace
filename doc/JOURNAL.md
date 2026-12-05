@@ -33441,3 +33441,50 @@ The threads run passes (`bin/rsi check --front own` on rb-c5, 1 of 1).
 
 So 600c's b2903adc7 (inline-always entered unjudged) is not needed for threads: the callee is not reached. Whether it is needed
 elsewhere is the VM's to judge.
+
+## 2026-12-05: A30, pruning before j2g's analysis (`--prune`, program.edn `:prune true`; branch `g4-a30-1205`)
+
+- What: the Ghidra demo's G4 item A30 (plan/G4.md §6 on the demo's `g4a`): before the analysis, a class-level reachability
+  over the program's own classes, so that the classes no root reaches are never analyzed. G4's program is 15,358 files,
+  24,838 classes, and j2g analyzes the load's first round (the runtime's, the JDK's and the program's classes) one class
+  after another, holding every analyzed body until the translation: what is not analyzed costs neither time nor memory.
+  New namespace `arbace.j2g.prune` (arbace/j2g/prune.ae); `arbace.j2g.world/load-world` takes `:prune` (a function of the
+  round's names and its top-level classes' forms) and runs it after the first round's headers, members and bridges are
+  resolved, before any `analyze-class!`; `arbace.j2g.main` takes `--prune` (it implies `--own-roots entry`; with
+  `--own-roots all` an error, every own class being a root); `bin/arbace-go --build-program` passes it for program.edn's
+  `:prune true` (which needs `:roots :entry`); `report.edn`'s `:prune` (also `--analyze-only`'s); A14's ranking
+  (`test/j2g/rank.ae`, `bin/j2g-rank`) counts a run that loads a pruned class under the cause `[:pruned ...]`. Doc:
+  doc/go/J2G-SPEC.md §4.1, "Pruning before the analysis"; doc/go/BUILD.md, program.edn's table and the bullet.
+- The design: the unit is a nest (a top-level class and its nested classes). A kept nest keeps every own class its forms
+  name (each symbol of the forms and their metadata, resolved from the top-level class's scope as the analysis resolves a
+  class name, `a/resolve-class-sym`, a dotted name also as package-and-nested classes) and every own class a string constant
+  names by its binary or internal name. The roots: `--root`/`--entry`, native-image's metadata (conditional ones once their
+  class is kept), the services' providers once their service is kept (or always for a service not the program's), A28's
+  `--roots-by` rules, and every own class a `--resources` file names (in a Clojure source also by simple name); a fixpoint
+  over the conditions. Over-approximate: RTA after the analysis reaches only classes the code names, so the translation
+  is the same; what changes are the temporaries' numbers (`RT/nextID`, taken class after class in the first round) after
+  a pruned class, which is why it is a plan key and not the default (the brief's rule: default only if every program's
+  output is byte for byte unchanged). A pruned class reached at run time fails loudly: a missed edge is A7's refusal stub
+  (`UnsupportedOperationException("j2g: class p.C was refused by j2g: pruned before the analysis ...")`, listed under
+  `:refused :stubbed`), a name no constant holds `ClassNotFoundException`, as any class the closed world lacks.
+  Alternatives considered: pruning after the analysis (no gain: the analysis is the cost); per method (j2g's reach does
+  that after the analysis); a jrt-side message for `Class.forName` of a pruned name (would move the runtime's key for a
+  diagnostic `report.edn` and A14's ranking already give before a build).
+- Checks (light, on the gate's executable of next, `606ff286`): `J2G_UNIT_ONLY=prune bin/j2g-unit` 0 failed (13 checks:
+  the fixture test/j2g/unit/prune, 19 own classes, 6 top-level pruned: a Shape nothing names, an unreached class, a rule's
+  class of no listed suffix, a service nothing names and its provider, a class of another package; kept by code, a type
+  hint, a constant string, an import, a nested class, a plugin list, a service's provider and A28's rule; the reach
+  from the entry over the pruned and the whole worlds the same classes and methods; the controls: a needed class forced
+  pruned is unavailable and its uses stubs naming the pruning, without the resources the plugin list's class is pruned,
+  no `--prune` no report, `--own-roots all` refused). The whole `bin/j2g-unit`: 7 failed, the same 7 on next `a3fa118ab`
+  (invokers' 6, type annotations' 1: java.lang.constant and MethodHandles$Lookup unknown in their fixtures' worlds), the
+  rest pass with test-rank's new check (a pruned class and its nested class the cause `:pruned`; controls: a run loading
+  none, a name it prefixes). `bin/j2g --analyze-only` of test/programs/reflect-meta with and without `--prune`: 0 of 6
+  pruned (every class reached by the entry or the metadata), 8,836 classes analyzed, 0 failures both, peak 2.7 GiB. The
+  sample test/programs-pending/prune: `--analyze-only --prune` prunes Farewell, French, Square and Unreached (4 of 11),
+  keeps ByName (a constant string), Listed (the plugin list and reflect-config.json), English (pr.Greeter's provider), 0
+  failures; its `runs/main.out` written by hand, its run `needed` the negative control (`ClassNotFoundException:
+  pr.Square`); pending until a build proves it.
+- For G4's analyze run (plan/G4.md §7 step 4): plan/g4.edn gains `:roots :entry :prune true`, and bin/run-g4's merge of
+  program.edn (which copies fixed keys) and its analyze step (`--own-roots entry --prune`) pass them; under
+  `:roots :entry`, A28's rule decides which of ClassSearcher's suffix-matched names are translated.

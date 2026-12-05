@@ -822,6 +822,51 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   the completion Paints is refused, with the edge alone Guarded, Watcher and Handler, a world class's member never
   names a java.base outside class, jdk.internal is not declared, without the file's imports Supplier is the
   namespace's).
+- **Pruning before the analysis** (A30 of the Ghidra demo's G4 plan, GH6 (i); 2026-12-05, branch `g4-a30-1205`;
+  `arbace.j2g.prune`). `--prune` (program.edn's `:prune true`, with `:roots :entry`; it implies `--own-roots entry` and
+  is an error with `--own-roots all`, where every own class is a root) prunes the program's own classes (`nm/own-class?`)
+  that no root reaches before the analysis: after the first round's headers and members resolved, before any
+  `analyze-class!` (the load's first round, the runtime's, the JDK's and the program's classes, is analyzed one class
+  after another, so a big program's analysis is its time and its memory: the analyzed bodies live until the
+  translation).
+  - **What is pruned.** The unit is a nest (a top-level class with every class declared in it). A nest reaches the own
+    classes its Java forms name: every symbol of the forms and of their metadata (type hints, generic signatures,
+    annotations) and a qualified symbol's namespace part (`C/m`, `C/1`), resolved as the analysis resolves a class name
+    from the top-level class's scope (`a/resolve-class-sym`: member classes, the file's own imports, the namespace's,
+    the package, java.lang), a dotted name also as a package with nested classes (`p.q.C.D`: `p/q/C$D`) and as a class
+    with nested ones (`C.D`); and every string constant's qualified tokens that are an own class's binary or internal
+    name (`Class.forName("p.C")`, `"Lp/C;"`). A nest no root reaches is pruned. Over-approximate by design: the reach
+    after the analysis (RTA over the analyzed code) uses only classes the code names, and an inherited member class is in
+    the nest of a supertype the class names, so what is translated is what it was without `--prune` (the unit test
+    compares the reach's classes and methods over both worlds); only the temporaries' numbers (`RT/nextID`, taken one
+    class after another in the first round) of the classes after a pruned one differ, which is why it is a plan key
+    and not the default.
+  - **The roots.** The `--root` and `--entry` specs' classes; native-image's metadata entries (unconditional, or once
+    their condition's class is kept); a service's providers once the service's nest is kept, or always when the service
+    is not the program's (the JDK's world is never pruned); the `--roots-by` rules' classes (A28, over the resolved
+    supertypes); and every own class a `--resources` file names by its binary or internal name (a plugin list,
+    log4j's `Log4j2Plugins.dat`, a properties file; files up to 16 MiB read as Latin-1), and in a Clojure source (`.ae`,
+    `.clj`, `.cljc`: a `:main NS` program's namespaces, compiled in the second round after the prune) also by its
+    simple name (a namespace's `(import '(p C))`); the services' files and the metadata are left to their own,
+    conditional rules. The resources keep a class from the pruning without rooting it for the reach.
+  - **A pruned class reached at run time.** It stays declared, marked analyzed with the failure "pruned before the
+    analysis (j2g --prune, A30): ..." (its own header and member failures dropped from the load's), and is not analyzed
+    or translated. A kept class's code that used one (an edge the scan missed) gets the refusal's stubs (A7): reach
+    notes it unavailable, `report.edn`'s `:refused :stubbed` lists it, and each use throws
+    `UnsupportedOperationException("j2g: class p.C was refused by j2g: pruned before the analysis ...")` at run time.
+    A name no constant holds (`Class.forName(name)`, a scanner's) finds no pruned class: `ClassNotFoundException`, as
+    for any class the closed world lacks; a reflective framework's classes need a rule (A28), metadata or a resource
+    naming them. `report.edn`'s (and `--analyze-only`'s) `:prune` counts the own classes and nests, the kept and pruned,
+    the roots by kind, the resource roots with the file naming each, the conditions held, the seconds, and lists the
+    pruned top-level classes; A14's ranking (`bin/j2g-rank`) counts a run that loads a pruned class (or a class nested
+    in one) under the cause `[:pruned ...]`, so a JDK run's class logs show before a build whether a run would meet one.
+  - Unit tests: `bin/j2g-unit`'s `test-prune` (the fixture test/j2g/unit/prune: kept by code, a type hint, a constant
+    string, an import, a nested class, a resource, a service's provider and A28's rule; pruned: a subtype nothing names,
+    an unreached class, a rule's class of no listed suffix, a service nothing names with its provider, a class of
+    another package; the reach over the pruned and the whole worlds equal; the controls: a needed class forced pruned
+    is a stub naming the pruning, the resources' class pruned without them, `--own-roots all` refused) and `test-rank`'s
+    pruned cause; the program `test/programs-pending/prune` (pending until its build; its run `needed` the negative control: a pruned class asked by a
+    name no constant holds fails loudly).
 - **The run-path ranking** (A14, 2026-11-17, branch `h-g2-arbace`: the Ghidra case study's G2 plan, GH1 (b) made a
   tool; it replaces the demo's `bin/analyze-g1-reach.py`): `bin/j2g-rank OUT REPORT RUNS...` (`test/j2g/rank.ae`, on
   the tools' host) reads an `--analyze-only` report made with `J2G_MISSING` (`:missing`, an operation the translation

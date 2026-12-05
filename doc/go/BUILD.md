@@ -490,6 +490,8 @@ DIR/
                   :module, :go               a Go program's go.mod lines (the build's program.edn)
                   :roots :entry              the program's own Java classes rooted from the entry, the
                                              services and the metadata alone (default :all, every member)
+                  :prune true                (with :roots :entry) the program's own classes no root reaches
+                                             pruned before j2g's analysis (A30; j2g --prune)
   src/            Clojure namespaces (.ae, .clj, .cljc) and resources: a directory of the class path
   java/           Java forms (doc/classes/SPEC.md §9.2): each package's ns file and its classes' files
   go/             Go forms (SPEC.md §4.1): an Arbace program's namespaces of Go forms (go.P), or the
@@ -509,6 +511,16 @@ DIR/
   a class j2g refuses (a type outside the world) does not fail the build: j2g's `report.edn` lists it under
   `:refused`, `:stubbed` (reached: its uses throw, naming the refusal) or `:dropped`. The samples `services`,
   `resources`, `reflect-meta` and `refusals` of `test/programs/` show each.
+
+- **Pruning before the analysis** (`:prune true`, 2026-12-05, A30 of the Ghidra demo's G4 plan; J2G-SPEC §4.1, "Pruning before
+  the analysis"): with `:roots :entry`, j2g's `--prune`: before its analysis, a class-level reachability over the program's own
+  classes' forms (every symbol, type hint and constant string naming one) from the entry, the services' providers, the metadata,
+  `:java :roots-by`'s rules and every own class a resource names by its binary or internal name; the nests no root reaches are never
+  analyzed nor translated, a use of one (none, unless the scan missed an edge) a stub naming the pruning, a `Class.forName` of a
+  name no constant holds `ClassNotFoundException`. It cuts j2g's memory and time on a big program (its classes are analyzed one
+  after another in the load's first round); what is translated is the same, but the temporaries' numbers of the classes after a
+  pruned one differ (so it is a plan key, not the default). j2g's `report.edn`'s `:prune` counts and lists the pruned classes.
+  The sample `test/programs-pending/prune` shows it (pending until its build).
 
 - **The entry.** `:main NS` runs `NS/-main` with the command line (the program's main package puts
   `-m NS` before it: j2g's `--entry-arg`); `:main-class CLASS` calls `CLASS.main(String[])` directly,

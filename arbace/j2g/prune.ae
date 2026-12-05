@@ -1,0 +1,211 @@
+(ns arbace.j2g.prune
+  "j2g --prune (G4's A30, the Ghidra case study's GH6 (i); J2G-SPEC §4.1, \"Pruning before the analysis\"): a
+  class-level reachability over a program's own classes (names/own-class?), before the analysis, so that the
+  classes no root reaches are never analyzed.
+
+  The unit is a nest: a top-level class with every class declared in it. From the roots' nests, a nest reaches
+  every own class its Java forms name, metadata (type hints, generic signatures) included: each symbol (and a
+  qualified symbol's namespace part) resolved as the analysis resolves a class name from the top-level class's
+  scope (arbace.classes.analyze/resolve-class-sym: member classes, the file's imports, the namespace's, the
+  package, java.lang), a dotted name also as a package and nested classes; and every string constant whose
+  tokens are an own class's binary or internal name (Class.forName(\"p.C\"), a descriptor \"Lp/C;\"). The roots:
+  the --root and --entry specs' classes, the program's metadata (native-image's entries, unconditional, or once
+  their condition's class is kept), the services' providers (once their service is kept, or always when the
+  service is not the program's: the JDK's world is never pruned), the --roots-by rules' classes (A28, over the
+  declared supertypes), and every own class the program's resources name by its binary or internal name (a
+  plugin list, log4j's Log4j2Plugins.dat, a Clojure namespace's import; in a Clojure source, .ae, .clj or .cljc,
+  also by its simple name). Over-approximate by design: what the analysis and reach (RTA over the analyzed code)
+  would later reach is a subset of what is kept, so the translated classes and methods are the same.
+
+  A pruned class stays declared (its header and members were resolved with the round's), is marked analyzed with
+  the failure `pruned-why` and is not analyzed: if a kept class's code ever needed it (an edge this scan
+  missed), reach notes it unavailable and its uses are J2g_Missing stubs that throw
+  UnsupportedOperationException(\"j2g: class p.C was refused by j2g: pruned before the analysis ...\") at run
+  time, listed under report.edn's :refused :stubbed: loud, as an outside-the-world class. A pruned class named
+  only at run time by a string that is no constant (Class.forName(name)) is not in the program:
+  ClassNotFoundException, as any class the closed world lacks."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.classes.analyze :as a]
+            [arbace.classes.env :as env]
+            [arbace.j2g.model :as m]
+            [arbace.j2g.names :as nm]
+            [arbace.j2g.meta :as meta]
+            [arbace.j2g.embed :as embed]))
+
+(def pruned-why
+  "The failure a pruned class is marked with (its uses' stubs name it)."
+  "pruned before the analysis (j2g --prune, A30): no root of the program reaches it by its declarations, code, constant strings, metadata or resources")
+
+(defn tokens
+  "The symbols and strings of form x and of every form within it, the forms' metadata included: [syms strs], two
+  java.util.HashSets."
+  [x]
+  (let [syms (java.util.HashSet.)
+        strs (java.util.HashSet.)
+        stack (java.util.ArrayDeque.)
+        push (fn [y] (when (some? y) (.push stack y)))]
+    (push x)
+    (while (not (.isEmpty stack))
+      (let [y (.pop stack)]
+        (when (instance? arbace.lang.IMeta y)
+          (when-let [mt (meta y)] (push mt)))
+        (cond (symbol? y) (.add syms y)
+              (string? y) (.add strs y)
+              (map? y) (doseq [e y] (push (key e)) (push (val e)))
+              (coll? y) (doseq [z y] (push z))
+              :else nil)))
+    [syms strs]))
+
+(def ^:private name-re
+  "A qualified name in a text: identifiers joined by dots or slashes (p.C, p/C, p.C$D, Lp/C)."
+  #"[A-Za-z_$][\w$]*(?:[./][A-Za-z_$][\w$]*)+")
+
+(defn text-names
+  "The internal names a text may name a class by: each qualified token, dots as slashes, also without a leading L (a
+  descriptor's Lp/C;)."
+  [^String s]
+  (for [t (re-seq name-re s)
+        :let [i (str/replace t "." "/")]
+        x (if (and (str/starts-with? i "L") (> (count i) 1)) [i (subs i 1)] [i])]
+    x))
+
+(defn- name-classes
+  "The classes in the compilation (a/decl) a symbol's name or namespace s may denote from scope: as the analysis
+  resolves it (resolve-class-sym), and a dotted name as a package and a class with nested classes (p.q.C.D:
+  p/q/C$D) or a class and its nested ones (C.D: C$D)."
+  [scope ^String s]
+  (let [s (if (and (> (count s) 1) (str/ends-with? s ".")) (subs s 0 (dec (count s))) s)]
+    (when (and (seq s) (not (str/starts-with? s ".")) (re-matches #"[A-Za-z_$][\w$.]*" s))
+      (let [r (fn [x] (try (a/resolve-class-sym scope (symbol x)) (catch Throwable _ nil)))
+            hit (r s)
+            parts (when (str/includes? s ".") (str/split s #"\."))
+            dotted (when (and parts (every? seq parts))
+                     (concat
+                       (when-let [h (r (first parts))] [(str/join "$" (cons h (rest parts)))])
+                       (for [i (range 1 (count parts))]
+                         (str (str/join "/" (take i parts)) "/" (str/join "$" (drop i parts))))))]
+        (filter a/decl (cons hit dotted))))))
+
+(defn- sym-classes [scope sym]
+  (concat (when-let [n (namespace sym)] (name-classes scope n))
+          (name-classes scope (name sym))))
+
+(defn- nest-top
+  "The top-level class of class n's nest."
+  [n]
+  (or (some-> (a/decl n) :nest-host) n))
+
+(defn- binary [^String n] (str/replace n "/" "."))
+
+(defn- read-text
+  "A file's bytes as Latin-1 text (a binary resource's names are ASCII), or nil past max-bytes."
+  [^java.io.File f max-bytes]
+  (when (<= (.length f) max-bytes)
+    (String. (java.nio.file.Files/readAllBytes (.toPath f)) "ISO-8859-1")))
+
+(defn resource-roots
+  "The own classes (own: internal name -> its nest's top) the program's resources name: every file of the --resources
+  specs (DIR or DIR=PREFIX) up to max-bytes but the services' files and native-image's metadata (their own rules root
+  their classes, by their conditions), by an own class's binary or internal name, and in a Clojure source (.ae,
+  .clj, .cljc) also by its simple name (a namespace's (import '(p C))). [[class path] ...], each class once, the first
+  file naming it."
+  [specs own max-bytes]
+  (let [by-simple (group-by #(subs % (inc (.lastIndexOf ^String % "/"))) (filter #(not (str/includes? % "$")) (keys own)))
+        seen (java.util.LinkedHashMap.)]
+    (doseq [spec specs
+            :let [i (.lastIndexOf ^String spec "=")
+                  dir (if (pos? i) (subs spec 0 i) spec)]
+            :let [base (.toPath (io/file dir))]
+            ^java.io.File f (sort (file-seq (io/file dir)))
+            :when (and (.isFile f) (not (str/starts-with? (.getName f) ".")))
+            :let [rel (str/replace (str (.relativize base (.toPath f))) java.io.File/separator "/")]
+            ;; the services' files and native-image's metadata root their classes by their own conditions
+            :when (not (or (meta/services-path? rel) (meta/metadata-path? rel)))
+            :let [txt (read-text f max-bytes)]
+            :when txt
+            :let [path (str f)
+                  clj? (re-find #"\.(ae|clj|cljc)$" path)]]
+      (doseq [n (text-names txt) :when (and (contains? own n) (not (.containsKey seen n)))]
+        (.put seen n path))
+      (when clj?
+        (doseq [t (re-seq #"[A-Za-z_$][\w$]*" txt)
+                n (get by-simple t)
+                :when (not (.containsKey seen n))]
+          (.put seen n path))))
+    (vec (for [^java.util.Map$Entry e (.entrySet seen)] [(.getKey e) (.getValue e)]))))
+
+(defn prune
+  "The prune of a round's classes names (internal names, the round's order; their headers and members resolved, in the
+  world a/*unit* binds), class-forms {top-level class [ns-object Java-form]} (the round's own top-level classes'
+  forms as entered), and the roots: {:specs [spec ...] (--root's and --entry's: CLASS, CLASS#m, CLASS$*)
+  :program-meta pm (main's program-meta, or nil) :roots-by [rule ...] :resources [spec ...] (--resources)
+  :resource-max-bytes N}. Returns {:pruned #{class ...} (every class of an unreached own nest) :why pruned-why
+  :report {...}}."
+  [names class-forms {:keys [specs program-meta roots-by resources resource-max-bytes]}]
+  (let [t0 (System/nanoTime)
+        own (into {} (for [n names :when (and (a/decl n) (nm/own-class? n))] [n (nest-top n)]))
+        own-tops (set (vals own))
+        spec-class (fn [^String s]
+                     (let [c (meta/spec-class s)]
+                       (if (str/ends-with? c "$*") (subs c 0 (- (count c) 2)) c)))
+        top-of-own (fn [c] (get own c))
+        ;; the roots, each [top why]
+        pm program-meta
+        uncond-specs (concat specs (mapcat second (filter (comp nil? first) (:metadata pm))))
+        by-rule (when (seq roots-by)
+                  (meta/rule-roots roots-by (or (:rule-suffixes pm) (repeat [])) (sort (keys own)) env/all-supertypes
+                                   #(not (or (env/interface? %) (m/abstract? %)))))
+        res-roots (when (seq resources) (resource-roots resources own (or resource-max-bytes (* 16 1024 1024))))
+        roots (vec (distinct
+                     (concat (for [s uncond-specs :let [t (top-of-own (spec-class s))] :when t] [t :spec])
+                             (for [s (:roots by-rule) :let [t (top-of-own (spec-class s))] :when t] [t :roots-by])
+                             (for [[c _] res-roots] [(get own c) :resources]))))
+        ;; conditional roots: [condition-class [top ...]] (the services' providers, the conditional metadata)
+        conds (vec (for [[c specs] (concat (meta/service-roots (:services pm))
+                                           (for [[c specs] (:metadata pm) :when c] [(meta/internal c) specs]))
+                         :let [ts (vec (distinct (keep #(top-of-own (spec-class %)) specs)))]
+                         :when (seq ts)]
+                     [c ts]))
+        kept (java.util.HashSet.)
+        queue (java.util.ArrayDeque.)
+        keep! (fn [t] (when (and t (contains? own-tops t) (.add kept t)) (.add queue t)))
+        ;; a condition holds when its class is kept, or is no own class (the JDK's world is not pruned)
+        cond-holds? (fn [c] (let [t (top-of-own c)] (if t (.contains kept t) true)))
+        cond-done (java.util.HashSet.)
+        edges (atom 0)]
+    (doseq [[t _] roots] (keep! t))
+    (loop []
+      (while (not (.isEmpty queue))
+        (let [t (.poll queue)
+              [nsobj cf] (get class-forms t)]
+          (when cf
+            (let [[syms strs] (tokens cf)
+                  scope {:class t :ns nsobj}]
+              (doseq [s syms, c (sym-classes scope s)]
+                (when-let [u (top-of-own c)] (swap! edges inc) (keep! u)))
+              (doseq [s strs, n (text-names s)]
+                (when-let [u (top-of-own n)] (swap! edges inc) (keep! u)))))))
+      ;; the conditions newly holding, then the queue again, to a fixpoint
+      (let [fresh (for [[i [c ts]] (map-indexed vector conds)
+                        :when (and (not (.contains cond-done i)) (cond-holds? c))]
+                    [i ts])]
+        (when (seq fresh)
+          (doseq [[i ts] fresh] (.add cond-done i) (doseq [t ts] (keep! t)))
+          (recur))))
+    (let [pruned-tops (set (remove #(.contains kept %) own-tops))
+          pruned (set (for [[n t] own :when (contains? pruned-tops t)] n))]
+      {:pruned pruned
+       :why pruned-why
+       :report {:own-classes (count own)
+                :own-tops (count own-tops)
+                :kept-tops (.size kept)
+                :pruned-tops (count pruned-tops)
+                :pruned-classes (count pruned)
+                :roots (count roots)
+                :roots-by-kind (into (sorted-map) (frequencies (map second roots)))
+                :resource-roots (vec (sort res-roots))
+                :conditions (count conds)
+                :conditions-held (.size cond-done)
+                :seconds (/ (Math/round (/ (- (System/nanoTime) t0) 1e7)) 100.0)
+                :pruned (vec (sort pruned-tops))}})))
