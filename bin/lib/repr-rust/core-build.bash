@@ -442,7 +442,11 @@ lib_export() {
     # queue 600 (slice 21): hashbrown, std's vendored map, over std's deps' caches as a backtrace crate (its pass is read
     # without DEPS_BACKTRACE): eval/std.rs' HashMap instances' 21 defines of hashbrown's unit
     hashbrown) m=$work/std/deps/$c-modules.edn ;;
-    *) echo "lib-export: alloc, std, hashbrown or a backtrace crate, not '$c'" >&2; return 2 ;;
+    # queue 600 (slice 23): and libc, likewise (abort.rs' musl siginfo_t::si_addr; the wanted CLOCK_MONOTONIC and {impl#86}::default)
+    libc) m=$work/std/deps/$c-modules.edn ;;
+    # (and panic_abort, its pass read only when DEPS_BACKTRACE names it)
+    panic_abort) m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-panic_abort} ;;
+    *) echo "lib-export: alloc, std, hashbrown, libc or a backtrace crate, not '$c'" >&2; return 2 ;;
   esac
   fd=$(records_front) || return 1
   if [ -n "$kf" ]; then keys=$kf
@@ -451,6 +455,10 @@ lib_export() {
   lib_rsi_keys "$c" "$@" > "$keys.tmp" || { rm -f "$keys.tmp"; return 1; }
   mv "$keys.tmp" "$keys"
   fi
+  # queue 600c (slice 30c): the earlier export's opaque types' hidden types (its bodies' :opaques), kept beside it, for build's
+  # needs-drop? of another module's opaque type (LIB_EXPORT_OPAQUES): ElaborateDrops reveals them, as rustc's post-analysis env
+  if [ -s "$out" ]; then grep ':opaques ' "$out" > "$out.opaques" || true; fi
+  [ -s "$out.opaques" ] && export LIB_EXPORT_OPAQUES=${LIB_EXPORT_OPAQUES:+$LIB_EXPORT_OPAQUES:}$out.opaques
   rm -f "$out"
   # queue 443: core's traits' associated constants the bodies name, from core's own sources (std's interface writes none)
   LIB_CORE_DIR=$(core_lib) || return 1; core_modules > /dev/null || return 1

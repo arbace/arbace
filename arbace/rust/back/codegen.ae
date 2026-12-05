@@ -852,6 +852,11 @@
 
 (def ^:private int-codes {"i8" "a" "u8" "h" "i16" "s" "u16" "t" "i32" "l" "u32" "m" "i64" "x" "u64" "y" "i128" "n" "u128" "o" "isize" "i" "usize" "j"})
 
+(def ^:dynamic *fallback-fact-symbol*
+  "queue 600g (slice 37g): whether an intrinsic left to its fallback body (rotate_left, rotate_right) may be called by the symbol
+  mono's callee fact carries when the dump's bodies have no instance of it (lib-unit's compare binds it)"
+  false)
+
 (defn fallback-symbol
   "The symbol of the instance of the intrinsic `name` (a fallback body rustc calls) for the integer type `t`, from the symbols
   of the dump's bodies kept in the globals (`set-def-symbols!`)."
@@ -929,7 +934,11 @@
   [body lt gl]
   (let [blocks (:blocks body)
         nops (nop-landing-pads blocks)
-        order (rpo blocks nops)
+        ;; (queue 600c, slice 30c: codegen_mir's traversal_order, mono_reachable_reverse_postorder over every edge, nop landing
+        ;; pads' included, then the blocks a walk skipping those edges does not reach left out: the edges change the postorder
+        ;; of the blocks that stay, so the lazily appended blocks' order (gimli's Dwarf::new: the switch's unreachable
+        ;; otherwise before the resume chain, as rustc's))
+        order (let [reach (set (rpo blocks nops))] (filterv reach (rpo blocks #{})))
         idom (dominators blocks order)
         ;; (queue 600, slice 20: the locals' analysis visits the mono-reachable blocks, as codegen_mir's non_ssa_locals over
         ;; mono_reachable_reverse_postorder; the dominators stay the whole body's, mir.basic_blocks.dominators(): a ZST borrowed
@@ -940,7 +949,13 @@
         locs (:locals body)
         lay (mapv #(layout lt (:ty %)) locs)
         spread (:spread-arg body)
-        mem (cond-> (non-ssa-locals body lt order idom-all) spread (conj spread) (indirect? (layout lt (:ty (first (:locals body))))) (conj 0))
+        ;; (queue 600, slice 23: an `extern "C"` body returning a 16-byte pair of integers or pointers: PassMode::Cast, `{ i64, i64 }`,
+        ;; its return place in memory and loaded as the cast type at the return, as the caller's c-cast reads it)
+        c-ret (let [l (first lay)]
+                (when (and (:c-abi body) (= :pair (:kind l)) (not (indirect? l)) (= 16 (:size l))
+                           (every? #(#{:int :ptr} (:prim %)) (take 2 (:pair l))))
+                  '(struct i64 i64)))
+        mem (cond-> (non-ssa-locals body lt order idom-all) spread (conj spread) (indirect? (layout lt (:ty (first (:locals body))))) (conj 0) c-ret (conj 0))
         ;; C6-4: an edge into a landing pad that does nothing is no edge (RemoveNoopLandingPads made it `unwind continue` in
         ;; rustc's MIR before codegen): a call whose cleanup is one has its return target alone, which MergingSucc merges
         ;; (CustomOwner::into_raw's `forget` then `return`, one LLVM block)
@@ -2019,6 +2034,10 @@
                      (try (statement-inner! bb s)
                           (catch Throwable e (throw (ex-info (str (.getMessage e) " in " (subs (pr-str (stmt-of s)) 0 (min 300 (count (pr-str (stmt-of s)))))) (ex-data e) e)))))
         ret-value! (fn [bb]
+                     (if c-ret
+                       (let [r (fresh!)]
+                         (emit! bb (list '= r (list 'load c-ret ['ptr (get-in @st [:allocas 0])] :align (:align (first lay)))))
+                         (emit! bb (list 'ret c-ret r)))
                      (let [ly (first lay)
                            v (if (indirect? ly) nil (if (contains? mem 0) (load-place! bb {:ptr (get-in @st [:allocas 0]) :align (:align ly) :ly ly}) (get-in @st [:vals 0])))]
                        (case (cond (:uninhabited ly) :uninhabited (indirect? ly) :indirect :else (:kind ly))
@@ -2056,7 +2075,7 @@
                                    (let [pl (:ref v) ci (cast-int ly) r (fresh!)]
                                      (emit! bb (list '= r (list 'load ci ['ptr (:ptr pl)] :align (:align pl))))
                                      (emit! bb (list 'ret ci r))))
-                         (unsupported "return of an aggregate"))))
+                         (unsupported "return of an aggregate")))))
         arg-forms (fn [bb o]
                     (let [v (operand! bb o) l (layout lt (ty-of o))]
                       (case (:kind l)
@@ -2333,7 +2352,10 @@
                                      ci0 (when (and (seq? callee-info0) (map? (second callee-info0))) (second callee-info0))
                                      ;; the intrinsics rustc's LLVM backend leaves to their fallback bodies are calls of that instance
                                      fb (when (and (= "intrinsic" (:kind ci0)) (#{"rotate_left" "rotate_right" "type_id_eq"} (:intrinsic ci0)))
-                                          (fallback-symbol @gl (:intrinsic ci0) (ty-of (first args))))
+                                          (or (fallback-symbol @gl (:intrinsic ci0) (ty-of (first args)))
+                                              ;; (queue 600g, slice 37g: else, in lib-unit's units, the instance's symbol mono's
+                                              ;; callee fact carries: its L2 builds the instance, a program's module may not)
+                                              (when *fallback-fact-symbol* (not-empty (:symbol ci0)))))
                                      callee-info (if fb (list 'callee (assoc ci0 :kind "item" :symbol fb)) callee-info0)
                                      ci (when (and (seq? callee-info) (map? (second callee-info))) (second callee-info))
                                      intrinsic (when (= "intrinsic" (:kind ci)) (:intrinsic ci))]
@@ -2733,9 +2755,15 @@
                                            xp {:ptr (:v x) :align (:align el) :ly el} yp {:ptr (:v y) :align (:align el) :ly el}]
                                        (case (:kind el)
                                          :zst nil
-                                         (:scalar :pair) (let [tmp (load-place! bb xp)]
-                                                           (store-val! bb xp (load-place! bb yp))
-                                                           (store-val! bb yp tmp))
+                                         :scalar (let [tmp (load-place! bb xp)]
+                                                   (store-val! bb xp (load-place! bb yp))
+                                                   (store-val! bb yp tmp))
+                                         ;; (queue 600, slice 24: typed_place_swap's typed_place_copy at -O0 loads and stores a backend
+                                         ;; immediate alone; a scalar pair is copied by memcpy, the left's pair loaded before and stored
+                                         ;; into the right after: mem::swap::<(DebugInfoOffset, DebugArangesOffset)>)
+                                         :pair (let [tmp (load-place! bb xp)]
+                                                 (memcpy! bb xp yp (:size el))
+                                                 (store-val! bb yp tmp))
                                          :memory (let [sc (scratch! (:size el) (:align el)) tp {:ptr sc :align (:align el) :ly el}]
                                                    (memcpy! bb tp xp (:size el))
                                                    (memcpy! bb xp yp (:size el))
@@ -3052,7 +3080,7 @@
             start-code (into (:start s) (get-in s [:bbs "start"]))
             bbs (for [nm (:bb-order s)] (list* 'block (symbol (str "%" nm)) (if (= nm "start") start-code (get-in s [:bbs nm]))))
             rl (first lay)]
-        (apply list 'llvm/define (body-symbol body) (llvm-type rl) params
+        (apply list 'llvm/define (body-symbol body) (or c-ret (llvm-type rl)) params
                (concat (when-let [ra (ret-attrs-of lt (:ret body) rl)] [:ret-attrs ra])
                        ;; (queue 581: or a kept pad, a parameter's drop, whose unwind terminates: codegen_mir's personality for a
                        ;; mono-reachable block's UnwindAction::Terminate)
