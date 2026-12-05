@@ -17,11 +17,26 @@
   import the program's package: round 3's import cycles) counted under each; the status 1 when the rule as built leaves
   either. No reach: the whole world, a superset of what a run translates.
 
+  Two more kinds in every world (A32's beans, 2026-12-05: its second build stopped on both, which the classes' names alone
+  do not show): (a) a translated class of package jrt whose type, interface or Class variable (NAME, NAME_I, NAME_class) a
+  package-level name of jrt's hand-written Go declares (its funcs, vars, consts and types, as j2g's collision check counts
+  them: arbace.j2g.jrt/scan, the stand-ins' files left out; java.awt.Image beside jrt/image.ae's var Image); (b) two cut
+  classes of one Go package with the same name (the classes the world's forms and the embedded namespaces, arbace/, name
+  by their imports, qualified symbols and, with --outside-platform or --outside-classes, the outside's classes of a file's
+  own package by simple name, that the world does not hold: the JDK's alone without them; j2g declares their NAME_class
+  in j2g_cut.go; java.awt.im.InputContext beside sun.awt.im.InputContext; the public members' types j2g adds, one level,
+  it leaves out itself when their names meet another's: arbace.j2g.main's cut classes), unless a
+  class of the world takes the name (j2g then names each by its binary name, Cut_...: arbace.j2g.model/go-name), which
+  is counted apart as possible (a clash when j2g's reach leaves that class out). The named classes are a superset of what
+  a run cuts. Each kind with its negative control: the pair restored to the names it had before its rename
+  (arbace.j2g.names/renames) must be reported.
+
   Usage: arbace -m j2g.gonames ROOT
          arbace -m j2g.gonames ROOT --program ARGS"
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
-            [arbace.j2g.names :as nm])
+            [arbace.j2g.names :as nm]
+            [arbace.j2g.jrt :as jrt])
   (:import (java.io File PushbackReader)))
 
 (defn- read-all [^File f]
@@ -40,14 +55,64 @@
         (cons n (mapcat #(class-names pkg n %) (nnext x))))
       (mapcat #(class-names pkg outer %) x))))
 
-(defn- forms-classes [dir]
-  (vec (for [^File f (file-seq (io/file dir))
-             :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))
-             :let [xs (read-all f)
-                   ns (some #(when (and (seq? %) (= 'in-ns (first %))) (str (second (second %)))) xs)]
-             :when ns
-             n (mapcat #(class-names (str/replace ns "." "/") nil %) xs)]
-         n)))
+(def ^:private qualified-re #"^(?:[a-z_][A-Za-z0-9_]*\.)+[A-Z][A-Za-z0-9_$]*$")
+
+(defn- walk-syms
+  "f over every symbol of form x and of its type hints (:tag metadata)."
+  [f x]
+  (when-let [tg (:tag (meta x))] (walk-syms f tg))
+  (cond (symbol? x) (f x)
+        (or (seq? x) (vector? x) (set? x)) (doseq [y x] (walk-syms f y))
+        (map? x) (doseq [[k v] x] (walk-syms f k) (walk-syms f v))))
+
+(defn- import-names
+  "The classes (internal names) an (import '(p A B) 'p.C ...) form names, or an ns form's (:import (p A B) [p C] p.D)."
+  [x]
+  (let [specs (cond (and (seq? x) (= 'import (first x))) (rest x)
+                    (and (seq? x) (= 'ns (first x))) (mapcat rest (filter #(and (seq? %) (= :import (first %))) x))
+                    :else nil)]
+    (for [a specs
+          :let [a (if (and (seq? a) (= 'quote (first a))) (second a) a)]
+          n (cond (symbol? a) [(str/replace (name a) "." "/")]
+                  (sequential? a) (let [p (str/replace (str (first a)) "." "/")] (for [c (rest a)] (str p "/" c)))
+                  :else nil)]
+      n)))
+
+(def ^:private forms-scan
+  "{:classes [internal ...] :named #{internal ...} :simple {pkg #{Simple ...}}} of the forms under dir: the defclass forms'
+  classes (nested ones by their binary names), the classes the forms name (imports, qualified symbols p.q.C, a static
+  member's p.q.C/m, a constructor's p.q.C.) and, by package, the capitalized simple symbols (a class of a file's own
+  package needs no import). Kept by dir: the shipped world's jdk/forms is read once."
+  (memoize
+   (fn [dir]
+     (let [named (volatile! (transient #{}))
+           simple (volatile! {})
+           classes (vec (for [^File f (file-seq (io/file dir))
+                              :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))
+                              :let [xs (read-all f)
+                                    ns (some #(when (seq? %)
+                                                (case (first %)
+                                                  in-ns (str (second (second %)))
+                                                  ns (str (second %))
+                                                  nil))
+                                             xs)]
+                              :when ns
+                              :let [pkg (str/replace ns "." "/")
+                                    ss (volatile! (transient #{}))
+                                    _ (doseq [x xs]
+                                        (doseq [n (import-names x)] (vswap! named conj! n))
+                                        (walk-syms (fn [s]
+                                                     (let [q (or (namespace s)
+                                                                 (let [^String n (name s)] (if (str/ends-with? n ".") (subs n 0 (dec (count n))) n)))]
+                                                       (cond (re-find qualified-re q) (vswap! named conj! (str/replace q "." "/"))
+                                                             (and (nil? (namespace s)) (re-find #"^[A-Z][A-Za-z0-9_$]*$" q)) (vswap! ss conj! q))))
+                                                   x))
+                                    _ (vswap! simple update pkg (fnil into #{}) (persistent! @ss))]
+                              n (mapcat #(class-names pkg nil %) xs)]
+                          n))]
+       {:classes classes :named (persistent! @named) :simple @simple}))))
+
+(defn- forms-classes [dir] (:classes (forms-scan dir)))
 
 (defn- path-classes
   "Top-level classes of source lines: the last field of each line, a path P/C.java (comments out)."
@@ -75,6 +140,131 @@
                           (let [p (nm/pkg-of n)]
                             (update m [(name p) (nm/go-class-name n)] (fnil conj (sorted-set)) n)))
                         {} (distinct ns)))))
+
+(defn plain-name
+  "The Go name go-class-name gives a JDK class without arbace.j2g.names/renames: the controls' rule (the names a pair
+  had before its rename)."
+  [^String internal]
+  (let [s (nm/munge-name (subs internal (inc (.lastIndexOf internal "/"))))]
+    (if (and (seq s) (Character/isUpperCase (.charAt ^String s 0))) s (str "X" s))))
+
+(defn jrt-decls
+  "jrt's hand-written Go as j2g's collision check sees it (arbace.j2g.jrt/scan: test files, other systems' and the
+  stand-ins' files left out): {:names {name file} its package-level funcs, vars, consts and types, :types and :class-vars
+  (NAME of each NAME_class var) what m/taken-go-names takes from it, :own #{internal} the classes it defines, not
+  stand-ins: j2g translates none of them}."
+  [root]
+  (let [s (jrt/scan (str root "/go/arbace/jrt"))
+        hw (for [[f fs] (:files s) :when (not (str/starts-with? f "standin_"))] [f fs])]
+    {:names (into (sorted-map) (for [[f fs] hw
+                                     n (concat (:funcs fs) (:vars fs) (:consts fs) (keys (:types fs)))
+                                     :when (not (#{"init" "_"} n))]
+                                 [n (str "jrt/" f)]))
+     :types (set (keys (:types s)))
+     :class-vars (set (keep #(when (str/ends-with? % "_class") (subs % 0 (- (count %) 6))) (:vars s)))
+     :own (set (for [[jn {:keys [standin]}] (:classes s) :when (not standin)] (str/replace jn "." "/")))}))
+
+(defn hand-written-clashes
+  "(a): [[go-name class file] ...], each translated class of package jrt (not one jrt defines) whose type, interface or
+  Class variable (NAME, NAME_I, NAME_class; go-name fn: its NAME) is a package-level name of jrt's hand-written Go."
+  [{:keys [names own]} classes go-name]
+  (vec (sort (for [n (distinct classes)
+                   :when (and (= :jrt (nm/pkg-of n)) (not (contains? own n)))
+                   :let [g (go-name n)]
+                   d [g (str g "_I") (str g "_class")]
+                   :let [f (get names d)]
+                   :when f]
+               [d n f]))))
+
+(defn named-classes
+  "The classes a world's forms name (forms-scan's :named and :simple), with known (a set of internal names, the outside
+  platform's classes) the simple names of a file's own package among them and the qualified ones among them too."
+  [scans known]
+  (let [named (into #{} (mapcat :named) scans)]
+    (into (if known (set (filter known named)) named)
+          (when known
+            (for [s scans [pkg ss] (:simple s) x ss :let [n (str pkg "/" x)] :when (contains? known n)] n)))))
+
+(defn cut-clashes
+  "(b): the cut classes, cuts (classes named that the world does not hold, jrt's own aside), of one Go package with the
+  same name (go-name fn), the name taken by none of jrt's hand-written types and Class variables (m/taken-go-names: j2g
+  names those Cut_...): {:certain {[pkg name] #{internal ...}} :possible {...}}, possible when a class of the world takes
+  the name (taken-by-world: {pkg #{name}}): j2g then names each by its binary name if that class is translated."
+  [cuts go-name {:keys [types class-vars]} taken-by-world]
+  (let [g (group-by (fn [n] [(nm/pkg-of n) (go-name n)]) (distinct cuts))
+        dup (for [[[p nme :as k] xs] g
+                  :when (> (count xs) 1)
+                  :when (not (and (= :jrt p) (or (contains? types nme) (contains? class-vars nme))))]
+              [[(name p) nme] (into (sorted-set) xs) (contains? (get taken-by-world p) nme)])]
+    {:certain (into (sorted-map) (for [[k xs w] dup :when (not w)] [k xs]))
+     :possible (into (sorted-map) (for [[k xs w] dup :when w] [k xs]))}))
+
+(defn- class-dir-classes
+  "The classes (internal names) of a class directory."
+  [^File d]
+  (let [base (str (.getPath d) "/")]
+    (for [^File f (file-seq d)
+          :let [p (.getPath f)]
+          :when (and (str/ends-with? p ".class") (not (str/ends-with? p "module-info.class")))]
+      (subs p (count base) (- (count p) 6)))))
+
+(defn- outside-classes
+  "The classes declared outside the world: an exploded platform's (--outside-platform DIR: DIR/MODULE/p/C.class) and the
+  class path's directories' (--outside-classes DIR=COORDINATES), or nil when there are none."
+  [platforms class-dirs]
+  (when (or (seq platforms) (seq class-dirs))
+    (set (concat (for [d platforms ^File m (.listFiles (io/file d)) :when (.isDirectory m) n (class-dir-classes m)] n)
+                 (for [spec class-dirs
+                       :let [d (let [i (.lastIndexOf ^String spec "=")] (if (neg? i) spec (subs spec 0 i)))]
+                       n (class-dir-classes (io/file d))]
+                   n)))))
+
+(defn more-kinds
+  "(a) and (b) over a world: its classes, its forms' scans, the outside platform's classes known (or nil), the Go names
+  (go-name fn); prints them, label the world's; the count of failures ((a)'s clashes and (b)'s certain ones)."
+  [label hw classes scans known go-name]
+  (let [world (set classes)
+        a (hand-written-clashes hw classes go-name)
+        ;; without the outside's classes, the JDK's names alone (as arbace.j2g.embed/cut-candidates takes them)
+        cuts (remove #(or (contains? world %) (contains? (:own hw) %)
+                          (and (nil? known) (not (re-find #"^(java|javax|jdk|sun|org/xml/sax|org/w3c/dom)/" %))))
+                     (named-classes scans known))
+        taken (reduce (fn [m n] (update m (nm/pkg-of n) (fnil conj #{}) (go-name n))) {} world)
+        {:keys [certain possible]} (cut-clashes cuts go-name hw taken)]
+    (println (str "gonames: " label ": " (count a) " classes whose Go names jrt's hand-written Go declares, "
+                  (count cuts) " cut classes (named, not in the world): " (count certain) " Go names declared twice, "
+                  (count possible) " possible (a class of the world takes the name)"))
+    (doseq [[d n f] a] (println (str "   package jrt: " d ": " (str/replace n "/" ".") ", " f)))
+    (doseq [[[p g] xs] certain]
+      (println (str "   package " p ": " g "_class (j2g_cut.go): " (str/join ", " (map #(str/replace % "/" ".") xs)))))
+    (doseq [[[p g] xs] possible]
+      (println (str "   possible: package " p ": " g "_class (j2g_cut.go, if the world's " g " is not translated): "
+                    (str/join ", " (map #(str/replace % "/" ".") xs)))))
+    (+ (count a) (count certain))))
+
+(defn controls
+  "The negative controls of (a) and (b): java.awt.Image under its plain name (before its rename, Awt_Image) beside jrt's
+  var Image (jrt/image.ae), and java.awt.im.InputContext beside sun.awt.im.InputContext (renamed Awt_Im_InputContext),
+  both cut, under their plain names; each must be reported, else the status 1 at once. Then the same pairs as
+  arbace.j2g.names names them must not meet: 1 a pair that does (its rename gone), else 0."
+  [hw]
+  (let [img ["java/awt/Image"]
+        ic ["java/awt/im/InputContext" "sun/awt/im/InputContext"]
+        a (hand-written-clashes hw img plain-name)
+        b (:certain (cut-clashes ic plain-name hw {}))]
+    (when (or (empty? a) (empty? b))
+      (println (str "gonames: CONTROL FAILED: "
+                    (if (empty? a)
+                      "java.awt.Image's plain name beside jrt's var Image was not reported"
+                      "the two InputContext classes cut under their plain names were not reported")))
+      (System/exit 1))
+    (println (str "gonames: controls ok (java.awt.Image's plain name beside " (nth (first a) 2)
+                  "'s Image; java.awt.im.InputContext and sun.awt.im.InputContext cut as " (second (key (first b))) "_class)"))
+    (let [a' (hand-written-clashes hw img #'nm/go-class-name**)
+          b' (:certain (cut-clashes ic #'nm/go-class-name** hw {}))]
+      (when (seq a') (println "gonames: java.awt.Image as arbace.j2g.names names it meets jrt's hand-written Go"))
+      (when (seq b') (println "gonames: the two InputContext classes as arbace.j2g.names names them meet"))
+      (+ (count a') (count b')))))
 
 (defn- name-all
   "{[pkg go-name] #{internal ...}} of the classes ns whose Go names meet, the names made afresh (go-class-name's
@@ -112,7 +302,13 @@
                   (count pc) " top-level classes of the program's own under the JDK's prefixes, " (count theirs) " with their nested ones"
                   (when (empty? platform) "; no --outside-platform")))
     (measure "the old rule (every class under the JDK's prefixes in jrt)" #{})
-    (let [bad (measure "the rule as built (a program's own class stays the program's)" pc)]
+    (let [bad (measure "the rule as built (a program's own class stays the program's)" pc)
+          hw (jrt-decls root)
+          bad (+ bad (controls hw))
+          known (outside-classes platform (opt "--outside-classes"))
+          ;; the embedded namespaces' names too (arbace.j2g.embed/cut-candidates: the runtime's arbace/)
+          bad (+ bad (more-kinds "the rule as built" hw (distinct (concat world prog))
+                                 (map forms-scan (concat [jdk (str root "/arbace")] inputs)) known #'nm/go-class-name**))]
       (reset! nm/program-classes #{})
       (shutdown-agents)
       (System/exit (if (pos? bad) 1 0)))))
@@ -130,12 +326,17 @@
     (when (empty? ctl)
       (println "gonames: CONTROL FAILED: two classes named Logger in package jrt were not reported")
       (System/exit 1))
-    (doseq [[w ns] [["the shipped world" shipped] ["javac's tool world" tool]]]
-      (let [cs (collisions ns)]
-        (println (str "gonames: " w ": " (count (distinct ns)) " classes, " (count cs) " Go names declared twice"))
-        (doseq [[[p g] xs] cs]
-          (swap! bad inc)
-          (println (str "   package " p ": " g ": " (str/join ", " (map #(str/replace % "/" ".") xs)))))))
     (println "gonames: control ok (java.util.logging.Logger and a made sun.gonames.control.Logger collide)")
+    (let [hw (jrt-decls root)]
+      (swap! bad + (controls hw))
+      ;; the forms the cut classes are named from: the world's and the embedded namespaces' (arbace/)
+      (doseq [[w ns dirs] [["the shipped world" shipped [(str root "/jdk/forms") (str root "/arbace")]]
+                           ["javac's tool world" tool [(str root "/jdk/forms") (str root "/jdk/javac/forms") (str root "/arbace")]]]]
+        (let [cs (collisions ns)]
+          (println (str "gonames: " w ": " (count (distinct ns)) " classes, " (count cs) " Go names declared twice"))
+          (doseq [[[p g] xs] cs]
+            (swap! bad inc)
+            (println (str "   package " p ": " g ": " (str/join ", " (map #(str/replace % "/" ".") xs)))))
+          (swap! bad + (more-kinds w hw ns (map forms-scan dirs) nil nm/go-class-name)))))
     (shutdown-agents)
     (System/exit (if (pos? @bad) 1 0))))

@@ -33462,3 +33462,145 @@ older. Javac's world asks about JdkConsoleImpl (its tool's edge-asked.edn), so j
 jdk/edge.edn no longer has it. That is left to javac's tool build at 25eb74b0 (heavy, by night), then `bin/javac-vendor edge`.
 jdk/edge.edn is out of arbace_runtime_key and javac's key, but in gate_key: the new key is 49fc7f0f. j2g's translations do not
 change (the two classes are in the world either way), so the program hosts' checks should be skipped at their units.
+
+## 2026-12-05: A30, pruning before j2g's analysis (`--prune`, program.edn `:prune true`; branch `g4-a30-1205`)
+
+- What: the Ghidra demo's G4 item A30 (plan/G4.md §6 on the demo's `g4a`): before the analysis, a class-level reachability
+  over the program's own classes, so that the classes no root reaches are never analyzed. G4's program is 15,358 files,
+  24,838 classes, and j2g analyzes the load's first round (the runtime's, the JDK's and the program's classes) one class
+  after another, holding every analyzed body until the translation: what is not analyzed costs neither time nor memory.
+  New namespace `arbace.j2g.prune` (arbace/j2g/prune.ae); `arbace.j2g.world/load-world` takes `:prune` (a function of the
+  round's names and its top-level classes' forms) and runs it after the first round's headers, members and bridges are
+  resolved, before any `analyze-class!`; `arbace.j2g.main` takes `--prune` (it implies `--own-roots entry`; with
+  `--own-roots all` an error, every own class being a root); `bin/arbace-go --build-program` passes it for program.edn's
+  `:prune true` (which needs `:roots :entry`); `report.edn`'s `:prune` (also `--analyze-only`'s); A14's ranking
+  (`test/j2g/rank.ae`, `bin/j2g-rank`) counts a run that loads a pruned class under the cause `[:pruned ...]`. Doc:
+  doc/go/J2G-SPEC.md §4.1, "Pruning before the analysis"; doc/go/BUILD.md, program.edn's table and the bullet.
+- The design: the unit is a nest (a top-level class and its nested classes). A kept nest keeps every own class its forms
+  name (each symbol of the forms and their metadata, resolved from the top-level class's scope as the analysis resolves a
+  class name, `a/resolve-class-sym`, a dotted name also as package-and-nested classes) and every own class a string constant
+  names by its binary or internal name. The roots: `--root`/`--entry`, native-image's metadata (conditional ones once their
+  class is kept), the services' providers once their service is kept (or always for a service not the program's), A28's
+  `--roots-by` rules, and every own class a `--resources` file names (in a Clojure source also by simple name); a fixpoint
+  over the conditions. Over-approximate: RTA after the analysis reaches only classes the code names, so the translation
+  is the same; what changes are the temporaries' numbers (`RT/nextID`, taken class after class in the first round) after
+  a pruned class, which is why it is a plan key and not the default (the brief's rule: default only if every program's
+  output is byte for byte unchanged). A pruned class reached at run time fails loudly: a missed edge is A7's refusal stub
+  (`UnsupportedOperationException("j2g: class p.C was refused by j2g: pruned before the analysis ...")`, listed under
+  `:refused :stubbed`), a name no constant holds `ClassNotFoundException`, as any class the closed world lacks.
+  Alternatives considered: pruning after the analysis (no gain: the analysis is the cost); per method (j2g's reach does
+  that after the analysis); a jrt-side message for `Class.forName` of a pruned name (would move the runtime's key for a
+  diagnostic `report.edn` and A14's ranking already give before a build).
+- Checks (light, on the gate's executable of next, `606ff286`): `J2G_UNIT_ONLY=prune bin/j2g-unit` 0 failed (13 checks:
+  the fixture test/j2g/unit/prune, 19 own classes, 6 top-level pruned: a Shape nothing names, an unreached class, a rule's
+  class of no listed suffix, a service nothing names and its provider, a class of another package; kept by code, a type
+  hint, a constant string, an import, a nested class, a plugin list, a service's provider and A28's rule; the reach
+  from the entry over the pruned and the whole worlds the same classes and methods; the controls: a needed class forced
+  pruned is unavailable and its uses stubs naming the pruning, without the resources the plugin list's class is pruned,
+  no `--prune` no report, `--own-roots all` refused). The whole `bin/j2g-unit`: 7 failed, the same 7 on next `a3fa118ab`
+  (invokers' 6, type annotations' 1: java.lang.constant and MethodHandles$Lookup unknown in their fixtures' worlds), the
+  rest pass with test-rank's new check (a pruned class and its nested class the cause `:pruned`; controls: a run loading
+  none, a name it prefixes). `bin/j2g --analyze-only` of test/programs/reflect-meta with and without `--prune`: 0 of 6
+  pruned (every class reached by the entry or the metadata), 8,836 classes analyzed, 0 failures both, peak 2.7 GiB. The
+  sample test/programs-pending/prune: `--analyze-only --prune` prunes Farewell, French, Square and Unreached (4 of 11),
+  keeps ByName (a constant string), Listed (the plugin list and reflect-config.json), English (pr.Greeter's provider), 0
+  failures; its `runs/main.out` written by hand, its run `needed` the negative control (`ClassNotFoundException:
+  pr.Square`); pending until a build proves it.
+- For G4's analyze run (plan/G4.md §7 step 4): plan/g4.edn gains `:roots :entry :prune true`, and bin/run-g4's merge of
+  program.edn (which copies fixed keys) and its analyze step (`--own-roots entry --prune`) pass them; under
+  `:roots :entry`, A28's rule decides which of ClassSearcher's suffix-matched names are translated.
+
+## 2026-12-05: A32, the headless java.desktop subset as a program's world extension (branch `g4-a30-1205`)
+
+- What: the Ghidra demo's G4 item A32 (doc/go/JRT-NOTES.md, "Left, designed: the headless java.desktop subset", and the
+  as-built paragraph below it), the first steps the design named. The closure's report first: A3's cut over jdk26u's
+  java.desktop (share, unix, linux; `bin/java-project sources` on a plan of `:jdk-extra` alone, javac on Arbace, 99 s,
+  2.6 GiB) keeps 1,910 of the module's 2,496 files from the 55 roots of G4's census and G2's list, and 1,908 or 1,909 from
+  `java.awt.Color`, `java.awt.Insets` or `java.beans.PropertyEditorManager` alone: the type closure of any AWT class is the
+  module. So the subset is a measured set (A15's `:classes`, as java.xml's for Clojure's suite):
+  `test/java/project/jdk-extra/java-desktop-classes.txt`, 91 files (G4's run's 110 java.desktop classes from the demo's
+  repo-g4 `census/g4.edn`, G2's seven, two the sample's JDK run loads beyond them; less the shipped world's five and the
+  generated `sun.awt.resources.awt`), the plan `java-desktop.edn` with `:outside [:platform]`, and five variants in
+  `java-desktop/` (Toolkit's `loadLibraries` and `initIDs`, Font's `initIDs`, BufferedImage's static initializer: jrt loads
+  no native library; Window's `applyResourceBundle(String)` and TransferHandler's two property accessors: what jrt's world
+  lacks). Per program, as A15's decision (1): the shipped world, `gate_key` and the runtime key unchanged. The sample
+  `test/programs-pending/beans` (property editors by type, `Dimension`, `Insets`, `AffineTransform`, `KeyStroke`,
+  `FileNameExtensionFilter`, headless; `runs/main.out` from the JDK 26 build's java with `-Djava.awt.headless=true`).
+- Alternatives considered: the cut with fewer roots (no gain: one root keeps the module); the whole module in the shipped
+  world (A21: a JDK module whole is the shipped world's, and java.desktop's 2,496 files and natives are far beyond what
+  G4 runs); variants under `overlay/jdk/` (they would move `gate_key`); `Window` and `TransferHandler` left refused (A7:
+  their subclasses' and users' code stubs; the variants are three small methods).
+- Checks (light): the read of the 91 by read-jdk, 0 failed (52 s, 1.66 GiB; javac's tool of 12-01 with
+  `REPR_JAVA_STALE_OK=1`: the experiments' option, the checkout's key not built by day); `bin/j2g --analyze-only` of the
+  sample with the extension: 9,103 classes, five variants applied, 0 analysis failures (3 before the last two variants),
+  `Main` no stub, 575 stubs into the rest of java.desktop in the set's classes; A14's ranking over the sample's JDK class
+  list: those stubs only in classes loaded, not on what the output reads; the control without the extension: every
+  java.desktop use of `Main` a stub naming java.desktop (8). The build (`bin/arbace-go --build-program
+  test/programs-pending/beans`, heavy) is queued under the big lock with A30's sample; the samples stay pending until it
+  passes.
+- For G4: plan/g4.edn's `:jdk-extra` gains the java.desktop entry (`:classes` and `:variants` by `$arbace/test/java/project/
+  jdk-extra/...`), its `:properties` already set `java.awt.headless`; its `:outside [:platform :class-path]` declares the
+  rest.
+
+## 2026-12-05: A30's sample `prune` built and run (branch `g4-a30-1205`)
+
+- `bin/arbace-go --build-program --check prune` (under the big lock, `HEAVY_MEM_GIB=28`, peak 27.4 GiB, 2 h 31 min: the
+  checkout's shipped build first, its compiled namespaces' key moved by arbace/j2g, then the program): 2 of 2 passed. j2g
+  `--prune` pruned 4 of the 11 own classes (Farewell, French, Square, Unreached); the run `main` prints the kept classes'
+  lines and the three pruned ones absent; the control `needed` stops with `ClassNotFoundException: pr.Square`, exit 1.
+  The sample moves from test/programs-pending/ to test/programs/ (`programs-full`, weekly, builds it). The A32 sample `beans`
+  was not built: the lock slot was given up after prune's build at the coordinator's request (the essential gate's
+  suite-aot-essential, 49 GiB, waited behind it); it stays pending.
+
+## 2026-12-05: A32's sample beans: the first build stopped on Go names declared twice; j2g's renames (branch `g4-a30-1205`)
+
+- The first `bin/arbace-go --build-program test/programs-pending/beans` (under the big lock after the essential gate's
+  summary, 13:00-13:29 UTC, peak 23.4 GiB) stopped at j2g's write: `javax.swing.Timer` beside `java.util.Timer` and
+  `sun.awt.WeakIdentityHashMap` beside JMX's `com.sun.jmx.mbeanserver.WeakIdentityHashMap`, one Go name each in package jrt.
+  `test/j2g/gonames.ae --program` over the sample's world (its forms.all, the platform) lists six such pairs, all a
+  java.desktop class beside one of the world's (`EventQueue` beside JNDI LDAP's, `Frame` beside the websocket's, `Queue`,
+  `Timer`, `FileFilter` beside java.io's, `WeakIdentityHashMap`): `arbace.j2g.names/renames` renames the java.desktop side
+  (`Awt_EventQueue`, `Awt_Frame`, `Awt_Queue`, `Swing_Timer`, `Swing_FileFilter`, `Awt_WeakIdentityHashMap`). gonames
+  after: the sample's world 0 (6 before, the control), the shipped world and javac's tool world 0 as before (none of
+  the six is in them: the shipped translation is unchanged). G4's own world (java.xml, java.desktop and Ghidra's
+  classes) wants the same check before its analyze run: `gonames --program` over its j2g arguments.
+- The second build (the checkout's shipped build again first: arbace/j2g moved the compiled namespaces' key) is queued
+  under the big lock (`HEAVY_MEM_GIB=28`; `.tmp/a32/beans2.sh` in the worktree, which starts only if admitted before
+  15:30 UTC so that it ends before the night's 19:00), behind a 32 GiB job; the sample stays pending until it passes.
+
+## 2026-12-05: A32's sample beans, the second build: two more Go names (branch `g4-a30-1205`)
+
+- The second build (admitted 15:07 UTC, 2 h 6 min with the checkout's shipped build first, peak 24.3 GiB) stopped at j2g's
+  write again, on two names `test/j2g/gonames.ae` does not see: `java.awt.Image` beside jrt's hand-written Go var `Image`
+  (go/arbace/jrt/image.ae, `Compiler$Image`'s hooks), and two cut classes (outside the set, declared from the platform),
+  `java.awt.im.InputContext` and `sun.awt.im.InputContext`, one `InputContext_class` in `j2g_cut.go`. Renamed:
+  `Awt_Image`, `Awt_Im_InputContext`. gonames: the shipped, javac's and the sample's worlds 0 as before. Not built again
+  today (the change moves the compiled namespaces' key: a third 2-hour build, past the night's 19:00): the sample stays
+  pending. gonames' blind spots, for a later item: jrt's hand-written Go identifiers (not only the manifest's classes)
+  and the cut classes of the outside declarations.
+
+## 2026-12-05: gonames' two blind spots closed: jrt's hand-written Go and the cut classes (branch `g4-a30-1205`)
+
+- What: `test/j2g/gonames.ae` (`bin/javac-vendor names`, `-m j2g.gonames ROOT [--program ARGS]`) reports two more kinds
+  of Go name clash in every world, the two that stopped the beans sample's second build and that the classes' names
+  alone do not show (doc/go/J2G-SPEC.md, after "the rule as built"): (a) a translated class of package jrt (not one jrt
+  defines) whose `NAME`, `NAME_I` or `NAME_class` is a package-level name of jrt's hand-written Go (its funcs, vars,
+  consts and types as j2g's §4.4 collision check counts them: `arbace.j2g.jrt/scan`, the stand-ins' files out); (b) two
+  cut classes of one Go package with one name, both writing `NAME_class` into `j2g_cut.go`. The cut classes are a
+  superset of a run's: the classes the world's forms and the embedded namespaces (`arbace/`) name (imports, `ns`
+  `:import`s, qualified symbols and type hints, and, with `--outside-platform` / `--outside-classes`, a file's own
+  package's simple names among the outside's classes), not in the world, jrt's own aside; without the outside's classes
+  the JDK's names alone (as `arbace.j2g.embed/cut-candidates`). A group whose name a class of the world takes is counted
+  apart as possible (`m/go-name` names each `Cut_...` when that class is translated); the public members' types j2g adds
+  to the embedded names' cuts (one level) are not modelled: j2g leaves such a type out itself when its name meets
+  another's (main.ae's cut loop).
+- Negative controls: `java.awt.Image` under its name before the rename (`Image`) must meet `jrt/image.ae`'s var, and
+  `java.awt.im.InputContext` with `sun.awt.im.InputContext` under theirs must meet as `InputContext_class` (status 1 at
+  once if not); then the same pairs as `arbace.j2g.names` names them must not meet (counted as failures: a rename gone).
+- Checks (light, on next's gate executable `606ff286`): the shipped world (7,390 classes, 88 cut candidates) and javac's
+  tool world (11,039, 91) 0 and 0; the beans sample's world (`--program .tmp/a32/gonames.args`, 604 cut candidates) 0.
+  With the two renames of 1d6e3eb56 taken out (by hand, restored after): status 1, exactly the build's two names
+  (`package jrt: Image: java.awt.Image, jrt/image.ae`; `InputContext_class (j2g_cut.go): java.awt.im.InputContext,
+  sun.awt.im.InputContext`), and the controls' second half reporting both. Compared with the shipped build's own
+  `j2g_cut.go` (161 cut classes): 29 of them among the 88 named, the other 132 the member types above; the 59 named not cut
+  are jrt's own variants' and annotations (harmless: a superset).

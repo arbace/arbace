@@ -27,6 +27,8 @@
             [arbace.j2g.split :as split]
             [arbace.j2g.start :as start]
             [arbace.j2g.outside :as outside]
+            [arbace.j2g.prune :as prune]
+            [arbace.j2g.reach :as r]
             [arbace.j2g.world :as w]
             [j2g.typeann :as ta]
             [j2g.rank :as rank]))
@@ -1453,7 +1455,16 @@
                 (= 3 (count (:causes (nth (:per-run r) 3))))))
     (check "rank: control: an empty list ranks nothing" (= {:runs 1 :blocked 0 :ranking []} (dissoc (rank/rank st [["e" []]]) :per-run)))
     (check "rank: control: a list naming no stubbed class blocks no run"
-           (zero? (:blocked (rank/rank st [["x" ["demo.outside.Main" "java.lang.String"]]]))))))
+           (zero? (:blocked (rank/rank st [["x" ["demo.outside.Main" "java.lang.String"]]]))))
+    ;; G4's A30: the classes --prune left out are a cause of their own, nested classes with their top-level class
+    (let [pst (rank/stubs {:prune {:pruned ["p/Gone"]} :missing [["p/Kept" "jrt lacks java.util.prefs.Preferences.node(...)"]]})
+          pr (rank/rank pst [["loads-gone" ["p.Kept" "p.Gone$Inner"]] ["kept" ["p.Kept"]] ["other" ["p.Gonex"]]])]
+      (check "rank: a pruned class (and its nested class) is the cause :pruned of a run loading it; control: a run loading none, a name it prefixes"
+             (and (= #{rank/pruned-cause} (get pst "p/Gone"))
+                  (= ["p/Gone$Inner"] (vec (get (:causes (first (:per-run pr))) rank/pruned-cause)))
+                  (not (contains? (:causes (second (:per-run pr))) rank/pruned-cause))
+                  (empty? (:causes (nth (:per-run pr) 2))))
+             (pr-str pst (:per-run pr))))))
 
 ;; AT9 (h-java-aot-triage, the user 2026-11-17): the edge's recorder gives every class it records with an info its
 ;; generics too (a test's Thread.UncaughtExceptionHandler, CountDownLatch, Semaphore: "Undeclared generics"); the
@@ -2487,6 +2498,90 @@
            (some #(= [(pk plan-nf "P") (pk plan-nf "Q") "sc/P"] %) (un g-nf plan-nf out-nf))
            (pr-str (un g-nf plan-nf out-nf) (:packages plan-nf)))))
 
+(defn test-prune
+  "G4's A30 (j2g --prune, arbace.j2g.prune; J2G-SPEC §4.1, \"Pruning before the analysis\") over test/j2g/unit/prune: from
+  pq.Main#main, the program's resources (res: a plugin list, the services' files, ExtensionPoint.manifest) and A28's rule,
+  the own classes no root reaches are marked pruned and never analyzed (Square, Unreached, BarThing, OtherSvc and its
+  provider, pq2.Lone), the rest kept (by code, a type hint, a constant string, an import, a nested class, a resource, a
+  service's provider, the rule); reach (RTA) from the entry over the pruned world gives the same classes and methods as
+  over the whole one; and the controls: a needed class forced pruned is a stub naming the pruning, the plugin list's class
+  pruned without the resources, the provider pruned when its service is, --prune with --own-roots all an error."
+  []
+  (let [dir "test/j2g/unit/prune"
+        e (edge/read-edge "jdk/edge.edn")
+        [_ udata _] (embed/user-resources [(str dir "/res")] #{})
+        rule {:subtype-of "pq.Base" :name-suffixes "data/ExtensionPoint.manifest"}
+        pm (binding [m/*run* true env/*declared* (:classes e)] (jm/program-meta {:roots-by [rule]} "jdk/forms" udata))
+        roots {:specs ["pq.Main#main" "arbace.lang.Main#main"] :program-meta pm :roots-by [rule] :resources [(str dir "/res")]}
+        _ (try (#'jm/advance-ids!) (catch Exception _ nil))
+        load (fn [prune-fn]
+               (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                 ;; Class's supertypes, which Class.forName's result needs (test/j2g/unit/forname's)
+                 (w/load-world [{:root dir :tree true}
+                                {:files (for [c ["io/Serializable" "lang/invoke/TypeDescriptor" "lang/reflect/AnnotatedElement"
+                                                 "lang/reflect/GenericDeclaration" "lang/reflect/Type"]]
+                                          (str "test/j2g/unit/forname/java/" c ".ae"))}]
+                               :variant-files [] :prune prune-fn)))
+        pfn (fn [rs] (fn [names forms] (prune/prune names forms rs)))
+        whole (load nil)
+        pruned (load (pfn roots))
+        forced (load (fn [names forms] (update (prune/prune names forms roots) :pruned conj "pq/Used" "pq/Used$Inner")))
+        nores (load (pfn (dissoc roots :resources)))
+        st (fn [world n] (w/with-world world (some-> (a/decl n) :state deref)))
+        pr (:prune pruned)
+        expect-pruned #{"pq/Square" "pq/Unreached" "pq/BarThing" "pq/OtherSvc" "pq/OtherImpl" "pq2/Lone"}
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        reach (fn [world]
+                (w/with-world world
+                  (binding [m/*w* {:jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+                            env/*declared* (:classes e) edge/*edge* e]
+                    (try (dissoc (r/run {:roots [["pq/Main" "main" "([Ljava/lang/String;)V"]]}) :state)
+                         (catch Throwable t (.printStackTrace t) {:threw (str t)})))))
+        own? #(or (str/starts-with? % "pq/") (str/starts-with? % "pq2/"))
+        rw (reach whole) rp (reach pruned) rf (reach forced)]
+    (check "prune: the fixture loads whole without failures" (empty? (:failed whole)) (pr-str (:failed whole)))
+    (check "prune: the pruned top-level classes are those no root reaches" (= expect-pruned (set (:pruned pr))) (pr-str pr))
+    (check "prune: a pruned class is marked analyzed with the pruning's failure and was not analyzed (no bodies)"
+           (every? #(let [x (st pruned %)] (and (:analyzed x) (str/includes? (str (:analysis-failed x)) "pruned before the analysis")
+                                                (nil? (:bodies x))))
+                   expect-pruned)
+           (pr-str (st pruned "pq/Square")))
+    (check "prune: the kept classes are analyzed (code, a hint, a constant string, an import, a nested class, a resource, a provider, the rule)"
+           (every? #(let [x (st pruned %)] (and (:analyzed x) (nil? (:analysis-failed x))))
+                   ["pq/Main" "pq/Shape" "pq/Circle" "pq/Used" "pq/Used$Inner" "pq/Hinted" "pq/ByName" "pq2/Other" "pq/Listed"
+                    "pq/Svc" "pq/SvcImpl" "pq/FooPlugin" "pq/Base"])
+           (pr-str (for [n ["pq/Hinted" "pq/ByName" "pq/Listed" "pq/SvcImpl" "pq/FooPlugin"]] [n (:analysis-failed (st pruned n))])))
+    (check "prune: the pruned classes are no load failures, and the report counts them (6 top-level of 19 own classes)"
+           (and (empty? (:failed pruned)) (= 6 (:pruned-tops pr)) (= 6 (:pruned-classes pr)) (= 19 (:own-classes pr)))
+           (pr-str (dissoc pr :pruned :resource-roots) (:failed pruned)))
+    (check "prune: the roots by kind (the specs, the rule, the plugin list) and the provider's condition held"
+           (and (= {:resources 1 :roots-by 1 :spec 1} (:roots-by-kind pr)) (= [["pq/Listed" (str dir "/res/pq/plugins.txt")]] (:resource-roots pr))
+                (= 1 (:conditions-held pr)))
+           (pr-str (:roots-by-kind pr) (:resource-roots pr) (:conditions pr) (:conditions-held pr)))
+    (check "prune: reach from the entry over the pruned world: the same classes and methods as over the whole world"
+           (and (seq (:T rw)) (= (set (filter own? (:T rw))) (set (filter own? (:T rp)))) (= (:reached rw) (:reached rp))
+                (= (:T rw) (:T rp)))
+           (pr-str (sort (filter own? (:T rw))) (sort (filter own? (:T rp))) (:threw rw) (:threw rp)))
+    (check "prune: no pruned class is reached, and nothing is unavailable for a pruned class"
+           (and (not-any? expect-pruned (:T rp)) (not-any? #(str/includes? (str %) "pruned") (mapcat val (:unavailable rp))))
+           (pr-str (:unavailable rp)))
+    (check "prune: control: a needed class forced pruned (Used) is unavailable, its uses stubs naming the pruning"
+           (and (str/includes? (str (get (:failed-classes rf) "pq/Used")) "pruned before the analysis")
+                (some #(str/includes? (str %) "pq/Used") (mapcat val (:unavailable rf)))
+                (str/includes? (str (w/with-world forced (#'code/class-missing "pq/Used"))) "was refused by j2g: pruned before the analysis"))
+           (pr-str (get (:failed-classes rf) "pq/Used") (take 3 (:unavailable rf))))
+    (check "prune: control: without the resources, the plugin list's class is pruned"
+           (and (some #{"pq/Listed"} (:pruned (:prune nores))) (not (some #{"pq/Listed"} (:pruned pr))))
+           (pr-str (:pruned (:prune nores))))
+    (check "prune: control: no --prune, nothing pruned, no report" (nil? (:prune whole)))
+    (check "prune: --prune parsed; with --own-roots all an error"
+           (and (true? (:prune (jm/parse-args ["--prune"])))
+                (try (jm/run* {:prune true :own-roots :all :out ".tmp/tmp/j2g-unit-prune" :slice [] :roots [] :inputs []}) false
+                     (catch Exception x (str/includes? (str (.getMessage x)) "--own-roots all")))))
+    (check "prune: text-names: dotted and slashed names, a descriptor's L dropped"
+           (= ["p/C$D" "p/q/C" "Lp/E" "p/E"] (vec (prune/text-names "x p.C$D y p/q/C (Lp/E;)"))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -2544,6 +2639,7 @@
   (test-rank)
   (test-outside)
   (test-outside-completion)
+  (test-prune)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))

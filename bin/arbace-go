@@ -586,6 +586,9 @@ build_java() {
 #   runs/        the program's runs for --check (bin/build-go test's format)
 # program.edn's :roots :entry (j2g --own-roots entry): the program's own Java classes rooted from its
 # entry, services and metadata alone, not every member (the default, :all: the REPL's world)
+# program.edn's :prune true (with :roots :entry; G4's A30, j2g --prune): the program's own classes no root reaches
+# (by their forms' names and constant strings, the metadata, the services, :java :roots-by, the resources' names)
+# pruned before j2g's analysis: never analyzed nor translated
 # program.edn's :properties {"K" "V" ...} (A13 of the Ghidra case study's G1 plan; j2g --property): system
 # properties set at the start, before any class of the program is initialized, in the keys' order
 # (java.awt.headless, a library's switches): the glue as data, not a launcher class
@@ -602,13 +605,15 @@ program_edn() {
   exe=$(. "$root/bin/lib/host.bash" && arbace_host_exe) || return 1
   "$exe" -e "(let [f (java.io.File. \"$1/program.edn\")
       m (if (.isFile f) (read-string (slurp f)) {})
-      bad (remove #{:main :main-class :name :module :go :roots :java :properties :split :split-pkg-bytes} (keys m))
+      bad (remove #{:main :main-class :name :module :go :roots :java :properties :split :split-pkg-bytes :prune} (keys m))
       props (:properties m)]
   (when-not (map? m) (println \"program.edn: not a map\") (System/exit 1))
   (when (seq bad) (println \"program.edn: unknown keys\" (vec bad)) (System/exit 1))
   (when (and (:main m) (:main-class m)) (println \"program.edn: :main and :main-class\") (System/exit 1))
   (when-not (contains? #{nil :all :entry} (:roots m)) (println \"program.edn: :roots is :all or :entry\") (System/exit 1))
   (when-not (contains? #{nil true false} (:split m)) (println \"program.edn: :split is true or false\") (System/exit 1))
+  (when-not (contains? #{nil true false} (:prune m)) (println \"program.edn: :prune is true or false\") (System/exit 1))
+  (when (and (:prune m) (not= :entry (:roots m))) (println \"program.edn: :prune needs :roots :entry\") (System/exit 1))
   (when-not (or (nil? (:split-pkg-bytes m)) (pos-int? (:split-pkg-bytes m))) (println \"program.edn: :split-pkg-bytes is a positive integer\") (System/exit 1))
   (when-not (or (nil? props) (and (map? props) (every? (fn [[k v]] (and (string? k) (string? v) (pos? (count k))
                                                                           (not (re-find #\"[=\\n]\" k)) (not (re-find #\"\\n\" v))))
@@ -618,6 +623,7 @@ program_edn() {
   (println (if (:java m) \"java\" \"\"))
   (println (if (:split m) \"on\" \"\"))
   (println (str (or (:split-pkg-bytes m) \"\")))
+  (println (if (:prune m) \"on\" \"\"))
   (doseq [[k v] (sort-by key props)] (println (str k \"=\" v))))"
 }
 
@@ -656,9 +662,9 @@ build_program() {
   if ! program_edn "$src" > "$edn" 2>&1; then
     echo "arbace-go --build-program: $src/$(head -1 "$edn")" >&2; rm -f "$edn"; return 1
   fi
-  local javap splitp splitpb
+  local javap splitp splitpb prunep
   local props=()
-  { read -r main; read -r cls; read -r name; read -r roots; read -r javap; read -r splitp; read -r splitpb; mapfile -t props; } < "$edn"
+  { read -r main; read -r cls; read -r name; read -r roots; read -r javap; read -r splitp; read -r splitpb; read -r prunep; mapfile -t props; } < "$edn"
   rm -f "$edn"
   [ -n "$name" ] || name=$(basename "$src")
   w=$programs/$name
@@ -810,6 +816,9 @@ build_program_locked() {
     done
   fi
   [ "$roots" != entry ] || j2g_in+=(--own-roots entry)
+  # program.edn's :prune true (G4's A30; j2g --prune, J2G-SPEC §4.1, "Pruning before the analysis"): the program's own
+  # classes no root reaches pruned before j2g's analysis (with :roots :entry)
+  [ "$prunep" != on ] || j2g_in+=(--prune)
   # the program's own classes in packages of their own (J2G-SPEC §4.2, "As built: the program's packages"): J2G_SPLIT
   # (on, off, auto) when set, else program.edn's :split true, else j2g's default (auto: by their size)
   if [ -n "${J2G_SPLIT:-}" ]; then j2g_in+=(--split "$J2G_SPLIT"); elif [ "$splitp" = on ]; then j2g_in+=(--split on); fi

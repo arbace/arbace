@@ -79,6 +79,13 @@
                        program's own a subtype of one of the classes whose simple name ends with a line of a resource a glob
                        matches (a file of one suffix a line, # comments: Ghidra's data/ExtensionPoint.manifest) is rooted with
                        its no-argument constructor and initializer; the report's :roots-by lists each rule's classes
+    --prune            the program's own classes no root reaches pruned before the analysis (G4's A30; program.edn
+                       :prune true; arbace.j2g.prune, J2G-SPEC §4.1, \"Pruning before the analysis\"): a class-level
+                       reachability over their forms (symbols, type hints, constant strings) from the --root and --entry
+                       classes, the metadata, the services, the --roots-by rules and the names the --resources files
+                       hold; a pruned class is never analyzed nor translated (its use a stub naming the pruning, a
+                       Class.forName of its name ClassNotFoundException); implies --own-roots entry (with --own-roots all
+                       an error); report.edn's :prune counts and lists them
     --provides FILE    the world's module provides (default jdk/provides.txt beside --jdk's
                        forms: bin/jrt provides), the service registry's first providers
     --edge FILE        the classes outside the forms, as data (default jdk/edge.edn:
@@ -133,6 +140,7 @@
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
             [arbace.j2g.reach :as r]
+            [arbace.j2g.prune :as prune]
             [arbace.j2g.access :as acc]
             [arbace.j2g.code :as c]
             [arbace.j2g.vh :as vh]
@@ -230,6 +238,8 @@
       "--jvm-reflection" (recur more (assoc opts :jvm-reflection true))
       "--analyze-only" (recur more (assoc opts :analyze-only true))
       "--own-roots" (recur (rest more) (assoc opts :own-roots (keyword (first more))))
+      ;; G4's A30: the program's own classes no root reaches pruned before the analysis (arbace.j2g.prune)
+      "--prune" (recur more (assoc opts :prune true))
       ;; a program's own classes in packages of their own (split-program): on, off, or auto (by size)
       "--split" (let [v (first more)]
                   (when-not (#{"on" "off" "auto"} v)
@@ -1065,6 +1075,7 @@
                        :analysis-failures failed
                        :refused-methods (:refused-methods world)
                        :variants (:variants world)
+                       :prune (:prune world)
                        :times {:load t-load}}
                       report)]
     (doseq [[n msg] failed]
@@ -1225,7 +1236,11 @@
   "j2g's run, in the class environment run binds."
   [opts]
   (reset! nm/qualified-prefixes (vec (:qualify opts)))
-  (let [t0 (now)
+  ;; --prune (A30) roots the program's own classes from the entry alone: it implies --own-roots entry
+  (when (and (:prune opts) (= :all (:own-roots opts)))
+    (throw (ex-info "j2g: --prune with --own-roots all: every own class would be a root (--prune implies --own-roots entry)" {})))
+  (let [opts (cond-> opts (:prune opts) (assoc :own-roots :entry))
+        t0 (now)
         ;; a program's own classes under the JDK's prefixes (names/program-classes), set before any name is asked
         opts (program-classes! opts (or (:jdk opts) (System/getenv "JRT_CONV") "jdk/forms"))
         ;; GH4 (iii): java.class.path lists the --resources directories' names in order (names only), unless
@@ -1301,11 +1316,22 @@
                             (when (some #(= jdk (:root %)) inputs) (clj-files "overlay/jdk/variants"))
                             ;; --variants DIR: more, after them
                             (mapcat clj-files (:variant-dirs opts))))
-        world (w/load-world inputs :variant-files variant-files :late-inputs late-inputs :wait wait)
+        ;; --prune (A30): the first round's own classes no root reaches, never analyzed (arbace.j2g.prune)
+        prune-fn (when (:prune opts)
+                   (fn [names forms]
+                     (prune/prune names forms {:specs (:roots opts) :program-meta (:program-meta opts)
+                                               :roots-by (:roots-by opts) :resources (:resources opts)})))
+        world (w/load-world inputs :variant-files variant-files :late-inputs late-inputs :wait wait :prune prune-fn)
+        _ (when-let [pr (:prune world)]
+            (println (str "j2g: --prune: " (:pruned-classes pr) " of " (:own-classes pr) " own classes pruned ("
+                          (:pruned-tops pr) " of " (:own-tops pr) " top-level) before the analysis, from " (:roots pr)
+                          " roots " (pr-str (:roots-by-kind pr)) " in " (:seconds pr) " s")))
         _ (doseq [[n c] (sort (:variants world))]
             (println (str "j2g: variant of " n ": " (:replaced c) " replaced, " (:cut c) " cut, " (:added c) " added")))
         t-load (secs t0)
         _ (println (str "j2g: " (count (:files world)) " files, " (count @(:compile-set world)) " classes analyzed in " t-load " s"
+                        (when (pos? (or (:pruned-classes (:prune world)) 0))
+                          (str " (" (:pruned-classes (:prune world)) " of them pruned, not analyzed)"))
                         (when (seq (:failed world)) (str ", " (count (:failed world)) " failures"))
                         (when (seq (:refused-methods world)) (str ", " (count (:refused-methods world)) " methods refused alone"))))
         _ (mem! "load")]
@@ -1834,6 +1860,8 @@
                              ;; the program's metadata, its roots (J2G-SPEC §4.1)
                              :metadata (when mr (meta-report (:program-meta opts) (:sites mr) (:absent mr) (:rules mr)))
                              :variants (:variants world)
+                             ;; --prune (A30): the classes pruned before the analysis
+                             :prune (:prune world)
                              ;; a split program's packages (J2G-SPEC §4.2; none when not split)
                              :split (when (:split split) (cond-> (dissoc split ::plan ::graph) unexplained (assoc :unexplained unexplained)))
                              :errors @errors

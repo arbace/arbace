@@ -459,8 +459,14 @@
   parallel after the second. Before the second round wait is called (j2g --await: the late
   input is being written meanwhile; bin/arbace-go starts j2g as the host compiles the
   namespaces). The rounds are the same with or without the wait: the output does not depend on
-  it."
-  [inputs & {:keys [variant-files late-inputs wait]}]
+  it.
+
+  prune (j2g --prune, G4's A30; arbace.j2g.prune): nil, or a function of the first round's classes (internal names,
+  their headers and members resolved) and their top-level classes' forms ({class [ns-object Java-form]}) returning
+  {:pruned #{class ...} :why STRING :report {...}}: the pruned classes are marked analyzed with the failure why and
+  not analyzed, their own header, member and bridge failures dropped from :failed; the world's :prune is the report
+  (J2G-SPEC §4.1, \"Pruning before the analysis\")."
+  [inputs & {:keys [variant-files late-inputs wait prune]}]
   (let [variants (read-variants variant-files)
         erased (get variants ::erase #{})
         variants (dissoc variants ::erase)
@@ -487,7 +493,10 @@
         unit (new-unit)
         failed (atom (vec (for [{:keys [file read-error]} @parsed :when read-error] [(str file) (str "read: " read-error)])))
         ;; the classes whose header or members failed to resolve: class -> the failure
-        unresolved (atom {})]
+        unresolved (atom {})
+        ;; --prune (A30): the top-level classes' forms as entered, {class [ns-object Java-form]}
+        top-forms (when prune (atom {}))
+        prune-report (atom nil)]
     (binding [env/*compile-set* cs
               a/*unit* unit
               env/*from-source* from-source]
@@ -530,11 +539,13 @@
                                                         [cf counts] (apply-variant cf (or vfs []) n #(get variants %) applied)
                                                         _ (when vfs (swap! applied assoc n counts))
                                                         pc (p/parse-class {:ns nsobj :nesting :top} (rest cf))]
-                                                    {:pc pc :nsobj nsobj
+                                                    {:pc pc :nsobj nsobj :top n :cf (when top-forms cf)
                                                      :members (try (parse-member-classes pc) (catch Throwable _ nil))})
                                                   (catch Throwable e
                                                     {:error [(str file) (str "parse: " (.getMessage e))]})))
                                               units)]
+                       (when top-forms
+                         (swap! top-forms into (for [{:keys [top cf nsobj]} parsed :when cf] [top [nsobj cf]])))
                        (doseq [[[file] {:keys [pc nsobj members error]}] (map vector units parsed)]
                          (if error
                            (swap! failed conj error)
@@ -593,6 +604,18 @@
             names1 @(:order unit)
             _ (resolve! names1)
             snap1 @unresolved
+            ;; --prune (A30): the first round's own classes no root reaches, never analyzed (marked analyzed with
+            ;; the failure why, as a class refused at its header is: reach notes a use of one unavailable)
+            pruned (if prune
+                     (let [{:keys [pruned why report]} (prune names1 @top-forms)]
+                       (doseq [n pruned] (swap! (:state (a/decl n)) assoc :analyzed true :analysis-failed why))
+                       (swap! failed (fn [fs] (vec (remove #(contains? pruned (first %)) fs))))
+                       (reset! prune-report report)
+                       (reset! top-forms nil)
+                       (lap :prune)
+                       pruned)
+                     #{})
+            names1a (if (seq pruned) (vec (remove pruned names1)) names1)
             ;; the first round's classes (the runtime's) one after another, as before: javac's
             ;; rules make the analysis of a class depend on others' (a local class's captured
             ;; variables); on a thread of their own, from here, in an id space of their own that
@@ -609,10 +632,10 @@
                            (fn []
                              (.set ^ThreadLocal (id-space) (java.util.concurrent.atomic.AtomicInteger. (int rt-start)))
                              (try (binding [a/*unit* (assoc unit :order rt-order)]
-                                    (run! #(analyze! snap1 %) names1))
+                                    (run! #(analyze! snap1 %) names1a))
                                   (finally (.remove ^ThreadLocal (id-space))))))))
                       ;; (a host without id spaces: first, as before)
-                      (do (binding [a/*unit* (assoc unit :order rt-order)] (run! #(analyze! snap1 %) names1)) nil))
+                      (do (binding [a/*unit* (assoc unit :order rt-order)] (run! #(analyze! snap1 %) names1a)) nil))
             _ (lap :analysis-started)
             _ (when wait (wait))
             _ (lap :wait)
@@ -724,7 +747,9 @@
                                        :when (and rm (not (some-> (:state d) deref :analysis-failed)))
                                        [[mn md] why] rm]
                                    [n mn md why])))
-     :variants @applied :erased erased}))
+     :variants @applied :erased erased
+     ;; --prune (A30): the prune's report, or nil
+     :prune @prune-report}))
 
 (defmacro with-world
   "Runs body with the world's class environment bound (analyzer and env functions see it)."
