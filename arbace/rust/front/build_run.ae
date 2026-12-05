@@ -862,13 +862,14 @@
 (defn drop-place-ty
   "C6-4 (a): the type of a drop's place P in a body of LOCALS as runtime-body writes its glue (drop_glue::<T>): a plain local's, a
   field's (its projection's :tc), a reference's or raw pointer's pointee and each projection in turn; nil when it cannot tell
-  (queue 600e, board 600e-17: one function, which the plan's *drop-glue-at-run?* asks too)"
+  (queue 600e, board 600e-17: one function, which the plan's *drop-glue-at-run?* asks too); a field's type form without :tc by
+  mono's form->ty (a variant's field after a downcast, io::Write::write_all's `(_5 as Err).0`, io::Error)"
   [locals p]
   (let [lp (last p)]
     (cond (= 2 (count p)) (:tc (meta (:ty (nth locals (second p) nil))))
           ;; queue 566 (C6 L1): a field's place (`(_8 as Some).0` in an unwind path's drop of a moved-from
           ;; Option's payload, get_backtrace_style's OsString): the field's type, its projection's
-          (and (seq? lp) (= 'field (first lp))) (:tc (meta (nth lp 2 nil)))
+          (and (seq? lp) (= 'field (first lp))) (or (:tc (meta (nth lp 2 nil))) (try (mono/form->ty (nth lp 2 nil)) (catch Throwable _ nil)))
           ;; queue 572 (C6 L3): a drop of a reference's pointee (`*path = p.to_string()`'s replace, addr2line's
           ;; path_push: ElaborateDrops leaves an untracked place's drop unconditional): the reference's pointee
           ;; type (gated on the backtrace crates by 572, ungated by queue 581, 572-1 (a))
@@ -885,7 +886,7 @@
                     (when t
                       (case (when (seq? e) (name (first e)))
                         "deref" (case (first t) :ref (nth t 3 nil) :ptr (nth t 2 nil) nil)
-                        "field" (:tc (meta (nth e 2 nil)))
+                        "field" (or (:tc (meta (nth e 2 nil))) (try (mono/form->ty (nth e 2 nil)) (catch Throwable _ nil)))
                         "downcast" t
                         ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
                         nil)))
@@ -3430,10 +3431,12 @@
   nil)
 
 (defn- place-shape
-  "A place form's local and projections without their types (`(place 1 (deref) (field 1 (ty ..)))` -> [1 [deref] [field 1]]): ours
-  and the record's, whose type forms differ (the record's ADTs by DefId), matched by it"
+  "A place form's projections, a field's type by its text (`(place 1 (deref) (field 1 (ty \"T\" ..)))` -> [[deref] [field 1 \"T\"]]):
+  ours and the record's, whose type forms differ (the record's ADTs by DefId), matched by it; not its local, which our
+  locals' numbering before o0-normalize's renumbering does not share with the record's (write_all's `(_7 as Err).0`, the record's
+  `(_5 as Err).0`)"
   [p]
-  (into [(second p)] (for [e (drop 2 p)] (if (seq? e) (into [(first e)] (remove #(and (seq? %) (= 'ty (first %))) (rest e))) e))))
+  (vec (for [e (drop 2 p)] (if (seq? e) (into [(first e)] (map #(if (and (seq? %) (= 'ty (first %))) (second %) %) (rest e))) e))))
 
 (def ^:dynamic *drop-glue-at-run?*
   "queue 498 (493-1 (b)): whether the run's runtime-body writes a drop of place P with its glue (drop_glue::<T>), a function of
