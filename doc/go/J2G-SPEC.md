@@ -924,6 +924,20 @@ holds a class under a JDK prefix) are named and placed as before, by constructio
 `test/j2g/gonames.ae --program ARGS` over a program's j2g arguments, round 3's: the old rule 30 Go class names declared twice
 and 521 of the program's classes in `jrt`, the rule as built 0 and 0 (434 classes of msv and xsdlib the program's).
 
+gonames' other two kinds (2026-12-05, after A32's beans sample stopped on both in its second build, which the classes' names
+alone do not show): (a) a translated class of `jrt` whose type, interface or Class variable (`NAME`, `NAME_I`, `NAME_class`) a
+package-level name of jrt's hand-written Go declares (its funcs, vars, consts and types as §4.4's collision check counts them,
+`arbace.j2g.jrt/scan` less the stand-ins' files: `java.awt.Image` beside `jrt/image.ae`'s var `Image`), and (b) two cut
+classes (§4.1) of one Go package with the same name, both declaring `NAME_class` in `j2g_cut.go` (`java.awt.im.InputContext`
+beside `sun.awt.im.InputContext`). The cut classes are taken as the classes the world's forms and the embedded namespaces
+(`arbace/`) name, by imports, qualified symbols and, with the outside's classes (`--outside-platform`, `--outside-classes`), a
+file's own package's simple names, that the world does not hold: a superset of what a run cuts (no reach). A pair whose name a
+class of the world takes is counted apart, as possible: `m/go-name` names each by its binary name (`Cut_...`) when that class
+is translated. The public members' types the embedded names' cut classes add (one level) are left out: j2g leaves out such a
+type itself when its name meets another's. Each kind has its negative control, the pair under its name before its rename
+(`Awt_Image`, `Awt_Im_InputContext`), which must be reported; and the pair as `arbace.j2g.names` names it must not meet. With
+the two renames taken out, `--program` over the beans sample's arguments reports exactly the two names its build stopped on.
+
 **As built: the program's packages** (2026-12-02, stages (a) and (b) of the user's decisions of that day on the Ghidra
 program's `arbace/lang` object; doc/JOURNAL.md, "the Ghidra demo's jobs 3 and 4", "what fills arbace/lang's 6.67 GB
 object", "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"). Go's object format keeps its block

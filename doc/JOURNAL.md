@@ -33557,3 +33557,29 @@ elsewhere is the VM's to judge.
   today (the change moves the compiled namespaces' key: a third 2-hour build, past the night's 19:00): the sample stays
   pending. gonames' blind spots, for a later item: jrt's hand-written Go identifiers (not only the manifest's classes)
   and the cut classes of the outside declarations.
+
+## 2026-12-05: gonames' two blind spots closed: jrt's hand-written Go and the cut classes (branch `g4-a30-1205`)
+
+- What: `test/j2g/gonames.ae` (`bin/javac-vendor names`, `-m j2g.gonames ROOT [--program ARGS]`) reports two more kinds
+  of Go name clash in every world, the two that stopped the beans sample's second build and that the classes' names
+  alone do not show (doc/go/J2G-SPEC.md, after "the rule as built"): (a) a translated class of package jrt (not one jrt
+  defines) whose `NAME`, `NAME_I` or `NAME_class` is a package-level name of jrt's hand-written Go (its funcs, vars,
+  consts and types as j2g's §4.4 collision check counts them: `arbace.j2g.jrt/scan`, the stand-ins' files out); (b) two
+  cut classes of one Go package with one name, both writing `NAME_class` into `j2g_cut.go`. The cut classes are a
+  superset of a run's: the classes the world's forms and the embedded namespaces (`arbace/`) name (imports, `ns`
+  `:import`s, qualified symbols and type hints, and, with `--outside-platform` / `--outside-classes`, a file's own
+  package's simple names among the outside's classes), not in the world, jrt's own aside; without the outside's classes
+  the JDK's names alone (as `arbace.j2g.embed/cut-candidates`). A group whose name a class of the world takes is counted
+  apart as possible (`m/go-name` names each `Cut_...` when that class is translated); the public members' types j2g adds
+  to the embedded names' cuts (one level) are not modelled: j2g leaves such a type out itself when its name meets
+  another's (main.ae's cut loop).
+- Negative controls: `java.awt.Image` under its name before the rename (`Image`) must meet `jrt/image.ae`'s var, and
+  `java.awt.im.InputContext` with `sun.awt.im.InputContext` under theirs must meet as `InputContext_class` (status 1 at
+  once if not); then the same pairs as `arbace.j2g.names` names them must not meet (counted as failures: a rename gone).
+- Checks (light, on next's gate executable `606ff286`): the shipped world (7,390 classes, 88 cut candidates) and javac's
+  tool world (11,039, 91) 0 and 0; the beans sample's world (`--program .tmp/a32/gonames.args`, 604 cut candidates) 0.
+  With the two renames of 1d6e3eb56 taken out (by hand, restored after): status 1, exactly the build's two names
+  (`package jrt: Image: java.awt.Image, jrt/image.ae`; `InputContext_class (j2g_cut.go): java.awt.im.InputContext,
+  sun.awt.im.InputContext`), and the controls' second half reporting both. Compared with the shipped build's own
+  `j2g_cut.go` (161 cut classes): 29 of them among the 88 named, the other 132 the member types above; the 59 named not cut
+  are jrt's own variants' and annotations (harmless: a superset).
