@@ -4125,41 +4125,66 @@
                     ;; RF12-P6: drop glue's shims the program's types need, built natively when the glue is the type's Drop::drop alone
                     ;; queue 448b: and the drop glue instances mono collected through the record's library bodies (:rec-items whose
                     ;; def is drop_glue: the record's shim of each by its symbol), each type once
+                    ;; (queue 600e (C2's drop glue): a worklist, as rustc's collector reaches drop_in_place::<T> from every drop of
+                    ;; a T: the collected glue items first (the collector's and the record's bodies'), then the types the native
+                    ;; instances' drop terminators drop (drop-place-ty, needing drop: drop glue the record's bodies name only in a
+                    ;; `drop`, `(glue {:symbol ..})`, intrinsics' 8 shims through core's bodies), then each native shim's own drops
+                    ;; (a field's, a variant's, an element's glue), each type once, its record's shim found by mono's glue symbol)
                     glue-shims (when (and core-plan (not (System/getenv "RF_CORE_SHIM_PACK")))
-                                 (for [x (let [seen (java.util.HashSet.)]
-                                           (filter #(and (glue-item? %) (.add seen (first (:args %)))) (concat (:ext-items facts) (:rec-items facts))))
-                                       :let [t (first (:args x))
-                                             ;; the record's shim by its symbol, else by its instance (`Shim(DropGlue(.., Some(D)))`)
-                                             tt (binding [c/*in-value* false] (c/print-ty t))
-                                             rec (or (when (string? (:symbol x))
-                                                       (some #(when (and (= (:symbol x) (:symbol %)) (str/starts-with? (str (:instance %)) "Shim(DropGlue(")) %) rec-bodies))
-                                                     (some #(when (and (str/starts-with? (str (:instance %)) "Shim(DropGlue(")
-                                                                       (str/ends-with? (str (:instance %)) (str "Some(" tt ")))")))
-                                                              %)
-                                                           rec-bodies))
-                                             dfn (when rec (try (mono/drop-shim-plan n t) (catch Throwable _ nil)))
-                                             ;; queue 600e (C2: drop glue natively): every other type's glue as build_drop_shim
-                                             ;; elaborates it (passes/drop-shim, C6's: the Drop impl's call, then each field's
-                                             ;; drop; an enum's by its discriminant; Box's contents, then its Drop; a trait
-                                             ;; object's virtual drop; a slice's loop), judged against the record's shim of its
-                                             ;; symbol as any instance (pack-compare), taken when equal, else the record's with
-                                             ;; the difference named (`record-kept std::ptr::drop_glue T (..)`)
-                                             full (when (and rec (not dfn))
-                                                    (let [b (try (:body (mono/drop-shim-instance n t))
-                                                                 (catch Throwable e
-                                                                   (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (the shim: " (why e) ")"))
-                                                                   nil))
-                                                          k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
-                                                      (cond (nil? b) nil
-                                                            (pack-equal? (first k))
-                                                            (do (swap! lines conj (str "pack-compare-glue " (name (first k)) " " tt (when-let [w (second k)] (str " (" w ")"))))
-                                                                b)
-                                                            :else
-                                                            (do (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (differs from the record's shim: " (second k) ")"))
-                                                                nil))))]
-                                       :when (or dfn full)]
-                                   {:rec rec :def "core::ptr::drop_glue" :args [t] :body (if dfn (drop-shim-body t dfn) full) :shim true
-                                    :sym (when (string? (:symbol x)) (:symbol x))}))
+                                 (let [seen (java.util.HashSet.) out (java.util.ArrayList.) queue (java.util.ArrayDeque.)
+                                       drop-tys (fn [b] (for [blk (:blocks b) :let [tm (:term blk)] :when (and (seq? tm) (= 'drop (first tm)))
+                                                              :let [ty (try (drop-place-ty (:locals b) (second tm)) (catch Throwable _ nil))]
+                                                              :when (vector? ty)]
+                                                          ty))
+                                       one (fn [x]
+                                             (let [t (first (:args x))
+                                                   ;; the record's shim by its symbol, else by its instance (`Shim(DropGlue(.., Some(D)))`)
+                                                   tt (binding [c/*in-value* false] (c/print-ty t))
+                                                   rec (or (when (string? (:symbol x))
+                                                             (some #(when (and (= (:symbol x) (:symbol %)) (str/starts-with? (str (:instance %)) "Shim(DropGlue(")) %) rec-bodies))
+                                                           (some #(when (and (str/starts-with? (str (:instance %)) "Shim(DropGlue(")
+                                                                             (str/ends-with? (str (:instance %)) (str "Some(" tt ")))")))
+                                                                    %)
+                                                                 rec-bodies))
+                                                   dfn (when rec (try (mono/drop-shim-plan n t) (catch Throwable _ nil)))
+                                                   ;; queue 600e (C2: drop glue natively): every other type's glue as build_drop_shim
+                                                   ;; elaborates it (passes/drop-shim, C6's: the Drop impl's call, then each field's
+                                                   ;; drop; an enum's by its discriminant; Box's contents, then its Drop; a trait
+                                                   ;; object's virtual drop; a slice's loop), judged against the record's shim of its
+                                                   ;; symbol as any instance (pack-compare), taken when equal, else the record's with
+                                                   ;; the difference named (`record-kept std::ptr::drop_glue T (..)`)
+                                                   full (when (and rec (not dfn))
+                                                          (let [b (try (:body (mono/drop-shim-instance n t))
+                                                                       (catch Throwable e
+                                                                         (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (the shim: " (why e) ")"))
+                                                                         nil))
+                                                                k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
+                                                            (cond (nil? b) nil
+                                                                  (pack-equal? (first k))
+                                                                  (do (swap! lines conj (str "pack-compare-glue " (name (first k)) " " tt (when-let [w (second k)] (str " (" w ")"))))
+                                                                      b)
+                                                                  :else
+                                                                  (do (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (differs from the record's shim: " (second k) ")"))
+                                                                      nil))))]
+                                               (when (or dfn full)
+                                                 {:rec rec :def "core::ptr::drop_glue" :args [t] :body (if dfn (drop-shim-body t dfn) full) :shim true
+                                                  :sym (when (string? (:symbol x)) (:symbol x))})))]
+                                   (doseq [x (concat (:ext-items facts) (:rec-items facts)) :when (glue-item? x)] (.add queue x))
+                                   (doseq [i core-insts t (drop-tys (:body i))] (.add queue {:args [t]}))
+                                   (loop []
+                                     (when-let [x (.poll queue)]
+                                       (let [t (#'mono/erase-regions (first (:args x)))]
+                                         (when (.add seen t)
+                                           ;; (a drop's type: its glue's symbol, mono's, when it needs drop; a type that needs none has no glue)
+                                           (let [x (if (:symbol x) (assoc x :args [t])
+                                                       (let [gi (try (mono/drop-glue-info n t) (catch Throwable _ nil))]
+                                                         (when (:needs-drop gi) {:args [t] :symbol (:symbol gi)})))
+                                                 g (when x (try (one x) (catch Throwable _ nil)))]
+                                             (when g
+                                               (.add out g)
+                                               (doseq [t2 (drop-tys (:body g))] (.add queue {:args [t2]}))))))
+                                       (recur)))
+                                   (vec out)))
                     core-f (when (or (seq core-insts) (seq glue-shims))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                        mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
