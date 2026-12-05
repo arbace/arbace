@@ -258,6 +258,31 @@
         {:impls imps
          :fns (into {} (for [[_ m] imps [_ _ fp] (:items m) :let [fm (get (:fns nat) fp)] :when fm] [fp fm]))}))))
 
+;; queue 600g: the sibling exports' signatures (core's x86 intrinsics, which the helper's std-iface leaves out with core::arch)
+(defn- export-sigs
+  "The signatures of the non-generic functions the exports LIB_EXPORT_SIGS names hold (`:`-separated native-CRATE-items.edn
+  files, the exports beside this one: lib_export's), {def-path {:inputs [T..] :output T}}, the types the body's locals 0..args
+  have, as build-run's native-sigs takes them from a run's exports: collect's fndef-sig's last resort, for a callee no interface
+  lists (memchr's vector.rs `_mm_movemask_epi8(self) as u32`: its cast refused on \"no sig\", the movemask bodies not built); {}
+  without the variable. Each `(core/body {..})` line read for its def, its :generics, its body's kind and argument count and
+  :local-tys alone"
+  []
+  (let [acc (volatile! {})]
+    (doseq [^String f (some-> (System/getenv "LIB_EXPORT_SIGS") (str/split #":"))
+            :when (and (seq f) (.exists (File. f)))]
+      (with-open [r (java.io.BufferedReader. (java.io.FileReader. f))]
+        (doseq [^String l (line-seq r)
+                :let [d (second (re-find #"^\(core/body \{:key \"[^\"]*\", :def \"([^\"]*)\"" l))]
+                :when (and d (re-find #":generics 0[,}]" l))
+                :let [n (second (re-find #":body \{:name \"(?:[^\"\\]|\\.)*\", :kind :fn, :args (\d+)," l))
+                      i (.indexOf l ", :local-tys [")]
+                :when (and n (>= i 0))
+                :let [lt (try (binding [*read-eval* false] (read-string (subs l (+ i 13)))) (catch Throwable _ nil))
+                      n (Long/parseLong n)]
+                :when (and (vector? lt) (> (count lt) n))]
+          (vswap! acc assoc d {:inputs (subvec lt 1 (inc n)) :output (first lt)}))))
+    @acc))
+
 (defn crate-setup
   "The pass's inputs over front-dir's std-names and std-iface, the crate's index (cached in CACHE-DIR/index.edn): {:std-file
   :std :si (std's interface less the crate's facts) :helper (the crate's facts) :table :names}; queue 400: for std with
@@ -475,6 +500,8 @@
         ;; ExitCode::SUCCESS names sys::process::unix::common's ExitCode::SUCCESS), each keyed as the lists key one by hand
         ;; (sys-fd-unix-READ_LIMIT) and exported as an entry, whose body the run evaluates (const-bodies), three rounds at most; one whose
         ;; value the native facts hold is left to them
+        ;; (queue 600g: a callee no interface lists by its exported body's signature, as build-run's runs take it)
+        (binding [collect/*native-sigs* (merge collect/*native-sigs* (export-sigs))]
         (loop [want want have #{} round 0]
         (let [;; each wanted key's module: the longest module path owning its def path (a module's own key is its path less the crate)
               by-mod (group-by #(owner mod-paths (key-path %)) want)
@@ -535,7 +562,7 @@
                               :when (not (contains? have k))]
                           k))]
           (when (and (seq more) (< round 3))
-            (recur more have (inc round))))))
+            (recur more have (inc round)))))))
         (spit out (binding [*print-meta* true] (with-out-str (doseq [e @entries :when (:body e)] (prn (list 'core/body (dissoc e :module)))))))
         (spit (str out ".tsv") (str/join "" (for [e @entries] (str (:module e) "\t" (:key e) "\t" (if (:body e) "built" (str "refused\t" (:refused e))) "\n"))))
         (println (str *tag* ": exported") (count (filter :body @entries)) "bodies," (count (remove :body @entries)) "refused, to" out))
