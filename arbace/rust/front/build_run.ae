@@ -3756,7 +3756,16 @@
                                                (not (mono/intrinsic? cd)) (not (rec-has? cd)))]
                               (throw (ex-info (str "no callee for " cd " (a crate-private precondition check no export has a body of; waiting on 479-2's core export)") {})))
                           seen (conj seen [def args])
-                          more (for [blk reach :let [ft (call-of (:term blk))] :when ft
+                          ;; (queue 600e (C2): and each function the body reifies as a pointer, `PointerCoercion(ReifyFnPointer(..))`
+                          ;; of a function item, as rustc's collector visits a function's use (visit_fn_use, resolve_for_fn_ptr):
+                          ;; catch_unwind's do_call and do_catch, passed to intrinsics::catch_unwind, were the record's)
+                          reified (for [blk reach st (:stmts blk)
+                                        :let [rv (when (and (seq? st) (= 'assign (first st))) (nth st 2 nil))]
+                                        :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                        :let [c (nth rv 2 nil) t (when (and (seq? c) (= 'const (first c))) (:tc (meta (nth c 2 nil))))]
+                                        :when (and (vector? t) (= :fndef (first t)))]
+                                    t)
+                          more (for [ft (concat (keep (comp call-of :term) reach) reified)
                                      :let [[_ cd0 cargs0] ft
                                            ;; queue n-rust-dyn: a trait method's call (its arguments concrete at the instance) by
                                            ;; the impl's method it resolves to, as the collector reaches it (queue 474: also when the
