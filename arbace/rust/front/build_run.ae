@@ -4206,7 +4206,7 @@
                     ;; Box<dyn Any + Send>'s, whose instance at a trait object no record's call form names, and below it Layout::
                     ;; for_value_raw, Unique::as_ptr..), closed natively as the plan closes a root's: the roots of a second plan
                     ;; run, each by the record's body of its symbol (mono/fn-ptr-symbol), the first plan's taken left out
-                    glue-plan (when (seq glue-shims)
+                    glue-plan (when (or (seq glue-shims) (seq core-insts))
                                 (let [by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
                                       roots (vec (for [g glue-shims blk (:blocks (:body g)) :let [ft (call-of (:term blk))] :when ft
                                                        :let [sym (try (mono/fn-ptr-symbol n ft) (catch Throwable _ nil))
@@ -4214,7 +4214,21 @@
                                                              [cd cargs] (or (try (mono/resolve-call n (second ft) (vec (nth ft 2))) (catch Throwable _ nil))
                                                                             [(second ft) (vec (nth ft 2))])]
                                                        :when (and rec (string? cd) (not (contains? (:taken core-plan) sym)) (.add seen sym))]
-                                                   [rec cd (vec cargs)]))]
+                                                   [rec cd (vec cargs)]))
+                                      ;; (queue 600e (C2): and what the native instances and shims take by reference, as rustc's
+                                      ;; collector collects it (mono/unit-refs, C6 L2's): each method of the vtables their casts make
+                                      ;; (begin_panic's Payload's take_box, get and Display::fmt in `dyn PanicPayload`'s, `<&T as
+                                      ;; Debug>::fmt` in a `dyn Debug`'s, since 600e-63 laid out natively) and each function they reify;
+                                      ;; a shim (a VTableShim, a FnPtrShim) left out, the plan building exported instances alone)
+                                      refs (try (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
+                                                          mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
+                                                          mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
+                                                          build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
+                                                  (mono/unit-refs n (map :body (concat core-insts glue-shims))))
+                                                (catch Throwable _ nil))
+                                      roots (into roots (for [[d args sym shim] refs :let [rec (get by-sym sym)]
+                                                              :when (and rec (nil? shim) (string? d) (not (contains? (:taken core-plan) sym)) (.add seen sym))]
+                                                          [rec d (vec args)]))]
                                   (when (seq roots) (plan-run roots))))
                     core-insts (vals (into {} (for [i (concat core-insts (vals (:taken glue-plan)) (:extra glue-plan))] [[(:def i) (:args i)] i])))
                     core-f (when (or (seq core-insts) (seq glue-shims))
