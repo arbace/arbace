@@ -4128,9 +4128,28 @@
                                                                        (str/ends-with? (str (:instance %)) (str "Some(" tt ")))")))
                                                               %)
                                                            rec-bodies))
-                                             dfn (when rec (try (mono/drop-shim-plan n t) (catch Throwable _ nil)))]
-                                       :when dfn]
-                                   {:rec rec :def "core::ptr::drop_glue" :args [t] :body (drop-shim-body t dfn) :shim true
+                                             dfn (when rec (try (mono/drop-shim-plan n t) (catch Throwable _ nil)))
+                                             ;; queue 600e (C2: drop glue natively): every other type's glue as build_drop_shim
+                                             ;; elaborates it (passes/drop-shim, C6's: the Drop impl's call, then each field's
+                                             ;; drop; an enum's by its discriminant; Box's contents, then its Drop; a trait
+                                             ;; object's virtual drop; a slice's loop), judged against the record's shim of its
+                                             ;; symbol as any instance (pack-compare), taken when equal, else the record's with
+                                             ;; the difference named (`record-kept std::ptr::drop_glue T (..)`)
+                                             full (when (and rec (not dfn))
+                                                    (let [b (try (:body (mono/drop-shim-instance n t))
+                                                                 (catch Throwable e
+                                                                   (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (the shim: " (why e) ")"))
+                                                                   nil))
+                                                          k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
+                                                      (cond (nil? b) nil
+                                                            (pack-equal? (first k))
+                                                            (do (swap! lines conj (str "pack-compare-glue " (name (first k)) " " tt (when-let [w (second k)] (str " (" w ")"))))
+                                                                b)
+                                                            :else
+                                                            (do (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (differs from the record's shim: " (second k) ")"))
+                                                                nil))))]
+                                       :when (or dfn full)]
+                                   {:rec rec :def "core::ptr::drop_glue" :args [t] :body (if dfn (drop-shim-body t dfn) full) :shim true
                                     :sym (when (string? (:symbol x)) (:symbol x))}))
                     core-f (when (or (seq core-insts) (seq glue-shims))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
