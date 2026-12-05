@@ -775,7 +775,10 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   and dynamic classes and `code/missing-reason` to its callers; until 2026-12-01 it took `m/mdesc-in-world?` and left
   them out: the Ghidra demo's sleighcompile, `DockingActionIf.createButton()` and its callers' Go "has no field or
   method"), and `Object`'s methods on a value of such a class, Go's `any`, are jrt's helpers (§5.8; `c.getClass()` on
-  a `java.awt.Component` was a method call on `any`), and an anonymous or local class's captured local of such a class
+  a `java.awt.Component` was a method call on `any`), and so are a world class's methods on such a value through the
+  source's upcast, its receiver converted to the owner's Go type, unchecked (`jrt.As`; `code/invoke-val`; since 2026-12-05,
+  A32's beans sample: java.awt.Component's `((AWTEvent) e).copyPrivateDataInto(...)` on a `MouseWheelEvent` was a method
+  call on `any`; test/j2g/unit.ae's `test-outside-receiver`), and an anonymous or local class's captured local of such a class
   is a field of its struct, `any` (`decls/extra-fields` by `m/member-desc?`, as its constructor sets it); an inner
   class of a class not in the world (refused, as a `JPanel`'s) has neither `this$0` nor a constructor (its real
   descriptor names the outer class), so reading that enclosing instance and creating such a class are `J2g_Missing`
