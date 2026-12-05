@@ -1958,6 +1958,10 @@
                                (swap! *inline-const-wanted* conj [d2 []]))
                              (if (empty? as) (eval-local-const d2 (conj seen d)) (eval-assoc-const d2 as (conj seen d) false))))
             lay (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))
+            ;; (queue 600e, std census: an enum's or a tuple's aggregate laid out by mono's layout as CTFE writes it, so a const
+            ;; fn returning `Some(result)` evaluates: int_log10::i32 under alloc's `const SIZE: usize = i32::MAX.ilog10() as
+            ;; usize + 1` in <i32 as SpecToString>::spec_to_string)
+            uv (fn [tyf vidx fields] (variant-bytes (or (lay tyf) (throw (ex-info "an aggregate without its layout" {}))) vidx fields))
             ;; queue 464 (462-4 (a)): a call of a const fn (alloc's ZERO_CAP = Cap::new_unchecked(0)): its exported body at
             ;; the call's arguments, evaluated with the arguments' values (three calls deep at most)
             depth (atom 0)
@@ -1971,12 +1975,12 @@
                    (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
                      (swap! depth inc)
                      (try (binding [*arg-values* vals]
-                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil lay lc true))
+                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil uv nil nil lay lc true))
                           (catch Throwable x
                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-local-const: the call of" cd (.getMessage x))))
                             nil)
                           (finally (swap! depth dec)))))
-            r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil nil nil nil lay lc true))
+            r (binding [*const-call* call *arg-values* nil] (eval-promoted b nil nil uv nil nil lay lc true))
             bs (:bytes r)
             ;; (queue 600c: a constant of a memory layout, align_offset's mod_inv's `INV_TABLE_MOD_16: [u8; 8]`: its bytes an
             ;; immutable allocation, `(indirect-bytes HEX ALIGN)` as sized-const-eval's LAYOUT, not a scalar)
