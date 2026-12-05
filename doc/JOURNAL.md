@@ -33604,3 +33604,34 @@ change (the two classes are in the world either way), so the program hosts' chec
   sun.awt.im.InputContext`), and the controls' second half reporting both. Compared with the shipped build's own
   `j2g_cut.go` (161 cut classes): 29 of them among the 88 named, the other 132 the member types above; the 59 named not cut
   are jrt's own variants' and annotations (harmless: a superset).
+
+## 2026-12-05 — j2g: fields a program's native-image metadata names are listed for reflection (the Ghidra demo's G2 job 7)
+
+The Ghidra demo's G2 job 7 (arbace-ghidra g2a f5225e0, plan/G2.md §12), its first whole run by day with the user's leave: DB's
+and Generic's 97 test classes built on next a3fa118ab (base: the gate-key build `gate-exe/606ff286d57c8831aa33`; javac's tool
+`javac-9ca3867c019561db2d88`, `REPR_JAVA_STALE_OK=1`), j2g 1 h 38 min at 23.8 GiB, build-go 44 min at 15.4 GiB, the run 4 min:
+737 of 793 methods as on the JDK, both of the judge's controls failing as they must; every `:plain`, `:gtest` and DB method passes.
+Of the 56, 37 are java.desktop's declarations-only stubs (A32's, built on g4-a30-1205, not in next yet), 1 is
+ThreadedXmlParserTest.testBadXml (cause unknown: the demo's RefJUnit prints failure stacks from the next round), and 18 are
+ConcurrentQTest's: its tearDown reads `ThreadPoolExecutor.threadFactory` (private) and `Executors$DefaultThreadFactory.poolNumber`
+(private static) by `getDeclaredField`, which the reference's JVM allows by `--add-opens=java.base/java.util.concurrent`. A JDK
+class's member table lists its public fields alone (J2G-SPEC §5.11, "Which members"), so the Field was null.
+
+The fix, general: a `--program`'s native-image metadata registers fields for reflection as GraalVM's does. `arbace.j2g.meta`'s
+`metadata-fields` and `data-metadata-fields` read reflect-config.json's `"fields"` and `"allDeclaredFields": true` (and
+reachability-metadata.json's `reflection`; jni-config's fields are JNI's and add none; `allPublicFields` adds nothing, the public
+fields are listed already) into `{internal-name #{field ...} or :all}`; `program-meta` carries it as `:metadata-fields`, main.ae
+binds `m/*metadata-fields*` for the output, and `m/reflection-root-field?` (the user's short list of 2026-11-24) also answers for
+those fields, so out/member-tables lists them whatever their access. The entry's class was already rooted (A6's `#<clinit>`).
+Alternatives considered: adding the two fields to `m/reflection-roots` (the user's list is for the JDK tests' own reflection, and
+a program's deep reflection is the program's to declare); listing every declared field of every JDK class (tables of the whole
+world, for a test harness's two fields); classing the 18 as by design (the program has the means to say what the JVM's
+`--add-opens` says). Test: `bin/j2g-unit`'s `metadata-fields` (fixture `test/j2g/unit/metafields`: `mf.Pool`'s private `factory`
+and private static `counter` listed with the metadata, by names and by `allDeclaredFields`; controls: without the metadata only
+the public field, an entry without `"fields"` and jni-config's fields register none, a malformed file none), and `program-meta`,
+`gen-class`, `reflective-sites` unchanged. The demo's side: refjunit's resources
+`plan/junit-g2/resources/META-INF/native-image/ghidra-g2-tests/reflect-config.json`, the two fields. Proved at the unit level;
+job 7's next round proves it on the program. J2G-SPEC's "Which members" names it.
+
+Also seen (not Arbace's): the goi table's generator peaked at 26.9 GB, over a 20 GiB heavy-lock declaration (killed by its cgroup
+cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a goi table by hand at 30 GiB.

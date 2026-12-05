@@ -1892,7 +1892,11 @@ j2g's list for `getDeclared*` use, so far `java.util.Random` (`getDeclaredField(
 `Unsafe`, §9.2) (amendment R15, accepted 2026-10-08). `Object`'s table, jrt's, lists its public
 methods and its protected `clone`, which `NewInstanceExpr.gatherMethods` offers `deftype` and
 `reify`. This is what `Compiler` and `Reflector` see on the JVM, where Clojure reaches only
-public members (§16 Q13).
+public members (§16 Q13). A `--program`'s native-image metadata adds fields: a reflect-config.json entry's
+`"fields"` (or `"allDeclaredFields": true`; reachability-metadata.json's `reflection` likewise) lists those fields of the named
+class in its member table whatever their access, as `m/reflection-roots`' (`arbace.j2g.meta/metadata-fields`,
+`m/*metadata-fields*`; the Ghidra demo's G2 job 7, 2026-12-05: a test's `getDeclaredField` of a JDK class's private field, which
+the JVM allows by `--add-opens`). jni-config's fields are not reflection's and add none.
 
 **Tables list, reachability translates** (amendment P2, accepted 2026-10-09). A table lists
 every public member whether or not reachability (§4.1) reached it; a member not reached is a

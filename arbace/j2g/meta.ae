@@ -489,6 +489,40 @@
         (when (map? v) (concat (entries (get v "reflection")) (entries (get v "jni")) (bundles (get v "bundles"))))
         :else nil))))
 
+(defn- reflection-fields
+  "The fields one reflection entry registers for reflection (native-image's meaning of reflect-config's
+  \"fields\" and \"allDeclaredFields\"): [internal-name names-or-:all], nil when it registers none.
+  allPublicFields adds nothing: a class's public fields are in its member table already."
+  [e]
+  (let [c (or (get e "name") (get e "type"))]
+    (when (string? c)
+      (if (true? (get e "allDeclaredFields"))
+        [(internal c) :all]
+        (let [fs (set (for [f (get e "fields") :when (map? f) :let [n (get f "name")] :when (string? n)] n))]
+          (when (seq fs) [(internal c) fs]))))))
+
+(defn metadata-fields
+  "The fields one metadata file's JSON value v registers for reflection (Ghidra demo G2's job 7, 2026-12-05):
+  {internal-name #{field-name ...} or :all}, from reflect-config.json's entries and reachability-metadata.json's
+  :reflection (jni-config's fields are JNI's, not reflection's). out/member-tables lists them, whatever their
+  access, in the class's member table, as m/reflection-roots' fields: a closed world keeps for reflection what
+  the program's metadata names, a program's deep reflection into a JDK class (Field.get of a private field after
+  setAccessible, the JVM's --add-opens) included."
+  [^String path v]
+  (let [entries (cond (re-find #"reflect-config\.json$" path) v
+                      (re-find #"reachability-metadata\.json$" path) (when (map? v) (get v "reflection")))]
+    (reduce (fn [acc [c fs]] (update acc c #(if (or (= % :all) (= fs :all)) :all (into (or % #{}) fs))))
+            {} (keep #(when (map? %) (reflection-fields %)) (when (sequential? entries) entries)))))
+
+(defn data-metadata-fields
+  "The fields every metadata file of data ({path text-fn}) registers for reflection (metadata-fields), merged; a
+  malformed file registers none (data-metadata-roots reports it)."
+  [data]
+  (reduce (fn [acc p]
+            (merge-with #(if (or (= %1 :all) (= %2 :all)) :all (into %1 %2)) acc
+                        (try (metadata-fields p (read-json ((get data p)))) (catch Exception _ {}))))
+          {} (sort (filter metadata-path? (keys data)))))
+
 (defn data-metadata-roots
   "The roots of every metadata file of data ({path text-fn}): [[condition [spec ...]] ...] in path
   order, and :errors [[path message] ...] in its metadata."
