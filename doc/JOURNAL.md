@@ -33530,3 +33530,19 @@ elsewhere is the VM's to judge.
   The sample moves from test/programs-pending/ to test/programs/ (`programs-full`, weekly, builds it). The A32 sample `beans`
   was not built: the lock slot was given up after prune's build at the coordinator's request (the essential gate's
   suite-aot-essential, 49 GiB, waited behind it); it stays pending.
+
+## 2026-12-05: A32's sample beans: the first build stopped on Go names declared twice; j2g's renames (branch `g4-a30-1205`)
+
+- The first `bin/arbace-go --build-program test/programs-pending/beans` (under the big lock after the essential gate's
+  summary, 13:00-13:29 UTC, peak 23.4 GiB) stopped at j2g's write: `javax.swing.Timer` beside `java.util.Timer` and
+  `sun.awt.WeakIdentityHashMap` beside JMX's `com.sun.jmx.mbeanserver.WeakIdentityHashMap`, one Go name each in package jrt.
+  `test/j2g/gonames.ae --program` over the sample's world (its forms.all, the platform) lists six such pairs, all a
+  java.desktop class beside one of the world's (`EventQueue` beside JNDI LDAP's, `Frame` beside the websocket's, `Queue`,
+  `Timer`, `FileFilter` beside java.io's, `WeakIdentityHashMap`): `arbace.j2g.names/renames` renames the java.desktop side
+  (`Awt_EventQueue`, `Awt_Frame`, `Awt_Queue`, `Swing_Timer`, `Swing_FileFilter`, `Awt_WeakIdentityHashMap`). gonames
+  after: the sample's world 0 (6 before, the control), the shipped world and javac's tool world 0 as before (none of
+  the six is in them: the shipped translation is unchanged). G4's own world (java.xml, java.desktop and Ghidra's
+  classes) wants the same check before its analyze run: `gonames --program` over its j2g arguments.
+- The second build (the checkout's shipped build again first: arbace/j2g moved the compiled namespaces' key) is queued
+  under the big lock (`HEAVY_MEM_GIB=28`; `.tmp/a32/beans2.sh` in the worktree, which starts only if admitted before
+  15:30 UTC so that it ends before the night's 19:00), behind a 32 GiB job; the sample stays pending until it passes.
