@@ -28318,3 +28318,25 @@ The threads run passes (`bin/rsi check --front own` on rb-c5, 1 of 1).
 
 So 600c's b2903adc7 (inline-always entered unjudged) is not needed for threads: the callee is not reached. Whether it is needed
 elsewhere is the VM's to judge.
+
+## 2026-12-05 — Rust C2: codegen's call check walks the mono-reachable blocks (queue 600g, VM)
+
+Intrinsics' last two non-key C2 rows were codegen fallbacks (600c's run, w-intrinsics, NAME.codegen-fallback.txt). They were
+`core::slice::iter::{impl#6}::new<i32>` ("calls an instance of the program's crate no body defines: ..without_provenance..")
+and `{impl#171}::next<i32>` ("..const_ptr..addr.."). Both callees are only in the `if T::IS_ZST` arm. For a sized T, codegen
+never emits that arm: `codegen-fn` orders blocks by `rpo` with mono reachability, which follows a const switch's taken edge only
+(`const-switch-bits`). The plan's closure (the host's (C''), ab7f87f09, `mono-reachable-blocks`) also collects callees from those
+blocks alone. But back/check.ae's `emit-mono` judges a native body's calls before codegen, through `callee-syms`, and that scanned
+every block. It found the arm's two calls and replaced both bodies with the record's. 600e's review of (C'') suspected a switch
+form `const-switch-bits` does not fold; the fold was fine, and only the check's scan differed.
+
+The fix is in arbace/rust/back/check.ae: `callee-syms` walks `cg/rpo`'s mono-reachable blocks, the ones codegen emits. It falls
+back to every block if `rpo` throws.
+
+Checked: `rsi-probe intrinsics` with `RF_PROBE_CODEGEN=1 'iter.*(new|next)'` on cf8cae7a2 + ab7f87f09, against slice 28's exports
+(the VM's root-rewritten copy). Before the fix: 2 fallbacks, the two rows. After: 0. The module still has 637 definitions, and only
+these two functions' bodies differ (now ours, not the record's). Neither body calls anything the record's doesn't, and the module
+declares neither `without_provenance` nor `addr`. Nothing else was run.
+
+Alternative considered: one fold shared by the plan and codegen. They already share one, `cg/rpo`, and the plan reaches it through
+`mono-reachable-blocks`. The check was the only reader of the body that walked every block.
