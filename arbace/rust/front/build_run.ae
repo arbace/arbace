@@ -3208,6 +3208,26 @@
                                                    (vector? x) (with-meta (mapv wh x) (meta x))
                                                    (map? x) (with-meta (into {} (for [[k v] x] [k (wh v)])) (meta x))
                                                    :else x)))
+        ;; (queue 600e (threads' census): a reference to a static, `const {allocN: &T}` (pretty_print_const_scalar_ptr names the
+        ;; static's allocation by its id): ours `(static-ptr N)`, our allocation N whose text names the static, the record's
+        ;; `(ptr allocM 0 8)`, its :alloc-data the static's DefId; the ids the runs' own (count_is_zero's GLOBAL_PANIC_COUNT,
+        ;; alloc10 against alloc348): both made `const {static PATH: &T}` valued `(static)`, PATH the static's def path less its
+        ;; crate, so that the static itself is compared)
+        rec-statics (into {} (for [[a d] (:alloc-data rec) :when (= :static (:kind d))
+                                   :let [p (second (re-find #"~ [A-Za-z0-9_]+\[[0-9a-f]+\]::(.*)\)$" (str (:def d))))] :when p]
+                               [(str a) p]))
+        static-const (fn [path-of]
+                       (fn sw [x] (cond (and (seq? x) (= 'const (first x)) (string? (second x)) (re-find #"^const \{alloc\d+: " (second x)))
+                                        (if-let [p (path-of (nth x 3 nil))]
+                                          (with-meta (list 'const (str/replace (second x) #"^const \{alloc\d+: " (str "const {static " p ": ")) (nth x 2 nil) '(static))
+                                            (meta x))
+                                          x)
+                                        (seq? x) (with-meta (apply list (map sw x)) (meta x))
+                                        (vector? x) (with-meta (mapv sw x) (meta x))
+                                        (map? x) (with-meta (into {} (for [[k v] x] [k (sw v)])) (meta x))
+                                        :else x)))
+        ours (update ours :blocks (static-const (fn [v] (when (and (seq? v) (= 'static-ptr (first v))) (static-name ours (second v))))))
+        rec (update rec :blocks (static-const (fn [v] (when (and (seq? v) (= 'ptr (first v)) (= 0 (nth v 2 nil))) (get rec-statics (str (second v)))))))
         ;; an ADT's id is the record's DefId, ours its path in core: the text and the arguments compared
         norm (fn norm [x] (cond (and (seq? x) (= 'adt (first x))) (apply list 'adt (second x) (map norm (drop 3 x)))
                                 ;; a function item's def text: ours instantiated (`black_box::<u8>`), the record's the def path
