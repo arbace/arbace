@@ -3249,6 +3249,18 @@
             (rec-has? cd) true
             :else (not (#{"Fn" "AssocFn"} (try (#'mono/def-kind cd) (catch Throwable _ nil))))))))
 
+(defn mono-reachable-blocks
+  "queue 600-14 (C''): the blocks of BODY rustc's collector visits at the instance (collect_items_of_instance over
+  traversal::mono_reachable: a switch whose discriminant is a constant at the instance, try_const_mono_switchint, follows its
+  taken edge alone), codegen's own rpo with its mono reachability; BODY's blocks when it cannot tell. `if T::IS_ZST` in
+  slice::Iter::next: for a sized T rustc collects nothing of the ZST arm (usize's unchecked_sub, its precondition_check),
+  rustc's IR of the arm `unreachable` with no predecessors"
+  [body]
+  (let [bs (:blocks body)]
+    (try (let [r (set ((requiring-resolve 'arbace.rust.back.codegen/rpo) bs #{} true))]
+           (vec (keep-indexed (fn [i b] (when (r i) b)) bs)))
+         (catch Throwable _ bs))))
+
 (defn native-core-plan
   "Within the run's bindings: for the record's core bodies ROOTS ([[record-body def args]]), each taken natively with the
   closure of the functions it reaches that the record has no body of: {:taken {record-symbol instance} :extra [instance]
@@ -3258,6 +3270,8 @@
   (let [nc (native-core-map) lines (atom []) pairs (atom [])
         rec-by-path (or rec-by-path {})
         upstream-calls (java.util.TreeMap.)
+        ;; queue 600-14 (C''): the calls in blocks a constant switch rules out at the instance, not followed
+        unreached (java.util.TreeMap.)
         close (fn close [def args seen]
                 ;; [instances] of DEF at ARGS and what it reaches natively, or throws why it cannot be taken
                 (let [e (get nc def)]
@@ -3333,13 +3347,20 @@
                           ;; either: the run finds no callee for it (runtime-body's failure, which for an instance without a
                           ;; record's twin drops every native body of the program), so the instance stays the record's, waiting on
                           ;; 479-2's core export
-                          _ (doseq [blk (:blocks (:body inst)) :let [ft (call-of (:term blk))] :when ft
+                          ;; (queue 600-14 (C''): the closure follows the mono-reachable blocks alone, as rustc's collector)
+                          reach (mono-reachable-blocks (:body inst))
+                          _ (when (< (count reach) (count (:blocks (:body inst))))
+                              (let [r (set reach)]
+                                (doseq [blk (:blocks (:body inst)) :when (not (r blk)) :let [ft (call-of (:term blk))] :when ft
+                                        :let [cd (second ft)] :when (and (string? cd) (not (mono/intrinsic? cd)))]
+                                  (.put unreached cd (inc (long (or (.get unreached cd) 0)))))))
+                          _ (doseq [blk reach :let [ft (call-of (:term blk))] :when ft
                                     :let [cd (second ft)]
                                     :when (and (string? cd) (str/ends-with? cd "::precondition_check") (not (get nc cd))
                                                (not (mono/intrinsic? cd)) (not (rec-has? cd)))]
                               (throw (ex-info (str "no callee for " cd " (a crate-private precondition check no export has a body of; waiting on 479-2's core export)") {})))
                           seen (conj seen [def args])
-                          more (for [blk (:blocks (:body inst)) :let [ft (call-of (:term blk))] :when ft
+                          more (for [blk reach :let [ft (call-of (:term blk))] :when ft
                                      :let [[_ cd0 cargs0] ft
                                            ;; queue n-rust-dyn: a trait method's call (its arguments concrete at the instance) by
                                            ;; the impl's method it resolves to, as the collector reaches it (queue 474: also when the
@@ -3412,7 +3433,10 @@
                  ;; queue 443: the instance-judged roots' own control (alloc's and std's), the first of them against another def's record
                  c-all (control "control" @pairs)
                  c-inst (control "control-instance" (filter #(nth % 2) @pairs))]
-             (cond-> (into @lines (for [[d up] upstream-calls]
+             (cond-> (into (into @lines (for [[d n] unreached]
+                                          (str "mono-unreachable " d " (" n " call" (when (> n 1) "s") " in blocks a constant switch rules out at"
+                                               " the instance: rustc's collector, traversal::mono_reachable, does not reach it there)")))
+                           (for [[d up] upstream-calls]
                                     (if up
                                       (str "upstream-call " d " (rustc's upstream_monomorphization: an upstream crate's instance, " up
                                            ", absent from the record: called as that symbol)")

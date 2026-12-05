@@ -27787,3 +27787,48 @@ and C6 (std's IR) is untouched.
 
 Alternatives considered: recording the safety in mirdata.rs's MIR types too (the records' `(fnptr)` there): the records already
 print the pointer's type text, and nothing read from them needs the structural form.
+
+## 2026-12-05 — Rust C2: the closure follows the mono-reachable blocks; (C'')'s upstream-export rule not adopted (queue 600-14, the main host)
+
+The VM's note 61ccd9112 (queue 600): with 600c's b2903adc7 (an `#[inline(always)]` callee without a record's instance entered
+unjudged), threads' last three "no record's instance" refusals were usize's `unchecked_sub`'s callee
+`core::num::{impl#11}::unchecked_sub::precondition_check`, non-generic `#[inline]`, whose symbol std's IR defines
+(`_RNvNvMs9_..unchecked_sub18precondition_checkB9_`). The proposal: extend (C) so a non-generic callee an upstream crate exports
+stays an external call to that symbol.
+
+Why 600c's scratch extension of mono/upstream-symbol never took effect: build_run's upstream-of-fn asks upstream-symbol only
+when the instance has arguments (`(seq args)`), so a non-generic callee never reached it.
+
+The rule tried and set aside (kept in the worktree, .tmp/h/build_run.cpp-attempt.ae): `upstream-export`, the v0 symbol with the
+defining crate as the instantiating one, external when std's IR defines it. In a threads probe (rb-c4) it cleared
+precondition_check, but its in-run self-check failed: 68 of the record's 277 instances of non-generic library functions have such
+an exported twin and were codegened in the program all the same (core::fmt::Arguments::from_str, Thread::unpark,
+ub_checks::check_language_ub...). std's IR is built at -O0, where an `#[inline]` function is GloballyShared with conflicts in its
+own crate: its definition in std's IR is no reachable_non_generic (cross_crate_inlinable excludes it), so rustc's
+should_codegen_locally makes a copy. The records agree: collections and strings hold unchecked_sub's precondition_check as their
+own copies (`..precondition_checkCs.._11collections`). An earlier data self-check over the 73 records (0 of 22,747) compared the
+records' own symbols, which carry the program's crate, and so proved nothing; corrected here.
+
+What rustc does in threads: rustc's IR of `<slice::Iter<'a, T> as Iterator>::next` (rust-ir-samples' vectors, the same code) has
+the `if T::IS_ZST` arm, the only caller of unchecked_sub, as `unreachable` blocks with no predecessors: for a sized T,
+try_const_mono_switchint rules the arm out and the collector (collect_items_of_instance over traversal::mono_reachable) collects
+nothing in it. So neither unchecked_sub nor its precondition_check is collected, which is why no record holds one.
+
+What changed (arbace/rust/front/build_run.ae): `mono-reachable-blocks`, a body's blocks codegen's `rpo` reaches with its mono
+reachability (const-switch-bits: a switch on a constant at the instance, UbChecks, a constant assigned by the block's last
+statement); native-core-plan's closure follows the calls of those blocks alone (and the queue 498 precondition_check refusal looks at
+them alone), and names each callee left out with a `mono-unreachable D (N calls ...)` line.
+
+Measured, threads alone (rsi-build --native-lib, .tmp/h/rb-c5 against rb-c2 at 1b86bc938; the VM's b2903adc7 not applied):
+"no record's instance" refusals 3 to 0, census rows with that reason 3 to 0 (all census rows 359, unchanged); the three
+slice::Iter::next roots now reach their compare and differ from the record's instance (blocks 15 against 7): the census's
+"differs" 75 to 78, the next gap. Core roots native 1,349, from the pack 1,473, as before. 11 callees mono-unreachable (unchecked_sub
+3 calls, wrapping_sub, Vec::len, without_provenance...). upstream-check 0 of 1,938.
+
+Checked: pack-compare-test passes (198), three new: IS_ZST false at the instance leaves the ZST arm's call out, IS_ZST true the
+other arm alone, and the control, a switch on a local no constant assigns, every arm.
+
+The threads run passes (`bin/rsi check --front own` on rb-c5, 1 of 1).
+
+So 600c's b2903adc7 (inline-always entered unjudged) is not needed for threads: the callee is not reached. Whether it is needed
+elsewhere is the VM's to judge.
