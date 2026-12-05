@@ -4136,6 +4136,19 @@
                                                               :let [ty (try (drop-place-ty (:locals b) (second tm)) (catch Throwable _ nil))]
                                                               :when (vector? ty)]
                                                           ty))
+                                       ;; (queue 600e (C2's drop glue): a shim's calls (its Drop impl's) at drop_glue's def span, the
+                                       ;; shim's source info, as RF12-P6's drop-shim-body gives its call: `core/src/ptr/mod.rs` 847:1,
+                                       ;; the record's; the C6 shim's carry none, the run's locs fact refused them)
+                                       glue-loc (mono/lib-fn-loc "core::ptr::drop_glue")
+                                       glue-call-locs (fn [b]
+                                                        (if-not glue-loc b
+                                                          (update b :blocks
+                                                                  (fn [bs] (mapv (fn [blk]
+                                                                                   (let [tm (:term blk) f (when (and (seq? tm) (= 'call (first tm))) (second tm))]
+                                                                                     (if (and (seq? f) (= 'const (first f)) (not (:call-loc (meta f))) (not (:call-span (meta f))))
+                                                                                       (assoc blk :term (with-meta (apply list 'call (vary-meta f assoc :call-loc glue-loc) (drop 2 tm)) (meta tm)))
+                                                                                       blk)))
+                                                                                 bs)))))
                                        one (fn [x]
                                              (let [t (first (:args x))
                                                    ;; the record's shim by its symbol, else by its instance (`Shim(DropGlue(.., Some(D)))`)
@@ -4154,7 +4167,7 @@
                                                    ;; symbol as any instance (pack-compare), taken when equal, else the record's with
                                                    ;; the difference named (`record-kept std::ptr::drop_glue T (..)`)
                                                    full (when (and rec (not dfn))
-                                                          (let [b (try (:body (mono/drop-shim-instance n t))
+                                                          (let [b (try (glue-call-locs (:body (mono/drop-shim-instance n t)))
                                                                        (catch Throwable e
                                                                          (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (the shim: " (why e) ")"))
                                                                          nil))
