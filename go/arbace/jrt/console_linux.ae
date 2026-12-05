@@ -1,0 +1,50 @@
+;; jrt: the natives under java.io.Console and jdk.internal.io.JdkConsoleImpl (G4's coordinator list, 2026-12-03; doc/go/JRT-NOTES.md,
+;; "As built: java.io.Console"): jdk.internal.jrt.HostFiles' ttyStatus0 and echo0, as jdk26u's Console_md.c makes
+;; them (src/java.base/unix/native/libjava/Console_md.c, baf63fb): ttyStatus is the bits of isatty(0), isatty(1) and isatty(2)
+;; (isatty is ioctl TCGETS succeeding), echo clears or sets ECHO of descriptor 0's terminal attributes (tcsetattr TCSANOW) and
+;; returns whether echo was on, an IOException when the attributes cannot be read or set. Linux's termios ioctls are the
+;; same on amd64 and arm64; console_other.ae answers elsewhere (TamaGo's, the box: no terminal).
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(in-ns 'go.arbace.jrt)
+
+(go/file "console_linux.go"
+  :build ["//go:build linux"]
+  :imports [[syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func isTerminal
+  "isTerminal reports whether descriptor fd is a terminal: tcgetattr(fd) succeeds (isatty).\n"
+  ^bool [^int fd]
+  (let [t (lit syscall/Termios)
+        ^syscall/Errno e syscall/EINTR]
+    (while (== e syscall/EINTR)
+      (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr fd) (conv uintptr syscall/TCGETS)
+                                             (conv uintptr (conv unsafe/Pointer (addr t))))]
+        (set! e e2)))
+    (== e 0)))
+
+(go/func HostFiles_TtyStatus0__I_native
+  "HostFiles_TtyStatus0__I_native is Console.ttyStatus: 1 when standard input is a terminal, 2 standard output, 4 standard error.\n"
+  ^int32 []
+  (let [^int32 st 0]
+    (when (isTerminal 0) (set! st (bit-or st 1)))
+    (when (isTerminal 1) (set! st (bit-or st 2)))
+    (when (isTerminal 2) (set! st (bit-or st 4)))
+    st))
+
+(go/func HostFiles_Echo0_Z__Z_native
+  "HostFiles_Echo0_Z__Z_native is JdkConsoleImpl.echo(on): ECHO of standard input's terminal set or cleared (TCSANOW); whether it was on.\n"
+  ^bool [^bool on]
+  (let [t (lit syscall/Termios)
+        (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCGETS)
+                                        (conv uintptr (conv unsafe/Pointer (addr t))))]
+    (when (!= e 0)
+      (panic (IOException_New_String (Str (.Error e)))))
+    (let [old (!= (bit-and (.-Lflag t) syscall/ECHO) 0)]
+      (if on
+        (set! (.-Lflag t) (bit-or (.-Lflag t) syscall/ECHO))
+        (set! (.-Lflag t) (bit-and-not (.-Lflag t) syscall/ECHO)))
+      (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCSETS)
+                                             (conv uintptr (conv unsafe/Pointer (addr t))))]
+        (when (!= e2 0)
+          (panic (IOException_New_String (Str (.Error e2))))))
+      old)))

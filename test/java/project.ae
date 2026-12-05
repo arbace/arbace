@@ -10,7 +10,8 @@
         values separated by tabs (bin/java-project reads it with read -a), the paths absolute
         (relative to BASE; $NAME/... under --root NAME=DIR; a coordinate g:a:v in the Maven
         repository); before them the line `outside` with :outside's values (platform,
-        class-path: the declarations outside the world j2g takes, A8 and A8b); first among
+        class-path: the declarations outside the world j2g takes, A8 and A8b), then, when there are rules, `roots-by` with :roots-by's rules
+        (G4's A28: one EDN map a value); first among
         them :jdk-extra's modules (A15, the program's world extension: kind jdk, the JDK
         module's source directories in jdk26u's tree, $jdk26u/src/MODULE/{share,unix,linux}/classes,
         its closure and its j2g variants)
@@ -48,7 +49,27 @@
 (def ^:private module-keys
   #{:name :src :resources :deps :artifacts :javac :release :artifact :closure :patches})
 
-(def ^:private java-keys #{:release :javac :repository :modules :outside :shadow :jdk-extra})
+(def ^:private java-keys #{:release :javac :repository :modules :outside :shadow :jdk-extra :roots-by})
+
+(defn- check-roots-by
+  "The :roots-by rules (G4's A28): reflective roots by rule, each {:subtype-of CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...]
+  :concrete BOOL}: every concrete class of the program's modules a subtype of one of the classes whose simple name ends with a line
+  of a resource a glob matches is rooted with its no-argument constructor (j2g --roots-by, arbace.j2g.meta/rule-roots)."
+  [file j]
+  (let [rules (:roots-by j)
+        strs? (fn [x] (or (and (string? x) (seq x)) (and (vector? x) (seq x) (every? #(and (string? %) (seq %)) x))))]
+    (when-not (or (nil? rules) (vector? rules))
+      (fail file ": :roots-by is a vector of rules {:subtype-of CLASS :name-suffixes GLOBS} (A28)"))
+    (doseq [r rules]
+      (when-not (map? r) (fail file ": a :roots-by rule is a map: " (pr-str r)))
+      (when-let [bad (seq (remove #{:subtype-of :name-suffixes :concrete} (keys r)))]
+        (fail file ": :roots-by: unknown keys " (vec bad) " in " (pr-str r)))
+      (when-not (strs? (:subtype-of r))
+        (fail file ": :roots-by needs :subtype-of, a class's binary name or a vector of them: " (pr-str r)))
+      (when-not (strs? (:name-suffixes r))
+        (fail file ": :roots-by needs :name-suffixes, a glob over the modules' resources (a file of one suffix a line) or a vector of them: " (pr-str r)))
+      (when-not (contains? #{nil true false} (:concrete r))
+        (fail file ": :roots-by :concrete is true (the default) or false: " (pr-str r))))))
 
 (def ^:private jdk-extra-keys #{:module :closure :classes :variants})
 
@@ -160,6 +181,7 @@
       (when-not (contains? #{nil true false} (:shadow j))
         (fail file ": :shadow is true (the default: a class in two modules the first's) or false (an error)"))
       (check-jdk-extra file j)
+      (check-roots-by file j)
       j)))
 
 (defn- topo
@@ -215,6 +237,9 @@
               (coord-path repo c kind))]
     ;; the declarations outside the world j2g takes (A8, A8b): the program's line, before the modules'
     (println (tsv-line "outside" (map name (:outside j))))
+    ;; the reflective roots by rule (G4's A28): the rules, one EDN map a value, after `outside`
+    (when (seq (:roots-by j))
+      (println (tsv-line "roots-by" (map pr-str (:roots-by j)))))
     ;; :jdk-extra (A15): the JDK modules of the program's world extension, first (a JDK module's resources
     ;; before the class path's, as the platform's loaders find them), each a module of kind jdk whose
     ;; sources are jdk26u's ($jdk26u, bin/java-project's --root jdk26u=DIR) source directories of the
