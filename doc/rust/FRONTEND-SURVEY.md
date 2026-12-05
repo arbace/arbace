@@ -8980,6 +8980,47 @@ line's evaluated atomic statics, Mutex/RwLock/OnceLock news' pads, coro's debug_
 rustc_demangle 16 (51g), gimli, memchr, adler2, hashbrown, libc, panic_abort, panic_unwind 0. Nothing unexplained. Regression:
 type-id-check, inline-test, pack-compare-test, core-essential, essential pass.
 
+### Slice 28: the eleventh merge, exports from the merged head, the host's pack, C6 (queue 600)
+
+On 2c8356e29: 600-s28-all2 e0eecd8d5 (600-s28-all e83004ea4, 600-46g 5eff1125b, 600e-53, 600e-54, 600c 00a395f1b, rust-host-pack
+516852f34; the key lists unioned, cf8cae7a2), 600g-coreadd2 fd02a954f (core-check's pass cache, 96d60212b). The host's pack
+rust-front-std fe98fc34 fetched by its pin once on oracle-packs. Every export made at the merged head (core and alloc whole, not
+600c's copies: 600c's branch lacked 448c50831, 51g, 46e, a47583f95 and (d)); a snapshot for 600c's census in .tmp/shared.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 1,180 of 1,180 (7 rounds) | 344 of 344, equal by fold 1 |
+| alloc | 455 of 455 | 36 of 36 |
+| std | 6,503 of 6,511 (8 refused) | 386 of 389 (3 refused) |
+| memchr | 50 of 60 (6 differ, 4 refused) | 3 of 4 (detect not exported) |
+| the backtrace crates, hashbrown, libc, panic_abort, panic_unwind | all | all |
+
+| the refreshed tree | 27 | 28 |
+|---|---|---|
+| own defines | 10,608 | 10,650 |
+| abort.rs rustc's | 76 of 9,094 | 32 (memchr 23, std 9) |
+| eval/std.rs, eval/threads.rs | 76, 76 | 33, 33 (memchr 23, std 10) |
+| the 73 cases | each memchr's 76 | 65 memchr 23 + std 9, 8 memchr 23 + std 10; none all own |
+
+std's 11 rows lost, one class: c8469baad (600c, board 600c-5) puts the exports' `:anon-const` entries into const-bodies, so std's
+const_error! inline consts (`const { &SimpleMessage {..} }`: current_exe's, Timespec::new's, Thread::new's `{constant#0}`,
+io::Error's WRITE_ALL_EOF, READ_EXACT_EOF, INVALID_UTF8) are evaluated from that body, whose promoted is not at hand ("promoted:
+an unevaluated constant"); without `:anon-const` in the set current_exe builds equal (probe). 600c's. memchr's 23: detect not
+exported, `__m128i`/`__m256i` locals sized 8 (rustc's 16, 32), as_m128i's and as_i8x16's sret calls, two #[inline(always)] callees
+not built, _mm256_cmpeq_epi8 and _mm256_or_si256 not exported. Core's first 4 rounds left 95 rows (strings.rs 92, fmt.rs 3): 600c's
+cache held 77 keys no list had; 7 rounds with the warm --add converged (inline-keys --record core +77).
+
+C6, `bin/rsi std-assemble s28/c6b --own .. --cases samples` (the host's verb): 10,256 own, 34 rustc's (memchr 23: 6 differ, 4
+refused, 13 not built; std 11 refused); intrinsics, panics, unwind 32 (memchr 23, std 9), std.rs, threads, vectors 33 (memchr 23,
+std 10); its checks and controls pass.
+
+The exports against slice 27's (s28/bcheck.txt): every change in board item 3's list: 0060eef7d's :opaque-bounds (core 45, std 26,
+addr2line 19, rustc_demangle 10, object 4), the closures' `:inner` regions and `for<'a>` texts (in the closures and the bodies naming
+their types: std 67, core 15, addr2line 13, alloc 4, object 4, gimli 2), 46e's :cpath (core 8), 2800d5064 (simd_contains'
+`Simd::<u8, 16>::LEN`), 5eff1125b's Mask resize texts, a04629a8f's downcast_unchecked_ref, 448c50831's Arc and Mutex pads (alloc),
+(d)'s `unsafe fn` (alloc 1), allocation renumberings; core 97 and alloc 92 bodies only in the copies (their uncommitted keys).
+Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass.
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,

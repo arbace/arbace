@@ -28273,3 +28273,17 @@ and C6 (std's IR) is untouched.
 
 Alternatives considered: recording the safety in mirdata.rs's MIR types too (the records' `(fnptr)` there): the records already
 print the pointer's type text, and nothing read from them needs the structural form.
+
+## 2026-12-05 — Rust C6: slice 28, the eleventh merge, exports from the merged head, C6 (queue 600, VM)
+
+What was done: merged 600-s28-all2 e0eecd8d5 and 600g-coreadd2 fd02a954f; fetched the host's pack rust-front-std fe98fc34 by its
+pin; exported every crate at the merged head (core and alloc whole, at the coordinator's correction), a snapshot for 600c's census;
+the byte check against slice 27's exports (all in board item 3's list); the rounds (core's run again to convergence with the warm
+--add), checks, the regression (all pass) and the host's C6 assembly (std-assemble, 34 rustc's in the six samples: memchr 23, std
+11); inline-keys --record (core +77, memchr +1).
+
+Findings: c8469baad's `:anon-const` const-bodies lose std's const_error! inline consts (11 rows, 600c's to fix; probe without it
+equal); memchr's 23 left are layout and ABI of `__m128i`/`__m256i` and three core keys; 600c's caches held 77 core keys no list had.
+
+Why: the coordinator's slice 28 (board item 3, 3g). Alternatives considered: fixing c8469baad here (600c's line, stdarch's zeroed
+constants need its path); copying 600c's core and alloc exports (stale bodies of the changes only the merged tree has).
