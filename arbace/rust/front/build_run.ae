@@ -1479,6 +1479,27 @@
           (with-meta (list 'adt t kind fields pp variant targs) (meta y)))
         (catch Throwable _ y)))))
 
+(def ^:dynamic *upstream-of*
+  "queue 600-14 (C), extended: within a run, the upstream crate's symbol of the instance [DEF ARGS] when an upstream crate
+  exports it (mono/upstream-symbol: rustc's Instance::upstream_monomorphization, an `#[inline(never)]` generic instance std's
+  IR exports, core::panicking::assert_failed::<Option<usize>, Option<usize>>), else nil; nil outside a run"
+  nil)
+
+(defn- upstream-of-fn
+  "*upstream-of* for the run of N (mono/upstream-symbol within mono's bindings of the program's crate, as resolve-call's)"
+  [n]
+  (let [with-solver (requiring-resolve 'arbace.rust.front.typeck/with-solver) memo (java.util.HashMap.)]
+    (fn [d args]
+      (let [k [d args]]
+        (if (.containsKey memo k)
+          (.get memo k)
+          (let [r (when (and (string? d) (seq args))
+                    (try (binding [mono/*local* (mono/local-crate n) mono/*layouts* (atom {}) mono/*def-order* (atom nil)]
+                           (with-solver (#'mono/solver-def) (fn [] (mono/upstream-symbol d args))))
+                         (catch Throwable _ nil)))]
+            (.put memo k r)
+            r))))))
+
 (def ^:dynamic *resolve-call*
   "queue n-rust-dyn: within a run, a native body's trait-method call [DEF ARGS] resolved to the impl's method by mono
   (mono/resolve-call), else nil; nil outside a run"
@@ -1843,7 +1864,10 @@
                    ;; (queue 600c: a const fn the export lacks wanted, `Float::LARGEST_POWER_OF_TEN`'s pow2_to_pow10)
                    (when (and *inline-const-wanted* (string? cd) (nil? (get (native-core-map) cd)))
                      (swap! *inline-const-wanted* conj [cd []]))
-                   (when-let [e (and (< @depth 3) (get (native-core-map) cd))]
+                   ;; (queue 600c, slice 31c: eight calls deep, as eval-const-whole's: fmt::num's
+                   ;; `const MAX_DEC_N: usize = u128::MAX.ilog10() as usize + 1` calls ilog10, checked_ilog10, NonZero's ilog10 and
+                   ;; int_log10::u128, four deep)
+                   (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
                      (swap! depth inc)
                      (try (binding [*arg-values* vals]
                             (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil lay lc true))
@@ -3036,6 +3060,20 @@
                                                      :else x)))
                ours)
         po (prep ours) pr (prep rec)
+        ;; (the host's pack census of 2026-12-03, its 11 `host-compare` rows) what the judgment's comparisons leave out, applied to
+        ;; both sides as compared, so after o0-normalize, whose SimplifyConstCondition reads the mark: a scalar's :mono-const mark
+        ;; (600c's, `(scalar BITS SIZE :mono-const)`, ours alone: 3 rows), and the span file of a closure's or coroutine's aggregate
+        ;; under the library tree's root (the own tree's `library/alloc/src/...`, the record's Cargo's trimmed `alloc/src/...`:
+        ;; 8 rows), a span that names the closure's type in MIR's dumps and rustc's diagnostics, never read at the run
+        span-file (fn [^String s] (let [s (lib-loc-file s)] (if (str/starts-with? s "library/") (subs s 8) s)))
+        fin (fn fin [x] (cond (and (seq? x) (= 'scalar (first x)) (= :mono-const (last x))) (apply list (butlast x))
+                              (and (seq? x) (#{'closure 'coroutine} (first x)) (string? (last x)))
+                              (apply list (concat (map fin (butlast x)) [(span-file (last x))]))
+                              (seq? x) (apply list (map fin x))
+                              (vector? x) (mapv fin x)
+                              (map? x) (into {} (for [[k v] x] [k (fin v)]))
+                              :else x))
+        fo (fin po) fr (fin pr)
         ;; queue 493: the instance's local types Freeze or not (CopyProp's SSA of a shared-borrowed local), by their :tc
         fz (into {} (for [l (:locals ours) :let [t (:tc (meta (:ty l)))] :when t]
                       [(norm (:ty l)) (try (boolean ((requiring-resolve 'arbace.rust.front.passes/freeze?) t)) (catch Throwable _ false))]))
@@ -3056,8 +3094,8 @@
         lt (fn [b] (mapv :ty (:locals b)))
         cut (fn [x] (let [t (pr-str x)] (subs t 0 (min 160 (count t)))))]
     (cond
-      (and (= (bl po identity) (bl pr identity)) (= (lt po) (lt pr))) [:equal]
-      (and (= (bl po strip-storage) (bl pr strip-storage)) (= (lt po) (lt pr))) [:equal-but-storage]
+      (and (= (bl fo identity) (bl fr identity)) (= (lt fo) (lt fr))) [:equal]
+      (and (= (bl fo strip-storage) (bl fr strip-storage)) (= (lt fo) (lt fr))) [:equal-but-storage]
       :else
       (let [outer *freeze-ty?*
             fz? (fn [t] (if (contains? fz t) (fz t) (boolean (and outer (outer t)))))
@@ -3065,6 +3103,7 @@
             sv? (when (or (seq sv) outer-sv) (fn [k] (or (get sv k) (when outer-sv (outer-sv k)))))
             [no ko] (binding [*freeze-ty?* fz? *switch-variants* sv?] (o0-normalize po true (:zst-locals ours)))
             [nr _] (binding [*freeze-ty?* fz? *switch-variants* sv?] (o0-normalize pr))
+            no (fin no) nr (fin nr)
             _ (when-let [d (System/getenv "RF_PACK_DUMP")]
                 (.mkdirs (File. ^String d))
                 (spit (str d "/" (Math/abs (hash [no nr])) ".edn") (with-out-str (prn :ours) (prn no) (prn :record) (prn nr))))]
@@ -3197,6 +3236,41 @@
                                      (into dropped (map (comp :symbol first) more)))))))))]
     {:kept (vec (remove #(dropped (:symbol %)) ok)) :lines @lines}))
 
+(defn closure-callee?
+  "queue 600-14 (C; the host's decision of 2026-12-04, (A) dropped): whether native-core-plan's closure enters callee CD (its
+  native body built and judged with the root) or leaves the call external. rustc's partitioning: a program's crate codegens an
+  upstream function only when its MIR is available there (mono/mir-available?: generic, or cross-crate-inlinable); any other is
+  called as the upstream crate's symbol (std's IR defines it), and no sample's record holds an instance of it. A native body
+  of such a callee (lib-unit's exports, rsi-build --native-lib: core::panicking::panic_fmt, alloc::raw_vec::handle_error) serves
+  lib-unit's own units (C6), not the program: not entered. NATIVE? whether the native map has CD's body; REC-HAS? the record's
+  bodies by def. Entered as before: a MIR-available callee; a native one the record has an instance of (rustc codegened it in
+  the program: mir-available?'s attributes rule misses core's MIR cost rule); a native one whose kind mono does not know.
+  Extended (the coordinator's, 2026-12-04): UPSTREAM, the upstream crate's symbol of the callee's instance when an upstream
+  crate exports it (*upstream-of*: rustc's upstream_monomorphization of an `#[inline(never)]` generic instance), makes it an
+  external call to that symbol, native body or not, unless the record has an instance of CD (then rustc codegened it here)"
+  [cd native? rec-has? & [upstream]]
+  (cond
+    (and upstream (not (rec-has? cd))) false
+    (not native?)
+    (boolean (mono/mir-available? cd))
+    :else
+    (let [avail (try (boolean (mono/mir-available? cd)) (catch Throwable _ nil))]
+      (cond (not (false? avail)) true
+            (rec-has? cd) true
+            :else (not (#{"Fn" "AssocFn"} (try (#'mono/def-kind cd) (catch Throwable _ nil))))))))
+
+(defn mono-reachable-blocks
+  "queue 600-14 (C''): the blocks of BODY rustc's collector visits at the instance (collect_items_of_instance over
+  traversal::mono_reachable: a switch whose discriminant is a constant at the instance, try_const_mono_switchint, follows its
+  taken edge alone), codegen's own rpo with its mono reachability; BODY's blocks when it cannot tell. `if T::IS_ZST` in
+  slice::Iter::next: for a sized T rustc collects nothing of the ZST arm (usize's unchecked_sub, its precondition_check),
+  rustc's IR of the arm `unreachable` with no predecessors"
+  [body]
+  (let [bs (:blocks body)]
+    (try (let [r (set ((requiring-resolve 'arbace.rust.back.codegen/rpo) bs #{} true))]
+           (vec (keep-indexed (fn [i b] (when (r i) b)) bs)))
+         (catch Throwable _ bs))))
+
 (defn native-core-plan
   "Within the run's bindings: for the record's core bodies ROOTS ([[record-body def args]]), each taken natively with the
   closure of the functions it reaches that the record has no body of: {:taken {record-symbol instance} :extra [instance]
@@ -3205,6 +3279,9 @@
   [roots rec-defs & [rec-by-path]]
   (let [nc (native-core-map) lines (atom []) pairs (atom [])
         rec-by-path (or rec-by-path {})
+        upstream-calls (java.util.TreeMap.)
+        ;; queue 600-14 (C''): the calls in blocks a constant switch rules out at the instance, not followed
+        unreached (java.util.TreeMap.)
         close (fn close [def args seen]
                 ;; [instances] of DEF at ARGS and what it reaches natively, or throws why it cannot be taken
                 (let [e (get nc def)]
@@ -3219,6 +3296,13 @@
                     (contains? seen [def args]) []
                     :else
                     (let [inst (core-instance e args)
+                          ;; queue 600 (rust-host-pack, the switch's negative control): RF_NATIVE_CONTROL=1 perturbs each native
+                          ;; instance's arithmetic (Add <-> Sub, as the run control does a program's), so that a perturbed root
+                          ;; the judge finds equal to the record's is a bug (`native-control` lines)
+                          inst (if (System/getenv "RF_NATIVE_CONTROL")
+                                 (let [b2 (walk #(case % "Add" "Sub" "Sub" "Add" "AddWithOverflow" "SubWithOverflow" "SubWithOverflow" "AddWithOverflow" %) (:body inst))]
+                                   (cond-> (assoc inst :body b2) (not= b2 (:body inst)) (assoc :perturbed true)))
+                                 inst)
                           ;; S4: a type the instance's forms cannot write (ty-form's `(other ..)`: a closure type; a trait object
                           ;; is `(dyn)` since queue n-rust-dyn, its casts' vtables the record's, and a projection is normalized at
                           ;; the instance by the run's solver, one left unnormalized `(other ":proj")`) stops it, the record's body
@@ -3273,13 +3357,20 @@
                           ;; either: the run finds no callee for it (runtime-body's failure, which for an instance without a
                           ;; record's twin drops every native body of the program), so the instance stays the record's, waiting on
                           ;; 479-2's core export
-                          _ (doseq [blk (:blocks (:body inst)) :let [ft (call-of (:term blk))] :when ft
+                          ;; (queue 600-14 (C''): the closure follows the mono-reachable blocks alone, as rustc's collector)
+                          reach (mono-reachable-blocks (:body inst))
+                          _ (when (< (count reach) (count (:blocks (:body inst))))
+                              (let [r (set reach)]
+                                (doseq [blk (:blocks (:body inst)) :when (not (r blk)) :let [ft (call-of (:term blk))] :when ft
+                                        :let [cd (second ft)] :when (and (string? cd) (not (mono/intrinsic? cd)))]
+                                  (.put unreached cd (inc (long (or (.get unreached cd) 0)))))))
+                          _ (doseq [blk reach :let [ft (call-of (:term blk))] :when ft
                                     :let [cd (second ft)]
                                     :when (and (string? cd) (str/ends-with? cd "::precondition_check") (not (get nc cd))
                                                (not (mono/intrinsic? cd)) (not (rec-has? cd)))]
                               (throw (ex-info (str "no callee for " cd " (a crate-private precondition check no export has a body of; waiting on 479-2's core export)") {})))
                           seen (conj seen [def args])
-                          more (for [blk (:blocks (:body inst)) :let [ft (call-of (:term blk))] :when ft
+                          more (for [blk reach :let [ft (call-of (:term blk))] :when ft
                                      :let [[_ cd0 cargs0] ft
                                            ;; queue n-rust-dyn: a trait method's call (its arguments concrete at the instance) by
                                            ;; the impl's method it resolves to, as the collector reaches it (queue 474: also when the
@@ -3291,9 +3382,16 @@
                                      ;; without a native body stops the root; any other is an external symbol (core's own object)
                                      ;; (queue 483: drop glue is a shim, no body of its def's: *drop-glue-ok?*'s above)
                                      ;; queue 558 (C3): a virtual call (a trait method on a trait object) reaches no body
+                                     ;; queue 600-14 (C): a native body of a callee rustc calls as the upstream crate's symbol
+                                     ;; (closure-callee?) is not entered: the call stays external, std's symbol (upstream-call lines)
                                      :when (and (string? cd) (not (mono/intrinsic? cd)) (not= cd "core::ptr::drop_glue")
                                                 (not (and (= cd cd0) (mono/virtual-call? cd cargs)))
-                                                (or (get nc cd) (mono/mir-available? cd)))]
+                                                (let [native? (some? (get nc cd))
+                                                      up (when *upstream-of* (*upstream-of* cd (vec cargs)))
+                                                      enter? (closure-callee? cd native? rec-has? up)]
+                                                  (when (and (not enter?) (or native? up))
+                                                    (.put upstream-calls (if up (str cd " " (pr-str (vec cargs))) cd) up))
+                                                  enter?))]
                                  [cd (vec cargs)])]
                       ;; a callee without an equal native body that the record has a body of: the record's (the pack's fallback)
                       (into [inst] (mapcat (fn [[cd cargs]]
@@ -3303,6 +3401,13 @@
                                                                                                              (do (swap! lines conj (str "record-kept " cd " (" (why e) ")")) [])
                                                                                                              (throw e))))))
                                            (distinct more)))))))]
+    ;; queue 600-14 (C), extended: the self-check of the upstream rule over the record's own instances: none of them may be one an
+    ;; upstream crate exports (rustc codegened it in the program; the rule would be wrong there, and rec-has? keeps such a def entered)
+    (when *upstream-of*
+      (let [gen (filter (fn [[_ d a]] (and (string? d) (seq a))) roots)
+            bad (keep (fn [[r d a]] (when-let [u (*upstream-of* d (vec a))] (str d " " (pr-str (vec a)) " (" (:symbol r) " against " u ")"))) gen)]
+        (swap! lines conj (str "upstream-check: " (count bad) " of the record's " (count gen) " instances with generic arguments an upstream crate"
+                               " exports (must be 0)" (when (seq bad) (str ": " (str/join "; " (take 5 bad))))))))
     (assoc
     (reduce (fn [acc [rec def args]]
               (let [crate (first (str/split (str def) #"::"))
@@ -3310,6 +3415,8 @@
               (try (let [[root & extra] (close def (vec args) #{})
                          [k w drop?] (try (pack-compare (:body root) rec) (catch Throwable e [:differs (str "the compare: " (.getMessage e))]))]
                      (swap! lines conj (str (if inst? (str "pack-compare-" crate) "pack-compare") " " (name k) " " (:name rec) (when w (str " (" w ")"))))
+                     (when (:perturbed root)
+                       (swap! lines conj (str "native-control " (if (pack-equal? k) "PASSED (a bug)" "differs, as it must") " " (:name rec))))
                      (swap! pairs conj [root rec inst?])
                      ;; queue 443: an instance-judged body is taken only when it equals the record's instance (up to -O0's passes)
                      (when (and inst? (not (pack-equal? k)))
@@ -3336,7 +3443,16 @@
                  ;; queue 443: the instance-judged roots' own control (alloc's and std's), the first of them against another def's record
                  c-all (control "control" @pairs)
                  c-inst (control "control-instance" (filter #(nth % 2) @pairs))]
-             (cond-> @lines c-all (conj c-all) c-inst (conj c-inst))))))
+             (cond-> (into (into @lines (for [[d n] unreached]
+                                          (str "mono-unreachable " d " (" n " call" (when (> n 1) "s") " in blocks a constant switch rules out at"
+                                               " the instance: rustc's collector, traversal::mono_reachable, does not reach it there)")))
+                           (for [[d up] upstream-calls]
+                                    (if up
+                                      (str "upstream-call " d " (rustc's upstream_monomorphization: an upstream crate's instance, " up
+                                           ", absent from the record: called as that symbol)")
+                                      (str "upstream-call " d " (rustc's partitioning: neither generic nor cross-crate-inlinable, absent from the"
+                                           " record: called as std's symbol, its native body lib-unit's, not the program's)"))))
+               c-all (conj c-all) c-inst (conj c-inst))))))
 
 ;; RFP23 (c): the run's facts from arbace.rust.front.mono (no record but core's bodies and, per fact, what mono refuses)
 
@@ -3496,6 +3612,8 @@
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))
                                          *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                         ;; queue 600-14 (C), extended: an instance an upstream crate exports stays its symbol
+                                         *upstream-of* (when-not (= "0" (System/getenv "RF_UPSTREAM_CALLS")) (upstream-of-fn n))
                                          *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
                                          ;; queue 464: the program's closures as the instances' arguments, written and laid out
                                          build/*closure-form* closure-form
@@ -3514,8 +3632,11 @@
                                                   (set (for [b rec-bodies :when (not (str/starts-with? (str (:def-id b)) "DefId(0:"))] (:def b)))
                                                   ;; queue 443: the record's library bodies by their def's path (`alloc::raw_vec::{impl#0}::new`)
                                                   (update-vals (group-by :path (for [b rec-bodies :when (and (str/starts-with? (str (:instance b)) "Item(") (not (str/starts-with? (str (:def-id b)) "DefId(0:")))
-                                                                        :let [[_ c p] (re-find #"~ ([a-z_]+)\[[0-9a-f]+\]::(.*)\)$" (str (:def-id b)))]
-                                                                        :when (#{"core" "alloc" "std" "hashbrown"} c)]
+                                                                        :let [[_ c p] (re-find #"~ ([a-z0-9_]+)\[[0-9a-f]+\]::(.*)\)$" (str (:def-id b)))]
+                                                                        ;; (queue 600, rust-host-pack: every library crate's, so that
+                                                                        ;; lib-unit's exports of std's closure, gimli, object, libc and the
+                                                                        ;; rest, are judged at the instance as alloc's and std's are)
+                                                                        :when c]
                                                                     {:path (str c "::" p) :body b}))
                                                                #(mapv :body %)))))
                     core-insts (when core-plan

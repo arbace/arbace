@@ -218,7 +218,9 @@
                (= n "'^") [:re-bound nil :late (swap! anon-ids inc)]
                (str/starts-with? n "'^") [:re-bound (subs n 2) :late]
                :else [:re-bound n]))
-    fnptr [:fnptr {:inputs (mapv sty->ty (nth s 1)) :output (sty->ty (nth s 2))}]
+    ;; (queue 600e, slice 42e: an unsafe or non-Rust-ABI fn pointer's `{:safety :unsafe :abi "C"}` after its signature, core_check's)
+    fnptr [:fnptr (cond-> {:inputs (mapv sty->ty (nth s 1)) :output (sty->ty (nth s 2))}
+                    (map? (nth s 3 nil)) (merge (select-keys (nth s 3) [:safety :abi])))]
     dyn (let [[_ pr projs autos r] s]
           [:dyn {:principal (when (seq? pr) [(nth pr 1) (mapv sty->ty (nth pr 2))])
                  :projections (vec (for [p projs] [(nth p 1) (mapv sty->ty (nth p 2)) (sty->ty (nth p 3))]))
@@ -913,7 +915,9 @@
 (defn- byte-str-len [x]
   (case (:kind x)
     :lit (let [l (:lit x) sym (str (:symbol l))]
-           (when (and (= "ByteStr" (str (:lit-kind l))) (not (str/includes? sym "\\")))
+           ;; (queue 600c, slice 31c: or a string literal's, its UTF-8 bytes: fmt::num's exp_u128,
+           ;; `const MAX_TEXT_LEN: usize = MAX_COEF_LEN + "e99".len()` in `[MaybeUninit<u8>; MAX_TEXT_LEN]`)
+           (when (and (#{"ByteStr" "Str"} (str (:lit-kind l))) (not (str/includes? sym "\\")))
              (if (:bytes l) (count (:bytes l)) (count (.getBytes sym "UTF-8")))))
     (:paren :group) (some-> (:expr x) byte-str-len)
     :path (when (< (long *const-depth*) 16)

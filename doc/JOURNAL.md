@@ -33157,3 +33157,287 @@ How to redo it:
   `--aot` with the gate's rsi-aot settings.
 
 No gate.
+
+## 2026-12-02 — Rust C6: slice 31c, WIP at the VM's suspension (queue 600c, VM)
+
+What was done:
+- Merged:
+  - 575d6691a (600g 28g). CopyProp's generic Freeze resolved to 600g's a32160ee1, in place of 30c's 940326fe5.
+  - c268a8b4d (600e 25e).
+  - 2ada08961 (600g 30g).
+- Reviewed c11343b65 (600g: an inline const's :mono-const only when its body names the parent's parameters). It is right: a
+  parameter-free inline const is evaluated on rustc's generic MIR. Kept.
+- 8d6fb94d2 typeck (shared): holds? proves through impls up to 8 levels, not 4. exp_u128's `for` over
+  StepBy<Rev<Skip<Range<usize>>>> needs five; mono's into_iter was refused as a builtin candidate. Probe: the into_iter
+  callee resolves now.
+- The next blocker of the exp_u128 chain: `[MaybeUninit<u8>; MAX_TEXT_LEN]`, a const item in the function's body
+  (`MAX_DEC_N + ".".len()`, `$T::MAX.ilog10()`). The export leaves it `[:cexpr "MAX_TEXT_LEN"]` (collect's lower-const-arg
+  evaluates a path only for the backtrace crates, *int-bitops*), so mono's Index callee fails.
+- Core's keys over the 74 cases (LIB_UNIT_CASES): 342 keys, equal to 600g's 30g list, 64 new. Added to them:
+  - the chain's two item keys;
+  - the inline keys num-{impl#0,4,5}-cast_unsigned, unicode-unicode_data-bitset_search and
+    core_simd-swizzle-{impl#0}-resize-{impl#0}-INDEX-{constant#1}.
+  A single core re-export was running at the suspension.
+
+Not done: the core round, the concat_swizzle check, the ResUnits::parse probe on 600g's CopyProp (probe p32 was running),
+and the exp_u128/exp_u64 chain past MAX_TEXT_LEN.
+
+Why: the coordinator's slice 31c; the VM suspends.
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 31c, the single core and alloc export and the exp_u128 chain (queue 600c, VM)
+
+What was done:
+- After the suspension, merged:
+  - e655c0b6e (600g 34g, the amended head; 954348136 was merged first);
+  - 2c221cc38 (600g 36g), fd4235634 (600g 37g), 0cf248f1d (600e 29e) and fe01a76dd (600e 30e).
+- Keys over the 74 cases: core 342 keys (600g's list) plus exp_u128's two; alloc 36 (600e's list).
+- The inline keys of 600g's and 600e's lists and the exp chain's were folded in. One whole core export (1,920 bodies) and
+  one whole alloc export (459 bodies) on fe01a76dd's merge.
+- Rounds:
+  - core: 342 of 344 items, 977 of 980 L2. The non-equal ones: exp_u128 and exp_u64 refused, Option<u128>::unwrap_unchecked
+    differs, Range's spec_nth_back and size_hint not exported.
+  - alloc: 36/36 items, 379/379 L2.
+  - The backtrace crates: unchanged and all equal.
+- Probe p32 (600g's CopyProp): ResUnits::parse equal.
+- The exp_u128 chain:
+  - b5c888f36 collect (shared): `.len()` of a string literal is its UTF-8 bytes; MAX_TEXT_LEN's array is 43.
+  - A WIP commit in build_run: eval-local-const's const-fn calls eight deep.
+  - Keys for the function's own constants.
+  - It stops at hint::assert_unchecked in MAX_DEC_N's CTFE (a statement eval-promoted does not take).
+
+Why: the coordinator's slice 31c and its later additions.
+
+No gate.
+
+## 2026-12-03 — Rust C6: slice 24, the keys over the 74 cases, the seventh merge (queue 600, VM)
+
+What was done: merged aad833483 (600g's prepared merge of the host's H5, 600g's, 600e's and 600c's slices; its four reverse-apply
+exceptions explained in 600g's report) and 600c's 35cfef6b5 (31c); census keys over the 74 cases (LIB_UNIT_CASES); bc044c6eb
+(codegen.ae): typed_swap_nonoverlapping of a scalar pair as rustc's typed_place_swap (probe u5: 4,917 callees, all 7 swap instances
+equal, none lost). The measure once on 600c's core, alloc, gimli, object and rustc_demangle exports by copy, checks.sh once,
+inline-keys --record, the scoped regression once beside phase 3.
+
+Numbers: std L2 6,490/6,494, items 386 of 387; core 937/937 and 342/344; alloc, the backtrace crates, hashbrown, libc and
+panic_abort all equal; own 10,108 -> 10,183; abort.rs 23 -> 23, eval/std.rs 23, eval/threads.rs 23, the other four samples 23 each;
+the 74 cases 2,220 -> 2,075. Seven equal rows lost, one class: SliceContains' {impl#18}::slice_contains not exported by the copied
+core export, whose key the committed list holds, and the rounds' --add runs only on a new key; seven others gained. Regression:
+pack-compare-test, inline-test, type-id-check, essential, core-essential pass.
+
+Why: the coordinator's slice 24. Alternatives considered: rebuilding std after an `export core --add` to recover the seven rows
+(another hour and a half of rounds and compare; left to slice 25, which re-copies the exports anyway).
+
+## 2026-12-04 — Rust C2: pack-compare leaves out a closure's span file and a scalar's :mono-const mark (the census's 11 `host-compare` rows, the main host)
+
+The host's pack census of 2026-12-03 (queue 600, the Mac's tasks/600-host-pack-census-1203/differs.tsv at 44f3b4c6d; the VM's
+Decision 600-11 of 2026-12-04 left these rows to the host) marked 11 of its 55 differing defs `host-compare`: pack-compare
+(`arbace.rust.front.build-run/pack-compare*`, the judge of a library body against the record's -O0 instance) reported a
+difference no run can show. Each row's first difference, looked up in the census run's mono files
+(`.tmp/h/rb-lib/{std,threads,panics}/*.mono.edn`):
+
+- 8 rows (alloc's btree navigate/ascend/push_internal_level/insert_entry, core's Filter::count's to_usize and Iterator::find's
+  check, std's begin_panic and MutexGuard::new): a closure aggregate's span, `(closure DEF ... nil "library/alloc/src/...:599:35:
+  599:46")` against the record's `"alloc/src/...:599:35: 599:46"`. The own tree's paths are relative to rust-src's root; the
+  record's are Cargo's trimmed paths (std.edn's TRIM_PATHS). A closure's span names its type in MIR's dumps and rustc's
+  diagnostics; nothing at the run reads it (type_name prints `{{closure}}`; caller locations come from :call-loc, already
+  trimmed by lib-loc-file).
+- 3 rows (Vec::len, SlicePartialEq::equal_same_length, Mask::resize): a scalar's `:mono-const` mark, `(scalar BITS SIZE
+  :mono-const)` against `(scalar BITS SIZE)` (600c's mark, ours alone; 384307168202282325N against 384307168202282325 is the
+  same value to Clojure's `=`).
+
+What changed: pack-compare* compares both sides through `fin`, which drops a scalar's trailing :mono-const and maps a closure's
+or coroutine's span file through lib-loc-file and a leading `library/`. It is applied to the prepared bodies for :equal and
+:equal-but-storage, and to the o0-normalized bodies after o0-normalize, never before it: o0-simplify-const-condition reads the
+mark to leave a mono constant's switch alone, as rustc's SimplifyConstCondition did on the generic MIR.
+
+Checked: `bin/rust-front pack-compare-test` passes, with five new cases: the span under `library/` and the marked scalar together
+:equal; a span under `/rustc/COMMIT/library/` :equal; and three controls that must differ (the span at another column, in
+another crate's tree `core/src/` against `alloc/src/`, a marked scalar of another value). Not yet measured: whether the 11
+bodies are now equal. Only their first difference is known, so a later difference may remain. The next census run of the samples
+will tell. Tonight's synthetic parts 1-3 (night-1204.sh) load this judge.
+
+Alternatives considered: (1) Writing the own tree's spans trimmed at lib-unit's export. That changes the exports' bytes and
+their keys, and the export files are the VM's slices' to change. (2) Dropping every string in a statement from the comparison.
+That would also hide a real difference, such as a string constant's text compared by its bytes.
+
+## 2026-12-04 — Rust C2: a sample's closure leaves rustc's upstream-only callees external (Decision 600-14 (C), the main host)
+
+The question (queue 600, the VM's of 2026-12-04, tasks/600-rust-l2-whole-closure.md): about 150 of the library bodies the
+samples' `rsi-build --native-lib` left the pack's were refused "DEF: no record's instance to judge its body by"
+(`native-core-plan`, arbace/rust/front/build_run.ae), DEF mostly `core::panicking::panic_fmt`, `panic_nounwind_fmt`, `panic`, the
+`unchecked_sub` impl and `Formatter::debug_list`. The host first took (A), judging such a monomorphic def against the record's
+def-level body. There is no def-level body to judge against:
+
+- the pack rust-front-rsi (test/rust/records/rust-front-rsi.tsv, 73 records, 33,634 `mir/body` forms) holds only the instances
+  each sample codegens, all `:phase "optimized"` (32,194 `Item(..)`, 1,440 shims); 42 of the 43 refused defs have no instance in
+  any of the 73 records (`unchecked_sub` has two, `<impl usize>`'s, in other samples);
+- rust-core-built is core's MIR as built (`-Zdump-mir=built`, before the passes) of core-modules.txt's 37 modules alone, none of
+  them panicking, fmt, num or alloc/layout; rust-front-std holds facts, no bodies; std's IR (test/rust/runtime/ir.sha256) is
+  LLVM IR, C6's input.
+
+The cause: the closure followed a callee when `(or (get nc cd) (mono/mir-available? cd))`. `mir-available?` is rustc's rule
+(generic, or cross-crate-inlinable); the native map's body overrode it. Since rsi-build --native-lib (e8858c428) merged
+lib-unit's exports, built for std's own units (C6), the map holds the non-generic, non-inline std functions too, so a sample's
+closure entered callees rustc never codegens in the sample: it calls them as the upstream crate's symbol, which is why no record
+holds them. The same six samples without lib-unit's exports (`--native-core`, .tmp/h/rb-core, 12-03) had none of these refusals;
+with them (.tmp/h/rb-lib) 3,023 refusal lines, and some roots went back to the pack (panics' core roots native 260 to 243).
+
+What changed (Decision 600-14 (C), the coordinator's, (A) dropped): `closure-callee?` decides whether the closure enters a callee.
+A callee with a native body that is not `mono/mir-available?` is not entered: the call stays external, std's symbol, as rustc's
+partitioning has it, and the plan writes one `upstream-call DEF (..)` line per such def. Entered as before: a MIR-available
+callee; a native one the record has an instance of (rustc codegened it in the sample; mir-available? reads the attributes and
+misses core's MIR cost rule); a native one whose kind mono does not know. A callee without a native body is decided as before.
+pack-compare is unchanged.
+
+Checked: `bin/rust-front pack-compare-test` passes (187 cases), with nine new ones: panic_fmt, Formatter::debug_list and
+handle_error with native bodies not entered; the controls entered (a generic callee, an `#[inline(always)]` one, a non-inline one
+the record has an instance of, a closure, a native callee of an unknown kind); without a native body as before. The cases run
+mono's own mir-available? and cross-crate-inlinable? over the attributes, kinds and generics given by with-redefs.
+
+Measured: `rsi-build --native-lib panics threads vectors` (.tmp/h/rb-c, 2 h 26 min, 5.4 GB peak) against rb-lib (12-03, at
+b216ebaad, before 57233c668's pack-compare fix, so the "differs" class moved for that reason too), the same lib-unit exports:
+
+- refusal lines "no record's instance to judge": panics 155 to 0, threads 807 to 19, vectors 709 to 8 (1,671 to 27);
+- census rows of that reason: 22 to 0, 110 to 7, 91 to 8 (223 to 15); all census rows of the three: 678 to 472;
+- refused (sample, def) pairs: 58 to 3;
+- core roots native: panics 243 to 260 (rb-core's 260), threads 1,270 to 1,345, vectors 944 to 1,018; from the pack 150 to 109,
+  1,658 to 1,481, 768 to 612; alloc roots native 63 to 67, 405 to 418, 123 to 131; std's 10 to 11, 59 to 73, 27 to 27;
+- upstream-call defs: panics 23, threads 40, vectors 39;
+- the run: `bin/rsi check --front own --corpus samples` over the three on rb-c's units (RSI_FRONT_DIR), pass 3 of 3, as rb-lib's
+  run passed 6 of 6.
+
+Left (the three pairs): `core::num::{impl#11}::unchecked_sub` in threads and vectors (monomorphic, `#[inline(always)]`,
+MIR-available, so entered; the samples' records have no instance because rustc inlines it in the MIR of `slice::Iter::next`; that
+is C6-4's AlwaysInliner, not C2's judge), and the one generic one, threads' `core::panicking::assert_failed` at
+[Option<usize>, Option<usize>] (ExactSizeIterator::len's assert_eq!, 4 census rows). It is `#[inline(never)]`, and std's IR
+exports core's instance (`_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_` in rb-c's
+upstream-defs.txt), so rustc calls core's (upstream_monomorphization, which mono/upstream-symbol computes). It needs no
+re-record if the closure applies the same rule to a callee whose instance an upstream crate exports; that is for the host to
+decide. `panic_display::<&str>` (the VM's no-record-instances.tsv at 600e-47) is no longer reached: its caller
+core::option::expect_failed is now an upstream call.
+
+Alternatives considered: (A) judging per def against a def-level body: no such body exists in any pack. (B) recording with
+rsdump the instances the samples' builds reach: not needed for the upstream-only callees, which rustc never instantiates in the
+sample; it stays open only for a generic callee that neither the record nor an upstream crate has. Recording def-level
+optimized MIR of std's crates: a new pack for bodies that rustc's partitioning keeps out of the sample anyway. Per instance
+only, as before: these bodies would stay the pack's whatever the VM fixes.
+
+## 2026-12-04 — Rust C2: an upstream crate's exported generic instance stays its symbol (600-14 (C) extended, the main host)
+
+The one generic refusal (C) left in threads.rs was `core::panicking::assert_failed` at [Option<usize>, Option<usize>]
+(ExactSizeIterator::len's assert_eq!, 4 census rows). It is `#[inline(never)]`, and std's IR exports core's instance
+(`_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_`), so rustc calls that symbol
+(Instance::upstream_monomorphization, which mono/upstream-symbol already computes for the program's facts) and the record holds no
+instance of it. The coordinator's decision: the same principle as (C), rustc's partitioning, extended.
+
+What changed (arbace/rust/front/build_run.ae): `*upstream-of*`, bound in native-run (`upstream-of-fn`: mono/upstream-symbol within
+mono's bindings of the program's crate, memoized; `RF_UPSTREAM_CALLS=0` unbinds it), gives the upstream symbol of a callee's
+instance. `closure-callee?` takes it: a callee whose instance an upstream crate exports is not entered, native body or not, unless
+the record has an instance of the def (rustc codegened it in the program). Its `upstream-call DEF ARGS (rustc's
+upstream_monomorphization: SYMBOL ...)` line names the symbol. The plan's self-check, `upstream-check: N of the record's M instances
+with generic arguments an upstream crate exports (must be 0)`, runs mono's rule over the program's own record instances.
+
+Self-checks: (1) in the run, threads: 0 of the record's 1,938 instances with generic arguments resolve upstream. (2) Over the 73
+records of rust-front-rsi, data only (.tmp/h/upcheck/upcheck.py in the worktree, scratch: each record Item instance of a generic
+library def with its symbol's instantiating crate replaced by core's, alloc's or std's root, as v0 writes it, a backref when the root
+occurs in the symbol, held to the std IR's exported defines): 1,387 of 9,095 such instances have an exported twin, all of
+`#[inline]` or plain generics (NonNull::cast, Arguments::new_display, ...), which upstream_monomorphization does not share without
+share-generics; none is `#[inline(never)]`, the rule's condition (a name check against rust-src's `#[inline(never)]` functions,
+whose two hits by name, Layout::new and Arguments::new, are `#[inline]`). With every std IR crate as upstream the same check finds
+driftsort_main and quicksort at String, `#[inline(never)]`, exported by the `test` crate, which is no upstream crate of a sample
+(std-crates-rsi.edn: core, alloc, std), and mono/upstream-symbol looks only at those. So no def needs leaving entered.
+
+Checked: pack-compare-test passes (191 cases), four new: assert_failed at those arguments exported by core, with and without a
+native body, not entered; the controls entered: a generic `#[inline(never)]` callee without an upstream export, and an exported
+instance whose def the record has an instance of.
+
+Measured: `rsi-build --native-lib threads` (.tmp/h/rb-c2) against rb-c (C alone, same exports): assert_failed's census rows 4 to 0;
+"no record's instance to judge" refusals 19 to 3 (only core::num::{impl#11}::unchecked_sub's, rustc's MIR inliner's: the Mac's
+line, an inliner gap); census rows 363 to 359; core roots native 1,345 to 1,349, from the pack 1,481 to 1,473; the one upstream
+instance call in threads is assert_failed's. The run: `bin/rsi check --front own` over threads on rb-c2's units, pass 1 of 1.
+
+Alternatives considered: (B) re-recording rsdump's instance_mir at those arguments: rustc never instantiates them in the sample, so
+a recorded instance would be a body the program does not have. Leaving the def entered and refused: the pack's body for an instance
+rustc links from core.
+
+## 2026-12-04 — Rust (d): a fn pointer's safety and ABI in the structural types, the Rust packs re-recorded (queue 600-14 (d), the main host)
+
+The VM's finding 42e (d): std::panicking::catch_unwind's fn-pointer local is `fn(*mut Data<..>)` in our export where rustc's MIR
+has `unsafe fn(..)`. std's export reads core::intrinsics::catch_unwind's signature from the pack rust-front-std's std-iface.edn, and
+tools/rsdump's structural type `(fnptr [INS] OUT)` carried neither safety nor ABI (core_check.ae's ty->sty the same shape).
+
+What changed:
+- tools/rsdump/front.rs: `sty` writes an unsafe or non-Rust-ABI fn pointer as `(fnptr [INS] OUT {:safety :unsafe :abi "C"})`
+  (the keys present only when they apply; a safe Rust-ABI pointer as before).
+- arbace/rust/front/collect.ae's sty->ty and core_check.ae's ty->sty: the VM's draft, doc/rust/fnptr-safety-draft.patch on the mac
+  branch 600e-47 (1edbfcb77), applied as it is: the reader takes the map into `[:fnptr {..}]`, the writer writes it back.
+- The helper rebuilt (`bin/repr-rust helper`, rustc 1.99.1's pin). Its hash is in every Rust pack's key, so all six were re-recorded
+  by hand on the pinned rustc (`bin/rust-front records make std built captures mono rsi`, `core-oracle`, `core-records make`;
+  .tmp/h/rerecord.sh in the worktree, with a 28 GB disk floor before each, which held core-oracle once at 23 GB until the
+  coordinator freed room).
+- test/rust/front/std-iface.sha256 moved to b68cd9d2.. (RFP26 (a)): std-iface.edn differs from the old in 6 lines, 15 fn pointers
+  gaining `{:safety :unsafe}`, catch_unwind's two `try_fn` and `catch_fn` among them; no non-Rust ABI pointer in std's interface.
+  std-names.edn is unchanged.
+
+The packs: rust-front-std fe98fc34.. (was 5116eb09..), the only one whose bytes changed. rust-front-built ab3d8d34..,
+rust-front-captures 19e9947c.., rust-front-mono b44d85ab.., rust-front-rsi 4159566a.. and rust-core-built b2ac8230.. are byte for
+byte the old packs; their manifests' keys moved with the helper. Since the rsi records are the same bytes, the upstream self-check
+over the 73 records (the entry above) holds as it was.
+
+Checked: `bin/rust-front pack-compare-test` passes (195 cases), four new: an unsafe fn pointer's sty, and an unsafe extern "C" one,
+read by sty->ty and written back by ty->sty unchanged; the control, a safe Rust-ABI pointer, without the map; the unsafe one printed
+`unsafe fn(*mut u8)`. `rind-test` passes on the new std pack; `core-essential` passes on the new rust-core-built pin (566 equal,
+the known summary, its control differs); `type-id-check` 10 of 10 on the new rsi pin.
+
+Not yet measured: the 42e row itself. It needs std's export and the native interfaces made again from the new std-iface.edn (the
+VM's lines). Effect on the Rust independence score's inputs: none until then. C2 is still counted from the rsi pack, unchanged,
+and C6 (std's IR) is untouched.
+
+Alternatives considered: recording the safety in mirdata.rs's MIR types too (the records' `(fnptr)` there): the records already
+print the pointer's type text, and nothing read from them needs the structural form.
+
+## 2026-12-05 — Rust C2: the closure follows the mono-reachable blocks; (C'')'s upstream-export rule not adopted (queue 600-14, the main host)
+
+The VM's note 61ccd9112 (queue 600): with 600c's b2903adc7 (an `#[inline(always)]` callee without a record's instance entered
+unjudged), threads' last three "no record's instance" refusals were usize's `unchecked_sub`'s callee
+`core::num::{impl#11}::unchecked_sub::precondition_check`, non-generic `#[inline]`, whose symbol std's IR defines
+(`_RNvNvMs9_..unchecked_sub18precondition_checkB9_`). The proposal: extend (C) so a non-generic callee an upstream crate exports
+stays an external call to that symbol.
+
+Why 600c's scratch extension of mono/upstream-symbol never took effect: build_run's upstream-of-fn asks upstream-symbol only
+when the instance has arguments (`(seq args)`), so a non-generic callee never reached it.
+
+The rule tried and set aside (kept in the worktree, .tmp/h/build_run.cpp-attempt.ae): `upstream-export`, the v0 symbol with the
+defining crate as the instantiating one, external when std's IR defines it. In a threads probe (rb-c4) it cleared
+precondition_check, but its in-run self-check failed: 68 of the record's 277 instances of non-generic library functions have such
+an exported twin and were codegened in the program all the same (core::fmt::Arguments::from_str, Thread::unpark,
+ub_checks::check_language_ub...). std's IR is built at -O0, where an `#[inline]` function is GloballyShared with conflicts in its
+own crate: its definition in std's IR is no reachable_non_generic (cross_crate_inlinable excludes it), so rustc's
+should_codegen_locally makes a copy. The records agree: collections and strings hold unchecked_sub's precondition_check as their
+own copies (`..precondition_checkCs.._11collections`). An earlier data self-check over the 73 records (0 of 22,747) compared the
+records' own symbols, which carry the program's crate, and so proved nothing; corrected here.
+
+What rustc does in threads: rustc's IR of `<slice::Iter<'a, T> as Iterator>::next` (rust-ir-samples' vectors, the same code) has
+the `if T::IS_ZST` arm, the only caller of unchecked_sub, as `unreachable` blocks with no predecessors: for a sized T,
+try_const_mono_switchint rules the arm out and the collector (collect_items_of_instance over traversal::mono_reachable) collects
+nothing in it. So neither unchecked_sub nor its precondition_check is collected, which is why no record holds one.
+
+What changed (arbace/rust/front/build_run.ae): `mono-reachable-blocks`, a body's blocks codegen's `rpo` reaches with its mono
+reachability (const-switch-bits: a switch on a constant at the instance, UbChecks, a constant assigned by the block's last
+statement); native-core-plan's closure follows the calls of those blocks alone (and the queue 498 precondition_check refusal looks at
+them alone), and names each callee left out with a `mono-unreachable D (N calls ...)` line.
+
+Measured, threads alone (rsi-build --native-lib, .tmp/h/rb-c5 against rb-c2 at 1b86bc938; the VM's b2903adc7 not applied):
+"no record's instance" refusals 3 to 0, census rows with that reason 3 to 0 (all census rows 359, unchanged); the three
+slice::Iter::next roots now reach their compare and differ from the record's instance (blocks 15 against 7): the census's
+"differs" 75 to 78, the next gap. Core roots native 1,349, from the pack 1,473, as before. 11 callees mono-unreachable (unchecked_sub
+3 calls, wrapping_sub, Vec::len, without_provenance...). upstream-check 0 of 1,938.
+
+Checked: pack-compare-test passes (198), three new: IS_ZST false at the instance leaves the ZST arm's call out, IS_ZST true the
+other arm alone, and the control, a switch on a local no constant assigns, every arm.
+
+The threads run passes (`bin/rsi check --front own` on rb-c5, 1 of 1).
+
+So 600c's b2903adc7 (inline-always entered unjudged) is not needed for threads: the callee is not reached. Whether it is needed
+elsewhere is the VM's to judge.

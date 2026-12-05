@@ -933,8 +933,21 @@ case ${1:-} in
     # core-export --rsi`'s file where equal to rustc's built MIR (RF_CORE_NATIVE; build-run's native-core-plan), the record's the fallback
     # queue 443: with alloc's and std's bodies from `bin/rust-front lib-export --rsi alloc|std` beside core's where made (each
     # instance judged against the record's at the run: pack-compare, the record's the fallback)
-    if [ "${1:-}" = --native-core ]; then shift; export RF_CORE_NATIVE=$work/core/native-core-rsi.edn
-      [ -s "$RF_CORE_NATIVE" ] || { echo "rsi-build: no $RF_CORE_NATIVE (bin/rust-front core-export --rsi)"; exit 1; }
+    # queue 600 (rust-host-pack, the switch from the pack, 600-7's third part): --native-lib takes, beside --native-core's
+    # exports where made, lib-unit's exports (LIB_UNIT_DIR, else .tmp/rust-front/lib-unit: native-CRATE-items.edn, C6 L2's
+    # bodies, every crate of std's closure), lib-unit's body winning for a def both hold; each instance is still judged at the
+    # run against the record's (pack-compare, alloc's, std's and the other crates' :judge :instance; core's export equal to
+    # rustc's built MIR as before), the record's body kept where it differs, so C2 falls row by row as the slices land
+    native_lib=
+    if [ "${1:-}" = --native-lib ]; then shift; native_lib=1
+      lu=${LIB_UNIT_DIR:-$work/lib-unit}
+      ls "$lu"/native-*-items.edn > /dev/null 2>&1 || { echo "rsi-build: --native-lib: no $lu/native-*-items.edn (bin/rust-front lib-unit export CRATE)"; exit 1; }
+      export RF_CORE_NATIVE=$work/core/native-core-rsi.edn
+      set -- --native-core-lib "$@"
+    fi
+    if [ "${1:-}" = --native-core ] || [ "${1:-}" = --native-core-lib ]; then
+      [ "$1" = --native-core ] && { [ -s "$work/core/native-core-rsi.edn" ] || { echo "rsi-build: no $work/core/native-core-rsi.edn (bin/rust-front core-export --rsi)"; exit 1; }; }
+      shift; export RF_CORE_NATIVE=$work/core/native-core-rsi.edn
       # queue 448: core's defs outside rust-core-built's modules (core-export --rsi-outside), judged at the instance
       [ -s "$work/core/native-core-rsi-outside.edn" ] && RF_CORE_NATIVE=$RF_CORE_NATIVE:$work/core/native-core-rsi-outside.edn
       for c in alloc std; do [ -s "$work/$c/native-$c-rsi.edn" ] && RF_CORE_NATIVE=$RF_CORE_NATIVE:$work/$c/native-$c-rsi.edn; done
@@ -942,6 +955,13 @@ case ${1:-} in
       # them; the run logs them `ctfe wanted DEF`), exported by `bin/rust-front lib-export --keys KEYS std
       # .tmp/rust-front/std/native-std-ctfe.edn` (KEYS: their keys, body-key's)
       for c in alloc std; do [ -s "$work/$c/native-$c-ctfe.edn" ] && RF_CORE_NATIVE=$RF_CORE_NATIVE:$work/$c/native-$c-ctfe.edn; done
+      # (--native-lib: lib-unit's exports last, so that native-core-map's later file wins for a def; core's first)
+      if [ -n "$native_lib" ]; then
+        for f in "$lu/native-core-items.edn" $(ls "$lu"/native-*-items.edn | grep -v '/native-core-items.edn$'); do
+          [ -s "$f" ] && RF_CORE_NATIVE=$RF_CORE_NATIVE:$f
+        done
+        echo "rsi-build: --native-lib: $(tr ':' '\n' <<< "$RF_CORE_NATIVE" | grep -c .) export files, lib-unit's from $lu" >&2
+      fi
     else
       # queue 600g (slice 25g): under the plain configuration the same const fns for the CTFE alone (RF_CTFE_NATIVE: no instance
       # takes them), so a program's own constants evaluate (threads.rs' `const LOCAL: LocalKey<..>` by LocalKey::new, its
@@ -1089,6 +1109,8 @@ case ${1:-} in
                "callees judged: $(grep "^pack-compare-$c-callee " "$l" | cut -d' ' -f2 | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')"
         done
         grep -m1 '^pack-compare control-instance' "$l" | sed "s/^pack-compare /rsi-build: $n: /"
+        # queue 600 (rust-host-pack): RF_NATIVE_CONTROL=1's perturbed roots, every one of which must differ
+        [ -n "${RF_NATIVE_CONTROL:-}" ] && echo "rsi-build: $n: native control (perturbed roots): differ $(grep -c '^native-control differs' "$l"), PASSED (a bug) $(grep -c '^native-control PASSED' "$l")"
         # queue 448: core's instance-judged roots (core-export --rsi-outside), the roots collected through the record's library
         # bodies, the bodies built natively and those codegen refused (the record's body of the symbol taken: codegen-fallback)
         echo "rsi-build: $n: core judged at the instance: $(grep '^pack-compare-core ' "$l" | cut -d' ' -f2 | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')" \
@@ -1100,6 +1122,18 @@ case ${1:-} in
         u=$(grep -E '^record(-kept)? .*an unevaluated constant of a local def id' "$l" | sed -E 's/^record(-kept)? ([^(]*) \(.*/\2/' | LC_ALL=C sort -u | paste -sd';' -)
         echo "rsi-build: $n: refused at plan time (an unevaluated constant of a def id): $(grep -c -E '^record(-kept)? .*an unevaluated constant of a local def id' "$l")${u:+: $u}"
       done
+    fi
+    # queue 600 (rust-host-pack, the switch's census, 600-7): each program's library bodies left the pack's (C2's rows), by
+    # program, crate, name and why (the plan's refusal: no export holds the def, the instance differs from the record's, ...),
+    # into WORK/c2-census.tsv: the defs no export holds are key proposals for lib-unit's lists, the instances that differ rows
+    # for the VM's claims file
+    if [ -n "${RF_CORE_NATIVE:-}" ]; then
+      for id in "${ids[@]}"; do n=$(rfr_name "$id"); l=$rw/$n/build-run.log; [ -f "$l" ] || continue
+        grep -E "^record .* \(([a-z0-9_]+)'s body: " "$l" | sed -E "s/^record (.*) \(([a-z0-9_]+)'s body: (.*)\)$/$n\t\2\t\1\t\3/"
+      done > "$rw/c2-census.tsv"
+      echo "rsi-build: c2 census: $(wc -l < "$rw/c2-census.tsv") library bodies from the pack ($rw/c2-census.tsv): $(cut -f4 "$rw/c2-census.tsv" |
+        sed -E 's/^no native body of .*/no export holds the def/; s/^(.*) differs from the record.s instance.*/differs from the record'"'"'s instance/; s/^differs from the record.s instance.*/differs from the record'"'"'s instance/' |
+        cut -c1-60 | LC_ALL=C sort | uniq -c | sort -rn | head -8 | awk '{c=$1; $1=""; printf "%s%s %d", (n++ ? "; " : ""), substr($0, 2), c}')"
     fi
     echo "rsi-build: $own of ${#ids[@]} programs from Arbace's MIR (the rest from rustc's IR packs); stub calls: $(wc -l < "$stubs/stubs.log"); $skipped skipped (no record in the pack)" ;;
   rsi-native)
