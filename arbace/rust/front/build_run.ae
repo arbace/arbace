@@ -859,6 +859,39 @@
   [ours rec facts abort?]
   (binding [*trace-body* (:name ours)] (runtime-body* ours rec facts abort?)))
 
+(defn drop-place-ty
+  "C6-4 (a): the type of a drop's place P in a body of LOCALS as runtime-body writes its glue (drop_glue::<T>): a plain local's, a
+  field's (its projection's :tc), a reference's or raw pointer's pointee and each projection in turn; nil when it cannot tell
+  (queue 600e, board 600e-17: one function, which the plan's *drop-glue-at-run?* asks too)"
+  [locals p]
+  (let [lp (last p)]
+    (cond (= 2 (count p)) (:tc (meta (:ty (nth locals (second p) nil))))
+          ;; queue 566 (C6 L1): a field's place (`(_8 as Some).0` in an unwind path's drop of a moved-from
+          ;; Option's payload, get_backtrace_style's OsString): the field's type, its projection's
+          (and (seq? lp) (= 'field (first lp))) (:tc (meta (nth lp 2 nil)))
+          ;; queue 572 (C6 L3): a drop of a reference's pointee (`*path = p.to_string()`'s replace, addr2line's
+          ;; path_push: ElaborateDrops leaves an untracked place's drop unconditional): the reference's pointee
+          ;; type (gated on the backtrace crates by 572, ungated by queue 581, 572-1 (a))
+          (and (= 3 (count p)) (= '(deref) lp))
+          (let [lt (:tc (meta (:ty (nth locals (second p) nil))))]
+            ;; (queue 600g: and a raw pointer's, the drop shim's slice loop's `*_ptr` element, which
+            ;; this arm took before the projections' below: [Box<dyn FnOnce()>]'s elements undropped)
+            (case (first lt) :ref (nth lt 3 nil) :ptr (nth lt 2 nil) nil))
+          ;; queue 600 (C6): a drop shim's places, through each projection: a raw pointer's pointee
+          ;; (Box<[T]>'s interior drop of `*mut [T]`, a slice loop's `*_ptr` element) and an index's
+          ;; element (drop glue's `(*_1)[i]`)
+          :else
+          (reduce (fn [t e]
+                    (when t
+                      (case (when (seq? e) (name (first e)))
+                        "deref" (case (first t) :ref (nth t 3 nil) :ptr (nth t 2 nil) nil)
+                        "field" (:tc (meta (nth e 2 nil)))
+                        "downcast" t
+                        ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
+                        nil)))
+                  (:tc (meta (:ty (nth locals (second p) nil))))
+                  (drop 2 p)))))
+
 (defn- runtime-body* [ours rec facts abort?]
   (let [static-data (atom [])
         vt-fn (atom (fn [_ _] nil))   ; RF16: a promoted constant's casts' vtables (set below)
@@ -1129,34 +1162,7 @@
                  ;; C6-4 (a): the drop's glue, drop_glue::<T> of the dropped local's type when it needs drop (facts' :drop-glue,
                  ;; mono's drop-glue-symbol); none (nil) codegen reads as no drop at all: a plain branch
                  drop (let [[_ p target u r d pd] t
-                            lp (when (seq? p) (last p))
-                            ty (when (and (:drop-glue facts) (seq? p))
-                                 (cond (= 2 (count p)) (:tc (meta (:ty (nth (:locals ours) (second p) nil))))
-                                       ;; queue 566 (C6 L1): a field's place (`(_8 as Some).0` in an unwind path's drop of a moved-from
-                                       ;; Option's payload, get_backtrace_style's OsString): the field's type, its projection's
-                                       (and (seq? lp) (= 'field (first lp))) (:tc (meta (nth lp 2 nil)))
-                                       ;; queue 572 (C6 L3): a drop of a reference's pointee (`*path = p.to_string()`'s replace, addr2line's
-                                       ;; path_push: ElaborateDrops leaves an untracked place's drop unconditional): the reference's pointee
-                                       ;; type (gated on the backtrace crates by 572, ungated by queue 581, 572-1 (a))
-                                       (and (= 3 (count p)) (= '(deref) lp))
-                                       (let [lt (:tc (meta (:ty (nth (:locals ours) (second p) nil))))]
-                                         ;; (queue 600g: and a raw pointer's, the drop shim's slice loop's `*_ptr` element, which
-                                         ;; this arm took before the projections' below: [Box<dyn FnOnce()>]'s elements undropped)
-                                         (case (first lt) :ref (nth lt 3 nil) :ptr (nth lt 2 nil) nil))
-                                       ;; queue 600 (C6): a drop shim's places, through each projection: a raw pointer's pointee
-                                       ;; (Box<[T]>'s interior drop of `*mut [T]`, a slice loop's `*_ptr` element) and an index's
-                                       ;; element (drop glue's `(*_1)[i]`)
-                                       :else
-                                       (reduce (fn [t e]
-                                                 (when t
-                                                   (case (when (seq? e) (name (first e)))
-                                                     "deref" (case (first t) :ref (nth t 3 nil) :ptr (nth t 2 nil) nil)
-                                                     "field" (:tc (meta (nth e 2 nil)))
-                                                     "downcast" t
-                                                     ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
-                                                     nil)))
-                                               (:tc (meta (:ty (nth (:locals ours) (second p) nil))))
-                                               (drop 2 p))))
+                            ty (when (and (:drop-glue facts) (seq? p)) (drop-place-ty (:locals ours) p))
                             g (when ty (try (if (= "1" (System/getenv "RF_DROP_GLUE_TRACE"))
                                               ;; C1: what the glue's needs_drop assumed without knowing, printed
                                               (binding [build/*needs-drop-unknown* (atom [])]
@@ -3395,11 +3401,31 @@
   []
   (not= "0" (System/getenv "RF_DROP_GLUE")))
 
+(def ^:dynamic *drop-glue-body*
+  "queue 600e (board 600e-17): our body whose drops *drop-glue-at-run?* is asked about (drop-glue-missing's OURS, a core-judged
+  callee's instance), nil when not known"
+  nil)
+
+(defn- place-shape
+  "A place form's local and projections without their types (`(place 1 (deref) (field 1 (ty ..)))` -> [1 [deref] [field 1]]): ours
+  and the record's, whose type forms differ (the record's ADTs by DefId), matched by it"
+  [p]
+  (into [(second p)] (for [e (drop 2 p)] (if (seq? e) (into [(first e)] (remove #(and (seq? %) (= 'ty (first %))) (rest e))) e))))
+
 (def ^:dynamic *drop-glue-at-run?*
   "queue 498 (493-1 (b)): whether the run's runtime-body writes a drop of place P with its glue (drop_glue::<T>), a function of
-  the place form: rust-c6-1120's C6-4 (a) writes it for a plain local's drop alone (by default since queue 600 H1; RF_DROP_GLUE=0:
-  every drop of a native body a plain branch, nothing dropped)"
-  (fn [p] (and (drop-glue-on?) (seq? p) (= 2 (count p)))))
+  the place form: rust-c6-1120's C6-4 (a) writes it for a plain local's drop (by default since queue 600 H1; RF_DROP_GLUE=0:
+  every drop of a native body a plain branch, nothing dropped); queue 600e (board 600e-17): and for a projected place whose type
+  runtime-body derives (drop-place-ty) in *drop-glue-body*'s drop of the same place: Adapter::write_str's `self.error = Err(e)`,
+  the drop of `(*_1).1`, Result<(), io::Error>, its field's type"
+  (fn [p] (and (drop-glue-on?) (seq? p)
+               (or (= 2 (count p))
+                   (when-let [b *drop-glue-body*]
+                     (let [k (place-shape p)]
+                       (some (fn [blk] (let [t (:term blk)]
+                                         (when (and (seq? t) (= 'drop (first t)) (seq? (second t)) (= k (place-shape (second t))))
+                                           (some? (try (drop-place-ty (:locals b) (second t)) (catch Throwable _ nil))))))
+                             (:blocks b))))))))
 
 (defn- glue-of [t] (let [g (nth t 6 nil)] (when (and (seq? g) (= 'glue (first g))) g)))
 
@@ -3412,7 +3438,7 @@
         rg (filter glue-of (drops rec))]
     (when (seq rg)
       (let [og (count (filter glue-of (drops ours)))
-            miss (remove #(*drop-glue-at-run?* (second %)) rg)]
+            miss (binding [*drop-glue-body* ours] (doall (remove #(*drop-glue-at-run?* (second %)) rg)))]
         (when (and (seq miss) (< og (count rg)))
           (let [t (first miss)]
             (str "the record's drop of " (pr-str (second t)) " runs drop glue " (:symbol (second (glue-of t)))
@@ -3610,7 +3636,8 @@
                           ;; on rust-c6-1120's drop glue (a place whose type is not known is refused too)
                           _ (when (and *drop-needs?* (seq seen) (not= :instance (:judge e)))
                               (doseq [blk (:blocks (:body inst)) :let [t (:term blk)]
-                                      :when (and (seq? t) (= 'drop (first t)) (nil? (glue-of t)) (not (*drop-glue-at-run?* (second t))))]
+                                      :when (and (seq? t) (= 'drop (first t)) (nil? (glue-of t))
+                                                 (not (binding [*drop-glue-body* (:body inst)] (*drop-glue-at-run?* (second t)))))]
                                 (let [p (second t)
                                       ty (try (if (= 2 (count p))
                                                 (:tc (meta (:ty (nth (:locals (:body inst)) (second p)))))
