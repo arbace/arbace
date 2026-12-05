@@ -33546,3 +33546,14 @@ elsewhere is the VM's to judge.
 - The second build (the checkout's shipped build again first: arbace/j2g moved the compiled namespaces' key) is queued
   under the big lock (`HEAVY_MEM_GIB=28`; `.tmp/a32/beans2.sh` in the worktree, which starts only if admitted before
   15:30 UTC so that it ends before the night's 19:00), behind a 32 GiB job; the sample stays pending until it passes.
+
+## 2026-12-05: A32's sample beans, the second build: two more Go names (branch `g4-a30-1205`)
+
+- The second build (admitted 15:07 UTC, 2 h 6 min with the checkout's shipped build first, peak 24.3 GiB) stopped at j2g's
+  write again, on two names `test/j2g/gonames.ae` does not see: `java.awt.Image` beside jrt's hand-written Go var `Image`
+  (go/arbace/jrt/image.ae, `Compiler$Image`'s hooks), and two cut classes (outside the set, declared from the platform),
+  `java.awt.im.InputContext` and `sun.awt.im.InputContext`, one `InputContext_class` in `j2g_cut.go`. Renamed:
+  `Awt_Image`, `Awt_Im_InputContext`. gonames: the shipped, javac's and the sample's worlds 0 as before. Not built again
+  today (the change moves the compiled namespaces' key: a third 2-hour build, past the night's 19:00): the sample stays
+  pending. gonames' blind spots, for a later item: jrt's hand-written Go identifiers (not only the manifest's classes)
+  and the cut classes of the outside declarations.
