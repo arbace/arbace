@@ -3176,6 +3176,12 @@
                                   (if (str/starts-with? t "const <static(")
                                     (list 'const t (norm (nth x 2 nil)) '(static))
                                     (apply list 'const t (map norm (drop 2 x)))))
+                                ;; (queue 600e (census vectors): a named library constant whose whole value has a pointer, ours left
+                                ;; unevaluated and marked :whole by the plan (the run's codegen evaluates it, :const-whole), the
+                                ;; record's its pointer `(ptr allocN 0 8)`: compared by the constant's text and type)
+                                (and (seq? x) (= 'const (first x)) (string? (second x))
+                                     (let [v (nth x 3 nil)] (and (seq? v) (or (and (= 'unevaluated (first v)) (:whole (meta v))) (= 'ptr (first v))))))
+                                (list 'const (second x) (norm (nth x 2 nil)) 'whole)
                                 (seq? x) (apply list (map norm x))
                                 (vector? x) (mapv norm x)
                                 (map? x) (into {} (for [[k v] x] [k (norm v)]))
@@ -3419,6 +3425,12 @@
   nil elsewhere (such a body stays the record's)"
   nil)
 
+(def ^:dynamic *const-whole-ok?*
+  "queue 600e (census vectors): within a run's plan, whether a library constant D (its def path) evaluates whole (eval-const-whole:
+  its value's pointers too, io::Error::WRITE_ALL_EOF's to its static SimpleMessage), as the run's codegen will (:const-whole); nil
+  elsewhere"
+  nil)
+
 (def ^:dynamic *drop-needs?*
   "queue 498 (493-1 (b)): within a run, whether a concrete type needs drop (mono's needs_drop), nil elsewhere"
   nil)
@@ -3530,6 +3542,19 @@
                     (contains? seen [def args]) []
                     :else
                     (let [inst (core-instance e args)
+                          ;; queue 600e (census vectors): a library constant left unevaluated whose whole value the run's codegen
+                          ;; evaluates (*const-whole-ok?*: io::Error::WRITE_ALL_EOF in io::Write::write_all, a pointer to its static
+                          ;; SimpleMessage) marked :whole, which pack-compare compares with the record's pointer value by its text
+                          inst (if *const-whole-ok?*
+                                 (update inst :body
+                                         (fn [b] (walk-meta (fn [x] (let [v (when (and (seq? x) (= 'const (first x))) (nth x 3 nil))
+                                                                          [d as] (:nc (meta v))]
+                                                                      (if (and (seq? v) (= 'unevaluated (first v)) (nil? (nth v 3 nil)) (string? d) (empty? as)
+                                                                               (not (str/includes? d "{constant#")) (*const-whole-ok?* d))
+                                                                        (with-meta (apply list (concat (take 3 x) [(vary-meta v assoc :whole true)] (drop 4 x))) (meta x))
+                                                                        x)))
+                                                            b)))
+                                 inst)
                           ;; queue 600 (rust-host-pack, the switch's negative control): RF_NATIVE_CONTROL=1 perturbs each native
                           ;; instance's arithmetic (Add <-> Sub, as the run control does a program's), so that a perturbed root
                           ;; the judge finds equal to the record's is a bug (`native-control` lines)
@@ -3912,6 +3937,17 @@
                     core-plan (when (and (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
                                (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                          *drop-glue-ok?* (drop-glue-ok-fn n rec-bodies)
+                                         ;; (queue 600e: a library constant's whole value, tried as the run's codegen evaluates it)
+                                         *const-whole-ok?* (let [memo (atom {})]
+                                                             (fn [d]
+                                                               (if (contains? @memo d)
+                                                                 (get @memo d)
+                                                                 (let [ok (some? (try (binding [*data-alloc* (fn [_] "allocW") *fn-alloc* (fn [_] "allocW")]
+                                                                                        (eval-const-whole d (fn [tyf vidx fields] (variant-bytes (mono/type-layout-form n tyf) vidx fields))
+                                                                                                          (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))
+                                                                                      (catch Throwable _ nil)))]
+                                                                   (swap! memo assoc d ok)
+                                                                   ok))))
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))
                                          *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
@@ -4155,6 +4191,16 @@
                         ;; its built body (construct_const's) interpreted by eval-promoted, a scalar's bytes its (scalar BITS SIZE)
                         ;; (queue 600e, board 600e-6: lib-const, local-const and then a library constant by its :nc path)
                         :local-const lib-const
+                        ;; (queue 600e (census vectors): a library constant's whole value, pointers too, as lib-unit's facts give it:
+                        ;; io::Error::WRITE_ALL_EOF in io::Write::write_all, fix-uneval's allocation of it)
+                        :const-whole (fn [_ _ v]
+                                       (let [[d as] (:nc (meta v)) d (if (string? d) d (:inline-def (meta v)))]
+                                         (when (and (string? d) (empty? as))
+                                           (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
+                                                     *normalize-ty* (fn [t] (mono/normalize-ty n t))
+                                                     *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                                     *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
+                                             (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t))))))))
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
