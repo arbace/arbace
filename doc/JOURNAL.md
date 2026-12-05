@@ -28357,3 +28357,65 @@ three, which 600r leaves as they were), so `--record` refuses to write; the run'
 the six extras counts and nothing else. Why: 600r's answer (reports/600.md, "600r: the host's two regressions answered", 1)
 asked for the host's re-record once the facts were equal; extras are the native pass's facts the helper's interface does not
 write, not a mismatch. Nothing else recorded (alloc-iface's known summary untouched).
+
+## 2026-12-05 — Rust: an array length's unevaluated constant kept in the helper's structural types, the Rust packs re-recorded (queue 600g const-len-text, the main host)
+
+The VM's request (tasks/600-rust-l2-whole-closure.md at 5a1dc29dd, "To the host (2026-12-05 10:15 UTC)", const-len-text, board 15): the row
+std::hash::Hasher::write_u32 calls u32::to_ne_bytes, and rustc prints that callee's FnDef by its fn_sig, which keeps the signature's
+anonymous constant unevaluated (`fn(u32) -> [u8; core::::num::{impl#8}::to_ne_bytes::{constant#0}] {..}`). tools/rsdump's std-iface
+wrote the length evaluated (`(array (prim "u8") "4")`, RF9b), so the constant's text never reached Arbace. The consumer side is the
+VM's 600g-c15 b8bc0abdd (collect.ae's sty->ty reads a fourth element only under `*sig-const-text*`, bound by print-ty's `:fndef` arm),
+a no-op until this re-record.
+
+What changed:
+- tools/rsdump/front.rs, `sty`, the `ty::Array` arm's evaluated case: when the length evaluates and is an unevaluated constant, the
+  output is `(array T "VALUE" "TEXT")`, TEXT the constant's `to_string()`; every other case as before. The VM's draft named
+  `ConstKind::Unevaluated`; in rustc 1.99.1 that variant is `ConstKind::Alias(IsRigid, AliasConst)` (rustc_type_ir const_kind.rs:
+  "an unnormalized const item such as an anon const or assoc const or free const item"), so the arm matches `ty::ConstKind::Alias(..)`.
+- The helper rebuilt on the pinned rustc (`bin/repr-rust helper`, rustc 1.99.1, librustc_driver-61690d3e4c729118). (The packs were
+  made twice: a first time, then again after a fix to the new arm's comment, which quoted the text as `core::num::..`; the helper's
+  digest is the sources', so the comment moved every key. Both times the same bytes.)
+- std-iface.edn (test/rust/front/std-iface.sha256): b68cd9d2.. -> 6fcab94b.., 153 of its 36,005 lines changed, 186 lengths gaining
+  their text: 104 functions (core's 72 to/from_{ne,le,be}_bytes of the 12 integer types, `{impl#8}` u32's among them, and the 32 array
+  `Default` impls' `default`), 44 impls (core's array impls `[T; 0..31]`, `core::::array::{impl#N}::{constant#0}`, and the 12
+  fmt::num_buffer `Buf` items) and 5 ADTs (alloc's btree LeafNode keys/vals and InternalNode edges, core's TypeId::data and
+  DecimalSeq::digits, std's sync::mpmc::list::Block::slots). With the fourth element stripped the file is the old one byte for byte.
+  std-names.edn is unchanged (26496771..).
+- The packs, by hand on the pinned rustc (`bin/rust-front records make std built captures mono rsi`, `core-oracle`, `core-records
+  make`; .tmp/h/rerecord.sh in the worktree): the helper's source digest is in every Rust pack's key, so all six were made again.
+  rust-front-std fe98fc34.. -> e0215686.. (its std-iface.edn member the new one); rust-front-built ab3d8d34.., rust-front-captures
+  19e9947c.., rust-front-mono b44d85ab.., rust-front-rsi 4159566a.. and rust-core-built b2ac8230.. are byte for byte the old packs,
+  their manifests' keys moved (1,210, 9, 21, 73 and 38 entries).
+- Cherry-picked beside it: the host's f8c7832f7 (2026-12-01, test/rust/front/std-iface-units-known.txt's six native-extras counts),
+  which neither main nor 600-s29-all2 had: today's `bin/rust-front std-iface --units` on this branch wrote exactly that file (below).
+
+Checked (targeted, no gate):
+- `bin/rust-front essential` (rust-front-essential's command): the summary equals test/rust/front/essential-known.txt (62 of 62
+  built, every pass's 60 of 60, capture-check 34 of 34, run-built 7 of 7, mono-check's facts as known), every control differing, 0
+  stub calls. On the host's newer stage 0 (seed c8aea390, next's) the run-built part fails for every program before any Rust: ci's
+  ClassCastException of arbace.repr.c.lex.Tok, this branch's arbace/repr/c/{lex,pp}.ae being older than that stage 0's embedded
+  copies (reloaded from the checkout beside the compiled parse); `bin/ci run hello.c` shows the same. On a stage 0 of this branch's
+  own seed (3c48859d, rust-host-pack's target/seed) it passes as above.
+- `bin/rust-front core-essential` (rust-core-essential's): core-check total 566 equal, 1 equal but for the allocations' ids, the
+  summary the known file's, the control differing. Both essential checks ran again at the final keys (after the comment's
+  re-record), on the branch's own stage 0: the same, passed.
+- `bin/rust-front pack-compare-test`: passed.
+- `bin/rust-front std-iface --units`: every module's facts equal (35, 41, 55, 225, 167, 96, 4, 15, 243 and 36), the summary
+  f8c7832f7's file byte for byte; exit 1 for the pure cases' three known failures alone (alloc_iface_test's std index `use
+  hashbrown::hash_map::{self as base, ..}`, hashbrown's alias stdalloc, "negative: core names no hashbrown"). 1 h 47 min, 2.7 GB.
+- `bin/rust-front rsi-probe vectors write_u32` (the VM's check): not measurable here. 1 root of 1,267 matches, and it takes the
+  record's body ("core's body: no native body of core::hash::Hasher::write_u32"): the host's lib-unit exports (rust-host-c6's, copied
+  into the worktree) predate the VM's slices that export it. The VM's run on its own exports is the check.
+
+Arbace's native interface (C4's switch, doc/rust/FRONTEND-SURVEY.md "As built: C4's switch"): core_check.ae's ty->sty writes an array as
+`(array T "VALUE")` or `(array T (cparam ..))`, never the text, and alloc-check's compare takes the forms as data. So the native
+passes' compare with the helper's interface (`std-iface-native`, alloc-iface --units, core's pass) will count the facts above as
+differing by `:inputs`/`:output`/`:self`/`:items`/`:variants` (alloc-iface --units' btree/node.rs among them; the ten std modules of
+std-iface --units hold none, which is why that summary did not move). Writing the same text natively needs rustc's anonymous
+constant's def path (the parent item's path with its impl disambiguator, `{constant#K}`, rustc's `core::::` printing) and which
+lengths rustc lowers as anonymous constants (a macro's `$n:expr` length too): not a few lines, left to the VM's line, as is whether
+the compare should set the text aside.
+
+Alternatives considered: writing the text for every length (literal ones included): rustc's FnDef printing shows the text only for an
+unevaluated constant, and every other reader wants the value. A separate key beside the array: the four-element form is what the VM's
+reader already takes.
