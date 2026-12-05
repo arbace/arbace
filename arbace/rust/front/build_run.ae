@@ -1009,12 +1009,16 @@
                            x)))))
         ;; RFP44 (a): an unsizing cast to a trait object carries its vtable's allocation (codegen's pair's second half): mono's
         ;; (vtable-alloc: the entries laid out natively), else the record's cast of the same types in the same body (counted)
+        ;; (queue 600e: a native library body's REC is its mono item header; the record's body of its symbol rides along as
+        ;; :rec-vtables, its casts' vtables and their allocations: default_write_fmt's `&mut Adapter<Stderr>` to `&mut dyn
+        ;; fmt::Write`, Option's Debug, Result::unwrap's, begin_panic's closure's, fmt::builders' entries)
+        vrec (or (:rec-vtables rec) rec)
         rec-vts (atom (reduce (fn [m [k v]] (update m k (fnil conj []) v)) {}
-                              (for [blk (:blocks rec) st (:stmts blk) :when (and (seq? st) (= 'assign (first st)))
+                              (for [blk (:blocks vrec) st (:stmts blk) :when (and (seq? st) (= 'assign (first st)))
                                     :let [rv (nth st 2 nil)] :when (and (seq? rv) (= 'cast (first rv)))
                                     :let [i (.indexOf ^java.util.List rv :vtable)] :when (pos? i)]
                                 [(second (nth rv 3)) (nth rv (inc i))])))
-        rec-allocs (into {} (:alloc-data rec))
+        rec-allocs (into {} (:alloc-data vrec))
         rec-closure (fn [id] (loop [todo [(str id)] seen #{}]
                                (if-let [a (first todo)]
                                  (if (contains? seen a) (recur (rest todo) seen)
@@ -1082,7 +1086,9 @@
                          ;; their casts) takes the record's cast of the same target type in the record's body of its symbol
                          ;; (the instance the native body was judged equal to), its vtable's allocations copied; not from a trait object
                          ;; (a coercion between trait objects keeps its metadata: codegen's)
-                         (and (= ::none nv) (seq (get @rec-vts tgt)) (not (str/includes? (str src) "dyn ")))
+                         ;; (queue 600e: "from a trait object" is a source that is one, src-dyn?, not any type naming one:
+                         ;; Result::<bool, Box<dyn Any + Send>>::unwrap's `&e`, a &Box<dyn ..> unsized to &dyn Debug, had none)
+                         (and (= ::none nv) (seq (get @rec-vts tgt)) (not src-dyn?))
                          (let [id (first (get @rec-vts tgt))]
                            (swap! rec-vts update tgt (comp vec rest))
                            (when-let [f (:vtable! facts)] (f false))
@@ -4321,10 +4327,12 @@
                     ;; record's body of its symbol (`record-kept`); queue 503 (498-2 (a)): one the record has no body of is left
                     ;; out with the native bodies naming it, the rest native (native-fallback), no longer all or none
                     rec-syms (set (map :symbol rec-bodies))
+                    ;; (queue 600e: the record's body of a native body's symbol, for its casts' vtables: runtime-body's :rec-vtables)
+                    rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r]))
                     native-done (when (or (seq core-items) (seq glue-shims))
                                   (try (let [entry (fn [h b what]
                                                      (let [base {:symbol (:symbol h) :name (:name h) :twin? (boolean (rec-syms (:symbol h))) :what what}]
-                                                       (try (assoc base :body (runtime-body (assoc b :name (:name h)) h nf abort?))
+                                                       (try (assoc base :body (runtime-body (assoc b :name (:name h)) (cond-> h (get rec-by-sym (:symbol h)) (assoc :rec-vtables (get rec-by-sym (:symbol h)))) nf abort?))
                                                             (catch Throwable e (assoc base :body nil :error (.getMessage e))))))
                                              core-es (doall (for [[h i] core-items] (assoc (entry h (:body i) "a native body failed at run time") :core true)))
                                              ;; queue 448b: a shim that fails at run time keeps the record's (std's types' glue now
