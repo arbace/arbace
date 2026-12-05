@@ -975,17 +975,16 @@
                              (apply list (concat (take 3 x) [(list 'ptr (symbol a) 0 8)] (drop 4 x))))
                            x)))))
         ;; RFP44 (a): an unsizing cast to a trait object carries its vtable's allocation (codegen's pair's second half): mono's
-        ;; (vtable-alloc: the entries laid out natively), else the record's cast of the same types in the same body (counted)
-        ;; (queue 600e: a native library body's REC is its mono item header; the record's body of its symbol rides along as
-        ;; :rec-vtables, its casts' vtables and their allocations: default_write_fmt's `&mut Adapter<Stderr>` to `&mut dyn
-        ;; fmt::Write`, Option's Debug, Result::unwrap's, begin_panic's closure's, fmt::builders' entries)
-        vrec (or (:rec-vtables rec) rec)
+        ;; (vtable-alloc: the entries laid out natively), else the record's cast of the same types in the same body (counted:
+        ;; a vtable from the record is a mono fact from the record, C3's; RF_FACT_TRACE names each, `fact-refused vtables`)
+        ;; (queue 600e: a native library body's REC is its mono item header, no record body: its casts' vtables are native-run's,
+        ;; mono's of the body's own casts)
         rec-vts (atom (reduce (fn [m [k v]] (update m k (fnil conj []) v)) {}
-                              (for [blk (:blocks vrec) st (:stmts blk) :when (and (seq? st) (= 'assign (first st)))
+                              (for [blk (:blocks rec) st (:stmts blk) :when (and (seq? st) (= 'assign (first st)))
                                     :let [rv (nth st 2 nil)] :when (and (seq? rv) (= 'cast (first rv)))
                                     :let [i (.indexOf ^java.util.List rv :vtable)] :when (pos? i)]
                                 [(second (nth rv 3)) (nth rv (inc i))])))
-        rec-allocs (into {} (:alloc-data vrec))
+        rec-allocs (into {} (:alloc-data rec))
         rec-closure (fn [id] (loop [todo [(str id)] seen #{}]
                                (if-let [a (first todo)]
                                  (if (contains? seen a) (recur (rest todo) seen)
@@ -1058,7 +1057,7 @@
                          (and (= ::none nv) (seq (get @rec-vts tgt)) (not src-dyn?))
                          (let [id (first (get @rec-vts tgt))]
                            (swap! rec-vts update tgt (comp vec rest))
-                           (when-let [f (:vtable! facts)] (f false))
+                           (when-let [f (:vtable! facts)] (f false #(str "the record's vtable " id " for a cast to " tgt " in " (:name ours))))
                            (doseq [a (rec-closure id)] (when-let [v (get rec-allocs a)] (swap! static-data conj [a v])))
                            (concat x [:vtable id]))
                          (= ::none nv) x
@@ -1067,7 +1066,8 @@
                          :else
                          (if-let [id (first (get @rec-vts tgt))]
                            (do (swap! rec-vts update tgt (comp vec rest))
-                               (when-let [f (:vtable! facts)] (f false))
+                               (when-let [f (:vtable! facts)] (f false #(str "the record's vtable " id " for a cast to " tgt " in " (:name ours)
+                                                                            " (mono's refused: " (second nv) ")")))
                                (doseq [a (rec-closure id)] (when-let [v (get rec-allocs a)] (swap! static-data conj [a v])))
                                (concat x [:vtable id]))
                            (throw (ex-info (str "no vtable for a cast to " tgt ": " (second nv)) {})))))
@@ -4151,7 +4151,7 @@
                                      (fn [t] (binding [build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))
                                                        mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))]
                                                (mono/drop-glue-symbol n t))))
-                        :vtables (:vtables facts) :vtable! (fn [native?] (fact! :vtables native?))
+                        :vtables (:vtables facts) :vtable! (fn ([native?] (fact! :vtables native?)) ([native? d] (fact! :vtables native? d)))
                         :const! (fn ([native?] (fact! :consts native?)) ([native? d] (fact! :consts native? d)))
                         ;; RF15: a promoted ADT value's bytes (an enum's variant: `&Color::Blue`, `&Some(1.5)`) from mono's layout
                         :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
@@ -4191,12 +4191,33 @@
                     ;; record's body of its symbol (`record-kept`); queue 503 (498-2 (a)): one the record has no body of is left
                     ;; out with the native bodies naming it, the rest native (native-fallback), no longer all or none
                     rec-syms (set (map :symbol rec-bodies))
-                    ;; (queue 600e: the record's body of a native body's symbol, for its casts' vtables: runtime-body's :rec-vtables)
-                    rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r]))
+                    ;; (queue 600e, the host's ruling on 600e-58: a native library body's unsizing casts to a trait object take
+                    ;; vtables laid out natively, mono's vtable-alloc of each cast's concrete type as the object's principal
+                    ;; (RFP44 (a), as lib-unit's rust-c6c facts give its bodies'; upcasts their slots), never the record's global,
+                    ;; which is a mono fact from the record (C3): default_write_fmt's `&mut Adapter<Stderr>` to `&mut dyn
+                    ;; fmt::Write`, Option's Debug, Result::unwrap's, begin_panic's closure's, fmt::builders' entries; the program's
+                    ;; closures' upvars bound, as the facts were made)
+                    lib-vts (fn [b]
+                              (binding [build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))
+                                        mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))]
+                                (let [cs (try (mono/dyn-casts b) (catch Throwable _ nil))
+                                      us (try (mono/dyn-upcasts b) (catch Throwable _ nil))]
+                                  (vec (concat (for [[st tt c tr targs] cs]
+                                                 [tt (try (mono/vtable-alloc-in n c tr targs)
+                                                          (catch Throwable x
+                                                            (when (System/getenv "RF_VTABLE_TRACE") (binding [*out* *err*] (println "vtable" (pr-str c) (pr-str tr)) (.printStackTrace x)))
+                                                            [:error (or (.getMessage x) (str x))]))
+                                                  st])
+                                               (for [[st tt tr targs gt gargs] us]
+                                                 [tt (try (mono/upcast-slot-in n tr targs gt gargs)
+                                                          (catch Throwable x {:upcast :error :why (or (.getMessage x) (str x))}))
+                                                  st]))))))
                     native-done (when (or (seq core-items) (seq glue-shims))
                                   (try (let [entry (fn [h b what]
                                                      (let [base {:symbol (:symbol h) :name (:name h) :twin? (boolean (rec-syms (:symbol h))) :what what}]
-                                                       (try (assoc base :body (runtime-body (assoc b :name (:name h)) (cond-> h (get rec-by-sym (:symbol h)) (assoc :rec-vtables (get rec-by-sym (:symbol h)))) nf abort?))
+                                                       (try (assoc base :body (runtime-body (assoc b :name (:name h)) h
+                                                                                         (let [q (lib-vts b)] (if (seq q) (assoc-in nf [:vtables (:name h)] q) nf))
+                                                                                         abort?))
                                                             (catch Throwable e (assoc base :body nil :error (.getMessage e))))))
                                              core-es (doall (for [[h i] core-items] (assoc (entry h (:body i) "a native body failed at run time") :core true)))
                                              ;; queue 448b: a shim that fails at run time keeps the record's (std's types' glue now
