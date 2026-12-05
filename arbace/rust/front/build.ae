@@ -858,6 +858,12 @@
 (defn- pointer-cast-kind [k]
   (let [s (str k) i (str/index-of s "(")] (if i (subs s (inc i) (str/last-index-of s ")")) "Unsize")))
 
+(defn- fnptr-safety
+  "queue 600e: a fn pointer type's safety as rustc prints it in a PointerCoercion, `Unsafe` for an `unsafe fn` (collect's
+  `{:safety :unsafe}`, since (d) also from the interface), else `Safe`"
+  [t]
+  (if (and (vector? t) (= :fnptr (first t)) (= :unsafe (:safety (second t)))) "Unsafe" "Safe"))
+
 (defn- apply-adjustment [e x [k target dmut :as a]]
   (let [base {:ty target :span (:span x) :tsi (:tsi x)}]
     (cond
@@ -877,8 +883,10 @@
       (str/starts-with? (str k) "Pointer")
       (assoc base :k :pointer-coercion :source x
              :from-cast (and (some? (:hir-id e)) (= (:hir-id e) (first *as-cast-src*)))
-             :cast (cond (and (= :closure (first (:ty x))) (= :fnptr (first target))) "ClosureFnPointer(Safe)"
-                         (and (= :fndef (first (:ty x))) (= :fnptr (first target))) "ReifyFnPointer(Safe)"
+             ;; (queue 600e: the coercion's safety the target fn pointer's, as rustc's PointerCoercion::{Reify,Closure}FnPointer(Safety):
+             ;; std's catch_unwind reifies do_call into the intrinsic's `try_fn: unsafe fn(*mut u8)`, `ReifyFnPointer(Unsafe)`)
+             :cast (cond (and (= :closure (first (:ty x))) (= :fnptr (first target))) (str "ClosureFnPointer(" (fnptr-safety target) ")")
+                         (and (= :fndef (first (:ty x))) (= :fnptr (first target))) (str "ReifyFnPointer(" (fnptr-safety target) ")")
                          ;; (queue 600c, board 600c-3: a mutable one made const; a const raw pointer to a trait object
                          ;; unsized to one, `*const dyn Any` to `*const dyn Any`, is Unsize)
                          (and (#{:ref :ptr} (first (:ty x))) (= :ptr (first target)) (= (last (:ty x)) (last target))
@@ -2015,7 +2023,7 @@
         ;; "C" fn(..) as sighandler_t`)
         (and (= :fnptr (first from)) (integral? to)) "PointerExposeProvenance"
         (and (integral? from) (= :ptr (first to))) "PointerWithExposedProvenance"
-        (and (= :fndef (first from)) (= :fnptr (first to))) "PointerCoercion(ReifyFnPointer(Safe), AsCast)"
+        (and (= :fndef (first from)) (= :fnptr (first to))) (str "PointerCoercion(ReifyFnPointer(" (fnptr-safety to) "), AsCast)")
         (and (integral? from) (= :float (first to))) "IntToFloat"
         (and (= :float (first from)) (integral? to)) "FloatToInt"
         (and (= :float (first from)) (= :float (first to))) "FloatToFloat"
