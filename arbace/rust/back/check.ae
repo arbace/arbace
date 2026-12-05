@@ -191,7 +191,12 @@
         ;; line of DIR/NAME.codegen-fallback.txt (SYMBOL's name, record|dropped, why); any other body's refusal is the module's
         bodies (filter #(= :body (:form %)) (:bodies all))
         native-b? (fn [b] (= "arbace-native-core" (:phase b)))
-        callee-syms (fn [b] (set (for [blk (:blocks b) :let [t (:term blk)]
+        ;; (queue 600g: over the blocks codegen-fn emits, the mono-reachable ones (cg/rpo's const-switch-bits), as the plan's
+        ;; closure collects their callees alone (ab7f87f09's mono-reachable-blocks): slice::Iter::next's `if T::IS_ZST` arm calls
+        ;; addr and without_provenance, which no body defines and codegen never emits for a sized T, and its body fell back)
+        callee-syms (fn [b] (set (for [blk (let [bs (:blocks b) live (try (set (cg/rpo bs #{} true)) (catch Throwable _ nil))]
+                                             (if live (keep-indexed (fn [i x] (when (live i) x)) bs) bs))
+                                       :let [t (:term blk)]
                                        :when (and (seq? t) (= "call" (name (first t))) (> (count t) 6))
                                        :let [ci (nth t 6)] :when (and (seq? ci) (map? (second ci)) (string? (:symbol (second ci))))
                                        ;; queue 483: a call codegen emits no reference of (empty drop glue, a no-op; an intrinsic's,
