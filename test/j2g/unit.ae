@@ -729,11 +729,16 @@
                :jrt-classes {} :jrt {:types {"Hand" {}} :vars #{"Hand_class" "Other_class"}}}
         world (assoc world :taken-go-names (m/taken-go-names world))
         gn #(binding [m/*w* world] (m/go-name %))]
-    (check "cut names: javax.swing.Timer outside the world beside java.util.Timer is Cut_javax_swing_Timer"
-           (= "Cut_javax_swing_Timer" (gn "javax/swing/Timer")) (gn "javax/swing/Timer"))
-    (check "cut names: javax.help.Map and java.awt.Frame likewise (java.util.Map, the websocket Frame in the world)"
-           (= ["Cut_javax_help_Map" "Cut_java_awt_Frame"] [(gn "javax/help/Map") (gn "java/awt/Frame")])
-           (pr-str [(gn "javax/help/Map") (gn "java/awt/Frame")]))
+    ;; (javax.swing.Timer and java.awt.Frame, the cases of 2026-11-30, have renames since A32, arbace.j2g.names/renames,
+    ;; which come first: javax.x's namesakes stand for them)
+    (check "cut names: javax.x.Timer outside the world beside java.util.Timer is Cut_javax_x_Timer"
+           (= "Cut_javax_x_Timer" (gn "javax/x/Timer")) (gn "javax/x/Timer"))
+    (check "cut names: javax.help.Map and javax.x.Frame likewise (java.util.Map, the websocket Frame in the world)"
+           (= ["Cut_javax_help_Map" "Cut_javax_x_Frame"] [(gn "javax/help/Map") (gn "javax/x/Frame")])
+           (pr-str [(gn "javax/help/Map") (gn "javax/x/Frame")]))
+    (check "cut names: a renamed class keeps its rename, in the world or cut (javax.swing.Timer, java.awt.Frame: A32's)"
+           (= ["Swing_Timer" "Awt_Frame"] [(gn "javax/swing/Timer") (gn "java/awt/Frame")])
+           (pr-str [(gn "javax/swing/Timer") (gn "java/awt/Frame")]))
     (check "cut names: a cut class named as jrt's hand-written type or Class var is Cut_ too"
            (= ["Cut_javax_x_Hand" "Cut_javax_x_Other"] [(gn "javax/x/Hand") (gn "javax/x/Other")]))
     (check "cut names: control: the world's own classes keep their names (Timer, Map, Frame)"
@@ -741,7 +746,7 @@
     (check "cut names: control: a cut class whose name no class of the world has keeps it (javax.swing.JFrame)"
            (= "JFrame" (gn "javax/swing/JFrame")))
     (check "cut names: control: without the index (before reachability) the simple name, as before"
-           (= "Timer" (binding [m/*w* (dissoc world :taken-go-names)] (m/go-name "javax/swing/Timer"))))))
+           (= "Timer" (binding [m/*w* (dissoc world :taken-go-names)] (m/go-name "javax/x/Timer"))))))
 
 ;; j2g-cut-world-1201 (the Ghidra demo's sleighcompile, job 3, 2026-12-01: go build's "lang/j2g_cut.ae: undefined:
 ;; EventListener_class" and "undefined: jrt.ReentrantLock_I"). The fixture test/j2g/unit/cutworld: p.Amount and p.Listener
@@ -978,6 +983,48 @@
                  (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rw)))
           (check "cut iface: control: a subclass of ReentrantLock calls its Ctor"
                  (contains? (heads rl) ".Ctor") (pr-str (filter #(and (seq? %) (str/starts-with? (str (second %)) "Ctor")) rl))))))))
+
+;; A32 (the beans sample's third build, 2026-12-05: Go's "type any has no field or method CopyPrivateDataInto_AWTEvent__V"):
+;; a world class's method on a value whose static type is a class outside the world (Go's any) through the source's upcast
+;; (java.awt.Component's ((AWTEvent) e).copyPrivateDataInto on a MouseWheelEvent) was a method call on the any; now the
+;; receiver is converted to the owner's Go type (jrt.As), unchecked. The fixture test/j2g/unit/outrecv over the platform's
+;; declarations (J2G_UNIT_PLATFORM, as test-outside): EventObject.getSource on a java.awt.AWTEvent.
+
+(defn test-outside-receiver []
+  (when-let [srcs (outside-sources)]
+    (let [e (edge/read-edge "jdk/edge.edn")
+          d (outside/declared (:classes e) srcs)
+          world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                  (w/load-world [{:root "test/j2g/unit/outrecv" :tree true}
+                                 {:files ["jdk/forms/java/util/EventObject.ae"]}]
+                                :variant-files []))
+          scan (jrt/scan "go/arbace/jrt")
+          jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+          own (set (keys @(:compile-set world)))
+          mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+               (assoc mw :subclass-index (m/make-subclass-index mw)))
+          forms (w/with-world world
+                  (binding [m/*w* mw env/*declared* d
+                            code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                            decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                    (try (doall (decls/class-forms "s/Recv")) (catch Throwable t [(str "threw: " t)]))))
+          fn-of (fn [part] (some #(when (and (seq? %) (= 'go/func (first %)) (str/includes? (str (second %)) part)) %) forms))
+          ;; the receivers of the calls (.GetSource... x) in f
+          recvs (fn [f] (for [x (tree-seq coll? seq f)
+                              :when (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".GetSource"))]
+                          (second x)))
+          as? (fn [r] (and (seq? r) (seq? (first r)) (= 'inst (first (first r))) (= "As" (name (second (first r))))))
+          heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
+          src (fn-of "_Source_") ownf (fn-of "_Own_") hash (fn-of "_Hash_")]
+      (when (System/getenv "J2G_UNIT_SHOW") (run! prn forms))
+      (check "outside receiver: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+      (check "outside receiver: ((EventObject) awtEvent).getSource() converts the receiver (Go's any) to EventObject's Go type (jrt.As)"
+             (and src (seq (recvs src)) (every? as? (recvs src))) (pr-str src))
+      (check "outside receiver: control: on an EventObject-typed receiver the call is on the receiver itself, no conversion"
+             (and ownf (seq (recvs ownf)) (not-any? as? (recvs ownf))) (pr-str ownf))
+      (check "outside receiver: control: Object's methods on the outside value stay jrt's helpers (jrt.HashCode)"
+             (and hash (contains? (heads hash) "jrt/HashCode") (not-any? #(str/starts-with? % ".HashCode") (heads hash)))
+             (pr-str hash)))))
 
 ;; jrt-gaps-1202 (the Ghidra demo's sleighcompile, 2026-12-02: its run stopped at "j2g: jrt lacks java.lang.System.getenv()"):
 ;; the fixture test/j2g/unit/jrtgaps, the calls of jrt's hand-written classes that program made and jrt lacked, each now
@@ -2675,6 +2722,7 @@
   (test-cut-world)
   (test-cut-iface)
   (test-jrt-gaps)
+  (test-outside-receiver)
   (test-alloc)
   (test-unnamed-package)
   (test-inherited-static-accessor)

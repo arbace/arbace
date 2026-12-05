@@ -33652,3 +33652,34 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   `Help_ConfigFile`). None of the three has a member or anonymous class. The same choice as A32's: the program's library side
   is renamed, and the JDK's API keeps its names.
 - Rerun: 0 declared twice, 0 hand-written, 0 cut, the controls ok.
+
+## 2026-12-05: A32's subset compiles: the natives' variants, and j2g's world methods on a value of an outside class
+
+- The beans sample's third build (n2-1205 a225f78c2, base `ed6c40ee`, 37 min, peak 23.3 GB) stopped at Go's compile of
+  package jrt. It had two kinds of errors, and both would stop G2's round 2 and G4 too.
+- (1) Natives: `undefined: AWTEvent_InitIDs__V_native`, ... j2g writes a native method as a call of jrt's Go function, and
+  jrt has none for java.desktop. The printed package's references against its definitions give nine:
+  - `initIDs` of AWTEvent, Component, Container, Dimension, Frame, Insets and Window;
+  - `AWTEvent.nativeSetSource(ComponentPeer)`;
+  - `SunToolkit.closeSplashScreen()`.
+  A scan of jdk26u's sources of the subset's 91 files finds 12 natives in all: these nine and the three the variants already
+  had (Toolkit's, Font's and BufferedImage's `initIDs`). Each of the nine gets an empty body in a variant of
+  `test/java/project/jdk-extra/java-desktop/`, as the JDK's headless library leaves them; Window's goes into its existing
+  variant. The plans now name the directory, which java-project takes: beans', java-desktop.edn's and repo-g4's. So a new
+  variant reaches every program. Out of `gate_key`: the key is ef2d8535 before and after (414d16e65).
+  - Alternative: Go functions in jrt (`go/arbace/jrt`). Not taken: it moves `gate_key`, and jrt would carry java.desktop's
+    natives for every program.
+- (2) `e.CopyPrivateDataInto_AWTEvent__V undefined (type any has no field or method ...)` at java.awt.Component:1717 and
+  LightweightDispatcher:2003 and 2103. The source is `((AWTEvent) e).copyPrivateDataInto(newMWE)` on a MouseWheelEvent,
+  a class outside the world (declared by the platform, Go's `any`), whose cast to AWTEvent is an upcast. The forms keep it
+  as the receiver's tag, and the analysis leaves it out. j2g's `code/invoke-val` then called the method on the `any`.
+  - Fix: when the receiver's static type is outside the world and the method's owner is a world class other than Object,
+    the receiver is converted to the owner's Go type (`coerce`: `jrt.As`, unchecked; the value is J2g_Missing's, which
+    throws first). Object's methods stay jrt's helpers.
+  - Unit test `test-outside-receiver`, with the fixture `test/j2g/unit/outrecv` (EventObject.getSource on a
+    java.awt.AWTEvent). Its negative control: with HEAD's code.ae the conversion check fails.
+  - This change moves `gate_key` (d7533bd5).
+- j2g's unit tests on n2's executable: 407 pass. 10 failures came from earlier commits, none from this change:
+  - 3 `cut names` checks broke when 107f20c7c added the renames of javax.swing.Timer and java.awt.Frame. The test's
+    examples are now javax.x namesakes, with a check that a rename comes first (fixed here).
+  - `type annotations` and the six `invokers` checks fail with HEAD's j2g as well. Not looked into.

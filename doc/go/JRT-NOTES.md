@@ -4486,6 +4486,16 @@ over-approximation: `GraphicsEnvironment`'s font manager, `Toolkit`'s default to
 none on a path the sample's output depends on as read. The control, the sample's forms with java.desktop outside: 0 failures and
 every java.desktop use of `Main` a stub naming java.desktop (8: `PropertyEditorManager`, `Dimension`, `KeyStroke`, ...).
 
+The sample's third build (2026-12-05, n2-1205's base `ed6c40ee`) stopped at Go's compile: the guarded natives are never
+called but still named, and j2g writes a native method as a call of jrt's Go function (`AWTEvent_InitIDs__V_native`, ...),
+which jrt has not for java.desktop's. So the variants give every native method of the set's classes an empty body, as the
+JDK's headless library leaves them: the ten `initIDs` (`AWTEvent`, `Component`, `Container`, `Dimension`, `Frame`, `Insets`
+and `Window` beside the earlier three), `AWTEvent.nativeSetSource(ComponentPeer)` (no native event to retarget: no peer)
+and `SunToolkit.closeSplashScreen` (no splash screen); the source scan of the 91 files finds no other `native`. A plan names
+the directory `java-desktop/` (java-project takes its `.ae` files), so a new variant reaches every program. Its other error,
+`e.CopyPrivateDataInto_AWTEvent__V` on Go's `any`, was j2g's (doc/go/J2G-SPEC.md): `((AWTEvent) e).copyPrivateDataInto(...)` on a
+`MouseWheelEvent`, a class outside the world.
+
 ## The Ghidra demo's G3 items A23-A25 (g3-jrt-1203, 2026-12-03)
 
 Three pieces of generic runtime support the Ghidra demo's G3 plan (A23-A25) asks of jrt, checked in the code first, then
