@@ -186,6 +186,13 @@
 
 (def ^:private anon-ids (atom 0))   ; each elided lifetime of a signature its own anonymous region
 
+(def ^:dynamic *sig-const-text*
+  "queue 600g (board item 15, const-len-text): within a function item type's printed signature, an array length the helper's
+  interface writes both evaluated and as rustc's unevaluated constant, `(array T \"4\" \"core::::num::{impl#8}::to_ne_bytes::{constant#0}\")`,
+  is that constant's text: rustc's fn_sig keeps a signature's anonymous constant unevaluated (`fn(u32) -> [u8;
+  core::::num::{impl#8}::to_ne_bytes::{constant#0}] {core::num::<impl u32>::to_ne_bytes}`), where every other type holds its value"
+  false)
+
 (defn sty->ty
   "The helper's structural types (std's defaults, aliases and supertraits) as types"
   [s]
@@ -205,7 +212,9 @@
           [:ref r (nth s 2) inner])
     ptr [:ptr (nth s 1) (sty->ty (nth s 2))]
     slice [:slice (sty->ty (second s))]
-    array [:array (sty->ty (nth s 1)) (let [n (nth s 2)] (if (seq? n) [:cparam (nth n 1) (nth n 2)] [:cval n]))]
+    array [:array (sty->ty (nth s 1)) (let [n (nth s 2)] (cond (seq? n) [:cparam (nth n 1) (nth n 2)]
+                                                                (and *sig-const-text* (string? (nth s 3 nil))) [:cval (nth s 3)]
+                                                                :else [:cval n]))]
     projection [:proj (loc (nth s 1)) (mapv sty->ty (nth s 2))]
     lt (let [n (second s)]
          (cond (= n "'static") [:re-static]
@@ -1844,7 +1853,9 @@
                   (str "{?" t "}"))
     ;; RF9's: a function item's type (its signature, then its value path), an inference variable
     :fndef (let [[_ d args] t
-                 sig (fndef-sig d)
+                 ;; (queue 600g, board item 15: a std function's signature with its anonymous constants unevaluated, as rustc's
+                 ;; fn_sig prints them; *sig-const-text*)
+                 sig (binding [*sig-const-text* true] (fndef-sig d))
                  ;; the signature's binder: its late-bound regions (named or anonymous) printed for<...>
                  late (fn late [x] (cond (and (number? d) (vector? x) (= :re-bound (first x)) (= 2 (count x))) [:re-bound (second x) :late]
                                          (and (number? d) (vector? x) (= :re-bound (first x)) (= :anon (nth x 2 nil))) [:re-bound nil :late (nth x 3)]
