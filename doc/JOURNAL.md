@@ -34157,3 +34157,19 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
 - Since then: G2's classes file (g2a 7a7ab70, `test/g2/divergences.edn`, `:flaky-jdk` with its 120 rows, the judge strict on
   each row's result) makes round 3 869 of 870 by the judge, its one unclassed non-pass testBadXml (fixed by fea9dc574, round 4
   running); G1's job 1 has its record (g1i 7e8bff4, `results/job1-samples.edn`, transcribed from the journal of 2026-12-05).
+
+## 2026-12-06: the host's Rust C2 and C6 record procedure documented, expected scores computed dry
+
+- Branch `rust-record-doc-1206` (from n2-1205 `12ed0bdfd`), to prepare the record that will move Rust's independence (goal: 100).
+  doc/rust/RUST-NOTES.md has a new section, "The host's C2 and C6 records (2026-12-06)". It covers how the score reads the four inputs
+  files (C6 alone from the own-std files, DECISION 596-1 (a)), the one-front rule (Decision 600-16, mac/queue `b5e0c96cf`),
+  the record script `.tmp/runs/rust-c6-record.sh TREE KIT BASE` with the files each of its four runs writes, its `--dry`
+  and `--probe` options, and the checklist before the commit.
+- Expected scores, computed without any run. The records were copied to scratch and edited, then put into a dangling commit object
+  (temporary index, `git commit-tree`), which `bin/crops-score --ref SHA --crop rust` scored. (a) unwind and panics own in all seven
+  inputs, in both cells: eval 0.667, AOT 0.667, independence 0.8000 -> 0.8667 (+6.67 points, the Mac's figure confirmed). (b) all
+  six own: eval 1.0, AOT 1.0, independence 1.0000 (0.999993, the judge's 0.99996). Each sample own in both cells adds 3.33 points.
+  C2 without the C6 record, or the reverse, adds nothing.
+- Alternatives considered for the dry run: the script's own `--dry`, which needs the runs; and copying the files into the tree, which
+  would have changed the working tree. The commit object leaves both the branch and the files as they were. No committed record or
+  score changed.
