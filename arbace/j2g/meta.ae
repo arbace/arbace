@@ -616,10 +616,37 @@
             :else (recur (rest cs) (conj out (java.util.regex.Pattern/quote (str c)))))
           out)))))
 
+(defn- walk-files
+  "The files and directories under directory `base` (java.io.File), as file-seq walks them, but a directory whose
+  canonical path is one of its ancestors' (a symbolic link into a cycle) not entered: links to other directories are
+  followed, as file-seq does (review-1206)."
+  [^java.io.File base]
+  (let [canon (fn [^java.io.File d] (try (.getCanonicalPath d) (catch java.io.IOException _ (.getAbsolutePath d))))
+        walk (fn walk [^java.io.File f ancestors]
+               (lazy-seq
+                 (if (.isDirectory f)
+                   (let [c (canon f)]
+                     (when-not (contains? ancestors c)
+                       (cons f (mapcat #(walk % (conj ancestors c))
+                                       (sort-by str (seq (or (.listFiles f) (make-array java.io.File 0))))))))
+                   (list f))))]
+    (walk base #{})))
+
+(defn unresolved-glob!
+  "Throws for a glob that names a root, $NAME/..., which bin/java-project resolves into an absolute path (its --root
+  NAME=DIR, canonical): one that reaches j2g as such would match nothing (review-1206)."
+  [^String g what]
+  (when (str/starts-with? g "$")
+    (throw (ex-info (str "j2g: " what " glob " g " names a root ($NAME) not resolved into an absolute path"
+                         " (bin/java-project resolves it by its --root NAME=DIR)")
+                    {:glob g}))))
+
 (defn glob-files
   "The files a glob over the file system matches (glob-regex's * ? **, over the whole path; relative to the working
-  directory unless absolute), sorted: walked from its longest leading directory without a wildcard."
+  directory unless absolute), sorted: walked from its longest leading directory without a wildcard (walk-files: a
+  symbolic link to a directory followed once, never into a cycle)."
   [^String g]
+  (unresolved-glob! g "a file system")
   (let [segs (str/split g #"/" -1)
         fixed (take-while #(not (re-find #"[*?]" %)) (butlast segs))
         base (cond (empty? fixed) "."
@@ -629,7 +656,7 @@
         dot? (and (empty? fixed) (not (str/starts-with? g "/")))]
     (if (not (re-find #"[*?]" g))
       (if (.isFile (io/file g)) [g] [])
-      (vec (sort (for [^java.io.File f (file-seq (io/file base))
+      (vec (sort (for [^java.io.File f (walk-files (io/file base))
                        :when (.isFile f)
                        :let [p (str/replace (str f) java.io.File/separator "/")
                              p (if (and dot? (str/starts-with? p "./")) (subs p 2) p)
@@ -645,6 +672,7 @@
   files, each in path order; distinct."
   [rule text-fns]
   (let [globs (let [g (:name-suffixes rule)] (if (string? g) [g] (vec g)))
+        _ (doseq [g globs] (unresolved-glob! g "a :name-suffixes"))
         {fs-globs true res-globs false} (group-by #(str/starts-with? % "/") globs)
         res (map glob-regex res-globs)
         files (concat (for [[p f] (sort-by key text-fns) :when (some #(re-matches % p) res)] f)
@@ -682,14 +710,18 @@
 
 (defn names-in-input
   "A :names-in rule's input: {:files [path ...] :names #{internal-name ...}}, the files its globs match (glob-files, in
-  order, distinct) and the names they hold (text-names over each file read as Latin-1, up to max-bytes a file)."
+  order, distinct) and the names they hold (text-names over each file read as Latin-1, up to max-bytes a file: a larger
+  one skipped with a warning, review-1206)."
   ([rule] (names-in-input rule (* 16 1024 1024)))
   ([rule max-bytes]
    (let [globs (let [g (:names-in rule)] (if (string? g) [g] (vec g)))
          files (vec (distinct (mapcat glob-files globs)))]
      {:files files
       :names (set (for [p files
-                        :let [t (read-latin1 (io/file p) max-bytes)]
+                        :let [t (read-latin1 (io/file p) max-bytes)
+                              _ (when-not t
+                                  (binding [*out* *err*]
+                                    (println (str "j2g: warning: a :names-in file over " max-bytes " bytes, skipped (no names read): " p))))]
                         :when t
                         n (text-names t)]
                     n))})))

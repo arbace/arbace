@@ -4664,3 +4664,14 @@ case's answer must fail, and fails. The build's proof is the pending sample `tes
 `res/`, a class bundle, a missing one, then Xerces' fatal error on `<a><b>text</a>` through a SAX `ErrorHandler`: "The element type "b" must be
 terminated by the matching end-tag "</b>"."; `runs/main.out` the JDK 26's run) and `bin/jrt rbprops` on the shipped executable a build of the
 change makes.
+
+**review-1206 (2026-12-06).** `newBundle`'s java.class format finds the class as jdk26u's `Control.newBundle0` does, by `loader.loadClass`,
+which does not initialize it: `Class.forName(name, false, null)` (jrt's registry, the built-in loaders' class) in place of `Class.forName(name)`,
+so a class of a bundle's name that is no `ResourceBundle` stays uninitialized and its `.properties` file is the bundle; a bundle class is
+initialized by its construction, as on the JDK. A ninth case holds it (`rbtest.Init`, defined by the interpreter, whose initializer sets a
+property, and `test/jrt/rbprops/rbtest/Init.properties`; the JDK 26: `PropertyResourceBundle`, the class uninitialized); with HEAD's form
+(`--copy` of a864ac6e5..0e0931edf's `ResourceBundle.ae`) it fails, `initialized="yes"`. The check pins the default locale to en_US, the JDK
+run's (jrt's default is en_US whatever the host's; the JDK's follows the host's, and the fallback cases depend on it): `--default-locale TAG`
+sets another, and `bin/jrt rbprops` runs the cases under fr_FR as a third negative control, which must fail (8 of 9 pass: the fallback
+locale's case). The form is the overlay read alone as before (`read-jdk --check --no-javac --origins`; HEAD's overlay so read gives HEAD's
+form byte for byte); the only change is `(Class/forName name false nil)`.

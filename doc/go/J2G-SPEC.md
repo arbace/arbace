@@ -611,7 +611,13 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   `GhidraSwingTimer`, an `ActionListener` of a java.desktop subset without it): a class of the
   world may implement it, so `instance?` of it is its cut Class object's `isInstance`, a cast to
   it that object's `cast` (`code/outside-interface?`), and the implementer's `Interfaces` list it
-  (below), so that both, and `Class.isInstance`/`isAssignableFrom`, answer as the JVM.
+  (below), so that both, and `Class.isInstance`/`isAssignableFrom`, answer as the JVM. So is an
+  array of such an interface (review-1206, `code/outside-interface-array?`): `instance?` and a cast
+  of `ActionListener[]` are the array tests with the cut Class object as the component class (its
+  `ArrayClass`), true for a `Ticks[]` by the JVM's covariance. A cut interface's `Interfaces` name
+  its superinterfaces outside the world as cut classes too (`out/cut-closure` puts them among the
+  cuts once, before jrt's `j2g_cut.go` is written), so `MouseListener.class.isAssignableFrom(
+  MouseInputListener.class)` holds and its `getInterfaces()` is the JDK's.
 - **Reflected marker interfaces.** A JDK interface without Java forms and without methods
   (`RandomAccess` and similar markers) that translated classes implement is declared from
   reflection: its marker and class, no code, so that `instance?` works. Interfaces with methods
@@ -626,9 +632,11 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   whose classes are all outside the world is dropped (nothing can throw them); a superinterface
   outside the world stands for its own superinterfaces in the class's `Interfaces` (JDK 21's
   `SequencedCollection` between `List` and `Collection`, before step 5's phase 2B translated
-  it); since A32-edt it is listed there too, as its cut Class object, before them, when the
-  class's package can name it (`out/cut-type-expr`), and so are its superinterfaces outside the
-  world, transitively.
+  it); since A32-edt it is listed there too, as its cut Class object, when the class's package
+  can name it (`out/cut-type-expr`); since review-1206 alone, as the JVM's `getInterfaces()`
+  lists the direct superinterfaces (acea73807 had listed its outside superinterfaces after it,
+  flattened, since the cut class listed only those of the world), its own superinterfaces in its
+  cut class's `Interfaces` (above). One the package cannot name still stands for its own.
 - **The REPL's cut classes and absent members** (amendment M3, accepted 2026-10-09). With
   `--program` (§10.6), j2g reads the embedded namespaces' sources (§10.3), collects the class
   names their forms mention (qualified symbols and their namespaces, import lists, metadata), and
@@ -886,6 +894,13 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     report: `:suffixes []`). Its files are listed and keyed with the `:names-in` rules' (`roots-by-files`). Unit test:
     `test-roots-by-world`'s manifest outside the resources (test/j2g/unit/rootsby/tree), with HEAD's behaviour, an
     unresolved `$NAME/...` glob reading nothing, as the control.
+    Since review-1206 (2026-12-06): bin/java-project's plan makes each `--root NAME=DIR` canonical (a relative one had
+    resolved `$NAME/...` globs into relative ones, which j2g read as resources' globs, matching nothing), and fails on a
+    `$NAME/...` path that still does not resolve into an absolute one; j2g refuses a glob that reaches it as `$NAME/...`
+    (`meta/unresolved-glob!`); `meta/glob-files` follows a symbolic link to a directory but not into a cycle (a
+    directory whose canonical path is an ancestor's, `meta/walk-files`); a `:names-in` file over the 16 MiB is skipped
+    with a warning naming it. A `:names-in` file's pattern lines (`a.b.*`, a serial filter's package pattern) root
+    no class of the package: their token is the package's name (`a/b`), which roots a class only when one is so named. Unit test: `test-roots-by-paths`.
   - **A pruned class reached at run time.** It stays declared, marked analyzed with the failure "pruned before the
     analysis (j2g --prune, A30): ..." (its own header and member failures dropped from the load's), and is not analyzed
     or translated. A kept class's code that used one (an edge the scan missed) gets the refusal's stubs (A7): reach
@@ -1275,7 +1290,9 @@ only over package-private methods it cannot see, whose dispatch name its own Go 
 non-leaf's `Impl_`) would take; so the package-private family is renamed, the private method keeps its name
 (`vbase` finds it first in the receiver's chain, as method resolution does). The check's error names why a
 pair stays one (`m/pp-families`' `:refused`: an interface's method, a jrt class's, or a declaration
-overriding both sides).
+overriding both sides). A family's first refusal is its reason, kept when a later pair of the same family renames
+it (review-1206: the refused pair's sides then share the new name, and the check named no reason, "no family renamed
+apart").
 
 **Locals, parameters, labels.** Local and parameter names are kept, munged as Clojure's
 `munge` does for the characters Go does not allow (hand-written Java forms use Clojure names:

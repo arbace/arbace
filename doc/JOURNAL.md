@@ -34157,3 +34157,92 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
 - Since then: G2's classes file (g2a 7a7ab70, `test/g2/divergences.edn`, `:flaky-jdk` with its 120 rows, the judge strict on
   each row's result) makes round 3 869 of 870 by the judge, its one unclassed non-pass testBadXml (fixed by fea9dc574, round 4
   running); G1's job 1 has its record (g1i 7e8bff4, `results/job1-samples.edn`, transcribed from the journal of 2026-12-05).
+
+## 2026-12-06: review-1206's findings fixed (branch `review-fixes-1206`, from `mac/review-1206` 745ef1a0f: n2-1205's 0e0931edf and the reviewer's failing fixture)
+
+Light, targeted tests only, on n2-1205's host `g4-host-arbace` (its arbace.classes and j2g reloaded from the checkout,
+RT.toolSource) and javac's tool `javac-9ca3867c019561db2d88`; each fix with a check that fails on HEAD.
+- 1 (af856379e, important): a record component named `nil` with an explicit (non-compact) canonical constructor printed
+  `R(int nil_)`, which javac refuses (JLS 8.10.4: the components' names). `convert/param-forms` names the parameters of a
+  record's canonical constructor (javac's RECORD flag on the constructor; the native provider sets it too, decls.ae) by
+  `member-name`, `R/nil`, as the compact constructor's locals; `print/ctor-lines` prints an explicit canonical constructor
+  (a parameter that is a qualified component) through `compact-locals` too, its parameters and body: `R(int nil) { this.nil
+  = nil + 1; }` (the printer qualifies the field, the local shadowing it). The analysis binds the parameter by its symbol;
+  its `MethodParameters` name is `nil` (javac's; `nil_` before). Test: the sample `test/repr/java/java/sample/NilCanonical.java`
+  (expected forms by `bin/repr-java check --update`, the baseline's hashes unchanged; `roundtrip --corpus samples --text
+  --record`: forms, ae, classes, record, text, anew pass, 29/26 files); its read with `--no-javac` gives the same forms;
+  the interpreted level (`test/java/run.ae`, `--load files` and `do`) prints the JDK's `4 4` and `captured 5 val$nil`;
+  `parse-check` and `front-check` on samples pass. Control: HEAD's converter (the reviewer's fixture
+  `test/repr/java/review-1206/nil-canonical.bash`, now removed: the sample covers it) prints Java javac refuses.
+- 4 (af856379e): the capture field of a compact constructor's component `R/nil` was named `val$R/nil`
+  (`arbace.classes.analyze/capture-field-name`, j2g's `decls/capture-field-name`): both take the local's name, `val$nil`,
+  javac's. No such capture could happen yet: the analysis bound every compact constructor component as assignable, so
+  capturing one failed ("Cannot capture mutable local", for any name: javac accepts it); now only the components the body
+  `set!`s are assignable, the others effectively final (`analyze-ctor-body`). Tests: `bin/j2g-unit`'s `test-capture-nil`
+  (fixture `test/j2g/unit/capnil`: the anonymous class's capture, both names `val$nil`; 3 checks fail with HEAD's
+  analyze and decls, the fixture refused), NilCanonical's interpreted run; control by hand: the mutability fix with HEAD's
+  name gives `captured 5 val$Captured/nil`.
+- 2a (acea73807): `instanceof ActionListener[]` was `J2g_Discard` (false), its cast a stub. `code/outside-interface-array?`:
+  an array of an outside interface is tested and cast by the array tests with the cut Class object as the component
+  (`RefArray_InstanceOf`/`RefArray_Cast`, `ArrayClass` for more dimensions), the JVM's covariance (a `Ticks[]` is one;
+  checked on the JDK: `new R[1] instanceof MouseListener[]` true); `missing-reason` no longer stubs the cast.
+- 2b (acea73807): cut interfaces listed only their superinterfaces of the world, so `MouseListener.class.isAssignableFrom(
+  MouseInputListener.class)` was false; acea73807 had flattened the outside superinterfaces into the implementer's
+  `Interfaces` instead (after the interface itself), which reached them from the implementer alone and made its
+  `getInterfaces()` differ from the JDK's. Now `out/cut-closure` (main: once, before jrt's `j2g_cut.go` is written) adds
+  the outside superinterfaces of every cut interface, transitively, to the cuts; `cut-forms` names them in the cut
+  interface's `Interfaces`; `class-registration` lists an outside interface it can name alone. The JDK's answers (a probe
+  on jdk26u's build): `R.getInterfaces()` [MouseInputListener], MouseInputListener's [MouseListener, MouseMotionListener],
+  ActionListener's [EventListener], `isAssignableFrom` true; the unit test holds those orders. The closure also adds
+  cut classes to any program whose cut interfaces have outside superinterfaces (a bigger `j2g_cut.go`; not measured here,
+  no build: the next gate build of this branch shows it). Tests: `test-outside-iface` extended (fixture's `Tests`: `isListeners`, `asListeners`,
+  `isListeners2`, `isEvents`): 17 checks, 8 fail with HEAD's code, controls (the cuts not closed; `AWTEvent[]` still
+  discarded).
+- 3 (f914ecaf4, 73499fc3e): a relative `--root NAME=DIR` gave relative `$NAME/...` globs, which j2g read as resources'
+  globs, matching nothing. `java.project/plan` makes each root canonical and fails on a `$NAME/...` path that is still not
+  absolute; j2g refuses a glob that reaches it as `$NAME/...` (`meta/unresolved-glob!`; `test-roots-by-world`'s HEAD
+  control now expects the refusal). Nits of the same commits: `glob-files` walks with `meta/walk-files`, which follows a
+  symbolic link to a directory but not into a cycle (an ancestor's canonical path; file-seq looped); a `:names-in` file
+  over 16 MiB warns; J2G-SPEC states that pattern lines (`p.*`) root nothing. Test: `test-roots-by-paths` (a temporary tree
+  with a cycle and a link, a plan with a relative root, the size warning, the refusal): 2 checks fail with HEAD's
+  project.ae; with HEAD's meta the walk does not end (killed at the timeout).
+- Nit (c642b781e): `key-families` overwrote a family's refusal with a later pair's, and dropped it when a later pair
+  renamed the family; the first reason is kept, and kept when renamed (the check then reports it, not "no family renamed
+  apart"). Test: `test-pp-refused-reason` (the model's world functions stubbed by `with-redefs`); fails with HEAD's model.
+- Nits (fea9dc574): `newBundle` finds the class by `Class.forName(name, false, null)`, as jdk26u's `Control.newBundle0`'s
+  `loader.loadClass` (not initialized); `jdk/forms/java/util/ResourceBundle.ae` regenerated the light way (the overlay
+  alone, `read-jdk --check --no-javac --origins` on javac's tool: HEAD's overlay so read gives HEAD's form byte for byte;
+  the only change `(Class/forName name false nil)`). `test/jrt/rbprops.ae` pins the default locale to en_US (the JDK run's)
+  and takes `--default-locale TAG`; a ninth case, `rbtest.Init` (no bundle, its initializer sets a property, and
+  `Init.properties`), whose JDK 26 answer is `PropertyResourceBundle`, uninitialized. `bin/jrt rbprops --copy`: 9 of 9;
+  controls: `--cut` 2 of 9, crossed answers 1 of 9, the new fr_FR default locale 8 of 9 (all must fail); HEAD's form with
+  `--copy` 8 of 9 (`initialized="yes"`).
+- `bin/j2g-unit` (on the host above, the checkout's j2g and arbace.classes): 474 pass, the 7 known failures (type
+  annotations, six invokers) and no other.
+- Keys: `gate_key`, `gate_rest_key`, `arbace_runtime_key`, `arbace_javac_key` and `arbace_javac_rest_key` all move
+  (arbace/classes, arbace/j2g, the overlay and its form, bin/jrt).
+
+## 2026-12-06: review3-1206's finding fixed: the compact constructor's `set!` scan keeps to the constructor's scope (branch `review-fixes2-1206`, from `mac/review-fixes-1206` 550bf7835)
+
+- The finding (review3-1206 of 550bf7835, its failing fixture `mac/review3-1206` dc0dee68b, cherry-picked): fix 4's scan
+  in `analyze-ctor-body` (`arbace/classes/analyze.ae`) took every `(set! sym ...)` anywhere in a compact record
+  constructor's body as an assignment of the component `sym`, also inside an anonymous or local class's method, whose own
+  local may shadow the component's name (Java allows it there; repr/java keeps the name). The component was then marked
+  assignable, and its capture refused, "Cannot capture mutable local x", where javac accepts the program.
+  `J2G_UNIT_ONLY=capture-shadow bin/j2g-unit` failed on 550bf7835.
+- The fix: `compact-assigned`, the scan, walks the constructor's own scope only. It does not walk a lambda, a function, a
+  method reference or a nested class's members (`lambda`, `lambda*`, `fn`, `fn*`, `letfn`, `method-ref`, `method-ref*`,
+  `defclass`, `deftype`, `deftype*`, `defrecord`, `reify`, `reify*`, `proxy`); of an `anon` (and `class* :anon`) it walks
+  the constructor arguments, of a `letclass` (`class* :local`) the body after the specs, which are the constructor's; a
+  `let`, `let*`, `loop` or `loop*` binding of a name hides it from the forms after it (hand-written forms; Java itself
+  forbids a local of a component's name in the constructor's own scope). An assignment of the component inside a lambda
+  or a nested class's method is refused by `analyze-set!`'s "Cannot assign captured local" (the binding's frame is not
+  the method's), as javac refuses it ("must be final or effectively final"). The alternative, a scope-aware walk into
+  the nested classes' methods (their parameters and locals), was not taken: those assignments are illegal Java anyway,
+  and the analysis refuses them by itself.
+- Test: `test-capture-shadow` (the reviewer's `test/j2g/unit/capshadow`) passes; it fails with 550bf7835's analyze.ae
+  (Cannot capture mutable local x). Its controls, the new fixture `test/j2g/unit/capassign` (`ca.Lam`: the component
+  assigned in a lambda of the fixture's own functional interface `ca.Act`; `ca.Anon`: assigned in an anonymous class's
+  method), both refused with "Cannot assign captured local x".
+- `bin/j2g-unit` whole (on `n2-1205/.tmp/g4-host-arbace`, the checkout's j2g and arbace.classes): 477 pass, the 7 known
+  failures (type annotations, six invokers) and no other.

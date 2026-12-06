@@ -386,7 +386,10 @@ place Java allows annotations:
   `C/name`, which names the member `name`: `(method ^:public ^:static List/nil ...)` declares
   javac's `List.nil()`, since a bare `nil` reads as the literal. Calls are written as usual,
   `(List/nil)`. A record component so named is `R/nil` too (`(defclass ^:record R [^int R/nil])`),
-  and so is the local of a compact constructor that it is (`(< R/nil 0)`, `(set! R/nil ...)`); an
+  and so is the local of a compact constructor that it is (`(< R/nil 0)`, `(set! R/nil ...)`) and
+  the parameter of an explicit canonical constructor (`(constructor [this ^int R/nil] ...)`: JLS
+  8.10.4 requires the components' names, so repr/java does not rename it; its `MethodParameters`
+  name, and a local or anonymous class's capture field, `val$nil`, are the name's); an
   enum constant so named is `E/nil` in an enum switch's label as in its `constants` (the label's
   class is not read). Locals, parameters and pattern bindings so named are renamed by repr/java,
   `nil_`, or with more underscores when the compilation unit has a variable of that name, so the
@@ -584,7 +587,10 @@ default with `(.m Iface/super ...)`.
   `MethodParameters` attribute, as javac emits for it). `toString`, `hashCode` and `equals`,
   unless written, are derived with an `invokedynamic` to `ObjectMethods.bootstrap`, as javac does.
 - A compact canonical constructor is `(constructor ^:compact [this] body*)`: the components are
-  in scope as assignable locals, and the fields are assigned from them at the end.
+  in scope as locals, and the fields are assigned from them at the end. A component the body
+  assigns (a `set!` of its symbol) is an assignable local; the others are effectively final, so a
+  local or anonymous class may capture them, as javac allows (2026-12-06; before, every component
+  was assignable and none could be captured).
 - Generic records take `:type-params`; component types may be generic.
 
 ### 4.12 Annotation types

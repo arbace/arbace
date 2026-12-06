@@ -16,7 +16,7 @@
 
   Run on an executable (bin/jrt rbprops [EXE]) as
 
-    ARBACE_PATH=test:test/jrt/rbprops EXE -m jrt.rbprops check [--copy FORMS [--cut]] [--control]
+    ARBACE_PATH=test:test/jrt/rbprops EXE -m jrt.rbprops check [--copy FORMS [--cut]] [--control] [--default-locale TAG]
 
   check: java.util.ResourceBundle/getBundle, the executable's (its translated jrt overlay: a build of the change).
   --copy FORMS: the logic of a converted ResourceBundle.ae (jdk/forms/java/util/ResourceBundle.ae) proved on any
@@ -27,7 +27,10 @@
   the parent in a map the descriptions walk as getObject walks parent. --cut (a negative control): newBundle's
   java.properties format cut (Class.getResourceAsStream answers null), the java.class format alone, as HEAD's jrt before
   jrt-rbprops-1206: must fail. --control (the comparison's negative control): each case held to the next case's
-  answer: must fail. Prints a line a case and exits 1 when one fails."
+  answer: must fail. The default locale is pinned to en_US, the JDK run's (review-1206); --default-locale TAG sets another
+  (bin/jrt's control, fr-FR: must fail). The ninth case (review-1206): a class of a bundle's name that is no
+  ResourceBundle is not initialized by the lookup (the JDK's loadClass), its .properties file found. Prints a line a case
+  and exits 1 when one fails."
   (:require [arbace.walk :as walk]
             [arbace.java.io :as io])
   (:import (java.io File PushbackReader)
@@ -49,6 +52,17 @@
 
 (defn- describe [b & ks]
   (apply str (kind b) (for [k ks] (str " " k "=" (pr-str (value b k))))))
+
+(defn- define-init!
+  "Defines rbtest.Init (by the interpreter, once): a class that is no ResourceBundle, of a bundle's name, whose
+  initializer sets the system property rbprops.init (review-1206: newBundle finds the class as the JDK's loadClass does,
+  without initializing it)."
+  []
+  (when-not (try (Class/forName "rbtest.Init" false nil) (catch Throwable _ nil))
+    (binding [*ns* (create-ns 'rbtest)]
+      (eval '(arbace.core/refer 'arbace.core))
+      (eval '(defclass ^:public Init
+               (field ^:public ^:static ^String marker (System/setProperty "rbprops.init" "yes")))))))
 
 (defn- cases
   "[name thunk JDK's answer] a case: the thunk's description of what get (base name, locale) answers."
@@ -78,7 +92,11 @@
     "MissingResourceException \"Can't find bundle for base name rbtest.Missing, locale en_US\" \"rbtest.Missing_en_US\" \"\""]
    ["an embedded resource's bundle: java.xml's XMLMessages"
     #(describe (get "com.sun.org.apache.xerces.internal.impl.msg.XMLMessages" Locale/US) "ETagRequired")
-    "properties ETagRequired=\"The element type \\\"{0}\\\" must be terminated by the matching end-tag \\\"</{0}>\\\".\""]])
+    "properties ETagRequired=\"The element type \\\"{0}\\\" must be terminated by the matching end-tag \\\"</{0}>\\\".\""]
+   ["a class of the bundle's name that is no ResourceBundle: not initialized, its .properties file the bundle"
+    #(do (define-init!)
+         (str (describe (get "rbtest.Init" Locale/ROOT) "k") " initialized=" (pr-str (System/getProperty "rbprops.init"))))
+    "properties k=\"from Init.properties\" initialized=nil"]])
 
 (defn- read-all [^File f]
   (with-open [r (PushbackReader. (io/reader f))]
@@ -147,10 +165,14 @@
   (let [[verb & opts] argv
         copy (second (drop-while #(not= "--copy" %) opts))
         cut (some #{"--cut"} opts)
-        control (some #{"--control"} opts)]
+        control (some #{"--control"} opts)
+        ;; review-1206: the default locale pinned to the JDK run's, en_US (the cases' fallbacks depend on it), whatever
+        ;; the host's; --default-locale TAG another (bin/jrt's control: fr-FR must fail)
+        tag (or (second (drop-while #(not= "--default-locale" %) opts)) "en-US")]
     (when-not (= verb "check")
-      (println "usage: jrt.rbprops check [--copy FORMS [--cut]] [--control]")
+      (println "usage: jrt.rbprops check [--copy FORMS [--cut]] [--control] [--default-locale TAG]")
       (System/exit 2))
+    (Locale/setDefault (Locale/forLanguageTag tag))
     (let [get (if copy
                 (define-copy! copy cut)
                 (fn [b l] (ResourceBundle/getBundle b l)))]
