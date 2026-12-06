@@ -57,4 +57,14 @@ impl Two for S {}
 fn two_i8(d: &dyn Two) -> u8 { <dyn Two as Baz<i8>>::z(d) }
 fn two_u8(d: &dyn Two) -> u8 { <dyn Two as Baz<u8>>::z(d) }
 
+// A3: a trait object's method as a function pointer (resolve_for_fn_ptr): an impl for the dyn type's item, the principal's
+// method's virtual ReifyShim
+trait Other { fn g(&self) -> u8; }
+impl<'a> Other for dyn Dy + 'a { fn g(&self) -> u8 { 7 } }
+fn fn_ptrs(d: &'static (dyn Dy + 'static)) -> u8 {
+    let fp: fn(&'static (dyn Dy + 'static)) -> u8 = <dyn Dy as Other>::g;
+    let fv: fn(&'static (dyn Dy + 'static)) -> u8 = <dyn Dy as Dy>::f;
+    fp(d) + fv(d)
+}
+
 fn main() {}

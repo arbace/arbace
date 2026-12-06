@@ -2714,7 +2714,10 @@
   "A call's function constant's symbol (the helper's :fn-symbol): its resolved instance's, a #[track_caller] one's ReifyShim;
   RF14: an item whose attributes core's sources do not show refused, as its callee fact is"
   [cd args]
-  (if (and (trait-method? cd) (let [a (first args)] (and (vector? a) (= :dyn (first a)))))
+  (if (and (trait-method? cd) (let [a (first args)] (and (vector? a) (= :dyn (first a))))
+           ;; (queue 600l, the host's review batch A: only when the object answers the method's trait ref, virtual-fact's rule;
+           ;; an impl for the dyn type, `impl<'a> Other for dyn Tr + 'a`'s g, is resolved as any trait method, Item)
+           (try (object-candidate? (:principal (second (first args))) cd args) (catch Throwable _ true)))
     ;; queue 524 (C3): a trait method on a trait object (callee-fact's Virtual): the constant as a function pointer,
     ;; Instance::resolve_for_fn_ptr's ReifyShim of the virtual instance (`<dyn Shape as Shape>::name::{shim:reify#0}`)
     (reify-mangle cd (erase-regions args))
@@ -3499,6 +3502,7 @@
                                                 blocks)))))
          (catch Throwable _ b))))
 
+(declare virtual-call?)   ; queue 600l: program-facts' reified trait methods, below
 (defn program-facts
   "Within build-program's bindings: the program's native facts over its built BODIES ([[name body err] ...]); STD-CALLS (RFP49
   (a)): the record's std bodies' function constants [PATH ARG-FORMS], whose local instances the collector adds"
@@ -3644,6 +3648,20 @@
                                                      :let [o (nth rv 2) ft (when (and (seq? o) (= 'const (first o))) (:tc (meta (nth o 2 nil))))]
                                                      :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))]
                                                  (second ft))
+                                               ;; (queue 600l: and a trait method it reifies, by its resolution (resolve_for_fn_ptr: the
+                                               ;; impl's item, `<dyn Tr as Other>::g` the local `impl Other for dyn Tr`'s), as a call's;
+                                               ;; a Virtual one's ReifyShim is no body of the program's)
+                                               (for [blk (:blocks b) st (:stmts blk)
+                                                     :when (and (seq? st) (= 'assign (first st)))
+                                                     :let [rv (nth st 2 nil)]
+                                                     :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                                     :let [o (nth rv 2) ft (when (and (seq? o) (= 'const (first o))) (:tc (meta (nth o 2 nil))))]
+                                                     :when (and (vector? ft) (= :fndef (first ft)) (trait-method? (second ft))
+                                                                (not (virtual-call? (second ft) (erase-regions (nth ft 2)))))
+                                                     :let [r (try (resolve-instance (second ft) (erase-regions (nth ft 2))) (catch Throwable _ nil)) [rd rargs] r]
+                                                     :when (and r (nil? (nth r 2 nil)))
+                                                     :let [k (local-key rd rargs)] :when k]
+                                                 k)
                                                ;; RFP44 (a): the methods of the vtables its unsizing casts make
                                                (for [[_ _ c tr targs] (when b (dyn-casts b))
                                                      m (try (vtable-methods c tr targs) (catch Throwable _ nil))
@@ -3720,7 +3738,12 @@
                                   :let [o (nth rv 2) ft (when (and (seq? o) (= 'const (first o))) (:tc (meta (nth o 2 nil))))]
                                   :when (and (vector? ft) (= :fndef (first ft)) (not (intrinsic? (second ft))))
                                   :let [[_ cd args] ft]]
-                              [(second o) (try-fact #(if ((:names (attrs-of cd)) "track_caller") (reify-mangle cd args) (instance-symbol {:def cd :args (erase-regions args)})))]))
+                              ;; (queue 600l, the host's review batch A: a trait method's by resolve_for_fn_ptr's rule, call-fsym's:
+                              ;; resolved to its impl's item, a Virtual one's ReifyShim (`<dyn Tr as Tr>::f`), as core-facts' are;
+                              ;; it was the unresolved [def args]'s symbol, `<dyn Tr as Other>::g` the trait's item)
+                              [(second o) (try-fact #(cond (trait-method? cd) (call-fsym cd args)
+                                                           ((:names (attrs-of cd)) "track_caller") (reify-mangle cd args)
+                                                           :else (instance-symbol {:def cd :args (erase-regions args)})))]))
           statics (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")]
                              [(str (second (:data d))) (try-fact #(hash-map :symbol (instance-symbol {:def (:id d) :args []})
                                                                             :def (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")))]))
