@@ -327,8 +327,9 @@ alloc_iface() {
 # facts read from it), its facts into .tmp/rust-front/std/std-iface.edn and compared with the helper's (std-iface.edn.report);
 # queue 400: std's vendored dependencies libc and hashbrown (library/vendor; their names and facts are none of the helper's) read
 # natively first, their module files, index and interface pass (DEPS_IFACE_ROUNDS, default 3; about 20 minutes, libc's 48 files
-# and hashbrown's 17) cached in .tmp/rust-front/std/deps/ (remove it after a change to the reader, the expansion or the
-# collection, as index.edn); STD_DEPS=0 leaves them out (std's names as before)
+# and hashbrown's 17) cached in .tmp/rust-front/std/deps/, each file by the key of its inputs beside it (FILE.key, alloc-check's
+# deps-key: the pass's sources, std's names and interface, the library, the rounds; queue 600, the host's batch G), so a stale one
+# is made again on its own; STD_DEPS=0 leaves them out (std's names as before)
 #   bin/rust-front std-iface [FILE...]     the pass over std's module files (or FILEs, a module after the ones it names) and the
 #                                         compare of the modules passed (STD_IFACE_ROUNDS, default 2); GOMEMLIMIT 2400MiB
 #   bin/rust-front std-iface --list        std's module files
