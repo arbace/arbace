@@ -617,7 +617,11 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   `ArrayClass`), true for a `Ticks[]` by the JVM's covariance. A cut interface's `Interfaces` name
   its superinterfaces outside the world as cut classes too (`out/cut-closure` puts them among the
   cuts once, before jrt's `j2g_cut.go` is written), so `MouseListener.class.isAssignableFrom(
-  MouseInputListener.class)` holds and its `getInterfaces()` is the JDK's.
+  MouseInputListener.class)` holds and its `getInterfaces()` is the JDK's. A superinterface whose Go
+  name another cut of its package has (since branch `n3-fixes-1206`: `javax.print.attribute.AttributeSet`
+  beside `javax.swing.text.AttributeSet`, both `AttributeSet_class` in jrt) is left out, the cuts taken
+  in order and the first kept, as a `--program`'s cut candidate is (§10.6): the cut interface stands for
+  that one's own superinterfaces, as before review-1206.
 - **Reflected marker interfaces.** A JDK interface without Java forms and without methods
   (`RandomAccess` and similar markers) that translated classes implement is declared from
   reflection: its marker and class, no code, so that `instance?` works. Interfaces with methods
@@ -832,11 +836,16 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   `PwOrdered<PwLevel>`, so the analysis makes the `order(Object)` bridge, the platform's own bridge being left out with
   the synthetic methods), a type argument naming a type variable the variant lacks or a class that does not exist
   refusing the class ("A8c: the platform's C implements I with type arguments naming ..."), and the class's interfaces
-  take the platform's declared order, then the variant's own the platform has not (Color: `Paint`, `Serializable`,
-  `Transparency`). It takes too its public and protected methods, neither
+  take the platform's declared order, then the variant's own the platform has not, but those the platform's interfaces
+  extend, transitively (since branch `n3-fixes-1206`: the variant's stand-in for an interface it cut, Color's
+  `Transparency` for `Paint`, is dropped once that interface is back), so that they are the direct interfaces alone, as
+  `getInterfaces()` lists them (Color: `Paint`, `Serializable`, the JDK's; `Transparency` reached through `Paint`). It
+  takes too its public and protected methods, neither
   abstract, synthetic nor bridges, that it neither has nor inherits concretely through the supertypes it declares (a
   default of an interface the completion added is not inherited so: the platform's override of it is an outside member,
-  never the default run in its place) and whose descriptors' classes exist
+  never the default run in its place; since `n3-fixes-1206` neither is one the completion added to a supertype, a
+  completed superclass's: `analyze/completion-supertypes` walks the supertypes leaving each class's completed
+  interfaces out) and whose descriptors' classes exist
   (`getComponents(ColorSpace, float[])`, `getColorSpace()`, `createContext(...)`): derived `:outside-member` methods,
   whose Go bodies return `J2g_Missing`'s value, `method C.m(D) is outside the closed world: the world's C lacks it;
   declarations only, from java.desktop (the platform)` (`decls/outside-member-reason`). Constructors and fields are

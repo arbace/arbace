@@ -1259,7 +1259,13 @@
           cut-ifaces (fn [forms g] (ifaces {:forms (filter #(and (seq? %) (= 'go/var (first %)) (= (symbol (str g "_class")) (second %)))
                                                           forms)}))
           closed-file (cut-file (set closed))
-          open-file (cut-file #{mil "java/awt/event/ActionListener"})]
+          open-file (cut-file #{mil "java/awt/event/ActionListener"})
+          ;; n3-fixes-1206: two cut interfaces whose outside superinterfaces are namesakes (both AttributeSet in jrt)
+          pas "javax/print/attribute/AttributeSet" sas "javax/swing/text/AttributeSet"
+          namesakes #{"javax/print/attribute/DocAttributeSet" "javax/swing/text/MutableAttributeSet"}
+          closed-ns (:forms (in #(out/cut-closure namesakes)))
+          var-names (fn [forms] (vec (for [f forms :when (and (seq? f) (= 'go/var (first f)))] (name (second f)))))
+          dups (fn [cuts] (let [vs (var-names (cut-file cuts))] (vec (for [[v k] (frequencies vs) :when (> k 1)] v))))]
       (when (System/getenv "J2G_UNIT_SHOW") (run! prn (:forms ticks)) (run! prn (:forms mouse)) (run! prn (:forms tests)))
       (check "outside iface: the fixture analyzes" (and (seq own) (empty? (:failed world))) (pr-str (:failed world)))
       ;; review-1206: the direct interfaces alone, as the JDK's Ticks.class.getInterfaces() (the cut interface lists its own)
@@ -1279,6 +1285,12 @@
              (pr-str closed-file))
       (check "outside iface: control: the cuts not closed, the cut MouseInputListener stands for its superinterfaces' EventListener"
              (= ["EventListener"] (cut-ifaces open-file "MouseInputListener")) (pr-str open-file))
+      (check "outside iface: namesakes: the closure keeps the first AttributeSet (javax.print's) and leaves javax.swing.text's out"
+             (= (conj namesakes pas) (set closed-ns)) (pr-str closed-ns))
+      (check "outside iface: namesakes: so the cut file declares each Go name once"
+             (empty? (dups (set closed-ns))) (pr-str (dups (set closed-ns))))
+      (check "outside iface: namesakes: control: both AttributeSets cut (the closure before), AttributeSet_class is declared twice"
+             (= ["AttributeSet_class"] (dups (into namesakes [pas sas]))) (pr-str (dups (into namesakes [pas sas]))))
       (check "outside iface: instanceof ActionListener[] is the array test with ActionListener's cut Class object, no J2g_Discard"
              (and is-ls (contains? (heads is-ls) "RefArray_InstanceOf") (contains? (syms is-ls) "ActionListener_class")
                   (not (contains? (heads is-ls) "J2g_Discard")))
@@ -1802,9 +1814,13 @@
         (check "completion: control: with the declarations but no completion, Paints is refused (Color is no Paint)"
                (str/includes? (str (get fd "q/Paints")) "setPaint") (pr-str (get fd "q/Paints")))
         (check "completion: control: without the declarations Paints is refused" (contains? f0 "q/Paints"))
-        (check "completion: Color implements java.awt.Paint (the platform's), in the platform's order, then Transparency"
-               (= ["java/awt/Paint" "java/io/Serializable" "java/awt/Transparency"] (w/with-world w1 (:interfaces (a/decl "java/awt/Color"))))
+        ;; n3-fixes-1206: the variant's own Transparency (Paint's superinterface, its stand-in for Paint) dropped, as the
+        ;; JDK's getInterfaces() lists Paint, Serializable (the control: test-outside-completion-world's)
+        (check "completion: Color implements java.awt.Paint (the platform's), its interfaces the platform's alone, in its order"
+               (= ["java/awt/Paint" "java/io/Serializable"] (w/with-world w1 (:interfaces (a/decl "java/awt/Color"))))
                (pr-str (w/with-world w1 (:interfaces (a/decl "java/awt/Color")))))
+        (check "completion: Color is still a Transparency, through the declared Paint"
+               (w/with-world w1 (binding [env/*declared* d] (env/subclass? "java/awt/Color" "java/awt/Transparency"))))
         (check "completion: getComponents(ColorSpace, float[]) is an outside member naming java.desktop"
                (let [mm (color-method "getComponents" cs)]
                  (and (= :outside-member (:derived mm)) (= "java.desktop (the platform)" (:outside mm))
@@ -1909,8 +1925,24 @@
       (check "paint: the fixture's classes analyze (Painter, Funcs, Groups, the world's Paint, jrt's Color)"
              (not-any? #(contains? f1 %) ["pw/Painter" "pw/Funcs" "pw/Groups" "java/awt/Paint" "java/awt/Color"])
              (pr-str (select-keys f1 ["pw/Painter" "pw/Funcs" "pw/Groups" "java/awt/Paint" "java/awt/Color"])))
-      (check "paint: Color implements the world's java.awt.Paint, in the platform's order (Paint, Serializable), then Transparency"
-             (= ["java/awt/Paint" "java/io/Serializable" "java/awt/Transparency"] (color :interfaces)) (pr-str (color :interfaces)))
+      ;; n3-fixes-1206: the variant's own Transparency, its stand-in for the Paint it cut (Paint extends Transparency), is
+      ;; dropped once Paint is back: the JDK's Color.class.getInterfaces() is [Paint, Serializable]
+      (check "paint: Color implements the world's java.awt.Paint, its interfaces the platform's alone, in its order (Paint, Serializable)"
+             (= ["java/awt/Paint" "java/io/Serializable"] (color :interfaces)) (pr-str (color :interfaces)))
+      (check "paint: Color is still a Transparency (through Paint)"
+             (w/with-world w1 (env/subclass? "java/awt/Color" "java/awt/Transparency")))
+      (let [;; the rule before: the variant's own interfaces the platform lacks kept after the platform's
+            keep-own (let [f (outside/completion d)]
+                       (fn [what n have]
+                         (let [v (f what n have)]
+                           (if (and (= what :interfaces) v)
+                             (vec (concat v (remove (set v) have)))
+                             v))))
+            wk (load keep-own)]
+        (check "paint: control: with the variant's own interfaces all kept (the rule before) Color lists Transparency third"
+               (= ["java/awt/Paint" "java/io/Serializable" "java/awt/Transparency"]
+                  (w/with-world wk (:interfaces (a/decl "java/awt/Color"))))
+               (pr-str (w/with-world wk (:interfaces (a/decl "java/awt/Color"))))))
       (check "paint: Paint's abstract createContext is Color's outside member (its body throws)"
              (and cc (= :outside-member (:derived cc))) (pr-str cc))
       (check "paint: control: with A8c's rule before (outside interfaces only) Painter is refused at setPaint"
@@ -1947,19 +1979,22 @@
       ;; fixture's world variants) over the world's PwOrdered<T> and PwShape (a default area())
       (let [pk (fn [n] [:arbace.j2g.outside/platform n])
             cls (fn [n & args] {:t :class :name n :args (vec args)})
-            plat (fn [n ifaces supers methods]
+            plat (fn [n ifaces supers methods & [sup]]
                    (edge/facets-value
                      {:exists true :outside "java.desktop (the platform)"
-                      :info {:name n :flags 1 :super "java/lang/Object" :interfaces ifaces :interface? false :fields []
+                      :info {:name n :flags 1 :super (or sup "java/lang/Object") :interfaces ifaces :interface? false :fields []
                              :methods (vec (for [[nm desc fl] methods] {:name nm :desc desc :flags fl :throws []}))}
-                      :generics {:tparams [] :supers (vec (cons (cls "java/lang/Object") supers)) :methods []}}))
+                      :generics {:tparams [] :supers (vec (cons (cls (or sup "java/lang/Object")) supers)) :methods []}}))
             fake {(pk "java/awt/PwLevel") (plat "java/awt/PwLevel" ["java/awt/PwOrdered"]
                                                 [(cls "java/awt/PwOrdered" (cls "java/awt/PwLevel"))]
                                                 [["order" "(Ljava/awt/PwLevel;)I" 1] ["order" "(Ljava/lang/Object;)I" 0x1041]])
                   (pk "java/awt/PwOdd") (plat "java/awt/PwOdd" ["java/awt/PwOrdered"]
                                               [(cls "java/awt/PwOrdered" {:t :tvar :sym 'U})] [["order" "(Ljava/lang/Object;)I" 1]])
                   (pk "java/awt/PwBox") (plat "java/awt/PwBox" ["java/awt/PwShape"] [(cls "java/awt/PwShape")]
-                                              [["area" "()D" 1] ["side" "()D" 1]])}
+                                              [["area" "()D" 1] ["side" "()D" 1]])
+                  ;; n3-fixes-1206: PwSup implements PwShape without overriding area(); PwSub, its subclass, overrides it
+                  (pk "java/awt/PwSup") (plat "java/awt/PwSup" ["java/awt/PwShape"] [(cls "java/awt/PwShape")] [["side" "()D" 1]])
+                  (pk "java/awt/PwSub") (plat "java/awt/PwSub" [] [] [["area" "()D" 1] ["depth" "()D" 1]] "java/awt/PwSup")}
             fd (reify arbace.lang.ILookup
                  (valAt [_ k] (if (contains? fake k) (get fake k) (get d k)))
                  (valAt [_ k nf] (if (contains? fake k) (get fake k) (get d k nf))))
@@ -1982,7 +2017,15 @@
             in (fn [w n k] (w/with-world w (k (a/decl n))))
             order-bridge (fn [w] (some #(when (and (= "order" (:name %)) (= "(Ljava/lang/Object;)I" (:desc %))) %)
                                        (in w "java/awt/PwLevel" :methods)))
-            area (fn [w] (some #(when (and (= "area" (:name %)) (= "()D" (:desc %))) %) (in w "java/awt/PwBox" :methods)))]
+            area (fn [w & [c]] (some #(when (and (= "area" (:name %)) (= "()D" (:desc %))) %) (in w (or c "java/awt/PwBox") :methods)))
+            ;; the rule before n3-fixes-1206: only the class's own completed interfaces left out of the inherited methods
+            own-only (fn [f] (fn [what n have]
+                               (f what n (if (= what :methods)
+                                           (concat have (for [s (env/all-supertypes (:super (env/info! n))) mm (:methods (env/info! s))
+                                                              :when (zero? (bit-and (long (:flags mm)) 0x0400))]
+                                                          [(:name mm) (:desc mm)]))
+                                           have))))
+            wo (load (own-only (outside/completion fd)))]
         (check "generic: the fixture's classes analyze (PwLevel, PwBox, Ordered)"
                (not-any? #(contains? f3 %) ["java/awt/PwLevel" "java/awt/PwBox" "java/awt/PwOrdered" "java/awt/PwShape" "pw/Ordered"])
                (pr-str (select-keys f3 ["java/awt/PwLevel" "java/awt/PwBox" "java/awt/PwOrdered" "java/awt/PwShape" "pw/Ordered"])))
@@ -2001,6 +2044,14 @@
                (= :outside-member (:derived (area w3))) (pr-str (area w3)))
         (check "default: control: with every supertype's concrete method present (j2g-paint-1206's rule) area() is the default's"
                (nil? (area wa)) (pr-str (area wa)))
+        (check "default: the chain analyzes (PwSup, PwSub), PwSup completed with PwShape"
+               (and (not-any? #(contains? f3 %) ["java/awt/PwSup" "java/awt/PwSub"])
+                    (= ["java/awt/PwShape"] (in w3 "java/awt/PwSup" :interfaces)))
+               (pr-str [(select-keys f3 ["java/awt/PwSup" "java/awt/PwSub"]) (in w3 "java/awt/PwSup" :interfaces)]))
+        (check "default: PwSub's override of the default area() of its completed superclass's completed PwShape is its outside member"
+               (= :outside-member (:derived (area w3 "java/awt/PwSub"))) (pr-str (area w3 "java/awt/PwSub")))
+        (check "default: control: with only the class's own completed interfaces left out (the rule before) PwSub's area() is the default's"
+               (nil? (area wo "java/awt/PwSub")) (pr-str (area wo "java/awt/PwSub")))
         (let [as-iface (fn [iface?] (let [p (assoc-in (plat "java/awt/PwShape" ["java/awt/PwOrdered"] [(cls "java/awt/PwOrdered" (cls "java/lang/String"))] [])
                                                       [:info :interface?] iface?)]
                                       (reify arbace.lang.ILookup

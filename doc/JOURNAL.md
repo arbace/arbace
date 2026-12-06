@@ -34384,3 +34384,44 @@ RT.toolSource) and javac's tool `javac-9ca3867c019561db2d88`; each fix with a ch
   the same 7 on HEAD's tree with the same host.
 - The build's proof (a G2 round with the change, its `jrt-lacks.txt` empty) is left to the night. doc/go/JRT-NOTES.md, "The Ghidra demo's
   G2: three gaps of jrt closed or refused", records it.
+
+## 2026-12-06: the review of n3-1206 before its night: A8c's completion and the cut closure (branch `n3-fixes-1206`)
+
+The review of n3-1206 (at 76bbb6df0) found three faults in A8c's completion (`j2g-paint2-1206`) and review-1206's cut closure, and
+asked about a fourth. Each was checked against 76bbb6df0 by a fixture first; the three are fixed, each test failing on 76bbb6df0 and
+each with a negative control that reproduces the rule before.
+- The completed interfaces were more than `getInterfaces()`'s (`arbace/j2g/outside.ae`, `completion`'s `:interfaces`): the platform's
+  interfaces, then every interface of the variant's own that the platform lacks, so jrt's Color listed `Paint`, `Serializable`,
+  `Transparency`, where the JDK lists `Paint`, `Serializable`: `Transparency` is the variant's stand-in for the `Paint` it cut. Now a
+  variant-own interface that the platform's interfaces extend, transitively (their platform infos: `[::platform I]`, else the declared
+  `I`), is dropped. Color is still a `Transparency` through `Paint` (world or declared; `m/all-supertypes` counts a world interface
+  reached through one outside, so its marker stays). Tests: `test-outside-completion-world` and `test-outside-completion` expect the
+  JDK's list and check `env/subclass?` Color `Transparency`; the control keeps the own interfaces (a wrapper) and lists `Transparency`
+  third. Alternative: dropping only the interfaces the variant declares that the platform's class has transitively, whatever the
+  platform declares directly: the same here, wider in principle (a variant-own interface the platform reaches only through its
+  superclass is not the stand-in this case is).
+- The completed-interfaces rule did not reach a superclass (`arbace/classes/analyze.ae`, the inherited-concrete set of
+  `resolve-members!`): only the class's own `:completed-interfaces` were left out, so the default of an interface the completion added to
+  a completed superclass counted as inherited, and the subclass's platform override of it was no outside member (the default would run
+  in its place). Now `completion-supertypes` walks the supertypes, each class's completed interfaces left out unless reached otherwise.
+  Fixture `test/j2g/unit/paint/java/awt/PwChain.ae` (PwSup, PwSub extends PwSup; faked platforms: PwSup implements PwShape without
+  `area()`, PwSub overrides it): PwSub's `area()` is its outside member; the control (only the class's own completed interfaces left out,
+  a wrapper adding the superclass's whole supertypes) leaves it the default's.
+- `out/cut-closure` had no simple-name guard (`arbace/j2g/out.ae`): two closure-added superinterfaces of one Go name in one package would
+  both be `X_class` and fail j2g's duplicate Go name check (not triggered today). Now a superinterface whose `[package, go-name]` another
+  cut has is left out, the cuts taken in sorted order and the first namesake kept, as main.ae leaves out a `--program` cut candidate;
+  the cut interface's ClassInfo then stands for that one's own superinterfaces (cut-forms' `cls-i`), as before review-1206. Test in
+  `test-outside-iface`: the cuts `javax.print.attribute.DocAttributeSet` and `javax.swing.text.MutableAttributeSet` close over
+  `javax.print.attribute.AttributeSet` alone, the cut file declaring each Go name once; the control (both AttributeSets cut) declares
+  `AttributeSet_class` twice. Alternative: unique Go names for a namesake (a renames entry, or `m/go-name`'s `Cut_` scheme): keeps the
+  subtyping, but the name must be decided before any form names the class, which needs a mutable set in `m/*w*` that `m/go-name`
+  consults; left for a namesake that matters.
+- Not changed: the fourth (a split program's cut C whose closure-added superinterface S lies in a package C's cannot name, so C's
+  ClassInfo stands for S's supers and an implementer is no S). Not confirmed: a closure-added S is a JDK class (`:jrt`) or an outside
+  jar's (`:lang`), both of rank 0 and nameable from every package `cut-type-expr` admits (a JDK interface extends neither a `:lang` class
+  nor a compiled namespace's); a split program's own cut classes have their supertypes at or below their package by stage (c)'s cut
+  edges (§4.2). No fixture could build the case without breaking one of these.
+- J2G-SPEC §4.1 (the cut classes; A8c's (3)) says so. `bin/j2g-unit` whole on the g4 host with `J2G_UNIT_SOURCES=arbace.classes.analyze`:
+  524 pass, 0 failures (515 on n3, nine checks added, about 2 minutes, 1.6 GB); the four new main checks fail on 76bbb6df0's sources.
+- Keys: `gate_key` (83931d3cc2dccc4e7f36 to b38bb5b51318f5d12a09, the first 20) and `arbace_javac_key` move (`arbace/classes/analyze.ae`,
+  `arbace/j2g/out.ae`, `arbace/j2g/outside.ae`); `arbace_runtime_key` and `arbace_javac_rest_key` do not.

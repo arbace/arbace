@@ -503,6 +503,21 @@
   (let [d (apply assoc (decl! n) :own-bounds own kvs)]
     (apply update-decl! n assoc :own-bounds own :bounds (bounds-of-scope d) kvs)))
 
+(defn- completion-supertypes
+  "Class n's supertypes, transitively, each class's completed interfaces (A8c's :completed-interfaces: those
+  *completion* added to a world variant) and theirs left out unless reached otherwise: the supertypes whose
+  concrete methods a completed class inherits as it declares them (n3-fixes-1206: a completed superclass's
+  completed interface's default is not inherited so either)."
+  [n]
+  (let [ups (fn [c] (let [i (env/info! c)]
+                      (remove nil? (cons (:super i) (remove (set (:completed-interfaces i)) (:interfaces i))))))]
+    (loop [todo (seq (ups n)) seen #{} acc []]
+      (if-let [[c & more] todo]
+        (if (contains? seen c)
+          (recur more seen acc)
+          (recur (seq (concat more (ups c))) (conj seen c) (conj acc c)))
+        acc))))
+
 (def ^:dynamic *completion*
   "nil, or (f what n have): what a class compiled from source lacks of the class of the same name a
   program's sources were compiled against (j2g's declarations outside the world, A8c:
@@ -967,14 +982,12 @@
             ;; A8c: the methods the class's declaration outside the world adds (*completion*)
             ;; (have: its own methods and the concrete ones it inherits through the supertypes it declares: a
             ;; method a variant cut so that the class inherits it is no outside member; a default of an
-            ;; interface the completion added is not inherited so, the platform's override of it being one)
+            ;; interface the completion added, to it or to a completed supertype, is not inherited so, the
+            ;; platform's override of it being one: completion-supertypes)
             all-methods (if-let [more (when (and *completion* (*completion* :completes? n nil))
                                         (*completion* :methods n
                                                       (concat (map (juxt :name :desc) all-methods)
-                                                              (for [s (distinct
-                                                                        (mapcat env/all-supertypes
-                                                                                (remove nil? (cons (:super d) (remove (set (:completed-interfaces d))
-                                                                                                         (:interfaces d))))))
+                                                              (for [s (completion-supertypes n)
                                                                     m (:methods (env/info! s))
                                                                     :when (not (has? (:flags m) Opcodes/ACC_ABSTRACT))]
                                                                 [(:name m) (:desc m)]))))]
