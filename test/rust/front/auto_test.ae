@@ -1,0 +1,61 @@
+(ns rust.front.auto-test
+  "queue 600k's unit cases of typeck's auto traits (holds? -> auto-holds?), after the host's review of 600e-76 (2026-12-06; queue
+  600's task file, \"host review of 600e-76 auto traits\"): each parameter type of test/rust/front/auto1.rs's `goals` asked of
+  Send, Sync, Unpin or UnwindSafe, against rustc 1.99.1's answer: `&mut T: Send` by T (core has no `Send for &mut T`), the
+  coinductive cycle through an impl's where clauses (Node through Unique's, ANode through Arc's `T: Send + Sync`, Bad's Rc
+  refusing), the crate's own negative and positive impls, and the review's agreements as controls. `bin/rust-front auto-test`."
+  (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc]))
+
+(def ^:private send-t "core::marker::Send")
+(def ^:private sync-t "core::marker::Sync")
+(def ^:private unpin-t "core::marker::Unpin")
+(def ^:private unwind-t "core::panic::unwind_safe::UnwindSafe")
+
+;; [what trait parameter-index rustc's answer]
+(def ^:private cases
+  [["&mut u8: Send" send-t 0 true]
+   ["&mut Vec<u8>: Send" send-t 1 true]
+   ["&mut Cell<u8>: Send" send-t 2 true]
+   ["Mutex<&mut u8>: Sync" sync-t 3 true]
+   ["(u8, &mut u8): Send" send-t 4 true]
+   ["[&mut u8; 2]: Send" send-t 5 true]
+   ["Node { next: Option<Box<Node>> }: Send (the cycle through Unique's T: Send)" send-t 6 true]
+   ["Bad { next: Option<Box<Bad>>, p: Rc<u8> }: Send" send-t 7 false]
+   ["ANode { next: Option<Arc<ANode>> }: Send (the cycle through Arc's T: Send + Sync)" send-t 8 true]
+   ["ANode: Sync" sync-t 8 true]
+   ["&Cell<u8>: Send" send-t 9 false]
+   ["Cell<u8>: Sync" sync-t 10 false]
+   ["Cell<u8>: Send" send-t 10 true]
+   ["*const u8: Send" send-t 11 false]
+   ["*mut u8: Send" send-t 12 false]
+   ["*mut u8: Unpin" unpin-t 12 true]
+   ["PhantomData<*const u8>: Send" send-t 13 false]
+   ["Rc<u8>: Send" send-t 14 false]
+   ["Box<u8>: Send" send-t 15 true]
+   ["Arc<u8>: Send" send-t 16 true]
+   ["&mut u8: UnwindSafe" unwind-t 0 false]
+   ["&u8: UnwindSafe" unwind-t 17 true]
+   ["&u8: Send" send-t 17 true]
+   ["PhantomPinned: Unpin" unpin-t 18 false]
+   ["Loc: Send (the crate's own `impl !Send for Loc`)" send-t 19 false]
+   ["Loc: Sync (no impl: structural)" sync-t 19 true]
+   ["Plain: Send" send-t 20 true]
+   ["Raw(*const u8): Send" send-t 21 false]
+   ["RawSend(*const u8): Send (the crate's own `unsafe impl Send`)" send-t 22 true]])
+
+(defn -main [front-dir]
+  (let [bad (atom 0)
+        check (fn [what ok] (println (if ok "ok  " "FAIL") what) (when-not ok (swap! bad inc)))]
+    (bc/with-program front-dir "auto1"
+      (fn [_ _]
+        (let [g (some #(when (and (= "Fn" (:kind %)) (= "goals" (str (second (:data %))))) %) (c/defs))
+              ins (vec (:inputs (c/fndef-sig (:id g))))]
+          (check (str "goals' " (count ins) " parameters") (= 23 (count ins)))
+          (doseq [[what tr i want] cases]
+            (let [t0 (System/nanoTime)
+                  got (try (tc/with-solver g (fn [] (boolean (tc/holds? [tr [(nth ins i)]]))))
+                           (catch Throwable e (str "threw " (.getMessage e))))
+                  ms (quot (- (System/nanoTime) t0) 1000000)]
+              (check (str what ": " (pr-str got) " (rustc " want ", " ms " ms)") (= want got)))))))
+    (println (str "auto-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
+    (System/exit (if (zero? @bad) 0 1))))

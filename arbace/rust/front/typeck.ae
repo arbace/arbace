@@ -1036,44 +1036,91 @@
 
 (declare holds?)
 
+(def ^:private ^:dynamic *auto-path*
+  "queue 600k: the auto-trait goals in progress, each [TR T] (T resolved deep), across auto-holds?'s structural steps and its impl
+  branch's where clauses alike (an impl's clause goes back through holds? into auto-holds?): a goal met again is a cycle, which
+  holds, as rustc's auto traits are coinductive across the whole stack (`ANode { next: Option<Arc<ANode>> }: Send` through Arc's
+  `T: Send + Sync`, the trait part of the key: the cycle alternates Send and Sync)"
+  #{})
+
+(defn- auto-impl-head
+  "queue 600k: T's head as rustc's SimplifiedType keeps it for an auto trait's relevant impls (for_each_relevant_impl): a reference's
+  and a raw pointer's with their mutability (self-key's \"prim:ref\" holds both, so core's `Send for &T` was taken as
+  `&mut T`'s impl, and `&mut u8: Send` came out false); nil for another type, whose impls self-key's index already keeps apart"
+  [t]
+  (let [t (shallow t)]
+    (when (vector? t)
+      (case (first t)
+        :ref [:ref (boolean (nth t 2 nil))]
+        :ptr [:ptr (boolean (second t))]
+        nil))))
+
+(defn- local-negative-impl? [id] (boolean (get-in (:node (c/def-of id)) [:of-trait :negative])))
+
 (defn- auto-holds?
   "queue 600e (C2): the auto trait TR (a path; TR0 as the clause names it) of a type T, as rustc's selection evaluates it: when an
   impl of TR exists for T's root (assemble_candidates_from_auto_impls' for_each_relevant_impl: the interface's positive or negative
-  impls by T's key, the crate's by T's head), those alone decide, a negative one whose self type unifies refusing; else the auto
-  impl candidate, TR of each constituent type (constituent_types_for_ty): an ADT's fields at its arguments (PhantomData's argument),
-  a tuple's elements, an array's or slice's element, a reference's or raw pointer's pointee, a closure's upvars; scalars, str, !,
-  function items and pointers have none; a trait object by its auto traits (the object candidate); a parameter, a variable or an
-  alias assumed (as holds? assumes them); a type already on the path holds (the coinductive auto trait cycle)"
-  [tr tr0 t seen]
+  impls by T's key, the crate's by T's head; queue 600k: a reference's or raw pointer's with its mutability, SimplifiedType's, a
+  root-file ADT's in another module file of the crate too, other-file-impls), those alone decide, a negative one whose self type
+  unifies refusing (queue 600k: the crate's own negative impls among them, never taken as positive); else the auto impl candidate, TR
+  of each constituent type (constituent_types_for_ty): an ADT's fields at its arguments (PhantomData's argument), a tuple's elements,
+  an array's or slice's element, a reference's or raw pointer's pointee, a closure's upvars; scalars, str, !, function items and
+  pointers have none; a trait object by its auto traits (the object candidate); a parameter, a variable or an alias assumed (as holds?
+  assumes them); a goal already in progress holds (the coinductive auto trait cycle, *auto-path*, through impl where clauses too).
+  Still assumed where rustc decides otherwise (the host's review of 2026-12-06): the crate's own closures (typeck's closure type has
+  no upvars yet), a coroutine's witness and static coroutines' Unpin, opaque types (not revealed), extern types"
+  [tr tr0 t]
   (let [t (shallow t)]
     (cond
       (not (and (vector? t) (keyword? (first t)))) true
       (or (tvar? t) (#{:param :proj :opaque :ext-opaque :unknown} (first t))) true
       (= :dyn (first t)) (boolean (dyn-implements? t tr))
-      (contains? seen t) true
       :else
-      (let [k (self-key t)
-            pos (concat (when k (get-in c/*si* [:trait-impls-by tr k]))
-                        (filter (fn [[_ _ _ itr]] (= tr (let [d (first itr)] (or (c/ext-of-local d) d)))) (local-impls true nil t)))
-            neg (when k (negative-impls tr k))]
-        (if (or (seq pos) (seq neg))
-          (and (not-any? (fn [ip] (let [[_ _ st _] (std-impl-instance ip) sn (snapshot) ok (unify st t)] (rollback! sn) ok)) neg)
-               (let [sn (snapshot) r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for t tr0 []))]
-                 (rollback! sn)
-                 (boolean r)))
-          (let [seen (conj seen t)
-                parts (case (first t)
-                        :adt (let [d (second t) args (vec (nth t 2 []))]
-                               (if (or (= d "core::marker::PhantomData") (= d (c/lang "phantom_data")))
-                                 (take 1 (remove c/region? args))
-                                 (for [v (variants-any d) [_ ft] (all-fields-of-variant (if (map? v) (or (:path v) (:id v)) v))]
-                                   (c/subst ft args))))
-                        :tuple (second t)
-                        (:array :slice) [(second t)]
-                        (:ref :ptr) [(last t)]
-                        :closure (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t))
-                        [])]
-            (try (every? #(auto-holds? tr tr0 % seen) parts) (catch Throwable _ true))))))))
+      (let [goal [tr (deep t)]]
+        (cond
+          (contains? *auto-path* goal) true
+          ;; (a type that grows without end on the path, which rustc refuses with an overflow: assumed, as a parameter is)
+          (> (count *auto-path*) 256) true
+          :else
+          (binding [*auto-path* (conj *auto-path* goal)]
+            (let [k (self-key t)
+                  h (auto-impl-head t)
+                  head-ok? (fn [st] (or (nil? h) (= h (auto-impl-head st))))
+                  ;; (queue 600k: a root-file ADT's impls another module file of the crate holds, as impls-for takes them)
+                  ext (when (and (= :adt (first t)) (number? (second t))) (c/ext-of-local (second t)))
+                  iface-ok? (fn [ip] (or (nil? h) (try (head-ok? (c/sty->ty (:self (get (:impls c/*si*) ip)))) (catch Exception _ true))))
+                  ;; (queue 600k: and a type without a head, a pattern type's `[:err ..]` (NonNull's, UsizeNoHighBit's field), meets
+                  ;; only an impl for a parameter: local-impls lets every impl through for it, and a crate's own `unsafe impl Send
+                  ;; for X` made Vec<u8>: Send false through RawVecInner's Cap)
+                  th (type-head t)
+                  locals (filter (fn [[_ _ st itr]] (and (= tr (let [d (first itr)] (or (c/ext-of-local d) d))) (head-ok? st)
+                                                         (or (some? th) (nil? (type-head (shallow st))))))
+                                 (local-impls true nil t))
+                  pos (concat (filter iface-ok? (concat (when k (get-in c/*si* [:trait-impls-by tr k]))
+                                                        (when ext (other-file-impls (second t) (get-in c/*si* [:trait-impls-by tr])))))
+                              (remove #(local-negative-impl? (first %)) locals))
+                  neg (filter iface-ok? (concat (when k (negative-impls tr k)) (when ext (negative-impls tr ext))))
+                  lneg (filter #(local-negative-impl? (first %)) locals)]
+              (if (or (seq pos) (seq neg) (seq lneg))
+                (and (not-any? (fn [ip] (let [[_ _ st _] (std-impl-instance ip) sn (snapshot) ok (unify st t)] (rollback! sn) ok)) neg)
+                     (not-any? (fn [[_ _ st _]] (let [sn (snapshot) ok (unify st t)] (rollback! sn) ok)) lneg)
+                     (let [sn (snapshot) r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for t tr0 []))]
+                       (rollback! sn)
+                       (boolean r)))
+                (let [parts (case (first t)
+                              :adt (let [d (second t) args (vec (nth t 2 []))]
+                                     (if (or (= d "core::marker::PhantomData") (= d (c/lang "phantom_data")))
+                                       (take 1 (remove c/region? args))
+                                       (for [v (variants-any d) [_ ft] (all-fields-of-variant (if (map? v) (or (:path v) (:id v)) v))]
+                                         (c/subst ft args))))
+                              :tuple (second t)
+                              (:array :slice) [(second t)]
+                              (:ref :ptr) [(last t)]
+                              :closure (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t))
+                              [])]
+                  ;; (queue 600k: an error of the fields' lookup assumed, as before; a StackOverflowError no longer: the cycle that
+                  ;; made it is a goal on the path now)
+                  (try (every? #(auto-holds? tr tr0 %) parts) (catch Exception _ true)))))))))))
 
 (defn holds?
   "Selection of a trait clause [TRAIT ARGS] (the solver's slice, RF8): Sized by the self type, a variable or a parameter
@@ -1110,7 +1157,7 @@
       ;; vtable of `&mut Payload<u64>` as `&mut dyn PanicPayload` refused: "a builtin candidate")
       (and (auto-trait-paths (or (c/ext-of-local tr) tr)) (vector? self) (not (tvar? self))
            (not (#{:param :proj :opaque :ext-opaque :unknown :dyn} (first self))))
-      (auto-holds? (or (c/ext-of-local tr) tr) tr self #{})
+      (auto-holds? (or (c/ext-of-local tr) tr) tr self)
       ;; an alias's item bounds (assemble_candidates_from_projected_tys)
       (alias-implements? self tr) true
       ;; the builtin impls: closures, function items and pointers implement the Fn traits (their signature's inputs the
