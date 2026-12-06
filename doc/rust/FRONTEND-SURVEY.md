@@ -9036,6 +9036,55 @@ their types: std 67, core 15, addr2line 13, alloc 4, object 4, gimli 2), 46e's :
 (d)'s `unsafe fn` (alloc 1), allocation renumberings; core 97 and alloc 92 bodies only in the copies (their uncommitted keys).
 Regression: type-id-check, inline-test, pack-compare-test, core-essential, essential pass.
 
+### Slice 29: the twelfth merge, memchr's rows, std's one row left (queue 600)
+
+On b877f6b26: 600-s29-all2 75b184eb6 (600-s29-all 767ebdec9 with 600g-coreadd2 fd02a954f, 600c 2bdc05e3a and rust-host-pack
+ab7f87f09 (C''); 600c 22f9896b7; 600e-55..62; 600g-c15, c16, c17: 907168b9b), 600e-63 08d5c026a (3ce467ae8), 600c-core-alloc
+5beace015 (f9e3dfe53's 18 keys, u32's BITS: 1c9914ec4), 600g-c18 52013be92 (memchr's four mechanisms: f003a358c); core-attrs
+recomputed once. Exports at the merged head: alloc and std whole (600e-56's bodies), core --add (351 bodies, the cold pass cache
+once), the rest whole; a snapshot for 600c's census in .tmp/shared. Then 600g-c18 ee1e0b8c9 (run-side only, a call through a local
+holding a function item: b72d2210e), then the rounds.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 1,180 of 1,180 (1 round) | 344 of 344, equal by fold 1 |
+| alloc | 455 of 455 | 36 of 36 |
+| std | 6,511 of 6,511 (28: 8 refused) | 388 of 389 (1 refused) |
+| memchr | 72 of 72 (2 rounds; 28: 50 of 60) | 4 of 4 (detect exported) |
+| the backtrace crates, hashbrown, libc, panic_abort, panic_unwind | all | all |
+
+| the refreshed tree | 28 | 29 |
+|---|---|---|
+| own defines | 10,650 | 10,683 |
+| abort.rs rustc's | 32 of 9,094 (memchr 23, std 9) | 1 (std) |
+| eval/std.rs, eval/threads.rs | 33, 33 (memchr 23, std 10) | 1, 1 (std) |
+| the 73 cases | 65 memchr 23 + std 9, 8 memchr 23 + std 10 | each std 1; none all own |
+
+memchr's 23 rows are gone (600g-c18's four mechanisms and ee1e0b8c9), and std's 11 const_error! rows with them (600e-57's inline
+const entry with its promoteds: std's L2 refused 8 -> 0, items refused 3 -> 1). One row is left, the same in every closure: std's
+rust_eh_personality_impl, equal in slice 28 and refused now ("codegen: scalar const of a non-scalar layout"). Its constant
+`UNWIND_DATA_REG: (i32, i32) = (0, 1)` (personality/gcc.rs) is a tuple: ca97fc1cb (600e-62) gave eval-local-const's eval-promoted
+a writer for aggregates, so the tuple now evaluates to 8 bytes, and eval-local-const makes any 1, 2, 4, 8 or 16 bytes a `(scalar
+..)`, though the type's layout is a scalar pair; codegen's const-val refuses a scalar for a non-scalar layout. Before ca97fc1cb
+the evaluation failed and the constant took the path that built equal. 600e's to fix (a scalar only for a scalar layout; a pair
+for a scalar pair).
+
+C6, `bin/rsi std-assemble s29/c6 --own .. --cases samples` (the host's verb): 10,289 own, 1 rustc's (std's
+rust_eh_personality_impl, refused); intrinsics, panics, std.rs, threads, unwind and vectors 1 each (std 1; 28: 32 or 33, memchr
+23); globals 3,475 own, 15 rustc's (core 7, std 7, memchr 1; 28: 34); its checks and controls pass. No sample is C6 own yet: the
+one row is the slice's own regression above.
+
+The exports against slice 28's (s29/bcheck.txt, `:line` and `:anon` stripped: build.ae's own line moved by 600e-56's edit, and
+alloc's anonymous region numbers by its 76 new bodies in a whole export): 13 bodies changed, all expected: 600e-56's casts
+ReifyFnPointer(Safe) -> (Unsafe) (std panicking::catch_unwind, sys::pal::unix::stack_overflow::imp::init; alloc
+io::error::custom_owner_from_box), and memchr's 10 sse2/avx2 vector bodies whose intrinsic callees' types are signatures now ("{no
+sig ..}" before: 6440094c9's sibling exports' signatures). New bodies (s29/keysrc.txt): core 356 (the merged key lists 339 + 9 +
+1, the rounds 5 (memchr's as_* conversions), and the two avx2 keys listed since slice 28 that core::core_arch::x86::avx2 now
+expands for, 91efef473), alloc 76 (from 64 + 9 keys), std 52 (51 keys, the rounds' thread_local eager new), memchr 5 (detect, both
+movemask, is_available x2). No body changed by 524ddaf6a's `'^^#N`, d89593137's closure signatures or the other merges; nothing
+removed; hashbrown unchanged. inline-keys --record: core +5, std +1, memchr +2. Regression: type-id-check, inline-test,
+pack-compare-test, core-essential, essential pass.
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,

@@ -28434,3 +28434,27 @@ callees, 70 equal, 0 differs, 2 refused (keys for the next round: core `{impl#11
 
 Expected changes: a program's run (rsi-build) resolves such calls too. They counted as calls through a pointer before (no callee
 fact); now they carry the FnDef's callee, as the records do.
+
+## 2026-12-06 — Rust C6: slice 29, the twelfth merge, memchr's rows, std's one row left (queue 600, VM)
+
+What was done: merged 600-s29-all2 75b184eb6, 600e-63 08d5c026a, 600c-core-alloc 5beace015 and 600g-c18 52013be92 onto slice 28's
+head b877f6b26; core-attrs once; exported at the merged head (alloc and std whole, core --add with the cold pass cache once, the
+rest whole), a snapshot for 600c's census (.tmp/shared/s29-lib-unit-exports); merged 600g-c18 ee1e0b8c9 (build_run only) before
+the rounds; the rounds (core 1, memchr 2, std 2, the rest 1), the checks, the scoped regression (all pass) and the host's C6
+assembly; the byte check against slice 28's exports (13 changed bodies, all in board items 3h-3j's list: 600e-56's five casts in
+three bodies, memchr's ten intrinsic callee signatures; new bodies core 356, alloc 76, std 52, memchr 5, each from a merged key
+list, the rounds or 52013be92's expansions); inline-keys --record (core +5, std +1, memchr +2).
+
+Result: L2 all equal in every crate (std 6,511 of 6,511, memchr 72 of 72); items all equal but std's rust_eh_personality_impl.
+The closures of abort.rs, std.rs and threads.rs and each of the 73 cases have one rustc row left, that one; C6 (std-assemble
+s29/c6): 10,289 own, 1 rustc's in each of the six samples. memchr's 23 rows (600g-c18) and std's 11 const_error! rows (600e-57)
+are gone.
+
+Finding: rust_eh_personality_impl, equal in slice 28, is refused ("codegen: scalar const of a non-scalar layout"). Its constant
+UNWIND_DATA_REG: (i32, i32) evaluates since ca97fc1cb (600e-62: eval-local-const's eval-promoted writes aggregates), and
+eval-local-const makes its 8 bytes a `(scalar ..)` though the layout is a scalar pair. 600e's to fix: a scalar only for a scalar
+layout. It is the only C6 row of the six samples.
+
+Why: the coordinator's slice 29 (board items 3h, 3i, 3j, 3l). Alternatives considered: fixing ca97fc1cb's scalar here (600e's
+line, and build_run.ae is shared: one commit by its owner, with a probe of spec_to_string's SIZE, which ca97fc1cb was for); another
+std-assemble after the fix (the next slice's measure takes it).
