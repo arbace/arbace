@@ -18,8 +18,8 @@ vectors, threads, std) still takes two inputs from rustc:
 - C6, std's IR, built by Cargo, rustc and clang.
 
 The Mac's queue 600 (`mac/queue:tasks/600-rust-l2-whole-closure.md`, report `reports/600.md`) runs one VM line per sample. The host
-takes the parts the Mac offers (600-7). Since the VM's subscription changed, the bridge between the hosts is gone, so replies go into
-the task file.
+takes the parts the Mac offers (600-7). The sessions message each other directly again since the subscriptions' switch of
+2026-12-06; the reviews and the host's measures are also written into the task file.
 
 - **L2, slice 29** (`mac/600-rust-l2-whole-closure` d4a790876, recorded 2026-12-06 11:33Z): every crate's L2 is equal: core 1,180,
   alloc 455, std 6,511, memchr 72. The own tree has 10,683 defines.
@@ -202,7 +202,6 @@ Only the questions still open. Everything the journal records as decided is left
   - The iOS app: IR1-IR13.
   - The KU series: waits for the user's direction.
 - **For the user to note** (from the handoff of 12-06; nothing is blocked):
-  - an empty cgroup may be left under the heavy lock's `arbace-lock/` (01:50Z);
   - a G2 request to read with the disk floor lowered to 20 GiB was refused by the auto-mode classifier (07:34Z). It is moot since
     round 3.
 
