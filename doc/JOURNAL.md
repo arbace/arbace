@@ -34246,3 +34246,92 @@ RT.toolSource) and javac's tool `javac-9ca3867c019561db2d88`; each fix with a ch
   method), both refused with "Cannot assign captured local x".
 - `bin/j2g-unit` whole (on `n2-1205/.tmp/g4-host-arbace`, the checkout's j2g and arbace.classes): 477 pass, the 7 known
   failures (type annotations, six invokers) and no other.
+
+## 2026-12-06: the G4 analysis failures: a world interface completed, null unboxed as a whole, switch expressions' shared locals (branch `j2g-paint-1206`)
+
+- Why: n2's G4 j2g report (`target/arbace-go/programs/analyzeg4/j2g/report.edn` at 0e0931edf) lists four classes j2g
+  could not translate (`:analysis-failures`), each a failure at run time when reached. The coordinator asked for generic
+  fixes, each with a fixture and a negative control. Sources read: Ghidra 12.2's `DisabledComponentLayerFactory`,
+  `SelectedTreePainter`, `GoFuncData.getFuncDataValue`, `DyldChainedPtr.removePointerTag`, and their forms in n2's
+  `java-project/forms.all`.
+- (1) `docking/DisabledComponentLayerFactory`, `generic/theme/laf/nimbus/SelectedTreePainter`: "No matching method setPaint
+  for argument types [Ljava/awt/Color;]". Cause: Color is jrt's variant (`jdk/forms/java/awt/Color.ae`, Paint cut), and
+  A32's java.desktop subset puts `java.awt.Paint` in G4's world; A8c's completion (`arbace.j2g.outside/completion`
+  `:interfaces`) added a platform interface to a world variant only when it was declared outside the world, so Color was
+  no Paint. Fix: it adds the platform class's interfaces that are the world's too (JLS 5.1.5); Paint's abstract
+  `createContext` is then Color's derived outside member (A8c's `:methods`, unchanged), whose Go body throws. Considered:
+  answering only the assignability check from the platform's supers (the coordinator's first suggestion), left: the Go
+  type would still not implement the world's Paint, so a world method taking a Paint would not compile.
+- (2) `ghidra/app/util/bin/format/golang/rtti/GoFuncData`: "Cannot convert value of method getFuncDataValue of type :null
+  to J". Cause: `return off == -1 ? null : gofuncoffset + off;` in a method returning long is a reference conditional of
+  type Long (JLS 15.25, table 15.25-C: lub(null, Long); javac's isBooleanOrNumeric counts the null literal), unboxed
+  (5.1.8, a NullPointerException when null); repr/java writes `(when-not (== off -1) (Long/valueOf ...))`, and
+  `arbace.classes.analyze/convert-node` converted a branching value tail by tail, the null tail to long. Fix:
+  `null-unboxed-tail?`: a branching value unboxed to a primitive whose tails are null and references converts as a whole
+  (`:convert` of the Long; j2g's Go unboxes through `jrt.NN`). A value whose only tails are null still fails.
+- (3) `ghidra/app/util/bin/format/macho/dyld/DyldChainedPtr`: "Bad set! target: top8Bits". Cause: repr/java. A switch
+  expression's statement group declares `long top8Bits` and the next group assigns it (JLS 6.3.2: the scope is the rest of
+  the switch block); `switch-stmt` binds such locals around the switch (SPEC §5.3, "Locals across switch arms"), but
+  `switch-form` (switch expressions) did not, so the local was the first arm's `let` and the next arm's `set!` named
+  nothing. Fix: `arbace.repr.java.convert/switch-form` binds them likewise (`(let [^:mutable ^long top 0] (switch ...))`).
+- Tests: `bin/j2g-unit`'s `test-outside-completion-world`, fixture `test/j2g/unit/paint` (the world's Paint as G4's forms
+  have it; `pw.Painter`, `pw.Funcs`, `pw.NullOnly`, `pw.Groups`, `pw.GroupsBefore`): 9 checks; the controls A8c's rule
+  before (Painter refused at setPaint), the tail-by-tail rule (`null-unboxed-tail?` redefined false: Funcs refused),
+  NullOnly refused, and the forms repr/java wrote before refused ("Bad set! target"). With HEAD's `analyze.ae` and
+  `outside.ae` three checks fail. repr/java: the sample `test/repr/java/java/sample/Features.java` gains `groupLocals`,
+  its expected forms `test/repr/java/expected/java/sample/Features.ae` (HEAD's converter gives the first arm's `let`, which
+  fails the sample check). `bin/j2g-unit`: 464 passes, the 7 known failures (type annotations, six invokers).
+- Not run: `bin/j2g --analyze-only` over G4 (its world is the whole program, not cheap); the fixtures reproduce each form.
+- `bin/provenance-check`: the four provenance files' reader hash was already stale at 0e0931edf (`6d648163...`, the reader's
+  `be6a724e...` there; af856379e's converter change rewrote none); this branch moves the reader's hash again (`ab1de4cd...`)
+  and does not run the writers' updates (`bin/jrt-convert update`, `bin/javac-vendor convert`, `bin/clojure-tests
+  --java-fixtures update`, `bin/java-check --forms update`: heavy, left to the train). `bin/repr-java check` passes (the
+  baseline's 183 files as expected, the samples with the new `groupLocals`, the module); the samples read with
+  `--no-javac` give the same forms.
+- `gate_key` moves (`arbace/classes/analyze.ae`, `arbace/j2g/outside.ae` are embedded); repr/java's change moves the javac
+  keys, not `gate_key`.
+
+## 2026-12-06: A8c's completion after review: type arguments, the added interfaces' defaults, the platform's order (branch `j2g-paint2-1206`)
+
+- Why: the review of `j2g-paint-1206` (29e8646e5) found two latent faults and three nits in A8c's completion of a world
+  variant by a world interface (`arbace.j2g.outside/completion`, `arbace.classes.analyze/resolve-header!` and
+  `resolve-members!`). Fixed here before the merge.
+- (1) The completed interface lost its type arguments (`{:t :class :name i :args []}`): for a variant that cut a generic
+  interface (`Comparable<X>`) but kept `compareTo(X)`, `add-bridges!` made no `compareTo(Object)` bridge, the platform's
+  own bridge is filtered out with the synthetic methods (flag 0x0040), so a call through the interface would reach the
+  AbstractMethodError stub (`decls.ae`'s abstract forwarder). Fix: `completion`'s `:interfaces` now takes and returns
+  type nodes: each added interface keeps the type arguments of the platform's Signature attribute, which A8c already reads
+  (`outside/platform-facets` → `facets-data`'s `:generics :supers`, `repr.java.classfile`'s `class-signature`). The
+  analysis refuses the class when an added interface's type arguments name a type variable the variant does not declare
+  or a class that does not exist ("A8c: the platform's C implements I with type arguments naming ..."). Considered:
+  restricting the completion to non-generic interfaces, left: the arguments are at hand, and the refusal covers what
+  cannot be carried over.
+- (2) The completed interface's defaults counted as present: `resolve-members!`'s `have` (the methods the class inherits
+  concretely) took every supertype, the added interfaces too, so a platform override of a world interface's default would
+  not become an outside member and jrt's variant would run the default in its place. Fix: `resolve-header!` records
+  `:completed-interfaces`, and `have` takes the supertypes of the superclass and of the interfaces the variant declares
+  only. The platform's override is then a derived `:outside-member` (A8c derives no bodies: its Go body throws).
+- (3) The docstring said an interface is never completed while `:interfaces` had no guard: an interface is now never
+  completed of interfaces either (a superinterface's abstract methods would be every world implementor's, the reason
+  `:methods` was guarded); docstring and code agree.
+- (4) The class's interfaces take the platform's declared order, then the variant's own the platform has not: Color's
+  `[Paint, Serializable, Transparency]` (getInterfaces() of the JDK's: `[Paint, Serializable]`), no longer
+  `[Transparency, Serializable, Paint]`; `test-outside-completion`'s and `test-outside-completion-world`'s expectations
+  updated.
+- (5) `test/repr/java/roundtrip/samples-known.edn`'s reason for Features' `:classes` difference ("the same code") was
+  stale, and wrong from the start: `arbace.repr.java.roundtrip/class-differences` runs the system's `javap`, Alpine's JDK
+  25, which refuses class file version 70 on both sides, the two equal error texts read as "the same code" (the other six
+  samples' reasons are likely the same artefact; not touched here). With jdk26u's build's javap the differences are
+  groupLocals' (29e8646e5's: the switch expression's yields printed as an arrow switch statement's returns after
+  `long top;`, "a value's control flow"), control's repeated fall-through, arithmetic's and casts' long constants and
+  records' and patterns' local slots; the reason now says so.
+- Tests: `bin/j2g-unit`'s `test-outside-completion-world` gains 9 checks over new fixtures in `test/j2g/unit/paint`
+  (`java.awt.PwOrdered<T>`, `PwShape` with a default `area()`, the variants `PwLevel`, `PwOdd`, `PwBox`, `pw.Ordered`;
+  their platform classes faked by a lookup over `outside/declared`): PwLevel takes `PwOrdered<PwLevel>` and the
+  `order(Object)` bridge, control the raw rule of 29e8646e5 (no bridge); PwOdd's `PwOrdered<U>` refused; PwBox's
+  `area()` an outside member, control 29e8646e5's every-supertype rule (none); an interface platform class not completed,
+  control the same as a class (completed). Run against 29e8646e5's `analyze.ae` and `outside.ae`, 7 of the checks fail.
+  `bin/j2g-unit`: 473 passes, the 7 known failures (type annotations, six invokers; fixed on n2 by `j2g-oldfails-1206`).
+  `bin/repr-java roundtrip --corpus samples --text`: forms and ae 28 pass, classes 7 known; text, classes, anew 25 pass.
+- `gate_key` moves (`arbace/classes/analyze.ae`, `arbace/j2g/outside.ae` are embedded); the javac keys move with them
+  (the tool embeds the analysis); the round trip's known file is the samples part's input.

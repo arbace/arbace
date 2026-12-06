@@ -753,7 +753,7 @@ Methods are never in scope by name. Java's `m(x)` is `(.m this x)` for an instan
   `checkcast` to it, not an error.
 - **Locals across `switch` arms.** A Java local declared in one case and used in a later one is
   bound before the `switch`, `^:mutable` with its default value, in a `let` around it, and
-  assigned where Java declares it.
+  assigned where Java declares it; a switch expression's `let` is the value.
 - **Constant variables.** `^:const` marks a local as Java's `final` local with a constant
   initializer: its uses are constant expressions (folded into `java-str`, usable as `switch`
   labels), exactly as for a `final` local in Java. (`^:const` means the same for vars in Clojure.)

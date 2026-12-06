@@ -824,13 +824,24 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   world's questions; such a class keeps the edge's answers, is not outside and is not reported. (3) **The world's
   variants completed** (`outside/completion`, `analyze/*completion*`): a world class that is a platform class outside
   java.base (a jrt variant: `java.awt.Color`, which jrt cut of `Paint` and of its `ColorSpace` members) takes from
-  the platform's class the interfaces the world has not and that are declared outside (Color implements
-  `java.awt.Paint`, so `Graphics2D.setPaint(Color)` resolves) and its public and protected methods, neither
-  abstract, synthetic nor bridges, that it neither has nor inherits concretely and whose descriptors' classes exist
+  the platform's class the interfaces it lacks, declared outside (Color implements `java.awt.Paint`, so
+  `Graphics2D.setPaint(Color)` resolves) or, since 2026-12-06 (branch `j2g-paint-1206`), the world's own (a program
+  that puts `java.awt.Paint` in the world, the Ghidra demo's G4 by A32's java.desktop subset, keeps jrt's Color:
+  `test-outside-completion-world`); since branch `j2g-paint2-1206` each interface keeps the type arguments of the
+  platform's Signature attribute (a variant that cut `PwOrdered<PwLevel>` but kept `order(PwLevel)` takes
+  `PwOrdered<PwLevel>`, so the analysis makes the `order(Object)` bridge, the platform's own bridge being left out with
+  the synthetic methods), a type argument naming a type variable the variant lacks or a class that does not exist
+  refusing the class ("A8c: the platform's C implements I with type arguments naming ..."), and the class's interfaces
+  take the platform's declared order, then the variant's own the platform has not (Color: `Paint`, `Serializable`,
+  `Transparency`). It takes too its public and protected methods, neither
+  abstract, synthetic nor bridges, that it neither has nor inherits concretely through the supertypes it declares (a
+  default of an interface the completion added is not inherited so: the platform's override of it is an outside member,
+  never the default run in its place) and whose descriptors' classes exist
   (`getComponents(ColorSpace, float[])`, `getColorSpace()`, `createContext(...)`): derived `:outside-member` methods,
   whose Go bodies return `J2g_Missing`'s value, `method C.m(D) is outside the closed world: the world's C lacks it;
   declarations only, from java.desktop (the platform)` (`decls/outside-member-reason`). Constructors and fields are
-  left out, and an interface is never completed (a method there would be every world implementor's). (4) **A file's
+  left out, and an interface is never completed, of methods or interfaces (a method there, or a superinterface's
+  abstract one, would be every world implementor's). (4) **A file's
   own imports** (`analyze/file-import`, the unit's `:file-imports`, j2g's world): the files of a package share
   one namespace, whose imports were the union of theirs, the last file's winning a simple name two files import
   (Ghidra's `ghidra.util`: DateUtils' `java.util.function.Predicate` over AddressRangeIterators' commons-collections4
