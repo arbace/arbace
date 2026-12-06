@@ -207,6 +207,13 @@
       (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
                                 (if i (update-in fs [i :adj] into adj) fs)))))))
 
+(defn- adjust-unsize!
+  "queue 600h (the host's review of c132ebe02): an unsizing coercion's adjustments, never two-phase: coerce_unsized's reborrow
+  takes AllowTwoPhase::No (coercion.rs 640-643) even for a call's argument (`fs(r)`, `r: &mut [u8; 4]` to `&mut [u8]`); only
+  coerce_borrowed_pointer's plain reborrow takes the argument's Yes"
+  [e adj]
+  (binding [*two-phase* false] (adjust! e adj)))
+
 (def ^:dynamic *anon-consts* nil)   ; atom: the body owner's next anonymous constant's disambiguator
 
 (defn- array-lens
@@ -1620,13 +1627,13 @@
         (when ok (adjust! e [["Pointer" to]]))
         ok)
       (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))))
-      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
           (unify (second (shallow (nth f 3))) (second (shallow (nth t 3)))))
       ;; &T to &dyn Trait (Unsize): a reborrow, then Pointer(Unsize)
       ;; (a trait object to one of its principal or none: the builtin upcast, a region change at least)
       (and (= :ref (first f)) (= :ref (first t)) (= :dyn (first (shallow (nth t 3))))
            (or (not= :dyn (first (shallow (nth f 3)))) (dyn-upcast? (shallow (nth f 3)) (shallow (nth t 3)))))
-      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]]) true)
+      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]]) true)
       ;; coerce_borrowed_pointer: a reference to a reference type is reborrowed (`&*x`: the target's region is a new
       ;; one, so the no-op case `ty == a` does not arise), &mut to & included
       ;; the same 'static on both sides: `&'a *x` would be the type itself (the no-op case)
@@ -1677,7 +1684,7 @@
                   (some (fn [[x y]] (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y)))))
                         (map vector (nth a 2) (nth b 2))))))
       (let [a (shallow (nth f 3)) b (shallow (nth t 3))]
-        (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+        (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
         (every? (fn [[x y]] (if (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y))))
                               (unify (second (shallow x)) (second (shallow y)))
                               (unify x y)))
