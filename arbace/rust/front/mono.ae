@@ -3241,6 +3241,10 @@
 
 (declare closure-fnptr-casts)
 
+;; queue 600e (the host's review batch B, 4): true in rsi-build's native run, where unit-refs takes an `#[inline(always)]` function
+;; taken by reference (a reified pointer, a vtable's method) as rustc's collector does; C6's L2 (lib-unit) leaves them out
+(def ^:dynamic *refs-inline-always* false)
+
 (defn unit-refs
   "queue 600 (C6 L2 over the closure): within build-program's bindings, the instances BODIES take by reference rather than by a
   call: each function constant reified as an operand (a function pointer: `fmt::rt::Argument::new_display`'s formatter), and
@@ -3265,7 +3269,11 @@
                    (let [s (first (filter type-arg? args))
                          fp? (and def (or (nil? shim) (= "fnptr-shim" shim)) (string? def) (get fn-trait-kind (c/path-parent def))
                                   (vector? s) (= :fndef (first s)))]
-                     (when (and def (or (nil? shim) fp?) (not (intrinsic? def)) (or fp? (not ((:names (attrs-of def)) "inline(always)"))))
+                     ;; (queue 600e, the host's review batch B, 4: in rsi-build's native run an `#[inline(always)]` function taken by
+                     ;; reference too, a reified pointer's or a vtable's method: its address taken, LLVM's AlwaysInliner cannot drop
+                     ;; it, rustc collects it; C6's L2 keeps to the others)
+                     (when (and def (or (nil? shim) fp?) (not (intrinsic? def))
+                                (or fp? *refs-inline-always* (not ((:names (attrs-of def)) "inline(always)"))))
                        (when-let [sym (try (instance-symbol (cond-> {:def def :args (erase-regions args)} (and fp? shim) (assoc :shim shim))) (catch Throwable _ nil))]
                          (cond-> [def (erase-regions args) sym] fp? (conj "fnptr-shim"))))))]
         (vec (distinct (concat

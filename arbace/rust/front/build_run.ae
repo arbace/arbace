@@ -4365,9 +4365,12 @@
                                      ;; (queue 600e (C2, the closure to its fixpoint): and on for the bodies each later round takes,
                                      ;; their drops' glue, the types seen kept: the new glue items)
                                      {:out (vec out)
-                                      :more (fn [bodies]
+                                      ;; (queue 600e, the host's review batch B, 3: and the concrete types TYS a vtable drops, each
+                                      ;; unsizing cast's to a trait object, as create_mono_items_for_vtable_methods visits its drop use)
+                                      :more (fn [bodies & [tys]]
                                               (let [n0 (.size out)]
                                                 (doseq [b bodies t (drop-tys b)] (.add queue {:args [t]}))
+                                                (doseq [t tys :when (vector? t)] (.add queue {:args [t]}))
                                                 (drain)
                                                 (vec (drop n0 out))))})))
                     glue-more (:more glue-shims)
@@ -4390,6 +4393,8 @@
                     ;; difference named (`record-kept NAME (KIND ..)`); (c) the glue of their drops (glue-more)
                     rounds (when (or (seq glue-shims) (seq core-insts))
                              (binding [mono/*fnptr-shims-of-pointers* true
+                                       ;; (queue 600e, the host's review batch B, 4: an inline(always) function taken by reference)
+                                       mono/*refs-inline-always* true
                                        ;; (a local closure in a shim's types written as the record writes it: `(closure
                                        ;; "main::{closure#2}" ..)`, as plan-run's instances take them)
                                        build/*closure-form* closure-form
@@ -4470,12 +4475,19 @@
                                                                              :when (not (contains? insts ik))]
                                                                          [ik i]))))
                                          new-shims (vec (keep shim-of (filter #(shim-kinds (nth % 3 nil)) (concat callees refs))))
-                                         new-glue (when glue-more (glue-more (map :body (concat new-insts new-shims))))
+                                         ;; (queue 600e, the host's review batch B, 3: the vtables' drop glue of the round's bodies, the
+                                         ;; concrete type of each unsizing cast to a trait object)
+                                         vt-tys (for [b fb [_ _ c] (try (mono/dyn-casts b) (catch Throwable _ nil))] c)
+                                         new-glue (when glue-more (glue-more (map :body (concat new-insts new-shims)) vt-tys))
                                          front' (concat new-insts new-shims new-glue)
                                          plines (into plines (:lines gp))
                                          insts (into insts (for [i new-insts] [[(:def i) (:args i)] i]))
                                          glues (into glues new-glue) shims (into shims new-shims)]
-                                     ;; (twelve rounds at most: each takes only bodies not taken before, by instance, symbol or type)
+                                     ;; (twelve rounds at most: each takes only bodies not taken before, by instance, symbol or type;
+                                     ;; queue 600e, the host's review batch B, 5: the cap named when it cuts the walk, `rounds-capped`)
+                                     (when (and (seq front') (>= k 12))
+                                       (swap! lines conj (str "rounds-capped " k " (" (count front') " bodies still new: "
+                                                              (str/join ", " (take 5 (map #(str (:def %)) front'))) ")")))
                                      (if (or (empty? front') (>= k 12))
                                        {:insts (vals insts) :glues glues :shims shims :lines plines}
                                        (recur insts glues shims plines front' (inc k))))))))
