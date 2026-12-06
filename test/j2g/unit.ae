@@ -2122,11 +2122,43 @@
                 (nil? (get-in fam [:renames ["q/S" "ppm" "()I"]])))
            (pr-str fam))
     (check "pp-override: the check refuses only the negative control's pair (A2 and S2: T2 overrides both)"
-           (= [{:method "p/A2.ppm()I" :hidden-by "q/S2"}] (vec overrides))
+           (= [["p/A2.ppm()I" "q/S2"]] (mapv (juxt :method :hidden-by) overrides))
+           (pr-str overrides))
+    (check "pp-override: control: the error names its reason, a declaration overriding both sides (T2)"
+           (some-> (first overrides) :reason (str/includes? "overrides both sides"))
            (pr-str overrides))
     (check "pp-override: control: A2's family is not renamed (T2 would need both names)"
            (and (map? fam) (not-any? #(#{"p/A2" "q/S2" "p/T2"} (first %)) (keys (:renames fam))))
            (pr-str fam))
+    ;; a private redeclaration (gson's JsonTreeReader.locationString over JsonReader's package-private one, G4):
+    ;; R's loc is renamed apart, RL's and RN's private ones keep their names; on HEAD before 2026-12-06 the check
+    ;; refused (R, RL) and (R, RN)
+    (let [kl ["loc" "()I"]]
+      (check "pp-override: private: R's package-private loc is renamed loc-pp-p, RL's and RN's private ones are not"
+             (and (= "loc-pp-p" (get-in fam [:renames ["p/R" "loc" "()I"]]))
+                  (nil? (get-in fam [:renames ["q/RL" "loc" "()I"]])) (nil? (get-in fam [:renames ["q/RN" "loc" "()I"]])))
+             (pr-str fam))
+      (check "pp-override: private: the check refuses no pair of R's"
+             (not-any? #(str/starts-with? (:method %) "p/R.") overrides) (pr-str overrides))
+      (check "pp-override: private: R's callLoc calls the family's (.Loc_pp_p__I this); RL's rlCall its private Loc__I, RN's rnCall its Impl_Loc__I"
+             (and (has (method-go "p/R" "callLoc") '(.Loc_pp_p__I this))
+                  (defines (method-go "q/RL" "loc") 'Loc__I) (has (method-go "q/RL" "rlCall") '(.Loc__I t))
+                  (defines (method-go "q/RN" "loc") 'Impl_Loc__I) (has (method-go "q/RN" "rnCall") '(.Impl_Loc__I t this)))
+             (pr-str (method-go "p/R" "callLoc") (method-go "q/RL" "loc") (method-go "q/RL" "rlCall")
+                     (method-go "q/RN" "loc") (method-go "q/RN" "rnCall")))
+      (let [impl-rl (in-w #(m/impl-of "q/RL" ["loc-pp-p" "()I"]))
+            impl-rn2 (in-w #(m/impl-of "q/RN2" ["loc-pp-p" "()I"]))
+            dk (in-w #(vec (keys (m/vmethods "q/RL"))))
+            disp-rl (in-w #(doall (decls/dispatch-forms "q" "q/RL")))
+            disp-rn2 (in-w #(doall (decls/dispatch-forms "q" "q/RN2")))]
+        (check "pp-override: private: R's loc on an RL and on an RN2 is R's (Java's answer 1), RL's dispatch keys hold the family alone"
+               (and (= "p/R" (:owner impl-rl)) (= "p/R" (:owner impl-rn2))
+                    (some #{["loc-pp-p" "()I"]} dk) (not (some #{kl} dk)))
+               (pr-str impl-rl impl-rn2 dk))
+        (check "pp-override: private: RL and RN2 forward Loc_pp_p__I to R's Impl_Loc_pp_p__I, neither defines Loc__I"
+               (and (defines disp-rl 'Loc_pp_p__I) (has disp-rl '(.Impl_Loc_pp_p__I t t)) (not (defines disp-rl 'Loc__I))
+                    (defines disp-rn2 'Loc_pp_p__I) (has disp-rn2 '(.Impl_Loc_pp_p__I t t)) (not (defines disp-rn2 'Loc__I)))
+               (pr-str disp-rl disp-rn2))))
     (check "pp-override: A's ppm is Impl_Ppm_pp_p__I (A has subclasses), S's own is Ppm__I (a leaf)"
            (and (defines (method-go "p/A" "ppm") 'Impl_Ppm_pp_p__I) (defines (method-go "q/S" "ppm") 'Ppm__I))
            (pr-str (method-go "p/A" "ppm") (method-go "q/S" "ppm")))
