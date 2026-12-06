@@ -866,8 +866,8 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     A second kind of `--roots-by` rule (`:java :roots-by`), `{:names-in GLOB-or-[GLOB ...]}`: the files of the file
     system the globs match (`meta/glob-files`: `*` and `?` within a path's part, `**` across them; walked from the
     longest leading directory without a wildcard; bin/java-project resolves `$NAME/...`, an absolute path, else the
-    model's base, as the model's paths, and lists the files in its plan's `names-in` line, whose digests,
-    `WORK/names-in.sha256`, are in the program's key) are read as Latin-1 (16 MiB at most a file), tokenized as the
+    model's base, as the model's paths, and lists the files in its plan's `roots-by-files` line, whose digests,
+    `WORK/roots-by-files.sha256`, are in the program's key) are read as Latin-1 (16 MiB at most a file), tokenized as the
     resources' names are (`meta/text-names`, shared with the resources' scan: qualified tokens, dots as slashes, a
     descriptor's leading `L` also dropped: `[Lp.C;`), and every own class a token names by its binary or internal name
     is kept from the pruning and **rooted** by its initializer, the spec `p.C#<clinit>()V`: `Class.forName(name)`
@@ -880,6 +880,12 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     `data/client.rmi.serial.filter`, kept with its superinterface and translated by the reach, `ni.Main` holding no
     constant naming it; the names of no own class ignored; the controls: without the rule both are pruned and not
     reached, a rule of neither kind refused).
+    An A28 rule's `:name-suffixes` glob that is absolute (bin/java-project resolves a `$NAME/...` one into one) is read
+    from the file system the same way (`meta/glob-files`), a relative one still matched against the resources' paths:
+    G4's `$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest` had matched no resource, its rule rooting nothing (n2's G4
+    report: `:suffixes []`). Its files are listed and keyed with the `:names-in` rules' (`roots-by-files`). Unit test:
+    `test-roots-by-world`'s manifest outside the resources (test/j2g/unit/rootsby/tree), with HEAD's behaviour, an
+    unresolved `$NAME/...` glob reading nothing, as the control.
   - **A pruned class reached at run time.** It stays declared, marked analyzed with the failure "pruned before the
     analysis (j2g --prune, A30): ..." (its own header and member failures dropped from the load's), and is not analyzed
     or translated. A kept class's code that used one (an edge the scan missed) gets the refusal's stubs (A7): reach

@@ -616,16 +616,41 @@
             :else (recur (rest cs) (conj out (java.util.regex.Pattern/quote (str c)))))
           out)))))
 
+(defn glob-files
+  "The files a glob over the file system matches (glob-regex's * ? **, over the whole path; relative to the working
+  directory unless absolute), sorted: walked from its longest leading directory without a wildcard."
+  [^String g]
+  (let [segs (str/split g #"/" -1)
+        fixed (take-while #(not (re-find #"[*?]" %)) (butlast segs))
+        base (cond (empty? fixed) "."
+                   (= [""] fixed) "/"
+                   :else (str/join "/" fixed))
+        re (glob-regex g)
+        dot? (and (empty? fixed) (not (str/starts-with? g "/")))]
+    (if (not (re-find #"[*?]" g))
+      (if (.isFile (io/file g)) [g] [])
+      (vec (sort (for [^java.io.File f (file-seq (io/file base))
+                       :when (.isFile f)
+                       :let [p (str/replace (str f) java.io.File/separator "/")
+                             p (if (and dot? (str/starts-with? p "./")) (subs p 2) p)
+                             p (if (str/starts-with? p "//") (subs p 1) p)]
+                       :when (re-matches re p)]
+                   p))))))
+
 (defn rule-suffixes
   "A rule's name suffixes (G4's A28): the lines (trimmed, no blank line, no # comment) of every resource of text-fns
-  ({path (fn [] text)}) whose path a glob of the rule's :name-suffixes (a glob or a vector of them) matches, in path
-  order, distinct."
+  ({path (fn [] text)}) whose path a glob of the rule's :name-suffixes (a glob or a vector of them) matches, and of every
+  file of the file system an absolute glob matches (glob-files: bin/java-project resolves $NAME/... into one; a file of
+  the program's tree outside its resources, Ghidra's Ghidra/*/*/data/ExtensionPoint.manifest): the resources first, then the
+  files, each in path order; distinct."
   [rule text-fns]
   (let [globs (let [g (:name-suffixes rule)] (if (string? g) [g] (vec g)))
-        res (map glob-regex globs)]
+        {fs-globs true res-globs false} (group-by #(str/starts-with? % "/") globs)
+        res (map glob-regex res-globs)
+        files (concat (for [[p f] (sort-by key text-fns) :when (some #(re-matches % p) res)] f)
+                      (for [p (distinct (mapcat glob-files fs-globs))] #(slurp (io/file p))))]
     (vec (distinct
-           (for [[p f] (sort-by key text-fns)
-                 :when (some #(re-matches % p) res)
+           (for [f files
                  l (str/split-lines (f))
                  :let [l (str/trim l)]
                  :when (and (seq l) (not (str/starts-with? l "#")))]
@@ -649,27 +674,6 @@
   [^java.io.File f max-bytes]
   (when (<= (.length f) max-bytes)
     (String. (java.nio.file.Files/readAllBytes (.toPath f)) "ISO-8859-1")))
-
-(defn glob-files
-  "The files a glob over the file system matches (glob-regex's * ? **, over the whole path; relative to the working
-  directory unless absolute), sorted: walked from its longest leading directory without a wildcard."
-  [^String g]
-  (let [segs (str/split g #"/" -1)
-        fixed (take-while #(not (re-find #"[*?]" %)) (butlast segs))
-        base (cond (empty? fixed) "."
-                   (= [""] fixed) "/"
-                   :else (str/join "/" fixed))
-        re (glob-regex g)
-        dot? (and (empty? fixed) (not (str/starts-with? g "/")))]
-    (if (not (re-find #"[*?]" g))
-      (if (.isFile (io/file g)) [g] [])
-      (vec (sort (for [^java.io.File f (file-seq (io/file base))
-                       :when (.isFile f)
-                       :let [p (str/replace (str f) java.io.File/separator "/")
-                             p (if (and dot? (str/starts-with? p "./")) (subs p 2) p)
-                             p (if (str/starts-with? p "//") (subs p 1) p)]
-                       :when (re-matches re p)]
-                   p))))))
 
 (defn names-in-rule?
   "A :roots-by rule of the kind {:names-in GLOB-or-[GLOB ...]} (the class names in files outside the resources)."
