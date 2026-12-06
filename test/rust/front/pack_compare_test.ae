@@ -1031,6 +1031,24 @@
       (check "600e (vt1) control: a supertrait without entries anywhere below it gets no vptr (`trait E {}` after C)"
              (mono/vtable-segments "F" {"F" ["C" "E"] "E" [] "C" []} identity {"C" ["C::c"] "E" [] "F" []} {"F" ["C" "E"] "E" [] "C" []})
              [[:drop] [:size] [:align] [:method "C::c" "C"]]))
+    ;; queue 600e (the host's review of 600e-75): the types a native body reaches drop glue at, the drops' and drop_glue's calls'
+    ;; (array::IntoIter's drop_in_place), a projection normalized as codegen names the glue (glue-drop-tys)
+    (let [st [:adt "alloc::string::String" []]
+          pj [:adt "core::option::Option" [[:proj "core::iter::traits::iterator::Iterator::Item" [[:adt "alloc::vec::into_iter::IntoIter" [st [:adt "alloc::alloc::Global" []]]]]]]]
+          nj [:adt "core::option::Option" [st]]
+          norm (fn [t] (if (= t pj) nj (throw (ex-info "not normalized" {}))))
+          ty (fn [t] (with-meta (list 'ty "?" '(other "t")) {:tc t}))
+          glue (fn [t] (list 'call (list 'const "drop_glue" (ty [:fndef "core::ptr::drop_glue" [t]]) '(zst)) '[(move (place 3))] '(place 4) 2 '(continue)))
+          body (fn [t blocks] {:locals [{:ty (ty [:tuple []])} {:ty (ty t)} {:ty (ty t)}] :blocks blocks})
+          drop1 {:stmts [] :term '(drop (place 1) 1 (continue) false nil)}
+          ret {:stmts [] :term '(return)}
+          gd (fn [b n] (vec (br/glue-drop-tys b n)))]
+      (check "600e: a drop's type" (gd (body st [drop1 ret]) norm) [st])
+      (check "600e: a drop's type at a projection, normalized" (gd (body pj [drop1 ret]) norm) [nj])
+      (check "600e: drop_glue's call (drop_in_place's), its argument" (gd (body st [{:stmts [] :term (glue st)} ret]) norm) [st])
+      (check "600e: drop_glue's call at a projection, normalized" (gd (body st [{:stmts [] :term (glue pj)} ret]) norm) [nj])
+      (check "600e control: a projection the normalizer leaves stays as it is" (gd (body pj [drop1 ret]) (fn [_] (throw (ex-info "no" {})))) [pj])
+      (check "600e negative: another call is no glue" (gd (body st [{:stmts [] :term (list 'call (list 'const "f" (ty [:fndef "core::mem::drop" [st]]) '(zst)) '[] '(place 0) 1 '(continue))} ret]) norm) []))
     ;; queue 600e (the host's review of 600g-c21): native-core-plan's closure follows a closure unsized to a Fn-family trait object
     ;; to the vtable method rustc's collector visits, whatever the pointer (a reference, a raw pointer, a Box), the operand (a local,
     ;; a promoted constant) and the principal (Fn, FnMut, FnOnce: thread::spawn's `*mut closure as *mut (dyn FnOnce() + Send)`)

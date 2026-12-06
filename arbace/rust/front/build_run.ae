@@ -2562,6 +2562,22 @@
 
 (defn- call-of [t] (when (and (seq? t) (= 'call (first t))) (:tc (meta (nth (second t) 2 nil)))))
 
+(defn glue-drop-tys
+  "queue 600e (C2's drop glue; the host's review of 600e-75): the types body B reaches drop_glue at, as rustc's collector and
+  mono/unit-drop-glues take them: each drop terminator's place type (drop-place-ty) and each call of core::ptr::drop_glue
+  (drop_in_place's `drop_glue(&mut *to_drop)`), a type with a projection normalized by NORM (a drop shim's field at a projection,
+  `Option<<I as Iterator>::Item>`: codegen names the glue at the normalized type, whose symbol and record's shim the worklist finds)"
+  [b norm]
+  (for [t (concat (for [blk (:blocks b) :let [tm (:term blk)] :when (and (seq? tm) (= 'drop (first tm)))]
+                    (try (drop-place-ty (:locals b) (second tm)) (catch Throwable _ nil)))
+                  (for [blk (:blocks b) :let [ft (call-of (:term blk))]
+                        :when (and (vector? ft) (= :fndef (first ft)) (= "core::ptr::drop_glue" (second ft)))]
+                    (first (nth ft 2 nil))))
+        :when (vector? t)]
+    (if (some #(and (vector? %) (= :proj (first %))) (tree-seq coll? seq t))
+      (or (try (norm t) (catch Throwable _ nil)) t)
+      t)))
+
 (defn unsized-closure-call
   "queue 600g (the entry chain), 600e (the host's review of 600g-c21): the vtable method a body's statement ST reaches when it
   unsizes a closure to a Fn-family trait object, as rustc's collector visits the object's methods (create_mono_items_for_vtable_
@@ -4304,19 +4320,9 @@
                     ;; (a field's, a variant's, an element's glue), each type once, its record's shim found by mono's glue symbol)
                     glue-shims (when (and core-plan (not (System/getenv "RF_CORE_SHIM_PACK")))
                                  (let [seen (java.util.HashSet.) out (java.util.ArrayList.) queue (java.util.ArrayDeque.)
-                                       drop-tys (fn [b] (concat
-                                                         (for [blk (:blocks b) :let [tm (:term blk)] :when (and (seq? tm) (= 'drop (first tm)))
-                                                               :let [ty (try (drop-place-ty (:locals b) (second tm)) (catch Throwable _ nil))]
-                                                               :when (vector? ty)]
-                                                           ty)
-                                                         ;; (queue 600e (C2's drop glue): and each call of the glue itself, drop_in_place's
-                                                         ;; `drop_glue(&mut *to_drop)` in a native instance (array::IntoIter's Drop impl's
-                                                         ;; PolymorphicIter), as mono/unit-drop-glues and rustc's collector take it)
-                                                         (for [blk (:blocks b) :let [ft (call-of (:term blk))]
-                                                               :when (and (vector? ft) (= :fndef (first ft)) (= "core::ptr::drop_glue" (second ft)))
-                                                               :let [ty (first (nth ft 2 nil))]
-                                                               :when (vector? ty)]
-                                                           ty)))
+                                       ;; (queue 600e (C2's drop glue): the drops' types and drop_glue's calls' arguments, projections
+                                       ;; normalized: glue-drop-tys)
+                                       drop-tys (fn [b] (glue-drop-tys b (fn [t] (mono/normalize-ty n t))))
                                        ;; (queue 600e (C2's drop glue): a shim's calls (its Drop impl's) at drop_glue's def span, the
                                        ;; shim's source info, as RF12-P6's drop-shim-body gives its call: `core/src/ptr/mod.rs` 847:1,
                                        ;; the record's; the C6 shim's carry none, the run's locs fact refused them)
