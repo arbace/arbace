@@ -4182,10 +4182,19 @@
                     ;; (a field's, a variant's, an element's glue), each type once, its record's shim found by mono's glue symbol)
                     glue-shims (when (and core-plan (not (System/getenv "RF_CORE_SHIM_PACK")))
                                  (let [seen (java.util.HashSet.) out (java.util.ArrayList.) queue (java.util.ArrayDeque.)
-                                       drop-tys (fn [b] (for [blk (:blocks b) :let [tm (:term blk)] :when (and (seq? tm) (= 'drop (first tm)))
-                                                              :let [ty (try (drop-place-ty (:locals b) (second tm)) (catch Throwable _ nil))]
-                                                              :when (vector? ty)]
-                                                          ty))
+                                       drop-tys (fn [b] (concat
+                                                         (for [blk (:blocks b) :let [tm (:term blk)] :when (and (seq? tm) (= 'drop (first tm)))
+                                                               :let [ty (try (drop-place-ty (:locals b) (second tm)) (catch Throwable _ nil))]
+                                                               :when (vector? ty)]
+                                                           ty)
+                                                         ;; (queue 600e (C2's drop glue): and each call of the glue itself, drop_in_place's
+                                                         ;; `drop_glue(&mut *to_drop)` in a native instance (array::IntoIter's Drop impl's
+                                                         ;; PolymorphicIter), as mono/unit-drop-glues and rustc's collector take it)
+                                                         (for [blk (:blocks b) :let [ft (call-of (:term blk))]
+                                                               :when (and (vector? ft) (= :fndef (first ft)) (= "core::ptr::drop_glue" (second ft)))
+                                                               :let [ty (first (nth ft 2 nil))]
+                                                               :when (vector? ty)]
+                                                           ty)))
                                        ;; (queue 600e (C2's drop glue): a shim's calls (its Drop impl's) at drop_glue's def span, the
                                        ;; shim's source info, as RF12-P6's drop-shim-body gives its call: `core/src/ptr/mod.rs` 847:1,
                                        ;; the record's; the C6 shim's carry none, the run's locs fact refused them)
@@ -4335,6 +4344,9 @@
                                          ;; over those bodies alone, the instances' own calls the plan's)
                                          sb (concat (keep #(when (:kind %) (:body %)) front) (when (zero? k) prog-bodies))
                                          scallees (when (seq sb) (try (mono/unit-callees n sb) (catch Throwable _ nil)))
+                                         ;; (and their `#[inline(always)]` callees, which unit-callees leaves to inline-always-callees:
+                                         ;; a FnPtrShim's `<i32 as PartialOrd>::lt`, an instance of the record's all the same)
+                                         sinline (when (seq sb) (try (mono/inline-always-callees n sb) (catch Throwable _ nil)))
                                          roots (vec (concat
                                                      (for [g front :when (true? (:shim g)) blk (:blocks (:body g)) :let [ft (call-of (:term blk))] :when ft
                                                            :let [sym (try (mono/fn-ptr-symbol n ft) (catch Throwable _ nil))
@@ -4344,7 +4356,7 @@
                                                                  _ (when trace? (swap! lines conj (str "debug rounds " k " glue call " (pr-str ft) " -> " sym (if rec " (the record's)" " (no record's)"))))]
                                                            :when (and rec (string? cd) (.add root-seen sym))]
                                                        [rec cd (vec cargs)])
-                                                     (for [[d args sym shim] (concat refs scallees) :let [rec (get by-sym sym)]
+                                                     (for [[d args sym shim] (concat refs scallees sinline) :let [rec (get by-sym sym)]
                                                            :when (and rec (nil? shim) (string? d) (.add root-seen sym))]
                                                        [rec d (vec args)])))
                                          _ (when trace? (doseq [[rec d args] roots] (swap! lines conj (str "debug rounds " k " root " (:name rec) " " d (pr-str args)))))
