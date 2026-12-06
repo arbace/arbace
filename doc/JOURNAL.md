@@ -28573,3 +28573,60 @@ the compare should set the text aside.
 Alternatives considered: writing the text for every length (literal ones included): rustc's FnDef printing shows the text only for an
 unevaluated constant, and every other reader wants the value. A separate key beside the array: the four-element form is what the VM's
 reader already takes.
+
+## 2026-12-06 — Rust C2: std in the record configuration, N 313, its classes; std's keys and two run-side fixes (queue 600c, VM)
+
+What: std's C2 (front.tsv's "core's bodies from the pack N", arbace/rust/check.ae) measured once whole in the record
+configuration (600g's kit README `.tmp/q600g/kit/s29-c2-inputs.README`: RF_NATIVE_IFACE=1, RF_NATIVE_NAMES np5's std-names.edn
+md5 633beb6b, RF_EXTRA_IFACE `.tmp/shared/std-iface-native-len.edn` ec8891a9 with the hashbrown, libc and unwind deps
+interfaces), then the core/alloc classes fixed, each checked alone.
+
+Measure: `bin/rust-front rsi-probe std .` with RF_PROBE_CODEGEN=1 at 600e-76 b8fd2cab1 (core-attrs `.tmp/shared/core-attrs-e76`,
+key a9d38dc2), exports slice 29's (`.tmp/shared/s29-lib-unit-exports`, root rewritten) with the VM's later bodies (core to_array,
+bitand_assign, driftsort_main, call_once; alloc stable_sort; 4,875 bodies), hashbrown slice 29's alone. 6 h 38 min at
+RF11_GOMEMLIMIT 7000MiB and GOGC 50 (the live heap 8-12 GB above the limit: the GC back to back; 600k's gomem rule came after
+the start). Result: N 313, M 2,314; facts callees 3839/3839, closure-shims 2/2, consts 30/30, entry 1/1, fn-symbols
+2196/2196, langsyms 17/17, layouts 4697/4697, locs 3870/3875, symbols 2326/2326, tlsrefs 1/1, vslots 4/4, vtables 30/30.
+The record bodies attributed to their entries over the record graph (a scratch-only `record-sym` line beside each record line,
+`.tmp/q600c/s56/cascade.py`: calls, allocations' function pointers, drops to the record's drop_glue by type):
+- hashbrown, about 200: no native body (slice 29's hashbrown export, before 600i's keys and my 15 std ones, 600i a2834b67b).
+- driftsort_main record-kept, 48: its char instance judged against the String one (`local 1: &mut [char] against &mut
+  [String]`) and `use against use-noretag` (600h's sort chain, two-phase).
+- drop_glue, 31 (600e); FnOnce::call_once from RandomState::new, 9 (thread_local's KEYS: 600e-83 e2697020b).
+- iter::range::{impl#15}::fold, 15: no export key (bf571d463).
+- Map::try_fold record-kept, 6: map_try_fold's opaque return printed without `+ '_` (600k's opaque print).
+- alloc's five no-export defs, 5 (75324027d); stdarch's as_i8x16/as_m128i, 2 (5fe0c3b05).
+- sort_by::{closure#0}, 1 (2fe826b7a); white_space::lookup at run time, 1 (620e8ad6f).
+- locs 3870/3875: five calls in native Map::fold (2), Iterator::for_each (2) and Iterator::find (1) whose callee's arguments
+  hold the revealed closure of map_fold, call or check (`impl FnMut`): the export's call has no :call-loc, 600k's class
+  (passes.ae reveal-consts rebuilt the constant without its metadata, 600k-loc 9dc4b9939).
+
+Keys (each exported alone first, 0 refused):
+- fa6111ad6 alloc `boxed-{impl#25}-fmt` (panics' census), at a561c4caf: 1 body.
+- 5fe0c3b05 core `core_arch-x86-{impl#110}-as_i8x16`, `-{impl#115}-as_m128i` (vectors, 600i's handoff), at b8fd2cab1: 2 bodies.
+- 75324027d alloc `collections-btree-map-{impl#97}-fmt`, `collections-vec_deque-{impl#23}-fmt`,
+  `collections-vec_deque-spec_from_iter-{impl#0}-spec_from_iter`, `rc-{impl#82}-strong_ref`, `rc-{impl#83}-weak_ref`: std.record.edn's
+  alloc defs no export holds, found statically (the record's defs against the exports' :def set), at 54f65922a: 5 bodies.
+- 4799a0c4d core `slice-sort-stable-quicksort-stable_partition-{constant#0}` (its inline `const { size_of::<T>() <= 16 }`): 600h's
+  export alone and targeted probe.
+- bf571d463 core `iter-range-{impl#15}-fold` (impl_fold_via_try_fold!'s fold), at b8fd2cab1: 1 body, equal to rustc's built MIR.
+- To 600i: std's 15 hashbrown defs beyond its 139 bodies (`.tmp/q600c/s56/k-std-hashbrown.keys`), committed by 600i as a2834b67b.
+
+Fixes (branch 600c-s31b on 600-s31-b c9b4bc291; run-side, no re-export; pack-compare-test 273 ok, 0 FAIL):
+- 2fe826b7a build_run.ae promoted-text: a promoted constant in a library closure's instance printed as def_path_str_with_args
+  prints the closure, its enclosing function at the instance's arguments (a closure has no generics of its own, lib-closure-print's
+  rule) and its `{closure#N}` segments: std's sort_by::{closure#0} had `const slice::<impl at ..>::sort_by::{closure#0}::promoted[0]`
+  against the record's `const slice::<impl [String]>::sort_by::<{closure@std.rs:42:19: 42:25}>::{closure#0}::promoted[0]`. The test's
+  512 control ("a closure's body keeps its text") became the case, with a closure in a closure and a control. Targeted probe
+  (s56/probe-t1): sort_by::{closure#0} equal-o0.
+- 620e8ad6f build_run.ae runtime-body: a native library body's pointer to another crate's static the program's statics lack
+  (white_space::lookup's WHITESPACE_MAP, "no static unicode::unicode_data::white_space::WHITESPACE_MAP in the record") declared
+  from the record's allocation of it (record-lib-statics over every record body's :alloc-data, by crate-qualified path and path
+  in its crate, the body's crate first; lib-static), its symbol and DefId and no bytes. A first version looked in the record
+  instance's own :alloc-data, but a native core body's runtime-body gets the instance's header, not the record body. Targeted
+  codegen probe of the second (s56/probe-t2): white_space::lookup native, WHITESPACE_MAP `external global [0 x i8], align 1`, the
+  line the record's own body gives.
+
+Alternatives considered: a final whole std probe at 600-s31-b with mixed exports (6 h): left to 600g's std measure on kit s31b
+(s31b's exports, 600i's interface rebuilt at c9b4bc291), the coordinator's choice. For the static: giving the global our
+allocation's bytes (a second definition of core's symbol); rustc declares it.
