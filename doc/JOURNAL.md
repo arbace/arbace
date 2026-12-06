@@ -28733,3 +28733,42 @@ the refused fact.
 
 Alternatives considered: matching the impl's self type against the dyn by hand in virtual-fact. resolve-instance's selection
 already does that for any trait method, so only the Virtual rule needed narrowing.
+
+## 2026-12-06 — Rust: the auto traits as rustc's selection, after the host's review of 600e-77 (queue 600k, VM)
+
+The host's review of 600e-76 (queue 600's task file, "host review of 600e-76 auto traits, 600k const, s30 native-done", queue
+commit 319c335c9) checked typeck's auto-holds? (600e-77, 01780680f) against rustc 1.99.1's
+compiler/rustc_trait_selection/src/traits/select/{candidate_assembly,mod}.rs and library/core/src/marker.rs, with a probe on the
+host. Two answers were confirmed wrong, and there were smaller points. Fixed as ff2bb2a06 on 600-s31-all (arbace/rust/front/typeck.ae,
+shared; the code is 600e's, and 600e was busy on intrinsics).
+
+- `&mut T: Send` was false. self-key's "prim:ref" serves both `&T` and `&mut T`, so core's `unsafe impl<T: Sync + ?Sized> Send
+  for &T` made the impl branch decide `&mut T`, and nothing unified. rustc's for_each_relevant_impl filters by SimplifiedType,
+  mutability included, so it takes the auto impl candidate: `T: Send`. Both the positive and the negative impls are now filtered
+  by the head with its mutability (auto-impl-head).
+- An impl's where clauses lost the coinductive cycle. They go back through holds? into auto-holds? with a fresh path, so
+  `ANode { next: Option<Arc<ANode>> }: Send` (Arc's `T: Send + Sync`) recursed until a StackOverflowError, which the structural
+  step's catch turned into an answer (false here, true for Node through Unique). Now a dynamic *auto-path* holds the goals [TR T]
+  in progress, through both branches, and a goal met again holds. It is keyed by trait, since Arc's cycle alternates Send and Sync.
+- The crate's own negative impl was taken as positive (it matters only for native core, alloc and std). It now refuses, and the
+  root-file ADTs' impls in other module files are consulted (other-file-impls, as impls-for takes them).
+- Found by the unit cases: a type without a head, a pattern type that the interface writes `[:err ..]` (the fields of NonNull and
+  UsizeNoHighBit), let every local impl through local-impls. In a crate with its own `unsafe impl Send`, `Vec<u8>: Send` came out
+  false through RawVecInner's Cap. The review's `&mut Vec<u8>` row hid this behind the first bug. Such a type now meets only an
+  impl for a parameter.
+- The structural catch takes Exception, no longer a StackOverflowError.
+- Still assumed (the review's low points, not cheap here): the crate's own closures (typeck's closure type has no upvars yet),
+  coroutine witnesses and static coroutines' Unpin, opaque types, extern types.
+
+Unit cases: test/rust/front/auto1.rs, a function whose parameters are the review's types and controls, and auto_test.ae, which asks
+holds? for each against rustc's answer (`bin/rust-front auto-test`, about 30 s). 29 of 29 pass. At f0f01a9cf, 9 fail: the review's
+eight rows and the local negative impl. Node, Bad and ANode take about 1 ms a query (0.8 to 1.2 s before).
+
+Probes in the record configuration (600g's kit README) on ff2bb2a06, exports .tmp/q600k/lu31 (600e's p76 snapshot plus 600c's
+boxfmt body, re-rooted):
+- panics: N 0, 451 built natively, every fact N/N (callees 647/647, locs 652/652, vtables 15/15);
+- unwind: N 0, 398 built natively, every fact N/N (callees 566/566, locs 571/571, vtables 5/5);
+- no fact-refused line; the controls differ (.tmp/q600k/s31-panics.out, s31-unwind.out).
+
+Expected export changes: possible in library bodies whose selection asks an auto trait of a `&mut` type, of a type recursive
+through an impl, or of a type behind a pattern type. The export at slice 31's head shows which.
