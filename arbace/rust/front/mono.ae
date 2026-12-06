@@ -2452,20 +2452,45 @@
   (and (vector? cl) (= :trait (first cl)) (vector? (second cl)) (= (c/lang "sized") (first (second cl)))
        (= [:param 0 "Self"] (first (second (second cl))))))
 
+(defn- trait-implies-sized?
+  "queue 600e (the host's review batch B, 2 (a)): whether `Self: TR` elaborates to `Self: Sized` (generics_require_sized_self's
+  elaborate): TR Sized, or a supertrait clause on Self of TR's that does (Copy: Clone: Sized), each trait once"
+  ([tr] (trait-implies-sized? tr #{}))
+  ([tr seen]
+   (cond
+     (= tr (c/lang "sized")) true
+     (contains? seen tr) false
+     (number? tr) (boolean (some (fn [cl] (and (vector? cl) (= :trait (first cl)) (vector? (second cl))
+                                               (= [:param 0 "Self"] (first (second (second cl))))
+                                               (trait-implies-sized? (first (second cl)) (conj seen tr))))
+                                 (try (c/explicit-clauses tr) (catch Throwable _ nil))))
+     :else (boolean (some (fn [c] (and (seq? c) (= 'trait (first c)) (= '(param 0 "Self") (first (nth c 2 nil)))
+                                       (trait-implies-sized? (nth c 1) (conj seen tr))))
+                          (:predicates (get (:traits c/*si*) tr)))))))
+
 (defn own-vtable-methods
   "own_existential_vtable_entries: the trait's associated functions in definition order that are vtable safe (no `Self: Sized`
-  clause, no own type or const parameter: is_vtable_safe_method in a dyn-compatible trait)"
+  clause, no own type or const parameter: is_vtable_safe_method in a dyn-compatible trait). (Queue 600e, the host's review batch
+  B, 2 (a): a clause on Self that implies Sized too, as generics_require_sized_self elaborates the method's predicates: `fn
+  dup(&self) -> Self where Self: Clone` is no vtable entry)"
   [tr]
   (if (number? tr)
     (vec (for [d (c/defs) :when (and (= tr (:parent d)) (= "AssocFn" (:kind d)))
                :let [g (c/generics-of (:id d))]
                :when (not (some #(#{:type :const} (:kind %)) (:params g)))
-               :when (not (some self-sized-clause? (c/explicit-clauses (:id d))))]
+               :when (not (some (fn [cl] (or (self-sized-clause? cl)
+                                             (and (vector? cl) (= :trait (first cl)) (vector? (second cl))
+                                                  (= [:param 0 "Self"] (first (second (second cl))))
+                                                  (trait-implies-sized? (first (second cl))))))
+                                (c/explicit-clauses (:id d))))]
            (:id d)))
     (vec (for [[_ k p] (:items (get (:traits c/*si*) tr)) :when (= k "AssocFn")
                :let [f (get (:fns c/*si*) p)]
                :when (not (some #(and (seq? %) (#{'type 'const} (first %))) (:generics f)))
-               :when (not (some #(= % '(trait "core::marker::Sized" [(param 0 "Self")])) (:predicates f)))]
+               :when (not (some #(or (= % '(trait "core::marker::Sized" [(param 0 "Self")]))
+                                     (and (seq? %) (= 'trait (first %)) (= '(param 0 "Self") (first (nth % 2 nil)))
+                                          (trait-implies-sized? (nth % 1))))
+                                (:predicates f)))]
            p))))
 
 (defn- super-defs "A trait's direct supertraits' definitions (explicit_super_predicates_of's trait clauses), in order" [tr]
