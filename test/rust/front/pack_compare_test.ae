@@ -596,6 +596,28 @@
              (br/pack-compare (body tl lty (tl-uv (tl-v 16))) (assoc tl-rec :blocks (:blocks (body "const hashbrown::raw::RawTable::<(std::string::String, usize)>::TABLE_LAYOUT" lty '(indirect alloc324 0))))) :differs)
       (check "600k (vectors) control: TABLE_LAYOUT not marked: differs"
              (br/pack-compare (body tl lty (tl-uv nil)) tl-rec) :differs))
+    ;; queue 600k (vectors): eval-promoted's borrow of a field through a pointer (`_2 = &((*_1).1)`, hashbrown's sse2 static_empty's
+    ;; `&ALIGNED_TAGS.tags` through its promoted `&ALIGNED_TAGS`): the pointer at the field's offset in the pointee's layout, its
+    ;; allocation kept; the field at 0 keeps the offset 0; without the pointee's layout, refused
+    (let [st '(ty "S" (adt "S" "S" []))
+          pst (list 'ty "&S" (list 'ref st false))
+          fty '(ty "[u8; 16]" (array (ty "u8" (uint "u8")) "16"))
+          pf (list 'ty "&[u8; 16]" (list 'ref fty false))
+          body (fn [fi] {:args 1 :locals [{:ty pf} {:ty pst} {:ty pf}]
+                         :blocks [{:cleanup false
+                                   :stmts [(list 'assign '(place 2) (list 'ref :shared (list 'place 1 '(deref) (list 'field fi fty))))
+                                           '(assign (place 0) (use (copy (place 2))))]
+                                   :term '(return)}]})
+          lay (fn [t] (if (= st t) {:size 32 :align 16 :fields [0 16]} (throw (ex-info "no layout" {}))))
+          ev (fn [fi lay] (binding [br/*arg-values* [{:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 "alloc7"]]}]]
+                            (try (select-keys (br/eval-promoted (body fi) nil nil nil nil nil lay nil true) [:bytes :relocs])
+                                 (catch Exception e (.getMessage e)))))]
+      (check "600k (vectors): &(*p).1 through a pointer: the pointer at the field's offset, 16, its allocation kept"
+             (ev 1 lay) {:bytes [16 0 0 0 0 0 0 0] :relocs [[0 "alloc7"]]})
+      (check "600k (vectors): &(*p).0, the pointer at 0"
+             (ev 0 lay) {:bytes [0 0 0 0 0 0 0 0] :relocs [[0 "alloc7"]]})
+      (check "600k (vectors) negative: the pointee's layout unknown: refused"
+             (ev 1 (fn [_] (throw (ex-info "no layout" {})))) "promoted: a borrowed field without its pointee's layout"))
     ;; queue 600e (threads' census): a closure's unique capture of `_1` (ours `&uniq`, MutBorrowKind::ClosureCapture) against
     ;; the record's `mut`, the helper's writing of every mutable borrow kind: equal; a shared borrow stays a difference (a plain
     ;; local borrowed: InstSimplify's simplify_ref_deref leaves it)

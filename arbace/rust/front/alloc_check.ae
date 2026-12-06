@@ -174,7 +174,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The pass
 
-(declare pass)
+(declare pass core-arch-native)
 
 (defn- cached
   "The value of FILE (read back) when it exists and FILE.key holds KEY, else MAKE's, written there with KEY beside it (queue 600,
@@ -236,6 +236,7 @@
   a crate that reads the deps before it, their keys too) in NAME-PIECE.edn.key"
   [^String lib-dir ^String std-file si-full ^String cache-dir ^String si-file]
   (let [rounds (Long/parseLong (or (System/getenv "DEPS_IFACE_ROUNDS") "3"))
+        arch (core-arch-native)
         base-key (deps-key lib-dir std-file si-file rounds)]
     (reduce
      (fn [acc dep]
@@ -256,6 +257,11 @@
                std (assoc (cc/with-core-kinds (cond-> (collect/load-std std-file) bt (cc/with-core-kinds (:names acc))) (:names index)) :mods names)
                std (cond-> std bt (cc/with-native-std (:native acc)))
                si (cond-> si-full bt (cc/with-native-iface (:native acc)))
+               ;; queue 600k: core::arch's facts (core-arch-native, as the export's setup takes them since 97061bd7f) in the pass too:
+               ;; hashbrown's sse2 `static_empty() -> &'static [Tag; Group::WIDTH]`, `WIDTH = mem::size_of::<Self>()` of `struct
+               ;; Group(x86::__m128i)`, is written only when collect sizes __m128i by its field, `[i64; 2]` (16); without it the
+               ;; signature was left out, and the export refused RawTableInner::new, "a method call without its callee: cast"
+               [std si] (if arch [(cc/with-native-std std arch) (cc/with-native-iface si arch)] [std si])
                native (cached (str d "-iface.edn") k
                               #(pass dep lib-dir {:std-file std-file :std std :si si :table (:macros index) :names names :index (:names index)}
                                      mods (map :path mods) rounds))]

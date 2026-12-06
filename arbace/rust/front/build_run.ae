@@ -667,6 +667,21 @@
                        ref (let [tp (nth rv 2)
                                  deref? (and (seq? tp) (= 3 (count tp)) (= '(deref) (nth tp 2)))]
                              (cond
+                               ;; queue 600k: a borrow of a field of a pointer's pointee (`_1 = &((*_3).1)`, hashbrown's sse2
+                               ;; static_empty's `&ALIGNED_TAGS.tags` through its promoted `&ALIGNED_TAGS`): the pointer moved to the
+                               ;; field's offset in the pointee's layout, its provenance kept, as CTFE projects the place
+                               (and layout-of (or (not= l 0) value?) (seq? tp) (= 4 (count tp)) (= '(deref) (nth tp 2))
+                                    (seq? (nth tp 3)) (= 'field (first (nth tp 3))))
+                               (let [v (or (get @env (second tp)) (no "a borrow through a local not assigned" rv))
+                                     _ (when-not (and (= 8 (count (:bytes v))) (= 1 (count (:relocs v))) (zero? (long (ffirst (:relocs v)))))
+                                         (no "a borrow through a pointer of no allocation" rv))
+                                     tf (local-ty (second tp)) r (when (seq? tf) (nth tf 2 nil))
+                                     pt (when (and (seq? r) (#{"ref" "ptr"} (name (first r)))) (second r))
+                                     lf (or (when pt (layout-or-nil pt)) (no "a borrowed field without its pointee's layout" rv))
+                                     off (or (when (vector? (:fields lf)) (nth (:fields lf) (second (nth tp 3)) nil))
+                                             (no "a borrowed field without its offset" rv))]
+                                 (swap! env assoc l {:bytes (le-bytes (+ (long (bytes->int (:bytes v))) (long off)) 8) :align 8
+                                                     :relocs (vec (:relocs v)) :ty (local-ty l)}))
                                ;; rust-l1 (C6): a constant's own body borrowing into _0 (`const { &SimpleMessage::new(..) }`): the
                                ;; borrowed value a nested allocation, _0 its pointer
                                (and (= l 0) value? nest-alloc (not deref?))
