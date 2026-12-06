@@ -67,4 +67,10 @@ fn fn_ptrs(d: &'static (dyn Dy + 'static)) -> u8 {
     fp(d) + fv(d)
 }
 
+// A4: `L: OpAssign<R>` registered when L has variables too: W's argument inferred by the one impl at R = u8 (rustc: `_1: W<u16>`)
+struct W<T>(T);
+impl std::ops::AddAssign<u8> for W<u16> { fn add_assign(&mut self, r: u8) { self.0 += r as u16; } }
+impl std::ops::AddAssign<u16> for W<u32> { fn add_assign(&mut self, r: u16) { self.0 += r as u32; } }
+fn op_assign_lv() -> usize { let mut w = W(Default::default()); w += 1u8; std::mem::size_of_val(&w) }
+
 fn main() {}
