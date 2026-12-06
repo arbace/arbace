@@ -177,13 +177,51 @@
 (declare pass)
 
 (defn- cached
-  "The value of FILE (read back) when it exists, else MAKE's, written there (CACHE-DIR's files: remove them after a change
-  to the reader, the expansion or the collection, as index.edn)"
-  [^String file make]
-  (let [c (File. file)]
-    (if (.exists c)
+  "The value of FILE (read back) when it exists and FILE.key holds KEY, else MAKE's, written there with KEY beside it (queue 600,
+  the host's batch G: an entry made from other inputs, or before the key, misses on its own; the key removed before FILE is
+  rewritten, so a run stopped between the two leaves a miss)"
+  [^String file ^String key make]
+  (let [c (File. file) k (File. (str file ".key"))]
+    (if (and (.exists c) (.exists k) (= key (str/trim (slurp k))))
       (read-string (slurp c))
-      (let [v (make)] (.mkdirs (.getParentFile c)) (spit c (pr-str v)) v))))
+      (let [v (make)]
+        (.mkdirs (.getParentFile c)) (.delete k) (spit c (pr-str v)) (spit k (str key "\n")) v))))
+
+(def ^:private deps-key-sources
+  "queue 600 (the host's batch G): the sources whose change can change a deps cache entry: core-attrs' (core-build.bash's
+  core_attrs_key: the expansion, resolution, lowering, collection, core-check's pass, mono's attributes, the reader; with
+  arbace/repr/rust/'s files below) and alloc-check's own (deps-setup, the pass)"
+  ["arbace/rust/front/alloc_check.ae" "arbace/rust/front/expand.ae" "arbace/rust/front/expand_derive.ae"
+   "arbace/rust/front/expand_format.ae" "arbace/rust/front/resolve.ae" "arbace/rust/front/lower.ae" "arbace/rust/front/collect.ae"
+   "arbace/rust/front/core_check.ae" "arbace/rust/front/mono.ae" "arbace/repr/rust.ae"])
+
+(defn- sha256-hex ^String [^java.security.MessageDigest md]
+  (let [sb (StringBuilder.)] (doseq [b (.digest md)] (.append sb (format "%02x" (bit-and 0xff (long b))))) (str sb)))
+
+(defn- deps-key
+  "queue 600 (the host's batch G: slice 30's exports made over a deps cache older than 516852f34's fn pointer ABI, panic_unwind's
+  `imp::panic` without `extern \"C\"`): the deps cache's key, SHA-256 over each of the pass's sources (deps-key-sources and
+  arbace/repr/rust/'s .ae files in path order, from the checkout: the working directory, where the namespaces are loaded from)
+  with its path, the bytes of STD-FILE (std's names) and SI-FILE (std's interface), wherever they are, LIB-DIR and the rounds; a dep's own key is
+  this one's with its name and the keys of the deps it reads (deps-setup)"
+  ^String [^String lib-dir ^String std-file ^String si-file rounds]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")
+        add (fn [^String s] (.update md (.getBytes (str s "\n") "UTF-8")))
+        add-file (fn [^String label ^String f]
+                   (let [x (File. f)] (add label) (if (.isFile x) (.update md (java.nio.file.Files/readAllBytes (.toPath x))) (add "(none)"))))
+        rr (File. "arbace/repr/rust")
+        rs (when (.isDirectory rr)
+             (sort (for [^File f (file-seq rr) :let [n (.getPath f)] :when (and (.isFile f) (str/ends-with? n ".ae"))] n)))]
+    (doseq [f (concat deps-key-sources rs)] (add-file f f))
+    (add-file "std-file" std-file)
+    (add-file "si-file" si-file)
+    (add (str "lib-dir " lib-dir)) (add (str "rounds " rounds))
+    (sha256-hex md)))
+
+(defn- dep-key ^String [^String base dep reads]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (.update md (.getBytes (str base "\n" dep "\n" (str/join "\n" reads)) "UTF-8"))
+    (sha256-hex md)))
 
 (defn deps-setup
   "queue 400: std's vendored dependencies (cc/dep-crates: libc, hashbrown; library/vendor/NAME-VERSION, their cfg
@@ -193,28 +231,32 @@
   unix's `pthread_mutex_lock(*mut crate::pthread_mutex_t)` in round 3); before, 2:
   libc's aliases name each other across its files) over std's names and interface; {:names {MODULE {:kind :children ..}}
   (each crate's index with its macro-made ADTs, libc's `s! { .. }` structs, as with-core-names takes it) :native FACTS
-  (their ADTs, aliases with their generics, functions, traits, impls, constants)}; each piece cached in CACHE-DIR/deps/"
-  [^String lib-dir ^String std-file si-full ^String cache-dir]
-  (let [rounds (Long/parseLong (or (System/getenv "DEPS_IFACE_ROUNDS") "3"))]
+  (their ADTs, aliases with their generics, functions, traits, impls, constants) :keys [\"DEP KEY\" ..]}; each piece cached in CACHE-DIR/deps/, by
+  its key (deps-key: the pass's sources, std's names and interface, SI-FILE the file SI-FULL was read from, LIB-DIR, the rounds;
+  a crate that reads the deps before it, their keys too) in NAME-PIECE.edn.key"
+  [^String lib-dir ^String std-file si-full ^String cache-dir ^String si-file]
+  (let [rounds (Long/parseLong (or (System/getenv "DEPS_IFACE_ROUNDS") "3"))
+        base-key (deps-key lib-dir std-file si-file rounds)]
     (reduce
      (fn [acc dep]
        (binding [cc/*crate* dep *tag* (str dep "-iface")]
          (let [d (str cache-dir "/deps/" dep)
-               mods (cached (str d "-modules.edn") #(cc/module-files lib-dir))
-               index (cached (str d "-index.edn")
-                             #(let [t (cc/crate-index (remove :vendored mods))]
-                                (println (str *tag* ":") dep "'s index over" (count mods) "files:" (count (:macros t)) "macros," (count (:names t)) "modules")
-                                t))
                ;; queue 561: a backtrace crate's pass reads the names and facts of the dependencies read before it (miniz_oxide's
                ;; adler2, object's memchr, addr2line's gimli); libc's, hashbrown's and unwind's as before
                ;; (queue 600, Decision 600-11 (b): panic_unwind too, its `use unwind as uw` naming unwind's read before it)
                bt (or (some #{dep} cc/backtrace-crates) (= dep "panic_unwind"))
+               k (dep-key base-key dep (when bt (:keys acc)))
+               mods (cached (str d "-modules.edn") k #(cc/module-files lib-dir))
+               index (cached (str d "-index.edn") k
+                             #(let [t (cc/crate-index (remove :vendored mods))]
+                                (println (str *tag* ":") dep "'s index over" (count mods) "files:" (count (:macros t)) "macros," (count (:names t)) "modules")
+                                t))
                base (cond-> (resolve/load-std-names std-file) bt (cc/with-core-names (:names acc)))
                names (cc/with-core-names base (:names index))
                std (assoc (cc/with-core-kinds (cond-> (collect/load-std std-file) bt (cc/with-core-kinds (:names acc))) (:names index)) :mods names)
                std (cond-> std bt (cc/with-native-std (:native acc)))
                si (cond-> si-full bt (cc/with-native-iface (:native acc)))
-               native (cached (str d "-iface.edn")
+               native (cached (str d "-iface.edn") k
                               #(pass dep lib-dir {:std-file std-file :std std :si si :table (:macros index) :names names :index (:names index)}
                                      mods (map :path mods) rounds))]
            (println (format (str *tag* ": %s: %d module files, %d functions, %d ADTs, %d aliases, %d traits, %d impls")
@@ -225,7 +267,8 @@
                ;; `DW_AT_low_pc` in constants.rs, which addr2line names as `gimli::DW_AT_low_pc` through gimli's `pub use
                ;; crate::constants::*`; its ResUnits::parse and Function::parse were refused on the unresolved path)
                (update :names merge (cond-> (cc/with-adt-names (:names index) (:adts native)) bt (cc/with-value-names native)))
-               (update :native #(merge-with merge % native))))))
+               (update :native #(merge-with merge % native))
+               (update :keys (fnil conj []) (str dep " " k))))))
      {:names {} :native {}}
      ;; queue 561: the backtrace crates only with DEPS_BACKTRACE (1: all seven; else a comma list of them, each with the ones
      ;; before it it names); std's pass and the other deps' as before without it
@@ -298,7 +341,7 @@
                     (.mkdirs (File. ^String cache-dir))
                     (spit cache (pr-str t)) t)))
         deps (when (and lib-dir (= crate "std") (not= "0" (System/getenv "STD_DEPS")))
-               (deps-setup lib-dir std-file si-full cache-dir))
+               (deps-setup lib-dir std-file si-full cache-dir (str front-dir "/std-iface.edn")))
         base (cond-> (resolve/load-std-names std-file) deps (cc/with-core-names (:names deps)))
         names (cc/with-core-names base (:names index))
         std (assoc (cc/with-core-kinds (cond-> (collect/load-std std-file) deps (cc/with-core-kinds (:names deps))) (:names index)) :mods names)
@@ -436,9 +479,10 @@
             ;; queue 561 (C6 L3): a dependency crate (a backtrace crate) over std's deps' caches (CACHE std's, CACHE/deps/CRATE-*):
             ;; its module list and index there, the deps' names and facts (deps-setup) its setup and its native interface
             dep? (some #{crate} cc/dep-crates)
-            mods (if dep? (read-string (slurp (str cache "/deps/" crate "-modules.edn"))) (read-modules modules-file))
             si-full (collect/load-std-iface (str front "/std-iface.edn"))
-            deps (when dep? (deps-setup lib (str front "/std-names.edn") si-full cache))
+            ;; (queue 600, the host's batch G: deps-setup first, which makes the dep's cache current by its key, then its files)
+            deps (when dep? (deps-setup lib (str front "/std-names.edn") si-full cache (str front "/std-iface.edn")))
+            mods (if dep? (read-string (slurp (str cache "/deps/" crate "-modules.edn"))) (read-modules modules-file))
             setup (if dep?
                     (let [std-file (str front "/std-names.edn")
                           index (read-string (slurp (str cache "/deps/" crate "-index.edn")))
@@ -569,7 +613,7 @@
       ;; queue 400: --deps LIB FRONT CACHE: std's vendored dependencies' names and facts (deps-setup) made into CACHE/deps/
       "--deps"
       (let [[lib front cache] args]
-        (deps-setup lib (str front "/std-names.edn") (collect/load-std-iface (str front "/std-iface.edn")) cache))
+        (deps-setup lib (str front "/std-names.edn") (collect/load-std-iface (str front "/std-iface.edn")) cache (str front "/std-iface.edn")))
       ;; C4 (doc/rust/FRONTEND-SURVEY.md, "As built: C4's switch"): --assemble OUT CRATE=FILE...: std's interface made of the
       ;; crates' native passes alone, each FILE a pass's output (the helper's shape, `(si/..` lines) or its native map (a cache,
       ;; native-iface.edn), CRATE's facts taken from it; OUT in the helper's std-iface shape, what a run's front directory reads
