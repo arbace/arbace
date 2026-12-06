@@ -1031,5 +1031,37 @@
       (check "600e (vt1) control: a supertrait without entries anywhere below it gets no vptr (`trait E {}` after C)"
              (mono/vtable-segments "F" {"F" ["C" "E"] "E" [] "C" []} identity {"C" ["C::c"] "E" [] "F" []} {"F" ["C" "E"] "E" [] "C" []})
              [[:drop] [:size] [:align] [:method "C::c" "C"]]))
+    ;; queue 600e (the host's review of 600g-c21): native-core-plan's closure follows a closure unsized to a Fn-family trait object
+    ;; to the vtable method rustc's collector visits, whatever the pointer (a reference, a raw pointer, a Box), the operand (a local,
+    ;; a promoted constant) and the principal (Fn, FnMut, FnOnce: thread::spawn's `*mut closure as *mut (dyn FnOnce() + Send)`)
+    (let [cl [:closure "std::thread::lifecycle::spawn_unchecked::{closure#1}" [:fnsig [] [:tuple []]] [] [:upvars [:int "i32"]] :fn-once]
+          unit [:tuple []]
+          dyn (fn [tr] [:dyn {:principal [tr [unit]] :projections [] :autos []} [:re-erased]])
+          box (fn [t] [:adt "alloc::boxed::Box" [t [:adt "alloc::alloc::Global" []]]])
+          ty (fn [t] (with-meta (list 'ty "?" '(other "t")) {:tc t}))
+          cast (fn [op tt] (list 'assign '(place 2) (list 'cast "PointerCoercion(Unsize, Implicit)" op (ty tt))))
+          locals (fn [t] [{:ty (ty unit)} {:ty (ty t)} {:ty (ty unit)}])
+          uc (fn [t st] (br/unsized-closure-call (locals t) st))]
+      (check "600e: `&closure` as `&dyn Fn()` (600g-c21's case): Fn::call at the closure"
+             (uc [:ref [:re-erased] false cl] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             [:fndef "core::ops::function::Fn::call" [cl unit]])
+      (check "600e: a promoted `&closure` (a constant operand) as `&dyn Fn()`"
+             (uc unit (cast (list 'const "promoted[0]" (ty [:ref [:re-erased] false cl]) '(zst)) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             [:fndef "core::ops::function::Fn::call" [cl unit]])
+      (check "600e: `Box<closure>` as `Box<dyn FnMut()>`: FnMut::call_mut"
+             (uc (box cl) (cast '(move (place 1)) (box (dyn "core::ops::function::FnMut"))))
+             [:fndef "core::ops::function::FnMut::call_mut" [cl unit]])
+      (check "600e: thread::spawn's `*mut closure` as `*mut dyn FnOnce()`: FnOnce::call_once (the closure's body for a FnOnce closure)"
+             (uc [:ptr true cl] (cast '(copy (place 1)) [:ptr true (dyn "core::ops::function::FnOnce")]))
+             [:fndef "core::ops::function::FnOnce::call_once" [cl unit]])
+      (check "600e negative: `&u8` as `&dyn Debug` reaches no closure"
+             (uc [:ref [:re-erased] false [:uint "u8"]] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::fmt::Debug")]))
+             nil)
+      (check "600e negative: a closure unsized to a non-Fn trait object (`&dyn Any`)"
+             (uc [:ref [:re-erased] false cl] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::any::Any")]))
+             nil)
+      (check "600e negative: a projected operand (a field of a local) is not read"
+             (uc [:ref [:re-erased] false cl] (cast (list 'copy (list 'place 1 (list 'field 0 (ty cl)))) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             nil))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

@@ -2562,6 +2562,31 @@
 
 (defn- call-of [t] (when (and (seq? t) (= 'call (first t))) (:tc (meta (nth (second t) 2 nil)))))
 
+(defn unsized-closure-call
+  "queue 600g (the entry chain), 600e (the host's review of 600g-c21): the vtable method a body's statement ST reaches when it
+  unsizes a closure to a Fn-family trait object, as rustc's collector visits the object's methods (create_mono_items_for_vtable_
+  methods): `[:fndef \"core::ops::function::Fn*::call*\" [CLOSURE ARGS]]`, else nil. The pointer a reference, a raw pointer or a Box
+  (`Box<closure>` as `Box<dyn Fn*>`), the operand a plain local of LOCALS (each local's form, its :ty's :tc) or a constant (a
+  promoted `&closure` of a closure that captures nothing); the principal Fn (call), FnMut (call_mut) or FnOnce (call_once, which
+  resolves to the closure's body for a FnOnce closure, thread::spawn's main, and to its ClosureOnceShim, the shims' work, for the
+  others)"
+  [locals st]
+  (let [rv (when (and (seq? st) (= 'assign (first st))) (nth st 2 nil))
+        box? (fn [t] (and (vector? t) (= :adt (first t)) (#{"alloc::boxed::Box" "std::boxed::Box"} (second t))))
+        pointee (fn [t] (cond (and (vector? t) (#{:ref :ptr} (first t))) (last t)
+                              (box? t) (first (filter #(and (vector? %) (not (str/starts-with? (name (first %)) "re-"))) (nth t 2 nil)))))]
+    (when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(Unsize"))
+      (let [dy (pointee (:tc (meta (nth rv 3 nil))))
+            [tr targs] (when (and (vector? dy) (= :dyn (first dy)) (map? (second dy))) (:principal (second dy)))
+            op (nth rv 2 nil)
+            st0 (cond (and (seq? op) (#{'copy 'move} (first op)) (seq? (second op)) (= 2 (count (second op))))
+                      (:tc (meta (:ty (nth locals (second (second op)) nil))))
+                      (and (seq? op) (= 'const (first op))) (:tc (meta (nth op 2 nil))))
+            cl (pointee st0)
+            m ({"core::ops::function::Fn" "call" "core::ops::function::FnMut" "call_mut" "core::ops::function::FnOnce" "call_once"} tr)]
+        (when (and m (vector? cl) (= :closure (first cl)) (seq targs))
+          [:fndef (str tr "::" m) [cl (first targs)]])))))
+
 ;; RUST-90 S4 (C2): a native instance's body judged against the record's (rustc's optimized MIR of the instance at -O0, the body
 ;; the pack gives the run), so that a root taken natively is proven on the program's own instance, not only on core-check's
 ;; generic body against rustc's built MIR
@@ -3877,19 +3902,12 @@
                           ;; (queue 600g: and a closure unsized to a `dyn Fn*` (lang_start's `&move || ..` as `&dyn Fn() -> i32`):
                           ;; its vtable's methods, as rustc's collector visits them (create_mono_items_for_vtable_methods), the
                           ;; closure's body by `Fn*::call*` at the closure's type; its ClosureOnceShim is no body of its def)
-                          unsized-closures (for [blk reach st (:stmts blk)
-                                                 :let [rv (when (and (seq? st) (= 'assign (first st))) (nth st 2 nil))]
-                                                 :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(Unsize"))
-                                                 :let [tt (:tc (meta (nth rv 3 nil)))
-                                                       dy (when (and (vector? tt) (#{:ref :ptr} (first tt))) (last tt))
-                                                       [tr targs] (when (and (vector? dy) (= :dyn (first dy)) (map? (second dy))) (:principal (second dy)))
-                                                       op (nth rv 2 nil)
-                                                       l (when (and (seq? op) (#{'copy 'move} (first op)) (seq? (second op)) (= 2 (count (second op)))) (second (second op)))
-                                                       st0 (when (number? l) (:tc (meta (:ty (nth (:locals (:body inst)) l nil)))))
-                                                       cl (when (and (vector? st0) (#{:ref :ptr} (first st0))) (last st0))
-                                                       m ({"core::ops::function::Fn" "call" "core::ops::function::FnMut" "call_mut"} tr)]
-                                                 :when (and m (vector? cl) (= :closure (first cl)) (seq targs))]
-                                             [:fndef (str tr "::" m) [cl (first targs)]])
+                          ;; (queue 600e: also a raw pointer's or a Box's, a promoted `&closure`, and `dyn FnOnce`: unsized-closure-call)
+                          ;; (`dyn FnOnce` of a Fn or FnMut closure: its entry the ClosureOnceShim, which resolve-call leaves: not followed)
+                          unsized-closures (for [blk reach st (:stmts blk) :let [ft (unsized-closure-call (:locals (:body inst)) st)]
+                                                 :when (and ft (or (not= "core::ops::function::FnOnce::call_once" (second ft))
+                                                                   (and *resolve-call* (some? (*resolve-call* (second ft) (nth ft 2))))))]
+                                             ft)
                           more (for [ft (concat (keep (comp call-of :term) reach) reified unsized-closures)
                                      :let [[_ cd0 cargs0] ft
                                            ;; queue n-rust-dyn: a trait method's call (its arguments concrete at the instance) by
