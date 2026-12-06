@@ -34050,3 +34050,38 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   ending with a suffix, 526 of them among the 6,826 top-level classes n2's build pruned; an upper bound, the subtype of
   ExtensionPoint not checked (nested classes not counted).
 - `gate_key` moves (j2g is embedded).
+
+## 2026-12-06: the Ghidra demo's day: G3 judged, G2 at 792 of 793, G4 built, G5 prepared (the main session)
+
+- **G3 judged, 88 of 88.** The Sleigh disassembly export (repo-g3 g3a: 139183a, commons-io and jdom2 as source modules with
+  the demo's jdom2 patch; 163de26, results/disasm-go.edn) built on Arbace ee76ba0f0 in 1 h 47 min (27.3 GB) and run over
+  G3's 88-file corpus: every export's SHA-256 the JDK's; the crossed control 88 of 88 failing, the tampered reference failing.
+- **G2, rounds 2 to 4** (repo-g2 g2a; the agent's job7 scripts on n2-1205, base ed6c40ee):
+  - Round 2 (n2 at 9d617106c + j2g 82194b1e1): 787 of 793, the java.desktop subset short of a firing Swing timer (4) and the
+    headless event dispatch thread (1), and testBadXml.
+  - A32-edt (fe7be1c58): 34 java.desktop files from the JDK's own headless run (`-Xlog:class+load` of a sample firing a Timer
+    and calling invokeAndWait), 5 variants; with j2g's outside interfaces in ClassInfo (acea73807). Round 3 (a864ac6e5):
+    792 of 793; both A32 samples (`edt`, `beans`) pass on the Go build.
+  - testBadXml's cause (round 3's diagnostic, repo-g2 50845e4): Xerces' fatal error formats its message through
+    `ResourceBundle.getBundle("...XMLMessages")`, and jrt's own ResourceBundle had only the java.class format, so the
+    MissingResourceException came before the handler was called. Fixed in jrt (fea9dc574: Control.newBundle0's
+    java.properties format, `bin/jrt rbprops`). Round 4 runs on n2 0e0931edf.
+  - A fault of the main session's: removing the merged worktree g2-job7-1205 broke round 3's first read (n2's copied read cache
+    kept `.roots` naming its src dirs); fixed by pointing them at n2's copies. Another: round 3's post-build cleanup removed every
+    `go-build*` dir in n2's shared TMPDIR newer than its start, G4's live Go build's among them; the round script now builds in a
+    TMPDIR of its own, and G4's Go build was redone from the kept j2g output.
+- **G4 built for the first time** (the fifth try, n2 a864ac6e5; j2g 2 h, 28.9 GB; Go 23 min, 21.1 GB): j2g's checks passed
+  after c642b781e (a private redeclaration in another package's subclass, gson's JsonTreeReader.locationString, renamed apart).
+  Its runs stopped at once on the plan's relative run directories (Ghidra refuses a relative application.tempdir; repo-g4
+  97324a2: `/proc/self/cwd/X`, as the project path). An exploration build (the kept j2g output's main hand-patched the same way,
+  never a judged result) then stopped at Ghidra's initialization: GhidraObjectInputFilter's Class.forName of
+  `ghidra.framework.remote.RemoteRepositoryHandle`, named only in the tree's `client.rmi.serial.filter`, which A30's `--prune`
+  had pruned. j2g's `:names-in` roots-by rule (f914ecaf4) roots the classes such files name; and A28's ExtensionPoint rule,
+  found to root nothing (its `$ghidra` glob was matched against resource paths only), reads the tree's 21 manifests since
+  73499fc3e. repo-g4 bcf331a uses both; the judged build runs on n2 0e0931edf.
+- **G5 prepared** (repo-g5 g5a 36a23dd): g5a now has G4's plan (it lacked g4a's last five commits), the plan step's module-order
+  check covers G5's own modules only, and DecompileProcess's process path was proved at the interpreted level against
+  `/bin/cat` and the pinned decompiler, equal to the JDK byte for byte. Its first build at 19:00 UTC.
+- **Alternatives considered:** for G4's directories, a launcher that sets them at start (the plan's data kept instead, A13's
+  rule); for the data-file names, roots in the plan per class (a generic rule over files kept instead, reusable by any
+  program); for G2's round 3, a day run was the user's decision of the morning ("start the queue now").

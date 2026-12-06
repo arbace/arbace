@@ -1,6 +1,6 @@
 # Agenda
 
-The current state of the work (as of 2026-11-19 morning, the State's consolidation of 2026-11-18/19 included; the sections below "The consolidation (2026-11-15/17)" as of 2026-11-10 unless dated). This file is rewritten as things change. For the history, see
+The current state of the work (as of 2026-12-06 afternoon for its first section; 2026-11-19 morning, the State's consolidation of 2026-11-18/19 included; the sections below "The consolidation (2026-11-15/17)" as of 2026-11-10 unless dated). This file is rewritten as things change. For the history, see
 [JOURNAL.md](JOURNAL.md) (since 2026-11-07), the journals at the tags
 [`arbace-reaps-4-crops-v1`](https://github.com/arbace/arbace/blob/arbace-reaps-4-crops-v1/doc/JOURNAL.md)
 (2026-11-01 to 2026-11-07),
@@ -12,6 +12,32 @@ The current state of the work (as of 2026-11-19 morning, the State's consolidati
 (2026-10-15 to 2026-10-20) and
 [`arbace-inside-itself-v1`](https://github.com/arbace/arbace/blob/arbace-inside-itself-v1/doc/JOURNAL.md)
 (2026-10-11 to 2026-10-15), and the frozen branches' (before).
+
+## State at 2026-12-06, afternoon
+
+- **The goal** (the user, 2026-12-03): "100% for rust independence and ghidra completeness".
+  - Rust's independence is 0.8: eval and AOT are 0.5, as C2 and C6 are short in every case. The Mac's queue 600 runs a line
+    per sample; the host runs the Mac's C2 kit on amd64 (`c2-s29`), slice 29's own tree's `--std own` check, and has the
+    record script for slice 30's tree (`.tmp/runs/rust-c6-record.sh`); host reviews go to queue 600's task file.
+  - Ghidra completeness, G1-G5 judged with every non-pass in a recorded class:
+    - G1: 377 of 377 (job 4, round 6).
+    - G3 (Sleigh disassembly): judged 88 of 88 (repo-g3 g3a 163de26, Arbace ee76ba0f0).
+    - G2 (Ghidra's JUnit tests on the Go build): round 3 792 of 793 at a864ac6e5 (repo-g2 7222e36, G2.md §12.2); its last
+      non-pass, testBadXml, was jrt's ResourceBundle without the java.properties format (fea9dc574, merged); round 4 running.
+    - G4 (the headless analyzer over six ELFs): first built on 2026-12-06 (the fifth try); its runs stopped on the plan's
+      relative run directories (repo-g4 97324a2) and a pruned class named only in a tree data file (j2g's `:names-in`,
+      f914ecaf4; A28's manifests read from the tree, 73499fc3e; repo-g4 bcf331a). The judged build runs on n2 0e0931edf.
+    - G5 (G4 plus the decompiler): pre-flight done (repo-g5 g5a 36a23dd: G4's plan merged, the plan step's order check, the
+      process path proved at the interpreted level); its first build at 19:00 UTC.
+- **Branches:** the integration branch `n2-1205` (on the `mac` remote) is next ee76ba0f0 plus the night's and the day's fixes:
+  A30/A32 and the renames, j2g's this$N, method references on outside receivers, package-private renaming for a private
+  redeclaration, outside interfaces in ClassInfo, A32-edt (the headless event dispatch thread), repr/java's `nil` names,
+  ResourceBundle's properties format, `:names-in`. Waiting to merge after tonight's builds: the review's fixes
+  (`review-fixes-1206`), j2g's analysis failures (`j2g-paint-1206`), jrt's three gaps (`jrt-lacks-1206`), j2g's old unit
+  failures and SHA3's vet (`j2g-oldfails-1206`), G4's pre-flight census (`g4-census-1206`).
+- **Program samples:** `test/programs-pending/edt` and `beans` pass on the Go build (2026-12-06); `rbprops` waits for a build.
+- **Owed on n2:** the essential `provenance` step needs the four writers after af856379e (`bin/jrt-convert update`,
+  `bin/javac-vendor convert`, `bin/clojure-tests --java-fixtures update`, `bin/java-check --forms update`; heavy, a night).
 
 ## State at 2026-12-03, morning
 
