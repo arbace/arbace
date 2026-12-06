@@ -34050,3 +34050,52 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   ending with a suffix, 526 of them among the 6,826 top-level classes n2's build pruned; an upper bound, the subtype of
   ExtensionPoint not checked (nested classes not counted).
 - `gate_key` moves (j2g is embedded).
+
+## 2026-12-06: three gaps of jrt that j2g reported over the Ghidra demo's G2, closed or refused (branch `jrt-lacks-1206`)
+
+- The gaps: n2-1205's night, G2's rounds 2 and 3 (`.tmp/night/junitg2-3/jrt-lacks.txt` in n2-1205's worktree), listed three methods of
+  the program's j2g report (`:unavailable`) whose missing parts include a "jrt lacks": `CountedCompleter.helpComplete(int)`
+  (`ForkJoinPool$WorkQueue`, `ForkJoinPool.commonQueue()`), `ThreadLocalRandom$Access.<clinit>` (`JavaUtilConcurrentTLRAccess`,
+  `SharedSecrets.setJavaUtilConcurrentTLRAccess`) and `jdk.internal.foreign.Utils.makeRawSegmentViewVarHandleInternal` (`VarHandle`,
+  `JavaLangInvokeAccess`, `SharedSecrets.getJavaLangInvokeAccess()`); each a J2g_Missing that throws if reached. Job 4 (2026-12-03,
+  doc/go/JRT-NOTES.md, "The Ghidra demo's unreached sites") had left them as unreached; the reference is openjdk/jdk26u at baf63fb
+  (`src/java.base/share/classes/java/util/concurrent/CountedCompleter.java`, `ThreadLocalRandom.java`,
+  `jdk/internal/access/SharedSecrets.java`, `jdk/internal/access/JavaUtilConcurrentTLRAccess.java`, `jdk/internal/foreign/Utils.java`).
+- helpComplete: a variant, `overlay/jdk/variants/CountedCompleter.ae`, that does nothing: jdk26u's does nothing when the caller has no work
+  queue, and jrt's pools keep none (J2G-SPEC §8.4), as `ForkJoinPool.helpAsyncBlocker` (job 4). Alternatives: (a) jrt's `ForkJoinPool`
+  with `commonQueue()` answering null: its result type needs `ForkJoinPool$WorkQueue` declared, which changes `ForkJoinWorkerThread`'s
+  translation (its field and constructor), checked only by a whole build; (b) `WorkQueue` into the world: the JDK's queues over jrt's
+  queue-less pools, nothing to run.
+- ThreadLocalRandom$Access: faithful. `JavaUtilConcurrentTLRAccess` joins the closure (`test/jrt/jrt_sources.ae`'s `tlr-access-sources`;
+  its form, the package file's load, `jdk/sources.txt`, `jdk/provenance.edn`'s counts 4023 sources and 4283 forms) and
+  `arbace.j2g.model/serial-accessors` maps it to `ThreadLocalRandom$Access`: SharedSecrets' setter and getter are j2g's support code, the
+  getter initializing the class first as jdk26u's `Class.forName(..., true, null)` does. Alternatives: (a) a variant cutting Access's
+  initializer: nothing in the world asks the access (Striped64's variant uses `ThreadLocalRandomProbes`, `ScopedValue` is outside), but
+  the existing accessor mechanism makes it the JDK's for the price of a three-method interface; (b) jrt's hand-written SharedSecrets
+  growing the pair: it cannot name a translated interface.
+- Utils' var handles: refused, as faithfulness is impossible: a layout's var handle is a `java.lang.invoke.VarHandle` made by
+  `JavaLangInvokeAccess.memorySegmentViewHandle` (LambdaForm-based `VarHandleSegmentAs*`), and `VarHandle` is outside the Go build (j2g
+  only turns §8.5's constant var handles into atomics). The derived overlay (`test/jrt/derive.ae`, `bin/jrt-convert derive`) now replaces
+  the method's body with `throw new UnsupportedOperationException("a memory segment's var handle (java.lang.invoke.VarHandle is not in
+  the Go build)")`, its combinator branch's refusal folded in; the header says so. The method's descriptor still names `VarHandle`, so
+  j2g lists it (and `Utils$1VarHandleCache`) missing that class alone, the class this refusal names; no "jrt lacks" is left there.
+- Forms: `bin/jrt-convert predict jdk/internal/foreign/Utils.java jdk/internal/access/JavaUtilConcurrentTLRAccess.java` under
+  `bin/heavy-lock` at 6 GiB (1,100 s; the read on javac's tool javac-9ca3867c, `--no-javac`, 269 files with their context): the two forms
+  and the package file `jdk/forms/jdk/internal/access.ae` committed from its read and world byte for byte; vet: 153 variant files and the
+  changed classes ok but SHA3.ae (refused on HEAD's forms too, as the ResourceBundle entry above records); j2g's `--analyze-only` with
+  `J2G_MISSING` on the three classes: 0 analysis failures, the only stubs Utils' and `Utils$1VarHandleCache`'s `VarHandle`; the same
+  analysis of HEAD's tree (0e0931edf, `git archive` into the worktree's `.tmp/`, about 20 min, 2 GB) has five, the three sites' among them.
+- The edge: the two analyses' `edge-asked.edn` differ by one line, `jdk/internal/access/JavaUtilConcurrentTLRAccess` no longer asked (it is
+  translated now); `jdk/edge.edn` answers it (the gate builds' asks at ed6c40ee and 606ff286 hold it), so `bin/j2g-edge verify` will
+  differ until `bin/j2g-edge update` after a gate build of the change, left to the merge (it also rewrites javac's edge; no gate build
+  here, the host's heavy jobs running).
+- Keys: `gate_key`, `arbace_runtime_key` and the javac keys move (`arbace/j2g/model.ae`, `overlay/jdk`, `jdk/forms`, `jdk/sources.txt`).
+- Tests: `bin/j2g-unit`'s `test-jrt-lacks-1206` (12 checks, about 50 s, under 1 GB): the accessor entry and its control; the forms of
+  `CountedCompleter` with the variant (no missing part) and without (control: `ForkJoinPool$WorkQueue`); `ThreadLocalRandom$Access` with
+  the interface in the world (no missing part, the support setter called) and without (control: J2g_Missing at the interface); Utils'
+  method cut from the committed form and reached by j2g's reachability (only its descriptor's classes missing) and from HEAD's form
+  (control fixture `test/j2g/unit/jrtlacks/Utils-jdk26u.ae`: "jrt lacks ... getJavaLangInvokeAccess()"). Every control is HEAD's
+  behaviour, so the checks fail on HEAD. The whole `bin/j2g-unit` on the g4 host: 467 pass, 7 fail (`invokers` 6, `type annotations` 1),
+  the same 7 on HEAD's tree with the same host.
+- The build's proof (a G2 round with the change, its `jrt-lacks.txt` empty) is left to the night. doc/go/JRT-NOTES.md, "The Ghidra demo's
+  G2: three gaps of jrt closed or refused", records it.

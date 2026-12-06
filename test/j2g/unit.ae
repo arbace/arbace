@@ -1284,6 +1284,138 @@
            (and (contains? (heads rw) ".Ctor") (contains? (heads rw) ".GetOwner__Thread"))
            (pr-str (heads rw))))))
 
+;; jrt-lacks-1206 (the Ghidra demo's G2: j2g's report of three sites into classes outside the closed world, each a J2g_Missing
+;; that throws if reached): the JDK's own forms of each site translated in a world of their own (with the platform's declarations,
+;; as test-jrt-gaps), with and without the change:
+;; - CountedCompleter.helpComplete(int): its variant (overlay/jdk/variants/CountedCompleter.ae) does nothing, as jdk26u's with no
+;;   work queue (jrt's pools keep none); control: jdk26u's body without the variant is J2g_Missing (ForkJoinPool$WorkQueue);
+;; - ThreadLocalRandom$Access's static initializer: SharedSecrets' setter j2g's support code (m/serial-accessors) once
+;;   JavaUtilConcurrentTLRAccess is in the world; control: the world without the interface (HEAD's) is J2g_Missing;
+;; - Utils.makeRawSegmentViewVarHandleInternal: the derived overlay's own UnsupportedOperationException, its only missing parts
+;;   its descriptor's (VarHandle) by j2g's reachability; control: jdk26u's body (HEAD's form) lacks getJavaLangInvokeAccess.
+(defn- site-forms
+  "{class forms} of classes cs translated in the world of inputs (files) with the variant files vfs, the platform's
+  declarations beside the edge, with :failed (the world's load failures), :own and, given :roots, :unavailable; nil
+  without the platform (J2G_UNIT_PLATFORM)."
+  [inputs vfs cs & {:keys [roots]}]
+  (when-let [srcs (outside-sources)]
+    (let [e (edge/read-edge "jdk/edge.edn")
+          d (outside/declared (:classes e) srcs)
+          world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                  (w/load-world [{:files inputs}] :variant-files vfs))
+          scan (jrt/scan "go/arbace/jrt")
+          jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+          own (set (keys @(:compile-set world)))
+          mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+               (assoc mw :subclass-index (m/make-subclass-index mw)))]
+      (into {:failed (:failed world) :own own
+             ;; roots: j2g's reachability from them (r/run), its :unavailable the methods with missing parts that j2g's
+             ;; report lists (the "jrt lacks ..." of the G2 program's)
+             :unavailable (when roots
+                            (w/with-world world
+                              (binding [m/*w* {:jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+                                        env/*declared* d edge/*edge* e]
+                                (try (:unavailable (r/run {:roots roots})) (catch Throwable t {:threw #{(str t)}})))))}
+            (for [n cs]
+              [n (w/with-world world
+                   (binding [m/*w* mw env/*declared* d
+                             code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                             ;; every method and static initializer of the world's classes
+                             decls/*reached* (into (set (for [c own] [c "<clinit>" "()V"]))
+                                                   (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                     (try (doall (decls/class-forms n)) (catch Throwable t [(str "threw: " t)]))))])))))
+
+(defn- form-strs [f] (set (filter string? (tree-seq coll? seq f))))
+(defn- form-heads [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (name (first x)))))
+(defn- lacks-strs [f]
+  (filter #(or (str/includes? % "jrt lacks") (str/includes? % "closed world") (str/starts-with? % "threw:")) (form-strs f)))
+
+(defn- var-handle-site
+  "A file in TMPDIR holding Utils' form file f cut to its imports, its fields, makeRawSegmentViewVarHandleInternal and its
+  public caller makeRawSegmentViewVarHandle (a private method nothing calls is not translated)."
+  [f tag]
+  (let [keep? (fn [m] (and (seq? m) (symbol? (first m))
+                           (or (= "field" (name (first m)))
+                               (and (= "method" (name (first m)))
+                                    (some '#{makeRawSegmentViewVarHandle makeRawSegmentViewVarHandleInternal} m)))))
+        forms (for [x (w/read-forms f)]
+                (if (and (seq? x) (= "defclass" (name (first x))))
+                  (with-meta (apply list (first x) (second x) (filter keep? (drop 2 x))) (meta x))
+                  x))
+        out (io/file (System/getProperty "java.io.tmpdir") (str "j2g-unit-jrtlacks-" tag) "Utils.ae")]
+    (.mkdirs (.getParentFile out))
+    (spit out (binding [*print-meta* true] (str/join "\n\n" (map pr-str forms))))
+    (str out)))
+
+(defn test-jrt-lacks-1206 []
+  ;; ThreadLocalRandom's access in SharedSecrets, as the other accessors (test-shared-secrets-q437)
+  (let [i "jdk/internal/access/JavaUtilConcurrentTLRAccess"
+        base "GetJavaUtilConcurrentTLRAccess__JavaUtilConcurrentTLRAccess"]
+    (check "jrt-lacks-1206: JavaUtilConcurrentTLRAccess is an accessor, owned by ThreadLocalRandom$Access"
+           (= "java/util/concurrent/ThreadLocalRandom$Access" (get m/serial-accessors i)) (pr-str (get m/serial-accessors i)))
+    (check "jrt-lacks-1206: its getter and setter's Go base names"
+           (= [base "SetJavaUtilConcurrentTLRAccess_JavaUtilConcurrentTLRAccess__V"] (m/serial-accessor-bases i)))
+    (check "jrt-lacks-1206: the setter is j2g's when the interface is translated"
+           (binding [m/*w* {:T #{i}}]
+             (m/j2g-static? "jdk/internal/access/SharedSecrets" "SetJavaUtilConcurrentTLRAccess_JavaUtilConcurrentTLRAccess__V")))
+    (check "jrt-lacks-1206: negative control: not j2g's when the interface is not translated"
+           (not (binding [m/*w* {:T #{}}] (m/j2g-static? "jdk/internal/access/SharedSecrets" base)))))
+  (if-not (outside-sources)
+    (println "skip  jrt-lacks-1206: the translations (no J2G_UNIT_PLATFORM)")
+    (let [cc "java/util/concurrent/CountedCompleter"
+          cc-file "jdk/forms/java/util/concurrent/CountedCompleter.ae"
+          cc-var "overlay/jdk/variants/CountedCompleter.ae"
+          helps (fn [fs] (filter #(and (seq? %) (some (fn [x] (and (symbol? x) (str/includes? (name x) "HelpComplete_I__V")))
+                                                        (tree-seq coll? seq %)))
+                                 (get fs cc)))
+          with (site-forms [cc-file] [cc-var] [cc])
+          without (site-forms [cc-file] [] [cc])
+          tlr ["jdk/forms/java/util/concurrent/ThreadLocalRandom.ae" "jdk/forms/java/util/concurrent/ThreadLocalRandomProbes.ae"]
+          tlr-i "jdk/forms/jdk/internal/access/JavaUtilConcurrentTLRAccess.ae"
+          acc "java/util/concurrent/ThreadLocalRandom$Access"
+          tlr-with (site-forms (conj tlr tlr-i) ["overlay/jdk/variants/ThreadLocalRandom.ae"] [acc])
+          tlr-without (site-forms tlr ["overlay/jdk/variants/ThreadLocalRandom.ae"] [acc])
+          ut "jdk/internal/foreign/Utils"
+          ut-desc "(Ljava/lang/foreign/MemoryLayout;Ljava/lang/foreign/ValueLayout;ZJ)Ljava/lang/invoke/VarHandle;"
+          ut-roots [[ut "makeRawSegmentViewVarHandle" ut-desc]]
+          ut-site [ut "makeRawSegmentViewVarHandleInternal" ut-desc]
+          ;; Utils' method alone, with the class's fields and imports, cut from the committed form (its other members need
+          ;; most of jdk.internal.foreign, jdk.internal.misc and sun.invoke, no API of java.base: no declarations)
+          ut-with (site-forms [(var-handle-site "jdk/forms/jdk/internal/foreign/Utils.ae" "with")] [] [ut] :roots ut-roots)
+          ;; HEAD's form (before jrt-lacks-1206's derivation), kept as the control's fixture
+          ut-head (site-forms [(var-handle-site "test/j2g/unit/jrtlacks/Utils-jdk26u.ae" "head")] [] [ut] :roots ut-roots)]
+      (when (System/getenv "J2G_UNIT_SHOW")
+        (run! prn (helps with)) (run! prn (get tlr-with acc)) (prn :ut (:unavailable ut-head) (:unavailable ut-with)))
+      (check "jrt-lacks-1206: CountedCompleter analyzes with its variant" (empty? (:failed with)) (pr-str (:failed with)))
+      (check "jrt-lacks-1206: helpComplete(int) with the variant is no J2g_Missing (nothing, as jdk26u's with no queue)"
+             (and (seq (helps with)) (empty? (mapcat lacks-strs (helps with)))) (pr-str (helps with)))
+      (check "jrt-lacks-1206: negative control: jdk26u's helpComplete without the variant is J2g_Missing (ForkJoinPool$WorkQueue)"
+             (some #(str/includes? % "ForkJoinPool$WorkQueue") (mapcat lacks-strs (helps without))) (pr-str (mapcat lacks-strs (helps without))))
+      (check "jrt-lacks-1206: ThreadLocalRandom$Access with JavaUtilConcurrentTLRAccess in the world: no J2g_Missing"
+             (and (seq (get tlr-with acc)) (empty? (lacks-strs (get tlr-with acc)))) (pr-str (lacks-strs (get tlr-with acc))))
+      (check "jrt-lacks-1206: its static initializer calls SharedSecrets' setter, j2g's support function"
+             (some #(str/includes? % "SetJavaUtilConcurrentTLRAccess") (form-heads (get tlr-with acc)))
+             (pr-str (form-heads (get tlr-with acc))))
+      (check "jrt-lacks-1206: negative control: without the interface (HEAD's world) the initializer is J2g_Missing"
+             (some #(str/includes? % "JavaUtilConcurrentTLRAccess") (lacks-strs (get tlr-without acc)))
+             (pr-str (lacks-strs (get tlr-without acc))))
+      ;; the method's own descriptor still names VarHandle (and here the layouts, outside this small world): those are its only
+      ;; missing parts, none in its body, and none "jrt lacks" (the G2 report's filter)
+      (check "jrt-lacks-1206: Utils' var handles: makeRawSegmentViewVarHandleInternal's body has no missing part (the overlay's own refusal)"
+             (and (contains? (:unavailable ut-with) ut-site) (empty? (:failed ut-with))
+                  (every? #{"class java.lang.invoke.VarHandle is not in the closed world"
+                            "class java.lang.foreign.ValueLayout is not in the closed world"
+                            "class java.lang.foreign.MemoryLayout is not in the closed world"}
+                          (get (:unavailable ut-with) ut-site))
+                  (not (contains? (:unavailable ut-with) :threw))
+                  (str/includes? (slurp "jdk/forms/jdk/internal/foreign/Utils.ae")
+                                 "a memory segment's var handle (java.lang.invoke.VarHandle is not in the Go build)"))
+             (pr-str (:failed ut-with) (:unavailable ut-with)))
+      (check "jrt-lacks-1206: negative control: jdk26u's body (HEAD's form) has the G2 report's missing parts (jrt lacks getJavaLangInvokeAccess)"
+             (some #(str/includes? % "jrt lacks jdk.internal.access.SharedSecrets.getJavaLangInvokeAccess()")
+                   (get (:unavailable ut-head) ut-site))
+             (pr-str (:unavailable ut-head))))))
+
 ;; G4's A35 (the Ghidra demo's gson binding of CharsetInfo, which has final fields and no no-argument constructor: gson's UnsafeAllocator
 ;; calls sun.misc.Unsafe.allocateInstance): j2g writes C_Alloc, the class's zero struct, and registers it as ClassInfo.Alloc, for each
 ;; instantiated concrete class when the program reaches that method (:alloc?, main/run), for no abstract class or interface, and for no
@@ -3017,6 +3149,7 @@
   (test-cut-world)
   (test-cut-iface)
   (test-jrt-gaps)
+  (test-jrt-lacks-1206)
   (test-outside-receiver)
   (test-outside-method-ref)
   (test-outside-iface)

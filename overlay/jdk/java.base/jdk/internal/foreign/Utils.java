@@ -3,8 +3,9 @@
  * (https://github.com/openjdk/jdk26u at baf63fb, src/java.base/share/classes/jdk/internal/foreign/Utils.java),
  * derived mechanically (test/jrt/derive.ae, the replacement asserted once): its static initializer does not look up
  * the address layouts' method handles (java.lang.invoke's segment views are not in the Go build): the address
- * carrier is long, the three handles null. The change Copyright (c) the Arbace authors; Eclipse Public License 1.0.
- * jdk26u's notice follows.
+ * carrier is long, the three handles null; and makeRawSegmentViewVarHandleInternal, the layouts' var handles, throws
+ * UnsupportedOperationException (java.lang.invoke.VarHandle is not in the Go build). The change Copyright (c) the
+ * Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
  */
 /*
  * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
@@ -124,21 +125,8 @@ public final class Utils {
     }
 
     private static VarHandle makeRawSegmentViewVarHandleInternal(MemoryLayout enclosing, ValueLayout layout, boolean constantOffset, long offset) {
-        Class<?> baseCarrier = layout.carrier();
-        if (layout.carrier() == MemorySegment.class) {
-            baseCarrier = ADDRESS_CARRIER_TYPE;
-        }
-
-        VarHandle handle = SharedSecrets.getJavaLangInvokeAccess().memorySegmentViewHandle(baseCarrier,
-                enclosing, layout.byteAlignment() - 1, layout.order(), constantOffset, offset);
-
-        if (layout instanceof AddressLayout addressLayout) {
-            MethodHandle longToAddressAdapter = addressLayout.targetLayout().isPresent() ?
-                    MethodHandles.insertArguments(LONG_TO_ADDRESS_TARGET, 1, addressLayout) :
-                    LONG_TO_ADDRESS_NO_TARGET;
-            throw new UnsupportedOperationException("a var handle combinator (java.lang.invoke's are not in the Go build)");
-        }
-        return handle;
+        // Arbace: no var handles of memory segments (java.lang.invoke.VarHandle is not in the Go build)
+        throw new UnsupportedOperationException("a memory segment's var handle (java.lang.invoke.VarHandle is not in the Go build)");
     }
 
     public static boolean byteToBoolean(byte b) {
