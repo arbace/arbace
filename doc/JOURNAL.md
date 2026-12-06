@@ -29080,3 +29080,50 @@ an `(indirect ALLOC 0)` as for io::Error::WRITE_ALL_EOF.
 Expected export changes: hashbrown's export gains TableLayout::new (raw-{impl#3}-new). Nothing else in the exports. In runs, a
 library body naming a generic constant at concrete arguments, whose value eval-const-whole gives, is now marked and taken
 natively instead of refused.
+
+## 2026-12-06 — Rust C2: the host's reviews, later items (queue 600e, VM)
+
+After the entry above, on 600e-82 (local, on 600-s31-all 141fbc10e):
+- b93fc9c9b (batch B, 2 (a)): own-vtable-methods leaves out a method whose clauses on Self imply Sized (generics_require_sized_self's
+  elaboration; the host's vt2.rs `fn dup(&self) -> Self where Self: Clone`). Its (b) Vacant entries and (c) final methods not done: no
+  sample has either.
+- 642372ae7 (batch F, queue 08e3f9870, 1): the drop shim runs make_shim's simplify_duplicate_switch_targets (an enum's ladder
+  `[0: bb3, 2: bb6, otherwise: bb1]` without `1: bb1`); pack_compare_test.
+- 0df10992d (batch F, 7): build's needs-drop? and copy? of a local closure absent from *closure-tys* (another body's closure revealed
+  through an opaque) were false and true, silently. Now it needs drop (recorded in *needs-drop-unknown* as `[:closure TEXT]`) and is no
+  Copy: both fail closed, and together, since a closure judged Copy that needs drop would be dropped twice once copied out.
+  pack_compare_test: the unknown closure and three controls.
+- Batch F's 5 (the glue worklist's projections) was already b369f489e (glue-drop-tys normalizes before drop-glue-info), its 6
+  (vtable glue, batch B 3) ca7df7a86. Its fail-closed items (an array's open drop, AbortUnwindingCalls under panic=abort,
+  AddMovesForPackedDrops) went to 600l (the coordinator's load balancing).
+Probes in the record configuration (RF11_GOMEMLIMIT=4500MiB, one at a time: the host's memory): at b93fc9c9b unwind N 0 and panics
+N 0, every fact N/N (vtables 5/5, 15/15); at 0df10992d (F1 and F7) unwind N 0
+and panics N 0 again, every fact N/N (callees 566/566 and 647/647, locs 571/571 and 652/652, vtables 5/5 and 15/15).
+
+## 2026-12-06 — Rust C2: the shim rows' census of intrinsics, vectors, threads and std; constants' values in the rounds (queue 600e, VM)
+
+The records of pack rust-front-rsi 4159566a, every `Shim(..)` instance by kind and shape (a census script over the record files:
+the instance's kind, a DropGlue's type family, a FnPtrShim's trait method and receiver, a closure's crate and whether it sits in a
+constant). Only four kinds occur: DropGlue, FnPtr, ClosureOnce and VTable. No CloneShim, ReifyShim, ThreadLocalShim or
+FnPtrAddrShim (ThreadLocalShim only where a target cannot reach a thread-local static across crates, not x86_64 Linux). Counts,
+intrinsics / vectors / threads / std:
+- DropGlue (12 / 41 / 236 / 87): a struct with Drop 11/26/82/44, a struct by its fields 0/11/73/21, a closure 0/0/41/7, an enum
+  0/2/23/2, a slice 0/1/6/3, Box<T> 0/0/5/5, Box<[T]> 1/0/2/3, dyn 0/0/2/1, Box<dyn> 0/0/2/1, a tuple 0/1/0/0.
+- FnPtr: FnOnce::call_once on a function item 0/4/9/5, FnMut::call_mut on one 1/3/0/3, call_once on `fn()` 1/1/1/1, on a
+  variant's constructor 0/0/1/0.
+- ClosureOnce: a std closure in a function 1/1/7/1, hashbrown's 0/5/0/5, a thread_local! closure in a constant, std's 0/1/2/1
+  and the program's 0/0/2/0.
+- VTable (FnOnce::call_once of a closure): std's 1/1/14/1, hashbrown's 0/4/0/5.
+Against native-run: every kind has its builder (passes/drop-shim's open drops of a slice, closure, tuple, ADT and dyn, Box's;
+fnptr-shim, closure-call-shim). Probes in the record configuration judged equal the families unwind, panics, intrinsics and
+vectors reach: structs with and without Drop, enums, slices, Box<T>, Box<[T]>, dyn, Box<dyn>, a tuple, call_once on items and on
+`fn()`, call_mut on an item, std closures' ClosureOnce and VTable. Not judged yet: closure glue (its open drop is the tuple's over
+the upvars), hashbrown's closures' shims (reached through hashbrown's bodies the record keeps), the constructor's FnPtrShim
+(fndef-sig's constructor arm). One gap found in the reach: thread_local!'s closures. rustc's collector reaches their
+ClosureOnceShim through the constant's value (collect_const_value: the LocalKey's function pointer), not through a call or a cast in
+a runtime body, and the rounds took shims only from calls and casts. So std's KEYS (vectors, std), CONTEXT and DUMMY (threads) stayed
+the record's, with the closure body, the init function's FnPtrShim and LazyStorage's instances below them, seven bodies in vectors
+and in std. e2697020b: the rounds' refs walk also the bodies of the constants their bodies name, and theirs in turn: lib-unit L2's
+walk (600g), factored as const-operand-bodies, L2 unchanged. The program's own thread-locals were already reached: build-program
+builds its anonymous constants. pack_compare_test: three new cases; all 247 pass. Not measured: the coordinator runs the probes on
+slice 31's exports (memory). Expected export changes: none.
