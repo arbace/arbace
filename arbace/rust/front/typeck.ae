@@ -2838,7 +2838,14 @@
                           ;; (queue 600i: a const argument too, as a value path's turbofish takes it (apply-turbofish): hashbrown's
                           ;; RawIter::next `self.iter.next_impl::<false>()`, whose DO_CHECK_PTR_RANGE was left an inference variable)
                           (when-let [ga (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args (:seg e)))))]
-                            (let [own (vec (take-last (count ga) (remove c/region? args)))
+                            (let [;; (the host's review, batch E: the method's own parameters the turbofish names, its synthetic
+                                  ;; `impl Trait` ones left out as apply-turbofish leaves them: `fn k<const N: usize>(&self, f: impl
+                                  ;; Fn() -> usize)` called `s.k::<5>(|| 1)` is k::<5, {closure}>)
+                                  ps (vec (params-of def))
+                                  synth? (fn [i] (when (= (count ps) (count args))
+                                                   (when-let [p (get ps i)] (or (:synthetic p) (str/starts-with? (str (:name p)) "impl ")))))
+                                  idxs (vec (take-last (count ga) (filter #(and (not (c/region? (nth args %))) (not (synth? %))) (range (count args)))))
+                                  own (mapv #(nth args %) idxs)
                                   ;; (queue 600c: a written type path naming an integer constant its value, a const argument:
                                   ;; do_count_chars' `as_chunks::<UNROLL_INNER>()`)
                                   const-arg (fn [t]
@@ -2854,7 +2861,8 @@
                               ;; RF10: instantiate_method_args' user type: the parent's arguments fresh, the method's as written
                               (when *extra*
                                 (let [fresh-parent (vec (fresh-args def))
-                                      uargs (vec (concat (take (- (count args) (count own)) fresh-parent) written))]
+                                      ;; (the written arguments at their parameters' places, every other one fresh)
+                                      uargs (reduce (fn [v [i w]] (if (< i (count v)) (assoc v i w) v)) fresh-parent (map vector idxs written))]
                                   ;; (instantiate_method_args writes it whenever it is not the identity)
                                   (when-let [u (canonical-user-ty def uargs nil true)] (note! e :user-ty u))))
                               (doseq [[v a] (map vector own written)] (unify v a))))
