@@ -829,6 +829,18 @@
                            (erase (self (c/subst cl args)))))))
     nil))
 
+(defn- opaque-trait-bounds
+  "queue 600i: an opaque type's item bounds' trait clauses with their supertraits' (elaborate.rs, as rustc's candidates from an
+  opaque's item bounds see them): hashbrown's `equivalent_key(..) -> impl Fn(&(K, V)) -> bool` passed where `impl FnMut(&T) ->
+  bool` is wanted is FnMut with the bound's arguments, so K and V are T's (HashMap::insert's were left inference variables)"
+  [t]
+  (loop [todo (vec (filter #(= :trait (first %)) (opaque-clauses t))) seen #{} out [] n 0]
+    (if (or (empty? todo) (> n 8))
+      out
+      (let [seen (into seen todo)
+            more (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))))]
+        (recur more seen (into out todo) (inc n))))))
+
 (defn- alias-bound-projection
   "An alias self type's item bounds (the crate's associated types' explicit_item_bounds; an opaque type's bounds): a
   projection clause on the alias for AD, its term"
@@ -1306,7 +1318,7 @@
                                                              more (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))]
                                                          (recur (vec (distinct more)) seen (inc n)))))))
                            bounds)))
-    (:opaque :ext-opaque) (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))))) (opaque-clauses self)))
+    (:opaque :ext-opaque) (boolean (some (fn [cl] (= tr (first (second cl)))) (opaque-trait-bounds self)))
     false))
 
 (defn- has-self-param?
@@ -3352,13 +3364,14 @@
                                     ;; with the obligation's (rustc's candidate from the opaque's item bounds): FlattenCompat::
                                     ;; iter_try_fold's `flatten(..) -> impl FnMut(Acc, T) -> R` passed as try_fold's Fold makes T the
                                     ;; iterator's item (the nested fn's call was left `flatten::<_, ..>`, its instance refused at mono)
+                                    ;; (queue 600i: and its supertraits', opaque-trait-bounds: an `impl Fn(..)` as FnMut)
                                     (and (#{:opaque :ext-opaque} (first self))
-                                         (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))))) (opaque-clauses self)))
-                                    (do (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl))))
+                                         (some (fn [cl] (= tr (first (second cl)))) (opaque-trait-bounds self)))
+                                    (do (some (fn [cl] (when (= tr (first (second cl)))
                                                          (let [sn (snapshot)]
                                                            (or (unify-all (vec (rest (second (second cl)))) (vec (rest args)))
                                                                (do (rollback! sn) false)))))
-                                              (opaque-clauses self))
+                                              (opaque-trait-bounds self))
                                         nil)
                                     :else (let [sn (snapshot) r (impls-for self tr (vec (rest args)))]
                                             (cond (vector? r) nil
