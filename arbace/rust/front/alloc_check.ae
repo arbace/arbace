@@ -258,6 +258,22 @@
         {:impls imps
          :fns (into {} (for [[_ m] imps [_ _ fp] (:items m) :let [fm (get (:fns nat) fp)] :when fm] [fp fm]))}))))
 
+;; queue 600i: core::arch's facts from core's whole pass, which the helper's std-iface leaves out
+(defn- core-arch-native
+  "The facts of core::arch (paths under core::core_arch::: stdarch's types, their impls, the intrinsics with their safety) in
+  core's whole pass's native map, LIB_CORE_NATIVE, else LIB_CORE_CACHE's core-whole-iface.edn.native.edn (`alloc-check --crate
+  core --pass`'s, which writes them since its vendored modules expand: 215a7a096), {:fns :adts :traits :impls :consts}; nil
+  without the file. The helper's interface has none of them, so an export (hashbrown's sse2 Group) took __m128i as not Copy and
+  the intrinsics' signatures from the sibling exports' locals (export-sigs) as safe"
+  []
+  (let [f (or (System/getenv "LIB_CORE_NATIVE")
+              (some-> (System/getenv "LIB_CORE_CACHE") (str "/core-whole-iface.edn.native.edn")))]
+    (when (and f (.exists (File. ^String f)))
+      (let [n (read-string (slurp f))
+            arch? (fn [[p _]] (str/starts-with? (str p) "core::core_arch::"))
+            a (into {} (for [k [:fns :adts :traits :impls :consts]] [k (into {} (filter arch? (get n k)))]))]
+        (when (some seq (vals a)) a)))))
+
 ;; queue 600g: the sibling exports' signatures (core's x86 intrinsics, which the helper's std-iface leaves out with core::arch)
 (defn- export-sigs
   "The signatures of the non-generic functions the exports LIB_EXPORT_SIGS names hold (`:`-separated native-CRATE-items.edn
@@ -304,7 +320,9 @@
         std (assoc (cc/with-core-kinds (cond-> (collect/load-std std-file) deps (cc/with-core-kinds (:names deps))) (:names index)) :mods names)
         std (cond-> std deps (cc/with-native-std (:native deps)))
         si (cond-> (without-crate si-full crate) deps (cc/with-native-iface (:native deps)))
-        si (if-let [inc (when (= "std" crate) (incoherent-impls cache-dir))] (cc/with-native-iface si inc) si)]
+        si (if-let [inc (when (= "std" crate) (incoherent-impls cache-dir))] (cc/with-native-iface si inc) si)
+        ;; (queue 600i: core's vendored files' own index, the index leaves them out; read once, for a vendored module's run)
+        vidx (when (= "core" crate) (delay (binding [cc/*crate* crate] (cc/crate-index (filter :vendored mods)))))]
     {:std-file std-file :std std :si si :helper (crate-facts si-full crate)
      ;; C4 (2026-11-22): core's vendored portable-simd modules' own macro_rules! beside the index's (non-vendored) ones, nearest
      ;; first as macros-for picks them (vendor.rs' from_transmute! for vendor/x86.rs: core_simd::vendor::x86 unexpanded before,
@@ -313,12 +331,29 @@
               (merge-with into (:macros index)
                           (binding [cc/*crate* crate] (cc/macro-table (filter #(and (:vendored %) (re-find #"/portable-simd/" (str (:file %)))) mods))))
               (:macros index))
-     :names names :index (:names index)}))
+     :names names :index (:names index)
+     ;; queue 600i (vectors' C2, the record configuration): a vendored module's names with the vendored files' own too (the
+     ;; index leaves them out), as core-check's vnames (600c's 29f63e027, slice 38c): core_simd's ops/assign.rs and ops/deref.rs
+     ;; take ops.rs's private `use crate::simd::{Select, Simd, SimdElement, ..}` and `use core::ops::{Add, ..}` through their
+     ;; root `use super::*`, and their 40 impls (`BitAndAssign<U> for Simd<T, N>`, `Add<Simd<T, N>> for &Simd<T, N>`) are
+     ;; written; without them std-iface-native lacked the impls and Mask::to_array's `bytes &= ..` had no callee
+     ;; (queue 600i: and its macros with the vendored files' own, as core-check's vtable (600g's slice 34g): stdarch's core_arch
+     ;; modules expanded (`types!`, `simd_insert!`, `static_assert_uimm_bits!`), not "expand: no macro .." with no facts, so the
+     ;; native interface writes core::arch's types, their impls and the intrinsics with their safety, which the helper's
+     ;; interface leaves out)
+     :vtable (when (= "core" crate)
+               (delay (merge-with into (:macros index) (:macros @vidx))))
+     :vnames (when (= "core" crate)
+               (delay (let [vidx @vidx]
+                        (cc/with-core-names base
+                                            (merge-with (fn [a b] (cond-> (-> a (update :children into (:children b)) (update :reexports (fnil into []) (:reexports b)))
+                                                                    (:globs b) (update :globs (fnil into []) (:globs b))))
+                                                        (:names index) (:names vidx))))))}))
 
 (defn pass
   "The interface pass over MODS (in order) for ROUNDS rounds: the native facts {:fns :adts :traits :impls :consts :aliases
   :alias-generics}; each module's stages printed"
-  [crate lib-dir {:keys [std-file std si table names index]} mods all-mod-paths rounds]
+  [crate lib-dir {:keys [std-file std si table names index vnames vtable]} mods all-mod-paths rounds]
   (let [native (atom {}) names0 names]
     (binding [cc/*crate* crate]
       (dotimes [r rounds]
@@ -331,13 +366,17 @@
               ;; pollfd, ..)`'s signature refused in round 1 without pollfd, std's sys::random::linux::getrandom then refused)
               names (if (and (pos? r) index (cc/std-like? crate)) (cc/with-core-names (cc/with-native-names names0 prev) index) names0)]
           (reset! native (if (zero? r) {} (without-modules prev all-mod-paths (map :path mods))))
-          (doseq [m mods]
+          (doseq [m mods
+                  ;; (queue 600i: core's vendored AVX-512 and AMX modules not run, as core-check's interface passes leave
+                  ;; them out (600g's pass-files): 17 files of 151,791 lines whose intrinsics no sample names; before
+                  ;; 215a7a096 their expansion stopped at once with no facts, the same facts as now)
+                  :when (not (and (= "core" crate) (:vendored m) (re-find #"::(avx512\w*|amx)$" (str (:path m)))))]
             (let [t1 (System/nanoTime)
                   ;; a later round: the other modules' facts of the round before, this module's own written again
                   seen (if (zero? r) @native (merge-with merge (without-modules prev all-mod-paths [(:path m)]) @native))
                   {stages :stages nat :native}
                   (binding [cc/*collect-only* true]
-                    (cc/run-module m table (cc/with-native-names names seen) std-file
+                    (cc/run-module m (if (and vtable (:vendored m)) @vtable table) (cc/with-native-names (if (and vnames (:vendored m)) @vnames names) seen) std-file
                                    ;; queue 542 (round 10): a dependency's later round, std's module children (std-path-def's) the
                                    ;; round's names: the round before's macro-made structs taken through the index's re-exports and
                                    ;; globs again, this module's own too (libc's unix/mod.rs `pthread_mutex_lock(lock: *mut
@@ -447,6 +486,11 @@
                        :std (assoc (cc/with-native-std (cc/with-core-kinds (cc/with-core-kinds (collect/load-std std-file) (:names deps)) (:names index)) (:native deps)) :mods names)
                        :si (cc/with-native-iface si-full (:native deps))})
                     (crate-setup crate front cache mods lib))
+            ;; (queue 600i: core::arch's facts from core's whole pass where the interface has none, as core-check's exports
+            ;; take them from its own pass: hashbrown's sse2 Group copies its __m128i, calls _mm_load_si128 as unsafe)
+            setup (if-let [a (core-arch-native)]
+                    (-> setup (update :si cc/with-native-iface a) (update :std cc/with-native-std a))
+                    setup)
             mod-paths (map :path mods)
             by-path (into {} (for [m mods] [(:path m) m]))
             nf (File. (str cache "/native-iface-nodebug.edn"))   ; queue 462: the pass without debug assertions

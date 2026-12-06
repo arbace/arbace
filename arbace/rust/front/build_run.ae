@@ -2891,20 +2891,21 @@
 (defn- o0-rename-return
   "CopyProp's return-place rule (copy_prop.rs, ssa.rs' compute_copy_classes: `_0` cannot be renamed, so the class of `rhs` is
   renamed `_0`; rustc 1.99 has no RenameReturnPlace, nrvo.rs gone): the return place's one assignment `_0 = copy|move _l` (_l a
-  temporary, SSA, not borrowed, of _0's type) gone, _l renamed _0; [body changed?]. rust-c6c: _l must be SSA (assigned once):
+  temporary, SSA (a shared borrow of a Freeze type leaves it SSA), of _0's type; _0's address not taken) gone, _l renamed _0;
+  [body changed?]. rust-c6c: _l must be SSA (assigned once):
   read_uleb128's `result |= ..` stays its own local, as std's IR allocates it"
   [body]
   (let [blocks (:blocks body) nargs (long (or (:args body) 0)) lt (mapv :ty (:locals body))
-        {:keys [ssa?]} (o0-ssa body)
+        {:keys [ssa?] ssa-borrowed :borrowed} (o0-ssa body)
         defs0 (for [b blocks s (:stmts b) :when (and (seq? s) (= 'assign (first s)) (= 0 (plain-place (second s))))] s)
         calls0 (for [b blocks :let [t (:term b)] :when (and (seq? t) (= 'call (first t)) (= 0 (plain-place (nth t 3 nil))))] t)
-        borrowed (set (for [f (tree-seq coll? seq blocks) :when (and (seq? f) (#{'ref 'rawptr} (first f)))
-                            :let [p (last f)] :when (and (seq? p) (= 'place (first p)))]
-                        (second p)))
         s (first defs0)
         rv (when s (nth s 2 nil))
         l (when (and (seq? rv) (= 'use (first rv)) (seq? (second rv)) (#{'copy 'move} (first (second rv)))) (plain-place (second (second rv))))]
-    (if (and (= 1 (count defs0)) (empty? calls0) l (> (long l) nargs) (not (borrowed l)) (ssa? l) (= (get lt l) (get lt 0)))
+    ;; (queue 600i: compute_copy_classes asks that the destination's address is not taken, `_0`'s here, and that the source is
+    ;; SSA, which a shared borrow of a Freeze type leaves it (ssa?): hashbrown's RawTable::insert_tagged_at_index, `let bucket =
+    ;; self.bucket(index); bucket.write(value); bucket`, its Bucket borrowed for write's &self, renamed `_0` by rustc)
+    (if (and (= 1 (count defs0)) (empty? calls0) l (> (long l) nargs) (not (contains? ssa-borrowed 0)) (ssa? l) (= (get lt l) (get lt 0)))
       [(assoc body :blocks (mapv (fn [b] (-> b (update :stmts (fn [ss] (mapv #(map-locals % (fn [x] (if (= x l) 0 x))) (remove #(identical? % s) ss))))
                                              (update :term #(map-locals % (fn [x] (if (= x l) 0 x))))))
                                  blocks)
@@ -3467,7 +3468,13 @@
         ;; (600c's, `(scalar BITS SIZE :mono-const)`, ours alone: 3 rows), and the span file of a closure's or coroutine's aggregate
         ;; under the library tree's root (the own tree's `library/alloc/src/...`, the record's Cargo's trimmed `alloc/src/...`:
         ;; 8 rows), a span that names the closure's type in MIR's dumps and rustc's diagnostics, never read at the run
-        span-file (fn [^String s] (let [s (lib-loc-file s)] (if (str/starts-with? s "library/") (subs s 8) s)))
+        ;; (queue 600i: a vendored crate's file under library/vendor/ as Cargo names a vendored package's file in std's build,
+        ;; `./vendor/hashbrown-0.17.1/src/raw.rs`, as the export's caller locations already write it: hashbrown's
+        ;; RawTableInner::is_in_same_group and rustc_entry, vectors' record configuration)
+        ;; (the host's review, batch E: a leading remap prefix or library/ alone, each as often as it is repeated, not the text up
+        ;; to any `/library/`: `/home/u/proj/library/vendor/foo-1.0/..` is no `./vendor/foo-1.0/..`)
+        span-file (fn [^String s] (let [s (loop [s s] (if-let [[_ r] (re-matches #"(?:/rustc/[0-9a-f]+/library/|library/)(.*)" s)] (recur r) s))]
+                                    (if (str/starts-with? s "vendor/") (str "./" s) s)))
         fin (fn fin [x] (cond (and (seq? x) (= 'scalar (first x)) (= :mono-const (last x))) (apply list (butlast x))
                               (and (seq? x) (#{'closure 'coroutine} (first x)) (string? (last x)))
                               (apply list (concat (map fin (butlast x)) [(span-file (last x))]))

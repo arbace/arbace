@@ -181,7 +181,7 @@
   [e k v]
   (when (and *extra* (:hir-id e)) (swap! *extra* assoc-in [(:hir-id e) k] v)))
 
-(declare field-derefs-mutable!)
+(declare field-derefs-mutable! place-mutable!)
 (defn- adjust!
   "Adjustments recorded on an expression after the fact (coercions, autoderef of a field's base)"
   [e adj]
@@ -189,8 +189,11 @@
   ;; queue 600g (slice 22g): apply_adjustments' mutable autoref (Adjust::Borrow(Ref(Mut))) converts the place's derefs to
   ;; mutable (convert_place_derefs_to_mutable): an implicit reborrow of `g.1`, a `&mut Vec<u8>` behind the DropGuard `g`, passed
   ;; as `f(g.1)` (alloc's io::read::append_to_string): DropGuard's DerefMut, not Deref
+  ;; (queue 600i: down the whole place as convert_place_derefs_to_mutable walks it, an overloaded `*` and an index too, not
+  ;; the fields alone: hashbrown's rehash_in_place `hasher(*guard, i)`, `*guard` a `&mut RawTableInner` behind the
+  ;; ScopeGuard `guard`, reborrowed for the `&mut Self` parameter: ScopeGuard's DerefMut, `&mut &mut RawTableInner`)
   (when (and *extra* (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil)))) adj))
-    (field-derefs-mutable! e))
+    (place-mutable! e))
   (when (seq adj)
     (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
                               (if i (update-in fs [i :adj] into adj) fs))))))
@@ -829,6 +832,22 @@
                            (erase (self (c/subst cl args)))))))
     nil))
 
+(defn- opaque-trait-bounds
+  "queue 600i: an opaque type's item bounds' trait clauses with their supertraits' (elaborate.rs, as rustc's candidates from an
+  opaque's item bounds see them): hashbrown's `equivalent_key(..) -> impl Fn(&(K, V)) -> bool` passed where `impl FnMut(&T) ->
+  bool` is wanted is FnMut with the bound's arguments, so K and V are T's (HashMap::insert's were left inference variables)"
+  [t]
+  ;; (the host's review, batch E: the bounds on the opaque type itself, Self it or the placeholder `[:param -2 "impl"]`, not
+  ;; collect's associated-type bounds among the clauses: `impl Iterator<Item: Conv>`'s `Item: Conv`, with `trait Conv:
+  ;; Into<u64>`, made `b.into()` u64)
+  (loop [todo (vec (filter #(and (= :trait (first %)) (#{t [:param -2 "impl"]} (first (second (second %))))) (opaque-clauses t)))
+         seen #{} out [] n 0]
+    (if (or (empty? todo) (> n 8))
+      out
+      (let [seen (into seen todo)
+            more (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))))]
+        (recur more seen (into out todo) (inc n))))))
+
 (defn- alias-bound-projection
   "An alias self type's item bounds (the crate's associated types' explicit_item_bounds; an opaque type's bounds): a
   projection clause on the alias for AD, its term"
@@ -1353,7 +1372,7 @@
                                                              more (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))]
                                                          (recur (vec (distinct more)) seen (inc n)))))))
                            bounds)))
-    (:opaque :ext-opaque) (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))))) (opaque-clauses self)))
+    (:opaque :ext-opaque) (boolean (some (fn [cl] (= tr (first (second cl)))) (opaque-trait-bounds self)))
     false))
 
 (defn- has-self-param?
@@ -2898,8 +2917,17 @@
                           (when (some (fn [[k t]] (and (= "Borrow" k) (= :ref (first t)) (nth t 2))) adj)
                             (place-mutable! (:receiver e)))
                           ;; a turbofish: the method's own arguments
-                          (when-let [ga (seq (filter :ty (:args (:args (:seg e)))))]
-                            (let [own (vec (take-last (count ga) (remove c/region? args)))
+                          ;; (queue 600i: a const argument too, as a value path's turbofish takes it (apply-turbofish): hashbrown's
+                          ;; RawIter::next `self.iter.next_impl::<false>()`, whose DO_CHECK_PTR_RANGE was left an inference variable)
+                          (when-let [ga (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args (:seg e)))))]
+                            (let [;; (the host's review, batch E: the method's own parameters the turbofish names, its synthetic
+                                  ;; `impl Trait` ones left out as apply-turbofish leaves them: `fn k<const N: usize>(&self, f: impl
+                                  ;; Fn() -> usize)` called `s.k::<5>(|| 1)` is k::<5, {closure}>)
+                                  ps (vec (params-of def))
+                                  synth? (fn [i] (when (= (count ps) (count args))
+                                                   (when-let [p (get ps i)] (or (:synthetic p) (str/starts-with? (str (:name p)) "impl ")))))
+                                  idxs (vec (take-last (count ga) (filter #(and (not (c/region? (nth args %))) (not (synth? %))) (range (count args)))))
+                                  own (mapv #(nth args %) idxs)
                                   ;; (queue 600c: a written type path naming an integer constant its value, a const argument:
                                   ;; do_count_chars' `as_chunks::<UNROLL_INNER>()`)
                                   const-arg (fn [t]
@@ -2911,11 +2939,12 @@
                                                                    :ext (let [v (:value (get (:consts c/*si*) (second r)))] (when (integer? v) v))
                                                                    nil)]
                                                       [:cval (str v)])))))
-                                  written (mapv #(or (const-arg (:ty %)) (body-ty (:ty %))) ga)]
+                                  written (mapv #(if (:ty %) (or (const-arg (:ty %)) (body-ty (:ty %))) (c/lower-const-arg (:const %))) ga)]
                               ;; RF10: instantiate_method_args' user type: the parent's arguments fresh, the method's as written
                               (when *extra*
                                 (let [fresh-parent (vec (fresh-args def))
-                                      uargs (vec (concat (take (- (count args) (count own)) fresh-parent) written))]
+                                      ;; (the written arguments at their parameters' places, every other one fresh)
+                                      uargs (reduce (fn [v [i w]] (if (< i (count v)) (assoc v i w) v)) fresh-parent (map vector idxs written))]
                                   ;; (instantiate_method_args writes it whenever it is not the identity)
                                   (when-let [u (canonical-user-ty def uargs nil true)] (note! e :user-ty u))))
                               (doseq [[v a] (map vector own written)] (unify v a))))
@@ -3428,13 +3457,14 @@
                                     ;; with the obligation's (rustc's candidate from the opaque's item bounds): FlattenCompat::
                                     ;; iter_try_fold's `flatten(..) -> impl FnMut(Acc, T) -> R` passed as try_fold's Fold makes T the
                                     ;; iterator's item (the nested fn's call was left `flatten::<_, ..>`, its instance refused at mono)
+                                    ;; (queue 600i: and its supertraits', opaque-trait-bounds: an `impl Fn(..)` as FnMut)
                                     (and (#{:opaque :ext-opaque} (first self))
-                                         (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))))) (opaque-clauses self)))
-                                    (do (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl))))
+                                         (some (fn [cl] (= tr (first (second cl)))) (opaque-trait-bounds self)))
+                                    (do (some (fn [cl] (when (= tr (first (second cl)))
                                                          (let [sn (snapshot)]
                                                            (or (unify-all (vec (rest (second (second cl)))) (vec (rest args)))
                                                                (do (rollback! sn) false)))))
-                                              (opaque-clauses self))
+                                              (opaque-trait-bounds self))
                                         nil)
                                     :else (let [sn (snapshot) r (impls-for self tr (vec (rest args)))]
                                             (cond (vector? r) nil
@@ -3584,13 +3614,20 @@
             ;; (queue 600, C6: an opaque type inside the output too, each its own variable: addr2line's find_frames'
             ;; `LookupResult<impl LookupContinuation<..>>`, whose if's arms then meet in the hidden type, not the opaque type)
             (let [hs (atom {})
+                  ;; (queue 600i: each opaque type's bounds before the signature's erasure, their Fn-sugar binder regions kept
+                  ;; (fn-sugar-binder) as a clause's are, so that a closure the body returns as the hidden type is deduced
+                  ;; with rustc's late-bound `for<'a>`: hashbrown's `equivalent_key(..) -> impl Fn(&(K, V)) -> bool`'s
+                  ;; `move |x| ..`, `for<'a> extern "rust-call" fn((&'a (K, V),)) -> bool`)
+                  raw-bounds (into {} (for [x (tree-seq coll? seq (:output (c/fn-sig (:id d))))
+                                            :when (and (vector? x) (= :opaque (first x)) (some? (nth x 2 nil)))]
+                                        [(nth x 2) (mapv #(erase (fn-sugar-binder %)) (second x))]))
                   hide (fn hide [t]
                          (cond (and (vector? t) (= :opaque (first t)))
                                (or (get @hs (nth t 2 nil))
                                    (let [h (fresh :ty)]
                                      (swap! hs assoc (nth t 2 nil) h)
                                      (when *obligations*
-                                       (doseq [cl (second t)]
+                                       (doseq [cl (or (get raw-bounds (nth t 2 nil)) (second t))]
                                          ;; (each bound's self type, the opaque type, the hidden type's variable)
                                          (case (first cl)
                                            :trait (swap! *obligations* conj (assoc-in cl [1 1 0] h))
