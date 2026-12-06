@@ -3023,6 +3023,17 @@
   (when (and (seq? t) (= 'call (first t)))
     (let [f (second t)] (when (and (seq? f) (= 'const (first f))) (let [ty (nth f 2 nil)] (:tc (meta ty)))))))
 
+;; queue 600e (C2, shims): a call's function item type in body B as rustc's collector takes it, `func.ty(body)`: a constant's, or a
+;; local's (through derefs) of a function item's type, a FnPtrShim's `move _1` or `move (*_1)` (build_call_shim's CallKind::Indirect)
+(defn- call-fndef-in [b t]
+  (or (call-fndef t)
+      (when (and (seq? t) (= 'call (first t)))
+        (let [f (second t) p (when (and (seq? f) (#{'move 'copy} (first f))) (second f))]
+          (when (and (seq? p) (= 'place (first p)) (every? #(and (seq? %) (= 'deref (first %))) (drop 2 p)))
+            (let [tc (reduce (fn [x _] (when (and (vector? x) (#{:ref :ptr} (first x))) (last x)))
+                             (:tc (meta (:ty (nth (:locals b) (second p) nil)))) (drop 2 p))]
+              (when (and (vector? tc) (= :fndef (first tc))) tc)))))))
+
 (defn- solver-def [] (or (some #(when (= "Fn" (:kind %)) %) (c/defs)) (c/def-of 0)))
 
 (defn- drop-tys
@@ -3727,13 +3738,18 @@
   (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
     (tc/with-solver (solver-def) (fn []
       (vec (distinct
-            (for [b bodies blk (:blocks b) :let [ft (call-fndef (:term blk))] :when ft
+            (for [b bodies blk (:blocks b) :let [ft (call-fndef-in b (:term blk))] :when ft
                   :let [[_ d0 args0] ft
                         r (try (resolve-instance d0 (erase-regions args0)) (catch Throwable _ nil))]
                   :when r
                   :let [[d args shim] r]
                   :when (and (nil? shim) (not (intrinsic? d)) ((:names (attrs-of d)) "inline(always)"))]
               [d (erase-regions args) (try (instance-symbol {:def d :args (erase-regions args)}) (catch Throwable _ nil))])))))))
+
+;; queue 600e (C2, shims): true in rsi-build's native run, where unit-callees takes a function pointer's FnPtrShim too
+;; (`<fn() as FnOnce<()>>::call_once`, __rust_begin_short_backtrace's at the entry's `fn()`), as rustc's collector does; C6's L2
+;; (lib-unit) keeps to the function items' until its own run judges them
+(def ^:dynamic *fnptr-shims-of-pointers* false)
 
 (defn unit-callees
   "queue 566 (C6 L2's first slice): within build-program's bindings, every callee of BODIES' calls that resolves to an item's instance
@@ -3744,13 +3760,14 @@
   (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
     (tc/with-solver (solver-def) (fn []
       (vec (distinct
-            (for [b bodies blk (:blocks b) :let [ft (call-fndef (:term blk))] :when ft
+            (for [b bodies blk (:blocks b) :let [ft (call-fndef-in b (:term blk))] :when ft
                   :let [[_ d0 args0] ft
                         r (try (resolve-instance d0 (erase-regions args0)) (catch Throwable _ nil))]
                   :when r
                   :let [[d args shim] r]
                   ;; (queue 600: and a function item's FnPtrShim, `<fn item as FnOnce<A>>::call_once`, built by fnptr-shim-instance)
-                  :let [fnptr? (and (= shim "fnptr-shim") (let [s (first (filter type-arg? args))] (and (vector? s) (= :fndef (first s)))))
+                  :let [fnptr? (and (= shim "fnptr-shim") (let [s (first (filter type-arg? args))]
+                                                            (and (vector? s) (or (= :fndef (first s)) (and *fnptr-shims-of-pointers* (= :fnptr (first s)))))))
                         ;; (queue 600: and a Fn or FnMut closure's ClosureOnceShim, built by closure-shim-instance)
                         once? (= shim "closure-once-shim")
                         ;; (queue 600d: and Clone::clone's CloneShim, built by clone-shim-instance)
@@ -3767,16 +3784,17 @@
 
 (defn fnptr-shim-instance
   "queue 600 (C6): within build-program's bindings, the FnPtrShim of a function item called through the Fn trait method D at
-  ARGS ([F ARGS-TUPLE], F a function item's type): passes/fnptr-shim's body, as core-instance gives an instance: {:body BODY}"
+  ARGS ([F ARGS-TUPLE], F a function item's type, or a function pointer's: queue 600e): passes/fnptr-shim's body, as core-instance gives an instance: {:body BODY}"
   [n d args]
   (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
     (tc/with-solver (solver-def)
       (fn []
         (let [[f tup] (map erase-regions (filter type-arg? args))
               kind (get fn-trait-kind (c/path-parent d))
-              sig (c/fndef-sig (second f))
-              out (erase-regions (let [o (c/subst (:output sig) (vec (nth f 2)))] (try (tc/normalize-deep o) (catch Throwable _ o))))]
-          (when-not (and kind (= :fndef (first f)) (= :tuple (first tup)) (not= :err (first out)))
+              ;; (queue 600e: and a function pointer's, its output the pointer's own)
+              out (erase-regions (let [o (if (= :fnptr (first f)) (:output (second f)) (c/subst (:output (c/fndef-sig (second f))) (vec (nth f 2))))]
+                                   (try (tc/normalize-deep o) (catch Throwable _ o))))]
+          (when-not (and kind (#{:fndef :fnptr} (first f)) (= :tuple (first tup)) out (not= :err (first out)))
             (throw (ex-info "mono: a FnPtrShim's types" {:what (str "fnptr shim of " (pr-str f))})))
           {:body (passes/fnptr-shim kind f tup out)})))))
 

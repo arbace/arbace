@@ -1162,10 +1162,14 @@
                             ;; `let topos = V::Mask::first_offset; .. topos(mask)`: its callee resolved from the local's FnDef type, as
                             ;; rustc's codegen does (RemoveZsts makes the operand that constant); taken for a call through a
                             ;; function pointer, it kept no callee, and codegen called nil once the o0 passes made it the constant)
-                            fc (or (when (and (seq? f) (#{'copy 'move} (first f)) (seq? (second f)) (= 2 (count (second f))))
-                                     (let [tyf (:ty (nth (:locals ours) (second (second f)) nil)) tc (:tc (meta tyf))]
+                            ;; (queue 600e: and through a reference to one, `move (*_1)`, a function item's FnPtrShim as Fn or FnMut,
+                            ;; build_call_shim's CallKind::Indirect with Adjustment::Deref)
+                            fc (or (when (and (seq? f) (#{'copy 'move} (first f)) (seq? (second f))
+                                              (every? #(and (seq? %) (= 'deref (first %))) (drop 2 (second f))))
+                                     (let [tyf (:ty (nth (:locals ours) (second (second f)) nil))
+                                           tc (reduce (fn [t _] (when (and (vector? t) (#{:ref :ptr} (first t))) (last t))) (:tc (meta tyf)) (drop 2 (second f)))]
                                        (when (and (vector? tc) (= :fndef (first tc)))
-                                         (with-meta (list 'const (str "<fn item _" (second (second f)) ">") tyf '(zst)) (meta f)))))
+                                         (with-meta (list 'const (str "<fn item _" (second (second f)) ">") (if (= 2 (count (second f))) tyf (with-meta (list 'ty "?") {:tc tc})) '(zst)) (meta f)))))
                                    f)
                             [cal l] (if-let [nat (:native-call facts)]
                                       (nat fc)
@@ -4276,7 +4280,8 @@
                     ;; clone-shim-instance), judged against the record's shim of its symbol (pack-compare) and taken when equal, else the
                     ;; record's with the difference named (`record-kept NAME (KIND ..)`): unwind's `FnOnce::call_once` x7, panics' x6
                     shim-items (when (or (seq core-insts) (seq glue-shims))
-                                 (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
+                                 (binding [mono/*fnptr-shims-of-pointers* true
+                                           mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
                                            mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                            mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
                                            build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
