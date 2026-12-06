@@ -971,7 +971,45 @@
                  (let [root-in (forms "r/Panel$Root")]
                    (and (contains? (struct-fields root-in) "F_this_0")
                         (some #(str/includes? % "Leaf_J_New") (map str (filter symbol? (tree-seq coll? seq root-in))))))
-                 ""))
+                 "")
+          ;; A32 (the beans sample's fourth build, 2026-12-06: Go's "t.F_this_0 undefined (type
+          ;; *Toolkit_DesktopPropertyChangeSupport_1 has no field or method F_this_0)"): an anonymous class whose
+          ;; enclosing class is out of the world but declared outside it (Toolkit's DesktopPropertyChangeSupport, the
+          ;; platform's): its constructor is kept (its descriptor's outer class is Go's any, m/member-mdesc?), and it set
+          ;; this$0, a field its struct has not (decls/extra-fields: the outer class in the world alone)
+          (let [extra {"r/Panel$Support" {:outside "the fixture"}}
+                ;; outside/declared's lookup is read only: one class more over it
+                d-out (reify
+                        arbace.lang.ILookup
+                        (valAt [_ k] (or (get extra k) (get d k)))
+                        (valAt [_ k nf] (or (get extra k) (get d k nf)))
+                        arbace.lang.Associative
+                        (containsKey [_ k] (or (contains? extra k) (contains? d k)))
+                        (entryAt [_ k] (if (contains? extra k) (arbace.lang.MapEntry. k (get extra k)) (find d k)))
+                        (assoc [_ k v] (throw (UnsupportedOperationException. "read only")))
+                        arbace.lang.IDeref
+                        (deref [_] @d))
+                sup (w/with-world world
+                      (binding [m/*w* (mw-of (disj own "r/Panel$Support")) env/*declared* d-out
+                                code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                                decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                        (try (doall (decls/class-forms "r/Panel$Support$1")) (catch Throwable t [(str "threw: " t)]))))
+                sup-in (forms "r/Panel$Support$1")
+                ;; every field of t the forms name, read or set
+                named (fn [fs] (set (for [x (tree-seq coll? seq fs)
+                                          :when (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-F_")
+                                                     (= 't (second x)))]
+                                      (subs (name (first x)) 2))))
+                ctor? (fn [fs] (some #(and (seq? %) (= 'go/method (first %)) (str/starts-with? (str (second %)) "Ctor")) fs))]
+            (when (System/getenv "J2G_UNIT_SHOW") (run! prn sup))
+            (check "cut iface: an anonymous class of a class declared outside the world keeps its constructor (the outer instance Go's any)"
+                   (ctor? sup) (pr-str sup))
+            (check "cut iface: and sets no this$0, a field its struct has not: every field it names is its struct's"
+                   (and (seq sup) (not (contains? (named sup) "F_this_0")) (every? (struct-fields sup) (named sup)))
+                   (pr-str [(named sup) (struct-fields sup)]))
+            (check "cut iface: control: with its enclosing class in the world the struct has this$0 and the constructor sets it"
+                   (and (contains? (struct-fields sup-in) "F_this_0") (contains? (named sup-in) "F_this_0"))
+                   (pr-str [(named sup-in) (struct-fields sup-in)]))))
         ;; a super() of jrt's hand-written class whose struct has no constructor method
         (let [rw (forms "r/RwLock") rl (forms "r/RLock")
               heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (str (first x)))))
