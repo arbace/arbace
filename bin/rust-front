@@ -1292,8 +1292,22 @@ case ${1:-} in
       done
     else unset RF_PROBE_STATE_DIR; fi
     : > "$rw/batch.log"; : > "$rw/mono-all.log"; bsz=${RF11_BATCH:-6}
+    # queue 600k: each batch process's soft memory limit (GOMEMLIMIT). RF11_GOMEMLIMIT when set; else, outside the gate, a third of
+    # MemAvailable at the run's start, at least 1800MiB and at most 7000MiB: a sample's batch holds 4 to 7 GB live, and under the
+    # old fixed 1800MiB its collector ran back to back (600c's std probe: two hours of codegen at about 45% CPU, 8.4 GB resident).
+    # Under the gate (GATE_STEP_MEM_GIB) 1800MiB as before, capped at the step's admission by bin/gate-policy mem; in a cgroup with a
+    # memory.max (bin/heavy-lock's job group) at most 80% of it, so that the collector works before the group's hard limit
+    gml=${RF11_GOMEMLIMIT:-}
+    if [ -z "$gml" ] && [ -n "${GATE_STEP_MEM_GIB:-}" ]; then gml=$("$root/bin/gate-policy" mem 1800MiB)
+    elif [ -z "$gml" ]; then
+      cgm=$(cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null); cat "/sys/fs/cgroup${cg}/memory.max" 2>/dev/null)
+      gml=$(awk -v cg="${cgm:-max}" '/^MemAvailable:/ { m = int($2 / 3072); if (m < 1800) m = 1800; if (m > 7000) m = 7000
+            if (cg ~ /^[0-9]+$/ && m > int(cg * 0.8 / 1048576)) m = int(cg * 0.8 / 1048576); print m "MiB" }' /proc/meminfo 2>/dev/null)
+      [ -n "$gml" ] || gml=1800MiB
+    fi
+    echo "rsi-build: GOMEMLIMIT $gml for each batch process (RF11_GOMEMLIMIT: ${RF11_GOMEMLIMIT:-unset})"
     for ((i = 0; i < ${#specs[@]}; i += bsz)); do
-      (cd "$root" && PATH=$stubs:$PATH BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=$ed RF_OVERFLOW_CHECKS=1 RF_MONO_LIB=$libsrc RF_SRC_ROOT=$srcdir GOMEMLIMIT=${RF11_GOMEMLIMIT:-1800MiB} GOMAXPROCS=${RF11_PROCS:-4} \
+      (cd "$root" && PATH=$stubs:$PATH BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=$ed RF_OVERFLOW_CHECKS=1 RF_MONO_LIB=$libsrc RF_SRC_ROOT=$srcdir GOMEMLIMIT=$gml GOMAXPROCS=${RF11_PROCS:-4} \
          arbace_tool -m arbace.rust.front.build-run batch "$crates" "$fd" "$rw" --std "${specs[@]:$i:$bsz}" 2>&1 |
          grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >> "$rw/batch.log")
       # RF14: each batch's mono-check of its programs' native facts against their records (the batch rewrites mono.log)
