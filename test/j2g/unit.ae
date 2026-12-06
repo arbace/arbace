@@ -1130,6 +1130,75 @@
                   (empty? (mapcat #(calls % "GetID__I") [bout uout cout])))
              (pr-str [bout uout cout])))))
 
+;; A32-edt (the Ghidra demo's G2, 2026-12-06: ExpiringSwingTimerTest's "Listener generic.timer.ExpiringSwingTimer@...
+;; is not of type interface java.awt.event.ActionListener" in javax.swing.event.EventListenerList.add, whose check is
+;; ActionListener.class.isInstance(l)): a class of the world implementing an interface outside the world (declared by the
+;; platform, A8) lists it in its ClassInfo's Interfaces, as its cut Class object, beside the world's superinterfaces it
+;; stood for alone before; an instanceof and a cast of such an interface test that Class object (Class.isInstance and
+;; Class.cast, which walk the supertypes: jrt's Class.inherits), true as on the JVM. The fixture test/j2g/unit/outiface:
+;; oi.Ticks (an ActionListener), oi.Mouse (a javax.swing.event.MouseInputListener, whose superinterfaces MouseListener and
+;; MouseMotionListener are outside the world too), oi.Tests (the tests and casts). Controls: an outside class
+;; (java.awt.AWTEvent) is still no instance (J2g_Discard) and its cast still missing; a world interface's test is its
+;; C_InstanceOf.
+
+(defn test-outside-iface []
+  (when-let [srcs (outside-sources)]
+    (let [e (edge/read-edge "jdk/edge.edn")
+          d (outside/declared (:classes e) srcs)
+          world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                  (w/load-world [{:root "test/j2g/unit/outiface" :tree true}
+                                 {:files ["jdk/forms/java/util/EventListener.ae"]}]
+                                :variant-files []))
+          scan (jrt/scan "go/arbace/jrt")
+          jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+          own (set (keys @(:compile-set world)))
+          mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+               (assoc mw :subclass-index (m/make-subclass-index mw)))
+          in (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* d
+                                 code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                                 decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                         (try (let [r (doall (f))] {:forms r :cuts @(:cuts code/*pkgstate*)})
+                              (catch Throwable t {:forms [(str "threw: " t)]})))))
+          ;; the :Interfaces of a registration's ClassInfo literal, as names (jrt/ActionListener_class -> "ActionListener")
+          ifaces (fn [{:keys [forms]}]
+                   (some (fn [x] (when (and (seq? x) (= 'lit (first x)) (some #{:Interfaces} x))
+                                   (let [v (second (drop-while #(not= :Interfaces %) x))]
+                                     (when (seq? v) (vec (for [s (drop 2 v)] (str/replace (name s) #"_class$" "")))))))
+                         (tree-seq coll? seq forms)))
+          reg (fn [n] (in #(out/class-registration (w/with-world world (binding [m/*w* mw] (m/pkg n))) n)))
+          ticks (reg "oi/Ticks") mouse (reg "oi/Mouse")
+          tests (in #(decls/class-forms "oi/Tests"))
+          fn-of (fn [part] (some #(when (and (seq? %) (= 'go/func (first %)) (str/includes? (str (second %)) part)) %) (:forms tests)))
+          heads (fn [f] (set (for [x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)))] (name (first x)))))
+          syms (fn [f] (set (map name (filter symbol? (tree-seq coll? seq f)))))
+          missing? (fn [f] (some #(and (string? %) (str/includes? % "outside the closed world")) (tree-seq coll? seq f)))
+          is-l (fn-of "IsListener_") as-l (fn-of "AsListener_") is-e (fn-of "IsEvent_") as-e (fn-of "AsEvent_")
+          is-el (fn-of "IsEventListener_") by-c (fn-of "ByClass_")]
+      (when (System/getenv "J2G_UNIT_SHOW") (run! prn (:forms ticks)) (run! prn (:forms mouse)) (run! prn (:forms tests)))
+      (check "outside iface: the fixture analyzes" (and (seq own) (empty? (:failed world))) (pr-str (:failed world)))
+      (check "outside iface: Ticks's ClassInfo lists java.awt.event.ActionListener (its cut Class object) and EventListener"
+             (= ["ActionListener" "EventListener"] (ifaces ticks)) (pr-str (ifaces ticks)))
+      (check "outside iface: and records ActionListener as a cut class (j2g_cut.go defines it)"
+             (contains? (set (:cuts ticks)) "java/awt/event/ActionListener") (pr-str (:cuts ticks)))
+      (check "outside iface: Mouse's lists MouseInputListener, its outside superinterfaces MouseListener, MouseMotionListener, and EventListener"
+             (= ["MouseInputListener" "MouseListener" "EventListener" "MouseMotionListener"] (ifaces mouse)) (pr-str (ifaces mouse)))
+      (check "outside iface: instanceof ActionListener is its Class object's isInstance, no J2g_Discard"
+             (and is-l (contains? (heads is-l) ".IsInstance_O__Z") (contains? (syms is-l) "ActionListener_class")
+                  (not (contains? (heads is-l) "J2g_Discard")))
+             (pr-str is-l))
+      (check "outside iface: (ActionListener) o is its Class object's cast, not J2g_Missing"
+             (and as-l (contains? (heads as-l) ".Cast_O__O") (contains? (syms as-l) "ActionListener_class") (not (missing? as-l)))
+             (pr-str as-l))
+      (check "outside iface: ActionListener.class.isInstance(o) is Class.isInstance on the cut class"
+             (and by-c (contains? (heads by-c) ".IsInstance_O__Z") (contains? (syms by-c) "ActionListener_class"))
+             (pr-str by-c))
+      (check "outside iface: control: instanceof AWTEvent (an outside class) is still J2g_Discard, its cast still missing"
+             (and is-e as-e (contains? (heads is-e) "J2g_Discard") (missing? as-e) (not (contains? (heads as-e) ".Cast_O__O")))
+             (pr-str [is-e as-e]))
+      (check "outside iface: control: instanceof EventListener (a world interface) is its C_InstanceOf"
+             (and is-el (contains? (heads is-el) "EventListener_InstanceOf")) (pr-str is-el)))))
+
 ;; jrt-gaps-1202 (the Ghidra demo's sleighcompile, 2026-12-02: its run stopped at "j2g: jrt lacks java.lang.System.getenv()"):
 ;; the fixture test/j2g/unit/jrtgaps, the calls of jrt's hand-written classes that program made and jrt lacked, each now
 ;; jrt's method or j2g's support function, none J2g_Missing: System.getenv() J2g_SystemGetenv (out.ae's, over HashMap and Collections,
@@ -2860,6 +2929,7 @@
   (test-jrt-gaps)
   (test-outside-receiver)
   (test-outside-method-ref)
+  (test-outside-iface)
   (test-alloc)
   (test-unnamed-package)
   (test-inherited-static-accessor)
