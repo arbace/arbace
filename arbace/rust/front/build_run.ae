@@ -928,6 +928,25 @@
                   (:tc (meta (:ty (nth locals (second p) nil))))
                   (drop 2 p)))))
 
+(defn- record-lib-statics
+  "queue 600c (std's char::is_whitespace): the library statics the record's bodies point at, each allocation `{:kind :static
+  :symbol .. :def \"DefId(2:56765 ~ core[f4c9]::unicode::unicode_data::white_space::WHITESPACE_MAP)\"}` by its crate-qualified
+  path and by its path in its crate (`unicode::unicode_data::white_space::WHITESPACE_MAP`, as a native body printed in its crate
+  names it); the program's own (DefId(0:..)) left to its statics"
+  [rec-bodies]
+  (into {} (for [b rec-bodies [_ d] (:alloc-data b) :when (= :static (:kind d))
+                 :let [[_ k p] (re-find #"~ ([A-Za-z0-9_]+)\[[0-9a-f]+\]::(.*)\)$" (str (:def d)))]
+                 :when (and p (not= "0" (second (re-find #"^DefId\((\d+):" (str (:def d))))))
+                 nm [(str k "::" p) p]]
+             [nm (select-keys d [:kind :symbol :def])])))
+
+(defn- lib-static
+  "queue 600c: the record's allocation of another crate's static NM (its path as a native body of CRATE prints it) from FACTS'
+  :lib-statics (record-lib-statics), CRATE's path first, else nil"
+  [facts crate nm]
+  (when-let [ls (:lib-statics facts)]
+    (or (get ls (str crate "::" nm)) (get ls nm))))
+
 (defn- runtime-body* [ours rec facts abort?]
   (let [static-data (atom [])
         vt-fn (atom (fn [_ _] nil))   ; RF16: a promoted constant's casts' vtables (set below)
@@ -952,9 +971,22 @@
                      (if (and (seq? x) (= 'static-ptr (first x)))
                        (let [id (second x) nm (static-name ours id)
                              st (let [o (get (:statics facts) nm)]
-                                  (if (map? o) o (throw (ex-info (str "no static " nm (if o (str ": " (pr-str o)) " in the record")) {}))))
+                                  (cond
+                                    (map? o) o
+                                    ;; queue 600c (std's char::is_whitespace): another crate's static a native library body points
+                                    ;; at (core's `unicode_data::white_space::WHITESPACE_MAP` in white_space::lookup, printed in
+                                    ;; core's crate without it), which the program's statics lack: the record's allocation of it
+                                    ;; (:lib-statics, every record body's, by its def path: the body's crate's first), its symbol
+                                    ;; and DefId and no bytes, declared as rustc's codegen declares a static of another crate
+                                    ;; (defined in that crate's object)
+                                    :else
+                                    (if-let [d (lib-static facts (first (str/split (str (:name ours)) #"::")) nm)]
+                                      (assoc d :foreign true)
+                                      (throw (ex-info (str "no static " nm (if o (str ": " (pr-str o)) " in the record")) {})))))
                              a (str "allocS" id)]
-                         (if (:extern-linkage st)
+                         (cond
+                           (:foreign st) (swap! static-data conj [a (dissoc st :foreign)])
+                           (:extern-linkage st)
                            (let [w (str "allocW" id)]
                              (swap! static-data conj [w {:kind :static :symbol (:symbol st) :def (:def st) :linkage (:extern-linkage st)}])
                              ;; (rustc 1.99's name: the local crate's StableCrateId in hex before the symbol)
@@ -963,6 +995,7 @@
                                                                       (when-let [h (:extern-crate-id st)] (str h "_")) (:symbol st))
                                                          :bytes "0000000000000000" :init "11111111" :relocs [[0 w]] :mutable true
                                                          :align nil}]))   ; (no alignment set: LLVM's default for the global)
+                           :else
                          (swap! static-data conj [a (merge {:kind :static :symbol (:symbol st) :def (:def st)}
                                                            ;; its initializer from our own allocation (the static's evaluated bytes)
                                                            ;; (RF17: with its pointers, each to its own allocation's bytes: `&str`'s)
@@ -4838,6 +4871,9 @@
                                               (when *data-alloc*
                                                 (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))))))))
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
+                        ;; queue 600c: the library statics the record's bodies point at (`static: core::..::WHITESPACE_MAP`), by
+                        ;; their crate-qualified path and their path in their crate: runtime-body's static of another crate
+                        :lib-statics (record-lib-statics rec-bodies)
                         ;; C6-4 (a): a drop's glue symbol (runtime-body's :drop-glue), on by default since queue 600 H1
                         ;; (drop-glue-on?; RF_DROP_GLUE=0: the program's and the native library bodies' drops plain branches,
                         ;; nothing dropped; the native-std run's fault at unwind.rs's second catch_unwind, the reason it was
