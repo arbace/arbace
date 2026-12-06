@@ -1064,6 +1064,72 @@
              (and hash (contains? (heads hash) "jrt/HashCode") (not-any? #(str/starts-with? % ".HashCode") (heads hash)))
              (pr-str hash)))))
 
+;; The Ghidra demo's G2 (2026-12-06: Go's "tmp2.ToFront__V undefined (type any has no field or method ToFront__V)", in
+;; generic.util.WindowUtilities' Swing.runLater(modalestDialog::toFront) on a java.awt.Dialog, a class outside the world
+;; whose toFront is java.awt.Window's, in the world): a bound method reference's receiver of an outside type (Go's any)
+;; called the world class's method on the any; now converted to the owner's Go type (jrt.As), as invoke-val's call
+;; (test-outside-receiver). The fixture test/j2g/unit/outmref over the platform's declarations: EventObject.getSource
+;; (in the world) and AWTEvent.getID and AWTEvent's constructor (outside), bound, unbound and constructor references.
+
+(defn- any-receivers
+  "The method calls (.Name x) of a top-level Go form f whose receiver x is a symbol declared ^any in f (a local or
+  parameter), or an inline ((inst J2g_NotNull any) ...): Go's any has no methods, so each is a compile error."
+  [f]
+  (let [nodes (tree-seq coll? seq f)
+        anys (set (for [x nodes :when (and (symbol? x) (= 'any (:tag (meta x))))] x))
+        notnull-any? (fn [r] (and (seq? r) (= (list 'inst 'jrt/J2g_NotNull 'any) (first r))))]
+    (for [x nodes
+          :when (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".")
+                     (not (str/starts-with? (name (first x)) ".-"))
+                     (let [r (second x)] (or (and (symbol? r) (contains? anys r)) (notnull-any? r))))]
+      x)))
+
+(defn test-outside-method-ref []
+  (when-let [srcs (outside-sources)]
+    (let [e (edge/read-edge "jdk/edge.edn")
+          d (outside/declared (:classes e) srcs)
+          world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                  (w/load-world [{:root "test/j2g/unit/outmref" :tree true}
+                                 {:files ["jdk/forms/java/util/EventObject.ae"]}]
+                                :variant-files []))
+          scan (jrt/scan "go/arbace/jrt")
+          jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+          own (set (keys @(:compile-set world)))
+          mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+               (assoc mw :subclass-index (m/make-subclass-index mw)))
+          forms (w/with-world world
+                  (binding [m/*w* mw env/*declared* d
+                            code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                            decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                    (try (doall (decls/class-forms "q/Refs")) (catch Throwable t [(str "threw: " t)]))))
+          fn-of (fn [part] (some #(when (and (seq? %) (= 'go/func (first %)) (str/includes? (str (second %)) part)) %) forms))
+          calls (fn [f mname] (for [x (tree-seq coll? seq f)
+                                   :when (and (seq? x) (symbol? (first x)) (= (str "." mname) (name (first x))))]
+                               x))
+          as? (fn [r] (and (seq? r) (seq? (first r)) (= 'inst (first (first r))) (= "As" (name (second (first r))))))
+          missing? (fn [f] (some #(and (string? %) (str/includes? % "java.awt.AWTEvent is outside the closed world"))
+                                 (tree-seq coll? seq f)))
+          bound (fn-of "_Bound_") own-f (fn-of "_BoundOwn_") bout (fn-of "_BoundOutside_")
+          unb (fn-of "_Unbound_") uout (fn-of "_UnboundOutside_") cout (fn-of "_CtorOutside_")]
+      (when (System/getenv "J2G_UNIT_SHOW") (run! prn forms))
+      (check "outside method ref: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+      (check "outside method ref: no method call on a receiver of Go's any (a local, a parameter, J2g_NotNull's any) in the class's forms"
+             (and (every? seq [bound own-f bout unb uout cout]) (empty? (mapcat any-receivers forms)))
+             (pr-str (mapcat any-receivers forms)))
+      (check "outside method ref: awtEvent::getSource converts the receiver to EventObject's Go type (jrt.As) in the adapter"
+             (and bound (seq (calls bound "GetSource__O")) (every? #(as? (second %)) (calls bound "GetSource__O")))
+             (pr-str bound))
+      (check "outside method ref: control: eventObject::getSource calls on the receiver itself, no conversion"
+             (and own-f (seq (calls own-f "GetSource__O")) (not-any? #(as? (second %)) (calls own-f "GetSource__O")))
+             (pr-str own-f))
+      (check "outside method ref: AWTEvent::getSource (the interface's parameter an AWTEvent) converts it (jrt.As)"
+             (and unb (seq (calls unb "GetSource__O")) (every? #(as? (second %)) (calls unb "GetSource__O")))
+             (pr-str unb))
+      (check "outside method ref: awtEvent::getID, AWTEvent::getID and AWTEvent::new (the outside class's own) are J2g_Missing, no call"
+             (and (every? missing? [bout uout cout])
+                  (empty? (mapcat #(calls % "GetID__I") [bout uout cout])))
+             (pr-str [bout uout cout])))))
+
 ;; jrt-gaps-1202 (the Ghidra demo's sleighcompile, 2026-12-02: its run stopped at "j2g: jrt lacks java.lang.System.getenv()"):
 ;; the fixture test/j2g/unit/jrtgaps, the calls of jrt's hand-written classes that program made and jrt lacked, each now
 ;; jrt's method or j2g's support function, none J2g_Missing: System.getenv() J2g_SystemGetenv (out.ae's, over HashMap and Collections,
@@ -2761,6 +2827,7 @@
   (test-cut-iface)
   (test-jrt-gaps)
   (test-outside-receiver)
+  (test-outside-method-ref)
   (test-alloc)
   (test-unnamed-package)
   (test-inherited-static-accessor)

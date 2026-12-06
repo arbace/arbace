@@ -33751,3 +33751,65 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
 - G4: SleighProgramCompiler.java read alone with the Emulation module's javac options now gives `(if-instance
   [^VarnodeSymbol nil_ exists] nil_ ...)`, the only change, every form readable. A scan of G4's `forms.all` (18,134 `.ae`
   files, 66,016 forms, read as `read-forms` does) finds this file the only one the reader rejects.
+
+## 2026-12-06: j2g: a bound method reference's receiver of an outside class calls a world method through jrt.As
+
+- G2's whole-program build (Ghidra's tests; n2-1205 at 9d617106c; log kept in `.tmp/keep/g2-r2-1206/build-go.log`, 13 min 44 s,
+  peak 16.3 GB) stopped at Go's compile of package jp_2 with one error:
+  `jp_2/J_generic_util_WindowUtilities.ae:258:121: tmp2.ToFront__V undefined (type any has no field or method ToFront__V)`.
+  - The source is Ghidra 12.2's `Framework/Generic/src/main/java/generic/util/WindowUtilities.java`, line 571:
+    `Swing.runLater(modalestDialog::toFront);`, where `modalestDialog` is a `java.awt.Dialog`.
+  - Dialog is outside the world (not in A32's subset, `test/java/project/jdk-extra/java-desktop-classes.txt`; declared by
+    the platform), so its Go type is `any`. `toFront` is declared by java.awt.Window, which is in the subset, and the
+    method handle names the declaring class (the analyzer's `ref-owner`), so `missing-reason` found nothing missing.
+  - `code/method-ref-val` hoisted the null-checked receiver into an `^any` temporary, and its adapter called
+    `(.ToFront__V tmp2)` on it. This is the bound-reference form of the call fixed in `invoke-val` on 2026-12-05
+    (9aa3120cd).
+- Fix (`code/method-ref-val`, `:bound`): when the receiver's static type is outside the world and the owner is a world
+  class other than Object, the adapter converts the receiver to the owner's Go type (`coerce`: `jrt.As`, unchecked; the
+  value is J2g_Missing's, which throws first). Object's methods on such a receiver stay jrt's helpers.
+- The other shapes, checked with the fixture below:
+  - Unbound `Outside::m` with a world owner: already converted. `convert-ref-or-prim` coerces the interface's parameter
+    to the owner's type.
+  - A method of the outside class itself (`awtEvent::getID`, `AWTEvent::getID`), a constructor reference `Outside::new`,
+    a static `Outside::m`: already `missing-reason`'s missing part (`class-missing` of the owner). The value is
+    `J2g_Missing`, which throws when the reference is evaluated.
+  - `super::m` and the references javac turns into lambdas (variable arity, a protected method of another package): the
+    analyzer makes them lambdas, so their calls go through `invoke-val`, fixed by 9aa3120cd.
+  - Considered and dropped: giving `:method-ref`'s `missing-reason` `invoke`'s member checks (jrt's hand-written class
+    lacking the method). `m/hw-method-exists?` answers no for some methods that jrt has on an interface type (Number's
+    `intValue`, `Number_I`, when Number is hand-written). Working references such as `Number::intValue` could then turn
+    into J2g_Missing. No G2 site needs the check.
+- Test: `test-outside-method-ref` in `test/j2g/unit.ae`, with the fixture `test/j2g/unit/outmref` (package q: the
+  interfaces Get, Take, Make, a subclass of EventObject, and Refs). It covers bound, unbound and constructor references on
+  java.awt.AWTEvent (outside), to EventObject.getSource (world) and to AWTEvent's own getID and constructor. Six checks:
+  - the fixture analyzes;
+  - no top-level form calls a method on an `^any` local or parameter, or on `((inst jrt/J2g_NotNull any) ...)`;
+  - `awtEvent::getSource`'s adapter calls on `((inst jrt/As jrt/EventObject_I) tmp1)`;
+  - control: `eventObject::getSource` calls on the receiver itself;
+  - `AWTEvent::getSource` converts its parameter;
+  - the outside class's own methods and its constructor are J2g_Missing, and none is called.
+  Negative control: with HEAD's code.ae the second and third checks fail.
+- `bin/j2g-unit` on n2-1205's executable: 428 pass. The 7 failures (`type annotations`, six `invokers`) are the known ones.
+- A light static scan of G2's kept j2g output (`.tmp/night/junitg2-2/j2g/gen/go` in n2-1205: 11,003 files, 684 MB, no Go
+  build; the script is kept in the worktree's `.tmp/scan/anyscan.py`, and was checked on a synthetic file with one site of
+  each shape). It counts method calls `(.M x)` whose receiver has Go type `any`, before the fix:
+  - an `^any` local or parameter of the same top-level form: 1 (this site);
+  - a field read `(.-F t)` of a struct field declared `^any`: 0;
+  - an inline `((inst jrt/J2g_NotNull any) ...)`: 0;
+  - a call result of a function or method returning `any`: 0;
+  - a field read `(.-F x)` on an `^any` local: 0.
+  The kept output was not translated again: that j2g run is heavy. The fixture shows the shape fixed.
+  The failing package was not compiled alone: the build's printed module (`work/`) was not kept, and printing it again is
+  that 16 GB build.
+- G4 (no j2g output yet): `target/arbace-go/programs/analyzeg4/java-project/forms.all` in n2-1205 holds 3,130 method
+  references. A scan resolves each qualifying class by the file's imports, package and java.lang. It counts the class as in
+  the world when it has forms there, in `jdk/forms`, in the subset's list or in jrt's manifest. Three references name a
+  class outside the world, all bound, and none is unbound, static or a constructor reference:
+  - `java.awt.Dialog/.toFront`: the same WindowUtilities site, Window's method, fixed here;
+  - `javax.swing.DefaultListModel/.get` in TextComponentAutocompleter: DefaultListModel's own method, so J2g_Missing;
+  - `org.phidias.compile.BundleJavaManager/.addBundleWiring` in GhidraSourceBundle: its own class's method, so
+    J2g_Missing.
+  446 qualifiers the scan cannot resolve are nested classes of other program classes (`Methods$Inv` 333, `Methods$MthDesc`
+  84, ...), java.base's `BigInteger` and `Map$Entry`, and type names it cannot place. None names java.desktop.
+- This change moves `gate_key` (6d55244b to a47036f1).
