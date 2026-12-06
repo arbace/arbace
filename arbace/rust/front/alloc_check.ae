@@ -304,7 +304,9 @@
         std (assoc (cc/with-core-kinds (cond-> (collect/load-std std-file) deps (cc/with-core-kinds (:names deps))) (:names index)) :mods names)
         std (cond-> std deps (cc/with-native-std (:native deps)))
         si (cond-> (without-crate si-full crate) deps (cc/with-native-iface (:native deps)))
-        si (if-let [inc (when (= "std" crate) (incoherent-impls cache-dir))] (cc/with-native-iface si inc) si)]
+        si (if-let [inc (when (= "std" crate) (incoherent-impls cache-dir))] (cc/with-native-iface si inc) si)
+        ;; (queue 600i: core's vendored files' own index, the index leaves them out; read once, for a vendored module's run)
+        vidx (when (= "core" crate) (delay (binding [cc/*crate* crate] (cc/crate-index (filter :vendored mods)))))]
     {:std-file std-file :std std :si si :helper (crate-facts si-full crate)
      ;; C4 (2026-11-22): core's vendored portable-simd modules' own macro_rules! beside the index's (non-vendored) ones, nearest
      ;; first as macros-for picks them (vendor.rs' from_transmute! for vendor/x86.rs: core_simd::vendor::x86 unexpanded before,
@@ -319,8 +321,14 @@
      ;; take ops.rs's private `use crate::simd::{Select, Simd, SimdElement, ..}` and `use core::ops::{Add, ..}` through their
      ;; root `use super::*`, and their 40 impls (`BitAndAssign<U> for Simd<T, N>`, `Add<Simd<T, N>> for &Simd<T, N>`) are
      ;; written; without them std-iface-native lacked the impls and Mask::to_array's `bytes &= ..` had no callee
+     ;; (queue 600i: and its macros with the vendored files' own, as core-check's vtable (600g's slice 34g): stdarch's core_arch
+     ;; modules expanded (`types!`, `simd_insert!`, `static_assert_uimm_bits!`), not "expand: no macro .." with no facts, so the
+     ;; native interface writes core::arch's types, their impls and the intrinsics with their safety, which the helper's
+     ;; interface leaves out)
+     :vtable (when (= "core" crate)
+               (delay (merge-with into (:macros index) (:macros @vidx))))
      :vnames (when (= "core" crate)
-               (delay (let [vidx (binding [cc/*crate* crate] (cc/crate-index (filter :vendored mods)))]
+               (delay (let [vidx @vidx]
                         (cc/with-core-names base
                                             (merge-with (fn [a b] (cond-> (-> a (update :children into (:children b)) (update :reexports (fnil into []) (:reexports b)))
                                                                     (:globs b) (update :globs (fnil into []) (:globs b))))
@@ -329,7 +337,7 @@
 (defn pass
   "The interface pass over MODS (in order) for ROUNDS rounds: the native facts {:fns :adts :traits :impls :consts :aliases
   :alias-generics}; each module's stages printed"
-  [crate lib-dir {:keys [std-file std si table names index vnames]} mods all-mod-paths rounds]
+  [crate lib-dir {:keys [std-file std si table names index vnames vtable]} mods all-mod-paths rounds]
   (let [native (atom {}) names0 names]
     (binding [cc/*crate* crate]
       (dotimes [r rounds]
@@ -348,7 +356,7 @@
                   seen (if (zero? r) @native (merge-with merge (without-modules prev all-mod-paths [(:path m)]) @native))
                   {stages :stages nat :native}
                   (binding [cc/*collect-only* true]
-                    (cc/run-module m table (cc/with-native-names (if (and vnames (:vendored m)) @vnames names) seen) std-file
+                    (cc/run-module m (if (and vtable (:vendored m)) @vtable table) (cc/with-native-names (if (and vnames (:vendored m)) @vnames names) seen) std-file
                                    ;; queue 542 (round 10): a dependency's later round, std's module children (std-path-def's) the
                                    ;; round's names: the round before's macro-made structs taken through the index's re-exports and
                                    ;; globs again, this module's own too (libc's unix/mod.rs `pthread_mutex_lock(lock: *mut
