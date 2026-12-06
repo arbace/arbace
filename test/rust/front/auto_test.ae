@@ -3,7 +3,9 @@
   600's task file, \"host review of 600e-76 auto traits\"): each parameter type of test/rust/front/auto1.rs's `goals` asked of
   Send, Sync, Unpin or UnwindSafe, against rustc 1.99.1's answer: `&mut T: Send` by T (core has no `Send for &mut T`), the
   coinductive cycle through an impl's where clauses (Node through Unique's, ANode through Arc's `T: Send + Sync`, Bad's Rc
-  refusing), the crate's own negative and positive impls, and the review's agreements as controls. `bin/rust-front auto-test`."
+  refusing), the crate's own negative and positive impls, and the review's agreements as controls; then (the host's second
+  review) the built MIR's coercion of a mutable raw pointer made const: `*mut dyn Dy` to `*const dyn Dy` Unsize, as rustc's
+  `-Zdump-mir=built` writes it, `*mut [u8]` and `*mut u8` MutToConstPointer. `bin/rust-front auto-test`."
   (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc]))
 
 (def ^:private send-t "core::marker::Send")
@@ -46,8 +48,13 @@
 (defn -main [front-dir]
   (let [bad (atom 0)
         check (fn [what ok] (println (if ok "ok  " "FAIL") what) (when-not ok (swap! bad inc)))]
-    (bc/with-program front-dir "auto1"
-      (fn [_ _]
+    (bc/build-program front-dir "auto1"
+      (fn [bodies]
+        (let [by (into {} (for [[nm b] bodies] [nm b]))
+              cast-of (fn [nm] (some #(when (and (seq? %) (= 'cast (first %))) (second %)) (tree-seq coll? seq (:blocks (get by nm)))))]
+          (doseq [[nm want] [["m2c" "PointerCoercion(Unsize, Implicit)"] ["m2c_slice" "PointerCoercion(MutToConstPointer, Implicit)"]
+                             ["m2c_sized" "PointerCoercion(MutToConstPointer, Implicit)"]]]
+            (check (str nm "'s coercion: " (pr-str (cast-of nm)) " (rustc's built MIR: " want ")") (= want (cast-of nm)))))
         (let [g (some #(when (and (= "Fn" (:kind %)) (= "goals" (str (second (:data %))))) %) (c/defs))
               ins (vec (:inputs (c/fndef-sig (:id g))))]
           (check (str "goals' " (count ins) " parameters") (= 23 (count ins)))

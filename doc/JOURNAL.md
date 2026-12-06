@@ -28772,3 +28772,22 @@ boxfmt body, re-rooted):
 
 Expected export changes: possible in library bodies whose selection asks an auto trait of a `&mut` type, of a type recursive
 through an impl, or of a type behind a pattern type. The export at slice 31's head shows which.
+
+## 2026-12-06 — Rust: `*mut dyn Tr` to `*const dyn Tr` is Unsize (the host's second review, queue 600k, VM)
+
+The host's second review (queue commit 8749f18c9) found that build.ae wrote `*mut dyn Tr` made `*const dyn Tr` as
+`PointerCoercion(MutToConstPointer)`. rustc writes `PointerCoercion(Unsize, Implicit)`: the host probed the pinned rustc's
+`-Zdump-mir=built` on `fn m2c(p: *mut dyn Tr) -> *const dyn Tr { p }`. rustc's coercion tries coerce_unsized before
+coerce_unsafe_ptr, and `*mut T: CoerceUnsized<*const U>` applies with `dyn Tr: Unsize<dyn Tr>`. A slice or str pointee has no Unsize
+to itself, and neither has a sized one, so those stay MutToConstPointer. The cause was 600c-3's rule in apply-adjustment
+(arbace/rust/front/build.ae, shared), which gave MutToConstPointer for any equal pointees. The rule now excludes a trait-object
+pointee, which takes typeck's Pointer adjustment as Unsize.
+
+Unit case: test/rust/front/auto1.rs gains m2c, m2c_slice and m2c_sized, and auto_test.ae checks their built MIR's coercion
+against rustc's (`bin/rust-front auto-test`): 33 of 33 pass. Before the fix, m2c gave MutToConstPointer (.tmp/q600k/auto-m2c-before.log).
+
+Expected export changes: none in slice 30's snapshot (.tmp/shared/s30-lib-unit-exports). CleanupPostBorrowck writes
+MutToConstPointer as PtrToPtr, so a body with this coercion would hold a PtrToPtr cast to `*const dyn`, and no exported body has one.
+The snapshot's only `*const dyn` casts and locals are Unique's field reads in alloc's Box downcasts and std's resume_unwind
+RewrapBox::get, and core's `downcast_unchecked_ref`, `self as *const dyn Any`, which is already `PointerCoercion(Unsize, AsCast)`. The six
+samples' sources hold no such pointer either. A later export with this coercion takes Unsize, as rustc does.
