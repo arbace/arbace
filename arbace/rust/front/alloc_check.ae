@@ -258,6 +258,22 @@
         {:impls imps
          :fns (into {} (for [[_ m] imps [_ _ fp] (:items m) :let [fm (get (:fns nat) fp)] :when fm] [fp fm]))}))))
 
+;; queue 600i: core::arch's facts from core's whole pass, which the helper's std-iface leaves out
+(defn- core-arch-native
+  "The facts of core::arch (paths under core::core_arch::: stdarch's types, their impls, the intrinsics with their safety) in
+  core's whole pass's native map, LIB_CORE_NATIVE, else LIB_CORE_CACHE's core-whole-iface.edn.native.edn (`alloc-check --crate
+  core --pass`'s, which writes them since its vendored modules expand: 215a7a096), {:fns :adts :traits :impls :consts}; nil
+  without the file. The helper's interface has none of them, so an export (hashbrown's sse2 Group) took __m128i as not Copy and
+  the intrinsics' signatures from the sibling exports' locals (export-sigs) as safe"
+  []
+  (let [f (or (System/getenv "LIB_CORE_NATIVE")
+              (some-> (System/getenv "LIB_CORE_CACHE") (str "/core-whole-iface.edn.native.edn")))]
+    (when (and f (.exists (File. ^String f)))
+      (let [n (read-string (slurp f))
+            arch? (fn [[p _]] (str/starts-with? (str p) "core::core_arch::"))
+            a (into {} (for [k [:fns :adts :traits :impls :consts]] [k (into {} (filter arch? (get n k)))]))]
+        (when (some seq (vals a)) a)))))
+
 ;; queue 600g: the sibling exports' signatures (core's x86 intrinsics, which the helper's std-iface leaves out with core::arch)
 (defn- export-sigs
   "The signatures of the non-generic functions the exports LIB_EXPORT_SIGS names hold (`:`-separated native-CRATE-items.edn
@@ -466,6 +482,11 @@
                        :std (assoc (cc/with-native-std (cc/with-core-kinds (cc/with-core-kinds (collect/load-std std-file) (:names deps)) (:names index)) (:native deps)) :mods names)
                        :si (cc/with-native-iface si-full (:native deps))})
                     (crate-setup crate front cache mods lib))
+            ;; (queue 600i: core::arch's facts from core's whole pass where the interface has none, as core-check's exports
+            ;; take them from its own pass: hashbrown's sse2 Group copies its __m128i, calls _mm_load_si128 as unsafe)
+            setup (if-let [a (core-arch-native)]
+                    (-> setup (update :si cc/with-native-iface a) (update :std cc/with-native-std a))
+                    setup)
             mod-paths (map :path mods)
             by-path (into {} (for [m mods] [(:path m) m]))
             nf (File. (str cache "/native-iface-nodebug.edn"))   ; queue 462: the pass without debug assertions
