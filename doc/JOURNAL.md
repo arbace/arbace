@@ -28817,3 +28817,22 @@ with its boxed-{impl#25}-fmt export): unwind N 0, every fact N/N (callees 566/56
 N 0, every fact N/N (callees 647/647, locs 652/652, vtables 15/15); vectors' io::Write::write_all (plan only) still equal-o0, its
 WRITE_ALL_EOF now compared by value against alloc101/alloc98: the value fix turned no equal into a differ. Logs .tmp/q600e/p76/
 {unwind,panics}-e.out, vectors-w.out.
+
+## 2026-12-06 — Rust C2: the host's reviews, later items (queue 600e, VM)
+
+After the entry above, on 600e-82 (local, on 600-s31-all 141fbc10e):
+- b93fc9c9b (batch B, 2 (a)): own-vtable-methods leaves out a method whose clauses on Self imply Sized (generics_require_sized_self's
+  elaboration; the host's vt2.rs `fn dup(&self) -> Self where Self: Clone`). Its (b) Vacant entries and (c) final methods not done: no
+  sample has either.
+- 642372ae7 (batch F, queue 08e3f9870, 1): the drop shim runs make_shim's simplify_duplicate_switch_targets (an enum's ladder
+  `[0: bb3, 2: bb6, otherwise: bb1]` without `1: bb1`); pack_compare_test.
+- 0df10992d (batch F, 7): build's needs-drop? and copy? of a local closure absent from *closure-tys* (another body's closure revealed
+  through an opaque) were false and true, silently. Now it needs drop (recorded in *needs-drop-unknown* as `[:closure TEXT]`) and is no
+  Copy: both fail closed, and together, since a closure judged Copy that needs drop would be dropped twice once copied out.
+  pack_compare_test: the unknown closure and three controls.
+- Batch F's 5 (the glue worklist's projections) was already b369f489e (glue-drop-tys normalizes before drop-glue-info), its 6
+  (vtable glue, batch B 3) ca7df7a86. Its fail-closed items (an array's open drop, AbortUnwindingCalls under panic=abort,
+  AddMovesForPackedDrops) went to 600l (the coordinator's load balancing).
+Probes in the record configuration (RF11_GOMEMLIMIT=4500MiB, one at a time: the host's memory): at b93fc9c9b unwind N 0 and panics
+N 0, every fact N/N (vtables 5/5, 15/15); at 0df10992d (F1 and F7) unwind N 0
+and panics N 0 again, every fact N/N (callees 566/566 and 647/647, locs 571/571 and 652/652, vtables 5/5 and 15/15).
