@@ -1147,6 +1147,19 @@
 
 (declare res-def)
 
+(defn- anon-const-len?
+  "queue 600c (const-len-text): whether rustc lowers the length X (HIR) as an anonymous constant (ConstKind::Alias in 1.99.1):
+  not a literal, a negated literal, nor a const parameter's path (try_lower_anon_const_lit, lower_anon_const_to_const_arg),
+  each also as a block's lone expression; a macro's `$n:expr` that is a literal a literal (core's `array_impl_default!{32, ..}`),
+  its `($n - 1)` an anonymous constant"
+  [x]
+  (cond (not (map? x)) false
+        (= :lit (:kind x)) false
+        (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x)))) false
+        (and (= :path (:kind x)) (= 1 (count (:segs (:path x)))) (scope-param (:ident (first (:segs (:path x)))))) false
+        (and (= :block (:kind x)) (nil? (seq (:stmts (:block x)))) (:expr (:block x))) (anon-const-len? (:expr (:block x)))
+        :else true))
+
 (defn- const-path-arg?
   "queue 600 (C6): a generic argument written as a type path that names a constant (`Lru<(usize, Mapping), MAPPINGS_CACHE_SIZE>`
   in std's gimli Cache, Lru's generics not known yet in an interface pass's first round): a const argument"
@@ -1388,9 +1401,16 @@
                                                     (some->> (eval-int-expr (:len t)) str (vector :cval)))
                                                   (lower-const-arg (:len t)))]
                                         ;; an unevaluated length in another file: its text there
-                                        (if (and (= :cexpr (first c)) (str/starts-with? (str (second c)) "{const") (:len-span t))
-                                          [:cexpr (or (snippet (:len-span t)) (second c))]
-                                          c))]
+                                        (cond (and (= :cexpr (first c)) (str/starts-with? (str (second c)) "{const") (:len-span t))
+                                              [:cexpr (or (snippet (:len-span t)) (second c))]
+                                              ;; queue 600c (const-len-text): an evaluated length rustc keeps as an anonymous constant (its
+                                              ;; ConstKind::Alias: neither a literal nor a const parameter) names that constant in metadata,
+                                              ;; its parent (the definition being lowered, *scope*'s innermost) and `{constant#N}` path
+                                              ;; (lower's :anon), for the native interface's `(array T "VALUE" "TEXT")` (core_check's
+                                              ;; ty->sty); metadata, so the type's equality is the value's
+                                              (and (= :cval (first c)) (seq (:anon t)) (:def (first *scope*)) (anon-const-len? (:len t)))
+                                              (vary-meta c assoc :anon-of (:def (first *scope*)) :anon-path (vec (:anon t)))
+                                              :else c))]
     :tup [:tuple (mapv lower-ty (:elts t))]
     :never [:never]
     :infer [:err "_"]
