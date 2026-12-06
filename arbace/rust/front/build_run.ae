@@ -1162,10 +1162,14 @@
                             ;; `let topos = V::Mask::first_offset; .. topos(mask)`: its callee resolved from the local's FnDef type, as
                             ;; rustc's codegen does (RemoveZsts makes the operand that constant); taken for a call through a
                             ;; function pointer, it kept no callee, and codegen called nil once the o0 passes made it the constant)
-                            fc (or (when (and (seq? f) (#{'copy 'move} (first f)) (seq? (second f)) (= 2 (count (second f))))
-                                     (let [tyf (:ty (nth (:locals ours) (second (second f)) nil)) tc (:tc (meta tyf))]
+                            ;; (queue 600e: and through a reference to one, `move (*_1)`, a function item's FnPtrShim as Fn or FnMut,
+                            ;; build_call_shim's CallKind::Indirect with Adjustment::Deref)
+                            fc (or (when (and (seq? f) (#{'copy 'move} (first f)) (seq? (second f))
+                                              (every? #(and (seq? %) (= 'deref (first %))) (drop 2 (second f))))
+                                     (let [tyf (:ty (nth (:locals ours) (second (second f)) nil))
+                                           tc (reduce (fn [t _] (when (and (vector? t) (#{:ref :ptr} (first t))) (last t))) (:tc (meta tyf)) (drop 2 (second f)))]
                                        (when (and (vector? tc) (= :fndef (first tc)))
-                                         (with-meta (list 'const (str "<fn item _" (second (second f)) ">") tyf '(zst)) (meta f)))))
+                                         (with-meta (list 'const (str "<fn item _" (second (second f)) ">") (if (= 2 (count (second f))) tyf (with-meta (list 'ty "?") {:tc tc})) '(zst)) (meta f)))))
                                    f)
                             [cal l] (if-let [nat (:native-call facts)]
                                       (nat fc)
@@ -4103,7 +4107,7 @@
                                                (count (distinct (map #(take 2 %) rec-targets))) " calls' constants")))
                     ;; RF12-P6: the record's core bodies the program reaches, built natively where they and their closure can be
                     ;; (queue 600e (C2's drop glue): the plan's run under its bindings, a function of its roots: the record's bodies'
-                    ;; items' (core-plan) and the native drop shims' callees (glue-plan, below))
+                    ;; items' (core-plan) and the later rounds' roots (rounds, below))
                     plan-run (fn [plan-roots]
                                (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                          *drop-glue-ok?* (drop-glue-ok-fn n rec-bodies)
@@ -4230,80 +4234,138 @@
                                                   :sym (when (string? (:symbol x)) (:symbol x))})))]
                                    (doseq [x (concat (:ext-items facts) (:rec-items facts)) :when (glue-item? x)] (.add queue x))
                                    (doseq [i core-insts t (drop-tys (:body i))] (.add queue {:args [t]}))
-                                   (loop []
-                                     (when-let [x (.poll queue)]
-                                       (let [t (#'mono/erase-regions (first (:args x)))]
-                                         (when (.add seen t)
-                                           ;; (a drop's type: its glue's symbol, mono's, when it needs drop; a type that needs none has no glue)
-                                           (let [x (if (:symbol x) (assoc x :args [t])
-                                                       (let [gi (try (mono/drop-glue-info n t) (catch Throwable _ nil))]
-                                                         (when (:needs-drop gi) {:args [t] :symbol (:symbol gi)})))
-                                                 g (when x (try (one x) (catch Throwable _ nil)))]
-                                             (when g
-                                               (.add out g)
-                                               (doseq [t2 (drop-tys (:body g))] (.add queue {:args [t2]}))))))
-                                       (recur)))
-                                   (vec out)))
-                    ;; queue 600e (C2's drop glue, its cascade): the functions the native drop shims call (each type's Drop impl:
-                    ;; Box<dyn Any + Send>'s, whose instance at a trait object no record's call form names, and below it Layout::
-                    ;; for_value_raw, Unique::as_ptr..), closed natively as the plan closes a root's: the roots of a second plan
-                    ;; run, each by the record's body of its symbol (mono/fn-ptr-symbol), the first plan's taken left out
-                    glue-plan (when (or (seq glue-shims) (seq core-insts))
-                                (let [by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
-                                      roots (vec (for [g glue-shims blk (:blocks (:body g)) :let [ft (call-of (:term blk))] :when ft
-                                                       :let [sym (try (mono/fn-ptr-symbol n ft) (catch Throwable _ nil))
-                                                             rec (get by-sym sym)
-                                                             [cd cargs] (or (try (mono/resolve-call n (second ft) (vec (nth ft 2))) (catch Throwable _ nil))
-                                                                            [(second ft) (vec (nth ft 2))])]
-                                                       :when (and rec (string? cd) (not (contains? (:taken core-plan) sym)) (.add seen sym))]
-                                                   [rec cd (vec cargs)]))
-                                      ;; (queue 600e (C2): and what the native instances and shims take by reference, as rustc's
-                                      ;; collector collects it (mono/unit-refs, C6 L2's): each method of the vtables their casts make
-                                      ;; (begin_panic's Payload's take_box, get and Display::fmt in `dyn PanicPayload`'s, `<&T as
-                                      ;; Debug>::fmt` in a `dyn Debug`'s, since 600e-63 laid out natively) and each function they reify;
-                                      ;; a shim (a VTableShim, a FnPtrShim) left out, the plan building exported instances alone)
-                                      refs (try (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
-                                                          mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
-                                                          mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
-                                                          build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
-                                                  (mono/unit-refs n (map :body (concat core-insts glue-shims))))
-                                                (catch Throwable _ nil))
-                                      roots (into roots (for [[d args sym shim] refs :let [rec (get by-sym sym)]
-                                                              :when (and rec (nil? shim) (string? d) (not (contains? (:taken core-plan) sym)) (.add seen sym))]
-                                                          [rec d (vec args)]))]
-                                  (when (seq roots) (plan-run roots))))
-                    core-insts (vals (into {} (for [i (concat core-insts (vals (:taken glue-plan)) (:extra glue-plan))] [[(:def i) (:args i)] i])))
-                    ;; queue 600e (C2, shims): the shims the native bodies name, as rustc's collector collects them: the calls that
-                    ;; resolve to one (mono/unit-callees: a function item's FnPtrShim, a Fn or FnMut closure's ClosureOnceShim, a
-                    ;; CloneShim) and the references (mono/unit-refs: a `Box<dyn FnOnce>` vtable's VTableShim, a closure reified as a
-                    ;; pointer's ClosureOnceShim), each built as make_shim does (C6's mono/fnptr-shim-instance, closure-shim-instance,
-                    ;; clone-shim-instance), judged against the record's shim of its symbol (pack-compare) and taken when equal, else the
-                    ;; record's with the difference named (`record-kept NAME (KIND ..)`): unwind's `FnOnce::call_once` x7, panics' x6
-                    shim-items (when (or (seq core-insts) (seq glue-shims))
-                                 (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
-                                           mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
-                                           mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
-                                           build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
-                                   (let [by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
-                                         bs (map :body (concat core-insts glue-shims))
-                                         items (concat (try (mono/unit-callees n bs) (catch Throwable _ nil)) (try (mono/unit-refs n bs) (catch Throwable _ nil)))]
-                                     (vec (for [[d args sym kind] items
-                                                :when (#{"fnptr-shim" "closure-once-shim" "vtable-shim" "clone-shim"} kind)
-                                                :let [rec (get by-sym sym)]
-                                                :when (and rec (str/starts-with? (str (:instance rec)) "Shim(") (.add seen sym))
-                                                :let [b (try (:body (case kind
-                                                                      "fnptr-shim" (mono/fnptr-shim-instance n d args)
-                                                                      "clone-shim" (mono/clone-shim-instance n args)
-                                                                      (mono/closure-shim-instance n kind args)))
-                                                             (catch Throwable e (swap! lines conj (str "record-kept " (:name rec) " (the " kind ": " (why e) ")")) nil))
-                                                      k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))
-                                                      ok (cond (nil? b) false
-                                                               (pack-equal? (first k))
-                                                               (do (swap! lines conj (str "pack-compare-shim " (name (first k)) " " kind " " (:name rec) " " (pr-str args))) true)
-                                                               :else
-                                                               (do (swap! lines conj (str "record-kept " (:name rec) " (" kind " " (pr-str args) " differs from the record's shim: " (second k) ")")) false))]
-                                                :when ok]
-                                            {:rec rec :def d :args args :body b :kind kind :sym sym})))))
+                                   (let [drain (fn []
+                                                 (loop []
+                                                   (when-let [x (.poll queue)]
+                                                     (let [t (#'mono/erase-regions (first (:args x)))]
+                                                       (when (.add seen t)
+                                                         ;; (a drop's type: its glue's symbol, mono's, when it needs drop; a type that needs none has no glue)
+                                                         (let [x (if (:symbol x) (assoc x :args [t])
+                                                                     (let [gi (try (mono/drop-glue-info n t) (catch Throwable _ nil))]
+                                                                       (when (:needs-drop gi) {:args [t] :symbol (:symbol gi)})))
+                                                               g (when x (try (one x) (catch Throwable _ nil)))]
+                                                           (when g
+                                                             (.add out g)
+                                                             (doseq [t2 (drop-tys (:body g))] (.add queue {:args [t2]}))))))
+                                                     (recur))))]
+                                     (drain)
+                                     ;; (queue 600e (C2, the closure to its fixpoint): and on for the bodies each later round takes,
+                                     ;; their drops' glue, the types seen kept: the new glue items)
+                                     {:out (vec out)
+                                      :more (fn [bodies]
+                                              (let [n0 (.size out)]
+                                                (doseq [b bodies t (drop-tys b)] (.add queue {:args [t]}))
+                                                (drain)
+                                                (vec (drop n0 out))))})))
+                    glue-more (:more glue-shims)
+                    glue-shims (:out glue-shims)
+                    ;; queue 600e (C2's drop glue, its cascade; C2's shims; the closure to its fixpoint): rounds after the first plan, as rustc's
+                    ;; collector walks every item it collects, until a round adds nothing. A round's new bodies (the first's: the plan's
+                    ;; instances and the drop shims; then the plan's, the call shims' and the drop shims' each round took) give
+                    ;; (a) the roots of a plan run, each by the record's body of its symbol, what is taken left out: the functions the
+                    ;; drop shims call (each type's Drop impl: Box<dyn Any + Send>'s, whose instance at a trait object no record's call
+                    ;; form names, and below it Layout::for_value_raw, Unique::as_ptr..; mono/fn-ptr-symbol), what the bodies take by
+                    ;; reference (mono/unit-refs, C6 L2's: each method of the vtables their casts make, begin_panic's Payload's take_box,
+                    ;; get and Display::fmt in `dyn PanicPayload`'s, then take_box's `<u64 as Any>::type_id` in `dyn Any + Send`'s,
+                    ;; `<&T as Debug>::fmt` in a `dyn Debug`'s, since 600e-63 laid out natively, and each function they reify) and what
+                    ;; a call shim calls (a ClosureOnceShim's closure body: lang_start's closure); (b) the call shims the bodies name,
+                    ;; the calls that resolve to one (mono/unit-callees: a function item's or pointer's FnPtrShim, a Fn or FnMut
+                    ;; closure's ClosureOnceShim, a CloneShim, a VTableShim's own call to the ClosureOnceShim) and the references
+                    ;; (mono/unit-refs: a `Box<dyn Fn>` vtable's VTableShim, a closure reified as a pointer's ClosureOnceShim), each
+                    ;; built as make_shim does (C6's mono/fnptr-shim-instance, closure-shim-instance, clone-shim-instance), judged
+                    ;; against the record's shim of its symbol (pack-compare) and taken when equal, else the record's with the
+                    ;; difference named (`record-kept NAME (KIND ..)`); (c) the glue of their drops (glue-more)
+                    rounds (when (or (seq glue-shims) (seq core-insts))
+                             (binding [mono/*fnptr-shims-of-pointers* true
+                                       ;; (a local closure in a shim's types written as the record writes it: `(closure
+                                       ;; "main::{closure#2}" ..)`, as plan-run's instances take them)
+                                       build/*closure-form* closure-form
+                                       mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
+                                       mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
+                                       mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
+                                       build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
+                               (let [by-sym (into {} (for [r rec-bodies] [(:symbol r) r]))
+                                     ;; (the first plan's roots, the collector's items and the record's, left out: tried once)
+                                     root-seen (java.util.HashSet. ^java.util.Collection (vec (concat (keys (:taken core-plan))
+                                                                                                      (keep :symbol (concat (:ext-items facts) (:rec-items facts))))))
+                                     ;; (the program's bodies as the run's codegen takes them: after the passes, so that a call a
+                                     ;; runtime pass made is among them, ElaborateDrops' `<Box<u64> as Drop>::drop` of a box whose
+                                     ;; contents moved out, which the collector's walk of the built body did not see)
+                                     prog-bodies (vec (for [[_ b] bodies :when b]
+                                                        (or (when-let [st (:stages b)]
+                                                              (let [lp (last (filter #(contains? st %) (map first @(requiring-resolve 'arbace.rust.front.passes/pipeline))))
+                                                                    bk ((requiring-resolve 'arbace.rust.front.passes/body-key) b)
+                                                                    r (get-in st [lp bk])
+                                                                    pre (str bk "::promoted[")]
+                                                                (when (and r (not (:error r)))
+                                                                  (assoc r :promoted-bodies (into {} (for [[kk pb] (get st lp) :when (and (str/starts-with? kk pre) (not (:error pb)))]
+                                                                                                       [(:promoted pb) pb]))))))
+                                                            b)))
+                                     shim-seen (java.util.HashSet.)
+                                     shim-kinds #{"fnptr-shim" "closure-once-shim" "vtable-shim" "clone-shim"}
+                                     ;; (RF_ROUNDS_TRACE=1: each round's roots and drop shims' calls, `debug rounds K ..` lines)
+                                     trace? (System/getenv "RF_ROUNDS_TRACE")
+                                     shim-of (fn [[d args sym kind]]
+                                               (let [rec (get by-sym sym)]
+                                                 (when (and rec (str/starts-with? (str (:instance rec)) "Shim(") (.add shim-seen sym))
+                                                   (let [b (try (:body (case kind
+                                                                         "fnptr-shim" (mono/fnptr-shim-instance n d args)
+                                                                         "clone-shim" (mono/clone-shim-instance n args)
+                                                                         (mono/closure-shim-instance n kind args)))
+                                                                (catch Throwable e (swap! lines conj (str "record-kept " (:name rec) " (the " kind ": " (why e) ")")) nil))
+                                                         k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
+                                                     (cond (nil? b) nil
+                                                           (pack-equal? (first k))
+                                                           (do (swap! lines conj (str "pack-compare-shim " (name (first k)) " " kind " " (:name rec) " " (pr-str args)))
+                                                               {:rec rec :def d :args args :body b :kind kind :sym sym})
+                                                           :else
+                                                           (do (swap! lines conj (str "record-kept " (:name rec) " (" kind " " (pr-str args) " differs from the record's shim: " (second k) ")"))
+                                                               nil))))))]
+                                 (loop [insts (into {} (for [i core-insts] [[(:def i) (:args i)] i]))
+                                        glues [] shims [] plines []
+                                        front (concat core-insts glue-shims)
+                                        k 0]
+                                   (let [;; (the first round also scans the program's own bodies, whose calls and casts name shims
+                                         ;; and vtable methods too: unwind's `Box<dyn Fn(&PanicHookInfo)>` hook's VTableShim, the
+                                         ;; `Box<u32>` as `Box<dyn Any + Send>`'s `<u32 as Any>::type_id`)
+                                         fb (concat (map :body front) (when (zero? k) prog-bodies))
+                                         callees (when (seq fb) (try (mono/unit-callees n fb) (catch Throwable _ nil)))
+                                         refs (when (seq fb) (try (mono/unit-refs n fb) (catch Throwable _ nil)))
+                                         ;; (the items a call shim calls and, in the first round, the program's own calls: unit-callees
+                                         ;; over those bodies alone, the instances' own calls the plan's)
+                                         sb (concat (keep #(when (:kind %) (:body %)) front) (when (zero? k) prog-bodies))
+                                         scallees (when (seq sb) (try (mono/unit-callees n sb) (catch Throwable _ nil)))
+                                         roots (vec (concat
+                                                     (for [g front :when (true? (:shim g)) blk (:blocks (:body g)) :let [ft (call-of (:term blk))] :when ft
+                                                           :let [sym (try (mono/fn-ptr-symbol n ft) (catch Throwable _ nil))
+                                                                 rec (get by-sym sym)
+                                                                 [cd cargs] (or (try (mono/resolve-call n (second ft) (vec (nth ft 2))) (catch Throwable _ nil))
+                                                                                [(second ft) (vec (nth ft 2))])
+                                                                 _ (when trace? (swap! lines conj (str "debug rounds " k " glue call " (pr-str ft) " -> " sym (if rec " (the record's)" " (no record's)"))))]
+                                                           :when (and rec (string? cd) (.add root-seen sym))]
+                                                       [rec cd (vec cargs)])
+                                                     (for [[d args sym shim] (concat refs scallees) :let [rec (get by-sym sym)]
+                                                           :when (and rec (nil? shim) (string? d) (.add root-seen sym))]
+                                                       [rec d (vec args)])))
+                                         _ (when trace? (doseq [[rec d args] roots] (swap! lines conj (str "debug rounds " k " root " (:name rec) " " d (pr-str args)))))
+                                         gp (when (seq roots) (plan-run roots))
+                                         _ (doseq [s (keys (:taken gp))] (.add root-seen s))
+                                         new-insts (vec (vals (into {} (for [i (concat (vals (:taken gp)) (:extra gp)) :let [ik [(:def i) (:args i)]]
+                                                                             :when (not (contains? insts ik))]
+                                                                         [ik i]))))
+                                         new-shims (vec (keep shim-of (filter #(shim-kinds (nth % 3 nil)) (concat callees refs))))
+                                         new-glue (when glue-more (glue-more (map :body (concat new-insts new-shims))))
+                                         front' (concat new-insts new-shims new-glue)
+                                         plines (into plines (:lines gp))
+                                         insts (into insts (for [i new-insts] [[(:def i) (:args i)] i]))
+                                         glues (into glues new-glue) shims (into shims new-shims)]
+                                     ;; (twelve rounds at most: each takes only bodies not taken before, by instance, symbol or type)
+                                     (if (or (empty? front') (>= k 12))
+                                       {:insts (vals insts) :glues glues :shims shims :lines plines}
+                                       (recur insts glues shims plines front' (inc k))))))))
+                    core-insts (or (:insts rounds) core-insts)
+                    glue-shims (into (vec glue-shims) (:glues rounds))
+                    shim-items (vec (:shims rounds))
                     core-f (when (or (seq core-insts) (seq glue-shims))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                        mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
@@ -4316,7 +4378,7 @@
                         (doseq [[h i] core-items] (swap! lines conj (str "debug native " (:def i) " " (:symbol h))))
                         (doseq [x (:ext-items facts)] (swap! lines conj (str "debug ext " (pr-str (dissoc x :args)) " " (pr-str (:args x)))))
                         (doseq [r rec-bodies] (swap! lines conj (str "debug record " (:name r) " " (:symbol r)))))
-                    _ (doseq [l (concat (:lines core-plan) (:lines glue-plan))] (swap! lines conj l))
+                    _ (doseq [l (concat (:lines core-plan) (:lines rounds))] (swap! lines conj l))
                     facts (cond-> facts core-f (-> (update :callees merge (:callees core-f)) (update :fsyms merge (:fsyms core-f))
                                                    (assoc :native-core-syms native-syms)))
                     _ (reset! judged (vec (for [[rn rforms] judge] [rn (mc/judge n bodies facts (mc/record-entries rforms) rforms)])))
