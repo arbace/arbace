@@ -33683,3 +33683,23 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   - 3 `cut names` checks broke when 107f20c7c added the renames of javax.swing.Timer and java.awt.Frame. The test's
     examples are now javax.x namesakes, with a check that a rename comes first (fixed here).
   - `type annotations` and the six `invokers` checks fail with HEAD's j2g as well. Not looked into.
+
+## 2026-12-06: j2g: an anonymous class of a class declared outside the world sets no this$0
+
+- Beans' fourth build (g4-a30-1205 9aa3120cd, base `ed6c40ee`, 1 h 36 min, peak 23.4 GB) stopped at Go's compile of jrt
+  with 4 errors of one kind. Two examples:
+  - `t.F_this_0 undefined (type *Toolkit_DesktopPropertyChangeSupport_1 ...)`;
+  - `t.F_this_1 undefined` in `JTextComponent$AccessibleJTextComponent$2` to `$4`.
+- Cause: all four are constructor stores (`t.F_this_N = this_0`), not reads. The enclosing classes are refused (their
+  superclasses, java.beans.PropertyChangeSupport and JComponent.AccessibleJComponent, are not in the world) but declared
+  by the platform (A8). So the anonymous class's constructor is kept (its descriptor's outer class Go's `any`,
+  `m/member-mdesc?`), while `decls/extra-fields` gives this$N a field only when the outer class is in the world.
+  Reads were already `J2g_Missing` (`code/missing-reason`'s `:this-path`).
+- Fix (`decls`, the constructor): the store under the same condition as the field. The outer instance's null check stays.
+- Test: the cutiface fixture's `r.Panel$Support` (taken out of the world and declared outside it in the test) with an
+  anonymous class. Three checks:
+  - the anonymous class keeps its constructor;
+  - every field its forms name is its struct's;
+  - control: in the world, the struct has this$0 and the constructor sets it.
+  The second check fails with HEAD's j2g.
+- `bin/j2g-unit` on n2's executable: 414 pass. The 7 failures (`type annotations`, six `invokers`) fail with HEAD's j2g too.
