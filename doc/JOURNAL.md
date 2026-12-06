@@ -33703,3 +33703,51 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   - control: in the world, the struct has this$0 and the constructor sets it.
   The second check fails with HEAD's j2g.
 - `bin/j2g-unit` on n2's executable: 414 pass. The 7 failures (`type annotations`, six `invokers`) fail with HEAD's j2g too.
+
+## 2026-12-06: repr/java: Java names that read as nil (G4's SleighProgramCompiler)
+
+- G4's whole-program build (Ghidra's headless analyzer, j2g on n2-1205's build) stopped in `arbace.j2g.world/read-forms`
+  (from `arbace.j2g.meta/tree-class-names`) on `ghidra/pcode/exec/SleighProgramCompiler.ae`: `IllegalArgumentException:
+  Metadata can only be applied to IMetas`. Its Java (Ghidra_12.2_build, `Ghidra/Framework/Emulation/.../SleighProgramCompiler.java`
+  line 196) is `if (!(exists instanceof VarnodeSymbol nil))`; the forms held `(if-instance [^VarnodeSymbol nil exists] ...)`.
+- Cause: `nil` is a legal Java identifier (`true` and `false` are Java literals, so cannot occur; no other Java identifier
+  reads as a literal or breaks the reader as a bare symbol). The converter already renamed locals and parameters so named
+  (`local-sym`: `nil_`) and wrote fields and methods qualified (`member-name`: `C/nil`, javac's `List.nil()`), but not
+  pattern bindings. A probe of every position found more:
+  - record components (`[^int nil]`, unreadable) and a compact constructor's locals (bare `nil`);
+  - an enum switch's label of a constant named nil (bare `nil`, which reads as `case null`: silently wrong);
+  - the rename `nil_` could collide with a local named `nil_` (`{ int nil = 1; int nil_ = 2; }` became
+    `(let [nil_ 1 nil_ 2] ...)`, wrong values);
+  - classes and type variables named nil (`^nil`, `:type-params [nil]`).
+- Fix (repr/java only):
+  - Locals, parameters (methods, constructors, lambdas, catch, for-each, try-with-resources) and pattern bindings
+    (instanceof, record and switch patterns): one function, `convert/local-name`, renames `nil` to `nil_`, or with more
+    underscores when the compilation unit has a variable of that name (`*local-names*`). The names are not API: not in the
+    class files of `-g:none`, a parameter's only with `-parameters`, which nothing here uses. Labels were already keywords.
+  - Record components: `R/nil`, as members already are (`arbace.classes.parse` takes `(name c)`; the analysis binds the
+    compact constructor's locals by the component's symbol, and looks locals up before namespaces, so `(< R/nil 0)` and
+    `(set! R/nil ...)` work unchanged). The printer (`ctor-lines`, `compact-locals`) prints those locals as `nil`.
+  - Enum switch labels: `E/nil`, as the constant's declaration; the analysis takes `(name l)`, and javac compiles
+    `case E.nil` to the same class files as `case nil` (checked by hand, `-g:none`, both forms).
+  - Classes and type variables named nil: refused with a clear error (`readable-type-name`). Their names are the class files'
+    (the class's, Signature's), and arbace.classes and j2g know types by their symbols, so a rename by the converter alone
+    cannot keep them; supporting them would change the consumers (`gate_key`). None occurs in G4's sources or jdk26u's.
+  - Alternatives: a reversible escape of every identifier matching `nil_*` (rejected: it spreads to fields and methods,
+    so to the runtime's names and every consumer); a metadata-carried original name (rejected: tags cannot carry it).
+  - No namespace outside repr/java changed; `bin/arbace-go --gate-key` is 6d55244b before and after.
+- Tests (light, on n2-1205's executable and javac's tool `javac-9ca3867c019561db2d88`, which loads the changed repr/java from
+  the checkout):
+  - new sample `test/repr/java/java/sample/NilNames.java` (a field, a method, a record component with a compact
+    constructor, an enum constant in a switch, a parameter, a lambda parameter, instanceof and record pattern bindings,
+    for-each, try-with-resources and catch variables, a label, a local `nil_` beside `nil`), its expected forms
+    (`bin/repr-java check --update`, baseline unchanged: `baseline.sha256` and the suite-jvm record still match);
+  - `bin/repr-java roundtrip --corpus samples --text --record`: forms, ae, classes, record, text and anew pass for it;
+  - the interpreted level (`test/java/run.ae`, `--load files` and `do`) prints what the JDK's `java` prints;
+  - controls with HEAD's converter and printer: the sample's read writes an unreadable file, `run.ae` exits 126
+    (load-failed), the round trip stops in the printer's read;
+  - `parse-check` and `front-check` on samples pass; `attr-check` and `nojavac-check` on samples fail with HEAD's code too,
+    without the new sample (4 declines and fallbacks against the known 3, one `:names/type-tree` difference in TypeAnns):
+    not from this change, not looked into.
+- G4: SleighProgramCompiler.java read alone with the Emulation module's javac options now gives `(if-instance
+  [^VarnodeSymbol nil_ exists] nil_ ...)`, the only change, every form readable. A scan of G4's `forms.all` (18,134 `.ae`
+  files, 66,016 forms, read as `read-forms` does) finds this file the only one the reader rejects.

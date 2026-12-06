@@ -385,7 +385,13 @@ place Java allows annotations:
 - **Names that are not symbols.** A member of class `C` may be declared by the qualified symbol
   `C/name`, which names the member `name`: `(method ^:public ^:static List/nil ...)` declares
   javac's `List.nil()`, since a bare `nil` reads as the literal. Calls are written as usual,
-  `(List/nil)`. (Locals so named are renamed, `nil_`.)
+  `(List/nil)`. A record component so named is `R/nil` too (`(defclass ^:record R [^int R/nil])`),
+  and so is the local of a compact constructor that it is (`(< R/nil 0)`, `(set! R/nil ...)`); an
+  enum constant so named is `E/nil` in an enum switch's label as in its `constants` (the label's
+  class is not read). Locals, parameters and pattern bindings so named are renamed by repr/java,
+  `nil_`, or with more underscores when the compilation unit has a variable of that name, so the
+  printed Java still compiles; their names are not in the class files. A class or type variable
+  named `nil` has no Java forms: repr/java refuses it (2026-12-06, doc/JOURNAL.md).
 
 ### 4.7 Constructors and initializers
 
