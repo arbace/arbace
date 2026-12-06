@@ -8,7 +8,7 @@
   (:require [arbace.rust.front.build-run :as br] [arbace.rust.front.passes :as passes] [arbace.rust.front.mono :as mono]
             [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.resolve :as resolve]
             [arbace.rust.back.codegen :as cg] [arbace.rust.back.check :as chk] [arbace.rust.front.lib-unit :as lu]
-            [arbace.rust.front.core-check :as cc]))
+            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build]))
 
 ;; C1's drop glue (doc/rust/FRONTEND-SURVEY.md, "C1's drop glue"): codegen's drop terminators as rustc writes them, each body's
 ;; LLVM forms against std's IR's (the pinned build, test/rust/runtime/ir.sha256), after RF3's normalizer
@@ -1090,5 +1090,23 @@
       (check "600e (F1) control: a switch without such a target unchanged"
              (:term (first (:blocks (passes/dedup-switch-targets (sw [[0 3] [2 6]])))))
              (list 'switch '(copy (place 2)) [[0 3] [2 6]] 1)))
+;; queue 600e (the host's review batch F, 7): a local closure absent from *closure-tys* (another body's, revealed through an
+    ;; opaque) needs drop and is no Copy, recorded in *needs-drop-unknown* as an unknown std ADT is; a known one by its upvars
+    (let [cl [:closure "{closure@src/main.rs:3:13: 3:20}" {:inputs [] :output [:tuple []]}]
+          copy? @#'build/copy?]
+      (check "600e (F7): a closure of unknown upvars needs drop, recorded"
+             (binding [build/*closure-tys* {} build/*needs-drop-unknown* (atom [])]
+               [(build/needs-drop? cl) (copy? cl) @build/*needs-drop-unknown*])
+             [true false [[:closure "{closure@src/main.rs:3:13: 3:20}"]]])
+      (check "600e (F7) control: a closure known to capture nothing is Copy, no drop"
+             (binding [build/*closure-tys* {"{closure@src/main.rs:3:13: 3:20}" []}] [(build/needs-drop? cl) (copy? cl)])
+             [false true])
+      (check "600e (F7) control: a closure known to capture an i32 is Copy, no drop"
+             (binding [build/*closure-tys* {"{closure@src/main.rs:3:13: 3:20}" [[:int "i32"]]}] [(build/needs-drop? cl) (copy? cl)])
+             [false true])
+      (check "600e (F7) control: a library closure by its data's upvars"
+             (binding [build/*closure-tys* {}]
+               (build/needs-drop? [:closure "std::thread::lifecycle::spawn_unchecked::{closure#1}" [:fnsig [] [:tuple []]] [] [:upvars [:int "i32"]] :fn-once]))
+             false))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))
