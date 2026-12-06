@@ -313,12 +313,23 @@
               (merge-with into (:macros index)
                           (binding [cc/*crate* crate] (cc/macro-table (filter #(and (:vendored %) (re-find #"/portable-simd/" (str (:file %)))) mods))))
               (:macros index))
-     :names names :index (:names index)}))
+     :names names :index (:names index)
+     ;; queue 600i (vectors' C2, the record configuration): a vendored module's names with the vendored files' own too (the
+     ;; index leaves them out), as core-check's vnames (600c's 29f63e027, slice 38c): core_simd's ops/assign.rs and ops/deref.rs
+     ;; take ops.rs's private `use crate::simd::{Select, Simd, SimdElement, ..}` and `use core::ops::{Add, ..}` through their
+     ;; root `use super::*`, and their 40 impls (`BitAndAssign<U> for Simd<T, N>`, `Add<Simd<T, N>> for &Simd<T, N>`) are
+     ;; written; without them std-iface-native lacked the impls and Mask::to_array's `bytes &= ..` had no callee
+     :vnames (when (= "core" crate)
+               (delay (let [vidx (binding [cc/*crate* crate] (cc/crate-index (filter :vendored mods)))]
+                        (cc/with-core-names base
+                                            (merge-with (fn [a b] (cond-> (-> a (update :children into (:children b)) (update :reexports (fnil into []) (:reexports b)))
+                                                                    (:globs b) (update :globs (fnil into []) (:globs b))))
+                                                        (:names index) (:names vidx))))))}))
 
 (defn pass
   "The interface pass over MODS (in order) for ROUNDS rounds: the native facts {:fns :adts :traits :impls :consts :aliases
   :alias-generics}; each module's stages printed"
-  [crate lib-dir {:keys [std-file std si table names index]} mods all-mod-paths rounds]
+  [crate lib-dir {:keys [std-file std si table names index vnames]} mods all-mod-paths rounds]
   (let [native (atom {}) names0 names]
     (binding [cc/*crate* crate]
       (dotimes [r rounds]
@@ -337,7 +348,7 @@
                   seen (if (zero? r) @native (merge-with merge (without-modules prev all-mod-paths [(:path m)]) @native))
                   {stages :stages nat :native}
                   (binding [cc/*collect-only* true]
-                    (cc/run-module m table (cc/with-native-names names seen) std-file
+                    (cc/run-module m table (cc/with-native-names (if (and vnames (:vendored m)) @vnames names) seen) std-file
                                    ;; queue 542 (round 10): a dependency's later round, std's module children (std-path-def's) the
                                    ;; round's names: the round before's macro-made structs taken through the index's re-exports and
                                    ;; globs again, this module's own too (libc's unix/mod.rs `pthread_mutex_lock(lock: *mut
