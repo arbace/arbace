@@ -3210,6 +3210,53 @@
     (if-let [[x y] (first (remove (fn [[x y]] (= x y)) (map vector a b)))] (first-diff x y) [a b])
     [a b]))
 
+;; queue 600e (the host's review batch C, 1): a whole constant (a named library constant whose value holds pointers, ours evaluated
+;; by the plan's trial, eval-const-whole) compared by its value, not by its text: bytes, init mask and relocations, each relocation's
+;; target in turn (a memory allocation by the same rule, a function by its symbol, a static by its def path), allocation numbers aside
+
+(defn- hex-ints [h] (if (string? h) (mapv #(Integer/parseInt (apply str %) 16) (partition 2 h)) (vec h)))
+(defn- mask-ints [m] (cond (string? m) (mapv #(if (= \1 %) 1 0) m) (sequential? m) (mapv #(if (#{1 \1 true} %) 1 0) m) :else nil))
+
+(defn whole-tree
+  "queue 600e (the host's review batch C, 1): the value ROOT ({:bytes :init :relocs [[OFF NAME] ..]}) as a tree,
+  {:bytes [INT ..] :init [0|1 ..]-or-nil :relocs [[OFF NODE] ..]}, each relocation's target by TARGET (NAME -> an allocation map
+  {:kind :memory|:fn|:static ..}, nil when unknown): a memory allocation's tree, [:fn SYMBOL], [:static DEF], [:unknown NAME];
+  sixteen levels at most"
+  [root target]
+  (letfn [(node [a depth]
+            (let [rs (vec (sort-by first (:relocs a)))]
+              {:bytes (hex-ints (:bytes a)) :init (mask-ints (:init a))
+               :relocs (vec (for [[off nm] rs]
+                              [(long off)
+                               (let [t (target (str nm))]
+                                 (case (:kind t)
+                                   :fn [:fn (:symbol t)]
+                                   :static [:static (str/replace (str (:def t)) #"^DefId\([0-9?]+:[0-9?]+ ~ ([A-Za-z0-9_]+)\[[0-9a-f?]+\]::(.*)\)$" "$1::$2")]
+                                   (if (and t (< depth 16) (or (nil? (:kind t)) (= :memory (:kind t))) (:bytes t))
+                                     (node t (inc depth))
+                                     [:unknown (str nm)])))]))}))]
+    (node root 0)))
+
+(defn whole-differs
+  "queue 600e (the host's review batch C, 1): nil when the tree OURS (whole-tree of our evaluation) equals the record's REC, else why:
+  the same length, the bytes equal wherever both init masks set them (a mask absent: every byte), the masks equal when both have
+  one, the relocations at the same offsets, their targets equal by the same rule"
+  [ours rec]
+  (cond
+    (and (vector? ours) (vector? rec)) (when (not= ours rec) (str "target " (pr-str ours) " against " (pr-str rec)))
+    (or (vector? ours) (vector? rec)) (str "target " (pr-str ours) " against " (pr-str rec))
+    (not= (count (:bytes ours)) (count (:bytes rec))) (str "size " (count (:bytes ours)) " against " (count (:bytes rec)))
+    (and (:init ours) (:init rec) (not= (:init ours) (:init rec))) "init mask"
+    :else
+    (let [n (count (:bytes rec))
+          on? (fn [m i] (or (nil? m) (= 1 (nth m i 1))))
+          bad (first (for [i (range n) :when (and (on? (:init ours) i) (on? (:init rec) i) (not= (nth (:bytes ours) i) (nth (:bytes rec) i)))] i))]
+      (cond
+        bad (str "byte " bad ": " (nth (:bytes ours) bad) " against " (nth (:bytes rec) bad))
+        (not= (mapv first (:relocs ours)) (mapv first (:relocs rec)))
+        (str "relocations at " (pr-str (mapv first (:relocs ours))) " against " (pr-str (mapv first (:relocs rec))))
+        :else (some (fn [[[off a] [_ b]]] (when-let [w (whole-differs a b)] (str "at " off ": " w))) (map vector (:relocs ours) (:relocs rec)))))))
+
 (defn- pack-compare*
   "OURS (an instance's runtime MIR) against REC (the record's optimized body at -O0): [:equal], [:equal-but-storage] (equal once
   StorageLive, StorageDead and Nop are dropped: -O0's RemoveStorageMarkers), [:equal-o0 KINDS] (queue 443: equal once both are
@@ -3218,9 +3265,29 @@
   [ours rec]
   (let [;; (queue 600e (census vectors): ours' :whole-marked constants made `whole` first, the walks below rebuilding forms without
         ;; their metadata)
+        ;; (queue 600e, the host's review batch C, 1: by value: the record's constant of the same text, `(ptr allocN OFF SIZE)`, as a tree
+        ;; over its :alloc-data, against ours' tree (the plan's evaluation, the mark's value); equal: `whole` on both sides, else ours
+        ;; `(whole-differs WHY)`; the record's pointer alone made `whole`, so that ours never passes on its text)
+        ralloc (into {} (for [[a d] (:alloc-data rec)] [(str a) d]))
+        rec-whole (let [acc (atom {})]
+                    (walk (fn [x] (when (and (seq? x) (= 'const (first x)) (string? (second x)))
+                                    (let [v (nth x 3 nil)]
+                                      (when (and (seq? v) (= 'ptr (first v)) (integer? (nth v 2 nil)) (integer? (nth v 3 nil)))
+                                        (let [[_ a off size] v]
+                                          (swap! acc assoc (second x)
+                                                 (whole-tree {:bytes (vec (take size (concat (for [i (range 8)] (bit-and (bit-shift-right (long off) (* 8 i)) 255)) (repeat 0))))
+                                                              :relocs [[0 (str a)]]}
+                                                             ralloc))))))
+                                  x)
+                          (:blocks rec))
+                    @acc)
         ours (update ours :blocks (fn wh [x] (cond (and (seq? x) (= 'const (first x))
                                                         (let [v (nth x 3 nil)] (and (seq? v) (= 'unevaluated (first v)) (:whole (meta v)))))
-                                                   (with-meta (apply list (concat (take 3 x) ['whole] (drop 4 x))) (meta x))
+                                                   (let [t (:whole (meta (nth x 3))) r (get rec-whole (second x))
+                                                         w (cond (nil? r) "the record's constant is no pointer"
+                                                                 (not (map? t)) "our value not kept"
+                                                                 :else (whole-differs t r))]
+                                                     (with-meta (apply list (concat (take 3 x) [(if w (list 'whole-differs w) 'whole)] (drop 4 x))) (meta x)))
                                                    (seq? x) (with-meta (apply list (map wh x)) (meta x))
                                                    (vector? x) (with-meta (mapv wh x) (meta x))
                                                    (map? x) (with-meta (into {} (for [[k v] x] [k (wh v)])) (meta x))
@@ -3245,6 +3312,14 @@
                                         :else x)))
         ours (update ours :blocks (static-const (fn [v] (when (and (seq? v) (= 'static-ptr (first v))) (static-name ours (second v))))))
         rec (update rec :blocks (static-const (fn [v] (when (and (seq? v) (= 'ptr (first v)) (= 0 (nth v 2 nil))) (get rec-statics (str (second v)))))))
+        ;; (queue 600e, the host's review batch C, 1: the record's pointer constants `whole`, the record's side alone)
+        rec (update rec :blocks (fn rw [x] (cond (and (seq? x) (= 'const (first x)) (string? (second x))
+                                                      (let [v (nth x 3 nil)] (and (seq? v) (= 'ptr (first v)) (contains? rec-whole (second x)))))
+                                                 (with-meta (apply list (concat (take 3 x) ['whole] (drop 4 x))) (meta x))
+                                                 (seq? x) (with-meta (apply list (map rw x)) (meta x))
+                                                 (vector? x) (with-meta (mapv rw x) (meta x))
+                                                 (map? x) (with-meta (into {} (for [[k v] x] [k (rw v)])) (meta x))
+                                                 :else x)))
         ;; an ADT's id is the record's DefId, ours its path in core: the text and the arguments compared
         norm (fn norm [x] (cond (and (seq? x) (= 'adt (first x))) (apply list 'adt (second x) (map norm (drop 3 x)))
                                 ;; a function item's def text: ours instantiated (`black_box::<u8>`), the record's the def path
@@ -3269,8 +3344,9 @@
                                 ;; (queue 600e (census vectors): a named library constant whose whole value has a pointer, ours left
                                 ;; unevaluated and marked :whole by the plan (the run's codegen evaluates it, :const-whole), the
                                 ;; record's its pointer `(ptr allocN 0 8)`: compared by the constant's text and type)
-                                (and (seq? x) (= 'const (first x)) (string? (second x))
-                                     (let [v (nth x 3 nil)] (or (= 'whole v) (and (seq? v) (= 'ptr (first v))))))
+                                ;; (queue 600e, the host's review batch C, 1: ours `whole` only once its value equals the record's, the
+                                ;; record's pointer made `whole` on its side alone, above)
+                                (and (seq? x) (= 'const (first x)) (string? (second x)) (= 'whole (nth x 3 nil)))
                                 (list 'const (second x) (norm (nth x 2 nil)) 'whole)
                                 ;; (queue 600e (threads' census): a closure's unique capture, ours `(ref :unique P)`
                                 ;; (MutBorrowKind::ClosureCapture, rustc's `&uniq`: Packet's Drop's catch_unwind closure over
@@ -3546,7 +3622,7 @@
 (def ^:dynamic *const-whole-ok?*
   "queue 600e (census vectors): within a run's plan, whether a library constant D (its def path) evaluates whole (eval-const-whole:
   its value's pointers too, io::Error::WRITE_ALL_EOF's to its static SimpleMessage), as the run's codegen will (:const-whole); nil
-  elsewhere"
+  elsewhere. (Queue 600e, the host's review batch C, 1: its value then, whole-tree's, which pack-compare compares with the record's.)"
   nil)
 
 (def ^:dynamic *drop-needs?*
@@ -3683,7 +3759,7 @@
                                                                           [d as] (:nc (meta v))]
                                                                       (if (and (seq? v) (= 'unevaluated (first v)) (nil? (nth v 3 nil)) (string? d) (empty? as)
                                                                                (not (str/includes? d "{constant#")) (*const-whole-ok?* d))
-                                                                        (with-meta (apply list (concat (take 3 x) [(vary-meta v assoc :whole true)] (drop 4 x))) (meta x))
+                                                                        (with-meta (apply list (concat (take 3 x) [(vary-meta v assoc :whole (*const-whole-ok?* d))] (drop 4 x))) (meta x))
                                                                         x)))
                                                             b)))
                                  inst)
@@ -4116,10 +4192,15 @@
                                                              (fn [d]
                                                                (if (contains? @memo d)
                                                                  (get @memo d)
-                                                                 (let [ok (some? (try (binding [*data-alloc* (fn [_] "allocW") *fn-alloc* (fn [_] "allocW")]
-                                                                                        (eval-const-whole d (fn [tyf vidx fields] (variant-bytes (mono/type-layout-form n tyf) vidx fields))
-                                                                                                          (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))
-                                                                                      (catch Throwable _ nil)))]
+                                                                 ;; (queue 600e, the host's review batch C, 1: the value kept as a tree, its nested allocations
+                                                                 ;; each named apart and recorded, pack-compare comparing it with the record's: whole-tree)
+                                                                 (let [store (atom {}) k (atom 0)
+                                                                       nm! (fn [pre v] (let [a (str pre (swap! k inc))] (swap! store assoc a v) a))
+                                                                       v (try (binding [*data-alloc* (fn [m] (nm! "allocW" m)) *fn-alloc* (fn [sym] (nm! "allocF" {:kind :fn :symbol sym}))]
+                                                                                (eval-const-whole d (fn [tyf vidx fields] (variant-bytes (mono/type-layout-form n tyf) vidx fields))
+                                                                                                  (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))
+                                                                              (catch Throwable _ nil))
+                                                                       ok (when v (whole-tree v @store))]
                                                                    (swap! memo assoc d ok)
                                                                    ok))))
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))

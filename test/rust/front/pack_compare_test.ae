@@ -506,14 +506,34 @@
           body (fn [v] {:args 1 :locals [{:ty et} {:ty et}] :debug []
                         :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const "const std::io::Error::WRITE_ALL_EOF" et v)))]
                                   :term '(return)}]})
-          uv (fn [whole?] (cond-> (with-meta '(unevaluated "core::io::error::{impl#1}::WRITE_ALL_EOF" [] nil)
-                                    {:nc ["core::io::error::{impl#1}::WRITE_ALL_EOF" []]})
-                            whole? (vary-meta assoc :whole true)))
-          rec (body '(ptr alloc101 0 8))]
-      (check "600e (vectors): a constant the run evaluates whole (:whole) against the record's pointer: equal"
-             (first (br/pack-compare (body (uv true)) rec)) :equal)
+          ;; (queue 600e, the host's review batch C, 1: compared by value, the plan's evaluation (the mark's value, whole-tree's)
+          ;; against the record's allocation graph: alloc101 the SimpleMessage {message: &str, kind: WriteZero (23)}, its padding
+          ;; uninit, its pointer to alloc98's bytes)
+          msg (vec (.getBytes "failed to write whole buffer" "UTF-8"))
+          sm (fn [kind] (vec (concat [0 0 0 0 0 0 0 0] [28 0 0 0 0 0 0 0] [kind 0 0 0 0 0 0 0])))
+          ours-v (fn [kind text] (br/whole-tree {:bytes [0 0 0 0 0 0 0 0] :relocs [[0 "allocW1"]]}
+                                               {"allocW1" {:bytes (sm kind) :relocs [[0 "allocW2"]] :init (vec (concat (repeat 17 1) (repeat 7 0)))}
+                                                "allocW2" {:bytes (vec (.getBytes text "UTF-8")) :relocs []}}))
+          uv (fn [whole] (cond-> (with-meta '(unevaluated "core::io::error::{impl#1}::WRITE_ALL_EOF" [] nil)
+                                   {:nc ["core::io::error::{impl#1}::WRITE_ALL_EOF" []]})
+                           whole (vary-meta assoc :whole whole)))
+          rec (assoc (body '(ptr alloc101 0 8))
+                     :alloc-data [["alloc101" {:kind :memory :align 8 :mutable false :bytes "00000000000000001c000000000000001700000000000000"
+                                               :init "111111111111111110000000" :relocs [[0 "alloc98"]]}]
+                                  ["alloc98" {:kind :memory :align 1 :mutable false :bytes "6661696c656420746f2077726974652077686f6c6520627566666572"
+                                              :init "1111111111111111111111111111" :relocs []}]])]
+      (check "600e (vectors): a constant the run evaluates whole, its value the record's (bytes, init, the relocation's target): equal"
+             (first (br/pack-compare (body (uv (ours-v 23 "failed to write whole buffer"))) rec)) :equal)
+      (check "600e (vectors) negative (the host's counterexample): another kind byte (3) in the SimpleMessage: differs"
+             (br/pack-compare (body (uv (ours-v 3 "failed to write whole buffer"))) rec) :differs)
+      (check "600e (vectors) negative (the host's counterexample): the relocation's target another message: differs"
+             (br/pack-compare (body (uv (ours-v 23 "failed to write whole bufxer"))) rec) :differs)
+      (check "600e (vectors) negative: marked without a value kept (the old mark): differs"
+             (br/pack-compare (body (uv true)) rec) :differs)
+      (check "600e (vectors) negative: the record's pointer against a record-less allocation graph: differs"
+             (br/pack-compare (body (uv (ours-v 23 "failed to write whole buffer"))) (dissoc rec :alloc-data)) :differs)
       (check "600e (vectors) control: the same constant not marked (the plan could not evaluate it): differs"
-             (br/pack-compare (body (uv false)) rec) :differs))
+             (br/pack-compare (body (uv nil)) rec) :differs))
     ;; queue 600e (threads' census): a closure's unique capture of `_1` (ours `&uniq`, MutBorrowKind::ClosureCapture) against
     ;; the record's `mut`, the helper's writing of every mutable borrow kind: equal; a shared borrow stays a difference (a plain
     ;; local borrowed: InstSimplify's simplify_ref_deref leaves it)
