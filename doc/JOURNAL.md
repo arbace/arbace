@@ -28573,3 +28573,55 @@ the compare should set the text aside.
 Alternatives considered: writing the text for every length (literal ones included): rustc's FnDef printing shows the text only for an
 unevaluated constant, and every other reader wants the value. A separate key beside the array: the four-element form is what the VM's
 reader already takes.
+
+## 2026-12-06 — Rust C2: the shims, begin_panic's Payload and the closure's rounds; unwind and panics (queue 600e, VM)
+
+C2 is own for a sample when its run's front.tsv says "core's bodies from the pack 0" (arbace/rust/check.ae 277-288): every library
+body of the program's module built natively and equal to the record's instance. On slice 30's premerge 600-s30-all a561c4caf (600e-75
+with 600e-63's native vtables, 600c-n 152a39c01, 600g-c21's entry chain; slice 29's exports with 600c's re-exports, s56/lu; the
+interface std-iface-native-len.edn ec8891a9), every root probed with RF_PROBE_CODEGEN=1: unwind N 7, panics 13, every fact N/N but
+locs (563/564, 631/632).
+
+The records left (build-run.log's `record ...` lines):
+- unwind: `FnOnce::call_once` x6 (FnPtr shims of `Clone::clone` at String and of `fn()`, ClosureOnce shims of lang_start's closure
+  and main's closures #0 and #2, the VTable shim of main's `Box<dyn Fn(&PanicHookInfo)>` hook), `<T as Any>::type_id` (u32's, in
+  `Box<u32>` as `Box<dyn Any + Send>` in main).
+- panics: `<Box<T, A> as Debug>::fmt` (no export of alloc::boxed::{impl#25}::fmt: a key, 600c's), begin_panic's closure and below it
+  Payload's get and take_box, PanicPayload::as_str, Box::into_raw, `<T as Any>::type_id`, `<Box<T, A> as Drop>::drop`, and
+  `FnOnce::call_once` x5.
+
+Mechanisms and fixes, one commit each on the branch 600e-76 (off a561c4caf):
+1. (01d0b3713) A FnPtrShim calls its receiver (rustc's build_call_shim with CallKind::Indirect: `move _1` for FnOnce, `move (*_1)` for
+   Fn and FnMut, Adjustment::Deref's Operand::Move; the records' `<collatz as FnMut>::call_mut` confirm it); C6's passes/fnptr-shim
+   called the function item's constant, which pack-compare judged as "statement 0 (call/const)". runtime-body resolves the callee
+   from the operand's type through derefs too (600g's ee1e0b8c9 rule); mono's unit-callees takes `func.ty(body)` as rustc's
+   collector does (call-fndef-in), and builds a function pointer's FnPtrShim (__rust_begin_short_backtrace's `<fn() as
+   FnOnce<()>>::call_once`) in rsi-build's native run only.
+2. (01780680f) typeck's holds? proved `u64: Send` false (no impl names u64; only Freeze had a structural rule), so std's `unsafe
+   impl<A: Send + 'static> PanicPayload for Payload<A>` never applied, and begin_panic's closure failed at run time: "no vtable for a
+   cast to &mut dyn PanicPayload: mono: a builtin candidate". The auto traits are now evaluated as rustc's selection does
+   (assemble_candidates_from_auto_impls, constituent_types_for_ty): an impl naming the type's root (positive, or negative, indexed
+   from the interface) decides alone, else structurally.
+3. (b6f5de752) The closure after the first plan in rounds to a fixpoint, the program's bodies scanned in the first: 600e-74/75 took
+   one step (a second plan run, then the shims), so a VTableShim's ClosureOnceShim, take_box's `dyn Any` vtable and the shims and
+   vtable methods the program's own casts name stayed the record's. A local closure's shim output (typeck's map signature) and the
+   closure shims' call location (core/src/ops/function.rs:250:5, the locs fact's one refusal).
+
+Alternatives considered: (2) only in mono's resolve-assoc-fn (skip auto-trait clauses at mono time, the program being accepted):
+smaller, but typeck's selection would stay wrong for the same clause, and rustc's rule is not much longer. (3) a third fixed step
+for the shims' callees: the vtables of the second run's bodies would still be missed; the rounds are rustc's collector's walk.
+
+Results (every root, RF_PROBE_CODEGEN=1): with the three, in rsi-probe's default configuration but before the program's post-pass
+bodies and the local closures' record forms: unwind 3, panics 4, every fact N/N; with all of it in the record's configuration
+(RF_NATIVE_IFACE=1, RF_NATIVE_NAMES np5, RF_EXTRA_IFACE explicit, 600g's kit .tmp/q600g/kit/s29-c2-inputs.README): unwind 0, every
+fact N/N (callees 566/566, locs 571/571, vtables 5/5, 398 bodies built natively); panics 1 (every fact N/N, 450 built natively):
+`<Box<T, A> as Debug>::fmt` (Result<bool, Box<dyn Any + Send>>::unwrap's `dyn Debug`), whose body alloc's export lacks: the alloc
+key boxed-{impl#25}-fmt, 600c's (its callee `<dyn Any + Send as Debug>::fmt`, core::any::{impl#2}::fmt, is exported). Logs:
+.tmp/q600e/p76/{unwind,panics}-{0,a,b}.out and their build-run.log.
+
+The core-attrs of these probes: 600i's shared one at a561c4caf's key (909826a4), its key file rewritten for the scratch's mono.ae
+(a9d38dc2): mono's changes (shim builders, unit-callees) are not read by core-attrs' run, whose output is the same file.
+
+Expected export changes: none from 600e-76 and 600e-78 (rsi-build's native run; lib-unit's L2 FnPtrShims now call `move _1` in MIR,
+codegen unchanged); 600e-77 may change library bodies whose selection needed an auto trait of a concrete type no impl names (none
+known).
