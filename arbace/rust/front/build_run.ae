@@ -3774,7 +3774,23 @@
                                         :let [c (nth rv 2 nil) t (when (and (seq? c) (= 'const (first c))) (:tc (meta (nth c 2 nil))))]
                                         :when (and (vector? t) (= :fndef (first t)))]
                                     t)
-                          more (for [ft (concat (keep (comp call-of :term) reach) reified)
+                          ;; (queue 600g: and a closure unsized to a `dyn Fn*` (lang_start's `&move || ..` as `&dyn Fn() -> i32`):
+                          ;; its vtable's methods, as rustc's collector visits them (create_mono_items_for_vtable_methods), the
+                          ;; closure's body by `Fn*::call*` at the closure's type; its ClosureOnceShim is no body of its def)
+                          unsized-closures (for [blk reach st (:stmts blk)
+                                                 :let [rv (when (and (seq? st) (= 'assign (first st))) (nth st 2 nil))]
+                                                 :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(Unsize"))
+                                                 :let [tt (:tc (meta (nth rv 3 nil)))
+                                                       dy (when (and (vector? tt) (#{:ref :ptr} (first tt))) (last tt))
+                                                       [tr targs] (when (and (vector? dy) (= :dyn (first dy)) (map? (second dy))) (:principal (second dy)))
+                                                       op (nth rv 2 nil)
+                                                       l (when (and (seq? op) (#{'copy 'move} (first op)) (seq? (second op)) (= 2 (count (second op)))) (second (second op)))
+                                                       st0 (when (number? l) (:tc (meta (:ty (nth (:locals (:body inst)) l nil)))))
+                                                       cl (when (and (vector? st0) (#{:ref :ptr} (first st0))) (last st0))
+                                                       m ({"core::ops::function::Fn" "call" "core::ops::function::FnMut" "call_mut"} tr)]
+                                                 :when (and m (vector? cl) (= :closure (first cl)) (seq targs))]
+                                             [:fndef (str tr "::" m) [cl (first targs)]])
+                          more (for [ft (concat (keep (comp call-of :term) reach) reified unsized-closures)
                                      :let [[_ cd0 cargs0] ft
                                            ;; queue n-rust-dyn: a trait method's call (its arguments concrete at the instance) by
                                            ;; the impl's method it resolves to, as the collector reaches it (queue 474: also when the
@@ -4129,7 +4145,16 @@
                     core-plan (when (and (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
                                 (plan-run (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
                                                         ;; queue 600g (55g): rsi-probe's roots alone (RF_PROBE)
-                                                        roots (vec (for [x (concat (:ext-items facts) (:rec-items facts)) :let [rec (get rec-by-sym (:symbol x))]
+                                                        ;; (queue 600g: and the entry's start instance, lang_start::<T> at main's return type, which
+                                                        ;; codegen's entry wrapper calls and no body does: rustc's collector roots it with main)
+                                                        entry-item (let [e (:entry facts)
+                                                                         md (some #(when (and (= "Fn" (str (:kind %))) (= 0 (:parent %)) (= "main" (str (second (:data %))))) (:id %)) (c/defs))
+                                                                         st (c/lang "start")
+                                                                         er (fn er [x] (cond (and (vector? x) (keyword? (first x)) (str/starts-with? (name (first x)) "re-")) [:re-erased]
+                                                                                             (vector? x) (mapv er x) (map? x) (update-vals x er) :else x))]
+                                                                     (when (and (map? e) (not (mono/error? e)) md (string? st))
+                                                                       (try {:def st :args [(er (:output (c/fn-sig md)))] :symbol (:lang-start e)} (catch Throwable _ nil))))
+                                                        roots (vec (for [x (concat (:ext-items facts) (:rec-items facts) (when entry-item [entry-item])) :let [rec (get rec-by-sym (:symbol x))]
                                                                          :when (and rec (not (glue-item? x)) (.add seen (:symbol x)))]
                                                                      [rec (:def x) (:args x)]))]
                                                     ;; queue 448b: drop glue (the collector's shims and those reached through the record's

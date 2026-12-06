@@ -28420,3 +28420,29 @@ callees, 70 equal, 0 differs, 2 refused (keys for the next round: core `{impl#11
 
 Expected changes: a program's run (rsi-build) resolves such calls too. They counted as calls through a pointer before (no callee
 fact); now they carry the FnDef's callee, as the records do.
+
+## 2026-12-06 — Rust C2: the entry chain native (lang_start, its closure, __rust_begin_short_backtrace; queue 600g, VM)
+
+In every sample, C2's "core's bodies from the pack" N kept three bodies from the record: std::rt::lang_start::<()>, its
+{closure#0}, and std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>. Each was logged "record ... (core's body,
+reached through core's bodies)": none was ever a root of native-core-plan, though slice 29's std export holds all three.
+
+There were two gaps in the plan:
+- lang_start::<T> is called by codegen's entry wrapper alone, so it is neither a collector item (:ext-items) nor a call of a
+  record's library body (:rec-items). rustc's collector roots it with main (the start lang item at main's return type).
+- lang_start's `&move || ..` is unsized to `&dyn Fn() -> i32`, and lang_start_internal calls it through the vtable.
+  native-core-plan's close followed calls and reified function pointers only, not an unsized closure's vtable methods, so the
+  closure was never entered, and neither was __rust_begin_short_backtrace, which only the closure calls.
+
+The fix is in build_run.ae. The core plan's roots take the entry's start instance: lang_start at main's return type, with
+mono's :entry symbol and the record's body of that symbol. close follows a closure unsized to `dyn Fn` or `dyn FnMut` to the
+closure's body, by `Fn::call` or `FnMut::call_mut` at the closure's type resolved as any trait call; this is
+create_mono_items_for_vtable_methods' Item entries. The ClosureOnceShim, call_once's entry, is no body of the closure's def and
+is left to the shims' work (600e's).
+
+Checked: rsi-probe over every root, RF_PROBE_CODEGEN=1, on 600c-n f1668101f (75b184eb6 + 600e-73 ec72f38c6 + 600g-c18
+ee1e0b8c9), against the VM's copy of .tmp/shared/s29-lib-unit-exports:
+- unwind: N 14 to 11.
+- panics: N 24 to 21.
+The only `record` lines gone are the three. All three are native and equal-o0 to the record's instances: lang_start a root
+(pack-compare-std), the closure and __rust_begin_short_backtrace callees (pack-compare-std-callee).
