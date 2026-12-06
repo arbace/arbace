@@ -34050,3 +34050,38 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   ending with a suffix, 526 of them among the 6,826 top-level classes n2's build pruned; an upper bound, the subtype of
   ExtensionPoint not checked (nested classes not counted).
 - `gate_key` moves (j2g is embedded).
+
+## 2026-12-06: bin/j2g-unit's 7 known failures and the vet's SHA3 refusal cleared (j2g-oldfails-1206)
+
+- Why: since mid-November `bin/j2g-unit` reported 7 failures that every report carried as "known", and `bin/jrt-convert
+  predict` exited 1 only for its vet step's refusal of `overlay/jdk/variants/SHA3.ae`. Neither was a regression of j2g.
+- type annotations (`test-type-annotations`, JCS282 (b), 20ddc0ee5): the one known row, `@B(e = ElementType.METHOD)` on
+  `p.TA`'s type parameter, encoded as a string while the world did not know `java.lang.annotation.ElementType` as an enum,
+  is now written as javac's `e` value: the encoder (test/j2g/typeann.ae) analyzes on the tools' host, whose runtime declares
+  ElementType with ACC_ENUM (n2's G4 host and stage 0 of seed c8aea390 alike). A fixed bug, so `typeann-known` is now empty
+  (its docstring says why), the "known rows still differ" check kept with a detail, and a new check holds that row to
+  javac's in both sets. The 29-of-29 comparison and its negative control unchanged.
+- invokers (`test-invokers`, F15, 83a98a659): the fixture `test/j2g/unit/invoke` relied on jdk/edge.edn for
+  java.lang.invoke's MethodHandle, MethodHandles(+Lookup), MethodType and java.util.Optional; B2's Java night conversion
+  (435ba0f03, 2026-11-15) moved them into jdk/forms, so they left the edge and the fixture's world failed to load (Constable:
+  Optional unknown; ConstantDesc: ClassDesc; Invokers and p.U: MethodHandle, Lookup), and the five checks after it failed
+  with it. Stand-ins added as test/j2g/unit/forname's pattern (A18): `java/lang/invoke/{MethodHandle,MethodHandles,MethodType}.ae`
+  (MethodHandle's invokeExact and invoke native varargs Object[], so signature polymorphic by JVMS 2.9.3) and
+  `java/util/Optional.ae`; the ConstantDesc stand-in is no longer sealed (its permitted ClassDesc etc. are not in the unit
+  world). "the fixture analyzes" now requires every class of the fixture to analyze (it checked p.U alone). The control
+  (MethodHandle.type() stays MethodHandle's call) passes for the right reason.
+- `bin/j2g-unit` (on n2's G4 host): 463 passes, 0 failures (455 + 7 before; one check added).
+- SHA3's vet refusal: `REFUSED SHA3.ae: sun/security/provider/SHA3: analysis: Cannot convert value of type
+  "Ljava/lang/Object;" to Ljava/lang/invoke/VarHandle; (line 55)`, line 55 being jdk26u's own `asLittleEndian =
+  MethodHandles.byteArrayViewVarHandle(...).withInvokeExactBehavior()`, not the variant's code. test/jrt/vet.ae analyzed
+  with `arbace.classes.analyze/*runtime-varhandles*` at its default true (the interpreter's run-time VarHandles: a VarHandle
+  method other than an access mode becomes `VarHandles.call`, an Object), where j2g's run (arbace.j2g.main/run, train 8)
+  binds it false: compiled code keeps J2G-SPEC §8.5's constant handles. A false positive of the vet, which is meant to take
+  the world as j2g does: vet.ae now binds it false as j2g does; no vet-known row (the variant is right). `bin/jrt-convert vet
+  --others` over the committed jdk/forms: 152 variant files, 0 refused (182 s, 1.7 GB); SHA3.ae alone refused before the
+  change (80 s). `predict` itself not rerun (13 minutes heavy; its vet was its only failing step).
+- Not changed, noted: in the interpreter's world (run-time VarHandles on) the same SHA3 initializer would still fail
+  analysis (vh-method's Object result not convertible to VarHandle); no interpreted path loads SHA3 from source today.
+- Keys: no `arbace/` nor `go/` change, so `gate_key`, `arbace_runtime_key` and the javac keys stay. test/j2g/ moves
+  diffcheck and gate-tests; test/jrt/ moves jrt-convert, javac-classes and the `:corpus-jdk` parts (repr-java-roundtrip,
+  -parse, -front, -attr, -nojavac jdk).
