@@ -3210,6 +3210,11 @@
     (if-let [[x y] (first (remove (fn [[x y]] (= x y)) (map vector a b)))] (first-diff x y) [a b])
     [a b]))
 
+(def ^:dynamic *static-symbol*
+  "queue 600e (the host's review batch C, 2): within a run's plan, (fn [CRATE PATH] SYMBOL-or-nil), the symbol of the static a native
+  body of CRATE names by PATH (the export's text, its crate left out), as pack-compare keys a static's reference; nil elsewhere"
+  nil)
+
 ;; queue 600e (the host's review batch C, 1): a whole constant (a named library constant whose value holds pointers, ours evaluated
 ;; by the plan's trial, eval-const-whole) compared by its value, not by its text: bytes, init mask and relocations, each relocation's
 ;; target in turn (a memory allocation by the same rule, a function by its symbol, a static by its def path), allocation numbers aside
@@ -3297,8 +3302,15 @@
         ;; `(ptr allocM 0 8)`, its :alloc-data the static's DefId; the ids the runs' own (count_is_zero's GLOBAL_PANIC_COUNT,
         ;; alloc10 against alloc348): both made `const {static PATH: &T}` valued `(static)`, PATH the static's def path less its
         ;; crate, so that the static itself is compared)
+        ;; (queue 600e, the host's review batch C, 2: by the static's symbol when the run can mangle ours, *static-symbol* bound and
+        ;; ours carrying its body's crate (the export prints a static's path without it): the record's allocation's :symbol against
+        ;; ours mangled from the crate and path, so that another crate's static of the same module path, or a disambiguated twin,
+        ;; differs; else by the path less the crate on both sides, as before)
+        sym? (and *static-symbol* (:crate ours))
         rec-statics (into {} (for [[a d] (:alloc-data rec) :when (= :static (:kind d))
-                                   :let [p (second (re-find #"~ [A-Za-z0-9_]+\[[0-9a-f]+\]::(.*)\)$" (str (:def d))))] :when p]
+                                   :let [p (if sym?
+                                             (when (:symbol d) (str "sym " (:symbol d)))
+                                             (second (re-find #"~ [A-Za-z0-9_]+\[[0-9a-f]+\]::(.*)\)$" (str (:def d)))))] :when p]
                                [(str a) p]))
         static-const (fn [path-of]
                        (fn sw [x] (cond (and (seq? x) (= 'const (first x)) (string? (second x)) (re-find #"^const \{alloc\d+: " (second x)))
@@ -3310,7 +3322,11 @@
                                         (vector? x) (with-meta (mapv sw x) (meta x))
                                         (map? x) (with-meta (into {} (for [[k v] x] [k (sw v)])) (meta x))
                                         :else x)))
-        ours (update ours :blocks (static-const (fn [v] (when (and (seq? v) (= 'static-ptr (first v))) (static-name ours (second v))))))
+        ours (update ours :blocks (static-const (fn [v] (when (and (seq? v) (= 'static-ptr (first v)))
+                                                          (when-let [nm (static-name ours (second v))]
+                                                            (if sym?
+                                                              (if-let [y (*static-symbol* (:crate ours) nm)] (str "sym " y) (str "unmangled " nm))
+                                                              nm))))))
         rec (update rec :blocks (static-const (fn [v] (when (and (seq? v) (= 'ptr (first v)) (= 0 (nth v 2 nil))) (get rec-statics (str (second v)))))))
         ;; (queue 600e, the host's review batch C, 1: the record's pointer constants `whole`, the record's side alone)
         rec (update rec :blocks (fn rw [x] (cond (and (seq? x) (= 'const (first x)) (string? (second x))
@@ -3921,7 +3937,8 @@
               (let [crate (first (str/split (str def) #"::"))
                     inst? (= :instance (:judge (get nc def)))]
               (try (let [[root & extra] (close def (vec args) #{})
-                         [k w drop?] (try (pack-compare (:body root) rec) (catch Throwable e [:differs (str "the compare: " (.getMessage e))]))]
+                         ;; (queue 600e, the host's review batch C, 2: the body's crate, a static's symbol's)
+                         [k w drop?] (try (pack-compare (assoc (:body root) :crate crate) rec) (catch Throwable e [:differs (str "the compare: " (.getMessage e))]))]
                      (swap! lines conj (str (if inst? (str "pack-compare-" crate) "pack-compare") " " (name k) " " (:name rec) (when w (str " (" w ")"))))
                      (when (:perturbed root)
                        (swap! lines conj (str "native-control " (if (pack-equal? k) "PASSED (a bug)" "differs, as it must") " " (:name rec))))
@@ -4204,6 +4221,12 @@
                                                                    (swap! memo assoc d ok)
                                                                    ok))))
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))
+                                         ;; (queue 600e, the host's review batch C, 2: a static's symbol from its crate and path)
+                                         *static-symbol* (let [memo (atom {})]
+                                                           (fn [cr p] (let [k [cr p]]
+                                                                        (if (contains? @memo k) (get @memo k)
+                                                                            (let [y (try (mono/std-static-symbol n (str cr "::" p)) (catch Throwable _ nil))]
+                                                                              (swap! memo assoc k y) y)))))
                                          *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
                                          ;; queue 600-14 (C), extended: an instance an upstream crate exports stays its symbol
