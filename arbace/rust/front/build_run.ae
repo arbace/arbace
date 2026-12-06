@@ -1805,12 +1805,23 @@
 (defn- promoted-text
   "queue 512: a promoted constant of the reprinted body (PromoteTemps' `(unevaluated NAME [] IDX)`, NAME the generic body's MIR
   name: `slice::cmp::<impl at ..>::compare`) as rustc prints the instance's, the instance's def path at ARGS (`const <u8 as
-  core::slice::cmp::SliceOrd>::compare::promoted[0]`, def_path_str_with_args); nil for another constant, outside a run's
-  reprint, or in a closure's body (its MIR name is its owner's)"
+  core::slice::cmp::SliceOrd>::compare::promoted[0]`, def_path_str_with_args); nil for another constant or outside a run's
+  reprint. (queue 600c, std's sort_by: in a library closure's body, the closure's path as def_path_str_with_args prints a closure:
+  its enclosing function at the instance's arguments, which are the function's (a closure has no generics of its own:
+  lib-closure-print's rule), then its `{closure#N}` segments, `const slice::<impl [String]>::sort_by::<{closure@..}>::{closure#0}
+  ::promoted[0]`; nil when that does not print, the generic body's text kept)"
   [v args]
-  (when (and *instance-def* (seq? v) (= 'unevaluated (first v)) (string? (second v)) (integer? (nth v 3 nil))
-             (not (str/includes? (str *instance-def*) "{closure#")))
-    (str "const " (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path *instance-def* args)) "::promoted[" (nth v 3) "]")))
+  (when (and *instance-def* (seq? v) (= 'unevaluated (first v)) (string? (second v)) (integer? (nth v 3 nil)))
+    (let [d *instance-def*
+          [anc tail] (if (string? d)
+                       (loop [a d tail ""]
+                         (if-let [[_ a2 s] (re-matches #"(.*)(::\{closure#\d+\})$" a)] (recur a2 (str s tail)) [a tail]))
+                       [d ""])
+          path (if (= "" tail)
+                 (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d args))
+                 (try (binding [c/*in-value* true c/*erased-regions* true] (str (c/print-def-path anc args) tail))
+                      (catch Throwable _ nil)))]
+      (when path (str "const " path "::promoted[" (nth v 3) "]")))))
 
 (defn- param-free-inline-const?
   "queue 600c (slice 26c): whether the export's body of the inline const D (`ITEM::{constant#N}`) names no type or const
