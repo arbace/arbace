@@ -50,7 +50,9 @@
     ;; (queue 600c: a constant's :mono-const mark kept (sized-const-eval's, a generic body's `T::IS_ZST`): runtime-body's walk
     ;; made it a plain constant, which o0-instance-normalize's SimplifyConstCondition then folded, slice::Iter's switch gone
     ;; where rustc's codegen keeps it, try_const_mono_switchint's `br`)
-    (if (and (seq? r) (:mono-const (meta x0))) (with-meta r {:mono-const true}) r)))
+    ;; (queue 600h: and a two-phase borrow's mark, o0-inst-simplify's `no_retag`, for lib-unit's runtime bodies too)
+    (let [m (meta x0) k (when (seq? r) (cond-> {} (:mono-const m) (assoc :mono-const true) (:two-phase m) (assoc :two-phase true)))]
+      (if (seq k) (with-meta r k) r))))
 
 (defn- record-facts
   "From the record's bodies: each function constant's text -> its symbol; each callee's const text -> [callee loc]; each
@@ -2622,7 +2624,8 @@
                              (= :vtable (first in)) (recur (nnext in) out)
                              :else (recur (next in) (conj out (rec-extras (first in))))))
                    y (if (and (#{'call 'drop 'assert} (first y)) (> (count y) 6)) (subvec y 0 6) y)]
-               (apply list y))
+               ;; (queue 600h: a two-phase borrow's mark kept, o0-inst-simplify's `no_retag`)
+               (cond-> (apply list y) (:two-phase (meta x)) (with-meta {:two-phase true})))
     (vector? x) (mapv rec-extras x)
     (map? x) (into {} (for [[k v] x] [k (rec-extras v)]))
     :else x))
@@ -2696,8 +2699,9 @@
         cand (first (for [s stmts
                           :when (and (seq? s) (= 'assign (first s)))
                           :let [t (plain-place (second s)) rv (nth s 2 nil)]
+                          ;; (queue 600h: a `no_retag` copy too, compute_copy_classes' `Rvalue::Use(Copy | Move, _)`)
                           :when (and t (not= 0 t) (ssa? t) (not (borrowed t))
-                                     (seq? rv) (= 'use (first rv)) (seq? (second rv)) (#{'move 'copy} (first (second rv))))
+                                     (seq? rv) (#{'use 'use-noretag} (first rv)) (seq? (second rv)) (#{'move 'copy} (first (second rv))))
                           :let [src (plain-place (second (second rv)))]
                           :when (and src (not= src t) (not= 0 src) (ssa? src) (some? (lt t)) (= (lt t) (lt src)))]
                       [s t src]))]
@@ -2778,10 +2782,21 @@
   (let [bs (mapv #(or (primitive-clone-block %) %) (:blocks body))]
     (if (= bs (:blocks body)) body (assoc body :blocks bs))))
 
+(defn- two-phase-dests
+  "queue 600h: the locals BODY's two-phase borrows assign (`_d = ^{:two-phase true} (ref :mut P)`: typeck's AllowTwoPhase::Yes
+  adjustments, build's mark), for o0-inst-simplify's `no_retag`"
+  [body]
+  (set (for [b (:blocks body) s (:stmts b)
+             :when (and (seq? s) (= 'assign (first s)))
+             :let [d (plain-place (second s)) rv (nth s 2 nil)]
+             :when (and d (seq? rv) (= 'ref (first rv)) (:two-phase (meta rv)))]
+         d)))
+
 (defn- o0-inst-simplify
   "InstSimplify's simplify_ref_deref (instsimplify.rs, -O0's BeforeInline): `_d = &(*_b)` (or &mut, or a raw pointer of it)
-  whose type is _b's is `_d = copy _b`; [body changed?]"
-  [body]
+  whose type is _b's is `_d = copy _b`, `no_retag copy _b` for a two-phase borrow (queue 600h: build's ^{:two-phase true},
+  WithRetag::No: driftsort_main's `scratch` argument), its _d among TP (o0-normalize's two-phase-dests); [body changed?]"
+  [body & [tp]]
   (let [lt (mapv :ty (:locals body)) changed (atom false) cloned (atom false)
         ;; queue 493: simplify_cast: a cast to its operand's own type a use of the operand (cast_const's `self as _`:
         ;; `_2 = copy _1 as *const () (PtrToPtr); _0 = move _2 as *const () (PtrToPtr)`, the record's one cast)
@@ -2795,7 +2810,7 @@
               (let [pl (when (and (seq? rv) (#{'ref 'rawptr} (first rv))) (last rv))]
                 (cond
                   (and (seq? pl) (= 'place (first pl)) (= 3 (count pl)) (= '(deref) (nth pl 2)) (= (get lt d) (get lt (second pl))))
-                  (do (reset! changed true) (list 'assign (second st) (list 'use (list 'copy (list 'place (second pl))))))
+                  (do (reset! changed true) (list 'assign (second st) (list (if (or (:two-phase (meta rv)) (contains? tp d)) 'use-noretag 'use) (list 'copy (list 'place (second pl))))))
                   (and (seq? rv) (= 'cast (first rv)) (= 4 (count rv)) (some? (op-ty (nth rv 2))) (= (op-ty (nth rv 2)) (nth rv 3)))
                   (do (reset! changed true) (list 'assign (second st) (list 'use (nth rv 2))))
                   :else st))
@@ -3095,6 +3110,9 @@
   that changed it: [body #{kind}]; ZST: the locals RemoveZsts takes as zero-sized (queue 479, o0-remove-zsts)"
   [body & [ours? zst]]
   (let [kinds (atom #{})
+        ;; (queue 600h: the locals a two-phase borrow assigns, ^{:two-phase true} on its `ref`, taken before the passes below,
+        ;; whose walks rebuild the forms without their metadata; none renumbers a local before InstSimplify)
+        tp (two-phase-dests body)
         ;; (queue 600g, slice 27g: ForceInline first, before RemoveStorageMarkers, as run_optimization_passes orders them)
         [body cfi] (o0-force-inline body)
         _ (when cfi (swap! kinds conj :force-inline))
@@ -3110,7 +3128,7 @@
         _ (when cu (swap! kinds conj :enum-branching))
         b2 ((requiring-resolve 'arbace.rust.front.passes/simplify-cfg) b {:preserve-switch-reads false})
         _ (when (not= (count (:blocks b2)) (count (:blocks b))) (swap! kinds conj :cfg))
-        [b2 c2 ccl] (o0-inst-simplify b2)
+        [b2 c2 ccl] (o0-inst-simplify b2 tp)
         ;; (queue 600c: a call simplify_primitive_clone made a goto merged, as SimplifyCfg-final does)
         b2 (if ccl ((requiring-resolve 'arbace.rust.front.passes/simplify-cfg) b2 {:preserve-switch-reads false}) b2)
         _ (when c2 (swap! kinds conj :inst-simplify))
@@ -3412,6 +3430,9 @@
                                 ;; BorrowKind::Mut `mut` (tools/rsdump/mirdata.rs), its kind not kept)
                                 (and (seq? x) (= 'ref (first x)) (= :unique (second x)))
                                 (apply list 'ref :mut (map norm (drop 2 x)))
+                                ;; (queue 600h: a two-phase borrow's mark kept, o0-inst-simplify's `no_retag`)
+                                (and (seq? x) (= 'ref (first x)) (:two-phase (meta x)))
+                                (with-meta (apply list (map norm x)) {:two-phase true})
                                 (seq? x) (apply list (map norm x))
                                 (vector? x) (mapv norm x)
                                 (map? x) (into {} (for [[k v] x] [k (norm v)]))
@@ -3457,7 +3478,8 @@
         ours (if (:alloc-texts ours)
                (update ours :blocks (fn rs [x] (cond (and (seq? x) (= 'raw-str (first x)) (number? (second x)))
                                                      (if-let [bs (try (alloc-bytes ours (second x)) (catch Throwable _ nil))] (list 'str-bytes (hex bs)) x)
-                                                     (seq? x) (apply list (map rs x))
+                                                     ;; (queue 600h: the forms' metadata kept, a two-phase borrow's mark)
+                                                     (seq? x) (with-meta (apply list (map rs x)) (meta x))
                                                      (vector? x) (mapv rs x)
                                                      (map? x) (into {} (for [[k v] x] [k (rs v)]))
                                                      :else x)))

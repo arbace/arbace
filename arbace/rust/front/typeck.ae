@@ -181,22 +181,41 @@
   [e k v]
   (when (and *extra* (:hir-id e)) (swap! *extra* assoc-in [(:hir-id e) k] v)))
 
+(def ^:dynamic *two-phase* false)   ; queue 600h: coercing a call's argument (check_argument_types' AllowTwoPhase::Yes)
+
+(defn- two-phase
+  "queue 600h: AllowTwoPhase::Yes's adjustments (method receivers' autoref, confirm.rs; call arguments' coercions,
+  check_argument_types; an overloaded compound assignment's left side, op.rs): a mutable reference's Borrow marked
+  {:two-phase true} (metadata: the facts stay rustc's), MIR's TwoPhaseBorrow, which InstSimplify's simplify_ref_deref makes
+  `no_retag copy` (build's ^{:two-phase true} on the `ref`, build_run's o0-inst-simplify). Not an overloaded call's callee
+  (callee.rs), an index's base (place_op.rs) or a let's, return's or field's coercion: AllowTwoPhase::No"
+  [adj]
+  (mapv (fn [[k t :as a]] (if (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil))) (vary-meta a assoc :two-phase true) a)) adj))
+
 (declare field-derefs-mutable! place-mutable!)
 (defn- adjust!
   "Adjustments recorded on an expression after the fact (coercions, autoderef of a field's base)"
   [e adj]
-  (when (and (seq adj) *extra* (:hir-id e)) (swap! *extra* update-in [(:hir-id e) :adj] (fnil into []) adj))
-  ;; queue 600g (slice 22g): apply_adjustments' mutable autoref (Adjust::Borrow(Ref(Mut))) converts the place's derefs to
-  ;; mutable (convert_place_derefs_to_mutable): an implicit reborrow of `g.1`, a `&mut Vec<u8>` behind the DropGuard `g`, passed
-  ;; as `f(g.1)` (alloc's io::read::append_to_string): DropGuard's DerefMut, not Deref
-  ;; (queue 600i: down the whole place as convert_place_derefs_to_mutable walks it, an overloaded `*` and an index too, not
-  ;; the fields alone: hashbrown's rehash_in_place `hasher(*guard, i)`, `*guard` a `&mut RawTableInner` behind the
-  ;; ScopeGuard `guard`, reborrowed for the `&mut Self` parameter: ScopeGuard's DerefMut, `&mut &mut RawTableInner`)
-  (when (and *extra* (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil)))) adj))
-    (place-mutable! e))
-  (when (seq adj)
-    (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
-                              (if i (update-in fs [i :adj] into adj) fs))))))
+  (let [adj (if *two-phase* (two-phase adj) adj)]
+    (when (and (seq adj) *extra* (:hir-id e)) (swap! *extra* update-in [(:hir-id e) :adj] (fnil into []) adj))
+    ;; queue 600g (slice 22g): apply_adjustments' mutable autoref (Adjust::Borrow(Ref(Mut))) converts the place's derefs to
+    ;; mutable (convert_place_derefs_to_mutable): an implicit reborrow of `g.1`, a `&mut Vec<u8>` behind the DropGuard `g`, passed
+    ;; as `f(g.1)` (alloc's io::read::append_to_string): DropGuard's DerefMut, not Deref
+    ;; (queue 600i: down the whole place as convert_place_derefs_to_mutable walks it, an overloaded `*` and an index too, not
+    ;; the fields alone: hashbrown's rehash_in_place `hasher(*guard, i)`, `*guard` a `&mut RawTableInner` behind the
+    ;; ScopeGuard `guard`, reborrowed for the `&mut Self` parameter: ScopeGuard's DerefMut, `&mut &mut RawTableInner`)
+    (when (and *extra* (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil)))) adj))
+      (place-mutable! e))
+    (when (seq adj)
+      (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
+                                (if i (update-in fs [i :adj] into adj) fs)))))))
+
+(defn- adjust-unsize!
+  "queue 600h (the host's review of c132ebe02): an unsizing coercion's adjustments, never two-phase: coerce_unsized's reborrow
+  takes AllowTwoPhase::No (coercion.rs 640-643) even for a call's argument (`fs(r)`, `r: &mut [u8; 4]` to `&mut [u8]`); only
+  coerce_borrowed_pointer's plain reborrow takes the argument's Yes"
+  [e adj]
+  (binding [*two-phase* false] (adjust! e adj)))
 
 (def ^:dynamic *anon-consts* nil)   ; atom: the body owner's next anonymous constant's disambiguator
 
@@ -1696,13 +1715,13 @@
         (when ok (adjust! e [["Pointer" to]]))
         ok)
       (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))))
-      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
           (unify (second (shallow (nth f 3))) (second (shallow (nth t 3)))))
       ;; &T to &dyn Trait (Unsize): a reborrow, then Pointer(Unsize)
       ;; (a trait object to one of its principal or none: the builtin upcast, a region change at least)
       (and (= :ref (first f)) (= :ref (first t)) (= :dyn (first (shallow (nth t 3))))
            (or (not= :dyn (first (shallow (nth f 3)))) (dyn-upcast? (shallow (nth f 3)) (shallow (nth t 3)))))
-      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
           (unsize-obligations! (nth f 3) (nth t 3))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
           true)
       ;; coerce_borrowed_pointer: a reference to a reference type is reborrowed (`&*x`: the target's region is a new
@@ -1757,7 +1776,7 @@
                   (some (fn [[x y]] (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y)))))
                         (map vector (nth a 2) (nth b 2))))))
       (let [a (shallow (nth f 3)) b (shallow (nth t 3))]
-        (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+        (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
         (every? (fn [[x y]] (if (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y))))
                               (unify (second (shallow x)) (second (shallow y)))
                               (unify x y)))
@@ -2312,11 +2331,13 @@
       (let [xi (when (and xi (not (tvar? (shallow xi)))) xi)
             at (check-expr a (or xi ty))]
         (when (System/getenv "TYPECK_ARGS") (binding [*out* *err*] (println "arg" (:kind a) (:span a) (deep at) (deep ty) (some-> xi deep))))
+        ;; (queue 600h: coerced with AllowTwoPhase::Yes, a reborrow's Borrow two-phase)
         (when ty
-          (if xi
-            (let [sn (snapshot)]
-              (if (coerce! a at xi) (unify ty xi) (do (rollback! sn) (coerce! a at ty))))
-            (coerce! a at ty)))))))
+          (binding [*two-phase* true]
+            (if xi
+              (let [sn (snapshot)]
+                (if (coerce! a at xi) (unify ty xi) (do (rollback! sn) (coerce! a at ty))))
+              (coerce! a at ty))))))))
 
 (defn- check-call [e expected]
   (let [callee (:func e)
@@ -2911,7 +2932,7 @@
           :method (let [rt (check-expr (:receiver e) nil)
                         _ (when (tvar? (shallow rt)) (solve-obligations!))]
                     (if-let [[def args sig adj] (probe-method rt (:ident (:seg e)))]
-                      (do (adjust! (:receiver e) adj)
+                      (do (adjust! (:receiver e) (two-phase adj))
                           (note! e :callee [def args])
                           ;; a mutable autoref of the receiver: its place's index and deref operators made mutable
                           (when (some (fn [[k t]] (and (= "Borrow" k) (= :ref (first t)) (nth t 2))) adj)
@@ -3119,7 +3140,7 @@
                          ;; an overloaded compound assignment: OpAssign<R> for the left side, which is autoref'd mutably
                          (when tr
                            (if rv
-                             (do (coerce! (:rhs e) rt rv) (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]]))
+                             (do (coerce! (:rhs e) rt rv) (adjust! (:lhs e) (two-phase [["Borrow" [:ref [:re-erased] true lt]]])))
                              ;; (queue 600g, slice 24g: whether or not the impl is found here, as lookup_op_method's
                              ;; autoref of an overloaded op-assign's left side: gimli's `skip_bytes += R::Offset::from_u8(len)`,
                              ;; AddAssign by ReaderOffset's supertrait on an associated type, add_assign(&mut skip_bytes, ..))
@@ -3131,7 +3152,7 @@
                              ;; always: `let mut w = W(Default::default()); w += 1u8;` with `AddAssign<u8> for W<u16>` and
                              ;; `AddAssign<u16> for W<u32>`, rv ambiguous above, R known: W<u16> by the one impl at R = u8, was W<_>)
                              (do (when (and *obligations* (or (has-var? lt) (has-var? rt))) (swap! *obligations* conj [:trait [tr [lt rt]]]))
-                                 (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]])))))
+                                 (adjust! (:lhs e) (two-phase [["Borrow" [:ref [:re-erased] true lt]]]))))))
                        unit)
           :block (if (:label e)
                    ;; a labeled block: its tail and its breaks' values coerced to one type
@@ -3585,8 +3606,9 @@
           (swap! *extra* (fn [m] (into {} (for [[id x] m]
                                             [id (cond-> x
                                                   (:ty x) (update :ty rt)
-                                                  ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept)
-                                                  (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more]] (into [k (rt t)] more)) as)))
+                                                  ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept; queue 600h:
+                                                  ;; and a Borrow's two-phase mark, the adjustment's metadata)
+                                                  (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more :as a]] (with-meta (into [k (rt t)] more) (meta a))) as)))
                                                   (:pat-adj x) (update :pat-adj (fn [ts] (mapv rt ts)))
                                                   (:callee x) (update :callee (fn [[d as]] [d (mapv rv as)]))
                                                   ;; queue 600g: a NamedConst's arguments (an inherent constant's impl arguments are
