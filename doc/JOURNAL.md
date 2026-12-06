@@ -28460,3 +28460,37 @@ ee1e0b8c9), against the VM's copy of .tmp/shared/s29-lib-unit-exports:
 - panics: N 24 to 21.
 The only `record` lines gone are the three. All three are native and equal-o0 to the record's instances: lang_start a root
 (pack-compare-std), the closure and __rust_begin_short_backtrace callees (pack-compare-std-callee).
+
+## 2026-12-06 — Rust C6: core's --add pass cache stays warm across a new module file (queue 600g, VM)
+
+core_pass_cache's key (bin/rust-front, board item 13) covered the run's module files, because core-check's interface passes ran
+over exactly them, plus their vendored extras. So an `--add` whose key lay in a module file the cached run had not read was cold:
+45 to 51 minutes on the VM (memchr's round 2: 2723 s).
+
+The fix is in core_check.ae and bin/rust-front:
+- With the cache, the interface passes run over a key-independent set: every module file of core but stdarch's AVX-512 and AMX
+  modules, 363 files. Those modules are 150k of the vendored 193k lines, and no unit of std's target enables their features.
+  The key drops the run's files.
+- The vendored modules are ordered every file's named children first, sorted, then the ancestors. A first cut kept the old
+  per-file order: one file's ancestors came before another's named children, x86/mod.rs went before simd.rs, its impls of
+  `crate::core_arch::simd::i8x16` did not resolve, and the as_i8x16 and as_m128i callees were lost (7 intrinsics not built).
+- The body-pass facts are kept by file, each with the count of anonymous regions it adds (:inc), replayed by addition. A file the
+  cache lacks is run, and its facts are added to the cache.
+
+Measured on the VM, on root-rewritten copies of .tmp/shared/s28-lib-unit-exports (q600g/s76-s78), with 167 of core's bodies
+removed so that the `--add` rebuilt them beside memchr's 21 keys:
+- Cold: about 60 minutes alone (the old scheme 51). The interface pass over 363 files took 2154 s.
+- An `--add` of four keys in a module file the cache had not run (x86/mod.rs's as_* conversions): 167 s, warm (the old scheme:
+  2723 s, cold). Its 4 bodies are byte for byte the old scheme's.
+- After that insertion, a warm `--add` rebuilding 186 keys equals a cold run at the same keys byte for byte (186 bodies).
+- Against the old scheme (CORE_PASS_CACHE=none, at the same code), the 182 bodies of the cold run (188 keys) are equal but in two
+  respects:
+  - 76 bodies' anonymous-region numbers shifted by 159. The larger interface pass numbers 159 more regions before the bodies; a
+    region's number is no type's identity.
+  - num::imp::traits::Float::EXP_MIN's :consts gains `{impl#0}::SIG_TOTAL_BITS` (f16's `Self::MANTISSA_DIGITS`, from
+    num/f16.rs, which the old set did not read).
+
+Expected export change: one, at the first export: every core body with an anonymous region has its region numbers shifted.
+Alternatives considered:
+- Incremental interface passes over the run's files: a file inserted before others changes what they saw.
+- Rebasing the counter to the old set's: the old numbering itself depended on the keys.
