@@ -329,9 +329,12 @@
         ;; queue 600c: the bytes of the allocations this evaluation made (a byte string's, a borrowed local's), by the
         ;; relocation's target, so a pointer to one reads back (as_ascii's check, `*p` of an array: HEX_DIGITS)
         mem (atom {})
+        ;; (queue 600k: or a nested allocation of the whole evaluation, *alloc-store*'s, a borrowed local's: TableLayout::new::<T>'s
+        ;; `layout.size()` reads its Layout through `&layout`)
         pointee-bytes (fn [v] (let [[[o a]] (:relocs v)]
                                 (when (and (= 8 (count (:bytes v))) (= 1 (count (:relocs v))) (= 0 o))
-                                  (or (get @mem a) (when (and (map? a) (vector? (:bytes a)) (empty? (:relocs a))) (:bytes a))))))
+                                  (or (get @mem a) (when (and (map? a) (vector? (:bytes a)) (empty? (:relocs a))) (:bytes a))
+                                      (when *alloc-store* (let [m (get @*alloc-store* a)] (when (and (map? m) (vector? (:bytes m)) (empty? (:relocs m))) (:bytes m))))))))
         loc-of (fn [p] (if (and (seq? p) (= 'place (first p)) (= 2 (count p))) (second p) (no "a projected place" p)))
         ;; queue 600e (slice 24e): [lo hi elem-type] of array local L's element at the value of index local I
         array-elem (fn [l i]
@@ -412,6 +415,21 @@
                                        (some-> (get @env (second p)) pointee-bytes))
                                     ;; queue 600c: `*p` of a pointer to an allocation this evaluation knows (HEX_DIGITS' array)
                                     {:bytes (vec (pointee-bytes (get @env (second p)))) :align 1}
+                                  ;; queue 600k: a field of that pointee (`(*_1).0`, Layout::size's `self.size` under
+                                  ;; TableLayout::new::<T>, under hashbrown's `RawTable::<T, A>::TABLE_LAYOUT`): its bytes at the
+                                  ;; field's offset in the pointee's layout, as CTFE reads the place
+                                  (and layout-of (seq? p) (= 4 (count p)) (= '(deref) (nth p 2)) (seq? (nth p 3)) (= 'field (first (nth p 3)))
+                                       (some-> (get @env (second p)) pointee-bytes))
+                                  (let [bs (vec (pointee-bytes (get @env (second p))))
+                                        tf (local-ty (second p)) r (when (seq? tf) (nth tf 2 nil))
+                                        pt (when (and (seq? r) (#{"ref" "ptr"} (name (first r)))) (second r))
+                                        lf (or (when pt (try (layout-of pt) (catch Throwable _ nil))) (no "a pointee's field without its layout" o))
+                                        [_ fi fty] (nth p 3)
+                                        off (or (when (vector? (:fields lf)) (nth (:fields lf) fi nil)) (no "a pointee's field without its offset" o))
+                                        fl (or (try (layout-of fty) (catch Throwable _ nil)) (no "a pointee's field without its type's layout" o))
+                                        lo (long off) hi (+ lo (long (:size fl)))]
+                                    (when (> hi (count bs)) (no "a pointee's field out of the value" o))
+                                    {:bytes (subvec bs lo hi) :align (:align fl) :ty fty})
                                   ;; queue 600g (slice 21g): a variant's field of an enum value held as bytes (`(_5 as Ok).0`,
                                   ;; sys::path's `match str::from_utf8(..) { Ok(s) => s, .. }`): its bytes at the variant's offset
                                   ;; of the field in the enum's layout, as CTFE reads the place
@@ -2060,60 +2078,78 @@
 
 (def ^:private const-whole-depth (atom 0))
 (declare eval-const-whole)
+
+(defn- concrete-args?
+  "queue 600k: a named constant's :nc arguments, some and none a parameter: a generic constant at an instance's arguments
+  (hashbrown's `RawTable::<T, A>::TABLE_LAYOUT` in RawTable::<(u32, ())>::into_allocation), its value one CTFE gives there"
+  [as]
+  (boolean (and (seq as) (not-any? #(or (and (vector? %) (= :param (first %))) (and (seq? %) (#{'param 'const-param} (first %))))
+                                   (tree-seq coll? seq as)))))
 (defn- const-whole-body
   "rust-l1 (C6): a library constant's exported body by its def path D: a named constant's (export-consts', const-bodies) or an
   inline const's (the export's `ITEM::{constant#N}` body, its parent's identity: a non-generic item's), reprinted in the
-  program's crate; nil when the export has none"
-  [d]
+  program's crate; nil when the export has none. (Queue 600k: at ARGS, a generic constant's at concrete arguments, the
+  generic body reprinted at them: hashbrown's `RawTable::<T, A>::TABLE_LAYOUT`, `TableLayout::new::<T>()`)"
+  [d & [args]]
+  (let [args (vec args)]
   (if-let [cb (get (const-bodies) d)]
     ;; (queue 566 (C6 L1): a constant the export has an entry of, the entry's instance, its promoteds with it: sys::path's
     ;; SEPARATORS_STR's `&[b'/']`)
     ;; (queue 600e (census vectors): and an inline const's entry, `ITEM::{constant#N}` under another entry's :consts without its
     ;; promoteds, its parent's identity: io::Error::WRITE_ALL_EOF's const_error! `const { &SimpleMessage::new(..) }`)
-    (if-let [e (let [e (get (native-core-map) d)] (when (and e (#{:const :anon-const} (:kind (:body e))) (not (pos? (long (or (:generics e) 0))))) e))]
-      (binding [*instance-def* (if (= :anon-const (:kind (:body e))) (str/replace (str d) #"(::\{constant#\d+\})+$" "") d)] (:body (core-instance e [])))
-      (binding [*instance-def* d] (reprint cb [])))
-    (when-let [e (when (re-find #"::\{constant#\d+\}$" (str d)) (get (native-core-map) d))]
+    (if-let [e (let [e (get (native-core-map) d)] (when (and e (#{:const :anon-const} (:kind (:body e))) (or (seq args) (not (pos? (long (or (:generics e) 0)))))) e))]
+      (binding [*instance-def* (if (= :anon-const (:kind (:body e))) (str/replace (str d) #"(::\{constant#\d+\})+$" "") d)] (:body (core-instance e args)))
+      (binding [*instance-def* d] (reprint cb args)))
+    (when-let [e (when (and (empty? args) (re-find #"::\{constant#\d+\}$" (str d))) (get (native-core-map) d))]
       (when-not (pos? (long (or (:generics e) 0)))
         (binding [*instance-def* (str/replace (str d) #"(::\{constant#\d+\})+$" "")]
-          (:body (core-instance e [])))))))
+          (:body (core-instance e []))))))))
 
 (defn- eval-const-whole
   "rust-l1 (C6): a library constant's whole value as CTFE interns it, pointers too (MAIN_SEPARATOR_STR's &str, UNWIND_DATA_REG's
   tuple, LocalKey's function pointer, io::const_error!'s inline const `&SimpleMessage`): its exported body (const-whole-body)
   evaluated by eval-promoted with its aggregates laid out by UNIT-VARIANT and LAY, its strings and borrowed temporaries each a
   nested allocation of the body's data (*data-alloc*), the constants it names in turn and the const fns it calls by their
-  exported bodies (eight calls deep at most): {:bytes :align :relocs}, else nil. Only within *data-alloc*"
-  [d unit-variant lay]
+  exported bodies (eight calls deep at most): {:bytes :align :relocs}, else nil. Only within *data-alloc*. (Queue 600k: at
+  ARGS, a generic constant's value at concrete arguments, const-whole-body's)"
+  [d unit-variant lay & [args]]
   (if (and *data-alloc* (nil? *alloc-store*))
     ;; (queue 600 (slice 16): the nested allocations recorded, for a body reading through a pointer into one)
     (let [store (atom {}) da *data-alloc*]
       (binding [*alloc-store* store *data-alloc* (fn [v] (let [n (da v)] (swap! store assoc n v) n))]
-        (eval-const-whole d unit-variant lay)))
+        (eval-const-whole d unit-variant lay args)))
   (when (and *data-alloc* (string? d) (< @const-whole-depth 6))
-    (when-let [b (or (const-whole-body d)
+    (when-let [b (or (const-whole-body d args)
                      ;; queue 566 (566-1 (a)): a constant the export lacks, wanted
-                     (when *const-wanted* (swap! *const-wanted* conj [d []]) nil))]
+                     (when *const-wanted* (swap! *const-wanted* conj [d (vec args)]) nil))]
       (swap! const-whole-depth inc)
       (try
         (let [raw-alloc (fn [kind id]
                           (let [bs (or (alloc-bytes b id) (throw (ex-info (str "no bytes for allocation " id " of " d) {})))]
                             [(*data-alloc* {:bytes bs :align 1 :relocs []}) (count bs)]))
-              lc (fn lc [_ tyf v]
-                   (let [idx (when (seq? v) (nth v 3 nil)) pt (:tc (meta tyf))]
-                     (if (integer? idx)
-                       ;; queue 566 (C6 L1): a promoted of the constant's own body (io::const_error!'s `&SimpleMessage` in
-                       ;; Timespec::new's inline const): evaluated into a nested allocation, the constant a thin pointer to it
-                       (when-let [pb (get (:promoted-bodies b) idx)]
-                         (when (and (vector? pt) (#{:ref :ptr} (first pt)) (vector? (last pt)) (not (#{:slice :str :dyn} (first (last pt)))))
-                           (let [r (eval-promoted pb raw-alloc *data-alloc* unit-variant nil nil lay lc false)]
-                             {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (*data-alloc* (select-keys r [:bytes :align :relocs :init]))]]})))
-                       (let [[d2 as] (:nc (meta v)) d2 (if (string? d2) d2 (:inline-def (meta v)))]
-                         (when (and (string? d2) (empty? as))
-                           (or (iface-const-value d2) (eval-local-const d2 #{})
-                               ;; a constant of another module whose value is a literal in its source (std's HAS_PREFIXES)
-                               (mono/src-const-value (str "const " d2))
-                               (eval-const-whole d2 unit-variant lay)))))))
+              ;; (queue 600k: the local-const of a body, B's own or a called const fn's, whose promoteds it takes: hashbrown's
+              ;; Group::static_empty's `&ALIGNED_TAGS.tags` under RawTableInner::new, under RawTableInner::NEW)
+              lc-in (fn lc-in [body]
+                      (fn lc [_ tyf v]
+                        (let [idx (when (seq? v) (nth v 3 nil)) pt (:tc (meta tyf))]
+                          (if (integer? idx)
+                            ;; queue 566 (C6 L1): a promoted of the constant's own body (io::const_error!'s `&SimpleMessage` in
+                            ;; Timespec::new's inline const): evaluated into a nested allocation, the constant a thin pointer to it
+                            (when-let [pb (get (:promoted-bodies body) idx)]
+                              (when (and (vector? pt) (#{:ref :ptr} (first pt)) (vector? (last pt)) (not (#{:slice :str :dyn} (first (last pt)))))
+                                (let [r (eval-promoted pb raw-alloc *data-alloc* unit-variant nil nil lay lc false)]
+                                  {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (*data-alloc* (select-keys r [:bytes :align :relocs :init]))]]})))
+                            (let [[d2 as] (:nc (meta v)) d2 (if (string? d2) d2 (:inline-def (meta v)))]
+                              (cond
+                                (and (string? d2) (empty? as))
+                                (or (iface-const-value d2) (eval-local-const d2 #{})
+                                    ;; a constant of another module whose value is a literal in its source (std's HAS_PREFIXES)
+                                    (mono/src-const-value (str "const " d2))
+                                    (eval-const-whole d2 unit-variant lay))
+                                ;; (queue 600k: a generic constant at the concrete arguments the instance gave it)
+                                (and (string? d2) (concrete-args? as))
+                                (or (eval-local-const d2 #{} false as) (eval-const-whole d2 unit-variant lay as))))))))
+              lc (lc-in b)
               depth (atom 0)
               call (fn call [cd targs vals]
                      (let [e (get (native-core-map) cd)]
@@ -2122,7 +2158,8 @@
                        (when (and e (< @depth 8))
                          (swap! depth inc)
                          (try (binding [*arg-values* vals]
-                                (eval-promoted (:body (ctfe-instance e (vec targs))) raw-alloc *data-alloc* unit-variant nil nil lay lc true))
+                                (let [cb (:body (ctfe-instance e (vec targs)))]
+                                  (eval-promoted cb raw-alloc *data-alloc* unit-variant nil nil lay (lc-in cb) true)))
                               (catch Throwable x
                                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "eval-const-whole: the call of" cd (.getMessage x))))
                                 nil)
@@ -3334,15 +3371,28 @@
         ;; over its :alloc-data, against ours' tree (the plan's evaluation, the mark's value); equal: `whole` on both sides, else ours
         ;; `(whole-differs WHY)`; the record's pointer alone made `whole`, so that ours never passes on its text)
         ralloc (into {} (for [[a d] (:alloc-data rec)] [(str a) d]))
+        ;; (queue 600k: and the record's memory constant read in place, `(indirect allocN 0)`, of the text of one of ours' marked
+        ;; constants: the allocation itself the value's tree (hashbrown's RawTableInner::NEW, 32 bytes whose ctrl points to
+        ;; Group::static_empty's 16 bytes, and `RawTable::<T, A>::TABLE_LAYOUT`, 16 bytes); the record's other indirect constants
+        ;; stay compared by their bytes, by-bytes below, against ours' evaluated `(indirect-bytes ..)`)
+        ours-whole (set (for [x (tree-seq coll? seq (:blocks ours))
+                              :when (and (seq? x) (= 'const (first x)) (string? (second x))
+                                         (let [v (nth x 3 nil)] (and (seq? v) (= 'unevaluated (first v)) (:whole (meta v)))))]
+                          (second x)))
         rec-whole (let [acc (atom {})]
                     (walk (fn [x] (when (and (seq? x) (= 'const (first x)) (string? (second x)))
                                     (let [v (nth x 3 nil)]
-                                      (when (and (seq? v) (= 'ptr (first v)) (integer? (nth v 2 nil)) (integer? (nth v 3 nil)))
+                                      (cond
+                                        (and (seq? v) (= 'ptr (first v)) (integer? (nth v 2 nil)) (integer? (nth v 3 nil)))
                                         (let [[_ a off size] v]
                                           (swap! acc assoc (second x)
                                                  (whole-tree {:bytes (vec (take size (concat (for [i (range 8)] (bit-and (bit-shift-right (long off) (* 8 i)) 255)) (repeat 0))))
                                                               :relocs [[0 (str a)]]}
-                                                             ralloc))))))
+                                                             ralloc)))
+                                        (and (seq? v) (= 'indirect (first v)) (= 0 (nth v 2 nil)) (contains? ours-whole (second x)))
+                                        (when-let [d (get ralloc (str (second v)))]
+                                          (when (and (or (nil? (:kind d)) (= :memory (:kind d))) (:bytes d))
+                                            (swap! acc assoc (second x) (whole-tree d ralloc)))))))
                                   x)
                           (:blocks rec))
                     @acc)
@@ -3390,7 +3440,10 @@
         rec (update rec :blocks (static-const (fn [v] (when (and (seq? v) (= 'ptr (first v)) (= 0 (nth v 2 nil))) (get rec-statics (str (second v)))))))
         ;; (queue 600e, the host's review batch C, 1: the record's pointer constants `whole`, the record's side alone)
         rec (update rec :blocks (fn rw [x] (cond (and (seq? x) (= 'const (first x)) (string? (second x))
-                                                      (let [v (nth x 3 nil)] (and (seq? v) (= 'ptr (first v)) (contains? rec-whole (second x)))))
+                                                      (let [v (nth x 3 nil)] (and (seq? v) (contains? rec-whole (second x))
+                                                                                  (or (= 'ptr (first v))
+                                                                                      ;; (queue 600k: the indirect ones rec-whole took)
+                                                                                      (and (= 'indirect (first v)) (contains? ours-whole (second x)))))))
                                                  (with-meta (apply list (concat (take 3 x) ['whole] (drop 4 x))) (meta x))
                                                  (seq? x) (with-meta (apply list (map rw x)) (meta x))
                                                  (vector? x) (with-meta (mapv rw x) (meta x))
@@ -3839,13 +3892,16 @@
                           ;; queue 600e (census vectors): a library constant left unevaluated whose whole value the run's codegen
                           ;; evaluates (*const-whole-ok?*: io::Error::WRITE_ALL_EOF in io::Write::write_all, a pointer to its static
                           ;; SimpleMessage) marked :whole, which pack-compare compares with the record's pointer value by its text
+                          ;; (queue 600k: and a generic one at the instance's concrete arguments, hashbrown's `RawTable::<T,
+                          ;; A>::TABLE_LAYOUT`, `TableLayout::new::<T>()`, which the record's instance holds evaluated, `(indirect
+                          ;; allocN 0)`, as RawTableInner::NEW)
                           inst (if *const-whole-ok?*
                                  (update inst :body
                                          (fn [b] (walk-meta (fn [x] (let [v (when (and (seq? x) (= 'const (first x))) (nth x 3 nil))
                                                                           [d as] (:nc (meta v))]
-                                                                      (if (and (seq? v) (= 'unevaluated (first v)) (nil? (nth v 3 nil)) (string? d) (empty? as)
-                                                                               (not (str/includes? d "{constant#")) (*const-whole-ok?* d))
-                                                                        (with-meta (apply list (concat (take 3 x) [(vary-meta v assoc :whole (*const-whole-ok?* d))] (drop 4 x))) (meta x))
+                                                                      (if (and (seq? v) (= 'unevaluated (first v)) (nil? (nth v 3 nil)) (string? d) (or (empty? as) (concrete-args? as))
+                                                                               (not (str/includes? d "{constant#")) (*const-whole-ok?* d as))
+                                                                        (with-meta (apply list (concat (take 3 x) [(vary-meta v assoc :whole (*const-whole-ok?* d as))] (drop 4 x))) (meta x))
                                                                         x)))
                                                             b)))
                                  inst)
@@ -3869,7 +3925,10 @@
                           ;; body of is left to the program run's promoted evaluation, whose :local-const evaluates it by that path as
                           ;; lib-unit's build does: thread_local!'s LocalKey behind `&KEYS`, RandomState::new's and mpmc::waker::
                           ;; current_thread_id's `&DUMMY`, l2-equal in lib-unit's std build; a failure there keeps the record's body)
-                          local-id? #(and (seq? %) (= 'unevaluated (first %)) (string? (second %)) (re-matches #"\d+" (second %)))
+                          ;; (queue 600k: and one the plan's trial evaluated whole, marked :whole above, which codegen's fix-uneval
+                          ;; evaluates by its :nc path as the trial did: hashbrown's RawTableInner::NEW and `RawTable::<T,
+                          ;; A>::TABLE_LAYOUT`, written by their local ids, in RawTable::new, into_allocation and their kin)
+                          local-id? #(and (seq? %) (= 'unevaluated (first %)) (string? (second %)) (re-matches #"\d+" (second %)) (not (:whole (meta %))))
                           lib-body? #(let [[d as] (:nc (meta %))] (and (string? d) (empty? as) (some? (get (const-bodies) d))))
                           _ (when-let [u (or (first (filter local-id? (tree-seq coll? seq (dissoc (:body inst) :promoted-bodies))))
                                              (first (filter #(and (local-id? %) (not (lib-body? %))) (tree-seq coll? seq (vals (:promoted-bodies (:body inst)))))))]
@@ -4268,20 +4327,21 @@
                                (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                          *drop-glue-ok?* (drop-glue-ok-fn n rec-bodies)
                                          ;; (queue 600e: a library constant's whole value, tried as the run's codegen evaluates it)
+                                         ;; (queue 600k: at its :nc arguments, a generic constant's at the instance's)
                                          *const-whole-ok?* (let [memo (atom {})]
-                                                             (fn [d]
-                                                               (if (contains? @memo d)
-                                                                 (get @memo d)
+                                                             (fn [d & [as]]
+                                                               (if (contains? @memo [d (vec as)])
+                                                                 (get @memo [d (vec as)])
                                                                  ;; (queue 600e, the host's review batch C, 1: the value kept as a tree, its nested allocations
                                                                  ;; each named apart and recorded, pack-compare comparing it with the record's: whole-tree)
                                                                  (let [store (atom {}) k (atom 0)
                                                                        nm! (fn [pre v] (let [a (str pre (swap! k inc))] (swap! store assoc a v) a))
                                                                        v (try (binding [*data-alloc* (fn [m] (nm! "allocW" m)) *fn-alloc* (fn [sym] (nm! "allocF" {:kind :fn :symbol sym}))]
                                                                                 (eval-const-whole d (fn [tyf vidx fields] (variant-bytes (mono/type-layout-form n tyf) vidx fields))
-                                                                                                  (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))
+                                                                                                  (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t))) as))
                                                                               (catch Throwable _ nil))
                                                                        ok (when v (whole-tree v @store))]
-                                                                   (swap! memo assoc d ok)
+                                                                   (swap! memo assoc [d (vec as)] ok)
                                                                    ok))))
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))
                                          ;; (queue 600e, the host's review batch C, 2: a static's symbol from its crate and path)
@@ -4737,14 +4797,15 @@
                         :local-const lib-const
                         ;; (queue 600e (census vectors): a library constant's whole value, pointers too, as lib-unit's facts give it:
                         ;; io::Error::WRITE_ALL_EOF in io::Write::write_all, fix-uneval's allocation of it)
+                        ;; (queue 600k: and a generic one at the instance's concrete arguments, as the plan's trial took it)
                         :const-whole (fn [_ _ v]
                                        (let [[d as] (:nc (meta v)) d (if (string? d) d (:inline-def (meta v)))]
-                                         (when (and (string? d) (empty? as))
+                                         (when (and (string? d) (or (empty? as) (concrete-args? as)))
                                            (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
                                                      *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                                      *resolve-call* (fn [d args] (mono/resolve-call n d args))
                                                      *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
-                                             (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t))))))))
+                                             (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t))) as)))))
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))
