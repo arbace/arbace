@@ -138,14 +138,20 @@
          (case kind :jar ".jar" :sources "-sources.jar"))))
 
 (defn- resolve-path
-  "A path of the model: $NAME/rest under the root NAME, absolute as is, else under base."
+  "A path of the model: $NAME/rest under the root NAME (plan makes the roots canonical: an absolute path, else a failure),
+  absolute as is, else under base."
   [base roots p]
   (let [p (str p)]
     (cond
       (str/starts-with? p "$") (let [i (or (str/index-of p "/") (count p))
                                      n (subs p 1 i)
-                                     d (or (get roots n) (fail "no root " n " (--root " n "=DIR) for " p))]
-                                 (str d (subs p i)))
+                                     d (or (get roots n) (fail "no root " n " (--root " n "=DIR) for " p))
+                                     r (str d (subs p i))]
+                                 ;; review-1206: a glob over the file system that is not absolute would be read as a
+                                 ;; resources' glob by j2g, silently matching nothing
+                                 (when-not (str/starts-with? r "/")
+                                   (fail "the root " n " (--root " n "=" d ") does not resolve " p " into an absolute path"))
+                                 r)
       (str/starts-with? p "/") p
       :else (str base "/" p))))
 
@@ -235,8 +241,10 @@
         (loop [[a b & more :as os] opts acc {:roots {}}]
           (case a
             nil acc
+            ;; review-1206: the directory canonical (absolute), as base is: a relative --root resolved $NAME/... globs into
+            ;; relative ones, which j2g reads as resources' globs
             "--root" (let [i (or (str/index-of b "=") (fail "--root NAME=DIR"))]
-                       (recur more (assoc-in acc [:roots (subs b 0 i)] (subs b (inc i)))))
+                       (recur more (assoc-in acc [:roots (subs b 0 i)] (.getCanonicalPath (io/file (subs b (inc i)))))))
             "--repository" (recur more (assoc acc :repository b))
             (fail "plan: unknown option " a)))
         base (.getCanonicalPath (io/file base))

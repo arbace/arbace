@@ -150,11 +150,14 @@ public abstract class ResourceBundle {
      * into a PropertyResourceBundle (null for a name with "://", as toResourceName0, for no such
      * resource, and for one that does not read: an IOException, or Properties.load's
      * IllegalArgumentException of a malformed Unicode escape, which the JDK's getBundle catches too).
+     * The class is found without its initialization, as newBundle0's loader.loadClass finds it: a
+     * class of the name that is no bundle is left uninitialized (review-1206); a bundle class is
+     * initialized by its construction.
      */
     private static ResourceBundle newBundle(String name) {
         Class<?> c = null;
         try {
-            c = Class.forName(name);
+            c = Class.forName(name, false, null);
         } catch (ClassNotFoundException | LinkageError e) {
         }
         if (c != null && ResourceBundle.class.isAssignableFrom(c)) {

@@ -668,16 +668,18 @@
                            (assoc (#'jm/meta-roots (assoc o :program-meta pm)) :suffixes (:rule-suffixes pm))))))
           fs (fs-roots {:subtype-of "rb.Base" :name-suffixes (str tree "/*/data/ExtensionPoint.manifest")})
           both (fs-roots {:subtype-of "rb.Base" :name-suffixes ["data/ExtensionPoint.manifest" (str tree "/*/data/ExtensionPoint.manifest")]})
-          head (fs-roots {:subtype-of "rb.Base" :name-suffixes "$tree/*/data/ExtensionPoint.manifest"})]
+          ;; review-1206: a $NAME/... glob that reaches j2g unresolved is refused (73499fc3e read nothing, silently)
+          head (try (fs-roots {:subtype-of "rb.Base" :name-suffixes "$tree/*/data/ExtensionPoint.manifest"})
+                    (catch Exception x {:refused (ex-message x)}))]
       (check "roots-by world: an absolute glob reads the tree's manifest outside the resources: Plain rooted"
              (and (= [["Plain"]] (:suffixes fs)) (= ["rb.Plain#<init>()V"] (:roots fs))) (pr-str (:suffixes fs) (:roots fs)))
       (check "roots-by world: a resource glob and an absolute glob in one rule: both files' suffixes"
              (and (= [["Plugin" "Analyzer" "Plain"]] (:suffixes both))
                   (= #{"rb.FooPlugin#<init>()V" "rb.BarAnalyzer#<init>()V" "rb.Plain#<init>()V"} (set (:roots both))))
              (pr-str (:suffixes both) (:roots both)))
-      (check "roots-by world: control (HEAD's behaviour): a glob neither absolute nor a resource's path ($NAME/... unresolved) reads nothing, roots nothing"
-             (and (= [[]] (:suffixes head)) (empty? (:roots head)) (= [[]] (map :classes (:rules head))))
-             (pr-str (:suffixes head) (:roots head))))))
+      (check "roots-by world: a $NAME/... glob not resolved into an absolute path is refused with a clear message, not silently matching nothing"
+             (some-> (:refused head) (str/includes? "$tree/*/data/ExtensionPoint.manifest names a root"))
+             (pr-str head)))))
 
 (defn test-properties
   "A13: j2g --property K=V (program.edn :properties): the pairs parsed in order, a value keeping its =, set in
@@ -1161,6 +1163,25 @@
 ;; (java.awt.AWTEvent) is still no instance (J2g_Discard) and its cast still missing; a world interface's test is its
 ;; C_InstanceOf.
 
+(defn test-capture-nil
+  "review-1206: a compact constructor's component named nil, the local R/nil, captured by an anonymous class: the
+  analysis takes it (an unassigned component is effectively final) and the capture field is javac's val$nil, in
+  arbace.classes.analyze's name and j2g's (decls), not val$R/nil."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        ;; load-world as load-fixture binds it, without its advance-ids! (the counter is past j2g's floor by now)
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/capnil" :tree true}] :variant-files []))
+        anon (first (filter #(str/starts-with? % "cn/Holder$R$") (keys @(:compile-set world))))
+        caps (when anon (w/with-world world (some-> (a/decl anon) :state deref :captures)))
+        names (fn [f] (when (seq caps) (w/with-world world (mapv #(f anon %) caps))))]
+    (check "capture nil: the fixture analyzes (the unassigned component captured)"
+           (and anon (empty? (:failed world)) (seq caps)) (pr-str [anon (:failed world)]))
+    (check "capture nil: arbace.classes.analyze names the field val$nil"
+           (= ["val$nil"] (names a/capture-field-name)) (pr-str (names a/capture-field-name)))
+    (check "capture nil: j2g's decls names it val$nil"
+           (= ["val$nil"] (names #'decls/capture-field-name)) (pr-str (names #'decls/capture-field-name)))))
+
 (defn test-outside-iface []
   (when-let [srcs (outside-sources)]
     (let [e (edge/read-edge "jdk/edge.edn")
@@ -1194,15 +1215,51 @@
           syms (fn [f] (set (map name (filter symbol? (tree-seq coll? seq f)))))
           missing? (fn [f] (some #(and (string? %) (str/includes? % "outside the closed world")) (tree-seq coll? seq f)))
           is-l (fn-of "IsListener_") as-l (fn-of "AsListener_") is-e (fn-of "IsEvent_") as-e (fn-of "AsEvent_")
-          is-el (fn-of "IsEventListener_") by-c (fn-of "ByClass_")]
+          is-el (fn-of "IsEventListener_") by-c (fn-of "ByClass_")
+          is-ls (fn-of "IsListeners_") as-ls (fn-of "AsListeners_") is-ls2 (fn-of "IsListeners2_") is-es (fn-of "IsEvents_")
+          ;; review-1206: the cut classes' file of jrt as main writes it, the cuts closed (out/cut-closure) or not
+          mil "javax/swing/event/MouseInputListener"
+          ;; resolved by name, so that a j2g without it (the control's HEAD) fails these checks rather than the file
+          closed (:forms (in #(let [cuts #{mil "java/awt/event/ActionListener"}]
+                                (if-let [f (resolve 'arbace.j2g.out/cut-closure)] (f cuts) cuts))))
+          cut-file (fn [cuts] (:forms (in #(out/cut-forms :jrt cuts (filter (fn [n] (= :jrt (m/pkg n))) cuts)))))
+          cut-ifaces (fn [forms g] (ifaces {:forms (filter #(and (seq? %) (= 'go/var (first %)) (= (symbol (str g "_class")) (second %)))
+                                                          forms)}))
+          closed-file (cut-file (set closed))
+          open-file (cut-file #{mil "java/awt/event/ActionListener"})]
       (when (System/getenv "J2G_UNIT_SHOW") (run! prn (:forms ticks)) (run! prn (:forms mouse)) (run! prn (:forms tests)))
       (check "outside iface: the fixture analyzes" (and (seq own) (empty? (:failed world))) (pr-str (:failed world)))
-      (check "outside iface: Ticks's ClassInfo lists java.awt.event.ActionListener (its cut Class object) and EventListener"
-             (= ["ActionListener" "EventListener"] (ifaces ticks)) (pr-str (ifaces ticks)))
+      ;; review-1206: the direct interfaces alone, as the JDK's Ticks.class.getInterfaces() (the cut interface lists its own)
+      (check "outside iface: Ticks's ClassInfo lists java.awt.event.ActionListener (its cut Class object) alone, as the JDK's getInterfaces"
+             (= ["ActionListener"] (ifaces ticks)) (pr-str (ifaces ticks)))
       (check "outside iface: and records ActionListener as a cut class (j2g_cut.go defines it)"
              (contains? (set (:cuts ticks)) "java/awt/event/ActionListener") (pr-str (:cuts ticks)))
-      (check "outside iface: Mouse's lists MouseInputListener, its outside superinterfaces MouseListener, MouseMotionListener, and EventListener"
-             (= ["MouseInputListener" "MouseListener" "EventListener" "MouseMotionListener"] (ifaces mouse)) (pr-str (ifaces mouse)))
+      (check "outside iface: Mouse's lists MouseInputListener alone, as the JDK's getInterfaces"
+             (= ["MouseInputListener"] (ifaces mouse)) (pr-str (ifaces mouse)))
+      (check "outside iface: the cuts closed: MouseInputListener's outside superinterfaces MouseListener and MouseMotionListener are cut, EventListener (the world's) not"
+             (= #{mil "java/awt/event/ActionListener" "java/awt/event/MouseListener" "java/awt/event/MouseMotionListener"} (set closed))
+             (pr-str closed))
+      (check "outside iface: the cut MouseInputListener lists MouseListener and MouseMotionListener, the JDK's getInterfaces in its order"
+             (= ["MouseListener" "MouseMotionListener"] (cut-ifaces closed-file "MouseInputListener")) (pr-str closed-file))
+      (check "outside iface: the cut MouseListener and ActionListener list EventListener"
+             (= [["EventListener"] ["EventListener"]] [(cut-ifaces closed-file "MouseListener") (cut-ifaces closed-file "ActionListener")])
+             (pr-str closed-file))
+      (check "outside iface: control: the cuts not closed, the cut MouseInputListener stands for its superinterfaces' EventListener"
+             (= ["EventListener"] (cut-ifaces open-file "MouseInputListener")) (pr-str open-file))
+      (check "outside iface: instanceof ActionListener[] is the array test with ActionListener's cut Class object, no J2g_Discard"
+             (and is-ls (contains? (heads is-ls) "RefArray_InstanceOf") (contains? (syms is-ls) "ActionListener_class")
+                  (not (contains? (heads is-ls) "J2g_Discard")))
+             (pr-str is-ls))
+      (check "outside iface: instanceof ActionListener[][] is the array test with ActionListener[]'s Class object"
+             (and is-ls2 (contains? (heads is-ls2) "RefArray_InstanceOf") (contains? (heads is-ls2) ".ArrayClass")
+                  (not (contains? (heads is-ls2) "J2g_Discard")))
+             (pr-str is-ls2))
+      (check "outside iface: (ActionListener[]) o is the array cast with ActionListener's cut Class object, not J2g_Missing"
+             (and as-ls (contains? (heads as-ls) "RefArray_Cast") (contains? (syms as-ls) "ActionListener_class") (not (missing? as-ls)))
+             (pr-str as-ls))
+      (check "outside iface: control: instanceof AWTEvent[] (an array of an outside class) is still J2g_Discard"
+             (and is-es (contains? (heads is-es) "J2g_Discard") (not (contains? (heads is-es) "RefArray_InstanceOf")))
+             (pr-str is-es))
       (check "outside iface: instanceof ActionListener is its Class object's isInstance, no J2g_Discard"
              (and is-l (contains? (heads is-l) ".IsInstance_O__Z") (contains? (syms is-l) "ActionListener_class")
                   (not (contains? (heads is-l) "J2g_Discard")))
@@ -2186,6 +2243,30 @@
 ;; B's on an S. The negative control: p.T2 extends q.S2 (public ppm) and overrides both S2's and A2's: not renamable,
 ;; the pair (A2, S2) stays the check's error.
 
+(defn test-pp-refused-reason
+  "review-1206 (c642b781e's key-families): a family refused by one pair (q/X1's m, public, overridden with p/A's
+  package-private m by p/W: a declaration over both sides) and renamed by a later pair (q/X2's own package-private m over
+  A's) keeps the first pair's reason in :refused, which checks/package-private-overrides reports for X1's pair. Over the
+  model's world functions stubbed (with-redefs), no world."
+  []
+  (let [decl {"p/A" {:pp true} "p/W" {:pp true} "q/X1" {:pp false} "q/X2" {:pp true}}
+        chain {"p/A" ["p/A"] "q/X1" ["q/X1" "p/A"] "p/W" ["p/W" "q/X1" "p/A"] "q/X2" ["q/X2" "p/A"]}
+        r (with-redefs [m/interface? (constantly false)
+                        m/translated? (constantly true)
+                        m/superclass-chain (fn [n] (get chain n [n]))
+                        m/all-supertypes (fn [n] (set (get chain n [n])))
+                        arbace.j2g.model/vdecl (fn [c _] (get decl c))
+                        arbace.j2g.model/pdecl (fn [_ _] nil)
+                        arbace.j2g.model/pp-method? (fn [mm] (boolean (:pp mm)))]
+            (#'arbace.j2g.model/key-families ["m" "()V"] ["p/A" "p/W" "q/X1" "q/X2"]))
+        why (get (:refused r) ["p/A" "m" "()V"])]
+    (check "pp refused reason: the later pair renames the family (A's m, m-pp-p)"
+           (= "m-pp-p" (get (:renames r) ["p/A" "m" "()V"])) (pr-str r))
+    (check "pp refused reason: the first pair's reason is kept for the family's members"
+           (and (some-> why (str/includes? "a declaration overrides both sides"))
+                (= why (get (:refused r) ["q/X1" "m" "()V"]) (get (:refused r) ["p/W" "m" "()V"])))
+           (pr-str r))))
+
 (defn test-pp-override []
   (let [e (edge/read-edge "jdk/edge.edn")
         world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
@@ -2899,6 +2980,54 @@
     (check "prune: text-names: dotted and slashed names, a descriptor's L dropped"
            (= ["p/C$D" "p/q/C" "Lp/E" "p/E"] (vec (prune/text-names "x p.C$D y p/q/C (Lp/E;)"))))))
 
+(defn test-roots-by-paths
+  "review-1206's fixes of the rules' globs over the file system: bin/java-project's plan makes a relative --root NAME=DIR
+  canonical, so its $NAME/... globs are absolute (a relative one j2g read as a resources' glob, matching nothing); glob-files
+  follows a symbolic link to a directory but not into a cycle; a :names-in file over the size limit is skipped with a
+  warning."
+  []
+  (require 'java.project)
+  (let [tmp (io/file (or (System/getenv "TMPDIR") ".tmp/tmp") "j2g-unit-roots-by-paths")
+        ;; the links first (file-seq would walk the cycle), then the rest
+        _ (doseq [l ["tree/a/b/up" "tree/c"]] (.delete (io/file tmp l)))
+        _ (doseq [^java.io.File f (reverse (file-seq tmp))] (.delete f))
+        mk (fn [& ps] (let [f (apply io/file tmp ps)] (.mkdirs (.getParentFile f)) f))
+        link (fn [from to] (java.nio.file.Files/createSymbolicLink (.toPath ^java.io.File (mk from)) (.toPath (io/file to))
+                                                                   (make-array java.nio.file.attribute.FileAttribute 0)))
+        _ (spit (mk "tree" "a" "b" "x.filter") "remoteIf=ni.RemoteIf;")
+        _ (link "tree/a/b/up" "../..")          ; a cycle: tree/a/b/up is tree/a
+        _ (link "tree/c" "a/b")                 ; a link to a directory: followed
+        root (.getCanonicalPath ^java.io.File tmp)
+        globbed (deref (future (meta/glob-files (str root "/tree/**.filter"))) 60000 :timeout)
+        err (java.io.StringWriter.)
+        big (binding [*err* err] (meta/names-in-input {:names-in (str root "/tree/a/b/*.filter")} 10))
+        prog (mk "prog" "program.edn")
+        _ (spit prog (pr-str {:java {:modules [{:name "m" :src ["src"]}]
+                                     :roots-by [{:names-in "$t/a/b/*.filter"}
+                                                {:subtype-of "rb.Base" :name-suffixes ["$t/*/b/*.filter" "data/x.manifest"]}]}}))
+        _ (.mkdirs (mk "prog" "src" "k"))
+        ;; the --root relative to the working directory, as a caller may give it
+        rel (let [cwd (.getCanonicalPath (io/file "."))]
+              (if (str/starts-with? root (str cwd "/")) (str (subs root (inc (count cwd))) "/tree") (str root "/tree")))
+        out (with-out-str ((resolve 'java.project/plan) (str prog) (str (.getParent ^java.io.File prog)) "--root" (str "t=" rel)))
+        line (fn [k] (some #(when (str/starts-with? % (str k "\t")) (vec (rest (str/split % #"\t")))) (str/split-lines out)))
+        rules (mapv read-string (line "roots-by"))]
+    (check "roots-by paths: glob-files ends over a symbolic link cycle, follows the link to a directory, lists each path once"
+           (= [(str root "/tree/a/b/x.filter") (str root "/tree/c/x.filter")] globbed) (pr-str globbed))
+    (check "roots-by paths: a :names-in file over the limit is skipped with a warning naming it"
+           (and (empty? (:names big)) (str/includes? (str err) "over 10 bytes, skipped") (str/includes? (str err) "x.filter"))
+           (pr-str (str err) big))
+    (check "roots-by paths: control: the same file within the limit gives its names"
+           (contains? (:names (meta/names-in-input {:names-in (str root "/tree/a/b/*.filter")})) "ni/RemoteIf"))
+    (check "roots-by paths: a relative --root is made canonical: the plan's $NAME globs absolute, the resources' glob as is"
+           (and (= {:names-in [(str root "/tree/a/b/*.filter")]} (first rules))
+                (= [(str root "/tree/*/b/*.filter") "data/x.manifest"] (:name-suffixes (second rules))))
+           (pr-str rules (str/split-lines out)))
+    (check "roots-by paths: the plan lists the files the globs match by their absolute paths"
+           (= [(str root "/tree/a/b/x.filter")] (line "roots-by-files")) (pr-str (line "roots-by-files")))
+    (check "roots-by paths: control: j2g refuses a $NAME/... glob it is given unresolved"
+           (try (meta/glob-files "$t/a/*.filter") false (catch Exception x (str/includes? (ex-message x) "names a root"))))))
+
 (defn test-names-in
   "--roots-by {:names-in GLOBS} (J2G-SPEC §4.1, \"Pruning before the analysis\"; G4's Ghidra client.rmi.serial.filter) over
   test/j2g/unit/namesin: data/client.rmi.serial.filter, a file outside the resources, names ni.RemoteIf (remoteIf=ni.RemoteIf;),
@@ -3019,6 +3148,9 @@
   (test-jrt-gaps)
   (test-outside-receiver)
   (test-outside-method-ref)
+  (test-capture-nil)
+  (test-pp-refused-reason)
+  (test-roots-by-paths)
   (test-outside-iface)
   (test-alloc)
   (test-unnamed-package)

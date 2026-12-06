@@ -47,10 +47,11 @@
 (defn capture-field-name
   "The name of the field of local or anonymous class n holding captured local b: val$x, a $
   appended while the class declares a field of that name (SynthName1's own val$prm1; javac's
-  Lower names its proxies apart)."
+  Lower names its proxies apart). x is the local's name: a compact constructor's component named nil is
+  the local R/nil, javac's val$nil (review-1206)."
   [n b]
   (let [own (set (map :name (:fields (decl n))))]
-    (loop [nm (str "val$" (:sym b))]
+    (loop [nm (str "val$" (name (:sym b)))]
       (if (contains? own nm) (recur (str nm "$")) nm))))
 
 (defn this0-name
@@ -3548,9 +3549,18 @@
                                         :outer-param true)]
                     (reset! (get-in actx [:frame :outer-param]) b)
                     b))
-        ;; a compact constructor's components are assignable locals
+        ;; a compact constructor's components are assignable locals; review-1206: those its body assigns (a set!
+        ;; of the component's symbol anywhere in it), the others effectively final, so that a local or anonymous
+        ;; class may capture them as javac lets it (its field val$x)
+        assigned (when (:compact m)
+                   (set (for [x (tree-seq coll? seq (get-in m [:member :body]))
+                              :when (and (seq? x) (= 'set! (first x)) (symbol? (second x)))]
+                          (second x))))
         [actx bs] (bind-params actx n (if (:compact m)
-                                        (update m :params (fn [ps] (mapv #(assoc-in % [:meta :mutable] true) ps)))
+                                        (update m :params (fn [ps] (mapv #(if (contains? assigned (:sym %))
+                                                                            (assoc-in % [:meta :mutable] true)
+                                                                            %)
+                                                                         ps)))
                                         m))
         actx (assoc actx :in-ctor true)
         forms (get-in m [:member :body])

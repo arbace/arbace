@@ -1583,12 +1583,13 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
           ;; EventListenerList.add) it is listed too, as its cut Class object (c/class-val records it),
           ;; before them, when this package can name it (cut-type-expr): Class.isInstance, isAssignableFrom
           ;; and j2g's instanceof and checkcast of it (code/outside-interface?) walk the class's
-          ;; supertypes to it, true as on the JVM
-          ifaces (distinct (mapcat (fn up [i] (if (m/in-world? i)
-                                                [i]
-                                                (concat (when (and (env/interface? i) (cut-type-expr pkg #{i} (str "L" i ";")))
-                                                          [i])
-                                                        (mapcat up (:interfaces (m/info i))))))
+          ;; supertypes to it, true as on the JVM; review-1206: alone, as on the JVM (getInterfaces lists the direct
+          ;; superinterfaces), since its cut Class object lists its own superinterfaces, those outside the world as cut
+          ;; classes too (cut-closure, cut-forms); one this package cannot name still stands for its own
+          ifaces (distinct (mapcat (fn up [i] (cond
+                                                (m/in-world? i) [i]
+                                                (and (env/interface? i) (cut-type-expr pkg #{i} (str "L" i ";"))) [i]
+                                                :else (mapcat up (:interfaces (m/info i)))))
                                    (:interfaces dd)))
           ;; a compiled fn's code (S6, :c2j/code) has none: nothing reflects on it, its fn's
           ;; class is made at run time (SA154)
@@ -1684,14 +1685,19 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
   ;; 2026-12-01), which c/class-val gives only inside a function's state (c/*f*'s :pkg); one with no Class
   ;; object there (jrt's hand-written class without one, a class of arbace/lang named from jrt) stands for
   ;; its own supertypes, as one outside the world does
-  (let [cls (fn [i] (when (m/in-world? i) (cut-type-expr pkg cuts (str "L" i ";"))))]
+  (let [cls (fn [i] (when (m/in-world? i) (cut-type-expr pkg cuts (str "L" i ";"))))
+        ;; review-1206: a superinterface outside the world that is a cut interface too (cut-closure puts a cut interface's
+        ;; outside superinterfaces among the cuts) is named as its cut Class object, so that
+        ;; MouseListener.class.isAssignableFrom(MouseInputListener.class) holds as on the JVM
+        cls-i (fn [i] (or (cls i)
+                          (when (and (contains? cuts i) (env/interface? i)) (cut-type-expr pkg cuts (str "L" i ";")))))]
   (doall
   (for [n (sort classes)
-        ;; its superinterfaces in the world, one outside standing for its own (as a class's ifaces
+        ;; its superinterfaces in the world or cut, one outside standing for its own (as a class's ifaces
         ;; above): an annotation type's java.lang.annotation.Annotation, so that
         ;; Class.forName("java.lang.SuppressWarnings").asSubclass(Annotation.class) holds (JCS51's
         ;; TestElementsAnnotatedWith; queue 575)
-        :let [is (distinct (mapcat (fn up [i] (if (cls i) [i] (mapcat up (:interfaces (env/info i)))))
+        :let [is (distinct (mapcat (fn up [i] (if (cls-i i) [i] (mapcat up (:interfaces (env/info i)))))
                                    (:interfaces (env/info n))))
               ;; an annotation type is one (Class.isAnnotation: RoundEnvironment.getElementsAnnotatedWith's check)
               ann (some-> (:flags (env/info n)) (bit-and 0x2000) pos?)]]
@@ -1717,8 +1723,22 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                                  (m/jrt-sym pkg "Object_class"))))]
                                    (when (seq is)
                                      [:Interfaces (apply list 'lit (list 'slice (list '* (m/jrt-sym pkg "Class")))
-                                                         (map cls is))])
+                                                         (map cls-i is))])
                                    [:Go (str (nm/pkg-path pkg) "." (m/go-name n) " (cut)")]))))))))))
+
+(defn cut-closure
+  "The cut classes `cuts` (a set of internal names) with the superinterfaces outside the world of each cut interface,
+  transitively, those the platform declares (env/info): their cut Class objects, which cut-forms defines and names in
+  the cut interface's ClassInfo, so that the JVM's subtyping among interfaces outside the world holds (review-1206:
+  MouseInputListener's MouseListener and MouseMotionListener), and a class of the world implementing one lists only
+  its direct interfaces (class-registration)."
+  [cuts]
+  (loop [todo (seq cuts) acc (set cuts)]
+    (if-let [[n & more] todo]
+      (let [ups (when (and (not (m/in-world? n)) (env/info n) (env/interface? n))
+                  (remove #(or (contains? acc %) (m/in-world? %) (nil? (env/info %))) (:interfaces (env/info n))))]
+        (recur (seq (concat more ups)) (into acc ups)))
+      acc)))
 
 (defn support-table-forms
   "The member table entries of jrt's statics and methods that j2g writes (J2G-NOTES.md, phase
