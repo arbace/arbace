@@ -28870,3 +28870,25 @@ what a process computes, and the three steps above show it.
 
 Alternatives considered: keeping the caller's GOMEMLIMIT when set. The lines' 4000MiB is below these processes' live heaps, which
 is the problem, and a verb's own variable states the intent where a blanket one does not.
+
+## 2026-12-06 — Rust: the GOMEMLIMIT rule takes a quarter of MemAvailable, at most 4500MiB (queue 600k, VM)
+
+552ef3678's rule (a third of MemAvailable at each process's start, at most 7000MiB) overcommitted once nine lines were running
+probes. Each process took a third of the same MemAvailable when processes started close together. Seven reached 6 to 8 GB at once,
+MemAvailable fell to 3 GB, and the coordinator stopped one probe to keep the OOM killer away. GOMEMLIMIT is a soft limit, so it is
+what bounds a GOGC=200 heap; at 7000MiB each batch grew to about 7 GB.
+
+The rule in bin/lib/repr-rust/gomem.bash is now a quarter of MemAvailable, at least 1800MiB and at most 4500MiB, the cgroup cap
+and the gate as before. The coordinator offered two options: this one, or counting the rsi and lib-unit batch processes already
+running and dividing. This one is simpler and deterministic. A count misses the processes that start in the same seconds, which is
+how the overcommit happened.
+
+The cost, measured on the same unwind probe as runs A to C (record configuration, RF_PROBE_CODEGEN=1, GOGC 200; .tmp/q600k/perfD.*;
+started at 16:05 once 15 GB was available, host load about 18):
+- run D, RF11_GOMEMLIMIT=4500MiB: 480 s user CPU, 10m03 wall, peak 4.8 GB (bodies 90 s, facts 285 s, judge 97 s);
+- against run C at 7000MiB: 216 s, 6m14, 7.0 GB; and run A at the old 1800MiB with GOGC 50: 764 s, 15m02, 3.9 GB.
+At 4500MiB the batch's heap ends near the limit, so the collector works harder in the facts and judge phases. Of the saving over A,
+4500MiB keeps 284 s of 548, 37% less CPU than A, at about 2 GB less per process than 7000MiB. Outputs byte-identical to A, B and C.
+
+A run with memory to spare (the host's records, one probe alone) can set RF11_GOMEMLIMIT=7000MiB (LIB_UNIT_GOMEMLIMIT for
+lib-unit's steps) and get run C's figure.
