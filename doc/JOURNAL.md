@@ -29033,3 +29033,78 @@ an `(indirect ALLOC 0)` as for io::Error::WRITE_ALL_EOF.
 Expected export changes: hashbrown's export gains TableLayout::new (raw-{impl#3}-new). Nothing else in the exports. In runs, a
 library body naming a generic constant at concrete arguments, whose value eval-const-whole gives, is now marked and taken
 natively instead of refused.
+
+## 2026-12-06 — Rust C2: hashbrown's `[Tag; Group::WIDTH]` evaluated, static_empty and RawTableInner::new exported, RawTableInner::NEW evaluated (queue 600k, VM)
+
+What: the follow-up of the TABLE_LAYOUT entry, on 600k-tl be99baebc. RawTableInner::NEW is `RawTableInner::new()`, and new's
+`Group::static_empty().as_ptr().cast_mut().cast()` names sse2's `static_empty() -> &'static [Tag; Group::WIDTH]`, where
+`WIDTH = mem::size_of::<Self>()` and `struct Group(x86::__m128i)`. collect left that length `[:cexpr "Group::WIDTH"]`, so
+core_check's writer threw on the signature and left it out of hashbrown's interface. The export then refused RawTableInner::new:
+"a method call without its callee: cast". rustc's type_of writes the length evaluated: 16.
+
+Fix:
+- arbace/rust/front/collect.ae, eval-int*'s :path: `TYPE::NAME`, where the first segment is a struct, enum or union of the crate,
+  is the constant NAME of its one inherent impl. The constant is evaluated in that impl, with Self bound to the impl's self type.
+  The resolver leaves the type-relative path unresolved, so only the type is resolved.
+- collect.ae, eval-int*'s size_of: a type the earlier cases do not size is lowered and sized by const-layout (new).
+  const-layout gives [SIZE ALIGN EXACT] on x86_64 for primitives, thin pointers, arrays of an evaluated length, tuples and
+  structs, as layout_of's univariant lays them out:
+  - repr(Rust): the fields' sum rounded up to the largest alignment (rustc orders the fields by alignment, and each size is a
+    multiple of its alignment);
+  - repr(C): in declaration order, each field at its alignment. This is read from a local `#[repr(C)]` and from a dependency's
+    native interface's `:repr "C"`.
+  A local struct's fields come from its Field definitions. Another crate's come from the interface's facts: core::arch's from
+  core's whole pass since 600i's 97061bd7f, so __m128i's one field `[i64; 2]`. That is the layout fact used, not a table of SIMD
+  types. Enums, unions, parameters, and a local repr(packed), repr(align) or repr(simd) are not sized (nil).
+  EXACT is false for another crate's struct, because the interface carries no repr for std's own crates' structs, and
+  repr(align) and repr(simd) raise the alignment (__m128i's is 16, its field's 8). Such a struct is sized alone or as a struct's
+  only field, never beside another field, so Group (a newtype of __m128i) is 16.
+  The limit: another crate's repr(align) or repr(packed) struct, or a repr(simd) whose lanes are not a power of two, would be
+  sized from its fields. A grep of core's, alloc's, std's and the vendored crates' sources finds no such size_of in a constant
+  or a length on this target. The only `TYPE::CONST` lengths are hashbrown's Group::WIDTH. The only size_of of a named type in
+  a constant is std's android-only LONG_BIT and core's SizedTypeProperties::SIZE, whose Self is a trait parameter.
+- arbace/rust/front/alloc_check.ae, deps-setup: the dependencies' interface pass takes core::arch's facts (core-arch-native:
+  LIB_CORE_NATIVE, else LIB_CORE_CACHE's core-whole-iface.edn.native.edn), as the export's setup has since 97061bd7f. Without
+  them the pass could not size __m128i, and hashbrown's cached interface (CACHE/deps/hashbrown-iface.edn) kept the signature
+  out. Without the file nothing changes.
+- arbace/rust/front/build_run.ae, eval-promoted: a borrow of a field of a pointer's pointee, `_1 = &((*_3).1)`. This is
+  static_empty's `&ALIGNED_TAGS.tags` through its promoted `&ALIGNED_TAGS`. The result is the pointer moved to the field's
+  offset in the pointee's layout, its provenance kept, as CTFE projects the place. The first probe (nw1, below) stopped there:
+  "the call of …static_empty promoted: a projected place".
+- test/rust/front/lib-unit-hashbrown-keys.txt: control-group-sse2-{impl#0}-static_empty and raw-{impl#11}-new.
+- test/rust/front/assoc_len1.rs and rind_test.ae (`bin/rust-front rind-test`), new cases:
+  - static_empty's `&'static [u8; 16]`;
+  - the body's AlignedTags field `[u8; 16]`;
+  - another crate's struct as the only field (`Lanes(Wrapping<[i64; 2]>)`): 16;
+  - negative: beside another field (`Mixed(Wrapping<[i64; 2]>, u32)`), unevaluated;
+  - negative: an enum, unevaluated.
+  The program's asserts pass under the host's rustc.
+- test/rust/front/pack_compare_test.ae (`bin/rust-front pack-compare-test`), new cases for eval-promoted's field borrow:
+  `&(*p).1` gives the pointer at 16 with its allocation kept; `&(*p).0` gives it at 0; without the pointee's layout, refused.
+
+Checked:
+- `bin/rust-front rind-test` passes, 12 cases. Before the fix, static_empty's output was `[:cexpr "Group::WIDTH"]`.
+- hashbrown's dependency interface was made afresh (the cached one removed, LIB_CORE_NATIVE 600i's ipass/x86): 2 facts more,
+  static_empty's signature (`(array Tag "16" "…static_empty::{constant#0}")`) and its body's ADT AlignedTags. Nothing else
+  changed.
+- `lib-unit export hashbrown` (.tmp/q600k/lu-t): 142 bodies, 0 refused. Against 600i's lu-s31d (139), anonymous region numbers
+  masked, the export adds TableLayout::new, static_empty and RawTableInner::new. HashMap::insert also differs (one more bool
+  local), but it does so with be99baebc's collect too (exported alone, .tmp/q600k/insold.edn). That difference is in the trial
+  base, not from this change.
+- `bin/rust-front pack-compare-test` passes, 262 cases.
+- The warm vectors probe on RawTable::<T>::new and RawTableInner::fallible_with_capacity, in the record configuration
+  (RF11_GOMEMLIMIT=4500MiB, RF_CONST_TRACE), before the field borrow (.tmp/q600k/nw1.out): both still the record's on NEW
+  ("135"). eval-const-whole reached static_empty and stopped at the projected place.
+- The same probe after it (.tmp/q600k/nw2.out):
+  - RawTable::<T>::new (two instances): pack-compare-hashbrown equal-o0, native.
+  - RawTableInner::fallible_with_capacity: equal-o0, native, with 175 more bodies.
+  - Both controls differ.
+  NEW's value is judged by value against the record's `(indirect alloc117 0)` (be99baebc's judgment). eval-local-const's
+  attempts before eval-const-whole still trace their refusals; they are harmless.
+
+Not run: a codegen probe (RF_PROBE_CODEGEN=1).
+
+Expected export changes: hashbrown's export gains static_empty and RawTableInner::new (142 bodies, 0 refused, with
+be99baebc's TableLayout::new). Its dependency interface gains static_empty's signature and AlignedTags, once
+CACHE/deps/hashbrown-iface.edn is made again with core::arch's facts (LIB_CORE_NATIVE or LIB_CORE_CACHE). The cache is kept
+until it is removed.

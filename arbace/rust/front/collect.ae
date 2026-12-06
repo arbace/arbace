@@ -954,6 +954,54 @@
                   (some-> (:expr (:node (def-of (second r)))) byte-str-len)))))
     nil))
 
+(declare scope-of self-of module-of type-of)
+
+(defn- const-layout
+  "queue 600k: a lowered type's [SIZE ALIGN EXACT] on x86_64, for a constant's `size_of::<T>()` (hashbrown's sse2 Group, `WIDTH
+  = mem::size_of::<Self>()` of `struct Group(x86::__m128i)`), from the definitions' fields and the interface's (core::arch's from
+  core's whole pass since 97061bd7f: __m128i's one field `[i64; 2]`): primitives, thin pointers, arrays of an evaluated length,
+  tuples and structs as layout_of's univariant lays them out (repr(Rust) orders the fields by alignment, each size a multiple of
+  its alignment, so the size is their sum rounded up to the largest alignment; repr(C) in their order, each field at its
+  alignment); nil when not known here (an enum, a union, a parameter, a local repr(packed), repr(align) or repr(simd)). EXACT is
+  false for another crate's struct, whose repr the interface does not carry (repr(align) and repr(simd) raise the alignment:
+  __m128i's is 16, its field's 8), so such a struct is sized alone or as a struct's only field, never beside another field"
+  ([t] (const-layout t 0))
+  ([t depth]
+   (let [rec (fn [u] (when (< (long depth) 32) (const-layout u (inc (long depth)))))
+         univ (fn [ls c?]
+                (when (every? some? ls)
+                  (cond (empty? ls) [0 1 true]
+                        (and (= 1 (count ls)) (not (nth (first ls) 2))) (first ls)
+                        (not-every? #(nth % 2) ls) nil
+                        :else (let [al (long (apply max (map second ls)))
+                                    up (fn [n a] (* (long a) (quot (+ (long n) (dec (long a))) (long a))))
+                                    sz (if c? (reduce (fn [off [s a]] (+ (long (up off a)) (long s))) 0 ls) (reduce + (map first ls)))]
+                                [(up sz al) al true]))))]
+     (case (first t)
+       :bool [1 1 true]
+       :char [4 4 true]
+       (:int :uint :float) (when-let [n (get {"8" 1 "16" 2 "32" 4 "64" 8 "128" 16 "size" 8} (subs (str (second t)) 1))] [n n true])
+       :fnptr [8 8 true]
+       ;; a thin pointer: its pointee sized (known here)
+       (:ref :ptr) (when (rec (if (= :ref (first t)) (nth t 3) (nth t 2))) [8 8 true])
+       :array (let [[_ el n] t k (when (= :cval (first n)) (parse-long (str (second n))))]
+                (when-let [[s a e] (when k (rec el))] [(* (long k) (long s)) a e]))
+       :tuple (univ (mapv rec (second t)) false)
+       :adt (let [[_ id args] t]
+              (if (number? id)
+                (let [d (def-of id)
+                      reprs (set (filter #(str/starts-with? % "Repr") (mapcat (fn [a] (filter string? (:toks a))) (:attrs (:node d)))))]
+                  (when (and (= "Struct" (:kind d)) (every? #{"Repr" "ReprC" "ReprRust" "ReprTransparent"} reprs))
+                    (univ (vec (for [f @*defs* :when (and (= "Field" (:kind f)) (= id (:parent f)))]
+                                 (some-> (type-of (:id f)) (subst args) rec)))
+                          (contains? reprs "ReprC"))))
+                (let [a (get (:adts *si*) id)]
+                  (when (and (= "Struct" (str (:kind a))) (= 1 (count (:variants a))))
+                    ;; (a dependency's native interface writes `:repr "C"`, core_check's: in its fields' order)
+                    (when-let [[s al] (univ (vec (for [[_ st] (:fields (first (:variants a)))] (rec (subst (sty->ty st) args)))) (= "C" (:repr a)))]
+                      [s al false])))))
+       nil))))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -988,7 +1036,9 @@
                   (some-> (cond (and (= :tup (:kind t)) (empty? (:elts t))) 0
                                 (prim-of t) (prim-of t)
                                 (and (#{:ptr :ref} (:kind t)) (thin? (:ty (:mt t)))) 8
-                                :else nil)
+                                ;; queue 600k: a struct's (`Self` in its inherent impl: hashbrown's sse2 Group, 16), by its lowered
+                                ;; type's const-layout
+                                :else (some-> (try (lower-ty t) (catch Throwable _ nil)) const-layout first))
                           bigint)))))
     :binary (let [a (eval-int* (:lhs x)) b (eval-int* (:rhs x))]
               (when (and a b)
@@ -1067,6 +1117,26 @@
                                      :when (and im (nil? (:trait im)) (prim? (:self im)))]
                                  (bigint (:value c)))]
                         (when (and (seq vs) (apply = vs)) (first vs))))))))
+          ;; queue 600k: `Group::WIDTH` (hashbrown's sse2 `static_empty() -> &'static [Tag; Group::WIDTH]`, the length type_of
+          ;; writes evaluated, 16): the constant of the one inherent impl of the crate's struct, enum or union the first segment
+          ;; names, evaluated in that impl (Self its self type: `WIDTH = mem::size_of::<Self>()`); the resolver leaves the
+          ;; type-relative path unresolved, so the type alone is resolved
+          (let [segs (:segs (:path x))]
+            (when (and (= 2 (count segs)) (< (long *const-depth*) 16) (nil? (:args (second segs))))
+              (let [r (try (res-def (assoc (:path x) :segs [(first segs)] :res nil)) (catch Throwable _ nil))]
+                (when (and (= :local (first r)) (#{"Struct" "Enum" "Union"} (str (nth r 2))))
+                  (let [nm (str (:ident (second segs)))
+                        cands (for [d @*defs*
+                                    :when (and (= [:value nm] (:data d)) (str/starts-with? (str (:kind d)) "AssocConst"))
+                                    :let [pd (some-> (:parent d) def-of)]
+                                    :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd)))
+                                               (= (second r) (second (try (self-of (:id pd)) (catch Throwable _ nil)))))]
+                                d)]
+                    (when (= 1 (count cands))
+                      (let [d (first cands)]
+                        (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *self-ty* (self-of (:id d))
+                                  *module* (module-of (:id d)) *body* nil]
+                          (some-> (:expr (:node d)) eval-int*)))))))))
           (when (< (long *const-depth*) 16)
             (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
               (cond (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
