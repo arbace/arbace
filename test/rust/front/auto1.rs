@@ -73,4 +73,12 @@ impl std::ops::AddAssign<u8> for W<u16> { fn add_assign(&mut self, r: u8) { self
 impl std::ops::AddAssign<u16> for W<u32> { fn add_assign(&mut self, r: u16) { self.0 += r as u32; } }
 fn op_assign_lv() -> usize { let mut w = W(Default::default()); w += 1u8; std::mem::size_of_val(&w) }
 
+// A5: the unsizing's `T: Unsize<dyn Dy>` obligations infer the pointee's variables (Vec<u8> by the one impl), behind a raw
+// pointer, a reference and a Box; a trait object's upcast to the same principal at `_` takes its arguments
+impl Dy for Vec<u8> { fn f(&self) -> u8 { self.len() as u8 } }
+fn unsize_ptr() -> *mut dyn Dy { let b = Box::into_raw(Box::new(Vec::new())); let p: *mut dyn Dy = b; p }
+fn unsize_ref() -> u8 { let v = Vec::new(); let r: &dyn Dy = &v; r.f() }
+fn unsize_box() -> u8 { let b: Box<dyn Dy> = Box::new(Vec::new()); b.f() }
+fn unsize_dyn(d: &dyn Bar<u32>) -> usize { let e: &dyn Bar<_> = d; std::mem::size_of_val(e) }
+
 fn main() {}

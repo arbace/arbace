@@ -11,7 +11,8 @@
   the trait ref the object answers (the blanket impl's item at another argument), its vtable slot by trait ref; A3, a function
   constant's symbol (resolve_for_fn_ptr) of a trait method on a trait object: an impl for the dyn type's item, the virtual one's
   ReifyShim, a call's constant at the blanket impl its item; A4, an overloaded compound assignment's `L: OpAssign<R>` inferring L's
-  variables (the built body's local types, as rustc's). `bin/rust-front auto-test`."
+  variables (the built body's local types, as rustc's); A5, the unsizing coercions' `T: Unsize<dyn ..>` obligations inferring the
+  pointee's variables, and the upcast to the same principal its arguments. `bin/rust-front auto-test`."
   (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.rust.front.mono :as mono]
             [arbace.rust.front.typeck :as tc]))
 
@@ -88,7 +89,13 @@
           ;; queue 600l, A4 (and A5): a body's local types as the build writes them, against rustc's built MIR's
           (doseq [[nm i want] [["op_assign_lv" 1 "W<u16>"]]]
             (let [got (second (:ty (nth (:locals (get by nm)) i nil)))]
-              (check (str nm "'s _" i ": " (pr-str got) " (rustc's built MIR: " want ")") (= want got)))))
+              (check (str nm "'s _" i ": " (pr-str got) " (rustc's built MIR: " want ")") (= want got))))
+          ;; queue 600l, A5: every local's type without a hole, the pointee's as rustc's
+          (doseq [[nm want] [["unsize_ptr" "std::vec::Vec<u8>"] ["unsize_ref" "std::vec::Vec<u8>"] ["unsize_box" "std::vec::Vec<u8>"]
+                             ["unsize_dyn" "&dyn Bar<u32>"]]]
+            (let [tys (mapv #(str (second (:ty %))) (:locals (get by nm)))]
+              (check (str nm "'s locals: " (pr-str tys) " (rustc's: " want ", no `_`)")
+                     (boolean (and (some #(= want %) tys) (not-any? #(re-find #"[<, ]_[>,]" %) tys)))))))
         (let [g (some #(when (and (= "Fn" (:kind %)) (= "goals" (str (second (:data %))))) %) (c/defs))
               ins (vec (:inputs (c/fndef-sig (:id g))))]
           (check (str "goals' " (count ins) " parameters") (= 23 (count ins)))
