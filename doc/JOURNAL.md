@@ -33813,3 +33813,39 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   446 qualifiers the scan cannot resolve are nested classes of other program classes (`Methods$Inv` 333, `Methods$MthDesc`
   84, ...), java.base's `BigInteger` and `Map$Entry`, and type names it cannot place. None names java.desktop.
 - This change moves `gate_key` (6d55244b to a47036f1).
+
+## 2026-12-06: j2g: a private redeclaration of a package-private method renames its family apart (G4's gson)
+
+- G4's j2g run (the Ghidra demo's headless analyzer; `.tmp/keep/g2-r2-1206/g4-build4.log`, report.edn's
+  `:package-private-overrides`) ended with one error and no Go compiled: `com/google/gson/stream/JsonReader.locationString()`,
+  package-private, "is redeclared by `com/google/gson/internal/bind/JsonTreeReader` in another Java package; Go would override
+  it". In G4's forms (gson 2.x, as upstream) JsonTreeReader, a final class in `com.google.gson.internal.bind`, declares its own
+  `locationString()` **private**.
+- Cause: JCS122's renaming (`arbace.j2g.model/pp-families`, `key-families`) only looked at virtual declarations (`vdecl`,
+  `virtual-member?`: not private), so a private redeclaration made no pair and the family stayed unrenamed; the check
+  (`arbace.j2g.checks/package-private-overrides`) counts any non-static redeclaration, private ones too, and refused it. The
+  error was a true one: in Go the private method takes the dispatch name, a leaf's method `LocationString__...` beside the
+  forwarder of the inherited one (a duplicate), a non-leaf's `Impl_LocationString__...` shadowing the superclass's promoted
+  implementation (its forwarders would call the private one). Java: a private method overrides nothing (JVMS 5.4.5), and is
+  legal only over package-private methods of other packages, which it cannot see.
+- Fix (generic): `key-families` takes the translated classes' private instance declarations (`pdecl`) as a pair's other side
+  over every package-private declaration of another package in their superclass chain, so the package-private family is
+  renamed `NAME-pp-PKG` and the private method keeps its name; `compute-pp-families` looks for keys with a private
+  redeclaration too; `vbase` finds a private declaration first in the receiver's chain, as method resolution does (without
+  it a private self-call `(.loc this)` in the subclass called the renamed family: the unit test caught it). A pair j2g cannot
+  rename stays the error, now with its reason (`pp-families`' `:refused`, the check's `:reason`, printed by main.ae): its
+  family holds an interface's method, or a jrt class's (fixed Go names), or a declaration overrides both sides.
+  Alternative considered: renaming the private method instead (it is only called directly); rejected, since the existing
+  family renaming already carries every place a name is used, and the private method's name then stays Java's.
+- Tests: `test/j2g/unit.ae`'s `test-pp-override` extended with JCS122's fixture `test/j2g/unit/ppover`'s new R (package p,
+  package-private `loc`, public `callLoc`), RL (package q, final, private `loc`, as JsonTreeReader) and RN with RN2 (package q,
+  a non-leaf private `loc`): R's family renamed `loc-pp-p`, RL's and RN's not; no pair of R's refused; R's `callLoc` calls
+  `Loc_pp_p__I`, RL's `rlCall` its private `Loc__I`, RN's `rnCall` its `Impl_Loc__I`; R's `loc` on an RL and an RN2 is R's
+  (the JDK's answer, 1), RL and RN2 forward `Loc_pp_p__I` to R's implementation and define no `Loc__I`; the control (A2, S2,
+  T2) still refused, its reason "a declaration overrides both sides". Negative control: with HEAD's model, checks and main
+  7 checks of the test fail. `bin/j2g-unit` on G4's host (`n2-1205/.tmp/g4-host-arbace`): 434 pass, the 7 known failures
+  (`type annotations`, six `invokers`) only.
+- G4's other families: the check iterates every translated class and every translated subclass in another package, so its
+  one error was G4's only such pair among translated classes (a package-private method of a jrt class is outside its reach,
+  as before). Not translated again here: that j2g run is the night's.
+- `doc/go/J2G-SPEC.md` §4.4 amended. This change moves `gate_key` (a47036f1 to db3f3608): j2g is embedded.

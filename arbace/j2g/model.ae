@@ -835,6 +835,12 @@
   [c [name desc]]
   (let [mm (find-method c name desc)] (when (and mm (virtual-member? mm)) mm)))
 
+(defn- pdecl
+  "Class c's own private instance declaration of k = [name desc], or nil."
+  [c [name desc]]
+  (let [mm (find-method c name desc)]
+    (when (and mm (private? mm) (not (static? mm)) (not= "<init>" name) (not= "<clinit>" name)) mm)))
+
 (defn pp-name
   "The family name of method name in Java package pkg (go-mname): NAME-pp-PKG, the package's
   slashes as dashes; munged into Go as NAME_pp_PKG. A Java name cannot hold a dash."
@@ -848,12 +854,18 @@
   directly when cy is an interface, y is public or protected, or both are in one Java package
   (JVMS 5.4.5), and through overrides. The families are the components of direct overriding; one
   that holds the overridden side of a pair (y in a superclass of cx that x does not override) is
-  renamed after y's package, unless it holds an interface's or a class's that j2g does not
-  translate (jrt's Go is not renamed): the pair is then left to the check (checks/
-  package-private-overrides, an error)."
+  renamed after y's package. A private instance method x of a translated class is a pair's other
+  side too (2026-12-06, gson's JsonTreeReader.locationString over JsonReader's package-private
+  one): it overrides nothing, and Java allows it only over methods it cannot see, package-private
+  ones of other packages, whose dispatch name its own Go method (a leaf's, or a non-leaf's Impl_)
+  would take. A family is not renamed when it holds an interface's or a class's that j2g does not
+  translate (their Go names are fixed), or the pair's other side (a declaration that overrides both
+  sides): the pair is then left to the check (checks/package-private-overrides, an error), its
+  reason in :refused. {:renames {[c name desc] renamed-name} :refused {[y name desc] reason}}."
   [k Ts]
   (let [dT (filter #(and (not (interface? %)) (vdecl % k)) Ts)
-        ds (vec (distinct (concat dT (for [c dT s (all-supertypes c) :when (and (not= s c) (vdecl s k))] s))))
+        pT (filter #(and (not (interface? %)) (pdecl % k)) Ts)
+        ds (vec (distinct (concat dT (for [c (concat dT pT) s (all-supertypes c) :when (and (not= s c) (vdecl s k))] s))))
         dset (set ds)
         direct (into {} (for [x ds]
                           [x (vec (for [y (all-supertypes x)
@@ -873,23 +885,35 @@
         comp-of (into {} (for [x ds] [x (root x)]))
         members (group-by comp-of ds)
         ;; the pairs: y in a superclass of cx, which x does not override
-        pairs (for [x ds :when (not (interface? x))
-                    :let [r (reach x)]
-                    y (rest (superclass-chain x))
-                    :when (and (contains? dset y) (not (r y)))]
-                [x y])
-        forced? (fn [c] (some #(or (interface? %) (not (translated? %))) (members c)))
-        renamed (reduce (fn [acc [x y]]
-                          (let [c (comp-of y)]
-                            (if (or (contains? acc c) (forced? c) (= c (comp-of x)))
-                              acc
-                              (assoc acc c (pp-name (first k) (java-pkg y))))))
-                        {} (sort-by (comp vec reverse) pairs))]
-    (into {} (for [[c nm] renamed x (members c)] [[x (first k) (second k)] nm]))))
+        pairs (concat
+               (for [x ds :when (not (interface? x))
+                     :let [r (reach x)]
+                     y (rest (superclass-chain x))
+                     :when (and (contains? dset y) (not (r y)))]
+                 [x y])
+               ;; a private redeclaration: every package-private declaration above it of another
+               ;; package (the only ones Java lets it redeclare) keeps its dispatch name apart
+               (for [x pT
+                     y (rest (superclass-chain x))
+                     :when (and (contains? dset y) (pp-method? (vdecl y k)) (not= (java-pkg x) (java-pkg y)))]
+                 [x y]))
+        why (fn [c x]
+              (cond (some interface? (members c)) "its family holds an interface's method, whose Go name is fixed"
+                    (some #(not (translated? %)) (members c)) "its family holds a method of a class j2g does not translate (jrt's), whose Go name is fixed"
+                    (= c (comp-of x)) (str "a declaration overrides both sides (" x "'s family is the same)")))
+        [renamed refused]
+        (reduce (fn [[acc ref] [x y]]
+                  (let [c (comp-of y)]
+                    (cond (contains? acc c) [acc ref]
+                          (why c x) [acc (assoc ref c (why c x))]
+                          :else [(assoc acc c (pp-name (first k) (java-pkg y))) ref])))
+                [{} {}] (sort-by (comp vec reverse) pairs))]
+    {:renames (into {} (for [[c nm] renamed x (members c)] [[x (first k) (second k)] nm]))
+     :refused (into {} (for [[c why] refused :when (not (contains? renamed c)) x (members c)] [[x (first k) (second k)] why]))}))
 
 (defn- compute-pp-families
-  "{:renames {[c name desc] renamed-name} :names #{name} :keys {renamed-name name}} of translated
-  classes T (key-families of each key that has a pair)."
+  "{:renames {[c name desc] renamed-name} :refused {[c name desc] reason} :names #{name}
+  :keys {renamed-name name}} of translated classes T (key-families of each key that has a pair)."
   [T]
   (let [Ts (vec (sort T))
         classes (remove interface? Ts)
@@ -901,10 +925,12 @@
                             mm (methods-of n)
                             :when (pp-method? mm)
                             :let [k [(:name mm) (:desc mm)]]
-                            :when (some #(and (not= (java-pkg %) (java-pkg n)) (vdecl % k)) sub)]
+                            :when (some #(and (not= (java-pkg %) (java-pkg n)) (or (vdecl % k) (pdecl % k))) sub)]
                         k)))
-        renames (into {} (mapcat #(key-families % Ts) ks))]
+        fs (map #(key-families % Ts) ks)
+        renames (into {} (mapcat :renames fs))]
     {:renames renames
+     :refused (into {} (mapcat :refused fs))
      :names (set (map second (keys renames)))
      :keys (into {} (for [[[_ n _] r] renames] [r n]))}))
 
@@ -915,7 +941,7 @@
   (let [x (:T *w*)
         cache (:vmethods-cache *w*)]
     (cond
-      (nil? x) {:renames {} :names #{} :keys {}}
+      (nil? x) {:renames {} :refused {} :names #{} :keys {}}
       (or (nil? cache) (instance? arbace.lang.IDeref x)) (compute-pp-families (T))
       :else (let [d (or (::pp @cache)
                         (::pp (swap! cache update ::pp #(or % (delay (compute-pp-families (T)))))))]
@@ -941,13 +967,14 @@
 
 (defn vbase
   "The Go method name (nm/method-base) of instance method name desc called on (or referred to
-  through) class o: its declaration's, the first in o's superclass chain, renamed when in a
-  family (go-mname)."
+  through) class o: its declaration's, the first in o's superclass chain (a private one too, as
+  method resolution finds it: a private redeclaration's own name), renamed when in a family
+  (go-mname)."
   [o name desc]
   (let [f (pp-families)]
     (if (or (empty? (:renames f)) (not (contains? (:names f) name)))
       (nm/method-base name desc)
-      (let [c (some #(when (vdecl % [name desc]) %) (superclass-chain o))]
+      (let [c (some #(when (or (vdecl % [name desc]) (pdecl % [name desc])) %) (superclass-chain o))]
         (nm/method-base (if c (go-mname c name desc) name) desc)))))
 
 (defn- class-access

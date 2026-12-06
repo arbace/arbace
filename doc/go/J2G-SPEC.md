@@ -1234,7 +1234,14 @@ package-private implementations above its own that it does not override (`reach/
 family j2g cannot rename stays the error: one holding an interface's method or a jrt class's
 (their Go names are fixed), or a declaration that overrides both sides (`p.T extends q.S extends
 p.A`, T's method overriding A's package-private one and S's public one). A world without a pair,
-the shipped program's, names everything as before.
+the shipped program's, names everything as before. **As built (2026-12-06, the Ghidra demo's G4: gson's
+`JsonTreeReader.locationString`, private, over `JsonReader`'s package-private one)**: a private instance
+method of a subclass in another package is a pair's other side too: it overrides nothing, and Java allows it
+only over package-private methods it cannot see, whose dispatch name its own Go method (a leaf's method, a
+non-leaf's `Impl_`) would take; so the package-private family is renamed, the private method keeps its name
+(`vbase` finds it first in the receiver's chain, as method resolution does). The check's error names why a
+pair stays one (`m/pp-families`' `:refused`: an interface's method, a jrt class's, or a declaration
+overriding both sides).
 
 **Locals, parameters, labels.** Local and parameter names are kept, munged as Clojure's
 `munge` does for the characters Go does not allow (hand-written Java forms use Clojure names:
