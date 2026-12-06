@@ -11,7 +11,8 @@
         (relative to BASE; $NAME/... under --root NAME=DIR; a coordinate g:a:v in the Maven
         repository); before them the line `outside` with :outside's values (platform,
         class-path: the declarations outside the world j2g takes, A8 and A8b), then, when there are rules, `roots-by` with :roots-by's rules
-        (G4's A28: one EDN map a value); first among
+        (G4's A28: one EDN map a value; a {:names-in GLOBS} rule's globs and an A28 rule's $NAME/... or absolute
+        :name-suffixes globs resolved as the paths are) and `roots-by-files` with the files those globs match; first among
         them :jdk-extra's modules (A15, the program's world extension: kind jdk, the JDK
         module's source directories in jdk26u's tree, $jdk26u/src/MODULE/{share,unix,linux}/classes,
         its closure and its j2g variants)
@@ -28,7 +29,8 @@
         tree's, as a class path loads it, a later tree's differing copy listed in FILE (`REL
         MODULE` a line, MODULE the tree's directory name) and an equal one silent"
   (:require [arbace.string :as str]
-            [arbace.java.io :as io])
+            [arbace.java.io :as io]
+            [arbace.j2g.meta :as meta])
   (:import (java.io File PushbackReader)))
 
 (defn- read-edn [f]
@@ -62,12 +64,18 @@
       (fail file ": :roots-by is a vector of rules {:subtype-of CLASS :name-suffixes GLOBS} (A28)"))
     (doseq [r rules]
       (when-not (map? r) (fail file ": a :roots-by rule is a map: " (pr-str r)))
-      (when-let [bad (seq (remove #{:subtype-of :name-suffixes :concrete} (keys r)))]
+      ;; {:names-in GLOBS}: the own classes the files the globs match name (files of the tree, outside the resources)
+      (when (contains? r :names-in)
+        (when-let [bad (seq (remove #{:names-in} (keys r)))]
+          (fail file ": :roots-by: a :names-in rule has no other key: " (vec bad) " in " (pr-str r)))
+        (when-not (strs? (:names-in r))
+          (fail file ": :roots-by :names-in is a glob over the file system ($NAME/..., absolute or under the base) or a vector of them: " (pr-str r))))
+      (when-let [bad (when-not (contains? r :names-in) (seq (remove #{:subtype-of :name-suffixes :concrete} (keys r))))]
         (fail file ": :roots-by: unknown keys " (vec bad) " in " (pr-str r)))
-      (when-not (strs? (:subtype-of r))
+      (when-not (or (contains? r :names-in) (strs? (:subtype-of r)))
         (fail file ": :roots-by needs :subtype-of, a class's binary name or a vector of them: " (pr-str r)))
-      (when-not (strs? (:name-suffixes r))
-        (fail file ": :roots-by needs :name-suffixes, a glob over the modules' resources (a file of one suffix a line) or a vector of them: " (pr-str r)))
+      (when-not (or (contains? r :names-in) (strs? (:name-suffixes r)))
+        (fail file ": :roots-by needs :name-suffixes, a glob over the modules' resources or ($NAME/..., absolute) the file system (a file of one suffix a line) or a vector of them: " (pr-str r)))
       (when-not (contains? #{nil true false} (:concrete r))
         (fail file ": :roots-by :concrete is true (the default) or false: " (pr-str r))))))
 
@@ -243,8 +251,21 @@
     ;; the declarations outside the world j2g takes (A8, A8b): the program's line, before the modules'
     (println (tsv-line "outside" (map name (:outside j))))
     ;; the reflective roots by rule (G4's A28): the rules, one EDN map a value, after `outside`
+    ;; the rules' globs over the file system resolved as the model's paths: a :names-in rule's all ($NAME/..., absolute, else
+    ;; under base), an A28 rule's :name-suffixes those that are $NAME/... or absolute (the rest match the resources' paths);
+    ;; the files they match listed in `roots-by-files` (bin/java-project's roots-by-files.sha256, in the program's key)
     (when (seq (:roots-by j))
-      (println (tsv-line "roots-by" (map pr-str (:roots-by j)))))
+      (let [vs (fn [g] (if (string? g) [g] g))
+            fs? (fn [^String g] (or (str/starts-with? g "$") (str/starts-with? g "/")))
+            rules (for [r (:roots-by j)]
+                    (if (contains? r :names-in)
+                      {:names-in (mapv rp (vs (:names-in r)))}
+                      (update r :name-suffixes (fn [g] (let [v (mapv #(if (fs? %) (rp %) %) (vs g))]
+                                                         (if (string? g) (first v) v))))))
+            globs (mapcat (fn [r] (if (:names-in r) (:names-in r) (filter #(str/starts-with? % "/") (vs (:name-suffixes r))))) rules)]
+        (println (tsv-line "roots-by" (map pr-str rules)))
+        (when-let [fs (seq (distinct (mapcat meta/glob-files globs)))]
+          (println (tsv-line "roots-by-files" fs)))))
     ;; the resources outside META-INF the program accepts in two modules that differ (the first module's): after `outside`
     (when (seq (:resource-shadow j))
       (println (tsv-line "resource-shadow" (:resource-shadow j))))

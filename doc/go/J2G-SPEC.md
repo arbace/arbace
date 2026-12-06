@@ -859,6 +859,33 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     `.clj`, `.cljc`: a `:main NS` program's namespaces, compiled in the second round after the prune) also by its
     simple name (a namespace's `(import '(p C))`); the services' files and the metadata are left to their own,
     conditional rules. The resources keep a class from the pruning without rooting it for the reach.
+  - **Names in files outside the resources** (2026-12-06, branch `j2g-namesin-1206`: G4's every run stopped at
+    `IllegalArgumentException: Invalid remote interface 'ghidra.framework.remote.RemoteRepositoryHandle'`, Ghidra's
+    `Ghidra/Framework/FileSystem/data/client.rmi.serial.filter` naming five remote interfaces, `remoteIf=p.C;`, that
+    Ghidra loads by `Class.forName` and tests with `isAssignableFrom`, read from its release tree and named by no form).
+    A second kind of `--roots-by` rule (`:java :roots-by`), `{:names-in GLOB-or-[GLOB ...]}`: the files of the file
+    system the globs match (`meta/glob-files`: `*` and `?` within a path's part, `**` across them; walked from the
+    longest leading directory without a wildcard; bin/java-project resolves `$NAME/...`, an absolute path, else the
+    model's base, as the model's paths, and lists the files in its plan's `roots-by-files` line, whose digests,
+    `WORK/roots-by-files.sha256`, are in the program's key) are read as Latin-1 (16 MiB at most a file), tokenized as the
+    resources' names are (`meta/text-names`, shared with the resources' scan: qualified tokens, dots as slashes, a
+    descriptor's leading `L` also dropped: `[Lp.C;`), and every own class a token names by its binary or internal name
+    is kept from the pruning and **rooted** by its initializer, the spec `p.C#<clinit>()V`: `Class.forName(name)`
+    initializes the class (JLS 12.4.1), so its static initializer is reached as the JDK runs it, and the class with its
+    supertypes is in the program, which `isAssignableFrom` needs; its constructors are not roots (a class named so is
+    no instance factory; A28's rule is for that). A token that is no own class (a JDK class, a package's `p.*`, a name
+    the program lacks) is ignored. `report.edn`'s `:roots-by` row of such a rule lists `:rule`, `:files` and `:classes`
+    (A28's rows `:suffixes` in place of `:files`); the prune's `:roots-by-kind` counts its roots under `:roots-by`. Unit
+    test: `bin/j2g-unit`'s `test-names-in` (the fixture test/j2g/unit/namesin: `ni.RemoteIf`, named only by
+    `data/client.rmi.serial.filter`, kept with its superinterface and translated by the reach, `ni.Main` holding no
+    constant naming it; the names of no own class ignored; the controls: without the rule both are pruned and not
+    reached, a rule of neither kind refused).
+    An A28 rule's `:name-suffixes` glob that is absolute (bin/java-project resolves a `$NAME/...` one into one) is read
+    from the file system the same way (`meta/glob-files`), a relative one still matched against the resources' paths:
+    G4's `$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest` had matched no resource, its rule rooting nothing (n2's G4
+    report: `:suffixes []`). Its files are listed and keyed with the `:names-in` rules' (`roots-by-files`). Unit test:
+    `test-roots-by-world`'s manifest outside the resources (test/j2g/unit/rootsby/tree), with HEAD's behaviour, an
+    unresolved `$NAME/...` glob reading nothing, as the control.
   - **A pruned class reached at run time.** It stays declared, marked analyzed with the failure "pruned before the
     analysis (j2g --prune, A30): ..." (its own header and member failures dropped from the load's), and is not analyzed
     or translated. A kept class's code that used one (an edge the scan missed) gets the refusal's stubs (A7): reach

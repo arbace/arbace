@@ -657,7 +657,27 @@
              (let [ks (#'jm/root-keys "rb.FooPlugin#<init>()V")]
                (and (= (sort (map second ks)) ["<clinit>" "<init>"])
                     (= 2 (count (filter #(= "<init>" (second %)) (#'jm/root-keys "rb.FooPlugin#<init>"))))))))
-    (check "roots-by world: control: without rules nothing is rooted by rule" (and (empty? (:rules none)) (empty? (:roots none))) (pr-str none))))
+    (check "roots-by world: control: without rules nothing is rooted by rule" (and (empty? (:rules none)) (empty? (:roots none))) (pr-str none))
+    ;; a manifest of the tree outside the resources (tree/Mod/data/ExtensionPoint.manifest: Plain), by an absolute glob (bin/java-project
+    ;; resolves $NAME/... into one); tree/Other/doc's manifest (OtherPlugin) matched by no glob
+    (let [tree (str (.getAbsolutePath (io/file "test/j2g/unit/rootsby/tree")))
+          fs-roots (fn [r]
+                     (w/with-world world
+                       (binding [m/*run* true env/*declared* (:classes e)]
+                         (let [o {:roots-by [r]} pm (jm/program-meta o "jdk/forms" udata)]
+                           (assoc (#'jm/meta-roots (assoc o :program-meta pm)) :suffixes (:rule-suffixes pm))))))
+          fs (fs-roots {:subtype-of "rb.Base" :name-suffixes (str tree "/*/data/ExtensionPoint.manifest")})
+          both (fs-roots {:subtype-of "rb.Base" :name-suffixes ["data/ExtensionPoint.manifest" (str tree "/*/data/ExtensionPoint.manifest")]})
+          head (fs-roots {:subtype-of "rb.Base" :name-suffixes "$tree/*/data/ExtensionPoint.manifest"})]
+      (check "roots-by world: an absolute glob reads the tree's manifest outside the resources: Plain rooted"
+             (and (= [["Plain"]] (:suffixes fs)) (= ["rb.Plain#<init>()V"] (:roots fs))) (pr-str (:suffixes fs) (:roots fs)))
+      (check "roots-by world: a resource glob and an absolute glob in one rule: both files' suffixes"
+             (and (= [["Plugin" "Analyzer" "Plain"]] (:suffixes both))
+                  (= #{"rb.FooPlugin#<init>()V" "rb.BarAnalyzer#<init>()V" "rb.Plain#<init>()V"} (set (:roots both))))
+             (pr-str (:suffixes both) (:roots both)))
+      (check "roots-by world: control (HEAD's behaviour): a glob neither absolute nor a resource's path ($NAME/... unresolved) reads nothing, roots nothing"
+             (and (= [[]] (:suffixes head)) (empty? (:roots head)) (= [[]] (map :classes (:rules head))))
+             (pr-str (:suffixes head) (:roots head))))))
 
 (defn test-properties
   "A13: j2g --property K=V (program.edn :properties): the pairs parsed in order, a value keeping its =, set in
@@ -2879,6 +2899,76 @@
     (check "prune: text-names: dotted and slashed names, a descriptor's L dropped"
            (= ["p/C$D" "p/q/C" "Lp/E" "p/E"] (vec (prune/text-names "x p.C$D y p/q/C (Lp/E;)"))))))
 
+(defn test-names-in
+  "--roots-by {:names-in GLOBS} (J2G-SPEC §4.1, \"Pruning before the analysis\"; G4's Ghidra client.rmi.serial.filter) over
+  test/j2g/unit/namesin: data/client.rmi.serial.filter, a file outside the resources, names ni.RemoteIf (remoteIf=ni.RemoteIf;),
+  which no form names (ni.Main finds it by Class.forName of a name read at run time): with the rule it is kept with its
+  superinterface SuperIf and rooted by its initializer (as Class.forName initializes it), so reach translates both; the
+  names in the file that are no own class (java.lang.String, ni.NoSuchClass) are ignored. Controls: without the rule
+  RemoteIf and SuperIf are pruned and not reached; Unnamed, which nothing names, is pruned either way; a rule of
+  neither kind is refused."
+  []
+  (let [dir "test/j2g/unit/namesin"
+        e (edge/read-edge "jdk/edge.edn")
+        rule {:names-in [(str dir "/data/*.serial.filter") (str dir "/none/*.filter")]}
+        in (meta/names-in-input rule)
+        pm (binding [m/*run* true env/*declared* (:classes e)] (jm/program-meta {:roots-by [rule]} "jdk/forms" {}))
+        roots {:specs ["ni.Main#main" "arbace.lang.Main#main"] :program-meta pm :roots-by [rule]}
+        _ (try (#'jm/advance-ids!) (catch Exception _ nil))
+        load (fn [prune-fn]
+               (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                 (w/load-world [{:root dir :tree true}
+                                {:files (for [c ["io/Serializable" "lang/constant/Constable" "lang/invoke/TypeDescriptor" "lang/reflect/AnnotatedElement"
+                                                 "lang/reflect/GenericDeclaration" "lang/reflect/Type"]]
+                                          (str "test/j2g/unit/forname/java/" c ".ae"))}]
+                               :variant-files [] :prune prune-fn)))
+        pfn (fn [rs] (fn [names forms] (prune/prune names forms rs)))
+        with (load (pfn roots))
+        without (load (pfn (-> roots (dissoc :roots-by) (assoc :program-meta (assoc pm :rule-suffixes [])))))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        mr (fn [world opts]
+             (w/with-world world
+               (binding [m/*run* true env/*declared* (:classes e)]
+                 (#'jm/meta-roots (assoc opts :program-meta (jm/program-meta opts "jdk/forms" {}))))))
+        reach (fn [world specs]
+                (w/with-world world
+                  (binding [m/*w* {:jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+                            env/*declared* (:classes e) edge/*edge* e]
+                    (try (dissoc (r/run {:roots (vec (concat [["ni/Main" "main" "([Ljava/lang/String;)V"]]
+                                                             (mapcat #'jm/root-keys specs)))}) :state)
+                         (catch Throwable t (.printStackTrace t) {:threw (str t)})))))
+        mw (mr with {:roots-by [rule]})
+        rw (reach with (:roots mw))
+        rn (reach without [])]
+    (check "names-in: --roots-by {:names-in GLOBS} parsed; a rule of neither kind refused"
+           (and (= [rule] (:roots-by (jm/parse-args ["--roots-by" (pr-str rule)])))
+                (try (jm/parse-args ["--roots-by" "{:names \"x\"}"]) false (catch Exception _ true))))
+    (check "names-in: the glob's file read, a glob matching nothing none; its qualified names, the own and the others"
+           (and (= [(str dir "/data/client.rmi.serial.filter")] (:files in))
+                (every? (:names in) ["ni/RemoteIf" "java/lang/String" "ni/NoSuchClass"]))
+           (pr-str in))
+    (check "names-in: an absolute glob matches the same file by its absolute path"
+           (= [(str (.getAbsolutePath (io/file dir)) "/data/client.rmi.serial.filter")]
+              (meta/glob-files (str (.getAbsolutePath (io/file dir)) "/d*/*.serial.filter")))
+           (pr-str (meta/glob-files (str (.getAbsolutePath (io/file dir)) "/d*/*.serial.filter"))))
+    (check "names-in: the fixture loads whole without failures" (let [wh (load nil)] (and (seq @(:compile-set wh)) (empty? (:failed wh))))
+           (let [wh (load nil)] (pr-str (:failed wh) (count @(:compile-set wh)))))
+    (check "names-in: with the rule RemoteIf and its superinterface kept, Unnamed pruned"
+           (= ["ni/Unnamed"] (:pruned (:prune with))) (pr-str (:prune with)))
+    (check "names-in: control: without the rule RemoteIf and SuperIf pruned too"
+           (= ["ni/RemoteIf" "ni/SuperIf" "ni/Unnamed"] (:pruned (:prune without))) (pr-str (:pruned (:prune without))))
+    (check "names-in: the rule roots the own class the file names by its initializer, the names of no own class ignored; the report's row lists the files and classes"
+           (and (= ["ni.RemoteIf#<clinit>()V"] (:roots mw))
+                (= [{:rule rule :files [(str dir "/data/client.rmi.serial.filter")] :classes ["ni/RemoteIf"]}] (:rules mw)))
+           (pr-str (:roots mw) (:rules mw)))
+    (check "names-in: reach with the rule's roots translates RemoteIf and SuperIf (Class.forName finds them)"
+           (and (some #{"ni/RemoteIf"} (:T rw)) (some #{"ni/SuperIf"} (:T rw)) (not (some #{"ni/Unnamed"} (:T rw))))
+           (pr-str (:threw rw) (sort (filter #(str/starts-with? % "ni/") (:T rw)))))
+    (check "names-in: control: without the rule reach does not"
+           (and (seq (:T rn)) (not (some #{"ni/RemoteIf"} (:T rn))))
+           (pr-str (:threw rn) (sort (filter #(str/starts-with? % "ni/") (:T rn)))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -2941,6 +3031,7 @@
   (test-outside)
   (test-outside-completion)
   (test-prune)
+  (test-names-in)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))

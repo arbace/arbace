@@ -748,7 +748,12 @@ data, `:java`:
   the program's own that is a subtype of one of the classes and whose simple name ends with a line (`#` comments, blank lines dropped) of a
   resource a glob matches is rooted with its no-argument constructor and initializer (a plugin framework's classes named by a manifest and loaded
   by `Class.forName`: Ghidra's `data/ExtensionPoint.manifest`). The read writes `--roots-by RULE` pairs into `WORK/outside.args`; j2g's report
-  lists each rule's classes (`:roots-by`). Without it nothing changes.
+  lists each rule's classes (`:roots-by`). Without it nothing changes. Since 2026-12-06 (branch `j2g-namesin-1206`) a `:name-suffixes` glob that
+  is `$NAME/...` or absolute is resolved as the model's paths and read from the file system (the tree's manifests, outside the resources: G4's
+  `$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest`, which as a resource glob matched nothing), a relative one matching the resources' paths as
+  before; and a second kind of rule, `{:names-in GLOB-or-[GLOB ...]}`, roots by its initializer every own class the files the globs match name
+  (doc/go/J2G-SPEC.md §4.1, "Names in files outside the resources"). Both kinds' files are listed in the plan's `roots-by-files` line, their
+  digests in `WORK/roots-by-files.sha256`, which the program's key reads.
 - **The commands.** `bin/java-project plan|sources|classes|read MODEL WORK` (MODEL a program's
   directory or a plan file holding the same map; `--root`, `--repository`, `--only M,...`, `--check
   front|nread`: each module also read from the native trees, the forms equal to javac's trees' as

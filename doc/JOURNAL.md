@@ -33984,3 +33984,69 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   build makes first (the runtime moved, so no base has it): the worktree's `.tmp/rbprops/rbprops-night.sh` (the big lock at 34 GiB).
 - Keys: `gate_key` 8c64a107 → 00f2e6e3, `arbace_runtime_key` 2fee78b1 → ab802263, `arbace_aot_key` 602e25fe → 80ce0942 (overlay/jdk and
   jdk/forms are the runtime).
+
+## 2026-12-06: j2g: `--roots-by {:names-in GLOBS}`, the class names in files outside the resources (G4's serial filter)
+
+- Why: G4 (Ghidra's headless analyzer built into Go, program.edn's `:prune true`, A30) stopped every run at
+  `IllegalArgumentException: Invalid remote interface 'ghidra.framework.remote.RemoteRepositoryHandle'`
+  (`.tmp/ghidra/work/run-g4/xruns/p4-hello.log`). Ghidra 12.2's
+  `Ghidra/Framework/FileSystem/data/client.rmi.serial.filter` (the release tree, not a resource of the program) names
+  five remote interfaces as `remoteIf=p.C;`, which Ghidra loads by `Class.forName` and tests with `isAssignableFrom`; no
+  form names them, so `--prune` pruned them (n2's G4 build, `report.edn`'s `:prune :pruned`).
+- What: a second kind of A28's rule, `{:names-in GLOB-or-[GLOB ...]}` (`--roots-by`, program.edn `:java :roots-by`;
+  doc/go/J2G-SPEC.md §4.1, "Pruning before the analysis", "Names in files outside the resources"). `arbace.j2g.meta`:
+  `glob-files` (a glob over the file system, `glob-regex`'s syntax), `names-in-input` (the files and their names, read as
+  Latin-1), `text-names` and `read-latin1` moved from `arbace.j2g.prune` (whose resources' scan uses them, unchanged), and
+  `rule-roots` gives such a rule's own classes the spec `p.C#<clinit>()V`. Rooted, not only kept (the resources' names
+  only keep): `Class.forName(name)` initializes the class (JLS 12.4.1), so its initializer is reached as the JDK runs it,
+  and reach translates the class with its supertypes, which `isAssignableFrom` needs; no constructor is rooted (A28's
+  kind is the one for instance factories). The program's `program-meta` reads each such rule's files once
+  (`:rule-suffixes`' entry a map `{:files :names}`); the report's `:roots-by` row is `{:rule :files :classes}`. `--roots-by`
+  now refuses a rule of neither kind. `test/java/project.ae` checks the kind (`:names-in` alone), resolves its globs as
+  the model's paths (`$NAME/...`, absolute, else the base) and prints the files they match in the plan's `names-in` line;
+  `bin/java-project` writes their digests to `WORK/names-in.sha256`, which `bin/arbace-go`'s program key reads (a file of
+  the tree changed rebuilds the program).
+- Tests: `bin/j2g-unit`'s `test-names-in` (fixture `test/j2g/unit/namesin`: `ni.RemoteIf`, named only by
+  `data/client.rmi.serial.filter`, kept with its superinterface `ni.SuperIf` and in reach's classes; `java.lang.String`
+  and `ni.NoSuchClass` in the file ignored; an absolute glob; controls: without the rule RemoteIf and SuperIf pruned and
+  not reached, `ni.Unnamed` pruned either way, a rule of neither kind refused): 9 passes. The whole `bin/j2g-unit`:
+  452 passes, the 7 failures known at a864ac6e5 ("type annotations" and six "invokers"), none new.
+  `bin/java-project plan` over a scratch model: the rule's `$fix/...` glob resolved, the `names-in` line listing the file;
+  a `:names-in` rule with another key refused.
+- Found on the way, not changed: G4's A28 rule (`{:subtype-of "ghidra.util.classfinder.ExtensionPoint" :name-suffixes
+  ["$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest"]}`) matches `:name-suffixes` against the program's resources'
+  paths, which `$ghidra/...` never is: n2's G4 report has `:suffixes []` and `:classes []` for it. Its globs are not
+  resolved by bin/java-project; the demo's plan decides (a resource-relative glob, or a `:names-in`-like reading of the
+  tree's manifests).
+- For G4's plan (`:java :roots-by`): `{:names-in ["$ghidra/Ghidra/*/*/data/*.serial.filter"]}`.
+- `gate_key` moves (j2g is embedded).
+
+## 2026-12-06: j2g: A28's `:name-suffixes` globs over the file system (G4's ExtensionPoint.manifest rule rooted nothing)
+
+- Why: found with the `:names-in` rule (entry above): G4's A28 rule `{:subtype-of "ghidra.util.classfinder.ExtensionPoint"
+  :name-suffixes ["$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest"]}` matched its globs against the program's resources'
+  paths only, which `$ghidra/...` (unresolved by bin/java-project) never is: n2's G4 report has `:suffixes [] :classes []`.
+  The coordinator asked for the generic fix on the same branch.
+- What: `arbace.j2g.meta/rule-suffixes` reads, beside the resources a relative glob matches (unchanged), every file an
+  absolute glob matches on the file system (`glob-files`), the resources' lines first, then the files', each in path
+  order. `test/java/project.ae` resolves an A28 glob that is `$NAME/...` or absolute as the model's paths (a relative
+  one stays a resources' glob), and one plan line, `roots-by-files` (renamed from the previous commit's `names-in`),
+  lists the files of both kinds' file-system globs; bin/java-project's digest file is `WORK/roots-by-files.sha256`
+  (renamed from `names-in.sha256`), read by bin/arbace-go's program key. doc/go/J2G-SPEC.md §4.1 and doc/go/BUILD.md's
+  `:roots-by` item updated.
+- Tests: `test-roots-by-world` gains a manifest outside the resources (`test/j2g/unit/rootsby/tree/Mod/data/`, `Plain`;
+  `tree/Other/doc/`'s matched by no glob): an absolute glob roots `rb.Plain`; a rule of a resource glob and an absolute
+  glob reads both; the control, HEAD's behaviour, an unresolved `$tree/...` glob: `:suffixes []`, nothing rooted. With
+  the previous commit's `meta.ae` the two new positive checks fail (`[[]] []`, and the resources' suffixes alone).
+  `bin/j2g-unit`: 455 passes, the 7 known failures.
+- G4's pinned tree (`bin/java-project plan` over a copy of `.tmp/ghidra/work/run-g4/program/program.edn` with the
+  `:names-in` rule added, the roots as bin/run-g4's `java_args`): the A28 glob reads 21 manifests
+  (Ghidra 12.2's `Debug/{Debugger-rmi-trace,Debugger,Framework-TraceModeling,ProposedUtils}`,
+  `Extensions/{SampleTablePlugin,SleighDevTools}`, `Features/{Base,ByteViewer,DecompilerDependent,FileFormats,FunctionGraph,
+  GraphServices,Sarif,VersionTracking}`, `Framework/{Docking,Emulation,Generic,Graph,Project,SoftwareModeling}`,
+  `Processors/JVM`), 74 distinct suffixes (`Analyzer`, `Loader`, `Exporter`, `Plugin`, `DataType`, ...); the `:names-in`
+  glob `Framework/FileSystem/data/client.rmi.serial.filter`. An estimate of what the rule now roots, without a build:
+  of n2's G4 forms (`forms.all`, 18,174 files) 763 top-level classes neither abstract nor interfaces have a simple name
+  ending with a suffix, 526 of them among the 6,826 top-level classes n2's build pruned; an upper bound, the subtype of
+  ExtensionPoint not checked (nested classes not counted).
+- `gate_key` moves (j2g is embedded).
