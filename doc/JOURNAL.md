@@ -28791,3 +28791,49 @@ MutToConstPointer as PtrToPtr, so a body with this coercion would hold a PtrToPt
 The snapshot's only `*const dyn` casts and locals are Unique's field reads in alloc's Box downcasts and std's resume_unwind
 RewrapBox::get, and core's `downcast_unchecked_ref`, `self as *const dyn Any`, which is already `PointerCoercion(Unsize, AsCast)`. The six
 samples' sources hold no such pointer either. A later export with this coercion takes Unsize, as rustc does.
+
+## 2026-12-06 — Rust: rsi-build's batches GC-bound; their GOMEMLIMIT and GOGC defaults, and the profile's next spot (queue 600k, VM)
+
+The lines' long rsi-build and rsi-probe runs were GC-bound. 600c's std probe spent two hours of codegen at about 45% CPU with
+8.4 GB resident, and threads and std took 3 to 4 hours a probe. A batch process ran under a fixed GOMEMLIMIT=1800MiB, against a
+live heap of 3 to 7 GB, and under the lines' GOGC=50 from their env.sh.
+
+Measured on unwind: one rsi-probe in the record configuration, RF_PROBE_CODEGEN=1, regex std::panic::catch_unwind, exports
+.tmp/q600k/lu31, GOMAXPROCS=2, all three on one worktree and warm state, with Go's CPU profile (ARBACE_CPUPROFILE) and RF_MEM_TRACE's
+phase marks; host load about 18 (.tmp/q600k/perf{A,B,C}.{out,time,pprof}):
+
+| run | GOMEMLIMIT, GOGC | user CPU | wall | peak RSS | bodies / facts / judge |
+|---|---|---|---|---|---|
+| A | 1800MiB, 50 | 764 s | 15m02 | 3.9 GB | 193 / 412 / 154 s |
+| B | 7000MiB, 50 | 314 s | 8m52 | 5.1 GB | 121 / 228 / 68 s |
+| C | 7000MiB, 200 | 216 s | 6m14 | 7.0 GB | 85 / 159 / 48 s |
+
+The three runs' outputs are byte-identical: front.tsv, inputs.tsv, c2-census.tsv, c2-classes.tsv, mono.log, build-run.log but the
+phase marks, unwind.ours.ll, the 211 pack-compare dumps and every rsi-probe verdict line. The only extra line, A's "state kept", is
+the probe state it wrote and B found.
+
+The profiles:
+- A: about 75% GC (scanSpan 70% cumulative, gcAssistAlloc 21%).
+- C: GC 36% (gcDrain), then the evaluator's analysis 29% (Compiler.analyze), the evaluated code's run 23%, and the reader 14%.
+
+The analysis is the namespaces of arbace/rust loaded from source in each process. Some load at start; others later, through
+with-program's require of expand and resolve and through requiring-resolve. Loading the batch's namespaces alone takes 134 s of
+CPU at 1800MiB, 44% of it in Compiler.commonPath. Its cause is arbace/lang/Compiler.ae's LocalBindingExpr constructor, the locals
+clearing analysis: each reference to a local is compared with every earlier reference site of that local, and commonPath conses
+both paths from the root (fwdPath). That is quadratic in a local's references and linear in the nesting depth, and arbace/rust's
+large functions (runtime-body*, the plan) reference locals hundreds of times. `:disable-locals-clearing` sets only canBeCleared,
+not this loop. The fix is the runtime's: skip the site analysis when locals clearing is off or the code is evaluated. The tools'
+host runs the seed's compiled Compiler, so it takes a re-seed. It was not done here (a DECISION for the host's re-seed window).
+
+Changes (bin/rust-front, rsi-build's batch processes):
+- 552ef3678: GOMEMLIMIT is RF11_GOMEMLIMIT when set. Else, outside the gate, a third of MemAvailable at the start, at least
+  1800MiB and at most 7000MiB, and at most 80% of the process's own cgroup memory.max (bin/heavy-lock's job group). Under the gate
+  (GATE_STEP_MEM_GIB) it is 1800MiB as before, capped by bin/gate-policy mem.
+- The next commit: GOGC is RF11_GOGC when set, else 200, jrt's own DefaultGOGC, rather than the caller's (the lines' 50). The soft
+  limit bounds the heap either way.
+The run logs both figures. Not changed: the other bin/rust-front verbs' own defaults (lib-unit's build at 2000MiB, compare at
+1500MiB), which are short runs.
+
+Alternatives considered: only documenting a higher RF11_GOMEMLIMIT (each line already passed one by hand, and the host's records
+did not); a fixed 7000MiB, which would ignore a busy host's MemAvailable and heavy-lock's caps; leaving GOGC to the caller, whose
+env.sh sets it for unrelated tools.
