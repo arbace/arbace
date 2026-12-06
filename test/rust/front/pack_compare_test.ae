@@ -1108,5 +1108,23 @@
              (binding [build/*closure-tys* {}]
                (build/needs-drop? [:closure "std::thread::lifecycle::spawn_unchecked::{closure#1}" [:fnsig [] [:tuple []]] [] [:upvars [:int "i32"]] :fn-once]))
              false))
+;; queue 600e (600e-83): the constants a body names, as rustc's collect_const_value reaches through their values: RandomState::new's
+    ;; promoted `&KEYS` names the thread_local!'s constant, whose body names its inline const, whose body reifies the closure (the
+    ;; ClosureOnceShim of `KEYS::{constant#0}::{closure#1}`, the record's); a generic constant, a function item and a constant the
+    ;; lookup lacks give none, a constant named twice one body
+    (let [keys "std::hash::random::{impl#0}::new::KEYS" inl (str keys "::{constant#0}")
+          cnst (fn [m] (list 'const "?" '(ty "?" (other "t")) (with-meta '(unevaluated "?") m)))
+          blk (fn [& ops] {:stmts (vec (for [o ops] (list 'assign '(place 1) (list 'use o)))) :term '(return)})
+          body-k {:name keys :blocks [(blk (cnst {:inline-def inl}))]}
+          body-c {:name inl :blocks [(blk (cnst {:nc [keys []]}))]}
+          lookup {keys body-k inl body-c}
+          new-fn {:name "RandomState::new" :blocks [(blk (cnst {:nc ["core::f" [[:int "i32"]]]}))]
+                  :promoted-bodies {0 {:blocks [(blk (cnst {:nc [keys []]}) (cnst {:nc [keys []]}) (cnst {:nc ["absent" []]}))]}}}]
+      (check "600e (600e-83): a promoted's constant, then its inline const, each once"
+             (mapv :name (br/const-operand-bodies [new-fn] lookup)) [keys inl])
+      (check "600e (600e-83) control: a generic constant and an absent one name no body"
+             (mapv :name (br/const-operand-bodies [{:blocks [(blk (cnst {:nc ["core::f" [[:int "i32"]]]}) (cnst {:nc ["absent" []]}))]}] lookup)) [])
+      (check "600e (600e-83) control: a lookup that throws is no body"
+             (br/const-operand-bodies [new-fn] (fn [_] (throw (ex-info "no" {})))) []))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

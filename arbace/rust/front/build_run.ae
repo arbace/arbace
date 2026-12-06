@@ -4103,6 +4103,29 @@
            (catch Throwable e (binding [*out* *err*] (println (str "rsi-probe: the state not kept (" (.getMessage e) ")")))))))
   facts)
 
+;; queue 600g (lib-unit L2's walk of constants), queue 600e (600e-83, the rounds too): what rustc's collector reaches through a
+;; constant's value (collect_const_value: a LocalKey's function pointer, thread_local!'s `|init| ..` reified in its inline const,
+;; whose ClosureOnceShim the record holds, RandomState::new's KEYS, mpmc's CONTEXT and DUMMY): the bodies of the constants a body
+;; names, for mono/unit-refs to walk as the bodies' own
+(defn const-operand-bodies
+  "The bodies of the non-generic constants BODIES name (a named constant's `(const ..)` operand, `:nc` [DEF ARGS] with no
+  arguments, an inline const's `:inline-def`), in their blocks and their promoteds', and of the constants those name in turn,
+  each def once, by CONST-BODY (a def's body, or nil: none, or it threw)"
+  [bodies const-body]
+  (loop [todo (vec bodies) seen #{} acc []]
+    (if-let [b (peek todo)]
+      (let [ds (volatile! [])]
+        (letfn [(walk [x]
+                  (when (and (seq? x) (= 'const (first x)))
+                    (let [v (nth x 3 nil) [d as] (:nc (meta v)) d (if (string? d) d (:inline-def (meta v)))]
+                      (when (and (string? d) (empty? as)) (vswap! ds conj d))))
+                  (cond (seq? x) (doseq [y x] (walk y)) (vector? x) (doseq [y x] (walk y)) (map? x) (doseq [y (vals x)] (walk y))))]
+          (walk (:blocks b)) (doseq [pb (vals (:promoted-bodies b))] (walk (:blocks pb))))
+        (let [new (remove seen (distinct @ds))
+              nb (vec (keep #(try (const-body %) (catch Throwable _ nil)) new))]
+          (recur (into (pop todo) nb) (into seen new) (into acc nb))))
+      acc)))
+
 (defn native-run
   "The run's module from Arbace's own facts: the mono items, symbols, callees and caller locations, the function constants',
   statics' and lang items' symbols, the layouts; a fact mono refuses taken from the record (counted); core's bodies the
@@ -4445,6 +4468,20 @@
                                                             b)))
                                      shim-seen (java.util.HashSet.)
                                      shim-kinds #{"fnptr-shim" "closure-once-shim" "vtable-shim" "clone-shim"}
+                                     ;; (a library constant's exported body, each def once, under plan-run's bindings as lib-unit's in-lib
+                                     ;; gives them: const-operand-bodies' lookup)
+                                     const-memo (atom {})
+                                     const-body (fn [d]
+                                                  (if (contains? @const-memo d)
+                                                    (get @const-memo d)
+                                                    (let [b (try (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
+                                                                           *normalize-ty* (fn [t] (mono/normalize-ty n t))
+                                                                           *resolve-call* (fn [d args] (mono/resolve-call n d args))
+                                                                           *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
+                                                                   (const-whole-body d))
+                                                                 (catch Throwable _ nil))]
+                                                      (swap! const-memo assoc d b)
+                                                      b)))
                                      ;; (RF_ROUNDS_TRACE=1: each round's roots and drop shims' calls, `debug rounds K ..` lines)
                                      trace? (System/getenv "RF_ROUNDS_TRACE")
                                      shim-of (fn [[d args sym kind]]
@@ -4472,7 +4509,9 @@
                                          ;; `Box<u32>` as `Box<dyn Any + Send>`'s `<u32 as Any>::type_id`)
                                          fb (concat (map :body front) (when (zero? k) prog-bodies))
                                          callees (when (seq fb) (try (mono/unit-callees n fb) (catch Throwable _ nil)))
-                                         refs (when (seq fb) (try (mono/unit-refs n fb) (catch Throwable _ nil)))
+                                         ;; (queue 600e, 600e-83: and the bodies of the constants they name, rustc's collect_const_value:
+                                         ;; a thread_local!'s LocalKey, its closure's ClosureOnceShim, as lib-unit's L2 walks them)
+                                         refs (when (seq fb) (try (mono/unit-refs n (into (vec fb) (const-operand-bodies fb const-body))) (catch Throwable _ nil)))
                                          ;; (the items a call shim calls and, in the first round, the program's own calls: unit-callees
                                          ;; over those bodies alone, the instances' own calls the plan's)
                                          sb (concat (keep #(when (:kind %) (:body %)) front) (when (zero? k) prog-bodies))
@@ -5245,20 +5284,7 @@
                          ;; (queue 600g: the refs walk also the bodies of the non-generic constants the bodies name, their
                          ;; constants' in turn: a LocalKey's `|init| ..` reified in thread_local!'s constant, CTFE's function
                          ;; allocation the unit's codegen writes)
-                         cbodies (fn [bs]
-                                   (loop [todo (vec bs) seen #{} acc []]
-                                     (if-let [b (peek todo)]
-                                       (let [ds (volatile! [])]
-                                         (letfn [(walk [x]
-                                                   (when (and (seq? x) (= 'const (first x)))
-                                                     (let [v (nth x 3 nil) [d as] (:nc (meta v)) d (if (string? d) d (:inline-def (meta v)))]
-                                                       (when (and (string? d) (empty? as)) (vswap! ds conj d))))
-                                                   (cond (seq? x) (doseq [y x] (walk y)) (vector? x) (doseq [y x] (walk y)) (map? x) (doseq [y (vals x)] (walk y))))]
-                                           (walk (:blocks b)) (doseq [pb (vals (:promoted-bodies b))] (walk (:blocks pb))))
-                                         (let [new (remove seen (distinct @ds))
-                                               nb (vec (keep #(try (in-lib (fn [] (const-whole-body %))) (catch Throwable _ nil)) new))]
-                                           (recur (into (pop todo) nb) (into seen new) (into acc nb))))
-                                       acc)))
+                         cbodies (fn [bs] (const-operand-bodies bs (fn [d] (in-lib (fn [] (const-whole-body d))))))
                          callees (fn [bodies] (let [bs (with-inl bodies)]
                                                 (in-lib #(cond-> (mono/unit-callees n bs)
                                                            (not= "0" (System/getenv "LIB_UNIT_L2_REFS")) (into (mono/unit-refs n (into bs (cbodies bs))))
