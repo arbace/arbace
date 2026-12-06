@@ -4407,9 +4407,28 @@
             :else (block head (cond-> (body-lines env' body (if void? :stmt :return))
                                 (and void? (trailing-try-return? body)) (conj "return;")))))))
 
+(defn- compact-locals
+  "The body of a compact constructor with its components' locals named as they are written in it: a
+  component named nil is R/nil (the converter's member-name), its local too; it is printed as the local
+  nil, an unqualified symbol of that name (made here, never read), wherever it is not a call's head."
+  [comps body]
+  (let [qs (into {} (for [c comps :when (and (symbol? c) (namespace c))] [c (symbol (name c))]))
+        keep-meta (fn [old new] (if (meta old) (with-meta new (meta old)) new))
+        walk (fn walk [x]
+               (cond
+                 (and (symbol? x) (contains? qs x)) (with-meta (qs x) (meta x))
+                 (seq? x) (keep-meta x (apply list (if (contains? qs (first x))
+                                                     (cons (first x) (map walk (rest x)))
+                                                     (map walk x))))
+                 (vector? x) (keep-meta x (mapv walk x))
+                 (map? x) (keep-meta x (into (empty x) (map (fn [[k v]] [(walk k) (walk v)])) x))
+                 :else x))]
+    (if (seq qs) (map walk body) body)))
+
 (defn- ctor-lines [env [_ & more] ckind]
   (let [[opts [pv & body]] (split-opts more)
         m (meta pv)
+        body (if (:compact m) (compact-locals (remove #{'&} (:record-comps env)) body) body)
         tps (:type-params opts)
         sc (with-tparams (:scope env) tps)
         env1 (assoc env :scope sc)
