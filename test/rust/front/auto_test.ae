@@ -5,8 +5,16 @@
   coinductive cycle through an impl's where clauses (Node through Unique's, ANode through Arc's `T: Send + Sync`, Bad's Rc
   refusing), the crate's own negative and positive impls, and the review's agreements as controls; then (the host's second
   review) the built MIR's coercion of a mutable raw pointer made const: `*mut dyn Dy` to `*const dyn Dy` Unsize, as rustc's
-  `-Zdump-mir=built` writes it, `*mut [u8]` and `*mut u8` MutToConstPointer. `bin/rust-front auto-test`."
-  (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc]))
+  `-Zdump-mir=built` writes it, `*mut [u8]` and `*mut u8` MutToConstPointer; then queue 600l's cases of the host's review batch A
+  (queue 600's task file, \"host review batch A\"): A1, `p as *mut dyn Dy` (`*const`) of a thin pointer, the coercion's
+  `PointerCoercion(Unsize, AsCast)` then the PtrToPtr cast; A2, mono's callee of a trait method on a trait object, Virtual only at
+  the trait ref the object answers (the blanket impl's item at another argument), its vtable slot by trait ref; A3, a function
+  constant's symbol (resolve_for_fn_ptr) of a trait method on a trait object: an impl for the dyn type's item, the virtual one's
+  ReifyShim, a call's constant at the blanket impl its item; A4, an overloaded compound assignment's `L: OpAssign<R>` inferring L's
+  variables (the built body's local types, as rustc's); A5, the unsizing coercions' `T: Unsize<dyn ..>` obligations inferring the
+  pointee's variables, and the upcast to the same principal its arguments. `bin/rust-front auto-test`."
+  (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.rust.front.mono :as mono]
+            [arbace.rust.front.typeck :as tc]))
 
 (def ^:private send-t "core::marker::Send")
 (def ^:private sync-t "core::marker::Sync")
@@ -46,15 +54,48 @@
    ["RawSend(*const u8): Send (the crate's own `unsafe impl Send`)" send-t 22 true]])
 
 (defn -main [front-dir]
+  (binding [mono/*crates* (mono/load-crates "test/rust/front/std-crates.edn")]
   (let [bad (atom 0)
         check (fn [what ok] (println (if ok "ok  " "FAIL") what) (when-not ok (swap! bad inc)))]
     (bc/build-program front-dir "auto1"
       (fn [bodies]
         (let [by (into {} (for [[nm b] bodies] [nm b]))
-              cast-of (fn [nm] (some #(when (and (seq? %) (= 'cast (first %))) (second %)) (tree-seq coll? seq (:blocks (get by nm)))))]
+              casts-of (fn [nm] (vec (for [x (tree-seq coll? seq (:blocks (get by nm))) :when (and (seq? x) (= 'cast (first x)))] (second x))))
+              cast-of (fn [nm] (first (casts-of nm)))]
           (doseq [[nm want] [["m2c" "PointerCoercion(Unsize, Implicit)"] ["m2c_slice" "PointerCoercion(MutToConstPointer, Implicit)"]
                              ["m2c_sized" "PointerCoercion(MutToConstPointer, Implicit)"]]]
-            (check (str nm "'s coercion: " (pr-str (cast-of nm)) " (rustc's built MIR: " want ")") (= want (cast-of nm)))))
+            (check (str nm "'s coercion: " (pr-str (cast-of nm)) " (rustc's built MIR: " want ")") (= want (cast-of nm))))
+          ;; queue 600l, A1: check_cast's coercion for every cast, the same mutability's too: the first two casts of the body
+          (doseq [nm ["castm" "castc" "castmc"]]
+            (let [want ["PointerCoercion(Unsize, AsCast)" "PtrToPtr"] got (vec (take 2 (casts-of nm)))]
+              (check (str nm "'s cast: " (pr-str got) " (rustc's built MIR: " (pr-str want) ")") (= want got))))
+          ;; queue 600l, A2: mono's callee fact of each body's call (call-callee, as program-facts' callees), against rustc's instance
+          (let [callee (fn [nm] (some (fn [blk] (let [t (:term blk)] (when (and (seq? t) (= 'call (first t))) (mono/call-callee "auto1" (second t)))))
+                                      (:blocks (get by nm))))]
+            (doseq [[nm what ok?] [["call_i32" "the blanket impl's item at dyn Foo, `<dyn Foo as Bar<i32>>::m`"
+                                    #(and (= "item" (:kind %)) (re-find #"^_RNvX.*3FooEL_INt.*3BarlE1m" (str (:symbol %))))]
+                                   ["call_u32" "Virtual, slot 3" #(and (= "virtual" (:kind %)) (= 3 (:slot %)))]
+                                   ["two_i8" "Virtual, slot 3 (Baz<i8>'s segment)" #(and (= "virtual" (:kind %)) (= 3 (:slot %)))]
+                                   ["two_u8" "Virtual, slot 4 (Baz<u8>'s segment)" #(and (= "virtual" (:kind %)) (= 4 (:slot %)))]]]
+              (let [got (callee nm)]
+                (check (str nm "'s callee: " (pr-str (select-keys got [:kind :slot :symbol])) " (rustc's: " what ")") (boolean (and (map? got) (ok? got)))))))
+          ;; queue 600l, A3: the function constants' symbols (const-fsyms, as program-facts' and core-facts' fsyms), against rustc's
+          ;; (the host's nm of the program: the impl's `_RNvXs_..DNtB4_2TrEL_NtB4_5Other1g`, the shim `_RNSNvYDN..2TrEL_B5_1f5reifyB7_`)
+          (doseq [[nm c what re] [["fn_ptrs" "<dyn Dy as Other>::g" "the impl for dyn Dy's item" #"^_RNvX.*2DyEL_NtB.*5Other1g"]
+                                  ["fn_ptrs" "<dyn Dy as Dy>::f" "the virtual ReifyShim" #"^_RNSNvY.*2DyEL_.*1f5reify"]
+                                  ["call_i32" "<dyn Foo as Bar<i32>>::m" "the blanket impl's item" #"^_RNvX.*3FooEL_INt.*3BarlE1m"]]]
+            (let [got (get (mono/const-fsyms "auto1" [(get by nm)]) c)]
+              (check (str nm "'s " c ": " (pr-str got) " (rustc's: " what ")") (boolean (and (string? got) (re-find re got))))))
+          ;; queue 600l, A4 (and A5): a body's local types as the build writes them, against rustc's built MIR's
+          (doseq [[nm i want] [["op_assign_lv" 1 "W<u16>"]]]
+            (let [got (second (:ty (nth (:locals (get by nm)) i nil)))]
+              (check (str nm "'s _" i ": " (pr-str got) " (rustc's built MIR: " want ")") (= want got))))
+          ;; queue 600l, A5: every local's type without a hole, the pointee's as rustc's
+          (doseq [[nm want] [["unsize_ptr" "std::vec::Vec<u8>"] ["unsize_ref" "std::vec::Vec<u8>"] ["unsize_box" "std::vec::Vec<u8>"]
+                             ["unsize_dyn" "&dyn Bar<u32>"]]]
+            (let [tys (mapv #(str (second (:ty %))) (:locals (get by nm)))]
+              (check (str nm "'s locals: " (pr-str tys) " (rustc's: " want ", no `_`)")
+                     (boolean (and (some #(= want %) tys) (not-any? #(re-find #"[<, ]_[>,]" %) tys)))))))
         (let [g (some #(when (and (= "Fn" (:kind %)) (= "goals" (str (second (:data %))))) %) (c/defs))
               ins (vec (:inputs (c/fndef-sig (:id g))))]
           (check (str "goals' " (count ins) " parameters") (= 23 (count ins)))
@@ -65,4 +106,4 @@
                   ms (quot (- (System/nanoTime) t0) 1000000)]
               (check (str what ": " (pr-str got) " (rustc " want ", " ms " ms)") (= want got)))))))
     (println (str "auto-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
-    (System/exit (if (zero? @bad) 0 1))))
+    (System/exit (if (zero? @bad) 0 1)))))

@@ -28892,3 +28892,54 @@ At 4500MiB the batch's heap ends near the limit, so the collector works harder i
 
 A run with memory to spare (the host's records, one probe alone) can set RF11_GOMEMLIMIT=7000MiB (LIB_UNIT_GOMEMLIMIT for
 lib-unit's steps) and get run C's figure.
+
+## 2026-12-06 — Rust: the host's review batch A (front end): casts to trait objects, object candidates by trait ref, dyn methods as fn pointers, OpAssign and Unsize obligations (queue 600l, VM)
+
+The host's review batch A (queue 600's task file, "host review batch A: front end (typeck, mono)", queue commit cd85594fb)
+probed five findings against rustc 1.99.1 (`-Zdump-mir=built`, the executables' symbols, exit statuses). Each is fixed here
+by one commit on 600-s31-all 54f65922a (branch 600l), each with unit cases modelled on the host's programs in
+test/rust/front/auto1.rs, checked by test/rust/front/auto_test.ae (`bin/rust-front auto-test`, 600k's harness; about 40 s):
+- A1 61a1ca42f (typeck.ae check-casts!): check_cast tries the coercion for every cast; ours tried it for a raw pointer only from
+  mut to const, so `p as *mut dyn Tr` of a `*mut u8` (`*const` of a `*const u8`) stayed a thin-to-fat PtrToPtr with no vtable.
+  A clause for a raw pointer to a raw pointer to a trait object, any mutability, coerce! deciding. Cases castm, castc, castmc:
+  `PointerCoercion(Unsize, AsCast)` then the PtrToPtr cast (a raw pointer's cast stays a PointerCast in rustc).
+- A2 e4a062af5 (mono.ae object-candidate?, virtual-fact, virtual-call?): 600k-dyn's object candidate matched the trait by def;
+  rustc's assemble_candidates_from_object_ty matches the whole trait ref (match_normalize_trait_ref). The object's refs (the
+  principal and super-refs at their arguments, regions erased inside the dyn's map) against the call's trait ref, by def when the
+  walk finds none; the virtual slot by trait ref too (vtable-entries at the principal's arguments), by def as fallback. Cases:
+  `trait Foo: Bar<u32>` with a blanket `impl<T: ?Sized> Bar<i32> for T`: `<dyn Foo as Bar<i32>>::m` the blanket impl's item,
+  `Bar<u32>` Virtual slot 3; `trait Two: Baz<i8> + Baz<u8>`: Baz<u8>::z slot 4, Baz<i8>::z slot 3.
+- A3 dfac1f8c8 (mono.ae call-fsym, program-facts): resolve_for_fn_ptr's rule for a trait method on a trait object as a function
+  pointer: the virtual ReifyShim only when the object answers its trait ref, else the resolved item; program-facts' reified trait
+  methods by call-fsym (they took the unresolved [def args]'s symbol) and their resolved local item rooted. Cases (const-fsyms):
+  `<dyn Dy as Other>::g` of `impl<'a> Other for dyn Dy + 'a` the impl's item, `<dyn Dy as Dy>::f` the ReifyShim, a call's
+  constant at the blanket impl its item.
+- A4 be86e83fa (typeck.ae :assign-op): `L: OpAssign<R>` registered when L has variables too, as lookup_op_method always does:
+  `let mut w = W(Default::default()); w += 1u8;` with two impls is `W<u16>`, was `W<_>`.
+- A5 45e0bd0e9 (typeck.ae coerce!, dyn-upcast?): the unsizing arms (&T, raw pointers, Box/Rc/Arc/Unique/NonNull to a trait
+  object) register `T: Unsize<dyn ..>`'s nested obligations (the principal at its arguments, the projections; auto traits and the
+  region bound left out), so a pointee with variables is inferred (Vec<u8>, was Vec<_>); dyn-upcast?'s same principal unifies the
+  arguments (`&dyn Bar<_>` of a `&dyn Bar<u32>`).
+Each commit's cases fail on the tree before it (logs .tmp/q600l/a{2,3,5}-before.log; A1's and A4's from the scratch probe
+before.log) and pass after it: 36, 40, 43, 44, 48 of 48 (a1..a5.log). On the merge with 600e-82 (600e's review batch B,
+mono's TraitVPtr) the 48 pass too (merge-e82.log).
+
+Alternatives considered: A2 by unifying the refs in a snapshot (rustc's match) rather than comparing them with regions erased:
+the mono instances are concrete, so equality is the match, and the erasure covers the object's binder; A5 with the auto traits
+too: they bind no variable here and our auto-trait selection assumes variables, so they would only cost.
+
+The record configuration's check after them, at 45e0bd0e9 (all five): rsi-probe of unwind and panics as 600g's s31 kit README
+gives it (RF_NATIVE_IFACE=1, RF_NATIVE_NAMES, RF_EXTRA_IFACE explicit, the kit's slice 30 exports with 600c's Box Debug body,
+RF_PROBE_CODEGEN=1; core-attrs from .tmp/shared/core-attrs-e76 re-keyed for mono.ae; RF11_GOMEMLIMIT=4500MiB, one probe at a
+time), in the worktree .tmp/worktrees/q600l-p:
+- unwind: core's bodies from the pack 0, built natively 398; every fact N/N (callees 566/566, fn-symbols 417/417, locs 571/571,
+  vtables 5/5 ...), the pack-compare controls differing (.tmp/q600l/n-unwind.out, 21 min);
+- panics: core's bodies from the pack 0, built natively 451; every fact N/N (callees 647/647, fn-symbols 471/471, locs 652/652,
+  vtables 15/15 ...), the controls differing (.tmp/q600l/n-panics.out, 22 min).
+Both codegen lines are byte for byte 600k's at 141fbc10e (.tmp/q600k/s31-{unwind,panics}.out).
+
+Expected export changes: none from mono.ae (A2, A3: core_check and build.ae use only mono's local-attrs and type-id-hash); its
+key moves core-attrs' key, the content unchanged. A1: none in slice 30's snapshot (no exported PtrToPtr cast to a raw pointer to
+a trait object). A4: none expected; the seven bodies with an overloaded compound assignment it reaches are listed in be86e83fa.
+A5: none expected in the snapshot (every exported body is fully typed); it reaches 95 bodies with an unsizing cast to a trait
+object (alloc 9, core 34, panic_unwind 4, std 48), and a key whose export failed on such a variable may export now.

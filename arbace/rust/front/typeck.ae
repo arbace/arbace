@@ -1619,8 +1619,30 @@
   [a b]
   (let [pa (first (:principal (second a))) pb (first (:principal (second b)))]
     (and (every? (set (:autos (second a))) (:autos (second b)))
-         (or (nil? pb) (= pa pb)
-             (and pa (upcast-principal! (:principal (second a)) (:principal (second b))))))))
+         (or (nil? pb)
+             ;; (queue 600l, the host's review batch A5: the same principal's arguments unified, as the upcast relates the two
+             ;; principals: a target `dyn Bar<_>` of a `dyn Bar<u32>` is `dyn Bar<u32>`; it was left open, compared by def)
+             (and (= pa pb) (let [sn (snapshot)]
+                              (or (unify-all (vec (second (:principal (second a)))) (vec (second (:principal (second b)))))
+                                  (do (rollback! sn) false))))
+             (and pa (not= pa pb) (upcast-principal! (:principal (second a)) (:principal (second b))))))))
+
+(defn- unsize-obligations!
+  "queue 600l (the host's review batch A5): the unsizing of a type A to the trait object B, `A: Unsize<dyn Tr<..> + ..>`, and its
+  nested obligations, which coerce_unsized queues with the coercion (confirm_builtin_unsize_candidate's object arm): A implements
+  the object's principal at its arguments, the object's projections hold on A; selection then infers A's variables, as rustc's
+  (`let p: *mut dyn Tr = Box::into_raw(Box::new(Vec::new()));` with `impl Tr for Vec<u8>`: Vec<u8>, was Vec<_>). The auto traits
+  and the region bound are left out (they bind no variable here); the object's regions erased (its binder's included: no
+  region binds a variable); nothing for a trait object A (the upcast, dyn-upcast?) or an A not known yet"
+  [a b]
+  (let [a (shallow a) b (shallow b)
+        er (fn er [x] (cond (c/region? x) [:re-erased] (map? x) (into {} (for [[k v] x] [k (er v)])) (vector? x) (mapv er x) :else x))]
+    (when (and *obligations* (vector? b) (= :dyn (first b)) (vector? a) (not= :dyn (first a)) (not (tvar? a)))
+      (let [{:keys [principal projections]} (second b)]
+        (when principal
+          (swap! *obligations* conj [:trait [(first principal) (into [a] (er (vec (second principal))))]]))
+        (doseq [[ad pas term] projections]
+          (swap! *obligations* conj [:proj ad (into [a] (er (vec pas))) (er term)]))))))
 
 ;; queue 600 H4: a struct's Unsize (the builtin impl for structs, simplified): Foo<.., [T; N], ..> to Foo<.., [T], ..>, the same
 ;; struct whose type arguments are equal but one, an array that becomes a slice of its element (the struct's last field's
@@ -1661,7 +1683,9 @@
       ;; (a trait object to one of its principal or none: the builtin upcast, a region change at least)
       (and (= :ref (first f)) (= :ref (first t)) (= :dyn (first (shallow (nth t 3))))
            (or (not= :dyn (first (shallow (nth f 3)))) (dyn-upcast? (shallow (nth f 3)) (shallow (nth t 3)))))
-      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]]) true)
+      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+          (unsize-obligations! (nth f 3) (nth t 3))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
+          true)
       ;; coerce_borrowed_pointer: a reference to a reference type is reborrowed (`&*x`: the target's region is a new
       ;; one, so the no-op case `ty == a` does not arise), &mut to & included
       ;; the same 'static on both sides: `&'a *x` would be the type itself (the no-op case)
@@ -1686,7 +1710,9 @@
       ;; `*mut {closure}`, whose argument rustc unsizes before the transmute
       (and (= :ptr (first f)) (= :ptr (first t)) (or (second f) (not (second t))) (= :dyn (first (shallow (nth t 2))))
            (let [a (shallow (nth f 2))] (and (not (tvar? a)) (or (not= :dyn (first a)) (dyn-upcast? a (shallow (nth t 2)))))))
-      (do (adjust! e [["Pointer" to]]) true)
+      (do (adjust! e [["Pointer" to]])
+          (unsize-obligations! (nth f 2) (nth t 2))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
+          true)
       ;; RF12: *mut T to *const T: Pointer(MutToConstPointer) (coerce_raw_ptr)
       (and (= :ptr (first f)) (= :ptr (first t)) (second f) (not (second t)))
       (let [ok (unify (nth f 2) (nth t 2))]
@@ -1737,7 +1763,9 @@
                  (struct-tail-unsize? a b))))
       (let [a (shallow (first (nth f 2))) b (shallow (first (nth t 2)))]
         (cond (= :slice (first b)) (unify (second a) (second b))
-              (= :adt (first b)) (struct-tail-unsize! a b))
+              (= :adt (first b)) (struct-tail-unsize! a b)
+              ;; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
+              (= :dyn (first b)) (unsize-obligations! a b))
         (adjust! e [["Pointer" to]]) true)
       ;; coercing into a type variable: sup(?T, FROM), the value generalized (its free regions fresh variables)
       (and (tvar? t) (= :ty (second t)) (not (tvar? f))) (bind! t (generalize f))
@@ -3070,7 +3098,10 @@
                              ;; lookup_op_method's, so that selection and its impl's nested clauses infer R's variables: core_simd's
                              ;; Mask::to_array, `bytes &= Simd::splat(1i8)`, BitAndAssign<U> for Simd<T, N> where `Self: BitAnd<U,
                              ;; Output = Self>`, BitAnd<Simd<i8, N>> for Simd<i8, N> the one impl, splat's N; it was left `_`)
-                             (do (when (and *obligations* (has-var? rt)) (swap! *obligations* conj [:trait [tr [lt rt]]]))
+                             ;; (queue 600l, the host's review batch A4: and when L has variables, as lookup_op_method registers it
+                             ;; always: `let mut w = W(Default::default()); w += 1u8;` with `AddAssign<u8> for W<u16>` and
+                             ;; `AddAssign<u16> for W<u32>`, rv ambiguous above, R known: W<u16> by the one impl at R = u8, was W<_>)
+                             (do (when (and *obligations* (or (has-var? lt) (has-var? rt))) (swap! *obligations* conj [:trait [tr [lt rt]]]))
                                  (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]])))))
                        unit)
           :block (if (:label e)
@@ -3474,6 +3505,11 @@
                 (and (#{:fndef :closure} (first f)) (= :fnptr (first t)))
                 ;; RF13b: *mut T to *const T (coerce_raw_ptr: `self as _` to *const T)
                 (and (= :ptr (first f)) (= :ptr (first t)) (second f) (not (second t)))
+                ;; queue 600l (the host's review batch A): a raw pointer to a raw pointer to a trait object of any mutability
+                ;; (coerce_unsized's `*mut T: CoerceUnsized<*mut U>`, `*const T: CoerceUnsized<*const U>`): `p as *mut dyn Tr` of a
+                ;; `*mut u8` is rustc's `PointerCoercion(Unsize, AsCast)` then the PtrToPtr cast; it stayed a thin-to-fat PtrToPtr,
+                ;; with no vtable. coerce! decides (`*const T` to `*mut dyn` does not coerce, rolled back)
+                (and (= :ptr (first f)) (= :ptr (first t)) (= :dyn (first (shallow (last t)))))
                 (and (= :ref (first f)) (= :ref (first t)) (nth f 2) (not (nth t 2)))
                 ;; RF13d: &[T; N] to &[T] (an unsizing coercion: `self as &[T]` in the array's Index impl)
                 (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))))
