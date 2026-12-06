@@ -33934,3 +33934,39 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   whose `:cut` members the edge answers) or tests or casts one (its declaration asked of the edge); a scan of jdk/forms'
   `:implements` against the edge's 120 interfaces found none but false matches by simple name. The gate's `go-build` and
   `j2g-edge` steps would show any (then `bin/j2g-edge update` after a gate build).
+
+## 2026-12-06: j2g: `--roots-by {:names-in GLOBS}`, the class names in files outside the resources (G4's serial filter)
+
+- Why: G4 (Ghidra's headless analyzer built into Go, program.edn's `:prune true`, A30) stopped every run at
+  `IllegalArgumentException: Invalid remote interface 'ghidra.framework.remote.RemoteRepositoryHandle'`
+  (`.tmp/ghidra/work/run-g4/xruns/p4-hello.log`). Ghidra 12.2's
+  `Ghidra/Framework/FileSystem/data/client.rmi.serial.filter` (the release tree, not a resource of the program) names
+  five remote interfaces as `remoteIf=p.C;`, which Ghidra loads by `Class.forName` and tests with `isAssignableFrom`; no
+  form names them, so `--prune` pruned them (n2's G4 build, `report.edn`'s `:prune :pruned`).
+- What: a second kind of A28's rule, `{:names-in GLOB-or-[GLOB ...]}` (`--roots-by`, program.edn `:java :roots-by`;
+  doc/go/J2G-SPEC.md §4.1, "Pruning before the analysis", "Names in files outside the resources"). `arbace.j2g.meta`:
+  `glob-files` (a glob over the file system, `glob-regex`'s syntax), `names-in-input` (the files and their names, read as
+  Latin-1), `text-names` and `read-latin1` moved from `arbace.j2g.prune` (whose resources' scan uses them, unchanged), and
+  `rule-roots` gives such a rule's own classes the spec `p.C#<clinit>()V`. Rooted, not only kept (the resources' names
+  only keep): `Class.forName(name)` initializes the class (JLS 12.4.1), so its initializer is reached as the JDK runs it,
+  and reach translates the class with its supertypes, which `isAssignableFrom` needs; no constructor is rooted (A28's
+  kind is the one for instance factories). The program's `program-meta` reads each such rule's files once
+  (`:rule-suffixes`' entry a map `{:files :names}`); the report's `:roots-by` row is `{:rule :files :classes}`. `--roots-by`
+  now refuses a rule of neither kind. `test/java/project.ae` checks the kind (`:names-in` alone), resolves its globs as
+  the model's paths (`$NAME/...`, absolute, else the base) and prints the files they match in the plan's `names-in` line;
+  `bin/java-project` writes their digests to `WORK/names-in.sha256`, which `bin/arbace-go`'s program key reads (a file of
+  the tree changed rebuilds the program).
+- Tests: `bin/j2g-unit`'s `test-names-in` (fixture `test/j2g/unit/namesin`: `ni.RemoteIf`, named only by
+  `data/client.rmi.serial.filter`, kept with its superinterface `ni.SuperIf` and in reach's classes; `java.lang.String`
+  and `ni.NoSuchClass` in the file ignored; an absolute glob; controls: without the rule RemoteIf and SuperIf pruned and
+  not reached, `ni.Unnamed` pruned either way, a rule of neither kind refused): 9 passes. The whole `bin/j2g-unit`:
+  452 passes, the 7 failures known at a864ac6e5 ("type annotations" and six "invokers"), none new.
+  `bin/java-project plan` over a scratch model: the rule's `$fix/...` glob resolved, the `names-in` line listing the file;
+  a `:names-in` rule with another key refused.
+- Found on the way, not changed: G4's A28 rule (`{:subtype-of "ghidra.util.classfinder.ExtensionPoint" :name-suffixes
+  ["$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest"]}`) matches `:name-suffixes` against the program's resources'
+  paths, which `$ghidra/...` never is: n2's G4 report has `:suffixes []` and `:classes []` for it. Its globs are not
+  resolved by bin/java-project; the demo's plan decides (a resource-relative glob, or a `:names-in`-like reading of the
+  tree's manifests).
+- For G4's plan (`:java :roots-by`): `{:names-in ["$ghidra/Ghidra/*/*/data/*.serial.filter"]}`.
+- `gate_key` moves (j2g is embedded).
