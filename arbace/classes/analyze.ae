@@ -542,9 +542,22 @@
                           (= n "java/lang/Object") nil
                           :else {:t :class :name "java/lang/Object" :args []})
                     impl]))
-        ;; A8c: the interfaces the class's declaration outside the world adds (*completion*)
-        ifaces-t (if-let [more (when *completion* (*completion* :interfaces n (map :name ifaces-t)))]
-                   (concat ifaces-t (for [i more] {:t :class :name i :args []}))
+        ;; A8c: the interfaces the class's declaration outside the world adds (*completion*), in the
+        ;; platform's order and with its type arguments; their type variables must be the class's own and
+        ;; their classes exist, else the class is refused (a raw Comparable would have no bridge)
+        own-ifaces (mapv :name ifaces-t)
+        ifaces-t (if-let [all (when *completion* (*completion* :interfaces n (vec ifaces-t)))]
+                   (do (doseq [it all
+                               :when (not (some #{(:name it)} own-ifaces))
+                               :let [nodes (tree-seq coll? #(if (map? %) (vals %) (seq %)) (:args it))
+                                     tvs (remove (set tp-syms) (keep #(when (and (map? %) (= :tvar (:t %))) (:sym %)) nodes))
+                                     cls (remove env/info (keep #(when (and (map? %) (= :class (:t %))) (:name %)) nodes))]]
+                         (when (or (seq tvs) (seq cls))
+                           (fail (str "A8c: the platform's " (str/replace n "/" ".") " implements "
+                                      (str/replace (:name it) "/" ".") " with type arguments naming "
+                                      (str/join ", " (concat (map str tvs) (map #(str/replace % "/" ".") cls)))
+                                      ", which the world's class lacks: it cannot be completed"))))
+                       all)
                    ifaces-t)
         sig? (or (seq tps) (and super-t (t/generic? super-t)) (some t/generic? ifaces-t))
         sig (when sig?
@@ -553,6 +566,7 @@
     (update-decl! n assoc :headers-done true
                   :super (:name super-t) :interfaces (mapv :name ifaces-t)
                   :super-t super-t :interfaces-t (vec ifaces-t)
+                  :completed-interfaces (vec (remove (set own-ifaces) (map :name ifaces-t)))
                   :signature sig
                   :permits (mapv #(:name (pt %)) (get-in d [:opts :permits]))
                   :annotations (decl-annotations scope (:meta d) (cond (= kind :annotation) "ANNOTATION_TYPE"
@@ -950,12 +964,16 @@
             all-fields (vec (concat enum-fields record-fields fields))
             all-methods (vec (concat enum-methods record-methods methods ctors))
             ;; A8c: the methods the class's declaration outside the world adds (*completion*)
-            ;; (have: its own methods and the concrete ones it inherits: a method a variant cut so that
-            ;; the class inherits it is no outside member)
+            ;; (have: its own methods and the concrete ones it inherits through the supertypes it declares: a
+            ;; method a variant cut so that the class inherits it is no outside member; a default of an
+            ;; interface the completion added is not inherited so, the platform's override of it being one)
             all-methods (if-let [more (when (and *completion* (*completion* :completes? n nil))
                                         (*completion* :methods n
                                                       (concat (map (juxt :name :desc) all-methods)
-                                                              (for [s (rest (env/all-supertypes n))
+                                                              (for [s (distinct
+                                                                        (mapcat env/all-supertypes
+                                                                                (remove nil? (cons (:super d) (remove (set (:completed-interfaces d))
+                                                                                                         (:interfaces d))))))
                                                                     m (:methods (env/info! s))
                                                                     :when (not (has? (:flags m) Opcodes/ACC_ABSTRACT))]
                                                                 [(:name m) (:desc m)]))))]

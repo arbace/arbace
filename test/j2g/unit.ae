@@ -1580,8 +1580,8 @@
         (check "completion: control: with the declarations but no completion, Paints is refused (Color is no Paint)"
                (str/includes? (str (get fd "q/Paints")) "setPaint") (pr-str (get fd "q/Paints")))
         (check "completion: control: without the declarations Paints is refused" (contains? f0 "q/Paints"))
-        (check "completion: Color implements java.awt.Paint (the platform's), Transparency and Serializable kept"
-               (= ["java/awt/Transparency" "java/io/Serializable" "java/awt/Paint"] (w/with-world w1 (:interfaces (a/decl "java/awt/Color"))))
+        (check "completion: Color implements java.awt.Paint (the platform's), in the platform's order, then Transparency"
+               (= ["java/awt/Paint" "java/io/Serializable" "java/awt/Transparency"] (w/with-world w1 (:interfaces (a/decl "java/awt/Color"))))
                (pr-str (w/with-world w1 (:interfaces (a/decl "java/awt/Color")))))
         (check "completion: getComponents(ColorSpace, float[]) is an outside member naming java.desktop"
                (let [mm (color-method "getComponents" cs)]
@@ -1671,7 +1671,12 @@
                    (w/load-world [{:root "test/j2g/unit/paint" :tree true} {:files files}] :variant-files [])))
           ;; A8c's rule before: only an interface declared outside the world
           outside-only (let [f (outside/completion d)]
-                         (fn [what n have] (let [v (f what n have)] (if (= what :interfaces) (seq (remove env/from-source? v)) v))))
+                         (fn [what n have]
+                           (let [v (f what n have)]
+                             (if (= what :interfaces)
+                               (let [v (remove #(and (env/from-source? (:name %)) (not (some #{%} have))) v)]
+                                 (when (not= (set v) (set have)) (vec v)))
+                               v))))
           failed-of (fn [world] (into {} (for [[c msg] (:failed world)] [c msg])))
           w1 (load (outside/completion d))
           f1 (failed-of w1)
@@ -1682,8 +1687,8 @@
       (check "paint: the fixture's classes analyze (Painter, Funcs, Groups, the world's Paint, jrt's Color)"
              (not-any? #(contains? f1 %) ["pw/Painter" "pw/Funcs" "pw/Groups" "java/awt/Paint" "java/awt/Color"])
              (pr-str (select-keys f1 ["pw/Painter" "pw/Funcs" "pw/Groups" "java/awt/Paint" "java/awt/Color"])))
-      (check "paint: Color implements the world's java.awt.Paint, Transparency and Serializable kept"
-             (= ["java/awt/Transparency" "java/io/Serializable" "java/awt/Paint"] (color :interfaces)) (pr-str (color :interfaces)))
+      (check "paint: Color implements the world's java.awt.Paint, in the platform's order (Paint, Serializable), then Transparency"
+             (= ["java/awt/Paint" "java/io/Serializable" "java/awt/Transparency"] (color :interfaces)) (pr-str (color :interfaces)))
       (check "paint: Paint's abstract createContext is Color's outside member (its body throws)"
              (and cc (= :outside-member (:derived cc))) (pr-str cc))
       (check "paint: control: with A8c's rule before (outside interfaces only) Painter is refused at setPaint"
@@ -1715,7 +1720,75 @@
         (check "null-unbox: its Go unboxes the Long through jrt.NN (a NullPointerException when null, as Java's unboxing)"
                (and (contains? syms "NN") (contains? syms ".LongValue__J")) (pr-str value)))
       (check "switch-locals: control: the forms repr/java wrote before (the local in the first group's let) are refused"
-             (str/includes? (str (get f1 "pw/GroupsBefore")) "Bad set! target") (pr-str (get f1 "pw/GroupsBefore"))))))
+             (str/includes? (str (get f1 "pw/GroupsBefore")) "Bad set! target") (pr-str (get f1 "pw/GroupsBefore")))
+      ;; j2g-paint2-1206 (the review of j2g-paint-1206): the platform classes faked (java.awt.PwLevel, PwOdd, PwBox: the
+      ;; fixture's world variants) over the world's PwOrdered<T> and PwShape (a default area())
+      (let [pk (fn [n] [:arbace.j2g.outside/platform n])
+            cls (fn [n & args] {:t :class :name n :args (vec args)})
+            plat (fn [n ifaces supers methods]
+                   (edge/facets-value
+                     {:exists true :outside "java.desktop (the platform)"
+                      :info {:name n :flags 1 :super "java/lang/Object" :interfaces ifaces :interface? false :fields []
+                             :methods (vec (for [[nm desc fl] methods] {:name nm :desc desc :flags fl :throws []}))}
+                      :generics {:tparams [] :supers (vec (cons (cls "java/lang/Object") supers)) :methods []}}))
+            fake {(pk "java/awt/PwLevel") (plat "java/awt/PwLevel" ["java/awt/PwOrdered"]
+                                                [(cls "java/awt/PwOrdered" (cls "java/awt/PwLevel"))]
+                                                [["order" "(Ljava/awt/PwLevel;)I" 1] ["order" "(Ljava/lang/Object;)I" 0x1041]])
+                  (pk "java/awt/PwOdd") (plat "java/awt/PwOdd" ["java/awt/PwOrdered"]
+                                              [(cls "java/awt/PwOrdered" {:t :tvar :sym 'U})] [["order" "(Ljava/lang/Object;)I" 1]])
+                  (pk "java/awt/PwBox") (plat "java/awt/PwBox" ["java/awt/PwShape"] [(cls "java/awt/PwShape")]
+                                              [["area" "()D" 1] ["side" "()D" 1]])}
+            fd (reify arbace.lang.ILookup
+                 (valAt [_ k] (if (contains? fake k) (get fake k) (get d k)))
+                 (valAt [_ k nf] (if (contains? fake k) (get fake k) (get d k nf))))
+            ;; j2g-paint-1206's rules: the interface added raw; every concrete method of every supertype present
+            raw (fn [f] (fn [what n have]
+                          (let [v (f what n have)]
+                            (if (= what :interfaces)
+                              (when v (vec (for [it v] (if (some #{it} have) it (assoc it :args [])))))
+                              v))))
+            all-present (fn [f] (fn [what n have]
+                                  (f what n (if (= what :methods)
+                                              (concat have (for [s (rest (env/all-supertypes n)) mm (:methods (env/info! s))
+                                                                 :when (zero? (bit-and (long (:flags mm)) 0x0400))]
+                                                             [(:name mm) (:desc mm)]))
+                                              have))))
+            w3 (load (outside/completion fd))
+            wr (load (raw (outside/completion fd)))
+            wa (load (all-present (outside/completion fd)))
+            f3 (failed-of w3)
+            in (fn [w n k] (w/with-world w (k (a/decl n))))
+            order-bridge (fn [w] (some #(when (and (= "order" (:name %)) (= "(Ljava/lang/Object;)I" (:desc %))) %)
+                                       (in w "java/awt/PwLevel" :methods)))
+            area (fn [w] (some #(when (and (= "area" (:name %)) (= "()D" (:desc %))) %) (in w "java/awt/PwBox" :methods)))]
+        (check "generic: the fixture's classes analyze (PwLevel, PwBox, Ordered)"
+               (not-any? #(contains? f3 %) ["java/awt/PwLevel" "java/awt/PwBox" "java/awt/PwOrdered" "java/awt/PwShape" "pw/Ordered"])
+               (pr-str (select-keys f3 ["java/awt/PwLevel" "java/awt/PwBox" "java/awt/PwOrdered" "java/awt/PwShape" "pw/Ordered"])))
+        (check "generic: PwLevel implements PwOrdered<PwLevel>, its type argument the platform's Signature's"
+               (= [(cls "java/awt/PwOrdered" (cls "java/awt/PwLevel"))] (in w3 "java/awt/PwLevel" :interfaces-t))
+               (pr-str (in w3 "java/awt/PwLevel" :interfaces-t)))
+        (check "generic: so the analysis makes order(Object)'s bridge to order(PwLevel)"
+               (some? (order-bridge w3)) (pr-str (in w3 "java/awt/PwLevel" :methods)))
+        (check "generic: control: the interface added raw (j2g-paint-1206's rule), no bridge (a call through PwOrdered: AbstractMethodError)"
+               (and (= [(cls "java/awt/PwOrdered")] (in wr "java/awt/PwLevel" :interfaces-t)) (nil? (order-bridge wr)))
+               (pr-str (in wr "java/awt/PwLevel" :interfaces-t)))
+        (check "generic: a type argument naming a type variable the variant lacks is refused (PwOdd: PwOrdered<U>)"
+               (str/includes? (str (get f3 "java/awt/PwOdd")) "A8c: the platform's java.awt.PwOdd implements java.awt.PwOrdered with type arguments naming U")
+               (pr-str (get f3 "java/awt/PwOdd")))
+        (check "default: PwBox's override of PwShape's default area() is its outside member (the completion added PwShape)"
+               (= :outside-member (:derived (area w3))) (pr-str (area w3)))
+        (check "default: control: with every supertype's concrete method present (j2g-paint-1206's rule) area() is the default's"
+               (nil? (area wa)) (pr-str (area wa)))
+        (let [as-iface (fn [iface?] (let [p (assoc-in (plat "java/awt/PwShape" ["java/awt/PwOrdered"] [(cls "java/awt/PwOrdered" (cls "java/lang/String"))] [])
+                                                      [:info :interface?] iface?)]
+                                      (reify arbace.lang.ILookup
+                                        (valAt [_ k] (if (= k (pk "java/awt/PwShape")) p (get fd k)))
+                                        (valAt [_ k nf] (if (= k (pk "java/awt/PwShape")) p (get fd k nf))))))]
+          (check "interface: an interface is never completed of interfaces (the platform's PwShape extending PwOrdered<String>)"
+                 (nil? (w/with-world w3 ((outside/completion (as-iface true)) :interfaces "java/awt/PwShape" []))))
+          (check "interface: control: the same platform class as a class is completed"
+                 (= [(cls "java/awt/PwOrdered" (cls "java/lang/String"))]
+                    (w/with-world w3 ((outside/completion (as-iface false)) :interfaces "java/awt/PwShape" [])))))))))
 
 ;; h-java-aot-triage (2026-11-17): a null constant cast to a class, (cast String nil), coerced to Object (a varargs
 ;; element: OneCaseSwitches' method.invoke(null, (String) null, ...), t05934) was (.Ref nil), Go's "nil.Ref undefined"

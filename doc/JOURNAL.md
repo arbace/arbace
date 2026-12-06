@@ -34094,3 +34094,48 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   `--no-javac` give the same forms.
 - `gate_key` moves (`arbace/classes/analyze.ae`, `arbace/j2g/outside.ae` are embedded); repr/java's change moves the javac
   keys, not `gate_key`.
+
+## 2026-12-06: A8c's completion after review: type arguments, the added interfaces' defaults, the platform's order (branch `j2g-paint2-1206`)
+
+- Why: the review of `j2g-paint-1206` (29e8646e5) found two latent faults and three nits in A8c's completion of a world
+  variant by a world interface (`arbace.j2g.outside/completion`, `arbace.classes.analyze/resolve-header!` and
+  `resolve-members!`). Fixed here before the merge.
+- (1) The completed interface lost its type arguments (`{:t :class :name i :args []}`): for a variant that cut a generic
+  interface (`Comparable<X>`) but kept `compareTo(X)`, `add-bridges!` made no `compareTo(Object)` bridge, the platform's
+  own bridge is filtered out with the synthetic methods (flag 0x0040), so a call through the interface would reach the
+  AbstractMethodError stub (`decls.ae`'s abstract forwarder). Fix: `completion`'s `:interfaces` now takes and returns
+  type nodes: each added interface keeps the type arguments of the platform's Signature attribute, which A8c already reads
+  (`outside/platform-facets` → `facets-data`'s `:generics :supers`, `repr.java.classfile`'s `class-signature`). The
+  analysis refuses the class when an added interface's type arguments name a type variable the variant does not declare
+  or a class that does not exist ("A8c: the platform's C implements I with type arguments naming ..."). Considered:
+  restricting the completion to non-generic interfaces, left: the arguments are at hand, and the refusal covers what
+  cannot be carried over.
+- (2) The completed interface's defaults counted as present: `resolve-members!`'s `have` (the methods the class inherits
+  concretely) took every supertype, the added interfaces too, so a platform override of a world interface's default would
+  not become an outside member and jrt's variant would run the default in its place. Fix: `resolve-header!` records
+  `:completed-interfaces`, and `have` takes the supertypes of the superclass and of the interfaces the variant declares
+  only. The platform's override is then a derived `:outside-member` (A8c derives no bodies: its Go body throws).
+- (3) The docstring said an interface is never completed while `:interfaces` had no guard: an interface is now never
+  completed of interfaces either (a superinterface's abstract methods would be every world implementor's, the reason
+  `:methods` was guarded); docstring and code agree.
+- (4) The class's interfaces take the platform's declared order, then the variant's own the platform has not: Color's
+  `[Paint, Serializable, Transparency]` (getInterfaces() of the JDK's: `[Paint, Serializable]`), no longer
+  `[Transparency, Serializable, Paint]`; `test-outside-completion`'s and `test-outside-completion-world`'s expectations
+  updated.
+- (5) `test/repr/java/roundtrip/samples-known.edn`'s reason for Features' `:classes` difference ("the same code") was
+  stale, and wrong from the start: `arbace.repr.java.roundtrip/class-differences` runs the system's `javap`, Alpine's JDK
+  25, which refuses class file version 70 on both sides, the two equal error texts read as "the same code" (the other six
+  samples' reasons are likely the same artefact; not touched here). With jdk26u's build's javap the differences are
+  groupLocals' (29e8646e5's: the switch expression's yields printed as an arrow switch statement's returns after
+  `long top;`, "a value's control flow"), control's repeated fall-through, arithmetic's and casts' long constants and
+  records' and patterns' local slots; the reason now says so.
+- Tests: `bin/j2g-unit`'s `test-outside-completion-world` gains 9 checks over new fixtures in `test/j2g/unit/paint`
+  (`java.awt.PwOrdered<T>`, `PwShape` with a default `area()`, the variants `PwLevel`, `PwOdd`, `PwBox`, `pw.Ordered`;
+  their platform classes faked by a lookup over `outside/declared`): PwLevel takes `PwOrdered<PwLevel>` and the
+  `order(Object)` bridge, control the raw rule of 29e8646e5 (no bridge); PwOdd's `PwOrdered<U>` refused; PwBox's
+  `area()` an outside member, control 29e8646e5's every-supertype rule (none); an interface platform class not completed,
+  control the same as a class (completed). Run against 29e8646e5's `analyze.ae` and `outside.ae`, 7 of the checks fail.
+  `bin/j2g-unit`: 473 passes, the 7 known failures (type annotations, six invokers; fixed on n2 by `j2g-oldfails-1206`).
+  `bin/repr-java roundtrip --corpus samples --text`: forms and ae 28 pass, classes 7 known; text, classes, anew 25 pass.
+- `gate_key` moves (`arbace/classes/analyze.ae`, `arbace/j2g/outside.ae` are embedded); the javac keys move with them
+  (the tool embeds the analysis); the round trip's known file is the samples part's input.
