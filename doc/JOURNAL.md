@@ -33934,3 +33934,53 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   whose `:cut` members the edge answers) or tests or casts one (its declaration asked of the edge); a scan of jdk/forms'
   `:implements` against the edge's 120 interfaces found none but false matches by simple name. The gate's `go-build` and
   `j2g-edge` steps would show any (then `bin/j2g-edge update` after a gate build).
+
+## 2026-12-06: jrt's ResourceBundle reads the java.properties format (branch `jrt-rbprops-1206`; the Ghidra demo's G2, its last non-pass)
+
+- The failure (G2's agent's diagnosis, checked here): Ghidra's `ThreadedXmlParserTest.testBadXml` (class log
+  `.tmp/ghidra/work/test-g2-n2-1205-3/junit-log/ghidra.xml.ThreadedXmlParserTest.log`) expects its ErrorHandler's `fatalError` on a
+  malformed document; on Go `hasNext()` threw `RuntimeException` caused by `MissingResourceException: Could not load any resource bundle
+  by com.sun.org.apache.xerces.internal.impl.msg.XMLMessages`, raised while Xerces formats the message, before the handler
+  (`XMLErrorReporter.reportError` → `XMLMessageFormatter.formatMessage` → `jdk.xml.internal.SecuritySupport.getResourceBundle`). jrt's own
+  `java.util.ResourceBundle` (overlay/jdk/java.base) found bundles as classes alone ("Not here: the java.properties format"), and
+  `XMLMessages.properties` is a resource: on n2's executable a864ac6e5 `ResourceBundle.class.getResourceAsStream` finds it and a
+  `PropertyResourceBundle` reads it, while `getBundle` of it throws.
+- The change: `newBundle(String)` takes the default Control's two formats in order, the java.class format as before, then the
+  java.properties format transcribed from openjdk/jdk26u at baf63fb, src/java.base/share/classes/java/util/ResourceBundle.java,
+  `Control.newBundle0` (the resource `toResourceName(name, "properties")`, `toResourceName0`'s `://` refusal, `new
+  PropertyResourceBundle(stream)`, the stream closed; an `IOException` or `IllegalArgumentException` no bundle, as `loadBundle` catches
+  them), the resource found by `ResourceBundle.class.getResourceAsStream("/" + name)` (jrt's class path: the embedded resources, then
+  `ARBACE_PATH`), the path javac's tool variant (`overlay/jdk/javac/variants/ResourceBundle.ae`, JN7) and `BreakIteratorResourceBundle`'s
+  (TL6) already take, so `jdk/edge.edn` asks nothing new; candidates, chaining and the fallback locale unchanged. Alternatives: (a)
+  `ClassLoader.getSystemResourceAsStream` (j2g's helper over `ClassPathResources`): the JDK's literal path, but a call java.base has not
+  made before, whose helper depends on `ClassPathResources` being ready; the same resource either way; (b) the JDK's whole `getBundle`
+  with its cache and module path: no modules on Go; (c) a variant in javac's style: the overlay is jrt's own Java, the place for it.
+  `PropertyResourceBundle` (with F16's variant), `Properties` and `ResourceBundleEnumeration` were in the shipped world already. The
+  header and doc/go/JRT-NOTES.md ("As built: Bundles in the java.properties format") record it; the legacy ISO names
+  (`Bundles.toOtherBundleName`) and module encapsulation stay out.
+- The forms: `jdk/forms/java/util/ResourceBundle.ae` by `bin/repr-java read-jdk --check --no-javac --origins` of the overlay alone on
+  javac's tool javac-9ca3867c (1.2 GB, 17 s); the same read of a864ac6e5's overlay gives the committed form byte for byte.
+- j2g: `bin/j2g --analyze-only --jdk jdk/forms` with `J2G_MISSING` on `java/util/ResourceBundle` (GOMEMLIMIT 1800MiB, two jobs): 0
+  analysis failures, no stub in ResourceBundle (4 min 52 s, 2.5 GB); its `edge-asked.edn` byte for byte that of the same analysis over
+  a864ac6e5's form: nothing new for `jdk/edge.edn`.
+- `bin/jrt-convert predict java/util/ResourceBundle.java` (under the big lock at 6 GiB; 13 min, 2.5 GB): its read with the context (361
+  files) gives the committed form byte for byte; vet: ResourceBundle's 4 classes and every variant ok but SHA3.ae, refused ("Cannot convert
+  ... to VarHandle", line 55), the same on a864ac6e5's forms (not this change's; not in test/jrt/vet-known.edn: left to the night's
+  conversion); j2g's analysis 0 failures, 0 stubs. Its status 1 is SHA3's.
+- Tests: `bin/jrt rbprops [EXE] [--copy]` (`make jrt-rbprops`, `test/jrt/rbprops.ae`, its bundles `test/jrt/rbprops/`): eight cases (a
+  bundle by base name, fr falling back to the base bundle, the chain Chain_en → Chain, the fallback locale fr → en_US's, Locale.ROOT, a
+  class bundle (`sun.text.resources.CollationData`) before a .properties file of its name, a missing bundle's exception, message, class
+  name and key, `XMLMessages` from the embedded resources); six answers from the JDK 26's run of the same files (bin/lib/java26.bash), two
+  by the JDK's rule for a caller that sees the class or resource (from an unnamed module the JDK hides java.base's and java.xml's
+  packages; jrt has no module encapsulation). `--copy`: the committed forms' `getBundle(String, Locale)` and `newBundle` interpreted on any
+  executable as `java.util.RbCopy` (three mechanical replacements: the interpreter reaches only public members of compiled classes, and
+  cannot extend `ListResourceBundle`, so no class bundle of the test's own). Results on n2's executable a864ac6e5: `--copy` 8 of 8; its
+  control `--cut` (the java.properties format cut, HEAD's behaviour) 2 of 8, fails as it must; the copy of a864ac6e5's forms 2 of 8; the
+  executable's own getBundle (HEAD's) 2 of 8, the negative control on HEAD's ResourceBundle; the crossed-answers control fails. About 3 s,
+  0.5 GB a run.
+- The build's proof is left to the night: the pending sample `test/programs-pending/rbprops` (its own bundles in `res/`, a class bundle
+  `demo.rbprops.Both`, a missing bundle, then Xerces' fatal error on `<a><b>text</a>` through a SAX `ErrorHandler`, java.xml its
+  `:jdk-extra` as `test/programs-pending/xml`'s; `runs/main.out` the JDK 26's run), and `bin/jrt rbprops` on the shipped executable the
+  build makes first (the runtime moved, so no base has it): the worktree's `.tmp/rbprops/rbprops-night.sh` (the big lock at 34 GiB).
+- Keys: `gate_key` 8c64a107 → 00f2e6e3, `arbace_runtime_key` 2fee78b1 → ab802263, `arbace_aot_key` 602e25fe → 80ce0942 (overlay/jdk and
+  jdk/forms are the runtime).
