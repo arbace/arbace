@@ -514,6 +514,30 @@
              (first (br/pack-compare (body (uv true)) rec)) :equal)
       (check "600e (vectors) control: the same constant not marked (the plan could not evaluate it): differs"
              (br/pack-compare (body (uv false)) rec) :differs))
+    ;; queue 600e (threads' census): a closure's unique capture of `_1` (ours `&uniq`, MutBorrowKind::ClosureCapture) against
+    ;; the record's `mut`, the helper's writing of every mutable borrow kind: equal; a shared borrow stays a difference (a plain
+    ;; local borrowed: InstSimplify's simplify_ref_deref leaves it)
+    (let [rt '(ty "&mut i32" (ref (ty "i32" (int "i32")) true))
+          body (fn [k] {:args 1 :locals [{:ty rt} {:ty '(ty "i32" (int "i32"))}] :debug []
+                        :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'ref k '(place 1)))] :term '(return)}]})]
+      (check "600e (threads): a unique capture's borrow against the record's mut: equal"
+             (first (br/pack-compare (body :unique) (body :mut))) :equal)
+      (check "600e (threads) control: a shared borrow against the record's mut: differs"
+             (br/pack-compare (body :shared) (body :mut)) :differs))
+    ;; queue 600e (threads' census): a reference to a static (count_is_zero's `&GLOBAL_PANIC_COUNT`), ours our allocation 10 whose
+    ;; text names the static, the record's alloc348 whose :alloc-data names it by DefId: the same static, equal; another static
+    ;; of the same type in the record differs
+    (let [rt '(ty "&std::sync::atomic::Atomic<usize>" (ref (ty "std::sync::atomic::Atomic<usize>" (adt "std::sync::atomic::Atomic" [(ty "usize" (uint "usize"))])) false))
+          body (fn [text v] {:args 0 :locals [{:ty rt}] :debug []
+                             :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const text rt v)))] :term '(return)}]})
+          ours (assoc (body "const {alloc10: &std::sync::atomic::Atomic<usize>}" '(static-ptr 10))
+                      :alloc-texts {10 "\nalloc10 (static: panicking::panic_count::GLOBAL_PANIC_COUNT, size: 8, align: 8) {\n    00 00 00 00 00 00 00 00 │ ........\n}\n"})
+          rec (fn [path] (assoc (body "const {alloc348: &std::sync::atomic::Atomic<usize>}" '(ptr alloc348 0 8))
+                                :alloc-data [["alloc348" {:kind :static :symbol "_R" :def (str "DefId(1:7185 ~ std[9a0b]::" path ")")}]]))]
+      (check "600e (threads): a static's reference by its allocation, ours and the record's numbers apart: equal"
+             (first (br/pack-compare ours (rec "panicking::panic_count::GLOBAL_PANIC_COUNT"))) :equal)
+      (check "600e (threads) control: the record's reference to another static of the type: differs"
+             (br/pack-compare ours (rec "panicking::panic_count::LOCAL_PANIC_COUNT")) :differs))
     ;; queue 498: SimplifyConstCondition's arms at the instance (prune-const-arms): slice::iter's `if T::IS_ZST` takes one arm, the
     ;; dead arm's call (zst_shrink!'s unchecked_sub) neither closed nor emitted
     (let [bt '(ty "bool" (bool))

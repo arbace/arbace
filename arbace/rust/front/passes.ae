@@ -1633,8 +1633,11 @@
 (defn- bool-const [v] (list 'const (str "const " v) (build/ty-form [:bool]) (list 'scalar (if v 1 0) 1)))
 
 (defn- drop-fn-operand [t]
+  ;; (queue 600e (C2's drop glue): the function's type as MIR writes it, `for<'a> fn(&'a mut Vec<u8>) {<Vec<u8> as
+  ;; std::ops::Drop>::drop}` (build/ty-form), as the record's shim compares it; the placeholder where it cannot be printed)
   (let [ft [:fndef "core::ops::drop::Drop::drop" [t]]]
-    (list 'const (str "<" (build/ty-text t) " as std::ops::Drop>::drop") (with-meta (list 'ty "fn" '(other "fndef")) {:tc ft}) '(zst))))
+    (list 'const (str "<" (build/ty-text t) " as std::ops::Drop>::drop")
+          (with-meta (try (build/ty-form ft) (catch Throwable _ (list 'ty "fn" '(other "fndef")))) {:tc ft}) '(zst))))
 
 (defn- into-action [u] (if (= :in-cleanup u) '(terminate "cleanup") (list 'cleanup (second u))))
 
@@ -1808,8 +1811,11 @@
             (open-drop-for-box-contents [d t succ unwind]
               (let [inner (first (nth t 2))
                     it (build/ty-text inner)
-                    unique-f (with-meta (list 'ty (str "std::ptr::Unique<" it ">") '(other "adt")) {:tc [:adt "core::ptr::unique::Unique" [inner]]})
-                    nonnull-f (with-meta (list 'ty (str "std::ptr::NonNull<" it ">") '(other "adt")) {:tc [:adt "core::ptr::non_null::NonNull" [inner]]})
+                    ;; (queue 600e (C2's drop glue): Unique's and NonNull's types as MIR writes them (build/ty-form), as the
+                    ;; record's shim compares them; the placeholder where they cannot be printed)
+                    form-of (fn [t txt] (with-meta (try (build/ty-form t) (catch Throwable _ (list 'ty txt '(other "adt")))) {:tc t}))
+                    unique-f (form-of [:adt "core::ptr::unique::Unique" [inner]] (str "std::ptr::Unique<" it ">"))
+                    nonnull-f (form-of [:adt "core::ptr::non_null::NonNull" [inner]] (str "std::ptr::NonNull<" it ">"))
                     ptr-t [:ptr false inner]
                     pl (new-temp! ptr-t)
                     interior (mk-place pl [(list 'deref)])
