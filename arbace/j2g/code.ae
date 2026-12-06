@@ -544,6 +544,14 @@
         (str "class " (str/replace n "/" ".") " is outside the closed world: declarations only, from " o)
         (str "class " (str/replace n "/" ".") " is not in the closed world")))))
 
+(defn outside-interface?
+  "Is descriptor d an interface outside the closed world (not an array), declared (by the platform, A8): a class of the
+  world may implement it, so that its instances are those classes' (A32-edt, the Ghidra demo's G2, 2026-12-06)."
+  [d]
+  (and (string? d) (str/starts-with? d "L")
+       (let [n (t/desc->internal d)]
+         (and (not (m/in-world? n)) (some? (env/info n)) (env/interface? n)))))
+
 (defn- desc-missing [d] (some class-missing (m/desc-classes d)))
 ;; a member's descriptor: a class declared outside the world (A8: m/outside?) is Go's any there, the member
 ;; existing (decls/class-methods, class-fields); a value of the class, a cast to it or an array of it stays missing
@@ -665,7 +673,8 @@
       :local (let [id (:id (:b node)) cap (:captured *f*)]
                (when-let [[owner d] (get (:missing (meta cap)) id)]
                  (when-not (contains? cap id) (fdesc-missing owner d))))
-      :cast (desc-missing (:class node))
+      ;; A32-edt: a cast to an interface outside the world is checked by its cut Class object (cast-val)
+      :cast (when-not (outside-interface? (:class node)) (desc-missing (:class node)))
       :instance? nil
       :class-lit nil
       (:new-array :array-init) (desc-missing (:type node))
@@ -1085,6 +1094,12 @@
       (t/array? d) (v (m/array-test (pkg) :cast (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x)) d
                                     (when-not (t/prim? (t/elem-type d)) (class-val (t/elem-type d))))
                       d)
+      ;; A32-edt (the Ghidra demo's G2, 2026-12-06): a cast to an interface outside the closed world (java.awt.event.
+      ;; ActionListener of a java.desktop subset without it), which a class of the world may implement: checked by
+      ;; its cut Class object, which the implementer's ClassInfo lists (out/class-registration), as the JVM's
+      ;; checkcast; its Go type is any
+      (outside-interface? d)
+      (v (list '.Cast_O__O (class-val d) (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x))) d :nn (:nn x))
       ;; a cast to a class outside the closed world, which has no C_Cast (an instanceof
       ;; pattern's binding, whose cast is not a node of its own for missing-reason: javac's
       ;; file manager on a FileSystem's subclass): an operation-level stub, as an instance test
@@ -1109,6 +1124,9 @@
         o (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x))
         cut (some #(not (m/in-world? %)) (m/desc-classes d))]
     (v (cond
+         ;; A32-edt: an interface outside the closed world, which a class of the world may implement: its cut Class
+         ;; object's isInstance (the implementer's ClassInfo lists it, out/class-registration), as the JVM's instanceof
+         (outside-interface? d) (list '.IsInstance_O__Z (class-val d) o)
          ;; nothing is an instance of a class outside the closed world
          cut (list (jsym "J2g_Discard") o)
          (t/array? d)

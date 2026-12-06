@@ -606,7 +606,12 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
 
 - **Cut classes.** A class literal of a class outside the world (`Thread.State` in a switch
   map) is a class registered by name in the package's `j2g_cut.go`, with no members and no
-  instances; `instance?` of it is false (`(jrt/J2g_Discard x)`, which evaluates `x`).
+  instances; `instance?` of it is false (`(jrt/J2g_Discard x)`, which evaluates `x`). An
+  interface outside the world (declared, A8) is the exception (A32-edt, 2026-12-06: Ghidra's
+  `GhidraSwingTimer`, an `ActionListener` of a java.desktop subset without it): a class of the
+  world may implement it, so `instance?` of it is its cut Class object's `isInstance`, a cast to
+  it that object's `cast` (`code/outside-interface?`), and the implementer's `Interfaces` list it
+  (below), so that both, and `Class.isInstance`/`isAssignableFrom`, answer as the JVM.
 - **Reflected marker interfaces.** A JDK interface without Java forms and without methods
   (`RandomAccess` and similar markers) that translated classes implement is declared from
   reflection: its marker and class, no code, so that `instance?` works. Interfaces with methods
@@ -621,7 +626,9 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   whose classes are all outside the world is dropped (nothing can throw them); a superinterface
   outside the world stands for its own superinterfaces in the class's `Interfaces` (JDK 21's
   `SequencedCollection` between `List` and `Collection`, before step 5's phase 2B translated
-  it).
+  it); since A32-edt it is listed there too, as its cut Class object, before them, when the
+  class's package can name it (`out/cut-type-expr`), and so are its superinterfaces outside the
+  world, transitively.
 - **The REPL's cut classes and absent members** (amendment M3, accepted 2026-10-09). With
   `--program` (§10.6), j2g reads the embedded namespaces' sources (§10.3), collects the class
   names their forms mention (qualified symbols and their namespaces, import lists, metadata), and
