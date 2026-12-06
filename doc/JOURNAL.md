@@ -34085,3 +34085,20 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
 - **Alternatives considered:** for G4's directories, a launcher that sets them at start (the plan's data kept instead, A13's
   rule); for the data-file names, roots in the plan per class (a generic rule over files kept instead, reusable by any
   program); for G2's round 3, a day run was the user's decision of the morning ("start the queue now").
+
+## 2026-12-06: samples edt and beans promoted; programs-full's :parts completed (samples-promote-1206)
+
+- `test/programs-pending/edt` (A32-edt; built by `bin/arbace-go --build-program` 12:09Z, 41 min, 23.9 GB) and
+  `test/programs-pending/beans` (A32; 12:47Z, 37 min, 23.7 GB), both built from n2-1205 at a864ac6e5 with the run equal to
+  `runs/main.out`, moved by `git mv` to `test/programs/`; their program.edn notes now say so. `check_programs` needs of a
+  sample only `runs/NAME.args` and `.out` (`.code`, `.err`, `.in` optional), which both have. `rbprops` (not built yet) and `xml`
+  stay pending.
+- programs-full's `:parts` (test/gate/steps.edn) gain `edt` and `beans` at `:mem-gib 34` (the j2g runs peaked near 24 GB, the
+  convention of the parts' comment: the lane's headroom above the measured peak, as the 32 default and mixed 46).
+- Found by `test/gate/programs-parts-test.bash` (run alone, seconds): `file-lock`, `locations`, `prune`, `spi-legacy` and
+  `test/programs-fail/bad-location` were samples missing from `:parts`, by mistake (their commits, d872e9360, ade8cfddf,
+  8825e3731, 2d579e1a5, never touched steps.edn), so the weekly gate never ran them and the test failed. Added `{:part ...}` for
+  the four (the step's default mem) and `bad-location` at 12 (a plan-time refusal, as bad-go). The test now passes: 25 samples,
+  both controls ok.
+- `bin/arbace-go --gate-key` unchanged (a0fc1dd0...); steps.edn's and test/programs' declarations move only programs-full's key.
+- Alternatives considered: leaving the four out as deliberate (no record of a reason anywhere).

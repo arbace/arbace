@@ -35,7 +35,7 @@ The current state of the work (as of 2026-12-06 afternoon for its first section;
   ResourceBundle's properties format, `:names-in`. Waiting to merge after tonight's builds: the review's fixes
   (`review-fixes-1206`), j2g's analysis failures (`j2g-paint-1206`), jrt's three gaps (`jrt-lacks-1206`), j2g's old unit
   failures and SHA3's vet (`j2g-oldfails-1206`), G4's pre-flight census (`g4-census-1206`).
-- **Program samples:** `test/programs-pending/edt` and `beans` pass on the Go build (2026-12-06); `rbprops` waits for a build.
+- **Program samples:** `edt` and `beans` pass on the Go build (2026-12-06) and are in `test/programs/` (programs-full's parts, 34 GiB); `rbprops` waits for a build, `xml` stays pending.
 - **Owed on n2:** the essential `provenance` step needs the four writers after af856379e (`bin/jrt-convert update`,
   `bin/javac-vendor convert`, `bin/clojure-tests --java-fixtures update`, `bin/java-check --forms update`; heavy, a night).
 
