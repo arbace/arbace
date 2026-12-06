@@ -8,7 +8,7 @@
   (:require [arbace.rust.front.build-run :as br] [arbace.rust.front.passes :as passes] [arbace.rust.front.mono :as mono]
             [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.resolve :as resolve]
             [arbace.rust.back.codegen :as cg] [arbace.rust.back.check :as chk] [arbace.rust.front.lib-unit :as lu]
-            [arbace.rust.front.core-check :as cc]))
+            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build]))
 
 ;; C1's drop glue (doc/rust/FRONTEND-SURVEY.md, "C1's drop glue"): codegen's drop terminators as rustc writes them, each body's
 ;; LLVM forms against std's IR's (the pinned build, test/rust/runtime/ir.sha256), after RF3's normalizer
@@ -506,14 +506,34 @@
           body (fn [v] {:args 1 :locals [{:ty et} {:ty et}] :debug []
                         :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const "const std::io::Error::WRITE_ALL_EOF" et v)))]
                                   :term '(return)}]})
-          uv (fn [whole?] (cond-> (with-meta '(unevaluated "core::io::error::{impl#1}::WRITE_ALL_EOF" [] nil)
-                                    {:nc ["core::io::error::{impl#1}::WRITE_ALL_EOF" []]})
-                            whole? (vary-meta assoc :whole true)))
-          rec (body '(ptr alloc101 0 8))]
-      (check "600e (vectors): a constant the run evaluates whole (:whole) against the record's pointer: equal"
-             (first (br/pack-compare (body (uv true)) rec)) :equal)
+          ;; (queue 600e, the host's review batch C, 1: compared by value, the plan's evaluation (the mark's value, whole-tree's)
+          ;; against the record's allocation graph: alloc101 the SimpleMessage {message: &str, kind: WriteZero (23)}, its padding
+          ;; uninit, its pointer to alloc98's bytes)
+          msg (vec (.getBytes "failed to write whole buffer" "UTF-8"))
+          sm (fn [kind] (vec (concat [0 0 0 0 0 0 0 0] [28 0 0 0 0 0 0 0] [kind 0 0 0 0 0 0 0])))
+          ours-v (fn [kind text] (br/whole-tree {:bytes [0 0 0 0 0 0 0 0] :relocs [[0 "allocW1"]]}
+                                               {"allocW1" {:bytes (sm kind) :relocs [[0 "allocW2"]] :init (vec (concat (repeat 17 1) (repeat 7 0)))}
+                                                "allocW2" {:bytes (vec (.getBytes text "UTF-8")) :relocs []}}))
+          uv (fn [whole] (cond-> (with-meta '(unevaluated "core::io::error::{impl#1}::WRITE_ALL_EOF" [] nil)
+                                   {:nc ["core::io::error::{impl#1}::WRITE_ALL_EOF" []]})
+                           whole (vary-meta assoc :whole whole)))
+          rec (assoc (body '(ptr alloc101 0 8))
+                     :alloc-data [["alloc101" {:kind :memory :align 8 :mutable false :bytes "00000000000000001c000000000000001700000000000000"
+                                               :init "111111111111111110000000" :relocs [[0 "alloc98"]]}]
+                                  ["alloc98" {:kind :memory :align 1 :mutable false :bytes "6661696c656420746f2077726974652077686f6c6520627566666572"
+                                              :init "1111111111111111111111111111" :relocs []}]])]
+      (check "600e (vectors): a constant the run evaluates whole, its value the record's (bytes, init, the relocation's target): equal"
+             (first (br/pack-compare (body (uv (ours-v 23 "failed to write whole buffer"))) rec)) :equal)
+      (check "600e (vectors) negative (the host's counterexample): another kind byte (3) in the SimpleMessage: differs"
+             (br/pack-compare (body (uv (ours-v 3 "failed to write whole buffer"))) rec) :differs)
+      (check "600e (vectors) negative (the host's counterexample): the relocation's target another message: differs"
+             (br/pack-compare (body (uv (ours-v 23 "failed to write whole bufxer"))) rec) :differs)
+      (check "600e (vectors) negative: marked without a value kept (the old mark): differs"
+             (br/pack-compare (body (uv true)) rec) :differs)
+      (check "600e (vectors) negative: the record's pointer against a record-less allocation graph: differs"
+             (br/pack-compare (body (uv (ours-v 23 "failed to write whole buffer"))) (dissoc rec :alloc-data)) :differs)
       (check "600e (vectors) control: the same constant not marked (the plan could not evaluate it): differs"
-             (br/pack-compare (body (uv false)) rec) :differs))
+             (br/pack-compare (body (uv nil)) rec) :differs))
     ;; queue 600e (threads' census): a closure's unique capture of `_1` (ours `&uniq`, MutBorrowKind::ClosureCapture) against
     ;; the record's `mut`, the helper's writing of every mutable borrow kind: equal; a shared borrow stays a difference (a plain
     ;; local borrowed: InstSimplify's simplify_ref_deref leaves it)
@@ -537,7 +557,21 @@
       (check "600e (threads): a static's reference by its allocation, ours and the record's numbers apart: equal"
              (first (br/pack-compare ours (rec "panicking::panic_count::GLOBAL_PANIC_COUNT"))) :equal)
       (check "600e (threads) control: the record's reference to another static of the type: differs"
-             (br/pack-compare ours (rec "panicking::panic_count::LOCAL_PANIC_COUNT")) :differs))
+             (br/pack-compare ours (rec "panicking::panic_count::LOCAL_PANIC_COUNT")) :differs)
+      ;; (queue 600e, the host's review batch C, 2: in a run, by symbol: ours mangled from the body's crate and the path, the
+      ;; record's allocation's :symbol; another crate's static of the same module path, or a disambiguated twin, differs)
+      (let [sym (fn [cr p] (get {["std" "panicking::panic_count::GLOBAL_PANIC_COUNT"] "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT"
+                                 ["core" "panicking::panic_count::GLOBAL_PANIC_COUNT"] "_RNvNtNtCsCORE_4core9panicking11panic_count17GLOBAL_PANIC_COUNT"} [cr p]))
+            recs (fn [symbol] (assoc (body "const {alloc348: &std::sync::atomic::Atomic<usize>}" '(ptr alloc348 0 8))
+                                     :alloc-data [["alloc348" {:kind :static :symbol symbol :def "DefId(1:7185 ~ std[9a0b]::panicking::panic_count::GLOBAL_PANIC_COUNT)"}]]))]
+        (check "600e (C2): by symbol, ours std's static mangled from the crate and path, the record's of that symbol: equal"
+               (first (binding [br/*static-symbol* sym] (br/pack-compare (assoc ours :crate "std") (recs "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT")))) :equal)
+        (check "600e (C2) negative: the same path in another crate (ours core's): differs"
+               (binding [br/*static-symbol* sym] (br/pack-compare (assoc ours :crate "core") (recs "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT"))) :differs)
+        (check "600e (C2) negative: the record's static of the same path with another symbol (a disambiguated twin): differs"
+               (binding [br/*static-symbol* sym] (br/pack-compare (assoc ours :crate "std") (recs "_RNvNtNtCsSTD_3std9panicking11panic_counts0_17GLOBAL_PANIC_COUNT"))) :differs)
+        (check "600e (C2) negative: a static the run cannot mangle: differs"
+               (binding [br/*static-symbol* (fn [_ _] nil)] (br/pack-compare (assoc ours :crate "std") (recs "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT"))) :differs)))
     ;; queue 498: SimplifyConstCondition's arms at the instance (prune-const-arms): slice::iter's `if T::IS_ZST` takes one arm, the
     ;; dead arm's call (zst_shrink!'s unchecked_sub) neither closed nor emitted
     (let [bt '(ty "bool" (bool))
@@ -984,5 +1018,95 @@
       (check "600-14 (d): an unsafe extern \"C\" fn pointer's sty read and written back" (rt x) x)
       (check "600-14 (d) control: a safe Rust-ABI fn pointer, no map" (rt p) p)
       (check "600-14 (d): the unsafe pointer's type printed as rustc's MIR does" (try (c/print-ty (c/sty->ty u)) (catch Throwable e (.getMessage e))) "unsafe fn(*mut u8)"))
+    ;; queue 600e (the host's review batch B, 1): prepare_vtable_segments' TraitVPtr by has_vtable_entries, the trait or any
+    ;; transitive supertrait with own entries. The host's vt1.rs: `trait A { fn a }`, `trait B: A {}`, `trait C { fn c }`,
+    ;; `trait D: C + B {}`: rustc's `S as D` vtable has 7 entries, drop, size, align, c, a, A's vptr, B's vptr, and the upcast to
+    ;; `dyn B` loads slot 6
+    (let [supers {"D" ["C" "B"] "B" ["A"] "A" [] "C" []}
+          own {"A" ["A::a"] "B" [] "C" ["C::c"] "D" []}
+          es (mono/vtable-segments "D" supers identity own supers)]
+      (check "600e (vt1): `S as D`'s vtable, B's vptr though B has no method of its own"
+             es [[:drop] [:size] [:align] [:method "C::c" "C"] [:method "A::a" "A"] [:vptr "A"] [:vptr "B"]])
+      (check "600e (vt1): the upcast `&dyn D` to `&dyn B` takes slot 6" (.indexOf ^java.util.List es [:vptr "B"]) 6)
+      (check "600e (vt1) control: a supertrait without entries anywhere below it gets no vptr (`trait E {}` after C)"
+             (mono/vtable-segments "F" {"F" ["C" "E"] "E" [] "C" []} identity {"C" ["C::c"] "E" [] "F" []} {"F" ["C" "E"] "E" [] "C" []})
+             [[:drop] [:size] [:align] [:method "C::c" "C"]]))
+    ;; queue 600e (the host's review of 600e-75): the types a native body reaches drop glue at, the drops' and drop_glue's calls'
+    ;; (array::IntoIter's drop_in_place), a projection normalized as codegen names the glue (glue-drop-tys)
+    (let [st [:adt "alloc::string::String" []]
+          pj [:adt "core::option::Option" [[:proj "core::iter::traits::iterator::Iterator::Item" [[:adt "alloc::vec::into_iter::IntoIter" [st [:adt "alloc::alloc::Global" []]]]]]]]
+          nj [:adt "core::option::Option" [st]]
+          norm (fn [t] (if (= t pj) nj (throw (ex-info "not normalized" {}))))
+          ty (fn [t] (with-meta (list 'ty "?" '(other "t")) {:tc t}))
+          glue (fn [t] (list 'call (list 'const "drop_glue" (ty [:fndef "core::ptr::drop_glue" [t]]) '(zst)) '[(move (place 3))] '(place 4) 2 '(continue)))
+          body (fn [t blocks] {:locals [{:ty (ty [:tuple []])} {:ty (ty t)} {:ty (ty t)}] :blocks blocks})
+          drop1 {:stmts [] :term '(drop (place 1) 1 (continue) false nil)}
+          ret {:stmts [] :term '(return)}
+          gd (fn [b n] (vec (br/glue-drop-tys b n)))]
+      (check "600e: a drop's type" (gd (body st [drop1 ret]) norm) [st])
+      (check "600e: a drop's type at a projection, normalized" (gd (body pj [drop1 ret]) norm) [nj])
+      (check "600e: drop_glue's call (drop_in_place's), its argument" (gd (body st [{:stmts [] :term (glue st)} ret]) norm) [st])
+      (check "600e: drop_glue's call at a projection, normalized" (gd (body st [{:stmts [] :term (glue pj)} ret]) norm) [nj])
+      (check "600e control: a projection the normalizer leaves stays as it is" (gd (body pj [drop1 ret]) (fn [_] (throw (ex-info "no" {})))) [pj])
+      (check "600e negative: another call is no glue" (gd (body st [{:stmts [] :term (list 'call (list 'const "f" (ty [:fndef "core::mem::drop" [st]]) '(zst)) '[] '(place 0) 1 '(continue))} ret]) norm) []))
+    ;; queue 600e (the host's review of 600g-c21): native-core-plan's closure follows a closure unsized to a Fn-family trait object
+    ;; to the vtable method rustc's collector visits, whatever the pointer (a reference, a raw pointer, a Box), the operand (a local,
+    ;; a promoted constant) and the principal (Fn, FnMut, FnOnce: thread::spawn's `*mut closure as *mut (dyn FnOnce() + Send)`)
+    (let [cl [:closure "std::thread::lifecycle::spawn_unchecked::{closure#1}" [:fnsig [] [:tuple []]] [] [:upvars [:int "i32"]] :fn-once]
+          unit [:tuple []]
+          dyn (fn [tr] [:dyn {:principal [tr [unit]] :projections [] :autos []} [:re-erased]])
+          box (fn [t] [:adt "alloc::boxed::Box" [t [:adt "alloc::alloc::Global" []]]])
+          ty (fn [t] (with-meta (list 'ty "?" '(other "t")) {:tc t}))
+          cast (fn [op tt] (list 'assign '(place 2) (list 'cast "PointerCoercion(Unsize, Implicit)" op (ty tt))))
+          locals (fn [t] [{:ty (ty unit)} {:ty (ty t)} {:ty (ty unit)}])
+          uc (fn [t st] (br/unsized-closure-call (locals t) st))]
+      (check "600e: `&closure` as `&dyn Fn()` (600g-c21's case): Fn::call at the closure"
+             (uc [:ref [:re-erased] false cl] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             [:fndef "core::ops::function::Fn::call" [cl unit]])
+      (check "600e: a promoted `&closure` (a constant operand) as `&dyn Fn()`"
+             (uc unit (cast (list 'const "promoted[0]" (ty [:ref [:re-erased] false cl]) '(zst)) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             [:fndef "core::ops::function::Fn::call" [cl unit]])
+      (check "600e: `Box<closure>` as `Box<dyn FnMut()>`: FnMut::call_mut"
+             (uc (box cl) (cast '(move (place 1)) (box (dyn "core::ops::function::FnMut"))))
+             [:fndef "core::ops::function::FnMut::call_mut" [cl unit]])
+      (check "600e: thread::spawn's `*mut closure` as `*mut dyn FnOnce()`: FnOnce::call_once (the closure's body for a FnOnce closure)"
+             (uc [:ptr true cl] (cast '(copy (place 1)) [:ptr true (dyn "core::ops::function::FnOnce")]))
+             [:fndef "core::ops::function::FnOnce::call_once" [cl unit]])
+      (check "600e negative: `&u8` as `&dyn Debug` reaches no closure"
+             (uc [:ref [:re-erased] false [:uint "u8"]] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::fmt::Debug")]))
+             nil)
+      (check "600e negative: a closure unsized to a non-Fn trait object (`&dyn Any`)"
+             (uc [:ref [:re-erased] false cl] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::any::Any")]))
+             nil)
+      (check "600e negative: a projected operand (a field of a local) is not read"
+             (uc [:ref [:re-erased] false cl] (cast (list 'copy (list 'place 1 (list 'field 0 (ty cl)))) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             nil))
+    ;; queue 600e (the host's review batch F, 1): the drop shim's InstSimplify step simplify_duplicate_switch_targets, as make_shim
+    ;; runs it: `enum E { P(String), Q(u32), R(Vec<u8>, String), S }`'s ladder `[0: bb3, 2: bb6, otherwise: bb1]`, not `1: bb1` too
+    (let [sw (fn [arms] {:blocks [{:stmts [] :term (list 'switch '(copy (place 2)) arms 1)} {:stmts [] :term '(return)}]})]
+      (check "600e (F1): a switch's target equal to its otherwise dropped"
+             (:term (first (:blocks (passes/dedup-switch-targets (sw [[0 3] [1 1] [2 6]])))))
+             (list 'switch '(copy (place 2)) [[0 3] [2 6]] 1))
+      (check "600e (F1) control: a switch without such a target unchanged"
+             (:term (first (:blocks (passes/dedup-switch-targets (sw [[0 3] [2 6]])))))
+             (list 'switch '(copy (place 2)) [[0 3] [2 6]] 1)))
+;; queue 600e (the host's review batch F, 7): a local closure absent from *closure-tys* (another body's, revealed through an
+    ;; opaque) needs drop and is no Copy, recorded in *needs-drop-unknown* as an unknown std ADT is; a known one by its upvars
+    (let [cl [:closure "{closure@src/main.rs:3:13: 3:20}" {:inputs [] :output [:tuple []]}]
+          copy? @#'build/copy?]
+      (check "600e (F7): a closure of unknown upvars needs drop, recorded"
+             (binding [build/*closure-tys* {} build/*needs-drop-unknown* (atom [])]
+               [(build/needs-drop? cl) (copy? cl) @build/*needs-drop-unknown*])
+             [true false [[:closure "{closure@src/main.rs:3:13: 3:20}"]]])
+      (check "600e (F7) control: a closure known to capture nothing is Copy, no drop"
+             (binding [build/*closure-tys* {"{closure@src/main.rs:3:13: 3:20}" []}] [(build/needs-drop? cl) (copy? cl)])
+             [false true])
+      (check "600e (F7) control: a closure known to capture an i32 is Copy, no drop"
+             (binding [build/*closure-tys* {"{closure@src/main.rs:3:13: 3:20}" [[:int "i32"]]}] [(build/needs-drop? cl) (copy? cl)])
+             [false true])
+      (check "600e (F7) control: a library closure by its data's upvars"
+             (binding [build/*closure-tys* {}]
+               (build/needs-drop? [:closure "std::thread::lifecycle::spawn_unchecked::{closure#1}" [:fnsig [] [:tuple []]] [] [:upvars [:int "i32"]] :fn-once]))
+             false))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

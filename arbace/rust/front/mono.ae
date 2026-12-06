@@ -2452,20 +2452,45 @@
   (and (vector? cl) (= :trait (first cl)) (vector? (second cl)) (= (c/lang "sized") (first (second cl)))
        (= [:param 0 "Self"] (first (second (second cl))))))
 
+(defn- trait-implies-sized?
+  "queue 600e (the host's review batch B, 2 (a)): whether `Self: TR` elaborates to `Self: Sized` (generics_require_sized_self's
+  elaborate): TR Sized, or a supertrait clause on Self of TR's that does (Copy: Clone: Sized), each trait once"
+  ([tr] (trait-implies-sized? tr #{}))
+  ([tr seen]
+   (cond
+     (= tr (c/lang "sized")) true
+     (contains? seen tr) false
+     (number? tr) (boolean (some (fn [cl] (and (vector? cl) (= :trait (first cl)) (vector? (second cl))
+                                               (= [:param 0 "Self"] (first (second (second cl))))
+                                               (trait-implies-sized? (first (second cl)) (conj seen tr))))
+                                 (try (c/explicit-clauses tr) (catch Throwable _ nil))))
+     :else (boolean (some (fn [c] (and (seq? c) (= 'trait (first c)) (= '(param 0 "Self") (first (nth c 2 nil)))
+                                       (trait-implies-sized? (nth c 1) (conj seen tr))))
+                          (:predicates (get (:traits c/*si*) tr)))))))
+
 (defn own-vtable-methods
   "own_existential_vtable_entries: the trait's associated functions in definition order that are vtable safe (no `Self: Sized`
-  clause, no own type or const parameter: is_vtable_safe_method in a dyn-compatible trait)"
+  clause, no own type or const parameter: is_vtable_safe_method in a dyn-compatible trait). (Queue 600e, the host's review batch
+  B, 2 (a): a clause on Self that implies Sized too, as generics_require_sized_self elaborates the method's predicates: `fn
+  dup(&self) -> Self where Self: Clone` is no vtable entry)"
   [tr]
   (if (number? tr)
     (vec (for [d (c/defs) :when (and (= tr (:parent d)) (= "AssocFn" (:kind d)))
                :let [g (c/generics-of (:id d))]
                :when (not (some #(#{:type :const} (:kind %)) (:params g)))
-               :when (not (some self-sized-clause? (c/explicit-clauses (:id d))))]
+               :when (not (some (fn [cl] (or (self-sized-clause? cl)
+                                             (and (vector? cl) (= :trait (first cl)) (vector? (second cl))
+                                                  (= [:param 0 "Self"] (first (second (second cl))))
+                                                  (trait-implies-sized? (first (second cl))))))
+                                (c/explicit-clauses (:id d))))]
            (:id d)))
     (vec (for [[_ k p] (:items (get (:traits c/*si*) tr)) :when (= k "AssocFn")
                :let [f (get (:fns c/*si*) p)]
                :when (not (some #(and (seq? %) (#{'type 'const} (first %))) (:generics f)))
-               :when (not (some #(= % '(trait "core::marker::Sized" [(param 0 "Self")])) (:predicates f)))]
+               :when (not (some #(or (= % '(trait "core::marker::Sized" [(param 0 "Self")]))
+                                     (and (seq? %) (= 'trait (first %)) (= '(param 0 "Self") (first (nth % 2 nil)))
+                                          (trait-implies-sized? (nth % 1))))
+                                (:predicates f)))]
            p))))
 
 (defn- super-defs "A trait's direct supertraits' definitions (explicit_super_predicates_of's trait clauses), in order" [tr]
@@ -2479,13 +2504,21 @@
   [[tr targs]]
   (vec (distinct (for [[d a] (#'c/supertraits [tr (into [[:param 0 "Self"]] targs)])] [d (erase-regions (vec (rest a)))]))))
 
-(defn- vtable-walk
+(defn vtable-segments
   "prepare_vtable_segments over nodes (a trait's def, or since queue 600 H6 a trait ref), SUPERS a node's direct supertraits,
-  DEF-OF its trait's def: [[:drop] [:size] [:align] [:method DEF NODE]... [:vptr NODE]...]"
-  [root supers def-of]
+  DEF-OF its trait's def, OWN a def's own vtable methods, SUPER-DEFS a def's direct supertraits' defs: [[:drop] [:size] [:align]
+  [:method DEF NODE]... [:vptr NODE]...]. (Queue 600e, the host's review batch B, 1: a node's TraitVPtr and the walk's emit flag
+  by has_vtable_entries, true when the trait or any transitive supertrait has own entries: `trait B: A {}` without methods of its
+  own, after a sibling with entries, has its vptr, as rustc's vtable.rs:168 gives it)"
+  [root supers def-of own super-defs]
   (let [entries (atom [[:drop] [:size] [:align]])
         visited (atom #{root})
-        own (memoize own-vtable-methods)
+        has-entries (memoize (fn [d] (boolean (or (seq (own d))
+                                                   (loop [q (vec (super-defs d)) seen #{d}]
+                                                     (when-let [x (first q)]
+                                                       (cond (contains? seen x) (recur (subvec q 1) seen)
+                                                             (seq (own x)) true
+                                                             :else (recur (into (subvec q 1) (super-defs x)) (conj seen x)))))))))
         take-unvisited (fn [xs] (loop [xs (seq xs)]
                                   (when xs (if (contains? @visited (first xs)) (recur (next xs)) (do (swap! visited conj (first xs)) [(first xs) (next xs)])))))]
     (loop [stack [[root false nil]] emit? false]
@@ -2495,7 +2528,7 @@
                       stack))
             r (loop [stack stack emit? emit?]
                 (if-let [[d ev sibs] (peek stack)]
-                  (let [stack (pop stack) ms (own (def-of d)) has (boolean (seq ms))]
+                  (let [stack (pop stack) ms (own (def-of d)) has (has-entries (def-of d))]
                     (swap! entries into (map (fn [m] [:method m d]) ms))
                     (when (and ev has) (swap! entries conj [:vptr d]))
                     (let [emit? (or emit? has)]
@@ -2505,6 +2538,11 @@
                   [:done]))]
         (when (= :continue (first r)) (recur (second r) (nth r 2)))))
     @entries))
+
+(defn- vtable-walk
+  "vtable-segments with the run's own vtable methods (own-vtable-methods) and supertraits (super-defs)"
+  [root supers def-of]
+  (vtable-segments root supers def-of (memoize own-vtable-methods) super-defs))
 
 (defn vtable-entries
   "vtable_entries' shape for the trait TR (prepare_vtable_segments: the metadata, then a depth-first walk of the supertraits,
@@ -3278,6 +3316,10 @@
 
 (declare closure-fnptr-casts)
 
+;; queue 600e (the host's review batch B, 4): true in rsi-build's native run, where unit-refs takes an `#[inline(always)]` function
+;; taken by reference (a reified pointer, a vtable's method) as rustc's collector does; C6's L2 (lib-unit) leaves them out
+(def ^:dynamic *refs-inline-always* false)
+
 (defn unit-refs
   "queue 600 (C6 L2 over the closure): within build-program's bindings, the instances BODIES take by reference rather than by a
   call: each function constant reified as an operand (a function pointer: `fmt::rt::Argument::new_display`'s formatter), and
@@ -3302,7 +3344,11 @@
                    (let [s (first (filter type-arg? args))
                          fp? (and def (or (nil? shim) (= "fnptr-shim" shim)) (string? def) (get fn-trait-kind (c/path-parent def))
                                   (vector? s) (= :fndef (first s)))]
-                     (when (and def (or (nil? shim) fp?) (not (intrinsic? def)) (or fp? (not ((:names (attrs-of def)) "inline(always)"))))
+                     ;; (queue 600e, the host's review batch B, 4: in rsi-build's native run an `#[inline(always)]` function taken by
+                     ;; reference too, a reified pointer's or a vtable's method: its address taken, LLVM's AlwaysInliner cannot drop
+                     ;; it, rustc collects it; C6's L2 keeps to the others)
+                     (when (and def (or (nil? shim) fp?) (not (intrinsic? def))
+                                (or fp? *refs-inline-always* (not ((:names (attrs-of def)) "inline(always)"))))
                        (when-let [sym (try (instance-symbol (cond-> {:def def :args (erase-regions args)} (and fp? shim) (assoc :shim shim))) (catch Throwable _ nil))]
                          (cond-> [def (erase-regions args) sym] fp? (conj "fnptr-shim"))))))]
         (vec (distinct (concat

@@ -147,10 +147,24 @@
   [t]
   (if (c/lib-closure? t) (vec (rest (nth t 4))) (get *closure-tys* (second t))))
 
+(defn unknown-closure?
+  "queue 600e (the host's review batch F, 7): T a local closure whose upvars are unknown here, its text absent from *closure-tys*
+  (bound per body from the root's closure analysis, in a run also from the facts): a closure of another body revealed through an
+  opaque type. Neither Copy nor free of drop until its upvars are known: no copy of a closure that owns a String, and its drop
+  kept for ElaborateDrops and the glue to judge, as an unknown std ADT's (needs-drop?, *needs-drop-unknown*)"
+  [t]
+  (and (= :closure (first t)) (nil? (tc/coroutine-sig t)) (not (c/lib-closure? t)) (not (contains? *closure-tys* (second t)))))
+
+(def ^:dynamic *needs-drop-unknown*
+  "C1 (the drop glue's second bug): when bound, an atom collecting what needs-drop? assumed needs drop without knowing (a std ADT
+  the interface lacks, a projection left unnormalized, a cycle, a closure of unknown upvars)"
+  nil)
+
 (defn- copy? [t]
   (case (first t)
-    ;; (queue 600 coroutines: a coroutine is no Copy without the coroutine_clone feature)
-    :closure (and (nil? (tc/coroutine-sig t)) (every? copy? (closure-upvar-tys t)))
+    ;; (queue 600 coroutines: a coroutine is no Copy without the coroutine_clone feature; queue 600e, batch F 7: nor a closure
+    ;; whose upvars are unknown)
+    :closure (and (nil? (tc/coroutine-sig t)) (not (unknown-closure? t)) (every? copy? (closure-upvar-tys t)))
     (:tuple) (every? copy? (second t))
     :array (copy? (second t))
     (tc/copy-type? t)))
@@ -158,11 +172,6 @@
 (defn- adt-def [t] (when (= :adt (first t)) (second t)))
 
 (def ^:dynamic *needs-drop-stack* #{})
-
-(def ^:dynamic *needs-drop-unknown*
-  "C1 (the drop glue's second bug): when bound, an atom collecting what needs-drop? assumed needs drop without knowing (a std ADT
-  the interface lacks, a projection left unnormalized, a cycle)"
-  nil)
 
 (def ^:private export-opaques-cache (atom nil))
 
@@ -204,7 +213,9 @@
         :else (case (first t)
                 (:bool :char :int :uint :float :ptr :fndef :fnptr :never :str) false
                 ;; (queue 600 coroutines: a coroutine always needs drop, needs_drop_components' always_drop_component)
-                :closure (or (some? (tc/coroutine-sig t)) (boolean (some needs-drop? (closure-upvar-tys t))))
+                :closure (cond (some? (tc/coroutine-sig t)) true
+                               (unknown-closure? t) (do (some-> *needs-drop-unknown* (swap! conj [:closure (second t)])) true)
+                               :else (boolean (some needs-drop? (closure-upvar-tys t))))
                 :ref false
                 ;; a projection (a std field's `<I::Item as IntoIterator>::IntoIter`): its normal form's
                 :proj (let [n (try (tc/normalize-deep t) (catch Throwable _ t))]
