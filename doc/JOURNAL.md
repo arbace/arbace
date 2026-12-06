@@ -34147,3 +34147,13 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   check's 3,330 rows do and none would pass either way, and the message cannot tell a typo from an absent class.
 - **The user's decision (2026-12-06, afternoon): (a), keep refusing the whole class**, as today; option (d), a forms program's
   opt-in to `:outside [:platform]`, named as the remedy if one ever needs to name the platform. No code change.
+
+## 2026-12-06: the user's decision on the scope of Ghidra's completeness: the main judges
+
+- Asked in the afternoon, after the demo's status page (arbace-ghidra main ff3415e, plan/STATUS.md): **"Ghidra completeness"
+  (G1-G5 judged, every non-pass in a recorded class) counts each milestone's main judge** (G1's jobs 1-5, G2's JUnit judge, G3's
+  disassembly judge, G4's and G5's six ELF runs). The plans' secondary proofs (G2's jobs 8 and 9, its mutant and class-file
+  compare; G3's 23 test classes) follow after the goal as hardening.
+- Since then: G2's classes file (g2a 7a7ab70, `test/g2/divergences.edn`, `:flaky-jdk` with its 120 rows, the judge strict on
+  each row's result) makes round 3 869 of 870 by the judge, its one unclassed non-pass testBadXml (fixed by fea9dc574, round 4
+  running); G1's job 1 has its record (g1i 7e8bff4, `results/job1-samples.edn`, transcribed from the journal of 2026-12-05).
