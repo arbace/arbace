@@ -816,8 +816,10 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   world's questions; such a class keeps the edge's answers, is not outside and is not reported. (3) **The world's
   variants completed** (`outside/completion`, `analyze/*completion*`): a world class that is a platform class outside
   java.base (a jrt variant: `java.awt.Color`, which jrt cut of `Paint` and of its `ColorSpace` members) takes from
-  the platform's class the interfaces the world has not and that are declared outside (Color implements
-  `java.awt.Paint`, so `Graphics2D.setPaint(Color)` resolves) and its public and protected methods, neither
+  the platform's class the interfaces it lacks, declared outside (Color implements `java.awt.Paint`, so
+  `Graphics2D.setPaint(Color)` resolves) or, since 2026-12-06 (branch `j2g-paint-1206`), the world's own (a program
+  that puts `java.awt.Paint` in the world, the Ghidra demo's G4 by A32's java.desktop subset, keeps jrt's Color:
+  `test-outside-completion-world`) and its public and protected methods, neither
   abstract, synthetic nor bridges, that it neither has nor inherits concretely and whose descriptors' classes exist
   (`getComponents(ColorSpace, float[])`, `getColorSpace()`, `createContext(...)`): derived `:outside-member` methods,
   whose Go bodies return `J2g_Missing`'s value, `method C.m(D) is outside the closed world: the world's C lacks it;

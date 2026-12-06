@@ -1609,6 +1609,27 @@
     :monitor (branching-tail? (:body node))
     false))
 
+(defn- tail-types
+  "The types of the values node's branches (through do, let, if, switch and try) end in."
+  [node]
+  (case (:op node)
+    (:if :if-instance) (concat (tail-types (:then node)) (tail-types (:else node)))
+    :switch (mapcat tail-types (cond->> (map :body (:cases node)) (:default node) (cons (:default node))))
+    :try (concat (tail-types (:body node)) (mapcat (comp tail-types :body) (:catches node)))
+    :do (tail-types (:ret node))
+    (:let :monitor) (tail-types (:body node))
+    [(:type node)]))
+
+(defn- null-unboxed-tail?
+  "Is node, converted to primitive `to` by unboxing, a branching value with a null tail whose other
+  tails are all references (Java's reference conditional c ? null : l of type Long unboxed to long,
+  JLS 15.25 table 15.25-C's lub(null, Long), then 5.1.8: a NullPointerException when null; the Ghidra
+  demo's G4, GoFuncData.getFuncDataValue)? It converts as a whole, never tail by tail (null is no long)."
+  [node to c]
+  (and (= c :unbox) (t/prim? to)
+       (let [ts (remove #{:none} (tail-types node))]
+         (and (some #{:null} ts) (every? #(or (= % :null) (t/ref? %)) ts)))))
+
 (defn bound-node
   "Node, a value of an intersection type (:bounds), as a value of its bound that converts to
   `to` (a cast to it, javac's TransTypes), or node."
@@ -1638,6 +1659,7 @@
       (and (or (nil? c) (and (= c :narrow-const) (not= :const (:op node)))
                ;; branches of different types are converted each by its own type (javac)
                (and (not= c :none) (branching-tail? node)))
+           (not (null-unboxed-tail? node to c))
            (#{:do :let :if :switch :label :if-instance :try :loop :monitor} (:op node))
            (or (t/prim? to) (t/ref? to)))
       ;; tails of a block take the context's type (literal narrowing in branches)

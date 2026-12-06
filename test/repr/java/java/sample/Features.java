@@ -151,6 +151,22 @@ public class Features<T extends Number & Comparable<T>> implements Iterable<T>, 
     };
   }
 
+  // a switch expression's statement groups sharing a local (JLS 6.3.2): bound around the switch
+  static long groupLocals(int k, long v) {
+    return switch (k) {
+      case 1:
+      case 2:
+        long top = (v >> 43) & 0xFFL;
+        if (top == 0x80) top = 0;
+        yield (top << 56) | (v & 0x7FFL);
+      case 3:
+        top = (v >> 36) & 0xFFL;
+        yield top << 56;
+      default:
+        yield 0;
+    };
+  }
+
   <R> List<R> lambdas(Function<? super T, ? extends R> f) {
     List<R> out = new ArrayList<>();
     items.forEach(x -> out.add(f.apply(x)));
