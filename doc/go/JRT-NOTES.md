@@ -4496,6 +4496,37 @@ the directory `java-desktop/` (java-project takes its `.ae` files), so a new var
 `e.CopyPrivateDataInto_AWTEvent__V` on Go's `any`, was j2g's (doc/go/J2G-SPEC.md): `((AWTEvent) e).copyPrivateDataInto(...)` on a
 `MouseWheelEvent`, a class outside the world.
 
+**A32-edt, the event dispatch thread (branch `a32-edt-1206`, 2026-12-06).** G2's round 2 (787 of 793 methods as on the JDK)
+left five methods to the subset: ExpiringSwingTimerTest's four (`javax.swing.Timer`'s listener, Ghidra's `GhidraSwingTimer`,
+is an `ActionListener`, which the 91 lacked: `EventListenerList.add`'s `ActionListener.class.isInstance(l)` was false, and a
+timer that fires needs `ActionEvent`, `TimerQueue` and the dispatch thread) and ThreadedXmlParserTest's
+`testDisposeInAnotherThread` (`SwingUtilities.invokeAndWait` reached `Toolkit.getDefaultToolkit`'s
+`sun.awt.PlatformGraphicsInfo`, outside). The set takes what the JDK loads for them: the sample
+`test/programs-pending/edt` (a `Timer` whose listener is the program's own class fires three times and stops, a one-shot
+timer, `invokeAndWait` and `invokeLater` in order, an exception back through `invokeAndWait`, `invokeAndWait` refused on
+the dispatch thread) run by the JDK 26 build with `-Xshare:off -Xlog:class+load -Djava.awt.headless=true` loads 92
+java.desktop classes, 34 files beyond the 91 (the list's header names them): the dispatch thread, the events, `TimerQueue`,
+and the toolkit as the JDK makes it headless: `PlatformGraphicsInfo.createToolkit()` constructs the platform's
+`sun.awt.X11.XToolkit` (its X11 part guarded by `isHeadless()`, its `fcManager` a `FontConfigManager`) and
+`Toolkit.getDefaultToolkit` wraps it in a `HeadlessToolkit`; `XToolkit`'s static initializer asks for the local graphics
+environment, an `X11GraphicsEnvironment` (headless: nothing) in a `HeadlessGraphicsEnvironment`; `Toolkit`'s desktop
+properties are a `PropertyChangeSupport` (its subclass `Toolkit$DesktopPropertyChangeSupport` was refused without it, so
+that the toolkit's construction was a stub). 125 files. Five variants more: `InputEvent`'s `initIDs` empty (guarded, never
+called headless); `X11GraphicsEnvironment.initStatic` without `System.loadLibrary("awt")` (jrt loads none: the JDK's
+headless run needs nothing of libawt on this path), headless nothing, else `InternalError` (the JDK: `AWTError`, which is
+outside); the natives of `XToolkit` (10), `UNIXToolkit` (8), `X11GraphicsEnvironment` (9) and `FontConfigManager` (3),
+X11's, GTK's and fontconfig's, which a headless JDK never calls (libawt_xawt is not loaded), throwing
+`UnsatisfiedLinkError` with HotSpot's message, as an unlinked native. Not taken: a variant of `PlatformGraphicsInfo`
+returning a toolkit of the subset's own (not the JDK's code), and empty bodies for the X11 natives (a call would answer
+silently where the JDK's headless run cannot reach them). `UNIXToolkit`'s static initializer, on a host whose
+`WAYLAND_DISPLAY` is set, makes a `WindowAdapter`, outside: a stub there (the JDK's headless run on such a host loads
+it). The first symptom was also j2g's, generic (doc/go/J2G-SPEC.md, "Cut classes"): a class of the world implementing an
+interface outside it listed the interface's superinterfaces in its place, so `isInstance`, `isAssignableFrom`, `instanceof`
+and casts of the interface answered false or threw; they now answer as the JVM. Checked light: gonames 0 over the
+sample's world (282 classes of the inputs, 650 cut classes) and the shipped and javac's tool worlds; `bin/j2g
+--analyze-only` of the sample, 9,165 classes, the 17 variants applied, 0 analysis failures (3.1 GiB, 6 min); the sample's
+own code no stub. The build is the night's.
+
 ## The Ghidra demo's G3 items A23-A25 (g3-jrt-1203, 2026-12-03)
 
 Three pieces of generic runtime support the Ghidra demo's G3 plan (A23-A25) asks of jrt, checked in the code first, then

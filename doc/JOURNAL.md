@@ -33813,3 +33813,88 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
   446 qualifiers the scan cannot resolve are nested classes of other program classes (`Methods$Inv` 333, `Methods$MthDesc`
   84, ...), java.base's `BigInteger` and `Map$Entry`, and type names it cannot place. None names java.desktop.
 - This change moves `gate_key` (6d55244b to a47036f1).
+
+## 2026-12-06: A32-edt, the headless event dispatch thread in java.desktop's subset; j2g's interfaces outside the world (branch `a32-edt-1206`)
+
+- The failures: G2's round 2 (Ghidra demo repo-g2 g2a 5a3a704, plan/G2.md §12.1, `results/junit-g2-go.judge.txt`: 787 of 793
+  methods as on the JDK; class logs of n2-1205's run `.tmp/ghidra/work/test-g2-n2-1205-2/junit-log/`). Five are A32's:
+  - ExpiringSwingTimerTest's four: `IllegalArgumentException: Listener generic.timer.ExpiringSwingTimer@... is not of type
+    interface java.awt.event.ActionListener` in `javax.swing.event.EventListenerList.add` from `javax.swing.Timer.<init>`.
+    `ActionListener` was not in the subset, and `GhidraSwingTimer`'s ClassInfo listed `java.util.EventListener` in its
+    place (j2g's rule for an interface outside the world), so `ActionListener.class.isInstance(l)` was false. A timer that
+    fires also needs `ActionEvent`, `TimerQueue`, `InvocationEvent` and the dispatch thread.
+  - ThreadedXmlParserTest.testDisposeInAnotherThread: `SwingUtilities.invokeAndWait` reached `Toolkit.getDefaultToolkit`,
+    whose `sun.awt.PlatformGraphicsInfo` was outside ("declarations only").
+  - The sixth, testBadXml, is not A32's.
+- The closure taken: a sample, `test/programs-pending/edt` (`demo.edt.Main`: a `javax.swing.Timer` whose listener is the
+  program's own `ActionListener` fires three times and stops itself, a one-shot timer, `invokeAndWait` and nested
+  `invokeLater` in order on the dispatch thread, an exception back through `invokeAndWait`'s `InvocationTargetException`,
+  `invokeAndWait` refused on the dispatch thread, `isInstance`, `isAssignableFrom` and a cast of `ActionListener`; its
+  transcript deterministic), compiled by the JDK 26 build of jdk26u (`bin/lib/java26.bash`'s home, `javac --release 25`)
+  and run with `-Xshare:off -Xlog:class+load -Xlog:class+init -Djava.awt.headless=true`: 92 java.desktop classes loaded,
+  65 top-level files, 34 beyond the 91 of the list (less `java.awt.Queue`, `sun.awt.MostRecentKeyValue` and
+  `PostEventQueue`, files of the list's; `sun.awt.resources.awt`, generated; `EventListenerList` and
+  `PropertyChangeListener`, the shipped world's). `runs/main.out` is that run's output, the same in three runs. The 34,
+  added to `test/java/project/jdk-extra/java-desktop-classes.txt` (125): the dispatch thread (`EventDispatchThread`,
+  `EventFilter`, `ModalEventFilter`, `Conditional`, `AWTAutoShutdown`, `ThreadGroupUtils`, `PeerEvent`, `EventQueueItem`),
+  the events (`ActiveEvent`, `InvocationEvent`, `ActionEvent`, `ActionListener`, `ComponentEvent`, `InputEvent`,
+  `InputMethodEvent`), `TimerQueue`, the toolkit as the JDK makes it headless (`PlatformGraphicsInfo` constructs the
+  platform's `sun.awt.X11.XToolkit`, whose X11 part `isHeadless()` guards, and `Toolkit.getDefaultToolkit` wraps it in a
+  `HeadlessToolkit`; with `UNIXToolkit`, `XEventDispatcher`, `PerformanceLogger`, `ModalityListener`,
+  `KeyboardFocusManagerPeer`, `DragSourceContextPeer`, `SunDragSourceContextPeer`), its graphics environment
+  (`X11GraphicsEnvironment` in a `HeadlessGraphicsEnvironment`, `SunGraphicsEnvironment`, `DisplayChangedListener`,
+  `SunDisplayChanger`, `FontConfigManager`, XToolkit's `fcManager`), and `PropertyChangeSupport` with `ChangeListenerMap`
+  (Toolkit's desktop properties: `Toolkit$DesktopPropertyChangeSupport` was refused without its superclass, so that
+  constructing any toolkit was a stub).
+- The variants (`test/java/project/jdk-extra/java-desktop/`, five files more, 17): `InputEvent.initIDs` empty (its static
+  initializer calls it only when not headless; the JDK's run loads `InputEvent` and never initializes it);
+  `X11GraphicsEnvironment.initStatic` without `System.loadLibrary("awt")` (jrt loads no native library; the rest is
+  guarded by `isHeadless()`: headless nothing, else `InternalError`, where the JDK without a display throws `AWTError`,
+  outside the subset); the natives of `XToolkit` (10), `UNIXToolkit` (8), `X11GraphicsEnvironment` (the other 9) and
+  `FontConfigManager` (3), libawt_xawt's and libfontmanager's, which the headless run never calls (the JDK's headless run
+  does not load libawt_xawt), each throwing `UnsatisfiedLinkError` with HotSpot's message (`'void
+  sun.awt.X11.XToolkit.initIDs()'`), as an unlinked native. A first `FontConfigManager.getFontConfig` variant naming its
+  parameter types `FontConfigManager$FontConfigInfo` replaced no member (a variant's member is matched by its written type
+  names: `FontConfigInfo`), which refused XToolkit in turn; fixed before the checks below. Alternatives considered: a
+  variant of `PlatformGraphicsInfo` making a toolkit of the subset's own (smaller, but not the JDK's code, and the JDK's
+  headless run constructs XToolkit); empty bodies for every new native, as for the 12 before (a call of an X11 native would
+  then answer silently, where a headless JDK cannot reach it); the `initIDs`-style empty body is kept for the guarded
+  `InputEvent.initIDs`, which the headless library defines. Known divergence: `UNIXToolkit`'s static initializer, on a host
+  whose `WAYLAND_DISPLAY` is set, makes a `WindowAdapter` (outside the subset): a stub there.
+- j2g's fix (`arbace/j2g/out.ae` class-registration, `arbace/j2g/code.ae`): an interface outside the world (declared, A8)
+  that a class of the world implements is listed in its ClassInfo's `Interfaces` as its cut Class object, before the world
+  superinterfaces it stood for alone before, when the class's package can name it (`cut-type-expr`), and so are its
+  outside superinterfaces, transitively; `instance?` of such an interface is the cut Class object's `isInstance`, a cast to
+  it the object's `cast` (`code/outside-interface?`; `missing-reason` no longer makes the cast a stub). jrt's
+  `Class.inherits` walks `Interfaces`, so `isInstance`, `isAssignableFrom`, `instanceof` and `checkcast` answer as the JVM.
+  An outside class (not an interface) is unchanged: nothing of the world is one. `getInterfaces` now also lists the
+  outside interface (the JVM lists it alone; the expansion is kept for the walks that relied on it). Alternatives: only
+  adding `ActionListener` to the list (G2's case, not the rule: G4's and any program's world has other outside
+  interfaces); listing the interface alone, as the JVM (the cut class's own `Interfaces` hold only world interfaces, so a
+  test of an outside superinterface, `MouseListener` through `MouseInputListener`, would have needed the cut classes closed
+  over their superinterfaces before j2g_cut.go is written).
+- Tests: `bin/j2g-unit`'s `outside-iface` (fixture `test/j2g/unit/outiface`: `oi.Ticks`, an `ActionListener`; `oi.Mouse`, a
+  `MouseInputListener`; `oi.Tests`; `java.util.EventListener`'s forms in the world). Nine checks: the fixture analyzes;
+  Ticks's Interfaces `ActionListener`, `EventListener`; ActionListener recorded as a cut class; Mouse's `MouseInputListener`,
+  `MouseListener`, `EventListener`, `MouseMotionListener`; `instanceof ActionListener` is `.IsInstance_O__Z` on
+  `ActionListener_class`, no `J2g_Discard`; the cast is `.Cast_O__O`, no `J2g_Missing`; `ActionListener.class.isInstance`;
+  controls: `instanceof AWTEvent` (an outside class) still `J2g_Discard` and its cast still a stub, `instanceof
+  EventListener` its `EventListener_InstanceOf`. Negative control: with HEAD's out.ae and code.ae five checks fail (the
+  four of Interfaces and cut, instanceof, cast), the controls pass. `bin/j2g-unit` on n2-1205's executable
+  (`.tmp/g4-host-arbace`): 437 pass, the 7 known failures (`type annotations`, six `invokers`), 428 and the same 7 before.
+- Light proofs of A: `bin/java-project read` of the sample (125 java.desktop files and the app converted, 0 failed, 56 s,
+  1.7 GiB); `test/j2g/gonames.ae --program` over its world (282 classes of the inputs, 650 cut classes): 0 Go names declared
+  twice, the controls ok; gonames over the shipped world (7,390 classes, 88 cuts) and javac's tool world (11,039, 91): 0;
+  `bin/j2g --analyze-only` of the sample with the extension: 9,165 classes analyzed, the 17 variants applied (XToolkit 10,
+  UNIXToolkit 8, X11GraphicsEnvironment 10, FontConfigManager 3, InputEvent 1, the earlier twelve), 0 analysis failures,
+  0 methods refused, no stub in the sample's own code (3.1 GiB, 6 min). The classes front end's interpreter
+  (`test/java/run.ae --load files` over the forms) cannot run it: `load-failed: Unknown type: DropTargetDragEvent`, the
+  interpreter has no declarations outside the world (A8 is j2g's), and the executable has none of java.desktop's.
+  The build (`bin/arbace-go --build-program test/programs-pending/edt`, heavy) is left to the night: the worktree's
+  `.tmp/edt/edt-night.sh` (the big lock at 34 GiB, a 25 GiB disk check once the slot is held, the base n2's gate
+  executable `ed6c40ee`, the run against `runs/main.out`); the sample stays pending until it passes.
+- `gate_key` moves (j2g is embedded): a47036f1 at 21815e71f, 6e95e2ce with this change. Not built by day: the shipped
+  build's output changes only where a shipped class implements an interface outside the world (listed as a cut class,
+  whose `:cut` members the edge answers) or tests or casts one (its declaration asked of the edge); a scan of jdk/forms'
+  `:implements` against the edge's 120 interfaces found none but false matches by simple name. The gate's `go-build` and
+  `j2g-edge` steps would show any (then `bin/j2g-edge update` after a gate build).
