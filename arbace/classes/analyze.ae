@@ -3538,6 +3538,44 @@
                         :outer (when (needs-outer-instance? sup) (outer-instance-for actx sup true))
                         :param-tags param-tags)))))
 
+;; review3-1206: the symbols a compact constructor's body assigns with set! in its own scope. A nested class's
+;; members and a lambda's body are not walked (their own locals may shadow a component's name, which Java allows in a
+;; local or anonymous class's method; an assignment of the component there is refused by analyze-set!'s "Cannot assign
+;; captured local"), only an anonymous class's constructor arguments and a letclass's body, which are the
+;; constructor's; a let or loop binding of a name hides it from the forms after it.
+(def ^:private compact-scan-skips
+  '#{lambda lambda* fn fn* letfn method-ref method-ref* defclass deftype deftype* defrecord reify reify* proxy})
+
+(defn- compact-assigned [body]
+  (let [acc (volatile! #{})
+        walk (fn walk [form hidden]
+               (cond
+                 (seq? form)
+                 (let [h (first form)
+                       hn (when (symbol? h) (symbol (name h)))]
+                   (cond
+                     (contains? compact-scan-skips hn) nil
+                     (= 'anon hn) (walk (nth form 2 nil) hidden)
+                     (= 'letclass hn) (doseq [f (nnext form)] (walk f hidden))
+                     (= 'class* hn) (case (second form)
+                                      :anon (walk (nth form 3 nil) hidden)
+                                      :local (doseq [f (drop 3 form)] (walk f hidden))
+                                      nil)
+                     (and ('#{let let* loop loop*} hn) (vector? (second form)))
+                     (let [hidden (reduce (fn [hidden [b init]]
+                                            (walk init hidden)
+                                            (if (symbol? b) (conj hidden b) hidden))
+                                          hidden (partition 2 (second form)))]
+                       (doseq [f (nnext form)] (walk f hidden)))
+                     :else
+                     (do (when (and (= 'set! h) (symbol? (second form)) (not (contains? hidden (second form))))
+                           (vswap! acc conj (second form)))
+                         (doseq [f form] (walk f hidden)))))
+                 (coll? form) (doseq [f form] (walk f hidden))
+                 :else nil))]
+    (doseq [f body] (walk f #{}))
+    @acc))
+
 (defn- analyze-ctor-body [n m]
   (let [actx (-> (body-actx n :method false (:bounds (or (:scope m) (class-scope n)))
                             {:name "<init>" :method m} "V")
@@ -3549,13 +3587,10 @@
                                         :outer-param true)]
                     (reset! (get-in actx [:frame :outer-param]) b)
                     b))
-        ;; a compact constructor's components are assignable locals; review-1206: those its body assigns (a set!
-        ;; of the component's symbol anywhere in it), the others effectively final, so that a local or anonymous
-        ;; class may capture them as javac lets it (its field val$x)
-        assigned (when (:compact m)
-                   (set (for [x (tree-seq coll? seq (get-in m [:member :body]))
-                              :when (and (seq? x) (= 'set! (first x)) (symbol? (second x)))]
-                          (second x))))
+        ;; a compact constructor's components are assignable locals; review-1206: those its body assigns, the
+        ;; others effectively final, so that a local or anonymous class may capture them as javac lets it (its
+        ;; field val$x); review3-1206: the scan keeps to the constructor's own scope (compact-assigned)
+        assigned (when (:compact m) (compact-assigned (get-in m [:member :body])))
         [actx bs] (bind-params actx n (if (:compact m)
                                         (update m :params (fn [ps] (mapv #(if (contains? assigned (:sym %))
                                                                             (assoc-in % [:meta :mutable] true)

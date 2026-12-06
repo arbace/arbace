@@ -34114,3 +34114,28 @@ RT.toolSource) and javac's tool `javac-9ca3867c019561db2d88`; each fix with a ch
   annotations, six invokers) and no other.
 - Keys: `gate_key`, `gate_rest_key`, `arbace_runtime_key`, `arbace_javac_key` and `arbace_javac_rest_key` all move
   (arbace/classes, arbace/j2g, the overlay and its form, bin/jrt).
+
+## 2026-12-06: review3-1206's finding fixed: the compact constructor's `set!` scan keeps to the constructor's scope (branch `review-fixes2-1206`, from `mac/review-fixes-1206` 550bf7835)
+
+- The finding (review3-1206 of 550bf7835, its failing fixture `mac/review3-1206` dc0dee68b, cherry-picked): fix 4's scan
+  in `analyze-ctor-body` (`arbace/classes/analyze.ae`) took every `(set! sym ...)` anywhere in a compact record
+  constructor's body as an assignment of the component `sym`, also inside an anonymous or local class's method, whose own
+  local may shadow the component's name (Java allows it there; repr/java keeps the name). The component was then marked
+  assignable, and its capture refused, "Cannot capture mutable local x", where javac accepts the program.
+  `J2G_UNIT_ONLY=capture-shadow bin/j2g-unit` failed on 550bf7835.
+- The fix: `compact-assigned`, the scan, walks the constructor's own scope only. It does not walk a lambda, a function, a
+  method reference or a nested class's members (`lambda`, `lambda*`, `fn`, `fn*`, `letfn`, `method-ref`, `method-ref*`,
+  `defclass`, `deftype`, `deftype*`, `defrecord`, `reify`, `reify*`, `proxy`); of an `anon` (and `class* :anon`) it walks
+  the constructor arguments, of a `letclass` (`class* :local`) the body after the specs, which are the constructor's; a
+  `let`, `let*`, `loop` or `loop*` binding of a name hides it from the forms after it (hand-written forms; Java itself
+  forbids a local of a component's name in the constructor's own scope). An assignment of the component inside a lambda
+  or a nested class's method is refused by `analyze-set!`'s "Cannot assign captured local" (the binding's frame is not
+  the method's), as javac refuses it ("must be final or effectively final"). The alternative, a scope-aware walk into
+  the nested classes' methods (their parameters and locals), was not taken: those assignments are illegal Java anyway,
+  and the analysis refuses them by itself.
+- Test: `test-capture-shadow` (the reviewer's `test/j2g/unit/capshadow`) passes; it fails with 550bf7835's analyze.ae
+  (Cannot capture mutable local x). Its controls, the new fixture `test/j2g/unit/capassign` (`ca.Lam`: the component
+  assigned in a lambda of the fixture's own functional interface `ca.Act`; `ca.Anon`: assigned in an anonymous class's
+  method), both refused with "Cannot assign captured local x".
+- `bin/j2g-unit` whole (on `n2-1205/.tmp/g4-host-arbace`, the checkout's j2g and arbace.classes): 477 pass, the 7 known
+  failures (type annotations, six invokers) and no other.
