@@ -1010,6 +1010,71 @@
         :closure (every? #(freeze? % seen) (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t)))
         true))))
 
+;; queue 600e (C2, begin_panic's `Payload<u64>: PanicPayload`, whose impl needs `A: Send`): the auto traits but Freeze (freeze?),
+;; library/core/src/marker.rs' and panic/unwind_safe.rs' `auto trait`s
+(def ^:private auto-trait-paths
+  #{"core::marker::Send" "core::marker::Sync" "core::marker::Unpin" "core::marker::UnsafeUnpin"
+    "core::panic::unwind_safe::UnwindSafe" "core::panic::unwind_safe::RefUnwindSafe"})
+
+(def ^:private negative-impls-cache (atom nil))
+
+(defn- negative-impls
+  "queue 600e: the interface's negative impls of the auto trait TR whose self type's key is K (`impl<T: ?Sized> !Send for *const
+  T`), which add-iface-impl leaves out of selection's indices: an index by trait and key, made once per interface"
+  [tr k]
+  (let [si c/*si* v @negative-impls-cache
+        idx (if (and v (identical? si (:si v)))
+              (:idx v)
+              (let [idx (reduce (fn [acc [ip m]]
+                                  (if (and (:negative m) (:trait m) (auto-trait-paths (nth (:trait m) 1)))
+                                    (update-in acc [(nth (:trait m) 1) (self-key (c/sty->ty (:self m)))] (fnil conj []) ip)
+                                    acc))
+                                {} (:impls si))]
+                (reset! negative-impls-cache {:si si :idx idx})
+                idx))]
+    (get-in idx [tr k])))
+
+(declare holds?)
+
+(defn- auto-holds?
+  "queue 600e (C2): the auto trait TR (a path; TR0 as the clause names it) of a type T, as rustc's selection evaluates it: when an
+  impl of TR exists for T's root (assemble_candidates_from_auto_impls' for_each_relevant_impl: the interface's positive or negative
+  impls by T's key, the crate's by T's head), those alone decide, a negative one whose self type unifies refusing; else the auto
+  impl candidate, TR of each constituent type (constituent_types_for_ty): an ADT's fields at its arguments (PhantomData's argument),
+  a tuple's elements, an array's or slice's element, a reference's or raw pointer's pointee, a closure's upvars; scalars, str, !,
+  function items and pointers have none; a trait object by its auto traits (the object candidate); a parameter, a variable or an
+  alias assumed (as holds? assumes them); a type already on the path holds (the coinductive auto trait cycle)"
+  [tr tr0 t seen]
+  (let [t (shallow t)]
+    (cond
+      (not (and (vector? t) (keyword? (first t)))) true
+      (or (tvar? t) (#{:param :proj :opaque :ext-opaque :unknown} (first t))) true
+      (= :dyn (first t)) (boolean (dyn-implements? t tr))
+      (contains? seen t) true
+      :else
+      (let [k (self-key t)
+            pos (concat (when k (get-in c/*si* [:trait-impls-by tr k]))
+                        (filter (fn [[_ _ _ itr]] (= tr (let [d (first itr)] (or (c/ext-of-local d) d)))) (local-impls true nil t)))
+            neg (when k (negative-impls tr k))]
+        (if (or (seq pos) (seq neg))
+          (and (not-any? (fn [ip] (let [[_ _ st _] (std-impl-instance ip) sn (snapshot) ok (unify st t)] (rollback! sn) ok)) neg)
+               (let [sn (snapshot) r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for t tr0 []))]
+                 (rollback! sn)
+                 (boolean r)))
+          (let [seen (conj seen t)
+                parts (case (first t)
+                        :adt (let [d (second t) args (vec (nth t 2 []))]
+                               (if (or (= d "core::marker::PhantomData") (= d (c/lang "phantom_data")))
+                                 (take 1 (remove c/region? args))
+                                 (for [v (variants-any d) [_ ft] (all-fields-of-variant (if (map? v) (or (:path v) (:id v)) v))]
+                                   (c/subst ft args))))
+                        :tuple (second t)
+                        (:array :slice) [(second t)]
+                        (:ref :ptr) [(last t)]
+                        :closure (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t))
+                        [])]
+            (try (every? #(auto-holds? tr tr0 % seen) parts) (catch Throwable _ true))))))))
+
 (defn holds?
   "Selection of a trait clause [TRAIT ARGS] (the solver's slice, RF8): Sized by the self type, a variable or a parameter
   assumed (an accepted program's obligation), else an impl whose header unifies and whose own clauses hold"
@@ -1040,6 +1105,12 @@
       ;; which rustc selects for a type without interior mutability
       (and (= (or (c/ext-of-local tr) tr) (c/lang "freeze")) (not (tvar? self)) (not= :param (first self))) (freeze? self #{})
       (dyn-implements? self tr) true
+      ;; queue 600e (C2): the other auto traits of a concrete type, as rustc's selection (auto-holds?): `u64: Send`, which no impl
+      ;; names, held false here before, and begin_panic's `impl<A: Send + 'static> PanicPayload for Payload<A>` never applied (mono's
+      ;; vtable of `&mut Payload<u64>` as `&mut dyn PanicPayload` refused: "a builtin candidate")
+      (and (auto-trait-paths (or (c/ext-of-local tr) tr)) (vector? self) (not (tvar? self))
+           (not (#{:param :proj :opaque :ext-opaque :unknown :dyn} (first self))))
+      (auto-holds? (or (c/ext-of-local tr) tr) tr self #{})
       ;; an alias's item bounds (assemble_candidates_from_projected_tys)
       (alias-implements? self tr) true
       ;; the builtin impls: closures, function items and pointers implement the Fn traits (their signature's inputs the
