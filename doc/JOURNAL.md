@@ -28733,3 +28733,50 @@ the refused fact.
 
 Alternatives considered: matching the impl's self type against the dyn by hand in virtual-fact. resolve-instance's selection
 already does that for any trait method, so only the Virtual rule needed narrowing.
+
+## 2026-12-06 — Rust C2: another crate's opaque output printed with its bounds' binders and outlives (queue 600k, VM)
+
+Handed by 600i (vectors, record configuration). hashbrown's `RawTableInner::resize_inner` differed from its record at its
+call of `prepare_resize` ("statement 1 (call/text)"). The fn item type printed as `for<'b, 'a, 'c> fn(&'b RawTableInner, &'a
+Global, TableLayout, usize, Fallibility) -> Result<ScopeGuard<RawTableInner, impl FnMut(&mut RawTableInner)>,
+TryReserveError>`, where rustc writes `for<'b, 'a> fn(..) -> Result<ScopeGuard<RawTableInner, impl for<'b> FnMut(&'b mut
+RawTableInner) + 'a>, ..>`. The opaque fact `(opaque PATH ARGS)` comes from hashbrown's interface since 600i's 64f362439.
+
+Mechanism, three faults in collect's print (arbace/rust/front/collect.ae):
+- The extra `'c`. core_check's writer spells a signature's late-bound regions `'^'a` (named) and `'^#N` (anonymous, N its
+  bound variable's index after the named ones). An opaque output's captured lifetimes, though, are written `'^#k` for k from
+  0, past the named ones' count. prepare_resize's opaque argument `'^#0` is its named `'a`. print-ty's :fndef read it as an
+  anonymous region of its own, so name-binder counted it as a third.
+- The missing `+ 'a`. :ext-opaque took only the interface's `trait` and `proj` bounds and dropped `type-outlives`.
+- The missing `for<'b>`. print-opaque printed each bound with no binder. rustc's pretty_print_opaque_impl_type wraps every
+  bound in wrap_binder, which names the bound's own regions.
+
+Fix (collect.ae):
+- :fndef. For another crate's function, a `'^#K` with K below the count of named late-bound regions is taken as the K-th
+  named one, in order of first appearance in the inputs (`by-index`). That is before name-binder.
+- :ext-opaque. It reads `type-outlives` bounds as `[:type-outlives TY REGION]`. A bound's named region becomes the opaque's
+  argument of that name (`by-name`), the function's late-bound `'a` as the signature's binder names it.
+- print-opaque. Each Fn bound and each other trait bound binds its own unnamed bound regions (the interface's `'^#N` in a
+  clause, typeck's Fn-sugar `[:re-bound nil :inner N]`). They are named `'a`, `'b`, … past the names the opaque's bounds use,
+  and printed after `for<..> `. Like binder-regions, it does not walk into dyn, fn pointer or closure types.
+
+Checked: a warm targeted probe in the record configuration (q600k-i at 1ea6ca54e plus the change, exports
+.tmp/q600i/lu-s31b re-rooted, np5's std-names, RF11_GOMEMLIMIT=4500MiB, the kept vectors state, 10 min, 4.6 GB peak):
+`pack-compare-hashbrown equal-o0 hashbrown::raw::RawTableInner::resize_inner`. The body was built natively, equal to the
+record's instance, with 268 more (prepare_resize among them). Both pack-compare controls differ, as they must
+(.tmp/q600k/opq2.out). The core-attrs key over collect.ae was rewritten rather than recomputed: core-check --attrs prints no
+opaque type. Before the probe, the print alone was checked against hashbrown's interface: `for<'b, 'a> fn(..) ->
+Result<ScopeGuard<RawTableInner, impl for<'b> FnMut(&'b mut RawTableInner) + 'a>, ..>`. Not rerun: the other samples.
+
+Expected changes: an opaque type whose bounds have regions of their own now prints `for<..>` in each such bound (typeck's
+Fn-sugar binders since 600i's d37ae8a9a included). Another crate's opaque prints its `+ 'a` outlives. A signature with a
+captured named late-bound lifetime no longer counts it twice. No export changes: lib-unit's exports hold no printed
+signatures.
+
+Limitation: `by-index` orders the named late-bound regions by first appearance in the inputs. The helper's binder orders
+them by declaration. The two differ only for a function that declares two late-bound lifetimes in one order, uses them in
+the other, and captures one in an opaque output. Fixing the writer to write the opaque's captured lifetimes by name would
+make it exact, but needs every interface rebuilt.
+
+Alternatives considered: fixing core_check's writer in the first place, which means republishing hashbrown's and std's
+interfaces and the kit's. Left for now: the print fix needs no re-record.
