@@ -29289,3 +29289,16 @@ Alternatives considered: committing vectors' census keys for hashbrown through 6
 side layer of core::arch's facts in place of the rebuilt interface (the interface is what the kit reads, so the facts go
 there); fixing the closure binder in deduce-closure-sig's opaque branch (no effect: the defining body types the hidden type
 from the erased signature's obligations).
+
+## 2026-12-06 — Rust: std's deps cache keyed on core::arch's facts too, at slice 31b's merge (queue 600l, VM)
+
+Merging 600k-tl b2af07649 into 600-s31-b met 600l-deps's keyed deps cache (1b64cfbc1): b2af07649's deps-setup takes core::arch's
+facts (core-arch-native: LIB_CORE_NATIVE, else LIB_CORE_CACHE's core-whole-iface.edn.native.edn) into the dependencies' interface
+pass, where hashbrown's `static_empty() -> &'static [Tag; Group::WIDTH]` needs __m128i sized. The merge keeps both: the keyed
+signature and 600k's facts. But the key named only the pass's sources, std's names and interface, the library and the rounds, so
+an entry made without the facts would have hit a run with them (or with another facts file), and hashbrown's interface stayed
+without static_empty: the stale entry the key was made to rule out. alloc_check.ae: core-arch-file names the file core-arch-native
+reads, and deps-key adds its bytes ("(none)" without one); core-arch-native reads it through core-arch-file. Checked on stage 0:
+the key with no file and with LIB_CORE_CACHE naming a directory without the file is the old one (508949c4..), 600i's x86 pass
+(4e50d868..) and its ops2 pass (9c24bc0f..) each another. Alternatives considered: keying on the facts as read (the filtered map
+printed), which depends on the map's print order; the file's bytes are a stricter and simpler key.
