@@ -28969,3 +28969,67 @@ with its boxed-{impl#25}-fmt export): unwind N 0, every fact N/N (callees 566/56
 N 0, every fact N/N (callees 647/647, locs 652/652, vtables 15/15); vectors' io::Write::write_all (plan only) still equal-o0, its
 WRITE_ALL_EOF now compared by value against alloc101/alloc98: the value fix turned no equal into a differ. Logs .tmp/q600e/p76/
 {unwind,panics}-e.out, vectors-w.out.
+
+## 2026-12-06 — Rust C2: hashbrown's generic TABLE_LAYOUT evaluated whole at the instance; RawTableInner::NEW's mechanism (queue 600k, VM)
+
+600i handed this to 600e at about 15:20, and 600e had not started it, so 600k took it (the coordinator's item). In vectors, in the
+record configuration, the hashbrown roots `RawTable::<T>::new`, `<RawTable<T, A> as Drop>::drop`,
+`RawTable::<T, A>::into_allocation` and `RawTableInner::fallible_with_capacity` stayed the record's on "an unevaluated
+constant of a local def id". The export writes two constants by their local ids:
+- `(unevaluated "135" [] nil) ^{:nc ["hashbrown::raw::{impl#11}::NEW" []]}`, RawTableInner::NEW;
+- `(unevaluated "68" [] nil) ^{:nc ["hashbrown::raw::{impl#8}::TABLE_LAYOUT" [T A]]}`, `TableLayout::new::<T>()`, a generic
+  inherent associated constant.
+The record's instances hold both evaluated, read in place, `(indirect allocN 0)`: NEW is 32 bytes whose ctrl points to
+Group::static_empty's sixteen 0xff tags, and TABLE_LAYOUT at `(u32, ())` is {size 4, ctrl_align 16}.
+
+Mechanism:
+- The plan's :whole mark, 600e's eval-const-whole trial, took path-named, argument-free constants only. TABLE_LAYOUT has
+  arguments, the instance's concrete `[(u32, ()), Global]` once reprint substitutes the :nc.
+- The plan's local-id check refused every `(unevaluated "N")` of the main body, marked or not.
+- pack-compare's whole judgment (600e's C1, 083aebcbf) took the record's `(ptr allocN OFF SIZE)` constants only.
+- eval-const-whole looked up a called const fn's promoteds in the outer constant's body, so static_empty's `&ALIGNED_TAGS.tags`
+  could not evaluate.
+- eval-promoted could not read `(*_1).0`. That is Layout::size's `self.size` under TableLayout::new::<T>, through
+  `&layout`, whose target lives in *alloc-store*, not the evaluation's own `mem`.
+
+Fix (arbace/rust/front/build_run.ae, shared; test/rust/front/lib-unit-hashbrown-keys.txt):
+- const-whole-body and eval-const-whole take ARGS: a generic constant's body is reprinted at them, as eval-local-const already
+  does. concrete-args? holds for :nc arguments with no parameter left.
+- The plan's mark takes a constant at concrete arguments, `*const-whole-ok?*` keyed by [D ARGS]. codegen's :const-whole
+  evaluates it at the same arguments.
+- The local-id check passes a :whole-marked constant, which codegen's fix-uneval evaluates by its :nc path as the trial did.
+- eval-const-whole's local-const is made per body (lc-in), so a called const fn's promoteds are its own.
+- eval-promoted reads a field of a pointer's pointee at the field's offset in the pointee's layout. pointee-bytes also reads a
+  nested allocation of *alloc-store*.
+- pack-compare*: a record's `(indirect allocN 0)` whose text is that of one of ours' marked constants is judged by value. The
+  allocation itself is the record's tree, against ours' whole-tree, by whole-differs. The record's other indirect constants
+  still go through by-bytes.
+- The key raw-{impl#3}-new, TableLayout::new, so that the evaluation finds the const fn's body.
+
+Checked:
+- `bin/rust-front pack-compare-test` passes, 259 cases. Eight are new: NEW against the record's graph equal, its tags or its
+  pointer's offset changed differ, unmarked differs; TABLE_LAYOUT equal, ctrl_align 8 differs, against the constant of another
+  instance's text differs, unmarked differs, where the record's other constants still go by-bytes.
+- The hashbrown export (.tmp/q600k/lu-t, a copy of 600i's lu-s31d) was made with NEW's two keys too: 141 bodies, 1 refused, RawTableInner::new,
+  below. The committed key file keeps only raw-{impl#3}-new, so 140 bodies and 0 refused are expected (not rerun).
+- The warm vectors probe on the four roots in the record configuration (RF11_GOMEMLIMIT=4500MiB, RF_CONST_TRACE; .tmp/q600k/tl2.out):
+  `<RawTable<T, A> as Drop>::drop` (two instances) and `RawTable::<T, A>::into_allocation` pack-compare-hashbrown equal-o0, native, with
+  106, 68 and 62 more bodies. RawTable::<T>::new and RawTableInner::fallible_with_capacity stay the record's, on NEW ("135"). Both
+  controls differ. The first probe (tl1), before the pointee-field read, showed the chain stopping at Layout::size's `(*_1).0`.
+
+RawTableInner::NEW, not fixed: exporting RawTableInner::new (key raw-{impl#11}-new) is refused, "a method call without its
+callee: cast". Its `Group::static_empty().as_ptr().cast_mut().cast()` calls a function of another module whose signature
+hashbrown's interface does not hold. core_check's writer throws on static_empty's return type `&'static [Tag; Group::WIDTH]`:
+collect leaves the length `[:cexpr "Group::WIDTH"]`, because eval-int* evaluates no associated constant of a named type, and
+`Group::WIDTH` is `size_of::<Self>()` of a newtype of core::arch's `__m128i`, which collect cannot size. The same chain in one
+module builds (a scratch program, .tmp/q600k/dbg3). The fix is the length evaluated as rustc's type_of writes it, 16. That
+means eval-int* resolving `Type::CONST` to an inherent impl's constant of a local type, and size_of of a SIMD newtype (or of
+any ADT by mono's layout where collect can ask it). Then RawTableInner::new and static_empty exported, and NEW's evaluation
+through static_empty's promoted (lc-in, above) and the `as_ptr` unsize at length 16.
+
+Not run: a codegen probe (RF_PROBE_CODEGEN=1). codegen's :const-whole is the trial's evaluation at the same arguments, its value
+an `(indirect ALLOC 0)` as for io::Error::WRITE_ALL_EOF.
+
+Expected export changes: hashbrown's export gains TableLayout::new (raw-{impl#3}-new). Nothing else in the exports. In runs, a
+library body naming a generic constant at concrete arguments, whose value eval-const-whole gives, is now marked and taken
+natively instead of refused.

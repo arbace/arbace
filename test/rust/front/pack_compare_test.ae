@@ -559,6 +559,43 @@
              (br/pack-compare (body (uv (ours-v 23 "failed to write whole buffer"))) (dissoc rec :alloc-data)) :differs)
       (check "600e (vectors) control: the same constant not marked (the plan could not evaluate it): differs"
              (br/pack-compare (body (uv nil)) rec) :differs))
+    ;; queue 600k: a memory constant the record reads in place, `(indirect allocN 0)`, against ours marked :whole by the plan, by
+    ;; value: hashbrown's RawTableInner::NEW (32 bytes, ctrl at 0 pointing to Group::static_empty's sixteen 0xff tags) and the
+    ;; generic `RawTable::<T, A>::TABLE_LAYOUT` at `(u32, ())` ({size 4, ctrl_align 16}, no pointer)
+    (let [ity '(ty "hashbrown::raw::RawTableInner" (adt "hashbrown::raw::RawTableInner" "hashbrown::raw::RawTableInner" []))
+          lty '(ty "hashbrown::raw::TableLayout" (adt "hashbrown::raw::TableLayout" "hashbrown::raw::TableLayout" []))
+          body (fn [text t v] {:args 0 :locals [{:ty t}] :debug []
+                               :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const text t v)))] :term '(return)}]})
+          nw "const hashbrown::raw::RawTableInner::NEW"
+          tl "const hashbrown::raw::RawTable::<(u32, ())>::TABLE_LAYOUT"
+          new-v (fn [off tag] (br/whole-tree {:bytes (vec (repeat 32 0)) :init (vec (repeat 32 1)) :relocs [[off "allocW1"]]}
+                                             {"allocW1" {:bytes (vec (repeat 16 tag)) :init (vec (repeat 16 1)) :relocs []}}))
+          tl-v (fn [align] (br/whole-tree {:bytes (vec (concat [4 0 0 0 0 0 0 0] [align 0 0 0 0 0 0 0])) :init (vec (repeat 16 1)) :relocs []} {}))
+          uv (fn [id nc whole] (cond-> (with-meta (list 'unevaluated id [] nil) {:nc nc}) whole (vary-meta assoc :whole whole)))
+          new-uv (partial uv "135" ["hashbrown::raw::{impl#11}::NEW" []])
+          tl-uv (partial uv "68" ["hashbrown::raw::{impl#8}::TABLE_LAYOUT" [[:tuple [[:uint "u32"] [:tuple []]]] [:adt "alloc::alloc::Global" []]]])
+          new-rec (assoc (body nw ity '(indirect alloc117 0))
+                         :alloc-data [["alloc117" {:kind :memory :align 8 :mutable false :bytes (apply str (repeat 64 "0")) :init (apply str (repeat 32 "1"))
+                                                   :relocs [[0 "alloc128"]]}]
+                                      ["alloc128" {:kind :memory :align 16 :mutable false :bytes (apply str (repeat 32 "f")) :init (apply str (repeat 16 "1")) :relocs []}]])
+          tl-rec (assoc (body tl lty '(indirect alloc324 0))
+                        :alloc-data [["alloc324" {:kind :memory :align 8 :mutable false :bytes "04000000000000001000000000000000" :init "1111111111111111" :relocs []}]])]
+      (check "600k (vectors): RawTableInner::NEW read in place, our whole value the record's allocation (bytes, init, its pointer's target): equal"
+             (first (br/pack-compare (body nw ity (new-uv (new-v 0 255))) new-rec)) :equal)
+      (check "600k (vectors) negative: the pointer's target other tags (0x80, DELETED): differs"
+             (br/pack-compare (body nw ity (new-uv (new-v 0 128))) new-rec) :differs)
+      (check "600k (vectors) negative: the pointer at another offset (8): differs"
+             (br/pack-compare (body nw ity (new-uv (new-v 8 255))) new-rec) :differs)
+      (check "600k (vectors) control: NEW not marked (the plan could not evaluate it): differs"
+             (br/pack-compare (body nw ity (new-uv nil)) new-rec) :differs)
+      (check "600k (vectors): RawTable::<(u32, ())>::TABLE_LAYOUT at the instance's arguments, its value the record's: equal"
+             (first (br/pack-compare (body tl lty (tl-uv (tl-v 16))) tl-rec)) :equal)
+      (check "600k (vectors) negative: ctrl_align 8 (Group::WIDTH not taken): differs"
+             (br/pack-compare (body tl lty (tl-uv (tl-v 8))) tl-rec) :differs)
+      (check "600k (vectors) negative: our value against the record's constant of another text (TABLE_LAYOUT at (String, usize)): differs"
+             (br/pack-compare (body tl lty (tl-uv (tl-v 16))) (assoc tl-rec :blocks (:blocks (body "const hashbrown::raw::RawTable::<(std::string::String, usize)>::TABLE_LAYOUT" lty '(indirect alloc324 0))))) :differs)
+      (check "600k (vectors) control: TABLE_LAYOUT not marked: differs"
+             (br/pack-compare (body tl lty (tl-uv nil)) tl-rec) :differs))
     ;; queue 600e (threads' census): a closure's unique capture of `_1` (ours `&uniq`, MutBorrowKind::ClosureCapture) against
     ;; the record's `mut`, the helper's writing of every mutable borrow kind: equal; a shared borrow stays a difference (a plain
     ;; local borrowed: InstSimplify's simplify_ref_deref leaves it)
