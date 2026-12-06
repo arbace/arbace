@@ -181,7 +181,7 @@
   [e k v]
   (when (and *extra* (:hir-id e)) (swap! *extra* assoc-in [(:hir-id e) k] v)))
 
-(declare field-derefs-mutable!)
+(declare field-derefs-mutable! place-mutable!)
 (defn- adjust!
   "Adjustments recorded on an expression after the fact (coercions, autoderef of a field's base)"
   [e adj]
@@ -189,8 +189,11 @@
   ;; queue 600g (slice 22g): apply_adjustments' mutable autoref (Adjust::Borrow(Ref(Mut))) converts the place's derefs to
   ;; mutable (convert_place_derefs_to_mutable): an implicit reborrow of `g.1`, a `&mut Vec<u8>` behind the DropGuard `g`, passed
   ;; as `f(g.1)` (alloc's io::read::append_to_string): DropGuard's DerefMut, not Deref
+  ;; (queue 600i: down the whole place as convert_place_derefs_to_mutable walks it, an overloaded `*` and an index too, not
+  ;; the fields alone: hashbrown's rehash_in_place `hasher(*guard, i)`, `*guard` a `&mut RawTableInner` behind the
+  ;; ScopeGuard `guard`, reborrowed for the `&mut Self` parameter: ScopeGuard's DerefMut, `&mut &mut RawTableInner`)
   (when (and *extra* (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil)))) adj))
-    (field-derefs-mutable! e))
+    (place-mutable! e))
   (when (seq adj)
     (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
                               (if i (update-in fs [i :adj] into adj) fs))))))
