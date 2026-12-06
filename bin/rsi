@@ -632,6 +632,36 @@ case ${1:-} in
       echo "judge-test: record: a failing run over a record PASSES"; jbad=1
     elif grep -q 'record refused' "$jw/rec-reg.out" && cmp -s "$jw/rec.before" "$jr/check-aot-linux-test.edn"; then echo "judge-test: record: a failing run leaves the record as it was, as it must"
     else echo "judge-test: record: a failing run changed the record"; jbad=1; fi
+    # rust-rec-only-1206: --record --only LIST (bin/lib/rsi/check's RSI_RECORD_ONLY): the listed ids' rows alone replaced in the
+    # record, its times and the case inputs, every other row kept byte for byte; a listed row that fails, or a listed id the run does
+    # not hold, records nothing (the files as they were)
+    jo=$jw/only.txt; printf '# two of the ids\ntest/rust/eval/panics.rs\ntest/rust/synthetic/fmt.rs\n' > "$jo"
+    arbace_tool -m arbace.rust.check make-fake "$jw" - samples synthetic
+    for c in samples synthetic; do awk '{print $0 "\t0.0\t0.0\t0.0\t0.0"}' "$jw/$c/ids.txt" > "$jw/$c/times.tsv"; done   # a run's times (make-fake writes none)
+    RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/only-whole.out" 2>&1 || { echo "judge-test: only: the whole record failed"; jbad=1; }
+    jfs="check-aot-linux-test check-aot-times-linux-test aot-inputs-linux-test"; jre='"test/rust/(eval/panics|synthetic/fmt)\.rs"'
+    for f in $jfs; do   # the listed rows marked, so that their replacement shows
+      sed -E "/$jre/{s/:pass nil\]/:fail \"marker\"]/; s/\[[0-9.]+ [0-9.]+ [0-9.]+ [0-9.]+\]/[9.5 9.5 9.5 9.5]/; s/:c7 [^}]*\}/:c7 \"marker\"}/}" "$jr/$f.edn" > "$jw/$f.marked"
+      cp "$jw/$f.marked" "$jr/$f.edn"; done
+    if RSI_RECORD_ONLY=$jo RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/only.out" 2>&1; then
+      jok=1; for f in $jfs; do
+        cmp -s <(grep -v -E "$jre" "$jw/$f.marked") <(grep -v -E "$jre" "$jr/$f.edn") || { echo "judge-test: only: $f's other rows changed"; diff <(grep -v -E "$jre" "$jw/$f.marked") <(grep -v -E "$jre" "$jr/$f.edn") | head -5; jok=; }
+        [ "$(grep -E "$jre" "$jr/$f.edn" | grep -c -E 'marker|9\.5 9\.5')" = 0 ] && [ "$(grep -c -E "$jre" "$jr/$f.edn")" = 2 ] || { echo "judge-test: only: $f's listed rows not replaced"; jok=; }
+      done
+      [ -n "$jok" ] && echo "judge-test: only: --record --only replaces the listed rows alone, the others byte for byte" || jbad=1
+    else echo "judge-test: only: a passing --record --only did not record"; tail -5 "$jw/only.out"; jbad=1; fi
+    for f in $jfs; do cp "$jr/$f.edn" "$jw/$f.before"; done
+    arbace_tool -m arbace.rust.check make-fake "$jw" test/rust/synthetic/fmt.rs samples synthetic
+    if RSI_RECORD_ONLY=$jo RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/only-fail.out" 2>&1; then
+      echo "judge-test: only: a failing listed row's --record --only PASSES"; jbad=1
+    elif grep -q 'record refused' "$jw/only-fail.out" && ( for f in $jfs; do cmp -s "$jw/$f.before" "$jr/$f.edn" || exit 1; done ); then echo "judge-test: only: a failing listed row records nothing, as it must"
+    else echo "judge-test: only: a failing listed row changed the records"; jbad=1; fi
+    printf 'test/rust/eval/panics.rs\ntest/rust/eval/no-such.rs\n' > "$jo"
+    arbace_tool -m arbace.rust.check make-fake "$jw" - samples synthetic
+    if RSI_RECORD_ONLY=$jo RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/only-absent.out" 2>&1; then
+      echo "judge-test: only: a listed id not in the run PASSES"; jbad=1
+    elif grep -q 'listed (--only) but not in the run' "$jw/only-absent.out" && ( for f in $jfs; do cmp -s "$jw/$f.before" "$jr/$f.edn" || exit 1; done ); then echo "judge-test: only: a listed id not in the run records nothing, as it must"
+    else echo "judge-test: only: a listed id not in the run changed the records"; tail -3 "$jw/only-absent.out"; jbad=1; fi
     arbace_tool -m arbace.rust.check own-test || jbad=1
     rm -rf "$jw"; exit $jbad ;;
   check) shift; exec "$root/bin/lib/rsi/check" "$@" ;;
