@@ -34137,3 +34137,13 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
 - Keys: no `arbace/` nor `go/` change, so `gate_key`, `arbace_runtime_key` and the javac keys stay. test/j2g/ moves
   diffcheck and gate-tests; test/jrt/ moves jrt-convert, javac-classes and the `:corpus-jdk` parts (repr-java-roundtrip,
   -parse, -front, -attr, -nojavac jdk).
+
+## 2026-12-06: the user's decision on j2g's refusal for a class absent from the world: (a), the class refusal kept
+
+- The question left open by j2g-method-refuse-1201 (2026-12-01): when a method's body names a class no forms, jrt, edge or A8
+  declaration has, refuse the method alone (as for a class outside the world) or the whole class. The memo
+  (`doc/DECISION-j2g-absent-class.md`, branch j2g-absent-1206 e53594f75) measured it: none of the Ghidra demo's G2, G3 and G4
+  builds has such a refusal (their plans' `:outside [:platform :class-path]`, A8, declares the platform), 4 of Java's compiled
+  check's 3,330 rows do and none would pass either way, and the message cannot tell a typo from an absent class.
+- **The user's decision (2026-12-06, afternoon): (a), keep refusing the whole class**, as today; option (d), a forms program's
+  opt-in to `:outside [:platform]`, named as the remedy if one ever needs to name the platform. No code change.
