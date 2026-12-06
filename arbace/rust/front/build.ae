@@ -880,9 +880,11 @@
                                                  (some (fn [[k2 t2]] (and (= "Borrow" k2) (= :ref (first t2)) (nth t2 2))) (drop-while #(not= % [k target]) (:adj (r-of e))))))
                               bx (assoc base :k :borrow :bk (if mutbl :mut :shared) :arg x :ty [:ref [:re-erased] mutbl st])]
                           (overloaded-place e target bx st (:span x)))))
+      ;; (queue 600h: typeck's two-phase mark kept, MIR's TwoPhaseBorrow)
       (= k "Borrow") (if (= :ptr (first target))
                        (assoc base :k :raw-borrow :mutbl (boolean (second target)) :arg x)
-                       (assoc base :k :borrow :bk (if (nth target 2) :mut :shared) :arg x))
+                       (cond-> (assoc base :k :borrow :bk (if (nth target 2) :mut :shared) :arg x)
+                         (:two-phase (meta a)) (assoc :two-phase true)))
       (str/starts-with? (str k) "Pointer")
       (assoc base :k :pointer-coercion :source x
              :from-cast (and (some? (:hir-id e)) (= (:hir-id e) (first *as-cast-src*)))
@@ -2209,8 +2211,10 @@
                     (diverge-from! bb)
                     ok)))
             :use (expr-into-dest dest bb (:source x))
+            ;; (queue 600h: a two-phase borrow ^{:two-phase true}, BorrowKind::Mut { kind: TwoPhaseBorrow }, which the helper prints
+            ;; `mut` as the others: InstSimplify's simplify_ref_deref keeps it `no_retag`, build_run's o0-inst-simplify)
             :borrow (let [[bb p] (if (= :shared (:bk x)) (as-read-only-place bb (:arg x)) (as-place bb (:arg x)))]
-                      (assign! bb dest (list 'ref (:bk x) (place-form p))) bb)
+                      (assign! bb dest (cond-> (list 'ref (:bk x) (place-form p)) (:two-phase x) (with-meta {:two-phase true}))) bb)
             :raw-borrow (let [[bb p] (if (:mutbl x) (as-place bb (:arg x)) (as-read-only-place bb (:arg x)))]
                           (assign! bb dest (list 'rawptr (if (:mutbl x) "mut" "const") (place-form p))) bb)
             :adt (let [scope (local-scope)
