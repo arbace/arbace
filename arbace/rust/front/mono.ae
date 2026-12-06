@@ -2479,13 +2479,21 @@
   [[tr targs]]
   (vec (distinct (for [[d a] (#'c/supertraits [tr (into [[:param 0 "Self"]] targs)])] [d (erase-regions (vec (rest a)))]))))
 
-(defn- vtable-walk
+(defn vtable-segments
   "prepare_vtable_segments over nodes (a trait's def, or since queue 600 H6 a trait ref), SUPERS a node's direct supertraits,
-  DEF-OF its trait's def: [[:drop] [:size] [:align] [:method DEF NODE]... [:vptr NODE]...]"
-  [root supers def-of]
+  DEF-OF its trait's def, OWN a def's own vtable methods, SUPER-DEFS a def's direct supertraits' defs: [[:drop] [:size] [:align]
+  [:method DEF NODE]... [:vptr NODE]...]. (Queue 600e, the host's review batch B, 1: a node's TraitVPtr and the walk's emit flag
+  by has_vtable_entries, true when the trait or any transitive supertrait has own entries: `trait B: A {}` without methods of its
+  own, after a sibling with entries, has its vptr, as rustc's vtable.rs:168 gives it)"
+  [root supers def-of own super-defs]
   (let [entries (atom [[:drop] [:size] [:align]])
         visited (atom #{root})
-        own (memoize own-vtable-methods)
+        has-entries (memoize (fn [d] (boolean (or (seq (own d))
+                                                   (loop [q (vec (super-defs d)) seen #{d}]
+                                                     (when-let [x (first q)]
+                                                       (cond (contains? seen x) (recur (subvec q 1) seen)
+                                                             (seq (own x)) true
+                                                             :else (recur (into (subvec q 1) (super-defs x)) (conj seen x)))))))))
         take-unvisited (fn [xs] (loop [xs (seq xs)]
                                   (when xs (if (contains? @visited (first xs)) (recur (next xs)) (do (swap! visited conj (first xs)) [(first xs) (next xs)])))))]
     (loop [stack [[root false nil]] emit? false]
@@ -2495,7 +2503,7 @@
                       stack))
             r (loop [stack stack emit? emit?]
                 (if-let [[d ev sibs] (peek stack)]
-                  (let [stack (pop stack) ms (own (def-of d)) has (boolean (seq ms))]
+                  (let [stack (pop stack) ms (own (def-of d)) has (has-entries (def-of d))]
                     (swap! entries into (map (fn [m] [:method m d]) ms))
                     (when (and ev has) (swap! entries conj [:vptr d]))
                     (let [emit? (or emit? has)]
@@ -2505,6 +2513,11 @@
                   [:done]))]
         (when (= :continue (first r)) (recur (second r) (nth r 2)))))
     @entries))
+
+(defn- vtable-walk
+  "vtable-segments with the run's own vtable methods (own-vtable-methods) and supertraits (super-defs)"
+  [root supers def-of]
+  (vtable-segments root supers def-of (memoize own-vtable-methods) super-defs))
 
 (defn vtable-entries
   "vtable_entries' shape for the trait TR (prepare_vtable_segments: the metadata, then a depth-first walk of the supertraits,
