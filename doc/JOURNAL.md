@@ -28791,3 +28791,29 @@ MutToConstPointer as PtrToPtr, so a body with this coercion would hold a PtrToPt
 The snapshot's only `*const dyn` casts and locals are Unique's field reads in alloc's Box downcasts and std's resume_unwind
 RewrapBox::get, and core's `downcast_unchecked_ref`, `self as *const dyn Any`, which is already `PointerCoercion(Unsize, AsCast)`. The six
 samples' sources hold no such pointer either. A later export with this coercion takes Unsize, as rustc does.
+
+## 2026-12-06 — Rust C2: the host's reviews of slice 30's code, 600e's findings fixed (queue 600e, VM)
+
+The host's reviews of 600-s30-all's components (queue 8749f18c9) and batches B (02b194229) and C (33364d054) found these in 600e's
+commits, each checked against rustc 1.99.1's sources and probed. Fixed on the branch 600e-82 (off 600-s31-all 141fbc10e), one commit each:
+- C1 (important), 600e-57's whole constants (io::Error::WRITE_ALL_EOF in io::Write::write_all): compared by their text, our evaluated
+  value discarded; the host's counterexample, another kind byte or another relocation target, was equal. 083aebcbf: the plan keeps the
+  value (whole-tree: bytes, init mask, relocations, each target a tree, a function by symbol, a static by def path), pack-compare compares
+  it with the record's constant's allocation graph (whole-differs), the record's pointer made `whole` on its side alone.
+- B1 (important), 600e-63's vtables: a node's TraitVPtr by its own methods, rustc's by has_vtable_entries (the trait or a transitive
+  supertrait with own entries, vtable.rs:168). The host's vt1.rs: `trait D: C + B`, `trait B: A {}`: rustc 7 entries and B's vptr at
+  slot 6, ours 6 and the upcast `:same`. 0ab046c60: vtable-segments (tested with vt1's case).
+- C2 (gap), 600e-65's static references keyed by the path less its crate (another crate's static of the same path equal; a
+  disambiguated twin unseen). fa07a70b8: in a run, by symbol (the record's :symbol, ours mangled from the body's crate and path).
+- B3-B5 (low), 600e-78/79's rounds: a vtable's drop glue never collected, an `#[inline(always)]` function taken by reference never
+  rooted, the twelve-round cap silent. ca7df7a86: the cast types' glue, mono's *refs-inline-always* in the run, `rounds-capped`.
+- The second review's two low points: 67679bcc8 (the closure follow through a Box, a promoted reference and dyn FnOnce:
+  unsized-closure-call, tested; threads' spawn_unchecked's `*mut closure as *mut dyn FnOnce`), b369f489e (the glue worklist's types
+  normalized: glue-drop-tys, tested). 600e-78 and 600e-79 had closed its first two parts (seeding, drop_glue's calls).
+Not done: B2 (own-vtable-methods: a method whose clauses imply Sized, Vacant entries for impossible clauses, final methods), which no
+sample's trait objects reach (the host's reading); a program's own traits can.
+Probes at the head (b369f489e), record configuration (600g's kit env, RF11_GOMEMLIMIT=7000MiB GOGC=200, exports 600c's s56 snapshot
+with its boxed-{impl#25}-fmt export): unwind N 0, every fact N/N (callees 566/566, locs 571/571, vtables 5/5; 11 minutes); panics
+N 0, every fact N/N (callees 647/647, locs 652/652, vtables 15/15); vectors' io::Write::write_all (plan only) still equal-o0, its
+WRITE_ALL_EOF now compared by value against alloc101/alloc98: the value fix turned no equal into a differ. Logs .tmp/q600e/p76/
+{unwind,panics}-e.out, vectors-w.out.
