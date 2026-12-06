@@ -104,7 +104,10 @@
 #                          LIB_UNIT_DIR names another cache directory; queue 586 (C6 L4.1): compare writes CRATE's equal defines
 #                          (CRATE-own.edn), own [CRATE...] the own copy of std's IR from them (own/: ir/, own.tsv, check.tsv,
 #                          base.sha256, ir.sha256), each copied unit read back equal to rustc's up to names, a crossed control;
-#                          then L4.2: RSI_STD_DIR=.tmp/rust-front/lib-unit/own RSI_RUNTIME_DIR=.tmp/rsi/runtime-own bin/rsi runtime-ci
+#                          then L4.2: RSI_STD_DIR=.tmp/rust-front/lib-unit/own RSI_RUNTIME_DIR=.tmp/rsi/runtime-own bin/rsi runtime-ci;
+#                          queue 600k: export's (core-check, alloc-check --export), build's, compare's and own's processes take
+#                          bin/lib/repr-rust/gomem.bash's GOMEMLIMIT and GOGC (LIB_UNIT_GOMEMLIMIT, LIB_UNIT_GOGC; outside the gate a
+#                          third of MemAvailable within 1800-7000MiB and GOGC 200, not the caller's GOMEMLIMIT or GOGC; the gate's as before)
 #   bin/rust-front std-names-native
 #                          C4-1 (a) (doc/rust/FRONTEND-SURVEY.md, "As built: C4-1"; arbace.rust.front.std-names): std's names (the
 #                          helper's std-names.edn's forms) from the crates' sources: core's, alloc's, std_detect's and std's module
@@ -135,6 +138,7 @@ helper=$root/.tmp/repr-rust/rsdump
 work=$root/.tmp/rust-front
 export RUSTC_BOOTSTRAP=1
 . "$root/bin/lib/repr-rust/front-records.bash"
+. "$root/bin/lib/repr-rust/gomem.bash"   # queue 600k: rf_gomemlimit, rf_gogc (the long processes' GOMEMLIMIT and GOGC)
 # rf_libsrc_take: rust-src's library/ (what arbace.rust.front.mono reads core's attributes from) extracted from the pinned apk when
 # $libsrc is missing (bin/repr-rust src-take: the apk from the main checkout's .tmp/repr-rust/apks, checked against
 # tools/rsdump/apks.sha256, never downloaded); RF_MONO_LIB names another tree and is taken as it is. 1 with the message when absent
@@ -873,13 +877,13 @@ case ${1:-} in
         fi
         [ "${LIB_UNIT_UPSTREAM_DEFS:-}" = none ] && unset LIB_UNIT_UPSTREAM_DEFS
         cd "$root" && RF_LIB_MODULES=$lm RF_CORE_NATIVE=$nat RF_MONO_LIB=$libsrc RF_EDITION=2021 RF_OVERFLOW_CHECKS=1 BUILD_PASS=SimplifyCfg-pre-optimizations \
-          GOMEMLIMIT=${GOMEMLIMIT:-2000MiB} GOMAXPROCS=${GOMAXPROCS:-3} \
+          GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-2000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") GOMAXPROCS=${GOMAXPROCS:-3} \
           arbace_tool -m arbace.rust.front.build-run lib-unit "$lu/crates.edn" "$fd" abort "$c" "$lu/$c-defs.txt" "$lu/$c-unit.edn" 2>&1 | grep -v -E "$filt" | tee "$lu/$c-build.log" | tail -3 ;;
       compare)
         c=${1:?lib-unit compare CRATE}; std=$(lib_std_ir) || exit 1
         [ -s "$lu/$c-unit.edn" ] || { echo "lib-unit: no $lu/$c-unit.edn (bin/rust-front lib-unit build $c)" >&2; exit 1; }
         # queue 586 (C6 L4.1): the equal defines' forms into $lu/CRATE-own.edn, lib-unit own's input
-        cd "$root" && LIB_UNIT_OWN=${LIB_UNIT_OWN:-$lu/$c-own.edn} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.rust.front.lib-unit compare "$std" "$c" "$lu/$c-unit.edn" 2>&1 | grep -a -v -E "$filt" | tee "$lu/$c-compare.log" | grep -a -v '^lib-unit equal ' ;;
+        cd "$root" && LIB_UNIT_OWN=${LIB_UNIT_OWN:-$lu/$c-own.edn} GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-1500MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.lib-unit compare "$std" "$c" "$lu/$c-unit.edn" 2>&1 | grep -a -v -E "$filt" | tee "$lu/$c-compare.log" | grep -a -v '^lib-unit equal ' ;;
       own)
         # queue 586 (C6 L4.1, 581-1 (a)): the own copy of std's IR in $lu/own: each define the crates' compares judged equal
         # ($lu/CRATE-own.edn) spliced into its unit, rustc's kept for the rest (own/ir/CRATE/UNIT.ll, own/own.tsv: crate, unit,
@@ -889,7 +893,7 @@ case ${1:-} in
         mapfile -t owns < <(for c in "${@:-}"; do [ -n "$c" ] && echo "$lu/$c-own.edn"; done; [ $# -gt 0 ] || ls "$lu"/*-own.edn 2>/dev/null)
         [ ${#owns[@]} -gt 0 ] || { echo "lib-unit own: no $lu/CRATE-own.edn (bin/rust-front lib-unit compare CRATE)" >&2; exit 1; }
         rm -rf "$o"; mkdir -p "$o"
-        cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3000MiB} arbace_tool -m arbace.rust.front.lib-unit own "$std" "$o" "${owns[@]}" 2>&1 | grep -a -v -E "$filt" | tee "$o/own.log"
+        cd "$root" && GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-3000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.lib-unit own "$std" "$o" "${owns[@]}" 2>&1 | grep -a -v -E "$filt" | tee "$o/own.log"
         st=${PIPESTATUS[0]}
         (cd "$o/ir" && find . -name '*.ll' | LC_ALL=C sort | sed 's|^\./||' | while read -r f; do printf '%s  %s\n' "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"; done) > "$o/ir.sha256"
         cp "$root/test/rust/runtime/ir.sha256" "$o/base.sha256"
@@ -1297,18 +1301,12 @@ case ${1:-} in
     # old fixed 1800MiB its collector ran back to back (600c's std probe: two hours of codegen at about 45% CPU, 8.4 GB resident).
     # Under the gate (GATE_STEP_MEM_GIB) 1800MiB as before, capped at the step's admission by bin/gate-policy mem; in a cgroup with a
     # memory.max (bin/heavy-lock's job group) at most 80% of it, so that the collector works before the group's hard limit
-    gml=${RF11_GOMEMLIMIT:-}
-    if [ -z "$gml" ] && [ -n "${GATE_STEP_MEM_GIB:-}" ]; then gml=$("$root/bin/gate-policy" mem 1800MiB)
-    elif [ -z "$gml" ]; then
-      cgm=$(cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null); cat "/sys/fs/cgroup${cg}/memory.max" 2>/dev/null)
-      gml=$(awk -v cg="${cgm:-max}" '/^MemAvailable:/ { m = int($2 / 3072); if (m < 1800) m = 1800; if (m > 7000) m = 7000
-            if (cg ~ /^[0-9]+$/ && m > int(cg * 0.8 / 1048576)) m = int(cg * 0.8 / 1048576); print m "MiB" }' /proc/meminfo 2>/dev/null)
-      [ -n "$gml" ] || gml=1800MiB
-    fi
+    # (the rule shared since with lib-unit's verbs and std-assemble: bin/lib/repr-rust/gomem.bash)
+    gml=$(rf_gomemlimit "${RF11_GOMEMLIMIT:-}" "$("$root/bin/gate-policy" mem 1800MiB)")
     # queue 600k: and its GOGC, RF11_GOGC when set, else 200 (jrt's own default, DefaultGOGC), not the caller's: the lines' env.sh
     # sets GOGC=50 for every tool, which made a batch's collector run at 1.5 times the live heap, four times as often (unwind's
     # probe: 314 s of CPU against 216 at 200, the soft limit above bounding the heap either way)
-    ggc=${RF11_GOGC:-200}
+    ggc=$(rf_gogc "${RF11_GOGC:-}")
     echo "rsi-build: GOMEMLIMIT $gml, GOGC $ggc for each batch process (RF11_GOMEMLIMIT: ${RF11_GOMEMLIMIT:-unset}, RF11_GOGC: ${RF11_GOGC:-unset})"
     for ((i = 0; i < ${#specs[@]}; i += bsz)); do
       (cd "$root" && PATH=$stubs:$PATH BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=$ed RF_OVERFLOW_CHECKS=1 RF_MONO_LIB=$libsrc RF_SRC_ROOT=$srcdir GOMEMLIMIT=$gml GOGC=$ggc GOMAXPROCS=${RF11_PROCS:-4} \

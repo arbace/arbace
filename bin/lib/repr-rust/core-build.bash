@@ -106,7 +106,7 @@ core_check() {
   if [ "${1:-}" = --records ]; then shift; od=$(core_records_stage) || return 1; fi
   [ -f "$od/index.tsv" ] || { echo "core-check: no oracle (bin/rust-front core-oracle, by hand with rustc; or --records)" >&2; return 1; }
   if [ $# -eq 0 ]; then set -- $(sed "s|^|$lib/core/src/|" "$root/test/rust/front/core-modules.txt"); fi
-  cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1800MiB} arbace_tool -m arbace.rust.front.core-check "$lib" --check "$fd" "$od" "${CORE_CACHE_DIR:-$work/core}" "$m" "$@" 2>&1 |
+  cd "$root" && GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-1800MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.core-check "$lib" --check "$fd" "$od" "${CORE_CACHE_DIR:-$work/core}" "$m" "$@" 2>&1 |
     grep --line-buffered -v -E '^Reflection warning|recur arg|^Auto-boxing'
 }
 
@@ -481,7 +481,7 @@ lib_export() {
   [ -f "$work/core/index.edn" ] || { echo "lib-export: no core index ($work/core/index.edn: bin/rust-front core-attrs or core-check makes it)" >&2; return 1; }
   export LIB_CORE_DIR LIB_CORE_CACHE=$work/core LIB_CORE_CONSTS=${LIB_CORE_CONSTS:-mem/mod.rs}
   local cache=$work/$c; [ "$m" = "$work/std/deps/$c-modules.edn" ] && cache=$work/std
-  cd "$root" && ALLOC_IFACE_ROUNDS=${LIB_IFACE_ROUNDS:-2} GOMEMLIMIT=${GOMEMLIMIT:-2000MiB} arbace_tool -m arbace.rust.front.alloc-check --crate "$c" --export "$libsrc" "$fd" "$cache" "$m" "$out" "$keys" 2>&1 |
+  cd "$root" && ALLOC_IFACE_ROUNDS=${LIB_IFACE_ROUNDS:-2} GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-2000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.alloc-check --crate "$c" --export "$libsrc" "$fd" "$cache" "$m" "$out" "$keys" 2>&1 |
     grep --line-buffered -v -E "$filt"
   [ -s "$out" ] && echo "lib-export: $(grep -c '^(core/body' "$out") bodies of $c in $out"
 }

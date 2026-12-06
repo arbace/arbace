@@ -28837,3 +28837,36 @@ The run logs both figures. Not changed: the other bin/rust-front verbs' own defa
 Alternatives considered: only documenting a higher RF11_GOMEMLIMIT (each line already passed one by hand, and the host's records
 did not); a fixed 7000MiB, which would ignore a busy host's MemAvailable and heavy-lock's caps; leaving GOGC to the caller, whose
 env.sh sets it for unrelated tools.
+
+## 2026-12-06 — Rust: lib-unit's export, build, compare, own and std-assemble under the same GOMEMLIMIT and GOGC rule (queue 600k, VM)
+
+The main line's slice runs (`lib-unit export`, core's `--add` and std's whole export, `build`, `compare`, `own`, `bin/rsi
+std-assemble`) are the slowest part of every slice. They ran under fixed defaults: core-check 1800MiB, alloc-check --export and
+build 2000MiB, compare 1500MiB, own 3000MiB, std-assemble 4GiB. Each was overridden by the caller's GOMEMLIMIT (the lines' env.sh:
+4000MiB) and all of them inherited its GOGC=50. Their live heaps are larger than that (adler2's build peaked at 4.2 GB).
+
+The rule of 552ef3678 and 54f65922a now lives in bin/lib/repr-rust/gomem.bash, and every one of these processes takes it:
+- GOMEMLIMIT: the verb's own variable when set (LIB_UNIT_GOMEMLIMIT; RSI_ASSEMBLE_MEMLIMIT for std-assemble; RF11_GOMEMLIMIT
+  for rsi-build). Else, outside the gate, a third of MemAvailable within 1800-7000MiB, at most 80% of the process's own cgroup
+  memory.max. Under the gate, the value each had before (`${GOMEMLIMIT:-DEFAULT}`, std-assemble's 4GiB, rsi-build's
+  gate-policy cap), so rust-core-essential and the other gate steps are unchanged.
+- GOGC: the verb's own variable (LIB_UNIT_GOGC, RSI_ASSEMBLE_GOGC, RF11_GOGC), else 200, jrt's own default.
+- Neither takes the caller's generic GOMEMLIMIT or GOGC any more outside the gate. rsi-build already did not.
+
+Measured on adler2: `lib-unit export`, `build` and `compare` in one worktree, each pass on its own copy of slice 30's snapshot
+(.tmp/shared/s30-lib-unit-exports, root-rewritten), under the lines' env (GOMEMLIMIT=4000MiB, GOGC=50), host load about 19-21
+(.tmp/q600k/pass{A,B}*):
+
+| step | before: user CPU, wall, peak | after: user CPU, wall, peak |
+|---|---|---|
+| export | 76 s, 1m37, 1.5 GB | 40 s, 1m28, 2.5 GB |
+| build | 393 s, 8m36, 4.2 GB | 219 s, 5m47, 5.7 GB |
+| compare | 78 s, 1m44, 0.5 GB | 54 s, 1m48, 0.8 GB |
+
+That is 547 s of CPU against 314 s (-43%). Outputs byte-identical: native-adler2-items.edn with its .tsv and the six opaques
+files, adler2-unit.edn, adler2-defs.txt, adler2-own.edn, upstream-defs.txt. The build and compare logs differ only in the
+LIB_UNIT_DIR path they print. own and std-assemble take the same rule and were not rerun: the collector's settings do not change
+what a process computes, and the three steps above show it.
+
+Alternatives considered: keeping the caller's GOMEMLIMIT when set. The lines' 4000MiB is below these processes' live heaps, which
+is the problem, and a verb's own variable states the intent where a blanket one does not.
