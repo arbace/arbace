@@ -5,7 +5,9 @@
   coinductive cycle through an impl's where clauses (Node through Unique's, ANode through Arc's `T: Send + Sync`, Bad's Rc
   refusing), the crate's own negative and positive impls, and the review's agreements as controls; then (the host's second
   review) the built MIR's coercion of a mutable raw pointer made const: `*mut dyn Dy` to `*const dyn Dy` Unsize, as rustc's
-  `-Zdump-mir=built` writes it, `*mut [u8]` and `*mut u8` MutToConstPointer. `bin/rust-front auto-test`."
+  `-Zdump-mir=built` writes it, `*mut [u8]` and `*mut u8` MutToConstPointer; then queue 600l's cases of the host's review batch A
+  (queue 600's task file, \"host review batch A\"): A1, `p as *mut dyn Dy` (`*const`) of a thin pointer, the coercion's
+  `PointerCoercion(Unsize, AsCast)` then the PtrToPtr cast. `bin/rust-front auto-test`."
   (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc]))
 
 (def ^:private send-t "core::marker::Send")
@@ -51,10 +53,15 @@
     (bc/build-program front-dir "auto1"
       (fn [bodies]
         (let [by (into {} (for [[nm b] bodies] [nm b]))
-              cast-of (fn [nm] (some #(when (and (seq? %) (= 'cast (first %))) (second %)) (tree-seq coll? seq (:blocks (get by nm)))))]
+              casts-of (fn [nm] (vec (for [x (tree-seq coll? seq (:blocks (get by nm))) :when (and (seq? x) (= 'cast (first x)))] (second x))))
+              cast-of (fn [nm] (first (casts-of nm)))]
           (doseq [[nm want] [["m2c" "PointerCoercion(Unsize, Implicit)"] ["m2c_slice" "PointerCoercion(MutToConstPointer, Implicit)"]
                              ["m2c_sized" "PointerCoercion(MutToConstPointer, Implicit)"]]]
-            (check (str nm "'s coercion: " (pr-str (cast-of nm)) " (rustc's built MIR: " want ")") (= want (cast-of nm)))))
+            (check (str nm "'s coercion: " (pr-str (cast-of nm)) " (rustc's built MIR: " want ")") (= want (cast-of nm))))
+          ;; queue 600l, A1: check_cast's coercion for every cast, the same mutability's too: the first two casts of the body
+          (doseq [nm ["castm" "castc" "castmc"]]
+            (let [want ["PointerCoercion(Unsize, AsCast)" "PtrToPtr"] got (vec (take 2 (casts-of nm)))]
+              (check (str nm "'s cast: " (pr-str got) " (rustc's built MIR: " (pr-str want) ")") (= want got)))))
         (let [g (some #(when (and (= "Fn" (:kind %)) (= "goals" (str (second (:data %))))) %) (c/defs))
               ins (vec (:inputs (c/fndef-sig (:id g))))]
           (check (str "goals' " (count ins) " parameters") (= 23 (count ins)))

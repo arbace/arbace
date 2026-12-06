@@ -2,7 +2,8 @@
 // are the types whose Send, Sync, Unpin and UnwindSafe typeck's holds? answers, against rustc 1.99.1's answers (the host's review
 // of 600e-76, 2026-12-06: `&mut T: Send`, the coinductive cycle through Arc's impl, a crate's own negative impl); and the
 // coercion kind of a mutable raw pointer made const (the host's second review: `*mut dyn Tr` to `*const dyn Tr` is Unsize in
-// rustc's built MIR, a slice's and a sized pointee's MutToConstPointer).
+// rustc's built MIR, a slice's and a sized pointee's MutToConstPointer); then queue 600l's cases of the host's review batch A
+// (each probed against rustc 1.99.1's built MIR, its executables' symbols and exit statuses).
 #![feature(negative_impls)]
 use std::cell::Cell;
 use std::marker::{PhantomData, PhantomPinned};
@@ -31,5 +32,11 @@ trait Dy { fn f(&self) -> u8; }
 fn m2c(p: *mut dyn Dy) -> *const dyn Dy { p }
 fn m2c_slice(p: *mut [u8]) -> *const [u8] { p }
 fn m2c_sized(p: *mut u8) -> *const u8 { p }
+
+// A1: a thin raw pointer cast to a raw pointer to a trait object: the coercion's Unsize (AsCast), then the PtrToPtr cast
+impl Dy for u8 { fn f(&self) -> u8 { *self } }
+fn castm(p: *mut u8) -> *mut dyn Dy { p as *mut dyn Dy }
+fn castc(p: *const u8) -> *const dyn Dy { p as *const dyn Dy }
+fn castmc(p: *mut u8) -> *const dyn Dy { p as *const dyn Dy }
 
 fn main() {}
