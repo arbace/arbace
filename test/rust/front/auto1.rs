@@ -39,4 +39,22 @@ fn castm(p: *mut u8) -> *mut dyn Dy { p as *mut dyn Dy }
 fn castc(p: *const u8) -> *const dyn Dy { p as *const dyn Dy }
 fn castmc(p: *mut u8) -> *const dyn Dy { p as *const dyn Dy }
 
+// A2: the object answers a call only at its supertraits' own arguments: `<dyn Foo as Bar<i32>>::m` is the blanket impl's (rustc:
+// `call_i32(&S)` is 32), `Bar<u32>`'s the vtable's; with two supertraits of one trait, the second's method has its own slot
+trait Bar<T> { fn m(&self) -> u8; }
+impl<T: ?Sized> Bar<i32> for T { fn m(&self) -> u8 { 32 } }
+trait Foo: Bar<u32> {}
+struct S;
+impl Bar<u32> for S { fn m(&self) -> u8 { 1 } }
+impl Foo for S {}
+fn call_i32(d: &dyn Foo) -> u8 { <dyn Foo as Bar<i32>>::m(d) }
+fn call_u32(d: &dyn Foo) -> u8 { <dyn Foo as Bar<u32>>::m(d) }
+trait Baz<T> { fn z(&self) -> u8; }
+trait Two: Baz<i8> + Baz<u8> {}
+impl Baz<i8> for S { fn z(&self) -> u8 { 2 } }
+impl Baz<u8> for S { fn z(&self) -> u8 { 3 } }
+impl Two for S {}
+fn two_i8(d: &dyn Two) -> u8 { <dyn Two as Baz<i8>>::z(d) }
+fn two_u8(d: &dyn Two) -> u8 { <dyn Two as Baz<u8>>::z(d) }
+
 fn main() {}

@@ -2576,19 +2576,56 @@
   crate); bound by rsi-build's runs, where std's macro-made methods are most of the calls; mono-check's samples keep the rules"
   false)
 
+(defn- region-blind
+  "queue 600l: X with every region erased, inside maps too (a trait object's principal and projections), so that a trait ref
+  under the object's binder (`dyn for<'a> Fn(&'a u8)`) meets the call's instantiated one, as match_normalize_trait_ref's
+  higher-ranked match does"
+  [x]
+  (cond (c/region? x) [:re-erased]
+        (map? x) (into {} (for [[k v] x] [k (region-blind v)]))
+        (vector? x) (mapv region-blind x)
+        :else x))
+
+(defn- call-trait-ref
+  "queue 600l: the trait ref [DEF ARGS] (ARGS after Self) a call of the trait method M at ARGS names, at the arity N of the trait's
+  own arguments, or nil when ARGS are too few"
+  [m args n]
+  (when (<= (inc (long n)) (count args)) [(method-trait m) (region-blind (subvec (vec args) 1 (inc (long n))))]))
+
+(defn- object-refs
+  "queue 600l: the trait refs a trait object of principal PRINCIPAL ([DEF ARGS]) answers: the principal and its supertraits
+  elaborated at their arguments (super-refs), regions erased, each once, in walk order"
+  [principal]
+  (loop [todo [[(first principal) (region-blind (vec (second principal)))]] seen #{} acc []]
+    (if-let [x (first todo)]
+      (if (contains? seen x)
+        (recur (subvec todo 1) seen acc)
+        (recur (into (subvec todo 1) (map region-blind (super-refs x))) (conj seen x) (conj acc x)))
+      acc)))
+
 (defn- object-candidate?
-  "queue 600k (C3): whether a trait object whose principal trait is PRINCIPAL (nil: auto traits alone) answers the trait method
-  M's trait itself (selection's ObjectCandidate, assemble_candidates_from_object_ty: the principal or one of its supertraits,
-  elaborated), so that Instance::try_resolve makes the call Virtual; else selection takes an impl for the dyn type (core's `impl
-  Debug for dyn Any + Send`, which <Box<dyn Any + Send> as Debug>::fmt calls: Debug is no supertrait of Any)"
-  [principal m]
-  (let [tr (method-trait m)]
-    (boolean (and principal
-                  (loop [todo [principal] seen #{}]
-                    (when-let [x (first todo)]
-                      (cond (= x tr) true
-                            (contains? seen x) (recur (rest todo) seen)
-                            :else (recur (concat (rest todo) (super-defs x)) (conj seen x)))))))))
+  "queue 600k (C3): whether a trait object whose principal is PRINCIPAL ([DEF ARGS], nil: auto traits alone) answers the call of
+  the trait method M at ARGS itself (selection's ObjectCandidate, assemble_candidates_from_object_ty: the principal or one of its
+  supertraits, elaborated), so that Instance::try_resolve makes the call Virtual; else selection takes an impl for the dyn type
+  (core's `impl Debug for dyn Any + Send`, which <Box<dyn Any + Send> as Debug>::fmt calls: Debug is no supertrait of Any).
+  queue 600l (the host's review batch A): by the whole trait ref, as candidate_assembly.rs's \"do not only check for the correct
+  trait, but also the correct type parameters\" (match_normalize_trait_ref): `trait Foo: Bar<u32>` with a blanket `impl<T: ?Sized>
+  Bar<i32> for T` makes `<dyn Foo as Bar<i32>>::m` the blanket impl's, not the vtable's Bar<u32>::m; by the trait's def alone,
+  as before, when the walk at the arguments fails"
+  [principal m args]
+  (let [tr (method-trait m)
+        by-def (fn [] (loop [todo [(first principal)] seen #{}]
+                        (when-let [x (first todo)]
+                          (cond (= x tr) true
+                                (contains? seen x) (recur (rest todo) seen)
+                                :else (recur (concat (rest todo) (super-defs x)) (conj seen x))))))
+        ;; the refs of the method's trait among the object's; none found by the walk (or the walk failing): by def
+        r (when principal
+            (try (let [same (filter #(= tr (first %)) (object-refs principal))
+                       want (when (seq same) (call-trait-ref m args (count (second (first same)))))]
+                   (if want (boolean (some #(= want %) same)) :by-def))
+                 (catch Throwable _ :by-def)))]
+    (boolean (and principal (if (= :by-def r) (by-def) r)))))
 
 (defn- virtual-fact
   "RFP44 (a): a trait method called on a trait object (its Self a dyn) whose principal answers the method's trait
@@ -2597,9 +2634,19 @@
   [d args]
   (when-let [self (let [a (first args)] (when (and (vector? a) (= :dyn (first a))) a))]
     (when (and (if (number? d) (= "Trait" (:kind (c/def-of (:parent (c/def-of d))))) (= "Trait" (get (:kinds c/*std*) (c/path-parent d))))
-               (try (object-candidate? (first (:principal (second self))) d) (catch Throwable _ true)))
+               (try (object-candidate? (:principal (second self)) d args) (catch Throwable _ true)))
       (let [principal (first (:principal (second self)))
-            slot (or (when principal (vtable-slot principal d)) (throw (ex-info "mono: no vtable slot for a virtual call" {:fact :callee})))
+            ;; (queue 600l: the slot of the call's trait ref in the vtable walked by trait ref at the principal's arguments,
+            ;; `trait Two: Baz<i32> + Baz<u32>`'s Baz<u32>::z after Baz<i32>'s, not the def's first; by def when that fails)
+            by-ref (when principal
+                     (try (let [pargs (vec (second (:principal (second self))))
+                                es (vtable-entries principal (erase-regions pargs))
+                                n (some (fn [[k em sa]] (when (and (= :method k) (= em d)) (count sa))) es)
+                                want (when n (second (call-trait-ref d args n)))
+                                i (when want (first (keep-indexed (fn [i [k em sa]] (when (and (= :method k) (= em d) (= want (region-blind (vec sa)))) i)) es)))]
+                            i)
+                          (catch Throwable _ nil)))
+            slot (or by-ref (when principal (vtable-slot principal d)) (throw (ex-info "mono: no vtable slot for a virtual call" {:fact :callee})))
             {:keys [names]} (attrs-of d) abi (fn-abi d)]
         {:kind "virtual" :symbol "" :def (print-path d)
          :can-unwind (and (not (names "rustc_nounwind")) (boolean (or (#{"Rust" "rust-call" "rust-cold" ""} abi) (re-find #"unwind" abi))))
@@ -3991,7 +4038,7 @@
   [d args]
   (boolean (and (let [a (first args)] (and (vector? a) (= :dyn (first a)))) (try (trait-method? d) (catch Throwable _ false))
                 ;; (queue 600k: and the object answers the method's trait, else an impl for the dyn type does: a body to follow)
-                (try (object-candidate? (first (:principal (second (first args)))) d) (catch Throwable _ true)))))
+                (try (object-candidate? (:principal (second (first args))) d args) (catch Throwable _ true)))))
 
 (defn resolve-call
   "queue n-rust-dyn: a native library body's call of a trait method D at ARGS (`<[T] as SliceIndex<..>>::get_unchecked`,
