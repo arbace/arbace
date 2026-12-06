@@ -28733,3 +28733,90 @@ the refused fact.
 
 Alternatives considered: matching the impl's self type against the dyn by hand in virtual-fact. resolve-instance's selection
 already does that for any trait method, so only the Virtual rule needed narrowing.
+
+## 2026-12-06 — Rust C2: vectors in the record configuration, hashbrown's keys and core::arch's facts (queue 600i, VM)
+
+Line 600i (a new line of queue 600, the coordinator Arbace864): vectors' C2, front.tsv's "core's bodies from the pack N"
+toward 0, and why 600c's vec4 probe showed partial facts.
+
+Measuring. The judged C2 and C3 come from the host's record run in the record configuration (RF_NATIVE_IFACE=1, np5's names,
+RF_EXTRA_IFACE = std-iface-native and the three deps' interfaces; 600g's kit README), not rsi-build's default. In the default
+configuration vectors' facts were partial (600c's probe on 152a39c01: callees 2250/2269, fn-symbols 1253/1268, vtables 0/12)
+for three reasons: std-crates-rsi.edn names core, alloc and std alone, so mono had no crate identity for hashbrown (13
+callees); q600c-probe's core-attrs.edn had no x86 entries (6 core_arch as_* callees); 152a39c01 lacked 600e-63's native
+vtables. In the record configuration at a561c4caf (600-s30-all, the exports slice 29's plus 600c's s56 re-exports) the facts
+were all N/N but locs 2358/2359 (lang_start's closure call_once shim, 600e-76's), and N was 305, built natively 1448: 165
+census rows, hashbrown 158 "no export holds the def", core 5 (to_array's bitand_assign, core_arch as_i8x16 and as_m128i),
+driftsort_main 2 (600h's two-phase no_retag), the rest their cascade (.tmp/q600i/pw-nat).
+
+Done (branch 600i on 600-s31-all f0f01a9cf; each checked as its commit says, warm targeted probes RF_PROBE_STATE=reuse):
+- 2e72c6f4f, 215a7a096, 90770f1db (alloc_check.ae): core's whole interface pass (std-iface-native's core part) runs a
+  vendored module with the vendored files' names and macros, as core-check's export path does (vnames, vtable). The AVX-512
+  and AMX modules are left out, as in core-check's passes. Before, core_simd's ops/assign.rs and ops/deref.rs (a root
+  `use super::*` over a private parent) wrote none of their 40 impls, so Mask::to_array's `bytes &= ..` had no callee in the
+  record configuration. Every stdarch x86 module stopped at "expand: no macro ..".
+- 97061bd7f: an export layers core::arch's facts from core's whole pass (LIB_CORE_NATIVE, else LIB_CORE_CACHE's
+  core-whole-iface.edn.native.edn) where the helper's interface has none. Before, hashbrown's sse2 Group copied its __m128i
+  (`move` before, with drop flags and cleanup edges) and called _mm_load_si128 as `unsafe fn`.
+- e611d0a8c, 93a408fcf, 1ea6ca54e: hashbrown's keys from the census (keys --from-census, 118), Extend<(K, V)>::extend,
+  make_hasher and equivalent_key: lib-unit export hashbrown 139 bodies, 0 refused.
+- f214fdb72, 302e8ab6f (build_run.ae, pack-compare): a vendored crate's closure span `library/vendor/..` read as Cargo's
+  `./vendor/..`, only after a leading remap prefix or library/ (the host's review).
+- d332fd946, 743e5a61e (typeck.ae): a method's turbofish takes its const arguments (RawIter::next's `next_impl::<false>()`),
+  lined up with the method's parameters less the synthetic impl Trait ones (the host's review's counterexample).
+- 885a31d10, 6473a49f3: an opaque type's item bounds count as a candidate, with their supertraits (HashMap::insert's
+  `equivalent_key(..) -> impl Fn(&(K, V)) -> bool` passed as `impl FnMut(&T) -> bool`). Only the bounds whose Self is the
+  opaque type count (the review: an associated type's bound is no candidate).
+- af14f13da: pack-compare's return-place rule (compute_copy_classes) renames a source that a shared borrow of a Freeze type
+  leaves SSA (insert_tagged_at_index, insert_no_grow).
+- 64f362439 (core_check.ae): hashbrown's functions returning an opaque type are written in its native interface, late-bound
+  lifetimes too (make_hasher, equivalent_key, RawTableInner::prepare_resize): a run's closure of theirs prints at its
+  parent's arguments. std/deps/hashbrown-iface.edn is to be made again (deps-setup's cache), the kit's too.
+- cad454d7f: a coercion's mutable reborrow converts the whole place's derefs to mutable (rehash_in_place's `hasher(*guard,
+  i)`: ScopeGuard's DerefMut).
+- d37ae8a9a: a defining body's opaque bounds keep their Fn-sugar binder, so a closure returned as the hidden type is
+  `for<'a> ..` (equivalent_key's and make_hasher's closures).
+- a2834b67b: 600c's 15 std hashbrown keys (.tmp/q600c/s56/k-std-hashbrown.keys: RawTable's find, find_or_find_insert_index,
+  get, is_empty, reserve, reserve_rehash and their closures, HashMap::get, RawIter::next_impl, scopeguard's guard and impls):
+  export 155 bodies (139 before), 0 refused. vectors needs five of them too (fin1's "no native body of
+  hashbrown::scopeguard::guard", its Deref, DerefMut, Drop, RawTable::find).
+- 869513fba (mono.ae): a bool const argument. print-const! wrote every const argument as usize (bigint of parse-long "false":
+  NullPointerException), and const-param-at did the same. Now a bool is v0's `Kb0_`/`Kb1_` (the record's `..9next_implKb0_E`)
+  and the instance's constant is `(const "const false" (ty "bool" bool) (scalar 0 1))`. Any other const argument than usize
+  or bool is refused by name, not with an NPE. This came up once the turbofish fix built RawIter::next natively: fin1's
+  callees 2762/2764 and fn-symbols 1523/1525 were RawIterRange::next_impl::<false> twice.
+  fin3, warm on <RawIter<T> as Iterator>::next: both instances native and equal, facts callees 207/207 and fn-symbols
+  160/160, the two symbols byte for byte the record's (19 min, .tmp/q600i/fin3.out).
+
+Measured at the end. fin1, the whole probe at 90770f1db in the record configuration (exports: s56 plus hashbrown's 139;
+interface: std-iface-native-len plus the 80 core_simd ops facts): N 305 -> 138, built natively 1448 -> 1616; facts callees
+2762/2764, closure-shims 2/2, consts 9/9, entry 1/1, fn-symbols 1523/1525, langsyms 17/17, layouts 3109/3109, locs 2798/2801,
+symbols 1619/1619, tlsrefs 1/1, vslots 1/1, vtables 15/15 (2 h 52 min, 8.9 GB; .tmp/q600i/pw-fin1). Each record line's top is
+one of these: driftsort_main's use against use-noretag, 81 of the 189 record bodies scripts/cascade.py groups (600h c132ebe02
+and its 71 sort keys, not in f0f01a9cf); hashbrown's whole constants TABLE_LAYOUT (RawTable's Drop, into_allocation: 600k
+be99baebc) and RawTableInner::NEW (RawTable::new, fallible_with_capacity: 600k, open); the opaque signature text of
+make_hasher, equivalent_key and prepare_resize (HashMap::reserve, insert, resize_inner: 600k 9c32d7158); sse2 Group::load,
+load_aligned and store_aligned, `#[target_feature(..)] fn` against `unsafe fn` (the run's interface had no core::arch facts);
+the five scopeguard and find bodies (a2834b67b); core_arch's as_i8x16 and as_m128i (600c 5fe0c3b05). Under the roots these
+keep on the record sit drop_glue, FnOnce::call_once, Result::branch and unwrap_or_else (600e's shims and glue). The locs
+2798/2801 are three calls in core's Map::fold and for_each instances over HashSet::extend's closure with no call-loc (open,
+not taken).
+
+The interface, rebuilt (.tmp/q600i/iface3, published as .tmp/shared/std-iface-native-600i.edn, md5 9037a4d6, with its
+.txt): core's pass at 90770f1db (20,078 fns, 492 ADTs, 263 traits, 10,658 impls, 463 consts; 5,980 s), alloc and std
+std-iface-native-len's. Every one of len's 41,490 lines is kept byte for byte, plus core_simd's 80 ops facts and 1,737 of
+core::core_arch (x86 1,703, x86_64 34). The compare per crate against the helper's std-iface: core 27,294 of 27,498 equal, 174
+differ, 30 missing (len's: 27,224, 164, 110; the 80 recovered facts are 70 equal and 10 in the known class of core_simd's elided
+output region, the helper's '_ against the native '^#0, as shift_scalar's 42), alloc 3,863 of 3,863, std 4,644 of 4,644.
+fin2, warm on it with hashbrown's 155 bodies: sse2 Group::load, load_aligned and store_aligned native, equal-o0 (7 min 41 s,
+.tmp/q600i/fin2.out).
+
+Shared files touched: arbace/rust/front/alloc_check.ae, typeck.ae, build_run.ae, core_check.ae, mono.ae;
+test/rust/front/pack_compare_test.ae, lib-unit-hashbrown-keys.txt. Expected export changes: hashbrown 155 bodies (keys 2 ->
+138); core's export unchanged by 600i's code (its pass changes std-iface-native's core part, not the lib-unit exports);
+d37ae8a9a's binder changes the closure bodies it reaches (600l's slice 31b dropped 16 of them before core --add).
+
+Alternatives considered: committing vectors' census keys for hashbrown through 600c (the coordinator moved them here); a run
+side layer of core::arch's facts in place of the rebuilt interface (the interface is what the kit reads, so the facts go
+there); fixing the closure binder in deduce-closure-sig's opaque branch (no effect: the defining body types the hidden type
+from the erased signature's obligations).
