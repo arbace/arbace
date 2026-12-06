@@ -28695,3 +28695,41 @@ The core-attrs of these probes: 600i's shared one at a561c4caf's key (909826a4),
 Expected export changes: none from 600e-76 and 600e-78 (rsi-build's native run; lib-unit's L2 FnPtrShims now call `move _1` in MIR,
 codegen unchanged); 600e-77 may change library bodies whose selection needed an auto trait of a concrete type no impl names (none
 known).
+
+## 2026-12-06 — Rust C2/C3: panics at N 0, and a trait object's call answered by an impl for the dyn type (queue 600k, VM)
+
+The coordinator's item: make panics the second sample at C2 = 0. 600e-76 (b8fd2cab1) left panics at N 1 in the record's
+configuration. The one record body was `<Box<T, A> as Debug>::fmt`, the alloc key `boxed-{impl#25}-fmt`. 600c had already added
+the key (fa6111ad6 on 600c-core-alloc) and exported it alone at a561c4caf (.tmp/q600c/s56/boxfmt.edn, 1 body, 0 refused), so no
+second key commit was made.
+
+Probe 1 used the record's configuration from 600g's kit README (RF_NATIVE_IFACE=1, np5's RF_NATIVE_NAMES, RF_EXTRA_IFACE
+explicit) and RF_PROBE_CODEGEN=1. The scratch was b8fd2cab1 + 7f3f03fa9; the exports were 600e's p76/lu (s29 plus 600c's s56
+re-exports), re-rooted, with boxfmt.edn appended to native-alloc-items.edn. Result: N 0 (451 built natively), but the callees fact
+was 646/647. The one refused fact was `<dyn Any + Send as Debug>::fmt`, called by the new native body, with "mono: no vtable slot
+for a virtual call".
+
+Mechanism: mono's virtual-fact, and virtual-call? (the plan's rule), took every trait method called on a dyn Self as Virtual.
+rustc's selection is narrower. assemble_candidates_from_object_ty gives an ObjectCandidate only for the dyn's principal trait or
+one of its elaborated supertraits, and Instance::try_resolve makes the call Virtual only for that candidate. Debug is no supertrait
+of Any, so selection takes core's `impl fmt::Debug for dyn Any + Send` (library/core/src/any.rs, core::any::{impl#2}::fmt), an
+ordinary item call.
+
+Fix (arbace/rust/front/mono.ae, shared): a new predicate, object-candidate?, holds when the method's trait is the principal or
+one of its supertraits, walked through super-defs. It gates virtual-fact and virtual-call?. Otherwise the call resolves like any
+trait method (resolve-instance: the impl for the dyn type), and the plan follows it as a call with a body. A failure of the
+predicate keeps the old rule.
+
+Checked: probe 2, the same configuration with the fix, gives panics N 0 (451 built natively) with every fact N/N: callees
+647/647, consts 4/4, entry 1/1, fn-symbols 471/471, langsyms 17/17, layouts 909/909, locs 652/652, symbols 468/468, vtables
+15/15; no fact-refused line; both pack-compare controls differ, as they must (.tmp/q600k/panics-k2.out). core-attrs' key over
+mono.ae was rewritten for the probe's copy rather than recomputed; the attributes are core-check --attrs', which never calls
+virtual-fact. Not rerun: unwind. Its facts were all N/N at b8fd2cab1, so no such call was among them.
+
+Expected changes: none in the exports. In rsi-build's and rsi-probe's runs, a trait method called on a trait object whose
+principal does not answer the trait now resolves to the impl for the dyn type. Before, its callee fact was refused (the record's)
+and the plan did not follow it. A sample with such a call may show that impl's body in its census, where before it hid behind
+the refused fact.
+
+Alternatives considered: matching the impl's self type against the dyn by hand in virtual-fact. resolve-instance's selection
+already does that for any trait method, so only the Virtual rule needed narrowing.
