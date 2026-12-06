@@ -34173,3 +34173,20 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
 - Alternatives considered for the dry run: the script's own `--dry`, which needs the runs; and copying the files into the tree, which
   would have changed the working tree. The commit object leaves both the branch and the files as they were. No committed record or
   score changed.
+
+## 2026-12-06: the Rust record made fast; the user's decisions on `--record --only` (yes) and the two runs a level (kept)
+
+- **The record's time** (the user: "a record run for 7 hours is ridiculous"): measured on slice 29's own tree, the host's record
+  script (`.tmp/runs/rust-c6-record.sh`, v2 kept) went from 7-10 h to about 1 h 15 min - 2 h, every record and inputs row byte
+  for byte the slow run's: own-std AOT 3 h 10 min -> 29 min (one shard of six, 6 threads, 9 GiB, go -p 3, without the gate's
+  memory-lane trio ARBACE_PATH_FIRST/NO_AOT/NO_IMAGE), eval 44 -> 18 min, the AOT library prefill in parallel (about 7 min against
+  1,957 s serial), a runtime current at its keys copied (seconds against 89 min), the C2 measure's front reused read-only (Decision
+  600-16 requires the same front anyway), the four checks in pairs. The Mac's collector rule (600-s31-all 552ef3678..6f209d50a,
+  `bin/lib/repr-rust/gomem.bash`): unwind's probe 764 s -> 216 s user CPU at 7000 MiB.
+- **The user's decisions:** (B5) `bin/rsi check --record --only LIST` allowed (the Mac's conditions: the other rows byte for
+  byte, every listed id passing, else nothing recorded; prototype `mac/rust-rec-only-1206` c10dfa52d); (B6) the pinned and the
+  own-std runs both kept (Decision 596-1 (a) unchanged).
+- **Expected scores** (a dry crops-score over edited copies): unwind and panics own -> independence 0.8667 (+6.67), all six -> 1.0.
+- **Proposed, not built:** an `arbace-rust` tool executable (the crop's namespaces compiled by c2j, as arbace-javac's repr/java;
+  3-5x on the evaluated phases expected); its reload rule must reload a type-defining namespace's dependents (the
+  ClassCastException on `arbace.repr.c.lex.Tok` under main's newer seed shows why). Write-up: the host's `.tmp/rust-speed-1206.md`.
