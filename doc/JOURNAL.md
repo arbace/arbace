@@ -28597,3 +28597,48 @@ the compare should set the text aside.
 Alternatives considered: writing the text for every length (literal ones included): rustc's FnDef printing shows the text only for an
 unevaluated constant, and every other reader wants the value. A separate key beside the array: the four-element form is what the VM's
 reader already takes.
+## 2026-12-06 — Rust C6: a library constant of a scalar pair is Indirect (std's rust_eh_personality_impl, queue 600k, VM)
+
+Slice 29's C6 (`bin/rsi std-assemble .tmp/q600/s29/c6 --cases samples`) left one rustc row, the same in all six samples: std's
+`std::sys::personality::gcc::rust_eh_personality_impl` (unit std.std.9a0bbe83fa8f68b1-cgu.09.ll). Codegen refused it with "scalar
+const of a non-scalar layout". It was equal in slice 28. Its body names `UNWIND_DATA_REG: (i32, i32) = (0, 1)`
+(library/std/src/sys/personality/gcc.rs, x86_64) as a whole tuple constant, then reads `.0` and `.1`.
+
+Mechanism: core-instance's sized-const-eval writes the value of each library constant the reprinted body names, from its exported
+body, by eval-local-const in its indirect mode. That mode gives `(indirect-bytes HEX ALIGN)` for a memory or SIMD layout and
+`(scalar BITS SIZE)` for any other value of 1, 2, 4, 8 or 16 bytes. ca97fc1cb (600e-62) gave eval-local-const's evaluation a writer
+for aggregates. The tuple now evaluates, and its 8 bytes became a scalar of a scalar-pair layout, which codegen's const-val
+refuses. Before ca97fc1cb the evaluation failed and the constant stayed unevaluated. runtime-body's fix-uneval then took its whole
+value (:const-whole, an allocation read in place), which built equal. The main line's slice-29 survey section and the coordinator
+named ca97fc1cb's scalar as the cause.
+
+Fix (arbace/rust/front/build_run.ae, shared): in eval-local-const's indirect mode, a scalar pair's bytes are
+`(indirect-bytes ..)` like a memory or SIMD value's. This follows rustc's op_to_const, which makes a ConstValue::Scalar for
+BackendRepr::Scalar alone and leaves every other value Indirect; codegen reads a pair from that allocation as two immediates
+(OperandRef::from_const_alloc). Ours goes the same way: runtime-body's fix-static makes `(indirect-bytes ..)` an allocation
+`(indirect allocL.. 0)`, and codegen's alloc-const! reads a fully initialized pair from it as two immediates, with no global. The
+pack-compare's by-bytes writes the record's own `(indirect allocN 0)` as `(indirect-bytes ..)`, so a native body's pair constant
+now compares by its bytes. eval-local-const's other mode is unchanged: CTFE reads its `(scalar ..)` bytes as bytes (eval-promoted).
+
+Alternatives considered (with a narrow check of each):
+- A filter in fix-uneval alone (take a `(scalar ..)` only for a scalar layout, else :const-whole) changed nothing, the row still
+  refused (q600k/run1). sized-const-eval had already written the scalar before runtime-body ran.
+- eval-local-const's indirect mode giving nil for a pair, with that filter: the constant would stay unevaluated, and the native
+  plan refuses a body with an unevaluated constant of a local def id (`(unevaluated "1" ..)`), so the record's body would be kept
+  where the pair is now compared by its bytes. Stopped before its check finished, in favour of the Indirect value.
+- A pair form of its own: every consumer would need to learn it (eval-promoted, codegen's const-val), where codegen already reads a
+  pair from an allocation.
+
+Checked: a lib-unit build and compare of std limited to that one key, no L2, on a copy of .tmp/shared/s29-lib-unit-exports with
+its paths rewritten to this worktree (std-keys.txt the one key; .tmp/q600k/one.sh): 1 item, equal against rustc's IR, its constant
+`(indirect allocL0000000001000000 0)` (.tmp/q600k/fix3.log, fix3-std-compare.log). One item leaves the crossed control nothing to
+cross. The control is the same build and compare of all 389 keys on the unfixed b72d2210e (worktree q600k-base), which refuses the
+row as slice 29 did: 388 equal, 1 refused, and its crossed control differs, as it must (.tmp/q600k/run1/base-std-compare.log). The
+fix-uneval variant gave the same result (run1/fix-std-compare.log). No whole std round; q572's cache was not touched.
+
+Expected changes: none in the exports (the fix is in the build's evaluation, core-instance's sized-const-eval). In lib-unit's
+builds and in rsi-build's or rsi-probe's native plan, a library constant of a scalar-pair layout without pointers, evaluated, is now
+`(indirect-bytes ..)`: codegen reads it as two immediates, and the pack-compare compares it with the record's allocation by bytes.
+Before, it was a scalar that codegen always refused and that never equalled the record's `(indirect allocN 0)`, so only refusals
+and differences can change. Slice 29's one C6 row, std's rust_eh_personality_impl, becomes equal, and with it C6 for the six
+samples goes to 0 rustc rows.
