@@ -1144,24 +1144,38 @@
                                                               (some #(= (:id d) (:id %)) (up x)))]
                                     x))))))
 
+(defn module-use-traits
+  "The std traits the crate's module use items name (a glob of a module, its traits); within collect/with-crate. A root
+  module's `use super::*` when the parent is another run's module file (one of core's module files, each a run of its
+  own): the traits that run's module items name, as its native interface recorded them (si's :mod-traits; core_simd's
+  ops/assign.rs's `use super::*` takes ops.rs's private `use core::ops::{BitAnd, BitOr, BitXor}`, rustc's glob import
+  of the parent's imports, for `self.bitand(rhs)` in BitAndAssign's bitand_assign)"
+  []
+  (let [kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))
+        cp (str @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*))]
+    ;; RIND5: a macro's `use $crate::..` (simd_swizzle!'s `use $crate::simd::Swizzle` in its block): the macro's crate
+    ;; (the use's :krate, else core, as res-def takes a std macro's $crate)
+    (for [d (c/defs) :when (:module d) u (:uses d)
+          :let [names (mapv :ident (:path u))
+                names (if (= "$crate" (first names)) (assoc names 0 (or (:krate u) "core")) names)
+                r (try (c/resolve-written names (:id d)) (catch Throwable _ nil))
+                _ (when (System/getenv "TYPECK_USES") (binding [*out* *err*] (println "use" (pr-str names) (pr-str r) (boolean (get (:traits c/*si*) (second r))))))
+                parent (when (and (nil? r) (= :glob (:use u)) (= ["super"] names) (= 0 (:id d)) (str/includes? cp "::"))
+                         (subs cp 0 (.lastIndexOf ^String cp "::")))]
+          :when (or (= :ext (first r)) parent)
+          p (cond parent (get (:mod-traits c/*si*) parent)
+                  (= :glob (:use u)) (kids (second r))
+                  :else [(second r)])
+          :when (get (:traits c/*si*) p)]
+      p)))
+
 (defn- std-traits-in-scope
   "The resolver's traits_in_scope for std's traits (crate-wide): the prelude's traits and every trait a module's use item
-  names (a glob of a module, its traits); a block's, its body's alone (block-scope-traits)"
+  names (module-use-traits); a block's, its body's alone (block-scope-traits)"
   []
   (let [pre (str c/*root-crate* "::prelude::rust_" (if (= 2015 c/*edition*) 2015 c/*edition*))
-        kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))
-        ;; RIND5: a macro's `use $crate::..` (simd_swizzle!'s `use $crate::simd::Swizzle` in its block): the macro's crate
-        ;; (the use's :krate, else core, as res-def takes a std macro's $crate)
-        uses (for [d (c/defs) :when (:module d) u (:uses d)
-                   :let [names (mapv :ident (:path u))
-                         names (if (= "$crate" (first names)) (assoc names 0 (or (:krate u) "core")) names)
-                         r (try (c/resolve-written names (:id d)) (catch Throwable _ nil))
-                         _ (when (System/getenv "TYPECK_USES") (binding [*out* *err*] (println "use" (pr-str names) (pr-str r) (boolean (get (:traits c/*si*) (second r))))))]
-                   :when (= :ext (first r))
-                   p (if (= :glob (:use u)) (kids (second r)) [(second r)])
-                   :when (get (:traits c/*si*) p)]
-               p)]
-    (set (concat (kids pre) uses))))
+        kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))]
+    (set (concat (kids pre) (module-use-traits)))))
 
 (defn- traits-in-scope
   "The traits a method call may name: the crate's own, then std's in scope (*scope-traits*)"
