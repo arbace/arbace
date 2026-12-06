@@ -580,9 +580,14 @@
     (push! m "p")
     (if-let [i (get @(:consts m) ct)]
       (backref! m i)
-      (let [start (pos-of m) v (bigint (parse-long (str/replace (str (second ct)) #"_usize$|_" "")))]
-        ;; an array's length: usize's tag, the value in hex
-        (push! m "j") (push! m (str (str/lower-case (.toString (biginteger v) 16)) "_"))
+      (let [start (pos-of m) t (str (second ct))]
+        (if (#{"true" "false"} t)
+          ;; queue 600i: a bool argument (RawIterRange::next_impl::<false>): bool's tag, its value (v0's print_const: `Kb0_`)
+          (do (push! m "b") (push! m (if (= "true" t) "1_" "0_")))
+          (let [v (bigint (or (parse-long (str/replace t #"_usize$|_" ""))
+                              (throw (ex-info (str "v0-mangle: a constant argument neither usize nor bool: " t) {}))))]
+            ;; an array's length: usize's tag, the value in hex
+            (push! m "j") (push! m (str (str/lower-case (.toString (biginteger v) 16)) "_"))))
         (swap! (:consts m) assoc ct start)))))
 
 (defn mangle-internal "mangle_internal_symbol" [^String nm]
@@ -3438,14 +3443,19 @@
 
 (defn const-param-at
   "A const parameter's value (`0..R`, Y `(const TEXT TY (const-param I NAME))` with its metadata M) at the instance's ARGS: an
-  integer's scalar; Y itself when the argument is no integer value (queue 600c: build-run's reprint of a library instance too)"
+  integer's scalar, a bool's (queue 600i: `(const \"const false\" (ty \"bool\" bool) (scalar 0 1))`); Y itself when the argument
+  is no such value (queue 600c: build-run's reprint of a library instance too)"
   [y m args]
   (let [[_ i nm] (nth y 3) a (nth args i nil) tyf (nth y 2) st (nth tyf 2 nil)
-        v (when (and (vector? a) (= :cval (first a))) (bigint (parse-long (str/replace (str (second a)) #"_?[iu](8|16|32|64|128|size)$" ""))))
+        t (when (and (vector? a) (= :cval (first a))) (str (second a)))
+        v (some-> t (str/replace #"_?[iu](8|16|32|64|128|size)$" "") parse-long bigint)
         sz (when (and (seq? st) (#{'int 'uint} (first st))) (let [k (second st)] (if (str/ends-with? k "size") 8 (quot (parse-long (subs k 1)) 8))))]
-    (if (and v sz)
+    (cond
+      (and v sz)
       (with-meta (list 'const (str "const " v "_" (second st)) tyf (list 'scalar (mod v (reduce * 1N (repeat (* 8 sz) 2N))) sz)) m)
-      (if m (with-meta y m) y))))
+      (and (= 'bool st) (#{"true" "false"} t))
+      (with-meta (list 'const (str "const " t) tyf (list 'scalar (if (= "true" t) 1 0) 1)) m)
+      :else (if m (with-meta y m) y))))
 
 (defn- instantiate*
   "Our body's forms at ARGS (Instance::instantiate_mir_and_normalize_erasing_regions): each type form from its :tc substituted,
