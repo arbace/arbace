@@ -1,11 +1,14 @@
 /*
  * jrt's own java.util.ResourceBundle for the Go build (doc/go/JRT-NOTES.md, "Time" and "Text
- * and locales"). Its lookups (getObject, containsKey, keySet, handleKeySet and the key set's
- * computation) and its Control's formats, candidate locales (createCandidateList,
- * getDefaultList), fallback locale and bundle names are transcribed from openjdk/jdk26u at
- * baf63fb, src/java.base/share/classes/java/util/ResourceBundle.java,
- * Copyright (c) Oracle and/or its affiliates, under the GNU General Public License version 2
- * with the Classpath Exception (LICENSE.md); the rest is Arbace's own.
+ * and locales", "Bundles in the java.properties format"). Its lookups (getObject, containsKey,
+ * keySet, handleKeySet and the key set's computation), its Control's formats, candidate locales
+ * (createCandidateList, getDefaultList), fallback locale and bundle names, and the default
+ * Control's newBundle0 for its two formats (the java.properties format's resource name,
+ * toResourceName0's refusal of a name with "://", and the bundle read from the resource's stream
+ * by PropertyResourceBundle) are transcribed from openjdk/jdk26u at baf63fb,
+ * src/java.base/share/classes/java/util/ResourceBundle.java, Copyright (c) Oracle and/or its
+ * affiliates, under the GNU General Public License version 2 with the Classpath Exception
+ * (LICENSE.md); the rest is Arbace's own.
  */
 package java.util;
 
@@ -14,13 +17,19 @@ package java.util;
  * the JDK's, for the bundles the Go build has as classes (the CLDR locale data of java.base,
  * and of jdk.localedata, which jrt's locale providers chain themselves), and Control's
  * candidate locales, which the providers use. getBundle(baseName) and getBundle(baseName,
- * locale) find the bundles of the world's classes (the java.class format: j2g translates every
- * concrete ResourceBundle subclass's public no-argument constructor, which Class.forName and
- * reflection reach; javac's messages, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN2"),
- * by the candidate and fallback locales as the JDK's getBundle searches them, and chain them;
- * their getLocale and getBaseBundleName stay null. Not here: the java.properties format, the
- * cache, the other getBundle overloads and Control's loading (newBundle, needsReload: there are
- * no class loaders or modules to load bundles from), and clearCache.
+ * locale) find a bundle name's bundle in the default Control's two formats, in its order: the
+ * java.class format, the world's classes (j2g translates every concrete ResourceBundle
+ * subclass's public no-argument constructor, which Class.forName and reflection reach; javac's
+ * messages, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN2"), else the java.properties
+ * format, the resource NAME.properties (the bundle name's dots as slashes) of the program's class
+ * path (its embedded resources, then ARBACE_PATH: Class.getResourceAsStream's absolute name, as
+ * the JDK's newBundle asks the caller's loader for the resource) read by PropertyResourceBundle
+ * (Xerces' messages, a library's or a program's own bundles); by the candidate and fallback
+ * locales as the JDK's getBundle searches them, and chain them; their getLocale and
+ * getBaseBundleName stay null. Not here: the cache, the other getBundle overloads and Control's
+ * loading API (newBundle, needsReload: there are no class loaders or modules to load bundles
+ * from; the legacy ISO language codes' other bundle names, Bundles.toOtherBundleName), and
+ * clearCache.
  */
 public abstract class ResourceBundle {
     /** The parent bundle, consulted by getObject when this bundle has no value for a key. */
@@ -87,8 +96,8 @@ public abstract class ResourceBundle {
 
     /**
      * The bundle of baseName for locale, as the JDK's getBundle finds it with the default
-     * Control: for the locale, then for each fallback locale, the classes of the candidate
-     * locales' bundle names, the first found holding the others found after it as its parents;
+     * Control: for the locale, then for each fallback locale, the bundles of the candidate
+     * locales' bundle names (newBundle), the first found holding the others found after it as its parents;
      * a base bundle alone (Locale.ROOT's) is the result only when no fallback finds more.
      */
     public static final ResourceBundle getBundle(String baseName, Locale locale) {
@@ -133,20 +142,42 @@ public abstract class ResourceBundle {
         return baseBundle;
     }
 
-    /** A new bundle of class name, or null: no such class, or not a bundle with a public constructor. */
+    /**
+     * A new bundle of bundle name, or null, as the default Control's newBundle tries its formats
+     * (FORMAT_DEFAULT), the next when one finds none or fails: the java.class format, a class of
+     * the name that is a bundle with a public no-argument constructor; then the java.properties
+     * format, the resource toResourceName(name, "properties") of the program's class path read
+     * into a PropertyResourceBundle (null for a name with "://", as toResourceName0, for no such
+     * resource, and for one that does not read: an IOException, or Properties.load's
+     * IllegalArgumentException of a malformed Unicode escape, which the JDK's getBundle catches too).
+     */
     private static ResourceBundle newBundle(String name) {
-        Class<?> c;
+        Class<?> c = null;
         try {
             c = Class.forName(name);
         } catch (ClassNotFoundException | LinkageError e) {
+        }
+        if (c != null && ResourceBundle.class.isAssignableFrom(c)) {
+            try {
+                return (ResourceBundle) c.getConstructor().newInstance();
+            } catch (ReflectiveOperationException e) {
+            }
+        }
+        if (name.contains("://")) {
             return null;
         }
-        if (!ResourceBundle.class.isAssignableFrom(c)) {
+        String resourceName = Control.INSTANCE.toResourceName(name, "properties");
+        java.io.InputStream stream = ResourceBundle.class.getResourceAsStream("/" + resourceName);
+        if (stream == null) {
             return null;
         }
         try {
-            return (ResourceBundle) c.getConstructor().newInstance();
-        } catch (ReflectiveOperationException e) {
+            try {
+                return new PropertyResourceBundle(stream);
+            } finally {
+                stream.close();
+            }
+        } catch (java.io.IOException | IllegalArgumentException e) {
             return null;
         }
     }

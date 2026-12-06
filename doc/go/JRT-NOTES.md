@@ -4615,3 +4615,52 @@ jdk26u), which Ghidra's `CharDataTypesRenderTest` asks by `Charset.forName("IBM-
 gains `IBM838`, the extcs step of `bin/jrt-convert`'s generate step makes `sun/nio/cs/ext/IBM838.java` (KIND `gensrc:jdk.charsets`), and `ExtendedCharsets`'
 `NAMES` and `newCharset` name it. Fixture: test/jrt/g4/Charsets.java's IBM-Thai block (name, aliases, Thai text's bytes, the 256 bytes decoded: hash and Thai count),
 equal to jdk26u's JDK's (`test/jrt/g4/check --jdk charsets`).
+
+## As built: Bundles in the java.properties format (jrt-rbprops-1206, 2026-12-06)
+
+The last non-pass of the Ghidra demo's G2 (792 of 793 methods as on the JDK): `ThreadedXmlParserTest.testBadXml` parses a malformed document and
+expects its ErrorHandler's `fatalError`; on Go the handler got nothing, `hasNext()` threw a `RuntimeException` caused by `MissingResourceException:
+Could not load any resource bundle by com.sun.org.apache.xerces.internal.impl.msg.XMLMessages`: Xerces formats the message before it calls the handler
+(`XMLScanner.reportFatalError` → `XMLErrorReporter.reportError` → `XMLMessageFormatter.formatMessage` → `jdk.xml.internal.SecuritySupport.getResourceBundle`,
+which tries the default locale, then en_US, then throws). jrt's own `ResourceBundle` (overlay/jdk/java.base/java/util/ResourceBundle.java) found bundles
+in the java.class format alone; `XMLMessages.properties` and its siblings were among the executable's resources (jdk/data, the program's `:jdk-extra`
+resources), unread. Every Xerces message, and any library's or program's `.properties` bundle, failed on Go.
+
+**`getBundle(baseName)` and `getBundle(baseName, locale)` now take the default Control's two formats in its order** (`FORMAT_DEFAULT`), in
+`newBundle(String)`: the java.class format as before (a class of the bundle name that is a `ResourceBundle` with a public no-argument
+constructor), then, when it finds none or fails, the java.properties format, transcribed from jdk26u's `Control.newBundle0` (baf63fb): the
+resource `toResourceName(bundleName, "properties")` (`toResourceName0`'s refusal of a name with `://` kept), its stream read by
+`new PropertyResourceBundle(stream)` and closed. The resource is found as `Class.getResourceAsStream` finds an absolute name (j2g's support
+method over `jrt.ResourceOrPath`: the executable's embedded resources, then `ARBACE_PATH`'s directories), the class path the JDK's `newBundle`
+asks the caller's loader for (`loader.getResource`, the application loader for an unnamed module's caller). An `IOException` or
+`Properties.load`'s `IllegalArgumentException` (a malformed `\u` escape) answers no bundle, as the JDK's `loadBundle` catches them. The
+candidate locales, the parent chain and the fallback-locale rule are unchanged (jdk26u's, transcribed earlier). Not here, as before: the cache,
+the other overloads, `Control.newBundle`'s public API and `needsReload`, `Bundles.toOtherBundleName` (he/iw, id/in, yi/ji), and module
+encapsulation: a named module's bundle is found by any caller (RD1), where the JDK hides `com.sun.org.apache.xerces.internal.impl.msg` from an
+unnamed module's `getBundle`. `PropertyResourceBundle` (jdk26u's, with F16's variant `overlay/jdk/variants/PropertyResourceBundle.ae`: the
+stream decoded as UTF-8, else ISO-8859-1), `Properties`, `sun.util.ResourceBundleEnumeration` and `ByteArrayInputStream` were in the shipped
+world already (n2's executable a864ac6e5 reads a `PropertyResourceBundle` from a stream), so no class enters the world and `jdk/edge.edn` asks
+nothing new (`Class.getResourceAsStream` is the call `BreakIteratorResourceBundle`'s variant makes, TL6). javac's tool world keeps its own
+variant of `newBundle` (`overlay/jdk/javac/variants/ResourceBundle.ae`, JN7: the same two formats, the text read as UTF-8), which replaces this
+one there.
+
+**The forms.** `jdk/forms/java/util/ResourceBundle.ae` is the overlay read as `bin/jrt-convert` reads it (`bin/repr-java read-jdk --check
+--no-javac --origins`, java.base patched, on javac's tool javac-9ca3867c, the one `jdk/provenance.edn` names), the file alone: the same read of
+HEAD's overlay (a864ac6e5) gives the committed form byte for byte, so the file needs no context; 1.2 GB, 17 s. `bin/jrt-convert verify`
+(`--full`) holds it to a whole conversion. j2g's analysis of the world with it (`bin/j2g --analyze-only`, `J2G_MISSING` on the class): no
+failure, no stub, and the questions it asks of the edge (`edge-asked.edn`) the same as over HEAD's form.
+
+**Tests.** `bin/jrt rbprops [EXE] [--copy]` (`make jrt-rbprops`; `test/jrt/rbprops.ae`, its bundles `test/jrt/rbprops/`): eight cases held to
+the JDK's answers (a bundle by base name, a locale without its file falling back to the base bundle, the parent chain `Chain_en` → `Chain`, the
+fallback locale fr → en_US's, `Locale.ROOT`, a class bundle before a `.properties` file of its name, a missing bundle's exception and message,
+`XMLMessages` from the embedded resources); the first five and the missing bundle's are the JDK 26's own run on the same files, the other two
+the JDK's rule for a caller that sees the class and the resource. `--copy` proves the logic before a build: the committed
+`jdk/forms/java/util/ResourceBundle.ae`'s `getBundle(String, Locale)` and `newBundle`, as the forms have them, interpreted on any executable as a
+class `java.util.RbCopy` (three mechanical replacements, as the interpreter reaches only the compiled classes' public members:
+`Control.INSTANCE` is `Control.getControl(FORMAT_DEFAULT)`, the same instance; `newBundle` the copy's; the protected `setParent` a link the
+descriptions walk). Negative controls: the cases on HEAD's executable (n2 a864ac6e5) fail 6 of 8 (the class bundle and the missing bundle
+pass, as they must); `--copy --cut` (newBundle's java.properties format cut, HEAD's behaviour) must fail, and fails; each case held to the next
+case's answer must fail, and fails. The build's proof is the pending sample `test/programs-pending/rbprops` (its program's own bundles from
+`res/`, a class bundle, a missing one, then Xerces' fatal error on `<a><b>text</a>` through a SAX `ErrorHandler`: "The element type "b" must be
+terminated by the matching end-tag "</b>"."; `runs/main.out` the JDK 26's run) and `bin/jrt rbprops` on the shipped executable a build of the
+change makes.
