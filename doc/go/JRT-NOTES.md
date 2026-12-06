@@ -4304,13 +4304,16 @@ Left, and why:
   `ForkJoinPool$WorkQueue` is outside the world as well. jrt's answer would be null (no queues, as the JDK's answer for
   a caller with no external queue), but declaring a `WorkQueue` changes how j2g translates `ForkJoinWorkerThread`
   (its `workQueue` field and constructor), which only a whole-program run checks; the hint does nothing in jrt anyway.
+  Since jrt-lacks-1206 `CountedCompleter`'s variant ("The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)").
 - `SharedSecrets.getJavaLangInvokeAccess()` (the foreign memory API's `Utils.makeRawSegmentViewVarHandleInternal`):
   moot; the same site needs `java.lang.invoke.VarHandle`, which is outside the world, so nothing could use the access.
+  Since jrt-lacks-1206 a refusal of the overlay's own ("The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)").
 - `SharedSecrets.setJavaUtilConcurrentTLRAccess(..)` (`ThreadLocalRandom$Access`'s static initializer): moot.
   jdk26u runs that initializer only from `SharedSecrets.getJavaUtilConcurrentTLRAccess`, which loads the class by
   `Class.forName`; its callers are `Striped64`, whose variant calls `ThreadLocalRandomProbes` instead
   (`overlay/jdk/java.base/java/util/concurrent/ThreadLocalRandomProbes.java`), and `ScopedValue`, outside the world.
   So nothing in jrt's world runs it, and its interface `JavaUtilConcurrentTLRAccess` is outside the world too.
+  Since jrt-lacks-1206 the interface is in the world and the accessors are j2g's ("The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)").
 
 # The Ghidra demo's G4: the jrt verifications (branch `g4-jrt-1203`, 2026-12-03)
 
@@ -4675,3 +4678,64 @@ run's (jrt's default is en_US whatever the host's; the JDK's follows the host's,
 sets another, and `bin/jrt rbprops` runs the cases under fr_FR as a third negative control, which must fail (8 of 9 pass: the fallback
 locale's case). The form is the overlay read alone as before (`read-jdk --check --no-javac --origins`; HEAD's overlay so read gives HEAD's
 form byte for byte); the only change is `(Class/forName name false nil)`.
+
+# The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)
+
+The G2 program's j2g runs (rounds 2 and 3 of n2-1205's night, `.tmp/night/junitg2-3/jrt-lacks.txt`) listed three methods whose
+missing parts include a "jrt lacks": each would throw `UnsupportedOperationException` "j2g: ..." (J2g_Missing) if reached. Job 4's
+notes above had left them as unreached hints; here each is closed as jdk26u (baf63fb) answers, or refused on purpose. j2g's
+`:unavailable` (the report's methods with missing parts) is what the G2 tooling filters for "jrt lacks".
+
+## As built: CountedCompleter.helpComplete(int), a variant
+
+`overlay/jdk/variants/CountedCompleter.ae`: `helpComplete(maxTasks)` does nothing. jdk26u's takes the caller's work queue (a
+`ForkJoinWorkerThread`'s `workQueue`, else `ForkJoinPool.commonQueue()`, the common pool's external queue for the caller's probe) and
+runs up to `maxTasks` of the queued tasks this task's completion waits on, and does nothing when there is no queue. jrt's pools keep no
+queue (J2G-SPEC §8.4: a task given from outside runs in a worker of its own, a forked task in a new worker or the forking thread), so
+the JDK's answer for a caller with no queue is the only one: the same reasoning as `ForkJoinPool.helpAsyncBlocker` (job 4).
+`ForkJoinPool$WorkQueue` stays outside the world, and jrt's `ForkJoinPool` gets no `commonQueue()` (its result type would need the
+queue's declaration, which changes `ForkJoinWorkerThread`'s translation). The hint's callers (`CountedCompleter`'s users that help
+before joining) then join as before; the result is the same, the caller only does not run the tasks itself.
+
+## As built: ThreadLocalRandom$Access, the access in the world
+
+`jdk.internal.access.JavaUtilConcurrentTLRAccess` (jdk26u's interface, three methods) joins the closure (`test/jrt/jrt_sources.ae`'s
+`tlr-access-sources`; `jdk/forms/jdk/internal/access/JavaUtilConcurrentTLRAccess.ae`, `jdk/sources.txt`), and
+`arbace.j2g.model/serial-accessors` maps it to `java/util/concurrent/ThreadLocalRandom$Access`: j2g writes SharedSecrets'
+`setJavaUtilConcurrentTLRAccess` and `getJavaUtilConcurrentTLRAccess` in the program's support code, the getter initializing
+`ThreadLocalRandom$Access` first when the access is not set (jdk26u's `Class.forName("java.util.concurrent.ThreadLocalRandom$Access",
+true, null)`), as for `JavaNioAccess` and the serialization accessors. `ThreadLocalRandom$Access`'s initializer and its anonymous access
+are translated as jdk26u wrote them. `Striped64`'s variant keeps calling `ThreadLocalRandomProbes` (the same three package-private
+methods); `ScopedValue`, the other caller, is outside the world.
+
+## As built: Utils.makeRawSegmentViewVarHandleInternal, a refusal
+
+Not faithful, and not possible: the foreign memory API's layouts' var handles (`ValueLayout.varHandle()`, `MemoryLayout.varHandle(...)`,
+`LayoutPath`'s) are `java.lang.invoke.VarHandle`s made by `JavaLangInvokeAccess.memorySegmentViewHandle` (the `VarHandleSegmentAs*`
+classes, LambdaForms), and `VarHandle` is outside the Go build: j2g turns only the constant var handles of §8.5 into atomic operations.
+The derived overlay of `jdk.internal.foreign.Utils` (test/jrt/derive.ae; java-design-1122's static initializer as before) now replaces
+the method's body with `throw new UnsupportedOperationException("a memory segment's var handle (java.lang.invoke.VarHandle is not in
+the Go build)")` (its combinator branch's refusal folded into it), so a program that asks a layout for its var handle gets that message
+rather than j2g's "jrt lacks jdk.internal.access.SharedSecrets.getJavaLangInvokeAccess()". The method's descriptor still names
+`VarHandle`, so j2g still lists it (and `Utils$1VarHandleCache`) as missing `java.lang.invoke.VarHandle`, which is the class this
+refusal names; no "jrt lacks" remains. The segments' own accessors at a value layout (`MemorySegment.get/set`, java-design-1122's
+`AbstractMemorySegmentImpl` overlay) need no var handle and are unchanged.
+
+## Checks
+
+- `bin/j2g-unit`'s `test-jrt-lacks-1206` (`J2G_UNIT_ONLY=jrt-lacks-1206`, about 50 s, under 1 GB): the TLR accessor's entry and its
+  `j2g-static?` with its control (not j2g's without the interface); `CountedCompleter`'s form translated with the variant, `helpComplete`
+  with no missing part, and without it (control) J2g_Missing at `ForkJoinPool$WorkQueue`; `ThreadLocalRandom$Access` with the interface
+  in the world: no missing part, its initializer calling the support setter, and without it (control, HEAD's world) J2g_Missing at the
+  interface; Utils' method cut from the committed form and reached from `makeRawSegmentViewVarHandle`: only its descriptor's classes
+  missing, and HEAD's form (control, the fixture `test/j2g/unit/jrtlacks/Utils-jdk26u.ae`) missing "jrt lacks ...
+  getJavaLangInvokeAccess()". Each control is HEAD's behaviour.
+- `bin/jrt-convert predict jdk/internal/foreign/Utils.java jdk/internal/access/JavaUtilConcurrentTLRAccess.java` (under the big lock at
+  6 GiB, 18 min): its read gives the committed forms byte for byte; vet: every variant (153, `CountedCompleter`'s among them) and the
+  changed classes ok but SHA3.ae (refused as on HEAD's forms, not this change's); j2g's analysis 0 failures, the only stubs of
+  J2G_MISSING's three classes the two `VarHandle` signatures above, where the same analysis of HEAD's tree (0e0931edf) has five
+  (`ForkJoinPool$WorkQueue` in CountedCompleter, `JavaUtilConcurrentTLRAccess` in ThreadLocalRandom$Access, `VarHandle` and
+  `JavaLangInvokeAccess` in Utils, `VarHandle` in Utils$1VarHandleCache).
+- The edge: the two analyses' `edge-asked.edn` differ by one line, `jdk/internal/access/JavaUtilConcurrentTLRAccess` no longer asked (now
+  translated), which `jdk/edge.edn` answers (the gate builds' runs ask it today): `bin/j2g-edge verify` will differ until `bin/j2g-edge
+  update` after a gate build of the change (it also rewrites javac's edge, whose world may still ask the interface).
