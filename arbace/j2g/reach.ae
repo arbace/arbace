@@ -661,6 +661,27 @@
              (let [tg (acc/unaccess (:target node))]
                (and (= :get-static (:op tg)) (vh-const? (:field tg))))))))
 
+(defn- class-lit-st
+  "A class literal of descriptor c in the run whose state is st (scan-node!'s and plan-node's :class-lit). A class literal may be
+  initialized and instantiated by reflection (Class.forName's initialization, newInstance, getConstructor(...).newInstance, a
+  variant's rmiClass): a class's initializer, and a concrete class's constructors, instantiated (java-design-1122, queue 517's
+  finding 1: the literal had rooted the class alone, \"not translated: C.<clinit>\", then \".<init>(...)\", on its reflective
+  instantiation). Until j2g-classlit-1206 this was scan-node!'s alone, and run scans every node through plan-node, whose plan
+  only used the classes: the rule never ran (the Ghidra demo's G4: GoRttiMapper's Go RTTI types kept with stubbed
+  constructors and initializers)."
+  [^State st c]
+  (use-desc! st c)
+  (when (t/class-desc? c)
+    (let [n (t/desc->internal c)
+          d (get (.-cs st) n)
+          fl (or (:flags d) 0)]
+      (when (and d (zero? (bit-and fl 0x0200)) (use-st st n))
+        (init* st n)
+        (when (zero? (bit-and fl 0x0400))
+          (doseq [mm (:methods d) :when (= "<init>" (:name mm))]
+            (reach* st [n "<init>" (:desc mm)]))
+          (instantiate* st n))))))
+
 (defn- scan-node! [node]
   (let [^State st *st*
         node (acc/unaccess node)
@@ -711,22 +732,7 @@
       (:get-field :set-field)
       (let [f (:field node)] (use-st st (or (:declarer f) (:owner f))) (use-desc! st (:desc f)))
       (:cast :instance?) (use-desc! st (:class node))
-      :class-lit (let [c (:class node)]
-                   (use-desc! st c)
-                   ;; a class literal may be initialized and instantiated by reflection (Class.forName's initialization,
-                   ;; newInstance, getConstructor(...).newInstance, a variant's rmiClass): a class's initializer, and a concrete
-                   ;; class's constructors, instantiated (java-design-1122, queue 517's finding 1: the literal had rooted the
-                   ;; class alone, "not translated: C.<clinit>", then ".<init>(...)", on its reflective instantiation)
-                   (when (t/class-desc? c)
-                     (let [n (t/desc->internal c)
-                           d (get (.-cs st) n)
-                           fl (or (:flags d) 0)]
-                       (when (and d (zero? (bit-and fl 0x0200)) (use-st st n))
-                         (init* st n)
-                         (when (zero? (bit-and fl 0x0400))
-                           (doseq [mm (:methods d) :when (= "<init>" (:name mm))]
-                             (reach* st [n "<init>" (:desc mm)]))
-                           (instantiate* st n))))))
+      :class-lit (class-lit-st st (:class node))
       (:new-array :array-init) (use-desc! st (:type node))
       :try (doseq [c (:catches node) cls (:classes c)] (use-st st cls))
       :lambda (do (when (use-st st (:fi node)) (lambda-st st (:fi node))) (markers-st st (:markers node)))
@@ -1001,8 +1007,12 @@
             o (or (:declarer f) (:owner f))
             cs (m/desc-classes (:desc f))]
         (interned ix [:gf o cs] #(plan-once st T (fast-use st T o) (fast-uses st T cs))))
-      (:cast :instance? :class-lit)
+      (:cast :instance?)
       (let [cs (m/desc-classes (:class n))] (interned ix [:u cs] #(plan-once st T (fast-uses st T cs))))
+      ;; class-lit-st each time (its effects are idempotent, and a note of an unavailable class is the current method's)
+      :class-lit
+      (let [c (:class n)]
+        (interned ix [:cl c] #(fn [^State st] (class-lit-st st c))))
       (:new-array :array-init)
       (let [cs (m/desc-classes (:type n))] (interned ix [:u cs] #(plan-once st T (fast-uses st T cs))))
       (fn [^State st] (scan-node! node)))))

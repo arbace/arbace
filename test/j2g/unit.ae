@@ -3053,6 +3053,54 @@
                 (stub? (init-of rw "ci/AbstractFormat" (:reached old))))
            (pr-str (:threw old) (reached? old "ci/AbstractFormat")))))
 
+(defn test-class-literal
+  "A class literal reaches its class's initializer and a concrete class's constructors, the class instantiated (java-design-1122,
+  queue 517's finding 1; J2G-SPEC §4.1, \"A class literal\"): the rule was scan-node!'s alone, and run scans every node through
+  plan-node, whose :class-lit plan only used the classes, so it never ran (found by the Ghidra demo's G4, 2026-12-06: GoRttiMapper's
+  Go RTTI types kept with stubbed constructors and initializers). The fixture test/j2g/unit/classlit: Main's literals of Lit
+  (concrete: its initializer, both constructors, instantiated), AbsLit (abstract: its initializer alone) and IfLit (an interface:
+  nothing). Controls: Unseen, kept only as a field's type, reached nothing; the literals are :class-lit nodes of Main's code, so
+  the plans are what ran them (on 040903ebe Lit's initializer and constructors are unreached)."
+  []
+  (let [dir "test/j2g/unit/classlit"
+        e (edge/read-edge "jdk/edge.edn")
+        _ (try (#'jm/advance-ids!) (catch Exception _ nil))
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root dir :tree true}
+                               {:files (for [c ["io/Serializable" "lang/constant/Constable" "lang/invoke/TypeDescriptor" "lang/reflect/AnnotatedElement"
+                                                "lang/reflect/GenericDeclaration" "lang/reflect/Type"]]
+                                         (str "test/j2g/unit/forname/java/" c ".ae"))}]
+                              :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        res (w/with-world world
+              (binding [m/*w* {:jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+                        env/*declared* (:classes e) edge/*edge* e]
+                (try (dissoc (r/run {:roots [["cl/Main" "main" "([Ljava/lang/String;)V"]]}) :state)
+                     (catch Throwable t (.printStackTrace t) {:threw (str t)}))))
+        lits (w/with-world world
+               (set (for [nd (tree-seq coll? seq (r/method-code ["cl/Main" "main" "([Ljava/lang/String;)V"]))
+                          :when (and (map? nd) (= :class-lit (:op nd)))]
+                      (:class nd))))
+        reached? (fn [k] (contains? (:reached res) k))
+        clinit (fn [n] [n "<clinit>" "()V"])]
+    (check "class literal: the fixture analyzes, reach runs" (and (empty? (:failed world)) (seq (:T res)) (nil? (:threw res)))
+           (pr-str (:failed world) (:threw res)))
+    (check "class literal: control: Main's code holds the three literals as :class-lit nodes (run's plans scan them)"
+           (= lits #{"Lcl/Lit;" "Lcl/AbsLit;" "Lcl/IfLit;"}) (pr-str lits))
+    (check "class literal: a concrete class's initializer and both constructors reached, the class instantiated"
+           (and (reached? (clinit "cl/Lit")) (reached? ["cl/Lit" "<init>" "()V"]) (reached? ["cl/Lit" "<init>" "(Ljava/lang/String;)V"])
+                (contains? (:inst res) "cl/Lit"))
+           (pr-str (filter #(= "cl/Lit" (first %)) (:reached res))))
+    (check "class literal: an abstract class's initializer reached, its constructor not, not instantiated"
+           (and (reached? (clinit "cl/AbsLit")) (not (reached? ["cl/AbsLit" "<init>" "()V"])) (not (contains? (:inst res) "cl/AbsLit")))
+           (pr-str (filter #(= "cl/AbsLit" (first %)) (:reached res))))
+    (check "class literal: an interface's initializer not reached (the class used alone)"
+           (and (some #{"cl/IfLit"} (:T res)) (not (reached? (clinit "cl/IfLit")))))
+    (check "class literal: control: Unseen, kept only as a field's type, reached nothing"
+           (and (some #{"cl/Unseen"} (:T res)) (not-any? #(= "cl/Unseen" (first %)) (:reached res)) (not (contains? (:inst res) "cl/Unseen")))
+           (pr-str (filter #(= "cl/Unseen" (first %)) (:reached res))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -3117,6 +3165,7 @@
   (test-prune)
   (test-names-in)
   (test-clinit-chain)
+  (test-class-literal)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))
