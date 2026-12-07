@@ -1397,3 +1397,83 @@ The user's decisions after RV6 (doc/JOURNAL.md, "RISC-V parked at RV6"), each as
 
 When the line resumes, apply the `:na` marks in the records. Estimate to 100/100/100: RV7 (5-9 working days), RV8 (4-7), RV9
 (2-3), RV5's and RV6's remaining gaps (about 1). That is 2-4 calendar days of agents.
+
+## As built: RV5 and RV6 closed (2026-12-07; branch `rv56-close`, from `mac/asm-rv-1207` `df0101ed3`)
+
+The 2026-12-02 decisions are applied to the records by their writers, and RV5's and RV6's gaps are closed but seven mechanisms,
+each classed with its reason and a proposal below. Light lane: stage 0 (`ARBACE_HOST_EXE`), every run under 2.2 GiB, no LLVM tool,
+the corpora extracted from their pins into the worktree's `.tmp/asm/src` (the main checkout's extraction lacked lld's tests although
+its stamp was current: `REPR_ASM_SRC` names the worktree's).
+
+**The decisions in the records.** The classes carry kinds: `test/asm/divergences-lld-riscv64.edn` moves from `:status` to `:kind`
+(test/goi/divergences.edn's format), `:ld-shared` and `:rv32` `:na`; `test/asm/divergences-objverdict-riscv64.edn`'s `:mach-o` `:na`,
+`:vendor` `:na` and never recorded: `arbace.asm.riscv64.objcheck/file-row` leaves a vendor extension's unmet lines out of the row
+(the run prints how many), so the record states 15,856 lines, not 16,395. Each judge prints the sum by kind, `STATED = met + n/a + by
+design + deferred`, and says when it does not add up.
+
+| check | CHECK lines | met | n/a | by design | deferred | applicable met |
+|---|---:|---:|---:|---:|---:|---:|
+| lld-check (`lld-results-riscv64.edn`) | 1,527 | **882** (663 before) | 634 (`:ld-shared` 593, `:rv32` 41) | 0 | 11 (`:ld-ifunc`) | 882 of 893 |
+| object-verdict (`objverdict-results-riscv64.edn`) | 15,856 (+539 vendor, not recorded) | **15,706** (15,679 before) | 94 (`:mach-o`) | 15 (`:mc-dump`) | 41 | 15,706 of 15,762 |
+| encode-check reject (`encode-results-riscv64.edn`) | 3,735 | **3,716** (3,675 before) | | | 19 (RV3's other classes) | |
+
+`:rv32` holds 41 lines, not the survey's 44: three of RV32's lines are met by the riscv64 runs of the same FileCheck now that the
+Zicfilp/Zicfiss tests link (a line several runs judge counts once). 16,395 = 15,856 recorded + 539 vendor; 1,527 = 882 + 634 + 11.
+
+**RV6's closing** (`arbace.asm.riscv64.link`, `linkview`, RV5's `obj`; lld 23.1.5's `Driver.cpp`, `InputFiles.cpp`,
+`SyntheticSections.cpp`, `Writer.cpp` read for each):
+- RV5 assembles `.tbss`, `.tdata`, `.rodata` (ELFAsmParser's shorthands) and a section type by number (`@0x70000003`): the TLS tests'
+  static runs and the hand-written attribute tests now link (`:mc-directive` 82 and `:mc-section-type` 73 lines met).
+- `llvm-mc -position-independent` (MCObjectFileInfo's PIC): `la` goes through the GOT as RISCVAsmParser's IsPicEnabled says
+  (`:mc-la-got`'s 5 lines met; MC/RISCV's option-pic, option-nopic and rvi-pseudos unchanged).
+- `.reloc`'s relocations merge with a section's own by offset (`:reloc-directives-merged`, as x86-64's and AArch64's): MC/RISCV's
+  reloc-directive and custom_reloc unchanged, riscv-reloc-leb128's object as llvm-mc writes it.
+- `-b binary` (BinaryFile::parse: `.data`, `_binary_NAME_start/_end/_size`), `llvm-readobj -h` and `-x`.
+- GNU properties (readSecurityNotes for RISC-V): each input's `.note.gnu.property` read (GNU_PROPERTY_RISCV_FEATURE_1_AND), a file
+  with both landing-pad kinds an error, `-z zicfilp=`/`zicfiss=` policies and the three `-report=` options with lld's words, the
+  AND then the policies, the inputs' notes dropped and the output's own note (GnuPropertySection) added with PT_GNU_PROPERTY before
+  PT_GNU_STACK and a PT_NOTE after it (arbace.asm.link, RISC-V only: inert for amd64 and arm64); `llvm-readelf -n`
+  (`:ld-z-zicfi` 19 and `:ld-gnu-property` 4 lines met).
+
+**RV5's closing** (`arbace.asm.riscv64.objcheck`): `llvm-objdump --symbolize-operands` (collectLocalBranchTargets: a region's
+branch targets in it named L0, L1, ... in address order, a label line before each, the label or symbol in place of the address;
+symbolize-operands.s 20 of 20) and `llvm-dwarfdump --debug-frame` (arm64's call frame view with RISC-V's CallFrameString, its
+X registers and resolveRISCV's relocations; cfi-advance's 8 lines met). RV3's 41 `:object-level` rows are now the encode check's
+own: `encode-check` judges each by the object assembler's diagnostics (`objcheck/rv3-object-judge`, the old verb kept by hand),
+with a control (`_control/object-message`: the first row held to another file's message must go unmet); `object-verdict` no longer
+runs them. `object-verdict --only LIST` is judged on what it ran (`--partial`), for RV9's essential list
+`test/asm/essential-objverdict-riscv64.txt` (19 files, the controls' among them; 79 s).
+
+**Left, each classed** (proposals RVS71-RVS73): `:ld-ifunc` (11, riscv-relax-call2's static run: the IPLT), `:cfi-relax` (14:
+relaxDwarfCFA's SET/SUB pairs under +relax), `:subsection` (11: `.text 1`), `:big-endian` (8: riscv32be/riscv64be),
+`:unsupported-directive` (8: `.prefalign`, LLVM 23's preferred function alignment); `:mc-dump` (15) by design. The development record
+`test/asm/lld-dev-results-riscv64.edn` (2026-12-02, llvm-mc's objects, by hand) is not re-recorded: its classes that the check no
+longer gives stay in the classes file, marked as its.
+
+**Every check run, with its controls:** `lld-check` (31 s, the four controls failing, the record holds), `object-verdict` whole (8
+min, 2.1 GiB, the five controls failing, recorded) and `--only` the essential list, `encode-check` (18 s, six controls failing,
+recorded). Shared files: `arbace/asm/link.ae` (RISC-V's notes and PT_GNU_PROPERTY under `riscv?`), nothing of `arbace/asm/obj.ae`
+(RV5's changes are in RISC-V's hooks): amd64's and arm64's checks not rerun, nothing of theirs reads what changed.
+
+**RV9's gate steps, drafted** in `test/gate/crops/asm.edn` (not spliced, RVS2 (a)): the group `:rvgo`; `asm-riscv64-essential`
+(round trip, encode-check, relax-check, the essential object verdict, lld-check, go-encode-check, go-std-check; `:mem-gib 2`, about
+4 minutes), and in `--full` `asm-riscv64-decode` (decode-check, decode-cross, go-decode-check), `asm-riscv64-objverdict` (whole,
+`:mem-gib 3`), `asm-riscv64-table`; each check with its controls (inline ones waived with their reason); `:crops :asm-riscv64`.
+`gate.crops check` takes a table, not a fragment: spliced (`gate.crops splice`) into a scratch copy of `test/gate/steps.edn` with
+`:asm-riscv64` among `:new-crops` (share 0.5, `:crops 12.0`), it finds 0 problems, and 1 when a riscv64 step's control is taken
+out. rv64i's steps (RV7, RV8) are their line's to add.
+
+### Proposed (RV5 and RV6 closed)
+
+- **RVS70 The riscv64 essential step's length.** It measures about 4 minutes, above the crops' `:chain-s 120`. (a) as drafted, with
+  `:chain-s-by {:asm-riscv64 240}`; (b) go-std-check and lld-check moved to a `--full` step `asm-riscv64-link` (essential about 2.5
+  minutes); (c) the essential list cut to the controls' ten files (about 50 s saved). *Recommended: (b)*: the essential step keeps
+  the cells' own checks, the Go builds and RV6's links the night's.
+- **RVS71 IFUNC in a static link (`:ld-ifunc`, 11 lines).** (a) built before RV9: the IPLT entry, its `.got.plt` slot, R_RISCV_IRELATIVE
+  in `.rela.iplt` with `__rela_iplt_start/_end`, a call to an IFUNC relaxed to the entry (half a day, `arbace.asm.link` shared with
+  amd64); (b) left deferred; (c) `:na`. *Recommended: (a)*: a static executable may hold an IFUNC, it is the linker's own work.
+- **RVS72 Big-endian RISC-V (`:big-endian`, 8 lines).** (a) `:na`: riscv32be and riscv64be have no Linux ABI (RVS11 (a)'s facts are
+  little-endian), the crop is RV64GC on Linux (RVS3 (a)); (b) built (the shared ELF writer's byte order). *Recommended: (a)*.
+- **RVS73 The object mechanisms left (`:cfi-relax` 14, `:subsection` 11, `:unsupported-directive` 8).** (a) built at RV9 in the
+  shared object assembler (relaxDwarfCFA's pairs, numbered subsections, relaxPrefAlign), amd64's and arm64's object checks rerun; (b)
+  left deferred. *Recommended: (a)*: the three are the standard ISA's assembler, about a day.

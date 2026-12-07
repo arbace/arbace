@@ -36296,3 +36296,25 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
 - **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
+
+## 2026-12-07: RISC-V's RV5 and RV6 closed (branch `rv56-close`, from `mac/asm-rv-1207` `df0101ed3`)
+
+The user's decisions of 2026-12-02 applied to the records through their writers, and RV5's and RV6's gaps closed but seven
+mechanisms (doc/asm/RISCV64-SURVEY.md, "As built: RV5 and RV6 closed"; sources lld 23.1.5's Driver.cpp, InputFiles.cpp,
+SyntheticSections.cpp, Writer.cpp, llvm-project 23.1.5's ELFAsmParser, RISCVAsmParser, llvm-objdump.cpp, ELFDumper.cpp, all from
+the pinned tarball of test/asm/corpora.edn).
+- **Records:** lld's classes moved to `:kind`, `:ld-shared` and `:rv32` `:na`; the object verdict's `:mach-o` `:na` and the vendor
+  extensions' 539 unmet lines left out of the record by `objcheck/file-row` (RVS4 (a)); each judge prints STATED = met + n/a + by
+  design + deferred. lld-check 1,527 = 882 met + 634 n/a + 11 deferred (663 met before); object-verdict 15,856 = 15,706 met + 94
+  n/a + 15 by design + 41 deferred (+539 not recorded); encode-check's reject level 3,716 of 3,735 (RV3's 41 object-level rows
+  judged by the object assembler in the encode check itself, with a new control).
+- **Built:** RV5's `.tbss`/`.tdata`/`.rodata`, a section type by number, `-position-independent`'s `la`, `.reloc` merged by offset;
+  the linker's `-b binary`, GNU properties with `-z zicfilp=`/`zicfiss=` and their reports, PT_GNU_PROPERTY and PT_NOTE (RISC-V
+  only in arbace.asm.link); the views `llvm-readobj -h`/`-x`, `llvm-readelf -n`, `llvm-objdump --symbolize-operands`,
+  `llvm-dwarfdump --debug-frame`. Alternatives: the vendor lines kept as `:na` rows (rejected: the decision says not recorded),
+  RV3's 41 left in RV3's class beside the verdict's verb (rejected: the encode check can judge them itself).
+- **Left, proposed:** RVS70 (the essential step's 4 minutes), RVS71 (IFUNC, 11 lines), RVS72 (big-endian, 8: `:na` recommended),
+  RVS73 (relaxDwarfCFA, subsections, `.prefalign`: 33 lines).
+- **Gate:** RV9's riscv64 steps drafted in `test/gate/crops/asm.edn`, not spliced (RVS2 (a)); `gate.crops check` over a scratch
+  splice of them: 0 problems, and 1 with a control removed.
+- Commits `e01113c00`, `d5db092fa` and this record's.
