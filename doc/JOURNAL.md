@@ -30157,3 +30157,91 @@ record configuration, RF_NATIVE_IFACE=1, so the native crates file was in use, b
 a10ef015b is not probed. By reading, at a10ef015b alone the three would be external calls to `test`'s symbols, named by the
 callees' upstream-check. On 8c8df6f99 their `up` is nil, since `test` is not in std's closure, and the generic rule enters them.
 So the plan is t2's: 12 entered, 2 upstream, and the callees' line reads 0 of 2.
+
+## 2026-12-07: queue 600k, slice 33: std's Context::with, an annotated closure's late-bound regions and a shadowed capture (threads' Context::with x5); a reborrowed `&mut` capture FnMut (the host's batch H, rvh7)
+
+600j's threads measure on kit s32 (N 113; .tmp/q600j/s32/analysis.txt) left `std::sync::mpmc::context::Context::with` as a
+root five times (`local 3`'s type, the closure {closure#0}), with its cascade: LocalKey::try_with (`local 2`),
+with::{closure#1}, {closure#2} (`local 1`), Option::take, unwrap, mem::replace. std's source
+(library/std/src/sync/mpmc/context.rs):
+
+    let mut f = Some(f);
+    let mut f = |cx: &Context| -> R {
+        let f = f.take().unwrap();
+        f(cx)
+    };
+    CONTEXT.try_with(|cell| match cell.take() { None => f(&Context::new()), Some(cx) => { .. let res = f(&cx); .. } })
+           .unwrap_or_else(|_| f(&Context::new()))
+
+The record (threads.record.edn) writes {closure#0} as kind i16 (FnMut), signature `for<'a> extern "rust-call"
+fn((&'a std::sync::mpmc::context::Context,)) -> R`, upvars `(&mut Option<F>,)`, and {closure#1} with upvars `(&mut
+{closure#0},)`. Kit s32's std export (`[:closure "std::sync::mpmc::context::{impl#0}::with::{closure#0}" [:fnsig [[:ref
+[:re-erased] false [:adt "std::sync::mpmc::context::Context" []]]] [:param 1 "R"]] .. :fn-mut]`) had the kind and the upvars, but
+two typeck differences:
+
+- (a) The signature's region erased. rustc: a closure without an expected signature takes the signature it supplies
+  (sig_of_closure_no_expectation), whose elided lifetimes in the parameters' annotations are the closure's own late-bound
+  regions (resolve_lifetime's AnonymousCreateParameter on the closure's binder). typeck.ae's check-closure lowered an annotated
+  parameter with body-ty, where an elided lifetime is erased. Now, when deduce-closure-sig gives no signature, an annotated
+  parameter is lowered with collect's `:fn-binder` elision on one counter for the closure (as a fn pointer type's inputs are):
+  `[:re-bound nil :inner N]` in the parameters' order, kept by erasure. With a deduced signature nothing changes (rustc's
+  bound signature is then the expectation's, the annotation only unified with it).
+- (b) {closure#1} and {closure#2} capture {closure#0} by `&`, where rustc captures it by `&mut`. closure-kinds! (typeck's
+  closure_analyze for the closures no expectation gives a kind, the autoref of their calls) dropped from the captured names
+  every name the closure binds anywhere, its parameters' and its lets'. {closure#0} binds `f`, so `f.take()`, the captured
+  `f` mutably borrowed in that `let`'s own initializer, was not a use: kind Fn, the calls `f(..)` in {closure#1} and
+  {closure#2} autoref'd with `&`, and the capture of `f` by `&`. Now closure-uses resolves by scope as rustc does: a `let`'s
+  pattern shadows from the next statement on, a match arm's within its guard and body, an `if let`'s within its then branch, a
+  nested closure's parameters within its body; only the closure's own parameters are left out of the captured names for the
+  whole body (pat-names, the names a pattern binds). {closure#0} is FnMut, the calls `&mut`.
+- (c) From the host's review batch H (rvh7, "Noted in passing"), in the same function: a non-move closure that passes its
+  captured `r: &mut Inner` to a `&mut Inner` parameter (`let mut g = || bump(r, i); g()`) was kinded FnOnce, where rustc kinds
+  it FnMut and calls `g` through `&mut` (`let mut _6: &mut {closure@..}`). The argument's coercion is a reborrow (Deref,
+  Borrow(&mut)), and ExprUseVisitor's walk_adjustment takes it as a mutable borrow of `*r`, not a consume
+  (expr_use_visitor.rs, walk_adjustment). closure-uses took a place with no method or call around it for a consume, and the
+  consume of a `&mut` (not Copy) made the closure FnOnce. Now a place whose recorded adjustments hold a Borrow is a borrow,
+  mutable when the Borrow is (`&mut`, or `*mut` as build's euv-walk-adjustment takes it).
+- (d) Seen while rewriting closure-uses: its default branch walked a loop's body (a block map, no `:kind`) by its tail alone,
+  and a let-else's `else` not at all, so `|| loop { v.push(1); }` was Fn. Both are walked as blocks now, statements included.
+
+pack_compare_test: 12 cases (the closure's inputs with and without a deduced signature; closure-uses' shadowed use; the caller's
+autoref for the shadowing and the non-shadowing body and for a `let f = 1` that uses no capture; rvh7's `&mut`, `&` and moved
+argument; a capture mutated in a loop's statement and in a let-else's else, an empty loop), the negatives holding before and
+after; 316 ok. (a)'s and (b)'s cases, run as an experiment namespace against 0041e5bdb's typeck.ae, gave the old answers
+(erased inputs; the shadowing body's call through `&`).
+
+Which exports change (scans of kit s32-2's exports against the library's sources, .tmp/q600k/py/scan_{a,b,c2,d}.py):
+- std: re-exported on 600k-s33 (`.tmp/q600k/lu-s33`, a copy of 600l's s32 lib-unit directory with kit s32-2's hashbrown and
+  object; LIB_CORE_NATIVE 600l's core-arch-x86, LIB_UNIT_GOMEMLIMIT 4500MiB, through the probe gate, alone; 24 min, peak 4.5 GB).
+  Against kit s32-2's std export (made at 788d6f282), the bodies that differ: Context::with and its three closures ({closure#0}'s
+  signature `[:re-bound nil :inner 0]`; {closure#1} and {closure#2} capture `&mut {closure#0}`, their calls of it and
+  with's own `:mut` borrows, `&mut {closure@context.rs:47:21: 47:40}` where kit s32-2 has `&`); (a)'s other let-bound closures
+  with annotated parameters and their parents: backtrace's gimli::resolve and its {closure#0} (`|sym: Symbol<'_>|`) and
+  {closure#1}, default_hook and its {closure#0} (`|err: &mut dyn Write|`, the call signature `for<'a, 'b> extern "rust-call"
+  fn(&'a {closure}, (&'b mut (dyn std::io::Write + 'b),))`), {closure#0}::{closure#0} with its write_msg
+  ::{closure#0}, sys::backtrace::_print_fmt and its print_path (`&mut fmt::Formatter<'_>, BytesOrWideString<'_>`: three
+  late-bound regions); and 7f8735ee0's two (gimli's find_frames and mapping_for_lib, an opaque output's `'_`, between the kit's
+  code and 0041e5bdb). Nothing else of the 1054 bodies differs. A first run refused sys::fs::unix's get_access_mode and
+  get_creation_mode ("a path io::Error::new"): q-next lacked `.tmp/rust-front/alloc/native-iface-nodebug.edn`, alloc's
+  incoherent impls of io::Error (environment, not the change); with 600l's copy in place (a57df998) the second run exported all
+  1054 bodies, 0 refused (8 min), the 1052 others byte for byte the first run's.
+- core (by scan, not re-exported: 54 min): (a)'s two let-bound closures with annotated parameters,
+  slice::sort::unstable::quicksort::partition_lomuto_branchless_cyclic::{closure#0} (`|state: &mut PartitionState<T>|`) and
+  time's fmt_decimal::{closure#1} (`|f: &mut fmt::Formatter<'_>|`), with their parents' calls of them.
+- rustc_demangle: (a)'s v0 print_const::{closure#0} (`|this: &mut Self|`). Re-exported after std (1 min, 93 bodies): print_const
+  and its {closure#0} differ as (a) says; print_const_str_literal lost a drop flag of `chars`, try_parse_str_chars' opaque
+  iterator of closures, which 40571d999 (600i, another root's closure revealed through an opaque type, its upvars from that
+  root's analysis) explains, not this change (no closure of that body is let-bound or called).
+- addr2line: dwarf_and_unit's `move |dwo: &'unit Result<..>|` names its lifetime: unchanged. alloc, hashbrown, object, gimli,
+  memchr, miniz_oxide: no let-bound closure with an annotated reference or `'_` parameter in their exports.
+- (b) changes only std's Context::with (the scan of let-bound closures for a body's `let` shadowing a capture it uses: std's
+  thread spawn_unchecked's `move || { let f = f.into_inner(); .. }` too, but nothing calls that closure (boxed as `dyn FnOnce`),
+  so no call's autoref changes); (c) and (d) change no export: no exported let-bound closure passes a
+  captured `&mut` to a reborrowing parameter or uses a capture in a loop's statement or a let-else's else.
+
+Not re-probed: rvh7 and rvh6's rehash::{closure#0} (the host's probe files are not on the Mac); rvh6's closure is deduced from
+a trait object, so its kind comes from deduced-kind, not closure-kinds!, and this change reaches it only through a let-bound
+closure inside it, if it has one. Not touched: the call and method cases' autoref, which read the Borrow as before.
+
+Exports and logs: `.tmp/q600k/lu-s33/native-{std,rustc_demangle}-items.edn`, `.tmp/q600k/x-{std,rustc_demangle}-s33b.log`;
+diffs by `.tmp/q600k/py/bodydiff.py`.
