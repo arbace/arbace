@@ -3594,6 +3594,74 @@
       (check "jb5: control: with no class translated no function is written"
              (empty? (first (run (constantly false))))))))
 
+(defn test-sealed
+  "JBS54 (a) (doc/go/JAVA-BASE-SURVEY.md): j2g writes a sealed class's permitted subclasses into its ClassInfo (Sealed,
+  Permits; jrt's Class.isSealed and getPermittedSubclasses read them): out/permits gives a permits clause's classes of the
+  world in its order, without one a class's direct subclasses or an interface's direct subtypes in definition order, and
+  an enum with a constant's class body (JLS 8.9) those classes; the registration's init sets them; the interpreter's
+  (arbace.classes.interp/permitted) names the same classes, a permits clause's all. Controls: a final class, a non-sealed
+  one and a plain enum are not sealed, and a final class's init sets neither."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        d (:classes e)
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/sealed" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        ;; Gone outside the world
+        own (disj (set (keys @(:compile-set world))) "sl/Shapes$Gone")
+        mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        in (fn [f] (w/with-world world
+                     (binding [m/*w* mw env/*declared* d
+                               code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                               decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                       (try (doall (f))
+                            (catch Throwable t
+                              (when (System/getenv "J2G_UNIT_SHOW") (.printStackTrace t))
+                              [(str "threw: " t)])))))
+        n (fn [s] (str "sl/Shapes$" s))
+        p (fn [s] (in #(out/permits (n s) (a/decl (n s)))))
+        ;; the init's (set! (.-Sealed i) ...) and (set! (.-Permits i) (lit (slice ...) C...)), as [field count]
+        sets (fn [s] (let [forms (in #(out/class-registration (w/with-world world (binding [m/*w* mw] (m/pkg (n s)))) (n s)))]
+                       (vec (for [x (tree-seq coll? seq forms)
+                                  :when (and (seq? x) (= 'set! (first x)) (seq? (second x))
+                                             (#{'.-Sealed '.-Permits} (first (second x))))]
+                              [(str (first (second x))) (if (seq? (nth x 2)) (- (count (nth x 2)) 2) (nth x 2))]))))]
+    (when (System/getenv "J2G_UNIT_SHOW") (prn (map (juxt identity p) ["Shape" "Node" "Expr" "Circle" "Branch"])))
+    (check "sealed: the fixture analyzes" (and (seq own) (empty? (:failed world))) (pr-str (:failed world)))
+    (check "sealed: a permits clause's classes in its order, the one outside the world left out"
+           (= [(n "Square") (n "Circle")] (p "Shape")) (pr-str (p "Shape")))
+    (check "sealed: without one, a class's direct subclasses in definition order (the non-sealed one too)"
+           (= [(n "Leaf") (n "Branch")] (p "Node")) (pr-str (p "Node")))
+    (check "sealed: without one, an interface's direct subtypes (records) in definition order"
+           (= [(n "Lit") (n "Neg")] (p "Expr")) (pr-str (p "Expr")))
+    (check "sealed: control: a final class and a non-sealed one are not sealed"
+           (every? nil? [(p "Circle") (p "Branch")]) (pr-str [(p "Circle") (p "Branch")]))
+    (check "sealed: the registration's init sets Sealed and the two permitted classes"
+           (= [[".-Sealed" true] [".-Permits" 2]] (sets "Shape")) (pr-str (sets "Shape")))
+    (check "sealed: control: a final class's init sets neither"
+           (= [] (sets "Circle")) (pr-str (sets "Circle")))
+    ;; an enum: the rule over a compile set of its own (an enum with a constant's class body, one without)
+    (let [cs (atom {"e/Op" {:kind :enum :super "java/lang/Enum" :interfaces [] :meta {}}
+                    "e/Op$1" {:kind :class :super "e/Op" :interfaces [] :enum-body true :meta {}}
+                    "e/Plain" {:kind :enum :super "java/lang/Enum" :interfaces [] :meta {}}})
+          ew (let [mw {:T (set (keys @cs)) :jrt scan :jrt-classes jc}] (assoc mw :subclass-index (m/make-subclass-index mw)))
+          ep (fn [c] (binding [env/*compile-set* cs m/*w* ew a/*unit* {:order (atom (vec (keys @cs)))}]
+                       (out/permits c (get @cs c))))]
+      (check "sealed: an enum with a constant's class body (JLS 8.9), its constant's class; control: a plain enum not sealed"
+             (= [["e/Op$1"] nil] [(ep "e/Op") (ep "e/Plain")]) (pr-str [(ep "e/Op") (ep "e/Plain")]))
+      ;; the interpreter's (arbace.classes.interp/permitted, its classes' CFGo.setPermitted): the same rule over its
+      ;; compilation, a permits clause's classes all named (jrt finds them by name at each call)
+      (let [permitted (requiring-resolve 'arbace.classes.interp/permitted)
+            ip (fn [s] (in #(permitted (n s) @(:order a/*unit*))))
+            iep (fn [c] (binding [env/*compile-set* cs] (permitted c (vec (keys @cs)))))
+            got [(ip "Shape") (ip "Node") (ip "Expr") (ip "Circle") (ip "Branch") (iep "e/Op") (iep "e/Plain")]]
+        (check "sealed: the interpreter's, the same classes, a permits clause's all (the one outside the world too); controls nil"
+               (= [[(n "Square") (n "Circle") (n "Gone")] [(n "Leaf") (n "Branch")] [(n "Lit") (n "Neg")] nil nil ["e/Op$1"] nil]
+                  got)
+               (pr-str got))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -3665,6 +3733,7 @@
   (test-names-in)
   (test-clinit-chain)
   (test-jb5)
+  (test-sealed)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))

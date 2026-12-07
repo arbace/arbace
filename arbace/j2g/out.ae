@@ -1851,6 +1851,27 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
 
 (declare cut-type-expr)
 
+(defn permits
+  "JBS54 (a) (doc/go/JAVA-BASE-SURVEY.md): the permitted subclasses of the world of class n (dd its declaration) when it
+  is sealed, as javac's PermittedSubclasses attribute orders them, else nil. A class its forms declare sealed: its permits
+  clause's classes of the world (the forms' :permits), or with none its direct subtypes of the world (javac infers those
+  of its compilation unit, and refused any other) in the analysis's definition order (javac's is by position in the unit;
+  a class the unit did not define, jrt's, last by name); an enum with a constant's class body (JLS 8.9: implicitly
+  sealed): those classes."
+  [n dd]
+  (let [enum-bodies (when (= :enum (:kind dd))
+                      (seq (filter #(:enum-body (a/decl %)) (m/subclasses n))))]
+    (when (or (:sealed (:meta dd)) enum-bodies)
+      (if-let [ps (seq (:permits dd))]
+        (vec (filter m/in-world? ps))
+        (let [subs (or enum-bodies
+                       (if (m/interface? n)
+                         (filter #(some #{n} (:interfaces (m/info %))) (concat (m/T) (keys (:jrt-classes m/*w*))))
+                         (m/subclasses n)))
+              ^java.util.List order (or (some-> a/*unit* :order deref) [])
+              pos (fn [c] (let [i (.indexOf order c)] (if (neg? i) Integer/MAX_VALUE i)))]
+          (vec (sort-by (fn [c] [(pos c) c]) (distinct (seq subs)))))))))
+
 (defn class-registration
   "C_class (Define, hierarchy only) and the init function setting its function and table
   fields (§5.11, amendment J1)."
@@ -1952,6 +1973,13 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                               [(symbol (str g "__VALUES"))])))])
                       (when (member-table-form pkg g tables)
                         [(list 'set! (list '.-Table 'i) (symbol (str g "_members")))])
+                      ;; JBS54 (a): a sealed class, its permitted subclasses (Class.isSealed, getPermittedSubclasses)
+                      (when-let [ps (permits n dd)]
+                        (cons (list 'set! (list '.-Sealed 'i) true)
+                              (when (seq ps)
+                                [(list 'set! (list '.-Permits 'i)
+                                       (apply list 'lit (list 'slice (list '* (m/jrt-sym pkg "Class")))
+                                              (map #(c/class-val (str "L" % ";")) ps)))])))
                       ;; F14: an annotation type's objects (decls/annotation-impl-forms)
                       (when (= :annotation (:kind dd))
                         [(list 'set! (list '.-AnnNew 'i) (symbol (str g "_AnnNew")))])

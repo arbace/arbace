@@ -3,7 +3,8 @@
 ;; programs test/java/jls/JB5*.java check them against the JDK's runs): String's fold-case comparison (FoldCaseCompare,
 ;; with a fold of its own standing for CaseFolding's), ThreadGroup.list, Package.isCompatibleWith, ClassLoader's and
 ;; Class's signers, the nest members, System.load and mapLibraryName, Date's setters, Thread.join(Duration)'s JoinNanos,
-;; the thread builders' new setters, ClassLoader(String, ClassLoader).
+;; the thread builders' new setters, ClassLoader(String, ClassLoader); ForkJoinPool's newTaskFor, submitWithTimeout and
+;; invokeAllUninterruptibly (JBS55 (a)); Class.isSealed and getPermittedSubclasses (JBS54 (a)).
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (in-ns 'go.arbace.jrt)
 
@@ -338,3 +339,49 @@ NullPointerException (JBS55 (a)).\n"
                  " (java.lang.String and java.util.concurrent.Callable are in module java.base of loader 'bootstrap')"))
       (.Errorf t "invokeAllUninterruptibly with a String: %s" (res (fn ^string [] (.InvokeAllUninterruptibly p (lit (slice any) (Str "not a callable"))) "x"))))
     (.Close__V p)))
+
+(go/func TestJB5Sealed
+  "TestJB5Sealed: jrt's sealed classes (Reference, Executable, Thread.Builder) with their permitted subclasses in the class
+files' order; a class not sealed, an array and a primitive type answer false and null; a class info j2g marks, its permits
+copied into a new array each call; a class made at run time, its permits by name found at each call (JBS54 (a)).\n"
+  [^{:tag (* testing/T)} t]
+  (let [names (fn ^string [^{:tag (* RefArray)} a]
+                (when (== a nil)
+                  (return "null"))
+                (let [^string s ""]
+                  (range [i x (.-A a)]
+                    (when (> i 0)
+                      (set! s (+ s " ")))
+                    (set! s (+ s (.-Name (.Info (assert (* Class) x))))))
+                  s))]
+    (when (or (not (.IsSealed__Z Reference_class))
+              (!= (names (.GetPermittedSubclasses__Class1 Reference_class))
+                  "java.lang.ref.PhantomReference java.lang.ref.SoftReference java.lang.ref.WeakReference"))
+      (.Errorf t "Reference: %v" (names (.GetPermittedSubclasses__Class1 Reference_class))))
+    (when (or (not (.IsSealed__Z Executable_class))
+              (!= (names (.GetPermittedSubclasses__Class1 Executable_class)) "java.lang.reflect.Constructor java.lang.reflect.Method")
+              (!= (names (.GetPermittedSubclasses__Class1 Thread_Builder_class))
+                  "java.lang.Thread$Builder$OfPlatform java.lang.Thread$Builder$OfVirtual"))
+      (.Error t "Executable, Thread.Builder"))
+    (range [_ c (lit (slice (* Class)) Object_class String_class (.ArrayClass Reference_class) Prim_int WeakReference_class)]
+      (when (or (.IsSealed__Z c) (!= (.GetPermittedSubclasses__Class1 c) nil))
+        (.Errorf t "%s sealed" (.-Name (.Info c)))))
+    (let [c (Define (addr (lit ClassInfo :Name "jb5.Sealed" :Kind KindInterface :Go "arbace/jrt.jb5Sealed")))]
+      (set! (.-Sealed (.Info c)) true)
+      (when (!= (names (.GetPermittedSubclasses__Class1 c)) "")
+        (.Error t "a sealed class with no permitted class of the world: an empty array"))
+      (set! (.-Permits (.Info c)) (lit (slice (* Class)) String_class))
+      (let [a (.GetPermittedSubclasses__Class1 c)]
+        (aset (.-A a) 0 nil)
+        (when (!= (names (.GetPermittedSubclasses__Class1 c)) "java.lang.String")
+          (.Error t "the permits copied"))))
+    ;; a class made at run time (the interpreter's, CFGo.setPermitted): its permits by name, found at each call, a name
+    ;; with no class left out, one defined since found
+    (let [c (DefineDynamic (addr (lit ClassInfo :Name "jb5.DynSealed" :Kind KindInterface :Go "arbace/jrt.jb5DynSealed")))]
+      (set! (.-Sealed (.Info c)) true)
+      (set! (.-PermitNames (.Info c)) (lit (slice string) "jb5.DynLater" "java.lang.String" "jb5.NoSuch"))
+      (when (!= (names (.GetPermittedSubclasses__Class1 c)) "java.lang.String")
+        (.Errorf t "a run-time class's permits by name: %v" (names (.GetPermittedSubclasses__Class1 c))))
+      (DefineDynamic (addr (lit ClassInfo :Name "jb5.DynLater" :Kind KindClass :Super Object_class :Go "arbace/jrt.jb5DynLater")))
+      (when (or (not (.IsSealed__Z c)) (!= (names (.GetPermittedSubclasses__Class1 c)) "jb5.DynLater java.lang.String"))
+        (.Errorf t "a permitted class defined since: %v" (names (.GetPermittedSubclasses__Class1 c)))))))

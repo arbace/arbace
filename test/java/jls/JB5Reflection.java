@@ -4,7 +4,8 @@
  *          annotation members and constructor, Executable's through an Executable, Member.PUBLIC, DECLARED and
  *          accessFlags, Class's nests and signers, ClassLoader.setSigners, Enum.describeConstable, Record.toString,
  *          Annotation's equals, hashCode and toString, Reference.clone, Package.isCompatibleWith and isSealed(URL)),
- *          against the JDK's run
+ *          and Class.isSealed and getPermittedSubclasses (JBS54 (a): a permits clause's order, javac's inferred permits,
+ *          an enum with a constant's class body, java.base's sealed classes jrt has whole), against the JDK's run
  */
 import java.lang.annotation.Annotation;
 import java.lang.annotation.Repeatable;
@@ -42,6 +43,19 @@ public class JB5Reflection {
     static class Ref extends WeakReference<Object> {
         Ref() { super(null); }
         Object copy() throws CloneNotSupportedException { return clone(); }
+    }
+
+    // JBS54 (a): sealed types, a permits clause not in declaration order, inferred permits, an enum's constant body
+    sealed interface Shape permits Square, Circle {}
+    record Circle(int r) implements Shape {}
+    static final class Square implements Shape {}
+    static sealed abstract class Node {}
+    static final class Leaf extends Node {}
+    static non-sealed class Branch extends Node {}
+    static final class Twig extends Branch {}
+    enum Op {
+        PLUS { int apply(int a) { return a; } }, NEG;
+        int apply(int a) { return -a; }
     }
 
     static String thrown(Runnable r) {
@@ -130,8 +144,30 @@ public class JB5Reflection {
         }
     }
 
+    static String names(Class<?>[] cs) {
+        if (cs == null) return "null";
+        StringBuilder b = new StringBuilder("[");
+        for (Class<?> c : cs) b.append(b.length() > 1 ? " " : "").append(c.getName().replace(JB5Reflection.class.getName(), "H"));
+        return b.append("]").toString();
+    }
+
+    static void sealed() {
+        Class<?>[] cs = {Shape.class, Node.class, Op.class, Circle.class, Square.class, Branch.class, Twig.class, Color.class,
+                         Point.class, Executable.class, Thread.Builder.class, Thread.Builder.OfVirtual.class, Object.class,
+                         String.class, int.class, Shape[].class, Op.PLUS.getClass()};
+        for (Class<?> c : cs) {
+            System.out.println("sealed " + c.getName().replace(JB5Reflection.class.getName(), "H") + ": " + c.isSealed() + " "
+                               + names(c.getPermittedSubclasses()));
+        }
+        Class<?>[] a = Shape.class.getPermittedSubclasses();
+        a[0] = null;
+        System.out.println("getPermittedSubclasses copied: " + names(Shape.class.getPermittedSubclasses()));
+        System.out.println("Op.PLUS.apply: " + Op.PLUS.apply(2) + " " + Op.NEG.apply(2));
+    }
+
     public static void main(String[] args) throws Exception {
         accessible();
         classes();
+        sealed();
     }
 }
