@@ -18,7 +18,7 @@
 # --native-only: only the native side (no rv64i driver needed): the builds, the native runs, the wants. --record: the tools' want/
 # written from the native runs.
 #
-# The controls (test/asm/controls-rv64i-go.txt: ID SUBJECT REFERENCE): SUBJECT's run judged by REFERENCE's want must fail (on rv64i's
+# The controls (test/asm/controls-rv64i-go-tools.txt: ID SUBJECT REFERENCE): SUBJECT's run judged by REFERENCE's want must fail (on rv64i's
 # runs; under --native-only on the native's).
 set -uo pipefail
 . "$(dirname "$0")/env.bash"
@@ -180,10 +180,10 @@ go_prog() {
   local n=$1 d=$td/$1 g=$gw/$1 st side x
   rm -rf "$g"; mkdir -p "$g"; cp "$d"/*.go "$g/"; for x in "$d"/*.s; do [ ! -e "$x" ] || cp "$x" "$g/"; done
   printf 'module rv64igo%s\ngo 1.27\n' "$n" > "$g/go.mod"
-  for side in "${sides[@]}"; do
-    # the amd64 build of a program in riscv64 machine code (riscv64-only: its assembly is another architecture's) is not made
-    [ $side = native ] && [ -f "$d/riscv64-only" ] && continue
-    [ -n "$nonly" ] && [ -f "$d/riscv64-only" ] && side=rv64i
+  # the sides a program is built for: the amd64 build of a program in riscv64 machine code (riscv64-only: its assembly is another
+  # architecture's) is not made; riscv64's is, under --native-only too (the build proves the assembly)
+  bs=("${sides[@]}"); if [ -f "$d/riscv64-only" ]; then bs=(rv64i); fi
+  for side in "${bs[@]}"; do
     (cd "$g" && goenv "$(archof $side)" "$goroot/bin/go" build -trimpath -o "$n.$side" .) > "$g/build-$side.log" 2>&1 \
       || { echo "FAIL: rv64i go-check: $n: go build ($side): $(head -c 300 "$g/build-$side.log")"; return 1; }
   done
@@ -215,7 +215,7 @@ for n in "${names[@]}"; do
   else echo "FAIL: rv64i go-check: no $td/$n/main.go or tool"; bad=1; fi
 done
 echo "rv64i go-check: $n_ok of ${#names[@]} Go programs${tools:+ (the tools)}"
-# the negative controls (test/asm/controls-rv64i-go.txt: ID SUBJECT REFERENCE): SUBJECT's run judged by REFERENCE's want must fail; one
+# the negative controls (test/asm/controls-rv64i-go-tools.txt: ID SUBJECT REFERENCE): SUBJECT's run judged by REFERENCE's want must fail; one
 # whose subject did not run here is not judged
 while read -r id subj ref _; do
   case $id in ''|'#'*) continue ;; esac
@@ -233,6 +233,6 @@ while read -r id subj ref _; do
   [ -f "$gw/$subj/$csi.out" ] && [ -f "$td/$ref/want.txt" ] || continue
   if cmp -s "$gw/$subj/$csi.out" "$td/$ref/want.txt"; then echo "FAIL: control $id: $subj's $csi run passes as $ref"; bad=1
   else echo "control $id: fails as it must ($subj's $csi run judged by $ref's output)"; fi
-done < "$root/test/asm/controls-rv64i-go.txt"
+done < "$root/test/asm/controls-rv64i-go-tools.txt"
 [ $bad = 0 ] || { echo "FAIL: rv64i go-check"; exit 1; }
 echo "rv64i go-check: ok"

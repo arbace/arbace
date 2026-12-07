@@ -14,5 +14,5 @@ TEXT ·call(SB), NOSPLIT, $16-32
 // func sync(addr, n uintptr): fence, then fence.i (the hart's instruction fetch after its stores: one hart, no range)
 TEXT ·sync(SB), NOSPLIT, $0-16
 	FENCE
-	FENCEI
+	WORD	$0x0000100f // fence.i (Go's assembler has no mnemonic for Zifencei)
 	RET
