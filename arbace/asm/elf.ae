@@ -8,13 +8,16 @@
   The writer takes what the assembler decided (arbace.asm.amd64.obj): the sections in their order, each
   {:name :type :flags :align :entsize :data BYTES (or :size for SHT_NOBITS) :relocs [{:offset :sym KEY :type :addend}] :link
   :info}, the symbols in their registration order, each {:key KEY :name :bind :type :other :shndx (a section's position in
-  :sections, or :abs, :common, :undef) :value :size :section-sym}, and the file names of `.file`."
+  :sections, or :abs, :common, :undef) :value :size :section-sym}, the file names of `.file`, and `.addrsig`'s symbols (:addrsig,
+  their keys, or nil when the file has no `.addrsig`)."
   (:require [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
 (def SHT_NULL 0) (def SHT_PROGBITS 1) (def SHT_SYMTAB 2) (def SHT_STRTAB 3) (def SHT_RELA 4) (def SHT_NOBITS 8) (def SHT_REL 9)
 (def SHT_GROUP 17)
+;; 615: clang's address-significance table (ELF.h's SHT_LLVM_ADDRSIG; SHF_EXCLUDE, a section no link keeps)
+(def SHT_LLVM_ADDRSIG 0x6fff4c03) (def SHF_EXCLUDE 0x80000000)
 (def SHF_WRITE 1) (def SHF_ALLOC 2) (def SHF_EXECINSTR 4) (def SHF_MERGE 0x10) (def SHF_STRINGS 0x20) (def SHF_INFO_LINK 0x40)
 (def SHF_GROUP 0x200) (def SHF_TLS 0x400)
 (def STB_LOCAL 0) (def STB_GLOBAL 1) (def STB_WEAK 2)
@@ -75,8 +78,8 @@
   "The bytes of the ELF64 relocatable object `obj` ({:machine :osabi :sections :symbols :files}), as ELFWriter lays it out:
   the header, each section's data aligned (a section followed in the table by its .rela when it has relocations, a group's
   section before its first member), the groups' contents, .symtab (locals first: STT_FILE before them, then the rest in
-  registration order), the relocations, .strtab, the section headers."
-  ^bytes [{:keys [machine osabi sections symbols files class rel eflags] :or {machine 62 osabi 0 class 64 eflags 0}}]
+  registration order), the relocations, .llvm_addrsig when ADDRSIG is given, .strtab, the section headers."
+  ^bytes [{:keys [machine osabi sections symbols files class rel eflags addrsig] :or {machine 62 osabi 0 class 64 eflags 0}}]
   ;; (x86-objs, AXS101: CLASS 32 an ELF32 file, ELFWriter's is64Bit false: the 52-byte header, 40-byte section headers, 16-byte
   ;; symbols, 4-byte alignments; REL true SHT_REL relocations, `.rel` sections with implicit addends: i386's, hasRelocationAddend)
   (let [o (out)
@@ -122,6 +125,8 @@
               (le! o (if (:comdat g) 1 0) 4)
               (doseq [m (get offsets [:members gi])] (le! o m 4))
               (.set table (dec (long gi)) (assoc g :offsets [start (pos o)]))))
+        ;; 615: `.addrsig`'s table (writeObject: SHT_LLVM_ADDRSIG, SHF_EXCLUDE, added to the table before .symtab)
+        addrsig-idx (when addrsig (add! {:name ".llvm_addrsig" :type SHT_LLVM_ADDRSIG :flags SHF_EXCLUDE :align 1}))
         ;; the symbol table
         symtab-idx (add! {:name ".symtab" :type SHT_SYMTAB :flags 0 :align wa :entsize (if c32 16 24)})
         ;; a file is NAME, or [NAME K]: its STT_FILE before the locals among the first K symbols' successors (the first file first)
@@ -167,6 +172,14 @@
                     (do (le! o (:offset r) 8) (le! o (bit-or (bit-shift-left si 32) (long (:type r))) 8)
                         (when-not rel (le! o (:addend r) 8))))))
               (.set table (dec (long ri)) (assoc (.get table (dec (long ri))) :offsets [start (pos o)] :link symtab-idx :info (get ordinal (long i))))))
+        ;; 615: writeAddrsigSection, after the relocations and not aligned: each symbol's index in .symtab as ULEB128, a symbol
+        ;; not in it (index 0: never registered) left out; sh_link .symtab
+        _ (when addrsig-idx
+            (let [start (pos o)]
+              (doseq [k addrsig :let [i (long (or (get index k) 0))] :when (pos? i)]
+                (loop [v i] (let [b (bit-and v 0x7f) v (unsigned-bit-shift-right v 7)]
+                              (if (zero? v) (.write o (int b)) (do (.write o (int (bit-or b 0x80))) (recur v))))))
+              (.set table (dec (long addrsig-idx)) (assoc (.get table (dec (long addrsig-idx))) :offsets [start (pos o)] :link symtab-idx))))
         ;; the groups' headers: sh_link .symtab, sh_info the signature symbol
         _ (doseq [[g gi] groups]
             (.set table (dec (long gi)) (assoc (.get table (dec (long gi))) :link symtab-idx :info (get index g))))

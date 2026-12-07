@@ -2918,3 +2918,56 @@ and `emu.ae` (MapTmp), the light driver, `bin/rv64i`, `bin/rv64i-torture`, `Make
 `test/asm/rv64i/{weak-alias,fp-rm-static-legal,linux-tmp,gp-init,merge-relocs}.s`, `lib/strong-alias.s`, `torture-run-triage.edn`,
 `torture-native-results.edn`, `torture-relax-sample.edn`. No key moves (every path a crop path, RVS20 (a); crt untouched); no gate step
 (RV9).
+
+## As built: RVS63, clang's `.addrsig` (2026-12-07; branch `615-asm-addrsig`, from `mac/asm-rv-1207` `9870988ea` with `rv7-torture` `54c480693` merged; queue 615)
+
+RVS63 (b), the user's decision of 2026-12-07: the object assembler takes clang's `.addrsig` and `.addrsig_sym`, and the torture packs'
+clang side is made again with clang's default flags. Written again from llvm-project 23.1.5 (the corpus tarball's, pinned by
+`test/asm/corpora.edn`): `llvm/lib/MC/MCParser/AsmParser.cpp` (parseDirectiveAddrsig, parseDirectiveAddrsigSym), `MCObjectStreamer.cpp`
+(emitAddrsig, emitAddrsigSym), `ELFObjectWriter.cpp` (executePostLayoutBinding's AddrsigSyms loop, writeObject's section,
+writeAddrsigSection, writeSectionHeaders' sh_link), `include/llvm/BinaryFormat/ELF.h` (SHT_LLVM_ADDRSIG), and lld/ELF's
+`InputFiles.cpp` (the SHF_EXCLUDE rule). No code copied.
+
+**The assembler** (`arbace/asm/obj.ae`, `arbace/asm/elf.ae`; target-independent as MC's, so every ELF arch has it; nothing of
+`arbace/asm/riscv64/obj.ae` was needed): `.addrsig` asks for the table; `.addrsig_sym NAME` makes the symbol (getOrCreateSymbol: not
+registered) and lists it. After the layout each listed symbol, a `.L` one defined in a section replaced by its section's symbol, is
+marked used in a relocation, so it is in `.symtab` (with or without `.addrsig`: a section symbol appears). With `.addrsig`,
+`.llvm_addrsig` (SHT_LLVM_ADDRSIG 0x6fff4c03, SHF_EXCLUDE, alignment 1, sh_link `.symtab`) enters the section table before `.symtab`,
+its bytes after the relocations, unaligned: each listed symbol's index in `.symtab` as ULEB128, duplicates kept, a name never
+registered (index 0) left out. A format with a writer of its own (x86-objs' Mach-O and COFF) refuses both directives as before
+(`unsupported :directive`). An object with neither directive is written as before.
+
+**The views.** `arbace.asm.arm64.objcheck`'s section-type names, which riscv64's verdict shares, had SHT_LLVM_ADDRSIG at 0x6fffff4c;
+ELF.h's is 0x6fff4c03, so llvm-readobj -S's view printed `Unknown (0x6FFF4C03)` and llvm-readelf -S's `0x6fff4c03: <unknown>`; fixed.
+
+**The link.** `arbace/asm/link.ae`'s `ignored?` already drops every SHF_EXCLUDE section, as lld does in any link but `-r`
+(InputFiles.cpp: the section discarded whether or not `--icf` reads it); unchanged. A probe: Arbace's link writes the same ELF from an
+object with and without `.addrsig` (a `.L` symbol's section symbol among the table's), and so does ld.lld 23.1.7, neither keeping the
+section.
+
+**Checks.** Probes byte for byte against the VM's llvm-mc 23.1.7 (a hand oracle; the pinned 23.1.5 is the host's): MC/ELF/addrsig.s
+assembled for riscv64, riscv32, x86-64 and AArch64, and riscv64 and riscv32 files with a COMDAT group, indexes past 127, duplicates,
+`.L` symbols in two sections, a section's name, a symbol named before it is defined, `.addrsig_sym` without `.addrsig` and an empty
+table: every object equal. No file of the object verdicts' corpora has `.addrsig` (MC/RISCV none; MC/ELF is no corpus of Arbace's), so
+no class goes and no row moves: riscv64's object verdict 15,739 of 15,762 applicable lines before (the merge, `dde89139f`) and after,
+the rows identical, the record unchanged under `--record`; amd64's 1,224 of 1,243 and arm64's 2,890 of 2,890 (1,975 stated encodings,
+2,337 texts), each held to its record, every control failing; amd64's `object-check musl` 32 of 32, `synthetic` 8 of 8 (obj-err 3 of 3),
+`mc-x86-obj` 49 of 49, arm64's `object-check` (a64-musl 13 of 13, a64-synthetic 3 of 3 by round trip, obj-err 2 of 2) and
+`mc-aarch64-obj` 110 of 110 (108 by their own words), as recorded.
+
+**The packs** (`bin/rv64i-torture`): clang23's flags without `-fno-addrsig`. The VM's clang is the packs' (Alpine clang 23.1.7, the
+manifests' `:compiler`): made on the VM with the committed flags, the four clang packs had the committed SHA-256s, so the VM made them
+again. The new packs differ from the old by added lines alone: `.addrsig` in every compiled unit (musl 1,339 of 1,351, its 12 assembly
+files without; rtlib 146 of 149, the three `.S` without; torture 1,593 at -O0 and 1,593 at -O2) and 615, 6, 8,337 and 604 `.addrsig_sym`
+lines; the failed compiles are the same 66 a level. `make`'s failure reasons drop the corpus's directory before the 200-character cut
+(before, after it: a reason's length depended on where Go's module cache is; the VM's longer path cut 34 reasons a level shorter than
+the host's, and with the directory out first 11 a level are longer than the host's cut left them); gcc16's manifests keep the host's
+cut until they are made again. `verify`: the eight packs agree with their pins and manifests.
+
+**The records.** `check --record` (whole, 11 minutes on the VM, 1.6 GiB): 9,524 of 9,524 units assembled, 6,278 of 6,332 programs linked,
+the same 54 classed failures, the eight controls failing; the AOT record's rows the same but the 3,070 clang23 ELFs' digests (sizes and
+object counts unchanged), and those moved with the merge, not with `.addrsig`: at rv7-torture's own commit the VM links clang23 -O0's
+20000112-1 to the record's digest, at the merge (`dde89139f`, the old packs) to the new one, its `.eh_frame` CIE's data alignment factor
+-8 where it was -4 (RV9's mechanisms: `rv9-mech`'s CalleeSaveStackSlotSize); the merge with the old packs and this branch with the new
+link all 3,070 clang23 programs to the same bytes. gcc16's 3,208 are unchanged (its packs have no CFI). `run --record`: 6,183 of 6,278
+exit 0, the 95 others in their classes, the record unchanged.
