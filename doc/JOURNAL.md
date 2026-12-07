@@ -20001,8 +20001,7 @@ remote-debugging 41, ordered-dict-c 31, goi-stub-table 31 (an executable rebuild
   The own passes rerun twice (2,227 and the targets): none lost; udlit-suffix-neg.C and missing-header-pr110164.C pass 300 s on
   mac/next's tree as on this one (the host's load; rows kept). `bin/reap --record`, `bin/crops-score --record`, `--judge --strict` and
   `bin/records-check`: 0 problems.
-- Noticed, not mine: mac/next's doc/JOURNAL.md holds merge conflict markers (lines 19033, 19546, 19604: `<<<<<<< HEAD`, `=======`,
-  `>>>>>>> mac/536-py-deferred`) from 9b60ce498's merge; left for the coordinator.
+- Noticed, not mine: mac/next's doc/JOURNAL.md holds merge conflict markers (lines 19033, 19546, 19604: `  `>>>>>>> mac/536-py-deferred`) from 9b60ce498's merge; left for the coordinator.
 
 ## 2026-11-23: queue 546, the user's decisions on 539b's rows; ppxlib's bootstrap on oi begins (the VM)
 
@@ -36297,6 +36296,31 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
 
+## 2026-12-07: RV7, rv64i's synthetic programs (branch rv7-synth)
+
+Built doc/asm/RISCV64-SURVEY.md §7.3's first bullet (the survey's "As built: RV7, the synthetic programs"), mirroring arm64's
+`test/asm/a64i/gen.ae`: `test/asm/rv64i/gen.ae` (seed 0x52563634) writes 19 RV64GC programs, 3,571 cases (I with the W forms,
+branches, jumps, loads and stores; M with division's edges; A in one thread, LR/SC's success and failure paths and every AMO;
+C, the forms the encoder compresses; Zicsr over fflags, frm and fcsr; F and D in RNE and every directed mode with the flags,
+the saturating conversions, fcvt.s.d/fcvt.d.s, fmin/fmax, compares, fclass, sign injection, NaN-boxing), each a self-checking
+program with no libc whose exit status is its verdict. The FP model is exact (BigInteger rationals; tininess after rounding;
+the canonical NaN), judged before every generation by 85 hand-derived answers, the host's IEEE results in RNE only, and a
+bracket of each result in every mode against the exact value; host doubles decide nothing. Alternatives considered: a64i's
+table-driven loops (a data row a case) were left for straight-line cases, which exercise `li`'s expansions and keep each case's
+text readable in the program; tininess before rounding (Arm's) rejected, RISC-V's ISA manual detecting it after.
+
+`test/asm/rv64i/synth_check.ae` proves each program with Arbace's tools alone: RV5's assembler (C on) and RV6's linker build it,
+RV4's decoder reads `.text` back to exactly the instructions RV3's encoder emitted and, printed and assembled under `.option
+exact`, to the same bytes; repr/asm's `:full` round trip holds. All 19 hold. `test/asm/rv64i/synth.bash DIR [--record]
+[--no-build] [--run]` is the entry point (digests in `test/asm/rv64i/synth-digests.edn`); its controls
+(`test/asm/controls-rv64i-synth.txt`: a wrong digest, an altered known answer, a changed register field, foreign forms, and a
+wrong expectation run on rv64i) all fail as they must.
+
+Merged `mac/rv7-core` (5cb572bfd) and `mac/rv7-fp` (9ded09ff8) and ran `--run`: the 10 non-FP programs pass on both routes
+(AOT, the bytes decoded; eval, `bin/rv64i run --forms`), the control exits 5 on both; the 9 FP programs stop at rv64i's `fp.go`
+stubs (`fpTodo`), rv7-fp's arithmetic not yet in rv64i. Proposals RVS58-RVS61 (the gate, the SC's failure code and reservation
+set, a second FP judge, the relaxation differential) wait for the user.
+
 ## 2026-12-07: rv64i's floating point (RV7, branch rv7-fp)
 
 RISC-V's F and D for rv64i, on rv7-core's interface (mac/rv7-core e0c7d2d57: `go/arbace/rv64i/fp.ae`'s stubs, `fpexec.ae` the
@@ -36394,3 +36418,11 @@ The branch was made from mac/asm-rv-1207 df0101ed3. rv7-core's skeleton (e0c7d2d
   - Adding renameat2 to the shared table: RVS54.
 - **Proposals.** RVS54-RVS57 are in the section: renameat2 in the shared table, the auxiliary vector's choices, the layer in the
   gate, and the wanted outputs' provenance.
+
+## 2026-12-07: RV7's synthetic programs on rv64i with its floating point (branch rv7-synth)
+
+After `mac/rv7-fp` (f0c7822f0) wrote rv64i's `fp.ae` and `mac/rv7-core` (fbff432ee) its check, both merged into rv7-synth:
+`test/asm/rv64i/synth.bash .tmp/synth --run` passes whole: the 19 synthetic programs on both routes (AOT, the executable's bytes
+decoded; eval, the forms lowered), 38 runs, 3,571 cases a route, none failing; the wrong-expectation control exits 5 on both.
+rv64i's floating point and the generator's exact model, written apart, agree on all 1,722 FP cases (results, boxing, flags, five
+rounding modes). The earlier entry's FP stops were rv64i's stubs, not faults. No rv64i fault to report.

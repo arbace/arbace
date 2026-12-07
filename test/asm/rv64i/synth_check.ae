@@ -1,0 +1,124 @@
+(ns asm.rv64i-check
+  "The synthetic programs' static proofs (RV7; doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the synthetic programs\"), what can
+  be proved before rv64i runs them, with Arbace's own tools alone:
+  - build: each program assembled by RV5's object assembler (arbace.asm.riscv64.obj, llvm-mc's options -triple=riscv64
+    -mattr=+m,+a,+f,+d,+c: C on, no linker relaxation) and linked by RV6's static linker (arbace.asm.riscv64.link) into
+    NAME (an ELF64 executable, entry _start);
+  - decode: the executable's .text decoded by RV4's decoder (arbace.asm.riscv64.decode) instruction after instruction, none
+    undecodable; (1) the decoded sequence equal to the instructions RV3's encoder emitted for the source (the same MCInst
+    names, sizes and the bits no fixup sets), so the bytes hold the instructions the program states, compressed where the
+    encoder compressed them; (2) each decoded instruction printed by RV4's printer (-M no-aliases) and assembled again under
+    `.option exact` to the same bytes; (3) synth-c's header names the compressed instructions it must hold, each present;
+  - forms: the program's text read into assembly forms in mode :full (arbace.repr.asm), the .ae read back, printed back byte
+    for byte, the canonical print read again to the same forms (repr/asm's round trip, check-one: ok).
+  The controls must fail: an executable with one instruction's register field changed held to its source (decode), and one
+  program's forms printed against another's text (forms)."
+  (:require [arbace.repr.asm :as asm]
+            [arbace.repr.asm.riscv64.enc :as enc]
+            [arbace.asm.riscv64.obj :as obj]
+            [arbace.asm.riscv64.link :as link]
+            [arbace.asm.riscv64.decode :as d]
+            [arbace.asm.riscv64.print :as p]
+            [arbace.asm.elf :as elf]
+            [arbace.string :as str]))
+
+(def mattr ["+m" "+a" "+f" "+d" "+c"])
+(def mc-options "-triple=riscv64 -mattr=+m,+a,+f,+d,+c")
+(def dialect {:arch :riscv64 :syntax :gnu})
+
+(defn- write-bytes [^String path ^bytes bs]
+  (java.nio.file.Files/write (.toPath (java.io.File. path)) bs ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
+
+(defn build
+  "SRC assembled and linked into EXE (and EXE.o): nil, or the failure's text."
+  [^String src ^String exe]
+  (let [r (obj/assemble-file src (obj/options-of mc-options))]
+    (if-not (:bytes r)
+      (str "assemble: " (if (:errors r) (str/join "; " (take 3 (map pr-str (:errors r)))) (pr-str r)))
+      (do (write-bytes (str exe ".o") (:bytes r))
+          (let [l (link/link [[(str exe ".o") (:bytes r)]] {})]
+            (if (:bytes l) (do (write-bytes exe (:bytes l)) nil) (str "link: " (pr-str (dissoc l :bytes)))))))))
+
+(defn- text-bytes [^String exe]
+  (let [o (elf/read-file exe) s (first (filter #(= ".text" (:name %)) (:sections o)))]
+    (vec (:data s))))
+
+(defn- emitted
+  "The instructions RV3's encoder emits for the source, in order: [{:insn :size :word :known}]."
+  [^String src]
+  (let [items (asm/read-items src dialect)
+        st (enc/initial-state true nil mattr)]
+    (vec (mapcat (fn [[i r]] (if (:error r) (throw (ex-info (str "the encoder refuses item " i ": " (:error r)) {})) (:emitted r)))
+                 (enc/assemble-items st items {} src)))))
+
+(defn- mask-n ^long [^long n] (if (>= n 8) -1 (dec (bit-shift-left 1 (* 8 n)))))
+
+(defn decode-faults
+  "The decode proofs of the executable EXE of the source text SRC: [] when they hold, else their faults (at most 10)."
+  [^String src bs]
+  (let [t (d/table) fs (d/features t 64 mattr nil)
+        dec (d/decode-all t fs bs)
+        em (emitted src)
+        st (enc/option (enc/initial-state true nil mattr) "exact")
+        f1 (for [e dec :when (:fail e)] [:undecodable (:off e)])
+        f2 (if (not= (count dec) (count em))
+             [[:count :decoded (count dec) :emitted (count em)]]
+             (for [[e m] (map vector dec em)
+                   :let [k (bit-and (long (:known m)) (mask-n (:size m)))]
+                   :when (or (not= (:inst e) (:insn m)) (not= (long (:size e)) (long (:size m)))
+                             (not= (bit-and (long (:word e)) k) (bit-and (long (:word m)) k)))]
+               [:emitted (:off e) (:inst e) (format "%08x" (:word e)) :want (:insn m) (format "%08x" (:word m))]))
+        f3 (for [e dec :when (not (:fail e))
+                 :let [txt (binding [p/*opts* {:aliases false}] (p/print-inst t fs e))
+                       r (try (enc/assemble st (ffirst (asm/read-items txt dialect))) (catch Throwable x [{:error (str x)}]))]
+                 :when (not (and (= 1 (count r)) (= (long (:word (first r))) (long (:word e))) (= (long (:size (first r))) (long (:size e)))))]
+             [:reassembled (:off e) txt (format "%08x" (:word e)) (pr-str (map #(dissoc % :mc :st) r))])
+        req (some #(second (re-find #"(?m)^# compressed: (.*)$" %)) [src])
+        f4 (when req (for [n (str/split req #" ") :when (not (some #(= n (:inst %)) dec))] [:not-compressed n]))]
+    (vec (take 10 (concat f1 f2 f3 f4)))))
+
+(defn forms-status [^String path ^String ae] (first (asm/check-one path ae dialect)))
+
+(defn- corrupt
+  "The bytes with the rd field of the first 32-bit instruction after the entry's first eight changed (a control)."
+  [bs]
+  (let [t (d/table) fs (d/features t 64 mattr nil)
+        e (nth (filter #(= 4 (:size %)) (d/decode-all t fs bs)) 8)
+        off (:off e)
+        b1 (bit-and (long (nth bs (+ off 1))) 0xff)]
+    (assoc bs (+ off 1) (unchecked-byte (bit-xor b1 0x01)))))
+
+(defn -main
+  "check DIR LIST: each program of LIST (NAME a line) built in DIR and proved; controls DIR A B: the controls on two built
+  programs. Prints a line a program; exits 1 on a fault."
+  [verb dir & args]
+  (case verb
+    "check"
+    (let [names (remove str/blank? (str/split-lines (slurp (first args))))
+          bad (atom 0)]
+      (doseq [n names]
+        (let [src (str dir "/" n ".s") exe (str dir "/" n)
+              b (build src exe)]
+          (if b
+            (do (swap! bad inc) (println (str "FAIL: rv64i synth: " n ": " b)))
+            (let [text (slurp src)
+                  bs (text-bytes exe)
+                  df (try (decode-faults text bs) (catch Throwable x [[:crash (str x)]]))
+                  fm (forms-status src (str dir "/" n ".ae"))]
+              (if (and (empty? df) (= fm "ok"))
+                (println (str "rv64i synth: " n ": built (" (count bs) " bytes of .text), decoded to the emitted instructions and back, forms ok"))
+                (do (swap! bad inc)
+                    (println (str "FAIL: rv64i synth: " n ": forms " fm (when (seq df) (str ", decode: " (pr-str df)))))))))))
+      (if (pos? @bad)
+        (do (println (str "FAIL: rv64i synth: " @bad " of " (count names) " programs")) (System/exit 1))
+        (println (str "rv64i synth: " (count names) " programs built, decoded and read as forms"))))
+    "controls"
+    (let [[a b] args
+          src (slurp (str dir "/" a ".s"))
+          df (decode-faults src (corrupt (text-bytes (str dir "/" a))))
+          fc (asm/control (str dir "/" a ".ae") (str dir "/" b ".s"))
+          ok1 (seq df) ok2 (= fc "differs")]
+      (println (str "rv64i synth control: " a " with one register field changed: " (if ok1 (str "fails, as it must " (pr-str (first df))) "PASSES")))
+      (println (str "rv64i synth control: " a "'s forms against " b "'s text: " (if ok2 "differ, as they must" "the same")))
+      (when-not (and ok1 ok2) (System/exit 1))))
+  (shutdown-agents))
