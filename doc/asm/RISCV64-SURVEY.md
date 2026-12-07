@@ -1443,7 +1443,7 @@ at `e0c7d2d57` (the skeleton) and `5cb572bfd` (both routes running).
   assembler and linker through `bin/rv64i eval-build`): seven written by `fpref -asm GROUP` (one in twelve of the vectors and each
   loop's last few, a loop an operation and static mode plus a DYN loop whose frm comes from the vector; fflags cleared before and
   read after each instruction): `fp-arith-s`, `fp-arith-d`, `fp-fma-s`, `fp-fma-d`, `fp-cmp` (fmin, fmax, the compares, fclass,
-  the sign injections, the moves), `fp-cvt-int`, `fp-cvt-fp` (5,903 vectors in 210 loops, 575 KB); four by hand: `fp-csr` (fflags
+  the sign injections, the moves), `fp-cvt-int`, `fp-cvt-fp` (5,896 vectors in 238 loops, 566 KB); four by hand: `fp-csr` (fflags
   accrued and swapped, frm, fcsr's view, fsrmi and fsflagsi, csrs and csrc on fflags, DYN against a static rm, feq quiet and flt
   and fle signalling, fcsr's reserved bits reading zero), `fp-box` (flw and fmv.w.x boxing, fsw and fmv.x.w taking the low half,
   an unboxed operand as the canonical NaN through fadd.s, fclass.s, fsgnjn.s, fcvt.d.s, fmin.s, feq.s, fld and fsd), and the two
@@ -1464,6 +1464,6 @@ at `e0c7d2d57` (the skeleton) and `5cb572bfd` (both routes running).
 - **RVS52 Speed.** (a) as built: math/big for every operation (about 1.3 µs); (b) a soft-float fast path on uint64 significands
   for normal operands at RNE, math/big for the rest, the self-check over both. *Recommended: (a)* until RV8 measures Go programs
   FP-bound on rv64i.
-- **RVS53 The generated programs.** (a) as built: committed (575 KB), fp-check requiring them equal to what fpref writes now; (b)
+- **RVS53 The generated programs.** (a) as built: committed (566 KB), fp-check requiring them equal to what fpref writes now; (b)
   written into `.tmp/` at check time. *Recommended: (a)*: the programs are readable inputs of rv64i's check and of RV8's coverage,
   and their equality check keeps them in step with the reference.
