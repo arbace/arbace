@@ -3800,6 +3800,27 @@
       [:differs w :drop]
       r)))
 
+;; queue 600h (slice 32): an instance-judged callee against the record's bodies of its def, its own instance's first
+(defn- sig-texts
+  "The types of BODY's locals 0 to N (the return's and the arguments'), each by its printed text where it has one (`(ty TEXT ..)`)"
+  [body n]
+  (mapv #(let [t (:ty %)] (if (and (seq? t) (string? (second t))) (second t) t)) (take (inc n) (:locals body))))
+
+(defn judge-at-instance
+  "queue 600h (slice 32): an instance-judged callee's BODY (ours, at its instance) against RS, the record's bodies of its def:
+  [RESULT HIT?], RESULT the first equal body's pack-compare, else the difference from the record's body at the callee's own
+  instance, the one whose return and arguments (locals 0 to its :args) print as ours, else (none does) the first body's. The
+  record's bodies are tried in that order, so that a refusal names its own instance's difference: std's two driftsort_main, char's
+  (`<[char]>::sort`'s) and String's (`sort_by`'s), had the char instance's refusal reported against the String one's body, `local
+  1: &mut [char] against &mut [String]`, which hid the difference from its own (`use against use-noretag`). Which body is equal
+  does not change: every body is still tried"
+  [body rs]
+  (let [own? (fn [r] (let [n (or (:args r) 0)] (= (sig-texts body n) (sig-texts r n))))
+        ks (for [r (concat (filter own? rs) (remove own? rs))]
+             (try (pack-compare body r) (catch Throwable x [:differs (str "the compare: " (.getMessage x))])))
+        hit (first (filter (comp pack-equal? first) ks))]
+    [(or hit (first ks)) (some? hit)]))
+
 (defn- why
   "queue 474: a refusal's reason, its message, else (an exception without one: std::panicking::catch_unwind's root was kept
   with `()`) its class and first frame (queue 479: RF_WHY_TRACE=1 prints its first 40 frames to stderr, the batch's log)"
@@ -4027,13 +4048,11 @@
                               (swap! lines conj (str "inline-always " def " (no record's instance: rustc's local copy inlined by LLVM's"
                                                      " -O0 AlwaysInliner; entered unjudged, its callers judged with it)")))
                           _ (when (and (= :instance (:judge e)) (seq seen) (seq (get rec-by-path def)))
-                              (let [rs (get rec-by-path def)
-                                    ks (for [r rs] (try (pack-compare (:body inst) r) (catch Throwable x [:differs (str "the compare: " (.getMessage x))])))
-                                    hit (first (filter (comp pack-equal? first) ks))
+                              (let [[k hit?] (judge-at-instance (:body inst) (get rec-by-path def))
                                     crate (first (str/split (str def) #"::"))]
-                                (swap! lines conj (str "pack-compare-" crate "-callee " (name (first (or hit (first ks)))) " " def
-                                                       (when-let [w (second (or hit (first ks)))] (str " (" w ")"))))
-                                (when-not hit (throw (ex-info (str def " differs from the record's instance: " (second (first ks))) {})))))
+                                (swap! lines conj (str "pack-compare-" crate "-callee " (name (first k)) " " def
+                                                       (when-let [w (second k)] (str " (" w ")"))))
+                                (when-not hit? (throw (ex-info (str def " differs from the record's instance: " (second k)) {})))))
                           rec-has? (fn [cd] (or (contains? rec-defs (mono/print-path cd)) (contains? rec-by-path cd)))
                           ;; queue 498: a call of a crate-private `precondition_check` (assert_unsafe_precondition!'s, inside
                           ;; ptr::read, ptr::write, <*mut T>::add) that no export has a body of and the record has none of
