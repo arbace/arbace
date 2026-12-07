@@ -1983,6 +1983,24 @@ riscv64 executable equal to the one the amd64-hosted linker wrote, and then run 
 
 **Faults of rv64i found: none by this check.** Observations for rv7: the `--stats` line counts instructions, no memory; nothing was refused.
 
+### On the arm64 host (queue 610, 2026-12-07; branch `610-rv64i-arm64`, from `mac/asm-rv-1207` `45646a0d9`)
+
+Every check of rv64i run on an arm64 host (Alpine aarch64, TamaGo's go1.27.1 at `/root/tamago-go`, its src/ and test/ at their pins),
+none with `--record`: rv64i's verdicts and records do not depend on the host. `check` 36 of 36 with the 21 controls and the 204
+executed instructions of `known.edn`; `synth` the 19 digests and 40 runs; `fp-check` the 122,016 vectors' digest; `linux-check`;
+`decode-check` 77,191 words, 0 differ; `goroot-check` 1,144 of 1,179 pass, the record's classes row for row; `go-check` rv64i's side
+10 of 10, `--tools` 42 of 42 byte for byte the amd64 wants, the riscv64 tools' digests the pinned ones. Three faults of the harness,
+none of rv64i's, fixed on the branch:
+- `go-check`'s native side was linux/amd64 executables whatever the host (Exec format error, every native run failing): it runs only
+  on an amd64 host now (a64i's go-check needs an arm64 one likewise); elsewhere rv64i's side alone, judged by the amd64-recorded wants,
+  and `--record` and `--native-only` are refused there.
+- runindir's `go build` stamped the checkout's commit into the six runindir programs (`vcs.revision`, `vcs.time`, `vcs.modified`:
+  their copy of the directory is inside the checkout's git tree), so `built.sha256` held at no commit but the recording one, on any
+  host (the copy of the checkout at another path above had the same commit): `-buildvcs=false` (the driver's temporary directory is
+  in no repository). The pin's six runindir lines are recorded again on the main host (`--build-only --record`).
+- `one.bash` took an amd64 run that cannot execute (status 126) as the reference of a run meeting no standard: off an amd64 host there
+  is no amd64 reference (`differs`, "no amd64 reference on this host"), and a whole run's `--record` is refused there.
+
 ### Proposed (RV8)
 
 - **RVS66 The reference with no riscv64 CPU.** (a) the test's own standard, then gc's amd64 run of the same program (as built); (b) a

@@ -36504,3 +36504,29 @@ copied). Survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's IFUNC".
   walks `__rela_iplt_start..__rela_iplt_end` itself. Considered: an rv64i loader option (rejected: no kernel does it).
 - Open: RVS74 (the `.relro_padding` rule for amd64 and arm64; recommended (a)), RVS75 (IFUNC on amd64 and arm64; recommended (b), a
   refusal there). Nothing refused.
+
+## 2026-12-07: rv64i's records on an arm64 host (queue 610, branch 610-rv64i-arm64 from mac/asm-rv-1207 45646a0d9)
+
+Every check of rv64i at 45646a0d9 run on the arm64 VM (Alpine aarch64; TamaGo's go1.27.1 at `/root/tamago-go`, its src/ and test/
+at the pins of seed/goroot.sha256 and seed/goroot-test.sha256; stage 0 of seed 3c48859d as the tools' host), none with `--record`, to
+learn whether rv64i's verdicts and records (all made on the amd64 host) depend on the host. They do not: `bin/rv64i check` 36 of 36,
+the 21 controls, the 204 executed instructions of known.edn; `synth` the 19 digests of synth-digests.edn, 40 runs; `fp-check` the
+122,016 vectors of results.edn; `linux-check`; `decode-check` 77,191 words, 0 differ; `goroot-check` (3 jobs, about a minute) 1,144 of
+1,179 pass with the record's class on every row (nosplit.go's detail "(differs)" where the record has "(skip)": its amd64 reference
+timed out on the host, cannot run here); `go-check` rv64i's side 10 of 10 and `--tools` 42 of 42 byte for byte the wants, the
+riscv64 tools' digests the pinned ones. Three faults of the harness, none of rv64i's or emu's:
+- `bin/lib/rv64i/go-check.bash` built and ran the native side as linux/amd64 executables on any host (on arm64 every native run
+  "Exec format error", the check failing while rv64i's side was as wanted). Fixed as a64i's go-check does for its own host: the native
+  side only on an amd64 host; elsewhere rv64i's side alone against the amd64-recorded wants, `--record` and `--native-only` refused.
+- `test/asm/rv64i-goroot/one.bash`'s runindir `go build` stamped the checkout's commit (`vcs.revision`, `vcs.time`, `vcs.modified`)
+  into the six runindir programs, their module copy being inside the checkout's git tree: `built.sha256` (recorded before c69939a10)
+  failed `--build-only --verify` at 45646a0d9 on exactly those six lines, as it would on amd64 at any later commit (RV8's check with a
+  copy of the checkout at another path kept the commit). Fixed by `-buildvcs=false` (cmd/internal/testdir builds in a temporary
+  directory, in no repository); the 1,168 other digests were already the VM's. The six lines need `bin/rv64i goroot-check --build-only
+  --record` on the main host (one.bash's change also moves the built programs' key); the VM's digests are the expected ones.
+- one.bash took the amd64 run, which cannot execute off amd64 (status 126), as the reference of a run meeting no standard: now no
+  reference there (`differs`, "no amd64 reference on this host"), and test/asm/rv64i-goroot/check.bash refuses a whole run's `--record`
+  off an amd64 host. Considered: building the reference for the host's own architecture (rejected: its output may be arch-dependent,
+  and the record's `:gc-amd64` rows are amd64's).
+Checks on the branch (arm64): `go-check` 10 of 10, `--tools` 3 of 3 (42 runs), `goroot-check` ok with the same numbers; three tests in
+the queue report (each fails at 45646a0d9 and passes on the branch). Survey: doc/asm/RISCV64-SURVEY.md, "On the arm64 host".
