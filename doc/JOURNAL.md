@@ -36505,3 +36505,8 @@ doc/asm/AMD64-SURVEY.md "As built: AX10"):
   not Arbace's assembler's: eval only); writing the relaxation differential on the programs as written (they use `jal`: nothing to relax,
   the first try's sizes were equal); a `:status`-to-`:kind` copy in the encode classes file (replaced by the reader's fallback). Proposals
   RVS78-RVS81 (the synthetic step's length, the torture step's tier, the relaxed eval, the oracle-tier steps).
+- Later the same session: RV8's `test/asm/rv64i-goroot/built.sha256` held 6 `runindir` programs with the checkout's commit stamped in
+  (go build's VCS stamping: their copies are built inside the checkout's git tree); `one.bash` builds them with `-buildvcs=false`, the pin
+  re-recorded (those 6 digests changed alone), the 6 run again on rv64i and passed. After merging `mac/rv7-torture`, the whole object
+  verdict, `rv64i check` and `goroot-check` were run again and hold. Scores recorded (`test/crops/scores.edn`): riscv64 assembly 98.6%
+  completeness (99.4% without by design), maturity 100.0%, independence 100.0%.

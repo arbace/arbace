@@ -2100,13 +2100,24 @@ and the audit's crop rules (RVS20 (a)); `test/gate/gate-key-crops-test.bash` pas
 41 s, go-encode-check 54 s, decode-check 165 s (1.4 GiB), lld-check 97 s; `rv64i check` 81 s (1.1 GiB, the driver built cold),
 `fp-check --no-programs` 26 s, `linux-check` 52 s (the controls at 5 s), `fp-check` whole 89 s; `synth --run` 11 min 15 s (1.3 GiB:
 proofs, the relaxed builds and 80 runs), `go-check` 3 min 17 s (with the two `nodeliver` controls at 60 s each), `go-check --tools`
-11 min 0 s (1.5 GiB). Quiet, rv56-close measured the first essential step's checks at 77 s together. **Two essential steps are over
+11 min 0 s (1.5 GiB), `go-check --tools --native-only` 68 s and `goroot-check --build-only --verify` 47 s (cached builds). Quiet,
+rv56-close measured the first essential step's checks at 77 s together (here 273 s under the load). **Two essential steps are over
 GTS215's 120 s even quiet**: `rv64i-synth-essential` (RVS58 (a) estimated 4 minutes; the differential adds the relaxed builds) and,
 under load, `rv64i-go-essential`; RVS78 below.
 
 **Records run and held** (none re-recorded but those named): roundtrip, encode-check, relax-check, go-encode-check, decode-check and
 lld-check hold their records; `rv64i check --record` (known.edn unchanged, the route rows new), `fp-check --record` (`:met` added), `synth
---run --record` (digests unchanged, the rows new), `go-check --record-results` and `--tools --record-results` (the rows new).
+--run --record` (digests unchanged, the rows new), `go-check --record-results` and `--tools --record-results` (the rows new). After the
+torture packs' merge (their `obj.ae` change: the FP registers' ABI names and `.base64`): the whole object verdict holds (20 min 7 s under
+the load, 2.0 GiB; 15,706 met, 102 n/a with `:big-endian`), `rv64i check` holds (73 s), `goroot-check --jobs 4` holds (11 min 4 s, 0.5
+GiB). `go-check --tools --native-only` 68 s.
+
+**A fault of RV8's pin, fixed**: `goroot-check --build-only --verify` failed here on 6 programs, all `runindir` (fixedbugs issue11656,
+issue15609, issue29612, issue44732, issue46653, issue68526): `go build` in a module stamps the version control state of the directory it
+builds in, and the copy of the test's directory lives in the work directory inside the checkout's git tree, so each binary held the
+checkout's commit and `vcs.modified` (`go version -m`: `vcs.revision=fe6bb6b5e...`), the pin then rv8-go's commit's. `one.bash` builds them
+with `-buildvcs=false` now; `built.sha256` re-recorded (`--build-only --record`: those 6 digests changed, the 1,168 others equal), the 6
+run again on rv64i (pass), `--verify` holds.
 
 ### Proposed (RV9)
 
