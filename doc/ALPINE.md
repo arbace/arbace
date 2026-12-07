@@ -17,10 +17,10 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bison bubblewrap \
-  busybox-binsh cabal cargo chez-scheme chibi-scheme chrony clang clojure cloud-init coreutils cpio \
-  cups-dev dhcpcd diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils \
-  flex fontconfig-dev gcc-cross-embedded gdb github-cli go grep grub-efi happy hdparm htop hyperfine \
+apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bison bubblewrap cabal \
+  cargo chez-scheme chibi-scheme chrony clang clojure cloud-init coreutils cpio cups-dev dhcpcd \
+  diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
+  fontconfig-dev gcc-cross-embedded gdb github-cli go grep grub-efi happy hdparm htop hyperfine \
   icu-data-en ifupdown-ng joker linux-virt lld23=23.1.5-r0 llvm23 llvm23-test-utils maven mkinitfs \
   mosh mount newlib nodejs nvme-cli ocaml5-compiler-libs openjdk25-jdk openssh \
   openssh-client-default openssh-server-pam perf pigz procps proot py3-pip qemu-aarch64 \
@@ -39,9 +39,10 @@ packages installed since without a place on it, chibi-scheme (Scheme's oracle ti
 lld23 at 23.1.5-r0 and llvm23 with llvm23-test-utils (the LLVM, C++ and assembly crops' oracle tiers, below), nodejs,
 wabt and wasmtime (WebAssembly's oracle tier, doc/wasm/WASM-SURVEY.md), and loses openjdk25-src, no longer installed.
 Without openjdk25-src's dependencies the line's closure no longer holds a provider of six names that have several
-(`/bin/sh`, `icu-data`, `ifupdown-any`, `initramfs-generator`, `java-jdk`, `openssh-client`), so the line names the
-installed ones, busybox-binsh, icu-data-en, ifupdown-ng, mkinitfs, openjdk25-jdk and openssh-client-default, by the
-rule `check` holds (below); `apk add` of the six only puts them in world, all six being installed. The line holds 84.
+(`/bin/sh`, `icu-data`, `ifupdown-any`, `initramfs-generator`, `java-jdk`, `openssh-client`), so the user put the
+installed ones in world (`apk add busybox-binsh icu-data-en ifupdown-ng mkinitfs openjdk25-jdk openssh-client-default`, all six
+installed already, by the rule `check` holds, below). busybox-binsh is then implied by the line's other names, so the line names
+the five others and holds 83; `check` confirms it (world 103 entries, the closure with `install_if` the 661 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
