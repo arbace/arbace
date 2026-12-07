@@ -3297,6 +3297,231 @@ generation, lld-check 951 of 951, object-verdict 15,739 of 15,739 applicable (11
 asm-riscv64: completeness 98.71% to 98.91% (meant 99.50% to 99.63%); read 17,908 / 0 / 0 (4 `:na`), print 11,093 / 233 / 0 (1
 `:na`; the 233 RVS107's), AOT's design 136 to 121 (`:mc-dump` 15 `:na`); maturity and independence 100%.
 
+## As built: RV9+, the print level (2026-12-07; branch rv100-print, from mac/asm-rv-1207 6e06df77f, mac/asm-rv-1207 bc5f795f3 merged)
+
+RVS107 (a): the print level from the forms, and the print cell's 233 `:fixup`, `:insn` and `:reloc-text` cases judged by it on the
+same case (C's CR1 (a), by case). No LLVM tool at check time.
+
+**The level** (`arbace.asm.riscv64.print-check`; `bin/repr-asm --arch riscv64 print-check [--record]`). Its cases are decode-check
+enc's: each stated encoding of MC/RISCV, one per run that states it, id `LINE/RUN` within its file (the same pairing, and the same
+fallback to an llvm-objdump run's text of the block). For each case:
+1. the run's CHECK text (its `-SAME` pieces joined) is read into forms (repr/asm's reader, one instruction or `.insn`);
+2. the forms are printed back under the run's options (`-M no-aliases`, `-M numeric`, `-M emit-x8-as-fp`: the printer's new
+   `*reg-names*`; `--print-imm-hex`: llvm-objdump's default) and must equal the text, or hold it as FileCheck finds it;
+3. the printed line is read again to the same forms and assembled by Arbace's encoder under the run's state at that line
+   (`.option` and `.set` directives folded in order), and the encoding must be the stated bytes. A fixup byte (`0x23'A'`, `0bAAAA0101`,
+   `A`) is known only in its set bits.
+A text that stands for part of a line (`th.lwia`, `.insn cl 0, 2, a0, 13`, `, %qc.access(extern1)`) is judged through the statement
+its place pairs it with: the statement's forms are printed, the pieces are found in the line in order, and the line is read again and
+assembled. A run that states no text but states the fixup after the encoding (`fixup A - offset: 0, value: %lo(val), kind: ...`,
+Relocations/bigendian-fixups) is judged by that value, found in the statement's printed line. A directive's echoed line, or a part
+of one, is not taken as an instruction's text.
+
+So a fixup's spelling (`%hi(2)`, `%pcrel_lo(.Lpcrel_hi0)`), a relocation specifier (`%qc.access(extern1)`) and a `.insn` form (`.insn
+0x4, 19`, `.insn qc.eai 31, 2, 0, a0, 16711935`) pass only when the forms carry them as the source states them and the printed text
+assembles to the stated bytes. The printer prints a raw `.insn LEN, VALUE`'s length as `0xN`, as RISCVInstrInfo.td's AsmString
+does.
+
+**The encoder's gaps it found**, filled from LLVM 23.1.5 (enc.ae, obj.ae):
+- PseudoQCAccess* (expandPseudoQCAccess): the load or store, and with +relax the R_RISCV_QC_ACCESS_16/32 after R_RISCV_VENDOR
+  QUALCOMM and before R_RISCV_RELAX, never resolved;
+- Xqci's `.insn` formats (DirectiveInsnQC_EAI, EI, EI_Mem, EB, EJ, ES);
+- CVrr's complex operand: its match class, then its sub-operands bound base and offset;
+- parseXSfmmVType (`e8, w1`, encodeXSfmmVType) and parseSMTVType (`i4`, `i8`);
+- TH_L*D's overlap check, on the table's operand names;
+- a compress pattern's tied output read through its input (QC_MVEQI to QC_C_MVEQZ).
+The records that hold the encoder still hold after them: encode-check 5,103 of 5,103 and reject 3,740 of 3,744, lld-check's record.
+Object-verdict's files that did not assemble before (corev XCVmem, insn_xqci, the THead mempairs, xsfmm, xqci-access-pseudos,
+xsmtvdotii) now meet their 218 CHECK lines, re-recorded by its `--record`.
+
+**Results.** Print level: 10,519 of 10,520 cases met. The one left is rv32p-valid:376, `:no-text`, `:na` under R1 (RVS103 (a)): no
+run states its text. decode-check enc's record now names each unmet case by class (`:unmet {CLASS ["LINE/RUN" ...]}`). Its 233
+cases of the classes marked `:elsewhere` (`:fixup` 111, `:insn` 107, `:reloc-text` 15) all pass at the print level on the same case.
+
+**Counting: both counted, with CR1.**
+- The print level is a counted source of `[:asm-riscv64 :print]`, as arm64's and amd64's print cells count theirs (the encode
+  check's print level).
+- decode-check enc stays counted, as RVS107 (a) keeps the decoder's cases.
+- Its `:elsewhere` cases pass by the print level's verdict (`test/reap/main.ae`'s `:own-elsewhere-cases`,
+  `own-elsewhere-case-pick`). This follows C's dg record, which is both a counted source and CR1's record.
+Why not the decoder beside (option (c), amd64's `rt`): the decision keeps the decoder counted. Why not the print level beside
+alone: then no source of the cell would read a text from its forms, unlike the two other assembly rows. The decoder's classes keep
+their reasons; a case passes only where the other record states the file's same number of cases and leaves the id unmet in no class
+(else a problem). Self-test: crops.score's `elsewhere-1207-tests`, with five controls (the other record fails the case, an unmarked
+class, a file stating another count, an entry whose ids do not make its count, a file the other record lacks).
+
+**Controls** (test/asm/controls-print-riscv64.txt, each must fail and does):
+- tampers of a printed line: `%hi` to `%lo` (rvi-valid), a fixup's statement (bigendian-fixups), a `.insn`'s register, a
+  `%qc.access` line;
+- a tampered CHECK text;
+- crossed references: a fixup case and a `.insn` case held to another case's bytes, and a `.insn` case given another case's text.
+
+**Scores.** Records were rewritten by their own checks: print-check and decode-check enc `--record`, object-verdict `--record`
+(15,739 to 15,957 of 15,957 applicable), `bin/reap --record`, `bin/crops-score --record`. Then `bin/crops-score --judge --strict`
+gave 0 problems, and `--self-test` passed with `elsewhere-1207-tests`.
+- The print cell went from 11,093 / 233 / 0 (1 `:na`) to 21,845 / 0 / 0 (2 `:na`, the one case in each source): 100%.
+- AOT went from 29,275 to 29,493 passes.
+- asm-riscv64's completeness went from 98.91% to 99.43% (meant 99.63%); maturity and independence stay 100%.
+
+### Proposed (RVS126-RVS129)
+
+- **RVS126 The print level's role.** The decision's text says "beside"; the brief said to follow the other rows.
+  - (a) Keep it counted beside the decoder, with CR1 by case, as built. Recommended: it is how arm64 and amd64 count print.
+  - (b) Make it `:role :beside`. The cell's score is the same today, since every one of its cases passes but the `:na` one.
+- **RVS127 amd64's and arm64's print levels by case.** Their print levels count lines without case ids. CR1 by case would let
+  amd64's `decode-check rt` (beside) carry the same rule if it is ever counted.
+  - (a) Leave them (recommended: no non-pass there needs it).
+  - (b) Add `:unmet` ids to their records.
+- **RVS128 The print level in the gate.** It takes about 4 minutes, light.
+  - (a) Add it to the `:full` tier beside decode-check (recommended).
+  - (b) Nightly by rotation.
+- **RVS129 The encoder's vendor gaps found by the print level** are built here (above). They move object-verdict's numbers in the AOT
+  cell: 218 more CHECK lines met.
+  - (a) Keep them on this branch (recommended).
+  - (b) Split them into their own branch before the merge.
+
+## As built: RVS122, the error tests' text lines (2026-12-07; branch rv100-readprint, from mac/asm-rv-1207 bc5f795f3)
+
+RVS122 (a) and RVS123 (a), the user's decisions of 2026-12-07. Every CHECK line of a prefix only `not llvm-mc` runs check is judged
+now, not only those that state `error:`: 718 lines (rvv/invalid.s 335, the aliases tests 126, zvvfmm 49, zvlsseg 46, 34 other
+files), the notes, the warnings, the echoed statements, the carets and the fatal `LLVM ERROR:` lines; the encode check's reject level
+3,740 to 4,458 of 4,462, the four others `:unchecked-prefix` (`:na`, R1). All 718 pass; none is classed.
+
+**The stream** (arbace.repr.asm.riscv64.encheck's `stream`, `chain`): what llvm-mc writes to FileCheck for the run: first the
+-target-abi lines (enc/target-abi-messages: RISCVAsmParser's hard-float checks and RISCVABI::computeTargetABI, llvm-project 23.1.5,
+lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.cpp; with no ABI kept, RISCVFeatures::parseFeatureBits's dependency check, E erasing I
+as updateImplication does), a fatal one (`LLVM ERROR: ILP32E cannot be used with the D ISA extension`, `'zcmt' is incompatible with
+rv64y base`) ending it; then each diagnostic in source order, error, its notes and the directives' warnings, `<stdin>:L:1: KIND:
+MSG`, the statement echoed and a caret. The run's lines are read in file order as FileCheck reads them: a plain line found after
+the previous match, `-NEXT` on the next line, `-SAME` on its line, `-EMPTY` an empty next line, `{{^}}` and `{{$}}` a line's ends
+(multiline), a line naming its line (`[[@LINE+N]]`, `<stdin>:L:`) searched with its number and its column taken as any (the encoder
+gives no columns), found or not setting the position at its diagnostic. An error line found passes as before; a text line passes
+only when found.
+
+**What the lines found in the encoder:** `.option` with an unknown name warns (parseDirectiveOption's last case: `enc/*warnings*`,
+collected by the check, no change for other callers); `v0.t` where Zvvfmm wants `v0.scale` is "expected '.scale' suffix"
+(parseVScaleReg); the near misses' notes in the matcher table's order, the operand classes ordered by their records' names
+(ClassInfo::operator<'s ValueName, `anonymous_NNN`) and not their Name: `li`'s ADDI alias (SImm12LO) before PseudoLI (ImmXLenLI),
+as LLVM's table has them; the matcher order moved for `li` alone (3,209 mnemonics compared before and after), the encodings,
+decodings, relaxation, links and runs unchanged.
+
+**Controls** (test/asm/controls-encode-riscv64.txt; a control may now give a text line another's text): `text-note-order`
+(rv32i-aliases-invalid's second note given the first's, which its match already passed), `text-echo-order` (zvvfmm-invalid's echo
+given an earlier statement's), `text-fatal` (target-abi-invalid's `LLVM ERROR:` line given rvy-invalid-attributes'); all fail as
+they must, with the 13 before.
+
+RVS123 (a): rv32p-valid:376, `:no-text`'s one case, `:na` under R1, its class's `:decided` naming the decision.
+
+**Checks and scores.** encode-check re-recorded (`--record`), its controls failing; decode-check (dis 8,258 of 8,258, enc 10,286 of
+10,520), relax-check, lld-check 951 of 951 and rv64i check unchanged, object-verdict holding its record; `bin/reap --record`,
+`bin/crops-score --record`, `--judge --strict` with no problem. asm-riscv64: read 18,626 / 0 / 0 (4 `:na`); completeness 98.91%
+(meant 99.63%), maturity and independence 100%: the read cell had no deferred left, so the new passes move the count, not the score.
+
+### Decided (the user, 2026-12-07)
+
+- **RVS126 (a)**: the print level stays counted beside the decoder, with CR1 by case, as built.
+- **RVS127**: amd64's and arm64's print records name their cases (built below).
+- **RVS128**: print-check is a step of the gate's `:full` tier (built below).
+- **RVS129 (a)**: the encoder's vendor fills stay on the RISC-V line, as built.
+
+### As built: RVS127 and RVS128 (2026-12-07; branch rv100-print, from mac/asm-rv-1207 e7c185e51)
+
+**RVS127, amd64.** `bin/repr-asm encode-check`'s two print levels, `:text` (the CHECK texts printed back) and `:cross` (each AT&T
+instruction printed in Intel and read back), now name their unmet cases by class, `:unmet {CLASS [LINE ...]}`, as riscv64's print
+record does (`arbace.asm.amd64.check`'s `unmet-lines`). LINE is the CHECK line's number for `:text` and the statement's line for
+`:cross`; a line of two instructions is named twice, so a class's ids are as many as its cases. A level that meets every case has
+no `:unmet`. The judge (`test/asm/encode_judge.ae`, `newly-unmet`) now holds a run to the record by case: a line the run leaves
+unmet that the record met is a problem even when the counts still hold. A recorded level without `:unmet` and with non-passes (a
+record made before) is held by its counts alone. Re-recorded by its own `--record`. Only the 29 files with a cross-syntax non-pass changed, each gaining `:unmet`: 723 ids, as
+many as the classes count (ambiguous 537, pcrel-imm 118, mask-operand 33, other-instruction 21, disassemble-only 12, dollar-name 2).
+The print level meets 108,601 of 108,601, so it names none. Every count is as before. The judge was checked by hand against the
+new record with one id taken out of an `:unmet` list (AVX512F_512-32's line 14873). It failed as it must: "cross-syntax line 14873
+met in the record, now ambiguous".
+
+**The cells did not move.** `bin/reap` reports 60 of 60 cells and 0 problems, and `bin/reap --record` leaves `test/reap/matrix.edn`
+byte for byte the same. `bin/crops-score --judge --strict` reports 0 problems, and `test/crops/scores.edn` is unchanged.
+
+**RVS127, arm64.** Its record already names every case that does not pass, at every level, by id: `:non-pass [[FILE:LINE LEVEL
+REASON] ...]`, and the `:asm-arm64` reader already judges those entries one id at a time. So CR1's plain `:own-elsewhere` rule
+applies to it as it stands. The proposal's premise ("without case ids") was wrong for arm64; nothing in its format needed to
+change. Its print level is 12,227 of 12,227, with no `:print` row in `:non-pass`. `bin/repr-asm --arch arm64 encode-check
+--record` rewrote the record byte for byte the same.
+
+**RVS128.** `asm-riscv64-print` (`bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 print-check`) is a step of the `:full`
+tier. It is in the chain `asm-riscv64-full` beside decode-check, on stage 0 alone, with `:mem-gib 3` (measured 2026-12-07 by hand on stage 0, beside amd64's encode-check record run: 4 min 57 s, 1.8 GiB peak RSS; 3 as for the table step, whose peak is the same). Its inputs are
+the asm group, its pin is the corpora's, and it never loads `arbace.j2g`. Its controls are `test/asm/controls-print-riscv64.txt`.
+It is written in `test/gate/crops/asm.edn`'s riscv64 part and in `test/gate/steps.edn` at the same place, as the other riscv64
+steps were spliced at RV9 (`gate.crops splice` appends a fragment's sections and does not take a step into an already-spliced
+crop). Checks run: `gate.crops check` gives 0 problems; `test/gate/crops-test.bash` is ok; `bin/gate --full --plan` (the plan
+alone, no step run) plans it as `run asm-riscv64-print ... never passed`. `bin/gate` itself was not run.
+
+## As built: RV9+, the torture's flags and libgcc (2026-12-07; branch `rv100-torture`, from `mac/asm-rv-1207` `daefce80e`)
+
+Toward the user's goal of 100% completeness for asm-riscv64 (2026-12-07), with the user's decisions RVS100 (a), RVS104-RVS106 (a),
+RVS108 (b) and RVS109 on "Plan to 100% completeness".
+
+**Each test's own flags (RVS100 (a)).** `bin/rv64i-torture make` applies each program's flags as gcc's torture driver does
+(`bin/lib/rv64i-torture/test-flags`): the `.x` file's top-level `set`/`lappend additional_flags` lines, the last applicable
+`dg-options` and every applicable `dg-additional-options` (a `{ target SEL }` holds only for `fpic`). gcc 16 takes the builtins
+harness's `-fno-tree-loop-distribute-patterns -fno-tracer`. clang 23 refuses five GCC pass knobs (`-fno-ira-share-spill-slots`,
+`-ftree-loop-distribution`, `-fno-tree-coalesce-vars`, `-fno-early-inlining`, `-fno-tree-bit-ccp`); they are dropped and named in
+the manifest. Every manifest records `:test-flags-rule`, `:test-flags [{:id :flags :dropped}]` and the test's own `:dg-skip-if`
+lines. A shared `builtins/lib/main.c` compiled with a program's own flags becomes `main.ID.s`. The packs are re-made and
+re-pinned (3.4 MiB in all); the musl and rtlib packs and every manifest's `:failed` list are unchanged.
+
+**libgcc (`undefined-libgcc` 2).** compiler-rt 23's builtins hold no `__clrsbdi2`. Arbace's own routines are in
+`test/asm/rv64i/lib/libgcc-own.s` (`__clrsbdi2`, `__clrsbsi2`), written clean-room from GCC's manual's contract (redundant sign
+bits), so they need no LICENSE.md entry. `check` and `eval` link them after compiler-rt. The regression program is
+`test/asm/rv64i/libgcc-own.s`: 13 cases checked against the host gcc's `__builtin_clrsb`/`clrsbl`.
+
+**The `fp` symbol (RVS109).** repr/asm's riscv64 matcher read a register name used as a call, jump or address operand (`call fp`,
+`%hi(fp)`, `.quad fp`) as the register (s0). It now keeps the symbol written, as llvm-mc's parseCallSymbol, parseBareSymbol and
+parseJALOffset do; probes match llvm-mc 23.1.7 byte for byte. 930702-1 at -O0, from both producers, now links and passes (it never
+became `:pending`: it was fixed in the same change). The regression program is `test/asm/rv64i/reg-named-symbol.s`.
+object-verdict (15,739 of 15,754), lld-check (951 of 951) and encode-check are unchanged.
+
+**The executable stack (RVS108 (b)).** `arbace.asm.link` gives a riscv64 output a RWX PT_GNU_STACK when an input's
+`.note.GNU-stack` carries SHF_EXECINSTR, which is GNU ld's rule. emu reads PT_GNU_STACK and maps such a stack executable. rv64i's
+eval route decodes code from its bytes on a writable page (the trampoline written at run time has no forms). The 8 `:exec-stack`
+runs pass. The regression program is `test/asm/rv64i/exec-stack.s`.
+
+**Results.**
+- AOT: 6,315 of 6,332 programs linked (6,278 before). Every `undefined-support` and `undefined-libgcc` row went: the support rows
+  were `-fgnu89-inline` and `.x` tests.
+- Run: 6,277 of 6,315 exit 0 (6,209 of 6,278 before). The 15 `:dg-options`, 4 `:x-flags` and 8 `:exec-stack` rows now pass; their
+  triage rows and classes are removed.
+- What is left: AOT 14 `:undefined-builtin` and 3 `:undefined-link-error` (all clang's); run 22 `:gcc-only`, 6 `:gcc-version`,
+  5 `:libc-interposition`, 2 `:producer-ub`, 2 `:ref-fails` (20031003-1) and 1 `:frame-pointer`.
+- asm-riscv64 completeness is 98.71% → 98.81% (meant 99.50% → 99.51%). The AOT cell's only non-passes are object-verdict's 15
+  by design.
+
+**Not applicable, by a key (RVS104-RVS106 (a)).** `crops.edn`'s `:na-rules :asm-riscv64` (`:rule :record-key`). A class with
+`:status :na` names an `:na-key`, and `crops.score`'s `na-keyed-problems` holds every row of its `:record` to the key:
+- `:native-no-link` (R3; undefined-support, -link-error and -builtin): the same producer's x86-64 build
+  (`torture-native-results.edn`, now with `[ID :no-link "SYMS"]` rows for the AOT failures) does not link either, and leaves every
+  symbol the row names undefined. I keyed this on the native link record rather than on ref-gcc15's `:no-build`, which is
+  unreliable for the builtins: its reference did not link main.c.
+- `:native-same-status` (R4; gcc-only, gcc-version, libc-interposition, and producer-ub's 950704-1): the native run exits with
+  rv64i's status, and the triage row names the class with a reason.
+- `:ub` (R5): an `{:kind :undefined}` entry, either C's `test/c/selfref-out.edn` (20031003-1) or the crop's own
+  `test/asm/rv64i/torture-ub.edn` (pr79286: `e` read before it is assigned, 6.3.2.1p2; its native run exits 0, so R4 cannot
+  hold).
+- `:dg-skip` (R2; frame-pointer): the test's own dg-skip-if names `-fomit-frame-pointer` and the row is an -O2 pack.
+
+Each class carries `:controls`, rows with their own key data that the key must refuse: 930702-1 under R3, nestfunc-3 (an
+exec-stack run) under R4, eeprof-1 under R5 and 20000112-1 under R2. A control that the key takes is a problem, and both kinds
+were seen to fail when a control was altered. The `:na` and `:budget` classes stay outside completeness's denominator, as before.
+
+**Proposals (the user's decision):**
+- **RVS114.** Count `undefined-link-error` at -O2 by design rather than n/a? The 3 rows are clang's: clang keeps a call that gcc's
+  optimizer removes, as the test intends. (a) R3's n/a, as built; (b) by design.
+- **RVS115.** The 5 `libc-interposition` runs: lib/chk.c replaces vsnprintf with one over vsprintf, and musl's vsprintf calls
+  vsnprintf, so the run recurses. (a) R4's n/a, as built; (b) a pack-time `-fno-builtin` shim that renames chk.c's functions.
+- **RVS116.** clang's five dropped flags and the `{ target fpic }` selector. (a) As built: dropped and recorded; (b) treat any
+  dropped flag as a class of its own.
+- **RVS117.** R3's key is the native link record, not ref-gcc15's `:no-build`. (a) As built; (b) both must hold.
+
+**Decided (the user, 2026-12-07):** RVS114 (a), RVS115 (a), RVS116 (a) and RVS117 (a), all as built.
 ## As built: RV9+, processes and speed (2026-12-07; branch rv100-exec, from mac/asm-rv-1207 daefce80e)
 
 The eval side's two gaps: the 19 `$GOROOT/test` programs that run the go command (`:one-process`, ENOSYS at os/exec) and the 11
@@ -3438,3 +3663,26 @@ The user's decisions of 2026-12-07 (doc/JOURNAL.md, "RVS118-RVS121 decided"):
 - **RVS121** (a), the user, 2026-12-07: arm64's goroot record is re-recorded on the M2 as a Mac queue task naming this branch at
   `89f454309` (`bin/a64i goroot-check --record`, issue16037_run.go and nosplit.go measured there into
   test/asm/a64i-goroot/budget.edn); the record then joins arm64's eval cell (RVS102 (a)).
+
+### As built: the line's head merged, R2 on $GOROOT/test keyed (2026-12-07; branch rv100-exec, mac/asm-rv-1207 079b5a4c4 merged)
+
+The line's head (plan, readprint, print and torture) merged into rv100-exec. R2's goroot rule, `:go-build-excludes`, now takes the
+line's shape for keyed rules. In test/crops/crops.edn's `:na-rules`, it is one rule of asm-riscv64's `:rules` map, marked
+`:keyed true`, and asm-arm64's entry has the same shape. The classes `:not-riscv64` (test/asm/divergences-rv64i-goroot.edn) and
+`:not-arm64` (divergences-a64i-goroot.edn) now carry `:na-key :go-build-excludes` in place of a `:rule`, with these fields:
+- their `:record`, the goroot results file;
+- the target's `:tags`: the check's TAGS, with go list's release tags go1.1-go1.27, its tool tag, linux, the architecture, gc and
+  test_run;
+- a `:control`: a made-up row whose line holds on the target (`//go:build linux || amd64`).
+
+crops.score now holds such a class in three ways:
+- **The dispatch.** `na-keyed-problems` takes it. The key `:go-build-excludes` is implemented in `na-key-holds?`: the row's detail
+  must be a `//go:build` line that is false under the class's tags, evaluated by `go-build-value` with `&&`, `||`, `!` and
+  parentheses. A goroot record's three-field rows `[ID CLASS DETAIL]` are read as `[ID :fail CLASS DETAIL]`.
+- **No unkeyed path.** `na-class-problems` now refuses a `:rule` class that names a keyed rule.
+- **The source still checked.** At check time, the judge holds each detail to the line the program's own source holds (judge.ae's
+  key-problem, controls goroot-5 and goroot-4).
+
+`--self-test` now has fabricated cases for every keyed rule: `:dg-skip`, `:native-no-link`, `:native-same-status`, `:ub` and
+`:go-build-excludes`. Each has a made-up row that must be refused, beside the same rule with data that makes a row hold, so a
+refusal is never vacuous. Two mutations of the evaluator are caught by the go-build case: `||` read as `&&`, and `!` dropped.

@@ -536,6 +536,8 @@
                      (assoc (entry id c (str k " " (name c)) k) :class-id c)))
      :results-problems (vec (for [[id m] rows :when (not= (:stated m) (+ (:met m) (sum-by m)))]
                               (str (:name src) ": " id " states " (:stated m) ", met " (:met m) " and classed " (sum-by m))))
+     ;; (RVS107 (a): a record that names its unmet cases, {FILE {:stated N :unmet {CLASS [ID ...]}}}, for :own-elsewhere-cases)
+     :case-ids (into {} (for [[id m] rows :when (:unmet m)] [id (select-keys m [:stated :unmet])]))
      :detail (str (count rows) " files, " (format "%,d" (long (reduce + 0 (map (comp :stated second) rows)))) " stated in " (:file src))}))
 
 (defmethod read-source :asm-arm64 [src]
@@ -737,6 +739,53 @@
          (:pass r) (update :pass + (count picked))
          (:rows r) (update :rows #(reduce (fn [m id] (assoc m id :pass)) % (keys picked))))
        (vec (remove #(contains? picked (:id %)) es))])
+    [r es]))
+
+(defn own-elsewhere-case-pick
+  "RVS107 (a) (the user, 2026-12-07; CR1 (a)'s rule by case): of the classed entries ES of an :asm-counts source (one a file and
+  class, :n its cases), the cases that pass by another check's verdict on the same case: each entry of a class marked :elsewhere
+  (the bytes cannot pass it: a fixup's, a `.insn`'s, a specifier's text), its cases IDS-OF's [FILE] {:stated N :unmet {CLASS
+  [ID ...]}} name, each passing where OTHER (the other check's record, {FILE {:stated N :unmet {CLASS [ID ...]}}}) states the
+  same number of cases for the file and leaves the id unmet in no class. {:picked {[FILE CLASS] [ID ...]} :problems [...]}: a
+  file whose two records differ in what they state, or whose classed entry names other than its ids' count, is a problem and
+  passes none."
+  [es ids-of other]
+  (reduce
+   (fn [acc e]
+     (let [f (:id e) cid (:id (:class e)) mine (get ids-of f) theirs (get other f)
+           ids (get-in mine [:unmet cid])
+           left (set (mapcat val (:unmet theirs)))]
+       (cond
+         (not (:elsewhere (:class e))) acc
+         (nil? theirs) (update acc :problems conj (str f ": not in the other check's record"))
+         (not= (:stated mine) (:stated theirs))
+         (update acc :problems conj (str f ": " (:stated mine) " cases stated, the other check's record " (:stated theirs)))
+         (not= (count ids) (:n e)) (update acc :problems conj (str f ": " (:n e) " " (name cid) " cases, " (count ids) " ids"))
+         :else (let [p (vec (remove left ids))]
+                 (if (seq p) (assoc-in acc [:picked [f cid]] p) acc)))))
+   {:picked {} :problems []} es))
+
+(defn- own-elsewhere-cases
+  "A source's :own-elsewhere-cases {:file F :what W :id-prefix P} (RVS107 (a)): its classed entries of a class marked :elsewhere less
+  the cases F's record passes (own-elsewhere-case-pick; F's file FILE is the source's P FILE), counted in :pass; [R ES]. F not
+  there: a problem (missing-files)."
+  [src r es]
+  (if-let [{:keys [file what id-prefix]} (:own-elsewhere-cases src)]
+    (if-not (exists? file)
+      [r es]
+      (let [other (into {} (for [[id m] (read-edn file)] [(str id-prefix id) m]))
+            {:keys [picked problems]} (own-elsewhere-case-pick es (:case-ids r) other)
+            n (reduce + 0 (map count (vals picked)))
+            es (vec (keep (fn [e] (let [k (count (get picked [(:id e) (:id (:class e))]))]
+                                    (cond (zero? k) e (< k (:n e)) (assoc e :n (- (:n e) k)) :else nil)))
+                          es))]
+        [(-> r
+             (update :pass + n)
+             (update :results-problems (fnil into []) (for [p problems] (str (:name src) ": " p)))
+             (update :detail #(str % (when % "; ") n " cases of the classes "
+                                   (str/join ", " (sort (distinct (map (comp name second) (keys picked)))))
+                                   " pass by " what " on the same case (RVS107 (a), CR1 (a)'s rule: " file ")")))
+         es]))
     [r es]))
 
 (defn other-level-record
@@ -993,7 +1042,8 @@
           (when-let [l (get-in src [:own-for :list])] (when-not (exists? l) [l]))
           ;; the user, 2026-11-22: an :own-verdict's expectations, an :own-elsewhere's records
           (when-let [f (get-in src [:own-verdict :file])] (when-not (exists? f) [f]))
-          (for [{:keys [file]} (get-in src [:own-elsewhere :records]) :when (not (exists? file))] file)))
+          (for [{:keys [file]} (get-in src [:own-elsewhere :records]) :when (not (exists? file))] file)
+          (when-let [f (get-in src [:own-elsewhere-cases :file])] (when-not (exists? f) [f]))))
 
 (defn- own-for
   "CP262 (b) (doc/cpp/CPP-SURVEY.md, \"As built: cpp-props\"): a source's :own-for {:file RECORD :list LIST :judge NAME}: the
@@ -1105,6 +1155,8 @@
             es (for [e (:entries r)] (let [c (classify-entry classes e)] (assoc e :class c :kind (when c (kind-of cell c)))))
             ;; (CR1 (a), the user 2026-11-22: a file known where the reference is wrong that passes by its own verdict elsewhere)
             [r es] (own-elsewhere src r es)
+            ;; (RVS107 (a), the user 2026-12-07: riscv64's decode-check enc cases the bytes cannot pass, by the print level's verdict)
+            [r es] (own-elsewhere-cases src r es)
             ;; burst 2026-11-23 (528-8 (a)'s rule): a classed light-level case the compiled level passes
             [r es] (other-level src r es)
             ;; :per-file (the token check's three sections, queue 122 finding 4): a file the known file lists at several levels

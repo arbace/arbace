@@ -36914,6 +36914,164 @@ their checks: encode, decode, test/reap/matrix.edn, test/crops/scores.edn; the t
 completeness 98.71% to 98.91% (meant 99.50% to 99.63%); maturity and independence 100%. The print level's `:fixup`, `:insn` and
 `:reloc-text` are left to RVS107's agent.
 
+## 2026-12-07: RV9+, the print level from the forms, RVS107 (a) (branch rv100-print, from mac/asm-rv-1207 6e06df77f; bc5f795f3 merged)
+
+What was built: `arbace.asm.riscv64.print-check`, with `bin/repr-asm --arch riscv64 print-check [--record]`. Its cases are
+decode-check enc's, MC/RISCV's stated encodings (id `LINE/RUN`). For each case:
+1. the run's CHECK text is read into forms;
+2. the forms are printed back under the run's options and held to the text;
+3. the printed line is read again and assembled by Arbace's encoder under the `.option` state at that line;
+4. the result is held to the stated bytes, a fixup byte known only in its set bits.
+
+Parts of a line (`-SAME` pieces, `.insn` forms) are judged through the statement paired by place. A run with no text but a
+fixup line is judged by the fixup's value. With that, a fixup's spelling, a `%qc.access` specifier and a `.insn` form pass only
+as the source states them.
+
+The printer gained register options (`*reg-names*`: -M numeric, emit-x8-as-fp) and prints `.insn 0xN, V`.
+
+The encoder gaps the level found were filled from LLVM 23.1.5's RISCV sources (llvm-project-23.1.5.src.tar.xz,
+`llvm/lib/Target/RISCV`: RISCVInstrInfoXqci.td, RISCVInstrInfoC.td, AsmParser/RISCVAsmParser.cpp,
+MCTargetDesc/RISCVMCCodeEmitter.cpp, RISCVAsmBackend.cpp, RISCVELFObjectWriter.cpp; Apache-2.0 WITH LLVM-exception, already in
+LICENSE.md):
+- PseudoQCAccess* and its R_RISCV_QC_ACCESS_16/32 in the object;
+- Xqci's six `.insn` formats;
+- CVrr's complex operand;
+- parseXSfmmVType and parseSMTVType;
+- TH_L*D's overlap check on the table's operand names;
+- a compress pattern's tied input.
+
+Records:
+- decode-check enc's record now names its unmet cases by class.
+- test/reap/main.ae gained `:own-elsewhere-cases`, CR1 (a)'s rule by case: a case of a class marked `:elsewhere` (`:fixup`,
+  `:insn`, `:reloc-text`) passes where the print level's record states the file's same count and leaves the id unmet.
+- crops.score gained a self-test with five controls.
+
+The print cell counts both sources:
+- the print level, as arm64's and amd64's print cells count theirs;
+- decode-check enc, which RVS107 (a) keeps counted, with the 233 cases passing by CR1.
+
+Alternatives considered: the decoder beside, as amd64's `rt` is (RVS107 (c), not chosen), and the print level beside alone
+(the decision's word, put to the user as RVS126).
+
+The `mac/asm-rv-1207` merge (`bc5f795f3`, with rv100-readprint) came before the records were rewritten.
+
+Proof:
+- print level 10,519 of 10,520, the last case rv32p-valid:376 `:no-text`, `:na` under R1;
+- decode enc 10,286 of 10,520, its 233 `:elsewhere` cases all met at the print level;
+- eight negative controls, each failing as it must: tampered printed lines (`%hi` to `%lo`, a fixup statement, a `.insn`
+  register, a `%qc.access` line), a tampered CHECK text, two crossed byte references and a crossed text;
+- encode-check 5,103/5,103 and reject 3,740/3,744 hold; lld-check's record holds;
+- object-verdict re-recorded: 15,957 of 15,957 applicable, 218 lines newly assembled;
+- `bin/reap --record`, then `bin/crops-score --record` and `--judge --strict` with 0 problems, then `--self-test` passing.
+
+asm-riscv64: print cell 100%, completeness 98.91% to 99.43% (meant 99.63%); maturity and independence 100%.
+
+Proposals: RVS126 (the print level counted or beside), RVS127 (case ids for amd64's and arm64's print levels), RVS128 (the
+level in the gate's `:full` tier), RVS129 (keep the encoder's vendor fills on this branch). Survey: doc/asm/RISCV64-SURVEY.md,
+"As built: RV9+, the print level".
+
+## 2026-12-07: RVS122 (a), the error tests' text lines judged (branch rv100-readprint, from mac/asm-rv-1207 bc5f795f3)
+
+The user's decisions RVS122 (a) and RVS123 (a). encheck judges every CHECK line of an error-only prefix by FileCheck's reading
+(order, -NEXT, -SAME, -EMPTY, line anchors) of the run's stream as llvm-mc writes it: -target-abi's lines and fatal errors
+(computeTargetABI, llvm-project 23.1.5 lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.cpp, ported as enc/target-abi-messages), each
+diagnostic with its notes and warnings, the statement echoed, a caret. 718 new lines, all pass: reject 3,740 to 4,458 of 4,462. The
+encoder's fixes the lines asked for: `.option`'s unknown-option warning, parseVScaleReg's "expected '.scale' suffix" for `v0.t`, and
+the matcher's user classes ordered by record name (AsmMatcherEmitter's ClassInfo::operator< compares ValueName, the record's name,
+not Name; llvm/utils/TableGen/AsmMatcherEmitter.cpp), which puts `li`'s ADDI alias before PseudoLI as LLVM's table has it and gives
+LLVM's order of near-miss notes; no other mnemonic's order moved. Considered: judging the text lines unanchored without -NEXT (the
+trial of RV9+): it passes lines LLVM's FileCheck could fail, so the order rules were built. Three new negative controls (note order,
+echo order, a fatal line). rv32p-valid:376 `:na` (RVS123 (a)). encode record, test/reap/matrix.edn and test/crops/scores.edn
+re-recorded by their scripts; decode, relax, lld, rv64i and object checks unchanged. asm-riscv64: read 18,626 / 0 / 0, completeness
+98.91% (meant 99.63%).
+
+## 2026-12-07: RVS126-RVS129 decided; RVS127, case ids in amd64's and arm64's print records; RVS128, print-check in the `:full` tier (branch rv100-print, from mac/asm-rv-1207 e7c185e51)
+
+The user decided all four of RV9+'s proposals as recommended (relayed by the coordinator, 2026-12-07):
+- RVS126 (a): the print level stays counted, as built;
+- RVS127: add case ids to amd64's and arm64's print records;
+- RVS128: print-check becomes a step of the gate's `:full` tier;
+- RVS129 (a): the encoder fills stay on the RISC-V line.
+
+RVS127, amd64:
+- `arbace.asm.amd64.check` now writes each print level's unmet cases by class, `:unmet {CLASS [LINE ...]}`, under `:text` and
+  `:cross`. LINE is the CHECK line for `:text` and the statement's line for `:cross`, named once per case.
+- `test/asm/encode_judge.ae` (`newly-unmet`) now fails a run that leaves unmet a line the record met. This applies to a record
+  that names its cases, or one that met all of them.
+- Re-recorded by `bin/repr-asm encode-check --record`: 29 files gained 723 ids, the sum of the cross classes, and no count moved.
+  A tampered record (one id removed) made the judge fail as it must.
+
+RVS127, arm64:
+- Its record already listed every non-pass by id and level (`:non-pass [[FILE:LINE LEVEL REASON] ...]`), and the `:asm-arm64`
+  reader judges them by id. The proposal's premise was wrong there, and the format needed no change.
+- Its print level is 12,227 of 12,227. `bin/repr-asm --arch arm64 encode-check --record` rewrote the record unchanged.
+- Alternative considered: duplicating the ids per file in `:files`. Not done: it would only repeat `:non-pass`.
+
+RVS128:
+- `asm-riscv64-print` (`bin/repr-asm --arch riscv64 print-check`) joins the chain `asm-riscv64-full` in the `:full` tier:
+  on stage 0, `:mem-gib 3` (measured by hand: 4 min 57 s, 1.8 GiB peak), the asm inputs, the corpora's pin, and
+  `:never-loads [arbace.j2g]`.
+- Its controls are `test/asm/controls-print-riscv64.txt`.
+- It is written in `test/gate/crops/asm.edn` and at the same place in `test/gate/steps.edn`, as RV9 spliced the riscv64 steps.
+
+Proof:
+- `gate.crops check` reports 0 problems, and `test/gate/crops-test.bash` is ok;
+- `bin/gate --full --plan`, the plan only, plans it as never passed; `bin/gate` itself was not run;
+- `bin/reap` reports 60/60 and 0 problems, and `--record` leaves the matrix unchanged;
+- `bin/crops-score --judge --strict` reports 0 problems, with the scores unchanged.
+
+Survey: doc/asm/RISCV64-SURVEY.md, "Decided (the user, 2026-12-07)" and "As built: RVS127 and RVS128".
+
+## 2026-12-07: RV9+, the torture's own flags, Arbace's own __clrsb, the `fp` symbol, the executable stack and the keyed n/a classes (branch rv100-torture, from mac/asm-rv-1207 daefce80e)
+
+This entry carries out the user's decisions RVS100 (a), RVS104-RVS106 (a), RVS108 (b) and RVS109; the details are in
+doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the torture's flags and libgcc".
+
+**Packs.**
+- `bin/rv64i-torture make` now gives each program its dg-options, dg-additional-options and `.x` additional_flags
+  (`bin/lib/rv64i-torture/test-flags`). clang 23 drops five GCC pass knobs it refuses; the manifests record them.
+- The four torture packs were re-made and re-pinned. The musl and rtlib packs are unchanged, and so is every manifest's
+  `:failed` list.
+
+**Fixes.**
+- `__clrsbdi2` and `__clrsbsi2` are Arbace's own assembly, written clean-room from GCC's manual's contract: compiler-rt 23 has
+  neither. No licence entry is needed.
+- repr/asm's riscv64 matcher keeps a register-named symbol in call, jump and address operands (`call fp`), as llvm-mc does.
+- `arbace.asm.link` follows GNU ld's executable-stack rule for riscv64. emu maps such a stack executable, and rv64i's eval route
+  decodes code that a program writes at run time.
+- Regression programs: reg-named-symbol, libgcc-own and exec-stack. rv64i check's three records were re-recorded.
+
+**Records.** All were re-recorded by their scripts.
+- AOT: 6,315 of 6,332 linked (was 6,278).
+- Run: 6,277 of 6,315 (was 6,209 of 6,278). The dg-options, x-flags and exec-stack rows pass; their triage rows and classes are
+  gone.
+- The native record now carries `:no-link` rows.
+
+**n/a by key.**
+- R2, R3, R4 and R5 are `:na-key`s on the classes. `crops.score` checks each of them row by row against the native record, the
+  triage, C's `selfref-out.edn`, the new `test/asm/rv64i/torture-ub.edn` (pr79286) and the manifests' dg-skip-if.
+- Each class has negative controls (930702-1 under R3, nestfunc-3 under R4). Both were seen to fail when a control was altered.
+- `crops.edn :na-rules :asm-riscv64` names the rule.
+
+**Checks.** All pass:
+- `bin/rv64i-torture verify`, `check --record` and `run --record`, with their controls;
+- `bin/rv64i check` in all three modes;
+- repr-asm riscv64 object-verdict, lld-check and encode-check, unchanged;
+- `bin/reap --record`, `bin/crops-score --record` and `--judge --strict`.
+
+**Score.** asm-riscv64 completeness went from 98.71% to 98.81% (meant 99.50% to 99.51%); maturity and independence stay at 100%.
+
+**Proposals RVS114-RVS117** are open for the user's decision.
+
+## 2026-12-07: RVS114-RVS117 decided (branch rv100-torture)
+
+The user decided RVS114 (a), RVS115 (a), RVS116 (a) and RVS117 (a), all as built:
+- clang's link_error rows are n/a under R3;
+- the libc-interposition runs are n/a under R4;
+- clang's dropped flags and the `{ target fpic }` rule stay recorded in the manifests;
+- R3 is keyed on the native link record.
+
+The survey section "As built: RV9+, the torture's flags and libgcc" records the decision.
 ## 2026-12-07: RV9+, processes and speed (branch rv100-exec, from mac/asm-rv-1207 daefce80e)
 
 The eval side's gaps of the plan to 100% (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, processes and speed"): `:one-process` (19
@@ -36961,3 +37119,40 @@ budget rule as built (measured CPU time alone, doubled, rounded up to a minute, 
 ENOSYS; RVS120 (a), the guest's PATH the guest GOROOT's bin/ alone; RVS121 (a), arm64's goroot record re-recorded on the M2 as a Mac
 queue task naming rv100-exec at `89f454309`, after which it joins arm64's eval cell (RVS102 (a)). Recorded in the survey's
 "Decided 2026-12-07: RVS118-RVS121".
+
+## 2026-12-07: the RISC-V line's head merged into rv100-exec; R2 on $GOROOT/test keyed; asm-riscv64 at 100% (branch rv100-exec)
+
+I merged mac/asm-rv-1207 at 079b5a4c4 into rv100-exec. That head is the torture agent's integration of the plan, readprint, print and
+torture branches. Its records were not merged by hand: test/reap/matrix.edn and test/crops/scores.edn were taken from the line and
+recorded again. The journal's and the survey's appends were both kept, the line's first.
+
+R2's goroot rule now has the line's keyed shape (doc/asm/RISCV64-SURVEY.md, "As built: the line's head merged, R2 on $GOROOT/test
+keyed"):
+- **crops.edn.** `:go-build-excludes` is one entry of asm-riscv64's `:na-rules` `:rules` map, marked `:keyed true`. asm-arm64's
+  entry has the same shape.
+- **The classes.** `:not-riscv64` and `:not-arm64` now carry `:na-key :go-build-excludes`, each with its `:record`, the target's
+  `:tags` and a made-up control row.
+- **crops.score.** `na-key-holds?` implements the key: the row's `//go:build` line must be false under the tags (`go-build-value`).
+  `na-keyed-problems` reads a goroot record's three-field rows. `na-class-problems` refuses a `:rule` class that names a keyed rule.
+- **The self-test.** It has one made-up row per keyed rule that must be refused (`:dg-skip`, `:native-no-link`,
+  `:native-same-status`, `:ub`, `:go-build-excludes`). Each is beside a row that holds, so no refusal is vacuous. The go-build case
+  catches the evaluator with `||` read as `&&` and with `!` dropped.
+
+Checks on the merged tree, with the drivers rebuilt light:
+- the riscv64 asm checks, all ok: roundtrip, encode-check, relax-check, go-encode-check (5,559, 3,090 and 5,565 pass) and the
+  essential object-verdict (1,127 of 1,127 met);
+- rv64i check, fp-check and linux-check;
+- synth --run, 120 runs with 0 failing;
+- go-check, 17 of 17, with the safety controls; the tools with gofmt;
+- the torture verify, check and run, equal to the line's numbers (6,315 of 6,332 linked, 6,277 of 6,315 run pass), every control
+  failing;
+- a64i check --essential, 113 of 113;
+- goroot-check over all 1,179 programs against its record: 1,174 pass and 5 `:not-riscv64`, in 1,684 s, controls goroot-1 to
+  goroot-5 failing.
+
+The asm checks ran on a corpus of their own (REPR_ASM_SRC in the worktree's .tmp). The shared .tmp/asm/src was stamped current but
+had lost llvm/test/MC/RISCV to another branch's extraction; it was left untouched.
+
+Then `bin/reap --record` (60 of 60 cells, 0 problems), `bin/crops-score --record` and `--judge --strict` (0 problems), the
+self-test, and records-check (0 problems). asm-riscv64 is at completeness 99.53% → 100.0%: read 18,626, eval 1,296, AOT 29,601 and
+print 21,845, each pass with 0 by design, deferred or pending. Maturity and independence are 100%, and asm-arm64 stays at 100%.
