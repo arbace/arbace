@@ -363,6 +363,28 @@
                 [(str c "/" n) p fl])
         rows (vec (apply concat (pool-map (fn [[n p fl]] (check-file n p fl)) items)))
         classes (read-string (slurp classes-path))
+        ;; RV5's closing (2026-12-07): the errors llvm-mc gives when it writes the object (the class :object-level's rows) judged
+        ;; by RV5's object assembler, each file assembled under its error run, an error at the row's line with the row's message
+        ;; (arbace.asm.riscv64.objcheck/rv3-object-judge); a row met passes, one not keeps its reason
+        obj-control (volatile! nil)
+        rows (let [obj (filter #(= :object-level (classify classes %)) rows)
+                   dir (some (fn [[n p]] (when (and (str/starts-with? n "mc-riscv/") (not (str/includes? n "Relocations-")))
+                                           (.getParent (java.io.File. ^String p))))
+                             items)
+                   judge (when (and (seq obj) dir) (requiring-resolve 'arbace.asm.riscv64.objcheck/rv3-object-judge))
+                   rows-of (when judge (requiring-resolve 'arbace.asm.riscv64.objcheck/rv3-object-rows-of))
+                   orows (when judge (rows-of (map (fn [[id lvl _ why]] [id lvl why]) obj)))
+                   met (when judge (set (for [[id v] (judge orows dir) :when (= v :pass)] id)))
+                   ;; its negative control: the first row held to the message of a row of another file (a message it does
+                   ;; not contain), which must go unmet
+                   _ (when (seq orows)
+                       (let [[id l msg] (first orows)
+                             f (fn [^String i] (subs i 0 (.lastIndexOf i ":")))
+                             other (first (filter (fn [[i _ m]] (and (not= (f i) (f id)) (seq m) (not (str/includes? (str msg) (str m))))) orows))]
+                         (vreset! obj-control (if other (first (map second (judge [[id l (nth other 2)]] dir))) :left))))]
+               (if (seq met)
+                 (mapv (fn [[id lvl res why :as r]] (if (and (not= res :pass) (contains? met id)) [id lvl :pass ""] r)) rows)
+                 rows))
         problems (atom [])
         by (fn [lvl] (frequencies (for [r rows :when (= lvl (second r))] (or (classify classes r) (when (= :pass (nth r 2)) :pass) :unclassed))))]
     (println (str "repr-asm encode-check (riscv64): " (count items) " files"))
@@ -376,6 +398,10 @@
       (if (= v "differs")
         (println (str "control " cid ": fails as it must"))
         (swap! problems conj (str "control " cid ": " v))))
+    (when-let [v @obj-control]
+      (if (= v :fail)
+        (println "control _control/object-message: fails as it must")
+        (swap! problems conj (str "control _control/object-message: " (name v)))))
     (doseq [r rows :when (and (not= :pass (nth r 2)) (not (classify classes r)))]
       (swap! problems conj (str "unclassed: " (first r) " " (name (second r)) " " (nth r 3))))
     (let [old (if (.exists (java.io.File. ^String results)) (read-string (slurp results)) {:files {} :non-pass []})
