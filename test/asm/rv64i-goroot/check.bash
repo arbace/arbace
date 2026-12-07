@@ -102,7 +102,7 @@ rm -rf "$W/b"; mkdir -p "$W/res"
 t0=$SECONDS
 while read -r p; do [ -f "$W/res/${p//\//__}.tsv" ] || echo "$p"; done < "$W/list.txt" > "$W/todo.txt"
 echo "rv64i goroot-check: $(wc -l < "$W/todo.txt") to run"
-xargs -P "$jobs" -n 1 bash "$root/test/asm/rv64i-goroot/one.bash" < "$W/todo.txt"
+xargs -r -P "$jobs" -n 1 bash "$root/test/asm/rv64i-goroot/one.bash" < "$W/todo.txt"
 while read -r p; do f=$W/res/${p//\//__}.tsv; if [ -f "$f" ]; then cat "$f"; else printf '%s\tmissing\tno row\t\n' "$p"; fi; done < "$W/list.txt" > "$W/results.tsv"
 [ -n "$keep" ] || rm -rf "$W/b"
 echo "rv64i goroot-check: $n programs in $((SECONDS - t0)) s"
