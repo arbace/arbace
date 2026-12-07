@@ -2286,3 +2286,83 @@ and `-fPIC` builds; the `.x` flags; a gate check that `make` reproduces the pack
 key once, as every such list's edit did), `doc/JOURNAL.md`, this file. New: `bin/rv64i-torture`, `bin/lib/rv64i-torture/cc-wrap`,
 `arbace/asm/riscv64/{torture,torture_run}.ae`, `test/asm/rv64i/{packs/,torture-*.edn,controls-torture.txt}`. No gate step and no row (RV9,
 RVS2 (a)).
+
+## As built: RVS80, the eval route over relaxed links (2026-12-07; branch `614-rv64i-eval-relaxed`, from `mac/asm-rv-1207` `9870988ea`; `mac/rv7-torture` `54c480693` merged)
+
+RVS48 (b) and RVS80 (a), decided 2026-12-07 (queue 614): the eval route links relaxed as AOT does, its layout the linker's
+relaxation's: the same deletions, the same final addresses. No second relaxation: RV6's pass (`arbace/asm/riscv64/link.ae`'s
+`relax-pass`, lld 23.1.5's `ELF/Arch/RISCV.cpp` relax, relaxCall, relaxHi20Lo12 and initSymbolAnchors as RV6 ported them) runs on
+the eval's objects and hands its result to the eval's layout. Light lane: stage 0 (`ARBACE_HOST_EXE`), every run under 1.3 GiB.
+
+**The interface** (`arbace.asm.riscv64.link/link`, two options):
+- with `:layout`, the layout also holds `:relax`: `{[FILE SECTION] {:offsets [...] :orig [...] :deltas [...] :types {INDEX TYPE}}}`,
+  each relaxed input section's relocations in offset order, their original types, the cumulative bytes deleted through each, and the
+  types the pass gave them (R_RISCV_JAL or R_RISCV_RVC_JUMP for a relaxed call, R_RISCV_RELAX for a removed instruction, GPREL_I/S
+  or X0REL_I/S for a rebased %lo);
+- `:call-rd (fn [FILE SECTION OFFSET])`: relaxCall reads the jalr's rd from the bytes (a c.j only for rd x0); an eval object's
+  placeholder is zero, so the eval names it from its MCInst.
+
+**The eval's object** (`arbace.asm.riscv64.eval/assemble-file PATH true`): RV5's assembler under `+relax`, each instruction still a
+zero placeholder (AR5's rule: no bits made), but with RV5's fixups of its MCInst kept (`insn-fixups`, their kinds read off the
+operands), so the object's relocations, its R_RISCV_RELAX and its R_RISCV_ALIGN are AOT's, as arm64's eval keeps its GOT relocations
+on placeholders; a resolved instruction fixup writes nothing; a linker-relaxable instruction marks its fragment and ends it as RV5's
+emit-one! does (MCObjectStreamer::emitInstToData), so the alignments' padding and the differences across relaxable code are AOT's.
+
+**The layout** (`forms-text`): each instruction and local symbol at its offset less the bytes deleted by the relocations before it
+(lld's anchors: a symbol at x moves by the deletions of the relocations at offsets below x); each instruction the pass changed as it
+left it: a call's auipc its `(jal (reg x RD) ...)` (RD the jalr's) or `(c.j ...)` and its jalr dropped, a removed lui dropped, a %lo's
+instruction rebased on x0 (X0REL) or on gp (GPREL, under `--relax-gp`, its value less gp); any other deletion (relaxTlsLe's) is the
+class `:eval-relax`. The modes (`build-one SRCS MODE`): nil, rv7-core's route unchanged (no `+relax`, `arbace.asm.link`); `:relax`;
+`:no-relax` (the same objects linked `--no-relax`, the alignments still shrunk as lld does); `:relax-blind`, the relaxed link's forms
+laid out without `:relax` (the controls').
+
+**The checks** (both routes, relaxed and `--no-relax`; each control fails as it must):
+- `bin/rv64i check --relax` (`known-relax.edn`): 36 of 36 programs pass on both routes, eval's forms whole against the relaxed AOT
+  executables (8,771 forms; branch's calls become jal and its tail c.j, ifunc's calls jal), the runs equal; controls.txt's 21 and
+  controls-relax.txt's three fail: r1, r2 (branch's and ifunc's forms laid out blind to the relaxation against their relaxed
+  executables) and r3 (ifunc's blind eval run against its AOT run). `--no-relax` (`known-no-relax.edn`): 36 of 36, 8,775 forms, 21
+  controls. The default route: 36 of 36, its 36 forms files byte for byte the base's.
+- `bin/rv64i synth DIR --run`: rv9-row's relaxation differential (each program's `call check`, `+relax`; `synth_check.ae`'s
+  `build-relaxed` taken as is) and the eval of both its links: 19 programs and the control on six routes (aot, eval, relax, norelax,
+  eval-relax, eval-norelax), 120 runs, none failing; eval-relax's and eval-norelax's forms whole for all 20 (synth-int-alu: 2,991
+  relaxed, 3,211 unrelaxed); the controls fail, with the new `relax-blind` (synth-int-alu's blind layout: 2,819 of 3,211 forms differ).
+- `bin/rv64i-torture eval` (`arbace.asm.riscv64.torture-eval`; Makefile `rv64i-torture-eval`): the sample
+  `test/asm/rv64i/torture-eval-sample.txt` (every 50th passing program of each pack, 126) with its units, musl and compiler-rt
+  assembled with `+relax`, each program linked relaxed and `--no-relax` by torture's own `link` and laid out for eval from the same
+  sources in the same order: **126 of 126 both ways, the forms whole but for crt1's gp pair (F1 below), the eval's status and output
+  the AOT's**, 164,170 of 164,422 relaxed forms equal (the 252 others the gp pairs), 168,679 of 168,931 unrelaxed; the relaxed and
+  unrelaxed AOT runs exit alike in all 126 (all exit 0); X0REL's rebase is met in musl's references to weak undefined symbols. The
+  control `relax-blind` (controls-torture.txt): the sample's first program laid out blind, 490 of 1,296 forms differ. 4 minutes 20 s,
+  1.1 GiB. By hand, a second sample, disjoint (every 10th passing program from the 6th, 618, `--only`): 618 of 618 both ways, 826,253
+  of 827,489 relaxed forms equal and 850,473 of 851,709 unrelaxed (the others the gp pairs), every run the AOT's; 8 minutes, 1.5 GiB.
+
+**Found.**
+- F1: RV6's static link leaves a PC-relative reference to a weak undefined symbol the linker defines (crt1's `.weak .hidden
+  __global_pointer$`, `lla gp`) at 0: `undef-weak?` in `arbace/asm/riscv64/link.ae` asks the symbol table's state, not the linker's
+  reserved symbols (`made` in `arbace/asm/link.ae`), while the layout's `:global` (and ld.lld 23.1.7, by hand: `.sdata` + 0x800)
+  gives the reserved value. Every musl program's gp differs between the routes; nothing reads gp (no `--relax-gp`), so the runs agree.
+  RVS83.
+- F2: the torture packs' AOT path (`bin/rv64i-torture check`) assembles without `+relax` (rv64i's RV64GC), so its objects hold no
+  R_RISCV_RELAX and its "relaxed" link relaxes nothing: the relaxed-against-unrelaxed sample of rv7-torture compared two links of the
+  same layout. RVS82.
+
+**Not built.** relaxTlsLe in the eval (no TLS specifier in the eval: `eval-specifier`); S-type X0REL and GPREL met in no program (the
+code is there; GPREL needs `--relax-gp`); rv7-triage's eval changes (code as data, the aliases) merge when it lands (`build-one` is
+where `code-as-data` goes); no gate step (RV9's row).
+
+**Shared files touched.** `arbace/asm/link.ae` (`build`'s riscv64 mode: `relax`, `no-relax`), `arbace/asm/riscv64/link.ae` (`:relax`,
+`:call-rd`), `bin/rv64i` (`eval-build`, `check`: `--relax`, `--no-relax`), `bin/rv64i-torture` (`eval`), `Makefile` (one target),
+`test/asm/rv64i/{check.bash,judge.ae,synth.bash,synth_check.ae,controls-torture.txt}`, `test/asm/controls-rv64i-synth.txt`. New:
+`arbace/asm/riscv64/torture_eval.ae`, `test/asm/rv64i/{controls-relax.txt,known-relax.edn,known-no-relax.edn,torture-eval-sample.txt}`.
+
+### Proposed (RVS80)
+
+- **RVS82 The torture packs' AOT path with `+relax` (F2).** (a) assemble the packs with `+relax`, as their producers' drivers do by
+  default (clang and gcc for riscv64-linux relax unless `-mno-relax`), the records written again on the host (`check --record`, `run
+  --record`); (b) keep RV64GC without `+relax`, the eval sample the relaxed coverage. *Recommended: (a)*: the packs are what the
+  compilers emit for a relaxing assembler; without it the AOT path never tests RV6's relaxation.
+- **RVS83 A weak reference to a linker-defined symbol (F1).** (a) `undef-weak?` false for a name the linker defines (`made`, lld's
+  addOptionalRegular defines a weak undefined one too), every torture ELF's digest moving once (the records written again on the host);
+  (b) leave it, the eval sample holding the gp pair apart. *Recommended: (a)*: ld.lld defines it; the gp pair is then whole.
+- **RVS84 The relaxed checks' place.** (a) `bin/rv64i check --relax` beside `check` wherever `check` runs (about 25 s more),
+  `--no-relax` and `bin/rv64i-torture eval` in the full tier; (b) all by hand. *Recommended: (a)*.

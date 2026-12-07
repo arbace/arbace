@@ -36562,3 +36562,32 @@ gcc's torture programs as riscv64 assembly for rv64i (doc/asm/RISCV64-SURVEY.md,
   -O2, -O3, -Os (the C crop's pair kept).
 - Keys: `bin/lib/rv64i-torture/*` in `arbace_crop_paths` (RVS20 (a)); `bin/lib/version.bash` itself is edited once. Nothing run
   under the gate; peak memory under 2 GiB.
+
+## 2026-12-07: rv64i's eval route over relaxed links (queue 614, VM; branch 614-rv64i-eval-relaxed, from mac/asm-rv-1207 9870988ea; RVS48 (b), RVS80 (a), proposals RVS82-RVS84)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RVS80, the eval route over relaxed links"), the user's RVS48 (b) of 2026-12-07:
+the eval route (rv7-core's `arbace/asm/riscv64/eval.ae`) linked only unrelaxed; now its layout follows RV6's relaxation pass, the
+same deletions and the same final addresses, so eval and AOT agree on relaxed links.
+- The narrowest interface, chosen over a second relaxation in the eval: `arbace.asm.riscv64.link/link` hands its pass's result to the
+  layout (`:relax`: each relaxed section's relocations, cumulative deletions and new types) and takes relaxCall's link register from
+  the caller (`:call-rd`, the jalr's rd, which the eval's zero placeholder does not hold). The eval's object under `+relax` keeps
+  RV5's instruction fixups as relocations on its placeholders (no bits made, AR5's rule), so the pass sees AOT's relocations; its
+  layout places each instruction and local symbol by the deletions before it (lld's anchors) and rewrites what the pass rewrote (a
+  call's jal or c.j, the removed lui and jalr dropped, a %lo rebased on x0 or gp). Considered: relaxing the eval's placeholder layout
+  itself (rv9-row's estimate, a second relaxCall/relaxHi20Lo12 to keep in step), and reading the relaxed AOT executable back (the
+  eval would then depend on AOT's bytes).
+- Sources: RV6's own `relax-pass` (lld 23.1.5's `lld/ELF/Arch/RISCV.cpp` as ported: relax, relaxCall, relaxHi20Lo12,
+  initSymbolAnchors), RV5's emit-one! (MCObjectStreamer::emitInstToData's newFragment after a linker-relaxable instruction). ld.lld
+  23.1.7 and llvm-objdump 23 run by hand once, for F1 below.
+- Checks: `bin/rv64i check --relax` 36 of 36 on both routes, forms whole (8,771), controls.txt's 21 and controls-relax.txt's r1-r3
+  failing (r1, r2: the eval laid out blind to the relaxation against the relaxed executable; r3: its run against AOT's); `--no-relax`
+  36 of 36 (8,775 forms); the default route unchanged (its forms byte for byte the base's). `bin/rv64i synth DIR --run`: rv9-row's
+  relaxation differential taken (`synth_check.ae`'s `build-relaxed` as is) with the eval of both links, 120 runs on six routes, none
+  failing, every eval's forms whole, the new control `relax-blind` failing. `bin/rv64i-torture eval` (main/rv7-torture 54c480693
+  merged for its packs; survey and journal conflicts kept both sides, `bin/lib/version.bash` both lines): the committed sample of
+  126 programs, both links, the forms whole but crt1's gp pair (F1), the eval's runs the AOT's, relaxed and unrelaxed AOT exits alike,
+  the control `relax-blind` failing; by hand a disjoint sample of 618 (every 10th passing program from the 6th), the same.
+- Found: F1, RV6's `undef-weak?` resolves a PC-relative reference to a weak undefined symbol the linker defines (crt1's
+  `__global_pointer$`) to 0 where ld.lld defines it (.sdata + 0x800; RVS83); F2, the torture packs' AOT path assembles without
+  `+relax`, so its relaxed link relaxes nothing (RVS82). Open: RVS82-RVS84; the merge of rv7-triage (its `code-as-data` goes in
+  `build-one`; `known-relax.edn` and `known-no-relax.edn` recorded again with its new programs).
