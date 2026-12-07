@@ -1852,6 +1852,18 @@
 
 (defn- fn-trait? [d] (contains? #{(lang "fn") (lang "fn_mut") (lang "fn_once")} d))
 
+(defn- fn-sugar-output
+  "queue 600l (slice 33b, the host's review batch H): a trait object's Fn sugar output as pretty_print_dyn_existential prints
+  it, the projection's term outside the principal's binder (`proj.skip_binder().term`): its bound regions not renamed, an
+  anonymous one elided (`&dyn for<'a> Fn(&'a u8) -> &u8`, rustc's; `-> &'a u8` was printed), a named one (`for<'q>`) by its
+  name, `:late` so that an erased print keeps it (`&dyn for<'q> Fn(&'q u8) -> &'q u8`)"
+  [t]
+  (cond (and (vector? t) (= :re-bound (first t)) (string? (second t)) (>= (count t) 3) (not= :anon (nth t 2))) [:re-bound (second t) :late]
+        (and (vector? t) (#{:dyn :fnptr :closure} (first t))) t
+        (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(if (map? %) (into {} (for [[k v] %] [k (fn-sugar-output v)])) (fn-sugar-output %)) (rest t)))
+        (vector? t) (mapv fn-sugar-output t)
+        :else t))
+
 (defn- print-dyn [data r]
   (let [[pre {:keys [principal projections autos]}] (name-binder (select-keys data [:principal :projections :autos]))
         print-r (print-optional-region? r)
@@ -1861,7 +1873,7 @@
                           (let [[d args] principal
                                 pre (str pre (print-def-path d []))]
                             [(if (and (fn-trait? d) (= :tuple (first (first args))) (= 1 (count projections)))
-                               (str pre (print-fn-sig-tail (second (first args)) (nth (first projections) 2)))
+                               (str pre (print-fn-sig-tail (second (first args)) (fn-sugar-output (nth (first (:projections data)) 2))))
                                (let [g (generics-any d)
                                      own (own-args-no-defaults d g (into [[:param -1 "Self"]] args))
                                      projs (sort-by #(path-name (if (number? (first %)) (data-sym (def-of (first %))) (first %))) projections)
@@ -1872,7 +1884,7 @@
 
 (defn- fn-trait-kind [d] (cond (= d (lang "fn")) 0 (= d (lang "fn_mut")) 1 (= d (lang "fn_once")) 2 :else nil))
 
-(declare region-names)
+(declare region-names printed-region-names)
 
 (defn ext-opaque-elided
   "queue 600k (s31b): the region an elided `'_` of another crate's opaque type PATH's bounds stands for (the interface writes
@@ -1983,10 +1995,19 @@
         ;; past the names the opaque type's bounds use, from 'a again for each bound: hashbrown's prepare_resize's `impl for<'b>
         ;; FnMut(&'b mut RawTableInner) + 'a`, where `impl FnMut(&mut RawTableInner)` was printed)
         ;; (queue 600k (s31b): within a function item's signature, the names its value uses, *binder-names*)
-        used (or *binder-names* (region-names clauses))
+        ;; (queue 600l, slice 33b: in an erased print, the names the printed value shows: its free named regions print `'_`,
+        ;; and rustc's used_region_names, over the erased type, does not see them: a local of another module's
+        ;; prepare_resize opaque type, `impl for<'a> FnMut(&'a mut RawTableInner) + '_`, its bound's binder 'a past none, not
+        ;; 'b past the bounds' `+ 'a`)
+        used (or *binder-names* (if *erased-regions* (printed-region-names clauses) (region-names clauses)))
         bind (fn [x]
                (let [vars (let [acc (java.util.LinkedHashSet.)]
                             (letfn [(walk [y] (cond (and (vector? y) (= :re-bound (first y)) (nil? (second y)) (>= (count y) 3) (not= :anon (nth y 2))) (.add acc y)
+                                                    ;; (queue 600l, slice 33b: and a `for<'y>` the bound writes, collect's `:for`,
+                                                    ;; typeck's erased `:inner`, by its name: pa1's ek2 `impl for<'y, 'a> Fn(&'y u8,
+                                                    ;; &'a u8) -> for<'y> &'y u8 + '_`, rustc's; a signature's own named regions,
+                                                    ;; `:late` or bare, are not the bound's)
+                                                    (and (vector? y) (= :re-bound (first y)) (string? (second y)) (#{:for :inner} (nth y 2 nil))) (.add acc y)
                                                     (and (vector? y) (#{:dyn :fnptr :closure} (first y))) nil
                                                     (vector? y) (doseq [z y] (walk z))
                                                     (map? y) (doseq [z (vals y)] (walk z))
@@ -1997,7 +2018,7 @@
                    ["" x]
                    (let [u (atom used)
                          fresh (fn [] (let [n (first (remove @u (map #(str "'" (char (+ 97 %))) (range 26))))] (swap! u conj n) n))
-                         names (into {} (for [v vars] [v (fresh)]))
+                         names (into {} (for [v vars] [v (or (second v) (fresh))]))
                          ren (fn ren [y] (cond (and (vector? y) (contains? names y)) [:re-bound (names y) :late]
                                                (and (vector? y) (keyword? (first y))) (into [(first y)] (map ren (rest y)))
                                                (vector? y) (mapv ren y)
@@ -2006,9 +2027,13 @@
                      [(str "for<" (str/join ", " (map names vars)) "> ") (ren x)]))))
         fparts (for [[[ins _] e] fns]
                  (if (contains? e :ret)
-                   (let [[pre [ins ret]] (bind [ins (:ret e)])]
+                   ;; (queue 600l, slice 33b: the output in a binder of its own, the projection's, whose names start from 'a
+                   ;; again: pretty_print_opaque_impl_type prints `return_ty`, a Binder, so: `impl for<'a> Fn(&'a u8) -> for<'a>
+                   ;; &'a u8 + '_`, rustc 1.100.1's MIR text; `-> &'a u8` was printed)
+                   (let [[pre ins] (bind ins)
+                         [rpre ret] (bind (:ret e))]
                      (str (when paren "(") pre (get fn-names (:kind e)) "(" (str/join ", " (map print-ty ins)) ")"
-                          (when-not (= unit ret) (str " -> " (print-ty ret))) (when paren ")")))
+                          (when-not (= unit ret) (str " -> " rpre (print-ty ret))) (when paren ")")))
                    nil))
         tparts (for [[[d args] items] trs]
                  (let [[pre [args items]] (bind [args items])
@@ -2136,7 +2161,12 @@
     (letfn [(walk [x] (cond (and (vector? x) (= :re-bound (first x)) (>= (count x) 3) (not= :anon (nth x 2))) (.add acc x)
                             ;; RF9b: a binder within (a trait object's, a fn pointer's) names its own; a closure's type
                             ;; prints by its span
-                            (and (vector? x) (#{:dyn :fnptr :closure} (first x))) nil
+                            ;; (queue 600l, slice 33b: and an opaque type's bounds, each bound its own binder, print-opaque's:
+                            ;; hashbrown's prepare_resize `for<'b, 'a> fn(&'b RawTableInner, &'a A, ..) -> Result<ScopeGuard<..,
+                            ;; impl for<'b> FnMut(&'b mut RawTableInner) + 'a>, ..>`, whose bound's region the signature's
+                            ;; binder took, `for<'b, 'a, 'c>` and `FnMut(&'c mut ..)`; the signature's late-bound regions appear
+                            ;; in its inputs, outside the opaque type)
+                            (and (vector? x) (#{:dyn :fnptr :closure :opaque} (first x))) nil
                             (vector? x) (doseq [y x] (walk y))
                             (map? x) (doseq [y (vals x)] (walk y))
                             :else nil))]
@@ -2146,6 +2176,17 @@
 (defn- region-names [x]
   (let [acc (java.util.HashSet.)]
     (letfn [(walk [x] (cond (and (vector? x) (#{:re-bound :re-early} (first x))) (when-let [n (if (= :re-early (first x)) (nth x 2) (second x))] (.add acc n))
+                            (vector? x) (doseq [y x] (walk y))
+                            (map? x) (doseq [y (vals x)] (walk y))
+                            :else nil))]
+      (walk x))
+    (set acc)))
+
+(defn- printed-region-names
+  "queue 600l (slice 33b): the region names X shows as print-region prints it (an erased print: the bound named ones alone)"
+  [x]
+  (let [acc (java.util.HashSet.)]
+    (letfn [(walk [x] (cond (and (vector? x) (#{:re-bound :re-early :re-static} (first x))) (when (print-optional-region? x) (.add acc (print-region x)))
                             (vector? x) (doseq [y x] (walk y))
                             (map? x) (doseq [y (vals x)] (walk y))
                             :else nil))]

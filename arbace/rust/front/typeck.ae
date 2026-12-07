@@ -59,11 +59,30 @@
 (def ^:private int-tys #{:int :uint})
 (def ^:private unit [:tuple []])
 
+(defn- opaque-own-region?
+  "queue 600l (slice 33b, the host's review batch H): a region an opaque type's bound binds itself, as collect writes it in the
+  bound's clauses: Fn sugar's elided `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound \"'y\" :for]` (the bound's binder,
+  not the signature's late-bound regions nor a body's)"
+  [r]
+  (and (vector? r) (= :re-bound (first r)) (or (number? (nth r 2 nil)) (= :for (nth r 2 nil)))))
+
 (defn- generalize
   "A type variable's value as generalization makes it (generalize.rs): each free region a fresh region variable, so two
   values of one written type are not the same type (the reborrows CoerceMany's LUB adds); bound regions kept"
   [t]
   (cond (and (vector? t) (#{:re-static :re-early :re-erased :re-var} (first t))) [:re-var (swap! *next-var* inc)]
+        ;; queue 600l (slice 33b, review batch H): an opaque type's bounds keep the regions they bind (opaque-own-region?), the
+        ;; others generalized: generalize.rs relates an opaque type's arguments, its bounds are no part of the type; the local
+        ;; of `let f = ek1(&k)` took the call's type with the bound's regions fresh variables, erased at writeback, `impl Fn(&u8)
+        ;; -> bool + '_`, rustc's `impl for<'a> Fn(&'a u8) -> bool + '_` (pa1's user1; the call's own fact kept the binder)
+        (and (vector? t) (= :opaque (first t)) (vector? (second t)))
+        (let [g (fn g [y] (cond (opaque-own-region? y) y
+                                (c/region? y) (generalize y)
+                                (and (vector? y) (#{:dyn :fnptr :opaque} (first y))) (generalize y)
+                                (vector? y) (mapv g y)
+                                (map? y) (into {} (for [[k v] y] [k (g v)]))
+                                :else y))]
+          (into [:opaque (g (second t))] (map #(if (vector? %) (generalize %) %) (drop 2 t))))
         ;; RF13e: a body's late-bound region (ReLateParam: the signature's `&[T]` liberated) is free too; one bound inside
         ;; the type (a fn pointer's binder) kept
         (and (vector? t) (= :re-bound (first t)) (not= :inner (nth t 2 nil))) [:re-var (swap! *next-var* inc)]
@@ -339,6 +358,21 @@
                           :else x))]
     (into [:dyn (into {} (for [[k v] (second t)] [k (b v)]))] (map f (drop 2 t)))))
 
+(declare fn-sugar-binder)
+
+(defn- opaque-bound-binder
+  "queue 600l (slice 33b, the host's review batch H): an opaque type's clause with its Fn bound's own regions as its binder's,
+  `:inner` (fn-sugar-binder's `[:re-bound nil :inner N-1]` for collect's Fn sugar `[:re-bound nil N]`; a `for<'y>` the bound
+  writes, collect's `[:re-bound \"'y\" :for]`, by its name), so that erasure keeps them as erase_regions keeps bound regions:
+  typeck's erase and writeback's erase-all"
+  [cl]
+  (let [for-inner (fn fi [x] (cond (and (vector? x) (= :re-bound (first x)) (string? (second x)) (= :for (nth x 2 nil))) [:re-bound (second x) :inner]
+                                   (and (vector? x) (#{:dyn :fnptr} (first x))) x
+                                   (vector? x) (mapv fi x)
+                                   (map? x) (into {} (for [[k v] x] [k (fi v)]))
+                                   :else x))]
+    (fn-sugar-binder (for-inner cl))))
+
 (defn- erase
   "A type's anonymous regions erased; 'static and the named ones kept (coercion's no-op case compares them)"
   [t]
@@ -350,6 +384,13 @@
         (c/region? t) [:re-erased]
         ;; (queue 600g: a trait object's binder kept, dyn-binder)
         (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase t)
+        ;; (queue 600l, slice 33b, the host's review batch H: and an opaque type's Fn bounds' binder, fn-sugar-binder's `[:re-bound
+        ;; nil :inner N-1]`, as the defining body's raw-bounds keep it (erase_regions keeps bound regions): a local of `ek1(&k)`'s
+        ;; type printed `impl Fn(&K) -> bool + '_`, rustc's `impl for<'a> Fn(&'a K) -> bool + '_`; the calls through the bound
+        ;; read its clauses as a trait object's, whose binder dyn-binder keeps)
+        ;; (a `for<'y>` written in the bound, `[:re-bound "'y" :for]`, its name kept as dyn-binder keeps an object's, `:inner`)
+        (and (vector? t) (= :opaque (first t)) (vector? (second t)))
+        (into [:opaque (mapv #(erase (opaque-bound-binder %)) (second t))] (map #(if (vector? %) (erase %) %) (drop 2 t)))
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase %) (map? %) (into {} (for [[k v] %] [k (erase v)])) :else %) (rest t)))
         (vector? t) (mapv erase t)
         :else t))
@@ -439,8 +480,22 @@
   [sig]
   (let [m (atom {})
         late? (fn [r] (and (vector? r) (= :re-bound (first r)) (not= :inner (nth r 2 nil))))
+        ;; (queue 600l, slice 33b: an opaque type's bounds bind their own regions, collect's Fn sugar `[:re-bound nil N]` and a
+        ;; written `for<'y>`'s `[:re-bound "'y" :for]`, left to the bound (typeck's erase keeps them, :inner); the signature's
+        ;; regions the bounds capture, `+ 'a`, instantiated with the rest: prepare_resize's call in resize_inner typed its
+        ;; ScopeGuard's `impl FnMut(&mut RawTableInner) + '_`, its bound's region a fresh variable, rustc's `impl for<'a> FnMut(&'a
+        ;; mut RawTableInner) + '_`)
+        bound? opaque-own-region?
         f (fn f [x] (cond (late? x) (or (get @m x) (let [v [:re-var (swap! *next-var* inc)]] (swap! m assoc x v) v))
                           (and (vector? x) (#{:fnptr :dyn} (first x))) x
+                          (and (vector? x) (= :opaque (first x)) (vector? (second x)))
+                          (let [g (fn g [y] (cond (bound? y) y
+                                                  (late? y) (f y)
+                                                  (and (vector? y) (#{:fnptr :dyn} (first y))) y
+                                                  (vector? y) (mapv g y)
+                                                  (map? y) (into {} (for [[k v] y] [k (g v)]))
+                                                  :else y))]
+                            (into [:opaque (g (second x))] (map #(if (vector? %) (f %) %) (drop 2 x))))
                           (and (vector? x) (keyword? (first x))) (into [(first x)] (map #(cond (vector? %) (f %) (map? %) (into {} (for [[k v] %] [k (f v)])) :else %) (rest x)))
                           (vector? x) (mapv f x)
                           (map? x) (into {} (for [[k v] x] [k (f v)]))
@@ -3613,6 +3668,12 @@
   (cond (and (vector? t) (= :re-bound (first t)) (= :inner (nth t 2 nil))) t   ; bound within the type: kept
         (c/region? t) [:re-erased]
         (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase-all t)   ; queue 600g: its binder kept
+        ;; queue 600l (slice 33b, review batch H): and an opaque type's Fn bounds' binder (opaque-bound-binder), as erase keeps it:
+        ;; a call's signature reaches writeback with the bound's regions as collect wrote them (sig-of's erase leaves the
+        ;; signature map alone; instantiate-late leaves them to the bound), so the local of `ek1(&k)` printed `impl Fn(&u8) ->
+        ;; bool + '_`, rustc's `impl for<'a> Fn(&'a u8) -> bool + '_` (pa1's user1; hashbrown's resize_inner's ScopeGuard)
+        (and (vector? t) (= :opaque (first t)) (vector? (second t)))
+        (into [:opaque (mapv #(erase-all (opaque-bound-binder %)) (second t))] (map #(if (vector? %) (erase-all %) %) (drop 2 t)))
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase-all %) (map? %) (into {} (for [[k v] %] [k (erase-all v)])) :else %) (rest t)))
         (vector? t) (mapv erase-all t)
         :else t))

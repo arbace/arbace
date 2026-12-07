@@ -138,6 +138,16 @@ core_essential() {
   return $st
 }
 
+# queue 600l (slice 33b, review batch H finding 4): an export's whole-file check, after core_check's export-line: no Clojure
+# reader position (`:line N, :column M`, a quoted literal's of the front end) left in FILE; its count on the standard error
+# and status 1 when one is
+rf_export_positions() {
+  local n; n=$(grep -c -E ':line [0-9]+, :column [0-9]+' "$1") || true
+  [ "${n:-0}" = 0 ] && return 0
+  echo "$2: $n lines of $1 hold a Clojure reader position (:line N, :column M; export-line strips them)" >&2
+  return 1
+}
+
 # RF12-P6: bin/rust-front core-export: the core bodies of test/rust/front/core-native.txt (a regex of names, then module files)
 # built by core-check through the 21 passes and written with their equality to rustc's built MIR (the pack rust-core-built)
 # into .tmp/rust-front/core/native-core.edn, which `run-built --native-core` takes (RF_CORE_NATIVE) in place of the record's
@@ -172,6 +182,7 @@ core_export() {
     # shellcheck disable=SC2086
     CORE_IFACE_EXTRA=$work/core/native-core-rsi-outside.iface-extra CORE_EXPORT_KEYS=$keys.sel CORE_EXPORT=$out core_check --records $files
     [ -s "$out" ] && echo "core-export: $(grep -c '^(core/body' "$out") bodies in $out ($(grep -c ':judge :instance' "$out") judged at the instance)"
+    [ -s "$out" ] && { rf_export_positions "$out" core-export || return 1; }
     return 0
   fi
   local dbg=1
@@ -187,7 +198,8 @@ core_export() {
   rm -f "$out"
   # shellcheck disable=SC2086
   CORE_DEBUG_ASSERTIONS=$dbg CORE_ONLY="$re" CORE_EXPORT_NAMES="$re" CORE_EXPORT=$out core_check --records $files
-  [ -s "$out" ] && echo "core-export: $(grep -c '^(core/body' "$out") bodies in $out ($(grep -c ':judge :instance' "$out") judged at the instance)"
+  [ -s "$out" ] && echo "core-export: $(grep -c '^(core/body' "$out") bodies in $out ($(grep -c ':judge :instance' "$out") judged at the instance)" &&
+    rf_export_positions "$out" core-export
 }
 
 # RUST-90 S4 (C2): the core bodies rsi's programs NAME... (default the eval cell's five samples) instantiate, as a core-export spec:
@@ -484,5 +496,6 @@ lib_export() {
   local cache=$work/$c; [ "$m" = "$work/std/deps/$c-modules.edn" ] && cache=$work/std
   cd "$root" && ALLOC_IFACE_ROUNDS=${LIB_IFACE_ROUNDS:-2} GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-2000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.alloc-check --crate "$c" --export "$libsrc" "$fd" "$cache" "$m" "$out" "$keys" 2>&1 |
     grep --line-buffered -v -E "$filt"
-  [ -s "$out" ] && echo "lib-export: $(grep -c '^(core/body' "$out") bodies of $c in $out"
+  [ -s "$out" ] && echo "lib-export: $(grep -c '^(core/body' "$out") bodies of $c in $out" &&
+    rf_export_positions "$out" lib-export
 }
