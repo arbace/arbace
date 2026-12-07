@@ -36602,7 +36602,7 @@ the RISC-V line resolved it).
   and the object's relocations. Fixed by llvm-mc's rule (llvm-project 23.1.5, `llvm/lib/MC/MCExpr.cpp`, `canExpand`: a variable whose value
   is in a section is kept outside a set), `arbace.asm.riscv64.obj/keep-var?`, also the eval's; probes byte for byte llvm-mc 23.1.7's.
   Regression program `test/asm/rv64i/weak-alias.s`. 26 runs fixed: 6,209 of 6,278 exit 0 (6,183 before). The amd64 and arm64 object
-  assemblers have the same fault (RVS82, not changed).
+  assemblers have the same fault (RVS98, not changed).
 - **The rest** (69): classed by reason in `test/asm/rv64i/torture-run-triage.edn` and seven new `:by-design` classes (dg-options not applied,
   .x flags not applied, GCC-only behaviour, gcc 9.1's expectations, musl's vsprintf over the test's vsnprintf, a producer's use of undefined
   behaviour, the exec stack of nested functions, frame pointers); none is rv64i's. Evidence: `bin/rv64i-torture native --record`
@@ -36613,8 +36613,8 @@ the RISC-V line resolved it).
   decoding it, as AOT runs it (the coordinator's first option); `fp-rm-static-legal.s` and controls c22-c24 (a new kind, `eval-verdict`)
   show the reserved rounding mode's SIGILL on both routes; fpexec.ae's wording; the moves' vectors noted.
 - **Alternatives considered**: marking `.word` programs AOT-only (the coordinator's second option: it would leave the eval blind to code
-  as data); fixing the alias rule in the shared `arbace.asm.obj` for every ELF arch (left to the asm crop's owner, RVS82); applying the
-  tests' dg-options in the packs now (a re-make of the packs: RVS84); an exec stack (RVS83); a computed `:native-same` class (RVS85).
+  as data); fixing the alias rule in the shared `arbace.asm.obj` for every ELF arch (left to the asm crop's owner, RVS98); applying the
+  tests' dg-options in the packs now (a re-make of the packs: RVS100); an exec stack (RVS99); a computed `:native-same` class (RVS101).
 - Checks: `bin/rv64i check` 38 of 38 with 24 controls, `synth --run`, `fp-check`, `go-check`, the riscv64 object verdict (15,739 of 15,762
   applicable, unchanged) and lld-check (951 of 951), the packs' `check --record` and `run --record`. Light lane, no gate. A mistake of
   mine: `bin/rv64i-torture` was edited while its 35-minute `check --record` ran; bash read the grown file after the run's last command and

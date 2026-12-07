@@ -2367,6 +2367,7 @@ where `code-as-data` goes); no gate step (RV9's row).
   (b) leave it, the eval sample holding the gp pair apart. *Recommended: (a)*: ld.lld defines it; the gp pair is then whole.
 - **RVS84 The relaxed checks' place.** (a) `bin/rv64i check --relax` beside `check` wherever `check` runs (about 25 s more),
   `--no-relax` and `bin/rv64i-torture eval` in the full tier; (b) all by hand. *Recommended: (a)*.
+
 ## As built: RV7, the torture triage (2026-12-07; branch rv7-triage, from mac/asm-rv-1207 9870988ea with mac/rv7-torture 54c480693 merged)
 
 The 95 failing runs of the torture packs ("As built: RV7, the torture packs") triaged: **one fault, in Arbace's assembler, not in
@@ -2389,7 +2390,7 @@ llvm-mc 23.1.7 writes them (before: the weak and global aliases' relocations mis
 `test/asm/rv64i/weak-alias.s` with `lib/strong-alias.s` (a weak alias against a strong definition elsewhere, its call, address and data
 word; exit 1 with the old rule, checked by reverting the rule for one run), run by `bin/rv64i check` on both routes. **The same fault is in
 the amd64 and arm64 object assemblers** (the shared `arbace.asm.obj` with no `*keep-var*` for their ELF writers: on a probe `call wk` /
-`bl wk` is relocated against `.text.impl`, llvm-mc's against `wk`): not changed here (RVS82).
+`bl wk` is relocated against `.text.impl`, llvm-mc's against `wk`): not changed here (RVS98).
 
 **The packs again** (`bin/rv64i-torture check --record`: the same 9,524 units and 6,278 of 6,332 programs linked, 3,443 ELFs' digests
 changed, those that link lite_malloc's object; then `run --record`):
@@ -2411,7 +2412,7 @@ that exit status in the class, any other status falls back to the symptom's clas
 | `:ref-fails` | 6 | as before: gcc 15.2 on x86-64 fails 20031003-1 and eeprof-1 too |
 | `:dg-options` | 15 | the test's own `dg-options` (`-fwrapv`, `-fno-strict-overflow`) not applied by the packs: 20040409-{1,2,3}w, 920612-1, 930529-1, pr22493-1, pr23047 (both producers at -O2), pr57124 (gcc) |
 | `:gcc-only` | 22 | a GCC behaviour clang lacks: bit-fields wider than int (bitfld-3, bitfld-5, pr32244-1, pr34971 at both levels), the builtins tests' folding (strchr, strncat, strrchr, memops-asm, strstr-asm), `__attribute__((optimize))` (alias-1, pr79043), label values (990208-1), the `__*printf_chk` folding (four tests) |
-| `:exec-stack` | 8 | gcc's nested functions (nestfunc-3, -5, -6, 20000822-1, both levels): the trampoline on the stack, PT_GNU_STACK RW (the link is lld's), a fetch fault as on Linux (RVS83) |
+| `:exec-stack` | 8 | gcc's nested functions (nestfunc-3, -5, -6, 20000822-1, both levels): the trampoline on the stack, PT_GNU_STACK RW (the link is lld's), a fetch fault as on Linux (RVS99) |
 | `:gcc-version` | 6 | gcc 9.1's expectations the later gccs do not meet: the -chk tests' counts (memcpy, memmove, memset, strcpy, strncpy) and frame-address |
 | `:libc-interposition` | 5 | lib/chk.c's vsnprintf over vsprintf, which musl implements by vsnprintf: an endless recursion to the stack's end (pr23484-chk, snprintf-chk, sprintf-chk, vsnprintf-chk, vsprintf-chk) |
 | `:x-flags` | 4 | builtins/abs-1: abs-1.x's `-fno-builtin-abs` not applied (all four builds; the brief's guess that it was the malloc fault was wrong) |
@@ -2452,18 +2453,18 @@ new; `known.edn` re-recorded: fp-rm-static-illegal's forms 8 of 8, the two new p
 `run` against the records and `native`.
 
 **Proposals.**
-- **RVS82 The alias rule for the other ELF assemblers.** (a) as built: riscv64's hook only; amd64's and arm64's object assemblers keep
+- **RVS98 The alias rule for the other ELF assemblers.** (a) as built: riscv64's hook only; amd64's and arm64's object assemblers keep
   resolving a weak or global alias's relocation to its target (shown on a probe; x86i's and a64i's musl programs would meet lite_malloc's
   fault the same way); (b) the rule made the shared `arbace.asm.obj`'s default for ELF (Mach-O and COFF keep theirs), with the amd64 and
   arm64 object checks and runs re-recorded by the asm crop's owner. *Recommended: (b)*, in the asm crop's next window.
-- **RVS83 Nested functions' trampolines.** (a) as built: `:exec-stack` by design, the link lld's (PT_GNU_STACK RW whatever the
+- **RVS99 Nested functions' trampolines.** (a) as built: `:exec-stack` by design, the link lld's (PT_GNU_STACK RW whatever the
   objects' `.note.GNU-stack`); (b) GNU ld's rule for riscv64 (an object's `.note.GNU-stack "x"` makes PT_GNU_STACK RWX) and emu's stack
   mapped executable under PF_X as Linux maps it: the 8 runs would then test the trampolines and `fence.i`. *Recommended: (a)*; nested
   functions are GNU C's alone and lld is the model.
-- **RVS84 The tests' own options.** (a) as built: `make` gives the corpus's common flags only, 19 runs classed `:dg-options`/`:x-flags`;
+- **RVS100 The tests' own options.** (a) as built: `make` gives the corpus's common flags only, 19 runs classed `:dg-options`/`:x-flags`;
   (b) `make` applies each test's `dg-options`, `dg-additional-options` and `.x` `additional_flags` (the packs re-made and re-pinned), as
   gcc's harness does. *Recommended: (b)*: 19 runs become real verdicts at the next `make`.
-- **RVS85 The triage's form.** (a) as built: a hand classification (`torture-run-triage.edn`, as the divergences files are) backed by a
+- **RVS101 The triage's form.** (a) as built: a hand classification (`torture-run-triage.edn`, as the divergences files are) backed by a
   scripted native record (`torture-native-results.edn`); (b) the class computed: a failure whose native status is the same is `:native-same`
   without a row. *Recommended: (a)*: the reasons are the triage's value, and (b) would also pass a fault shared by both targets' libc.
 
