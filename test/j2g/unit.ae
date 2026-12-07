@@ -3594,6 +3594,43 @@
       (check "jb5: control: with no class translated no function is written"
              (empty? (first (run (constantly false))))))))
 
+(defn test-fold-order
+  "JBS51 (a) (doc/go/JAVA-BASE-SURVEY.md): String.UNICODE_CASEFOLD_ORDER is jrt's own Java FoldCaseComparator's one
+  instance, as CASE_INSENSITIVE_ORDER is CaseInsensitiveComparator's: with the class translated, out/support-forms
+  declares String_UNICODE_CASEFOLD_ORDER and its init runs the class's initializer and sets it, out/support-table-forms
+  gives String's REPL table the field, and Class.getName answers jdk26u's name (out/java-name). Control: with only
+  CaseInsensitiveComparator translated, none of it (and CASE_INSENSITIVE_ORDER's all)."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        fc "jdk/internal/jrt/FoldCaseComparator"
+        ci "jdk/internal/jrt/CaseInsensitiveComparator"
+        run (fn [ts]
+              (let [mw (let [mw {:T ts :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+                         (assoc mw :subclass-index (m/make-subclass-index mw)))]
+                (binding [m/*w* mw env/*declared* (:classes e) edge/*edge* e]
+                  (with-redefs [m/translated? (fn [n] (contains? ts n)) m/trivial-init? (constantly false)]
+                    (try (vec (concat (doall (out/support-forms)) (doall (out/support-table-forms))))
+                         (catch Throwable t
+                           (when (System/getenv "J2G_UNIT_SHOW") (.printStackTrace t))
+                           [(str "threw: " t)]))))))
+        has (fn [forms x] (boolean (some #(= x %) (tree-seq coll? seq forms))))
+        facts (fn [forms] [(has forms 'String_UNICODE_CASEFOLD_ORDER)
+                           (has forms '(FoldCaseComparator_Init))
+                           (has forms '(set! String_UNICODE_CASEFOLD_ORDER FoldCaseComparator_INSTANCE))
+                           (has forms "UNICODE_CASEFOLD_ORDER")
+                           (has forms '(set! String_CASE_INSENSITIVE_ORDER CaseInsensitiveComparator_INSTANCE))
+                           (has forms "CASE_INSENSITIVE_ORDER")])
+        both (run #{fc ci})
+        one (run #{ci})]
+    (check "fold-order: the var, the initializer's call, its value and String's field, beside CASE_INSENSITIVE_ORDER's"
+           (= [true true true true true true] (facts both)) (pr-str (facts both) (take 1 both)))
+    (check "fold-order: control: with only CaseInsensitiveComparator translated, none of it"
+           (= [false false false false true true] (facts one)) (pr-str (facts one) (take 1 one)))
+    (check "fold-order: Class.getName's names, jdk26u's nested classes of String"
+           (= ["java.lang.String$FoldCaseComparator" "java.lang.String$CaseInsensitiveComparator"] (map out/java-name [fc ci])))))
+
 (defn test-sealed
   "JBS54 (a) (doc/go/JAVA-BASE-SURVEY.md): j2g writes a sealed class's permitted subclasses into its ClassInfo (Sealed,
   Permits; jrt's Class.isSealed and getPermittedSubclasses read them): out/permits gives a permits clause's classes of the
@@ -3733,6 +3770,7 @@
   (test-names-in)
   (test-clinit-chain)
   (test-jb5)
+  (test-fold-order)
   (test-sealed)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)

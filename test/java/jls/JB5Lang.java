@@ -1,14 +1,17 @@
 /*
  * @test
  * @summary JB5 (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): java.lang's and java.util's members jrt gained
- *          (String's compareToFoldCase, equalsFoldCase and splitWithDelimiters; System.mapLibraryName, System.load
+ *          (String's compareToFoldCase, equalsFoldCase, UNICODE_CASEFOLD_ORDER (JBS51 (a)) and splitWithDelimiters;
+ *          System.mapLibraryName, System.load
  *          and Runtime.load (by design: no library loads, the JDK's errors for a file that does not load),
  *          Runtime.runFinalization; Date's deprecated setters and toLocaleString; ClassLoader(String, ClassLoader),
  *          getClassLoadingLock, findClass(String, String), findLibrary, findResource(String, String),
  *          findResources, resources, getSystemResource(s), getSystemResourceAsStream), against the JDK's run
  */
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 
@@ -28,6 +31,19 @@ public class JB5Lang {
         }
         System.out.println("compareToFoldCase(null): " + thrown(() -> "a".compareToFoldCase(null)).replaceAll(":.*", ""));
         System.out.println("equalsFoldCase(null): " + "a".equalsFoldCase(null));
+        // JBS51 (a): String.UNICODE_CASEFOLD_ORDER, a stable sort's order of equal folds kept
+        List<String> words = new ArrayList<>(List.of("STRASSE", "b", "Straße", "a", "\uFB03", "FFI", "A", "ffi", "\u00B5", "\u039C"));
+        words.sort(String.UNICODE_CASEFOLD_ORDER);
+        System.out.println("UNICODE_CASEFOLD_ORDER: " + words + " " + String.UNICODE_CASEFOLD_ORDER.getClass().getName() + " "
+                           + (String.UNICODE_CASEFOLD_ORDER instanceof java.io.Serializable) + " "
+                           + Integer.signum(String.UNICODE_CASEFOLD_ORDER.compare("Fu\u00DF", "FUSS")) + " "
+                           + Integer.signum(String.UNICODE_CASEFOLD_ORDER.compare("a", "B")));
+        try {
+            System.out.println("UNICODE_CASEFOLD_ORDER by reflection: "
+                               + (String.class.getField("UNICODE_CASEFOLD_ORDER").get(null) == String.UNICODE_CASEFOLD_ORDER));
+        } catch (ReflectiveOperationException ex) {
+            System.out.println("UNICODE_CASEFOLD_ORDER by reflection: " + ex);
+        }
         String s = "a1b22c333";
         for (int limit : new int[] {0, 1, 2, 3, -1}) {
             System.out.println("splitWithDelimiters(\\d+, " + limit + "): " + Arrays.toString(s.splitWithDelimiters("\\d+", limit)));
