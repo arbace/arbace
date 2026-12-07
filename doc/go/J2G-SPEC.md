@@ -1852,7 +1852,7 @@ with a `jrt.ClassInfo`, in two steps (amendment J1, accepted 2026-10-08):
 - `C_class`'s variable initializer, a `jrt.Define` call, gives the hierarchy only: `Name`,
   `Modifiers`, `Kind`, `Super`, `Interfaces`, `Declaring`, `Simple`, `Go`.
 - An `init` function sets the function and table fields (`IsInstance`, `Init`, `Enum`,
-  `FromFn`, `Fields`, `Methods`, `Ctors`) through `(.Info C_class)`, which returns the class's
+  `FromFn`, `Fields`, `Methods`, `Ctors`, and `Sealed`, `Permits` for a sealed class) through `(.Info C_class)`, which returns the class's
   `*jrt.ClassInfo`.
 
 Go rejects the initialization cycles that Java's mutually referring classes make (class A's
@@ -1876,6 +1876,7 @@ the same for its own classes and its stand-ins (§4.3).
 | `Init` | `C_Init` | `Class.forName(name, true, ...)`, static field access and `newInstance` through reflection; `Class.forName(name, false, loader)` and `ClassLoader.loadClass` find the class without it, its initializer then running at the first active use (A18 of the Ghidra case study's G2 plan, checked: `bin/j2g-unit`'s `forname:`, the run `test/programs/reflect-meta`'s `rm.Lazy`); a program's class is never one initialized at start (§6.2, `arbace.j2g.start`: the runtime's alone) |
 | `Enum` | the constants in order | `getEnumConstants`, `Enum.valueOf` |
 | `FromFn` | for a functional interface: wraps an `IFn` into its adapter (§7.11); set on every interface `Compiler.FISupport` may adapt, the `@FunctionalInterface` ones (amendment R13), by `arbace/lang`'s `j2g_fromfn.go` (§7.11, amendment E5) | `jrt.AdaptFn`, `Reflector`'s functional interface adaptation, `isAnnotationPresent(FunctionalInterface)` |
+| `Sealed`, `Permits` | a sealed class (its forms' `^:sealed`, or an enum with a constant's class body, JLS 8.9) and its permitted subclasses of the world: a permits clause's in order, else its direct subtypes in definition order (`arbace.j2g.out/permits`; JBS54 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"); the interpreter's classes give `PermitNames`, by binary name | `isSealed`, `getPermittedSubclasses` |
 
 The tables' entry types (jrt's `class.ae`):
 

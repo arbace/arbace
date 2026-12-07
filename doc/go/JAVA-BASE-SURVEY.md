@@ -625,11 +625,11 @@ the locks 18), 50 provided and the pool's 8 left (below), and the `ReadLock` and
 | `Enum.describeConstable` | JB1 | its support function is written once `Enum$EnumDesc` is in the closure (JB1's list): nothing more to do here |
 | `System.getLogger(String, ResourceBundle)` | JB1 | `LoggerFinder` (JB1's list) |
 | `ForkJoinPool`'s factory family (2 constructors, `defaultForkJoinWorkerThreadFactory`, `getFactory`) | JB1, JBS55 | `ForkJoinWorkerThreadFactory` is not in the world |
-| `ForkJoinPool.newTaskFor` 2, `submitWithTimeout`, `invokeAllUninterruptibly` | JBS55 | over translated types (`RunnableFuture`, `Consumer`, `List`): support functions over jrt's `InterruptibleTask`, which jrt has (its `NewTaskFor_*` and `SubmitWithTimeout`) |
-| `Class.getPermittedSubclasses` | JBS54 | the forms' `permits` are not in `ClassInfo` |
+| `ForkJoinPool.newTaskFor` 2, `submitWithTimeout`, `invokeAllUninterruptibly` | JBS55 | built in the second round (below); over translated types (`RunnableFuture`, `Consumer`, `List`): support functions over jrt's `InterruptibleTask`, which jrt has (its `NewTaskFor_*` and `SubmitWithTimeout`) |
+| `Class.getPermittedSubclasses` | JBS54 | built in the second round (below); the forms' `permits` were not in `ClassInfo` |
 | `InvocationHandler.invokeDefault` | JBS52 | a non-virtual call of a default method: JB4's `findSpecial` needs the same |
 | `RecordComponent.getAnnotatedType` | JBS58 | `TypeAnnotationSupport` has no entry for a record component |
-| `String.UNICODE_CASEFOLD_ORDER` | JBS51 | a `Comparator` (translated): jrt's overlay Java, converted on the host |
+| `String.UNICODE_CASEFOLD_ORDER` | JBS51 | built in the second round (below): a `Comparator` (translated), jrt's overlay Java |
 | `URLClassLoader`'s `definePackage`, `findClass`, `getPermissions`; `ResourceBundle`'s `clearCache` 2, `getBundle` with a `Control` 3, `Control`'s `needsReload`, `newBundle` | JBS57 | jrt's own Java (overlay): `bin/jrt-convert update` on the host |
 
 
@@ -669,3 +669,63 @@ the locks 18), 50 provided and the pool's 8 left (below), and the `ReadLock` and
 - **JBS58 `RecordComponent.getAnnotatedType`.** (a) `TypeAnnotationSupport`'s `buildAnnotatedType` over the component's
   generic type with its type annotations from the forms (none kept today: an `AnnotatedType` without annotations, as the
   JDK gives for an unannotated component); (b) left absent. *Recommended: (a)*, small, with JB1.
+
+### JB5's second round: JBS51, JBS54, JBS55, JBS56 as built (2026-12-07, VM, queue 621)
+
+The user's decisions of 2026-12-07 (through the host): JBS50 to JBS58 as recommended, JBS57 (b). Built in this round:
+JBS51 (a), JBS54 (a), JBS55 (a)'s four, JBS56 (a). Waiting for their windows: JBS52 with JB4, JBS57 with JB3, JBS58 and
+the pool's factory family with JB1. java.base's merges are held: the branch grows.
+
+- **JBS56 (a)**, `bin/jrt manifest --api` (`test/jrt/manifest_api.ae`): `test/jrt/manifest.ae` and `tables.ae` work on
+  class data from a source, the running JDK by reflection on the frozen JVM (`test/jrt/manifest_jvm.ae`, `bin/jrt
+  manifest`, which also records HotSpot's `getMethods` order of the overloads the tables list more than once,
+  `test/jrt/manifest-order.edn`) or java.base's class files from `jdk/platform/java.base.decls` (the platform pin's, as
+  `classfiles.py` reads them) with that recorded order, on the tools' host (about 5 s, 1 GiB; `make jrt-manifest`). The
+  order file was bootstrapped from the base's `reflect_tables.ae`, which the frozen JVM wrote. Proof: at the base
+  (126ac68cb) with JB5's two manifest rules off, `--api` writes `manifest.edn`, `manifest_test.ae` and `reflect_tables.ae`
+  byte for byte; with them on, exactly the 13 members they add; on the branch, the committed files byte for byte (and
+  again after this round's jrt members: `getPermittedSubclasses` added).
+- **JBS55 (a)**: `ForkJoinPool.newTaskFor` 2, `submitWithTimeout`, `invokeAllUninterruptibly` are j2g's support functions
+  (`J2g_ForkJoinPoolNewTaskForRunnable`, `...Callable`, `...SubmitWithTimeout`, `...InvokeAllUninterruptibly`) over jrt's pool:
+  `newTaskFor` gives jdk26u's interruptible adapters outside a worker and the plain adapted tasks in one (those are
+  `RunnableFuture`s now, as jdk26u's), protected as jdk26u's; `submitWithTimeout`'s timeout action is jdk26u's
+  `TimeoutAction` (the action applied to the task, then its runner interrupted; `cancel(true)` with no action);
+  `invokeAllUninterruptibly` is jrt's `InvokeAllUninterruptibly` (jdk26u's: each element adapted and executed, joined last
+  to first, every task cancelled on a throw), its list an `ArrayList`. jdk26u's own pool calls none of them on itself (its
+  `submit` adapts directly), so a call through the static type is the whole contract: no override dispatch.
+- **JBS54 (a)**: `ClassInfo.Sealed`, `Permits` and `PermitNames`, read by `Class.isSealed` and `getPermittedSubclasses`
+  (null when not sealed, a new array each call). j2g writes them in a class's registration (`arbace.j2g.out/permits`): a
+  class its forms declare sealed, its permits clause's classes of the world in their order (one outside the world left
+  out, as the JVM leaves out one it cannot load), or with none its direct subtypes in the analysis's definition order
+  (javac infers those of the compilation unit, by position); an enum with a constant's class body (JLS 8.9), those
+  classes. The interpreter's classes the same rule over its compilation (`arbace.classes.interp/permitted`), by binary
+  name through the host (`Compiler$CF$Host.permits`, `CFGo.setPermitted`), found by `ForName` at each call (a later
+  compilation's class too, as the JVM loads the attribute's classes then). jrt's own sealed classes as java.base's class
+  files declare them: `Executable`, `Thread.Builder` and its `OfPlatform`, `OfVirtual`, `Reference` (its fourth,
+  `FinalReference`, which jrt lacks, left out: the one divergence, not in the program). The JVM's filter of a permitted
+  class that is not a direct subtype (`Class.isDirectSubType`) is not applied: javac refuses such a permits clause, so no
+  forms have one.
+- **JBS51 (a)**: `String.UNICODE_CASEFOLD_ORDER` is jrt's own Java, `jdk.internal.jrt.FoldCaseComparator` (its `compare`
+  `String.compareToFoldCase`, JB5's support function; not `Serializable`, as jdk26u's `String$FoldCaseComparator`), read
+  without javac on the tools' host as queue 620 read its overlay classes (`read-jdk --check --no-javac` against
+  `jdk/platform`; `CaseInsensitiveComparator` read the same way gives its committed forms byte for byte), wired by j2g as
+  `CASE_INSENSITIVE_ORDER` is (the root of its `<clinit>`, `String_UNICODE_CASEFOLD_ORDER` in `j2g_support` set at start,
+  String's REPL table's field, `Class.getName`'s `java.lang.String$FoldCaseComparator`). `arbace/j2g/start.ae`'s list of
+  the classes initialized at start, generated from runs, does not name it yet: compiled code keeps its guard.
+
+**Not measured yet** (the user's plan of the evening: the VM suspended once the last Rust measure ended): the program
+record again (`bin/j2g --program` over the jrt world, then `bin/jrt-coverage --api`; the first round's 116 of 178 should
+gain the 4 pool members, `getPermittedSubclasses` and `UNICODE_CASEFOLD_ORDER`), the arm64 build that compiles this round's
+Go (j2g's `Sealed`/`Permits` writes, the `setPermitted` native, the interpreter's call) and `bin/java-check --essential` on
+it, and the two programs' interpreted runs (their forms read without javac on the VM, ready): left for the next window.
+
+**Proof.** On the VM (arm64): jrt's Go tests 171 of 184 pass and one skips, the 12 others the 11 that read the frozen JVM's
+testdata and `TestRuntimeErrorMessages`, as at the base; the 13 `TestJB5*` pass (`TestJB5PoolTasks`, `TestJB5Sealed` new).
+`TestProcessHandles` failed once on the branch and once in ten runs at the base: it reads a child's command line before
+`sh -c "exec sleep 10"` has exec'd (a race of its own, not this round's). `bin/j2g-unit` 420 pass (408 before; the families
+`sealed` 9 and `fold-order` 3 new, `jb5` amended), its 2 failures and 2 skips the families that need the platform's class
+files. `bin/jrt manifest --api` regenerated the three files (`getPermittedSubclasses` added). The programs
+`test/java/jls/JB5Lang.java` (`UNICODE_CASEFOLD_ORDER`, JDK 26's) and `JB5Reflection.java` (`sealed()`; the VM's JDK 25
+prints what its lines expect) wait for their JDK 26 references on the host. On the host: `bin/jrt-convert update` and
+`verify` (`FoldCaseComparator`'s forms afresh), `bin/jrt manifest` on the frozen JVM (the same three files and the order
+file), the JB5 programs' references and levels, `bin/jrt test`, `bin/j2g-unit`, the gate.

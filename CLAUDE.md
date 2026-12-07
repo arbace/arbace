@@ -98,7 +98,8 @@ Prior art:
   doc/classes/REPR-JAVA-SUITE-SURVEY.md, "As built: option A"), the edges' JVM recordings (`bin/j2g-edge --jvm`, the oracle tier's since
   2026-11-30: HotSpot's orders of `getDeclaredMethods` and the frozen jar's Arbace classes, which the own recorder keeps;
   `bin/javac-vendor edge --jvm` and `edge-verify --jvm`, the oracle tier's `javac-edge-jvm` since 2026-11-30 likewise) and the data generators (`bin/jrt testdata|manifest|standins`,
-  `jrt-coverage`); a JDK is the reference javac `bin/javac-vendor classes` compares javac on Arbace
+  `jrt-coverage`; since JBS56 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5", `bin/jrt manifest --api` writes the same files on
+  the tools' host from the platform's class files and the order the JVM's run records, `test/jrt/manifest-order.edn`); a JDK is the reference javac `bin/javac-vendor classes` compares javac on Arbace
   with. Nothing of repr/java starts a JVM (JN6, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built:
   JN6"), and since JN7 ("As built: JN7") nothing of `bin/jrt-convert` either: the JDK build's
   tools of its generate step run as Java forms on javac's tool
