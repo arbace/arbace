@@ -115,7 +115,8 @@
   {:hi20 [12 20 false] :lo12-i [20 12 false] :12-i [20 12 false] :lo12-s [0 32 false] :pcrel-hi20 [12 20 true]
    :pcrel-lo12-i [20 12 true] :pcrel-lo12-s [0 32 true] :jal [12 20 true] :branch [0 32 true] :rvc-jump [2 11 true]
    :rvc-branch [0 16 true] :rvc-imm [0 16 false] :call [0 64 true] :call-plt [0 64 true] :qc-e-branch [0 48 true]
-   :qc-e-32 [16 32 false] :qc-abs20-u [0 32 false] :qc-e-call-plt [0 48 true] :nds-branch-10 [0 32 true]})
+   :qc-e-32 [16 32 false] :qc-abs20-u [0 32 false] :qc-e-call-plt [0 48 true] :nds-branch-10 [0 32 true]
+   :qc-access-16 [0 0 false] :qc-access-32 [0 0 false]})
 
 (def ^:private tls-hi
   "The specifiers whose relocation makes its symbol STT_TLS (RISCVELFObjectWriter::getRelocType)."
@@ -196,6 +197,14 @@
         [(with-meta [0 8 (fixup-expr x) [:call-plt (lr true)] true 0] (fx-meta x))])
       "PseudoAddTPRel" (let [x (:expr (v "src"))] [(with-meta [0 4 (fixup-expr x) [[:reloc 32] (lr true)] false 0] (fx-meta x))])
       "PseudoTLSDESCCall" (let [x (some (fn [[_ y]] (:expr y)) v)] [(with-meta [0 4 (fixup-expr x) [[:reloc 65] false] false 0] (fx-meta x))])
+      ;; expandPseudoQCAccess: the load or store, and with +relax alone its %qc.access symbol's fixup_qc_access_16 or _32 (by the
+      ;; instruction's size), linker relaxable, never resolved in the assembler (RVS107 (a)'s print level made the pseudos encode)
+      ("PseudoQCAccessLB" "PseudoQCAccessLBU" "PseudoQCAccessLH" "PseudoQCAccessLHU" "PseudoQCAccessLW" "PseudoQCAccessSB"
+       "PseudoQCAccessSH" "PseudoQCAccessSW" "PseudoQCAccessC_LBU" "PseudoQCAccessC_LH" "PseudoQCAccessC_LHU" "PseudoQCAccessC_LW"
+       "PseudoQCAccessC_SB" "PseudoQCAccessC_SH" "PseudoQCAccessC_SW")
+      (when relax
+        (let [x (:expr (v "expr"))]
+          [(with-meta [0 (:size e) (fixup-expr x) [(if (= 2 (:size e)) :qc-access-16 :qc-access-32) true] false 0] (fx-meta x))]))
       (vec (for [[_ y] (sort-by key (or v {})) :let [x (:expr y)] :when x
                  :let [[k rc] (or (fixup-kind op (:spec x) s)
                                   (o/unsupported :fixup-kind (str "a fixup of " op " (" (format-of op) ") " (pr-str (:e x)))))]]
@@ -457,6 +466,7 @@
   (let [[k lr] kind]
     (cond (vector? k) false
           (= k :align) false
+          (#{:qc-access-16 :qc-access-32} k) false
           (and lr (relax-reloc? k)) false
           (and resolved pcrel) (pcrel-resolved? ctx (:add v) c)
           :else resolved)))
@@ -464,7 +474,7 @@
 (defn- reloc-extra [ctx kind foff]
   (let [[k lr] kind]
     (when (and kind (not= k :align))
-      {:before (when-let [vendor (case k (:qc-e-branch :qc-abs20-u :qc-e-32 :qc-e-call-plt) "QUALCOMM" :nds-branch-10 "ANDES" nil)]
+      {:before (when-let [vendor (case k (:qc-e-branch :qc-abs20-u :qc-e-32 :qc-e-call-plt :qc-access-16 :qc-access-32) "QUALCOMM" :nds-branch-10 "ANDES" nil)]
                  ;; maybeAddVendorReloc: a local symbol of the vendor's name, valued 0, registered when first used
                  (let [n (str vendor "\u0000vendor") s (o/symbol! ctx n)]
                    (when-not (:var @s)
@@ -508,6 +518,7 @@
       :qc-e-call-plt (do (range! 32) (align2!)
                          (bit-or (bit-shift-left (bits 16 16) 32) (bit-shift-left (bit 12) 31) (bit-shift-left (bits 5 6) 25)
                                  (bit-shift-left (bits 13 3) 17) (bit-shift-left (bits 1 4) 8) (bit-shift-left (bit 11) 7)))
+      (:qc-access-16 :qc-access-32) 0
       :nds-branch-10 (do (range! 11) (align2!)
                          (bit-or (bit-shift-left (bit 10) 31) (bit-shift-left (bits 5 5) 25) (bit-shift-left (bits 1 4) 8)))
       (o/unsupported :fixup-kind (str "a resolved " k)))))
@@ -552,7 +563,7 @@
       pcrel (case k :pcrel-hi20 23 :pcrel-lo12-i 24 :pcrel-lo12-s 25 :jal 17 :branch 16 :rvc-jump 45 :rvc-branch 44
                   (:call :call-plt) 19 :qc-e-branch 193 :qc-e-call-plt 195 :nds-branch-10 241
                   (o/fail "unsupported relocation type"))
-      :else (case k :hi20 26 :lo12-i 27 :lo12-s 28 :qc-e-32 194 :qc-abs20-u 192
+      :else (case k :hi20 26 :lo12-i 27 :lo12-s 28 :qc-e-32 194 :qc-abs20-u 192 :qc-access-16 196 :qc-access-32 197
                   :rvc-imm (o/fail "No relocation for CI-type instructions")
                   (o/fail "unsupported relocation type")))))
 

@@ -54,6 +54,7 @@
               :triple triple
               :mcpu (second (re-find #"-mcpu[= ](\S+)" mc))
               :mattr (vec (mapcat #(str/split % #",") (map second (re-seq #"--?mattr[= ](\S+)" mc))))
+              :abi (second (re-find #"-?-target-abi[= ]+([^\s<>|]+)" mc))
               :defsyms (into {} (for [[_ k v] (re-seq #"--?defsym[= ](\w+)=(-?\w+)" mc)] [k (Long/decode v)]))
               :prefixes (set (if (seq pfx) pfx ["CHECK"]))})))))
 
@@ -103,6 +104,11 @@
     (re-pattern (apply str parts))))
 
 (defn- collapse ^String [^String s] (str/trim (str/replace (str s) #"\s+" " ")))
+
+(defn- collapse-lines
+  "FileCheck's view of an output: each line's runs of white space as one space (the lines kept)."
+  ^String [^String s]
+  (str/join "\n" (map #(str/replace % #"[ \t]+" " ") (str/split (str s) #"\n" -1))))
 
 (defn message-meets? [^String msg ^String fragment]
   (boolean (try (re-find (fc-pattern fragment) (collapse msg)) (catch Exception _ (str/includes? (collapse msg) (collapse fragment))))))
@@ -180,13 +186,16 @@
                                                       :else :none)))
             style (if (> (long (get votes :after 0)) (long (get votes :before 0))) :after :before)
             cache (atom {})
-            assembled (fn [r]
-                        (let [k [(:rv64 r) (:mcpu r) (:mattr r) (:defsyms r)]]
-                          (or (@cache k)
-                              (let [st (enc/initial-state (:rv64 r) (:mcpu r) (:mattr r))
-                                    res (into {} (enc/assemble-items st items (:defsyms r) src))]
-                                (swap! cache assoc k res)
-                                res))))
+            assembled* (fn [r]
+                         (let [k [(:rv64 r) (:mcpu r) (:mattr r) (:defsyms r)]]
+                           (or (@cache k)
+                               (let [st (enc/initial-state (:rv64 r) (:mcpu r) (:mattr r))
+                                     ws (atom [])
+                                     res (binding [enc/*warnings* ws] (into {} (enc/assemble-items st items (:defsyms r) src)))
+                                     v {:res res :warnings (reduce (fn [m [i w]] (update m i (fnil conj []) w)) {} (filter first @ws)) :st st}]
+                                 (swap! cache assoc k v)
+                                 v))))
+            assembled (fn [r] (:res (assembled* r)))
             place (fn [i] (if-let [ks (by-line i)]
                             (first (filter insn-item? ks))
                             (item-at-place lines by-line i style)))
@@ -244,14 +253,24 @@
                                    (= (bit-and word (long m)) (long v)) [id :encode :pass ""]
                                    :else [id :encode :fail (format "mismatch: %s %x, stated %x (mask %x) | %s" insn word v m (pr-str (first (items k))))])))))))
             ;; an error line: `error: TEXT`; or, under a prefix only `not llvm-mc` runs check, a line that is an error's text
-            ;; alone (the vector tests' `CHECK-ERROR: instruction requires the following: ...`)
+            ;; alone (the vector tests' `CHECK-ERROR: instruction requires the following: ...`; since RV9+, the mnemonic spell
+            ;; checker's `did you mean: ...`, invalid-instruction-spellcheck's)
             not-only? (fn [p] (let [rs (filter #((:prefixes %) (prefix-base p)) runs)] (and (seq rs) (every? :not? rs))))
             errs (for [[i ^String l] (map-indexed vector lines)
                        :let [[_ p rest*] (or (re-find #"(?:#|//|;)\s*([A-Za-z0-9_-]+):\s*(.*?error:.*)$" l)
-                                             (let [[_ p t :as m] (re-find #"(?:#|//|;)\s*([A-Za-z0-9_-]+):\s*(instruction requires the following:.*)$" l)]
-                                               (when (and m (not-only? p)) [nil p (str "error: " t)])))]
+                                             (let [[_ p t :as m] (re-find #"(?:#|//|;)\s*([A-Za-z0-9_-]+):\s*(instruction requires the following:.*|did you mean: .*)$" l)]
+                                               (when (and m (not-only? p)) [nil p (str "error: " t)]))
+                                             ;; RVS122 (a) (the user, 2026-12-07): every other line of a prefix only `not
+                                             ;; llvm-mc` runs check (a note, the echoed statement, the caret): text, judged
+                                             ;; in the run's stream as FileCheck reads it
+                                             (let [[_ p t :as m] (re-find #"(?:#|//|;)\s*([A-Za-z][A-Za-z0-9_-]*):(?:\s(.*)|)$" l)]
+                                               (when (and m (not-only? p) (not (str/ends-with? p "-NOT")))
+                                                 [nil p (str "text: " (or t ""))])))]
                        :when (and p (not (str/includes? l "RUN:")) (not (str/starts-with? p "RUN")))]
                    (let [[_ msg] (re-find #"error:\s*(.*?)\s*$" rest*)
+                         ctext (cond (str/starts-with? rest* "text: ") (subs rest* 6)
+                                     (re-find #"error:" l) rest*
+                                     :else (str/replace-first rest* #"^error: " ""))
                          target (cond
                                   (re-find #"\[\[#?@LINE\]\]" rest*) i
                                   (re-find #"\[\[#?@LINE\+(\d+)\]\]" rest*) (+ i (Long/parseLong (second (re-find #"\[\[#?@LINE\+(\d+)\]\]" rest*))))
@@ -259,7 +278,59 @@
                                   (re-find #"^(\d+):\d+: (?:error|warning|note)" rest*) (dec (Long/parseLong (second (re-find #"^(\d+):\d+:" rest*))))
                                   (re-find #"^(?:<stdin>|\{\{[^}]*\}\}|[^ :]*):(\d+):" rest*) (dec (Long/parseLong (second (re-find #"^(?:<stdin>|\{\{[^}]*\}\}|[^ :]*):(\d+):" rest*))))
                                   :else nil)]
-                     [i p msg target]))
+                     [i p msg target ctext]))
+            ;; RV9+ (the read deferred; RVS109 (a)), RVS122 (a): the run's lines as FileCheck reads them, in file order over the
+            ;; run's output as llvm-mc writes it to FileCheck: the -target-abi lines first (enc/target-abi-messages; a fatal one
+            ;; ends it), then each diagnostic, error, warning or note, its line `<stdin>:L:C: KIND: MSG`, the statement's source
+            ;; line echoed and a caret (the column not known here, written 1, and a stated column taken as any). A plain line is
+            ;; found anywhere after the previous match, a -NEXT line on the line after it, a -SAME line on its line, an -EMPTY
+            ;; line the next line empty; a line that names its line (`[[@LINE]]`, `<stdin>:L:`) is searched with its number,
+            ;; and found or not it sets the position at its diagnostic (its verdict also the item's message, below)
+            stream (memoize
+                    (fn [r]
+                      (let [{:keys [res warnings st]} (assembled* r)
+                            [abi-lines fatal] (enc/target-abi-messages st (:abi r))
+                            diag (fn [k kind m] (let [l (item-line k)]
+                                                  (str "<stdin>:" (inc (long l)) ":1: " kind ": " m "\n" (get lines l "") "\n^\n")))]
+                        (collapse-lines
+                         (apply str (apply str (map #(str % "\n") abi-lines))
+                                (when-not fatal
+                                  (for [k (sort (distinct (concat (keys res) (keys warnings))))
+                                        :let [x (res k)]]
+                                    (apply str (when (:error x) (apply str (diag k "error" (:error x)) (map #(diag k "note" %) (:notes x))))
+                                           (map #(diag k "warning" %) (get warnings k))))))))))
+            anchor-text (fn [^String ct ^long i]
+                          (-> ct
+                              (str/replace #"\[\[#?@LINE(?:([+-])(\d+))?\]\]"
+                                           (fn [[_ sg n]] (str (+ (inc i) (* (if (= sg "-") -1 1) (if n (Long/parseLong n) 0))))))
+                              (str/replace #"(\d+):(\d+):(\s*(?:error|warning|note))" "$1:{{[0-9]+}}:$3")))
+            chain (memoize
+                   (fn [r]
+                     (let [out (stream r)
+                           rs (for [[i p _ target ctext] errs :when (= r (run-for runs p true))] [i p target ctext])
+                           line-end (fn [^long k] (let [j (.indexOf ^String out "\n" (int k))] (if (neg? j) (count out) j)))]
+                       (loop [rs rs from 0 found #{}]
+                         (if-let [[i p target ct] (first rs)]
+                           (let [kind (second (re-find #"-(NEXT|SAME|EMPTY)$" (str p)))
+                                 ct (if target (anchor-text ct i) ct)
+                                 ;; (FileCheck's {{^}} and {{$}}: a line's start and end)
+                                 m (re-matcher (try (re-pattern (str "(?m)" (fc-pattern ct))) (catch Exception _ #"(?!)")) out)
+                                 nl (fn [^long a ^long b] (count (filter #(= \newline %) (subs out (int a) (int (max a b))))))
+                                 hit (case kind
+                                       "EMPTY" (let [a (inc (line-end from))]
+                                                 (when (and (< a (count out)) (= a (line-end a))) [a a]))
+                                       (when (.find m (int (min from (count out))))
+                                         (let [a (.start m) b (.end m)]
+                                           (case kind
+                                             "NEXT" (when (= 1 (nl from a)) [a b])
+                                             "SAME" (when (zero? (nl from a)) [a b])
+                                             [a b]))))]
+                             (cond hit (recur (rest rs) (long (second hit)) (conj found i))
+                                   ;; (a line naming its line and not found: the position at that line's diagnostic)
+                                   target (let [h (.indexOf ^String out (str "<stdin>:" (inc (long target)) ":") (int from))]
+                                            (recur (rest rs) (if (neg? h) from (line-end h)) found))
+                                   :else (recur (rest rs) from found)))
+                           found)))))
             err-rows (for [[i p msg target] errs]
                        (let [id (str n ":" (inc i))
                              r (run-for runs p true)
@@ -269,6 +340,9 @@
                                  (place i))]
                          (cond
                            (nil? r) [id :reject :fail (str "unchecked: " (prefix-base p))]
+                           (contains? (chain r) i) [id :reject :pass ""]
+                           ;; (RVS122 (a): a text line not found in the stream: its own reason, not an item's)
+                           (nil? msg) [id :reject :fail (str "text: " (first (keep (fn [[j _ _ _ c]] (when (= j i) c)) errs)))]
                            (nil? k) [id :reject :fail (str "no-item: " msg)]
                            :else
                            (let [res (get (assembled r) k)]
@@ -322,7 +396,8 @@
 
 (defn control
   "A negative control: SUBJECT's rows judged with REFERENCE's stated line put in place of the subject's (an encoding line's
-  bytes, an error line's message): `differs` when the judged row fails, as it must; `same` when it passes."
+  bytes, an error line's message, a text line's text; a statement line: the subject's statement, its CHECK comment kept): `differs` when the
+  judged row fails, as it must; `same` when it passes."
   [items ^String subject ^String reference]
   (let [paths (into {} (map (fn [[n p fl]] [n [p fl]]) items))
         loc (fn [^String id] (let [k (.lastIndexOf id ":")] [(subs id 0 k) (dec (Long/parseLong (subs id (inc k))))]))
@@ -340,7 +415,16 @@
                   (let [rm (or (second (re-find #"error:\s*(.*)$" rline)) (second (re-find #":\s*(instruction requires.*)$" rline)))]
                     (if (re-find #"error:" sline)
                       (str/replace sline #"error:.*$" (java.util.regex.Matcher/quoteReplacement (str "error: " rm)))
-                      (str/replace sline #"(instruction requires.*)$" (java.util.regex.Matcher/quoteReplacement rm)))))]
+                      (str/replace sline #"(instruction requires.*)$" (java.util.regex.Matcher/quoteReplacement rm))))
+                  ;; (RVS122 (a)) a text line (a note, a warning, an echoed statement, `LLVM ERROR:`): the subject's text after
+                  ;; its prefix replaced by the reference's
+                  (and (re-find #"(?:#|//|;)\s*[A-Za-z][A-Za-z0-9_-]*:\s" rline) (re-find #"(?:#|//|;)\s*[A-Za-z][A-Za-z0-9_-]*:\s" sline))
+                  (let [[_ rt] (re-find #"(?:#|//|;)\s*[A-Za-z][A-Za-z0-9_-]*:\s(.*)$" rline)
+                        [_ sp] (re-find #"^(.*?(?:#|//|;)\s*[A-Za-z][A-Za-z0-9_-]*:\s)" sline)]
+                    (str sp rt))
+                  ;; (RV9+) a reference that is a statement: the subject's statement replaced by it, its CHECK comment kept
+                  (and (not (re-find #"(?:#|//)" rline)) (seq (str/trim rline)))
+                  (let [c (.indexOf sline "#")] (when (pos? c) (str (str/trim rline) "    " (subs sline c)))))]
         (if-not new
           "left"
           (let [tmp (java.io.File/createTempFile "rv-control" ".s")
