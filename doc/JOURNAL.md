@@ -36591,3 +36591,41 @@ user's decisions of 2026-12-07, in the shared `arbace/asm/link.ae` and `arbace/a
   symbol is registered there as the safe case). Open: RVS90 (AArch64's GOT relaxation), RVS91 (the probe as an oracle-tier step).
   The worktree's lld corpus came from `asm-rv-1207`'s extraction (`REPR_ASM_SRC`): the main checkout's `.tmp/asm/src` lacks
   `lld/test/ELF` though its stamp is current.
+
+## 2026-12-07: RV7, the Linux layer's fixes of review 612 (branch `rv7-crt`, from `mac/asm-rv-1207` `7dd78c2e4`; proposals RVS86-RVS89)
+
+- **Why**: the Mac's review 612 (`/root/arbace-mac.git`, `queue:reports/612-review-rv64i-linux.md`, of `45646a0d9`) found three faults
+  in the Linux layer rv64i shares with a64i and x86i (`go/arbace/emu`, `go/arbace/crt`) and with ci (crt is its runtime): F1, a blocking
+  read or write of a pipe or stdin holds crt's scheduler's baton, so every other thread stops; F2, a signal sent to a thread blocked in
+  futex, nanosleep, clock_nanosleep or epoll_pwait waits for the wait's end, and Go's AllThreadsSyscall hangs; F3, fchmod, fchown,
+  fchdir, truncate, statfs, fstatfs and the timers missing (ENOSYS; empty CPU profiles). The user decided on 2026-12-07 each as 612
+  recommends: F1 (a) a helper goroutine and a Yield loop in crt's read and write of non-regular files; F2 (a) a crt Interrupt hook
+  called by rv64i's and a64i's kill, tkill and tgkill, the call returning EINTR or restarting per SA_RESTART as Linux does; F3 (a) the
+  calls in emu's shared table and crt; the lows fixed where small and clearly right. crt's change moves `gate_key` (accepted).
+- **What**: crt's `doRead`/`doWrite` of a description `mayBlock` says may block, with several threads, on a goroutine of its own per op,
+  ordered per host object, the thread waiting as the poller's waits do; a read's op kept for its restart. crt's `Sched.Interrupt` and
+  `Task.Intr`; `futexWait` EINTR (timed) or -ERESTARTSYS (untimed), `sleep` interrupted (nanosleep, clock_nanosleep with rem, pselect6:
+  EINTR). rv64i and a64i: `pend` (the target's wait interrupted), `restartable`/`restartCall` (pc back at the ecall or svc, the first
+  argument register restored, rt_sigreturn never restarted), `deliver` choosing restart or EINTR by SA_RESTART, `epollWait` EINTR, a
+  signal sent while a thread waited its turn delivered before its next instruction. crt's fchmod, fchown, fchdir, truncate, statfs,
+  fstatfs (`hostStatfs`); emu's table's 13 new rows (statfs to timer_delete, riscv64's and arm64's numbers; `bin/rv64i linux-check` holds
+  all 98 to musl 1.2.6's and Go's); emu's `Timers` (`go/arbace/emu/timers.ae`: setitimer, getitimer, timer_create with SIGEV_SIGNAL,
+  SIGEV_NONE and SIGEV_THREAD_ID, timer_settime with TIMER_ABSTIME, timer_gettime, timer_getoverrun, timer_delete), the CPU clocks
+  counting instructions at a nanosecond each (a choice), looked at every quantum. Lows: L1 SS_AUTODISARM (and SS_ONSTACK as mode 0),
+  L2 rv64i's doc, L3 eventfd's blocking read and EFD_SEMAPHORE fixed; L4 left (RVS86).
+- **Probes** (the review's were on the Mac; written again as Go programs): `test/asm/rv64i-go/` and `test/asm/a64i-go/` `pipewait` (F1),
+  `sigwait` and `allthreads` (F2), `fileops` and `cpuprof` (F3), their wants from their linux/amd64 runs (`bin/rv64i go-check
+  --native-only --record`). On the drivers of `7dd78c2e4` all five fail on rv64i and on a64i (pipewait and allthreads killed at the 40 s
+  timeout, sigwait late with no EINTR, fileops ENOSYS, cpuprof empty); after, all pass. Controls under injected faults that undo each fix
+  (`RV64I_LINUX_INJECT=syncio|nointr|nof3`, `A64I_INJECT=sys:y|sys:i|sys:3`): go-5 to go-9 and u612-go-1 to -5, all failing as they must.
+- **Alternatives considered**: F1 (b), the poller accepting crt's pipes (Go's netpoll only; stdin and musl's reads would still stall);
+  serialising every host op of the program on one helper (a blocked pipe read would then block stdout's writes: the per-object order
+  instead); an EINTR for the untimed futex wait too (simpler, but not Linux's SA_RESTART behaviour, which the user's decision names);
+  wall time for the CPU clocks (nondeterministic sample counts).
+- **Checks**: `bin/rv64i go-check` 15 of 15 and its 13 controls; `linux-check` (98 calls) and its 8 controls; `check`; `synth --run` (80
+  runs); `goroot-check --jobs 8` whole (1,144 of 1,179, the rest in their recorded classes); `bin/a64i go-check` 15 of 15 and 13 controls,
+  `check --essential` (113 of 113 both ways), `table-check`; `bin/repr-asm x86i-check` whole (46 of 46); ci's light path, `bin/ci check
+  --only test/c/essential-check.txt` (every program but `compcert/fft.c`, a timeout at a load of 118, passing alone after at a load of 50
+  as on the base) and `check --aot --only test/c/essential-aot.txt` (10 of 10). No gate build: ci's essential steps run on `tools/cirun`
+  and stage 0 alone. Records: `test/asm/rv64i-go-results-riscv64.edn` (`go-check --record-results`), `test/reap/matrix.edn` (`bin/reap
+  --record`), `test/crops/scores.edn` (`bin/crops-score --record`).

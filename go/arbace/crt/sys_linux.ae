@@ -1,6 +1,7 @@
 ;; ci's system calls that TamaGo's syscall spells otherwise (queue 214, a REQUEST for C's owner: crt listed in goi's table, checked
 ;; in its tamago configurations too; sys_other.ae there): Linux's.
 (in-ns 'go.arbace.crt) (go/file "sys_linux.go" :build ["//go:build linux"] :imports [
+    [binary "encoding/binary"]
     [os "os"]
     [syscall "syscall"]
     [unsafe "unsafe"]])
@@ -130,3 +131,40 @@ else that lock's type, range and holder.
     (aset lk 3 (.-Len fl))
     (aset lk 4 (conv int64 (.-Pid fl)))
     nil))
+
+
+(go/func hostStatfs "hostStatfs is the host's statfs of the path p, or fstatfs of f when it is not nil (RV7, review 612 F3), as Linux's 120-byte
+struct statfs on x86-64 and the generic 64-bit layout (riscv64's, arm64's): f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files,
+f_ffree, f_fsid (two ints), f_namelen, f_frsize, f_flags, f_spare[4]. f's descriptor through SyscallConn (Fd would make it blocking).
+" [^string p ^{:tag (* os/File)} f] :results [(slice byte) error]
+  (let [^syscall/Statfs_t st (zero syscall/Statfs_t)
+        ^error err nil]
+    (if (== f nil)
+      (set! err (syscall/Statfs p (addr st)))
+      (let [(values rc e) (.SyscallConn f)]
+        (when (!= e nil)
+          (return nil e))
+
+        (when [e2 (.Control rc (fn [^uintptr fd]
+                                 (set! err (syscall/Fstatfs (conv int fd) (addr st)))))] (!= e2 nil)
+          (return nil e2))))
+
+    (when (!= err nil)
+      (return nil err))
+
+    (let [b (make (slice byte) 120)
+          w (fn [^int off ^uint64 v]
+              (.PutUint64 binary/LittleEndian (subslice b off) v))]
+      (w 0 (conv uint64 (.-Type st)))
+      (w 8 (conv uint64 (.-Bsize st)))
+      (w 16 (conv uint64 (.-Blocks st)))
+      (w 24 (conv uint64 (.-Bfree st)))
+      (w 32 (conv uint64 (.-Bavail st)))
+      (w 40 (conv uint64 (.-Files st)))
+      (w 48 (conv uint64 (.-Ffree st)))
+      (.PutUint32 binary/LittleEndian (subslice b 56) (conv uint32 (aget (.-X__val (.-Fsid st)) 0)))
+      (.PutUint32 binary/LittleEndian (subslice b 60) (conv uint32 (aget (.-X__val (.-Fsid st)) 1)))
+      (w 64 (conv uint64 (.-Namelen st)))
+      (w 72 (conv uint64 (.-Frsize st)))
+      (w 80 (conv uint64 (.-Flags st)))
+      (return b nil))))

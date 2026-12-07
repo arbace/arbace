@@ -73,7 +73,11 @@
     ^{:line 50 :tag (* Inst) :doc "Last is the last instruction executed\n"} Last
 
     ^{:line 52 :tag bool :doc "stop after a system call (the lockstep's sys mode)\n"} StopAtSys
-    ^{:line 53 :tag bool} SysDone))
+    ^{:line 53 :tag bool} SysDone
+
+    ^{:tag bool :doc "restart is a system call a signal interrupted (-ERESTARTSYS, RV7 review 612 F2) whose signal is pending: its delivery
+restarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the call's first argument) or makes it -EINTR\n"} restart
+    ^{:tag uint64} restartX0))
 
 
 (go/type cached (struct
@@ -108,7 +112,7 @@
 
 
 
-(go/var (values ^{:tag string :doc "the injected faults (A64I_INJECT=FAMILY:FLAG, the negative controls): after each instruction of the family, the flag\n(n, z, c, v) flipped, (x) the destination register's lowest bit, (f) FPSR's IOC, (q) FPSR's QC, (r) FPCR's RMode's low bit or\n(a) after msr fpcr the written FEAT_AFP bits 0-2 kept, as before ARS71 (a), or (h, any family: simdhalf's fz16) FPCR.FZ16's input flush skipped, or (d, any family: fp's fz) FPCR.FZ's\ninput flush skipped, or (m, any family: clearMonitor) the exclusive monitor kept across an exception and a thread's quantum, or (o, any family) arm64's open\nflags passed to crt untranslated, or (k, any family) mkdirat's directory descriptor taken as AT_FDCWD, or (t, any family)\nAT_SYMLINK_NOFOLLOW dropped from fchmodat2, fchownat and utimensat and pselect6's nfds taken as 0, or (w, any family: Fetch) a\ndecoded instruction run whatever the word now at its address, or (g, any family: Fetch) the last fetched page's bytes kept across\nthe address space's flushes (ARS44: the lockstep's controls; q, a: queue 276; h: queue 280; d: queue 282; m: queue 308; o: queue 309;\nk, t: queue 314; w, g: queue 303)\n"} injFamily ^string injFlag))
+(go/var (values ^{:tag string :doc "the injected faults (A64I_INJECT=FAMILY:FLAG, the negative controls): after each instruction of the family, the flag\n(n, z, c, v) flipped, (x) the destination register's lowest bit, (f) FPSR's IOC, (q) FPSR's QC, (r) FPCR's RMode's low bit or\n(a) after msr fpcr the written FEAT_AFP bits 0-2 kept, as before ARS71 (a), or (h, any family: simdhalf's fz16) FPCR.FZ16's input flush skipped, or (d, any family: fp's fz) FPCR.FZ's\ninput flush skipped, or (m, any family: clearMonitor) the exclusive monitor kept across an exception and a thread's quantum, or (o, any family) arm64's open\nflags passed to crt untranslated, or (k, any family) mkdirat's directory descriptor taken as AT_FDCWD, or (t, any family)\nAT_SYMLINK_NOFOLLOW dropped from fchmodat2, fchownat and utimensat and pselect6's nfds taken as 0, or (w, any family: Fetch) a\ndecoded instruction run whatever the word now at its address, or (g, any family: Fetch) the last fetched page's bytes kept across\nthe address space's flushes (ARS44: the lockstep's controls; q, a: queue 276; h: queue 280; d: queue 282; m: queue 308; o: queue 309;\nk, t: queue 314; w, g: queue 303); RV7's fixes of review 612: (y, any family) crt's host reads and writes holding the scheduler's\nbaton again (F1), (i, any family) a sent signal interrupting no wait (F2), (3, any family) the calls F3 added ENOSYS again\n"} injFamily ^string injFlag))
 
 
 
@@ -117,8 +121,8 @@
 
 ^{:go/end 93} (go/func Inject "Inject sets the injected fault from \"FAMILY:FLAG\".\n" ^error [^string s]
   ^{:go/breaks [4]} (let [(values f g ok) (strings/Cut s ":")]
-    (when (or (not ok) (not (strings/Contains "nzcvxfqrahdmoktwg" g)) (!= (len g) 1))
-      (return (fmt/Errorf "A64I_INJECT: FAMILY:n|z|c|v|x|f|q|r|a|h|d|m|o|k|t|w|g, not %q" s)))
+    (when (or (not ok) (not (strings/Contains "nzcvxfqrahdmoktwgyi3" g)) (!= (len g) 1))
+      (return (fmt/Errorf "A64I_INJECT: FAMILY:n|z|c|v|x|f|q|r|a|h|d|m|o|k|t|w|g|y|i|3, not %q" s)))
 
     (set! (values injFamily injFlag) (values f g))
     (set! (values injWord injGen) (values (== g "w") (== g "g")))
@@ -411,13 +415,15 @@
 (go/method svc "the system call (SVC #0), traced when strace is set. The exception and its return clear the exclusive monitor (the Arm\nARM's ClearExclusiveLocal at an exception return, B2.9.5: a context switch's clrex; queue 308): every wait that passes the\nbaton to another thread is a system call, and a thread clone makes starts with its monitor clear.\n" [^{:tag (* CPU)} c]
   (.clearMonitor c)
   (if (not strace)
-    (do
+    (let [x0 (aget (.-X c) 0)]
       (.svcCall c)
+      (.restartable c x0)
       (set! (.-SysX0 c) (aget (.-X c) 0)))
     (let [n (aget (.-X c) 8)
           args (lit (array 6 uint64) (aget (.-X c) 0) (aget (.-X c) 1) (aget (.-X c) 2) (aget (.-X c) 3) (aget (.-X c) 4) (aget (.-X c) 5))
           (values s _) (emu/SyscallA64 (conv int n))]
       (.svcCall c)
+      (.restartable c (aget args 0))
       (set! (.-SysX0 c) (aget (.-X c) 0))
       (let [r (fmt/Sprintf "%#x" (aget (.-X c) 0))]
         (when (.-Done c)
@@ -443,6 +449,11 @@
 
     (let [(values s ok) (emu/SyscallA64 (conv int n))]
       (when (not ok)
+        (aset (.-X c) 0 enosys)
+        (return))
+
+      ;; the injected fault 3 (a control of RV7's fix, review 612 F3): the calls the fix added ENOSYS again
+      (when (and (== injFlag "3") (f3Call (.-Name s)))
         (aset (.-X c) 0 enosys)
         (return))
 
@@ -477,6 +488,11 @@
         (case ["kill" "tkill" "tgkill"]
           (aset (.-X c) 0 (conv uint64 (.kill c (.-Name s) args)))
           (return))
+        (case ["setitimer" "getitimer" "timer_create" "timer_settime" "timer_gettime" "timer_getoverrun" "timer_delete"]
+          ;; RV7 (review 612 F3): the process's timers (emu's Timers; thread.go's timers)
+          (let [(values r _) (.Syscall (.timers c) (.-AS c) (.-Name s) (.tid c) args)]
+            (aset (.-X c) 0 (conv uint64 r))
+            (return)))
         (case ["getpid"]
           (aset (.-X c) 0 (conv uint64 (.-Pid c)))
           (return))
@@ -522,6 +538,37 @@
 
 
 (go/const ^{:val 18446744073709551578N :doc "enosys is -ENOSYS as x0 holds it.\n"} enosys (bit-not (conv uint64 37)))
+
+
+(go/const ^{:val 18446744073709551612N :doc "eintr is -EINTR as x0 holds it.\n"} eintr (bit-not (conv uint64 3)))
+
+
+(go/method restartable "restartable is a system call's end where a signal interrupted its wait (RV7, review 612 F2): crt's -ERESTARTSYS in
+x0 (never rt_sigreturn's, whose x0 is the frame's) restarts the call at once when no signal the thread does not block is pending
+(Linux's restart with no handler run), else waits for the delivery (restart: deliver restarts it or makes it -EINTR).
+" [^{:tag (* CPU)} c ^uint64 x0]
+  (when (or (!= (conv int64 (aget (.-X c) 0)) (- crt/ERestartSys)) (== (.-LastSys c) sysRtSigreturn) (.-Done c))
+    (return))
+
+  (if (== (bit-and-not (.-Pending c) (.-SigMask c)) 0)
+    (.restartCall c x0)
+    (set! (values (.-restart c) (.-restartX0 c)) (values true x0))))
+
+
+(go/method restartCall "restartCall makes the svc just made run again: pc back at it, x0 its first argument again (Linux's arm64 restart:
+regs->regs[0] = regs->orig_x0, regs->pc -= 4).
+" [^{:tag (* CPU)} c ^uint64 x0]
+  (set! (.-restart c) false)
+  (set! (.-PC c) - 4)
+  (aset (.-X c) 0 x0))
+
+
+(go/func f3Call "f3Call is whether name is one of the calls RV7's fix of review 612 F3 added to the table (the injected fault 3).\n" ^bool [^string name]
+  (switch name
+    (case ["fchmod" "fchown" "fchdir" "truncate" "statfs" "fstatfs" "setitimer" "getitimer" "timer_create" "timer_settime" "timer_gettime" "timer_getoverrun" "timer_delete"]
+      (return true)))
+
+  false)
 
 (go/method statA64 "statA64 is newfstatat and fstat with arm64's 128-byte struct stat (AR21, queue 292: gofmt's and vet's files): crt's x86-64\ncall (newfstatat 262, fstat 5) fills its 144-byte layout in one mapping (crt's slab) at the buffer, else 16 bytes before it, else\nbelow the stack pointer, those bytes kept and put back (one thread runs at a time), a buffer that is not writable EFAULT after\nthe call's own error; the fields then move to arm64's places at the\nbuffer (nlink 32 bits after mode, blksize 32 bits, the padding zero). Linux leaves the buffer as it was on an error, and so does this.\n" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
   (let [^int i 2

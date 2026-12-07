@@ -83,7 +83,11 @@
     ^{:line 83 :tag (* Inst) :doc "Last is the last instruction executed\n"} Last
 
     ^{:line 85 :tag bool :doc "stop after a system call\n"} StopAtSys
-    ^{:line 86 :tag bool} SysDone))
+    ^{:line 86 :tag bool} SysDone
+
+    ^{:tag bool :doc "restart is a system call a signal interrupted (-ERESTARTSYS, RV7 review 612 F2) whose signal is pending: its delivery
+restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the call's first argument) or makes it -EINTR\n"} restart
+    ^{:tag uint64} restartA0))
 
 
 (go/type cached (struct
@@ -344,7 +348,9 @@
 ^{:go/end 361} (go/method ecall "the system call (ecall), traced when strace is set; the exception and its return clear the reservation\n" [^{:tag (* CPU)} c]
   (.clearReservation c)
   (when (not strace)
-    (.sysCall c)
+    (let [a0 (aget (.-X c) 10)]
+      (.sysCall c)
+      (.restartable c a0))
     (set! (.-SysX0 c) (aget (.-X c) 10))
     (return))
 
@@ -352,6 +358,7 @@
       ^{:line 352} args (lit (array 6 uint64) (aget (.-X c) 10) (aget (.-X c) 11) (aget (.-X c) 12) (aget (.-X c) 13) (aget (.-X c) 14) (aget (.-X c) 15))
       (values s _) (emu/SyscallRV64 (conv int n))]
     (.sysCall c)
+    (.restartable c (aget args 0))
     (set! (.-SysX0 c) (aget (.-X c) 10))
     (let [r (fmt/Sprintf "%#x" (aget (.-X c) 10))]
       (when (.-Done c)
@@ -362,6 +369,29 @@
 
 
 (go/const ^{:val 18446744073709551578N :doc "enosys is -ENOSYS as a0 holds it.\n"} enosys (bit-not (conv uint64 37)))
+
+
+(go/const ^{:val 18446744073709551612N :doc "eintr is -EINTR as a0 holds it.\n"} eintr (bit-not (conv uint64 3)))
+
+
+(go/method restartable "restartable is a system call's end where a signal interrupted its wait (RV7, review 612 F2): crt's -ERESTARTSYS in
+a0 (never rt_sigreturn's, whose a0 is the frame's) restarts the call at once when no signal the thread does not block is pending
+(Linux's restart with no handler run), else waits for the delivery (restart: deliver restarts it or makes it -EINTR).
+" [^{:tag (* CPU)} c ^uint64 a0]
+  (when (or (!= (conv int64 (aget (.-X c) 10)) (- crt/ERestartSys)) (== (aget (.-X c) 17) sysRtSigreturn) (.-Done c))
+    (return))
+
+  (if (or (== injLinux "nodeliver") (== (bit-and-not (.-Pending c) (.-SigMask c)) 0))
+    (.restartCall c a0)
+    (set! (values (.-restart c) (.-restartA0 c)) (values true a0))))
+
+
+(go/method restartCall "restartCall makes the ecall just made run again: pc back at it (4 bytes: ecall has no compressed form), a0 its
+first argument again (Linux's riscv64 restart: regs->a0 = regs->orig_a0, regs->epc -= 4).
+" [^{:tag (* CPU)} c ^uint64 a0]
+  (set! (.-restart c) false)
+  (set! (.-PC c) - 4)
+  (aset (.-X c) 10 a0))
 
 
 ^{:go/end 430} (go/method sysCall "the system call: a7 the number, a0-a5 the arguments, a0 the result (Linux's riscv64 ABI: the generic table)\n" [^{:tag (* CPU)} c]
@@ -381,6 +411,11 @@
 
     (let [(values s ok) (emu/SyscallRV64 (conv int n))]
       (when (not ok)
+        (aset (.-X c) 10 enosys)
+        (return))
+
+      ;; the injected fault nof3 (a control of RV7's fix, review 612 F3): the calls the fix added ENOSYS again
+      (when (and (== injLinux "nof3") (f3Call (.-Name s)))
         (aset (.-X c) 10 enosys)
         (return))
 
@@ -411,6 +446,11 @@
         (case ["kill" "tkill" "tgkill"]
           (aset (.-X c) 10 (conv uint64 (.kill c (.-Name s) args)))
           (return))
+        (case ["setitimer" "getitimer" "timer_create" "timer_settime" "timer_gettime" "timer_getoverrun" "timer_delete"]
+          ;; RV7 (review 612 F3): the process's timers (emu's Timers; thread.go's timers)
+          (let [(values r _) (.Syscall (.timers c) (.-AS c) (.-Name s) (.tid c) args)]
+            (aset (.-X c) 10 (conv uint64 r))
+            (return)))
         (case ["getpid"]
           (aset (.-X c) 10 (conv uint64 (.-Pid c)))
           (return))
@@ -484,3 +524,11 @@
 ^{:go/end 487} (go/method Time "Time is the time CSR: the time since the CPU's origin plus 1000 s (as crt's CLOCK_MONOTONIC counts) at TimebaseHz; it\nnever goes back.\n" ^uint64 [^{:tag (* CPU)} c]
   (let [ns (conv uint64 (.Nanoseconds (+ (time/Since (.-t0 c)) (* 1000 time/Second))))]
     (/ ns 100)))
+
+
+(go/func f3Call "f3Call is whether name is one of the calls RV7's fix of review 612 F3 added to the table (the injected fault nof3).\n" ^bool [^string name]
+  (switch name
+    (case ["fchmod" "fchown" "fchdir" "truncate" "statfs" "fstatfs" "setitimer" "getitimer" "timer_create" "timer_settime" "timer_gettime" "timer_getoverrun" "timer_delete"]
+      (return true)))
+
+  false)
