@@ -2864,7 +2864,9 @@
                 (when (and (not (file-scope?)) (:extern (:m prev)))
                   (err! (str "declaration of '" n "' with no linkage follows extern declaration"))))
             _ (when (and (seq? init) (= 'init (first init))) (err! "expected expression before '{' token"))
-            r (binding [*auto-init* true *underspec* n] (ex init)) t (decay (unq (:t r)))]
+            r (binding [*auto-init* true *underspec* n] (ex init)) t (decay (unq (:t r)))
+            ;; kernel-demo K1: gcc's `const __auto_type x = ...` (:c/auto-quals): the initializer's type so qualified
+            t (reduce (fn [t q] (qual t (keyword (name q)))) t (:c/auto-quals m))]
         (feat! :cc-auto)
         (record! nm (declare-object! n t m :obj nil false)))
       (let [_ (when (file-scope?) ; c-tails: c-decl.cc's grokdeclarator
@@ -2959,10 +2961,14 @@
 
 (defn- asm-operands!
   "CS160: an asm operand with a register constraint (`\"r\"`, `\"+r\"`, ...) that is an object of a _BitInt wider than a
-  register pair (128 bits) has no register to live in: gcc's \"impossible constraint\". The statement is kept as text."
-  [text]
-  (when (string? text)
-    (doseq [[_ c id] (re-seq #"\"([=+&%]*[a-zA-Z]*r[a-zA-Z]*)\"\s*\(\s*([A-Za-z_]\w*)\s*\)" text)]
+  register pair (128 bits) has no register to live in: gcc's \"impossible constraint\". The operands are SPEC §7.9's
+  (kernel-demo K1: [constraint expr] or [[name] constraint expr] under :outputs and :inputs; before, the statement's text)."
+  [f]
+  (let [kv (apply hash-map (drop 2 f))]
+    (doseq [o (concat (:outputs kv) (:inputs kv))
+            :let [[c x] (if (vector? (first o)) (rest o) o)]
+            :when (and (string? c) (symbol? x) (re-matches #"[=+&%]*[a-zA-Z]*r[a-zA-Z]*" c))
+            :let [id (name x)]]
       (let [e (lookup id)
             t (when (and e (#{:obj} (:kind e))) (unq (:t e)))]
         (when (and t (= :bitint (:k t)) (> (long (:n t)) 128) (not (re-find #"[mogVX0-9]" c))) ; "rm" may live in memory
@@ -3212,7 +3218,7 @@
                        (swap! seen conj [lo hi]))))
                  (when (and has-b (not *switch*)) (pedwarn-c2y! "ISO C does not support range expressions in switch statements before C2Y"))
                  nil)
-          c/asm (do (feat! :asm) (asm-operands! (first args)) nil)
+          c/asm (do (feat! :asm) (asm-operands! s) nil)
           (continue break) (do (when (seq args)
                                  (pedwarn-c2y! (str "ISO C does not support '" (name h) "' statement with an identifier operand before C2Y")))
                                nil)

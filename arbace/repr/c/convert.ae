@@ -1026,7 +1026,12 @@
            (let [sd (g l :StructDeclaration)]
              (case (cs sd)
                :StructDeclarationAssert [((resolve 'arbace.repr.c.convert/static-assert-form) (g sd :StaticAssertDeclaration))]
+               ;; kernel-demo K1: GNU's empty member declaration, a lone `;` among the members (the kernel's DEFINE_LOCK_GUARD_0
+               ;; expands to `struct { void *lock; ; }`): no member, as gcc's tree has none (the :lines print drops the `;`, :full
+               ;; keeps it); it was read as an implicit int, printed `int;`, which gcc refuses
                :StructDeclarationDecl
+               (if (and (nil? (g sd :SpecifierQualifierList)) (nil? (g sd :StructDeclaratorList)) (nil? (g sd :AttributeSpecifierList)))
+                 []
                (let [{type :type sm :meta} (specifiers (g sd :SpecifierQualifierList))
                      decls (chain (g sd :StructDeclaratorList) :StructDeclaratorList)
                      after (attrs (g sd :AttributeSpecifierList))
@@ -1055,7 +1060,7 @@
                  (cond
                    (empty? decls) [(addm type (cond-> {} (seq sm) (assoc :c/spec sm) (seq after) (assoc :c/after-attrs after)))]
                    group [(apply list 'c/group type forms)]
-                   :else forms)))))
+                   :else forms))))))
          (chain sdl :StructDeclarationList))))
 
 (defn struct-form
@@ -1427,6 +1432,17 @@
 
 (defn- typedef-fn? [t] (and (symbol? t) (fn-type? (get @(cx :typedefs) t))))
 
+(defn- auto-typed
+  "kernel-demo K1: a declared name whose type is gcc's __auto_type among qualifiers (`const __auto_type x = ...`, the specifiers'
+  TypeSpecifierAutoType, the base type the symbol __auto_type): the name as the plain `__auto_type x = ...`'s, :c/auto-type, its
+  type left to the initializer, the qualifiers in their order as :c/auto-quals; any other name as it is."
+  [x]
+  (loop [t (:tag (meta x)) qs []]
+    (cond
+      (= t '__auto_type) (addm (vary-meta x dissoc :tag) (cond-> {:c/auto-type true} (seq qs) (assoc :c/auto-quals qs)))
+      (and (seq? t) (= 2 (count t)) ('#{const volatile restrict atomic} (first t))) (recur (second t) (conj qs (first t)))
+      :else x)))
+
 (defn- decl-form
   "One declarator's form: c/typedef, c/declare, c/var."
   [spec nt t m init asm]
@@ -1445,7 +1461,7 @@
       (typedef-fn? t)
       (L 'c/declare (let [x (name-with nt t m)] (if asm (addm x {:c/asm-label asm}) x)))
       :else
-      (let [x (name-with nt t m)
+      (let [x (auto-typed (name-with nt t m))
             x (if asm (addm x {:c/asm-label asm}) x)]
         (if (= init ::none) (L 'c/var x) (L 'c/var x init))))))
 
@@ -1495,11 +1511,52 @@
               (do (.append b ^String (:text gr)) (recur (inc (long j)) true))
               (do (.append b (utf8-decode (.-src t))) (recur (inc i) any)))))))))
 
-(defn- asm-form
-  "(c/asm TEXT) of an Asm node, its print's text (asm-recovered) as :c/asm-text when an invocation made a part of it."
+(defn- asm-through
+  "The expression node `n` stands for: down through the nodes with one child and no token of their own (an assignment
+  expression that is a conditional, ..., a postfix expression)."
   [n]
-  (let [ts (node-tokens n) f (list 'c/asm (tokens-text ts)) r (asm-recovered ts)]
-    (if (and r (not= r (second f))) (with-meta f {:c/asm-text r}) f)))
+  (loop [n n]
+    (let [cs (children n)]
+      (if (and (= 1 (count cs)) (instance? HashMap (first cs))) (recur (first cs)) n))))
+
+(defn- asm-operand
+  "One operand of an extended asm's outputs or inputs (SPEC §7.9): [constraint expr], or [[name] constraint expr] for a
+  symbolic name. cc reads `\"=r\" (x)` as a call of the constraint's string literal: its callee and its one argument."
+  [ael]
+  (let [ae (asm-through (g ael :AssignmentExpression))
+        args (when (= (cs ae) :PostfixExpressionCall) (chain (g ae :ArgumentExpressionList) :ArgumentExpressionList))
+        callee (when args (g ae :PostfixExpression))]
+    (when-not (and callee (= 1 (count args)) (#{:PrimaryExpressionString :PrimaryExpressionLString} (cs (asm-through callee))))
+      (refuse :asm "an asm operand that is not \"constraint\" (expression)" ael))
+    (let [c (expr callee) e (expr (g (first args) :AssignmentExpression))]
+      (if-let [ix (g ael :AsmIndex)]
+        (V [(V [(sym (tsrc (g (asm-through (g ix :ExpressionList)) :Token)))]) c e])
+        (V [c e])))))
+
+(defn- asm-form
+  "An Asm node's form (SPEC §7.9, kernel-demo K1): (c/asm \"template\") for a basic asm; an extended one's sections by key, each
+  present one written (empty or not) as the statement has it: :outputs and :inputs [operand ...] (asm-operand), :clobbers
+  [\"string\" ...], :goto [:label ...]; the qualifiers volatile, inline and goto the form's :volatile, :inline, :goto. The
+  spellings (asm, __asm__, __volatile__ ...) are :full's."
+  [n]
+  (let [quals (set (map #(case (cs (g % :AsmQualifier)) :AsmQualifierVolatile :volatile :AsmQualifierInline :inline :AsmQualifierGoto :goto)
+                        (chain (g n :AsmQualifierList) :AsmQualifierList)))
+        t (g n :Token3)
+        tmpl (string-literal (or (.get ^java.util.Map (cx :pieces) t) [(tsrc t)]))
+        secs (chain (g n :AsmArgList) :AsmArgList)
+        items (fn [sec] (chain (g sec :AsmExpressionList) :AsmExpressionList))
+        kvs (mapcat (fn [k sec]
+                      [k (case k
+                           (:outputs :inputs) (V (mapv asm-operand (items sec)))
+                           :clobbers (V (mapv #(expr (g % :AssignmentExpression)) (items sec)))
+                           :goto (V (mapv (fn [l]
+                                            (let [x (asm-through (g l :AssignmentExpression))]
+                                              (when-not (= (cs x) :PrimaryExpressionIdent) (refuse :asm "an asm goto label that is not a name" l))
+                                              (keyword (tsrc (g x :Token)))))
+                                          (items sec))))])
+                    [:outputs :inputs :clobbers :goto] secs)]
+    (when (> (count secs) 4) (refuse :asm "an asm statement with more than four sections" n))
+    (addm (Lv (list* 'c/asm tmpl kvs)) (zipmap quals (repeat true)))))
 
 (defn- underspec-idls
   "c-tails (*soft-errors*, the dg check's read): the init declarators of the declaration `d` (specifiers' meta `sm`) that gcc keeps
@@ -2029,7 +2086,12 @@
   [d]
   (let [toks (:tokens d)
         verb (verb-of d)
-        text (str "#" (line-text (rest toks)))]
+        ;; kernel-demo K1: a line marker (`# 0 "file.c"`, gcc -E's output) keeps cpp's spelling, `#` then a space: gcc's
+        ;; -fpreprocessed takes the main file's name from a first line `# NUM "name"` only so spelled (libcpp's
+        ;; read_original_filename, the number's PREV_WHITE), the object's FILE symbol else the print's own name
+        text (if (let [^Tok t2 (second toks)] (and t2 (re-matches #"[0-9]+" (.-src t2))))
+               (str "# " (line-text (rest toks)))
+               (str "#" (line-text (rest toks))))]
     (case verb
       "define" (if (> (count toks) 2) (define-form toks) (list 'c/directive text))
       "undef" (if (> (count toks) 2) (list 'c/undef (sym (.-src ^Tok (nth toks 2)))) (list 'c/directive text))

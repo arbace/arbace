@@ -53,6 +53,9 @@
    "__int128" :INT128 "__int128_t" :INT128 "__label__" :LABEL "__real" :REAL "__real__" :REAL
    "__restrict" :RESTRICT "__restrict__" :RESTRICT "__signed" :SIGNED "__signed__" :SIGNED
    "__thread" :THREADLOCAL "__typeof" :TYPEOF "__typeof__" :TYPEOF "__uint128_t" :UINT128
+   ;; Arbace (kernel-demo K1): gcc's GNU spellings of C23's typeof_unqual, keywords in every mode (c-parser.cc's RID_TYPEOF_UNQUAL
+   ;; under __typeof_unqual and __typeof_unqual__, D_CONLY): the converter tells them from typeof by their text, as typeof_unqual
+   "__typeof_unqual" :TYPEOF "__typeof_unqual__" :TYPEOF
    "__volatile" :VOLATILE "__volatile__" :VOLATILE "asm" :ASM "typeof" :TYPEOF
    "_BitInt" :BITINT}) ; go-whim: C23
 
@@ -1659,10 +1662,24 @@ void __atomic_store();
             (eh-soft! p (str (tpos (.get ^HashMap ts :Token)) ": expected ';', identifier or '(' before '" (src (.get ^HashMap ts :Token)) "'"))
             (recur (.get ^HashMap n :DeclarationSpecifiers) def?)))))))
 
+(defn- general-declaration [^Parser p ds d declare]
+  (let [[ds ok] (if ds [ds true] (declaration-specifiers p))]
+    (when ok
+      (let [r (node "Declaration" :Case :DeclarationDecl :DeclarationSpecifiers ds :InitDeclaratorList (init-declarator-list-opt p ds d declare)
+                    :AttributeSpecifierList (attribute-specifier-list-opt p) :Token (must p \;))]
+        (empty-declaration-attrs! p ds r)
+        (bool-after-tag! p ds r)
+        r))))
+
 (defn- declaration [^Parser p ds d declare]
   (case (rn p)
     :STATICASSERT (node "Declaration" :Case :DeclarationAssert :StaticAssertDeclaration (static-assert-declaration p))
-    :AUTOTYPE (let [;; CS160 (*recover*): gcc takes empty C23 attributes after `__auto_type` and refuses the others
+    ;; Arbace (kernel-demo K1): gcc's __auto_type is a type specifier among the declaration specifiers (c-parser.cc's
+    ;; c_parser_declspecs, RID_AUTO_TYPE): `__auto_type const x = ...`, `__auto_type static x = ...` read as a declaration whose
+    ;; specifiers hold it (declaration-specifiers' TypeSpecifierAutoType); cc's DeclarationAuto stays the plain `__auto_type x = ...`
+    :AUTOTYPE (if (and (nil? ds) (not (std-attr-at? p 1)) (declaration-specifier? (pkc p 1) false))
+                (general-declaration p nil nil true)
+              (let [;; CS160 (*recover*): gcc takes empty C23 attributes after `__auto_type` and refuses the others
                     kw (when (and *recover* (std-attr-at? p 1)) (sh p))
                     _ (when kw
                         (let [t (tok0 p) emp (and (= (pkc p 2) \]) (= (pkc p 3) \]))]
@@ -1677,14 +1694,8 @@ void __atomic_store();
                     (s! r :Token3 (must p \;))
                     (.put ^HashMap (g r :Declarator) :visible (.-seq ^PTok (.get r :Token3)))
                     (declare! (slot p SCOPE) (src nm) (.get r :Declarator))
-                    r)))
-    (let [[ds ok] (if ds [ds true] (declaration-specifiers p))]
-      (when ok
-        (let [r (node "Declaration" :Case :DeclarationDecl :DeclarationSpecifiers ds :InitDeclaratorList (init-declarator-list-opt p ds d declare)
-                      :AttributeSpecifierList (attribute-specifier-list-opt p) :Token (must p \;))]
-          (empty-declaration-attrs! p ds r)
-          (bool-after-tag! p ds r)
-          r)))))
+                    r))))
+    (general-declaration p ds d declare)))
 
 ;; A declaration without its `;` (CS194 (a)): a selection statement's init or condition declaration.
 (defn- cond-declaration [^Parser p]
@@ -2311,6 +2322,11 @@ void __atomic_store();
             (or (= c :ATTRIBUTE) (std-attr-at? p 0)) ; go-whim
             [(node "DeclarationSpecifiers" :Case :DeclarationSpecifiersAttr :AttributeSpecifierList (attribute-specifier-list-opt p)) typedef? extern? accept-type-name]
             (= c :ALIGNAS) [(node "DeclarationSpecifiers" :Case :DeclarationSpecifiersAlignSpec :AlignmentSpecifier (alignment-specifier p)) typedef? extern? accept-type-name]
+            ;; Arbace (kernel-demo K1): gcc's __auto_type among qualifiers and storage classes (`const __auto_type x = ...`), a type
+            ;; specifier of its own case; after it an identifier is the declarator's
+            (= c :AUTOTYPE) [(node "DeclarationSpecifiers" :Case :DeclarationSpecifiersTypeSpec
+                                   :TypeSpecifier (node "TypeSpecifier" :Case :TypeSpecifierAutoType :Token (sh p)))
+                             typedef? extern? false]
             :else [:done])]
       (case ds
         :eof (do (unexpected-eof p) [nil false])
