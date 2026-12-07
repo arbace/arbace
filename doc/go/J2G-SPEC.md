@@ -458,11 +458,12 @@ into `.tmp/jrt/data`, compared with the build's module image; the program embeds
 JRT-SOURCES.md, "Time"). `java.time`, `java.time.temporal`, `java.time.format` and
 `java.time.zone` are in the world whole but their serialization proxies (`java.time.zone`'s
 `Ser` is in: it reads the time-zone database), `java.time.chrono` with the ISO chronology alone
-(the Hijrah, Japanese, Minguo and Thai Buddhist chronologies are cut: `Chronology.of` of them is
-the JDK's unknown-chronology exception); `DateTimeFormatter.toFormat` throws (`java.text.Format`
+(the Hijrah, Japanese, Minguo and Thai Buddhist chronologies were cut: `Chronology.of` of them was
+the JDK's unknown-chronology exception; since JB2, 2026-12-07, JAVA-BASE.md "As built: JB2", all four
+are in, with jdk26u's `AbstractChronology`); `DateTimeFormatter.toFormat` throws (`java.text.Format`
 is outside) (TM1). Variants: `ZoneRulesProvider` (the TZDB provider alone, no `ServiceLoader`, a
 synchronized `ArrayList` of providers), `TzdbZoneRulesProvider` and `ZoneInfoFile` (`tzdb.dat`
-from the resource `/lib/tzdb.dat`, §10.3), `AbstractChronology` (ISO alone), `ZoneOffset` (its
+from the resource `/lib/tzdb.dat`, §10.3), `AbstractChronology` (ISO alone; gone since JB2), `ZoneOffset` (its
 quarter-hour cache a `ConcurrentHashMap`), `OpenListResourceBundle` (no `LazyConstant`), `CRC32`
 (no zip library, no direct-buffer natives); `Instant`'s former variant and jrt's `TimeText` are
 gone. The generated sources include java.base's CLDR data, made by the JDK build's
