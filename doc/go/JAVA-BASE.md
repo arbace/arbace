@@ -461,6 +461,71 @@ completed"):
   `Serializable` that javac writes threw `ClassCastException`: `Comparator.comparing`,
   `comparingInt`, `thenComparing`, `Map.Entry.comparingByKey` and the like failed on Go. *Accepted 2026-10-10, folded into J2G-SPEC §7.11.*
 
+## As built: JB3, the module system's public API (branch `jb3-1207`, 2026-12-07)
+
+The plan to complete java.base (the user, 2026-12-07: the API complete first, then the behaviour), its third part:
+`java.lang.module`'s nine public types (`Configuration`, `FindException`, `InvalidModuleDescriptorException`,
+`ModuleDescriptor` with its `Builder`, `Requires`, `Exports`, `Opens`, `Provides` and `Version`, `ModuleFinder`,
+`ModuleReader`, `ModuleReference`, `ResolutionException`, `ResolvedModule`), `ModuleLayer` with its `Controller`,
+`LayerInstantiationException`, and what `java.lang.Module`'s public members lacked for them. Ghidra's build named
+`ModuleLayer`, `ModuleDescriptor` and `ModuleFinder` (`.tmp/night/g5-1206/report-build2.edn`'s `:unavailable`, `:missing`).
+
+**JBS30 (the scope, recommended and built): a read-only module system over the program's image.** jdk26u's own Java,
+translated, as everywhere in jrt: `test/jrt/jrt_sources.ae`'s `module-sources` adds `java/lang/module/*` (with the
+package-private `Resolver`, the JDK's resolver itself), `java/lang/ModuleLayer.java`, `LayerInstantiationException`,
+`jdk/internal/access/JavaLangModuleAccess` (an access interface of `arbace.j2g.model/serial-accessors`, set by
+`ModuleDescriptor`'s initializer) and of `jdk.internal.module` `Checks`, `ClassFileConstants`, `ModuleInfo` (the
+`module-info.class` reader), `ModuleHashes`, `ModuleResolution`, `ModuleTarget`, `ModuleReferenceImpl`,
+`ModuleReferences`, `ModulePath` (the module path: directories, exploded modules, modular and automatic jars),
+`ModulePatcher` and `Resources`, with `jdk.internal.jmod.JmodFile` (a module path's `.jmod` files) and
+`jdk.internal.loader.Resource`, which they name. What they ask of the JVM goes through four derived overlays
+(`test/jrt/derive.ae`'s `module-derivations`, each jdk26u's file with asserted replacements) and jrt's own Java
+`jdk.internal.jrt.ModuleSupport` (`overlay/jdk/java.base`):
+
+- `ModuleLayer`: a layer's modules are defined by `ModuleSupport.defineModules` (jdk26u's `Module.defineModules`, its
+  rules transcribed: a module's layer, descriptor, reads, exported and open packages, qualified ones by the layer's and
+  its parents' modules; the VM's calls dropped), `boot()` is `ModuleSupport.bootLayer()`, the controller's
+  `addReads`/`addExports`/`addOpens` are `ModuleSupport`'s (Module's reflective reads and exports), `enableNativeAccess`
+  checks the layer alone; the services catalog and the layers by class loader (the JDK's `ServiceLoader`'s; jrt's is the
+  closed world's) are cut.
+- `ModuleFinder.ofSystem()` is `ModuleSupport.systemFinder()`: the image's 68 modules, each module's `module-info.class`
+  as the image holds it (the platform's of `jdk/javac/platform.sha256`; java.base's without the `ModuleHashes` jlink
+  records, the same descriptor), embedded by `bin/jrt-convert`'s generate step as resource data,
+  `jdk/data/jdk/internal/jrt/modules/MODULE/module-info.class` and the list `modules.txt`, read by `ModuleInfo.read` into
+  `ModuleReferenceImpl`s at `jrt:/NAME` as `SystemModuleFinders.ofModuleInfos` makes them (their targets, hashes and
+  resolution attributes kept: `jdk.incubator.vector` is not resolved by default).
+- `ModuleInfo`: `jdk.internal.misc.VM` is not in the Go build, so its version check is VM's transcribed.
+- `ModulePath`: `jdk.internal.perf`'s two counters dropped.
+- **The boot layer**, made on first use: the modules ModuleBootstrap resolves for a program on the class path,
+  `DefaultRoots.compute`'s roots over the system modules, the configuration resolved and bound
+  (`Configuration.resolveAndBind`), then `ModuleLayer.empty().defineModules`: 60 modules, as the JDK's (`java.se`, the
+  incubator, Graal's, JVMCI's, `jdk.hotspot.agent`, `jdk.crypto.ec` and `jdk.jcmd` left out by the same rules). Its
+  modules are jrt's own `Module` instances (`ModuleSupport`'s natives in `go/arbace/jrt/module.ae`: `module0` answers
+  java.base and module_table.ae's modules, Class.getModule's, else makes one once by name), so
+  `ModuleLayer.boot().findModule("java.base").get() == Object.class.getModule()` and `java.sql.Connection`'s module is
+  the layer's. Their class loaders are ModuleLoaderMap's (the build's generated lists, `bootModules`,
+  `platformModules`), now module_table.ae's too: Class.getModule's named modules change loader where the old rule
+  guessed (java.management, java.naming, java.logging, ... the bootstrap loader; java.net.http, jdk.httpserver,
+  jdk.zipfs, ... the platform loader), as the JDK's.
+- **`java.lang.Module`'s members**: jrt's `Module` is hand-written Go and cannot name `ModuleDescriptor` or
+  `ModuleLayer`, so j2g writes `getDescriptor`, `getLayer`, `canRead`, `isExported(pn)`, `isExported(pn, other)`,
+  `isOpen(pn)` and `isOpen(pn, other)` (`arbace.j2g.out/module-support-methods`, the scan's methods in `arbace.j2g.main`,
+  their roots), each a call of `ModuleSupport` (jdk26u's `Module` bodies, the receiver a parameter: the unnamed module
+  exports and opens everything and reads every module, a named module by its descriptor's exports and opens, its reads by
+  the configuration's), with their entries in Module's member table for the interpreter (and `getPackages`,
+  `getResourceAsStream`); `getPackages` of a named module is its descriptor's packages.
+
+**By design (JBS31): Arbace loads no bytecode.** `defineModulesWithOneLoader` and `defineModulesWithManyLoaders` define the
+layer's modules (their names, descriptors, reads, exports, the layer's queries all as the JDK's) to class loaders that load
+nothing of their own (`ModuleSupport.oneLoader`, `manyLoaders`, in place of `jdk.internal.loader.Loader` and
+`LoaderPool`; one loader's duplicate package still a `LayerInstantiationException`, its remote packages not computed): a
+class of such a module is not found. A system module's reader holds its `module-info.class` alone (the closed world has no
+class files nor the modules' resources by module). `Module.getResourceAsStream`'s encapsulation (a resource of a
+package not open to the caller is not found) needs the caller's module, which the closed world does not know (no
+`Reflection.getCallerClass`): every caller is treated as the module itself, as before. `Module.addExports`, `addOpens`
+and `addReads` stay jrt's no-ops (caller-sensitive; nothing is encapsulated in the closed world); a controller's do
+change the answers.
+
 ## Decisions for the user
 
 - Whether `doc/go/java-base-coverage.edn` is regenerated in the freeze's checklist (it needs
