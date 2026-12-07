@@ -3296,3 +3296,134 @@ generation, lld-check 951 of 951, object-verdict 15,739 of 15,739 applicable (11
 `bin/crops-score --record` and `--judge --strict` with no problem, crops-score's, reap's and records-check's self-tests passing.
 asm-riscv64: completeness 98.71% to 98.91% (meant 99.50% to 99.63%); read 17,908 / 0 / 0 (4 `:na`), print 11,093 / 233 / 0 (1
 `:na`; the 233 RVS107's), AOT's design 136 to 121 (`:mc-dump` 15 `:na`); maturity and independence 100%.
+
+## As built: RV9+, processes and speed (2026-12-07; branch rv100-exec, from mac/asm-rv-1207 daefce80e)
+
+The eval side's two gaps: the 19 `$GOROOT/test` programs that run the go command (`:one-process`, ENOSYS at os/exec) and the 11
+over rv64i's 120 s budget (`:speed`). Both machines share the frame (go/arbace/emu, go/arbace/crt), so the processes are built
+for rv64i and a64i at once.
+
+**Child processes.** Linux userland creates a process as Go's os/exec (and musl's posix_spawn) does: `clone(CLONE_VM|CLONE_VFORK)`,
+then `execve` in the child, the parent waiting. The machines build exactly that:
+- `clone` without `CLONE_THREAD` and with `CLONE_VM` makes a vfork child: a copy of the CPU with its own process state (its signal
+  actions copied, pid 800000 + the parent's), run on the parent's goroutine between crt's `ForkBegin` and `ForkEnd` until it calls
+  `execve` or ends (rv64i/proc.go, a64i/proc.go: `spawnChild`). A plain fork (no `CLONE_VM`) stays ENOSYS (RVS119).
+- `execve` in a child starts a host process of the same driver, `DRIVER run [--tmpdir D] --sigign MASK --exec PATH ARGV...`
+  (emu/proc.go's `Procs.Exec`, os.StartProcess with `Pdeathsig` SIGKILL, `Setsid`/`Setpgid` from the child's calls): the new
+  program runs on a machine of its own, a real host process, so pipes, descriptor inheritance (crt's `ExecFiles`: the descriptors
+  with a host file, close-on-exec honoured), the environment, the working directory and the ignored signals (`--sigign`) pass as
+  Linux passes them. `execve` in a process (no vfork) runs the program the same way, waits and ends with its status (`ExecWait`).
+- `wait4` and `waitid` (with `WNOHANG`, `WNOWAIT`, the rusage and the siginfo) wait on the host child, interruptible by the
+  guest's signals; `kill` reaches it; a child's driver relays the host's signals to its machine (`WatchSignals`) and dies by the
+  guest's fatal signal (`DieBy`), so the parent sees `WIFSIGNALED` as on Linux. `setpgid`, `setsid`, `getpgid`, `getsid` are the
+  host's (emu/kernel.go); a64i's table gains `waitid`, `setpgid`, `getpgid`, `getsid`, `setsid` and `flock` (`bin/rv64i
+  linux-check`: every number its sources').
+- `flock` (crt): the host's, a blocking lock polled with `LOCK_NB`, interruptible (the go command's cache lock).
+- `/proc/self/exe` is the guest's executable (`readlinkat`, the path calls): `os.Executable` and the go command's re-execs.
+- RV64I_TMPDIR's confinement of `/tmp` passes to the children (`--tmpdir`).
+
+**The safety rule.** A guest never runs a host binary. `execve` of a path that is not an ELF64 little-endian executable (`ET_EXEC`
+or `ET_DYN`) of the machine itself (`EM_RISCV` 243 on rv64i, `EM_AARCH64` 183 on a64i) is ENOEXEC, never executed on the host
+(emu/proc.go's `Runnable`); the host process started is always the driver, which runs the guest's program on its machine. Checked
+by go-check (`bin/rv64i go-check`, `bin/a64i go-check`): the probe `procs` in its guard mode executes the host's `/bin/true`, a
+`#!` script whose marker file must stay absent and a file of no format, each `exec format error`; its control, `procs` itself
+(the machine's own executable), must run (its child's exit 7).
+
+**The guest's GOROOT.** A program of the corpus that runs `go run` or `go build` needs a go command the machine can run: the
+check names a guest GOROOT (bin/lib/rv64i/guest-goroot.bash: Go's tree linked, its go and gofmt and the tools `pkg/tool` holds built
+for linux/ARCH by TamaGo's go, kept by VERSION and the script's digest), PATH its bin/ alone (RVS120: no host executable is named,
+so the go command's `-buildvcs=auto` omits the VCS stamp as on a machine without git), Go's telemetry off in a configuration
+directory of the check's own (`XDG_CONFIG_HOME`; no counter file reaches the host's `~/.config`), `timeout` named by its path.
+
+**The probes.** test/asm/rv64i-go/procs (a64i-go/procs the same): a pipe between parent and child (the child upper-cases its stdin),
+exit statuses (7), a signal to a child (SIGTERM, `WIFSIGNALED`), the environment and the directory, an ignored signal inherited
+across exec, a child's panic (status 2), the guard mode. Controls: `go-10` (rv64i, `RV64I_LINUX_INJECT=noproc`: a process's clone
+ENOSYS again) and `rv9-go-1` (a64i, `A64I_INJECT=sys:p`), each judged by the probe's own want, failing as they must.
+
+**The 19.** On rv64i all 19 pass: 16 within the default budget, fixedbugs/issue19658.go, issue16037_run.go and nosplit.go (go builds
+on rv64i, 464 s, 774 s and 1,276 s of CPU with their children) within their measured budgets. On a64i, here (an amd64 host: no
+arm64 CPU, each run judged by the test's own standard), 17 end with status 0 and no output; issue16037_run.go and nosplit.go do not
+end in 900 s of wall time and are `:speed` in a64i's known.edn. arm64's record needs the M2 (its CPU is the reference): RVS121.
+
+**A fault found: the restart check after rt_sigreturn.** divmod.go crashed in about one run in ten (at a jump to data,
+`0x1000000000000`) on rv64i before RV9+ too (10 of 24 runs on daefce80e's driver, under load). cpu.go's `restartable` asked
+whether the call was rt_sigreturn by reading a7 after the call, which rt_sigreturn has restored from the frame: a thread
+async-preempted (SIGURG) with -ERESTARTSYS's value, -512, in a0 had its pc taken back 4 bytes before `asyncPreempt` and a0
+clobbered, and ran on with its stack 8 bytes off. Fixed: the call's number as a7 held it before the call (a64i already kept it,
+`LastSys`). The probe `preemptrestart` keeps -512 in a0 through a spinning loop sysmon preempts: 20 rounds, each sum equal (the
+driver before the fix hangs, 3 of 3); its control `go-11`, `RV64I_LINUX_INJECT=a7restart` (the old check), fails as it must.
+After the fix, 32 of 32 runs of divmod.go's first 15 s pass.
+
+**Speed (RVS110 (a)'s first half).** rv64i already had a decode cache by page (each fetch checks the word). Profiled (pprof,
+`RV64I_CPUPROFILE`, `RV64I_CPUPROFILE_SECONDS`): the time is the dispatch (`Step`, `Fetch`) and the loads and stores, nothing
+else. Built:
+- `burst` (cpu.go): the run loop executes instructions up to the quantum's end with the last fetched page's bytes, entries and the
+  address space's generation in locals, an instruction whose cached entry still holds its word run inline, anything else one `Step`;
+  `Done` and `Pending` tested once an instruction. The forms (eval), the coverage, the call trace, an injected fault and
+  `RV64I_NOBURST` take `Step` every instruction.
+- emu's `Read` and `Write`: one little-endian access (encoding/binary) where the bytes were composed one by one (x86i and a64i
+  gain it too).
+Superblocks and threaded dispatch were considered: the profile after the burst has no single hot spot left (exec's switch, the
+TLB entry, the stores), so a translated block's gain would be the dispatch alone, at the cost of a second execution path; left.
+
+| measure | before (daefce80e's driver) | after |
+|---|---|---|
+| a CPU-bound Go program (fib, a map, divisions; 40 M instructions), same load | 18.7-21.8 M/s | 31.7-39.0 M/s |
+| `go list -deps fmt` (the go command on rv64i, 110 M instructions) | 18.7 M/s | 22.8 M/s |
+| abi/fibish.go, CPU s | 130.2 | 82.0 |
+| abi/fibish_closure.go | 141.6 | 88.2 |
+| abi/uglyfib.go | 395.5 | 253.9 |
+| divmod.go | (a crash, above) | 62.8 |
+| finprofiled.go | 323.7 | 213.5 |
+| fixedbugs/issue13169.go | over 828 (killed at 900 s of wall) | 683.8 |
+| fixedbugs/issue39541.go | 91.8 | 58.6 |
+| fixedbugs/issue78081.go | over 827 (killed at 900 s of wall) | 692.9 |
+| fixedbugs/issue79186.go | over 838 (killed at 900 s of wall) | 1,866.2 |
+| fixedbugs/issue80188.go | 88.7 | 55.7 |
+| heapsampling.go | 121.4 | 91.3 |
+| `bin/rv64i check` (wall; mostly assembling) | 54.6 s | 52.2 s |
+| `bin/rv64i synth --run` (wall, 120 runs; mostly the builds, at different loads) | 11 min 14 s | 12 min 18 s |
+
+The "before" column is HEAD before the speed commit with child processes (the same driver as daefce80e's in the loop), run on the
+same host at the same time; the record's first whole runs (RV8) give 84-120 s for the six then within a third of the budget.
+Verdicts equal: `bin/rv64i check` ok both, synth 120 runs 0 failing, go-check 17 of 17.
+
+**The budget list (RVS110 (a)'s second half).** test/asm/rv64i-goroot/budget.edn, C's CS216 form: `"PROGRAM" SECONDS`, read by
+one.bash (RV64I_GOROOT_TMO, when set, overrides it: the rule's runs and the controls). Each program's CPU time alone, doubled and
+rounded up to a minute; a program whose doubled time is 120 s or less is not listed (RVS118). 12 programs: the nine of the 11 over
+120 s alone plus issue78081.go and issue79186.go, and the three go-command programs. known.edn's `:speed` and `:one-process` rows
+are gone (none left). a64i's one.bash reads the same form (test/asm/a64i-goroot/budget.edn, none yet: RVS121).
+
+**R2 for the goroot rows (RVS104 (a)).** `:not-riscv64` 5 and `:not-arm64` 5 are `:na` under the rule `:go-build-excludes` of
+test/crops/crops.edn's `:na-rules` (asm-riscv64's and a new asm-arm64 entry), keyed on the program's own `//go:build` line: the
+judges (rv64i-goroot/judge.ae, a64i-goroot/judge.ae: `key-problem`) hold every such row's detail to a line its source holds before
+its package clause and evaluate it under the check's tags (the driver's shouldTest), so a program the driver runs cannot be
+classed so. Controls: `goroot-5` (rv64i) and `goroot-4` (a64i), kind `key`: helloworld.go classed with issue15277.go's line must be
+refused, and is; crops.score's self-test control "a goroot class R2 does not assign" (`:one-process` under the rule).
+
+**arm64's goroot source (RVS102 (a)).** Not added: the record must be re-recorded on the M2 with the one-process programs (the
+CPU's run is the reference) before it can join arm64's eval cell at 100%. Everything it needs is on this branch: a64i's processes,
+the guest GOROOT for arm64 (a64i-goroot/check.bash, one.bash), R2's rule and key, the budget form. arm64's score is unchanged.
+
+**gate_key.** crt is not a crop path: its changes (`Sys.Wake` and `nap`, `flock`, `ExecFiles`, `Dir`; syscall.go, sched.go,
+spawn.go) move gate_key, as the 612 fixes did. ci, cinterp and the C runtime gain `flock` and an interruptible nap with them.
+
+**Checks.** `bin/rv64i goroot-check --jobs 8 --record` (whole, 2,363 s): 1,174 of 1,179 pass, the 5 others `:not-riscv64` (`:na`,
+R2's key held), controls goroot-1 to goroot-5 and the CPU-time rule failing as they must; the record rewritten by it. `bin/rv64i check`
+ok, `synth .tmp/synth --run` 120 runs 0 failing, `go-check` 17 of 17 (rows recorded by `--record-results`: procs, preemptrestart),
+`go-check --tools` ok, every control failing; `bin/rv64i linux-check` ok. a64i: `bin/a64i check --essential` ok, `go-check` 16 of 16
+with the safety runs; x86i on the changed frame: `bin/repr-asm x86i-check` 46 of 46. `bin/reap --record` 60 of 60 cells, 0 problems;
+`bin/crops-score --record`, `--judge --strict` 0 problems, the self-test passing. asm-riscv64: completeness 98.91% to 99.38% (meant
+99.63% to 100.0%): eval 1,261 / 5 / 19 to 1,293 / 0 / 0 (5 `:na`); maturity and independence 100%. arm64: 100.0% before and after.
+
+**Proposals (RVS118-RVS121).**
+- RVS118: the budget rule. (a) Each program's measured CPU time alone, doubled and rounded up to a minute, listed when over 120 s;
+  re-measured when rv64i's speed changes (recommended); (b) one higher cap for every program (900 s: hours of CPU for the whole
+  corpus); (c) keep 120 s and the programs `:speed`.
+- RVS119: plain fork. (a) Keep `clone` without `CLONE_VM` ENOSYS: Go, musl's posix_spawn and the corpus need only vfork and exec
+  (recommended); (b) build fork by copying the address space (copy-on-write in emu), for C programs that fork without exec.
+- RVS120: the guest's PATH. (a) The guest GOROOT's bin/ alone (recommended: no host tool is named, and none could run); (b) guest
+  builds of git and the shell, for programs that call them.
+- RVS121: arm64's goroot record (RVS102 (a)). (a) A Mac queue task: `bin/a64i goroot-check --record` on the M2 with this branch,
+  issue16037_run.go and nosplit.go measured there into test/asm/a64i-goroot/budget.edn, then the record joins arm64's eval cell
+  (recommended); (b) record arm64's reference under qemu-aarch64 here (not the CPU).
