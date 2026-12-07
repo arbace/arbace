@@ -37156,3 +37156,24 @@ had lost llvm/test/MC/RISCV to another branch's extraction; it was left untouche
 Then `bin/reap --record` (60 of 60 cells, 0 problems), `bin/crops-score --record` and `--judge --strict` (0 problems), the
 self-test, and records-check (0 problems). asm-riscv64 is at completeness 99.53% → 100.0%: read 18,626, eval 1,296, AOT 29,601 and
 print 21,845, each pass with 0 by design, deferred or pending. Maturity and independence are 100%, and asm-arm64 stays at 100%.
+
+## 2026-12-07 - queue 623: a64i's $GOROOT/test record re-recorded on the VM, with processes (RVS121)
+
+Base: rv100-exec at 481435156 (process emulation: vfork, execve into a new run of the driver, wait4, waitid, kill, descriptor
+inheritance; an execve of anything but the machine's own ELF64 is ENOEXEC). Host: the Alpine aarch64 VM on an M2 Mac (the arm64
+reference CPU), pinned to 4 CPUs, three programs at once, GOMAXPROCS=1, TamaGo go1.27.1 (/root/tamago-go), tools' host a sibling
+worktree's stage 0. The guest GOROOT, `bin/lib/rv64i/guest-goroot.bash ROOT arm64`, built go and gofmt and the tools asm, buildid,
+cgo, compile, cover, fix, link, pack, preprofile and vet for linux/arm64 into .tmp/guest-goroot/arm64.
+
+What was done. A first whole `bin/a64i goroot-check --record` (the old known.edn): 1,157 of 1,179 pass, 5 `:not-arm64`, 17 `:speed`
+(not run: known.edn's rows and the CPU-time cut-off). Those 17 were then run on a64i by one.bash with a budget of 6,000 s of CPU time and
+no cut-off (.tmp/q623/measure.sh); all 17 pass. Measured CPU seconds (user+sys, doubled, rounded up to a minute) gave
+test/asm/a64i-goroot/budget.edn (10 programs listed; the rest are 120 s or less doubled): fibish 60.4, fibish_closure 63.9,
+uglyfib 168.3, finprofiled 120.6, issue13169 87.5, issue78081 403.4, issue79186 928.2, issue16037_run 289.9, issue19658 134.6,
+nosplit 443.0; not listed: divmod 47.7, issue22781 23.5, issue39541 32.2, issue59680 9.1, issue80188 36.2, heapsampling 40.9,
+linkmain_run 54.1. known.edn's `:speed` rows removed (all pass). A second whole run, with A64I_GOROOT_CPU_MAX raised (programs with
+no recorded pass are cut at 1,000 ms of the CPU's run; issue19658, linkmain_run, issue78081, issue16037_run, nosplit were not yet
+recorded as passes), 24 min wall: 1,174 of 1,179 pass, 5 `:not-arm64`, controls goroot-1 to goroot-5 failing as they must. The
+safety rule's ENOEXEC probe (`bin/a64i go-check procs`): guard.sh and guard.txt ENOEXEC and never run; the control (procs itself,
+an arm64 executable) runs, its child's exit 7. (On an arm64 host there is no x86-64 binary to probe; the amd64 branch of the probe
+is not exercised here.) Not added to test/reap/cells.edn (the main host's).
