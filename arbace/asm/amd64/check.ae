@@ -589,6 +589,15 @@
     (:fail :view-crash :object-error) :mismatch
     :object-unjudged))
 
+
+(defn- unmet-lines
+  "The unmet cases of a level's [LINE CLASS ...] rows by class: (sorted) {CLASS [LINE ...]}, LINE the 1-based line of the CHECK text
+  (the print level) or of the statement (the cross-syntax judge: a line of two instructions named twice), so that a class's ids are
+  as many as its cases (RVS127)."
+  [rows]
+  (into (sorted-map) (for [[cl xs] (group-by second (remove #(= :pass (second %)) rows))]
+                       [cl (vec (sort (map first xs)))])))
+
 (defn check-file
   "One file's row: {:stated N :met N :by {CLASS N} :errors [MET STATED] :fails [[LINE CLASS DETAIL] ...]}."
   [^String path flags]
@@ -652,8 +661,12 @@
      ;; the met encodings by the instruction's encoding (legacy, VEX, XOP)
      :fam (frequencies (for [[_ c sts] enc :when (= c :pass)]
                          (case (:enc (get (:insns x/*t*) (:inst (first sts)))) "EncVEX" :vex "EncXOP" :xop "EncEVEX" :evex :legacy)))
-     :text {:stated (count txt) :met (get tby :pass 0) :by (dissoc tby :pass)}
-     :cross (when-let [c @cross] (let [f (frequencies (map second c))] {:stated (count c) :met (get f :pass 0) :by (dissoc f :pass)}))
+     ;; (RVS127, the user 2026-12-07: each level's unmet cases by class, the CHECK line's or the statement's line, :unmet {CLASS
+     ;; [LINE ...]}, as riscv64's print level names its cases)
+     :text (let [u (unmet-lines txt)] (cond-> {:stated (count txt) :met (get tby :pass 0) :by (dissoc tby :pass)} (seq u) (assoc :unmet u)))
+     :cross (when-let [c @cross]
+              (let [f (frequencies (map second c)) u (unmet-lines c)]
+                (cond-> {:stated (count c) :met (get f :pass 0) :by (dissoc f :pass)} (seq u) (assoc :unmet u))))
      :xfails (vec (for [[l c d] @cross :when (or (System/getenv "REPR_ASM_TEXT_ROWS") (#{:mismatch :rejected :crash :intel-unread} c))] [l c (str d)]))
      :tfails (vec (for [[l c o] txt :when (or (System/getenv "REPR_ASM_TEXT_ROWS") (#{:mismatch :rejected :crash :unpaired} c))] [l c (str o)]))
      :errors (let [es (keep :errors results)] (when (seq es) [(reduce + (map first es)) (reduce + (map second es))]))

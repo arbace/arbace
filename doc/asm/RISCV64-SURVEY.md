@@ -3416,3 +3416,41 @@ RVS123 (a): rv32p-valid:376, `:no-text`'s one case, `:na` under R1, its class's 
 10,520), relax-check, lld-check 951 of 951 and rv64i check unchanged, object-verdict holding its record; `bin/reap --record`,
 `bin/crops-score --record`, `--judge --strict` with no problem. asm-riscv64: read 18,626 / 0 / 0 (4 `:na`); completeness 98.91%
 (meant 99.63%), maturity and independence 100%: the read cell had no deferred left, so the new passes move the count, not the score.
+
+### Decided (the user, 2026-12-07)
+
+- **RVS126 (a)**: the print level stays counted beside the decoder, with CR1 by case, as built.
+- **RVS127**: amd64's and arm64's print records name their cases (built below).
+- **RVS128**: print-check is a step of the gate's `:full` tier (built below).
+- **RVS129 (a)**: the encoder's vendor fills stay on the RISC-V line, as built.
+
+### As built: RVS127 and RVS128 (2026-12-07; branch rv100-print, from mac/asm-rv-1207 e7c185e51)
+
+**RVS127, amd64.** `bin/repr-asm encode-check`'s two print levels, `:text` (the CHECK texts printed back) and `:cross` (each AT&T
+instruction printed in Intel and read back), now name their unmet cases by class, `:unmet {CLASS [LINE ...]}`, as riscv64's print
+record does (`arbace.asm.amd64.check`'s `unmet-lines`). LINE is the CHECK line's number for `:text` and the statement's line for
+`:cross`; a line of two instructions is named twice, so a class's ids are as many as its cases. A level that meets every case has
+no `:unmet`. The judge (`test/asm/encode_judge.ae`, `newly-unmet`) now holds a run to the record by case: a line the run leaves
+unmet that the record met is a problem even when the counts still hold. A recorded level without `:unmet` and with non-passes (a
+record made before) is held by its counts alone. Re-recorded by its own `--record`. Only the 29 files with a cross-syntax non-pass changed, each gaining `:unmet`: 723 ids, as
+many as the classes count (ambiguous 537, pcrel-imm 118, mask-operand 33, other-instruction 21, disassemble-only 12, dollar-name 2).
+The print level meets 108,601 of 108,601, so it names none. Every count is as before. The judge was checked by hand against the
+new record with one id taken out of an `:unmet` list (AVX512F_512-32's line 14873). It failed as it must: "cross-syntax line 14873
+met in the record, now ambiguous".
+
+**The cells did not move.** `bin/reap` reports 60 of 60 cells and 0 problems, and `bin/reap --record` leaves `test/reap/matrix.edn`
+byte for byte the same. `bin/crops-score --judge --strict` reports 0 problems, and `test/crops/scores.edn` is unchanged.
+
+**RVS127, arm64.** Its record already names every case that does not pass, at every level, by id: `:non-pass [[FILE:LINE LEVEL
+REASON] ...]`, and the `:asm-arm64` reader already judges those entries one id at a time. So CR1's plain `:own-elsewhere` rule
+applies to it as it stands. The proposal's premise ("without case ids") was wrong for arm64; nothing in its format needed to
+change. Its print level is 12,227 of 12,227, with no `:print` row in `:non-pass`. `bin/repr-asm --arch arm64 encode-check
+--record` rewrote the record byte for byte the same.
+
+**RVS128.** `asm-riscv64-print` (`bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 print-check`) is a step of the `:full`
+tier. It is in the chain `asm-riscv64-full` beside decode-check, on stage 0 alone, with `:mem-gib 3` (measured 2026-12-07 by hand on stage 0, beside amd64's encode-check record run: 4 min 57 s, 1.8 GiB peak RSS; 3 as for the table step, whose peak is the same). Its inputs are
+the asm group, its pin is the corpora's, and it never loads `arbace.j2g`. Its controls are `test/asm/controls-print-riscv64.txt`.
+It is written in `test/gate/crops/asm.edn`'s riscv64 part and in `test/gate/steps.edn` at the same place, as the other riscv64
+steps were spliced at RV9 (`gate.crops splice` appends a fragment's sections and does not take a step into an already-spliced
+crop). Checks run: `gate.crops check` gives 0 problems; `test/gate/crops-test.bash` is ok; `bin/gate --full --plan` (the plan
+alone, no step run) plans it as `run asm-riscv64-print ... never passed`. `bin/gate` itself was not run.
