@@ -29830,3 +29830,28 @@ externalized types, which the interface printer already printed with the bound's
 Alternatives: printing a local opaque type from its item bounds by its id (as :ext-opaque prints from the interface) instead of
 keeping the binder through erasure: it would bypass the fn item printer's renaming (by-index, late) and differs from the type's
 own value; keeping erasure as is and naming `[:re-erased]` in the bound: an erased region cannot be told from the bound's.
+
+## 2026-12-07 — Rust C2: a call's instantiated signature keeps an opaque type's bound binder (queue 600l, VM)
+
+A correction to the entry above. hashbrown was exported again at cebaa7bb5 (`bin/rust-front export hashbrown`, through the probe
+gate, 15.5 minutes, 158 bodies; rf_export_positions found no reader position). Compared with the export at b0ad0afeb, four bodies'
+texts changed, exactly as that entry said: make_hasher's and equivalent_key's fn item texts in HashMap::reserve, get and insert
+(`for<'a, 'b> fn(&'a S) -> impl Fn(&'b (K, V)) -> u64 + 'a {..}` became `for<'a> fn(&'a S) -> impl for<'a> Fn(&'a (K, V)) -> u64
++ 'a {..}`), and prepare_resize's in resize_inner (`for<'b, 'a, 'c> .. impl FnMut(&'c mut raw::RawTableInner) + 'a ..` became
+`for<'b, 'a> .. impl for<'b> FnMut(&'b mut raw::RawTableInner) + 'a ..`). Nothing else changed. The entry was wrong about
+resize_inner's local of prepare_resize's opaque type: its text was still `impl FnMut(&mut raw::RawTableInner) + '_`, and so was
+the ScopeGuard around it.
+
+The cause: the local's type comes from the call's signature, and typeck's instantiate-late (rustc's
+instantiate_binder_with_fresh_vars) made every bound region a fresh region variable, the opaque type's bound's own regions too
+(collect's Fn sugar `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound "'y" :for]`). Erasure then erased them, so the bound
+printed no binder. The fix, in typeck.ae's instantiate-late: inside an opaque type's clauses, the bound's own regions are left
+to the bound, and typeck's erase keeps them (`:inner`) as the entry above made it do. The signature's late-bound regions the
+clauses capture, such as `+ 'a`, are still instantiated together with the rest of the signature, the same region as the same
+variable. A signature's own anonymous regions (`[:re-bound nil :anon N]`) and named ones are not affected.
+Alternative: instantiate everything and then rebuild the bound's binder from the item's clauses by the opaque type's id. Rejected:
+that would print a value that differs from the type it was typed with.
+
+Checks: a pack-compare-test case (instantiate-late on a signature `&'a u8 -> impl for<'a, 'y> Fn(&'a u8, &'y u8) -> bool + 'a`:
+the input's 'a and the bound's `+ 'a` the same variable, the bound's own two regions kept, printed `impl for<'a, 'y> Fn(&'a u8,
+&'y u8) -> bool + '_` after erase); pack-compare-test passed, 318 ok; auto-test (48) and rind-test (12/12) passed.

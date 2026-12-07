@@ -453,8 +453,22 @@
   [sig]
   (let [m (atom {})
         late? (fn [r] (and (vector? r) (= :re-bound (first r)) (not= :inner (nth r 2 nil))))
+        ;; (queue 600l, slice 33b: an opaque type's bounds bind their own regions, collect's Fn sugar `[:re-bound nil N]` and a
+        ;; written `for<'y>`'s `[:re-bound "'y" :for]`, left to the bound (typeck's erase keeps them, :inner); the signature's
+        ;; regions the bounds capture, `+ 'a`, instantiated with the rest: prepare_resize's call in resize_inner typed its
+        ;; ScopeGuard's `impl FnMut(&mut RawTableInner) + '_`, its bound's region a fresh variable, rustc's `impl for<'a> FnMut(&'a
+        ;; mut RawTableInner) + '_`)
+        bound? (fn [r] (and (vector? r) (= :re-bound (first r)) (or (number? (nth r 2 nil)) (= :for (nth r 2 nil)))))
         f (fn f [x] (cond (late? x) (or (get @m x) (let [v [:re-var (swap! *next-var* inc)]] (swap! m assoc x v) v))
                           (and (vector? x) (#{:fnptr :dyn} (first x))) x
+                          (and (vector? x) (= :opaque (first x)) (vector? (second x)))
+                          (let [g (fn g [y] (cond (bound? y) y
+                                                  (late? y) (f y)
+                                                  (and (vector? y) (#{:fnptr :dyn} (first y))) y
+                                                  (vector? y) (mapv g y)
+                                                  (map? y) (into {} (for [[k v] y] [k (g v)]))
+                                                  :else y))]
+                            (into [:opaque (g (second x))] (map #(if (vector? %) (f %) %) (drop 2 x))))
                           (and (vector? x) (keyword? (first x))) (into [(first x)] (map #(cond (vector? %) (f %) (map? %) (into {} (for [[k v] %] [k (f v)])) :else %) (rest x)))
                           (vector? x) (mapv f x)
                           (map? x) (into {} (for [[k v] x] [k (f v)]))
