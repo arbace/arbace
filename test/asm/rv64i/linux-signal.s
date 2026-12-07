@@ -3,7 +3,7 @@
 # at the ecall's end with a0 the signal, a1 siginfo (si_signo 0, si_code 8: SI_USER 0), a2 the ucontext (a1 + 128), sp the
 # frame (a1), the interrupted pc in uc_mcontext's __gregs[0] (ucontext + 176), a0 there the system call's result (0); a register changed in the frame (__gregs[10], a0)
 # is the one rt_sigreturn restores; a fault (a load from an unmapped address) delivered with si_addr (siginfo + 16) and si_code
-# SEGV_MAPERR (1), the handler moving uc's pc past it (2 or 4 bytes, by its low bits); SA_ONSTACK on the alternate stack sigaltstack set, sigaltstack's
+# SEGV_MAPERR (1) and uc's pc the load's, the handler moving uc's pc past it; SA_ONSTACK on the alternate stack sigaltstack set, sigaltstack's
 # SS_ONSTACK reported there; a blocked signal kept pending until rt_sigprocmask unblocks it; f0 and fcsr in the frame's D state
 # and restored. The exit status 0, or the number
 # of the failing step.
@@ -60,7 +60,9 @@ after_kill:
 	bnez	a0, fail
 	li	t3, 0x10
 	li	s2, 5
+segv_at:
 	ld	s2, 0(t3)
+segv_next:
 	li	t0, 5
 	bne	s2, t0, fail
 	la	t0, flag
@@ -239,15 +241,16 @@ h2bad:
 	sd	t2, 0(t0)
 h2ok:
 	ld	t1, 176(a2)
-	lhu	t3, 0(t1)
-	andi	t3, t3, 3
-	li	t4, 3
-	li	t5, 2
-	bne	t3, t4, h2len
-	li	t5, 4
-h2len:
-	add	t1, t1, t5
+	la	t0, segv_at
+	li	t2, 44
+	bne	t1, t0, h2bad2
+	la	t1, segv_next
 	sd	t1, 176(a2)
+	j	h2done
+h2bad2:
+	la	t0, bad
+	sd	t2, 0(t0)
+h2done:
 	la	t0, flag
 	li	t1, 2
 	sd	t1, 0(t0)
