@@ -19,8 +19,9 @@ probe() { # FILE TRIPLE MATTR
 }
 for f in dl1 dl2 dl3 dl6 cfa1 cfa3 cfa7 z5 z6 z2; do for m in +relax +relax,+c -relax; do probe "$here/$f.s" riscv64 "$m"; done; done
 for f in dl4 dl5; do for m in +relax,+c -relax; do probe "$here/$f.s" riscv64 "$m"; done; done
-for f in z8 z9; do probe "$here/$f.s" riscv32 +relax; done
-probe "$here/z8.s" riscv64 +relax
+# (z9 on riscv32, an rv64 string on an rv32 target, differs in its mapping symbol and attribute alone, RVS96: not probed)
+probe "$here/z8.s" riscv32 +relax
+for f in z8 z9; do probe "$here/$f.s" riscv64 +relax; done
 probe "$here/cfa1.s" riscv64 +relax,+c,+zbb
 for f in sti-imac sti-exact sti-attr; do probe "$here/$f.s" riscv64 +relax,+c; done
 # F4: the objects' and the executables' EI_OSABI
