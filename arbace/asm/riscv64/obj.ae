@@ -551,7 +551,12 @@
   (let [abi ["zero" "ra" "sp" "gp" "tp" "t0" "t1" "t2" "s0" "s1" "a0" "a1" "a2" "a3" "a4" "a5" "a6" "a7" "s2" "s3" "s4" "s5"
              "s6" "s7" "s8" "s9" "s10" "s11" "t3" "t4" "t5" "t6"]]
     (merge (into {} (for [i (range 32)] [(str "x" i) i])) (into {} (map-indexed (fn [i n] [n i]) abi)) {"fp" 8}
-           (into {} (for [i (range 32)] [(str "f" i) (+ 32 i)])))))
+           (into {} (for [i (range 32)] [(str "f" i) (+ 32 i)]))
+           ;; the floating-point registers' ABI names (RISCVRegisterInfo.td's AltName): ft0-ft7, fs0-fs1, fa0-fa7, fs2-fs11, ft8-ft11
+           ;; (RV7, the torture packs: clang writes `.cfi_offset fs0, -N` for a saved callee-saved FP register)
+           (into {} (map-indexed (fn [i n] [n (+ 32 i)])
+                                 ["ft0" "ft1" "ft2" "ft3" "ft4" "ft5" "ft6" "ft7" "fs0" "fs1" "fa0" "fa1" "fa2" "fa3" "fa4" "fa5" "fa6" "fa7"
+                                  "fs2" "fs3" "fs4" "fs5" "fs6" "fs7" "fs8" "fs9" "fs10" "fs11" "ft8" "ft9" "ft10" "ft11"])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the instructions
@@ -690,6 +695,24 @@
                 (o/add-chunk! (o/cur-sec ctx)
                               (o/new-chunk :relax {:leb k :pos @(:pos ctx)
                                                    :enc {:bytes [0] :fixups [(o/with-pos ctx [0 0 e [:leb false k] false 0])]}}))))))
+      ;; .base64 "STRING"...: the decoded bytes (GNU as 2.46's directive, which gcc 16 writes for long string literals; RV7, the torture
+      ;; packs: its text is RFC 4648's alphabet with = padding, line breaks and spaces not part of it)
+      "base64" (doseq [s args]
+                 (when-not (string? s) (o/fail ".base64 needs a string"))
+                 (let [alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                       vs (keep (fn [c] (let [i (.indexOf ^String alpha (int c))] (when-not (neg? i) i))) (remove #{\= \space \newline \tab \return} s))
+                       out (loop [vs (seq vs) acc []]
+                             (if-not vs
+                               acc
+                               (let [[a b c d] vs
+                                     n (count (take 4 vs))
+                                     w (bit-or (bit-shift-left a 18) (bit-shift-left (or b 0) 12) (bit-shift-left (or c 0) 6) (or d 0))
+                                     bs (case (long n) 4 [(bit-and (bit-shift-right w 16) 255) (bit-and (bit-shift-right w 8) 255) (bit-and w 255)]
+                                                     3 [(bit-and (bit-shift-right w 16) 255) (bit-and (bit-shift-right w 8) 255)]
+                                                     2 [(bit-and (bit-shift-right w 16) 255)]
+                                                     (o/fail "invalid base64 in .base64"))]
+                                 (recur (nthnext vs 4) (into acc bs)))))]
+                   (o/data! ctx) (o/bytes! ctx out)))
       "variant_cc" (let [n (o/sym-name (first args))] (o/register! ctx n) (swap! (o/symbol! ctx n) assoc :st-other 0x80) nil)
       ;; .reloc OFFSET, TYPE, EXPR (RISCVAsmBackend::getFixupKind: R_RISCV_* and the vendors' names, BFD_RELOC_NONE/32/64)
       "reloc" (let [[off t e] args

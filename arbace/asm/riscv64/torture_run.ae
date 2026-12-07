@@ -1,0 +1,74 @@
+(ns arbace.asm.riscv64.torture-run
+  "RV7's torture packs, the run level (doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the torture packs\"): the static ELFs the AOT
+  path wrote (arbace.asm.riscv64.torture), each run on rv64i by `bin/rv64i-torture run`, whose script writes one row a program,
+  [ID :pass] or [ID :fail CLASS REASON] (CLASS by the symptom: :abort, :segv, :timeout, :exit-nonzero, :emulator-refused).
+  The torture programs' own verdict is the judge (gcc.c-torture/execute.exp: exit 0 passes, `abort` fails; test/c/selfref.ae's
+  rule for the C crop): this namespace's `judge` refines a failure's class by what the C crop's reference knows (a program that
+  fails when gcc 15.2 compiles it for x86-64 too is :ref-fails), checks every failure is in a class of the divergences file
+  (test/goi/divergences.edn's format), holds the run to the record, and sums the producers against each other: a program that fails
+  with both compilers' builds is told apart from one that fails with one (a compiler's own code or an undefined behaviour of the
+  program), which is where an rv64i fault is most likely.
+    judge ROWS CLASSES RECORD REF MODE   MODE whole (the record held to every row), part (to the rows run), record (written), none"
+  (:require [arbace.string :as str])
+  (:import (java.io File)))
+
+(defn- read-all [^String path] (read-string (str "[" (slurp path) "]")))
+
+(defn- ref-fails
+  "The torture programs gcc 15.2 does not exit 0 on at x86-64 -O0 (test/c/ref-gcc15.edn): the set of ids (without the corpus prefix)."
+  [^String ref]
+  (if (.exists (File. ref))
+    (set (for [m (read-all ref) :when (and (map? m) (str/starts-with? (:id m) "torture-execute/") (not= 0 (:status m)) (not= :no-build (:status m)))]
+           (subs (:id m) (count "torture-execute/"))))
+    #{}))
+
+(defn- split-id [id] (let [[pk & more] (str/split id #"/")] [pk (str/join "/" more)]))
+
+(defn judge [rows classes record ref whole?]
+  (let [ids (set (map :id classes))
+        rf (ref-fails ref)
+        rows (for [[id r c m :as row] rows]
+               (if (and (= r :fail) (rf (second (split-id id)))) [id :fail :ref-fails (str "the C crop's gcc 15.2 reference does not exit 0 either; " m)] row))
+        bad (atom [])
+        _ (doseq [[id r c] rows :when (and (= r :fail) (not (ids c)))] (swap! bad conj (str "unclassed failure: " id " " c)))
+        mine (vec (sort-by first (map (fn [[id r c m]] (if (= r :pass) [id :pass] [id :fail c m])) rows)))
+        _ (when record
+            (let [rp (into {} (map (fn [[id & more]] [id (vec more)]) record))]
+              (doseq [[id & more] mine]
+                (when-not (= (vec more) (get rp id)) (swap! bad conj (str "differs from the record: " id " " (pr-str more) " against " (pr-str (get rp id))))))
+              (when whole?
+                (let [m (set (map first mine))] (doseq [id (remove m (keys rp))] (swap! bad conj (str "recorded but not run: " id)))))))
+        by-pack (group-by (comp first split-id first) mine)
+        fails (fn [ps] (filter #(= :fail (second %)) ps))
+        ;; the producers against each other, level by level: the program's id with its failures in the two builds
+        failed-at (fn [pk] (set (map (comp second split-id first) (fails (get by-pack pk)))))
+        cross (for [l ["O0" "O2"]
+                    :let [a (failed-at (str "clang23-torture-" l)) b (failed-at (str "gcc16-torture-" l))]
+                    :when (or (contains? by-pack (str "clang23-torture-" l)) (contains? by-pack (str "gcc16-torture-" l)))]
+                (str "  " l ": failing with both producers " (count (filter b a)) ", clang 23 only " (count (remove b a)) ", gcc 16 only " (count (remove a b))))
+        lines (concat
+                [(str "run: " (count (filter #(= :pass (second %)) mine)) " passed, " (count (fails mine)) " failed, of " (count mine))]
+                (for [[pk ps] (sort-by key by-pack)]
+                  (str "  " pk ": " (count (filter #(= :pass (second %)) ps)) " of " (count ps) " exit 0"
+                       (let [fs (frequencies (map #(nth % 2) (fails ps)))] (when (seq fs) (str "; failed by class " (pr-str (into (sorted-map) fs)))))))
+                cross
+                @bad)]
+    {:text lines :bad @bad :record mine}))
+
+(defn judge-command [rows-file classes-file record-file ref-file mode]
+  (let [rows (read-all rows-file)
+        classes (read-string (slurp classes-file))
+        record (when (and (not= mode "record") (not= mode "none") (.exists (File. ^String record-file))) (read-all record-file))
+        r (judge rows classes record ref-file (= mode "whole"))]
+    (doseq [l (:text r)] (println l))
+    (when (= mode "record")
+      (when (seq (:bad r)) (println "not recorded: the run has failures out of every class") (System/exit 1))
+      (spit record-file (str ";; RV7's torture packs, the run level (bin/rv64i-torture run --record; doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the torture packs\"):\n"
+                             ";; each program's ELF (the AOT record's) run on rv64i: [ID :pass] (exit 0) or [ID :fail CLASS REASON]. Read with the Clojure reader.\n"
+                             (str/join "\n" (map pr-str (:record r))) "\n")))
+    (when (seq (:bad r)) (System/exit 1))))
+
+(defn -main [verb rows classes record ref mode]
+  (case verb "judge" (judge-command rows classes record ref mode))
+  (flush)
+  (shutdown-agents))
