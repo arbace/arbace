@@ -8,7 +8,7 @@
   (:require [arbace.rust.front.build-run :as br] [arbace.rust.front.passes :as passes] [arbace.rust.front.mono :as mono]
             [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.resolve :as resolve]
             [arbace.rust.back.codegen :as cg] [arbace.rust.back.check :as chk] [arbace.rust.front.lib-unit :as lu]
-            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build]))
+            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build] [arbace.rust.front.cargo-meta :as cm]))
 
 ;; C1's drop glue (doc/rust/FRONTEND-SURVEY.md, "C1's drop glue"): codegen's drop terminators as rustc writes them, each body's
 ;; LLVM forms against std's IR's (the pinned build, test/rust/runtime/ir.sha256), after RF3's normalizer
@@ -1234,6 +1234,40 @@
                (enter ds true #{ds} ds-sym nil) true)
         (check "600h control: drop_slow at a program's type (Packet<..>), no upstream export: entered, whatever the record has"
                [(enter ds true #{ds} nil false) (enter ds true #{ds} nil true)] [true true])))
+    ;; queue 600h (slice 33): mono/upstream-symbol's program branch over the crates of the program's graph alone
+    ;; (program-upstream-crates: the native crates' file's :std-closure); under RF_NATIVE_IFACE=1 the library build's `test` crate
+    ;; made threads' drop_slow at Arc<ScopeData> (and at mpmc::context::Inner, Packet<'_, ()>) its instance, which the record
+    ;; codegens itself; v0 and the attributes given here, the crates' identities the native file's
+    (let [cr {:crates {"core" {:stable-crate-id "f4c9f03271ecd18b"} "alloc" {:stable-crate-id "58bfcc358ad62d5f"}
+                       "std" {:stable-crate-id "9a0bbe83fa8f68b1"} "test" {:stable-crate-id "e209c5e490b0e2c5"}}
+              :std-closure ["alloc" "core" "std"]}
+          d "alloc::sync::{impl#25}::drop_slow"
+          args [[:adt "std::thread::scoped::ScopeData" []] [:adt "alloc::alloc::Global" []]]
+          sym (fn [c] (str "_R.." d "@" c))
+          up (fn [crates defs]
+               (reset! @#'mono/upstream-defs-memo {})
+               (with-redefs [mono/attrs-of (fn [_] {:names #{"inline(never)"} :known true})
+                             mono/v0-mangle (fn [_ _ _] (sym mono/*lib-crate*))]
+                 (binding [mono/*crates* crates mono/*upstream-defs* (set defs) mono/*upstream* nil
+                           mono/*local* {:name "threads" :id 1} mono/*lib-crate* nil]
+                   (mono/upstream-symbol d args))))]
+      (check "600h (slice 33): an instance only `test` exports is no upstream instance of a program (test is not in its graph)"
+             (up cr [(sym "test")]) nil)
+      (check "600h (slice 33): a std-closure crate's export stays upstream (std's), `test`'s beside it ignored"
+             [(up cr [(sym "std")]) (up cr [(sym "std") (sym "test")])] [(sym "std") (sym "std")])
+      (check "600h control: without :std-closure (std-crates-rsi.edn's form), every crate the file holds, as before"
+             (up (dissoc cr :std-closure) [(sym "test")]) (sym "test"))
+      (check "600h (slice 33): program-upstream-crates, with and without :std-closure"
+             [(sort (mono/program-upstream-crates cr)) (sort (mono/program-upstream-crates (dissoc cr :std-closure)))]
+             [["alloc" "core" "std"] ["alloc" "core" "std" "test"]])
+      (reset! @#'mono/upstream-defs-memo {}))
+    ;; queue 600h (slice 33): cargo-meta's std-closure, std's library unit and the library units its :deps reach; a build
+    ;; script's unit not followed, a crate that depends on std (test) not in it
+    (let [lib (fn [n deps] {:target-name n :mode :build :kind [:target "x"] :target-kind [:lib [:rlib]] :deps deps})
+          units [(lib "std" [1 2 3]) (lib "core" []) {:target-name "build-script-build" :mode :run-custom-build :target-kind [:custom-build []] :deps [4]}
+                 (lib "alloc" [1]) (lib "cc" []) (lib "test" [0 5]) (lib "getopts" [1])]]
+      (check "600h (slice 33): std-closure: std, alloc, core; not test, getopts, nor a build script's dependency"
+             (cm/std-closure {:units units}) ["alloc" "core" "std"]))
     ;; queue 600-14 (C''): native-core-plan's closure follows the blocks rustc's collector reaches at the instance
     ;; (traversal::mono_reachable): slice::Iter::next's `if T::IS_ZST` for a sized T, its ZST arm's usize::unchecked_sub (and
     ;; that one's precondition_check) never collected, rustc's IR of the arm `unreachable` with no predecessors
