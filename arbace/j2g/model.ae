@@ -1321,6 +1321,71 @@
   [["getAnnotatedReturnType" false] ["getAnnotatedReceiverType" false]
    ["getAnnotatedParameterTypes" true] ["getAnnotatedExceptionTypes" true]])
 
+(def jb5-support-calls
+  "JB5 (doc/go/JAVA-BASE-SURVEY.md, \"As built: JB5\"): the members of java.base's classes in Go (jrt's hand-written
+  ones) that name translated types or call translated code, j2g's support functions (out/jb5-support-forms; the REPL's
+  entries out/jb5-init-entries), as [[owner name desc] function needs roots]: needs the classes the function names (each
+  translatable), roots the static and instance methods it calls, reached when the program makes the call
+  (support-call-roots)."
+  (let [al [["java/util/ArrayList" "<init>" "()V"] ["java/util/ArrayList" "add" "(Ljava/lang/Object;)Z"]]
+        lk "java/util/concurrent/locks/"
+        coll "()Ljava/util/Collection;"
+        cond-coll "(Ljava/util/concurrent/locks/Condition;)Ljava/util/Collection;"
+        dur [["java/time/Duration" "getSeconds" "()J"] ["java/time/Duration" "getNano" "()I"]]
+        fold [["jdk/internal/lang/CaseFolding" "fold" "(I)J"] ["jdk/internal/lang/CaseFolding" "isSingleCodePoint" "(J)Z"]]]
+    [;; the threads of a lock's or a semaphore's queues, an ArrayList (AQS's getQueuedThreads)
+     [[(str lk "ReentrantLock") "getQueuedThreads" coll] "J2g_ReentrantLockGetQueuedThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantLock") "getWaitingThreads" cond-coll] "J2g_ReentrantLockGetWaitingThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getQueuedThreads" coll] "J2g_ReentrantReadWriteLockGetQueuedThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getQueuedReaderThreads" coll] "J2g_ReentrantReadWriteLockGetQueuedReaderThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getQueuedWriterThreads" coll] "J2g_ReentrantReadWriteLockGetQueuedWriterThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getWaitingThreads" cond-coll] "J2g_ReentrantReadWriteLockGetWaitingThreads" "java/util/ArrayList" al]
+     [["java/util/concurrent/Semaphore" "getQueuedThreads" coll] "J2g_SemaphoreGetQueuedThreads" "java/util/ArrayList" al]
+     ;; Thread.join(Duration), Thread.sleep(Duration): TimeUnit.NANOSECONDS.convert(duration), then jrt's
+     [["java/lang/Thread" "join" "(Ljava/time/Duration;)Z"] "J2g_ThreadJoinDuration" "java/time/Duration" dur]
+     [["java/lang/Thread" "sleep" "(Ljava/time/Duration;)V"] "J2g_ThreadSleepDuration" "java/time/Duration" dur]
+     ;; String's case folding (jdk26u's compareToFC over the translated CaseFolding) and splitWithDelimiters
+     [["java/lang/String" "compareToFoldCase" "(Ljava/lang/String;)I"] "J2g_StringCompareToFoldCase" "jdk/internal/lang/CaseFolding" fold]
+     [["java/lang/String" "equalsFoldCase" "(Ljava/lang/String;)Z"] "J2g_StringEqualsFoldCase" "jdk/internal/lang/CaseFolding" fold]
+     [["java/lang/String" "splitWithDelimiters" "(Ljava/lang/String;I)[Ljava/lang/String;"] "J2g_StringSplitWithDelimiters"
+      "java/util/regex/Pattern"
+      [["java/util/regex/Pattern" "compile" "(Ljava/lang/String;)Ljava/util/regex/Pattern;"]
+       ["java/util/regex/Pattern" "splitWithDelimiters" "(Ljava/lang/CharSequence;I)[Ljava/lang/String;"]]]
+     ;; Date.toLocaleString: DateFormat.getDateTimeInstance().format(this)
+     [["java/util/Date" "toLocaleString" "()Ljava/lang/String;"] "J2g_DateToLocaleString" "java/text/DateFormat"
+      [["java/text/DateFormat" "getDateTimeInstance" "()Ljava/text/DateFormat;"]
+       ["java/text/DateFormat" "format" "(Ljava/util/Date;)Ljava/lang/String;"]]]
+     ;; Member.accessFlags: the Method's, Constructor's or Field's (out/support-forms, JCS273)
+     [["java/lang/reflect/Member" "accessFlags" "()Ljava/util/Set;"] "J2g_MemberAccessFlags" "jdk/internal/jrt/AccessFlagSupport" []]
+     ;; Enum.describeConstable: getDeclaringClass().describeConstable().map(c -> EnumDesc.of(c, name()))
+     [["java/lang/Enum" "describeConstable" "()Ljava/util/Optional;"] "J2g_EnumDescribeConstable"
+      ["java/util/Optional" "java/lang/Enum$EnumDesc" "java/lang/constant/ClassDesc"]
+      [["java/lang/Enum$EnumDesc" "of" "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum$EnumDesc;"]
+       ["java/util/Optional" "of" "(Ljava/lang/Object;)Ljava/util/Optional;"]
+       ["java/util/Optional" "empty" "()Ljava/util/Optional;"]
+       ["java/util/Optional" "isPresent" "()Z"] ["java/util/Optional" "get" "()Ljava/lang/Object;"]
+       ["java/lang/constant/ClassDesc" "ofDescriptor" "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;"]]]
+     ;; Package.isSealed(URL): url.equals(the seal base)
+     [["java/lang/Package" "isSealed" "(Ljava/net/URL;)Z"] "J2g_PackageIsSealedURL" "java/net/URL"
+      [["java/net/URL" "equals" "(Ljava/lang/Object;)Z"]]]
+     ;; ForkJoinTask.invokeAll(Collection): invokeAll(ForkJoinTask...) of its elements, the collection returned
+     [["java/util/concurrent/ForkJoinTask" "invokeAll" "(Ljava/util/Collection;)Ljava/util/Collection;"] "J2g_ForkJoinTaskInvokeAllCollection"
+      "java/util/Collection"
+      [["java/util/Collection" "toArray" "()[Ljava/lang/Object;"]]]
+     ;; ForkJoinPool.drainTasksTo (protected): none, jrt's pool hands each task to a worker at once
+     [["java/util/concurrent/ForkJoinPool" "drainTasksTo" "(Ljava/util/Collection;)I"] "J2g_ForkJoinPoolDrainTasksTo" "java/util/Collection" []]
+     ;; ClassLoader's protected defineClass(String, ByteBuffer, ProtectionDomain), findResource(String, String) and
+     ;; findResources(String) (a loader's own override first, as findResource(String)'s)
+     [["java/lang/ClassLoader" "defineClass" "(Ljava/lang/String;Ljava/nio/ByteBuffer;Ljava/security/ProtectionDomain;)Ljava/lang/Class;"]
+      "J2g_ClassLoaderDefineClassBuffer" ["java/nio/ByteBuffer" "java/security/ProtectionDomain"]
+      [["java/nio/Buffer" "remaining" "()I"] ["java/nio/Buffer" "position" "()I"] ["java/nio/ByteBuffer" "isDirect" "()Z"]
+       ["java/nio/ByteBuffer" "hasArray" "()Z"] ["java/nio/ByteBuffer" "array" "()[B"] ["java/nio/ByteBuffer" "arrayOffset" "()I"]
+       ["java/nio/ByteBuffer" "get" "([B)Ljava/nio/ByteBuffer;"] ["java/nio/ByteBuffer" "get" "(I[B)Ljava/nio/ByteBuffer;"]]]
+     [["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceModule"
+      "java/net/URL" []]
+     [["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderFindResources"
+      "java/util/Collections" [["java/util/Collections" "emptyEnumeration" "()Ljava/util/Enumeration;"]]]]))
+
 (def support-call-helpers
   "The instance methods of jrt's hand-written classes that jrt cannot write itself, as they name
   translated classes, by [owner name desc]: [support function, the translated class it needs].
@@ -1366,13 +1431,18 @@
           ;; Executable.accessFlags (java-tail-1125, t04832): j2g writes accessFlags on Method and Constructor alone
           ;; (out/support-forms, JCS273), so a call on an Executable is j2g's support function, the receiver's own
           [[["java/lang/reflect/Executable" "accessFlags" "()Ljava/util/Set;"]
-            ["J2g_ExecutableAccessFlags" "jdk/internal/jrt/AccessFlagSupport"]]])))
+            ["J2g_ExecutableAccessFlags" "jdk/internal/jrt/AccessFlagSupport"]]]
+          ;; JB5 (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): members of jrt's hand-written classes over translated types
+          (for [[k f needs] jb5-support-calls] [k [f needs]]))))
 
 (def support-super-helpers
   "The support functions of support-call-helpers that dispatch to a subclass's own override, by [owner name desc]: the
 function a super call (:special) of the member takes instead, the owner's body alone, so that an override's
 super.m() does not call itself (jrt-gaps-1202)."
-  {["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceSuper"})
+  {["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceSuper"
+   ;; JB5 (m/jb5-support-calls)
+   ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceModuleSuper"
+   ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderFindResourcesSuper"})
 
 (defn throwable-print-helper
   "The support function of a call of a member of support-call-helpers declared by its owner
@@ -1388,9 +1458,11 @@ super.m() does not call itself (jrt-gaps-1202)."
 
 (def support-call-roots
   "What a support function of support-call-helpers calls, by [owner name desc]: [class name desc] static methods reach
-reaches (and their classes initialized) when the program makes the call, not in every world (jrt-gaps-1202)."
-  {["java/lang/System" "getenv" "()Ljava/util/Map;"] [["java/util/Collections" "unmodifiableMap" "(Ljava/util/Map;)Ljava/util/Map;"]]
-   ["java/lang/System" "console" "()Ljava/io/Console;"] [["java/io/Console" "arbaceConsole" "()Ljava/io/Console;"]]})
+reaches (and their classes initialized) when the program makes the call, not in every world (jrt-gaps-1202; JB5's
+jb5-support-calls' too)."
+  (into {["java/lang/System" "getenv" "()Ljava/util/Map;"] [["java/util/Collections" "unmodifiableMap" "(Ljava/util/Map;)Ljava/util/Map;"]]
+         ["java/lang/System" "console" "()Ljava/io/Console;"] [["java/io/Console" "arbaceConsole" "()Ljava/io/Console;"]]}
+        (for [[k _ _ roots] jb5-support-calls :when (seq roots)] [k roots])))
 
 (defn support-call-helper
   "The support function a call of kind (:static, :virtual, :special ...) of a member of support-call-helpers takes:

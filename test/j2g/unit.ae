@@ -830,8 +830,12 @@
            (and (set? elems) (contains? elems "jrt/Lock") (not (contains? elems "Lock__V"))
                 (= 1 (count (filter #(and (seq? %) (= "Unlock__V" (str (first %)))) (rest (nth seg-i 2))))))
            (pr-str seg-i))
-    (check "hw leaf super: control: a method jrt's struct lacks is not declared (getOwner, protected, no GetOwner__Thread)"
-           (and (set? elems) (not-any? #(str/starts-with? % "GetOwner") elems)) (pr-str elems))
+    ;; JB5 gave jrt's struct getOwner (GetOwner__Thread); getQueuedThreads, protected and over a Collection, is j2g's support
+    ;; function J2g_ReentrantLockGetQueuedThreads, not a method of the struct
+    (check "hw leaf super: a method jrt's struct has since JB5 is declared (getOwner, protected: GetOwner__Thread)"
+           (and (set? elems) (contains? elems "GetOwner__Thread")) (pr-str elems))
+    (check "hw leaf super: control: a method jrt's struct lacks is not declared (getQueuedThreads, protected, no GetQueuedThreads__Collection)"
+           (and (set? elems) (not-any? #(str/starts-with? % "GetQueuedThreads") elems)) (pr-str elems))
     ;; a dynamic class's slot result (dyn/convert-result): Ghidra's docking interfaces return java.awt.Component, a cut
     ;; class of jrt with no jrt.Component_Cast
     (let [cr (fn [d] (in #(#'dyn/convert-result 'r d)))]
@@ -3526,6 +3530,69 @@
                 (stub? (init-of rw "ci/AbstractFormat" (:reached old))))
            (pr-str (:threw old) (reached? old "ci/AbstractFormat")))))
 
+(defn test-jb5
+  "JB5 (doc/go/JAVA-BASE-SURVEY.md, \"As built: JB5\"): the members of jrt's hand-written classes over translated types
+  are j2g's support functions (m/jb5-support-calls): each one a support-call helper (m/support-call-helpers) of its
+  function, its roots m/support-call-roots' (reached when the program makes the call), the roots covering the classes it
+  names but those its callers' own types bring (Collection, URL, ProtectionDomain) and AccessFlagSupport (main.ae's roots);
+  the world given as the edge's declarations with every class but jrt's translated, out/jb5-support-forms writes each function
+  once, repr/go prints them, and out/jb5-init-forms gives each member an entry of its owner's REPL table. Control: with no
+  class translated none is written."
+  []
+  (let [calls m/jb5-support-calls
+        own-types #{"java/util/Collection" "java/net/URL" "java/security/ProtectionDomain" "jdk/internal/jrt/AccessFlagSupport"}
+        needs-of (fn [n] (if (string? n) [n] n))]
+    (check "jb5: each member is a support-call helper of its function"
+           (every? (fn [[k f needs]] (= [f needs] (get m/support-call-helpers k))) calls))
+    (check "jb5: the functions are distinct"
+           (= (count calls) (count (distinct (map second calls)))))
+    (check "jb5: each member's roots are m/support-call-roots', and they cover the classes it names (but its callers' own)"
+           (every? (fn [[k _ needs roots]]
+                     (and (= (seq roots) (seq (get m/support-call-roots k)))
+                          (every? #(or (own-types %) (some (fn [[c]] (= c %)) roots)) (needs-of needs))))
+                   calls)
+           (pr-str (remove (fn [[k _ needs roots]] (every? #(or (own-types %) (some (fn [[c]] (= c %)) roots)) (needs-of needs)))
+                           calls)))
+    (check "jb5: the access flags name members of the table"
+           (every? (set (map first calls)) (keys out/jb5-mods)))
+    (let [e (edge/read-edge "jdk/edge.edn")
+          scan (jrt/scan "go/arbace/jrt")
+          jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+          T (into (set (keys (:classes e))) (mapcat (fn [[[o] _ n r]] (concat [o] (needs-of n) (map first r))) calls))
+          mw (let [mw {:T T :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+               (assoc mw :subclass-index (m/make-subclass-index mw)))
+          run (fn [translated?]
+                (binding [m/*w* mw env/*declared* (:classes e) edge/*edge* e]
+                  (with-redefs [m/translated? translated?]
+                    (try [(doall (out/jb5-support-forms)) (doall (out/jb5-init-forms))]
+                         (catch Throwable t [[(str "threw: " t)] nil])))))
+          ;; every class but jrt's own translated (m/hand-written?: jrt's and not translated)
+          [fs inits] (run (fn [n] (not (contains? jc n))))
+          names (for [f fs :when (and (seq? f) (= 'go/func (first f)))] (str (second f)))
+          printed (try (apply str (vals (gp/print-forms (gp/collect-forms (concat ['(ns go.arbace.jrt)
+                                                                                  '(go/package jrt :path "arbace/jrt" :files ["jb5.go"])
+                                                                                  '(go/file "jb5.go" :imports [])]
+                                                                                fs))
+                                                        {})))
+                       (catch Throwable t (str "threw: " t)))
+          entries (set (for [f inits x (tree-seq coll? seq f) :when (and (seq? x) (= 'lit (first x)) (= 'MethodInfo (second x)))]
+                         (nth x 3)))]
+      (when (System/getenv "J2G_UNIT_SHOW") (run! prn fs) (run! prn inits))
+      (check "jb5: every member's function is written once, with J2g_ThreadArrayList, J2g_DurationNanos and the two super ones"
+             (and (every? (fn [[_ f]] (= 1 (count (filter #{f} names)))) calls)
+                  (every? (set names) ["J2g_ThreadArrayList" "J2g_DurationNanos" "J2g_ClassLoaderFindResourceModuleSuper"
+                                       "J2g_ClassLoaderFindResourcesSuper"])
+                  (= (count names) (count (distinct names))))
+             (pr-str names))
+      (check "jb5: repr/go prints them" (and (string? printed) (not (str/starts-with? printed "threw:"))
+                                             (str/includes? printed "func J2g_StringCompareToFoldCase("))
+             (subs (str printed) 0 (min 400 (count (str printed)))))
+      (check "jb5: each member has an entry in its owner's REPL table"
+             (every? (fn [[[_ jm]]] (contains? entries jm)) calls)
+             (pr-str (remove (fn [[[_ jm]]] (contains? entries jm)) calls)))
+      (check "jb5: control: with no class translated no function is written"
+             (empty? (first (run (constantly false))))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -3596,6 +3663,7 @@
   (test-prune)
   (test-names-in)
   (test-clinit-chain)
+  (test-jb5)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))
