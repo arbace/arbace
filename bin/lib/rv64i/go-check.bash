@@ -63,8 +63,8 @@ go_tool() {
   if ! cmp -s "$g/tools.sha256" "$d/want/tools.sha256"; then
     echo "FAIL: rv64i go-check: $n: the riscv64 tools built differ from want/tools.sha256: $(diff "$d/want/tools.sha256" "$g/tools.sha256" 2>&1 | head -4 | tr '\n' ' ' | head -c 300)"; return 1
   fi
-  # the control go-t: the pinned list with one digest changed differs from the builds
-  if sed '1s/^./0/;1s/^00/01/' "$d/want/tools.sha256" | cmp -s - "$g/tools.sha256"; then echo "FAIL: control go-t: $n: a changed tool digest passes"; return 1; fi
+  # the control g8-t: the pinned list with one digest changed differs from the builds
+  if sed '1s/^./0/;1s/^00/01/' "$d/want/tools.sha256" | cmp -s - "$g/tools.sha256"; then echo "FAIL: control g8-t: $n: a changed tool digest passes"; return 1; fi
   ln -s "$goroot" "$g/r0/goroot"
   while read -r dest srcp; do
     case $dest in ''|'#'*) continue ;; esac
@@ -181,7 +181,7 @@ go_tool() {
     if [ -n "$nonly" ]; then x="native only"; else x="${ins:-?} instructions on rv64i"; fi
     echo "rv64i go-check: $n/$id: as wanted (status $(cat "$g/native/.out/$id.status"); $x)"
   done < "$d/runs"
-  echo "control go-t: $n: fails as it must (the pinned tool digests with one changed differ from the builds)"
+  echo "control g8-t: $n: fails as it must (the pinned tool digests with one changed differ from the builds)"
   echo "rv64i go-check: $n: $nrun runs, $tot instructions on rv64i, $((SECONDS - t0)) s"
   return $bad
 }
@@ -203,6 +203,8 @@ go_prog() {
   for side in "${sides[@]}"; do
     [ $side = native ] && [ -f "$d/riscv64-only" ] && continue
     st=0
+    # --record: want.txt written from the native run (the programs print nothing that depends on the architecture)
+    if [ $side = native ] && [ -n "$rec" ]; then (cd "$g" && timeout 60 "./$n.native" > want.new 2> native.err) && cp "$g/want.new" "$d/want.txt"; fi
     if [ $side = rv64i ]; then (cd "$g" && timeout 120 "$rv64i_exe" run --stats "./$n.rv64i" > rv64i.out 2> rv64i.err) || st=$?
     else (cd "$g" && timeout 60 "./$n.native" > native.out 2> native.err) || st=$?; fi
     if [ $st != 0 ] || ! cmp -s "$g/$side.out" "$d/want.txt"; then
@@ -226,24 +228,34 @@ for n in "${names[@]}"; do
   else echo "FAIL: rv64i go-check: no $td/$n/main.go or tool"; bad=1; fi
 done
 echo "rv64i go-check: $n_ok of ${#names[@]} Go programs${tools:+ (the tools)}"
-# the negative controls (test/asm/controls-rv64i-go-tools.txt: ID SUBJECT REFERENCE): SUBJECT's run judged by REFERENCE's want must fail; one
-# whose subject did not run here is not judged
-while read -r id subj ref _; do
-  case $id in ''|'#'*) continue ;; esac
-  case $ran in *" ${subj%%/*} "*) ;; *) continue ;; esac
-  case $subj in
-    */*) # a tool's run: NAME/RUN's out, err, status and files' digests (their names aside) judged by REF's (NAME/RUN) want
-      sf=$gw/${subj%%/*}/$csi/.out/${subj#*/} rf=$td/${ref%%/*}/want/${ref#*/}
-      [ -f "$sf.status" ] && [ -f "$rf.status" ] || continue
-      if cmp -s "$sf.out" "$rf.out" && cmp -s "$sf.err" "$rf.err" && cmp -s "$sf.status" "$rf.status" &&
-         [ "$(cut -c1-64 "$sf.files")" = "$(cut -c1-64 "$rf.files")" ]; then
-        echo "FAIL: control $id: $subj's run passes as $ref"; bad=1
-      else echo "control $id: fails as it must ($subj's $csi run judged by $ref's output)"; fi
-      continue ;;
-  esac
-  [ -f "$gw/$subj/$csi.out" ] && [ -f "$td/$ref/want.txt" ] || continue
-  if cmp -s "$gw/$subj/$csi.out" "$td/$ref/want.txt"; then echo "FAIL: control $id: $subj's $csi run passes as $ref"; bad=1
-  else echo "control $id: fails as it must ($subj's $csi run judged by $ref's output)"; fi
-done < "$root/test/asm/controls-rv64i-go-tools.txt"
+# the negative controls (test/asm/controls-rv64i-go-tools.txt, and rv7-emu's controls-rv64i-go.txt: ID SUBJECT REFERENCE [INJECT]):
+# SUBJECT's run judged by REFERENCE's want must fail; one whose subject did not run here is not judged; with INJECT (linux:nodeliver,
+# RV64I_LINUX_INJECT: rv64i's injected fault) SUBJECT is run again under it on rv64i and that run is the one judged
+for cf in "$root/test/asm/controls-rv64i-go-tools.txt" "$root/test/asm/controls-rv64i-go.txt"; do
+  [ -f "$cf" ] || continue
+  while read -r id subj ref inj; do
+    case $id in ''|'#'*) continue ;; esac
+    case $ran in *" ${subj%%/*} "*) ;; *) continue ;; esac
+    case $subj in
+      */*) # a tool's run: NAME/RUN's out, err, status and files' digests (their names aside) judged by REF's (NAME/RUN) want
+        sf=$gw/${subj%%/*}/$csi/.out/${subj#*/} rf=$td/${ref%%/*}/want/${ref#*/}
+        [ -f "$sf.status" ] && [ -f "$rf.status" ] || continue
+        if cmp -s "$sf.out" "$rf.out" && cmp -s "$sf.err" "$rf.err" && cmp -s "$sf.status" "$rf.status" &&
+           [ "$(cut -c1-64 "$sf.files")" = "$(cut -c1-64 "$rf.files")" ]; then
+          echo "FAIL: control $id: $subj's run passes as $ref"; bad=1
+        else echo "control $id: fails as it must ($subj's $csi run judged by $ref's output)"; fi
+        continue ;;
+    esac
+    so=$gw/$subj/$csi.out
+    if [ -n "${inj:-}" ]; then
+      [ -n "$nonly" ] && continue
+      so=$gw/$subj/rv64i.inject.out
+      (cd "$gw/$subj" && RV64I_LINUX_INJECT=${inj#linux:} timeout "${RV64I_CONTROL_TIMEOUT:-60}" "$rv64i_exe" run "./$subj.rv64i" > rv64i.inject.out 2> rv64i.inject.err) || true
+    fi
+    [ -f "$so" ] && [ -f "$td/$ref/want.txt" ] || continue
+    if cmp -s "$so" "$td/$ref/want.txt"; then echo "FAIL: control $id: $subj's $csi run${inj:+ under $inj} passes as $ref"; bad=1
+    else echo "control $id: fails as it must ($subj's $csi run${inj:+ under $inj} judged by $ref's output)"; fi
+  done < "$cf"
+done
 [ $bad = 0 ] || { echo "FAIL: rv64i go-check"; exit 1; }
 echo "rv64i go-check: ok"
