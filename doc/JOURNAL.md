@@ -29302,3 +29302,38 @@ reads, and deps-key adds its bytes ("(none)" without one); core-arch-native read
 the key with no file and with LIB_CORE_CACHE naming a directory without the file is the old one (508949c4..), 600i's x86 pass
 (4e50d868..) and its ops2 pass (9c24bc0f..) each another. Alternatives considered: keying on the facts as read (the filtered map
 printed), which depends on the map's print order; the file's bytes are a stricter and simpler key.
+
+## 2026-12-06 — Rust C2: a revealed function constant keeps its call's location (vectors' locs 2798/2801) (queue 600k, VM)
+
+What: 600i's whole vectors probe fin1 (.tmp/q600i/pw-fin1/vectors/build-run.log) gave locs 2798/2801. Three calls in core's
+native instances had no call location: `<Map<Range<u32>, ..> as Iterator>::fold` and `<Range<u32> as Iterator>::fold` in two
+Map::fold instances, and `<Map<Map<..>> as Iterator>::fold` in Iterator::for_each, over HashSet::extend's closure.
+
+Mechanism, from the exports (600i's .tmp/q600i/lu-s31d):
+- In core's export of Map::fold (`iter-adapters-map-{impl#2}-fold`), the call `map_fold(self.f, g)` carries its `:call-loc`
+  (map.rs 128:30). `self.iter.fold(init, map_fold(self.f, g))` has none. Its function constant names map_fold's return type,
+  `impl FnMut(Acc, T) -> Acc`.
+- Iterator::for_each is the same: `call(f)` has its location, and `self.fold((), call(f))` does not.
+- PostAnalysisNormalize's reveal-consts (arbace/rust/front/passes.ae) prints a function constant whose type names an opaque type
+  again from the revealed type. It rebuilt the operand without its metadata, so the call's `:call-span` was lost.
+  core_check's externalize makes that `:call-span` the export's `:call-loc`, and build_run's native-call reads the `:call-loc`
+  as the call's location fact.
+- Every call naming a revealed closure in 600i's exports lacks its location: core 25, hashbrown 8, addr2line 2, object 2,
+  rustc_demangle 1. The other calls without one (alloc 7, std 5, rustc_demangle 10, panic_unwind 1) name no closure; they are
+  another matter, not looked into.
+
+Fix: reveal-consts keeps the operand's metadata (`with-meta ... (meta x)`). The program's own bodies take the same pass, so
+their calls with an opaque type argument keep their `:call-span` too.
+
+Checked:
+- test/rust/front/pack_compare_test.ae (`bin/rust-front pack-compare-test`), a new case: post-analysis-normalize of a call whose
+  function constant names an opaque type (hidden type u8 through *opaque-cache*) reveals it and keeps its `:call-span`. Before
+  the fix the operand's metadata was nil, reproduced by hand.
+- `lib-unit export hashbrown` (.tmp/q600k/lu-t, the same keys as b2af07649): 142 bodies, 0 refused. Its 8 calls without a
+  location now carry one (512 of 512). Every body is equal as data to the export before the fix; only the metadata differs.
+- No probe: the vectors calls are in core's exported bodies, so their check needs core's export made again with the fix. core's
+  pass cache is keyed by arbace/rust's sources, so that is a cold export (45 to 51 minutes) before the probe.
+
+Expected export changes: the exported bodies' calls whose function constant names a revealed opaque type gain their
+`:call-loc`: core 25 (Map::fold's and Iterator::for_each's fold among them), hashbrown 8, addr2line 2, object 2,
+rustc_demangle 1. Nothing else changes in the bodies. vectors' locs should then be N/N once core is exported again.
