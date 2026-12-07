@@ -265,6 +265,74 @@ restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the c
 
 
 
+(go/var ^{:tag bool :doc "noBurst, from RV64I_NOBURST (set, not empty), runs every instruction through Step (RV9+'s burst off: the speed's
+before, its verdicts the same).
+"} noBurst (!= (os/Getenv "RV64I_NOBURST") ""))
+
+
+(go/method burst "burst executes instructions until the quantum's end (true: Steps a multiple of the quantum) or the process's (false),
+Step's semantics each (RV9+, the speed): an instruction of the last fetched page whose decoded entry still holds the word at its
+address runs inline, the page's bytes, entries and the address space's generation kept in locals while they hold; anything else
+(another page, a changed word, a decode error, a fetch fault) is one Step, which refreshes them. The forms (eval), the coverage, the
+call trace, an injected fault and RV64I_NOBURST take Step for every instruction.
+" ^bool [^{:tag (* CPU)} c]
+  (when (or (!= (.-Forms c) nil) (!= (.-Cover c) nil) calltrace (!= injFamily "") noBurst)
+    (while true
+      (when (not (.Step c))
+        (return false))
+
+      (when (== (bit-and (.-Steps c) quantumMask) 0)
+        (return true))))
+
+  (let [as (.-AS c)
+        ;; the last fetched page (Fetch's fpage, fgen, fbytes, fents) in locals, taken again after each Step
+        fpage (.-fpage c)
+        fgen (.-fgen c)
+        fbytes (.-fbytes c)
+        fents (.-fents c)]
+    ;; Done is false here (run's loop and Step's true), and each instruction below returns once it is set
+    (while true
+      (let [pc (.-PC c)
+            ^{:tag (* cached)} e nil
+            ^uint32 w 0]
+        (when (and (== (bit-and pc 1) 0) (== fpage (+ (bit-and-not pc 4095) 1)) (== fgen (.-Gen as)))
+          (let [o (bit-and pc 4095)]
+            (set! w (half fbytes o))
+            (if (!= (bit-and w 3) 3)
+              (set! e (aget (.-ents fents) (>> o 1)))
+              (when (!= o 4094)
+                (set! w bit-or (<< (half fbytes (+ o 2)) 16))
+                (set! e (aget (.-ents fents) (>> o 1)))))))
+
+        (if (or (== e nil) (!= (.-w e) w) (!= (.-r e) ""))
+          ;; the slow way: Fetch's every case
+          (do
+            (when (not (.Step c))
+              (return false))
+
+            (set! (values fpage fgen fbytes fents) (values (.-fpage c) (.-fgen c) (.-fbytes c) (.-fents c))))
+          (let [in (addr (.-in e))]
+            (set! (.-FaultAddr c) pc)
+            (set! (.-Last c) in)
+            (inc! (.-Steps c))
+            (.exec c in)
+            (aset (.-X c) 0 0)
+            ;; Step's ends, tested once in the common case (neither)
+            (when (or (.-Done c) (!= (.-Pending c) 0))
+              (when (.-Done c)
+                (.signalled c pc false))
+
+              (when (and (!= (.-Pending c) 0) (not (.-Done c)))
+                (.deliverPending c))
+
+              (when (.-Done c)
+                (return false)))))
+
+        (when (== (bit-and (.-Steps c) quantumMask) 0)
+          (return true))))))
+
+
+
 ^{:go/end 267} (go/method Run "Run executes until the process ends (its threads in turn: thread.go's run; another thread's end of the process raised\nwhere the main thread waits taken by ended), then the kernel's End (the shared file mappings written back).\n" [^{:tag (* CPU)} c]
   (defer (.End (.-K c)))
   (defer (^{:go/end 265} (fn []
@@ -371,10 +439,11 @@ restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the c
 ^{:go/end 361} (go/method ecall "the system call (ecall), traced when strace is set; the exception and its return clear the reservation\n" [^{:tag (* CPU)} c]
   (.clearReservation c)
   (when (not strace)
-    (let [a0 (aget (.-X c) 10)]
+    (let [a0 (aget (.-X c) 10)
+          n (aget (.-X c) 17)]
       (.sysCall c)
       (.hostSignals c)
-      (.restartable c a0))
+      (.restartable c n a0))
     (set! (.-SysX0 c) (aget (.-X c) 10))
     (return))
 
@@ -383,7 +452,7 @@ restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the c
       (values s _) (emu/SyscallRV64 (conv int n))]
     (.sysCall c)
     (.hostSignals c)
-    (.restartable c (aget args 0))
+    (.restartable c n (aget args 0))
     (set! (.-SysX0 c) (aget (.-X c) 10))
     (let [r (fmt/Sprintf "%#x" (aget (.-X c) 10))]
       (when (.-Done c)
@@ -401,10 +470,17 @@ restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the c
 
 (go/method restartable "restartable is a system call's end where a signal interrupted its wait (RV7, review 612 F2): crt's -ERESTARTSYS in
 a0 (never rt_sigreturn's, whose a0 is the frame's) restarts the call at once when no signal the thread does not block is pending
-(Linux's restart with no handler run), else waits for the delivery (restart: deliver restarts it or makes it -EINTR).
-" [^{:tag (* CPU)} c ^uint64 a0]
-  (when (or (!= (conv int64 (aget (.-X c) 10)) (- crt/ERestartSys)) (== (aget (.-X c) 17) sysRtSigreturn) (.-Done c))
-    (return))
+(Linux's restart with no handler run), else waits for the delivery (restart: deliver restarts it or makes it -EINTR). n is the call's
+number as a7 held it before the call (RV9+: after rt_sigreturn a7 is the frame's, so a thread preempted with -ERESTARTSYS's value in
+a0 had its pc taken back 4 bytes; divmod.go's async preemption, one run in ten).
+" [^{:tag (* CPU)} c ^uint64 n ^uint64 a0]
+  (let [sr (== n sysRtSigreturn)]
+    ;; the negative control's fault (RV64I_LINUX_INJECT=a7restart): a7 read after the call, as before the fix
+    (when (== injLinux "a7restart")
+      (set! sr (== (aget (.-X c) 17) sysRtSigreturn)))
+
+    (when (or (!= (conv int64 (aget (.-X c) 10)) (- crt/ERestartSys)) sr (.-Done c))
+      (return)))
 
   (if (or (== injLinux "nodeliver") (== (bit-and-not (.-Pending c) (.-SigMask c)) 0))
     (.restartCall c a0)

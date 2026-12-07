@@ -270,6 +270,23 @@ for cf in "$root/test/asm/controls-rv64i-go-tools.txt" "$root/test/asm/controls-
     else echo "control $id: fails as it must ($subj's $csi run${inj:+ under $inj} judged by $ref's output)"; fi
   done < "$cf"
 done
+# RV9+'s safety rule (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, processes and speed"): a guest never runs a host binary. procs's
+# guard mode executes a path: an x86-64 executable of the host, a #! script and a file of no format must each be ENOEXEC, never run
+# (the script's marker file stays absent); its negative control, procs itself, a riscv64 executable, must run (its child's exit 7)
+case $ran in *" procs "*)
+  if [ -z "$nonly" ] && [ -x "$gw/procs/procs.rv64i" ]; then
+    g=$gw/procs; rm -f "$g/guard-ran"; printf '#!/bin/sh\necho ran > %s/guard-ran\n' "$g" > "$g/guard.sh"; chmod +x "$g/guard.sh"
+    printf 'not an executable\n' > "$g/guard.txt"; chmod +x "$g/guard.txt"
+    for p in /bin/true "$g/guard.sh" "$g/guard.txt"; do
+      o=$(cd "$g" && timeout 60 "$rv64i_exe" run ./procs.rv64i guard "$p" 2>&1) || true
+      if [ "$o" = "guard: fork/exec $p: exec format error" ] && [ ! -e "$g/guard-ran" ]; then echo "rv64i go-check: safety: $p is ENOEXEC, not run"
+      else echo "FAIL: rv64i go-check: safety: $p: $o"; bad=1; fi
+    done
+    o=$(cd "$g" && timeout 60 "$rv64i_exe" run ./procs.rv64i guard ./procs.rv64i 2>&1) || true
+    if [ "$o" = "guard: exit status 7" ]; then echo "control safety: fails as it must (./procs.rv64i, a riscv64 executable, runs: $o)"
+    else echo "FAIL: control safety: ./procs.rv64i: $o"; bad=1; fi
+  fi ;;
+esac
 # --record-results (RV9): test/asm/rv64i-go-results-riscv64.edn, the rows of this run's programs or tools in place of their earlier
 # rows (the programs and the tools are recorded by two runs), from a run on rv64i with no fault
 if [ -n "$rres" ]; then

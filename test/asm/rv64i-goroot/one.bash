@@ -155,9 +155,13 @@ dg() { sha256sum | cut -c1-16; }
 # speed: a program known over rv64i's budget (known.edn's :speed rows, RV64I_GOROOT_SPEED) is not run on rv64i
 if grep -qxF "$p" "${RV64I_GOROOT_SPEED:-/dev/null}"; then row speed "known over rv64i's budget"; fi
 # rv64i's budget (RV64I_GOROOT_TMO, 120 s) is its CPU time (ulimit -t: SIGXCPU, status 152), the wall clock only a cap of three times
-# it; rv64i runs with GOMAXPROCS=1 (its guest sees one CPU whatever the host's)
+# it; rv64i runs with GOMAXPROCS=1 (its guest sees one CPU whatever the host's). RV9+ (RVS110 (a), C's CS216): a program of
+# test/asm/rv64i-goroot/budget.edn ("PROGRAM" SECONDS a line, RV64I_GOROOT_BUDGETS) has its measured budget there, unless
+# RV64I_GOROOT_TMO is set (the rule's runs and the controls)
+btmo=${RV64I_GOROOT_TMO:-$(sed -n "s|^[{ ]*\"$p\" \([0-9]*\).*|\1|p" "${RV64I_GOROOT_BUDGETS:-$(dirname "${BASH_SOURCE[0]}")/budget.edn}" 2>/dev/null | head -1)}
+btmo=${btmo:-120}
 s0=$(date +%s%N); ast=0
-{ TIMEFORMAT='%3U %3S'; time (cd "$rdir" && ulimit -t "${RV64I_GOROOT_TMO:-120}" && env "${xenv[@]}" PWD="$rdir" GOMAXPROCS=1 "$timeout_cmd" -k 5 $(( ${RV64I_GOROOT_TMO:-120} * 3 )) "$RV64I" run --stats "$exe" ${args[@]+"${args[@]}"} > "$t/a.out" 2> "$t/a.raw" < /dev/null) ; } 2> "$t/a.time" || ast=$?
+{ TIMEFORMAT='%3U %3S'; time (cd "$rdir" && ulimit -t "$btmo" && env "${xenv[@]}" PWD="$rdir" GOMAXPROCS=1 "$timeout_cmd" -k 5 $(( btmo * 3 )) "$RV64I" run --stats "$exe" ${args[@]+"${args[@]}"} > "$t/a.out" 2> "$t/a.raw" < /dev/null) ; } 2> "$t/a.time" || ast=$?
 as=$(( ($(date +%s%N) - s0) / 1000000 ))
 acs=$(awk 'END{printf "%d", ($1 + $2) * 1000 + 0.5}' "$t/a.time")
 # rv64i's own line last on stderr (--stats): N instructions in ...
@@ -168,7 +172,7 @@ gold=$GOROOT/test/${p%.go}.out
 # the digests for the negative controls (judge.ae): rv64i's status, stdout, stderr's head, all output; the golden's
 printf '%s\t%s\t%s\t%s\t%s\n' "$ast" "$(dg < "$t/a.out")" "$(head_err "$t/a.err" | dg)" "$(cat "$t/a.out" "$t/a.err" | dg)" \
   "$(if [ -f "$gold" ]; then dg < "$gold"; else printf '' | dg; fi)" > "$W/res/$id.dig"
-case $ast in 124|137|152) row timeout "rv64i over its budget of ${RV64I_GOROOT_TMO:-120} s of CPU time (rv64i's ${acs} ms)" "$st" ;; esac
+case $ast in 124|137|152) row timeout "rv64i over its budget of $btmo s of CPU time (rv64i's ${acs} ms)" "$st" ;; esac
 
 # the standard (gc_ref_fails's rule: status 0; the golden .out, stdout then stderr, or no output; a golden that differs with both
 # streams written taken as passing, their interleaving not known): why a run (status, out, err) does not meet it, or nothing

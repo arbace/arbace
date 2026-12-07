@@ -119,7 +119,7 @@ partial=; { [ -n "$only" ] || [ "$from" != 1 ] || [ -n "$count" ]; } && partial=
 # then runs rv64i, under RV64I_GOROOT_TMO=2: 3 s of wall time, almost no CPU time, so it passes (a wall budget would time it out); with a
 # shim that spins on the CPU, it is over its 2 s of CPU time: timeout, as it must
 rules=0 rw=$W/rule
-printf '#!/bin/sh\nsleep 3\nexec "%s" "$@"\n' "$RV64I" > "$W/rv64i-sleep"; printf '#!/bin/sh\nwhile :; do :; done\n' > "$W/rv64i-spin"; chmod +x "$W/rv64i-sleep" "$W/rv64i-spin"
+printf '#!/bin/sh\n%s 3\nexec "%s" "$@"\n' "$(command -v sleep)" "$RV64I" > "$W/rv64i-sleep"; printf '#!/bin/sh\nwhile :; do :; done\n' > "$W/rv64i-spin"; chmod +x "$W/rv64i-sleep" "$W/rv64i-spin"
 tmo_run() { rm -rf "$rw"; mkdir -p "$rw"; cp "$W/importcfg" "$W/importcfg.amd64" "$rw/"; W=$rw RV64I=$1 RV64I_GOROOT_TMO=2 RV64I_GOROOT_SPEED=/dev/null bash "$root/test/asm/rv64i-goroot/one.bash" helloworld.go; cut -f2 "$rw/res/helloworld.go.tsv" 2>/dev/null; }
 r3=$(tmo_run "$W/rv64i-sleep") r4=$(tmo_run "$W/rv64i-spin"); rm -rf "$rw" "$W/rv64i-sleep" "$W/rv64i-spin"
 if [ "$r3" = pass ]; then echo "rv64i goroot-check: rule: rv64i's budget is CPU time (helloworld.go after 3 s of sleep under RV64I_GOROOT_TMO=2: pass)"
