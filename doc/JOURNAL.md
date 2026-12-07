@@ -29741,3 +29741,73 @@ in_place_collect's from_iter `const { .. }` evaluated to a fn pointer, ours left
 whole constants: eval-inline-const-at gives scalars only); no export: core `cell-{impl#61}-get_mut` (6), std
 `sys-thread_local-native-lazy-destroy`, core `iter-traits-accum-{impl#40}-sum-{closure#0}` (600c's keys); spawn_unchecked's
 {closure#1} glue "blocks 5 against 7" (7, 600e); alloc::sync drop_slow (2) paired with another T's record instance.
+
+## 2026-12-07 — Rust C2: an upstream crate's exported instance stays external at its own arguments (threads' Arc::drop_slow; queue 600h, VM)
+
+Commit a4bd0cfba, branch 600h-s33 on origin/600-s32 0041e5bdb: a slice 33 item from threads on kit s32 (N 113; 600j's analysis
+.tmp/q600j/s32/analysis.txt). Two record-kept lines, alloc::sync::{impl#25}::drop_slow, our instances at Arc<std::thread::thread::
+Inner, System> and Arc<SpawnHook>, each "differs from the record's instance: local 1: .. against (ty "&mut std::sync::Arc<std::
+thread::lifecycle::Packet<'_, std::option::Option<std::string::String>>>" ..)". The coordinator asked whether that was the instance
+judge's pairing (judge-at-instance, 36d141084), or the instances absent from the record or keyed otherwise.
+
+They are absent from the record, and the fault is that they were entered at all, not the judge:
+- threads' record holds twelve drop_slow instances, all at types the program instantiates: Packet<'_, T> at six T (Option<String>,
+  &str, bool, u32, (), u64), AtomicBool, Mutex<u64>, Barrier, ScopeData, mpmc::context::Inner and (Mutex<bool>, Condvar). None is
+  at thread::Inner or SpawnHook. (mpmc::context::Inner's is exported by the `test` crate alone, no upstream crate of a sample.)
+- std's IR exports both: upstream-defs.txt has `_RNvMsn_NtCs7CppTae75M1_5alloc4syncINtB5_3ArcNtNtNtCsddYV2PBJW9h_3std6thread6thread5
+  InnerNtNtBM_5alloc6SystemE9drop_slowBM_` and `.._3ArcNtNtNtCsddYV2PBJW9h_3std6thread9spawnhook9SpawnHookE9drop_slowBM_`, std the
+  instantiating crate. drop_slow is `#[inline(never)]`, so rustc's upstream_monomorphization links std's instance (the records are
+  built without share-generics, mono/upstream-symbol's rule), and the program has none.
+- judge-at-instance found no record body at the callee's signature and so named the first body's difference, Packet's. That is
+  its documented fallback, so the pairing was a symptom, not the cause.
+- The cause: closure-callee?'s upstream rule (600-14 (C) extended, 1b86bc938) leaves a callee whose instance an upstream crate
+  exports external "unless the record has an instance of CD (then rustc codegened it here)", and it tested that by def (rec-has?).
+  The record instantiates drop_slow at the program's types, so std's exported instances were entered, built and refused. The
+  1b86bc938 entry already found that "no def needs leaving entered": a per-def guard is right only for a def with one instance.
+
+The fix (build_run.ae, run side only):
+- *rec-instance?* (rec-instance-fn), bound in the run beside *upstream-of*: whether the record's bodies hold the symbol the
+  program's crate would give the generic instance [DEF ARGS]. That is mono/v0-mangle with the program's crate as the instantiating
+  crate, in mono's bindings of the program's crate, as upstream-of-fn's. It is nil when the symbol cannot be made. It is not
+  mono/instance-symbol, whose first branch names an upstream-exported instance by the upstream crate's symbol.
+- closure-callee? takes REC-INST, the answer at the callee's own arguments. An upstream instance the record does not hold is an
+  external call, and its upstream-call line names the symbol. One it holds is entered, as the rule meant. With REC-INST nil (no
+  answer, or a caller that gives none) the per-def test stays.
+
+A first version (committed as c05a3f5a6, then replaced by amending, unpushed) keyed the record's instances on the facts'
+:ext-items and :rec-items. The targeted probe showed that set is incomplete, see below.
+
+Alternatives considered:
+- Dropping the guard and trusting the upstream crate's export alone. Wrong under the record configuration's crate set, as the
+  probe shows below.
+- The facts' items as the record's instances: incomplete (the first version).
+- Matching the record's bodies by signature text (judge-at-instance's sig-texts) before entering: that needs the instance's body
+  built first, the cost the rule exists to avoid.
+
+Checks:
+- pack-compare-test: 5 new cases, 309 ok. drop_slow at Arc<Inner, System>, exported by std with its def recorded at other
+  arguments, is not entered, with and without a native body. The controls: the record's own instance of an exported one is
+  entered; no answer falls back to the per-def test; drop_slow at a program's type, not exported, is entered whatever the record
+  has.
+- One targeted threads probe, of the first version: rsi-probe threads with roots `Arc<T, A> as std::ops::Drop>::drop`, plan only,
+  kit s32 in the record configuration (600g's s32 README), RF11_GOMEMLIMIT=4500MiB, GOGC 200, 931 s (.tmp/q600h/t1). 14 roots
+  matched, all native, equal-o0. 9 drop_slow callees were equal-o0, and no callee line differed. Five drop_slow instances became
+  upstream-calls:
+  - Two were right: Inner/System and SpawnHook, named by std's symbols.
+  - Three were wrong: ScopeData, mpmc::context::Inner and Packet<'_, ()>. The record holds all three, but the items lack them,
+    and *upstream-of* named them by the `test` crate's symbols (`..E9drop_slowCsjpc93UbQXXZ_4test`). That led to the
+    symbol-keyed version. With it, the three are entered as before; the probe that would show it was not run (the coordinator's
+    one-probe limit).
+
+Found on the way, not fixed here (mono.ae, whose change would move core-attrs' key):
+- Under RF_NATIVE_IFACE=1, mono's *crates* is std-crates-native.edn: the library build's 26 crates. Six of them are outside std's
+  dependency closure (test/rust/front/std-build-units.edn's :deps from std's lib unit, 20 crates): test, getopts, proc_macro,
+  rustc_literal_escaper, rustc_std_workspace_std and sysroot. None of the six is in a sample's crate graph.
+- mono/upstream-symbol's program branch takes any of those crates as upstream when std's IR exports the instance there. So
+  threads' drop_slow at ScopeData, mpmc::context::Inner and Packet<'_, ()> resolve to the `test` crate's instances, which rustc
+  cannot see.
+- 1b86bc938's analysis held for the default configuration's three crates (std-crates-rsi.edn). The per-def guard hid this for
+  drop_slow, and REC-INST hides it wherever the record holds the instance. An instance the record lacks and only such a crate
+  exports would still be called by a symbol the program does not link.
+- The fix belongs in upstream-symbol: the program's upstream crates are std's dependency closure (test/rust/front/
+  std-build-units.edn's :deps), not every unit.
