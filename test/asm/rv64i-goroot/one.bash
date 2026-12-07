@@ -15,7 +15,8 @@
 #   ref         rv64i's run equal to the amd64 run (status, stdout byte for byte, stderr up to the goroutines' traces, a [signal]
 #               line's addresses masked), neither meeting the standard (DETAIL why: gc's own run on amd64)
 #   differs     rv64i's run meets no standard and is not equal to the amd64 run (DETAIL what; the arch-dependent ones are
-#               classed by reason in test/asm/rv64i-goroot/known.edn, rv64i's faults likewise as pending)
+#               classed by reason in test/asm/rv64i-goroot/known.edn, rv64i's faults likewise as pending); on a host that is not
+#               amd64 (queue 610: the arm64 VM) there is no amd64 run: rv64i's run meets no standard, DETAIL "no amd64 reference"
 #   timeout     rv64i over its budget, CPU time (the amd64 run, when it was made, within its own)
 #   speed       not run on rv64i: known over its budget (RV64I_GOROOT_SPEED, known.edn's :speed rows)
 #   build       the build failed; constraint: the program's //go:build excludes linux/riscv64 (the driver's shouldTest)
@@ -175,7 +176,8 @@ why=$(unmet "$ast" "$t/a.out" "$t/a.err")
 [ -n "$why" ] || row pass "" "$st"
 
 # rv64i's run does not meet the standard: gc's own run of the program built for linux/amd64, natively (the reference of goi's
-# check where the record has no .out), rv64i's held to it
+# check where the record has no .out), rv64i's held to it; on another host none (an amd64 executable does not run there)
+case $(uname -m) in x86_64|amd64) ;; *) row differs "no amd64 reference on this host ($(uname -m)): $why" "$st" ;; esac
 build amd64 || row build "the amd64 reference does not build: $(grep -v '^#' "$t/amd64/build.log" | head -2 | tr '\n' ' ' | cut -c1-200)"
 cst=0
 { TIMEFORMAT='%3U %3S'; time (cd "$brdir" && env "${renv[@]}" PWD="$brdir" timeout -k 5 $((tmo * 3)) "$t/amd64/a.exe" ${args[@]+"${args[@]}"} > "$t/c.out" 2> "$t/c.err" < /dev/null) ; } 2> "$t/c.time" || cst=$?

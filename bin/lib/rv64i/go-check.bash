@@ -21,14 +21,22 @@
 #
 # The controls (test/asm/controls-rv64i-go-tools.txt: ID SUBJECT REFERENCE): SUBJECT's run judged by REFERENCE's want must fail (on rv64i's
 # runs; under --native-only on the native's).
+#
+# The native side is linux/amd64's (the wants are its runs): on another host (queue 610: the arm64 VM) only rv64i's side runs, judged by
+# the wants as recorded on amd64, and --record and --native-only are refused (as a64i's go-check needs an arm64 host for its own).
 set -uo pipefail
 . "$(dirname "$0")/env.bash"
 tools= rec= nonly= rres= names=()
 for a in "$@"; do case $a in --tools) tools=1 ;; --record) rec=1 ;; --native-only) nonly=1 ;; --record-results) rres=1 ;; --*) echo "rv64i go-check: unknown option $a" >&2; exit 2 ;; *) names+=("$a") ;; esac; done
+native=; case $(uname -m) in x86_64|amd64) native=1 ;; esac
+if [ -z "$native" ]; then
+  [ -z "$rec" ] && [ -z "$nonly" ] || { echo "rv64i go-check: --record and --native-only need an amd64 host (the native side is linux/amd64's; this is $(uname -m))" >&2; exit 2; }
+  echo "rv64i go-check: not an amd64 host ($(uname -m)): rv64i's side alone, judged by the wants recorded from the amd64 runs"
+fi
 [ -n "$nonly" ] || rv64i_ensure || exit 1
 gw=$root/.tmp/rv64i/go gocache=${RV64I_GOCACHE:-$root/.tmp/rv64i/gocache} td=$root/test/asm/rv64i-go
 mkdir -p "$gw" "$gocache"
-sides=(); [ -n "$nonly" ] || sides+=(rv64i); sides+=(native)
+sides=(); [ -n "$nonly" ] || sides+=(rv64i); [ -z "$native" ] || sides+=(native)
 csi=${sides[0]} # the side the controls are judged on
 [ -n "$nonly" ] && csi=native
 # the environment every tool run gets, on both sides: the target is riscv64's whatever the tool is built for
@@ -50,13 +58,13 @@ go_tool() {
   local n=$1 d=$td/$1 g=$gw/$1 pkg tool dest srcp vn vdir vpat work b id files fpaths args x o side st nrun=0 t0=$SECONDS ins tot=0 exe
   local tl=() bn bdir bpkg bover kind spec file rp rpkg
   rm -rf "$g"; mkdir -p "$g/r0"
-  # both builds always: the riscv64 tools are what rv64i runs (pinned by want/tools.sha256: Go's builds are deterministic), the amd64
-  # ones the native reference
-  for side in rv64i native; do mkdir -p "$g/bin-$side"; done
+  # both builds on an amd64 host: the riscv64 tools are what rv64i runs (pinned by want/tools.sha256: Go's builds are deterministic,
+  # also under --native-only), the amd64 ones the native reference (on another host none: no native side)
+  for side in rv64i ${native:+native}; do mkdir -p "$g/bin-$side"; done
   while read -r pkg; do
     case $pkg in ''|'#'*) continue ;; esac
     tool=${pkg##*/}; tl+=("$tool")
-    for side in rv64i native; do
+    for side in rv64i ${native:+native}; do
       goenv "$(archof $side)" "$goroot/bin/go" build -trimpath -o "$g/bin-$side/$tool" "$pkg" > "$g/build.log" 2>&1 \
         || { echo "FAIL: rv64i go-check: $n: go build $pkg ($side): $(head -c 300 "$g/build.log")"; return 1; }
     done
@@ -118,7 +126,7 @@ go_tool() {
     done < "$d/build"
   fi
   # the amd64 builds of the packages the native side runs in place of a riscv64 executable (ref)
-  if [ -f "$d/ref" ]; then
+  if [ -f "$d/ref" ] && [ -n "$native" ]; then
     mkdir -p "$g/ref"
     while read -r rp rpkg; do
       case $rp in ''|'#'*) continue ;; esac
@@ -183,7 +191,7 @@ go_tool() {
       done
     done
     if [ -n "$nonly" ]; then x="native only"; else x="${ins:-?} instructions on rv64i"; fi
-    echo "rv64i go-check: $n/$id: as wanted (status $(cat "$g/native/.out/$id.status"); $x)"; row "tools/$n/$id" pass
+    echo "rv64i go-check: $n/$id: as wanted (status $(cat "$g/$csi/.out/$id.status"); $x)"; row "tools/$n/$id" pass
   done < "$d/runs"
   echo "control g8-t: $n: fails as it must (the pinned tool digests with one changed differ from the builds)"
   echo "rv64i go-check: $n: $nrun runs, $tot instructions on rv64i, $((SECONDS - t0)) s"
