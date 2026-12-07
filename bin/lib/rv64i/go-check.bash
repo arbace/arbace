@@ -183,9 +183,12 @@ go_prog() {
   for side in "${sides[@]}"; do
     # the amd64 build of a program in riscv64 machine code (riscv64-only: its assembly is another architecture's) is not made
     [ $side = native ] && [ -f "$d/riscv64-only" ] && continue
+    [ -n "$nonly" ] && [ -f "$d/riscv64-only" ] && side=rv64i
     (cd "$g" && goenv "$(archof $side)" "$goroot/bin/go" build -trimpath -o "$n.$side" .) > "$g/build-$side.log" 2>&1 \
       || { echo "FAIL: rv64i go-check: $n: go build ($side): $(head -c 300 "$g/build-$side.log")"; return 1; }
   done
+  # a riscv64-only program under --native-only is built for riscv64 (the build proves its assembly) and not run
+  [ -n "$nonly" ] && [ -f "$d/riscv64-only" ] && { echo "rv64i go-check: $n: built for riscv64 (riscv64 machine code: not run natively, rv64i not asked)"; return 0; }
   for side in "${sides[@]}"; do
     [ $side = native ] && [ -f "$d/riscv64-only" ] && continue
     st=0
