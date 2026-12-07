@@ -1877,20 +1877,64 @@
 (defn ext-opaque-elided
   "queue 600k (s31b): the region an elided `'_` of another crate's opaque type PATH's bounds stands for (the interface writes
   the item bounds' elided regions `'_`, the opaque type's own lifetime parameter for the function's elided output lifetime),
-  as ARGS give it: the defining function's input lifetime elision picks (the inputs' one region, else the first input's,
-  `&self`'s), found among the opaque type's arguments in the function's output; nil when it is not one of them"
+  as ARGS give it: the defining function's input lifetime elision picks, found among the opaque type's arguments in the
+  function's output; nil when it is not one of them, or elision picks none.
+  queue 600j (the host's review batch H, 3): elision as rustc_resolve's resolve_fn_params (late.rs) does it, parameter by
+  parameter: a parameter's candidates the distinct regions written at a reference or as a lifetime argument, `'static` among
+  them (record_lifetime_use, late.rs:2389), not a trait object's own region (its object lifetime default: `Box<dyn Fn()>`'s)
+  nor one bound inside the type (a fn pointer's, Fn sugar's); the first parameter with candidates gives the region when it has
+  one, a later one with candidates makes elision fail; a `self` receiver (the first input holding the impl's self type, or the
+  trait's Self) decides alone, by find_lifetime_for_self (late.rs:2590): the one region of its references to Self (`&self`,
+  `&mut self`), none for `self: Box<Self>` (the later parameters then decide), elision failing for two. `'static` is taken
+  whether or not the opaque type captures it"
   [path args]
   (when-let [fp (second (re-matches #"(.*)::\{opaque#\d+\}" (str path)))]
     (when-let [f (get (:fns *si*) fp)]
       (let [op (first (filter #(and (seq? %) (= 'opaque (first %)) (= path (second %))) (tree-seq coll? seq (:output f))))
-            regs (fn [x] (distinct (filter #(and (region? %) (not= :inner (nth % 2 nil))) (tree-seq coll? seq x))))
             ins (mapv sty->ty (:inputs f))
-            rs (regs ins)
-            target (cond (= 1 (count rs)) (first rs)
-                         (seq ins) (first (regs (first ins))))
-            oargs (when (and op target) (mapv sty->ty (nth op 2)))
-            i (first (keep-indexed (fn [i a] (when (= a target) i)) oargs))]
-        (when (and i (< (long i) (count args))) (nth args i))))))
+            ;; the elision candidates of a type: its regions but a trait object's own and those bound inside it, in order
+            cands (fn [t]
+                    (let [acc (java.util.LinkedHashSet.)]
+                      (letfn [(w [x] (cond (and (vector? x) (= :dyn (first x))) (w (second x))
+                                           (region? x) (when-not (= :inner (nth x 2 nil)) (.add acc x))
+                                           (map? x) (run! w (vals x))
+                                           (coll? x) (run! w x)
+                                           :else nil))]
+                        (w t))
+                      (vec acc)))
+            ;; the receiver's Self: a trait's `Self`, or the impl's self type (by its ADT, as SelfVisitor's impl_self res)
+            ip (path-parent fp)
+            im (when ip (get (:impls *si*) ip))
+            ist (when im (sty->ty (:self im)))
+            self? (fn [x] (and (vector? x) (or (= x [:param 0 "Self"]) (= x ist)
+                                               (and (= :adt (first x)) (= :adt (first ist)) (= (second x) (second ist))))))
+            holds-self? (fn [t] (boolean (some self? (tree-seq coll? seq t))))
+            self-regions (fn [t]
+                           (let [acc (java.util.LinkedHashSet.)]
+                             (letfn [(w [x] (when (and (vector? x) (= :ref (first x)) (holds-self? (nth x 3 nil)))
+                                              (.add acc (second x)))
+                                       (cond (map? x) (run! w (vals x)) (coll? x) (run! w x) :else nil))]
+                               (w t))
+                             (vec acc)))
+            receiver? (fn [t] (and (or im (:has-self f)) (holds-self? t)))
+            elision (reduce (fn [el [i t]]
+                              (let [ds (cands t)
+                                    el (if (seq ds)
+                                         (cond (= :none el) (if (= 1 (count ds)) [:param (first ds)] :err)
+                                               (and (vector? el) (= :self (first el))) el
+                                               :else :err)
+                                         el)]
+                                (if (and (zero? i) (receiver? t))
+                                  (let [rs (self-regions t)] (case (count rs) 0 :none 1 [:self (first rs)] :err))
+                                  el)))
+                            :none (map-indexed vector ins))
+            target (when (vector? elision) (second elision))]
+        (cond
+          (nil? target) nil
+          (= [:re-static] target) [:re-static]
+          :else (let [oargs (when op (mapv sty->ty (nth op 2)))
+                      i (first (keep-indexed (fn [i a] (when (= a target) i)) oargs))]
+                  (when (and i (< (long i) (count args))) (nth args i))))))))
 
 (defn- print-opaque
   "pretty_print_opaque_impl_type: the item bounds, Fn traits resugared with their Output, the others by name with

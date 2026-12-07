@@ -29933,3 +29933,36 @@ Found on the way, not fixed here (mono.ae, whose change would move core-attrs' k
   exports would still be called by a symbol the program does not link.
 - The fix belongs in upstream-symbol: the program's upstream crates are std's dependency closure (test/rust/front/
   std-build-units.edn's :deps), not every unit.
+
+## 2026-12-07: queue 600j, slice 33: the host's review batch H, items 3, 5 and 6 (tls-body, tlsref-at's non-nested static, ext-opaque-elided)
+
+From the host's review batch H (`.tmp/q600/batch-H.md`, at 600-s32 0041e5bdb), which agreed with f22762fd6 and bae2ade44:
+
+1. Findings 5 and 6 (4179f4b49, build_run.ae): native-run's tls is now `tls-body`, a function of the body and its helpers
+   (std-sym, local-sym, tls-init, fact), with pure cases. Finding 5: a thread-local static not nested in a native std body's
+   item (local_pointer!'s `thread::current::CURRENT`, `current::id::ID`, `sys::thread_local::destructors::list::DTORS`) kept the
+   export's local text and, since f22762fd6, got no symbol from either branch. tlsref-at now takes the export crate's def path,
+   `(str *export-crate* "::" p)` as lib-unit's tls-sym builds fp, through the same printer, and keeps it only when the printer
+   gives that def path itself (else the export's text stays: the body differs and the record's is taken). tls-body mangles a
+   native body's text of its own crate. A tlsref with a DID that no branch takes is now a false :tlsrefs fact. Run side only:
+   exports never call tlsref-at, and a lib-unit build's reprint skips the crate's own bodies. Latent today: those generics are
+   instantiated upstream.
+2. Finding 3 (3547e7bf8, collect.ae): ext-opaque-elided as rustc_resolve's resolve_fn_params (late.rs): per parameter, the
+   distinct regions at a reference or a lifetime argument, `'static` counted (late.rs:2389), a trait object's own region and
+   regions bound inside the type not; the first parameter with candidates decides when it has one, a later one fails elision; a
+   `self` receiver (the first input holding the impl's self type or Self) by find_lifetime_for_self (late.rs:2590); `'static`
+   taken whether or not the opaque type captures it. Over kit s32's exports and interfaces, the 7 of 39 opaque types whose
+   bounds hold an elided `'_` give the same region before and after (`.tmp/q600j/s33/elscan.log`): no export or run text moves.
+   collect.ae is in core-attrs' key, which moves (4a2b0c3d to 1241ac6a); the attributes do
+   not: core-check --attrs at this tree wrote kit s32's core-attrs.edn byte for byte (sha256 0e730da0...).
+
+Alternatives considered: for 1, carrying the static's def path in the tlsref's metadata (the module's walks rebuild forms
+without it), or mangling the record body's text too (a visible path would mangle a wrong symbol; record bodies keep failing
+closed); for 2, discounting regions of the impl's self type that the interface expands from a written `Self` (it cannot tell
+`Self` from `Foo<'x>`; counting them can only fail elision, which fails closed).
+
+Checks: pack-compare-test, 325 ok (21 new: 13 for 1, 8 for 2). The elision scan (`q600j.elscan`, the old and new function over
+every opaque type of the kit's exports' :opaque-bounds and hashbrown's :opaques) and core-check --attrs above. No probe: the probe
+gate's queue (20 GB free) waited behind the std and vectors runs, and was cancelled before it started. Nothing the kit's runs
+reach changes: the elided regions are the same, and tls-body keeps tls's branches for every tlsref they hold (t4's on kit s32:
+tlsrefs 4/4).

@@ -801,6 +801,52 @@
         (check "negative: the old text (`+ '_`, 600g's s31b vectors census) is not rustc's"
                (= (pr mh) "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
                false)))
+    ;; queue 600j (the host's review batch H, 3): ext-opaque-elided's region by rustc_resolve's elision (late.rs'
+    ;; resolve_fn_params): a `'static` input, a trait object's own region no candidate, a `self` receiver deciding alone
+    ;; (find_lifetime_for_self), two parameters with regions failing; the host's el.rs, compiled by the pinned rustc
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {"x" "Mod" "x::h" "Fn" "x::g" "Fn" "x::k" "Fn" "x::q" "Fn" "x::Foo" "Struct" "x::Bx" "Struct" "x::{impl#0}" "Impl"
+                      "x::{impl#0}::m" "AssocFn" "x::{impl#0}::b" "AssocFn"}}
+          u8t '(prim "u8")
+          fnb '[(trait "core::marker::Sized" [(param -2 "impl")])
+                (trait "core::ops::function::Fn" [(param -2 "impl") (tuple [])])
+                (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [])] (prim "u8"))
+                (type-outlives (param -2 "impl") "'_")]
+          fnd (fn [ins oargs] {:generics [] :parent-count 0 :has-self false :predicates [] :inputs ins :variadic false :safety "Safe" :abi "\"Rust\""
+                               :output oargs})
+          dynf '(dyn (trait "core::ops::function::Fn" [(tuple [])]) [(proj "core::ops::function::FnOnce::Output" [(tuple [])] (tuple []))] [] "'static")
+          foo '(adt "x::Foo" [(lt "'x")])
+          si {:fns {"x::h" (fnd [(list 'ref "'static" false u8t)] '(opaque "x::h::{opaque#0}" []))
+                    "x::g" (fnd [(list 'adt "x::Bx" [dynf]) (list 'ref "'^#0" false u8t)] '(opaque "x::g::{opaque#0}" [(lt "'^#0")]))
+                    "x::k" (fnd [(list 'ref "'^#0" false u8t) (list 'ref "'^#1" false u8t)] '(opaque "x::k::{opaque#0}" [(lt "'^#0") (lt "'^#1")]))
+                    "x::q" (fnd [(list 'fnptr [(list 'ref "'^^#0" false u8t)] '(tuple [])) (list 'ref "'^#0" false u8t)] '(opaque "x::q::{opaque#0}" [(lt "'^#0")]))
+                    "x::{impl#0}::m" (assoc (fnd [(list 'ref "'^#0" false foo) (list 'ref "'^#1" false u8t)] '(opaque "x::{impl#0}::m::{opaque#0}" [(lt "'x") (lt "'^#0") (lt "'^#1")]))
+                                            :parent-count 1)
+                    "x::{impl#0}::b" (assoc (fnd [(list 'adt "x::Bx" [foo]) (list 'ref "'^#0" false u8t)] '(opaque "x::{impl#0}::b::{opaque#0}" [(lt "'x") (lt "'^#0")]))
+                                            :parent-count 1)}
+              :impls {"x::{impl#0}" {:trait nil :self foo :generics '[(lifetime "'x")] :parent-count 0}}
+              :opaques (into {} (for [o ["x::h" "x::g" "x::k" "x::q" "x::{impl#0}::m" "x::{impl#0}::b"]] [(str o "::{opaque#0}") fnb]))
+              :adts {"x::Foo" {:generics '[(lifetime "'x")]} "x::Bx" {:generics '[(type "T")]}}}
+          a [:re-bound "'a" :late] b [:re-bound "'b" :late] x [:re-early 0 "'x"]
+          el (fn [o args] (binding [c/*si* si c/*std* sd] (c/ext-opaque-elided o args)))]
+      (check "600j elision: a 'static input: 'static, though the opaque type has no argument for it (el.rs' h)"
+             (el "x::h::{opaque#0}" []) [:re-static])
+      (check "600j elision: h's fn item type, rustc's `+ 'static`"
+             (binding [c/*si* si c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty [:fndef "x::h" []]))
+             "fn(&'static u8) -> impl Fn() -> u8 + 'static {x::h}")
+      (check "600j elision: a trait object's own region is no candidate: the reference's (el.rs' g, `Box<dyn Fn()>, &u8`)"
+             (el "x::g::{opaque#0}" [a]) a)
+      (check "600j elision: a fn pointer's own region is no candidate"
+             (el "x::q::{opaque#0}" [a]) a)
+      (check "600j elision: &self decides alone, the receiver's reference (not the impl's 'x, nor the later &u8)"
+             (el "x::{impl#0}::m::{opaque#0}" [x a b]) a)
+      (check "600j elision: self: Box<Self> gives none, the later parameter decides"
+             (el "x::{impl#0}::b::{opaque#0}" [x a]) a)
+      (check "600j negative: two parameters with regions: elision fails (rustc's error), none"
+             (el "x::k::{opaque#0}" [a b]) nil)
+      (check "600j negative: the old rule took Box<Self>'s 'x (the first input's first region)"
+             (= x (el "x::{impl#0}::b::{opaque#0}" [x a])) false))
     ;; queue 600k (s32): a closure's signature deduced from a trait object of the crate's own (its Fn sugar's elided region the
     ;; local `[:re-bound nil 1]`) keeps the object's binder as its late-bound region, which erasure keeps: hashbrown's
     ;; reserve_rehash `&|table, index| ..` for raw.rs' `&dyn Fn(&mut Self, usize) -> u64`, the record's `for<'a> extern
@@ -852,8 +898,75 @@
         (check "negative: in std's own unit (mono/*lib-crate*) the export's text stays, its static's symbol read from it"
                (binding [br/*instance-def* kd br/*instance-name* kn br/*export-crate* "std" mono/*lib-crate* "std"] (#'br/reprint ky []))
                ky)
-        (check "negative: a static not nested in the body's item stays"
-               (br/tlsref-at '(tlsref "" "thread::current::CURRENT") kd kn) '(tlsref "" "thread::current::CURRENT"))))
+        (check "negative: a static not nested in the body's item stays, no export crate bound"
+               (br/tlsref-at '(tlsref "" "thread::current::CURRENT") kd kn) '(tlsref "" "thread::current::CURRENT"))
+        ;; queue 600j (the host's review batch H, 5): a static not nested in the body's item (local_pointer!'s CURRENT), its def
+        ;; path the export's crate's with its path, printed so when the printer gives the def path itself
+        (check "600j: a static not nested in the body's item: the export crate's def path, rustc's text"
+               (binding [br/*export-crate* "std"] (br/tlsref-at '(tlsref "" "thread::current::CURRENT") kd kn))
+               '(tlsref "" "std::thread::current::CURRENT"))
+        (check "600j: reprint at a program's instance, the static not nested"
+               (binding [br/*instance-def* kd br/*instance-name* kn br/*export-crate* "std"] (#'br/reprint '(tlsref "mut" "sys::thread_local::destructors::list::DTORS") []))
+               '(tlsref "mut" "std::sys::thread_local::destructors::list::DTORS"))
+        (check "600j: the nested static unchanged with the export crate bound"
+               (binding [br/*export-crate* "std"] (br/tlsref-at ky kd kn))
+               (list 'tlsref "" "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL")))
+      (check "600j negative: a static whose module has a visible path elsewhere (its text not its def path) stays, failing closed"
+             (binding [c/*si* si br/*export-crate* "std"
+                       c/*std* {:vpm {"std" {"std::sys::tl::list" "std::x" "std::x" "std"}}
+                                :mods {"std::x" {:children [{:path "std::sys::tl::list" :name "list"}]}}
+                                :kinds {"std::x" "Mod" "std::sys::tl::list" "Mod" "std::sys::tl" "Mod" "std::sys" "Mod"}}]
+               [(c/print-def-path "std::sys::tl::list::DTORS" []) (br/tlsref-at '(tlsref "" "sys::tl::list::DTORS") kd kn)])
+             ["std::x::list::DTORS" '(tlsref "" "sys::tl::list::DTORS")]))
+    ;; queue 600j (the host's review batch H, 5 and 6): tls-body, native-run's step giving a module's tlsrefs their symbols, by
+    ;; the body's :def-id: a native library body's mono header (`native core DEF`, f22762fd6), a record body's DefId, the
+    ;; program's own; a nested static, one not nested, and the program's own with its initializer
+    (let [facts (atom [])
+          run (fn [b] (reset! facts [])
+                [(:blocks (br/tls-body b {:std-sym #(str "SYM " %) :local-sym #(str "LSYM " %)
+                                          :tls-init (fn [p] (if (re-find #"^NOISY" p) {:bytes [0 0 0 0] :align 4} {:why "no built body"}))
+                                          :fact (fn [k ok & _] (swap! facts conj [k ok]))}))
+                 @facts])
+          blk (fn [x] [{:stmts [(list 'assign '(place 1) (list 'ref :shared x))] :term '(return)}])
+          keys-def "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}"
+          keys-val (str keys-def "::__RUST_STD_INTERNAL_VAL")
+          keys-sym "SYM std::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL"
+          ;; current_thread_id's DUMMY closure as kit s32's threads run had it (f22762fd6)
+          dummy "std::sync::mpmc::waker::current_thread_id::DUMMY::{constant#0}::{closure#1}"]
+      (check "600j tls-body: a native body's nested static: DEF (the header's def path) with the rest of PATH"
+             (run {:def keys-def :def-id "native core std::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1}"
+                   :blocks (blk (list 'tlsref false keys-val))})
+             [(blk (list 'tlsref false keys-val keys-sym)) [[:tlsrefs true]]])
+      (check "600j tls-body: DUMMY's closure, native (kit s32's threads: no symbol before f22762fd6)"
+             (run {:def dummy :def-id (str "native core " dummy) :blocks (blk (list 'tlsref false (str dummy "::VAL")))})
+             [(blk (list 'tlsref false (str dummy "::VAL") (str "SYM " dummy "::VAL"))) [[:tlsrefs true]]])
+      (check "600j tls-body: a record body's nested static, its DefId's path less the crate's hash"
+             (run {:def keys-def :def-id "DefId(1:4711 ~ std[1a2b]::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1})"
+                   :blocks (blk (list 'tlsref false keys-val))})
+             [(blk (list 'tlsref false keys-val keys-sym)) [[:tlsrefs true]]])
+      (check "600j tls-body: a native body's static not nested in its item (finding 5): its def path, tlsref-at's text"
+             (run {:def "std::thread::current::try_with_current" :def-id "native core std::thread::current::try_with_current"
+                   :blocks (blk '(tlsref false "std::thread::current::CURRENT"))})
+             [(blk '(tlsref false "std::thread::current::CURRENT" "SYM std::thread::current::CURRENT")) [[:tlsrefs true]]])
+      (check "600j tls-body: the program's own static, its local symbol and initializer"
+             (run {:def "main::{closure#11}" :def-id "DefId(0:12 ~ threads[9f3c]::main::{closure#11})"
+                   :blocks (blk '(tlsref false "NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL"))})
+             [(blk (list 'tlsref false "NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL"
+                         "LSYM NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL" {:bytes [0 0 0 0] :align 4}))
+              [[:tlsrefs true] [:tls-inits true]]])
+      (check "600j tls-body negative: a native body's static left in its crate's local text (tlsref-at's fallback) gets no symbol"
+             (run {:def "std::thread::current::try_with_current" :def-id "native core std::thread::current::try_with_current"
+                   :blocks (blk '(tlsref false "sys::tl::list::DTORS"))})
+             [(blk '(tlsref false "sys::tl::list::DTORS")) [[:tlsrefs false]]])
+      (check "600j tls-body negative: a record body's static not nested stays without a symbol, told as a fact"
+             (run {:def "std::thread::current::try_with_current" :def-id "DefId(1:99 ~ std[1a2b]::thread::current::try_with_current)"
+                   :blocks (blk '(tlsref false "std::thread::current::CURRENT"))})
+             [(blk '(tlsref false "std::thread::current::CURRENT")) [[:tlsrefs false]]])
+      (check "600j tls-body negative: a native body is not the program's own (before f22762fd6: no local static of that path)"
+             (first (second (run {:def dummy :def-id (str "native core " dummy) :blocks (blk '(tlsref false "VAL"))})))
+             [:tlsrefs false])
+      (check "600j tls-body negative: a body with no tlsref unchanged, no fact"
+             (run {:def "f" :def-id "native core std::f" :blocks (blk '(const "x"))}) [(blk '(const "x")) []]))
     ;; queue 503: a library closure's aggregate as the instance writes it (closure-aggregates): the built `(closure TEXT []
     ;; NAMES SPAN)` the struct of its local's type
     (let [st '(closure "a::f::{closure#0}" [(ty "i32" (int "i32"))])
