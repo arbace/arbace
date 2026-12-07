@@ -1461,11 +1461,11 @@ a failure reported with the case's description, a panic or an exit over 250 as n
 `7924e5b7`); synth-jump's forms printed against synth-c's text (differ); with `--run`, synth-int-alu with case 5's expectation
 off by one, which rv64i ends with exit 5 on both routes.
 
-**On rv64i** (rv7-core 5cb572bfd with rv7-fp 9ded09ff8, 3 min 18 s): **the 10 integer, atomic, compressed and CSR programs pass on
-both routes (20 runs, 1,849 cases each route)**, and the control exits 5 on both. The 9 floating-point programs stop at their
-first FP instruction on both routes, rv64i's `fp.go` stubs (`rv64i.fpTodo: FAdd32 is rv7-fp's, not written yet`, likewise
-FAdd64, FCvtWS, FCvtWD, FCvtSD, FMin32, FMin64): rv7-fp's arithmetic has not reached rv64i on these branches yet; nothing of
-rv64i's integer side failed. (The FP runs: see the journal's entry of this date for any later run.)
+**On rv64i** (merged `mac/rv7-core` fbff432ee and `mac/rv7-fp` f0c7822f0): **all 19 programs pass on both routes, 38 runs, 3,571
+cases a route, none failing**, and the control exits 5 on both routes. rv7-fp's arithmetic (`go/arbace/rv64i/fp.ae`, written
+apart from this model) agrees with the generator's on every one of the 1,722 FP cases: results, NaN-boxing and flags, in every
+rounding mode. (Before rv7-fp's arithmetic reached rv64i, at rv7-core 5cb572bfd, the 10 non-FP programs passed on both routes and
+the 9 FP programs stopped at `fp.go`'s stubs.) No rv64i fault was found.
 
 ### Proposed (RV7, the synthetic programs)
 

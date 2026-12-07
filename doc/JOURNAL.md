@@ -36341,3 +36341,11 @@ caller). Done from `mac/asm-rv-1207` df0101ed3, merged with rv7-core at e0c7d2d5
 - Alternatives considered: a soft-float of uint64 significands (faster, more code to get right; RVS52 leaves it for RV8's
   measurements); Berkeley TestFloat as the reference (an outside oracle and a fetch; RVS51 (b)); generating the programs at check
   time (RVS53 (b)). Proposals RVS50-RVS53, each with a recommendation; nothing decided here.
+
+## 2026-12-07: RV7's synthetic programs on rv64i with its floating point (branch rv7-synth)
+
+After `mac/rv7-fp` (f0c7822f0) wrote rv64i's `fp.ae` and `mac/rv7-core` (fbff432ee) its check, both merged into rv7-synth:
+`test/asm/rv64i/synth.bash .tmp/synth --run` passes whole: the 19 synthetic programs on both routes (AOT, the executable's bytes
+decoded; eval, the forms lowered), 38 runs, 3,571 cases a route, none failing; the wrong-expectation control exits 5 on both.
+rv64i's floating point and the generator's exact model, written apart, agree on all 1,722 FP cases (results, boxing, flags, five
+rounding modes). The earlier entry's FP stops were rv64i's stubs, not faults. No rv64i fault to report.
