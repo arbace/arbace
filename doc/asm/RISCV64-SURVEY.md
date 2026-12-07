@@ -2032,3 +2032,97 @@ recommendation says. One line a proposal, the option taken (the proposal's text 
 - **RVS71** (a): IFUNC in a static link built (agent `rv9-ifunc`).
 - **RVS72** (a): big-endian RISC-V (riscv32be, riscv64be) `:na`.
 - **RVS73** (a): `:cfi-relax`, `:subsection` and `.prefalign` built in the shared object assembler (agent `rv9-mech`).
+
+## As built: RV9, the row (2026-12-07; branch `rv9-row`, from `mac/asm-rv-1207` `1e502c98c`; `mac/rv7-torture` `c36c2d970` merged)
+
+RV9 (§11.3-§11.5, §12, §14): the crop `:asm-riscv64` ("riscv64 asm") enters `test/reap/cells.edn` and `test/crops/crops.edn` in one
+commit (RVS2 (a)), with the decisions of 2026-12-07 applied (the section above). Modelled on AX10 (doc/asm/AMD64-SURVEY.md, "As built:
+AX10"). Light lane: stage 0 (`ARBACE_HOST_EXE`), TamaGo's go, every run under 1.5 GiB, the corpora extracted from their pins into the
+worktree (`REPR_ASM_SRC`); the host was loaded (load average 75-85, other agents), so the times below are high, about three times the
+quiet ones rv56-close measured.
+
+**The row** (`test/reap/cells.edn`, after arm64's; the readers of `test/reap/main.ae`):
+- read: the round trip (807 files), encode-check's encode level (MC/RISCV's 5,103 stated encodings), its reject level (3,716 of 3,735
+  error lines with LLVM's message; 12 deferred, 7 by design), decode-check's dis level (8,216 of 8,258 CHECK lines; 42 `:assembler`
+  deferred): 17,842 / 7 / 54.
+- eval: `bin/rv64i check`'s eval route (35 programs), `synth --run`'s eval route (19), `go-check` (10 Go programs), `go-check --tools`
+  (42 runs of gofmt, vet, compile, asm, link, pack), `goroot-check` (1,144 of 1,179: 5 `:not-riscv64` by design, 19 `:one-process`
+  deferred, 11 `:speed` over budget, in the denominator); beside, the forms check (35) and fp-check's vectors (122,016 met):
+  1,250 / 5 / 19 (11 over budget).
+- AOT: `bin/rv64i check`'s AOT route (35), `synth --run`'s AOT route (19) and the relaxation differential (38: RVS61 (a)), the torture
+  packs' AOT path (6,278 of 6,332 programs linked; 52 by design, 2 `:undefined-libgcc` deferred) and runs (6,183 of 6,278 exit 0; 6
+  `:ref-fails` by design, 89 deferred: `:abort` 46, `:segv` 40, `:exit-nonzero` 2, `:timeout` 1), the object verdict (15,706 of 15,856
+  CHECK lines; `:mach-o` 94 and `:big-endian` 8 n/a, `:mc-dump` 15 by design, `:cfi-relax` 14, `:subsection` 11 and
+  `:unsupported-directive` 8 deferred), lld-check (882 of 1,527; 634 n/a, 11 `:ld-ifunc` deferred); beside, encode-check's encode
+  level: 29,141 / 73 / 135 (736 n/a).
+- print: decode-check's enc level (10,237 of 10,520 CHECK texts; 262 by design: `:fixup` 111, `:insn` 107, `:same-bits` 24,
+  `:reloc-text` 15, `:no-text` 5; 21 `:option-state` deferred) and the round trip's mode `:full` (807): 11,044 / 262 / 21.
+
+New readers and records: `:rv64i-fp` (fp-check's record, which now states `:met`); `:asm-rows` takes `:class-of :third` (rows `[ID :pass]`
+or `[ID :fail CLASS REASON]`, the torture packs'), `:rows-key` (a map's rows) and `:forms` (a file of one row a line); `:asm-arm64` takes a
+class's `:id-match` (riscv64's encode classes); a class's `:status` is its kind when it has no `:kind` (the encode and torture classes).
+rv64i's checks write records by route: `bin/rv64i check --record` also `test/asm/rv64i-results-riscv64.edn` (eval/, aot/, forms/ rows,
+held on every whole run), `synth DIR --run --record` `test/asm/rv64i-synth-results-riscv64.edn` (eval/, aot/, relax/, norelax/),
+`go-check [--tools] --record-results` `test/asm/rv64i-go-results-riscv64.edn` (go/, tools/; the programs and the tools by two runs, each
+replacing its own rows); their classes `test/asm/divergences-rv64i.edn` (none).
+
+**RVS61 (a), the relaxation differential** (`test/asm/rv64i/synth_check.ae`'s `build-relaxed`, `synth.bash`): each synthetic program with
+its cases' `jal ra, check` written as `call check` (auipc and jalr, R_RISCV_CALL_PLT with R_RISCV_RELAX, as a compiler writes a call),
+assembled with `+relax` and linked by RV6's linker relaxed and with `--no-relax`: the relaxed .text is the jal program's size (each call
+relaxed to a jal, everything after it moved and every branch fixed), the unrelaxed 4 bytes a call larger (synth-int-alu 10,006 against
+10,886); both run on rv64i to exit 0, and the control program (a wrong expectation) exits 5 on all four routes. A first try on the
+programs as written (`jal`) relaxed nothing (equal sizes): the call form is what makes the differential bite.
+
+**RVS48 (b), the relaxed link's eval, is not built** (estimate 1 to 1.5 days): the eval lays out placeholders with no fixups
+(`arbace.asm.riscv64.eval`), and RV6's relaxation decides by the distances of the final layout and deletes bytes; the eval would need
+the relaxation pass run over its placeholders' layout (or the linker's relaxed MCInsts mapped back to forms, finalizeRelax's short
+forms) and rv64i's forms check over the moved addresses. The row's cells hold the AOT differential only.
+
+**The crop** (`test/crops/crops.edn`: steps `^(asm-riscv64|rv64i)-`, branches `^mac/(asm-(rv|riscv)|rv\d)`, a control rule for each of
+the 18 check families; `test/crops/independence.edn`: five stages at 1, no host at check time, RVS6 (a); the torture packs, made by
+hand by clang 23 and riscv-none-elf-gcc 16.2, are inputs in the crop's language, LLS27 (a)'s rule).
+
+**The gate** (`test/gate/crops/asm.edn`, its riscv64 part spliced into `test/gate/steps.edn` by `gate.crops splice` from a fragment of
+that part alone, the amd64 and arm64 steps being there since AX10; `gate.crops check`: 0 problems). The groups `:rvgo` and `:rv64i`. Essential,
+each step its own chain (GTS215's `:chain-s` is per chain): `asm-riscv64-essential` (round trip, encode-check, relax-check,
+go-encode-check; RVS70 (b): lld-check and go-std-check out), `asm-riscv64-obj-essential` (the object verdict's essential list, a chain of
+its own so that the first stays under 120 s), `rv64i-essential` (RVS49 (a), RVS50 (a), RVS56 (a): `check`, `fp-check --no-programs`,
+`linux-check` with the controls' timeout 5 s), `rv64i-synth-essential` (RVS58 (a), with RVS61's differential), `rv64i-go-essential` and
+`rv64i-go-native` (RVS56 (a), RVS69 (a): the Go programs and gofmt's runs on rv64i; the tools and `$GOROOT/test` built and held to their
+pins, no rv64i). Full: `asm-riscv64-decode`, `asm-riscv64-link` (RVS70 (b)), `asm-riscv64-objverdict` (`:subsumes` the essential list),
+`asm-riscv64-table`, `rv64i-check` (`decode-check`, `gen-check`, the whole `fp-check`). Weekly: `rv64i-goroot` (RVS69 (a): the builds
+verified, the corpus run, the Go programs and every tool: `:subsumes` both Go essential steps), `rv64i-torture` (the torture packs'
+verify, check and run; weekly until the torture line measures it). `:budgets`: `:asm-riscv64` among `:new-crops`, half a share (RVS19
+(a)), `:crops` 12; `:crop-paths :asm-riscv64`; `:crop-pins` (the corpora's tarballs). `bin/lib/rv64i-torture/` joins `arbace_crop_paths`
+and the audit's crop rules (RVS20 (a)); `test/gate/gate-key-crops-test.bash` passes.
+
+**The budget, measured by hand under the load** (`/usr/bin/time`, wall, peak RSS): round trip 130 s (1.0 GiB), encode-check 48 s, relax-check
+41 s, go-encode-check 54 s, decode-check 165 s (1.4 GiB), lld-check 97 s; `rv64i check` 81 s (1.1 GiB, the driver built cold),
+`fp-check --no-programs` 26 s, `linux-check` 52 s (the controls at 5 s), `fp-check` whole 89 s; `synth --run` 11 min 15 s (1.3 GiB:
+proofs, the relaxed builds and 80 runs), `go-check` 3 min 17 s (with the two `nodeliver` controls at 60 s each), `go-check --tools`
+11 min 0 s (1.5 GiB). Quiet, rv56-close measured the first essential step's checks at 77 s together. **Two essential steps are over
+GTS215's 120 s even quiet**: `rv64i-synth-essential` (RVS58 (a) estimated 4 minutes; the differential adds the relaxed builds) and,
+under load, `rv64i-go-essential`; RVS78 below.
+
+**Records run and held** (none re-recorded but those named): roundtrip, encode-check, relax-check, go-encode-check, decode-check and
+lld-check hold their records; `rv64i check --record` (known.edn unchanged, the route rows new), `fp-check --record` (`:met` added), `synth
+--run --record` (digests unchanged, the rows new), `go-check --record-results` and `--tools --record-results` (the rows new).
+
+### Proposed (RV9)
+
+- **RVS78 The synthetic programs' essential step's length.** `rv64i-synth-essential` measured 11 minutes under the load (about 4
+  quiet), over GTS215's `:chain-s` 120 s. (a) as built, with `:chain-s-by {:asm-riscv64 300}`; (b) the essential step runs the 19
+  programs on the two routes with the digests, the proofs and the controls (RVS58 (a)), and the relaxation differential (the relaxed
+  builds and their 38 runs) moves to `rv64i-check` in the full tier (a `synth --no-relax-diff` option and a `--relax-diff-only` run);
+  (c) the essential step the integer programs and the controls, every program at night. *Recommended: (b)*: RVS58 (a)'s content stays
+  essential, the differential is the night's; then measure quiet, and (a) for what remains over.
+- **RVS79 The torture packs in the gate.** `rv64i-torture` is weekly and whole as placed here, unmeasured. (a) as built until the torture
+  line measures it; (b) nightly by pack (six packs, `:rotate` over `--producer`/`--level`), the AOT path's essential list in the crops
+  tier. *Recommended: (a)*, then the torture line's own proposal.
+- **RVS80 RVS48 (b)'s eval of the relaxed link.** Not built (about 1 to 1.5 days: the relaxation pass over the eval's placeholder layout,
+  the forms check over the moved addresses). (a) build it after RV9, the differential then three-way (eval relaxed, AOT relaxed, AOT
+  unrelaxed); (b) leave the AOT differential as the row's. *Recommended: (a)*, after the goal's other work.
+- **RVS81 The oracle tier's riscv64 steps** (§9: `asm-riscv64-table-oracle`, `-object-oracle`, `-link-oracle` on the host `:llvm-mc`) are
+  not written; llvm-tblgen, llvm-mc and ld.lld run only by hand (`table oracle`, `lld-objects`). (a) write them in
+  `test/gate/crops/asm-oracle.edn` beside arm64's; (b) leave them by hand. *Recommended: (a)*: the oracle tier is where the crop's
+  agreement with LLVM's own tools is seen again at each tag.

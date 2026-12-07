@@ -36476,3 +36476,32 @@ Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV8, the preparation"; a64i'
 - Left: the gate steps (RVS69), the budget (RVS67), the oracle-tier riscv64 confirmation (RVS66 (b), RV12). Open proposals RVS66-RVS69
   in the survey. Scratch: `.tmp/rv64i/` of the worktree (built programs 1.5 GB: delete with `rm -rf .tmp/rv64i/goroot/built`, rebuilt in
   23 s by `bin/rv64i goroot-check --build-only`).
+
+## 2026-12-07: RV9, the riscv64 row and crop (branch `rv9-row`, from `mac/asm-rv-1207` `1e502c98c`; RISC-V burst, proposals RVS78-RVS81)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "Decided 2026-12-07: RVS46-RVS73 as recommended" and "As built: RV9, the row"; AX10 the model,
+doc/asm/AMD64-SURVEY.md "As built: AX10"):
+- **The user's decision of 2026-12-07**: RVS46-RVS73 as each recommends, recorded one line a proposal (RVS62-RVS65, the torture line's
+  block, not yet in the survey at the base). Applied: RVS72 (a) (`:big-endian` `:na` in `test/asm/divergences-objverdict-riscv64.edn`);
+  RVS70 (b), RVS49 (a), RVS50 (a), RVS56 (a), RVS58 (a), RVS69 (a) as gate steps; RVS61 (a) built (the relaxation differential:
+  each synthetic program's calls relaxable, linked relaxed and with `--no-relax`, both run on rv64i). RVS48 (b) not built (estimate 1 to
+  1.5 days: the eval's placeholders would need the relaxation pass; RVS80).
+- **The row** `:asm-riscv64` in `test/reap/cells.edn` (fifteen rows, 60 cells): read the round trip, encode-check's encode and reject
+  levels, decode-check dis; eval rv64i's check and synthetic programs on the forms, go-check, go-check --tools, goroot-check (the forms
+  check and fp-check's vectors beside); AOT the same programs on the bytes, the relaxation differential, the torture packs' AOT path and
+  runs (`mac/rv7-torture` `c36c2d970` merged for its records), the object verdict, lld-check; print decode-check enc and the round trip's
+  `:full`. New readers in `test/reap/main.ae` (`:rv64i-fp`; `:asm-rows`'s `:class-of :third`, `:rows-key`, `:forms`; `:id-match`; a class's
+  `:status` as its kind). rv64i's records by route written by its checks (`rv64i-results-riscv64.edn`, `rv64i-synth-results-riscv64.edn`,
+  `rv64i-go-results-riscv64.edn`, fp-check's `:met`).
+- **The crop** in `test/crops/crops.edn` (18 check families, each a control rule) and `independence.edn` (five stages at 1: no host
+  toolchain or emulator at check time, RVS6 (a); the torture packs inputs in the crop's language, LLS27 (a)).
+- **The gate**: `test/gate/crops/asm.edn`'s riscv64 part (rv56-close's draft, revised, with rv64i's and the torture packs' steps) spliced
+  into `test/gate/steps.edn` with `gate.crops splice` (a fragment of the riscv64 part alone: amd64's and arm64's are spliced since AX10);
+  `gate.crops check` 0 problems; half a share, `:crops` 12; `:crop-paths`, `:crop-pins`; `bin/lib/rv64i-torture/` into `arbace_crop_paths`
+  and the audit's crop rules (gate-key-crops-test passes). The essential object verdict is a chain of its own so that
+  `asm-riscv64-essential` stays under 120 s; `rv64i-synth-essential` does not (RVS78).
+- **The Makefile**: `asm-riscv64-essential` and `rv64i-*` targets; `make check-makefile` passes.
+- Considered: the torture packs in eval (they have no forms route; AOT only); Go's programs in AOT (their bytes are Go's toolchain's,
+  not Arbace's assembler's: eval only); writing the relaxation differential on the programs as written (they use `jal`: nothing to relax,
+  the first try's sizes were equal); a `:status`-to-`:kind` copy in the encode classes file (replaced by the reader's fallback). Proposals
+  RVS78-RVS81 (the synthetic step's length, the torture step's tier, the relaxed eval, the oracle-tier steps).

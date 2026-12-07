@@ -16,7 +16,11 @@
 # 4. --run: each program run on rv64i (RV64I, default bin/rv64i) in both routes: AOT, step 2's executable, its bytes decoded
 #    (`RV64I run EXE`), and eval, its forms laid out by `RV64I eval-build` and lowered by rv64i (`RV64I run --forms`); the
 #    exit status is the verdict, 0 a pass, else the failing case's number, reported with the case's line (# N: ...); a
-#    panic or an exit over 250 is not a verdict. --only NAME,... runs those programs alone (and the control).
+#    panic or an exit over 250 is not a verdict; and (RVS61 (a), the relaxation differential, RV9) each program with its cases'
+#    `jal ra, check` written as `call check`, assembled with +relax and linked relaxed (NAME.relax) and with --no-relax
+#    (NAME.norelax), both run from their bytes to the same verdict. --only NAME,... runs those programs alone (and the control).
+#    The rows [ROUTE/NAME RESULT ""] of a whole run are held to test/asm/rv64i-synth-results-riscv64.edn (--record writes them
+#    from a run with no fault; bin/reap reads them).
 # No libc, no host toolchain, no emulator; light (under 2 GiB, about 2 minutes).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)

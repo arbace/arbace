@@ -16,7 +16,8 @@
 #   ref     RUNPATH PKG: the amd64 build of PKG the native side runs where a run names RUNPATH, an executable cmd/link made for riscv64
 #
 # --native-only: only the native side (no rv64i driver needed): the builds, the native runs, the wants. --record: the tools' want/
-# written from the native runs.
+# written from the native runs. --record-results (RV9): rv64i's rows of the run (go/NAME, tools/TOOL/RUN) into
+# test/asm/rv64i-go-results-riscv64.edn in place of the same programs' or tools' earlier rows (bin/reap reads them).
 #
 # The controls (test/asm/controls-rv64i-go-tools.txt: ID SUBJECT REFERENCE): SUBJECT's run judged by REFERENCE's want must fail (on rv64i's
 # runs; under --native-only on the native's).
