@@ -39,6 +39,32 @@
           (let [l (link/link [[(str exe ".o") (:bytes r)]] {})]
             (if (:bytes l) (do (write-bytes exe (:bytes l)) nil) (str "link: " (pr-str (dissoc l :bytes)))))))))
 
+(declare text-bytes*)
+
+(defn build-relaxed
+  "RVS61 (a), the relaxation differential (doc/asm/RISCV64-SURVEY.md §5.3, \"As built: RV9\"): SRC with each case's `jal ra,
+  check` written as `call check` (EXE.relax.s: auipc and jalr with R_RISCV_CALL_PLT and R_RISCV_RELAX, the form a compiler
+  emits), assembled with +relax into EXE.relax.o and linked by RV6's linker twice, relaxed (EXE.relax: each call relaxed to a
+  jal, the bytes after it moved, every branch and symbol after it fixed) and with --no-relax (EXE.norelax: each call its two
+  instructions): nil and the two .text sizes, or the failure's text."
+  [^String src ^String exe]
+  (let [rs (str exe ".relax.s")
+        _ (spit rs (str/replace (slurp src) #"(?m)^(\s+)jal(\s+)ra, check$" "$1call$2check"))
+        r (obj/assemble-file rs (obj/options-of (str mc-options ",+relax")))]
+    (if-not (:bytes r)
+      [(str "assemble +relax: " (if (:errors r) (str/join "; " (take 3 (map pr-str (:errors r)))) (pr-str r)))]
+      (do (write-bytes (str exe ".relax.o") (:bytes r))
+          (let [in [[(str exe ".relax.o") (:bytes r)]]
+                a (link/link in {}) b (link/link in {:no-relax true})]
+            (cond (not (:bytes a)) [(str "link (relaxed): " (pr-str (dissoc a :bytes)))]
+                  (not (:bytes b)) [(str "link --no-relax: " (pr-str (dissoc b :bytes)))]
+                  :else (do (write-bytes (str exe ".relax") (:bytes a)) (write-bytes (str exe ".norelax") (:bytes b))
+                            [nil (count (text-bytes* (:bytes a))) (count (text-bytes* (:bytes b)))])))))))
+
+(defn- text-bytes* [bs]
+  (let [o (elf/read-object bs) s (first (filter #(= ".text" (:name %)) (:sections o)))]
+    (vec (:data s))))
+
 (defn- text-bytes [^String exe]
   (let [o (elf/read-file exe) s (first (filter #(= ".text" (:name %)) (:sections o)))]
     (vec (:data s))))
@@ -106,7 +132,11 @@
                   df (try (decode-faults text bs) (catch Throwable x [[:crash (str x)]]))
                   fm (forms-status src (str dir "/" n ".ae"))]
               (if (and (empty? df) (= fm "ok"))
-                (println (str "rv64i synth: " n ": built (" (count bs) " bytes of .text), decoded to the emitted instructions and back, forms ok"))
+                (let [[rf ra rb] (try (build-relaxed src exe) (catch Throwable x [(str x)]))]
+                  (if rf
+                    (do (swap! bad inc) (println (str "FAIL: rv64i synth: " n ": the relaxation differential's build: " rf)))
+                    (println (str "rv64i synth: " n ": built (" (count bs) " bytes of .text), decoded to the emitted instructions and back, forms ok; "
+                                  "+relax linked relaxed " ra " bytes, --no-relax " rb))))
                 (do (swap! bad inc)
                     (println (str "FAIL: rv64i synth: " n ": forms " fm (when (seq df) (str ", decode: " (pr-str df)))))))))))
       (if (pos? @bad)
