@@ -341,7 +341,7 @@ external object are a link error).
 | `struct s { ... }`, `struct { ... }` | `(struct s [members])`, `(struct [members])` (§5.4) |
 | `enum e { ... }`, `enum e : long { ... }` | `(enum e [enumerators])`, `^{:c/underlying long} (enum e [...])` (§5.5) |
 | a typedef name `T` | `T` |
-| `typeof(e)`, `typeof(T)`, `typeof_unqual(e)`, `typeof_unqual(T)` | `(typeof e)`, `(typeof-type T)`, `(typeof-unqual e)`, `(typeof-unqual-type T)` (GNU's `__typeof__` the same, N2; at C23 and later GNU's spelling marked `^:c/gnu`, which gcc reads keeping a function's `_Noreturn`, and printed back so) |
+| `typeof(e)`, `typeof(T)`, `typeof_unqual(e)`, `typeof_unqual(T)` | `(typeof e)`, `(typeof-type T)`, `(typeof-unqual e)`, `(typeof-unqual-type T)` (GNU's `__typeof__` the same, N2; at C23 and later GNU's spelling marked `^:c/gnu`, which gcc reads keeping a function's `_Noreturn`, and printed back so; GNU's `__typeof_unqual__` and `__typeof_unqual` are keywords in every mode, as gcc's, since kernel-demo K1) |
 | the type of `nullptr` | `(typeof nil)` (`nullptr_t` is a typedef name of `<stddef.h>`, §13.4) |
 
 - **Type symbols are never C identifiers.** Every base type symbol is a keyword of every standard
@@ -837,6 +837,16 @@ musl's); a builtin outside it is a class `builtin` (deferred).
 `(c/asm ^:volatile "template" :outputs [["=r" x]] :inputs [["r" y]] :clobbers ["memory"] :goto [:L])`,
 each operand `[constraint expr]` or `[[name] constraint expr]` for a symbolic name. Read and printed;
 out of eval and AOT (§14): musl's uses of it are natives in `crt` (the survey's §6.5).
+
+**As built (kernel-demo K1, 2026-12-07; doc/C23-SURVEY.md, "As built: kernel-demo K1").** The converter writes this form
+(CS76 (a)'s `(c/asm "TEXT")` before): the template a string literal's form (§8.4, its pieces concatenated), then one key a
+section the statement writes, in order and empty or not (`asm("nop" :)` is `(c/asm "nop" :outputs [])`, extended asm, whose
+`%` is an operand's; `asm("nop")` is `(c/asm "nop")`, basic asm), `:outputs` and `:inputs` operands `[constraint expr]` or
+`[[name] constraint expr]` (`name` a symbol), `:clobbers` strings, `:goto` labels as keywords (as `goto`'s); the qualifiers are
+the form's metadata, `^:volatile`, `^:inline`, `^:goto` (metadata cannot sit on the string). The `:lines` print writes GNU's
+spellings, keywords in every mode: `__asm__ __volatile__ __inline__ goto ("template" : "=r" (x) : [y] "r" (y) : "memory" : L)`;
+`asm`, `__asm` and `__volatile` are `:full`'s. A file-scope asm statement is the same form. An asm label on a declaration
+(`int x asm("name")`) stays the declared name's `:c/asm-label`.
 
 ## 8. Constants and literals
 
@@ -1404,7 +1414,7 @@ cc's `ast.go` (go-whim `80c49bf5`, crefactor/cc) has 85 node types and their cas
 |---|---|
 | `TranslationUnit`, `ExternalDeclaration` (`FuncDef`, `Decl`, `AsmStmt`, `Empty`) | the unit's forms (§4); `c/defn`; a declaration form; `(c/asm ...)`; `:full`'s |
 | `FunctionDefinition`, `DeclarationList` (K&R) | `c/defn`, `^:c/kr` (§6.4) |
-| `Declaration` (`Decl`, `Assert`, `Auto`), `InitDeclaratorList`, `InitDeclarator` (`Decl`, `Init`) | `c/var`, `c/declare`, `c/typedef`, `c/group`, `c/static-assert`; `Auto` is the old GNU `__auto_type` (`^:auto` with no tag) |
+| `Declaration` (`Decl`, `Assert`, `Auto`), `InitDeclaratorList`, `InitDeclarator` (`Decl`, `Init`) | `c/var`, `c/declare`, `c/typedef`, `c/group`, `c/static-assert`; `Auto` is the old GNU `__auto_type` (`^:c/auto-type` with no tag); since kernel-demo K1 `__auto_type` among qualifiers and storage classes (`static const __auto_type x = ...`, a `TypeSpecifierAutoType` in the specifiers) is the same `c/var`, its storage classes the name's metadata and its qualifiers `:c/auto-quals [const ...]` |
 | `DeclarationSpecifiers` (`Storage`, `TypeSpec`, `TypeQual`, `Func`, `AlignSpec`, `Attr`), `SpecifierQualifierList` | metadata (§6.1) and type forms (§5.1) |
 | `StorageClassSpecifier` (`Typedef`, `Extern`, `Static`, `Auto`, `Register`, `ThreadLocal`, `Declspec`, `Constexpr`) | `c/typedef`; `^:extern` ... `^:constexpr`; `__declspec` read and printed (§14) |
 | `TypeSpecifier` (`Void` ... `BitInt`, `Int128`, `Uint128`, `Float16`, `BFloat16`, `Float32`...`Float128x`, `Decimal32/64/128`, `Complex`, `Imaginary`, `StructOrUnion`, `Enum`, `TypeName`, `TypeofExpr`, `TypeofType`, `Atomic`) | the type symbols and forms of §5.1 (`_Imaginary`: gcc does not implement Annex G's imaginary types; refused as the reference refuses) |

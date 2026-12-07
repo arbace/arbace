@@ -2107,6 +2107,46 @@
 
 (def ^:private cond-verbs #{"if" "ifdef" "ifndef" "elif" "elifdef" "elifndef" "else" "endif"})
 
+(defn- main-index
+  "kernel-demo K1: a list's main-file items as three arrays, their indices, first offsets and ends, when those extents are in
+  order and do not overlap (then a directive's place is a binary search), else nil (place-directives! scans the list). Cached
+  by the list's owner (the lists of one owner are built afresh for each directive, equal), checked by the list's length: a .i
+  file's thousands of line markers each placed among the same thousands of top-level items made the placing quadratic."
+  [owner items]
+  (let [^IdentityHashMap c (cx :main-index)
+        hit (.get c owner)]
+    (if (and hit (= (first hit) (count items)))
+      (second hit)
+      (let [n (count items)
+            ix (java.util.ArrayList.)
+            r (loop [i 0 prev-end Long/MIN_VALUE]
+                (if (>= i n)
+                  true
+                  (let [it (nth items i)]
+                    (if (has-main? it)
+                      (let [lo (min-po it) hi (max-end it)]
+                        (if (and (>= lo prev-end) (<= lo hi))
+                          (do (.add ix i) (recur (inc i) hi))
+                          false))
+                      (recur (inc i) prev-end)))))
+            v (when r
+                (let [k (.size ix) is (long-array k) los (long-array k) his (long-array k)]
+                  (dotimes [j k]
+                    (let [i (long (.get ix j)) it (nth items i)]
+                      (aset is j i) (aset los j (min-po it)) (aset his j (max-end it))))
+                  [is los his]))]
+        (when-not hit (.put c owner [n v]))
+        v))))
+
+(defn- main-after
+  "kernel-demo K1: the position in main-index's arrays of the first main item whose first offset is beyond `off`."
+  ^long [^longs los ^long off]
+  (loop [a 0 b (alength los)]
+    (if (< a b)
+      (let [m (quot (+ a b) 2)]
+        (if (> (aget los m) off) (recur a m) (recur (inc m) b)))
+      a)))
+
 (defn- place-directives!
   "Places the main file's active directives (those the preprocessor executed: the layer's offsets, and
   every directive of an executed conditional family) between the items of the statement lists of `tu`
@@ -2173,15 +2213,21 @@
         place! (fn [owner items d & [list-owner]]
                  ;; items: the list's nodes; d placed before the first item starting after it
                  (let [off (:off d)
-                       idx (loop [i 0]
-                             (cond
-                               (>= i (count items)) i
-                               (not (has-main? (nth items i))) (recur (inc i))
-                               (> (min-po (nth items i)) off) i
-                               :else (recur (inc i))))
-                       ok (or (zero? idx)
-                              (let [prev (last (filter has-main? (take idx items)))]
-                                (or (nil? prev) (< (max-end prev) off))))
+                       mi (main-index owner items)
+                       [idx ok] (if-let [[^longs is ^longs los ^longs his] mi]
+                                  ;; kernel-demo K1: the same answer by binary search over the ordered main items
+                                  (let [j (main-after los off)]
+                                    [(if (< j (alength is)) (aget is j) (long (count items)))
+                                     (or (zero? j) (< (aget his (dec j)) (long off)))])
+                                  (let [idx (loop [i 0]
+                                              (cond
+                                                (>= i (count items)) i
+                                                (not (has-main? (nth items i))) (recur (inc i))
+                                                (> (min-po (nth items i)) off) i
+                                                :else (recur (inc i))))]
+                                    [idx (or (zero? idx)
+                                             (let [prev (last (filter has-main? (take idx items)))]
+                                               (or (nil? prev) (< (max-end prev) off))))]))
                        ;; an #embed whose output begins the next item (its prefix's or if_empty's tokens on the directive's
                        ;; line: embed-17.c's `if_empty (int a = 42;)`) is that item's text: the item is printed, not the
                        ;; directive too, which the print's read would expand again
@@ -2229,7 +2275,11 @@
             (place-in [owner items ds]
               (doseq [d ds]
                 (let [off (:off d)
-                      inside (first (filter #(and (has-main? %) (<= (min-po %) off) (< off (max-end %))) items))]
+                      inside (if-let [[^longs is ^longs los ^longs his] (main-index owner items)]
+                               ;; kernel-demo K1: the only main item that can hold `off` is the last beginning at or before it
+                               (let [j (dec (main-after los off))]
+                                 (when (and (>= j 0) (< (long off) (aget his j))) (nth items (aget is j))))
+                               (first (filter #(and (has-main? %) (<= (min-po %) off) (< off (max-end %))) items)))]
                   (if inside
                     (let [subs (nested inside)
                           sub (first (filter (fn [[o _ ext]] (let [e (or ext o)] (and (has-main? e) (<= (min-po e) off) (< off (max-end e))))) subs))]
@@ -2595,7 +2645,7 @@
                       :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
                       :macro-spans (java.util.TreeMap.) :span-dirs (ArrayList.)
-                      :unit-of-off unit-of-off :line-starts (line-starts main-bytes) :elems (IdentityHashMap.) :list-items (IdentityHashMap.) :dir-lines (atom nil)
+                      :unit-of-off unit-of-off :line-starts (line-starts main-bytes) :main-index (IdentityHashMap.) :elems (IdentityHashMap.) :list-items (IdentityHashMap.) :dir-lines (atom nil)
                       ;; CS290 (a): the re-entered copy's pragmas, [seq [text ...]] in seq order (the parser's :pragmas), placed by
                       ;; block-items before the item of the first token after them (ci's read)
                       ;; CS299 (a): a TreeMap seq -> [[text entry] ...], every included file's pragmas (pp's PRAGMAS), taken by range
