@@ -55,7 +55,10 @@ counts are printed beside each percentage.
 - *Refinement (CSP4, decided).* By design counts in the strict denominator, as the brief says. The number "without by
   design", pass / (pass + deferred + pending), is printed beside it, in the table, the details, the TSV and the record. A class of kind `:na` (goi-not-applicable's: Go's
   AOT invalid programs; since OC222 (a), 2026-11-10, OCaml's `:config-skipped`) is outside the matrix's counts already, and so outside
-  both denominators; the details print a cell's n/a count beside its counts.
+  both denominators; the details print a cell's n/a count beside its counts. A class of kind `:budget` (a case over its
+  check's time budget: goi's, C's, WebAssembly's, rv64i's `:speed`) is outside both denominators too: `crops.score`'s
+  `cases` sums pass, by design, deferred and pending alone. bin/reap printed it "in the denominator" until RVS110 (a) (the
+  user, 2026-12-07; doc/asm/RISCV64-SURVEY.md, "Plan to 100% completeness"), which corrected the wording, not the score.
 
 ### Maturity
 

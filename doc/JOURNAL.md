@@ -36841,3 +36841,75 @@ object-check musl and synthetic, arm64's object-check, mc-aarch64-obj and object
 digests) and --jobs 8 (1,144 of 1,179); bin/rv64i-torture verify, check, run, controls; bin/a64i check --essential; reap, crops-score
 --judge --strict, records-check, the crops and gate-key tests, check-makefile. asm-riscv64: completeness 98.68% to 98.71% (meant
 99.43% to 99.50%), maturity and independence 100%. A host restart at 15:32 UTC cut the first synth run; it was run again.
+
+## 2026-12-07: the plan to 100% for asm-riscv64, RVS102-RVS111 decided as recommended (branch rv100-plan-1207, from mac/asm-rv-1207 daefce80e)
+
+The user's goal of the day: `asm-riscv64` at 100% completeness in `bin/crops-score` (98.71% at `daefce80e`, 99.50% without by
+design). The plan was written read-only, with nothing built, as doc/asm/RISCV64-SURVEY.md's "Plan to 100% completeness (2026-12-07)".
+Each non-passing class has a recommendation (build, `:na` by a keyed rule, or by design), its precedent among the other crops and
+an estimate. Sources read:
+- `test/crops/score.ae` (`cases`, `cell-score`, `completeness`), `test/reap/main.ae`, `test/reap/cells.edn`, `test/reap/matrix.edn`;
+- the class files `test/asm/divergences*.edn`, `test/asm/rv64i/torture-*.edn`, `test/c/divergences*.edn`, `test/c/ref-gcc15.edn`,
+  `test/c/selfref.ae`, `bin/lib/ci/check`;
+- doc/CROPS-SCORE.md's decisions of 2026-11-10 and 2026-11-22, doc/asm/ARM64-SURVEY.md's AR24 and ARS94/ARS95;
+- from the pinned llvm-project 23.1.5 tarball, the headers of `llvm/test/MC/RISCV/Relocations/mc-dump.s` (`REQUIRES: asserts`) and
+  `rv32c-fuzzed-invalid.s`;
+- the clang23 -O0 pack's `930702-1.s`.
+
+Findings:
+- **crops.score leaves `:budget` out of completeness.** Its `cases` sums pass, design, deferred and pending alone, so rv64i's 11
+  `:speed` and WebAssembly's 3 do not move the score. bin/reap printed them "in the denominator".
+- **arm64's eval cell never counted a64i's goroot check.** The check is recorded at AR24 (1,141 of 1,178: 5 `:not-arm64`, 19
+  `:one-process`, 13 `:speed`), but only `bin/a64i check`'s record is a source. RISC-V's row counts rv64i's, so the two rows are
+  inconsistent.
+- **`930702-1`'s two `:undefined-support` rows are an assembler fault.** The function `fp` is read as the register s0 in `call fp`
+  and `%hi(fp)`; gcc 15.2 builds and passes the program.
+- **The other row mismatches:** arm64's reject level is beside, amd64's object verdict is beside, and RISC-V's print cell counts
+  the decoder where arm64 and amd64 count the forms' print.
+
+Projection: 99.80% after the builds, 100.00% with the `:na` rules R1-R5. The rules cover 117 cases, each keyed on a record or on
+the test itself: the RUN lines, `//go:build`, `dg-skip-if`, `REQUIRES:`, `ref-gcc15.edn`'s `:no-build`, the native records,
+`selfref-out.edn`. They are checked by `crops.edn`'s `:na-rules`, with negative controls that must fail.
+
+The user's decisions, all as recommended: RVS102 (a) (count the goroot check in both rows, arm64's with the process work), RVS103-RVS106
+(a) (the five `:na` rules), RVS107 (a) (the print level, decode rows passing by its verdict), RVS108 (a) (trampolines, RVS99 (b)),
+RVS109 (a) (the `fp` fault, `:unanchored-fuzz`, `:same-bits`), RVS110 (a), RVS111 (a). Alternatives offered and not taken:
+- for the goroot check, RISC-V's made beside, as arm64's is by omission;
+- `:mc-dump` built by porting MCFragment's debug dump;
+- R3's programs dropped from the program list, as C's check does;
+- R4 as passes by the native verdict (RVS101 (b)'s form), or kept by design (99.97);
+- the print classes as `:na` with the print level counted, or `decode-check enc` beside;
+- RVS99 (a) kept;
+- `crops.score` counting `:budget` for every crop (a separate question).
+
+Built on the branch (RVS110 (a)): `test/reap/main.ae`'s docstring and its cell text now say that a `:budget` case is outside
+completeness's denominator, as `crops.score` computes it, and doc/CROPS-SCORE.md's definition says the same. `bin/reap`: 60 of 60
+cells, 0 problems, the matrix unchanged. `bin/crops-score --judge --strict`: 0 problems, the scores unchanged (riscv64 assembly
+98.7 / 99.5 / 100.0 / 100.0).
+
+The work is split four ways:
+- the torture agent: R3-R5, `:frame-pointer`, `:exec-stack` and the `fp` fault;
+- the read/print agent: R1, `:mc-dump`, `:same-bits`, `:unanchored-fuzz` and the vendor lines;
+- the exec agent: `:one-process`, `:speed`, `:not-riscv64` and arm64's goroot source;
+- a new agent: RVS107's print level.
+
+The other row mismatches stay open.
+
+## 2026-12-07: RV9+, the read and print deferred (branch rv100-readprint, from mac/asm-rv-1207 daefce80e)
+
+The user's goal, asm-riscv64 at 100% completeness, the read and print cells' deferred classes. Built (doc/asm/RISCV64-SURVEY.md, "As
+built: RV9+, the read and print deferred"): RISCVMnemonicSpellCheck's suggestions (LLVM 23.1.5's AsmMatcherEmitter and
+StringRef::edit_distance, studied in llvm-project-23.1.5.src/llvm/utils/TableGen/AsmMatcherEmitter.cpp, llvm/lib/Support/StringRef.cpp),
+validateInstruction's RVV overlap rules over the table's new `:vconstraint`/`:vm-constraint` (RISCVInstrFormats.td's VS1VS2Constraint
+and VMConstraint; lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp), the Y base and checkDependency (lib/TargetParser/RISCVISAInfo.cpp),
+MCAsmParser's "unknown token in expression" for `.insn`'s raw form and a jump's `%`, FileCheck's order rule for unanchored error lines
+(RVS109 (a): rv32c-fuzzed-invalid), the decode check's `:assembler` runs judged by the object verdict's assembler and view (all 42,
+the 14 vendor lines of RVS111 (a) among them), the `.option` state at an encoding's line (`:option-state` 21), and `:same-bits` 24 held
+to the file's own disassembly text (RVS109 (a)). Not applicable by the user's decisions of this date: `:unchecked-prefix` 4 and
+`:no-text` 1 (RVS103 (a), R1), `:mc-dump` 15 keyed on `REQUIRES: asserts` (RVS104 (a), R2), the rules in test/crops/crops.edn's
+`:na-rules` and checked by crops.score. Considered and left: passing the stale fuzz texts by any rule of Arbace's own (FileCheck's own
+search is what LLVM's run relies on, so the stream it searches was built instead); `:unchecked-prefix` as a pass (no run reads it).
+Proposals RVS122 (judging the 493 unjudged text lines of error-only prefixes), RVS123 (`:no-text`'s last case). Records re-recorded by
+their checks: encode, decode, test/reap/matrix.edn, test/crops/scores.edn; the table regenerated by `table gen`. asm-riscv64's
+completeness 98.71% to 98.91% (meant 99.50% to 99.63%); maturity and independence 100%. The print level's `:fixup`, `:insn` and
+`:reloc-text` are left to RVS107's agent.
