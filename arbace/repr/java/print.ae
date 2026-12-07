@@ -4407,9 +4407,34 @@
             :else (block head (cond-> (body-lines env' body (if void? :stmt :return))
                                 (and void? (trailing-try-return? body)) (conj "return;")))))))
 
+(defn- compact-locals
+  "The body of a canonical constructor, compact or explicit, with its components' locals named as they
+  are written in it: a component named nil is R/nil (the converter's member-name), its local too (an
+  explicit one's parameter); it is printed as the local nil, an unqualified symbol of that name (made
+  here, never read), wherever it is not a call's head."
+  [comps body]
+  (let [qs (into {} (for [c comps :when (and (symbol? c) (namespace c))] [c (symbol (name c))]))
+        keep-meta (fn [old new] (if (meta old) (with-meta new (meta old)) new))
+        walk (fn walk [x]
+               (cond
+                 (and (symbol? x) (contains? qs x)) (with-meta (qs x) (meta x))
+                 (seq? x) (keep-meta x (apply list (if (contains? qs (first x))
+                                                     (cons (first x) (map walk (rest x)))
+                                                     (map walk x))))
+                 (vector? x) (keep-meta x (mapv walk x))
+                 (map? x) (keep-meta x (into (empty x) (map (fn [[k v]] [(walk k) (walk v)])) x))
+                 :else x))]
+    (if (seq qs) (map walk body) body)))
+
 (defn- ctor-lines [env [_ & more] ckind]
   (let [[opts [pv & body]] (split-opts more)
         m (meta pv)
+        comps (remove #{'&} (:record-comps env))
+        ;; an explicit canonical constructor: a parameter named as a qualified component, R/nil (the
+        ;; converter names its parameters as the components, JLS 8.10.4)
+        canonical? (some (fn [p] (and (symbol? p) (namespace p) (some #{p} comps))) (rest pv))
+        body (if (or (:compact m) canonical?) (compact-locals comps body) body)
+        pv (if canonical? (vec (cons (first pv) (compact-locals comps (rest pv)))) pv)
         tps (:type-params opts)
         sc (with-tparams (:scope env) tps)
         env1 (assoc env :scope sc)

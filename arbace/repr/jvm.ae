@@ -1,0 +1,259 @@
+(ns arbace.repr.jvm
+  "repr/jvm, the JVM class file's bridge (doc/jvm/SPEC.md; doc/classes/CLASSFILE-CROP-SURVEY.md §6, JV0, JV1): a class file
+  as JVM forms and back. arbace.repr.jvm.full decodes and encodes the :full layer (every byte's decision kept); this
+  namespace writes the forms as `.ae` text (a header comment, then the class-file form, a constant pool entry, a member, an
+  attribute and an instruction a line), reads it back, and judges one class file's round trip by its own verdict: the
+  bytes printed from the forms equal to the original's byte for byte, the `.ae` text read back to the same forms. A
+  crop's namespace (bin/lib/version.bash's arbace_crop_paths), evaluated from the checkout on the tools' host; `-main` is
+  bin/repr-jvm's read and print."
+  (:require [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.repr.jvm.assemble :as asm]))
+
+(set! *warn-on-reflection* true)
+
+(defn slurp-bytes ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+(defn spit-bytes [^String path ^bytes bs]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o bs))))
+(defn- spit-text [^String path ^String s] (spit-bytes path (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))
+(defn- slurp-text ^String [^String path] (String. (slurp-bytes path) java.nio.charset.StandardCharsets/UTF_8))
+
+(def decode "bytes -> :full forms" full/decode)
+(def encode "the :full forms -> bytes" full/encode)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the .ae text (doc/jvm/SPEC.md §5)
+
+(def header ";; repr/jvm :full (doc/jvm/SPEC.md): a class file as JVM forms, printed back byte for byte by bin/repr-jvm print\n")
+(def symbolic-header ";; repr/jvm symbolic (doc/jvm/SPEC.md §7): a class file as JVM forms, the pool implied, assembled by bin/repr-jvm print\n")
+
+(defn- emit-string [^StringBuilder sb ^String s]
+  (.append sb \")
+  (dotimes [i (.length s)]
+    (let [c (.charAt s i) n (int c)]
+      (cond
+        (= c \") (.append sb "\\\"")
+        (= c \\) (.append sb "\\\\")
+        (= c \newline) (.append sb "\\n")
+        (= c \tab) (.append sb "\\t")
+        (= c \return) (.append sb "\\r")
+        (or (< n 0x20) (<= 0x7f n 0x9f) (<= 0xd800 n 0xdfff) (>= n 0xfffe) (= n 0xfeff))
+        (.append sb (format "\\u%04x" n))
+        :else (.append sb c))))
+  (.append sb \"))
+
+(declare emit-flat)
+
+(defn- emit-flat
+  "x on one line."
+  [^StringBuilder sb x]
+  (cond
+    (string? x) (emit-string sb x)
+    (map? x) (do (.append sb "{")
+                 (loop [es (seq x) first? true]
+                   (when es
+                     (let [[k v] (first es)]
+                       (when-not first? (.append sb " "))
+                       (.append sb (str k)) (.append sb " ")
+                       (if (and (#{:access :flags} k) (integer? v)) (.append sb (format "0x%04x" v)) (emit-flat sb v))
+                       (recur (next es) false))))
+                 (.append sb "}"))
+    (vector? x) (do (.append sb "[")
+                    (loop [es (seq x) first? true]
+                      (when es (when-not first? (.append sb " ")) (emit-flat sb (first es)) (recur (next es) false)))
+                    (.append sb "]"))
+    (seq? x) (do (.append sb "(")
+                 (loop [es (seq x) first? true]
+                   (when es (when-not first? (.append sb " ")) (emit-flat sb (first es)) (recur (next es) false)))
+                 (.append sb ")"))
+    (nil? x) (.append sb "nil")
+    :else (.append sb (str x))))
+
+(def ^:private broken
+  "The lists always laid out an item a line."
+  '#{jvm/class-file jvm/class pool fields methods field method attrs insns handlers Code Record component unreferenced choices
+     pins StackMapTable})
+
+(def ^:private width 110)
+
+(defn- flat ^String [x] (let [sb (StringBuilder.)] (emit-flat sb x) (str sb)))
+
+(defn- emit-form [^StringBuilder sb x ^long depth]
+  (if (and (seq? x) (seq x)
+           (or (broken (first x)) (> (+ depth (.length (flat x))) width)))
+    (let [[head & items] x
+          lead (take-while #(or (number? %) (map? %)) (take 2 items))
+          more (drop (count lead) items)
+          ind (apply str "\n" (repeat (inc depth) " "))]
+      (.append sb "(") (.append sb (str head))
+      (doseq [l lead] (.append sb " ") (emit-flat sb l))
+      (doseq [m more] (.append sb ind) (emit-form sb m (inc depth)))
+      (.append sb ")"))
+    (emit-flat sb x)))
+
+(defn layout
+  "The :full or symbolic forms as .ae text."
+  ^String [form]
+  (let [sb (StringBuilder. ^String (if (= 'jvm/class (first form)) symbolic-header header))]
+    (emit-form sb form 0)
+    (.append sb "\n")
+    (str sb)))
+
+(defn parse
+  "The forms of .ae text (the first form)."
+  [^String text]
+  (read-string text))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one class file's round trip
+
+(defn roundtrip
+  "The judgment of one class file's bytes b: [result reason], result :pass or a class keyword:
+    :unreadable     b is no class file repr/jvm decodes (truncated, an unknown constant pool tag)
+    :print-differs  the forms print to other bytes
+    :text-differs   the .ae text reads back to other forms
+    :raw-attribute  passes, but an attribute of a known name kept as its bytes (its structure did not give them back)
+  and the forms (nil when unreadable)."
+  [^bytes b]
+  (let [form (try (full/decode b) (catch Exception e e))]
+    (if (instance? Exception form)
+      [:unreadable (str (.getMessage ^Exception form)) nil]
+      (let [b2 (try (full/encode form) (catch Exception e e))]
+        (cond
+          (instance? Exception b2) [:print-differs (str "print: " (.getMessage ^Exception b2)) form]
+          (not (java.util.Arrays/equals b ^bytes b2))
+          [:print-differs (str "the printed bytes differ (" (alength ^bytes b2) " bytes, the original " (alength b) ")") form]
+          :else
+          (let [back (try (parse (layout form)) (catch Exception e e))]
+            (cond
+              (instance? Exception back) [:text-differs (str "read: " (.getMessage ^Exception back)) form]
+              (not= back form) [:text-differs "the .ae text reads back to other forms" form]
+              :else (let [raw (full/raw-attributes form)]
+                      (if (seq raw)
+                        [:raw-attribute (str "kept as bytes: " (pr-str (distinct (map first raw)))) form]
+                        [:pass nil form])))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the symbolic layer (doc/jvm/SPEC.md §7, JV2)
+
+(defn- with-section [form x]
+  (let [v (vec form) i (count (take-while #(not (and (seq? %) ('#{trailing choices} (first %)))) v))]
+    (apply list (concat (subvec v 0 i) [x] (subvec v i)))))
+
+(defn symbolic
+  "The symbolic forms of :full forms with every choice of the producer kept: the widths and the frames' kinds in the forms
+  (arbace.repr.jvm.symbolic/lift), the entries nothing refers to as (unreferenced ENTRY ...), and the pins that give the
+  pool's order back where the assembler's emulation of javac's differs, (choices (pins [K ENTRY] ...)). Assembled, they
+  print the class file byte for byte; (sym/bare form) sets the choices aside."
+  [full-form]
+  (let [s (sym/lift full-form)
+        actual (sym/pool-entries full-form)
+        reached (asm/reached s)
+        unref (keep (fn [[_ e]] (when-not (reached e) e)) actual)
+        s (if (seq unref) (with-section s (apply list 'unreferenced unref)) s)
+        [order pins] (asm/learn s actual)]
+    (if (or order (seq pins))
+      (with-section s (apply list 'choices (concat (when order [(apply list 'method-order order)])
+                                                  (when (seq pins) [(apply list 'pins pins)]))))
+      s)))
+
+(defn assemble
+  "The class file of symbolic forms (their choices as they state them; the rest the assembler's, javac's)."
+  ^bytes [form]
+  (full/encode (asm/assemble form)))
+
+(defn choice-of [form h]
+  (let [c (some #(when (and (seq? %) (= 'choices (first %))) %) form)]
+    (rest (some #(when (and (seq? %) (= h (first %))) %) (rest c)))))
+
+(defn pins-of [form] (count (choice-of form 'pins)))
+
+(defn- frame-kinds [form]
+  (for [x (tree-seq coll? seq form) :when (and (seq? x) (= 'StackMapTable (first x))) f (rest x)] (nth f 3 nil)))
+
+(defn- widths [form]
+  (for [x (tree-seq coll? seq form) :when (and (seq? x) (= 'insns (first x))) i (rest x) :when (vector? i)] (first i)))
+
+(defn symbolic-roundtrip
+  "The judgment of one class file's bytes b at the symbolic layer: a map
+    :result  :pass, or a class: :unreadable (no :full forms), :no-symbolic (the forms cannot be lifted), :kept-differs (the
+             symbolic forms with their choices assemble to other bytes), :text-differs (their .ae text reads back to other
+             forms), :code-differs (assembled without the choices and read again, other code), :debug-differs (the same code,
+             other debug data)
+    :why     the reason
+    :ident   the bare forms (no choice kept) assemble to b byte for byte
+    :causes  when not, what the producer chose otherwise than the assembler: a set of
+               :class-refs  the pool's other order is only Class entries (and their names) put elsewhere: javac's class references
+                            of constant expressions (Gen's ClassReferenceVisitor), whose place in the code no class file states
+               :pool        other entries pinned
+               :order       the methods' code generated in another order than the assembler's (javac-order)
+               :frames      a frame of another kind than the shortest
+               :widths      an ldc_w, goto_w, jsr_w or wide the indices and offsets do not need
+                            (these two only where the pool explains nothing: an ldc's width and so the offsets and the frames'
+                            deltas follow from the pool's order)
+               :other       none of these
+    :pins    the pins the pool needs"
+  [^bytes b]
+  (let [full (try (full/decode b) (catch Exception e e))]
+    (if (instance? Exception full)
+      {:result :unreadable :why (.getMessage ^Exception full)}
+      (let [s (try (symbolic full) (catch Exception e e))]
+        (if (instance? Exception s)
+          {:result :no-symbolic :why (.getMessage ^Exception s)}
+          (let [k (try (assemble s) (catch Exception e e))]
+            (cond
+              (instance? Exception k) {:result :kept-differs :why (str "assemble: " (.getMessage ^Exception k))}
+              (not (java.util.Arrays/equals b ^bytes k)) {:result :kept-differs :why (str "other bytes (" (alength ^bytes k) ", the original " (alength b) ")")}
+              :else
+              (let [back (try (parse (layout s)) (catch Exception e e))]
+                (if (not= back s)
+                  {:result :text-differs :why "the .ae text reads back to other forms"}
+                  (let [bs (sym/bare s)
+                        b2 (try (assemble bs) (catch Exception e e))
+                        s2 (when-not (instance? Exception b2) (try (symbolic (full/decode b2)) (catch Exception e e)))]
+                    (cond
+                      (instance? Exception b2) {:result :code-differs :why (str "assemble bare: " (.getMessage ^Exception b2))}
+                      (instance? Exception s2) {:result :code-differs :why (str "read again: " (.getMessage ^Exception s2))}
+                      (not= (sym/bare s2) bs)
+                      (if (= (sym/code-view s2) (sym/code-view s))
+                        {:result :debug-differs :why "the same code, other debug attributes"}
+                        {:result :code-differs :why "assembled bare and read again, other code"})
+                      :else
+                      (let [ident (java.util.Arrays/equals b ^bytes b2)
+                            np (pins-of s)]
+                        {:result :pass :ident ident :pins np
+                         :causes (when-not ident
+                                   (let [ps (choice-of s 'pins)
+                                         pinned-classes (set (keep (fn [[_ e]] (when (= :class (first e)) (second e))) ps))
+                                         class-refs? (every? (fn [[_ [h x]]] (or (= h :class) (and (= h :utf8) (pinned-classes x)))) ps)
+                                         c (cond-> #{}
+                                             (and (pos? np) class-refs?) (conj :class-refs)
+                                             (and (pos? np) (not class-refs?)) (conj :pool)
+                                             (seq (choice-of s 'method-order)) (conj :order))
+                                         ;; an ldc's width follows its index, a frame's kind its offset: other widths and kinds
+                                         ;; only where the pool's order explains nothing
+                                         c (cond-> c
+                                             (and (empty? c) (not= (frame-kinds s) (frame-kinds s2))) (conj :frames)
+                                             (and (empty? c) (not= (widths s) (widths s2))) (conj :widths))]
+                                     (if (empty? c) #{:other} c)))}))))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; bin/repr-jvm read, print
+
+(defn -main [& args]
+  (let [[verb & more] args
+        opt (fn [k] (second (drop-while #(not= % k) more)))
+        file (first (remove #(or (= % "-o") (= % (opt "-o")) (.startsWith ^String % "--")) more))]
+    (case verb
+      "read" (let [f (full/decode (slurp-bytes file))
+                   s (layout (cond (some #{"--symbolic"} more) (symbolic f)
+                                   (some #{"--bare"} more) (sym/bare (symbolic f))
+                                   :else f))]
+               (if-let [o (opt "-o")] (spit-text o s) (print s))
+               (flush))
+      "print" (let [form (parse (slurp-text file))
+                    bs (if (= 'jvm/class (first form)) (assemble form) (full/encode form))]
+                (if-let [o (opt "-o")] (spit-bytes o bs) (throw (ex-info "repr-jvm print: -o OUT.class" {}))))
+      (do (binding [*out* *err*] (println "repr-jvm: read FILE.class [--symbolic|--bare] [-o OUT.ae] | print FILE.ae -o OUT.class"))
+          (System/exit 2)))))

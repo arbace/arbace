@@ -1,0 +1,328 @@
+#!/bin/bash
+# repr/jvm, the JVM class file's bridge (doc/jvm/SPEC.md; doc/classes/CLASSFILE-CROP-SURVEY.md §6, §9, JV0, JV1, "As built: JV0,
+# JV1"): a class file as JVM forms and back, arbace.repr.jvm on the tools' host (evaluated from the checkout: a crop's namespace,
+# bin/lib/version.bash's arbace_crop_paths). No JVM and no javap runs in a check: every judge is the input's own (the forms printed
+# back byte for byte, their .ae text read back to the same forms). The JDK is the oracle tier's, by hand.
+#
+#   bin/repr-jvm read FILE.class [--symbolic|--bare] [-o OUT.ae]
+#                                                   the class file's :full forms as .ae text (doc/jvm/SPEC.md §5); --symbolic its
+#                                                   symbolic forms with the producer's choices (§7), --bare without them
+#   bin/repr-jvm print FILE.ae -o OUT.class         the forms printed back to a class file (symbolic forms assembled)
+#   bin/repr-jvm unit                               repr/jvm's own tests (test/jvm/unit.ae): forms by hand for what the corpora
+#                                                   may not hold, decoded again, read back, and the fallbacks to bytes; seconds
+#   bin/repr-jvm corpus list                        every corpus of test/jvm/corpora.edn: its kind, its count recorded and on this
+#                                                   host, where it is, its pin's state (a cheap check: pin files, digests not
+#                                                   recomputed for the platform); "absent" when not on this host, with its maker
+#   bin/repr-jvm corpus check [CORPUS...]           each corpus against its pin or digest (the platform's 68 module hashes
+#                                                   against jdk/javac/platform.sha256, a jar's SHA-256, a made corpus's files)
+#   bin/repr-jvm corpus make bytecode-check|java-jls   the corpora repr/jvm makes: bytecode-check's 24 class files from
+#                                                   committed sources (JVS12: javac on Arbace, jdk26u's verifier tests' bytes read
+#                                                   in place under $JDK (default /root/jdk26u), J's committed JVM forms;
+#                                                   test/jvm/bytecode.ae) into test/bytecode/classes, where bin/bytecode-check reads
+#                                                   them, checked against test/jvm/bytecode-classes.sha256; java-jls, test/java/jls's
+#                                                   programs by javac on Arbace with bin/java-check's classes options, into
+#                                                   .tmp/repr-jvm/corpora/java-jls, kept by key (the sources, the options, the
+#                                                   tool's key). javac on Arbace: bin/repr-java javac (REPR_JAVA_EXE)
+#   bin/repr-jvm corpus lists [CORPUS...]           each corpus's list, CORPUS/PATH<tab>SOURCE a line, into .tmp/repr-jvm/lists
+#   bin/repr-jvm roundtrip [--record] [--jobs N] [CORPUS...]
+#                                                   each class file of each corpus (default: every corpus on this host) read into
+#                                                   its :full forms, printed back byte for byte, its .ae text read back to the same
+#                                                   forms (test/jvm/roundtrip.ae; N processes, default 4, each a shard of every
+#                                                   corpus); judged by test/jvm/judge.ae against test/jvm/roundtrip-results.edn
+#                                                   (--record rewrites the run's corpora's entries), every non-pass in a class of
+#                                                   test/jvm/divergences-read.edn, the negative controls failing (the first 5 files
+#                                                   of each corpus: printed against the next file's bytes, and with one operand
+#                                                   changed against their own); the attributes' cover printed (WORK/attributes.tsv).
+#                                                   WORK .tmp/repr-jvm/rt
+#   bin/repr-jvm symbolic [--record] [--jobs N] [CORPUS...]
+#                                                   the symbolic layer (JV2; doc/jvm/SPEC.md §7): each class file read into its
+#                                                   symbolic forms with the producer's choices kept, assembled back byte for byte,
+#                                                   its .ae text read back, then assembled with every choice set aside (the
+#                                                   assembler's emulation of javac) and read again to the same forms (the same code
+#                                                   and debug data); byte identity of that bare print counted, with the causes where
+#                                                   it is not (test/jvm/symbolic.ae); judged by test/jvm/levels.ae against
+#                                                   test/jvm/symbolic-results.edn, classes test/jvm/divergences-symbolic.edn, the
+#                                                   negative controls (another file's bytes and code, a reference changed) failing.
+#                                                   WORK .tmp/repr-jvm/symbolic
+#   bin/repr-jvm classfile-check [--record] [--jobs N] [CORPUS...]
+#                                                   repr/jvm's read against java.lang.classfile's ClassModel on the tools' host, an
+#                                                   N-version check (test/jvm/classfile.ae: the pool, the members, the code, the
+#                                                   frames and a dozen attributes, as one view); against
+#                                                   test/jvm/classfile-results.edn, classes test/jvm/divergences-classfile.edn, its
+#                                                   controls (another file's model, an instruction changed) failing.
+#                                                   WORK .tmp/repr-jvm/classfile
+#   bin/repr-jvm check FILE.class [--link] [--name NAME]
+#                                                   the class file's format checks (doc/jvm/SPEC.md §8, arbace.repr.jvm.checks):
+#                                                   ok, or the first check that fails, its error and HotSpot's message; --link
+#                                                   also the verifier's checks before its type checking; NAME the class asked for
+#   bin/repr-jvm checks [--record]                  the format checks judged (test/jvm/checks.ae): the table's texts found in the
+#                                                   loader's sources and HotSpot's classFileParser.cpp ($JDK, when there), the
+#                                                   JVMS-stated mutants of bytecode-check's 24 class files (arbace.repr.jvm.mutants)
+#                                                   by the verdicts the JVMS states (own), bytecode-check's 900 mutants by HotSpot's
+#                                                   recorded verdicts (test/bytecode/expected.edn: 0.5 a case), by class, against
+#                                                   test/jvm/checks-results.edn, the non-passes in test/jvm/divergences-checks.edn's
+#                                                   classes, the negative controls failing; about a minute, under 1 GB. Makes
+#                                                   test/bytecode/classes first when absent (corpus make bytecode-check)
+#   bin/repr-jvm checks --corpora [--record] [--jobs N] [CORPUS...]
+#                                                   every class file of the corpora (default: every corpus on this host) checked at
+#                                                   :link (test/jvm/checks_corpus.ae), each well-formed, a module descriptor
+#                                                   NoClassDefFoundError (ACC_MODULE), against test/jvm/checks-corpora.edn. WORK
+#                                                   .tmp/repr-jvm/checks
+#   bin/repr-jvm checks-oracle [--record]           by hand, the oracle tier's (never a check): the own mutants and the bases run
+#                                                   on jdk26u's JDK ($JDK's build image; test/jvm/HotSpotFormat.java, -Xverify:all),
+#                                                   HotSpot's verdicts against the JVMS's and its messages against the checker's
+#                                                   (test/jvm/checks_oracle.ae); --record writes test/jvm/checks-oracle.edn
+#
+# Memory: each process under GOMEMLIMIT (default 1500MiB; peak about 0.85 GB), GOMAXPROCS 2.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+export GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}
+main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)
+case $root in */.tmp/gate-clean/*) main=${root%%/.tmp/gate-clean/*} ;; esac
+corpora=$root/test/jvm/corpora.edn
+work=$root/.tmp/repr-jvm
+jdk=${JDK:-/root/jdk26u}
+fail() { echo "repr-jvm: $*" >&2; exit 1; }
+
+# corpora: ID KIND ARG DIGEST-OR-PIN COUNT, a line a corpus
+corpora_tsv() {
+  arbace_tool -e "(doseq [c (:corpora (read-string (slurp \"$corpora\")))]
+    (println (name (:id c)) (name (:kind c)) (or (:corpus c) (:jar c) \"-\") (or (:digest c) (:pin c) \"-\") (or (:count c) (:tests c) \"-\")))"
+}
+
+gate_exes() { (. "$root/bin/lib/gate-cache.bash" && arbace_gate_exes "$root"); }
+platform_dir() { echo "$(gate_exes)/platform-$(sha256sum < "$root/jdk/javac/platform.sha256" | cut -c1-20)"; }
+javac_classes() { echo "${REPR_JVM_JAVAC_CLASSES:-$main/.tmp/javac-vendor/classes}/$1/arbace"; }
+jar_path() { # NAME: the checkout's .tmp/oracle-frozen/NAME, else the main checkout's
+  local f
+  for f in "$root/.tmp/oracle-frozen/$1" "$main/.tmp/oracle-frozen/$1"; do [ -f "$f" ] && { echo "$f"; return 0; }; done
+  return 1
+}
+made_dir() { case $1 in bytecode-check) echo "$root/test/bytecode/classes" ;; *) echo "$work/corpora/$1" ;; esac; }
+# classes_sha DIR: the SHA-256 of the sha256sum listing of DIR's class files (bin/java-check's)
+classes_sha() { (cd "$1" && find . -name '*.class' | LC_ALL=C sort | xargs -r -d '\n' sha256sum) | sha256sum | cut -c1-64; }
+module_hash() { (cd "$1" && find -L . -type f ! -name '_the.*' | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64); }
+
+# where ID KIND ARG: the corpus's directory or jar, or nothing (status 1) when absent
+where() {
+  local d
+  case $2 in
+    platform) d=$(platform_dir); [ -f "$d/ok" ] && echo "$d/modules" ;;
+    javac-classes) d=$(javac_classes "$3"); [ -d "$d" ] && echo "$d" ;;
+    jar) jar_path "$3" ;;
+    made) d=$(made_dir "$1"); [ -d "$d" ] && [ -n "$(ls -A "$d" 2>&1)" ] && echo "$d" ;;
+    *) return 1 ;;
+  esac
+}
+
+# list ID KIND ARG: CORPUS/PATH<tab>SOURCE, sorted
+list() {
+  local w
+  w=$(where "$1" "$2" "$3") || return 1
+  case $2 in
+    jar) unzip -Z1 "$w" | grep '\.class$' | LC_ALL=C sort | awk -v j="$w" -v c="$1" '{ print c "/" $0 "\t" j "!" $0 }' ;;
+    *) (cd "$w" && find -L . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) | awk -v d="$w" -v c="$1" '{ print c "/" $0 "\t" d "/" $0 }' ;;
+  esac
+}
+
+# state ID KIND ARG PIN [deep]: the pin's state
+state() {
+  local w d st m want h
+  w=$(where "$1" "$2" "$3") || { echo absent; return 0; }
+  case $2 in
+    platform) d=${w%/modules}
+      cmp -s "$d/pin.committed" "$root/$4" || { echo "not the pin (pin.committed)"; return 0; }
+      if [ "${5:-}" = deep ]; then
+        st=0
+        while read -r want m; do
+          h=$(module_hash "$w/$m"); [ "$h" = "$want" ] || { echo "module $m: $h, pinned $want" >&2; st=1; }
+        done < <(grep -E '^[0-9a-f]{64}  [^/]+$' "$root/$4")
+        [ $st = 0 ] && echo "pinned (68 module hashes)" || echo "not the pin"
+      else echo "pinned (pin.committed)"; fi ;;
+    javac-classes|made)
+      if [ "$4" = - ]; then echo "no digest"
+      elif [ "${4#test/}" != "$4" ]; then (cd "$w" && out=$(sha256sum --quiet -c "$root/$4" 2>&1)) && echo "pinned ($4)" || echo "not the pin ($4)"
+      elif [ "$(classes_sha "$w")" = "$4" ]; then echo "the digest"; else echo "not the digest"; fi ;;
+    jar) want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $3\$/\1/p" "$root/$4")
+      [ "$(sha256sum < "$w" | cut -c1-64)" = "$want" ] && echo "pinned" || echo "not the pin" ;;
+  esac
+}
+
+count_of() { list "$1" "$2" "$3" | wc -l; }
+
+corpus_list() {
+  local id kind arg pin n w c
+  printf '%-22s %-14s %8s %8s  %-28s %s\n' corpus kind recorded here state where
+  while read -r id kind arg pin n; do
+    if [ "$kind" = deferred ]; then
+      printf '%-22s %-14s %8s %8s  %-28s %s\n' "$id" "$kind" "$n tests" - "not made" "$(arbace_tool -e "(println (:why (first (filter #(= :$id (:id %)) (:corpora (read-string (slurp \"$corpora\")))))))")"
+      continue
+    fi
+    if w=$(where "$id" "$kind" "$arg"); then c=$(count_of "$id" "$kind" "$arg"); else w="(absent: $(arbace_tool -e "(println (:made-by (first (filter #(= :$id (:id %)) (:corpora (read-string (slurp \"$corpora\")))))))"))"; c=-; fi
+    printf '%-22s %-14s %8s %8s  %-28s %s\n' "$id" "$kind" "$n" "$c" "$(state "$id" "$kind" "$arg" "$pin")" "$(w=${w#$root/}; echo "${w#$main/}")"
+  done < <(corpora_tsv)
+}
+
+corpus_check() {
+  local id kind arg pin n s st=0
+  while read -r id kind arg pin n; do
+    [ $# = 0 ] || printf '%s\n' "$@" | grep -qx "$id" || continue
+    [ "$kind" = deferred ] && continue
+    s=$(state "$id" "$kind" "$arg" "$pin" deep)
+    case $s in pinned*|"the digest") echo "repr-jvm corpus check: $id: $s, $(count_of "$id" "$kind" "$arg") class files" ;;
+      absent) echo "repr-jvm corpus check: $id: absent" ;;
+      *) echo "repr-jvm corpus check: $id: $s" >&2; st=1 ;; esac
+  done < <(corpora_tsv)
+  return $st
+}
+
+javac_arbace() { "$root/bin/repr-java" javac "$@"; }
+
+make_bytecode() {
+  local d=$root/test/bytecode/classes w=$work/make/bytecode-check
+  rm -rf "$w"; mkdir -p "$w/classes" "$w/plain"
+  javac_arbace -d "$w/classes" test/bytecode/java/Hello.java test/bytecode/java/T2.java > "$w/javac.log" 2>&1 || { cat "$w/javac.log" >&2; fail "javac on Arbace: Hello, T2"; }
+  javac_arbace -d "$w/plain" test/bytecode/java/Plain.java >> "$w/javac.log" 2>&1 || { cat "$w/javac.log" >&2; fail "javac on Arbace: Plain"; }
+  arbace_tool test/jvm/bytecode.ae "$w/classes" "$w/plain" "$jdk" || fail "test/jvm/bytecode.ae"
+  (cd "$w/classes" && sha256sum --quiet -c "$root/test/jvm/bytecode-classes.sha256") || fail "bytecode-check's class files are not test/jvm/bytecode-classes.sha256's"
+  [ "$(ls "$w/classes" | wc -l)" = "$(wc -l < "$root/test/jvm/bytecode-classes.sha256")" ] || fail "bytecode-check's class files are not test/jvm/bytecode-classes.sha256's set"
+  rm -rf "$d"; mkdir -p "$d"; cp "$w/classes"/*.class "$d/"
+  echo "repr-jvm corpus make: bytecode-check: $(ls "$d" | wc -l) class files in ${d#$root/}, test/jvm/bytecode-classes.sha256's"
+}
+
+jls_opts=(-g:none -nowarn -XDsuppressNotes -proc:none -implicit:none)
+make_jls() {
+  local d=$work/corpora/java-jls key f n
+  . "$root/bin/lib/host.bash"
+  local exe=${REPR_JAVA_EXE:-$root/target/arbace-go/$(arbace_host_arch)/arbace-javac}
+  key=$( { echo "${jls_opts[*]}"; { [ -f "$exe.key" ] && cat "$exe.key"; } || echo "no key: $exe"; (cd "$root" && sha256sum test/java/jls/*.java); } | sha256sum | cut -c1-64)
+  if [ -f "$d.key" ] && [ "$(cat "$d.key")" = "$key" ] && [ -d "$d" ]; then echo "repr-jvm corpus make: java-jls kept (key ${key:0:16})"; return 0; fi
+  rm -rf "$d" "$d.key"; mkdir -p "$d"
+  for f in "$root"/test/java/jls/*.java; do
+    n=$(basename "$f" .java)
+    (cd "$root/test/java/jls" && javac_arbace "${jls_opts[@]}" -d "$d/$n" "$n.java") > "$d.log" 2>&1 || { cat "$d.log" >&2; fail "javac on Arbace: test/java/jls/$n.java"; }
+  done
+  echo "$key" > "$d.key"
+  echo "repr-jvm corpus make: java-jls: $(find "$d" -name '*.class' | wc -l) class files, digest $(classes_sha "$d") (key ${key:0:16})"
+}
+
+# run_level LEVEL [--record] [--jobs N] [CORPUS...]: LEVEL roundtrip (test/jvm/roundtrip.ae, judge.ae), symbolic
+# (test/jvm/symbolic.ae) or classfile (test/jvm/classfile.ae), these two judged by test/jvm/levels.ae
+run_level() {
+  local level=$1; shift
+  local record= jobs=4 ids=() id kind arg pin n w=$work/$level i st=0 script
+  case $level in roundtrip) w=$work/rt; script=test/jvm/roundtrip.ae ;; symbolic) script=test/jvm/symbolic.ae ;; classfile) script=test/jvm/classfile.ae ;; esac
+  while [ $# -gt 0 ]; do
+    case $1 in --record) record=--record; shift ;; --jobs) jobs=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
+  done
+  rm -rf "$w"; mkdir -p "$w"
+  : > "$w/all.list"
+  local run=()
+  while read -r id kind arg pin n; do
+    [ "$kind" = deferred ] && continue
+    if [ ${#ids[@]} -gt 0 ]; then printf '%s\n' "${ids[@]}" | grep -qx "$id" || continue; fi
+    if ! where_out=$(where "$id" "$kind" "$arg"); then
+      [ ${#ids[@]} -gt 0 ] && fail "$id is not on this host ($(state "$id" "$kind" "$arg" "$pin"))"
+      echo "repr-jvm $level: $id absent, left"; continue
+    fi
+    case $(state "$id" "$kind" "$arg" "$pin") in pinned*|"the digest") ;; *) fail "$id is not its pin or digest (bin/repr-jvm corpus check $id)" ;; esac
+    list "$id" "$kind" "$arg" > "$w/$id.list"
+    cat "$w/$id.list" >> "$w/all.list"
+    head -5 "$w/$id.list" >> "$w/controls.list"
+    run+=("$id")
+  done < <(corpora_tsv)
+  [ ${#run[@]} -gt 0 ] || fail "no corpus to run"
+  split -n "r/$jobs" -d "$w/all.list" "$w/shard."
+  local t0=$SECONDS pids=()
+  for i in "$w"/shard.*; do
+    [ -s "$i" ] || continue
+    arbace_tool $script "$i" "$i.out" > "$i.log" 2>&1 & pids+=($!)
+  done
+  arbace_tool $script control "$w/controls.list" "$w/controls.tsv" > "$w/controls.log" 2>&1 & pids+=($!)
+  for i in "${pids[@]}"; do wait "$i" || st=1; done
+  [ $st = 0 ] || { tail -5 "$w"/shard.*.log "$w/controls.log" >&2; fail "a shard failed (logs in ${w#$root/})"; }
+  cat "$w"/shard.*.out | LC_ALL=C sort > "$w/results.tsv"
+  echo "repr-jvm $level: $(wc -l < "$w/results.tsv") class files in $((SECONDS - t0)) s, $jobs processes"
+  case $level in
+    roundtrip) arbace_tool test/jvm/judge.ae "$w/results.tsv" "$w/controls.tsv" "$root/test/jvm/roundtrip-results.edn" \
+                 "$root/test/jvm/divergences-read.edn" "$w/attributes.tsv" $record "${run[@]}" ;;
+    *) arbace_tool test/jvm/levels.ae "$level" "$w/results.tsv" "$w/controls.tsv" "$root/test/jvm/$level-results.edn" \
+         "$root/test/jvm/divergences-$level.edn" $record "${run[@]}" ;;
+  esac
+}
+
+checks_corpora() {
+  local record= jobs=4 ids=() id kind arg pin n w=$work/checks i st=0
+  while [ $# -gt 0 ]; do
+    case $1 in --record) record=--record; shift ;; --jobs) jobs=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
+  done
+  rm -rf "$w"; mkdir -p "$w"; : > "$w/all.list"
+  local run=()
+  while read -r id kind arg pin n; do
+    [ "$kind" = deferred ] && continue
+    if [ ${#ids[@]} -gt 0 ]; then printf '%s\n' "${ids[@]}" | grep -qx "$id" || continue; fi
+    if ! where "$id" "$kind" "$arg" > "$w/where.out"; then
+      [ ${#ids[@]} -gt 0 ] && fail "$id is not on this host"
+      echo "repr-jvm checks: $id absent, left"; continue
+    fi
+    list "$id" "$kind" "$arg" >> "$w/all.list"
+    run+=("$id")
+  done < <(corpora_tsv)
+  [ ${#run[@]} -gt 0 ] || fail "no corpus to run"
+  split -n "r/$jobs" -d "$w/all.list" "$w/shard."
+  local t0=$SECONDS pids=()
+  for i in "$w"/shard.*; do
+    [ -s "$i" ] || continue
+    arbace_tool test/jvm/checks_corpus.ae "$i" "$i.out" > "$i.log" 2>&1 & pids+=($!)
+  done
+  for i in "${pids[@]}"; do wait "$i" || st=1; done
+  [ $st = 0 ] || { tail -5 "$w"/shard.*.log >&2; fail "a shard failed (logs in ${w#$root/})"; }
+  cat "$w"/shard.*.out | LC_ALL=C sort > "$w/rows.tsv"
+  echo "repr-jvm checks: $(wc -l < "$w/rows.tsv") class files in $((SECONDS - t0)) s, $jobs processes"
+  arbace_tool test/jvm/checks_corpus.ae judge "$w/rows.tsv" "$root/test/jvm/checks-corpora.edn" "$root/test/jvm/divergences-checks.edn" \
+    $record "${run[@]}"
+}
+
+checks_oracle() {
+  local w=$work/checks-oracle j=$jdk/build/linux-x86_64-server-release/images/jdk/bin out=
+  [ "${1:-}" = --record ] && out=$root/test/jvm/checks-oracle.edn
+  [ -x "$j/java" ] || fail "no JDK at $j"
+  [ -d test/bytecode/classes ] || make_bytecode
+  rm -rf "$w"; mkdir -p "$w/cls" "$w/own/_base"
+  arbace_tool test/jvm/checks.ae --write "$w/own" > "$w/write.log" 2>&1 || true
+  [ -f "$w/own/names.tsv" ] || { cat "$w/write.log" >&2; fail "the mutants were not written"; }
+  for i in test/bytecode/classes/*.class; do cp "$i" "$w/own/_base/"; done
+  "$j/javac" -J-Xmx512m -d "$w/cls" test/jvm/HotSpotFormat.java
+  "$j/java" -Xmx512m -Xverify:all -cp "$w/cls" HotSpotFormat "$w/own" test/bytecode/classes "$w/own/names.tsv" > "$w/hotspot.tsv" 2> "$w/hotspot.err"
+  arbace_tool test/jvm/checks_oracle.ae "$w/own" "$w/hotspot.tsv" ${out:+--record "$out"}
+}
+
+case ${1:-} in
+  read|print) arbace_tool -m arbace.repr.jvm "$@" ;;
+  check) shift; arbace_tool -m arbace.repr.jvm.checks "$@" ;;
+  checks) shift
+    if [ "${1:-}" = --corpora ]; then shift; checks_corpora "$@"
+    else [ -d test/bytecode/classes ] || make_bytecode; arbace_tool test/jvm/checks.ae "$@"; fi ;;
+  checks-oracle) shift; checks_oracle "$@" ;;
+  unit) arbace_tool test/jvm/unit.ae ;;
+  corpus)
+    case ${2:-} in
+      list) corpus_list ;;
+      check) shift 2; corpus_check "$@" ;;
+      make) case ${3:-} in bytecode-check) make_bytecode ;; java-jls) make_jls ;; *) fail "corpus make bytecode-check|java-jls" ;; esac ;;
+      lists) shift 2; mkdir -p "$work/lists"
+        while read -r id kind arg pin n; do
+          [ "$kind" = deferred ] && continue
+          if [ $# -gt 0 ]; then printf '%s\n' "$@" | grep -qx "$id" || continue; fi
+          if list "$id" "$kind" "$arg" > "$work/lists/$id.list"; then echo "$work/lists/$id.list: $(wc -l < "$work/lists/$id.list")"
+          else rm -f "$work/lists/$id.list"; echo "repr-jvm corpus lists: $id absent"; fi
+        done < <(corpora_tsv) ;;
+      *) fail "corpus list|check|make|lists" ;;
+    esac ;;
+  roundtrip) shift; run_level roundtrip "$@" ;;
+  symbolic) shift; run_level symbolic "$@" ;;
+  classfile-check) shift; run_level classfile "$@" ;;
+  *) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
+esac

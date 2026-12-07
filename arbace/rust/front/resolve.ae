@@ -189,10 +189,17 @@
 (def crate-deps
   "RIND9 (a): the library's crates a crate being built depends on, whose macros' `$crate` names them (core's own build none:
   every macro it expands is core's, whatever crate std-names lists it under)"
-  {"alloc" #{"core"} "std" #{"core" "alloc" "libc" "hashbrown" "unwind"}
+  ;; queue 600: std's backtrace dependencies (its Cargo.toml's addr2line, miniz_oxide, object, rustc-demangle at the
+  ;; `backtrace` feature: backtrace_rs' `use addr2line::gimli`), in the extern prelude when their names are loaded
+  ;; (DEPS_BACKTRACE; std-module-res drops one absent)
+  {"alloc" #{"core"} "std" #{"core" "alloc" "libc" "hashbrown" "unwind" "addr2line" "miniz_oxide" "object" "rustc_demangle"}
    ;; queue 400: std's vendored dependencies (library/vendor) built natively before std (alloc-check's deps pass); queue 542:
    ;; unwind (library/unwind, its `uw::_Unwind_*` foreign functions)
    "libc" #{"core"} "hashbrown" #{"core" "alloc"} "unwind" #{"core" "libc"}
+   ;; queue 600 (slice 23): panic_abort (library/panic_abort, no_std: core alone)
+   "panic_abort" #{"core"}
+   ;; queue 600 (Decision 600-11 (b)): panic_unwind (library/panic_unwind, no_std: Box, the unwinder's uw::, libc)
+   "panic_unwind" #{"core" "alloc" "unwind" "libc"}
    ;; queue 561 (C6 L3): std's backtrace crates, their Cargo.toml's dependencies at std's features (rustc-dep-of-std):
    ;; miniz_oxide's `adler2::Adler32`, object's memchr, addr2line's gimli
    "adler2" #{"core"} "memchr" #{"core"} "rustc_demangle" #{"core"} "miniz_oxide" #{"core" "alloc" "adler2"}
@@ -352,7 +359,8 @@
                        nil)))
       Use (let [tree (second k)]
             (if (some #(= "prelude_import" (some-> % (fv :kind) second (fv :item) (fv :path) segs first seg-name)) (fv item :attrs))
-              (reset! *prelude* (std-module-res (str/join "::" (map seg-name (segs (fv tree :prefix))))))
+              ;; (queue 600 H5: a 2015 crate's `use {{root}}::std::prelude::rust_2015::*`, the path from its crate)
+              (reset! *prelude* (std-module-res (str/join "::" (remove #{"{{root}}"} (map seg-name (segs (fv tree :prefix)))))))
               (collect-use m tree [])))
       nil)))
 
@@ -371,7 +379,12 @@
   the std prelude, builtin types"
   [ns nm ctxt]
   (or (some (fn [rib]
-              (cond (and (= ns :value) (:locals rib)) (get (:locals rib) [nm ctxt])
+              (cond (and (= ns :value) (:locals rib))
+                    ;; queue 600c: an identifier of a macro a statement defined (expand's [:local-def MARK]) also sees the locals
+                    ;; of its definition's context (late.rs' MacroDefinition rib removing the mark), innermost first
+                    (or (get (:locals rib) [nm ctxt])
+                        (loop [c (get *mark-crates* [:local-def ctxt])]
+                          (when c (or (get (:locals rib) [nm c]) (recur (get *mark-crates* [:local-def c]))))))
                     (and (= ns :type) (:types rib)) (get (:types rib) nm)
                     (and (= ns :type) (= nm "Self") (:self-type rib)) (:self-type rib)
                     (and (= ns :value) (= nm "Self") (:self-ctor rib)) (:self-ctor rib)
@@ -494,6 +507,10 @@
         res (if (and (nil? res) (= ns :value) (== 1 (count ss)))
               nil res)]
     (walk-seg-args path)
+    (when (and (nil? res) (System/getenv "RESOLVE_TRACE"))
+      (binding [*out* *err*]
+        (println "resolve: unresolved" (pr-str (map seg-name ss)) (pr-str (fv path :span)) (pr-str (some-> (first ss) (fv :ident) id-ctxt))
+                 "ribs" (pr-str (for [r *ribs*] (cond (:locals r) (vec (keys (:locals r))) (:module r) :module :else (vec (keys r))))))))
     (cond
       (nil? res) (emit! (fv path :span) {:t :err})
       (== resolved (count ss)) (emit! (fv path :span) res)
@@ -531,6 +548,12 @@
       Path (do (when-let [q (some-val (second k))] (walk-ty (fv q :ty)))
                (report-path (nth k 2) :type))
       ImplicitSelf (emit! (fv t :span) (lexical :type "Self" 0))
+      ;; queue 600 (rust-host-1203b): a fn pointer type's parameter names bind nothing (late.rs's TyKind::FnPtr resolves
+      ;; the signature's types alone, resolve_fn_signature): `fn(s: S)` in a parameter's type is not a local `s` of the
+      ;; function (abi-sysv64-arg-passing.rs's indirect_call)
+      FnPtr (let [d (fv (second k) :decl)]
+              (doseq [prm (fv d :inputs)] (walk-ty (fv prm :ty)))
+              (walk (fv d :output)))
       (walk k))))
 
 (defn- bound-trait [b]
@@ -642,8 +665,12 @@
               (doseq [a arms]
                 (let [rib (pat-bindings (fv a :pat))]
                   (with-rib rib
-                    (when-let [g (some-val (fv a :guard))] (walk (fv g :cond)))
-                    (when-let [b (some-val (fv a :body))] (walk-expr b))))))
+                    ;; (queue 600c: an if-let guard's bindings are the arm body's too, as an if's condition's: dec2flt's
+                    ;; `None if let Some(value) = parse_inf_nan(..) => return Ok(value)`)
+                    (let [g (some-val (fv a :guard))
+                          grib (if g (walk-cond (if (= 'Guard (head g)) (fv g :cond) g)) {:locals {}})]
+                      (with-rib grib
+                        (when-let [b (some-val (fv a :body))] (walk-expr b))))))))
       Closure (let [c (second k)
                     d (fv c :fn_decl)
                     rib (binding [*bindings* (atom {})]

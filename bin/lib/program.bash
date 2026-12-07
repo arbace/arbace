@@ -176,6 +176,17 @@ program_j2g() {
   (cd "$root" && J2G_GO_EXE=$exe REPR_GO_EXE=$exe ${program_heavy:-} bin/j2g --program "$@" --out "$out") > "$log" 2>&1
 }
 
+# program_dwarf_flags: bin/arbace-go --build-program's go flags beside program_build_go's (the user's decision of
+# 2026-12-02: DWARF off in program builds only; J2G-SPEC §4.2, "As built: the program's packages"): no DWARF for the
+# packages j2g makes for the program (jrt, lang, a split program's arbace/jp and arbace/jpdyn...), a quarter of their
+# objects (Go's object format keeps block offsets as uint32: no object may reach 4 GiB). The link drops DWARF anyway
+# (-s -w). Only those packages: their Go is the program's own (its world), compiled for it whatever the flags, while
+# std, goi's, pyi's, ci's and the compiled namespaces' packages are the gate build's and keep hitting Go's cache
+# (gcflags are in the action ID). bin/java-check's and bin/clojure-tests' program builds keep DWARF (their builds
+# unchanged)
+program_dwarf_flags=(--go-flag "-gcflags=arbace/jrt=-dwarf=false" --go-flag "-gcflags=arbace/lang=-dwarf=false"
+                     --go-flag "-gcflags=arbace/jp...=-dwarf=false")
+
 # program_build_go EXE ARCH WORK OUT LOG PROG [ARG...]: bin/build-go of j2g's program PROG (its out/prog)
 # into the executable OUT, for ARCH, in the work module WORK, output in LOG: the flags every
 # program build shares (the lines layout, repr/go's print cache, the overlay, x509roots), ARG... (a

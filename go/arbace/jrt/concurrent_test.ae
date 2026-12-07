@@ -58,6 +58,10 @@
 (go/method ApplyAsInt_I_I__I ^int32 [^{:tag (* testOps)} o ^int32 v ^int32 x] (.Add (.-calls o) 1) (+ v x))
 (go/method ApplyAsLong_J__J ^int64 [^{:tag (* testOps)} o ^int64 v] (.Add (.-calls o) 1) (* v 2))
 (go/method ApplyAsLong_J_J__J ^int64 [^{:tag (* testOps)} o ^int64 v ^int64 x] (.Add (.-calls o) 1) (+ v x))
+(go/method Apply_O__O ^any [^{:tag (* testOps)} o ^any v] (.Add (.-calls o) 1) (Str (+ (.String (StrOfObj v)) "!")))
+(go/method Apply_O_O__O ^any [^{:tag (* testOps)} o ^any v ^any x] (.Add (.-calls o) 1) (Str (+ (.String (StrOfObj v)) (.String (StrOfObj x)))))
+(go/method Is_UnaryOperator [^{:tag (* testOps)} o])
+(go/method Is_BinaryOperator [^{:tag (* testOps)} o])
 (go/method Is_IntUnaryOperator [^{:tag (* testOps)} o])
 (go/method Is_IntBinaryOperator [^{:tag (* testOps)} o])
 (go/method Is_LongUnaryOperator [^{:tag (* testOps)} o])
@@ -94,6 +98,24 @@ accumulateAndGet (jdk26u's results: the previous or the next value), under conte
                       (.AccumulateAndGet_J_LongBinaryOperator__J cl 2 ops))))
       (when (or (!= (.Get__I ci) 16000) (!= (.Get__J cl) 32000) (< (.Load (.-calls ops)) 32000))
         (.Errorf t "contended accumulations: %d %d (%d calls)" (.Get__I ci) (.Get__J cl) (.Load (.-calls ops)))))
+    ;; G4: AtomicReference's family (commons-lang3's ClassUtils$1 calls getAndUpdate): the previous or the next value
+    (.Store (.-calls ops) 0)
+    (let [r (AtomicReference_New_O (Str "a"))]
+      (when (or (!= (.String (StrOfObj (.GetAndUpdate_UnaryOperator__O r ops))) "a") (!= (.String (StrOfObj (.Get__O r))) "a!")
+                (!= (.String (StrOfObj (.UpdateAndGet_UnaryOperator__O r ops))) "a!!")
+                (!= (.String (StrOfObj (.GetAndAccumulate_O_BinaryOperator__O r (Str "x") ops))) "a!!") (!= (.String (StrOfObj (.Get__O r))) "a!!x")
+                (!= (.String (StrOfObj (.AccumulateAndGet_O_BinaryOperator__O r (Str "y") ops))) "a!!xy"))
+        (.Errorf t "AtomicReference's updates: %s" (.String (StrOfObj (.Get__O r)))))
+      (when (or (not (testNPE (fn [] (.GetAndUpdate_UnaryOperator__O r nil))))
+                (not (testNPE (fn [] (.AccumulateAndGet_O_BinaryOperator__O r (Str "z") nil)))))
+        (.Error t "AtomicReference: a null function: no NullPointerException"))
+      (.Store (.-calls ops) 0)
+      (let [cr (AtomicReference_New_O (Str ""))]
+        (parallel 8 (fn [^int k]
+                      (for [i 0] (< i 500) (inc! i)
+                        (.GetAndAccumulate_O_BinaryOperator__O cr (Str "-") ops))))
+        (when (or (!= (len (.String (StrOfObj (.Get__O cr)))) 4000) (< (.Load (.-calls ops)) 4000))
+          (.Errorf t "contended AtomicReference accumulations: %d (%d calls)" (len (.String (StrOfObj (.Get__O cr)))) (.Load (.-calls ops))))))
     (when (or (not (testNPE (fn [] (.GetAndUpdate_LongUnaryOperator__J al nil))))
               (not (testNPE (fn [] (.AccumulateAndGet_I_IntBinaryOperator__I ai 1 nil)))))
       (.Error t "a null function: no NullPointerException"))))
@@ -795,4 +817,75 @@ cancelled; schedule after shutdown is rejected; a Callable's result.\n"
       (.Errorf t "periodic runs %d" (.Load n)))
     (when (!= (.String (assert (* String) (.Get__O c))) "v")
       (.Error t "callable's result"))
+    (.Close__V p)))
+
+;; a struct as j2g writes a class of the Java forms extending ReentrantReadWriteLock (jrt-gaps-1202: Ghidra's ghidra.util.Lock)
+(go/type subReadWriteLock (struct ReentrantReadWriteLock ^string name))
+
+(go/func TestSubclassedReadWriteLock
+  "TestSubclassedReadWriteLock: a struct embedding ReentrantReadWriteLock, built by its Ctor (Ctor_Z) as a subclass's
+super() calls it, locks as ReentrantReadWriteLock_New's; getOwner is the write lock's holder, null when it is free or
+only read-locked.\n"
+  [^{:tag (* testing/T)} t]
+  (let [s (addr (lit subReadWriteLock :name "sub"))]
+    (.Ctor (.-ReentrantReadWriteLock s) s)
+    (let [w (.WriteLock__ReentrantReadWriteLock_WriteLock s)
+          r (.ReadLock__ReentrantReadWriteLock_ReadLock s)]
+      (when (!= (.GetOwner__Thread s) nil)
+        (.Error t "the owner of a free lock"))
+      (.Lock__V w)
+      (when (or (!= (.GetOwner__Thread s) (Thread_CurrentThread__Thread)) (not (.IsWriteLockedByCurrentThread__Z s)))
+        (.Error t "the write lock's owner"))
+      (let [^Thread_I seen nil]
+        (.Join__V (Go "o" (fn [] (set! seen (.GetOwner__Thread s)))))
+        (when (!= seen (Thread_CurrentThread__Thread))
+          (.Error t "the owner seen by another thread")))
+      (.Unlock__V w)
+      (.Lock__V r)
+      (when (!= (.GetOwner__Thread s) nil)
+        (.Error t "the owner while read-locked"))
+      (let [^bool got true]
+        (.Join__V (Go "w" (fn [] (set! got (.TryLock__Z (.WriteLock__ReentrantReadWriteLock_WriteLock s))))))
+        (when got
+          (.Error t "the write lock while a read lock is held")))
+      (.Unlock__V r)
+      (when (or (not (.TryLock__Z w)) (!= (.GetWriteHoldCount__I s) 1))
+        (.Error t "tryLock of the free write lock"))
+      (.Unlock__V w)))
+  (let [f (addr (lit subReadWriteLock))]
+    (.Ctor_Z (.-ReentrantReadWriteLock f) f true)
+    (when (or (not (.-fair (.-ReentrantReadWriteLock f))) (== (.ReadLock__ReentrantReadWriteLock_ReadLock f) nil))
+      (.Error t "Ctor_Z"))))
+
+(go/type countBlocker "countBlocker is a ManagedBlocker never releasable that counts the calls of its methods.\n"
+  (struct Object ^{:tag atomic/Int32} calls))
+(go/method Block__Z ^bool [^{:tag (* countBlocker)} b] (.Add (.-calls b) 1) false)
+(go/method IsReleasable__Z ^bool [^{:tag (* countBlocker)} b] (.Add (.-calls b) 1) false)
+(go/method Is_ForkJoinPool_ManagedBlocker [^{:tag (* countBlocker)} b])
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* countBlocker)} b] Object_class)
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* countBlocker)} b] (Object_toString b))
+(go/method Clone__O ^any [^{:tag (* countBlocker)} b] nil)
+
+(go/func TestHelpAsyncBlocker
+  "TestHelpAsyncBlocker: ForkJoinPool.helpAsyncBlocker (CompletableFuture's waitingGet and timedGet) returns at once
+without asking the blocker anything, from a thread outside the pool and from a worker of it, for a pool, the common
+pool, an executor that is no ForkJoinPool and none: jrt's pools keep no queue of tasks to help with, as the JDK's
+caller that has no queue.\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (addr (lit countBlocker))
+        p (ForkJoinPool_New_I 2)
+        done (CountDownLatch_New_I 1)]
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V p b)
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V (ForkJoinPool_CommonPool__ForkJoinPool) b)
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V nil b)
+    (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V p nil)
+    (.Execute_Runnable__V p (RunnableOf (fn []
+                                          (when (not (ForkJoinTask_InForkJoinPool__Z))
+                                            (.Error t "the task runs outside the pool"))
+                                          (ForkJoinPool_HelpAsyncBlocker_Executor_ForkJoinPool_ManagedBlocker__V p b)
+                                          (.CountDown__V done))))
+    (when (not (.Await_J_TimeUnit__Z done 5 TimeUnit_SECONDS))
+      (.Error t "helpAsyncBlocker in a worker did not return"))
+    (when (!= (.Load (.-calls b)) 0)
+      (.Errorf t "the blocker was asked %d times" (.Load (.-calls b))))
     (.Close__V p)))

@@ -108,7 +108,9 @@
     (case c
       \C (do (disamb p) {:segs [(ident p)] :generic false})
       \N (let [ns (nx p) inner (v0-path p) d (disamb p) n (ident p)]
-           (update inner :segs conj (case ns \C (str "{closure#" d "}") \S "{shim}" n)))
+           ;; queue 600c: a value's or type's disambiguator (slice_index_fail's second `do_panic`, `s_`) `do_panic#1`, as
+           ;; core-check's body-key and def-path-string write it
+           (update inner :segs conj (case ns \C (str "{closure#" d "}") \S "{shim}" (if (and (pos? d) (Character/isLowerCase ^char ns)) (str n "#" d) n))))
       \M (let [d (disamb p) inner (v0-path p) g (v0-type p)]
            (-> inner (update :segs conj (str "{impl#" d "}")) (update :generic #(or % g))))
       \X (let [d (disamb p) inner (v0-path p) g (v0-type p) g2 (:generic (v0-path p))]
@@ -146,6 +148,12 @@
 
 (defn- local-linkage? [^String pre] (boolean (some #{"private" "internal"} (str/split (str/trim pre) #"\s+"))))
 
+(defn- global-decl?
+  "queue 600 (slice 27a, the host's finding (a)): a global's line after `@NAME =` a declaration, its linkage external or
+  extern_weak before `global`/`constant` (`@G = external thread_local global T`), as LLVM's parser takes it, not a definition"
+  [^String rest]
+  (boolean (some #{"external" "extern_weak"} (take-while #(not (#{"global" "constant"} %)) (str/split (str/trim rest) #"\s+")))))
+
 (defn scan-unit
   "FILE's defines and globals {name {:fn? :local? :refs #{..} :lines N}} and its declares #{name}"
   [^String file]
@@ -164,7 +172,9 @@
                 (recur (assoc! defs nm {:fn? true :local? (local-linkage? pre) :refs (persistent! rs) :lines 0}) decls nil nil 0)
                 (recur (assoc! defs nm {:fn? true :local? (local-linkage? pre)}) decls nm rs 0)))
             (if-let [[_ nm rest] (re-find glb-re line)]
-              (recur (assoc! defs nm {:fn? false :local? (local-linkage? rest) :refs (set (map second (re-seq ref-re rest))) :lines 1}) decls nil nil 0)
+              (if (global-decl? rest)
+                (recur defs (conj! decls nm) nil nil 0)
+                (recur (assoc! defs nm {:fn? false :local? (local-linkage? rest) :refs (set (map second (re-seq ref-re rest))) :lines 1}) decls nil nil 0))
               (if-let [[_ nm] (re-find decl-re line)]
                 (recur defs (conj! decls nm) nil nil 0)
                 (recur defs decls nil nil 0)))))))))
@@ -177,9 +187,23 @@
               ^File f (sort-by #(.getName ^File %) (.listFiles cd)) :when (str/ends-with? (.getName f) ".ll")]
           [[(.getName cd) (.getName f)] (first (scan-unit (.getPath f)))])))
 
-(defn- global-index [units]
-  (persistent! (reduce (fn [m [u defs]] (reduce (fn [m [nm d]] (if (or (:local? d) (contains? m nm)) m (assoc! m nm u))) m defs))
-                       (transient {}) units)))
+(def linked-panic-runtime
+  "queue 600 (Decision 600-11 (b)): the panic runtime std's build links, by test/rust/runtime/std.edn's features (bootstrap's
+  default `panic-unwind`: panic_unwind; else panic_abort). Both define `__rustc::__rust_start_panic` and
+  `__rust_panic_cleanup`; the IR holds both crates' units"
+  (delay (let [f (File. "test/rust/runtime/std.edn")
+               fs (when (.exists f) (str (:features (read-string (slurp f)))))]
+           (if (or (nil? fs) (str/includes? fs "panic-unwind")) "panic_unwind" "panic_abort"))))
+
+(defn- global-index
+  "Each non-local symbol's defining unit, the first in order; a symbol the other panic runtime also defines is the linked
+  runtime's (queue 600, Decision 600-11 (b): panic_abort sorted first, and the closures took its __rust_start_panic where std
+  links panic_unwind's)"
+  [units]
+  (let [other (if (= "panic_unwind" @linked-panic-runtime) "panic_abort" "panic_unwind")
+        units (sort-by (fn [[[c _] _]] (if (= c other) 1 0)) units)]
+    (persistent! (reduce (fn [m [u defs]] (reduce (fn [m [nm d]] (if (or (:local? d) (contains? m nm)) m (assoc! m nm u))) m defs))
+                         (transient {}) units))))
 
 (defn program-roots
   "The symbols the program's IR FILES name but do not define (their declares and the globals they name)"
@@ -214,8 +238,32 @@
         :let [dec (decode nm)]]
     {:crate (first u) :unit (second u) :name nm :lines (:lines d) :kind (or (:kind dec) :undecoded) :path (:path dec)}))
 
+(def ^:private rustc-internal-defs
+  "queue 600 (slice 16): std's #[rustc_std_internal_symbol] functions (and #[panic_handler]'s rust_begin_unwind), whose symbols
+  v0 mangles under the crate `__rustc` (`__rustc::__rdl_alloc`), by their definitions in std's sources: library/std/src/alloc.rs'
+  __default_lib_allocator, panicking.rs' panic_handler (#[panic_handler]) and rust_panic, rt.rs' __rust_abort"
+  {"__rustc::__rdl_alloc" "std::alloc::__default_lib_allocator::__rdl_alloc"
+   "__rustc::__rdl_alloc_zeroed" "std::alloc::__default_lib_allocator::__rdl_alloc_zeroed"
+   "__rustc::__rdl_dealloc" "std::alloc::__default_lib_allocator::__rdl_dealloc"
+   "__rustc::__rdl_realloc" "std::alloc::__default_lib_allocator::__rdl_realloc"
+   "__rustc::rust_begin_unwind" "std::panicking::panic_handler"
+   "__rustc::rust_panic" "std::panicking::rust_panic"
+   "__rustc::__rust_abort" "std::rt::__rust_abort"
+   ;; (Decision 600-11 (b): std's two handlers panic_unwind calls, panicking.rs')
+   "__rustc::__rust_drop_panic" "std::panicking::__rust_drop_panic"
+   "__rustc::__rust_foreign_exception" "std::panicking::__rust_foreign_exception"
+   ;; (queue 600, slice 23: panic_abort's two, its crate's own items; Decision 600-11 (b): the linked runtime's, panic_unwind's
+   ;; under std's panic-unwind, as global-index resolves them)
+   "__rustc::__rust_start_panic" (str @linked-panic-runtime "::__rust_start_panic")
+   "__rustc::__rust_panic_cleanup" (str @linked-panic-runtime "::__rust_panic_cleanup")
+   ;; (queue 600g, slice 21g: #[alloc_error_handler]'s generated function, in its `const _`, expand's alloc-error-handler-items)
+   "__rustc::__rust_alloc_error_handler" "std::alloc::_::__rust_alloc_error_handler"
+   ;; (queue 600e, slice 31e: a weak lang item's function, its symbol the lang item's link name, not v0 (mono's weak-lang): std's
+   ;; `#[lang = "eh_personality"] unsafe extern "C" fn rust_eh_personality`, sys/personality/gcc.rs' branch for x86_64 Linux)
+   "rust_eh_personality" "std::sys::personality::gcc::rust_eh_personality"})
+
 (defn- def-of "A row's definition: its def path, a closure's its parent's" [{:keys [path]}]
-  (when path (str/replace path #"(::\{closure#\d+\})+$" "")))
+  (when path (let [d (str/replace path #"(::\{closure#\d+\})+$" "")] (get rustc-internal-defs d d))))
 
 (defn census-lines [rows]
   (let [by (group-by :crate rows)
@@ -245,7 +293,7 @@
     (let [rows (fn-rows units all)
           ;; the definitions the native front end builds (an instance's or copy's body is its definition's at arguments), by
           ;; the definition's own crate, not the crate whose unit holds the instance
-          defs (group-by #(first (str/split (str (def-of %)) #"::")) (filter :path (remove #(= :no-mangle (:kind %)) rows)))]
+          defs (group-by #(first (str/split (str (def-of %)) #"::")) (filter :path (remove #(and (= :no-mangle (:kind %)) (not (contains? rustc-internal-defs (:path %)))) rows)))]
       (println (format "lib-unit census: the %d programs' union: %d defines, %d globals" (count progs) (count rows) (- (count all) (count rows))))
       (doseq [l (census-lines rows)] (println l))
       (println "lib-unit census: the union's definitions by their own crate (items; the generic and #[inline] definitions of the copies and instances)")
@@ -349,10 +397,35 @@
         (vector? x) (mapv canon-fp x)
         :else x))
 
+(defn fold-const-loads
+  "Decision 600-8 (queue 600c, slice 34c): the define form F with each load of a constant global of CG ({SYMBOL [TYPE VALUE]},
+  inline's const-globals of our module) of the global's own type replaced by its initializer, as rustc_codegen_llvm's
+  load_operand does when the global is defined, with its initializer, in the function's own codegen unit (builder.rs'
+  const_llval: exp_u128's `DECIMAL_PAIRS[..]` in core's cgu.07); [form folded-symbols], the load instructions dropped"
+  [f cg]
+  (let [m (volatile! {})]
+    (letfn [(scan [x] (cond (and (seq? x) (= '= (first x)) (symbol? (second x)) (seq? (nth x 2 nil)) (= 'load (first (nth x 2))))
+                            (let [o (nth x 2) [_ ty [pty p]] (remove keyword? o)]
+                              (when (and (= 'ptr pty) (symbol? p) (not (some #{:volatile} o)))
+                                (when-let [[gty v] (get cg p)] (when (= gty ty) (vswap! m assoc (second x) [v p])))))
+                            (or (seq? x) (vector? x)) (doseq [y x] (scan y))))
+            (rw [x] (cond (and (seq? x) (= '= (first x)) (contains? @m (second x))) ::drop
+                          (and (symbol? x) (contains? @m x)) (first (get @m x))
+                          (seq? x) (apply list (remove #(= ::drop %) (map rw x)))
+                          (vector? x) (vec (remove #(= ::drop %) (map rw x)))
+                          :else x))]
+      (scan f)
+      (if (empty? @m) [f nil] [(rw f) (set (map second (vals @m)))]))))
+
+(def ^:dynamic *fold-globals*
+  "Decision 600-8: our module's constant globals ({SYMBOL [TYPE VALUE]}) judge may fold loads of (fold-const-loads), nil: none"
+  nil)
+
 (defn judge
   "Each of OURS ([[def symbol define-form-or-nil why]]) against THEIRS ({symbol [form gm]}) with OUR-GM (our module's
   global-map): [[def symbol kind why]], kind :equal, :differs, :refused (no form of ours), :no-symbol (std's IR defines no
-  function of our symbol)"
+  function of our symbol); Decision 600-8: :equal-fold, equal once our loads of a constant global of *fold-globals* are its
+  initializer (rustc's load_operand in the global's own unit), the initializer's bytes compared as the rest by normalize"
   [ours our-gm theirs]
   (vec (for [[d sym f why] ours]
          (cond
@@ -360,7 +433,25 @@
            (nil? (get theirs sym)) [d sym :no-symbol "std's IR defines no function of this symbol"]
            :else (let [[tf tgm] (get theirs sym)
                        o (canon-fp (chk/normalize (entry-unlabeled f) our-gm)) t (canon-fp (chk/normalize tf tgm))]
-                   (if (= o t) [d sym :equal nil] [d sym :differs (chk/diff-text o t)]))))))
+                   (cond (= o t) [d sym :equal nil]
+                         (and *fold-globals* (let [[ff gs] (fold-const-loads f *fold-globals*)]
+                                               (and gs (= (canon-fp (chk/normalize (entry-unlabeled ff) our-gm)) t))))
+                         [d sym :equal-fold (str "equal by fold of " (str/join ", " (map name (second (fold-const-loads f *fold-globals*)))))]
+                         :else [d sym :differs (chk/diff-text o t)]))))))
+
+(defn fold-control
+  "Decision 600-8's negative control: the first :equal-fold row's define folded with its globals' initializers replaced by
+  another constant global's (of the same type) or by `null`: must differ; [symbol :differs|:passed] or nil without such a row"
+  [rows ours our-gm theirs]
+  (when-let [[_ sym] (first (filter #(= :equal-fold (nth % 2)) rows))]
+    (let [f (some (fn [[_ s f]] (when (= s sym) f)) ours)
+          [_ gs] (fold-const-loads f *fold-globals*)
+          other (fn [g] (let [[ty v] (get *fold-globals* g)]
+                          (or (some (fn [[g2 [ty2 v2]]] (when (and (not= g2 g) (= ty2 ty) (not= v2 v)) v2)) *fold-globals*) 'null)))
+          cg (reduce (fn [m g] (update m g (fn [[ty _]] [ty (other g)]))) *fold-globals* gs)
+          [ff] (fold-const-loads f cg)
+          [tf tgm] (get theirs sym)]
+      [sym (if (= (canon-fp (chk/normalize (entry-unlabeled ff) our-gm)) (canon-fp (chk/normalize tf tgm))) :passed :differs)])))
 
 (defn control
   "The crossed control: the first two items ours has forms of whose IR differs from each other, the first's forms against the
@@ -471,7 +562,11 @@
                             (let [j (loop [j i] (if (or (>= j n) (str/starts-with? (nth lines j) "}")) j (recur (inc j))))]
                               (recur (inc j) (conj! acc [nm i j])))
                             (recur (inc i) acc)))))
-            hits (filter (fn [[nm]] (contains? by-sym nm)) spans)]
+            ;; (queue 600, slice 23: a `__rustc::` internal symbol names one definition per crate, not per program: panic_abort's and
+            ;; panic_unwind's __rust_start_panic share it, so an own define of one goes into its own crate's units alone)
+            hits (filter (fn [[nm]] (when-let [o (get by-sym nm)]
+                                      (or (not (re-find #"^_RNvCs[0-9A-Za-z_]+_7___rustc" nm)) (= crate (:crate o)))))
+                         spans)]
         (swap! stats update :units inc)
         (swap! stats update :defines + (count spans))
         (if (empty? hits)
@@ -499,8 +594,19 @@
                                   :else (recur (inc i) sp (conj! acc (nth lines i)))))
                 _ (llvm/spit-latin1 dst (str (str/join "\n" out-lines) "\n"))
                 orig (norm-defines forms)
-                back (norm-defines (llvm/read-ll dst))
-                bad (sort (for [[nm o] orig :when (not= o (get back nm))] nm))
+                back-forms (llvm/read-ll dst)
+                back (norm-defines back-forms)
+                ;; Decision 600-10 (queue 600c): a define compare judged equal by fold (34c) read back by the same rule: its loads
+                ;; of the unit's constant globals folded into their initializers, then equal to rustc's (exp_u128's DECIMAL_PAIRS,
+                ;; defined in its unit); counted apart
+                cgs (inl/const-globals (filter #(= 'llvm/global (first %)) back-forms))
+                bgm (chk/global-map (filter anon-constant? back-forms))
+                folded? (fn [nm] (when-let [d (first (filter #(and (= 'llvm/define (first %)) (= nm (name (second %)))) back-forms))]
+                                   (let [[fd gs] (fold-const-loads d cgs)]
+                                     (and gs (= (canon-fp (chk/normalize (entry-unlabeled fd) bgm)) (get orig nm))))))
+                diff (for [[nm o] orig :when (not= o (get back nm))] nm)
+                fold-n (count (filter folded? diff))
+                bad (sort (remove folded? diff))
                 own-n (count (filter #(= :own (first %)) (vals repl)))]
             ;; the crossed control (once, the first unit with two own defines of one arity whose rustc forms differ): one's own body
             ;; under the other's header must not be rustc's up to names
@@ -530,6 +636,7 @@
             (swap! stats update :own + own-n)
             (swap! stats update :fallback + (- (count repl) own-n))
             (swap! stats update :check-bad + (count bad))
+            (swap! stats update :check-fold (fnil + 0) fold-n)
             (.append chk (str crate "\t" unit "\t" (count spans) "\t" own-n "\t" (if (empty? bad) "equal" (str "differs " (str/join "," (take 5 bad)))) "\n"))
             (doseq [[nm] spans]
               (let [[k why] (get repl nm)]
@@ -539,7 +646,8 @@
     (let [s @stats]
       (println (format "lib-unit own: %d units (%d with own defines), %d defines, %d own, %d left rustc's by the splice; check: %s"
                        (:units s) (:spliced-units s) (:defines s) (:own s) (:fallback s)
-                       (if (zero? (:check-bad s)) "every define of the copy equal to rustc's up to names" (str (:check-bad s) " defines differ"))))
+                       (str (if (zero? (:check-bad s)) "every define of the copy equal to rustc's up to names" (str (:check-bad s) " defines differ"))
+                            (when (pos? (long (or (:check-fold s) 0))) (str " (equal by fold " (:check-fold s) ")")))))
       (if-let [[x y k] (:control s)]
         (println (str "lib-unit own control (" y "'s own body under " x "'s header): " (if (= k :differs) "differs, as it must" "PASSED (a bug)")))
         (println "lib-unit own control: no two own defines to cross"))
@@ -585,17 +693,31 @@
   (case cmd
     "census" (let [[std & specs] args] (census std specs))
     "own-std" (let [[std list out] args] (own-std std list out))
-    "own" (let [[std out & owns] args] (own-tree std out owns))
+    "own" (let [[std out & owns] args] (binding [chk/*crate-in-names* (not= "0" (System/getenv "LIB_UNIT_CRATE_NAMES"))] (own-tree std out owns)))
     "keys" (let [[std crate out & specs] args
                  rows (census std specs)
-                 its (filter #(and (= crate (:crate %)) (= :item (:kind %))) rows)
+                 ;; queue 600 (slice 27a): and a #[no_mangle] row rustc-internal-defs maps to its definition (std's
+                 ;; rust_eh_personality, a weak lang item's function under its link name, whose key the build's definitions
+                 ;; lacked: only rust_eh_personality_impl, an item, was built, the wrapper left rustc's in every case)
+                 its (filter #(and (= crate (:crate %))
+                                   (or (= :item (:kind %)) (and (= :no-mangle (:kind %)) (contains? rustc-internal-defs (:path %)))))
+                             rows)
                  ks (sort (distinct (map (comp body-key def-of) its)))]
              (spit out (str (str/join "\n" ks) "\n"))
              (spit (str out ".syms") (str/join "" (for [r (sort-by :path its)] (str (body-key (def-of r)) "\t" (:path r) "\t" (:name r) "\t" (:unit r) "\n"))))
              (println (format "lib-unit keys: %s: %d items of the closure, %d keys, into %s" crate (count its) (count ks) out)))
     "compare" (binding [cg/*fewer-names* true   ; C6-4: std's IR names no struct type (rustc's -Z fewer-names)
+                        ;; queue 600c (slice 37c): symbols normalized with their crate and namespaces (a static's defining crate
+                        ;; judged; LIB_UNIT_CRATE_NAMES=0: the path alone, as before)
+                        chk/*crate-in-names* (not= "0" (System/getenv "LIB_UNIT_CRATE_NAMES"))
+                        ;; queue 600g (slice 37g): a fallback intrinsic's call by its callee fact's instance symbol
+                        cg/*fallback-fact-symbol* true
                         ;; rust-c6c: the calls numbered in codegen's order, the inliner's use lists (LIB_UNIT_CALL_SEQ=0: the layout's)
                         cg/*call-seq* (and (not= "0" (System/getenv "LIB_UNIT_CALL_SEQ")) (not= "0" (System/getenv "LIB_UNIT_INLINE")))
+                        ;; queue 600c: std's units built without debug assertions, so without ub checks (LIB_UNIT_UB_CHECKS=1: on)
+                        cg/*ub-checks* (= "1" (System/getenv "LIB_UNIT_UB_CHECKS"))
+                        ;; queue 600c: and without overflow checks (an inherited check's Assert a goto; LIB_UNIT_OVERFLOW_CHECKS=1: on)
+                        cg/*overflow-checks* (= "1" (System/getenv "LIB_UNIT_OVERFLOW_CHECKS"))
                         ;; (queue 581: 572's three codegen rules, *const-index-align*, *consume-fat-pair* and *repeat-ptr-loop*, ungated:
                         ;; codegen's defaults)
                         ]
@@ -637,7 +759,12 @@
                                             @acc)
                                  ;; rust-c6c: the callees in their symbols' order (rustc 1.99.1's codegen unit order; LIB_UNIT_SYMBOL_ORDER=0:
                                  ;; callees first, as before)
-                                 module (binding [inl/*nounwind?* (fn [sym] (or (str/starts-with? (name sym) "llvm.") (false? (get nounwind (name sym)))))]
+                                 ;; (queue 600e: and the terminate block's panic_in_cleanup / panic_cannot_unwind, `#[rustc_nounwind]`
+                                 ;; lang items codegen calls with no MIR callee: Arc::<Inner>::new's inlined drop terminates in a call)
+                                 module (binding [inl/*nounwind?* (fn [sym] (or (str/starts-with? (name sym) "llvm.") (false? (get nounwind (name sym)))
+                                                                               (re-find #"panic_in_cleanup|panic_cannot_unwind" (name sym))))
+                                                  ;; queue 600c: the clone's loads of the module's constant statics folded
+                                                  inl/*const-globals* (inl/const-globals (cg/module-extras gl))]
                                           (inl/inline-module (let [so (not= "0" (System/getenv "LIB_UNIT_SYMBOL_ORDER"))
                                                                        fs (concat (keep #(nth % 2) ours) (keep #(nth % 2) l2-ours) (callees-first inl-defs always so))]
                                                                    ;; the module's order, the items and the callees by symbol (the calls'
@@ -654,22 +781,38 @@
                              (with-meta (through ours) {:l2-inlined (through l2-ours)})))
                     ;; queue 591 (590-1 (a)): the statics by name, the anonymous constants by content (anon-constant?)
                     our-gm (chk/global-map (filter anon-constant? (cg/module-extras gl)))
-                    l2-rows (judge (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs)
-                    rows (judge ours our-gm theirs)
+                    ;; Decision 600-8 (queue 600c, slice 34c): load_operand's fold of a constant global defined in the function's own
+                    ;; unit judged equal by fold (LIB_UNIT_FOLD=0: not), counted apart, with its negative control
+                    fold-gs (when (not= "0" (System/getenv "LIB_UNIT_FOLD")) (inl/const-globals (cg/module-extras gl)))
+                    l2-rows (binding [*fold-globals* fold-gs] (judge (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs))
+                    rows (binding [*fold-globals* fold-gs] (judge ours our-gm theirs))
+                    fctl (binding [*fold-globals* fold-gs]
+                           (or (fold-control rows ours our-gm theirs)
+                               (fold-control l2-rows (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs)))
+                    ;; queue 600 (slice 22): the functions codegen itself defines in the module (catch_unwind's internal
+                    ;; __rust_try, codegen_gnu_try's), no item's or callee's: judged against the unit's define of the same name, an
+                    ;; equal one the own tree's too (`lib-unit extra`)
+                    row-syms (set (keep second (concat ours l2-ours)))
+                    extra (vec (for [x (cg/module-extras gl) :when (and (seq? x) (= 'llvm/define (first x)))
+                                     :let [nm (name (second x))] :when (not (contains? row-syms nm))]
+                                 [nm nm x nil]))
+                    extra-rows (when (seq extra) (judge extra our-gm (ir-forms std crate (map second extra))))
                     ctl (control ours our-gm theirs)]
                 ;; queue 566: LIB_UNIT_DUMP=REGEX writes each matching item's two sides, normalized as judge compares them, one
                 ;; form a line, into LIB_UNIT_DUMP_DIR (default .tmp/lib-unit-dump): DEF.ours and DEF.rustc
                 (when-let [re (some-> (System/getenv "LIB_UNIT_DUMP") re-pattern)]
                   (let [dir (or (System/getenv "LIB_UNIT_DUMP_DIR") ".tmp/lib-unit-dump")]
                     (.mkdirs (java.io.File. ^String dir))
-                    (doseq [[d sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours)) :when (and f (re-find re (str d))) :let [[tf tgm] (get theirs sym) nm (str/replace (str d) #"[^A-Za-z0-9_.{}#-]+" "_")]]
+                    (doseq [[d sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours)) :when (and f (re-find re (str d))) :let [[tf tgm] (get theirs sym) nm (let [n (str/replace (str d) #"[^A-Za-z0-9_.{}#-]+" "_")]
+                                                                                                                                       ;; (queue 600: a long instance's name cut, its hash kept: a file name's limit)
+                                                                                                                                       (if (> (count n) 160) (str (subs n 0 120) "_" (Integer/toHexString (hash n))) n))]]
                       (spit (str dir "/" nm ".ours") (str/join "\n" (map pr-str (canon-fp (chk/normalize (entry-unlabeled f) our-gm)))))
                       (when tf (spit (str dir "/" nm ".rustc") (str/join "\n" (map pr-str (canon-fp (chk/normalize tf tgm)))))))))
                 ;; queue 586 (C6 L4.1): LIB_UNIT_OWN=FILE writes the equal defines' forms (the items' and L2's, after the inliner)
                 ;; with the module's globals, which `own` splices into the own copy of std's IR
                 (when-let [of (System/getenv "LIB_UNIT_OWN")]
-                  (let [fs (into {} (for [[_ sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours)) :when f] [sym f]))
-                        eq (distinct (for [[_ sym k] (concat rows l2-rows) :when (= k :equal)] sym))]
+                  (let [fs (into {} (for [[_ sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours) extra) :when f] [sym f]))
+                        eq (distinct (for [[_ sym k] (concat rows l2-rows extra-rows) :when (#{:equal :equal-fold} k)] sym))]
                     (spit of (binding [*print-meta* false]
                                (pr-str {:crate crate :globals (vec (filter #(= 'llvm/global (first %)) (cg/module-extras gl)))
                                         :defines (vec (for [sy eq :when (get fs sy)] [sy (get fs sy)]))})))
@@ -683,12 +826,19 @@
                     (println (str "lib-unit l2 " (name k) " " d (when sym (str " " sym))
                                   (when why (str " (" (str/replace (subs (str why) 0 (min 300 (count (str why)))) #"[\x00-\x08\x0b-\x1f\x7f]" "?") ")")))))
                   (println (str "lib-unit l2 compare: " crate ": " (count l2-rows) " callees: "
-                                (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) l2-rows)) " " (name k)))))))
+                                (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) l2-rows)) " " (name k))))
+                                (let [n (count (filter #(= :equal-fold (nth % 2)) l2-rows))] (when (pos? n) (str " (equal by fold " n ")"))))))
+                (doseq [[d _ k why] extra-rows]
+                  (println (str "lib-unit extra " (name k) " " d (when why (str " (" (subs (str why) 0 (min 300 (count (str why)))) ")")))))
                 (println (str "lib-unit compare: " crate ": " (count rows) " items: "
-                              (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) rows)) " " (name k))))))
+                              (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) rows)) " " (name k))))
+                              (let [n (count (filter #(= :equal-fold (nth % 2)) rows))] (when (pos? n) (str " (equal by fold " n ")")))))
+                (when fctl
+                  (println (str "lib-unit fold control (" (first fctl) " folded with another initializer): "
+                                (if (= :differs (second fctl)) "differs, as it must" "PASSED (a bug)"))))
                 (if ctl
                   (println (str "lib-unit control (" (first ctl) "'s forms against " (second ctl) "'s IR): "
                                 (if (= :differs (nth ctl 2)) "differs, as it must" "PASSED (a bug)")))
                   (println "lib-unit control: fewer than two items to cross"))
-                (System/exit (if (and ctl (= :passed (nth ctl 2))) 1 0)))))
+                (System/exit (if (or (and ctl (= :passed (nth ctl 2))) (and fctl (= :passed (second fctl)))) 1 0)))))
   (System/exit 0))

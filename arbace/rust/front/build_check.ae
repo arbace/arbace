@@ -106,7 +106,9 @@
         ed (or (:edition *program-opts*) (if (= n "edition2015") 2015 2024))
         mc (atom {})
         sites (atom {})
-        crate (with-bindings {(resolve 'arbace.rust.front.expand/*mark-crates*) mc (resolve 'arbace.rust.front.expand/*sites*) sites}
+        ;; (queue 600 H5: file!() the root file's name as rustc was given it, *file-name*)
+        crate (with-bindings {(resolve 'arbace.rust.front.expand/*mark-crates*) mc (resolve 'arbace.rust.front.expand/*sites*) sites
+                              (resolve 'arbace.rust.front.expand/*file-name*) *file-name*}
                 ((resolve 'arbace.rust.front.expand/expand-file) src-file ed ((resolve 'arbace.rust.front.expand/load-std-macros) std-file)))
         res ((resolve 'arbace.rust.front.resolve/resolve-crate) crate ((resolve 'arbace.rust.front.resolve/load-std-names) std-file) {:source src})
         res-map (into {} (for [[_ s rs] res] [s rs]))
@@ -176,6 +178,16 @@
       (walk node nil))
     (sort-by (fn [[_ e]] (let [p (vec (take 2 (:span e)))] [(macro-depth p) p])) (distinct @acc))))
 
+(def ^:dynamic *before-bodies*
+  "queue 600 H4: a function build-program calls within the program's bindings before any body is built (and typed): build-run's
+  merge of the run's interface (with-extra-iface), so that typeck sees it"
+  nil)
+
+(def ^:dynamic *no-bodies*
+  "queue 600g (board item 5): within rsi-probe's run from a kept probe state, build-program builds no body (THEN gets []): the
+  program's front and interface alone, the collection's facts the state's"
+  false)
+
 (defn build-program
   "The pipeline over one program, then each function body built: [[name body-or-nil error-or-nil] ...]; with THEN, (THEN
   bodies) called within the program's bindings (collect's, typeck's) and its value returned (RFP23 (c): arbace.rust.front.mono)"
@@ -189,9 +201,10 @@
         (let [const? (fn [d] (let [k (str (:kind d))] (and (or (str/starts-with? k "Const") (str/starts-with? k "Static") (str/starts-with? k "AssocConst"))
                                                              (:expr (:node d)))))
               _ (set! *macro-ranges* (macro-ranges (slurp (source-file n))))
+              _ (when *before-bodies* (*before-bodies*))
               closure-defs (into {} (for [d (collect/defs) :when (= "Closure" (:kind d))] [(:hir-id (:node d)) d]))
               bodies
-              (vec (for [d (collect/defs) :when (or (and (#{"Fn" "AssocFn"} (:kind d)) (:body (:node d)))
+              (vec (for [d (when-not *no-bodies* (collect/defs)) :when (or (and (#{"Fn" "AssocFn"} (:kind d)) (:body (:node d)))
                                                     (= "Closure" (:kind d))
                                                     (const? d)
                                                     (and (= "Variant" (:kind d)) (:disr (:node d))))]
@@ -204,7 +217,7 @@
                               (when (System/getenv "BUILD_TRACE") (.printStackTrace e))
                               [nm nil (str (or (:what (ex-data e)) e)) (pr-str (:x (ex-data e)))])))))
               ;; the anonymous constants, numbered per owner (DefCollector's disambiguators)
-              anon (vec (for [d (collect/defs) :when (and (#{"Fn" "AssocFn" "Struct" "Union" "Enum"} (str (:kind d))) (map? (:node d)) (not (:derive (:node d))))
+              anon (vec (for [d (when-not *no-bodies* (collect/defs)) :when (and (#{"Fn" "AssocFn" "Struct" "Union" "Enum"} (str (:kind d))) (map? (:node d)) (not (:derive (:node d))))
                               :let [groups (group-by first (anon-consts (if (= "Enum" (:kind d)) (:variants (:node d)) (:node d))))]
                               [owner xs] groups
                               [i [_ x]] (map-indexed vector xs)]
@@ -212,7 +225,7 @@
                                 nm (str (build/mir-name od) "::{constant#" i "}")]
                             (try [nm (build/anon-const-body nm x) nil]
                                  (catch Throwable e [nm nil (str (or (:what (ex-data e)) e)) (pr-str (:x (ex-data e)))])))))
-              anon-c (vec (for [d (collect/defs) :when (const? d)
+              anon-c (vec (for [d (when-not *no-bodies* (collect/defs)) :when (const? d)
                                 :let [xs (anon-consts (dissoc (:node d) :expr))]
                                 [i [_ x]] (map-indexed vector (concat xs (anon-consts (:expr (:node d)))))]
                             (let [nm (str (build/mir-name d) "::{constant#" i "}")]
@@ -220,7 +233,7 @@
                                    (catch Throwable e [nm nil (str (or (:what (ex-data e)) e)) (pr-str (:x (ex-data e)))])))))
               ;; queue 542: a const or static item's inline consts (thread_local!'s `NOISY::{constant#0}`, the closure coerced to
               ;; LocalKey's fn pointer), each construct_const'd under its item (an InlineConst: its parent's typeck results)
-              inl-c (vec (for [d (collect/defs) :when (const? d)
+              inl-c (vec (for [d (when-not *no-bodies* (collect/defs)) :when (const? d)
                                ic (try (build/inline-consts d) (catch Throwable _ nil))]
                            (let [nm (str (build/mir-name d) (build/inline-const-suffix ic))]
                              (try [nm (build/build-inline-const d ic {:overflow-checks oc :edition ed :root-cache rc}) nil]

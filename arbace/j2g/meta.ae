@@ -66,6 +66,18 @@
   [owners]
   (str/join (for [[k p] (sort owners)] (str k " " p "\n"))))
 
+(def locations-resource
+  "The entries' locations (the Ghidra demo's job 4, round 5; J2G-SPEC §10.3, \"Class files by entry location\"): one
+  line K PATH an entry j2g's --entry-location gives a location, the path the JDK's class path would name for it (a
+  jar, PATH ending with .jar, or a class directory), so that a translated class's class file has the URL the JDK's
+  class path gives it there (jdk.internal.jrt.ClassPathResources.classFileURL); an entry without one keeps A5's."
+  "META-INF/arbace/locations")
+
+(defn locations-text
+  "The locations' text (locations-resource) of locations {k path}: K PATH a line, by K."
+  [locations]
+  (str/join (for [[k p] (sort locations)] (str k " " p "\n"))))
+
 (defn classpath-property
   "java.class.path's value for the entries' names: the names in order, the path separator between."
   [names]
@@ -477,6 +489,40 @@
         (when (map? v) (concat (entries (get v "reflection")) (entries (get v "jni")) (bundles (get v "bundles"))))
         :else nil))))
 
+(defn- reflection-fields
+  "The fields one reflection entry registers for reflection (native-image's meaning of reflect-config's
+  \"fields\" and \"allDeclaredFields\"): [internal-name names-or-:all], nil when it registers none.
+  allPublicFields adds nothing: a class's public fields are in its member table already."
+  [e]
+  (let [c (or (get e "name") (get e "type"))]
+    (when (string? c)
+      (if (true? (get e "allDeclaredFields"))
+        [(internal c) :all]
+        (let [fs (set (for [f (get e "fields") :when (map? f) :let [n (get f "name")] :when (string? n)] n))]
+          (when (seq fs) [(internal c) fs]))))))
+
+(defn metadata-fields
+  "The fields one metadata file's JSON value v registers for reflection (Ghidra demo G2's job 7, 2026-12-05):
+  {internal-name #{field-name ...} or :all}, from reflect-config.json's entries and reachability-metadata.json's
+  :reflection (jni-config's fields are JNI's, not reflection's). out/member-tables lists them, whatever their
+  access, in the class's member table, as m/reflection-roots' fields: a closed world keeps for reflection what
+  the program's metadata names, a program's deep reflection into a JDK class (Field.get of a private field after
+  setAccessible, the JVM's --add-opens) included."
+  [^String path v]
+  (let [entries (cond (re-find #"reflect-config\.json$" path) v
+                      (re-find #"reachability-metadata\.json$" path) (when (map? v) (get v "reflection")))]
+    (reduce (fn [acc [c fs]] (update acc c #(if (or (= % :all) (= fs :all)) :all (into (or % #{}) fs))))
+            {} (keep #(when (map? %) (reflection-fields %)) (when (sequential? entries) entries)))))
+
+(defn data-metadata-fields
+  "The fields every metadata file of data ({path text-fn}) registers for reflection (metadata-fields), merged; a
+  malformed file registers none (data-metadata-roots reports it)."
+  [data]
+  (reduce (fn [acc p]
+            (merge-with #(if (or (= %1 :all) (= %2 :all)) :all (into %1 %2)) acc
+                        (try (metadata-fields p (read-json ((get data p)))) (catch Exception _ {}))))
+          {} (sort (filter metadata-path? (keys data)))))
+
 (defn data-metadata-roots
   "The roots of every metadata file of data ({path text-fn}): [[condition [spec ...]] ...] in path
   order, and :errors [[path message] ...] in its metadata."
@@ -552,6 +598,162 @@
                [n r])]
     {:rooted (vec (distinct (for [[n [k specs]] hits :when (= k :rooted) s specs] [n s])))
      :dynamic (vec (distinct (for [[n [k what]] hits :when (= k :dynamic)] [n what])))}))
+
+;; ---------------------------------------------------------------------------------------
+;; reflective roots by rule (G4's A28)
+
+(defn glob-regex
+  "The regex of a glob over resource paths: * any run but a slash, ** any run, ? one character but a slash."
+  [^String g]
+  (re-pattern
+    (apply str
+      (loop [cs (seq g) out []]
+        (if-let [c (first cs)]
+          (cond
+            (and (= c \*) (= \* (second cs))) (recur (drop 2 cs) (conj out ".*"))
+            (= c \*) (recur (rest cs) (conj out "[^/]*"))
+            (= c \?) (recur (rest cs) (conj out "[^/]"))
+            :else (recur (rest cs) (conj out (java.util.regex.Pattern/quote (str c)))))
+          out)))))
+
+(defn- walk-files
+  "The files and directories under directory `base` (java.io.File), as file-seq walks them, but a directory whose
+  canonical path is one of its ancestors' (a symbolic link into a cycle) not entered: links to other directories are
+  followed, as file-seq does (review-1206)."
+  [^java.io.File base]
+  (let [canon (fn [^java.io.File d] (try (.getCanonicalPath d) (catch java.io.IOException _ (.getAbsolutePath d))))
+        walk (fn walk [^java.io.File f ancestors]
+               (lazy-seq
+                 (if (.isDirectory f)
+                   (let [c (canon f)]
+                     (when-not (contains? ancestors c)
+                       (cons f (mapcat #(walk % (conj ancestors c))
+                                       (sort-by str (seq (or (.listFiles f) (make-array java.io.File 0))))))))
+                   (list f))))]
+    (walk base #{})))
+
+(defn unresolved-glob!
+  "Throws for a glob that names a root, $NAME/..., which bin/java-project resolves into an absolute path (its --root
+  NAME=DIR, canonical): one that reaches j2g as such would match nothing (review-1206)."
+  [^String g what]
+  (when (str/starts-with? g "$")
+    (throw (ex-info (str "j2g: " what " glob " g " names a root ($NAME) not resolved into an absolute path"
+                         " (bin/java-project resolves it by its --root NAME=DIR)")
+                    {:glob g}))))
+
+(defn glob-files
+  "The files a glob over the file system matches (glob-regex's * ? **, over the whole path; relative to the working
+  directory unless absolute), sorted: walked from its longest leading directory without a wildcard (walk-files: a
+  symbolic link to a directory followed once, never into a cycle)."
+  [^String g]
+  (unresolved-glob! g "a file system")
+  (let [segs (str/split g #"/" -1)
+        fixed (take-while #(not (re-find #"[*?]" %)) (butlast segs))
+        base (cond (empty? fixed) "."
+                   (= [""] fixed) "/"
+                   :else (str/join "/" fixed))
+        re (glob-regex g)
+        dot? (and (empty? fixed) (not (str/starts-with? g "/")))]
+    (if (not (re-find #"[*?]" g))
+      (if (.isFile (io/file g)) [g] [])
+      (vec (sort (for [^java.io.File f (walk-files (io/file base))
+                       :when (.isFile f)
+                       :let [p (str/replace (str f) java.io.File/separator "/")
+                             p (if (and dot? (str/starts-with? p "./")) (subs p 2) p)
+                             p (if (str/starts-with? p "//") (subs p 1) p)]
+                       :when (re-matches re p)]
+                   p))))))
+
+(defn rule-suffixes
+  "A rule's name suffixes (G4's A28): the lines (trimmed, no blank line, no # comment) of every resource of text-fns
+  ({path (fn [] text)}) whose path a glob of the rule's :name-suffixes (a glob or a vector of them) matches, and of every
+  file of the file system an absolute glob matches (glob-files: bin/java-project resolves $NAME/... into one; a file of
+  the program's tree outside its resources, Ghidra's Ghidra/*/*/data/ExtensionPoint.manifest): the resources first, then the
+  files, each in path order; distinct."
+  [rule text-fns]
+  (let [globs (let [g (:name-suffixes rule)] (if (string? g) [g] (vec g)))
+        _ (doseq [g globs] (unresolved-glob! g "a :name-suffixes"))
+        {fs-globs true res-globs false} (group-by #(str/starts-with? % "/") globs)
+        res (map glob-regex res-globs)
+        files (concat (for [[p f] (sort-by key text-fns) :when (some #(re-matches % p) res)] f)
+                      (for [p (distinct (mapcat glob-files fs-globs))] #(slurp (io/file p))))]
+    (vec (distinct
+           (for [f files
+                 l (str/split-lines (f))
+                 :let [l (str/trim l)]
+                 :when (and (seq l) (not (str/starts-with? l "#")))]
+             l)))))
+
+(def ^:private name-re
+  "A qualified name in a text: identifiers joined by dots or slashes (p.C, p/C, p.C$D, Lp/C)."
+  #"[A-Za-z_$][\w$]*(?:[./][A-Za-z_$][\w$]*)+")
+
+(defn text-names
+  "The internal names a text may name a class by: each qualified token, dots as slashes, also without a leading L (a
+  descriptor's Lp/C;). The resources' names scan of --prune (arbace.j2g.prune) and the :names-in rules'."
+  [^String s]
+  (for [t (re-seq name-re s)
+        :let [i (str/replace t "." "/")]
+        x (if (and (str/starts-with? i "L") (> (count i) 1)) [i (subs i 1)] [i])]
+    x))
+
+(defn read-latin1
+  "A file's bytes as Latin-1 text (a binary file's names are ASCII), or nil past max-bytes."
+  [^java.io.File f max-bytes]
+  (when (<= (.length f) max-bytes)
+    (String. (java.nio.file.Files/readAllBytes (.toPath f)) "ISO-8859-1")))
+
+(defn names-in-rule?
+  "A :roots-by rule of the kind {:names-in GLOB-or-[GLOB ...]} (the class names in files outside the resources)."
+  [rule]
+  (contains? rule :names-in))
+
+(defn names-in-input
+  "A :names-in rule's input: {:files [path ...] :names #{internal-name ...}}, the files its globs match (glob-files, in
+  order, distinct) and the names they hold (text-names over each file read as Latin-1, up to max-bytes a file: a larger
+  one skipped with a warning, review-1206)."
+  ([rule] (names-in-input rule (* 16 1024 1024)))
+  ([rule max-bytes]
+   (let [globs (let [g (:names-in rule)] (if (string? g) [g] (vec g)))
+         files (vec (distinct (mapcat glob-files globs)))]
+     {:files files
+      :names (set (for [p files
+                        :let [t (read-latin1 (io/file p) max-bytes)
+                              _ (when-not t
+                                  (binding [*out* *err*]
+                                    (println (str "j2g: warning: a :names-in file over " max-bytes " bytes, skipped (no names read): " p))))]
+                        :when t
+                        n (text-names t)]
+                    n))})))
+
+(defn rule-roots
+  "The roots of the rules (program.edn :java :roots-by, G4's A28): [{:subtype-of C-or-[C ...] :name-suffixes GLOBS
+  :concrete true}], rules-suffixes the rules' suffix lists in the same order (rule-suffixes). Every class of
+  `classes` (the program's own) that is a subtype of one of the :subtype-of classes (binary names; supers n: n and its
+  supertypes, internal names), that is concrete unless the rule says :concrete false (concrete? n), and whose
+  simple name (after the last / ) ends with one of the suffixes, gives the spec CLASS#<init>()V (its
+  no-argument constructor) and its initializer.
+  A rule {:names-in GLOB-or-[GLOB ...]} (G4's Ghidra client.rmi.serial.filter): every class of `classes` whose binary or
+  internal name a file the globs match holds as a qualified token (names-in-input, its entry of rules-suffixes when a map,
+  else read here) gives the spec CLASS#<clinit>()V: its initializer, as Class.forName(name) initializes it, which keeps
+  the class (and with it its supertypes) in the program.
+  {:roots [spec ...] :rules [{:rule r :suffixes [...] :classes [...]} or {:rule r :files [...] :classes [...]} ...]},
+  the classes sorted, the second for j2g's report."
+  [rules rules-suffixes classes supers concrete?]
+  (let [rows (vec (for [[r sfx] (map vector rules (concat rules-suffixes (repeat nil)))]
+                    (if (names-in-rule? r)
+                      (let [{:keys [files names]} (if (map? sfx) sfx (names-in-input r))]
+                        {:rule r :files files :classes (vec (sort (filter #(contains? names %) classes)))
+                         :spec "#<clinit>()V"})
+                      (let [types (let [t (:subtype-of r)] (map internal (if (string? t) [t] t)))
+                            ok? (fn [n]
+                                  (let [simple (subs n (inc (.lastIndexOf ^String n "/")))]
+                                    (and (some #(str/ends-with? simple %) sfx)
+                                         (or (false? (:concrete r)) (concrete? n))
+                                         (let [ss (set (supers n))] (some ss types)))))]
+                        {:rule r :suffixes (vec sfx) :classes (vec (sort (filter ok? classes))) :spec "#<init>()V"}))))]
+    {:roots (vec (distinct (for [{cs :classes sp :spec} rows c cs] (str (str/replace c "/" ".") sp))))
+     :rules (mapv #(dissoc % :spec) rows)}))
 
 ;; ---------------------------------------------------------------------------------------
 ;; root specs over the world

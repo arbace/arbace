@@ -50,6 +50,8 @@
 (defn- deep [t]
   (let [t (shallow t)]
     (cond (tvar? t) t
+          ;; (queue 600 coroutines: a coroutine's signature map holds its yield and resume types, `{:coroutine {:yield Y ..}}`)
+          (map? t) (into {} (for [[k v] t] [k (deep v)]))
           (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (deep %) (map? %) (into {} (for [[k v] %] [k (deep v)])) :else %) (rest t)))
           (vector? t) (mapv deep t)
           :else t)))
@@ -113,7 +115,13 @@
         :ref (and (= (nth a 2) (nth b 2)) (unify (nth a 3) (nth b 3)))
         :ptr (and (= (nth a 1) (nth b 1)) (unify (nth a 2) (nth b 2)))
         (:slice) (unify (second a) (second b))
-        :array (and (unify (second a) (second b)) (do (unify (nth a 2) (nth b 2)) true))
+        ;; (queue 600e: two evaluated lengths that differ do not unify: core's `impl Default for [T; 20]` is not [u8; 16]'s,
+        ;; array_impl_default!'s impls one a length; any other length, a parameter's or an expression's, as before)
+        :array (and (unify (second a) (second b))
+                    (let [n (fn [x] (let [x (shallow x)] (when (and (vector? x) (= :cval (first x))) (some-> (second x) str parse-long))))
+                          na (n (nth a 2)) nb (n (nth b 2))]
+                      (not (and na nb (not= na nb))))
+                    (do (unify (nth a 2) (nth b 2)) true))
         :tuple (unify-all (second a) (second b))
         :fndef (and (= (second a) (second b)) (unify-all (nth a 2) (nth b 2)))
         :proj (and (= (second a) (second b)) (unify-all (nth a 2) (nth b 2)))
@@ -150,6 +158,7 @@
 (def ^:dynamic *ret* nil)    ; the body's return type
 (def ^:dynamic *ret-pushed* nil)   ; RF13e: atom, the expressions the body's return coercion (a CoerceMany) has taken
 (def ^:dynamic *loops* nil)
+(def ^:dynamic *coroutine* nil)   ; queue 600 coroutines: the enclosing coroutine's {:yield Y :resume R} (check_expr_yield's)
 (def ^:dynamic *mutable-place* false)   ; checking an assignment's left side (IndexMut, &mut autoref)  ; atom: the enclosing loops' break types, innermost first
 
 (def ^:private kind-names
@@ -172,13 +181,41 @@
   [e k v]
   (when (and *extra* (:hir-id e)) (swap! *extra* assoc-in [(:hir-id e) k] v)))
 
+(def ^:dynamic *two-phase* false)   ; queue 600h: coercing a call's argument (check_argument_types' AllowTwoPhase::Yes)
+
+(defn- two-phase
+  "queue 600h: AllowTwoPhase::Yes's adjustments (method receivers' autoref, confirm.rs; call arguments' coercions,
+  check_argument_types; an overloaded compound assignment's left side, op.rs): a mutable reference's Borrow marked
+  {:two-phase true} (metadata: the facts stay rustc's), MIR's TwoPhaseBorrow, which InstSimplify's simplify_ref_deref makes
+  `no_retag copy` (build's ^{:two-phase true} on the `ref`, build_run's o0-inst-simplify). Not an overloaded call's callee
+  (callee.rs), an index's base (place_op.rs) or a let's, return's or field's coercion: AllowTwoPhase::No"
+  [adj]
+  (mapv (fn [[k t :as a]] (if (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil))) (vary-meta a assoc :two-phase true) a)) adj))
+
+(declare field-derefs-mutable! place-mutable!)
 (defn- adjust!
   "Adjustments recorded on an expression after the fact (coercions, autoderef of a field's base)"
   [e adj]
-  (when (and (seq adj) *extra* (:hir-id e)) (swap! *extra* update-in [(:hir-id e) :adj] (fnil into []) adj))
-  (when (seq adj)
-    (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
-                              (if i (update-in fs [i :adj] into adj) fs))))))
+  (let [adj (if *two-phase* (two-phase adj) adj)]
+    (when (and (seq adj) *extra* (:hir-id e)) (swap! *extra* update-in [(:hir-id e) :adj] (fnil into []) adj))
+    ;; queue 600g (slice 22g): apply_adjustments' mutable autoref (Adjust::Borrow(Ref(Mut))) converts the place's derefs to
+    ;; mutable (convert_place_derefs_to_mutable): an implicit reborrow of `g.1`, a `&mut Vec<u8>` behind the DropGuard `g`, passed
+    ;; as `f(g.1)` (alloc's io::read::append_to_string): DropGuard's DerefMut, not Deref
+    ;; (queue 600i: down the whole place as convert_place_derefs_to_mutable walks it, an overloaded `*` and an index too, not
+    ;; the fields alone: hashbrown's rehash_in_place `hasher(*guard, i)`, `*guard` a `&mut RawTableInner` behind the
+    ;; ScopeGuard `guard`, reborrowed for the `&mut Self` parameter: ScopeGuard's DerefMut, `&mut &mut RawTableInner`)
+    (when (and *extra* (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (true? (nth t 2 nil)))) adj))
+      (place-mutable! e))
+    (when (seq adj)
+      (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
+                                (if i (update-in fs [i :adj] into adj) fs)))))))
+
+(defn- adjust-unsize!
+  "queue 600h (the host's review of c132ebe02): an unsizing coercion's adjustments, never two-phase: coerce_unsized's reborrow
+  takes AllowTwoPhase::No (coercion.rs 640-643) even for a call's argument (`fs(r)`, `r: &mut [u8; 4]` to `&mut [u8]`); only
+  coerce_borrowed_pointer's plain reborrow takes the argument's Yes"
+  [e adj]
+  (binding [*two-phase* false] (adjust! e adj)))
 
 (def ^:dynamic *anon-consts* nil)   ; atom: the body owner's next anonymous constant's disambiguator
 
@@ -286,6 +323,22 @@
   (vec (for [p (params-of def)]
          (case (:kind p) :lifetime [:re-var (swap! *next-var* inc)] :const (fresh :const) (fresh :ty)))))
 
+(defn- dyn-binder
+  "queue 600g: a trait object T with its free regions erased by F (erase_regions keeps bound regions): the regions its own
+  binder binds kept, Fn sugar's elided `[:re-bound nil N]` and a `for<'a>`'s `[:re-bound \"'a\" :for]` in the object's
+  predicates as the interface writes them, `'^^#N-1` and `'^^'a` ([:re-bound nil :inner N-1], [:re-bound \"'a\" :inner]), so the
+  types of the source and of the interface agree: `Box<dyn Fn(&Thread)>` prints `DG_..RL0_` in mem::drop's symbol
+  (SpawnHooks::drop's)"
+  [f t]
+  (let [b (fn b [x] (cond (and (vector? x) (= :re-bound (first x)) (nil? (second x)) (number? (nth x 2 nil))) [:re-bound nil :inner (dec (long (nth x 2)))]
+                          (and (vector? x) (= :re-bound (first x)) (string? (second x)) (= :for (nth x 2 nil))) [:re-bound (second x) :inner]
+                          (and (vector? x) (= :re-bound (first x)) (= :inner (nth x 2 nil))) x
+                          (and (vector? x) (= :dyn (first x))) (f x)
+                          (c/region? x) (f x)
+                          (vector? x) (into [] (map #(cond (map? %) (into {} (for [[k v] %] [k (b v)])) (coll? %) (b %) :else %)) x)
+                          :else x))]
+    (into [:dyn (into {} (for [[k v] (second t)] [k (b v)]))] (map f (drop 2 t)))))
+
 (defn- erase
   "A type's anonymous regions erased; 'static and the named ones kept (coercion's no-op case compares them)"
   [t]
@@ -295,17 +348,25 @@
         (and (vector? t) (= :re-early (first t)) (not= "'_" (nth t 2))) t
         (and (vector? t) (= :re-bound (first t)) (string? (second t)) (not= "'_" (second t))) [:re-bound (second t)]
         (c/region? t) [:re-erased]
+        ;; (queue 600g: a trait object's binder kept, dyn-binder)
+        (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase t)
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase %) (map? %) (into {} (for [[k v] %] [k (erase v)])) :else %) (rest t)))
         (vector? t) (mapv erase t)
         :else t))
 
 (defn- infer-holes
-  "A type written in a body: `_` and the arguments a value path leaves out are inference variables"
-  [t]
-  (cond (and (vector? t) (= :err (first t)) (or (= "_" (second t)) (str/starts-with? (str (second t)) "missing"))) (fresh :ty)
-        (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (infer-holes %) (map? %) (into {} (for [[k v] %] [k (infer-holes v)])) :else %) (rest t)))
-        (vector? t) (mapv infer-holes t)
-        :else t))
+  "A type written in a body: `_` and the arguments a value path leaves out are inference variables (queue 600g, slice 23g:
+  one variable for each left-out parameter, however often a type alias's expansion repeats it: gimli's
+  `OneShotLineRows::new(self)`, LineRows<R, IncompleteLineProgram<R, Offset>, Offset> with R and Offset left out; each `_`
+  its own)"
+  ([t] (infer-holes t (atom {})))
+  ([t memo]
+   (cond (and (vector? t) (= :err (first t)) (= "_" (second t))) (fresh :ty)
+         (and (vector? t) (= :err (first t)) (str/starts-with? (str (second t)) "missing"))
+         (or (get @memo (second t)) (let [v (fresh :ty)] (swap! memo assoc (second t) v) v))
+         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (infer-holes % memo) (map? %) (into {} (for [[k v] %] [k (infer-holes v memo)])) :else %) (rest t)))
+         (vector? t) (mapv #(infer-holes % memo) t)
+         :else t)))
 
 (defn- body-ty [t] (infer-holes (erase (c/lower-ty t))))
 
@@ -319,11 +380,46 @@
   [d]
   (if (number? d)
     (if (#{"Fn" "AssocFn"} (:kind (c/def-of d))) (c/explicit-clauses d) [])
-    (vec (keep (fn [c] (case (head c)
-                         trait [:trait [(nth c 1) (mapv c/sty->ty (nth c 2))]]
-                         proj [:proj (nth c 1) (mapv c/sty->ty (nth c 2)) (c/sty->ty (nth c 3))]
-                         nil))
-               (:predicates (get (:fns c/*si*) d))))))
+    (let [i (.lastIndexOf ^String d "::")
+          im (when (pos? i) (get (:impls c/*si*) (subs d 0 i)))]
+      (vec (keep (fn [c] (case (head c)
+                           trait [:trait [(nth c 1) (mapv c/sty->ty (nth c 2))]]
+                           proj [:proj (nth c 1) (mapv c/sty->ty (nth c 2)) (c/sty->ty (nth c 3))]
+                           nil))
+                 ;; (queue 600, C6: an inherent impl's associated function's predicates are its impl's too, predicates_of's
+                 ;; parent: addr2line's `LoopingLookup::new_lookup(r, |r| ..)` under `impl<T, L, F> .. where F: FnMut(L::Output)
+                 ;; -> ..`, the closure's signature deduced from it; the impl's parameters are the function's first)
+                 (concat (when (and im (nil? (:trait im))) (:predicates im))
+                         (:predicates (get (:fns c/*si*) d))))))))
+
+(declare fn-traits)
+
+(defn- fn-sugar-binder
+  "queue 600g (51g): a local Fn-trait clause's Fn-sugar binder regions (collect's elided `[:re-bound nil N]`, 1-based) as the
+  interface writes a trait object's (`'^^#N-1`, `[:re-bound nil :inner N-1]`), so erase keeps them (queue 600e: and a library
+  clause's, `'^#N` and `'^'a`, the interface's predicates' own binder): a closure whose
+  signature is deduced from `F: FnMut(&T, &T) -> bool` gets rustc's late-bound `for<'a, 'b>` in its type (deduce_closure_signature
+  keeps the bound's binder), as a library clause's closure already did; other clauses unchanged"
+  [cl]
+  (let [fnish? (case (first cl)
+                 :trait (contains? fn-traits (first (second cl)))
+                 :proj (= "core::ops::function::FnOnce::Output" (second cl))
+                 false)
+        inner (fn inner [x] (cond (and (vector? x) (= :re-bound (first x)) (nil? (second x)) (= 3 (count x)) (number? (nth x 2)))
+                                  [:re-bound nil :inner (dec (long (nth x 2)))]
+                                  ;; (queue 600e, board 600e-10: and a clause read from the interface, another module's or crate's,
+                                  ;; whose binder regions it writes `'^#N` and `'^'a` (collect's `[:re-bound nil :late -1-N]` and
+                                  ;; `[:re-bound "'a" :late]`, erased before): LocalKey::with's `F: FnOnce(&T) -> R`, whose closures
+                                  ;; in RandomState::new and mpmc::waker::current_thread_id print `for<'a> .. fn((&'a ..,))`)
+                                  (and (vector? x) (= :re-bound (first x)) (nil? (second x)) (= 4 (count x)) (= :late (nth x 2)) (neg? (long (nth x 3))))
+                                  [:re-bound nil :inner (- -1 (long (nth x 3)))]
+                                  (and (vector? x) (= :re-bound (first x)) (string? (second x)) (= 3 (count x)) (= :late (nth x 2)))
+                                  [:re-bound (second x) :inner]
+                                  (and (vector? x) (#{:dyn :fnptr} (first x))) x
+                                  (vector? x) (mapv inner x)
+                                  (map? x) (into {} (for [[k v] x] [k (inner v)]))
+                                  :else x))]
+    (if fnish? (inner cl) cl)))
 
 (defn- register-obligations! [d args]
   (when *obligations*
@@ -335,7 +431,7 @@
       (when (and n (>= (count args) n))
         (swap! *obligations* conj [:trait [tr (vec (take n args))]])))
     (doseq [cl (fn-clauses d)]
-      (swap! *obligations* conj (erase (c/subst cl (vec args)))))))
+      (swap! *obligations* conj (erase (c/subst (fn-sugar-binder cl) (vec args)))))))
 
 (defn- instantiate-late
   "instantiate_binder_with_fresh_vars: a signature's late-bound regions (anonymous or named, not those a trait object's
@@ -397,15 +493,20 @@
 ;; queue 561 (C6 L3): the interface's inherent impls of T's key; for the root file's own ADT, those of its interface path
 ;; that another module file of the crate holds (adler2's `self.compute(bytes)` in lib.rs on its Adler32, the method in
 ;; algo.rs' `impl Adler32`), the root file's own impls left to local-impls
+(defn- other-file-impls
+  "The interface's impls BY-KEY (a {self-key [impl-path]} map) of the root file's own ADT D's interface path that another module
+  file of the crate holds; the root file's own impls (local ones, or of the root module itself) left out, should the interface
+  hold them too (an out-of-line module the file declares, adler2's algo, is another file's: its impls kept)"
+  [d by-key]
+  (when-let [p (c/ext-of-local d)]
+    (let [cp @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*)]
+      (remove (fn [ip] (let [par (c/path-parent ip)] (or (c/local-def-of-ext ip) (= par cp))))
+              (get by-key p)))))
+
 (defn- inherent-paths [t]
   (let [st (shallow t)]
     (if (and (= :adt (first st)) (number? (second st)))
-      ;; the root file's own impls (local ones, or of the root module itself) left out, should the interface hold them too (an
-      ;; out-of-line module the file declares, adler2's algo, is another file's: its impls kept)
-      (when-let [p (c/ext-of-local (second st))]
-        (let [cp @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*)]
-          (remove (fn [ip] (let [par (c/path-parent ip)] (or (c/local-def-of-ext ip) (= par cp))))
-                  (get (:inherent c/*si*) p))))
+      (other-file-impls (second st) (:inherent c/*si*))
       (when-let [k (self-key t)] (get (:inherent c/*si*) k)))))
 
 (defn- std-impl-instance
@@ -464,6 +565,19 @@
     (some (fn [d] (when (and (= tr (:parent d)) (= nm (second (:data d)))) [(:id d) (:kind d)])) (c/defs))
     (some (fn [[n k p]] (when (= n nm) [p k])) (:items (get (:traits c/*si*) tr)))))
 
+(declare sty-param-subst)
+
+(defn- fill-trait-args
+  "queue 600e (slice 22e): an interface clause's trait arguments (sty forms) with its omitted defaulted parameters given the
+  trait's defaults, each substituted with the arguments before it, as rustc's predicates always carry them (`T: BytewiseEq` is
+  `BytewiseEq<T, T>`: core's export wrote SliceContains' specialization's clause without the default `Rhs = Self`)"
+  [tp as]
+  (let [gs (:generics (get (:traits c/*si*) tp))]
+    (reduce (fn [acc g] (if (and (seq? g) (= 'type (first g)) (some? (nth g 2 nil)))
+                          (conj acc (sty-param-subst (nth g 2) acc))
+                          (reduced acc)))
+            (vec as) (drop (count as) gs))))
+
 (defn- impl-clauses
   "An impl's own clauses instantiated: [TRAIT ARGS] for a trait clause, [:proj AD ARGS TERM] for a projection"
   [ip args]
@@ -474,7 +588,7 @@
                          nil))
                (c/explicit-clauses ip)))
     (vec (keep (fn [c] (case (head c)
-                         trait [(nth c 1) (erase (c/subst (mapv c/sty->ty (nth c 2)) args))]
+                         trait [(nth c 1) (erase (c/subst (mapv c/sty->ty (fill-trait-args (nth c 1) (nth c 2))) args))]
                          proj [:proj (nth c 1) (erase (c/subst (mapv c/sty->ty (nth c 2)) args)) (erase (c/subst (c/sty->ty (nth c 3)) args))]
                          nil))
                (:predicates (get (:impls c/*si*) ip))))))
@@ -485,24 +599,32 @@
   [ip args]
   (every? (fn [c]
             (if (= :proj (first c))
-              (let [[_ ad as term] c n (normalize [:proj ad as])]
+              (let [[_ ad as term] c
+                    ;; (queue 600c: normalized on while it gives another projection: `<<I as IntoIterator>::IntoIter as
+                    ;; Iterator>::Item` by IntoIter's item bound to `<I as IntoIterator>::Item`, then the where clause's `&'a T`)
+                    n (loop [x [:proj ad as] k 0]
+                        (let [y (normalize x)] (if (and (< k 4) (vector? y) (= :proj (first y)) (not= y x)) (recur y (inc k)) y)))]
                 (if (= :proj (first n)) true (unify n term)))
               (holds? c)))
           (impl-clauses ip args)))
 
-(declare has-var? param-env alias-implements? deep-normalize)
+(declare has-var? param-env alias-implements? deep-normalize specializes?)
 
 (defn- mentions-param?
   "A type with a type parameter (or an alias, an opaque type) in it: where clauses may apply to it"
   [t]
   (let [t (shallow t)]
-    (cond (and (vector? t) (#{:param :proj :opaque} (first t))) true
+    (cond (and (vector? t) (#{:param :proj :opaque :ext-opaque} (first t))) true
           (tvar? t) false
           (vector? t) (boolean (some #(cond (vector? %) (mentions-param? %) (map? %) (some mentions-param? (vals %)) :else false) t))
           :else false)))
 
 (defn- erase-regions [t]
-  (cond (c/region? t) [:re-erased]
+  (cond (and (vector? t) (= :re-bound (first t)) (= :inner (nth t 2 nil))) t
+        (c/region? t) [:re-erased]
+        ;; (queue 600g: erase_regions keeps a trait object's own binder, dyn-binder: concrete-impls' arguments, Box<dyn for<'a>
+        ;; Fn(&'a Thread)>'s Drop::drop at `DG_..RL0_` in its drop glue)
+        (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase-regions t)
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase-regions %) (map? %) (into {} (for [[k v] %] [k (erase-regions v)])) :else %) (rest t)))
         (vector? t) (mapv erase-regions t)
         :else t))
@@ -511,17 +633,32 @@
 (def ^:dynamic *profile* nil)   ; TYPECK_PROFILE: atom, the impl candidates tried per [trait self-kind vars? evaluating]
 (def ^:dynamic *evaluating* false)   ; within holds?'s evaluation, whose bindings are rolled back: the first impl suffices
 
+(defn coroutine-sig
+  "queue 600 coroutines: a closure type's coroutine data ({:kind :movability :yield :resume}), nil for a closure"
+  [t]
+  (when (and (vector? t) (= :closure (first t)) (map? (nth t 2 nil))) (:coroutine (nth t 2))))
+
 (defn- impls-for
   "The impls (inherent, or of TRAIT) whose self type unifies with T (and the trait's other arguments with TARGS when
   given) and whose clauses hold: [impl args trait-ref], the first kept bound (an accepted program's impl is the one rustc
   selected)"
   [t trait & [targs]]
+  (if (and trait (coroutine-sig (shallow t)) (= trait (c/lang "coroutine")))
+    ;; queue 600 coroutines: the builtin Coroutine<R> impl, R the resume type
+    (if (unify (:resume (coroutine-sig (shallow t))) (first targs)) [:builtin [] [trait (into [t] targs)]] nil)
   (let [cands (if trait
                 (concat (local-impls true trait t)
                         ;; std's: those of the self type's key and the blanket ones (all when the type has no key)
-                        (let [k (self-key t) by (get (:trait-impls-by c/*si*) trait)]
+                        ;; (queue 600, slice 18: the root file's own trait by its interface path, its impls another module file
+                        ;; of the crate holds, the root file's own left to local-impls: std's os/fd/raw.rs `impl AsRawFd for
+                        ;; fs::File`'s `self.as_inner().as_raw_fd()`, sys/fs/unix.rs' `impl AsRawFd for File`)
+                        (let [k (self-key t) xt (when (number? trait) (c/ext-of-local trait))
+                              by (get (:trait-impls-by c/*si*) (or xt trait))]
                           (for [ip (let [st (shallow t)]
-                                     (cond (and (= :adt (first st)) (number? (second st))) (get by :blanket)   ; the crate's own type
+                                     (cond (and (= :adt (first st)) (number? (second st)))   ; the crate's own type
+                                           ;; (queue 600c: and its trait impls another module file holds, as inherent-paths
+                                           ;; takes its inherent ones: alloc's vec/spec_extend.rs' SpecExtend for Vec)
+                                           (concat (get by :blanket) (other-file-impls (second st) by))
                                            ;; an integer (float) variable: the integral (floating) types' impls
                                            (and (tvar? st) (#{:int :float} (second st)))
                                            (concat (for [k (keys by) :when (string? k)
@@ -529,7 +666,8 @@
                                                          ip (get by k)] ip)
                                                    (get by :blanket))
                                            k (concat (get by k) (get by :blanket))
-                                           :else (get (:trait-impls c/*si*) trait)))]
+                                           :else (get (:trait-impls c/*si*) (or xt trait))))
+                                :when (not (and xt (c/local-def-of-ext ip)))]
                             (std-impl-instance ip))))
                 (concat (local-impls false nil t)
                         (for [ip (inherent-paths t)] (std-impl-instance ip))))]
@@ -551,8 +689,32 @@
                       (unify self t)
                       (or (nil? targs) (unify-all (vec (rest (second tr))) (vec (take (dec (count (second tr))) targs))))
                       (impl-predicates-hold? ip args)))]
-      (let [key (when (and vars? *select-cache* (not *evaluating*) (zero? (long *depth*))) [trait (deep t) (deep targs)])]
+      (let [key (when (and vars? *select-cache* (not *evaluating*) (zero? (long *depth*))) [trait (deep t) (deep targs)])
+            ;; queue 600c: an alias bound candidate (assemble_candidates_from_projected_tys), which winnowing prefers over impls:
+            ;; a projection self type whose associated type's own bounds name the trait at its arguments (alloc's Cow::deref,
+            ;; `owned.borrow()` on <B as ToOwned>::Owned: ToOwned's `type Owned: Borrow<Self>`, not the blanket Borrow<T> for T)
+            abound (when (and trait (empty? envs) (= :proj (first st)))
+                     (let [[_ sad sargs] st]
+                       (if (number? sad)
+                         ;; the crate's own associated type (alloc's ToOwned::Owned while alloc is built): its item bounds
+                         (some (fn [cl] (when (and (= :trait (first cl)) (= trait (first (second cl))))
+                                          (let [bargs (vec (second (second cl))) s (snapshot)]
+                                            (if (or (nil? targs) (unify-all (vec (rest bargs)) (vec (take (dec (count bargs)) targs))))
+                                              [trait bargs]
+                                              (do (rollback! s) nil)))))
+                               (try (vec (for [cl (c/item-bounds sad) :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) (catch Throwable _ [])))
+                         (some (fn [[_ _ p bs]]
+                                 (when (= p sad)
+                                   (some (fn [b] (when (and (= 'trait (head b)) (= trait (nth b 1)))
+                                                   (let [bargs (erase (c/subst (mapv c/sty->ty (nth b 2)) (vec sargs)))
+                                                         s (snapshot)]
+                                                     (if (or (nil? targs) (unify-all (vec (rest bargs)) (vec (take (dec (count bargs)) targs))))
+                                                       [trait (vec bargs)]
+                                                       (do (rollback! s) nil)))))
+                                         bs)))
+                               (:items (get (:traits c/*si*) (c/path-parent sad)))))))]
        (cond
+        abound [:env [] abound]
         (= 1 (count (distinct envs)))
         (let [cl (first envs)] (when targs (unify-all (vec (rest (second (second cl)))) (vec (take (dec (count (second (second cl)))) targs)))) [:env [] (second cl)])
         (seq envs) :ambiguous
@@ -572,7 +734,20 @@
                                              (let [ok (try! c2)] (rollback! s) (when ok c2))))
                                   (rest cs))]
                   (if other
-                    (do (rollback! s) (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "ambiguous" trait (deep t) (deep targs) ip (first other)))) :ambiguous)
+                    ;; queue 600c: winnowing by specialization (candidate_should_be_dropped_in_favor_of): of the impls that
+                    ;; match, one that specializes every other is selected (alloc's `self.spec_extend(other.iter())`: the
+                    ;; `SpecExtend<&'a T, I>` impl over the blanket and TrustedLen ones, the trait's `&T` bound), else ambiguous
+                    (let [ms (cons c (filter (fn [c2] (when (and (not= ip (first c2)) (not= :env (first c2)))
+                                                        (rollback! s)
+                                                        (let [ok (try! c2)] (rollback! s) ok)))
+                                             (rest cs)))
+                          _ (rollback! s)
+                          leaf (when trait
+                                 (first (filter (fn [[a]] (every? (fn [[b]] (or (= a b) (specializes? a b))) ms)) ms)))]
+                      (rollback! s)
+                      (if (and leaf (try! leaf))
+                        (let [[lip largs _ ltr] leaf] [lip largs ltr])
+                        (do (rollback! s) (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "ambiguous" trait (deep t) (deep targs) ip (first other) (mapv first ms)))) :ambiguous)))
                     (do (reset! *vars* after) [ip args tr]))))
               (do (rollback! s) (recur (rest cs)))))))]
           ;; an ambiguous or failed goal's answer is the same while its variables are as they are (the evaluation
@@ -588,7 +763,7 @@
                     (when (and (has-var? (if (= :proj (first c)) (nth c 2) (second c)))
                                (not (#{(c/lang "sized") (c/lang "meta_sized")} (first (second o)))))
                       (swap! *obligations* conj o)))))))
-          r)))))))
+          r))))))))
 
 (defn- closure-sig
   "A closure type's signature {:inputs :output}: a local closure's (typeck's `[:closure TEXT SIG]`), or queue 472 a library
@@ -654,6 +829,44 @@
                      (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
         (param-env)))
 
+(defn- opaque-clauses
+  "An opaque type's item bounds, Self the type: the crate's own (`[:opaque CLAUSES ID ARGS]`'s), another module's or crate's
+  (queue 600, C6: `[:ext-opaque PATH ARGS]`, its bounds the interface's :opaques at PATH, Self written `(param -2 \"impl\")`,
+  instantiated with ARGS: std's gimli `self.mappings.iter().position(..)` on Lru::iter's `impl Iterator<Item = &T>`)"
+  [t]
+  (case (first t)
+    :opaque (second t)
+    :ext-opaque (when-let [ss (get (:opaques c/*si*) (second t))]
+                  (let [args (vec (nth t 2))
+                        self (fn self [x] (cond (= [:param -2 "impl"] x) t
+                                                (vector? x) (mapv self x)
+                                                (map? x) (into {} (for [[k v] x] [k (self v)]))
+                                                :else x))]
+                    (vec (for [b ss
+                               :let [cl (case (head b)
+                                          trait [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]]
+                                          proj [:proj (nth b 1) (mapv c/sty->ty (nth b 2)) (c/sty->ty (nth b 3))]
+                                          nil)]
+                               :when cl]
+                           (erase (self (c/subst cl args)))))))
+    nil))
+
+(defn- opaque-trait-bounds
+  "queue 600i: an opaque type's item bounds' trait clauses with their supertraits' (elaborate.rs, as rustc's candidates from an
+  opaque's item bounds see them): hashbrown's `equivalent_key(..) -> impl Fn(&(K, V)) -> bool` passed where `impl FnMut(&T) ->
+  bool` is wanted is FnMut with the bound's arguments, so K and V are T's (HashMap::insert's were left inference variables)"
+  [t]
+  ;; (the host's review, batch E: the bounds on the opaque type itself, Self it or the placeholder `[:param -2 "impl"]`, not
+  ;; collect's associated-type bounds among the clauses: `impl Iterator<Item: Conv>`'s `Item: Conv`, with `trait Conv:
+  ;; Into<u64>`, made `b.into()` u64)
+  (loop [todo (vec (filter #(and (= :trait (first %)) (#{t [:param -2 "impl"]} (first (second (second %))))) (opaque-clauses t)))
+         seen #{} out [] n 0]
+    (if (or (empty? todo) (> n 8))
+      out
+      (let [seen (into seen todo)
+            more (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))))]
+        (recur more seen (into out todo) (inc n))))))
+
 (defn- alias-bound-projection
   "An alias self type's item bounds (the crate's associated types' explicit_item_bounds; an opaque type's bounds): a
   projection clause on the alias for AD, its term"
@@ -668,11 +881,29 @@
                                       :when (= p sad)
                                       b bs :when (= 'proj (head b))]
                                   [:proj (nth b 1) (mapv c/sty->ty (nth b 2)) (c/sty->ty (nth b 3))])))]
-              (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
-                               (let [cl (erase (c/subst cl (vec sargs))) s (snapshot)]
-                                 (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
-                    bounds))
-      :opaque (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl))) (nth cl 3))) (second self))
+              (or (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
+                                   (let [cl (erase (c/subst cl (vec sargs))) s (snapshot)]
+                                     (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
+                        bounds)
+                  ;; (queue 600c: else the projection clauses of the trait bounds' supertraits, every level, as elaborate.rs
+                  ;; does: `<<Self as Float>::Int as BitAnd>::Output` under `type Int: Int`, Int's `BitAnd<Output = Self>`)
+                  (let [tbs (vec (for [cl (if (number? sad)
+                                            bounds
+                                            (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
+                                                       b bs :when (= 'trait (head b))]
+                                                   [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))
+                                       :when (= :trait (first cl))]
+                                   (erase (c/subst cl (vec sargs)))))]
+                    (loop [todo tbs seen #{} n 0]
+                      (when (and (seq todo) (<= n 8))
+                        (let [sups (mapcat #(trait-supers (second %)) todo)]
+                          (or (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
+                                               (let [s (snapshot)]
+                                                 (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
+                                    sups)
+                              (let [seen (into seen todo)]
+                                (recur (vec (distinct (remove seen (filter #(= :trait (first %)) sups)))) seen (inc n))))))))))
+      (:opaque :ext-opaque) (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl))) (nth cl 3))) (opaque-clauses self))
       nil)))
 
 (defn- resolve-vars
@@ -713,17 +944,29 @@
       t
       ;; a rigid self type (a parameter, an alias): the parameter environment's projection clauses, then the alias's item
       ;; bounds (project.rs: assemble_candidates_from_param_env, assemble_candidates_from_object_ty/trait_def)
-      (and (#{:param :proj :opaque} (first self)) (or (env-projection ad args) (alias-bound-projection ad args)))
+      (and (#{:param :proj :opaque :ext-opaque} (first self)) (or (env-projection ad args) (alias-bound-projection ad args)))
       (or (env-projection ad args) (alias-bound-projection ad args))
       ;; another self type with a parameter in it (`&'b Iter1`): a where clause's projection first, then the impls (a
       ;; blanket impl's for a rigid type too: `impl<I: Iterator> IntoIterator for I`)
       (and (mentions-param? self) (env-projection ad args))
       (env-projection ad args)
       ;; the builtin DiscriminantKind (discriminant_ty): an enum's repr type, any other type's u8
-      (and (= "core::marker::DiscriminantKind::Discriminant" ad) (not (#{:param :proj :opaque} (first self))))
+      (and (= "core::marker::DiscriminantKind::Discriminant" ad) (not (#{:param :proj :opaque :ext-opaque} (first self))))
       (if (and (= :adt (first self)) (enum? (second self))) (discr-ty (second self)) [:uint "u8"])
+      ;; queue 600 coroutines: the builtin Coroutine impl's Yield and Return
+      (and (coroutine-sig self) (#{(c/lang "coroutine_yield") (c/lang "coroutine_return")} ad))
+      (let [co (coroutine-sig self)] (unify (:resume co) (second args)) (if (= ad (c/lang "coroutine_yield")) (:yield co) (:output (nth self 2))))
       (and (= "core::ops::function::FnOnce::Output" ad) (#{:closure :fndef :fnptr} (first self)))
       (or (callable-output self) t)
+      ;; queue 600g: a trait object's own projection bound (project.rs' assemble_candidates_from_object_ty: `<dyn FnOnce() +
+      ;; Send as FnOnce<()>>::Output`, Box<dyn FnOnce()>'s call_once in std's thread spawn)
+      (and (= :dyn (first self)) (string? ad)
+           (some (fn [[pn pas _]] (and (= pn ad) (= (count pas) (count (rest args))))) (:projections (second self))))
+      (or (some (fn [[pn pas pt]]
+                  (when (and (= pn ad) (= (count pas) (count (rest args))))
+                    (let [s (snapshot)] (if (unify-all (vec pas) (vec (rest args))) pt (do (rollback! s) nil)))))
+                (:projections (second self)))
+          t)
       :else
       (let [tr (c/def-parent ad)
             nm (if (number? ad) (second (:data (c/def-of ad))) (c/path-name ad))
@@ -742,7 +985,8 @@
 
 (defn- deep-normalize [t]
   (let [t (if (vector? t) (deep t) t)]
-    (cond (not (vector? t)) t
+    (cond (map? t) (into {} (for [[k v] t] [k (deep-normalize v)]))
+          (not (vector? t)) t
           (= :proj (first t)) (let [n (normalize t)] (if (= n t) t (deep-normalize n)))
           (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (deep-normalize %) (map? %) (into {} (for [[k v] %] [k (deep-normalize v)])) :else %) (rest t)))
           (vector? t) (mapv deep-normalize t)
@@ -778,13 +1022,161 @@
 
 (def ^:dynamic *strict-params* false)   ; RF12: a parameter's clause holds by the parameter environment alone (copy-ty?)
 
+(declare variants-any all-fields-of-variant)
+(defn- freeze?
+  "queue 600 (slice 16): the auto trait Freeze (lang freeze, library/core/src/marker.rs) of a type, as rustc's auto trait
+  candidates evaluate it structurally: UnsafeCell (`impl !Freeze for UnsafeCell<T>`) and a trait object (no Freeze bound) not;
+  references, raw pointers, PhantomData, scalars, functions not (marker_impls!'s impls); a tuple, an array, a slice, a closure's
+  upvars and an ADT's fields at its arguments by their elements; a parameter, a variable or an alias assumed (as holds? assumes
+  them); an ADT already on the path (a recursive type) holds, as the coinductive auto trait cycle does"
+  [t seen]
+  (let [t (shallow t)]
+    (if-not (and (vector? t) (keyword? (first t)))
+      true
+      (case (first t)
+        :adt (let [d (second t) args (vec (nth t 2 []))]
+               (cond (or (= d "core::cell::UnsafeCell") (= d (c/lang "unsafe_cell"))) false
+                     (or (= d "core::marker::PhantomData") (= d (c/lang "phantom_data"))) true
+                     (contains? seen t) true
+                     :else (try (every? (fn [v] (every? (fn [[_ ft]] (freeze? (c/subst ft args) (conj seen t)))
+                                                        (all-fields-of-variant (if (map? v) (or (:path v) (:id v)) v))))
+                                        (variants-any d))
+                                (catch Throwable _ true))))
+        (:tuple) (every? #(freeze? % seen) (second t))
+        (:array :slice) (freeze? (second t) seen)
+        :dyn false
+        :closure (every? #(freeze? % seen) (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t)))
+        true))))
+
+;; queue 600e (C2, begin_panic's `Payload<u64>: PanicPayload`, whose impl needs `A: Send`): the auto traits but Freeze (freeze?),
+;; library/core/src/marker.rs' and panic/unwind_safe.rs' `auto trait`s
+(def ^:private auto-trait-paths
+  #{"core::marker::Send" "core::marker::Sync" "core::marker::Unpin" "core::marker::UnsafeUnpin"
+    "core::panic::unwind_safe::UnwindSafe" "core::panic::unwind_safe::RefUnwindSafe"})
+
+(def ^:private negative-impls-cache (atom nil))
+
+(defn- negative-impls
+  "queue 600e: the interface's negative impls of the auto trait TR whose self type's key is K (`impl<T: ?Sized> !Send for *const
+  T`), which add-iface-impl leaves out of selection's indices: an index by trait and key, made once per interface"
+  [tr k]
+  (let [si c/*si* v @negative-impls-cache
+        idx (if (and v (identical? si (:si v)))
+              (:idx v)
+              (let [idx (reduce (fn [acc [ip m]]
+                                  (if (and (:negative m) (:trait m) (auto-trait-paths (nth (:trait m) 1)))
+                                    (update-in acc [(nth (:trait m) 1) (self-key (c/sty->ty (:self m)))] (fnil conj []) ip)
+                                    acc))
+                                {} (:impls si))]
+                (reset! negative-impls-cache {:si si :idx idx})
+                idx))]
+    (get-in idx [tr k])))
+
+(declare holds?)
+
+(def ^:private ^:dynamic *auto-path*
+  "queue 600k: the auto-trait goals in progress, each [TR T] (T resolved deep), across auto-holds?'s structural steps and its impl
+  branch's where clauses alike (an impl's clause goes back through holds? into auto-holds?): a goal met again is a cycle, which
+  holds, as rustc's auto traits are coinductive across the whole stack (`ANode { next: Option<Arc<ANode>> }: Send` through Arc's
+  `T: Send + Sync`, the trait part of the key: the cycle alternates Send and Sync)"
+  #{})
+
+(defn- auto-impl-head
+  "queue 600k: T's head as rustc's SimplifiedType keeps it for an auto trait's relevant impls (for_each_relevant_impl): a reference's
+  and a raw pointer's with their mutability (self-key's \"prim:ref\" holds both, so core's `Send for &T` was taken as
+  `&mut T`'s impl, and `&mut u8: Send` came out false); nil for another type, whose impls self-key's index already keeps apart"
+  [t]
+  (let [t (shallow t)]
+    (when (vector? t)
+      (case (first t)
+        :ref [:ref (boolean (nth t 2 nil))]
+        :ptr [:ptr (boolean (second t))]
+        nil))))
+
+(defn- local-negative-impl? [id] (boolean (get-in (:node (c/def-of id)) [:of-trait :negative])))
+
+(defn- auto-holds?
+  "queue 600e (C2): the auto trait TR (a path; TR0 as the clause names it) of a type T, as rustc's selection evaluates it: when an
+  impl of TR exists for T's root (assemble_candidates_from_auto_impls' for_each_relevant_impl: the interface's positive or negative
+  impls by T's key, the crate's by T's head; queue 600k: a reference's or raw pointer's with its mutability, SimplifiedType's, a
+  root-file ADT's in another module file of the crate too, other-file-impls), those alone decide, a negative one whose self type
+  unifies refusing (queue 600k: the crate's own negative impls among them, never taken as positive); else the auto impl candidate, TR
+  of each constituent type (constituent_types_for_ty): an ADT's fields at its arguments (PhantomData's argument), a tuple's elements,
+  an array's or slice's element, a reference's or raw pointer's pointee, a closure's upvars; scalars, str, !, function items and
+  pointers have none; a trait object by its auto traits (the object candidate); a parameter, a variable or an alias assumed (as holds?
+  assumes them); a goal already in progress holds (the coinductive auto trait cycle, *auto-path*, through impl where clauses too).
+  Still assumed where rustc decides otherwise (the host's review of 2026-12-06): the crate's own closures (typeck's closure type has
+  no upvars yet), a coroutine's witness and static coroutines' Unpin, opaque types (not revealed), extern types"
+  [tr tr0 t]
+  (let [t (shallow t)]
+    (cond
+      (not (and (vector? t) (keyword? (first t)))) true
+      (or (tvar? t) (#{:param :proj :opaque :ext-opaque :unknown} (first t))) true
+      (= :dyn (first t)) (boolean (dyn-implements? t tr))
+      :else
+      (let [goal [tr (deep t)]]
+        (cond
+          (contains? *auto-path* goal) true
+          ;; (a type that grows without end on the path, which rustc refuses with an overflow: assumed, as a parameter is)
+          (> (count *auto-path*) 256) true
+          :else
+          (binding [*auto-path* (conj *auto-path* goal)]
+            (let [k (self-key t)
+                  h (auto-impl-head t)
+                  head-ok? (fn [st] (or (nil? h) (= h (auto-impl-head st))))
+                  ;; (queue 600k: a root-file ADT's impls another module file of the crate holds, as impls-for takes them)
+                  ext (when (and (= :adt (first t)) (number? (second t))) (c/ext-of-local (second t)))
+                  iface-ok? (fn [ip] (or (nil? h) (try (head-ok? (c/sty->ty (:self (get (:impls c/*si*) ip)))) (catch Exception _ true))))
+                  ;; (queue 600k: and a type without a head, a pattern type's `[:err ..]` (NonNull's, UsizeNoHighBit's field), meets
+                  ;; only an impl for a parameter: local-impls lets every impl through for it, and a crate's own `unsafe impl Send
+                  ;; for X` made Vec<u8>: Send false through RawVecInner's Cap)
+                  th (type-head t)
+                  locals (filter (fn [[_ _ st itr]] (and (= tr (let [d (first itr)] (or (c/ext-of-local d) d))) (head-ok? st)
+                                                         (or (some? th) (nil? (type-head (shallow st))))))
+                                 (local-impls true nil t))
+                  pos (concat (filter iface-ok? (concat (when k (get-in c/*si* [:trait-impls-by tr k]))
+                                                        (when ext (other-file-impls (second t) (get-in c/*si* [:trait-impls-by tr])))))
+                              (remove #(local-negative-impl? (first %)) locals))
+                  neg (filter iface-ok? (concat (when k (negative-impls tr k)) (when ext (negative-impls tr ext))))
+                  lneg (filter #(local-negative-impl? (first %)) locals)]
+              (if (or (seq pos) (seq neg) (seq lneg))
+                (and (not-any? (fn [ip] (let [[_ _ st _] (std-impl-instance ip) sn (snapshot) ok (unify st t)] (rollback! sn) ok)) neg)
+                     (not-any? (fn [[_ _ st _]] (let [sn (snapshot) ok (unify st t)] (rollback! sn) ok)) lneg)
+                     (let [sn (snapshot) r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for t tr0 []))]
+                       (rollback! sn)
+                       (boolean r)))
+                (let [parts (case (first t)
+                              :adt (let [d (second t) args (vec (nth t 2 []))]
+                                     (if (or (= d "core::marker::PhantomData") (= d (c/lang "phantom_data")))
+                                       (take 1 (remove c/region? args))
+                                       (for [v (variants-any d) [_ ft] (all-fields-of-variant (if (map? v) (or (:path v) (:id v)) v))]
+                                         (c/subst ft args))))
+                              :tuple (second t)
+                              (:array :slice) [(second t)]
+                              (:ref :ptr) [(last t)]
+                              :closure (rest (some #(when (and (vector? %) (= :upvars (first %))) %) t))
+                              [])]
+                  ;; (queue 600k: an error of the fields' lookup assumed, as before; a StackOverflowError no longer: the cycle that
+                  ;; made it is a goal on the path now)
+                  (try (every? #(auto-holds? tr tr0 %) parts) (catch Exception _ true)))))))))))
+
 (defn holds?
   "Selection of a trait clause [TRAIT ARGS] (the solver's slice, RF8): Sized by the self type, a variable or a parameter
   assumed (an accepted program's obligation), else an impl whose header unifies and whose own clauses hold"
   [[tr args]]
   (let [self (shallow (first args))]
     (cond
-      (= (or (c/ext-of-local tr) tr) (c/lang "sized")) (not (unsized? self))
+      ;; (queue 600e, slice 22e: a type parameter is Sized by its parameter environment's clause, the implicit sizedness
+      ;; bound collect writes unless `?Sized`: OsString's `impl<T: ?Sized + AsRef<OsStr>> From<&T>` probes
+      ;; `s.spec_to_os_string()` past `T` (the blanket `impl<T: AsRef<OsStr>> SpecToOsString for T` needs T: Sized) to `&T`
+      ;; by autoref, as rustc's probe does; a parameter with no clause of the environment's at all is assumed, as before)
+      (= (or (c/ext-of-local tr) tr) (c/lang "sized"))
+      (if (= :param (first self))
+        (let [env (param-env)
+              of-self (filter (fn [cl] (and (= :trait (first cl)) (= self (shallow (first (second (second cl))))))) env)
+              sized? (fn [cl] (= (c/lang "sized") (let [d (first (second cl))] (or (c/ext-of-local d) d))))]
+          (or (empty? of-self) (boolean (some sized? of-self))))
+        (not (unsized? self)))
       ;; (RF13c: in marker.rs these are the root file's own traits)
       (#{(c/lang "meta_sized") (c/lang "pointee_sized")} (or (c/ext-of-local tr) tr)) true
       ;; RF13e: Destruct holds for every type (its builtin candidate; the `[const]` bounds' constness is not checked here)
@@ -793,18 +1185,32 @@
       ;; impls, Box's `impl<Args: Tuple, F: Fn<Args> + ?Sized, A: Allocator> Fn<Args> for Box<F, A>`); a variable or a
       ;; parameter falls through to the rules below, any other type has no candidate
       (and (= (or (c/ext-of-local tr) tr) (c/lang "tuple_trait")) (= :tuple (first self))) true
+      ;; queue 600 (slice 16): the auto trait Freeze of a concrete type, structurally (freeze?): the small sorts' specialization on
+      ;; `T: FreezeMarker` (`impl<T: Freeze> FreezeMarker for T`, smallsort's UnstableSmallSortTypeImpl's impl for T: FreezeMarker),
+      ;; which rustc selects for a type without interior mutability
+      (and (= (or (c/ext-of-local tr) tr) (c/lang "freeze")) (not (tvar? self)) (not= :param (first self))) (freeze? self #{})
       (dyn-implements? self tr) true
+      ;; queue 600e (C2): the other auto traits of a concrete type, as rustc's selection (auto-holds?): `u64: Send`, which no impl
+      ;; names, held false here before, and begin_panic's `impl<A: Send + 'static> PanicPayload for Payload<A>` never applied (mono's
+      ;; vtable of `&mut Payload<u64>` as `&mut dyn PanicPayload` refused: "a builtin candidate")
+      (and (auto-trait-paths (or (c/ext-of-local tr) tr)) (vector? self) (not (tvar? self))
+           (not (#{:param :proj :opaque :ext-opaque :unknown :dyn} (first self))))
+      (auto-holds? (or (c/ext-of-local tr) tr) tr self)
       ;; an alias's item bounds (assemble_candidates_from_projected_tys)
       (alias-implements? self tr) true
       ;; the builtin impls: closures, function items and pointers implement the Fn traits (their signature's inputs the
       ;; arguments' tuple, unified: a closure's parameters from an impl's `F: FnMut(char) -> bool`); closures Clone and Copy
+      ;; queue 600 coroutines: the builtin Coroutine<R> impl (assemble_coroutine_candidates): R the resume type
+      (and (coroutine-sig self) (= tr (c/lang "coroutine")))
+      (let [sn (snapshot)] (or (unify (:resume (coroutine-sig self)) (second args)) (do (rollback! sn) false)))
+      (and (coroutine-sig self) (fn-traits tr)) false
       (and (#{:closure :fndef :fnptr} (first self)) (fn-traits tr))
       (let [sig (case (first self) :closure (closure-sig self) :fndef (sig-of self) :fnptr (erase (second self)))
             tup (some-> (second args) shallow)]
         (if (and (= :tuple (first tup)) (= (count (second tup)) (count (:inputs sig))))
           (unify-all (vec (:inputs sig)) (vec (second tup)))
           true))
-      (and (#{:closure :fndef :fnptr} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} tr)) true
+      (and (#{:closure :fndef :fnptr} (first self)) (nil? (coroutine-sig self)) (#{"core::clone::Clone" "core::marker::Copy"} tr)) true
       ;; RF13e: the builtin Copy and Clone of tuples and arrays (builtin_copy_clone_conditions: their elements'), `()`
       ;; among them (`Result<(), fmt::Error>: Copy`)
       (and (#{:tuple :array} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} (or (c/ext-of-local tr) tr)))
@@ -824,10 +1230,23 @@
           (binding [*depth* (inc (long *depth*))] (impls-for self tr (vec (rest args)))))
         true)
       (and *strict-params* (= :param (first self)))
-      (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))) (= self (shallow (first (second (second cl))))))) (param-env)))
+      (or (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))) (= self (shallow (first (second (second cl))))))) (param-env)))
+          ;; queue 600 (slice 18): or a blanket impl whose own clauses hold, still strictly (consider_probe evaluates the
+          ;; nested obligations by impls too: str::pattern's `self.0.next_match()` on MultiCharEqSearcher<'a, F> needs
+          ;; `F: MultiCharEq`, from `impl<F> MultiCharEq for F where F: FnMut(char) -> bool`; ba125a5e9 took the
+          ;; parameter environment alone, and CharPredicateSearcher's next_match and Pattern for F's into_searcher lost
+          ;; their callees)
+          (and (<= (long *depth*) 4)
+               (let [s (snapshot)
+                     r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for self tr (vec (rest args))))]
+                 (rollback! s)
+                 (boolean r))))
       (or (tvar? self) (= :param (first self)) (= [:unknown] self)) true
       ;; a cycle or a chain too deep: not proven (the old solver's overflow is an error, never a success)
-      (> (long *depth*) 4) false
+      ;; (queue 600c, slice 31c: 8 levels, not 4: core's exp_u128's `for` over StepBy<Rev<Skip<Range<usize>>>> needs
+      ;; IntoIterator → Iterator for StepBy → Rev → Skip: DoubleEndedIterator → Range: ExactSizeIterator, five deep; rustc's
+      ;; limit is the recursion limit, 128)
+      (> (long *depth*) 8) false
       ;; evaluation (the bindings rolled back): whether some impl may apply, no winnowing needed
       :else (let [s (snapshot)
                   r (binding [*depth* (inc (long *depth*)) *evaluating* true] (impls-for self tr (vec (rest args))))]
@@ -856,23 +1275,63 @@
 
 (def ^:dynamic *scope-traits* nil)   ; std's traits in scope: the edition's prelude's and those the crate imports
 
+(defn- use-traits
+  "The std traits the use items of the definitions DS name (a glob of a module, its traits)"
+  [ds]
+  (let [kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))]
+    (for [d ds u (:uses d)
+          :let [names (mapv :ident (:path u))
+                names (if (= "$crate" (first names)) (assoc names 0 (or (:krate u) "core")) names)
+                r (try (c/resolve-written names (:id d)) (catch Throwable _ nil))]
+          :when (= :ext (first r))
+          p (if (= :glob (:use u)) (kids (second r)) [(second r)])
+          :when (get (:traits c/*si*) p)]
+      p)))
+
+(defn- block-scope-traits
+  "queue 600d: the std traits the use items in the blocks around the typeck root D's body name (a use in a function's block,
+  its def that function's or a closure's, in scope there alone: print_quoted_escaped_chars' `use core::fmt::Write`, not in
+  print_path), the module-level ones being std-traits-in-scope's"
+  [d]
+  (let [up (fn [x] (take-while #(and % (not (:module %))) (iterate #(some-> (:parent %) c/def-of) x)))]
+    (use-traits (distinct (concat (up d)
+                                  ;; a use in a closure's block (its def the closure's, below D)
+                                  (for [x (c/defs) :when (and (seq (:uses x)) (not (:module x)) (not= (:id x) (:id d))
+                                                              (some #(= (:id d) (:id %)) (up x)))]
+                                    x))))))
+
+(defn module-use-traits
+  "The std traits the crate's module use items name (a glob of a module, its traits); within collect/with-crate. A root
+  module's `use super::*` when the parent is another run's module file (one of core's module files, each a run of its
+  own): the traits that run's module items name, as its native interface recorded them (si's :mod-traits; core_simd's
+  ops/assign.rs's `use super::*` takes ops.rs's private `use core::ops::{BitAnd, BitOr, BitXor}`, rustc's glob import
+  of the parent's imports, for `self.bitand(rhs)` in BitAndAssign's bitand_assign)"
+  []
+  (let [kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))
+        cp (str @(requiring-resolve 'arbace.rust.front.resolve/*crate-path*))]
+    ;; RIND5: a macro's `use $crate::..` (simd_swizzle!'s `use $crate::simd::Swizzle` in its block): the macro's crate
+    ;; (the use's :krate, else core, as res-def takes a std macro's $crate)
+    (for [d (c/defs) :when (:module d) u (:uses d)
+          :let [names (mapv :ident (:path u))
+                names (if (= "$crate" (first names)) (assoc names 0 (or (:krate u) "core")) names)
+                r (try (c/resolve-written names (:id d)) (catch Throwable _ nil))
+                _ (when (System/getenv "TYPECK_USES") (binding [*out* *err*] (println "use" (pr-str names) (pr-str r) (boolean (get (:traits c/*si*) (second r))))))
+                parent (when (and (nil? r) (= :glob (:use u)) (= ["super"] names) (= 0 (:id d)) (str/includes? cp "::"))
+                         (subs cp 0 (.lastIndexOf ^String cp "::")))]
+          :when (or (= :ext (first r)) parent)
+          p (cond parent (get (:mod-traits c/*si*) parent)
+                  (= :glob (:use u)) (kids (second r))
+                  :else [(second r)])
+          :when (get (:traits c/*si*) p)]
+      p)))
+
 (defn- std-traits-in-scope
-  "The resolver's traits_in_scope for std's traits (crate-wide): the prelude's traits and every trait a use item names
-  (a glob of a module, its traits)"
+  "The resolver's traits_in_scope for std's traits (crate-wide): the prelude's traits and every trait a module's use item
+  names (module-use-traits); a block's, its body's alone (block-scope-traits)"
   []
   (let [pre (str c/*root-crate* "::prelude::rust_" (if (= 2015 c/*edition*) 2015 c/*edition*))
-        kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))
-        ;; RIND5: a macro's `use $crate::..` (simd_swizzle!'s `use $crate::simd::Swizzle` in its block): the macro's crate
-        ;; (the use's :krate, else core, as res-def takes a std macro's $crate)
-        uses (for [d (c/defs) u (:uses d)
-                   :let [names (mapv :ident (:path u))
-                         names (if (= "$crate" (first names)) (assoc names 0 (or (:krate u) "core")) names)
-                         r (try (c/resolve-written names (:id d)) (catch Throwable _ nil))]
-                   :when (= :ext (first r))
-                   p (if (= :glob (:use u)) (kids (second r)) [(second r)])
-                   :when (get (:traits c/*si*) p)]
-               p)]
-    (set (concat (kids pre) uses))))
+        kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))]
+    (set (concat (kids pre) (module-use-traits)))))
 
 (defn- traits-in-scope
   "The traits a method call may name: the crate's own, then std's in scope (*scope-traits*)"
@@ -901,7 +1360,14 @@
                    (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
                               b bs :when (= 'trait (head b))]
                           [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))]
-      (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl)))) (erase (c/subst (second (second cl)) (vec sargs))))) bounds))))
+      (or (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl)))) (erase (c/subst (second (second cl)) (vec sargs))))) bounds)
+          ;; (queue 600c: else through the bounds' supertraits, every level, as elaborate.rs does: FloatExt::integer_decode's
+          ;; `bits & Self::EXP_MASK` on `<Self as Float>::Int` under `type Int: Int`, Int's `BitAnd<Output = Self>`)
+          (loop [todo (vec (for [cl bounds :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) seen #{} n 0]
+            (when (and (seq todo) (<= n 8))
+              (or (some (fn [cl] (when (= tr (first (second cl))) (second (second cl)))) todo)
+                  (let [seen (into seen todo)]
+                    (recur (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo))))) seen (inc n))))))))))
 
 (defn- alias-implements?
   "An alias self type's item bounds name the trait: a projection's (the crate's associated type's bounds, std's from
@@ -914,8 +1380,18 @@
                          (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
                                     b bs :when (= 'trait (head b))]
                                 [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))]
-            (boolean (some (fn [cl] (and (= :trait (first cl)) (or (= tr (first (second cl))) (some #(= tr (first (second %))) (trait-supers (second cl)))))) bounds)))
-    :opaque (boolean (some (fn [cl] (and (= :trait (first cl)) (= tr (first (second cl))))) (second self)))
+            ;; (queue 600d: the bounds elaborated through every level of supertraits, as elaborate.rs does: gimli's
+            ;; `<R as Reader>::Offset: Clone` by ReaderOffset's Copy's Clone, the derived Clone of IncompleteLineProgram)
+            (boolean (some (fn [cl] (and (= :trait (first cl))
+                                         (loop [todo [cl] seen #{} n 0]
+                                           (cond (empty? todo) false
+                                                 (some #(= tr (first (second %))) todo) true
+                                                 (> n 8) false
+                                                 :else (let [seen (into seen todo)
+                                                             more (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))]
+                                                         (recur (vec (distinct more)) seen (inc n)))))))
+                           bounds)))
+    (:opaque :ext-opaque) (boolean (some (fn [cl] (= tr (first (second cl)))) (opaque-trait-bounds self)))
     false))
 
 (defn- has-self-param?
@@ -987,6 +1463,21 @@
                                bounds (into bounds (mapcat (fn [cl] (trait-supers (second cl))) bounds))]
                            (for [cl bounds :when (= :trait (first cl))]
                              (let [[tr as] (second cl)] [:trait [tr (vec (cons st (rest as)))]]))))))))
+     ;; queue 600 (C6): a trait object's principal and its supertraits (assemble_inherent_candidates_from_object), in scope
+     ;; or not: std's panicking default_hook's `err.write_fmt(..)` on `&mut dyn io::Write`, Write not imported there
+     (let [st (shallow t)]
+       (when (and (= :dyn (first st)) (:principal (second st)))
+         (let [[ptr pargs] (:principal (second st))]
+           (some (fn [tr]
+                   (let [s (snapshot)]
+                     (when-let [[def k] (trait-item tr nm)]
+                       (or (when (= "AssocFn" (str k))
+                             (try-def def (vec (cons st (if (= tr ptr) pargs (rest (fresh-args tr)))))))
+                           (do (rollback! s) nil)))))
+                 (loop [queue [ptr] seen []]
+                   (if-let [d (first queue)]
+                     (recur (into (vec (rest queue)) (remove (set (conj seen d)) (supertraits-of d))) (conj seen d))
+                     (distinct seen)))))))
      ;; traits in scope (assemble_extension_candidates_for_trait): Self a fresh variable, the method's self type unified
      ;; with the adjusted receiver, then `Self: Trait` proven (an impl, or a parameter's bound)
      (some (fn [tr]
@@ -1003,7 +1494,11 @@
                                 (dyn-implements? self tr)
                                 ;; an alias's item bounds (a projection's, an opaque type's)
                                 (alias-implements? self tr)
-                                (let [sn (snapshot) ok (impls-for self tr (vec (rest targs)))]
+                                ;; queue 600 (slice 15): the impl's clauses on a parameter proven by the parameter environment
+                                ;; alone (consider_probe evaluates the impl's nested obligations): gimli's `self.find(0)` on
+                                ;; `&mut Self` (Self: Reader) is not `<&mut Self as Iterator>::find` by `impl<I: Iterator +
+                                ;; ?Sized> Iterator for &mut I` at autoref, Self no Iterator; it is Reader::find at the next step
+                                (let [sn (snapshot) ok (binding [*strict-params* true] (impls-for self tr (vec (rest targs))))]
                                   (when (> (count targs) 1) (rollback! sn))
                                   ok)))
                      (do (when (and *obligations* (> (count targs) 1)) (swap! *obligations* conj [:trait [tr targs]])) r)
@@ -1043,6 +1538,23 @@
                                             ["Pointer" [:ref [:re-erased] (= ar :mut) unsized]]]))]))
             [:not :mut]))))))
 
+;; queue 600 (rust-host-1203b): supertrait_item_shadowing (probe.rs's collapse_candidates_to_subtrait_pick): of the traits
+;; in scope that name the item, one whose (elaborated) supertraits hold another candidate shadows it, so the subtraits are
+;; tried first (supertrait-shadowing/assoc-const.rs: `i32::CONST` and `T::CONST` with `T: C`, C: B: A, are B's); without the
+;; feature such a pair is ambiguous and the program rejected, so the order of the others stays
+(defn- subtraits-first [trs]
+  (let [trs (vec trs)]
+    (if (< (count trs) 2)
+      trs
+      (let [sup* (fn [d] (loop [q (vec (try (supertraits-of d) (catch Throwable _ nil))) seen #{}]
+                           (if-let [x (first q)]
+                             (if (seen x) (recur (subvec q 1) seen)
+                                 (recur (into (subvec q 1) (try (supertraits-of x) (catch Throwable _ nil))) (conj seen x)))
+                             seen)))
+            sups (into {} (for [t trs] [t (sup* t)]))
+            shadowed? (fn [t] (some #(and (not= % t) (contains? (get sups %) t)) trs))]
+        (into (vec (remove shadowed? trs)) (filter shadowed? trs))))))
+
 (defn probe-assoc-fn
   "A type-relative value path's definition (`Vec::new`, `String::from`, `i32::MAX`): an inherent impl's function or
   constant (its type), else a trait's for the type"
@@ -1051,7 +1563,25 @@
               (let [s (snapshot)]
                 (if (try-unify self t)
                   (if-let [[def k] (impl-item ip nm)]
-                    (cond (= "AssocFn" k) (let [own (drop (count args) (fresh-args def))] [:fndef def (into (vec args) own)])
+                    (cond (= "AssocFn" k) (let [own (drop (count args) (fresh-args def))]
+                                            ;; queue 600e (slice 31e): an impl parameter its where clause's projection alone
+                                            ;; determines (gimli's `impl<R, Offset> LineInstruction<R, Offset> where R:
+                                            ;; Reader<Offset = Offset>`, a value path `LineInstruction::parse` whose signature
+                                            ;; names R alone): the clause's obligation, the variable the projection (rustc's
+                                            ;; `<R as Reader>::Offset` once R is known), not left `_` in the call's arguments
+                                            (doseq [c (try (impl-clauses ip args) (catch Throwable _ nil))
+                                                    :when (= :proj (first c))
+                                                    :let [[_ ad as term] c]
+                                                    :when (and (tvar? (shallow term)) (= :ty (second (shallow term))))
+                                                    ;; queue 600 (slice 25): not a callable's FnOnce::Output while the callable is
+                                                    ;; unknown: the closure's signature is deduced from that pending obligation
+                                                    ;; (deduce_closure_signature), and the variable bound to the projection made
+                                                    ;; it its own return type (addr2line's `LoopingLookup::new_complete` under
+                                                    ;; `L: FnOnce(Option<Arc<Dwarf<R>>>) -> T`: find_function_or_location's
+                                                    ;; export overflowed the stack, std's find_frames refused)
+                                                    :when (not (and (= "core::ops::function::FnOnce::Output" ad) (tvar? (shallow (first as)))))]
+                                              (unify term (normalize [:proj ad as])))
+                                            [:fndef def (into (vec args) own)])
                           (str/starts-with? (str k) "AssocConst")
                           (do (when *assoc-const* (reset! *assoc-const* [def (vec args)]))
                           (if (number? def)
@@ -1069,7 +1599,17 @@
                 (if (and (str/starts-with? (str k) "AssocConst") (or (number? def) (get (:consts c/*si*) def)))
                   ;; a trait's associated constant for the type: its declared type with Self the type (RF13c: std's
                   ;; trait's too, `T::IS_ZST` through SizedTypeProperties' blanket impl; THIR's NamedConst at the trait's item)
-                  (let [targs (vec (cons t (drop 1 (fresh-args tr)))) s (snapshot) ok (impls-for t tr (vec (rest targs)))]
+                  (let [;; (queue 600e, slice 25e: a parameter's constant under its environment's clause, `Self::INDEX` in
+                        ;; Swizzle<N>'s provided method: that clause's trait arguments, `<Self as Swizzle<N>>`, the one candidate
+                        ;; rustc's projection takes from the param env; fresh variables the rollback below unbinds left
+                        ;; INDEX's `[usize; N]` an unresolved `[usize; ?]`)
+                        env-args (when (= :param (first (shallow t)))
+                                   (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl)))
+                                                             (= (shallow t) (shallow (first (second (second cl))))))
+                                                    (second (second cl))))
+                                         (param-env)))
+                        targs (if env-args (vec env-args) (vec (cons t (drop 1 (fresh-args tr)))))
+                        s (snapshot) ok (or (some? env-args) (impls-for t tr (vec (rest targs))))]
                     (rollback! s)
                     (when ok
                       (when *assoc-const* (reset! *assoc-const* [def targs :trait]))
@@ -1083,7 +1623,7 @@
                     (when ok
                       (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
                       [:fndef def (into targs (drop (count targs) (fresh-args def)))]))))))
-            (traits-in-scope nm))))
+            (subtraits-first (traits-in-scope nm)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Coercion (coercion.rs: identity, never to any, reborrows, unsizing behind references)
@@ -1092,13 +1632,71 @@
 
 (def ^:dynamic *use-lub* false)   ; coercing within CoerceMany's LUB (a later arm to the previous arms' type)
 
+(defn- upcast-principal!
+  "queue 600 H6: trait upcasting (assemble_candidates_for_unsizing's TraitUpcasting, the builtin upcast's supertrait): the
+  target principal PB a supertrait of the source principal PA, elaborated through the supertraits at their arguments
+  (`Foo<bool>: Bar<i32> + Bar<bool>`); the first supertrait of PB's trait whose arguments unify with PB's (kept), else false"
+  [pa pb]
+  (let [self [:param 0 "Self"]
+        refs (loop [queue [[(first pa) (vec (second pa))]] seen #{} acc []]
+               (if-let [[d args :as r] (first queue)]
+                 (if (contains? seen r)
+                   (recur (subvec queue 1) seen acc)
+                   (let [sups (try (vec (for [[sd sa] (#'c/supertraits [d (into [self] args)])] [sd (vec (rest sa))])) (catch Throwable _ []))]
+                     (recur (into (subvec queue 1) sups) (conj seen r) (if (= r [(first pa) (vec (second pa))]) acc (conj acc r)))))
+                 acc))]
+    (boolean (some (fn [[d args]]
+                     (when (= d (first pb))
+                       (let [sn (snapshot)]
+                         (if (unify-all args (vec (second pb))) true (do (rollback! sn) false)))))
+                   refs))))
+
 (defn- dyn-upcast?
   "Unsize between trait objects (the builtin upcast candidate): the same principal (or none in the target), the target's
-  auto traits among the source's"
+  auto traits among the source's; queue 600 H6: or the target's principal a supertrait of the source's (trait upcasting)"
   [a b]
   (let [pa (first (:principal (second a))) pb (first (:principal (second b)))]
-    (and (or (nil? pb) (= pa pb))
-         (every? (set (:autos (second a))) (:autos (second b))))))
+    (and (every? (set (:autos (second a))) (:autos (second b)))
+         (or (nil? pb)
+             ;; (queue 600l, the host's review batch A5: the same principal's arguments unified, as the upcast relates the two
+             ;; principals: a target `dyn Bar<_>` of a `dyn Bar<u32>` is `dyn Bar<u32>`; it was left open, compared by def)
+             (and (= pa pb) (let [sn (snapshot)]
+                              (or (unify-all (vec (second (:principal (second a)))) (vec (second (:principal (second b)))))
+                                  (do (rollback! sn) false))))
+             (and pa (not= pa pb) (upcast-principal! (:principal (second a)) (:principal (second b))))))))
+
+(defn- unsize-obligations!
+  "queue 600l (the host's review batch A5): the unsizing of a type A to the trait object B, `A: Unsize<dyn Tr<..> + ..>`, and its
+  nested obligations, which coerce_unsized queues with the coercion (confirm_builtin_unsize_candidate's object arm): A implements
+  the object's principal at its arguments, the object's projections hold on A; selection then infers A's variables, as rustc's
+  (`let p: *mut dyn Tr = Box::into_raw(Box::new(Vec::new()));` with `impl Tr for Vec<u8>`: Vec<u8>, was Vec<_>). The auto traits
+  and the region bound are left out (they bind no variable here); the object's regions erased (its binder's included: no
+  region binds a variable); nothing for a trait object A (the upcast, dyn-upcast?) or an A not known yet"
+  [a b]
+  (let [a (shallow a) b (shallow b)
+        er (fn er [x] (cond (c/region? x) [:re-erased] (map? x) (into {} (for [[k v] x] [k (er v)])) (vector? x) (mapv er x) :else x))]
+    (when (and *obligations* (vector? b) (= :dyn (first b)) (vector? a) (not= :dyn (first a)) (not (tvar? a)))
+      (let [{:keys [principal projections]} (second b)]
+        (when principal
+          (swap! *obligations* conj [:trait [(first principal) (into [a] (er (vec (second principal))))]]))
+        (doseq [[ad pas term] projections]
+          (swap! *obligations* conj [:proj ad (into [a] (er (vec pas))) (er term)]))))))
+
+;; queue 600 H4: a struct's Unsize (the builtin impl for structs, simplified): Foo<.., [T; N], ..> to Foo<.., [T], ..>, the same
+;; struct whose type arguments are equal but one, an array that becomes a slice of its element (the struct's last field's
+;; type the only one to mention that parameter is not checked: the program would not have compiled otherwise)
+(defn- struct-tail-pos [a b]
+  (when (and (= :adt (first a)) (= :adt (first b)) (= (second a) (second b)) (= (count (nth a 2)) (count (nth b 2))))
+    (let [ps (map (fn [x y] [(shallow x) (shallow y)]) (nth a 2) (nth b 2))
+          ds (keep-indexed (fn [i [x y]] (when (not= x y) i)) ps)]
+      (when (= 1 (count ds))
+        (let [i (first ds) [x y] (nth ps i)]
+          (when (and (vector? x) (vector? y) (= :array (first x)) (= :slice (first y))) i))))))
+
+(defn- struct-tail-unsize? [a b] (boolean (struct-tail-pos a b)))
+
+(defn- struct-tail-unsize! [a b]
+  (let [i (struct-tail-pos a b)] (unify (second (shallow (nth (nth a 2) i))) (second (shallow (nth (nth b 2) i))))))
 
 (defn- coerce!
   "coerce: E (of type FROM) to TO, the adjustments recorded on E; false when neither coerces nor unifies. Never to any
@@ -1117,13 +1715,15 @@
         (when ok (adjust! e [["Pointer" to]]))
         ok)
       (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))))
-      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
           (unify (second (shallow (nth f 3))) (second (shallow (nth t 3)))))
       ;; &T to &dyn Trait (Unsize): a reborrow, then Pointer(Unsize)
       ;; (a trait object to one of its principal or none: the builtin upcast, a region change at least)
       (and (= :ref (first f)) (= :ref (first t)) (= :dyn (first (shallow (nth t 3))))
            (or (not= :dyn (first (shallow (nth f 3)))) (dyn-upcast? (shallow (nth f 3)) (shallow (nth t 3)))))
-      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]]) true)
+      (do (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+          (unsize-obligations! (nth f 3) (nth t 3))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
+          true)
       ;; coerce_borrowed_pointer: a reference to a reference type is reborrowed (`&*x`: the target's region is a new
       ;; one, so the no-op case `ty == a` does not arise), &mut to & included
       ;; the same 'static on both sides: `&'a *x` would be the type itself (the no-op case)
@@ -1141,16 +1741,46 @@
            (= :array (first (shallow (nth f 2)))) (= :slice (first (shallow (nth t 2)))))
       (do (adjust! e [["Pointer" to]])
           (unify (second (shallow (nth f 2))) (second (shallow (nth t 2)))))
+      ;; queue 600e (threads' census): *mut T (*const T) to *mut dyn Trait (*const dyn Trait), coerce_unsized of raw pointers
+      ;; (`*mut T: CoerceUnsized<*mut U>` with T: Unsize<U>, before coerce_raw_ptr): Pointer(Unsize); a trait object to one of
+      ;; its principal or none, the builtin upcast; a pointee not yet known left to unify (coerce_unsized's ambiguity).
+      ;; std's spawn_unchecked: `transmute::<*mut (dyn FnOnce() + Send + '_), *mut (dyn FnOnce() + Send + 'static)>(ptr)` of a
+      ;; `*mut {closure}`, whose argument rustc unsizes before the transmute
+      (and (= :ptr (first f)) (= :ptr (first t)) (or (second f) (not (second t))) (= :dyn (first (shallow (nth t 2))))
+           (let [a (shallow (nth f 2))] (and (not (tvar? a)) (or (not= :dyn (first a)) (dyn-upcast? a (shallow (nth t 2)))))))
+      (do (adjust! e [["Pointer" to]])
+          (unsize-obligations! (nth f 2) (nth t 2))   ; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
+          true)
       ;; RF12: *mut T to *const T: Pointer(MutToConstPointer) (coerce_raw_ptr)
       (and (= :ptr (first f)) (= :ptr (first t)) (second f) (not (second t)))
       (let [ok (unify (nth f 2) (nth t 2))]
         (when ok (adjust! e [["Pointer" to]]))
         ok)
+      ;; queue 600c (board 600c-3): &dyn A to *const dyn B (coerce_unsized before coerce_unsafe_ptr: `&'a T: CoerceUnsized<*const
+      ;; U>` with dyn A: Unsize<dyn B>, the same principal included): Deref, Borrow(RawPtr), Pointer(Unsize) (downcast_unchecked_ref's
+      ;; `self as *const dyn Any`, rustc's `move _6 as *const dyn Any (PointerCoercion(Unsize, AsCast))`)
+      (and (= :ref (first f)) (= :ptr (first t)) (or (nth f 2) (not (second t)))
+           (let [a (shallow (nth f 3)) b (shallow (nth t 2))] (and (= :dyn (first a)) (= :dyn (first b)) (dyn-upcast? a b))))
+      (do (adjust! e [["Deref" (nth f 3)] ["Borrow" [:ptr (boolean (second t)) (nth f 3)]] ["Pointer" to]]) true)
       ;; &T (&mut T) to *const T (*mut T): Deref, Borrow(RawPtr)
       (and (= :ref (first f)) (= :ptr (first t)) (or (nth f 2) (not (second t))))
       (let [ok (unify (nth f 3) (nth t 2))]
         (when ok (adjust! e [["Deref" (nth f 3)] ["Borrow" to]]))
         ok)
+      ;; queue 600g (slice 25g): a reference to a struct whose unsized tail's argument goes from an array to a slice (Unsize of
+      ;; a struct: array::IntoIter::unsize_mut's `&mut PolymorphicIter<[MaybeUninit<T>; N]>` as `&mut PolymorphicIter<[MaybeUninit<T>]>`):
+      ;; a reborrow, then Pointer(Unsize), as the array's
+      (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2)))
+           (let [a (shallow (nth f 3)) b (shallow (nth t 3))]
+             (and (= :adt (first a)) (= :adt (first b)) (= (second a) (second b)) (= (count (nth a 2)) (count (nth b 2)))
+                  (some (fn [[x y]] (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y)))))
+                        (map vector (nth a 2) (nth b 2))))))
+      (let [a (shallow (nth f 3)) b (shallow (nth t 3))]
+        (adjust-unsize! e [["Deref" (nth f 3)] ["Borrow" [:ref [:re-erased] (nth t 2) (nth f 3)]] ["Pointer" to]])
+        (every? (fn [[x y]] (if (and (vector? x) (vector? y) (= :array (first (shallow x))) (= :slice (first (shallow y))))
+                              (unify (second (shallow x)) (second (shallow y)))
+                              (unify x y)))
+                (map vector (nth a 2) (nth b 2))))
       (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2))))
       ;; coerce_borrowed_pointer's autoderef: the first step of the referent (then its Deref impls) that unifies
       (let [steps (autoderef (nth f 3))
@@ -1160,12 +1790,20 @@
           (unify (nth f 3) (nth t 3))))
       ;; Box<T> (Rc<T>, Arc<T>) to Box<dyn Trait> or Box<[T]> (CoerceUnsized): Pointer(Unsize)
       (and (= :adt (first f)) (= :adt (first t)) (= (second f) (second t))
-           (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc"} (second f))
+           ;; (queue 600g, slice 24g's next: and core's Unique and NonNull, CoerceUnsized too: Box<[T]>'s Default,
+           ;; `let ptr: Unique<[T]> = Unique::<[T; 0]>::dangling();`)
+           ;; (queue 600c, board 600c-3: and alloc's own Box, a local def while alloc's bodies are built, by its lang item)
+           (or (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc" "core::ptr::unique::Unique" "core::ptr::non_null::NonNull"} (second f))
+               (c/box-adt? (second f)))
            (let [a (shallow (first (nth f 2))) b (shallow (first (nth t 2)))]
              (or (and (= :dyn (first b)) (not (tvar? a)) (or (not= :dyn (first a)) (dyn-upcast? a b)))
-                 (and (= :slice (first b)) (= :array (first a))))))
+                 (and (= :slice (first b)) (= :array (first a)))
+                 (struct-tail-unsize? a b))))
       (let [a (shallow (first (nth f 2))) b (shallow (first (nth t 2)))]
-        (when (= :slice (first b)) (unify (second a) (second b)))
+        (cond (= :slice (first b)) (unify (second a) (second b))
+              (= :adt (first b)) (struct-tail-unsize! a b)
+              ;; (queue 600l: `T: Unsize<dyn ..>`'s obligations)
+              (= :dyn (first b)) (unsize-obligations! a b))
         (adjust! e [["Pointer" to]]) true)
       ;; coercing into a type variable: sup(?T, FROM), the value generalized (its free regions fresh variables)
       (and (tvar? t) (= :ty (second t)) (not (tvar? f))) (bind! t (generalize f))
@@ -1190,14 +1828,33 @@
   (let [tys (remove #(= [:never] (shallow (second %))) arms)]
     (if (and (empty? tys) (nil? expected))
       (do (doseq [[e ty] arms] (coerce! e ty [:never])) [:never])
-      (let [target (or expected (fresh :ty))]
+      (let [target (or expected (fresh :ty))
+            ;; queue 600 (C6): the merged type so far (try_find_coercion_lub's target)
+            cur (atom target)]
         (doseq [[i [e ty]] (map-indexed vector arms)]
           (if (zero? i)
             (coerce! e ty target)
-            (let [prev (deep target)]
+            (let [prev (deep @cur)]
               (when-not (= prev (deep ty))
-                (binding [*use-lub* true] (coerce! e ty prev))))))
-        target))))
+                (let [sn (snapshot) ex (some-> *extra* deref) fs (some-> *facts* deref)
+                      undo! (fn [] (rollback! sn) (when ex (reset! *extra* ex)) (when fs (reset! *facts* fs)))]
+                  (when-not (binding [*use-lub* true] (coerce! e ty prev))
+                    (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "lub: no coercion" (pr-str (deep ty)) "to" (pr-str prev) (boolean *extra*) (pr-str (map #(get-in (some-> *extra* deref) [(:hir-id (first %)) :adj]) (take i arms))))))
+                    (undo!)
+                    ;; queue 600 (C6): then the previous arms coerced to the new arm's type, when none of them has an
+                    ;; adjustment: `if .. { &[] } else { slice::from_raw_parts(..) }`, the empty
+                    ;; array's reference unsized to the slice's, its element type the slice's (std's dl_iterate_phdr callback)
+                    (let [prevs (map first (take i arms))
+                          sn2 (snapshot) ex2 (some-> *extra* deref) fs2 (some-> *facts* deref)]
+                      (if (and *extra*
+                               (not-any? #(seq (get-in @*extra* [(:hir-id %) :adj])) prevs)
+                               (binding [*use-lub* true] (every? #(coerce! % prev (deep ty)) prevs)))
+                        (reset! cur (deep ty))
+                        (do (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "lub: previous arms not coerced" (pr-str (deep ty)) (nil? expected) (boolean *extra*))))
+                            (rollback! sn2) (when ex2 (reset! *extra* ex2)) (when fs2 (reset! *facts* fs2))
+                            ;; (as before: the new arm's coercion to the previous type, its failure ignored)
+                            (binding [*use-lub* true] (coerce! e ty prev)))))))))))
+        @cur))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Expressions (check_expr_with_expectation)
@@ -1253,8 +1910,14 @@
             base-name (str/join "::" (map :ident bsegs))
             psp (when (vector? sp) [(nth sp 0) (nth sp 1) (nth sp 0) (+ (long (nth sp 1)) (count base-name))])
             base-res (or (get c/*res* psp) (when (= 2 (count segs)) (:res path)))
-            bty (when (or (= 2 (count segs)) base-res)
-                  (try (body-ty {:kind :path :path {:segs bsegs :res base-res :span psp}}) (catch Throwable _ nil)))
+            bty (or (when (or (= 2 (count segs)) base-res)
+                      (try (body-ty {:kind :path :path {:segs bsegs :res base-res :span psp}}) (catch Throwable _ nil)))
+                    ;; queue 600b (C6, gimli): `R::Offset::from_u64`: the prefix a type-relative type path, a projection
+                    ;; (lower_type_relative_path at the prefix's own partial resolution)
+                    (when (= 3 (count segs))
+                      (let [t (try (body-ty {:kind :path :path {:segs bsegs :res nil :span psp}}) (catch Throwable _ nil))]
+                        (when (= :proj (first t)) t))))
+            _ (when (System/getenv "TYPECK_TRACE") (binding [*out* *err*] (println "type-relative" base-name (pr-str base-res) (some-> bty deep) (:ident (peek segs)))))
             ;; queue 472: a struct, enum or union written without arguments as a value path's self type (`Box::from_raw_in`):
             ;; every parameter a fresh variable, the defaulted ones too (a type position's lowering takes the defaults: Box's
             ;; A was Global, so try_new_uninit_in's `Box::from_raw_in(ptr, alloc)` at `Box<_, Global>`, its Result's error
@@ -1311,8 +1974,47 @@
                                              (and (str/starts-with? (str k) "AssocConst") (number? item))
                                              (do (when *assoc-const* (reset! *assoc-const* [item (vec targs) :trait]))
                                                  (erase (c/subst (c/type-of item) (vec targs))))
+                                             ;; queue 600c: another module's trait constant, its type from the interface
+                                             ;; (core_simd's `T::TRUE` under `T: MaskElement`, PrivateMethods' TRUE)
+                                             (and (str/starts-with? (str k) "AssocConst") (string? item)
+                                                  (or (get (:consts c/*si*) item) (nth (some #(when (= nm (first %)) %) (:items (get (:traits c/*si*) tr))) 3 nil)))
+                                             (let [sty (or (:ty (get (:consts c/*si*) item)) (nth (some #(when (= nm (first %)) %) (:items (get (:traits c/*si*) tr))) 3 nil))]
+                                               (when *assoc-const* (reset! *assoc-const* [item (vec targs) :trait]))
+                                               (erase (c/subst (c/sty->ty sty) (vec targs))))
                                              :else nil)))))
-                        (param-env)))))))))))
+                        (param-env))))
+              ;; queue 600b (C6, gimli): a projection's item bounds and their supertraits (`R::Offset::from_u64(..)` under
+              ;; `type Offset: ReaderOffset`): the bound trait's function with Self the projection
+              (let [st (shallow bty) nm (:ident (peek segs))]
+                (when (= :proj (first st))
+                  (let [[_ sad sargs] st
+                        bounds (if (number? sad)
+                                 (try (vec (for [cl (c/item-bounds sad) :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) (catch Throwable _ []))
+                                 (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
+                                            b bs :when (= 'trait (head b))]
+                                        [:trait [(nth b 1) (erase (c/subst (mapv c/sty->ty (nth b 2)) (vec sargs)))]])))
+                        bounds (into bounds (mapcat (fn [cl] (trait-supers (second cl))) bounds))]
+                    (some (fn [cl]
+                            (when (= :trait (first cl))
+                              (let [[tr as] (second cl) targs (vec (cons st (rest as)))]
+                                (when-let [[item k] (trait-item tr nm)]
+                                  (cond
+                                    (= "AssocFn" (str k))
+                                    (let [own (drop (count targs) (fresh-args item))]
+                                      (when *user-args* (reset! *user-args* (vec (concat [st] (rest (fresh-args tr)) own))))
+                                      [:fndef item (into targs own)])
+                                    ;; queue 600c: the bound trait's constant (FloatExt::integer_decode's `Self::Int::ZERO` under
+                                    ;; `type Int: Integer`): NamedConst with Self the projection
+                                    (str/starts-with? (str k) "AssocConst")
+                                    (let [sty (when (string? item)
+                                                (or (:ty (get (:consts c/*si*) item)) (nth (some #(when (= nm (first %)) %) (:items (get (:traits c/*si*) tr))) 3 nil)))
+                                          t (cond (number? item) (erase (c/subst (c/type-of item) targs))
+                                                  sty (erase (c/subst (c/sty->ty sty) targs)))]
+                                      (when t
+                                        (when *assoc-const* (reset! *assoc-const* [item targs :trait]))
+                                        t))
+                                    :else nil)))))
+                          bounds)))))))))))
 
 (defn- std-value-ty
   "A std value path's type: a function item, a constructor (a tuple variant's as a function item, a unit one as its ADT)"
@@ -1439,6 +2141,13 @@
             (or (probe-assoc-fn [:adt p (fresh-args p)] (second names)) [:unknown]))
           :else [:unknown])))
 
+(defn- const-path-ty?
+  "A generic argument written as a one-segment type path that resolves to a constant (collect's const-path-arg?)"
+  [t]
+  (and (map? t) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
+       (let [r (try (c/res-def (:path t)) (catch Throwable _ nil))]
+         (and (#{:local :ext} (first r)) (str/starts-with? (str (nth r 2 nil)) "Const")))))
+
 (defn- apply-turbofish
   "A value path's explicit generic arguments (`size_of::<T>`): its own parameters' variables unified with them"
   [e t]
@@ -1455,7 +2164,13 @@
                    (nth t 2))
             own (vec (take-last (count tys) (remove c/region? args)))]
         (doseq [[v a] (map vector own tys)]
-          (if (:ty a) (unify v (body-ty (:ty a))) (unify v (c/lower-const-arg (:const a)))))))
+          (cond
+            ;; queue 600c (slice 27c): a type path that names a constant is a const argument (the parser's ambiguity:
+            ;; swap_nonoverlapping_bytes' `swap_nonoverlapping_chunks::<CHUNK_SIZE>`, a local `const CHUNK_SIZE`), its value as a
+            ;; const argument's
+            (const-path-ty? (:ty a)) (unify v (c/lower-const-arg {:kind :path :path (:path (:ty a))}))
+            (:ty a) (unify v (body-ty (:ty a)))
+            :else (unify v (c/lower-const-arg (:const a)))))))
     ;; RF15: a unit variant's or unit struct's path with arguments on its last segment (`None::<u8>`: instantiate_value_path
     ;; gives a variant's segment's arguments to its enum): the ADT's arguments
     (when (and tys (= :adt (first t)))
@@ -1616,11 +2331,13 @@
       (let [xi (when (and xi (not (tvar? (shallow xi)))) xi)
             at (check-expr a (or xi ty))]
         (when (System/getenv "TYPECK_ARGS") (binding [*out* *err*] (println "arg" (:kind a) (:span a) (deep at) (deep ty) (some-> xi deep))))
+        ;; (queue 600h: coerced with AllowTwoPhase::Yes, a reborrow's Borrow two-phase)
         (when ty
-          (if xi
-            (let [sn (snapshot)]
-              (if (coerce! a at xi) (unify ty xi) (do (rollback! sn) (coerce! a at ty))))
-            (coerce! a at ty)))))))
+          (binding [*two-phase* true]
+            (if xi
+              (let [sn (snapshot)]
+                (if (coerce! a at xi) (unify ty xi) (do (rollback! sn) (coerce! a at ty))))
+              (coerce! a at ty))))))))
 
 (defn- check-call [e expected]
   (let [callee (:func e)
@@ -1674,11 +2391,28 @@
                                                                     (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
                                            (= :param (first st)) (some (fn [[tr out]] [i st tr (first (second tr)) out]) (param-fn-bound st))
                                            ;; an opaque type's Fn bound
-                                           (= :opaque (first st))
-                                           (let [cs (second st)
+                                           (#{:opaque :ext-opaque} (first st))
+                                           (let [cs (opaque-clauses st)
                                                  tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
                                                  out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
                                              (when tr [i st (first tr) (second (second tr)) out]))
+                                           ;; queue 600e: a reference after the first step (try_overloaded_call_step skips one only at
+                                           ;; step 0) to a Fn trait object or parameter: the reference's own impl, `impl FnMut for &mut F`
+                                           ;; (F: FnMut) or `impl Fn for &F` (F: Fn): trace_fn's `cb(&cx)`, cb `&mut &mut dyn FnMut`,
+                                           ;; calls `<&mut dyn FnMut as FnMut>::call_mut`, not the vtable
+                                           (and (pos? i) (= :ref (first st)))
+                                           (let [mut? (nth st 2) inner (shallow (nth st 3))
+                                                 [t targs out] (cond (= :dyn (first inner))
+                                                                     (let [{:keys [principal projections]} (second inner)]
+                                                                       (when (and principal (fn-traits (first principal)))
+                                                                         [(first principal) (shallow (first (second principal)))
+                                                                          (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
+                                                                     (= :param (first inner))
+                                                                     (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound inner)))
+                                                 trn (cond (nil? t) nil
+                                                           (not mut?) (when (= t "core::ops::function::Fn") t)
+                                                           (#{"core::ops::function::Fn" "core::ops::function::FnMut"} t) "core::ops::function::FnMut")]
+                                             (when trn [i st trn targs out]))
                                            :else nil)))
                       (map-indexed vector steps))]
         (if-let [[i st tr targs out] hit]
@@ -1748,6 +2482,9 @@
                                                             (= ch \]) (if (= 1 depth) (inc j) (recur (inc j) (dec depth)))
                                                             :else (recur (inc j) depth))))))
                                   (= "async" (String. cps (int i) (int (min 5 (- n i))))) (recur (skip-ws (+ i 5)))
+                                  ;; queue 600 coroutines: a static coroutine's `static` (its movability) is the declaration's
+                                  (and (= "static" (String. cps (int i) (int (min 6 (- n i))))) (some-> (at (+ i 6)) Character/isWhitespace))
+                                  (recur (skip-ws (+ i 6)))
                                   ;; RF13d: a const closure (`const move |a| ..`): its constness is part of the declaration
                                   (and (= "const" (String. cps (int i) (int (min 5 (- n i))))) (some-> (at (+ i 5)) Character/isWhitespace))
                                   (recur (skip-ws (+ i 5)))
@@ -1788,8 +2525,8 @@
       ;; a fn pointer: its signature
       (= :fnptr (first ex)) [(:inputs (second ex)) (:output (second ex))]
       ;; a return-position impl Trait: its bounds
-      (= :opaque (first ex))
-      (let [cs (second ex)
+      (#{:opaque :ext-opaque} (first ex))
+      (let [cs (opaque-clauses ex)
             tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
             out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
         (when tr (let [args (shallow (second (second tr)))] (when (= :tuple (first args)) [(second args) (or out (fresh :ty))]))))
@@ -1820,8 +2557,14 @@
                   (when j
                     (str "{closure@" rel ":" l1 ":" c1 ": " l1 ":" (+ (long c1) (long pre) (long j) 1) "}")))))))))))
 
+(declare check-coroutine)
 (defn- check-closure [e expected]
+  (if (:coroutine e) (check-coroutine e expected)
   (let [[ins out] (or (deduce-closure-sig expected) [nil nil])
+        ;; (queue 600, C6: an input a projection of the obligation's, normalized now that the other arguments decided its self
+        ;; type: addr2line's find_frames' `|r| match r { Ok((Some(function), ..)) .. }` for LoopingLookup::new_lookup's
+        ;; `F: FnMut(L::Output)`, L another module's opaque type, `[:ext-opaque ..]` by its bounds)
+        ins (when ins (mapv #(if (some (fn [x] (and (vector? x) (= :proj (first x)))) (tree-seq coll? seq %)) (deep-normalize %) %) ins))
         ptys (vec (map-indexed (fn [i p] (if (and (:ty p) (not= :infer (:kind (:ty p)))) (body-ty (:ty p)) (or (nth ins i nil) (fresh :ty)))) (:params e)))
         ret (if (:output e) (body-ty (:output e)) (or out (fresh :ty)))
         env (atom {})]
@@ -1835,7 +2578,30 @@
       (when *closures* (swap! *closures* conj {:text text :node e :env *env* :kind (deduced-kind expected)}))
       ;; RF10: the kind the expectation gives it (else closure_analyze's, arbace.rust.front.build/closure-analyze)
       (note! e :closure-kind (deduced-kind expected))
-      [:closure text {:inputs ptys :output ret}])))
+      [:closure text {:inputs ptys :output ret}]))))
+
+(defn- check-coroutine
+  "queue 600 coroutines (closure.rs' check_closure for hir::ClosureKind::Coroutine): a `#[coroutine]` closure's type, the
+  closure's tag with its signature's :coroutine {:kind :movability :yield Y :resume R}: its one parameter's type the resume
+  type (`()` without one), its yield type a fresh variable `yield` coerces to, its return type the body's; printed
+  `{coroutine@FILE:l1:c1: l2:c2}` (`{static coroutine@..}` for a static one)"
+  [e expected]
+  (let [co (:coroutine e)
+        ptys (vec (for [p (:params e)] (if (and (:ty p) (not= :infer (:kind (:ty p)))) (body-ty (:ty p)) (fresh :ty))))
+        resume (or (first ptys) unit)
+        yld (fresh :ty)
+        ret (if (:output e) (body-ty (:output e)) (fresh :ty))
+        env (atom {})]
+    (doseq [[p t] (map vector (:params e) ptys)] (check-pat (:pat p) t env :none))
+    (binding [*env* (conj *env* @env) *ret* ret *ret-pushed* (atom 0) *loops* nil *coroutine* {:yield yld :resume resume}
+              c/*closure-hirs* (cons (:hir-id e) c/*closure-hirs*)]
+      (let [bt (check-expr (:body e) ret)] (ret-coerce! (:body e) bt)))
+    (let [sp (closure-decl-span e)
+          text (if (and sp *root-file*)
+                 (str "{" (when (= :static (:movability co)) "static ") "coroutine@" *root-file* ":" (sp 0) ":" (sp 1) ": " (sp 2) ":" (sp 3) "}")
+                 "{coroutine}")]
+      (when *closures* (swap! *closures* conj {:text text :node e :env *env* :kind :fn-once :coroutine true}))
+      [:closure text {:inputs [resume] :output ret :coroutine (assoc co :yield yld :resume resume)}])))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Closure kinds (upvar.rs's closure_analyze over expr_use_visitor.rs's uses): a closure whose expectation names a Fn
@@ -1852,7 +2618,7 @@
                                    :when (and (= :trait (first o)) (fn-traits (first (second o))) (= ex (shallow (first (second (second o))))))]
                                (first (second o)))
                   (= :dyn (first ex)) [(first (:principal (second ex)))]
-                  (= :opaque (first ex)) (for [c (second ex) :when (and (= :trait (first c)) (fn-traits (first (second c))))] (first (second c)))
+                  (#{:opaque :ext-opaque} (first ex)) (for [c (opaque-clauses ex) :when (and (= :trait (first c)) (fn-traits (first (second c))))] (first (second c)))
                   :else nil)]
     ;; the most permissive kind the bounds allow (Fn over FnMut over FnOnce among the bounds named)
     (let [ks (set (keep kind-of trs))]
@@ -1968,6 +2734,18 @@
         :fn-once (unadjust! f)
         nil))))
 
+(defn- unify-written-args!
+  "queue 600 H4: a struct's or variant's path's written type arguments (`St4::<()> { .. }`, `Foo::<i32>(a, b)`; a variant's on
+  its own segment or on its enum's): instantiate_value_path's, the ADT's type parameters ARGS (regions apart) unified with them;
+  a written argument this typeck cannot lower, or that does not unify, left out"
+  [path args]
+  (when-let [ga (some (fn [seg] (seq (filter :ty (:args (:args seg))))) (reverse (take-last 2 (:segs path))))]
+    (let [vs (remove c/region? args)]
+      (when (= (count vs) (count ga))
+        (doseq [[v a] (map vector vs ga)]
+          (let [sn (snapshot)]
+            (when-not (try (unify v (body-ty (:ty a))) (catch Throwable _ false)) (rollback! sn))))))))
+
 (defn- struct-ty [e]
   (let [rd (if (:lang (:path e)) (when-let [p (c/lang (:ident (first (:segs (:path e)))))] [:ext p "Struct"]) (c/res-def (:path e)))
         ;; `Self { .. }` in an impl: the impl's self type's struct, at its arguments
@@ -1979,8 +2757,8 @@
       :self-adt (let [[_ [_ id args]] rd] [[:adt id args] id args])
       :ext (std-struct-ty (let [p (second rd)] (if (re-find #"\{constructor#\d+\}$" p) (c/path-parent p) p)))
       :local (let [[_ id k] rd d (c/def-of id)]
-               (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] [[:adt id args] id args])
-                     (= "Variant" k) (let [args (fresh-args (:parent d))] [[:adt (:parent d) args] id args])
+               (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] (unify-written-args! (:path e) args) [[:adt id args] id args])
+                     (= "Variant" k) (let [args (fresh-args (:parent d))] (unify-written-args! (:path e) args) [[:adt (:parent d) args] id args])
                      :else nil))
       nil)))
 
@@ -2002,13 +2780,33 @@
                               (update-in fs [i :adj j 1] (fn [t] (assoc t 2 true)))
                               fs)))))
 
+(defn- deref-mut!
+  "queue 600e (slice 18e): convert_place_derefs_to_mutable's first half: E's own overloaded deref adjustments made
+  DerefMut (OverloadedDeref's mutbl), marked :deref-mut in the builder's table (the facts keep rustc's adjustment list as
+  it is; build's apply-adjustment and its use visitor read the mark). `me.root.take()` through ManuallyDrop<BTreeMap>:
+  `me`'s autoderef is DerefMut, rustc's MaybeDangling::as_mut, not as_ref"
+  [e]
+  (when (and *extra* (:hir-id e) (some (fn [[k]] (= "Deref" k)) (get-in @*extra* [(:hir-id e) :adj])))
+    (swap! *extra* assoc-in [(:hir-id e) :deref-mut] true)))
+
+(defn- field-derefs-mutable!
+  "queue 600e (slice 18e): Needs::MutPlace's convert_place_derefs_to_mutable for a `&mut` (or `&raw mut`) operand and an
+  assignment's left side, down its field projections: each expression's own overloaded autoderefs DerefMut (deref-mut!; the
+  index and `*` operators are *mutable-place*'s). BTreeMap::into_iter's `ManuallyDrop::take(&mut me.alloc)`: ManuallyDrop's
+  deref_mut, MaybeDangling::as_mut"
+  [e]
+  (deref-mut! e)
+  (when (= :field (:kind e)) (field-derefs-mutable! (:expr e))))
+
 (defn- place-mutable!
   "convert_place_derefs_to_mutable: a place used mutably (a `&mut` autoref of it): its Index operators IndexMut and
-  its overloaded derefs DerefMut, their bases' autorefs mutable, down the place's projections"
+  its overloaded derefs DerefMut, their bases' autorefs mutable, down the place's projections; each expression's own
+  autoderef adjustments DerefMut (deref-mut!)"
   [e]
+  (deref-mut! e)
   (case (:kind e)
     :index (do (mut-borrow! (:expr e)) (place-mutable! (:expr e)))
-    :field (place-mutable! (:expr e))
+    :field (do (deref-mut! (:expr e)) (place-mutable! (:expr e)))
     :unary (when (= "*" (:op e)) (mut-borrow! (:expr e)) (place-mutable! (:expr e)))
     nil))
 
@@ -2045,9 +2843,13 @@
                        [:uint "usize"])
           ;; a type-relative value path whose type has generic arguments (`Pair::<u8, 4>::len`): resolve_fully_qualified_call
           ;; on the lowered self type
+          ;; (queue 600g: and an associated constant through it, `RawVec::<T>::MIN_NON_ZERO_CAP` in alloc's SpecFromIterNested:
+          ;; THIR's NamedConst at the impl's arguments, as the qualified path's `<$t>::MIN`)
           :type-relative (let [_ (doseq [l (ty-consts (:qself e))] (anon-const! l true))
                                bt (body-ty (:qself e))]
-                           (let [t (or (when-not (#{:err :unknown} (first bt)) (probe-assoc-fn bt (:ident (:seg e)))) [:unknown])]
+                           (let [ac (atom nil)
+                                 t (or (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (probe-assoc-fn bt (:ident (:seg e))))) [:unknown])]
+                             (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
                                  (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
@@ -2130,19 +2932,40 @@
           :method (let [rt (check-expr (:receiver e) nil)
                         _ (when (tvar? (shallow rt)) (solve-obligations!))]
                     (if-let [[def args sig adj] (probe-method rt (:ident (:seg e)))]
-                      (do (adjust! (:receiver e) adj)
+                      (do (adjust! (:receiver e) (two-phase adj))
                           (note! e :callee [def args])
                           ;; a mutable autoref of the receiver: its place's index and deref operators made mutable
                           (when (some (fn [[k t]] (and (= "Borrow" k) (= :ref (first t)) (nth t 2))) adj)
                             (place-mutable! (:receiver e)))
                           ;; a turbofish: the method's own arguments
-                          (when-let [ga (seq (filter :ty (:args (:args (:seg e)))))]
-                            (let [own (vec (take-last (count ga) (remove c/region? args)))
-                                  written (mapv #(body-ty (:ty %)) ga)]
+                          ;; (queue 600i: a const argument too, as a value path's turbofish takes it (apply-turbofish): hashbrown's
+                          ;; RawIter::next `self.iter.next_impl::<false>()`, whose DO_CHECK_PTR_RANGE was left an inference variable)
+                          (when-let [ga (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args (:seg e)))))]
+                            (let [;; (the host's review, batch E: the method's own parameters the turbofish names, its synthetic
+                                  ;; `impl Trait` ones left out as apply-turbofish leaves them: `fn k<const N: usize>(&self, f: impl
+                                  ;; Fn() -> usize)` called `s.k::<5>(|| 1)` is k::<5, {closure}>)
+                                  ps (vec (params-of def))
+                                  synth? (fn [i] (when (= (count ps) (count args))
+                                                   (when-let [p (get ps i)] (or (:synthetic p) (str/starts-with? (str (:name p)) "impl ")))))
+                                  idxs (vec (take-last (count ga) (filter #(and (not (c/region? (nth args %))) (not (synth? %))) (range (count args)))))
+                                  own (mapv #(nth args %) idxs)
+                                  ;; (queue 600c: a written type path naming an integer constant its value, a const argument:
+                                  ;; do_count_chars' `as_chunks::<UNROLL_INNER>()`)
+                                  const-arg (fn [t]
+                                              (when (and (= :path (:kind t)) (= 1 (count (:segs (:path t)))))
+                                                (let [r (c/res-def (:path t))]
+                                                  (when (str/starts-with? (str (nth r 2 nil)) "Const")
+                                                    (when-let [v (case (first r)
+                                                                   :local (some-> (:expr (:node (c/def-of (second r)))) c/const-int-value)
+                                                                   :ext (let [v (:value (get (:consts c/*si*) (second r)))] (when (integer? v) v))
+                                                                   nil)]
+                                                      [:cval (str v)])))))
+                                  written (mapv #(if (:ty %) (or (const-arg (:ty %)) (body-ty (:ty %))) (c/lower-const-arg (:const %))) ga)]
                               ;; RF10: instantiate_method_args' user type: the parent's arguments fresh, the method's as written
                               (when *extra*
                                 (let [fresh-parent (vec (fresh-args def))
-                                      uargs (vec (concat (take (- (count args) (count own)) fresh-parent) written))]
+                                      ;; (the written arguments at their parameters' places, every other one fresh)
+                                      uargs (reduce (fn [v [i w]] (if (< i (count v)) (assoc v i w) v)) fresh-parent (map vector idxs written))]
                                   ;; (instantiate_method_args writes it whenever it is not the identity)
                                   (when-let [u (canonical-user-ty def uargs nil true)] (note! e :user-ty u))))
                               (doseq [[v a] (map vector own written)] (unify v a))))
@@ -2180,6 +3003,17 @@
                                (= :adt (first s)) (if-let [tgt (deref-target s)]
                                                     (do (adjust! (:expr e) [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) s]]]) tgt)
                                                     [:unknown])
+                               ;; queue 600c (C6, core): a type parameter's overloaded deref through its Deref bound
+                               ;; (Pin::as_ref's `&*self.pointer`, `Ptr: Deref`): `<Ptr as Deref>::Target`, the operand autoref'd
+                               (= :param (first s))
+                               (let [tr "core::ops::deref::Deref"
+                                     out (some (fn [[n k p]] (when (= n "Target") p)) (:items (get (:traits c/*si*) tr)))
+                                     sn (snapshot) ok (impls-for s tr)]
+                                 (rollback! sn)
+                                 (if (and out ok)
+                                   (do (adjust! (:expr e) [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) s]]])
+                                       (shallow [:proj out [s]]))
+                                   [:unknown]))
                                :else [:unknown])
                      ("-" "!") (if (or (int-tys (first s)) (= :float (first s)) (= :bool (first s)) (tvar? s))
                                  t
@@ -2192,9 +3026,17 @@
                      [:unknown]))
           :addr-of (let [ex (some-> expected shallow)
                          inner-ex (when (and ex (= :ref (first ex))) (nth ex 3))
+                         ;; queue 600g (slice 21g): check_expr_addr_of's Expectation::rvalue_hint, an unsized pointee under a
+                         ;; non-place operand is ExpectRvalueLikeUnsized, which only_has_type does not give: a `match`'s, an
+                         ;; `if`'s or a block's coercion target is then a fresh variable, not the slice (backtrace's elf.rs,
+                         ;; `OsStr::from_bytes(&load.path.as_ref()?)`: the `?`'s match is &EndianSlice, coerced after the `&`)
+                         inner-ex (if (and (vector? inner-ex) (#{:slice :str :dyn} (first inner-ex)) (#{:match :if :block} (:kind (:expr e))))
+                                    nil
+                                    inner-ex)
                          ;; RF13b: `&mut *x.borrow_mut()`: an overloaded deref under a mutable borrow is DerefMut
                          ;; (convert_place_derefs_to_mutable)
-                         t (binding [*mutable-place* (boolean (:mutbl e))] (check-expr (:expr e) inner-ex))]
+                         t (binding [*mutable-place* (boolean (:mutbl e))] (check-expr (:expr e) inner-ex))
+                         _ (when (:mutbl e) (field-derefs-mutable! (:expr e)))]
                      (if (:raw e) [:ptr (:mutbl e) t] [:ref [:re-erased] (:mutbl e) t]))
           ;; check_expr_cast: the operand checked with ExpectCastableToType (a literal takes the type, a block does not
                   ;; coerce to it)
@@ -2202,7 +3044,10 @@
                       ;; RF12: lower_ty_saving_user_provided_ty: a cast's type that can contain user lifetime bounds (free
                       ;; regions, aliases, inference variables, parameters) is a user type annotation (THIR's ValueTypeAscription)
                       _ (when (and *extra* (letfn [(free? [x] (cond (tvar? x) true
-                                                                    (and (vector? x) (#{:param :proj :re-early :re-bound :re-var :re-erased} (first x))) true
+                                                                    ;; (queue 600c, board 600c-3: 'static too, has_free_regions'
+                                                                    ;; every region but a bound or erased one: `s as *const dyn Any`,
+                                                                    ;; its object lifetime 'static by Any's bound, is ascribed)
+                                                                    (and (vector? x) (#{:param :proj :re-early :re-bound :re-var :re-erased :re-static} (first x))) true
                                                                     (vector? x) (boolean (some #(cond (vector? %) (free? %) (map? %) (some free? (vals %)) :else false) x))
                                                                     :else false))]
                                              (free? t)))
@@ -2247,9 +3092,12 @@
                            tr (c/lang "index")
                            hit (some (fn [[i st]] (when-let [r (impls-for st tr [it])] [i st r])) (map-indexed vector steps))]
                        (if-let [[i st _] hit]
-                         (do (adjust! (:expr e) (vec (concat (for [x (rest (take (inc i) steps))] ["Deref" x])
-                                                             [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) st]]])))
-                             (shallow [:proj (some (fn [[n k p]] (when (= n "Output") p)) (:items (get (:traits c/*si*) tr))) [st it]]))
+                         (let [out (shallow [:proj (some (fn [[n k p]] (when (= n "Output") p)) (:items (get (:traits c/*si*) tr))) [st it]])]
+                           (adjust! (:expr e) (vec (concat (for [x (rest (take (inc i) steps))] ["Deref" x])
+                                                           [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) st]]])))
+                           ;; queue 600c (slice 23c): writeback's fix_index_builtin_expr, at the body's end
+                           (when *scalar-fixes* (swap! *scalar-fixes* conj [:index (:expr e) st it out]))
+                           out)
                          [:unknown])))))
           ;; check_expr_tuple: an element with an expected type is coerced to it (and has its type)
           :tup (let [ex (some-> expected shallow)
@@ -2270,13 +3118,18 @@
                         elt (if (#{:array :slice} (first ex)) (second ex) (fresh :ty))]
                     (let [t (check-expr (:expr e) elt)] (coerce! (:expr e) t elt))
                     (anon-const! (:count e) true)
-                    [:array elt (c/lower-const-arg (:count e))])
-          :assign (let [lt (binding [*mutable-place* true] (check-expr (:lhs e) nil))] (let [rt (check-expr (:rhs e) lt)] (coerce! (:rhs e) rt lt)) unit)
+                    ;; queue 600 (Decision 600-11 (b)): an inferred count (`[ptr::null(); _]`, generic_arg_infer) takes the
+                    ;; expected array's length (panic_unwind's `_Unwind_Exception { private: [core::ptr::null(); _], .. }`:
+                    ;; `[*const u8; _]` had no layout)
+                    (let [n (c/lower-const-arg (:count e))]
+                      [:array elt (if (and (= [:cexpr "_"] n) (= :array (first ex)) (some? (nth ex 2 nil))) (nth ex 2) n)]))
+          :assign (let [lt (binding [*mutable-place* true] (check-expr (:lhs e) nil)) _ (field-derefs-mutable! (:lhs e))] (let [rt (check-expr (:rhs e) lt)] (coerce! (:rhs e) rt lt)) unit)
           ;; check_overloaded_binop with IsAssign: the left side a mutated place (its derefs DerefMut), the right
           ;; operand's expectation the `?R` that `L: OpAssign<?R>`'s selection binds (a scalar's: its own type), the
           ;; right operand coerced to it (`String += &&str`)
           :assign-op (let [op (str/replace (str (:op e)) "=" "")
                            lt (binding [*mutable-place* true] (check-expr (:lhs e) nil))
+                           _ (field-derefs-mutable! (:lhs e))
                            tr (c/lang (str (get op-traits op) "_assign"))
                            rv (when (and tr (not (tvar? (shallow lt))) (not (scalar? lt)))
                                 (let [v (fresh :ty) sn (snapshot) r (impls-for (shallow lt) tr [v])]
@@ -2287,9 +3140,19 @@
                          ;; an overloaded compound assignment: OpAssign<R> for the left side, which is autoref'd mutably
                          (when tr
                            (if rv
-                             (do (coerce! (:rhs e) rt rv) (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]]))
-                             (when (impls-for (shallow lt) tr [rt])
-                               (adjust! (:lhs e) [["Borrow" [:ref [:re-erased] true lt]]])))))
+                             (do (coerce! (:rhs e) rt rv) (adjust! (:lhs e) (two-phase [["Borrow" [:ref [:re-erased] true lt]]])))
+                             ;; (queue 600g, slice 24g: whether or not the impl is found here, as lookup_op_method's
+                             ;; autoref of an overloaded op-assign's left side: gimli's `skip_bytes += R::Offset::from_u8(len)`,
+                             ;; AddAssign by ReaderOffset's supertrait on an associated type, add_assign(&mut skip_bytes, ..))
+                             ;; (queue 600c, slice 29's vectors census: and the obligation `L: OpAssign<R>` registered, as
+                             ;; lookup_op_method's, so that selection and its impl's nested clauses infer R's variables: core_simd's
+                             ;; Mask::to_array, `bytes &= Simd::splat(1i8)`, BitAndAssign<U> for Simd<T, N> where `Self: BitAnd<U,
+                             ;; Output = Self>`, BitAnd<Simd<i8, N>> for Simd<i8, N> the one impl, splat's N; it was left `_`)
+                             ;; (queue 600l, the host's review batch A4: and when L has variables, as lookup_op_method registers it
+                             ;; always: `let mut w = W(Default::default()); w += 1u8;` with `AddAssign<u8> for W<u16>` and
+                             ;; `AddAssign<u16> for W<u32>`, rv ambiguous above, R known: W<u16> by the one impl at R = u8, was W<_>)
+                             (do (when (and *obligations* (or (has-var? lt) (has-var? rt))) (swap! *obligations* conj [:trait [tr [lt rt]]]))
+                                 (adjust! (:lhs e) (two-phase [["Borrow" [:ref [:re-erased] true lt]]]))))))
                        unit)
           :block (if (:label e)
                    ;; a labeled block: its tail and its breaks' values coerced to one type
@@ -2299,11 +3162,19 @@
                            (= [:never] (shallow t)) @brk
                            :else (do (unify t @brk) t)))
                    (check-block (:block e) expected))
-          :if (let [ct (check-expr (:cond e) [:bool])
-                    tt (check-expr (:then e) (when (:else e) expected))]
+          ;; queue 600d: the branches checked with try_structurally_resolve_and_adjust_for_branches' expectation (resolved before
+          ;; the then branch; an unresolved variable none), so `let x = if .. { &a } else if .. { &b } ..`'s inner `if` has a type
+          ;; of its own and the LUB reborrows it (`_2 = &(*_8)`)
+          ;; (queue 600, slice 16: the condition's let bindings, `:let`'s set! of *env*, visible in the condition's rest and the then
+          ;; branch alone, as resolve's walk-cond rib: gimli's Abbreviations::get, `if let Ok(code) = usize::try_from(code) {..}`
+          ;; then `self.map.get(&code)`, the parameter's u64, not the binding's usize)
+          :if (let [bx (when (and expected (not (tvar? (shallow expected)))) expected)
+                    tt (binding [*env* *env*]
+                         (check-expr (:cond e) [:bool])
+                         (check-expr (:then e) (when (:else e) bx)))]
                 (if (:else e)
-                  (let [et (check-expr (:else e) expected)]
-                    (lub! [[(:then e) tt] [(:else e) et]] (when (and expected (not (tvar? (shallow expected)))) expected)))
+                  (let [et (check-expr (:else e) bx)]
+                    (lub! [[(:then e) tt] [(:else e) et]] bx))
                   (do (coerce! (:then e) tt unit) unit)))
           ;; the enclosing breakable scopes (loops, labeled blocks) by label: a `break` without one leaves the innermost loop
           :loop (let [brk (atom nil)]
@@ -2319,21 +3190,30 @@
           :continue [:never]
           :ret (do (when-let [x (:expr e)] (let [t (check-expr x *ret*)] (ret-coerce! x t))) [:never])
           :match (let [st (check-expr (:expr e) nil)
+                       ;; queue 600d: the arms' expectation adjusted for branches before they are checked (as `if`'s)
+                       bx (when (and expected (not (tvar? (shallow expected)))) expected)
                        arms (vec (for [a (:arms e)]
                                    (binding [*env* (conj *env* {})]
                                      (let [env (atom {})]
                                        (check-pat (:pat a) st env :none)
                                        (binding [*env* (conj *env* @env)]
                                          (when (:guard a) (check-expr (:guard a) [:bool]))
-                                         [(:body a) (check-expr (:body a) expected)])))))]
+                                         [(:body a) (check-expr (:body a) bx)])))))]
                    ;; RF13b: a match without arms is `!` (check_expr_match), coerced where it is used (NeverToAny)
-                   (if (empty? arms) [:never] (lub! arms (when (and expected (not (tvar? (shallow expected)))) expected))))
+                   (if (empty? arms) [:never] (lub! arms bx)))
           :let (let [t (check-expr (:init e) nil) env (atom {})]
                  (check-pat (:pat e) t env :none)
                  (set! *env* (conj *env* @env))
                  [:bool])
           :struct (if-let [[t vid args] (struct-ty e)]
-                    (let [fs (into {} (adt-fields vid args))]
+                    (let [fs (into {} (adt-fields vid args))
+                          ;; queue 600g (slice 40g): check_expr_struct's adt_ty_hint: the expected type of the same ADT
+                          ;; equated with the literal's before its fields (demand_eqtype), so a parameter no field names
+                          ;; takes the expectation's (addr2line's `continuation: MappedLookup { original, mutator: f }`, T
+                          ;; bound only by `F: FnOnce(L::Output) -> T`, was left `_`: a 48-byte local laid out as 1 byte)
+                          _ (let [ex (when expected (shallow expected))]
+                              (when (and (vector? ex) (= :adt (first ex)) (vector? t) (= :adt (first t)) (= (second ex) (second t)))
+                                (let [sn (snapshot)] (when-not (try-unify t ex) (rollback! sn)))))]
                       ;; RF13d: `Self { .. }` (check_struct_path's user type): TypeOf(the struct, the self type's arguments)
                       (when (and *extra* (not (:lang (:path e))) (= :self-alias (first (c/res-def (:path e)))))
                         (when-let [u (canonical-user-ty (second t) (nth t 2) nil)] (note! e :user-ty u)))
@@ -2347,6 +3227,10 @@
                     (do (doseq [f (:fields e)] (check-expr (:expr f) nil)) [:unknown]))
           :drop-temps (check-expr (:expr e) expected)
           :closure (check-closure e expected)
+          ;; queue 600 coroutines: check_expr_yield, the value coerced to the coroutine's yield type, the expression the resume type
+          :yield (if-let [{:keys [yield resume]} *coroutine*]
+                   (let [t (check-expr (:expr e) yield)] (coerce! (:expr e) t yield) resume)
+                   (throw (ex-info "a yield outside a coroutine" {})))
           (do (doseq [x (vals (select-keys e [:receiver :args :expr :body :exprs]))]
                 (cond (map? x) (when (:node x) (try (check-expr x nil) (catch Throwable _ nil)))
                       (vector? x) (doseq [y x] (when (map? y) (try (check-expr y nil) (catch Throwable _ nil))))))
@@ -2421,7 +3305,7 @@
   [p expected env dbm]
   (let [ex (shallow expected)
         ;; peel references for non-reference patterns (match ergonomics)
-        [ex dbm] (if (and (#{:tuple :struct :tuple-struct :lit :path :range :slice} (:kind p)) (= :ref (first ex)))
+        [ex dbm] (if (and (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
                    (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
                    [ex dbm])]
     (when (and *extra* (:hir-id p))
@@ -2469,7 +3353,16 @@
           (let [d (c/def-of (second rd)) t (erase (c/type-of (second rd)))]
             (unify ex t)
             (when-let [v (and (#{:int :uint} (first (shallow t))) (some-> (:expr (:node d)) c/const-int-value))]
-              (note! p :const-value v))))
+              (note! p :const-value v))
+            ;; queue 600b (C6, gimli): a newtype struct's constant of an integer literal (dw!'s `DW_UT_compile: DwUt =
+            ;; DwUt(0x01)`): const_to_pat's valtree, a leaf of the field's constant
+            (let [st (shallow t) x (:expr (:node d))]
+              (when (and (= :adt (first st)) (number? (second st)) (map? x) (= :call (:kind x)) (= 1 (count (:args x)))
+                         (= "Struct" (:kind (c/def-of (second st))))
+                         (= :path (:kind (:func x))) (str/starts-with? (str (nth (c/res-def (:path (:func x))) 2 nil)) "Ctor"))
+                (let [fs (adt-fields (second st) (nth st 2)) v (c/const-int-value (first (:args x)))]
+                  (when (and v (= 1 (count fs)) (#{:int :uint} (first (shallow (second (first fs))))))
+                    (note! p :const-fields [[0 v (second (first fs))]])))))))
         ;; queue 542 (C6): a path to another crate's integer constant (std's `libc::EINTR =>`): its interface fact's type and
         ;; value (the dependency's native pass evaluated it), the same constant pattern
         (when (and (= :ext (first rd)) (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))
@@ -2477,7 +3370,26 @@
             (let [t (erase (c/sty->ty (:ty f)))]
               (unify ex t)
               (when (and (#{:int :uint} (first (shallow t))) (integer? (:value f)))
-                (note! p :const-value (:value f))))))
+                (note! p :const-value (:value f)))
+              ;; queue 600b (C6, gimli): a newtype's constant (`constants::DW_UT_compile =>` in gimli's export, the constants
+              ;; its interface's): its field's value from the fact, const_to_pat's leaf
+              (when-let [[v] (:ctor-value f)]
+                (let [st (shallow t)]
+                  (when (and (= :adt (first st)) (integer? v))
+                    (when-let [[_ vk args] (std-struct-ty (second st))]
+                      (let [fs (adt-fields vk args)]
+                        (when (and (= 1 (count fs)) (#{:int :uint} (first (shallow (second (first fs))))))
+                          (note! p :const-fields [[0 v (second (first fs))]]))))))))))
+        ;; queue 600c (C6, core): a type-relative path to an inherent impl's integer constant (f32::classify's
+        ;; `(0, Self::EXPONENT_MASK) =>`, a primitive's `u32::MAX =>`): the constant's type, const_to_pat's constant of its value
+        (when (and (or (nil? rd) (#{:self-alias :prim} (first rd))) (= :path (:kind p)) (>= (count (:segs (:path p))) 2))
+          (binding [*assoc-const* (atom nil)]
+            (when-let [t (type-relative-value {:kind :path :path (:path p)})]
+              (when-let [[d] @*assoc-const*]
+                (unify ex t)
+                (when-let [v (and (number? d) (#{:int :uint} (first (shallow t)))
+                                  (some-> (:expr (:node (c/def-of d))) c/const-int-value))]
+                  (note! p :const-value v))))))
         (when (and (= :local (first rd)) (not (and (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))))
           (let [[_ id k] rd d (c/def-of id)
                 ;; a constructor's resolution finds its variant (the same identifier) or struct
@@ -2487,12 +3399,20 @@
                           :else id)
                 adt (or (:adt (c/def-of vid)) vid)
                 args (if (and (= :adt (first ex)) (= adt (second ex))) (nth ex 2) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
+                ;; queue 600 H4: the path's written type arguments (`let Foo::<i32>(a, b) = Default::default()`, issue-22546.rs)
+                _ (unify-written-args! (:path p) args)
                 fs (adt-fields vid args)]
             (case (:kind p)
               :tuple-struct (doseq [[sp [_ t]] (map vector (:pats p) fs)] (check-pat sp t env dbm))
               :struct (let [m (into {} fs)] (doseq [f (:fields p)] (check-pat (:pat f) (get m (:ident f) [:unknown]) env dbm)))
               nil))))
       :or (doseq [sp (:pats p)] (check-pat sp ex env dbm))
+      ;; queue 600 H5: check_pat_box: `box P` of a Box<T, A>, P against T (`let box ref _x = Box::new(..)`, lifetimes/
+      ;; rvalue-lifetime-drop-timing.rs: _x was left `{?}`); of another type a fresh variable, as before
+      :box (let [inner (if (and (= :adt (first ex)) (= "alloc::boxed::Box" (second ex)) (seq (nth ex 2 nil)))
+                         (first (nth ex 2))
+                         (fresh :ty))]
+             (check-pat (:pat p) inner env dbm))
       ;; a slice pattern: each element the array's or slice's element type, a rest binding (`r @ ..`) the subslice
       :slice (let [[ex dbm] (if (= :ref (first ex))
                                (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
@@ -2501,7 +3421,15 @@
                (doseq [sp (:pats p)]
                  (cond (= :rest (:kind sp)) nil
                        (and (= :binding (:kind sp)) (= :rest (:kind (:sub sp))))
-                       (check-pat (dissoc sp :sub) (if (= :slice (first ex)) ex [:slice elt]) env dbm)
+                       ;; queue 600 H4: of an array, the rest an array of the elements left (check_pat_slice's `[T; len -
+                       ;; min_len]`: vec-tail-matching.rs's `[ref first, ref tail @ ..]` of a [Foo; 3], tail a &[Foo; 2])
+                       (check-pat (dissoc sp :sub)
+                                  (cond (= :slice (first ex)) ex
+                                        (and (= :array (first ex)) (vector? (nth ex 2 nil)) (= :cval (first (nth ex 2))))
+                                        (let [n (parse-long (str (second (nth ex 2)))) k (count (remove #(or (= :rest (:kind %)) (= :rest (:kind (:sub %)))) (:pats p)))]
+                                          (if (and n (>= n k)) [:array elt [:cval (str (- n k))]] [:slice elt]))
+                                        :else [:slice elt])
+                                  env dbm)
                        :else (check-pat sp elt env dbm))))
       nil)))
 
@@ -2546,6 +3474,19 @@
                                         (#{(c/lang "sized") (c/lang "meta_sized")} tr)
                                         (not (some has-var? args))) nil
                                     (and (tvar? self) (not (#{:int :float} (second self)))) :keep
+                                    ;; queue 600c (slice 36c): an opaque type's item bound of the trait, its trait arguments unified
+                                    ;; with the obligation's (rustc's candidate from the opaque's item bounds): FlattenCompat::
+                                    ;; iter_try_fold's `flatten(..) -> impl FnMut(Acc, T) -> R` passed as try_fold's Fold makes T the
+                                    ;; iterator's item (the nested fn's call was left `flatten::<_, ..>`, its instance refused at mono)
+                                    ;; (queue 600i: and its supertraits', opaque-trait-bounds: an `impl Fn(..)` as FnMut)
+                                    (and (#{:opaque :ext-opaque} (first self))
+                                         (some (fn [cl] (= tr (first (second cl)))) (opaque-trait-bounds self)))
+                                    (do (some (fn [cl] (when (= tr (first (second cl)))
+                                                         (let [sn (snapshot)]
+                                                           (or (unify-all (vec (rest (second (second cl)))) (vec (rest args)))
+                                                               (do (rollback! sn) false)))))
+                                              (opaque-trait-bounds self))
+                                        nil)
                                     :else (let [sn (snapshot) r (impls-for self tr (vec (rest args)))]
                                             (cond (vector? r) nil
                                                   (= :ambiguous r) :keep
@@ -2580,6 +3521,7 @@
 (defn- erase-all [t]
   (cond (and (vector? t) (= :re-bound (first t)) (= :inner (nth t 2 nil))) t   ; bound within the type: kept
         (c/region? t) [:re-erased]
+        (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase-all t)   ; queue 600g: its binder kept
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase-all %) (map? %) (into {} (for [[k v] %] [k (erase-all v)])) :else %) (rest t)))
         (vector? t) (mapv erase-all t)
         :else t))
@@ -2605,22 +3547,49 @@
                 ;; (an unsizing cast: `Box::new(c) as Box<dyn Fn()>`)
                 (and (= :adt (first f)) (= :adt (first t)) (= (second f) (second t)) (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc"} (second f))
                      (= :dyn (first (shallow (first (nth t 2))))))
+                ;; queue 600c (board 600c-3): Box (Rc, Arc; alloc's own Box by its lang item) of [T; N] to [T] (CoerceUnsized, an
+                ;; array's Unsize to its slice: alloc's box_assume_init_into_vec_unsafe, `b.assume_init() as Box<[T]>`, refused at
+                ;; the build as a cast)
+                (and (= :adt (first f)) (= :adt (first t)) (= (second f) (second t))
+                     (or (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc"} (second f)) (c/box-adt? (second f)))
+                     (= :array (first (shallow (first (nth f 2))))) (= :slice (first (shallow (first (nth t 2))))))
                 (and (#{:fndef :closure} (first f)) (= :fnptr (first t)))
                 ;; RF13b: *mut T to *const T (coerce_raw_ptr: `self as _` to *const T)
                 (and (= :ptr (first f)) (= :ptr (first t)) (second f) (not (second t)))
+                ;; queue 600l (the host's review batch A): a raw pointer to a raw pointer to a trait object of any mutability
+                ;; (coerce_unsized's `*mut T: CoerceUnsized<*mut U>`, `*const T: CoerceUnsized<*const U>`): `p as *mut dyn Tr` of a
+                ;; `*mut u8` is rustc's `PointerCoercion(Unsize, AsCast)` then the PtrToPtr cast; it stayed a thin-to-fat PtrToPtr,
+                ;; with no vtable. coerce! decides (`*const T` to `*mut dyn` does not coerce, rolled back)
+                (and (= :ptr (first f)) (= :ptr (first t)) (= :dyn (first (shallow (last t)))))
                 (and (= :ref (first f)) (= :ref (first t)) (nth f 2) (not (nth t 2)))
                 ;; RF13d: &[T; N] to &[T] (an unsizing coercion: `self as &[T]` in the array's Index impl)
-                (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3))))))
+                (and (= :ref (first f)) (= :ref (first t)) (= :array (first (shallow (nth f 3)))) (= :slice (first (shallow (nth t 3)))))
+                ;; queue 600 H4: every reference to a reference of the same mutability or less (check_cast tries the coercion
+                ;; first for every cast, try_coercion_cast): a deref coercion (`&call_it(..) as &str` of a `&String`,
+                ;; box-fnonce.rs), an unsizing one (`&tmp as &dyn Debug`, thread-local-static-reference-70673.rs), a reborrow
+                (and (= :ref (first f)) (= :ref (first t)) (or (nth f 2) (not (nth t 2))))
+                ;; queue 600 H4: Box (Rc, Arc) of a struct whose unsized tail goes from [T; N] to [T] (CoerceUnsized through
+                ;; the struct's Unsize: `Rc::new(Foo([1u8, 2, 3])) as Rc<Foo<[u8]>>`, arbitrary_self_types_unsized_struct.rs)
+                (and (= :adt (first f)) (= :adt (first t)) (= (second f) (second t)) (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc"} (second f))
+                     (struct-tail-unsize? (shallow (first (nth f 2))) (shallow (first (nth t 2))))))
         (let [sn (snapshot)] (when-not (coerce! x from to) (rollback! sn)))))))
 
 (defn- fix-scalar-builtins!
   "writeback's fix_scalar_builtin_expr: an operator both of whose operands ended scalar is builtin, its by-reference
   operands' autorefs dropped"
   []
-  (doseq [[l r lt rt] (when *scalar-fixes* @*scalar-fixes*)]
-    (when (and (scalar? (deep-normalize lt)) (scalar? (deep-normalize rt)))
-      (unadjust! l)
-      (when r (unadjust! r)))))
+  (doseq [[l r lt rt :as fx] (when *scalar-fixes* @*scalar-fixes*)]
+    (if (= :index l)
+      ;; queue 600c (slice 23c): writeback's fix_index_builtin_expr: an index lookup_indexing took as overloaded (its index a
+      ;; plain variable then: parse_long_mantissa's `|n| .. POWERS[n]`, n bound to usize by `n < NUM_POWERS` later) whose base
+      ;; ended an array or slice, its index usize and its type the element's, is builtin: the base's autoref dropped
+      (let [[_ base st it out] fx
+            st (deep-normalize st)]
+        (when (and (#{:array :slice} (first st)) (= [:uint "usize"] (deep-normalize it)) (= (deep-normalize (second st)) (deep-normalize out)))
+          (unadjust! base)))
+      (when (and (scalar? (deep-normalize lt)) (scalar? (deep-normalize rt)))
+        (unadjust! l)
+        (when r (unadjust! r))))))
 
 (defn- print-fact-ty
   "writeback: a fact's type resolved, normalized, its regions erased"
@@ -2637,9 +3606,14 @@
           (swap! *extra* (fn [m] (into {} (for [[id x] m]
                                             [id (cond-> x
                                                   (:ty x) (update :ty rt)
-                                                  (:adj x) (update :adj (fn [as] (mapv (fn [[k t]] [k (rt t)]) as)))
+                                                  ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept; queue 600h:
+                                                  ;; and a Borrow's two-phase mark, the adjustment's metadata)
+                                                  (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more :as a]] (with-meta (into [k (rt t)] more) (meta a))) as)))
                                                   (:pat-adj x) (update :pat-adj (fn [ts] (mapv rt ts)))
                                                   (:callee x) (update :callee (fn [[d as]] [d (mapv rv as)]))
+                                                  ;; queue 600g: a NamedConst's arguments (an inherent constant's impl arguments are
+                                                  ;; variables when noted: `RawVec::<T>::MIN_NON_ZERO_CAP`'s [T, Global])
+                                                  (:named-const x) (update :named-const (fn [[d as & r]] (into [d (mapv rv as)] r)))
                                                   (:fn-call x) (update :fn-call (fn [[k a b]] [k (rt a) (when b (rt b))])))])))))))
 
 (defn- check-body
@@ -2648,7 +3622,8 @@
   (let [n (:node d) k (:kind d)
         owner (binding [c/*in-value* true] (c/print-def-path (:id d) []))
         facts (atom [])]
-    (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *obligations* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil]
+    (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *obligations* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil
+              *scope-traits* (let [b (block-scope-traits d)] (if (and (seq b) *scope-traits*) (into *scope-traits* b) *scope-traits*))]
       (c/in-def (:id d)
        (binding [c/*body* (c/body-fn (:id d))]
         (if (#{"Fn" "AssocFn"} k)
@@ -2658,18 +3633,33 @@
             (doseq [[p t] (map vector (:params n) (:inputs sig))] (check-pat (:pat p) t env :none))
             ;; a return-position `impl Trait` defined here: inside its defining body a hidden type variable, its bounds
             ;; obligations on it (replace_opaque_types_with_inference_vars)
-            (let [out (:output sig)
-                  out (if (= :opaque (first out))
-                        (let [h (fresh :ty)]
-                          (when *obligations*
-                            (doseq [cl (second out)]
-                              ;; (each bound's self type, the opaque type, the hidden type's variable)
-                              (case (first cl)
-                                :trait (swap! *obligations* conj (assoc-in cl [1 1 0] h))
-                                :proj (swap! *obligations* conj (assoc-in cl [2 0] h))
-                                nil)))
-                          h)
-                        out)]
+            ;; (queue 600, C6: an opaque type inside the output too, each its own variable: addr2line's find_frames'
+            ;; `LookupResult<impl LookupContinuation<..>>`, whose if's arms then meet in the hidden type, not the opaque type)
+            (let [hs (atom {})
+                  ;; (queue 600i: each opaque type's bounds before the signature's erasure, their Fn-sugar binder regions kept
+                  ;; (fn-sugar-binder) as a clause's are, so that a closure the body returns as the hidden type is deduced
+                  ;; with rustc's late-bound `for<'a>`: hashbrown's `equivalent_key(..) -> impl Fn(&(K, V)) -> bool`'s
+                  ;; `move |x| ..`, `for<'a> extern "rust-call" fn((&'a (K, V),)) -> bool`)
+                  raw-bounds (into {} (for [x (tree-seq coll? seq (:output (c/fn-sig (:id d))))
+                                            :when (and (vector? x) (= :opaque (first x)) (some? (nth x 2 nil)))]
+                                        [(nth x 2) (mapv #(erase (fn-sugar-binder %)) (second x))]))
+                  hide (fn hide [t]
+                         (cond (and (vector? t) (= :opaque (first t)))
+                               (or (get @hs (nth t 2 nil))
+                                   (let [h (fresh :ty)]
+                                     (swap! hs assoc (nth t 2 nil) h)
+                                     (when *obligations*
+                                       (doseq [cl (or (get raw-bounds (nth t 2 nil)) (second t))]
+                                         ;; (each bound's self type, the opaque type, the hidden type's variable)
+                                         (case (first cl)
+                                           :trait (swap! *obligations* conj (assoc-in cl [1 1 0] h))
+                                           :proj (swap! *obligations* conj (assoc-in cl [2 0] h))
+                                           nil)))
+                                     h))
+                               (and (vector? t) (keyword? (first t)) (#{:adt :tuple :ref :ptr :array :slice} (first t))) (mapv hide t)
+                               (and (vector? t) (not (keyword? (first t)))) (mapv hide t)
+                               :else t))
+                  out (hide (:output sig))]
             (binding [*env* [@env] *ret* out *ret-pushed* (atom 0) *anon-order* (body-const-order (:body n) @*anon-consts*)]
               (let [t (check-block (:body n) out)
                     be {:kind :block :span (:span (:body n)) :hir-id [(first (:hir-id n)) :body]}]
@@ -2753,7 +3743,7 @@
   (binding [*vars* (atom {}) *next-var* (atom 0) *facts* (atom []) *obligations* (atom []) *anon-consts* (atom 0)
             *budget* (atom 200000) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {})
             *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *env* [{}] *loops* nil
-            *scope-traits* (or *scope-traits* (std-traits-in-scope))]
+            *scope-traits* (let [st (or *scope-traits* (std-traits-in-scope)) b (block-scope-traits d)] (if (seq b) (into st b) st))]
     (c/in-def (:id d) (binding [c/*body* (c/body-fn (:id d))] (f)))))
 
 (defn copy-type? [t] (copy-ty? t))
@@ -2896,18 +3886,24 @@
 
 (defn- clauses-entail?
   "queue 503: std impls A and B (equal headers, at the same parameters): every trait clause of B is one of A's, A's elaborated
-  by their traits' supertrait clauses (BytewiseEq<B>'s PartialEq<B>), Sized and MetaSized aside"
+  by their traits' supertrait clauses (BytewiseEq<B>'s PartialEq<B>), MetaSized aside (queue 600c: Sized kept, so that
+  `impl<W: Write> SpecWriteFmt for &mut W` specializes the `W: ?Sized` one: fmt::Write::write_fmt's)"
   [a b]
   (let [trait-cl (fn [ps] (for [pr ps :when (and (seq? pr) (= 'trait (first pr))
-                                                 (not (#{"core::marker::Sized" "core::marker::MetaSized"} (second pr))))]
+                                                 (not (#{"core::marker::MetaSized"} (second pr))))]
                             (sty-param-subst pr [])))
+        ;; queue 600e (slice 21e): a clause that omits a defaulted trait parameter (`T: BytewiseEq`, its `Rhs = Self`) given
+        ;; the trait's defaults, substituted with the arguments before them, so that its supertraits elaborate fully
+        ;; (`PartialEq<T, T>`, the PartialEq impl's own clause: SliceContains' BytewiseEq impl specializes it)
+        fill fill-trait-args
         elab (fn elab [cl depth]
                (cons cl (when (pos? depth)
-                          (let [[_ tp targs] cl]
+                          (let [[_ tp targs] cl targs (fill tp targs)]
                             (mapcat #(elab % (dec depth))
                                     (trait-cl (map #(sty-param-subst % (vec targs)) (:predicates (get (:traits c/*si*) tp)))))))))
-        ea (set (mapcat #(elab % 3) (trait-cl (:predicates (get (:impls c/*si*) a)))))]
-    (every? ea (trait-cl (:predicates (get (:impls c/*si*) b))))))
+        full (fn [cl] (let [[h tp targs] cl] (list h tp (fill tp targs))))
+        ea (set (mapcat #(elab (full %) 3) (trait-cl (:predicates (get (:impls c/*si*) a)))))]
+    (every? ea (map full (trait-cl (:predicates (get (:impls c/*si*) b)))))))
 
 (defn- specializes?
   "Impl A at least as specific as impl B (specialize/mod.rs' specializes): its header at least as specific (header-specializes?);
@@ -2925,7 +3921,10 @@
   "The impls of TRAIT that apply to the concrete goal TARGS (Self first): [[impl args] ...], each impl's arguments resolved,
   regions erased (its clauses evaluated: the first impl suffices for each nested goal, as a concrete goal has no ambiguity)"
   [trait targs]
-  (let [t (first targs) st (shallow t)
+  (let [;; queue 600c: a trait argument the exported body left an inference variable (core's `ZipImpl::next(self)` in Zip's
+        ;; Iterator::next: `<Zip<A, B> as ZipImpl<_, _>>`, which the impls' headers determine) a fresh variable of this solver
+        targs (into [(first targs)] (map (fn [a] (if (and (tvar? a) (#{:ty :const} (second a))) (fresh (second a)) a)) (rest targs)))
+        t (first targs) st (shallow t)
         k (self-key t) by (get (:trait-impls-by c/*si*) trait)
         cands (concat (local-impls true trait t)
                       (for [ip (cond (and (= :adt (first st)) (number? (second st))) (get by :blanket)
@@ -2952,13 +3951,19 @@
           targs (vec (take n args)) own (vec (drop n args))
           nm (str (if (number? m) (second (:data (c/def-of m))) (c/path-name m)))
           ;; (RF17: a local trait's associated constant too, `<i32 as Zero>::ZERO`: the impl's constant of its name)
-          kind-ok? (if (and (number? m) (str/starts-with? (str (:kind (c/def-of m))) "AssocConst"))
+          ;; (queue 600c: a library trait's too, `<f64 as Float>::BITS` in a native body: its kind by the interface's kinds)
+          kind-ok? (if (str/starts-with? (str (if (number? m) (:kind (c/def-of m)) (get (:kinds c/*std*) m))) "AssocConst")
                      #(str/starts-with? (str %) "AssocConst")
                      #(= "AssocFn" %))
           item-of (fn [ip] (if (number? ip)
                              (some (fn [d] (when (and (= ip (:parent d)) (kind-ok? (:kind d)) (= nm (str (second (:data d))))) [(:id d)])) (c/defs))
-                             (some (fn [[n k p]] (when (and (= n nm) (= k "AssocFn")) [p])) (:items (get (:impls c/*si*) ip)))))
-          cs (concrete-impls tr targs)]
+                             (some (fn [[n k p]] (when (and (= n nm) (kind-ok? k)) [p])) (:items (get (:impls c/*si*) ip)))))
+          ;; queue 600: selection skips a #[rustc_reservation_impl] (library/core/src/convert/mod.rs' `impl<T> From<!> for T`, the
+          ;; library's only one; the interface keeps no impl attributes): `<! as From<!>>::from` is the reflexive impl's
+          reserved? (fn [[ip _]] (and (= "core::convert::From" tr) (string? ip)
+                                      (let [i (get (:impls c/*si*) ip)]
+                                        (and (re-find #"never" (pr-str (:trait i))) (re-find #"param" (pr-str (:self i)))))))
+          cs (remove reserved? (concrete-impls tr targs))]
       (cond
         (empty? cs) {:builtin true}
         :else

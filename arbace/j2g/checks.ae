@@ -73,8 +73,9 @@
   "Package-private instance methods of translated classes that a translated subclass in
   another Java package declares again with the same name and descriptor: Java does not
   override them (JVMS 5.4.5), Go's method sets would (J2G-SPEC §4.4), unless their families
-  have Go names apart (m/go-mname, JCS122: a shape m/pp-families cannot rename, a family of an
-  interface's or jrt's, is left). [{:method :hidden-by}]."
+  have Go names apart (m/go-mname, JCS122; a private redeclaration too since 2026-12-06: a shape
+  m/pp-families cannot rename, a family of an interface's or jrt's or a declaration overriding
+  both sides, is left, its reason m/pp-families' :refused). [{:method :hidden-by :reason}]."
   [T]
   ;; the families renamed apart, named in the log (none in the shipped program)
   (let [r (:renames (m/pp-families))]
@@ -97,7 +98,9 @@
           sm (:methods (a/decl s))
           :when (and (= (:name sm) (:name mm)) (= (:desc sm) (:desc mm)) (not (m/static? sm))
                      (= (m/go-mname s (:name sm) (:desc sm)) (m/go-mname n (:name mm) (:desc mm))))]
-      {:method (str n "." (:name mm) (:desc mm)) :hidden-by s}))))
+      {:method (str n "." (:name mm) (:desc mm)) :hidden-by s
+       :reason (or (get (:refused (m/pp-families)) [n (:name mm) (:desc mm)])
+                   "no family renamed apart (m/pp-families found no pair)")}))))
 
 (defn race-report
   "The candidate two-word races (§8.3) as {class [\"field (writers...)\"]}."
@@ -111,3 +114,55 @@
 ;; (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JC6"): Throwable.printStackTrace's support
 ;; functions and Runtime.exec's reflection entry type the stream and the File by m/go-type, so a
 ;; subclass in the world (JCS42 (b) refused it) is translated
+
+(defn import-cycles
+  "The import cycles among the Arbace packages of a run (J2G-SPEC §4.2, \"As built: the program's packages\"):
+  imports {pkg {imported-pkg [file ...]}} (out/file-imports of each file, the files that import it), each cycle a
+  vector of [pkg imported-pkg file] edges from a package back to itself, the first file naming each edge (gc would
+  refuse the build too, less legibly: a split program's package naming lang's or jpdyn's way back). Empty when none."
+  [imports]
+  (let [succ (fn [p] (sort (keys (get imports p))))
+        ;; a cycle through p: a path p -> ... -> p by depth-first search, each package once
+        cycle-from (fn [p]
+                     (loop [stack [[p (succ p) [p]]] seen #{p}]
+                       (when-let [[q todo path] (peek stack)]
+                         (if-let [r (first todo)]
+                           (let [stack (conj (pop stack) [q (rest todo) path])]
+                             (cond (= r p) (conj path p)
+                                   (seen r) (recur stack seen)
+                                   :else (recur (conj stack [r (succ r) (conj path r)]) (conj seen r))))
+                           (recur (pop stack) seen)))))]
+    (vec (distinct
+           (for [p (sort (keys imports))
+                 :let [c (cycle-from p)]
+                 :when c]
+             (vec (for [[a b] (partition 2 1 c)]
+                    [a b (first (sort (get-in imports [a b])))])))))))
+
+(defn unexplained-imports
+  "The imports between a split program's class packages (stage (c), J2G-SPLIT-SCC §4) that the class graph does not
+  explain: imports {pkg {imported-pkg [file ...]}} (import-cycles'), class-pkgs the set of the split's class packages
+  (jp_1 ... jp_N), (file-reach pkg file) the packages the graph lets the file name: a J_ file's node's reach (its own
+  package and its dependencies'), a package's generated file's the reach of the package's nodes (and of a lambda
+  adapter's interface and markers, names/adapter-pkg). Each [pkg imported-pkg file] the file's reach lacks: an edge the
+  graph's scan missed (a package above it then, or one a cycle comes back through). Empty when every import is
+  explained."
+  [imports class-pkgs file-reach]
+  (vec (for [[p m] (sort-by (comp name key) imports)
+             :when (contains? class-pkgs p)
+             [q files] (sort-by (comp name key) m)
+             :when (and (contains? class-pkgs q) (not= p q))
+             f (sort (distinct files))
+             :when (not (contains? (file-reach p f) q))]
+         [p q f])))
+
+(defn compiled-imports
+  "A split program's class packages a compiled namespace's package imports when the split has several (stage (c),
+  J2G-SPLIT-SCC §1.3, Q8: not designed, an error until a program needs it): each [pkg imported-pkg file] of imports
+  (import-cycles') whose pkg is among compiled (the compiled namespaces' packages) and imported-pkg among class-pkgs."
+  [imports compiled class-pkgs]
+  (vec (for [[p m] (sort-by (comp name key) imports)
+             :when (contains? compiled p)
+             [q files] (sort-by (comp name key) m)
+             :when (contains? class-pkgs q)]
+         [p q (first (sort files))])))

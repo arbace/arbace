@@ -581,9 +581,17 @@ build_java() {
 #                :java's :outside [:platform :class-path] (A8, A8b): the classes the sources were
 #                compiled against outside the world declared from their class files, their uses
 #                J2g_Missing (j2g --outside-platform, --outside-classes; J2G-SPEC §4.1)
+#                a module's :location (the Ghidra demo's job 4, round 5): j2g --entry-location of its entry, its
+#                classes' class files answering getResource under it as the JDK's class path names the entry
 #   runs/        the program's runs for --check (bin/build-go test's format)
 # program.edn's :roots :entry (j2g --own-roots entry): the program's own Java classes rooted from its
 # entry, services and metadata alone, not every member (the default, :all: the REPL's world)
+# program.edn's :prune true (with :roots :entry; G4's A30, j2g --prune): the program's own classes no root reaches
+# (by their forms' names and constant strings, the metadata, the services, :java :roots-by, the resources' names)
+# pruned before j2g's analysis: never analyzed nor translated. A rule {:names-in GLOB-or-[GLOB ...]} of :java :roots-by
+# keeps and roots (by its initializer, as Class.forName) every own class a file of the tree the globs match names
+# ($NAME/... as the model's paths; Ghidra's data/*.serial.filter); an A28 rule's :name-suffixes glob that is $NAME/... or
+# absolute reads the tree's files too (Ghidra's data/ExtensionPoint.manifest): both kinds' files' digests in the program's key
 # program.edn's :properties {"K" "V" ...} (A13 of the Ghidra case study's G1 plan; j2g --property): system
 # properties set at the start, before any class of the program is initialized, in the keys' order
 # (java.awt.headless, a library's switches): the glue as data, not a launcher class
@@ -600,18 +608,25 @@ program_edn() {
   exe=$(. "$root/bin/lib/host.bash" && arbace_host_exe) || return 1
   "$exe" -e "(let [f (java.io.File. \"$1/program.edn\")
       m (if (.isFile f) (read-string (slurp f)) {})
-      bad (remove #{:main :main-class :name :module :go :roots :java :properties} (keys m))
+      bad (remove #{:main :main-class :name :module :go :roots :java :properties :split :split-pkg-bytes :prune} (keys m))
       props (:properties m)]
   (when-not (map? m) (println \"program.edn: not a map\") (System/exit 1))
   (when (seq bad) (println \"program.edn: unknown keys\" (vec bad)) (System/exit 1))
   (when (and (:main m) (:main-class m)) (println \"program.edn: :main and :main-class\") (System/exit 1))
   (when-not (contains? #{nil :all :entry} (:roots m)) (println \"program.edn: :roots is :all or :entry\") (System/exit 1))
+  (when-not (contains? #{nil true false} (:split m)) (println \"program.edn: :split is true or false\") (System/exit 1))
+  (when-not (contains? #{nil true false} (:prune m)) (println \"program.edn: :prune is true or false\") (System/exit 1))
+  (when (and (:prune m) (not= :entry (:roots m))) (println \"program.edn: :prune needs :roots :entry\") (System/exit 1))
+  (when-not (or (nil? (:split-pkg-bytes m)) (pos-int? (:split-pkg-bytes m))) (println \"program.edn: :split-pkg-bytes is a positive integer\") (System/exit 1))
   (when-not (or (nil? props) (and (map? props) (every? (fn [[k v]] (and (string? k) (string? v) (pos? (count k))
                                                                           (not (re-find #\"[=\\n]\" k)) (not (re-find #\"\\n\" v))))
                                                          props)))
     (println \"program.edn: :properties is a map of strings to strings (a key without = or a newline, a value without a newline)\") (System/exit 1))
   (doseq [k [:main :main-class :name :roots]] (println (str (some-> (get m k) name) \"\")))
   (println (if (:java m) \"java\" \"\"))
+  (println (if (:split m) \"on\" \"\"))
+  (println (str (or (:split-pkg-bytes m) \"\")))
+  (println (if (:prune m) \"on\" \"\"))
   (doseq [[k v] (sort-by key props)] (println (str k \"=\" v))))"
 }
 
@@ -624,7 +639,9 @@ program_key() {
     arbace_runtime_key "$root"
     (cd "$root" && find x509roots jdk/edge.edn -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
      sha256sum bin/arbace-go bin/lib/program.bash bin/j2g bin/build-go bin/java-project test/java/project.ae)
-    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION"; echo "${ARBACE_GO_SYMBOLS:-}"; } | sha256sum | cut -c1-64
+    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION"; echo "${ARBACE_GO_SYMBOLS:-}"
+    # j2g's split of a big program (J2G-SPEC §4.2): its knobs
+    echo "split ${J2G_SPLIT:-} ${J2G_SPLIT_BYTES:-} ${J2G_SPLIT_SHARD_METHODS:-} ${J2G_SPLIT_PKG_BYTES:-} ${J2G_SPLIT_CHECK:-}"; } | sha256sum | cut -c1-64
 }
 
 # build_program DIR [--arch ARCH[,ARCH]] [-o OUT]
@@ -648,9 +665,9 @@ build_program() {
   if ! program_edn "$src" > "$edn" 2>&1; then
     echo "arbace-go --build-program: $src/$(head -1 "$edn")" >&2; rm -f "$edn"; return 1
   fi
-  local javap
+  local javap splitp splitpb prunep
   local props=()
-  { read -r main; read -r cls; read -r name; read -r roots; read -r javap; mapfile -t props; } < "$edn"
+  { read -r main; read -r cls; read -r name; read -r roots; read -r javap; read -r splitp; read -r splitpb; read -r prunep; mapfile -t props; } < "$edn"
   rm -f "$edn"
   [ -n "$name" ] || name=$(basename "$src")
   w=$programs/$name
@@ -706,7 +723,7 @@ build_program_locked() {
       mkdir -p "$w/mutant-$a"
       echo "== bin/build-go $a --mutant $mutant $w/j2g/prog (the kept program, key $(cut -c1-12 "$w/key" 2>"$discard" || echo none))" >&2
       program_build_go "$base_exe" "$a" "$w/mutant-work-$a" "$w/mutant-$a/$name" "$w/mutant-build-$a.log" "$w/j2g/prog" \
-         ${mroot[@]+"${mroot[@]}"} --go-flag "${ldflags[0]}" --mutant "$mutant" \
+         ${mroot[@]+"${mroot[@]}"} --go-flag "${ldflags[0]}" "${program_dwarf_flags[@]}" --mutant "$mutant" \
         || { grep -v '^==' "$w/mutant-build-$a.log" | tail -20 >&2; echo "arbace-go: $name: $a: the mutant's build failed ($w/mutant-build-$a.log)" >&2; return 1; }
       grep '^build-go: mutant' "$w/mutant-build-$a.log" >&2 || true
       echo "   build-go $a: $(since "$t1")" >&2
@@ -772,7 +789,7 @@ build_program_locked() {
     grep '^  ' "$w/java-project.log" >&2
   fi
   local key; key=$( { program_key "$src" "$gotable"
-                      [ -z "$jproj" ] || (cd "$jproj" && find forms.all resources.jars manifests -type f 2>"$discard" | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
+                      [ -z "$jproj" ] || (cd "$jproj" && find forms.all resources.jars manifests locations roots-by-files.sha256 -type f 2>"$discard" | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
                       # :outside's sources (A8, A8b): the platform by its pin, the jars' directories by their digests
                       [ ! -s "$jproj/outside.args" ] || { cat "$jproj/outside.args" "$root/jdk/javac/platform.sha256"; } ; } | sha256sum | cut -c1-64)
   local cached=1
@@ -802,6 +819,15 @@ build_program_locked() {
     done
   fi
   [ "$roots" != entry ] || j2g_in+=(--own-roots entry)
+  # program.edn's :prune true (G4's A30; j2g --prune, J2G-SPEC §4.1, "Pruning before the analysis"): the program's own
+  # classes no root reaches pruned before j2g's analysis (with :roots :entry)
+  [ "$prunep" != on ] || j2g_in+=(--prune)
+  # the program's own classes in packages of their own (J2G-SPEC §4.2, "As built: the program's packages"): J2G_SPLIT
+  # (on, off, auto) when set, else program.edn's :split true, else j2g's default (auto: by their size)
+  if [ -n "${J2G_SPLIT:-}" ]; then j2g_in+=(--split "$J2G_SPLIT"); elif [ "$splitp" = on ]; then j2g_in+=(--split on); fi
+  # stage (c): a package's budget of the program's classes, program.edn's :split-pkg-bytes unless J2G_SPLIT_PKG_BYTES is
+  # set (j2g reads it from the environment)
+  if [ -z "${J2G_SPLIT_PKG_BYTES:-}" ] && [ -n "$splitpb" ]; then j2g_in+=(--split-pkg-bytes "$splitpb"); fi
   # program.edn's :properties: system properties set at the start (A13; j2g --property); the loop's name local, as the
   # caller check_programs' p is the sample's (a global p ran none of properties' runs: the Ghidra demo's job 1, 2026-12-01)
   local prop
@@ -815,6 +841,10 @@ build_program_locked() {
       # A17 (the Ghidra case study's G2 plan, GH15 (a)): the entry's classes, its module's forms (WORK/forms/MODULE),
       # listed in the entry's listing as names-only class files
       [ ! -d "$jproj/forms/${a#*-}" ] || j2g_in+=(--entry-classes "$a=$jproj/forms/${a#*-}")
+      # the module's :location (the Ghidra demo's job 4, round 5; bin/java-project's WORK/locations): its classes' class
+      # files answer getResource under it, as the JDK's class path names the entry (J2G-SPEC §10.3)
+      local loc; loc=$(awk -F '\t' -v a="$a" '$1 == a { print $2; exit }' "$jproj/locations" 2>"$discard")
+      [ -z "$loc" ] || j2g_in+=(--entry-location "$a=$loc")
     done
     # the binary jars' manifests (bin/java-project's manifests/NNN-MODULE.MF, jar-manifest-1201): the packages of
     # each such module's classes (its forms, WORK/forms/MODULE) defined with its manifest's attributes, as the JDK's
@@ -889,7 +919,7 @@ build_program_locked() {
     mkdir -p "$w/$a"
     echo "== bin/build-go $a ${go_root[*]:-}" >&2
     program_build_go "$base_exe" "$a" "$w/work-$a" "$w/$a/$name" "$w/build-$a.log" "$w/j2g/prog" \
-       ${go_root[@]+"${go_root[@]}"} --go-flag "${ldflags[0]}" \
+       ${go_root[@]+"${go_root[@]}"} --go-flag "${ldflags[0]}" "${program_dwarf_flags[@]}" \
       || { grep -v '^==' "$w/build-$a.log" | tail -20 >&2; echo "arbace-go: $name: $a: the build failed ($w/build-$a.log)" >&2; return 1; }
     echo "   build-go $a: $(since "$t1")" >&2
   done
@@ -1234,7 +1264,7 @@ gate_key() {
       find go overlay jdk x509roots bin/lib test/java-fixtures tamago/goroot tools/godump -type f ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
         ! -path 'jdk/platform/*' \
         ! -path 'overlay/jdk/javac/*' ! -path test/java-fixtures/provenance.edn ! -path 'bin/lib/repr-java/*' \
-        ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' \
+        ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' ! -path bin/lib/jdk26u.bash \
         "${arbace_not_crops[@]}"; } | LC_ALL=C sort
     printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
   } | xargs -d '\n' sha256sum
@@ -1251,7 +1281,7 @@ gate_key() {
 gate_rest_key() {
   (cd "$root" && {
     { find overlay x509roots bin/lib -type f ! -path 'overlay/jdk/*' ! -path 'bin/lib/repr-java/*' \
-        ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' \
+        ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' ! -path bin/lib/jdk26u.bash \
         "${arbace_not_crops[@]}"; } | LC_ALL=C sort
     printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
   } | xargs -d '\n' sha256sum

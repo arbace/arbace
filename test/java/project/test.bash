@@ -25,6 +25,8 @@
 #     (controls/shadow-off.edn) the read itself;
 #   - :outside (A8, A8b; test/programs/outside): the read's WORK/outside.args, j2g's --outside-platform (the platform's
 #     directory) and --outside-classes (the binary-only jar unpacked, named by its coordinate);
+#   - :roots-by (G4's A28; controls/roots-by.edn): the rules as the plan's `roots-by` line and as `--roots-by RULE` pairs in
+#     the read's WORK/outside.args; controls: a rule without :name-suffixes, a rule with another key;
 #   - :jdk-extra (A15, GH13 (a); controls/jdk-extra.edn): java.xml as the program's world extension, the plan's module
 #     of kind jdk first (jdk26u's share, unix and linux layers), its cut from org.xml.sax.SAXParseException three files
 #     (--patch-module, -Xprefer:source), read by read-jdk with both fronts and nread equal, its forms in forms.all byte for
@@ -93,6 +95,13 @@ expect "META-INF in two modules, differing: the first module's in resources.all,
     && [ "$(cat "$3/md/resources.jars/002-b/META-INF/NOTICE")" = "module b'"'"'s notice" ]' \
   _ "$jp" "$ctl/meta-dup.edn" "$w" "$fx" "$ctl"
 
+expect "a resource outside META-INF in two modules, differing, named by :resource-shadow: the first module's, the later listed" \
+  bash -c '"$1" read "$2" "$3/rs" --base "$4" --root "controls=$5" --no-classes > "$3/res-shadow.log" 2>&1 \
+    && [ "$(cat "$3/rs/resources.all/shared.txt")" = "a" ] \
+    && [ "$(cat "$3/rs/resources.shadowed")" = "shared.txt b" ] \
+    && [ "$(cat "$3/rs/resources.jars/002-b/shared.txt")" = "b" ]' \
+  _ "$jp" "$ctl/res-shadow.edn" "$w" "$fx" "$ctl"
+
 expect "A16: a class in two modules the first module's in forms.all (the plan's order), the later listed, an equal one silent" \
   bash -c '"$1" read "$2" "$3/sh" --base "$4" --root "controls=$5" --no-classes > "$3/shadow.log" 2>&1 \
     && grep -q "\"new\"" "$3/sh/forms.all/shadow/dup/Version.ae" \
@@ -127,9 +136,14 @@ expect "A15: the forms in forms.all, byte for byte bin/javac-vendor's read of th
     [ "$(find "$1/org/xml" -name "*.ae" | wc -l)" = 4 ] && [ -f "$1/demo/xmlerr/Where.ae" ]' _ "$w/jx/forms.all" "$root/jdk/javac/forms"
 expect "A15: the forms' headers name jdk26u's paths" \
   has "$w/jx/forms.all/org/xml/sax/Locator.ae" ";; Converted from jdk26u src/java.xml/share/classes/org/xml/sax/Locator.java by arbace.repr.java"
-expect "A15: java.xml's resources the first directory of resources.jars (the catalog, Xerces' messages; no HTML)" \
-  bash -c 'cd "$1" && [ "$(ls | tr "\n" " ")" = "001-java.xml " ] && [ -f 001-java.xml/jdk/xml/internal/jdkcatalog/JDKCatalog.xml ] \
-    && [ -f 001-java.xml/com/sun/org/apache/xerces/internal/impl/msg/XMLMessages.properties ] && [ -z "$(find . -name "*.html")" ]' _ "$w/jx/resources.jars"
+expect "A15: java.xml's resources the first directory of resources.jars (no HTML), but those the JDK's data holds (the catalog, Xerces' messages), left to the JDK's copy and listed in resources.jdk-data" \
+  bash -c 'cd "$1" && [ "$(ls | tr "\n" " ")" = "001-java.xml " ] && [ -z "$(find . -name "*.html")" ] \
+    && [ -n "$(find 001-java.xml -type f | head -1)" ] \
+    && for f in jdk/xml/internal/jdkcatalog/JDKCatalog.xml com/sun/org/apache/xerces/internal/impl/msg/XMLMessages.properties; do
+         [ ! -e "001-java.xml/$f" ] && [ -f "$3/$f" ] && grep -qxF "java.xml $f" "$2" || exit 1; done \
+    && while read -r m f; do [ "$m" = java.xml ] && [ -f "$3/$f" ] && [ ! -e "001-java.xml/$f" ] || exit 1; done < "$2" \
+    && ! (cd 001-java.xml && find . -type f | sed "s|^\./||" | while read -r f; do [ -f "$3/$f" ] && echo "$f"; done | grep -q .)' \
+  _ "$w/jx/resources.jars" "$w/jx/resources.jdk-data" "$root/jdk/data"
 expect "A15: outside.args names the variants' directory, by digest, holding SecuritySupport.ae" \
   bash -c '[ "$(sed -n 1p "$1/outside.args")" = --variants ] && d=$(sed -n 2p "$1/outside.args") && [ "$(wc -l < "$1/outside.args")" = 2 ] \
     && [[ $d == "$1"/variants/????????????????????  ]] && cmp -s "$d/SecuritySupport.ae" "$2/overlay/jdk/javac/variants/SecuritySupport.ae"' _ "$w/jx" "$root"
@@ -185,7 +199,7 @@ must_fail "A15: :jdk-extra without :closure" "$w/c15.log" "$jp" plan "$w/jx-nocl
 sed 's/:module "java.xml"/:module "java.xml" :patches []/' "$jx" > "$w/jx-key.edn"
 must_fail "A15: :jdk-extra with an unknown key" "$w/c16.log" "$jp" plan "$w/jx-key.edn" "${jxo[@]}"
 mkdir -p "$w/fakejdk/src/java.xml/share/classes/org/xml"
-cp -r "${JDK:-/root/jdk26u}/src/java.xml/share/classes/org/xml/sax" "$w/fakejdk/src/java.xml/share/classes/org/xml/"
+cp -r "$(. "$root/bin/lib/jdk26u.bash" && jdk26u_dir)/src/java.xml/share/classes/org/xml/sax" "$w/fakejdk/src/java.xml/share/classes/org/xml/"
 must_fail "A15: a jdk26u tree not at the platform's pin" "$w/c17.log" "$jp" sources "$jx" "$w/c17" "${jxo[@]}" --root "jdk26u=$w/fakejdk"
 expect "  (its message names the pin)" has "$w/c17.log" "is not jdk26u at the platform's pin"
 sed 's/org.xml.sax.SAXParseException/org.xml.sax.NoSuchType/' "$jx" > "$w/jx-absent.edn"
@@ -195,9 +209,25 @@ printf '{:java {:outside [:platform]}}\n' > "$w/cx-none.edn"
 must_fail "round 53: a plan with neither :modules nor :jdk-extra" "$w/c21.log" "$jp" plan "$w/cx-none.edn"
 expect "  (its message names :jdk-extra)" has "$w/c21.log" "absent only beside :jdk-extra"
 must_fail ":outside with a value neither :platform nor :class-path" "$w/c10.log" "$jp" plan "$ctl/outside-bad.edn" --base "$fx"
+# :roots-by (G4's A28): the rules on a plan line and in outside.args for j2g, their controls
+expect "A28 :roots-by: the plan's roots-by line holds each rule as EDN, a value each" \
+  bash -c '"$1" plan "$2" --base "$3" > "$4/rb.plan" 2>&1 && [ "$(grep -c "^roots-by" "$4/rb.plan")" = 1 ] \
+    && [ "$(grep "^roots-by" "$4/rb.plan" | awk -F"\t" "{print NF}")" = 3 ] \
+    && grep "^roots-by" "$4/rb.plan" | grep -qF "{:subtype-of [\"p.A\" \"p.B\"], :name-suffixes \"data/Other.manifest\", :concrete false}"' \
+  _ "$jp" "$ctl/roots-by.edn" "$fx" "$w"
+expect "A28: read writes --roots-by RULE into outside.args, one pair a rule, the first rule's text exact" \
+  bash -c '"$1" read "$2" "$4/rb" --base "$3" --no-classes > "$4/rb.log" 2>&1 \
+    && [ "$(grep -cx -- --roots-by "$4/rb/outside.args")" = 2 ] && [ "$(wc -l < "$4/rb/outside.args")" = 4 ] \
+    && [ "$(sed -n 2p "$4/rb/outside.args")" = "{:subtype-of \"ghidra.framework.plugintool.Plugin\", :name-suffixes [\"data/ExtensionPoint.manifest\" \"ext/*/suffixes.txt\"]}" ]' \
+  _ "$jp" "$ctl/roots-by.edn" "$fx" "$w"
+must_fail "a :roots-by rule without :name-suffixes" "$w/c-rb1.log" "$jp" plan "$ctl/roots-by-bad.edn" --base "$fx"
+must_fail "a :roots-by rule with a key of none of the three" "$w/c-rb2.log" "$jp" plan "$ctl/roots-by-key.edn" --base "$fx"
 must_fail "a resource outside META-INF in two modules, differing" "$w/c9.log" \
   "$jp" read "$ctl/res-dup.edn" "$w/c9" --base "$fx" --root "controls=$ctl" --no-classes
 expect "  (its message names the resource)" has "$w/c9.log" "the resource shared.txt in two modules (b's differs)"
+sed 's/:resource-shadow \["shared.txt"\]/:resource-shadow "shared.txt"/' "$ctl/res-shadow.edn" > "$w/rs-bad.edn"
+must_fail ":resource-shadow not a vector of paths" "$w/c22.log" "$jp" plan "$w/rs-bad.edn" --base "$fx" --root "controls=$ctl"
+expect "  (its message names :resource-shadow)" has "$w/c22.log" ":resource-shadow is a vector of resource paths"
 must_fail "A16: the second module's copy of a shadowed class in forms.all" "$w/c12.log" \
   grep -q '"old"' "$w/sh/forms.all/shadow/dup/Version.ae"
 must_fail "A16: :shadow false, a class in two modules" "$w/c13.log" \

@@ -142,7 +142,12 @@
         (locking mappings (set! ms (^:diamond ArrayList. mappings)) (.clear mappings))
         (for-each [^MappedByteBuffer m ms] (try (.force m) (catch RuntimeException x)))
         (for-each [^FileLock fl (HostFileChannels/removeLocks lockKey this)]
-          (locking fl (when (.isValid fl) (.invalidate (cast FileLockImpl fl)))))
+          (locking fl
+            (when (.isValid fl)
+              (try
+                (HostFiles/unlock (.handle this) (.position fl) (.size fl))
+                (catch IOException x))
+              (.invalidate (cast FileLockImpl fl)))))
         (if (some? parent)
             (.close parent)
             (let [h (.handle this)] (HostFiles/setHandle fd -1) (when (> h 2) (HostFiles/close h)))))))
@@ -461,12 +466,20 @@
     (when (== size 0) (set! size (unchecked-subtract Long/MAX_VALUE (Math/max 0 position))))
     (let [fli (FileLockImpl. this position size shared)]
       (HostFileChannels/addLock lockKey fli)
-      (let [^:mutable completed false]
+      (let [^:mutable completed false
+            ^:mutable interrupted false]
         (try
           (.beginBlocking this)
-          (set! completed (.isOpen this))
+          (let [^:mutable wait 1]
+            (while (.isOpen this)
+              (when (HostFiles/tryLock (.handle this) position size shared)
+                (set! completed (.isOpen this))
+                (break))
+              (try (Thread/sleep wait) (catch InterruptedException e (set! interrupted true)))
+              (when (< wait 50) (set! wait (bit-shift-left wait 1)))))
           (finally
             (when-not completed (HostFileChannels/removeLock lockKey fli))
+            (when interrupted (.interrupt (Thread/currentThread)))
             (try
               (.endBlocking this completed)
               (catch ClosedByInterruptException e (throw (FileLockInterruptionException.))))))
@@ -478,10 +491,18 @@
     (when (and shared (not readable)) (throw (NonReadableChannelException.)))
     (when (and (not shared) (not writable)) (throw (NonWritableChannelException.)))
     (when (== size 0) (set! size (unchecked-subtract Long/MAX_VALUE (Math/max 0 position))))
-    (let [fli (FileLockImpl. this position size shared)] (HostFileChannels/addLock lockKey fli) fli))
+    (let [fli (FileLockImpl. this position size shared)]
+      (HostFileChannels/addLock lockKey fli)
+      (let [^:mutable completed false]
+        (try
+          (when-not (not (HostFiles/tryLock (.handle this) position size shared))
+            (set! completed true)
+            fli)
+          (finally (when-not completed (HostFileChannels/removeLock lockKey fli)))))))
 
   (method release :throws [IOException] ^void [this ^FileLockImpl fli]
     (.ensureOpen this)
+    (HostFiles/unlock (.handle this) (.position fli) (.size fli))
     (HostFileChannels/removeLock lockKey fli))
 
   (method ^:public ^:static getMappedBufferPool ^BufferPool []

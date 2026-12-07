@@ -1,0 +1,87 @@
+;; repr/jvm's symbolic layer and its java.lang.classfile check judged (doc/jvm/SPEC.md §7; bin/repr-jvm symbolic, classfile-check):
+;; the rows of test/jvm/symbolic.ae (NAME RESULT REASON BYTES IDENT CAUSES PINS) or test/jvm/classfile.ae (NAME RESULT REASON),
+;; NAME CORPUS/PATH, against the level's records, test/jvm/LEVEL-results.edn, a corpus an entry:
+;;   {:files N :pass N :passes "SHA-256 of the passing names, sorted, a line each" :non-pass [[NAME RESULT REASON] ...]}
+;; and for the symbolic level also :ident N (passes whose bare forms print the file byte for byte) and :causes {CAUSE N} (why the
+;; others do not, a file counted under each of its causes; arbace.repr.jvm/symbolic-roundtrip). A run passes when each corpus's
+;; entry is the record's, every non-pass is in a class of test/jvm/divergences-LEVEL.edn, and every negative control failed.
+;; --record writes the run's corpora's entries (the others kept). A script:
+;;
+;;   EXE test/jvm/levels.ae LEVEL RESULTS CONTROLS RECORDS CLASSES [--record] CORPUS...
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.levels
+  (:require [arbace.string :as str]))
+
+(defn- sha256 ^String [^String s]
+  (let [d (java.security.MessageDigest/getInstance "SHA-256")]
+    (.formatHex (java.util.HexFormat/of) (.digest d (.getBytes s "UTF-8")))))
+
+(defn- tsv-rows [f] (for [l (str/split-lines (slurp f)) :when (seq l)] (str/split l #"\t" -1)))
+
+(defn- corpus-of [^String nm] (subs nm 0 (.indexOf nm "/")))
+
+(defn- entry [level rows]
+  (let [pass (sort (for [[n r] rows :when (= r "pass")] n))]
+    (cond-> {:files (count rows) :pass (count pass)
+             :passes (sha256 (apply str (map #(str % "\n") pass)))
+             :non-pass (vec (sort (for [[n r why] rows :when (not= r "pass")] [n (keyword r) why])))}
+      (= level "symbolic")
+      (assoc :ident (count (filter #(and (= "pass" (nth % 1)) (= "1" (nth % 4))) rows))
+             :causes (into (sorted-map) (frequencies (mapcat #(when (= "pass" (nth % 1)) (map keyword (remove empty? (str/split (nth % 5) #" ")))) rows)))))))
+
+(defn- classed? [classes [n r why]]
+  (some (fn [{:keys [results names match]}]
+          (and (contains? (set results) r)
+               (or (contains? (set names) n) (and match (re-find (re-pattern match) (str n " " why))))))
+        classes))
+
+(defn- write-records [level f m]
+  (spit f (str ";; repr/jvm's " (if (= level "symbolic") "symbolic layer (bin/repr-jvm symbolic" "read against java.lang.classfile (bin/repr-jvm classfile-check")
+               "; doc/jvm/SPEC.md §7): per corpus of test/jvm/corpora.edn,\n"
+               ";; its class files, those that pass, the SHA-256 of the passing names (CORPUS/PATH, sorted, a line each) and every non-pass with\n"
+               ";; its class and reason" (when (= level "symbolic") "; :ident the passes whose bare forms print the file byte for byte, :causes why the others do not\n;; (a file under each of its causes)")
+               ". Written by --record; read by test/jvm/levels.ae. Read with the Clojure reader.\n{"
+               (str/join "\n " (for [[k v] (sort-by key m)]
+                                 (str k " {:files " (:files v) " :pass " (:pass v)
+                                      (when (:ident v) (str " :ident " (:ident v) " :causes " (pr-str (:causes v))))
+                                      " :passes " (pr-str (:passes v))
+                                      " :non-pass [" (str/join "\n   " (map pr-str (:non-pass v))) "]}")))
+               "}\n")))
+
+(let [[level results controls records classes & more] *command-line-args*
+      record? (some #{"--record"} more)
+      ids (remove #{"--record"} more)
+      by (group-by #(corpus-of (first %)) (tsv-rows results))
+      rec (if (.exists (java.io.File. ^String records)) (read-string (slurp records)) {})
+      cls (read-string (slurp classes))
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))]
+  (doseq [id ids]
+    (let [e (entry level (by id)) r (get rec (keyword id))]
+      (println (format "repr-jvm %s: %-22s %6d class files, %6d pass%s, %d non-pass%s" level id (:files e) (:pass e)
+                       (if (:ident e) (format " (%d byte for byte bare, %.2f%%; causes %s)" (:ident e)
+                                              (if (pos? (:files e)) (* 100.0 (/ (:ident e) (double (:files e)))) 0.0)
+                                              (pr-str (:causes e)))
+                           "")
+                       (count (:non-pass e))
+                       (let [f (frequencies (map second (:non-pass e)))] (if (seq f) (str " " (pr-str f)) ""))))
+      (doseq [np (:non-pass e) :when (not (classed? cls np))] (fail id "unclassed non-pass:" (pr-str np)))
+      (when (and (not record?) (not= e r))
+        (if (nil? r)
+          (fail id "not recorded (--record)")
+          (let [old (set (:non-pass r)) new (set (:non-pass e))]
+            (doseq [x (remove old new)] (fail id "a non-pass the record does not hold:" (pr-str x)))
+            (doseq [x (remove new old)] (fail id "a recorded non-pass that passes now (--record):" (pr-str x)))
+            (when (not= (dissoc e :non-pass) (dissoc r :non-pass))
+              (fail id "the run's counts or passing names are not the record's:" (pr-str (dissoc e :non-pass))
+                    "recorded" (pr-str (dissoc r :non-pass)))))))))
+  (let [cs (tsv-rows controls)
+        passed (filter #(not= "fail" (second %)) cs)]
+    (doseq [c passed] (fail "negative control passed (its judge cannot fail):" (first c)))
+    (when (empty? cs) (fail "no negative control ran"))
+    (println (str "repr-jvm " level ": negative controls: " (count cs) ", " (- (count cs) (count passed)) " failing as they must")))
+  (when record?
+    (write-records level records (merge rec (into {} (for [id ids] [(keyword id) (entry level (by id))]))))
+    (println "repr-jvm" level ": recorded" (str/join " " ids) "into" records))
+  (System/exit (if (zero? @bad) 0 1)))

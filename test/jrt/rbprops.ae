@@ -1,0 +1,179 @@
+(ns jrt.rbprops
+  "ResourceBundle.getBundle's java.properties format in jrt (jrt-rbprops-1206; doc/go/JRT-NOTES.md, \"Bundles in the
+  java.properties format\"): the cases below, each a bundle looked up by base name and locale and described as a string,
+  held to the JDK's answer (jdk26u's getBundle with the default Control): a .properties bundle found by base name, the
+  fallback from a locale without one to the base bundle, a parent chain (Chain_en -> Chain), the fallback locale (fr ->
+  the default en_US's), a class bundle before a .properties file of its name (sun.text.resources.CollationData, a class
+  of java.base, and test/jrt/rbprops/sun/text/resources/CollationData.properties), a missing bundle's
+  MissingResourceException, and an embedded resource's bundle (java.xml's XMLMessages, Xerces' messages). The bundles'
+  resources are test/jrt/rbprops/ (on ARBACE_PATH, bin/jrt rbprops), read through the executable's class path as a
+  program's own. The answers of the first five cases and the missing bundle's are the JDK 26's (bin/lib/java26.bash),
+  run on the same resources as a class path, 2026-12-06; the class bundle's and XMLMessages' are the JDK's rule for a
+  class and a resource its caller can see (the JDK's own getBundle from java.xml for XMLMessages; a class bundle on the
+  class path, test/programs-pending/rbprops' demo.rbprops.Both, run on the JDK): from an unnamed module the JDK hides
+  java.base's and java.xml's packages (the class bundle refused, then the .properties file found; XMLMessages missing),
+  and jrt has no module encapsulation (doc/go/JRT-NOTES.md, RD1).
+
+  Run on an executable (bin/jrt rbprops [EXE]) as
+
+    ARBACE_PATH=test:test/jrt/rbprops EXE -m jrt.rbprops check [--copy FORMS [--cut]] [--control] [--default-locale TAG]
+
+  check: java.util.ResourceBundle/getBundle, the executable's (its translated jrt overlay: a build of the change).
+  --copy FORMS: the logic of a converted ResourceBundle.ae (jdk/forms/java/util/ResourceBundle.ae) proved on any
+  executable, before a build: its getBundle(String, Locale) and newBundle methods, as the forms have them, defined by the
+  interpreter in a class java.util.RbCopy, with three mechanical replacements (the interpreter reaches only the public
+  members of the compiled classes, RD2): Control/INSTANCE is ResourceBundle.Control.getControl(FORMAT_DEFAULT), the same
+  instance; ResourceBundle/newBundle is RbCopy/newBundle; (.setParent last b), protected, is RbCopy/link, which records
+  the parent in a map the descriptions walk as getObject walks parent. --cut (a negative control): newBundle's
+  java.properties format cut (Class.getResourceAsStream answers null), the java.class format alone, as HEAD's jrt before
+  jrt-rbprops-1206: must fail. --control (the comparison's negative control): each case held to the next case's
+  answer: must fail. The default locale is pinned to en_US, the JDK run's (review-1206); --default-locale TAG sets another
+  (bin/jrt's control, fr-FR: must fail). The ninth case (review-1206): a class of a bundle's name that is no
+  ResourceBundle is not initialized by the lookup (the JDK's loadClass), its .properties file found. Prints a line a case
+  and exits 1 when one fails."
+  (:require [arbace.walk :as walk]
+            [arbace.java.io :as io])
+  (:import (java.io File PushbackReader)
+           (java.util Locale MissingResourceException PropertyResourceBundle ResourceBundle)))
+
+(def ^:private parent-of
+  "The parent of a bundle as the lookup under check made it: nil for the executable's getBundle (getObject walks the real
+  parent), RbCopy's link for the copy."
+  (atom (constantly nil)))
+
+(defn- value [^ResourceBundle b ^String k]
+  (loop [b b]
+    (cond (nil? b) nil
+          (.containsKey b k) (.getObject b k)
+          :else (recur (@parent-of b)))))
+
+(defn- kind [b]
+  (if (instance? PropertyResourceBundle b) "properties" (.getName (class b))))
+
+(defn- describe [b & ks]
+  (apply str (kind b) (for [k ks] (str " " k "=" (pr-str (value b k))))))
+
+(defn- define-init!
+  "Defines rbtest.Init (by the interpreter, once): a class that is no ResourceBundle, of a bundle's name, whose
+  initializer sets the system property rbprops.init (review-1206: newBundle finds the class as the JDK's loadClass does,
+  without initializing it)."
+  []
+  (when-not (try (Class/forName "rbtest.Init" false nil) (catch Throwable _ nil))
+    (binding [*ns* (create-ns 'rbtest)]
+      (eval '(arbace.core/refer 'arbace.core))
+      (eval '(defclass ^:public Init
+               (field ^:public ^:static ^String marker (System/setProperty "rbprops.init" "yes")))))))
+
+(defn- cases
+  "[name thunk JDK's answer] a case: the thunk's description of what get (base name, locale) answers."
+  [get]
+  [["a .properties bundle by base name (the default locale, en_US)"
+    #(describe (get "rbtest.Props" (Locale/getDefault)) "greeting" "utf8")
+    "properties greeting=\"hello from Props\" utf8=\"café\""]
+   ["fr without Props_fr: the base bundle"
+    #(describe (get "rbtest.Props" Locale/FRENCH) "greeting")
+    "properties greeting=\"hello from Props\""]
+   ["a parent chain: en_US finds Chain_en, its parent Chain"
+    #(describe (get "rbtest.Chain" Locale/US) "a" "b")
+    "properties a=\"en a\" b=\"root b\""]
+   ["the fallback locale: fr finds Chain alone, then the default en_US's Chain_en"
+    #(describe (get "rbtest.Chain" Locale/FRENCH) "a" "b")
+    "properties a=\"en a\" b=\"root b\""]
+   ["Locale.ROOT: the base bundle alone"
+    #(describe (get "rbtest.Chain" Locale/ROOT) "a" "b")
+    "properties a=\"root a\" b=\"root b\""]
+   ["a class bundle before a .properties file of its name"
+    #(describe (get "sun.text.resources.CollationData" Locale/ROOT) "Rule" "rbprops.marker")
+    "sun.text.resources.CollationData Rule=\"\" rbprops.marker=nil"]
+   ["a missing bundle: MissingResourceException"
+    #(try (describe (get "rbtest.Missing" Locale/US))
+          (catch MissingResourceException e
+            (str "MissingResourceException " (pr-str (.getMessage e)) " " (pr-str (.getClassName e)) " " (pr-str (.getKey e)))))
+    "MissingResourceException \"Can't find bundle for base name rbtest.Missing, locale en_US\" \"rbtest.Missing_en_US\" \"\""]
+   ["an embedded resource's bundle: java.xml's XMLMessages"
+    #(describe (get "com.sun.org.apache.xerces.internal.impl.msg.XMLMessages" Locale/US) "ETagRequired")
+    "properties ETagRequired=\"The element type \\\"{0}\\\" must be terminated by the matching end-tag \\\"</{0}>\\\".\""]
+   ["a class of the bundle's name that is no ResourceBundle: not initialized, its .properties file the bundle"
+    #(do (define-init!)
+         (str (describe (get "rbtest.Init" Locale/ROOT) "k") " initialized=" (pr-str (System/getProperty "rbprops.init"))))
+    "properties k=\"from Init.properties\" initialized=nil"]])
+
+(defn- read-all [^File f]
+  (with-open [r (PushbackReader. (io/reader f))]
+    (loop [acc []]
+      (let [x (read {:eof ::eof} r)]
+        (if (= x ::eof) acc (recur (conj acc x)))))))
+
+(defn- head [x] (when (seq? x) (first x)))
+
+(defn- method-named [nm n-params x]
+  (and (= 'method (head x))
+       (let [v (first (filter vector? x))]
+         (and (= nm (first (filter #(and (symbol? %) (not (contains? #{'method} %))) (rest x))))
+              (= n-params (count v))))))
+
+(defn- copy-class
+  "The forms of java.util.RbCopy from a converted ResourceBundle.ae's getBundle(String, Locale) and newBundle(String),
+  with the replacements of the namespace's doc (cut: newBundle's resource stream nil)."
+  [forms cut]
+  (let [dc (first (filter #(= 'defclass (head %)) forms))
+        pick (fn [nm n] (or (first (filter #(method-named nm n %) dc))
+                            (throw (ex-info (str "no method " nm " of " n " parameters in the forms") {}))))
+        ms [(pick 'getBundle 2) (pick 'newBundle 1)]
+        rw (fn [x]
+             (cond (= x 'Control/INSTANCE) '(ResourceBundle$Control/getControl ResourceBundle$Control/FORMAT_DEFAULT)
+                   (= x 'ResourceBundle/newBundle) 'RbCopy/newBundle
+                   (and (seq? x) (= '.setParent (first x))) (list* 'RbCopy/link (rest x))
+                   (and cut (seq? x) (= '.getResourceAsStream (first x))) '(cast java.io.InputStream nil)
+                   :else x))]
+    (list* 'defclass (with-meta 'RbCopy {:public true})
+           '(field ^:private ^:static ^:final ^java.util.IdentityHashMap links (java.util.IdentityHashMap.))
+           '(method ^:public ^:static link ^void [^ResourceBundle child ^ResourceBundle parent]
+              (.put links child parent))
+           '(method ^:public ^:static parentOf ^ResourceBundle [^ResourceBundle child]
+              (cast ResourceBundle (.get links child)))
+           (walk/postwalk rw ms))))
+
+(defn- define-copy!
+  "Defines java.util.RbCopy from the forms file (the file's imports first) and answers its getBundle as a function."
+  [path cut]
+  (let [forms (read-all (File. ^String path))
+        cls (copy-class forms cut)]
+    (binding [*ns* (create-ns 'java.util)]
+      (eval '(arbace.core/refer 'arbace.core))
+      (doseq [f forms :when (= 'import (head f))] (eval f))
+      (eval cls))
+    (reset! parent-of (eval '(fn [b] (java.util.RbCopy/parentOf b))))
+    (eval '(fn [b l] (java.util.RbCopy/getBundle b l)))))
+
+(defn check
+  "Runs the cases on get; with control each held to the next case's answer. The number of failures."
+  [get control]
+  (let [cs (cases get)
+        expect (if control (vec (concat (rest (map peek cs)) [(peek (first cs))])) (mapv peek cs))
+        fails (count (remove true?
+                       (for [[[nm thunk _] want] (map vector cs expect)]
+                         (let [got (try (thunk) (catch Throwable e (str "threw " (.getName (class e)) ": " (.getMessage e))))
+                               ok (= got want)]
+                           (println (if ok "PASS" "FAIL") nm)
+                           (when-not ok (println "   got: " got) (println "   want:" want))
+                           ok))))]
+    (println (str "rbprops: " (- (count cs) fails) " of " (count cs) " cases pass"))
+    fails))
+
+(defn -main [& argv]
+  (let [[verb & opts] argv
+        copy (second (drop-while #(not= "--copy" %) opts))
+        cut (some #{"--cut"} opts)
+        control (some #{"--control"} opts)
+        ;; review-1206: the default locale pinned to the JDK run's, en_US (the cases' fallbacks depend on it), whatever
+        ;; the host's; --default-locale TAG another (bin/jrt's control: fr-FR must fail)
+        tag (or (second (drop-while #(not= "--default-locale" %) opts)) "en-US")]
+    (when-not (= verb "check")
+      (println "usage: jrt.rbprops check [--copy FORMS [--cut]] [--control] [--default-locale TAG]")
+      (System/exit 2))
+    (Locale/setDefault (Locale/forLanguageTag tag))
+    (let [get (if copy
+                (define-copy! copy cut)
+                (fn [b l] (ResourceBundle/getBundle b l)))]
+      (System/exit (if (zero? (check get control)) 0 1)))))

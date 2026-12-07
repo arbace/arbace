@@ -255,7 +255,9 @@
     "memchr" (assoc core-cfg "feature" #{"core" "rustc-dep-of-std"})
     "rustc_demangle" (assoc core-cfg "feature" #{"core" "rustc-dep-of-std"})
     "miniz_oxide" (assoc core-cfg "feature" #{"alloc" "core" "rustc-dep-of-std"})
-    "object" (assoc core-cfg "feature" #{"alloc" "archive" "coff" "core" "elf" "macho" "pe" "read_core" "rustc-dep-of-std" "unaligned" "xcoff"})
+    ;; (queue 600e: and its build script's `core_error`, set from rustc 1.81: read/mod.rs' `impl core::error::Error for
+    ;; Error`, which the impls after it count in their disambiguators: ReadError's `Xs0_`, Error's PartialEq `Xsk_`)
+    "object" (assoc core-cfg "feature" #{"alloc" "archive" "coff" "core" "elf" "macho" "pe" "read_core" "rustc-dep-of-std" "unaligned" "xcoff"} "core_error" true)
     "gimli" (assoc core-cfg "feature" #{"read" "read-core" "rustc-dep-of-std"})
     "addr2line" (assoc core-cfg "feature" #{"alloc" "core" "rustc-dep-of-std"})
     core-cfg))
@@ -265,7 +267,11 @@
   std-names and std-iface do not hold): their `pub use m::*` re-exports and macro-declared modules taken as std's"
   ;; queue 542 (C6): and unwind (library/unwind: libunwind's foreign functions std's personality and backtrace call as `uw::`)
   ;; queue 561 (C6 L3): and the seven backtrace crates (backtrace-crates), each after the ones it depends on
-  ["libc" "hashbrown" "unwind" "adler2" "memchr" "rustc_demangle" "miniz_oxide" "object" "gimli" "addr2line"])
+  ;; queue 600 (slice 23): and panic_abort (library/panic_abort: abort.rs' __rust_start_panic and __rust_panic_cleanup), read only
+  ;; when DEPS_BACKTRACE names it (alloc-check's deps-setup), as a backtrace crate is
+  ;; queue 600 (Decision 600-11 (b)): and panic_unwind (library/panic_unwind, the panic runtime std links), read only when named
+  ["libc" "hashbrown" "unwind" "adler2" "memchr" "rustc_demangle" "miniz_oxide" "object" "gimli" "addr2line" "panic_abort"
+   "panic_unwind"])
 
 (def backtrace-crates
   "queue 561 (C6 L3, C6-1 (a)): std's backtrace crates among dep-crates, in their dependencies' order (adler2 before miniz_oxide,
@@ -315,6 +321,21 @@
 ;; The module tree (rustc_expand/src/module.rs: mod_dir_path, default_submod_path)
 
 (declare rel-path)
+(defn- cfg-attr-path
+  "queue 600: the path of a `#[cfg_attr(PRED, path = \"..\")]` whose predicate holds for the crate's build (the expansion's
+  cfg_attr, config.rs: its predicate read as cfg-pred reads it), or nil"
+  [attrs]
+  (binding [ex/*cfg-names* (crate-cfg)]
+    (some (fn [a]
+            (when (= "cfg_attr" (attr-path-name a))
+              (let [items (#'ex/attr-items a)
+                    [_ v r] (#'ex/cfg-pred items)
+                    r (if (#'ex/punct-item? (first r) :Comma) (rest r) r)
+                    [n eq lit] r]
+                (when (and v n (= "path" (str (#'ex/tsym n))) (#'ex/punct-item? eq :Eq) lit)
+                  (str/replace (str (#'ex/tsym lit)) #"^\"|\"$" "")))))
+          attrs)))
+
 (defn module-files
   "core's out-of-line modules: [{:path \"core::num::wrapping\" :file F :dir D}] in the order the crate's expansion loads
   them (depth first); the arch modules of stdarch and portable-simd marked :vendored"
@@ -326,7 +347,10 @@
                       :when (and (= 'Mod (head k)) (cfg-on? it))]
                 (let [[_ _ idf mk] k nm (second idf)
                       p (str path "::" nm)
-                      pa (path-attr (fget it :attrs))
+                      ;; queue 600: a `#[cfg_attr(PRED, path = "..")]` (core's io::error: `mod repr;` from repr_bitpacked.rs,
+                      ;; `mod os_functions;` from os_functions_atomic.rs) by the crate's cfg, as the expansion's cfg-item takes it
+                      cpa (when-not (path-attr (fget it :attrs)) (cfg-attr-path (fget it :attrs)))
+                      pa (or (path-attr (fget it :attrs)) cpa)
                       sub-dir (str (or inline-dir dir) "/" nm)]
                   (if (= 'Loaded (head mk))
                     (if (= 'Yes (nth mk 2))
@@ -337,8 +361,9 @@
                           ;; round 54: an outline module's #[path] is relative to the directory of the file that declares
                           ;; it (module.rs' mod_file_path_from_attr: the file's directory, not its module's): backtrace's
                           ;; gimli.rs `#[path = "gimli/mmap_unix.rs"] mod mmap;`, core's io_slice.rs `#[path =
-                          ;; "io_slice/repr_iovec.rs"] mod repr;`: std's alone until core's check is rerun
-                          base (if (and pa (nil? inline-dir) (std-like? *crate*)) (.getParent (File. ^String file)) base)
+                          ;; "io_slice/repr_iovec.rs"] mod repr;`; queue 600c: core's too, every crate's, as rustc's (core::io::io_slice::repr,
+                          ;; the one module it adds to core's list)
+                          base (if (and pa (nil? inline-dir)) (.getParent (File. ^String file)) base)
                           f (cond pa (str base "/" pa)
                                   (.exists (File. (str base "/" nm ".rs"))) (str base "/" nm ".rs")
                                   :else (str base "/" nm "/mod.rs"))
@@ -517,6 +542,15 @@
                                     nil))))
                     Mod (do (add! m "Mod" {:ns :type :name nm :kind "Mod" :path p})
                             (let [mk (nth k 3)] (when (= 'Loaded (head mk)) (walk (second mk) p))))
+                    ;; queue 600: a `pub extern crate gimli;` (addr2line's root) names the crate's root as a module child, so a
+                    ;; re-export through it (std's backtrace gimli.rs `use addr2line::gimli; use self::gimli::read::EndianSlice`)
+                    ;; reaches the crate's modules; std's and its dependencies' alone; a private one too, which the module's
+                    ;; descendants name (backtrace's gimli.rs `extern crate std as mystd;`, its elf.rs `use super::mystd::ffi::OsStr`)
+                    ExternCrate (when (std-like? *crate*)
+                                  (let [[_ orig ident] k
+                                        an (second ident)
+                                        c (or (let [o orig] (when (and (seq? o) (= 'Some (first o))) (let [x (second o)] (if (seq? x) (second x) (str x))))) an)]
+                                    (when (string? an) (add! m "Mod" {:ns :type :name an :kind "Mod" :path c}))))
                     ;; a re-export (`pub(crate) use self::index_range::IndexRange;`): its target by the written path, whose
                     ;; definitions with-core-names copies under the name (imports.rs' single imports, textually)
                     Use (let [private-use? (= 'Inherited (fget (fget it :vis) :kind))]
@@ -748,8 +782,10 @@
     :re-early (nth r 2)
     :re-bound (cond ;; C4 (2026-11-22): a fn pointer type's own anonymous variable (collect's :fn-binder, queue 493: [:re-bound nil
                     ;; :inner N]), bound by the fn pointer's binder: `'^^#N` in a struct field (ArgumentType's formatter, OsFunctions)
-                    ;; (in a signature, sig-sty's *late-sig*, the helper writes such a region `'_`: alloc's convert_while_ascii)
-                    (and (nil? (second r)) (= :inner (nth r 2 nil)) (number? (nth r 3 nil)) (nil? *late-sig*))
+                    ;; (queue 600c, board item 10: in a signature too, sig-sty's *late-sig*, since (d)'s re-record of the helper
+                    ;; (516852f34: a fn pointer's safety and ABI in the structural types): alloc's convert_while_ascii, std's
+                    ;; LocalKey::new, whose fn pointer argument's elided region the helper wrote `'_` before)
+                    (and (nil? (second r)) (= :inner (nth r 2 nil)) (number? (nth r 3 nil)))
                     (str "'" (apply str (repeat (long (or *inner-depth* 2)) "^")) "#" (nth r 3))
                     (and *inner-depth* (nil? (second r)) (number? (nth r 2 nil)))
                     (str "'" (apply str (repeat *inner-depth* "^")) "#" (dec (long (nth r 2))))
@@ -819,6 +855,20 @@
     (when (and (some #(not= % "!null") alts) (nil? adt)) (throw (ex-info "pattern without its owner" {})))
     (str "(" ty-name ") is " body)))
 
+;; queue 600c (const-len-text): a local definition's def path (native-iface's body-path), for an array length rustc keeps as an
+;; anonymous constant: the helper's `(array T "VALUE" "TEXT")` (its 1.99.1 ConstKind::Alias), TEXT rustc's print of that constant,
+;; its parent's def path with the crate root's `::` doubled, then `::{constant#K}` (`core::::num::{impl#8}::to_ne_bytes::{constant#0}`,
+;; `alloc::::collections::btree::node::LeafNode::keys::{constant#0}`); the length names the constant in its metadata (collect's
+;; lower-ty: :anon-of, the parent's id, :anon-path, the K's); nil (outside native-iface): the length alone, as before
+(def ^:dynamic *anon-def-path* nil)
+
+(defn- anon-const-text [c]
+  (let [{:keys [anon-of anon-path]} (meta c)
+        p (when (and anon-of (seq anon-path) *anon-def-path*) (*anon-def-path* anon-of))]
+    (when p
+      (let [[k r] (str/split (str p) #"::" 2)]
+        (apply str (if r (str k "::::" r) (str k "::")) (for [i anon-path] (str "::{constant#" i "}")))))))
+
 (defn ty->sty
   "A type as the helper's structural form (sty->ty's inverse); PATH-OF gives a local definition's interface path; nil
   when the type has a part the interface does not write (a closure, an opaque type, an inference variable)"
@@ -842,12 +892,21 @@
               :ref (list 'ref (region-name (nth t 1)) (boolean (nth t 2)) (s (nth t 3)))
               :ptr (list 'ptr (boolean (nth t 1)) (s (nth t 2)))
               :slice (list 'slice (s (second t)))
-              :array (list 'array (s (nth t 1)) (let [c (nth t 2)] (case (first c) :cval (second c) :cparam (list 'cparam (nth c 1) (nth c 2)) (throw (ex-info "const" {})))))
+              :array (let [c (nth t 2) txt (when (= :cval (first c)) (anon-const-text c))]
+                       (if txt
+                         (list 'array (s (nth t 1)) (second c) txt)
+                         (list 'array (s (nth t 1)) (case (first c) :cval (second c) :cparam (list 'cparam (nth c 1) (nth c 2)) (throw (ex-info "const" {}))))))
               :tuple (list 'tuple (mapv s (second t)))
               ;; C4: a pattern type, its text (pat-text)
               :pat (list 'text (pat-text (nth t 1) (nth t 2)))
               :proj (list 'projection (d (nth t 1)) (mapv s (nth t 2)))
-              :fnptr (binding [*inner-depth* (inc (long (or *inner-depth* 1)))] (list 'fnptr (mapv s (:inputs (second t))) (s (:output (second t)))))
+              ;; (queue 600e, slice 42e: an unsafe or non-Rust-ABI fn pointer's safety and ABI after its signature, `(fnptr INS OUT
+              ;; {:safety :unsafe})`: core::intrinsics::catch_unwind's `try_fn: unsafe fn(*mut Data)` read back as a safe fn pointer
+              ;; typed std's reified do_call `fn(..)` where rustc's MIR has `unsafe fn(..)`)
+              :fnptr (binding [*inner-depth* (inc (long (or *inner-depth* 1)))]
+                       (let [{:keys [safety abi]} (second t)]
+                         (apply list 'fnptr (mapv s (:inputs (second t))) (s (:output (second t)))
+                                (when (or (= :unsafe safety) abi) [(cond-> {} (= :unsafe safety) (assoc :safety :unsafe) abi (assoc :abi abi))]))))
               ;; RIND9 (a): a trait object as the helper writes it: (dyn (trait P ARGS) [(proj ITEM ARGS TERM)] [AUTOS] REGION),
               ;; Self out of the arguments, the auto traits in rustc's order (Sync before Send), an anonymous region `'_`
               :dyn (let [{:keys [principal projections autos]} (nth t 1) r (nth t 2)
@@ -867,7 +926,21 @@
               ;; in order, then the signature's late-bound ones (`'^#N`); a named late-bound one not written (nil); std's
               ;; alone (core's, alloc's and the dependencies' passes as before)
               :opaque (let [[_ _ id args] t]
-                        (when-not (and id (= "std" *crate*) *late-sig* (zero? (long (first @*late-sig*))))
+                        ;; (queue 600, C6: a backtrace crate's too, addr2line's `Context::find_frames`, its LookupResult<impl
+                        ;; LookupContinuation<..>>, which std's symbolizer calls)
+                        ;; (queue 600d, C6: and core's and alloc's, a function inside a body that std's interface does not hold:
+                        ;; Iterator::any's `fn check<T>(f: impl FnMut(T) -> bool) -> impl FnMut((), T) -> ControlFlow<()>`, whose
+                        ;; fact gives its symbol its two generic arguments, `check::<u8, {closure}>`)
+                        ;; (queue 600e, slice 30e: core's and alloc's with late-bound lifetimes too, the signature's late ones after
+                        ;; the early ones as above: SkipWhile::next's `fn check<'a, T>(flag: &'a mut bool, pred: &'a mut impl FnMut(&T)
+                        ;; -> bool) -> impl FnMut(&T) -> bool + 'a`, whose fact gives its call's symbol `check::<char, {closure}>`)
+                        ;; (queue 600i: and hashbrown's, with late-bound lifetimes as core's and alloc's (no helper fact to agree
+                        ;; with): its crate-private `make_hasher<Q, V, S>(hash_builder: &S) -> impl Fn(&(Q, V)) -> u64 + '_`,
+                        ;; equivalent_key and RawTableInner::prepare_resize, whose facts give a run their generics, so that a
+                        ;; closure of theirs prints at its parent's arguments, `{closure@hashbrown::map::make_hasher<String, usize,
+                        ;; RandomState>::{closure#0}}`, and their instances' symbols their arguments)
+                        (when-not (and id (or (#{"std" "core" "alloc" "hashbrown"} *crate*) (some #{*crate*} backtrace-crates)) *late-sig*
+                                       (or (zero? (long (first @*late-sig*))) (#{"core" "alloc" "hashbrown"} *crate*)))
                           (throw (ex-info "opaque" {})))
                         (list 'opaque (d id)
                               (vec (concat (map s args)
@@ -938,6 +1011,25 @@
 (defn- own-attr? [node nm]
   (boolean (some #(when-let [u (:unparsed %)] (= nm (first (str/split u #"[ (=]")))) (:attrs node))))
 
+(defn- uninit-drops-body?
+  "queue 600c (slice 25c): post_drop_elaboration::checking_enabled for D's body in *crate*: the crate has
+  const_precise_live_drops (core and alloc), and D is no const fn whose recursive const stability is enforced (const-stable,
+  rustc_const_stable_indirect, or unmarked in the staged_api crate) unless it allows const_precise_live_drops
+  (rustc_allow_const_fn_unstable)"
+  [d]
+  (and (#{"core" "alloc"} *crate*)
+       (let [n (:node d)
+             cfn? (and (#{"Fn" "AssocFn"} (str (:kind d))) (map? n) (= :const (get-in n [:header :constness])))]
+         (or (not cfn?)
+             (let [stable (own-attr? n "rustc_const_stable") indirect (own-attr? n "rustc_const_stable_indirect")
+                   unstable (own-attr? n "rustc_const_unstable")
+                   enforce (or stable indirect (not unstable))]
+               (or (not enforce)
+                   (boolean (some #(when-let [u (:unparsed %)]
+                                     (and (= "rustc_allow_const_fn_unstable" (first (str/split u #"[ (=]")))
+                                          (str/includes? u "const_precise_live_drops")))
+                                  (:attrs n)))))))))
+
 (defn- own-attr-value
   "queue 542: an attribute's string value (`#[link_name = \"realname\"]`), else nil"
   [node nm]
@@ -1006,6 +1098,9 @@
                             :crate resolve/*crate-path*
                             (:type :value) (some-> (body-path (:parent d)) (str "::" (second (:data d))))
                             :impl (when (some? (:disamb d)) (some-> (body-path (:parent d)) (str "::{impl#" (:disamb d) "}")))
+                            ;; (queue 600d, C6: and a closure's body, `{closure#N}` under its parent's path: rustc_demangle's
+                            ;; try_parse_str_chars::{closure#2}::{closure#0}'s `enum Utf8FirstByteError` and its fn)
+                            :closure (some-> (body-path (:parent d)) (str "::{closure#" (or (:disamb d) 0) "}"))
                             nil))))
         ;; a body's ADT named by its def path (an impl's self type); its traits, functions and the ADT's own fact not
         path-of (fn [id] (or (get rev id)
@@ -1014,7 +1109,9 @@
                              ;; queue 417: a return-position impl Trait by its def path, `FN::{opaque#N}`
                              (when (and (number? id) (= "OpaqueTy" (:kind (collect/def-of id))))
                                (let [od (collect/def-of id)] (some-> (body-path (:parent od)) (str "::{opaque#" (:disamb od) "}"))))))]
-    (reduce
+    ;; queue 600c (const-len-text): ty->sty names an anonymous constant's length by its parent's def path
+    (binding [*anon-def-path* body-path]
+    (as-> (reduce
      (fn [acc d]
        ;; C6-4 (a): an ADT defined inside a function's body (btree::mem::replace's `PanicGuard`, flush_buf's `BufGuard`) by its
        ;; def path, as rustc's interface names it; local-paths names module items alone
@@ -1023,7 +1120,10 @@
                    ;; its def path, as an impl inside a body is: its signature written, so that a call of it prints as rustc's
                    ;; (`for<'a> unsafe fn(..) {..::reserve::do_reserve_and_handle::<Global>}`, not `{no sig ..}`)
                    ;; and a trait defined inside a body (to_vec_in's `ConvertVec`), its items and signatures
-                   (when (#{"Struct" "Enum" "Union" "Fn" "Trait"} (str (:kind d))) (body-path (:id d))))]
+                   (when (#{"Struct" "Enum" "Union" "Fn" "Trait"} (str (:kind d))) (body-path (:id d)))
+                   ;; queue 600 (C6): a type alias whose path a value shares (object's `pub type NativeEndian = LittleEndian;`
+                   ;; beside `pub const NativeEndian: LittleEndian`; local-paths keeps one definition a path), by its def path
+                   (when (= "TyAlias" (str (:kind d))) (body-path (:id d))))]
          (try
            (cond
              ;; RFP52 (a): an impl the interface lacks (an inherent impl of crate-private methods: `IndexRange`'s `start`,
@@ -1075,6 +1175,20 @@
                      (do (when (System/getenv "CORE_TRACE") (println "native-iface: impl" ip "not written: self" (pr-str self) "trait" (pr-str tr) (pr-str self-ty)
                                                                  (when (and (vector? self-ty) (number? (second self-ty))) (pr-str (select-keys (collect/def-of (second self-ty)) [:kind :data :parent :disamb])))))
                          acc)))))
+             ;; queue 600c: an inherent impl's integer constant of a primitive (char/methods.rs' `char::MAX_LEN_UTF8`), its value
+             ;; at its `{impl#N}::NAME` path, for an array length another module file's run names (eval-int-expr)
+             (and (str/starts-with? (str (:kind d)) "AssocConst") (:parent d)
+                  (let [pd (collect/def-of (:parent d))]
+                    (and (str/starts-with? (str (:kind pd)) "Impl") (some? (:disamb pd)) (nil? (:of-trait (:node pd)))
+                         (vector? (first (collect/impl-header (:id pd)))) (#{:int :uint :char :bool :float} (first (first (collect/impl-header (:id pd))))))))
+             (let [pd (collect/def-of (:parent d))
+                   mp (body-path (:parent pd))
+                   kp (when mp (str mp "::{impl#" (:disamb pd) "}::" (second (:data d))))
+                   v (try (some-> (:expr (:node d)) collect/const-int-value) (catch Throwable _ nil))
+                   t (ty->sty (collect/type-of (:id d)) path-of)]
+               (if (and kp (integer? v) t (not (get-in si [:consts kp :value])))
+                 (assoc-in acc [:consts kp] {:kind (str (:kind d)) :ty t :value v :native true})
+                 acc))
              (nil? p) acc
              ;; RF20: a type alias std's names lack (`pub(crate) type ChangeOutputType<T, V> = <T::Residual as Residual<V>>::TryType`):
              ;; its type and generics as the helper's --std-names writes an alias, which collect expands at its arguments
@@ -1089,13 +1203,28 @@
              (let [t (ty->sty (collect/type-of (:id d)) path-of)]
                (if t
                  (-> acc (assoc-in [:aliases p] t) (assoc-in [:alias-generics p] (generics-sty (collect/generics-of (:id d)))))
-                 acc))
+                 (do (when (System/getenv "CORE_TRACE") (println "native-iface: alias" p "not written:" (pr-str (collect/type-of (:id d)))))
+                     acc)))
              ;; RF20: a crate-private constant (`const MAX_ONE_B: u32 = 0x80` in char/mod.rs): its type, and an integer one's value
              ;; (its expression of literals) for a pattern that names it (`..MAX_ONE_B =>`)
-             (and (= "Const { is_type_const: false }" (str (:kind d))) (not (get (:consts si) p)))
+             ;; (queue 600c: a crate-private static too, its type alone: dec2flt::table's POWER_OF_FIVE_128 in lemire.rs' run)
+             ;; (queue 600c, slice 19c: or a constant the interface has without its value, whose integer value with-native-iface
+             ;; adds: fmt/float.rs' `[MaybeUninit<u8>; flt2dec::MAX_SIG_DIGITS]`, flt2dec/mod.rs' `MAX_SIG_DIGITS: usize = 17`)
+             (and (or (= "Const { is_type_const: false }" (str (:kind d))) (str/starts-with? (str (:kind d)) "Static"))
+                  (or (not (get (:consts si) p))
+                      (and (= "Const { is_type_const: false }" (str (:kind d))) (nil? (get-in si [:consts p :value]))
+                           (integer? (try (some-> (:expr (:node d)) collect/const-int-value) (catch Throwable _ nil))))))
              (let [t (ty->sty (collect/type-of (:id d)) path-of)
-                   v (try (some-> (:expr (:node d)) collect/const-int-value) (catch Throwable _ nil))]
-               (if t (assoc-in acc [:consts p] (cond-> {:kind (str (:kind d)) :ty t :native true} v (assoc :value v))) acc))
+                   v (try (some-> (:expr (:node d)) collect/const-int-value) (catch Throwable _ nil))
+                   ;; queue 600b (C6, gimli): a newtype's constant of an integer literal (dw!'s `DW_UT_compile: DwUt = DwUt(0x01)`):
+                   ;; its field's value, for a pattern that names it (const_to_pat's leaf)
+                   cv (when-not v
+                        (try (let [x (:expr (:node d))]
+                               (when (and (map? x) (= :call (:kind x)) (= 1 (count (:args x))) (= :path (:kind (:func x)))
+                                          (str/starts-with? (str (nth (collect/res-def (:path (:func x))) 2 nil)) "Ctor"))
+                                 (some-> (collect/const-int-value (first (:args x))) vector)))
+                             (catch Throwable _ nil)))]
+               (if t (assoc-in acc [:consts p] (cond-> {:kind (str (:kind d)) :ty t :native true} v (assoc :value v) cv (assoc :ctor-value cv))) acc))
              (and (= "Fn" (:kind d)) (not (get (:fns si) p)))
              (let [g (collect/generics-of (:id d)) sig (collect/fn-sig (:id d))
                    [ins out] (sig-sty (:id d) sig path-of)
@@ -1191,7 +1320,23 @@
            (catch Throwable e
              (when (System/getenv "CORE_TRACE") (println "native-iface: def" (:id d) (:kind d) (:data d) (:disamb d) "failed:" (str e)))
              acc))))
-     {:fns {} :adts {} :traits {} :consts {} :impls {}} (collect/defs))))
+     {:fns {} :adts {} :traits {} :consts {} :impls {}} (collect/defs))
+     ;; queue 600 (C6): each return-position impl Trait's item bounds by its path (`FN::{opaque#N}`), Self `(param -2 "impl")`,
+     ;; which neither interface writes: another module's (std's gimli `Lru::iter`'s `impl Iterator<Item = &T>`) or another
+     ;; crate's opaque type, `[:ext-opaque PATH ARGS]`, takes its bounds back in method lookup and normalization (typeck's
+     ;; opaque-clauses); after the definitions' facts, whose signatures define the opaque types (collect-opaques!)
+     acc (reduce (fn [acc d]
+                   (let [op (when (= "OpaqueTy" (:kind d)) (path-of (:id d)))
+                         ss (when op
+                              (try (mapv #(clause->sty % path-of) (collect/opaque-bounds-raw (:id d)))
+                                   (catch Throwable e (when (System/getenv "CORE_TRACE") (println "native-iface: opaque" op "not written:" (str e))) nil)))]
+                     (if (and (seq ss) (every? some? ss)) (assoc-in acc [:opaques op] ss) acc)))
+                 acc (collect/defs))
+     ;; queue 600c (board item 11): the std traits the module's use items name, by the module's path, for a child module
+     ;; file's `use super::*` in its own run (typeck's module-use-traits: core_simd's ops.rs's `use core::ops::BitAnd` in
+     ;; ops/assign.rs's scope)
+     (let [mt (try (set (tc/module-use-traits)) (catch Throwable _ nil))]
+       (if (seq mt) (assoc-in acc [:mod-traits path] mt) acc))))))
 
 (defn with-native-iface
   "std's interface with core's native additions (a path the interface has keeps the interface's)"
@@ -1201,6 +1346,16 @@
       (update :adts #(merge (:adts native) %))
       (update :traits #(merge (:traits native) %))
       (update :consts #(merge (:consts native) %))
+      ;; queue 600c (slice 19c): a constant the interface has without its value takes the native pass's integer value (an array
+      ;; length another module file's run names)
+      (update :consts (fn [cs] (reduce-kv (fn [acc k m] (if (and (some? (:value m)) (get acc k) (nil? (:value (get acc k))))
+                                                          (assoc-in acc [k :value] (:value m)) acc))
+                                          cs (:consts native))))
+      ;; queue 600 (C6): the opaque types' item bounds (the native pass's alone)
+      (update :opaques #(merge (:opaques native) %))
+      ;; queue 600c (board item 11): the module files' use items' std traits (the native pass's alone; typeck's
+      ;; module-use-traits for a `use super::*`)
+      (update :mod-traits #(merge (:mod-traits native) %))
       ;; RFP52 (a): the impls the interface lacks, indexed as load-std-iface indexes its own
       (as-> si* (reduce (fn [acc [p m]]
                           (if (get-in si [:impls p])
@@ -1258,6 +1413,12 @@
       ;; prelude::rust_2024::*;`, std-names' std::prelude), core's and alloc's core's; std's features its cfg's (crate-cfg)
       (binding [ex/*cfg-names* (crate-cfg) ex/*virtual* (atom nil) ex/*prelude-crate* (prelude-crate) ex/*def-order* (atom 0)
                 ex/*raw-block-frags* (boolean (some #{*crate*} dep-crates))
+                ;; queue 600 (slice 17): libc as std builds it (feature rustc-dep-of-std: no_core, `extern crate
+                ;; rustc_std_workspace_core as core` in a cfg_if! after `mod new;`, the crate's prelude made by prelude!() after `mod
+                ;; unix;`): a one-segment derive (its `derive` only through `use crate::prelude::*`) and, under libc::new, the s!
+                ;; macros' `::core::prelude::v1::derive` resolve in the second wave (timespec's Default libc::unix::{impl#86})
+                ex/*wave2-derives* (when (= "libc" *crate*)
+                                     (if (or (= path "libc::new") (str/starts-with? (str path) "libc::new::")) #{:single :path} #{:single}))
                 resolve/*crate-path* path collect/*root-crate-override* (prelude-crate)
                 ;; queue 417: std's interface pass keeps its type aliases of an impl Trait as aliases (*free-aliases*)
                 collect/*free-aliases* (boolean (and *collect-only* (= "std" *crate*)))]
@@ -1290,7 +1451,9 @@
                             (doseq [d (collect/defs) :when (#{"Fn" "AssocFn"} (str (:kind d)))]
                               (try (swap! *attrs-out* assoc (def-path-string (:id d)) (la (:id d)))
                                    (catch Throwable _ nil)))))
-                        (binding [build/*allocs* (atom {:next 1 :ids {}}) passes/*opaque-cache* (atom {}) passes/*panic-abort* false
+                        ;; (queue 600, slice 23: panic_abort's own bodies under -C panic=abort, its session's strategy)
+                        (binding [build/*allocs* (atom {:next 1 :ids {}}) passes/*opaque-cache* (atom {}) passes/*panic-abort* (= *crate* "panic_abort")
+                                  build/*uninit-drops?* uninit-drops-body?
                                   ;; RF12-P6: the exported bodies through the 21 passes to runtime MIR
                                   build/*after-finish* (if-let [re (some-> (System/getenv "CORE_EXPORT_NAMES") re-pattern)]
                                                          (fn [b] (if (re-find re (str (:name b)))
@@ -1312,7 +1475,9 @@
                                             (when (System/getenv "BUILD_TRACE") (.printStackTrace e))
                                             [[nm (body-key path d)] nil (str (or (:what (ex-data e)) (.getMessage e) e)) (pr-str (:x (ex-data e)))])))))
                               ;; RF13d: the fn's inline consts, each a body of its own (`f::{constant#N}`)
-                              (when (#{"Fn" "AssocFn"} (:kind d))
+                              ;; (queue 600, slice 17: and a constant's, io::Error's INVALID_UTF8::{constant#0}: const_error!'s
+                              ;; `const { &SimpleMessage {..} }`, its key wanted by core's export --add)
+                              (when (or (#{"Fn" "AssocFn"} (:kind d)) (const-kind? d))
                                 (doseq [ic (try (build/inline-consts d) (catch Throwable _ nil))
                                         :let [sfx (build/inline-const-suffix ic) inm (str nm sfx) ik (str (body-key path d) (str/replace sfx "::" "-"))]
                                         :when (and (or (nil? only) (re-find only inm)) (or (nil? *only-key?*) (*only-key?* ik)))]
@@ -1336,6 +1501,9 @@
                    (:type :value) (recur (collect/def-of (:parent d)) (cons (if (pos? (long (or (:disamb d) 0))) (str n "#" (:disamb d)) n) acc))
                    :impl (recur (collect/def-of (:parent d)) (cons (str "{impl#" (:disamb d) "}") acc))
                    :closure (recur (collect/def-of (:parent d)) (cons (str "{closure#" (:disamb d) "}") acc))
+                   ;; queue 600g: an inline const's (InlineConst) closure, as def-path-string writes it and a wanted key names
+                   ;; it (thread_local!'s `SPAWN_HOOKS::{constant#0}::{closure#0}`, `thread-spawnhook-SPAWN_HOOKS-{constant#0}-{closure#0}`)
+                   :anon (recur (collect/def-of (:parent d)) (cons (str "{constant#" (or (:disamb d) 0) "}") acc))
                    (recur (collect/def-of (:parent d)) acc))))]
     (str/join "-" (concat (when (not= path *crate*) (rest (str/split path #"::"))) segs))))
 
@@ -1354,7 +1522,9 @@
                (let [[k n] (:data d)]
                  (case k
                    :crate acc
-                   (:type :value) (recur (collect/def-of (:parent d)) (cons n acc))
+                   ;; queue 600c: a second item of the same name under one parent (slice_index_fail's four const_panic!
+                   ;; `do_panic`s, disambiguators 0 to 3) `do_panic#1`, as body-key writes it and mono's def-key reads it
+                   (:type :value) (recur (collect/def-of (:parent d)) (cons (if (pos? (long (or (:disamb d) 0))) (str n "#" (:disamb d)) n) acc))
                    :impl (recur (collect/def-of (:parent d)) (cons (str "{impl#" (:disamb d) "}") acc))
                    :closure (recur (collect/def-of (:parent d)) (cons (str "{closure#" (:disamb d) "}") acc))
                    :ctor (recur (collect/def-of (:parent d)) (cons "{constructor#0}" acc))
@@ -1380,6 +1550,9 @@
                               :args (collect/identity-args (collect/generics-of (loop [x id] (let [d (collect/def-of x)] (if (= "Closure" (:kind d)) (recur (:parent d)) x))))))])))))
 
 (declare ext-ty)
+(def ^:dynamic *export-def*
+  "queue 600 (C6): within export-entry, the exported body's definition's id (another function's opaque type is named by its path)"
+  nil)
 (def ^:dynamic *export-opaques*
   "rust-l1 (C6): an atom {OPAQUE-PATH HIDDEN-TYPE} of the crate's own opaque types an exported body names (a return-position
   `impl Trait` of a non-generic function: std's panic_output's `Option<impl io::Write>`), each with its hidden type as its
@@ -1402,19 +1575,47 @@
   (let [od (collect/def-of id)] (str (def-path-string (:parent od)) "::{opaque#" (or (:disamb od) 0) "}")))
 
 (defn- opaque-hidden
-  "rust-l1 (C6): the hidden type of the crate's opaque type T (`[:opaque CLAUSES ID ARGS]`) when its definer is a non-generic
-  function with a body: the body's type (its typeck root's) at the opaque's place in the function's declared output"
+  "rust-l1 (C6): the hidden type of the crate's opaque type T (`[:opaque CLAUSES ID ARGS]`) when its definer is a function with a
+  body (queue 600: generic or not): the body's type (its typeck root's) at the opaque's place in the function's declared output"
   [t]
   (let [id (nth t 2) od (collect/def-of id) d (when od (collect/def-of (:parent od)))]
-    (when (and d (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d))
-               (empty? (:params (collect/generics-of (:id d)))))
+    ;; (queue 600, C6: a generic definer's too, its hidden type over the definer's parameters, which the run instantiates with the
+    ;; opaque type's arguments: std's gimli `Lru<T, N>::iter`'s Map<slice::Iter<MaybeUninit<T>>, {closure}>)
+    (when (and d (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d)))
       (let [out (:output (tc/erased-sig (:id d)))
             res (tc/body-results d)
             bt (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty)]
         (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "opaque-hidden:" (pr-str out) (pr-str bt))))
         (when bt
           (let [h (match-opaque out bt id)]
-            (when (and h (not-any? #(and (vector? %) (#{:infer :opaque :err} (first %))) (tree-seq coll? seq [h]))) h)))))))
+            ;; (queue 600, C6: another opaque type inside it is kept, ext-ty carries it with its own hidden type: addr2line's
+            ;; find_function_or_location's MappedLookup over dwarf_and_unit's `impl LookupContinuation`; not this one)
+            (when (and h (not-any? #(and (vector? %) (or (#{:infer :err} (first %)) (and (= :opaque (first %)) (= id (nth % 2 nil)))))
+                                   (tree-seq coll? seq [h])))
+              h)))))))
+
+(def ^:dynamic *foreign-roots*
+  "queue 600 (C6): within export-entry, an atom {ROOT-ID ROOT-CLOSURES} of the other typeck roots built for their closures"
+  nil)
+
+(defn- foreign-closure
+  "queue 600 (C6): a closure of another typeck root of the module by its type's text (`{closure@FILE:L:C: ..}`), as
+  root-closures-of gives it, its root built once (optimized MIR reveals another function's opaque type: addr2line's
+  ResUnits::find's Map over find_range's FilterMap and its closures); nil when none"
+  [text]
+  (when-let [[_ l] (and *foreign-roots* (re-find #":(\d+):\d+: \d+:\d+\}$" (str text)))]
+    (let [l (Long/parseLong l)]
+      (some (fn [d]
+              (when (and (= "Closure" (:kind d)) (vector? (:span (:node d))) (= l (long (first (:span (:node d))))))
+                (let [root (loop [x d] (if (= "Closure" (:kind x)) (recur (collect/def-of (:parent x))) x))
+                      rc (or (get @*foreign-roots* (:id root))
+                             (let [b (try (build/build-body root {:overflow-checks false :edition (crate-edition) :root-cache (atom {})})
+                                          (catch Throwable _ nil))
+                                   rc (or (when b (root-closures-of b)) {})]
+                               (swap! *foreign-roots* assoc (:id root) rc)
+                               rc))]
+                  (get rc text))))
+            (collect/defs)))))
 
 (defn- ext-closure
   "queue 464 (462-3 (a) 1): a closure type of the crate's own as data, `[:closure DEF-PATH [:fnsig INPUTS OUTPUT] ARGS [:upvars
@@ -1423,12 +1624,26 @@
   the crate's paths; a closure not among the root's (another body's) is not carried"
   [t]
   (let [[_ text sig args] t
-        ci (get *export-closures* text)]
-    (when-not (and ci (map? sig)) (throw (ex-info "a closure or opaque type" {:carry false})))
+        ci (or (get *export-closures* text) (foreign-closure text))]
+    (when-not (and ci (map? sig))
+      (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "ext-closure refused:" (pr-str t) (pr-str (keys *export-closures*)))))
+      (throw (ex-info "a closure or opaque type" {:carry false})))
     [:closure (def-path-string (:id ci))
      [:fnsig (mapv ext-ty (:inputs sig)) (ext-ty (:output sig))]
      (mapv ext-ty (or args (:args ci)))
-     (into [:upvars] (map ext-ty (:upvars ci)))
+     ;; (queue 600c: the upvars, in the typeck root's identity parameters, at the type's ARGS too: a closure revealed in
+     ;; another body (map_fold's in Map::fold, `[:upvars G F]`, not map_fold's own `[:param 4] [:param 3]`, Map::fold's Acc)
+     (into [:upvars] (map ext-ty (let [m (when (and args (not= args (:args ci)))
+                                           (into {} (for [[p a] (map vector (:args ci) args)
+                                                          :when (and (vector? p) (#{:param :re-early :cparam} (first p)))]
+                                                      [[(first p) (second p)] a])))]
+                                   (if (seq m)
+                                     (map (fn sub [x] (cond (and (vector? x) (contains? m [(first x) (second x)])) (get m [(first x) (second x)])
+                                                            (vector? x) (mapv sub x)
+                                                            (map? x) (into {} (for [[k v] x] [k (sub v)]))
+                                                            :else x))
+                                          (:upvars ci))
+                                     (:upvars ci)))))
      (:kind ci)]))
 
 (defn- ext-ty
@@ -1450,13 +1665,20 @@
              (swap! *export-opaques* assoc p (try (some-> (opaque-hidden t) ext-ty)
                                                   (catch Throwable e (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "export-opaque:" p (.getMessage e)))) nil)))
              (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "export-opaque:" p (pr-str t) "->" (pr-str (get @*export-opaques* p))))))
-           (get @*export-opaques* p)))
+           (or (get @*export-opaques* p)
+               ;; (queue 600, C6: another function's opaque type without a hidden type here, its closures another body's, named
+               ;; by its path: its definer's own entry carries its hidden type (export-entry's own output), the run reveals it
+               ;; from there: addr2line's find_function_or_location's over dwarf_and_unit's)
+               (and *export-def* (not= *export-def* (:parent (collect/def-of (nth t 2))))))))
     [:ext-opaque (opaque-path (nth t 2)) (mapv ext-ty (nth t 3 []))]
     (and (keyword? (first t)) (#{:closure :opaque :coroutine} (first t)))
     (do (when (System/getenv "RF_EXPORT_CONST_TRACE") (binding [*out* *err*] (println "ext-ty refused:" (pr-str t) (some? *export-opaques*))))
         (throw (ex-info "a closure or opaque type" {:carry false})))
     (and (keyword? (first t)) (#{:adt :fndef :proj} (first t)) (number? (second t)))
     (into [(first t) (def-path-string (second t))] (map ext-ty (drop 2 t)))
+    ;; (queue 600e, slice 46e: a const argument naming a unit variant, collect's `[:cpath VARIANT]`, by its path too)
+    (and (= :cpath (first t)) (number? (second t)))
+    [:cpath (def-path-string (second t))]
     (= :dyn (first t))
     (let [[_ m r] t]
       [:dyn (cond-> m
@@ -1510,15 +1732,55 @@
                         [k (if (#{:local-tys} k) (mapv ext-ty v) (externalize v))]))
     :else x))
 
+(def ^:private trait-const-impls-cache (atom nil))
+
+(defn- trait-const-impls
+  "queue 600c: a local trait's associated constant D's own id (its default value) and each of the crate's trait impls' constants
+  of its name (`impl Float for f64 { const BITS: u32 = 64; }`), whose values a generic body's `<Self as Float>::BITS` takes at an
+  instance; nil for another definition and SizedTypeProperties' (sized-const-eval's)"
+  [d]
+  (let [x (try (collect/def-of d) (catch Throwable _ nil))
+        tr (:parent x)
+        trd (when tr (try (collect/def-of tr) (catch Throwable _ nil)))]
+    (when (and x (str/starts-with? (str (:kind x)) "AssocConst") (= "Trait" (:kind trd))
+               (not= "core::mem::SizedTypeProperties" (def-path-string tr)))
+      (let [ds (collect/defs)
+            c @trait-const-impls-cache
+            by (if (identical? (first c) ds)
+                 (second c)
+                 (let [m (group-by first
+                                   (for [im ds
+                                         :when (str/starts-with? (str (:kind im)) "Impl { of_trait: true")
+                                         :let [t (try (first (second (collect/impl-header (:id im)))) (catch Throwable _ nil))]
+                                         :when (number? t)]
+                                     [t (:id im)]))
+                       m (into {} (for [[t ims] m] [t (set (map second ims))]))]
+                   (reset! trait-const-impls-cache [ds m])
+                   m))
+            ims (get by tr)
+            nm (str (second (:data x)))]
+        (cons d (for [c ds :when (and (contains? ims (:parent c)) (str/starts-with? (str (:kind c)) "AssocConst") (= nm (str (second (:data c)))))]
+                  (:id c)))))))
+
 (defn- local-const-ids
   "queue 462 (448-4 (a) 5): the crate's own constants FORMS name by their local def id, with no arguments (`(unevaluated \"14\"
-  ..)`, :nc [14 []]: core::str::validations::CONT_MASK)"
+  ..)`, :nc [14 []]: core::str::validations::CONT_MASK); queue 600c: a local trait's associated constant named at arguments, its
+  default value and its impls' constants (trait-const-impls), and an impl's associated constant named at arguments"
   [forms]
   (set (for [x (tree-seq coll? seq forms)
              :when (and (seq? x) (= 'unevaluated (first x)))
              :let [[d as] (:nc (meta x))]
-             :when (and (number? d) (empty? as))]
-         d)))
+             :when (number? d)
+             i (cond (empty? as) [d]
+                     (trait-const-impls d) (trait-const-impls d)
+                     ;; an inherent impl's associated constant named at its impl's arguments (escape's
+                     ;; `EscapeIterInner::<N, ESCAPING>::LITERAL_ESCAPE_START`), whose value the run takes when its body
+                     ;; names none of them
+                     :else (let [x (try (collect/def-of d) (catch Throwable _ nil))
+                                 p (when (:parent x) (try (collect/def-of (:parent x)) (catch Throwable _ nil)))]
+                             (when (and (str/starts-with? (str (:kind x)) "AssocConst") (str/starts-with? (str (:kind p)) "Impl"))
+                               [d])))]
+         i)))
 
 (defn- deferred-static-ids
   "queue 542 (C6): the crate's statics FORMS point at with their value deferred (build's `static: PATH, deferred` allocations),
@@ -1549,7 +1811,8 @@
   [r]
   (try
   (loop [todo (into (local-const-ids [r]) (deferred-static-ids [r])) seen #{} acc {} depth 0]
-    (if (or (empty? todo) (> depth 2))
+    ;; (queue 600c: seven levels, a trait's default values in a chain: EXP_BIAS, EXP_SAT, EXP_BITS, SIG_BITS, SIG_TOTAL_BITS, MANTISSA_DIGITS)
+    (if (or (empty? todo) (> depth 6))
       acc
       (let [built (for [id todo
                         :let [d (try (collect/def-of id) (catch Throwable _ nil))]
@@ -1563,6 +1826,15 @@
                                              (catch Throwable e (tr "passes" e))))
                               _ (when (:error r) (tr "error" (:error r)))
                               body (when (and r (not (:error r))) (try (externalize (dissoc r :stages)) (catch Throwable e (tr "externalize" e))))
+                              ;; queue 600c: and its promoteds (`const UTF8_CHAR_WIDTH: &[u8; 256] = &[..]`'s `promoted[0]`), under
+                              ;; :promoted-bodies as an instance's, which the run's eval-const-whole evaluates into nested allocations
+                              body (when body
+                                     (let [st (:stages b) lp (last (filter #(contains? st %) passes/pass-names))
+                                           pre (str (passes/body-key b) "::promoted[")
+                                           pbs (try (into {} (for [[kk pb] (get st lp) :when (and (str/starts-with? kk pre) (not (:error pb)))]
+                                                               [(:promoted pb) (externalize (dissoc pb :stages :root-closures :upvar-tys))]))
+                                                    (catch Throwable e (tr "externalize promoted" e)))]
+                                       (if (seq pbs) (assoc body :promoted-bodies pbs) body)))
                               ;; queue 566 (C6 L1): the constant's own inline consts (`ITEM::{constant#N}`, thread_local!'s
                               ;; `const { .. }` fn pointer in LOCAL_PANIC_COUNT's LocalKey), each built and exported beside it under its
                               ;; path, which the run's eval-const-whole finds by the reprinted constant's :inline-def
@@ -1577,7 +1849,18 @@
                                                 ibody (when (and ir (not (:error ir)))
                                                         (try (binding [*export-closures* (root-closures-of ib)]
                                                                (externalize (dissoc ir :stages :root-closures :upvar-tys)))
-                                                             (catch Throwable e (tr (str "externalize " ip) e))))]
+                                                             (catch Throwable e (tr (str "externalize " ip) e))))
+                                                ;; queue 600: and its promoteds, as the constant's own above (io::const_error!'s
+                                                ;; `const { &SimpleMessage { .. } }` in NUL_ERR: its `promoted[0]`, which
+                                                ;; eval-const-whole evaluates into a nested allocation)
+                                                ibody (when ibody
+                                                        (let [st (:stages ib) lp (last (filter #(contains? st %) passes/pass-names))
+                                                              pre (str (passes/body-key ib) "::promoted[")
+                                                              pbs (try (into {} (for [[kk pb] (get st lp) :when (and (str/starts-with? kk pre) (not (:error pb)))]
+                                                                                  [(:promoted pb) (binding [*export-closures* (root-closures-of ib)]
+                                                                                                    (externalize (dissoc pb :stages :root-closures :upvar-tys)))]))
+                                                                       (catch Throwable e (tr (str "externalize promoted " ip) e)))]
+                                                          (if (seq pbs) (assoc ibody :promoted-bodies pbs) ibody)))]
                                           :when ibody]
                                       [nil ip ibody ir]))]
                         :when body
@@ -1636,8 +1919,17 @@
         parents (set (keep #(let [i (.lastIndexOf ^String % "::")] (when (pos? i) (subs % 0 i))) (conj fps (str (:def e)))))
         is (pick :impls parents)
         ts (pick :traits parents)
-        as (pick :adts adt-ps)]
-    (cond-> e (seq fs) (assoc :fns fs) (seq is) (assoc :impls is) (seq ts) (assoc :traits ts) (seq as) (assoc :adts as))))
+        as (pick :adts adt-ps)
+        ;; queue 600c (board 600c-5): and the item bounds of the opaque types its types and those functions' signatures name
+        ;; (Iterator::find's nested `check`, its `impl FnMut((), T) -> ControlFlow<T>`), which the run's interface lacks, so that
+        ;; the run prints a function item's type with the opaque output as rustc does, by its bounds (collect's print-ty)
+        ops (set (for [x (tree-seq coll? seq [ts0 (vals fs)])
+                       :when (or (and (seq? x) (= 'opaque (first x)) (string? (second x)))
+                                 (and (vector? x) (= :ext-opaque (first x)) (string? (second x))))]
+                   (second x)))
+        obs (into {} (for [p ops :let [b (get-in native [:opaques p])] :when (and b (not (get-in si-full [:opaques p])))] [p b]))]
+    (cond-> e (seq fs) (assoc :fns fs) (seq is) (assoc :impls is) (seq ts) (assoc :traits ts) (seq as) (assoc :adts as)
+            (seq obs) (assoc :opaque-bounds obs))))
 
 (defn export-entry
   "The exported body of a built body B (its last stage after the passes, its promoted bodies); queue 462: with K, the bodies
@@ -1651,7 +1943,10 @@
         pbs (into {} (for [[kk pb] (get st last-pass) :when (and (str/starts-with? kk pre) (not (:error pb)))] [(:promoted pb) pb]))]
     (if (or (nil? r) (:error r))
       {:key k :refused (str "the passes: " (or (:error r) (str "no body after " last-pass)))}
-      (try (binding [*export-closures* (root-closures-of b) *export-opaques* (atom {})]
+      ;; (queue 600d, C6: bound when the root has no closure of its own too, so that a closure of another root is looked up by
+      ;; foreign-closure: Iterator::any's revealed `check(f)`, the nested fn check's closure)
+      (try (binding [*export-closures* (or (root-closures-of b) {}) *export-opaques* (atom {}) *export-def* (:id (:def b))
+                     *foreign-roots* (atom {})]
             (let [;; C6-4: each Assert's span (build's :assert-span, which the passes keep the terminator but not its metadata
                   ;; of: build-run's aspans), by its condition, expected value and message, put back on the passes' terminator as
                   ;; a call's span, which externalize makes its caller location (:call-loc), the panic's Location
@@ -1711,7 +2006,11 @@
              (:upvar-tys b) (assoc :upvar-tys (mapv ext-ty (:upvar-tys b)))
              k (as-> e (if-let [cs (not-empty (export-consts [r (vals pbs)]))] (assoc e :consts cs) e))
              ;; rust-l1 (C6): the crate's opaque types its forms name, with their hidden types (the run reveals them)
-             true (as-> e (if-let [os (not-empty (into {} (filter second @*export-opaques*)))] (assoc e :opaques os) e)))))
+             ;; (queue 600: and a definer's own, its declared output's, which its body never names: std's gimli Lru::iter's,
+             ;; whose callers in other modules name it [:ext-opaque ..])
+             true (as-> e (do (when (#{"Fn" "AssocFn"} (str (:kind (:def b))))
+                                (try (ext-ty (:output (collect/fn-sig (:id (:def b))))) (catch Throwable _ nil)))
+                              (if-let [os (not-empty (into {} (filter second @*export-opaques*)))] (assoc e :opaques os) e))))))
            (catch Throwable e {:key k :refused (str (or (.getMessage e) e))})))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1758,6 +2057,9 @@
                       (read-string (slurp cache))
                       (let [t (crate-index (remove :vendored (vals mods)))] (spit cache (pr-str t)) t)))
             table (:macros index)
+            ;; queue 600g (slice 34g): a vendored module (stdarch's core_arch) expanded with the vendored files' macros too (the
+            ;; index leaves them out: x86/sse2.rs' static_assert_uimm_bits!, core_arch's macros.rs), only for such a module
+            vtable (delay (merge-with into (:macros index) (:macros (crate-index (filter :vendored (vals mods))))))
             names (with-core-names (resolve/load-std-names std-file) (:names index))
             native-file (File. (str cache-dir "/native-iface.edn"))
             si (if (.exists native-file) (with-native-iface si (read-string (slurp native-file))) si)
@@ -1765,7 +2067,7 @@
         (doseq [f files]
           (if-let [m (get mods (.getCanonicalPath (File. ^String f)))]
             (let [t0 (System/nanoTime) n0 (count @acc)
-                  {:keys [stages]} (binding [*collect-only* true *attrs-out* acc] (run-module m table names std-file std si lib-dir identity))]
+                  {:keys [stages]} (binding [*collect-only* true *attrs-out* acc] (run-module m (if (:vendored m) @vtable table) names std-file std si lib-dir identity))]
               (println (format "core-attrs: %s stages %s: %d functions (%d s)" (:path m) (pr-str stages) (- (count @acc) n0)
                                (quot (- (System/nanoTime) t0) 1000000000))))
             (println "core-attrs: not a module file:" f)))
@@ -1789,10 +2091,22 @@
                         (println "core-check: core's index over" (count (remove :vendored (vals mods))) "files:" (count (:macros t)) "macros," (count (:names t)) "modules")
                         (spit cache (pr-str t)) t)))
             table (:macros index)
+            ;; queue 600g (slice 34g): a vendored module (stdarch's core_arch) expanded with the vendored files' macros too (the
+            ;; index leaves them out: x86/sse2.rs' static_assert_uimm_bits!, core_arch's macros.rs), only for such a module
+            vidx (delay (crate-index (filter :vendored (vals mods))))
+            vtable (delay (merge-with into (:macros index) (:macros @vidx)))
             names (with-core-names (resolve/load-std-names std-file) (:names index))
             ;; RF20: collect's names too: core's own modules and re-exports where std's lack them (`ascii::Char`, a re-export of
             ;; `ascii_char::AsciiChar`, as the resolver's names have them)
             names (with-adt-names names (:adts si))
+            ;; queue 600c (slice 38c): and a vendored module's names with the vendored files' own (the index leaves them out:
+            ;; stdarch's x86/mod.rs' private `use crate::mem::transmute`, which sse2.rs' `use crate::core_arch::x86::*` takes as
+            ;; x86's descendant; its as_transmute! traits), only for such a module, as vtable's macros
+            vnames (delay (with-adt-names (with-core-names (resolve/load-std-names std-file)
+                                                           (merge-with (fn [a b] (cond-> (-> a (update :children into (:children b)) (update :reexports (fnil into []) (:reexports b)))
+                                                                                   (:globs b) (update :globs (fnil into []) (:globs b))))
+                                                                       (:names index) (:names @vidx)))
+                                          (:adts si)))
             std (assoc (with-core-kinds std (:names index)) :mods names)
             verbose (System/getenv "CORE_VERBOSE")
             totals (atom {})
@@ -1804,21 +2118,77 @@
             export-keys (when-let [f (System/getenv "CORE_EXPORT_KEYS")]
                           (set (for [l (str/split-lines (slurp f)) :let [l (str/trim l)] :when (seq l)] l)))
             exported (atom [])
+            ;; queue 600 (for 600c): the export keys some module file's run reached (built or not), for the list of those none reached
+            reached (atom #{})
+            ;; queue 600g (board item 13): CORE_PASS_CACHE, a file keyed (bin/rust-front's lib-unit export core) over the code, core's
+            ;; module files, the extras, the helper's interface and the index: the interface passes' facts (:iface) and each module
+            ;; file's body-pass facts (:deltas, by file), which no export key changes (native-iface runs after collect, before any
+            ;; body). At a kept key the interface passes are skipped and only the files owning an export key run; the others' facts
+            ;; are merged from the cache in their order, so every body is built over the facts the whole run would give it.
+            ;; queue 600g (board item 18): the interface passes over a key-independent set of files (pass-files below), so the key
+            ;; names no run's files; the body-pass facts kept by file with the count of anonymous regions each adds (:inc), a
+            ;; file the cache lacks (a key in a new module file) run and its facts added to the cache, which stays warm
+            pass-cache-file (when (and export-keys (not= "cache" (System/getenv "CORE_IFACE"))) (System/getenv "CORE_PASS_CACHE"))
+            pass-cache (when (and pass-cache-file (.exists (File. ^String pass-cache-file)))
+                         (try (let [c (read-string (slurp pass-cache-file))]
+                                (when (and (map? (:iface c)) (integer? (:iface-anon c)) (map? (:deltas c)) (every? #(integer? (:inc %)) (vals (:deltas c)))) c))
+                              (catch Throwable e (println "core-check: the pass cache" pass-cache-file "does not read:" (.getMessage e)) nil)))
+            deltas (atom {})
+            iface-snap (atom nil)
+            ;; (collect's counter of anonymous regions, never reset in a process: its value before each file part of the state the
+            ;; cache replays, so that a body built after skipped files numbers its regions as the whole run does)
+            anon-ids (var-get (resolve 'arbace.rust.front.collect/anon-ids))
+            mod-paths (map :path (vals mods))
+            ;; (alloc-check's owner, as bin/rust-front's file selection reads it: the longest module path prefixing the key's path)
+            owner-of (fn [^String p] (or (reduce (fn [best ^String mp] (if (and (str/starts-with? p (str mp "::")) (> (count mp) (count (or best "")))) mp best))
+                                                 nil mod-paths)
+                                         (some #{p} mod-paths)))
+            key-owners (when export-keys (set (keep #(owner-of (str "core::" (str/replace % "-" "::"))) export-keys)))
             ;; core's native interface so far (this run's modules, and the last run's: native-iface.edn)
             native-file (File. (str cache-dir (if *debug-assertions* "/native-iface.edn" "/native-iface-nodebug.edn")))
             ;; RF12-P2 (b): core's interface in one collection pass over the files (CORE_IFACE_FILES: a file listing others,
             ;; one a line, as core-modules.txt names them) before any body; CORE_IFACE=cache: the last run's native-iface.edn instead
             native-all (atom (if (and (= "cache" (System/getenv "CORE_IFACE")) (.exists native-file)) (read-string (slurp native-file)) {:fns {} :adts {}}))
+            ;; queue 600g (board item 18): with the pass cache, every module file of core but stdarch's AVX-512 and AMX modules
+            ;; (150k of the vendored 193k lines; no unit of std's target enables their features), in place of the run's files: the
+            ;; interface no export key decides
+            pass-files (when pass-cache-file
+                         (sort (for [x (vals mods) :when (not (and (:vendored x) (re-find #"::(avx512\w*|amx)$" (str (:path x)))))] (:file x))))
             iface-files (if-let [l (System/getenv "CORE_IFACE_FILES")]
                           (if (= l "all")
                             ;; every non-vendored module file of core (RF12-P7: the night's pass)
                             (sort (map :file (remove :vendored (vals mods))))
                           (for [x (str/split-lines (slurp l)) :when (seq (str/trim x))] (str lib-dir "/core/src/" (str/trim x))))
-                          files)
-            _ (when-not (= "cache" (System/getenv "CORE_IFACE"))
+                          ;; queue 600c (slice 38c): and for a vendored module file (stdarch's x86/sse2.rs) the vendored modules its
+                          ;; items need: its ancestors' (x86/mod.rs: the as_transmute! traits, as_i8x16, as_m128i) and their child
+                          ;; modules its `use` declarations name (`use crate::core_arch::{simd::*, x86::*}`: simd.rs, i8x16::ZERO),
+                          ;; those first (the aliases x86/mod.rs's impls name: `impl crate::core_arch::simd::i8x16`), then the ancestors
+                          (let [by-path (into {} (for [x (vals mods) :when (:vendored x)] [(:path x) x]))
+                                ;; each vendored file's [named children, ancestors]
+                                parts (for [f (or pass-files files)
+                                            :let [m (get mods (.getCanonicalPath (File. ^String f)))] :when (:vendored m)
+                                            :let [segs (str/split (str (:path m)) #"::")
+                                                  ancs (for [i (range 2 (count segs))] (str/join "::" (take i segs)))
+                                                  words (set (mapcat #(re-seq #"[A-Za-z_][A-Za-z0-9_]*" %)
+                                                                     (re-seq #"(?s)\buse\s+crate::[^;]*;" (slurp ^String f))))]]
+                                        [(sort (for [a ancs [qp _] by-path
+                                                     :when (and (str/starts-with? qp (str a "::"))
+                                                                (not (str/includes? (subs qp (+ 2 (count a))) "::"))
+                                                                (contains? words (subs qp (+ 2 (count a)))))]
+                                                 qp))
+                                         ancs])
+                                ;; (queue 600g, board item 18: over every vendored file, every file's named children first, sorted, then
+                                ;; the ancestors: one file's ancestors before another's named children put x86/mod.rs before simd.rs,
+                                ;; its impls of `crate::core_arch::simd::i8x16` unresolved, as_i8x16 and as_m128i lost)
+                                qs (if pass-files
+                                     (concat (sort (distinct (mapcat first parts))) (distinct (mapcat second parts)))
+                                     (mapcat (fn [[ch ancs]] (concat ch ancs)) parts))
+                                extra (for [q qs :let [x (get by-path q)] :when x] (:file x))]
+                            (distinct (concat extra (or pass-files files)))))
+            _ (when-not (or (= "cache" (System/getenv "CORE_IFACE")) pass-cache)
                 (let [t0 (System/nanoTime)]
                   (doseq [f iface-files :let [m (get mods (.getCanonicalPath (File. ^String f)))] :when m]
-                    (let [{:keys [native]} (binding [*collect-only* true] (run-module m table (with-native-names names @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
+                    (let [{:keys [native]} (binding [*collect-only* true] (run-module m (if (:vendored m) @vtable table) (with-native-names (if (:vendored m) @vnames names) @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
                       (when native (swap! native-all #(merge-with merge % native)))))
                   (println (format "core-check: the interface pass over %d files: %d functions, %d ADTs, %d traits (%d s)" (count iface-files)
                                    (count (:fns @native-all)) (count (:adts @native-all)) (count (:traits @native-all)) (quot (- (System/nanoTime) t0) 1000000000)))))
@@ -1826,27 +2196,48 @@
             ;; collected in every run, before any body: the crate-private items the 37 modules name (IndexRange's methods,
             ;; try_process, NeverShortCircuit, the unicode tables, ...)
             extra-list (or (System/getenv "CORE_IFACE_EXTRA") "test/rust/front/core-iface-extra.txt")
-            _ (when (and (seq extra-list) (.exists (File. ^String extra-list)))
+            _ (when (and (seq extra-list) (.exists (File. ^String extra-list)) (not pass-cache))
                 (let [t0 (System/nanoTime)
                       fs (for [x (str/split-lines (slurp extra-list)) :let [x (str/trim x)] :when (and (seq x) (not (str/starts-with? x "#")))]
                            (str lib-dir "/core/src/" x))]
                   (doseq [f fs :let [m (get mods (.getCanonicalPath (File. ^String f)))]]
                     (if m
-                      (let [{:keys [native]} (binding [*collect-only* true] (run-module m table (with-native-names names @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
+                      (let [{:keys [native]} (binding [*collect-only* true] (run-module m (if (:vendored m) @vtable table) (with-native-names (if (:vendored m) @vnames names) @native-all) std-file (with-native-std std @native-all) (with-native-iface si @native-all) lib-dir identity))]
                         (when native (swap! native-all #(merge-with merge % native))))
                       (println "core-check: core-iface-extra: not a module file:" f)))
                   (println (format "core-check: the extra interface files (%d): %d functions, %d ADTs, %d traits, %d impls (%d s)" (count fs)
                                    (count (:fns @native-all)) (count (:adts @native-all)) (count (:traits @native-all)) (count (:impls @native-all))
                                    (quot (- (System/nanoTime) t0) 1000000000)))))]
+        (when pass-cache
+          (reset! native-all (:iface pass-cache))
+          (reset! anon-ids (:iface-anon pass-cache))
+          (println (format "core-check: the interface passes from the pass cache %s: %d functions, %d ADTs, %d traits, %d impls"
+                           pass-cache-file (count (:fns @native-all)) (count (:adts @native-all)) (count (:traits @native-all)) (count (:impls @native-all)))))
+        ;; (the interface passes' facts, for the pass cache this run writes)
+        (reset! iface-snap [@native-all @anon-ids])
         ;; CORE_IFACE_ONLY=1: the interface pass alone (its native-iface.edn for a later CORE_IFACE=cache run)
         (doseq [f (if (System/getenv "CORE_IFACE_ONLY") [] files) :let [m (get mods (.getCanonicalPath (File. ^String f)))
-                              si (with-native-iface si @native-all)]]
+                              ;; (a delay: a file the pass cache answers merges no interface)
+                              si (delay (with-native-iface si @native-all))]]
+          (if (and pass-cache m (not (contains? key-owners (:path m))) (contains? (:deltas pass-cache) (:file m)))
+            ;; queue 600g (board item 13): a file owning no export key builds no body: its facts the cache's (item 18: its
+            ;; anonymous regions counted on from where this run is, a file the cache lacked may come before it)
+            (let [{:keys [native inc] :as d} (get (:deltas pass-cache) (:file m))]
+              (when native (swap! native-all #(merge-with merge % native)))
+              (swap! anon-ids + inc)
+              (swap! deltas assoc (:file m) d))
           (let [dump (System/getenv "CORE_DUMP")
                 on-body (fn [[[nm k] b err detail]]
                           (let [w (get oracle k) t (when b (print-text b))
                                 _ (when (and t w (nil? @control) (= t (oracle-text w))) (reset! control [k t]))]
                             (when (and dump t) (.mkdirs (File. ^String dump)) (spit (str dump "/" k ".mir") t))
                             (when-let [rd (System/getenv "CORE_RAW")] (when b (.mkdirs (File. ^String rd)) (spit (str rd "/" k ".edn") (binding [*print-meta* true] (pr-str b)))))
+                            ;; queue 600: why a wanted body was not built (its error and detail, nothing exported), with or without
+                            ;; CORE_VERBOSE
+                            (when (and export-keys (export-keys k)) (swap! reached conj k))
+                            (when (and (nil? b) export-keys (export-keys k))
+                              (println "   not built:" k (subs (str err) 0 (min 300 (count (str err))))
+                                       (if (and detail (not= "nil" detail)) (subs (str detail) 0 (min 400 (count (str detail)))) "")))
                             (let [row (if (nil? w) [:no-oracle nm k] (judge nm (oracle-text w) t err detail))]
                               (when (and b (or (and export-re (re-find export-re (str nm))) (and export-keys (export-keys k))))
                                 (when-let [e (cond-> (export-entry b k (contains? #{:equal :equal-alloc-ids :equal-allocs} (first row)))
@@ -1858,16 +2249,39 @@
                                   (swap! exported conj (if (or (= :no-oracle (first row)) (and (not *debug-assertions*) (not (:equal e))))
                                                          (assoc e :judge :instance) e))))
                               row)))
-                {:keys [stages bodies native]} (binding [*only-key?* (or *only-key?* export-keys)]
-                                                 (run-module m table (with-native-names names @native-all) std-file (with-native-std std @native-all) si lib-dir on-body))
+                ;; queue 600: an export at keys (lib-unit's) defers a static's value it cannot evaluate, as alloc-check's
+                ;; --export does (build's *static-bytes-deferred*: the library unit's static, declared; the fmt::num digit
+                ;; tables, the unicode tables, grisu's CACHED_POW10)
+                anon0 @anon-ids
+                {:keys [stages bodies native]} (binding [*only-key?* (or *only-key?* export-keys)
+                                                         build/*static-bytes-deferred* (boolean export-keys)]
+                                                 (run-module m (if (:vendored m) @vtable table) (with-native-names (if (:vendored m) @vnames names) @native-all) std-file (with-native-std std @native-all) @si lib-dir on-body))
                 _ (when native (swap! native-all #(merge-with merge % native)))
+                _ (when m (swap! deltas assoc (:file m) {:native native :inc (- @anon-ids anon0)}))
                 rows bodies
                 fr (frequencies (map first rows))]
             (swap! totals #(merge-with + % fr))
             (println (format "core-check: %s stages %s bodies %d %s" (:path m) (pr-str stages) (count bodies) (pr-str fr)))
             (flush)
             (when verbose (doseq [r rows :when (not= :equal (first r))] (println "  " (pr-str r))))
-            (println "  refusals:" (pr-str (frequencies (for [r rows :when (= :refused (first r))] (nth r 2)))))))
+            (println "  refusals:" (pr-str (frequencies (for [r rows :when (= :refused (first r))] (nth r 2))))))))
+        ;; queue 600g (board item 13): the pass cache written by a run that made it (every file's body-pass facts), through a
+        ;; temporary name, if it reads back equal
+        ;; (item 18: and by a warm run that ran a file the cache lacked, its facts added)
+        (when (and pass-cache-file (not (System/getenv "CORE_IFACE_ONLY"))
+                   (or (not pass-cache) (seq (remove #(contains? (:deltas pass-cache) %) (keys @deltas)))))
+          (try (let [c {:iface (first @iface-snap) :iface-anon (second @iface-snap) :deltas (merge (:deltas pass-cache) @deltas)}
+                     txt (binding [*print-length* nil *print-level* nil *print-meta* false] (pr-str c))
+                     tmp (File. (str pass-cache-file ".tmp"))]
+                 (if (= c (read-string txt))
+                   (do (spit tmp txt) (.renameTo tmp (File. ^String pass-cache-file))
+                       (println "core-check: the pass cache kept," pass-cache-file (count txt) "characters," (count @deltas) "files"))
+                   (println "core-check: the pass cache does not read back equal: not kept")))
+               (catch Throwable e (println "core-check: the pass cache not kept:" (.getMessage e)))))
+        ;; queue 600 (for 600c): the export keys no module file's run reached at all (no body of that key in the module files)
+        (when export-keys
+          (doseq [k (sort (remove @reached export-keys))]
+            (println "   not built:" k "no body of that key in the module files")))
         ;; the negative control (GTS81 (a)): an equal body's text judged against another body's rustc text, which must differ
         (when-let [[k t] @control]
           (let [other (first (filter #(not= k %) (sort (keys oracle))))

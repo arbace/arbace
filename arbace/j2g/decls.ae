@@ -65,7 +65,8 @@
 (defn- capture-field-name
   "The name of the field of local or anonymous class n holding captured local b: val$x, a $
   appended while the class declares a field of that name (as arbace.classes.analyze/
-  capture-field-name; here too, since j2g may run on a host whose analysis predates it)."
+  capture-field-name; here too, since j2g may run on a host whose analysis predates it; x the local's name, val$nil for
+  a compact constructor's R/nil, review-1206)."
   [n b]
   (let [d (a/decl n)
         own (set (map :name (:fields d)))
@@ -74,20 +75,26 @@
         ;; JCS62's compiled half, JC4b)
         names (loop [[c & more] (some-> d :state deref :captures) taken own acc {}]
                 (if c
-                  (let [nm (loop [nm (str "val$" (:sym c))] (if (contains? taken nm) (recur (str nm "$")) nm))]
+                  (let [nm (loop [nm (str "val$" (name (:sym c)))] (if (contains? taken nm) (recur (str nm "$")) nm))]
                     (recur more (conj taken nm) (assoc acc (:id c) nm)))
                   acc))]
     (or (get names (:id b))
-        (loop [nm (str "val$" (:sym b))]
+        (loop [nm (str "val$" (name (:sym b)))]
           (if (contains? own nm) (recur (str nm "$")) nm)))))
 
 (defn- captured-fields
   "binding id -> Go form reading the captured local from the class's field (local and
-  anonymous classes), for code of class n."
+  anonymous classes), for code of class n. Only the captures whose field extra-fields gives the class
+  (m/member-desc?); the others in the map's metadata, :missing {id [class type]}, for code's
+  missing-reason: a captured local of a java.base class declared outside the world in a JDK class
+  (A8c; java.xml's TemplatesImpl$2, a ModuleFinder capturing TemplatesImpl$1, a ModuleReference: the Ghidra
+  demo's job 4, round 4, 2026-12-04), whose readers had named a field the struct does not have"
   [n tsym & [outer-p]]
   (let [d (a/decl n)
+        missing (volatile! {})
+        field? (fn [c b] (or (m/member-desc? c (:type b)) (do (vswap! missing assoc (:id b) [c (:type b)]) false)))
         own (if (and d (#{:local :anon} (:nesting d)))
-              (into {} (for [b (:captures @(:state d))]
+              (into {} (for [b (:captures @(:state d)) :when (field? n b)]
                          [(:id b) (list (symbol (str ".-" (nm/field-name (capture-field-name n b)))) tsym)]))
               {})
         ;; a member class of a local class (or of its member) reads the local class's captured
@@ -101,13 +108,13 @@
                   (if (and cd od (:outer-instance? cd) (m/in-world? o))
                     (let [x' (if (and outer-p (= c n)) outer-p (c/outer-field x c))
                           acc (if (#{:local :anon} (:nesting od))
-                                (into acc (for [b (:captures @(:state od))]
+                                (into acc (for [b (:captures @(:state od)) :when (field? o b)]
                                             [(:id b) (list (symbol (str ".-" (nm/field-name (capture-field-name o b))))
                                                            (if (m/leaf? o) x' (list (symbol (str ".Self_" (m/go-name o))) x')))]))
                                 acc)]
                       (recur o x' acc))
                     acc)))]
-    (merge outer own)))
+    (with-meta (merge outer own) {:missing (apply dissoc @missing (concat (keys outer) (keys own)))})))
 
 (defn member-line
   "The Java forms line of method or constructor m (its member form's), or nil."
@@ -443,7 +450,11 @@
                                  (c/emit! (if (m/pointer-desc? od)
                                             (list (c/jsym "NN") outer-p)
                                             (list (list 'inst (c/jsym "J2g_NotNull") (gt pkg od)) outer-p))))
-                               (c/emit! (list 'set! (list (symbol (str ".-" (nm/field-name (a/this0-name n)))) 't) outer-p))))
+                               ;; the field extra-fields gives (the outer class in the world): an anonymous class of a
+                               ;; class declared outside the world (Toolkit's DesktopPropertyChangeSupport, refused)
+                               ;; keeps its constructor, the outer instance Go's any, but has no this$0 (A32, beans)
+                               (when (m/in-world? (:outer d))
+                                 (c/emit! (list 'set! (list (symbol (str ".-" (nm/field-name (a/this0-name n)))) 't) outer-p)))))
                            (if (:nested-call ab)
                              (c/stmt! (:body ab))
                              (do
@@ -1065,6 +1076,14 @@
                             (when call [call])
                             ['t])))])))
 
+(defn alloc-forms
+  "G4's A35: C_Alloc, the object of class n Unsafe.allocateInstance makes (m/alloc-new?): n's zero struct, no
+  constructor and no initializer run (jrt initializes the class first, ClassInfo.Init)."
+  [pkg n]
+  (when (m/alloc-new? n)
+    [(list 'go/func (symbol (str (m/go-name n) "_Alloc")) (with-meta [] {:tag 'any})
+           (list 'addr (list 'lit (symbol (m/go-name n)))))]))
+
 (defn annotation-impl-forms
   "F14: the Go type of annotation type n's annotations, C_ann, embedding jrt.AnnotationObj (its
 equals, hashCode, toString, annotationType and the Object protocol, jdk26u's
@@ -1167,6 +1186,7 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
         (when-not iface
           (mapcat #(ctor-forms pkg n %) (filter #(= "<init>" (:name %)) methods)))
         (when-not iface (serial-new-forms pkg n))
+        (when-not iface (alloc-forms pkg n))
         (mapcat #(method-forms pkg n %) (remove #(= "<init>" (:name %)) methods))
         (when (and (not iface) (not abstract))
           (if (code-class? n)

@@ -73,9 +73,19 @@
         (= ak "scalar") (assoc :scalar (scalar-of (second abi)))
         (= ak "pair") (assoc :pair [(scalar-of (second abi)) (scalar-of (nth abi 2)) (nth abi 3)])
         (= ak "vector") (assoc :vector {:elem (scalar-of (second abi)) :n (nth abi 2)})
-        true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))))))
+        ;; queue 600e: BackendRepr::SimdVector whatever its size (adjust_for_rust_abi makes it indirect before the
+        ;; aggregates' cast to an integer: Simd<i8, 8>'s splat returns through its sret)
+        (#{"vector" "other"} ak) (assoc :simd true)
+        true (assoc :variants (parse-variants (:variants e)) :discrs (:discrs e))
+        ;; queue 600e: LayoutData's uninhabited (codegen_return_terminator's and codegen_tag_value's abort)
+        (:uninhabited e) (assoc :uninhabited true)))))
 
 (defn zst? [l] (= :zst (:kind l)))
+
+(defn vec-ty
+  "queue 600e (slice 21e): a SIMD vector layout's LLVM immediate type `<N x T>` (BackendRepr::SimdVector with its element known), else nil"
+  [l]
+  (when-let [v (:vector l)] (list 'vector (:n v) (symbol (:imm (:elem v))))))
 
 (defn- ty-struct [t] (nth t 2))
 (defn- ty-kind [t] (let [s (ty-struct t)] (if (seq? s) (name (first s)) (name s))))
@@ -143,6 +153,18 @@
 (defn- padding-filler [size align]
   (let [u (cond (>= align 8) 8 (>= align 4) 4 (>= align 2) 2 :else 1)]
     (list 'array (quot size u) (symbol (str "i" (* 8 u))))))
+
+;; queue 600c (C6): the session's ub checks (NullOp::UbChecks, `sess.ub_checks()`, -Z ub-checks defaulting to debug assertions),
+;; decided in the crate whose codegen it is: a program's (-O0, on) or std's library units (rsi's std build has no debug assertions:
+;; off; lib-unit's compare binds it so)
+(def ^:dynamic *ub-checks* true)
+
+(def ^:dynamic *overflow-checks*
+  "queue 600c: the codegen crate's check_overflow (-C overflow-checks): without it an Assert whose message is an optional
+  overflow check (AssertKind::is_optional_overflow_check: Overflow of Add, Sub, Mul, Shl, Shr, OverflowNeg) is a goto, as
+  codegen_assert_terminator makes it (a #[rustc_inherit_overflow_checks] body's checks, accum's sum closure, in std's units,
+  built without overflow checks: lib-unit binds it false)"
+  true)
 
 (def ^:dynamic *fewer-names*
   "C6-4: true where the IR to match was written with -Z fewer-names (std's build): an ADT's or a closure's LLVM type is the
@@ -242,7 +264,7 @@
             bits-of (fn [o] (case (name (first o))
                               "const" (let [v (nth o 3)] (when (= "scalar" (name (first v))) (second v)))
                               "runtime-checks" (case (second o)
-                                                 "UbChecks" 1
+                                                 "UbChecks" (if *ub-checks* 1 0)
                                                  "OverflowChecks" (if (= "0" (System/getenv "RF_OVERFLOW_CHECKS")) 0 1)
                                                  0)
                               nil))]
@@ -252,7 +274,11 @@
           (let [p (second d)
                 last-stmt (first (filter #(not (#{"storage-dead" "storage-live"} (name (first (if (= "dbg-stmt" (name (first %))) (second %) %))))) (reverse (:stmts blk))))
                 st (when last-stmt (if (= "dbg-stmt" (name (first last-stmt))) (second last-stmt) last-stmt))]
-            (when (and st (= "assign" (name (first st))) (= p (nth st 1)) (= "use" (name (first (nth st 2)))))
+            ;; (queue 600c: a constant's use alone, as rustc 1.99's try_const_mono_switchint matches `Rvalue::Use(Operand::
+            ;; Constant)` there: `_1 = UbChecks(); switchInt(_1)` is no constant to mono reachability, its arms codegened, the
+            ;; switch folded by the builder: alloc's Vec::set_len, Layout::from_size_align_unchecked)
+            (when (and st (= "assign" (name (first st))) (= p (nth st 1)) (= "use" (name (first (nth st 2))))
+                       (= "const" (name (first (second (nth st 2))))))
               (bits-of (second (nth st 2)))))
           nil)))))
 
@@ -341,9 +367,12 @@
                   (let [k (nth @kinds l)]
                     (case k
                       (:zst :mem) nil
-                      :unused (if (= :memory (:kind (layout lt (:ty (nth locs l)))))
-                                (vswap! kinds assoc l :mem)
-                                (vswap! kinds assoc l [:ssa def]))
+                      ;; (queue 600e, slice 21e: a SIMD vector is a backend immediate, an SSA candidate (is_backend_immediate),
+                      ;; but an argument, passed by pointer, lives in its caller's memory)
+                      :unused (let [ly (layout lt (:ty (nth locs l)))]
+                                (if (and (= :memory (:kind ly)) (not (and (vec-ty ly) (not= :arg (first def)))))
+                                  (vswap! kinds assoc l :mem)
+                                  (vswap! kinds assoc l [:ssa def])))
                       (vswap! kinds assoc l :mem))))
         dom-loc? (fn [def [ub ui]]
                    (case (first def)
@@ -360,15 +389,27 @@
         visit-place (fn [p ctx loc]
                       (let [projs (place-projs p) l (place-local p)]
                         (doseq [e projs] (when (= "index" (proj-kind e)) (use! (second e) :copy loc)))
-                        ;; a downcast makes even a zero-sized local live in memory
-                        (when (and (= :zst (nth @kinds l)) (some #(= "downcast" (proj-kind %)) projs)) (vswap! kinds assoc l :mem))
                         (cond
                           (empty? projs) (use! l ctx loc)
                           (= :mem (nth @kinds l)) nil
                           (= "deref" (proj-kind (first projs))) (use! l :copy loc)
                           (#{:store :call :borrow :rawborrow} ctx) (vswap! kinds assoc l :mem)
-                          (and (every? #(#{"field" "downcast"} (proj-kind %)) projs)
-                               (or (not-any? #(= "downcast" (proj-kind %)) projs) (= :single (:kind (:variants (layout lt (:ty (nth locs l)))))))) (use! l ctx loc)
+                          ;; (queue 600e, slice 21e: a vector local's field read directly only when it is the same vector, Mask's
+                          ;; Simd; its array field makes it memory)
+                          (and (vec-ty (layout lt (:ty (nth locs l))))
+                               (not (every? #(and (= "field" (proj-kind %)) (= (vec-ty (layout lt (nth % 2))) (vec-ty (layout lt (:ty (nth locs l)))))) projs)))
+                          (vswap! kinds assoc l :mem)
+                          ;; queue 600 (analyze.rs's process_place): the projections maybe_codegen_consume_direct takes, each
+                          ;; step's layout: a field's, or a downcast to the variant of a Variants::Single layout (its index; a
+                          ;; zero-sized Result<Infallible, E>'s Err): any other makes the local, a zero-sized one too, memory
+                          (loop [t (:ty (nth locs l)) es projs]
+                            (if-let [e (first es)]
+                              (case (proj-kind e)
+                                "field" (recur (nth e 2) (rest es))
+                                "downcast" (let [v (:variants (layout lt t))]
+                                             (and (= :single (:kind v)) (= (:index v) (nth e 2)) (recur t (rest es))))
+                                false)
+                              true)) (use! l ctx loc)
                           :else (vswap! kinds assoc l :mem))))
         visit-operand (fn [o loc]
                         (case (name (first o))
@@ -396,6 +437,11 @@
             (case (name (first s))
               "assign" (let [[_ p r] s]
                          (if (empty? (place-projs p)) (define! (place-local p) [:assign loc]) (visit-place p :store loc))
+                         ;; (queue 600e, slice 21e: a vector local takes an operand or a transmute directly, an aggregate or another
+                         ;; rvalue in memory)
+                         (when (and (empty? (place-projs p)) (vec-ty (layout lt (:ty (nth locs (place-local p)))))
+                                    (not (#{"use" "use-noretag" "cast"} (name (first r)))))
+                           (vswap! kinds assoc (place-local p) :mem))
                          (visit-rvalue r loc))
               ("storage-live" "storage-dead" "nop" "fake-read" "place-mention" "const-eval-counter" "bidh") nil
               "assume" (visit-operand (second s) loc)
@@ -549,6 +595,8 @@
   [elts]
   (cond (every? #(or (contains? #{0 'false 'null 'zeroinitializer} (second %)) (= '(fp "0.000000e+00") (second %))) elts) 'zeroinitializer
         (every? #(= 'poison (second %)) elts) 'poison
+        ;; (queue 600: and undef when every one is undef, none poison: Timespec::now's `{ i64, i64 } undef`)
+        (and (seq elts) (every? #(= 'undef (second %)) elts)) 'undef
         :else (apply list 'struct elts)))
 
 (defn- fp-form
@@ -599,6 +647,12 @@
                 {:pair [{:ty "ptr" :v (ag id)} {:ty "i64" :v n}]})
       "indirect" (let [[_ id off] v] (ind id off l))
       "zst" nil
+      ;; queue 600c (slice 22c): a constant whose every byte is uninitialized (`const { MaybeUninit::uninit() }`): undef
+      "undef" (case (:kind l)
+                :scalar {:ty (:imm (:scalar l)) :v 'undef}
+                :pair (let [[sa sb] (:pair l)] {:pair [{:ty (:imm sa) :v 'undef} {:ty (:imm sb) :v 'undef}]})
+                :zst nil
+                (unsupported "const undef of a memory layout"))
       ;; RF13: a type-level constant (a valtree) of &str: its text's bytes in a global of their own (rustc's const_str)
       "tyconst" (let [txt (str (second v))]
                   (if (and (str/starts-with? txt "\"") (= "str" (ty-kind (pointee-type t))))
@@ -667,7 +721,8 @@
         ;; C6-4: the layout table's pointee_info_at answer for an ADT (mono's :pointee-aligns, lib-unit's), when it has one
         tpa (when (= k "adt") (:pointee-aligns (get lt (second t))))]
     (cond
-      (and tpa (first tpa) (> (long (first tpa)) 1)) (first tpa)
+      ;; (queue 600e: the table's answer whatever it is: NonNull<&T>'s raw pointer has none, not its argument's reference's)
+      (vector? tpa) (when (and (first tpa) (> (long (first tpa)) 1)) (first tpa))
       (= k "ref") (let [pt (pointee-type t) pk (ty-kind pt)]
                     (cond
                       (= pk "slice") (let [el (layout lt (second (ty-struct pt)))] (when (and (not (zst? el)) (> (:align el) 1)) (:align el)))
@@ -716,7 +771,11 @@
           order (map first (sort-by second (map-indexed vector offs)))
           live (filter #(not (zst? (layout lt (nth fts %)))) order)
           ft (when-let [f (nth live i nil)] (nth fts f))]
-      (when ft (ref-align lt ft)))
+      ;; (queue 600e: a closure of one upvar that is itself a pair, a `&dyn Fn`, passed as that pair: its halves' attributes,
+      ;; MaybeDangling::new's closure of lang_start_internal's `main`)
+      (if (and (= 1 (count live)) (= :pair (:kind (layout lt (nth fts (first live))))))
+        (pair-align lt (nth fts (first live)) i)
+        (when ft (ref-align lt ft))))
   (if (= "tuple" (ty-kind t))
     (let [offs (:offsets (layout lt t))
           order (map first (sort-by second (map-indexed vector offs)))
@@ -732,6 +791,9 @@
       (cond
         (and (= i 0) (= pk "slice")) (let [el (layout lt (second (ty-struct pt)))] (when (and (not (zst? el)) (> (:align el) 1)) (:align el)))
         (and (= i 1) (= pk "dyn")) 8
+        ;; queue 600c (slice 27c): a struct whose unsized tail is a trait object (core::error::Request<'a>'s `Tagged<dyn
+        ;; Erased<'a>>`, Error::provide's `&mut Request`): the metadata a vtable pointer, `align 8` as a dyn's
+        (and (= i 1) (= pk "adt") (= :ptr (:prim (second (:pair (layout lt t)))))) 8
         ;; a struct with an unsized tail behind a fat pointer: the struct's own alignment, when the table has its layout
         (and (= i 0) (= pk "adt") (get lt (second pt)))
         (let [pl (layout lt pt)] (when (and (not (zst? pl)) (> (:align pl) 1)) (:align pl)))
@@ -747,11 +809,33 @@
     nil))
 
 (defn indirect?
-  "A memory aggregate the Rust ABI passes and returns by pointer (larger than a pointer)."
+  "A memory aggregate the Rust ABI passes and returns by pointer (larger than a pointer, or a SIMD vector)."
   [l]
-  (or (and (= :memory (:kind l)) (> (:size l) 8))
+  (or (and (= :memory (:kind l)) (or (> (:size l) 8) (:simd l)))
       ;; a scalar pair larger than two registers (an i128 and a bool) is returned through a pointer
       (and (= :pair (:kind l)) (> (:size l) 16))))
+
+(defn- raw-eq-value!
+  "queue 600g (slice 22g): rustc_codegen_llvm's raw_eq of the pointers A and B to a value of layout L: a zero-sized type true;
+  a scalar, a scalar pair or a memory value of at most two pointers both loaded as one integer of its size (the pointee's
+  alignment) and compared; anything larger memcmp's result against 0 (array equality's SpecArrayEq for [u8; N]). FRESH!,
+  EMIT! and DECLARE! are the function's; the i1 value"
+  [fresh! emit! declare! a b l]
+  (let [size (long (:size l))]
+    (cond
+      (zero? size) 'true
+      (and (not (:vector l)) (or (#{:scalar :pair} (:kind l)) (<= size 16)))
+      (let [it (symbol (str "i" (* 8 size))) x (fresh!) y (fresh!) r (fresh!)]
+        (emit! (list '= x (list 'load it ['ptr (:v a)] :align (:align l))))
+        (emit! (list '= y (list 'load it ['ptr (:v b)] :align (:align l))))
+        (emit! (list '= r (list 'icmp :eq it x y)))
+        r)
+      :else
+      (let [nm (symbol "g" "memcmp") c (fresh!) r (fresh!)]
+        (declare! nm 'i32 [['ptr] ['ptr] ['i64]])
+        (emit! (list '= c (list 'call 'i32 nm [['ptr (:v a)] ['ptr (:v b)] ['i64 size]])))
+        (emit! (list '= r (list 'icmp :eq 'i32 c 0)))
+        r))))
 
 (defn cast-int
   "The integer type a small memory aggregate is passed and returned as (the Rust ABI: size up to a pointer's)."
@@ -767,6 +851,11 @@
     (unsupported "aggregate as a return")))
 
 (def ^:private int-codes {"i8" "a" "u8" "h" "i16" "s" "u16" "t" "i32" "l" "u32" "m" "i64" "x" "u64" "y" "i128" "n" "u128" "o" "isize" "i" "usize" "j"})
+
+(def ^:dynamic *fallback-fact-symbol*
+  "queue 600g (slice 37g): whether an intrinsic left to its fallback body (rotate_left, rotate_right) may be called by the symbol
+  mono's callee fact carries when the dump's bodies have no instance of it (lib-unit's compare binds it)"
+  false)
 
 (defn fallback-symbol
   "The symbol of the instance of the intrinsic `name` (a fallback body rustc calls) for the integer type `t`, from the symbols
@@ -845,23 +934,45 @@
   [body lt gl]
   (let [blocks (:blocks body)
         nops (nop-landing-pads blocks)
-        order (rpo blocks nops)
+        ;; (queue 600c, slice 30c: codegen_mir's traversal_order, mono_reachable_reverse_postorder over every edge, nop landing
+        ;; pads' included, then the blocks a walk skipping those edges does not reach left out: the edges change the postorder
+        ;; of the blocks that stay, so the lazily appended blocks' order (gimli's Dwarf::new: the switch's unreachable
+        ;; otherwise before the resume chain, as rustc's))
+        order (let [reach (set (rpo blocks nops))] (filterv reach (rpo blocks #{})))
         idom (dominators blocks order)
+        ;; (queue 600, slice 20: the locals' analysis visits the mono-reachable blocks, as codegen_mir's non_ssa_locals over
+        ;; mono_reachable_reverse_postorder; the dominators stay the whole body's, mir.basic_blocks.dominators(): a ZST borrowed
+        ;; only in the arm a constant rules out, <*const c_void as Pointer>::fmt's `&metadata(*self)` after `if IS_UNIT`, needs
+        ;; no alloca, rustc_codegen_ssa/src/mir/mod.rs at 1.99.1)
         order-all (rpo blocks nops false)
         idom-all (dominators blocks order-all)
         locs (:locals body)
         lay (mapv #(layout lt (:ty %)) locs)
         spread (:spread-arg body)
-        mem (cond-> (non-ssa-locals body lt order-all idom-all) spread (conj spread) (indirect? (layout lt (:ty (first (:locals body))))) (conj 0))
+        ;; (queue 600, slice 23: an `extern "C"` body returning a 16-byte pair of integers or pointers: PassMode::Cast, `{ i64, i64 }`,
+        ;; its return place in memory and loaded as the cast type at the return, as the caller's c-cast reads it)
+        c-ret (let [l (first lay)]
+                (when (and (:c-abi body) (= :pair (:kind l)) (not (indirect? l)) (= 16 (:size l))
+                           (every? #(#{:int :ptr} (:prim %)) (take 2 (:pair l))))
+                  '(struct i64 i64)))
+        mem (cond-> (non-ssa-locals body lt order idom-all) spread (conj spread) (indirect? (layout lt (:ty (first (:locals body))))) (conj 0) c-ret (conj 0))
         ;; C6-4: an edge into a landing pad that does nothing is no edge (RemoveNoopLandingPads made it `unwind continue` in
         ;; rustc's MIR before codegen): a call whose cleanup is one has its return target alone, which MergingSucc merges
         ;; (CustomOwner::into_raw's `forget` then `return`, one LLVM block)
         ;; queue 581: but an edge rustc's MIR of a generic body's instance keeps (nop-landing-pads' MIR?: a parameter's drop) is
         ;; one: codegen_terminator's mergeable_succ counts it (Ord::min::<usize>'s, cvt::<i32>'s `br` after the call)
         mir-nops (nop-landing-pads blocks true)
-        real-succs (fn [t] (vec (remove mir-nops (successors t))))
-        preds (reduce (fn [m b] (reduce (fn [m s] (update m s (fnil conj []) b)) m (real-succs (:term (nth blocks b))))) {} (range (count blocks)))
-        mergeable (fn [t] (let [ss (real-succs t)] (when (and (= 1 (count ss)) (= 1 (count (get preds (first ss))))) (first ss))))
+        ;; queue 600e: only the unwind edge into a nop pad is dropped (RemoveNoopLandingPads' `UnwindAction::Continue`); another
+        ;; successor that is one (a cleanup drop's target, a kept parameter drop's `-> resume`) stays an edge, redirected to the one
+        ;; resume block (its successors_mut fold), so the pads count as one block for the predecessors (gimli's LineProgramHeader
+        ;; clone, Successors::next: the last parameter drop and its resume one LLVM block)
+        real-succs (fn [t] (let [ss (successors t) u (unwind-cleanup t)]
+                             (if (and u (mir-nops u))
+                               (let [i (.lastIndexOf ^java.util.List ss u)] (into (subvec ss 0 i) (subvec ss (inc i))))
+                               ss)))
+        canon (fn [s] (if (mir-nops s) ::resume s))
+        preds (reduce (fn [m b] (reduce (fn [m s] (update m (canon s) (fnil conj []) b)) m (real-succs (:term (nth blocks b))))) {} (range (count blocks)))
+        mergeable (fn [t] (let [ss (real-succs t)] (when (and (= 1 (count ss)) (= 1 (count (get preds (canon (first ss)))))) (first ss))))
         allocs (into {} (:alloc-data body))
         alloc-sym! (fn alloc-sym! [id]
                      (if (and (vector? id) (= :str (first id)))
@@ -1003,8 +1114,11 @@
                                       (cond (:bool sc) {:ty "i1" :v (if (zero? (.signum v)) 'false 'true)}
                                             (= :ptr (:prim sc)) (if (zero? (.signum v)) {:ty "ptr" :v 'null} (unsupported "pointer constant"))
                                             :else {:ty (:imm sc) :v (as-num (sext-const (:bits sc) v))}))))]
-                         (when-not (zero? off) (unsupported "indirect constant at an offset"))
+                         ;; (queue 600g, slice 21g: a zero-sized one is no value, OperandRef::zero_sized as
+                         ;; OperandRef::from_const_alloc gives it for a ZST layout, at any offset: gimli's Context::new)
+                         (when-not (or (zero? off) (= :zst (:kind l))) (unsupported "indirect constant at an offset"))
                          (case (:kind l)
+                           :zst nil
                            (:scalar :pair)
                            (if (or (some #(= \0 %) (:init a))
                                    ;; an enum value (a tag and a payload) is read from the global, a pointer with its metadata is a value
@@ -1014,8 +1128,26 @@
                              (if (= :scalar (:kind l))
                                (rd 0 (:scalar l))
                                (let [[sa sb boff] (:pair l)] {:pair [(rd 0 sa) (rd boff sb)]})))
-                           :memory {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}}
-                           (unsupported "indirect constant of this layout"))))
+                           ;; queue 600g (board item 8's class): a SIMD vector's constant (BackendRepr::SimdVector, its element a
+                           ;; number) whose bytes are all initialized and hold no pointer is an immediate, as rustc's IR writes it:
+                           ;; zeroinitializer when every element is zero, `splat (T V)` when all are one value, else `<T a, T b, ..>`
+                           ;; (memchr's `_mm_movemask_epi8` compares with `zeroinitializer` where ours loaded i8x16::ZERO's global)
+                           :memory (or (when-let [vt (vec-ty l)]
+                                         (let [el (:elem (:vector l)) n (long (:n (:vector l))) w (quot (long (:bits el)) 8)]
+                                           (when (and (empty? relocs) (string? bs) (not (some #(= \0 %) (:init a))) (not (:bool el))
+                                                      (#{:int :float} (:prim el)) (pos? w) (>= (count bs) (* 2 n w)))
+                                             (let [t (symbol (:imm el))
+                                                   raw (fn [i] (reduce (fn [acc j] (let [p (* 2 (+ (* i w) (- w 1 j)))]
+                                                                                     (.add (.shiftLeft acc 8) (java.math.BigInteger/valueOf (Integer/parseInt (subs bs p (+ p 2)) 16)))))
+                                                                       java.math.BigInteger/ZERO (range w)))
+                                                   es (mapv (fn [i] (let [v (raw i)] (if (= :float (:prim el)) (fp-form (:bits el) v) (as-num (sext-const (:bits el) v)))))
+                                                            (range n))]
+                                               {:vec vt
+                                                :v (cond (every? #(zero? (.signum ^java.math.BigInteger (raw %))) (range n)) 'zeroinitializer
+                                                         (apply = es) (list 'splat [t (first es)])
+                                                         :else (apply list 'vector (map (fn [e] [t e]) es)))}))))
+                                       {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}})
+                           (unsupported (str "indirect constant of this layout (" (pr-str (:kind l)) ")")))))
         st (volatile! {:n 0 :skip #{} :bbs {} :bb-order [] :vals {} :allocas {} :start []})
         fresh! (fn [] (let [n (:n @st)] (vswap! st assoc :n (inc n)) (symbol (str "%t" n))))
         ;; a MIR block's code continues in the last block a statement made (the repeat loop's repeat_loop_next): :redir
@@ -1047,17 +1179,17 @@
                      (vswap! st assoc :n (inc (:n @st)))
                      (vswap! st update :start #(into [(list '= nm (list 'alloca (list 'array size 'i8) :align align))] %))
                      nm))
-        ;; a value of the cast integer type stored into a place: directly when the place is aligned enough, else through a
-        ;; scratch alloca and a memcpy (PassMode::Cast's store)
+        ;; a value of the cast integer type stored into a place: through a scratch alloca and a memcpy (PassMode::Cast's
+        ;; store_arg: "Spill and reload it from the stack", the scratch of the cast's size and alignment, whatever the place's
+        ;; alignment; queue 600e: an aligned place took the store directly, where rustc copies an Atomic::new's result, a call's
+        ;; or an argument's, through its scratch: mpmc's Context::new, Parker::new_in_place)
         store-cast! (fn [bb ci val pl size]
-                      (let [calign (cond (<= size 1) 1 (<= size 2) 2 (<= size 4) 4 :else 8)]
-                        (if (>= (:align pl) calign)
-                          (emit! bb (list 'store [ci val] ['ptr (:ptr pl)] :align (:align pl)))
-                          (let [sc (scratch! calign calign)]
-                            (emit! bb (list 'store [ci val] ['ptr sc] :align calign))
-                            (declare! gl (symbol "g" "llvm.memcpy.p0.p0.i64") 'void [['ptr] ['ptr] ['i64] ['i1]])
-                            (emit! bb (list 'call 'void (symbol "g" "llvm.memcpy.p0.p0.i64")
-                                            [['ptr (list :align (:align pl)) (:ptr pl)] ['ptr (list :align calign) sc] ['i64 size] ['i1 'false]]))))))
+                      (let [calign (cond (<= size 1) 1 (<= size 2) 2 (<= size 4) 4 :else 8)
+                            sc (scratch! calign calign)]
+                        (emit! bb (list 'store [ci val] ['ptr sc] :align calign))
+                        (declare! gl (symbol "g" "llvm.memcpy.p0.p0.i64") 'void [['ptr] ['ptr] ['i64] ['i1]])
+                        (emit! bb (list 'call 'void (symbol "g" "llvm.memcpy.p0.p0.i64")
+                                        [['ptr (list :align (:align pl)) (:ptr pl)] ['ptr (list :align calign) sc] ['i64 size] ['i1 'false]]))))
         ;; a place in memory: {:ptr :align :ly}
         gep! (fn [bb ptr off]
                (cond
@@ -1079,13 +1211,18 @@
                         (when-not (string? ty) (unsupported (str "store of a scalar from " (pr-str val))))
                         (cond
                           (and (:bool sc) (boolean? v)) (emit! bb (list 'store ['i8 (if v 1 0)] ['ptr ptr] :align align))
+                          ;; (queue 600: a flag already in its memory form, cxchg's)
+                          (and (:bool sc) (= ty "i8")) (emit! bb (list 'store ['i8 v] ['ptr ptr] :align align))
                           (:bool sc) (let [z (fresh!)]
                                        (emit! bb (list '= z (list 'zext (symbol ty) v 'i8)))
                                        (emit! bb (list 'store ['i8 z] ['ptr ptr] :align align)))
                           :else (emit! bb (list 'store [(symbol ty) v] ['ptr ptr] :align align))))
         load-place! (fn [bb {:keys [ptr align ly] :as pl}]
                       (case (:kind ly)
-                        :memory {:ref pl}
+                        ;; queue 600e (slice 21e): a SIMD vector's load_operand is an immediate, the vector loaded
+                        :memory (if-let [vt (vec-ty ly)]
+                                  (let [r (fresh!)] (emit! bb (list '= r (list 'load vt ['ptr ptr] :align align))) {:vec vt :v r})
+                                  {:ref pl})
                         :zst nil
                         :scalar (load-scalar! bb (:scalar ly) ptr align)
                         :pair (let [[sa sb off] (:pair ly)
@@ -1099,9 +1236,19 @@
                         ;; a constant that is all uninitialized copies nothing
                         undef? (and (symbol? (:ptr src)) (= "g" (namespace (:ptr src)))
                                     (some (fn [[[_ v _] n]] (and (= n (:ptr src)) (= 'undef v))) (:consts @gl)))]
-                    (when-not undef?
+                    (cond
+                      undef? nil
+                      ;; queue 600e (slice 17e): a SIMD vector (BackendRepr::SimdVector) is an LLVM immediate, load_operand's
+                      ;; OperandValue::Immediate: its copy a vector load and store, not a memcpy (core_simd's masks)
+                      (and (:vector (:ly src)) (= size (:size (:ly src))) (not (seq? (:ptr src)))
+                           (not (and (symbol? (:ptr src)) (= "g" (namespace (:ptr src))))))
+                      (let [v (:vector (:ly src)) vt (list 'vector (:n v) (symbol (:mem (:elem v)))) r (fresh!)]
+                        (emit! bb (list '= r (list 'load vt ['ptr (:ptr src)] :align (:align src))))
+                        (emit! bb (list 'store [vt r] ['ptr (:ptr dst)] :align (:align dst))))
+                      :else
+                      (do
                       (declare! gl nm 'void [['ptr] ['ptr] ['i64] ['i1]])
-                      (emit! bb (list 'call 'void nm [['ptr (list :align (:align dst)) (:ptr dst)] ['ptr (list :align (:align src)) (:ptr src)] ['i64 size] ['i1 'false]])))))
+                      (emit! bb (list 'call 'void nm [['ptr (list :align (:align dst)) (:ptr dst)] ['ptr (list :align (:align src)) (:ptr src)] ['i64 size] ['i1 'false]]))))))
         store-val! (fn [bb {:keys [ptr align ly] :as dstpl} val]
                      (case (:kind ly)
                        :zst nil
@@ -1110,9 +1257,10 @@
                                    _ (store-scalar! bb sa a ptr align)
                                    p2 (gep! bb ptr off)]
                                (store-scalar! bb sb b p2 (restrict-align align off)))
-                       :memory (if (:ref val)
-                                 (memcpy! bb dstpl (:ref val) (:size ly))
-                                 (unsupported "store of a memory aggregate from a value"))
+                       :memory (cond
+                                 (:vec val) (emit! bb (list 'store [(:vec val) (:v val)] ['ptr ptr] :align align))
+                                 (:ref val) (memcpy! bb dstpl (:ref val) (:size ly))
+                                 :else (unsupported "store of a memory aggregate from a value"))
                        (unsupported "store of an aggregate")))
         ;; the pair component a field of a pair/scalar layout lives in
         comp-index (fn [ly fi]
@@ -1126,20 +1274,32 @@
         ;; the place of an in-memory operand: a memory local, or a deref'd pointer, then fields
         place-of! (fn [bb p]
                     (let [l (place-local p) projs (place-projs p)
+                          ;; (queue 600e: a memory local's slice pointer whose deref takes a constant index from the end: the
+                          ;; operand consumed whole, both halves loaded, its metadata the length; object's Note::name)
+                          end-len (when (and (seq projs) (= "deref" (proj-kind (first projs))) (contains? mem l) (= :pair (:kind (nth lay l)))
+                                             (let [e2 (second projs)] (and e2 (= "cindex" (proj-kind e2)) (nth e2 3 nil)))
+                                             (= "slice" (ty-kind (pointee-type (:ty (nth locs l))))))
+                                    (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})))
+                          ;; queue 572: a memory local's fat pointer consumed whole (codegen_consume's load_operand: both
+                          ;; halves loaded, the metadata's load unused but for an unsized place's drop, queue 600e)
+                          whole (when (and (not end-len) (seq projs) (= "deref" (proj-kind (first projs)))
+                                           *consume-fat-pair* (contains? mem l) (= :pair (:kind (nth lay l))))
+                                  (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)})))
+                          end-len (or end-len whole)
                           base (if (and (seq projs) (= "deref" (proj-kind (first projs))))
                                  (let [ptr (cond
-                                             ;; queue 572: a memory local's fat pointer consumed whole (codegen_consume's
-                                             ;; load_operand: both halves loaded, the metadata's load unused) for a backtrace crate
-                                             (and *consume-fat-pair* (contains? mem l) (= :pair (:kind (nth lay l))))
-                                             (:v (first (:pair (load-place! bb {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l)}))))
+                                             end-len (:v (first end-len))
                                              (and (contains? mem l) (= :pair (:kind (nth lay l))))
                                              (:v (load-scalar! bb (first (:pair (nth lay l))) (get-in @st [:allocas l]) (:align (nth lay l))))
                                              (contains? mem l)
                                              (:v (load-scalar! bb (:scalar (nth lay l)) (get-in @st [:allocas l]) (:align (nth lay l))))
                                              :else (let [v (get-in @st [:vals l])] (if (:pair v) (:v (first (:pair v))) (:v v))))
                                        pt (pointee-type (:ty (nth locs l)))
-                                       pl (layout lt pt)]
-                                   {:ptr ptr :align (:align pl) :ly pl :ty pt :rest (rest projs)})
+                                       pl (layout lt pt)
+                                       ;; (queue 600c: an SSA fat pointer's metadata, a slice's length for a constant index from
+                                       ;; its end: place.rs' ConstantIndex, `len - offset`; last_mut's `[.., last]`)
+                                       len (if end-len (:v (second end-len)) (when-not (contains? mem l) (let [v (get-in @st [:vals l])] (when (:pair v) (:v (second (:pair v)))))))]
+                                   (cond-> {:ptr ptr :align (:align pl) :ly pl :ty pt :rest (rest projs)} len (assoc :len len)))
                                  (do (when-not (contains? mem l) (unsupported "place of an SSA local"))
                                      {:ptr (get-in @st [:allocas l]) :align (:align (nth lay l)) :ly (nth lay l) :ty (:ty (nth locs l)) :rest projs}))]
                       (reduce (fn [pl e]
@@ -1159,16 +1319,26 @@
                                                       (:v (get-in @st [:vals (second e)])))
                                                 r (fresh!)]
                                             (when-not (:array (:ly pl)) (unsupported "index of a non-array"))
-                                            (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])))
+                                            (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
+                                                  ;; (queue 600c: a constant index into a global is a constant expression, IRBuilder's
+                                                  ;; ConstantFolder: no instruction; dragon's `POW10[9]`)
+                                                  r (if (and (integer? idx) (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl))))
+                                                      (if (zero? (long idx)) (:ptr pl) g)
+                                                      (do (emit! bb (list '= r g)) r))]
                                             {:ptr r :align (restrict-align (:align pl) (if (and *const-index-align* (integer? idx)) (* (long idx) (long (:size el))) (:size el)))
-                                             :ly el :ty (second (ty-struct (:ty pl)))})
+                                             :ly el :ty (second (ty-struct (:ty pl)))}))
                                   "cindex" (let [[_ off _ from-end] e
                                                  _ (when-not (:array (:ly pl)) (unsupported "constant index of a slice"))
                                                  el (layout lt (second (ty-struct (:ty pl))))
-                                                 idx (if from-end (- (:count (:array (:ly pl))) off) off)
+                                                 slice? (= "slice" (ty-kind (:ty pl)))
+                                                 _ (when (and from-end slice? (not (:len pl))) (unsupported "constant index from the end of a slice without its length"))
+                                                 idx (cond (and from-end slice?) (let [t (fresh!)] (emit! bb (list '= t (list 'sub 'i64 (:len pl) off))) t)
+                                                           from-end (- (:count (:array (:ly pl))) off)
+                                                           :else off)
                                                  r (fresh!)]
-                                             (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])))
-                                             {:ptr r :align (restrict-align (:align pl) (* idx (:size el))) :ly el :ty (second (ty-struct (:ty pl)))})
+                                             (let [g (list 'getelementptr :inbounds :nuw (backend-type lt gl (second (ty-struct (:ty pl)))) ['ptr (:ptr pl)] ['i64 idx])
+                                                   r (if (and (integer? idx) (or (and (symbol? (:ptr pl)) (= "g" (namespace (:ptr pl)))) (seq? (:ptr pl)))) (if (zero? (long idx)) (:ptr pl) g) (do (emit! bb (list '= r g)) r))]
+                                               {:ptr r :align (restrict-align (:align pl) (if (integer? idx) (* idx (:size el)) (:size el))) :ly el :ty (second (ty-struct (:ty pl)))}))
                                   ;; place.rs's project_subslice: project_index by `from` (a constant gep, folded when 0); the
                                   ;; metadata of a slice's subslice is the reference's (rvalue ref below)
                                   "subslice" (let [[_ from to from-end] e
@@ -1185,6 +1355,8 @@
                          (let [offs (:offsets ly)]
                            (case (:kind ly)
                              :scalar val
+                             ;; queue 600e (slice 21e): a SIMD vector's newtype field (Mask's Simd) is the same immediate
+                             :memory (if (vec-ty ly) val (unsupported "field of an SSA value"))
                              :pair (let [fo (nth offs fi) other (first (remove #(= % fi) (range (count offs))))]
                                      ;; the component a field is: the lower offset is a
                                      (if (every? #(<= fo (nth offs %)) (filter #(not= % fi) (range (count offs)))) (first (:pair val)) (second (:pair val))))
@@ -1214,11 +1386,14 @@
                            (first ty))
                          :else (load-place! bb (place-of! bb p))))
                      "const" (let [v (const-val lt o alloc-sym! alloc-const!)]
-                               (if (and (map? v) (:load-from v)) (load-place! bb (:load-from v)) v))
+                               (cond (and (map? v) (:load-from v)) (load-place! bb (:load-from v))
+                                     ;; (queue 600e, slice 21e: a vector constant in memory read as its immediate)
+                                     (and (map? v) (:ref v) (vec-ty (:ly (:ref v)))) (load-place! bb (:ref v))
+                                     :else v))
                      ;; the session's checks, decided at codegen: ub checks follow debug assertions (on at -O0), overflow
                      ;; checks the flag of the run, contract checks are off
                      "runtime-checks" {:ty "i1" :v (case (second o)
-                                                     "UbChecks" 'true
+                                                     "UbChecks" (if *ub-checks* 'true 'false)
                                                      "OverflowChecks" (if (= "0" (System/getenv "RF_OVERFLOW_CHECKS")) 'false 'true)
                                                      'false)}))
         assign! (fn [bb p val]
@@ -1271,11 +1446,16 @@
                  (let [t (symbol (:imm sc))
                        mask (dec (:ibits sc))
                        ;; rustc masks the amount in its own type, then casts it to the shifted value's
-                       mb (cond (number? (:v b)) (bit-and (:v b) mask)
+                       ;; (queue 600c: build_shift_expr_rhs' is_unchecked, ShlUnchecked and ShrUnchecked: no mask, the cast a
+                       ;; `trunc nuw` (unchecked_utrunc) or a zext: align_offset's `unchecked_shl(1usize, gcdpow)`)
+                       unchecked? (#{"ShlUnchecked" "ShrUnchecked"} op)
+                       mb (cond unchecked? (:v b)
+                                (number? (:v b)) (bit-and (:v b) mask)
                                 (= (:ibits sc) (:ibits bsc)) (let [r (fresh!)] (emit! bb (list '= r (list 'and t (:v b) mask))) r)
                                 :else (let [r (fresh!)] (emit! bb (list '= r (list 'and (symbol (:imm bsc)) (:v b) mask))) r))
                        masked (cond (or (number? mb) (= (:ibits sc) (:ibits bsc))) mb
                                     (< (:ibits bsc) (:ibits sc)) (let [r (fresh!)] (emit! bb (list '= r (list 'zext (symbol (:imm bsc)) mb t))) r)
+                                    unchecked? (let [r (fresh!)] (emit! bb (list '= r (list 'trunc :nuw (symbol (:imm bsc)) mb t))) r)
                                     :else (let [r (fresh!)] (emit! bb (list '= r (list 'trunc (symbol (:imm bsc)) mb t))) r))
                        bits (:ibits sc)
                        two (java.math.BigInteger/valueOf 2)
@@ -1346,7 +1526,9 @@
                         (let [tag (:tag vr) tf (:tag-field vr)]
                           (when (:uninhabited (nth (:vs vr) v)) (unsupported "uninhabited variant"))
                           (case (:kind (:enc vr))
-                            :direct [tf {:ty (:imm tag) :v (let [d (nth (:discrs dly) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
+                            ;; (queue 600 H6: a coroutine's layout lists no discriminants: its variant's index is its discriminant,
+                            ;; CoroutineArgs::discriminant_for_variant: UNRESUMED 0, RETURNED 1, POISONED 2, Suspend<i> 3 + i)
+                            :direct [tf {:ty (:imm tag) :v (let [d (if-let [ds (:discrs dly)] (nth ds v) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
                             :niche (let [{:keys [untagged start niche-start]} (:enc vr)]
                                      (when-not (= v untagged)
                                        (let [mask (.subtract (.pow (java.math.BigInteger/valueOf 2) (:bits tag)) java.math.BigInteger/ONE)
@@ -1367,10 +1549,29 @@
                               :zst nil
                               :scalar (second (first live))
                               :pair (let [[sa sb boff] (:pair dest-ly)
-                                          at (fn [off sc] (or (some (fn [[o v]] (when (= o off) v)) live) {:ty (:imm sc) :v 'undef}))
+                                          ;; queue 600c: OperandRefBuilder::insert_field's transmute_scalar, a field's bool (i1) into
+                                          ;; a pair's scalar that is not one (`Result<u8, E>`'s payload, E a two-variant enum):
+                                          ;; from_immediate's zext to i8
+                                          widen (fn [v sc] (cond
+                                                             (and (= "i1" (:ty v)) (not= "i1" (:imm sc)))
+                                                             (cond (= 'true (:v v)) {:ty (:imm sc) :v 1}
+                                                                   (= 'false (:v v)) {:ty (:imm sc) :v 0}
+                                                                   :else (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 (:v v) (symbol (:imm sc))))) {:ty (:imm sc) :v z}))
+                                                             ;; queue 600e (slice 17e): an integer field into a pair's pointer scalar
+                                                             ;; (`Result<usize, io::Error>`'s Ok, the error's repr a pointer):
+                                                             ;; transmute_scalar's inttoptr (a value, not a constant)
+                                                             (and (= "i64" (:ty v)) (= "ptr" (:imm sc)) (symbol? (:v v)))
+                                                             (let [z (fresh!)] (emit! bb (list '= z (list 'inttoptr 'i64 (:v v) 'ptr))) {:ty "ptr" :v z})
+                                                             :else v))
+                                          at (fn [off sc] (if-let [v (some (fn [[o v]] (when (= o off) v)) live)] (widen v sc) {:ty (:imm sc) :v 'undef}))
                                           whole (some (fn [[_ v]] (when (:pair v) v)) live)]
-                                      ;; a field that is itself the whole pair (Option<&str>'s Some)
-                                      (or whole {:pair [(at 0 sa) (at boff sb)]}))
+                                      ;; a field that is itself the whole pair (Option<&str>'s Some); queue 600c (slice 28c): its
+                                      ;; halves widened to the destination's scalars too (Option<Option<u8>>'s Some of an
+                                      ;; Option<u8> whose tag is a bool: the i1 zext to the niche's i8, get_or_insert_with's
+                                      ;; `mem::replace(self, Some(f()))`)
+                                      (if whole
+                                        {:pair [(widen (first (:pair whole)) sa) (widen (second (:pair whole)) sb)]}
+                                        {:pair [(at 0 sa) (at boff sb)]}))
                               (unsupported "aggregate into an SSA local"))))
         set-discr! (fn [bb pl v]
                      (when-let [[tf imm] (tag-value (:ly pl) v)]
@@ -1378,10 +1579,11 @@
                              off (nth (:offsets (:ly pl)) tf)
                              tl {:kind :scalar :scalar tag :size (:size tag) :align (:size tag)}]
                          (store-val! bb {:ptr (gep! bb (:ptr pl) off) :align (restrict-align (:align pl) off) :ly tl} imm))))
-        aggregate-into! (fn [bb pl ops variant]
+        aggregate-into! (fn [bb pl ops variant & [prefix?]]
                           (let [ly (:ly pl)
                                 vr (:variants ly)
-                                offs (if (= :multiple (:kind vr)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
+                                ;; (queue 600 H6: a coroutine's upvars are its layout's prefix fields, not its variant's)
+                                offs (if (and (= :multiple (:kind vr)) (not prefix?)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
                             (if (:array ly)
                               (let [el (layout lt (second (ty-struct (:ty ly))))]
                                 (doseq [[i o] (map-indexed vector ops)]
@@ -1486,8 +1688,12 @@
                                        ;; RF13: a field of an SSA local (the analysis lets field projections stay SSA): its operand
                                        (and (not (contains? mem l)) (every? #(= "field" (proj-kind %)) (place-projs p)))
                                        (get-discr! bb (operand! bb (list 'copy p)) ply dsc)
+                                       ;; queue 600c (slice 22c): rvalue.rs' Discriminant takes codegen_consume's operand, so a
+                                       ;; scalar or pair in memory is loaded whole first, a Variants::Single one's load unused
+                                       ;; (ControlFlow<NeverShortCircuitResidual, char>::branch's `load i32` of self)
                                        :else
-                                       (get-discr! bb (place-of! bb p) ply dsc)))
+                                       (let [pl (place-of! bb p)]
+                                         (get-discr! bb (if (#{:scalar :pair} (:kind ply)) (load-place! bb pl) pl) ply dsc))))
                     ("use" "use-noretag") (operand! bb (second r))
                     "binop" (let [[_ op a b] r sc (scalar-of-op a)]
                               (cond
@@ -1540,6 +1746,21 @@
                                    (when-not (get-in @gl [:decls sy]) (declare! gl sy 'void []))
                                    {:ty "ptr" :v sy})
                                  (unsupported "reified function without a symbol"))
+                               ;; queue 600 H6: trait upcasting (unsized_info between trait objects of different principals): the
+                               ;; front's supertrait_vtable_slot, :same the old metadata, else the target's vtable loaded from that
+                               ;; slot of the source's (VirtualIndex::get_usize's load at slot x 8)
+                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (some #{:upcast} r))
+                               (let [v (operand! bb o)
+                                     slot (second (drop-while #(not= :upcast %) r))
+                                     [dp vp] (or (:pair v) (unsupported "an upcast of an operand that is not a pair"))]
+                                 (if (= :same slot)
+                                   v
+                                   (let [g (fresh!) nv (fresh!)]
+                                     (if (zero? (long slot))
+                                       (emit! bb (list '= nv (list 'load 'ptr ['ptr (:v vp)] :align 8)))
+                                       (do (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v vp)] ['i64 (* 8 (long slot))])))
+                                           (emit! bb (list '= nv (list 'load 'ptr ['ptr g] :align 8)))))
+                                     {:pair [dp {:ty "ptr" :v nv}]})))
                                ;; RF13: a trait object to the same trait object (a coercion of its lifetime: rustc's unsize_ptr
                                ;; keeps the old metadata when the principal is the same); RIND5: also when only auto traits are
                                ;; dropped (`&dyn Any + Send` to `&dyn Any`: the principal's vtable serves both)
@@ -1561,7 +1782,8 @@
                                (and (.startsWith ^String kind "PointerCoercion(Unsize") (unsize-array-len (ty-of o) t))
                                (let [v (operand! bb o) n (unsize-array-len (ty-of o) t)]
                                  {:pair [v {:ty "i64" :v n}]})
-                               (= kind "PtrToPtr")
+                               ;; (queue 600g: FnPtrToPtr as PtrToPtr, codegen_rvalue_operand's pointer casts: a scalar `ptr` kept)
+                               (#{"PtrToPtr" "FnPtrToPtr"} kind)
                                (let [fl (layout lt (ty-of o)) tl (layout lt t) v (operand! bb o)]
                                  (cond (and (= :scalar (:kind fl)) (= :scalar (:kind tl))) v
                                        (and (= :pair (:kind fl)) (= :pair (:kind tl))) v
@@ -1577,6 +1799,13 @@
                                        ;; RF13: a memory value read as a scalar or a pair of the target type (OperandValue::Ref loaded)
                                        (and (= :memory (:kind fl)) (#{:scalar :pair} (:kind tl)) (= (:size fl) (:size tl)) (:ref v))
                                        (load-place! bb (assoc (:ref v) :ly tl))
+                                       ;; queue 600e (slice 21e): a vector immediate as a scalar of its size (codegen_transmute's bitcast)
+                                       (and (:vec v) (= :scalar (:kind tl)) (= (:size fl) (:size tl)))
+                                       (let [r (fresh!)] (emit! bb (list '= r (list 'bitcast (:vec v) (:v v) (symbol (:imm (:scalar tl)))))) {:ty (:imm (:scalar tl)) :v r})
+                                       (and (:vec v) (vec-ty tl) (= (:size fl) (:size tl)))
+                                       (let [tt (vec-ty tl)]
+                                         (if (= tt (:vec v)) {:vec tt :v (:v v)}
+                                             (let [r (fresh!)] (emit! bb (list '= r (list 'bitcast (:vec v) (:v v) tt))) {:vec tt :v r})))
                                        ;; RFP58 (a): between two memory layouts of one size (a SIMD vector's types, `__m128i` and
                                        ;; `Simd<i8, 16>`): the same bytes, copied where the value is stored
                                        (and (= :memory (:kind fl)) (= :memory (:kind tl)) (= (:size fl) (:size tl)) (:ref v))
@@ -1598,21 +1827,24 @@
                                ;; rustc_codegen_ssa's codegen_rvalue_operand: PointerExposeProvenance is ptrtoint of the (thin) address,
                                ;; PointerWithExposedProvenance inttoptr (a constant folded as LLVM's builder folds it)
                                (= kind "PointerExposeProvenance")
-                               (let [tl (layout lt t) v (operand! bb o) a (if (:pair v) (first (:pair v)) v) r (fresh!)]
-                                 (emit! bb (list '= r (list 'ptrtoint 'ptr (:v a) (symbol (:imm (:scalar tl))))))
-                                 {:ty (:imm (:scalar tl)) :v r})
+                               ;; (queue 600g, slice 21g: of a constant address, a global or a constant expression, the constant
+                               ;; expression the IRBuilder's ConstantFolder gives, `null` 0: stack_overflow::imp::init's
+                               ;; `signal_handler as .. as sighandler_t` stored as `i64 ptrtoint (ptr @signal_handler to i64)`)
+                               (let [tl (layout lt t) v (operand! bb o) a (if (:pair v) (first (:pair v)) v) it (symbol (:imm (:scalar tl)))]
+                                 (cond (= 'null (:v a)) {:ty (:imm (:scalar tl)) :v 0}
+                                       (and (const-operand? (:v a)) (not (number? (:v a))) (not (contains? #{'true 'false 'poison 'undef 'zeroinitializer} (:v a))))
+                                       {:ty (:imm (:scalar tl)) :v (list 'ptrtoint 'ptr (:v a) it)}
+                                       :else (let [r (fresh!)] (emit! bb (list '= r (list 'ptrtoint 'ptr (:v a) it))) {:ty (:imm (:scalar tl)) :v r})))
                                (= kind "PointerWithExposedProvenance")
                                (let [fl (layout lt (ty-of o)) v (operand! bb o)]
                                  (if (number? (:v v))
                                    {:ty "ptr" :v (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr)}
                                    (let [r (fresh!)] (emit! bb (list '= r (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr))) {:ty "ptr" :v r})))
                                :else (unsupported (str "cast " kind))))
-                    "rawptr" (let [p (nth r 2) projs (place-projs p)]
-                               (if (and (= 1 (count projs)) (= "deref" (proj-kind (first projs))))
-                                 ;; the address of `*p` is p (a fat pointer stays a pair)
-                                 (operand! bb (list 'copy (list 'place (place-local p))))
-                                 (let [pl (place-of! bb p)] {:ty "ptr" :v (:ptr pl)})))
-                    "ref" (let [p (nth r 2) projs (place-projs p)]
+                    ;; (the address of `*p` is p, a fat pointer staying a pair; queue 600e: a raw pointer to an unsized place keeps
+                    ;; its metadata as a reference does: `&raw const (*_1).0` of a Slice, the len_of_slice_or_array of
+                    ;; try_check_public_boundary's `self.inner[index]`, PtrMetadata of it)
+                    ("ref" "rawptr") (let [p (nth r 2) projs (place-projs p)]
                             (if (and (= 1 (count projs)) (= "deref" (proj-kind (first projs))))
                               (operand! bb (list 'copy (list 'place (place-local p))))
                               (if (let [pt (place-type body p) e (get lt (second pt)) abi (:abi e)]
@@ -1623,6 +1855,23 @@
                                     (or (#{"slice" "str"} (ty-kind pt))
                                         (and (= "adt" (ty-kind pt)) (seq? abi) (= "memory" (name (first abi))) (false? (second abi)))))
                                 ;; a reference to the unsized tail field of a struct behind a fat pointer: the field's address, the same metadata
+                                (if (and (= 2 (count projs)) (= "subslice" (proj-kind (second projs))) (nth (second projs) 3 nil)
+                                         (= "slice" (ty-kind (pointee-type (:ty (nth locs (place-local p)))))))
+                                  ;; queue 600e: `&(*_l)[from:-to]`, a slice's subslice from the end (object's Note::name, `[name @ .., 0]`):
+                                  ;; the pointer consumed once (both halves), project_subslice's gep by `from` (IRBuilder folds it only
+                                  ;; for a constant pointer), the length less from + to
+                                  (let [[_ from to] (second projs)
+                                        v (operand! bb (list 'copy (list 'place (place-local p))))
+                                        [pv meta] (:pair v)
+                                        elt (pointee-type (pointee-type (:ty (nth locs (place-local p)))))
+                                        ptr (:v pv)
+                                        r (if (and (zero? (long from)) (or (and (symbol? ptr) (= "g" (namespace ptr))) (seq? ptr)))
+                                            ptr
+                                            (let [r (fresh!)] (emit! bb (list '= r (list 'getelementptr :inbounds :nuw (backend-type lt gl elt) ['ptr ptr] ['i64 from]))) r))
+                                        meta (cond (zero? (+ (long from) (long to))) meta
+                                                   (number? (:v meta)) (assoc meta :v (- (:v meta) from to))
+                                                   :else (let [x (fresh!)] (emit! bb (list '= x (list 'sub 'i64 (:v meta) (+ (long from) (long to))))) {:ty "i64" :v x}))]
+                                    {:pair [{:ty "ptr" :v r} meta]})
                                 (let [meta (second (:pair (operand! bb (list 'copy (list 'place (place-local p))))))
                                       pl (place-of! bb p)
                                       ;; a slice's subslice: its length the base's less from + to (bx.sub, folded for constants and 0)
@@ -1632,21 +1881,38 @@
                                                    (number? (:v meta)) (assoc meta :v (- (:v meta) from to))
                                                    :else (let [r (fresh!)] (emit! bb (list '= r (list 'sub 'i64 (:v meta) (+ from to)))) {:ty "i64" :v r}))
                                              meta)]
-                                  {:pair [{:ty "ptr" :v (:ptr pl)} meta]})
+                                  {:pair [{:ty "ptr" :v (:ptr pl)} meta]}))
                                 (let [pl (place-of! bb p)] {:ty "ptr" :v (:ptr pl)}))))
                     ;; RF16: a thread-local static's address (codegen_rvalue_operand's ThreadLocalRef: llvm.threadlocal.address of
                     ;; the static, declared `external thread_local` as rustc's codegen unit declares another crate's), its symbol the
                     ;; module's (build-run's, from mono)
                     "tlsref" (let [sym (or (nth r 3 nil) (unsupported "a thread-local static without its symbol"))
                                    sy (symbol "g" sym) nm (symbol "g" "llvm.threadlocal.address.p0") res (fresh!)]
-                               (if-let [{bs :bytes al :align} (nth r 4 nil)]
+                               (if-let [{bs :bytes al :align rs :relocs} (nth r 4 nil)]
                                  ;; queue 542: the program's own thread-local (thread_local!'s `__RUST_STD_INTERNAL_VAL`), its
                                  ;; initializer evaluated by build-run: defined in the unit, internal, as rustc's codegen_static
-                                 (let [n (count bs)]
+                                 ;; (queue 600 H5: with its pointers, each to a nested value's internal constant, const_alloc_to_llvm's
+                                 ;; packed struct of the bytes between them: `static A: &u8 = &42`)
+                                 (let [bytes-tv (fn [bs] (let [n (count bs)]
+                                                           [(list 'array n 'i8)
+                                                            (if (every? zero? bs) 'zeroinitializer (list 'c-string (apply str (map #(char (bit-and (long %) 255)) bs))))]))
+                                       init-tv (fn init-tv [bs rs]
+                                                 (let [n (count bs) bs (vec bs)]
+                                                   (if (empty? rs)
+                                                     (bytes-tv bs)
+                                                     (let [segs (loop [pos 0 rs (sort-by first rs) out []]
+                                                                  (cond (and (empty? rs) (= pos n)) out
+                                                                        (empty? rs) (conj out (bytes-tv (subvec bs pos n)))
+                                                                        :else (let [[off t] (first rs)
+                                                                                    [tt tv] (init-tv (:bytes t) (:relocs t))
+                                                                                    ns (symbol "g" (str sym ".init." (count (:statics @gl))))]
+                                                                                (vswap! gl assoc-in [:statics ns] (list 'llvm/global ns tt tv :linkage :internal :constant true :align (or (:align t) 1)))
+                                                                                (recur (+ off 8) (rest rs)
+                                                                                       (cond-> out (> off pos) (conj (bytes-tv (subvec bs pos off))) true (conj ['ptr ns]))))))]
+                                                       (if (= 1 (count segs)) (first segs) [(apply list 'packed (map first segs)) (apply list 'packed segs)])))))
+                                       [tt tv] (init-tv bs rs)]
                                    (vswap! gl assoc-in [:statics sy]
-                                           (list 'llvm/global sy (list 'array n 'i8)
-                                                 (if (every? zero? bs) 'zeroinitializer (list 'c-string (apply str (map #(char (bit-and (long %) 255)) bs))))
-                                                 :linkage :internal :thread-local true :align (or al 1))))
+                                           (list 'llvm/global sy tt tv :linkage :internal :thread-local true :align (or al 1))))
                                  (when-not (get-in @gl [:statics sy])
                                    (vswap! gl assoc-in [:statics sy] (list 'llvm/global sy (list 'array 0 'i8) :linkage :external :thread-local true :align 1))))
                                (declare! gl nm 'ptr [['ptr]])
@@ -1674,13 +1940,40 @@
                                     (= "aggregate" (name (first r)))
                                     (let [ops (nth r 2)
                                           kind (second r)
-                                          variant (if (= "adt" (name (first kind))) (nth kind 5) 0)]
-                                      (if ssa-dest
+                                          variant (if (= "adt" (name (first kind))) (nth kind 5) 0)
+                                          vr (:variants dly)]
+                                      (cond
+                                        ;; queue 600e: a zero-sized aggregate of an uninhabited variant (Result<Infallible, !>::Err,
+                                        ;; ControlFlow::Break of one: Result<T, !>::branch's Err arm): its operands, then
+                                        ;; codegen_tag_value's UninhabitedVariantError (codegen_set_discr's in memory), bx.abort()
+                                        ;; (an SSA scalar or pair: then the poison value, Result<&T, !>::Err's `ret ptr poison`)
+                                        (and (or (zst? dly) (and ssa-dest (#{:scalar :pair} (:kind dly))))
+                                             (case (:kind vr)
+                                               :empty true
+                                               :single (or (:uninhabited dly) (not= (long variant) (long (:index vr))))
+                                               :multiple (boolean (:uninhabited (nth (:vs vr) variant)))
+                                               false))
+                                        (do (doseq [o ops] (operand! bb o))
+                                            (declare! gl (symbol "g" "llvm.trap") 'void [])
+                                            (emit! bb (list 'call 'void (symbol "g" "llvm.trap") []))
+                                            (case (:kind dly)
+                                              :scalar (assign! bb p {:ty (:imm (:scalar dly)) :v 'poison})
+                                              :pair (let [[sa sb] (:pair dly)] (assign! bb p {:pair [{:ty (:imm sa) :v 'poison} {:ty (:imm sb) :v 'poison}]}))
+                                              nil))
+                                        ssa-dest
                                         (when-let [v (aggregate-value bb dly ops variant)] (assign! bb p v))
+                                        :else
                                         (when-not (zst? dly)
                                           (let [pl (place-of! bb p)]
                                             (when-not (const-aggregate! bb pl kind ops variant)
-                                              (aggregate-into! bb pl ops variant))))))
+                                              (aggregate-into! bb pl ops variant (= "coroutine" (name (first kind)))))
+                                            ;; queue 600e (slice 17e): in memory, a variant a Variants::Single layout lacks (its
+                                            ;; fields uninhabited: ControlFlow::Break of Result<Infallible, !>, Result<T, !>::branch's
+                                            ;; Err arm into its sret): codegen_set_discr's UninhabitedVariantError after the fields,
+                                            ;; bx.abort()
+                                            (when (and (= :single (:kind vr)) (or (:uninhabited dly) (not= (long variant) (long (:index vr)))))
+                                              (declare! gl (symbol "g" "llvm.trap") 'void [])
+                                              (emit! bb (list 'call 'void (symbol "g" "llvm.trap") [])))))))
                                     ;; a transmute of a scalar or a pair into a memory place: stored with the place's alignment
                                     (and (= "cast" (name (first r))) (#{"Transmute" "BoxDerefTransmute"} (second r)) (not ssa-dest) (= :memory (:kind dly))
                                          (#{:scalar :pair} (:kind (layout lt (ty-of (nth r 2))))))
@@ -1694,16 +1987,29 @@
                                          (= :memory (:kind (layout lt (ty-of (nth r 2))))) (= (:size dly) (:size (layout lt (ty-of (nth r 2))))))
                                     (let [pl (place-of! bb p)
                                           v (operand! bb (nth r 2))]
-                                      (memcpy! bb pl (or (:ref v) (unsupported "transmute of a memory value not in a place")) (:size dly)))
+                                      (if (:vec v)
+                                        (emit! bb (list 'store [(:vec v) (:v v)] ['ptr (:ptr pl)] :align (:align pl)))
+                                        (memcpy! bb pl (or (:ref v) (unsupported "transmute of a memory value not in a place")) (:size dly))))
                                     ;; [x; N] (rvalue.rs' Rvalue::Repeat): a memset when the element is an integer constant whose bytes are
                                     ;; all one byte, or a byte (i8, a bool) value; else builder.rs' write_operand_repeatedly, the loop
                                     ;; repeat_loop_header / repeat_loop_body / repeat_loop_next storing the element at each index, the MIR
                                     ;; block's later code continued in repeat_loop_next
                                     (= "repeat" (name (first r)))
-                                    (let [n (Long/parseLong (str (nth r 2)))]
+                                    (let [c (str (nth r 2))
+                                          ;; (queue 600c: a count MIR prints unevaluated, a path to a constant, `[x; flt2dec::MAX_SIG_DIGITS]`
+                                          ;; in fmt::float: the destination array's length, its size over its element's)
+                                          n (if (re-matches #"[0-9]+" c)
+                                              (Long/parseLong c)
+                                              (let [es (:size (layout lt (second (ty-struct (place-type body p)))))]
+                                                (if (and (integer? es) (pos? es) (integer? (:size dly)))
+                                                  (quot (:size dly) es)
+                                                  (unsupported (str "repeat count " c)))))]
                                       (when-not (or (zst? dly) (zero? n))
                                         (let [pl (place-of! bb p)
-                                              v (operand! bb (second r))
+                                              ;; queue 600c (slice 22c): a constant element whose every byte is uninitialized
+                                              ;; (all_bytes_uninit): one memset of undef over the destination, no operand
+                                              uninit-const? (let [o (second r)] (and (= "const" (name (first o))) (= '(undef) (nth o 3 nil))))
+                                              v (if uninit-const? {:ty "i8" :v 'undef} (operand! bb (second r)))
                                               _ (when-not v (unsupported "repeat of a zero-sized element"))
                                               same-byte (fn [x bits]
                                                           (when (and (integer? x) (pos? bits) (zero? (mod bits 8)))
@@ -1714,6 +2020,7 @@
                                               fill (cond (and (string? (:ty v)) (= 'true (:v v))) 1
                                                          (and (string? (:ty v)) (= 'false (:v v))) 0
                                                          (= "i1" (:ty v)) (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 (:v v) 'i8))) z)
+                                                         uninit-const? 'undef
                                                          (= "i8" (:ty v)) (if (integer? (:v v)) (long (mod (bigint (:v v)) 256)) (:v v))
                                                          (and (string? (:ty v)) (re-matches #"i\d+" (:ty v)))
                                                          (same-byte (:v v) (Long/parseLong (subs (:ty v) 1)))
@@ -1764,9 +2071,18 @@
                      (try (statement-inner! bb s)
                           (catch Throwable e (throw (ex-info (str (.getMessage e) " in " (subs (pr-str (stmt-of s)) 0 (min 300 (count (pr-str (stmt-of s)))))) (ex-data e) e)))))
         ret-value! (fn [bb]
+                     (if c-ret
+                       (let [r (fresh!)]
+                         (emit! bb (list '= r (list 'load c-ret ['ptr (get-in @st [:allocas 0])] :align (:align (first lay)))))
+                         (emit! bb (list 'ret c-ret r)))
                      (let [ly (first lay)
                            v (if (indirect? ly) nil (if (contains? mem 0) (load-place! bb {:ptr (get-in @st [:allocas 0]) :align (:align ly) :ly ly}) (get-in @st [:vals 0])))]
-                       (case (if (indirect? ly) :indirect (:kind ly))
+                       (case (cond (:uninhabited ly) :uninhabited (indirect? ly) :indirect :else (:kind ly))
+                         ;; queue 600e: an uninhabited return value never returns (codegen_return_terminator: bx.abort(),
+                         ;; unreachable; __rust_end_short_backtrace::<_, !>'s `result`)
+                         :uninhabited (do (declare! gl (symbol "g" "llvm.trap") 'void [])
+                                          (emit! bb (list 'call 'void (symbol "g" "llvm.trap") []))
+                                          (emit! bb '(unreachable)))
                          :indirect (emit! bb '(ret void))
                          :zst (emit! bb '(ret void))
                          ;; a return place never assigned a value (a union built from its zero-sized field: MaybeUninit::uninit):
@@ -1774,6 +2090,13 @@
                          :scalar (if (:ty v) (emit! bb (list 'ret (symbol (:ty v)) (:v v))) (emit! bb (list 'ret (symbol (:imm (:scalar ly))) 'undef)))
                          :pair (let [ty (llvm-type ly)
                                      [a b] (:pair v)
+                                     ;; (queue 600c: a bool immediate (i1) into an i8 element, from_immediate's zext: ControlFlow's
+                                     ;; 0..=1 tag in from_residual's `{i8, i8}`)
+                                     widen (fn [x et] (if (and (= "i1" (:ty x)) (= 'i8 et) (not (const-operand? (:v x))))
+                                                        (let [r (fresh!)] (emit! bb (list '= r (list 'zext 'i1 (:v x) 'i8))) {:ty "i8" :v r})
+                                                        x))
+                                     a (if (and (seq? ty) (= 'struct (first ty))) (widen a (nth ty 1 nil)) a)
+                                     b (if (and (seq? ty) (= 'struct (first ty))) (widen b (nth ty 2 nil)) b)
                                      ;; immediate_or_packed_pair's two insert_value through LLVM's IRBuilder, whose ConstantFolder
                                      ;; folds an insertvalue of constants into a constant struct (`{i64 1, i64 poison}`, a whole
                                      ;; constant pair returned as `ret {ptr, i64} {ptr @alloc, i64 17}`)
@@ -1789,7 +2112,7 @@
                                    (let [pl (:ref v) ci (cast-int ly) r (fresh!)]
                                      (emit! bb (list '= r (list 'load ci ['ptr (:ptr pl)] :align (:align pl))))
                                      (emit! bb (list 'ret ci r))))
-                         (unsupported "return of an aggregate"))))
+                         (unsupported "return of an aggregate")))))
         arg-forms (fn [bb o]
                     (let [v (operand! bb o) l (layout lt (ty-of o))]
                       (case (:kind l)
@@ -1806,14 +2129,27 @@
                                                 (map vector (:pair v) (take 2 (:pair l)))))
                         :memory (if (indirect? l)
                                   ;; passed by pointer: a move hands the place over, a copy goes through a temporary of its own
+                                  ;; (queue 600e, slice 21e: an immediate, a SIMD vector, stored into a scratch of its layout:
+                                  ;; codegen_argument's Immediate under PassMode::Indirect)
                                   (let [pl (:ref v)]
-                                    (if (= "copy" (name (first o)))
+                                    (cond
+                                      (:vec v)
+                                      (let [tmp (scratch! (:size l) (:align l))]
+                                        (emit! bb (list 'store [(:vec v) (:v v)] ['ptr tmp] :align (:align l)))
+                                        [['ptr (list :align (:align l)) tmp]])
+                                      (= "copy" (name (first o)))
                                       (let [tmp (scratch! (:size l) (:align l))]
                                         (memcpy! bb {:ptr tmp :align (:align l)} pl (:size l))
                                         [['ptr (list :align (:align l)) tmp]])
-                                      [['ptr (list :align (:align l)) (:ptr pl)]]))
-                                  (let [pl (:ref v) ci (cast-int l) r (fresh!)]
-                                    (emit! bb (list '= r (list 'load ci ['ptr (:ptr pl)] :align (:align pl))))
+                                      :else [['ptr (list :align (:align l)) (:ptr pl)]]))
+                                  ;; queue 600c: PassMode::Cast's spill and reload (codegen_argument): a scratch of the cast
+                                  ;; integer's size and alignment, the value copied into it, loaded from it as the integer
+                                  ;; (from_le_bytes' and repeat_u8's `[u8; N]`)
+                                  (let [pl (:ref v) ci (cast-int l) r (fresh!)
+                                        csz (let [n (:size l)] (cond (<= n 1) 1 (<= n 2) 2 (<= n 4) 4 :else 8))
+                                        sc (scratch! csz csz)]
+                                    (memcpy! bb {:ptr sc :align csz} pl (:size l))
+                                    (emit! bb (list '= r (list 'load ci ['ptr sc] :align csz)))
                                     [[ci r]]))
                         (unsupported "aggregate as an argument"))))
         ;; --- unwinding: landing pads, the personality slot, the terminate and unreachable blocks
@@ -1892,7 +2228,10 @@
                         "return" (ret-value! bb)
                         "unreachable" (emit! bb '(unreachable))
                         "assert" (let [[_ c expected msg target unwind loc scope] t v (operand! bb c)]
-                                   (if (and (boolean? (:v v)) (= (:v v) expected))
+                                   (if (or (and (boolean? (:v v)) (= (:v v) expected))
+                                           (and (not *overflow-checks*)
+                                                (or (= "overflow-neg" (name (first msg)))
+                                                    (and (= "overflow" (name (first msg))) (#{"Add" "Sub" "Mul" "Shl" "Shr"} (str (nth msg 1)))))))
                                      (br-or-merge bb t target)
                                      (let [lltarget (llbb! target)
                                            pb (new-block! "panic")
@@ -1907,6 +2246,8 @@
                                                         "misaligned" "panic_misaligned_pointer_dereference"
                                                         "null-deref" "panic_null_pointer_dereference"
                                                         "null-ref" "panic_null_reference_constructed"
+                                                        ;; queue 600 coroutines: ResumedAfterPanic and ResumedAfterReturn of a coroutine
+                                                        "resumed" (if (= "panic" (nth msg 1)) "panic_const_coroutine_resumed_panic" "panic_const_coroutine_resumed")
                                                         (unsupported (str "assert message " mk)))
                                            callee (symbol "g" (or (get-in @gl [:langs panic-name])
                                                                   (case mk "bounds-check" "panicking.panic_bounds_check" "misaligned" "panicking.panic_misaligned_pointer_dereference" (str "panicking.panic_const." panic-name))))
@@ -1934,7 +2275,14 @@
                                    (emit! bb (list '= i0 (list 'insertvalue [ty 'poison] ['ptr a] 0)))
                                    (emit! bb (list '= i1 (list 'insertvalue [ty i0] ['i32 c] 1)))
                                    (emit! bb (list 'resume ty i1)))
-                        "terminate" (emit! bb (list 'br (terminate-block! (second t))))
+                        ;; queue 600e: an UnwindTerminate terminator calls its panic entry in its own block
+                        ;; (codegen_terminate_terminator, the call's unwind Unreachable), no branch to a landing pad's
+                        ;; terminate block (a cleanup's `terminate` after do_catch's pad: `call panic_cannot_unwind`)
+                        "terminate" (let [callee (symbol "g" (let [k (if (= (second t) "cleanup") "panic_in_cleanup" "panic_cannot_unwind")]
+                                                               (or (get-in @gl [:langs k]) (str "panicking." k))))]
+                                      (declare! gl callee 'void [])
+                                      (emit! bb (list 'call 'void callee []))
+                                      (emit! bb '(unreachable)))
                         "drop" (let [[_ p target unwind _ _ glue] t
                                      ;; C1 (the drop glue's first bug): a trait object's drop is virtual (rustc_codegen_ssa's
                                      ;; codegen_drop_terminator, ty::Dynamic: the vtable's drop_in_place slot, VirtualIndex 0's
@@ -1952,8 +2300,11 @@
                                    fat
                                    (let [[dv vv] fat g (fresh!) f (fresh!) c (fresh!)
                                          nn (new-block! "is_not_null")
-                                         unw (unwind-block! b unwind)
-                                         tl (if unw (llbb-wc! b target) (llbb! target))]
+                                         ;; (queue 600c, slice 19c: the target's block made before the unwind's, as
+                                         ;; codegen_drop_terminator's cond_br takes llbb_with_cleanup(target) before do_call's
+                                         ;; unwind: Box<dyn Error>'s drop glue, its return block before the cleanup's)
+                                         tl (llbb-wc! b target)
+                                         unw (unwind-block! b unwind)]
                                      (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr vv] ['i64 0])))
                                      (emit! bb (list '= f (list 'load 'ptr ['ptr g] :align 8)))
                                      (emit! bb (list '= c (list 'icmp :ne 'ptr f 'null)))
@@ -1969,6 +2320,11 @@
                                    (let [pl (place-of! bb p)
                                          callee (symbol "g" (:symbol (second glue)))
                                          argv [(vec (concat ['ptr] (when (> (:align (:ly pl)) 1) [(list :align (:align (:ly pl)))]) [(:ptr pl)]))]
+                                         ;; queue 600e: an unsized place's drop passes its metadata too (codegen_drop_terminator's
+                                         ;; `[llval, llextra]`): Box<[T]>'s drop glue calls drop_glue::<[T]> with the slice's length
+                                         argv (if (and (= 1 (count projs)) (:len pl) (#{"slice" "str"} (ty-kind (:ty pl))))
+                                                (conj argv ['i64 (:len pl)])
+                                                argv)
                                          unw (unwind-block! b unwind)]
                                      (if unw
                                        (let [ret-bb (llbb-wc! b target)]
@@ -1980,10 +2336,12 @@
                                        dv (operand! bb d) sc (scalar-of-op d)
                                        key (fn [v] (as-num (sext-const (:bits sc) v)))
                                        empty-unreachable (fn [b] (let [blk (nth blocks b)] (and (empty? (:stmts blk)) (= "unreachable" (name (first (:term blk)))))))
-                                       cmpbr (fn [v lt* lf]
-                                               (let [c (fresh!)]
-                                                 (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v))))
-                                                 (emit! bb (list 'br 'i1 c lt* lf))))]
+                                       ;; queue 600e: the builder's ConstantFolder, an icmp of a poison discriminant (codegen_get_discr's
+                                       ;; of an uninhabited enum) poison (Result<T, F>::from_residual at F = !: `br i1 poison`)
+                                       eq! (fn [v] (if (= 'poison (:v dv))
+                                                     'poison
+                                                     (let [c (fresh!)] (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v)))) c)))
+                                       cmpbr (fn [v lt* lf] (emit! bb (list 'br 'i1 (eq! v) lt* lf)))]
                                    (cond
                                      (or (number? (:v dv)) (boolean? (:v dv)))
                                      (let [dvv (cond (true? (:v dv)) 1 (false? (:v dv)) 0 :else (let [x (bigint (:v dv))] (if (neg? x) (+ x (.pow (java.math.BigInteger/valueOf 2) (:bits sc))) x)))
@@ -2008,9 +2366,7 @@
                                      (and (= 2 (count vals)) (empty-unreachable other))
                                      (let [[v1 t1] (first vals) [_ t2] (second vals)
                                            l1 (llbb! t1) l2 (llbb! t2)]
-                                       (let [c (fresh!)]
-                                         (emit! bb (list '= c (list 'icmp :eq (symbol (:ty dv)) (:v dv) (key v1))))
-                                         (emit! bb (list 'br 'i1 c l1 l2))))
+                                       (emit! bb (list 'br 'i1 (eq! v1) l1 l2)))
                                      :else
                                      (let [ld (llbb! other)
                                            cases (mapv (fn [[v target]] [(symbol (:ty dv)) (key v) (llbb! target)]) vals)]
@@ -2026,7 +2382,7 @@
                                                 lst (last args)
                                                 lt0 (when (seq args) (ty-of lst))
                                                 fields (when (and (seq? lt0) (seq? (nth lt0 2 nil)) (= "tuple" (name (first (nth lt0 2))))) (rest (nth lt0 2)))]
-                                            (if (and (seq? tt) (string? (second tt)) (re-find #"extern \"rust-call\"" (second tt))
+                                            (if (and (seq? tt) (string? (second tt)) (re-find #"^(for<[^>]*> )?(unsafe )?extern \"rust-call\" fn" (second tt))
                                                      fields (#{"copy" "move"} (name (first lst))))
                                               (let [p (second lst)]
                                                 (vec (concat (butlast args)
@@ -2035,7 +2391,10 @@
                                      ci0 (when (and (seq? callee-info0) (map? (second callee-info0))) (second callee-info0))
                                      ;; the intrinsics rustc's LLVM backend leaves to their fallback bodies are calls of that instance
                                      fb (when (and (= "intrinsic" (:kind ci0)) (#{"rotate_left" "rotate_right" "type_id_eq"} (:intrinsic ci0)))
-                                          (fallback-symbol @gl (:intrinsic ci0) (ty-of (first args))))
+                                          (or (fallback-symbol @gl (:intrinsic ci0) (ty-of (first args)))
+                                              ;; (queue 600g, slice 37g: else, in lib-unit's units, the instance's symbol mono's
+                                              ;; callee fact carries: its L2 builds the instance, a program's module may not)
+                                              (when *fallback-fact-symbol* (not-empty (:symbol ci0)))))
                                      callee-info (if fb (list 'callee (assoc ci0 :kind "item" :symbol fb)) callee-info0)
                                      ci (when (and (seq? callee-info) (map? (second callee-info))) (second callee-info))
                                      intrinsic (when (= "intrinsic" (:kind ci)) (:intrinsic ci))]
@@ -2055,14 +2414,16 @@
                                       "simd_shuffle")
                                      (let [vty (fn [l] (let [v (or (:vector l) (unsupported (str intrinsic " of a non-vector")))]
                                                          (list 'vector (:n v) (symbol (:imm (:elem v))))))
-                                           load-vec (fn [o] (let [l (layout lt (ty-of o)) v (operand! bb o)
-                                                                  pl (or (:ref v) (unsupported (str intrinsic ": a vector not in memory")))
-                                                                  r (fresh!)]
-                                                              (emit! bb (list '= r (list 'load (vty l) ['ptr (:ptr pl)] :align (:align pl))))
-                                                              [l r]))
+                                           load-vec (fn [o] (let [l (layout lt (ty-of o)) v (operand! bb o)]
+                                                              (if (:vec v)
+                                                                [l (:v v)]
+                                                                (let [pl (or (:ref v) (unsupported (str intrinsic ": a vector not in memory")))
+                                                                      r (fresh!)]
+                                                                  (emit! bb (list '= r (list 'load (vty l) ['ptr (:ptr pl)] :align (:align pl))))
+                                                                  [l r]))))
                                            dl (layout lt (place-type body dest))
-                                           store-vec! (fn [r] (let [pl (place-of! bb dest)]
-                                                                (emit! bb (list 'store [(vty dl) r] ['ptr (:ptr pl)] :align (:align pl)))))]
+                                           ;; (queue 600e, slice 21e: into an SSA vector local its value, else stored)
+                                           store-vec! (fn [r] (assign! bb dest {:vec (vty dl) :v r}))]
                                        (case intrinsic
                                          ;; insertelement into poison at 0, then a shufflevector by a zero mask
                                          "simd_splat"
@@ -2158,12 +2519,15 @@
                                                      (store-vec! r))))
                                          ;; RIND5: the reductions (rustc_codegen_llvm's generic_simd_intrinsic, bitwise_red!, minmax_red!,
                                          ;; arith_red!): llvm.vector.reduce.OP over the vector; all and any over the lanes made <N x i1>
+                                         ;; (bitwise_red!'s boolean input: vector_mask_to_bitmask, each lane's most significant bit
+                                         ;; shifted down, lshr by its width less one, then the trunc)
                                          ("simd_reduce_all" "simd_reduce_any")
-                                         (let [[l a] (load-vec (first args)) n (:n (:vector l)) tr (fresh!) r (fresh!)
+                                         (let [[l a] (load-vec (first args)) el (:elem (:vector l)) n (:n (:vector l)) s (fresh!) tr (fresh!) r (fresh!)
                                                op (if (= intrinsic "simd_reduce_all") "and" "or")
                                                iname (symbol "g" (str "llvm.vector.reduce." op ".v" n "i1"))]
                                            (declare! gl iname 'i1 [[(list 'vector n 'i1)]])
-                                           (emit! bb (list '= tr (list 'trunc (vty l) a (list 'vector n 'i1))))
+                                           (emit! bb (list '= s (list 'lshr (vty l) a (list 'splat [(symbol (:imm el)) (dec (:bits el))]))))
+                                           (emit! bb (list '= tr (list 'trunc (vty l) s (list 'vector n 'i1))))
                                            (emit! bb (list '= r (list 'call 'i1 iname [[(list 'vector n 'i1) tr]])))
                                            (assign! bb dest {:ty "i1" :v r}))
                                          ("simd_reduce_and" "simd_reduce_or" "simd_reduce_xor" "simd_reduce_max" "simd_reduce_min" "simd_reduce_add_ordered")
@@ -2294,6 +2658,39 @@
                                                           {:ty "i1" :v r}
                                                           (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 r 'i32))) {:ty "i32" :v z})))
                                        (when target (br-or-merge bb t target)))
+                                     ;; queue 600c: carrying_mul_add (rustc_codegen_llvm's intrinsic.rs): the four operands cast to
+                                     ;; the double width by the type's signedness, `mul`/`add` nuw (nsw when signed), the low half
+                                     ;; and the high half (lshr, trunc) inserted into a pair, its two values extracted again
+                                     ;; (from_immediate_or_packed_pair)
+                                     "carrying_mul_add"
+                                     (let [sc (scalar-of-op (first args)) n (:ibits sc) nt (symbol (:imm sc)) wt (symbol (str "i" (* 2 n)))
+                                           signed (:signed sc)
+                                           wide (fn [o] (let [v (operand! bb o)]
+                                                          (if (number? (:v v))
+                                                            (if signed (:v v) (as-num (.mod (biginteger (:v v)) (.pow (biginteger 2) (int n)))))
+                                                            (let [r (fresh!)] (emit! bb (list '= r (list (if signed 'sext 'zext) nt (:v v) wt))) r))))
+                                           [a b c d] (mapv wide args)
+                                           fl (if signed :nsw :nuw)
+                                           p (fresh!) q (fresh!) w (fresh!) lo (fresh!) h (fresh!) hi (fresh!) pt (list 'struct nt nt)
+                                           i0 (fresh!) i1 (fresh!) x0 (fresh!) x1 (fresh!)]
+                                       (emit! bb (list '= p (list 'mul fl wt a b)))
+                                       (emit! bb (list '= q (list 'add fl wt p c)))
+                                       (emit! bb (list '= w (list 'add fl wt q d)))
+                                       (emit! bb (list '= lo (list 'trunc wt w nt)))
+                                       (emit! bb (list '= h (list 'lshr wt w n)))
+                                       (emit! bb (list '= hi (list 'trunc wt h nt)))
+                                       (emit! bb (list '= i0 (list 'insertvalue [pt 'poison] [nt lo] 0)))
+                                       (emit! bb (list '= i1 (list 'insertvalue [pt i0] [nt hi] 1)))
+                                       (emit! bb (list '= x0 (list 'extractvalue [pt i1] 0)))
+                                       (emit! bb (list '= x1 (list 'extractvalue [pt i1] 1)))
+                                       (assign! bb dest {:pair [{:ty (:imm sc) :v x0} {:ty (:imm sc) :v x1}]})
+                                       (when target (br-or-merge bb t target)))
+                                     ;; queue 600c: disjoint_bitor, `or disjoint`
+                                     "disjoint_bitor"
+                                     (let [sc (scalar-of-op (first args)) x (operand! bb (first args)) y (operand! bb (second args)) r (fresh!)]
+                                       (emit! bb (list '= r (list 'or :disjoint (symbol (:imm sc)) (:v x) (:v y))))
+                                       (assign! bb dest {:ty (:imm sc) :v r})
+                                       (when target (br-or-merge bb t target)))
                                      ;; RF13: exact_div (intrinsic.rs: `sdiv exact` / `udiv exact` by the operands' signedness)
                                      "exact_div"
                                      (let [sc (scalar-of-op (first args)) x (operand! bb (first args)) y (operand! bb (second args)) r (fresh!)]
@@ -2335,37 +2732,33 @@
                                        (emit! bb (list '= r (list 'getelementptr (backend-type lt gl (second (ty-struct (ty-of (first args))))) ['ptr (:v pv)] [(symbol (:ty nv)) (:v nv)])))
                                        (assign! bb dest {:ty "ptr" :v r})
                                        (when target (br-or-merge bb t target)))
-                                     "size_of_val"
-                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args)))) k (ty-kind pt)]
-                                       (cond
-                                         (not (#{"slice" "str" "dyn"} k))
-                                         (do (assign! bb dest {:ty "i64" :v (:size (layout lt pt))})
-                                             (when target (br-or-merge bb t target)))
-                                         (= k "dyn")
-                                         (let [g (fresh!) r (fresh!)]
-                                           (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v (second (:pair a)))] ['i64 8])))
-                                           (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
-                                           (assign! bb dest {:ty "i64" :v r})
-                                           (when target (br-or-merge bb t target)))
-                                         :else
-                                       (let [unit (if (= k "str") 1 (:size (layout lt (second (ty-struct pt)))))
-                                             len (second (:pair a)) r (fresh!)]
-                                         (if (number? (:v len))
-                                           (assign! bb dest {:ty "i64" :v (* unit (:v len))})
-                                           (do (emit! bb (list '= r (list 'mul :nuw :nsw 'i64 (:v len) unit)))
-                                               (assign! bb dest {:ty "i64" :v r})))
-                                         (when target (br-or-merge bb t target)))))
-                                     "align_of_val"
-                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args)))) k (ty-kind pt)]
-                                       (if (= k "dyn")
-                                         (let [g (fresh!) r (fresh!)]
-                                           (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v (second (:pair a)))] ['i64 16])))
-                                           (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
-                                           (assign! bb dest {:ty "i64" :v r}))
-                                         (assign! bb dest {:ty "i64" :v (case k
-                                                                          "str" 1
-                                                                          "slice" (:align (layout lt (second (ty-struct pt))))
-                                                                          (:align (layout lt pt)))}))
+                                     ("size_of_val" "align_of_val")
+                                     ;; queue 600: size_and_align_of_dst's both values, as rustc emits them whichever the intrinsic
+                                     ;; takes: a dyn's size (the vtable's entry 1) and then its align (entry 2) loaded, a slice's or
+                                     ;; str's size the length times the unit (unchecked_sumul, emitted for a unit of 1 too)
+                                     (let [a (operand! bb (first args)) pt (second (ty-struct (ty-of (first args)))) k (ty-kind pt)
+                                           [size align]
+                                           (case k
+                                             "dyn" (vec (for [off [8 16]]
+                                                          (let [g (fresh!) r (fresh!)]
+                                                            (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v (second (:pair a)))] ['i64 off])))
+                                                            (emit! bb (list '= r (list 'load 'i64 ['ptr g] :align 8)))
+                                                            r)))
+                                             ("slice" "str")
+                                             (let [ul (if (= k "str") {:size 1 :align 1} (layout lt (second (ty-struct pt))))
+                                                   len (second (:pair a))]
+                                               [(if (number? (:v len))
+                                                  (* (:size ul) (:v len))
+                                                  (let [r (fresh!)] (emit! bb (list '= r (list 'mul :nuw :nsw 'i64 (:v len) (:size ul)))) r))
+                                                (:align ul)])
+                                             (let [l (layout lt pt)] [(:size l) (:align l)]))]
+                                       (assign! bb dest {:ty "i64" :v (if (= intrinsic "size_of_val") size align)})
+                                       (when target (br-or-merge bb t target)))
+                                     ;; queue 600g (slice 22g): rustc_codegen_llvm's raw_eq (raw-eq-value!)
+                                     "raw_eq"
+                                     (let [a (operand! bb (first args)) b (operand! bb (second args))]
+                                       (assign! bb dest {:ty "i1" :v (raw-eq-value! fresh! #(emit! bb %) #(declare! gl %1 %2 %3) a b
+                                                                                    (layout lt (second (ty-struct (ty-of (first args))))))})
                                        (when target (br-or-merge bb t target)))
                                      "compare_bytes"
                                      (let [a (operand! bb (first args)) b (operand! bb (second args)) n (operand! bb (nth args 2))
@@ -2401,9 +2794,15 @@
                                            xp {:ptr (:v x) :align (:align el) :ly el} yp {:ptr (:v y) :align (:align el) :ly el}]
                                        (case (:kind el)
                                          :zst nil
-                                         (:scalar :pair) (let [tmp (load-place! bb xp)]
-                                                           (store-val! bb xp (load-place! bb yp))
-                                                           (store-val! bb yp tmp))
+                                         :scalar (let [tmp (load-place! bb xp)]
+                                                   (store-val! bb xp (load-place! bb yp))
+                                                   (store-val! bb yp tmp))
+                                         ;; (queue 600, slice 24: typed_place_swap's typed_place_copy at -O0 loads and stores a backend
+                                         ;; immediate alone; a scalar pair is copied by memcpy, the left's pair loaded before and stored
+                                         ;; into the right after: mem::swap::<(DebugInfoOffset, DebugArangesOffset)>)
+                                         :pair (let [tmp (load-place! bb xp)]
+                                                 (memcpy! bb xp yp (:size el))
+                                                 (store-val! bb yp tmp))
                                          :memory (let [sc (scratch! (:size el) (:align el)) tp {:ptr sc :align (:align el) :ly el}]
                                                    (memcpy! bb tp xp (:size el))
                                                    (memcpy! bb xp yp (:size el))
@@ -2473,7 +2872,8 @@
                                            (if-let [[_ op] (re-matches #"atomic_(load|store|fence|singlethreadfence|cxchg|cxchgweak|xchg|xadd|xsub|and|nand|or|xor|max|min|umax|umin)" intrinsic)]
                                              (let [ords (mapv (fn [[_ o]] (case o "Relaxed" :monotonic "Release" :release "Acquire" :acquire "AcqRel" :acq_rel "SeqCst" :seq_cst
                                                                             (unsupported (str intrinsic " ordering " o))))
-                                                              (re-seq #"AtomicOrdering::(\w+)" (str (second f))))
+                                                              ;; (queue 600: an instance's text names them by core's alias, `atomic_load::<u32, AO::Acquire>`)
+                                                              (re-seq #"(?:AtomicOrdering|AO)::(\w+)" (str (second f))))
                                                    ord (or (first ords) (unsupported (str intrinsic " without an ordering")))
                                                    el-of (fn [o] (layout lt (second (ty-struct (ty-of o)))))
                                                    sc-of (fn [l] (or (:scalar l) (unsupported (str intrinsic " of a non-scalar"))))
@@ -2498,7 +2898,13 @@
                                                                           true (concat [:align (:size el)]))))
                                                    (emit! bb (list '= v (list 'extractvalue [rt c] 0)))
                                                    (emit! bb (list '= ok (list 'extractvalue [rt c] 1)))
-                                                   (assign! bb dest {:pair [{:ty (:imm sc) :v v} {:ty "i1" :v ok}]}))
+                                                   ;; (queue 600: rustc's from_immediate of the success flag, its zext to i8 before the
+                                                   ;; result's stores, when the result is a place)
+                                                   (if (and (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
+                                                     (assign! bb dest {:pair [{:ty (:imm sc) :v v} {:ty "i1" :v ok}]})
+                                                     (let [z (fresh!)]
+                                                       (emit! bb (list '= z (list 'zext 'i1 ok 'i8)))
+                                                       (assign! bb dest {:pair [{:ty (:imm sc) :v v} {:ty "i8" :v z}]}))))
                                                  (let [p (operand! bb (first args)) v (operand! bb (second args)) el (el-of (first args)) sc (sc-of el)
                                                        r (fresh!)
                                                        k (case op "xchg" :xchg "xadd" :add "xsub" :sub "and" :and "nand" :nand "or" :or "xor" :xor
@@ -2511,8 +2917,17 @@
                                        ;; the function its vtable's slot (meth.rs' VirtualIndex::get_fn: a load at slot x 8 bytes)
                                        virt (when (= "virtual" (:kind ci))
                                               (let [slot (or (:slot ci) (unsupported "virtual call without a vtable slot"))
-                                                    rv (operand! bb (first args))
-                                                    [dp vp] (or (:pair rv) (unsupported "virtual call on a receiver that is not a pair"))
+                                                    ;; (queue 600g: a by-value receiver of an unsized type, `move (*p)` of a fat pointer,
+                                                    ;; Box<dyn FnOnce()>'s call_once: rustc's OperandValue::Ref with its metadata, the
+                                                    ;; data pointer passed and the slot read from the pointer's vtable)
+                                                    a0 (first args)
+                                                    dpl (when (and (seq? a0) (#{"move" "copy"} (name (first a0)))) (second a0))
+                                                    fat (when (and (seq? dpl) (seq (place-projs dpl)) (= "deref" (proj-kind (last (place-projs dpl)))))
+                                                          (let [base (apply list (first dpl) (place-local dpl) (butlast (place-projs dpl)))]
+                                                            (when (= "dyn" (ty-kind (place-type body dpl)))
+                                                              (:pair (operand! bb (list 'copy base))))))
+                                                    rv (when-not fat (operand! bb a0))
+                                                    [dp vp] (or fat (:pair rv) (unsupported "virtual call on a receiver that is not a pair"))
                                                     g (fresh!) fp (fresh!)]
                                                 (if (zero? slot)
                                                   (emit! bb (list '= fp (list 'load 'ptr ['ptr (:v vp)] :align 8)))
@@ -2529,7 +2944,7 @@
                                                   :else (call-symbol f callee-info))
                                      can-unwind (if (and (seq? callee-info) (map? (second callee-info))) (:can-unwind (second callee-info)) true)
                                      dl0 (let [d (nth lay (place-local dest))] (if (seq (place-projs dest)) (layout lt (place-type body dest)) d))
-                                     sret-tmp (when (and (indirect? dl0) (= :pair (:kind dl0)) (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
+                                     sret-tmp (when (and (indirect? dl0) (or (= :pair (:kind dl0)) (vec-ty dl0)) (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
                                                 (let [tmp (scratch! (:size dl0) (:align dl0))] {:ptr tmp :align (:align dl0) :ly dl0}))
                                      sret-pl (when (indirect? dl0) (or sret-tmp (place-of! bb dest)))
                                      argfs (if virt
@@ -2546,8 +2961,10 @@
                                      ;; integer register a eightbyte (`{ i64, i64 }`), stored through a scratch and copied into a
                                      ;; place of the layout, then read back (rustc_codegen_ssa's store_return: DirectOperand under a
                                      ;; cast, store_arg's store_cast, load_operand)
+                                     ;; (queue 600e, slice 18e: the callee's own ABI, at the head of its type's text: an `extern "C"` in a
+                                     ;; generic argument, `from_raw_parts_mut::<[(*mut u8, unsafe extern "C" fn(*mut u8))]>`, is no cast)
                                      c-cast (let [tt (when (and (seq? f) (= "const" (name (first f)))) (nth f 2 nil))]
-                                              (when (and (seq? tt) (string? (second tt)) (re-find #"extern \"C(-unwind)?\"" (second tt))
+                                              (when (and (seq? tt) (string? (second tt)) (re-find #"^(for<[^>]*> )?(unsafe )?extern \"C(-unwind)?\" fn" (second tt))
                                                          (= :pair (:kind dl)) (not (indirect? dl)) (= 16 (:size dl))
                                                          (every? #(#{:int :ptr} (:prim %)) (take 2 (:pair dl)))
                                                          (empty? (place-projs dest)) (not (contains? mem (place-local dest))))
@@ -2585,7 +3002,10 @@
                                                         (emit! rbb (list '= c (list 'extractvalue [ret r] 1)))
                                                         (assign-in! rbb dest {:pair [{:ty (:imm sa) :v a} {:ty (:imm sb) :v c}]}))))
                                                 :memory (if (indirect? dl)
-                                                          (emit! bb instr-form)
+                                                          ;; (queue 600e, slice 21e: into an SSA vector local through a temporary,
+                                                          ;; ReturnDest::IndirectOperand, loaded after the call)
+                                                          (do (emit! bb instr-form)
+                                                              (when sret-tmp (assign-in! rbb dest (load-place! rbb sret-tmp))))
                                                           (let [r (fresh!) ci (cast-int dl) pl (place-of! bb dest)]
                                                             (emit! bb (list '= r instr-form))
                                                             (store-cast! rbb ci r pl (:size dl))))
@@ -2599,15 +3019,21 @@
                                    :else (emit! bb '(unreachable)))))))
                         (unsupported (str "terminator " (first t)))))]
     (llbb! 0)
-    (doseq [l (concat (range 1 (inc (:args body))) [0] (range (inc (:args body)) (count locs)))]
-      (when (and (contains? mem l)
-                 ;; an argument passed by pointer and an sret return live in the caller's memory
-                 (not (and (indirect? (nth lay l)) (or (= l 0) (<= 1 l (:args body))) (not= l spread))))
-        (alloca! l)))
+    ;; queue 600e: the allocas in mir/mod.rs' order: each argument's (arg_local_refs), with the scratch its store makes right
+    ;; after it (PassMode::Cast's store_cast), then the return place's, then the other locals' (allocate_local)
+    (let [alloca? (fn [l] (and (contains? mem l)
+                               ;; an argument passed by pointer and an sret return live in the caller's memory
+                               ;; (queue 600c, slice 32c: a scalar pair larger than two registers is indirect as the return
+                               ;; alone; as an argument it arrives as its two halves, stored into its alloca: Option<u128>'s
+                               ;; unwrap_unchecked, `self` spilled)
+                               (not (and (indirect? (nth lay l))
+                                         (or (= l 0) (and (<= 1 l (:args body)) (not= :pair (:kind (nth lay l)))))
+                                         (not= l spread)))))]
     (when (indirect? (first lay)) (vswap! st assoc-in [:allocas 0] (symbol "%_0")))
     ;; arguments: parameters; memory ones stored into their alloca
     (let [params (vec (mapcat
                        (fn [a]
+                         (when (alloca? a) (alloca! a))
                          (let [ly (nth lay a)]
                            (if (= a spread)
                              ;; a "rust-call" ABI tuple argument arrives spread over one parameter per field and is rebuilt in
@@ -2625,19 +3051,22 @@
                                                        (param-forms fl (ref-align lt ft) [(n nil)]))
                                            :pair (let [[sa sb _] (:pair fl)]
                                                    (store-val! "start" fp {:pair [{:ty (:imm sa) :v (n 0)} {:ty (:imm sb) :v (n 1)}]})
-                                                   (param-forms fl nil [(n 0) (n 1)]))
+                                                   ;; (queue 600: each half's align attribute as a pair argument's: a
+                                                   ;; Box<dyn Any + Send> field's vtable half `align 8`, FnOnce::call_once's)
+                                                   (param-forms (assoc fl :pair-aligns [(pair-align lt ft 0) (pair-align lt ft 1)]) nil [(n 0) (n 1)]))
                                            ;; RF16: a memory field, when it is the tuple's one field that is not zero-sized (the tuple's
                                            ;; layout is then the field's, and the caller passes the tuple as that memory aggregate): by
                                            ;; pointer, copied into its place, or as the integer of its size
-                                           :memory (if (not= 1 (count (remove #(zst? (layout lt %)) tys)))
-                                                     (unsupported "memory aggregate in a spread argument of several fields")
-                                                     (let [nm (n nil)]
+                                           ;; (queue 600g, slice 23g: and among several fields, each its own argument as
+                                           ;; store_fn_arg takes it into the tuple's field: _print_fmt's closure's
+                                           ;; (&mut Formatter, BytesOrWideString) through FnOnce::call_once)
+                                           :memory (let [nm (n nil)]
                                                        (if (indirect? fl)
                                                          (do (memcpy! "start" fp {:ptr nm :align (:align fl)} (:size fl))
                                                              [['ptr (list :align (:align fl)) nm]])
                                                          (let [ci (cast-int fl)]
                                                            (store-cast! "start" ci nm fp (:size fl))
-                                                           [[ci nm]]))))
+                                                           [[ci nm]])))
                                            (unsupported "memory aggregate in a spread argument"))))
                                      (range) tys)))
                            (case (:kind ly)
@@ -2662,7 +3091,8 @@
                                            (store-cast! "start" ci nm {:ptr (get-in @st [:allocas a]) :align (:align ly)} (:size ly))
                                            [[ci nm]])))
                              (unsupported "aggregate parameter")))))
-                       (range 1 (inc (:args body)))))]
+                       (range 1 (inc (:args body)))))
+          _ (doseq [l (cons 0 (range (inc (:args body)) (count locs)))] (when (alloca? l) (alloca! l)))]
       (doseq [b order]
         (when-not (contains? (:skip @st) b)
           (let [bb (if (zero? b) "start" (str "bb" b))]
@@ -2694,7 +3124,7 @@
             start-code (into (:start s) (get-in s [:bbs "start"]))
             bbs (for [nm (:bb-order s)] (list* 'block (symbol (str "%" nm)) (if (= nm "start") start-code (get-in s [:bbs nm]))))
             rl (first lay)]
-        (apply list 'llvm/define (body-symbol body) (llvm-type rl) params
+        (apply list 'llvm/define (body-symbol body) (or c-ret (llvm-type rl)) params
                (concat (when-let [ra (ret-attrs-of lt (:ret body) rl)] [:ret-attrs ra])
                        ;; (queue 581: or a kept pad, a parameter's drop, whose unwind terminates: codegen_mir's personality for a
                        ;; mono-reachable block's UnwindAction::Terminate)
@@ -2705,4 +3135,4 @@
                                                       (and (seq? u) (= "terminate" (name (first u)))))))
                                        (range (count blocks))))
                          [:personality ['ptr (symbol "g" "rust_eh_personality")]])
-                       [:body (vec bbs)]))))))
+                       [:body (vec bbs)])))))))

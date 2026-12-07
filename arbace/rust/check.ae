@@ -256,18 +256,22 @@
   says own, C7 :own when ARBACE_C_HOST is Arbace's c/target;
   the rest the toolchain's products the leg still consumes. The rows of the run's CORPORA replace theirs and the others are kept, as
   the record's (run-judge --record, so that the samples and the synthetic corpus may be recorded one after the other); the file the
-  host's (inputs-file). Written by run-judge --record when the run passes."
-  [work corpora aot arch]
+  host's (inputs-file). Written by run-judge --record when the run passes. ONLY (a set of ids, --record --only's): those rows
+  alone replaced, every other row kept."
+  ([work corpora aot arch] (write-case-inputs work corpora aot arch nil))
+  ([work corpora aot arch only]
   (let [inf (inputs-file aot arch)
         prefixes (map #(get corpus-prefix % %) corpora)
-        in? (fn [^String id] (some #(str/starts-with? id (str % "/")) prefixes))
+        in? (if only (fn [id] (contains? only id)) (fn [^String id] (some #(str/starts-with? id (str % "/")) prefixes)))
         c7 (if (str/ends-with? (str (System/getenv "ARBACE_C_HOST")) "/c/target") :own "test/c/host (gcc's recorded host)")
         tsvm (memoize tsv)
         col2 (fn [^String f k] (some (fn [r] (when (= k (first r)) (second r))) (tsv f)))
         col3 (fn [^String f k] (some (fn [r] (when (= k (first r)) (nth r 2 nil))) (tsv f)))
         new (for [c corpora
                   l (lines? (str work "/" c "/list.tsv"))
-                  :let [id (first (str/split l #"\u001f" -1))
+                  :let [id (first (str/split l #"\u001f" -1))]
+                  :when (or (nil? only) (contains? only id))
+                  :let [
                         k (key-of id)
                         own1 (= "own" (col2 (str work "/" c "/front.tsv") id))
                         ;; rsi-build's why of an own case (front.tsv's third column): "facts native NAME a/b, ...; core's bodies
@@ -309,7 +313,7 @@
                    ";; :own when the input is Arbace's own, else the product of a toolchain the case consumes. A case scores 1 in the stage when\n"
                    ";; all seven are :own, else 0.5 (RFP43 (a)). Read with the Clojure reader.\n[\n"
                    (apply str (map #(str (inputs-row-text %) "\n") all)) "]\n"))
-    (println (str "rsi check: the case inputs written into " inf " (" (count new) " rows of " (str/join "," corpora) ", " (count all) " in all)"))))
+    (println (str "rsi check: the case inputs written into " inf " (" (count new) " rows of " (str/join "," corpora) (when only " (--only)") ", " (count all) " in all)")))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The tests' own verdicts (rust-90; the user's decision of 2026-11-07: a test's own verdict is a judge no toolchain made).
@@ -371,17 +375,22 @@
   "run-judge WORK LEVEL [--record] CORPUS...: LEVEL eval (bin/rsi check: WORK/CORPUS/ids.txt, nodes.tsv, run.tsv) or aot (check
   --aot, and the interpreted record beside); each program's result against the judge's run (test/rust/ref-rustc-1.99.1.edn) and the
   classes (test/rust/divergences.edn; aot: divergences-aot.edn first), the committed record (arbace.c.run/compare-record), the
-  negative controls (test/rust/controls.edn). --record rewrites the level's record and its times."
+  negative controls (test/rust/controls.edn). --record rewrites the level's record and its times. RSI_RECORD_ONLY (a file of
+  ids, # comments: bin/rsi check --record --only's list): the run judged is those ids alone, every one must be in the run and
+  pass, and --record replaces their rows alone (record, times, case inputs), every other row kept as it was; else nothing is
+  recorded and the run fails."
   [[work level & more]]
   (require 'arbace.c.run)
   (let [record (some #{"--record"} more)
+        only (when-let [f (System/getenv "RSI_RECORD_ONLY")]
+               (set (remove #(or (str/blank? %) (str/starts-with? % "#")) (map str/trim (lines f)))))
         corpora (remove #{"--record" ""} more)
         prefixes (map #(get corpus-prefix % %) corpora)
         aot (= level "aot")
         arch (record-arch)
         recf (record-file aot "" arch)
         timesf (record-file aot "times-" arch)
-        _ (when-let [m (and record ((resolve 'arbace.c.run/subset-record-refusal) work corpora))]
+        _ (when-let [m (and record (nil? only) ((resolve 'arbace.c.run/subset-record-refusal) work corpora))]
             (println "rsi judge:" m) (System/exit 2))
         refs (into {} (map (juxt :id identity) (read-all-forms ref-path)))
         classes (into (if aot (vec (read-string (slurp "test/rust/divergences-aot.edn"))) [])
@@ -395,7 +404,7 @@
         by-corpus (into {} (for [c corpora]
                              [c {:nodes (into {} (map (juxt first identity) (tsv (str work "/" c "/nodes.tsv"))))
                                  :runs (into {} (map (juxt first identity) (tsv (str work "/" c "/run.tsv"))))
-                                 :ids (vec (lines? (str work "/" c "/ids.txt")))}]))
+                                 :ids (cond->> (vec (lines? (str work "/" c "/ids.txt"))) only (filterv only))}]))
         src (or (System/getenv "RSI_SRC") ".tmp/repr-rust/src/rustc-1.99.1-src")
         own? (not= "rustc" (System/getenv "RSI_JUDGE"))
         row-of (fn [c id]
@@ -450,17 +459,21 @@
     ;; record as it was; a regression accepted on purpose (a recorded pass now failing in a class) is recorded with
     ;; RSI_RECORD_REGRESSIONS=1, never an unclassed row or a control
     (let [fids (set (map first failing))
-          reg (remove #(fids (first %)) ((resolve 'arbace.c.run/report-record) cmp))
+          reg (cond->> (remove #(fids (first %)) ((resolve 'arbace.c.run/report-record) cmp))
+                ;; --record --only: the record's other rows are not in the run by design (kept, not absent)
+                only (remove #(= "absent from the run" (nth % 2))))
           accept (and (= "1" (System/getenv "RSI_RECORD_REGRESSIONS")) (empty? failing) (empty? cfail)
                       (every? #(str/starts-with? (str (nth % 2)) "regression: ") reg))
-          failing (concat failing reg cfail)
+          ;; --record --only: every listed id judged in this run (a listed id the run does not hold fails, nothing recorded)
+          missing (when only (let [ran (set (map first rows))] (for [id (sort only) :when (not (ran id))] [id :fail "listed (--only) but not in the run"])))
+          failing (concat failing reg cfail missing)
           write? (and record (or (empty? failing) accept))]
       (when write?
         (let [old (if (.exists (File. recf)) (read-string (slurp recf)) [])
-              in? (fn [^String id] (some #(str/starts-with? id (str % "/")) prefixes))
+              in? (if only (fn [id] (contains? only id)) (fn [^String id] (some #(str/starts-with? id (str % "/")) prefixes)))
               all (sort-by first (concat (remove (comp in? first) old) (map (fn [[id r reason]] [id r reason]) rows)))
               told (if (.exists (File. timesf)) (read-string (slurp timesf)) {})
-              tnew (into {} (for [c corpora [id ir lw b r] (tsv (str work "/" c "/times.tsv"))]
+              tnew (into {} (for [c corpora [id ir lw b r] (tsv (str work "/" c "/times.tsv")) :when (or (nil? only) (only id))]
                               [id (mapv #(if (re-matches #"[0-9.]+" (str %)) (Double/parseDouble %) nil) [ir lw b r])]))
               tall (into (sorted-map) (concat (remove (comp in? key) told) tnew))]
           (spit recf (str ";; rsi's " (if aot "AOT check (bin/rsi check --aot --record): each program compiled by cf2g"
@@ -475,7 +488,7 @@
       (when (and record (not write?))
         (println (str "rsi judge: --record refused: the run fails (" (count failing) " programs); nothing recorded, " recf
                       " and its times as they were (RSI_RECORD_REGRESSIONS=1 records classed regressions on purpose)")))
-      (when write? (write-case-inputs work corpora aot arch))
+      (when write? (write-case-inputs work corpora aot arch only))
       (doseq [r (take 40 failing)] (println (if accept "ACCEPTED (RSI_RECORD_REGRESSIONS=1)" "FAIL") (first r) (nth r 2)))
       (System/exit (if (and (seq failing) (not accept)) 1 0)))))
 

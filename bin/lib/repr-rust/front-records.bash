@@ -64,12 +64,31 @@ rfr_rsi_srcroot() {
 }
 rfr_rsi_dir() { case $1 in tests/ui/*) rfr_rsi_srcroot ;; *) echo "$root" ;; esac; }
 rfr_rsi_file() { rfr_rsi_list | awk -F'\x1f' -v id="$1" '$1 == id {print $2; exit}'; }
+# queue 600e (board 600e-13): FILE's content made by CMD... into a temporary name beside it and renamed into place (rename(2):
+# a reader sees the whole old file or the whole new one), so that parallel rsi-builds of one checkout, which share
+# $work/records, do not clobber each other's plan (2026-12-04: of five started at once, two read a partial plan and named no
+# program); a FILE another run made meanwhile is kept when it agrees, and a disagreement is an error
+rfr_install() {
+  local f=$1 t; shift
+  t=$(mktemp "$f.tmp.XXXXXX") || return 1
+  "$@" > "$t" || { rm -f "$t"; return 1; }
+  if [ -f "$f" ] && [ "$f" -nt "$root/bin/rsi" ]; then
+    cmp -s "$t" "$f" || { echo "rust-front records: $f made meanwhile by another run differs from this run's ($t kept)" >&2; return 1; }
+    rm -f "$t"
+  else
+    mv -f "$t" "$f"
+  fi
+}
+# the UI programs with compile flags of a plan file, by id
+rfr_ui_skipped() { awk -F'\x1f' '$4 != ""' "$1" | cut -d$'\x1f' -f1; }
 # RF11: rsi's plan of its samples and synthetic corpus (bin/rsi list's lines: id, file, edition, flags, ...; 0x1f-separated)
 rfr_rsi_list() {
   [ -f "$work/records/rsi-plan.tsv" ] && [ "$work/records/rsi-plan.tsv" -nt "$root/bin/rsi" ] || {
     mkdir -p "$work/records"
-    "$root/bin/rsi" list --set samples -o "$work/records/rsi-plan.s" && "$root/bin/rsi" list --set synthetic -o "$work/records/rsi-plan.y" &&
-      cat "$work/records/rsi-plan.s" "$work/records/rsi-plan.y" > "$work/records/rsi-plan.tsv"; } || return 1
+    # (queue 600e, board 600e-13: each through rfr_install, the plan last)
+    rfr_install "$work/records/rsi-plan.s" "$root/bin/rsi" list --set samples &&
+      rfr_install "$work/records/rsi-plan.y" "$root/bin/rsi" list --set synthetic &&
+      rfr_install "$work/records/rsi-plan.tsv" cat "$work/records/rsi-plan.s" "$work/records/rsi-plan.y"; } || return 1
   cat "$work/records/rsi-plan.tsv"
   # RFP45 (a): RF_RSI_UI=N adds the UI suite's run programs, every Nth of bin/rsi list --set run (the night's sample: 40), those
   # without compile flags (the rsi kind takes none yet; the rest counted in rsi-plan.ui-skipped); needs the UI corpus's sources
@@ -77,8 +96,9 @@ rfr_rsi_list() {
   if [ -n "${RF_RSI_UI:-}" ]; then
     local u=$work/records/rsi-plan.ui$RF_RSI_UI
     [ -f "$u.tsv" ] && [ "$u.tsv" -nt "$root/bin/rsi" ] || {
-      "$root/bin/rsi" list --set run --sample "$RF_RSI_UI" -o "$u.all" || return 1
-      awk -F'\x1f' '$4 == ""' "$u.all" > "$u.tsv"; awk -F'\x1f' '$4 != ""' "$u.all" | cut -d$'\x1f' -f1 > "$work/records/rsi-plan.ui-skipped"; }
+      rfr_install "$u.all" "$root/bin/rsi" list --set run --sample "$RF_RSI_UI" || return 1
+      rfr_install "$work/records/rsi-plan.ui-skipped" rfr_ui_skipped "$u.all" &&
+        rfr_install "$u.tsv" awk -F'\x1f' '$4 == ""' "$u.all" || return 1; }
     cat "$u.tsv"
   fi
 }

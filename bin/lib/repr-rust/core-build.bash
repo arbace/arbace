@@ -106,7 +106,7 @@ core_check() {
   if [ "${1:-}" = --records ]; then shift; od=$(core_records_stage) || return 1; fi
   [ -f "$od/index.tsv" ] || { echo "core-check: no oracle (bin/rust-front core-oracle, by hand with rustc; or --records)" >&2; return 1; }
   if [ $# -eq 0 ]; then set -- $(sed "s|^|$lib/core/src/|" "$root/test/rust/front/core-modules.txt"); fi
-  cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1800MiB} arbace_tool -m arbace.rust.front.core-check "$lib" --check "$fd" "$od" "${CORE_CACHE_DIR:-$work/core}" "$m" "$@" 2>&1 |
+  cd "$root" && GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-1800MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.core-check "$lib" --check "$fd" "$od" "${CORE_CACHE_DIR:-$work/core}" "$m" "$@" 2>&1 |
     grep --line-buffered -v -E '^Reflection warning|recur arg|^Auto-boxing'
 }
 
@@ -327,8 +327,9 @@ alloc_iface() {
 # facts read from it), its facts into .tmp/rust-front/std/std-iface.edn and compared with the helper's (std-iface.edn.report);
 # queue 400: std's vendored dependencies libc and hashbrown (library/vendor; their names and facts are none of the helper's) read
 # natively first, their module files, index and interface pass (DEPS_IFACE_ROUNDS, default 3; about 20 minutes, libc's 48 files
-# and hashbrown's 17) cached in .tmp/rust-front/std/deps/ (remove it after a change to the reader, the expansion or the
-# collection, as index.edn); STD_DEPS=0 leaves them out (std's names as before)
+# and hashbrown's 17) cached in .tmp/rust-front/std/deps/, each file by the key of its inputs beside it (FILE.key, alloc-check's
+# deps-key: the pass's sources, std's names and interface, the library, the rounds; queue 600, the host's batch G), so a stale one
+# is made again on its own; STD_DEPS=0 leaves them out (std's names as before)
 #   bin/rust-front std-iface [FILE...]     the pass over std's module files (or FILEs, a module after the ones it names) and the
 #                                         compare of the modules passed (STD_IFACE_ROUNDS, default 2); GOMEMLIMIT 2400MiB
 #   bin/rust-front std-iface --list        std's module files
@@ -439,7 +440,16 @@ lib_export() {
     # queue 561 (C6 L3): a backtrace crate, over std's deps' caches (its module list there; the deps read up to it)
     adler2|memchr|rustc_demangle|miniz_oxide|object|gimli|addr2line)
       m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-$(bt_upto "$c")} ;;
-    *) echo "lib-export: alloc, std or a backtrace crate, not '$c'" >&2; return 2 ;;
+    # queue 600 (slice 21): hashbrown, std's vendored map, over std's deps' caches as a backtrace crate (its pass is read
+    # without DEPS_BACKTRACE): eval/std.rs' HashMap instances' 21 defines of hashbrown's unit
+    hashbrown) m=$work/std/deps/$c-modules.edn ;;
+    # queue 600 (slice 23): and libc, likewise (abort.rs' musl siginfo_t::si_addr; the wanted CLOCK_MONOTONIC and {impl#86}::default)
+    libc) m=$work/std/deps/$c-modules.edn ;;
+    # (and panic_abort, its pass read only when DEPS_BACKTRACE names it)
+    panic_abort) m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-panic_abort} ;;
+    # (queue 600, Decision 600-11 (b): panic_unwind likewise, the panic runtime std links)
+    panic_unwind) m=$work/std/deps/$c-modules.edn; export DEPS_BACKTRACE=${DEPS_BACKTRACE:-panic_unwind} ;;
+    *) echo "lib-export: alloc, std, hashbrown, libc or a backtrace crate, not '$c'" >&2; return 2 ;;
   esac
   fd=$(records_front) || return 1
   if [ -n "$kf" ]; then keys=$kf
@@ -448,13 +458,31 @@ lib_export() {
   lib_rsi_keys "$c" "$@" > "$keys.tmp" || { rm -f "$keys.tmp"; return 1; }
   mv "$keys.tmp" "$keys"
   fi
+  # queue 600c (slice 30c): the earlier export's opaque types' hidden types (its bodies' :opaques), kept beside it, for build's
+  # needs-drop? of another module's opaque type (LIB_EXPORT_OPAQUES): ElaborateDrops reveals them, as rustc's post-analysis env
+  if [ -s "$out" ]; then grep ':opaques ' "$out" > "$out.opaques" || true; fi
+  [ -s "$out.opaques" ] && export LIB_EXPORT_OPAQUES=${LIB_EXPORT_OPAQUES:+$LIB_EXPORT_OPAQUES:}$out.opaques
+  # queue 600g (slice 42g): and the other crates' exports beside it (native-CRATE-items.edn), their opaque types an
+  # [:ext-opaque] of this crate's bodies may name: std's Context::find_frames moves out of addr2line's
+  # find_frames::{opaque#0}, whose hidden type (LoopingLookup over find_function_or_location's and dwarf_and_unit's) needs no
+  # drop, so rustc's move data has no path for it and ElaborateDrops no flag; unrevealed, ours made one
+  # queue 600g: and their non-generic functions' signatures (LIB_EXPORT_SIGS), for a callee no interface lists: core's x86
+  # intrinsics, which the helper's std-iface leaves out with core::arch (memchr's movemask: `_mm_movemask_epi8(self) as u32`)
+  local od of; od=$(dirname "$out"); unset LIB_EXPORT_SIGS
+  for of in "$od"/native-*-items.edn; do
+    [ -s "$of" ] && [ "$of" != "$out" ] || continue
+    export LIB_EXPORT_SIGS=${LIB_EXPORT_SIGS:+$LIB_EXPORT_SIGS:}$of
+    grep -a ':opaques ' "$of" > "$out.opaques-$(basename "$of" .edn)" 2>/dev/null || true
+    if [ -s "$out.opaques-$(basename "$of" .edn)" ]; then export LIB_EXPORT_OPAQUES=${LIB_EXPORT_OPAQUES:+$LIB_EXPORT_OPAQUES:}$out.opaques-$(basename "$of" .edn)
+    else rm -f "$out.opaques-$(basename "$of" .edn)"; fi
+  done
   rm -f "$out"
   # queue 443: core's traits' associated constants the bodies name, from core's own sources (std's interface writes none)
   LIB_CORE_DIR=$(core_lib) || return 1; core_modules > /dev/null || return 1
   [ -f "$work/core/index.edn" ] || { echo "lib-export: no core index ($work/core/index.edn: bin/rust-front core-attrs or core-check makes it)" >&2; return 1; }
   export LIB_CORE_DIR LIB_CORE_CACHE=$work/core LIB_CORE_CONSTS=${LIB_CORE_CONSTS:-mem/mod.rs}
   local cache=$work/$c; [ "$m" = "$work/std/deps/$c-modules.edn" ] && cache=$work/std
-  cd "$root" && ALLOC_IFACE_ROUNDS=${LIB_IFACE_ROUNDS:-2} GOMEMLIMIT=${GOMEMLIMIT:-2000MiB} arbace_tool -m arbace.rust.front.alloc-check --crate "$c" --export "$libsrc" "$fd" "$cache" "$m" "$out" "$keys" 2>&1 |
+  cd "$root" && ALLOC_IFACE_ROUNDS=${LIB_IFACE_ROUNDS:-2} GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-2000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.alloc-check --crate "$c" --export "$libsrc" "$fd" "$cache" "$m" "$out" "$keys" 2>&1 |
     grep --line-buffered -v -E "$filt"
   [ -s "$out" ] && echo "lib-export: $(grep -c '^(core/body' "$out") bodies of $c in $out"
 }

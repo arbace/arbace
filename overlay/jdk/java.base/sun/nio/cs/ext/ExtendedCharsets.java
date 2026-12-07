@@ -1,7 +1,8 @@
 /*
  * Arbace (overlay/jdk; java-rows-1124, the user's decision of 2026-11-24): the Go build's extended charsets,
- * the jdk.charsets charsets jdk26u's tests name and no more (ISO-2022-JP and its Microsoft variants,
- * x-eucJP-Open, x-windows-950, x-PCK), in place of jdk26u's generated sun.nio.cs.ext.ExtendedCharsets
+ * the jdk.charsets charsets jdk26u's tests name and those a demo program's own tests name, no more (ISO-2022-JP and its
+ * Microsoft variants, x-eucJP-Open, x-windows-950, x-PCK; IBM-Thai, by the user's decision of 2026-12-03: Ghidra's
+ * CharDataTypesRenderTest asks Charset.forName("IBM-Thai")), in place of jdk26u's generated sun.nio.cs.ext.ExtendedCharsets
  * (make/modules/jdk.charsets/Gensrc.gmk's extcs step over ExtendedCharsets.java.template, which loads every
  * charset of the module by class name through AbstractCharsetProvider). java.nio.charset.Charset's variant
  * (overlay/jdk/variants/Charset.ae) gives it as the one extended provider; the charsets are constructed
@@ -32,6 +33,7 @@ public class ExtendedCharsets extends CharsetProvider {
         {"x-eucJP-Open", "EUC_JP_Solaris", "eucJP-open"},
         {"x-windows-950", "ms950", "windows-950"},
         {"x-PCK", "pck"},
+        {"IBM-Thai", "cp838", "ibm838", "ibm-838", "838"},
     };
 
     public ExtendedCharsets() {
@@ -59,6 +61,7 @@ public class ExtendedCharsets extends CharsetProvider {
             case "x-eucJP-Open": return new EUC_JP_Open();
             case "x-windows-950": return new MS950();
             case "x-PCK": return new PCK();
+            case "IBM-Thai": return new IBM838();
             default: return null;
         }
     }

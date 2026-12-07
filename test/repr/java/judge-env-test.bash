@@ -7,12 +7,18 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 t=${TMPDIR:-$root/.tmp/tmp}/judge-env-test.$$
 rm -rf "$t"; mkdir -p "$t"; trap 'rm -rf "$t"' EXIT
 . "$root/bin/lib/repr-java/judge.bash"
+. "$root/bin/lib/jdk26u.bash"
 mkdir -p "$t/a/src" "$t/b/src"
 
 # judge_jdk_paths: each defaulted from the other, a split refused
 r=$(unset JDK; JDK_SRC=$t/a/src; judge_jdk_paths && echo "$jdk"); [ "$r" = "$t/a" ] && ok "JDK from JDK_SRC" || bad "JDK from JDK_SRC ($r)"
 r=$(unset JDK_SRC; JDK=$t/b; judge_jdk_paths && echo "$jdk_src"); [ "$r" = "$t/b/src" ] && ok "JDK_SRC from JDK" || bad "JDK_SRC from JDK ($r)"
-r=$(unset JDK JDK_SRC; judge_jdk_paths && echo "$jdk_src $jdk"); [ "$r" = "/root/jdk26u/src /root/jdk26u" ] && ok "the defaults" || bad "the defaults ($r)"
+# the defaults: bin/lib/jdk26u.bash's resolver (JO1): the checkout at the pin, else the fetched tree's place
+mkdir -p "$t/pin"; git -C "$t/pin" init -q
+r=$(unset JDK JDK_SRC; ARBACE_JDK26U_CHECKOUT=$t/none ARBACE_JDK26U_STORE=$t/store; judge_jdk_paths && echo "$jdk_src $jdk")
+[ "$r" = "$t/store/$JDK26U_COMMIT/src $t/store/$JDK26U_COMMIT" ] && ok "the defaults: the fetched tree's place" || bad "the defaults: the fetched tree's place ($r)"
+r=$(unset JDK JDK_SRC; ARBACE_JDK26U_CHECKOUT=$t/pin ARBACE_JDK26U_STORE=$t/store; judge_jdk_paths && echo "$jdk")
+[ "$r" = "$t/store/$JDK26U_COMMIT" ] && ok "the defaults: a checkout not at the pin passed over" || bad "the defaults: a checkout not at the pin ($r)"
 (JDK_SRC=$t/a/src JDK=$t/a judge_jdk_paths 2> "$t/stderr"); expect_rc "both set, one tree" 0 $?
 ln -s "$t/a" "$t/alink"
 (JDK_SRC=$t/a/src/ JDK=$t/alink judge_jdk_paths 2> "$t/stderr"); expect_rc "both set, one tree through a symlink and a slash" 0 $?

@@ -1,0 +1,338 @@
+;; repr/jvm against java.lang.classfile (doc/jvm/SPEC.md §7; CLASSFILE-CROP-SURVEY §6.3, JV2; bin/repr-jvm classfile-check): an
+;; N-version check of the read, both Arbace's own: each class file read by repr/jvm (its :full forms, their pool resolved, and its
+;; symbolic forms' frames) and by jdk26u's java.lang.classfile as the tools' host holds it (jdk/forms/java/lang/classfile, F26:
+;; ClassFile.of().parse, its ClassModel walked), each into the same view, the views compared:
+;;   the version, the access flags, this class, the super class, the interfaces;
+;;   every constant pool entry by index as data ([:method OWNER NAME DESC] ...: the model's PoolEntry);
+;;   every field's and method's access flags, name, descriptor and its attributes' names in order; the class's attributes' names;
+;;   each Code attribute's max stack and locals, every instruction at its offset with its operands (the model's Instruction:
+;;   opcode, slot, constant, entry, branch and switch targets as offsets), the exception table, the LineNumberTable, the
+;;   LocalVariableTable and LocalVariableTypeTable, each StackMapTable frame's type, offset and its locals and stack expanded
+;;   (the model's StackMapFrameInfo, repr/jvm's symbolic frames);
+;;   SourceFile, Signature, ConstantValue, Exceptions, InnerClasses, EnclosingMethod, NestHost, NestMembers,
+;;   PermittedSubclasses, BootstrapMethods, MethodParameters, the Record's components (name, descriptor, attributes' names) and
+;;   the annotations' types (the Runtime*Annotations attributes: each annotation's type, in order).
+;; Not compared: annotations' element values, type annotations' targets, Module's, ModuleHashes' and the other attributes' items.
+;; A script, run as
+;;
+;;   EXE test/jvm/classfile.ae LIST OUT            OUT: NAME<tab>RESULT<tab>REASON, RESULT pass, or differs (REASON the first view
+;;                                                 key that differs) or unreadable (either reader refused the bytes)
+;;   EXE test/jvm/classfile.ae control LIST OUT    the negative controls: each file's repr/jvm view against the next file's model
+;;                                                 view, and its view with one instruction's operand changed against its own model
+;;                                                 view; RESULT fail when the views differ, as they must
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.classfile
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.repr.jvm.ops :as ops]
+            [arbace.string :as str]
+            [arbace.java.io])
+  (:import (java.lang.classfile ClassFile ClassModel Attributes Attribute Instruction Opcode Label)
+           (java.lang.classfile.constantpool PoolEntry Utf8Entry IntegerEntry FloatEntry LongEntry DoubleEntry ClassEntry StringEntry
+                                             FieldRefEntry MethodRefEntry InterfaceMethodRefEntry NameAndTypeEntry
+                                             MethodHandleEntry MethodTypeEntry ConstantDynamicEntry InvokeDynamicEntry
+                                             ModuleEntry PackageEntry ConstantPool MemberRefEntry)
+           (java.lang.classfile.attribute CodeAttribute StackMapTableAttribute StackMapFrameInfo
+                                          StackMapFrameInfo$ObjectVerificationTypeInfo StackMapFrameInfo$UninitializedVerificationTypeInfo
+                                          StackMapFrameInfo$SimpleVerificationTypeInfo LineNumberTableAttribute
+                                          LocalVariableTableAttribute LocalVariableTypeTableAttribute SourceFileAttribute
+                                          SignatureAttribute ConstantValueAttribute ExceptionsAttribute InnerClassesAttribute
+                                          EnclosingMethodAttribute NestHostAttribute NestMembersAttribute
+                                          PermittedSubclassesAttribute BootstrapMethodsAttribute MethodParametersAttribute
+                                          RecordAttribute RuntimeVisibleAnnotationsAttribute RuntimeInvisibleAnnotationsAttribute)
+           (java.lang.classfile.instruction LoadInstruction StoreInstruction IncrementInstruction BranchInstruction
+                                            TableSwitchInstruction LookupSwitchInstruction FieldInstruction InvokeInstruction
+                                            InvokeDynamicInstruction NewObjectInstruction NewPrimitiveArrayInstruction
+                                            NewReferenceArrayInstruction NewMultiArrayInstruction TypeCheckInstruction
+                                            ConstantInstruction$ArgumentConstantInstruction ConstantInstruction$LoadConstantInstruction
+                                            DiscontinuedInstruction$JsrInstruction DiscontinuedInstruction$RetInstruction SwitchCase)))
+
+(set! *warn-on-reflection* false)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the model's view
+
+(defn- s [^Utf8Entry u] (.stringValue u))
+(defn- cn [^ClassEntry c] (.asInternalName c))
+
+(defn- entry [e]
+  (condp instance? e
+    Utf8Entry [:utf8 (s e)]
+    IntegerEntry [:int (long (.intValue ^IntegerEntry e))]
+    FloatEntry [:float (format "%08x" (Float/floatToRawIntBits (.floatValue ^FloatEntry e)))]
+    LongEntry [:long (.longValue ^LongEntry e)]
+    DoubleEntry [:double (format "%016x" (Double/doubleToRawLongBits (.doubleValue ^DoubleEntry e)))]
+    ClassEntry [:class (cn e)]
+    StringEntry [:string (.stringValue ^StringEntry e)]
+    FieldRefEntry [:field (cn (.owner ^MemberRefEntry e)) (s (.name ^MemberRefEntry e)) (s (.type ^MemberRefEntry e))]
+    MethodRefEntry [:method (cn (.owner ^MemberRefEntry e)) (s (.name ^MemberRefEntry e)) (s (.type ^MemberRefEntry e))]
+    InterfaceMethodRefEntry [:imethod (cn (.owner ^MemberRefEntry e)) (s (.name ^MemberRefEntry e)) (s (.type ^MemberRefEntry e))]
+    NameAndTypeEntry [:nat (s (.name ^NameAndTypeEntry e)) (s (.type ^NameAndTypeEntry e))]
+    MethodHandleEntry [:mh (long (.kind ^MethodHandleEntry e)) (entry (.reference ^MethodHandleEntry e))]
+    MethodTypeEntry [:mtype (s (.descriptor ^MethodTypeEntry e))]
+    ConstantDynamicEntry [:dynamic (long (.bsmIndex (.bootstrap ^ConstantDynamicEntry e))) (s (.name ^ConstantDynamicEntry e)) (s (.type ^ConstantDynamicEntry e))]
+    InvokeDynamicEntry [:indy (long (.bsmIndex (.bootstrap ^InvokeDynamicEntry e))) (s (.name ^InvokeDynamicEntry e)) (s (.type ^InvokeDynamicEntry e))]
+    ModuleEntry [:module (s (.name ^ModuleEntry e))]
+    PackageEntry [:package (s (.name ^PackageEntry e))]))
+
+(defn- model-pool [^ConstantPool cp]
+  (loop [k 1 out []]
+    (if (>= k (.size cp))
+      out
+      (let [e (.entryByIndex cp (int k))]
+        (recur (+ k (.width ^PoolEntry e)) (conj out [k (entry e)]))))))
+
+(def ^:private wide-kinds #{"ILOAD_W" "LLOAD_W" "FLOAD_W" "DLOAD_W" "ALOAD_W" "ISTORE_W" "LSTORE_W" "FSTORE_W" "DSTORE_W"
+                            "ASTORE_W" "IINC_W" "RET_W"})
+
+(defn- mnemonic [^Opcode op]
+  (let [n (.name op)]
+    (if (wide-kinds n) ['wide (symbol (str/lower-case (subs n 0 (- (count n) 2))))] [(symbol (str/lower-case n))])))
+
+(defn- model-insn [^CodeAttribute ca pc ^Instruction i]
+  (let [bci #(.labelToBci ca ^Label %)
+        [m & w] (mnemonic (.opcode i))
+        explicit? (> (.sizeInBytes i) 1)
+        ops (cond
+              (instance? LoadInstruction i) (when explicit? [(.slot ^LoadInstruction i)])
+              (instance? StoreInstruction i) (when explicit? [(.slot ^StoreInstruction i)])
+              (instance? IncrementInstruction i) [(.slot ^IncrementInstruction i) (.constant ^IncrementInstruction i)]
+              (instance? DiscontinuedInstruction$RetInstruction i) [(.slot ^DiscontinuedInstruction$RetInstruction i)]
+              (instance? BranchInstruction i) [(bci (.target ^BranchInstruction i))]
+              (instance? DiscontinuedInstruction$JsrInstruction i) [(bci (.target ^DiscontinuedInstruction$JsrInstruction i))]
+              (instance? TableSwitchInstruction i)
+              (let [t ^TableSwitchInstruction i lo (.lowValue t) hi (.highValue t) d (bci (.defaultTarget t))
+                    cases (into {} (map (fn [^SwitchCase c] [(.caseValue c) (bci (.target c))])) (.cases t))]
+                [d lo hi (mapv #(get cases (int %) d) (range lo (inc hi)))])
+              (instance? LookupSwitchInstruction i)
+              (let [t ^LookupSwitchInstruction i]
+                [(bci (.defaultTarget t)) (mapv (fn [^SwitchCase c] [(.caseValue c) (bci (.target c))]) (.cases t))])
+              (instance? FieldInstruction i) [(entry (.field ^FieldInstruction i))]
+              (instance? InvokeDynamicInstruction i) [(entry (.invokedynamic ^InvokeDynamicInstruction i))]
+              (instance? InvokeInstruction i) (cond-> [(entry (.method ^InvokeInstruction i))]
+                                                (= m 'invokeinterface) (conj (.count ^InvokeInstruction i)))
+              (instance? NewObjectInstruction i) [(cn (.className ^NewObjectInstruction i))]
+              (instance? NewPrimitiveArrayInstruction i) [(.newarrayCode (.typeKind ^NewPrimitiveArrayInstruction i))]
+              (instance? NewReferenceArrayInstruction i) [(cn (.componentType ^NewReferenceArrayInstruction i))]
+              (instance? NewMultiArrayInstruction i) [(cn (.arrayType ^NewMultiArrayInstruction i)) (.dimensions ^NewMultiArrayInstruction i)]
+              (instance? TypeCheckInstruction i) [(cn (.type ^TypeCheckInstruction i))]
+              (instance? ConstantInstruction$LoadConstantInstruction i) [(entry (.constantEntry ^ConstantInstruction$LoadConstantInstruction i))]
+              (instance? ConstantInstruction$ArgumentConstantInstruction i) [(long (.constantValue ^ConstantInstruction$ArgumentConstantInstruction i))]
+              :else nil)]
+    (into (into [pc m] w) (map #(if (integer? %) (long %) %)) ops)))
+
+(defn- vt-model [^CodeAttribute ca v]
+  (condp instance? v
+    StackMapFrameInfo$ObjectVerificationTypeInfo [:object (cn (.className ^StackMapFrameInfo$ObjectVerificationTypeInfo v))]
+    StackMapFrameInfo$UninitializedVerificationTypeInfo [:uninit (.labelToBci ca (.newTarget ^StackMapFrameInfo$UninitializedVerificationTypeInfo v))]
+    StackMapFrameInfo$SimpleVerificationTypeInfo
+    (get {0 :top 1 :int 2 :float 3 :double 4 :long 5 :null 6 :uninit-this} (.tag ^StackMapFrameInfo$SimpleVerificationTypeInfo v))))
+
+(defn- attr-name [^Attribute a] (.stringValue (.attributeName a)))
+
+(defn- ann-types [as] (mapv #(s (.className %)) as))
+
+(defn- model-attr [^Attribute a]
+  (condp instance? a
+    SourceFileAttribute [:SourceFile (s (.sourceFile ^SourceFileAttribute a))]
+    SignatureAttribute [:Signature (s (.signature ^SignatureAttribute a))]
+    ConstantValueAttribute [:ConstantValue (entry (.constant ^ConstantValueAttribute a))]
+    ExceptionsAttribute [:Exceptions (mapv cn (.exceptions ^ExceptionsAttribute a))]
+    InnerClassesAttribute [:InnerClasses (mapv (fn [ic] [(cn (.innerClass ic)) (some-> (.orElse (.outerClass ic) nil) cn)
+                                                          (some-> (.orElse (.innerName ic) nil) s) (long (.flagsMask ic))])
+                                               (.classes ^InnerClassesAttribute a))]
+    EnclosingMethodAttribute [:EnclosingMethod (cn (.enclosingClass ^EnclosingMethodAttribute a))
+                              (some-> (.orElse (.enclosingMethod ^EnclosingMethodAttribute a) nil) entry)]
+    NestHostAttribute [:NestHost (cn (.nestHost ^NestHostAttribute a))]
+    NestMembersAttribute [:NestMembers (mapv cn (.nestMembers ^NestMembersAttribute a))]
+    PermittedSubclassesAttribute [:PermittedSubclasses (mapv cn (.permittedSubclasses ^PermittedSubclassesAttribute a))]
+    BootstrapMethodsAttribute [:BootstrapMethods (mapv (fn [b] [(entry (.bootstrapMethod b)) (mapv entry (.arguments b))])
+                                                       (.bootstrapMethods ^BootstrapMethodsAttribute a))]
+    MethodParametersAttribute [:MethodParameters (mapv (fn [p] [(some-> (.orElse (.name p) nil) s) (long (.flagsMask p))])
+                                                       (.parameters ^MethodParametersAttribute a))]
+    RecordAttribute [:Record (mapv (fn [c] [(s (.name c)) (s (.descriptor c)) (mapv attr-name (.attributes c))])
+                                   (.components ^RecordAttribute a))]
+    RuntimeVisibleAnnotationsAttribute [:RuntimeVisibleAnnotations (ann-types (.annotations ^RuntimeVisibleAnnotationsAttribute a))]
+    RuntimeInvisibleAnnotationsAttribute [:RuntimeInvisibleAnnotations (ann-types (.annotations ^RuntimeInvisibleAnnotationsAttribute a))]
+    nil))
+
+(defn- model-code [^CodeAttribute ca]
+  (let [bci #(.labelToBci ca ^Label %)
+        insns (loop [es (seq (.elementList ca)) pc 0 out []]
+                (if-let [e (first es)]
+                  (if (instance? Instruction e)
+                    (recur (next es) (+ pc (.sizeInBytes ^Instruction e)) (conj out (model-insn ca pc e)))
+                    (recur (next es) pc out))
+                  out))
+        sub (into {} (keep (fn [^Attribute a]
+                             (condp instance? a
+                               LineNumberTableAttribute [:lines (mapv (fn [l] [(.startPc l) (.lineNumber l)]) (.lineNumbers ^LineNumberTableAttribute a))]
+                               LocalVariableTableAttribute [:locals (mapv (fn [l] [(.startPc l) (.length l) (s (.name l)) (s (.type l)) (.slot l)])
+                                                                          (.localVariables ^LocalVariableTableAttribute a))]
+                               LocalVariableTypeTableAttribute [:local-types (mapv (fn [l] [(.startPc l) (.length l) (s (.name l)) (s (.signature l)) (.slot l)])
+                                                                                   (.localVariableTypes ^LocalVariableTypeTableAttribute a))]
+                               StackMapTableAttribute [:frames (mapv (fn [^StackMapFrameInfo f]
+                                                                       [(.frameType f) (bci (.target f)) (mapv #(vt-model ca %) (.locals f))
+                                                                        (mapv #(vt-model ca %) (.stack f))])
+                                                                     (.entries ^StackMapTableAttribute a))]
+                               nil)))
+                 (.attributes ca))]
+    (merge {:max [(.maxStack ca) (.maxLocals ca)]
+            :insns insns
+            :handlers (mapv (fn [h] [(bci (.tryStart h)) (bci (.tryEnd h)) (bci (.handler h)) (some-> (.orElse (.catchType h) nil) cn)])
+                            (.exceptionHandlers ca))
+            :attrs (mapv attr-name (.attributes ca))}
+           sub)))
+
+(defn- model-member [m kind]
+  (let [as (.attributes m)]
+    (into [(long (.flagsMask (.flags m))) (s (if (= kind :field) (.fieldName m) (.methodName m)))
+           (s (if (= kind :field) (.fieldType m) (.methodType m))) (mapv attr-name as)]
+          (concat (keep model-attr as)
+                  (keep #(when (instance? CodeAttribute %) (model-code %)) as)))))
+
+(defn model-view [^bytes b]
+  (let [^ClassModel m (.parse (ClassFile/of) b)]
+    {:header [(.majorVersion m) (.minorVersion m) (long (.flagsMask (.flags m))) (cn (.thisClass m))
+              (some-> (.orElse (.superclass m) nil) cn) (mapv cn (.interfaces m))]
+     :pool (model-pool (.constantPool m))
+     :fields (mapv #(model-member % :field) (.fields m))
+     :methods (mapv #(model-member % :method) (.methods m))
+     :attrs (into [(mapv attr-name (.attributes m))] (keep model-attr (.attributes m)))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; repr/jvm's view
+
+(defn- frame-type [[k t]] (case k (:same :same1 :chop :append) t :same1x 247 :samex 251 :full 255))
+
+(defn- repr-insn [ent [pc nm & xs]]
+  (let [kind (second (ops/by-name nm))]
+    (into [pc nm]
+          (case kind
+            (:cp1 :cp2) (let [e (ent (first xs))] [(if (#{'new 'anewarray 'checkcast 'instanceof} nm) (second e) e)])
+            :multianewarray [(second (ent (first xs))) (second xs)]
+            :invokeinterface [(ent (first xs)) (second xs)]
+            :invokedynamic [(ent (first xs))]
+            (:br2 :br4) [(+ pc (first xs))]
+            :tableswitch (let [[d lo hi offs] xs] [(+ pc d) lo hi (mapv #(+ pc %) offs)])
+            :lookupswitch (let [[d pairs] xs] [(+ pc d) (mapv (fn [[m o]] [m (+ pc o)]) pairs)])
+            xs))))
+
+(defn- repr-attr [ent names [h n & items]]
+  (let [u8 #(second (ent %)) cl #(second (ent %)) opt (fn [f x] (when-not (zero? x) (f x)))]
+    (case h
+      SourceFile [:SourceFile (u8 (first items))]
+      Signature [:Signature (u8 (first items))]
+      ConstantValue [:ConstantValue (ent (first items))]
+      Exceptions [:Exceptions (mapv cl items)]
+      InnerClasses [:InnerClasses (mapv (fn [[i o nm a]] [(cl i) (opt cl o) (opt u8 nm) a]) items)]
+      EnclosingMethod [:EnclosingMethod (cl (first items)) (opt ent (second items))]
+      NestHost [:NestHost (cl (first items))]
+      NestMembers [:NestMembers (mapv cl items)]
+      PermittedSubclasses [:PermittedSubclasses (mapv cl items)]
+      BootstrapMethods [:BootstrapMethods (mapv (fn [[m args]] [(ent m) (mapv ent args)]) items)]
+      MethodParameters [:MethodParameters (mapv (fn [[nm a]] [(opt u8 nm) a]) items)]
+      Record [:Record (mapv (fn [[_ {:keys [name desc]} & as]] [(u8 name) (u8 desc) (mapv #(names (second %)) as)]) items)]
+      (RuntimeVisibleAnnotations RuntimeInvisibleAnnotations) [(keyword h) (mapv #(u8 (first %)) items)]
+      nil)))
+
+(defn- label-pcs
+  "label -> offset: each label of the symbolic Code's insns stands before the :full instruction at its place (or at the end)."
+  [full-insns sym-body]
+  (let [end (if-let [l (last full-insns)] (+ (first l) (ops/insn-length l)) 0)]
+    (loop [xs sym-body is full-insns m {}]
+      (if-let [x (first xs)]
+        (if (symbol? x)
+          (recur (next xs) is (assoc m x (if-let [i (first is)] (first i) end)))
+          (recur (next xs) (next is) m))
+        m))))
+
+(defn- repr-code
+  "The view of a Code attribute from its :full items and its symbolic items."
+  [ent [{:keys [max-stack max-locals]} [_ & insns] [_ & handlers] [_ & attrs]] [_ _ [_ & body] _ [_ & sattrs]]]
+  (let [names #(second (ent %))
+        pcs (label-pcs insns body)
+        vt (fn [x] (if (and (vector? x) (= :uninit (first x))) [:uninit (pcs (second x))] x))
+        sub (into {} (keep (fn [[[h n & items] sa]]
+                             (case h
+                               LineNumberTable [:lines (vec items)]
+                               LocalVariableTable [:locals (mapv (fn [[a l nm d i]] [a l (names nm) (names d) i]) items)]
+                               LocalVariableTypeTable [:local-types (mapv (fn [[a l nm d i]] [a l (names nm) (names d) i]) items)]
+                               StackMapTable [:frames (mapv (fn [f [l ls st]] [(frame-type f) (pcs l) (mapv vt ls) (mapv vt st)])
+                                                            items (rest sa))]
+                               nil)))
+                  (map vector attrs sattrs))]
+    (merge {:max [max-stack max-locals]
+            :insns (mapv #(repr-insn ent %) insns)
+            :handlers (mapv (fn [[a e h c]] [a e h (when-not (zero? c) (names c))]) handlers)
+            :attrs (mapv #(names (second %)) attrs)}
+           sub)))
+
+(defn repr-view [^bytes b]
+  (let [f (full/decode b)
+        [_ {:keys [minor major]} [_ & pool] {:keys [access this super interfaces]} [_ & fields] [_ & methods] [_ & attrs]] f
+        ent (sym/resolver (sym/pool-map f))
+        names #(second (ent %))
+        sf (sym/lift f)
+        sym-members (fn [k] (vec (rest (some #(when (and (seq? %) (= k (first %))) %) sf))))
+        member (fn [[_ {:keys [access name desc]} & as] [_ _ & sas]]
+                 (into [access (names name) (names desc) (mapv #(names (second %)) as)]
+                       (concat (keep #(repr-attr ent names %) as)
+                               (keep (fn [[a sa]] (when (= 'Code (first a)) (repr-code ent (drop 2 a) sa))) (map vector as sas)))))]
+    {:header [major minor access (names this) (when-not (zero? super) (names super)) (mapv names interfaces)]
+     :pool (mapv (fn [[k]] [k (ent k)]) pool)
+     :fields (mapv member fields (sym-members 'fields))
+     :methods (mapv member methods (sym-members 'methods))
+     :attrs (into [(mapv #(names (second %)) attrs)] (keep #(repr-attr ent names %) attrs))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn first-difference [a b]
+  (letfn [(d [x y path]
+            (cond (= x y) nil
+                  (and (map? x) (map? y)) (some (fn [k] (d (get x k) (get y k) (conj path k))) (distinct (concat (keys x) (keys y))))
+                  (and (sequential? x) (sequential? y) (= (count x) (count y))) (some (fn [[i p q]] (d p q (conj path i))) (map vector (range) x y))
+                  :else (str (pr-str path) ": " (let [t (pr-str x)] (subs t 0 (min 160 (count t)))) " / " (let [t (pr-str y)] (subs t 0 (min 160 (count t)))))))]
+    (d a b [])))
+
+(load-file (str (System/getProperty "user.dir") "/test/jvm/sources.ae"))
+
+(defn- rows [^String list-file]
+  (for [l (str/split-lines (slurp list-file)) :when (seq l)] (str/split l #"\t")))
+
+(defn- tsv [x] (str/replace (str x) #"[\t\n]" " "))
+
+(defn check [list-file out-file]
+  (with-open [w (arbace.java.io/writer out-file)]
+    (doseq [[nm src] (rows list-file)]
+      (let [b (jvm.sources/source-bytes src)
+            r (try (let [a (repr-view b) m (model-view b)]
+                     (if-let [d (first-difference a m)] ["differs" d] ["pass" ""]))
+                   (catch Throwable e ["unreadable" (str (.getName (class e)) ": " (.getMessage e))]))]
+        (.write w (str nm "\t" (first r) "\t" (tsv (second r)) "\n"))))))
+
+(defn- mutate-view [v]
+  (let [done (volatile! false)
+        walk (fn walk [x]
+               (cond @done x
+                     (and (map? x) (:insns x) (seq (:insns x)))
+                     (do (vreset! done true) (update x :insns (fn [is] (assoc is 0 (conj (first is) :changed)))))
+                     (map? x) (into {} (map (fn [[k y]] [k (walk y)])) x)
+                     (vector? x) (mapv walk x)
+                     :else x))
+        w (walk v)]
+    (if @done w (update-in v [:header 0] inc))))
+
+(defn control [list-file out-file]
+  (let [rs (vec (rows list-file))]
+    (with-open [w (arbace.java.io/writer out-file)]
+      (doseq [[[nm src] [nm2 src2]] (map vector rs (concat (rest rs) (take 1 rs)))]
+        (let [b (jvm.sources/source-bytes src) b2 (jvm.sources/source-bytes src2)
+              a (repr-view b)]
+          (.write w (str nm " against " nm2 "\t" (if (first-difference a (model-view b2)) "fail" "pass") "\tanother file's model\n"))
+          (.write w (str nm " mutated\t" (if (first-difference (mutate-view a) (model-view b)) "fail" "pass") "\tone instruction changed\n")))))))
+
+(let [[a b c] *command-line-args*]
+  (if (= a "control") (control b c) (check a b)))

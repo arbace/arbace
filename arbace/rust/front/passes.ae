@@ -281,13 +281,22 @@
       "copy-nonoverlapping" (mapcat op-places (rest s))
       [])))
 
+;; queue 600e: super_assert_message's operands (an Assert's message, after its condition): BoundsCheck's len and index,
+;; Overflow's two, OverflowNeg's, DivisionByZero's, RemainderByZero's, InvalidEnumConstruction's, MisalignedPointerDereference's
+(defn- assert-msg-ixs [m]
+  (case (k m) ("bounds-check" "misaligned") [1 2] "overflow" [2 3] ("overflow-neg" "div-zero" "rem-zero" "invalid-enum") [1] []))
+
+(defn- assert-msg-ops [m] (map #(nth m %) (assert-msg-ixs m)))
+
 (defn term-places [t]
   (case (k t)
     "switch" (op-places (second t))
     "drop" [[(second t) [:mut :drop]]]
     "call" (concat (op-places (second t)) (mapcat op-places (nth t 2)) [[(nth t 3) [:mut :call]]])
-    "assert" (op-places (second t))
+    "assert" (concat (op-places (second t)) (mapcat op-places (assert-msg-ops (nth t 3))))
     "return" [[(list 'place 0) [:nonmut :move]]]
+    ;; (queue 600 coroutines: super_terminator's Yield, its value, then its resume argument a MutatingUse(Yield))
+    "yield" (concat (op-places (second t)) [[(nth t 3) [:mut :yield]]])
     []))
 
 (defn- local-uses
@@ -800,7 +809,9 @@
               "switch" (assoc v 1 (op (nth v 1)))
               "drop" (assoc v 1 (f (nth v 1)))
               "call" (let [fn* (op (nth v 1)) args (mapv op (nth v 2)) dest (f (nth v 3))] (-> v (assoc 1 fn*) (assoc 2 args) (assoc 3 dest)))
-              "assert" (assoc v 1 (op (nth v 1)))
+              "assert" (let [c (op (nth v 1)) m (nth v 3)
+                             m (if-let [ixs (seq (assert-msg-ixs m))] (relist m (reduce #(update %1 %2 op) (vec m) ixs)) m)]
+                         (-> v (assoc 1 c) (assoc 3 m)))
               v))))
 
 (defn- apply-patch
@@ -1033,6 +1044,17 @@
                                  (let [t (place-tc body dest)] (and (vector? t) (= :ptr (first t)))))
                             (let [[_ m pointee] (place-tc body dest)]
                               (push (list 'assign dest (list 'aggregate (list 'rawptr (ty-form-of pointee) (boolean m)) (vec args)))))
+                            ;; queue 600c: slice_get_unchecked (lower_intrinsics.rs): the element's place `(*p)[i]`, borrowed as the
+                            ;; result's pointer type (a raw pointer's RawPtr, a reference's Ref)
+                            (and (= nm "slice_get_unchecked") (= 2 (count args)) (#{"copy" "move"} (k (first args)))
+                                 (#{"copy" "move"} (k (second args))) (empty? (place-proj (second (second args))))
+                                 (#{:ptr :ref} (first (place-tc body dest))))
+                            (let [p (second (first args))
+                                  pl (mk-place (place-local p) (conj (place-proj p) (list 'deref) (list 'index (place-local (second (second args))))))
+                                  t (place-tc body dest)]
+                              (push (list 'assign dest (if (= :ptr (first t))
+                                                         (list 'rawptr (if (nth t 1) "mut" "const") pl)
+                                                         (list 'ref (if (nth t 2) :mut :shared) pl)))))
                             (= nm "forget") (push (list 'assign dest (unit-use)))
                             (= nm "assume") (push (list 'assume (first args)))
                             (= nm "discriminant_value")
@@ -1101,6 +1123,22 @@
                                 :else x))]
           (walk t))))))
 
+(defn- opaque-in
+  "queue 600d: the opaque type of definition ID in the type T (an output's `Option<impl Trait>`), nil when none"
+  [t id]
+  (cond (and (vector? t) (= :opaque (first t)) (= id (nth t 2 nil))) t
+        (coll? t) (some #(opaque-in % id) (if (map? t) (vals t) t))
+        :else nil))
+
+(defn- at-opaque
+  "queue 600d: the part of the type BT at the place the opaque type of definition ID has in the type PAT (BT an instance
+  of PAT), nil when the shapes part"
+  [bt pat id]
+  (cond (and (vector? pat) (= :opaque (first pat)) (= id (nth pat 2 nil))) bt
+        (and (vector? pat) (vector? bt) (= (count pat) (count bt)) (or (not (keyword? (first pat))) (= (first pat) (first bt))))
+        (some (fn [[p b]] (when (opaque-in p id) (at-opaque b p id))) (map vector pat bt))
+        :else nil))
+
 (defn- hidden-type [op]
   (let [cache (or *opaque-cache* (atom {}))]
     (if (contains? @cache op)
@@ -1112,10 +1150,13 @@
         (let [d (c/def-of (:parent od))
               out (when (and d (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d)))
                     (:output (try (tc/erased-sig (:id d)) (catch Throwable _ nil))))
-              h (when (and (vector? out) (= :opaque (first out)) (= (nth out 2 nil) (nth op 2 nil)))
+              ;; (queue 600d: an opaque type inside the output, `Option<impl Iterator>`: the body's type at its place)
+              oo (opaque-in out (nth op 2 nil))
+              h (when oo
                   (let [res (tc/body-results d)]
-                    (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty (close-definer-closures (:id d))
-                            (subst-map (param-args (nth out 3 nil) (nth op 3 nil))))))]
+                    (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty (at-opaque out (nth op 2 nil))
+                            (close-definer-closures (:id d))
+                            (subst-map (param-args (nth oo 3 nil) (nth op 3 nil))))))]
           (swap! cache assoc op h)
           h)
       (let [ds (filter (fn [d] (and (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d))
@@ -1134,6 +1175,11 @@
         (map? t) (into {} (for [[a b] t] [a (reveal b)]))
         (seq? t) (apply list (map reveal t))
         :else t))
+
+(defn- reveal-safe
+  "queue 600d: T revealed (reveal), T itself when its opaque types' definers are not at hand"
+  [t]
+  (try (reveal t) (catch Throwable _ t)))
 
 (defn- has-opaque? [t] (boolean (some #(and (vector? %) (= :opaque (first %))) (tree-seq coll? seq t))))
 
@@ -1169,10 +1215,12 @@
           (cond-> (changed 0) (assoc :ret (build/ty-form (nth lts 0))))
           (update :blocks reveal-consts)))))
 
+(declare remove-uninit-drops state-transform)
+
 (def pipeline
   "Each pass's -Zdump-mir name and its function; a promoted body starts at ImpossibleClauses. Passes that change nothing
   in the corpus's bodies are identities here (ImpossibleClauses: no impossible predicates; Subtyper: no subtyping projections; AddMovesForPackedDrops: no packed drops;
-  StateTransform: no coroutines)"
+  StateTransform: below, a coroutine's)"
   [["LintAndRemoveUninhabited" (fn [b] (lint-and-remove-uninhabited b (:local-tys b) build/uninhabited-adt?))]
    ["SimplifyCfg-initial" simplify-cfg]
    ["PromoteTemps" promote-temps]
@@ -1182,6 +1230,10 @@
    ["RemoveNoopLandingPads" (fn [b] (if *panic-abort* b (remove-noop-landing-pads b)))]
    ["SimplifyCfg-post-analysis" simplify-cfg]
    ["Derefer" derefer]
+   ;; queue 600c (slice 25c): run_analysis_to_runtime_passes' drop elaboration before const checking, when the crate has
+   ;; const_precise_live_drops (the builder's :uninit-drops, core's and alloc's bodies but their recursively const-stable fns)
+   ["RemoveUninitDrops" (fn [b] (if (:uninit-drops b) (remove-uninit-drops b) b))]
+   ["SimplifyCfg-remove-false-edges" (fn [b] (if (:uninit-drops b) (simplify-cfg b) b))]
    ["AddCallGuards" add-call-guards]
    ["PostAnalysisNormalize" post-analysis-normalize]
    ["Subtyper" identity]
@@ -1190,7 +1242,8 @@
    ["AddMovesForPackedDrops" identity]
    ["EraseDerefTemps" erase-deref-temps]
    ["ElaborateBoxDerefs" elaborate-box-derefs]
-   ["StateTransform" identity]
+   ;; queue 600 coroutines: a coroutine's body its resume function, its drop shim and layout beside it
+   ["StateTransform" #(state-transform %)]
    ["LowerIntrinsics" lower-intrinsics]
    ["RemovePlaceMention" remove-place-mention]
    ;; queue 512: no RemoveNoopLandingPads here (474 ran it again before this pass): rustc's runtime MIR after
@@ -1377,6 +1430,8 @@
                    (gather-op f)
                    (doseq [a args] (gather-op a))
                    (when target (create dest) (gather-init dest :non-panic-path-only)))
+          ;; (queue 600 coroutines: a Yield moves its value out and initializes its resume argument, InitKind::Deep)
+          "yield" (do (gather-op (second t)) (create (nth t 3)) (gather-init (nth t 3) :deep))
           nil)))
     @md))
 
@@ -1434,6 +1489,11 @@
   (let [[r path] (find-path md p)]
     (and (= :exact r) (not (some #(contains? state %) (children md path))))))
 
+(def ^:dynamic *skip-unreachable-unwind*
+  "queue 600c (slice 25c): MaybeInitializedPlaces' skipping_unreachable_unwind, ElaborateDrops' (RemoveUninitDrops' analysis
+  goes without it)"
+  true)
+
 (defn- maybe-places
   "The fixpoint of MaybeInitializedPlaces (INIT? true: exclude_inactive_in_otherwise, skipping_unreachable_unwind) or
   MaybeUninitializedPlaces (mark_inactive_variants_as_uninit, DEAD-UNWINDS skipped): each block's entry state (a set of
@@ -1466,7 +1526,7 @@
                 tloc [bb (count (:stmts blk))]
                 ;; get_terminator_edges before the terminator's effect
                 skip-unwind? (and (= "drop" (k t)) (= "cleanup" (k (nth t 3)))
-                                  (if init? (unwind-dead? md (second t) st) (contains? dead-unwinds bb)))
+                                  (if init? (and *skip-unreachable-unwind* (unwind-dead? md (second t) st)) (contains? dead-unwinds bb)))
                 st (reduce upd st (location-effects body md tloc))
                 prop (fn [target s]
                        (let [old (nth @entry target) nw (if old (into old s) s)]
@@ -1484,6 +1544,12 @@
                          (let [[r mpi] (find-path md dest)
                                st (if (= :exact r) (reduce (fn [s c] (if init? (conj s c) (disj s c))) st (children md mpi)) st)]
                            (prop target st))))
+              ;; (queue 600 coroutines: a Yield's edges, the drop target's before the resume argument's return effect)
+              "yield" (let [[_ _ resume rarg drop] t]
+                        (when drop (prop drop st))
+                        (let [[r mpi] (find-path md rarg)
+                              st (if (= :exact r) (reduce (fn [s c] (if init? (conj s c) (disj s c))) st (children md mpi)) st)]
+                          (prop resume st)))
               "switch" (if-let [[ep variants] (switch-int-data body bb t)]
                          (do (doseq [[i [_ target]] (map-indexed vector (nth t 2))]
                                (let [active (nth variants i)
@@ -1512,14 +1578,66 @@
               st0 (range i)))))
 
 ;; ---------------------------------------------------------------------------------------------
+;; RemoveUninitDrops (remove_uninit_drops.rs): before ElaborateDrops when the crate has const_precise_live_drops (core, alloc;
+;; post_drop_elaboration::checking_enabled), a drop of a place no part of which that needs drop may be initialized is a goto
+
+(declare adt-variants)
+
+(defn- uninit-drop-needed?
+  "is_needs_drop_and_init: whether the drop of type T at move path MPI may drop something (STATE the maybe-initialized paths)"
+  [md state t mpi]
+  (if (or (not (contains? state mpi)) (not (build/needs-drop? t)))
+    false
+    (let [field-ok (fn [base i ft]
+                     (if-let [c (get (:projections md) [base [:field i]])]
+                       (uninit-drop-needed? md state ft c)
+                       (build/needs-drop? ft)))]
+      (case (first t)
+        :adt (if (or (union? t) (adt-dtor? t) (box? t) (= "core::mem::manually_drop::ManuallyDrop" (second t))
+                     (and (number? (second t)) (some #(= "Lang(ManuallyDrop)" (:parsed %)) (:attrs (:node (c/def-of (second t)))))))
+               true
+               (let [vs (adt-variants t)
+                     enum? (tc/enum? (second t))]
+                 (boolean
+                  (some (fn [[vi _ fs]]
+                          (let [base (if enum? (get (:projections md) [mpi [:downcast vi]]) mpi)]
+                            (if (and enum? (nil? base))
+                              (some (fn [[_ ft]] (build/needs-drop? ft)) fs)
+                              (some (fn [[i [_ ft]]] (field-ok base i ft)) (map-indexed vector fs)))))
+                        vs))))
+        :tuple (boolean (some (fn [[i ft]] (field-ok mpi i ft)) (map-indexed vector (second t))))
+        true))))
+
+(defn remove-uninit-drops
+  "RemoveUninitDrops: each drop whose place's move path is exact and nothing of which that needs drop may be initialized
+  before it (MaybeInitializedPlaces with exclude_inactive_in_otherwise, unwinds not skipped; an unreachable block's drop
+  kept) becomes a goto to its target"
+  [body]
+  (let [md (gather-moves body)
+        entry (binding [*skip-unreachable-unwind* false] (maybe-places body md true nil))
+        bs (vec (for [[bb blk] (map-indexed vector (:blocks body))]
+                  (let [t (:term blk)]
+                    (if (= "drop" (k t))
+                      (let [st (binding [*skip-unreachable-unwind* false] (state-before body md entry true [bb (count (:stmts blk))]))
+                            [r mpi] (find-path md (second t))]
+                        (if (and st (= :exact r) (not (uninit-drop-needed? md st (place-tc body (second t)) mpi)))
+                          (assoc blk :term (list 'goto (nth t 2)))
+                          blk))
+                      blk))))]
+    (if (= bs (:blocks body)) body (assoc body :blocks bs))))
+
+;; ---------------------------------------------------------------------------------------------
 ;; ElaborateDrops (elaborate_drops.rs, elaborate_drop.rs's DropCtxt): drops made static, conditional on a drop flag,
 ;; open (a field, variant or element ladder) or dead, by the places' maybe-initialized and maybe-uninitialized states
 
 (defn- bool-const [v] (list 'const (str "const " v) (build/ty-form [:bool]) (list 'scalar (if v 1 0) 1)))
 
 (defn- drop-fn-operand [t]
+  ;; (queue 600e (C2's drop glue): the function's type as MIR writes it, `for<'a> fn(&'a mut Vec<u8>) {<Vec<u8> as
+  ;; std::ops::Drop>::drop}` (build/ty-form), as the record's shim compares it; the placeholder where it cannot be printed)
   (let [ft [:fndef "core::ops::drop::Drop::drop" [t]]]
-    (list 'const (str "<" (build/ty-text t) " as std::ops::Drop>::drop") (with-meta (list 'ty "fn" '(other "fndef")) {:tc ft}) '(zst))))
+    (list 'const (str "<" (build/ty-text t) " as std::ops::Drop>::drop")
+          (with-meta (try (build/ty-form ft) (catch Throwable _ (list 'ty "fn" '(other "fndef")))) {:tc ft}) '(zst))))
 
 (defn- into-action [u] (if (= :in-cleanup u) '(terminate "cleanup") (list 'cleanup (second u))))
 
@@ -1566,6 +1684,8 @@
                        (swap! patch update :blocks conj {:cleanup (boolean cleanup) :stmts (vec stmts) :after-dbg [] :term term}) i))
         new-temp! (fn [t] (let [i (+ nl (count (:locals @patch)))] (swap! patch update :locals conj t) i))
         patch-term! (fn [bb t] (swap! patch assoc-in [:terms bb] t))
+        ;; (a block the patch made: its terminator replaced in place)
+        patch-new-term! (fn [bb t] (swap! patch assoc-in [:blocks (- bb nb) :term] t))
         add-assign! (fn [loc p rv] (swap! patch update :stmts conj [loc (list 'assign p rv)]))
         resume-block! (fn [] (or (:resume @patch) (let [b (new-block! true '(resume))] (swap! patch assoc :resume b) b)))
         unreachable-cleanup! (fn [] (or (:unreachable-cleanup @patch) (let [b (new-block! true '(unreachable))] (swap! patch assoc :unreachable-cleanup b) b)))
@@ -1575,20 +1695,25 @@
         cur (atom nil)    ; [init-state uninit-state] at the drop being elaborated
         seek! (fn [loc] (reset! cur [(or (state-before body md inits-entry true loc) #{}) (or (state-before body md uninits-entry false loc) #{})]))
         mi (fn [path] [(contains? (first @cur) path) (contains? (second @cur) path)])
+        shim? (:drop-shim body)
         drop-style (fn [path mode]
+                     (if shim?
+                       ;; queue 600 (C6): DropShimElaborator's drop_style, a shallow drop static, a deep one open
+                       (if (= mode :shallow) :static :open)
                      (let [[init uninit multi]
                            (if (= mode :shallow)
                              (conj (mi path) false)
                              (let [cs (children md path) ss (map mi cs)]
                                [(boolean (some first ss)) (boolean (some second ss)) (not= 1 (count cs))]))]
-                       (cond (not init) :dead (not uninit) :static (not multi) :conditional :else :open)))
+                       (cond (not init) :dead (not uninit) :static (not multi) :conditional :else :open))))
         drop-flags-for (fn [path mode] (if (= mode :shallow)
                                          (keep identity [(get @flags path)])
                                          (keep #(get @flags %) (children md path))))
         child-matching (fn [path pred] (loop [c (get-in md [:paths path :first-child])]
                                          (when c (if (pred (peek (place-proj (get-in md [:paths c :place])))) c (recur (get-in md [:paths c :next-sibling]))))))
         field-subpath (fn [path i] (child-matching path #(and (= "field" (k %)) (= i (second %)))))
-        downcast-subpath (fn [path vi] (child-matching path #(and (= "downcast" (k %)) (= vi (nth % 2)))))
+        ;; (a drop shim's: no move paths, a downcast's subpath the shim's one path, DropShimElaborator's Some(()))
+        downcast-subpath (fn [path vi] (if shim? path (child-matching path #(and (= "downcast" (k %)) (= vi (nth % 2))))))
         deref-subpath (fn [path] (child-matching path #(= "deref" (k %))))
         ty-of (fn [p] (if (< (place-local p) nl) (place-tc body p)
                           (reduce #(proj-tc body %1 %2) (nth (:locals @patch) (- (place-local p) nl)) (place-proj p))))
@@ -1686,8 +1811,11 @@
             (open-drop-for-box-contents [d t succ unwind]
               (let [inner (first (nth t 2))
                     it (build/ty-text inner)
-                    unique-f (with-meta (list 'ty (str "std::ptr::Unique<" it ">") '(other "adt")) {:tc [:adt "core::ptr::unique::Unique" [inner]]})
-                    nonnull-f (with-meta (list 'ty (str "std::ptr::NonNull<" it ">") '(other "adt")) {:tc [:adt "core::ptr::non_null::NonNull" [inner]]})
+                    ;; (queue 600e (C2's drop glue): Unique's and NonNull's types as MIR writes them (build/ty-form), as the
+                    ;; record's shim compares them; the placeholder where they cannot be printed)
+                    form-of (fn [t txt] (with-meta (try (build/ty-form t) (catch Throwable _ (list 'ty txt '(other "adt")))) {:tc t}))
+                    unique-f (form-of [:adt "core::ptr::unique::Unique" [inner]] (str "std::ptr::Unique<" it ">"))
+                    nonnull-f (form-of [:adt "core::ptr::non_null::NonNull" [inner]] (str "std::ptr::NonNull<" it ">"))
                     ptr-t [:ptr false inner]
                     pl (new-temp! ptr-t)
                     interior (mk-place pl [(list 'deref)])
@@ -1711,26 +1839,60 @@
                             (drop-flag-test-block d (open-drop-for-box-contents d t succ unwind) csucc cunwind))
                           (adt-dtor? t) (drop-flag-test-block d (destructor-call-block d csucc cunwind) csucc cunwind)
                           :else csucc)))))
+            ;; queue 600 (C6): DropCtxt's drop_loop and drop_loop_trio_for_slice (a slice's elements dropped in a loop, its length
+            ;; the pointer's metadata), the blocks and temporaries in rustc's order
+            (drop-loop [d succ cur len ety unwind]
+              (let [usize [:uint "usize"]
+                    ptr (new-temp! [:ptr true ety])
+                    can-go (new-temp! [:bool])
+                    one (list 'const "const 1_usize" (build/ty-form usize) '(scalar 1 8))
+                    cl (= :in-cleanup unwind)
+                    db (new-block! cl '(unreachable)
+                                   [(list 'assign (mk-place ptr []) (list 'rawptr "mut" (mk-place (place-local (:place d)) (conj (vec (place-proj (:place d))) (list 'index cur)))))
+                                    (list 'assign (mk-place cur []) (list 'binop "Add" (list 'move (mk-place cur [])) one))])
+                    lb (new-block! cl (list 'switch (list 'move (mk-place can-go [])) [[0 db]] succ)
+                                   [(list 'assign (mk-place can-go []) (list 'binop "Eq" (list 'copy (mk-place cur [])) (list 'copy (mk-place len []))))])]
+                (patch-new-term! db (list 'drop (mk-place ptr [(list 'deref)]) lb (into-action unwind) false nil))
+                lb))
+            (open-drop-for-slice [d ety]
+              (let [usize [:uint "usize"]
+                    len (new-temp! usize)
+                    cur (new-temp! usize)
+                    unwind (:unwind d)
+                    unwind (if (= :in-cleanup unwind) :in-cleanup [:to (drop-loop d (second unwind) cur len ety :in-cleanup)])
+                    lb (drop-loop d (:succ d) cur len ety unwind)
+                    db (new-block! (= :in-cleanup unwind) (list 'goto lb)
+                                   [(list 'assign (mk-place len []) (list 'unop "PtrMetadata" (list 'copy (mk-place (place-local (:place d)) []))))
+                                    (list 'assign (mk-place cur []) (list 'use (list 'const "const 0_usize" (build/ty-form usize) '(scalar 0 8))))])]
+                (drop-flag-test-block d (drop-flag-reset-block d :deep db unwind) (:succ d) unwind)))
             (open-drop [d]
               (let [t (ty-of (:place d))]
                 (case (first t)
-                  :closure (open-drop-for-tuple d (get build/*closure-tys* (second t)))
+                  :slice (open-drop-for-slice d (second t))
+                  :closure (open-drop-for-tuple d (build/closure-upvar-tys t))   ; (queue 600: a library closure's upvars its data's)
                   :tuple (open-drop-for-tuple d (second t))
                   :adt (open-drop-for-adt d t)
                   :dyn (complete-drop d (:succ d) (:unwind d))
-                  (throw (ex-info "passes: an open drop of" {:what (str "an open drop of " (first t))})))))]
-      ;; collect_drop_flags
-      (doseq [[bb blk] (map-indexed vector (:blocks body))
-              :let [t (:term blk)] :when (= "drop" (k t))
+                  (do (when (System/getenv "PASSES_TRACE") (binding [*out* *err*] (println "passes: open drop of" (pr-str (:place d)) (pr-str t))))
+                      (throw (ex-info "passes: an open drop of" {:what (str "an open drop of " (first t))}))))))]
+      ;; queue 600 (C6): drop_glue's shim (shim.rs' build_drop_shim): bb0's goto patched to the open drop of *_1, its succ bb1's
+      ;; return, its unwind a resume block
+      (when shim?
+        (elaborate-drop {:place (mk-place 1 [(list 'deref)]) :path :shim :succ 1 :unwind [:to (resume-block!)]} 0))
+      ;; collect_drop_flags (queue 600d: a place that needs no drop, an opaque type revealed, has none, its drop removed
+      ;; below: print_const_str_literal's `Option<impl Iterator>`, its hidden type's)
+      (doseq [[bb blk] (when-not shim? (map-indexed vector (:blocks body)))
+              :let [t (:term blk)] :when (and (= "drop" (k t)) (build/needs-drop? (reveal-safe (place-tc body (second t)))))
               :let [[r path] (find-path md (second t))] :when (= :exact r)]
         (seek! [bb (count (:stmts blk))])
         (doseq [c (children md path)]
           (let [[i u] (mi c)] (when (and i u (not (get @flags c))) (swap! flags assoc c (new-temp! [:bool]))))))
       ;; elaborate_drops
-      (doseq [[bb blk] (map-indexed vector (:blocks body))
+      (doseq [[bb blk] (when-not shim? (map-indexed vector (:blocks body)))
               :let [t (:term blk)] :when (= "drop" (k t))
               :let [[_ p target u _ dropline] t]]
-        (if-not (build/needs-drop? (place-tc body p))
+        ;; (queue 600d: ElaborateDrops' typing env is post-analysis: an opaque type revealed, its hidden type's need)
+        (if-not (build/needs-drop? (reveal-safe (place-tc body p)))
           (patch-term! bb (list 'goto target))
           (let [[r path] (find-path md p)]
             (when (= :exact r)
@@ -1774,3 +1936,516 @@
             b (apply-patch b (:stmts p))]
         (reduce (fn [b [bb t]] (cond-> (assoc-in b [:blocks bb :term] t) (= "unreachable" (k t)) (assoc-in [:blocks bb :stmts] [])))
                 b (:terms p))))))
+
+(defn- reborrow-copies
+  "InstSimplify's simplify_ref_deref: `&mut (*_n)` of a `&mut T` local `_n` (no other projection) is `copy _n`"
+  [body]
+  (update body :blocks
+          (fn [bs] (mapv (fn [b] (update b :stmts (fn [ss] (mapv (fn [st]
+                                                                 (let [[a pl rv] (when (seq? st) st)]
+                                                                   (if (and (= 'assign a) (seq? rv) (= 'ref (first rv)) (= :mut (second rv))
+                                                                            (let [q (nth rv 2)] (and (seq? q) (= 3 (count q)) (= "deref" (k (nth q 2)))
+                                                                                                     (let [t (nth (:local-tys body) (place-local q))] (and (= :ref (first t)) (true? (nth t 2)))))))
+                                                                     (list 'assign pl (list 'use (list 'copy (mk-place (place-local (nth rv 2)) []))))
+                                                                     st)))
+                                                               ss))))
+                         bs))))
+
+(defn dedup-switch-targets
+  "queue 600e (the host's review batch F, 1): InstSimplify's simplify_duplicate_switch_targets (make_shim runs InstSimplify::
+  BeforeInline): a switch's targets that are its otherwise dropped (an enum's drop ladder: `[0: bb3, 2: bb6, otherwise: bb1]`
+  where a variant without drop joins the otherwise)"
+  [body]
+  (update body :blocks
+          (fn [bs] (mapv (fn [blk]
+                           (let [t (:term blk)]
+                             (if (and (seq? t) (= "switch" (k t)) (vector? (nth t 2 nil)) (some #(= (nth t 3) (second %)) (nth t 2)))
+                               (assoc blk :term (with-meta (apply list (assoc (vec t) 2 (vec (remove #(= (nth t 3) (second %)) (nth t 2))))) (meta t)))
+                               blk)))
+                         bs))))
+
+(defn drop-shim
+  "queue 600 (C6): drop_glue::<T>'s shim body (compiler/rustc_mir_transform/src/shim.rs' build_drop_shim: `_1: &mut T`, bb0 a goto
+  to bb1's return, the drop of *_1 elaborated open at bb0 by DropShimElaborator: no move paths, each field's drop a plain drop
+  terminator), then make_shim's passes: RemoveNoopLandingPads, SimplifyCfg, InstSimplify's reborrow, AbortUnwindingCalls,
+  CriticalCallEdges; T concrete, within the run's solver"
+  [t]
+  (let [unit [:tuple []] rt [:ref [:re-erased] true t]
+        b {:name (str "drop_glue " (pr-str t)) :args 1 :ret (build/ty-form unit) :drop-shim true
+           :locals [{:mut true :scope 0 :ty (build/ty-form unit)} {:mut false :scope 0 :ty (build/ty-form rt)}]
+           :local-tys [unit rt] :scopes [[nil nil nil nil false]] :debug []
+           :blocks [{:cleanup false :stmts [] :after-dbg [] :term '(goto 1)} {:cleanup false :stmts [] :after-dbg [] :term '(return)}]}]
+    (-> b elaborate-drops (dissoc :drop-shim) remove-noop-landing-pads simplify-cfg reborrow-copies dedup-switch-targets abort-unwinding-calls add-call-guards)))
+
+(defn fnptr-shim
+  "queue 600 (C6): a function item's FnPtrShim (compiler/rustc_mir_transform/src/shim.rs' make_shim: build_call_shim with
+  CallKind::Indirect and the trait's adjustment, Identity for FnOnce, a deref of `_1` for Fn and FnMut; the arguments untupled,
+  `_2` the spread argument of the \"rust-call\" ABI): `_0 = move _1(move (_2.0), ..) -> [return: bb1, unwind continue]`, bb1
+  a return. KIND :fn-once, :fn-mut or :fn; F the function item's or pointer's type, ARGS-TUPLE the trait's argument tuple,
+  OUTPUT its output; make_shim's passes leave it as built. The callee operand is the receiver, as CallKind::Indirect's: `move _1`
+  for FnOnce, `move (*_1)` for Fn and FnMut (Adjustment::Deref's Operand::Move: queue 600e, rustc's MIR, which pack-compare judges
+  a native shim by, the records' `<fn item as FnMut>::call_mut` shims; codegen calls a FnDef operand's instance directly,
+  runtime-body resolving it from the operand's type, and a pointer's value)"
+  [kind f args-tuple output]
+  (let [self-t (case kind :fn-once f :fn [:ref [:re-erased] false f] :fn-mut [:ref [:re-erased] true f])
+        ins (second args-tuple)
+        ;; queue 600c (slice 28c): the call's span the shim's, build_call_shim's tcx.def_span of the trait's method (its
+        ;; declaration in core/src/ops/function.rs): a #[track_caller] item's caller location (rustc_demangle's `Result::unwrap`
+        ;; as FnMut, unwrap_failed's Location core/src/ops/function.rs:166:5)
+        callee (with-meta (list 'move (mk-place 1 (if (= kind :fn-once) [] [(list 'deref)])))
+                 {:call-loc [(str @(requiring-resolve 'arbace.rust.front.core-check/rustc-src-prefix) "library/core/src/ops/function.rs")
+                             (case kind :fn 79 :fn-mut 166 :fn-once 250) 5]})]
+    {:name (str "fnptr_shim " (pr-str f)) :args 2 :spread-arg 2 :ret (build/ty-form output)
+     :locals [{:mut true :scope 0 :ty (build/ty-form output)} {:mut false :scope 0 :ty (build/ty-form self-t)}
+              {:mut false :scope 0 :ty (build/ty-form args-tuple)}]
+     :local-tys [output self-t args-tuple] :scopes [[nil nil nil nil false]] :debug []
+     :blocks [{:cleanup false :stmts [] :after-dbg []
+               :term (list 'call callee (vec (for [[i t] (map-indexed vector ins)] (list 'move (mk-place 2 [(list 'field i (build/ty-form t))]))))
+                           (mk-place 0 []) 1 '(continue))}
+              {:cleanup false :stmts [] :after-dbg [] :term '(return)}]}))
+
+(defn closure-call-shim
+  "queue 600 (C6 L2): a closure's call shims (compiler/rustc_mir_transform/src/shim.rs' build_call_shim, then make_shim's passes),
+  C the closure's type, ARGS-TUPLE the trait's argument tuple, OUTPUT its output. KIND :vtable, the VTableShim of FnOnce::call_once
+  (a Box<dyn FnOnce> vtable's entry; Adjustment::Deref of a `*mut C` receiver): `_0 = <C as FnOnce<A>>::call_once(move (*_1),
+  move _2)`; KIND :once, the ClosureOnceShim of a Fn or FnMut closure called as FnOnce (Adjustment::RefMut): `_3 = &mut _1; _0 =
+  <C as FnMut<A>>::call_mut(move _3, move _2)`, then the drop of `_1` (on unwind too, the drop a landing pad of its own when C
+  needs drop: RemoveNoopLandingPads with the instance's facts makes a glue-less drop's pad a nop). The callee operands are the
+  trait methods' constants at [C A], which the build resolves. Both are \"rust-call\" (build_call_shim's spread_arg: `_2` arrives
+  spread, one parameter a field, rebuilt in memory)"
+  [kind c args-tuple output needs-drop?]
+  (let [;; (queue 600e (C2): the call's span the shim's, build_call_shim's tcx.def_span of the instance's def, FnOnce::call_once's
+        ;; declaration for both shims, core/src/ops/function.rs:250:5, as the records' shims carry it)
+        loc [(str @(requiring-resolve 'arbace.rust.front.core-check/rustc-src-prefix) "library/core/src/ops/function.rs") 250 5]
+        unit (fn [d] (let [f [:fndef d [c args-tuple]]] (with-meta (list 'const (build/fn-const-text f) (build/ty-form f) '(zst)) {:call-loc loc})))
+        ty build/ty-form]
+    (case kind
+      :vtable
+      (let [rt [:ptr true c]]
+        (-> {:name (str "closure_shim vtable " (pr-str c)) :args 2 :spread-arg 2 :ret (ty output)
+             :locals [{:mut true :scope 0 :ty (ty output)} {:mut false :scope 0 :ty (ty rt)} {:mut false :scope 0 :ty (ty args-tuple)}]
+             :local-tys [output rt args-tuple] :scopes [[nil nil nil nil false]] :debug []
+             :blocks [{:cleanup false :stmts [] :after-dbg []
+                       :term (list 'call (unit "core::ops::function::FnOnce::call_once")
+                                   [(list 'move (mk-place 1 [(list 'deref)])) (list 'move (mk-place 2 []))] (mk-place 0 []) 1 '(continue))}
+                      {:cleanup false :stmts [] :after-dbg [] :term '(return)}]}
+            abort-unwinding-calls add-call-guards))
+      :once
+      (let [mr [:ref [:re-erased] true c]]
+        (-> {:name (str "closure_shim once " (pr-str c)) :args 2 :spread-arg 2 :ret (ty output)
+             :locals [{:mut true :scope 0 :ty (ty output)} {:mut false :scope 0 :ty (ty c)} {:mut false :scope 0 :ty (ty args-tuple)}
+                      {:mut false :scope 0 :ty (ty mr)}]
+             :local-tys [output c args-tuple mr] :scopes [[nil nil nil nil false]] :debug []
+             :blocks (cond-> [{:cleanup false :stmts [(list 'assign (mk-place 3 []) (list 'ref :mut (mk-place 1 [])))] :after-dbg []
+                               :term (list 'call (unit "core::ops::function::FnMut::call_mut")
+                                           [(list 'move (mk-place 3 [])) (list 'move (mk-place 2 []))] (mk-place 0 []) 1
+                                           '(cleanup 3))}
+                              {:cleanup false :stmts [] :after-dbg [] :term (list 'drop (mk-place 1 []) 2 '(continue) false nil)}
+                              {:cleanup false :stmts [] :after-dbg [] :term '(return)}]
+                       ;; (queue 600c: the landing pad also when C needs no drop: a shim runs no ElaborateDrops, and
+                       ;; RemoveNoopLandingPads keeps a pad with a Drop; marked :param-drop, the pad rustc's MIR keeps, codegen's
+                       ;; call no invoke, its return block not merged, the pad's blocks `unreachable`: OsFunctions::DEFAULT's closures)
+                       true (into [{:cleanup true :stmts [] :after-dbg []
+                                    :term (cond-> (list 'drop (mk-place 1 []) 4 '(terminate "cleanup") false nil)
+                                            (not needs-drop?) (concat [:param-drop]) true (#(apply list %)))}
+                                   {:cleanup true :stmts [] :after-dbg [] :term '(resume)}]))}
+            simplify-cfg abort-unwinding-calls add-call-guards)))))
+
+(defn trivially-pure-clone-copy?
+  "Ty::is_trivially_pure_clone_copy: a type whose Clone is a copy InstSimplify may make (bool, char, !, the numbers, a function
+  item, a shared reference, a raw pointer; an array of such, a tuple of at most three)"
+  [t]
+  (case (when (vector? t) (first t))
+    (:bool :char :never :int :uint :float :fndef :ptr) true
+    :ref (not (nth t 2))
+    :array (trivially-pure-clone-copy? (second t))
+    :tuple (and (<= (count (second t)) 3) (every? trivially-pure-clone-copy? (second t)))
+    false))
+
+(defn clone-shim
+  "queue 600d (C6 L2): Clone::clone's CloneShim for T (compiler/rustc_mir_transform/src/shim.rs' build_clone_shim, then
+  make_shim's passes), `_1: &T`: a function item's or pointer's copy_shim (`_0 = copy (*_1)`); a closure's or tuple's
+  tuple_like_shim over FIELD-TYS (the upvars' or the fields' types): bb0 a goto to the first clone, bb1 the resume, bb2 the
+  return, then clone_fields' blocks, each field's `_k = &(*_1).i; _0.i = <Ti as Clone>::clone(move _k)` unwinding to the drop
+  of the fields cloned before it. Then RemoveNoopLandingPads (no instance facts: a drop is no nop), SimplifyCfg, InstSimplify's
+  simplify_primitive_clone (a trivially pure clone copy's call `_0.i = copy (*_k)` and a goto), AbortUnwindingCalls,
+  CriticalCallEdges"
+  [t field-tys]
+  (let [ty build/ty-form rt [:ref [:re-erased] false t]
+        base {:name (str "closure_shim clone " (pr-str t)) :args 1 :ret (ty t)
+              :locals [{:mut true :scope 0 :ty (ty t)} {:mut false :scope 0 :ty (ty rt)}]
+              :local-tys [t rt] :scopes [[nil nil nil nil false]] :debug []}
+        blk (fn [term & [cleanup stmts]] {:cleanup (boolean cleanup) :stmts (vec stmts) :after-dbg [] :term term})]
+    (if (nil? field-tys)
+      (-> base (assoc :blocks [(blk '(return) false [(list 'assign (mk-place 0 []) (list 'use (list 'copy (mk-place 1 [(list 'deref)]))))])]))
+      (let [n (count field-tys)
+            fcall (fn [ft] (let [f [:fndef "core::clone::Clone::clone" [ft]]] (list 'const (build/fn-const-text f) (ty f) '(zst))))
+            ;; clone_fields: field i's clone block 3+2i, its drop's cleanup block 4+2i; each clone unwinds to the previous drop
+            ;; (the first to bb1's resume), each drop to the one before it
+            fields (vec (mapcat (fn [i ft]
+                                  (let [r (+ 2 i) dest (mk-place 0 [(list 'field i (ty ft))]) unwind (if (zero? i) 1 (+ 2 (* 2 i)))]
+                                    [(blk (list 'call (fcall ft) [(list 'move (mk-place r []))] dest (+ 5 (* 2 i)) (list 'cleanup unwind)) false
+                                          [(list 'assign (mk-place r []) (list 'ref :shared (mk-place 1 [(list 'deref) (list 'field i (ty ft))])))])
+                                     (blk (list 'drop dest unwind '(terminate "cleanup") false nil) true)]))
+                                (range) field-tys))
+            refs (for [ft field-tys] [:ref [:re-erased] false ft])
+            b (-> base
+                  (update :locals into (for [r refs] {:mut false :scope 0 :ty (ty r)}))
+                  (update :local-tys into refs)
+                  (assoc :blocks (-> [(blk (list 'goto 3)) (blk '(resume) true) (blk '(return))] (into fields) (conj (blk '(goto 2))))))
+            pure (set (for [ft field-tys :when (trivially-pure-clone-copy? ft)] (fcall ft)))
+            prim (fn [body]
+                   (update body :blocks
+                           (fn [bs] (mapv (fn [b] (let [t (:term b)]
+                                                    (if (and (seq? t) (= "call" (k t)) (pure (nth t 1)) (nth t 4))
+                                                      (let [[_ _ [arg] dest target] t]
+                                                        (-> b (update :stmts conj (list 'assign dest (list 'use (list 'copy (mk-place (place-local (second arg)) [(list 'deref)])))))
+                                                            (assoc :term (list 'goto target))))
+                                                      b)))
+                                          bs))))]
+        (-> b remove-noop-landing-pads simplify-cfg prim abort-unwinding-calls add-call-guards)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; StateTransform (queue 600 coroutines; rustc_mir_transform/src/coroutine/{mod,layout,drop}.rs, rustc_mir_dataflow/src/impls'
+;; MaybeLiveLocals, MaybeStorageLive, MaybeBorrowedLocals, MaybeRequiresStorage): a coroutine's body becomes its resume
+;; function (`_1: Pin<&mut G>`, `_2` the resume argument, its return CoroutineState<Y, R>), the locals live across a yield
+;; saved in the coroutine's variants (its layout, :coroutine-layout, mono's), the drop shim beside it (:coroutine-drop)
+
+(defn- co-indirect? [p] (boolean (some #(= "deref" (k %)) (place-proj p))))
+(defn- co-plain [p] (when (empty? (place-proj p)) (place-local p)))
+
+(defn- co-def-use
+  "DefUse::for_place: :def, :use, :partial or :non-use"
+  [p [kind ctx]]
+  (cond (= ctx :place-mention) :use
+        (= kind :nonuse) :non-use
+        (and (= kind :mut) (#{:call :yield :store} ctx)) (cond (co-indirect? p) :use (empty? (place-proj p)) :def :else :partial)
+        (and (= kind :mut) (= ctx :set-discriminant)) (if (co-indirect? p) :use :partial)
+        :else :use))
+
+(defn- co-index-locals [p] (for [e (place-proj p) :when (= "index" (k e))] (second e)))
+
+(defn- co-live-apply
+  "LivenessTransferFunction over [place context] pairs in the visitor's order: a def kills (not a call's destination, the
+  return edge's), a use gens, a yield's resume argument untouched; the projections' index locals gen"
+  [st pcs]
+  (reduce (fn [st [p ctx]]
+            (if (= ctx [:mut :yield])
+              st
+              (let [st (case (co-def-use p ctx)
+                         :def (if (= ctx [:mut :call]) st (disj st (place-local p)))
+                         :use (conj st (place-local p))
+                         st)]
+                (into st (co-index-locals p)))))
+          st pcs))
+
+(defn- co-liveness-out
+  "MaybeLiveLocals (backward): each block's state at its end (before its terminator's effect), the call's return edge
+  killing its destination, a yield's edges applying its resume argument's def"
+  [bs]
+  (let [n (count bs)
+        tr (fn [out b] (let [blk (nth bs b) st (co-live-apply out (term-places (:term blk)))]
+                         (reduce (fn [st s] (co-live-apply st (stmt-places s))) st (rseq (vec (:stmts blk))))))
+        edge (fn [t s st]
+               (case (k t)
+                 "call" (if (= s (nth t 4)) (if-let [l (co-plain (nth t 3))] (disj st l) st) st)
+                 "yield" (let [p (nth t 3)]
+                           (case (co-def-use p [:mut :yield]) :def (disj st (place-local p)) :use (conj st (place-local p)) st))
+                 st))
+        order (postorder bs)]
+    (loop [ins (vec (repeat n #{})) outs (vec (repeat n #{}))]
+      (let [[ins2 outs2] (reduce (fn [[ins outs] b]
+                                   (let [t (:term (nth bs b))
+                                         out (reduce (fn [acc s] (into acc (edge t s (nth ins s)))) #{} (distinct (successors t)))
+                                         in (tr out b)]
+                                     [(assoc ins b in) (assoc outs b out)]))
+                                 [ins outs] order)]
+        (if (and (= ins2 ins) (= outs2 outs)) outs (recur ins2 outs2))))))
+
+(defn- co-fwd-block
+  "A forward analysis AN's effects over block B from ENTRY (early then primary, statement by statement, then the
+  terminator's); VISIT called with each location and its state after the early effect; the exit state"
+  [an bs b entry visit]
+  (let [blk (nth bs b) ss (vec (:stmts blk))
+        st (reduce (fn [st i] (let [s (nth ss i) loc [b i] st ((:early-s an) st s loc)]
+                                (when visit (visit loc st))
+                                ((:prim-s an) st s loc)))
+                   entry (range (count ss)))
+        loc [b (count ss)] t (:term blk)
+        st ((:early-t an) st t loc)]
+    (when visit (visit loc st))
+    ((:prim-t an) st t loc)))
+
+(defn- co-fwd-solve
+  "A forward union analysis's entry states: a call's return edge and a yield's resume edge after the return effect (:ret),
+  their cleanup and drop edges before it"
+  [an bs]
+  (let [n (count bs)]
+    (loop [ins (assoc (vec (repeat n nil)) 0 (:start an)) work (sorted-set 0)]
+      (if (empty? work)
+        (mapv #(or % #{}) ins)
+        (let [b (first work) work (disj work b)
+              exit (co-fwd-block an bs b (or (nth ins b) #{}) nil)
+              t (:term (nth bs b))
+              outs (case (k t)
+                     "call" (let [[_ _ _ _ target u] t]
+                              (cond-> [] (cleanup-of u) (conj [(cleanup-of u) exit]) target (conj [target ((:ret an) exit t)])))
+                     "yield" (let [[_ _ resume _ drop] t] (cond-> [] drop (conj [drop exit]) true (conj [resume ((:ret an) exit t)])))
+                     (for [s (successors t)] [s exit]))
+              [ins work] (reduce (fn [[ins work] [s st]]
+                                   (let [old (nth ins s) nw (into (or old #{}) st)]
+                                     (if (= old nw) [ins work] [(assoc ins s nw) (conj work s)])))
+                                 [ins work] outs)]
+          (recur ins work))))))
+
+(defn- co-state-before
+  "The analysis's state before the primary effect at location [B I]"
+  [an bs entries [b i]]
+  (let [r (atom nil)] (co-fwd-block an bs b (nth entries b) (fn [loc st] (when (= loc [b i]) (reset! r st)))) @r))
+
+(defn- co-borrowed-stmt [st s]
+  (let [s (unwrap-dbg s)]
+    (case (k s)
+      "assign" (let [r (nth s 2)]
+                 (cond (and (= "ref" (k r)) (not (#{:fake-shallow :fake-deep} (second r))) (not (co-indirect? (nth r 2)))) (conj st (place-local (nth r 2)))
+                       (and (= "rawptr" (k r)) (not (co-indirect? (nth r 2)))) (conj st (place-local (nth r 2)))
+                       :else st))
+      "storage-dead" (disj st (second s))
+      st)))
+
+(defn- co-borrowed-term [st t] (if (and (= "drop" (k t)) (not (co-indirect? (second t)))) (conj st (place-local (second t))) st))
+
+(def ^:private co-id (fn [st & _] st))
+
+(defn- co-moved-plain [pcs] (keep (fn [[p ctx]] (when (= ctx [:nonmut :move]) (co-plain p))) pcs))
+
+(defn- co-place [l proj] (apply list 'place l proj))
+
+(defn- co-rename-locals
+  "Every local of the forms in X (places, their index projections, StorageLive and StorageDead) replaced by (F local)"
+  [x f]
+  (cond (and (seq? x) (#{'place 'index 'storage-live 'storage-dead} (first x)) (number? (second x)))
+        (keep-meta x (apply list (first x) (f (second x)) (map #(co-rename-locals % f) (drop 2 x))))
+        (and (seq? x) (= 'ty (first x))) x
+        (seq? x) (keep-meta x (apply list (map #(co-rename-locals % f) x)))
+        (vector? x) (keep-meta x (mapv #(co-rename-locals % f) x))
+        (map? x) (into {} (for [[a v] x] [a (co-rename-locals v f)]))
+        :else x))
+
+(defn- co-map-body-places
+  "Each place of the body's blocks and debuginfo whose local is L replaced by (F place)"
+  [body l f]
+  (let [g (fn g [x] (cond (and (seq? x) (= 'place (first x)) (= l (second x))) (f x)
+                          (and (seq? x) (= 'ty (first x))) x
+                          (seq? x) (keep-meta x (apply list (map g x)))
+                          (vector? x) (keep-meta x (mapv g x))
+                          (map? x) (into {} (for [[a v] x] [a (g v)]))
+                          :else x))]
+    (-> body (update :blocks g) (update :debug g))))
+
+(defn- co-set-local-ty [body l t] (-> body (assoc-in [:locals l :ty] (ty-form-of t)) (assoc-in [:local-tys l] t)))
+
+(defn- co-insert-switch
+  "insert_switch: the entry block becomes `_d = discriminant(_1); switchInt(move _d)` over CASES, the former entry moved
+  to the end (a case to the start block to it)"
+  [body cases default]
+  (let [[body d] (push-local body [:uint "u32"])
+        former (count (:blocks body))
+        body (update body :blocks conj (nth (:blocks body) 0))
+        fix #(if (zero? %) former %)]
+    (assoc-in body [:blocks 0] {:cleanup false :after-dbg []
+                                :stmts [(list 'assign (co-place d []) (list 'discriminant (co-place 1 [])))]
+                                :term (list 'switch (list 'move (co-place d [])) (mapv (fn [[v b]] [v (fix b)]) cases) (fix default))})))
+
+(defn- co-cases
+  "create_cases: per suspension point with a target for OP (:resume, :drop) a block reviving the storage of the locals
+  live there that are neither saved nor always live, a resume moving `_2` into the resume argument, then the target"
+  [body susp op remap always]
+  (reduce (fn [[body cases] {:keys [state resume resume-arg drop storage]}]
+            (let [target (if (= op :resume) resume drop)]
+              (if (nil? target)
+                [body cases]
+                (let [stmts (vec (for [l (range (count (:locals body))) :when (and (storage l) (not (remap l)) (not (always l)))] (list 'storage-live l)))
+                      stmts (if (and (= op :resume) (not= resume-arg (co-place 2 [])))
+                              (conj stmts (list 'assign resume-arg (list 'use (list 'move (co-place 2 [])))))
+                              stmts)
+                      i (count (:blocks body))]
+                  [(update body :blocks conj {:cleanup false :stmts stmts :after-dbg [] :term (list 'goto target)}) (conj cases [state i])]))))
+          [body []] susp))
+
+(defn- co-false [] (list 'const "const false" (build/ty-form [:bool]) (list 'scalar 0 1)))
+
+(defn- co-state-agg
+  "CoroutineState::<Y, R>::Yielded(OP) (VARIANT 0) or ::Complete(OP) (1)"
+  [y r variant op]
+  (let [adt (c/lang "coroutine_state")]
+    (list 'aggregate ((var build/adt-agg) {:vid (str adt "::" (if (zero? variant) "Yielded" "Complete")) :adt adt :ty [:adt adt [y r]] :variant variant} [op])
+          [op])))
+
+(defn state-transform
+  "StateTransform's run_pass for a coroutine body (else BODY): the layout, the transform, the clean drop, the coroutine
+  drops elaborated, the drop shim and the resume function"
+  [body]
+  (if-not (and (:coroutine body) (not (:coroutine-layout body)))
+    body
+    (let [co (:coroutine body)
+          bs (:blocks body)
+          nloc (count (:locals body))
+          nargs (:args body)
+          movable (not= :static (:movability co))
+          storage-stmts (set (for [b bs s (:stmts b) :let [s (unwrap-dbg s)] :when (#{"storage-live" "storage-dead"} (k s))] (second s)))
+          always (into (sorted-set) (remove storage-stmts (range nloc)))
+          args (range 1 (inc nargs))
+          ;; the analyses
+          storage-an {:start (into always args) :early-s co-id :early-t co-id :prim-t co-id :ret co-id
+                      :prim-s (fn [st s _] (let [s (unwrap-dbg s)] (case (k s) "storage-live" (conj st (second s)) "storage-dead" (disj st (second s)) st)))}
+          borrowed-an {:start #{} :early-s co-id :early-t co-id :ret co-id
+                       :prim-s (fn [st s _] (co-borrowed-stmt st s)) :prim-t (fn [st t _] (co-borrowed-term st t))}
+          storage-in (co-fwd-solve storage-an bs)
+          borrowed-in (co-fwd-solve borrowed-an bs)
+          killable (let [acc (atom {})]
+                     (doseq [b (preorder bs)]
+                       (co-fwd-block borrowed-an bs b (nth borrowed-in b)
+                                     (fn [[bb i :as loc] st]
+                                       (let [blk (nth bs bb)
+                                             pcs (if (< i (count (:stmts blk))) (stmt-places (nth (:stmts blk) i)) (term-places (:term blk)))
+                                             ls (remove st (co-moved-plain pcs))]
+                                         (when (seq ls) (swap! acc assoc loc (vec ls)))))))
+                     @acc)
+          kill (fn [st loc] (reduce disj st (get killable loc)))
+          requires-an {:start (set (range 2 (inc nargs)))
+                       :early-s (fn [st s _] (let [st (co-borrowed-stmt st s) s (unwrap-dbg s)]
+                                               (case (k s) "storage-dead" (disj st (second s)) ("assign" "set-discriminant") (conj st (place-local (second s))) st)))
+                       :prim-s (fn [st s loc] (let [st (kill st loc) s (unwrap-dbg s)]
+                                                (case (k s) ("assign" "set-discriminant") (conj st (place-local (second s))) st)))
+                       :early-t (fn [st t _] (let [st (co-borrowed-term st t)] (if (= "call" (k t)) (conj st (place-local (nth t 3))) st)))
+                       :prim-t (fn [st t loc] (kill (if (= "call" (k t)) (disj st (place-local (nth t 3))) st) loc))
+                       :ret (fn [st t] (case (k t) ("call" "yield") (conj st (place-local (nth t 3))) st))}
+          requires-in (co-fwd-solve requires-an bs)
+          live-out (co-liveness-out bs)
+          ;; locals_live_across_suspend_points
+          yblocks (vec (keep-indexed (fn [i b] (when (= "yield" (k (:term b))) i)) bs))
+          points (vec (for [b yblocks
+                            :let [loc [b (count (:stmts (nth bs b)))]
+                                  live (cond-> (nth live-out b) (not movable) (into (co-state-before borrowed-an bs borrowed-in loc)))
+                                  live (disj (into (sorted-set) (filter (co-state-before requires-an bs requires-in loc)) live) 1)]]
+                        {:block b :live live :storage (co-state-before storage-an bs storage-in loc)}))
+          saved (into (sorted-set) (mapcat :live points))
+          sidx (into {} (map-indexed (fn [i l] [l i]) saved))
+          ;; compute_storage_conflicts
+          inelig (into #{} (filter saved) always)
+          lconf (let [acc (atom (into {} (for [l saved] [l inelig])))]
+                  (doseq [b (preorder bs) :when (not= "unreachable" (k (:term (nth bs b))))]
+                    (co-fwd-block requires-an bs b (nth requires-in b)
+                                  (fn [_ st] (let [e (filter saved st)] (doseq [l e] (swap! acc update l into e))))))
+                  @acc)
+          conflicts (vec (for [a saved] (if (inelig a) (vec (range (count saved))) (vec (sort (map sidx (filter (get lconf a) saved)))))))
+          ;; compute_layout
+          variant-fields (into [[] [] []] (map (fn [p] (mapv sidx (:live p))) points))
+          remap (reduce (fn [m [vi p]] (reduce (fn [m [fi l]] (assoc m l [(:ty (nth (:locals body) l)) (+ 3 vi) fi])) m (map-indexed vector (:live p))))
+                        {} (map-indexed vector points))
+          layout {:field-tys (mapv #(nth (:local-tys body) %) saved) :variant-fields variant-fields :conflicts conflicts
+                  :field-locals (vec saved)}
+          old-ret (nth (:local-tys body) 0)
+          yld (:yield co)
+          can-return (and (not= :never (first old-ret)) (boolean (some #(= "return" (k (:term %))) bs)))
+          state-ty [:adt (c/lang "coroutine_state") [yld old-ret]]
+          [body new-ret] (push-local body state-ty)
+          ;; TransformVisitor
+          field-place (fn [l] (let [[tf v i] (remap l)] (list 'place 1 (list 'downcast nil v) (list 'field i tf))))
+          rp (fn [p] (when (some remap (co-index-locals p)) (throw (ex-info "passes: a saved local as an index" {:what "a coroutine's saved local as an index"})))
+               (if (remap (place-local p)) (apply list (concat (field-place (place-local p)) (place-proj p))) p))
+          visit-stmt (fn [s] (let [u (unwrap-dbg s)]
+                               (if (and (#{"storage-live" "storage-dead"} (k u)) (remap (second u))) (list 'nop) (map-stmt-places s rp))))
+          susp (atom [])
+          blocks (vec (map-indexed
+                       (fn [b blk]
+                         (let [t (:term blk)]
+                           (case (k t)
+                             "return" (assoc blk :stmts (mapv visit-stmt (conj (vec (:stmts blk))
+                                                                               (list 'assign (co-place new-ret []) (co-state-agg yld old-ret 1 (list 'move (co-place 0 []))))
+                                                                               (list 'set-discriminant (co-place 1 []) 1))))
+                             "yield" (let [[_ v resume rarg drop] t
+                                           state (+ 3 (count @susp))
+                                           rarg (rp rarg)
+                                           storage (:storage (first (filter #(= b (:block %)) points)))
+                                           sd (for [l (range nloc) :when (and (storage l) (not (remap l)) (not (always l)))] (list 'storage-dead l))]
+                                       (swap! susp conj {:state state :resume resume :resume-arg rarg :drop drop :storage storage})
+                                       (assoc blk :term '(return)
+                                              :stmts (mapv visit-stmt (-> (vec (:stmts blk))
+                                                                          (conj (list 'assign (co-place new-ret []) (co-state-agg yld old-ret 0 v)))
+                                                                          (into sd)
+                                                                          (conj (list 'set-discriminant (co-place 1 []) state))))))
+                             (assoc blk :stmts (mapv visit-stmt (:stmts blk)) :term (if t (map-term-places t rp) t)))))
+                       (:blocks body)))
+          body (-> body (assoc :blocks blocks)
+                   (update :debug (fn [ds] (mapv (fn [d] (if (and (seq? (:value d)) (= 'place (first (:value d)))) (update d :value rp) d)) ds))))
+          ;; replace_local(RETURN_PLACE, new_ret_local)
+          sw #(cond (= % 0) new-ret (= % new-ret) 0 :else %)
+          body (-> body
+                   (update :blocks co-rename-locals sw) (update :debug co-rename-locals sw)
+                   (update :locals #(-> % (assoc 0 (nth % new-ret)) (assoc new-ret (nth % 0))))
+                   (update :local-tys #(-> % (assoc 0 (nth % new-ret)) (assoc new-ret (nth % 0)))))
+          body (assoc body :ret (:ty (nth (:locals body) 0)))
+          susp (mapv #(update % :resume-arg co-rename-locals sw) @susp)
+          ;; the saved arguments moved into their fields first
+          body (update-in body [:blocks 0 :stmts]
+                          #(into (vec (for [l args :when (remap l)] (list 'assign (field-place l) (list 'use (list 'move (co-place l [])))))) %))
+          ;; insert_clean_drop, elaborate_coroutine_drops (no upvar dropped: each drop of `_1` a goto)
+          nb (count (:blocks body))
+          body (update body :blocks into [{:cleanup false :stmts [] :after-dbg [] :term '(return)}
+                                          {:cleanup false :stmts [] :after-dbg [] :term (list 'drop (co-place 1 []) nb '(continue) false nil)}])
+          drop-clean (inc nb)
+          body (update body :blocks (fn [bs] (mapv (fn [b] (let [t (:term b)]
+                                                            (if (and (= "drop" (k t)) (= (second t) (co-place 1 []))) (assoc b :term (list 'goto (nth t 2))) b)))
+                                                   bs)))
+          can-unwind (and (not *panic-abort*) (boolean (some #(unwind-index (:term %)) (:blocks body))))
+          g (nth (:local-tys body) 1)
+          ref-g [:ref [:re-erased] true g]
+          ;; create_coroutine_drop_shim
+          shim (let [[b cases] (co-cases body susp :drop remap always)
+                     cases (into [[0 drop-clean]] cases)
+                     dflt (count (:blocks b))
+                     b (update b :blocks conj {:cleanup false :stmts [] :after-dbg [] :term '(return)})
+                     b (co-insert-switch b cases dflt)
+                     b (update b :blocks (fn [bs] (mapv #(if (= "coroutine-drop" (k (:term %))) (assoc % :term '(return)) %) bs)))
+                     b (-> b (co-set-local-ty 0 [:tuple []]) (assoc :args 1) (dissoc :coroutine :yields)
+                           (assoc :ret (build/ty-form [:tuple []])) (co-set-local-ty 1 ref-g)
+                           (co-map-body-places 1 (fn [p] (co-place 1 (cons (list 'deref) (place-proj p))))))]
+                 (-> b remove-dead-blocks derefer))
+          ;; create_coroutine_resume_function
+          body (if can-unwind
+                 (let [poison (count (:blocks body))
+                       body (update body :blocks conj {:cleanup true :stmts [(list 'set-discriminant (co-place 1 []) 2)] :after-dbg [] :term '(resume)})]
+                   (update body :blocks
+                           (fn [bs] (vec (map-indexed (fn [i b] (let [t (:term b) ui (unwind-index t)]
+                                                                  (cond (and (= "resume" (k t)) (not= i poison)) (assoc b :term (list 'goto poison))
+                                                                        (and (not (:cleanup b)) ui (= "continue" (k (nth t ui))))
+                                                                        (assoc b :term (relist t (assoc (vec t) ui (list 'cleanup poison))))
+                                                                        :else b)))
+                                                      bs)))))
+                 body)
+          [body cases] (co-cases body susp :resume remap always)
+          panic (fn [body kind text]
+                  (let [i (count (:blocks body))]
+                    [(update body :blocks conj {:cleanup false :stmts [] :after-dbg []
+                                                :term (list 'assert (co-false) true (list 'resumed kind (str "\"" text "\"")) i '(continue))})
+                     i]))
+          [body pp] (if can-unwind (panic body "panic" "coroutine resumed after panicking") [body nil])
+          [body rp*] (if can-return (panic body "return" "coroutine resumed after completion") [body nil])
+          cases (vec (concat [[0 0]] (when rp* [[1 rp*]]) (when pp [[2 pp]]) cases))
+          dflt (count (:blocks body))
+          body (update body :blocks conj {:cleanup false :stmts [] :after-dbg [] :term '(unreachable)})
+          body (co-insert-switch body cases dflt)
+          ;; make_coroutine_state_argument_pinned
+          body (co-set-local-ty body 1 [:adt "core::pin::Pin" [ref-g]])
+          [body u] (push-local body ref-g)
+          body (co-map-body-places body 1 (fn [p] (co-place u (cons (list 'deref) (place-proj p)))))
+          body (update-in body [:blocks 0 :stmts]
+                          #(into [(list 'assign (co-place u []) (list 'use (list 'copy (co-place 1 [(list 'field 0 (build/ty-form ref-g))]))))] %))
+          span (when-let [[_ l c] (re-find #":(\d+):(\d+): \d+:\d+\}$" (str (second g)))] [(parse-long l) (parse-long c)])]
+      (-> body remove-dead-blocks abort-unwinding-calls derefer
+          (dissoc :yields)
+          (assoc :coroutine-layout layout :coroutine-drop shim
+                 :co-assert-spans (when span (into {} (for [m [["panic" "coroutine resumed after panicking"] ["return" "coroutine resumed after completion"]]]
+                                                        [[(co-false) true (list 'resumed (first m) (str "\"" (second m) "\""))] span]))))))))

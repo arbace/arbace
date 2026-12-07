@@ -45,6 +45,9 @@ arbace_crop_paths=(
   # repr/wasm, WebAssembly's bridge, and the Wasm crop's namespaces (arbace.wasm.*: the validator, w2g, the check; doc/wasm/WASM-SURVEY.md
   # §13.2, WAS24 (a), WA1)
   arbace/repr/wasm.ae 'arbace/repr/wasm/*' 'arbace/wasm/*'
+  # repr/jvm, the JVM class file's bridge, and the JVM .class crop's namespaces (arbace.jvm.*: b2j, the eval driver; doc/jvm/SPEC.md,
+  # doc/classes/CLASSFILE-CROP-SURVEY.md §12.2, JVS15 (a), JV0, JV1)
+  arbace/repr/jvm.ae 'arbace/repr/jvm/*' 'arbace/jvm/*'
   # W2 (doc/W-WINDOW.md, the keys at W2): repr/scheme, arbace/scheme, repr/cpp, repr/llvm, arbace/cpp, repr/python and
   # arbace/python embedded (CP180 (a), SC230 (a), PYS28 (a), W-D1 (a)), so they leave the list; not C++'s check tools that
   # compare with an oracle's dump (W-P4 (a))

@@ -360,6 +360,13 @@ How they are computed:
 - **Results.** jrt equals `StrictMath` bit for bit. HotSpot's `Math.log`, `pow` and `cbrt`
   intrinsics differ from `StrictMath` by one ulp in 34, 92 and 226 of the tested cases; the
   tests accept that and fail on a larger difference.
+- **Decided (the user, 2026-12-03):** jrt keeps `StrictMath` for `Math`. HotSpot's amd64 stubs
+  (Intel LIBM's, `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` and the rest) are GPLv2
+  only, without the Classpath Exception, and arm64's HotSpot computes other bits again. A
+  program whose output depends on the last bit is a recorded divergence. It is judged against
+  the JDK run with `-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic`, which computes as
+  `StrictMath` does. The first such program is the Ghidra demo's SleighCompile, whose
+  ARM8_le and ARM8m_le `.sla` files are its GJ2.
 - **NaN** results are canonical.
 - **`Math.random`** draws from Go's `math/rand/v2`, not `java.util.Random`'s sequence.
 - **Float `fma`** rounds once, as Java's does.
@@ -3452,6 +3459,11 @@ errors), as on the JVM. `test-resource` and `test-resources-with-spaces` pass: a
 through a `URLClassLoader` of a temporary directory equals the file's URL (`as-url`), and
 `spit` and `slurp` through it work.
 
+Since the Ghidra demo's job 4, round 5 (2026-12-04; J2G-SPEC.md §10.3, "Class files by entry location"): a translated
+class's class file answers under its entry's location when j2g's `--entry-location` gives one (`META-INF/arbace/locations`),
+`jar:file:/PATH!/p/C.class` for a jar's, `file:/PATH/p/C.class` for a class directory's, its connection refusing the bytes
+as A5's does; without a location A5's URL naming the executable stays.
+
 ## Amendments
 
 FX6 (resources by URL: `ClassPathResources`, the class loaders' `getResource` and
@@ -4255,3 +4267,475 @@ serialization accessors are j2g's, and an interpreted class's allocation is the 
 (`Compiler$CF$Rt.serialPlan`) with j2g's `cfSerialFor` for the world's part. The design, its table of the JVM's
 services and jrt's answers, the checks and the night's commands: doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built:
 JCS167 (write-ahead)". (4), Clojure's types, is its slice 8.
+
+# The Ghidra demo's unreached sites (branch `ghidra-job4-1203`, 2026-12-03)
+
+Job 3's j2g report (SleighCompile, jrt-gaps-1202's night of 2026-12-02) listed ten members jrt lacked at sites the
+program does not run; job 4 (SoftwareModeling's tests) exercises more of the same modules, so they were looked at
+before its night. jdk26u (baf63fbe4) is the reference for each.
+
+Filled, each with its test:
+- `System.loadLibrary(String)` and `Runtime.loadLibrary(String)` (Arbace's `RT.loadLibrary`): jrt loads no native
+  library, so every call fails as jdk26u's `Runtime.loadLibrary0` and `ClassLoader.loadLibrary` fail for a library
+  found nowhere: `UnsatisfiedLinkError` "Directory separator should not appear in library name: NAME" for a name
+  with a `/`, else "no NAME in java.library.path: PATH" (an application class loader's caller), the property as the
+  program set it; `NullPointerException` for null. `UnsatisfiedLinkError` is a stand-in (`test/jrt/standins.ae`).
+  The JDK's first restricted call from a module also prints a native access warning naming the caller's class and
+  code source (`Module.ensureNativeAccess`); jrt has no caller class there and prints none. `TestLoadLibrary`.
+- `ForkJoinPool.helpAsyncBlocker(Executor, ManagedBlocker)` (`CompletableFuture`'s `waitingGet` and `timedGet`, so
+  `get` and `join`; `SubmissionPublisher`'s `awaitSpace`): nothing. The JDK's runs the asynchronous tasks queued in
+  the caller's work queue before the caller blocks, and does nothing when there is no queue; jrt's pools keep no
+  queue (J2G-SPEC §8.4), so there is never a task to help with. `TestHelpAsyncBlocker`.
+- `VM.getFinalRefCount()` (`MemoryMXBean.getObjectPendingFinalizationCount`): the objects queued for the thread
+  "Finalizer" and not yet taken (`finalize.ae`'s queue), as jdk26u counts the `FinalReference`s enqueued and not yet
+  polled. `TestVMFinalRefCount`.
+- `VM.geteuid()` (the Kerberos replay cache's `DflCache`): geteuid(2) on Linux, -1 in the box. `CDS.isSingleThreadVM()`:
+  false (no archive is dumped). `CDS.keepAlive(Object)` (`ReferencedKeyMap.prepareForAOTCache`, which only an archive
+  dump calls): the object kept for the program's life, as jdk26u's list keeps it. `TestVMGeteuidAndCDS`.
+
+Left, and why:
+- `System.console()` (log4j's `%highlight` and `%style` converters, Ghidra's `CertTool` and `HeadlessClientAuthenticator`):
+  the sites also need `java.io.Console`, which is outside the world. jdk26u returns null unless both standard input and
+  output are terminals (the default provider module `java.base` has no `JdkConsoleProvider`, so the built-in
+  `JdkConsoleImpl`), and that one needs the console's class with `ProxyingConsole`, `JdkConsoleImpl` and its echo
+  native: `java.io.Console` into the world (`jdk/sources.txt`, `bin/jrt-convert update`) is the work, not jrt's
+  `System`. Ghidra's test configuration (`generic.log4jtest.xml`) uses neither converter.
+- `ForkJoinPool.commonQueue()` (the public hint `CountedCompleter.helpComplete(int)`): its result type
+  `ForkJoinPool$WorkQueue` is outside the world as well. jrt's answer would be null (no queues, as the JDK's answer for
+  a caller with no external queue), but declaring a `WorkQueue` changes how j2g translates `ForkJoinWorkerThread`
+  (its `workQueue` field and constructor), which only a whole-program run checks; the hint does nothing in jrt anyway.
+  Since jrt-lacks-1206 `CountedCompleter`'s variant ("The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)").
+- `SharedSecrets.getJavaLangInvokeAccess()` (the foreign memory API's `Utils.makeRawSegmentViewVarHandleInternal`):
+  moot; the same site needs `java.lang.invoke.VarHandle`, which is outside the world, so nothing could use the access.
+  Since jrt-lacks-1206 a refusal of the overlay's own ("The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)").
+- `SharedSecrets.setJavaUtilConcurrentTLRAccess(..)` (`ThreadLocalRandom$Access`'s static initializer): moot.
+  jdk26u runs that initializer only from `SharedSecrets.getJavaUtilConcurrentTLRAccess`, which loads the class by
+  `Class.forName`; its callers are `Striped64`, whose variant calls `ThreadLocalRandomProbes` instead
+  (`overlay/jdk/java.base/java/util/concurrent/ThreadLocalRandomProbes.java`), and `ScopedValue`, outside the world.
+  So nothing in jrt's world runs it, and its interface `JavaUtilConcurrentTLRAccess` is outside the world too.
+  Since jrt-lacks-1206 the interface is in the world and the accessors are j2g's ("The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)").
+
+# The Ghidra demo's G4: the jrt verifications (branch `g4-jrt-1203`, 2026-12-03)
+
+G4 (`analyzeHeadless`'s work on Arbace's Go build; the demo's `plan/G4.md`, §6 and §7 step 3) lists five light verifications of
+generic runtime support, A29, A33, A34, A35 and A36. Each is a Java fixture of this repository's own, `test/jrt/g4/`, run by
+`test/jrt/g4/check`: repr/java reads it without javac (`bin/repr-java read --no-javac`) and the Arbace executable (stage 0, the
+interpreter over the runtime's classes, which are jrt's Go and the JDK's Java translated) runs it; `check --jdk` compiles and runs the
+same fixtures on jdk26u's JDK, the reference (each passes there). Seconds each, light. The fixtures judge themselves ("ok" and status
+0), as the jtreg tests of `bin/java-check` do.
+
+## As built: G4's A29, a class-path scanner over real jars
+
+**Present.** `test/jrt/g4/ScanJars.java` does what Ghidra's `ClassJar.scanJar` and log4j's and Reflections' scanners do, over jars on
+disk, and passes on stage 0 unchanged: a jar the program writes (`JarOutputStream` with a manifest, a directory entry, deflated
+classes, a 70,000-byte entry, a stored resource) read back by `new JarFile(File)` (`getName`, `size`, `entries()` in the order written,
+`stream()`, `getEntry` with and without the directory's slash, `getJarEntry`, method and sizes, the inflated and the stored bytes, the
+manifest's main attributes); `java.class.path`'s split into a jar, an absent jar and a directory, and the control that an absent jar
+is the JDK's `NoSuchFileException` and a file that is no zip `ZipException: zip END header not found`; the `jar:` URL over a file URL
+(`JarURLConnection`: entry name, jar file URL, content length, the bytes, `getJarEntry`, `getMainAttributes`, the whole jar's URL with no
+entry, an absent entry `FileNotFoundException`, and a package's entries listed through the connection's `JarFile`); a directory walk
+(`Files.walk`, `File.listFiles`); and a real jar made by the JDK's tools, junit 4.13.2's (389 entries, 730,261 bytes): every entry's
+name equal to `unzip -Z1`'s in order, every entry read through `getInputStream` and its CRC-32 and size checked against the central
+directory. jdk26u restricts the names in a `JarURLConnection`'s "JAR entry not found" message by default
+(`jdk.internal.util.Exceptions`), so the fixture checks its start only. Nothing built.
+
+## As built: G4's A33, thread pools and daemon threads at the end of a program
+
+**Present.** `test/jrt/g4/Daemons.java` leaves what Ghidra leaves at the end of an analysis: a `ThreadPoolExecutor` of named daemon
+threads never shut down (eight tasks, a task's uncaught exception ending its worker, the next task served), a
+`ScheduledThreadPoolExecutor` of daemon threads running a periodic task and a one-shot, a `java.util.Timer("daemon-timer", true)`, a daemon
+thread blocked forever on a queue, a `CompletableFuture`'s common pool (daemon threads), a fixed and a cached pool of non-daemon threads shut
+down by their owner and not awaited, and a non-daemon thread still sleeping when `main` returns, with a shutdown hook. It runs as a
+program's main does (`arbace -e` calling `Daemons/main`, so `RunMain` is what ends it, not the interpreter's script runner, whose
+`System.exit(0)` would hide it) and prints, on stage 0 as on the JDK, the same ten lines in the same order, "main returns", then "non-daemon
+done", then "hook ran", status 0, in 1.7 s: the process waits for the non-daemon thread, runs the hook and does not wait for any
+daemon (`RunMain`: `WaitNonDaemon`, `runShutdownHooks`; `TestRunMain`'s unit test and `bin/arbace-go --smoke`'s "non-daemon threads at
+main's end" are the same mechanism). jdk26u's `ThreadPoolExecutor`, `ScheduledThreadPoolExecutor`, `Executors` and `FutureTask` are
+translated (JC5), so their behaviour is the JDK's. Nothing built. What the fixture does not show: the same program with its main
+translated by j2g (the executors and `RunMain` are the shipped ones either way).
+
+## As built: G4's A36, the charsets a program meets without jdk.charsets
+
+**Present.** `test/jrt/g4/Charsets.java` does what `CharsetInfoManager` does and more, and passes on stage 0 unchanged: the standard set (US-ASCII,
+ISO-8859-1, UTF-8, UTF-16, UTF-16BE, UTF-16LE, UTF-32, UTF-32BE, UTF-32LE) by `forName` (case-insensitive and cached, the aliases `latin1`,
+`utf8`, `ascii`), the bytes of a text with a surrogate pair and a euro sign in each (UTF-16's big-endian BOM, a little-endian BOM read),
+`getBytes`, `new String`, `encode`, `decode`, `OutputStreamWriter` and `InputStreamReader` with a charset and by name, malformed and
+unmappable input replaced and reported (`MalformedInputException`, `UnmappableCharacterException` with their lengths),
+`UnsupportedCharsetException`, `IllegalCharsetNameException`, `UnsupportedEncodingException`, and the loop over
+`Charset.availableCharsets()`: 68 names, sorted ignoring case, each found by `forName` and its aliases, each with a decoder, each that can
+encode with an encoder and a round trip of "A", the single-byte ones decoding all 256 byte values. The world lists 68 charsets, the JDK
+limited to `java.se` 60 and the full JDK 173; the eight extra are the ones jdk.charsets' share files compile into java.base here
+(ISO-2022-JP, ISO-2022-JP-2, x-PCK, x-eucJP-Open, x-windows-50220, x-windows-50221, x-windows-950, x-windows-iso2022jp), a superset of
+the narrow JDK's, on which G4's export is equal (§4's narrow-JDK control). jdk.charsets is not needed. Nothing built.
+
+## As built: G4's A34, a program's own database files
+
+**Present but for one message; built.** `test/jrt/g4/FileStore.java` keeps a store as Ghidra's db package keeps its buffer files
+(LocalBufferFile: `RandomAccessFile` "rw" and "r", a header, fixed-size blocks, `setLength` growing and shrinking, `seek`, `readFully`,
+the file pointer after a truncation) and LocalFileSystem's index files: the file's `FileChannel` (`getChannel`: positional `read` and
+`write` that leave the position alone, `size`, `truncate`, `force`, gather `write`, closing the file closes the channel),
+`FileChannel.open` with `Channels.newOutputStream`, `FileOutputStream` appending, `File.renameTo` and `Files.move` over an existing name,
+`createTempFile`'s names, `deleteOnExit` (the file is gone when the program ends), a truncated header refused with
+`EOFException`. On stage 0 all of it matched the JDK but one text: a write to a file opened read-only said Go's "write PATH: bad file
+descriptor" where the JVM's native says "Bad file descriptor" (`java.io.IOException`, the message Ghidra shows a user and a test may
+compare). `ioError` (files.ae) now gives `lastErrorText`'s, as `fileErrorText` and the open natives already did (the system's reason,
+operation and path dropped, first letter upper case). `TestHostFilesErrorText` (filesystem_test.ae) holds it: a write to a read-only
+handle, a read from a write-only one, an absent path, a directory. The fixture passes on the JDK; on stage 0 it passes once an executable
+is built with the change (the seed's stage 0 predates it and still prints Go's text).
+
+## As built: G4's A35, generic signatures and final-field writes as gson uses them; Unsafe.allocateInstance built
+
+**Present but for one native; built.** `test/jrt/g4/Binder.java` binds data to classes as gson's reflection does: the generic types of
+fields and methods (`getGenericType`, `getGenericReturnType`, `getGenericParameterTypes`: `ParameterizedType` with owner and raw type,
+`TypeVariable` with its bounds, `WildcardType` upper and lower bounds, `GenericArrayType`), a type token (an anonymous subclass's
+`getGenericSuperclass`, as `TypeToken` captures `List<Map<String,int[]>>`), `getGenericInterfaces`, `toGenericString`, a runtime
+annotation read (`@Named`), writes to fields through `Field.set` (a private final instance field after `setAccessible(true)`: written, as
+JDK 26 does, with its warning on stderr; a static final and a record's field refused with `IllegalAccessException` and the JDK's text).
+All of it passed on stage 0 unchanged. What was missing is the last step of gson's `UnsafeAllocator`, a class without a no-argument
+constructor: `sun.misc.Unsafe.allocateInstance` ("jrt lacks jdk.internal.misc.Unsafe.allocateInstance", the jrt manifest had no entry).
+Built: `ClassInfo.Alloc` (class.ae), a `func() any` making the class's zero struct, which j2g writes as `C_Alloc` for each instantiated
+concrete class (`m/alloc-new?`: not an interface, abstract class, enum or annotation; arbace.j2g.model, decls, out, names) only when the
+program reaches `sun.misc.Unsafe.allocateInstance` (RTA's reached set, `:alloc?` in main.ae), so no other program grows;
+`Unsafe.AllocateInstance_Class__O` (unsafe.ae) runs the class's initializer, then Alloc, with HotSpot's refusals (null: NullPointerException;
+`Class`: IllegalAccessException; a primitive, an array, an interface, an abstract class or a class without Alloc:
+InstantiationException of its name); the manifest, its test and the reflect tables regenerated (`bin/jrt manifest`). Tested at the unit
+level: `TestAllocateInstance` (reflect_test.ae: a struct made with no constructor, its fields at their defaults, the initializer run
+once, each refusal) and j2g's `bin/j2g-unit` case `alloc` (test/j2g/unit/alloc: a class with final fields and a two-argument
+constructor, an abstract class and an interface; seven checks: C_Alloc written for the first and not for the others, written
+only when the world reaches the method). Not covered: a class the interpreter defines (the REPL's Java forms) has no C_Alloc, so
+allocateInstance of it is an InstantiationException there; and no whole-program run of a gson-like program (a build of several
+minutes; test/programs/databind's data binder is the natural host, for the translation tier).
+
+## As built: G4's A28, reflective roots by rule
+
+**Built.** Ghidra's `ClassSearcher` finds its 213 extension points by their names (the suffixes of each module's
+`data/ExtensionPoint.manifest`: Plugin, Analyzer, ...) and `Class.forName`s them; nothing in the code names the classes, so j2g's reach prunes
+them. `program.edn :java :roots-by [RULE ...]`, RULE `{:subtype-of CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...] :concrete BOOL}`
+(`test/java/project.ae` checks it: a missing or empty `:subtype-of` or `:name-suffixes`, a fourth key, a non-boolean `:concrete` are errors, with controls
+in `test/java/project/controls/roots-by-{bad,key}.edn`), travels as one `roots-by` line of `bin/java-project plan` (only when there are rules, so no
+other plan changes) and as `--roots-by RULE` pairs in the read's `WORK/outside.args` (which `bin/arbace-go --build-program` appends to j2g's
+arguments and keys the program by). In j2g (`arbace.j2g.meta`: `glob-regex`, `rule-suffixes`, `rule-roots`; main.ae: `--roots-by`, `program-meta`'s
+`:rule-suffixes`, `meta-roots`): a rule's suffixes are the lines (trimmed, blank lines and `#` comments dropped) of every resource of the
+program (the modules' resources, the JDK's data too) whose path a glob matches (`*` not across a slash, `**` across, `?`); every class of the
+program's own (`nm/own-class?`) that is a subtype of one of the `:subtype-of` classes (`env/all-supertypes`), concrete unless `:concrete false`, and whose
+simple name (the binary name after the last slash, `Outer$InnerPlugin` whole) ends with a suffix, is rooted with its no-argument constructor and
+its initializer: the spec `CLASS#<init>()V`, which `root-keys` takes since A28 (a method named with its descriptor, besides the name alone), the plan's
+"no-argument constructor" where the metadata's `CLASS#<init>` roots all of them. The rooted classes are unconditional roots, as the reflective sites' are, and
+`report.edn`'s `:roots-by` lists each rule with its suffixes and classes (`--analyze-only`'s `:meta-roots` too). A suffix is a plain suffix, not the
+regular expression `ClassSearcher` makes of a manifest line (`Pattern.compile`): a line with a regex metacharacter would not select as there; the manifests in
+Ghidra's tree are plain names (a check at the G4 input when the modules' manifests are listed). Tested light: `bin/j2g-unit`'s `roots-by` (the pure
+functions and the controls: a class that is abstract, of no listed suffix, not a subtype, no suffix at all) and `roots-by-world` (a world loaded from
+`test/j2g/unit/rootsby`, the suffixes read from its `res/data/ExtensionPoint.manifest`, FooPlugin and BarAnalyzer rooted with their no-argument constructors, the
+rest not, no rule no root), and `test/java/project/test.bash` (the plan's line, outside.args' pairs, the two controls). Not built: the plan's whole program
+`test/programs/plugins` (a scanner loading two plugins by name from its jar, with its unlisted-suffix control): a build of several minutes, left to the
+program tier; the reach itself (a rooted class's methods kept) is j2g's existing `root-keys` path, the same as the A6 metadata roots'.
+
+## As built: G4's A37, AtomicReference's updates and accumulations
+
+**Built.** G2's analysis found `AtomicReference.getAndUpdate(UnaryOperator)` missing ("No accessible method": commons-lang3's `ClassUtils$1`
+calls it). `AtomicInteger` and `AtomicLong` had the family since n-java-net (their functions are jrt's stand-ins of `IntUnaryOperator`
+and its three kin), the arrays (`AtomicIntegerArray`, `AtomicLongArray`, `AtomicReferenceArray`) and the field updaters are jdk26u's own
+Java over `VarHandle`, translated; `AtomicReference`, hand-written, had not. `getAndUpdate`, `updateAndGet`, `getAndAccumulate` and
+`accumulateAndGet` (atomic.ae) are jdk26u's loops over compareAndSet (the function called again only when the value changed
+meanwhile). `UnaryOperator` and `BinaryOperator` are translated interfaces jrt's forms cannot name, so they are stand-ins (test/jrt/standins.ae,
+standin_lang.ae: `Apply_O__O`, `Apply_O_O__O`, as `Supplier` and `IntUnaryOperator` are; j2g replaces them by the translated interfaces; the reflect
+tables name a parameter's class, which a bare `any` parameter did not satisfy: the first Go test run failed on it); null is a NullPointerException
+before anything is called. The four are in `AtomicReference_I` (a subclass's struct promotes them); the manifest, its test and the reflect tables regenerated.
+`TestAtomicUpdates` (concurrent_test.ae) holds them, under contention too; `test/jrt/g4/Atomics.java` checks the whole family, the arrays and
+the updaters, the adders and accumulators and the marked and stamped references, on the JDK (passes) and on an executable built with the
+change (stage 0 predates it: it stops at "No accessible method getAndUpdate").
+
+## Left, designed: the headless java.desktop subset (G4's coordinator list, 2026-12-03; built in part 2026-12-05, below)
+
+Not built on this branch; the reason is the cost of the step it needs, not its difficulty. (java.io.Console, designed here first, is built: "As built:
+java.io.Console" below.)
+
+**A32, the headless java.desktop subset.** As G4.md designs it (`:jdk-extra [{:module "java.desktop" :closure {:roots [...]}}]`, A15's mechanism as
+java.xml took it), with G2's classes added to G4's 51 initialized: `java.awt.Graphics`, `BufferedImage`, `Desktop`, `javax.swing.Timer`, `SwingUtilities`,
+`javax.swing.event.ChangeListener`, `FileNameExtensionFilter` (reached from AbstractGenericTest, SystemUtilities, ClassSearcher, PKIUtils, FileUtilities:
+declarations only on 124 of G2's 140 runs). Its cost is the closure (the roots' cut over java.desktop's `src/java.desktop/{share,unix,linux}/classes`, read by
+read-jdk with both fronts and nread equal), the variants for the natives (`Toolkit.loadLibraries`, `Color`'s and `Font`'s static initializers, `GraphicsEnvironment`
+headless by `java.awt.headless=true`), and a program that exercises it (`test/programs/beans`), each a build of several minutes; the first step is the closure's
+report (`bin/java-project read` over a plan of `:jdk-extra` alone, light) to see how much of `BufferedImage`'s and `javax.swing.Timer`'s reach the cut keeps.
+
+**A32, as built in part (branch `g4-a30-1205`, 2026-12-05).** The closure's report answered the question: A3's cut is no
+subset of java.desktop. From the 55 roots (G4's 51 initialized as their top-level classes, the value classes, beans editors
+and listeners its run loads, G2's seven) javac's type closure over jdk26u's share, unix and linux layers keeps 1,910 of the
+module's 2,496 files in one round (X11's peers, Swing's synth and basic look and feels, imageio's TIFF and JPEG plugins,
+print, sound), and so does any one root alone: `java.awt.Color` 1,908, `java.awt.Insets` 1,908,
+`java.beans.PropertyEditorManager` 1,909 (`bin/java-project sources`, 99 s, 2.6 GiB). So the subset is a measured set, as
+java.xml's for Clojure's suite (A15's `:classes`): `test/java/project/jdk-extra/java-desktop-classes.txt`, the 110
+java.desktop classes G4's JDK run loaded (census/g4.edn) and G2's seven as their top-level files, less the shipped world's
+(`Color`, jrt's variant, `Transparency`, `PropertyChangeEvent`, javax.swing.table's two: CDR4 (b)) and the generated
+`sun.awt.resources.awt` (its `awt.properties` a resource), plus the two the sample's JDK run loads beyond them
+(`com.sun.beans.finder.ClassFinder`, `sun.swing.SwingAccessor`): 91 files, read by read-jdk with 0 failures (52 s, 1.66
+GiB). The rest of java.desktop is declared outside (`:outside [:platform]`, A8): a call into it a stub naming java.desktop.
+The plan `test/java/project/jdk-extra/java-desktop.edn` and its variants `java-desktop/` (read by j2g alone, per program:
+the shipped world and `gate_key` unchanged): `Toolkit` (`loadLibraries` loads nothing, `initIDs` sets nothing: jrt's
+`System.loadLibrary` throws, and every java.desktop static initializer calls `Toolkit.loadLibraries` first), `Font`'s
+`initIDs`, `BufferedImage`'s static initializer cut (`ColorModel.loadLibraries`, `initIDs`), `Window.applyResourceBundle(String)`
+(jrt's `ResourceBundle` has no `getBundle(String, Module)`) and `TransferHandler`'s two property accessors
+(`sun.reflect.misc.MethodUtil` is not in jrt's world: `Method.invoke`, which it is without a security manager). The program
+sets `java.awt.headless=true` (`:properties`), so `GraphicsEnvironment.isHeadless` reads the property and the natives the
+others guard (`Component`, `Container`, `Window`, `Frame`, `AWTEvent`, `Dimension`, `Insets`: `if (!isHeadless()) initIDs()`)
+are never called. The sample `test/programs-pending/beans` (property editors by type, `Dimension`, `Insets`,
+`AffineTransform`, a `KeyStroke`, a `FileNameExtensionFilter`; `runs/main.out` the JDK 26 run with
+`-Djava.awt.headless=true`) waits for its build. Checked light (`bin/j2g --analyze-only`, the gate's executable of next,
+3.1 GiB): with the extension 9,103 classes analyzed, the five variants applied, 0 analysis failures (3 before Window's and
+TransferHandler's: `getBundle(String, Module)`, `MethodUtil`), the sample's own code no stub; 575 operations in the set's
+classes are stubs into the rest of java.desktop (accessibility, `Rectangle`, `UIManager`, the AWT events, ...), and A14's
+ranking over the sample's JDK class list (948 classes, `-Xlog:class+load`) finds stubs only in classes it loads (the
+over-approximation: `GraphicsEnvironment`'s font manager, `Toolkit`'s default toolkit, `AWTKeyStroke`'s `KeyEvent` texts),
+none on a path the sample's output depends on as read. The control, the sample's forms with java.desktop outside: 0 failures and
+every java.desktop use of `Main` a stub naming java.desktop (8: `PropertyEditorManager`, `Dimension`, `KeyStroke`, ...).
+
+The sample's third build (2026-12-05, n2-1205's base `ed6c40ee`) stopped at Go's compile: the guarded natives are never
+called but still named, and j2g writes a native method as a call of jrt's Go function (`AWTEvent_InitIDs__V_native`, ...),
+which jrt has not for java.desktop's. So the variants give every native method of the set's classes an empty body, as the
+JDK's headless library leaves them: the ten `initIDs` (`AWTEvent`, `Component`, `Container`, `Dimension`, `Frame`, `Insets`
+and `Window` beside the earlier three), `AWTEvent.nativeSetSource(ComponentPeer)` (no native event to retarget: no peer)
+and `SunToolkit.closeSplashScreen` (no splash screen); the source scan of the 91 files finds no other `native`. A plan names
+the directory `java-desktop/` (java-project takes its `.ae` files), so a new variant reaches every program. Its other error,
+`e.CopyPrivateDataInto_AWTEvent__V` on Go's `any`, was j2g's (doc/go/J2G-SPEC.md): `((AWTEvent) e).copyPrivateDataInto(...)` on a
+`MouseWheelEvent`, a class outside the world.
+
+**A32-edt, the event dispatch thread (branch `a32-edt-1206`, 2026-12-06).** G2's round 2 (787 of 793 methods as on the JDK)
+left five methods to the subset: ExpiringSwingTimerTest's four (`javax.swing.Timer`'s listener, Ghidra's `GhidraSwingTimer`,
+is an `ActionListener`, which the 91 lacked: `EventListenerList.add`'s `ActionListener.class.isInstance(l)` was false, and a
+timer that fires needs `ActionEvent`, `TimerQueue` and the dispatch thread) and ThreadedXmlParserTest's
+`testDisposeInAnotherThread` (`SwingUtilities.invokeAndWait` reached `Toolkit.getDefaultToolkit`'s
+`sun.awt.PlatformGraphicsInfo`, outside). The set takes what the JDK loads for them: the sample
+`test/programs-pending/edt` (a `Timer` whose listener is the program's own class fires three times and stops, a one-shot
+timer, `invokeAndWait` and `invokeLater` in order, an exception back through `invokeAndWait`, `invokeAndWait` refused on
+the dispatch thread) run by the JDK 26 build with `-Xshare:off -Xlog:class+load -Djava.awt.headless=true` loads 92
+java.desktop classes, 34 files beyond the 91 (the list's header names them): the dispatch thread, the events, `TimerQueue`,
+and the toolkit as the JDK makes it headless: `PlatformGraphicsInfo.createToolkit()` constructs the platform's
+`sun.awt.X11.XToolkit` (its X11 part guarded by `isHeadless()`, its `fcManager` a `FontConfigManager`) and
+`Toolkit.getDefaultToolkit` wraps it in a `HeadlessToolkit`; `XToolkit`'s static initializer asks for the local graphics
+environment, an `X11GraphicsEnvironment` (headless: nothing) in a `HeadlessGraphicsEnvironment`; `Toolkit`'s desktop
+properties are a `PropertyChangeSupport` (its subclass `Toolkit$DesktopPropertyChangeSupport` was refused without it, so
+that the toolkit's construction was a stub). 125 files. Five variants more: `InputEvent`'s `initIDs` empty (guarded, never
+called headless); `X11GraphicsEnvironment.initStatic` without `System.loadLibrary("awt")` (jrt loads none: the JDK's
+headless run needs nothing of libawt on this path), headless nothing, else `InternalError` (the JDK: `AWTError`, which is
+outside); the natives of `XToolkit` (10), `UNIXToolkit` (8), `X11GraphicsEnvironment` (9) and `FontConfigManager` (3),
+X11's, GTK's and fontconfig's, which a headless JDK never calls (libawt_xawt is not loaded), throwing
+`UnsatisfiedLinkError` with HotSpot's message, as an unlinked native. Not taken: a variant of `PlatformGraphicsInfo`
+returning a toolkit of the subset's own (not the JDK's code), and empty bodies for the X11 natives (a call would answer
+silently where the JDK's headless run cannot reach them). `UNIXToolkit`'s static initializer, on a host whose
+`WAYLAND_DISPLAY` is set, makes a `WindowAdapter`, outside: a stub there (the JDK's headless run on such a host loads
+it). The first symptom was also j2g's, generic (doc/go/J2G-SPEC.md, "Cut classes"): a class of the world implementing an
+interface outside it listed the interface's superinterfaces in its place, so `isInstance`, `isAssignableFrom`, `instanceof`
+and casts of the interface answered false or threw; they now answer as the JVM. Checked light: gonames 0 over the
+sample's world (282 classes of the inputs, 650 cut classes) and the shipped and javac's tool worlds; `bin/j2g
+--analyze-only` of the sample, 9,165 classes, the 17 variants applied, 0 analysis failures (3.1 GiB, 6 min); the sample's
+own code no stub. The build is the night's.
+
+## The Ghidra demo's G3 items A23-A25 (g3-jrt-1203, 2026-12-03)
+
+Three pieces of generic runtime support the Ghidra demo's G3 plan (A23-A25) asks of jrt, checked in the code first, then
+built where missing. None is Ghidra's.
+
+**A23, a library's own service files (a pre-Java 6 SPI): present, a fixture added.** A program's resources reach
+`ClassLoader.getResources`/`getResourceAsStream`/`getSystemResourceAsStream` as one entry a `--resources` directory (A5,
+`test/programs/resources`), in the class path's order. The same directories' `META-INF/services/S` files are what j2g's
+registry (`arbace.j2g.meta/services`, J2G-SPEC §4.1) roots the providers from: once the service interface S is reached
+(any use of the class, not a `ServiceLoader` site), each named provider's constructors and static `provider()` are
+roots, so a library that reads the file itself and calls `Class.forName(NAME).newInstance()` (relaxngDatatype's
+`DatatypeLibraryLoader`, isorelax's `VerifierFactoryLoader`) finds the translated class by name, as a `ServiceLoader` does.
+A name no file lists is not translated (`Class.forName` of a constant-less name: `ClassNotFoundException`), and a listed
+name no class has is a `ClassNotFoundException` at the loader's call, as the JDK. Nothing needed building.
+`test/programs/spi-legacy` is the fixture: two jars with `META-INF/services/legacy.Greeter` (both found by
+`getResources`, in order, a comment, a blank line, a duplicate and a missing class in the second), each line instantiated
+by `Class.forName(NAME).newInstance()`, an entry no jar has (`legacy.Nothing`: no URL, the negative control) and a
+provider no file names (`legacy.Unlisted`: absent). Its Java is in `source/`, converted by `bin/repr-java read`.
+
+**A24, `FileChannel.tryLock` and `lock`: the process's own table only, now the host's lock too.** jrt's
+`FileChannelImpl` (overlay/jdk/java.base/sun/nio/ch) kept a table of the process's locks of a file
+(`HostFileChannels`, `OverlappingFileLockException` as jdk26u's `FileLockTable`) and no lock of the host: another process
+was never refused (its header said so). Built: `HostFiles.tryLock(h, pos, size, shared)` and `unlock(h, pos, size)`,
+natives `HostFiles_Lock0_I_J_J_Z__Z_native` and `HostFiles_Unlock0_I_J_J__V_native` (`go/arbace/jrt/filelock_linux.ae`),
+the system calls of jdk26u's `FileDispatcherImpl.c` `lock0`/`release0`: `fcntl` with `F_RDLCK` (shared) or `F_WRLCK`, the
+range `[pos, pos + size)`, `l_len` 0 for the range to Long.MAX_VALUE, `EAGAIN` and `EACCES` the answer "held by another
+process" (`tryLock` gives null, jdk26u's `NO_LOCK`), any other error an `IOException`. `tryLock` takes the table's entry,
+then the host's lock, and removes the entry when the host refuses; `release` and a channel's close (`implCloseChannel`,
+before the descriptor closes) unlock; `lock` asks the host's lock without waiting and waits itself in 1 to 50 ms
+sleeps while the channel is open, so that an interrupt (which closes the channel, `AbstractInterruptibleChannel`) or a
+close from another thread ends it as `FileLockInterruptionException` or `AsynchronousCloseException`, where the JDK's
+blocking `F_SETLKW` is woken by a signal. One departure under the interface: the locks are open file description locks
+(`F_OFD_SETLK`, Linux 3.15), not the process's (`F_SETLK`), so that closing another descriptor of the file (a stream
+opened for a read) does not drop the lock, which the JDK's own caveat says it does; a kernel without them (`EINVAL`) is
+asked for the process's, as the JDK. Both kinds conflict with the other's locks in another process, so a real JVM and an
+Arbace program exclude each other. On TamaGo (the box, `filelock_other.ae`) the host's lock is always free: the guest is
+the only process of its files. `AsynchronousFileChannel` (`SimpleAsynchronousFileChannelImpl`) keeps the table alone,
+unchanged. The overlay's forms, `jdk/forms/sun/nio/ch/FileChannelImpl.ae` and `jdk/forms/jdk/internal/jrt/HostFiles.ae`,
+are `bin/jrt-convert predict`'s read of the two files (16 and 39 lines differ from the committed ones).
+Tests: `TestHostFileLock` (`go/arbace/jrt/filelock_test.ae`, `bin/jrt test --package jrt -run TestHostFileLock`): this
+process's locks asked by a second process (the test binary run again as the child): an exclusive whole-file lock refused to
+exclusive and shared requests, kept when a second descriptor of the file closes, free after the unlock; a shared
+range shared by the child and refused to an exclusive request over it, an exclusive range beside it, ranges apart free;
+free after the close. `test/programs/file-lock` is the Java level on the shipped build: `tryLock`, the table's
+`OverlappingFileLockException`, another process (the executable run again through `ProcessHandle.current().info()`)
+getting null, sharing a shared range, waiting in `lock()` until the release, and finding the file free after a release or
+a close.
+
+**A25, `ProcessHandle.current().pid()`: present.** `overlay/jdk/variants/ProcessHandleImpl.ae` makes the current handle of
+`ProcessHandleImpl.getCurrentPid0` (`os.Getpid`, `go/arbace/jrt/hostproc_linux.ae`) and `isAlive0`; `TestProcessHandles`
+(process_test.ae) holds the native to `os.Getpid()` and its parent to `os.Getppid()`, and `info()` (command from
+`/proc/PID/exe`, arguments, start time) is the same file's. `test/programs/file-lock` holds the Java level: `pid()`
+equal to the kernel's name of the process (`/proc/self`), positive, `isAlive()`.
+
+## As built: java.io.Console (jrt-1203, 2026-12-03)
+
+`System.console()` was `Method not found` for a program (G2's analyze: 140 Ghidra test runs call it). Built as designed in jdk26u's terms, the
+JDK run without JLine: **null unless standard input and standard output are both terminals, and then jdk26u's own `JdkConsoleImpl` behind
+`ProxyingConsole`**.
+
+- **Natives** (`go/arbace/jrt/console_linux.ae`, `console_other.ae` for the TamaGo and box builds: no terminal): `HostFiles.ttyStatus0()` is the bits of
+  `isatty(0)`, `isatty(1)`, `isatty(2)` (1, 2, 4; isatty is `ioctl TCGETS` succeeding), `HostFiles.echo0(on)` sets or clears `ECHO` of descriptor 0's
+  termios (`TCGETS`, `TCSETS`) and returns whether it was on, an `IOException` when the attributes cannot be read or set: `Console_md.c`'s
+  `ttyStatus` and `echo`. jdk26u's `Console.ttyStatus()` and `JdkConsoleImpl.echo(boolean)` are Java methods over them in the overlays.
+- **Overlays** (derived by test/jrt/derive.ae, `bin/jrt-convert derive`; added with `JdkConsole` and `JdkConsoleProvider` to `added-sources`):
+  `java/io/Console.java` without the `ServiceLoader.load(ModuleLayer.boot(), JdkConsoleProvider.class)` loop (nothing can provide: the
+  `jdk.internal.le` module is not there) and without the `SharedSecrets.setJavaIOAccess` block, replaced by `Console.arbaceConsole()`;
+  `JdkConsoleImpl.java` with `isStdinTty` read from `ttyStatus0`, `echo` over `echo0`, and the echo-restoring shutdown hook through
+  `Runtime.addShutdownHook` (jrt's `JavaLangAccess` has no `registerShutdownHook`).
+- **`System.console()`** is j2g's support function `J2g_SystemConsole` (out.ae; `m/support-call-helpers`, with `m/support-call-roots` for
+  `Console.arbaceConsole()`), as `System.getenv()` and `inheritedChannel()` are: jrt's hand-written `System` cannot name the translated `Console`,
+  so the call is translated to `Console.arbaceConsole()`, and the REPL's reflection reaches it through an init entry of `System_class`'s
+  methods. No stand-in was needed (nothing of jrt's Go names `Console`), and `SharedSecrets` has no `JavaIOAccess` accessor: only the
+  Console's own overlay, and `JdkConsoleImpl.passwordConsole()` (sun.security.util.Password), which reads `ttyStatus0` and `System.console()`.
+- **Tests.** `TestIsTerminal` (filelock_test.ae: `/dev/null` is not a terminal, `/dev/ptmx`'s master is); the fixture `test/jrt/g4/Consoles.java`,
+  run by `test/jrt/g4/check` as `console-null` (stdin and stdout redirected: `System.console() == null`, the same answer twice) and
+  `console-tty` (under `script(1)`, both a pseudo-terminal: a console with a writer, a reader, a charset, `printf`, `format` and `flush`
+  working), both passing on jdk26u's JDK (`--jdk`) as the reference. `bin/jrt-convert update` wrote jdk/ with the new classes (6 forms files added, java/io.ae and HostFiles.ae changed, 4272 of 4280 equal to the committed forms), read by the 12-01 javac tool javac-9ca3867c (next 7ee3e80f4: see the journal, 2026-12-03).
+
+## As built: IBM-Thai in the extended charsets (jrt-1203, 2026-12-03)
+
+The rule for jrt's extended charsets (jdk.charsets' charsets the Go build holds: `sun.nio.cs.ext.ExtendedCharsets` in overlay/jdk/java.base, 86e39a3fd) widened
+by the user on 2026-12-03 from "the charsets jdk26u's tests name" (2026-11-24) to **"those plus the charsets a demo program's own tests name"**. Today that adds
+exactly one: **IBM838**, canonical name `IBM-Thai` (aliases `cp838`, `ibm838`, `ibm-838`, `838`; single-byte; `make/data/charsetmapping/charsets` and `IBM838.map` of
+jdk26u), which Ghidra's `CharDataTypesRenderTest` asks by `Charset.forName("IBM-Thai")`. Generated as the others are: `ext-charset-gensrc` (test/jrt/jrt_sources.ae)
+gains `IBM838`, the extcs step of `bin/jrt-convert`'s generate step makes `sun/nio/cs/ext/IBM838.java` (KIND `gensrc:jdk.charsets`), and `ExtendedCharsets`'
+`NAMES` and `newCharset` name it. Fixture: test/jrt/g4/Charsets.java's IBM-Thai block (name, aliases, Thai text's bytes, the 256 bytes decoded: hash and Thai count),
+equal to jdk26u's JDK's (`test/jrt/g4/check --jdk charsets`).
+
+## As built: Bundles in the java.properties format (jrt-rbprops-1206, 2026-12-06)
+
+The last non-pass of the Ghidra demo's G2 (792 of 793 methods as on the JDK): `ThreadedXmlParserTest.testBadXml` parses a malformed document and
+expects its ErrorHandler's `fatalError`; on Go the handler got nothing, `hasNext()` threw a `RuntimeException` caused by `MissingResourceException:
+Could not load any resource bundle by com.sun.org.apache.xerces.internal.impl.msg.XMLMessages`: Xerces formats the message before it calls the handler
+(`XMLScanner.reportFatalError` → `XMLErrorReporter.reportError` → `XMLMessageFormatter.formatMessage` → `jdk.xml.internal.SecuritySupport.getResourceBundle`,
+which tries the default locale, then en_US, then throws). jrt's own `ResourceBundle` (overlay/jdk/java.base/java/util/ResourceBundle.java) found bundles
+in the java.class format alone; `XMLMessages.properties` and its siblings were among the executable's resources (jdk/data, the program's `:jdk-extra`
+resources), unread. Every Xerces message, and any library's or program's `.properties` bundle, failed on Go.
+
+**`getBundle(baseName)` and `getBundle(baseName, locale)` now take the default Control's two formats in its order** (`FORMAT_DEFAULT`), in
+`newBundle(String)`: the java.class format as before (a class of the bundle name that is a `ResourceBundle` with a public no-argument
+constructor), then, when it finds none or fails, the java.properties format, transcribed from jdk26u's `Control.newBundle0` (baf63fb): the
+resource `toResourceName(bundleName, "properties")` (`toResourceName0`'s refusal of a name with `://` kept), its stream read by
+`new PropertyResourceBundle(stream)` and closed. The resource is found as `Class.getResourceAsStream` finds an absolute name (j2g's support
+method over `jrt.ResourceOrPath`: the executable's embedded resources, then `ARBACE_PATH`'s directories), the class path the JDK's `newBundle`
+asks the caller's loader for (`loader.getResource`, the application loader for an unnamed module's caller). An `IOException` or
+`Properties.load`'s `IllegalArgumentException` (a malformed `\u` escape) answers no bundle, as the JDK's `loadBundle` catches them. The
+candidate locales, the parent chain and the fallback-locale rule are unchanged (jdk26u's, transcribed earlier). Not here, as before: the cache,
+the other overloads, `Control.newBundle`'s public API and `needsReload`, `Bundles.toOtherBundleName` (he/iw, id/in, yi/ji), and module
+encapsulation: a named module's bundle is found by any caller (RD1), where the JDK hides `com.sun.org.apache.xerces.internal.impl.msg` from an
+unnamed module's `getBundle`. `PropertyResourceBundle` (jdk26u's, with F16's variant `overlay/jdk/variants/PropertyResourceBundle.ae`: the
+stream decoded as UTF-8, else ISO-8859-1), `Properties`, `sun.util.ResourceBundleEnumeration` and `ByteArrayInputStream` were in the shipped
+world already (n2's executable a864ac6e5 reads a `PropertyResourceBundle` from a stream), so no class enters the world and `jdk/edge.edn` asks
+nothing new (`Class.getResourceAsStream` is the call `BreakIteratorResourceBundle`'s variant makes, TL6). javac's tool world keeps its own
+variant of `newBundle` (`overlay/jdk/javac/variants/ResourceBundle.ae`, JN7: the same two formats, the text read as UTF-8), which replaces this
+one there.
+
+**The forms.** `jdk/forms/java/util/ResourceBundle.ae` is the overlay read as `bin/jrt-convert` reads it (`bin/repr-java read-jdk --check
+--no-javac --origins`, java.base patched, on javac's tool javac-9ca3867c, the one `jdk/provenance.edn` names), the file alone: the same read of
+HEAD's overlay (a864ac6e5) gives the committed form byte for byte, so the file needs no context; 1.2 GB, 17 s. `bin/jrt-convert verify`
+(`--full`) holds it to a whole conversion. j2g's analysis of the world with it (`bin/j2g --analyze-only`, `J2G_MISSING` on the class): no
+failure, no stub, and the questions it asks of the edge (`edge-asked.edn`) the same as over HEAD's form.
+
+**Tests.** `bin/jrt rbprops [EXE] [--copy]` (`make jrt-rbprops`; `test/jrt/rbprops.ae`, its bundles `test/jrt/rbprops/`): eight cases held to
+the JDK's answers (a bundle by base name, a locale without its file falling back to the base bundle, the parent chain `Chain_en` → `Chain`, the
+fallback locale fr → en_US's, `Locale.ROOT`, a class bundle before a `.properties` file of its name, a missing bundle's exception and message,
+`XMLMessages` from the embedded resources); the first five and the missing bundle's are the JDK 26's own run on the same files, the other two
+the JDK's rule for a caller that sees the class and the resource. `--copy` proves the logic before a build: the committed
+`jdk/forms/java/util/ResourceBundle.ae`'s `getBundle(String, Locale)` and `newBundle`, as the forms have them, interpreted on any executable as a
+class `java.util.RbCopy` (three mechanical replacements, as the interpreter reaches only the compiled classes' public members:
+`Control.INSTANCE` is `Control.getControl(FORMAT_DEFAULT)`, the same instance; `newBundle` the copy's; the protected `setParent` a link the
+descriptions walk). Negative controls: the cases on HEAD's executable (n2 a864ac6e5) fail 6 of 8 (the class bundle and the missing bundle
+pass, as they must); `--copy --cut` (newBundle's java.properties format cut, HEAD's behaviour) must fail, and fails; each case held to the next
+case's answer must fail, and fails. The build's proof is the pending sample `test/programs-pending/rbprops` (its program's own bundles from
+`res/`, a class bundle, a missing one, then Xerces' fatal error on `<a><b>text</a>` through a SAX `ErrorHandler`: "The element type "b" must be
+terminated by the matching end-tag "</b>"."; `runs/main.out` the JDK 26's run) and `bin/jrt rbprops` on the shipped executable a build of the
+change makes.
+
+**review-1206 (2026-12-06).** `newBundle`'s java.class format finds the class as jdk26u's `Control.newBundle0` does, by `loader.loadClass`,
+which does not initialize it: `Class.forName(name, false, null)` (jrt's registry, the built-in loaders' class) in place of `Class.forName(name)`,
+so a class of a bundle's name that is no `ResourceBundle` stays uninitialized and its `.properties` file is the bundle; a bundle class is
+initialized by its construction, as on the JDK. A ninth case holds it (`rbtest.Init`, defined by the interpreter, whose initializer sets a
+property, and `test/jrt/rbprops/rbtest/Init.properties`; the JDK 26: `PropertyResourceBundle`, the class uninitialized); with HEAD's form
+(`--copy` of a864ac6e5..0e0931edf's `ResourceBundle.ae`) it fails, `initialized="yes"`. The check pins the default locale to en_US, the JDK
+run's (jrt's default is en_US whatever the host's; the JDK's follows the host's, and the fallback cases depend on it): `--default-locale TAG`
+sets another, and `bin/jrt rbprops` runs the cases under fr_FR as a third negative control, which must fail (8 of 9 pass: the fallback
+locale's case). The form is the overlay read alone as before (`read-jdk --check --no-javac --origins`; HEAD's overlay so read gives HEAD's
+form byte for byte); the only change is `(Class/forName name false nil)`.
+
+# The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)
+
+The G2 program's j2g runs (rounds 2 and 3 of n2-1205's night, `.tmp/night/junitg2-3/jrt-lacks.txt`) listed three methods whose
+missing parts include a "jrt lacks": each would throw `UnsupportedOperationException` "j2g: ..." (J2g_Missing) if reached. Job 4's
+notes above had left them as unreached hints; here each is closed as jdk26u (baf63fb) answers, or refused on purpose. j2g's
+`:unavailable` (the report's methods with missing parts) is what the G2 tooling filters for "jrt lacks".
+
+## As built: CountedCompleter.helpComplete(int), a variant
+
+`overlay/jdk/variants/CountedCompleter.ae`: `helpComplete(maxTasks)` does nothing. jdk26u's takes the caller's work queue (a
+`ForkJoinWorkerThread`'s `workQueue`, else `ForkJoinPool.commonQueue()`, the common pool's external queue for the caller's probe) and
+runs up to `maxTasks` of the queued tasks this task's completion waits on, and does nothing when there is no queue. jrt's pools keep no
+queue (J2G-SPEC §8.4: a task given from outside runs in a worker of its own, a forked task in a new worker or the forking thread), so
+the JDK's answer for a caller with no queue is the only one: the same reasoning as `ForkJoinPool.helpAsyncBlocker` (job 4).
+`ForkJoinPool$WorkQueue` stays outside the world, and jrt's `ForkJoinPool` gets no `commonQueue()` (its result type would need the
+queue's declaration, which changes `ForkJoinWorkerThread`'s translation). The hint's callers (`CountedCompleter`'s users that help
+before joining) then join as before; the result is the same, the caller only does not run the tasks itself.
+
+## As built: ThreadLocalRandom$Access, the access in the world
+
+`jdk.internal.access.JavaUtilConcurrentTLRAccess` (jdk26u's interface, three methods) joins the closure (`test/jrt/jrt_sources.ae`'s
+`tlr-access-sources`; `jdk/forms/jdk/internal/access/JavaUtilConcurrentTLRAccess.ae`, `jdk/sources.txt`), and
+`arbace.j2g.model/serial-accessors` maps it to `java/util/concurrent/ThreadLocalRandom$Access`: j2g writes SharedSecrets'
+`setJavaUtilConcurrentTLRAccess` and `getJavaUtilConcurrentTLRAccess` in the program's support code, the getter initializing
+`ThreadLocalRandom$Access` first when the access is not set (jdk26u's `Class.forName("java.util.concurrent.ThreadLocalRandom$Access",
+true, null)`), as for `JavaNioAccess` and the serialization accessors. `ThreadLocalRandom$Access`'s initializer and its anonymous access
+are translated as jdk26u wrote them. `Striped64`'s variant keeps calling `ThreadLocalRandomProbes` (the same three package-private
+methods); `ScopedValue`, the other caller, is outside the world.
+
+## As built: Utils.makeRawSegmentViewVarHandleInternal, a refusal
+
+Not faithful, and not possible: the foreign memory API's layouts' var handles (`ValueLayout.varHandle()`, `MemoryLayout.varHandle(...)`,
+`LayoutPath`'s) are `java.lang.invoke.VarHandle`s made by `JavaLangInvokeAccess.memorySegmentViewHandle` (the `VarHandleSegmentAs*`
+classes, LambdaForms), and `VarHandle` is outside the Go build: j2g turns only the constant var handles of §8.5 into atomic operations.
+The derived overlay of `jdk.internal.foreign.Utils` (test/jrt/derive.ae; java-design-1122's static initializer as before) now replaces
+the method's body with `throw new UnsupportedOperationException("a memory segment's var handle (java.lang.invoke.VarHandle is not in
+the Go build)")` (its combinator branch's refusal folded into it), so a program that asks a layout for its var handle gets that message
+rather than j2g's "jrt lacks jdk.internal.access.SharedSecrets.getJavaLangInvokeAccess()". The method's descriptor still names
+`VarHandle`, so j2g still lists it (and `Utils$1VarHandleCache`) as missing `java.lang.invoke.VarHandle`, which is the class this
+refusal names; no "jrt lacks" remains. The segments' own accessors at a value layout (`MemorySegment.get/set`, java-design-1122's
+`AbstractMemorySegmentImpl` overlay) need no var handle and are unchanged.
+
+## Checks
+
+- `bin/j2g-unit`'s `test-jrt-lacks-1206` (`J2G_UNIT_ONLY=jrt-lacks-1206`, about 50 s, under 1 GB): the TLR accessor's entry and its
+  `j2g-static?` with its control (not j2g's without the interface); `CountedCompleter`'s form translated with the variant, `helpComplete`
+  with no missing part, and without it (control) J2g_Missing at `ForkJoinPool$WorkQueue`; `ThreadLocalRandom$Access` with the interface
+  in the world: no missing part, its initializer calling the support setter, and without it (control, HEAD's world) J2g_Missing at the
+  interface; Utils' method cut from the committed form and reached from `makeRawSegmentViewVarHandle`: only its descriptor's classes
+  missing, and HEAD's form (control, the fixture `test/j2g/unit/jrtlacks/Utils-jdk26u.ae`) missing "jrt lacks ...
+  getJavaLangInvokeAccess()". Each control is HEAD's behaviour.
+- `bin/jrt-convert predict jdk/internal/foreign/Utils.java jdk/internal/access/JavaUtilConcurrentTLRAccess.java` (under the big lock at
+  6 GiB, 18 min): its read gives the committed forms byte for byte; vet: every variant (153, `CountedCompleter`'s among them) and the
+  changed classes ok but SHA3.ae (refused as on HEAD's forms, not this change's); j2g's analysis 0 failures, the only stubs of
+  J2G_MISSING's three classes the two `VarHandle` signatures above, where the same analysis of HEAD's tree (0e0931edf) has five
+  (`ForkJoinPool$WorkQueue` in CountedCompleter, `JavaUtilConcurrentTLRAccess` in ThreadLocalRandom$Access, `VarHandle` and
+  `JavaLangInvokeAccess` in Utils, `VarHandle` in Utils$1VarHandleCache).
+- The edge: the two analyses' `edge-asked.edn` differ by one line, `jdk/internal/access/JavaUtilConcurrentTLRAccess` no longer asked (now
+  translated), which `jdk/edge.edn` answers (the gate builds' runs ask it today): `bin/j2g-edge verify` will differ until `bin/j2g-edge
+  update` after a gate build of the change (it also rewrites javac's edge, whose world may still ask the interface).
