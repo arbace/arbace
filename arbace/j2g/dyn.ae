@@ -916,14 +916,41 @@ classes) and that have no fn yet: the fn factory makes of their name.\n"
          'dynSuper)
    ;; jrt's Proxy.newProxyInstance and getProxyClass ask Compiler$ProxySupport.proxyClass (JCS170)
    (if (m/translated? (first proxy-support))
-     (list 'go/func 'dynSetProxyHook "dynSetProxyHook gives jrt's Proxy its classes (ProxyClassFor: Compiler$ProxySupport.proxyClass).\n"
+     (list 'go/func 'dynSetProxyHook "dynSetProxyHook gives jrt's Proxy its classes (ProxyClassFor: Compiler$ProxySupport.proxyClass)
+and InvocationHandler.invokeDefault its default methods (DefaultMethodFor: dynDefaultMethod).\n"
            (with-meta [] {:tag 'bool})
            (list 'set! 'jrt/ProxyClassFor
                  (m/class-sym *pkg* (first proxy-support)
                               (str "_" (nm/method-base (second proxy-support) (nth proxy-support 2)))))
+           '(set! jrt/DefaultMethodFor dynDefaultMethod)
            true)
      '(go/func dynSetProxyHook "dynSetProxyHook: Proxy has no classes (Compiler$ProxySupport is not in this world).\n" ^bool [] false))
    '(go/var ^bool dynProxyHooked (dynSetProxyHook))
+   ;; InvocationHandler.invokeDefault (queue 622, JB5, JBS52 (a)): a default method's non-virtual invoker
+   '(go/func dynDefaultMethod
+      "dynDefaultMethod is jrt's DefaultMethodFor: the body of default method m run on a receiver, with Method.invoke's
+converted arguments, its result boxed: an interpreted interface's (its class's method by key, which setMethod keeps, the
+interpreter's body of it), else a translated or jrt interface's default method (dynIfaceDefaults, the arguments boxed
+again as an Iface.super.m() passes them); nil when the world has neither.\n"
+      ^{:tag (func [any (slice any)] [any])} [^{:tag (* jrt/Method)} m]
+      (let [c (.GetDeclaringClass__Class m)
+            info (.Info m)
+            ret (.-Return info)
+            key (+ (.-Name info) "(")]
+        (range [_ p (.-Params info)] (set! key (+ key (.Descriptor p))))
+        (set! key (+ key ")" (.Descriptor (jrt/NN ret))))
+        (let [(values dc ok) (assert (* DynClass) (.-Dyn (.Info c)))]
+          (when ok
+            (let [f (aget (.-ByKey dc) key)]
+              (when (!= f nil)
+                (return (fn ^any [^any o ^{:tag (slice any)} args]
+                          (return (jrt/Box (dynConvert ret (dynCall f (dynOf o) args))))))))))
+        (let [d (aget dynIfaceDefaults (+ (.-Name (.Info c)) " " key))]
+          (when (== d nil) (return nil))
+          (return (fn ^any [^any o ^{:tag (slice any)} args]
+                    (let [b (make (slice any) (len args))]
+                      (range [i a args] (aset b i (jrt/Box a)))
+                      (return (d o b))))))))
    (list 'go/func 'dynSubFor
          "dynSubFor: the slot table and constructors of the proxies of class c (nil: c has no DynSub type).\n"
          [(tag 'c '(* jrt/Class))] :results '[(map string int32) (func [(* DynClass)] [(slice jrt/CtorInfo)]) (map string string)]
