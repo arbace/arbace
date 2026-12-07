@@ -20,6 +20,11 @@
 #                                            test/asm/rv64i/torture-divergences.edn, the negative controls of
 #                                            test/asm/rv64i/controls-torture.txt failing as they must
 #   bin/rv64i-torture controls               the negative controls alone
+#   bin/rv64i-torture run [--rv64i EXE] [--producer P] [--level L] [--only LIST] [--timeout S] [--record]
+#                                            the packs' ELFs (check's, each held to the AOT record's SHA-256) run on rv64i (bin/rv64i light;
+#                                            RV64I_EXE), the torture's own verdict, exit 0 passes (abort is 134), a row a program, held to
+#                                            test/asm/rv64i/torture-run-results.edn, every failure in a class of
+#                                            test/asm/rv64i/torture-run-divergences.edn; the producers' failures set against each other
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -122,6 +127,13 @@ det_tar() { # DIR OUT.tar.xz: a deterministic tar.xz of DIR's content
 }
 edn_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 
+member_rows() { # DIR: [PATH SHA-256 BYTES] a file, sorted by path (the manifest's :units rows and verify's)
+  (cd "$1" && find . -type f -printf '%P\t%s\n' | LC_ALL=C sort > "$TMPDIR/members.sz.$$" &&
+     find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' -r sha256sum | awk '{ h = $1; sub(/^[0-9a-f]+  /, ""); print $0 "\t" h }' > "$TMPDIR/members.sha.$$" &&
+     join -t "$(printf '\t')" "$TMPDIR/members.sz.$$" "$TMPDIR/members.sha.$$" | LC_ALL=C sort |
+     awk -F'\t' '{ printf "[\"%s\" \"%s\" %s]\n", $1, $3, $2 }'; rm -f "$TMPDIR/members.sz.$$" "$TMPDIR/members.sha.$$")
+}
+
 make_pack_files() { # NAME DIR COMPILE-LOG-TSV EXTRA: pack NAME from DIR, its manifest
   local name=$1 dir=$2 log=$3 extra=$4 out; out=$packs/$name
   mkdir -p "$packs"; det_tar "$dir" "$out.tar.xz"
@@ -134,8 +146,7 @@ make_pack_files() { # NAME DIR COMPILE-LOG-TSV EXTRA: pack NAME from DIR, its ma
     echo " :flags $(edn_str "$PRODUCER_FLAGS") :xz $(edn_str "$(xz --version | sed -n 1p)") :tar $(edn_str "$(tar --version | sed -n 1p)")"
     echo " $extra"
     echo " :units ["
-    (cd "$dir" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | while read -r f; do
-       printf '  [%s "%s" %s]\n' "$(edn_str "$f")" "$(sha256sum < "$f" | cut -c1-64)" "$(wc -c < "$f")"; done)
+    member_rows "$dir" | sed 's/^/  /'
     echo " ]"
     echo " :failed ["
     awk -F'\t' 'NF >= 2 { gsub(/\\/, "\\\\", $2); gsub(/"/, "\\\"", $2); printf "  [\"%s\" \"%s\"]\n", $1, $2 }' "$log"
@@ -260,7 +271,7 @@ cmd_verify() {
     if [ "$want" != "$have" ]; then echo "rv64i-torture: $n: SHA-256 $have is not the pin $want" >&2; bad=1; continue; fi
     # members against the manifest
     rm -rf "$work/verify/$n"; mkdir -p "$work/verify/$n"; xz -dc "$packs/$n.tar.xz" | tar -C "$work/verify/$n" -xf -
-    (cd "$work/verify/$n" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | while read -r f; do printf '["%s" "%s" %s]\n' "$f" "$(sha256sum < "$f" | cut -c1-64)" "$(wc -c < "$f")"; done) > "$work/verify/$n.members"
+    member_rows "$work/verify/$n" > "$work/verify/$n.members"
     grep -E '^  \["[^"]*" "[0-9a-f]{64}" [0-9]+\]$' "$packs/$n.manifest.edn" | sed 's/^  //' | LC_ALL=C sort > "$work/verify/$n.listed"
     LC_ALL=C sort "$work/verify/$n.members" | cmp -s - "$work/verify/$n.listed" || { echo "rv64i-torture: $n: members differ from the manifest" >&2; bad=1; }
   done
@@ -328,6 +339,7 @@ cmd_check() {
   [ -z "$only" ] && [ ${#producers[@]} -eq 2 ] && [ ${#lvls[@]} -eq 2 ] && [ -z "$norelax" ] && mode=whole
   [ -n "$record" ] && { [ $mode = whole ] || die "--record needs a whole run"; mode=record; }
   [ -n "$norelax" ] && mode=none
+  case $mode in whole|record) cmd_controls || return 1 ;; esac
   arbace_tool -m arbace.asm.riscv64.torture judge "$rows" "$recdir/torture-divergences.edn" "$recdir/torture-aot-results.edn" $mode
 }
 
@@ -385,7 +397,7 @@ cmd_run() {
   for p in "${producers[@]}"; do for l in "${lvls[@]}"; do
     pn=$p-torture-$l
     # the ELFs are the AOT record's: each one's SHA-256 against the record's row, so a stale build is not run
-    sed -n "s|^ *\[\"$pn/\([^\"]*\)\" :pass [0-9]* \"\([0-9a-f]*\)\" [0-9]*\]\$|\1 \2|p" "$recdir/torture-aot-results.edn" |
+    sed -n "s|^ *\[\"$pn/\([^\"]*\)\" :pass [0-9]* \"\([0-9a-f]*\)\" [0-9]*\]\]*\$|\1 \2|p" "$recdir/torture-aot-results.edn" |
     while read -r id want; do
       [ -z "$only" ] || grep -qxF "$pn/$id" "$only" || continue
       f=$work/aot/$pn/elf/$id.elf
