@@ -24,6 +24,9 @@
             [arbace.asm.amd64.decode-check :as dc]
             [arbace.asm.amd64.check :as c]
             [arbace.repr.asm.riscv64.goasm :as goasm]
+            [arbace.repr.asm.gnu :as gnu]
+            [arbace.repr.asm.riscv64.enc :as enc]
+            [arbace.asm.riscv64.objcheck :as objcheck]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -151,12 +154,29 @@
   [t ^String name ^String path]
   (let [src (asm/latin1 path)
         rs (dis-runs src)
+        ;; (RV9+, the read deferred) a run that assembles first (llvm-mc -assemble -filetype=obj | llvm-objdump -d): the object
+        ;; Arbace's object assembler makes under the run's llvm-mc options and Arbace's llvm-objdump view of it, the object
+        ;; verdict's (arbace.asm.riscv64.objcheck: RV5's assembler, RV4's decoder and printer), the k-th such run its k-th
+        ;; object run; its CHECK lines held by its FileCheck. A line it does not meet keeps the object verdict's class
+        ;; (:fail a :mismatch)
+        oc-runs (when (some #(= :assembler (:kind %)) rs) (objcheck/runs src))
+        asm-of (let [ai (vec (keep-indexed (fn [i r] (when (= :assembler (:kind r)) i)) rs))]
+                 (fn [ri] (let [k (.indexOf ^java.util.List ai ri)] (when (>= k 0) (get (vec oc-runs) k)))))
+        asm-lines (fn [o]
+                    (let [o (assoc o :path path)
+                          r (objcheck/assemble-run path o)]
+                      (into {} (objcheck/judge-run src o r))))
         results
         (vec (for [[ri r] (map-indexed vector rs)
                    :let [cs (c/checks src (:prefixes r))]
                    :when (seq cs)]
                (cond
-                 (= :assembler (:kind r)) (vec (for [[l _ ct] cs] [ri l :assembler ct nil]))
+                 (= :assembler (:kind r))
+                 (if-let [o (asm-of ri)]
+                   (let [res (asm-lines o)]
+                     (vec (for [[l _ ct] cs :let [v (get res l :fail)]]
+                            [ri l (case v :pass :pass :fail :mismatch :filecheck-var :filecheck-var :assembler) ct nil])))
+                   (vec (for [[l _ ct] cs] [ri l :assembler ct nil])))
                  (nil? (:rv r)) (vec (for [[l _ ct] cs] [ri l :other-target ct nil]))
                  :else
                  (let [outs (run-output t path src r)
@@ -229,29 +249,45 @@
 (def ^:private enc-rx #"^(.*?)\s*(?:#\s*)?encoding:\s*\[([^\]]*)\]\s*$")
 (def ^:private bare-rx #"^\s*\[((?:0x[0-9a-fA-F]{2}|0b[01A-Z]{8}|[A-Z])(?:\s*,\s*(?:0x[0-9a-fA-F]{2}|0b[01A-Z]{8}|[A-Z]))*)\]\s*$")
 
+(defn- directive-lines
+  "The trimmed statements of the source that are directives (a `.` first, not `.insn`): what llvm-mc echoes for them is no
+  instruction's text."
+  [^String src]
+  (vec (for [l (str/split-lines src)
+             :let [t (str/trim (first (str/split l #"#" 2)))]
+             :when (and (str/starts-with? t ".") (not (str/starts-with? t ".insn")) (not (re-find #"^\.[\w.$]*:" t)))]
+         t)))
+
 (defn enc-cases
   "The run's stated encodings: [[LINE BYTES FIXUP? TEXTS]], TEXTS the pieces of the text the run states for it (on the
-  encoding's line, else its last text line before it with the -SAME lines after that one), empty when it states none."
+  encoding's line, else its last text line before it with the -SAME lines after that one), empty when it states none. A
+  text line that is a directive's echo (`.option arch, +c`: a text that starts with `.`, `.insn` aside, or one found at the end
+  of one of the file's directive statements, `arch, +m, +a`) is no instruction's text (RV9+: option-arch's and option-exact's directive lines before an encoding stated alone)."
   [^String src r]
-  (loop [cs (c/checks src (:prefixes r)) pending [] out []]
+  (loop [cs (c/checks src (:prefixes r)) pending [] out []
+         echo? (let [ds (directive-lines src)]
+                 (memoize (fn [^String t]
+                            (boolean (or (and (str/starts-with? t ".") (not (str/starts-with? t ".insn")))
+                                         (let [p (re-pattern (str "(?:" (dc/pattern t) ")\\s*$"))] (some #(re-find p %) ds)))))))]
     (if (empty? cs) out
         (let [[l k ct] (first cs)
               ct (str/trim ct)
               same? (= k "-SAME")]
           (cond
-            (#{"-NOT" "-EMPTY" "-LABEL" "-DAG"} k) (recur (rest cs) pending out)
+            (#{"-NOT" "-EMPTY" "-LABEL" "-DAG"} k) (recur (rest cs) pending out echo?)
             (re-find enc-rx ct) (let [[_ txt bs] (re-find enc-rx ct)
                                       [b f] (parse-enc bs)
                                       txt (str/trim txt)
                                       texts (cond (and same? (seq txt)) (conj pending txt)
                                                   (seq txt) [txt]
                                                   :else pending)]
-                                  (recur (rest cs) [] (conj out [l b f texts])))
+                                  (recur (rest cs) [] (conj out [l b f texts]) echo?))
             (re-find bare-rx ct) (let [[_ bs] (re-find bare-rx ct)
                                        [b f] (parse-enc bs)]
-                                   (recur (rest cs) [] (conj out [l b f pending])))
-            same? (recur (rest cs) (conj pending ct) out)
-            :else (recur (rest cs) [ct] out))))))
+                                   (recur (rest cs) [] (conj out [l b f pending]) echo?))
+            same? (recur (rest cs) (conj pending ct) out echo?)
+            (and (seq ct) (echo? ct)) (recur (rest cs) [] out echo?)
+            :else (recur (rest cs) [ct] out echo?))))))
 
 (defn- source-blocks
   "Each line's block: the lines from one statement (a line that is neither blank nor a comment) to the next."
@@ -268,7 +304,9 @@
   (reduce (fn [m [l k ct]]
             (let [ct (str/trim ct)]
               (if (or (#{"-NOT" "-EMPTY" "-LABEL" "-DAG" "-SAME"} k) (re-find enc-rx ct) (re-find bare-rx ct)
-                      (re-find #"R_RISCV_|^<[^>]*>:|:\s*$" ct) (empty? ct))
+                      (re-find #"R_RISCV_|^<[^>]*>:|:\s*$" ct) (empty? ct)
+                      ;; (RV9+) a line that is the raw word alone, `4108`, `00052503` (objdump's bytes column)
+                      (and (re-matches #"[0-9a-f]{4}|[0-9a-f]{8}" ct) (re-find #"\d" ct)))
                 m
                 (update m (nth blocks (dec (long l))) (fnil conj []) ct))))
           {} (c/checks src (:prefixes r))))
@@ -322,6 +360,31 @@
                    :else :mismatch)
              (str (:inst e) ": " line)]))))))
 
+(defn- option-states
+  "RV9+ (the read deferred): the file's ISA state line by line under the run (the encoder's own `.option` and `.attribute arch`,
+  arbace.repr.asm.riscv64.enc/directive, from the run's -triple, -mcpu and -mattr): [[LINE FEATURES] ...], each the features
+  after a directive statement at LINE (1-based), in order; nil for a file that changes no state."
+  [^String src r]
+  (when (re-find #"(?m)^\s*\.(option|attribute)\b" src)
+    (let [items (binding [gnu/*recover* true] (asm/read-items src {:arch :riscv64 :syntax :gnu}))
+          starts (let [a (java.util.ArrayList.)]
+                   (.add a (long 0))
+                   (loop [k (.indexOf src "\n")] (when-not (neg? k) (.add a (long (inc k))) (recur (.indexOf src "\n" (int (inc k))))))
+                   (vec a))
+          line-of (fn [off] (let [i (java.util.Collections/binarySearch ^java.util.List starts (long off))] (inc (if (neg? i) (- (- i) 2) i))))]
+      (loop [xs items st (enc/initial-state (= 64 (:rv r)) (:cpu r) (:mattr r)) syms {} out []]
+        (if-let [[form s0] (first xs)]
+          (if (and (seq? form) (#{'asm/option 'asm/attribute} (first form)))
+            (let [[st2 syms2] (try (enc/directive st syms form) (catch Exception _ [st syms]))]
+              (recur (rest xs) st2 syms2 (conj out [(line-of s0) (:features st2)])))
+            (recur (rest xs) st syms out))
+          out)))))
+
+(defn- features-at
+  "The features of the stated encoding at CHECK line L: the state after the last directive statement above it, else the run's."
+  [states fs ^long l]
+  (or (last (keep (fn [[dl f]] (when (< (long dl) l) f)) states)) fs))
+
 (defn enc-file
   "One MC test's row: {:stated N :met N :by {CLASS N} :fails [[RUN LINE CLASS TEXTS OUTPUT]]}. An encoding its run states
   no text for takes the text an llvm-objdump run of the file states in its block (the lines from the statement before it
@@ -333,19 +396,30 @@
         feats (memoize (fn [r] (when (:rv r) (d/features t (:rv r) (:mattr r) (:cpu r)))))
         all (vec (for [[ri r] (map-indexed vector (enc-runs src))
                        :let [cases (enc-cases src r)
+                             states (option-states src r)
                              by-block (group-by #(nth blocks (dec (long (first %)))) cases)]
                        [l bs fix texts] cases
-                       :let [[r2 texts] (if (seq texts) [r texts]
-                                            (or (first (for [o oruns
-                                                             :let [blk (nth blocks (dec (long l)))
-                                                                   ts (get (:texts o) blk)
-                                                                   es (get by-block blk)
-                                                                   k (count (take-while #(not= l (first %)) es))]
-                                                             :when (and (seq ts) (= (count ts) (count es)))]
-                                                         [(assoc o :rv (or (:rv o) (:rv r))) [(nth ts k)]]))
-                                                [r []]))
-                             fs (feats r2)
-                             [cl out] (if fs (enc-one t fs r2 bs fix texts src) [:other-target nil])]]
+                       :let [;; the text an llvm-objdump run of the file states in the encoding's block, under that run
+                             obj-text (fn [] (first (for [o oruns
+                                                          :let [blk (nth blocks (dec (long l)))
+                                                                ts (get (:texts o) blk)
+                                                                es (get by-block blk)
+                                                                k (count (take-while #(not= l (first %)) es))]
+                                                          :when (and (seq ts) (= (count ts) (count es)))]
+                                                      [(assoc o :rv (or (:rv o) (:rv r))) [(nth ts k)]])))
+                             [r2 texts] (if (seq texts) [r texts] (or (obj-text) [r []]))
+                             ;; (RV9+: an llvm-mc run's encodings under the file's .option state at the line; an llvm-objdump
+                             ;; run's under its own options)
+                             fs (when-let [fs (feats r2)] (if (:objdump r2) fs (features-at states fs l)))
+                             [cl out] (if fs (enc-one t fs r2 bs fix texts src) [:other-target nil])
+                             ;; (RV9+, RVS109 (a): the bytes also another instruction's encoding, the decoder taking the more
+                             ;; specific: held to the text the test's own disassembly run states for them, where it states one)
+                             [cl out] (or (when (= cl :same-bits)
+                                            (when-let [[o ts] (obj-text)]
+                                              (when-let [ofs (feats o)]
+                                                (let [[c2 o2] (enc-one t ofs o bs fix ts src)]
+                                                  (when (= c2 :pass) [c2 o2])))))
+                                          [cl out])]]
                    [ri l cl texts out]))
         by (frequencies (map #(nth % 2) all))
         fails (vec (for [x all :when (not= (nth x 2) :pass)] x))]
@@ -393,6 +467,22 @@
   [kind a b]
   (let [t (d/table)]
     (case kind
+      ;; (RV9+) an object run's: the subject test's object judged by the reference's CHECK lines (the object verdict's control)
+      "obj" (objcheck/control a b)
+      ;; (RV9+) a mutant: the subject MC test with line LINE's OLD replaced by NEW (`LINE:OLD=>NEW`, `_` a space), its stated
+      ;; encodings judged again: fewer must be met than in the subject itself
+      "mut" (let [[_ ln old new] (re-matches #"(\d+):(.*)=>(.*)" b)
+                  sp #(str/replace % "_" " ")
+                  ls (vec (str/split-lines (asm/latin1 a)))
+                  i (dec (Long/parseLong ln))
+                  line (ls i)
+                  tmp (java.io.File/createTempFile "rv-mutant" ".s")]
+              (if-not (str/includes? line (sp old))
+                "left"
+                (do (spit tmp (str (str/join "\n" (assoc ls i (str/replace line (sp old) (sp new)))) "\n"))
+                    (let [m0 (:met (enc-file t a)) m1 (:met (enc-file t (.getPath tmp)))]
+                      (.delete tmp)
+                      (if (< (long m1) (long m0)) "differs" "same")))))
       "dis" (let [sa (asm/latin1 a) sb (asm/latin1 b)
                   r (first (filter #(= :dis (:kind %)) (dis-runs sb)))
                   cs (c/checks sb (:prefixes r))

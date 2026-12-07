@@ -918,6 +918,10 @@
                                 (one (expr-op (as-sym x)))))))
       "parsePseudoJumpSymbol" (let [e (as-sym x)]
                                 (when (= 'at (head x)) (refuse :parse "unexpected token"))
+                                ;; (RV9+: getParser().parseExpression, MCAsmParser's own, knows no `%` specifier: its
+                                ;; parsePrimaryExpr stops at the `%` token)
+                                (when (some #(and (seq? %) (= 'pct (first %))) (tree-seq seq? seq x))
+                                  (refuse :parse "unknown token in expression"))
                                 (if (or (symbol? e) (#{'sym 'local} (head e)))
                                   (one (expr-op e "call_plt"))
                                   (refuse :parse "operand must be a valid jump target")))
@@ -1200,11 +1204,44 @@
             (recur (rest xs) seen-ops seen-feat true extra (conj out "too few operands for instruction"))))
       out)))
 
+(defn- indel-distance
+  "StringRef::edit_distance with AllowReplacements false: the insertions and deletions that make `a` into `b`."
+  ^long [^String a ^String b]
+  (let [n (count b)
+        row (long-array (range (inc n)))]
+    (dotimes [y (count a)]
+      (let [c (.charAt a y)]
+        (aset row 0 (inc y))
+        (loop [x 1 prev y]
+          (when (<= x n)
+            (let [old (aget row x)]
+              (aset row x (if (= c (.charAt b (dec x))) prev (inc (min (aget row (dec x)) old))))
+              (recur (inc x) old))))))
+    (aget row n)))
+
+(def ^:private match-table-mnemonics
+  "The matcher table's mnemonics in its order (MatchableInfo::operator<: compare_insensitive), each with its matchables'
+  predicate lists."
+  (delay (vec (sort-by first (for [[mn ms] @matchables] [mn (mapv :preds ms)])))))
+
+(defn spell-suggestion
+  "RISCVMnemonicSpellCheck (AsmMatcherEmitter.cpp's emitMnemonicSpellChecker; llvm-project 23.1.5): the matcher table's
+  mnemonics, in its order, of an entry whose required features the state holds, at most 2 insertions and deletions away
+  (StringRef::edit_distance without replacements): `, did you mean: A, B?`, or \"\"."
+  [st ^String mn]
+  (let [fs (:features st)
+        cs (for [[t pss] @match-table-mnemonics
+                 :when (and (<= (Math/abs (- (count t) (count mn))) 2)
+                            (some (fn [ps] (every? #(pred-holds? fs %) ps)) pss)
+                            (<= (indel-distance mn t) 2))]
+             t)]
+    (if (seq cs) (str ", did you mean: " (str/join ", " cs) "?") "")))
+
 (defn match
   "[MATCHABLE BINDINGS] for the first matchable of `mn` the operands match, or throws LLVM's error (the near misses' report)."
   [st mn ops]
   (let [ms (get @matchables mn)]
-    (when (empty? ms) (refuse :mnemonic "unrecognized instruction mnemonic"))
+    (when (empty? ms) (refuse :mnemonic (str "unrecognized instruction mnemonic" (spell-suggestion st (str mn)))))
     (loop [ms ms nears [] fallback []]
       (if-let [m (first ms)]
         (let [r (match-one st m ops)]
@@ -1285,6 +1322,30 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; validateInstruction and processInstruction
 
+(defn- rvv-constraints
+  "validateInstruction's vector overlap checks (RV9+, the read deferred; RISCVAsmParser.cpp, llvm-project 23.1.5) over the
+  table's :vconstraint (TSFlags{6-5}: 1 VS2Constraint, 2 VS1Constraint) and :vm-constraint (TSFlags{7}): vd's register group
+  (LMUL from its register class, VLOXSEG/VLUXSEG's NF for vs2) holding vs2 or vs1; vd v0 under a mask, or v0 with no mask
+  operand at all."
+  [{:keys [op v]}]
+  (let [m (insn-rec op)
+        c (long (or (:vconstraint m) 0))
+        msg "the destination vector register group cannot overlap the source vector register group"]
+    (when (or (pos? c) (:vm-constraint m))
+      (let [[k d] (reg-of (v "vd"))
+            lmul (case k :vm2 2 :vm4 4 :vm8 8 1)
+            hits? (fn [n x] (let [[_ e] (reg-of (v x))] (and e (some #(= (+ (long d) (long %)) (long e)) (range n)))))]
+        (when d
+          (when (and (pos? (bit-and c 1)) (hits? (max lmul (long (if-let [[_ nf] (re-matches #"VL[OU]XSEG(\d)EI\d+_V" op)] (Long/parseLong nf) 1))) "vs2"))
+            (refuse :validate msg))
+          (when (and (pos? (bit-and c 2)) (contains? v "vs1") (hits? lmul "vs1"))
+            (refuse :validate msg))
+          (when (and (:vm-constraint m) (= [:v 0] [k d]))
+            (if (not= "VMaskOp" (second (last (insn-ops m))))
+              (refuse :validate "the destination vector register group cannot be V0")
+              (when (reg-of (v "vm"))
+                (refuse :validate "the destination vector register group cannot overlap the mask register")))))))))
+
 (defn validate-insn [st {:keys [op v] :as inst}]
   (case op
     ("PseudoVMSGEU_VX_M_T" "PseudoVMSGE_VX_M_T")
@@ -1299,7 +1360,11 @@
     ;; the table names TH_L*D's destinations rd and rs2 (RISCVInstrInfoXTHead.td's THLoadPair: (outs GPR:$rd, GPR:$rs2))
     (let [a (reg-of (or (v "rd1") (v "rd"))) b (reg-of (or (v "rd2") (v "rs2"))) c (reg-of (v "rs1"))]
       (when (or (= c a) (= c b) (= a b)) (refuse :validate "rs1, rd1, and rd2 cannot overlap")))
+    ;; (RV9+: isZvvfmmScaleOpcode's v0.scale rule)
+    ("VFWMMACC_VV_SCALE" "VFQMMACC_VV_SCALE" "VF8WMMACC_VV_SCALE" "VFWIMMACC_VV" "VFQIMMACC_VV" "VF8WIMMACC_VV")
+    (when (some #(= [:v 0] (reg-of (v %))) ["vd" "vs1" "vs2"]) (refuse :validate "vd, vs1, and vs2 cannot overlap v0.scale"))
     nil)
+  (rvv-constraints inst)
   inst)
 
 (def ^:private pcrel-counter (atom 0))
@@ -1666,12 +1731,43 @@
   "an extension's -march name -> its feature record."
   (delay (into {} (for [[r {:keys [name]}] (:extensions @table) :when name] [(str/replace name #"^experimental-" "") r]))))
 
+(defn- dependency-error
+  "RISCVISAInfo::checkDependency on an ISA string's extensions (after updateImplication: `fs` the features with what they imply,
+  RISCVISAInfo's C, Zcd, Zcf and Zce rules as cz-update has them): its message, or nil. RV9+ (the read deferred): the Y base's
+  incompatibilities with it, beside the pairs it checks before them (llvm-project 23.1.5, llvm/lib/TargetParser/RISCVISAInfo.cpp;
+  the Zvl rule, which needs the vector lengths, is not ported)."
+  [^long xlen fs]
+  (let [fs (cz-update (if (= xlen 64) (conj (set fs) "Feature64Bit") (disj (set fs) "Feature64Bit")))
+        names (set (keep #(some-> ((:extensions @table) %) :name (str/replace #"^experimental-" "")) fs))
+        has (fn [n] (contains? names n))
+        incompatible (fn [a b] (str "'" a "' and '" b "' extensions are incompatible"))
+        base (fn [e b] (str "'" e "' is incompatible with " b " base"))
+        zcd-overlaps ["zcmt" "zcmp" "xqccmp" "xqccmt" "xqciac" "xqcicm"]
+        rv32-only ["zcf" "zclsd" "zilsd" "xwchc" "xqci" "xqcia" "xqciac" "xqcibi" "xqcibm" "xqcicli" "xqcicm" "xqcics" "xqcicsr"
+                   "xqciint" "xqciio" "xqcilb" "xqcili" "xqcilia" "xqcilo" "xqcilsm" "xqcisim" "xqcisls" "xqcisync"]]
+    (cond
+      (and (has "i") (has "e")) (incompatible "i" "e")
+      (and (has "f") (has "zfinx")) (incompatible "f" "zfinx")
+      (and (has "xsfvfbfexp16e") (not (or (has "zvfbfmin") (has "zvfbfa"))))
+      "'xsfvfbfexp16e' requires 'zvfbfmin' or 'zvfbfa' extension to also be specified"
+      (and (has "zcd") (some has zcd-overlaps)) (incompatible (first (filter has zcd-overlaps)) "zcd")
+      (and (not= xlen 32) (some has rv32-only)) (str "'" (first (filter has rv32-only)) "' is only supported for 'rv32'")
+      (and (has "xwchc") (has "d")) (incompatible "d" "xwchc")
+      (and (has "xwchc") (has "zcb")) (incompatible "xwchc" "zcb")
+      (and (has "zclsd") (has "zcf")) (incompatible "zclsd" "zcf")
+      (and (has "y") (= xlen 32) (has "zclsd")) (base "zclsd" "rv32y")
+      (and (has "y") (= xlen 32) (has "zcf")) (base "zcf" "rv32y")
+      (and (has "y") (not= xlen 32) (has "zcd")) (base "zcd" "rv64y")
+      (and (has "y") (not= xlen 32) (some has zcd-overlaps)) (base (first (filter has zcd-overlaps)) "rv64y")
+      (and (has "zcmp") (has "xqccmp")) (incompatible "zcmp" "xqccmp")
+      (and (has "zcmt") (has "xqccmt")) (incompatible "zcmt" "xqccmt"))))
+
 (defn- isa-extensions
   "The extension features an ISA string names (with what they imply), or throws `invalid arch name ...`."
   [^String arch]
   (let [a (str/lower-case arch)
         bad (fn [m] (refuse :directive (str "invalid arch name '" arch "', " m)))
-        [_ xlen base rest*] (or (re-matches #"rv(32|64)([ieg])(.*)" a)
+        [_ xlen base rest*] (or (re-matches #"rv(32|64)([iegy])(.*)" a)
                                 (bad "string must begin with rv32{i,e,g,y}, rv64{i,e,g,y}, or a supported profile name"))
         strip-ver (fn [^String s] (str/replace s #"\d+(p\d+)?$" ""))
         [rest* base-ver] [(str/replace rest* #"^\d+(p\d+)?" "") nil]
@@ -1682,7 +1778,8 @@
                                [s1 ms] (if-let [[_ a b] (re-matches #"([a-y0-9p]*?)([zsx][a-z].*)" s1)] [a (into [b] ms)] [s1 ms])]
                            [s1 ms])
         letters (map first (re-seq #"[a-z](\d+(p\d+)?)?" singles))
-        names (concat (case base "g" ["i" "m" "a" "f" "d" "zicsr" "zifencei"] [base])
+        ;; (RV9+: `y`, the experimental CHERI base, is "iy": RISCVISAInfo::parseArchString's case 'y')
+        names (concat (case base "g" ["i" "m" "a" "f" "d" "zicsr" "zifencei"] "y" ["y" "i"] [base])
                       (map #(subs % 0 1) letters)
                       (map strip-ver multis))
         _ (doseq [m multis :let [n (strip-ver m)]]
@@ -1693,8 +1790,10 @@
              (or (@ext-by-name n)
                  (bad (if (= 1 (count n))
                         (str "unsupported standard user-level extension '" n "'")
-                        (str "unsupported " (case (first n) \z "standard user-level" \s "standard supervisor-level" \x "non-standard user-level" "") " extension '" n "'")))))]
-    [(Long/parseLong xlen) (implied fs)]))
+                        (str "unsupported " (case (first n) \z "standard user-level" \s "standard supervisor-level" \x "non-standard user-level" "") " extension '" n "'")))))
+        fs (implied fs)]
+    (when-let [m (dependency-error (Long/parseLong xlen) fs)] (bad m))
+    [(Long/parseLong xlen) fs]))
 
 (defn reset-to-arch
   "resetToArch: the ISA extensions replaced by the string's; `option?`: .option arch's XLEN rule."
@@ -1839,6 +1938,19 @@
   "The reader's refusals (arbace.repr.asm.gnu) in LLVM's words where they are LLVM's (AsmParser's parseToken)."
   {"expected )" "expected ')'" "expected (" "expected '('"})
 
+(defn reader-message
+  "The reader's refusal of the statement `text` in LLVM's words where they are LLVM's: reader-words, and (RV9+, the read deferred)
+  in `.insn`'s raw form (`.insn [LENGTH ,] VALUE`: parseDirectiveInsn's parseAbsoluteExpression, MCAsmParser's parseExpression)
+  a primary the reader finds no expression at (`unexpected ,`, or an operand missing after a comma, `unknown operand`):
+  parsePrimaryExpr's `unknown token in expression`."
+  [^String text msg]
+  (let [m (str msg)]
+    (cond (contains? reader-words m) (reader-words m)
+          (and (re-find #"^\s*\.insn\s+[^A-Za-z_\s]" text)
+               (or (= m "unknown operand") (re-matches #"unexpected [^\sA-Za-z0-9_]+" m)))
+          "unknown token in expression"
+          :else msg)))
+
 (defn assemble-items
   "Each item of a file assembled in order from `st0`: [[INDEX {:emitted [...]} | {:error MSG :notes [...]}] ...] for the
   instruction items (and `.insn`); directives change the state (an error in one recorded at its index too)."
@@ -1859,7 +1971,7 @@
           (let [r (try (binding [*symbols* syms] (text-prepass st (str (second form))) nil)
                        (catch arbace.lang.ExceptionInfo e (when (:asm/refused (ex-data e)) {:error (.getMessage e) :cause :parse})))]
             (recur (rest xs) st syms
-                   (conj out [i (or r {:error (str "syntax: " (get reader-words (nth form 2 nil) (nth form 2 nil))) :syntax true})])))
+                   (conj out [i (or r {:error (str "syntax: " (reader-message (str (second form)) (nth form 2 nil))) :syntax true})])))
           :else
           (let [texts (when (and src (nth (nth items i) 1 nil))
                         (let [[_ s0 e0] (nth items i)] (second (operand-texts (subs src (int s0) (int e0))))))
