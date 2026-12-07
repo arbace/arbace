@@ -29741,3 +29741,65 @@ in_place_collect's from_iter `const { .. }` evaluated to a fn pointer, ours left
 whole constants: eval-inline-const-at gives scalars only); no export: core `cell-{impl#61}-get_mut` (6), std
 `sys-thread_local-native-lazy-destroy`, core `iter-traits-accum-{impl#40}-sum-{closure#0}` (600c's keys); spawn_unchecked's
 {closure#1} glue "blocks 5 against 7" (7, 600e); alloc::sync drop_slow (2) paired with another T's record instance.
+
+## 2026-12-07 — Rust C2: a closure's Copy in an ADT's Copy clauses; in_place_collect's fn-pointer inline const evaluated whole (queue 600e, VM)
+
+Threads on kit s32 (600j, N 113 from 236: .tmp/q600j/s32/analysis.txt) left two rows here.
+
+**spawn_unchecked::{closure#1}'s drop glue, "blocks 5 against 7", ×7.** These are the glues 600e-84's probe did not reach. With the
+program's closures bound (600e-84), ours still lacked the record's drop of field 0, `MaybeDangling<C>`, where C is the program
+closure owning a `Sender`. The cause:
+- build/needs-drop? asks copy? first, and for an ADT copy? asks tc/copy-type?.
+- tc/copy-type?'s impl search proves MaybeDangling's derived `impl<P: ?Sized + Copy> Copy` through holds? [Copy C].
+- holds?'s builtin arm holds every closure Clone and Copy, typeck's assumption about an accepted program.
+
+So MaybeDangling<C> counted as Copy and its drop was elaborated away. rustc's builtin candidate (builtin_copy_clone_conditions)
+makes a closure Copy only when every upvar is Copy. The fix adds tc/*closure-copy*: when bound, holds? asks it for a closure's Copy,
+and build's copy? binds it to itself. A closure is then Copy only when its upvars are known and Copy (F7's unknown closure is not).
+Typeck's own solving leaves the var unbound and is unchanged, and Clone stays builtin. The "local 1" spawn_unchecked glues, whose
+closures capture only integers, keep MaybeDangling<C> Copy and need no drop, as before.
+
+**in_place_collect's from_iter.** Its code is `let fun: fn(I) -> Vec<T> = const { if in_place_collectible::<T, I::Src>(I::MERGE_BY,
+I::EXPAND_BY) { from_iter_in_place } else { SpecFromIterNested::<T, I>::from_iter } }`. The record holds the constant evaluated,
+`(ptr allocN 0 8)`, an allocation of the function `<Vec<u32> as SpecFromIterNested<u32, Map<IntoIter<JoinHandle<u32>>, {closure}>>>::from_iter`;
+ours stayed unevaluated, for three reasons:
+- the export held neither the inline const's body nor in_place_collectible;
+- slice 16's path for an inline const of function pointer type (inline-fn-item, whose function item becomes a function constant)
+  fits a call's callee, quicksort's partition, but not a value stored in a local;
+- eval-const-whole's constants did not resolve a trait's associated constant (`I::MERGE_BY`).
+
+The changes in 2660acd8d:
+- reprint marks a call's function operand (*reprint-callee*). The fn-item arm now applies to a callee alone. Elsewhere, a generic
+  inline const of function pointer type at concrete arguments keeps :inline-def and :inline-args.
+- The plan's trial evaluates such a constant whole at those arguments and marks it :whole; it now binds *fn-ptr-symbol* to give the
+  reified function's symbol. pack-compare compares its tree with the record's pointer.
+- The run's :const-whole evaluates the constant at its :inline-args.
+- const-whole-body takes a generic inline const at the instance's arguments.
+- eval-const-whole's constants resolve a trait's associated constant through eval-assoc-const: from_iter's `I::MERGE_BY` to Map's,
+  then Map's to vec::IntoIter's `NonZero::new(1)`.
+- eval-promoted runs intrinsics::transmute_unchecked (NonZero::new's body): the same bytes at the destination's type, sizes equal.
+- New lib-unit keys:
+  - alloc: `vec-in_place_collect-{impl#1}-from_iter-{constant#0}`, `vec-in_place_collect-in_place_collectible` with its
+    `{constant#0}`, and `vec-into_iter-{impl#17}-EXPAND_BY` and `-MERGE_BY`;
+  - core: `iter-adapters-map-{impl#11}-EXPAND_BY` and `-MERGE_BY`.
+
+The first row is run-side only. The second needs alloc's and core's next export (slice 33's) before it can be judged.
+
+pack_compare_test: seven new cases, 311 ok.
+- MaybeDangling<C> is not Copy when C captures a `&mut i32`. Controls: it is Copy when C captures an i32; with the hook unbound
+  typeck still holds a closure Copy; Clone holds under the hook.
+- A value's fn-pointer inline const carries :inline-def and :inline-args; a callee's carries neither.
+- transmute_unchecked of 1usize gives Option<NonZero<usize>>'s bytes; sizes that differ are refused.
+
+One targeted codegen probe on threads with kit s32, at 2660acd8d (.tmp/q600e/p84/glue2*). Its roots were std::thread::spawn,
+Builder::spawn_unchecked and lifecycle::spawn_unchecked; the plan built all of them natively, and every one was equal-o0.
+- The glue worklist judged 141 glues: all equal, 0 record-kept. Among them are all 13 spawn_unchecked::{closure#1} glues,
+  including the seven of kit s32's "blocks 5 against 7".
+- Codegen: own, every fact N/N.
+- The one record-kept body is alloc::sync::{impl#25}::drop_slow at Arc<SpawnHook> ("local 1"), already in 600j's list.
+
+Alternatives considered:
+- Ask needs-drop? before copy? for ADTs. That leaves copy? wrong for the MIR builder's moves.
+- Bind *closure-copy* in typeck itself. During inference a closure's upvars are not known yet.
+- Evaluate from_iter's constant through inline-fn-item and write a function constant. Its local `fun` has function pointer type,
+  so a fndef constant stored there is no value codegen can write.
