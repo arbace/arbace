@@ -2645,6 +2645,9 @@
       :ref (not (nth t 2))
       :tuple (every? copy-ty? (second t))
       :array (copy-ty? (second t))
+      ;; (queue 600e, 600e-86: a closure itself by *closure-copy* where it is bound, closure-kinds!'s, as inside an ADT; else
+      ;; no Copy, as before)
+      :closure (boolean (and *closure-copy* (nil? (coroutine-sig t)) (*closure-copy* t)))
       :infer (#{:int :float} (second t))
       :param (boolean (some (fn [cl] (and (= :trait (first cl)) (= (c/lang "copy") (first (second cl))) (= t (shallow (first (second (second cl))))))) (param-env)))
       ;; RF12: the impl's clauses on a parameter by the parameter environment (`impl<T: Copy> Copy for MaybeUninit<T>` is not
@@ -2720,25 +2723,55 @@
 
 (defn- closure-kinds!
   "closure_analyze: each closure's kind (the expectation's, else its captured variables' uses), then each call of a
-  closure value's autoref as the kind needs: `&` for Fn, `&mut` for FnMut, none for FnOnce"
+  closure value's autoref as the kind needs: `&` for Fn, `&mut` for FnMut, none for FnOnce. (Queue 600e, 600e-86, the host's
+  review batch I, 1: a closure's Copy, where a use asks it (`let w3 = w` of a `W<C>` whose derived Copy needs `C: Copy`), by
+  its captures, as rustc's upvar analysis asks type_is_copy_modulo_regions of the upvars' tuple, nested and earlier closures
+  first: a move closure by its used upvars' types, another by its uses all shared borrows; *closure-copy* bound to it over
+  the kinds, so that the autoref here agrees with the kind build's closure_analyze gives (its copy? under the same rule))"
   []
-  (let [kinds (into {}
-                    (for [{:keys [text node env kind]} (when *closures* @*closures*)]
-                      [text (or kind
-                                (let [;; the closure's own bindings (its parameters', its lets') shadow the captured names
-                                      own (let [acc (java.util.HashSet.)]
-                                            (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)))
-                                                                              (doseq [v (vals y)] (w v)))
-                                                                 (sequential? y) (doseq [v y] (w v))
-                                                                 :else nil))]
-                                              (w (:params node)) (w (:body node)))
-                                            (set acc))
-                                      upvars (set (remove own (mapcat keys env)))
-                                      uses (closure-uses (:body node) upvars)
-                                      ty-of (fn [nm] (some #(get % nm) (rseq env)))]
-                                  (cond (some (fn [[nm m]] (and (= m :consume) (not (copy-ty? (deep (ty-of nm)))))) uses) :fn-once
-                                        (some (fn [[_ m]] (= m :mut)) uses) :fn-mut
-                                        :else :fn)))]))]
+  (let [cls (vec (when *closures* @*closures*))
+        by-text (group-by #(:text (nth cls %)) (range (count cls)))
+        ;; each closure's upvars' uses and the upvars' types, by its index (kept, computed again only within a cycle)
+        infos (atom {})
+        info (fn [i]
+               (or (get @infos i)
+                   (let [{:keys [node env]} (nth cls i)
+                         ;; the closure's own bindings (its parameters', its lets') shadow the captured names
+                         own (let [acc (java.util.HashSet.)]
+                               (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)))
+                                                                 (doseq [v (vals y)] (w v)))
+                                                    (sequential? y) (doseq [v y] (w v))
+                                                    :else nil))]
+                                 (w (:params node)) (w (:body node)))
+                               (set acc))
+                         upvars (set (remove own (mapcat keys env)))
+                         r {:uses (closure-uses (:body node) upvars)
+                            :ty-of (fn [nm] (some #(get % nm) (rseq env)))}]
+                     (swap! infos assoc i r)
+                     r)))
+        copy-memo (atom {})
+        closure-copy (fn [t]
+                       (let [text (second t) is (get by-text text)]
+                         (cond
+                           ;; (another body's closure, or a text two closures share: typeck's assumption, as before)
+                           (not= 1 (count is)) true
+                           (contains? @copy-memo text) (get @copy-memo text)
+                           :else
+                           (do (swap! copy-memo assoc text true)   ; (a cycle: assumed, as before)
+                               (let [i (first is) {:keys [uses ty-of]} (info i)
+                                     r (boolean (if (= :move (:capture (:node (nth cls i))))
+                                                  (every? (fn [[nm _]] (copy-ty? (deep (ty-of nm)))) uses)
+                                                  (every? (fn [[_ m]] (= m :borrow)) uses)))]
+                                 (swap! copy-memo assoc text r)
+                                 r)))))
+        kinds (binding [*closure-copy* closure-copy]
+                (into {}
+                      (for [i (range (count cls)) :let [{:keys [text kind]} (nth cls i)]]
+                        [text (or kind
+                                  (let [{:keys [uses ty-of]} (info i)]
+                                    (cond (some (fn [[nm m]] (and (= m :consume) (not (copy-ty? (deep (ty-of nm)))))) uses) :fn-once
+                                          (some (fn [[_ m]] (= m :mut)) uses) :fn-mut
+                                          :else :fn)))])))]
     (doseq [[f text] (when *closure-calls* @*closure-calls*)]
       (case (get kinds text :fn)
         :fn-mut (mut-borrow! f)

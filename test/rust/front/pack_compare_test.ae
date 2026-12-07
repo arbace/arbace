@@ -1665,6 +1665,79 @@
              (ev 8) {:bytes [1 0 0 0 0 0 0 0]})
       (check "600e (600e-85) negative: sizes that differ refuse it"
              (string? (ev 16)) true))
+    ;; queue 600e (600e-86, the host's review batch I, 1): a closure call's callee adjusted as build's kind of the closure names its
+    ;; callee: rvi1's a3, `let g = || { let w3 = w; (w3.0)() }; g()` with W<C> no Copy (C owns a String), g FnOnce, typeck's Fn autoref
+    ;; gone (rustc's `_6 = move _5; call_once(move _6, ..)`, ours `_6 = &_5`); a7's W<C> Copy (C captures a u8): g Fn, the autoref kept
+    (let [txt "{closure@f.rs:3:17: 3:40}"
+          cl [:closure txt {:inputs [] :output [:uint "usize"]}]
+          bor (fn [m] ["Borrow" [:ref [:re-erased] m cl]])
+          adj (fn [adjs kind] (binding [build/*res* {7 {:adj adjs}}] (#'build/closure-callee-adjs {:hir-id 7} cl kind)))]
+      (check "600e (600e-86): a3's shape, typeck's Fn autoref of a closure build's analysis makes FnOnce: none (call_once of the closure)"
+             (adj [(bor false)] :fn-once) [])
+      (check "600e (600e-86): build's FnMut: the autoref made mutable; build's Fn of a callee typeck left unadjusted: the shared autoref"
+             [(adj [(bor false)] :fn-mut) (adj [] :fn)] [[(bor true)] [(bor false)]])
+      (check "600e (600e-86) control: agreeing kinds keep typeck's adjustments (a7's Fn autoref, a FnOnce unadjusted, FnMut's)"
+             [(adj [(bor false)] :fn) (adj [] :fn-once) (adj [(bor true)] :fn-mut)] [[(bor false)] [] [(bor true)]])
+      ;; typeck's copy-ty? of a closure itself: closure-kinds!'s *closure-copy* where bound (a3's C no Copy, a7's Copy), else none,
+      ;; as before; inside an ADT holds?'s arm asks the same hook (a1, a6: W<C>, Option<C> of a String-owning closure, no Copy)
+      (check "600e (600e-86): typeck's copy-ty? of a closure by *closure-copy* (no, yes), none unbound"
+             [(binding [tc/*closure-copy* (constantly false)] (#'tc/copy-ty? cl)) (binding [tc/*closure-copy* (constantly true)] (#'tc/copy-ty? cl))
+              (#'tc/copy-ty? cl)]
+             [false true false]))
+    ;; queue 600e (600e-86, batch I, 5): a generic constant at concrete arguments in eval-const-whole, eval-assoc-const first: an impl's
+    ;; override, not the trait's default eval-local-const takes from (const-bodies) by the trait item's path
+    (let [u8f (with-meta '(ty "u8" (uint "u8")) {:tc [:uint "u8"]})
+          v (with-meta '(unevaluated "p::Tr::K" [] nil) {:nc ["p::Tr::K" [[:uint "u8"]]]})
+          body {:args 0 :locals [{:ty u8f}]
+                :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const "const <u8 as p::Tr>::K" u8f v)))] :term '(return)}]}
+          ev (fn [assoc-v]
+               (with-redefs [br/const-whole-body (fn [& _] body)
+                             br/eval-assoc-const (fn [& _] assoc-v)
+                             br/eval-local-const (fn [& _] '(scalar 1 1))]
+                 (binding [br/*data-alloc* (fn [_] "allocW1")]
+                   (:bytes (#'br/eval-const-whole "p::C" (fn [& _] nil) (fn [& _] nil) [])))))]
+      (check "600e (600e-86): the impl's override (2), not the trait's default (1)" (ev '(scalar 2 1)) [2])
+      (check "600e (600e-86) control: no impl's value, the default by its body" (ev nil) [1]))
+    ;; queue 600e (600e-86, batch I, 6): the functions a constant evaluated whole holds, which the plan's closure follows (rustc's
+    ;; collect_alloc of GlobalAlloc::Function): in_place_collect's `fun`
+    (let [f1 [:fndef "alloc::vec::in_place_collect::from_iter_in_place" [[:uint "u8"] [:uint "u8"]]]
+          f2 [:fndef "p::dropped" []]
+          tree {:bytes [0 0 0 0 0 0 0 0] :init nil :relocs [[0 [:fn "_ZN5alloc3vec4fiip"]]]}
+          held (#'br/whole-held-fns tree [[f1 "_ZN5alloc3vec4fiip"] [f2 "_ZN1p7dropped"] [f1 "_ZN5alloc3vec4fiip"]])
+          k (fn [w] (list 'const "x" '(ty "fn(I) -> Vec<T>" (fnptr)) (with-meta '(unevaluated "p::f::{constant#0}" [] nil) {:whole w})))
+          blk (fn [w] {:stmts [(list 'assign '(place 1) (list 'use (k w)))] :term '(return)})]
+      (check "600e (600e-86): of the functions the trial reified, the one the value's tree holds (once)" held [f1])
+      (check "600e (600e-86): a block's whole constant names it to the plan's closure"
+             (vec (#'br/whole-fn-items [(blk (with-meta tree {:fns held}))])) [f1])
+      (check "600e (600e-86) control: a whole constant holding no function, a constant not whole: nothing"
+             (vec (#'br/whole-fn-items [(blk (with-meta {:bytes [1] :init nil :relocs []} {:fns []})) (blk nil)])) []))
+    ;; queue 600e (600e-86, batch I, 7): *reprint-callee* false within a body reprint enters (the callee constant's own body): a value
+    ;; there of function pointer type takes the value's route
+    (let [usz [:uint "usize"]
+          fty (build/ty-form [:fnptr {:inputs [usz] :output usz}])
+          seen (atom [])
+          uv (fn [] (with-meta '(unevaluated "p::f::{constant#0}" [] nil) {:nc [nil []]}))
+          bd (with-redefs [br/inline-const (fn [tyf v args] (swap! seen conj br/*reprint-callee*) ["const p::f::<usize>::{constant#0}" nil "::{constant#0}"])
+                           br/param-free-inline-const? (constantly false)]
+               (binding [br/*instance-def* "p::f" br/*reprint-callee* true]
+                 (#'br/reprint {:local-tys [] :stmts [(list 'assign '(place 2) (list 'use (list 'const "x" fty (uv))))]} [usz])))]
+      (check "600e (600e-86): a body entered under a callee: its fn-pointer value sees no callee, carries its def and arguments"
+             [@seen (select-keys (meta (nth (second (nth (first (:stmts bd)) 2)) 3)) [:inline-def :inline-args])]
+             [[false] {:inline-def "p::f::{constant#0}" :inline-args [usz]}]))
+    ;; queue 600e (600e-86, batch I, 7): transmute_unchecked refused when the destination's layout is unknown
+    (let [usz '(ty "usize" (uint "usize"))
+          opt '(ty "Option<NonZero<usize>>" (adt "core::option::Option" []))
+          f (list 'const "core::intrinsics::transmute_unchecked::<usize, Option<NonZero<usize>>>"
+                  (with-meta '(ty "f" (fndef)) {:tc [:fndef "core::intrinsics::transmute_unchecked" [[:uint "usize"] [:adt "core::option::Option" []]]]}) '(zst))
+          body {:args 1 :locals [{:ty opt} {:ty usz}]
+                :blocks [{:cleanup false :stmts [] :term (list 'call f '[(copy (place 1))] '(place 0) 1 '(continue))}
+                         {:cleanup false :stmts [] :term '(return)}]}
+          ev (fn [lay] (binding [br/*arg-values* [{:bytes [1 0 0 0 0 0 0 0] :align 8}]]
+                         (try (select-keys (br/eval-promoted body nil nil nil nil nil lay nil true) [:bytes])
+                              (catch Exception e (.getMessage e)))))]
+      (check "600e (600e-86) negative: an unknown destination layout refuses it; control: a known one of the same size takes it"
+             [(string? (ev (fn [t] (if (= opt t) nil {:size 8 :align 8})))) (ev (fn [t] {:size 8 :align 8}))]
+             [true {:bytes [1 0 0 0 0 0 0 0]}]))
     ;; queue 600l (slice 33): an export's line carries no reader position. The front end's quoted literals (build/arg-form's
     ;; '(lt) here; '(zst), '(deref), passes' '(continue) ..) hold the Clojure reader's :line and :column of their own source, which
     ;; the exports printed as `^{:line N, :column M}` spans (69,454 in slice 32's); cc/export-line, both export writers' printer,
