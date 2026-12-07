@@ -4273,6 +4273,20 @@
           (recur (into (pop todo) nb) (into seen new) (into acc nb))))
       acc)))
 
+;; queue 600e (600e-84): the program's closures as a drop shim, a call shim and a type's form need them, bound alike for the glue
+;; worklist's first drain and for the rounds: the record's form of a program closure (build/*closure-form*: ty-form writes it so,
+;; not `(other ":closure")`), its upvars (build/*closure-tys*: a closure's glue drops them, needs-drop? and copy? read them), kind
+;; and coroutine layout, from the program's facts
+(defn closure-run-bindings
+  "A map for with-bindings: CLOSURE-FORM as build/*closure-form*, FACTS' :closure-upvars, :closure-kinds and :coroutine-layouts
+  merged into mono's and build's"
+  [facts closure-form]
+  {#'build/*closure-form* closure-form
+   #'mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
+   #'mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
+   #'mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
+   #'build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))})
+
 (defn native-run
   "The run's module from Arbace's own facts: the mono items, symbols, callees and caller locations, the function constants',
   statics' and lang items' symbols, the layouts; a fact mono refuses taken from the record (counted); core's bodies the
@@ -4489,7 +4503,11 @@
                     ;; instances' drop terminators drop (drop-place-ty, needing drop: drop glue the record's bodies name only in a
                     ;; `drop`, `(glue {:symbol ..})`, intrinsics' 8 shims through core's bodies), then each native shim's own drops
                     ;; (a field's, a variant's, an element's glue), each type once, its record's shim found by mono's glue symbol)
+                    ;; (queue 600e, 600e-84: under the program's closures, as the rounds: a program closure in a glue's type the
+                    ;; record's form, its upvars dropped; threads' 24 glues of closures, spawn_unchecked's {closure#1} and map_fold's
+                    ;; over them had `(other ":closure")` and dropped no upvar)
                     glue-shims (when (and core-plan (not (System/getenv "RF_CORE_SHIM_PACK")))
+                                (with-bindings (closure-run-bindings facts closure-form)
                                  (let [seen (java.util.HashSet.) out (java.util.ArrayList.) queue (java.util.ArrayDeque.)
                                        ;; (queue 600e (C2's drop glue): the drops' types and drop_glue's calls' arguments, projections
                                        ;; normalized: glue-drop-tys)
@@ -4567,7 +4585,7 @@
                                                 (doseq [b bodies t (drop-tys b)] (.add queue {:args [t]}))
                                                 (doseq [t tys :when (vector? t)] (.add queue {:args [t]}))
                                                 (drain)
-                                                (vec (drop n0 out))))})))
+                                                (vec (drop n0 out))))}))))
                     glue-more (:more glue-shims)
                     glue-shims (:out glue-shims)
                     ;; queue 600e (C2's drop glue, its cascade; C2's shims; the closure to its fixpoint): rounds after the first plan, as rustc's
@@ -4587,16 +4605,12 @@
                     ;; against the record's shim of its symbol (pack-compare) and taken when equal, else the record's with the
                     ;; difference named (`record-kept NAME (KIND ..)`); (c) the glue of their drops (glue-more)
                     rounds (when (or (seq glue-shims) (seq core-insts))
-                             (binding [mono/*fnptr-shims-of-pointers* true
-                                       ;; (queue 600e, the host's review batch B, 4: an inline(always) function taken by reference)
-                                       mono/*refs-inline-always* true
-                                       ;; (a local closure in a shim's types written as the record writes it: `(closure
-                                       ;; "main::{closure#2}" ..)`, as plan-run's instances take them)
-                                       build/*closure-form* closure-form
-                                       mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts))
-                                       mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
-                                       mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
-                                       build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
+                             ;; (a local closure in a shim's types written as the record writes it: `(closure "main::{closure#2}" ..)`,
+                             ;; as plan-run's instances take them, its upvars known: closure-run-bindings)
+                             (with-bindings (assoc (closure-run-bindings facts closure-form)
+                                                   #'mono/*fnptr-shims-of-pointers* true
+                                                   ;; (queue 600e, the host's review batch B, 4: an inline(always) function taken by reference)
+                                                   #'mono/*refs-inline-always* true)
                                (let [by-sym (into {} (for [r rec-bodies] [(:symbol r) r]))
                                      ;; (the first plan's roots, the collector's items and the record's, left out: tried once)
                                      root-seen (java.util.HashSet. ^java.util.Collection (vec (concat (keys (:taken core-plan))

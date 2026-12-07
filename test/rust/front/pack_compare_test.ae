@@ -1253,5 +1253,25 @@
              (mapv :name (br/const-operand-bodies [{:blocks [(blk (cnst {:nc ["core::f" [[:int "i32"]]]}) (cnst {:nc ["absent" []]}))]}] lookup)) [])
       (check "600e (600e-83) control: a lookup that throws is no body"
              (br/const-operand-bodies [new-fn] (fn [_] (throw (ex-info "no" {})))) []))
+;; queue 600e (600e-84): the program's closures as the glue worklist's first drain builds their glue (threads' 24: a closure's own
+    ;; glue dropped no upvar, `blocks 1 against 2`, spawn_unchecked's {closure#1} over it missed the MaybeDangling<closure> drop,
+    ;; and the types wrote the closure `(other ":closure")`): under closure-run-bindings its upvars from the facts and its form the
+    ;; record's; outside them (the control) unknown, as the drain had it
+    (let [txt "{closure@test/rust/eval/threads.rs:38:27: 38:34}"
+          cl [:closure txt {:inputs [] :output [:tuple []]}]
+          co [:closure "{coroutine@t.rs:1:1: 1:9}" {:inputs [] :output [:tuple []] :coroutine {:kind :gen}}]
+          rec-form (list 'closure "main::{closure#3}" ['(ty "i32" (int "i32"))])
+          facts {:closure-upvars {txt [co]} :closure-kinds {txt :fn-once}}
+          cf (fn [t] (when (= txt (second t)) rec-form))
+          look (fn [] [(build/closure-upvar-tys cl) (build/needs-drop? cl) (nth (build/ty-form cl) 2)])]
+      (check "600e (600e-84): under closure-run-bindings, a program closure's upvars, its drop and the record's form"
+             (with-bindings (br/closure-run-bindings facts cf) (look))
+             [[co] true rec-form])
+      (check "600e (600e-84) control: outside them unknown, its form `(other \":closure\")`"
+             (binding [build/*needs-drop-unknown* nil] (look))
+             [nil true (list 'other ":closure")])
+      (check "600e (600e-84) control: a closure the facts know with an i32 upvar needs no drop"
+             (with-bindings (br/closure-run-bindings {:closure-upvars {txt [[:int "i32"]]}} cf) (build/needs-drop? cl))
+             false))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

@@ -29410,3 +29410,36 @@ exported as items of their own (s56/lu-p's native-core-items.edn).
 
 Alternative considered: a targeted core export of the closure alone (about 17 minutes, one heavy process). It was not run:
 the siblings' exports already show that this kind of key exports.
+
+## 2026-12-07 — Rust C2: closure drop glue, the glue worklist's first drain under the program's closures (queue 600e, VM)
+
+600j's threads probe in the record configuration (at b8fd2cab1, .tmp/q600j/600j-report.md) kept 24 drop glues from the record by
+one mechanism. Seven were a program closure's own glue ("blocks 1 against 2": the record drops the Sender<i32> it captures, ours
+dropped nothing). Thirteen were spawn_unchecked::{closure#1} over a program closure: "blocks 5 against 7" where the closure owns a
+Sender (the MaybeDangling<closure> field's drop missing), "local 1" where it captures only integers. The rest were map_fold's
+closures and Map<IntoIter<JoinHandle>, closure> ("local 1"). In each, ours wrote the program closure `(other ":closure")` where the
+record writes `(closure "main::{closure#N}" [kind sig upvars])`. In 600j's log every glue line comes before the plan's lines, so
+all 24 came from the glue worklist's first drain (glue-shims in native-run). That drain ran outside the bindings that plan-run and
+the rounds give the program's closures. build/*closure-form* was unbound, so ty-form fell back to `(other ":closure")`.
+build/*closure-tys* lacked the facts' :closure-upvars, so the closure counted as an unknown closure (batch F 7): its open drop
+had no upvars to drop, and the drop of a field holding it was missing. The rounds already had the bindings when they called the
+worklist's `:more`.
+
+3957730d5 (build_run.ae): closure-run-bindings, one map for with-bindings, holds the record's closure forms and the facts'
+:closure-upvars, :closure-kinds and :coroutine-layouts. It binds the first drain and the rounds alike; the rounds' values are the
+same as before. pack_compare_test: one positive case (under the bindings, a program closure's upvars, its drop and the record's
+form) and two controls (outside them the upvars unknown and the form `(other ":closure")`; a closure known to hold only an i32
+needs no drop); all 276 pass. One targeted codegen probe, threads, on the s31b kit (600g's s31b-c2-inputs, .tmp/q600e/p84): the
+first drain judged 83 glues, all equal, 0 record-kept. Among them are the seven closures' own glues and both
+Map<IntoIter<JoinHandle>, closure> glues that 600j's run kept. The probe's plan does not reach spawn_unchecked's and map_fold's
+glues (their library roots stay the record's), so those 16 wait for slice 32's whole run. In the probe, main,
+main::{closure#0}::{closure#0} and main::{closure#11} stayed the record's ("promoted: an unevaluated constant", the thread-local
+LOCAL). That is the probe's truncated plan; 600g's h25 run of 12-02 showed the same refusal, and 600j's whole run built main.
+std's 31 drop_glue rows (600c's s56) are not this mechanism: its glue worklist judged 69 equal and kept none. Its 18 record glues
+are "reached through core's bodies" below other roots (driftsort's MergeState, hashbrown's ScopeGuard, the iterator folds'
+closures, array::IntoIter, OsString) and follow those roots. Run-side only: no export reads native-run's glue worklist, so no
+re-export is needed.
+
+Alternatives considered: binding *closure-form* and *closure-tys* inside drop-shim-instance (its other callers already have them,
+and a closure's form also reaches the instance texts and pack-compare); keeping two copies of the binding list (one list cannot
+drift).
