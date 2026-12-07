@@ -190,7 +190,7 @@
       items
       (let [recs (volatile! []) out (volatile! nil)
             r (binding [enc/*pcrel-counter* (atom -1)
-                        o/*keep-var* (fn [_ctx s] (= 10 (long (:type @s))))
+                        o/*keep-var* rv/keep-var?
                         rv/*rv* (atom (rv/run-state {:mattr rv64gc :src src}))
                         o/*arch* (assoc (arch recs out) :elf-class 64)]
                 (o/assemble items {}))]
@@ -250,6 +250,37 @@
     (apply str (for [[a f vs] (sort-by first placed)]
                  (str (Long/toHexString (long a)) "\t" (pr-str (render f vs a hi)) "\n")))))
 
+(defn code-as-data
+  "The forms of the executable `b`'s code as data, with the eval's `forms` (ADDR<tab>FORM lines) merged in address order: in
+  each SHF_EXECINSTR section, every halfword no form covers that is not zero (a `.word` or `.half` in .text, an alignment's
+  nops: bytes with no MCInst, AOT's in both executables) named by its bits, `(.word 0x...)` (a 32-bit encoding's low bits 11)
+  or `(.half 0x...)`, which rv64i's FromForm decodes as AOT's route does (RV7's torture triage, the Mac's review 611). A
+  zero halfword stays without a form (the defined illegal instruction, SIGILL on both routes)."
+  [^bytes b ^String forms]
+  (let [u (fn [^long at ^long n] (reduce (fn [v k] (bit-or (bit-shift-left (long v) 8) (bit-and (long (aget b (+ at (- n 1 k)))) 0xff))) 0 (range n)))
+        lines (vec (for [l (str/split-lines forms) :when (seq l)]
+                     (let [[a f] (str/split l #"\t" 2)] [(Long/parseLong a 16) l f])))
+        covered (java.util.HashSet.)
+        _ (doseq [[a _ f] lines] (dotimes [k (if (str/starts-with? f "(c.") 2 4)] (.add covered (+ (long a) k))))
+        shoff (u 0x28 8) shent (u 0x3a 2) shnum (u 0x3c 2)
+        extra (vec (for [i (range shnum)
+                         :let [h (+ shoff (* i shent)) typ (u (+ h 4) 4) flags (u (+ h 8) 8)]
+                         :when (and (pos? (bit-and flags 4)) (not= typ 8))
+                         :let [addr (u (+ h 16) 8) off (u (+ h 24) 8) size (u (+ h 32) 8)]
+                         x (loop [k 0 out []]
+                             (if (>= (+ k 2) (inc size))
+                               out
+                               (let [a (+ addr k) hw (u (+ off k) 2)]
+                                 (cond (.contains covered a) (recur (+ k 2) out)
+                                       (zero? hw) (recur (+ k 2) out)
+                                       (and (= 3 (bit-and hw 3)) (<= (+ k 4) size) (not (.contains covered (+ a 2))))
+                                       (recur (+ k 4) (conj out [a (str (Long/toHexString a) "\t(.word 0x" (format "%08x" (u (+ off k) 4)) ")")]))
+                                       :else (recur (+ k 2) (conj out [a (str (Long/toHexString a) "\t(.half 0x" (format "%04x" hw) ")")]))))))]
+                     x))]
+    (if (empty? extra)
+      forms
+      (apply str (for [[_ l] (sort-by first (concat (map (fn [[a l]] [a l]) lines) extra))] (str l "\n"))))))
+
 (defn- write-bytes [^String path ^bytes b]
   (java.nio.file.Files/write (.toPath (java.io.File. path)) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
 
@@ -290,7 +321,7 @@
                                                     (if (map? t)
                                                       t
                                                       (do (write-bytes (str work "/" n ".eval") (:bytes l))
-                                                          (spit (str work "/" n ".forms") t)
+                                                          (spit (str work "/" n ".forms") (code-as-data (:bytes l) t))
                                                           {:class :built :what ""})))
                                        (:error l) {:class :link-error :what (:error l)}
                                        :else {:class (keyword (str "link-" (name (:unsupported l)))) :what (:what l)})))]
