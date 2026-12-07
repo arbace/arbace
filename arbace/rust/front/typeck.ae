@@ -1021,6 +1021,9 @@
                (:predicates (get (:traits c/*si*) d))))))
 
 (def ^:dynamic *strict-params* false)   ; RF12: a parameter's clause holds by the parameter environment alone (copy-ty?)
+;; queue 600e (600e-85): a closure's builtin Copy (builtin_copy_clone_conditions: every upvar Copy) decided by the caller, a function
+;; of the closure type (build's copy?, which knows a closure's upvars); nil: Copy holds, as typeck assumes of an accepted program
+(def ^:dynamic *closure-copy* nil)
 
 (declare variants-any all-fields-of-variant)
 (defn- freeze?
@@ -1210,7 +1213,10 @@
         (if (and (= :tuple (first tup)) (= (count (second tup)) (count (:inputs sig))))
           (unify-all (vec (:inputs sig)) (vec (second tup)))
           true))
-      (and (#{:closure :fndef :fnptr} (first self)) (nil? (coroutine-sig self)) (#{"core::clone::Clone" "core::marker::Copy"} tr)) true
+      (and (#{:closure :fndef :fnptr} (first self)) (nil? (coroutine-sig self)) (#{"core::clone::Clone" "core::marker::Copy"} tr))
+      ;; (queue 600e, 600e-85: a closure's Copy by its upvars where the caller knows them, *closure-copy*: MaybeDangling<C>'s derived
+      ;; `impl<P: Copy> Copy` at a closure C owning a Sender is no Copy, so spawn_unchecked's {closure#1} glue drops that field)
+      (if (and *closure-copy* (= :closure (first self)) (= "core::marker::Copy" tr)) (boolean (*closure-copy* self)) true)
       ;; RF13e: the builtin Copy and Clone of tuples and arrays (builtin_copy_clone_conditions: their elements'), `()`
       ;; among them (`Result<(), fmt::Error>: Copy`)
       (and (#{:tuple :array} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} (or (c/ext-of-local tr) tr)))
