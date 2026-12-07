@@ -828,6 +828,91 @@
              (sig-text (cl (ded (obj [:re-early 0 "'a"])))) "extern \"rust-call\" fn((&mut h::raw::Inner, usize)) -> u64")
       (check "negative: the old signature (the region erased, 600i's ins32 probe) has no binder"
              (sig-text (cl [[[:ref [:re-erased] true inner] [:uint "usize"]] [:uint "u64"]])) "extern \"rust-call\" fn((&mut h::raw::Inner, usize)) -> u64"))
+    ;; queue 600k (s33): std's Context::with, threads' Context::with x5 and their cascade. (a) a closure without a deduced
+    ;; signature takes its annotated parameters' elided lifetimes as its own late-bound regions (`|cx: &Context| -> R`, the
+    ;; record's `for<'a> extern "rust-call" fn((&'a Context,)) -> R`); (b) a captured variable the closure's own `let`
+    ;; shadows is still the capture's in that `let`'s initializer (`let f = f.take().unwrap(); f(cx)`): {closure#0} FnMut,
+    ;; so {closure#1} and {closure#2} call it through `&mut` and capture it by `&mut`, the record's
+    (let [unit {:kind :tup :elts []}
+          ref-unit {:kind :ref :lifetime nil :mt {:mutbl false :ty unit}}
+          cl {:kind :closure :params [{:pat {:kind :binding :name "x"} :ty ref-unit} {:pat {:kind :binding :name "y"} :ty ref-unit}]
+              :body {:kind :tup :exprs []} :span [1 1 1 10]}
+          run (fn [ex] (binding [tc/*vars* (atom {}) tc/*next-var* (atom 0) tc/*facts* (atom []) tc/*obligations* (atom [])
+                                 tc/*env* [{}] tc/*closures* (atom []) tc/*closure-calls* (atom [])]
+                         (:inputs (nth (#'tc/check-closure cl ex) 2))))
+          fnptr [:fnptr {:inputs [[:ref [:re-erased] false [:tuple []]] [:ref [:re-erased] false [:tuple []]]] :output [:tuple []]}]
+          path (fn [nm sp] {:kind :path :path {:segs [{:ident nm}]} :span sp})
+          opt [:adt "core::option::Option" [[:param 0 "F"]]]
+          take-fact {:span [2 9 2 10] :kind "Path" :owner nil :adj [["Borrow" [:ref [:re-erased] true opt]]]}
+          ;; `|cx| { let NAME = f.take(); CALLEE(cx) }`
+          body (fn [nm callee] {:kind :block
+                                :block {:stmts [{:kind :let :pat {:kind :binding :name nm}
+                                                 :init {:kind :method :receiver (path "f" [2 9 2 10]) :ident "take" :args [] :span [2 9 2 17]}}]
+                                        :expr {:kind :call :func (path callee [3 1 3 2]) :args [(path "cx" [3 3 3 5])]}}})
+          ;; closure-kinds! over that closure, called by the enclosing body as `f(..)`: whether the call's autoref is `&mut`
+          kinds (fn [b] (binding [tc/*facts* (atom [take-fact {:span [9 1 9 2] :kind "Path" :owner nil
+                                                                :adj [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]]}])
+                                  tc/*closures* (atom [{:text "T" :node {:params [{:pat {:kind :binding :name "cx"}}] :body b}
+                                                        :env [{"f" opt}] :kind nil}])
+                                  tc/*closure-calls* (atom [[(path "f" [9 1 9 2]) "T"]])
+                                  tc/*extra* nil tc/*vars* (atom {})]
+                          (#'tc/closure-kinds!)
+                          (get-in (second @tc/*facts*) [:adj 0 1 2])))]
+      (check "(a) an annotated closure without an expectation: its parameters' elided lifetimes its own late-bound regions"
+             (run nil) [[:ref [:re-bound nil :inner 0] false [:tuple []]] [:ref [:re-bound nil :inner 1] false [:tuple []]]])
+      (check "(a) negative: with a deduced signature, the annotated parameters as before (the expected signature binds them)"
+             (run fnptr) [[:ref [:re-erased] false [:tuple []]] [:ref [:re-erased] false [:tuple []]]])
+      (check "(b) the shadowed capture's use in the shadowing let's initializer"
+             (binding [tc/*facts* (atom [take-fact])] (#'tc/closure-uses (body "f" "f") #{"f"})) [["f" :mut]])
+      (check "(b) Context::with's {closure#0} FnMut: its caller's autoref `&mut`" (kinds (body "f" "f")) true)
+      (check "(b) negative: without the shadow (`let g = f.take(); g(cx)`), FnMut as before" (kinds (body "g" "g")) true)
+      (check "(b) negative: a let shadowing a capture it does not use (`let f = 1; f(cx)`), Fn"
+             (kinds {:kind :block :block {:stmts [{:kind :let :pat {:kind :binding :name "f"} :init {:kind :lit :span [2 9 2 10]}}]
+                                          :expr {:kind :call :func (path "f" [3 1 3 2]) :args [(path "cx" [3 3 3 5])]}}})
+             false))
+    ;; queue 600k (s33), the host's review batch H (rvh7): a non-move closure passing its captured `r: &mut Inner` to a `&mut
+    ;; Inner` parameter reborrows it (Deref, Borrow(&mut): walk_adjustment's mutable borrow of `*r`, not a consume), FnMut:
+    ;; `let mut g = || bump(r, i); g()` calls `g` through `&mut`, rustc's `let mut _6: &mut {closure@..}`, not by value
+    (let [inner [:adt "k::Inner" []]
+          path (fn [nm sp] {:kind :path :path {:segs [{:ident nm}]} :span sp})
+          g-autoref (fn [r-adj]
+                      (binding [tc/*facts* (atom [{:span [2 9 2 10] :kind "Path" :owner nil :ty [:ref [:re-erased] true inner] :adj r-adj}
+                                                  {:span [2 12 2 13] :kind "Path" :owner nil :ty [:uint "usize"] :adj []}
+                                                  {:span [9 1 9 2] :kind "Path" :owner nil :adj [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]]}])
+                                tc/*closures* (atom [{:text "T" :node {:params [] :body {:kind :call :func (path "bump" [2 4 2 8])
+                                                                                         :args [(path "r" [2 9 2 10]) (path "i" [2 12 2 13])]}}
+                                                      :env [{"r" [:ref [:re-erased] true inner] "i" [:uint "usize"]}] :kind nil}])
+                                tc/*closure-calls* (atom [[(path "g" [9 1 9 2]) "T"]])
+                                tc/*extra* nil tc/*vars* (atom {})]
+                        (#'tc/closure-kinds!)
+                        (:adj (nth @tc/*facts* 2))))]
+      (check "rvh7: a captured `&mut` reborrowed for a `&mut` parameter, FnMut: its call through `&mut`"
+             (g-autoref [["Deref" inner] ["Borrow" [:ref [:re-erased] true inner]]])
+             [["Borrow" [:ref [:re-erased] true [:closure "T" {}]]]])
+      (check "rvh7 negative: reborrowed for a `&` parameter, Fn: its call through `&`"
+             (g-autoref [["Deref" inner] ["Borrow" [:ref [:re-erased] false inner]]])
+             [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]])
+      (check "rvh7 negative: the `&mut` moved (a generic parameter's argument, no adjustment), FnOnce: the call by value"
+             (g-autoref []) []))
+    ;; queue 600k (s33): closure-uses walks a loop's body and a let-else's `else` as blocks, their statements too (the
+    ;; default branch saw a block's tail alone): `|| loop { v.push(1); }` FnMut, its call through `&mut`
+    (let [vt [:adt "alloc::vec::Vec" [[:int "i32"]]]
+          path (fn [nm sp] {:kind :path :path {:segs [{:ident nm}]} :span sp})
+          push {:kind :semi :expr {:kind :method :receiver (path "v" [2 9 2 10]) :ident "push" :args [{:kind :lit :span [2 16 2 17]}] :span [2 9 2 18]}}
+          mut-call? (fn [body]
+                      (binding [tc/*facts* (atom [{:span [2 9 2 10] :kind "Path" :owner nil :ty vt :adj [["Borrow" [:ref [:re-erased] true vt]]]}
+                                                  {:span [9 1 9 2] :kind "Path" :owner nil :adj [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]]}])
+                                tc/*closures* (atom [{:text "T" :node {:params [] :body body} :env [{"v" vt}] :kind nil}])
+                                tc/*closure-calls* (atom [[(path "g" [9 1 9 2]) "T"]])
+                                tc/*extra* nil tc/*vars* (atom {})]
+                        (#'tc/closure-kinds!)
+                        (get-in (second @tc/*facts*) [:adj 0 1 2])))]
+      (check "a capture mutated in a loop's statement: FnMut" (mut-call? {:kind :loop :block {:stmts [push]}}) true)
+      (check "a capture mutated in a let-else's else: FnMut"
+             (mut-call? {:kind :block :block {:stmts [{:kind :let :pat {:kind :binding :name "x"} :init {:kind :lit :span [1 1 1 2]}
+                                                       :els {:stmts [push] :expr {:kind :ret}}}]}})
+             true)
+      (check "negative: an empty loop, Fn" (mut-call? {:kind :loop :block {:stmts []}}) false))
     ;; queue 600k (s31b): a thread-local static nested in an exported body's own item (thread_local!'s `__RUST_STD_INTERNAL_VAL`)
     ;; named in the body's MIR as the program prints another crate's path (def_path_str: the crate's name, the visible path),
     ;; not as the export printed it in its own crate (RandomState::new's KEYS closure, 600g's s31b vectors census)

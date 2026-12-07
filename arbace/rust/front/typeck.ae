@@ -2570,7 +2570,18 @@
         ;; type: addr2line's find_frames' `|r| match r { Ok((Some(function), ..)) .. }` for LoopingLookup::new_lookup's
         ;; `F: FnMut(L::Output)`, L another module's opaque type, `[:ext-opaque ..]` by its bounds)
         ins (when ins (mapv #(if (some (fn [x] (and (vector? x) (= :proj (first x)))) (tree-seq coll? seq %)) (deep-normalize %) %) ins))
-        ptys (vec (map-indexed (fn [i p] (if (and (:ty p) (not= :infer (:kind (:ty p)))) (body-ty (:ty p)) (or (nth ins i nil) (fresh :ty)))) (:params e)))
+        ;; (queue 600k (s33): without a deduced signature, sig_of_closure_no_expectation's supplied signature: an annotated
+        ;; parameter's elided lifetimes are the closure's own late-bound regions, `[:re-bound nil :inner N]` in the
+        ;; parameters' order (resolve_lifetime's AnonymousCreateParameter on the closure's binder, as a fn pointer type's
+        ;; are), which erasure keeps: std's Context::with `|cx: &Context| -> R { .. }`, `for<'a> extern "rust-call"
+        ;; fn((&'a Context,)) -> R` in its type. With one, the expected signature binds them, as before)
+        binder (atom 0)
+        ptys (vec (map-indexed (fn [i p] (if (and (:ty p) (not= :infer (:kind (:ty p))))
+                                           (if ins
+                                             (body-ty (:ty p))
+                                             (binding [c/*elided* :fn-binder c/*binder-counter* binder] (body-ty (:ty p))))
+                                           (or (nth ins i nil) (fresh :ty))))
+                               (:params e)))
         ret (if (:output e) (body-ty (:output e)) (or out (fresh :ty)))
         env (atom {})]
     (doseq [[p t] (map vector (:params e) ptys)] (check-pat (:pat p) t env :none))
@@ -2656,60 +2667,100 @@
   [e]
   (last (filter #(and (= (:span %) (:span e)) (= (:kind %) (get kind-names (:kind e))) (= *owner* (:owner %))) @*facts*)))
 
+(defn- pat-names
+  "The names a pattern binds (its `:binding` nodes', `x @ Some(y)`'s both)"
+  [pat]
+  (let [acc (java.util.HashSet.)]
+    (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)))
+                                      (doseq [v (vals y)] (w v)))
+                         (sequential? y) (doseq [v y] (w v))
+                         :else nil))]
+      (w pat))
+    (set acc)))
+
 (defn- closure-uses
   "The uses of a closure body's captured variables: [[name mode] ...], mode :consume, :borrow or :mut
-  (ExprUseVisitor: consume, borrow, mutate), the consume of a Copy place a borrow"
+  (ExprUseVisitor: consume, borrow, mutate), the consume of a Copy place a borrow (queue 600k (s33): a name is the captured variable's until a binding of the closure's own shadows it,
+  by scope as rustc resolves it: a `let`'s pattern from the next statement on, a match arm's and an `if let`'s within their
+  arm and branch, a nested closure's parameters within its body; std's Context::with `|cx: &Context| { let f =
+  f.take().unwrap(); f(cx) }` uses the captured `f` mutably in the `let`'s initializer, where every name the closure bound
+  anywhere was taken for its own before)"
   [body upvars]
   (let [acc (java.util.ArrayList.)
-        place? (fn [e] (#{:path :field :index :unary} (:kind e)))]
-    (letfn [(use! [e mode]
+        place? (fn [e] (#{:path :field :index :unary} (:kind e)))
+        ;; (queue 600k (s33), the host's review batch H: walk_adjustment: a place whose adjustments borrow it is borrowed, not
+        ;; consumed, mutably by a `&mut` Borrow (expr_use_visitor.rs' AutoBorrow): an argument `r: &mut T` reborrowed for a
+        ;; `&mut T` parameter (Deref, Borrow(&mut): `&mut *r`) is a mutable borrow of `*r`, `|| bump(r, i)` FnMut, not
+        ;; FnOnce, its call `g()` through `&mut g` as rustc's; a `&mut` to `*mut` coercion's Borrow(RawPtr(Mut)) mutable too,
+        ;; as build's euv-walk-adjustment takes it)
+        place-mode (fn [e mode] (let [f (fact-of e) adj (:adj f)]
+                                  (cond (some (fn [[k t]] (and (= "Borrow" k) (vector? t)
+                                                               (case (first t) :ref (nth t 2) :ptr (second t) false)))
+                                              adj) :mut
+                                        (some (fn [[k _]] (= "Borrow" k)) adj) (if (= mode :mut) :mut :borrow)
+                                        (and (= mode :consume) (some-> f :ty deep copy-ty?)) :borrow
+                                        :else mode)))
+        ;; an `if`'s condition's `let` patterns (`if let P = e && let Q = f`): their bindings are the then branch's
+        cond-names (fn cond-names [c] (case (:kind c)
+                                        :let (pat-names (:pat c))
+                                        :binary (if (= "&&" (:op c)) (into (cond-names (:lhs c)) (cond-names (:rhs c))) #{})
+                                        #{}))]
+    (letfn [(use! [e mode sh]
               (case (:kind e)
                 :path (let [segs (:segs (:path e)) nm (:ident (first segs))]
-                        (when (and (= 1 (count segs)) (contains? upvars nm)) (.add acc [nm mode])))
-                :field (walk (:expr e) (if (= mode :consume) :consume mode))
-                :index (do (walk (:expr e) (if (= mode :mut) :mut :borrow)) (walk (:index e) :consume))
-                :unary (if (= "*" (:op e)) (walk (:expr e) (if (= mode :mut) :mut :borrow)) (walk (:expr e) :consume))
+                        (when (and (= 1 (count segs)) (contains? upvars nm) (not (contains? sh nm))) (.add acc [nm mode])))
+                :field (walk (:expr e) (if (= mode :consume) :consume mode) sh)
+                :index (do (walk (:expr e) (if (= mode :mut) :mut :borrow) sh) (walk (:index e) :consume sh))
+                :unary (if (= "*" (:op e)) (walk (:expr e) (if (= mode :mut) :mut :borrow) sh) (walk (:expr e) :consume sh))
                 nil))
-            (walk [e mode]
+            (walk [e mode sh]
               (when (map? e)
                 (case (:kind e)
-                  (:path :field :index)
-                  (use! e (if (and (= mode :consume) (some-> (fact-of e) :ty deep copy-ty?)) :borrow mode))
-                  :unary (if (= "*" (:op e))
-                           (use! e (if (and (= mode :consume) (some-> (fact-of e) :ty deep copy-ty?)) :borrow mode))
-                           (walk (:expr e) :consume))
-                  :addr-of (walk (:expr e) (if (:mutbl e) :mut :borrow))
-                  (:assign :assign-op) (do (walk (:lhs e) :mut) (walk (:rhs e) :consume))
+                  (:path :field :index) (use! e (place-mode e mode) sh)
+                  :unary (if (= "*" (:op e)) (use! e (place-mode e mode) sh) (walk (:expr e) :consume sh))
+                  :addr-of (walk (:expr e) (if (:mutbl e) :mut :borrow) sh)
+                  (:assign :assign-op) (do (walk (:lhs e) :mut sh) (walk (:rhs e) :consume sh))
                   :method (let [adj (:adj (fact-of (:receiver e)))
                                 m (cond (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (nth t 2))) adj) :mut
                                         (some (fn [[k _]] (= "Borrow" k)) adj) :borrow
                                         :else :consume)]
-                            (walk (:receiver e) m)
-                            (doseq [a (:args e)] (walk a :consume)))
+                            (walk (:receiver e) m sh)
+                            (doseq [a (:args e)] (walk a :consume sh)))
                   :call (let [adj (:adj (fact-of (:func e)))
                               m (cond (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (nth t 2))) adj) :mut
                                       (some (fn [[k _]] (= "Borrow" k)) adj) :borrow
                                       (place? (:func e)) :consume
                                       :else :borrow)]
-                          (walk (:func e) m)
-                          (doseq [a (:args e)] (walk a :consume)))
+                          (walk (:func e) m sh)
+                          (doseq [a (:args e)] (walk a :consume sh)))
                   :binary (let [m (if (#{"==" "!=" "<" "<=" ">" ">="} (:op e)) :borrow :consume)]
-                            (walk (:lhs e) m) (walk (:rhs e) m))
-                  :match (do (walk (:expr e) :borrow) (doseq [a (:arms e)] (walk (:guard a) :borrow) (walk (:body a) mode)))
-                  :let (walk (:init e) :borrow)
-                  :block (do (doseq [st (:stmts (:block e))]
-                               (case (:kind st)
-                                 :let (walk (:init st) (if (:by-ref (:pat st)) :borrow :consume))
-                                 (:semi :expr) (walk (:expr st) :consume)
-                                 nil))
-                             (walk (:expr (:block e)) mode))
-                  :closure (walk (:body e) :consume)
+                            (walk (:lhs e) m sh) (walk (:rhs e) m sh))
+                  :match (do (walk (:expr e) :borrow sh)
+                             (doseq [a (:arms e)]
+                               (let [sh2 (into sh (pat-names (:pat a)))] (walk (:guard a) :borrow sh2) (walk (:body a) mode sh2))))
+                  :let (walk (:init e) :borrow sh)
+                  :if (do (walk (:cond e) :consume sh)
+                          (walk (:then e) :consume (into sh (cond-names (:cond e))))
+                          (walk (:else e) :consume sh))
+                  ;; (a loop's body and a let-else's `else` are blocks too, their statements walked: `|| loop { v.push(1); }`
+                  ;; FnMut, where the default branch below saw the block's tail alone)
+                  :loop (walk {:kind :block :block (:block e)} :consume sh)
+                  :block (let [sh (reduce (fn [sh st]
+                                            (case (:kind st)
+                                              :let (do (walk (:init st) (if (:by-ref (:pat st)) :borrow :consume) sh)
+                                                       (when (:els st) (walk {:kind :block :block (:els st)} :consume sh))
+                                                       (into sh (pat-names (:pat st))))
+                                              (:semi :expr) (do (walk (:expr st) :consume sh) sh)
+                                              sh))
+                                          sh (:stmts (:block e)))]
+                           (walk (:expr (:block e)) mode sh))
+                  :closure (walk (:body e) :consume (into sh (mapcat (comp pat-names :pat) (:params e))))
                   (doseq [v (vals (select-keys e [:expr :exprs :args :fields :base :cond :then :else :block :body :receiver :count]))]
-                    (cond (map? v) (if (:node v) (walk v :consume) (doseq [x (vals v)] (when (map? x) (walk x :consume))))
-                          (sequential? v) (doseq [x v] (cond (and (map? x) (:node x)) (walk x :consume)
-                                                             (map? x) (walk (:expr x) :consume)))
+                    (cond (map? v) (if (:node v) (walk v :consume sh) (doseq [x (vals v)] (when (map? x) (walk x :consume sh))))
+                          (sequential? v) (doseq [x v] (cond (and (map? x) (:node x)) (walk x :consume sh)
+                                                             (map? x) (walk (:expr x) :consume sh)))
                           :else nil)))))]
-      (walk body :consume))
+      (walk body :consume #{}))
     (vec acc)))
 
 (defn- closure-kinds!
@@ -2719,14 +2770,9 @@
   (let [kinds (into {}
                     (for [{:keys [text node env kind]} (when *closures* @*closures*)]
                       [text (or kind
-                                (let [;; the closure's own bindings (its parameters', its lets') shadow the captured names
-                                      own (let [acc (java.util.HashSet.)]
-                                            (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)))
-                                                                              (doseq [v (vals y)] (w v)))
-                                                                 (sequential? y) (doseq [v y] (w v))
-                                                                 :else nil))]
-                                              (w (:params node)) (w (:body node)))
-                                            (set acc))
+                                (let [;; the closure's parameters shadow the captured names in its whole body, its own lets
+                                      ;; and arms from where they bind (closure-uses' scopes; queue 600k (s33))
+                                      own (pat-names (:params node))
                                       upvars (set (remove own (mapcat keys env)))
                                       uses (closure-uses (:body node) upvars)
                                       ty-of (fn [nm] (some #(get % nm) (rseq env)))]
