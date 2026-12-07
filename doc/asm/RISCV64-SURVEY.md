@@ -2474,3 +2474,101 @@ On the drivers of this branch, on this host (the load at times above 100: anothe
 - **RVS89 musl's signal waits.** (a) rt_sigsuspend, rt_sigpending, rt_sigtimedwait and rt_sigqueueinfo in rv64i and a64i over F2's model
   (a wait crt's Interrupt ends; rt_sigsuspend's mask swapped and restored at the handler's return); (b) leave them ENOSYS. Recommended: (a)
   when a C program on the machines needs them (the C crop's riscv64 programs, RV12).
+
+## As built: 613's fixes (line table, Zcd, EI_OSABI, CFA folding) (2026-12-07; branch `rv9-dwarf`, from `mac/asm-rv-1207` `7dd78c2e4`)
+
+The Mac's review 613 (`queue:reports/613-review-rv-link-obj.md`, against llvm-mc and ld.lld 23.1.7) and the user's decisions of
+2026-12-07: F2 (a), the three mediums fixed, the lows fixed where small and clearly right, L2 (a) (asm-follow records it). Sources read
+at llvm-project 23.1.5: `RISCVAsmBackend.cpp` (relaxDwarfLineAddr, relaxDwarfCFA), `MCAssembler.cpp` (relaxDwarfLineAddr, layout's
+HasFinalLayout), `MCExpr.cpp` (attemptToFoldSymbolOffsetDifference), `MCObjectStreamer.cpp` (emitDwarfAdvanceLineAddr,
+emitDwarfLineEndEntry, absoluteSymbolDiff, emitInstruction, emitValueImpl, emitBytes, emitFill), `MCStreamer.cpp` (endSection),
+`MCDwarf.cpp` (MCDwarfLineEntry::make, emitOne), `MCELFStreamer.cpp` and `ELFObjectWriter.cpp` (markGnuAbi), `RISCVELFStreamer.cpp`
+(the mapping symbols), `RISCVAsmParser.cpp` (setFeatureBits, resetToArch, `.option exact`), `RISCVMCTargetDesc.cpp`
+(updateCZceFeatureImplications), `RISCVISAInfo.cpp` (updateImplication); lld 23.1.5's `Driver.cpp` (inferMachineType) and
+`Arch/RISCV.cpp` (the vendor relocations). The oracle: the host's llvm-mc and ld.lld 23.1.7, by hand.
+
+**F2, the line table under linker relaxation** (`arbace/asm/obj.ae`'s `emit-debug-line!`, RISC-V's `:line-relax`): an advance whose
+label difference does not fold while relaxing (`relaxed-diff?`, the frame's test made shared) is relaxDwarfLineAddr's: DW_LNS_advance_line
+(not for the end), DW_LNS_fixed_advance_pc over a two-byte fixup of the difference (R_RISCV_ADD16/SUB16; written resolved when the
+final layout folds it, as MC's data fixup), above 60,000 bytes DW_LNE_set_address over a code pointer's (ADD64/SUB64), then DW_LNS_copy
+or DW_LNE_end_sequence. The sequence's end is MCStreamer::endSection's label, an empty fragment at the end of subsection 0 (its TODO:
+with subsections, not the section's last byte; join-subsections! keeps `:sub0-end`). Found by the probes and fixed with it: a negative
+address advance (entries in two subsections out of layout order) is MC's unsigned delta, advance_pc's ULEB128 of 64 bits (shared:
+only RISC-V has subsections); RISC-V's line entry's label is registered after the mapping symbol and the operands' symbols
+(`:mc-line-order`: RISCVELFStreamer then MCStreamer::emitInstruction/emitValueImpl, then MCDwarfLineEntry::make), and `.fill` (the
+three-operand emitFill RISCVELFStreamer does not override) makes no `$d` (`:fill-no-mapping`): without them the symbol table's order
+and its mapping symbols differed from MC's on every `.loc` probe. The linked result: with asm-follow's F1 (`mac/asm-follow-1207`
+`4615066f3`, merged in a scratch worktree only), the three line probes' objects, MC's and Arbace's, linked by Arbace give ld.lld's rows
+after relaxation, row for row (llvm-dwarfdump); without F1 their addresses stay the assembler's zeros.
+
+**F5, the CFA's folding** (`relaxed-diff?` binds `o/*final-layout*` false; riscv64's `foldable?`): a decision made while relaxing (the
+frame's and the line table's advances) sizes only data and a fill of a constant count, as the slow path before hasFinalLayout; an
+alignment, `.nops` or a relaxable instruction stops it. The fixups at the final layout keep today's walk. A `:cfa` fixup is never
+resolved (relaxDwarfCFA's SET/SUB are literal relocations), even when the final layout would fold it.
+
+**F3, Zcd** (`arbace/repr/asm/riscv64/enc.ae`'s `reset-to-arch`): the string's extensions with RISCVISAInfo::updateImplication's C
+rules under its own XLEN (Zcd from C and D, Zcf from C and F on RV32), set under the XLEN before the string's with
+updateCZceFeatureImplications, then 64bit. Left: an `.attribute arch` string of the other XLEN (rv64 on riscv32) gives MC features by
+the old XLEN but its mapping symbol and attribute from RISCVISAInfo's string; ours names both from the features (the probe `z9` on
+riscv32: `.text` equal, the strings not; RVS96).
+
+**F4, EI_OSABI** (`arbace/asm/obj.ae`: `:gnu-abi`, set by `.type ... @gnu_indirect_function` and by entering a SHF_GNU_RETAIN section,
+the header's ELFOSABI_GNU, for every arch as MCELFStreamer's; `arbace/asm/link.ae`'s header, one line, coordinated with asm-follow:
+without `-m` the first input's EI_OSABI that is not NONE, inferMachineType's, `-m` recorded by riscv64's parser as `:emulation`).
+
+**L1, copySTI's count** (riscv64's `copy-sti-count`): a whole ISA string replayed over the extension features in their keys' order
+(each still set cleared with what implies it, each of the string's not set yet set with its implications and the C rules, 64bit when
+it changes); `.option exact` and `noexact` count each of exact-asm and relax that changes. **L7, the vendor relocations**
+(`arbace/asm/riscv64/link.ae`): R_RISCV_VENDOR and 192-255 in lld's words; on lld's riscv-vendor-relocations.s input (riscv64, static)
+ours gives lld's seven errors, lld then two more for the namespace `undef` (an undefined symbol), which ours does not.
+
+**Not fixed, with reasons** (all in `arbace/asm/link.ae`, shared by the three arches and being edited by asm-follow today): L3
+(SHN_ABS for `__ehdr_start` where lld gives section 1), L4 (`__global_pointer$` LOCAL HIDDEN ABS where lld keeps it GLOBAL DEFAULT in
+`.sdata`), L5 (a global of a discarded section left UND in `.symtab`), L6 (MarkLive's LSDA and CIE under `--gc-sections`): each moves
+`.symtab` or the kept sections of every arch's links and their lld checks; RVS95. L2: the user's (a), asm-follow's class.
+
+**The probe** (`test/asm/obj-613/`, the oracle tier's, by hand like asm-follow's `test/asm/link-nonalloc/`): 18 probe files (the
+line table's six, the frame's three, F3's five, F4's one, L1's three) and RV9's `test/asm/lld-riscv64/ifunc-static.s`, assembled
+by the host's llvm-mc 23.1.7 and by Arbace under one to three `-mattr` sets each, the objects compared byte for byte (43 runs), and
+the F4 objects linked by ld.lld and by Arbace with and without `-m`, EI_OSABI compared (8): every one `same`. Its control: the same
+script on `7dd78c2e4` (`ARBACE_CHECKOUT`) differs at 41 of its 52 comparisons (with z9 on riscv32; every F2, F3, F4 and F5 probe, L1's imac and attribute probes; the
+three under `-relax` with no relaxable code the same, as they must be). L1's thresholds were probed further by hand: 7 option
+lines x 11 alignment positions, the R_RISCV_ALIGN decision equal to MC's in 77 of 77 (the review's MC 4 against ours 8 and 3
+against 1 gone); 11 of them (`.option arch, +zbb, -c`) differ in their mapping symbol alone (RVS96).
+
+**Every check run, with its controls** (stage 0, light lane; records unchanged, git shows no difference):
+
+| check | result |
+|---|---|
+| riscv64 object-verdict whole | 15,739 of 15,754 applicable met (15,856 lines: 102 n/a, 15 by design), the record holds; 5 controls fail |
+| riscv64 encode-check | encode 5,103 of 5,103; reject 3,716 of 3,735 (classed), the record holds; 6 controls fail |
+| riscv64 relax-check | 4 runs, every stated target equal; 1 control fails |
+| riscv64 lld-check | 951 of 951 applicable met (1,585 lines, 634 n/a), the record holds; 5 controls fail |
+| `bin/rv64i check` | ok, 21 controls fail |
+| amd64 object-check musl, synthetic, mc-x86-obj; object-verdict (`--record`) | 32, 8, 49 rows; 1,224 of 1,243 lines; unchanged |
+| arm64 object-check, mc-aarch64-obj; object-verdict (`--record`) | 16, 110 rows; 2,890 of 2,890 lines; unchanged |
+
+(55 controls of amd64's and arm64's object checks fail as they must.) No recorded row moved: no MC/RISCV, MC/X86 or MC/AArch64 CHECK
+line looks at what changed (RVS97).
+
+### Proposed (613's fixes)
+
+- **RVS94 MC's registration order and `.fill`'s mapping symbol for arm64.** `:mc-line-order` and `:fill-no-mapping` are RISC-V's
+  alone here (the brief: amd64's and arm64's records kept); AArch64ELFStreamer emits its mapping symbol before MCObjectStreamer's
+  line entry as RISCVELFStreamer does. (a) enable both for arm64 at its next object round, its checks rerun; (b) leave them
+  RISC-V's. *Recommended: (a)*: they are MC's streamer order, not RISC-V's.
+- **RVS95 L3-L6 in the shared linker.** `__ehdr_start`'s section index, `__global_pointer$`'s binding, a discarded section's
+  globals in `.symtab`, MarkLive's LSDA and CIEs under `--gc-sections`: all in `arbace/asm/link.ae` (asm-follow's file today), each
+  moving every arch's `.symtab` or kept sections. (a) fix them as lld in one round of the shared linker, the three arches' lld checks
+  rerun; (b) record them as classes with lld's lines. *Recommended: (a)*, after asm-follow's F1 merges.
+- **RVS96 RISCVISAInfo's string for the mapping symbols and the arch attribute.** MC names `$x<ISA>` and Tag_RISCV_arch from
+  RISCVISAInfo (its updateImplication, under the string's XLEN, or from the feature bits for `.option arch, +/-`), ours from the
+  feature set: `.option arch, +zbb, -c` (MC keeps `c2p0`: Zca without D implies C) and an rv64 string on riscv32 differ in their
+  names alone. (a) keep RISCVISAInfo's extension set beside the features and name from it; (b) leave them (no MC test shows them).
+  *Recommended: (a)*: small, and the probes give the references.
+- **RVS97 A check that sees 613's fixes without LLVM.** No MC/RISCV test's CHECK line looks at a relaxed line table, the GNU OSABI,
+  a pre-final CFA fold or resetToArch's Zcd, so object-verdict cannot see them; only the oracle probe does. (a) Arbace's own object
+  tests in MC's form (RUN and CHECK lines, `test/asm/obj-613/`'s probes with the bytes and relocations they must give) judged by
+  `arbace.asm.riscv64.objcheck` beside MC/RISCV's, each with a control; (b) the oracle probe alone, at each tag. *Recommended: (a)*.
+- Not handled, noted: MCStreamer::endSection's switch adds a fragment to subsection 0 at the end, which moves later subsections'
+  layout orders by one, RISC-V's R_RISCV_ALIGN quirk counting it, in a file with `.loc` and subsections (no probe shows it).

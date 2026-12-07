@@ -36629,3 +36629,31 @@ user's decisions of 2026-12-07, in the shared `arbace/asm/link.ae` and `arbace/a
   as on the base) and `check --aot --only test/c/essential-aot.txt` (10 of 10). No gate build: ci's essential steps run on `tools/cirun`
   and stage 0 alone. Records: `test/asm/rv64i-go-results-riscv64.edn` (`go-check --record-results`), `test/reap/matrix.edn` (`bin/reap
   --record`), `test/crops/scores.edn` (`bin/crops-score --record`).
+
+## 2026-12-07: 613's fixes in riscv64's object assembler: the line table under relaxation, Zcd, EI_OSABI, CFA folding (branch `rv9-dwarf`, from `mac/asm-rv-1207` `7dd78c2e4`; RISC-V burst, proposals RVS94-RVS97)
+
+The Mac's review 613 (`queue:reports/613-review-rv-link-obj.md`) and the user's decisions of 2026-12-07 (F2 (a); the three mediums
+fixed with regression probes; the small lows fixed; L2 (a), asm-follow's). Sources: llvm-project 23.1.5 (`.tmp/llvm/` tarball,
+pinned): RISCVAsmBackend.cpp's relaxDwarfLineAddr and relaxDwarfCFA, MCAssembler.cpp, MCExpr.cpp's
+attemptToFoldSymbolOffsetDifference, MCObjectStreamer.cpp, MCStreamer.cpp's endSection, MCDwarf.cpp, MCELFStreamer.cpp,
+ELFObjectWriter.cpp, RISCVELFStreamer.cpp, RISCVAsmParser.cpp, RISCVMCTargetDesc.cpp, RISCVISAInfo.cpp; lld's Driver.cpp
+(inferMachineType) and Arch/RISCV.cpp. Oracle: the host's llvm-mc and ld.lld 23.1.7, by hand.
+
+- F2 (`arbace/asm/obj.ae` `emit-debug-line!`, RISC-V's `:line-relax`): relaxDwarfLineAddr's encoding (advance_line, fixed_advance_pc
+  over ADD16/SUB16, set_address over ADD64/SUB64 above 60,000, copy or end_sequence) when the difference does not fold while
+  relaxing; the end at endSection's label (subsection 0's end); a negative delta unsigned; RISC-V's line labels registered after the
+  mapping symbol and the operands' symbols, `.fill` without `$d` (found by the probes: the symbol tables differed). With asm-follow's
+  F1 (`4615066f3`) merged in a scratch worktree, the line probes linked by Arbace give ld.lld's rows; without it, zeros.
+- F5: `relaxed-diff?` (shared) decides before the final layout (`*final-layout*`): riscv64's `foldable?` stops at alignments, nops and
+  relaxable instructions; a `:cfa` fixup is never resolved. F3: `reset-to-arch` applies RISCVISAInfo's and setFeatureBits' C rules.
+  F4: ELFOSABI_GNU after an IFUNC `.type` or a SHF_GNU_RETAIN section (generic), the linker's first non-NONE input's without `-m`
+  (one line of `arbace/asm/link.ae`, asm-follow's file: told in the report). L1: copySTI's count replayed. L7: lld's vendor errors.
+- Not fixed: L3-L6 (the shared linker, every arch's `.symtab`; RVS95); L2 (a) asm-follow's class.
+- Checks: riscv64 object-verdict whole 15,739 of 15,754 applicable, encode-check, relax-check, lld-check 951 of 951, `bin/rv64i check`,
+  all holding with their controls failing; amd64's and arm64's object checks re-recorded unchanged. The oracle probe
+  `test/asm/obj-613/oracle.bash`: 51 comparisons `same`, "obj-613: ok"; on `7dd78c2e4` 41 differ (its control). L1 by hand: 77 of 77 R_RISCV_ALIGN
+  decisions equal to MC's.
+- Considered: building F2 behind an `:unsupported` refusal (the review's (b), not chosen by the user); the end label at the section's
+  last byte (MC's TODO puts it at subsection 0's end; probe dl4/dl5 confirm MC's); applying the C rules once at the end (the old XLEN
+  matters: probe z8 on riscv64). Proposals RVS94 (the streamer order for arm64), RVS95 (L3-L6), RVS96 (RISCVISAInfo's strings),
+  RVS97 (own MC-form tests so a non-oracle check sees these fixes).
