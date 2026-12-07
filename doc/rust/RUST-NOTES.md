@@ -1908,3 +1908,75 @@ alloc 88, std 44, memchr 76), a panic_unwind lib-unit crate (84), std's refused 
 mangling of (c) (2). The VM's slices 25 and 26, past this tree's base, already report 1 rustc row per closure and sample.
 
 Not run: `--record`, the UI corpus, the gate.
+
+## The host's C2 and C6 records (2026-12-06)
+
+The procedure by which the host (amd64) records the Rust cases that the VM's slices make own, and the scores those records give.
+Nothing in this section has been recorded yet. It describes the run that the C2 measurement (slice 31's kit) and slice 30's C6
+tree feed.
+
+**What scores.** Independence is the mean of five stages: read 1, print 1, judge 0.99996 (printed 1.0), eval and AOT each the
+case-weighted mean over the cell's six samples (RFP53 (a): a case scores 1 when C1-C7 of `test/crops/crops.edn`'s `:own-inputs
+:rust` are all `:own`, else 0.5). `crops.score`'s `case-inputs` reads each case's inputs from `test/rust/eval-inputs-linux-amd64.edn`
+(`aot-inputs-` for AOT) and takes C6 alone from `test/rust/eval-inputs-own-std-linux-amd64.edn` (`aot-inputs-own-std-`), the
+fact's `:from-other` (DECISION 596-1 (a)). A case missing from the own-std file, or an own-std file marked INTERIM, keeps the pinned
+record's C6, which is always rustc's ("std's IR (Cargo, rustc, clang)"). So **C2 own without a C6 record moves nothing**, and
+neither does C6 without C2. `arbace/rust/check.ae` writes the inputs: C2 `:own` only when rsi-build's front.tsv gives "core's bodies
+from the pack 0", C3 only when every mono fact is native (`a/b` with a = b; the AOT record's vectors.rs is partial today), and C6
+`:own` only when the case's closure through the own tree takes no define of std's IR that is rustc's (std.tsv).
+
+**The kit and the front (Decision 600-16, the VM, 2026-12-06; mac/queue `b5e0c96cf`, tasks/ANSWERS.md).** Both the C2 record (the
+pinned std's eval and AOT runs) and the C6 record (`--std own`, eval and AOT) take **one** `RSI_FRONT_DIR`, the record
+configuration's front built from the VM's kit (`c2/sNN-c2-inputs.tar.xz` on `mac/600-c6-trees`, with its README and sha256): the
+lib-unit exports, std-iface-native, the deps' interfaces, core-attrs and std-names, put to `bin/rust-front rsi-build --native-lib`
+under `RF_NATIVE_IFACE=1`, `RF_NATIVE_NAMES`, `RF_EXTRA_IFACE` and `LIB_UNIT_DIR`, one sample per process (`RF11_BATCH=1`), all six
+in one `RF11_WORK`. Never `--front pack` (its C1 would contradict the eval record), and never a front that a check builds itself
+(no native interface, so C4 is not own). The VM measures each sample's N per slice. A sample is recorded own only at N 0, from the
+head of a slice and its snapshot's kit.
+
+**The script.** `/root/arbace/.tmp/runs/rust-c6-record.sh TREE KIT BASE` (queue 600; scratch, not committed) makes or reuses the
+worktree `.tmp/worktrees/c6-rec-<BASE's 9>` detached at BASE (a `--record` run requires it clean). It links a stage 0 of BASE's
+pins and checks the tree (its `base.sha256` must be BASE's `test/rust/runtime/ir.sha256`, and its `ir/` must match `ir.sha256`). It
+also checks the kit's MANIFEST, runs the kit's rsi-build, and then runs four checks, each a job under `bin/heavy-lock`:
+
+| run | command (with `RSI_FRONT_DIR` the kit's front) | writes in `test/rust/` |
+|---|---|---|
+| pinned-eval | `bin/rsi check --front own --corpus samples --record` | `check-linux-amd64.edn`, `check-times-linux-amd64.edn`, `eval-inputs-linux-amd64.edn` |
+| pinned-aot | `bin/rsi check --aot --front own --corpus samples --record` | `check-aot-linux-amd64.edn`, `check-aot-times-linux-amd64.edn`, `aot-inputs-linux-amd64.edn` |
+| own-eval | `bin/rsi check --std own --front own --corpus samples --record` (`RSI_STD_OWN_DIR` the tree) | `check-own-std-linux-amd64.edn`, `check-own-std-times-linux-amd64.edn`, `eval-inputs-own-std-linux-amd64.edn` |
+| own-aot | `bin/rsi check --std own --aot --front own --corpus samples --record` | `check-aot-own-std-linux-amd64.edn`, `check-aot-own-std-times-linux-amd64.edn`, `aot-inputs-own-std-linux-amd64.edn` |
+
+After the four runs the script runs `bin/crops-score --crop rust`, then `--record` (rewriting `test/crops/scores.edn`), then
+`--judge --strict`. It commits nothing. The whole run takes about 7 hours (rsi-build 1 to 2.5 h, each eval about 45 min, each AOT
+about 2 h 15 min). `--probe SAMPLE` checks the plumbing on one sample and records nothing.
+
+**The dry run.** `--dry` puts every record into `WT/.tmp/c6/dry-records` (`RSI_RECORD_DIR`, seeded with BASE's records). It then
+copies the dry inputs into `test/rust/` for crops-score's run alone and restores them afterwards, and it leaves `scores.edn` as it
+is. The expected scores below were computed without any run. The records were copied, edited to the expected values, and
+committed as a dangling commit object (a temporary `GIT_INDEX_FILE`, `git write-tree`, `git commit-tree -p HEAD`: no branch, no
+working-tree change), which was scored with `bin/crops-score --ref SHA --crop rust` (`crops.score` reads a ref's records through
+git). The C2 scenarios set C2 and C3 `:own` in both inputs files for the samples named, and the own-std files have every sample's C6
+`:own`.
+
+**Expected scores** (base `12ed0bdfd`; today eval 0.5, AOT 0.5, independence 0.8000):
+
+| scenario | eval | AOT | independence | change |
+|---|---|---|---|---|
+| a. unwind and panics own in C1-C7, the other four not | 0.667 (2 of 6) | 0.667 | 0.8667 | +6.67 points |
+| b. all six own | 1.0 | 1.0 | 1.0000 (0.999993: the judge's 0.99996) | +20.00 points |
+
+Each sample owned in both cells adds (0.5/6) x 2 / 5 = 3.33 points. The Mac's "+6.67" for unwind and panics at N 0 with C6
+recorded holds. It needs C6 `:own` for those two in **both** own-std inputs files (eval and AOT) and C2 and C3 `:own` in both
+pinned inputs files. A sample own in only one cell adds 1.67 points.
+
+**Before the record commit.** `bin/rsi` refuses `--record` unless every case passes. Then run `bin/reap` (its matrix is unchanged
+while the samples stay 6 of 6; `bin/reap --record` only if a check's results moved), `bin/crops-score --judge --strict` (against
+the rewritten `scores.edn`) and `bin/records-check`, which has no Rust pair but is cheap. The commit holds the twelve files above
+that changed (the own-std ones are new) and `test/crops/scores.edn`. Its message names BASE, the kit's and the tree's paths and
+sha256 on `mac/600-c6-trees` (the kit is not committed: these are what make the record reproducible), and each sample's N and
+std.tsv rows. In the gate the commit touches `test/rust/` (`:crop-paths :rust`), which wakes the crop's essential steps
+(rust-read-essential, rust-front-essential, rust-core-essential, rsi-shim-essential) besides the core's `reap` and `crops-score`
+(`test/rust/*.edn` among their inputs). The pinned records are judged by the weekly `rsi-check` samples parts and `rsi-aot`'s
+weekly samples part, which judge results only, not inputs. The records belong at BASE's code. The branch is the main session's
+call: a branch from BASE, merged into the train (n2) like any record branch, so that the essential gate's `crops-score` passes at
+the merge.

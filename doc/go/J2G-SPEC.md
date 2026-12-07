@@ -743,6 +743,27 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   alone, not every member (`--own-roots all`, the default, keeps the REPL's world of §10.6). `--analyze-only` with
   `--resources` reports the same (`:services`, `:metadata-roots`, `:reflective-sites`, `:meta-roots` with the
   root keys), the day's light proof.
+
+  **A root initializer is its class's initialization** (2026-12-06, branch `j2g-clinit-1206`: the Ghidra demo's G4
+  judged run, its 6 exports equal to the JDK's but 17 extension points "not of interest": ElfAnalyzer, MapLoader,
+  PeLoader and the others, rooted by A28's `--roots-by` rule, threw in their initialization, which Ghidra's
+  ClassSearcher drops with every `LinkageError`). Every root spec gives its class's `<clinit>` key (`root-keys`), and
+  so do the rule's (A28: `CLASS#<init>()V` and the initializer; the `{:names-in ...}` rule's `CLASS#<clinit>()V`), the
+  reflective roots of main's lists and the stand-ins' roots. Reach had reached that key alone; the class's Go
+  `C_clinit` (`decls/init-forms`) runs its superclass's `Init` first and its superinterfaces' that declare a default
+  method, so the superclass's own `C_clinit`, unreached, was the stub `J2g_NotTranslated "p.Super.<clinit>"`
+  (`ghidra.app.analyzers.AbstractBinaryFormatAnalyzer`, `ghidra.app.util.opinion.AbstractProgramWrapperLoader`,
+  `AbstractPeDebugLoader`: abstract classes with no static initializer of their own, whose superclass has one). Now
+  reach (`reach-st`) reaches any `<clinit>` key as the class's initialization (`init-st`, which `new`, a static call
+  and a static field's access already used): JLS 12.4.2, the superclass chain's initializers and those of the
+  superinterfaces that declare a default method, then the class's own; an interface implemented without a default
+  method is not initialized with its implementor (JLS 12.4.1). A class kept only as a type, which no reached code and
+  no root initializes, keeps its stub (nothing can run it but `Class.forName(name, true, ...)` of a name no root
+  covers). Unit test: `bin/j2g-unit`'s `test-clinit-chain` (the fixture test/j2g/unit/clinit: a rule's ElfThing below
+  the abstract AbstractFormat, no static initializer, below Base; DeepThing below two abstract levels; IfaceThing with
+  WithDefault, an interface with a default method, and NoDefault, one without; each superclass's `C_clinit` code, not
+  the stub, WithDefault's reached and NoDefault's not; the controls: OnlyType, kept only as a field's type, a stub, and
+  without the rule's roots AbstractFormat's unreached; on 5838bac15 three of its checks fail).
 - **Refusals, stubbed or dropped** (GH6 (iv), item A7 of the G1 plan). A program class j2g refuses (its header,
   members or analysis fail: a type outside the world and the edge, such as java.desktop's) never fails the build:
   as before (JCS69 (b)) it is not translated and its uses are operation-level stubs, and since A7 the stub's
@@ -882,7 +903,8 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   - **The roots.** The `--root` and `--entry` specs' classes; native-image's metadata entries (unconditional, or once
     their condition's class is kept); a service's providers once the service's nest is kept, or always when the service
     is not the program's (the JDK's world is never pruned); the `--roots-by` rules' classes (A28, over the resolved
-    supertypes); and every own class a `--resources` file names by its binary or internal name (a plugin list,
+    supertypes; their initializers reached as their classes' initialization, their superclasses' with them: "A root
+    initializer is its class's initialization" above); and every own class a `--resources` file names by its binary or internal name (a plugin list,
     log4j's `Log4j2Plugins.dat`, a properties file; files up to 16 MiB read as Latin-1), and in a Clojure source (`.ae`,
     `.clj`, `.cljc`: a `:main NS` program's namespaces, compiled in the second round after the prune) also by its
     simple name (a namespace's `(import '(p C))`); the services' files and the metadata are left to their own,
