@@ -552,7 +552,7 @@
         (assoc c :kind :user :id (:class o) :pred (or (:pred c) (str "is" (:name c))) :type ty))
       (and o (:rc o)) {:kind :reg :rc (:rc o) :name (:rc o) :type ty}
       (regclasses ty) {:kind :reg :rc ty :name ty :type ty}
-      :else {:kind :user :id "Imm" :name "Imm" :pred "isImm" :type ty})))
+      :else {:kind :user :id "ImmAsmOperand" :name "Imm" :pred "isImm" :type ty})))
 
 (defn- class-supers [c] (let [cs (:classes @table)] (map #(assoc (cs %) :id %) (:super c))))
 (defn- tree-depth ^long [c] (if (seq (:super c)) (inc (apply max (map tree-depth (class-supers c)))) 0))
@@ -569,7 +569,7 @@
 
 (defn class-cmp
   "ClassInfo::operator< as a comparator: tokens, then register classes (by size, then name), then user classes (related:
-  the deeper first; unrelated: by their roots' names), then by name."
+  the deeper first; unrelated: by their roots' record names, ValueName), then by record name."
   [a b]
   (let [rank {:token 0 :reg 1 :user 2}
         ka (rank (:kind a)) kb (rank (:kind b))]
@@ -582,9 +582,11 @@
       (cond (= (:id a) (:id b)) 0
             (or (user-super? a b) (user-super? b a))
             (let [da (tree-depth a) db (tree-depth b)]
-              (if (not= da db) (compare db da) (compare (:name a) (:name b))))
-            :else (let [c (compare (:name (tree-root a)) (:name (tree-root b)))]
-                    (if (zero? c) (compare (:name a) (:name b)) c)))
+              (if (not= da db) (compare db da) (compare (:id a) (:id b))))
+            ;; (RVS122 (a): ValueName, the AsmOperandClass record's name, `anonymous_NNN` for most, not its Name: the
+            ;; order of the near misses' notes, `li`'s SImm12LO before ImmXLenLI)
+            :else (let [c (compare (:id (tree-root a)) (:id (tree-root b)))]
+                    (if (zero? c) (compare (:id a) (:id b)) c)))
       :else (compare (:t a) (:t b)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -964,6 +966,8 @@
                                           (and (not (symbol? x)) (not= 'pct (head x)) (when-let [v (ev x)] (<= 0 v 2))) (one (expr-op x))
                                           :else (refuse :parse (range-msg 0 2 "opcode must be a valid opcode name or an immediate in the range"))))
       "parseVScaleReg" (let [s (ident x)]
+                         ;; (RVS122 (a): `v0.t`, read as a mask, is an identifier to parseVScaleReg, without the suffix)
+                         (when (= 'mask (head x)) (refuse :parse "expected '.scale' suffix"))
                          (when (and s (symbol? x))
                            (if-let [[_ r] (re-matches #"(.*)\.scale" s)]
                              (when (= r "v0") (one (regop [:v 0])))
@@ -1831,6 +1835,14 @@
     (doseq [[a b] incompatible]
       (when (and (names a) (names b)) (refuse :directive (str "'" a "' and '" b "' extensions are incompatible"))))))
 
+(def ^:dynamic *warnings*
+  "RVS122 (a): when bound to an atom, the warnings the directives give, [ITEM-INDEX MESSAGE] (llvm-mc's Warning: the statement
+  goes on); *item-index* the item assemble-items is at."
+  nil)
+(def ^:dynamic *item-index* nil)
+
+(defn- warn! [^String msg] (when-let [w *warnings*] (swap! w conj [*item-index* msg])))
+
 (defn option
   "parseDirectiveOption on the text after `.option`: the new state."
   [st ^String text]
@@ -1881,7 +1893,9 @@
             (cond (= type :full) (do (eol ts) st)
                   (empty? ts) st
                   :else (recur ts st false)))))
-      st)))
+      ;; RVS122 (a): an unknown option, a warning (parseDirectiveOption's last), the statement skipped
+      (do (warn! "unknown option, expected 'push', 'pop', 'rvc', 'norvc', 'arch', 'relax', 'norelax', 'exact', or 'noexact'")
+          st))))
 
 (def attribute-tags
   "RISCVAttrs' tags by name (ELFAttrs::attrTypeFromString takes the names with and without `Tag_`)."
@@ -1899,6 +1913,35 @@
           (if (= t 5) (reset-to-arch st v false) st))
       (do (when (or (string? v) (nil? (ev v))) (refuse :directive "expected numeric constant"))
           st))))
+
+(defn target-abi-messages
+  "RVS122 (a): what llvm-mc writes to stderr for -target-abi ABI before it reads the file (RISCVAsmParser's constructor: the
+  hard-float checks, then RISCVABI::computeTargetABI, LLVM 23.1.5's MCTargetDesc/RISCVBaseInfo.cpp): [LINES FATAL?], the last line
+  `LLVM ERROR: ...` when it stops (reportFatalUsageError)."
+  [st ^String abi]
+  (let [abi (or abi "") fs (:features st) rv64 (rv64? st)
+        e (contains? fs "FeatureStdExtE") cheriot (contains? fs "FeatureVendorXCheriot")
+        known #{"ilp32" "ilp32f" "ilp32d" "ilp32e" "il32pc64" "il32pc64f" "il32pc64d" "il32pc64e" "lp64" "lp64f" "lp64d" "lp64e"
+                "l64pc128" "l64pc128f" "l64pc128d" "cheriot"}
+        hard (cond (and (str/ends-with? abi "f") (not (contains? fs "FeatureStdExtF")))
+                   ["Hard-float 'f' ABI can't be used for a target that doesn't support the F instruction set extension (ignoring target-abi)"]
+                   (and (str/ends-with? abi "d") (not (contains? fs "FeatureStdExtD")))
+                   ["Hard-float 'd' ABI can't be used for a target that doesn't support the D instruction set extension (ignoring target-abi)"])
+        t (when (known abi) abi)
+        [msg t] (cond (and (seq abi) (nil? t)) [(str "'" abi "' is not a recognized ABI for this target (ignoring target-abi)") nil]
+                      (and (str/starts-with? abi "ilp32") rv64) ["32-bit ABIs are not supported for 64-bit targets (ignoring target-abi)" nil]
+                      (and (str/starts-with? abi "lp64") (not rv64)) ["64-bit ABIs are not supported for 32-bit targets (ignoring target-abi)" nil]
+                      (and (not rv64) e (not cheriot) t (not= t "ilp32e")) ["Only the ilp32e ABI is supported for RV32E (ignoring target-abi)" nil]
+                      (and (not rv64) e cheriot t (not= t "cheriot")) ["Only the cheriot ABI is supported for XCheriot (ignoring target-abi)" nil]
+                      (and rv64 e t (not= t "lp64e")) ["Only the lp64e ABI is supported for RV64E (ignoring target-abi)" nil]
+                      :else [nil t])
+        fatal (or (when (and (or (= t "ilp32e") (and (nil? t) e (not rv64))) (contains? fs "FeatureStdExtD"))
+                    "LLVM ERROR: ILP32E cannot be used with the D ISA extension")
+                  ;; (no ABI given or kept: the default ABI from RISCVFeatures::parseFeatureBits, which checks the ISA's
+                  ;; dependencies: rvy-invalid-attributes' -mattr=+experimental-y,+zce)
+                  ;; (updateImplication's last rule: E present, I erased)
+                  (when (nil? t) (some->> (dependency-error (if rv64 64 32) (if e (disj (set fs) "FeatureStdExtI") fs)) (str "LLVM ERROR: "))))]
+    [(vec (concat hard (when msg [msg]) (when fatal [fatal]))) (boolean fatal)]))
 
 (defn initial-state
   "The state of an llvm-mc run: `rv64?`, -mcpu, -mattr list."
@@ -1963,7 +2006,7 @@
       (let [h (when (seq? form) (first form))]
         (cond
           (or (nil? h) (= 'asm/label h) (and (symbol? h) (= "asm" (namespace h)) (not= 'asm/insn h) (not= 'asm/unread h)))
-          (let [[st2 syms2 err] (try (let [[a b] (directive st syms form)] [a b nil])
+          (let [[st2 syms2 err] (try (let [[a b] (binding [*item-index* i] (directive st syms form))] [a b nil])
                                      (catch arbace.lang.ExceptionInfo e
                                        (if (:asm/refused (ex-data e)) [st syms (.getMessage e)] (throw e))))]
             (recur (rest xs) st2 syms2 (if err (conj out [i {:error err :directive true}]) out)))

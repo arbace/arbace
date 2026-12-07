@@ -36969,3 +36969,18 @@ asm-riscv64: print cell 100%, completeness 98.91% to 99.43% (meant 99.63%); matu
 Proposals: RVS126 (the print level counted or beside), RVS127 (case ids for amd64's and arm64's print levels), RVS128 (the
 level in the gate's `:full` tier), RVS129 (keep the encoder's vendor fills on this branch). Survey: doc/asm/RISCV64-SURVEY.md,
 "As built: RV9+, the print level".
+
+## 2026-12-07: RVS122 (a), the error tests' text lines judged (branch rv100-readprint, from mac/asm-rv-1207 bc5f795f3)
+
+The user's decisions RVS122 (a) and RVS123 (a). encheck judges every CHECK line of an error-only prefix by FileCheck's reading
+(order, -NEXT, -SAME, -EMPTY, line anchors) of the run's stream as llvm-mc writes it: -target-abi's lines and fatal errors
+(computeTargetABI, llvm-project 23.1.5 lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.cpp, ported as enc/target-abi-messages), each
+diagnostic with its notes and warnings, the statement echoed, a caret. 718 new lines, all pass: reject 3,740 to 4,458 of 4,462. The
+encoder's fixes the lines asked for: `.option`'s unknown-option warning, parseVScaleReg's "expected '.scale' suffix" for `v0.t`, and
+the matcher's user classes ordered by record name (AsmMatcherEmitter's ClassInfo::operator< compares ValueName, the record's name,
+not Name; llvm/utils/TableGen/AsmMatcherEmitter.cpp), which puts `li`'s ADDI alias before PseudoLI as LLVM's table has it and gives
+LLVM's order of near-miss notes; no other mnemonic's order moved. Considered: judging the text lines unanchored without -NEXT (the
+trial of RV9+): it passes lines LLVM's FileCheck could fail, so the order rules were built. Three new negative controls (note order,
+echo order, a fatal line). rv32p-valid:376 `:na` (RVS123 (a)). encode record, test/reap/matrix.edn and test/crops/scores.edn
+re-recorded by their scripts; decode, relax, lld, rv64i and object checks unchanged. asm-riscv64: read 18,626 / 0 / 0, completeness
+98.91% (meant 99.63%).
