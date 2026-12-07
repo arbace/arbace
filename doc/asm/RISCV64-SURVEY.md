@@ -1499,7 +1499,7 @@ of CPU, 2 to 4 minutes of wall time; the slowest passing programs about 3 G inst
 - **`:speed` 11**: abi/uglyfib, finprofiled, issue13169, issue78081, issue79186 ran over 120 s of CPU time; abi/fibish, fibish_closure,
   divmod, issue39541, issue80188, heapsampling are within a third of it (90 to 135 s) and flipped between runs (a64i's queue 308 case:
   known, so not run). Measured once with a 900 s budget, alone on the machine: the six near ones pass (fibish 127 s of CPU,
-  fibish_closure 136, heapsampling 130, divmod 100, issue39541 90, issue80188 90), the other five: see the tail of this section.
+  fibish_closure 136, heapsampling 130, divmod 100, issue39541 90, issue80188 90), uglyfib passes at 369 s of CPU (9.1 G instructions), finprofiled at 305 s (8.4 G), issue13169 at 872 s (22.7 G); issue78081 and issue79186 are still running at 900 s.
 - **`:not-riscv64` 5**: issue15002, issue15277, issue37513, issue74648, linknameasm (`//go:build amd64`).
 - **arch-dependent 0, rv64i faults 0**: no program in the corpus passes on amd64 and fails on rv64i, so no row needed
   `:arch-fma`, `:arch-goarch`, `:arch-layout` or `:rv64i-fault` (the classes stay declared, empty). Every pass is the program meeting its
@@ -1521,8 +1521,8 @@ riscv64 executable equal to the one the amd64-hosted linker wrote, and then run 
   at RV12 to confirm the arch-dependent classes.
 - **RVS67 rv64i's budget.** (a) a64i's: 120 s of CPU time a program, `GOMAXPROCS=1`, the programs over it named `:speed` in
   `known.edn` and not run again; (b) a higher budget once rv64i's speed is measured, or a native-CPU cut-off as a64i's (programs
-  whose amd64 run is over 1 s are not run); (c) a fast path in rv64i. Recommended: (a) at the first whole run, then (c) if more than
-  about 3% of the programs time out (a64i: 12 of 1,178).
+  whose amd64 run is over 1 s are not run); (c) a fast path in rv64i. Measured (the first whole runs): 5 programs over 120 s and 6 within a third of it (11 of 1,179, 0.9%; a64i: 12 of 1,178); with a 900 s budget
+  9 of the 11 pass (the slowest 872 s), two do not. Recommended: (a), the 11 named `:speed`; (b) only if the user wants them judged (a `speed` tier at 900 s, hours of CPU).
 - **RVS68 The built programs.** (a) pinned by digest (`built.sha256`), the 1.5 GB of binaries out of git, rebuilt in 23 s; (b) the
   binaries kept as a release asset; (c) built by the gate's step each time. Recommended: (a).
 - **RVS69 The gate steps (at RV9).** (a) essential `rv64i-go-native` (`go-check --tools --native-only` plus `goroot-check --build-only
