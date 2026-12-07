@@ -1,0 +1,97 @@
+(in-ns 'go.arbace.rv64i) (go/file "signal.go" :imports [])
+
+;; signal.go is rv7-emu's: Linux's signals for a riscv64 thread (the signal frame: struct rt_sigframe with its siginfo and
+;; ucontext, __riscv_mc_fp_state's f0-f31 and fcsr, from musl's arch/riscv64 and Go's defs_linux_riscv64.go; the dispositions,
+;; the masks, the alternate stack, sigreturn), as a64i's signal.go is arm64's. The skeleton (rv7-core) gives the hooks the
+;; core calls, each a stub with the default dispositions only (a fault ends the process; no handler runs):
+;;
+;;	signalled(pc, fetch)    a synchronous fault (c.Signal, c.Reason, c.FaultAddr set, c.Done true) at the instruction at pc
+;;	                        (fetch: its fetch): deliver it to a handler (clear Done, Signal, Reason; set up the frame) or leave it
+;;	deliverPending()        the thread's pending signals it does not block, delivered at the instruction's end (Step calls it
+;;	                        when Pending is not 0)
+;;	sigaction, sigprocmask, sigaltstack, sigreturn, kill   the system calls (cpu.go's sysCall), the arguments as Linux takes them
+;;
+;; A delivery must clear the LR/SC reservation (c.clearReservation). The CPU's fields P, SigMask, AltSP, AltSize, AltFlags,
+;; Pending, pendInfo, Delivered, Ignored are this file's and thread.go's to use (a64i's names); proc, sigInfo and Delivery are
+;; defined here and in thread.go, free to grow.
+
+
+(go/type sigInfo "sigInfo is a pending signal's siginfo (its code; rv7-emu adds what the frame needs).\n" (struct
+    ^{:line 20 :tag int32} code))
+
+
+
+(go/type Delivery "Delivery is a signal delivered to a handler: the signal, the pc it interrupted and the frame's address.\n" (struct
+    ^{:line 25 :tag int} Sig
+    ^{:line 26 :tag uint64} PC
+    ^{:line 27 :tag uint64} Frame))
+
+
+
+^{:go/end 31} (go/method signalled "signalled leaves a synchronous fault the process's end (the stub: no handler).\n" [^{:tag (* CPU)} c ^uint64 pc ^bool fetch])
+
+
+^{:go/end 34} (go/method deliverPending "deliverPending drops the pending signals (the stub: none is ever pending).\n" [^{:tag (* CPU)} c] (set! (.-Pending c) 0))
+
+
+^{:go/breaks [[6 44]] :go/end 45} (go/method sigaction "sigaction is rt_sigaction (the stub: the old disposition SIG_DFL, the new one accepted and not kept).\n" ^int64 [^{:tag (* CPU)} c ^uint64 sig ^uint64 act ^uint64 oact ^uint64 setsize]
+  (when (or (< sig 1) (> sig 64) (!= setsize 8))
+    (return -22))
+
+  (when (and (!= oact 0) (not (.WriteBytes (.-AS c) oact (make (slice byte) 32))))
+    (return (- eFAULT)))
+
+  0)
+
+
+
+^{:go/breaks [[7 72]] :go/end 73} (go/method sigprocmask "sigprocmask is rt_sigprocmask (the stub: the mask kept, never consulted).\n" ^int64 [^{:tag (* CPU)} c ^uint64 how ^uint64 set ^uint64 oset ^uint64 setsize]
+  (when (!= setsize 8)
+    (return -22))
+
+  (when (and (!= oset 0) (not (.Write (.-AS c) oset 8 (.-SigMask c))))
+    (return (- eFAULT)))
+
+  (when (!= set 0)
+    (let [(values v ok) (.Read (.-AS c) set 8)]
+      (when (not ok)
+        (return (- eFAULT)))
+
+      (switch how
+        (case [0]
+          (set! (.-SigMask c) bit-or v))
+        (case [1]
+          (set! (.-SigMask c) bit-and-not v))
+        (case [2]
+          (set! (.-SigMask c) v))
+        (default
+          (return -22)))
+
+      (set! (.-SigMask c) bit-and-not (bit-or (<< 1 8) (<< 1 18)))))
+
+  0)
+
+
+
+^{:go/end 76} (go/method sigaltstack "sigaltstack (the stub: ENOSYS).\n" ^int64 [^{:tag (* CPU)} c ^uint64 ss ^uint64 old] -38)
+
+
+^{:go/end 82} (go/method sigreturn "sigreturn (the stub: no frame was ever made, so the process ends with SIGSEGV, as Linux's bad frame does).\n" [^{:tag (* CPU)} c]
+  (set! (.-FaultAddr c) (aget (.-X c) 2))
+  (.raise c SIGSEGV ":sigframe no frame (signal.go is rv7-emu's)"))
+
+
+
+^{:go/end 98} (go/method kill "kill is kill, tkill and tgkill (the stub: a signal to the process itself ends it by its default action unless 0).\n" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
+  ^{:go/breaks [6]} (let [sig (aget args 1)]
+    (when (== name "tgkill")
+      (set! sig (aget args 2)))
+
+    (when (== sig 0)
+      (return 0))
+
+    (when (> sig 64)
+      (return -22))
+
+    (.raise c (conv int sig) ":signal (default action)")
+    0))
