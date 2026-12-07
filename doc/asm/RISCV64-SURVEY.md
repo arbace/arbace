@@ -2999,3 +2999,69 @@ changed beyond the three branches: `bin/rv64i check`'s routes record (test/asm/r
 the first four). The torture AOT cell: 6,278 of 6,332 linked with 615's clang23 packs (`-faddrsig`) and the triage's linker; the run:
 6,209 of 6,278, the 69 others `:by-design` in torture-run-triage.edn's classes. The crop's scores: completeness 98.71% (99.50% of
 what is meant to pass), maturity 100%, independence 100%.
+
+## As built: RV9+, the torture's flags and libgcc (2026-12-07; branch `rv100-torture`, from `mac/asm-rv-1207` `daefce80e`)
+
+Toward the user's goal of 100% completeness for asm-riscv64 (2026-12-07), with the user's decisions RVS100 (a), RVS104-RVS106 (a),
+RVS108 (b) and RVS109 on "Plan to 100% completeness".
+
+**Each test's own flags (RVS100 (a)).** `bin/rv64i-torture make` applies each program's flags as gcc's torture driver does
+(`bin/lib/rv64i-torture/test-flags`): the `.x` file's top-level `set`/`lappend additional_flags` lines, the last applicable
+`dg-options` and every applicable `dg-additional-options` (a `{ target SEL }` holds only for `fpic`). gcc 16 takes the builtins
+harness's `-fno-tree-loop-distribute-patterns -fno-tracer`. clang 23 refuses five GCC pass knobs (`-fno-ira-share-spill-slots`,
+`-ftree-loop-distribution`, `-fno-tree-coalesce-vars`, `-fno-early-inlining`, `-fno-tree-bit-ccp`); they are dropped and named in
+the manifest. Every manifest records `:test-flags-rule`, `:test-flags [{:id :flags :dropped}]` and the test's own `:dg-skip-if`
+lines. A shared `builtins/lib/main.c` compiled with a program's own flags becomes `main.ID.s`. The packs are re-made and
+re-pinned (3.4 MiB in all); the musl and rtlib packs and every manifest's `:failed` list are unchanged.
+
+**libgcc (`undefined-libgcc` 2).** compiler-rt 23's builtins hold no `__clrsbdi2`. Arbace's own routines are in
+`test/asm/rv64i/lib/libgcc-own.s` (`__clrsbdi2`, `__clrsbsi2`), written clean-room from GCC's manual's contract (redundant sign
+bits), so they need no LICENSE.md entry. `check` and `eval` link them after compiler-rt. The regression program is
+`test/asm/rv64i/libgcc-own.s`: 13 cases checked against the host gcc's `__builtin_clrsb`/`clrsbl`.
+
+**The `fp` symbol (RVS109).** repr/asm's riscv64 matcher read a register name used as a call, jump or address operand (`call fp`,
+`%hi(fp)`, `.quad fp`) as the register (s0). It now keeps the symbol written, as llvm-mc's parseCallSymbol, parseBareSymbol and
+parseJALOffset do; probes match llvm-mc 23.1.7 byte for byte. 930702-1 at -O0, from both producers, now links and passes (it never
+became `:pending`: it was fixed in the same change). The regression program is `test/asm/rv64i/reg-named-symbol.s`.
+object-verdict (15,739 of 15,754), lld-check (951 of 951) and encode-check are unchanged.
+
+**The executable stack (RVS108 (b)).** `arbace.asm.link` gives a riscv64 output a RWX PT_GNU_STACK when an input's
+`.note.GNU-stack` carries SHF_EXECINSTR, which is GNU ld's rule. emu reads PT_GNU_STACK and maps such a stack executable. rv64i's
+eval route decodes code from its bytes on a writable page (the trampoline written at run time has no forms). The 8 `:exec-stack`
+runs pass. The regression program is `test/asm/rv64i/exec-stack.s`.
+
+**Results.**
+- AOT: 6,315 of 6,332 programs linked (6,278 before). Every `undefined-support` and `undefined-libgcc` row went: the support rows
+  were `-fgnu89-inline` and `.x` tests.
+- Run: 6,277 of 6,315 exit 0 (6,209 of 6,278 before). The 15 `:dg-options`, 4 `:x-flags` and 8 `:exec-stack` rows now pass; their
+  triage rows and classes are removed.
+- What is left: AOT 14 `:undefined-builtin` and 3 `:undefined-link-error` (all clang's); run 22 `:gcc-only`, 6 `:gcc-version`,
+  5 `:libc-interposition`, 2 `:producer-ub`, 2 `:ref-fails` (20031003-1) and 1 `:frame-pointer`.
+- asm-riscv64 completeness is 98.71% → 98.81% (meant 99.50% → 99.51%). The AOT cell's only non-passes are object-verdict's 15
+  by design.
+
+**Not applicable, by a key (RVS104-RVS106 (a)).** `crops.edn`'s `:na-rules :asm-riscv64` (`:rule :record-key`). A class with
+`:status :na` names an `:na-key`, and `crops.score`'s `na-keyed-problems` holds every row of its `:record` to the key:
+- `:native-no-link` (R3; undefined-support, -link-error and -builtin): the same producer's x86-64 build
+  (`torture-native-results.edn`, now with `[ID :no-link "SYMS"]` rows for the AOT failures) does not link either, and leaves every
+  symbol the row names undefined. I keyed this on the native link record rather than on ref-gcc15's `:no-build`, which is
+  unreliable for the builtins: its reference did not link main.c.
+- `:native-same-status` (R4; gcc-only, gcc-version, libc-interposition, and producer-ub's 950704-1): the native run exits with
+  rv64i's status, and the triage row names the class with a reason.
+- `:ub` (R5): an `{:kind :undefined}` entry, either C's `test/c/selfref-out.edn` (20031003-1) or the crop's own
+  `test/asm/rv64i/torture-ub.edn` (pr79286: `e` read before it is assigned, 6.3.2.1p2; its native run exits 0, so R4 cannot
+  hold).
+- `:dg-skip` (R2; frame-pointer): the test's own dg-skip-if names `-fomit-frame-pointer` and the row is an -O2 pack.
+
+Each class carries `:controls`, rows with their own key data that the key must refuse: 930702-1 under R3, nestfunc-3 (an
+exec-stack run) under R4, eeprof-1 under R5 and 20000112-1 under R2. A control that the key takes is a problem, and both kinds
+were seen to fail when a control was altered. The `:na` and `:budget` classes stay outside completeness's denominator, as before.
+
+**Proposals (the user's decision):**
+- **RVS114.** Count `undefined-link-error` at -O2 by design rather than n/a? The 3 rows are clang's: clang keeps a call that gcc's
+  optimizer removes, as the test intends. (a) R3's n/a, as built; (b) by design.
+- **RVS115.** The 5 `libc-interposition` runs: lib/chk.c replaces vsnprintf with one over vsprintf, and musl's vsprintf calls
+  vsnprintf, so the run recurses. (a) R4's n/a, as built; (b) a pack-time `-fno-builtin` shim that renames chk.c's functions.
+- **RVS116.** clang's five dropped flags and the `{ target fpic }` selector. (a) As built: dropped and recorded; (b) treat any
+  dropped flag as a class of its own.
+- **RVS117.** R3's key is the native link record, not ref-gcc15's `:no-build`. (a) As built; (b) both must hold.

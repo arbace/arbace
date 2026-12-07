@@ -36841,3 +36841,44 @@ object-check musl and synthetic, arm64's object-check, mc-aarch64-obj and object
 digests) and --jobs 8 (1,144 of 1,179); bin/rv64i-torture verify, check, run, controls; bin/a64i check --essential; reap, crops-score
 --judge --strict, records-check, the crops and gate-key tests, check-makefile. asm-riscv64: completeness 98.68% to 98.71% (meant
 99.43% to 99.50%), maturity and independence 100%. A host restart at 15:32 UTC cut the first synth run; it was run again.
+
+## 2026-12-07: RV9+, the torture's own flags, Arbace's own __clrsb, the `fp` symbol, the executable stack and the keyed n/a classes (branch rv100-torture, from mac/asm-rv-1207 daefce80e)
+
+This entry carries out the user's decisions RVS100 (a), RVS104-RVS106 (a), RVS108 (b) and RVS109; the details are in
+doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the torture's flags and libgcc".
+
+**Packs.**
+- `bin/rv64i-torture make` now gives each program its dg-options, dg-additional-options and `.x` additional_flags
+  (`bin/lib/rv64i-torture/test-flags`). clang 23 drops five GCC pass knobs it refuses; the manifests record them.
+- The four torture packs were re-made and re-pinned. The musl and rtlib packs are unchanged, and so is every manifest's
+  `:failed` list.
+
+**Fixes.**
+- `__clrsbdi2` and `__clrsbsi2` are Arbace's own assembly, written clean-room from GCC's manual's contract: compiler-rt 23 has
+  neither. No licence entry is needed.
+- repr/asm's riscv64 matcher keeps a register-named symbol in call, jump and address operands (`call fp`), as llvm-mc does.
+- `arbace.asm.link` follows GNU ld's executable-stack rule for riscv64. emu maps such a stack executable, and rv64i's eval route
+  decodes code that a program writes at run time.
+- Regression programs: reg-named-symbol, libgcc-own and exec-stack. rv64i check's three records were re-recorded.
+
+**Records.** All were re-recorded by their scripts.
+- AOT: 6,315 of 6,332 linked (was 6,278).
+- Run: 6,277 of 6,315 (was 6,209 of 6,278). The dg-options, x-flags and exec-stack rows pass; their triage rows and classes are
+  gone.
+- The native record now carries `:no-link` rows.
+
+**n/a by key.**
+- R2, R3, R4 and R5 are `:na-key`s on the classes. `crops.score` checks each of them row by row against the native record, the
+  triage, C's `selfref-out.edn`, the new `test/asm/rv64i/torture-ub.edn` (pr79286) and the manifests' dg-skip-if.
+- Each class has negative controls (930702-1 under R3, nestfunc-3 under R4). Both were seen to fail when a control was altered.
+- `crops.edn :na-rules :asm-riscv64` names the rule.
+
+**Checks.** All pass:
+- `bin/rv64i-torture verify`, `check --record` and `run --record`, with their controls;
+- `bin/rv64i check` in all three modes;
+- repr-asm riscv64 object-verdict, lld-check and encode-check, unchanged;
+- `bin/reap --record`, `bin/crops-score --record` and `--judge --strict`.
+
+**Score.** asm-riscv64 completeness went from 98.71% to 98.81% (meant 99.50% to 99.51%); maturity and independence stay at 100%.
+
+**Proposals RVS114-RVS117** are open for the user's decision.

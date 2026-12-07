@@ -558,6 +558,78 @@
                      (str where ": " p "'s action " a " passes on the pinned configuration (" (:key req) " " (:passes req) "): ocamltest runs it")
                      (str where ": " p "'s action " a " is not among " (:config c) "'s :actions")))))))
 
+;; ---- RVS104-RVS106 (a) (the user, 2026-12-07; doc/asm/RISCV64-SURVEY.md, "Plan to 100% completeness"): a class of the torture
+;; packs' records that is :na by a key, never by a list. :na-key names the verdict of a record that must hold for every row of the
+;; record in the class (a vector: any of them); the class's :controls are rows with their own key data that the key must refuse.
+;;   :native-no-link     R3: the same producer's native build (bin/rv64i-torture native's record) does not link either, and leaves
+;;                       undefined every symbol the AOT row names
+;;   :native-same-status R4: the producer's program run natively exits with the status rv64i's run did, and the triage
+;;                       (torture-run-triage.edn) puts the row in this class with a written reason
+;;   :ub                 R5: an entry {:kind :undefined} for the program in :ub-files (C's selfref-out.edn by its corpus id,
+;;                       torture-execute/ID.c; the crop's own torture-ub.edn by ID)
+;;   :dg-skip            R2: the program's own dg-skip-if, recorded in its pack's manifest, names an option of :dg-skip-options and
+;;                       the row's pack is a level of :dg-skip-levels (the producers' defaults there)
+
+(defn- torture-id [rid] (let [i (str/index-of rid "/")] (if i (subs rid (inc i)) rid)))
+(defn- torture-pack [rid] (let [i (str/index-of rid "/")] (when i (subs rid 0 i))))
+(defn- row-syms [^String reason]
+  (when-let [[_ x] (re-find #"undefined symbol: ([^(]*)" (str reason))]
+    (set (remove str/blank? (map str/trim (str/split x #","))))))
+(defn- row-exit [^String reason] (when-let [[_ n] (re-find #"^exit (\d+)" (str reason))] (Long/parseLong n)))
+
+(defn na-key-holds?
+  "Whether key K holds for record row R ([ID :fail CLASS REASON]) of class C, D the key data: {:native {ID ROW} :triage {ID ROW}
+  :ub #{CORPUS-ID ...} :skips {PACK {ID [TEXT ...]}}}."
+  [k r c d]
+  (let [[id _ cls reason] r]
+    (case k
+      :native-no-link (let [[_ st syms] (get-in d [:native id]) want (row-syms reason)
+                            have (set (map str/trim (str/split (str syms) #",")))]
+                        (boolean (and (= :no-link st) (seq want) (every? have want))))
+      :native-same-status (let [[_ st] (get-in d [:native id]) [_ ex tc why] (get-in d [:triage id]) e (row-exit reason)]
+                            (boolean (and (integer? st) e (= st e) (= ex e) (= tc cls) (not (str/blank? (str why))))))
+      :ub (boolean (contains? (:ub d) (torture-id id)))
+      :dg-skip (let [lv (some #(when (str/ends-with? (str (torture-pack id)) (str "-" %)) %) (:dg-skip-levels c))]
+                 (boolean (and lv (some (fn [x] (some #(str/includes? x (str "\"" % "\"")) (:dg-skip-options c)))
+                                        (get-in d [:skips (torture-pack id) (torture-id id)])))))
+      false)))
+
+(defn- na-key-data [t c]
+  (let [rows (fn [f] (when f (let [x (edn-forms t f)] (into {} (for [r x :when (vector? r)] [(first r) r])))))
+        selfref (when-let [m (edn t "test/c/selfref-out.edn")]
+                  (for [[k v] m :when (and (= :undefined (:kind v)) (str/starts-with? k "torture-execute/"))]
+                    (str/replace (subs k (count "torture-execute/")) #"\.c$" "")))
+        own (for [f (:ub-files c) :when (not= f "test/c/selfref-out.edn") [k v] (edn t f) :when (= :undefined (:kind v))] k)]
+    {:native (rows (:native c)) :triage (rows (:triage c))
+     :ub (set (concat (when (some #{"test/c/selfref-out.edn"} (:ub-files c)) selfref) own))
+     :skips (into {} (for [f (when (:manifests c) (:manifests c))
+                           :let [m (edn t f)] :when m]
+                       [(:pack m) (reduce (fn [a {:keys [id text]}] (update a id (fnil conj []) text)) {} (:dg-skip-if m))]))}))
+
+(defn na-keyed-problems
+  "The problems of class C of FILE (:na by :na-key): a row of its :record in the class for which no key holds, a key unknown, a
+  control the key does not refuse, or no :decided naming the user."
+  [t file c]
+  (let [where (str file ": class " (:id c) " (:na by key)")
+        ks (let [k (:na-key c)] (if (sequential? k) k [k]))
+        known #{:native-no-link :native-same-status :ub :dg-skip}
+        rec (:record c)
+        all (when (and rec (has? t rec)) (let [x (edn t rec)] (if (map? x) (:programs x) (edn-forms t rec))))
+        rows (filter #(and (vector? %) (= (:id c) (nth % 2 nil))) all)
+        d (na-key-data t c)
+        holds? (fn [r d] (some #(na-key-holds? % r c d) ks))]
+    (concat
+     (when-not (re-find #"the user" (str (:decided c))) [(str where ": :decided names no decision of the user")])
+     (for [k ks :when (not (known k))] (str where ": the key " k " is none of " (sort known)))
+     (when-not (and rec (has? t rec)) [(str where ": its :record " (pr-str rec) " is not there")])
+     (for [r rows :when (not (holds? r d))] (str where ": " (first r) ": no key holds (" (str/join ", " (map name ks)) ")"))
+     (when (empty? (:controls c)) [(str where ": no negative control")])
+     (for [{:keys [row native triage ub skips]} (:controls c)
+           :let [d2 (cond-> d native (assoc-in [:native (first native)] native) triage (assoc-in [:triage (first triage)] triage)
+                            ub (assoc :ub (set ub)) skips (assoc :skips skips))]
+           :when (holds? row d2)]
+       (str where ": its control " (first row) " is taken: the key refuses nothing")))))
+
 (defn- na-problems
   "OC222 (a): the problems of every :na class in the crop's cells' classes, for a crop with crops.edn's :na-rules."
   [t config crop]
@@ -567,8 +639,12 @@
                                 x (cons (:classes c) (map :classes (:sources c)))
                                 f (if (sequential? x) x [x]) :when (string? f)]
                             f))]
-      (doall (for [f files :when (has? t f) c (edn t f) :when (and (map? c) (= :na (:kind c)))
-                   p (na-class-problems f c (when-let [cf (:config c)] (when (has? t cf) (edn t cf))))]
+      (doall (for [f files :when (has? t f) c (edn t f) :when (and (map? c) (= :na (or (:kind c) (:status c))))
+                   ;; a crop whose rule is :record-key (RVS104-RVS106 (a)) holds its keyed classes alone to a key; its older
+                   ;; :na classes (the assembly rows' :rv32, :ld-shared, ...) keep the AX decisions they were made under
+                   p (cond (contains? c :na-key) (na-keyed-problems t f c)
+                           (= :record-key (get-in config [:na-rules crop :rule])) nil
+                           :else (na-class-problems f c (when-let [cf (:config c)] (when (has? t cf) (edn t cf)))))]
                p)))))
 
 ;; ---- the cross-checks beyond the steps' hosts (the independence audit, 2026-11-09; the user's ruling (5))
