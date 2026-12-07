@@ -113,11 +113,12 @@ build() {
        env $ge "$GOROOT/bin/go" tool link -s -w -buildid=test -o "$bexe" -importcfg="$icfg" all.a) > "$bt/build.log" 2>&1 ;;
     runindir)
       # -trimpath: the copy of the directory is in the work directory, whose path (the checkout's) must not reach the binary: the
-      # driver's own is a temporary directory no test can name
+      # driver's own is a temporary directory no test can name; -buildvcs=false (RV9): the work directory is inside the checkout's git
+      # tree, so go build would stamp its commit and state (vcs.revision, vcs.modified) into the binary, the pin then the commit's
       local d=$GOROOT/test/${p%.go}.dir m
       m=$(basename "$d"); brdir=$bt/src/$m
       mkdir -p "$brdir"; cp -R "$d/." "$brdir/"; printf 'module %s\ngo %s\n' "$m" "$modv" > "$brdir/go.mod"
-      (cd "$brdir" && env $ge GOPATH="$bt" "$GOROOT/bin/go" build -trimpath ${flags[@]+"${flags[@]}"} -o "$bexe" .) > "$bt/build.log" 2>&1 ;;
+      (cd "$brdir" && env $ge GOPATH="$bt" "$GOROOT/bin/go" build -trimpath -buildvcs=false ${flags[@]+"${flags[@]}"} -o "$bexe" .) > "$bt/build.log" 2>&1 ;;
     *) row skip "not a run test: $kind" ;;
   esac
 }

@@ -16,7 +16,11 @@
 # 4. --run: each program run on rv64i (RV64I, default bin/rv64i) in both routes: AOT, step 2's executable, its bytes decoded
 #    (`RV64I run EXE`), and eval, its forms laid out by `RV64I eval-build` and lowered by rv64i (`RV64I run --forms`); the
 #    exit status is the verdict, 0 a pass, else the failing case's number, reported with the case's line (# N: ...); a
-#    panic or an exit over 250 is not a verdict. --only NAME,... runs those programs alone (and the control).
+#    panic or an exit over 250 is not a verdict; and (RVS61 (a), the relaxation differential, RV9) each program with its cases'
+#    `jal ra, check` written as `call check`, assembled with +relax and linked relaxed (NAME.relax) and with --no-relax
+#    (NAME.norelax), both run from their bytes to the same verdict. --only NAME,... runs those programs alone (and the control).
+#    The rows [ROUTE/NAME RESULT ""] of a whole run are held to test/asm/rv64i-synth-results-riscv64.edn (--record writes them
+#    from a run with no fault; bin/reap reads them).
 # No libc, no host toolchain, no emulator; light (under 2 GiB, about 2 minutes).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -64,12 +68,14 @@ if [ -n "$run" ]; then
   ev=$dir/eval; rm -rf "$ev"; mkdir -p "$ev"
   cat "$dir/synth.list" "$dir/control.list" | while read -r n; do [ -z "$only" ] || [[ ",$only," == *",$n,"* ]] || [ "$n" = control-expect ] || continue; printf '%s\t%s\n' "$n" "$dir/$n.s"; done > "$ev/run.list"
   "$rv" eval-build "$ev/run.list" "$ev" 2>&1 | grep -v 'recur arg for primitive local\|Auto-boxing loop arg' || true
-  runs=0 fails=0
+  runs=0 fails=0; : > "$dir/rows.txt"
   while IFS=$'\t' read -r n _; do
-    for route in aot eval; do
+    for route in aot eval relax norelax; do
       st=0
-      # AOT: this script's executable (its bytes decoded by rv64i); eval: the forms (bin/rv64i run --forms)
+      # AOT: this script's executable (its bytes decoded by rv64i); eval: the forms (bin/rv64i run --forms); relax, norelax
+      # (RVS61 (a), the relaxation differential): the program assembled with +relax and linked relaxed and with --no-relax
       if [ $route = aot ]; then timeout 900 "$rv" run "$dir/$n" > "$dir/$n.$route.out" 2>&1 || st=$?
+      elif [ $route = relax ] || [ $route = norelax ]; then timeout 900 "$rv" run "$dir/$n.$route" > "$dir/$n.$route.out" 2>&1 || st=$?
       elif [ -f "$ev/$n.forms" ]; then timeout 900 "$rv" run --forms "$ev/$n.forms" "$ev/$n.eval" > "$dir/$n.$route.out" 2>&1 || st=$?
       else echo "not laid out for eval" > "$dir/$n.$route.out"; st=255; fi
       runs=$((runs + 1))
@@ -78,15 +84,34 @@ if [ -n "$run" ]; then
         want=$(carg expect 2)
         if [ "$st" = "$want" ] && [ -z "$crash" ]; then echo "rv64i synth control: control-expect ($route) exits $want, as it must"
         else echo "FAIL: rv64i synth control: control-expect ($route) exits $st, not $want ${crash}"; bad=1; fi
-      elif [ $st = 0 ] && [ -z "$crash" ]; then echo "rv64i synth: $n ($route): pass"
+      elif [ $st = 0 ] && [ -z "$crash" ]; then echo "rv64i synth: $n ($route): pass"; printf '%s/%s\tpass\n' "$route" "$n" >> "$dir/rows.txt"
       else
-        fails=$((fails + 1)); bad=1
+        fails=$((fails + 1)); bad=1; printf '%s/%s\tfail\n' "$route" "$n" >> "$dir/rows.txt"
         if [ -n "$crash" ] || [ $st -gt 250 ]; then echo "FAIL: rv64i synth: $n ($route): exit $st, not a verdict: ${crash:-$(head -c 200 "$dir/$n.$route.out" | tr '\n' ' ')}"
         else echo "FAIL: rv64i synth: $n ($route): case $(grep -m1 "^	# $st: " "$dir/$n.s" | sed 's/^	# //' || echo "$st")"; fi
       fi
     done
   done < "$ev/run.list"
   echo "rv64i synth: $runs runs, $fails failing"
+  # the record (RV9, the REAP cells): a row a program and route, [ROUTE/NAME RESULT ""], written by --record from a whole run with
+  # no fault, held to on a whole run without it
+  res=$root/test/asm/rv64i-synth-results-riscv64.edn
+  { echo ";; rv64i's synthetic programs by route (bin/rv64i synth DIR --run --record; test/asm/rv64i/synth.bash; doc/asm/RISCV64-SURVEY.md,"
+    echo ";; \"As built: RV7, the synthetic programs\", \"As built: RV9\"): test/asm/rv64i/gen.ae's 19 programs (their digests"
+    echo ";; test/asm/rv64i/synth-digests.edn) run on rv64i, the exit status the verdict: eval/NAME from the forms, aot/NAME from the"
+    echo ";; proven executable's bytes, relax/NAME and norelax/NAME (RVS61 (a), the relaxation differential) from the program assembled"
+    echo ";; with +relax and linked relaxed and with --no-relax: :pass, else a class of test/asm/divergences-rv64i.edn. Written by the"
+    echo ";; check, never by hand. Read with the Clojure reader."
+    echo "["
+    LC_ALL=C sort "$dir/rows.txt" | awk -F'\t' '{printf "[\"%s\" :%s \"\"]\n", $1, $2}'
+    echo "]"; } > "$dir/results.edn"
+  if [ -n "$only" ]; then :
+  elif [ -n "$rec" ]; then
+    if [ $bad = 0 ]; then cp "$dir/results.edn" "$res"; echo "rv64i synth: recorded test/asm/rv64i-synth-results-riscv64.edn"
+    else echo "rv64i synth: not recorded (a fault)"; fi
+  elif ! cmp -s "$dir/results.edn" "$res"; then
+    echo "FAIL: rv64i synth: the runs differ from test/asm/rv64i-synth-results-riscv64.edn (--record)"; diff "$res" "$dir/results.edn" | head -5; bad=1
+  fi
 fi
 [ $bad = 0 ] || { echo "FAIL: rv64i synth"; exit 1; }
 echo "rv64i synth: passed"
