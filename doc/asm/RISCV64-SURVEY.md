@@ -1397,3 +1397,88 @@ The user's decisions after RV6 (doc/JOURNAL.md, "RISC-V parked at RV6"), each as
 
 When the line resumes, apply the `:na` marks in the records. Estimate to 100/100/100: RV7 (5-9 working days), RV8 (4-7), RV9
 (2-3), RV5's and RV6's remaining gaps (about 1). That is 2-4 calendar days of agents.
+
+## As built: RV7, the synthetic programs (2026-12-07; branch rv7-synth, from mac/asm-rv-1207 df0101ed3)
+
+§7.3's first bullet is built: a seeded, self-checking generator of RV64GC programs, a64i's `test/asm/a64i/gen.ae` shape, every
+expectation computed by the generator, every verdict the program's own exit status. Light lane: stage 0 (`ARBACE_HOST_EXE`), no
+emulator, no host toolchain, about 1.3 GiB peak; merged with `mac/rv7-core` (5cb572bfd) and `mac/rv7-fp` (9ded09ff8) for the runs.
+
+**The generator** (`test/asm/rv64i/gen.ae`, namespace `asm.rv64i-gen`, seed `0x52563634`): 19 programs, 3,571 cases (1,849
+integer, 1,722 floating point), at most 250 a program so a case number never wraps to an exit status of 0. Each program is RISC-V
+assembly with no libc: `_start`, the cases, `ecall` 93 with 0; each case loads its operands with `li`, runs the instruction under
+test, sets a0 to the result and a1 to its expectation (a2 and a3 to fflags and their expectation; 0 and 0 for the integer
+families), t0 to the case's number, and calls `check`, which exits with t0 on a difference. The families:
+
+| program | cases | what |
+|---|---:|---|
+| synth-int-alu | 220 | add sub sll srl sra slt sltu xor or and; rd = rs1, rs1 = rs2, rd = x0 (discarded), rs1 = x0 |
+| synth-int-imm | 210 | addi slti sltiu xori ori andi slli srli srai; neg not seqz snez sltz sgtz zext.b mv |
+| synth-int-w | 210 | addw subw sllw srlw sraw addiw slliw srliw sraiw negw sext.w |
+| synth-branch | 202 | beq bne blt bge bltu bgeu, bgt ble bgtu bleu, beqz bnez bltz bgez blez bgtz, taken and not; backward loops |
+| synth-jump | 56 | lui, auipc (against the label's absolute address by lui/addi), jal (the skipped instructions not run), jalr with positive and negative offsets, an odd target, rd = rs1, c.jalr |
+| synth-mem | 200 | lb lh lw ld lbu lhu lwu sb sh sw sd at positive and negative offsets, over a 64-byte memory model |
+| synth-m | 247 | mul mulh mulhsu mulhu div divu rem remu mulw divw divuw remw remuw; division by zero, the overflows (64 and 32 bits) |
+| synth-a | 144 | lr/sc in one thread: an SC with no reservation fails (1), lr then sc succeeds (0) and stores, a second SC fails, lr.w/sc.w on each word (lr.w sign-extends, sc.w writes 32 bits), an SC outside the reservation set fails (another page), an SC after a later LR elsewhere fails; every AMO (swap add xor and or min max minu maxu) .w and .d with aq/rl and rd = x0: the old value and memory's |
+| synth-c | 131 | the compressed forms the encoder makes with C on (and some written as c.*): the header names the 36 compressed instructions the program must hold |
+| synth-csr | 229 | csrrw csrrs csrrc csrrwi csrrsi csrrci over fflags, frm and fcsr (the masks, the views of one register), fscsr fsrm fsflags frcsr frrm frflags fsrmi fsflagsi |
+| synth-fs-rne, synth-fd-rne | 216 each | fadd fsub fmul fdiv fsqrt fmadd fmsub fnmsub fnmadd in RNE (by the rm field, frm set to another mode first, or by frm and `dyn`): result and flags |
+| synth-fs-rm, synth-fd-rm | 216 each | the same in RTZ, RDN, RUP and RMM |
+| synth-fs-cvt, synth-fd-cvt, synth-fd-cvt-2 | 240, 250, 66 | fcvt.{w,wu,l,lu}.{s,d} (Table 11.4's saturation, -0.5 to an unsigned, NaN and infinities) and fcvt.{s,d}.{w,wu,l,lu} in all five modes; fcvt.s.d in all five, fcvt.d.s |
+| synth-fs-misc, synth-fd-misc | 163, 139 | fmin fmax (-0 < +0, one NaN, two NaNs, sNaN), feq flt fle (quiet and signaling), fclass of every class, fsgnj[nx], fmv fneg fabs; S: fmv.w.x boxes, fmv.x.w sign-extends the low word, an unboxed operand is the canonical NaN (fadd.s, fsgnj.s, fclass.s, the compares, fcvt.d.s, fcvt.w.s), flw boxes, fsw stores the low word; D: fmv.d.x/fmv.x.d with payloads, fsd/fld, fadd.s of a double's register |
+
+The model is exact: integers in 64-bit two's complement; floating point as rationals of BigIntegers, rounded by `round-rat`
+under the five modes with RISC-V's rules (tininess after rounding: the value rounded to the format's precision with an unbounded
+exponent below 2^emin; UF only when tiny and inexact; the canonical NaN for every NaN result; overflow's result by the mode;
+the exact zero's sign, -0 under RDN; fma's invalid for inf*0 even with a quiet addend; minimumNumber/maximumNumber; the
+saturations). `fsqrt` takes the integer square root of the scaled significand with the remainder's sticky bit (at least fb + 8
+bits, so it rounds as the irrational root does). The host's double operations decide nothing.
+
+**The model's judges** (`audit`, run by the generator before it writes: a fault stops it): 85 hand-derived known answers (the
+fmul (1+2^-23) x max-subnormal case that rounds to the minimum normal with NX alone, where a before-rounding machine adds UF; the
+ties to even and away; overflow per mode; tiny exact results; Table 11.4's corners; fcvt.s.d's 2^-150 to 0 or the minimum
+subnormal with UF|NX; fmin/fmax's zeros and NaNs; the compares' NV); the M model against BigInteger arithmetic written again
+(4,000 pairs); each of the 1,606 audited FP cases against the host's IEEE result in RNE (+ - * / sqrt, D's fma, the conversions;
+S's fma excepted: double rounding) and, in every mode, against its bracket (the result is the mode's neighbour of the exact
+value, found by stepping the result's bits, and NX holds exactly when the two differ; fsqrt by squares). One fault was found and
+it was the known answer's (fmadd (1+u)^2-1 needs 25 bits).
+
+**The static proofs** (`test/asm/rv64i/synth_check.ae`): each program assembled by RV5's object assembler (`-triple=riscv64
+-mattr=+m,+a,+f,+d,+c`, no linker relaxation) and linked by RV6's linker; the executable's `.text` decoded by RV4's decoder, none
+undecodable, (1) the decoded sequence equal to the instructions RV3's encoder emits for the source (MCInst names, sizes, the bits
+no fixup sets: no branch was relaxed), (2) each decoded instruction printed with `-M no-aliases` and assembled again under
+`.option exact` to the same bytes, (3) synth-c's 36 compressed instructions present; the source read in `:full` and printed back
+byte for byte (repr/asm's `check-one`: ok). **All 19 programs hold** (3,518 to 19,460 bytes of `.text`; 97 s, 1.3 GiB).
+
+**The entry point** `test/asm/rv64i/synth.bash DIR [--record] [--no-build] [--run [--only NAME,...]]` (`bin/rv64i synth` is the
+main session's to wire): the programs written and their digests held to `test/asm/rv64i/synth-digests.edn` (`--record`), the
+model's audit, the static proofs, the controls; `--run` runs each program on rv64i in both routes, AOT (the proven executable's
+bytes decoded, `bin/rv64i run EXE`) and eval (the forms laid out by `bin/rv64i eval-build` and lowered, `bin/rv64i run --forms`),
+a failure reported with the case's description, a panic or an exit over 250 as no verdict.
+
+**The controls** (`test/asm/controls-rv64i-synth.txt`, each fails as it must): a wrong digest (synth-a's); an altered known answer
+(the model's audit faults); synth-jump's executable with one register field changed (the decode proof: `LUI 7924e4b7`, want
+`7924e5b7`); synth-jump's forms printed against synth-c's text (differ); with `--run`, synth-int-alu with case 5's expectation
+off by one, which rv64i ends with exit 5 on both routes.
+
+**On rv64i** (rv7-core 5cb572bfd with rv7-fp 9ded09ff8, 3 min 18 s): **the 10 integer, atomic, compressed and CSR programs pass on
+both routes (20 runs, 1,849 cases each route)**, and the control exits 5 on both. The 9 floating-point programs stop at their
+first FP instruction on both routes, rv64i's `fp.go` stubs (`rv64i.fpTodo: FAdd32 is rv7-fp's, not written yet`, likewise
+FAdd64, FCvtWS, FCvtWD, FCvtSD, FMin32, FMin64): rv7-fp's arithmetic has not reached rv64i on these branches yet; nothing of
+rv64i's integer side failed. (The FP runs: see the journal's entry of this date for any later run.)
+
+### Proposed (RV7, the synthetic programs)
+
+- **RVS58 The synthetic programs in the gate (RV9).** (a) all 19 programs, both routes, in the crop's essential step (about 2
+  minutes of runs after the 2-minute build and proofs, under 1.5 GiB) with the digests and controls; (b) the integer programs and
+  every fourth FP case essential, everything in the full tier. *Recommended: (a)*: the whole check is light.
+- **RVS59 The SC's failure code and the reservation set.** synth-a holds a failed SC's rd to 1 (the ISA's only defined failure
+  code) and requires an SC to another page to fail (a reservation set no larger than a page: a choice, the ISA allows larger).
+  (a) keep both as stated, rv64i's reservation being its LR's bytes; (b) hold rd to non-zero and drop the other-page case.
+  *Recommended: (a)*.
+- **RVS60 A second machine judge of the FP model.** The model's judges are its known answers, the host's RNE and the brackets;
+  the directed modes' flags rest on the model and the hand-derived answers alone. (a) as built; (b) with RV12's approval, the
+  programs' runs on qemu-riscv64/Spike recorded in the oracle tier. *Recommended: (a) now, (b) with RV12*.
+- **RVS61 The relaxation differential (§5.3).** (a) each program also assembled with `+relax` and linked with and without
+  relaxation (its `lla`s relaxable), the three executables' verdicts equal; (b) leave it to the torture packs. *Recommended: (a)*,
+  a small addition to `synth_check.ae`.

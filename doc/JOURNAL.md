@@ -36296,3 +36296,28 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
 - **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
+
+## 2026-12-07: RV7, rv64i's synthetic programs (branch rv7-synth)
+
+Built doc/asm/RISCV64-SURVEY.md §7.3's first bullet (the survey's "As built: RV7, the synthetic programs"), mirroring arm64's
+`test/asm/a64i/gen.ae`: `test/asm/rv64i/gen.ae` (seed 0x52563634) writes 19 RV64GC programs, 3,571 cases (I with the W forms,
+branches, jumps, loads and stores; M with division's edges; A in one thread, LR/SC's success and failure paths and every AMO;
+C, the forms the encoder compresses; Zicsr over fflags, frm and fcsr; F and D in RNE and every directed mode with the flags,
+the saturating conversions, fcvt.s.d/fcvt.d.s, fmin/fmax, compares, fclass, sign injection, NaN-boxing), each a self-checking
+program with no libc whose exit status is its verdict. The FP model is exact (BigInteger rationals; tininess after rounding;
+the canonical NaN), judged before every generation by 85 hand-derived answers, the host's IEEE results in RNE only, and a
+bracket of each result in every mode against the exact value; host doubles decide nothing. Alternatives considered: a64i's
+table-driven loops (a data row a case) were left for straight-line cases, which exercise `li`'s expansions and keep each case's
+text readable in the program; tininess before rounding (Arm's) rejected, RISC-V's ISA manual detecting it after.
+
+`test/asm/rv64i/synth_check.ae` proves each program with Arbace's tools alone: RV5's assembler (C on) and RV6's linker build it,
+RV4's decoder reads `.text` back to exactly the instructions RV3's encoder emitted and, printed and assembled under `.option
+exact`, to the same bytes; repr/asm's `:full` round trip holds. All 19 hold. `test/asm/rv64i/synth.bash DIR [--record]
+[--no-build] [--run]` is the entry point (digests in `test/asm/rv64i/synth-digests.edn`); its controls
+(`test/asm/controls-rv64i-synth.txt`: a wrong digest, an altered known answer, a changed register field, foreign forms, and a
+wrong expectation run on rv64i) all fail as they must.
+
+Merged `mac/rv7-core` (5cb572bfd) and `mac/rv7-fp` (9ded09ff8) and ran `--run`: the 10 non-FP programs pass on both routes
+(AOT, the bytes decoded; eval, `bin/rv64i run --forms`), the control exits 5 on both; the 9 FP programs stop at rv64i's `fp.go`
+stubs (`fpTodo`), rv7-fp's arithmetic not yet in rv64i. Proposals RVS58-RVS61 (the gate, the SC's failure code and reservation
+set, a second FP judge, the relaxation differential) wait for the user.
