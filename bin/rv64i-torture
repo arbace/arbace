@@ -58,6 +58,8 @@ producer_setup() {
   esac
   [ -x "$PRODUCER_BIN" ] || die "$PRODUCER_BIN is not here"
   PRODUCER_VERSION=$($PRODUCER_BIN --version | sed -n 1p)
+  # the work directory's and the corpus's paths out of the assembly (.file, line markers, .string): the packs are the same wherever made
+  PRODUCER_MAP="-ffile-prefix-map=$work=WORK"
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -136,6 +138,9 @@ member_rows() { # DIR: [PATH SHA-256 BYTES] a file, sorted by path (the manifest
 
 make_pack_files() { # NAME DIR COMPILE-LOG-TSV EXTRA: pack NAME from DIR, its manifest
   local name=$1 dir=$2 log=$3 extra=$4 out; out=$packs/$name
+  # the only change to the compilers' text: the work directory's and the corpus's names out of what -ffile-prefix-map leaves (gcc's
+  # line markers around an inline asm), so the packs are the same wherever they are made
+  find "$dir" -name '*.s' -type f | xargs -r grep -l -e "$work" ${tdir:+-e "$tdir"} 2>/dev/null | xargs -r sed -i "s|$work|WORK|g${tdir:+; s|$tdir|CORPUS|g}" || true
   mkdir -p "$packs"; det_tar "$dir" "$out.tar.xz"
   (cd "$packs" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
   {
@@ -159,9 +164,9 @@ make_musl() { # the producer's musl: musl's own Makefile, its compiler wrapped t
   local m cfg=$work/$PRODUCER/musl-cfg out=$work/$PRODUCER/musl-pack f
   m=$(musl_tree)
   rm -rf "$cfg" "$out"; mkdir -p "$cfg" "$out"
-  (cd "$cfg" && CC="$PRODUCER_BIN $PRODUCER_FLAGS" "$m/configure" --target=riscv64 --disable-shared > configure.log 2>&1) || die "musl configure failed ($cfg/configure.log)"
+  (cd "$cfg" && CC="$PRODUCER_BIN $PRODUCER_FLAGS $PRODUCER_MAP" "$m/configure" --target=riscv64 --disable-shared > configure.log 2>&1) || die "musl configure failed ($cfg/configure.log)"
   grep -q '^ARCH = riscv64' "$cfg/config.mak" && ! grep -q '^AOBJS' "$cfg/config.mak" || die "musl configured for something else ($cfg/config.mak)"
-  (cd "$cfg" && RV64I_CC="$PRODUCER_BIN $PRODUCER_FLAGS" make -j"$jobs" -k CC="$root/bin/lib/rv64i-torture/cc-wrap" AR=true RANLIB=true \
+  (cd "$cfg" && RV64I_CC="$PRODUCER_BIN $PRODUCER_FLAGS $PRODUCER_MAP" make -j"$jobs" -k CC="$root/bin/lib/rv64i-torture/cc-wrap" AR=true RANLIB=true \
       lib/libc.a lib/crt1.o > make.log 2>&1) || { grep -E 'error:|\*\*\*' "$cfg/make.log" | head >&2; die "musl make failed ($cfg/make.log)"; }
   (cd "$cfg/obj" && find src crt -name '*.s' | LC_ALL=C sort | while read -r f; do mkdir -p "$out/$(dirname "$f")"; cp "$f" "$out/$f"; done)
   # the musl sources of its own riscv64 assembly, by digest: a .s as it is, a .S through the preprocessor only
@@ -195,7 +200,7 @@ riscv/muldi3.S
 riscv/save.S
 riscv/restore.S"
   list=$(printf '%s\n' "$list" | grep -v '^muldi3\.c$' | LC_ALL=C sort -u)
-  cf="-std=c11 -O2 -fno-builtin -fomit-frame-pointer -fvisibility=hidden -w -nostdinc -isystem $PRODUCER_INC -isystem $sys/usr/include -I $b"
+  cf="$PRODUCER_MAP -std=c11 -O2 -fno-builtin -fomit-frame-pointer -fvisibility=hidden -w -nostdinc -isystem $PRODUCER_INC -isystem $sys/usr/include -I $b"
   n=0
   for u in $list; do
     mkdir -p "$out/$(dirname "$u")"
@@ -208,7 +213,7 @@ riscv/restore.S"
              { printf '%s\t%s\n' "${u%.S}" "$(head -1 "$work/$PRODUCER/rtlib.err" | cut -c1-200)" >> "$fail"; rm -f "$out/${u%.S}.s"; } ;;
     esac
   done
-  make_pack_files "$PRODUCER-rtlib" "$out" "$fail" ":rt {:pin :llvmorg-23.1.5 :path \"compiler-rt/lib/builtins\" :target \"riscv64\" :flags $(edn_str "$cf")}"
+  make_pack_files "$PRODUCER-rtlib" "$out" "$fail" ":rt {:pin :llvmorg-23.1.5 :path \"compiler-rt/lib/builtins\" :target \"riscv64\" :flags $(edn_str "${cf//$work/WORK}")}"
 }
 
 # one unit: SRC OUT.s LEVEL (O0|O2); OUT.s written, else OUT.err
@@ -218,7 +223,7 @@ compile_unit() {
   case $src in builtins/*) [ "$PRODUCER" = gcc16 ] && extra="$extra -fno-tree-loop-distribute-patterns -fno-tracer" ;; esac
   mkdir -p "$(dirname "$out")"
   # shellcheck disable=SC2086
-  if "$PRODUCER_BIN" $flags -std=gnu17 -w -nostdinc -isystem "$inc" -isystem "$sys/usr/include" -I "$(dirname "$tdir/$src")" \
+  if "$PRODUCER_BIN" $flags $PRODUCER_MAP -ffile-prefix-map="$tdir"=CORPUS -std=gnu17 -w -nostdinc -isystem "$inc" -isystem "$sys/usr/include" -I "$(dirname "$tdir/$src")" \
        -$lvl $extra -S -o "$out" "$tdir/$src" 2> "$out.err"; then rm -f "$out.err"; else rm -f "$out"; fi
 }
 
@@ -227,7 +232,7 @@ make_torture() { # LEVEL
   tdir=$(torture_dir); sys=$(sysroot)
   rm -rf "$out"; mkdir -p "$out"
   program_list "$tdir" > "$list"
-  export -f compile_unit; export PRODUCER PRODUCER_BIN PRODUCER_OLD tdir
+  export -f compile_unit; export PRODUCER PRODUCER_BIN PRODUCER_OLD PRODUCER_MAP tdir
   # every distinct unit once (builtins/lib/main.c is shared); the files of the pack are the units, named as the sources
   tr '\t ' '\n\n' < "$list" | awk 'NR > 0 && /\.c$/ && !seen[$0]++' | LC_ALL=C sort |
     xargs -P "$jobs" -I{} bash -c 'u={}; compile_unit "$u" "'"$out"'/${u%.c}.s" "'"$lvl"'" "'"$PRODUCER_FLAGS"'" "'"$PRODUCER_INC"'" "'"$sys"'"'
