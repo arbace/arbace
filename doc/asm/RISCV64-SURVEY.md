@@ -2349,9 +2349,9 @@ ours gives lld's seven errors, lld then two more for the namespace `undef` (an u
 
 **The probe** (`test/asm/obj-613/`, the oracle tier's, by hand like asm-follow's `test/asm/link-nonalloc/`): 18 probe files (the
 line table's six, the frame's three, F3's five, F4's one, L1's three) and RV9's `test/asm/lld-riscv64/ifunc-static.s`, assembled
-by the host's llvm-mc 23.1.7 and by Arbace under one to three `-mattr` sets each, the objects compared byte for byte (52 runs), and
+by the host's llvm-mc 23.1.7 and by Arbace under one to three `-mattr` sets each, the objects compared byte for byte (43 runs), and
 the F4 objects linked by ld.lld and by Arbace with and without `-m`, EI_OSABI compared (8): every one `same`. Its control: the same
-script on `7dd78c2e4` (`ARBACE_CHECKOUT`) differs at 41 of them (every F2, F3, F4 and F5 probe, L1's imac and attribute probes; the
+script on `7dd78c2e4` (`ARBACE_CHECKOUT`) differs at 41 of its 52 comparisons (with z9 on riscv32; every F2, F3, F4 and F5 probe, L1's imac and attribute probes; the
 three under `-relax` with no relaxable code the same, as they must be). L1's thresholds were probed further by hand: 7 option
 lines x 11 alignment positions, the R_RISCV_ALIGN decision equal to MC's in 77 of 77 (the review's MC 4 against ours 8 and 3
 against 1 gone); 11 of them (`.option arch, +zbb, -c`) differ in their mapping symbol alone (RVS96).

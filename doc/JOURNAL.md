@@ -36589,7 +36589,7 @@ ELFObjectWriter.cpp, RISCVELFStreamer.cpp, RISCVAsmParser.cpp, RISCVMCTargetDesc
 - Not fixed: L3-L6 (the shared linker, every arch's `.symtab`; RVS95); L2 (a) asm-follow's class.
 - Checks: riscv64 object-verdict whole 15,739 of 15,754 applicable, encode-check, relax-check, lld-check 951 of 951, `bin/rv64i check`,
   all holding with their controls failing; amd64's and arm64's object checks re-recorded unchanged. The oracle probe
-  `test/asm/obj-613/oracle.bash`: 60 comparisons `same`; on `7dd78c2e4` 41 differ (its control). L1 by hand: 77 of 77 R_RISCV_ALIGN
+  `test/asm/obj-613/oracle.bash`: 51 comparisons `same`, "obj-613: ok"; on `7dd78c2e4` 41 differ (its control). L1 by hand: 77 of 77 R_RISCV_ALIGN
   decisions equal to MC's.
 - Considered: building F2 behind an `:unsupported` refusal (the review's (b), not chosen by the user); the end label at the section's
   last byte (MC's TODO puts it at subsection 0's end; probe dl4/dl5 confirm MC's); applying the C rules once at the end (the old XLEN
