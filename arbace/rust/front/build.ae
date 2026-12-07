@@ -552,7 +552,7 @@
 (defn- r-of [e] (get *res* (:hir-id e)))
 (defn- ty-of [e] (or (:ty (r-of e)) (unsupported "an expression without a type" (:kind e))))
 
-(declare mirror-expr mirror-block mirror-block* lower-pattern)
+(declare mirror-expr mirror-block mirror-block* lower-pattern closure-callee-adjs)
 (def ^:dynamic *as-cast-src* nil)   ; RF13b: [hir-id span] of a cast's operand (apply_adjustment's is_from_as_cast)
 
 
@@ -903,7 +903,10 @@
                         tt [:tuple (mapv adj-ty (:args e))]
                         fty [:fndef (str k "::" m) [self-ty tt]]]
                     (mk e :call ty :fun {:k :zst-literal :ty fty :span (:span e) :tsi (:hir-id e)}
-                        :args [(mirror-expr f) {:k :tuple :ty tt :fields (mapv mirror-expr (:args e)) :span (:span e) :tsi (:hir-id e)}]
+                        :args [(if (= :closure (first (:fn-call (r-of e))))
+                                 (mirror-expr f (closure-callee-adjs f self-ty (get *closure-kinds* (second self-ty) :fn)))
+                                 (mirror-expr f))
+                               {:k :tuple :ty tt :fields (mapv mirror-expr (:args e)) :span (:span e) :tsi (:hir-id e)}]
                         :from-hir true :fn-span (:span e)))
                   (mk e :call ty :fun (mirror-expr f) :args (mapv mirror-expr (:args e)) :from-hir true :fn-span (:span e)))))
       :method (let [[def args] (or (:callee (r-of e)) (unsupported (str "a method call without its callee: " (:ident (:seg e)))))
@@ -1000,12 +1003,31 @@
 
 (defn- lint-attrs? [e] (some #(re-find #"^(allow|warn|deny|forbid|expect)\b" (str (:unparsed %))) (:attrs e)))
 
-(defn mirror-expr [e]
+(defn mirror-expr
+  ([e] (mirror-expr e (:adj (r-of e))))
+  ([e adjs]
   (binding [*lint-root* (if (lint-attrs? e) (:hir-id e) *lint-root*)]
     (let [x (mirror-unadjusted e)
-          x (reduce (partial apply-adjustment e) x (:adj (r-of e)))]
+          x (reduce (partial apply-adjustment e) x adjs)]
       {:k :scope :region [(:hir-id e) :node] :hir-id (:hir-id e) :value x :ty (:ty x) :span (:span e) :tsi (:hir-id e)
-       :lint *lint-root*})))
+       :lint *lint-root*}))))
+
+(defn- closure-callee-adjs
+  "queue 600e, 600e-86 (the host's review batch I, 1): a closure call's callee F's adjustments as the closure's kind KIND (build's
+  closure_analyze's, which names the callee: call, call_mut, call_once) needs: typeck's when they agree (its trailing autoref of
+  the closure type SELF-TY shared for Fn, mutable for FnMut, none for FnOnce), else that autoref made so, as rustc's deferred
+  call resolution adjusts the callee once the closure's kind is known: never `call_once(&closure)`"
+  [f self-ty kind]
+  (let [adjs (vec (:adj (r-of f)))
+        [k t] (peek adjs)
+        pt (when (vector? t) (nth t 3 nil))
+        own (and (= "Borrow" k) (= :ref (first t)) (vector? pt) (= :closure (first pt)) (= (second self-ty) (second pt)))
+        base (if own (pop adjs) adjs)
+        want (case kind :fn false :fn-mut true nil)]
+    (cond (and (nil? want) (not own)) adjs
+          (and (some? want) own (= want (boolean (nth t 2)))) adjs
+          (nil? want) base
+          :else (conj base ["Borrow" [:ref [:re-erased] want self-ty]]))))
 
 (defn mirror-block [b]
   (binding [*names* *names*] (mirror-block* b)))
@@ -3534,13 +3556,21 @@
             kind (or (:closure-kind (r-of cl)) kind)]
         (swap! *closure-info* assoc (:hir-id cl)
                {:kind kind :captures captures :fake-reads @fakes :upvars ups :upvar-names (mapv #(get-in modes [% 2]) ups)
-                :ty (:ty (r-of cl))})))))
+                :ty (:ty (r-of cl))})
+        ;; (queue 600e, 600e-86, the host's review batch I, 1: its upvars known from here on, to the closures analyzed after it, as
+        ;; rustc's InferBorrowKindVisitor has a nested or earlier closure's upvar tuple when a later one's ExprUseVisitor asks
+        ;; type_is_copy_modulo_regions: `let w3 = w` of a W<C> moves or copies by C's upvars, not by other-closure-upvars'
+        ;; second analysis of the root)
+        (let [t (:ty (r-of cl))]
+          (when (and (vector? t) (= :closure (first t)) (nil? (tc/coroutine-sig t)))
+            (set! *closure-tys* (assoc *closure-tys* (second t) (mapv :ty captures)))))))))
 
 (defn closure-analyze
   "closure_analyze over a typeck root's body (its HIR: the parameters and the body expression) with its results RES:
   {closure-hir-id {:kind :fn|:fn-mut|:fn-once :captures [{:var :name :base-ty :proj :cap :mut}] :fake-reads [[place cause]]}}"
   [params body res edition]
-  (binding [*res* res *edition* edition *upvars-mentioned* (atom {}) *closure-info* (atom {})]
+  ;; (queue 600e, 600e-86: *closure-tys* rebound here, each analyzed closure's upvars added to it, analyze-closure!)
+  (binding [*res* res *edition* edition *upvars-mentioned* (atom {}) *closure-info* (atom {}) *closure-tys* *closure-tys*]
     (let [var-tys (java.util.HashMap.) modes (java.util.HashMap.)
           f (fn [y] (when (and (= :binding (:kind y)) (:name y) (not= :expr (:node y)))
                       (let [r (r-of y)] (.put var-tys (binding-key y) (:ty r)) (.put modes (binding-key y) [(first (:mode r)) (second (:mode r)) (str (:name y)) (:span y)]))))]

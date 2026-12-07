@@ -823,10 +823,12 @@
                                     ;; destination's type, sizes equal (NonZero::new's `Option<NonZero<usize>>`: vec::IntoIter's
                                     ;; InPlaceIterable::MERGE_BY = NonZero::new(1), under in_place_collect's from_iter const)
                                     ("core::intrinsics::transmute_unchecked" "core::intrinsics::transmute")
+                                    ;; (600e-86, the host's review batch I, 7: refused when the destination's layout is unknown, CTFE's
+                                    ;; copy_op_allow_transmute requiring the sizes equal)
                                     (when (= 1 (count cargs))
                                       (let [v (operand (first cargs)) l (when layout-of (layout-or-nil (local-ty (loc-of dest))))]
-                                        (when (and (vector? (:bytes v)) (or (nil? l) (= (:size l) (count (:bytes v)))))
-                                          (cond-> (select-keys v [:bytes :align :relocs :init]) l (assoc :align (:align l))))))
+                                        (when (and (vector? (:bytes v)) l (= (:size l) (count (:bytes v))))
+                                          (assoc (select-keys v [:bytes :align :relocs :init]) :align (:align l)))))
                                     "core::intrinsics::ctpop"
                                     (when (= 1 (count cargs))
                                       (let [v (operand (first cargs))]
@@ -2127,7 +2129,10 @@
                      (cond-> m mono-ic? (assoc :mono-const true)))))
         :else (if m (with-meta y m) y)))
     (vector? x) (let [y (mapv #(reprint % args) x)] (if (meta x) (with-meta y (meta x)) y))
-    (map? x) (binding [*reprint-local-tys* (if (vector? (:local-tys x)) (:local-tys x) *reprint-local-tys*)]
+    ;; (600e-86, the host's review batch I, 7: a body entered, its locals' types, *reprint-callee* false within it: the callee
+    ;; constant's own body that inline-const evaluates, core-instance's, const-whole-body's, a promoted body)
+    (map? x) (binding [*reprint-local-tys* (if (vector? (:local-tys x)) (:local-tys x) *reprint-local-tys*)
+                       *reprint-callee* (if (contains? x :local-tys) false *reprint-callee*)]
                (into {} (for [[k v] x] [k (if (= k :local-tys) (mapv #(instance-normalize (c/subst % args)) v) (reprint v args))])))
     :else x))
 
@@ -2357,8 +2362,10 @@
                                 ;; (queue 600k: a generic constant at the concrete arguments the instance gave it)
                                 ;; (queue 600e, 600e-85: and a trait's associated constant resolved to its impl's, eval-assoc-const:
                                 ;; from_iter's `I::MERGE_BY`, Map's `I::MERGE_BY`, vec::IntoIter's `NonZero::new(1)`)
+                                ;; (queue 600e, 600e-86, the host's review batch I, 5: eval-assoc-const first, the impl's override
+                                ;; before the trait's default eval-local-const takes from (const-bodies) by the trait item's path)
                                 (and (string? d2) (concrete-args? as))
-                                (or (eval-local-const d2 #{} false as) (eval-assoc-const d2 as #{} false) (eval-const-whole d2 unit-variant lay as))))))))
+                                (or (eval-assoc-const d2 as #{} false) (eval-local-const d2 #{} false as) (eval-const-whole d2 unit-variant lay as))))))))
               lc (lc-in b)
               depth (atom 0)
               call (fn call [cd targs vals]
@@ -3529,6 +3536,20 @@
 (defn- hex-ints [h] (if (string? h) (mapv #(Integer/parseInt (apply str %) 16) (partition 2 h)) (vec h)))
 (defn- mask-ints [m] (cond (string? m) (mapv #(if (= \1 %) 1 0) m) (sequential? m) (mapv #(if (#{1 \1 true} %) 1 0) m) :else nil))
 
+(defn- whole-held-fns
+  "queue 600e, 600e-86 (the host's review batch I, 6): of PAIRS, [FUNCTION-ITEM SYMBOL] for each function the plan's trial reified
+  while evaluating a constant whole, the function items whose allocation the value TREE (whole-tree's) holds, `[:fn SYMBOL]`: what
+  rustc's collect_alloc reaches through the constant's GlobalAlloc::Function, not a pointer an intermediate step made and dropped"
+  [tree pairs]
+  (let [held (set (for [x (tree-seq coll? seq tree) :when (and (vector? x) (= :fn (first x)))] (second x)))]
+    (vec (distinct (for [[ft y] pairs :when (held y)] ft)))))
+
+(defn- whole-fn-items
+  "queue 600e, 600e-86: the function items the constants of BLOCKS evaluated whole hold (their :whole value's :fns, the trial's
+  whole-held-fns), for the plan's closure to follow as callees"
+  [blocks]
+  (distinct (for [blk blocks x (tree-seq coll? seq blk) :when (seq? x) ft (:fns (meta (:whole (meta x))))] ft)))
+
 (defn whole-tree
   "queue 600e (the host's review batch C, 1): the value ROOT ({:bytes :init :relocs [[OFF NAME] ..]}) as a tree,
   {:bytes [INT ..] :init [0|1 ..]-or-nil :relocs [[OFF NODE] ..]}, each relocation's target by TARGET (NAME -> an allocation map
@@ -4253,7 +4274,12 @@
                                                  :when (and ft (or (not= "core::ops::function::FnOnce::call_once" (second ft))
                                                                    (and *resolve-call* (some? (*resolve-call* (second ft) (nth ft 2))))))]
                                              ft)
-                          more (for [ft (concat (keep (comp call-of :term) reach) reified unsized-closures)
+                          ;; (queue 600e, 600e-86, the host's review batch I, 6: and each function a constant evaluated whole holds a
+                          ;; pointer to, the trial's :fns, as rustc's collector follows a constant's GlobalAlloc::Function
+                          ;; (collect_alloc): in_place_collect's from_iter `fun`, from_iter_in_place::<I, T> or SpecFromIterNested's
+                          ;; from_iter, entered though no call reaches it)
+                          whole-fns (whole-fn-items reach)
+                          more (for [ft (concat (keep (comp call-of :term) reach) reified unsized-closures whole-fns)
                                      :let [[_ cd0 cargs0] ft
                                            ;; queue n-rust-dyn: a trait method's call (its arguments concrete at the instance) by
                                            ;; the impl's method it resolves to, as the collector reaches it (queue 474: also when the
@@ -4622,15 +4648,20 @@
                                                                  (get @memo [d (vec as)])
                                                                  ;; (queue 600e, the host's review batch C, 1: the value kept as a tree, its nested allocations
                                                                  ;; each named apart and recorded, pack-compare comparing it with the record's: whole-tree)
-                                                                 (let [store (atom {}) k (atom 0)
+                                                                 (let [store (atom {}) k (atom 0) fns (atom [])
                                                                        nm! (fn [pre v] (let [a (str pre (swap! k inc))] (swap! store assoc a v) a))
                                                                        v (try (binding [*data-alloc* (fn [m] (nm! "allocW" m)) *fn-alloc* (fn [sym] (nm! "allocF" {:kind :fn :symbol sym}))
                                                                                         ;; (queue 600e, 600e-85: a reified function's symbol, as the run's)
-                                                                                        *fn-ptr-symbol* (fn [ft] (mono/fn-ptr-symbol n ft))]
+                                                                                        ;; (600e-86: each [function item, symbol] kept, for the plan's closure)
+                                                                                        *fn-ptr-symbol* (fn [ft] (let [y (mono/fn-ptr-symbol n ft)] (when y (swap! fns conj [ft y])) y))]
                                                                                 (eval-const-whole d (fn [tyf vidx fields] (variant-bytes (mono/type-layout-form n tyf) vidx fields))
                                                                                                   (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t))) as))
                                                                               (catch Throwable _ nil))
-                                                                       ok (when v (whole-tree v @store))]
+                                                                       ok (when v (whole-tree v @store))
+                                                                       ;; (queue 600e, 600e-86, the host's review batch I, 6: the function items whose allocations the
+                                                                       ;; value holds, `[:fn SYMBOL]` in its tree, in its metadata :fns: the plan's closure follows them,
+                                                                       ;; as rustc's collect_alloc does GlobalAlloc::Function's instance)
+                                                                       ok (when ok (vary-meta ok assoc :fns (whole-held-fns ok @fns)))]
                                                                    (swap! memo assoc [d (vec as)] ok)
                                                                    ok))))
                                          *drop-needs?* (fn [t] (mono/needs-drop n t))

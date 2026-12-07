@@ -30245,3 +30245,99 @@ closure inside it, if it has one. Not touched: the call and method cases' autore
 
 Exports and logs: `.tmp/q600k/lu-s33/native-{std,rustc_demangle}-items.edn`, `.tmp/q600k/x-{std,rustc_demangle}-s33b.log`;
 diffs by `.tmp/q600k/py/bodydiff.py`.
+
+## 2026-12-07 — Rust C2: one answer for a closure's Copy, and the host's review batch I's findings 5-7 (queue 600e, 600e-86, VM)
+
+The host's review batch I (.tmp/q600/batch-I.md, findings 1, 5, 6 and 7) found a regression in 600e-85 (2660acd8d). This entry
+fixes it on 600-s33's premerge 11827907b.
+
+**Finding 1: a closure's Copy had three answers.** 600e-85 bound tc/*closure-copy* only around build's copy?. Three places then
+judged a closure's Copy differently:
+- (a) typeck's closure-kinds! (its closure-uses and the kind's autoref of a closure call) asked copy-ty? without the hook. There a
+  closure is always Copy inside an ADT (holds?'s builtin arm), so `W<C>: Copy` held through `#[derive(Copy)]`'s `F: Copy`.
+- (b) build's capture analysis (consume-or-copy!) asked copy? with the hook while *closure-tys* held only the finished analyses
+  of earlier bodies. A sibling closure of the same root came from other-closure-upvars, a second analysis of the root matched by
+  the closure's declaration span; batch H's parenthesized shape (`let c = ( move || n );`) was not found at all.
+- (c) build's operand lowering asked copy? with the finished analysis.
+
+The mix gave ill-typed MIR. rvi1's a3 (`let g = || { let w3 = w; (w3.0)() }; g()`, W<C> not Copy because C owns a String) got
+`_6 = &_5; call_once(move _6, ..)`: (b) made g FnOnce, (a) kept typeck's Fn autoref. a7 (W<C> Copy, C in parentheses) was equal
+at 0041e5bdb and regressed.
+
+The fix, in three parts:
+- build's closure-analyze rebinds *closure-tys*, and analyze-closure! adds each analyzed closure's upvar types to it. Nested and
+  earlier closures are analyzed first (children before the closure, statements in order), so a later closure's consume-or-copy!
+  knows a sibling's upvars, as rustc's InferBorrowKindVisitor has them when ExprUseVisitor asks type_is_copy_modulo_regions.
+  other-closure-upvars is no longer reached for the root's own closures; it stays for another root's closure revealed through an
+  opaque type.
+- typeck's closure-kinds! binds *closure-copy* to a judgment over typeck's own closures. A move closure is Copy when the types of
+  the upvars it uses are Copy. Another closure is Copy when every use is a shared borrow. A closure of another body, or a text two
+  closures share, keeps typeck's old assumption, Copy. copy-ty? of a closure itself asks the same hook (unbound: not Copy, as
+  before). So the kind typeck gives the call's autoref is judged by the same rule as build's copy?.
+- build's lowering of a closure call takes the callee's autoref from build's kind, the one that names the callee (call, call_mut,
+  call_once): closure-callee-adjs keeps typeck's adjustments when they agree, else drops or adds the trailing autoref. This is
+  rustc's deferred call resolution, which adjusts the callee once the closure's kind is known. Where typeck's approximation and
+  build's analysis still disagree, the MIR is now well typed: no `call_once(&closure)`.
+
+This corrects 600e-85's entry, which rejected binding *closure-copy* in typeck because the upvars are unknown during inference.
+closure-kinds! runs after inference, so it can bind it there. The judgment is by variable (closure-uses), not by precise capture
+path, so a move closure capturing one Copy field of a non-Copy struct is judged not Copy in typeck. Build's analysis is precise,
+and the lowering's autoref follows it.
+
+**Finding 5.** eval-const-whole's generic branch tried eval-local-const before eval-assoc-const, so an impl's override of a trait
+default evaluated as the default. eval-assoc-const now comes first.
+
+**Finding 6.** The plan's closure did not follow a function named by a `:whole` constant's allocation (rustc's collect_alloc,
+GlobalAlloc::Function). The trial records each [function item, symbol] its *fn-ptr-symbol* reifies and keeps, in the value's
+metadata :fns, those whose symbol the value's tree holds as `[:fn SYMBOL]` (whole-held-fns). The plan's closure adds the reached
+blocks' :fns to `more` (whole-fn-items), so in_place_collect's `fun` target is entered even when no call reaches it.
+
+**Finding 7.** transmute_unchecked in eval-promoted is refused when the destination's layout is unknown (CTFE's
+copy_op_allow_transmute needs equal sizes). reprint binds *reprint-callee* false on entering a body (a map with :local-tys): the
+callee constant's own body, core-instance's, const-whole-body's and a promoted body.
+
+One targeted build probe through .tmp/600-probe-gate.sh (4500MiB, GOMAXPROCS 2; .tmp/q600e/p86/): rvi1.rs rebuilt from the
+review's snippets (a1, a3, a4 with a sibling closure, a6, a7), our built MIR (build-check's BUILD_DUMP, the records' std data)
+against the VM's rustc 1.100.1's `-Zdump-mir=built` with build-oracles' flags (no pinned helper here), file paths, trimmed std
+paths and DefId text normalized. All 14 bodies are equal, the derived clone included:
+- a3: `_6 = move _5; <{closure} as FnOnce<()>>::call_once(move _6, move _7)`, as rustc; a3::{closure#1} takes the closure by value.
+- a7: g captures `&W<C>` (`let mut _6: &W<{closure}>; _6 = &_3;`) and is called by `<{closure} as Fn<()>>::call`, as rustc.
+- The controls a1 and a6 keep `move` of W<C> and Option<C> (600e-85's fix), and a4's sibling closure is equal.
+The only lines that differ are `FakeRead(ForLet(Some(DefId(..))))`'s DefId text, build-check's "but for the crate hash" class.
+
+pack_compare_test: eleven new cases, 362 ok (351 at the base).
+- closure-callee-adjs: a3's shape (typeck's Fn autoref, build's FnOnce: none); FnMut made mutable; Fn added to an unadjusted
+  callee. Control: agreeing kinds keep typeck's adjustments.
+- typeck's copy-ty? of a closure under *closure-copy* (no, yes), and not Copy unbound.
+- eval-const-whole: the impl's override (2), not the default (1); control: no impl value gives the default.
+- whole-held-fns keeps only the function the value's tree holds; whole-fn-items names it to the plan; controls: a whole constant
+  holding no function, and a constant not whole, give nothing.
+- A body entered under a callee: its fn-pointer value sees no callee and carries :inline-def and :inline-args.
+- transmute_unchecked: an unknown layout refuses it; control: a known layout of the same size takes it.
+
+Run-side or export: finding 1 touches the front (typeck.ae, build.ae), so it changes exported library bodies wherever a closure's
+kind or captures depended on a closure's Copy (next export); findings 5-7 are run-side (build_run.ae: CTFE and the plan).
+
+Alternatives considered:
+- Take typeck's autoref from build's analysis alone (no typeck change). Build runs after typeck, and typeck's adjustment also
+  feeds build's capture analysis of an enclosing closure that calls the closure; the typeck judgment keeps those in step in the
+  common case, and the lowering's rule keeps the call itself well typed in every case.
+- Keep other-closure-upvars for siblings. It is a second analysis per text and cannot find a parenthesized closure.
+
+## 2026-12-07 — Rust C2: 600e-86 merged onto slice 33's premerge with 600k-s33 (queue 600e, VM)
+
+600e-86 (8a120b30d) merged onto origin/600-s33 266fdafc5, the premerge that holds 600k-s33 (60c43a9f7). 600k rewrote typeck's
+closure-uses by scope: a `let` shadows from the next statement on, match arms, `if let` and nested closures' parameters
+within their scopes. Its place-mode makes a place a Borrow adjustment borrows a borrow (a `&mut` or `*mut` Borrow a mutable
+one) before the Copy test, and loop bodies and let-else's `else` are walked. closure-kinds!'s `own` is the parameters' names
+alone. Both sides changed closure-kinds!. The resolution keeps 600e-86's structure (each closure's uses by index, the Copy
+judgment, the kinds computed under *closure-copy*) with 600k's `own (pat-names (:params node))`. closure-uses runs inside
+that binding, so both places where 600j's note says typeck asks Copy in closure kinding see the hook: place-mode's
+`copy-ty?` and closure-kinds!' FnOnce test. copy-ty? of a bare closure asks the hook; an ADT's derived `F: Copy` reaches it
+through holds?'s arm. The non-move rule, "every use a shared borrow", now reads 600k's scoped uses with its Borrow rule.
+The journal's conflict keeps both sides, 266fdafc5's entries first.
+
+Checks on the merged tree (its code byte for byte the trial merge's, .tmp/q600e/p86/resolve.py and journal-union.py):
+pack-compare-test passed, 392 ok (266fdafc5's 381 plus 600e-86's 11). The rvi1 probe again through the v2 gate
+(.tmp/q600e/p86/probe2.log, cmp2/): all 14 bodies equal to rustc 1.100.1's built MIR but for DefId text, as on 8a120b30d (a3's
+`_6 = move _5; call_once(move _6, ..)`, a7's `_6 = &_3` and `Fn::call`, a1 and a6 moving W<C> and Option<C>, a4 equal).
