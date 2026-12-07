@@ -36985,6 +36985,43 @@ echo order, a fatal line). rv32p-valid:376 `:na` (RVS123 (a)). encode record, te
 re-recorded by their scripts; decode, relax, lld, rv64i and object checks unchanged. asm-riscv64: read 18,626 / 0 / 0, completeness
 98.91% (meant 99.63%).
 
+## 2026-12-07: RVS126-RVS129 decided; RVS127, case ids in amd64's and arm64's print records; RVS128, print-check in the `:full` tier (branch rv100-print, from mac/asm-rv-1207 e7c185e51)
+
+The user decided all four of RV9+'s proposals as recommended (relayed by the coordinator, 2026-12-07):
+- RVS126 (a): the print level stays counted, as built;
+- RVS127: add case ids to amd64's and arm64's print records;
+- RVS128: print-check becomes a step of the gate's `:full` tier;
+- RVS129 (a): the encoder fills stay on the RISC-V line.
+
+RVS127, amd64:
+- `arbace.asm.amd64.check` now writes each print level's unmet cases by class, `:unmet {CLASS [LINE ...]}`, under `:text` and
+  `:cross`. LINE is the CHECK line for `:text` and the statement's line for `:cross`, named once per case.
+- `test/asm/encode_judge.ae` (`newly-unmet`) now fails a run that leaves unmet a line the record met. This applies to a record
+  that names its cases, or one that met all of them.
+- Re-recorded by `bin/repr-asm encode-check --record`: 29 files gained 723 ids, the sum of the cross classes, and no count moved.
+  A tampered record (one id removed) made the judge fail as it must.
+
+RVS127, arm64:
+- Its record already listed every non-pass by id and level (`:non-pass [[FILE:LINE LEVEL REASON] ...]`), and the `:asm-arm64`
+  reader judges them by id. The proposal's premise was wrong there, and the format needed no change.
+- Its print level is 12,227 of 12,227. `bin/repr-asm --arch arm64 encode-check --record` rewrote the record unchanged.
+- Alternative considered: duplicating the ids per file in `:files`. Not done: it would only repeat `:non-pass`.
+
+RVS128:
+- `asm-riscv64-print` (`bin/repr-asm --arch riscv64 print-check`) joins the chain `asm-riscv64-full` in the `:full` tier:
+  on stage 0, `:mem-gib 3` (measured by hand: 4 min 57 s, 1.8 GiB peak), the asm inputs, the corpora's pin, and
+  `:never-loads [arbace.j2g]`.
+- Its controls are `test/asm/controls-print-riscv64.txt`.
+- It is written in `test/gate/crops/asm.edn` and at the same place in `test/gate/steps.edn`, as RV9 spliced the riscv64 steps.
+
+Proof:
+- `gate.crops check` reports 0 problems, and `test/gate/crops-test.bash` is ok;
+- `bin/gate --full --plan`, the plan only, plans it as never passed; `bin/gate` itself was not run;
+- `bin/reap` reports 60/60 and 0 problems, and `--record` leaves the matrix unchanged;
+- `bin/crops-score --judge --strict` reports 0 problems, with the scores unchanged.
+
+Survey: doc/asm/RISCV64-SURVEY.md, "Decided (the user, 2026-12-07)" and "As built: RVS127 and RVS128".
+
 ## 2026-12-07: RV9+, the torture's own flags, Arbace's own __clrsb, the `fp` symbol, the executable stack and the keyed n/a classes (branch rv100-torture, from mac/asm-rv-1207 daefce80e)
 
 This entry carries out the user's decisions RVS100 (a), RVS104-RVS106 (a), RVS108 (b) and RVS109; the details are in
