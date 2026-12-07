@@ -36453,3 +36453,26 @@ df0101ed3; rv7-fp's and rv7-emu's branches merged in as they pushed (mac/rv7-emu
   port of RISCVMatInt and the CompressPats); a hand-written decoder (a64i's way; the brief and §6.1 ask for the generated one, and
   the generated one meets RV4's on every word); linker relaxation in the builds (RVS48 (b), at RV9). Proposals RVS46-RVS49,
   nothing decided here. Keys: `go/arbace/rv64i` in `arbace_crop_paths` (RVS20 (a)); gate-key-crops-test passes.
+
+## 2026-12-07: RV8, Go on rv64i (branch rv8-go, from mac/asm-rv-1207 df0101ed3; RISC-V burst, proposals RVS66-RVS69)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV8, the preparation"; a64i's goroot-check and go-check --tools, AR19-AR24, the model):
+- **The corpus for linux/riscv64**: goi's 1,179 run/rundir/buildrundir/runindir programs built by TamaGo's go (`/root/tamago-go`, CGO off,
+  rva20u64) as the test driver builds them (`test/asm/rv64i-goroot/one.bash`): 1,174 built, 5 excluded by `//go:build amd64`; 1.5 GB in
+  `.tmp/`, out of git; deterministic (cold second Go cache and a copy of the checkout at another path gave the same 1,174 digests after
+  `-trimpath` on the runindir builds), pinned in `test/asm/rv64i-goroot/built.sha256` (`--build-only --record|--verify`).
+- **References** (RVS66 (a)): there is no riscv64 CPU, so rv64i's run is held to the test's own standard (status 0, the `.out` or no
+  output), else to gc's amd64 run of the same program on this host; arch-dependent outputs would be classed by reason in `known.edn`.
+  Considered: QEMU user mode (not allowed, RV12), goi's amd64 run alone (no per-program check of the build). The runner's plumbing tested
+  with no rv64i by building for amd64 and a plain runner (1,172 of 1,179 pass natively), and with a faulty runner (status 7: fails).
+- **Go's tools**: gofmt, vet, compile, asm, link, pack built for riscv64 (digests pinned in `want/tools.sha256`), the wants the same tools
+  built for amd64 run natively with `GOOS=linux GOARCH=riscv64` (the compiler, assembler and linker pick the target at run time), 42 runs;
+  `test/asm/rv64i-go/{compile,gofmt,vet}`, the programs maps, nilderef, osroot, selectpanic and a riscv64 `smc`; controls.
+- **Runners**: `bin/lib/rv64i/{go-check,goroot-check,env}.bash` (in `arbace_crop_paths`), dispatched from `bin/rv64i`; merged `mac/rv7-emu`
+  (its Go programs, kept; its `go-check` line replaced) and `mac/rv7-core` (bin/rv64i by union).
+- **First runs, once rv64i ran Go** (rv7-core 5cb572bfd + rv7-emu 129fd6b42 merged): goroot-check whole: 1,144 pass, 5 not-riscv64, 19
+  one-process (a64i's same 19), 11 speed (over or within a third of the 120 s CPU budget), none failing, recorded, held on a second whole
+  run; go-check programs 10 of 10; `--tools` 42 of 42 byte for byte the amd64 runs. No arch-dependent row and no rv64i fault found.
+- Left: the gate steps (RVS69), the budget (RVS67), the oracle-tier riscv64 confirmation (RVS66 (b), RV12). Open proposals RVS66-RVS69
+  in the survey. Scratch: `.tmp/rv64i/` of the worktree (built programs 1.5 GB: delete with `rm -rf .tmp/rv64i/goroot/built`, rebuilt in
+  23 s by `bin/rv64i goroot-check --build-only`).

@@ -46,6 +46,7 @@ arbace/repr/cpp/ncheck.ae arbace/repr/cpp/tcheck.ae arbace/repr/llvm/mutate.ae a
 arbace/repr/ocaml.ae arbace/repr/ocaml/print.ae arbace/repr/haskell.ae arbace/repr/rust/x.ae
 go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/rv64i.ae go/arbace/rv64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
 arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x
+bin/lib/rv64i/x bin/lib/rv64i/go-check.bash
 arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/repr/asm/riscv64/goasm.ae
 arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae
 asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae
