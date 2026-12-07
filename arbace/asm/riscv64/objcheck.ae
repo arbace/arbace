@@ -596,6 +596,12 @@
          (if-let [c (or (:obj/unsupported (ex-data e)) (:asm/refused (ex-data e)))] {:unsupported c :what (.getMessage e)} {:unsupported :crash :what (str e)}))
        (catch Throwable e {:unsupported :crash :what (str e)})))
 
+(defn requires-asserts?
+  "Whether the test states lit's `REQUIRES: asserts` (a build with assertions: UNSUPPORTED on a release llvm-mc, the pinned
+  23.1.5's)."
+  [^String src]
+  (boolean (re-find #"(?m)^\s*(?:#|//|;)\s*REQUIRES:.*\basserts\b" src)))
+
 (defn file-row
   "A test's row: {:stated N :met N :by {CLASS N}} over its object runs' CHECK lines (a line several runs state a case each)."
   [^String path]
@@ -619,7 +625,10 @@
                 (mapv (fn [[l rr]] [l (cond (= rr :pass) :pass
                                             (and t (re-find #"apple|macho|darwin" t)) :mach-o
                                             (and vendor (unmet? rr)) :vendor
-                                            (and (unmet? rr) (re-find #"-debug-only=mc-dump" (:mc run))) :mc-dump
+                                            ;; (RVS104 (a), R2, the user 2026-12-07: keyed on the test's own exclusion,
+                                            ;; `REQUIRES: asserts`, which makes lit mark it UNSUPPORTED on the pinned release
+                                            ;; llvm-mc: without it the lines are the run's to meet)
+                                            (and (unmet? rr) (re-find #"-debug-only=mc-dump" (:mc run)) (requires-asserts? src)) :mc-dump
                                             (and (unmet? rr) (re-find #"--symbolize-operands" (str (:viewer run)))) :view-symbolize-operands
                                             (and (unmet? rr) t (re-find #"be$|be-" t)) :big-endian
                                             :else rr)])
@@ -739,6 +748,21 @@
           (every? #(= :pass (second %)) (filter #(#{:pass :fail} (second %)) res)) (if (some #(= :fail (second %)) res) "differs" "same")
           :else "differs")))
 
+(defn control-na-asserts
+  "RVS104 (a)'s negative control: the subject test with its `REQUIRES: asserts` line taken out, judged again: its unmet lines
+  must not be :mc-dump (`differs`, as it must), `same` when the rule still takes one, `left` when it states no such line."
+  [^String subj]
+  (let [src (asm/latin1 subj)]
+    (if-not (requires-asserts? src)
+      "left"
+      (let [tmp (java.io.File/createTempFile "rv-na-asserts" ".s")]
+        (spit tmp (str/join "\n" (remove #(re-find #"REQUIRES:.*\basserts\b" %) (str/split-lines src))))
+        (let [row (file-row (.getPath tmp))]
+          (.delete tmp)
+          (cond (pos? (long (get-in row [:by :mc-dump] 0))) "same"
+                (some failing (keys (:by row))) "differs"
+                :else "same"))))))
+
 (declare rv3-object-check)
 
 (defn -main [verb & args]
@@ -746,6 +770,7 @@
     "check" (apply check args)
     "judge" (when (seq (apply judge args)) (shutdown-agents) (System/exit 1))
     "control" (println (apply control args))
+    "control-na-asserts" (println (control-na-asserts (first args)))
     "row" (prn (file-row (first args)))
     "lines" (lines (first args))
     "show" (apply show args)
