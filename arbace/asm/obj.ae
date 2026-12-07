@@ -107,7 +107,10 @@
    :inst (volatile! []) :parsed (volatile! false)
    :dwarf-files (java.util.TreeMap.) :dwarf-dirs (java.util.ArrayList.) :loc-seen (volatile! false)
    :dwarf-loc (volatile! {:file 0 :line 0 :col 0 :flags 1 :isa 0 :disc 0})
-   :line-secs (java.util.LinkedHashMap.)})
+   :line-secs (java.util.LinkedHashMap.)
+   ;; 613's F4: MCELFObjectWriter's SeenGnuAbi (markGnuAbi: a `.type` @gnu_indirect_function, a switch to a SHF_GNU_RETAIN
+   ;; section), the header's EI_OSABI ELFOSABI_GNU (3)
+   :gnu-abi (volatile! false)})
 
 (defn report!
   "An error at POS ([START END] of its item in the file, or [START END TEXT NOTES] of an item of an expansion: offsets in its
@@ -280,6 +283,8 @@
     (when (and (:min-inst-align *arch*) (pos? (bit-and (long (:flags @sec)) elf/SHF_EXECINSTR)))
       (ensure-align! sec (:min-inst-align *arch*)))
     (switch! ctx sec *subsection*)
+    ;; (MCELFStreamer::changeSection: a SHF_GNU_RETAIN section marks the GNU ABI, 613's F4)
+    (when (pos? (bit-and (long (:flags @sec)) 0x200000)) (vreset! (:gnu-abi ctx) true))
     sec))
 
 (defn sec-sym-name [^long i] (str "\u0000section:" (inc i)))
@@ -987,7 +992,10 @@
       ("hidden" "protected" "internal")
       (doseq [s args] (register! ctx (sym-name s)) (swap! (symbol! ctx (sym-name s)) assoc :vis ({"hidden" 2 "protected" 3 "internal" 1} h)))
       "type" (let [[s t] args n (sym-name s)]
-               (register! ctx n) (swap! (symbol! ctx n) update :type #(combine-type % (type-of t))))
+               (let [ty (type-of t)]
+                 ;; (MCELFStreamer::emitSymbolAttribute's MCSA_ELF_TypeIndFunction: markGnuAbi, 613's F4)
+                 (when (= 10 (long ty)) (vreset! (:gnu-abi ctx) true))
+                 (register! ctx n) (swap! (symbol! ctx n) update :type #(combine-type % ty))))
       "size" (let [[s e] args] (swap! (symbol! ctx (sym-name s)) assoc :size-expr (resolve-expr ctx e)))
       ("byte") (doseq [e args] (emit-value! ctx e 1))
       ("short" "value" "2byte" "word" "hword") (doseq [e args] (emit-value! ctx e 2))
@@ -1784,7 +1792,7 @@
                              :size (or size 0)})))]
           ;; a group's signature symbol keyed for the group's sh_info
           {:relax-steps @(:relax-steps ctx)
-           :bytes (elf/write-object {:machine (:machine *arch*) :osabi 0 :sections sec-out
+           :bytes (elf/write-object {:machine (:machine *arch*) :osabi (if @(:gnu-abi ctx) 3 0) :sections sec-out
                                      ;; RV5: the header's e_flags (RISC-V's RVC, float ABI, RVE, TSO)
                                      :eflags (if-let [f (:eflags *arch*)] (f ctx) 0)
                                      ;; an arch's ELF32 with REL relocations (i386's; x86-objs, AXS101)
