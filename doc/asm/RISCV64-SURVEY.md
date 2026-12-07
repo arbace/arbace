@@ -1547,3 +1547,130 @@ out. rv64i's steps (RV7, RV8) are their line's to add.
 - **RVS73 The object mechanisms left (`:cfi-relax` 14, `:subsection` 11, `:unsupported-directive` 8).** (a) built at RV9 in the
   shared object assembler (relaxDwarfCFA's pairs, numbered subsections, relaxPrefAlign), amd64's and arm64's object checks rerun; (b)
   left deferred. *Recommended: (a)*: the three are the standard ISA's assembler, about a day.
+
+## As built: RV7, the Linux layer (2026-12-07; branch `rv7-emu`, from mac/asm-rv-1207 df0101ed3)
+
+rv64i's Linux layer (§6.2, RVS11 (a)): what a static linux/riscv64 executable asks of Linux, as emu and a64i answer it for arm64
+(`go/arbace/emu/arm64.ae`, `go/arbace/a64i/{signal,thread}.ae`). No riscv64 Linux exists here and the kernel's source is never
+read: each fact below cites a pinned permissive source, musl 1.2.6's tree (`test/asm/corpora.edn`'s `:musl-1.2.6`, the tarball C's
+sysroot uses, `.tmp/c1/musl/musl-1.2.6.tar.gz`, sha256 `d585fd3b...`) or TamaGo's go1.27.1 GOROOT (`/root/tamago-go`, read only);
+what neither states is written as Arbace's choice.
+
+### What was built
+
+| file | what |
+|---|---|
+| `go/arbace/emu/riscv64.ae` | `EM_RISCV` (243, Go's `debug/elf/elf.go:384`; `LoadELF` takes it, `emu/elf.ae`); the layout constants; `NewKernelRV64`; `RV64Aux`, `StackRV64`; `SyscallRV64` with riscv64's own calls (`rv64Only`); `RV64HWProbe`, `RV64HWProbeValue`; `RV64FlushIcache`. emu's `SyscallByName` (`emu/arm64.ae`) answers the two riscv64 calls that have no x86-64 number |
+| `go/arbace/rv64i/signal.ae` | the frame's constants, `deliver`, `deliverPending`, `signalled`, `trampoline` (its two instructions also as forms in eval), `sigreturn`, the injected faults `RV64I_LINUX_INJECT` (`injLinux`: `nodeliver`, `notls`) |
+| `go/arbace/rv64i/thread.ae` | `proc`, `sigaction`, `sigprocmask`, `sigaltstack`, `kill`, `clone`, `threadExit`, `thread`, `run` (the quantum, clearing the reservation), `ended`, the poller (epoll, eventfd). The dispatch (`ecall`, `sysCall`), `statGeneric`, `Run` and `RunToSys` are the core's `cpu.ae` (rv7-core), the CPU's fields too |
+| `test/asm/rv64i/linux-signal.s`, `linux-clone.s` | two self-checking programs with no libc (7 and 3 steps): the frame, delivery, rt_sigreturn, a fault's handler, SA_ONSTACK, the mask, the D state; clone with CLONE_SETTLS, CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID and the futex wait. In rv64i check's set (eval and AOT equal, their record in `known.edn`) and run again by `linux_programs.bash` with the injected faults |
+| `bin/rv64i linux-check`, `go-check` | the two verbs (above and below) |
+| `test/asm/rv64i/linux_check.ae` | the data check: every number of the layer recomputed from the sources (below) |
+| `test/asm/controls-rv64i-linux.txt` | its six negative controls |
+| `test/asm/rv64i-go/{hello,goroutines,preempt,ossignal,timers}/` | the Go programs (a64i's, `test/asm/a64i-go/`), `want.txt` each |
+| `test/asm/rv64i-go/check.bash` | the go-check: build for linux/riscv64 by TamaGo's go, run on rv64i, judge by `want.txt`; `--record` |
+| `test/asm/controls-rv64i-go.txt` | its four negative controls |
+
+### The facts and their sources
+
+- **System calls.** The generic table's, arm64's: musl's `arch/riscv64/bits/syscall.h.in` against `arch/aarch64/bits/syscall.h.in`
+  differ by `renameat` (38, aarch64's alone) and riscv64's `__NR_sysriscv` (= `__NR_arch_specific_syscall`, 244; lines 328-330):
+  `riscv_hwprobe` (+ 14 = 258) and `riscv_flush_icache` (+ 15 = 259). `SyscallRV64` takes riscv64's own first (`rv64Only`:
+  `riscv_hwprobe`, `riscv_flush_icache`, which the machine answers itself, and `renameat2` 276, crt's 316, since Go's
+  `syscall_linux_riscv64.go:42-43` renames by it), refuses 38, else arm64's table (`SyscallA64`). `renameat2` is riscv64's alone
+  in the table: arm64's calls stay as they were (RVS54).
+- **ecall.** a7 the number, a0-a5 the arguments, a0 the result (musl's `arch/riscv64/syscall_arch.h:4-71`).
+- **The open flags.** asm-generic's (`arch/generic/bits/fcntl.h`), which riscv64 and x86-64 both take (neither has a
+  `bits/fcntl.h` of its own), so crt's flags need no mapping (arm64's `moveOpenFlags` is not wanted); Go's
+  `syscall/zerrors_linux_riscv64.go` and `zerrors_linux_amd64.go` agree on every O_ constant both name.
+- **struct stat.** The generic 128-byte one: musl's `arch/riscv64/kstat.h` is `arch/aarch64/kstat.h` byte for byte, so
+  `statRV64` is a64i's `statA64`.
+- **The auxiliary vector.** `AT_HWCAP` the letters I, M, A, F, D, C as bit `'x' - 'a'` (0x112d; x/sys's
+  `src/vendor/golang.org/x/sys/cpu/cpu_linux_riscv64.go:89`, `hwcap_RISCV_ISA_C = 1 << ('C' - 'A')`); `AT_PLATFORM` "riscv64"
+  (a choice: no source states riscv64's string; RVS55); no `AT_SYSINFO_EHDR` (no vdso: Go's `vdso_linux_riscv64.go:20-21` keeps
+  `vdsoClockgettimeSym` 0 and `sys_linux_riscv64.s`'s walltime and nanotime1 take their `fallback`; musl's `VDSO_CGT_SYM`,
+  `syscall_arch.h:73-75`, finds no vdso and calls); no `AT_HWCAP2`, `AT_HWCAP3`, `AT_MINSIGSTKSZ` or cache geometry (a choice);
+  the generic entries in arm64's order as Linux 6.18 gave them on the Mac (`StackA64`; RVS55).
+- **riscv_hwprobe** (258; Go's `runtime/os_linux_riscv64.go:24-35` and `internal/cpu/cpu_riscv64_linux.go:79-114` ask keys 4 and 5,
+  x/sys's `ztypes_linux_riscv64.go:736-793` names them all): the stated RVA20U64 machine (RVS3 (a)): mvendorid, marchid, mimpid 0
+  (a choice), base behaviour IMA, IMA_EXT_0 `FD | C` (3), CPUPERF_0 `MISALIGNED_UNKNOWN` (a choice: Go then takes no misaligned
+  fast path), any other key -1 with value 0 (as `cpu_riscv64_linux.go:83` states the kernel does); flags other than 0 EINVAL.
+- **riscv_flush_icache** (259): 0 (a choice: no instruction cache is modelled).
+- **The address space** (a choice, RVS11 (a)): Sv48's user space below 1<<47, the stack's top there, 8 MiB of it, mmap's area from
+  128 MiB below the top (arm64's gap), no vdso or vvar; Go's `malloc.go:588-593` reads the layout off its stack ("the bottom half of
+  virtual memory is user space. This should result in 39, 48 or 57") and counts 48.
+- **clone** (flags, stack, ptid, tls, ctid): musl's `src/thread/riscv64/clone.s:4-5`; CLONE_SETTLS sets tp, x4, the thread
+  pointer (`__set_thread_area.s:4`, `pthread_arch.h:1-6`). Go's runtime clones without CLONE_SETTLS (its g is x27).
+- **sigaction**: riscv64's struct is handler, flags, mask: no `sa_restorer` (musl's `src/internal/ksigaction.h:6-16` keeps none when
+  the arch defines no `SA_RESTORER`, and `arch/riscv64` defines none; Go's `defs_linux_riscv64.go:32` `_SA_RESTORER = 0`, its
+  `sigactiont`, lines 116-123, a restorer word after the mask that the kernel does not read).
+- **The signal frame.** `struct ucontext`: uc_flags 0, uc_link 8, uc_stack 16 (ss_sp, ss_flags +8, ss_size +16), uc_sigmask 40 (128
+  bytes), uc_mcontext 176 (16-aligned: the q-state's `__aligned__(16)`, `bits/signal.h:22`; Go's `uc_pad_cgo_0`): `__gregs[32]`
+  (pc, then x1-x31: Go's `user_regs_struct`, lines 174-207), then `__fpregs` at 432, whose D variant is f0-f31 and fcsr at 688, in the
+  union's 528 bytes; 960 bytes in all. Computed by the data check from both musl's C (`bits/signal.h:9-36, 59-72`,
+  `include/alltypes.h.in:76`'s sigset_t) and Go's struct (`defs_linux_riscv64.go:174-236`): the two agree. siginfo is 128 bytes (Go's
+  `os_linux.go:472` `_si_max_size`), si_addr at 16 (Go's `siginfoFields`, lines 125-131).
+  Choices: the frame is siginfo then the ucontext (1,088 bytes) below sp (or the alternate stack's top), 16-aligned; the handler
+  starts with a0 the signal, a1 and a2 siginfo's and the ucontext's addresses, sp the frame, ra the trampoline: a page mapped at its
+  first use holding musl's `__restore_rt` (`src/signal/riscv64/restore.s:9-10`, `li a7, 139; ecall`: 93 08 b0 08 73 00 00 00), since
+  Linux's return is its vdso's; rt_sigreturn restores pc, x1-x31, f0-f31, fcsr, the mask and the alternate stack. MINSIGSTKSZ 2048
+  (musl's `bits/signal.h:5`).
+
+### The checks
+
+- **`bin/rv64i linux-check`** (`test/asm/rv64i/linux_check.ae`, on stage 0, seconds): the layer's go/const forms read as data and
+  recomputed from the sources: the ucontext's offsets laid out twice, from Go's structs by Go's rules and from musl's C by the
+  psABI's (the q-state's alignment kept), the two equal and the layer's constants theirs (`ucStackOff` 16, `ucMaskOff` 40, `mcOff`
+  176, `fpOff` 432, `fcsrOff` 688, `ucSize` 960, `frameSize` 1,088), the gregs' order, siginfo's size, sa_flags and Go's
+  `_SA_RESTORER` 0, MINSIGSTKSZ; 85 system calls by name (emu's table and `rv64Only`) against musl's riscv64 numbers and Go's
+  `zsysnum_linux_riscv64.go`; the O_ flags riscv64's = x86-64's (24 both name); AT_HWCAP's bits from its letters and x/sys's C bit;
+  hwprobe's keys and bits x/sys's. **All hold; 6 of 6 controls fail as they must** (`test/asm/controls-rv64i-linux.txt`: a64i's
+  frame constants, Go's ucontext without its pad, renameat among riscv64's own calls, AT_HWCAP without C, arm64's open flags,
+  musl's table given renameat). Then the two linux programs, built by Arbace's assembler and linker and run on rv64i: **2 of 2 by
+  their stated status; 2 of 2 controls fail** (linux-signal under `nodeliver`: status 2; linux-clone under `notls`: status 3).
+- **`bin/rv64i check`** (rv7-core's): with the two linux programs, 34 programs, eval and AOT equal, the forms whole (320/320,
+  73/73), 19 controls failing; recorded (`--record`) into `test/asm/rv64i/known.edn`.
+- **`bin/rv64i go-check`** (`test/asm/rv64i-go/check.bash`): Go programs built for linux/riscv64 by TamaGo's go1.27.1
+  (`GOOS=linux GOARCH=riscv64 CGO_ENABLED=0`, GORISCV64's default rva20u64), run on rv64i to their end, judged by their own output
+  (`want.txt`, written by `--record` from the same programs' linux/amd64 runs on this host: the outputs do not depend on the
+  architecture, and the four that a64i also runs have its want.txt byte for byte). **5 of 5**, in the brief's order:
+  `hello` (about 0.47 million instructions; the counts vary from run to run with the threads' timing), `goroutines` (16 goroutines, channels, select, GC over clone's threads: about 5.2 million), `preempt`
+  (two rounds of asynchronous preemption by SIGURG, tgkill to the spinning thread, Go's pushCall of asyncPreempt in the frame:
+  0.6-2.2 million), `ossignal` (Notify, kill, tgkill, SIGTERM, Ignore, Reset: about 0.38 million), `timers` (Sleep, Timer, Ticker, After, a context's
+  deadline: 0.45-0.61 million). **4 of 4 controls fail** (`test/asm/controls-rv64i-go.txt`: goroutines judged by hello's want, timers by
+  ossignal's; preempt and ossignal under `nodeliver`, which print nothing and end at the control's timeout).
+
+### Hooks the frame provides (rv7-core, rv7-fp)
+
+The skeleton's (rv7-core, `e0c7d2d57`) as the layer uses them: the CPU's fields `X`, `F`, `PC`, `FCSR` (uint32: fflags and
+frm), `AS`, `K`, `Steps`, `Done`, `Code`, `Signal`, `Reason`, `FaultAddr`, `Pid`, `Tid` and the Linux state's (`P`, `SigMask`,
+`AltSP`, `AltSize`, `AltFlags`, `Pending`, `pendInfo`, `Delivered`, `Ignored`, `task`, `threaded`, `exited`); `raise`, `Status`,
+`Step` (which calls `signalled(pc, fetch)` after a fault and `deliverPending` when a signal is pending), `clearReservation`;
+`ecall` with the pc already the next instruction's. No fault found in the core or the floating point: the five Go programs
+needed no change to either. One note for the core: `ecall`'s trace prints `PC - 4` as the call's address, which after
+rt_sigreturn is the restored pc's, not the ecall's (the trace only).
+
+### Left
+
+- RV8's `$GOROOT/test` on rv64i, and a nil dereference's SIGSEGV through Go's handler (a64i's `nilderef`; the layer delivers faults,
+  linux-signal proves it, no Go program of this set exercises it), `os.Root`'s `*at` calls (a64i's `osroot`) and Go's tools.
+- What is not modelled, as on a64i: a pending signal interrupting a blocking system call, the real-time signals' queue, V's state in
+  the frame (no V: RVS5 (a)).
+- The rows in the gate (RV9): `linux-check` and `go-check` in `rv64i-essential` (RVS56).
+
+### Proposed (RV7, the Linux layer)
+
+Numbered RVS54-RVS57; taken provisionally as recommended:
+
+- **RVS54 renameat2 in emu's table.** (a) riscv64's alone (`rv64Only`), arm64's table unchanged (as built); (b) in the shared table,
+  so a64i answers `renameat2` (276) too, which arm64's Linux has and a64i now refuses with ENOSYS. *Recommended: (a) now, (b) with
+  a64i's next go-check run* (a change to a64i's answers needs its checks).
+- **RVS55 The auxiliary vector's choices.** (a) as built: `AT_PLATFORM` "riscv64", no `AT_MINSIGSTKSZ`, no cache geometry, the
+  generic entries in arm64's order; (b) `AT_PLATFORM` left out too, since no source states riscv64's string and neither Go nor musl
+  reads it. *Recommended: (a)*, a choice written as one; (b) if the user prefers only sourced entries.
+- **RVS56 The layer in the gate (RV9).** (a) `bin/rv64i linux-check` and `go-check` in `rv64i-essential` (seconds and about a
+  minute: the five builds cached by Go's cache, the runs under a second each, the two `nodeliver` controls their timeout each, 20 s by default);
+  (b) go-check in the full tier only. *Recommended: (a)*, the controls' timeout cut to 5 s there.
+- **RVS57 The Go programs' wanted output.** (a) each program's own output on linux/amd64 (`--record`, as built: no riscv64 machine,
+  RVS6 (a)), the programs chosen to print nothing architecture-dependent; (b) RV12's `qemu-riscv64` runs by hand, recorded beside, if
+  the user approves the packages. *Recommended: (a)*, (b) only with RV12.

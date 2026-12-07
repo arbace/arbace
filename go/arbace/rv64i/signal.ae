@@ -1,97 +1,274 @@
-(in-ns 'go.arbace.rv64i) (go/file "signal.go" :imports [])
-
-;; signal.go is rv7-emu's: Linux's signals for a riscv64 thread (the signal frame: struct rt_sigframe with its siginfo and
-;; ucontext, __riscv_mc_fp_state's f0-f31 and fcsr, from musl's arch/riscv64 and Go's defs_linux_riscv64.go; the dispositions,
-;; the masks, the alternate stack, sigreturn), as a64i's signal.go is arm64's. The skeleton (rv7-core) gives the hooks the
-;; core calls, each a stub with the default dispositions only (a fault ends the process; no handler runs):
-;;
-;;	signalled(pc, fetch)    a synchronous fault (c.Signal, c.Reason, c.FaultAddr set, c.Done true) at the instruction at pc
-;;	                        (fetch: its fetch): deliver it to a handler (clear Done, Signal, Reason; set up the frame) or leave it
-;;	deliverPending()        the thread's pending signals it does not block, delivered at the instruction's end (Step calls it
-;;	                        when Pending is not 0)
-;;	sigaction, sigprocmask, sigaltstack, sigreturn, kill   the system calls (cpu.go's sysCall), the arguments as Linux takes them
-;;
-;; A delivery must clear the LR/SC reservation (c.clearReservation). The CPU's fields P, SigMask, AltSP, AltSize, AltFlags,
-;; Pending, pendInfo, Delivered, Ignored are this file's and thread.go's to use (a64i's names); proc, sigInfo and Delivery are
-;; defined here and in thread.go, free to grow.
-
-
-(go/type sigInfo "sigInfo is a pending signal's siginfo (its code; rv7-emu adds what the frame needs).\n" (struct
-    ^{:line 20 :tag int32} code))
-
-
-
-(go/type Delivery "Delivery is a signal delivered to a handler: the signal, the pc it interrupted and the frame's address.\n" (struct
-    ^{:line 25 :tag int} Sig
-    ^{:line 26 :tag uint64} PC
-    ^{:line 27 :tag uint64} Frame))
+;; rv64i's signal delivery (RV7, the Linux layer; doc/asm/RISCV64-SURVEY.md §6.2, RVS11 (a), "As built: RV7, the Linux layer"), as
+;; a64i's (go/arbace/a64i/signal.ae) with riscv64's frame. No riscv64 Linux exists here and the kernel's source is not read: the
+;; frame's layout is the one musl 1.2.6's arch/riscv64/bits/signal.h and Go's runtime/defs_linux_riscv64.go both state (struct
+;; ucontext: uc_flags, uc_link, uc_stack, uc_sigmask (128 bytes), then uc_mcontext 16-aligned at 176: __riscv_mc_gp_state, pc and
+;; x1-x31, then the D variant of __riscv_mc_fp_state, f0-f31 and fcsr, in the union's 528 bytes; test/asm/rv64i/linux_check.ae
+;; recomputes every offset from both), and what neither states is Arbace's choice, written as one:
+;;   - the frame (a choice): siginfo (Go's os_linux.go _si_max_size, 128 bytes) then the ucontext, 1,088 bytes, below the thread's
+;;     sp (or its alternate stack's top with SA_ONSTACK), 16-aligned; the q-state's last 12 bytes (__reserved) zero;
+;;   - the handler starts with a0 the signal, a1 siginfo's and a2 the ucontext's addresses (with or without SA_SIGINFO), sp the
+;;     frame, ra the return to rt_sigreturn: riscv64 has no SA_RESTORER (musl's ksigaction.h:9-15 keeps no restorer when the arch
+;;     defines none, and arch/riscv64 defines none; Go's defs_linux_riscv64.go:32 _SA_RESTORER = 0), so the kernel's return is its
+;;     vdso's, which rv64i has none of: rv64i's trampoline page holds musl's restore.s:9-10 (li a7, 139; ecall);
+;;   - rt_sigreturn restores pc and x1-x31, f0-f31 and fcsr, the mask and the alternate stack; a frame it cannot read ends the
+;;     process with SIGSEGV;
+;;   - a synchronous fault (SIGSEGV, SIGBUS, SIGILL, SIGTRAP) the thread does not block is delivered at the faulting instruction (its
+;;     pc in the frame), si_addr the faulting address (SIGILL, SIGTRAP: the pc), si_code SEGV_MAPERR 1 (unmapped) or SEGV_ACCERR 2,
+;;     BUS_ADRALN 1, ILL_ILLOPC 1, TRAP_BRKPT 1 (Go's defs_linux_riscv64.go:79-88 names the SEGV and BUS codes);
+;;   - a signal sent by kill, tkill or tgkill is delivered at the end of the instruction where it is pending and not blocked (the
+;;     ecall's, for a signal a thread sends itself), si_code SI_USER 0 or SI_TKILL -6, si_pid and si_uid at 16 and 20.
+;; Not modelled, as on a64i: a pending signal interrupting a blocking system call, the real-time signals' queue, V's state.
+(in-ns 'go.arbace.rv64i) (go/file "signal.go" :imports [
+    [fmt "fmt"]
+    [bits "math/bits"]
+    [os "os"]
+    [strings "strings"]])
 
 
+(go/const "Linux's riscv64 numbers of the signal frame: sa_flags (musl's bits/signal.h:76-80), siginfo's size (Go's os_linux.go:472),
+the ucontext's offsets (musl's bits/signal.h:9-36, 59-72 and alltypes.h.in:76; Go's defs_linux_riscv64.go:174-236), the frame
+(a choice: siginfo then the ucontext), rt_sigreturn's number (musl's restore.s:9).
+"
+  [^{:tag uint64 :val 4} saSiginfo 4]
+  [^{:tag uint64 :val 134217728} saOnstack 0x08000000]
+  [^{:tag uint64 :val 1073741824} saNodefer 0x40000000]
+  [^{:tag uint64 :val 2147483648} saResethand 0x80000000]
+  [^{:tag uint64 :val 128} siSize 128]
+  [^{:tag uint64 :val 128} ucOff 128] ; the ucontext after siginfo
+  [^{:tag uint64 :val 16} ucStackOff 16] ; uc_stack: ss_sp, ss_flags at +8, ss_size at +16
+  [^{:tag uint64 :val 40} ucMaskOff 40] ; uc_sigmask, 128 bytes (its first word the mask)
+  [^{:tag uint64 :val 176} mcOff 176] ; uc_mcontext: __gregs[32] (pc, x1-x31)
+  [^{:tag uint64 :val 432} fpOff 432] ; __fpregs.__d.__f[32]
+  [^{:tag uint64 :val 688} fcsrOff 688] ; __fpregs.__d.__fcsr
+  [^{:tag uint64 :val 960} ucSize 960]
+  [^{:tag uint64 :val 1088} frameSize 1088]
+  [^{:val 139} sysRtSigreturn 139])
 
-^{:go/end 31} (go/method signalled "signalled leaves a synchronous fault the process's end (the stub: no handler).\n" [^{:tag (* CPU)} c ^uint64 pc ^bool fetch])
+
+(go/type sigInfo "sigInfo is a pending signal's siginfo: si_code and the sender's pid and uid (kill, tkill, tgkill).\n" (struct
+    ^int32 code
+    ^int32 pid
+    ^uint32 uid))
 
 
-^{:go/end 34} (go/method deliverPending "deliverPending drops the pending signals (the stub: none is ever pending).\n" [^{:tag (* CPU)} c] (set! (.-Pending c) 0))
+(go/type Delivery "Delivery is a signal rv64i delivered to a handler: the signal, the pc it interrupted and the frame's address.\n" (struct
+    ^int Sig
+    ^uint64 PC
+    ^uint64 Frame))
 
 
-^{:go/breaks [[6 44]] :go/end 45} (go/method sigaction "sigaction is rt_sigaction (the stub: the old disposition SIG_DFL, the new one accepted and not kept).\n" ^int64 [^{:tag (* CPU)} c ^uint64 sig ^uint64 act ^uint64 oact ^uint64 setsize]
-  (when (or (< sig 1) (> sig 64) (!= setsize 8))
-    (return -22))
-
-  (when (and (!= oact 0) (not (.WriteBytes (.-AS c) oact (make (slice byte) 32))))
-    (return (- eFAULT)))
-
-  0)
+(go/func sigBit ^uint64 [^int sig] ^uint64 (<< 1 (- sig 1)))
 
 
+(go/func syncSig "syncSig reports a signal Linux takes first among the pending ones (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS).\n" ^bool [^int sig]
+  (or (== sig SIGSEGV) (== sig SIGBUS) (== sig SIGILL) (== sig SIGTRAP) (== sig 8) (== sig 31)))
 
-^{:go/breaks [[7 72]] :go/end 73} (go/method sigprocmask "sigprocmask is rt_sigprocmask (the stub: the mask kept, never consulted).\n" ^int64 [^{:tag (* CPU)} c ^uint64 how ^uint64 set ^uint64 oset ^uint64 setsize]
-  (when (!= setsize 8)
-    (return -22))
 
-  (when (and (!= oset 0) (not (.Write (.-AS c) oset 8 (.-SigMask c))))
-    (return (- eFAULT)))
+(go/func defaultIgnored "defaultIgnored reports a signal whose default action is to ignore it (SIGCHLD, SIGCONT, SIGURG, SIGWINCH) or to stop the\nprocess (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU: no job control here).\n" ^bool [^int sig]
+  (or (== sig 17) (== sig 18) (== sig 23) (== sig 28) (and (>= sig 19) (<= sig 22))))
 
-  (when (!= set 0)
-    (let [(values v ok) (.Read (.-AS c) set 8)]
+
+(go/method handler "handler is the signal's disposition: its handler, flags and mask (riscv64's struct sigaction: no restorer; all 0: SIG_DFL).\n" ^{:tag (array 3 uint64)} [^{:tag (* CPU)} c ^int sig]
+  (when (== (.-P c) nil)
+    (let [^{:tag (array 3 uint64)} none (zero (array 3 uint64))]
+      (return none)))
+
+  (aget (.-actions (.-P c)) sig))
+
+
+(go/method onAltStack "onAltStack reports whether sp is on the thread's alternate stack (Linux's on_sig_stack).\n" ^bool [^{:tag (* CPU)} c ^uint64 sp]
+  (and (!= (.-AltSize c) 0) (> sp (.-AltSP c)) (<= (- sp (.-AltSP c)) (.-AltSize c))))
+
+
+(go/method signalled "signalled delivers the synchronous fault that ended the instruction at pc to the signal's handler, when it has one and
+the thread does not block it; else the fault stays the process's end.
+" [^{:tag (* CPU)} c ^uint64 pc ^bool fetch]
+  (let [sig (.-Signal c)]
+    (when (or (not (.-Done c)) (.-exited c) (strings/HasPrefix (.-Reason c) ":signal") (strings/HasPrefix (.-Reason c) ":sigframe") (not ^:go/paren (or (== sig SIGSEGV) (== sig SIGBUS) (== sig SIGILL) (== sig SIGTRAP))))
+      (return))
+
+    (let [act (.handler c sig)]
+      (when (or (<= (aget act 0) 1) (!= (bit-and (.-SigMask c) (sigBit sig)) 0))
+        (return))
+
+      (let [^int32 code 1
+            addr pc]
+        (when (or (== sig SIGSEGV) (== sig SIGBUS))
+          (set! addr (.-FaultAddr c)))
+
+        (when (and (== sig SIGSEGV) (.Mapped (.-AS c) addr 1))
+          (set! code 2))
+
+        (set! (values (.-Done c) (.-Signal c) (.-Reason c) (.-PC c)) (values false 0 "" pc))
+        (.deliver c sig (lit sigInfo :code code) addr)))))
+
+
+(go/var ^{:tag string :doc "injLinux, from RV64I_LINUX_INJECT, is the Linux layer's injected fault (the negative controls of go-check and of the
+linux programs): nodeliver keeps every sent signal pending, never delivered (Go's preemption and os/signal then never happen);
+notls makes clone ignore CLONE_SETTLS (the new thread's tp the parent's).
+"} injLinux (os/Getenv "RV64I_LINUX_INJECT"))
+
+
+(go/method deliverPending "deliverPending delivers the thread's pending signals it does not block, each in its turn (the synchronous ones first,
+then the lowest), the last delivered's handler the first to run.
+" [^{:tag (* CPU)} c]
+  (when (== injLinux "nodeliver")
+    (return))
+
+  (while (and (not (.-Done c)) (!= (bit-and-not (.-Pending c) (.-SigMask c)) 0))
+    (let [d (bit-and-not (.-Pending c) (.-SigMask c))
+          ^int sig 0]
+      (for [s 1] (<= s 64) (inc! s)
+        (when (and (!= (bit-and d (sigBit s)) 0) (syncSig s))
+          (set! sig s)
+          (break)))
+
+      (when (== sig 0)
+        (set! sig (+ (bits/TrailingZeros64 d) 1)))
+
+      (set! (.-Pending c) bit-and-not (sigBit sig))
+      (let [act (.handler c sig)]
+        (cond
+          (or (== (aget act 0) 1) ^:go/paren (and (== (aget act 0) 0) (defaultIgnored sig)))
+          (do
+            (set! (.-Ignored c) (append (.-Ignored c) sig))
+            (when strace
+              (fmt/Fprintf os/Stderr "rv64i: [%d] signal %d ignored\n" (.tid c) sig)))
+          (== (aget act 0) 0)
+          (.raise c sig (fmt/Sprintf ":signal %d" sig))
+          :else
+          (.deliver c sig (aget (.-pendInfo c) sig) 0))))))
+
+
+(go/method deliver "deliver builds the signal's frame and starts its handler; a frame that cannot be written ends the process with SIGSEGV.\n" [^{:tag (* CPU)} c ^int sig ^sigInfo info ^uint64 addr]
+  (let [act (.handler c sig)
+        flags (aget act 1)
+        sp (aget (.-X c) 2)]
+    (when (and (!= (bit-and flags saOnstack) 0) (!= (.-AltSize c) 0) (not (.onAltStack c sp)))
+      (set! sp (+ (.-AltSP c) (.-AltSize c))))
+
+    (let [frame (bit-and-not (- sp frameSize) 15)
+          ok true
+          w (fn [^uint64 off ^int size ^uint64 v]
+              (when (not (.Write (.-AS c) (+ frame off) size v))
+                (set! ok false)))]
+      (for [o (conv uint64 0)] (< o frameSize) (set! o + 8)
+        (w o 8 0))
+
+      (w 0 4 (conv uint64 sig))
+      (w 8 4 (conv uint64 (conv uint32 (.-code info))))
+      (if (or (== (.-pid info) 0) (syncSig sig))
+        (w 16 8 addr)
+        (do
+          (w 16 4 (conv uint64 (conv uint32 (.-pid info))))
+          (w 20 4 (conv uint64 (.-uid info)))))
+
+      (w (+ ucOff ucStackOff) 8 (.-AltSP c))
+      (w (+ ucOff ucStackOff 8) 4 (.-AltFlags c))
+      (w (+ ucOff ucStackOff 16) 8 (.-AltSize c))
+      (w (+ ucOff ucMaskOff) 8 (.-SigMask c))
+      (w (+ ucOff mcOff) 8 (.-PC c))
+      (for [i 1] (< i 32) (inc! i)
+        (w (+ ucOff mcOff (conv uint64 (* 8 i))) 8 (aget (.-X c) i)))
+
+      (for [i 0] (< i 32) (inc! i)
+        (w (+ ucOff fpOff (conv uint64 (* 8 i))) 8 (aget (.-F c) i)))
+
+      (w (+ ucOff fcsrOff) 4 (conv uint64 (.-FCSR c)))
       (when (not ok)
-        (return (- eFAULT)))
+        (set! (.-FaultAddr c) frame)
+        (.raise c SIGSEGV (fmt/Sprintf ":sigframe %#x" frame))
+        (return))
 
-      (switch how
-        (case [0]
-          (set! (.-SigMask c) bit-or v))
-        (case [1]
-          (set! (.-SigMask c) bit-and-not v))
-        (case [2]
-          (set! (.-SigMask c) v))
-        (default
-          (return -22)))
+      (when strace
+        (fmt/Fprintf os/Stderr "rv64i: [%d] signal %d delivered at %#x to %#x (frame %#x)\n" (.tid c) sig (.-PC c) (aget act 0) frame))
 
-      (set! (.-SigMask c) bit-and-not (bit-or (<< 1 8) (<< 1 18)))))
+      (set! (.-Delivered c) (append (.-Delivered c) (lit Delivery sig (.-PC c) frame)))
+      (aset (.-X c) 10 (conv uint64 sig))
+      (aset (.-X c) 11 frame)
+      (aset (.-X c) 12 (+ frame ucOff))
+      (aset (.-X c) 2 frame)
+      (aset (.-X c) 1 (.trampoline c))
+      (set! (.-PC c) (aget act 0))
+      (.clearReservation c)
+      (set! (.-SigMask c) bit-or (aget act 2))
+      (when (== (bit-and flags saNodefer) 0)
+        (set! (.-SigMask c) bit-or (sigBit sig)))
 
-  0)
-
-
-
-^{:go/end 76} (go/method sigaltstack "sigaltstack (the stub: ENOSYS).\n" ^int64 [^{:tag (* CPU)} c ^uint64 ss ^uint64 old] -38)
-
-
-^{:go/end 82} (go/method sigreturn "sigreturn (the stub: no frame was ever made, so the process ends with SIGSEGV, as Linux's bad frame does).\n" [^{:tag (* CPU)} c]
-  (set! (.-FaultAddr c) (aget (.-X c) 2))
-  (.raise c SIGSEGV ":sigframe no frame (signal.go is rv7-emu's)"))
+      (set! (.-SigMask c) bit-and-not (bit-or (sigBit sigKILL) (sigBit sigSTOP)))
+      (when (!= (bit-and flags saResethand) 0)
+        (aset (aget (.-actions (.-P c)) sig) 0 0)))))
 
 
+(go/method trampoline "trampoline is the address of rv64i's sigreturn trampoline, a page mapped at its first use, holding musl's __restore_rt
+(src/signal/riscv64/restore.s:9-10: li a7, 139; ecall): the handler's return (Linux's is the vdso's, which rv64i has none of).
+" ^uint64 [^{:tag (* CPU)} c]
+  (let [p (.p c)]
+    (when (== (.-tramp p) 0)
+      (let [(values r _) (.Syscall (.-K c) 9 0 4096 5 0x22 (bit-not (conv uint64 0)) 0)]
+        (when (< r 0)
+          (return 0))
 
-^{:go/end 98} (go/method kill "kill is kill, tkill and tgkill (the stub: a signal to the process itself ends it by its default action unless 0).\n" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
-  ^{:go/breaks [6]} (let [sig (aget args 1)]
-    (when (== name "tgkill")
-      (set! sig (aget args 2)))
+        (set! (.-tramp p) (conv uint64 r))
+        (.WriteBytes (.-AS c) (.-tramp p) (lit (slice byte) 0x93 0x08 0xb0 0x08 0x73 0x00 0x00 0x00))
+        ;; eval (the instructions from their forms): the trampoline's two instructions as forms too, decoded from its words
+        (when (!= (.-Forms c) nil)
+          (range [i w (lit (slice uint32) 0x08b00893 0x00000073)]
+            (let [a (+ (.-tramp p) (conv uint64 (* 4 i)))
+                  (values in _) (Decode w a)]
+              (aset (.-Forms c) a (addr in)))))))
 
-    (when (== sig 0)
-      (return 0))
+    (.-tramp p)))
 
-    (when (> sig 64)
-      (return -22))
 
-    (.raise c (conv int sig) ":signal (default action)")
-    0))
+(go/method sigreturn "sigreturn is rt_sigreturn: the frame at sp restored (pc and x1-x31, f0-f31 and fcsr, the mask; the alternate stack when
+sp is not on it); a frame that cannot be read ends the process with SIGSEGV.
+" [^{:tag (* CPU)} c]
+  (let [frame (aget (.-X c) 2)
+        bad (fn [^string why]
+              (set! (.-FaultAddr c) frame)
+              (.raise c SIGSEGV (fmt/Sprintf ":sigframe rt_sigreturn: %s" why)))
+        r (fn [^uint64 off ^int size] :results [uint64]
+            (let [(values v ok) (.Read (.-AS c) (+ frame off) size)]
+              (when (not ok)
+                (panic "unreadable"))
+
+              (return v)))]
+    (when (not (.Mapped (.-AS c) frame frameSize))
+      (bad "unmapped")
+      (return))
+
+    (defer ((fn []
+        (when [e (recover)] (!= e nil)
+          (bad (fmt/Sprint e))))))
+
+    (let [^{:tag (array 32 uint64)} x (zero (array 32 uint64))
+          ^{:tag (array 32 uint64)} f (zero (array 32 uint64))]
+      (for [i 1] (< i 32) (inc! i)
+        (aset x i (r (+ ucOff mcOff (conv uint64 (* 8 i))) 8)))
+
+      (for [i 0] (< i 32) (inc! i)
+        (aset f i (r (+ ucOff fpOff (conv uint64 (* 8 i))) 8)))
+
+      (let [pc (r (+ ucOff mcOff) 8)
+            fcsr (r (+ ucOff fcsrOff) 4)
+            mask (r (+ ucOff ucMaskOff) 8)
+            ssp (r (+ ucOff ucStackOff) 8)
+            sflags (r (+ ucOff ucStackOff 8) 4)
+            ssize (r (+ ucOff ucStackOff 16) 8)]
+        (when (not (.onAltStack c frame))
+          ;; restore_altstack: sigaltstack(uc_stack) (its errors ignored)
+          (cond
+            (== sflags ssDisable)
+            (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
+            (and (== sflags 0) (>= ssize minSigStk))
+            (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values ssp ssize 0))))
+
+        (set! (.-X c) x)
+        (set! (.-F c) f)
+        (set! (.-FCSR c) (conv uint32 (bit-and fcsr 0xff)))
+        (set! (.-PC c) pc)
+        (set! (.-SigMask c) (bit-and-not mask (bit-or (sigBit sigKILL) (sigBit sigSTOP))))
+        (.clearReservation c)
+        (when strace
+          (fmt/Fprintf os/Stderr "rv64i: [%d] rt_sigreturn to %#x\n" (.tid c) pc))))))

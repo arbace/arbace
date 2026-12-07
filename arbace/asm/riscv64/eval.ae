@@ -91,10 +91,20 @@
       [[0 (list 'auipc (reg-form r) (list 'pct 'pcrel_hi v))]
        [4 (list 'jalr (reg-form rd) (list 'mem {:base (reg-form r) :disp (list 'pct 'pcrel_lo (list 'auipc-at -4))}))]])
     ("PseudoLongBEQ" "PseudoLongBNE" "PseudoLongBLT" "PseudoLongBGE" "PseudoLongBLTU" "PseudoLongBGEU")
+    ;; expandLongCondBr (arbace.repr.asm.riscv64.relax's encode-long): a beq/bne with x0 and a register of x8-x15 inverted as
+    ;; c.bnez/c.beqz over the jal (6 bytes) when Zca is on, else the inverted 32-bit branch (8)
     (let [v (:v mc)
-          x (some (fn [[_ y]] (:expr y)) v)]
-      [[0 (template t ctx vals (assoc mc :op (inverted (:op mc)) :v (assoc v "imm12" {:imm 8})))]
-       [4 (list 'jal (reg-form [:x 0]) (expr-form ctx vals x))]])
+          x (some (fn [[_ y]] (:expr y)) v)
+          r1 (:reg (v "rs1")) r2 (:reg (v "rs2"))
+          eq? (#{"PseudoLongBEQ" "PseudoLongBNE"} (:op mc))
+          zca (enc/has? (#'rv/st) "FeatureStdExtZca")
+          cr (cond (and eq? zca (<= 8 (long (second r1)) 15) (= r2 [:x 0])) r1
+                   (and eq? zca (<= 8 (long (second r2)) 15) (= r1 [:x 0])) r2)]
+      (if cr
+        [[0 (template t ctx vals {:op (if (= (:op mc) "PseudoLongBNE") "C_BEQZ" "C_BNEZ") :v {"rs1" {:reg cr} "imm" {:imm 6}}})]
+         [2 (list 'jal (reg-form [:x 0]) (expr-form ctx vals x))]]
+        [[0 (template t ctx vals (assoc mc :op (inverted (:op mc)) :v (assoc v "imm12" {:imm 8})))]
+         [4 (list 'jal (reg-form [:x 0]) (expr-form ctx vals x))]]))
     (if (str/starts-with? (:op mc) "Pseudo")
       (o/unsupported :eval-pseudo (str (:op mc) " in eval"))
       [[0 (template t ctx vals mc)]])))
