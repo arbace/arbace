@@ -3296,3 +3296,86 @@ generation, lld-check 951 of 951, object-verdict 15,739 of 15,739 applicable (11
 `bin/crops-score --record` and `--judge --strict` with no problem, crops-score's, reap's and records-check's self-tests passing.
 asm-riscv64: completeness 98.71% to 98.91% (meant 99.50% to 99.63%); read 17,908 / 0 / 0 (4 `:na`), print 11,093 / 233 / 0 (1
 `:na`; the 233 RVS107's), AOT's design 136 to 121 (`:mc-dump` 15 `:na`); maturity and independence 100%.
+
+## As built: RV9+, the print level (2026-12-07; branch rv100-print, from mac/asm-rv-1207 6e06df77f, mac/asm-rv-1207 bc5f795f3 merged)
+
+RVS107 (a): the print level from the forms, and the print cell's 233 `:fixup`, `:insn` and `:reloc-text` cases judged by it on the
+same case (C's CR1 (a), by case). No LLVM tool at check time.
+
+**The level** (`arbace.asm.riscv64.print-check`; `bin/repr-asm --arch riscv64 print-check [--record]`). Its cases are decode-check
+enc's: each stated encoding of MC/RISCV, one per run that states it, id `LINE/RUN` within its file (the same pairing, and the same
+fallback to an llvm-objdump run's text of the block). For each case:
+1. the run's CHECK text (its `-SAME` pieces joined) is read into forms (repr/asm's reader, one instruction or `.insn`);
+2. the forms are printed back under the run's options (`-M no-aliases`, `-M numeric`, `-M emit-x8-as-fp`: the printer's new
+   `*reg-names*`; `--print-imm-hex`: llvm-objdump's default) and must equal the text, or hold it as FileCheck finds it;
+3. the printed line is read again to the same forms and assembled by Arbace's encoder under the run's state at that line
+   (`.option` and `.set` directives folded in order), and the encoding must be the stated bytes. A fixup byte (`0x23'A'`, `0bAAAA0101`,
+   `A`) is known only in its set bits.
+A text that stands for part of a line (`th.lwia`, `.insn cl 0, 2, a0, 13`, `, %qc.access(extern1)`) is judged through the statement
+its place pairs it with: the statement's forms are printed, the pieces are found in the line in order, and the line is read again and
+assembled. A run that states no text but states the fixup after the encoding (`fixup A - offset: 0, value: %lo(val), kind: ...`,
+Relocations/bigendian-fixups) is judged by that value, found in the statement's printed line. A directive's echoed line, or a part
+of one, is not taken as an instruction's text.
+
+So a fixup's spelling (`%hi(2)`, `%pcrel_lo(.Lpcrel_hi0)`), a relocation specifier (`%qc.access(extern1)`) and a `.insn` form (`.insn
+0x4, 19`, `.insn qc.eai 31, 2, 0, a0, 16711935`) pass only when the forms carry them as the source states them and the printed text
+assembles to the stated bytes. The printer prints a raw `.insn LEN, VALUE`'s length as `0xN`, as RISCVInstrInfo.td's AsmString
+does.
+
+**The encoder's gaps it found**, filled from LLVM 23.1.5 (enc.ae, obj.ae):
+- PseudoQCAccess* (expandPseudoQCAccess): the load or store, and with +relax the R_RISCV_QC_ACCESS_16/32 after R_RISCV_VENDOR
+  QUALCOMM and before R_RISCV_RELAX, never resolved;
+- Xqci's `.insn` formats (DirectiveInsnQC_EAI, EI, EI_Mem, EB, EJ, ES);
+- CVrr's complex operand: its match class, then its sub-operands bound base and offset;
+- parseXSfmmVType (`e8, w1`, encodeXSfmmVType) and parseSMTVType (`i4`, `i8`);
+- TH_L*D's overlap check, on the table's operand names;
+- a compress pattern's tied output read through its input (QC_MVEQI to QC_C_MVEQZ).
+The records that hold the encoder still hold after them: encode-check 5,103 of 5,103 and reject 3,740 of 3,744, lld-check's record.
+Object-verdict's files that did not assemble before (corev XCVmem, insn_xqci, the THead mempairs, xsfmm, xqci-access-pseudos,
+xsmtvdotii) now meet their 218 CHECK lines, re-recorded by its `--record`.
+
+**Results.** Print level: 10,519 of 10,520 cases met. The one left is rv32p-valid:376, `:no-text`, `:na` under R1 (RVS103 (a)): no
+run states its text. decode-check enc's record now names each unmet case by class (`:unmet {CLASS ["LINE/RUN" ...]}`). Its 233
+cases of the classes marked `:elsewhere` (`:fixup` 111, `:insn` 107, `:reloc-text` 15) all pass at the print level on the same case.
+
+**Counting: both counted, with CR1.**
+- The print level is a counted source of `[:asm-riscv64 :print]`, as arm64's and amd64's print cells count theirs (the encode
+  check's print level).
+- decode-check enc stays counted, as RVS107 (a) keeps the decoder's cases.
+- Its `:elsewhere` cases pass by the print level's verdict (`test/reap/main.ae`'s `:own-elsewhere-cases`,
+  `own-elsewhere-case-pick`). This follows C's dg record, which is both a counted source and CR1's record.
+Why not the decoder beside (option (c), amd64's `rt`): the decision keeps the decoder counted. Why not the print level beside
+alone: then no source of the cell would read a text from its forms, unlike the two other assembly rows. The decoder's classes keep
+their reasons; a case passes only where the other record states the file's same number of cases and leaves the id unmet in no class
+(else a problem). Self-test: crops.score's `elsewhere-1207-tests`, with five controls (the other record fails the case, an unmarked
+class, a file stating another count, an entry whose ids do not make its count, a file the other record lacks).
+
+**Controls** (test/asm/controls-print-riscv64.txt, each must fail and does):
+- tampers of a printed line: `%hi` to `%lo` (rvi-valid), a fixup's statement (bigendian-fixups), a `.insn`'s register, a
+  `%qc.access` line;
+- a tampered CHECK text;
+- crossed references: a fixup case and a `.insn` case held to another case's bytes, and a `.insn` case given another case's text.
+
+**Scores.** Records were rewritten by their own checks: print-check and decode-check enc `--record`, object-verdict `--record`
+(15,739 to 15,957 of 15,957 applicable), `bin/reap --record`, `bin/crops-score --record`. Then `bin/crops-score --judge --strict`
+gave 0 problems, and `--self-test` passed with `elsewhere-1207-tests`.
+- The print cell went from 11,093 / 233 / 0 (1 `:na`) to 21,845 / 0 / 0 (2 `:na`, the one case in each source): 100%.
+- AOT went from 29,275 to 29,493 passes.
+- asm-riscv64's completeness went from 98.91% to 99.43% (meant 99.63%); maturity and independence stay 100%.
+
+### Proposed (RVS126-RVS129)
+
+- **RVS126 The print level's role.** The decision's text says "beside"; the brief said to follow the other rows.
+  - (a) Keep it counted beside the decoder, with CR1 by case, as built. Recommended: it is how arm64 and amd64 count print.
+  - (b) Make it `:role :beside`. The cell's score is the same today, since every one of its cases passes but the `:na` one.
+- **RVS127 amd64's and arm64's print levels by case.** Their print levels count lines without case ids. CR1 by case would let
+  amd64's `decode-check rt` (beside) carry the same rule if it is ever counted.
+  - (a) Leave them (recommended: no non-pass there needs it).
+  - (b) Add `:unmet` ids to their records.
+- **RVS128 The print level in the gate.** It takes about 4 minutes, light.
+  - (a) Add it to the `:full` tier beside decode-check (recommended).
+  - (b) Nightly by rotation.
+- **RVS129 The encoder's vendor gaps found by the print level** are built here (above). They move object-verdict's numbers in the AOT
+  cell: 218 more CHECK lines met.
+  - (a) Keep them on this branch (recommended).
+  - (b) Split them into their own branch before the merge.
