@@ -142,18 +142,78 @@
 (def ^:dynamic *closure-tys* {})
 (def ^:dynamic *closure-kinds* {})   ; a closure type's text -> its kind   ; a closure type's text -> its upvars' types (the root's closure_analyze)
 
-(defn closure-upvar-tys
-  "A closure type's upvars' types: a library closure's from its data (queue 464), a local one's by its text (*closure-tys*)"
+(declare ^:dynamic *edition* typeck-root root-analysis)
+
+(def ^:private other-closures-cache
+  "queue 600i: [DEFS {TEXT INFO}], other-closure-upvars' answers for the crate whose definitions' atom is DEFS (collect's
+  *defs*, one crate kept: another crate's starts it over)"
+  (atom nil))
+(def ^:dynamic ^:private *other-closure-roots* #{})
+
+(defn- other-closure-upvars
+  "queue 600i: the upvars' types of T, a local closure of another typeck root revealed through an opaque type (`[:closure TEXT
+  SIG ARGS]`, its definer's identity arguments at the use: passes' close-definer-closures), from that root's closure_analyze, as
+  rustc's post-analysis typing env reveals it to ElaborateDrops: HashMap::insert's `equivalent`, equivalent_key's closure, whose
+  one upvar is `&K`, needs no drop. The upvars at ARGS; without ARGS only when no upvar names the root's parameters outside a
+  reference (whose Copy and drop do not depend on them). nil when the closure, its root or its captures are not at hand, or
+  that root is being analyzed already"
   [t]
-  (if (c/lib-closure? t) (vec (rest (nth t 4))) (get *closure-tys* (second t))))
+  (when-let [[_ l] (and c/*defs* (re-find #":(\d+):\d+: \d+:\d+\}$" (str (second t))))]
+    (let [defs c/*defs* text (second t)
+          [cd cm] @other-closures-cache
+          blocked (volatile! false)
+          info (if (and (identical? cd defs) (contains? cm text))
+                 (get cm text)
+                 (let [line (parse-long l)
+                       roots (distinct (for [d (c/defs) :when (and (= "Closure" (:kind d)) (vector? (:span (:node d)))
+                                                                   (= line (long (first (:span (:node d))))))]
+                                         (typeck-root d)))
+                       v (try (some (fn [root]
+                                      (if (contains? *other-closure-roots* (:id root))
+                                        (do (vreset! blocked true) nil)
+                                        ;; (the root's analysis as its own build makes it: no other body's closures bound)
+                                        (binding [*other-closure-roots* (conj *other-closure-roots* (:id root)) *closure-tys* {}]
+                                          (some (fn [[_ ci]]
+                                                  (when (and (vector? (:ty ci)) (= :closure (first (:ty ci))) (= text (second (:ty ci))))
+                                                    {:upvars (mapv :ty (:captures ci))
+                                                     :ids (mapv tc/erase-ty (c/identity-args (c/generics-of (:id root))))}))
+                                                (:closures (root-analysis root *edition*))))))
+                                    roots)
+                              (catch Throwable _ nil))]
+                   (when-not @blocked
+                     (swap! other-closures-cache (fn [[cd cm]] (if (identical? cd defs) [cd (assoc cm text v)] [defs {text v}]))))
+                   v))]
+      (when info
+        (let [args (nth t 3 nil)
+              m (when (and (vector? args) (= (count args) (count (:ids info))))
+                  (into {} (for [[p a] (map vector (:ids info) args) :when (and (vector? p) (#{:param :re-early :cparam} (first p)))]
+                             [[(first p) (second p)] a])))
+              params? (fn [x] (some #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq x)))]
+          (cond (seq m) (mapv (fn sub [x] (cond (and (vector? x) (contains? m [(first x) (second x)])) (get m [(first x) (second x)])
+                                                (vector? x) (mapv sub x)
+                                                (map? x) (into {} (for [[a b] x] [a (sub b)]))
+                                                :else x))
+                              (:upvars info))
+                (every? #(or (= :ref (first %)) (not (params? %))) (:upvars info)) (:upvars info)
+                :else nil))))))
+
+(defn closure-upvar-tys
+  "A closure type's upvars' types: a library closure's from its data (queue 464), a local one's by its text (*closure-tys*);
+  queue 600i: another typeck root's, revealed through an opaque type, from that root's analysis (other-closure-upvars)"
+  [t]
+  (cond (c/lib-closure? t) (vec (rest (nth t 4)))
+        (contains? *closure-tys* (second t)) (get *closure-tys* (second t))
+        :else (other-closure-upvars t)))
 
 (defn unknown-closure?
   "queue 600e (the host's review batch F, 7): T a local closure whose upvars are unknown here, its text absent from *closure-tys*
   (bound per body from the root's closure analysis, in a run also from the facts): a closure of another body revealed through an
   opaque type. Neither Copy nor free of drop until its upvars are known: no copy of a closure that owns a String, and its drop
-  kept for ElaborateDrops and the glue to judge, as an unknown std ADT's (needs-drop?, *needs-drop-unknown*)"
+  kept for ElaborateDrops and the glue to judge, as an unknown std ADT's (needs-drop?, *needs-drop-unknown*); queue 600i: known
+  when that body's analysis gives them (other-closure-upvars)"
   [t]
-  (and (= :closure (first t)) (nil? (tc/coroutine-sig t)) (not (c/lib-closure? t)) (not (contains? *closure-tys* (second t)))))
+  (and (= :closure (first t)) (nil? (tc/coroutine-sig t)) (not (c/lib-closure? t)) (not (contains? *closure-tys* (second t)))
+       (nil? (other-closure-upvars t))))
 
 (def ^:dynamic *needs-drop-unknown*
   "C1 (the drop glue's second bug): when bound, an atom collecting what needs-drop? assumed needs drop without knowing (a std ADT

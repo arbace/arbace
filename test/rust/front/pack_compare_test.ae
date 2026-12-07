@@ -1291,5 +1291,44 @@
              (sum (br/judge-at-instance bad [rec-u8])) [:differs true false])
       (check "600h control: no record's body equal to ours, none at its signature: not taken"
              (second (br/judge-at-instance ours [rec-u8])) false))
+;; queue 600i (slice 32, vectors' HashMap::insert "blocks 21 against 19"): a local closure of another typeck root revealed through
+    ;; an opaque type (equivalent_key's `impl Fn(&(K, V)) -> bool`, `[:closure TEXT SIG ARGS]` with its definer's identity at the
+    ;; use) by that root's closure analysis, as rustc's post-analysis typing env reveals it to ElaborateDrops: its one upvar
+    ;; `&Q` at ARGS `&K`, no drop and Copy (600e's unknown-closure? kept its drop and flag: two blocks more); here the crate a
+    ;; fake one, its root's analysis and generics given
+    (let [txt "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:5: 221:13}"
+          sig {:inputs [[:ref [:re-erased] false [:tuple [[:param 0 "K"] [:param 1 "V"]]]]] :output [:bool]}
+          defs [{:id 0 :data [:crate] :kind "Mod" :module true}
+                {:id 1 :data [:value "equivalent_key"] :kind "Fn" :parent 0 :node {:span [219 1 222 2]}}
+                {:id 2 :data [:closure] :kind "Closure" :parent 1 :node {:span [221 5 221 13]}}]
+          ids [[:param 0 "Q"] [:param 1 "K"] [:param 2 "V"]]
+          at-use [[:param 0 "K"] [:param 0 "K"] [:param 1 "V"]]
+          run (fn [captures t]
+                (binding [c/*defs* (atom defs) build/*closure-tys* {} build/*needs-drop-unknown* (atom [])]
+                  (with-redefs [build/root-analysis (fn [_ _ & _] {:closures {[7 0] {:ty [:closure txt sig] :captures captures}}})
+                                c/generics-of (fn [_] {}) c/identity-args (fn [_] ids)]
+                    [(build/closure-upvar-tys t) (build/needs-drop? t) (@#'build/copy? t) @build/*needs-drop-unknown*])))
+          by-ref [{:ty [:ref [:re-erased] false [:param 0 "Q"]]}]]
+      (check "600i: another root's closure capturing `&Q`, at the use's ARGS `&K`: known, no drop, Copy"
+             (run by-ref [:closure txt sig at-use])
+             [[[:ref [:re-erased] false [:param 0 "K"]]] false true []])
+      (check "600i: the same without ARGS (a definer with no parameters): a reference's upvar taken as it is"
+             (run by-ref [:closure txt sig])
+             [[[:ref [:re-erased] false [:param 0 "Q"]]] false true []])
+      (check "600i control: an upvar `Q` by value without ARGS (its drop the parameter's): unknown as before, drop kept, no Copy"
+             (run [{:ty [:param 0 "Q"]}] [:closure txt sig])
+             [nil true false [[:closure txt]]])
+      (check "600i control: an i32 by value without ARGS: no drop, Copy"
+             (run [{:ty [:int "i32"]}] [:closure txt sig])
+             [[[:int "i32"]] false true []])
+      (check "600i control: a closure at the line its root's analysis does not hold: unknown as before"
+             (run by-ref [:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:9: 221:17}" sig at-use])
+             [nil true false [[:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:9: 221:17}"]]])
+      (check "600i control: no closure definition at its line: unknown as before"
+             (run by-ref [:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:230:5: 230:13}" sig at-use])
+             [nil true false [[:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:230:5: 230:13}"]]])
+      (check "600i control: outside a crate (no definitions): unknown as before"
+             (binding [build/*closure-tys* {}] [(build/closure-upvar-tys [:closure txt sig at-use]) (build/needs-drop? [:closure txt sig at-use])])
+             [nil true]))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))
