@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# rv64i's check (RV7; doc/asm/RISCV64-SURVEY.md, "As built: RV7, the core"): bin/rv64i check [--record] [--only NAME,...].
+# test/asm/rv64i/'s programs (each self-checking: its header's `# exit:` and `# stdout:` its verdict, `# with:` its other
+# sources) assembled and linked by Arbace's riscv64 assembler and linker for AOT (arbace.asm.link build: WORK/NAME) and laid
+# out for eval (arbace.asm.riscv64.eval: WORK/NAME.eval, WORK/NAME.forms), both RV64GC; each run on rv64i both ways
+# (WORK/NAME.aot.*, WORK/NAME.eval.*), its forms against its decoded words (WORK/NAME.fc); the controls of
+# test/asm/rv64i/controls.txt, each of which must fail; judged by test/asm/rv64i/judge.ae against test/asm/rv64i/known.edn
+# (--record writes it; --only: those programs, judged on what ran, the controls of the others not run).
+set -euo pipefail
+root=$1; shift
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+export REPR_ASM_RISCV64_TABLE=$root/asm/riscv64/table.edn
+record= only=
+while [ $# -gt 0 ]; do case $1 in
+  --record) record=1; shift ;;
+  --only) only=$2; shift 2 ;;
+  *) echo "bin/rv64i check [--record] [--only NAME,...]" >&2; exit 2 ;; esac; done
+[ -z "$only" ] || [ -z "$record" ] || { echo "rv64i check: --record records the whole set: no --only" >&2; exit 2; }
+d=$root/test/asm/rv64i
+work=$root/.tmp/rv64i/check; rm -rf "$work"; mkdir -p "$work"
+t0=$SECONDS
+for f in "$d"/*.s; do n=${f##*/}; n=${n%.s}
+  if [ -n "$only" ]; then case ",$only," in *",$n,"*) ;; *) continue ;; esac; fi
+  printf '%s\t%s\n' "$n" "$f"; done > "$work/list"
+[ -s "$work/list" ] || { echo "rv64i check: no program" >&2; exit 2; }
+arbace_tool -m arbace.asm.link build "$work/list" "$work" - riscv64 > "$work/build-aot.log" 2>&1 & p1=$!
+arbace_tool -m arbace.asm.riscv64.eval build "$work/list" "$work" > "$work/build-eval.log" 2>&1 & p2=$!
+s1=0; wait $p1 || s1=$?; s2=0; wait $p2 || s2=$?
+grep -h -v 'recur arg\|Auto-boxing' "$work/build-aot.log" "$work/build-eval.log" || true
+[ $s1 = 0 ] && [ $s2 = 0 ] || { echo "FAIL: rv64i check: the builds failed (AOT $s1, eval $s2)"; exit 1; }
+"$root/bin/rv64i" claimed > "$work/claimed.txt"
+exe=${RV64I_EXE:-$root/.tmp/rv64i/rv64i}
+run() { # run NAME TAG [ENV...] -- ARGS...: WORK/NAME.TAG.{out,err,status}
+  local n=$1 tag=$2 st=0; shift 2
+  (cd "$work" && env "$@" > "$n.$tag.out" 2> "$n.$tag.err") || st=$?
+  echo "$st" > "$work/$n.$tag.status"
+}
+while IFS=$'\t' read -r n c _; do
+  [ "$c" = built ] || continue
+  run "$n" aot GOMAXPROCS=1 timeout 60 "$exe" run --coverage "$n.cov" "./$n"
+  if [ -f "$work/$n.forms" ]; then
+    run "$n" eval GOMAXPROCS=1 timeout 60 "$exe" run --forms "$n.forms" "./$n.eval"
+    "$exe" forms-check "$work/$n" "$work/$n.forms" > "$work/$n.fc" || true
+  fi
+done < "$work/build.tsv"
+# the controls (ID KIND SUBJECT REF): inject (SUBJECT's AOT run under RV64I_INJECT=REF), eval-inject (its eval run under it,
+# held to its AOT run), forms (SUBJECT's forms against REF's executable), verdict (SUBJECT's run, REF's verdict)
+while read -r id kind subj ref; do
+  case $id in ''|'#'*) continue ;; esac
+  [ -f "$work/$subj" ] || continue
+  case $kind in
+    inject) run "$subj" "inject-$id" RV64I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$exe" run "./$subj" ;;
+    eval-inject) run "$subj" "inject-$id" RV64I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$exe" run --forms "$subj.forms" "./$subj.eval" ;;
+    forms) [ -f "$work/$ref" ] && { "$exe" forms-check "$work/$ref" "$work/$subj.forms" > "$work/$subj.forms-$id" || true; } ;;
+    verdict) ;;
+    *) echo "FAIL: rv64i check: control $id: no kind $kind"; exit 1 ;;
+  esac
+done < "$d/controls.txt"
+cat "$work"/*.cov 2>/dev/null > "$work/executed.txt" || true
+echo "rv64i check: $(wc -l < "$work/list" | tr -d ' ') programs built and run in $((SECONDS - t0)) s"
+arbace_tool -e "(do (load-file \"$d/judge.ae\") nil)" \
+  -e "(asm.rv64i-judge/main \"$work\" \"$d\" \"${record:-}\" \"${only:+partial}\")"
