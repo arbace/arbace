@@ -29700,3 +29700,44 @@ RawTableInner::reserve_rehash_inner, equal-o0: reserve_rehash is no root of the 
 (17 min 27 s, peak 5.2 GB): the three roots equal-o0, with 1078, 1454 and 1208 callees built natively, among them
 `hashbrown::raw::{impl#8}::reserve_rehash` and its `{closure#0}`, each instance equal-o0; no record-kept line, the controls
 differ. At these roots vectors has no difference left. RandomState::new::KEYS's closure waits for the whole measure.
+
+## 2026-12-07: queue 600j, slice 32: threads on kit s32 (N 113 from 236) and its two regressions fixed
+
+Measured threads on kit s32 (`.tmp/q600g/kit/s32-c2-inputs.tar.xz`, sha256 815761e6..., core-attrs current at key 4a2b0c3d) at
+origin/600-s32 7f8735ee0: `bin/rust-front rsi-build --native-lib threads`, 7000MiB, GOGC 200, RF11_PROCS 4, one process, 13,506 s,
+peak 20.5 GB. Core's bodies from the pack N 113 (s31b's baseline at b8fd2cab1: 236), M 3149; front PACK; facts not N/N:
+callees 5506/5507, consts 10/13, fn-symbols 3060/3061, tls-inits 2/3, tlsrefs 3/4. Gone since the baseline: the statics
+(620e8ad6f), try_fold's opaque (600k), most closure glue (600e-84), the ten no-export keys (600c), locs. Two regressions made the
+front PACK, each by itself:
+
+1. Codegen refused the module, "unsupported a thread-local static without its symbol": std's
+   `sync::mpmc::waker::current_thread_id::DUMMY::{constant#0}::{closure#1}`, now built natively (7f8735ee0 reprints its tlsref
+   by its def path), carries mono's core-facts header `:def-id "native core DEF"`, which native-run's tls did not read as a def,
+   so it took the body for the program's own and found no local static. tls reads the header's DEF (build_run.ae), and the
+   static takes std's symbol as a record body's does.
+2. main, main::{closure#0}::{closure#0} and main::{closure#11} were the record's, "promoted: an unevaluated constant" (`&LOCAL`,
+   `&NOISY`): LOCAL's CTFE went through LOCAL::{constant#0}, thread_local!'s `const { |init| .. }`, whose built body kept a drop
+   of its closure temporary. build-inline-const bound the root's closures in *closure-info* only; since 600e's 0df10992d a
+   closure absent from *closure-tys* is unknown, needs drop and is no Copy. build-inline-const binds *closure-tys* and
+   *closure-kinds* from the root's analysis as the const item builder and build-body do (build.ae).
+
+Alternatives considered: for 1, writing the def path into mono's header as a DefId text (other readers parse it); for 2,
+making the promoted evaluator skip a drop of a moved temporary (it would hide a real drop, and the built MIR would still differ
+from rustc's). Not changed: back/check.ae's fallback replaces a body codegen refuses with its raw record body, which never
+passed through tls (its tlsref has no symbol): latent, reached only after another refusal.
+
+Checks: warm and cold rsi-probes of threads on kit s32 (`.tmp/q600j/s32p/`): t3 (cold, codegen) front own, consts 4/4, tls-inits
+2/2, tlsrefs 4/4, main ours; t4 (IntoIter::next and the in-place collect, codegen) front own, std's
+DUMMY::{constant#0}::{closure#1} built natively (equal to the record's instance) and its module through codegen, tlsrefs 4/4,
+tls-inits 2/2, consts 5/5, callees 1010/1010. pack-compare-test on origin/600-s32 61f2d5560 with both: 304 ok.
+
+What is left of threads' N, by owner: Context::with's closure local typed differently (5 instances, and their cascade: try_with,
+with::{closure#2}, LocalKey::try_with; the probe's dumps show two typeck causes, both export side (std's export): {closure#0}
+`|cx: &Context| -> R` has no late-bound region for its annotated `&Context` (ours `extern "rust-call" fn((&Context,))`, rustc's
+`for<'a> .. fn((&'a Context,))`), and {closure#1}, {closure#2} capture {closure#0} by `&` where rustc captures `&mut`: typeck's
+closure-kinds! drops an upvar that one of the closure's own bindings shadows by name (`let f = f.take().unwrap();`), so
+{closure#0} is taken for Fn and the calls `f(..)` keep Fn's autoref (build.ae's own analysis kinds it FnMut, i16, as rustc does));
+in_place_collect's from_iter `const { .. }` evaluated to a fn pointer, ours left unevaluated against the record's whole (600e's
+whole constants: eval-inline-const-at gives scalars only); no export: core `cell-{impl#61}-get_mut` (6), std
+`sys-thread_local-native-lazy-destroy`, core `iter-traits-accum-{impl#40}-sum-{closure#0}` (600c's keys); spawn_unchecked's
+{closure#1} glue "blocks 5 against 7" (7, 600e); alloc::sync drop_slow (2) paired with another T's record instance.
