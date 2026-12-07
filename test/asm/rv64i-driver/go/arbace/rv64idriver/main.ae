@@ -19,11 +19,11 @@
 
 
 ^{:go/end 24} (go/func usage []
-  (fmt/Fprintln os/Stderr "usage: rv64i run [--stats] [--coverage FILE] [--forms FORMS] EXE [ARG...] | rv64i decode-text EXE | rv64i decode-hex WORD... | rv64i forms-check EXE FORMS | rv64i claimed")
+  (fmt/Fprintln os/Stderr "usage: rv64i run [--stats] [--coverage FILE] [--forms FORMS] EXE [ARG...] | rv64i decode-text EXE | rv64i decode-hex WORD... | rv64i decode-list FILE | rv64i forms-check EXE FORMS | rv64i claimed")
   (os/Exit 2))
 
 
-^{:go/end 77} (go/func main []
+^{:go/end 79} (go/func main []
   (when (or (< (len os/Args) 2) ^:go/paren (and (< (len os/Args) 3) (!= (aget os/Args 1) "claimed")))
     (usage))
 
@@ -66,6 +66,8 @@
               (fmt/Printf "%s\t%s\n" a (.Key in)))))))
 
 
+    (case ["decode-list"]
+      (decodeList (aget os/Args 2)))
     (case ["forms-check"]
       (when (!= (len os/Args) 4)
         (usage))
@@ -77,14 +79,14 @@
 
 
 
-^{:go/end 105} (go/func readForms "readForms reads FORMS: ADDR<tab>FORM lines (arbace.asm.riscv64.eval's), each lowered at its address.\n" [^string path] :results [(map uint64 (* rv64i/Inst)) (map uint64 string) (map uint64 string) error]
+^{:go/end 107} (go/func readForms "readForms reads FORMS: ADDR<tab>FORM lines (arbace.asm.riscv64.eval's), each lowered at its address.\n" [^string path] :results [(map uint64 (* rv64i/Inst)) (map uint64 string) (map uint64 string) error]
   (let [(values f err) (os/Open path)]
     (when (!= err nil)
       (return nil nil nil err))
 
     (defer (.Close f))
     (let [(values forms errs texts) (values (lit (map uint64 (* rv64i/Inst))) (lit (map uint64 string)) (lit (map uint64 string)))
-        ^{:line 87} sc (bufio/NewScanner f)]
+        ^{:line 89} sc (bufio/NewScanner f)]
       (.Buffer sc (make (slice byte) (<< 1 20)) (<< 1 20))
       (while (.Scan sc)
         (let [(values a t ok) (strings/Cut (.Text sc) "\t")]
@@ -104,7 +106,7 @@
       (return forms errs texts (.Err sc)))))
 
 
-^{:go/end 164} (go/func run ^int [^{:tag (slice string)} argv ^bool stats ^string cover ^string forms]
+^{:go/end 166} (go/func run ^int [^{:tag (slice string)} argv ^bool stats ^string cover ^string forms]
   (let [as (emu/NewAS)]
     (when [(values f err) (emu/ReadELF (aget argv 0))] (and (== err nil) (!= (.-Machine f) emu/EM_RISCV))
       (fmt/Fprintf os/Stderr "rv64i: %s: not a RISC-V executable\n" (aget argv 0))
@@ -120,11 +122,11 @@
           (aset rnd i (conv byte (rand/Uint32))))
 
         (let [sp (emu/StackRV64 as img argv (os/Environ) rnd)
-            ^{:line 123} sys (crt/NewSys (.-M as) os/Stdin os/Stdout os/Stderr)]
+            ^{:line 125} sys (crt/NewSys (.-M as) os/Stdin os/Stdout os/Stderr)]
           (set! (.-Args sys) argv)
           (set! (.-Env sys) (os/Environ))
           (let [k (emu/NewKernelRV64 as img sys)
-              ^{:line 127} c (rv64i/New as k (.-Entry img) sp)]
+              ^{:line 129} c (rv64i/New as k (.-Entry img) sp)]
             (set! (.-Pid c) 1000)
             (when (!= forms "")
               (let [(values fm errs _ err) (readForms forms)]
@@ -141,7 +143,7 @@
               (.Run c)
               (when (!= cover "")
                 (let [out (addr (lit strings/Builder))
-                    ^{:line 144} keys (make (slice string) 0 (len (.-Cover c)))]
+                    ^{:line 146} keys (make (slice string) 0 (len (.-Cover c)))]
                   (range [k (.-Cover c)]
                     (set! keys (append keys k)))
 
@@ -165,7 +167,7 @@
 
 
 
-^{:go/end 187} (go/func wordAt "wordAt is the instruction word at address a in an allocated section with contents of the executable (its 16 bits when\nthey are a compressed instruction's); ok false when no section holds it.\n" [^{:tag (* emu/File)} f ^uint64 a] :results [uint32 bool]
+^{:go/end 189} (go/func wordAt "wordAt is the instruction word at address a in an allocated section with contents of the executable (its 16 bits when\nthey are a compressed instruction's); ok false when no section holds it.\n" [^{:tag (* emu/File)} f ^uint64 a] :results [uint32 bool]
   (range [_ s (.-Sections f)]
     (when (and (== (.-Type s) emu/SHT_PROGBITS) (!= (bit-and (.-Flags s) 2) 0) (>= a (.-Addr s)) (<= (+ a 2) (+ (.-Addr s) (.-Size s))))
       (let [b (.Bytes f (+ (.-Off s) (- a (.-Addr s))) 2)]
@@ -188,7 +190,7 @@
 
 
 
-^{:go/end 218} (go/func decodeText "decodeText prints the code sections as rv64i decodes them, an instruction a line (ADDR WORD KEY), each the next at its\nsize (an undecodable halfword skipped by 2).\n" [^string path]
+^{:go/end 220} (go/func decodeText "decodeText prints the code sections as rv64i decodes them, an instruction a line (ADDR WORD KEY), each the next at its\nsize (an undecodable halfword skipped by 2).\n" [^string path]
   (let [(values f err) (emu/ReadELF path)]
     (when (!= err nil)
       (fmt/Fprintln os/Stderr "rv64i:" err)
@@ -219,7 +221,7 @@
 
 
 
-^{:go/end 266} (go/func formsCheck "formsCheck: each form of FORMS lowered at its address against the word EXE (the AOT link of the same sources) holds\nthere, decoded: the two Insts equal. Prints each difference and a summary; 0 when every form is met.\n" ^int [^string exe ^string forms]
+^{:go/end 268} (go/func formsCheck "formsCheck: each form of FORMS lowered at its address against the word EXE (the AOT link of the same sources) holds\nthere, decoded: the two Insts equal. Prints each difference and a summary; 0 when every form is met.\n" ^int [^string exe ^string forms]
   (let [(values f err) (emu/ReadELF exe)]
     (when (!= err nil)
       (fmt/Fprintln os/Stderr "rv64i:" err)
@@ -234,8 +236,8 @@
         (range [a fm]
           (set! addrs (append addrs a)))
 
-        (sort/Slice addrs ^{:go/end 237} (fn ^bool [^int i ^int j] (< (aget addrs i) (aget addrs j))))
-        ^{:go/breaks [[5 265]]} (let [(values same diff unl undec) (values 0 0 0 0)]
+        (sort/Slice addrs ^{:go/end 239} (fn ^bool [^int i ^int j] (< (aget addrs i) (aget addrs j))))
+        ^{:go/breaks [[5 267]]} (let [(values same diff unl undec) (values 0 0 0 0)]
           (range [_ a addrs]
             (let [(values w ok) (wordAt f a)]
               (when (not ok)
@@ -263,3 +265,26 @@
             (return 1))
 
           0)))))
+
+
+
+
+^{:go/end 293} (go/func decodeList "decodeList decodes the words of FILE (hexadecimal, one a line; a compressed instruction's 16 bits alone): HEX<tab>KEY, or\nHEX<tab>!REASON (bin/rv64i decode-check's Go side).\n" [^string path]
+  (let [(values b err) (os/ReadFile path)]
+    (when (!= err nil)
+      (fmt/Fprintln os/Stderr "rv64i:" err)
+      (os/Exit 1))
+
+    (let [out (bufio/NewWriter os/Stdout)]
+      (defer (.Flush out))
+      (range [_ a (strings/Fields (conv string b))]
+        (let [(values w err) (strconv/ParseUint a 16 32)]
+          (when (!= err nil)
+            (fmt/Fprintln os/Stderr "rv64i: decode-list:" a)
+            (os/Exit 1))
+
+          (let [(values in r) (rv64i/Decode (conv uint32 w) 0)]
+            (if (!= r "")
+              (fmt/Fprintf out "%s\t!%s\n" a r)
+
+              (fmt/Fprintf out "%s\t%s\n" a (.Key in)))))))))

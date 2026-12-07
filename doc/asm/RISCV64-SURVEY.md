@@ -1759,3 +1759,111 @@ Numbered RVS54-RVS57; taken provisionally as recommended:
 - **RVS57 The Go programs' wanted output.** (a) each program's own output on linux/amd64 (`--record`, as built: no riscv64 machine,
   RVS6 (a)), the programs chosen to print nothing architecture-dependent; (b) RV12's `qemu-riscv64` runs by hand, recorded beside, if
   the user approves the packages. *Recommended: (a)*, (b) only with RV12.
+
+## As built: RV7, the core (2026-12-07; branch rv7-core, from mac/asm-rv-1207 df0101ed3)
+
+rv64i, RISC-V's machine (RVS18 (a)), runs static RV64GC Linux executables on `go/arbace/emu`'s frame, a64i's shape: the light
+driver `test/asm/rv64i-driver` built alone by TamaGo's go from `go/arbace/{crt,emu,rv64i}`'s forms (`bin/rv64i light`, kept by
+key). This part is the frame of the package and everything but floating point's arithmetic (rv7-fp's `fp.ae`, "As built: RV7,
+floating point") and the Linux layer (rv7-emu's `emu/riscv64.ae`, `signal.ae`, `thread.ae`). Light lane: stage 0 and TamaGo's go,
+every run under 1.6 GiB (the conversions by repr/go's native reader, about 45 s and 1.5 GiB a package); nothing fetched, no host
+toolchain, no emulator.
+
+**The package** (`go/arbace/rv64i`, written as Go in a scratch module and converted by repr/go's native reader for linux/amd64,
+AXS68 (a)'s way; 2,603 lines of Go for the core's seven files):
+- `dectab.ae`, generated as forms by `arbace.asm.riscv64.dgen` from `asm/riscv64/table.edn` (`bin/rv64i gen`, `gen-check`): the
+  set is RV64GC's 271 records of the standard decoder table (232 of 32 bits, 39 compressed: no :decoder-ns, the predicates
+  holding under `+m,+a,+f,+d,+c,+zicsr,+zifencei`), as two strings parsed at init (x86i's dgen's way). A row is a record's mask
+  and value, its operation (the record less `_AQ`/`_RL`/`_AQRL`, the bits kept apart) and its fields, each from its runs through
+  its operand type's decoder method (RISCVDisassembler.cpp's by name: the register classes, GPRC and FPR64C as x8/f8 plus the
+  field, the signed, unsigned, non-zero and shifted immediates, decodeCLUIImmOperand, decodeFRMArg) into a slot (rd, rs1, rs2,
+  rs3, imm, imm2 for CSR*I's 5 bits, rm, pred, succ). A compressed record's fields are its expansion's: its CompressPat (the first
+  in the .td's order, not compress-only, predicates holding, as RV4's printer uncompresses) maps each operand of the 32-bit
+  instruction to the compressed operand of the same name or to a constant (x0, x1, x2, an immediate); C_NOP_HINT, which no pattern
+  uncompresses, is `addi x0, x0, imm`. So the decoder gives a compressed word as its 32-bit instruction, which is all execution
+  knows; the record decoded is kept (`Inst.Rec`) for the coverage and the forms. The rows of a size are tried most specific first
+  (DecoderEmitter's order, RV4's), bucketed by the major opcode; a failed operand decoder makes the word illegal (RV4's rule).
+- `decode.ae` (Decode), `forms.ae` (FromForm), `inst.ae` (the 166 operations, Inst, Key, the families), `cpu.ae` (the hart:
+  X[32], F[32] NaN-boxed, PC, FCSR, the LR/SC reservation, Steps; the fetch, 16-bit aligned, a 32-bit instruction across a page
+  read from both, each page's decoded entries checked against the bytes at every fetch so fence.i needs nothing; the step; the
+  system call), `exec.ae` (I, M, A, Zicsr, fences, ecall, ebreak), `fpexec.ae` (F and D's loads, stores, moves and sign
+  injections, the rest by fp.ae after the rounding mode's resolution: DYN by frm, 5, 6 or frm 5-7 SIGILL), `claim.ae` (Claimed:
+  270 names, c.nop's two records one).
+- The semantics, from the ISA manual's Volume I (20250508), no code copied: M's division by zero (all ones, the dividend) and
+  overflow (the most negative value, 0) without an exception; the W operations sign-extending; LR/SC with a reservation of an
+  address and a size, an SC succeeding only on it, every SC clearing it, the exception returns (a system call, the quantum's
+  end in rv7-emu's `run`, a signal's delivery) breaking it as Linux's trap return does, so an SC after an ecall fails; the AMOs
+  read-modify-write with rd the old value (W sign-extended); aq and rl order nothing for one hart at a time; an AMO, LR or SC not
+  naturally aligned SIGBUS (Linux emulates only misaligned scalar accesses, which rv64i allows); the user CSRs fflags, frm, fcsr
+  (their masks), cycle and instret (the instructions retired before this one, one a cycle), time (10 MHz from the CPU's origin
+  plus 1000 s, never back; RVS47); any other CSR, or a write to a read-only one, SIGILL; fence, fence.tso, fence.i and the
+  prefetches no-ops; ebreak SIGTRAP; unimp and the privileged instructions SIGILL. The injected faults `RV64I_INJECT=FAMILY:x|f|r`
+  (rd's low bit, fflags' NV, every SC failing) are the controls'.
+- `bin/rv64i`: `light`, `run [--stats] [--coverage FILE] [--forms FORMS]`, `decode-text`, `decode-hex`, `decode-list`,
+  `forms-check`, `claimed`, `gen`, `gen-check`, `eval-build`, `decode-check`, `check` (rv7-emu's `linux-check`, `go-check` and
+  rv7-fp's `fp-check` beside).
+
+**Both routes** (a64i's AR5 rule; RVS46): AOT is `arbace.asm.link build LIST WORK - riscv64` (RV5's assembler under RV64GC,
+RV6's linker, linker relaxation off as llvm-mc's default without `+relax`; RVS48), the bytes decoded. eval is
+`arbace.asm.riscv64.eval`: RV5's object assembler with RISC-V's part, but each machine instruction RV3 chose (after its
+pseudo-instructions' expansion and the compression) a placeholder of its size in zero bytes with no fixup, its MCInst kept; a
+relaxable branch keeps RV5's relax chunk so its size is the relaxation's, its bytes zeroed after the layout; the linker's
+`:layout` places everything; each instruction is then its record's form in RV1's vocabulary (`(c.addi (reg x 10) 1)`, `(lw (reg x
+12) (mem {:base (reg x 2), :disp 8}))`, `(fadd.d (reg f 10) (reg f 11) (reg f 12) rtz)`, `(fence rw w)`), its symbolic values
+at the layout (`(addr V)`, `(pct hi|lo|pcrel_hi (addr V))`, `(pct pcrel_lo (addr V) (addr L))` with V the target of the
+%pcrel_hi at L), a call or tail its auipc and jalr, a long branch its inverted branch over a jal (compressed `c.bnez`/`c.beqz` as
+expandLongCondBr compresses it). rv64i lowers each form through dectab's `formRecs` (the record's operands in its assembly
+string's order and the slots they fill): no encoder, no decoder. `forms-check` holds every form's Inst to the AOT word's decoded
+Inst at its address.
+
+**The proof**:
+- `test/asm/rv64i/hello.s`: hello, world assembled and linked by Arbace's own riscv64 assembler and linker, on both routes
+  (forms check 9 of 9).
+- `bin/rv64i check` (`test/asm/rv64i/check.bash`, `judge.ae`, `controls.txt`, the record `known.edn`): 22 hand-written
+  self-checking programs (`lib/check.s`'s CHECK macro: a failing check prints `FAIL N` and exits N): alu-imm, alu-reg, mul, div,
+  branch (every branch both ways, jal and jalr's link, bit 0 cleared, rd = rs1, call, tail, a long branch and a relaxed c.j
+  over `.skip`), ldst (extensions, negative and misaligned offsets), atomic (LR/SC's success and four failures, every AMO W and D
+  with aq/rl forms), thread-atomic (two threads by clone, 20,000 increments each by an LR/SC loop, amoadd.d and amoadd.w: the
+  totals exact and some SC failed across the turns), compressed (each C instruction written as itself), csr, fp-move, misc
+  (fences, system calls), exit-code and eight faults (ebreak, c.ebreak, unimp, an unknown CSR, a misaligned AMO and LR, a load
+  from page 0, a store to .rodata: status 128 + the signal); with rv7-fp's eleven `fp-*.s` and rv7-emu's `linux-signal.s` and
+  `linux-clone.s` merged in (mac/rv7-emu e104ffe04), 35 programs: **35 pass on both routes, eval and AOT equal, the forms check
+  whole** (8,732 forms). A failure recorded as it is now is reported, not failed (the judge's rule while another line writes a
+  program; none at the record). The 19 controls
+  fail as they must: 12 injected faults (each family's programs catch a flipped rd, a flipped flag, an SC that never succeeds),
+  two on the eval route held to AOT's run, two forms checks against another program's executable, three verdicts of other
+  programs. Coverage: 204 of the 270 claimed instructions executed (the rest the aq/rl variants not written, the privileged ones,
+  a few FP).
+- `bin/rv64i decode-check` (`test/asm/rv64i/decode_check.ae`): the generated decoder held to RV4's (arbace.asm.riscv64.decode
+  with the printer's uncompressor) over 77,191 words (all 49,152 compressed words, RV64GC's records at eight fillings, 30,000
+  seeded random words): **76,797 the same, 394 hints, 0 differ**; the hints are compressed words RV4 decodes and no CompressPat
+  uncompresses (c.li, c.lui, c.mv, c.add with rd x0, c.addi and the shifts with a zero immediate, c.nop's hints), which the ISA
+  makes HINTs and rv64i executes as their 32-bit forms, no-ops. Its control (each word against the next word's answer) fails.
+- About 19 million instructions a second (thread-atomic, 200,333 instructions in 10 ms), a64i's range.
+
+**Shared files touched**: `arbace/asm/link.ae` (`build`'s riscv64: RV5's assembler under RV64GC, the riscv64 target),
+`go/arbace/emu.ae` and `emu/elf.ae` (EM_RISCV; the layer's file itself rv7-emu's), `bin/lib/version.bash`
+(`go/arbace/rv64i` in `arbace_crop_paths`), `test/gate/audit.ae` (its crop-rules), `test/gate/gate-key-crops-test.bash` (passes:
+no key moves, RVS20 (a)). New: `arbace/asm/riscv64/{dgen,eval}.ae` (under `arbace/asm/*`), `bin/rv64i`, `go/arbace/rv64i{.ae,/}`,
+`test/asm/rv64i/`, `test/asm/rv64i-driver/`. Not touched: `cells.edn`, `crops.edn` (RVS2 (a)); no gate step (RV9).
+
+**Not built**: the eval of TLS and GOT specifiers (`%tprel_*`, `%got_pcrel_hi`: a program using them is the class
+`eval-specifier`), `.insn` in eval, linker relaxation in either route (RVS48), a synthetic generator and the torture packs
+(other lines of the burst), a lockstep (no riscv64 CPU here; RVS6 (a)).
+
+### Proposed (RV7, the core)
+
+- **RVS46 The eval's forms.** (a) as built: the machine instructions RV3's assembler chose (after the pseudo-instructions'
+  expansion, the compression and the branch relaxation), each its record's form with its values at the layout; the sizes and
+  choices are the assembler's, the bits never made; (b) the source forms (`li`, `call`, `la` as written), rv64i expanding and
+  compressing them itself (RISCVMatInt and the CompressPats ported to Go). *Recommended: (a)*: the expansion and the compression
+  are the assembler's decisions, which (b) would duplicate in a second language; the forms check still holds every form to the
+  word AOT made.
+- **RVS47 The counters.** (a) as built: cycle and instret the instructions retired, time at 10 MHz (QEMU virt's
+  timebase-frequency), all readable from user mode (Linux with `perf_user_access` 2, or before 6.6); (b) cycle SIGILL, as Linux
+  6.6's default. *Recommended: (a)*: Go's runtime and musl read time, not cycle; a program that reads cycle gets a count.
+- **RVS48 Linker relaxation in rv64i's builds.** (a) off in both routes now (llvm-mc's default); (b) at RV9, the relaxed link
+  (`+relax`) for AOT beside, the eval taking the relaxed MCInsts from RV6's pass (finalizeRelax's short forms), the survey's §5.3
+  differential ("every eval program linked with and without relaxation"). *Recommended: (a) now, (b) at RV9*.
+- **RVS49 The checks in the gate (RV9's fragment).** (a) `bin/rv64i check` (about 45 s, 1.1 GiB peak: the two builds) an essential step of the crops
+  tier, `decode-check` (about 1 minute, 1 GiB) and `gen-check` in the full tier; (b) all three essential. *Recommended: (a)*.
