@@ -29489,3 +29489,83 @@ The 48 bodies are driftsort_main and the 47 reached only through it. Slice 31b's
 with the two-phase marks (600l's core-drop-keys.txt). With those exports, both sort chains are native at 620e8ad6f with this
 commit, which itself changes only the refusal's message. So the class should be 0 in slice 32's whole-std measure, which this line
 did not run.
+
+## 2026-12-07 — Rust C2: another root's closure revealed through an opaque type, its upvars from that root's analysis (queue 600i, VM)
+
+Vectors on kit s31b (600g's measure, N 34) has four roots. This entry covers one of them, `hashbrown::map::HashMap::insert` at
+its one instance, refused with "blocks 21 against 19". It also covers the class of the 9 missing call locations (3760 of 3769).
+
+The two blocks. The s31b hashbrown export (`.tmp/shared/s31b-lib-unit-exports/native-hashbrown-items.edn`, key
+`map-{impl#3}-insert`) has 21 blocks. Two of them are not in rustc's body: `bb16 (drop (place 9) 19 (terminate "cleanup"))` and
+`bb17 (switch (copy (place 39)) [[0 19]] 16)`, its drop flag's test. Local 9 is `equivalent`, the value of
+`equivalent_key(&k)`. Its type is that function's opaque `impl Fn(&(K, V)) -> bool`, and ElaborateDrops reveals it to
+equivalent_key's closure `{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:5: 221:13}`, whose one upvar is `&K`. That
+closure needs no drop, so rustc's ElaborateDrops (which runs in the post-analysis typing env, where opaque types are revealed)
+removes the drop and its flag. Fin1's export (before slice 31b) had 19 blocks. The drop came back with 600e's 0df10992d (batch F,
+7), merged in slice 31b. That commit made a local closure missing from `*closure-tys*` count as unknown, so it needs drop and is
+not Copy, failing closed. `*closure-tys*` is bound per body from that body's own typeck root, so it never holds a closure of
+another root revealed through an opaque type, and every such closure became unknown.
+
+The fix (arbace/rust/front/build.ae, `other-closure-upvars`): when a local closure is not in `*closure-tys*`, its upvars come
+from its own typeck root's closure_analyze (`root-analysis`). That root is found as core-check's foreign-closure finds it: by
+the closure definitions at the text's line, then the closure whose type's text is the same. The upvars are in the root's identity
+parameters. The revealed type carries ARGS, the definer's identity at the use (passes' close-definer-closures, substituted by
+hidden-type), so the upvars are substituted with ARGS: equivalent_key's `&Q` becomes insert's `&K`. A type without ARGS is
+taken only when every upvar is a reference or names no parameter, since then neither its Copy nor its drop depends on the
+parameters. Otherwise it stays unknown, as do a closure not found, a root already being analyzed (a cycle guard), and anything
+outside a crate. The answers are cached per crate, keyed by collect's `*defs*` atom (one crate kept). closure-upvar-tys falls
+back to the same function, so the drop glue (passes' open-drop-for-tuple) sees the upvars too. 600e's fail-closed rule stays for
+everything this does not resolve.
+
+Alternatives considered: reverting 0df10992d (no: it would again copy a closure that owns a String); recording the upvars where
+passes' hidden-type reveals the opaque (it does not run for every needs-drop? question, and the drop glue asks too); carrying
+the upvars on the revealed type (close-definer-closures appends only ARGS, and the closure form's printing depends on its arity).
+
+What the exports change: a scan of the s31b exports (`.tmp/q600i/scripts/foreigncl.py`) lists every local whose type holds a
+closure of another root and that the body drops:
+- hashbrown: `map-{impl#3}-insert`'s local 9 (this class). `raw-{impl#12}-resize_inner`'s local 7 is the ScopeGuard, which
+  implements Drop, so it keeps its drops.
+- object: `read-elf-section-{impl#1}-section_by_name` (local 5, 2 drops) and `-symbols` (local 18, 3 drops). Each is a
+  Map over SectionTable::enumerate's closure, which captures nothing. Their s31c export (`.tmp/q600i/lu-s31c`, before 0df10992d)
+  has no drop of that local.
+- core, alloc, std, addr2line, gimli, rustc_demangle, memchr, miniz_oxide, adler2, libc, panic_unwind, panic_abort: no dropped
+  local holds another root's closure. 600l's slice 32 exports of alloc, addr2line, object and rustc_demangle give the same
+  result: object's two bodies still drop the local.
+So the fix changes exports: hashbrown's and object's. Vectors' census names no object body.
+
+Checks:
+- pack-compare-test, 7 new cases, all ok. The main case is another root's closure capturing `&Q`, at the use's ARGS: `&K`,
+  no drop, Copy. The same without ARGS is taken as it is. The controls are an upvar `Q` by value without ARGS (unknown as
+  before: drop kept, no Copy, recorded in *needs-drop-unknown*), an i32 by value (known: no drop, Copy), a closure the root's
+  analysis does not hold, no closure definition at the line, and outside a crate (all three unknown as before).
+- hashbrown re-exported at this code (`bin/rust-front lib-unit export hashbrown`, LIB_UNIT_GOMEMLIMIT 4500MiB, in a copy of
+  600l's s32 lib-unit dir, `.tmp/q600i/lu-s32`, LIB_CORE_NATIVE 600l's core-arch-x86). It exported 158 bodies, 0 refused.
+  Against 600l's s32 export, with the reader's line metadata and the anon region numbers erased (`.tmp/q600i/scripts/hbdiff.py`),
+  only `map-{impl#3}-insert` differs: 19 blocks, no drop of local 9, one drop flag fewer. Its terminators are the record's, block
+  for block (vectors.record.edn's u32 instance).
+- object re-exported likewise (32 min, its dependencies' interfaces made again at this code): 112 bodies, 0 refused. Against
+  600l's s32 object export, the two predicted bodies alone differ, `read-elf-section-{impl#1}-section_by_name` and `-symbols`,
+  each without its drops of the Map over enumerate's closure (2 and 3 drops before).
+- The one targeted probe: rsi-probe vectors `HashMap::<K, V, S, A>::insert$`, plan only, at kit s31b's record configuration
+  (600g's run.sh: the kit's lu with this hashbrown export in place of its own, RF_NATIVE_IFACE=1, RF_NATIVE_NAMES, RF_EXTRA_IFACE,
+  LIB_CORE_NATIVE, core-attrs current), 600g's kit-s31b collection state reused (RF_PROBE_STATE=reuse), RF11_GOMEMLIMIT=4500MiB,
+  3 min 40 s. Insert's blocks are no longer its difference. Its first difference is now statement 1's call text:
+  `impl for<'a> Fn(&'a (u32, ())) -> bool + '_` against the record's `+ 'a`, equivalent_key's opaque type printed with `'_`. That
+  is the class 600k claimed for HashMap::reserve (make_hasher's opaque type, `'_` against `'a`). The crossed controls differ, as
+  they must. A callee in the probe, `hashbrown::raw::{impl#8}::reserve_rehash`, is now refused at its own instance with
+  local 8's type: the closure's signature in its ClosureArgs, ours `extern "rust-call" fn((&mut RawTableInner, usize)) -> u64`
+  against the record's `for<'a> extern "rust-call" fn((&'a mut RawTableInner, usize)) -> u64`. That is a printing difference
+  (the late-bound region's binder). Kit s31b's measure named it "locals 12 against 13", which is the (String, usize) instance's
+  body: 600h's slice 32 judge now names the instance's own difference.
+
+The 9 missing call locations are 600k-loc's class (9dc4b9939, merged in slice 32: reveal-consts keeps the call operand's
+metadata). Six are in `raw-{impl#12}-resize_inner`: the ScopeGuard<RawTableInner, {closure@prepare_resize}>'s deref, deref_mut
+four times, and prepare_resize's Try::branch. Each is "none" in the s31b export and carries `:call-loc` in 600l's slice 32
+hashbrown export (`.tmp/worktrees/q600s31m/.tmp/rust-front/lib-unit/native-hashbrown-items.edn`, 03:44). The other three are
+HashSet::extend's Map/Range fold calls. They are core's `iter-adapters-map-{impl#2}-fold` call
+`<I as Iterator>::fold::<Acc, {closure@library/core/src/iter/adapters/map.rs:88:5: 88:20}>` and
+`iter-traits-iterator-Iterator-for_each`'s `<Self as Iterator>::fold::<(), {closure@...iterator.rs:884:13: 884:28}>`, both
+without a call location in the s31b core export, the class 600k fixed. 600l's slice 32 core export
+(`.tmp/q600l/s32/lu-core/native-core-items.edn`, 2443 bodies, 04:29) carries `:call-loc` on both of them. The three refused
+facts are the outer Map's fold called by for_each and the two Map::fold instances' `self.iter.fold`, all under those two keys.
+So all 9 are 600k-loc's class, and none is a different class.
